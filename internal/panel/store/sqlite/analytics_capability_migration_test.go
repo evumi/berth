@@ -34,6 +34,14 @@ func TestAnalyticsCapabilityMigration(t *testing.T) {
 	if body == nil {
 		t.Fatal("migration 0067 is missing")
 	}
+	// buildGraph writes services and domains through today's store, which needs the later columns.
+	regions, err := migrationFS.ReadFile("migrations/0075_service_deployment_regions.sql")
+	must(t, err)
+	_, err = raw.Exec(string(regions))
+	must(t, err)
+	// 0074 only adds this one domain column.
+	_, err = raw.Exec(`ALTER TABLE domains ADD COLUMN dns_state TEXT NOT NULL DEFAULT ''`)
+	must(t, err)
 
 	web := buildGraph(t, db, "web", 1)
 	off := buildGraph(t, db, "off", 2)

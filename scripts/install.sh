@@ -40,6 +40,7 @@ AGENT_ENV="$CONF_DIR/agent.env"
 UNIT_DIR='/etc/systemd/system'
 PANEL_UNIT="$UNIT_DIR/berth-panel.service"
 AGENT_UNIT="$UNIT_DIR/berth-agent.service"
+DATAPLANE_UNIT="$UNIT_DIR/berth-dataplane.service"
 SERVICE_USER='berth'
 GRPC_PORT=7001
 TRAEFIK_API='http://127.0.0.1:8082'
@@ -1137,6 +1138,36 @@ SystemCallArchitectures=native
 WantedBy=multi-user.target
 UNIT
 
+	# The forwarder's data plane (ARCHITECTURE §11 "Dataplane process"): a unit of its own that
+	# restarting or stopping the agent does not touch (no PartOf/BindsTo), so forwarded
+	# connections outlive agent restarts. It is started, never restarted, here: the agent
+	# re-executes it in place (handing its connections over) when its binary changed.
+	write_if_changed "$DATAPLANE_UNIT" 0644 <<UNIT || true
+# Written by the Berth agent or installer (the installer rewrites this file).
+[Unit]
+Description=Berth node dataplane (agent forwarder)
+Documentation=https://github.com/$REPO
+After=network-online.target docker.service
+Wants=network-online.target
+# Independent of berth-agent.service on purpose: an agent restart must not drop forwarded
+# connections. The agent finds it on its control socket.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=$AGENT_BIN dataplane --data-dir $AGENT_DATA
+# An upgrade re-executes the binary in place (same PID); a crash restarts it at once.
+Restart=always
+RestartSec=1
+TimeoutStopSec=15
+LimitNOFILE=1048576
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
 	# The agent needs root: Docker, iptables isolation rules, /etc/docker/certs.d, tailscale.
 	if write_if_changed "$AGENT_UNIT" 0644 <<UNIT; then AGENT_CHANGED=1; fi
 # Written by the Berth installer (rerunning it rewrites this file).
@@ -1144,7 +1175,7 @@ UNIT
 Description=Berth node agent
 Documentation=https://github.com/$REPO
 After=network-online.target docker.service tailscaled.service berth-panel.service
-Wants=network-online.target docker.service
+Wants=network-online.target docker.service berth-dataplane.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -1164,7 +1195,7 @@ WantedBy=multi-user.target
 UNIT
 	systemctl daemon-reload
 	info "$PANEL_ENV, $AGENT_ENV (0600, root)"
-	info "$PANEL_UNIT, $AGENT_UNIT"
+	info "$PANEL_UNIT, $AGENT_UNIT, $DATAPLANE_UNIT"
 }
 
 setup_gvisor() {
@@ -1305,6 +1336,9 @@ enroll_agent() {
 
 start_agent() {
 	step "Starting the agent"
+	# Started, not restarted: a running dataplane keeps its forwarded connections.
+	systemctl enable berth-dataplane.service >/dev/null 2>&1 || die "systemctl enable berth-dataplane failed"
+	systemctl start berth-dataplane.service || die "systemctl start berth-dataplane failed"
 	systemctl enable berth-agent.service >/dev/null 2>&1 || die "systemctl enable berth-agent failed"
 	if [ "$AGENT_CHANGED" = 1 ] || ! systemctl is-active --quiet berth-agent.service; then
 		systemctl restart berth-agent.service || die "systemctl restart berth-agent failed"
@@ -1391,12 +1425,12 @@ uninstall() {
 			die "aborted; nothing was changed"
 	fi
 	step "Stopping the services"
-	for u in berth-agent.service berth-panel.service; do
+	for u in berth-agent.service berth-dataplane.service berth-panel.service; do
 		systemctl disable --now "$u" >/dev/null 2>&1 || true
 	done
-	rm -f "$AGENT_UNIT" "$PANEL_UNIT"
+	rm -f "$AGENT_UNIT" "$DATAPLANE_UNIT" "$PANEL_UNIT"
 	systemctl daemon-reload >/dev/null 2>&1 || true
-	info "berth-agent and berth-panel stopped and removed"
+	info "berth-agent, berth-dataplane and berth-panel stopped and removed"
 	if command -v docker >/dev/null 2>&1; then
 		if [ "$(docker container inspect -f '{{index .Config.Labels "berth.system"}}' "$TRAEFIK_NAME" 2>/dev/null || true)" = traefik ]; then
 			docker rm -f "$TRAEFIK_NAME" >/dev/null

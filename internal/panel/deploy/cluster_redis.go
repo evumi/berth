@@ -9,7 +9,8 @@ import (
 
 // redisEngine: the old primary runs FAILOVER, which pauses its writes, lets the target catch up
 // and promotes it; the old primary then streams from the target. HAProxy sends clients to the
-// member reporting role:master, so the proxies need no holding and no re-pointing.
+// member reporting role:master, and so do the agents' forwarders in forwarder mode
+// (cluster_forwarder.go: no proxies, forwarderNote), so nothing needs holding or re-pointing.
 type redisEngine struct{}
 
 func (redisEngine) joined(context.Context, *cluster, int, bool) error { return nil }

@@ -157,6 +157,17 @@ message Hello {
   // Checks the image's dev.berth.duckdb.writer label for RunContainer.required_writer and runs
   // the verified image ID. False (older agents): the panel refuses DuckDB writer containers.
   bool duckdb_writer_check = 70;
+  // The agent forwards east-west traffic itself (ARCHITECTURE §11 "Agent forwarder"): per
+  // (environment, service) virtual IPs answered by its DNS on each bridge gateway, native TCP
+  // forwarding (no HAProxy envproxy containers once no container depends on them), and
+  // ProxiedService.redis routes that follow the Redis master. Agents without it keep HAProxy.
+  bool db_forwarder = 71;
+  // The forwarder runs in the separate dataplane process (§11 "Dataplane process") and serves
+  // a replicated Redis's external TLS port itself (RedisRoute.external): no HAProxy proxy is
+  // needed for it either.
+  bool db_forwarder_external_tls = 72;
+  // The dataplane's state when the agent connected (see Heartbeat.dataplane).
+  DataplaneStatus dataplane = 73;
 }
 
 message RunningJob {
@@ -270,6 +281,32 @@ message Heartbeat {
   // Space of the data directory's filesystem usable without root (used + available, as df
   // counts it), so the panel can alert on disk usage. 0: an older agent.
   int32 disk_total_mb = 25;
+  // Environments on this node with containers created before the agent resolver (no
+  // berth.resolver label): they still resolve other nodes' services through HAProxy envproxy
+  // aliases and replicated Redis through its HAProxy proxies, so neither may be retired yet.
+  repeated LegacyResolverEnv legacy_resolvers = 26;
+  // The forwarder's dataplane process (agents with Hello.db_forwarder_external_tls; unset:
+  // none, e.g. --forwarder off).
+  DataplaneStatus dataplane = 27;
+  // The agent could not list its containers for this heartbeat: legacy_resolvers says
+  // nothing (the panel must assume legacy containers may exist). Older agents never set it.
+  bool legacy_resolvers_unknown = 28;
+}
+
+// DataplaneStatus is the forwarder's dataplane process (ARCHITECTURE §11 "Dataplane process").
+// up=false means the agent cannot reach it right now: forwarded connections it held may still
+// be open, but no configuration change reaches them until it is back (systemd restarts it).
+message DataplaneStatus {
+  bool up = 1;
+  string version = 2;
+  int32 pid = 3;
+  int64 started_unix = 4;
+  int64 down_since_unix = 5;     // when it stopped answering (up=false)
+  string error = 6;              // why it is down or not ready, or the last apply's errors
+  int32 routes = 7;
+  int32 external_routes = 8;
+  int64 sessions = 9;            // open forwarded connections
+  bool stale = 10;               // its binary is older than the agent's (an upgrade is due)
 }
 
 // MemoryBreakdown splits memory_used_mb by owner. Container values use the same reading as
@@ -396,6 +433,12 @@ message MeshResult { string mesh_ip = 1; bool relayed = 2; }
 // EnvProxiesResult answers ApplyEnvProxies. version is the applied one (newer than the request
 // for a stale request). isolation as in Hello: proxies run either way, but without isolation
 // any container could reach the backends directly.
+message LegacyResolverEnv {
+  string env_id = 1;
+  repeated string instance_ids = 2; // Berth instances of those containers (jobs have none)
+  int32 containers = 3;             // all such containers, jobs included
+}
+
 message EnvProxiesResult {
   string version = 1;
   bool isolation = 2;
@@ -1133,6 +1176,37 @@ message ProxiedService {
   // The alias of one instance (Evumi lease peers): it changes with every deployment, so the
   // agent gives it a proxy container of its own and its churn never restarts another alias.
   bool instance = 7;
+  // A replicated Redis/Valkey slug for agents with Hello.db_forwarder: the agent's forwarder
+  // follows the member answering ROLE "master" (backends above are for HAProxy envproxies only
+  // and stay what older agents expect). Never persisted by the agent (probe credentials).
+  RedisRoute redis = 8;
+}
+
+message RedisRoute {
+  repeated string members = 1; // member backends host:port, the recorded primary first
+  RedisProbe probe = 2;
+  string primary = 3;          // the recorded primary: used only before any probe answered
+  // The database's external TLS port (§14), on the node the port is reserved on only, for agents
+  // with Hello.db_forwarder_external_tls, while no container of the database publishes it: the
+  // agent's dataplane terminates TLS on every host address and forwards to the master.
+  ExternalTLSListener external = 4;
+}
+
+// ExternalTLSListener is a database's published TLS port. The key is memory only: the agent
+// strips it from its state file and the panel's version string never covers it.
+message ExternalTLSListener {
+  int32 port = 1;
+  repeated string allow_cidrs = 2; // empty: every address (unless closed)
+  bool closed = 3;                 // no source may connect
+  bytes cert_pem = 4;              // leaf first, then intermediates
+  bytes key_pem = 5;
+}
+
+// RedisProbe authenticates the agent's ROLE probes: a ROLE/PING-only ACL user
+// (core.RedisProbeUser, password core.RedisProbePassword of the database password). Memory only.
+message RedisProbe {
+  string user = 1;
+  string password = 2;
 }
 
 message ProxiedPort {
@@ -1182,6 +1256,11 @@ message EnvDatabase {
   // MongoDB elects primaries on its own: backends are every member, and the agent forwards
   // only to the one whose hello (on a separate probe connection) reports isWritablePrimary.
   bool writable_primary_only = 5;
+  // Redis/Valkey with several members: the agent forwards only to the member its persistent
+  // ROLE probe reports as master, among redis_members (backends, for agents that predate
+  // redis_members, then hold the recorded primary only, so they never dial a replica).
+  RedisProbe redis_probe = 6;
+  repeated DatabaseBackend redis_members = 7;
 }
 
 message DatabaseBackend {
@@ -1208,6 +1287,8 @@ message EnvQueues {
   int64 messages_per_day = 9; // publish limit per environment and UTC day (0: none)
   bool queues_enabled = 10;  // the queues capability is on (else only the alarm queue is served)
   int32 replica_acks = 12;   // replicas a durable write also waits for the AOF fsync of (0: the local disk only)
+  repeated DatabaseBackend members = 13; // as EnvKV.members
+  RedisProbe probe = 14;
 }
 
 message QueueDef {
@@ -1228,6 +1309,11 @@ message EnvKV {
   string user = 2;      // the environment's ACL user
   string password = 3;
   string prefix = 4;    // e:<env id>: (every key of the environment starts with it)
+  // A Valkey with several members and no HAProxy proxy (agents with Hello.db_forwarder): the
+  // KV proxy follows the member its ROLE probe reports as master; backend is then the recorded
+  // primary, used until a probe answers.
+  repeated DatabaseBackend members = 6;
+  RedisProbe probe = 7;
 }
 
 // ValkeyExec runs commands as the admin (default) user in a project's platform-managed Valkey
@@ -1303,7 +1389,8 @@ message DatabaseControl {
   string environment_id = 5;
   string kind = 6;
   // status | fence | promote | handover | follow | clone | rs_sync |
-  // proxy_pause | proxy_primary | proxy_resume
+  // proxy_pause | proxy_primary | proxy_resume | probe_user (redis: create the ROLE/PING-only
+  // probe user live, derived from the container's own REDIS_PASSWORD)
   string op = 7;
   string target = 8;            // member alias: the primary (follow, clone, proxy_primary), the new primary (handover)
   repeated string members = 9;  // rs_sync: the member aliases of the replica set

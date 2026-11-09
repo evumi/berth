@@ -40,7 +40,9 @@ cannot be established.
   certificate the request depends on has not been issued yet) and `publicly_trusted` 404
   (there is no CA file to download for a publicly trusted certificate; see Database connection
   and external access), `reauth_required` 403 (the session must re-authenticate before changing
-  account credentials, see Account security). `field` names the offending input with dots and indexes as in the request body
+  account credentials, see Account security), `data_migration_required` 409 (a deployment-region change would
+  leave node-local data outside the selected regions; carries `conflicts`, see Services
+  "Deployment regions"). `field` names the offending input with dots and indexes as in the request body
   (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
   error is not about one field. Requests with a body must be `Content-Type: application/json`
   (else 415 `invalid`). Messages are English, safe to show, and never contain secret values;
@@ -238,6 +240,9 @@ environments receive a code during migration; API identifiers remain unchanged.
 | GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?}]`, one entry per non-deleted environment (see below) |
 | POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
+| GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available}], next: ""}` (below) |
+| GET | `/orgs/{org}/services/{service}/placement?environment=` | viewer: placement plan for the saved `deployment_regions` (below); environment defaults to production |
+| POST | `/orgs/{org}/services/{service}/placement/check` | member: `{deployment_regions: [...], environment_id?}` → the plan the list would give, without saving; same validation as PATCH (422) |
 | GET | `/orgs/{org}/services/{service}/check` | zero-downtime readiness hints, list of `{level: warn|info, code, message}` (codes below) |
 
 `instances` counts healthy live-deployment instances eligible for traffic. For services with
@@ -367,6 +372,9 @@ Service body rules:
   its own address, reachable from every node of the environment, in `BERTH_INSTANCE_HOST`
   (a platform value that replaces a variable of that name). `writer: "lease-v1"` sets it.
   Audited as `meta.changes.instance_addressing: {old, new}`.
+- `deployment_regions` (default `[]`): the node regions the service may run in, in order of
+  preference; see "Deployment regions" below. Absent on create → `[]`; absent on PATCH →
+  kept; `[]` → Auto. Responses always carry an array.
 - PATCH merges the body onto the stored service: absent fields keep their value, including
   fields nested in `source`, `health` and `resources`; send `""` to clear a string such as
   `health.path` or `source.subdir`. Arrays are replaced, so `command: []` clears the command.
@@ -379,6 +387,88 @@ Service body rules:
   repository: a PATCH whose `source.repo_url` differs from the stored one (ignoring case, a
   trailing `/` and `.git`) is `422 invalid`, field `source.repo_url`. Create a new service to
   build another repository.
+
+### Deployment regions
+
+`deployment_regions` is an ordered allow-list of node regions (ARCHITECTURE §10 "Deployment
+regions"). `[]` is **Auto** (Berth schedules on any node, exactly as before regions existed).
+A non-empty list is strict for every placement: deploy, scale, rollback, failure recovery,
+drain/offline moves, previews and database members. More regions never add replicas; with
+enough replicas copies spread over distinct selected regions first, then distinct nodes.
+
+Validation (422, `field: deployment_regions` or `deployment_regions[i]`): each entry is a
+lowercase region (`^[a-z][a-z0-9-]{0,31}$`), at most 16; duplicates are dropped keeping the
+first; a region that is not already saved on the service must be the label of at least one
+node. PATCH audits `service.update` with `meta.changes.deployment_regions: {old, new}`.
+
+Before saving a changed list PATCH evaluates the service in every environment. When a
+node-local volume, an external-access port, or a MongoDB/libSQL member is on a node outside
+the new list, PATCH answers **409 `data_migration_required`** and saves nothing:
+
+```json
+{"error": {"code": "data_migration_required", "field": "deployment_regions",
+  "message": "the service's data is on a node outside the selected regions",
+  "conflicts": [{"environment_id": "env_…", "environment_name": "production",
+    "kind": "volume", "node_name": "hk-1", "region": "hk",
+    "message": "volumes are on node hk-1 (region hk)"}]}}
+```
+
+`kind` is `volume`, `external_access` or `database_members`. Other changes are saved; the
+plan's `requirement` tells the client what applies them.
+
+`GET /orgs/{org}/regions` lists every non-empty node region: `workers` counts online,
+connected, in-service, uncordoned, isolated workers there and `available` is `workers > 0`.
+No node ids, names, addresses or other tenants' data. Sorted by region.
+
+Placement plan (`GET .../placement`, `POST .../placement/check`):
+
+```json
+{"environment_id": "env_…", "mode": "selected", "deployment_regions": ["us-west", "hk"],
+ "replicas": 2, "requirement": "redeploy",
+ "regions": [{"region": "us-west", "selected": true, "available": true, "instances": 0},
+             {"region": "hk", "selected": true, "available": true, "instances": 1},
+             {"region": "sg", "selected": false, "available": true, "instances": 1}],
+ "instances": [{"id": "ins_…", "state": "healthy", "node_name": "sg-1", "region": "sg",
+                "in_selection": false, "member": 0, "role": "primary"}],
+ "volume": {"node_name": "hk-1", "region": "hk", "in_selection": true},
+ "conflicts": [], "warnings": [{"code": "replicas_below_regions", "message": "…"}]}
+```
+
+- `mode`: `auto` (empty list) or `selected`.
+- `regions`: the selected regions in order, then other regions where instances of this
+  environment run (`""` for a node without a region). `instances` counts starting, healthy
+  and draining instances (members and proxies included).
+- `instances[]`: the environment's starting, healthy and draining instances. `node_name` and
+  `region` are those of the node it runs on (only nodes that hold this service's own
+  instances, volumes or members are ever named). `member`/`role` only for database members
+  and proxies (proxies have `role: proxy` and no `member`).
+- `volume`: the node of the service's volumes in this environment (the recorded volume node,
+  else the node its live instance runs on), `null` without one and for replicated databases,
+  whose members each keep their own volume (see `instances` and `conflicts`).
+- `requirement` over all environments: `none`, `redeploy` (stateless instances run outside:
+  deploy to apply), `replication` (replicated PostgreSQL/MySQL/Redis members run outside: the
+  next deployment adds in-region members, switches the primary over once and removes the
+  outside members; their volumes stay on their nodes; a user database still running as its
+  single pre-member copy counts that copy as member 0), `data_migration_required` (see above;
+  `conflicts` lists why).
+- `warnings[].code`: `replicas_below_regions` (fewer replicas than selected regions),
+  `volume_single_region` (a non-replicated service with volumes runs all copies on its volume
+  node whatever is selected), `region_unschedulable` (a selected region has no schedulable
+  worker now; message names it), `replication_member_limit` (moving members would need more
+  than five members at once, `replicas` + members outside; lower `replicas` first). The
+  requirement stays `replication` and the list is saved, but the deployment fails before
+  changing anything until `replicas` is lowered.
+
+Deployment errors from regions name the cause: no schedulable worker in the selected regions,
+no CPU room there, or a pin (volumes, external port, image present only on one node) on a node
+outside them. Nothing ever runs outside a non-empty list.
+
+The project Valkey (kv, queues, alarms) is not a service in CRUD; its list is set with
+`PUT /orgs/{org}/projects/{project}/capabilities/valkey/regions` (owner)
+`{deployment_regions: [...]}` → the capabilities shape, whose `valkey` adds
+`deployment_regions`. Same validation and 409 rule; a change queues the Valkey's deployment
+when the requirement is `redeploy` or `replication`. Audited `capability.valkey_regions`
+with `{deployment_regions, previous}`.
 
 Readiness hint codes (`check`), each with an English `message`:
 
@@ -422,21 +512,42 @@ application code from copying an explicitly supplied build variable into its out
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, retry_at?, created_at}` |
-| POST | `/orgs/{org}/services/{service}/domains` | member: `{environment_id, hostname}` → 201 domain. Hostname is lowercased; it must not be under the platform base domain (or `sslip.io` without one) unless it is the generated name; never the panel host, the Headscale or DERP host (422); unique across all orgs (409, `field: hostname`) |
+| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of domain views: `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, retry_at?, state, dns?, certificate?, created_at}` (below) |
+| POST | `/orgs/{org}/services/{service}/domains` | member: `{environment_id, hostname}` → 201 domain view. Hostname is lowercased; it must not be under the platform base domain (or `sslip.io` without one) unless it is the generated name; never the panel host, the Headscale or DERP host (422); unique across all orgs (409, `field: hostname`). A custom domain starts with `cert_status: "waiting_dns"`, `state: "verifying"` and `dns.expected` already filled; its first check runs within seconds. Without DNS verification (`--no-acme`) it starts `pending` without `dns`, as before |
 | DELETE | `/orgs/{org}/domains/{domain}` | member |
-| GET | `/orgs/{org}/services/{service}/domain-dns-targets` | public addresses of all online ingress nodes: `{items:[{type:"A"\|"AAAA",value,node}],next:""}` |
-| POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-check` | member: re-resolve DNS before retrying; `{status:"ok"\|"not_found"\|"mismatch"\|"error"\|"no_ingress",resolved:[],expected:[{type,value,node}],message}`. Both service and domain must belong to the current org/service. Does not place an ACME order synchronously; a successful check clears hostname failure backoff and wakes the serialized queue, which rechecks DNS and retains hourly order caps. No certificate manager → 503. |
+| GET | `/orgs/{org}/services/{service}/domain-dns-targets` | where any custom domain may point: `{items:[{type:"CNAME"\|"A"\|"AAAA",name:"",value,node?}],next:""}`: the CNAME target (when `--domain-cname-target` is set), then the public addresses of every ingress node (any status) and the configured extra addresses. `Cache-Control: no-store` |
+| POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-check` | member ("Refresh"): checks DNS now and returns the domain view with the new `dns`. Restarts the hostname's DNS recheck backoff; a passing result wakes the certificate queue. Never places an ACME order itself and never resets the ACME failure backoff (`retry_at`). A request within 5 s of the last check returns that check, and one made while a check of the hostname is running waits for that check's result. Rate-limited per user (20 per 5 minutes, shared with nothing else) → 429 with `Retry-After`. Both service and domain must belong to the current org/service (else 404); a generated/platform hostname → 422; no certificate manager → 503. Audited `domain.dns_check` (hostname, status, reason) |
 
-Custom domains start at `waiting_dns`. Before each custom HTTP-01 order (including renewals),
-all A/AAAA answers must match online ingress public addresses or recognized Cloudflare networks. Cloudflare answers additionally require a fresh HTTP-01-path proof of forwarding to this panel (`verification: "cloudflare_proxy"`; direct matches return `"direct"`). Merely recognizing a proxy address is insufficient. A correct A does not hide an
-incorrect AAAA; NXDOMAIN, lookup errors and missing ingress do not consume ACME orders.
-CNAME chains work through their resolved addresses. DNS-01 requests and generated platform
-certificates keep their own validation paths. `pending` means queued, `issuing` an active
-issuance, `deploying` signed but awaiting ingress confirmation, `issued` ready, and `failed`
-a failed attempt. `retry_at`, when available, is the next eligible attempt after backoff or an order cap. Failure backoff follows the hostname, so deleting/readding it preserves the
-failure reason; order-limit waits expose an explanation in `cert_error`. Rechecking DNS is
-available in every state and does not imply a certificate has already been submitted.
+`dns` (custom domains only; absent until the first check on domains made before this field):
+
+| Field | Meaning |
+|---|---|
+| `status` | `verifying` (not checked yet), `not_found`, `invalid`, `proxy_blocked`, `valid`, `proxied`, `error`, `exempt` (DNS-01 certificate, HTTP checks skipped). Only `valid` and `proxied` allow a first certificate order |
+| `reason` | stable code: `nxdomain`, `no_records`, `cname_dangling`, `mismatch`, `no_ingress`, `lookup_failed`, `challenge_blocked`, `https_redirect`, `unreachable`, `wrong_response` |
+| `verification` | how a pass was proven: `direct` (answers are ingress addresses), `cname` (chain reaches the CNAME target), `http_probe` (a fresh challenge fetched through the answers reached Berth: NAT, load balancer, another CDN), `proxy` (Cloudflare, proven the same way), `dns01` (exempt) |
+| `message` | English explanation of what was found versus expected and what to do |
+| `apex` | the hostname is a registrable domain (no CNAME possible; use A/AAAA or ALIAS/flattening) |
+| `expected` | records to create: `[{type:"CNAME"\|"A"\|"AAAA", name, value, node?}]`; `name` is relative to the registrable domain (`@` at the apex) |
+| `found` | what public resolvers returned: CNAME chain then addresses, same shape |
+| `warnings` | `[{code, message}]`: `aaaa_lookup_failed`/`a_lookup_failed` (one family failed, the other passes), `ipv6_unverified`, `https_redirect` (the path redirects to HTTPS but still reaches Berth), `system_resolver` (public resolvers unreachable) |
+| `checked_at`, `next_check_at` | last check and the next automatic one (failing: 10 s doubling to 1 h; passing: hourly) |
+
+`state` folds DNS and certificate status into what the UI shows: `verifying`, `pending_dns`
+(`dns.status` `not_found`), `invalid_configuration` (`invalid`, `proxy_blocked`),
+`issuing_certificate` (DNS passes or exempt; certificate `pending`/`issuing`/`deploying`, or
+`waiting_dns` until the queue picks it up), `certificate_active` (`cert_status: "issued"`; a
+`dns` that no longer passes is then a warning: the certificate keeps renewing) and `error`
+(`cert_status: "failed"` with `cert_error`, or `dns.status: "error"`).
+
+`cert_status`: `waiting_dns` (no order until DNS passes), `pending` queued, `issuing` an active
+issuance, `deploying` signed but awaiting ingress confirmation, `issued` ready, `failed` a failed
+attempt. `retry_at`, when available, is the next eligible ACME attempt after failure backoff or an
+order cap. Failure backoff follows the hostname, so deleting/re-adding it preserves the failure
+reason; order-limit waits expose an explanation in `cert_error`. A still valid certificate always
+renews regardless of DNS (a renewal while DNS does not reach Berth is audited as
+`domain.certificate_renewal_dns_warning`). DNS-01 requests and generated platform certificates
+keep their own validation paths. DNS status transitions are audited as `domain.dns_status`
+(actor empty; hostname, from, to, reason).
 
 
 Generated hostname of a service in an environment: `<service slug>-<env name>.<org slug>.<base_domain>`
@@ -839,7 +950,7 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | GET | `/nodes/{node}/metrics?since=` | admin: `{points: [node memory]}` oldest first, one per minute; `since` (RFC 3339) defaults to 1 h ago and is clamped to 7 days back; 422 `field: since` when it does not parse, 404 for an unknown node |
 | GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
-| PATCH | `/nodes/{node}` | admin: any of `{public_address, worker, builder, cordoned}` (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. Agents never write these. Returns the node |
+| PATCH | `/nodes/{node}` | admin: any of `{region, public_address, worker, builder, cordoned}`. `region`: lowercase label such as `hk` or `us-west` (`""` clears; audited `node.region`), used by geographic routing and service deployment regions; changing it moves nothing, the next placement uses it; (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. Agents never write these. Returns the node |
 | POST | `/nodes/{node}/drain` | admin: cordons the node, then queues a move (a `config` redeploy of the live image when it is in the registry) of every stateless service with an instance there. → `{moved: [item], blocked: [item]}`, item `{org_id, service_id, service_name, environment_id, reason?}`; `reason` of a blocked one is `volumes` (node-local data) or `external_access` (the database's external port is reserved there); they stay until their data is moved. Audited as `node.drain` (meta: counts). 503 without an orchestrator |
 | POST | `/nodes/{node}/offline` | admin, session/CSRF or platform-admin token: `{confirm: "exact node name"}` → 200 node with optional `offline_report`. Wrong name → 422 `field: confirm`; move already running, no other eligible worker, or last connected in-service ingress → 409. DNS must be moved separately. Cordons and moves workloads in the background, including supported stateful volumes; errors remain visible in node state/report. Audited `node.offline` |
 | POST | `/nodes/{node}/online` | admin: clears offline state and cordon; does not move services back. 409 while a move runs. Audited `node.online` |
@@ -874,7 +985,9 @@ agent's Hello and heartbeats; one per problem, currently: container network isol
 enforced (the agent is not root, iptables failed, or an older agent; the reason is appended),
 database external access allowlists not enforced (only on a node that publishes external
 ports; the reason is appended), the edge proxy of an ingress node not running (protected
-hostnames answer 503 there; the reason is appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
+hostnames answer 503 there; the reason is appended), the forwarder's dataplane process not
+answering (connections it carries stay open, route changes wait until it is back; the reason is
+appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
 and must not parse them.
 
 `memory` is the node's newest minute of node memory, `null` when it reported none in the last
@@ -1237,10 +1350,15 @@ Template image services automatically select the organization's saved pull crede
 exactly one matches the resolved image's registry host. No match means anonymous pull;
 multiple matches require an explicit choice (422 `registry_credentials.<compose name>`).
 `registry_credentials` overrides this per Compose service: an ID selects that credential,
-and an explicit empty string opts out of automatic matching. Matching is case-insensitive;
-Docker Hub short references match `docker.io` and become explicit Docker Hub references when
-credentials are attached. Both explicit and automatic attachment require an owner (403 for
-members), including dry runs. The ID is loaded through the organization store (missing or
+and an explicit empty string opts out of automatic matching. Registry hosts are compared
+canonically: case-insensitive, an explicit `:443` dropped, and Docker Hub's aliases
+(`docker.io`, `index.docker.io`, `registry-1.docker.io`, `registry.hub.docker.com`, short
+references) are one registry. An attached image is rewritten to name the registry exactly as
+the credential does (deployment compares them verbatim). An explicit choice of a credential
+requires an owner (403 for members), including dry runs. An automatic match for a member is
+not attached: the image is pulled anonymously (as before automatic matching) and `warnings`
+gets `{service, key: "registry_credentials", message}`; ambiguous matches are then not an
+error for members either. The ID is loaded through the organization store (missing or
 foreign IDs are 404), must match the image registry, and is persisted as
 `source.registry_credential_id` for later deployments and rollbacks. Unknown service names,
 non-image services and choices on Git templates are 422. Requests accept at most 64 choices.
@@ -1346,7 +1464,7 @@ production instance, not to the service config, and a change may recreate the da
 |---|---|---|
 | GET | `/orgs/{org}/services/{service}/connection?environment=` | viewer; database services only (422 otherwise); default production. Below |
 | POST | `/orgs/{org}/services/{service}/connection/reveal?environment=` | member (viewers 403; CSRF applies); database services only (422 otherwise); default production. The one place a variable value is returned (AGENTS.md rule 3). Below |
-| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?, tls_issuer?}` (`tls` optional, only `true`) → 200 below; database services only (422) |
+| PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?, tls_issuer?}` (`tls` optional, only `true`) → 200 below; database services only (422). Enabling it (or moving its node) while the database runs outside the service's non-empty `deployment_regions` → 409 `data_migration_required` with an `external_access` conflict and nothing saved: deploy first so the database moves into its regions |
 | GET | `/orgs/{org}/services/{service}/external-access/ca.pem` | member: public database TLS certificate as PEM, audited, no-store; 404 until issued (`self_signed`), or 404 `publicly_trusted` for `tls_issuer: "platform"` (its certificate chains to a public root; there is nothing to pin) |
 | POST | `/orgs/{org}/services/{service}/external-access/dns-check` | member: no body → `{host, expected: [ip], actual: [ip], ok}`. `tls_issuer: "platform"` only (422 otherwise); resolves the platform hostname and the database's own node (not an ingress node) and reports whether they overlap |
 
@@ -1457,7 +1575,8 @@ Service overview and project/service cards expose visit links only for a live de
   platform's nodes and their containers.
 - External access is TLS-only. PostgreSQL, MySQL and Redis (any replica count) publish the
   port on a TLS-only listener of the database proxy (container port 6432, 3307, 6380), next to
-  the plaintext listener internal clients keep; MongoDB and libSQL have none, so enabling them
+  the plaintext listener internal clients keep (a replicated Redis whose nodes' agents forward it
+  has no proxy: the agent dataplane of the external-port node serves the TLS port on the host); MongoDB and libSQL have none, so enabling them
   is 422 `field: enabled`. At panel startup, live legacy plaintext port holds are sent a close
   request and supported engines get a TLS redeploy; unsupported engines are disabled and
   redeployed without external publication. A failed or unreachable close remains unconfirmed
@@ -1468,7 +1587,8 @@ Service overview and project/service cards expose visit links only for a live de
   allowlist and certificate can be prepared before exposure. Certificates are self-signed trust
   anchors limited by name constraints to the public host/IP, with the private key sealed at rest
   and delivered only over mTLS. Connection URL templates and revealed external URLs always select
-  verified TLS. TLS terminates at PgBouncer, ProxySQL or HAProxy; the hop to the database member
+  verified TLS. TLS terminates at PgBouncer, ProxySQL, HAProxy or, for a replicated Redis in forwarder mode, the
+  node agent's dataplane; the hop to the database member
   stays plaintext inside the isolated environment network. Certificates are refreshed on
   config/redeploy when the host changes or expiry is within 30 days, without a periodic renewal
   scheduler; a public address change takes effect at the next deployment. Clients must download
@@ -1500,7 +1620,10 @@ Service overview and project/service cards expose visit links only for a live de
   applied without a restart (`allowlist_applied: true`); when the node cannot be reached a
   redeploy is queued instead. A port that is turned off or moved is closed on the running
   container at once (`state: closing`, above). Turning access back on while the old container
-  still has a proven TLS listener reopens it there with the current list. A legacy plaintext
+  still has a proven TLS listener reopens it there with the current list. For a port the agent
+  dataplane serves (no container holds it) the change goes out with the node's east-west set:
+  `allowlist_applied` reports whether it reached the node (on failure a redeploy is queued), and
+  turning it off or moving it removes the listener at once, with no `closing` state. A legacy plaintext
   hold stays closing and queues replacement even if its host port matches the requested port;
   publications without hold metadata require replacement instead of a live reopen. Warning codes: `redeploy_queued`,
   `not_deployed` (the port opens on the first deployment), `open_to_all`,

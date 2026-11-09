@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,8 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/agent/docker"
 )
 
 // Where the official HAProxy image reads its config (its CMD).
@@ -224,4 +227,39 @@ func (d DockerAPI) Remove(ctx context.Context, id string) error {
 		return fmt.Errorf("remove proxy: %w", err)
 	}
 	return nil
+}
+
+// BerthContainers lists containers labelled berth.managed=1 (instances, jobs, networks' system
+// helpers) with their networks and published TCP ports.
+func (d DockerAPI) BerthContainers(ctx context.Context) ([]BerthContainer, error) {
+	res, err := d.Client.ContainerList(ctx, client.ContainerListOptions{
+		All: true, Filters: client.Filters{}.Add("label", docker.LabelManaged+"=1"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list containers: %w", err)
+	}
+	out := make([]BerthContainer, 0, len(res.Items))
+	for _, c := range res.Items {
+		bc := BerthContainer{
+			ID: c.ID, Labels: c.Labels, IPs: map[string]netip.Addr{},
+			// A restarting container is about to run again with the same resolver settings.
+			Running: c.State == container.StateRunning || c.State == container.StateRestarting,
+		}
+		if c.NetworkSettings != nil {
+			for name, ep := range c.NetworkSettings.Networks {
+				bc.Networks = append(bc.Networks, name)
+				if ep != nil && ep.IPAddress.IsValid() && ep.IPAddress.Unmap().Is4() {
+					bc.IPs[name] = ep.IPAddress.Unmap()
+				}
+			}
+			sort.Strings(bc.Networks)
+		}
+		for _, p := range c.Ports {
+			if p.Type == "tcp" && p.PublicPort != 0 {
+				bc.Ports = append(bc.Ports, PortBinding{HostIP: p.IP, HostPort: p.PublicPort, ContainerPort: p.PrivatePort})
+			}
+		}
+		out = append(out, bc)
+	}
+	return out, nil
 }

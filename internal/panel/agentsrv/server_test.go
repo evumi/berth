@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -599,4 +600,100 @@ func TestPreviewBuildCapabilityHelloAndReconnect(t *testing.T) {
 			t.Fatal("disconnected capability retained")
 		}
 	}
+}
+
+func TestDBForwarderCapabilityAndLegacyResolvers(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	token, _, _, _ := h.srv.CreateJoinToken(ctx, false, "u")
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := h.srv.Registry()
+	for _, supported := range []bool{true, false} {
+		a, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", DbForwarder: supported})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "capability from current Hello", func() bool {
+			return reg.Connected(e.id) && reg.SupportsDBForwarder(e.id) == supported
+		})
+		// Before the connection's first heartbeat the legacy state is unknown.
+		if _, known := reg.LegacyResolvers(e.id); known {
+			t.Fatal("legacy resolvers known before a heartbeat")
+		}
+		for _, envs := range [][]*agentpb.LegacyResolverEnv{
+			{{EnvId: "env_a", InstanceIds: []string{"ins_1"}, Containers: 2}},
+			nil, // the latest heartbeat wins: no legacy containers any more
+		} {
+			if err := a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: &agentpb.Heartbeat{
+				AtUnix: time.Now().Unix(), LegacyResolvers: envs}}}); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, "legacy resolvers", func() bool {
+				got, known := reg.LegacyResolvers(e.id)
+				if !known || len(got) != len(envs) {
+					return false
+				}
+				return len(envs) == 0 || (got[0].GetEnvId() == "env_a" && got[0].GetContainers() == 2)
+			})
+		}
+		// The agent could not list its containers: unknown, not "none".
+		if err := a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: &agentpb.Heartbeat{
+			AtUnix: time.Now().Unix(), LegacyResolversUnknown: true}}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "legacy resolvers unknown", func() bool { _, known := reg.LegacyResolvers(e.id); return !known })
+		a.cancel()
+		waitFor(t, "disconnect", func() bool { return !reg.Connected(e.id) })
+		if reg.SupportsDBForwarder(e.id) {
+			t.Fatal("disconnected capability retained")
+		}
+		if _, known := reg.LegacyResolvers(e.id); known {
+			t.Fatal("disconnected legacy state retained")
+		}
+	}
+}
+
+func TestDataplaneDownWarning(t *testing.T) {
+	h := newHarness(t, Config{})
+	ctx := context.Background()
+	token, _, _, _ := h.srv.CreateJoinToken(ctx, false, "u")
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := h.srv.Registry()
+	a, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", DbForwarder: true, DbForwarderExternalTls: true,
+		Dataplane: &agentpb.DataplaneStatus{Up: true, Version: "v99.0.0", Pid: 42}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "capability", func() bool { return reg.SupportsDBForwarderExternalTLS(e.id) })
+	if reg.DataplaneDown(e.id) {
+		t.Fatal("down while up")
+	}
+	warned := func(want bool) func() bool {
+		return func() bool {
+			n, err := h.st.System().Node(ctx, e.id)
+			if err != nil {
+				return false
+			}
+			has := slices.ContainsFunc(n.Warnings, func(w string) bool {
+				return strings.HasPrefix(w, WarnDataplaneDown) && strings.Contains(w, "connection refused")
+			})
+			return has == want && reg.DataplaneDown(e.id) == want
+		}
+	}
+	send := func(dp *agentpb.DataplaneStatus) {
+		if err := a.stream.Send(&agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: &agentpb.Heartbeat{
+			AtUnix: time.Now().Unix(), Dataplane: dp}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(&agentpb.DataplaneStatus{Up: false, Error: "dial unix: connection refused", DownSinceUnix: time.Now().Unix()})
+	waitFor(t, "warning", warned(true))
+	send(&agentpb.DataplaneStatus{Up: true, Pid: 43})
+	waitFor(t, "warning cleared", warned(false))
 }

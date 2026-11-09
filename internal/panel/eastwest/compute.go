@@ -4,6 +4,7 @@
 package eastwest
 
 import (
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -25,6 +26,49 @@ type Input struct {
 	Environments map[string]core.Environment
 	// Nodes are the nodes to compute for (the connected ones).
 	Nodes []string
+	// Forwarder are the nodes whose agent advertises Hello.db_forwarder: they also get a
+	// ProxiedService.redis route for every replicated Redis/Valkey of their environments.
+	Forwarder map[string]bool
+	// Redis describes replicated Redis/Valkey databases by redisKey(service, environment): the
+	// recorded primary and the probe credentials. Missing: primary 0, no probe.
+	Redis map[string]RedisInfo
+	// ExternalTLS are the forwarder nodes whose dataplane serves external TLS ports
+	// (Hello.db_forwarder_external_tls).
+	ExternalTLS map[string]bool
+}
+
+// RedisInfo is what the forwarder route of a replicated Redis/Valkey needs besides its members.
+type RedisInfo struct {
+	Primary int // the recorded primary's ordinal
+	// ProbePassword is core.RedisProbePassword of the database password ("": unknown, no probe).
+	ProbePassword string
+	// External is the database's external TLS port when the dataplane of its node serves it
+	// (no container publishes it); nil: none.
+	External *ExternalInfo
+}
+
+// ExternalInfo is a database external port for the dataplane (RedisRoute.external).
+type ExternalInfo struct {
+	Node       string
+	Port       int
+	AllowCIDRs []string
+	CertPEM    []byte
+	KeyPEM     []byte // memory only
+}
+
+func redisKey(serviceID, envID string) string { return serviceID + "|" + envID }
+
+// redisReplicated reports whether sv gets forwarder routes: a replicated Redis or Valkey.
+func redisReplicated(sv *core.Service) bool {
+	return databases.Replicated(sv) && sv.Source.DatabaseKind == "redis"
+}
+
+// redisMember is one live member container of a replicated Redis/Valkey.
+type redisMember struct {
+	ordinal int
+	node    string
+	state   core.InstanceState
+	addr    netip.AddrPort
 }
 
 type envKey struct{ org, env string }
@@ -48,13 +92,16 @@ func peerReachable(i core.Instance) bool {
 // aliases are the names an instance is dialled by in its environment: the service slug, except
 // for a clustered database, whose members are dialled by their member alias and whose proxies
 // carry the slug. While no proxy of it is live (a single-copy database being migrated to
-// members), its members carry the slug too, as MongoDB members always do.
+// members), its members carry the slug too, as MongoDB members always do; a replicated Redis's
+// never do (forwarder mode has no proxy, and only the master may get the slug's clients).
 func aliases(sv *core.Service, i core.Instance, proxied bool) []string {
 	if !databases.Replicated(sv) || i.Member == databases.ProxyMember {
 		return []string{sv.Slug}
 	}
 	a := []string{databases.MemberAlias(sv.Slug, i.Member)}
-	if !proxied {
+	// A replicated Redis's members never carry the slug: an envproxy would balance clients over
+	// replicas too (READONLY). Without a proxy only the agents' forwarders reach it by the slug.
+	if !proxied && !redisReplicated(sv) {
 		a = append(a, sv.Slug)
 	}
 	return a
@@ -83,6 +130,10 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		// alias -> container port -> instance -> addr: further ports of member aliases
 		// (Instance.ExtraBackends, a D2 member's replication port).
 		extra map[string]map[int]map[string]netip.AddrPort
+		// redis: replicated Redis/Valkey slugs -> service ID and live members (loopback
+		// addresses included: they are dialable on their own node).
+		redis        map[string]string
+		redisMembers map[string][]redisMember
 	}
 	envs := map[envKey]*envData{}
 	proxied := map[string]bool{} // service|env -> a database proxy is live
@@ -107,7 +158,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		if e == nil {
 			e = &envData{serviceID: map[string]string{}, instance: map[string]bool{}, project: sv.ProjectID, present: map[string]bool{}, local: map[string]map[string]bool{},
 				backends: map[string]map[string]netip.AddrPort{}, nodeOf: map[string]map[netip.AddrPort]string{}, port: map[string]int{},
-				extra: map[string]map[int]map[string]netip.AddrPort{}}
+				extra: map[string]map[int]map[string]netip.AddrPort{}, redis: map[string]string{}, redisMembers: map[string][]redisMember{}}
 			envs[k] = e
 		}
 		if sv.ProjectID != e.project {
@@ -122,6 +173,12 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			continue
 		}
 		ap, err := netip.ParseAddrPort(i.BackendAddr)
+		if redisReplicated(&sv) {
+			e.redis[sv.Slug] = sv.ID
+			if err == nil && !ap.Addr().IsUnspecified() && i.Member != databases.ProxyMember && peerReachable(i) {
+				e.redisMembers[sv.Slug] = append(e.redisMembers[sv.Slug], redisMember{ordinal: i.Member, node: i.NodeID, state: i.State, addr: ap})
+			}
+		}
 		if err != nil || ap.Addr().IsLoopback() || ap.Addr().IsUnspecified() {
 			continue // a loopback address is not reachable from another node
 		}
@@ -249,6 +306,9 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				}
 				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, ExtraPorts: extra, Instance: e.instance[id]})
 			}
+			if in.Forwarder[node] {
+				ps = withRedisRoutes(ps, node, k.env, e.redis, e.redisMembers, in)
+			}
 			if len(ps) == 0 {
 				continue
 			}
@@ -264,4 +324,88 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 		}
 	}
 	return out
+}
+
+// withRedisRoutes gives a forwarder node a ProxiedService.redis route for every replicated
+// Redis/Valkey of the environment, also where a proxy or member of it runs locally (the slug no
+// longer needs a container there). An entry the legacy computation already made keeps its
+// backends (what the node's HAProxy envproxy serves to containers created before the agent
+// resolver); one it did not make (a local proxy or member, or nothing on another node) gets
+// none, as before.
+func withRedisRoutes(ps []*agentpb.ProxiedService, node, envID string, redis map[string]string, members map[string][]redisMember, in Input) []*agentpb.ProxiedService {
+	for _, slug := range slices.Sorted(maps.Keys(redis)) {
+		svID := redis[slug]
+		sv := in.Services[svID]
+		info := in.Redis[redisKey(svID, envID)]
+		route := redisRoute(node, info, members[slug])
+		if route == nil {
+			continue
+		}
+		if x := info.External; x != nil && x.Node == node && in.ExternalTLS[node] {
+			route.External = &agentpb.ExternalTLSListener{Port: int32(x.Port), AllowCidrs: slices.Clone(x.AllowCIDRs),
+				CertPem: slices.Clone(x.CertPEM), KeyPem: slices.Clone(x.KeyPEM)}
+		}
+		idx := slices.IndexFunc(ps, func(p *agentpb.ProxiedService) bool { return p.GetAlias() == slug })
+		if idx < 0 {
+			ps = append(ps, &agentpb.ProxiedService{Alias: slug, ServiceId: svID, DnsLabel: sv.DNSLabel, Port: int32(sv.Port)})
+			idx = len(ps) - 1
+		}
+		ps[idx].Redis = route
+	}
+	sort.SliceStable(ps, func(a, b int) bool { return ps[a].GetAlias() < ps[b].GetAlias() })
+	return ps
+}
+
+// redisRoute lists the members node can dial (a loopback address only on its own node), the
+// recorded primary first, then by ordinal; a member being replaced may have two containers,
+// the serving one first. nil when node can dial none.
+func redisRoute(node string, info RedisInfo, ms []redisMember) *agentpb.RedisRoute {
+	rank := func(s core.InstanceState) int {
+		switch s {
+		case core.InstanceHealthy:
+			return 0
+		case core.InstanceStarting:
+			return 1
+		}
+		return 2
+	}
+	var dial []redisMember
+	for _, m := range ms {
+		if m.addr.Addr().IsLoopback() && m.node != node {
+			continue
+		}
+		dial = append(dial, m)
+	}
+	sort.SliceStable(dial, func(a, b int) bool {
+		pa, pb := dial[a].ordinal == info.Primary, dial[b].ordinal == info.Primary
+		if pa != pb {
+			return pa
+		}
+		if dial[a].ordinal != dial[b].ordinal {
+			return dial[a].ordinal < dial[b].ordinal
+		}
+		if ra, rb := rank(dial[a].state), rank(dial[b].state); ra != rb {
+			return ra < rb
+		}
+		return dial[a].addr.Compare(dial[b].addr) < 0
+	})
+	r := &agentpb.RedisRoute{}
+	seen := map[netip.AddrPort]bool{}
+	for _, m := range dial {
+		if seen[m.addr] {
+			continue
+		}
+		seen[m.addr] = true
+		r.Members = append(r.Members, m.addr.String())
+		if m.ordinal == info.Primary && r.Primary == "" {
+			r.Primary = m.addr.String()
+		}
+	}
+	if len(r.Members) == 0 {
+		return nil
+	}
+	if info.ProbePassword != "" {
+		r.Probe = &agentpb.RedisProbe{User: core.RedisProbeUser, Password: info.ProbePassword}
+	}
+	return r
 }

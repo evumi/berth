@@ -170,11 +170,20 @@ func TestStorageCustomAPIEndpoints(t *testing.T) {
 	}
 	w.owner.must(409, "POST", base+"/domains", map[string]string{"kind": "endpoint", "hostname": domain.Hostname}, nil)
 	w.owner.must(409, "PUT", base+"/endpoint", map[string]string{"domain_id": domain.ID}, nil)
+	// The certificate gate's verifier has its own backoff: the storage DNS check restarts it.
+	cm, chk, _ := fakeDNSManager(h)
+	prevCerts := h.s.d.Certs
+	h.s.d.Certs = cm
+	chk.answer(core.DomainDNS{Status: core.DomainDNSValid, Verification: "direct", Message: "Reaches Berth."})
 	var dns paneldomain.DNSResult
 	w.owner.must(200, "POST", base+"/domains/"+domain.ID+"/dns-check", nil, &dns)
 	if dns.Status != "ok" || dns.Domain != domain.Hostname {
 		t.Fatalf("wrong DNS result: %+v", dns)
 	}
+	if chk.count() != 1 || cm.DomainDNSState(domain) == nil || cm.DomainDNSState(domain).Status != core.DomainDNSValid {
+		t.Fatalf("the certificate gate was not re-checked: %d checks, state %+v", chk.count(), cm.DomainDNSState(domain))
+	}
+	h.s.d.Certs = prevCerts
 	w.owner.must(404, "POST", base+"/domains/"+w.domain+"/dns-check", nil, nil)
 	domain.CertStatus = "issued"
 	must(t, h.db.Org(w.orgA).UpdateDomain(ctx, &domain))

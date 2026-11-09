@@ -36,6 +36,10 @@ type Options struct {
 	Pulls *PullLedger
 	// JobStateDir stores non-secret receipts for recoverable one-off jobs. Empty disables them.
 	JobStateDir string
+	// Resolver returns the resolver of a container about to be created on an environment
+	// network (the agent forwarder's DNS, eastwest.Manager.ContainerResolver); nil keeps
+	// Docker's defaults (a legacy container, no berth.resolver label).
+	Resolver func(ctx context.Context, network string) *ContainerResolver
 }
 
 // Runtime is safe for concurrent use.
@@ -45,6 +49,7 @@ type Runtime struct {
 	log       *slog.Logger
 	extra     map[string]string
 	pulls     *PullLedger
+	resolver  func(ctx context.Context, network string) *ContainerResolver
 
 	locks keyedMutex
 	ports portPicks
@@ -64,6 +69,14 @@ type Runtime struct {
 	jobState  *jobJournal
 	jobStop   context.CancelFunc
 	jobDone   chan struct{}
+}
+
+// containerDNS asks Options.Resolver for a container's resolver on network.
+func (r *Runtime) containerDNS(ctx context.Context, network string) *ContainerResolver {
+	if r.resolver == nil || network == "" {
+		return nil
+	}
+	return r.resolver(ctx, network)
 }
 
 // New connects to the Docker daemon from the environment (DOCKER_HOST or the default socket)
@@ -94,7 +107,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		pulls = NewPullLedger("", log)
 	}
 	r := &Runtime{
-		cli: cli, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls,
+		cli: cli, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
 		redact: map[string][]string{}, prev: map[string]cpuSample{},
 	}
 	if opts.JobStateDir != "" {
@@ -389,6 +402,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 		return "", false, fmt.Errorf("the image does not declare the %s DuckDB writer protocol in its %s label", w, WriterLabel)
 	}
 	opts := createOptions(req, r.backendIP, runtime)
+	withResolver(&opts, r.containerDNS(ctx, req.GetNetwork()))
 	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {
 		if i < len(hostPorts) {
 			pinBackendPort(&opts, cp, hostPorts[i])

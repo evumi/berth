@@ -149,7 +149,7 @@ Installation results:
 | `/var/lib/berth/agent` | Local node identity, routes, and runtime state |
 | `/etc/berth/install.env` | Non-secret installation options retained across reruns |
 | `/etc/berth/panel.env`, `agent.env` | systemd environment files; permissions should be 0600 |
-| `berth-panel.service`, `berth-agent.service` | System services |
+| `berth-panel.service`, `berth-agent.service`, `berth-dataplane.service` | System services (the dataplane holds the agent forwarder's connections; see §11) |
 | `berth-traefik` | Local ingress container |
 
 ### 3.3 Initialization and health checks
@@ -165,13 +165,13 @@ Open `http://127.0.0.1:17000` to initialize the first account and organization. 
 Verify the control node:
 
 ```sh
-systemctl is-active berth-panel berth-agent
+systemctl is-active berth-panel berth-agent berth-dataplane
 curl -fsS http://127.0.0.1:7000/api/v1/healthz
 sudo docker ps --filter name=berth-traefik
-sudo journalctl -u berth-panel -u berth-agent --since '10 minutes ago' --no-pager
+sudo journalctl -u berth-panel -u berth-agent -u berth-dataplane --since '10 minutes ago' --no-pager
 ```
 
-Expected: both services are active, healthz succeeds, Traefik is running, and the local node appears online with ingress and runtime roles. Redact logs before sharing; do not export environment or key files.
+Expected: the three services are active, healthz succeeds, Traefik is running, and the local node appears online with ingress and runtime roles. Redact logs before sharing; do not export environment or key files.
 
 ## 4. Panel domain and CLI authorization
 
@@ -408,8 +408,8 @@ Generate commands with `berth node join-token` for ordinary nodes or `berth node
 Check the node:
 
 ```sh
-systemctl is-active docker berth-agent
-sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
+systemctl is-active docker berth-agent berth-dataplane
+sudo journalctl -u berth-agent -u berth-dataplane --since '10 minutes ago' --no-pager
 # Ingress nodes only:
 sudo docker ps --filter name=berth-traefik
 ```
@@ -743,6 +743,36 @@ An AI handover must include the actual version/source, node IDs/roles/IPs/domain
 Installer reruns read `/etc/berth/install.env` and rewrite `BERTH_PANEL_ARGS` / `BERTH_AGENT_ARGS`. Put custom flags in the corresponding `BERTH_*_EXTRA_ARGS`, and independent secrets on their own environment lines. Back up files, preserve permissions, and merge rather than overwrite. A systemd EnvironmentFile is not an arbitrary shell script to `source`.
 
 Restart the corresponding service after editing its environment. After unit/drop-in changes, run `systemctl daemon-reload` first. Wait for active builds before restarting an agent; observe reconnection after panel restarts or Headscale/registry changes. Installer-based upgrades and repairs affect service processes, so do not run them concurrently without checking current state.
+
+### The dataplane (`berth-dataplane.service`)
+
+The agent forwarder's listeners, forwarded connections (east-west traffic, replicated Redis)
+and the external TLS ports of replicated Redis live in `berth-agent dataplane`, a unit of its
+own. Restarting, upgrading or stopping `berth-agent` does not touch it, so those connections
+survive agent restarts and self-updates; the agent upgrades the dataplane in place when the
+binary changed (connections are handed over; external TLS sessions reconnect once).
+`systemctl restart berth-dataplane` (or a crash) closes every forwarded connection; clients
+reconnect within a few seconds. Do not restart it for maintenance. The installer starts it and
+never restarts it. `--forwarder off` on the agent empties it (the rollback to HAProxy
+envproxies); to go back by hand to an agent binary older than the dataplane, first run
+`systemctl disable --now berth-dataplane`, `rm /etc/systemd/system/berth-dataplane.service` and
+`systemctl daemon-reload` (`berth-agent.service` has `Wants=berth-dataplane.service`, which would
+start a disabled unit again at boot, with a binary that has no dataplane). A node whose dataplane
+does not answer shows a warning on the Nodes page.
+
+### Rolling back to a version without the dataplane (v0.1.12)
+
+An older panel never restarts the Redis proxies this version retired. Roll back in this order:
+
+1. Add `--forwarder off` to `BERTH_AGENT_EXTRA_ARGS` on every node and restart `berth-agent`.
+2. Wait until every replicated Redis runs its HAProxy proxies again. The panel queues a
+   redeploy of each one within a few minutes; check its deployments.
+3. On each node, run `systemctl disable --now berth-dataplane`,
+   `rm /etc/systemd/system/berth-dataplane.service` and `systemctl daemon-reload`.
+4. Downgrade the panel, then the agents.
+
+Rolling the panel back first leaves each replicated Redis without a route or name until it is
+redeployed by hand.
 
 ### Upgrades and offline installation
 

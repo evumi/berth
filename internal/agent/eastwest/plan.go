@@ -77,6 +77,50 @@ type Service struct {
 	// Instance: the alias of one instance, which changes with every deployment. It gets a
 	// container of its own (InstanceProxyName), so its churn never restarts another alias.
 	Instance bool
+	// Redis: the agent forwarder follows the member reporting role:master on Port (HAProxy
+	// envproxies never see it; they use Backends, which may be empty).
+	Redis *RedisRoute
+}
+
+// RedisRoute is a replicated Redis/Valkey route (ProxiedService.redis), validated.
+type RedisRoute struct {
+	Members []netip.AddrPort // the panel's order, recorded primary first
+	Primary netip.AddrPort   // zero: unknown
+	// User and Password authenticate the forwarder's ROLE probes. Memory only: the state file
+	// never holds them (saveLocked strips them).
+	User, Password string
+	// External is the database's external TLS port on this node (RedisRoute.external); nil:
+	// none here.
+	External *ExternalListener
+}
+
+// ExternalListener is a database external port the dataplane serves with TLS on every host
+// address (ARCHITECTURE §14).
+type ExternalListener struct {
+	Port   uint16
+	Allow  []netip.Prefix // empty: every address, unless Closed
+	Closed bool
+	// CertPEM and KeyPEM are memory only (the state file has neither the key nor, after a
+	// restart, anything to serve until the panel pushes it again; the dataplane keeps its own).
+	CertPEM, KeyPEM []byte
+}
+
+// maxExternalPEM bounds a certificate chain or key.
+const maxExternalPEM = 64 << 10
+
+// names are the DNS names clients use for s, in the order of its proxy's network aliases.
+func (s Service) names() []string {
+	out := []string{s.Alias}
+	if s.EnvironmentHostname != "" && s.EnvironmentHostname != s.Hostname && s.EnvironmentHostname != s.LegacyHostname {
+		out = append(out, s.EnvironmentHostname)
+	}
+	if s.Hostname != "" {
+		out = append(out, s.Hostname)
+	}
+	if s.LegacyHostname != "" && s.LegacyHostname != s.Hostname {
+		out = append(out, s.LegacyHostname)
+	}
+	return out
 }
 
 // Listener is one extra port of a Service and where it forwards.
@@ -111,16 +155,7 @@ type Proxy struct {
 func (p Proxy) Aliases() []string {
 	var out []string
 	for _, s := range p.Services {
-		out = append(out, s.Alias)
-		if s.EnvironmentHostname != "" && s.EnvironmentHostname != s.Hostname && s.EnvironmentHostname != s.LegacyHostname {
-			out = append(out, s.EnvironmentHostname)
-		}
-		if s.Hostname != "" {
-			out = append(out, s.Hostname)
-		}
-		if s.LegacyHostname != "" && s.LegacyHostname != s.Hostname {
-			out = append(out, s.LegacyHostname)
-		}
+		out = append(out, s.names()...)
 	}
 	return out
 }
@@ -185,7 +220,40 @@ func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) { return PlanKeep(req, 
 // whose aliases change is recreated with a new address, so one alias leaving or joining must
 // not move the others.
 func PlanKeep(req *agentpb.ApplyEnvProxies, keep Placement) ([]Proxy, error) {
+	envs, err := parseRequest(req)
+	if err != nil {
+		return nil, err
+	}
 	var out []Proxy
+	for _, e := range envs {
+		// HAProxy forwards only listed backends; a Redis route without them is the forwarder's.
+		var svcs []Service
+		for _, s := range e.Services {
+			if len(s.Backends) > 0 {
+				svcs = append(svcs, s)
+			}
+		}
+		if len(svcs) == 0 {
+			continue
+		}
+		out = append(out, slots(e.ID, e.Network, e.Labels, svcs, keep[e.ID])...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// parsedEnv is one validated environment of a request: services with backends or a Redis
+// route, sorted by alias.
+type parsedEnv struct {
+	ID, Network string
+	Labels      map[string]string
+	Services    []Service
+}
+
+// parseRequest validates a request. Services with neither backends nor Redis members are
+// dropped (nothing to forward to).
+func parseRequest(req *agentpb.ApplyEnvProxies) ([]parsedEnv, error) {
+	var out []parsedEnv
 	seenEnv := map[string]bool{}
 	for _, e := range req.GetEnvs() {
 		envID := e.GetEnvId()
@@ -271,7 +339,11 @@ func PlanKeep(req *agentpb.ApplyEnvProxies, keep Placement) ([]Proxy, error) {
 			if err != nil {
 				return nil, err
 			}
-			if len(backends) == 0 {
+			redis, err := parseRedis(envID, alias, s.GetRedis())
+			if err != nil {
+				return nil, err
+			}
+			if len(backends) == 0 && redis == nil {
 				continue
 			}
 			if len(s.GetExtraPorts()) > docker.MaxExtraPorts {
@@ -296,16 +368,77 @@ func PlanKeep(req *agentpb.ApplyEnvProxies, keep Placement) ([]Proxy, error) {
 				}
 			}
 			sort.Slice(extra, func(i, j int) bool { return extra[i].Port < extra[j].Port })
-			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Extra: extra, Instance: s.GetInstance()})
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Extra: extra, Instance: s.GetInstance(), Redis: redis})
 		}
 		if len(svcs) == 0 {
 			continue
 		}
 		sort.Slice(svcs, func(i, j int) bool { return svcs[i].Alias < svcs[j].Alias })
-		out = append(out, slots(envID, e.GetNetwork(), labels, svcs, keep[envID])...)
+		out = append(out, parsedEnv{ID: envID, Network: e.GetNetwork(), Labels: labels, Services: svcs})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// maxProbeCredential bounds the probe user and password (they go into an AUTH command).
+const maxProbeCredential = 256
+
+// parseRedis validates a Redis route: members like backends but in the panel's order (the
+// recorded primary first), the primary one of them. nil: no route (or no members).
+func parseRedis(envID, alias string, r *agentpb.RedisRoute) (*RedisRoute, error) {
+	if r == nil || len(r.GetMembers()) == 0 {
+		return nil, nil
+	}
+	if len(r.GetMembers()) > maxBackends {
+		return nil, invalid("environment %s: %s: more than %d Redis members", envID, alias, maxBackends)
+	}
+	out := &RedisRoute{User: r.GetProbe().GetUser(), Password: r.GetProbe().GetPassword()}
+	if len(out.User) > maxProbeCredential || len(out.Password) > maxProbeCredential ||
+		strings.ContainsAny(out.User, " \r\n\x00") || strings.ContainsAny(out.Password, "\r\n\x00") {
+		return nil, invalid("environment %s: %s: Redis probe credentials", envID, alias)
+	}
+	seen := map[netip.AddrPort]bool{}
+	for _, m := range r.GetMembers() {
+		ap, err := parseAddrPort(m)
+		if err != nil {
+			return nil, invalid("environment %s: %s: Redis member %q", envID, alias, m)
+		}
+		if !seen[ap] {
+			seen[ap] = true
+			out.Members = append(out.Members, ap)
+		}
+	}
+	if p := r.GetPrimary(); p != "" {
+		ap, err := parseAddrPort(p)
+		if err != nil || !seen[ap] {
+			return nil, invalid("environment %s: %s: Redis primary %q is not a member", envID, alias, p)
+		}
+		out.Primary = ap
+	}
+	if x := r.GetExternal(); x != nil {
+		// The same rules as a container's external port (range, reserved ports, prefixes).
+		if err := docker.ValidateExternalPorts([]*agentpb.ExternalPort{{HostPort: x.GetPort(), ContainerPort: x.GetPort(), AllowCidrs: x.GetAllowCidrs()}}); err != nil {
+			return nil, invalid("environment %s: %s: external port: %v", envID, alias, err)
+		}
+		if len(x.GetCertPem()) > maxExternalPEM || len(x.GetKeyPem()) > maxExternalPEM {
+			return nil, invalid("environment %s: %s: external TLS certificate too large", envID, alias)
+		}
+		l := &ExternalListener{Port: uint16(x.GetPort()), Closed: x.GetClosed(), CertPEM: x.GetCertPem(), KeyPEM: x.GetKeyPem()}
+		for _, c := range x.GetAllowCidrs() {
+			pf, _ := docker.ParseAllowCIDR(c) // validated above
+			l.Allow = append(l.Allow, pf)
+		}
+		out.External = l
+	}
+	return out, nil
+}
+
+// parseAddrPort accepts IP:port with a port and a specified, zone-free address.
+func parseAddrPort(s string) (netip.AddrPort, error) {
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil || ap.Port() == 0 || !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Zone() != "" {
+		return netip.AddrPort{}, errors.New("invalid address")
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
 // parseBackends validates, normalizes, deduplicates and sorts backend addresses.
@@ -313,11 +446,10 @@ func parseBackends(envID, alias string, in []string) ([]netip.AddrPort, error) {
 	seen := map[netip.AddrPort]bool{}
 	var out []netip.AddrPort
 	for _, b := range in {
-		ap, err := netip.ParseAddrPort(b)
-		if err != nil || ap.Port() == 0 || !ap.Addr().IsValid() || ap.Addr().IsUnspecified() || ap.Addr().Zone() != "" {
+		ap, err := parseAddrPort(b)
+		if err != nil {
 			return nil, invalid("environment %s: %s: backend %q", envID, alias, b)
 		}
-		ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 		if !seen[ap] {
 			seen[ap] = true
 			out = append(out, ap)
@@ -407,7 +539,8 @@ func sortedSlots(m map[int]*Proxy) []int {
 //
 // TCP mode, round robin, a 2 s connect timeout and two retries that redispatch to another
 // backend; active TCP checks every 3 s take a dead backend out after two failures and put it
-// back after one success.
+// back after one success. No client or server timeout: an idle connection (SUBSCRIBE, BLPOP 0)
+// stays open; TCP keepalive on both sides (idle 30 s, interval 10 s, 3 probes) finds dead peers.
 func (p Proxy) Config() []byte {
 	var b strings.Builder
 	b.WriteString("# Generated by berth-agent for environment " + p.EnvID + "; do not edit.\n")
@@ -420,9 +553,15 @@ defaults
     log global
     option dontlognull
     timeout connect 2s
-    timeout client 1h
-    timeout server 1h
     timeout check 2s
+    option clitcpka
+    option srvtcpka
+    clitcpka-idle 30s
+    clitcpka-intvl 10s
+    clitcpka-cnt 3
+    srvtcpka-idle 30s
+    srvtcpka-intvl 10s
+    srvtcpka-cnt 3
     retries 2
     option redispatch 1
     default-server inter 3s fall 2 rise 1

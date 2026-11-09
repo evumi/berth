@@ -3,12 +3,14 @@ package dbcontrol
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/client"
 )
 
@@ -23,7 +25,7 @@ func TestPlansKeepSecretsOutOfArgv(t *testing.T) {
 	ops := map[string][]string{
 		"postgres": {"status", "unfence", "fence", "promote", "follow", "proxy_pause", "proxy_resume", "proxy_primary"},
 		"mysql":    {"status", "fence", "promote", "follow", "clone", "proxy_pause", "proxy_resume"},
-		"redis":    {"status", "fence", "handover", "promote", "follow", "proxy_config"},
+		"redis":    {"status", "fence", "handover", "promote", "follow", "proxy_config", "probe_user"},
 		"mongodb":  {"status", "rs_sync", "promote"},
 	}
 	for kind, list := range ops {
@@ -496,5 +498,32 @@ func TestPausedPostgresDatabases(t *testing.T) {
 	}
 	if step.env[len(step.env)-1] != "BERTH_DATABASE="+name {
 		t.Fatal("database name did not travel through the environment")
+	}
+}
+
+func TestRedisProbeUserPlan(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: "probe_user"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.steps[0]
+	want := []string{"ACL", "SETUSER", "berth-probe", "reset", "on", "#" + core.RedisProbePasswordHash(secret), "-@all", "+role", "+ping"}
+	if got := s.argv[len(s.argv)-len(want):]; !slices.Equal(got, want) {
+		t.Fatalf("argv %q", s.argv)
+	}
+	if strings.Contains(strings.Join(s.argv, " "), core.RedisProbePassword(secret)) {
+		t.Fatal("probe password in argv")
+	}
+	if !slices.Contains(s.env, "REDISCLI_AUTH="+secret) {
+		t.Fatal("admin password not passed through the environment")
+	}
+	if s.check([]byte("OK\n")) != nil || s.check([]byte("(error) ERR Error in ACL SETUSER modifier\n")) == nil {
+		t.Fatal("check")
+	}
+	if _, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: "probe_user"}, map[string]string{}); err == nil {
+		t.Fatal("planned without a password")
+	}
+	if _, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "probe_user"}, env); err == nil {
+		t.Fatal("probe_user accepted for postgres")
 	}
 }

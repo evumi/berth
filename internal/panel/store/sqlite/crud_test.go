@@ -233,6 +233,7 @@ func TestServices(t *testing.T) {
 	got, err := os.Service(ctx, s.ID)
 	must(t, err)
 	got.CreatedAt, s.CreatedAt = time.Time{}, time.Time{}
+	s.DeploymentRegions = []string{} // nil (Auto) reads back as []
 	if !reflect.DeepEqual(got, s) {
 		t.Fatalf("round trip:\n got %+v\nwant %+v", got, s)
 	}

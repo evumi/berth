@@ -269,6 +269,13 @@ func TestCrossTenant(t *testing.T) {
 			notFound(t, sb.UpdateDomain(ctx, &core.Domain{ID: a.domain.ID, CertStatus: "failed"}))
 		},
 		"DeleteDomain": func(t *testing.T) { notFound(t, sb.DeleteDomain(ctx, a.domain.ID)) },
+		// Not on store.OrgStore (the certificate manager type-asserts it), but org-scoped all the same.
+		"UpdateDomainDNS": func(t *testing.T) {
+			w := sb.(interface {
+				UpdateDomainDNS(context.Context, string, *core.DomainDNS) error
+			})
+			notFound(t, w.UpdateDomainDNS(ctx, a.domain.ID, &core.DomainDNS{Status: core.DomainDNSValid}))
+		},
 		"CreateDeployment": func(t *testing.T) {
 			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: a.service.ID, EnvironmentID: a.prod.ID}))
 			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: b.service.ID, EnvironmentID: a.prod.ID}))
@@ -715,7 +722,7 @@ func assertIntact(t *testing.T, db *DB, a *graph) {
 		}
 	}
 	doms, _ := sa.Domains(ctx, a.service.ID, "")
-	if len(doms) != 1 || doms[0].CertStatus != "pending" {
+	if len(doms) != 1 || doms[0].CertStatus != "pending" || doms[0].DNS != nil {
 		t.Errorf("domains changed: %+v", doms)
 	}
 	d, err := sa.Deployment(ctx, a.deployment.ID)

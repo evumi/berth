@@ -420,6 +420,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	n.Warnings = append(NodeWarnings(n.MeshRelayed, n.Runsc, hello.GetIsolation(), hello.GetIsolationError()),
 		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
 	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, hello.GetEdge())...)
+	n.Warnings = append(n.Warnings, DataplaneWarnings(hello.GetDataplane())...)
 	if err := s.st.System().UpdateNodeIfSerial(ctx, n, n.CertSerial); err != nil {
 		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrConflict) {
 			return status.Error(codes.PermissionDenied, "node was removed or its certificate changed")
@@ -437,7 +438,9 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),
-			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck()}}
+			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck(),
+			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls()},
+		dataplane: hello.GetDataplane()}
 	s.reg.register(c)
 	// The adoption signal an agent's takeover waits for. It carries a request id so an older
 	// agent answers "unknown command" (dropped here) instead of logging a warning.
@@ -458,7 +461,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	last := now
 	ms := &meshSeen{ip: n.BackendIP, relayed: n.MeshRelayed, iso: hello.GetIsolation(), isoErr: hello.GetIsolationError(), pub: n.PublicIP,
 		ext: n.ExternalAllowlist, extErr: n.ExternalAllowlistError, extPorts: n.ExternalPorts,
-		edge: hello.GetEdge()}
+		edge: hello.GetEdge(), dpDown: hello.GetDataplane() != nil && !hello.GetDataplane().GetUp(), dpErr: hello.GetDataplane().GetError()}
 	recvErr := make(chan error, 1)
 	go func() {
 		for {
@@ -535,6 +538,9 @@ type meshSeen struct {
 	pub string
 	// edge proxy (ingress nodes); nil: never reported (older agent)
 	edge *agentpb.EdgeStatus
+	// the forwarder's dataplane: whether it is down and why (nil heartbeats keep the last)
+	dpDown bool
+	dpErr  string
 }
 
 // Node warnings, shown with the node (GET /nodes). Each names the fix.
@@ -596,6 +602,21 @@ func NodeWarnings(relayed, runsc, isolation bool, isolationErr string) []string 
 	return w
 }
 
+// WarnDataplaneDown is the node warning while the forwarder's dataplane does not answer.
+const WarnDataplaneDown = "The forwarder's dataplane process is not answering: connections it already carries stay open, but route changes, new virtual IPs and external TLS ports do not reach it until it is back (systemd restarts it within seconds; see journalctl -u berth-dataplane)."
+
+// DataplaneWarnings lists the node warnings of a dataplane status (none while it is up).
+func DataplaneWarnings(dp *agentpb.DataplaneStatus) []string {
+	if dp == nil || dp.GetUp() {
+		return nil
+	}
+	msg := WarnDataplaneDown
+	if e := dp.GetError(); e != "" {
+		msg += " Reason: " + e
+	}
+	return []string{msg}
+}
+
 // recordMesh stores a heartbeat's mesh IP as the node's backend IP and its DERP-only flag, and
 // the isolation state, when they changed. A relayed node works but adds latency through the
 // control node; it is flagged (Node.MeshRelayed, Node.Warnings) and logged.
@@ -608,7 +629,9 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 	pubChanged := pub != "" && pub != ms.pub
 	// Heartbeats without the field (older agents) never change the Hello's edge state.
 	edgeChanged := hb.GetEdge() != nil && !proto.Equal(hb.GetEdge(), ms.edge)
-	if !meshChanged && !isoChanged && !extChanged && !pubChanged && !edgeChanged {
+	dp := hb.GetDataplane()
+	dpChanged := dp != nil && (!dp.GetUp() != ms.dpDown || (!dp.GetUp() && dp.GetError() != ms.dpErr))
+	if !meshChanged && !isoChanged && !extChanged && !pubChanged && !edgeChanged && !dpChanged {
 		return
 	}
 	n, err := s.st.System().Node(ctx, nodeID)
@@ -633,6 +656,19 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 	n.Warnings = append(NodeWarnings(n.MeshRelayed, n.Runsc, hb.GetIsolation(), hb.GetIsolationError()),
 		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
 	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, edgeSt)...)
+	if dp != nil {
+		ms.dpDown, ms.dpErr = !dp.GetUp(), dp.GetError()
+	}
+	if ms.dpDown {
+		n.Warnings = append(n.Warnings, DataplaneWarnings(&agentpb.DataplaneStatus{Error: ms.dpErr})...)
+	}
+	if dpChanged {
+		if ms.dpDown {
+			s.log.Warn("node's dataplane is not answering; its forwarded connections get no route changes until it is back", "node", nodeID, "reason", ms.dpErr)
+		} else {
+			s.log.Info("node's dataplane is back", "node", nodeID)
+		}
+	}
 	if degraded {
 		n.Warnings = append(n.Warnings, routing.WarnRoutesUnconfirmed)
 	}

@@ -28,6 +28,8 @@ import type {
 } from '@/lib/types'
 
 const now = Date.now()
+import { mockDNS, mockDomainState } from './domain-dns'
+
 export const ago = (min: number) => new Date(now - min * 60_000).toISOString()
 
 export const users: User[] = [
@@ -165,6 +167,7 @@ function svc(p: Partial<Service> & Pick<Service, 'id' | 'project_id' | 'slug' | 
     stateful: false,
     created_at: ago(60 * 24 * 30),
     ...p,
+    deployment_regions: p.deployment_regions ?? [],
   }
 }
 
@@ -644,7 +647,7 @@ function shl(id: string, env: string, host: string, by: string, email: string, c
 export const domains: Domain[] = [
   dom('dom_web_gen', 'svc_web', 'env_shop_prod', 'web-production.harbor.berth.example.com', true, 'issued'),
   dom('dom_web_shop', 'svc_web', 'env_shop_prod', 'shop.harbor.dev', false, 'issued'),
-  dom('dom_web_www', 'svc_web', 'env_shop_prod', 'www.harbor-shop.cn', false, 'pending'),
+  dom('dom_web_www', 'svc_web', 'env_shop_prod', 'www.harbor-shop.cn', false, 'waiting_dns'),
   dom('dom_api_gen', 'svc_api', 'env_shop_prod', 'api-production.harbor.berth.example.com', true, 'issued'),
   dom('dom_api_custom', 'svc_api', 'env_shop_prod', 'api.harbor.dev', false, 'failed', 'DNS 记录还没指向入口节点（解析到 203.0.113.9，应为 198.51.100.20）'),
   dom('dom_web_pr42', 'svc_web', 'env_shop_pr42', 'web-pr-42.harbor.preview.berth.example.com', true, 'issued'),
@@ -652,7 +655,7 @@ export const domains: Domain[] = [
 ]
 
 function dom(id: string, svc: string, env: string, hostname: string, generated: boolean, cert: Domain['cert_status'], err?: string): Domain {
-  return {
+  const d: Domain = {
     id,
     org_id: 'org_harbor',
     service_id: svc,
@@ -663,6 +666,10 @@ function dom(id: string, svc: string, env: string, hostname: string, generated: 
     cert_error: err,
     created_at: ago(60 * 24 * 5),
   }
+  // Custom domains: issued ones pass DNS, waiting ones have no records yet, failed ones point elsewhere.
+  if (!generated) d.dns = mockDNS(hostname, cert === 'issued' ? 'valid' : cert === 'failed' ? 'invalid' : 'not_found')
+  d.state = mockDomainState(d)
+  return d
 }
 
 export const nodes: BerthNode[] = [

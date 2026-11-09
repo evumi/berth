@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agent/invoke"
+	"github.com/evumi/berth/internal/agent/netfwd"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/configdoc"
 	"github.com/evumi/berth/internal/queues/cfcompat"
@@ -65,6 +66,8 @@ type Config struct {
 	Invoke *invoke.Client
 	// DBDial connects the database gateway to a backend (tests). Default: TCP, 5 s.
 	DBDial func(ctx context.Context, addr string) (net.Conn, error)
+	// RedisTiming tunes the Redis master trackers (tests); zero values are netfwd's defaults.
+	RedisTiming netfwd.Timing
 }
 
 type tokenHash struct {
@@ -107,6 +110,8 @@ type Server struct {
 	dbListeners map[string]*dbListener              // gateway:port -> database gateway listener
 	dbConns     map[dbConnKey]map[net.Conn]struct{} // open proxied database connections
 
+	trackers map[string]*masterTracker // replicated Redis master trackers by consumer (masters.go)
+
 	vpool      pool          // Valkey connections of /v1/queues, /v1/alarms and the dispatcher
 	wakeCh     chan struct{} // a message was sent on this node
 	disp       dispatcher
@@ -127,7 +132,7 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
 		netGWs: map[string][]string{}, failed: map[string]string{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
-		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{},
+		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
 		wakeCh: make(chan struct{}, 1)}
 	s.vpool.dial = s.dialValkey
 	s.http = &http.Server{
@@ -303,8 +308,14 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	for _, e := range s.envs {
 		if e.q != nil {
 			pooled[e.q.backend+"|"+e.q.user] = true
+			if e.q.redis != nil {
+				for _, m := range e.q.redis.members {
+					pooled[m.addr.String()+"|"+e.q.user] = true
+				}
+			}
 		}
 	}
+	s.syncTrackersLocked()
 	dbChanged := s.syncDBListenersLocked()
 	s.mu.Unlock()
 	s.vpool.drop(func(k string) bool { return pooled[k] })
@@ -552,6 +563,7 @@ func (s *Server) Close() {
 			_ = c.Close()
 		}
 	}
+	s.syncTrackersLocked() // closed: stops them all
 	s.mu.Unlock()
 	_ = s.http.Close()
 }

@@ -78,6 +78,7 @@ func (s *server) workerView(ctx context.Context, os store.OrgStore, d *store.Wor
 		return workerView{}, err
 	}
 	view := workerView{WorkerDocument: d, Service: serviceView{Service: *svc, Environments: []envStatus{}}}
+	view.Service.DeploymentRegions = nonNil(view.Service.DeploymentRegions)
 	envs, err := os.Environments(ctx, d.ProjectID)
 	if err != nil {
 		return view, err

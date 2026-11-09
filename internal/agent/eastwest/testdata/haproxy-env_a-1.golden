@@ -8,9 +8,15 @@ defaults
     log global
     option dontlognull
     timeout connect 2s
-    timeout client 1h
-    timeout server 1h
     timeout check 2s
+    option clitcpka
+    option srvtcpka
+    clitcpka-idle 30s
+    clitcpka-intvl 10s
+    clitcpka-cnt 3
+    srvtcpka-idle 30s
+    srvtcpka-intvl 10s
+    srvtcpka-cnt 3
     retries 2
     option redispatch 1
     default-server inter 3s fall 2 rise 1

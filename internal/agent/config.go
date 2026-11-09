@@ -87,6 +87,17 @@ type Config struct {
 	// capabilities and Valkey"). Default 7301; negative disables it. It needs the config
 	// listener (no KV proxy when ConfigPort is off).
 	KVPort int
+
+	// ForwarderOff turns the agent forwarder off (--forwarder off, the rollback): HAProxy
+	// envproxies for every environment, containers keep Docker's DNS, no Hello.db_forwarder.
+	ForwarderOff bool
+	// VIPRange is the forwarder's virtual IP range (default vip.DefaultRange).
+	VIPRange string
+	// DataplaneMode is how the forwarder's dataplane process is kept running
+	// (dataplane.ModeAuto, ModeSystemd, ModeSpawn; --dataplane).
+	DataplaneMode string
+	// DataplaneSocket is its control socket (default <DataDir>/dataplane.sock).
+	DataplaneSocket string
 }
 
 func (c *Config) defaults() {

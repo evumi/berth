@@ -287,11 +287,11 @@ func (m *Manager) orgSharedDatabases(ctx context.Context, os store.OrgStore, env
 		if err != nil {
 			return nil, err
 		}
-		backends, err := GatewayBackends(ctx, os, db, src.ID)
+		e, err := m.gatewayEntry(ctx, os, db, src.ID, sh.GatewayPort)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, &agentpb.EnvDatabase{ServiceId: db.ID, Port: int32(sh.GatewayPort), ResourceEnvironmentId: src.ID, Backends: backends})
+		out = append(out, e)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GetPort() < out[j].GetPort() })
 	return out, nil

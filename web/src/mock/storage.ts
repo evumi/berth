@@ -117,7 +117,7 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
   })
   register('DELETE', '/bindings/:binding', (v, m) => { v.bindings = v.bindings.filter((x) => x.id !== m[3]); return json(204) })
   const endpointKey = (m: RegExpMatchArray, url: URL) => `${m[1]}/${m[2]}/${url.searchParams.get('environment')}`
-  const defaultDomain = (v: StorageView, m: RegExpMatchArray): StorageDomain => ({ id: 'default-s3-domain', org_id: m[1]!, service_id: v.service_id!, environment_id: 'env_shop_prod', hostname: defaultEndpoint, cert_status: 'issued', generated: false, storage_endpoint: true, is_default: true, is_primary: v.primary_domain === defaultEndpoint, created_at: now() })
+  const defaultDomain = (v: StorageView, m: RegExpMatchArray): StorageDomain => ({ id: 'default-s3-domain', org_id: m[1]!, service_id: v.service_id!, environment_id: 'env_shop_prod', hostname: defaultEndpoint, cert_status: 'issued', state: 'certificate_active', generated: false, storage_endpoint: true, is_default: true, is_primary: v.primary_domain === defaultEndpoint, created_at: now() })
   register('GET', '/domains', (v, m, _b, url) => json(200, { items: [defaultDomain(v, m), ...(endpointDomains.get(endpointKey(m, url)) || []).map((d) => ({ ...d, is_primary: v.primary_domain === d.hostname })), ...v.buckets.flatMap((b) => domains.get(b.id) || [])], next: '' }))
   register('POST', '/domains', (v, m, b, url) => {
     if (b.kind === 'endpoint') {

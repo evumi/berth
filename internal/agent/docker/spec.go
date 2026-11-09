@@ -24,11 +24,16 @@ import (
 // Labels the agent owns. The panel sets the berth.org/project/env/service/deployment/instance
 // labels; LabelInstance is what makes a container "managed".
 const (
-	LabelInstance   = "berth.instance"
-	LabelManaged    = "berth.managed"
-	LabelRedactEnv  = "berth.redact-env" // comma-separated env keys whose values are redacted from logs
-	LabelFiles      = "berth.files"      // JSON array of RunContainer.files paths; their contents are redacted from logs
-	LabelTest       = "berth.test"
+	LabelInstance  = "berth.instance"
+	LabelManaged   = "berth.managed"
+	LabelRedactEnv = "berth.redact-env" // comma-separated env keys whose values are redacted from logs
+	LabelFiles     = "berth.files"      // JSON array of RunContainer.files paths; their contents are redacted from logs
+	LabelTest      = "berth.test"
+	// LabelResolver marks a container created with the agent's DNS on its bridge gateway as
+	// its first nameserver (ResolverAgent). Containers without it are "legacy": they still
+	// need the HAProxy envproxies' network aliases (ARCHITECTURE §11 "Agent forwarder").
+	LabelResolver   = "berth.resolver"
+	ResolverAgent   = "agent"
 	NetworkPrefix   = "berth-"
 	RuntimeGVisor   = "runsc"
 	defaultPids     = 2048
@@ -207,6 +212,7 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	labels[LabelInstance] = req.GetInstanceId()
 	labels[LabelManaged] = "1"
 	delete(labels, LabelExternal) // agent-owned: only external_ports below set it
+	delete(labels, LabelResolver) // agent-owned: only withResolver sets it
 	delete(labels, LabelExtraPorts)
 	if l := extraPortsLabel(req.GetExtraPorts()); l != "" {
 		labels[LabelExtraPorts] = l
@@ -304,6 +310,31 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 		}}
 	}
 	return client.ContainerCreateOptions{Name: req.GetName(), Config: cfg, HostConfig: host, NetworkingConfig: netCfg}
+}
+
+// ContainerResolver is how a container on an environment network resolves names with the agent
+// forwarder (eastwest.Manager.ContainerResolver).
+type ContainerResolver struct {
+	// Servers: the bridge gateway, where the agent's DNS answers, then fallback resolvers.
+	Servers []netip.Addr
+	// Options replace the host's resolver options when set: an ndots option makes Docker's
+	// embedded DNS answer single-label names (service slugs) itself instead of forwarding them.
+	Options []string
+}
+
+// withResolver makes a container on an environment network resolve through the agent's DNS.
+// Docker's embedded DNS still answers the network's own names first and forwards the rest to
+// the servers. A container without a network, or no resolver, keeps Docker's defaults and no
+// label.
+func withResolver(opts *client.ContainerCreateOptions, rc *ContainerResolver) {
+	if rc == nil || len(rc.Servers) == 0 || opts.HostConfig == nil || !strings.HasPrefix(string(opts.HostConfig.NetworkMode), NetworkPrefix) {
+		return
+	}
+	opts.HostConfig.DNS = append([]netip.Addr(nil), rc.Servers...)
+	if len(rc.Options) > 0 {
+		opts.HostConfig.DNSOptions = append([]string(nil), rc.Options...)
+	}
+	opts.Config.Labels[LabelResolver] = ResolverAgent
 }
 
 // backendAddr reads the published host port of containerPort from an inspect result. External

@@ -88,6 +88,7 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 			eq.Backend = t.backend
 			// A message is on a majority of the members, so it survives the primary's node.
 			eq.ReplicaAcks = int32(t.acks)
+			eq.Members, eq.Probe = m.forwarderProbe(ctx, os, pv, t)
 		}
 	}
 	defs, err := os.Queues(ctx, env.ID)

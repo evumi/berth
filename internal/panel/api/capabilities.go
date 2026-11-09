@@ -25,12 +25,14 @@ type Capabilities interface {
 	KVPut(ctx context.Context, orgID, projectID, envID, key string, value []byte, ttlSeconds int) error
 	KVDelete(ctx context.Context, orgID, projectID, envID, key string) error
 	SetMembers(ctx context.Context, orgID, projectID string, members int, by string) (int, error)
+	SetRegions(ctx context.Context, orgID, projectID string, check capabilities.RegionCheck, by string) (prev, next []string, err error)
 }
 
 func (s *server) capabilityRoutes(r chi.Router) {
 	member := s.mw.RequireRole(core.RoleMember)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Post("/projects/{project}/capabilities/{name}/reset-preview", s.resetPreviewData)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Put("/projects/{project}/capabilities/valkey/members", s.putValkeyMembers)
+	r.With(s.mw.RequireRole(core.RoleOwner)).Put("/projects/{project}/capabilities/valkey/regions", s.putValkeyRegions)
 	r.Get("/projects/{project}/capabilities", s.getCapabilities)
 	r.With(member).Put("/projects/{project}/capabilities/{name}", s.putCapability)
 	kv := "/projects/{project}/environments/{env}/kv"

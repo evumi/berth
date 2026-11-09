@@ -15,7 +15,8 @@ import (
 )
 
 // A replicated Redis whose primary's node stays offline past OfflineGrace has no writable
-// member: HAProxy only routes to role:master. promoteRedisPrimaries makes the most advanced
+// member: HAProxy, and in forwarder mode the agents' forwarders (cluster_forwarder.go), only
+// route to role:master, so they follow a promoted replica by its ROLE reply. promoteRedisPrimaries makes the most advanced
 // replica the primary. It promotes only when every reachable replica has lost its link to the
 // primary too, so a panel that merely lost contact with a node never creates a second primary.
 // Writes the old primary acknowledged but had not yet streamed are lost (Redis replicates
@@ -143,6 +144,7 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 		return nil
 	}
 	target, best, promoted, streaming := -1, uint64(0), -1, false
+	targetIn := false
 	for _, m := range ms {
 		i := inst[m.Ordinal]
 		if m.Role == core.DBPrimary || i == nil || i.NodeID == offline || !o.connected(i.NodeID) {
@@ -167,8 +169,8 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 			continue
 		}
 		pos, _ := strconv.ParseUint(st.GetPosition(), 10, 64)
-		if target < 0 || pos > best {
-			target, best = m.Ordinal, pos
+		if in := o.nodeInRegions(ctx, k.svc, i.NodeID); target < 0 || betterPromotion(in, pos, targetIn, best) {
+			target, best, targetIn = m.Ordinal, pos, in
 		}
 	}
 	if streaming {
@@ -183,7 +185,7 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 		return errFailoverPending
 	}
 	if promoted >= 0 {
-		target = promoted
+		target, targetIn = promoted, o.nodeInRegions(ctx, k.svc, inst[promoted].NodeID)
 	}
 	if target < 0 {
 		return errors.New("no replica on a connected node answers")
@@ -218,6 +220,10 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 		cancel()
 	}
 	o.log.Warn("redis failover: promoted a replica", "service", k.svc.ID, "environment", k.env, "member", target, "offline_node", offline)
+	if !targetIn {
+		o.log.Warn("redis failover: the most advanced replica is outside the deployment regions, so the primary is too; the next deployment switches it over into them",
+			"service", k.svc.ID, "environment", k.env, "member", target, "regions", k.svc.DeploymentRegions)
+	}
 	var errs []error
 	for _, m := range ms {
 		if i := inst[m.Ordinal]; m.Ordinal != target && m.NodeID != offline && i != nil && o.connected(i.NodeID) {
@@ -230,12 +236,15 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 	if err := errors.Join(errs...); err != nil {
 		o.log.Warn("redis failover: re-point replicas", "service", k.svc.ID, "err", err)
 	}
+	// Gateways, KV and queue entries name the recorded primary: re-push them now instead of at
+	// the next periodic resync.
+	o.backendsChanged(ctx, k.os, k.svc, k.env)
 	return nil
 }
 
 // fenceRedisPrimaries runs when a node reconnects: a member on it that is recorded as a replica
 // but still runs as a primary (it was promoted away from while offline) follows the recorded
-// primary, so HAProxy stops seeing two masters.
+// primary, so HAProxy and the agents' forwarders stop seeing two masters.
 func (o *Orchestrator) fenceRedisPrimaries(ctx context.Context, nodeID string) error {
 	live, err := o.store.System().AllLiveInstances(ctx)
 	if err != nil {

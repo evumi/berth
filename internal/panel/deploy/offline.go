@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -381,7 +382,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 	}
 	target, err := o.offlineTarget(ctx, j.svc)
 	if err != nil {
-		fail("no eligible destination worker can take the service")
+		fail(offlineTargetReason(j.svc, err))
 		return
 	}
 	pin, err := os.VolumeNode(ctx, j.svc.ID, j.env)
@@ -740,6 +741,11 @@ func (o *Orchestrator) offlineTarget(ctx context.Context, svc *core.Service) (st
 	if len(allowed) == 0 {
 		return "", errors.New("no eligible destination worker")
 	}
+	// The destination is where the service runs next: inside its deployment regions.
+	if allowed = regionDestinations(all, allowed, svc.DeploymentRegions); len(allowed) == 0 {
+		return "", errNoRegionDestination
+	}
+	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
 	nodes, err := o.placer.Place(ctx, 1, svc.Resources.MemoryMB, allowed)
 	if err != nil {
 		return "", fmt.Errorf("no other node can take the service: %w", err)

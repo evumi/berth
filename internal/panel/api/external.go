@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/placement"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -45,6 +46,14 @@ const hostSourcePlatform = "platform"
 // redeploy the database instead.
 type ExternalAllowlists interface {
 	SetExternalAllowlist(ctx context.Context, orgID, instanceID string, hostPort, containerPort int, cidrs []string, closed bool) error
+}
+
+// ExternalListeners is implemented by an ExternalAllowlists whose agents may serve a database's
+// external port in their dataplane, with no container publishing it (a replicated Redis in
+// forwarder mode, ARCHITECTURE §11): SyncExternalListener pushes the saved setting to nodes now.
+// handled is false when no dataplane serves the port (the container path applies).
+type ExternalListeners interface {
+	SyncExternalListener(ctx context.Context, orgID, serviceID string, nodes []string) (handled bool, err error)
 }
 
 // External access states (externalConn.State).
@@ -648,6 +657,10 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 			a.NodeID = n // the port is reserved where the data volume is
 		}
 	}
+	if err := s.externalPinInRegions(ctx, svc, env, old, a); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if a.TLS && issuer == tlsIssuerPlatform {
 		// The shared *.db.<base domain> certificate covers this host already; no per-service
 		// self-signed material is needed (and any earlier one is dropped).
@@ -770,6 +783,26 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 			resp.AllowlistApplied = applied
 			if !redeploy {
 				redeploy = !applied
+			}
+		}
+	}
+	if len(holds) == 0 && deployed && (cidrsChanged || toggled || portChanged || tlsChanged) {
+		// The dataplane's own listener: the node's east-west set carries the port, its
+		// allowlist and certificate, so the change applies live (an allowlist-only change
+		// needs no redeploy; the others still redeploy to reserve the port and issue the
+		// certificate).
+		if ls, ok := s.d.ExternalAllowlists.(ExternalListeners); ok {
+			pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			handled, err := ls.SyncExternalListener(pctx, os.OrgID(), svc.ID, []string{old.NodeID, a.NodeID})
+			cancel()
+			if handled {
+				resp.AllowlistApplied = err == nil
+				if err != nil {
+					s.log.WarnContext(ctx, "external listener push failed; redeploying", "service", svc.ID, "err", err)
+					redeploy = true
+				} else if !toggled && !portChanged && !tlsChanged {
+					redeploy = false
+				}
 			}
 		}
 	}
@@ -996,4 +1029,28 @@ func dbCertBlockedMessage(st dbCertState, base string) string {
 		return "issuing the platform database certificate " + name + " failed; a platform admin can see the error under Settings > Platform > DNS Provider. Nothing was saved"
 	}
 	return "the platform database certificate " + name + " is still being issued; save again once it is issued. Nothing was saved"
+}
+
+// externalPinInRegions refuses to reserve the external port on a node outside the service's
+// deployment regions: the next deployment would refuse it the same way (data migration
+// required), and PATCH refuses a region list for a pin that already exists. A pin that was
+// already in place (enabled on the same node) is left alone, so its allowlist stays editable.
+func (s *server) externalPinInRegions(ctx context.Context, svc *core.Service, env *core.Environment, old, a *store.ExternalAccess) error {
+	if !a.Enabled || a.NodeID == "" || len(svc.DeploymentRegions) == 0 || (old.Enabled && old.NodeID == a.NodeID) {
+		return nil
+	}
+	n, err := s.d.Store.System().Node(ctx, a.NodeID)
+	if err != nil {
+		return err
+	}
+	if core.InRegions(n.Region, svc.DeploymentRegions) {
+		return nil
+	}
+	where := "node " + n.Name
+	if n.Region != "" {
+		where += " (region " + n.Region + ")"
+	}
+	return &placement.MigrationError{Conflicts: []placement.Conflict{{EnvironmentID: env.ID, EnvironmentName: env.Name,
+		Kind: placement.ConflictExternalAccess, NodeName: n.Name, Region: n.Region,
+		Message: "the database runs on " + where + ", outside its deployment regions; deploy it first so it moves into them, then enable external access"}}}
 }

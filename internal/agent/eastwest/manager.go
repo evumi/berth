@@ -112,6 +112,12 @@ type Config struct {
 	// DefaultReplaceGrace; negative: removed at once).
 	ReplaceGrace time.Duration
 	Log          *slog.Logger
+	// Forward runs the agent forwarder (forwarder.go); nil: HAProxy envproxies for every
+	// listed environment, as before the forwarder (the rollback).
+	Forward *Forward
+	// Containers lists Berth's containers for the forwarder (legacy containers, local
+	// backends); nil with Forward: every environment counts as legacy.
+	Containers ContainerSource
 }
 
 // DefaultReplaceGrace outlasts the DNS hold of the database proxies (2 s) and of most clients.
@@ -131,6 +137,7 @@ type Manager struct {
 	retiring map[string]retiring
 	now      func() time.Time
 	after    func(time.Duration, func())
+	spawn    func(func()) // runs a reconcile in the background (tests: inline)
 
 	isoMu  sync.Mutex
 	isoOK  bool
@@ -141,6 +148,8 @@ type Manager struct {
 	extCount    int
 	extOverride map[string][]docker.ExternalSpec
 	extPending  map[string]pendingExternal
+
+	fwd forwardState
 }
 
 // SetGatewayPorts sets Config.GatewayPorts (the config server is built after the Manager).
@@ -165,7 +174,8 @@ func New(cfg Config) *Manager {
 		cfg.ReplaceGrace = DefaultReplaceGrace
 	}
 	m := &Manager{cfg: cfg, written: map[string]string{}, served: map[string]Proxy{}, retiring: map[string]retiring{},
-		req: &agentpb.ApplyEnvProxies{}, now: time.Now, after: func(d time.Duration, f func()) { time.AfterFunc(d, f) }}
+		req: &agentpb.ApplyEnvProxies{}, now: time.Now, after: func(d time.Duration, f func()) { time.AfterFunc(d, f) },
+		spawn: func(f func()) { go f() }}
 	if cfg.Isolator == nil {
 		m.isoErr = cfg.IsolationOff
 		if m.isoErr == "" {
@@ -176,6 +186,7 @@ func New(cfg Config) *Manager {
 			m.extErr = m.isoErr
 		}
 	}
+	m.fwd.retireAt = map[string]time.Time{}
 	m.loadExternalState()
 	return m
 }
@@ -193,6 +204,71 @@ func (m *Manager) Isolation() (bool, string) {
 type stateFile struct {
 	Version string          `json:"version"`
 	Request json.RawMessage `json:"request"`
+	// Redis holds ProxiedService.redis by "<env index>/<service index>" of Request, outside it:
+	// an agent from before the forwarder (v0.1.12) reads Request with a strict protojson and
+	// would drop the whole set for that one field it does not know (an agent-only downgrade),
+	// while encoding/json ignores this one.
+	Redis map[string]json.RawMessage `json:"redis,omitempty"`
+}
+
+func redisKey(env, svc int) string { return strconv.Itoa(env) + "/" + strconv.Itoa(svc) }
+
+// splitRedis moves the Redis routes out of req (a clone the caller owns) into the state file's
+// side field.
+func splitRedis(req *agentpb.ApplyEnvProxies) (map[string]json.RawMessage, error) {
+	var out map[string]json.RawMessage
+	for i, e := range req.GetEnvs() {
+		for j, s := range e.GetServices() {
+			r := s.GetRedis()
+			if r == nil {
+				continue
+			}
+			b, err := protojson.Marshal(r)
+			if err != nil {
+				return nil, err
+			}
+			if out == nil {
+				out = map[string]json.RawMessage{}
+			}
+			out[redisKey(i, j)] = b
+			s.Redis = nil
+		}
+	}
+	return out, nil
+}
+
+// mergeRedis puts the side field's Redis routes back into req. An entry that does not decode or
+// names no service is dropped (the panel's next push brings it back).
+func mergeRedis(req *agentpb.ApplyEnvProxies, rs map[string]json.RawMessage) {
+	for i, e := range req.GetEnvs() {
+		for j, s := range e.GetServices() {
+			b, ok := rs[redisKey(i, j)]
+			if !ok {
+				continue
+			}
+			r := &agentpb.RedisRoute{}
+			if (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(b, r) == nil {
+				s.Redis = r
+			}
+		}
+	}
+}
+
+// readStateFile decodes a state file of this agent, an older one, or one written before the
+// Redis routes moved out of the request (they are read from either place).
+func readStateFile(b []byte) (string, *agentpb.ApplyEnvProxies, error) {
+	var st stateFile
+	req := &agentpb.ApplyEnvProxies{}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return "", nil, err
+	}
+	// Unknown fields are dropped, not fatal: a state file written by a newer agent (a rollback)
+	// must not leave this one with an empty set.
+	if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(st.Request, req); err != nil {
+		return "", nil, err
+	}
+	mergeRedis(req, st.Redis)
+	return st.Version, req, nil
 }
 
 // Init restores the last applied set (if any) and programs the isolation rules. Errors are
@@ -202,10 +278,8 @@ func (m *Manager) Init(ctx context.Context) {
 	defer m.mu.Unlock()
 	if m.cfg.StateFile != "" {
 		if b, err := os.ReadFile(m.cfg.StateFile); err == nil {
-			var st stateFile
-			req := &agentpb.ApplyEnvProxies{}
-			if json.Unmarshal(b, &st) == nil && protojson.Unmarshal(st.Request, req) == nil {
-				m.version, m.req = st.Version, req
+			if version, req, err := readStateFile(b); err == nil {
+				m.version, m.req = version, req
 			} else {
 				m.cfg.Log.Warn("ignoring an unreadable env proxy state file", "file", m.cfg.StateFile)
 			}
@@ -276,15 +350,56 @@ func (m *Manager) Refresh(ctx context.Context) error {
 	return m.reconcileLocked(ctx)
 }
 
+// DowngradeStateFile rewrites the state file at path for an agent of the first forwarder
+// version (in-process, before the dataplane), which the self-update hands the forwarded
+// connections back to: the Redis routes go back into the request, which that agent reads them
+// from, without RedisRoute.external, which it rejects as unknown (starting with an empty set,
+// closing every forwarded connection it just took over).
+func DowngradeStateFile(path string) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	version, req, err := readStateFile(b)
+	if err != nil {
+		return err
+	}
+	for _, e := range req.GetEnvs() {
+		for _, s := range e.GetServices() {
+			if r := s.GetRedis(); r != nil {
+				r.External = nil
+			}
+		}
+	}
+	reqJSON, err := protojson.Marshal(req)
+	if err != nil {
+		return err
+	}
+	out, err := json.Marshal(stateFile{Version: version, Request: reqJSON})
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, out, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func (m *Manager) saveLocked() error {
 	if m.cfg.StateFile == "" {
 		return nil
 	}
-	reqJSON, err := protojson.Marshal(m.req)
+	req := persistable(m.req)
+	redis, err := splitRedis(req)
 	if err != nil {
 		return err
 	}
-	b, err := json.Marshal(stateFile{Version: m.version, Request: reqJSON})
+	reqJSON, err := protojson.Marshal(req)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(stateFile{Version: m.version, Request: reqJSON, Redis: redis})
 	if err != nil {
 		return err
 	}
@@ -340,7 +455,10 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	plan, err := PlanKeep(m.req, placement(existing))
+	if m.cfg.Forward != nil {
+		m.observeLocked(ctx)
+	}
+	plan, err := PlanKeep(m.haproxyRequestLocked(existing), placement(existing))
 	if err != nil {
 		return err // validated on Apply; only a hand-edited state file gets here
 	}
@@ -358,7 +476,19 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 	if err != nil {
 		errs = append(errs, err)
 	}
-	if err := m.isolateLocked(ctx, plan, nets); err != nil {
+	if m.cfg.Forward != nil {
+		if err := m.forwardLocked(nets); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	isoErr := m.isolateLocked(ctx, plan, nets)
+	if m.cfg.Forward != nil {
+		// After the rules: an external port's allowlist is in place before it listens.
+		if err := m.applyExternalLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := isoErr; err != nil {
 		errs = append(errs, err)
 	} else if m.cfg.Isolator != nil {
 		// A proxy's address is known only once it runs, so its allowlist entry comes after
@@ -546,6 +676,9 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 		return nil
 	}
 	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort}
+	if f := m.cfg.Forward; f != nil {
+		in.VIPRange, in.VIPRoutes, in.DNSGateways, in.VIPNAT = f.Range, m.fwd.vipRules, m.dnsGateways(nets), m.fwd.nat
+	}
 	netByName := map[string]NetInfo{}
 	ipv6 := false
 	var dbPorts map[string][]int

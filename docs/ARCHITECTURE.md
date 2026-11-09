@@ -30,6 +30,13 @@ the same change.
   local Docker daemon and buildkitd, health-checks containers, writes Traefik dynamic config
   files (ingress nodes), streams logs and metrics. Recoverable Cron commands also retain
   non-secret execution receipts in the agent data directory (§21), alongside Docker's state.
+- **berth-agent dataplane** (`berth-agent dataplane`, `internal/agent/dataplane`): one per node
+  next to the agent, root, in the host network namespace. It holds the agent forwarder's data
+  plane (§11 "Dataplane process"): the virtual-IP listeners and their forwarded sessions, the
+  DNS on bridge gateways and the TLS listeners of database external ports. The agent configures
+  it over `<agent data dir>/dataplane.sock` and keeps it running; restarting, upgrading or
+  crashing the agent does not touch it. Under systemd it is its own unit,
+  `berth-dataplane.service`; without systemd the agent starts it as a detached process.
 - **Traefik v3** per ingress node, `network_mode: host`, file provider watching
   `<agent data dir>/traefik/dynamic/`. The agent writes files atomically (temp file + rename).
 - **headscale** (P1, optional): its own process on the control node (pinned binary + systemd;
@@ -694,20 +701,76 @@ reuse; there is no VACUUM.
   first issuances one org at a time (round robin). Caps: 20 orders per hour overall, and at most
   half of that per org for first issuances (renewals are exempt), so one org adding many
   domains cannot starve the others.
-- Custom service HTTP-01 certificates have a DNS prerequisite (`certs.DomainDNSChecker`).
-  Before an order consumes any quota, A and AAAA are resolved separately and every answer
-  must match an online ingress public address or a recognized Cloudflare address. Cloudflare
-  forwarding requires a fresh random HTTP-01-path proof from this panel; recognizing its IP
-  range alone is insufficient. Probe DNS answers are pinned, non-public/mesh addresses
-  blocked, environment proxies disabled, redirects restricted to the same host/path and
-  ports 80/443, and responses bounded. Tokens live only in memory until the probe ends;
-  these checks never place ACME orders. Missing or mismatched records leave the domain
-  in `waiting_dns`, without calling ACME. The UI lists all ingress targets (not only the app
-  node) and lets a member recheck DNS. Successful explicit checks clear per-host failure
-  backoff and wake the queue; the queue revalidates and retains hourly caps. Failed checks
-  do not reset backoff. Deleting/readding a hostname restores its existing failure rather
-  than silently showing `pending`; quota waits also expose a reason. DNS-01 and generated
-  platform names retain their existing certificate paths. Proxy checks are bounded to four concurrent probes with five-second deadlines.
+- **Custom domain DNS** (`internal/panel/certs`: `domain_dns.go` checker, `dns_resolver.go`,
+  `domain_proxy.go` prober, `domain_verify.go` verifier). Custom hostnames (every domain that
+  does not use a platform certificate) follow a Vercel-style flow: the UI lists the records to
+  create, the panel keeps checking DNS, and a first HTTP-01 order starts only after DNS is
+  verified.
+  - *Expected records*: a `CNAME` to `--domain-cname-target` for a subdomain (when set; never
+    at the registrable apex, found with the public suffix list), and `A`/`AAAA` for every
+    public address of every ingress node in any status (`public_address`, resolved when it
+    is a name, and `public_ip`; an offline ingress is still in DNS and comes back), plus
+    `--ingress-addresses` (NAT, load balancers) and `--public-ip`. Apex domains get A/AAAA
+    (or the provider's ALIAS/flattening to the CNAME target).
+  - *Resolution*: `certs.DNSResolver` (injectable). The default queries public resolvers
+    directly (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, 2 s per query, `--dns-check-resolvers`), never
+    the panel host's resolver, so split-horizon DNS and a negative answer the host cached
+    right after a record was added do not decide; a positive answer from any server wins over
+    another's NXDOMAIN. When no public resolver answers (port 53 egress blocked) the system
+    resolver answers with a `system_resolver` warning; the public servers get at most two
+    thirds of the lookup budget so the fallback still runs when port 53 is silently dropped.
+    A public resolver that answers with an error code (SERVFAIL, REFUSED) is not unreachable:
+    the lookup fails (`lookup_failed`) without asking the system resolver, which may not
+    validate DNSSEC and could pass a name the CA cannot resolve.
+    A and AAAA are resolved in parallel, each with the whole 6 s budget, following CNAME
+    chains.
+  - *Statuses* (`core.DomainDNS.Status`, stored as JSON in `domains.dns_state`): `verifying`
+    (not checked yet), `not_found` (`nxdomain`, `no_records`, `cname_dangling`), `invalid`
+    (`mismatch`, `no_ingress`, or a probe reason), `proxy_blocked` (a recognized proxy answered
+    but not with Berth's challenge: `challenge_blocked`, `https_redirect`, `unreachable`,
+    `wrong_response`), `valid` (verification `direct`, `cname` or `http_probe`), `proxied`
+    (Cloudflare whose HTTP path reaches Berth), `error` (`lookup_failed`: every family failed,
+    or one failed and the other found nothing) and `exempt` (DNS-01 certificate). Only `valid`
+    and `proxied` let a first order start.
+  - *Classification*: every answer an ingress address, or the chain reaches the CNAME target →
+    `valid`. Otherwise the unknown addresses are proven with an HTTP-01-path probe, exactly
+    like the CA would: the panel serves a fresh random token from its challenge handler (in
+    memory only, removed after the probe) and fetches `http://<host>/.well-known/acme-challenge/<token>`
+    pinned to those answers (one probe per address family; non-public/mesh addresses are
+    never dialed, no environment proxy, no second DNS resolution, redirects only to the same
+    host and path on default ports, `https` certificate errors ignored like the CA does,
+    bounded responses). A proof passes as `proxied` when every unknown answer is a
+    recognized Cloudflare address (recognition alone never passes), else `valid`/`http_probe`
+    (NAT, another CDN or load balancer). A failed IPv6 dial while IPv4 proves is an
+    `ipv6_unverified` warning; an AAAA lookup failure while A passes is an
+    `aaaa_lookup_failed` warning. Proxied domains carry guidance: keep the challenge path
+    reachable over HTTP (no WAF block, no forced HTTPS that loses the path) or use DNS-01.
+    Ingress routes `/.well-known/acme-challenge/` to the panel on `websecure` too
+    (`berth-acme-tls`), so a proxy's http→https redirect still reaches the panel.
+  - *Verifier*: a goroutine of the certificate manager, outside the serialized sync (`syncMu`).
+    Every 2 s (and on `DomainsChanged`) it starts due checks; at most 8 checks and 4 probes
+    run at once, and further ones wait for a slot instead of failing. Each probe has its own
+    8 s deadline, separate from the 6 s DNS budget. Per hostname: a passing check is repeated
+    hourly; a failing one backs off 10 s, 20 s, 40 s … up to 1 h; a changed DNS answer or the
+    user's Refresh restarts at 10 s (a Refresh within 5 s of the last check returns that
+    result). Status changes are logged and audited (`domain.dns_status`, actor empty, meta:
+    hostname, from, to, reason; never secrets). A transition to passing wakes the certificate
+    queue. The first pass after an upgrade or restart checks every custom domain right away.
+  - *Gate*: the sync only reads the verifier's result (or a persisted passing result younger
+    than 2 h, so a restart does not delay issuance). A custom HTTP-01 plan without a currently
+    valid certificate and without a passing result stays `waiting_dns` with the DNS message
+    and never calls ACME. A still valid certificate always renews, whatever DNS says; when DNS
+    does not reach Berth the renewal still runs (the CA decides, ACME backoff applies) and
+    `domain.certificate_renewal_dns_warning` is audited once per certificate. DNS-01 plans
+    (org/project DNS providers, platform wildcards) and generated names are exempt; the panel's
+    own names are never gated.
+  - *Backoffs are separate*: the ACME failure backoff (5 min doubling to 24 h per hostname,
+    surviving delete/re-add) is never reset by a DNS check, so a passing Refresh cannot burn
+    the CA's failed-validation limits; `retry_at` shows it.
+  - *Upgrade*: `dns_state` is empty on existing rows; the verifier fills it on its first pass.
+    Issued certificates keep serving and renewing (never gated); redeploying a service does not
+    touch its domain rows or certificates. Domains without a certificate wait for a passing
+    check before their next order.
 - **Panel URL** (`internal/panel/panelurl`): one `Provider` holds the effective panel URL,
   updated atomically, with `Subscribe` for changes. It is `https://<active panel domain>`
   when a platform admin switched to one, else `--panel-url`, else `http://<--http>`.
@@ -1252,6 +1315,123 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   panel, restart the new one without `--standby`; agents fail over within one reconnect.
   RECOVERY.md has the runbook.
 
+### Deployment regions
+
+A node's `region` (`PATCH /nodes/{node}`, admin-owned, also used by geographic routing) is the
+only region data. A service carries `deployment_regions` (migration 0075, JSON array column
+`services.deployment_regions`, default `[]`), an ordered allow-list of node regions. `[]` is
+**Auto**: placement is exactly what it was before regions existed (no filtering, no
+region-aware spreading). A non-empty list is a hard constraint added to every other one
+(architecture, cordon/maintenance/offline state, isolation, image availability, volume and
+external-access pins, CPU reservation, database member rules); it never adds replicas.
+Validation: each entry matches `core.ValidRegion` and is non-empty, duplicates are dropped
+keeping the first spelling, at most 16, and a region not already saved must be the label of
+at least one current node. Already-saved regions whose nodes were relabelled stay valid (they
+simply have no node). Every environment of the service, previews included, uses the same list.
+
+**One enforcement point.** The scheduler reads the constraint from the context
+(`scheduler.WithRegions`, plus `scheduler.WithExisting` for copies already placed by the same
+operation). `run.execute` sets it from the freshly loaded service before anything is built or
+placed, so every placement inside a deployment inherits it: first deploy and redeploy,
+scale up/down, every strategy's batches, predeploy jobs, rollbacks and promotes (they load the
+current service, so the current list applies), config redeploys queued by drain, node loss
+(failover), node removal and admin moves, previews, and database member placement. The
+node-offline destination choice (`offlineTarget`) sets it from the service it moves and only
+considers in-region destinations: with none the item fails (reason names the regions) before
+anything is stopped or copied, so the service stays on the node with its data. A rolling
+migrate-backend recreates instances on their own nodes, so an instance on a node outside the
+list fails it before anything starts, with a hint to deploy normally (restart mode places
+through the normal path). Inside
+the scheduler the constraint filters `candidates` (so `Place` and `ReservePlace` with CPU
+holds), `WorkerArchs` (cross-build platform), and `BuildNode` only when the image must stay on
+the build node (`NeedWorker`, no registry). A node listed in `only` (volume pin, external pin,
+image present only there) is still removed when it is outside the list: pins never override
+regions; the run then fails with the reason instead of silently running elsewhere.
+
+**Spreading** (only with a non-empty list): each replica goes to the selected region with the
+fewest copies of this placement (counting `Existing`), ties to the region listed first; inside
+the region to the node with the fewest copies, then most free memory, then id. Nodes that do
+not fit (memory estimate for `Spread`, CPU budget for `ReservePlace`) are skipped, so capacity
+can concentrate replicas in some regions; when nothing fits the existing rules apply within
+the selected regions only (memory: least-loaded node still takes it; CPU: the placement
+fails). Rolling batches pass the nodes of earlier batches as `Existing` so a deployment with
+two replicas and two regions ends with one per region even with one-replica batches.
+
+**Errors** are deployment errors (shown with the deployment) wrapping `scheduler.ErrNoNode`:
+`scheduler.ErrRegionUnavailable` (no online, schedulable worker in any selected region),
+`scheduler.ErrRegionCapacity` (in-region workers exist but none has CPU room), and
+`scheduler.ErrOutsideRegions` (every pinned candidate is outside the list). The deploy layer
+adds the pin context: volumes on node X in region R (data migration required), the external
+access port on node X, the image present only on node X (redeploy from source or configure a
+registry). Without a registry a Git build must run on an in-region worker; a service with
+volumes must build on its volume node, so an out-of-region volume node fails before the build.
+
+**Existing workloads.** Saving a list never stops or moves anything; placement changes apply
+at the next deployment. `internal/panel/placement` evaluates a service against a list (saved
+or proposed) for the API: the instances and region distribution of an environment, the volume
+node and region, database members, external-access pins, warnings, and one requirement over
+all environments:
+
+- `none`: everything already runs inside the list (or the list is Auto).
+- `redeploy`: stateless instances run outside; the next deployment replaces them in-region.
+- `replication`: a replicated PostgreSQL, MySQL or Redis/Valkey (more than one member for the
+  platform Valkey) has members outside. The next deployment moves them through replication
+  (below). Saved.
+- `data_migration_required` (PATCH answers 409, nothing saved): a node-local volume of a
+  non-replicated service (stateful apps, `volume_overlap` apps, single-copy databases such as
+  one-member project Valkey or D2, local DuckDB), an external-access port, members of a
+  MongoDB or libSQL cluster, or the volumes of a database with no member and no running copy
+  (a stopped or failed single copy: replication has nothing to copy from, so member 0 would
+  start on an empty volume) are on a node outside the list. A volume pin that was never
+  recorded is judged by the newest copy that did not fail, as the deploy path pins it. Berth has no per-service volume
+  move; the node-offline move (§10 "Node roles") is the only volume transfer and it is
+  node-wide. A region change therefore never releases a volume pin and never starts a
+  service on an empty volume.
+
+Multi-region selection on a non-replicated service with volumes is allowed but every copy runs
+on the volume node (warning `volume_single_region`); fewer replicas than selected regions warns
+`replicas_below_regions`; a selected region without a schedulable worker warns
+`region_unschedulable`. A node whose region label changes is handled the same way: running
+instances stay, the evaluator reports them as outside, the next deployment (or failover)
+places in-region.
+
+**Replicated databases.** Members are placed through the same constraint, region-first
+counting the members that stay (`scheduler.WithExisting` with the in-region members' nodes;
+the free-node and mesh-address preferences still apply inside the regions). A deployment
+whose members are partly outside the list (the `replication` requirement) counts only
+in-region members against `replicas` and runs: in-region scale-down beyond `replicas` (never
+the primary), replace in-region replicas, add in-region members until there are `replicas` of
+them (each copies the primary, so total members temporarily reach in-region + outside, at most
+five), switch the primary over to an in-region replica on this version when the primary is
+outside (one switchover, as in every replicated deployment: PgBouncer/ProxySQL hold queries,
+the agent forwarder makes clients reconnect), then remove the outside members (`leaving`,
+stop, delete the member row); their volumes stay on their nodes, like scale-down. Outside
+members are never recreated and no proxy is created or recreated on their nodes; proxies left
+there are retired after the members (drain period, then stopped: their clients reconnect once
+through the remaining proxies). A replicated Redis in forwarder mode (§11) is decided again once
+the outside members are gone, over the members that remain; the dataplane of a node outside the
+list never reserves or serves its external TLS port (an outside primary's node included), which
+the in-region primary's node serves after the evacuation. Before changing anything the deployment fails when the total
+would exceed five members, when the selected regions cannot run the members to add now (the
+scheduler's region error), when the external-access port is reserved on a node outside the
+list (the API's `external_access` conflict), and when an outside primary is published on
+loopback (it could only be republished by a restart in place). Any failure before the
+switchover leaves the outside primary serving and the new members as replicas, so a retry
+continues; without an in-region replica of this version to switch to the outside primary is
+never restarted in place. The one exception to "never on an outside node" is bringing the
+serving primary back on its own node and volume, which is not a new placement: a stopped
+primary recovered at the start of a deployment, the old primary after an aborted Postgres
+switchover, and a single-copy database becoming member 0 on its own node (then moved as
+above). Automatic promotion after a node loss (Redis/Valkey, libSQL) always takes the most advanced
+replica, inside or outside the list (a lagging in-region replica would drop writes the others
+already have, and they resync from it); the regions only break a tie. The next deployment
+moves an outside primary into the regions by a switchover, which loses nothing. MongoDB and libSQL clusters are not evacuated (their membership and
+promotion rules do not allow the temporary member set): with members outside, a deployment
+fails before changing anything with "data migration required"; the API reports
+`data_migration_required`. Only the deployment a libSQL failover queues (the recorded primary
+still runs as a replica) proceeds, restarting the members where they are, so the failover
+completes.
+
 ### Panel HTTP relay and agent listener handover
 
 On upgraded ingress agents, Traefik's panel service points at the node-local relay
@@ -1275,7 +1455,14 @@ SIGTERM marks panel readiness 503 before a two-second drain window. Runtime depe
 alive until HTTP has drained. The relay's backend list and the preview edge table persist in
 private agent state files. On supported Unix systems agent self-update duplicates loopback
 listeners before shutdown and passes the sockets into an in-place exec, so new connections
-can wait in the kernel accept queue while the agent restarts. Existing upgraded WebSocket/SSE
+can wait in the kernel accept queue while the agent restarts. Listener names in
+`BERTH_LISTEN_FDS` accept listening sockets only; the forwarder's listeners, established
+sessions and DNS sockets travel as named bundles whose state is in a sealed anonymous memfd
+(`BERTH_HANDOVER_STATE`, Linux only), between dataplane binaries and, once, from the in-agent
+forwarder to the dataplane or back (§11 "Dataplane process"). The descriptors are made
+inheritable only for the exec, under `syscall.ForkLock` (no helper process forked meanwhile
+inherits them), and only for a binary that knows the variable (its name is in the binary): an
+older binary would inherit sockets it never closes, so they are closed instead. Existing upgraded WebSocket/SSE
 connections may still disconnect and require client reconnect; bounded queues do not create
 replication or make an arbitrarily long outage seamless. The independent operator-managed
 handoff proxy remains available for an explicit pause/drain/final-snapshot workflow.
@@ -1358,11 +1545,14 @@ and `internal/agent/eastwest` (proxies, iptables).
   database on another node from its first second), on node connect/disconnect/removal/mesh-IP
   change, and every 30 s. Triggers are debounced (250 ms); syncs are serialized; a node that
   reconnects is sent its set again.
-- **Proxies** (agent): per (environment, node) one system container
+- **Proxies** (agent; with `db_forwarder` only for environments with legacy containers, see
+  "Agent forwarder" below): per (environment, node) one system container
   `berth-envproxy-<envid>` (more, `-<n>`, only when two proxied services use the same port: a
   container has one address per network) on `berth-<envid>` with network aliases = the listed
   slugs and their stable service/environment hostnames. Both names share one listener.
   Image: pinned `haproxy:3.4.7-alpine@sha256:…` (66 MB). TCP mode, round robin,
+  no client or server timeout (idleness never closes a session) with TCP keepalive on both
+  sides (`clitcpka`/`srvtcpka`, 30 s/10 s/3),
   `timeout connect 2s`, `retries 2` with `option redispatch 1` (a failed connect goes to the
   next backend), active TCP checks every 3 s (down after 2 failures, up after 1 success).
   HAProxy rather than Traefik: Traefik's TCP load balancer does not retry a failed dial on
@@ -1432,6 +1622,331 @@ and `internal/agent/eastwest` (proxies, iptables).
   env Y (another org) on the same node can neither resolve the slug nor reach the proxy or the
   backend; a container off Berth's bridges is unaffected; a reload, a second proxy slot and
   removal work. `internal/panel/mesh/mesh_docker_test.go` shows the ACL with a real Headscale.
+
+### Agent forwarder (`Hello.db_forwarder`)
+
+Agents that advertise `Hello.db_forwarder` forward east-west traffic and replicated Redis
+themselves; no HAProxy container is needed for either once nothing depends on one, and agents
+that also advertise `Hello.db_forwarder_external_tls` serve a replicated Redis's external TLS port
+too (§14). Packages: `internal/agent/netfwd` (the forwarder, the Redis master tracker, TLS routes,
+the socket handoff), `internal/agent/vip` (the dummy interface via rtnetlink, the address
+allocator), `internal/agent/vipdns` (the per-bridge DNS responder), `internal/agent/dataplane`
+(the separate process that runs all three's sockets, its control channel and supervision), wired
+by `internal/agent/eastwest` (`routes.go`, `forwarder.go`: routes, isolation, legacy containers,
+external listeners) and `internal/agent/forwarder.go`. Flags: `--forwarder on|off` (default on;
+off is the rollback), `--vip-range` (default `198.18.0.0/15`; an invalid range is a start-up
+error), `--dataplane auto|systemd|spawn` (how the dataplane process runs, below). The forwarder
+runs only as root, with the `berth-vip` interface up, the dataplane answering within 20 s of the
+agent's start and able to serve port 53 (it checks by listening on `127.0.0.2:53`, which a
+wildcard `:53` resolver such as dnsmasq would hold); otherwise it is off, the reason is logged
+and the node behaves exactly as before (`db_forwarder` false).
+
+```
+ app (env E, bridge bth-E)          node agent (host netns)                    member / instance
+  getaddrinfo("redis")
+   127.0.0.11 (Docker DNS) ─miss─▶ vipdns on <gw E>:53: "redis" → 198.18.x.y
+  connect 198.18.x.y:6379 ──INPUT (-i bth-E -d vip --dport 6379)──▶ netfwd listener
+                                    (bound to bth-E) ── cached master ──TCP──▶ mesh IP:published port
+                                                                              (local: container IP:port)
+```
+
+- **Names.** Containers the agent creates on an environment network (RunContainer, RunJob and
+  recovered jobs; gVisor containers too) get `HostConfig.DNS = [<their bridge gateway>, <host
+  resolvers that are not loopback>]` and the label `berth.resolver=agent` (a label of that name
+  sent by the panel is dropped). Docker's embedded DNS still answers every name a container on
+  the same network carries, so a local instance stays a direct connection; a name it does not
+  know is forwarded to the agent's DNS on the gateway (its UDP and TCP sockets bound to the bridge,
+  `SO_BINDTODEVICE`, so it does not depend on the isolation rules), which answers the names the
+  panel listed for *that bridge's* environment in `ApplyEnvProxies` (slug, stable `<svc>.<env>.berth.internal`
+  and short names, member and instance aliases) with the route's virtual IP (TTL 5 s; AAAA and
+  other types: an empty answer) and forwards everything else to the host's resolvers (loopback
+  ones included: the dataplane runs in the host namespace). Only a `QUERY` with exactly one
+  question is answered or relayed (another opcode: `NOTIMP`, another count: `FORMERR`, neither
+  reaches the host's resolvers), and relayed queries are bounded per environment (64 at a time)
+  inside the node's pool (512), so one tenant flooding its gateway cannot starve the others.
+  Docker's embedded DNS does not forward a
+  single-label name (a slug) when the container's resolver options set `ndots` explicitly, which
+  they inherit from a host `resolv.conf` that sets it; such hosts' options are passed without
+  `ndots` (`timeout:5` when nothing else is left), so Docker applies its own `ndots:0`. A
+  daemon.json `dns-opts` with `ndots` would still break slugs. When the dataplane is down the
+  gateway refuses the query (ICMP) and Docker moves on to the fallback resolvers: public names
+  keep resolving, Berth names fail until it is back (an agent restart changes nothing). With no
+  IPv4 gateway or no DNS listener on it, a container is created as before (and counts as
+  legacy); a failure to list Docker's networks is retried and a network already served keeps its
+  known gateway, since such a container would stay legacy for good. A new network that reuses a
+  gone network's gateway address drops that network's names at once.
+- **Virtual IPs.** One IPv4 address per (environment, alias) on the dummy interface
+  `berth-vip`, allocated from the VIP range (RFC 2544, never routed) by hashing the key with
+  linear probing, persisted in `<data dir>/vips.json`, so a restarted agent gives every name the
+  address clients cached. Unused addresses stay reserved for a week, or until less than 10 % of
+  the range is free (environment ids are never reused, so a deleted environment's addresses go). Clients keep the service's own port (6379 for Redis), which is why the address, not the
+  port, differs per service. Addresses are added before their routes and removed only after;
+  `berth-vip` is the forwarder's alone, so an address outside the range (a changed
+  `--vip-range`) is removed too, and a range that overlaps the mesh or a network of the host is
+  refused at start. The default range is not: a host network in it (a TUN proxy's fake-IP
+  `198.18.0.1/16`, say) turns the forwarder off with that reason, so a self-updated agent still
+  starts. A transient netlink failure keeps the service's routes as they were.
+- **Routes.** Every (environment, alias, port) is one listener on the VIP, bound to the
+  environment's bridge (`SO_BINDTODEVICE`), so a connection from another bridge to the same
+  address finds no socket even if a rule let it through. The binding is to the bridge's
+  interface index: a network removed and created again under the same bridge name gets a new
+  index, which the agent sends with the route, and the listener is reopened on it. The listener
+  does not bind the service
+  port: VIPs are local addresses, and on Linux a listener on a specific address and one on the
+  wildcard address of the same port exclude each other in either order. A tenant's service on
+  443 would otherwise stop Traefik from starting again on that node (22: sshd, 7001: the
+  panel), and a host service or another tenant's external port on the wildcard address would
+  keep the route from listening. The listener binds a port of its own in 32768-60999 (a hash
+  of the route key, past ports a host service holds on the wildcard address and ports already
+  taken on the same VIP; a route keeps the port its listener has). The nat chain
+  `BERTH-VIP-DNAT`, jumped to first from `PREROUTING` (ahead of Docker's `DOCKER` jump, whose
+  DNAT of a port published on every address would otherwise take the traffic), moves `-i
+  <bridge> -d <vip> --dport <service port>` there. Without a nat table (dockerd with
+  `--iptables=false`) listeners bind the service port as before. An untranslated listener
+  handed over by the in-agent forwarder keeps its port until it is replaced. `BERTH-ISO-IN`
+  (after the config, KV and database-gateway RETURNs) accepts (`-j ACCEPT`, so a host firewall
+  that drops bridge traffic to the host, ufw's default, does not drop it afterwards) exactly
+  `-i <bridge> -d <vip> -p tcp --dport <listener port> -m conntrack --ctorigdstport <service
+  port>`, then drops the whole VIP range, and accepts port 53 (UDP and TCP) on a
+  forwarder DNS gateway only from its own bridge, all ahead of the generic DNS and 80/443
+  exceptions. With the
+  forwarder off the rules are byte-identical to before. Ordinary services forward round robin
+  over the listed backends; a failed dial (2 s) moves on to the next and that backend is tried
+  last for 3 s (HAProxy's retries and redispatch, without active checks). A backend on this node
+  is dialled at its container's bridge address instead of the published port (from the
+  containers' port bindings, rebuilt on every reconcile and right after a container start, stop
+  or death), so there is no NAT or docker-proxy hop. Extra ports (D2 replication) are listeners
+  of their own on the same VIP.
+- **Replicated Redis/Valkey** (`ProxiedService.redis`): the panel lists it on every node with
+  `db_forwarder` where its environment is present, local proxies or members included, with every
+  live member the node can dial (a loopback address only on its own node), the recorded primary
+  first; `backends` keep the legacy computation for HAProxy envproxies and may be empty (a
+  replicated Redis's members never carry the slug there: an envproxy would balance over replicas
+  once the proxies retired). Each node
+  keeps one persistent probe connection per member and sends `ROLE` every 250 ms as the ACL user
+  `berth-probe` (`-@all +role +ping`; password `core.RedisProbePassword` of the database
+  password; not derived while the database's `REDIS_PASSWORD` changed after its members started,
+  since they still use the old one: the route then carries none and the dataplane keeps the
+  credentials it has). The Redis member script and the Valkey start script create the user (only its
+  SHA-256 is written); running members get it live (`DatabaseControl` op `probe_user`, the
+  Valkey reconcile's `ACL SETUSER` + `ACL SAVE`). A new connection goes to the cached master:
+  nothing is probed or resolved on accept. A member stops being the master at once on a `ROLE`
+  reply other than `master` and after two failed probes; its client sessions are closed then
+  (HAProxy's `on-marked-down shutdown-sessions`) and the other members are probed at once, so a
+  FAILOVER closes the old primary's sessions within about one probe interval (measured median
+  97 ms, against HAProxy's 372 ms) and no new connection lands on the demoted member. With no
+  master a new connection waits up to 5 s for one and is then closed. Until the recorded primary
+  has answered a probe itself (start-up, credentials not pushed yet) it stands in, and sessions
+  it received are closed if it turns out not to be the master. Whenever new connections stop
+  going to a member (another master comes first after a reorder, a member that came back still
+  claiming master, a stand-in overtaken while its own probe cannot authenticate, a removed
+  member), the sessions sent to it are closed, so clients never write to two masters. A dial
+  that fails at once waits for a change of master instead of redialling. Probe credentials travel only in
+  `ApplyEnvProxies` over the mTLS stream and are stripped from `envproxies-state.json`; the
+  panel's set hash includes them, its version string does not. The routes themselves are kept in
+  that file beside the request, not in it: an agent from before the forwarder reads the request
+  strictly and would drop the whole set over that field (an agent-only downgrade).
+- **Connections.** No idle deadline exists anywhere on the path, so an idle `SUBSCRIBE` or
+  `BLPOP k 0` stays open indefinitely. Both legs get TCP keepalive (idle 30 s, interval 10 s,
+  3 probes) and `TCP_USER_TIMEOUT` 60 s: a peer that vanished without a FIN is reclaimed within
+  about 60 s when idle and about 80 s with data in flight (the kernel gives up at the first
+  retransmission after the user timeout), and the other leg is closed, so Redis drops the dead
+  subscriber. Bytes move with `io.Copy` between the two `*net.TCPConn` (splice), `TCP_NODELAY`
+  on both legs, kernel buffer autotuning, two goroutines and about 12 KiB of memory per
+  connection, about 6 descriptors (two sockets, a splice pipe per direction). A FIN is passed on
+  (`CloseWrite`) and the other direction may continue while it moves data at least every 30 s.
+  At most 20 000 open connections per route. Measurements (same host, medians of 5 runs,
+  `tools/fwdbench/results.md`): same node, PING p50 19 µs (HAProxy 18 µs), SET/GET -P 1
+  147k/162k ops/s against 39k/40k for the deployed, CPU-limited Redis proxy (167k/176k
+  unlimited: the forwarder uses about 10 % more CPU per request than an unlimited HAProxy, most
+  of it Go scheduler wake-ups); cross node, PING p50 19 µs against 33 µs and 169k/169k against
+  35k/37k, one hop instead of two.
+- **Agent restarts.** Nothing of the data plane lives in the agent (below, "Dataplane process"):
+  a crash, `systemctl restart berth-agent`, a self-update or a stop of the agent leaves every
+  listener, forwarded session and DNS socket where it is. While the agent is away, routes keep
+  forwarding to the backends and Redis masters they know; nothing changes until it is back
+  (a new instance elsewhere, a moved member), and the panel shows nothing unusual beyond the
+  node being offline. VIPs, bridges and rules stay in place.
+- **Cross-project access is unchanged.** Routes only ever carry services of the bridge's own
+  environment. Another project reaches a database only through the database gateway of
+  "Shared preview databases" and "Org-shared databases" (`EnvConfig.databases`, explicit shares
+  only, connections closed when a share is revoked). For a replicated Redis with no healthy
+  proxy the entry lists every member in `redis_members` with `redis_probe` and the gateway
+  follows the master with the same tracker (one per consumer environment and port); `backends`
+  keep the recorded primary only, so an agent that predates either never dials a replica (it
+  follows no failover, though, until the panel records the new primary); the project KV proxy, `/v1/kv` and
+  the queue pool do the same for a Valkey with several members (`EnvKV.members`,
+  `EnvQueues.members`; `backend` is then the recorded primary, and the entry counts as available
+  before one is recorded). A lost member's gateway and KV sessions are closed and its pooled
+  queue connections dropped; reordering the same members or rotating the probe password closes
+  nothing. Both legs get the forwarder's keepalive, user timeout, `TCP_NODELAY` and splice.
+- **Legacy containers.** A running or restarting container with `berth.managed=1` and a
+  `berth.instance` or `berth.job` label, without `berth.resolver=agent` and not a system or
+  build container, makes its environment legacy on the node: it still resolves other nodes'
+  services through envproxy aliases and replicated Redis through its HAProxy proxies. The agent
+  keeps the environment's HAProxy envproxies (now with TCP keepalive 30 s/10 s/3 and no client or
+  server timeout, so they no longer cut idle sessions; `haproxy -c` warns about the missing
+  timeouts) while such a container runs, removes them 15 s after the last one goes, keeps them
+  for every environment when Docker cannot be listed, and reports legacy containers in every
+  `Heartbeat.legacy_resolvers` (`legacy_resolvers_unknown` when it could not list them: the
+  panel then treats the node as not reported, never as "no legacy containers"). A redis-only
+  service (no `backends`) is never rendered into HAProxy.
+- **Forwarder mode (panel).** A replicated Redis/Valkey runs without HAProxy proxies when every
+  node with a live instance of its environment, and every member node, is connected with
+  `db_forwarder`, probe secrets are configured, and no node reports a legacy container in that
+  environment other than the database's own instances (a node with no heartbeat yet counts as
+  unknown, which keeps proxies). At a deployment the panel runs `probe_user` on every running
+  Redis member and syncs the east-west sets of the environment's nodes (30 s bound; a failure
+  keeps the proxies with a warning event), then starts no proxy and retires the existing ones
+  (drain, `Hooks.DatabaseBackendsChanged` re-pushes gateways and KV entries, waited for, then
+  the drain period but at least 5 s so the asynchronous gateway push lands, stop): each client
+  reconnects once. In this mode a switchover re-pushes those member lists (waited for the same
+  way) before the target becomes the master, since the agents probe only listed members, and a
+  region evacuation pushes them again once the outside members are removed. A background pass (every 30 s, holding the database's
+  deployment slot) retires leftover proxies when the condition holds, and in the other
+  direction (a node lost `db_forwarder`, a legacy container appeared) queues one redeploy with
+  trigger `config` (once no deployment of it is queued or running, whatever the last one ended
+  as; at most once per 10 minutes and 3 times in a row without the proxies back) so proxies come
+  back. That redeploy keeps the members where they are: the deployment regions neither refuse
+  nor move anything in it, and the proxies start on the members' nodes; the next ordinary
+  deployment moves the members. A Redis with external access needs `db_forwarder_external_tls` on the external-port node
+  (on every node while it is not placed yet): the dataplane there serves the TLS port (§14
+  "External TLS in the dataplane"), so no HAProxy proxy is left at all. A node whose dataplane does
+  not answer (`Heartbeat.dataplane.up` false) makes the decision wait (pending: nothing is retired
+  or restored). Proxies an earlier panel kept for the external port only (recognised by a configuration
+  version ending in ` external`; they had the alias `<slug>--ext`) are retired like the others and do not count as carrying
+  the slug.
+- **Migration.** Upgrade the panel, then the agents (its rollout self-updates them to its own
+  version). A new panel gates every forwarder feature on the agent's `Hello`, so older agents
+  keep HAProxy until they are upgraded. Nothing changes for running containers:
+  they are legacy and keep HAProxy. The upgraded HAProxy templates change the proxy version, so
+  each existing Redis proxy is replaced once at its database's next deployment. A consumer moves
+  to the agent resolver when it is redeployed (or migrated); a database is in forwarder mode from
+  the first deployment or background pass after its last legacy consumer went, and the HAProxy
+  containers retire themselves, the one publishing the external TLS port included (its clients
+  reconnect once, to the same port, host and certificate). An agent that forwarded in-process
+  (the first forwarder version) hands its listeners and sessions to the dataplane on the
+  self-update that introduces it ("Dataplane process", migration).
+- **Rollback.** `--forwarder off` (or an older agent binary) stops advertising
+  `db_forwarder`: the agent runs HAProxy envproxies for every listed environment again (with the
+  keepalive configuration), which Docker DNS answers before the agent resolver, so containers of
+  both kinds resolve through them, and `legacy_resolvers` is empty; the panel's background pass
+  queues a redeploy of each replicated Redis in an affected environment, which starts its proxies
+  again (one of them publishing the external TLS port). Addresses left on `berth-vip` are inert.
+  With `--forwarder off` the agent empties a running dataplane (its forwarded connections close,
+  as the in-agent forwarder's did when it was turned off) and leaves the process idle. Going back
+  to the in-agent forwarder binary is handled by the self-update ("Dataplane process", rollback);
+  a binary installed by hand needs `systemctl disable --now berth-dataplane`, the unit file
+  removed and `systemctl daemon-reload` first: an idle dataplane would otherwise keep its sockets,
+  and the agent unit's `Wants=` would start it again at boot with a binary that has no dataplane.
+  A panel older than the forwarder (v0.1.12) has no background pass and never restarts stopped
+  proxies: rolling the panel back first leaves every replicated Redis in forwarder mode without a
+  route or name until it is redeployed. Roll back in this order: `--forwarder off` on every
+  agent, wait until each replicated Redis runs its HAProxy proxies again (the new panel's pass
+  redeploys them), stop and remove `berth-dataplane` on each node, then downgrade the panel, then
+  the agents (DEPLOYMENT §11).
+
+### Dataplane process
+
+The forwarder's data plane runs in a long-lived process of its own, `berth-agent dataplane`
+(`internal/agent/dataplane`), so that an agent crash, `systemctl restart berth-agent` or an agent
+self-update drops no forwarded connection. It owns the sockets: every route's listener and its
+established sessions (`netfwd`), the DNS sockets on bridge gateways (`vipdns`) and the TLS
+listeners of database external ports. The agent keeps everything else: the `berth-vip` interface
+and its addresses (it adds them before routes need them and removes them only when no route uses
+them, from the same state it restores at start, so an agent restart changes none), the iptables
+chains, the VIP allocation, the local backend map and the computation of routes from
+`ApplyEnvProxies`. Nothing in the dataplane parses tenant traffic beyond the TLS handshake of an
+external port; it answers DNS for the names it was given and forwards bytes otherwise.
+
+- **Process model.** Under systemd (`--dataplane auto` when `INVOCATION_ID` is set,
+  `/run/systemd/system` exists and `systemctl` is on the path, or `systemd`) the dataplane is its own unit, `berth-dataplane.service`: `Restart=always`,
+  `RestartSec=1`, no `PartOf=`/`BindsTo=` on `berth-agent.service` (the agent unit only `Wants=`
+  it), so restarting or stopping the agent never touches it. The installers write and start it
+  (never restart it); an agent that finds the unit missing (it self-updated from a version
+  without it) writes the same unit for its own binary and data directory and runs `systemctl
+  daemon-reload` and `systemctl enable --now` (argv only). Without systemd (`spawn`, e.g. a node
+  that is itself a container) the agent starts it as a detached process in a session of its own,
+  logging to `<data dir>/dataplane.log`; it outlives the agent and a later agent finds it on the
+  socket. A child of the agent's unit with `KillMode=process` was rejected: systemd counts the
+  leftover as part of the agent's unit (a `systemctl stop berth-agent` would leave an untracked
+  process, the next start a second one), it shares the agent's cgroup limits and accounting, and
+  its restarts after a crash would depend on the agent being up to restart it.
+- **Control channel.** A Unix stream socket, `<data dir>/dataplane.sock`: mode 0600 in the 0700
+  data directory, and both ends check the peer's `SO_PEERCRED` (the same effective user, root);
+  no TCP. Messages are a 4-byte length and a JSON document; descriptors (a handover) follow a
+  message as single bytes carrying `SCM_RIGHTS`, 250 per byte. Operations: `hello` (protocol,
+  version, pid, whether it can serve and why not, whether its binary on disk changed), `apply`,
+  `status`, `adopt`, `upgrade`, `release`. Secrets (Redis probe passwords, external TLS keys)
+  cross it in memory only: the dataplane writes no file, its answers, status and errors never
+  carry them (a bad key is "invalid TLS certificate or key" for the route), and the agent's
+  `envproxies-state.json` still strips them.
+- **State and reconcile.** The agent's client keeps the configuration it applied, section by
+  section (routes, external routes, DNS networks, the local backend map), and on every
+  (re)connection pushes all of it; while connected each change goes out as it happens. Applies
+  carry a generation (the client's start time in nanoseconds, then one per change; a client
+  whose clock is behind the generation the dataplane applied last, a clock stepped back, starts
+  2^40 past it on its first connection), and the dataplane ignores one older than the last it
+  applied, so an old agent process cannot undo a newer one. Apply is idempotent: an unchanged route keeps its listener and sessions, a changed
+  backend list or member list keeps the listener, and a new route opens one (there is one
+  listener per address, so nothing is ever listened on twice). A route pushed without its probe
+  password or certificate (an agent restarted from its state file) keeps the ones the dataplane
+  has; the panel's next push brings them anyway. While the agent is down, the dataplane forwards
+  with what it has; the client notices a dataplane that went away within a second (a status
+  request every second) and reconnects, starting it when it does not answer.
+- **Upgrades.** The dataplane runs the agent's binary (`berth-agent dataplane`). After a
+  self-update (or a binary replaced by hand) the agent finds the dataplane `stale` (the inode at
+  its path differs from `/proc/self/exe`) and asks it to `upgrade`: it stops answering, hands its
+  listeners, established sessions and DNS sockets to the binary on disk with the memfd handover
+  (`handover.Stash`/`Exec`, the mechanism the agent's own self-update used for the in-agent
+  forwarder: sessions paused between reads, nothing lost or repeated, half-close state kept, at
+  most 50 000 sessions, a peer that stops reading for 5 s closed) and re-executes in place (same
+  PID, so systemd keeps tracking it). TLS sessions of external ports cannot move (their keys live
+  in the process): they are closed and their clients reconnect once; their listener moves, so
+  new connections wait in the accept queue and the new process serves them once the certificate
+  comes again (keys are not handed over): at once from a running agent, which pushes everything
+  it holds after the upgrade, or with the panel's next push when the agent itself just restarted
+  (the upgrade after a self-update; about a second in the lifecycle test). Probes resume when the
+  credentials come back the same way; until then each Redis route uses the master it used before.
+- **Migration.** The self-update from the in-agent forwarder hands its bundles (`netfwd`,
+  `vipdns`) to the next binary as before; that binary starts the dataplane, passes them over the
+  socket (`adopt`, the descriptors by `SCM_RIGHTS`), and only then pushes its configuration, which
+  finds every route already served. No connection is dropped.
+- **Rollback.** Before a self-update to a binary without the dataplane (`<new> dataplane
+  --protocol` fails), the agent asks the dataplane to `release`: it hands its east-west listeners,
+  sessions and DNS sockets back over the socket and closes the external TLS routes; the agent
+  stashes them under the names the older binary takes, stops the dataplane for good (`systemctl
+  disable --now berth-dataplane` and the unit file removed, so the agent unit's `Wants=` does not
+  start it at boot; or SIGTERM to the spawned process) and executes the old binary,
+  which resumes them in-process. Its node no longer advertises `db_forwarder_external_tls`, so a
+  replicated Redis with external access there leaves forwarder mode: the background pass queues a
+  redeploy that starts its HAProxy proxies again, one of them publishing the external TLS port.
+- **Dataplane crash.** The one case that drops forwarded connections: a dataplane that dies (a
+  bug, `kill -9`, `systemctl restart berth-dataplane`) closes everything it carried; clients
+  reconnect. systemd restarts it after 1 s (without systemd the agent starts it on its next
+  attempt); the agent pushes the whole configuration as soon as it answers. Measured in the
+  lifecycle test (`internal/e2e/upgrade/dataplane_docker_test.go`, spawn mode, where the agent
+  restarts it): new east-west connections and the external TLS port work again 2.7 s after a
+  `kill -9` (two runs); every forwarded connection reconnects once. Under systemd the restart is
+  `RestartSec=1` plus the agent's push. To
+  keep this case rare the process is small: no Docker client, no panel stream, no build or log
+  code; a stop (`SIGTERM`) closes everything too, which is why the installers never restart it.
+- **Health.** `Hello.dataplane` and every `Heartbeat.dataplane` report whether it answers, its
+  version, pid, start time, routes, external routes, open forwarded connections, the last apply's
+  errors and whether an upgrade is due. The panel shows a node whose dataplane does not answer
+  with a warning (`Node.warnings`) and holds forwarder-mode decisions for its databases until it
+  is back; connections it carried may well still be open.
+- **Proven by** `internal/agent/dataplane` (socket mode, agent gone and a new agent's stripped
+  push keeping probes authenticated, stale generations ignored, a restarted dataplane getting
+  everything back, adopt and release of real sockets, not-ready refusal, no secrets in answers),
+  `internal/panel/agentsrv` (the dataplane warning), the installer tests, and
+  `TestDataplaneLifecycle`: one real node, a 3-member replicated Redis, an app with an idle
+  `SUBSCRIBE` and a writer (`INCR` every 200 ms) through the forwarder and a TLS subscriber on the
+  external port: migration from the in-agent forwarder by self-update, `kill -9` of the agent and
+  an agent restart (0 disconnects, later `PUBLISH` received over both paths), an agent
+  self-update with the dataplane upgrade and a dataplane binary upgrade alone (0 east-west
+  disconnects; the TLS session reconnects once), certificate rotation and failover over TLS,
+  `kill -9` of the dataplane, and the rollback by self-update.
 
 ## 12. Hardening notes (from the 2026-10-26 security review)
 
@@ -1662,7 +2177,8 @@ connection and external access".
   numbers only), and a conflict says only "used by another database on this node".
 - **Placement**: the port is reserved where the database runs: the API takes the node of the
   running production instance (for a replicated database the port is published by the proxy
-  instance on that node, which always reaches the primary, §16b); a database not placed yet reserves it on its first deployment
+  instance on that node, which always reaches the primary, §16b, or, for a replicated Redis in
+  forwarder mode, served by that node's dataplane; "External TLS in the dataplane" below); a database not placed yet reserves it on its first deployment
   (`RunContainer` time; auto re-picks if taken there, a custom port fails the deployment with a
   clear message). An enabled database is pinned to that node (its data volume is there too): a
   deployment while the node is offline fails instead of moving it. A pin to a node that was
@@ -1755,7 +2271,8 @@ connection and external access".
   `POST .../connection/reveal` (§5; viewers cannot), masked in the UI until the eye or a copy
   button is pressed. External access is TLS-only: PostgreSQL, MySQL and Redis
   publish it on a TLS-only listener of the proxy that owns the external port (a second
-  PgBouncer on 6432 and ProxySQL on 3307 in front of the first, an HAProxy frontend on 6380),
+  PgBouncer on 6432 and ProxySQL on 3307 in front of the first, an HAProxy frontend on 6380; a
+  replicated Redis in forwarder mode has no proxy and the agent's dataplane terminates TLS, below),
   started by the proxy script when the certificate files are present; internal clients keep the
   plaintext listener and switchovers (PAUSE, primary rewrite, the ProxySQL monitor) are
   unchanged. MongoDB and libSQL have no TLS listener and cannot be exposed. Access saved before
@@ -1799,12 +2316,59 @@ connection and external access".
   `POST .../external-access/dns-check` compares the host's resolution against the database's own
   node (not an ingress node). The proxy script is told the new certificate without replacing the
   container: `agent/dbcontrol`'s `external_tls_rotate` writes the files and reloads in place
-  (HAProxy `SIGUSR2`, PgBouncer `SIGHUP`, ProxySQL `PROXYSQL RELOAD TLS`), and
+  (HAProxy `SIGUSR2`, PgBouncer `SIGHUP`, ProxySQL `PROXYSQL RELOAD TLS`; a dataplane-served
+  Redis port has no proxy: the row is updated and the node's next east-west set, asked for at
+  once, carries the new certificate), and
   `external_tls_config`'s fingerprint is read from the file on disk instead of the container's
   env so `ensureProxies` recognizes the hot-reloaded certificate and does not fall back to
   replacing the container. `GET .../external-access/ca.pem` is `404 publicly_trusted` for this
   issuer (there is nothing to pin); clients use their platform trust store (`sslmode=verify-full`
   with no `sslrootcert`, MySQL `?tls=true`, `rediss://`).
+- **External TLS in the dataplane** (a replicated Redis in forwarder mode, §11; agents with
+  `Hello.db_forwarder_external_tls`): no container publishes the port. The deployment reserves
+  it and prepares the certificate exactly as for a proxy (`externalPorts`, `externalTLS`; the
+  same port, host and certificate, self-signed or platform, so clients change nothing), then
+  pushes the node's east-west set, whose `RedisRoute.external` (port, allowlist, closed,
+  certificate, key) the panel lists while access is enabled and placed on that node, the node's
+  agent serves external ports, a certificate exists and **no live container of the database
+  holds the port** (a hold means an HAProxy proxy publishes it: the dataplane stands back, and
+  takes over once it stopped; the pre-`RunContainer` sync removes the dataplane listener before a
+  proxy that is about to publish the port binds it, so the two never compete). The key travels
+  only in that node's set over the mTLS stream (the version string excludes it, the agent's
+  state file strips it) and to the dataplane over its local socket, memory only.
+  - *Listener*: the dataplane listens on `[::]:<port>` (dual stack; all host addresses, as
+    Docker's `0.0.0.0`/`::` binding did; IPv4 only on a host booted without IPv6), not bound to a bridge, terminates TLS (TLS 1.2 or
+    newer, as HAProxy's `ssl-min-ver TLSv1.2`; no client certificates; Go's default suites, TLS
+    1.3 with AES-GCM or ChaCha20, X25519MLKEM768 negotiated in practice; the certificate chain
+    as stored, leaf first) and forwards to the member answering `ROLE master` with the same
+    tracker as the internal route (its own probes). A handshake must finish within 10 s
+    (waiting for a slot included), at most 64 handshakes run at once per dataplane (the rest
+    wait within their 10 s), and at most 20 000 connections per port; once established there is
+    no idle deadline, both legs get keepalive (30 s/10 s/3) and `TCP_USER_TIMEOUT` 60 s like
+    internal connections, and the backend leg is plaintext on the node (to a local member's
+    container address, or a member's mesh address). A failover closes the old master's TLS
+    sessions like internal ones.
+  - *Allowlist*: the agent writes the port's rules into `BERTH-EXTERNAL-INPUT` before the
+    listener opens: traffic from Berth bridges continues to `BERTH-ISOLATION-INPUT` (which drops
+    a container dialling a host address), allowed ranges from anywhere else are accepted (in
+    `INPUT`, so a host firewall does not close a port Docker's DNAT used to route around), the
+    rest of the port is dropped; an empty allowlist accepts every address. A restricted listener
+    is not served while the rules are not enforced (the apply reports it), a closed one never.
+    An allowlist change is pushed live with the east-west set (`api.ExternalListeners`, no
+    redeploy); an established session from a source no longer allowed stops receiving
+    packets and is reclaimed by the user timeout.
+  - *Rotation*: a new certificate (or the same one pushed again) serves the next handshakes;
+    established sessions keep theirs.
+  - *No holds*: nothing is recorded in `database_external_holds` for the dataplane's listener;
+    the enabled row reserves the port. Turning access off or moving it removes the listener at
+    the node's next set (at once for a connected node); there is no `closing` state for it.
+  - *Restarts*: an agent restart keeps the listener and its sessions; a dataplane upgrade keeps
+    the listener but closes established TLS sessions (once); a dataplane crash closes both until
+    it is back (§11 "Dataplane process").
+  - *Measured* (`tools/fwdbench/results.md`, medians of 5 runs, a client dialling a host
+    address, full handshakes): TLS handshake p50/p99 442/638 µs against 561/822 µs for the
+    deployed HAProxy proxy, PING over TLS 19/25 µs against 23/31 µs, SET/GET -P 1 116k/121k
+    ops/s against 28k/27k (96k/100k without its CPU limit), 13.4 against 18.2 µs CPU per request.
 - **Proven by**: `internal/panel/dbexternal` (reserved ports, CIDR parsing, assignment and
   uniqueness), `internal/panel/store/sqlite/external_test.go` and the cross-tenant cases,
   `internal/panel/api/external_test.go` (validation, 409 across orgs without leaking, role,
@@ -2158,8 +2722,10 @@ only a new or changed member count is checked, so an existing two-member cluster
 - **Entry point**: clients dial the database slug, which resolves to a proxy instance on every
   member's node (and on the external-port node): PgBouncer (transaction pooling; `PAUSE` holds
   queries during a switchover), ProxySQL (its writer hostgroup follows `read_only`; queries
-  wait while it is empty), HAProxy for Redis (routes to the member reporting `role:master`).
-  MongoDB has no proxy: the slug is a seed and drivers follow the replica set. Members are
+  wait while it is empty), and for Redis the agent forwarder on every node (§11 "Agent
+  forwarder": it follows the member answering `ROLE` with `master`; HAProxy proxies only while
+  a legacy consumer or a node without `db_forwarder` needs them; the external TLS port is served
+  by the external-port node's dataplane, §14). MongoDB has no proxy: the slug is a seed and drivers follow the replica set. Members are
   reached as `<slug>--m<k>` (`MemberAlias`; `--` never appears in a slug) through the east-west
   proxy. Proxies list every ordinal below `MaxOrdinal` up front, so adding or removing a member
   never restarts a proxy.
@@ -2194,15 +2760,18 @@ only a new or changed member count is checked, so an existing two-member cluster
     move a TCP session, so what clients see is bounded, not hidden: a write still paused on the
     old primary when it turns into a replica is answered `-READONLY` (Redis re-runs postponed
     commands after the switch and rejects writes on a replica; the command was not executed),
-    and so is every further write on that connection until HAProxy marks the old primary down
-    and closes its sessions (`on-marked-down shutdown-sessions`). The check's
+    and so is every further write on that connection until the forwarder (or a legacy HAProxy)
+    sees the old primary demoted and closes its sessions (`on-marked-down shutdown-sessions`;
+    the forwarder within about one 250 ms probe interval, measured median 97 ms). The check's
     `expect min-recv 40 string role:master` decides on the first 40 bytes of the `INFO
     replication` reply (the role line ends by byte 33), so a replica fails at once instead of
     at `timeout check` (3 s, which only bounds a stalled member: a proxy on another node reaches
     the primary over the mesh, where a healthy check already takes ~0.5 s); it runs every 200 ms
     (`fall 2`, `rise 1`): the old primary leaves and
     the new one joins within about 0.5 s, during which a new connection can reach either member
-    (or, briefly, none). Proxies are reused across deployments, so the configuration's first
+    (or, briefly, none). The Redis HAProxy has no client or server timeout and TCP keepalive
+    on both sides (30 s/10 s/3), so an idle `SUBSCRIBE` is never cut; the template change
+    replaces each existing proxy once at the next deployment. Proxies are reused across deployments, so the configuration's first
     line carries a hash of the proxy script (`databases.ProxyConfigVersion`, read with control
     op `proxy_config`; PgBouncer and ProxySQL report none yet). Before the switchover, an
     outdated proxy is replaced, and an outdated one kept on a node whose members were removed is
@@ -2250,7 +2819,8 @@ only a new or changed member count is checked, so an existing two-member cluster
 - **Around the database**: the workbench runs in the primary's container; backups in a
   replica's (the primary when none runs; Postgres replicas run with `hot_standby_feedback` so a
   long `pg_dump` is not cancelled); external access is published by the proxy on the
-  external-port node (by a member for MongoDB); terminals and the instance list label each
+  external-port node (by a member for MongoDB; by the node's dataplane for a Redis in forwarder
+  mode); terminals and the instance list label each
   instance with its member and role; `GET /services/{id}/members` reports each member's live
   replication state.
 - **Limits**: ordinary deployments and settings updates reuse proxies with unchanged port
@@ -2560,7 +3130,10 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   the SHA-256 comes over the mTLS stream, so the download needs no trust of its own (system
   roots plus the panel CA). The agent verifies the digest, runs `<new> version`, swaps itself
   next to its executable (keeping `.prev`), answers ok and exits 75 a second later for systemd
-  (`berth-agent.service` has `Restart=always`), or re-executes itself. Workers go in batches of 3,
+  (`berth-agent.service` has `Restart=always`), or re-executes itself. Forwarded connections
+  are not the agent's: the dataplane keeps them across the restart, and the new agent re-executes
+  it on the new binary, which hands them over (§11 "Dataplane process"; a target binary without
+  the dataplane takes them back instead). Workers go in batches of 3,
   ingress nodes one at a time and last; a node counts as done when it reconnects on the new
   version and, for an ingress node, `RefreshNode` confirms its routes. The rollout stops at the
   first failure. Nodes offline during the rollout are updated when they reconnect if automatic
@@ -2664,7 +3237,8 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
 - **Members**: owners choose 1, 3 or 5 members (`PUT .../capabilities/valkey/members`); the count
   is the hidden service's `Replicas`, so no column holds it. With more than one member
   `databases.Replicated` treats the Valkey like a Redis cluster: member 0 keeps the existing
-  volume, the others copy the primary, an HAProxy per node follows `role:master`, and the
+  volume, the others copy the primary, the agent forwarders (§11 "Agent forwarder"; legacy:
+  an HAProxy per node) follow `role:master`, and the
   failover path promotes a replica when the primary's node stays offline past the grace period.
   Odd counts let a primary cut off from its replicas stop accepting writes (write quorum).
   `databases.IsCluster` stays user-database-only (shared gateways, previews, org sharing).
@@ -3382,6 +3956,9 @@ the isolation drop applies; a container that knows the hostname or a short code 
 nothing or reaches only its own gateway, and the database itself still checks the scope's
 credentials. Backends are the scope's proxy instances (PgBouncer/ProxySQL/HAProxy) when it has
 them, else the single primary member (none while a promotion is unconfirmed), never a replica.
+A replicated Redis without a healthy proxy (forwarder mode) lists every member with
+`redis_probe`, recorded primary first: the agent forwards to the member its persistent `ROLE`
+probe reports as master (older agents dial the first reachable one, the recorded primary).
 MongoDB elects primaries without the panel, so its entry lists every member with
 `writable_primary_only`: per connection the agent sends `hello` on a separate probe connection
 and forwards only to the member reporting `isWritablePrimary` (nothing during an election);
@@ -4121,8 +4698,15 @@ pulls anonymously, and ambiguous matches require an explicit choice. The optiona
 anonymous access. The UI shows catalog-derived `images` metadata and the selection in both
 normal and direct installation flows. It never handles a registry password.
 
-Explicit and automatic credential attachment both require the installing actor to be an owner,
-matching ordinary image-service creation. The installer validates the chosen ID via OrgStore
+Registry hosts are compared canonically: Docker Hub's aliases (`docker.io`, `index.docker.io`,
+`registry-1.docker.io`, `registry.hub.docker.com`) are one registry and an explicit `:443` is
+dropped. An attached image is rewritten to name the registry exactly as the credential does,
+because deployment compares them verbatim.
+
+Explicit credential attachment requires the installing actor to be an owner, matching ordinary
+image-service creation. An automatic match for a member is not attached: the image is pulled
+anonymously (as before automatic matching existed) and the install result carries a
+`registry_credentials` warning for that service. The installer validates the chosen ID via OrgStore
 and its host against the resolved image before provisioning databases or writing services.
 The stored Source retains the credential ID for deployment and rollback; the existing deploy
 path rechecks its registry host and decrypts it only for mTLS dispatch to the node agent.

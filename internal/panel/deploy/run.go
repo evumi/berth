@@ -85,6 +85,9 @@ type run struct {
 	// ingress had not confirmed yet; the final drain takes them along.
 	deferred     []*core.Instance
 	reservations []func(string, func() error) (bool, error)
+	// placed: nodes of the instances placed so far (one entry per copy), the Existing of the
+	// next placement when deployment regions are set (regions.go).
+	placed []string
 }
 
 func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
@@ -214,6 +217,9 @@ func (r *run) execute(ctx context.Context) error {
 		svc.Strategy = core.StrategyRolling
 	}
 	r.svc = svc
+	// The one place deployment regions enter placement: everything this run builds or places
+	// (instances, rolling batches, predeploy jobs, database members) inherits them.
+	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
 	env, err := r.os.Environment(ctx, r.dep.EnvironmentID)
 	if err != nil {
 		return errors.New("the environment no longer exists")
@@ -493,6 +499,9 @@ func (r *run) build(ctx context.Context) error {
 			if e != nil {
 				return e
 			}
+			if n, out := r.outsideNode(ctx, pin); out {
+				return volumeRegionErr(ctx, n) // before building: the image could only run there
+			}
 			if n.Status != core.NodeOnline || !n.Worker {
 				return fmt.Errorf("the service's volumes are on node %s, which is offline or not a worker; restore it before deploying", nodeName(*n))
 			}
@@ -750,7 +759,11 @@ func nodeName(n core.Node) string {
 // ---------- instances ----------
 
 func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
-	return r.placeWithReplacement(ctx, n, r.svc.Strategy == core.StrategyRecreate)
+	nodes, err := r.placeWithReplacement(r.withPlaced(ctx), n, r.svc.Strategy == core.StrategyRecreate)
+	for _, node := range nodes {
+		r.placed = append(r.placed, node.ID)
+	}
+	return nodes, err
 }
 
 func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool) ([]core.Node, error) {
@@ -763,6 +776,9 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 		if pin, err = r.volumeNode(ctx); err != nil {
 			return nil, err
 		}
+	}
+	if err := r.placeRegionChecks(ctx, extPin, pin); err != nil {
+		return nil, err
 	}
 	if pin != "" {
 		if len(only) > 0 && !slices.Contains(only, pin) {
@@ -777,7 +793,7 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 				return nil, err
 			}
 			if ids != nil && len(ids) == 0 {
-				return nil, fmt.Errorf("no online worker runs %s images", r.imageArch)
+				return nil, archRegionErr(ctx, r.imageArch)
 			}
 			only = ids
 		}

@@ -131,7 +131,7 @@ func (r *Runtime) startRecoverableJob(ctx context.Context, req *agentpb.RunJob, 
 	if err := r.jobState.put(rec); err != nil {
 		return "", false, fmt.Errorf("persist job acceptance: %w", err)
 	}
-	opts := jobCreateOptions(req, runtime)
+	opts := jobCreateOptions(req, runtime, r.containerDNS(ctx, req.GetContainer().GetNetwork()))
 	for k, v := range r.extra {
 		opts.Config.Labels[k] = v
 	}

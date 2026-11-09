@@ -52,7 +52,7 @@ func TestValidateJob(t *testing.T) {
 
 func TestJobCreateOptions(t *testing.T) {
 	j := validJob()
-	o := jobCreateOptions(j, RuntimeGVisor)
+	o := jobCreateOptions(j, RuntimeGVisor, nil)
 	if o.Name != "berth-job-crr_abc123" {
 		t.Fatalf("name %q", o.Name)
 	}

@@ -24,6 +24,7 @@ AGENT_SHA256_ARM64='[[.SHA256Arm64]]'
 ROOT=${BERTH_INSTALL_ROOT:-}
 BIN="$ROOT/usr/local/bin/berth-agent"
 UNIT="$ROOT/etc/systemd/system/berth-agent.service"
+DP_UNIT="$ROOT/etc/systemd/system/berth-dataplane.service"
 TRAEFIK_API='http://127.0.0.1:8082'
 
 PANEL=''
@@ -301,11 +302,34 @@ if [ -n "$PUBLIC_IP" ]; then
 	set -- "$@" --public-ip "$PUBLIC_IP"
 fi
 mkdir -p "$(dirname "$UNIT")"
+# The forwarder's data plane (ARCHITECTURE §11 "Dataplane process"): its own unit, so restarting
+# or stopping the agent never drops forwarded connections (no PartOf/BindsTo on the agent).
+{
+	echo "[Unit]"
+	echo "Description=Berth node dataplane (agent forwarder)"
+	echo "After=network-online.target docker.service"
+	echo "Wants=network-online.target"
+	echo "StartLimitIntervalSec=0"
+	echo ""
+	echo "[Service]"
+	echo "Type=simple"
+	echo "ExecStart=/usr/local/bin/berth-agent dataplane --data-dir $ROOT$DATA_DIR"
+	echo "Restart=always"
+	echo "RestartSec=1"
+	echo "TimeoutStopSec=15"
+	echo "LimitNOFILE=1048576"
+	echo "NoNewPrivileges=yes"
+	echo "PrivateTmp=yes"
+	echo ""
+	echo "[Install]"
+	echo "WantedBy=multi-user.target"
+} >"$DP_UNIT.new"
+mv -f "$DP_UNIT.new" "$DP_UNIT"
 {
 	echo "[Unit]"
 	echo "Description=Berth node agent"
 	echo "After=network-online.target docker.service tailscaled.service"
-	echo "Wants=network-online.target docker.service"
+	echo "Wants=network-online.target docker.service berth-dataplane.service"
 	echo ""
 	echo "[Service]"
 	echo "ExecStart=/usr/local/bin/berth-agent $*"
@@ -317,6 +341,10 @@ mkdir -p "$(dirname "$UNIT")"
 } >"$UNIT.new"
 mv -f "$UNIT.new" "$UNIT"
 systemctl daemon-reload
+# Started, never restarted: a running dataplane keeps its connections, and the agent upgrades it
+# in place when its binary changed.
+systemctl enable berth-dataplane.service >/dev/null 2>&1 || die "systemctl enable berth-dataplane failed"
+systemctl start berth-dataplane.service || die "systemctl start berth-dataplane failed"
 systemctl enable berth-agent.service >/dev/null 2>&1 || die "systemctl enable failed"
 systemctl restart berth-agent.service || die "systemctl restart failed"
 echo "berth install: done. The node shows up in the panel within a few seconds (journalctl -u berth-agent)."

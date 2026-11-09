@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"sort"
@@ -39,13 +38,24 @@ type dbRoute struct {
 	backends       []dbBackend
 	// primaryOnly: forward only to the backend that reports itself the writable primary.
 	primaryOnly bool
+	// redis: backends are every member of a replicated Redis; connections follow the master
+	// the route's tracker reports (masters.go).
+	redis *redisProbe
 }
 
 func (a *dbRoute) same(b *dbRoute) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.service != b.service || a.scope != b.scope || a.primaryOnly != b.primaryOnly || len(a.backends) != len(b.backends) {
+	if a.service != b.service || a.scope != b.scope || a.primaryOnly != b.primaryOnly || (a.redis == nil) != (b.redis == nil) {
+		return false
+	}
+	if a.redis != nil {
+		// The tracker follows the master and closes a demoted member's sessions itself; new
+		// probe credentials or another order of the same members change nothing for clients.
+		return a.redis.sameMembers(b.redis)
+	}
+	if len(a.backends) != len(b.backends) {
 		return false
 	}
 	for i := range a.backends {
@@ -91,11 +101,17 @@ func validateDatabases(e *agentpb.EnvConfig, reserved ...int) error {
 		if len(d.GetBackends()) > maxDBBackends {
 			return fmt.Errorf("config: environment %s: too many database backends", e.GetEnvId())
 		}
-		for _, b := range d.GetBackends() {
+		if len(d.GetRedisMembers()) > maxDBBackends {
+			return fmt.Errorf("config: environment %s: too many database backends", e.GetEnvId())
+		}
+		for _, b := range append(append([]*agentpb.DatabaseBackend(nil), d.GetBackends()...), d.GetRedisMembers()...) {
 			ap, err := netip.ParseAddrPort(b.GetAddr())
 			if err != nil || ap.Port() == 0 || ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() || b.GetNodeId() == "" {
 				return fmt.Errorf("config: environment %s: invalid database backend", e.GetEnvId())
 			}
+		}
+		if d.GetRedisProbe() != nil && d.GetWritablePrimaryOnly() {
+			return fmt.Errorf("config: environment %s: a database entry is either MongoDB or Redis", e.GetEnvId())
 		}
 	}
 	return nil
@@ -111,6 +127,17 @@ func newDBRoutes(e *agentpb.EnvConfig) map[int]*dbRoute {
 		for _, b := range d.GetBackends() {
 			ap, _ := netip.ParseAddrPort(b.GetAddr()) // validated
 			r.backends = append(r.backends, dbBackend{addr: ap, node: b.GetNodeId()})
+		}
+		if p := d.GetRedisProbe(); p != nil {
+			// The members (a panel that predates redis_members listed them as backends).
+			members := d.GetRedisMembers()
+			if len(members) == 0 {
+				members = d.GetBackends()
+			}
+			r.redis = newRedisProbe(members, p)
+			if r.redis == nil {
+				r.redis = &redisProbe{user: p.GetUser(), pass: p.GetPassword()} // no member yet
+			}
 		}
 		out[int(d.GetPort())] = r
 	}
@@ -234,13 +261,15 @@ func (s *Server) dialDB(ctx context.Context, addr string) (net.Conn, error) {
 	if s.cfg.DBDial != nil {
 		return s.cfg.DBDial(ctx, addr)
 	}
-	d := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	d := net.Dialer{Timeout: 5 * time.Second, KeepAliveConfig: tcpKeepAlive}
 	return d.DialContext(ctx, "tcp", addr)
 }
 
 // proxyDB forwards one client connection to the first reachable backend of its environment's
 // route on that port. Backends are ordered by the panel (proxy instances or the primary only,
-// never a read-only replica); a loopback backend is only reachable on its own node.
+// never a read-only replica); a loopback backend is only reachable on its own node. A replicated
+// Redis route goes to the master its tracker caches instead, and the connection is closed when
+// that member stops being the master.
 func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	s.mu.Lock()
 	id, ok := s.byNet[network]
@@ -266,6 +295,11 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	s.dbConns[k][c] = struct{}{}
 	backends := append([]dbBackend(nil), r.backends...)
 	primaryOnly := r.primaryOnly
+	redis := r.redis != nil
+	var mt *masterTracker
+	if redis {
+		mt = s.trackers[dbTrackerKey(id, port)]
+	}
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -276,7 +310,25 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 		s.mu.Unlock()
 		_ = c.Close()
 	}()
+	tuneTCP(c)
 	var b net.Conn
+	if redis {
+		if mt == nil {
+			return
+		}
+		// The cached master, never a probe on accept; with none, wait up to the hold.
+		conn, a, ok := s.connectMaster(mt, s.dialDB)
+		if !ok {
+			return
+		}
+		if !mt.register(c, a) {
+			_ = conn.Close()
+			return
+		}
+		defer mt.unregister(c, a)
+		b = conn
+		backends = nil
+	}
 	for _, be := range backends {
 		if be.addr.Addr().IsLoopback() && be.node != s.cfg.NodeID {
 			continue
@@ -297,6 +349,7 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 		return
 	}
 	defer b.Close()
+	tuneTCP(b)
 	// The route may have changed while dialling: Apply closed the registered client then.
 	s.mu.Lock()
 	_, still := s.dbConns[k][c]
@@ -304,10 +357,7 @@ func (s *Server) proxyDB(c net.Conn, network string, port int) {
 	if !still {
 		return
 	}
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(b, c); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(c, b); done <- struct{}{} }()
-	<-done
+	pipe(c, b)
 }
 
 // writablePrimary probes addr on a connection of its own: a secondary or an unreachable member

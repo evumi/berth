@@ -40,9 +40,18 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 		nodes, err := s.Place(ctx, replicas, resources.MemoryMB, only)
 		return nodes, func(string, func() error) (bool, error) { return false, nil }, err
 	}
-	ws, err := s.candidates(ctx, only)
+	ws, all, err := s.candidatesAll(ctx, only)
 	if err != nil {
 		return nil, nil, err
+	}
+	cons := ConstraintFrom(ctx)
+	if len(ws) == 0 && len(cons.Regions) > 0 {
+		return nil, nil, s.regionErr(all, only, cons.Regions)
+	}
+	var rs *regionSpread
+	existing := existingCounts(cons.Existing)
+	if len(cons.Regions) > 0 {
+		rs = newRegionSpread(cons.Regions, all, cons.Existing)
 	}
 	insts, err := s.reservationStore.System().AllLiveInstances(ctx)
 	if err != nil {
@@ -110,14 +119,31 @@ func (s *Scheduler) ReservePlace(ctx context.Context, replicas int, resources co
 			if used[c.Node.ID]+needed > budget {
 				continue
 			}
+			if rs != nil {
+				if best < 0 {
+					best = i
+					continue
+				}
+				b := ws[best].Node
+				if rs.less(c.Node, b, h.pending[c.Node.ID]+existing[c.Node.ID], h.pending[b.ID]+existing[b.ID], c.FreeMB, ws[best].FreeMB) {
+					best = i
+				}
+				continue
+			}
 			if best < 0 || h.pending[c.Node.ID] < h.pending[ws[best].Node.ID] || h.pending[c.Node.ID] == h.pending[ws[best].Node.ID] && c.FreeMB > ws[best].FreeMB {
 				best = i
 			}
 		}
 		if best < 0 {
+			if rs != nil {
+				return nil, nil, fmt.Errorf("%w: no worker in the deployment regions %s has room for %d millicores of CPU reservation (10%% kept for the platform); reduce the reservation, use recreate, add a worker there or select another region: %w", ErrRegionCapacity, regionList(cons.Regions), h.request, ErrNoNode)
+			}
 			return nil, nil, fmt.Errorf("no worker has room for %d millicores of CPU reservation (10%% kept for the platform); reduce the reservation, use recreate, or add a worker: %w", h.request, ErrNoNode)
 		}
 		n := ws[best].Node
+		if rs != nil {
+			rs.add(n, count)
+		}
 		for range count {
 			nodes = append(nodes, n)
 		}

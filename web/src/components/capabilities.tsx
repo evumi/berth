@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { ValkeyDeploymentRegions } from './deployment-regions'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlarmClock, CalendarClock, Check, ChartColumn, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
@@ -471,7 +472,7 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
           })}
         </ul>
         {c?.storage?.enabled && <StorageStandbys org={org} project={project} isOwner={isOwner} />}
-        {c ? <ValkeyPanel caps={c} members={<ValkeyMembers org={org} project={project} caps={c} isOwner={isOwner} />} retrying={!!pending} onRetry={canWrite ? () => { const name = VALKEY_CAPABILITIES.find((n) => c[n]?.enabled); if (name) toggle(name, true) } : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
+        {c ? <ValkeyPanel caps={c} members={<><ValkeyMembers org={org} project={project} caps={c} isOwner={isOwner} /><ValkeyDeploymentRegions org={org} project={project} caps={c} isOwner={isOwner} /></>} retrying={!!pending} onRetry={canWrite ? () => { const name = VALKEY_CAPABILITIES.find((n) => c[n]?.enabled); if (name) toggle(name, true) } : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
       </CardBody>
       {dialog}
     </Card>

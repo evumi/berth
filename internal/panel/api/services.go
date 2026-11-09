@@ -19,6 +19,7 @@ import (
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/placement"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -62,6 +63,11 @@ type serviceOut struct {
 }
 
 func outService(svc *core.Service) serviceOut {
+	if svc.DeploymentRegions == nil { // Auto is [] on the wire, never null
+		c := *svc
+		c.DeploymentRegions = []string{}
+		svc = &c
+	}
 	return serviceOut{Service: svc, D2: svc.Platform == core.PlatformD2}
 }
 
@@ -86,6 +92,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 	out := make([]serviceView, 0, len(svcs))
 	for _, svc := range svcs {
 		v := serviceView{Service: svc, D2: svc.Platform == core.PlatformD2, Environments: []envStatus{}}
+		v.DeploymentRegions = nonNil(v.DeploymentRegions)
 		for _, e := range envs {
 			if e.Status == core.EnvDeleted {
 				continue
@@ -197,6 +204,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if svc.DeploymentRegions, err = s.normalizeRegions(ctx, nil, svc.DeploymentRegions); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.checkBuildChange(ctx, os, nil, &svc, membership(r).Role); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -253,6 +264,8 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	next.Command = append([]string(nil), cur.Command...)
 	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
 	next.DuckDB = duckdb.Clone(cur.DuckDB)
+	// decoding into a slice reuses its backing array, which would rewrite cur's list
+	next.DeploymentRegions = slices.Clone(cur.DeploymentRegions)
 	if cur.Build.Actions != nil { // decoded into: never share cur's
 		a := *cur.Build.Actions
 		a.RunsOn.Labels = append([]string(nil), a.RunsOn.Labels...)
@@ -324,6 +337,23 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if next.DeploymentRegions, err = s.normalizeRegions(ctx, cur.DeploymentRegions, next.DeploymentRegions); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	regionsChanged := !slices.Equal(cur.DeploymentRegions, next.DeploymentRegions)
+	if regionsChanged {
+		// A list that would leave node-local data outside is refused before anything is saved;
+		// the service as it will be saved decides (volumes, replicas and engine included).
+		p, err := placement.Evaluate(ctx, s.placementDeps(s.d.Store, os), &next, next.DeploymentRegions, "")
+		if err == nil {
+			err = p.Refuse()
+		}
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
 	var confirm struct {
 		Migrated bool `json:"confirm_migrated"`
 	}
@@ -389,6 +419,9 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	if next.InstanceAddressing != cur.InstanceAddressing {
 		changes["instance_addressing"] = map[string]any{"old": cur.InstanceAddressing, "new": next.InstanceAddressing}
+	}
+	if regionsChanged {
+		changes["deployment_regions"] = map[string]any{"old": nonNil(cur.DeploymentRegions), "new": next.DeploymentRegions}
 	}
 	if next.ProductionDeploy != cur.ProductionDeploy {
 		changes["production_deploy"] = map[string]any{"old": cur.ProductionDeploy, "new": next.ProductionDeploy}
@@ -649,4 +682,12 @@ func (s *server) checkService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, items(Hints(svc)))
+}
+
+// nonNil makes an Auto list read [] in JSON (audit, responses).
+func nonNil(v []string) []string {
+	if v == nil {
+		return []string{}
+	}
+	return v
 }

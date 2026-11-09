@@ -1,37 +1,186 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Check, RefreshCw, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
-import { useT, errorText } from '@/i18n'
-import type { Domain } from '@/lib/types'
+import { useT, useLang, errorText, relTime, fmtDateTime } from '@/i18n'
+import type { Domain, DomainDNSRecord, DomainState, List } from '@/lib/types'
+import {
+  calloutTone,
+  dnsPassing,
+  dnsRecordRows,
+  dnsRenewalAtRisk,
+  domainStateTone,
+  recordMatches,
+  replaceDomain,
+  showFoundRecords,
+  showProxyGuidance,
+  validTime,
+} from '@/lib/domain-dns'
+import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Callout } from './ui/feedback'
 import { CopyButton } from './common'
 
-export function DomainDNS({ org, service, domain, canWrite }: { org: string; service: string; domain: Domain; canWrite: boolean }) {
+export function DomainStateBadge({ state }: { state: DomainState }) {
   const t = useT()
+  return <Badge tone={domainStateTone(state)} data-state={state}>{t.domains.states[state]}</Badge>
+}
+
+/** DNS setup and verification for one custom domain: records to create, what was found, Refresh. */
+export function DomainDNS({ org, service, domain, canWrite }: { org: string; service: string; domain: Domain; canWrite: boolean }) {
   const qc = useQueryClient()
-  const targets = useQuery({ queryKey: ['domain-dns-targets', org, service], queryFn: () => api.domainDNSTargets(org, service), staleTime: 30_000 })
+  // Only domains checked before `dns` existed need the service-wide targets.
+  const targets = useQuery({
+    queryKey: ['domain-dns-targets', org, service],
+    queryFn: () => api.domainDNSTargets(org, service),
+    staleTime: 30_000,
+    enabled: !domain.dns,
+  })
   const check = useMutation({
     mutationFn: () => api.recheckDomainDNS(org, service, domain.id),
-    onSuccess: (result) => {
-      qc.setQueryData(['domain-dns-targets', org, service], { items: result.expected, next: '' })
-      void qc.invalidateQueries({ queryKey: qk.domains(org, service, domain.environment_id) })
+    onSuccess: (view) => {
+      qc.setQueryData(qk.domains(org, service, domain.environment_id), (old: List<Domain> | undefined) => replaceDomain(old, view))
     },
   })
-  const rows = targets.data?.items ?? []
-  return <section className="mt-3 space-y-2 text-xs" aria-label={t.domains.dnsTargets}>
-    <p className="font-medium text-subtitle">{t.domains.dnsTargets}</p>
-    <p className="text-description">{t.domains.dnsTargetHint}</p>
-    {targets.error && <Callout tone="danger">{errorText(t, targets.error)}</Callout>}
-    {targets.isSuccess && !rows.length && <p>{t.domains.dnsNoTargets}</p>}
-    {rows.map((target) => <div key={target.value} className="flex flex-wrap items-center gap-2">
-      <span>{target.type}</span><code>{target.value}</code><span className="text-description">{target.node}</span><CopyButton value={target.value} />
-    </div>)}
-    {canWrite && <Button size="sm" variant="outline" loading={check.isPending} onClick={() => check.mutate()}>{t.domains.dnsRecheck}</Button>}
-    {check.error && <Callout tone="danger">{errorText(t, check.error)}</Callout>}
-    {check.data && <Callout tone={check.data.status === 'ok' ? 'ok' : 'warn'}>
-      <p>{check.data.status === 'ok' ? (check.data.verification === 'cloudflare_proxy' ? t.domains.proxyVerified : t.domains.dnsVerified) : t.domains.dnsStatuses[check.data.status]}</p>
-      <p className="mt-1 break-all">{t.domains.dnsResolved}: {check.data.resolved.join(', ') || '—'}</p>
-    </Callout>}
-  </section>
+  return (
+    <DomainDNSDetails
+      domain={domain}
+      targets={targets.data?.items}
+      targetsLoaded={targets.isSuccess}
+      targetsError={targets.error}
+      canWrite={canWrite}
+      refreshing={check.isPending}
+      refreshError={check.error}
+      onRefresh={() => check.mutate()}
+    />
+  )
+}
+
+export function DomainDNSDetails({
+  domain,
+  targets,
+  targetsLoaded = false,
+  targetsError,
+  canWrite,
+  refreshing = false,
+  refreshError,
+  onRefresh,
+}: {
+  domain: Domain
+  targets?: DomainDNSRecord[]
+  targetsLoaded?: boolean
+  targetsError?: unknown
+  canWrite: boolean
+  refreshing?: boolean
+  refreshError?: unknown
+  onRefresh?: () => void
+}) {
+  const t = useT()
+  const lang = useLang()
+  const dns = domain.dns
+  const rows = dnsRecordRows(domain, targets)
+  const found = dns?.found ?? []
+  const expected = dns?.expected ?? []
+  // Once the certificate is live and DNS passes, the records are reference material.
+  const settled = domain.state === 'certificate_active' && dnsPassing(dns)
+  const failing = dns && !dnsPassing(dns) && dns.status !== 'verifying'
+  const headline = dns ? (failing && dns.reason ? t.domains.dnsReason[dns.reason] : t.domains.dnsStatus[dns.status]) : undefined
+  const checkedAt = validTime(dns?.checked_at)
+  const nextAt = validTime(dns?.next_check_at)
+  const time = (iso: string) => <time dateTime={iso} title={fmtDateTime(lang, iso)}>{relTime(lang, iso)}</time>
+
+  return (
+    <section className="mt-3 space-y-2 text-xs" aria-label={t.domains.dnsRecordsLabel(domain.hostname)} data-testid="domain-dns">
+      {dnsRenewalAtRisk(domain) && <Callout tone="warn">{t.domains.renewalWarning}</Callout>}
+      {dns && !settled && (
+        <Callout tone={calloutTone(dns.status)} title={headline}>
+          {dns.status === 'exempt' ? t.domains.exemptNote : dns.message || undefined}
+        </Callout>
+      )}
+
+      <details open={!settled} className="group">
+        <summary className="cursor-pointer rounded-xs font-medium text-subtitle focus-visible:outline-2">{t.domains.dnsTitle}</summary>
+        <div className="mt-2 space-y-2">
+          <p className="text-description">{t.domains.dnsIntro}</p>
+          {dns?.apex && <Callout>{t.domains.apexHint}</Callout>}
+          {targetsError ? <Callout tone="danger">{errorText(t, targetsError)}</Callout> : null}
+          {rows.length > 0 ? (
+            <div className="overflow-x-auto rounded-md border border-border-light">
+              <table className="w-full text-left">
+                <caption className="sr-only">{t.domains.dnsRecordsLabel(domain.hostname)}</caption>
+                <thead className="bg-fill-weak text-description">
+                  <tr>
+                    <th scope="col" className="px-2 py-1.5 font-medium">{t.domains.colType}</th>
+                    <th scope="col" className="px-2 py-1.5 font-medium">{t.domains.colName}</th>
+                    <th scope="col" className="px-2 py-1.5 font-medium">{t.domains.colValue}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={`${r.type}:${r.name}:${r.value}`} className="border-t border-border-light align-middle">
+                      <td className="px-2 py-1.5 font-mono">{r.type}</td>
+                      <td className="px-2 py-1.5 font-mono break-all">{r.name}</td>
+                      <td className="px-2 py-1">
+                        <div className="flex min-w-0 items-center gap-2">
+                          <code className="break-all">{r.value}</code>
+                          {r.node && <span className="text-description">{t.domains.ingressNode(r.node)}</span>}
+                          <CopyButton value={r.value} ariaLabel={t.domains.copyValue(r.value)} className="ml-auto" />
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (dns || targetsLoaded) && <p>{t.domains.dnsNoTargets}</p>}
+        </div>
+      </details>
+
+      {showFoundRecords(dns) && (
+        <div>
+          <p className="font-medium text-subtitle">{t.domains.found}</p>
+          {found.length === 0 ? <p className="text-description">{t.domains.foundNone}</p> : (
+            <ul className="mt-1 space-y-1" aria-label={t.domains.found}>
+              {found.map((r, i) => {
+                const ok = recordMatches(r, expected)
+                return (
+                  <li key={`${i}:${r.type}:${r.value}`} className="flex flex-wrap items-center gap-2">
+                    {ok ? <Check className="size-3.5 text-success-fg" aria-hidden /> : <X className="size-3.5 text-danger-fg" aria-hidden />}
+                    <span className="font-mono">{r.type}</span>
+                    <span className="font-mono break-all">{r.name}</span>
+                    <code className="break-all">{r.value}</code>
+                    <span className="sr-only">{ok ? t.domains.foundMatches : t.domains.foundMismatch}</span>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
+      )}
+
+      {showProxyGuidance(dns) && <Callout>{t.domains.proxyHint}</Callout>}
+
+      {dns?.warnings && dns.warnings.length > 0 && (
+        <Callout tone="warn" title={t.domains.warnings}>
+          <ul className="list-disc pl-4">
+            {dns.warnings.map((w) => <li key={w.code} data-code={w.code}>{w.message}</li>)}
+          </ul>
+        </Callout>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2 text-description">
+        <span>
+          {checkedAt ? <>{t.domains.checked} {time(checkedAt)}</> : t.domains.notChecked}
+          {nextAt && <> · {t.domains.nextCheck} {time(nextAt)}</>}
+        </span>
+        {canWrite && (
+          <Button size="sm" variant="outline" loading={refreshing} onClick={onRefresh} aria-label={t.domains.refreshLabel(domain.hostname)}>
+            <RefreshCw />
+            {t.domains.refresh}
+          </Button>
+        )}
+      </div>
+      {refreshError ? <Callout tone="danger">{errorText(t, refreshError)}</Callout> : null}
+    </section>
+  )
 }

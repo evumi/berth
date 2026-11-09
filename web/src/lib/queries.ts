@@ -4,6 +4,7 @@ import { TERMINAL_STATUSES, type ProjectCapabilities, type ServiceEnvStatus, typ
 import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
 import { metricPlaceholder } from './metrics'
+import { domainsRefetchInterval } from './domain-dns'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
@@ -33,6 +34,10 @@ export const qk = {
   analyticsTracked: (org: string, p: string) => ['org', org, 'project', p, 'analytics', 'tracked'] as const,
   service: (org: string, s: string) => ['org', org, 'service', s] as const,
   check: (org: string, s: string) => ['org', org, 'service', s, 'check'] as const,
+  regions: (org: string) => ['org', org, 'regions'] as const,
+  // Under the service prefix, so a saved service refreshes its placement too.
+  placement: (org: string, s: string, env: string) => ['org', org, 'service', s, 'placement', env] as const,
+  placementCheck: (org: string, s: string, env: string, regions: readonly string[]) => ['org', org, 'service', s, 'placement-check', env, ...regions] as const,
   instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,
   databaseMembers: (org: string, s: string, env: string) => ['org', org, 'service', s, 'members', env] as const,
   deployments: (org: string, s: string, env: string) => ['org', org, 'service', s, 'deployments', env] as const,
@@ -138,7 +143,7 @@ export const q = {
     queryOptions({ queryKey: qk.buildLog(org, d), queryFn: () => api.buildLog(org, d), staleTime: Infinity }),
   domains: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.domains(org, s, env), queryFn: () => api.domains(org, s, env),
-      refetchInterval: (query) => query.state.data?.items.some((d) => ['pending', 'issuing', 'deploying'].includes(d.cert_status)) ? 3_000 : 30_000,
+      refetchInterval: (query) => domainsRefetchInterval(query.state.data?.items),
       refetchOnWindowFocus: true,
     }),
   httpMetrics: (org: string, s: string, env: string, since: string) =>

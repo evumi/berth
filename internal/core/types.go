@@ -280,6 +280,9 @@ type Service struct {
 	// BERTH_INSTANCE_HOST: for apps whose instances call each other (a lease holder's peers).
 	// A DuckDB lease-v1 service always has it.
 	InstanceAddressing bool `json:"instance_addressing,omitempty"`
+	// DeploymentRegions is an ordered allow-list of node regions for every placement of the
+	// service (ARCHITECTURE §10 "Deployment regions"). Empty is Auto: no region constraint.
+	DeploymentRegions []string `json:"deployment_regions"`
 	// Build chooses where a Git service's image is built (build.go).
 	Build Build `json:"build"`
 	// ProductionDeploy is what a push to the service's branch does in production: "auto"
@@ -599,6 +602,62 @@ type Domain struct {
 	StorageBucket   string `json:"storage_bucket,omitempty"`
 	StorageEndpoint bool   `json:"storage_endpoint,omitempty"`
 	StorageCustom   bool   `json:"storage_custom,omitempty"` // user-assigned S3 endpoint
+	// DNS is the last DNS verification of a custom hostname (ARCHITECTURE §6 "Custom domain
+	// DNS"). Nil until the first check; generated names never get one.
+	DNS *DomainDNS `json:"dns,omitempty"`
+}
+
+// Domain DNS verification statuses. Only DomainDNSValid and DomainDNSProxied let a first
+// HTTP-01 certificate order start; renewals of a still valid certificate are never held.
+const (
+	DomainDNSVerifying    = "verifying"     // not checked yet (new or migrated domain)
+	DomainDNSNotFound     = "not_found"     // no A/AAAA answer (NXDOMAIN, no records, dangling CNAME)
+	DomainDNSInvalid      = "invalid"       // answers point somewhere that does not reach Berth
+	DomainDNSProxyBlocked = "proxy_blocked" // a recognized proxy answers, but not with Berth's challenge
+	DomainDNSValid        = "valid"         // reaches an ingress (direct, CNAME target or HTTP proof)
+	DomainDNSProxied      = "proxied"       // behind a recognized proxy whose HTTP path reaches Berth
+	DomainDNSError        = "error"         // lookups failed (SERVFAIL, timeout)
+	DomainDNSExempt       = "exempt"        // DNS-01 certificate: HTTP checks are not needed
+)
+
+// DomainDNSRecord is one DNS record: what to create (expected) or what resolvers returned
+// (found). Name is relative to the registrable domain ("@" for the apex).
+type DomainDNSRecord struct {
+	Type  string `json:"type"` // A | AAAA | CNAME
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	Node  string `json:"node,omitempty"` // ingress node name for expected addresses
+}
+
+// DomainDNSWarning is a non-blocking finding (an AAAA lookup failure while A matches, a
+// proxy that needs the HTTP challenge path left open, DNS that no longer reaches Berth while a
+// certificate is still valid).
+type DomainDNSWarning struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// DomainDNS is the stored outcome of the last DNS verification. Messages are safe to show and
+// never contain secrets.
+type DomainDNS struct {
+	Status string `json:"status"`
+	// Reason is a stable code for clients: nxdomain, no_records, cname_dangling, mismatch,
+	// no_ingress, lookup_failed, challenge_blocked, https_redirect, unreachable, wrong_response.
+	Reason string `json:"reason,omitempty"`
+	// Verification says how a passing check was proven: direct, cname, http_probe, proxy.
+	Verification string             `json:"verification,omitempty"`
+	Message      string             `json:"message"`
+	Apex         bool               `json:"apex"`
+	Expected     []DomainDNSRecord  `json:"expected"`
+	Found        []DomainDNSRecord  `json:"found"`
+	Warnings     []DomainDNSWarning `json:"warnings,omitempty"`
+	CheckedAt    time.Time          `json:"checked_at"`
+	NextCheckAt  time.Time          `json:"next_check_at"`
+}
+
+// Passing reports whether a first certificate order may start.
+func (d *DomainDNS) Passing() bool {
+	return d != nil && (d.Status == DomainDNSValid || d.Status == DomainDNSProxied)
 }
 
 type NodeStatus string

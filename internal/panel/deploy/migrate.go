@@ -133,6 +133,12 @@ func (r *run) migrate(ctx context.Context) error {
 	if len(targets) == 0 {
 		return errors.New("nothing to migrate: every instance of this service already publishes on its node's mesh address")
 	}
+	if !databases.Replicated(r.svc) && MigrateMode(r.svc) != core.MigrateRestart {
+		// In place, one at a time: an instance outside the regions cannot be migrated here.
+		if err := r.migrateRegionCheck(ctx, targets, nodes); err != nil {
+			return err
+		}
+	}
 	if databases.Replicated(r.svc) {
 		if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Migrating the members of %s to their nodes' mesh addresses through the database's own member replacement.", r.image)); err != nil {
 			return err

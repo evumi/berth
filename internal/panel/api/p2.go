@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 
 	"github.com/go-chi/chi/v5"
 
@@ -135,6 +136,28 @@ type importResult struct {
 	Warnings  []compose.Warning         `json:"warnings"`
 }
 
+// withRegions makes the created services' Auto lists [] on the wire (they are built in memory,
+// not read back from the store).
+func withRegions(r importResult) importResult {
+	fix := func(svcs []core.Service) []core.Service {
+		if svcs == nil {
+			return nil
+		}
+		out := slices.Clone(svcs)
+		for i := range out {
+			out[i].DeploymentRegions = nonNil(out[i].DeploymentRegions)
+		}
+		return out
+	}
+	r.Services, r.Databases = fix(r.Services), fix(r.Databases)
+	if r.Database != nil {
+		d := *r.Database
+		d.DeploymentRegions = nonNil(d.DeploymentRegions)
+		r.Database = &d
+	}
+	return r
+}
+
 func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if s.d.Secrets == nil {
@@ -182,7 +205,7 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 	}
 	if dryRun(r) {
 		unlock()
-		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: plan.Services, Warnings: plan.Warnings})
+		writeJSON(w, http.StatusOK, withRegions(importResult{Services: []core.Service{}, Planned: plan.Services, Warnings: plan.Warnings}))
 		return
 	}
 	created, err := im.Apply(ctx, s.d.Store, os.OrgID(), p.ID, s.user(r).ID, plan)
@@ -197,7 +220,7 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 	for _, c := range created {
 		s.audit(r, os, "service.create", "service:"+c.ID, map[string]any{"name": c.Name, "project_id": p.ID, "from": "compose"})
 	}
-	writeJSON(w, http.StatusCreated, importResult{Services: created, Warnings: plan.Warnings})
+	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: created, Warnings: plan.Warnings}))
 }
 
 // ---------- templates ----------
@@ -302,7 +325,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if dryRun(r) {
-		writeJSON(w, http.StatusOK, importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Deployment: res.Deployment})
+		writeJSON(w, http.StatusOK, withRegions(importResult{Services: []core.Service{}, Planned: res.Planned, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Deployment: res.Deployment}))
 		return
 	}
 	for _, c := range res.Services {
@@ -315,7 +338,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	if res.Database != nil {
 		s.audit(r, os, "service.create", "service:"+res.Database.ID, map[string]any{"name": res.Database.Name, "project_id": p.ID, "template": tpl.ID})
 	}
-	writeJSON(w, http.StatusCreated, importResult{Services: res.Services, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment})
+	writeJSON(w, http.StatusCreated, withRegions(importResult{Services: res.Services, Database: res.Database, Databases: res.Databases, Bound: res.Bound, D2: res.D2, Warnings: res.Warnings, Preview: res.Preview, Environment: res.Environment, Commit: res.Commit, Deployment: res.Deployment}))
 }
 
 // ---------- database services ----------

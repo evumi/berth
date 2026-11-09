@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -44,6 +47,33 @@ type InstanceProxySupport interface {
 	SupportsInstanceProxies(nodeID string) bool
 }
 
+// ExternalTLSSupport reports whether a node's connected agent serves a replicated Redis's
+// external TLS port in its dataplane (Hello.db_forwarder_external_tls; agentsrv.Registry).
+type ExternalTLSSupport interface {
+	SupportsDBForwarderExternalTLS(nodeID string) bool
+}
+
+// DataplaneHealth reports whether a node's dataplane is down (agentsrv.Registry).
+type DataplaneHealth interface {
+	DataplaneDown(nodeID string) bool
+}
+
+// DBForwarderSupport reports whether a node's connected agent forwards east-west traffic and
+// replicated Redis itself (Hello.db_forwarder) and which of its environments still have
+// containers created before the agent resolver (agentsrv.Registry). When Connected does not
+// implement it, no agent is taken to.
+type DBForwarderSupport interface {
+	SupportsDBForwarder(nodeID string) bool
+	LegacyResolvers(nodeID string) ([]*agentpb.LegacyResolverEnv, bool)
+}
+
+// SecretResolver resolves a service's variables in an environment (secrets.Box). The Manager
+// reads only a replicated Redis/Valkey's REDIS_PASSWORD with it, to derive the forwarders'
+// probe password; values never reach logs or errors.
+type SecretResolver interface {
+	Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, []string, error)
+}
+
 // Config tunes the Manager. Zero values get the defaults noted.
 type Config struct {
 	Debounce    time.Duration // quiet time before a triggered sync (default 250 ms)
@@ -53,6 +83,10 @@ type Config struct {
 	// the proxies (presence.Clock; default 2 min, the orchestrator's OfflineGrace).
 	DisconnectGrace time.Duration
 	Log             *slog.Logger
+	// Secrets lets forwarder routes of replicated Redis/Valkey carry probe credentials; nil:
+	// routes without them (agents then follow the recorded primary only), and Router reports
+	// no node as forwarder-capable, so the orchestrator keeps HAProxy proxies.
+	Secrets SecretResolver
 }
 
 // Manager keeps every connected node's env proxy set current. Sync is idempotent: a node is
@@ -84,6 +118,8 @@ type Manager struct {
 }
 
 type sentState struct {
+	// hash covers the whole set, probe credentials included (compared only, never logged);
+	// versions carry a hash without them.
 	hash    string
 	version string
 	acked   bool
@@ -291,8 +327,125 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 	}
 	nodes := m.nodes.ConnectedNodes()
 	sort.Strings(nodes)
-	return Compute(Input{Instances: insts, Services: services, Environments: environments, Nodes: nodes}), nil
+	in := Input{Instances: insts, Services: services, Environments: environments, Nodes: nodes}
+	if fw, ok := m.nodes.(DBForwarderSupport); ok {
+		xt, _ := m.nodes.(ExternalTLSSupport)
+		for _, n := range nodes {
+			if fw.SupportsDBForwarder(n) {
+				if in.Forwarder == nil {
+					in.Forwarder, in.ExternalTLS = map[string]bool{}, map[string]bool{}
+				}
+				in.Forwarder[n] = true
+				in.ExternalTLS[n] = xt != nil && xt.SupportsDBForwarderExternalTLS(n)
+			}
+		}
+	}
+	if len(in.Forwarder) > 0 {
+		in.Redis = m.redisInfo(ctx, insts, services, environments, in.ExternalTLS)
+	}
+	return Compute(in), nil
 }
+
+// redisInfo loads the recorded primary and the probe password of every replicated Redis/Valkey
+// with a live instance, through the instance's org (rule 2). A database whose members or
+// password cannot be read gets a route without that piece (logged without values).
+func (m *Manager) redisInfo(ctx context.Context, insts []core.Instance, services map[string]core.Service, envs map[string]core.Environment, extTLS map[string]bool) map[string]RedisInfo {
+	out := map[string]RedisInfo{}
+	for _, i := range insts {
+		sv, ok := services[i.ServiceID]
+		key := redisKey(i.ServiceID, i.EnvironmentID)
+		if _, done := out[key]; done || !ok || sv.OrgID != i.OrgID || !redisReplicated(&sv) {
+			continue
+		}
+		os := m.store.Org(i.OrgID)
+		var info RedisInfo
+		ms, err := os.DBMembers(ctx, sv.ID, i.EnvironmentID)
+		if err != nil {
+			m.cfg.Log.Warn("east-west: could not load the database members for the forwarder route", "service", sv.ID, "env", i.EnvironmentID, "err", err)
+		}
+		for _, mem := range ms {
+			if mem.Role == core.DBPrimary {
+				info.Primary = mem.Ordinal
+			}
+		}
+		if m.cfg.Secrets != nil && m.passwordDeployed(ctx, os, &sv, i.EnvironmentID, insts) {
+			env, _, err := m.cfg.Secrets.Resolve(ctx, os, i.EnvironmentID, sv.ID)
+			switch {
+			case err != nil:
+				m.cfg.Log.Warn("east-west: could not read the database password for the forwarder probe", "service", sv.ID, "env", i.EnvironmentID)
+			case env[redisPasswordVar] != "":
+				info.ProbePassword = core.RedisProbePassword(env[redisPasswordVar])
+			}
+		}
+		if envs[i.EnvironmentID].Kind == core.EnvProduction {
+			info.External = m.externalInfo(ctx, os, &sv, extTLS)
+		}
+		out[key] = info
+	}
+	return out
+}
+
+// externalInfo is the external TLS port of a replicated Redis the dataplane of its node serves
+// (§14, §11 "Dataplane process"): access enabled and placed on a node whose dataplane serves
+// external ports, a certificate with its key, and no live container of the database holding
+// the port (a legacy HAProxy proxy publishes it then; the dataplane takes over once it stops).
+// The key is decrypted here and travels only in the node's set over the mTLS stream.
+func (m *Manager) externalInfo(ctx context.Context, os store.OrgStore, sv *core.Service, extTLS map[string]bool) *ExternalInfo {
+	if !dbexternal.TLSSupported(sv) {
+		return nil
+	}
+	a, err := os.ExternalAccess(ctx, sv.ID)
+	if err != nil || !a.Enabled || a.NodeID == "" || a.Port <= 0 || !extTLS[a.NodeID] || a.TLSCertPEM == "" {
+		return nil
+	}
+	holds, err := os.ExternalHolds(ctx, sv.ID)
+	if err != nil {
+		m.cfg.Log.Warn("east-west: could not load the database's external port holds", "service", sv.ID, "err", err)
+		return nil
+	}
+	if len(holds) > 0 {
+		return nil
+	}
+	box, ok := m.cfg.Secrets.(dbexternal.KeyBox)
+	if !ok {
+		return nil
+	}
+	key, err := dbexternal.OpenKey(box, a.OrgID, a)
+	if err != nil {
+		m.cfg.Log.Warn("east-west: could not decrypt the database's external TLS key", "service", sv.ID)
+		return nil
+	}
+	return &ExternalInfo{Node: a.NodeID, Port: a.Port, AllowCIDRs: append([]string(nil), a.AllowCIDRs...), CertPEM: []byte(a.TLSCertPEM), KeyPEM: key}
+}
+
+// passwordDeployed: the running members use the current REDIS_PASSWORD (databases.
+// ProbePasswordDeployed). A project Valkey's members follow a changed password live (the
+// capability's reconcile), so it always counts as deployed.
+func (m *Manager) passwordDeployed(ctx context.Context, os store.OrgStore, sv *core.Service, envID string, insts []core.Instance) bool {
+	if sv.Platform == core.PlatformValkey {
+		return true
+	}
+	vars, err := os.Variables(ctx, envID)
+	if err != nil {
+		return false
+	}
+	// The members of this environment only: another environment's copy of the database (a
+	// preview) has its own password and its own start times.
+	var own []core.Instance
+	for _, i := range insts {
+		if i.EnvironmentID == envID {
+			own = append(own, i)
+		}
+	}
+	if !databases.ProbePasswordDeployed(vars, own, sv.ID) {
+		m.cfg.Log.Warn("east-west: the database password changed since its members started; the forwarders keep their probe credentials until it is redeployed", "service", sv.ID, "env", envID)
+		return false
+	}
+	return true
+}
+
+// redisPasswordVar is the Redis/Valkey password variable of the database service.
+const redisPasswordVar = "REDIS_PASSWORD"
 
 // Sync pushes every connected node's set where it changed. It returns an error naming the
 // nodes that did not apply theirs; they are retried at the next sync.
@@ -351,7 +504,7 @@ func (m *Manager) sync(ctx context.Context, only string) error {
 	m.sentMu.Lock()
 	for _, id := range ids {
 		envs := m.forAgent(id, sets[id])
-		h, err := hashSet(envs)
+		h, err := hashSet(envs, true)
 		if err != nil {
 			m.sentMu.Unlock()
 			<-m.planning
@@ -363,7 +516,13 @@ func (m *Manager) sync(ctx context.Context, only string) error {
 		}
 		ver := st.version
 		if !ok || st.hash != h {
-			ver = m.nextVersion(h)
+			public, err := hashSet(envs, false)
+			if err != nil {
+				m.sentMu.Unlock()
+				<-m.planning
+				return err
+			}
+			ver = m.nextVersion(public)
 		}
 		m.sent[id] = sentState{hash: h, version: ver}
 		pushes = append(pushes, push{node: id, hash: h, msg: &agentpb.ApplyEnvProxies{Version: ver, Envs: envs}})
@@ -438,9 +597,14 @@ func (m *Manager) nextVersion(hash string) string {
 	return fmt.Sprintf("%016d-%s", seq, hash[:12])
 }
 
-func hashSet(envs []*agentpb.EnvProxy) (string, error) {
+// hashSet hashes a node's set. withSecrets false leaves the Redis probe passwords out, for the
+// version string the agent logs and reports back.
+func hashSet(envs []*agentpb.EnvProxy, withSecrets bool) (string, error) {
 	h := sha256.New()
 	for _, e := range envs {
+		if !withSecrets {
+			e = withoutProbePasswords(e)
+		}
 		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(e)
 		if err != nil {
 			return "", err
@@ -449,6 +613,25 @@ func hashSet(envs []*agentpb.EnvProxy) (string, error) {
 		h.Write(b)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func withoutProbePasswords(e *agentpb.EnvProxy) *agentpb.EnvProxy {
+	has := slices.ContainsFunc(e.GetServices(), func(s *agentpb.ProxiedService) bool {
+		return s.GetRedis().GetProbe() != nil || s.GetRedis().GetExternal() != nil
+	})
+	if !has {
+		return e
+	}
+	c := proto.Clone(e).(*agentpb.EnvProxy)
+	for _, s := range c.GetServices() {
+		if p := s.GetRedis().GetProbe(); p != nil {
+			p.Password = ""
+		}
+		if x := s.GetRedis().GetExternal(); x != nil {
+			x.KeyPem = nil
+		}
+	}
+	return c
 }
 
 // ---------- hooks into the orchestrator (wired in cmd/berth-panel) ----------
@@ -540,4 +723,50 @@ func (r Router) Converge(ctx context.Context) error {
 	err := r.Inner.Converge(ctx)
 	r.EW.Trigger()
 	return err
+}
+
+// SupportsDBForwarder reports whether the node's agent forwards replicated Redis itself and the
+// pushed routes carry probe credentials (Config.Secrets): the orchestrator's condition for
+// running a replicated Redis without HAProxy proxies (deploy's forwarder mode).
+func (r Router) SupportsDBForwarder(nodeID string) bool {
+	fw, ok := r.EW.nodes.(DBForwarderSupport)
+	return ok && r.EW.cfg.Secrets != nil && fw.SupportsDBForwarder(nodeID)
+}
+
+// SupportsExternalTLS reports whether the node's dataplane serves external TLS ports (and the
+// routes carry probe credentials, as for SupportsDBForwarder).
+func (r Router) SupportsExternalTLS(nodeID string) bool {
+	xt, ok := r.EW.nodes.(ExternalTLSSupport)
+	return ok && r.SupportsDBForwarder(nodeID) && xt.SupportsDBForwarderExternalTLS(nodeID)
+}
+
+// DataplaneDown reports whether the node's dataplane does not answer right now.
+func (r Router) DataplaneDown(nodeID string) bool {
+	d, ok := r.EW.nodes.(DataplaneHealth)
+	return ok && d.DataplaneDown(nodeID)
+}
+
+// TriggerEastWest asks for a sync soon (debounced), e.g. after a certificate changed.
+func (r Router) TriggerEastWest() { r.EW.Trigger() }
+
+// LegacyResolvers passes the node's latest Heartbeat.legacy_resolvers through (known false:
+// not reported yet, assume legacy containers).
+func (r Router) LegacyResolvers(nodeID string) ([]*agentpb.LegacyResolverEnv, bool) {
+	fw, ok := r.EW.nodes.(DBForwarderSupport)
+	if !ok {
+		return nil, false
+	}
+	return fw.LegacyResolvers(nodeID)
+}
+
+// SyncEastWest brings the sets of nodes up to date now (each must apply its own), so the
+// orchestrator can rely on the forwarder routes before it retires a database's proxies.
+func (r Router) SyncEastWest(ctx context.Context, nodes []string) error {
+	var errs []error
+	for _, n := range nodes {
+		if err := r.EW.SyncNode(ctx, n); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }

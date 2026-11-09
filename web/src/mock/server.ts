@@ -10,6 +10,7 @@ import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import { CHAT_URL_EXAMPLE, isChatKind, signedChatKind, validBotSecret, validChatUrl } from '@/lib/notify'
 import { installNodeCleanupMock } from './node-cleanup'
+import { installRegionsMock } from './regions'
 import { installAccountsMock } from './accounts'
 import { installCliAuthMock } from './cli-auth'
 import { installSecurityMock, markFreshAuth } from './security'
@@ -18,6 +19,7 @@ import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
+import { MOCK_CNAME_TARGET, MOCK_INGRESS, mockDNS, mockDomainState, recheckMockDomain, tickMockDomain } from './domain-dns'
 import { installStorageMock, storageMockView, resetStoragePreview } from './storage'
 import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
@@ -129,6 +131,17 @@ installLogHistoryMock({
   projectIds: () => F.projects.map((p) => p.id),
 })
 installAlertsMock({ on, json, err, role: () => roleOverride, flag })
+const regions = installRegionsMock({
+  on, json, err,
+  role: () => roleOverride,
+  services: () => F.services,
+  nodes: () => F.nodes,
+  instances: () => F.instances,
+  environments: () => F.environments,
+  externalNode: (service) => (F.externalAccess[service]?.enabled ? F.externalAccess[service]?.node_id : undefined),
+  valkey: (project) => (F.projects.some((p) => p.id === project) ? F.capsOf(project).valkey : undefined),
+  capView: (project) => capView(project),
+})
 
 let idSeq = 1000
 const rid = (p: string) => `${p}_${(idSeq++).toString(36)}${Math.random().toString(36).slice(2, 10)}`
@@ -602,6 +615,7 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
     command: b.command,
     stateful: !!b.stateful,
     volumes: b.volumes,
+    deployment_regions: b.deployment_regions ?? [],
     created_at: new Date().toISOString(),
   }
   F.services.push(s)
@@ -616,6 +630,7 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
       hostname: `${s.slug}-production.${org?.slug}.berth.example.com`,
       generated: true,
       cert_status: 'pending',
+      state: 'issuing_certificate',
       created_at: s.created_at,
     })
   return json(201, s)
@@ -644,6 +659,10 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
     if (b.replicas < 1 || b.replicas > 5) return err(422, 'invalid', 'a database runs 1 to 5 members', 'replicas')
     if (s.replicas > 1 && b.replicas === 1) return err(422, 'invalid', 'a D2 database with replicas cannot go back to one member; keep at least 2', 'replicas')
   }
+  // Like the API: region lists are validated, and one that strands data is refused (409).
+  const regionList = regions.patch(s, b)
+  if (regionList instanceof Response) return regionList
+  if (regionList) b.deployment_regions = regionList
   const wasOverlap = !!s.volume_overlap
   if (b.duckdb?.writer === 'lease-v1' && b.duckdb.storage !== 'r2') return err(422, 'invalid', 'lease-v1 keeps DuckDB in object storage', 'duckdb.storage')
   const { confirm_migrated: _, ...patch } = b
@@ -908,7 +927,7 @@ function capView(project: string) {
     queues: { enabled: c.queues },
     alarms: { enabled: c.alarms },
     analytics: { enabled: analyticsEnabled(project) },
-    valkey: { ...c.valkey },
+    valkey: { ...c.valkey, deployment_regions: regions.valkeyRegions(project) },
   }
 }
 const capProject = (m: RegExpMatchArray) => F.projects.find((x) => x.org_id === m[1] && x.id === m[2])
@@ -1660,21 +1679,18 @@ on('POST', '/orgs/:org/environments/:env/variables/copy', (m, b) => {
 })
 
 // ---------- domains ----------
-const domainDNSTargets = [
-  { type: 'A', value: '203.0.113.10', node: 'US' },
-  { type: 'A', value: '203.0.113.20', node: 'HK' },
-]
+const domainDNSTargets = [{ type: 'CNAME', name: '', value: MOCK_CNAME_TARGET }, ...MOCK_INGRESS.map((a) => ({ ...a, name: '' }))]
 on('GET', '/orgs/:org/services/:s/domain-dns-targets', () => list(domainDNSTargets))
 on('POST', '/orgs/:org/services/:s/domains/:d/dns-check', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
   const domain = F.domains.find((d) => d.id === m[3] && d.service_id === m[2] && d.org_id === m[1])
   if (!domain) return err(404, 'not_found', 'domain not found')
-  const ok = domain.cert_status === 'issued'
-  if (!ok) domain.cert_status = 'waiting_dns'
-  return json(200, { status: ok ? 'ok' : 'not_found', resolved: ok ? ['203.0.113.10'] : [], expected: domainDNSTargets, message: '' })
+  if (domain.generated) return err(422, 'invalid', 'generated hostnames are not checked')
+  return json(200, recheckMockDomain(domain))
 })
 on('GET', '/orgs/:org/services/:s/domains', (m, _b, url) => {
   const env = url.searchParams.get('environment')
-  return list(F.domains.filter((d) => d.service_id === m[2] && (!env || d.environment_id === env)))
+  return list(F.domains.filter((d) => d.service_id === m[2] && (!env || d.environment_id === env)).map((d) => tickMockDomain(d)))
 })
 on('POST', '/orgs/:org/services/:s/domains', (m, b) => {
   if (!/^([a-z0-9-]+\.)+[a-z]{2,}$/i.test(b.hostname ?? '')) return err(422, 'invalid', 'invalid hostname', 'hostname')
@@ -1689,6 +1705,8 @@ on('POST', '/orgs/:org/services/:s/domains', (m, b) => {
     cert_status: 'waiting_dns',
     created_at: new Date().toISOString(),
   }
+  d.dns = mockDNS(d.hostname, 'verifying')
+  d.state = mockDomainState(d)
   F.domains.push(d)
   return json(201, d)
 })
@@ -2416,6 +2434,7 @@ function baseService(org: string, project: string, name: string, over: Partial<S
     stateful: false,
     created_at: new Date().toISOString(),
     ...over,
+    deployment_regions: over.deployment_regions ?? [],
   }
 }
 

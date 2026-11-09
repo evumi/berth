@@ -172,3 +172,31 @@ func TestRunNeedsCommands(t *testing.T) {
 		t.Fatal("empty pipeline accepted")
 	}
 }
+
+func TestPipelineNotSent(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		closeBefore bool // the peer is gone before the write
+		want        bool
+	}{
+		{name: "write fails: not sent", closeBefore: true, want: true},
+		{name: "read fails after the write: maybe run", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := net.Pipe()
+			defer a.Close()
+			if tc.closeBefore {
+				b.Close()
+			} else {
+				go func() { // read the command, then hang up without a reply
+					_, _ = readCommand(bufio.NewReader(b))
+					b.Close()
+				}()
+			}
+			_, err := NewConn(context.Background(), a).Do(Args("SET", "k", "v")...)
+			if err == nil || errors.Is(err, ErrNotSent) != tc.want {
+				t.Fatalf("err %v, want ErrNotSent=%t", err, tc.want)
+			}
+		})
+	}
+}

@@ -84,9 +84,13 @@ type Config struct {
 	RecoverWindow      time.Duration
 	// RuntimeHealthInterval is the ongoing probe cadence (default 15s; negative disables).
 	RuntimeHealthInterval time.Duration
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Now                   func() time.Time
-	Log                   *slog.Logger
+	// ForwarderInterval is the cadence of the replicated Redis forwarder pass (retiring HAProxy
+	// proxies the agents no longer need, restoring them after a rollback; default 30s,
+	// negative disables).
+	ForwarderInterval time.Duration
+	Sleep             func(ctx context.Context, d time.Duration) error
+	Now               func() time.Time
+	Log               *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -140,6 +144,9 @@ func (c *Config) defaults() {
 	}
 	if c.RuntimeHealthInterval == 0 {
 		c.RuntimeHealthInterval = 15 * time.Second
+	}
+	if c.ForwarderInterval == 0 {
+		c.ForwarderInterval = 30 * time.Second
 	}
 	if c.RecoverGrace == 0 {
 		c.RecoverGrace = 30 * time.Second
@@ -248,6 +255,8 @@ type Orchestrator struct {
 
 	recoverMu  sync.Mutex           // taken before mu, never while holding it
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
+
+	fw forwarderState // cluster_forwarder.go
 }
 
 var (
@@ -345,12 +354,13 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(5)
+	rec.Add(6)
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
 	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()
 	go func() { defer rec.Done(); o.cleanupLoop(ctx) }()
 	go func() { defer rec.Done(); o.dbCertRetryLoop(ctx) }()
 	go func() { defer rec.Done(); o.runtimeHealthLoop(ctx) }()
+	go func() { defer rec.Done(); o.forwarderLoop(ctx) }()
 
 	t := time.NewTicker(o.cfg.PollInterval)
 	defer t.Stop()

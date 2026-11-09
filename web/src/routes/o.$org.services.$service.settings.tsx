@@ -24,6 +24,8 @@ import { Button } from '@/components/ui/button'
 import { Field, Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
+import { SettingsCard } from '@/components/settings-card'
+import { ServiceDeploymentRegions } from '@/components/deployment-regions'
 
 export const Route = createFileRoute('/o/$org/services/$service/settings')({
   component: SettingsTab,
@@ -73,7 +75,7 @@ function effectiveStateful(s: Service, v: { stateful: boolean; volumeOverlap: bo
 function SettingsTab() {
   const t = useT()
   const w = useWorkerText()
-  const { org, svc, envs } = useServiceEnv()
+  const { org, svc, env, envs } = useServiceEnv()
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
   const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: can(role, 'owner') && svc.source.type === 'image' })
@@ -348,6 +350,8 @@ function SettingsTab() {
 
       {svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
 
+      <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />
+
       {canWrite && (
         <SettingsCard
           danger
@@ -595,47 +599,5 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
         )}
       </div>
     </SettingsCard>
-  )
-}
-
-/** A Vercel-style settings group: title, description and fields, with an optional footer bar. */
-function SettingsCard({
-  icon,
-  title,
-  description,
-  footer,
-  danger,
-  children,
-}: {
-  icon?: React.ReactNode
-  title: React.ReactNode
-  description?: React.ReactNode
-  footer?: React.ReactNode
-  danger?: boolean
-  children: React.ReactNode
-}) {
-  return (
-    <section className="min-w-0 overflow-hidden rounded-lg bg-surface-medium shadow-xs">
-      <div className="flex flex-col gap-5 p-5 sm:p-6">
-        <div className="flex items-start gap-2.5">
-          {icon && <span className={cn('mt-1 shrink-0 [&_svg]:size-[18px]', danger ? 'text-danger-fg' : 'text-description')}>{icon}</span>}
-          <div className="min-w-0">
-            <h2 className={cn('text-2xl font-medium', danger ? 'text-danger-fg' : 'text-title')}>{title}</h2>
-            {description && <p className="mt-1 text-pretty font-desc text-base text-description">{description}</p>}
-          </div>
-        </div>
-        {children}
-      </div>
-      {footer && (
-        <div
-          className={cn(
-            'flex flex-col gap-3 border-t px-5 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-6',
-            'border-border-light bg-fill-weak',
-          )}
-        >
-          {footer}
-        </div>
-      )}
-    </section>
   )
 }

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { request } from './api'
+import { placementConflicts, request } from './api'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -31,4 +31,14 @@ it('marks proxy error pages without a JSON envelope', async () => {
   await expect(request('/database/query', { method: 'POST', body: { sql: 'UPDATE t SET a = 1' } })).rejects.toMatchObject({ status: 502, envelope: false })
   vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { code: 'unavailable', message: 'No instance' } }), { status: 503 }))
   await expect(request('/database/query', { method: 'POST', body: { sql: 'UPDATE t SET a = 1' } })).rejects.toMatchObject({ code: 'unavailable', envelope: true })
+})
+
+it('keeps the conflicts of a 409 data_migration_required', async () => {
+  const conflicts = [{ environment_id: 'env_p', environment_name: 'production', kind: 'volume', node_name: 'hk-1', region: 'hk', message: 'volumes are on node hk-1 (region hk)' }]
+  vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { code: 'data_migration_required', field: 'deployment_regions', message: "the service's data is on a node outside the selected regions", conflicts } }), { status: 409 }))
+  const e = await request('/orgs/o/services/s', { method: 'PATCH', body: { deployment_regions: ['us-west'] } }).catch((x) => x)
+  expect(e).toMatchObject({ status: 409, code: 'data_migration_required', field: 'deployment_regions' })
+  expect(placementConflicts(e)).toEqual(conflicts)
+  vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ error: { code: 'conflict', message: 'busy' } }), { status: 409 }))
+  expect(placementConflicts(await request('/x').catch((x) => x))).toBeUndefined()
 })

@@ -82,7 +82,14 @@ func Run(ctx context.Context, cfg Config, deps Deps) error {
 	defer cancel(nil)
 	err := run(ctx, cfg, deps, func() {
 		// Duplicate the loopback listeners before shutdown closes them, so the next binary
-		// takes them over (cmd/berth-agent execs it with handover.Exec).
+		// takes them over (cmd/berth-agent execs it with handover.Exec). Forwarded connections
+		// live in the dataplane, which this restart does not touch, unless the next binary
+		// predates it: then they are handed back and go along.
+		if legacyTarget.Load() {
+			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			releaseDataplane(rctx)
+			rcancel()
+		}
 		if err := handover.Prepare(); err != nil {
 			log := cfg.Logger
 			if log == nil {
@@ -127,11 +134,15 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		cfg.BackendIP = ip
 	}
 	rt := deps.Runtime
+	// The east-west manager is built after the runtime; new containers ask it for the agent
+	// resolver once it exists.
+	var resolver containerResolver
 	if rt == nil {
 		d, err := newMeshRuntime(ctx, docker.Options{
 			BackendIP: cfg.BackendIP, Logger: cfg.Logger,
 			Pulls:       docker.NewPullLedger(filepath.Join(cfg.DataDir, "image-pulls.json"), cfg.Logger),
 			JobStateDir: filepath.Join(cfg.DataDir, "jobs"),
+			Resolver:    resolver.dns,
 		})
 		if err != nil {
 			return err
@@ -159,6 +170,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}
 		defer closeFn()
 		envProxies, proxyLoop = m, m
+		resolver.set(m)
 	}
 	// A new buildkitd network gets the isolation rules before its first build.
 	if hb, ok := deps.Builder.(interface {
@@ -793,6 +805,9 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),
 		InstanceProxies:         true,
 		DuckdbWriterCheck:       supportsWriterCheck(a.rt),
+		DbForwarder:             a.dbForwarder(),
+		DbForwarderExternalTls:  a.dbForwarder(),
+		Dataplane:               dataplaneStatus(),
 	}, nil
 }
 
@@ -874,6 +889,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		iso, isoErr := a.isolation()
 		ext, extErr, extN := a.externalAllowlist()
 		dialAddr, switchErr := a.control.snapshot()
+		legacy, legacyKnown := a.legacyResolvers(ctx)
 		hb := &agentpb.Heartbeat{
 			ControlDialAddr:        dialAddr,
 			ControlSwitchError:     switchErr,
@@ -893,6 +909,9 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			Containers:             stats,
 			Edge:                   a.edgeStatus(),
 			Memory:                 memory,
+			LegacyResolvers:        legacy,
+			LegacyResolversUnknown: !legacyKnown,
+			Dataplane:              dataplaneStatus(),
 		}
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())
@@ -972,6 +991,7 @@ func (a *agent) eventsLoop(ctx context.Context) {
 	for {
 		start := time.Now()
 		err := a.rt.Events(ctx, func(ev *agentpb.ContainerEvent) {
+			a.containersChanged(ev)
 			a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Event{Event: ev}})
 		})
 		if ctx.Err() != nil {

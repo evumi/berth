@@ -22,7 +22,8 @@ const NotRootExternal = "the agent does not run as root, so it cannot program ip
 
 // newEnvProxies builds the east-west manager on the local Docker daemon. Isolation needs root;
 // without it the proxies still run and the node reports the missing isolation (Hello,
-// Heartbeat) instead of failing.
+// Heartbeat) instead of failing. The agent forwarder (forwarder.go) needs root too; without it
+// every environment stays on HAProxy envproxies.
 func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), error) {
 	cli, err := client.New(client.FromEnv)
 	if err != nil {
@@ -55,9 +56,26 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 		ecfg.ExternalOff = NotRootExternal
 		cfg.Logger.Warn("container network isolation is NOT enforced: " + NotRootIsolation)
 	}
+	fwd, closeFwd, why, err := newForwarder(ctx, cfg)
+	if err != nil {
+		_ = cli.Close()
+		return nil, nil, err
+	}
+	if fwd != nil {
+		ecfg.Forward = fwd
+		ecfg.Containers = eastwest.DockerAPI{Client: cli}
+		cfg.Logger.Info("agent forwarder on: east-west traffic through virtual IPs, HAProxy envproxies only for legacy containers")
+	} else {
+		cfg.Logger.Warn("agent forwarder off: east-west traffic stays on HAProxy envproxies", "reason", why)
+	}
 	m := eastwest.New(ecfg)
 	m.Init(ctx)
-	return m, func() { _ = cli.Close() }, nil
+	return m, func() {
+		if closeFwd != nil {
+			closeFwd()
+		}
+		_ = cli.Close()
+	}, nil
 }
 
 // backendRanges picks the LAN range user containers may not reach when nodes talk over the

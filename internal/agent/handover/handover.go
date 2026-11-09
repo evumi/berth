@@ -3,9 +3,13 @@
 // (Prepare); after it has drained, Exec replaces the process with the new binary and passes the
 // duplicates in BERTH_LISTEN_FDS. Connections that arrive in between wait in the kernel's
 // accept queue instead of being refused, so Traefik sees latency, not a 502.
+//
+// Components with more than listeners (the forwarder's established sessions, DNS sockets) hand
+// over named bundles of sockets plus an opaque state with Stash and Take; see bundle.go.
 package handover
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -99,8 +103,9 @@ func Inherited() bool {
 	return wasInherited
 }
 
-// CloseUnused closes inherited sockets nobody adopted (a listener that was turned off), so
-// connections to them are refused instead of hanging. Call once startup has finished.
+// CloseUnused closes inherited sockets nobody adopted (a listener that was turned off) and
+// bundles nobody took, so connections to them are refused instead of hanging. Call once startup
+// has finished.
 func CloseUnused() {
 	mu.Lock()
 	defer mu.Unlock()
@@ -108,6 +113,14 @@ func CloseUnused() {
 	for name, f := range inherited {
 		_ = f.Close()
 		delete(inherited, name)
+	}
+	for name, b := range inheritedBundles {
+		for _, f := range b.files {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+		delete(inheritedBundles, name)
 	}
 }
 
@@ -147,8 +160,9 @@ func Prepare() error {
 	return errors.Join(errs...)
 }
 
-// Exec replaces the process with exe (same arguments), passing the prepared sockets. It
-// returns only on failure; the caller then falls back to an ordinary restart.
+// Exec replaces the process with exe (same arguments), passing the prepared sockets and the
+// stashed bundles. It returns only on failure, after closing both; the caller then falls back
+// to an ordinary restart.
 func Exec(exe string) error {
 	// Prepare runs before shutdown. Repeating it here may fail on already closed listeners.
 	mu.Lock()
@@ -159,31 +173,87 @@ func Exec(exe string) error {
 			return err
 		}
 	}
+	// A binary that does not know a handover would inherit the descriptors and never close
+	// them (a rollback to an older agent): such sockets are closed here instead, so their
+	// clients see a reset rather than a connection nobody serves.
+	listeners, bundles := understands(exe, EnvKey), understands(exe, StateEnvKey)
 	mu.Lock()
+	if !listeners {
+		for name, f := range prepared {
+			_ = f.Close()
+			delete(prepared, name)
+		}
+	}
+	if !bundles {
+		closeStashedLocked()
+	}
 	var pairs []string
 	var fds []uintptr
 	for name, f := range prepared {
 		pairs = append(pairs, name+"="+strconv.FormatUint(uint64(f.Fd()), 10))
 		fds = append(fds, f.Fd())
 	}
+	data, bfds, err := stashedLocked()
 	mu.Unlock()
-	env := make([]string, 0, len(os.Environ())+1)
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, EnvKey+"=") {
-			env = append(env, kv)
+	var stateFile *os.File
+	if err == nil && data != nil {
+		stateFile, err = newStateFile(data)
+	}
+	if err == nil {
+		fds = append(fds, bfds...)
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, kv := range os.Environ() {
+			if !strings.HasPrefix(kv, EnvKey+"=") && !strings.HasPrefix(kv, StateEnvKey+"=") {
+				env = append(env, kv)
+			}
 		}
+		if len(pairs) > 0 {
+			env = append(env, EnvKey+"="+strings.Join(pairs, ","))
+		}
+		if stateFile != nil {
+			fds = append(fds, stateFile.Fd())
+			env = append(env, StateEnvKey+"="+strconv.FormatUint(uint64(stateFile.Fd()), 10))
+		}
+		err = execWith(exe, fds, env)
 	}
-	if len(pairs) > 0 {
-		env = append(env, EnvKey+"="+strings.Join(pairs, ","))
+	if stateFile != nil {
+		_ = stateFile.Close()
 	}
-	err := execWith(exe, fds, env)
 	mu.Lock()
 	for name, f := range prepared {
 		_ = f.Close()
 		delete(prepared, name)
 	}
+	closeStashedLocked()
 	mu.Unlock()
 	return err
+}
+
+// understands reports whether the binary at exe reads the environment variable key (its name
+// is in the binary's text). A file that cannot be read counts as no.
+var understands = func(exe, key string) bool {
+	f, err := os.Open(exe)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	needle := []byte(key)
+	buf := make([]byte, 1<<20)
+	carry := 0
+	for {
+		n, err := f.Read(buf[carry:])
+		if n > 0 {
+			if bytes.Contains(buf[:carry+n], needle) {
+				return true
+			}
+			keep := min(len(needle)-1, carry+n)
+			copy(buf, buf[carry+n-keep:carry+n])
+			carry = keep
+		}
+		if err != nil {
+			return false
+		}
+	}
 }
 
 func parseLocked() {
@@ -216,6 +286,7 @@ func parseLocked() {
 			inherited[name] = f
 		}
 	}
+	parseStateLocked(seenFD)
 }
 
 func sameAddr(a net.Addr, want string) bool {

@@ -133,6 +133,14 @@ func (s *Store) Close() error                                             { retu
 
 func cp[T any](v *T) *T { c := *v; return &c }
 
+// cpService copies a service with its own deployment region list, read as [] for Auto (as
+// sqlite stores and returns it).
+func cpService(sv *core.Service) *core.Service {
+	c := *sv
+	c.DeploymentRegions = append([]string{}, sv.DeploymentRegions...)
+	return &c
+}
+
 func notFound(kind, id string) error { return fmt.Errorf("%s %s: %w", kind, id, core.ErrNotFound) }
 
 // ---------- system ----------
@@ -972,7 +980,7 @@ func (o *orgStore) CreateService(ctx context.Context, sv *core.Service) error {
 	if sv.Source.Type == core.SourceDatabase {
 		sv.CreatedDatabaseKind = sv.Source.DatabaseKind
 	}
-	s2 := cp(sv)
+	s2 := cpService(sv)
 	s2.OrgID = o.org
 	o.s.services[sv.ID] = s2
 	return nil
@@ -981,7 +989,7 @@ func (o *orgStore) CreateService(ctx context.Context, sv *core.Service) error {
 func (o *orgStore) Service(ctx context.Context, id string) (*core.Service, error) {
 	defer o.lock()()
 	if sv, ok := o.s.services[id]; ok && sv.OrgID == o.org {
-		return cp(sv), nil
+		return cpService(sv), nil
 	}
 	return nil, notFound("service", id)
 }
@@ -991,7 +999,7 @@ func (o *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 	var out []core.Service
 	for _, sv := range o.s.services {
 		if sv.OrgID == o.org && sv.ProjectID == projectID {
-			out = append(out, *sv)
+			out = append(out, *cpService(sv))
 		}
 	}
 	return out, nil
@@ -1003,7 +1011,7 @@ func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
 	if !ok || x.OrgID != o.org {
 		return notFound("service", sv.ID)
 	}
-	s2 := cp(sv)
+	s2 := cpService(sv)
 	s2.OrgID = o.org
 	s2.CreatedDatabaseKind = x.CreatedDatabaseKind // set on insert only, as in sqlite
 	s2.Platform = x.Platform
@@ -1096,12 +1104,32 @@ func (o *orgStore) Domains(ctx context.Context, serviceID, envID string) ([]core
 
 func (o *orgStore) UpdateDomain(ctx context.Context, d *core.Domain) error {
 	defer o.lock()()
-	if x, ok := o.s.domains[d.ID]; !ok || x.OrgID != o.org {
+	x, ok := o.s.domains[d.ID]
+	if !ok || x.OrgID != o.org {
 		return notFound("domain", d.ID)
 	}
 	d2 := cp(d)
 	d2.OrgID = o.org
+	d2.DNS = x.DNS // as sqlite: only UpdateDomainDNS writes the DNS state
 	o.s.domains[d.ID] = d2
+	return nil
+}
+
+// UpdateDomainDNS stores the verifier's DNS state of one domain (certs.domainDNSWriter).
+func (o *orgStore) UpdateDomainDNS(ctx context.Context, id string, st *core.DomainDNS) error {
+	defer o.lock()()
+	x, ok := o.s.domains[id]
+	if !ok || x.OrgID != o.org {
+		return notFound("domain", id)
+	}
+	d2 := cp(x)
+	if st != nil {
+		c := *st
+		d2.DNS = &c
+	} else {
+		d2.DNS = nil
+	}
+	o.s.domains[id] = d2
 	return nil
 }
 
@@ -1488,7 +1516,7 @@ func (o *orgStore) ServicesByRepo(ctx context.Context, repoID int64) ([]core.Ser
 	var out []core.Service
 	for _, sv := range o.s.services {
 		if sv.OrgID == o.org && sv.Source.GitHubRepoID == repoID {
-			out = append(out, *sv)
+			out = append(out, *cpService(sv))
 		}
 	}
 	return out, nil

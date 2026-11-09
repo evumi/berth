@@ -455,6 +455,13 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		EntryPoints: []string{"web"}, Rule: "PathPrefix(`" + acmePathPrefix + "`)",
 		Priority: 1 << 30, Service: panelService,
 	}
+	// A proxy or CDN in front of a custom domain may redirect the challenge to HTTPS (e.g.
+	// Cloudflare "Always Use HTTPS"). The CA follows that redirect, so the path must reach the
+	// panel on websecure too; certificate errors there are ignored by the CA.
+	d.HTTP.Routers["berth-acme-tls"] = router{
+		EntryPoints: []string{"websecure"}, Rule: "PathPrefix(`" + acmePathPrefix + "`)",
+		Priority: 1 << 30, Service: panelService, TLS: &struct{}{},
+	}
 	d.HTTP.Routers["berth-http-redirect"] = router{
 		EntryPoints: []string{"web"}, Rule: "PathPrefix(`/`)", Priority: 1,
 		Middlewares: []string{redirectMW}, Service: "noop@internal",

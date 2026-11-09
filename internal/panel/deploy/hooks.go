@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
@@ -25,6 +26,47 @@ type Hooks struct {
 	// removes the link variables a deleted database gave its linked services). It returns what
 	// it removed ("<service>/<environment>/<key>", never values); an error is a warning only.
 	ServiceDeleting func(ctx context.Context, os store.OrgStore, svc *core.Service) ([]string, error)
+	// DatabaseBackendsChanged is told, in its own goroutine, when a database's proxies stop
+	// being its entry point outside a finished deployment (forwarder mode drained them), so the
+	// database gateways and the KV proxy are re-pushed before the proxies stop (databases.Manager
+	// and capabilities.Manager BackendsChanged). nil: the periodic config resync picks it up.
+	DatabaseBackendsChanged func(orgID string, svc core.Service, env core.Environment)
+}
+
+// backendsChanged tells DatabaseBackendsChanged about svc in envID.
+func (o *Orchestrator) backendsChanged(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) {
+	f := o.hooks.DatabaseBackendsChanged
+	if f == nil {
+		return
+	}
+	env, err := os.Environment(ctx, envID)
+	if err != nil {
+		return
+	}
+	go f(svc.OrgID, *svc, *env)
+}
+
+// repushGrace is the least time proxies stay up after their consumers were told to move: the
+// gateways' re-push is asynchronous, so a drain period of zero must not stop the proxies before
+// it lands.
+const repushGrace = 5 * time.Second
+
+// backendsChangedWait is backendsChanged before proxies stop: it waits (within a bound) for the
+// hook to have pushed what it pushes synchronously, then for repushGrace or the drain period,
+// whichever is longer.
+func (o *Orchestrator) backendsChangedWait(ctx context.Context, os store.OrgStore, svc *core.Service, envID string, drain time.Duration) {
+	if f := o.hooks.DatabaseBackendsChanged; f != nil {
+		if env, err := os.Environment(ctx, envID); err == nil {
+			done := make(chan struct{})
+			go func() { defer close(done); f(svc.OrgID, *svc, *env) }()
+			select {
+			case <-done:
+			case <-ctx.Done():
+			case <-time.After(30 * time.Second):
+			}
+		}
+	}
+	_ = o.cfg.Sleep(ctx, max(drain, repushGrace))
 }
 
 func (r *run) finished(status core.DeployStatus, msg string) {

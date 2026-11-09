@@ -186,3 +186,77 @@ func TestExecFlagFailureRestoresEarlierCloseOnExec(t *testing.T) {
 		t.Fatalf("flags=%d err=%v", flags, err)
 	}
 }
+
+// While Exec has made descriptors inheritable no fork can run (it would leak them into a
+// helper process): execWith holds ForkLock across the exec.
+func TestExecHoldsForkLock(t *testing.T) {
+	f := socketFile(t)
+	held := false
+	sysExec = func(string, []string, []string) error {
+		held = !syscall.ForkLock.TryRLock()
+		if !held {
+			syscall.ForkLock.RUnlock()
+		}
+		return syscall.ENOENT
+	}
+	defer func() { sysExec = syscall.Exec }()
+	if err := execWith("/nonexistent/berth-agent", []uintptr{f.Fd()}, nil); err == nil {
+		t.Fatal("exec succeeded")
+	}
+	if !held {
+		t.Fatal("a fork could run while the descriptors were inheritable")
+	}
+	flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFD, 0)
+	if err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("close-on-exec not restored: %d %v", flags, err)
+	}
+}
+
+// A binary that does not know the handover environment variables gets none of the sockets:
+// they are closed instead of leaking into a process that never closes them.
+func TestExecPassesNothingToABinaryWithoutHandover(t *testing.T) {
+	reset(t)
+	resetBundles(t)
+	old := t.TempDir() + "/berth-agent-old"
+	if err := os.WriteFile(old, []byte("#!/bin/sh\necho an older agent\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := Listen("edge", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	pfd := prepared["edge"].Fd()
+	ln.Close()
+	u := udpFile(t)
+	dup, err := syscall.Dup(int(u.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	syscall.CloseOnExec(dup)
+	if err := Stash("dns", []*os.File{os.NewFile(uintptr(dup), "dup")}, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	var gotEnv []string
+	sysExec = func(_ string, _ []string, env []string) error {
+		gotEnv = env
+		return syscall.ENOENT
+	}
+	defer func() { sysExec = syscall.Exec }()
+	_ = Exec(old)
+	for _, kv := range gotEnv {
+		if strings.HasPrefix(kv, EnvKey+"=") || strings.HasPrefix(kv, StateEnvKey+"=") {
+			t.Fatalf("handover passed to a binary without it: %s", kv)
+		}
+	}
+	if isOpen(pfd) || isOpen(uintptr(dup)) {
+		t.Fatal("a socket meant for the handover is still open")
+	}
+	// This test binary itself knows both.
+	self, _ := os.Executable()
+	if !understands(self, EnvKey) || !understands(self, StateEnvKey) {
+		t.Fatal("the agent's own binary does not take a handover")
+	}
+}

@@ -280,7 +280,72 @@ export interface Service {
   integration?: 'evumi'
   /** The project's D2 database (libSQL): it can run a primary plus replicas. */
   d2?: boolean
+  /** Ordered allow-list of node regions (first preferred); [] is Auto. Responses always carry it. */
+  deployment_regions: string[]
   created_at: string
+}
+
+// ---------- Deployment regions (API.md "Deployment regions") ----------
+
+/** GET /orgs/{org}/regions: a node region and how many schedulable workers it has now. */
+export interface RegionOption {
+  region: string
+  workers: number
+  available: boolean
+}
+
+export type PlacementRequirement = 'none' | 'redeploy' | 'replication' | 'data_migration_required'
+export type PlacementConflictKind = 'volume' | 'external_access' | 'database_members'
+
+/** Why a region list would leave node-local data outside it (409 `data_migration_required`). */
+export interface PlacementConflict {
+  environment_id: string
+  environment_name: string
+  kind: PlacementConflictKind | (string & {})
+  node_name: string
+  region: string
+  message: string
+}
+
+export type PlacementWarningCode = 'replicas_below_regions' | 'volume_single_region' | 'region_unschedulable' | 'replication_member_limit'
+
+export interface PlacementWarning {
+  code: PlacementWarningCode | (string & {})
+  message: string
+}
+
+export interface PlacementRegion {
+  /** '' for a node without a region. */
+  region: string
+  selected: boolean
+  available: boolean
+  /** Starting, healthy and draining instances (members and proxies included). */
+  instances: number
+}
+
+export interface PlacementInstance {
+  id: string
+  state: string
+  node_name: string
+  region: string
+  in_selection: boolean
+  /** Database members and proxies only. */
+  member?: number
+  role?: 'primary' | 'replica' | 'proxy' | (string & {})
+}
+
+export interface PlacementPlan {
+  environment_id: string
+  mode: 'auto' | 'selected'
+  deployment_regions: string[]
+  replicas: number
+  /** Over all environments of the service. */
+  requirement: PlacementRequirement
+  regions: PlacementRegion[]
+  instances: PlacementInstance[]
+  volume: { node_name: string; region: string; in_selection: boolean } | null
+  conflicts: PlacementConflict[]
+  warnings: PlacementWarning[]
 }
 
 export type DuckDBStorage = 'local' | 'r2'
@@ -351,6 +416,7 @@ export type CreateServiceInput = Partial<
     | 'volume_overlap'
     | 'duckdb'
     | 'instance_addressing'
+    | 'deployment_regions'
   >
 > & {
   name: string
@@ -519,8 +585,14 @@ export interface Domain {
   cert_status: CertStatus
   cert_error?: string
   retry_at?: string
+  /** DNS and certificate status folded for display. Absent on storage endpoint domains. */
+  state?: DomainState
+  /** Custom domains only; absent until the first check on domains made before the field. */
+  dns?: DomainDNS
   created_at: string
 }
+
+export type DomainState = 'verifying' | 'pending_dns' | 'invalid_configuration' | 'issuing_certificate' | 'certificate_active' | 'error'
 
 export interface CheckHint {
   level: 'warn' | 'info'
@@ -1409,6 +1481,8 @@ export interface ProjectValkey {
   /** 1, 3 or 5; more than one replicates to the others and fails over automatically. */
   members: number
   member_status: ValkeyMember[]
+  /** Ordered region allow-list ([] is Auto); absent from panels before deployment regions. */
+  deployment_regions?: string[]
 }
 
 export interface ValkeyMember {
@@ -2016,11 +2090,23 @@ export interface LogDrainInput {
 
 export type LogDrainTestResult = { ok: true } | { ok: false; error_class: LogDrainErrorClass; status_code?: number }
 
-export interface DomainDNSTarget { type: 'A' | 'AAAA'; value: string; node: string }
-export interface DomainDNSResult {
-  verification?: 'direct' | 'cloudflare_proxy'
-  status: 'ok' | 'not_found' | 'mismatch' | 'error' | 'no_ingress'
-  resolved: string[]
-  expected: DomainDNSTarget[]
+/** One DNS record to create (expected) or that resolvers returned (found); `name` is relative
+ * to the registrable domain (`@` at the apex). Targets from domain-dns-targets have `name: ""`. */
+export interface DomainDNSRecord { type: 'A' | 'AAAA' | 'CNAME'; name: string; value: string; node?: string }
+export type DomainDNSStatus = 'verifying' | 'not_found' | 'invalid' | 'proxy_blocked' | 'valid' | 'proxied' | 'error' | 'exempt'
+export type DomainDNSReason = 'nxdomain' | 'no_records' | 'cname_dangling' | 'mismatch' | 'no_ingress' | 'lookup_failed' | 'challenge_blocked' | 'https_redirect' | 'unreachable' | 'wrong_response'
+/** Last DNS verification of a custom hostname (docs/API.md "Domains"). */
+export interface DomainDNS {
+  status: DomainDNSStatus
+  reason?: DomainDNSReason
+  verification?: 'direct' | 'cname' | 'http_probe' | 'proxy' | 'dns01'
+  /** English explanation from the server. */
   message: string
+  apex: boolean
+  /** The server encodes empty lists as null. */
+  expected: DomainDNSRecord[] | null
+  found: DomainDNSRecord[] | null
+  warnings?: { code: string; message: string }[]
+  checked_at: string
+  next_check_at: string
 }

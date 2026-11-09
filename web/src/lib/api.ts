@@ -1,4 +1,4 @@
-import type { DomainDNSTarget, DomainDNSResult } from './types'
+import type { DomainDNSRecord } from './types'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
   AnalyticsCandidate,
@@ -31,6 +31,9 @@ import type {
   KvItem,
   KvValue,
   ProjectCapabilities,
+  PlacementConflict,
+  PlacementPlan,
+  RegionOption,
   DeadLetter,
   DlqSelection,
   Queue,
@@ -155,6 +158,7 @@ export type ErrorCode =
   | 'publicly_trusted'
   | 'analytics_in_use'
   | 'reauth_required'
+  | 'data_migration_required'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -182,6 +186,7 @@ const KNOWN_CODES = new Set<string>([
   'database_busy',
   'database_permission',
   'query_timeout',
+  'data_migration_required',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -194,7 +199,9 @@ export class ApiError extends Error {
   readonly candidates?: string[]
   /** False when the response had no JSON error envelope (e.g. a proxy's 502 page). */
   readonly envelope: boolean
-  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number, envelope = true, candidates?: string[]) {
+  /** `data_migration_required` only: why the region list would leave data outside it. */
+  readonly conflicts?: PlacementConflict[]
+  constructor(status: number, code: ErrorCode, message: string, field?: string, retryAfter?: number, envelope = true, candidates?: string[], conflicts?: PlacementConflict[]) {
     super(message)
     this.name = 'ApiError'
     this.status = status
@@ -203,7 +210,13 @@ export class ApiError extends Error {
     this.retryAfter = retryAfter
     this.envelope = envelope
     this.candidates = candidates
+    this.conflicts = conflicts
   }
+}
+
+/** The conflicts of a 409 `data_migration_required`, else undefined. */
+export function placementConflicts(err: unknown): PlacementConflict[] | undefined {
+  return err instanceof ApiError && err.code === 'data_migration_required' ? (err.conflicts ?? []) : undefined
 }
 
 const STATUS_CODES: Record<number, ErrorCode> = {
@@ -331,7 +344,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   const seconds = header === null ? NaN : /^\d+$/.test(header) ? Number(header) : Math.ceil((Date.parse(header) - Date.now()) / 1000)
   const retryAfter = Number.isFinite(seconds) ? Math.max(0, seconds) : undefined
   try {
-    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[] } }
+    const body = (await res.json()) as { error?: { code?: string; message?: string; field?: string; candidates?: string[]; conflicts?: PlacementConflict[] } }
     if (body?.error) {
       const code = body.error.code && KNOWN_CODES.has(body.error.code) ? (body.error.code as ErrorCode) : fallback
       return new ApiError(
@@ -342,6 +355,7 @@ async function toApiError(res: Response): Promise<ApiError> {
         retryAfter,
         true,
         body.error.candidates,
+        Array.isArray(body.error.conflicts) ? body.error.conflicts : undefined,
       )
     }
   } catch {
@@ -512,6 +526,9 @@ export const api = {
       method: 'PUT',
       body: enabled || confirm === undefined ? { enabled } : { enabled, confirm },
     }),
+  /** Owners only. [] is Auto; 409 `data_migration_required` (with conflicts) when data would be left outside. */
+  setValkeyRegions: (org: string, project: string, regions: string[]) =>
+    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/regions`, { method: 'PUT', body: { deployment_regions: regions } }),
   /** Owners only. 1, 3 or 5; 422 for an even count, 409 going from several back to one. */
   setValkeyMembers: (org: string, project: string, members: number) =>
     request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/members`, { method: 'PUT', body: { members } }),
@@ -637,6 +654,14 @@ export const api = {
   service: (org: string, service: string) => request<Service>(`${o(org)}/services/${id(service)}`),
   updateService: (org: string, service: string, body: Partial<CreateServiceInput>) =>
     request<Service>(`${o(org)}/services/${id(service)}`, { method: 'PATCH', body }),
+  /** Node regions a service may be limited to, with whether each has a schedulable worker now. */
+  regions: (org: string) => list<RegionOption>(`${o(org)}/regions`),
+  /** Where the service runs against its saved deployment regions; environment defaults to production. */
+  placement: (org: string, service: string, environment?: string) =>
+    request<PlacementPlan>(`${o(org)}/services/${id(service)}/placement`, { query: { environment } }),
+  /** The plan a region list would give, without saving (members; 422 like PATCH). */
+  checkPlacement: (org: string, service: string, body: { deployment_regions: string[]; environment_id?: string }, signal?: AbortSignal) =>
+    request<PlacementPlan>(`${o(org)}/services/${id(service)}/placement/check`, { method: 'POST', body, signal }),
   deleteService: (org: string, service: string) =>
     request<void>(`${o(org)}/services/${id(service)}`, { method: 'DELETE' }),
   /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
@@ -688,9 +713,9 @@ export const api = {
 
   // Domains
   domainDNSTargets: (org: string, service: string) =>
-    list<DomainDNSTarget>(`${o(org)}/services/${id(service)}/domain-dns-targets`),
+    list<DomainDNSRecord>(`${o(org)}/services/${id(service)}/domain-dns-targets`),
   recheckDomainDNS: (org: string, service: string, domain: string) =>
-    request<DomainDNSResult>(`${o(org)}/services/${id(service)}/domains/${id(domain)}/dns-check`, { method: 'POST' }),
+    request<Domain>(`${o(org)}/services/${id(service)}/domains/${id(domain)}/dns-check`, { method: 'POST' }),
   domains: (org: string, service: string, environment?: string) =>
     list<Domain>(`${o(org)}/services/${id(service)}/domains`, { environment }),
   addDomain: (org: string, service: string, body: { environment_id: string; hostname: string }) =>

@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/evumi/berth/internal/core"
@@ -16,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/paneldomain"
+	"github.com/evumi/berth/internal/panel/placement"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/runtimelogs"
 	"github.com/evumi/berth/internal/panel/sso"
@@ -36,6 +38,9 @@ type Error struct {
 	// Candidates lists the ambiguous DNS provider ids for codeAmbiguousProvider, so the client
 	// can offer them to the caller instead of guessing.
 	Candidates []string
+	// Conflicts lists why a deployment region change needs a data migration, for
+	// codeDataMigrationRequired.
+	Conflicts []placement.Conflict
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
@@ -63,6 +68,9 @@ const (
 	// reauth_required (403): the session must re-authenticate (password or passkey) before
 	// changing account credentials (docs/API.md "Account security").
 	codeReauthRequired = "reauth_required"
+	// data_migration_required (409): a deployment region change would leave node-local data
+	// outside the selected regions (docs/API.md "Deployment regions"); carries conflicts.
+	codeDataMigrationRequired = "data_migration_required"
 )
 
 func invalid(field, msg string) error {
@@ -114,7 +122,17 @@ func mapError(err error) *Error {
 	var ssoIn *sso.ErrInvalid
 	var lde *logdrains.InputError
 	var rle *runtimelogs.InputError
+	var mig *placement.MigrationError
+	var rge *core.RegionError
 	switch {
+	case errors.As(err, &mig):
+		return &Error{Status: http.StatusConflict, Code: codeDataMigrationRequired, Message: mig.Error(), Field: "deployment_regions", Conflicts: mig.Conflicts}
+	case errors.As(err, &rge):
+		field := "deployment_regions"
+		if rge.Index >= 0 {
+			field = fmt.Sprintf("deployment_regions[%d]", rge.Index)
+		}
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: rge.Msg, Field: field}
 	case errors.As(err, &aie):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: aie.Message, Field: aie.Field}
 	case errors.As(err, &uie):
@@ -210,6 +228,8 @@ type errorBody struct {
 		RequiredScope string `json:"required_scope,omitempty"`
 		// Candidates is set for codeAmbiguousProvider only.
 		Candidates []string `json:"candidates,omitempty"`
+		// Conflicts is set for codeDataMigrationRequired only.
+		Conflicts []placement.Conflict `json:"conflicts,omitempty"`
 	} `json:"error"`
 }
 
@@ -240,5 +260,6 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var b errorBody
 	b.Error.Code, b.Error.Message, b.Error.Field, b.Error.RequiredScope = e.Code, e.Message, e.Field, e.RequiredScope
 	b.Error.Candidates = e.Candidates
+	b.Error.Conflicts = e.Conflicts
 	writeJSON(w, e.Status, b)
 }

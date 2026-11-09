@@ -30,6 +30,7 @@ import (
 	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
 )
@@ -653,8 +654,30 @@ func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 			return nil, err
 		}
 		return &op{steps: []step{redisCLI(env, 10*time.Second, "REPLICAOF", q.GetTarget(), "6379")}}, nil
+	case "probe_user":
+		return planRedisProbeUser(env)
 	}
 	return nil, unsupported(q)
+}
+
+// planRedisProbeUser creates (or resets) the agents' forwarder probe user live: ROLE and PING
+// only, its password derived from the container's own REDIS_PASSWORD (core.RedisProbePassword).
+// Only the SHA-256 of the probe password is in argv, as the ACL stores it; the member script
+// writes the same rule into the config for the next start. Idempotent.
+func planRedisProbeUser(env map[string]string) (*op, error) {
+	pw := env["REDIS_PASSWORD"]
+	if pw == "" {
+		return nil, errors.New("the container has no REDIS_PASSWORD")
+	}
+	argv := append([]string{"ACL", "SETUSER", core.RedisProbeUser, "reset", "on", "#" + core.RedisProbePasswordHash(pw)}, strings.Fields(core.RedisProbeRules)...)
+	s := redisCLI(env, 10*time.Second, argv...)
+	s.check = func(out []byte) error {
+		if strings.TrimSpace(string(out)) != "OK" {
+			return errors.New("ACL SETUSER was refused")
+		}
+		return nil
+	}
+	return &op{steps: []step{s}}, nil
 }
 
 func parseRedisInfo(out []byte) (*agentpb.DatabaseControlResult, error) {

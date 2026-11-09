@@ -27,6 +27,7 @@ import (
 	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/sso"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/templates"
@@ -163,7 +164,9 @@ type Deps struct {
 	// EdgeAgents feeds the edge overview (edge_overview.go; agentsrv.Registry). Nil: 503.
 	EdgeAgents EdgeOverviewAgents
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
-	Capabilities  Capabilities
+	Capabilities Capabilities
+	// Regions is the scheduler's region view for deployment regions (regions.go).
+	Regions       RegionScheduler
 	ObjectStorage ObjectStorage
 	// D2 is the project's D2 database service (d2.go). Nil: 503.
 	D2 D2
@@ -241,6 +244,9 @@ func newServer(d Deps) *server {
 	if d.Capacity == nil && d.Store != nil {
 		// Capacity includes platform services, before userStore hides them from tenant APIs.
 		d.Capacity = &capacity.Service{Store: d.Store, Clock: d.Clock}
+	}
+	if d.Regions == nil && d.Store != nil {
+		d.Regions = scheduler.New(d.Store.System(), nil)
 	}
 	if d.Store != nil {
 		d.Store = userStore{d.Store} // platform-managed services are not the API's (platform.go)
@@ -532,6 +538,9 @@ func (s *server) routes() http.Handler {
 				r.With(member).Patch("/services/{service}", s.patchService)
 				r.With(member).Delete("/services/{service}", s.deleteService)
 				r.Get("/services/{service}/check", s.checkService)
+				r.Get("/regions", s.listRegions)
+				r.Get("/services/{service}/placement", s.getPlacement)
+				r.With(member).Post("/services/{service}/placement/check", s.checkPlacement)
 				r.Get("/services/{service}/domains", s.listDomains)
 				r.Get("/services/{service}/domain-dns-targets", s.serviceDomainDNSTargets)
 				r.With(member).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)

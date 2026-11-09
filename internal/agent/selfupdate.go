@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -41,6 +42,8 @@ type selfUpdater struct {
 	check func(ctx context.Context, bin string) (string, error)
 	// restart ends the agent (Run returns ErrRestart).
 	restart func()
+	// dataplane reports whether a downloaded binary has the dataplane (`dataplane --protocol`).
+	dataplane func(ctx context.Context, bin string) bool
 
 	mu sync.Mutex // one update at a time
 }
@@ -60,6 +63,10 @@ func newSelfUpdater(version string, log *slog.Logger, caPEM func() []byte, resta
 		client: &http.Client{Transport: tr, Timeout: 10 * time.Minute},
 		check: func(ctx context.Context, bin string) (string, error) {
 			return selfupdate.BinaryVersion(ctx, bin, "version")
+		},
+		dataplane: func(ctx context.Context, bin string) bool {
+			_, err := selfupdate.BinaryVersion(ctx, bin, "dataplane", "--protocol")
+			return err == nil
 		},
 	}
 }
@@ -121,13 +128,26 @@ func (u *selfUpdater) apply(ctx context.Context, req *agentpb.UpdateAgent) (rest
 	if got != want {
 		return false, fmt.Errorf("the new binary reports version %q, want %q", got, want)
 	}
+	// A binary from before the dataplane (a rollback) forwards in-process: the dataplane hands
+	// its connections back at the restart instead of keeping them.
+	// Also with the forwarder off here: the dataplane's unit must go before that binary runs.
+	legacy := u.dataplane != nil && !u.dataplane(ctx, tmp)
 	if err := selfupdate.Swap(exe, tmp); err != nil {
 		return false, err
 	}
 	keep = true
+	legacyTarget.Store(legacy)
+	if legacy && dpCtl.Load() != nil {
+		u.log.Info("the new agent binary has no dataplane: the forwarded connections move back into the agent at the restart")
+	} else if legacy {
+		u.log.Info("the new agent binary has no dataplane: the dataplane is stopped at the restart")
+	}
 	u.log.Info("agent binary replaced; restarting", "from", u.version, "to", want, "path", exe)
 	return true, nil
 }
+
+// legacyTarget: the binary swapped in has no dataplane (releaseDataplane runs at the restart).
+var legacyTarget atomic.Bool
 
 // restartSoon restarts after the result had a moment to leave the send queue.
 func (u *selfUpdater) restartSoon() {

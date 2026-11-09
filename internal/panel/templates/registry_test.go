@@ -140,3 +140,79 @@ func TestTemplateImageRegistry(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalRegistryAliases(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"docker.io", "docker.io"},
+		{"index.docker.io", "docker.io"},
+		{"registry-1.docker.io", "docker.io"},
+		{"Registry.Hub.Docker.com", "docker.io"},
+		{"docker.io:443", "docker.io"},
+		{"ghcr.io:443", "ghcr.io"},
+		{"registry.example.com:5000", "registry.example.com:5000"},
+		{"localhost", "localhost"},
+	} {
+		if got := canonicalRegistry(tc.in); got != tc.want {
+			t.Errorf("canonicalRegistry(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTemplateRegistryAliasMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name, server, image, wantImage string
+	}{
+		{"hub credential, short image", "index.docker.io", "redis:7", "index.docker.io/library/redis:7"},
+		{"registry-1 credential, namespaced image", "registry-1.docker.io", "acme/worker:2", "registry-1.docker.io/acme/worker:2"},
+		{"docker.io credential, index image", "docker.io", "index.docker.io/acme/worker:2", "docker.io/acme/worker:2"},
+		{"default port credential", "ghcr.io:443", "ghcr.io/acme/app:1", "ghcr.io:443/acme/app:1"},
+		{"default port image", "ghcr.io", "ghcr.io:443/acme/app:1", "ghcr.io/acme/app:1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ms, org, project, _, in := setup(t)
+			if err := ms.Org(org).CreateRegistryCredential(ctx, &core.RegistryCredential{ID: "rcr_alias", Name: "alias", Server: tc.server, Username: "bot"}, store.SealedSecret{Cipher: []byte("sealed"), Nonce: []byte("n")}); err != nil {
+				t.Fatal(err)
+			}
+			tpl := &Template{ID: "alias", Compose: "services: {app: {image: '" + tc.image + "', ports: [8080]}}"}
+			res, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := res.Planned[0].Service.Source
+			// Deployment compares the image's first segment with the credential verbatim.
+			if src.RegistryCredentialID != "rcr_alias" || src.Image != tc.wantImage {
+				t.Fatalf("source %+v", src)
+			}
+		})
+	}
+}
+
+func TestTemplateRegistryMemberAutomaticMatchIsAnonymous(t *testing.T) {
+	ctx := context.Background()
+	ms, org, project, _, in := setup(t)
+	if err := ms.Org(org).CreateRegistryCredential(ctx, &core.RegistryCredential{ID: "rcr_member", Name: "hub", Server: "docker.io", Username: "bot"}, store.SealedSecret{Cipher: []byte("sealed"), Nonce: []byte("n")}); err != nil {
+		t.Fatal(err)
+	}
+	in.AuthorizeRegistryCredential = func() error { return errors.New("only owners can change image pull credentials") }
+	tpl := &Template{ID: "member", Compose: "services: {app: {image: 'redis:7', ports: [6379]}}"}
+	res, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, true, nil)
+	if err != nil {
+		t.Fatalf("member install refused: %v", err)
+	}
+	if src := res.Planned[0].Service.Source; src.RegistryCredentialID != "" || src.Image != "redis:7" {
+		t.Fatalf("member attached a credential: %+v", src)
+	}
+	warned := false
+	for _, w := range res.Warnings {
+		warned = warned || w.Key == "registry_credentials" && w.Service == "app"
+	}
+	if !warned {
+		t.Fatalf("no warning: %+v", res.Warnings)
+	}
+	// An explicit choice is still an owner action.
+	in.RegistryCredentials = map[string]string{"app": "rcr_member"}
+	if _, err := in.Install(ctx, org, project.ID, "usr_x", tpl, nil, true, nil); err == nil {
+		t.Fatal("member explicit choice accepted")
+	}
+}

@@ -50,7 +50,7 @@ func (plainBox) OpenOrgSecret(_ context.Context, orgID, purpose, id string, ct, 
 	return append([]byte(nil), ct...), nil
 }
 
-var pinned = regexp.MustCompile(`^[a-z0-9./-]+(:[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})$`)
+var pinned = regexp.MustCompile(`^[a-z0-9./:-]+(:[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})$`)
 
 // validate is a stand-in for the API's normalizeService (the API tests run the real one).
 func validate(s *core.Service) error {

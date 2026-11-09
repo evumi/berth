@@ -173,6 +173,7 @@ func (m *Manager) EnvKV(ctx context.Context, orgID, projectID, envID string) (*a
 	if pv.Status == store.ValkeyReady {
 		if t, err := m.target(ctx, os, pv); err == nil {
 			kv.Backend = t.backend
+			kv.Members, kv.Probe = m.forwarderProbe(ctx, os, pv, t)
 		}
 	}
 	return kv, nil

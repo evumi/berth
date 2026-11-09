@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -241,4 +242,44 @@ func TestReconnectedRedisPrimaryFenceRetriesUntilItFollows(t *testing.T) {
 	if len(follows) != 1 || follows[0].GetContainerId() != members[0].ContainerID || follows[0].GetTarget() != databases.MemberAlias("x", 1) {
 		t.Fatalf("follows %+v", follows)
 	}
+}
+
+// A recorded promotion re-pushes the gateways and KV/queue entries that name the primary.
+func TestRedisFailoverRepushesBackends(t *testing.T) {
+	e := newTestEnv(t, 3, func(c *Config) { c.OfflineGrace = time.Hour })
+	e.stop()
+	bp := &backendPushes{}
+	e.hooks.DatabaseBackendsChanged = func(_ string, svc core.Service, _ core.Environment) {
+		bp.mu.Lock()
+		bp.svcs = append(bp.svcs, svc.ID)
+		bp.mu.Unlock()
+	}
+	e.start()
+	redisCluster(e, "svc_x", 3)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	e.settle()
+	members := map[int]core.Instance{}
+	for o, is := range e.live("svc_x") {
+		if o != databases.ProxyMember {
+			members[o] = is[0]
+		}
+	}
+	old := members[e.primaryOf("svc_x")].NodeID
+	mustOffline(t, e, old, time.Now())
+	e.agents.reset()
+	before := bp.count()
+	others := map[string]string{}
+	for o, m := range members {
+		if m.NodeID != old {
+			others[m.ContainerID] = strconv.Itoa(100 + o)
+		}
+	}
+	e.agents.setHook(lostPrimaryHook(e, others))
+	if err := e.o.failoverNow(context.Background(), old); err != nil && !errors.Is(err, errFailoverPending) {
+		t.Fatal(err)
+	}
+	if members[e.primaryOf("svc_x")].NodeID == old {
+		t.Fatal("not promoted")
+	}
+	waitCount(t, "backend pushes", bp.count, before+1)
 }

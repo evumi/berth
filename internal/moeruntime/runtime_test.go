@@ -37,6 +37,10 @@ func TestFailures(t *testing.T) {
 		{name: "secret", source: `export default function(x){throw new Error(x.secret)}`, input: `{"secret":"PRIVATE_SECRET"}`, code: "execution_failed"},
 		{name: "undefined", source: `export default function(){}`, code: "execution_failed"},
 		{name: "source", source: strings.Repeat(" ", 100), code: "source_limit", limits: Limits{SourceBytes: 10}},
+		// Unbounded recursion stops at the engine's call depth (4096) or, with a small budget,
+		// at the memory limit, which counts the register stack: never a Go stack overflow.
+		{name: "recursion", source: `function f(n){return f(n+1)+1} export default function(){return f(0)}`, code: "execution_failed"},
+		{name: "recursion memory", source: `function f(n){return f(n+1)+1} export default function(){return f(0)}`, code: "memory_limit", limits: Limits{MemoryBytes: 256 << 10}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -53,6 +57,20 @@ func TestFailures(t *testing.T) {
 				t.Fatal("leaked secret")
 			}
 		})
+	}
+}
+
+// Ordinary deep recursion fits (moejs v0.1.0's call depth is 4096), and a regular expression
+// that backtracks exponentially in a backtracking engine finishes well within the deadline.
+func TestDepthAndRegex(t *testing.T) {
+	for _, tt := range []struct{ source, want string }{
+		{`function f(n){return n==0?0:f(n-1)+1} export default function(){return f(3000)}`, `3000`},
+		{`export default function(){return /(a+)+$/.test('a'.repeat(40)+'b')}`, `false`},
+	} {
+		out, err := Execute(context.Background(), Request, tt.source, json.RawMessage(`{}`), Limits{Timeout: 100 * time.Millisecond})
+		if err != nil || string(out) != tt.want {
+			t.Fatalf("%s: %s %v", tt.source, out, err)
+		}
 	}
 }
 func TestIsolation(t *testing.T) {

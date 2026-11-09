@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -102,22 +103,73 @@ func (s *server) listDomains(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	certs, err := s.d.Store.System().Certificates(ctx)
+	views, err := s.domainViewsFor(ctx, ds, svc.ProjectID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	views := domainViews(ds, certs, svc.ProjectID, s.now())
-	if m, ok := s.d.Certs.(interface{ DomainRetryAt(core.Domain) time.Time }); ok {
-		for i := range views {
-			if views[i].CertStatus == "failed" || views[i].CertStatus == "pending" {
-				if at := m.DomainRetryAt(views[i].Domain); !at.IsZero() {
-					views[i].RetryAt = &at
-				}
+	writeJSON(w, http.StatusOK, items(views))
+}
+
+// domainViewsFor adds certificate metadata, the freshest DNS state, the ACME retry time and
+// the combined state to domains of one project.
+func (s *server) domainViewsFor(ctx context.Context, ds []core.Domain, project string) ([]domainView, error) {
+	certs, err := s.d.Store.System().Certificates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	dm, hasDNS := s.dnsManager()
+	if hasDNS {
+		for i := range ds {
+			if !ds[i].UsesPlatformCertificate() {
+				ds[i].DNS = dm.DomainDNSState(ds[i])
 			}
 		}
 	}
-	writeJSON(w, http.StatusOK, items(views))
+	views := domainViews(ds, certs, project, s.now())
+	m, hasRetry := s.d.Certs.(interface{ DomainRetryAt(core.Domain) time.Time })
+	for i := range views {
+		if hasRetry && (views[i].CertStatus == "failed" || views[i].CertStatus == "pending" || views[i].CertStatus == "waiting_dns") {
+			if at := m.DomainRetryAt(views[i].Domain); !at.IsZero() {
+				views[i].RetryAt = &at
+			}
+		}
+	}
+	return views, nil
+}
+
+// domainState folds DNS verification and certificate status into the one state the UI shows
+// (docs/API.md "Domains").
+func domainState(d core.Domain) string {
+	switch d.CertStatus {
+	case "issued":
+		return "certificate_active"
+	case "failed":
+		return "error"
+	}
+	if d.UsesPlatformCertificate() {
+		return "issuing_certificate"
+	}
+	// "verifying" means not checked yet, like nil: without a DNS gate (no verifier) the order
+	// runs while the stored state never leaves it.
+	if d.DNS == nil || d.DNS.Status == core.DomainDNSVerifying {
+		if d.CertStatus == "waiting_dns" {
+			return "verifying"
+		}
+		return "issuing_certificate"
+	}
+	switch d.DNS.Status {
+	case core.DomainDNSValid, core.DomainDNSProxied, core.DomainDNSExempt:
+		return "issuing_certificate"
+	case core.DomainDNSNotFound:
+		return "pending_dns"
+	case core.DomainDNSInvalid, core.DomainDNSProxyBlocked:
+		return "invalid_configuration"
+	case core.DomainDNSError:
+		return "error"
+	default:
+		return "verifying"
+	}
 }
 
 // envForService loads an environment of the org that belongs to the service's project.
@@ -175,8 +227,14 @@ func (s *server) createDomain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := &core.Domain{ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: host, Generated: generated}
-	if !generated {
-		d.CertStatus = "waiting_dns"
+	if m, ok := s.dnsManager(); ok && !generated {
+		// Show the records to create at once; the verifier's first check follows within seconds.
+		// Without DNS verification (no ACME, test issuers) the domain starts "pending" as before.
+		if expected, apex, err := m.DomainDNSExpected(ctx, host); err == nil {
+			d.CertStatus = "waiting_dns"
+			d.DNS = &core.DomainDNS{Status: core.DomainDNSVerifying, Expected: expected, Apex: apex, Found: []core.DomainDNSRecord{},
+				Message: "Checking DNS. Create the records below if you have not yet."}
+		}
 	}
 	if err := os.CreateDomain(ctx, d); err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -187,7 +245,9 @@ func (s *server) createDomain(w http.ResponseWriter, r *http.Request) {
 	}
 	s.routesChanged(ctx)
 	s.audit(r, os, "domain.create", "domain:"+d.ID, map[string]any{"hostname": host, "service_id": svc.ID, "environment_id": env.ID})
-	writeJSON(w, http.StatusCreated, d)
+	view := domainView{Domain: *d}
+	view.State = domainState(*d)
+	writeJSON(w, http.StatusCreated, view)
 }
 
 // platformHost reports names only the platform may assign: under the base domain, or any
@@ -227,12 +287,33 @@ func (s *server) deleteDomain(w http.ResponseWriter, r *http.Request) {
 	noContent(w)
 }
 
+// domainDNSManager is what the domain handlers need from the certificate manager.
+type domainDNSManager interface {
+	RefreshDomainDNS(context.Context, core.Domain) (*core.DomainDNS, error)
+	DomainDNSState(core.Domain) *core.DomainDNS
+	DomainDNSExpected(context.Context, string) ([]core.DomainDNSRecord, bool, error)
+	DomainDNSTargets(context.Context) ([]core.DomainDNSRecord, error)
+}
+
+func (s *server) dnsManager() (domainDNSManager, bool) {
+	m, ok := s.d.Certs.(domainDNSManager)
+	return m, ok
+}
+
 func (s *server) serviceDomainDNSTargets(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service")); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	targets, err := (certs.DomainDNSChecker{Nodes: s.d.Store.System(), Resolver: s.resolver()}).Targets(r.Context())
+	var targets []core.DomainDNSRecord
+	var err error
+	if m, ok := s.dnsManager(); ok {
+		targets, err = m.DomainDNSTargets(r.Context())
+	}
+	if targets == nil && (err == nil || errors.Is(err, certs.ErrDNSUnavailable)) {
+		// No certificate manager: still show where DNS should point.
+		targets, err = (certs.DomainDNSChecker{Nodes: s.d.Store.System(), Resolver: certs.SystemResolver{}}).Targets(r.Context())
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -265,19 +346,44 @@ func (s *server) recheckServiceDomainDNS(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, r, notFound("domain"))
 		return
 	}
-	m, ok := s.d.Certs.(interface {
-		RecheckDomainDNS(context.Context, core.Domain) (*certs.DomainDNSResult, error)
-	})
+	if domain.UsesPlatformCertificate() {
+		s.writeError(w, r, invalid("domain", "platform hostnames need no DNS verification"))
+		return
+	}
+	m, ok := s.dnsManager()
 	if !ok {
 		s.writeError(w, r, unavailable("certificate DNS verification"))
 		return
 	}
-	result, err := m.RecheckDomainDNS(ctx, *domain)
+	// Each check queries public resolvers and probes the hostname from the panel: per user,
+	// like the storage DNS check, so one member cannot keep the shared verifier busy.
+	if ok, wait := s.reveals.allow("domain-dns:"+s.user(r).ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many DNS checks; wait before retrying"})
+		return
+	}
+	// The check outlives a client that gives up: its result is stored for the next list.
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	result, err := m.RefreshDomainDNS(checkCtx, *domain)
+	switch {
+	case errors.Is(err, certs.ErrDNSUnavailable):
+		s.writeError(w, r, unavailable("certificate DNS verification"))
+		return
+	case errors.Is(err, certs.ErrDNSNotApplicable):
+		s.writeError(w, r, invalid("domain", "platform hostnames need no DNS verification"))
+		return
+	case err != nil:
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "domain.dns_check", "domain:"+domain.ID, map[string]any{"hostname": domain.Hostname, "status": result.Status, "reason": result.Reason})
+	domain.DNS = result
+	views, err := s.domainViewsFor(ctx, []core.Domain{*domain}, svc.ProjectID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "domain.dns_check", "domain:"+domain.ID, map[string]any{"status": result.Status})
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusOK, views[0])
 }

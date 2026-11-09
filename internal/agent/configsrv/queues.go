@@ -43,9 +43,15 @@ type qEntry struct {
 	queuesOn, alarms  bool
 	perDay            int
 	replicaAcks       int // durable writes wait for this many replicas too
-	defs              map[string]qdef
-	sum               string // detects a change
+	// redis: a Valkey with several members; commands go to the master the environment's
+	// tracker reports, backend (the recorded primary) standing in until a probe answers.
+	redis *redisProbe
+	defs  map[string]qdef
+	sum   string // detects a change
 }
+
+// ready reports whether the Valkey can be reached at all (it may not be running yet).
+func (q *qEntry) ready() bool { return q.backend != "" || q.redis != nil }
 
 type qdef struct {
 	queues.Def
@@ -61,6 +67,7 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 	out := &qEntry{namespace: q.GetPrefix(), org: e.GetOrgId(), project: e.GetProjectId(), env: e.GetEnvId(), backend: q.GetBackend(), user: q.GetUser(),
 		password: q.GetPassword(), key: append([]byte(nil), q.GetMessageKey()...), secret: q.GetSigningSecret(),
 		queuesOn: q.GetQueuesEnabled(), alarms: q.GetAlarms(), perDay: int(q.GetMessagesPerDay()), replicaAcks: int(q.GetReplicaAcks()), defs: map[string]qdef{}}
+	out.redis = newRedisProbe(q.GetMembers(), q.GetProbe())
 	out.resourceEnv = q.GetResourceEnvironmentId()
 	if out.resourceEnv == "" {
 		out.resourceEnv = out.env
@@ -111,6 +118,9 @@ func validateQueues(e *agentpb.EnvConfig) error {
 	if e.GetOrgId() == "" || e.GetProjectId() == "" {
 		return fmt.Errorf("config: environment %s: queues need the org and project", e.GetEnvId())
 	}
+	if err := validateMembers(e.GetEnvId(), "queues", q.GetMembers()); err != nil {
+		return err
+	}
 	for _, d := range q.GetQueues() {
 		if !queues.ValidName(d.GetName()) && d.GetName() != queues.AlarmQueue {
 			return fmt.Errorf("config: environment %s: bad queue name", e.GetEnvId())
@@ -138,23 +148,64 @@ func validateQueues(e *agentpb.EnvConfig) error {
 // pool keeps a few authenticated connections per (backend, user).
 type pool struct {
 	mu   sync.Mutex
-	idle map[string][]*valkey.Conn
+	idle map[string][]idleConn // oldest first
 	dial func(ctx context.Context, addr string) (*valkey.Conn, error)
+	now  func() time.Time // nil: time.Now
 }
 
-const poolIdle = 4
+type idleConn struct {
+	c     *valkey.Conn
+	since time.Time
+}
 
-func (p *pool) get(ctx context.Context, backend, user, password string) (*valkey.Conn, error) {
+const (
+	poolIdle = 4
+	// A proxy (HAProxy "timeout client") or a Valkey restart closes idle connections
+	// silently; past poolCheckAfter a connection is PINGed before reuse, past poolMaxIdle it
+	// is not worth checking.
+	poolCheckAfter = 15 * time.Second
+	poolMaxIdle    = 5 * time.Minute
+	poolPingLimit  = 2 * time.Second
+)
+
+func (p *pool) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// get returns a connection and whether it came from the pool.
+func (p *pool) get(ctx context.Context, backend, user, password string) (*valkey.Conn, bool, error) {
 	k := backend + "|" + user
-	p.mu.Lock()
-	if l := p.idle[k]; len(l) > 0 {
-		c := l[len(l)-1]
+	for {
+		p.mu.Lock()
+		l := p.idle[k]
+		now := p.clock()
+		for len(l) > 0 && now.Sub(l[0].since) > poolMaxIdle {
+			_ = l[0].c.Close()
+			l = l[1:]
+		}
+		if len(l) == 0 {
+			delete(p.idle, k)
+			p.mu.Unlock()
+			break
+		}
+		ic := l[len(l)-1]
 		p.idle[k] = l[:len(l)-1]
 		p.mu.Unlock()
-		c.Reset(ctx)
-		return c, nil
+		if now.Sub(ic.since) > poolCheckAfter && !ping(ctx, ic.c) {
+			_ = ic.c.Close()
+			continue
+		}
+		ic.c.Reset(ctx)
+		return ic.c, true, nil
 	}
-	p.mu.Unlock()
+	c, err := p.fresh(ctx, backend, user, password)
+	return c, false, err
+}
+
+func (p *pool) fresh(ctx context.Context, backend, user, password string) (*valkey.Conn, error) {
 	c, err := p.dial(ctx, backend)
 	if err != nil {
 		return nil, err
@@ -166,18 +217,36 @@ func (p *pool) get(ctx context.Context, backend, user, password string) (*valkey
 	return c, nil
 }
 
+// ping checks an idle connection within ctx's deadline, else poolPingLimit.
+func ping(ctx context.Context, c *valkey.Conn) bool {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, poolPingLimit)
+		defer cancel()
+	}
+	c.Reset(ctx)
+	r, err := c.Do([]byte("PING"))
+	return err == nil && r.GetError() == "" && string(r.GetStr()) == "PONG"
+}
+
 func (p *pool) put(backend, user string, c *valkey.Conn) {
 	k := backend + "|" + user
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.idle == nil {
-		p.idle = map[string][]*valkey.Conn{}
+		p.idle = map[string][]idleConn{}
 	}
 	if len(p.idle[k]) >= poolIdle {
 		_ = c.Close()
 		return
 	}
-	p.idle[k] = append(p.idle[k], c)
+	p.idle[k] = append(p.idle[k], idleConn{c: c, since: p.clock()})
+}
+
+// dropBackend closes the idle connections to a member that stopped being the master.
+func (p *pool) dropBackend(a netip.AddrPort) {
+	prefix := a.String() + "|"
+	p.drop(func(k string) bool { return !strings.HasPrefix(k, prefix) })
 }
 
 // drop closes the idle connections of entries that are gone or changed.
@@ -188,8 +257,8 @@ func (p *pool) drop(keep func(k string) bool) {
 		if keep(k) {
 			continue
 		}
-		for _, c := range l {
-			_ = c.Close()
+		for _, ic := range l {
+			_ = ic.c.Close()
 		}
 		delete(p.idle, k)
 	}
@@ -202,16 +271,51 @@ type envExec struct {
 }
 
 func (x envExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
-	c, err := x.s.vpool.get(ctx, x.q.backend, x.q.user, x.q.password)
+	p := &x.s.vpool
+	backend := x.q.backend
+	var mt *masterTracker
+	if x.q.redis != nil {
+		// The pool is keyed by the resolved member, so after a demotion the next command dials
+		// the new master.
+		x.s.mu.RLock()
+		mt = x.s.trackers[qTrackerKey(x.q.env)]
+		x.s.mu.RUnlock()
+		if mt == nil {
+			return nil, errNoMaster
+		}
+		a, err := x.s.master(ctx, mt)
+		if err != nil {
+			return nil, err
+		}
+		backend = a.String()
+	}
+	c, reused, err := p.get(ctx, backend, x.q.user, x.q.password)
 	if err != nil {
 		return nil, err
 	}
 	r, err := c.Pipeline(cmds)
+	// Retry once, and only when no command reached the kernel on a reused connection. A
+	// read error with no reply (EOF, reset) is not retried: the server may have run the
+	// commands and then closed, and queue writes are not idempotent. PING-before-reuse
+	// covers the usual stale case.
+	if err != nil && reused && errors.Is(err, valkey.ErrNotSent) {
+		_ = c.Close()
+		if c, err = p.fresh(ctx, backend, x.q.user, x.q.password); err != nil {
+			return nil, err
+		}
+		r, err = c.Pipeline(cmds)
+	}
 	if err != nil {
 		_ = c.Close()
 		return nil, err
 	}
-	x.s.vpool.put(x.q.backend, x.q.user, c)
+	if mt != nil {
+		if a, ok := mt.rt.Master(); !ok || a.String() != backend {
+			_ = c.Close() // demoted meanwhile: its pooled connections were dropped
+			return r, nil
+		}
+	}
+	p.put(backend, x.q.user, c)
 	return r, nil
 }
 
@@ -264,7 +368,7 @@ func (s *Server) queuesAuth(r *http.Request, capability string) (string, *qEntry
 		return "", nil, &authFail{status: http.StatusServiceUnavailable, code: "unavailable", msg: "not available yet; retry shortly"}
 	case q == nil || capability == "queues" && !q.queuesOn || capability == "alarms" && !q.alarms:
 		return "", nil, &authFail{status: http.StatusNotFound, code: "capability_disabled", msg: capability + " is not enabled for this project"}
-	case q.backend == "":
+	case !q.ready():
 		return "", nil, &authFail{status: http.StatusServiceUnavailable, code: "unavailable", msg: "the project's Valkey is not running yet; retry shortly"}
 	}
 	if !s.cfg.Limiter.Allow(id) {

@@ -312,13 +312,19 @@ while :; do
 done`
 
 // redisMemberScript starts Redis; a replica follows the primary from its first start. Members
-// announce their alias, which FAILOVER TO names the new primary by.
+// announce their alias, which FAILOVER TO names the new primary by. Each member also has the
+// agents' forwarder probe user (core.RedisProbeUser: ROLE and PING only), whose password is
+// derived from REDIS_PASSWORD exactly like core.RedisProbePassword; the file stores only its
+// SHA-256 (core.RedisProbePasswordHash), never a plaintext probe password.
 const redisMemberScript = `set -eu
 umask 077
 cfg=/data/berth-redis.conf
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
 printf 'appendonly yes\nrequirepass "%s"\nmasterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
+p=$(printf 'berth-probe:%s' "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
+h=$(printf '%s' "$p" | sha256sum | cut -c1-64)
+printf 'user berth-probe on #%s -@all +role +ping\n' "$h" >> "$cfg"
 if [ "$BERTH_ROLE" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
 case "${BERTH_MIN_REPLICAS:-}" in
 '') ;;
@@ -562,6 +568,13 @@ exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 // a healthy check already takes ~500ms and 1s timed out several times an hour. The first line carries a version (proxyConfigLine) that the panel reads back.
 // With the external TLS certificate present, a TLS-only frontend on 6380 serves the published
 // port.
+//
+// No client or server idle timeout: an idle SUBSCRIBE or BLPOP k 0 stays open as long as both
+// ends do. TCP keepalive on both legs (idle 30s, then every 10s, 3 probes) reclaims a peer that
+// vanished without a FIN within about a minute, so Redis drops the dead subscriber.
+//
+// In forwarder mode (ARCHITECTURE §11 "Agent forwarder") no such proxy runs: the agents forward
+// the slug and the dataplane of the external-port node serves the TLS port.
 const haproxyRedisTemplate = `set -eu
 cfg=/tmp/haproxy.cfg
 cat > $cfg <<'EOF'
@@ -574,9 +587,15 @@ resolvers docker
 defaults
 	mode tcp
 	timeout connect 2s
-	timeout client 1h
-	timeout server 1h
 	timeout check 3s
+	option clitcpka
+	option srvtcpka
+	clitcpka-idle 30s
+	clitcpka-intvl 10s
+	clitcpka-cnt 3
+	srvtcpka-idle 30s
+	srvtcpka-intvl 10s
+	srvtcpka-cnt 3
 	default-server init-addr none resolvers docker inter 200ms fall 2 rise 1 on-marked-down shutdown-sessions
 frontend redis
 	bind :6379
@@ -650,4 +669,20 @@ func ProxyCommand(kind string) []string {
 		return []string{"sh", "-c", haproxyRedisScript}
 	}
 	return nil
+}
+
+// RegionMovable reports whether a deployment can move svc's members into its deployment
+// regions through replication (add in-region members, switch the primary over, remove the
+// others; ARCHITECTURE §10 "Deployment regions"). MongoDB and libSQL membership and promotion
+// rules do not allow the temporary member set, and a single-copy database has nothing to
+// replicate from.
+func RegionMovable(svc *core.Service) bool {
+	if !Replicated(svc) {
+		return false
+	}
+	switch svc.Source.DatabaseKind {
+	case "postgres", "mysql", "redis":
+		return true
+	}
+	return false
 }

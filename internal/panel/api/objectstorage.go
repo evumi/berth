@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capabilityscope"
@@ -489,6 +490,15 @@ func (s *server) checkStorageDomainDNS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		result, err := s.d.PanelDomain.CheckDNS(r.Context(), domain.Hostname)
+		if err == nil {
+			// The certificate gate has its own checker and backoff (up to an hour): restart it
+			// too, or the certificate keeps waiting after the user fixed DNS and checked.
+			if m, ok := s.dnsManager(); ok {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+				_, _ = m.RefreshDomainDNS(ctx, domain)
+				cancel()
+			}
+		}
 		s.storageResult(w, r, 200, result, err)
 		return
 	}

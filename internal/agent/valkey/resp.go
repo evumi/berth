@@ -30,6 +30,10 @@ const (
 // ErrTooLarge is returned when a reply exceeds the limits.
 var ErrTooLarge = errors.New("valkey: reply too large")
 
+// ErrNotSent wraps a write failure that left no complete command with the kernel, so the
+// server cannot have run any of them and the request may be retried elsewhere.
+var ErrNotSent = errors.New("valkey: request not sent")
+
 // Conn is one connection. It is not safe for concurrent use.
 type Conn struct {
 	c     net.Conn
@@ -39,7 +43,10 @@ type Conn struct {
 
 // Dial connects to addr; ctx bounds the connect and every later exchange.
 func Dial(ctx context.Context, addr string) (*Conn, error) {
-	d := net.Dialer{Timeout: dialLimit}
+	// Explicit keepalive so a peer or middlebox that vanished is noticed within about a
+	// minute instead of the OS default (often hours), even on an idle pooled connection.
+	d := net.Dialer{Timeout: dialLimit, KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: 30 * time.Second, Interval: 10 * time.Second, Count: 3}}
 	c, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return nil, err
@@ -123,13 +130,20 @@ func (c *Conn) Do(args ...[]byte) (*agentpb.ValkeyReply, error) {
 // Pipeline writes every command, then reads one reply per command.
 func (c *Conn) Pipeline(cmds [][][]byte) ([]*agentpb.ValkeyReply, error) {
 	var b []byte
-	for _, a := range cmds {
+	first := 0
+	for i, a := range cmds {
 		if len(a) == 0 {
 			return nil, errors.New("valkey: empty command")
 		}
 		b = Encode(b, a...)
+		if i == 0 {
+			first = len(b)
+		}
 	}
-	if _, err := c.c.Write(b); err != nil {
+	if n, err := c.c.Write(b); err != nil {
+		if n < first {
+			return nil, fmt.Errorf("%w: %w", ErrNotSent, err)
+		}
 		return nil, err
 	}
 	out := make([]*agentpb.ValkeyReply, 0, len(cmds))

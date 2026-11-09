@@ -26,7 +26,10 @@ func TestTemplateRegistryCredentials(t *testing.T) {
 		{name: "owner automatically matches", credential: true, wantStatus: 200, wantLinked: true},
 		{name: "owner chooses anonymous", choice: "anonymous", credential: true, wantStatus: 200},
 		{name: "member selects credential", choice: "explicit", member: true, credential: true, wantStatus: 403, wantDetail: "only owners"},
-		{name: "member automatic match", member: true, credential: true, wantStatus: 403, wantDetail: "only owners"},
+		// Members could install before automatic matching existed; they still can, anonymously.
+		{name: "member automatic match pulls anonymously", member: true, credential: true, wantStatus: 200, wantDetail: "only owners can attach it"},
+		{name: "member ambiguous match pulls anonymously", member: true, credential: true, second: true, wantStatus: 200, wantDetail: "only owners can attach it"},
+		{name: "owner credential saved with default port matches", credential: true, server: "ghcr.io:443", wantStatus: 200, wantLinked: true},
 		{name: "member chooses anonymous", choice: "anonymous", member: true, credential: true, wantStatus: 200},
 		{name: "member no saved credential", member: true, wantStatus: 200},
 		{name: "multiple matches require choice", credential: true, second: true, wantStatus: 422, wantDetail: "registry_credentials.vaultwarden"},

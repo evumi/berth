@@ -32,6 +32,7 @@ type fakeDocker struct {
 	pulls   int
 	ops     []string
 	failNew bool
+	netErrs int // the next Networks calls that fail
 }
 
 func newFakeDocker(nets ...string) *fakeDocker {
@@ -55,6 +56,10 @@ func (f *fakeDocker) PullImage(context.Context, string) error {
 func (f *fakeDocker) Networks(context.Context) ([]NetInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.netErrs > 0 {
+		f.netErrs--
+		return nil, errors.New("docker: list networks: connection reset")
+	}
 	return append([]NetInfo(nil), f.nets...), nil
 }
 func (f *fakeDocker) ListProxies(context.Context) ([]ProxyContainer, error) {

@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
@@ -152,5 +154,70 @@ func TestDockerExternalTLSRotateAndConfig(t *testing.T) {
 	}
 	if cfgRes2.GetPosition() != "legacy-env-fingerprint" {
 		t.Fatalf("fallback fingerprint = %s, want the env value", cfgRes2.GetPosition())
+	}
+}
+
+// probe_user against a real Redis (BERTH_TEST_REDIS_IMAGE, e.g. an already-cached redis:7):
+// the probe user may AUTH with the derived password and run ROLE, and nothing else.
+func TestDockerRedisProbeUser(t *testing.T) {
+	image := os.Getenv("BERTH_TEST_REDIS_IMAGE")
+	if image == "" {
+		t.Skip("set BERTH_TEST_REDIS_IMAGE to an already-cached redis image")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	const pw = "admin-pw-for-test"
+	res, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{
+		Image: image, Cmd: []string{"redis-server", "--requirepass", pw},
+		Env:    []string{"REDIS_PASSWORD=" + pw},
+		Labels: map[string]string{"berth.test": "1", "berth.org": "test-org", "berth.service": "test-service", "berth.env": "test-env", "berth.instance": "test-instance"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cleanup, c := context.WithTimeout(context.Background(), 10*time.Second)
+		defer c()
+		if _, e := cli.ContainerRemove(cleanup, res.ID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true}); e != nil {
+			t.Error(e)
+		}
+	}()
+	if _, err = cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{Docker: cli}
+	q := &agentpb.DatabaseControl{ContainerId: res.ID, InstanceId: "test-instance", OrgId: "test-org", ServiceId: "test-service", EnvironmentId: "test-env",
+		Kind: "redis", Op: "probe_user"}
+	for i := 0; ; i++ {
+		_, err = r.Control(ctx, q)
+		if err == nil {
+			break
+		}
+		if i > 50 {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if _, err := r.Control(ctx, q); err != nil { // idempotent
+		t.Fatal(err)
+	}
+	probe := func(args ...string) string {
+		out, err := r.exec(ctx, res.ID, step{argv: append([]string{"redis-cli", "--no-auth-warning", "--user", core.RedisProbeUser}, args...),
+			env: []string{"REDISCLI_AUTH=" + core.RedisProbePassword(pw)}, timeout: 5 * time.Second})
+		if err != nil {
+			return "exec error: " + err.Error()
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := probe("ROLE"); !strings.HasPrefix(got, "master") {
+		t.Fatalf("ROLE as the probe user: %q", got)
+	}
+	if got := probe("GET", "k"); !strings.Contains(got, "NOPERM") {
+		t.Fatalf("GET as the probe user: %q", got)
 	}
 }

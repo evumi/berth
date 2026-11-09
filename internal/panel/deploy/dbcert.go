@@ -247,6 +247,13 @@ func (o *Orchestrator) rotateDBProxies(ctx context.Context, a platformExternalAc
 			return fmt.Errorf("node %s: %w", inst.NodeID, err)
 		}
 	}
+	// Without a proxy the dataplane of the database's node serves the port: it takes the
+	// certificate from the row with the node's next east-west set (asked for right after).
+	defer func() {
+		if t, ok := o.router.(interface{ TriggerEastWest() }); ok && len(a.proxies) == 0 {
+			t.TriggerEastWest()
+		}
+	}()
 	return o.store.Tx(ctx, func(tx store.Store) error {
 		osx := tx.Org(a.orgID)
 		latest, err := osx.ExternalAccess(ctx, a.serviceID)

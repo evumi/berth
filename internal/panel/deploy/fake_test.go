@@ -358,6 +358,7 @@ type tenv struct {
 	hooks   Hooks
 	tokens  GitTokenSource     // nil: StaticGitToken("ghp_tokenvalue123")
 	edge    routing.EdgeSource // nil: no edge routes
+	fw      *fakeForwarder     // nil: no agent forwarder information (every Redis keeps proxies)
 }
 
 type envOpt func(*Config)
@@ -400,7 +401,11 @@ func (e *tenv) start(opts ...envOpt) {
 	if e.tokens != nil {
 		tokens = e.tokens
 	}
-	o, err := New(cfg, Deps{Store: e.st, Agents: e.agents, Placer: sched, Router: router, Secrets: e.secrets, Hooks: e.hooks, GitTokens: tokens, Registry: e.reg})
+	var rt Router = router
+	if e.fw != nil {
+		rt = fwRouter{router, e.fw}
+	}
+	o, err := New(cfg, Deps{Store: e.st, Agents: e.agents, Placer: sched, Router: rt, Secrets: e.secrets, Hooks: e.hooks, GitTokens: tokens, Registry: e.reg})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -437,12 +442,27 @@ func (e *tenv) service(id string, mut func(*core.Service)) *core.Service {
 	return s
 }
 
-var depSeq int
+var (
+	depSeq         int
+	lastDepCreated time.Time
+)
+
+// depCreatedAt is now, nudged past the previous queued deployment so two queued in the same
+// clock tick still sort in order. It is never ahead of the clock by more than that nudge: a
+// deployment the orchestrator queues right after (stamped time.Now()) must sort as the newest.
+func depCreatedAt() time.Time {
+	now := time.Now()
+	if !now.After(lastDepCreated) {
+		now = lastDepCreated.Add(time.Nanosecond)
+	}
+	lastDepCreated = now
+	return now
+}
 
 func (e *tenv) queue(svcID string, mut func(*core.Deployment)) *core.Deployment {
 	depSeq++
 	d := &core.Deployment{ID: fmt.Sprintf("dep_%03d", depSeq), ProjectID: e.proj, ServiceID: svcID, EnvironmentID: e.env,
-		Status: core.DeployQueued, Trigger: "manual", CreatedAt: time.Now().Add(time.Duration(depSeq) * time.Millisecond)}
+		Status: core.DeployQueued, Trigger: "manual", CreatedAt: depCreatedAt()}
 	if mut != nil {
 		mut(d)
 	}

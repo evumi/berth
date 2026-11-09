@@ -2,6 +2,7 @@
 //
 //	berth-agent enroll --panel HOST:7001 --token TOKEN --ca-sha256 FP [--data-dir DIR]
 //	berth-agent run    --panel HOST:7001 [--data-dir DIR] [--backend-ip IP] [--traefik-api URL]
+//	berth-agent dataplane [--data-dir DIR] [--socket PATH]   (the forwarder's data plane; the agent starts it)
 //	berth-agent trust-registry --server HOST:PORT [--data-dir DIR] [--certs-dir DIR]
 //	berth-agent setup-runtime --name runsc --path /usr/local/bin/runsc [--daemon-json FILE] [--remove] [--dry-run]
 //	berth-agent setup-runtime --check --name runsc
@@ -23,8 +24,10 @@ import (
 
 	"github.com/evumi/berth/internal/agent"
 	"github.com/evumi/berth/internal/agent/build"
+	"github.com/evumi/berth/internal/agent/dataplane"
 	"github.com/evumi/berth/internal/agent/dockerconf"
 	"github.com/evumi/berth/internal/agent/handover"
+	"github.com/evumi/berth/internal/agent/vip"
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/selfupdate"
 )
@@ -54,6 +57,8 @@ func main() {
 		err = enroll(ctx, os.Args[2:])
 	case "run":
 		err = run(ctx, os.Args[2:])
+	case "dataplane":
+		err = runDataplane(ctx, os.Args[2:])
 	case "trust-registry":
 		err = trustRegistry(os.Args[2:])
 	case "setup-runtime":
@@ -71,7 +76,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: berth-agent enroll|run|trust-registry|setup-runtime|version [flags]")
+	fmt.Fprintln(os.Stderr, "usage: berth-agent enroll|run|dataplane|trust-registry|setup-runtime|version [flags]")
 }
 
 func enroll(ctx context.Context, args []string) error {
@@ -136,7 +141,24 @@ func run(ctx context.Context, args []string) error {
 	configPort := fs.String("config-port", "7300", "port of the project config listener on every environment bridge's gateway (BERTH_CONFIG_URL); off disables it (apps then read the panel's /v1/config)")
 	kvPort := fs.String("kv-port", "7301", "port of the project KV proxy (BERTH_KV_URL) on every environment bridge's gateway; off disables it (needs the config listener)")
 	// ---- end project config ----
+	// ---- agent forwarder (owner: agent-runtime; ARCHITECTURE §11 "Agent forwarder") ----
+	forwarder := fs.String("forwarder", "on", "forward east-west traffic and replicated Redis natively through per-service virtual IPs and the agent's DNS on each bridge gateway (on), or keep HAProxy envproxies for every environment (off: the rollback)")
+	fs.StringVar(&cfg.VIPRange, "vip-range", vip.DefaultRange, "IPv4 range of the forwarder's virtual IPs (never routed; /8 to /28)")
+	fs.StringVar(&cfg.DataplaneMode, "dataplane", dataplane.ModeAuto, "how the forwarder's dataplane process runs: systemd (its own unit, "+dataplane.UnitName+"), spawn (a detached process; no systemd), or auto (systemd when the agent runs under it)")
+	// ---- end agent forwarder ----
 	_ = fs.Parse(args)
+	switch cfg.DataplaneMode {
+	case dataplane.ModeAuto, dataplane.ModeSystemd, dataplane.ModeSpawn:
+	default:
+		return fmt.Errorf("--dataplane must be auto, systemd or spawn, not %q", cfg.DataplaneMode)
+	}
+	switch *forwarder {
+	case "on":
+	case "off":
+		cfg.ForwarderOff = true
+	default:
+		return fmt.Errorf("--forwarder must be on or off, not %q", *forwarder)
+	}
 	concurrency, err := strconv.Atoi(*buildConcurrency)
 	if err != nil || concurrency < 1 || concurrency > 64 {
 		return errors.New("--build-concurrency / BERTH_BUILD_CONCURRENCY must be an integer between 1 and 64")
@@ -218,6 +240,27 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("this node is not enrolled yet: run `berth-agent enroll` with the command from the panel")
 	}
 	return err
+}
+
+// runDataplane runs the forwarder's data plane (ARCHITECTURE §11 "Dataplane process"): the
+// listeners, forwarded sessions, gateway DNS and external TLS ports, configured by the agent over
+// <data-dir>/dataplane.sock and independent of the agent's own restarts.
+func runDataplane(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("dataplane", flag.ExitOnError)
+	dataDir := fs.String("data-dir", "/var/lib/berth/agent", "agent data directory (the control socket lives there)")
+	socket := fs.String("socket", "", "control socket (default <data-dir>/"+dataplane.SocketName+")")
+	jsonLogs := fs.Bool("json-logs", false, "log as JSON")
+	protocol := fs.Bool("protocol", false, "print the control protocol version and exit (the agent checks a binary has the dataplane)")
+	_ = fs.Parse(args)
+	if *protocol {
+		fmt.Println(dataplane.Protocol)
+		return nil
+	}
+	// Its own budget: the agent's limit covers builds; this process holds sockets only.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(256 << 20)
+	}
+	return dataplane.Main(ctx, dataplane.MainConfig{DataDir: *dataDir, Socket: *socket, Version: version, Log: newLogger(*jsonLogs).With("component", "dataplane")})
 }
 
 func newLogger(json bool) *slog.Logger {

@@ -406,18 +406,18 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions`
 
 // serviceSelect adds the tombstone, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
-	var src, health, res, cmd, vols, duck, strategy, build string
+	var src, health, res, cmd, vols, duck, strategy, build, regions string
 	var public, stateful, overlap, addressing int
 	var created, deleting int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &deleting); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &deleting); err != nil {
 		return nil, err
 	}
 	v.Deleting = deleting != 0
@@ -427,6 +427,14 @@ func scanService(s scanner) (*core.Service, error) {
 		if err := json.Unmarshal([]byte(build), &v.Build); err != nil {
 			return nil, fmt.Errorf("service %s: decode build: %w", v.ID, err)
 		}
+	}
+	if regions != "" {
+		if err := json.Unmarshal([]byte(regions), &v.DeploymentRegions); err != nil {
+			return nil, fmt.Errorf("service %s: decode deployment regions: %w", v.ID, err)
+		}
+	}
+	if v.DeploymentRegions == nil {
+		v.DeploymentRegions = []string{} // JSON [] for Auto, never null
 	}
 	for _, j := range []struct {
 		s   string
@@ -445,6 +453,14 @@ func buildCol(b core.Build) string {
 		return ""
 	}
 	return jsonCol(b)
+}
+
+// regionsCol stores Auto as [] (the column default), never null.
+func regionsCol(r []string) string {
+	if len(r) == 0 {
+		return "[]"
+	}
+	return jsonCol(r)
 }
 
 func productionDeploy(v string) string {
@@ -501,10 +517,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				dnsID = ""
 			}
 			v.DNSLabel = serviceDNSLabel(dnsID, org.Slug)
-			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
 				v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 				jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), v.Source.GitHubRepoID)
+				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), v.Source.GitHubRepoID)
 			if err == nil {
 				n, e := res.RowsAffected()
 				if e != nil {
@@ -556,10 +572,10 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, port = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ? WHERE org_id = ? AND id = ?`,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), s.org, v.ID)
 	return affected(res, err, "service")
 }
 
@@ -681,17 +697,33 @@ func (s *orgStore) DeleteVariable(ctx context.Context, id string) error {
 
 // ---- domains ----
 
-const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint, storage_custom`
+const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint, storage_custom, dns_state`
 
 func scanDomain(s scanner) (*core.Domain, error) {
 	var d core.Domain
 	var gen int
 	var created int64
-	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint, &d.StorageCustom); err != nil {
+	var dnsState string
+	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint, &d.StorageCustom, &dnsState); err != nil {
 		return nil, err
 	}
 	d.Generated, d.CreatedAt = gen == 1, fromTS(created)
+	if dnsState != "" {
+		var st core.DomainDNS
+		// A malformed row only loses the cached verification; the next check rewrites it.
+		if json.Unmarshal([]byte(dnsState), &st) == nil {
+			d.DNS = &st
+		}
+	}
 	return &d, nil
+}
+
+func domainDNSJSON(st *core.DomainDNS) (string, error) {
+	if st == nil {
+		return "", nil
+	}
+	b, err := json.Marshal(st)
+	return string(b), err
 }
 
 func queryDomains(ctx context.Context, q querier, query string, args ...any) ([]core.Domain, error) {
@@ -743,8 +775,12 @@ func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 		if _, _, err := t.svcEnv(ctx, d.ServiceID, d.EnvironmentID); err != nil {
 			return err
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint), b2i(d.StorageCustom))
+		dnsState, err := domainDNSJSON(d.DNS)
+		if err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint), b2i(d.StorageCustom), dnsState)
 		return mapErr(err, "domain")
 	})
 }
@@ -764,6 +800,18 @@ func (s *orgStore) Domains(ctx context.Context, serviceID, environmentID string)
 func (s *orgStore) UpdateDomain(ctx context.Context, d *core.Domain) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE domains SET cert_status = ?, cert_error = ? WHERE org_id = ? AND id = ?`,
 		d.CertStatus, d.CertError, s.org, d.ID)
+	return affected(res, err, "domain")
+}
+
+// UpdateDomainDNS stores the last DNS verification of one of this org's domains. It is separate
+// from UpdateDomain so the DNS verifier and the certificate sync never overwrite each other's
+// fields with a stale copy of the row.
+func (s *orgStore) UpdateDomainDNS(ctx context.Context, id string, st *core.DomainDNS) error {
+	dnsState, err := domainDNSJSON(st)
+	if err != nil {
+		return err
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE domains SET dns_state = ? WHERE org_id = ? AND id = ?`, dnsState, s.org, id)
 	return affected(res, err, "domain")
 }
 

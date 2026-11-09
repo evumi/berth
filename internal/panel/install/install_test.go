@@ -258,6 +258,7 @@ func TestInstallFlow(t *testing.T) {
 		"--entrypoints.traefik.address=127.0.0.1:8082",
 		"--metrics.prometheus.addrouterslabels=true",
 		"systemctl daemon-reload", "systemctl enable berth-agent.service", "systemctl restart berth-agent.service",
+		"systemctl enable berth-dataplane.service", "systemctl start berth-dataplane.service",
 		// gVisor is on by default; the stub agent says Docker already has runsc.
 		"agent setup-runtime --check --name runsc",
 	} {
@@ -274,6 +275,17 @@ func TestInstallFlow(t *testing.T) {
 	}
 	if !strings.Contains(string(unit), "ExecStart=/usr/local/bin/berth-agent run --panel "+goodPanel+" --data-dir "+dataDir+" --traefik-api http://127.0.0.1:8082 --traefik-metrics http://127.0.0.1:8083/metrics --edge 127.0.0.1:8090\n") {
 		t.Fatalf("unit:\n%s", unit)
+	}
+	dp, err := os.ReadFile(filepath.Join(root, "etc/systemd/system/berth-dataplane.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(dp), "ExecStart=/usr/local/bin/berth-agent dataplane --data-dir "+dataDir+"\n") || !strings.Contains(string(dp), "Restart=always\n") ||
+		strings.Contains(string(dp), "PartOf") || strings.Contains(string(dp), "BindsTo") || !strings.Contains(string(unit), "berth-dataplane.service") {
+		t.Fatalf("dataplane unit:\n%s", dp)
+	}
+	if strings.Contains(c, "systemctl restart berth-dataplane") {
+		t.Fatal("the installer restarts the dataplane (its connections would drop)")
 	}
 	if fi, err := os.Stat(filepath.Join(root, "usr/local/bin/berth-agent")); err != nil || fi.Mode().Perm() != 0o755 {
 		t.Fatalf("agent binary: %v", err)

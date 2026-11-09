@@ -165,6 +165,8 @@ type ValkeyView struct {
 	// of a Valkey that runs several, with the node each runs on.
 	Members      int                `json:"members"`
 	MemberStatus []ValkeyMemberView `json:"member_status"`
+	// DeploymentRegions is the Valkey service's region allow-list ([] = Auto).
+	DeploymentRegions []string `json:"deployment_regions"`
 }
 
 // ValkeyMemberView is one member of a replicated project Valkey.
@@ -222,7 +224,7 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			return nil, err
 		}
 	}
-	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB(), Members: 1, MemberStatus: []ValkeyMemberView{}}
+	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB(), Members: 1, MemberStatus: []ValkeyMemberView{}, DeploymentRegions: []string{}}
 	pv, err := os.ProjectValkey(ctx, projectID)
 	switch {
 	case errors.Is(err, core.ErrNotFound):
@@ -232,7 +234,7 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 	}
 	at := pv.UpdatedAt
 	v.Valkey = ValkeyView{Status: pv.Status, Error: pv.Error, MemoryLimitMB: pv.MemoryLimitMB, UsedBytes: pv.UsedBytes, UpdatedAt: &at,
-		Members: 1, MemberStatus: []ValkeyMemberView{}}
+		Members: 1, MemberStatus: []ValkeyMemberView{}, DeploymentRegions: []string{}}
 	if t, err := m.target(ctx, os, pv); err == nil {
 		v.Valkey.NodeID = t.nodeID
 	}
@@ -251,6 +253,9 @@ func (m *Manager) memberStatus(ctx context.Context, os store.OrgStore, pv *store
 		return err
 	}
 	v.Members = max(svc.Replicas, 1)
+	if svc.DeploymentRegions != nil {
+		v.DeploymentRegions = slices.Clone(svc.DeploymentRegions)
+	}
 	env, err := prodEnv(ctx, os, pv.ProjectID)
 	if err != nil {
 		return err

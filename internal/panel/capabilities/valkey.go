@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,13 +52,19 @@ const passwordEnv = "REDIS_PASSWORD"
 // argv, a replica follows the primary from its first start, and BERTH_MIN_REPLICAS stops a
 // primary cut off from every replica from accepting writes. ACLs do not replicate, so each
 // member keeps its own ACL file and the panel applies users to every member.
+//
+// The agents' forwarder probe user (core.RedisProbeUser, ROLE and PING only) follows the default
+// user, its password derived from REDIS_PASSWORD like core.RedisProbePassword and stored as its
+// SHA-256; an older berth-probe line is replaced.
 const startScript = `set -e
 umask 077
 [ -n "$REDIS_PASSWORD" ] || { echo "REDIS_PASSWORD is empty" >&2; exit 1; }
 if [ "${BERTH_ROLE:-}" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
 f=/data/users.acl
 h=$(printf %s "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
-{ echo "user default on #$h ~* &* +@all"; grep -v '^user default ' "$f" 2>/dev/null || true; } > "$f.new"
+p=$(printf 'berth-probe:%s' "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
+ph=$(printf '%s' "$p" | sha256sum | cut -c1-64)
+{ echo "user default on #$h ~* &* +@all"; echo "user berth-probe on #$ph -@all +role +ping"; grep -v -e '^user default ' -e '^user berth-probe ' "$f" 2>/dev/null || true; } > "$f.new"
 mv "$f.new" "$f"
 set -- --appendonly yes --appendfsync everysec --databases 1 --maxmemory MAXMEMORYmb --maxmemory-policy noeviction --aclfile "$f"
 if [ -n "${BERTH_ROLE:-}" ]; then
@@ -201,6 +208,74 @@ func (m *Manager) SetMembers(ctx context.Context, orgID, projectID string, membe
 	return prev, nil
 }
 
+// RegionCheck validates and evaluates a deployment region list for the project's Valkey service
+// (the API owns the rules: format, node labels, placement plan). It runs under the project lock
+// inside the transaction with the stored service; it returns the list to save and whether
+// applying it needs a deployment (requirement redeploy or replication). An error refuses the
+// change and nothing is saved.
+type RegionCheck func(ctx context.Context, st store.Store, svc *core.Service) (regions []string, deploy bool, err error)
+
+// SetRegions changes the deployment regions of the project's Valkey (ARCHITECTURE §10
+// "Deployment regions") and, when check says so, queues its deployment like a member change.
+// It returns the previous and the saved list.
+func (m *Manager) SetRegions(ctx context.Context, orgID, projectID string, check RegionCheck, by string) (prev, next []string, err error) {
+	unlock := m.lock(projectID)
+	defer unlock()
+	queued := false
+	err = m.Store.Tx(ctx, func(st store.Store) error {
+		os := st.Org(orgID)
+		if _, err := os.Project(ctx, projectID); err != nil {
+			return err // another org's project is not found
+		}
+		pv, err := os.ProjectValkey(ctx, projectID)
+		if errors.Is(err, core.ErrNotFound) {
+			return &Error{Status: http.StatusConflict, Code: "conflict", Message: "the project has no KV store; turn on KV, queues or alarms first"}
+		}
+		if err != nil {
+			return err
+		}
+		if pv.Status == store.ValkeyDeleting {
+			return errDeleting
+		}
+		svc, err := os.Service(ctx, pv.ServiceID)
+		if err != nil {
+			return err
+		}
+		prev = slices.Clone(svc.DeploymentRegions)
+		if prev == nil {
+			prev = []string{}
+		}
+		regions, deploy, err := check(ctx, st, svc)
+		if err != nil {
+			return err
+		}
+		if next = regions; next == nil {
+			next = []string{}
+		}
+		if slices.Equal(prev, next) {
+			return nil
+		}
+		upd := *svc
+		upd.DeploymentRegions = slices.Clone(next)
+		if err := os.UpdateService(ctx, &upd); err != nil {
+			return err
+		}
+		if !deploy {
+			return nil
+		}
+		queued = true
+		_, err = m.queue(ctx, os, projectID, svc.ID, by, "Deployment queued: the project's KV store moves into its deployment regions")
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if queued && m.Deploys != nil {
+		m.Deploys.Kick()
+	}
+	return prev, next, nil
+}
+
 // redeploy retries a failed Valkey.
 func (m *Manager) redeploy(ctx context.Context, orgID, projectID string, pv *store.ProjectValkey, by string) error {
 	os := m.Store.Org(orgID)
@@ -271,9 +346,27 @@ type target struct {
 	members                      []member // the primary first
 	replicated                   bool     // runs several members (databases.Replicated)
 	acks                         int      // replicas a durable write waits for: a majority with the primary
+	// proxied: a healthy HAProxy proxy serves the members (backend is one); without one the
+	// agents' forwarders follow the primary themselves (forwarder mode).
+	proxied bool
 }
 
-type member struct{ nodeID, containerID string }
+type member struct{ nodeID, containerID, addr string }
+
+// forwarded lists the members for EnvKV/EnvQueues.members when the agents follow the primary
+// themselves: several members and no proxy. nil otherwise (backend alone, as before).
+func (t *target) forwarded() []*agentpb.DatabaseBackend {
+	if !t.replicated || t.proxied || len(t.members) < 2 {
+		return nil
+	}
+	var out []*agentpb.DatabaseBackend
+	for _, mb := range t.members {
+		if mb.addr != "" {
+			out = append(out, &agentpb.DatabaseBackend{Addr: mb.addr, NodeId: mb.nodeID})
+		}
+	}
+	return out
+}
 
 // key names the running members; a change means some member has not had the users applied.
 func (t *target) key() string {
@@ -304,7 +397,7 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.Proje
 		for _, i := range insts {
 			if i.State == core.InstanceHealthy && i.ContainerID != "" && i.NodeID != "" && i.BackendAddr != "" {
 				return &target{nodeID: i.NodeID, containerID: i.ContainerID, backend: i.BackendAddr,
-					members: []member{{i.NodeID, i.ContainerID}}}, nil
+					members: []member{{i.NodeID, i.ContainerID, i.BackendAddr}}}, nil
 			}
 		}
 		return nil, ErrNotReady
@@ -316,7 +409,7 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.Proje
 	if primary == nil {
 		return nil, ErrNotReady
 	}
-	t := &target{nodeID: primary.NodeID, containerID: primary.ContainerID, members: []member{{primary.NodeID, primary.ContainerID}}, replicated: true,
+	t := &target{nodeID: primary.NodeID, containerID: primary.ContainerID, members: []member{{primary.NodeID, primary.ContainerID, primary.BackendAddr}}, replicated: true,
 		acks: max(databases.WriteQuorum("redis", svc.Replicas), 1)}
 	var stale string
 	for _, i := range insts {
@@ -328,6 +421,7 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.Proje
 			if t.backend != "" || i.BackendAddr == "" {
 				continue
 			}
+			t.proxied = true
 			// Every node is sent the same address, so a proxy on a lost node would cut KV and
 			// queues off everywhere while another proxy still follows the primary.
 			if n, err := m.Store.System().Node(ctx, i.NodeID); err == nil && n.Status == core.NodeOnline {
@@ -336,7 +430,7 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.Proje
 				stale = i.BackendAddr
 			}
 		case i.ContainerID != primary.ContainerID:
-			t.members = append(t.members, member{i.NodeID, i.ContainerID})
+			t.members = append(t.members, member{i.NodeID, i.ContainerID, i.BackendAddr})
 		}
 	}
 	if t.backend == "" {
@@ -354,7 +448,7 @@ func (m *Manager) target(ctx context.Context, os store.OrgStore, pv *store.Proje
 
 // exec runs admin commands in the project's Valkey primary through its node's agent.
 func (m *Manager) exec(ctx context.Context, t *target, cmds ...[]string) ([]*agentpb.ValkeyReply, error) {
-	return m.execOn(ctx, member{t.nodeID, t.containerID}, cmds...)
+	return m.execOn(ctx, member{nodeID: t.nodeID, containerID: t.containerID}, cmds...)
 }
 
 func (m *Manager) execOn(ctx context.Context, mb member, cmds ...[]string) ([]*agentpb.ValkeyReply, error) {
@@ -527,6 +621,15 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 		// Deleting a user disconnects its clients; its keys go with it.
 		cmds = append(cmds, []string{"ACL", "DELUSER", u.Username})
 	}
+	if pw, err := m.adminPassword(ctx, os, pv); err != nil {
+		m.log().Warn("valkey forwarder probe user: could not read the admin password", "project", pv.ProjectID)
+	} else if pw != "" {
+		// The agents' forwarders probe every member with ROLE as this user (the start script
+		// writes the same line; this updates running members without a restart).
+		h := core.RedisProbePasswordHash(pw)
+		cmds = append(cmds, append([]string{"ACL", "SETUSER", core.RedisProbeUser, "reset", "on", "#" + h}, strings.Fields(core.RedisProbeRules)...))
+		fp = append(fp, core.RedisProbeUser+"="+h[:12])
+	}
 	cmds = append(cmds, []string{"ACL", "SAVE"})
 	// ACLs do not replicate: every member gets them, so a promoted replica lets the same users
 	// in. The primary must take them; a replica that does not is left out of the fingerprint,
@@ -545,6 +648,45 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 	}
 	fp[0] = applied.key()
 	return strings.Join(fp, ","), nil
+}
+
+// variableResolver resolves a service's variables (secrets.Box, which is what Box is in
+// production); the probe user and forwarder entries need the Valkey's admin password.
+type variableResolver interface {
+	Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (map[string]string, []string, error)
+}
+
+// adminPassword is the Valkey's REDIS_PASSWORD in production ("" when Box cannot resolve
+// variables). It never leaves the panel except as the derived probe password.
+func (m *Manager) adminPassword(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey) (string, error) {
+	r, ok := m.Box.(variableResolver)
+	if !ok {
+		return "", nil
+	}
+	env, err := prodEnv(ctx, os, pv.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	vars, _, err := r.Resolve(ctx, os, env.ID, pv.ServiceID)
+	if err != nil {
+		return "", err
+	}
+	return vars[passwordEnv], nil
+}
+
+// forwarderProbe is the probe the agents follow a multi-member Valkey's primary with when no
+// proxy serves it (nil otherwise, or when the admin password cannot be read: the backend alone,
+// the recorded primary, is then used as before).
+func (m *Manager) forwarderProbe(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, t *target) ([]*agentpb.DatabaseBackend, *agentpb.RedisProbe) {
+	members := t.forwarded()
+	if members == nil {
+		return nil, nil
+	}
+	pw, err := m.adminPassword(ctx, os, pv)
+	if err != nil || pw == "" {
+		return nil, nil
+	}
+	return members, &agentpb.RedisProbe{User: core.RedisProbeUser, Password: core.RedisProbePassword(pw)}
 }
 
 func (m *Manager) applyOn(ctx context.Context, mb member, cmds [][]string) error {
@@ -609,6 +751,17 @@ func (m *Manager) verifyPersistence(ctx context.Context, os store.OrgStore, pv *
 		}
 	}
 	return false
+}
+
+// BackendsChanged re-pushes the project's KV and queue entries when its Valkey's proxies stop
+// being the entry point outside a finished deployment (deploy.Hooks.DatabaseBackendsChanged).
+func (m *Manager) BackendsChanged(orgID string, svc core.Service, env core.Environment) {
+	if svc.Platform != core.PlatformValkey || env.Kind != core.EnvProduction {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	m.pushProject(ctx, orgID, svc.ProjectID)
 }
 
 // DeploymentFinished follows the Valkey's deployments (deploy.Hooks.Finished): live makes it

@@ -26,6 +26,9 @@ type domainView struct {
 	core.Domain
 	Certificate *domainCertificate `json:"certificate,omitempty"`
 	RetryAt     *time.Time         `json:"retry_at,omitempty"`
+	// State: pending_dns | verifying | invalid_configuration | issuing_certificate |
+	// certificate_active | error (domainState).
+	State string `json:"state"`
 }
 
 func domainViews(ds []core.Domain, certs []core.Certificate, project string, now time.Time) []domainView {
@@ -65,6 +68,17 @@ func domainViews(ds []core.Domain, certs []core.Certificate, project string, now
 			}
 			v.Certificate = info
 		}
+		if v.DNS != nil {
+			dns := *v.DNS
+			if dns.Expected == nil {
+				dns.Expected = []core.DomainDNSRecord{}
+			}
+			if dns.Found == nil {
+				dns.Found = []core.DomainDNSRecord{}
+			}
+			v.DNS = &dns
+		}
+		v.State = domainState(v.Domain)
 		out = append(out, v)
 	}
 	return out

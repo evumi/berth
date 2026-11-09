@@ -85,24 +85,29 @@ type config struct {
 	acmeEmail           string
 	acmeDir             string
 	acmeOff             bool
-	jsonLogs            bool
-	trustedProxies      string
-	standby             bool // --standby: a restored panel that must not write (healthz.go)
-	gh                  githubFlags
-	p2                  p2Flags        // P2 data & ecosystem (p2.go)
-	alerts              alertFlags     // alerts and uptime monitors (alerts.go)
-	multi               multiNodeFlags // P1 multi-node (mesh, registry, installer)
-	edge                edgeFlags      // east-west + multi-ingress routing (eastwest.go)
-	gate                gateFlags      // preview protection and toolbar (gate.go)
-	panelDomain         domainFlags    // panel domain set from the UI (paneldomain.go)
-	deployLogKeep       int            // log retention (owner: orchestrator)
-	deployLogDays       int
-	update              updateFlags   // self-update (update.go)
-	pprofAddr           string        // loopback pprof endpoint (off by default)
-	kvMemoryMB          int           // maxmemory of new project Valkeys (capabilities)
-	queuePerDay         int           // queue messages and alarms per environment and day (capabilities)
-	disaster            disasterFlags // encrypted control-plane recovery archives
-	logs                logFlags      // runtime log history and log drains (runtimelogs.go)
+	// ---- custom domain DNS checks (owner: orchestrator, certs) ----
+	dnsCheckResolvers string
+	ingressAddresses  string
+	domainCNAMETarget string
+	// ---- end custom domain DNS checks ----
+	jsonLogs       bool
+	trustedProxies string
+	standby        bool // --standby: a restored panel that must not write (healthz.go)
+	gh             githubFlags
+	p2             p2Flags        // P2 data & ecosystem (p2.go)
+	alerts         alertFlags     // alerts and uptime monitors (alerts.go)
+	multi          multiNodeFlags // P1 multi-node (mesh, registry, installer)
+	edge           edgeFlags      // east-west + multi-ingress routing (eastwest.go)
+	gate           gateFlags      // preview protection and toolbar (gate.go)
+	panelDomain    domainFlags    // panel domain set from the UI (paneldomain.go)
+	deployLogKeep  int            // log retention (owner: orchestrator)
+	deployLogDays  int
+	update         updateFlags   // self-update (update.go)
+	pprofAddr      string        // loopback pprof endpoint (off by default)
+	kvMemoryMB     int           // maxmemory of new project Valkeys (capabilities)
+	queuePerDay    int           // queue messages and alarms per environment and day (capabilities)
+	disaster       disasterFlags // encrypted control-plane recovery archives
+	logs           logFlags      // runtime log history and log drains (runtimelogs.go)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -255,6 +260,11 @@ func main() {
 	flag.StringVar(&c.acmeEmail, "acme-email", "", "ACME account email")
 	flag.StringVar(&c.acmeDir, "acme-directory", "letsencrypt", "letsencrypt | staging | pebble | <directory URL>")
 	flag.BoolVar(&c.acmeOff, "no-acme", false, "do not issue certificates (local development)")
+	// ---- custom domain DNS checks (owner: orchestrator, certs) ----
+	flag.StringVar(&c.dnsCheckResolvers, "dns-check-resolvers", os.Getenv("BERTH_DNS_CHECK_RESOLVERS"), "comma-separated resolver IPs for custom domain DNS checks (default 1.1.1.1, 8.8.8.8, 9.9.9.9; \"system\": the host resolver) (env BERTH_DNS_CHECK_RESOLVERS)")
+	flag.StringVar(&c.ingressAddresses, "ingress-addresses", os.Getenv("BERTH_INGRESS_ADDRESSES"), "comma-separated extra public IPs or hostnames that reach the ingress (NAT, load balancer), accepted by custom domain DNS checks and shown as A/AAAA targets (env BERTH_INGRESS_ADDRESSES)")
+	flag.StringVar(&c.domainCNAMETarget, "domain-cname-target", os.Getenv("BERTH_DOMAIN_CNAME_TARGET"), "hostname that resolves to the ingress, offered as the CNAME target for custom subdomains (env BERTH_DOMAIN_CNAME_TARGET)")
+	// ---- end custom domain DNS checks ----
 	flag.BoolVar(&c.jsonLogs, "json-logs", false, "log as JSON")
 	// ---- login limiting (owner: panel-core) ----
 	flag.BoolVar(&c.standby, "standby", os.Getenv("BERTH_STANDBY") == "1", "start as a standby for a planned panel move (env BERTH_STANDBY=1): opens the database and the HTTP address but answers readiness 503 \"standby\" and every request 503, accepts no agent and runs no background loop, so it never writes while the active panel runs; promote it by restarting without this flag once the active panel is stopped (docs/RECOVERY.md)")
@@ -533,7 +543,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
 	router.SetEdge(cacheMgr)
 	data.notify.Template = moeMgr.Template
-	ew := newEastWest(db, srv, c.multi.offlineGrace, log)
+	ew := newEastWest(db, srv, c.multi.offlineGrace, box, log)
 	// ---- project config (ARCHITECTURE "Config") ----
 	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}
 	cfgSvc := &projconfig.Service{Store: db, Box: box, Pusher: cfgSync, Log: log.With("component", "config")}
@@ -549,6 +559,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
 	hooks.Admission = moeMgr.Admit
+	// Drained database proxies: re-push the gateways and KV/queue entries that pointed at them.
+	hooks.DatabaseBackendsChanged = func(orgID string, svc core.Service, env core.Environment) {
+		data.dbs.BackendsChanged(orgID, svc, env)
+		capMgr.BackendsChanged(orgID, svc, env)
+	}
 	if prev := hooks.Finished; prev != nil {
 		hooks.Finished = func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus, msg string) {
 			prev(orgID, d, svc, env, st, msg)
@@ -741,11 +756,28 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		if err != nil {
 			return err
 		}
+		// ---- custom domain DNS checks (owner: orchestrator, certs) ----
+		dnsResolver, err := certs.ResolverFromSpec(c.dnsCheckResolvers)
+		if err != nil {
+			return err
+		}
+		ingressAddrs := nonEmpty(c.publicIP)
+		for _, a := range strings.Split(c.ingressAddresses, ",") {
+			if a = strings.TrimSpace(a); a != "" {
+				ingressAddrs = append(ingressAddrs, a)
+			}
+		}
+		// ---- end custom domain DNS checks ----
 		certMgr, err = certs.New(certs.Config{
-			CACertsPEM:      caPEM,
-			ExtraHostsFunc:  pu.Hosts,
-			OnHostStatus:    pd.ReportCert,
-			ProxyAddress:    wafMgr.CloudflareAddress,
+			CACertsPEM:     caPEM,
+			ExtraHostsFunc: pu.Hosts,
+			OnHostStatus:   pd.ReportCert,
+			ProxyAddress:   wafMgr.CloudflareAddress,
+			// ---- custom domain DNS checks (owner: orchestrator, certs) ----
+			DNSResolver:      dnsResolver,
+			IngressAddresses: ingressAddrs,
+			CNAMETarget:      strings.TrimSpace(c.domainCNAMETarget),
+			// ---- end custom domain DNS checks ----
 			DataDir:         c.dataDir,
 			Email:           c.acmeEmail,
 			DirectoryURL:    acmeDirectory(c.acmeDir),
@@ -861,6 +893,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Analytics:    analyticsSvc,
 		Integrations: analyticsSigner,
 		// ---- end service analytics ----
+		// ---- deployment regions (owner: api/placement) ----
+		Regions: sched,
+		// ---- end deployment regions ----
 	}))
 	mux.Handle(oauth.Path+"/", cliAuth.Handler()) // panel-core: CLI sign-in protocol endpoints
 	mux.Handle(gate.AuthorizePath, previewGate)

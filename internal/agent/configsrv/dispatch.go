@@ -96,7 +96,7 @@ func (s *Server) jobs() []job {
 	var out []job
 	for _, e := range s.envs {
 		q := e.q
-		if q == nil || q.backend == "" {
+		if q == nil || !q.ready() {
 			continue
 		}
 		for _, d := range q.defs {

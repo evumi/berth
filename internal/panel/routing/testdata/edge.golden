@@ -6,6 +6,13 @@ http:
       rule: PathPrefix(`/.well-known/acme-challenge/`)
       priority: 1073741824
       service: berth-panel
+    berth-acme-tls:
+      entryPoints:
+        - websecure
+      rule: PathPrefix(`/.well-known/acme-challenge/`)
+      priority: 1073741824
+      service: berth-panel
+      tls: {}
     berth-http-redirect:
       entryPoints:
         - web
@@ -119,7 +126,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-f6151135c76684f423a2f12e6cc2b9cc5608a477124adaacefbc2e4bd5ca054e:
+    berth-config-c480ce2eec3978cf23d63709450b4fe9827a844b426a6e61e3193af8b9b13277:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1

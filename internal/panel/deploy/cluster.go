@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -107,6 +108,29 @@ type cluster struct {
 	// deferred: members on other nodes wait until the loopback-published primary is replaced
 	// (see deferRemote); late: that replacement happened, so they cannot wait again.
 	deferred, late bool
+	// forwarder: a Redis the agents' forwarders carry (cluster_forwarder.go): no proxies but an
+	// external-only one on the external-port node.
+	forwarder bool
+	// keep: members outside the deployment regions restart where they are instead of being
+	// evacuated, with their proxies (cluster_regions.go; a libSQL finishing a failover, a
+	// redeploy restoring a Redis's proxies).
+	keep bool
+	// pushed is memberSig when this run last re-pushed the member lists (forwarder mode).
+	pushed string
+}
+
+// memberSig identifies the members and their addresses: what the gateway, KV and queue member
+// lists carry in forwarder mode.
+func (c *cluster) memberSig() string {
+	var b strings.Builder
+	for _, o := range c.ordinals() {
+		addr := ""
+		if i := c.inst[o]; i != nil {
+			addr = i.BackendAddr
+		}
+		fmt.Fprintf(&b, "%d=%s@%s;", o, c.members[o].NodeID, addr)
+	}
+	return b.String()
 }
 
 func (c *cluster) alias(m int) string { return databases.MemberAlias(c.r.svc.Slug, m) }
@@ -204,10 +228,18 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
+	want := r.svc.Replicas
+	if r.o.proxyRestore(r.dep.ID) {
+		// Bringing the proxies back must not wait for a region move that may be impossible now:
+		// members stay where they are (cluster_forwarder.go restoreProxies).
+		c.keep = true
+	}
+	if err := c.checkRegions(ctx, legacy, want); err != nil {
+		return err
+	}
 	if err := c.stopUnowned(ctx, extra); err != nil {
 		return err
 	}
-	want := r.svc.Replicas
 	if err := c.recoverPrimary(ctx); err != nil {
 		return err
 	}
@@ -268,6 +300,9 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 		if err := c.ensureProxies(sctx); err != nil {
 			return err
 		}
+	}
+	if err := c.evacuate(sctx); err != nil {
+		return err
 	}
 	if err := c.dropStaleProxies(sctx); err != nil {
 		return err
@@ -416,6 +451,7 @@ func (c *cluster) bootstrap(ctx context.Context) error {
 // place picks the node of a new member: one of prefer, else a node without a member, else any.
 func (c *cluster) place(ctx context.Context, prefer []string) (core.Node, error) {
 	r := c.r
+	ctx = scheduler.WithExisting(ctx, c.stayingNodes()) // region-first around the members that stay
 	try := func(only []string) (core.Node, error) {
 		if len(r.only) > 0 {
 			if only == nil {
@@ -570,7 +606,7 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 		return err
 	}
 	if !c.placed[m] {
-		if _, err := c.reserve(ctx, mem.NodeID, r.svc.Resources, c.stoppedIDs()); err != nil {
+		if _, err := c.reserve(c.memberCtx(ctx, m), mem.NodeID, r.svc.Resources, c.stoppedIDs()); err != nil {
 			return fmt.Errorf("database member %d: %w", m, err)
 		}
 	}
@@ -808,10 +844,10 @@ func (c *cluster) scaleDown(ctx context.Context, want int) error {
 	ords := c.ordinals()
 	slices.Reverse(ords)
 	for _, o := range ords {
-		if len(c.members) <= want {
+		if c.inRegion() <= want {
 			return nil
 		}
-		if c.members[o].Role == core.DBPrimary {
+		if c.members[o].Role == core.DBPrimary || c.outside(o) { // outside members go in evacuate
 			continue
 		}
 		if err := c.eng.leaving(ctx, c, o); err != nil {
@@ -833,7 +869,7 @@ func (c *cluster) scaleDown(ctx context.Context, want int) error {
 // with this version, one at a time.
 func (c *cluster) replaceReplicas(ctx context.Context) error {
 	for _, o := range c.ordinals() {
-		if c.members[o].Role == core.DBPrimary || c.current[o] {
+		if c.members[o].Role == core.DBPrimary || c.current[o] || c.outside(o) { // never restarted: evacuate removes it
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -920,7 +956,7 @@ func (c *cluster) markReplica(ctx context.Context, m int) error {
 // scaleUp adds members until there are want.
 func (c *cluster) scaleUp(ctx context.Context, want int) error {
 	r := c.r
-	for len(c.members) < want {
+	for c.inRegion() < want {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -961,8 +997,12 @@ func (c *cluster) scaleUp(ctx context.Context, want int) error {
 }
 
 // proxyNodes are the nodes that run a proxy: every member's node, and the node of the
-// external ports.
+// external ports. None in forwarder mode: the agents forward the slug, and the dataplane of the
+// external-port node serves the TLS port (serveExternal).
 func (c *cluster) proxyNodes() []string {
+	if c.forwarder {
+		return nil
+	}
 	set := map[string]bool{}
 	for _, m := range c.members {
 		set[m.NodeID] = true
@@ -970,6 +1010,9 @@ func (c *cluster) proxyNodes() []string {
 	if n := c.extNode(); n != "" {
 		set[n] = true
 	}
+	// No proxy starts outside the deployment regions; those there go with their members. In
+	// keep mode the members stay, and so do their proxies.
+	maps.DeleteFunc(set, func(n string, _ bool) bool { return c.proxyOutside(context.Background(), n) })
 	return slices.Sorted(maps.Keys(set))
 }
 
@@ -982,6 +1025,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		return nil
 	}
 	r := c.r
+	c.forwarder = c.useForwarder(ctx)
 	holds, err := r.os.ExternalHolds(ctx, r.svc.ID)
 	if err != nil {
 		return err
@@ -994,6 +1038,17 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			continue
 		}
 		published := slices.ContainsFunc(holds, func(h store.ExternalHold) bool { return h.InstanceID == p.ID })
+		if published && c.forwarder {
+			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s published the external TLS port; the agent's dataplane serves it from now on, so external clients reconnect once.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
+		}
+		if published && c.forwarder {
+			// Its clients reconnect through the forwarder now: the gateway, KV and queue member
+			// lists must already name the members this deployment started, and the switchover
+			// right after must not wait for that push again while those clients reconnect (they
+			// would land on the old primary and be closed a second time).
+			r.o.backendsChangedWait(ctx, r.os, r.svc, r.env.ID, 0)
+			c.pushed = c.memberSig()
+		}
 		if published {
 			// Retained internal entry points keep their sessions, but a published listener
 			// outside the desired nodes must close even if replacement later fails.
@@ -1003,6 +1058,12 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			if err := r.stopOld([]*core.Instance{p}); err != nil {
 				return fmt.Errorf("the retained database proxy's external port could not be closed: %w", err)
 			}
+			delete(c.proxies, id)
+			continue
+		}
+		if c.forwarder {
+			r.event(ctx, "", fmt.Sprintf("The database proxy on node %s is retired: the agents on every node of the environment forward the database themselves. Its clients reconnect once through the agent forwarder.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
+			retiring = append(retiring, p)
 			delete(c.proxies, id)
 			continue
 		}
@@ -1016,6 +1077,13 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		r.event(ctx, "", fmt.Sprintf("The database proxy kept on node %s runs an older configuration and is stopped; its client connections are closed once and reconnect through the other proxies.", nodeName(core.Node{ID: id, Name: c.nodes[id].Name})))
 		retiring = append(retiring, p)
 		delete(c.proxies, id)
+	}
+	if c.forwarder {
+		// Right after the proxy that published it stopped, so external clients are refused
+		// as briefly as possible.
+		if err := c.serveExternal(ctx); err != nil {
+			return err
+		}
 	}
 	for _, id := range nodes {
 		old := c.proxies[id]
@@ -1100,7 +1168,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		if old := c.proxies[id]; old != nil {
 			replace = []string{old.ID}
 		}
-		node, err := c.reserve(ctx, id, proxyResources, replace)
+		node, err := c.reserve(c.proxyCtx(ctx), id, proxyResources, replace)
 		if err != nil {
 			return fmt.Errorf("database proxy: %w", err)
 		}
@@ -1134,7 +1202,8 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		if c.kind == "postgres" {
 			env[databases.PostgresPoolModeEnv] = databases.PostgresPoolMode(r.svc)
 		}
-		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: []string{r.svc.Slug},
+		aliases := []string{r.svc.Slug}
+		spec := instanceSpec{image: databases.ProxyImage(c.kind), command: databases.ProxyCommand(c.kind), aliases: aliases,
 			member: databases.ProxyMember, resources: proxyResources, external: external, execCommand: true}
 		r.logf(ctx, "Starting the database proxy on node %s.", nodeName(node))
 		inst, err := r.startInstance(cctx, node, env, spec)
@@ -1156,6 +1225,50 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 		return nil
 	}
 	return c.retire(ctx, retiring)
+}
+
+// serveExternal moves the database's external TLS port into the dataplane of its node (forwarder
+// mode, §14): the port is reserved and the certificate prepared as for a proxy that publishes it,
+// then the node's east-west set carries the listener (RedisRoute.external) and must be applied.
+// The proxy that published the port has stopped by now (a live hold keeps the panel from listing
+// the listener, so the two never compete for the port).
+func (c *cluster) serveExternal(ctx context.Context) error {
+	r := c.r
+	id := c.extNode()
+	if r.ext == nil || id == "" {
+		return nil
+	}
+	if c.proxyOutside(ctx, id) {
+		// As no proxy starts outside the deployment regions: the port is neither reserved nor
+		// served on the outside primary's node (a pin there would fail every later deployment);
+		// ensureProxies after the evacuation serves it on the in-region primary's node.
+		return nil
+	}
+	node, err := r.o.store.System().Node(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := r.externalPreflight(*node); err != nil {
+		return fmt.Errorf("external access on node %s: %w", nodeName(*node), err)
+	}
+	ports, err := r.externalPorts(ctx, *node)
+	if err != nil || len(ports) == 0 {
+		return err
+	}
+	files, err := r.externalTLS(ctx, *node, ports)
+	for _, f := range files {
+		clear(f.Content) // the dataplane gets the key with the node's east-west set
+	}
+	if err != nil {
+		return err
+	}
+	sctx, cancel := context.WithTimeout(ctx, forwarderSyncTimeout)
+	defer cancel()
+	if err := r.o.forwarders().SyncEastWest(sctx, []string{id}); err != nil {
+		return fmt.Errorf("the external TLS port %d could not be opened on node %s: %w", ports[0].GetHostPort(), nodeName(*node), err)
+	}
+	r.event(ctx, "", fmt.Sprintf("External TLS port %d is served by the agent's dataplane on node %s.", ports[0].GetHostPort(), nodeName(*node)))
+	return nil
 }
 
 // proxyOutdated reports whether a running proxy was started with an older configuration than
@@ -1184,7 +1297,15 @@ func (c *cluster) retire(ctx context.Context, old []*core.Instance) error {
 	if err := r.drain(ctx, old); err != nil {
 		return err
 	}
-	_ = r.o.cfg.Sleep(ctx, time.Duration(r.svc.DrainSecs)*time.Second)
+	drain := time.Duration(r.svc.DrainSecs) * time.Second
+	if c.forwarder {
+		// Gateways and the KV proxy follow the members now; tell them, and give the re-push
+		// time to land, before the proxies stop.
+		r.o.backendsChangedWait(ctx, r.os, r.svc, r.env.ID, drain)
+		c.pushed = c.memberSig()
+	} else {
+		_ = r.o.cfg.Sleep(ctx, drain)
+	}
 	if err := r.stopOld(old); err != nil {
 		r.event(ctx, "", "Warning: "+r.red.String(humanize(err))+" It stays out of the routes and is stopped when its node can be reached.")
 	}
@@ -1208,7 +1329,7 @@ func (c *cluster) dropStaleProxies(ctx context.Context) error {
 func (c *cluster) replacePrimary(ctx context.Context) error {
 	r := c.r
 	p := c.primary()
-	if c.current[p] {
+	if c.current[p] && !c.outside(p) {
 		return nil
 	}
 	to, err := 0, errNoReadyReplica
@@ -1217,10 +1338,16 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	}
 	// Without a replica to switch to (the only member, or the others wait for this primary to be
 	// reachable from their nodes), the primary restarts in place.
+	if errors.Is(err, errNoReadyReplica) && c.outside(p) {
+		return errOutsidePrimary // never restarted in place outside the regions
+	}
 	if errors.Is(err, errNoReadyReplica) && (len(c.members) == 1 || c.deferred) {
 		msg := "Restarting the only database member with the new version; the proxies hold queries until it is up."
 		if len(c.members) > 1 {
 			msg = "No replica on this version streams from the primary, so the primary restarts in place on its node's mesh address; the proxies hold queries until it is up."
+		}
+		if c.forwarder {
+			msg = strings.Replace(msg, "the proxies hold queries until it is up", "clients reconnect through the agent forwarder once it is up", 1)
 		}
 		r.event(ctx, "", msg)
 		if err := c.eng.hold(ctx, c); err != nil {
@@ -1239,15 +1366,28 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 		return err
 	}
 	note := c.eng.switchNote()
+	if c.forwarder {
+		note = forwarderNote
+	}
 	if c.kind == "postgres" && databases.PostgresPoolMode(r.svc) == "session" {
 		note = "session-pool clients are disconnected and must reconnect and reacquire session locks."
 	}
 	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; %s", p, to, note))
+	if sig := c.memberSig(); c.forwarder && sig != c.pushed {
+		// The agents' trackers probe only the members the gateway, KV and queue entries list,
+		// and the target may be new or have a new address in this deployment: push the lists
+		// (and let them land) before it becomes the master.
+		r.o.backendsChangedWait(ctx, r.os, r.svc, r.env.ID, 0)
+		c.pushed = sig
+	}
 	if err := c.eng.switchover(ctx, c, to); err != nil {
 		return fmt.Errorf("switchover to member %d: %w", to, err)
 	}
 	if c.primary() != to {
 		return fmt.Errorf("switchover to member %d did not record it as the primary", to)
+	}
+	if c.outside(p) {
+		return nil // evacuate removes it
 	}
 	// The old primary is a replica now: recreate it with this version.
 	return c.replace(ctx, p)
@@ -1257,7 +1397,7 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 // the primary, lowest ordinal first.
 func (c *cluster) switchTarget(ctx context.Context) (int, error) {
 	for _, o := range c.ordinals() {
-		if c.members[o].Role != core.DBReplica || !c.current[o] {
+		if c.members[o].Role != core.DBReplica || !c.current[o] || c.outside(o) {
 			continue
 		}
 		st, err := c.status(ctx, o)

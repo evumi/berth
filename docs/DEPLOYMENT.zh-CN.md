@@ -149,7 +149,7 @@ sudo sh /tmp/berth-install.sh --version vX.Y.Z \
 | `/var/lib/berth/agent` | 本机节点身份、路由和运行状态 |
 | `/etc/berth/install.env` | 安装器重跑时沿用的非秘密安装选项 |
 | `/etc/berth/panel.env`、`agent.env` | systemd 环境，权限应为 0600 |
-| `berth-panel.service`、`berth-agent.service` | 系统服务 |
+| `berth-panel.service`、`berth-agent.service`、`berth-dataplane.service` | 系统服务（dataplane 承载 Agent 转发器的连接，见 §11） |
 | `berth-traefik` | 本机入口容器 |
 
 ### 3.3 初始化与健康检查
@@ -165,13 +165,13 @@ ssh -N -L 17000:127.0.0.1:7000 root@203.0.113.10
 控制节点验收：
 
 ```sh
-systemctl is-active berth-panel berth-agent
+systemctl is-active berth-panel berth-agent berth-dataplane
 curl -fsS http://127.0.0.1:7000/api/v1/healthz
 sudo docker ps --filter name=berth-traefik
-sudo journalctl -u berth-panel -u berth-agent --since '10 minutes ago' --no-pager
+sudo journalctl -u berth-panel -u berth-agent -u berth-dataplane --since '10 minutes ago' --no-pager
 ```
 
-预期：两个服务 active，healthz 返回成功，Traefik 运行，面板“节点”中本机在线、角色包含入口与运行节点。分享日志前脱敏；不要导出 env 或密钥文件。
+预期：三个服务 active，healthz 返回成功，Traefik 运行，面板“节点”中本机在线、角色包含入口与运行节点。分享日志前脱敏；不要导出 env 或密钥文件。
 
 ## 4. 面板域名和 CLI 授权
 
@@ -408,8 +408,8 @@ CLI 生成命令：普通节点 `berth node join-token`，入口节点 `berth no
 节点端检查：
 
 ```sh
-systemctl is-active docker berth-agent
-sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
+systemctl is-active docker berth-agent berth-dataplane
+sudo journalctl -u berth-agent -u berth-dataplane --since '10 minutes ago' --no-pager
 # 仅入口节点：
 sudo docker ps --filter name=berth-traefik
 ```
@@ -704,6 +704,30 @@ AI 的最终交付至少包含：实际版本/安装来源、各节点 ID/角色
 安装器重跑读取 `/etc/berth/install.env`，并重写 `BERTH_PANEL_ARGS`、`BERTH_AGENT_ARGS`。自定义 flags 放对应 `BERTH_*_EXTRA_ARGS`，独立秘密环境项放自己的行。编辑前备份文件、保留权限，合并而不是覆盖。不要把 systemd 的 EnvironmentFile 当成可随意 `source` 的 shell 脚本。
 
 修改 env 内容后重启对应服务；修改 unit/drop-in 后先 `systemctl daemon-reload`。agent 重启前等活跃构建结束，panel 重启与 Headscale/registry 调整均需观察连接恢复。重跑安装器升级与修复会影响服务进程，不要在没有核对状态时并发执行。
+
+### Dataplane（`berth-dataplane.service`）
+
+Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Redis）以及复制版 Redis 的外部 TLS
+端口都在 `berth-agent dataplane` 里，它是单独的 unit。重启、升级或停止 `berth-agent` 不会碰它，
+所以这些连接能挺过 Agent 重启和自更新；二进制变了时 Agent 会原地升级 dataplane（连接交接过去，
+外部 TLS 会话重连一次）。`systemctl restart berth-dataplane`（或它崩溃）会断开所有转发中的连接，
+客户端几秒内重连；维护时不要重启它，安装脚本也只启动、从不重启它。Agent 的 `--forwarder off`
+会清空它（回退到 HAProxy envproxy）；手动退回到比 dataplane 更早的 Agent 二进制前，先执行
+`systemctl disable --now berth-dataplane`、`rm /etc/systemd/system/berth-dataplane.service` 和
+`systemctl daemon-reload`（`berth-agent.service` 带 `Wants=berth-dataplane.service`，开机时会把
+已禁用的 unit 再拉起来，而旧二进制没有 dataplane）。dataplane 不响应的节点会在节点页显示警告。
+
+### 回退到没有 dataplane 的版本（v0.1.12）
+
+旧版面板不会重新拉起本版本停掉的 Redis 代理。按以下顺序回退：
+
+1. 在每个节点的 `BERTH_AGENT_EXTRA_ARGS` 里加上 `--forwarder off`，然后重启 `berth-agent`。
+2. 等每个复制版 Redis 重新跑起 HAProxy 代理。面板会在几分钟内为每个库排一次重新部署；看它的部署记录确认。
+3. 在每个节点执行 `systemctl disable --now berth-dataplane`、
+   `rm /etc/systemd/system/berth-dataplane.service` 和 `systemctl daemon-reload`。
+4. 先降级面板，再降级 agent。
+
+如果先回退面板，每个复制版 Redis 都会没有路由和名字，直到手动重新部署。
 
 ### 升级与离线安装
 

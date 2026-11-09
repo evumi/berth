@@ -1,0 +1,568 @@
+// Package vipdns answers DNS for per-(environment, service) virtual IPs on each
+// environment bridge gateway and forwards every other name to host resolvers.
+//
+// Containers list the gateway as their first nameserver, so Docker's embedded DNS
+// sends names it cannot answer (services without a local container) here.
+package vipdns
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+const (
+	udpBufSize       = 4096
+	tcpConnDeadline  = 10 * time.Second
+	maxTCPConns      = 64
+	defaultPort      = 53
+	defaultTimeout   = 2 * time.Second
+	defaultInflight  = 512
+	defaultTTL       = 5
+	shutdownDeadline = 5 * time.Second
+)
+
+// Network is one environment bridge network: where the server listens and the names it answers there.
+type Network struct {
+	Gateways []netip.Addr          // IPv4 gateway addresses of the bridge (others ignored)
+	Device   string                // the bridge: listeners take only its packets ("" = any interface)
+	Names    map[string]netip.Addr // lower-case FQDN-less names ("redis", "redis.prod.berth.internal") -> IPv4 VIP
+}
+
+// Config configures a Server. Zero values select the documented defaults.
+type Config struct {
+	Port           int             // default 53
+	Upstreams      func() []string // host:port resolvers for other names; nil/empty: SERVFAIL
+	ForwardTimeout time.Duration   // per upstream attempt, default 2s
+	MaxInflight    int             // concurrent forwards, default 512; beyond: SERVFAIL at once
+	// MaxInflightPerNetwork bounds one environment's concurrent forwards (default 64), so one
+	// tenant flooding its gateway cannot use up the shared pool.
+	MaxInflightPerNetwork int
+	TTL                   uint32 // default 5
+	Log                   *slog.Logger
+}
+
+// Server serves the VIP names of every applied network on its gateways.
+type Server struct {
+	cfg      Config
+	log      *slog.Logger
+	inflight chan struct{}
+
+	ctx    context.Context // cancelled by Close so pending forwards stop
+	cancel context.CancelFunc
+
+	mu        sync.Mutex
+	closed    bool
+	listeners map[netip.AddrPort]*listener
+	// netInflight: per-network forward slots (MaxInflightPerNetwork), by network name.
+	netInflight map[string]chan struct{}
+}
+
+// listener is one gateway:port with its UDP and TCP servers.
+type listener struct {
+	addr    netip.AddrPort
+	device  string // SO_BINDTODEVICE of both sockets; guarded by Server.mu
+	network atomic.Pointer[string]
+	names   atomic.Pointer[map[string]netip.Addr]
+	udp     *dns.Server
+	tcp     *dns.Server
+	pc      net.PacketConn // the sockets under udp and tcp, for Handoff
+	tl      net.Listener
+}
+
+// New returns a Server with nothing listening until Apply.
+func New(cfg Config) *Server {
+	if cfg.Port == 0 {
+		cfg.Port = defaultPort
+	}
+	if cfg.ForwardTimeout <= 0 {
+		cfg.ForwardTimeout = defaultTimeout
+	}
+	if cfg.MaxInflight <= 0 {
+		cfg.MaxInflight = defaultInflight
+	}
+	if cfg.MaxInflightPerNetwork <= 0 {
+		cfg.MaxInflightPerNetwork = min(64, cfg.MaxInflight)
+	}
+	if cfg.TTL == 0 {
+		cfg.TTL = defaultTTL
+	}
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Server{
+		cfg:       cfg,
+		log:       log.With("component", "vipdns"),
+		inflight:  make(chan struct{}, cfg.MaxInflight),
+		ctx:       ctx,
+		cancel:    cancel,
+		listeners: map[netip.AddrPort]*listener{},
+	}
+}
+
+// Apply replaces the served set: it opens UDP and TCP listeners on every
+// gateway:Port of every network and closes the ones no longer wanted. Name
+// tables are swapped atomically per listener. The returned error names the
+// listeners that failed; the others keep working.
+func (s *Server) Apply(nets map[string]Network) error {
+	type want struct {
+		network string
+		device  string
+		names   map[string]netip.Addr
+	}
+	wanted := map[netip.AddrPort]want{}
+	var errs []error
+	// Sorted so a gateway claimed by two networks fails deterministically.
+	netNames := make([]string, 0, len(nets))
+	for n := range nets {
+		netNames = append(netNames, n)
+	}
+	sort.Strings(netNames)
+	for _, netName := range netNames {
+		n := nets[netName]
+		names := normalizeNames(n.Names)
+		for _, gw := range n.Gateways {
+			gw = gw.Unmap()
+			if !gw.Is4() {
+				continue
+			}
+			ap := netip.AddrPortFrom(gw, uint16(s.cfg.Port))
+			if prev, dup := wanted[ap]; dup && prev.network != netName {
+				errs = append(errs, fmt.Errorf("vipdns: %s claimed by networks %q and %q", ap, prev.network, netName))
+				continue
+			}
+			wanted[ap] = want{network: netName, device: n.Device, names: names}
+		}
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("vipdns: server closed")
+	}
+	var stale []*listener
+	for ap, l := range s.listeners {
+		if _, ok := wanted[ap]; !ok {
+			stale = append(stale, l)
+			delete(s.listeners, ap)
+		}
+	}
+	for ap, w := range wanted {
+		if l, ok := s.listeners[ap]; ok {
+			if l.device != w.device {
+				// Restored from a process that did not bind (or the bridge name changed):
+				// rebinding in place keeps the sockets and their queued queries.
+				if err := l.bind(w.device); err != nil {
+					errs = append(errs, fmt.Errorf("vipdns: bind %s to %q (network %q): %w", ap, w.device, w.network, err))
+				}
+			}
+			l.network.Store(&w.network)
+			l.names.Store(&w.names)
+			continue
+		}
+		l, err := s.open(ap, w.device, w.network, w.names)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s.listeners[ap] = l
+	}
+	// Slots of networks that are gone (preview environments come and go); a forward still
+	// running releases into the dropped channel.
+	for name := range s.netInflight {
+		if _, ok := nets[name]; !ok {
+			delete(s.netInflight, name)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, l := range stale {
+		l.shutdown()
+	}
+	return errors.Join(errs...)
+}
+
+// Close stops every listener and waits for in-flight queries to finish.
+func (s *Server) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	ls := s.listeners
+	s.listeners = map[netip.AddrPort]*listener{}
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, l := range ls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l.shutdown()
+		}()
+	}
+	// Give answered-locally queries their chance first, then abort forwards.
+	wg.Wait()
+	s.cancel()
+	return nil
+}
+
+func normalizeNames(in map[string]netip.Addr) map[string]netip.Addr {
+	out := make(map[string]netip.Addr, len(in))
+	for name, ip := range in {
+		ip = ip.Unmap()
+		if !ip.Is4() {
+			continue
+		}
+		out[canonical(name)] = ip
+	}
+	return out
+}
+
+func canonical(name string) string {
+	return strings.TrimSuffix(strings.ToLower(name), ".")
+}
+
+func (s *Server) open(ap netip.AddrPort, device, network string, names map[string]netip.Addr) (*listener, error) {
+	addr := ap.String()
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		if device == "" {
+			return nil
+		}
+		return bindToDevice(c, device)
+	}}
+	pc, err := lc.ListenPacket(context.Background(), "udp4", addr)
+	if err != nil {
+		return nil, fmt.Errorf("vipdns: listen udp %s (network %q): %w", addr, network, err)
+	}
+	tl, err := lc.Listen(context.Background(), "tcp4", addr)
+	if err != nil {
+		pc.Close()
+		return nil, fmt.Errorf("vipdns: listen tcp %s (network %q): %w", addr, network, err)
+	}
+	l := s.serve(ap, network, names, pc, tl)
+	l.device = device
+	return l, nil
+}
+
+// bind sets SO_BINDTODEVICE on both sockets of l.
+func (l *listener) bind(device string) error {
+	for _, c := range []any{l.pc, l.tl} {
+		sc, ok := c.(syscall.Conn)
+		if !ok {
+			return errors.New("not a socket")
+		}
+		raw, err := sc.SyscallConn()
+		if err != nil {
+			return err
+		}
+		if err := bindToDevice(raw, device); err != nil {
+			return err
+		}
+	}
+	l.device = device
+	return nil
+}
+
+// serve answers on sockets opened by open or handed over by the previous process (Restore).
+func (s *Server) serve(ap netip.AddrPort, network string, names map[string]netip.Addr, pc net.PacketConn, tl net.Listener) *listener {
+	addr := ap.String()
+	l := &listener{addr: ap, pc: pc, tl: tl}
+	l.network.Store(&network)
+	l.names.Store(&names)
+
+	accept := func(dh dns.Header) dns.MsgAcceptAction {
+		// Responses are never valid input; everything else is answered or forwarded.
+		if dh.Bits&(1<<15) != 0 {
+			return dns.MsgIgnore
+		}
+		return dns.MsgAccept
+	}
+	l.udp = &dns.Server{
+		PacketConn:    pc,
+		Handler:       s.handler(l, false),
+		UDPSize:       udpBufSize,
+		MsgAcceptFunc: accept,
+	}
+	l.tcp = &dns.Server{
+		Listener:      newLimitListener(tl, maxTCPConns),
+		Handler:       s.handler(l, true),
+		ReadTimeout:   tcpConnDeadline,
+		IdleTimeout:   func() time.Duration { return tcpConnDeadline },
+		MsgAcceptFunc: accept,
+	}
+	// Wait until both servers are marked started, otherwise an early Shutdown fails.
+	for _, srv := range []*dns.Server{l.udp, l.tcp} {
+		started := make(chan struct{})
+		srv.NotifyStartedFunc = func() { close(started) }
+		go func() {
+			if err := srv.ActivateAndServe(); err != nil {
+				s.log.Warn("dns listener stopped", "addr", addr, "err", err)
+			}
+		}()
+		<-started
+	}
+	s.log.Info("dns listener started", "addr", addr, "network", network)
+	return l
+}
+
+func (l *listener) shutdown() {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownDeadline)
+	defer cancel()
+	_ = l.udp.ShutdownContext(ctx)
+	_ = l.tcp.ShutdownContext(ctx)
+}
+
+func (s *Server) handler(l *listener, tcp bool) dns.Handler {
+	return dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := s.resolve(l, req, tcp)
+		if !tcp {
+			resp.Truncate(clientUDPSize(req))
+		}
+		if err := w.WriteMsg(resp); err != nil {
+			s.log.Debug("dns write failed", "addr", l.addr.String(), "err", err)
+		}
+	})
+}
+
+func clientUDPSize(req *dns.Msg) int {
+	if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > dns.MinMsgSize {
+		return min(int(opt.UDPSize()), udpBufSize)
+	}
+	return dns.MinMsgSize
+}
+
+func (s *Server) resolve(l *listener, req *dns.Msg, tcp bool) *dns.Msg {
+	// Only plain queries with one question are answered or relayed: an UPDATE, NOTIFY or a
+	// message with several questions from a container never reaches the host's resolvers.
+	if req.Opcode != dns.OpcodeQuery {
+		return refuse(req, dns.RcodeNotImplemented)
+	}
+	if len(req.Question) != 1 {
+		return refuse(req, dns.RcodeFormatError)
+	}
+	network := *l.network.Load()
+	q := req.Question[0]
+	if q.Qclass == dns.ClassINET {
+		names := *l.names.Load()
+		if ip, ok := names[canonical(q.Name)]; ok {
+			s.log.Debug("dns answer", "network", network, "name", q.Name, "type", dns.TypeToString[q.Qtype])
+			return s.answer(req, ip)
+		}
+	}
+	s.log.Debug("dns forward", "network", network, "name", q.Name)
+	return s.forward(req, tcp, network)
+}
+
+func refuse(req *dns.Msg, rcode int) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetRcode(req, rcode)
+	return m
+}
+
+// netSlots is network's forward semaphore.
+func (s *Server) netSlots(network string) chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.netInflight == nil {
+		s.netInflight = map[string]chan struct{}{}
+	}
+	ch := s.netInflight[network]
+	if ch == nil {
+		ch = make(chan struct{}, s.cfg.MaxInflightPerNetwork)
+		s.netInflight[network] = ch
+	}
+	return ch
+}
+
+func (s *Server) answer(req *dns.Msg, ip netip.Addr) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetReply(req)
+	m.Authoritative = true
+	m.RecursionAvailable = true
+	if opt := req.IsEdns0(); opt != nil {
+		if opt.Version() != 0 {
+			m.SetRcode(req, dns.RcodeBadVers)
+			m.SetEdns0(udpBufSize, opt.Do())
+			return m
+		}
+		m.SetEdns0(udpBufSize, opt.Do())
+	}
+	q := req.Question[0]
+	// Other types get NOERROR/NODATA so clients do not fall through to a server that says NXDOMAIN.
+	if q.Qtype == dns.TypeA {
+		m.Answer = []dns.RR{&dns.A{
+			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: s.cfg.TTL},
+			A:   ip.AsSlice(),
+		}}
+	}
+	return m
+}
+
+func (s *Server) forward(req *dns.Msg, tcp bool, network string) *dns.Msg {
+	per := s.netSlots(network)
+	select {
+	case per <- struct{}{}:
+		defer func() { <-per }()
+	default:
+		s.log.Debug("dns forward limit of the network reached", "network", network)
+		return servfail(req)
+	}
+	select {
+	case s.inflight <- struct{}{}:
+		defer func() { <-s.inflight }()
+	default:
+		s.log.Debug("dns forward limit reached")
+		return servfail(req)
+	}
+	var upstreams []string
+	if s.cfg.Upstreams != nil {
+		upstreams = s.cfg.Upstreams()
+	}
+	var truncated *dns.Msg
+	for _, up := range upstreams {
+		if s.ctx.Err() != nil {
+			break
+		}
+		resp, err := s.exchange(req, up, tcp)
+		if err != nil {
+			s.log.Debug("dns upstream failed", "upstream", up, "err", err)
+			continue
+		}
+		if resp.Truncated && !tcp {
+			// UDP was truncated and TCP failed; keep it in case nothing better comes.
+			if truncated == nil {
+				truncated = resp
+			}
+			continue
+		}
+		if resp.Rcode == dns.RcodeServerFailure || resp.Rcode == dns.RcodeRefused {
+			continue
+		}
+		resp.Id = req.Id
+		return resp
+	}
+	if truncated != nil {
+		truncated.Id = req.Id
+		return truncated
+	}
+	return servfail(req)
+}
+
+// exchange asks one upstream: UDP first, TCP for TCP clients and truncated UDP replies.
+func (s *Server) exchange(req *dns.Msg, upstream string, tcp bool) (*dns.Msg, error) {
+	if !tcp {
+		c := &dns.Client{Net: "udp", Timeout: s.cfg.ForwardTimeout, UDPSize: udpBufSize}
+		resp, err := s.exchangeOnce(c, req, upstream)
+		if err != nil || !resp.Truncated {
+			return resp, err
+		}
+		c = &dns.Client{Net: "tcp", Timeout: s.cfg.ForwardTimeout}
+		if full, err := s.exchangeOnce(c, req, upstream); err == nil {
+			return full, nil
+		}
+		return resp, nil
+	}
+	c := &dns.Client{Net: "tcp", Timeout: s.cfg.ForwardTimeout}
+	return s.exchangeOnce(c, req, upstream)
+}
+
+func (s *Server) exchangeOnce(c *dns.Client, req *dns.Msg, upstream string) (*dns.Msg, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.ForwardTimeout)
+	defer cancel()
+	resp, _, err := c.ExchangeContext(ctx, req, upstream)
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("empty reply")
+	}
+	return resp, nil
+}
+
+func servfail(req *dns.Msg) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetRcode(req, dns.RcodeServerFailure)
+	m.RecursionAvailable = true
+	if opt := req.IsEdns0(); opt != nil {
+		m.SetEdns0(udpBufSize, opt.Do())
+	}
+	return m
+}
+
+// limitListener caps concurrent TCP connections; extra ones are closed at once
+// rather than queued so a flood cannot stall Accept or Shutdown.
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+func newLimitListener(l net.Listener, n int) *limitListener {
+	return &limitListener{Listener: l, sem: make(chan struct{}, n)}
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &limitConn{Conn: c, release: func() { <-l.sem }, deadline: time.Now().Add(tcpConnDeadline)}, nil
+		default:
+			c.Close()
+		}
+	}
+}
+
+// limitConn releases its slot on Close and never lets a read deadline extend past
+// the per-connection limit, which the dns server would otherwise renew per query.
+type limitConn struct {
+	net.Conn
+	once     sync.Once
+	release  func()
+	deadline time.Time
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func (c *limitConn) clamp(t time.Time) time.Time {
+	if t.IsZero() || t.After(c.deadline) {
+		return c.deadline
+	}
+	return t
+}
+
+func (c *limitConn) SetReadDeadline(t time.Time) error { return c.Conn.SetReadDeadline(c.clamp(t)) }
+
+func (c *limitConn) SetDeadline(t time.Time) error {
+	if err := c.Conn.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	return c.SetReadDeadline(t)
+}
+
+// hostPort53 formats a resolver address for forwarding.
+func hostPort53(a netip.Addr) string {
+	return net.JoinHostPort(a.String(), strconv.Itoa(defaultPort))
+}

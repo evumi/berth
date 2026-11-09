@@ -401,14 +401,108 @@ func (m *Manager) EnvDatabases(ctx context.Context, orgID, projectID, envID stri
 		if len(links) == 0 {
 			continue
 		}
-		backends, err := GatewayBackends(ctx, os, db, scope.ID)
+		e, err := m.gatewayEntry(ctx, os, db, scope.ID, p.GatewayPort)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, &agentpb.EnvDatabase{ServiceId: db.ID, Port: int32(p.GatewayPort), ResourceEnvironmentId: scope.ID, Backends: backends,
-			WritablePrimaryOnly: db.Source.DatabaseKind == "mongodb"})
+		out = append(out, e)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GetPort() < out[j].GetPort() })
+	return out, nil
+}
+
+// gatewayEntry is db's gateway entry for its copy in envID on port. A replicated Redis without
+// a live proxy (the agents' forwarders carry it, ARCHITECTURE §11 "Agent forwarder") lists every
+// member in redis_members, the recorded primary first, with the probe credentials the gateway
+// follows the master with; backends keep the recorded primary only, so an agent that predates
+// redis_members (or redis_probe) never dials a replica.
+func (m *Manager) gatewayEntry(ctx context.Context, os store.OrgStore, db *core.Service, envID string, port int) (*agentpb.EnvDatabase, error) {
+	backends, err := GatewayBackends(ctx, os, db, envID)
+	if err != nil {
+		return nil, err
+	}
+	e := &agentpb.EnvDatabase{ServiceId: db.ID, Port: int32(port), ResourceEnvironmentId: envID, Backends: backends,
+		WritablePrimaryOnly: db.Source.DatabaseKind == "mongodb"}
+	if !IsCluster(db) || db.Source.DatabaseKind != "redis" {
+		return e, nil
+	}
+	members, err := redisForwarderBackends(ctx, os, db, envID)
+	if err != nil || len(members) == 0 {
+		return e, err
+	}
+	c, ok, err := m.existingCredentials(ctx, os, db, envID)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return e, nil // without the probe the gateway could reach a replica: keep the primary only
+	}
+	if db.Platform != core.PlatformValkey {
+		vars, err := os.Variables(ctx, envID)
+		if err != nil {
+			return nil, err
+		}
+		insts, err := os.ServiceInstances(ctx, db.ID, envID)
+		if err != nil {
+			return nil, err
+		}
+		if !ProbePasswordDeployed(vars, insts, db.ID) {
+			return e, nil // a probe with a password the members do not use: keep the primary only
+		}
+	}
+	e.RedisMembers = members
+	e.RedisProbe = &agentpb.RedisProbe{User: core.RedisProbeUser, Password: core.RedisProbePassword(c.Password)}
+	return e, nil
+}
+
+// redisForwarderBackends lists a replicated Redis's routable members, the recorded primary
+// first, when it has no routable proxy (forwarder mode); nil otherwise.
+func redisForwarderBackends(ctx context.Context, os store.OrgStore, db *core.Service, envID string) ([]*agentpb.DatabaseBackend, error) {
+	insts, err := os.ServiceInstances(ctx, db.ID, envID)
+	if err != nil {
+		return nil, err
+	}
+	var members []core.Instance
+	for _, in := range insts {
+		if in.State != core.InstanceHealthy || in.Weight <= 0 || in.NodeID == "" {
+			continue
+		}
+		if in.Member == ProxyMember {
+			return nil, nil
+		}
+		ap, err := netip.ParseAddrPort(in.BackendAddr)
+		if err != nil || ap.Port() == 0 || ap.Addr().IsUnspecified() || ap.Addr().IsMulticast() {
+			continue
+		}
+		members = append(members, in)
+	}
+	ms, err := os.DBMembers(ctx, db.ID, envID)
+	if err != nil {
+		return nil, err
+	}
+	if len(ms) == 0 {
+		return nil, nil // not yet a cluster: GatewayBackends' single copy
+	}
+	recorded := -1
+	for _, mb := range ms {
+		if mb.Role == core.DBPrimary {
+			recorded = mb.Ordinal
+		}
+	}
+	sort.SliceStable(members, func(i, j int) bool {
+		a, b := members[i], members[j]
+		if (a.Member == recorded) != (b.Member == recorded) {
+			return a.Member == recorded
+		}
+		if a.Member != b.Member {
+			return a.Member < b.Member
+		}
+		return a.BackendAddr < b.BackendAddr
+	})
+	out := make([]*agentpb.DatabaseBackend, 0, len(members))
+	for _, in := range members {
+		out = append(out, &agentpb.DatabaseBackend{Addr: in.BackendAddr, NodeId: in.NodeID})
+	}
 	return out, nil
 }
 
@@ -527,6 +621,13 @@ func (m *Manager) PushPreviews(ctx context.Context, orgID, projectID string) {
 			m.Push.EnvChanged(orgID, envs[i].ID)
 		}
 	}
+}
+
+// BackendsChanged re-pushes the gateways that reach db's copy in env when its entry point
+// changed outside a finished deployment (deploy.Hooks.DatabaseBackendsChanged: forwarder mode
+// drained its proxies).
+func (m *Manager) BackendsChanged(orgID string, svc core.Service, env core.Environment) {
+	m.DeploymentFinished(orgID, core.Deployment{}, svc, env, core.DeployLive, "")
 }
 
 // DeploymentFinished re-pushes the previews' gateways when a shared database's deployment in

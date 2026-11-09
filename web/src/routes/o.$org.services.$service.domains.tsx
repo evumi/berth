@@ -1,11 +1,12 @@
-import { DomainDNS } from '@/components/domain-dns'
+import { DomainDNS, DomainStateBadge } from '@/components/domain-dns'
+import { customDomainState } from '@/lib/domain-dns'
 import * as React from 'react'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, Globe, HeartPulse, Lock, Plus, ShieldAlert, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Domain } from '@/lib/types'
+import type { Domain, DomainState } from '@/lib/types'
 import { RE } from '@/lib/form'
 import { monitorsForHost, monitorUrlForHost } from '@/lib/alerts'
 import { useT, errorText } from '@/i18n'
@@ -95,9 +96,11 @@ function DomainsTab() {
                       <ExternalLink className="size-3 shrink-0 text-description" />
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      <Badge tone={d.cert_status === 'failed' ? 'danger' : d.cert_status === 'issued' ? 'ok' : 'warn'}>
-                        {t.certStatus[d.cert_status]}
-                      </Badge>
+                      {customDomainState(d) ? <DomainStateBadge state={customDomainState(d)!} /> : (
+                        <Badge tone={d.cert_status === 'failed' ? 'danger' : d.cert_status === 'issued' ? 'ok' : 'warn'}>
+                          {t.certStatus[d.cert_status]}
+                        </Badge>
+                      )}
                       <Chip dashed={!d.generated} className="h-5">
                         {d.generated ? t.domains.generated : t.domains.custom}
                       </Chip>
@@ -213,6 +216,8 @@ function DomainsTab() {
 
 function CertIcon({ d }: { d: Domain }) {
   const cls = 'grid size-9 shrink-0 place-items-center rounded-[10px] border'
+  const state = customDomainState(d)
+  if (state) return <StateIcon state={state} cls={cls} />
   if (d.cert_status === 'issued')
     return (
       <span className={`${cls} border-success-border bg-success-bg text-success-fg`}>
@@ -231,4 +236,18 @@ function CertIcon({ d }: { d: Domain }) {
       <Spinner className="size-3.5" />
     </span>
   )
+}
+
+function StateIcon({ state, cls }: { state: DomainState; cls: string }) {
+  switch (state) {
+    case 'certificate_active':
+      return <span className={`${cls} border-success-border bg-success-bg text-success-fg`}><Lock className="size-3.5" /></span>
+    case 'pending_dns':
+      return <span className={`${cls} border-warning-border bg-warning-bg text-warning-fg`}><Globe className="size-3.5" /></span>
+    case 'invalid_configuration':
+    case 'error':
+      return <span className={`${cls} border-danger-border bg-danger-bg text-danger-fg`}><ShieldAlert className="size-3.5" /></span>
+    default:
+      return <span className={`${cls} border-info-border bg-info-bg text-info-fg`}><Spinner className="size-3.5" /></span>
+  }
 }

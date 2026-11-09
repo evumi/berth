@@ -20,8 +20,11 @@ import (
 const (
 	ChainForward = "BERTH-ISOLATION"       // jumped to from DOCKER-USER (forwarded traffic)
 	ChainInput   = "BERTH-ISOLATION-INPUT" // jumped to from INPUT (traffic to the host itself)
-	chainFwd     = "BERTH-ISO-FWD"
-	chainIn      = "BERTH-ISO-IN"
+	// ChainVIPNAT (nat table, jumped to first from PREROUTING) moves a forwarder route's
+	// service port to the port its listener binds (VIPPortMin..VIPPortMax).
+	ChainVIPNAT = "BERTH-VIP-DNAT"
+	chainFwd    = "BERTH-ISO-FWD"
+	chainIn     = "BERTH-ISO-IN"
 )
 
 // BridgePrefix names the Linux bridges of networks the agent creates (docker.EnsureNetwork sets
@@ -77,6 +80,18 @@ type RuleInput struct {
 	// GatewayPorts are the shared preview database gateways (configsrv/dbgateway.go): one
 	// port on one bridge's gateway each, never a range and never another bridge's gateway.
 	GatewayPorts []BridgePort
+	// VIPRoutes are the agent forwarder's listeners: TCP to VIP:port from the route's own
+	// bridge. Every other packet to VIPRange from a Berth bridge is dropped. Zero range: the
+	// forwarder is off and no VIP rule is written.
+	VIPRoutes []BridgePort
+	VIPRange  netip.Prefix
+	// VIPNAT writes ChainVIPNAT (the nat table is available: Isolator.NATAvailable). Routes
+	// whose Listen differs from Port need it.
+	VIPNAT bool
+	// DNSGateways are where the agent's DNS answers forwarder names: port 53 on a gateway is
+	// open to its own bridge only, so a container cannot ask another environment's gateway
+	// for that environment's names.
+	DNSGateways []BridgeAddr
 }
 
 // BridgePort is a TCP port of the host on one bridge's address.
@@ -84,6 +99,17 @@ type BridgePort struct {
 	Bridge string
 	Addr   netip.Addr
 	Port   int
+	// Listen (forwarder routes only) is the port the listener binds when it differs from Port:
+	// traffic from the bridge to Addr:Port is DNAT'd there (ChainVIPNAT). 0: Port itself.
+	Listen int
+}
+
+// listenPort is where r's listener is bound.
+func (r BridgePort) listenPort() int {
+	if r.Listen > 0 {
+		return r.Listen
+	}
+	return r.Port
 }
 
 // BridgeAddr is an address of the host on one bridge.
@@ -276,6 +302,9 @@ func Render(in RuleInput, family int) ([]byte, error) {
 		}
 		w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), g.Port)
 	}
+	if err := renderForwarder(w, in, is4); err != nil {
+		return nil, err
+	}
 	if !is4 {
 		// neighbour discovery and router solicitation on the bridge
 		w("-A %s -p ipv6-icmp -j RETURN", chainIn)
@@ -296,7 +325,7 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	w("-A %s -j DROP", chainIn)
 
 	// database external ports
-	if err := renderExternal(w, in.External, is4); err != nil {
+	if err := renderExternal(w, in.External, bridges, is4); err != nil {
 		return nil, err
 	}
 	w("COMMIT")
@@ -350,6 +379,14 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 	if err != nil {
 		return err
 	}
+	var nat []byte
+	if fam == 4 {
+		// The same restore: the nat table's chain is written with the filter chains.
+		if nat, err = RenderNAT(in); err != nil {
+			return err
+		}
+		doc = append(doc, nat...)
+	}
 	if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-n", "-L", "DOCKER-USER"); err != nil {
 		if fam == 4 {
 			return fmt.Errorf("%w: %v", ErrNoDockerUser, err)
@@ -365,6 +402,138 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 		}
 		if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-I", j[0], "1", "-j", j[1]); err != nil {
 			return err
+		}
+	}
+	if nat == nil {
+		return nil
+	}
+	// First in PREROUTING: ahead of Docker's DOCKER jump (appended), whose DNAT of a port
+	// published on every address would otherwise take a VIP's traffic to that container.
+	if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-t", "nat", "-C", "PREROUTING", "-j", ChainVIPNAT); err != nil {
+		if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-t", "nat", "-I", "PREROUTING", "1", "-j", ChainVIPNAT); err != nil {
+			return fmt.Errorf("nat: %w", err)
+		}
+	}
+	return nil
+}
+
+// validVIPRoutes drops duplicates and routes outside the range or with an invalid port; routes
+// must be sorted.
+func validVIPRoutes(routes []BridgePort, rng netip.Prefix) []BridgePort {
+	var out []BridgePort
+	for i, r := range routes {
+		a := r.Addr.Unmap()
+		l := r.listenPort()
+		if !a.Is4() || !rng.Contains(a) || r.Port <= 0 || r.Port > 65535 || l <= 0 || l > 65535 || (i > 0 && routes[i-1] == r) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func sortBridgePorts(routes []BridgePort) {
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Bridge != routes[j].Bridge {
+			return routes[i].Bridge < routes[j].Bridge
+		}
+		if routes[i].Addr != routes[j].Addr {
+			return routes[i].Addr.Less(routes[j].Addr)
+		}
+		if routes[i].Port != routes[j].Port {
+			return routes[i].Port < routes[j].Port
+		}
+		return routes[i].Listen < routes[j].Listen
+	})
+}
+
+// RenderNAT builds the iptables-restore document of the nat table (IPv4; VIPs are IPv4 only):
+// ChainVIPNAT moves each forwarder route whose listener binds another port from VIP:port on its
+// own bridge to VIP:listen port. nil when the forwarder is off (VIPRange unset) or VIPNAT is
+// false.
+//
+// Why the listeners do not bind the service port itself: VIPs are local addresses of the host,
+// and on Linux a listener on a specific address and one on the wildcard address of the same port
+// exclude each other in either order. A service on port 443 would otherwise make Traefik's next
+// start fail on its node (and 22 sshd's, 7001 the panel's), and a host listener or another
+// tenant's external port on the wildcard would keep the route from listening at all.
+func RenderNAT(in RuleInput) ([]byte, error) {
+	if !in.VIPNAT || !in.VIPRange.IsValid() || !in.VIPRange.Addr().Is4() {
+		return nil, nil
+	}
+	routes := append([]BridgePort(nil), in.VIPRoutes...)
+	sortBridgePorts(routes)
+	var b bytes.Buffer
+	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	w("*nat")
+	w(":%s - [0:0]", ChainVIPNAT)
+	for _, r := range validVIPRoutes(routes, in.VIPRange) {
+		if !ifaceRE.MatchString(r.Bridge) {
+			return nil, fmt.Errorf("bridge name %q", r.Bridge)
+		}
+		if l := r.listenPort(); l != r.Port {
+			a := r.Addr.Unmap()
+			w("-A %s -i %s -d %s/32 -p tcp --dport %d -j DNAT --to-destination %s:%d", ChainVIPNAT, r.Bridge, a, r.Port, a, l)
+		}
+	}
+	w("COMMIT")
+	return b.Bytes(), nil
+}
+
+// NATAvailable reports whether the nat table can be programmed (Docker manages iptables and the
+// nat table exists): without it, forwarder listeners bind their service ports directly.
+func (i *Isolator) NATAvailable(ctx context.Context) bool {
+	if _, err := i.Exec.Run(ctx, nil, "iptables", "-w", "5", "-n", "-L", "DOCKER-USER"); err != nil {
+		return false
+	}
+	_, err := i.Exec.Run(ctx, nil, "iptables", "-w", "5", "-t", "nat", "-n", "-L", "PREROUTING")
+	return err == nil
+}
+
+// renderForwarder writes the agent forwarder's INPUT rules, ahead of the generic DNS and 80/443
+// exceptions: each listener from its own bridge only (accepted), the rest of the VIP range
+// dropped, and DNS on a forwarder gateway from that gateway's bridge only (accepted).
+func renderForwarder(w func(string, ...any), in RuleInput, is4 bool) error {
+	if in.VIPRange.IsValid() && in.VIPRange.Addr().Is4() && is4 {
+		routes := append([]BridgePort(nil), in.VIPRoutes...)
+		sortBridgePorts(routes)
+		for _, r := range validVIPRoutes(routes, in.VIPRange) {
+			if !ifaceRE.MatchString(r.Bridge) {
+				return fmt.Errorf("bridge name %q", r.Bridge)
+			}
+			// ACCEPT, not RETURN: a host firewall that drops bridge traffic to the host (ufw's
+			// default) would otherwise drop every forwarded connection after this chain.
+			if l := r.listenPort(); l != r.Port {
+				// Only what ChainVIPNAT moved there: the listener's own port is not a service.
+				w("-A %s -i %s -d %s/32 -p tcp --dport %d -m conntrack --ctorigdstport %d -j ACCEPT", chainIn, r.Bridge, r.Addr.Unmap(), l, r.Port)
+				continue
+			}
+			w("-A %s -i %s -d %s/32 -p tcp --dport %d -j ACCEPT", chainIn, r.Bridge, r.Addr.Unmap(), r.Port)
+		}
+		w("-A %s -d %s -j DROP", chainIn, in.VIPRange.Masked())
+	}
+	gws := append([]BridgeAddr(nil), in.DNSGateways...)
+	sort.Slice(gws, func(i, j int) bool {
+		if gws[i].Addr != gws[j].Addr {
+			return gws[i].Addr.Less(gws[j].Addr)
+		}
+		return gws[i].Bridge < gws[j].Bridge
+	})
+	for i, g := range gws {
+		a := g.Addr.Unmap().WithZone("")
+		if !a.IsValid() || a.Is4() != is4 || (i > 0 && gws[i-1] == g) {
+			continue
+		}
+		if !ifaceRE.MatchString(g.Bridge) {
+			return fmt.Errorf("bridge name %q", g.Bridge)
+		}
+		pfx := a.String() + "/32"
+		if !is4 {
+			pfx = a.String() + "/128"
+		}
+		for _, proto := range []string{"udp", "tcp"} {
+			w("-A %s -i %s -d %s -p %s --dport 53 -j ACCEPT", chainIn, g.Bridge, pfx, proto)
+			w("-A %s -d %s -p %s --dport 53 -j DROP", chainIn, pfx, proto)
 		}
 	}
 	return nil

@@ -143,8 +143,9 @@ func (s *Scheduler) WorkerArchs(ctx context.Context) ([]string, error) {
 	}
 	seen := map[string]bool{}
 	var out []string
+	regions := regionsOf(ctx)
 	for _, n := range nodes {
-		if n.Arch == "" || !s.Schedulable(n) || seen[n.Arch] {
+		if n.Arch == "" || !s.Schedulable(n) || seen[n.Arch] || !core.InRegions(n.Region, regions) {
 			continue
 		}
 		seen[n.Arch] = true
@@ -167,8 +168,9 @@ func (s *Scheduler) ArchNodes(ctx context.Context, arch string) ([]string, error
 	}
 	out := []string{}
 	uniform := true
+	regions := regionsOf(ctx)
 	for _, n := range nodes {
-		if !s.Schedulable(n) {
+		if !s.Schedulable(n) || !core.InRegions(n.Region, regions) {
 			continue
 		}
 		switch {
@@ -197,18 +199,26 @@ func (s *Scheduler) Workers(ctx context.Context) ([]Candidate, error) {
 
 // candidates returns the nodes placement may use. Cordoned workers are only candidates when
 // pinned by id in only: they take no new work, but work explicitly pinned to them still lands.
+// The deployment regions of ctx apply on top of everything, pins included.
 func (s *Scheduler) candidates(ctx context.Context, only []string) ([]Candidate, error) {
+	out, _, err := s.candidatesAll(ctx, only)
+	return out, err
+}
+
+// candidatesAll is candidates plus the full node list it was taken from.
+func (s *Scheduler) candidatesAll(ctx context.Context, only []string) ([]Candidate, []core.Node, error) {
 	nodes, err := s.nodes.ListNodes(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list nodes: %w", err)
+		return nil, nil, fmt.Errorf("list nodes: %w", err)
 	}
 	allowed := map[string]bool{}
 	for _, id := range only {
 		allowed[id] = true
 	}
+	regions := regionsOf(ctx)
 	var out []Candidate
 	for _, n := range nodes {
-		if len(only) > 0 && !allowed[n.ID] {
+		if len(only) > 0 && !allowed[n.ID] || !core.InRegions(n.Region, regions) {
 			continue
 		}
 		if s.Schedulable(n) || allowed[n.ID] && n.Worker && s.online(n) {
@@ -216,7 +226,7 @@ func (s *Scheduler) candidates(ctx context.Context, only []string) ([]Candidate,
 		}
 	}
 	sortCandidates(out)
-	return out, nil
+	return out, nodes, nil
 }
 
 // IngressNodes returns every connected ingress node, sorted by id. The exclude filter does not
@@ -262,11 +272,17 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		return core.Node{}, fmt.Errorf("list nodes: %w", err)
 	}
 	var cands []Candidate
+	// Only an image that stays on its build node ties the build to the deployment regions;
+	// with a registry it is pulled wherever the instances are placed.
+	var regions []string
+	if opts.NeedWorker {
+		regions = regionsOf(ctx)
+	}
 	for _, n := range nodes {
 		if !s.online(n) || n.OfflineState != core.NodeInService && !opts.AllowCordoned || n.Cordoned && !opts.AllowCordoned || !(n.Worker || n.Builder) {
 			continue
 		}
-		if opts.NeedWorker && !n.Worker {
+		if opts.NeedWorker && !n.Worker || !core.InRegions(n.Region, regions) {
 			continue
 		}
 		if opts.Preview && !s.PreviewBuildIsolation(n.ID) {
@@ -282,6 +298,9 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		}
 		if opts.Preview {
 			return core.Node{}, fmt.Errorf("preview builds require cache isolation: upgrade an eligible builder agent and reconnect it: %w", ErrNoNode)
+		}
+		if len(regions) > 0 {
+			return core.Node{}, fmt.Errorf("%w (%s): without a registry the image stays on the node that builds it, so the build needs a worker there: %w", ErrRegionUnavailable, regionList(regions), ErrNoNode)
 		}
 		return core.Node{}, ErrNoNode
 	}
@@ -301,20 +320,25 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 // Place picks a node for each of replicas instances needing memMB each. When only is non-empty,
 // placement is restricted to those node ids (images that exist on one node only).
 func (s *Scheduler) Place(ctx context.Context, replicas, memMB int, only []string) ([]core.Node, error) {
-	ws, err := s.candidates(ctx, only)
+	ws, nodes, err := s.candidatesAll(ctx, only)
 	if err != nil {
 		return nil, err
 	}
+	c := ConstraintFrom(ctx)
 	if len(ws) == 0 {
-		nodes, err := s.nodes.ListNodes(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("list nodes: %w", err)
+		if len(c.Regions) > 0 {
+			return nil, s.regionErr(nodes, only, c.Regions)
 		}
 		return nil, s.noNode(nodes, func(n core.Node) bool {
 			return n.Status == core.NodeOnline && n.Worker && (len(only) == 0 || slices.Contains(only, n.ID))
 		})
 	}
-	ids, err := Spread(ws, replicas, memMB)
+	var ids []string
+	if len(c.Regions) > 0 {
+		ids, err = spreadRegions(ws, replicas, memMB, newRegionSpread(c.Regions, nodes, c.Existing), existingCounts(c.Existing))
+	} else {
+		ids, err = Spread(ws, replicas, memMB)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -372,6 +396,47 @@ func Spread(cands []Candidate, replicas, memMB int) ([]string, error) {
 		}
 		count[best]++
 		free[best] -= memMB
+		out = append(out, cands[best].Node.ID)
+	}
+	return out, nil
+}
+
+// spreadRegions is Spread for a region-constrained placement: region first, then node
+// (regionSpread). Existing copies count from the start.
+func spreadRegions(cands []Candidate, replicas, memMB int, rs *regionSpread, existing map[string]int) ([]string, error) {
+	if len(cands) == 0 {
+		return nil, ErrNoNode
+	}
+	free := make([]int, len(cands))
+	count := make([]int, len(cands))
+	for i, c := range cands {
+		free[i] = c.FreeMB
+		count[i] = existing[c.Node.ID]
+	}
+	better := func(a, b int) bool {
+		return rs.less(cands[a].Node, cands[b].Node, count[a], count[b], free[a], free[b])
+	}
+	out := make([]string, 0, replicas)
+	for r := 0; r < replicas; r++ {
+		best := -1
+		for i := range cands {
+			if free[i] < memMB {
+				continue
+			}
+			if best < 0 || better(i, best) {
+				best = i
+			}
+		}
+		if best < 0 {
+			for i := range cands {
+				if best < 0 || better(i, best) {
+					best = i
+				}
+			}
+		}
+		count[best]++
+		free[best] -= memMB
+		rs.add(cands[best].Node, 1)
 		out = append(out, cands[best].Node.ID)
 	}
 	return out, nil

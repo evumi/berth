@@ -61,11 +61,19 @@ type Config struct {
 	// MaxOrdersPerHour, at least 1), so one org adding many domains cannot use up the global
 	// cap. Renewals and the panel's own names do not count against it.
 	MaxOrdersPerOrgPerHour int
-	// CheckDomainDNS gates custom HTTP-01 requests before consuming an order.
-	// New supplies the production checker; tests with a fake issuer may inject one.
-	CheckDomainDNS func(context.Context, string) (*DomainDNSResult, error)
-	// ProxyAddress recognizes supported proxy networks; an HTTP proof is still required.
+	// DomainDNS checks a custom hostname's DNS (DomainDNSChecker.Check). New supplies the
+	// production checker; tests may inject one. Nil (NewWithIssuer without it): no DNS
+	// verification and no gate, as before custom domain DNS checks existed.
+	DomainDNS func(context.Context, string) core.DomainDNS
+	// ProxyAddress recognizes proxy networks (Cloudflare) for guidance; an HTTP proof is
+	// still required.
 	ProxyAddress func(netip.Addr) bool
+	// DNSResolver answers domain DNS checks (default: public resolvers, ResolverFromSpec("")).
+	DNSResolver DNSResolver
+	// IngressAddresses are extra IPs or hostnames that reach an ingress (NAT, load balancer).
+	IngressAddresses []string
+	// CNAMETarget is the hostname custom subdomains may CNAME to ("": A/AAAA only).
+	CNAMETarget string
 	// Interval between renewal checks and retries (default 10 min).
 	Interval time.Duration
 	Now      func() time.Time
@@ -132,7 +140,9 @@ type Manager struct {
 	// many providers at once (queueMissingZoneRefreshes) does not fire all their zone-listing
 	// API calls simultaneously. Buffered; acquired/released as a token, never closed.
 	zoneRefreshSem chan struct{}
-	proxyProbeSem  chan struct{}
+	// verifier checks custom domain DNS outside syncMu (nil: no DNS gate).
+	verifier *domainVerifier
+	checker  *DomainDNSChecker
 
 	syncMu    sync.Mutex
 	mu        sync.Mutex
@@ -170,8 +180,17 @@ func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Ma
 		return nil, err
 	}
 	m := newManager(cfg, st, keys, routes, iss, ch)
-	if m.cfg.CheckDomainDNS == nil {
-		m.cfg.CheckDomainDNS = (DomainDNSChecker{Nodes: st.System(), ProxyAddress: cfg.ProxyAddress, VerifyProxy: m.verifyProxyRoute}).Check
+	if m.cfg.DomainDNS == nil {
+		resolver := cfg.DNSResolver
+		if resolver == nil {
+			if resolver, err = ResolverFromSpec(""); err != nil {
+				return nil, err
+			}
+		}
+		m.checker = &DomainDNSChecker{Nodes: st.System(), Resolver: resolver, Prober: newHTTPProber(ch), ProxyAddress: cfg.ProxyAddress,
+			ExtraAddresses: cfg.IngressAddresses, CNAMETarget: cfg.CNAMETarget}
+		m.cfg.DomainDNS = m.checker.Check
+		m.verifier = newDomainVerifier(m, m.cfg.DomainDNS)
 	}
 	m.zones = fetchZones
 	m.newRecords = newProviderRecords
@@ -181,7 +200,11 @@ func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Ma
 // NewWithIssuer is New with a custom Issuer (tests).
 func NewWithIssuer(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher, iss Issuer) *Manager {
 	cfg.defaults()
-	return newManager(cfg, st, keys, routes, iss, NewHTTPChallenges(st))
+	m := newManager(cfg, st, keys, routes, iss, NewHTTPChallenges(st))
+	if cfg.DomainDNS != nil {
+		m.verifier = newDomainVerifier(m, cfg.DomainDNS)
+	}
+	return m
 }
 
 func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher, iss Issuer, ch *HTTPChallenges) *Manager {
@@ -190,7 +213,6 @@ func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefreshe
 		cfg: cfg, st: st, keys: keys, routes: routes, issuer: iss, http: ch, log: cfg.Log,
 		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, quotaWait: map[string]time.Time{}, orgOrders: map[string][]time.Time{},
 		zoneRefreshSem: make(chan struct{}, zoneRefreshConcurrency),
-		proxyProbeSem:  make(chan struct{}, 4),
 	}
 }
 
@@ -206,6 +228,9 @@ func (m *Manager) DomainsChanged() {
 	case m.kick <- struct{}{}:
 	default:
 	}
+	if m.verifier != nil {
+		m.verifier.wake() // a new domain gets its first DNS check right away
+	}
 }
 
 // Run syncs at start, on every DomainsChanged and every Interval until ctx ends.
@@ -215,6 +240,9 @@ func (m *Manager) Run(ctx context.Context) error {
 	zonesPending := true
 	t := time.NewTicker(m.cfg.Interval)
 	defer t.Stop()
+	if m.verifier != nil {
+		go m.verifier.run(ctx)
+	}
 	for {
 		if mergePending {
 			if err := m.MergeLegacyProviders(ctx); err != nil {
@@ -253,6 +281,16 @@ func (m *Manager) Run(ctx context.Context) error {
 		case <-m.kick:
 		}
 	}
+}
+
+// customPlan reports plans that serve a tenant's own hostname (HTTP-01 DNS gate applies).
+func customPlan(p plan) bool {
+	for _, d := range p.domains {
+		if needsDNS(d) {
+			return true
+		}
+	}
+	return false
 }
 
 // plan is one certificate the domains need.
@@ -365,6 +403,17 @@ func (m *Manager) Sync(ctx context.Context) error {
 	}
 	plans := append(m.plans(remaining), managed...)
 	m.repairPurposes(ctx, plans, byID)
+	if m.verifier != nil {
+		exempt := map[string]bool{}
+		for _, p := range plans {
+			if p.dns01 || p.request != nil {
+				for _, d := range p.domains {
+					exempt[strings.ToLower(d.Hostname)] = true
+				}
+			}
+		}
+		m.verifier.setExempt(exempt)
+	}
 	for _, p := range plans {
 		c, have := byID[p.id]
 		valid := have && len(c.CertPEM) > 0 && now.Before(c.NotAfter)
@@ -400,24 +449,23 @@ func (m *Manager) Sync(ctx context.Context) error {
 		if p.request != nil && now.Before(p.request.RetryAt) {
 			continue
 		}
-		// DNS-01 validates ownership through TXT records and does not need A/AAAA.
-		if !p.dns01 && p.request == nil && len(p.domains) > 0 && m.cfg.CheckDomainDNS != nil {
-			custom := false
-			for _, d := range p.domains {
-				custom = custom || !d.UsesPlatformCertificate()
-			}
-			if custom {
-				check, err := m.cfg.CheckDomainDNS(ctx, p.name)
-				if err != nil || check == nil || check.Status != "ok" {
-					msg := "DNS verification could not complete; recheck DNS before requesting a certificate."
-					if check != nil {
-						msg = check.Message
-					}
-					if !o.valid {
-						m.setStatus(ctx, p.domains, "waiting_dns", msg)
-					}
-					continue
+		// DNS-01 validates ownership through TXT records and does not need A/AAAA. The gate
+		// only reads the verifier's result; checks run outside syncMu.
+		if !p.dns01 && p.request == nil && m.verifier != nil && customPlan(p) {
+			st := m.verifier.state(p.name, p.domains)
+			switch {
+			case st.Passing():
+			case !o.valid:
+				msg := "Waiting for the first DNS check; it runs automatically within seconds."
+				if st != nil {
+					msg = st.Message
 				}
+				m.setStatus(ctx, p.domains, "waiting_dns", msg)
+				continue
+			case st != nil && st.Status != core.DomainDNSVerifying:
+				// A still valid certificate always renews: blocking it on our DNS view (another
+				// CDN, a stale AAAA we cannot see the CA's side of) would let it expire.
+				m.verifier.renewalWarning(ctx, p, o.notAfter, st)
 			}
 		}
 		if !m.mayOrder(p.id, o.org(), o.renewal, now) {

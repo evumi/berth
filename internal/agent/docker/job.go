@@ -104,7 +104,9 @@ func validateJob(req *agentpb.RunJob) error {
 // jobCreateOptions derives a job container's create options from createOptions, so it gets the
 // same hardening (dropped capabilities, no-new-privileges, pids limit, memory, CPU, runtime,
 // log rotation), then makes it a job: berth.job label, no berth.instance, no restart.
-func jobCreateOptions(req *agentpb.RunJob, runtime string) client.ContainerCreateOptions {
+//
+// rc is the agent resolver for the job's network (Options.Resolver); nil keeps Docker's.
+func jobCreateOptions(req *agentpb.RunJob, runtime string, rc *ContainerResolver) client.ContainerCreateOptions {
 	c := proto.Clone(req.GetContainer()).(*agentpb.RunContainer)
 	c.InstanceId, c.ContainerPort, c.NetworkAliases, c.Volumes, c.ExternalPorts = "", 0, nil, nil, nil
 	c.Name = JobContainerName(req.GetRunId())
@@ -122,6 +124,7 @@ func jobCreateOptions(req *agentpb.RunJob, runtime string) client.ContainerCreat
 		grace = defaultJobGrace
 	}
 	opts.Config.StopTimeout = &grace
+	withResolver(&opts, rc)
 	return opts
 }
 
@@ -203,7 +206,7 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 		}
 		runtime = RuntimeGVisor
 	}
-	opts := jobCreateOptions(req, runtime)
+	opts := jobCreateOptions(req, runtime, r.containerDNS(ctx, c.GetNetwork()))
 	for k, v := range r.extra {
 		opts.Config.Labels[k] = v
 	}

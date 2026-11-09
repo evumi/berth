@@ -35,20 +35,35 @@ const (
 
 type kvEntry struct {
 	backend, user, password, prefix string
+	// redis: a Valkey with several members; connections follow the master the environment's
+	// tracker reports, backend (the recorded primary) standing in until a probe answers.
+	redis *redisProbe
 }
 
 func newKVEntry(k *agentpb.EnvKV) *kvEntry {
 	if k == nil {
 		return nil
 	}
-	return &kvEntry{backend: k.GetBackend(), user: k.GetUser(), password: k.GetPassword(), prefix: k.GetPrefix()}
+	return &kvEntry{backend: k.GetBackend(), user: k.GetUser(), password: k.GetPassword(), prefix: k.GetPrefix(),
+		redis: newRedisProbe(k.GetMembers(), k.GetProbe())}
 }
 
+// ready reports whether the Valkey can be reached at all (it may not be running yet).
+func (a *kvEntry) ready() bool { return a.backend != "" || a.redis != nil }
+
+// same reports whether open connections may stay. With members, a new recorded primary or new
+// probe credentials change nothing for clients: the tracker already moved them.
 func (a *kvEntry) same(b *kvEntry) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return *a == *b
+	if a.user != b.user || a.password != b.password || a.prefix != b.prefix || (a.redis == nil) != (b.redis == nil) {
+		return false
+	}
+	if a.redis != nil {
+		return a.redis.sameMembers(b.redis)
+	}
+	return a.backend == b.backend
 }
 
 func validateKV(e *agentpb.EnvConfig) error {
@@ -72,7 +87,7 @@ func validateKV(e *agentpb.EnvConfig) error {
 	if u == "" || len(u) > 128 || strings.ContainsAny(u, " \t\r\n") || k.GetPassword() == "" {
 		return fmt.Errorf("config: environment %s: kv user and password required", e.GetEnvId())
 	}
-	return nil
+	return validateMembers(e.GetEnvId(), "kv", k.GetMembers())
 }
 
 // KVURL is host:port of the KV proxy on a network ("" when nothing listens there).
@@ -128,7 +143,7 @@ func (s *Server) dialKV(ctx context.Context, addr string) (net.Conn, error) {
 	if s.cfg.KVDial != nil {
 		return s.cfg.KVDial(ctx, addr)
 	}
-	d := net.Dialer{Timeout: 5 * time.Second}
+	d := net.Dialer{Timeout: 5 * time.Second, KeepAliveConfig: tcpKeepAlive}
 	return d.DialContext(ctx, "tcp", addr)
 }
 
@@ -141,7 +156,11 @@ func (s *Server) proxyKV(c net.Conn, network string) {
 	if ok {
 		kv = s.envs[id].kv
 	}
-	if s.closed || kv == nil || kv.backend == "" || len(s.kvConns[id]) >= maxKVConnsPerEnv {
+	var mt *masterTracker
+	if kv != nil && kv.redis != nil {
+		mt = s.trackers[kvTrackerKey(id)]
+	}
+	if s.closed || kv == nil || !kv.ready() || kv.redis != nil && mt == nil || len(s.kvConns[id]) >= maxKVConnsPerEnv {
 		s.mu.Unlock()
 		_ = c.Close()
 		return
@@ -160,18 +179,40 @@ func (s *Server) proxyKV(c net.Conn, network string) {
 		s.mu.Unlock()
 		_ = c.Close()
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	b, err := s.dialKV(ctx, kv.backend)
-	cancel()
-	if err != nil {
-		s.cfg.Log.Debug("kv proxy dial", "environment", id, "err", err)
-		return
+	tuneTCP(c)
+	var b net.Conn
+	if mt != nil {
+		// The cached master, never a probe on accept; with none, wait up to the hold.
+		conn, a, ok := s.connectMaster(mt, s.dialKV)
+		if !ok {
+			return
+		}
+		if !mt.register(c, a) {
+			_ = conn.Close()
+			return
+		}
+		defer mt.unregister(c, a)
+		b = conn
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := s.dialKV(ctx, kv.backend)
+		cancel()
+		if err != nil {
+			s.cfg.Log.Debug("kv proxy dial", "environment", id, "err", err)
+			return
+		}
+		b = conn
 	}
 	defer b.Close()
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(b, c); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(c, b); done <- struct{}{} }()
-	<-done // either side ended: close both (the deferred closes end the other copy)
+	tuneTCP(b)
+	// The entry may have changed while dialling: Apply closed the registered client then.
+	s.mu.Lock()
+	_, still := s.kvConns[id][c]
+	s.mu.Unlock()
+	if !still {
+		return
+	}
+	pipe(c, b) // either side ended: close both (the deferred closes end the other copy)
 }
 
 func (s *Server) closeKVConnsLocked(id string) {
@@ -228,8 +269,10 @@ func (s *Server) serveKV(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	id, e, err := s.authLocked(r, tok)
 	var kv *kvEntry
+	var mt *masterTracker
 	if err == nil {
 		kv = e.kv
+		mt = s.trackers[kvTrackerKey(id)]
 	}
 	s.mu.RUnlock()
 	switch {
@@ -242,7 +285,7 @@ func (s *Server) serveKV(w http.ResponseWriter, r *http.Request) {
 	case kv == nil:
 		kvErr(w, http.StatusNotFound, "capability_disabled", "kv is not enabled for this project")
 		return
-	case kv.backend == "":
+	case !kv.ready():
 		kvErr(w, http.StatusServiceUnavailable, "unavailable", "the project's Valkey is not running yet; retry shortly")
 		return
 	}
@@ -276,7 +319,7 @@ func (s *Server) serveKV(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	conn, err := s.kvConn(ctx, kv)
+	conn, err := s.kvConn(ctx, kv, mt)
 	if err != nil {
 		kvErr(w, http.StatusBadGateway, "unavailable", "the project's Valkey did not answer")
 		return
@@ -320,16 +363,29 @@ type kvClient interface {
 	Close() error
 }
 
-func (s *Server) kvConn(ctx context.Context, kv *kvEntry) (kvClient, error) {
+// kvConn connects /v1/kv to the environment's Valkey: its backend, or with members the master
+// the tracker caches (waiting up to the hold for one).
+func (s *Server) kvConn(ctx context.Context, kv *kvEntry, mt *masterTracker) (kvClient, error) {
+	backend := kv.backend
+	if kv.redis != nil {
+		if mt == nil {
+			return nil, errNoMaster
+		}
+		a, err := s.master(ctx, mt)
+		if err != nil {
+			return nil, err
+		}
+		backend = a.String()
+	}
 	var c *valkey.Conn
 	var err error
 	if s.cfg.KVDial != nil {
-		nc, derr := s.cfg.KVDial(ctx, kv.backend)
+		nc, derr := s.cfg.KVDial(ctx, backend)
 		if derr != nil {
 			return nil, derr
 		}
 		c = valkey.NewConn(ctx, nc)
-	} else if c, err = valkey.Dial(ctx, kv.backend); err != nil {
+	} else if c, err = valkey.Dial(ctx, backend); err != nil {
 		return nil, err
 	}
 	if err := c.Auth(kv.user, kv.password); err != nil {

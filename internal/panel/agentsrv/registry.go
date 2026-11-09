@@ -77,11 +77,17 @@ type conn struct {
 	isolation    bool
 	isolationErr string
 	caps         Capabilities
-	nodeID       string
-	mu           sync.Mutex // grpc streams forbid concurrent Send
-	stream       agentpb.AgentService_ConnectServer
-	done         chan struct{}
-	cancel       context.CancelFunc
+	// legacy: the latest Heartbeat.legacy_resolvers on this connection (Registry.mu); nil
+	// until its first heartbeat, so a fresh connection is never read as "no legacy containers".
+	legacy     []*agentpb.LegacyResolverEnv
+	legacySeen bool
+	// dataplane: the latest Hello/Heartbeat.dataplane (Registry.mu); nil: none reported.
+	dataplane *agentpb.DataplaneStatus
+	nodeID    string
+	mu        sync.Mutex // grpc streams forbid concurrent Send
+	stream    agentpb.AgentService_ConnectServer
+	done      chan struct{}
+	cancel    context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -364,6 +370,12 @@ type Capabilities struct {
 	RuntimeHealthRecovery bool
 	// DuckDBWriterCheck: verifies RunContainer.required_writer against the image label.
 	DuckDBWriterCheck bool
+	// DBForwarder: forwards east-west traffic and replicated Redis itself (ProxiedService.redis,
+	// ARCHITECTURE §11 "Agent forwarder").
+	DBForwarder bool
+	// DBForwarderExternalTLS: the forwarder runs in the dataplane process and serves a
+	// replicated Redis's external TLS port (RedisRoute.external).
+	DBForwarderExternalTLS bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -384,6 +396,41 @@ func (r *Registry) SupportsExtraPorts(nodeID string) bool { return r.Capabilitie
 // (ProxiedService.instance) in proxy containers of their own.
 func (r *Registry) SupportsInstanceProxies(nodeID string) bool {
 	return r.Capabilities(nodeID).InstanceProxies
+}
+
+// SupportsDBForwarder reports whether the node's connected agent advertised Hello.db_forwarder.
+func (r *Registry) SupportsDBForwarder(nodeID string) bool {
+	return r.Capabilities(nodeID).DBForwarder
+}
+
+// SupportsDBForwarderExternalTLS reports whether the node's connected agent serves replicated
+// Redis external TLS ports in its dataplane (Hello.db_forwarder_external_tls).
+func (r *Registry) SupportsDBForwarderExternalTLS(nodeID string) bool {
+	return r.Capabilities(nodeID).DBForwarderExternalTLS
+}
+
+// DataplaneDown reports whether the node's connected agent last said its dataplane does not
+// answer (or cannot serve). Its forwarded connections may still be open, but no route change
+// reaches them, so nothing should be moved onto it meanwhile.
+func (r *Registry) DataplaneDown(nodeID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	return c != nil && c.caps.DBForwarderExternalTLS && c.dataplane != nil && !c.dataplane.GetUp()
+}
+
+// LegacyResolvers returns the environments the node's current connection last reported with
+// containers created before the agent resolver (Heartbeat.legacy_resolvers). known is false
+// when the node is not connected or has not sent a heartbeat on this connection yet: callers
+// must then assume legacy containers may exist.
+func (r *Registry) LegacyResolvers(nodeID string) (envs []*agentpb.LegacyResolverEnv, known bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil || !c.legacySeen {
+		return nil, false
+	}
+	return c.legacy, true
 }
 
 // Send delivers cmd to the node and waits for the matching CommandResult. A request id is
@@ -610,6 +657,11 @@ func (r *Registry) recordHeartbeat(ctx context.Context, nodeID string, hb *agent
 	r.heartbeat[nodeID] = hb
 	if c := r.conns[nodeID]; c != nil {
 		c.isolation, c.isolationErr = hb.GetIsolation(), hb.GetIsolationError()
+		// A heartbeat whose agent could not list its containers says nothing about them.
+		c.legacy, c.legacySeen = hb.GetLegacyResolvers(), !hb.GetLegacyResolversUnknown()
+		if dp := hb.GetDataplane(); dp != nil {
+			c.dataplane = dp
+		}
 	}
 	r.mu.Unlock()
 	at := time.Unix(hb.GetAtUnix(), 0)

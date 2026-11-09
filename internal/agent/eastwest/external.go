@@ -39,6 +39,10 @@ const (
 
 // ExternalRule is one external port to filter.
 type ExternalRule struct {
+	// Host: the port is the dataplane's own TLS listener (no container, no DNAT): only the
+	// INPUT chain matches it, and allowed sources are accepted there, so a host firewall in
+	// INPUT does not close a port Docker's DNAT used to route around it.
+	Host          bool
 	Bridge        string // the container's network interface
 	HostPort      uint16
 	ContainerPort uint16
@@ -88,7 +92,7 @@ func (d DockerAPI) ListExternal(ctx context.Context) ([]ExternalContainer, error
 }
 
 // renderExternal appends the external chains' rules for one family.
-func renderExternal(w func(string, ...any), rules []ExternalRule, is4 bool) error {
+func renderExternal(w func(string, ...any), rules []ExternalRule, bridges []string, is4 bool) error {
 	rs := append([]ExternalRule(nil), rules...)
 	sort.Slice(rs, func(i, j int) bool {
 		if rs[i].HostPort != rs[j].HostPort {
@@ -97,12 +101,18 @@ func renderExternal(w func(string, ...any), rules []ExternalRule, is4 bool) erro
 		return rs[i].Bridge < rs[j].Bridge
 	})
 	for _, r := range rs {
-		if !ifaceRE.MatchString(r.Bridge) {
+		if !r.Host && !ifaceRE.MatchString(r.Bridge) {
 			return fmt.Errorf("bridge name %q", r.Bridge)
 		}
 	}
 	for _, chain := range []string{ChainExternal, ChainExternalInput} {
 		for _, r := range rs {
+			if r.Host {
+				if chain == ChainExternalInput && r.HostPort != 0 {
+					renderHostExternal(w, r, bridges, is4)
+				}
+				continue
+			}
 			if r.HostPort == 0 || r.ContainerPort == 0 || (len(r.Allow) == 0 && !r.Closed) {
 				continue
 			}
@@ -123,6 +133,33 @@ func renderExternal(w func(string, ...any), rules []ExternalRule, is4 bool) erro
 		}
 	}
 	return nil
+}
+
+// renderHostExternal writes a dataplane listener's INPUT rules: from a Berth bridge, nothing
+// here (BERTH-ISOLATION-INPUT, jumped to after this chain, drops a container dialling the host);
+// from anywhere else, allowed ranges (every address when the list is empty) accepted, the rest
+// dropped.
+func renderHostExternal(w func(string, ...any), r ExternalRule, bridges []string, is4 bool) {
+	match := fmt.Sprintf("! -i lo -p tcp --dport %d", r.HostPort)
+	for _, b := range bridges {
+		w("-A %s -i %s -p tcp --dport %d -j RETURN", ChainExternalInput, b, r.HostPort)
+	}
+	if r.Closed {
+		w("-A %s %s -j DROP", ChainExternalInput, match)
+		return
+	}
+	if len(r.Allow) == 0 {
+		w("-A %s %s -j ACCEPT", ChainExternalInput, match)
+		return
+	}
+	allow := append([]netip.Prefix(nil), r.Allow...)
+	sort.Slice(allow, func(i, j int) bool { return allow[i].String() < allow[j].String() })
+	for _, p := range allow {
+		if p.Addr().Is4() == is4 {
+			w("-A %s -s %s %s -j ACCEPT", ChainExternalInput, p.Masked(), match)
+		}
+	}
+	w("-A %s %s -j DROP", ChainExternalInput, match)
 }
 
 // externalState is the persisted allowlist overrides (SetExternalAllowlist): the container's
@@ -341,9 +378,11 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 	// INPUT chain matches the port alone, so the rules of a stale (stopped) container must not
 	// sit in front of, or next to, those of the container that holds the port now. A running
 	// container wins, then one about to be created, then the newest stopped one (whose rules
-	// must exist before Docker restarts it).
+	// must exist before Docker restarts it). The dataplane's own listener comes after a
+	// running or pending container (which owns the port then: Docker's DNAT reaches it first)
+	// and before a stopped one.
 	type owner struct {
-		rank    int // 0 running, 1 pending, 2 stopped
+		rank    int // 0 running, 1 pending, 2 dataplane listener, 3 stopped
 		created int64
 		rules   []ExternalRule
 	}
@@ -386,7 +425,7 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 		if o, ok := m.extOverride[c.ID]; ok && samePorts(o, c.Specs) {
 			specs = o
 		}
-		rank := 2
+		rank := 3
 		if c.Running {
 			rank = 0
 		}
@@ -395,6 +434,11 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 	for inst, p := range m.extPending {
 		if !present[inst] {
 			add(p.network, p.specs, 1, 0)
+		}
+	}
+	for _, r := range append(append([]ExternalRule(nil), m.fwd.extRules...), m.fwd.extClosing...) {
+		if cur := byPort[r.HostPort]; cur == nil || cur.rank > 2 {
+			byPort[r.HostPort] = &owner{rank: 2, rules: []ExternalRule{r}}
 		}
 	}
 	var out []ExternalRule
