@@ -78,10 +78,35 @@ configuration automatically repairs a failed database or establishes cross-regio
 
 ## Data and resources
 
-This release pins DB-IP Country Lite **2026-11**, with the archive and expanded-file SHA-256
-checked separately. The archive is downloaded from the fixed official HTTPS URL, with no
-redirects; both compressed and expanded streams have a 32 MiB cap and HTTP has a two-minute
-limit. No caller-supplied URL, executable, account, API key or additional inbound port is needed.
+DB-IP Country Lite is published monthly, as `dbip-country-lite-YYYY-MM.mmdb.gz` under
+`https://download.db-ip.com/free/`. An ingress node serves the newest month it could fetch:
+
+- it asks for the current month (UTC), then the month before (a month's file appears some
+  days into it), and only for months newer than the database it already has;
+- a node with no database at all ends with the pinned month, **2026-11**
+  (`core.GeoDatabaseVersion`), which is never passed over for an older one;
+- a node serving a month before the current one asks again once a day. When nothing newer can
+  be had it **keeps the database it has** and keeps answering lookups; the agent logs a
+  warning, and once the node is two or more months behind its status carries
+  `GeoIP database update failed (<class>); still serving dbip-country-lite-YYYY-MM` while
+  staying `ready`. One month behind because the current month is not published yet is not
+  reported;
+- a restarted node loads the newest file on disk first and looks for a newer month afterwards,
+  so lookups do not wait for the download host.
+
+Integrity differs by month, because the publisher offers no checksums:
+
+- the pinned month's archive and expanded file are each checked against the SHA-256 built
+  into the release, as before;
+- any later month is accepted only from that fixed HTTPS host, without redirects, when it is
+  a structurally valid MaxMind DB (`Verify`), was built no earlier than the pinned month and
+  not in the future, and answers a two-letter country for a well-known public address. It is
+  **not** checked against a checksum. The file is data, mapped read-only; a wrong one can
+  misroute between a service's own regions and mislabel `X-Berth-Client-Country`, nothing
+  else.
+
+Both compressed and expanded streams have a 32 MiB cap and HTTP has a two-minute limit. No
+caller-supplied URL, executable, account, API key or additional inbound port is needed.
 The official dataset is licensed CC BY 4.0; retain [DB-IP attribution](https://db-ip.com) in
 pages that display/use its results. The plugin page includes the attribution.
 
@@ -98,11 +123,15 @@ cached data. Re-enable verifies and reuses it; restart restores locally saved de
 Incomplete downloads never replace the active file. Generation checks prevent cancelled work
 from re-enabling a disabled plugin; reader swaps/unmapping are synchronized with lookups.
 
-Dataset versions and checksums are pinned in `internal/core/geo.go` and the reader's expanded
-checksum. A future data update must update and verify these pins and ship compatible agents;
-this version **does not fetch an unverified latest monthly database automatically**. The publisher
-must include DB-IP attribution. During a version upgrade, keep the plugin off until all ingress
-agents support the panel's pinned version; normal service routing remains available.
+`Version` in the node's status and in `SetGeoIP` stays `core.GeoDatabaseVersion`: it names
+the dataset the panel and the agents agree on, not the month a node serves. The month is the
+`database` field of the heartbeat's geo status (`dbip-country-lite-2026-12`; older agents omit
+it), next to `loaded_at_unix`. Moving the pinned month still means updating
+`internal/core/geo.go` and the reader's expanded checksum and shipping compatible agents; it
+is no longer needed for nodes to get newer data. The publisher must include DB-IP
+attribution. During a version upgrade that changes the pinned month, keep the plugin off until
+all ingress agents support the panel's version; normal service routing remains available.
+Files of months older than the one serving are removed once the newer one is in place.
 
 On an Apple M4 Max, three warm microbenchmark runs measured country lookup at approximately
 0.51–0.80 µs (24 B / 2 allocations per query), and selection among 24 backends at approximately

@@ -190,6 +190,10 @@ type SystemStore interface {
 	// VolumeScopes are every (org, service, environment) whose volumes may exist: services not
 	// being deleted, with each environment of their project that keeps its data.
 	VolumeScopes(ctx context.Context) ([]DeployScope, error)
+	// PendingServiceMigrations are the migrations with work left, across orgs (the orchestrator
+	// resumes and cleans up per node): those still moving, and the done ones whose source
+	// volumes are not removed yet.
+	PendingServiceMigrations(ctx context.Context) ([]core.ServiceMigration, error)
 
 	// The durable cleanup queue (core.Removal): node-local leftovers of stops, deletes and
 	// teardowns, across orgs (the orchestrator runs it per node). PutRemoval inserts or
@@ -468,6 +472,15 @@ type OrgStore interface {
 	VolumeNode(ctx context.Context, serviceID, environmentID string) (string, error)
 	// SetVolumeNode records (replaces) that node; "" forgets it.
 	SetVolumeNode(ctx context.Context, serviceID, environmentID, nodeID string) error
+	// CreateServiceMigration records a migration. One service and environment has at most one
+	// moving migration: a second is core.ErrConflict. A service or environment of another org is
+	// core.ErrNotFound.
+	CreateServiceMigration(ctx context.Context, m *core.ServiceMigration) error
+	// UpdateServiceMigration writes the migration's state, phase, reason, volumes, times and
+	// copied bytes.
+	UpdateServiceMigration(ctx context.Context, m *core.ServiceMigration) error
+	// ServiceMigrations lists the service's migrations, newest first, at most limit.
+	ServiceMigrations(ctx context.Context, serviceID string, limit int) ([]core.ServiceMigration, error)
 	// DBMembers lists a clustered database's members in the environment by ordinal.
 	DBMembers(ctx context.Context, serviceID, environmentID string) ([]core.DBMember, error)
 	// PutDBMember creates or replaces member m.Ordinal (node and role).

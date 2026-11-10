@@ -47,6 +47,9 @@ type Config struct {
 	// OfflineGrace is how long a node may stay disconnected before the services with live
 	// instances on it are redeployed elsewhere (default 2 min; negative disables; P1).
 	OfflineGrace time.Duration
+	// FailoverHoldUntil keeps ResumeFailovers from failing a node over before that time (zero:
+	// no hold): a restored panel waits for its nodes to find it (disaster.ClaimRestoreHold).
+	FailoverHoldUntil time.Time
 	// Timeouts per step (defaults: build 60 min, pull 15 min, run 5 min, routes 2 min).
 	BuildTimeout, PullTimeout, RunTimeout, RouteTimeout time.Duration
 	// RouteRetry is the pause between route re-pushes while an ingress node has not confirmed
@@ -84,6 +87,16 @@ type Config struct {
 	RecoverWindow      time.Duration
 	// RuntimeHealthInterval is the ongoing probe cadence (default 15s; negative disables).
 	RuntimeHealthInterval time.Duration
+	// MigrationRetention is how long a migrated service's volumes stay on the node it left
+	// (default 72 h); MigrationSweep is how often the due ones are removed (default 10 min;
+	// negative disables).
+	MigrationRetention time.Duration
+	MigrationSweep     time.Duration
+	// OfflineResumeWait is how long a take-offline interrupted by a panel restart waits for
+	// the node and a destination worker to reconnect before it is marked failed (default 5 min).
+	OfflineResumeWait time.Duration
+	// ProgressInterval is how often a migration's row follows its volume copy (default 5 s).
+	ProgressInterval time.Duration
 	// ForwarderInterval is the cadence of the replicated Redis forwarder pass (retiring HAProxy
 	// proxies the agents no longer need, restoring them after a rollback; default 30s,
 	// negative disables).
@@ -144,6 +157,18 @@ func (c *Config) defaults() {
 	}
 	if c.RuntimeHealthInterval == 0 {
 		c.RuntimeHealthInterval = 15 * time.Second
+	}
+	if c.MigrationRetention <= 0 {
+		c.MigrationRetention = 72 * time.Hour
+	}
+	if c.OfflineResumeWait <= 0 {
+		c.OfflineResumeWait = 5 * time.Minute
+	}
+	if c.ProgressInterval <= 0 {
+		c.ProgressInterval = 5 * time.Second
+	}
+	if c.MigrationSweep == 0 {
+		c.MigrationSweep = 10 * time.Minute
 	}
 	if c.ForwarderInterval == 0 {
 		c.ForwarderInterval = 30 * time.Second
@@ -330,6 +355,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	for ctx.Err() == nil {
 		if err := o.RecoverNodeOffline(ctx); err != nil {
 			o.log.Warn("recover interrupted node moves", "err", err)
+		} else if err := o.RecoverServiceMigrations(ctx); err != nil {
+			o.log.Warn("recover interrupted service migrations", "err", err)
 		} else if err := o.ResumeFailovers(ctx); err != nil {
 			o.log.Warn("resume offline node failovers", "err", err)
 		} else {
@@ -354,7 +381,8 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(6)
+	rec.Add(7)
+	go func() { defer rec.Done(); o.migrationLoop(ctx) }()
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
 	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()
 	go func() { defer rec.Done(); o.cleanupLoop(ctx) }()

@@ -19,6 +19,14 @@ const Protocol = 2
 const MaxProfiles = 32
 const MaxMessage = 4 << 20
 
+// ResponseTransactions is how many inspected requests the engine keeps while their responses
+// are awaited (response_headers), for a plugin memory budget in MiB. The engine sizes itself
+// with it (from GOMEMLIMIT, which the agent sets from the budget) and the agent admits no more
+// than it, so the two agree without a round trip. A kept transaction of a request without a
+// body is about 70 KiB, so budget/2 of them are a few percent of the budget; the floor is the
+// fixed limit this replaced, so no budget keeps fewer than before.
+func ResponseTransactions(memoryMB int) int { return min(max(memoryMB/2, 128), 2048) }
+
 type Hello struct {
 	Protocol int    `json:"protocol"`
 	Version  string `json:"version"`

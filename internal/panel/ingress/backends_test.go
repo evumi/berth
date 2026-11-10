@@ -530,3 +530,49 @@ func TestCheckBudgetExhausted(t *testing.T) {
 		t.Fatalf("%d unchecked, state %s: %+v", unchecked, r.Backend, r.Instances)
 	}
 }
+
+// With deployment regions a service may run on one node only. The records of a new ingress say
+// how the node relates to where each service runs, so an operator does not point a hostname to
+// an ingress in another region without knowing every request then crosses regions.
+func TestRecordsSayWhereTheServiceRuns(t *testing.T) {
+	m, st, _ := fixture(t)
+	meshNodes(t, st)
+	ctx := context.Background()
+	if err := st.System().SetNodeRegion(ctx, "worker", "hk"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().SetNodeRegion(ctx, "other", "us"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "hk2", Name: "hk-2", Worker: true, PublicIP: "203.0.113.30", BackendIP: "100.64.0.3", Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().SetNodeRegion(ctx, "hk2", "hk"); err != nil {
+		t.Fatal(err)
+	}
+	app(t, st, "o1", "here", "here.example.com", false, nil, instanceSpec{"i_here", "worker", "100.64.0.2:32001"})
+	app(t, st, "o1", "near", "near.example.com", false, nil, instanceSpec{"i_near", "hk2", "100.64.0.3:32002"})
+	app(t, st, "o1", "far", "far.example.com", false, nil, instanceSpec{"i_far", "other", "100.64.0.1:32003"})
+	promoted(t, m)
+	v, err := m.View(ctx, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{"here.example.com": "local", "near.example.com": "region", "far.example.com": "remote", "panel.example.com": ""} {
+		r, _ := backendOf(v, host)
+		if r.Host == "" || r.Placement != want {
+			t.Errorf("%s: placement %q, want %q (runs on %v)", host, r.Placement, want, r.RunsOn)
+		}
+		if r.RunsOn == nil {
+			t.Errorf("%s: runs_on is null", host)
+		}
+	}
+	far, _ := backendOf(v, "far.example.com")
+	if len(far.RunsOn) != 1 || !strings.Contains(far.RunsOn[0], "(us)") {
+		t.Fatalf("far runs on %v", far.RunsOn)
+	}
+	// Remote is information, not a verdict: the hostname stays switchable when it is served.
+	if _, switchable := backendOf(v, "far.example.com"); !switchable {
+		t.Fatal("a served hostname of a service in another region was blocked")
+	}
+}

@@ -76,8 +76,11 @@ func newFixtureCfg(t *testing.T, app http.Handler, mod func(*agentpb.EdgeHost), 
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = f.edge.Serve(ctx, ln) }()
+	served := make(chan struct{})
+	go func() { defer close(served); _ = f.edge.Serve(ctx, ln) }()
+	// Wait for the edge to stop: it saves its cache on the way out, into a directory the
+	// test removes afterwards.
+	t.Cleanup(func() { cancel(); <-served })
 	f.url = "http://" + ln.Addr().String()
 	return f
 }

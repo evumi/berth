@@ -11,6 +11,7 @@ import (
 	"io"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -22,11 +23,17 @@ import (
 
 const (
 	volumeChunkLimit = 1 << 20
-	volumeMoveLimit  = 30 * time.Minute
+	// volumeStallLimit ends a transfer in which no chunk moved for this long (from the source,
+	// or on to the target; also while the agents attach, and while they verify after the last
+	// chunk). There is no limit on the whole transfer: a large volume takes hours, and only a
+	// transfer that stopped moving is one that will not finish.
+	volumeStallLimit = 10 * time.Minute
 	// volumeReauthInterval is how often a volume stream re-verifies its node (certificate still
 	// on record, node not removed) after the attachment check: revocation mid-transfer is rare
 	// and a store read per 1 MiB chunk made a 10 GiB move ten thousand reads.
 	volumeReauthInterval = 30 * time.Second
+	// volumeHeaderLimit bounds a SendVolume stream that has not named its transfer yet.
+	volumeHeaderLimit = time.Minute
 )
 
 // VolumeMove describes the archive verified by the panel and both agents.
@@ -47,7 +54,12 @@ type volumeTransfer struct {
 	chunks chan *agentpb.VolumeChunk // unbuffered: backpressure bounds archive memory
 	sent   chan VolumeMove
 	recv   chan struct{}
+	// moved is when a chunk last moved (UnixNano), delivered the archive bytes the target got.
+	moved     atomic.Int64
+	delivered atomic.Int64
 }
+
+func (t *volumeTransfer) touch() { t.moved.Store(time.Now().UnixNano()) }
 
 // MoveVolume copies a stopped service's volume without deleting the source. The caller must
 // derive volume and labels from scoped server-side records and keep its writers stopped.
@@ -66,9 +78,8 @@ func (s *Server) MoveVolume(ctx context.Context, fromNode, toNode, volume string
 	if !from.caps.VolumeTransfer || !to.caps.VolumeTransfer {
 		return VolumeMove{}, errors.New("volume move requires volume transfer support on both nodes")
 	}
-	deadlineCtx, deadlineCancel := context.WithTimeout(ctx, volumeMoveLimit)
-	defer deadlineCancel()
-	transferCtx, cancel := context.WithCancelCause(deadlineCtx)
+	// No deadline: the caller's ctx cancels, and the stall check below ends a stuck transfer.
+	transferCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(context.Canceled)
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
@@ -79,6 +90,7 @@ func (s *Server) MoveVolume(ctx context.Context, fromNode, toNode, volume string
 	t := &volumeTransfer{ctx: transferCtx, cancel: cancel, from: fromNode, to: toNode,
 		token: sha256.Sum256([]byte(token)), chunks: make(chan *agentpb.VolumeChunk),
 		sent: make(chan VolumeMove, 1), recv: make(chan struct{}, 1)}
+	t.touch()
 	s.volumeMu.Lock()
 	if s.volumes == nil {
 		s.volumes = make(map[string]*volumeTransfer)
@@ -124,10 +136,31 @@ func (s *Server) MoveVolume(ctx context.Context, fromNode, toNode, volume string
 	var proofs []VolumeMove
 	var streamed VolumeMove
 	sent, recv := t.sent, t.recv
+	stall := s.volumeStall
+	if stall <= 0 {
+		stall = volumeStallLimit
+	}
+	tick := time.NewTicker(min(time.Second, max(stall/4, time.Millisecond)))
+	defer tick.Stop()
+	progress, reported := core.VolumeProgress(ctx), int64(0)
+	report := func() {
+		if n := t.delivered.Load(); progress != nil && n != reported {
+			reported = n
+			progress(n)
+		}
+	}
+	// The last chunks may arrive between two ticks.
+	defer report()
 	for len(proofs) < 2 || sent != nil || recv != nil {
 		select {
 		case <-transferCtx.Done():
 			return VolumeMove{}, fmt.Errorf("volume move: %w", context.Cause(transferCtx))
+		case <-tick.C:
+			report()
+			if idle := time.Since(time.Unix(0, t.moved.Load())); idle >= stall {
+				return VolumeMove{}, fmt.Errorf("volume move: no data moved for %s after %d bytes: %w", stall, t.delivered.Load(), core.ErrVolumeStalled)
+			}
+			continue
 		case <-from.done:
 			return VolumeMove{}, fmt.Errorf("volume source disconnected: %w", ErrNodeOffline)
 		case <-to.done:
@@ -206,9 +239,8 @@ func (s *Server) attachVolume(ctx context.Context, id, token string, source bool
 
 // volumeRPC allows returning on hub cancellation even while gRPC flow control blocks Send or
 // Recv. Returning the handler cancels its transport context, releasing the one I/O worker.
+// It sets no deadline: an attached stream ends with its transfer (MoveVolume's stall check).
 func volumeRPC(ctx context.Context, run func(context.CancelCauseFunc) error) error {
-	ctx, timeout := context.WithTimeout(ctx, volumeMoveLimit)
-	defer timeout()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(context.Canceled)
 	done := make(chan error, 1)
@@ -229,7 +261,12 @@ func (s *Server) SendVolume(stream agentpb.AgentService_SendVolumeServer) error 
 		return err
 	}
 	return volumeRPC(stream.Context(), func(cancel context.CancelCauseFunc) (err error) {
+		// Not attached to a transfer yet, so nothing else ends a stream that sends no header.
+		header := time.AfterFunc(volumeHeaderLimit, func() {
+			cancel(status.Error(codes.DeadlineExceeded, "volume header not received"))
+		})
 		first, err := stream.Recv()
+		header.Stop()
 		if err != nil {
 			return status.Error(codes.InvalidArgument, "volume header required")
 		}
@@ -292,6 +329,7 @@ func (s *Server) SendVolume(stream agentpb.AgentService_SendVolumeServer) error 
 			}
 			_, _ = h.Write(chunk.Data)
 			size += int64(len(chunk.Data))
+			t.touch()
 			select {
 			case t.chunks <- chunk:
 			case <-t.ctx.Done():
@@ -334,6 +372,8 @@ func (s *Server) ReceiveVolume(req *agentpb.ReceiveVolumeRequest, stream agentpb
 				if err := stream.Send(chunk); err != nil {
 					return err
 				}
+				t.delivered.Add(int64(len(chunk.Data)))
+				t.touch()
 				if chunk.Eof {
 					t.recv <- struct{}{}
 					return nil

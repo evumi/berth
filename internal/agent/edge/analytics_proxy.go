@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/panel/outbound"
@@ -20,19 +21,30 @@ const (
 	analyticsScriptPath = "/_berth/a/script.js"
 	analyticsEventPath  = "/_berth/a/event"
 
-	analyticsScriptTTL   = time.Hour
-	analyticsRetryAfter  = time.Minute // after a failed script fetch
-	maxAnalyticsScript   = 1 << 20
-	maxAnalyticsEvent    = 64 << 10
-	maxAnalyticsEvents   = 64 // beacons forwarded at once, edge-wide
-	analyticsUpstreamTTL = 10 * time.Second
+	analyticsScriptTTL  = time.Hour
+	analyticsRetryAfter = time.Minute // after a failed script fetch
+	maxAnalyticsScript  = 1 << 20
+	maxAnalyticsEvent   = 64 << 10
+	maxAnalyticsEvents  = 64 // beacons forwarded at once, edge-wide
+	// maxAnalyticsEventsPerHost is one hostname's share of them: a site whose beacons are slow
+	// to forward, or flooded, leaves three quarters of the slots to the other sites.
+	maxAnalyticsEventsPerHost = 16
+	analyticsUpstreamTTL      = 10 * time.Second
 )
 
 // analyticsUpstream fetches the provider's script (cached per URL) and forwards beacons.
 type analyticsUpstream struct {
 	client *http.Client
 	now    func() time.Time
-	events chan struct{} // maxAnalyticsEvents slots
+
+	// Beacons being forwarded: at most maxAnalyticsEvents in all and maxAnalyticsEventsPerHost
+	// per hostname. Guarded by emu.
+	emu        sync.Mutex
+	forwarding int
+	perHost    map[string]int
+	// Beacons refused for the hostname's limit and for the edge-wide one.
+	refusedHost, refusedEdge atomic.Uint64
+	warned                   atomic.Int64 // unix time of the last "busy" log line
 
 	mu      sync.Mutex
 	scripts map[string]*scriptEntry
@@ -66,7 +78,7 @@ func newAnalyticsUpstream(now func() time.Time, tr http.RoundTripper) *analytics
 	return &analyticsUpstream{
 		client:  &http.Client{Transport: tr, Timeout: analyticsUpstreamTTL},
 		now:     now,
-		events:  make(chan struct{}, maxAnalyticsEvents),
+		perHost: map[string]int{},
 		scripts: map[string]*scriptEntry{},
 	}
 }
@@ -146,6 +158,41 @@ func (a *analyticsUpstream) fetchScript(ctx context.Context, u string) ([]byte, 
 	return body, ct, nil
 }
 
+// admit takes a forwarding slot for host, or says which limit refused it ("host", "edge").
+// Nothing waits: a beacon is refused at once, so a slow provider never holds visitors'
+// connections beyond the slots it already has. The caller runs release exactly once.
+func (a *analyticsUpstream) admit(host string) (release func(), limit string) {
+	a.emu.Lock()
+	defer a.emu.Unlock()
+	if a.perHost[host] >= maxAnalyticsEventsPerHost {
+		a.refusedHost.Add(1)
+		return nil, "host"
+	}
+	if a.forwarding >= maxAnalyticsEvents {
+		a.refusedEdge.Add(1)
+		return nil, "edge"
+	}
+	a.forwarding++
+	a.perHost[host]++
+	return func() {
+		a.emu.Lock()
+		defer a.emu.Unlock()
+		a.forwarding--
+		if a.perHost[host]--; a.perHost[host] <= 0 {
+			delete(a.perHost, host) // hostnames that left the table do not accumulate
+		}
+	}, ""
+}
+
+// AnalyticsRefused counts the beacons refused because their hostname (Host) or the whole edge
+// (Edge) was already forwarding as many as it may. Totals since the process started.
+type AnalyticsRefused struct{ Host, Edge uint64 }
+
+// AnalyticsEventsRefused returns the refused-beacon counters (also on /_berth/metrics).
+func (s *Server) AnalyticsEventsRefused() AnalyticsRefused {
+	return AnalyticsRefused{Host: s.analyticsUp.refusedHost.Load(), Edge: s.analyticsUp.refusedEdge.Load()}
+}
+
 // retain drops the scripts of URLs no host uses any more.
 func (a *analyticsUpstream) retain(urls map[string]bool) {
 	a.mu.Lock()
@@ -185,14 +232,19 @@ func (s *Server) serveAnalytics(w http.ResponseWriter, r *http.Request, e *hostE
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		select {
-		case s.analyticsUp.events <- struct{}{}:
-			defer func() { <-s.analyticsUp.events }()
-		default:
+		// The routing key (no port, no trailing dot, lower case): "example.com." is the same
+		// site as "example.com" and shares its slots.
+		release, limit := s.analyticsUp.admit(hostOnly(r.Host))
+		if release == nil {
+			// At most one line a minute: this path is the one a flood takes.
+			if now, last := time.Now().Unix(), s.analyticsUp.warned.Load(); now-last >= 60 && s.analyticsUp.warned.CompareAndSwap(last, now) {
+				s.log.Warn("edge: analytics events refused, forwarding is at its limit", "host", hostKey(r), "limit", limit)
+			}
 			w.Header().Set("Cache-Control", "no-store")
 			http.Error(w, "analytics busy", http.StatusServiceUnavailable)
 			return
 		}
+		defer release()
 		s.forwardEvent(w, r, e)
 	}
 }

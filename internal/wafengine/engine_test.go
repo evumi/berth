@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -218,7 +220,7 @@ func TestResponseCapacityExpiryAndCancellation(t *testing.T) {
 		_, err := e.Inspect(context.Background(), wafwire.Request{Transaction: token, ProfileID: p.ID, Method: "GET", URI: "/", Protocol: "HTTP/1.1", Host: "example.com", Headers: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"text/html"}}})
 		return err
 	}
-	for i := 0; i < maxTransactions; i++ {
+	for i := 0; i < e.maxPending; i++ {
 		if err := request(fmt.Sprintf("%064x", i)); err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +233,7 @@ func TestResponseCapacityExpiryAndCancellation(t *testing.T) {
 	v.expires = time.Now().Add(-time.Second)
 	e.pending[token] = v
 	e.Reap()
-	if len(e.pending) != maxTransactions-1 {
+	if len(e.pending) != e.maxPending-1 {
 		t.Fatal("expiry did not release transaction")
 	}
 	if _, err := e.InspectResponse(context.Background(), wafwire.Response{Transaction: token, ProfileID: p.ID, Status: 200}); err == nil {
@@ -243,7 +245,7 @@ func TestResponseCapacityExpiryAndCancellation(t *testing.T) {
 	if _, err := e.InspectResponse(ctx, wafwire.Response{Transaction: token, ProfileID: p.ID, Status: 200}); err == nil {
 		t.Fatal("cancelled response inspected")
 	}
-	if len(e.pending) != maxTransactions-2 {
+	if len(e.pending) != e.maxPending-2 {
 		t.Fatal("cancelled transaction leaked")
 	}
 }
@@ -300,5 +302,37 @@ func TestConfigurePartialFailureAppliesGoodProfiles(t *testing.T) {
 	}
 	if len(result.Failed) != 1 || result.Failed[0].ProfileID != bad.ID {
 		t.Fatalf("response body failed = %+v, want exactly the bad profile", result.Failed)
+	}
+}
+
+// The engine keeps as many transactions for response inspection as its memory budget allows
+// (GOMEMLIMIT, set by the agent), the same number the agent admits: it used to be 128 whatever
+// the budget, so a node given more memory still refused the 129th request in flight.
+func TestResponseTransactionsFollowTheMemoryBudget(t *testing.T) {
+	old := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(old)
+	for _, tt := range []struct{ mb, want int }{{0, 128}, {64, 128}, {256, 128}, {1024, 512}, {4096, 2048}} {
+		if tt.mb == 0 {
+			debug.SetMemoryLimit(math.MaxInt64)
+		} else {
+			debug.SetMemoryLimit(int64(tt.mb) << 20)
+		}
+		if got := New("test", 1).maxPending; got != tt.want || got != wafwire.ResponseTransactions(tt.mb) {
+			t.Errorf("%d MiB: engine keeps %d transactions, want %d (agent admits %d)", tt.mb, got, tt.want, wafwire.ResponseTransactions(tt.mb))
+		}
+	}
+	debug.SetMemoryLimit(1024 << 20)
+	e := New("test", 1)
+	defer e.Close()
+	p := testProfile()
+	p.ResponseHeaders = true
+	if _, err := e.Configure(context.Background(), []core.WAFProfile{p}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i <= 512; i++ {
+		_, err := e.Inspect(context.Background(), wafwire.Request{Transaction: fmt.Sprintf("%064x", i), ProfileID: p.ID, Method: "GET", URI: "/", Protocol: "HTTP/1.1", Host: "example.com", Headers: http.Header{"User-Agent": {"Mozilla/5.0"}, "Accept": {"text/html"}}})
+		if (err != nil) != (i == 512) {
+			t.Fatalf("transaction %d of a 1024 MiB engine: %v", i+1, err)
+		}
 	}
 }

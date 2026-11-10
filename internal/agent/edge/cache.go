@@ -2,12 +2,15 @@ package edge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httputil"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/errorpage"
 )
@@ -43,6 +47,7 @@ const cacheRevalidateMax = 32
 
 // edgeCache is the response cache of one edge: the store, singleflight, counters.
 type edgeCache struct {
+	dir     string // the cache directory ("": nothing is kept across restarts)
 	st      *cacheStore
 	enabled atomic.Bool
 	now     func() time.Time
@@ -85,7 +90,84 @@ func newEdgeCache(dir string, log *slog.Logger, now func() time.Time) *edgeCache
 		revalidating: make(chan struct{}, cacheRevalidateMax)}
 	c.enabled.Store(true)
 	c.st.load()
+	c.dir = dir
+	c.loadCounters()
 	return c
+}
+
+// cacheCountersFile holds the request counters across agent restarts, in the cache directory.
+const cacheCountersFile = "counters.json"
+
+type cacheCounters struct {
+	Hits, Misses, Stale, Revalidated, Bypass int64
+	Hosts                                    map[string][2]int64 // host: hits, misses
+}
+
+// loadCounters restores the counters the last process saved: the node page's hit rate is the
+// cache's history, not the time since the agent's last upgrade.
+func (c *edgeCache) loadCounters() {
+	if c.dir == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(c.dir, cacheCountersFile))
+	if err != nil {
+		return
+	}
+	var s cacheCounters
+	if json.Unmarshal(b, &s) != nil || s.Hits < 0 || s.Misses < 0 {
+		return
+	}
+	c.hits.Store(s.Hits)
+	c.misses.Store(s.Misses)
+	c.stale.Store(s.Stale)
+	c.revalidated.Store(s.Revalidated)
+	c.bypass.Store(s.Bypass)
+	c.hmu.Lock()
+	for h, v := range s.Hosts {
+		hc := &hostCounters{}
+		hc.hits.Store(v[0])
+		hc.misses.Store(v[1])
+		c.hosts[h] = hc
+	}
+	c.hmu.Unlock()
+}
+
+// saveCounters writes the counters for loadCounters (periodically and when the edge stops).
+func (c *edgeCache) saveCounters() {
+	if c.dir == "" {
+		return
+	}
+	s := cacheCounters{Hits: c.hits.Load(), Misses: c.misses.Load(), Stale: c.stale.Load(), Revalidated: c.revalidated.Load(), Bypass: c.bypass.Load(), Hosts: map[string][2]int64{}}
+	c.hmu.Lock()
+	for h, hc := range c.hosts {
+		s.Hosts[h] = [2]int64{hc.hits.Load(), hc.misses.Load()}
+	}
+	c.hmu.Unlock()
+	// An edge that served nothing has nothing to keep (and creates no directory for it).
+	if s.Hits+s.Misses+s.Stale+s.Revalidated+s.Bypass == 0 {
+		return
+	}
+	b, err := json.Marshal(s)
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return
+	}
+	if err := atomicfile.Write(filepath.Join(c.dir, cacheCountersFile), b, 0o600); err != nil {
+		c.log.Warn("edge cache: save counters", "err", err)
+	}
+}
+
+// close keeps what a restart would lose: the memory tier's entries and the counters.
+func (c *edgeCache) close() {
+	c.saveCounters()
+	if !c.enabled.Load() {
+		return
+	}
+	if n := c.st.persistMemory(); n > 0 {
+		c.log.Info("edge cache: memory entries saved for the next start", "count", n)
+	}
 }
 
 // Upper bounds the agent holds the platform setting to, whatever the panel sent (the same
@@ -641,6 +723,12 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 	h.Set(CacheHeader, result)
 	w.WriteHeader(ent.status)
 	if body != nil {
+		// A hit does not pass the response inspection, which is where a request gives back its
+		// WAF response transaction. Give it back before the body: a slow reader of a large
+		// cached object otherwise keeps one for as long as it reads.
+		if state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState); state != nil {
+			state.finish()
+		}
 		_, _ = io.Copy(w, body)
 	}
 	return true

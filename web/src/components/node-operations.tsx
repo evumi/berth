@@ -5,6 +5,7 @@ import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { BerthNode } from '@/lib/types'
 import { confirmMatches } from '@/lib/node-ops'
+import { formatBytes } from '@/lib/edge-cache'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
 import { useT } from '@/i18n'
 import { toastError } from './shell'
@@ -68,6 +69,7 @@ export function OfflineReportDialog({ node, onClose }: { node: BerthNode | undef
             {node.offline_report.items.map((item) => <li key={`${item.org_id}/${item.service_id}/${item.environment_id}`} className="flex flex-col gap-1 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><span className="break-all font-mono text-sm text-title">{item.service_name || item.service_id}</span><Badge tone={item.status === 'failed' ? 'danger' : item.status === 'moved' ? 'ok' : 'progress'}>{t.nodes.offline.itemState[item.status]}</Badge></div>
               <span className="break-all font-mono text-xs text-description">{item.environment_id}</span>
+              {item.status === 'moving' && !!item.copied_bytes && <p className="font-desc text-xs text-description" data-testid="node-offline-copied">{t.nodes.offline.copied(formatBytes(item.copied_bytes))}</p>}
               {item.reason && <p className="font-desc text-sm text-danger-fg">{item.reason}</p>}
             </li>)}
           </ul> : <p className="font-desc text-sm text-description">{t.nodes.offline.empty}</p>}

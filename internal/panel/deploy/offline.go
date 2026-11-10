@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -31,9 +32,12 @@ const (
 )
 
 // OfflineItem is one service of a node taken offline. Reason says why a failed item failed.
+// CopiedBytes is how much of its volumes' archives has reached the destination (no total is
+// known before a copy ends).
 type OfflineItem struct {
 	DrainItem
-	Status string `json:"status"`
+	Status      string `json:"status"`
+	CopiedBytes int64  `json:"copied_bytes,omitempty"`
 }
 
 // OfflineReport is where taking a node offline stands.
@@ -53,6 +57,9 @@ type offlineMove struct {
 	// node itself), restored by BringNodeOnline. Not persisted: after a panel restart the node
 	// comes back uncordoned, as before.
 	cordoned, cordonKnown bool
+	// resuming: a panel restart interrupted the take-offline and resumeOffline has not taken
+	// over its moves yet; their rows are left to it (RecoverServiceMigrations skips them).
+	resuming bool
 }
 
 // offlineJob is one service of the node that has to move; idx is its item in the report.
@@ -65,9 +72,16 @@ type offlineJob struct {
 	blocked bool
 	dep     string
 	dormant bool
+	// down: the service is meant to run, and an interrupted move left it stopped on the node
+	// (wasStoppedByMove). It is moved like a running one: started on the destination, or
+	// again on the node when the move fails.
+	down bool
 }
 
 var errNodeOffline = errors.New("the node is being taken offline")
+
+// errNoArchDestination: every other eligible worker has another architecture than the image.
+var errNoArchDestination = errors.New("no eligible destination worker runs the service's image")
 
 // SetVolumeMover sets how volumes are copied between nodes. Without one, services with volumes
 // fail to move.
@@ -272,6 +286,17 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 		}
 		jobs[k] = &offlineJob{org: sc.OrgID, env: sc.EnvironmentID, svc: svc, dormant: true}
 	}
+	// Nothing of these runs: asleep, or stopped by a move that never finished.
+	for _, j := range jobs {
+		if !j.dormant {
+			continue
+		}
+		down, err := o.wasStoppedByMove(ctx, o.store.Org(j.org), j.svc.ID, j.env, nodeID)
+		if err != nil {
+			return nil, nil, err
+		}
+		j.down, j.dormant = down, !down
+	}
 
 	list := make([]*offlineJob, 0, len(jobs))
 	for _, j := range jobs {
@@ -330,16 +355,30 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 }
 
 // runOffline moves the services in the background and then records the node's state. A panel
-// stop leaves the state as it is; RecoverNodeOffline marks it failed on the next start.
+// stop leaves the state as it is; RecoverNodeOffline continues the take-offline on the next start.
 func (o *Orchestrator) runOffline(ctx context.Context, nodeID string, jobs []*offlineJob) {
 	defer o.bg.Done()
+	o.offlineJobs(ctx, nodeID, jobs)
+}
+
+func (o *Orchestrator) offlineJobs(ctx context.Context, nodeID string, jobs []*offlineJob) {
 	for _, j := range jobs {
 		if ctx.Err() != nil {
 			return
 		}
-		if !j.blocked {
-			o.moveStateful(ctx, nodeID, j)
+		if j.blocked {
+			// It cannot move at all; when an interrupted move had stopped it, it runs here again.
+			if j.down {
+				_ = o.restoreOnSource(ctx, nodeID, j, o.offlineMoveSpec(ctx, nodeID, j).rollback)
+			}
+			continue
 		}
+		// Its own migration already has the service stopped and its volumes in a copy.
+		if busy, err := o.migrating(ctx, j.org, j.svc.ID, j.env); err != nil || busy {
+			o.setOfflineItem(nodeID, j.idx, OfflineFailed, "the service is being migrated to another node; take the node offline again when that has finished")
+			continue
+		}
+		o.moveStateful(ctx, nodeID, j, o.offlineMoveSpec(ctx, nodeID, j))
 	}
 	if ctx.Err() != nil {
 		return
@@ -347,11 +386,170 @@ func (o *Orchestrator) runOffline(ctx context.Context, nodeID string, jobs []*of
 	o.finishOffline(ctx, nodeID)
 }
 
+// moveSpec is what differs between the callers of moveStateful: taking a whole node offline,
+// and migrating one service to a chosen node (service_migrate.go).
+type moveSpec struct {
+	// cause cancels the service's running deployments.
+	cause error
+	// report gets the outcome once: OfflineMoved or OfflineFailed with why.
+	report func(status, reason string)
+	// target picks the destination node for the service in the environment.
+	target func(ctx context.Context, svc *core.Service, envID string) (string, error)
+	// volumesOnly refuses a service without data on the node instead of redeploying it: only a
+	// cordoned source makes such a redeploy land elsewhere.
+	volumesOnly bool
+	// phase records a step before it starts (core.Migration*), with the volumes it concerns.
+	phase func(ctx context.Context, phase string, volumes []string) error
+	// progress gets the bytes copied to the destination so far, over all volumes of the move.
+	// It is called from moveStateful's goroutine.
+	progress func(ctx context.Context, copiedBytes int64)
+	// commit runs in the transaction that pins the volumes to the target and queues its deployment.
+	commit func(ctx context.Context, tx store.Store, target string) error
+	// rollback runs in the transaction that gives the service back to the source; committed
+	// says whether commit's transaction was applied.
+	rollback func(ctx context.Context, tx store.Store, target string, committed bool) error
+}
+
+// offlineMoveSpec records the move of a service's data in a service_migrations row, as a
+// migration does: the row says how far the move was when the panel stopped (the step, the
+// destination, what a copy left there), and a later move to a node finds the copies to clear.
+// The source volumes of a done move are kept (no SourceCleanupAt): the node is going away.
+func (o *Orchestrator) offlineMoveSpec(ctx context.Context, nodeID string, j *offlineJob) moveSpec {
+	os := o.store.Org(j.org)
+	var row *core.ServiceMigration // created with the first recorded step
+	var target string
+	return moveSpec{
+		cause: errNodeOffline,
+		report: func(status, reason string) {
+			o.setOfflineItem(nodeID, j.idx, status, reason)
+			if row == nil {
+				return
+			}
+			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RouteTimeout)
+			defer cancel()
+			row.State, row.Reason, row.FinishedAt = core.MigrationFailed, reason, o.cfg.Now()
+			if status == OfflineMoved {
+				row.State = core.MigrationDone
+			}
+			// The pin says where the data is, whatever step failed afterwards. A move without
+			// volumes (a database's external port only) has none: it switched when it is done.
+			if len(row.Volumes) == 0 {
+				if status == OfflineMoved {
+					row.Phase = core.MigrationSwitched
+				}
+			} else if pin, err := os.VolumeNode(fctx, j.svc.ID, j.env); err == nil && pin == row.ToNodeID {
+				row.Phase = core.MigrationSwitched
+			}
+			if err := os.UpdateServiceMigration(fctx, row); err != nil {
+				o.log.Error("take node offline: record a move's outcome", "migration", row.ID, "state", row.State, "err", err)
+			}
+		},
+		target: func(ctx context.Context, svc *core.Service, envID string) (string, error) {
+			var err error
+			target, err = o.offlineTarget(ctx, svc, envID)
+			return target, err
+		},
+		phase: func(ctx context.Context, phase string, volumes []string) error {
+			if row != nil {
+				row.Phase, row.Volumes = phase, volumes
+				return os.UpdateServiceMigration(ctx, row)
+			}
+			m := &core.ServiceMigration{ID: newID("mig_"), OrgID: j.org, ServiceID: j.svc.ID, EnvironmentID: j.env, FromNodeID: nodeID, ToNodeID: target,
+				State: core.MigrationMoving, Phase: phase, Volumes: volumes, Dormant: j.dormant, CreatedAt: o.cfg.Now()}
+			if err := os.CreateServiceMigration(ctx, m); err != nil {
+				return err
+			}
+			row = m
+			return nil
+		},
+		progress: func(_ context.Context, n int64) {
+			if row != nil {
+				row.CopiedBytes = n // written with the next step or the outcome
+			}
+			o.mu.Lock()
+			defer o.mu.Unlock()
+			if m := o.offlines[nodeID]; m != nil && j.idx < len(m.rep.Items) {
+				m.rep.Items[j.idx].CopiedBytes = n
+			}
+		},
+		commit: func(ctx context.Context, tx store.Store, _ string) error {
+			if row == nil {
+				return nil
+			}
+			switched := *row
+			switched.Phase = core.MigrationSwitched
+			return tx.Org(j.org).UpdateServiceMigration(ctx, &switched)
+		},
+		// Recovery needs the failed state and source pins before it can dispatch.
+		rollback: func(ctx context.Context, tx store.Store, _ string, _ bool) error {
+			return tx.System().SetNodeOffline(ctx, nodeID, core.NodeOfflineFailed, "a workload could not move; source recovery requested", nil)
+		},
+	}
+}
+
+// wasStoppedByMove reports whether the service runs nothing on the node because a move that
+// never finished stopped it: its newest move in the environment left the node, failed before
+// the switch, had found the service running, and no deployment went live since. Such a
+// service is not asleep. A sleeping or removed environment is.
+func (o *Orchestrator) wasStoppedByMove(ctx context.Context, os store.OrgStore, serviceID, envID, nodeID string) (bool, error) {
+	rows, err := os.ServiceMigrations(ctx, serviceID, 100)
+	if err != nil {
+		return false, err
+	}
+	i := slices.IndexFunc(rows, func(m core.ServiceMigration) bool { return m.EnvironmentID == envID })
+	if i < 0 {
+		return false, nil
+	}
+	last := rows[i]
+	if last.State != core.MigrationFailed || last.FromNodeID != nodeID || last.Dormant || (last.Phase != core.MigrationStopping && last.Phase != core.MigrationCopying) {
+		return false, nil
+	}
+	env, err := os.Environment(ctx, envID)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	if env.Status == core.EnvSleeping || env.Status.RemovesData() {
+		return false, nil
+	}
+	live, err := os.LiveDeployment(ctx, serviceID, envID)
+	if errors.Is(err, core.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// A deployment that went live after the move brought the service back; what stopped it
+	// since is not the move.
+	return live != nil && !live.CreatedAt.After(last.CreatedAt), nil
+}
+
 // moveStateful moves a service whose data is on the node. Its external access and volumes go to
 // a target node and it starts there. Until the volumes are pinned to the target, a failure leaves
 // the data on the node, and when its instances were already stopped it is started again there.
-func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offlineJob) {
-	fail := func(reason string) { o.setOfflineItem(nodeID, j.idx, OfflineFailed, reason) }
+func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offlineJob, spec moveSpec) {
+	// ctx ends only when the panel stops. Whatever fails then is the stop, not the move: it is
+	// neither reported nor rolled back, and the next start continues from what the store says
+	// (RecoverNodeOffline, RecoverServiceMigrations), as after a crash at the same point.
+	release := func() {}
+	// early: nothing was stopped or copied by this move yet. A failure then leaves a service
+	// an interrupted move had stopped (j.down) exactly as it was, stopped with its data on the
+	// node, so it is deployed there again; later failures go through rollback, which does it.
+	early := true
+	fail := func(reason string) {
+		if ctx.Err() != nil {
+			return
+		}
+		if early && j.down {
+			release()
+			if err := o.restoreOnSource(ctx, nodeID, j, spec.rollback); err != nil {
+				reason += "; the service could not be queued to start again on this node"
+			}
+		}
+		spec.report(OfflineFailed, reason)
+	}
 	mover := o.volumeMover()
 	if len(j.svc.Volumes) > 0 && mover == nil {
 		fail("volume transfer is not configured")
@@ -362,9 +560,9 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		return
 	}
 	os := o.store.Org(j.org)
-	releaseHold := o.stopRuns(ctx, j.svc.ID+"|"+j.env, errNodeOffline)
+	releaseHold := o.stopRuns(ctx, j.svc.ID+"|"+j.env, spec.cause)
 	var once sync.Once
-	release := func() { once.Do(releaseHold) }
+	release = func() { once.Do(releaseHold) }
 	defer release()
 	if ctx.Err() != nil {
 		return
@@ -380,7 +578,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		fail("service configuration changed; reconcile it before retrying")
 		return
 	}
-	target, err := o.offlineTarget(ctx, j.svc)
+	target, err := spec.target(ctx, j.svc, j.env)
 	if err != nil {
 		fail(offlineTargetReason(j.svc, err))
 		return
@@ -419,6 +617,10 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 			prevExt = &prev
 		}
 	}
+	if len(j.svc.Volumes) == 0 && prevExt == nil && spec.volumesOnly {
+		fail("the service no longer has data on the node; nothing was moved")
+		return
+	}
 	if len(j.svc.Volumes) == 0 && prevExt == nil {
 		id, err := o.queueOffline(ctx, j, "to move off the node being taken offline")
 		if err != nil {
@@ -432,7 +634,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 			fail("replacement did not become live; source retained")
 			return
 		}
-		stopHold := o.stopRuns(ctx, j.svc.ID+"|"+j.env, errNodeOffline)
+		stopHold := o.stopRuns(ctx, j.svc.ID+"|"+j.env, spec.cause)
 		defer stopHold()
 		var stopped bool
 		if err := o.stopOffline(ctx, os, j, nodeID, &stopped); err != nil {
@@ -443,18 +645,23 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 			fail("replacement is not healthy elsewhere")
 			return
 		}
-		o.setOfflineItem(nodeID, j.idx, OfflineMoved, "")
+		spec.report(OfflineMoved, "")
 		return
 	}
-	stopped := false
+	// A service an interrupted move left stopped is restored like one this move stopped.
+	stopped := j.down
 	placementCommitted := false
 	var copied []string
+	early = false
 	rollback := func(reason string) {
+		if ctx.Err() != nil {
+			return
+		}
 		// Do not restart a source writer until every target writer is confirmed stopped.
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RunTimeout)
 		defer cancel()
 		if j.dep != "" {
-			stopTarget := o.stopRuns(rctx, j.svc.ID+"|"+j.env, errNodeOffline)
+			stopTarget := o.stopRuns(rctx, j.svc.ID+"|"+j.env, spec.cause)
 			defer stopTarget()
 		}
 		if j.dep != "" && len(copied) > 0 {
@@ -517,9 +724,10 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 					}
 				}
 			}
-			// Recovery needs the failed state and source pins before it can dispatch.
-			if err := tx.System().SetNodeOffline(rctx, nodeID, core.NodeOfflineFailed, "a workload could not move; source recovery requested", nil); err != nil {
-				return err
+			if spec.rollback != nil {
+				if err := spec.rollback(rctx, tx, target, placementCommitted); err != nil {
+					return err
+				}
 			}
 			if stopped && !j.dormant {
 				_, err := o.queueOfflineStored(rctx, os, j, "to restore the service on its source after a failed move")
@@ -534,16 +742,56 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		o.Kick()
 		fail(reason)
 	}
+	names := make([]string, 0, len(j.svc.Volumes))
+	for _, v := range j.svc.Volumes {
+		names = append(names, dockerVolumeName(j.org, j.svc.ID, j.env, v.Name))
+	}
+	step := func(phase string) bool {
+		if spec.phase == nil {
+			return true
+		}
+		if err := spec.phase(ctx, phase, names); err != nil {
+			rollback("could not record the move's progress; source data retained")
+			return false
+		}
+		return true
+	}
+	if !step(core.MigrationStopping) {
+		return
+	}
 	if err := o.stopOffline(ctx, os, j, nodeID, &stopped); err != nil {
 		rollback("source writers could not all be stopped; no data copied")
 		return
 	}
-	for _, v := range j.svc.Volumes {
-		name := dockerVolumeName(j.org, j.svc.ID, j.env, v.Name)
-		if err := mover.MoveVolume(ctx, nodeID, target, name); err != nil {
-			rollback("volume transfer failed; source data retained")
+	if !step(core.MigrationCopying) {
+		return
+	}
+	// A copy an earlier migration kept on the destination has the volumes' names, and an
+	// import refuses a volume that exists.
+	if err := o.clearKeptCopies(ctx, os, j.svc.ID, j.env, target, names, ""); err != nil {
+		rollback("an earlier copy of the volumes on the destination could not be removed; source data retained")
+		return
+	}
+	var copiedBytes int64
+	for _, name := range names {
+		var volumeBytes int64
+		// The mover calls this from MoveVolume's own goroutine, so nothing here is shared.
+		cctx := core.WithVolumeProgress(ctx, func(n int64) {
+			volumeBytes = n
+			if spec.progress != nil {
+				spec.progress(ctx, copiedBytes+n)
+			}
+		})
+		if err := mover.MoveVolume(cctx, nodeID, target, name); err != nil {
+			o.log.Warn("move a volume", "service", j.svc.ID, "volume", name, "from", nodeID, "to", target, "copied_bytes", copiedBytes+volumeBytes, "err", err)
+			if errors.Is(err, core.ErrVolumeStalled) {
+				rollback("volume transfer stalled: no data moved for too long; source data retained")
+			} else {
+				rollback("volume transfer failed; source data retained")
+			}
 			return
 		}
+		copiedBytes += volumeBytes
 		copied = append(copied, name)
 	}
 	// Persist placement and the replacement together: a restart after moving the pins must
@@ -567,8 +815,13 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 				return err
 			}
 		}
+		if spec.commit != nil {
+			if err := spec.commit(ctx, tx, target); err != nil {
+				return err
+			}
+		}
 		if !j.dormant {
-			id, err := o.queueOfflineStored(ctx, os, j, "after moving off the node being taken offline")
+			id, err := o.queueOfflineStored(ctx, os, j, "after moving its data to another node")
 			if err != nil {
 				return err
 			}
@@ -581,7 +834,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 	}
 	placementCommitted = true
 	if j.dormant {
-		o.setOfflineItem(nodeID, j.idx, OfflineMoved, "data moved; environment remains asleep")
+		spec.report(OfflineMoved, "data moved; environment remains asleep")
 		return
 	}
 	j.dep = destination
@@ -597,7 +850,52 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		rollback("destination is not serving safely elsewhere")
 		return
 	}
-	o.setOfflineItem(nodeID, j.idx, OfflineMoved, "")
+	spec.report(OfflineMoved, "")
+}
+
+// restoreOnSource queues a deployment of a service that runs nothing although it should
+// (offlineJob.down), on the node its data is still on. markFailed is the move's rollback hook:
+// for a take-offline it sets the node failed in the same transaction, which is what lets a
+// service with its volumes there start on it. Nothing is queued when the data is elsewhere,
+// the service is going away, or a deployment is already waiting.
+func (o *Orchestrator) restoreOnSource(ctx context.Context, nodeID string, j *offlineJob, markFailed func(context.Context, store.Store, string, bool) error) error {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), o.cfg.RouteTimeout)
+	defer cancel()
+	err := o.store.Tx(rctx, func(tx store.Store) error {
+		os := tx.Org(j.org)
+		svc, err := os.Service(rctx, j.svc.ID)
+		if errors.Is(err, core.ErrNotFound) || (err == nil && svc.Deleting) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(svc.Volumes) > 0 {
+			if pin, err := os.VolumeNode(rctx, svc.ID, j.env); err != nil || (pin != "" && pin != nodeID) {
+				return err
+			}
+		}
+		ds, err := os.Deployments(rctx, svc.ID, j.env, 50)
+		if err != nil {
+			return err
+		}
+		if markFailed != nil {
+			if err := markFailed(rctx, tx, "", false); err != nil {
+				return err
+			}
+		}
+		if slices.ContainsFunc(ds, func(d core.Deployment) bool { return d.Status == core.DeployQueued }) {
+			return nil
+		}
+		_, err = o.queueOfflineStored(rctx, os, &offlineJob{org: j.org, env: j.env, svc: svc}, "to start the service again on its node: an interrupted move had stopped it, and it could not be moved")
+		return err
+	})
+	if err != nil {
+		o.log.Error("restore a stopped service on its node", "service", j.svc.ID, "node", nodeID, "err", err)
+		return err
+	}
+	o.Kick()
+	return nil
 }
 
 // Move only placement on the current policy, preserving concurrent disables and CIDR edits.
@@ -727,18 +1025,31 @@ func (o *Orchestrator) stopOffline(ctx context.Context, os store.OrgStore, j *of
 	return nil
 }
 
-func (o *Orchestrator) offlineTarget(ctx context.Context, svc *core.Service) (string, error) {
+func (o *Orchestrator) offlineTarget(ctx context.Context, svc *core.Service, envID string) (string, error) {
 	all, err := o.store.System().ListNodes(ctx)
 	if err != nil {
 		return "", err
 	}
+	arch, err := o.movedImageArch(ctx, svc, envID)
+	if err != nil {
+		return "", err
+	}
 	var allowed []string
+	wrongArch := false
 	for _, n := range all {
 		if n.Worker && !n.Cordoned && n.Status == core.NodeOnline && n.OfflineState == core.NodeInService && o.connected(n.ID) {
+			// The move reuses the live image; a node of another architecture cannot start it.
+			if core.ArchMismatch(arch, n.Arch) {
+				wrongArch = true
+				continue
+			}
 			allowed = append(allowed, n.ID)
 		}
 	}
 	if len(allowed) == 0 {
+		if wrongArch {
+			return "", fmt.Errorf("%w: its image is built for %s", errNoArchDestination, arch)
+		}
 		return "", errors.New("no eligible destination worker")
 	}
 	// The destination is where the service runs next: inside its deployment regions.
@@ -746,14 +1057,12 @@ func (o *Orchestrator) offlineTarget(ctx context.Context, svc *core.Service) (st
 		return "", errNoRegionDestination
 	}
 	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
-	nodes, err := o.placer.Place(ctx, 1, svc.Resources.MemoryMB, allowed)
+	// Its data pins every replica to the destination, so the node must take all of them.
+	node, err := o.roomFor(ctx, svc, allowed)
 	if err != nil {
-		return "", fmt.Errorf("no other node can take the service: %w", err)
+		return "", fmt.Errorf("no other node can take the service's %d replica(s): %w", max(svc.Replicas, 1), err)
 	}
-	if len(nodes) == 0 {
-		return "", errors.New("no other node can take the service")
-	}
-	return nodes[0].ID, nil
+	return node.ID, nil
 }
 
 // queueOffline queues a config redeploy of the job's service, which lands off the node
@@ -881,9 +1190,9 @@ func (o *Orchestrator) NodeOfflineReport(nodeID string) (OfflineReport, bool) {
 	return rep, true
 }
 
-// RecoverNodeOffline marks nodes whose take-offline was running when the panel stopped as
-// failed. Their moves do not resume; taking the node offline again retries them. Call it once
-// at startup.
+// RecoverNodeOffline continues the take-offlines that were running when the panel stopped,
+// in the background (resumeOffline). The node stays `moving` meanwhile, so nothing else
+// starts on it. Calling it again for a node that is being continued does nothing.
 func (o *Orchestrator) RecoverNodeOffline(ctx context.Context) error {
 	nodes, err := o.store.System().ListNodes(ctx)
 	if err != nil {
@@ -893,11 +1202,190 @@ func (o *Orchestrator) RecoverNodeOffline(ctx context.Context) error {
 		if n.OfflineState != core.NodeOfflineMoving {
 			continue
 		}
-		if err := o.store.System().SetNodeOffline(ctx, n.ID, core.NodeOfflineFailed, "interrupted by a panel restart; take it offline again to retry", n.OfflineAt); err != nil {
-			return fmt.Errorf("mark node %s failed: %w", n.ID, err)
+		o.mu.Lock()
+		m := o.offlineLocked(n.ID)
+		if m.active {
+			o.mu.Unlock()
+			continue
 		}
+		m.active, m.resuming, m.at = true, true, o.cfg.Now()
+		if n.OfflineAt != nil {
+			m.at = *n.OfflineAt
+		}
+		m.rep = OfflineReport{NodeID: n.ID, State: core.NodeOfflineMoving, Items: []OfflineItem{}}
+		base := o.runCtx
+		o.mu.Unlock()
+		if base == nil {
+			base = ctx
+		}
+		o.bg.Add(1)
+		go o.resumeOffline(base, n.ID)
 	}
 	return nil
+}
+
+// resuming reports whether the node's interrupted take-offline is waiting to be continued.
+func (o *Orchestrator) resuming(nodeID string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	m := o.offlines[nodeID]
+	return m != nil && m.active && m.resuming
+}
+
+// resumeOffline continues a take-offline a panel restart interrupted. It plans again from the
+// store, which makes it safe to repeat: a service whose data has switched is no longer on the
+// node and is not moved twice (its queued deployment starts it on the destination), one still
+// on the node is moved from the beginning (what an interrupted copy left on a destination is
+// removed before the next import, clearKeptCopies), and one the interrupted move had stopped
+// is started on its destination (wasStoppedByMove). The agents reconnect after a restart, so
+// it first waits for the node and for a destination; when they do not come back within
+// OfflineResumeWait the node becomes `failed`, with the stopped services started again on it.
+func (o *Orchestrator) resumeOffline(ctx context.Context, nodeID string) {
+	defer o.bg.Done()
+	select {
+	case <-o.loaded:
+	case <-ctx.Done():
+		return
+	}
+	deadline := time.Now().Add(o.cfg.OfflineResumeWait)
+	for {
+		n, err := o.store.System().Node(ctx, nodeID)
+		if ctx.Err() != nil {
+			return // still `moving`: the next start continues
+		}
+		if errors.Is(err, core.ErrNotFound) || (err == nil && n.OfflineState != core.NodeOfflineMoving) {
+			o.mu.Lock()
+			delete(o.offlines, nodeID)
+			o.mu.Unlock()
+			return
+		}
+		// The destinations the interrupted moves had chosen should be back too: with only
+		// some worker reconnected the plan would pick, or fail to find, another one.
+		ready := err == nil && o.connected(nodeID) && o.checkOfflineTarget(ctx, n) == nil
+		if ready && o.destinationsBack(ctx, nodeID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			if ready {
+				break // those destinations stay away: continue with the workers there are
+			}
+			o.abandonOffline(ctx, nodeID, nil, fmt.Sprintf("interrupted by a panel restart, and the node or a destination worker did not reconnect within %s; take it offline again to retry", o.cfg.OfflineResumeWait))
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(o.cfg.PollInterval):
+		}
+	}
+	// As TakeNodeOffline: plan under the lock a migration and the source sweep also take.
+	o.nodeOps.Lock()
+	jobs, items, taken, err := o.takeOverOffline(ctx, nodeID)
+	o.nodeOps.Unlock()
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		o.log.Error("continue an interrupted take-offline", "node", nodeID, "err", err)
+		o.abandonOffline(ctx, nodeID, taken, "interrupted by a panel restart, and the moves could not be planned again; take it offline again to retry")
+		return
+	}
+	o.mu.Lock()
+	m := o.offlineLocked(nodeID)
+	m.rep.Items, m.resuming = items, false
+	o.mu.Unlock()
+	o.log.Info("continuing an interrupted take-offline", "node", nodeID, "services", len(jobs))
+	o.offlineJobs(ctx, nodeID, jobs)
+}
+
+// destinationsBack reports whether the destinations of the node's interrupted moves are
+// connected (one that no longer exists or left service is not waited for).
+func (o *Orchestrator) destinationsBack(ctx context.Context, nodeID string) bool {
+	pending, err := o.store.System().PendingServiceMigrations(ctx)
+	if err != nil {
+		return false
+	}
+	for _, m := range pending {
+		if m.State != core.MigrationMoving || m.FromNodeID != nodeID || o.connected(m.ToNodeID) {
+			continue
+		}
+		if n, err := o.store.System().Node(ctx, m.ToNodeID); err == nil && n.Worker && !n.Cordoned && n.OfflineState == core.NodeInService {
+			return false
+		}
+	}
+	return true
+}
+
+// takeOverOffline closes the rows of the node's interrupted moves and plans the take-offline
+// again. A row whose data has switched is settled as after any restart; one still on the node
+// is closed without starting the service there: the plan moves it (and starts it on its
+// destination when the interrupted move had stopped it). taken are the rows closed that way,
+// also when a later step fails: their services are then still stopped, and abandonOffline
+// starts them on the node again.
+func (o *Orchestrator) takeOverOffline(ctx context.Context, nodeID string) (jobs []*offlineJob, items []OfflineItem, taken []core.ServiceMigration, err error) {
+	pending, err := o.store.System().PendingServiceMigrations(ctx)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("list service migrations: %w", err)
+	}
+	for _, m := range pending {
+		if m.State != core.MigrationMoving || m.FromNodeID != nodeID {
+			continue
+		}
+		if err := o.settleInterrupted(ctx, m, false); err != nil {
+			return nil, nil, taken, err
+		}
+		taken = append(taken, m)
+	}
+	jobs, items, err = o.planOffline(ctx, nodeID)
+	return jobs, items, taken, err
+}
+
+// abandonOffline gives up continuing: the node becomes `failed` (taking it offline again
+// retries), and the services its interrupted moves had stopped start again on it, which the
+// failed state allows for a service whose volumes are there. taken are rows takeOverOffline
+// had already closed without starting their service.
+func (o *Orchestrator) abandonOffline(ctx context.Context, nodeID string, taken []core.ServiceMigration, msg string) {
+	o.nodeOps.Lock()
+	defer o.nodeOps.Unlock()
+	o.mu.Lock()
+	m := o.offlineLocked(nodeID)
+	at := m.at
+	o.mu.Unlock()
+	if err := o.store.System().SetNodeOffline(ctx, nodeID, core.NodeOfflineFailed, msg, &at); err != nil {
+		// Still `moving` in the store: the next start tries again.
+		o.log.Error("take node offline: record the interrupted state", "node", nodeID, "err", err)
+		return
+	}
+	o.mu.Lock()
+	m.active, m.resuming = false, false
+	m.rep.State = core.NodeOfflineFailed
+	o.mu.Unlock()
+	for _, p := range taken {
+		os := o.store.Org(p.OrgID)
+		down, err := o.wasStoppedByMove(ctx, os, p.ServiceID, p.EnvironmentID, nodeID)
+		if err != nil || !down {
+			continue
+		}
+		svc, err := os.Service(ctx, p.ServiceID)
+		if err != nil {
+			continue
+		}
+		_ = o.restoreOnSource(ctx, nodeID, &offlineJob{org: p.OrgID, env: p.EnvironmentID, svc: svc}, nil)
+	}
+	pending, err := o.store.System().PendingServiceMigrations(ctx)
+	if err != nil {
+		o.log.Error("take node offline: list the interrupted moves", "node", nodeID, "err", err)
+		return
+	}
+	for _, p := range pending {
+		if p.State != core.MigrationMoving || p.FromNodeID != nodeID {
+			continue
+		}
+		if err := o.settleInterrupted(ctx, p, true); err != nil {
+			o.log.Error("take node offline: settle an interrupted move", "migration", p.ID, "err", err)
+		}
+	}
+	o.Kick()
 }
 
 func (o *Orchestrator) setOfflineItem(nodeID string, idx int, status, reason string) {

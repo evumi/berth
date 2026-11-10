@@ -2006,7 +2006,12 @@ function mockIngressView(nodeID: string, checked = false) {
   if (blocking.length) acme.blocking = blocking
   const records = hosts.filter((h) => h.backend === 'served' || h.backend === 'partial')
   const blocked = hosts.filter((h) => !records.includes(h))
-  return json(200, { node: n, supported: n.status === 'online', records, blocked, summary: { switchable: records.length, blocked: blocked.length } })
+  const count = (state: string) => hosts.filter((h) => h.state === state).length
+  const dnsSummary = {
+    state: checked ? 'mismatch' : 'unchecked', total: hosts.length, points_to_node: count('points_to_node'), proxy: count('cloudflare_proxy'),
+    other_target: count('other_target'), missing: count('missing'), lookup_failed: count('lookup_failed'), unchecked: count('unchecked'),
+  }
+  return json(200, { node: n, supported: n.status === 'online', records, blocked, summary: { switchable: records.length, blocked: blocked.length }, dns: dnsSummary })
 }
 on('GET', '/nodes/:n/ingress', (m) => mockIngressView(m[1]!))
 on('POST', '/nodes/:n/ingress/dns-check', (m) => mockIngressView(m[1]!, true))

@@ -29,12 +29,12 @@ export function DomainStateBadge({ state }: { state: DomainState }) {
 /** DNS setup and verification for one custom domain: records to create, what was found, Refresh. */
 export function DomainDNS({ org, service, domain, canWrite }: { org: string; service: string; domain: Domain; canWrite: boolean }) {
   const qc = useQueryClient()
-  // Only domains checked before `dns` existed need the service-wide targets.
+  // The service-wide targets: the records of a domain checked before `dns` existed, and for
+  // every domain which ingress is near where the service runs in the domain's environment.
   const targets = useQuery({
-    queryKey: ['domain-dns-targets', org, service],
-    queryFn: () => api.domainDNSTargets(org, service),
+    queryKey: ['domain-dns-targets', org, service, domain.environment_id],
+    queryFn: () => api.domainDNSTargets(org, service, domain.environment_id),
     staleTime: 30_000,
-    enabled: !domain.dns,
   })
   const check = useMutation({
     mutationFn: () => api.recheckDomainDNS(org, service, domain.id),
@@ -47,7 +47,7 @@ export function DomainDNS({ org, service, domain, canWrite }: { org: string; ser
       domain={domain}
       targets={targets.data?.items}
       targetsLoaded={targets.isSuccess}
-      targetsError={targets.error}
+      targetsError={domain.dns ? undefined : targets.error}
       canWrite={canWrite}
       refreshing={check.isPending}
       refreshError={check.error}
@@ -78,7 +78,9 @@ export function DomainDNSDetails({
   const t = useT()
   const lang = useLang()
   const dns = domain.dns
-  const rows = dnsRecordRows(domain, targets)
+  // A checked domain's records carry no placement: take it from the target with that address.
+  const byValue = new Map((targets ?? []).map((x) => [x.value, x]))
+  const rows = dnsRecordRows(domain, targets).map((r) => ({ ...r, region: r.region ?? byValue.get(r.value)?.region, placement: r.placement ?? byValue.get(r.value)?.placement }))
   const found = dns?.found ?? []
   const expected = dns?.expected ?? []
   // Once the certificate is live and DNS passes, the records are reference material.
@@ -123,7 +125,12 @@ export function DomainDNSDetails({
                       <td className="px-2 py-1">
                         <div className="flex min-w-0 items-center gap-2">
                           <code className="break-all">{r.value}</code>
-                          {r.node && <span className="text-description">{t.domains.ingressNode(r.node)}</span>}
+                          {r.node && <span className="text-description">{t.domains.ingressNode(r.region ? `${r.node} (${r.region})` : r.node)}</span>}
+                          {r.placement && (
+                            <span className={r.placement === 'remote' ? 'text-warning-fg' : 'text-success-fg'} data-testid="dns-target-placement" data-placement={r.placement}>
+                              {t.domains.ingressPlacement[r.placement]}
+                            </span>
+                          )}
                           <CopyButton value={r.value} ariaLabel={t.domains.copyValue(r.value)} className="ml-auto" />
                         </div>
                       </td>

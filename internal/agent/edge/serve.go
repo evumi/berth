@@ -117,6 +117,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// client (docs/EDGE-CACHE.md "Observability").
 		if r.URL.Path == "/_berth/metrics" && s.cache != nil && isLoopbackHost(host) {
 			s.cache.writeMetrics(w)
+			s.writeMetrics(w)
 			return
 		}
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})

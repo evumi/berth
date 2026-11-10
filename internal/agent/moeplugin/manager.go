@@ -28,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/moewire"
 	"github.com/evumi/berth/internal/selfupdate"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 const maxBinary = 64 << 20
@@ -94,6 +95,16 @@ func (m *Manager) Set(ctx context.Context, d *agentpb.SetMoePlugin) error {
 		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && u.Scheme != "http" {
 			return errors.New("invalid Moe plugin URL")
 		}
+	}
+	// The panel sends the command again at every agent Hello, so at every panel restart or
+	// upgrade. The same command must not restart the executor: while it restarts, fail-closed
+	// script hostnames answer 503 and fail-open ones run without their rules, on every ingress
+	// node at once. A crashed executor is restarted by the loop, not by this.
+	m.mu.Lock()
+	same := m.desired != nil && proto.Equal(m.desired, d)
+	m.mu.Unlock()
+	if same {
+		return nil
 	}
 	b, err := protojson.Marshal(d)
 	if err != nil {

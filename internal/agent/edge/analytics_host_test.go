@@ -2,11 +2,13 @@ package edge
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -217,11 +219,14 @@ func TestAnalyticsEventBudgetAndMethods(t *testing.T) {
 	if resp := f.do("POST", analyticsEventPath, nil, big); resp.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized event: %d", resp.StatusCode)
 	}
-	for range maxAnalyticsEvents {
-		f.edge.analyticsUp.events <- struct{}{}
-	}
+	f.edge.analyticsUp.emu.Lock()
+	f.edge.analyticsUp.forwarding = maxAnalyticsEvents
+	f.edge.analyticsUp.emu.Unlock()
 	if resp := f.do("POST", analyticsEventPath, nil, strings.NewReader("{}")); resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("event past the budget: %d", resp.StatusCode)
+	}
+	if got := f.edge.AnalyticsEventsRefused(); got.Edge != 1 || got.Host != 0 {
+		t.Fatalf("refused counters = %+v", got)
 	}
 }
 
@@ -249,5 +254,92 @@ func TestAnalyticsScriptCachePruned(t *testing.T) {
 	f.edge.analyticsUp.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("%d scripts cached after the host lost analytics", n)
+	}
+}
+
+// One site's beacons used to be able to take all of the edge's forwarding slots: with a slow
+// provider (or a flood of beacons to one hostname) every other site's beacons were refused.
+// A site holds at most its own share; the rest are refused at once and counted.
+func TestAnalyticsEventSlotsArePerHost(t *testing.T) {
+	const other = "other.example.org"
+	release := make(chan struct{})
+	var slow atomic.Int64
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow/event" {
+			slow.Add(1)
+			<-release
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(provider.Close)
+	var once sync.Once
+	free := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free) // before provider.Close, which waits for its handlers
+	f := newFixtureCfg(t, http.NotFoundHandler(), func(h *agentpb.EdgeHost) {
+		h.Protected, h.Toolbar = false, false
+		h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: provider.URL + "/js/script.js", DataDomain: host, DataApi: provider.URL + "/slow/event", Version: "1"}
+	}, func(c *Config) { c.AnalyticsTransport = http.DefaultTransport })
+	second := proto.Clone(f.hostCfg).(*agentpb.EdgeHost)
+	second.Host = other
+	second.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: provider.URL + "/js/script.js", DataDomain: other, DataApi: provider.URL + "/fast/event", Version: "1"}
+	f.apply(&agentpb.ApplyEdge{Version: "0000000000000002-a", Hosts: []*agentpb.EdgeHost{f.hostCfg, second}, PanelUrl: "https://panel.example.com"})
+
+	post := func(h string) int {
+		req, _ := http.NewRequest("POST", f.url+analyticsEventPath, strings.NewReader("{}"))
+		req.Host = h
+		resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+		if err != nil {
+			t.Error(err)
+			return 0
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode
+	}
+	// As many beacons for the slow site as the whole edge forwards at once.
+	var refused atomic.Int64
+	var wg sync.WaitGroup
+	for range maxAnalyticsEvents {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if post(host) == http.StatusServiceUnavailable {
+				refused.Add(1)
+			}
+		}()
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for slow.Load()+refused.Load() < maxAnalyticsEvents && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := slow.Load() + refused.Load(); got != maxAnalyticsEvents {
+		t.Fatalf("%d of %d beacons accounted for", got, maxAnalyticsEvents)
+	}
+	// The other site's beacon is forwarded as if the slow one were not there.
+	if code := post(other); code != http.StatusAccepted {
+		t.Fatalf("another site's beacon while one site is slow: %d, want 202", code)
+	}
+	if n := slow.Load(); n != maxAnalyticsEventsPerHost {
+		t.Fatalf("the slow site held %d slots, want %d", n, maxAnalyticsEventsPerHost)
+	}
+	if got := f.edge.AnalyticsEventsRefused(); got.Host != uint64(maxAnalyticsEvents-maxAnalyticsEventsPerHost) || got.Edge != 0 {
+		t.Fatalf("refused counters = %+v", got)
+	}
+	// The counters are on the node's metrics page.
+	req, _ := http.NewRequest("GET", f.url+"/_berth/metrics", nil)
+	req.Host = "127.0.0.1"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := readAll(t, resp.Body)
+	if want := fmt.Sprintf("edge_analytics_events_refused_total{limit=\"host\"} %d\n", maxAnalyticsEvents-maxAnalyticsEventsPerHost); !strings.Contains(text, want) {
+		t.Fatalf("metrics missing %q:\n%s", want, text)
+	}
+	// Once the slow beacons end, the site's slots are free again.
+	free()
+	wg.Wait()
+	if code := post(host); code != http.StatusAccepted {
+		t.Fatalf("the site's beacon after its slots were freed: %d, want 202", code)
 	}
 }

@@ -35,6 +35,10 @@ import (
 type Config struct {
 	// DataDir is the panel data dir; the CA lives in <DataDir>/ca.
 	DataDir string
+	// Epoch is this panel's epoch (0: none, as before epochs). OnSuperseded is called once, when
+	// a node proves it follows a panel with a higher one: this panel was replaced (epoch.go).
+	Epoch        uint64
+	OnSuperseded func(newer uint64)
 	// ServerNames are the SANs (DNS names or IPs) of the gRPC listener certificate. They must
 	// include the host part of AdvertiseAddr.
 	ServerNames []string
@@ -82,9 +86,15 @@ type Server struct {
 	removedMu sync.Mutex
 	removed   map[string]bool
 
+	// epoch is this panel's signed epoch (nil: none configured). superseded is set once a node
+	// proved a newer panel exists: this one adopts no node from then on (epoch.go).
+	epoch      *agentpb.PanelEpoch
+	superseded atomic.Bool
+
 	volumeMu     sync.Mutex
 	volumes      map[string]*volumeTransfer
 	volumeReauth time.Duration // volumeReauthInterval; 0 re-verifies every chunk (tests)
+	volumeStall  time.Duration // 0: volumeStallLimit (tests shorten it)
 }
 
 var _ core.NodeAdmin = (*Server)(nil)
@@ -131,6 +141,11 @@ func NewServer(cfg Config, st store.Store) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, st: st, ca: ca, log: cfg.Logger, sans: sans, now: time.Now, removed: map[string]bool{}, volumeReauth: volumeReauthInterval}
+	if cfg.Epoch > 0 {
+		if s.epoch, err = ca.SignEpoch(cfg.Epoch); err != nil {
+			return nil, fmt.Errorf("sign the panel epoch: %w", err)
+		}
+	}
 	eps, err := s.AgentEndpoints(context.Background())
 	if err != nil {
 		return nil, err
@@ -395,6 +410,19 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	if hello.GetNodeId() != "" && hello.GetNodeId() != n.ID {
 		return status.Error(codes.PermissionDenied, "Hello node id does not match the certificate")
 	}
+	// Before anything of the node is saved or sent to it: a node that followed a newer panel
+	// proves this one was replaced. Adopting it would give two panels the same nodes.
+	if seen := hello.GetPanelEpoch(); s.epoch != nil && seen.GetEpoch() > s.epoch.GetEpoch() && VerifyEpoch(s.ca.Cert(), seen) {
+		if s.superseded.CompareAndSwap(false, true) {
+			s.log.Error("a node follows a newer panel: this panel was replaced and stops adopting nodes", "node", n.ID, "epoch", s.epoch.GetEpoch(), "newer", seen.GetEpoch())
+			if s.cfg.OnSuperseded != nil {
+				go s.cfg.OnSuperseded(seen.GetEpoch())
+			}
+		}
+	}
+	if s.superseded.Load() {
+		return status.Error(codes.FailedPrecondition, "this panel was replaced by a newer one and no longer accepts nodes")
+	}
 	now := s.now()
 	n.Status = core.NodeOnline
 	n.LastSeen = now
@@ -429,7 +457,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	}
 
 	c := &conn{nodeID: n.ID, stream: stream, done: make(chan struct{}), cancel: cancel,
-		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(),
+		epSupported: hello.GetPanelEndpointsSupported(), endpoints: hello.GetPanelEndpoints(), epochSupported: hello.GetPanelEpochSupported(), moveIn: hello.GetPanelMoveIn(),
 		meshSupported: hello.GetMeshControlSupported(), meshControl: hello.GetMeshControlAddr(),
 		remoteAddr: peerAddr(ctx), dialAddr: hello.GetControlDialAddr(), switchErr: hello.GetControlSwitchError(),
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
@@ -447,7 +475,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	// agent answers "unknown command" (dropped here) instead of logging a warning.
 	go func() {
 		_ = c.send(&agentpb.PanelMessage{RequestId: NewRequestID(), Cmd: &agentpb.PanelMessage_HelloAck{HelloAck: &agentpb.HelloAck{
-			RemoteAddr: c.remoteAddr, Path: ControlPathOf(c.remoteAddr)}}})
+			RemoteAddr: c.remoteAddr, Path: ControlPathOf(c.remoteAddr), PanelEpoch: s.epoch}}})
 	}()
 	go s.pushEndpoints(c)
 	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress,

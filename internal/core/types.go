@@ -641,6 +641,11 @@ type DomainDNSRecord struct {
 	Name  string `json:"name"`
 	Value string `json:"value"`
 	Node  string `json:"node,omitempty"` // ingress node name for expected addresses
+	// Region is that node's region, and Placement how the node relates to where the service
+	// runs ("local", "region", "remote"; "" when not known): set on the targets a service's
+	// domain may point to, so the nearest ingress can be told from one in another region.
+	Region    string `json:"region,omitempty"`
+	Placement string `json:"placement,omitempty"`
 }
 
 // DomainDNSWarning is a non-blocking finding (an AAAA lookup failure while A matches, a
@@ -836,4 +841,55 @@ type Removal struct {
 // RemovalID is the queue key of a removal.
 func RemovalID(kind RemovalKind, nodeID string, target ...string) string {
 	return string(kind) + ":" + nodeID + ":" + strings.Join(target, ":")
+}
+
+// MigrationState is where a ServiceMigration stands.
+type MigrationState string
+
+const (
+	MigrationMoving MigrationState = "moving"
+	MigrationDone   MigrationState = "done"
+	MigrationFailed MigrationState = "failed"
+)
+
+// Phases of a ServiceMigration, in order. A panel restart reads the last one reached: before
+// MigrationSwitched the source still holds the only data, from it on the destination does.
+const (
+	MigrationStopping = "stopping"
+	MigrationCopying  = "copying"
+	MigrationSwitched = "switched"
+)
+
+// ServiceMigration is one move of a service with volumes to another node: its writers stop, the
+// volumes are copied and verified, the volume pin and a deployment switch to the destination
+// together. The source volumes stay on the old node until SourceCleanupAt. Taking a node
+// offline records the same row for every service whose data it moves (no SourceCleanupAt:
+// those source volumes are kept), so a panel restart knows how far each move was.
+type ServiceMigration struct {
+	ID            string         `json:"id"`
+	OrgID         string         `json:"org_id"`
+	ServiceID     string         `json:"service_id"`
+	EnvironmentID string         `json:"environment_id"`
+	FromNodeID    string         `json:"from_node_id"`
+	ToNodeID      string         `json:"to_node_id"`
+	State         MigrationState `json:"state"`
+	Phase         string         `json:"phase"`
+	Reason        string         `json:"reason"`
+	// Volumes are the Docker volume names copied; after a done move they are what is left on
+	// the source node.
+	Volumes []string `json:"volumes"`
+	// CopiedBytes is how much of the volumes' archives has reached the destination, over all
+	// volumes of this move. There is no total: an archive is streamed, not measured first.
+	CopiedBytes int64 `json:"copied_bytes"`
+	// Dormant: the service ran nothing when the move began (a sleeping preview), so the move
+	// stopped nothing and starts nothing. Set when the row is created.
+	Dormant bool `json:"dormant"`
+	// CreatedBy is the admin who asked for the move; "" for a move made by taking the source
+	// node offline.
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+	// Zero times are unset: not finished, no cleanup scheduled, source copies still there.
+	FinishedAt      time.Time `json:"finished_at"`
+	SourceCleanupAt time.Time `json:"source_cleanup_at"`
+	SourceRemovedAt time.Time `json:"source_removed_at"`
 }

@@ -21,7 +21,15 @@ type fakeOrg struct {
 	volume  map[string]string // service/env -> node
 	members []core.DBMember
 	ext     map[string]*store.ExternalAccess
-	stopped []core.Instance // instances of earlier deployments (any state), for the legacy volume fallback
+	stopped []core.Instance             // instances of earlier deployments (any state), for the legacy volume fallback
+	live    map[string]*core.Deployment // service/env -> live deployment
+}
+
+func (f *fakeOrg) LiveDeployment(_ context.Context, svc, env string) (*core.Deployment, error) {
+	if d := f.live[svc+"/"+env]; d != nil {
+		return d, nil
+	}
+	return nil, core.ErrNotFound
 }
 
 func (f *fakeOrg) Environment(_ context.Context, id string) (*core.Environment, error) {
@@ -390,5 +398,127 @@ func TestEvaluateCrossOrg(t *testing.T) {
 	}
 	if len(p.Instances) != 0 || p.Requirement != None {
 		t.Fatalf("B sees A's instances: %+v", p)
+	}
+}
+
+// A service limited to (or running in) one region whose hostname points to an ingress in
+// another region works over the mesh and crosses regions on every request. The plan says so,
+// for the saved list and for a list being checked before it is saved.
+func TestDNSFindings(t *testing.T) {
+	ctx := context.Background()
+	ingress := fakeNodes{
+		{ID: "nod_hk1", Name: "hk-1", Region: "hk", Worker: true, Ingress: true, PublicIP: "203.0.113.2", Status: core.NodeOnline},
+		{ID: "nod_us1", Name: "us-1", Region: "us-west", Worker: true, Ingress: true, PublicIP: "203.0.113.1", Status: core.NodeOnline},
+		{ID: "nod_us2", Name: "us-2", Region: "us-west", Worker: true, Status: core.NodeOnline},
+	}
+	found := func(addr string) *core.DomainDNS {
+		return &core.DomainDNS{Status: core.DomainDNSValid, Found: []core.DomainDNSRecord{{Type: "A", Value: addr}}}
+	}
+	domains := []core.Domain{
+		{Hostname: "app.example.com", DNS: found("203.0.113.2")},   // points to the hk ingress
+		{Hostname: "www.example.com", DNS: found("203.0.113.1")},   // points to the us ingress
+		{Hostname: "cdn.example.com", DNS: found("198.51.100.77")}, // a proxy in front: not judged
+		{Hostname: "new.example.com"},                              // never checked
+	}
+	f := baseOrg()
+	f.insts = []core.Instance{inst("i1", "env_prod", "nod_us2", 0, core.InstanceHealthy)}
+	svc := web(1)
+	svc.Public = true
+	deps := Deps{Store: f, Nodes: ingress, Scheduler: schedulable{}, Domains: func(_ context.Context, s, e string) ([]core.Domain, error) {
+		if s != "svc" || e != "env_prod" {
+			t.Fatalf("domains asked for %s/%s", s, e)
+		}
+		return domains, nil
+	}}
+
+	// Auto: it runs in us-west; the hostname that points to hk is the finding.
+	p, err := Evaluate(ctx, deps, svc, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.DNS) != 1 || p.DNS[0].Host != "app.example.com" || p.DNS[0].PointsTo[0] != "hk-1 (hk)" || p.DNS[0].Recommended[0] != "us-1 (us-west)" || codes(p.Warnings) != WarnDNSCrossRegion {
+		t.Fatalf("%+v %s", p.DNS, codes(p.Warnings))
+	}
+	// A list being checked before it is saved: moving the service to hk turns it around.
+	p, err = Evaluate(ctx, deps, svc, []string{"hk"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.DNS) != 1 || p.DNS[0].Host != "www.example.com" || p.DNS[0].Recommended[0] != "hk-1 (hk)" || !strings.Contains(codes(p.Warnings), WarnDNSCrossRegion) {
+		t.Fatalf("for a list that moves it to hk: %+v %s", p.DNS, codes(p.Warnings))
+	}
+	// Both regions selected: nothing crosses.
+	if p, _ = Evaluate(ctx, deps, svc, []string{"hk", "us-west"}, ""); len(p.DNS) != 0 || strings.Contains(codes(p.Warnings), WarnDNSCrossRegion) {
+		t.Fatalf("%+v", p.DNS)
+	}
+	// Not public, not running, or no domain source: no finding, and the field is an array.
+	private := web(1)
+	if p, _ = Evaluate(ctx, deps, private, nil, ""); len(p.DNS) != 0 {
+		t.Fatalf("private service: %+v", p.DNS)
+	}
+	f.insts = nil
+	if p, _ = Evaluate(ctx, deps, svc, nil, ""); len(p.DNS) != 0 {
+		t.Fatalf("not running: %+v", p.DNS)
+	}
+	p, _ = Evaluate(ctx, Deps{Store: f, Nodes: ingress, Scheduler: schedulable{}}, svc, nil, "")
+	if b, _ := json.Marshal(p); !strings.Contains(string(b), `"dns":[]`) {
+		t.Fatalf("dns is not an array: %s", b)
+	}
+}
+
+// A redeploy without a build reuses the live image, so a selected region whose workers all
+// have another architecture is flagged. Unknown on either side flags nothing.
+func TestEvaluateFlagsRegionsThatCannotRunTheImage(t *testing.T) {
+	ctx := context.Background()
+	archNodes := fakeNodes{
+		{ID: "nod_hk1", Name: "hk-1", Region: "hk", Worker: true, Status: core.NodeOnline, Arch: "arm64"},
+		{ID: "nod_hk2", Name: "hk-2", Region: "hk", Worker: true, Status: core.NodeOnline, Arch: "arm64"},
+		{ID: "nod_sg1", Name: "sg-1", Region: "sg", Worker: true, Status: core.NodeOnline, Arch: "arm64"},
+		{ID: "nod_sg2", Name: "sg-2", Region: "sg", Worker: true, Status: core.NodeOnline, Arch: "amd64"},
+		{ID: "nod_us1", Name: "us-1", Region: "us-west", Worker: true, Status: core.NodeOnline}, // older agent
+		{ID: "nod_eu1", Name: "eu-1", Region: "eu", Worker: true, Status: core.NodeOnline, Arch: "amd64", Cordoned: true},
+		{ID: "nod_eu2", Name: "eu-2", Region: "eu", Worker: true, Status: core.NodeOnline, Arch: "arm64"},
+	}
+	eval := func(imageArch string) *Plan {
+		t.Helper()
+		f := baseOrg()
+		f.live = map[string]*core.Deployment{"svc/env_prod": {ID: "dep", ServiceID: "svc", EnvironmentID: "env_prod", Image: "registry.example/app:1", ImageArch: imageArch}}
+		p, err := Evaluate(ctx, Deps{Store: f, Nodes: archNodes, Scheduler: schedulable{}}, web(1), []string{"hk", "sg", "us-west", "eu"}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	flagged := func(p *Plan) string {
+		var out []string
+		for _, r := range p.Regions {
+			if r.ArchMismatch {
+				out = append(out, r.Region)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	warned := func(p *Plan) int {
+		n := 0
+		for _, w := range p.Warnings {
+			if w.Code == WarnRegionArchMismatch {
+				n++
+			}
+		}
+		return n
+	}
+	// hk: only arm64. sg: one amd64 worker. us-west: unknown. eu: its amd64 worker is cordoned.
+	p := eval("amd64")
+	if p.ImageArch != "amd64" || flagged(p) != "hk,eu" || warned(p) != 2 {
+		t.Fatalf("amd64 image: arch %q flagged %q warnings %+v", p.ImageArch, flagged(p), p.Warnings)
+	}
+	for _, r := range p.Regions {
+		if !r.Available {
+			t.Fatalf("a region with schedulable workers stays available: %+v", r)
+		}
+	}
+	// The image's architecture is unknown: no region is flagged.
+	if p := eval(""); flagged(p) != "" || warned(p) != 0 {
+		t.Fatalf("unknown image arch: flagged %q warnings %+v", flagged(p), p.Warnings)
 	}
 }

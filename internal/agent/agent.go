@@ -61,6 +61,7 @@ type agent struct {
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
 	pubIP     *publicIPWatcher
 	endpoints *panelEndpoints
+	epoch     *panelEpoch // the newest panel epoch followed (panelepoch.go)
 	conns     *panelConns
 	// control is what the stream reports about its path (meshcontrol.go).
 	control controlState
@@ -241,6 +242,13 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if err != nil {
 		return err
 	}
+	epoch, err := openPanelEpoch(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	// A panel move this node was in the middle of when it restarted goes on.
+	panelMove := newPanelMover(cfg.DataDir)
+	go panelMove.resume(context.WithoutCancel(ctx))
 	a := &agent{
 		cfg:       cfg,
 		log:       cfg.Logger.With("node_id", ident.NodeID),
@@ -249,6 +257,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		node:      &nodeMetrics{procRoot: "/proc", diskPath: cfg.DataDir},
 		mesh:      mn,
 		endpoints: endpoints,
+		epoch:     epoch,
 		control:   controlState{min: cfg.MeshProbeMin, max: cfg.MeshProbeMax},
 
 		envProxies: envProxies,
@@ -320,6 +329,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		extPorts:   &externalPortGuard{},
 		config:     cfgSrv,
 		endpoints:  endpoints,
+		panelMove:  panelMove,
 		geo:        geo,
 		waf:        waf,
 		moe:        moe,
@@ -584,6 +594,16 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 				return
 			}
 			if ack := msg.GetHelloAck(); ack != nil {
+				// A replaced panel refuses this node itself; one that did not (it cannot verify
+				// the proof, or lost its state) is still not obeyed.
+				if stale, err := a.epoch.observe(ack.GetPanelEpoch()); stale || err != nil {
+					if err == nil {
+						err = fmt.Errorf("panel %s has epoch %d, older than the panel this node follows: it was replaced", addr, ack.GetPanelEpoch().GetEpoch())
+					}
+					a.log.Error("leaving the panel", "panel", addr, "err", err)
+					r.err = err
+					return
+				}
 				r.ackMu.Do(func() { close(r.acked) })
 				a.log.Debug("panel adopted the stream", "panel", addr, "remote", ack.GetRemoteAddr(), "path", ack.GetPath())
 				continue
@@ -733,7 +753,10 @@ func geoStatusReport(g *geoplugin.Manager) any {
 	return struct {
 		core.GeoStatus
 		LoadedAtUnix int64 `json:"loaded_at_unix,omitempty"`
-	}{st, at}
+		// Database is the monthly release the node serves ("dbip-country-lite-2026-12"); Version
+		// stays the dataset the panel asked for. Older agents omit it.
+		Database string `json:"database,omitempty"`
+	}{st, at, g.Database()}
 }
 
 func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, error) {
@@ -761,6 +784,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 	iso, isoErr := a.isolation()
 	ext, extErr, extN := a.externalAllowlist()
 	return &agentpb.Hello{
+		PanelEpoch:              a.epoch.seen(),
 		Isolation:               iso,
 		IsolationError:          isoErr,
 		ExternalAllowlist:       ext,
@@ -791,6 +815,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		SelfUpdate:              a.disp.updater != nil,
 		PanelEndpoints:          panelAddrs,
 		PanelEndpointsSupported: true,
+		PanelEpochSupported:     true,
+		PanelMoveIn:             a.disp.panelMove != nil && a.disp.panelMove.root(),
 		MeshControlSupported:    true,
 		MeshControlAddr:         a.endpoints.meshAddr(),
 		ControlDialAddr:         dialAddr,
@@ -932,7 +958,10 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			hb.WafStatusJson, _ = json.Marshal(status)
 			if events := a.waf.Events(); len(events) > 0 {
 				b, _ := json.Marshal(events)
-				a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_WafEventsJson{WafEventsJson: b}})
+				if !a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_WafEventsJson{WafEventsJson: b}}) {
+					// The stream ended between the two: the events wait for the next one.
+					a.waf.Requeue(events)
+				}
 			}
 		}
 		if sample, err := a.routers.sampleHTTP(ctx); err == nil && sample != nil {

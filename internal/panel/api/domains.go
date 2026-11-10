@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/certs"
+	"github.com/evumi/berth/internal/panel/dnscheck"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -301,12 +303,12 @@ func (s *server) dnsManager() (domainDNSManager, bool) {
 }
 
 func (s *server) serviceDomainDNSTargets(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service")); err != nil {
+	svc, err := s.org(r).Service(r.Context(), chi.URLParam(r, "service"))
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	var targets []core.DomainDNSRecord
-	var err error
 	if m, ok := s.dnsManager(); ok {
 		targets, err = m.DomainDNSTargets(r.Context())
 	}
@@ -318,8 +320,67 @@ func (s *server) serviceDomainDNSTargets(w http.ResponseWriter, r *http.Request)
 		s.writeError(w, r, err)
 		return
 	}
+	if targets, err = s.nearestTargets(r, svc, targets); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, items(targets))
+}
+
+// nearestTargets marks each ingress address with how its node relates to where the service
+// runs in the environment (?environment=, default production) and puts the nearest first:
+// every ingress reaches the service over the mesh, but one in another region adds a region
+// crossing to every request. Without a running service the order and the records are as
+// they came.
+func (s *server) nearestTargets(r *http.Request, svc *core.Service, targets []core.DomainDNSRecord) ([]core.DomainDNSRecord, error) {
+	ctx := r.Context()
+	os := s.org(r)
+	envID := r.URL.Query().Get("environment")
+	if envID == "" {
+		envs, err := os.Environments(ctx, svc.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range envs {
+			if e.Kind == core.EnvProduction && e.Status != core.EnvDeleted {
+				envID = e.ID
+			}
+		}
+	} else if env, err := os.Environment(ctx, envID); err != nil || env.ProjectID != svc.ProjectID {
+		return nil, notFound("environment")
+	}
+	if envID == "" {
+		return targets, nil
+	}
+	nodes, err := s.d.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	instances, err := os.ServiceInstances(ctx, svc.ID, envID)
+	if err != nil {
+		return nil, err
+	}
+	where := dnscheck.PlacementOf(instances, nodes)
+	ingresses := dnscheck.Ingresses(nodes)
+	byName := map[string]dnscheck.Ingress{}
+	for _, ing := range ingresses {
+		byName[ing.Name] = ing
+	}
+	rank := map[string]int{dnscheck.RelationLocal: 0, dnscheck.RelationRegion: 1, "": 2, dnscheck.RelationRemote: 3}
+	for i := range targets {
+		if ing, ok := byName[targets[i].Node]; ok && targets[i].Node != "" {
+			targets[i].Region, targets[i].Placement = ing.Region, dnscheck.Advice(ing, ingresses, where)
+		}
+	}
+	sort.SliceStable(targets, func(a, b int) bool {
+		// The CNAME target stays first; addresses are ordered nearest first.
+		if (targets[a].Type == "CNAME") != (targets[b].Type == "CNAME") {
+			return targets[a].Type == "CNAME"
+		}
+		return rank[targets[a].Placement] < rank[targets[b].Placement]
+	})
+	return targets, nil
 }
 
 func (s *server) recheckServiceDomainDNS(w http.ResponseWriter, r *http.Request) {

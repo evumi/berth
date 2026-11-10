@@ -46,7 +46,7 @@ func (r *run) outsideNode(ctx context.Context, id string) (*core.Node, bool) {
 // region and the service never starts elsewhere on empty volumes.
 func volumeRegionErr(ctx context.Context, n *core.Node) error {
 	regions := scheduler.ConstraintFrom(ctx).Regions
-	return fmt.Errorf("data migration required: the service's volumes are on node %s, outside the deployment regions %s; volumes are node-local, so the service only runs there and never starts elsewhere on empty volumes. Move the data into a selected region (take the node offline to move its services) or add region %q back to the deployment regions: %w",
+	return fmt.Errorf("data migration required: the service's volumes are on node %s, outside the deployment regions %s; volumes are node-local, so the service only runs there and never starts elsewhere on empty volumes. Move the data into a selected region (a platform admin migrates the service to a node there, or takes the node offline to move all its services) or add region %q back to the deployment regions: %w",
 		nodeRegionLabel(*n), regionNames(regions), n.Region, scheduler.ErrOutsideRegions)
 }
 
@@ -152,6 +152,9 @@ func regionDestinations(nodes []core.Node, ids []string, regions []string) []str
 func offlineTargetReason(svc *core.Service, err error) string {
 	if len(svc.DeploymentRegions) > 0 && (errors.Is(err, errNoRegionDestination) || errors.Is(err, scheduler.ErrRegionUnavailable) || errors.Is(err, scheduler.ErrRegionCapacity) || errors.Is(err, scheduler.ErrOutsideRegions)) {
 		return fmt.Sprintf("no eligible destination worker in the deployment regions %s can take the service; it stays on this node with its data", regionNames(svc.DeploymentRegions))
+	}
+	if errors.Is(err, errNoArchDestination) {
+		return err.Error() + "; it stays on this node with its data"
 	}
 	return "no eligible destination worker can take the service"
 }

@@ -75,10 +75,13 @@ type volumeSession struct {
 	done              chan moveAnswer
 }
 
-func startVolumeSession(t *testing.T, h *harness, timeout time.Duration) *volumeSession {
+func startVolumeSession(t *testing.T, h *harness, timeout time.Duration, with ...func(context.Context) context.Context) *volumeSession {
 	t.Helper()
 	v := &volumeSession{src: newVolumeAgent(t, h, true), dst: newVolumeAgent(t, h, true), done: make(chan moveAnswer, 1)}
 	v.ctx, v.cancel = context.WithTimeout(context.Background(), timeout)
+	for _, f := range with {
+		v.ctx = f(v.ctx)
+	}
 	t.Cleanup(v.cancel)
 	go func() {
 		m, err := h.srv.MoveVolume(v.ctx, v.src.e.id, v.dst.e.id, "berth-org-service-env-data", map[string]string{"berth.org": "org", "berth.service": "service"})
@@ -564,4 +567,93 @@ func TestVolumeReauthInterval(t *testing.T) {
 			t.Fatal("download did not terminate")
 		}
 	})
+}
+
+// A transfer has no total time limit, only a stall limit: it runs for many times the limit
+// while chunks keep moving, and ends once none has moved for that long.
+func TestVolumeMoveEndsOnAStallNotOnTotalTime(t *testing.T) {
+	h := newHarness(t, Config{})
+	const stall = 200 * time.Millisecond
+	h.srv.volumeStall = stall
+	v := startVolumeSession(t, h, 10*time.Second)
+	u, err := v.src.client.SendVolume(v.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u.Send(v.header()); err != nil {
+		t.Fatal(err)
+	}
+	r, err := v.receive(v.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitVolumeAttachments(t, h, v)
+	start := time.Now()
+	for time.Since(start) < 4*stall {
+		if err := u.Send(&agentpb.VolumeChunk{Data: []byte("slow but moving")}); err != nil {
+			t.Fatalf("send after %s: %v", time.Since(start), err)
+		}
+		if _, err := r.Recv(); err != nil {
+			t.Fatalf("a moving transfer ended after %s: %v", time.Since(start), err)
+		}
+		select {
+		case a := <-v.done:
+			t.Fatalf("a moving transfer ended after %s: %v", time.Since(start), a.err)
+		case <-time.After(stall / 4):
+		}
+	}
+	// Nothing moves any more.
+	idle := time.Now()
+	a := awaitVolumeMove(t, h, v)
+	if !errors.Is(a.err, core.ErrVolumeStalled) {
+		t.Fatalf("stalled transfer: %v", a.err)
+	}
+	if waited := time.Since(idle); waited < stall/2 || waited > 2*time.Second {
+		t.Fatalf("stall noticed after %s, limit %s", waited, stall)
+	}
+	// The streams end with the transfer.
+	if _, err := r.Recv(); err == nil {
+		t.Fatal("target stream outlived the stalled transfer")
+	}
+}
+
+// Agents that never attach their streams are a stall too, and cancelling still works.
+func TestVolumeMoveStallBeforeAnyDataAndCancel(t *testing.T) {
+	h := newHarness(t, Config{})
+	h.srv.volumeStall = 100 * time.Millisecond
+	v := startVolumeSession(t, h, 10*time.Second)
+	if a := awaitVolumeMove(t, h, v); !errors.Is(a.err, core.ErrVolumeStalled) {
+		t.Fatalf("transfer nobody attached to: %v", a.err)
+	}
+	h2 := newHarness(t, Config{})
+	v2 := startVolumeSession(t, h2, 10*time.Second)
+	v2.cancel()
+	if a := awaitVolumeMove(t, h2, v2); !errors.Is(a.err, context.Canceled) {
+		t.Fatalf("cancelled transfer: %v", a.err)
+	}
+}
+
+// The caller sees the bytes that reached the target, in order, ending at the archive's size.
+func TestVolumeMoveReportsProgress(t *testing.T) {
+	h := newHarness(t, Config{})
+	var seen []int64
+	v := startVolumeSession(t, h, 5*time.Second, func(ctx context.Context) context.Context {
+		return core.WithVolumeProgress(ctx, func(n int64) { seen = append(seen, n) })
+	})
+	data := bytes.Repeat([]byte("p"), 2*volumeChunkLimit+5)
+	p := relayTestVolume(t, v, data)
+	sendVolumeResult(t, v.src, v.export, p, true)
+	sendVolumeResult(t, v.dst, v.importCmd, p, true)
+	if a := awaitVolumeMove(t, h, v); a.err != nil {
+		t.Fatal(a.err)
+	}
+	// MoveVolume has returned: seen is no longer written.
+	if len(seen) == 0 || seen[len(seen)-1] != int64(len(data)) {
+		t.Fatalf("progress %v, want it to end at %d", seen, len(data))
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] <= seen[i-1] {
+			t.Fatalf("progress went backwards: %v", seen)
+		}
+	}
 }

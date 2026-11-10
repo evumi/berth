@@ -53,6 +53,8 @@ export interface RegionsViewProps {
   checking?: boolean
   checkError?: string
   saving?: boolean
+  /** Save the list and queue a deployment that applies it (a list whose check says a deployment is needed). */
+  onSaveAndDeploy?: () => void
   /** Shown with "Redeploy to apply" (a link to the deploy action). */
   applyAction?: React.ReactNode
   /** `section`: a titled block inside another panel (the project Valkey) instead of a settings card. */
@@ -85,12 +87,17 @@ export function RegionsView(p: RegionsViewProps) {
           <>
             <p className="flex items-center gap-1.5 font-desc text-sm text-description">
               <Info className="size-3.5 shrink-0" />
-              {r.saveHint}
+              {(p.current ?? plan)?.volume ? r.saveHintVolume : r.saveHint}
             </p>
             <div className="flex justify-end gap-2">
               <Button type="button" variant="ghost" disabled={!dirty || p.saving} onClick={p.onReset}>
                 {r.revert}
               </Button>
+              {p.onSaveAndDeploy && dirty && !blocked && needsDeploy(p.check?.requirement) && (
+                <Button type="button" variant="secondary" disabled={p.checking || p.saving} onClick={p.onSaveAndDeploy} data-testid="regions-save-deploy">
+                  {r.saveAndDeploy}
+                </Button>
+              )}
               <Button type="button" variant="primary" disabled={!dirty || blocked || p.checking} loading={p.saving} onClick={p.onSave} data-testid="regions-save">
                 {r.save}
               </Button>
@@ -194,7 +201,8 @@ export function RegionsView(p: RegionsViewProps) {
 
         {dirty && p.checking && !p.check && <p className="font-desc text-sm text-description">{r.checking}</p>}
         {dirty && p.checkError && <Callout tone="danger" title={r.checkFailed}>{p.checkError}</Callout>}
-        {plan && (dirty || plan.requirement !== 'none') && <PlanFeedback r={r} plan={plan} dirty={dirty} applyAction={p.applyAction} justSaved={!!state.savedNow} />}
+        {/* Warnings describe the saved list too: a service that stays on its volume node must keep saying so after the save. */}
+        {plan && (dirty || plan.requirement !== 'none' || (plan.mode === 'selected' && plan.warnings.length > 0)) && <PlanFeedback r={r} plan={plan} dirty={dirty} applyAction={p.applyAction} justSaved={!!state.savedNow} />}
         {/* Right after a save the placement may still be the old one: say it until the new plan says so too. */}
         {!dirty && state.savedNow && needsDeploy(state.savedNow.requirement) && !needsDeploy(plan?.requirement) && (
           <Callout tone="warn" title={r.applyTitle} action={p.applyAction}>{r.apply}</Callout>
@@ -258,7 +266,8 @@ function CurrentPlacement({ r, plan, envName }: { r: R; plan: PlacementPlan; env
       )}
       {running && plan.mode === 'selected' && (
         <p className="mt-2 font-desc text-xs text-description" data-testid="regions-outside">
-          {runsOutside(plan) ? r.someOutside : r.allInside}
+          {/* Volumes never move with a deployment: do not promise that the next one moves them in. */}
+          {runsOutside(plan) ? (plan.volume && !plan.volume.in_selection ? r.someOutsideVolume : r.someOutside) : r.allInside}
         </p>
       )}
     </div>
@@ -288,8 +297,18 @@ export function warningText(r: R, w: PlacementWarning, plan: PlacementPlan): str
       const names = plan.regions.filter((x) => x.selected && !x.available).map((x) => x.region)
       return names.length ? r.warnings.region_unschedulable(names.join(', ')) : r.warnings.region_unschedulable_generic
     }
+    case 'region_arch_mismatch': {
+      const names = plan.regions.filter((x) => x.selected && x.arch_mismatch).map((x) => x.region)
+      return names.length && plan.image_arch ? r.warnings.region_arch_mismatch(names.join(', '), plan.image_arch) : w.message
+    }
     case 'replication_member_limit':
       return r.warnings.replication_member_limit
+    case 'dns_cross_region': {
+      const dns = plan.dns ?? []
+      if (!dns.length) return w.message
+      const uniq = (xs: string[]) => [...new Set(xs)].join(', ')
+      return r.warnings.dns_cross_region(dns.map((d) => d.host).join(', '), uniq(dns.flatMap((d) => d.points_to)), uniq(dns.flatMap((d) => d.recommended)))
+    }
     default:
       return w.message
   }
@@ -299,7 +318,7 @@ function PlanFeedback({ r, plan, dirty, applyAction, justSaved }: { r: R; plan: 
   const req = plan.requirement
   return (
     <div className="flex flex-col gap-2" data-testid="regions-plan" data-requirement={req}>
-      {req === 'none' && (
+      {req === 'none' && dirty && (
         <p className="flex items-center gap-1.5 font-desc text-sm text-success-fg">
           <Check className="size-3.5 shrink-0" />
           {plan.mode === 'auto' ? r.requirement.noneAuto : r.requirement.none}
@@ -367,6 +386,14 @@ export function ServiceDeploymentRegions({ org, svc, env, canWrite }: { org: str
       else toastError(t, e)
     },
   })
+  const deploy = useMutation({
+    mutationFn: () => api.deploy(org, svc.id, { environment_id: env.id, mode: 'redeploy' }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['org', org, 'service', svc.id] })
+      toast(t.regions.deployQueued)
+    },
+    onError: (e) => toastError(t, e),
+  })
   const fresh = check.data && draft.join(',') === state.draft.join(',') ? check.data : undefined
   return (
     <RegionsView
@@ -382,14 +409,23 @@ export function ServiceDeploymentRegions({ org, svc, env, canWrite }: { org: str
       check={isDirty(state) ? fresh : undefined}
       checking={isDirty(state) && canWrite && !check.isError && (!fresh || check.isFetching)}
       checkError={isDirty(state) && check.isError ? errorText(t, check.error) : undefined}
-      saving={save.isPending}
+      saving={save.isPending || deploy.isPending}
       applyAction={
-        <Button asChild size="sm">
-          <Link to="/o/$org/services/$service/deployments" params={{ org, service: svc.id }} search={{ env: env.id }}>
-            {t.regions.applyAction}
-          </Link>
-        </Button>
+        <span className="flex flex-wrap gap-2">
+          {canWrite && (
+            <Button type="button" size="sm" variant="primary" loading={deploy.isPending} onClick={() => deploy.mutate()} data-testid="regions-deploy-now">
+              {t.regions.deployNow}
+            </Button>
+          )}
+          <Button asChild size="sm">
+            <Link to="/o/$org/services/$service/deployments" params={{ org, service: svc.id }} search={{ env: env.id }}>
+              {t.regions.applyAction}
+            </Link>
+          </Button>
+        </span>
       }
+      // The deployment is queued only once the list is saved: a failed save deploys nothing.
+      onSaveAndDeploy={() => save.mutate(state.draft, { onSuccess: () => deploy.mutate() })}
       onToggle={(region) => dispatch({ type: 'toggle', region })}
       onAuto={() => dispatch({ type: 'auto' })}
       onReset={() => dispatch({ type: 'reset' })}

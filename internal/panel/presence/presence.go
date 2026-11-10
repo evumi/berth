@@ -13,6 +13,13 @@ import (
 // ProcessStart is the clock every subsystem measures the startup window against.
 var ProcessStart = time.Now()
 
+// RestoreHold, when set, is until when a panel restored from a backup keeps the backends of
+// every node it has not heard from yet (set once at startup, before any subsystem reads it).
+// The snapshot's last-seen times are as old as the move took, so the startup window alone
+// would withdraw running services from the routes while their nodes are still finding the
+// new panel. It matches the failover hold (disaster.ClaimRestoreHold).
+var RestoreHold time.Time
+
 const (
 	// StartupWindow: agents back off up to a minute while the panel is down, so a node last seen
 	// by the previous process gets this long to reconnect before its backends are withdrawn.
@@ -72,6 +79,9 @@ func (c Clock) Until(n core.Node) time.Time {
 	}
 	started := c.started()
 	if n.LastSeen.Before(started) {
+		if hold := RestoreHold; !hold.IsZero() && hold.After(started.Add(StartupWindow)) {
+			return hold
+		}
 		if !n.LastSeen.After(started.Add(-StartupLookback)) {
 			return time.Time{}
 		}

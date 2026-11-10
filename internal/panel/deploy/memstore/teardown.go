@@ -2,6 +2,7 @@ package memstore
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -93,6 +94,7 @@ func (s *Store) cascadeServiceLocked(id string) {
 			delete(s.holds, k)
 		}
 	}
+	s.migrations = slices.DeleteFunc(s.migrations, func(m core.ServiceMigration) bool { return m.ServiceID == id })
 	for k, key := range s.dbKeys {
 		if key.ServiceID == id {
 			delete(s.dbKeys, k)

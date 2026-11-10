@@ -38,6 +38,36 @@ as long as it arrives within the receive deadline. Because a slow client can the
 reach the engine, block-mode deployments should consider `fail_mode: closed` rather than relying
 on the inspection timeout to bound upload time.
 
+Limits that are enforced as verdicts, not as "unavailable" (which `fail_mode: open` would pass
+on):
+
+- **Arguments.** The engine inspects up to 4000 arguments per source (query, path, body). A
+  request with more is refused by rule 999900 (headers phase) or 999901 (body phase), shown
+  in events like any rule; an application that really sends more excludes it for a path. The
+  rule set's recommended configuration kept the first 1000 and dropped the rest silently, so
+  padding a request with harmless arguments hid the one that carried the attack.
+- **URI over 16 KiB, method over 32 bytes, more than 100 header names.** Blocked in block
+  mode and logged in log mode, whatever the fail mode.
+- **A body cut at the body cap** is inspected in part and never refused for its size: the
+  "request body failed to parse" rule (200002) is removed for that request, because a JSON
+  document cut in the middle does not parse. The mark is set inside the engine; a header of
+  that name from a client is dropped.
+
+The inspection timeout is the budget of a request without a body; each KiB of inspected body
+adds 6 ms to it (inspection costs 3 to 5 ms per KiB). With one fixed value a body padded to a
+few KiB timed out, which fail-open passes uninspected and fail-closed refuses. Receiving the
+body prefix does not hold an inspection slot: up to 256 requests may be buffering at once, and
+a slot is taken only once the body is here.
+
+Events wait on the node, in a queue of at most 1000, until a heartbeat hands them to the panel.
+The queue and the counters (inspections, blocks, the per-hour blocks behind "blocked in the last
+24 hours") are saved to `waf-state.json` in the agent's data directory every few seconds and
+when the agent stops, and loaded when it starts: an agent restart (so every upgrade) keeps
+them. Events that could not be sent because the stream ended go back to the front of the
+queue. The panel stores an event with the time the node recorded when that is within the last
+24 hours and not in the future, so events that waited through a panel restart keep the time
+they happened.
+
 Each environment can separately enable `response_headers` (default false). Edge calls
 Coraza phase 3 inside `ReverseProxy.ModifyResponse`, before stripping backend headers,
 injecting the toolbar or writing headers to the visitor. A blocking verdict produces the
@@ -48,9 +78,28 @@ are used; the phase-3 outbound anomaly threshold is 4. For example CRS 950100 at
 matches a 5xx response status. Phase 4 is not implemented.
 
 Phase 3 retains the original Coraza transaction, keyed by an edge-generated random
-256-bit token and profile ID. There are at most 128 retained transactions per process,
-with a ten-minute crash-cleanup lease and a one-minute reap timer. The edge releases a
-transaction when the proxy finishes, errors or is cancelled. A response consumes it once;
+256-bit token and profile ID. The process retains at most half as many transactions as its
+memory budget has MiB, at least 128 and at most 2048 (128 at the default 256 MiB, 512 at
+1024 MiB); the engine reads the budget from `GOMEMLIMIT` and the agent computes the same
+number, so the edge never sends the engine one more than it keeps. A retained transaction of
+a request without a body is about 70 KiB; one with a large form body can be several MiB.
+There is a ten-minute crash-cleanup lease and a one-minute reap timer. The edge takes a
+transaction once the request body has arrived and releases it when the response headers
+have been inspected (or the response is a 101, which is not inspected), or earlier when the
+proxy errors or is cancelled: a WebSocket, a download or an event stream does not hold one
+while it is open.
+
+A request that finds every transaction taken follows the fail mode, and is counted:
+
+- fail-closed: it is answered 503 before it is inspected or sent to the application;
+- fail-open: its request is inspected and the verdict enforced as usual; only its response
+  headers go uninspected.
+
+`edge_waf_response_overflow_total` on the node's metrics page (EDGE-CACHE.md
+"Observability") counts both, next to `edge_waf_response_transactions` and
+`edge_waf_response_capacity`, and the agent logs a warning at most once a minute while it
+happens. Raise the plugin's memory budget to raise the capacity. A response consumes a
+transaction once;
 configuration replacement leaves existing transactions intact. A response after the lease
 expires is explicitly unavailable and follows fail_mode. Long responses are not cut off
 at the request inspection timeout; each inspection call gets its own timeout.

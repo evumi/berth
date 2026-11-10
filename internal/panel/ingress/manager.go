@@ -249,11 +249,19 @@ func (m *Manager) send(ctx context.Context, id string, req *agentpb.ConfigureIng
 	if err != nil {
 		return errors.New("ingress command failed; check the agent connection and retry")
 	}
+	if res.GetIngressCommitted() {
+		return errAgentCommitted
+	}
 	if !res.GetOk() {
 		return fmt.Errorf("ingress preparation: %s", res.GetError())
 	}
 	return nil
 }
+
+// errAgentCommitted: the agent refused a reset because its ingress is committed (the commit
+// took effect and its acknowledgement was lost).
+var errAgentCommitted = errors.New("the node already committed its ingress")
+
 func (m *Manager) promote(ctx context.Context, id string) (result error) {
 	original, err := m.c.Store.System().Node(ctx, id)
 	if err != nil {
@@ -409,6 +417,13 @@ func (m *Manager) rollback(ctx context.Context, id, message string) error {
 	// agent should stop looking like an ingress node after its next restart too, not just for
 	// the rest of this process's lifetime.
 	if err = m.send(ctx, id, &agentpb.ConfigureIngress{Reset_: true}); err != nil {
+		if errors.Is(err, errAgentCommitted) {
+			// The node listens publicly for good and refuses every reset: rolling back can
+			// never finish. Go back to activating with a fresh budget; the commit is
+			// idempotent and its acknowledgement is what was missing.
+			m.clearActivating(id)
+			return m.c.Store.System().SetNodeIngressPhase(ctx, id, "rolling_back", "activating", "the node already committed its ingress; finishing the activation")
+		}
 		return err
 	}
 	return m.c.Store.System().SetNodeIngressPhase(ctx, id, "rolling_back", "failed", message)

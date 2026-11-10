@@ -53,8 +53,9 @@ type Options struct {
 	// at PanelRelayURLToken and the relay gets every backend (ApplyRoutes.panel_relay).
 	PanelRelay bool
 	// Passthrough routes TLS hosts untouched (SNI, no termination) to a TCP backend on the
-	// websecure entrypoint, only in the control node's document: Headscale's control endpoint
-	// and its embedded DERP, which terminate TLS themselves.
+	// websecure entrypoint: Headscale's control endpoint and its embedded DERP, which
+	// terminate TLS themselves. These are the control node's routes; the other ingress nodes
+	// send the same names to the control node's ingress (Refresher.relayedPassthrough).
 	Passthrough []Passthrough
 	// SeqFile persists the route version sequence (data dir), so versions keep growing across
 	// panel restarts and clock steps. Empty: kept in memory only.
@@ -641,6 +642,10 @@ func Render(in Input, opt Options) (*Rendered, error) {
 					}
 				}
 				h.HealthPath = sv.Health.Path
+				// The same timeout Traefik's check gets (healthFor); the agent defaults 0 to 2 s.
+				if sv.Health.Path != "" {
+					h.HealthTimeoutSeconds = int32(sv.Health.TimeoutSeconds)
+				}
 			}
 			ae.Hosts = append(ae.Hosts, h)
 			r := router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}}

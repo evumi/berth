@@ -32,7 +32,7 @@ import type {
   KvValue,
   ProjectCapabilities,
   PlacementConflict,
-  PlacementPlan,
+  PlacementPlan, ServiceMigration, ServiceMigrationsView, PanelMove, PanelMoveStatus,
   RegionOption,
   DeadLetter,
   DlqSelection,
@@ -662,6 +662,12 @@ export const api = {
   /** The plan a region list would give, without saving (members; 422 like PATCH). */
   checkPlacement: (org: string, service: string, body: { deployment_regions: string[]; environment_id?: string }, signal?: AbortSignal) =>
     request<PlacementPlan>(`${o(org)}/services/${id(service)}/placement/check`, { method: 'POST', body, signal }),
+  /** Platform admins: where the service's volumes are, the nodes it could move to and its moves. */
+  nodeMigrations: (org: string, service: string, environment?: string) =>
+    request<ServiceMigrationsView>(`${o(org)}/services/${id(service)}/node-migrations`, { query: { environment } }),
+  /** Platform admins: stop the service, copy its volumes to the node and start it there. */
+  migrateService: (org: string, service: string, body: { environment_id: string; node_id: string; confirm: string }) =>
+    request<ServiceMigration>(`${o(org)}/services/${id(service)}/node-migrations`, { method: 'POST', body }),
   deleteService: (org: string, service: string) =>
     request<void>(`${o(org)}/services/${id(service)}`, { method: 'DELETE' }),
   /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
@@ -712,8 +718,8 @@ export const api = {
     request<CopyVariablesResult>(`${o(org)}/environments/${id(env)}/variables/copy`, { method: 'POST', body }),
 
   // Domains
-  domainDNSTargets: (org: string, service: string) =>
-    list<DomainDNSRecord>(`${o(org)}/services/${id(service)}/domain-dns-targets`),
+  domainDNSTargets: (org: string, service: string, environment?: string) =>
+    list<DomainDNSRecord>(`${o(org)}/services/${id(service)}/domain-dns-targets${environment ? `?environment=${encodeURIComponent(environment)}` : ''}`),
   recheckDomainDNS: (org: string, service: string, domain: string) =>
     request<Domain>(`${o(org)}/services/${id(service)}/domains/${id(domain)}/dns-check`, { method: 'POST' }),
   domains: (org: string, service: string, environment?: string) =>
@@ -770,6 +776,13 @@ export const api = {
   panelEndpoints: () => request<PanelEndpoints>('/nodes/panel-endpoints'),
   putPanelEndpoints: (endpoints: string[]) => request<PanelEndpoints>('/nodes/panel-endpoints', { method: 'PUT', body: { endpoints } }),
   panelBackends: () => request<PanelBackends>('/nodes/panel-backends'),
+  panelMove: () => request<PanelMoveStatus>('/nodes/panel-move'),
+  /** Prepares the move; the destination node's agent then sets the node up by itself. */
+  startPanelMove: (nodeId: string) => request<{ move: PanelMove }>('/nodes/panel-move', { method: 'POST', body: { node_id: nodeId } }),
+  /** Retires this panel in favour of the standby on the destination. */
+  switchPanelMove: (body: { confirm: string; force?: boolean }) => request<PanelMove>('/nodes/panel-move/switch', { method: 'POST', body }),
+  cancelPanelMove: () => request<void>('/nodes/panel-move/cancel', { method: 'POST' }),
+  completePanelMove: () => request<void>('/nodes/panel-move/complete', { method: 'POST' }),
   putPanelBackends: (backends: string[]) => request<PanelBackends>('/nodes/panel-backends', { method: 'PUT', body: { backends } }),
   /** Takes a node out of service; `confirm` must be the node's exact name. */
   offlineNode: (node: string, confirm: string) => request<BerthNode>(`/nodes/${id(node)}/offline`, { method: 'POST', body: { confirm } }),

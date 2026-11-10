@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dnscheck"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -52,9 +54,14 @@ const (
 
 // Warning codes.
 const (
-	WarnReplicasBelowRegions   = "replicas_below_regions"
-	WarnVolumeSingleRegion     = "volume_single_region"
-	WarnRegionUnschedulable    = "region_unschedulable"
+	WarnReplicasBelowRegions = "replicas_below_regions"
+	WarnVolumeSingleRegion   = "volume_single_region"
+	// WarnDNSCrossRegion: hostnames listed in Plan.DNS point to ingress nodes in other regions.
+	WarnDNSCrossRegion      = "dns_cross_region"
+	WarnRegionUnschedulable = "region_unschedulable"
+	// WarnRegionArchMismatch: a selected region has schedulable workers, none of the image's
+	// architecture (RegionView.ArchMismatch).
+	WarnRegionArchMismatch     = "region_arch_mismatch"
 	WarnReplicationMemberLimit = "replication_member_limit"
 )
 
@@ -68,6 +75,7 @@ type OrgStore interface {
 	ExternalAccess(ctx context.Context, serviceID string) (*store.ExternalAccess, error)
 	DeploymentPage(ctx context.Context, serviceID string, f store.DeploymentFilter) ([]core.Deployment, error)
 	Instances(ctx context.Context, deploymentID string) ([]core.Instance, error)
+	LiveDeployment(ctx context.Context, serviceID, environmentID string) (*core.Deployment, error)
 }
 
 // Nodes lists every node (store.System).
@@ -85,21 +93,38 @@ type Deps struct {
 	Store     OrgStore
 	Nodes     Nodes
 	Scheduler Scheduler
+	// Domains lists the service's hostnames in an environment with their last DNS check (nil:
+	// the plan carries no DNS findings).
+	Domains func(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error)
+}
+
+// DNSFinding is a hostname of the service whose DNS points to ingress nodes away from where
+// the service runs (or, for a selected region list, is to run): it is served across regions
+// on every request. PointsTo and Recommended name ingress nodes with their region.
+type DNSFinding struct {
+	Host        string   `json:"host"`
+	PointsTo    []string `json:"points_to"`
+	Recommended []string `json:"recommended"`
 }
 
 // Plan is the placement plan of one environment, with the requirement and conflicts over all
 // environments of the service (docs/API.md "Deployment regions").
 type Plan struct {
-	EnvironmentID     string         `json:"environment_id"`
-	Mode              string         `json:"mode"` // auto | selected
-	DeploymentRegions []string       `json:"deployment_regions"`
-	Replicas          int            `json:"replicas"`
-	Requirement       Requirement    `json:"requirement"`
-	Regions           []RegionView   `json:"regions"`
-	Instances         []InstanceView `json:"instances"`
-	Volume            *VolumeView    `json:"volume"`
-	Conflicts         []Conflict     `json:"conflicts"`
-	Warnings          []Warning      `json:"warnings"`
+	EnvironmentID     string      `json:"environment_id"`
+	Mode              string      `json:"mode"` // auto | selected
+	DeploymentRegions []string    `json:"deployment_regions"`
+	Replicas          int         `json:"replicas"`
+	Requirement       Requirement `json:"requirement"`
+	// ImageArch is the architecture of the environment's live image (amd64, arm64), which a
+	// redeploy without a build reuses; "" when unknown (a registry image, nothing live).
+	ImageArch string       `json:"image_arch"`
+	Regions   []RegionView `json:"regions"`
+	// DNS lists the hostnames whose DNS points away from where the service runs (WarnDNSCrossRegion).
+	DNS       []DNSFinding   `json:"dns"`
+	Instances []InstanceView `json:"instances"`
+	Volume    *VolumeView    `json:"volume"`
+	Conflicts []Conflict     `json:"conflicts"`
+	Warnings  []Warning      `json:"warnings"`
 }
 
 // RegionView is one region of the plan.
@@ -108,6 +133,9 @@ type RegionView struct {
 	Selected  bool   `json:"selected"`
 	Available bool   `json:"available"` // at least one schedulable worker
 	Instances int    `json:"instances"` // live instances of this environment there
+	// ArchMismatch: the region has schedulable workers, and every one has a known
+	// architecture other than Plan.ImageArch. Unknown on either side is no mismatch.
+	ArchMismatch bool `json:"arch_mismatch"`
 }
 
 // InstanceView is one live (starting, healthy, draining) instance of the environment.
@@ -203,16 +231,28 @@ func Evaluate(ctx context.Context, d Deps, svc *core.Service, regions []string, 
 	if err != nil {
 		return nil, fmt.Errorf("list nodes: %w", err)
 	}
+	imageArch := ""
+	switch live, err := d.Store.LiveDeployment(ctx, svc.ID, target.ID); {
+	case errors.Is(err, core.ErrNotFound):
+	case err != nil:
+		return nil, err
+	case live != nil:
+		imageArch = live.ImageArch
+	}
 	nodes := map[string]core.Node{}
 	workers := map[string]int{}
+	runs := map[string]int{} // schedulable workers per region that can run the live image
 	for _, n := range list {
 		nodes[n.ID] = n
 		if n.Region != "" && d.Scheduler != nil && d.Scheduler.Schedulable(n) {
 			workers[n.Region]++
+			if !core.ArchMismatch(imageArch, n.Arch) {
+				runs[n.Region]++
+			}
 		}
 	}
 	e := &evaluator{d: d, svc: svc, regions: regions, nodes: nodes}
-	p := &Plan{EnvironmentID: target.ID, Mode: "auto", DeploymentRegions: slices.Clone(regions), Replicas: svc.Replicas,
+	p := &Plan{EnvironmentID: target.ID, Mode: "auto", DeploymentRegions: slices.Clone(regions), Replicas: svc.Replicas, ImageArch: imageArch,
 		Requirement: None, Regions: []RegionView{}, Instances: []InstanceView{}, Conflicts: []Conflict{}, Warnings: []Warning{}}
 	if len(regions) > 0 {
 		p.Mode = "selected"
@@ -241,8 +281,74 @@ func Evaluate(ctx context.Context, d Deps, svc *core.Service, regions []string, 
 		memberLimit = false
 	}
 	p.Regions = regionViews(regions, p.Instances, workers)
+	for i := range p.Regions {
+		r := &p.Regions[i]
+		r.ArchMismatch = workers[r.Region] > 0 && runs[r.Region] == 0
+	}
 	p.Warnings = e.warnings(regions, workers, memberLimit)
+	for _, r := range p.Regions {
+		if r.Selected && r.ArchMismatch {
+			p.Warnings = append(p.Warnings, Warning{Code: WarnRegionArchMismatch,
+				Message: fmt.Sprintf("no schedulable worker in region %s runs %s images, which the current image is built for: a redeploy of that image fails there until the service is built again from source or such a worker is added", r.Region, imageArch)})
+		}
+	}
+	if p.DNS, err = dnsFindings(ctx, d, svc, target.ID, regions, list); err != nil {
+		return nil, err
+	}
+	if len(p.DNS) > 0 {
+		hosts := make([]string, len(p.DNS))
+		for i, f := range p.DNS {
+			hosts[i] = f.Host
+		}
+		p.Warnings = append(p.Warnings, Warning{Code: WarnDNSCrossRegion,
+			Message: "DNS of " + strings.Join(hosts, ", ") + " points to an ingress node in another region than the service; requests cross regions until the records point to an ingress near it"})
+	}
 	return p, nil
+}
+
+// dnsFindings relates the DNS of the service's hostnames to where it runs. For a selected
+// region list that is where it is to run: the list itself, with the nodes it runs on already
+// inside it. The answers are those of each domain's last DNS check; nothing is looked up.
+func dnsFindings(ctx context.Context, d Deps, svc *core.Service, envID string, regions []string, nodes []core.Node) ([]DNSFinding, error) {
+	out := []DNSFinding{}
+	if d.Domains == nil || !svc.Public {
+		return out, nil
+	}
+	domains, err := d.Domains(ctx, svc.ID, envID)
+	if err != nil || len(domains) == 0 {
+		return out, err
+	}
+	instances, err := d.Store.ServiceInstances(ctx, svc.ID, envID)
+	if err != nil {
+		return nil, err
+	}
+	where := dnscheck.PlacementOf(instances, nodes)
+	if len(regions) > 0 {
+		region := map[string]string{}
+		for _, n := range nodes {
+			region[n.ID] = n.Region
+		}
+		where.Nodes = slices.DeleteFunc(where.Nodes, func(id string) bool { return !core.InRegions(region[id], regions) })
+		where.Regions = slices.Clone(regions)
+	}
+	ingresses := dnscheck.Ingresses(nodes)
+	label := func(xs []dnscheck.Ingress) []string {
+		names := make([]string, len(xs))
+		for i, x := range xs {
+			names[i] = x.Name
+			if x.Region != "" {
+				names[i] += " (" + x.Region + ")"
+			}
+		}
+		return names
+	}
+	for _, dm := range domains {
+		a := dnscheck.Assess(dnscheck.Answers(dm), ingresses, where)
+		if a.CrossRegion {
+			out = append(out, DNSFinding{Host: dm.Hostname, PointsTo: label(a.PointsTo), Recommended: label(a.Recommended)})
+		}
+	}
+	return out, nil
 }
 
 type evaluator struct {

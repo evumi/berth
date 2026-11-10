@@ -267,3 +267,46 @@ func TestFailoverRetriesReplacementFailureAndDeduplicates(t *testing.T) {
 		t.Fatalf("duplicate pending/live recovery: %d deployments", len(ds))
 	}
 }
+
+// A restored panel cannot tell a node that is slow to find it from one that is down. Until the
+// hold ends such a node is not failed over: it still runs its services, and a failover would
+// start second copies and promote replicas next to running primaries.
+func TestResumeFailoverHonoursTheRestoreHold(t *testing.T) {
+	for name, hold := range map[string]time.Duration{"held": time.Hour, "hold already over": -time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestEnv(t, 2, func(c *Config) {
+				c.OfflineGrace = 50 * time.Millisecond
+				c.FailoverHoldUntil = time.Now().Add(hold)
+			})
+			s := e.service("svc_web", nil)
+			d := e.queue(s.ID, nil)
+			e.wait(d.ID, core.DeployLive)
+			e.settle()
+			source := e.instances(d.ID)[0].NodeID
+			ctx := context.Background()
+			mustOffline(t, e, source, d.CreatedAt.Add(time.Millisecond))
+			if err := e.o.ResumeFailovers(ctx); err != nil {
+				t.Fatal(err)
+			}
+			moved := func() bool {
+				ds, _ := e.st.Org(e.org).Deployments(ctx, s.ID, e.env, 20)
+				return len(ds) > 1
+			}
+			if hold > 0 {
+				time.Sleep(400 * time.Millisecond)
+				if moved() {
+					t.Fatal("a node was failed over during the restore hold")
+				}
+				return
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				if moved() {
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			t.Fatal("after the hold the ordinary grace must apply")
+		})
+	}
+}

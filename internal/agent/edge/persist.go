@@ -39,6 +39,16 @@ func (s *Server) loadState() {
 		s.log.Warn("edge: invalid saved client IP policy; waiting for the panel")
 		return
 	}
+	// The saved table was applied before it was saved, so its purges already ran. Running
+	// them again would empty those hosts' caches at every agent restart, long after the purge.
+	if cur := s.tab.Load(); len(ae.GetPurge()) > 0 {
+		if cur.purged == nil {
+			cur.purged = map[string]bool{}
+		}
+		for _, p := range ae.GetPurge() {
+			cur.purged[p.GetId()] = true
+		}
+	}
 	if err := s.apply(ae, envelope.ClientIPPolicy); err != nil {
 		s.log.Warn("edge: saved table not applied", "err", err)
 	}

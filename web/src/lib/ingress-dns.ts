@@ -62,6 +62,10 @@ export type BackendRecord = {
   instances: IngressInstance[]
   /** Wildcards: the covered hostnames that keep the group out of the switchable list. */
   blocking?: string[]
+  /** How this node relates to where the hostname's service runs; "" for hostnames without one. */
+  placement?: 'local' | 'region' | 'remote' | ''
+  /** The nodes the service runs on, with their region. */
+  runs_on?: string[]
 }
 
 export function switchable(state: BackendState) {
@@ -119,4 +123,40 @@ export function lastChecked(records: BackendRecord[]): string | undefined {
     if (r.checked_at && (!latest || r.checked_at > latest)) latest = r.checked_at
   }
   return latest
+}
+
+/**
+ * The DNS check over every record of an ingress view (GET /nodes/{node}/ingress `dns`). The
+ * counts add up to `total`; `state` is the overall conclusion the panel derived from them.
+ */
+export type IngressDNSSummary = {
+  state: 'unchecked' | 'incomplete' | 'mismatch' | 'proxied' | 'pointing' | string
+  total: number
+  points_to_node: number
+  proxy: number
+  other_target: number
+  missing: number
+  lookup_failed: number
+  unchecked: number
+}
+
+/**
+ * Tone of the overall DNS conclusion: only "every hostname points to this node" is ok. A
+ * check with failed or unreached lookups has no conclusion and is never shown as passing.
+ */
+export function dnsSummaryTone(
+  summary: IngressDNSSummary | undefined,
+): 'ok' | 'warn' | 'danger' | undefined {
+  if (!summary || summary.total === 0 || summary.state === 'unchecked') return undefined
+  if (summary.state === 'pointing') return 'ok'
+  if (summary.state === 'incomplete') return 'danger'
+  return 'warn'
+}
+
+/** Tone of one record's DNS state badge. */
+export function dnsStateTone(state: string): 'ok' | 'warn' | 'danger' | 'neutral' {
+  if (state === 'points_to_node') return 'ok'
+  if (state === 'lookup_failed') return 'danger'
+  if (state === 'missing' || state === 'other_target') return 'warn'
+  return 'neutral'
 }

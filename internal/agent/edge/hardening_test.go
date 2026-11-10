@@ -475,7 +475,7 @@ func TestHealthChecksConcurrent(t *testing.T) {
 		t.Cleanup(srv.Close)
 		urls = append(urls, &agentpb.EdgeBackend{Url: srv.URL})
 	}
-	e := New(Config{HealthInterval: 100 * time.Millisecond})
+	e := New(Config{HealthInterval: 100 * time.Millisecond, HealthFailures: 1})
 	if err := e.Apply(&agentpb.ApplyEdge{Version: "1", Hosts: []*agentpb.EdgeHost{{Host: host, Backends: urls, HealthPath: "/healthz"}}}); err != nil {
 		t.Fatal(err)
 	}

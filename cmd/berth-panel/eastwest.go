@@ -17,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/eastwest"
+	"github.com/evumi/berth/internal/panel/panelmove"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -25,6 +26,16 @@ type edgeFlags struct {
 	headscaleHost    string
 	derpHost         string
 	headscaleBackend string
+	// headscaleContainer names the Headscale container on the panel's machine, for a panel
+	// move that takes it along.
+	headscaleContainer string
+}
+
+func (e *edgeFlags) container() string {
+	if e.headscaleContainer == "" {
+		return panelmove.DefaultHeadscaleContainer
+	}
+	return e.headscaleContainer
 }
 
 func (e *edgeFlags) register() {
@@ -34,6 +45,8 @@ func (e *edgeFlags) register() {
 		"public hostname of Headscale's embedded DERP (e.g. derp.example.com); TLS passthrough like --headscale-public-host")
 	flag.StringVar(&e.headscaleBackend, "headscale-tls-backend", os.Getenv("BERTH_HEADSCALE_TLS_BACKEND"),
 		"host:port of Headscale's TLS listener as Traefik on the control node dials it (default: host:port of --headscale-url)")
+	flag.StringVar(&e.headscaleContainer, "headscale-container", os.Getenv("BERTH_HEADSCALE_CONTAINER"),
+		"name of the Headscale container on the panel's machine (default "+panelmove.DefaultHeadscaleContainer+"); a panel move takes it along to the new machine")
 }
 
 // passthrough returns the SNI passthrough routes for the control node's Traefik.

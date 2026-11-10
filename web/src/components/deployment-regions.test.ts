@@ -116,6 +116,26 @@ describe('RegionsView', () => {
     expect(html.match(/data-testid="regions-warning-region_unschedulable"/g)).toHaveLength(1)
     expect(html).toContain(escape(r.warnings.region_unschedulable('sg')))
   })
+  it('names the selected regions whose workers cannot run the current image', () => {
+    const check = plan({
+      deployment_regions: ['hk', 'sg'], image_arch: 'amd64',
+      regions: [{ region: 'hk', selected: true, available: true, instances: 1, arch_mismatch: true }, { region: 'sg', selected: true, available: true, instances: 0 }],
+      warnings: [{ code: 'region_arch_mismatch', message: 'server text' }],
+    })
+    const html = render({ actions: [{ type: 'toggle', region: 'hk' }, { type: 'toggle', region: 'sg' }], check })
+    expect(html).toContain('data-testid="regions-warning-region_arch_mismatch"')
+    expect(html).toContain(escape(r.warnings.region_arch_mismatch('hk', 'amd64')))
+    expect(html).not.toContain('server text')
+  })
+  it('says which hostnames point to an ingress in another region, for a saved list and for a draft', () => {
+    const dns = [{ host: 'shop.example.com', points_to: ['hk-1 (hk)'], recommended: ['us-1 (us-west)'] }, { host: 'www.example.com', points_to: ['hk-1 (hk)'], recommended: ['us-1 (us-west)'] }]
+    const warned = plan({ deployment_regions: ['us-west'], dns, warnings: [{ code: 'dns_cross_region', message: 'm' }] })
+    const text = escape(r.warnings.dns_cross_region('shop.example.com, www.example.com', 'hk-1 (hk)', 'us-1 (us-west)'))
+    expect(render({ saved: ['us-west'], current: warned })).toContain(text)
+    expect(render({ actions: [{ type: 'toggle', region: 'us-west' }], check: warned })).toContain(text)
+    // A panel that sends the code without the list still shows its message.
+    expect(render({ saved: ['us-west'], current: plan({ deployment_regions: ['us-west'], warnings: [{ code: 'dns_cross_region', message: 'from the server' }] }) })).toContain('from the server')
+  })
   it('a 409 on save shows the conflicts and keeps the selection', () => {
     const conflict = { environment_id: 'env_p', environment_name: 'production', kind: 'volume', node_name: 'singapore-1', region: 'sg', message: 'm' }
     const html = render({ saved: ['sg'], actions: [{ type: 'toggle', region: 'sg' }, { type: 'toggle', region: 'hk' }, { type: 'conflicts', conflicts: [conflict] }] })
@@ -124,6 +144,51 @@ describe('RegionsView', () => {
     expect(html).toContain(escape(r.conflict(r.conflictKinds.volume!, 'production', 'singapore-1', 'sg')))
     expect(checked(html, 'region-option-hk')).toBe(true)
     expect(unchecked(html, 'region-option-sg')).toBe(true)
+  })
+  it('keeps the volume warning after the save: a saved list that moves nothing still says the service stays on its volume node', () => {
+    const volume = { node_name: 'hk-1', region: 'hk', in_selection: true }
+    const current = plan({
+      deployment_regions: ['us-west', 'hk'], volume,
+      warnings: [{ code: 'volume_single_region', message: 'y' }, { code: 'region_unschedulable', message: 'region sg' }],
+    })
+    const html = render({ saved: ['us-west', 'hk'], current })
+    expect(html).toContain(escape(r.warnings.volume_single_region))
+    expect(html).toContain('data-testid="regions-warning-region_unschedulable"')
+    // Not a check of an unsaved list: no "nothing to move" verdict next to the warning.
+    expect(html).not.toContain(r.requirement.none)
+    expect(html).toContain(r.saveHintVolume)
+    expect(html).not.toContain(r.saveHint)
+  })
+  it('a saved list without warnings stays quiet, and a service without volumes keeps the plain hint', () => {
+    const html = render({ saved: ['hk'], current: plan({}) })
+    expect(html).not.toContain('data-testid="regions-plan"')
+    expect(html).toContain(r.saveHint)
+  })
+  it('never promises that a deployment moves a volume into the selection', () => {
+    const current = plan({
+      deployment_regions: ['us-west'],
+      instances: [{ id: 'ins_1', state: 'healthy', node_name: 'hk-1', region: 'hk', in_selection: false }],
+      volume: { node_name: 'hk-1', region: 'hk', in_selection: false },
+    })
+    const html = render({ saved: ['us-west'], current })
+    expect(html).toContain(escape(r.someOutsideVolume))
+    expect(html).not.toContain(r.someOutside)
+    // Stateless instances outside the selection are still replaced by the next deployment.
+    const stateless = render({ saved: ['us-west'], current: plan({ deployment_regions: ['us-west'], instances: [{ id: 'ins_1', state: 'healthy', node_name: 'hk-1', region: 'hk', in_selection: false }] }) })
+    expect(stateless).toContain(r.someOutside)
+  })
+  it('offers "save and deploy" only for an unsaved list whose check says a deployment applies it', () => {
+    const toggle: RegionsAction[] = [{ type: 'toggle', region: 'hk' }]
+    const withHandler = (check: PlacementPlan | undefined, actions = toggle) => render({ actions, check, onSaveAndDeploy: noop })
+    expect(withHandler(plan({ requirement: 'redeploy' }))).toContain('data-testid="regions-save-deploy"')
+    expect(withHandler(plan({ requirement: 'replication' }))).toContain(r.saveAndDeploy)
+    expect(withHandler(plan({ requirement: 'none' }))).not.toContain('data-testid="regions-save-deploy"')
+    // Volumes outside the selection: nothing can be saved, so nothing is deployed either.
+    expect(withHandler(plan({ requirement: 'data_migration_required' }))).not.toContain('data-testid="regions-save-deploy"')
+    expect(withHandler(undefined)).not.toContain('data-testid="regions-save-deploy"')
+    expect(withHandler(plan({ requirement: 'redeploy' }), [])).not.toContain('data-testid="regions-save-deploy"')
+    // Views without a deploy action (the project Valkey deploys itself) never show it.
+    expect(render({ actions: toggle, check: plan({ requirement: 'redeploy' }) })).not.toContain('data-testid="regions-save-deploy"')
   })
   it('after saving, a list that needs a deployment says "redeploy to apply" with the deploy link', () => {
     const html = render({

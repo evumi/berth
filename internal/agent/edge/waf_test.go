@@ -93,6 +93,7 @@ func TestWAFUnavailableAndReplay(t *testing.T) {
 		t.Fatal("RPC failure bypassed closed")
 	}
 }
+
 // slowBody delivers one byte after delay, then EOF. It simulates a client whose upload takes
 // longer than the (short) inspection timeout but well within the generous body-receive budget.
 type slowBody struct {
@@ -252,8 +253,14 @@ func TestWAFResponseFailureAndCleanup(t *testing.T) {
 				t.Fatal("response body was consumed")
 			}
 			release()
-			if f.released != 1 {
-				t.Fatal("transaction not released")
+			// A response inspection that succeeded ended the engine's transaction itself; one
+			// that failed left it there, and it is released once. Either way the slot is free.
+			want := 0
+			if tt.err != nil {
+				want = 1
+			}
+			if f.released != want || srv.wafResponseHeld.Load() != 0 {
+				t.Fatalf("released %d time(s), want %d; %d slot(s) still held", f.released, want, srv.wafResponseHeld.Load())
 			}
 		})
 	}

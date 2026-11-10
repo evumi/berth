@@ -321,6 +321,8 @@ export interface PlacementRegion {
   available: boolean
   /** Starting, healthy and draining instances (members and proxies included). */
   instances: number
+  /** The region has schedulable workers, none of the live image's architecture (plan.image_arch). */
+  arch_mismatch?: boolean
 }
 
 export interface PlacementInstance {
@@ -334,6 +336,118 @@ export interface PlacementInstance {
   role?: 'primary' | 'replica' | 'proxy' | (string & {})
 }
 
+/** A move of the panel itself to another node (platform admins). Zero times are unset. */
+export interface PanelMove {
+  id: string
+  target_node_id: string
+  target_node_name: string
+  grpc_endpoint: string
+  http_backend: string
+  phase: 'prepared' | 'switching' | 'promoted'
+  created_at: string
+  switched_at: string
+  promoted_at: string
+  /** The Headscale container this move takes along to the destination; absent: Headscale is not moved. */
+  headscale?: string
+}
+
+/** The destination's side of taking Headscale along: image (loading its image), ready, installing, running, failed. */
+export interface PanelMoveHeadscale {
+  state: string
+  error?: string
+}
+
+export interface PanelMoveNode {
+  id: string
+  name: string
+  connected: boolean
+  knows_new_panel: boolean
+  endpoints_supported: boolean
+  epoch_supported: boolean
+}
+
+/** How far the copy of the panel's image registry is. Stage prep: before the switch; final: what was built until it. */
+export interface PanelMoveRegistry {
+  state: 'copying' | 'done' | 'failed'
+  error?: string
+  stage?: 'prep' | 'final'
+  repositories: number
+  tags: number
+  blobs_copied: number
+  bytes_copied: number
+  tags_skipped: number
+  /** Images the old registry could not serve whole ("repo:tag: why"): left behind, the copy went on. At most 50 are named. */
+  images_left_behind?: string[]
+  images_left_behind_count?: number
+}
+
+export interface PanelMoveStatus {
+  move: PanelMove | null
+  role?: 'source' | 'destination'
+  nodes: PanelMoveNode[]
+  standby?: string
+  /** How far the destination node's own work is: config, standby, waiting, restore, active, failed. */
+  target_step?: string
+  target_error?: string
+  /** The copy of the panel's image registry to the destination, as the destination reports it. */
+  registry?: PanelMoveRegistry
+  /** Headscale on the destination, when the move takes it along. */
+  headscale?: PanelMoveHeadscale
+  /** Set while a switch that did not happen left Headscale stopped on this machine and the panel is starting it again: the mesh has no control plane. */
+  headscale_down?: string
+  blockers: string[]
+  warnings: string[]
+}
+
+/** One move of a service with volumes to another node (platform admins). Zero times ("0001-…") are unset. */
+export interface ServiceMigration {
+  id: string
+  service_id: string
+  environment_id: string
+  from_node_id: string
+  to_node_id: string
+  state: 'moving' | 'done' | 'failed'
+  phase: '' | 'stopping' | 'copying' | 'switched'
+  reason: string
+  volumes: string[]
+  /** Bytes of the volumes' archives that reached the destination so far. No total is known before the copy ends. */
+  copied_bytes?: number
+  /** The service ran nothing when the move began (a sleeping preview): the move starts nothing. */
+  dormant?: boolean
+  /** The admin who asked for the move; '' when taking the source node offline made it. */
+  created_by?: string
+  created_at: string
+  finished_at: string
+  source_cleanup_at: string
+  source_removed_at: string
+}
+
+export interface MigrationNode {
+  id: string
+  name: string
+  region: string
+  current: boolean
+  eligible: boolean
+  /** Why an otherwise usable worker is not eligible: 'arch_mismatch' (arch differs from the view's image_arch). */
+  reason?: '' | 'arch_mismatch' | string
+  /** The node's architecture (amd64, arm64); '' when its agent does not report one. */
+  arch?: string
+  /** Hostnames that would be served across regions once the service runs on this node, and the ingress nodes to point them to. */
+  dns_cross_region?: string[]
+  dns_recommended?: string[]
+}
+
+export interface ServiceMigrationsView {
+  environment_id: string
+  has_volumes: boolean
+  volume_node_id: string
+  /** Architecture of the image a move starts on the destination; '' when unknown. */
+  image_arch?: string
+  nodes: MigrationNode[]
+  migrations: ServiceMigration[]
+  retention_hours: number
+}
+
 export interface PlacementPlan {
   environment_id: string
   mode: 'auto' | 'selected'
@@ -341,11 +455,15 @@ export interface PlacementPlan {
   replicas: number
   /** Over all environments of the service. */
   requirement: PlacementRequirement
+  /** Architecture of the environment's live image; '' when unknown. */
+  image_arch?: string
   regions: PlacementRegion[]
   instances: PlacementInstance[]
   volume: { node_name: string; region: string; in_selection: boolean } | null
   conflicts: PlacementConflict[]
   warnings: PlacementWarning[]
+  /** Hostnames whose DNS points to ingress nodes in another region than the service (warning dns_cross_region). */
+  dns?: { host: string; points_to: string[]; recommended: string[] }[]
 }
 
 export type DuckDBStorage = 'local' | 'r2'
@@ -715,6 +833,8 @@ export interface OfflineItem {
   status: 'moving' | 'moved' | 'failed'
   /** Safe backend reason; never contains credential values. */
   reason?: string
+  /** Bytes of the service's volumes copied to the destination so far (services with volumes). */
+  copied_bytes?: number
 }
 
 /** Per-service outcome of taking a node offline. */
@@ -2092,7 +2212,12 @@ export type LogDrainTestResult = { ok: true } | { ok: false; error_class: LogDra
 
 /** One DNS record to create (expected) or that resolvers returned (found); `name` is relative
  * to the registrable domain (`@` at the apex). Targets from domain-dns-targets have `name: ""`. */
-export interface DomainDNSRecord { type: 'A' | 'AAAA' | 'CNAME'; name: string; value: string; node?: string }
+export interface DomainDNSRecord {
+  type: 'A' | 'AAAA' | 'CNAME'; name: string; value: string; node?: string
+  /** The ingress node's region and how it relates to where the service runs (targets only). */
+  region?: string
+  placement?: 'local' | 'region' | 'remote' | ''
+}
 export type DomainDNSStatus = 'verifying' | 'not_found' | 'invalid' | 'proxy_blocked' | 'valid' | 'proxied' | 'error' | 'exempt'
 export type DomainDNSReason = 'nxdomain' | 'no_records' | 'cname_dangling' | 'mismatch' | 'no_ingress' | 'lookup_failed' | 'challenge_blocked' | 'https_redirect' | 'unreachable' | 'wrong_response'
 /** Last DNS verification of a custom hostname (docs/API.md "Domains"). */

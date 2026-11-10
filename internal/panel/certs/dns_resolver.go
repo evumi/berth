@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 
@@ -31,7 +32,11 @@ type DNSResolver interface {
 
 // DefaultDNSServers are queried instead of the panel host's resolver: a split-horizon
 // /etc/resolv.conf or a cache that just stored NXDOMAIN must not decide what the CA sees.
-var DefaultDNSServers = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
+//
+// Several operators, in several networks: one of them may be unreachable from where the panel
+// runs (a filtered egress, a region where one is blocked) or still serve a stale answer.
+// Cloudflare, Google, Quad9, OpenDNS, AliDNS and DNSPod, asked at the same time.
+var DefaultDNSServers = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53", "208.67.222.222:53", "223.5.5.5:53", "119.29.29.29:53", "1.0.0.1:53", "8.8.4.4:53"}
 
 // ResolverFromSpec builds the resolver of --dns-check-resolvers: "" for DefaultDNSServers,
 // "system" for the host resolver, else comma-separated host[:port] servers. Public servers
@@ -81,38 +86,98 @@ type PublicResolver struct {
 	Timeout time.Duration // per query, default 2 s
 }
 
-// Resolve asks the servers in order. A positive answer from any server wins: right after a
-// record is added one resolver may still serve a cached NXDOMAIN while another already sees it.
+// Resolve asks every server at the same time. A positive answer from any server wins, as soon
+// as it arrives: right after a record is added one resolver may still serve a cached NXDOMAIN
+// while another already sees it. Without one, a negative answer (the first server's that gave
+// one) stands; an error only when no server answered the question.
 func (r PublicResolver) Resolve(ctx context.Context, host, family string) (DNSAnswer, error) {
+	results := r.ask(ctx, host, family)
+	var got []dnsResult
+	for range r.Servers {
+		res := <-results
+		if res.err == nil && len(res.ans.Addrs) > 0 {
+			return res.ans, nil
+		}
+		got = append(got, res)
+	}
+	return settle(ctx, got, false)
+}
+
+// ResolveEvery asks every server and joins what they say: the addresses any of them answers
+// with. It is for the question "where may a client still be sent": a record that was changed
+// is still the old one at some resolvers until their caches expire, and one of them saying so
+// is enough. CNAMEs are those of the first server that gave addresses.
+func (r PublicResolver) ResolveEvery(ctx context.Context, host, family string) (DNSAnswer, error) {
+	results := r.ask(ctx, host, family)
+	got := make([]dnsResult, 0, len(r.Servers))
+	for range r.Servers {
+		got = append(got, <-results)
+	}
+	return settle(ctx, got, true)
+}
+
+type dnsResult struct {
+	index int
+	ans   DNSAnswer
+	err   error
+}
+
+func (r PublicResolver) ask(ctx context.Context, host, family string) <-chan dnsResult {
 	qtype := dns.TypeA
 	if family == "AAAA" {
 		qtype = dns.TypeAAAA
 	}
-	var negative *DNSAnswer
+	results := make(chan dnsResult, len(r.Servers))
+	for i, server := range r.Servers {
+		go func() {
+			ans, err := r.query(ctx, server, host, qtype)
+			results <- dnsResult{index: i, ans: ans, err: err}
+		}()
+	}
+	return results
+}
+
+// settle makes one answer of the servers' results, in server order whatever order they
+// arrived in.
+func settle(ctx context.Context, got []dnsResult, every bool) (DNSAnswer, error) {
+	sort.Slice(got, func(i, j int) bool { return got[i].index < got[j].index })
+	var positive, negative *DNSAnswer
 	var lastErr, rcodeErr error
-	for _, server := range r.Servers {
-		if ctx.Err() != nil {
-			break
-		}
-		ans, err := r.query(ctx, server, host, qtype)
-		if err != nil {
-			lastErr = err
-			if errors.Is(err, ErrDNSAnswered) {
-				rcodeErr = err
+	seen := map[netip.Addr]bool{}
+	for i := range got {
+		res := &got[i]
+		switch {
+		case res.err != nil:
+			lastErr = res.err
+			if errors.Is(res.err, ErrDNSAnswered) {
+				rcodeErr = res.err
 			}
-			continue
-		}
-		if len(ans.Addrs) > 0 {
-			return ans, nil
-		}
-		if negative == nil {
-			negative = &ans
+		case len(res.ans.Addrs) == 0:
+			if negative == nil {
+				negative = &res.ans
+			}
+		case !every:
+			return res.ans, nil
+		default:
+			if positive == nil {
+				ans := res.ans // the first server's CNAME chain
+				ans.Addrs = nil
+				positive = &ans
+			}
+			for _, ip := range res.ans.Addrs {
+				if !seen[ip] {
+					seen[ip] = true
+					positive.Addrs = append(positive.Addrs, ip)
+				}
+			}
 		}
 	}
-	if negative != nil {
+	switch {
+	case positive != nil:
+		return *positive, nil
+	case negative != nil:
 		return *negative, nil
-	}
-	if rcodeErr != nil {
+	case rcodeErr != nil:
 		return DNSAnswer{}, rcodeErr // a server answered: not an egress problem
 	}
 	if lastErr == nil {
@@ -211,6 +276,25 @@ func (r FallbackResolver) Resolve(ctx context.Context, host, family string) (DNS
 	}
 	ans.Fallback = true
 	return ans, nil
+}
+
+// EveryResolver joins the answers of all its servers (PublicResolver.ResolveEvery).
+type EveryResolver interface {
+	ResolveEvery(ctx context.Context, host, family string) (DNSAnswer, error)
+}
+
+// ResolveEvery is Resolve with the primary's servers joined, when it can join them.
+func (r FallbackResolver) ResolveEvery(ctx context.Context, host, family string) (DNSAnswer, error) {
+	if every, ok := r.Primary.(EveryResolver); ok {
+		return FallbackResolver{Primary: everyOnly{every}, Fallback: r.Fallback}.Resolve(ctx, host, family)
+	}
+	return r.Resolve(ctx, host, family)
+}
+
+type everyOnly struct{ EveryResolver }
+
+func (e everyOnly) Resolve(ctx context.Context, host, family string) (DNSAnswer, error) {
+	return e.ResolveEvery(ctx, host, family)
 }
 
 // SystemResolver uses the host's resolver (--dns-check-resolvers=system, and the fallback).

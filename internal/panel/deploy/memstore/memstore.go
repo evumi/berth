@@ -78,6 +78,7 @@ type Store struct {
 	p1               p1Tables                         // GitHub + previews (previews.go)
 	shares           map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
 	volumeNodes      map[string]string                // org|service|env -> node (pins.go), created on first use
+	migrations       []core.ServiceMigration          // servicemigrations.go
 	dbMembers        map[string][]core.DBMember       // service|env -> members by ordinal (pins.go)
 	cfg              configTables                     // project config (config.go)
 	removals         map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use

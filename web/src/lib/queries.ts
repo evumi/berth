@@ -37,6 +37,7 @@ export const qk = {
   regions: (org: string) => ['org', org, 'regions'] as const,
   // Under the service prefix, so a saved service refreshes its placement too.
   placement: (org: string, s: string, env: string) => ['org', org, 'service', s, 'placement', env] as const,
+  nodeMigrations: (org: string, s: string, env: string) => ['org', org, 'service', s, 'node-migrations', env] as const,
   placementCheck: (org: string, s: string, env: string, regions: readonly string[]) => ['org', org, 'service', s, 'placement-check', env, ...regions] as const,
   instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,
   databaseMembers: (org: string, s: string, env: string) => ['org', org, 'service', s, 'members', env] as const,
@@ -73,6 +74,7 @@ export const qk = {
   nodeResources: ['nodes', 'resources'] as const,
   panelEndpoints: ['nodes', 'panel-endpoints'] as const,
   panelBackends: ['nodes', 'panel-backends'] as const,
+  panelMove: ['nodes', 'panel-move'] as const,
   nodeMetrics: (node: string, since: string) => ['nodes', node, 'metrics', since] as const,
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,

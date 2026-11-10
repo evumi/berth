@@ -574,7 +574,12 @@ func TestAgentDisconnectMidDeploy(t *testing.T) {
 	e.agents.mu.Unlock()
 	n, _ := e.st.System().Node(context.Background(), "node1")
 	e.o.OnHello(context.Background(), *n, &agentpb.Hello{NodeId: "node1"})
-	if len(e.o.PendingCleanup("node1")) != 0 || len(e.agents.cmds("remove")) != 1 || len(e.agents.cmds("routes")) != 1 {
+	// The cleanup runs exactly once. The routes reach the node at least once: Hello pushes
+	// them, and the push that failed while the node was away is also retried on its own (the
+	// run's settleRoutes, the refresher's retry timer), which may land once the node is back.
+	// The table is the same and applying it again changes nothing, so "exactly one push" is
+	// not an invariant.
+	if len(e.o.PendingCleanup("node1")) != 0 || len(e.agents.cmds("remove")) != 1 || len(e.agents.cmds("routes")) < 1 {
 		t.Fatalf("after hello: %v", e.agents.kinds())
 	}
 }

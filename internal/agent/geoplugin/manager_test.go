@@ -404,3 +404,40 @@ func TestGeoResidentFootprint(t *testing.T) {
 	}
 	t.Logf("mapped database: %d bytes", m.Status().Bytes)
 }
+
+// A geo switch turned off and on again while the first download runs.
+func TestGeoToggleDuringADownloadStartsANewOne(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{}, 8)
+	client := &http.Client{Transport: transportFunc(func(r *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			started <- struct{}{}
+			<-r.Context().Done()
+			time.Sleep(300 * time.Millisecond) // work that does not stop at once (verify, disk)
+			return nil, r.Context().Err()
+		}
+		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+	})}
+	m := newManager(context.Background(), t.TempDir(), client)
+	defer m.Close()
+	if err := m.Set(true, core.GeoDatabaseVersion, "r1"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := m.Set(false, core.GeoDatabaseVersion, "r2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Set(true, core.GeoDatabaseVersion, "r3"); err != nil {
+		t.Fatal(err)
+	}
+	// The cancelled download of r1 has not returned yet. r3 must run its own: without one the
+	// node stayed "downloading" for good, and the panel's resends were taken for "already at it".
+	deadline := time.Now().Add(5 * time.Second)
+	for m.Status().State == "downloading" && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if st := m.Status(); st.State == "downloading" || calls.Load() < 2 {
+		t.Fatalf("stuck: %+v after %d download request(s)", st, calls.Load())
+	}
+}

@@ -75,6 +75,9 @@ type Config struct {
 	Labels  map[string]string // extra labels on the container and volume (tests: berth.test=1)
 	// Interval between Ensure runs in Run (default 30 s).
 	Interval time.Duration
+	// Password, when set, is the credential: nothing is read from or sealed into DataDir. For a
+	// panel move's target, which runs the registry before a panel (and its master key) does.
+	Password string
 	Log      *slog.Logger
 	Now      func() time.Time
 }
@@ -98,7 +101,7 @@ type credentialsFile struct {
 
 // New loads or creates the credentials. It does not touch Docker.
 func New(cfg Config, seal Sealer, issue Issuer) (*Registry, error) {
-	if cfg.DataDir == "" || seal == nil || issue == nil {
+	if cfg.DataDir == "" || (seal == nil && cfg.Password == "") || issue == nil {
 		return nil, errors.New("registry: DataDir, a sealer and an issuer are required")
 	}
 	if cfg.Image == "" {
@@ -137,6 +140,10 @@ func New(cfg Config, seal Sealer, issue Issuer) (*Registry, error) {
 		return nil, err
 	}
 	r := &Registry{cfg: cfg, seal: seal, issue: issue, log: cfg.Log}
+	if cfg.Password != "" {
+		r.password = cfg.Password
+		return r, nil
+	}
 	pw, err := r.loadOrCreatePassword()
 	if err != nil {
 		return nil, err

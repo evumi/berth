@@ -1,4 +1,6 @@
 import { regionsZh } from './regions'
+import { nodeMigrationZh } from './node-migration'
+import { panelMoveZh } from './panel-move'
 import { logDrainsZh, logSearchZh } from './log-history'
 import { storageZh } from './storage'
 import { extensionsZh } from './extensions'
@@ -6,6 +8,8 @@ import { alertsZh, uptimeZh } from './alerts'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
 export const zh = {
   regions: regionsZh,
+  nodeMigration: nodeMigrationZh,
+  panelMove: panelMoveZh,
   storage: storageZh,
   extensions: extensionsZh,
   logSearch: logSearchZh,
@@ -870,6 +874,7 @@ export const zh = {
     colName: '名称',
     colValue: '值',
     ingressNode: (n: string) => `入口 ${n}`,
+    ingressPlacement: { local: '服务所在节点，推荐', region: '与服务同地域，推荐', remote: '与服务不同地域，请求会跨地域转发' } as Record<string, string>,
     copyValue: (v: string) => `复制 ${v}`,
     apexHint: '这是根域名，不能添加 CNAME 记录。请使用 A/AAAA 记录，或使用服务商的 ALIAS / CNAME 拉平指向 CNAME 目标。',
     found: '检测到的记录',
@@ -1238,6 +1243,7 @@ export const zh = {
       empty: '没有需要迁移的服务。', noReport: '本次操作没有可用的迁移报告。',
       state: { moving: '正在迁出服务', offline: '已下线', failed: '迁移失败' },
       itemState: { moving: '迁移中', moved: '已迁移', failed: '失败' },
+      copied: (size: string) => `已复制 ${size}`,
     },
     backends: {
       title: '备用面板后端',

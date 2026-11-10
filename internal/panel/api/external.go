@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/dnscheck"
 	"github.com/evumi/berth/internal/panel/placement"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
@@ -932,30 +933,11 @@ func (s *server) resolver() DNSResolver {
 // resolveHost returns host's addresses, sorted and deduplicated: host itself when it already
 // is an IP address, otherwise what the resolver answers (errors become an empty list; the
 // caller reports that as "not resolved" through ok, not as a 500).
-func resolveHost(ctx context.Context, r DNSResolver, host string) []string {
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return []string{ip.Unmap().String()}
-	}
-	addrs, _ := r.LookupNetIP(ctx, "ip", host)
-	out := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		out = append(out, a.Unmap().String())
-	}
-	sort.Strings(out)
-	return out
-}
-
-func overlapsStrings(a, b []string) bool {
-	set := make(map[string]bool, len(a))
-	for _, v := range a {
-		set[v] = true
-	}
-	for _, v := range b {
-		if set[v] {
-			return true
-		}
-	}
-	return false
+func resolveHost(ctx context.Context, r DNSResolver, host string) []netip.Addr {
+	return dnscheck.Resolve([]string{host}, func(h string) []netip.Addr {
+		addrs, _ := r.LookupNetIP(ctx, "ip", h)
+		return addrs
+	})
 }
 
 // checkExternalAccessDNS compares the platform hostname's DNS answer with the database's own
@@ -1006,8 +988,8 @@ func (s *server) checkExternalAccessDNS(w http.ResponseWriter, r *http.Request) 
 	resolver := s.resolver()
 	actual := resolveHost(lctx, resolver, host)
 	expected := resolveHost(lctx, resolver, expectedHost)
-	ok := len(actual) > 0 && len(expected) > 0 && overlapsStrings(actual, expected)
-	writeJSON(w, http.StatusOK, map[string]any{"host": host, "expected": expected, "actual": actual, "ok": ok})
+	ok := len(dnscheck.Compare(actual, expected, nil).Known) > 0
+	writeJSON(w, http.StatusOK, map[string]any{"host": host, "expected": dnscheck.Strings(expected), "actual": dnscheck.Strings(actual), "ok": ok})
 }
 
 // externalRoutes registers the routes (called inside /orgs/{org}).

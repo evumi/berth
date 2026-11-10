@@ -467,3 +467,41 @@ func TestResolverFromSpec(t *testing.T) {
 		}
 	}
 }
+
+// The public resolvers are asked at the same time, so a list of many costs one timeout, not
+// one each; and their answers can be joined, for the question where a client may still be
+// sent: a changed record is still the old one at some resolvers.
+func TestPublicResolversAreAskedTogetherAndCanBeJoined(t *testing.T) {
+	old := dnsZone{records: []string{"mesh.example.org. 60 IN A 203.0.113.1"}}
+	moved := dnsZone{records: []string{"mesh.example.org. 60 IN A 203.0.113.2"}}
+	nx := dnsZone{rcode: dns.RcodeNameError}
+	// Four dead servers first: asked in order they would cost four timeouts before an answer.
+	servers := []string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4", startDNSServer(t, nx), startDNSServer(t, moved), startDNSServer(t, old)}
+	r := PublicResolver{Servers: servers, Timeout: 400 * time.Millisecond}
+
+	start := time.Now()
+	ans, err := r.Resolve(context.Background(), "mesh.example.org", "A")
+	if err != nil || len(ans.Addrs) != 1 {
+		t.Fatalf("resolve: %+v %v", ans, err)
+	}
+	every, err := r.ResolveEvery(context.Background(), "mesh.example.org", "A")
+	if err != nil || !slices.Equal(every.Addrs, addrs("203.0.113.2", "203.0.113.1")) {
+		t.Fatalf("joined: %+v %v", every, err)
+	}
+	if took := time.Since(start); took > 1200*time.Millisecond {
+		t.Fatalf("two lookups over seven servers, four of them dead, took %v: they are not asked together", took)
+	}
+	// Through the fallback wrapper the panel uses, joined too, and not marked as a fallback.
+	f := FallbackResolver{Primary: r, Fallback: SystemResolver{}}
+	if got, err := f.ResolveEvery(context.Background(), "mesh.example.org", "A"); err != nil || len(got.Addrs) != 2 || got.Fallback {
+		t.Fatalf("through the fallback: %+v %v", got, err)
+	}
+	// Nobody has the name: negative, not an error.
+	if got, err := (PublicResolver{Servers: servers[:5], Timeout: 400 * time.Millisecond}).ResolveEvery(context.Background(), "mesh.example.org", "A"); err != nil || len(got.Addrs) != 0 || !got.NXDomain {
+		t.Fatalf("negative: %+v %v", got, err)
+	}
+	// The default list names several operators.
+	if len(DefaultDNSServers) < 6 {
+		t.Fatalf("default resolvers: %v", DefaultDNSServers)
+	}
+}

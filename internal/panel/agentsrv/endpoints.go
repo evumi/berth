@@ -103,6 +103,8 @@ type EndpointStatus struct {
 	Endpoints            []string `json:"endpoints"`
 	MeshControlSupported bool     `json:"mesh_control_supported"`
 	MeshControl          string   `json:"mesh_control"`
+	// PanelEpochSupported: the agent refuses a replaced panel (epoch.go).
+	PanelEpochSupported bool `json:"panel_epoch_supported"`
 }
 
 // AgentEndpointStatus lists connected nodes and the endpoints each has, so an admin can see
@@ -112,7 +114,7 @@ func (s *Server) AgentEndpointStatus() []EndpointStatus {
 	for _, c := range s.reg.allConns() {
 		c.epMu.Lock()
 		out = append(out, EndpointStatus{NodeID: c.nodeID, Supported: c.epSupported, Endpoints: slices.Clone(c.endpoints),
-			MeshControlSupported: c.meshSupported, MeshControl: c.meshControl})
+			MeshControlSupported: c.meshSupported, MeshControl: c.meshControl, PanelEpochSupported: c.epochSupported})
 		c.epMu.Unlock()
 	}
 	slices.SortFunc(out, func(a, b EndpointStatus) int { return strings.Compare(a.NodeID, b.NodeID) })

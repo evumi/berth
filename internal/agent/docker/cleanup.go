@@ -194,9 +194,17 @@ func (r *Runtime) pruneImages(ctx context.Context, keep map[string]bool) (int, i
 	return n, bytes, errors.Join(errs...)
 }
 
+// panelMoveImageRepo is the repository a panel move-in tags Headscale's image under.
+const panelMoveImageRepo = "berth-panel-move/headscale"
+
 // prunable reports whether node cleanup removes a local image: unused, not recent, not kept by
 // the panel or the agent, and not a copy of a pinned platform image under any name (pinnedLocal).
 func prunable(im image.Summary, used map[string]bool, cutoff int64, keep map[string]bool) bool {
+	// The image of a Headscale that moves here with the panel: loaded before the switch,
+	// used by no container until after it (panelmove.HeadscaleImageRepo).
+	if slices.ContainsFunc(im.RepoTags, func(t string) bool { return strings.HasPrefix(t, panelMoveImageRepo+":") }) {
+		return false
+	}
 	return !used[im.ID] && im.Created <= cutoff && !keptRef(keep, im.RepoTags...) && !keptRef(keep, im.RepoDigests...) &&
 		!pinnedLocal(localImage{ID: im.ID, RepoDigests: im.RepoDigests})
 }

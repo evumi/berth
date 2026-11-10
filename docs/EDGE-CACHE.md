@@ -44,8 +44,16 @@ only (`<agent data>/edge-cache/`, `disk_mb`, 2 GiB default; 0 disables the disk 
 entry carries status, headers, body, stored-at, initial age, freshness lifetime,
 `stale-while-revalidate`, `stale-if-error` and validators. Disk entries are `<hash>.meta`
 (JSON) + `<hash>.body`, written temp+rename, 0600 in a 0700 directory. On agent restart the
-disk index is rebuilt from the metadata; a corrupt or truncated entry is removed. Memory-tier
-entries are lost on restart.
+disk index is rebuilt from the metadata; a corrupt or truncated entry is removed. When the
+edge stops (an agent restart, so every upgrade) the memory tier is saved to the same directory
+and the next process puts those entries back into memory and removes their files; only a crash
+or a kill loses the memory tier. The request counters (totals and per host) are kept in
+`counters.json` there, saved every minute and at stop, so the hit rate on the node page
+continues across restarts. The purges in the saved edge table count as already run when the
+table is loaded at start: a purge runs once, when the panel first sends it. The analytics
+injection counters (pages that got the snippet, pages left without it by reason, per host)
+are kept the same way in `edge-analytics.json` next to the saved edge table; a host that left
+the table is dropped from it.
 
 ## Freshness
 
@@ -104,6 +112,12 @@ deployment id is the host's current one by key construction) and `X-Berth-Cache`
 - Prometheus text on the edge's loopback listener, `GET http://127.0.0.1:<edge port>/_berth/metrics`
   with a loopback `Host` (Traefik never routes one there): `edge_cache_requests_total{result}`,
   `edge_cache_bytes{tier}`, `edge_cache_entries{tier}`, `edge_cache_evictions_total`;
+  the same page carries the edge's other counters: `edge_analytics_events_refused_total{limit}`
+  counts analytics beacons (`POST /_berth/a/event`) answered 503 because the edge was already
+  forwarding as many as it may, 16 per hostname (`limit="host"`) and 64 in all (`limit="edge"`).
+  A beacon never waits for a slot, and page requests do not use these slots.
+  `edge_waf_response_transactions`, `edge_waf_response_capacity` and
+  `edge_waf_response_overflow_total` are the WAF response-inspection admission (WAF.md);
 - `EdgeStatus.cache` in Hello and Heartbeat (totals, bytes, per-host hit/miss); `GET /nodes`
   shows it as `edge_cache` so the node page can show hit rate and bytes.
 

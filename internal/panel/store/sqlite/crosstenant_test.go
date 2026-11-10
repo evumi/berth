@@ -387,6 +387,32 @@ func TestCrossTenant(t *testing.T) {
 				t.Fatal("B moved A's volume pin")
 			}
 		},
+		"CreateServiceMigration": func(t *testing.T) {
+			notFound(t, sb.CreateServiceMigration(ctx, &core.ServiceMigration{ID: "mig_x1", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, FromNodeID: "n1", ToNodeID: "n2", State: core.MigrationMoving, CreatedAt: now()}))
+			notFound(t, sb.CreateServiceMigration(ctx, &core.ServiceMigration{ID: "mig_x2", ServiceID: b.service.ID, EnvironmentID: a.prod.ID, FromNodeID: "n1", ToNodeID: "n2", State: core.MigrationMoving, CreatedAt: now()}))
+			if l, err := db.Org(a.org.ID).ServiceMigrations(ctx, a.service.ID, 10); err != nil || len(l) != 0 {
+				t.Fatalf("B recorded a migration of A's service: %v %v", l, err)
+			}
+		},
+		"ServiceMigrations": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).CreateServiceMigration(ctx, &core.ServiceMigration{ID: "mig_a1", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, FromNodeID: "n1", ToNodeID: "n2", State: core.MigrationFailed, CreatedAt: now()}))
+			l, err := sb.ServiceMigrations(ctx, a.service.ID, 10)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatalf("B lists A's migrations: %v", l)
+			}
+		},
+		"UpdateServiceMigration": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).CreateServiceMigration(ctx, &core.ServiceMigration{ID: "mig_a2", ServiceID: a.service.ID, EnvironmentID: a.prod.ID, FromNodeID: "n1", ToNodeID: "n2", State: core.MigrationFailed, CreatedAt: now()}))
+			notFound(t, sb.UpdateServiceMigration(ctx, &core.ServiceMigration{ID: "mig_a2", State: core.MigrationDone, Reason: "b"}))
+			l, err := db.Org(a.org.ID).ServiceMigrations(ctx, a.service.ID, 10)
+			must(t, err)
+			for _, m := range l {
+				if m.State == core.MigrationDone || m.Reason == "b" {
+					t.Fatalf("B changed A's migration: %+v", m)
+				}
+			}
+		},
 		"DBMembers": func(t *testing.T) {
 			must(t, db.Org(a.org.ID).PutDBMember(ctx, &core.DBMember{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, NodeID: "node-a", Role: core.DBPrimary}))
 			l, err := sb.DBMembers(ctx, a.service.ID, a.prod.ID)

@@ -3,10 +3,13 @@ import { Check } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
   blockingMembers,
+  dnsStateTone,
+  dnsSummaryTone,
   groupIngressDNS,
   lastChecked,
   migrationTargets,
   type BackendRecord,
+  type IngressDNSSummary,
   type IngressInstance,
   type MigrationTarget,
 } from '@/lib/ingress-dns'
@@ -39,6 +42,8 @@ type IngressView = {
   records: DNSRecord[]
   blocked: DNSRecord[]
   summary: { switchable: number; blocked: number }
+  /** Absent from a panel older than the overall DNS state. */
+  dns?: IngressDNSSummary
 }
 type MigrateResponse = {
   deployment?: Deployment
@@ -194,6 +199,7 @@ export function NodeIngressDialog({
     else migrate.mutate(target)
   }
   const checkedAt = data ? lastChecked([...data.records, ...data.blocked]) : undefined
+  const dnsTone = dnsSummaryTone(data?.dns)
   const migrateButtons = (record: DNSRecord) =>
     migrationTargets([record]).map((target) => {
       const key = targetKey(target)
@@ -375,6 +381,19 @@ export function NodeIngressDialog({
                       </Button>
                     </div>
                   </div>
+                  {dnsTone && data.dns && (
+                    <div
+                      data-testid="ingress-dns-overall"
+                      data-state={data.dns.state}
+                    >
+                      <Callout
+                        tone={dnsTone}
+                        title={t.dnsOverall[data.dns.state]}
+                      >
+                        {t.dnsCounts(data.dns)}
+                      </Callout>
+                    </div>
+                  )}
                   <p className="text-sm text-subtitle">{t.hint}</p>
                   {groupIngressDNS(data.records).map(({ record, covered }) => (
                     <div
@@ -394,10 +413,21 @@ export function NodeIngressDialog({
                               {t.backend[record.backend]}
                             </Badge>
                           )}
+                          {record.placement && (
+                            <Badge tone={record.placement === 'remote' ? 'warn' : 'neutral'} data-testid="ingress-placement" data-placement={record.placement}>
+                              {t.placement[record.placement]}
+                            </Badge>
+                          )}
                           <Badge
                             tone={
-                              record.state === 'points_to_node' ? 'ok' : 'neutral'
+                              record.state === 'lookup_failed'
+                                ? 'danger'
+                                : record.state === 'points_to_node'
+                                  ? 'ok'
+                                  : 'neutral'
                             }
+                            data-testid="ingress-dns-state"
+                            data-state={record.state}
                           >
                             {t.states[record.state]}
                           </Badge>
@@ -406,6 +436,11 @@ export function NodeIngressDialog({
                       {record.backend === 'partial' && (
                         <p className="mt-2 text-xs text-warning-fg">
                           {t.partialWarning}
+                        </p>
+                      )}
+                      {record.placement === 'remote' && (
+                        <p className="mt-2 text-xs text-warning-fg">
+                          {t.remoteWarning((record.runs_on ?? []).join(', '))}
                         </p>
                       )}
                       <p className="mt-2 font-mono text-sm">
@@ -444,15 +479,7 @@ export function NodeIngressDialog({
                                   {child.host}
                                 </span>
                                 <Badge
-                                  tone={
-                                    child.state === 'points_to_node'
-                                      ? 'ok'
-                                      : ['missing', 'other_target'].includes(
-                                            child.state,
-                                          )
-                                        ? 'warn'
-                                        : 'neutral'
-                                  }
+                                  tone={dnsStateTone(child.state)}
                                 >
                                   {t.states[child.state]}
                                 </Badge>
@@ -462,7 +489,9 @@ export function NodeIngressDialog({
                         </details>
                       )}
                       {covered.some((child) =>
-                        ['missing', 'other_target'].includes(child.state),
+                        ['missing', 'other_target', 'lookup_failed'].includes(
+                          child.state,
+                        ),
                       ) && (
                         <p className="mt-2 text-xs text-warning-fg">
                           {t.coveredMismatch}
@@ -521,9 +550,11 @@ export function NodeIngressDialog({
                                 {record.state !== 'unchecked' && (
                                   <Badge
                                     tone={
-                                      record.state === 'points_to_node'
-                                        ? 'warn'
-                                        : 'neutral'
+                                      record.state === 'lookup_failed'
+                                        ? 'danger'
+                                        : record.state === 'points_to_node'
+                                          ? 'warn'
+                                          : 'neutral'
                                     }
                                   >
                                     {t.states[record.state]}

@@ -172,6 +172,15 @@ message Hello {
   // answering, port 53 held, ...); empty when it is true. The panel names it when a replicated
   // Redis keeps its HAProxy proxies because of this node.
   string db_forwarder_off_reason = 74;
+  // The newest panel epoch this node has followed, with that panel's proof (PanelEpoch). A
+  // panel whose own epoch is lower was replaced (a restore starts a new epoch) and refuses the
+  // node instead of adopting it. Unset: an older agent, or a node that has seen none.
+  PanelEpoch panel_epoch = 75;
+  // This agent keeps and presents panel epochs. One that does not would follow a replaced
+  // panel again, so a panel move waits for every node to report it.
+  bool panel_epoch_supported = 76;
+  // This agent can set its node up as the panel's new home (PanelMoveIn).
+  bool panel_move_in = 77;
 }
 
 message RunningJob {
@@ -339,6 +348,9 @@ message CommandResult {
   string request_id = 1;
   bool ok = 2;
   string error = 3;        // human readable, never contains secret values
+  // ConfigureIngress reset refused because this agent already committed the ingress: the
+  // public listener is permanent here, so the panel must finish the activation, not roll back.
+  bool ingress_committed = 4;
   oneof result {
     RunContainerResult run = 10;
     BuildResult build = 11;
@@ -361,6 +373,7 @@ message CommandResult {
     RecoverContainerResult recover_container = 28;
     ExecuteMoeResult moe = 29;
     bytes edge_logs_json = 30;
+    bytes panel_move_json = 31; // PanelMoveStatus: the target's progress file
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -564,12 +577,50 @@ message PanelMessage {
     // The agent's takeover to the mesh address waits for it on the new stream
     // (docs/CONTROL-PLANE-OVER-MESH.md); older agents ignore it.
     HelloAck hello_ack = 54;
+    PanelMoveIn panel_move_in = 55;
+    PanelMoveStatus panel_move_status = 56;
+    PanelMoveHeadscale panel_move_headscale = 57;
   }
 }
 // HelloAck: this stream is now the node's control stream.
 message HelloAck {
   string remote_addr = 1; // the agent's address as the panel saw it
   string path = 2;        // "mesh" | "public", as the node page shows it
+  PanelEpoch panel_epoch = 3; // this panel's epoch; the agent keeps the highest it has seen
+}
+// PanelMoveIn: this node becomes the panel's new home. The agent fetches the panel program
+// from one of the old panel's base URLs with the move's bearer, checks it against sha256,
+// installs it, keeps the token in a file only root reads and starts
+// "berth-panel move-in --auto", which outlives this stream (the old panel stops at the
+// switch). Everything after that is the panel program's work, on this node. Refused unless the
+// agent runs as root on the host. cancel stops a move-in that has not been promoted and
+// removes what it set up.
+message PanelMoveIn {
+  repeated string from = 1;      // old panel base URLs, tried in order
+  string token = 2;              // the move token; never logged
+  string binary_sha256 = 3;      // hex, of the old panel's program
+  bool cancel = 4;
+}
+// PanelMoveStatus asks for the progress file "move-in --auto" keeps (CommandResult.panel_move_json).
+message PanelMoveStatus {}
+// PanelMoveHeadscale: the panel leaves this node and takes the Headscale that runs next to it
+// along. Only root on the panel's machine can read Headscale's keys and stop it, so the agent
+// runs the panel program's "move-headscale" there and returns what it printed
+// (CommandResult.panel_move_json). The program must be the one the panel runs (binary_sha256).
+message PanelMoveHeadscale {
+  string op = 1;            // "describe", "image", "stop", "start"
+  string data_dir = 2;      // the panel's data directory (the move's key and files are there)
+  string container = 3;     // the Headscale container's name
+  string binary_sha256 = 4; // hex, of the panel's program
+}
+
+// PanelEpoch names one generation of the control plane's data. Restoring a backup starts the
+// next one, so of two panels that share a CA only the newest is followed. signature is the
+// panel CA key's ECDSA signature (ASN.1) over SHA-256("berth-panel-epoch\n" + decimal epoch):
+// a node cannot claim an epoch no panel reached.
+message PanelEpoch {
+  uint64 epoch = 1;
+  bytes signature = 2;
 }
 message ConfigureIngress {
   bool public = 1; // false prepares loopback-only Traefik; true requires routes and plugins ready
@@ -577,13 +628,13 @@ message ConfigureIngress {
   bool moe_enabled = 3;
   bool geo_enabled = 4;
   string geo_revision = 5;
-  bool commit = 6; // panel has persisted ingress membership after verification
+  bool commit = 6; // make the public listener permanent; the panel records the node as ingress once this is acknowledged
   // reset: the panel is rolling back a promotion that never committed (see commit, above). The
   // agent removes its owned Traefik container and the durable ingress-enabled marker so a later
-  // restart does not start Edge, relay or the plugin managers for it. It is a no-op, refused
-  // like a downgrade, if this agent already committed (a lost commit ACK): only the panel's
-  // next ConfigureIngress with public=false can be used to return a genuinely committed node to
-  // private-only. Edge/relay/plugin managers already running in this process keep running until
+  // restart does not start Edge, relay or the plugin managers for it. An agent that already
+  // committed (a lost commit ACK) refuses it with CommandResult.ingress_committed, and refuses
+  // public=false as well: a committed node has no way back, so the panel goes back to
+  // activating and repeats the idempotent commit. Edge/relay/plugin managers already running in this process keep running until
   // the next agent restart; see DEPLOYMENT.md.
   bool reset = 7;
 }
@@ -1074,6 +1125,9 @@ message EdgeHost {
   bool cache_off = 15;                  // the service turned the response cache off
   // Service analytics: the collection script injected into the host's HTML pages. Unset: none.
   EdgeAnalytics analytics = 16;
+  // Active check timeout: the service's health.timeout_seconds, as Traefik's check uses.
+  // 0 (an older panel): 2 s. An older agent ignores the field and keeps its fixed 2 s.
+  int32 health_timeout_seconds = 17;
 }
 
 message EdgeAnalytics {

@@ -56,3 +56,43 @@ func TestGraceIsConfigurable(t *testing.T) {
 		}
 	}
 }
+
+// A panel restored from a backup reads last-seen times as old as its move took. Until its hold
+// ends it keeps the backends of every node it has not heard from yet, including the ones whose
+// last-seen is older than the startup lookback; nodes never seen still have no window.
+func TestRestoreHoldKeepsBackendsOfNodesNotHeardFromYet(t *testing.T) {
+	started := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	hold := started.Add(30 * time.Minute)
+	RestoreHold = hold
+	t.Cleanup(func() { RestoreHold = time.Time{} })
+	for _, tt := range []struct {
+		name   string
+		node   core.Node
+		now    time.Time
+		want   bool
+		window time.Time
+	}{
+		{"snapshot an hour old", core.Node{Status: core.NodeOffline, LastSeen: started.Add(-time.Hour)}, started.Add(10 * time.Minute), true, hold},
+		{"recent snapshot, past the startup window", core.Node{Status: core.NodeOffline, LastSeen: started.Add(-time.Minute)}, started.Add(10 * time.Minute), true, hold},
+		{"hold over", core.Node{Status: core.NodeOffline, LastSeen: started.Add(-time.Hour)}, hold, false, hold},
+		{"never seen", core.Node{Status: core.NodeOffline}, started, false, time.Time{}},
+		// Seen by this process and dropped: the ordinary grace, not the hold.
+		{"live drop", core.Node{Status: core.NodeOffline, LastSeen: started.Add(time.Minute)}, started.Add(4 * time.Minute), false, started.Add(3 * time.Minute)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Clock{Started: started, Now: func() time.Time { return tt.now }}
+			if got := c.Serving(tt.node); got != tt.want {
+				t.Fatalf("Serving=%v, want %v", got, tt.want)
+			}
+			if got := c.Until(tt.node); !got.Equal(tt.window) {
+				t.Fatalf("Until=%v, want %v", got, tt.window)
+			}
+		})
+	}
+	// A hold that ends before the startup window does not shorten it.
+	RestoreHold = started.Add(10 * time.Second)
+	c := Clock{Started: started, Now: func() time.Time { return started.Add(30 * time.Second) }}
+	if n := (core.Node{Status: core.NodeOffline, LastSeen: started.Add(-time.Minute)}); !c.Serving(n) {
+		t.Fatal("a short hold cut the startup window")
+	}
+}

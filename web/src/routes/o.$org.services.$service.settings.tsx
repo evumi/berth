@@ -16,7 +16,7 @@ import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
 import { commandPatch } from '@/lib/command'
 import { useT } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceDeleteImpact } from '@/components/delete-impact'
 import { CommandEditor } from '@/components/command-editor'
@@ -26,6 +26,7 @@ import { Switch } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
 import { SettingsCard } from '@/components/settings-card'
 import { ServiceDeploymentRegions } from '@/components/deployment-regions'
+import { ServiceNodeMigration } from '@/components/service-node-migration'
 
 export const Route = createFileRoute('/o/$org/services/$service/settings')({
   component: SettingsTab,
@@ -77,6 +78,7 @@ function SettingsTab() {
   const w = useWorkerText()
   const { org, svc, env, envs } = useServiceEnv()
   const role = useOrgRole(org)
+  const me = useMe()
   const canWrite = can(role, 'member')
   const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: can(role, 'owner') && svc.source.type === 'image' })
   const qc = useQueryClient()
@@ -351,6 +353,8 @@ function SettingsTab() {
       {svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
 
       <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />
+
+      {me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
 
       {canWrite && (
         <SettingsCard

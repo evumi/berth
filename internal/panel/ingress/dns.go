@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
+	"github.com/evumi/berth/internal/panel/dnscheck"
 	"github.com/evumi/berth/internal/panel/ids"
 )
 
@@ -37,6 +38,13 @@ type Record struct {
 	CheckedAt         *time.Time            `json:"checked_at,omitempty"`
 	Instances         []core.IngressBackend `json:"instances"`
 	Blocking          []string              `json:"blocking,omitempty"`
+	// Placement is how this node relates to where the hostname's service runs
+	// (dnscheck.Relation): "local" (on this node), "region" (in its region), "remote" (only
+	// elsewhere: pointing the hostname here works over the mesh and crosses regions on every
+	// request), "" for hostnames without a service or one that is not running. RunsOn names
+	// the nodes it runs on, with their region.
+	Placement string   `json:"placement"`
+	RunsOn    []string `json:"runs_on"`
 }
 
 // Summary counts the hostnames of a ready ingress: Switchable (served, or partial with a
@@ -46,14 +54,91 @@ type Summary struct {
 	Blocked    int `json:"blocked"`
 }
 
+// DNS states of a Record beside dnscheck's (which compare answers that were received).
+const (
+	// DNSUnchecked: no lookup ran for the record (no check yet, or the check ran out of time
+	// before reaching it).
+	DNSUnchecked = "unchecked"
+	// DNSLookupFailed: the lookup failed (timeout, SERVFAIL, refused), which says nothing about
+	// what the hostname points to. A name that does not exist is dnscheck.StateMissing.
+	DNSLookupFailed = "lookup_failed"
+)
+
+// Overall DNS states (DNSSummary.State), from every record of the view.
+const (
+	// DNSOverallUnchecked: no record has been looked up.
+	DNSOverallUnchecked = "unchecked"
+	// DNSOverallIncomplete: some lookups failed or did not run, so there is no conclusion.
+	DNSOverallIncomplete = "incomplete"
+	// DNSOverallMismatch: every lookup answered, and some hostnames have no record or point
+	// elsewhere.
+	DNSOverallMismatch = "mismatch"
+	// DNSOverallProxied: every hostname points to this node or to a recognized proxy, whose
+	// origin a lookup cannot see.
+	DNSOverallProxied = "proxied"
+	// DNSOverallPointing: every hostname points to this node.
+	DNSOverallPointing = "pointing"
+)
+
+// DNSSummary is the DNS check over every record of the view (Records and Blocked). The counts
+// add up to Total; State is derived from them, never from a subset.
+type DNSSummary struct {
+	State        string `json:"state"`
+	Total        int    `json:"total"`
+	PointsToNode int    `json:"points_to_node"`
+	Proxy        int    `json:"proxy"`
+	OtherTarget  int    `json:"other_target"`
+	Missing      int    `json:"missing"`
+	LookupFailed int    `json:"lookup_failed"`
+	Unchecked    int    `json:"unchecked"`
+}
+
+func summarizeDNS(lists ...[]Record) DNSSummary {
+	var s DNSSummary
+	for _, records := range lists {
+		for _, r := range records {
+			s.Total++
+			switch r.State {
+			case dnscheck.StatePointsToNode:
+				s.PointsToNode++
+			case dnscheck.StateProxy:
+				s.Proxy++
+			case dnscheck.StateOtherTarget:
+				s.OtherTarget++
+			case dnscheck.StateMissing:
+				s.Missing++
+			case DNSLookupFailed:
+				s.LookupFailed++
+			default:
+				s.Unchecked++
+			}
+		}
+	}
+	switch {
+	case s.Unchecked == s.Total:
+		s.State = DNSOverallUnchecked
+	case s.Unchecked > 0 || s.LookupFailed > 0:
+		s.State = DNSOverallIncomplete
+	case s.Missing > 0 || s.OtherTarget > 0:
+		s.State = DNSOverallMismatch
+	case s.Proxy > 0:
+		s.State = DNSOverallProxied
+	default:
+		s.State = DNSOverallPointing
+	}
+	return s
+}
+
 // View is GET /nodes/{node}/ingress. Records are the hostnames that can be switched to this
-// node now; Blocked the ones that cannot yet, with the instance results that say why.
+// node now; Blocked the ones that cannot yet, with the instance results that say why. DNS is
+// the DNS check over both lists: "unchecked" until CheckDNS ran.
 type View struct {
-	Node      core.Node `json:"node"`
-	Supported bool      `json:"supported"`
-	Records   []Record  `json:"records"`
-	Blocked   []Record  `json:"blocked"`
-	Summary   Summary   `json:"summary"`
+	Node      core.Node  `json:"node"`
+	Supported bool       `json:"supported"`
+	Records   []Record   `json:"records"`
+	Blocked   []Record   `json:"blocked"`
+	Summary   Summary    `json:"summary"`
+	DNS       DNSSummary `json:"dns"`
 }
 type Resolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
@@ -121,7 +206,7 @@ func (m *Manager) View(ctx context.Context, id string) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Node: *n, Supported: m.c.Agents.Capabilities(id).IngressUpgrade, Records: []Record{}, Blocked: []Record{}}
+	v := &View{Node: *n, Supported: m.c.Agents.Capabilities(id).IngressUpgrade, Records: []Record{}, Blocked: []Record{}, DNS: DNSSummary{State: DNSOverallUnchecked}}
 	// DNS changes become actionable only after preparation and public verification.
 	if !n.Ingress || n.IngressPhase != "ready" {
 		return v, nil
@@ -144,12 +229,51 @@ func (m *Manager) View(ctx context.Context, id string) (*View, error) {
 	}
 	records := make([]Record, 0, len(entries))
 	byHost := map[string]int{}
+	// Where each service runs, against this node: a service deployed to one region is served
+	// across regions when its hostname points to an ingress elsewhere.
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	self := dnscheck.Ingress{NodeID: n.ID, Name: n.Name, Region: n.Region}
+	// This node among the ingress nodes: "remote" is said only when another is nearer.
+	ingresses := append(dnscheck.Ingresses(nodes), self)
+	nodeLabel := map[string]string{}
+	for _, x := range nodes {
+		nodeLabel[x.ID] = x.Name
+		if x.Region != "" {
+			nodeLabel[x.ID] += " (" + x.Region + ")"
+		}
+	}
+	placements := map[string]dnscheck.Placement{}
+	placementOf := func(e hostEntry) (dnscheck.Placement, error) {
+		key := e.orgID + "|" + e.serviceID + "|" + e.envID
+		if p, ok := placements[key]; ok {
+			return p, nil
+		}
+		instances, err := m.c.Store.Org(e.orgID).ServiceInstances(ctx, e.serviceID, e.envID)
+		if err != nil {
+			return dnscheck.Placement{}, err
+		}
+		placements[key] = dnscheck.PlacementOf(instances, nodes)
+		return placements[key], nil
+	}
 	for _, e := range entries {
 		lookup := e.host
 		if strings.HasPrefix(e.host, "*.") {
 			lookup = wildcardProbeName(e.host)
 		}
-		record := Record{Host: e.host, Kind: e.kind, Type: typ, Value: ip.String(), State: "unchecked", Addresses: []string{}, Backend: core.IngressServed, Instances: []core.IngressBackend{}}
+		record := Record{Host: e.host, Kind: e.kind, Type: typ, Value: ip.String(), State: DNSUnchecked, Addresses: []string{}, Backend: core.IngressServed, Instances: []core.IngressBackend{}, RunsOn: []string{}}
+		if e.kind == "service" && !e.bucket && e.serviceID != "" {
+			where, err := placementOf(e)
+			if err != nil {
+				return nil, err
+			}
+			record.Placement = dnscheck.Advice(self, ingresses, where)
+			for _, id := range where.Nodes {
+				record.RunsOn = append(record.RunsOn, nodeLabel[id])
+			}
+		}
 		record.CheckCommand = "dig +short '" + lookup + "' A\ndig +short '" + lookup + "' AAAA"
 		payload, _ := json.Marshal(map[string]any{"type": typ, "name": e.host, "content": ip.String(), "ttl": 1, "proxied": false})
 		// Literal, validated host/IP only; credentials are supplied by the operator's shell.
@@ -208,6 +332,7 @@ func (m *Manager) View(ctx context.Context, id string) (*View, error) {
 		}
 	}
 	v.Summary = Summary{Switchable: len(v.Records), Blocked: len(v.Blocked)}
+	v.DNS = summarizeDNS(v.Records, v.Blocked)
 	return v, nil
 }
 
@@ -243,31 +368,21 @@ func (m *Manager) CheckDNS(ctx context.Context, id string, resolver Resolver) (*
 		wg.Go(func() {
 			for i := range jobs {
 				r := all[i]
-				host := lookupName(r.CheckCommand, r.Host)
-				ips, e := resolver.LookupNetIP(ctx, "ip", host)
-				r.State = "missing"
-				if e != nil {
+				// Out of time before this record: it stays unchecked, not "missing".
+				if ctx.Err() != nil {
 					continue
 				}
-				proxy := len(ips) > 0
-				match := false
-				for _, ip := range ips {
-					ip = ip.Unmap()
-					r.Addresses = append(r.Addresses, ip.String())
-					if ip.String() == r.Value {
-						match = true
-					}
-					if !m.c.WAF.CloudflareAddress(ip) {
-						proxy = false
-					}
-				}
+				host := lookupName(r.CheckCommand, r.Host)
+				ips, e := resolver.LookupNetIP(ctx, "ip", host)
+				var dnsErr *net.DNSError
 				switch {
-				case match:
-					r.State = "points_to_node"
-				case proxy:
-					r.State = "cloudflare_proxy"
-				case len(ips) > 0:
-					r.State = "other_target"
+				case e == nil:
+					r.State, r.Addresses = dnscheck.Classify(ips, r.Value, m.c.WAF.CloudflareAddress)
+				case errors.As(e, &dnsErr) && dnsErr.IsNotFound:
+					// The resolver answered: the name has no address record.
+					r.State = dnscheck.StateMissing
+				default:
+					r.State = DNSLookupFailed
 				}
 			}
 		})
@@ -277,6 +392,7 @@ func (m *Manager) CheckDNS(ctx context.Context, id string, resolver Resolver) (*
 	}
 	close(jobs)
 	wg.Wait()
+	v.DNS = summarizeDNS(v.Records, v.Blocked)
 	return v, nil
 }
 

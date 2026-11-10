@@ -69,9 +69,11 @@ type Deps struct {
 	PanelBackends PanelBackends
 	// NodeOffline: nil makes taking a node out of service unavailable (503).
 	NodeOffline NodeOfflineManager
-	Certs       core.CertRequester
-	Routes      core.RouteRefresher
-	Stopper     core.ServiceStopper
+	// PanelMove: nil makes moving the panel to another node unavailable (503).
+	PanelMove PanelMover
+	Certs     core.CertRequester
+	Routes    core.RouteRefresher
+	Stopper   core.ServiceStopper
 	// OAuth is the OpenID Provider behind CLI sign-in. Nil: the consent API answers 503.
 	OAuth OAuthService
 	// Analytics is the Evumi service-analytics flow. Nil: its routes answer 503.
@@ -377,6 +379,11 @@ func (s *server) routes() http.Handler {
 				r.Post("/join-tokens", s.createJoinToken)
 				r.Get("/panel-endpoints", s.getPanelEndpoints)
 				r.Put("/panel-endpoints", s.putPanelEndpoints)
+				r.Get("/panel-move", s.getPanelMove)
+				r.Post("/panel-move", s.startPanelMove)
+				r.Post("/panel-move/switch", s.switchPanelMove)
+				r.Post("/panel-move/cancel", s.cancelPanelMove)
+				r.Post("/panel-move/complete", s.completePanelMove)
 				r.Get("/panel-backends", s.getPanelBackends)
 				r.Put("/panel-backends", s.putPanelBackends)
 				r.Patch("/{node}", s.patchNode)
@@ -541,6 +548,10 @@ func (s *server) routes() http.Handler {
 				r.Get("/regions", s.listRegions)
 				r.Get("/services/{service}/placement", s.getPlacement)
 				r.With(member).Post("/services/{service}/placement/check", s.checkPlacement)
+				// Platform admins only, checked in the handlers after the service is found to be the
+				// org's: an id of another org is "not found", never "forbidden" (rule 2).
+				r.Get("/services/{service}/node-migrations", s.listServiceMigrations)
+				r.Post("/services/{service}/node-migrations", s.migrateService)
 				r.Get("/services/{service}/domains", s.listDomains)
 				r.Get("/services/{service}/domain-dns-targets", s.serviceDomainDNSTargets)
 				r.With(member).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)

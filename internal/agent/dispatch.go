@@ -68,6 +68,7 @@ type dispatcher struct {
 	config ConfigServer // node-local project config; nil: SetConfig is refused
 
 	endpoints *panelEndpoints // SetPanelEndpoints; nil: refused
+	panelMove *panelMover     // PanelMoveIn; nil: refused
 
 	geo                   *geoplugin.Manager
 	waf                   *wafplugin.Manager
@@ -460,6 +461,35 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_VolumeTransfer{VolumeTransfer: out}}
 
+	case *agentpb.PanelMessage_PanelMoveIn:
+		if d.panelMove == nil {
+			return &agentpb.CommandResult{Error: "taking the panel is not available on this node"}
+		}
+		// The token in the command is never logged: failures carry the mover's own messages.
+		if err := d.panelMove.handle(ctx, c.PanelMoveIn); err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		if c.PanelMoveIn.GetCancel() {
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PanelMoveJson{PanelMoveJson: []byte(cancelAck)}}
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_PanelMoveStatus:
+		if d.panelMove == nil {
+			return &agentpb.CommandResult{Error: "taking the panel is not available on this node"}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PanelMoveJson{PanelMoveJson: d.panelMove.status(ctx)}}
+
+	case *agentpb.PanelMessage_PanelMoveHeadscale:
+		if d.panelMove == nil {
+			return &agentpb.CommandResult{Error: "moving Headscale is not available on this node"}
+		}
+		out, err := d.panelMove.headscale(ctx, c.PanelMoveHeadscale)
+		if err != nil {
+			return &agentpb.CommandResult{Error: err.Error()}
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PanelMoveJson{PanelMoveJson: out}}
+
 	case *agentpb.PanelMessage_RemoveOrphanVolume:
 		nc, okNC := d.rt.(NodeCleaner)
 		if !okNC {
@@ -754,7 +784,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if c.ConfigureIngress.GetReset_() {
 			d.ingressRoutesReady = false
 			if err := d.ingress.reset(ctx); err != nil {
-				return fail(err, nil)
+				res := fail(err, nil)
+				res.IngressCommitted = errors.Is(err, errIngressCommitted)
+				return res
 			}
 			return ok()
 		}

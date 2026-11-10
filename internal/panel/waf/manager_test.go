@@ -283,3 +283,57 @@ func TestIngestEventsBoundsHost(t *testing.T) {
 		t.Fatalf("a legitimate event should have been ingested, got %d", stats.Total)
 	}
 }
+
+// Events wait on the node while the panel is away (its upgrade, an agent restart). They keep
+// the time they happened when the node's clock is plausible; stamping them on arrival moved a
+// whole outage's blocks to the moment the panel came back.
+func TestIngestKeepsThePlausibleEventTime(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	check := func(e error) {
+		t.Helper()
+		if e != nil {
+			t.Fatal(e)
+		}
+	}
+	check(db.System().CreateOrg(ctx, &core.Org{ID: "org"}, "user", nil))
+	os := db.Org("org")
+	project := &core.Project{ID: "project", Slug: "app"}
+	env, e := os.CreateProject(ctx, project)
+	check(e)
+	svc := &core.Service{ID: "svc", ProjectID: project.ID, Slug: "web"}
+	check(os.CreateService(ctx, svc))
+	check(os.CreateDomain(ctx, &core.Domain{ID: "dom", OrgID: "org", ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: "example.com"}))
+	check(db.System().UpsertNode(ctx, &core.Node{ID: "node", Ingress: true}))
+	m := New(Config{Store: db})
+	now := time.Now().UTC()
+	held := now.Add(-20 * time.Minute).Truncate(time.Millisecond)
+	events := []core.WAFEvent{
+		{RequestID: "held", At: held},                     // waited through a panel upgrade
+		{RequestID: "future", At: now.Add(2 * time.Hour)}, // a node clock that runs ahead
+		{RequestID: "ancient", At: now.Add(-72 * time.Hour)},
+		{RequestID: "unset"},
+	}
+	for i := range events {
+		events[i].OrgID, events[i].ServiceID, events[i].EnvironmentID, events[i].Host, events[i].Action = "org", svc.ID, env.ID, "example.com", "block"
+	}
+	b, _ := json.Marshal(events)
+	m.ingestEvents(ctx, batch{node: "node", data: b})
+	stored, e := os.WAFEvents(ctx, core.WAFEventFilter{ProjectID: project.ID, Limit: 10})
+	check(e)
+	if len(stored) != 4 {
+		t.Fatalf("%d events stored", len(stored))
+	}
+	for _, ev := range stored {
+		switch ev.RequestID {
+		case "held":
+			if !ev.At.Equal(held) {
+				t.Errorf("held event stamped %v, happened %v", ev.At, held)
+			}
+		default:
+			if d := ev.At.Sub(now); d < -time.Minute || d > time.Minute {
+				t.Errorf("%s: an implausible node time %v was kept", ev.RequestID, ev.At)
+			}
+		}
+	}
+}

@@ -242,6 +242,8 @@ environments receive a code during migration; API identifiers remain unchanged.
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
 | GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available}], next: ""}` (below) |
 | GET | `/orgs/{org}/services/{service}/placement?environment=` | viewer: placement plan for the saved `deployment_regions` (below); environment defaults to production |
+| GET, POST | `/orgs/{org}/services/{service}/node-migrations` | platform admin: move a service with volumes to a chosen node ("Moving a service with volumes to another node") |
+| GET | `/orgs/{org}/services/{service}/domain-dns-targets?environment=` | the addresses a custom domain may point to; each ingress address carries `node`, `region` and `placement` (`local`, `region`, `remote`: how the node relates to where the service runs in the environment, default production), nearest first |
 | POST | `/orgs/{org}/services/{service}/placement/check` | member: `{deployment_regions: [...], environment_id?}` → the plan the list would give, without saving; same validation as PATCH (422) |
 | GET | `/orgs/{org}/services/{service}/check` | zero-downtime readiness hints, list of `{level: warn|info, code, message}` (codes below) |
 
@@ -422,6 +424,12 @@ No node ids, names, addresses or other tenants' data. Sorted by region.
 
 Placement plan (`GET .../placement`, `POST .../placement/check`):
 
+The plan also carries `dns`: `[{host, points_to, recommended}]`, the service's hostnames whose
+last DNS check points to ingress nodes in another region than the service runs in (for a
+selected list: than the list), with the ingress nodes to point them to instead; non-empty, it
+comes with the warning `dns_cross_region`. Such a hostname works over the mesh and crosses
+regions on every request. It is information: it never refuses a list.
+
 ```json
 {"environment_id": "env_…", "mode": "selected", "deployment_regions": ["us-west", "hk"],
  "replicas": 2, "requirement": "redeploy",
@@ -454,7 +462,11 @@ Placement plan (`GET .../placement`, `POST .../placement/check`):
 - `warnings[].code`: `replicas_below_regions` (fewer replicas than selected regions),
   `volume_single_region` (a non-replicated service with volumes runs all copies on its volume
   node whatever is selected), `region_unschedulable` (a selected region has no schedulable
-  worker now; message names it), `replication_member_limit` (moving members would need more
+  worker now; message names it), `region_arch_mismatch` (the plan's `image_arch`, the
+  architecture of the environment's live image, is known and every schedulable worker of a
+  selected region has another known architecture: that region carries `arch_mismatch: true`,
+  and a redeploy that reuses the image fails there until the service is built again from
+  source), `replication_member_limit` (moving members would need more
   than five members at once, `replicas` + members outside; lower `replicas` first). The
   requirement stays `replication` and the list is saved, but the deployment fails before
   changing anything until `replicas` is lowered.
@@ -485,6 +497,36 @@ Readiness hint codes (`check`), each with an English `message`:
 | `short_drain` | info | `drain_seconds` < 5 with a port |
 | `short_stop_grace` | info | `stop_grace_seconds` < 2 |
 | `start_timeout_too_short` | warn | `start_timeout_seconds` < `interval_seconds` × `healthy_threshold`, so a deploy fails unless the app is ready almost at once |
+
+### Moving a service with volumes to another node
+
+Platform admins only (a member gets 403): the nodes are the platform's, and the service is
+stopped while its volumes are copied. A service without volumes is not moved this way; change
+its deployment regions and deploy.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/orgs/{org}/services/{service}/node-migrations?environment=` | admin → `{environment_id, has_volumes, volume_node_id, image_arch, nodes: [{id, name, region, arch, current, eligible, reason}], migrations: [...], retention_hours}`. `environment` defaults to production. `eligible`: an online, in-service, uncordoned worker other than the volume node that can run the service's image. `image_arch` is the architecture of the environment's live image (the one a move starts on the destination; `""` unknown, e.g. a registry image) and `arch` the node's (`""`: an older agent); when both are known and differ the node is not eligible and its `reason` is `arch_mismatch` (`""` otherwise). `migrations` are this environment's, newest first (at most 20) |
+| POST | `/orgs/{org}/services/{service}/node-migrations` | admin: `{node_id, confirm: "exact service name", environment_id?}` → 202 the migration. Wrong name or no node → 422 (`field: confirm` / `node_id`); a service without volumes → 422. 409 with the reason in `message` when it cannot move now: no volumes on any node yet, already on that node, a move already running, the volume node unreachable or being taken offline, the destination not an available worker, without room for every replica of the service, or of another architecture than the service's image, a destination without a region for a service limited to regions, a replicated database, managed object storage, or an image built on the node without a registry. Audited `service.migrate` |
+
+A migration: `{id, service_id, environment_id, from_node_id, to_node_id, state, phase, reason,
+volumes, copied_bytes, dormant, created_by, created_at, finished_at, source_cleanup_at,
+source_removed_at}`. Taking a node offline records one for every service whose data it moves
+(`created_by: ""`, no `source_cleanup_at`: those source volumes are kept), so they appear in
+the service's list too. `dormant`: the service ran nothing when the move began, so the move
+starts nothing. `state` is `moving`, `done` or `failed`; `phase` is the last step reached
+(`stopping`, `copying`, `switched`); a zero time is unset. `copied_bytes` is how much of the
+volumes' archives has reached the destination (over all volumes, updated every few seconds
+while `copying`); there is no total, because an archive is streamed, not measured first. The
+copy has no time limit of its own: it fails only when no data moved for 10 minutes (reason
+"volume transfer stalled"). The move runs in the background: the service's deployments
+are held, its instances stop, each volume is copied and verified (size and SHA-256), then the
+volume pin, the destination's deployment and, for a service limited to regions, the
+destination's region in `deployment_regions` are committed together. Until that commit a
+failure starts the service again on its old node with its data unchanged, and the regions are
+restored if the destination never ran a container. After a `done` move the volumes on the old
+node are kept until `source_cleanup_at` (72 hours) and then removed; they are never removed
+while the volume pin is on that node.
 
 ## Variables (hidden by default)
 
@@ -956,6 +998,11 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
 | PATCH | `/nodes/{node}` | admin: any of `{region, public_address, worker, builder, cordoned}`. `region`: lowercase label such as `hk` or `us-west` (`""` clears; audited `node.region`), used by geographic routing and service deployment regions; changing it moves nothing, the next placement uses it; (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. Agents never write these. Returns the node |
 | POST | `/nodes/{node}/drain` | admin: cordons the node, then queues a move (a `config` redeploy of the live image when it is in the registry) of every stateless service with an instance there. → `{moved: [item], blocked: [item]}`, item `{org_id, service_id, service_name, environment_id, reason?}`; `reason` of a blocked one is `volumes` (node-local data) or `external_access` (the database's external port is reserved there); they stay until their data is moved. Audited as `node.drain` (meta: counts). 503 without an orchestrator |
+| GET | `/nodes/panel-move` | admin → `{move, role, nodes: [{id, name, connected, knows_new_panel, endpoints_supported, epoch_supported}], standby, target_step, target_error, registry, headscale, blockers, warnings}`; `move.headscale` names the Headscale container the move takes along (absent: Headscale is not moved) and `headscale_down` is set while a switch that did not happen left Headscale stopped on the panel's machine and the panel is starting it again; `headscale: {state, error}` is the destination's side of it (`image`, `ready`, `installing`, `running`, `failed`); `target_step` is the destination node's own progress (`config`, `standby`, `waiting`, `restore`, `active`, `failed`), `warnings` what does not move with the panel; `move` is null without one. `role` is `source` on the panel being left and `destination` on the one restored from the move |
+| POST | `/nodes/panel-move` | admin: `{node_id}` → 201 `{move}`. Prepares a move of the panel to that node: adds the new panel's gRPC address to the nodes' endpoint lists and its HTTP origin to the relays' backends, takes a preparatory snapshot and has the node's agent set the node up (the move's token goes to the agent over its stream and is in no API answer). 409 with the reason: a move exists, the node is offline, is the panel's own machine, has no mesh address, is another architecture, its agent is too old or could not start, Headscale's image could not be saved, or the mesh's names are passed through the control node's ingress and the node is not an ingress node |
+| POST | `/nodes/panel-move/switch` | admin: `{confirm: "exact target node name", force?}` → 202 the move in phase `switching`. Retires this panel: it stops within seconds and only serves its final snapshot afterwards. 409 with the blockers unless `force` |
+| POST | `/nodes/panel-move/cancel` | admin → 204; before the switch only (409 after): restores the lists and removes the snapshot |
+| POST | `/nodes/panel-move/complete` | admin → 204 on the new panel once it was promoted (409 otherwise) |
 | POST | `/nodes/{node}/offline` | admin, session/CSRF or platform-admin token: `{confirm: "exact node name"}` → 200 node with optional `offline_report`. Wrong name → 422 `field: confirm`; move already running, no other eligible worker, or last connected in-service ingress → 409. DNS must be moved separately. Cordons and moves workloads in the background, including supported stateful volumes; errors remain visible in node state/report. Audited `node.offline` |
 | POST | `/nodes/{node}/online` | admin: clears offline state and cordon; does not move services back. 409 while a move runs. Audited `node.online` |
 | GET / PUT | `/nodes/panel-backends` | admin: `{backends: ["http://100.64.0.9:7000"]}`. Standby panel HTTP origins, at most eight, normalized and deduplicated; no credentials, path, query or fragment. Plain `http` is accepted only toward a literal loopback, private (RFC 1918, fc00::/7), link-local or tailnet (100.64.0.0/10) address; a hostname or public address must be `https` (422 otherwise). Empty clears. Saved list is pushed to ingress nodes and survives a failed push for the next refresh. Audited `node.panel_backends` |
@@ -968,8 +1015,14 @@ Platform admin = owner role in the org created by `/setup`.
 Node responses add `offline_state` (`""`, `moving`, `offline`, `failed`), optional
 `offline_error` and `offline_at`. The node list includes `offline_report` when a report exists
 in this panel process: `{node_id, state, items: [{org_id, service_id, service_name,
-environment_id, status: "moving"|"moved"|"failed", reason?}]}`. Clients poll the list while
-moving. The persisted state survives restart; detailed per-item reports do not.
+environment_id, status: "moving"|"moved"|"failed", reason?, copied_bytes?}]}` (`copied_bytes`:
+bytes of the service's volumes copied to the destination so far). Clients poll the list while
+moving. The persisted state survives a panel restart, and a take-offline that was `moving`
+continues by itself once the node and a destination worker have reconnected (within 5
+minutes; else the node becomes `failed` and can be retried): services already moved are not
+moved again, an interrupted volume copy starts over, and the report is rebuilt from the
+services still on the node, so items finished before the restart are no longer listed. Until
+then the node stays `moving` and offline/online requests for it answer 409.
 
 `GET /healthz` is unauthenticated and returns plain text with `Cache-Control: no-store`: 200
 while serving, 503 `draining` during graceful shutdown and 503 `standby` on a panel started
@@ -3119,9 +3172,9 @@ responses are `Cache-Control: no-store`. Paths have the `/api/v1` prefix.
 
 | Method | Path | Result |
 |---|---|---|
-| GET | `/nodes/{node}/ingress` | `{node, supported, records, blocked, summary}`. Current connection capability, persisted progress and the last backend verification (see below) |
+| GET | `/nodes/{node}/ingress` | `{node, supported, records, blocked, summary, dns}`. Current connection capability, persisted progress and the last backend verification (see below). `dns` is the DNS check over every record of both lists: `{state, total, points_to_node, proxy, other_target, missing, lookup_failed, unchecked}`; it is `unchecked` here, because DNS results are not stored |
 | POST | `/nodes/{node}/ingress` | 202 `{state:"preparing"}`; start or retry; audited |
-| POST | `/nodes/{node}/ingress/dns-check` | Updated view; bounded DNS queries, never writes records |
+| POST | `/nodes/{node}/ingress/dns-check` | Updated view; bounded DNS queries (20 s for the whole check), never writes records. A record's `state` is `points_to_node`, `cloudflare_proxy`, `other_target`, `missing` (the resolver answered: no address record), `lookup_failed` (timeout or resolver error: says nothing about where the hostname points) or `unchecked` (the check ran out of time before it). `dns.state` is derived from all of them: `incomplete` when any lookup failed or did not run, else `mismatch` when any is `missing` or `other_target`, else `proxied` when any is behind a recognized proxy (the origin cannot be seen), else `pointing` |
 | POST | `/nodes/{node}/ingress/recheck` | Verifies every hostname's backends from the node again and returns the updated view. 409 while the node is not a ready ingress or a check is running |
 | POST | `/nodes/{node}/ingress/migrate` | `{confirm?}` → 202 `{queued: [result], needs_confirm: [result]}`. Runs the migrate-backend action (below) for every service that blocks one of the node's hostnames with a loopback-published instance. A stateful service stops once, so it is listed under `needs_confirm` until `confirm: true`. 409 while the node is not a ready ingress. Audited `platform.node.ingress_migrate` |
 

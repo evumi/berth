@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -25,10 +26,66 @@ type responseWAF interface {
 // plugin can accept. Implemented by *wafplugin.Manager; edge falls back to its own default
 // (wafCapacity) when the configured WAF does not report one (tests, other implementations).
 type wafCapacityReporter interface{ Capacity() int }
+
+// wafResponseCapacityReporter is an optional capability: how many inspected requests the
+// running plugin keeps while their responses are awaited. Implemented by *wafplugin.Manager;
+// without it (or while no plugin runs) the edge admits wafResponseDefault.
+type wafResponseCapacityReporter interface{ ResponseCapacity() int }
+
+// wafResponseDefault is the engine's smallest capacity (wafwire.ResponseTransactions), so the
+// default never admits more than a running engine keeps.
+const wafResponseDefault = 128
+
 type wafResponseKey struct{}
+
+// wafResponseState follows one request with response inspection from its request inspection
+// to its response headers.
 type wafResponseState struct {
 	token string
 	ready bool
+	// held: the request holds one of the engine's kept transactions, from its request
+	// inspection until done.
+	held bool
+	// taken: the engine ended the transaction itself, with a response inspection that
+	// succeeded. Nothing is left to release.
+	taken bool
+	once  sync.Once
+	// done ends the response phase: the engine's transaction is released and the slot freed.
+	// It runs once, whoever calls it first: the response inspection, or the end of the request.
+	done func()
+}
+
+// finish runs done once. Safe on a nil state.
+func (st *wafResponseState) finish() {
+	if st != nil && st.done != nil {
+		st.once.Do(st.done)
+	}
+}
+
+// wafResponseLimit is how many requests may hold a kept transaction at once. Read from the
+// plugin on every admission (an atomic load), not at Apply: the plugin starts, and restarts
+// with another budget, between tables.
+func (s *Server) wafResponseLimit() int64 {
+	if cw, ok := s.cfg.WAF.(wafResponseCapacityReporter); ok {
+		if c := cw.ResponseCapacity(); c > 0 {
+			return int64(min(c, 4096))
+		}
+	}
+	return wafResponseDefault
+}
+
+// WAFResponseStats is the response-inspection admission: Held requests are between their
+// request inspection and their response headers, of at most Capacity. Overflow counts the
+// requests that found no room, since the process started: refused with 503 when their profile
+// fails closed, otherwise forwarded with their request inspected and their response not.
+type WAFResponseStats struct {
+	Held, Capacity int64
+	Overflow       uint64
+}
+
+// WAFResponse returns the response-inspection admission counters (also on /_berth/metrics).
+func (s *Server) WAFResponse() WAFResponseStats {
+	return WAFResponseStats{Held: s.wafResponseHeld.Load(), Capacity: s.wafResponseLimit(), Overflow: s.wafResponseOverflow.Load()}
 }
 
 var errWAFBlocked = errors.New("WAF response blocked")
@@ -47,6 +104,15 @@ type WAF interface {
 	Event(core.WAFEvent)
 }
 
+const (
+	// wafBufferingMax bounds the requests whose body prefix is being received for inspection
+	// (at the largest body limit, 1 MiB each).
+	wafBufferingMax = 256
+	// wafPerKiB is the inspection time allowed per KiB of body on top of the configured
+	// timeout: measured at 3 to 5 ms per KiB for form and JSON bodies at paranoia level 1.
+	wafPerKiB = 6 * time.Millisecond
+)
+
 func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry, rid string) bool {
 	p := e.waf
 	if p == nil || e.cfg.GetWake() {
@@ -62,14 +128,22 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if s.cfg.WAF == nil {
 		return unavailable()
 	}
-	// Bound work before buffering bodies; exhausted inspectors cannot allocate an unbounded queue.
-	// Capacity is kept aligned with the plugin's advertised slot count (see Apply), not a fixed
-	// guess, so this neither admits more than the engine can run nor rejects while slots are idle.
-	if s.wafInFlight.Add(1) > s.wafCapacity.Load() {
-		s.wafInFlight.Add(-1)
+	// Two bounds. Buffering body prefixes is bounded by memory, with room for slow uploads: a
+	// client that trickles its body holds a buffer, never an inspection slot. Inspection is
+	// bounded by the engine's slots and admitted only once the body is here (below), so two
+	// slow uploads cannot leave every other request of the node uninspected.
+	if s.wafBuffering.Add(1) > wafBufferingMax {
+		s.wafBuffering.Add(-1)
 		return unavailable()
 	}
-	defer s.wafInFlight.Add(-1)
+	buffering := true
+	doneBuffering := func() {
+		if buffering {
+			buffering = false
+			s.wafBuffering.Add(-1)
+		}
+	}
+	defer doneBuffering()
 	clientIP, trustedCF := resolveClientIP(r, p.ClientIP)
 	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
 		r.Header.Del("CF-Connecting-IP")
@@ -105,13 +179,48 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		req.Truncated = len(saved) > p.BodyLimitKB*1024
 		req.Body = saved[:min(len(saved), p.BodyLimitKB*1024)]
 	}
+	doneBuffering()
+	// Capacity is kept aligned with the plugin's advertised slot count (see Apply), not a fixed
+	// guess, so this neither admits more than the engine can run nor rejects while slots are idle.
+	if s.wafInFlight.Add(1) > s.wafCapacity.Load() {
+		s.wafInFlight.Add(-1)
+		return unavailable()
+	}
+	defer s.wafInFlight.Add(-1)
 	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
 	if state != nil {
-		req.Transaction = state.token
+		// The engine keeps this request's transaction until its response headers arrive, and
+		// keeps a bounded number of them. The edge counts them itself and never sends the
+		// engine one more than it keeps: the engine used to refuse it after inspecting the
+		// request, and the verdict (and its event) was lost with the refusal. Taken here, once
+		// the body has arrived, so slow uploads hold none.
+		if s.wafResponseHeld.Add(1) > s.wafResponseLimit() {
+			s.wafResponseHeld.Add(-1)
+			s.wafResponseOverflow.Add(1)
+			// At most one line a minute: this is the path of a node at its limit.
+			if now, last := time.Now().Unix(), s.wafResponseWarned.Load(); now-last >= 60 && s.wafResponseWarned.CompareAndSwap(last, now) {
+				s.log.Warn("edge: WAF response inspection is at capacity; requests beyond it follow their failure policy",
+					"host", e.cfg.GetHost(), "fail_closed", p.FailClosed, "capacity", s.wafResponseLimit())
+			}
+			if p.FailClosed {
+				// Refused before the application sees the request, not after it has run.
+				return unavailable()
+			}
+			// Fail-open: the request is still inspected and its verdict enforced; only its
+			// response goes uninspected (state.ready stays false), and that is counted above.
+			state = nil
+		} else {
+			state.held = true
+			req.Transaction = state.token
+		}
 	}
 	// The inspection timeout starts only now, so it budgets the engine call alone rather than
-	// however long the client took to upload the body prefix above.
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.TimeoutMS)*time.Millisecond)
+	// however long the client took to upload the body prefix above. Inspecting a body takes
+	// time in proportion to its size (a few milliseconds per KiB), so the configured timeout
+	// is the budget of a request without one and each KiB adds to it: with one fixed value a
+	// padded body would time out, which fail-open passes uninspected and fail-closed refuses.
+	budget := time.Duration(p.TimeoutMS)*time.Millisecond + time.Duration(len(req.Body)/1024)*wafPerKiB
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	v, err := s.cfg.WAF.Inspect(ctx, req)
 	if err != nil {
@@ -164,22 +273,36 @@ func (s *Server) prepareWAFResponse(r *http.Request, e *hostEntry) (*http.Reques
 		return r, func() {}
 	}
 	state := &wafResponseState{token: hex.EncodeToString(b)}
-	r = r.WithContext(context.WithValue(r.Context(), wafResponseKey{}, state))
-	return r, func() {
-		if inspector, ok := s.cfg.WAF.(responseWAF); ok {
+	state.done = func() {
+		// Only a transaction the engine still keeps is released: one never sent (the response
+		// phase was at capacity, or the request inspection did not get that far) and one the
+		// engine ended with its response inspection need no call. This runs before the
+		// response headers go out, so a call that is not needed is one the client waits for.
+		if inspector, ok := s.cfg.WAF.(responseWAF); ok && state.held && !state.taken {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.TimeoutMS)*time.Millisecond)
 			defer cancel()
 			inspector.Release(ctx, wafwire.Release{Transaction: state.token, ProfileID: p.ID})
 		}
+		if state.held {
+			s.wafResponseHeld.Add(-1)
+		}
 	}
+	r = r.WithContext(context.WithValue(r.Context(), wafResponseKey{}, state))
+	return r, state.finish
 }
 func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hostEntry, rid string) error {
 	p := e.waf
-	if p == nil || !p.ResponseHeaders || e.cfg.GetWake() || resp.StatusCode == 101 {
-		return nil
-	}
 	if v, _ := r.Context().Value(cacheRevalidateKey{}).(bool); v {
 		return nil // a background cache revalidation has no request inspection to continue
+	}
+	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
+	// The response phase ends with this call, inspected or not: the transaction is released
+	// here, not when the response body ends. A WebSocket (101), a download or an event stream
+	// used to keep one for as long as the connection lived, and that many long connections
+	// left the whole node without response inspection.
+	defer state.finish()
+	if p == nil || !p.ResponseHeaders || e.cfg.GetWake() || resp.StatusCode == 101 {
+		return nil
 	}
 	unavailable := func() error {
 		if p.FailClosed {
@@ -187,7 +310,6 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 		}
 		return nil
 	}
-	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
 	inspector, ok := s.cfg.WAF.(responseWAF)
 	if !ok || state == nil || !state.ready {
 		return unavailable()
@@ -198,6 +320,7 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 	if err != nil {
 		return unavailable()
 	}
+	state.taken = true
 	if v.Action == "log" || v.Action == "block" {
 		ip, _ := resolveClientIP(r, p.ClientIP)
 		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: ip, Action: v.Action, Matches: v.Matches})

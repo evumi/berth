@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,8 +55,14 @@ type Manager struct {
 	inspections, timeouts, failures, dropped, blocked, logged atomic.Uint64
 	blocks                                                    blockWindow           // blocks per hour for Status.Blocked24h
 	runningCPU                                                atomic.Int32          // CPU limit of the currently running process, 0 when not running
+	runningMemoryMB                                           atomic.Int32          // memory budget of the currently running process, 0 when not running
 	active                                                    *agentpb.SetWAFPlugin // command the currently running process was started with, nil when not running
-	forceRestart                                              bool                  // set by a caller (e.g. a rejected /configure) that wants a restart regardless of whether desired changed
+	// saved is the stateMark of the last saved state (run loop only); drained counts the events
+	// handed to the panel, so a save follows an emptied queue too.
+	saved        uint64
+	saveMu       sync.Mutex
+	drained      atomic.Uint64
+	forceRestart bool // set by a caller (e.g. a rejected /configure) that wants a restart regardless of whether desired changed
 }
 
 // wafPluginMaterialEqual reports whether two commands would start the identical plugin process:
@@ -106,11 +113,97 @@ func New(ctx context.Context, c Config) *Manager {
 			m.desired = &d
 		}
 	}
+	m.loadState()
 	go m.run()
 	m.kick()
 	return m
 }
 func (m *Manager) Close() { m.cancel(); <-m.done }
+
+// stateFile keeps, across agent restarts, what only this process knew: the events the panel
+// has not collected yet and the counters behind the Edge overview (blocks in the last 24
+// hours among them). An agent restarts at every upgrade; without the file each one dropped the
+// pending events and showed the node as if it had blocked nothing.
+const stateFile = "waf-state.json"
+
+type savedState struct {
+	Events      []core.WAFEvent `json:"events"`
+	Inspections uint64          `json:"inspections"`
+	Timeouts    uint64          `json:"timeouts"`
+	Failures    uint64          `json:"failures"`
+	Dropped     uint64          `json:"dropped"`
+	Blocked     uint64          `json:"blocked"`
+	Logged      uint64          `json:"logged"`
+	BlockHours  [25]int64       `json:"block_hours"`
+	BlockCounts [25]uint64      `json:"block_counts"`
+}
+
+func (m *Manager) loadState() {
+	b, err := os.ReadFile(filepath.Join(m.cfg.DataDir, stateFile))
+	if err != nil {
+		return
+	}
+	var s savedState
+	if json.Unmarshal(b, &s) != nil {
+		return // a damaged file starts from zero; it never keeps the WAF from starting
+	}
+	if len(s.Events) > maxQueuedEvents {
+		s.Events = s.Events[:maxQueuedEvents]
+	}
+	m.events = s.Events
+	m.inspections.Store(s.Inspections)
+	m.timeouts.Store(s.Timeouts)
+	m.failures.Store(s.Failures)
+	m.dropped.Store(s.Dropped)
+	m.blocked.Store(s.Blocked)
+	m.logged.Store(s.Logged)
+	m.blocks.mu.Lock()
+	m.blocks.hours, m.blocks.counts = s.BlockHours, s.BlockCounts
+	m.blocks.mu.Unlock()
+	m.saved = m.stateMark()
+}
+
+// stateMark changes whenever something worth saving did.
+func (m *Manager) stateMark() uint64 {
+	m.mu.Lock()
+	queued := uint64(len(m.events))
+	m.mu.Unlock()
+	return m.inspections.Load() + m.timeouts.Load() + m.failures.Load() + m.dropped.Load() + m.blocked.Load()<<20 + m.logged.Load()<<10 + queued<<40 + m.drained.Load()<<50
+}
+
+// saveState writes the state when it changed since the last save (every few seconds while
+// running, and when the manager stops). The events carry what the panel is about to store
+// anyway (client address, rule ids); the file is 0600 in the agent's data directory.
+func (m *Manager) saveState() {
+	if m.cfg.DataDir == "" {
+		return
+	}
+	mark := m.stateMark()
+	if mark == m.saved {
+		return
+	}
+	m.mu.Lock()
+	s := savedState{Events: append([]core.WAFEvent{}, m.events...)}
+	m.mu.Unlock()
+	s.Inspections, s.Timeouts, s.Failures = m.inspections.Load(), m.timeouts.Load(), m.failures.Load()
+	s.Dropped, s.Blocked, s.Logged = m.dropped.Load(), m.blocked.Load(), m.logged.Load()
+	m.blocks.mu.Lock()
+	s.BlockHours, s.BlockCounts = m.blocks.hours, m.blocks.counts
+	m.blocks.mu.Unlock()
+	b, err := json.Marshal(s)
+	if err != nil {
+		return
+	}
+	tmp, err := selfupdate.WriteFileSync(m.cfg.DataDir, ".waf-saved-*", bytes.NewReader(b), 0600, 8<<20, "")
+	if err != nil {
+		return
+	}
+	if err := os.Rename(tmp, filepath.Join(m.cfg.DataDir, stateFile)); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	m.saved = mark
+}
 func (m *Manager) kick() {
 	select {
 	case m.wake <- struct{}{}:
@@ -236,11 +329,28 @@ func (m *Manager) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdi
 func (m *Manager) Event(e core.WAFEvent) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.events) >= 1000 {
+	if len(m.events) >= maxQueuedEvents {
 		m.dropped.Add(1)
 		return
 	}
 	m.events = append(m.events, e)
+}
+
+// maxQueuedEvents bounds the events waiting for the panel.
+const maxQueuedEvents = 1000
+
+// Requeue puts back events Events handed out but the agent could not send (the panel went
+// away between the two): they are the oldest, so they go first. What no longer fits is
+// counted as dropped.
+func (m *Manager) Requeue(events []core.WAFEvent) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	room := maxQueuedEvents - len(m.events)
+	if len(events) > room {
+		m.dropped.Add(uint64(len(events) - max(room, 0)))
+		events = events[:max(room, 0)]
+	}
+	m.events = append(append([]core.WAFEvent{}, events...), m.events...)
 }
 
 // eventDrainBatch bounds how many events Events drains per call (heartbeat). 700 keeps a
@@ -256,6 +366,7 @@ func (m *Manager) Events() []core.WAFEvent {
 	n := min(len(m.events), eventDrainBatch)
 	out := append([]core.WAFEvent(nil), m.events[:n]...)
 	m.events = m.events[n:]
+	m.drained.Add(uint64(n))
 	return out
 }
 func (m *Manager) Status() core.WAFPluginStatus {
@@ -314,7 +425,27 @@ func (m *Manager) statusError(s string) {
 }
 func (m *Manager) run() {
 	defer close(m.done)
+	// Last, after the plugin stopped: what this process knew goes to the next one.
+	defer func() {
+		m.saveMu.Lock()
+		m.saveState()
+		m.saveMu.Unlock()
+	}()
 	defer m.stop()
+	save := time.NewTicker(5 * time.Second)
+	defer save.Stop()
+	go func() {
+		for {
+			select {
+			case <-m.ctx.Done():
+				return
+			case <-save.C:
+				m.saveMu.Lock()
+				m.saveState()
+				m.saveMu.Unlock()
+			}
+		}
+	}()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	crashes := 0
@@ -502,6 +633,7 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 	m.status = core.WAFPluginStatus{State: "running", Version: d.Version, Isolated: true, RejectedProfiles: configured.Failed}
 	m.mu.Unlock()
 	m.runningCPU.Store(d.CpuLimit)
+	m.runningMemoryMB.Store(d.MemoryLimitMb)
 	return nil
 }
 
@@ -517,6 +649,18 @@ func (m *Manager) Capacity() int {
 	}
 	return min(cpu*2, 64)
 }
+
+// ResponseCapacity reports how many inspected requests the running plugin keeps while their
+// responses are awaited, so the edge admits no more than that. The engine derives the same
+// number from GOMEMLIMIT, which isolatedCommand sets from MemoryLimitMb. Zero means no plugin
+// is running; the caller should keep its own default.
+func (m *Manager) ResponseCapacity() int {
+	mb := int(m.runningMemoryMB.Load())
+	if mb <= 0 {
+		return 0
+	}
+	return wafwire.ResponseTransactions(mb)
+}
 func (m *Manager) stop() {
 	m.mu.Lock()
 	cmd, c, ln, wait := m.cmd, m.client, m.listener, m.wait
@@ -527,6 +671,7 @@ func (m *Manager) stop() {
 	m.active = nil
 	m.mu.Unlock()
 	m.runningCPU.Store(0)
+	m.runningMemoryMB.Store(0)
 	if c != nil {
 		c.Close()
 	}

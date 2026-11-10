@@ -127,6 +127,9 @@ func traefikArgs(mode, listen, api, metrics, dir string) []string {
 // traefikHTTP3: only the committed public listener serves HTTP/3 (see traefikArgs).
 func traefikHTTP3(mode string) bool { return mode == "public" }
 
+// errIngressCommitted: a rollback reached an agent whose ingress is already committed.
+var errIngressCommitted = errors.New("committed ingress cannot be reset by a rollback")
+
 func (p *ingressSetup) configure(ctx context.Context, public, commit bool) (bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -190,6 +193,13 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 			}
 			ln.Close()
 		}
+		// The public container also binds UDP 443 (HTTP/3), which neither the private nor the
+		// probe container does: found only at the commit, it could no longer be rolled back.
+		pc, e := net.ListenPacket("udp", ":443")
+		if e != nil {
+			return false, errors.New("ingress ports are already occupied (UDP 443, used for HTTP/3)")
+		}
+		pc.Close()
 		pull, e := p.cli.ImagePull(ctx, core.TraefikImage, client.ImagePullOptions{})
 		if e != nil {
 			return false, errors.New("cannot download pinned Traefik image")
@@ -314,7 +324,7 @@ func (p *ingressSetup) reset(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.committed() {
-		return errors.New("committed ingress cannot be reset by a rollback")
+		return errIngressCommitted
 	}
 	if p.lease != nil {
 		p.lease.Stop()

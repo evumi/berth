@@ -1,11 +1,16 @@
 package edge
 
 import (
+	"encoding/json"
 	"html"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/evumi/berth/internal/agent/atomicfile"
 )
 
 // Outcomes of the analytics snippet on a page: OutcomeInjected, or one of the Skip reasons.
@@ -54,6 +59,7 @@ type pageInfo struct {
 type analyticsStats struct {
 	mu    sync.Mutex
 	hosts map[string]map[string]uint64
+	dirty bool // changed since the last save or load
 }
 
 func (st *analyticsStats) add(host, outcome string) {
@@ -68,6 +74,80 @@ func (st *analyticsStats) add(host, outcome string) {
 		st.hosts[host] = c
 	}
 	c[outcome]++
+	st.dirty = true
+}
+
+// analyticsFile keeps the counters across agent restarts, next to the saved edge table.
+const analyticsFile = "edge-analytics.json"
+
+// analyticsPath is where the counters are kept ("": nowhere, the edge has no state file).
+func (s *Server) analyticsPath() string {
+	if s.cfg.StateFile == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(s.cfg.StateFile), analyticsFile)
+}
+
+// loadAnalytics restores the counters the last process saved. The panel reads them as
+// totals since the node started serving the host, so an agent restart (every upgrade) must
+// not send them back to zero. A damaged or oversized file starts from zero.
+func (s *Server) loadAnalytics() {
+	path := s.analyticsPath()
+	if path == "" {
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) > 4<<20 {
+		return
+	}
+	var hosts map[string]map[string]uint64
+	if json.Unmarshal(b, &hosts) != nil || len(hosts) > 4096 {
+		return
+	}
+	for h, c := range hosts {
+		if len(c) > 32 {
+			delete(hosts, h)
+		}
+	}
+	s.analytics.mu.Lock()
+	s.analytics.hosts, s.analytics.dirty = hosts, false
+	s.analytics.mu.Unlock()
+}
+
+// saveAnalytics writes the counters when they changed since the last save (every minute
+// while serving, and when the edge stops).
+func (s *Server) saveAnalytics() {
+	path := s.analyticsPath()
+	if path == "" {
+		return
+	}
+	served := s.tab.Load().hosts
+	s.analytics.mu.Lock()
+	// Hosts that left the table are forgotten, or the file would only ever grow.
+	for h := range s.analytics.hosts {
+		if served[h] == nil {
+			delete(s.analytics.hosts, h)
+			s.analytics.dirty = true
+		}
+	}
+	if !s.analytics.dirty {
+		s.analytics.mu.Unlock()
+		return
+	}
+	b, err := json.Marshal(s.analytics.hosts)
+	if err == nil {
+		s.analytics.dirty = false
+	}
+	s.analytics.mu.Unlock()
+	if err != nil {
+		return
+	}
+	if err := atomicfile.Write(path, b, 0o600); err != nil {
+		s.log.Warn("edge: save analytics counters", "err", err)
+		s.analytics.mu.Lock()
+		s.analytics.dirty = true // try again at the next save
+		s.analytics.mu.Unlock()
+	}
 }
 
 // AnalyticsCounts returns, per host, how many pages got the analytics snippet (OutcomeInjected)

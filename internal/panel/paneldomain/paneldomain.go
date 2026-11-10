@@ -18,7 +18,6 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +25,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/certs"
+	"github.com/evumi/berth/internal/panel/dnscheck"
 	"github.com/evumi/berth/internal/panel/panelurl"
 )
 
@@ -510,11 +510,7 @@ func (s *Service) CheckDNS(ctx context.Context, d string) (*DNSResult, error) {
 	lctx, cancel := context.WithTimeout(ctx, s.c.DNSTimeout)
 	defer cancel()
 	addrs, lerr := s.c.Resolver.LookupNetIP(lctx, "ip", d)
-	for _, a := range addrs {
-		res.Resolved = append(res.Resolved, a.Unmap().String())
-	}
-	sort.Strings(res.Resolved)
-	res.Resolved = dedupe(res.Resolved)
+	res.Resolved = dnscheck.Strings(addrs)
 	var dnsErr *net.DNSError
 	switch {
 	case lerr != nil && errors.As(lerr, &dnsErr) && dnsErr.IsNotFound, lerr == nil && len(res.Resolved) == 0:
@@ -528,19 +524,17 @@ func (s *Service) CheckDNS(ctx context.Context, d string) (*DNSResult, error) {
 		res.Status, res.Message = DNSNoNodes, "no online ingress node has a known public address to compare with"
 		return res, nil
 	}
-	want := map[string]bool{}
-	for _, e := range exp {
-		want[e.IP] = true
-	}
-	for _, r := range res.Resolved {
-		if want[r] {
-			res.Status, res.Message = DNSOK, d+" resolves to an ingress node"
-			return res, nil
-		}
-	}
 	ips := make([]string, 0, len(exp))
+	want := make([]netip.Addr, 0, len(exp))
 	for _, e := range exp {
 		ips = append(ips, e.IP)
+		if ip, err := netip.ParseAddr(e.IP); err == nil {
+			want = append(want, ip)
+		}
+	}
+	if len(dnscheck.Compare(addrs, want, nil).Known) > 0 {
+		res.Status, res.Message = DNSOK, d+" resolves to an ingress node"
+		return res, nil
 	}
 	res.Status = DNSMismatch
 	res.Message = d + " resolves to " + strings.Join(res.Resolved, ", ") + ", not to an ingress node (" + strings.Join(ips, ", ") + ")"
@@ -569,35 +563,18 @@ func (s *Service) expected(ctx context.Context) ([]Expected, error) {
 		if !n.Ingress || n.Status != core.NodeOnline {
 			continue
 		}
-		for _, a := range []string{n.PublicAddress, n.PublicIP} {
-			if a == "" {
-				continue
-			}
-			if ip, err := netip.ParseAddr(a); err == nil {
-				add(ip, n.Name)
-				continue
-			}
-			// An override that is a DNS name: what it resolves to counts.
+		// An override that is a DNS name: what it resolves to counts.
+		for _, ip := range dnscheck.Resolve(dnscheck.NodeHosts(n), func(host string) []netip.Addr {
 			lctx, cancel := context.WithTimeout(ctx, s.c.DNSTimeout)
-			ips, _ := s.c.Resolver.LookupNetIP(lctx, "ip", a)
-			cancel()
-			for _, ip := range ips {
-				add(ip, n.Name)
-			}
+			defer cancel()
+			ips, _ := s.c.Resolver.LookupNetIP(lctx, "ip", host)
+			return ips
+		}) {
+			add(ip, n.Name)
 		}
 	}
 	if ip, err := netip.ParseAddr(s.c.PublicIP); err == nil {
 		add(ip, "")
 	}
 	return out, nil
-}
-
-func dedupe(in []string) []string {
-	out := in[:0:0]
-	for i, v := range in {
-		if i == 0 || v != in[i-1] {
-			out = append(out, v)
-		}
-	}
-	return out
 }

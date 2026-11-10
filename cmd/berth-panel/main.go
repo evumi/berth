@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	"github.com/evumi/berth/internal/panel/d2"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/edgecache"
 	"github.com/evumi/berth/internal/panel/edgelogs"
@@ -50,7 +52,9 @@ import (
 	"github.com/evumi/berth/internal/panel/objectstorage"
 	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/paneldomain"
+	"github.com/evumi/berth/internal/panel/panelmove"
 	"github.com/evumi/berth/internal/panel/panelurl"
+	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/previews"
 	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/remotebuild"
@@ -261,7 +265,7 @@ func main() {
 	flag.StringVar(&c.acmeDir, "acme-directory", "letsencrypt", "letsencrypt | staging | pebble | <directory URL>")
 	flag.BoolVar(&c.acmeOff, "no-acme", false, "do not issue certificates (local development)")
 	// ---- custom domain DNS checks (owner: orchestrator, certs) ----
-	flag.StringVar(&c.dnsCheckResolvers, "dns-check-resolvers", os.Getenv("BERTH_DNS_CHECK_RESOLVERS"), "comma-separated resolver IPs for custom domain DNS checks (default 1.1.1.1, 8.8.8.8, 9.9.9.9; \"system\": the host resolver) (env BERTH_DNS_CHECK_RESOLVERS)")
+	flag.StringVar(&c.dnsCheckResolvers, "dns-check-resolvers", os.Getenv("BERTH_DNS_CHECK_RESOLVERS"), "comma-separated resolver IPs for custom domain DNS checks (default: Cloudflare, Google, Quad9, OpenDNS, AliDNS and DNSPod, asked at the same time; \"system\": the host resolver) (env BERTH_DNS_CHECK_RESOLVERS)")
 	flag.StringVar(&c.ingressAddresses, "ingress-addresses", os.Getenv("BERTH_INGRESS_ADDRESSES"), "comma-separated extra public IPs or hostnames that reach the ingress (NAT, load balancer), accepted by custom domain DNS checks and shown as A/AAAA targets (env BERTH_INGRESS_ADDRESSES)")
 	flag.StringVar(&c.domainCNAMETarget, "domain-cname-target", os.Getenv("BERTH_DOMAIN_CNAME_TARGET"), "hostname that resolves to the ingress, offered as the CNAME target for custom subdomains (env BERTH_DOMAIN_CNAME_TARGET)")
 	// ---- end custom domain DNS checks ----
@@ -381,6 +385,32 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err := debugsrv.Start(ctx, c.pprofAddr, log); err != nil {
 		return err
 	}
+	// ---- one writing panel (disaster/fence.go) ----
+	// Before the database is opened: opening migrates it, and a retired directory stays as the
+	// panel left it.
+	if retired, err := disaster.Retired(c.dataDir); retired != nil {
+		if err != nil {
+			log.Error("read the retirement marker", "err", err)
+		}
+		return runRetired(stopCtx, c, log, guard, retired)
+	}
+	if !c.standby && disaster.StandbyOnly(c.dataDir) {
+		return fmt.Errorf("%s was restored from a panel move's preparatory snapshot and only runs with --standby; the panel runs on the directory the final snapshot is restored into", c.dataDir)
+	}
+	if !c.standby {
+		unlock, err := disaster.Lock(c.dataDir)
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.dataDir, err)
+		}
+		defer unlock()
+		// "backup --final" retires the directory while this process runs: stop writing and
+		// come back retired.
+		go watchRetirement(stopCtx, c.dataDir, 2*time.Second, func(r *disaster.Retirement) {
+			log.Error("this panel was retired; stopping", "reason", r.Reason)
+			cancelRun(errRestart)
+		})
+	}
+	// ---- end one writing panel ----
 	db, err := sqlite.Open(filepath.Join(c.dataDir, "berth.db"))
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
@@ -390,7 +420,25 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		_ = db.Close()
 	}()
 	if c.standby {
+		// A bad restore fails here, not at the promotion.
+		if err := disaster.Validate(ctx, c.dataDir); err != nil {
+			return fmt.Errorf("standby data directory: %w", err)
+		}
 		return runStandby(stopCtx, c, log, guard)
+	}
+	epoch, err := disaster.Epoch(ctx, db.System())
+	if err != nil {
+		return err
+	}
+	// A restored panel holds node failovers until the nodes had time to find it.
+	failoverHold, err := disaster.ClaimRestoreHold(ctx, db.System(), time.Now(), c.multi.restoreGrace)
+	if err != nil {
+		return err
+	}
+	if !failoverHold.IsZero() {
+		// Routes and east-west proxies keep those nodes' backends for the same time.
+		presence.RestoreHold = failoverHold
+		log.Warn("restored panel: node failovers are held so nodes that are slow to reconnect are not treated as down", "until", failoverHold, "epoch", epoch)
 	}
 	box, err := secrets.Open(filepath.Join(c.dataDir, "master.key"), db.System())
 	if err != nil {
@@ -433,7 +481,16 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 
 	srv, err := agentsrv.NewServer(agentsrv.Config{
-		DataDir:       c.dataDir,
+		DataDir: c.dataDir,
+		Epoch:   epoch,
+		// A node proved a restored copy of this data runs as the panel now. Never serve again.
+		OnSuperseded: func(newer uint64) {
+			if err := disaster.Retire(c.dataDir, disaster.Retirement{At: time.Now().UTC(), NewerEpoch: newer,
+				Reason: fmt.Sprintf("a node follows a newer panel (epoch %d, this one %d): this panel was replaced", newer, epoch)}); err != nil {
+				log.Error("retire the replaced panel", "err", err)
+			}
+			cancelRun(errRestart)
+		},
 		ServerNames:   uniq([]string{advHost, "127.0.0.1", "localhost", panelHost}),
 		PanelURL:      panelURL,
 		PanelURLFunc:  pu.URL,
@@ -532,6 +589,79 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	router.SetRelayCaps(relayCaps{reg})
 	router.SetWAFCaps(relayCaps{reg})
 	router.SetMoeCaps(relayCaps{reg})
+	// ---- panel move (panelmove owner) ----
+	moveRuntime := panelRuntime(c)
+	// Headscale moves with the panel when it runs next to it (movehs_panel.go).
+	var moveHeadscale *headscaleMover
+	var moveHeadscaleCfg panelmove.HeadscaleMover
+	if c.multi.headscaleURL != "" {
+		moveHeadscale = &headscaleMover{container: c.edge.container(), dataDir: c.dataDir, passthrough: c.edge.headscaleHost != "" || c.edge.derpHost != "",
+			nodes: db.System().ListNodes, isControl: isControlNode, connected: reg.Connected, agents: reg,
+			sha: func() (string, error) { return fileSHA256(moveRuntime.Exe) }}
+		for _, name := range []string{c.edge.headscaleHost, c.edge.derpHost} {
+			if name != "" {
+				moveHeadscale.names = append(moveHeadscale.names, name)
+			}
+		}
+		moveHeadscaleCfg = moveHeadscale
+	}
+	// Public DNS, never this machine's hosts file (which maps the mesh's name to loopback).
+	meshNames := &dnsCache{}
+	if r, err := certs.ResolverFromSpec(c.dnsCheckResolvers); err == nil {
+		meshNames.resolve = r
+	}
+	moveMgr := panelmove.New(panelmove.Config{
+		DataDir: c.dataDir, Version: version, Epoch: epoch, Settings: db.System(),
+		Nodes: db.System().ListNodes, Connected: reg.Connected, IsControlNode: isControlNode,
+		Endpoints: srv, Backends: router, GRPCPort: listenPort(c.grpcAddr, 7001), HTTPPort: listenPort(c.httpAddr, 7000),
+		Arch: runtime.GOARCH, Agents: reg, MoveInSupported: reg.PanelMoveIn,
+		// The mesh address first: it reaches this panel directly, also once it is retired and
+		// the ingress relays have no ready panel to forward to.
+		SourceURLs: func() []string {
+			var urls []string
+			if mn.mesh != nil {
+				if ip := mn.mesh.ControlIP(); ip != "" {
+					urls = append(urls, "http://"+net.JoinHostPort(ip, strconv.Itoa(listenPort(c.httpAddr, 7000))))
+				}
+			}
+			if u := pu.URL(); strings.HasPrefix(u, "https://") {
+				urls = append(urls, u)
+			}
+			return urls
+		},
+		BinarySHA256: func() (string, error) { return fileSHA256(moveRuntime.Exe) },
+		Headscale:    moveHeadscaleCfg,
+		Warnings: func(ctx context.Context, s *panelmove.State) []string {
+			return moveWarnings(c, meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true))
+		},
+		MoveBlockers: func(ctx context.Context, s *panelmove.State) []string {
+			return meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true).blockers()
+		},
+		Prefetch: func(ctx context.Context) {
+			nodes, _ := db.System().ListNodes(ctx)
+			meshNames.prefetch(ctx, meshLookupHosts(c, nodes))
+		},
+		Log: func(msg string, err error) { log.Warn(msg, "err", err) },
+		AfterMove: func(ctx context.Context, s *panelmove.State) []string {
+			return meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, false).afterMove()
+		},
+		Registry: func() *panelmove.RegistryInfo {
+			if a := mn.registry.Auth(); a != nil && a.GetServer() != "" {
+				return &panelmove.RegistryInfo{Addr: a.GetServer(), Username: a.GetUsername(), Password: a.GetPassword()}
+			}
+			return nil
+		},
+	})
+	go serveMoveOnMesh(stopCtx, c.dataDir, c.httpAddr, panelmove.Handler(c.dataDir, moveRuntime), log)
+	if moved, err := moveMgr.Promote(ctx); err != nil {
+		log.Error("panel move: record the promotion", "err", err)
+	} else if moved {
+		log.Info("this panel was restored from a panel move and is the control plane now; finish the move on the node page", "epoch", epoch)
+	}
+	// A switch this panel did not survive (it stopped Headscale and died before it retired):
+	// Headscale is started here again as soon as this machine's agent is back.
+	moveMgr.KeepRecovering(stopCtx)
+	// ---- end panel move ----
 	// Preview protection and toolbar (gate.go): edges get the gate's keys and host table.
 	previewGate, err := newGate(c.gate, c.dataDir, pu.URL, c.gh.webURL, db, log.With("component", "gate"))
 	if err != nil {
@@ -650,7 +780,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		// ---- object storage standbys (objectstorage owner) ----
 		PromoteStorage: storageMgr.NodeOffline, StorageReturned: storageMgr.NodeReturned,
 		// ---- end object storage standbys ----
-		DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace,
+		DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace, FailoverHoldUntil: failoverHold,
 		ExternalPolicy: extPolicy, LogKeep: c.deployLogKeep, LogMaxAge: time.Duration(c.deployLogDays) * 24 * time.Hour}, deps)
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
@@ -846,7 +976,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
-		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
@@ -921,7 +1051,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// Hostnames of sleeping or starting previews reach the panel; they get the wake page.
 	// "HTTPS only" (panel domain) redirects IP and plain-http access, loopback excepted.
 	// The internal origin exempts only authenticated machine API paths from public redirects.
-	health := &healthz{}
+	health := &healthz{move: panelmove.Handler(c.dataDir, moveRuntime)}
 	hs := &http.Server{Handler: health, ReadHeaderTimeout: 10 * time.Second}
 	health.next = storageproxy.New(storageproxy.Config{Store: db, Next: internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), BucketPublic: storageMgr.PublicBucket})
 
@@ -1177,4 +1307,16 @@ func actionsRefs(raw string) []string {
 		}
 	}
 	return refs
+}
+
+// listenPort is the port of a listen address, def when it has none.
+func listenPort(addr string, def int) int {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return def
+	}
+	if n, err := strconv.Atoi(port); err == nil && n > 0 {
+		return n
+	}
+	return def
 }

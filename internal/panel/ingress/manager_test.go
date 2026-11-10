@@ -3,8 +3,10 @@ package ingress
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -48,7 +50,11 @@ type fakeAgents struct {
 	supported     bool
 	commitError   bool
 	failResetOnce bool // the next Reset_ send fails once, like a disconnected agent
-	hb            *agentpb.Heartbeat
+	commitApplies bool // a commit whose send fails still took effect on the agent
+	// committed: the agent applied a commit whose ACK was lost; like the real one it then
+	// refuses every reset and says so.
+	committed bool
+	hb        *agentpb.Heartbeat
 
 	// health answers CheckHealth for a backend address (nil: healthy); dialled records the
 	// addresses the candidate's agent was asked to check, in order of arrival.
@@ -87,9 +93,15 @@ func (f *fakeAgents) Send(_ context.Context, _ string, msg *agentpb.PanelMessage
 				f.failResetOnce = false
 				return nil, errors.New("agent disconnected")
 			}
+			if f.committed {
+				f.commands = append(f.commands, "reset-refused")
+				return &agentpb.CommandResult{Error: "committed ingress cannot be reset by a rollback", IngressCommitted: true}, nil
+			}
 			f.commands = append(f.commands, "reset")
 		case r.Commit:
 			if f.commitError {
+				// The commit reached the agent; only its acknowledgement was lost.
+				f.committed = f.committed || f.commitApplies
 				return nil, errors.New("commit connection lost")
 			}
 			f.commands = append(f.commands, "commit")
@@ -664,4 +676,159 @@ func TestPreflightRejectsBeforePreparingAndClosesResumedProbe(t *testing.T) {
 	if n.IngressPhase != "failed" || !reflect.DeepEqual(a.commands, []string{"reset"}) {
 		t.Fatalf("public probe left open: %+v %v", n, a.commands)
 	}
+}
+
+// A commit that took effect on the agent while its acknowledgement was lost for longer than
+// the activation budget: the rollback's reset is refused for good, so the promotion must go
+// back to activating and finish, not stay "rolling back" with every button disabled.
+func TestRollbackOfACommittedAgentFinishesTheActivation(t *testing.T) {
+	m, st, a := fixture(t)
+	ctx := context.Background()
+	_ = m.Start(ctx, "worker")
+	a.commitError, a.commitApplies = true, true
+	if err := m.promote(ctx, "worker"); err == nil {
+		t.Fatal("accepted missing commit ACK")
+	}
+	fake := time.Now()
+	m.now = func() time.Time { return fake }
+	refused := func() bool { return slices.Contains(a.commands, "reset-refused") }
+	for i := 0; i < 60 && !refused(); i++ {
+		n, _ := st.System().Node(ctx, "worker")
+		m.attempt(ctx, *n)
+		fake = fake.Add(5 * time.Second)
+	}
+	if !refused() {
+		t.Fatal("the activation budget never led to a rollback")
+	}
+	n, _ := st.System().Node(ctx, "worker")
+	if n.IngressPhase != "activating" || n.Ingress {
+		t.Fatalf("after the refused reset: %+v (commands %v)", n, a.commands)
+	}
+	// The agent is reachable again: the idempotent commit is acknowledged and the node is ready.
+	a.commitError = false
+	for i := 0; i < 10 && !n.Ingress; i++ {
+		m.attempt(ctx, *n)
+		n, _ = st.System().Node(ctx, "worker")
+	}
+	if !n.Ingress || n.IngressPhase != "ready" {
+		t.Fatalf("the committed node never became ready: %+v (commands %v)", n, a.commands)
+	}
+	if slices.Contains(a.commands, "reset") {
+		t.Fatalf("a committed agent was reset: %v", a.commands)
+	}
+}
+
+type lookupFunc func(ctx context.Context, host string) ([]netip.Addr, error)
+
+func (f lookupFunc) LookupNetIP(ctx context.Context, _, host string) ([]netip.Addr, error) {
+	return f(ctx, host)
+}
+
+// The overall DNS state comes from every record: a failed lookup or a record the check never
+// reached is no answer, so it is neither "missing" nor part of a passing conclusion.
+func TestCheckDNSOverallStateFromEveryRecord(t *testing.T) {
+	m, _, _ := fixture(t)
+	ctx := context.Background()
+	_ = m.Start(ctx, "worker")
+	if err := m.promote(ctx, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	node := []netip.Addr{netip.MustParseAddr("203.0.113.10")}
+	states := func(v *View) map[string]string {
+		got := map[string]string{}
+		for _, r := range append(append([]Record{}, v.Records...), v.Blocked...) {
+			host := r.Host
+			if strings.HasPrefix(host, "*.") {
+				host = "wildcard"
+			}
+			got[host] = r.State
+		}
+		return got
+	}
+	v, err := m.View(ctx, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.DNS.State != DNSOverallUnchecked || v.DNS.Total != 2 || v.DNS.Unchecked != 2 {
+		t.Fatalf("view before any check: %+v", v.DNS)
+	}
+	for _, tc := range []struct {
+		name   string
+		lookup lookupFunc
+		states map[string]string
+		want   DNSSummary
+	}{
+		{"every record points here", func(context.Context, string) ([]netip.Addr, error) { return node, nil },
+			map[string]string{"panel.example.com": "points_to_node", "wildcard": "points_to_node"},
+			DNSSummary{State: DNSOverallPointing, Total: 2, PointsToNode: 2}},
+		{"a failed lookup is not a missing record", func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "panel.example.com" {
+				return node, nil
+			}
+			return nil, &net.DNSError{Err: "server misbehaving", Name: host, IsTemporary: true}
+		}, map[string]string{"panel.example.com": "points_to_node", "wildcard": "lookup_failed"},
+			DNSSummary{State: DNSOverallIncomplete, Total: 2, PointsToNode: 1, LookupFailed: 1}},
+		{"a name that does not exist is missing", func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "panel.example.com" {
+				return node, nil
+			}
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}, map[string]string{"panel.example.com": "points_to_node", "wildcard": "missing"},
+			DNSSummary{State: DNSOverallMismatch, Total: 2, PointsToNode: 1, Missing: 1}},
+		{"a proxied record is not proof of the origin", func(_ context.Context, host string) ([]netip.Addr, error) {
+			if host == "panel.example.com" {
+				return node, nil
+			}
+			return []netip.Addr{netip.MustParseAddr("104.16.1.2")}, nil
+		}, map[string]string{"panel.example.com": "points_to_node", "wildcard": "cloudflare_proxy"},
+			DNSSummary{State: DNSOverallProxied, Total: 2, PointsToNode: 1, Proxy: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := m.CheckDNS(ctx, "worker", tc.lookup)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := states(v); !reflect.DeepEqual(got, tc.states) {
+				t.Fatalf("states %+v, want %+v", got, tc.states)
+			}
+			if v.DNS != tc.want {
+				t.Fatalf("summary %+v, want %+v", v.DNS, tc.want)
+			}
+		})
+	}
+	t.Run("a record the check did not reach stays unchecked", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		v, err := m.CheckDNS(cctx, "worker", lookupFunc(func(context.Context, string) ([]netip.Addr, error) {
+			t.Error("looked up after the check ran out of time")
+			return node, nil
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := (DNSSummary{State: DNSOverallUnchecked, Total: 2, Unchecked: 2}); v.DNS != want {
+			t.Fatalf("summary %+v, want %+v", v.DNS, want)
+		}
+	})
+	t.Run("checked and unreached records together are incomplete", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var once sync.Once
+		v, err := m.CheckDNS(cctx, "worker", lookupFunc(func(lctx context.Context, _ string) ([]netip.Addr, error) {
+			first := false
+			once.Do(func() { first = true })
+			if first {
+				cancel()
+				return node, nil
+			}
+			<-lctx.Done()
+			return nil, lctx.Err()
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.DNS.State != DNSOverallIncomplete || v.DNS.PointsToNode != 1 || v.DNS.LookupFailed+v.DNS.Unchecked != 1 {
+			t.Fatalf("summary %+v", v.DNS)
+		}
+	})
 }

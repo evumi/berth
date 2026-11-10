@@ -582,6 +582,8 @@ curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:808
 
 若同名容器/数据已存在，先检查并复用，不先删除。配置出错先停止此阶段。Headscale 容器与 TLS 字段参考 [官方站点容器指南](https://headscale.net/stable/setup/install/container/) 和 [TLS 指南](https://headscale.net/stable/ref/tls/)，本例的字段基于仓库固定版本，外部指南不代表已在目标节点验证。
 
+容器名、`/etc/berth/headscale` 与 `/var/lib/berth/headscale` 这两个宿主机目录的挂载方式，也是「迁移面板到其他节点」把 Headscale 一并迁走的前提（见 [RECOVERY.md](RECOVERY.md) 的「Headscale 随面板迁移」）：数据放在 Docker 卷里、接自定义网络或以 systemd 服务运行的 Headscale 不能自动随迁。容器改了名字时在 panel 上设置 `BERTH_HEADSCALE_CONTAINER`。证书续期任务和防火墙规则不随迁，换机后要在新机上重新配置。
+
 配置独立的证书续期任务：成功续期后把 `/etc/letsencrypt/live/berth-mesh/fullchain.pem`、`privkey.pem` 更新到上述受限路径，再重启 `berth-headscale` 加载新证书；安排维护窗口并复查 `/health`。保留 Certbot 原凭据文件，并验证续期定时器与 `certbot renew --dry-run`。不要只复制一次证书然后遗漏续期。它不受 Berth 的平台证书自动续期管理。
 
 ### 8.4 连接 panel 与 Headscale

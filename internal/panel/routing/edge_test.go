@@ -162,3 +162,32 @@ func TestStorageEndpointCanAttachPrivateServiceWithoutExposingAppDomains(t *test
 		t.Fatal("private application hostname became public")
 	}
 }
+
+// The edge's active check gets the service's health timeout, as Traefik's does (healthFor):
+// a service that allows its check 10 s must not be judged in a fixed 2 s on edge hosts.
+func TestRenderEdgeHealthTimeout(t *testing.T) {
+	in := edgeInput()
+	web := in.Services["svc_web"]
+	web.Health.TimeoutSeconds = 10
+	in.Services["svc_web"] = web
+	api := in.Services["svc_api"] // no health path: no active check, so no timeout either
+	api.Health.TimeoutSeconds = 7
+	in.Services["svc_api"] = api
+	r, err := Render(in, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int32{}
+	for _, h := range r.Edge.Hosts {
+		if h.Wake {
+			continue
+		}
+		got[h.Host] = h.HealthTimeoutSeconds
+		if (h.HealthPath == "") != (h.HealthTimeoutSeconds == 0) {
+			t.Errorf("%s: path %q with timeout %d", h.Host, h.HealthPath, h.HealthTimeoutSeconds)
+		}
+	}
+	if got["shop.example.org"] != 10 || got["web-pr-1.acme.preview.example.com"] != 10 || got["api.example.org"] != 0 {
+		t.Fatalf("timeouts %v", got)
+	}
+}

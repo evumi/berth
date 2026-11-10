@@ -621,6 +621,8 @@ curl -fsS --resolve mesh.example.com:8085:127.0.0.1 https://mesh.example.com:808
 
 If the container or data already exists, inspect and reuse it rather than deleting it first. Stop this stage on configuration errors. See the official [container guide](https://headscale.net/stable/setup/install/container/) and [TLS guide](https://headscale.net/stable/ref/tls/). The example follows the repository's pinned version; external documentation does not establish verification on your target node.
 
+The container name and the two host directories mounted this way are also what lets "Move the panel to another node" take Headscale along (see "Headscale 随面板迁移" in [RECOVERY.md](RECOVERY.md)): a Headscale that keeps its data in a Docker volume, sits on a network of its own or runs as a systemd service cannot move automatically. Set `BERTH_HEADSCALE_CONTAINER` on the panel if the container has another name. The certificate renewal task and firewall rules do not move; set them up again on the new machine.
+
 Configure a separate certificate-renewal task. After renewal succeeds, copy `/etc/letsencrypt/live/berth-mesh/fullchain.pem` and `privkey.pem` to the restricted paths above, restart `berth-headscale` to load them, and recheck `/health` during a maintenance window. Retain Certbot's credentials file and verify its renewal timer with `certbot renew --dry-run`. A one-time certificate copy is insufficient. Berth's platform certificate renewal does not manage this certificate.
 
 ### 8.4 Connect the panel to Headscale

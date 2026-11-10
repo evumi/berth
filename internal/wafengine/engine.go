@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,8 +35,6 @@ type pending struct {
 	expires time.Time
 }
 
-const maxTransactions = 128
-
 type Engine struct {
 	pendingMu sync.Mutex
 	pending   map[string]pending
@@ -42,17 +42,58 @@ type Engine struct {
 	tab       atomic.Pointer[profiles]
 	configure sync.Mutex
 	slots     chan struct{}
+	// maxPending bounds the transactions kept for response inspection. It follows the
+	// process's memory budget (wafwire.ResponseTransactions), as the agent's admission does.
+	maxPending int
+}
+
+// memoryBudgetMB is the Go memory limit in MiB (GOMEMLIMIT, which the agent sets from the
+// plugin's memory budget), 0 when there is none.
+func memoryBudgetMB() int {
+	limit := debug.SetMemoryLimit(-1) // a negative value only reads the limit
+	if limit <= 0 || limit == math.MaxInt64 {
+		return 0
+	}
+	return int(limit >> 20)
 }
 
 func New(version string, concurrency int) *Engine {
-	e := &Engine{pending: map[string]pending{}, version: version, slots: make(chan struct{}, max(1, min(concurrency, 64)))}
+	e := &Engine{pending: map[string]pending{}, version: version, slots: make(chan struct{}, max(1, min(concurrency, 64))),
+		maxPending: wafwire.ResponseTransactions(memoryBudgetMB())}
 	p := profiles{}
 	e.tab.Store(&p)
 	return e
 }
+
 // compile is a var, not a plain func, so tests can inject a compile failure for a profile that
 // otherwise passes Validate (there is no real input that reaches Coraza/CRS compilation while
 // failing it).
+// The recommended configuration that ships with the rule set predates Coraza's argument limit
+// rules: the engine kept the first 1000 arguments of a source and silently dropped the rest, so
+// a request padded with 1000 harmless ones was inspected without the one that matters. The
+// limit is raised (JSON APIs post documents with thousands of values) and a request beyond it
+// is refused by RuleArgumentsLimit, which is in the range events report and exclusions accept:
+// an application that really sends more can exclude it for a path, knowingly. Rule 10902 is
+// for a body cut at the inspection limit: a cut
+// JSON document does not parse, and the "failed to parse the request body" rule would deny a
+// request only for its size, which the limit is documented never to do.
+
+// truncatedHeader marks, inside the engine only, a request whose body was cut at the limit. A
+// header of that name sent by a client is dropped before the transaction sees it.
+const truncatedHeader = "X-Berth-Waf-Truncated"
+
+const (
+	// argumentsLimit is how many arguments of one source (query, path, body) are inspected.
+	argumentsLimit = 4000
+	// RuleArgumentsLimit (phase 1) and the next id (phase 2) refuse a request with more.
+	RuleArgumentsLimit = 999900
+)
+
+// errOverLimit: the request is beyond what the engine inspects at all (URI length, header
+// count). It is refused like a rule match, never passed on by the fail policy: an attacker
+// would only need a long URI or many headers to switch the inspection off.
+var errOverLimit = errors.New("WAF request exceeds limit")
+
 var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
@@ -70,7 +111,11 @@ SecRequestBodyNoFilesLimit %d
 SecRequestBodyLimitAction ProcessPartial
 Include @crs-setup.conf.example
 SecAction "id:10000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=%d,setvar:tx.detection_paranoia_level=%d,setvar:tx.inbound_anomaly_score_threshold=%d"
-`, max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), p.Paranoia, p.Paranoia, p.AnomalyThreshold)
+SecArgumentsLimit %d
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:1,t:none,deny,status:400,nolog,tag:'attack-generic'"
+SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:2,t:none,deny,status:400,nolog,tag:'attack-generic'"
+SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,pass,nolog,ctl:ruleRemoveById=200002"
+`, max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), p.Paranoia, p.Paranoia, p.AnomalyThreshold, argumentsLimit, RuleArgumentsLimit, RuleArgumentsLimit+1)
 	for i, x := range p.Exclusions {
 		action := fmt.Sprintf("ctl:ruleRemoveById=%d", x.RuleID)
 		if x.Target != "" {
@@ -96,6 +141,7 @@ SecAction "id:10000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=%d,setv
 	}
 	return coraza.NewWAF(coraza.NewWAFConfig().WithRootFS(coreruleset.FS).WithDirectives(directives))
 }
+
 // Configure compiles and applies every profile that compiles, independent of the others: one
 // bad profile (or a hash collision between two different profiles claiming the same id) must
 // not keep every other, perfectly good profile off the node. Failures are returned, not raised,
@@ -138,6 +184,7 @@ func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) ([]core.WA
 	e.tab.Store(&next)
 	return failed, nil
 }
+
 // acquire reserves an engine slot. When every slot is busy it waits, bounded by ctx's deadline,
 // instead of rejecting instantly: a short burst above the configured concurrency (edge may admit
 // more concurrent inspections than the engine has slots for) should queue briefly rather than
@@ -172,8 +219,17 @@ func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 	if !ok {
 		return wafwire.Verdict{}, errors.New("unknown WAF profile")
 	}
-	if len(r.URI) > 16384 || len(r.Method) > 32 || len(r.Headers) > 100 || len(r.Body) > v.profile.BodyLimitKB*1024 {
-		return wafwire.Verdict{}, errors.New("WAF request exceeds limit")
+	if len(r.Body) > v.profile.BodyLimitKB*1024 {
+		return wafwire.Verdict{}, errOverLimit // the edge cuts bodies at the limit: a caller's bug
+	}
+	if len(r.URI) > 16384 || len(r.Method) > 32 || len(r.Headers) > 100 {
+		// A verdict, not an error: blocked in block mode, logged otherwise, whatever the
+		// fail policy is.
+		out := wafwire.Verdict{Action: "log", Matches: []core.WAFMatch{}}
+		if v.profile.Block {
+			out.Action = "block"
+		}
+		return out, nil
 	}
 	if _, err := url.ParseRequestURI(r.URI); err != nil {
 		return wafwire.Verdict{}, errors.New("invalid URI")
@@ -190,12 +246,15 @@ func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 	tx.SetServerName(r.Host)
 	tx.AddRequestHeader("Host", r.Host)
 	for k, vs := range r.Headers {
-		if strings.EqualFold(k, "Host") {
+		if strings.EqualFold(k, "Host") || strings.EqualFold(k, truncatedHeader) {
 			continue
 		}
 		for _, value := range vs {
 			tx.AddRequestHeader(k, value)
 		}
+	}
+	if r.Truncated {
+		tx.AddRequestHeader(truncatedHeader, "1")
 	}
 	interruption := tx.ProcessRequestHeaders()
 	if interruption == nil {
@@ -224,7 +283,7 @@ func (e *Engine) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdic
 		}
 		e.pendingMu.Lock()
 		e.pruneLocked(time.Now())
-		if _, exists := e.pending[r.Transaction]; exists || len(e.pending) >= maxTransactions {
+		if _, exists := e.pending[r.Transaction]; exists || len(e.pending) >= e.maxPending {
 			e.pendingMu.Unlock()
 			return wafwire.Verdict{}, errors.New("WAF response capacity exhausted")
 		}

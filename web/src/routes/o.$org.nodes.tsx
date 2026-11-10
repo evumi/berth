@@ -3,6 +3,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, AlertTriangle, Ban, Check, Globe, Hammer, MoreHorizontal, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
 import { NodeIngressDialog } from '@/components/node-ingress'
+import { PanelMoveCard } from '@/components/panel-move'
 import { useIngressText } from '@/i18n/ingress'
 import { EdgeLogsDialog } from '@/components/edge-logs'
 import { useEdgeLogText } from '@/i18n/edge-logs'
@@ -427,6 +428,7 @@ function NodesPage() {
             <PanelEndpointsCard nodes={items} />
             <PanelBackendsCard />
           </div>
+          <PanelMoveCard nodes={items} />
           <Card className="min-w-0" data-testid="nodes-list">
             {nodes.isPending ? (
               <TableSkeleton rows={3} cols={5} />

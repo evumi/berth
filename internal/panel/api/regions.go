@@ -57,7 +57,7 @@ func normalizeRegions(ctx context.Context, nodes placement.Nodes, saved, in []st
 }
 
 func (s *server) placementDeps(st store.Store, os store.OrgStore) placement.Deps {
-	return placement.Deps{Store: os, Nodes: st.System(), Scheduler: s.d.Regions}
+	return placement.Deps{Store: os, Nodes: st.System(), Scheduler: s.d.Regions, Domains: os.Domains}
 }
 
 // listRegions lists the node regions a service can select, with schedulable worker counts.

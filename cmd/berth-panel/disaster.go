@@ -56,6 +56,15 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		return false, nil
 	}
 	command := args[0]
+	if command == "retire" {
+		return true, retireCommand(args[1:], out)
+	}
+	if command == "move-in" {
+		return true, moveInCommand(args[1:], out)
+	}
+	if command == "move-headscale" {
+		return true, moveHeadscaleCommand(args[1:], out)
+	}
 	if command != "backup" && command != "restore" && command != "recovery-key" {
 		return false, nil
 	}
@@ -66,6 +75,8 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	input := fs.String("input", "", "encrypted .bdr archive to restore")
 	output := fs.String("output", "", "new archive file (backup) or new data directory (restore)")
 	upload := fs.Bool("upload", false, "create, verify and upload using the --dr-* options and BERTH_DR_S3_* credentials")
+	minEpoch := fs.Uint64("min-epoch", 0, "restore only: make the restored panel's epoch at least this. Needed when the archive is older than a later restore or panel move: the nodes then follow a higher epoch than this archive would get, refuse the restored panel, and it retires itself. Use the epoch the refusing panel logs as \"newer\", plus one")
+	final := fs.Bool("final", false, "backup only: the last backup of a panel that moves to another machine. Retires the data directory first (the running panel stops and never serves from it again), waits for it to stop writing, then creates the archive. If the archive cannot be created the retirement is undone")
 	var remote disasterFlags
 	remote.register(fs)
 	if err := fs.Parse(args[1:]); err != nil {
@@ -146,20 +157,111 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 		return true, err
 	}
 	defer clear(key)
+	if *final && (command != "backup" || *upload) {
+		return true, errors.New("--final applies to a local backup (backup --output)")
+	}
 	var manifest disaster.Manifest
 	if command == "backup" {
 		if err := disaster.ValidateKeyLocation(*dataDir, *keyFile); err != nil {
 			return true, err
 		}
-		manifest, err = disaster.Create(ctx, *dataDir, *output, key, version)
+		if *final {
+			manifest, err = finalBackup(ctx, *dataDir, *output, key)
+		} else {
+			manifest, err = disaster.Create(ctx, *dataDir, *output, key, version)
+		}
+		if err == nil {
+			// Stdout stays the manifest alone, for scripts that read it.
+			fmt.Fprintln(os.Stderr, "Not in this archive, move them separately if the old machine goes away:", disaster.NotInBackup())
+		}
 	} else {
 		if *input == "" {
 			return true, errors.New("--input is required")
 		}
 		manifest, err = disaster.Restore(ctx, *input, *output, key)
+		if err == nil && *minEpoch > manifest.Epoch {
+			manifest.Epoch, err = disaster.RaiseEpoch(ctx, *output, *minEpoch)
+		}
 	}
 	if err != nil {
 		return true, err
 	}
 	return true, json.NewEncoder(out).Encode(manifest)
+}
+
+// finalBackup is "backup --final": the panel is retired before its last snapshot, so nothing is
+// written after it and the old machine cannot bring the panel back (a reboot, systemd's
+// restart). The lock is held while the archive is made: no panel can start in between.
+func finalBackup(ctx context.Context, dataDir, output string, key []byte) (disaster.Manifest, error) {
+	if r, _ := disaster.Retired(dataDir); r != nil {
+		return disaster.Manifest{}, errors.New("this data directory is already retired; restore its final backup, or run \"berth-panel retire --undo\" if the move was given up")
+	}
+	if err := disaster.Retire(dataDir, disaster.Retirement{At: time.Now().UTC(), Reason: "final backup: the panel moves to another machine"}); err != nil {
+		return disaster.Manifest{}, fmt.Errorf("retire the panel: %w", err)
+	}
+	undo := func(cause error) (disaster.Manifest, error) {
+		if err := disaster.Unretire(dataDir); err != nil {
+			return disaster.Manifest{}, fmt.Errorf("%w; the retirement could not be undone (%v): run \"berth-panel retire --undo\"", cause, err)
+		}
+		return disaster.Manifest{}, fmt.Errorf("%w; the panel was not retired and starts again", cause)
+	}
+	fmt.Fprintln(os.Stderr, "Panel retired; waiting for it to stop writing.")
+	unlock, err := disaster.WaitLock(ctx, dataDir, 2*time.Minute)
+	if err != nil {
+		return undo(err)
+	}
+	defer unlock()
+	m, err := disaster.Create(ctx, dataDir, output, key, version)
+	if err != nil {
+		return undo(err)
+	}
+	fmt.Fprintln(os.Stderr, "Final backup created. This data directory no longer runs a panel; restore the archive on the new machine and start the panel there.")
+	return m, nil
+}
+
+// retireCommand is "berth-panel retire": mark a data directory as left by its panel, or with
+// --undo give up a move whose new panel was never promoted.
+func retireCommand(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("retire", flag.ContinueOnError)
+	fs.SetOutput(out)
+	dataDir := fs.String("data-dir", "/var/lib/berth/panel", "panel data directory")
+	startHS := fs.Bool("start-headscale", false, "with --undo, after a panel move that took Headscale along: start the Headscale the move stopped on this machine although it cannot be told from here whether the move's target runs its copy. Only after making sure that it does not (on the target: docker rm -f <container>): two Headscales must never serve the same mesh")
+	undo := fs.Bool("undo", false, "remove the retirement: only when the panel that replaced this one was never promoted. A promoted one makes this panel retire itself again as soon as a node reaches it")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected retire arguments")
+	}
+	if _, err := os.Stat(filepath.Join(*dataDir, "berth.db")); err != nil {
+		return fmt.Errorf("%s is not a panel data directory: %w", *dataDir, err)
+	}
+	if *undo {
+		// A panel move that took Headscale along stopped it here at the switch. It is started
+		// again only when the move's target does not run its copy: asked before anything changes.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		stopped, err := checkUndoHeadscale(ctx, *dataDir, mobyHeadscale{}, *startHS, headscaleAnswersAt)
+		if err != nil {
+			return err
+		}
+		if err := disaster.Unretire(*dataDir); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(out, "Retirement removed. The panel serves from this directory again when it is started."); err != nil {
+			return err
+		}
+		if !stopped {
+			return nil
+		}
+		return restartStoppedHeadscale(ctx, *dataDir, mobyHeadscale{}, out)
+	}
+	if err := disaster.Retire(*dataDir, disaster.Retirement{At: time.Now().UTC(), Reason: "retired by the operator"}); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, "Panel retired. A running panel stops within seconds and takes no requests and no agents from this directory.")
+	return err
 }

@@ -721,7 +721,10 @@ credentials stay hidden, and environment-only copies preserve their previous sco
     `--ingress-addresses` (NAT, load balancers) and `--public-ip`. Apex domains get A/AAAA
     (or the provider's ALIAS/flattening to the CNAME target).
   - *Resolution*: `certs.DNSResolver` (injectable). The default queries public resolvers
-    directly (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`, 2 s per query, `--dns-check-resolvers`), never
+    directly (Cloudflare, Google, Quad9, OpenDNS, AliDNS and DNSPod, all asked at the same time,
+    2 s per query, `--dns-check-resolvers`; a positive answer from any of them wins, and the mesh
+    names of a panel move take the answers of all of them together, so one resolver that still
+    has the old record keeps the old machine listed), never
     the panel host's resolver, so split-horizon DNS and a negative answer the host cached
     right after a record was added do not decide; a positive answer from any server wins over
     another's NXDOMAIN. When no public resolver answers (port 53 egress blocked) the system
@@ -1248,9 +1251,13 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     other proxies and `--trusted-proxy none` trusts nothing, ingress nodes included.
   - *Headscale and DERP* (`--headscale-public-host mesh.<domain>`, `--derp-host derp.<domain>`,
     `--headscale-tls-backend host:port`, default the host:port of `--headscale-url`): TCP
-    routers `HostSNI(<host>)` with `tls.passthrough: true` on `websecure`, only in the control
-    node's variant (Headscale, its DERP and the STUN port all live there, so these names must
-    resolve to the control node). Traefik checks TCP routers before HTTP routers on the same
+    routers `HostSNI(<host>)` with `tls.passthrough: true` on `websecure`. In the control
+    node's variant they lead to Headscale (it, its DERP and the STUN port all live there, so
+    these names should resolve to the control node). In every other ingress node's variant
+    the same names lead to the control node's ingress (`<its public IP>:443`), so a name whose
+    record still points at another ingress node (the old panel's machine after a panel move)
+    reaches Headscale too; STUN, being UDP, does not. Without a control node that is an
+    ingress node with a known public IP the other nodes get no such router. Traefik checks TCP routers before HTTP routers on the same
     entrypoint, so they share :443 with every HTTP route. Passthrough for the control endpoint
     too, not an HTTP router: Headscale terminates TLS itself on one listener for both the
     Noise control protocol (`POST /ts2021` with `Upgrade: tailscale-control-protocol`) and
@@ -1284,6 +1291,57 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   with an instance there; services with volumes or a reserved external port stay and are
   reported. Nothing is stopped by the drain itself: the move deployment replaces the old
   instances like any rollout.
+- **DNS and placement** (`internal/panel/dnscheck`). Every ingress node reaches every backend
+  over the mesh, so a hostname that points to any ingress works. With deployment regions a
+  service may run on one node only, and a hostname that points to an ingress in another region
+  is then served across regions on every request. `dnscheck` is the one place that relates DNS
+  to placement: `Ingresses` (the ingress nodes and their public addresses), `PlacementOf` (the
+  nodes and regions a service's serving instances are on), `Relation` (an ingress is `local`,
+  in the `region`, or `remote` to the service), `Assess` (which ingress nodes a hostname's
+  answers point to, whether that crosses regions, and the nearest ingress nodes to point to
+  instead) and `Classify` (an answer against one expected address). A crossing is reported
+  only when an ingress near the service exists, and never blocks anything. Regions are optional on
+  a node: where neither side has one nothing is called far, so a cluster that does not use
+  regions gets no findings. An ingress whose public address is a DNS name is not judged. It is used by: the
+  ingress upgrade's records (`placement`, `runs_on` per hostname, and its DNS check), the
+  placement plan of a region list, saved or being checked (`dns`, warning `dns_cross_region`),
+  a service move's node list (`dns_cross_region`, `dns_recommended` per target node), and a
+  domain's DNS targets (`region`, `placement`, nearest first). The answers are those of each
+  domain's last DNS check; none of these looks a name up again.
+  The checks that do look names up share the rest: `NodeHosts` and `Resolve` (a node's public
+  addresses, an override that is a DNS name counted as what it resolves to) and `Compare`
+  (answers split into ingress addresses and others, and whether the others are all a
+  recognized proxy's). A custom domain's check before its certificate (`certs.DomainDNSChecker`),
+  the panel and storage domains (`paneldomain.CheckDNS`) and a database's external hostname
+  (`dns-check` of external access) enumerate and compare through them. Each keeps its own
+  verdicts on top: the HTTP-01 probe and CNAME rules, online ingress nodes only, the
+  database's own node as the target.
+- **Move one service** (`POST /orgs/{org}/services/{service}/node-migrations`, migration 0076,
+  `deploy/service_migrate.go`): a platform admin moves one service with volumes to a node they
+  choose, through the same `moveStateful` as a take-offline (stop the writers, copy and verify
+  every volume, then commit the volume pin and the destination's deployment in one
+  transaction; the same rollback rules). What differs is in `moveSpec`: the destination is the
+  chosen node (an online, in-service, uncordoned worker with room for every replica of the
+  service at once: the CPU reservations of the whole group through `ReservePlace`, since a
+  volume keeps all copies on its node; a take-offline picks its destination the same way,
+  `roomFor`; and of the image's architecture when both the live deployment's `image_arch` and
+  the node's `arch` are known, `core.ArchMismatch`, which a take-offline also applies to its
+  candidates; checked when requested
+  and again once the service's deployments are held), nothing touches the node's offline state,
+  and the commit also adds the destination's region to a region-limited service's
+  `deployment_regions` (a volume node outside them never deploys); a rollback after the commit
+  restores the list. The service is down from the stop until the destination is healthy:
+  volumes are node-local and never have two writers. The row in `service_migrations` records
+  the step reached, so a panel restart settles a running move from the volume pin: still on
+  the source, no destination was ever started and the service is deployed there again; on the
+  destination, its queued deployment starts it and the source volumes are kept. One service and
+  environment has one running move (a unique index), a take-offline leaves a service that is
+  being moved to its move, and a node being taken offline is no source. After a done move the
+  source volumes stay for `MigrationRetention` (72 h) and are then removed by
+  `sweepMigrationSources`, under the lock a new move needs to start and only while the volume
+  pin is elsewhere: the names are the same on every node, so after a move back they are the
+  live data. A move back within the retention first removes the kept copy on its destination,
+  because an import refuses a volume that exists.
 - **Take offline** (`POST /nodes/{node}/offline`, migration 0048): an administrator confirms
   the exact node name. The last connected in-service ingress cannot be taken offline; another
   ingress must be configured and DNS moved separately. Command jobs refuse cordoned or
@@ -1291,8 +1349,14 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   and its persisted state becomes `moving`; progress
   is reported per service/environment. Healthy source instances continue serving until their
   replacement is ready or a stateful copy must stop its writers. Volume transfer streams a tar
-  through dedicated mTLS RPCs, bound to source/target identities, a random transfer token and a
-  deadline; SHA256 and byte counts must agree. The agent uses an unstarted helper container
+  through dedicated mTLS RPCs, bound to source/target identities and a random transfer token; SHA256
+  and byte counts must agree. A transfer has no total time limit: `MoveVolume` ends one in
+  which no chunk moved for `volumeStallLimit` (10 min; from the source or on to the target,
+  also while the agents attach and while they verify after the last chunk) with
+  `core.ErrVolumeStalled`, and the caller's context cancels it. The bytes that reached the
+  target are reported through `core.WithVolumeProgress`: a migration writes them to its row
+  (`copied_bytes`, every `ProgressInterval`, 5 s), a take-offline to its report item; the
+  total is not known before the copy ends, because the archive is streamed, not measured. The agent uses an unstarted helper container
   with a named volume, never a host bind mount or shell command. Source volumes remain intact;
   every preexisting target is refused, including empty volumes. Volume pins, single-member
   database member pins and external-port reservations move with the service. Destination pins
@@ -1303,8 +1367,26 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   reported as blocked. Unsupported/failed items prevent a successful `offline` state.
   Before a destination has started, a failed copy can restore the stopped source. Once a
   destination instance exists, it may have newer writes: its data and pins remain authoritative,
-  and the source stays stopped for explicit recovery. A panel restart marks an interrupted move
-  `failed` without replaying old work or changing those pins; detailed reports are in memory.
+  and the source stays stopped for explicit recovery. Each service whose data moves is recorded
+  in a `service_migrations` row like a single move (step, destination, volumes, `dormant`: the
+  service ran nothing when the move began; `created_by` empty, no `source_cleanup_at`: what a
+  take-offline leaves on the node is kept), which is what a restart reads. A panel stop is
+  treated like a crash: `moveStateful` neither reports nor rolls back once the run context
+  has ended, so the store holds the last committed step. On the next start
+  `RecoverNodeOffline` continues every node still `moving` (`resumeOffline`): it waits for the
+  node and a destination to reconnect (`OfflineResumeWait`, 5 min), closes the interrupted
+  rows and plans again from the store. That makes continuing safe to repeat: a service whose
+  pin has switched is no longer on the node and is not moved again (its queued deployment
+  starts it), one still on the node is moved from the beginning (the copy restarts; what the
+  interrupted copy left on a destination is removed before the next import, `clearKeptCopies`),
+  and one that runs nothing because a move stopped it and never finished is started on its
+  destination (`wasStoppedByMove`: its newest move left this node, failed before the switch,
+  was not dormant, and no deployment went live since), while a sleeping one stays asleep. The
+  node stays `moving` until then, so a second take-offline, bringing it online and a single
+  move from it are refused; `RecoverServiceMigrations` leaves those rows to it. When the node
+  or a destination does not come back in time the node becomes `failed` and the stopped
+  services are deployed on it again (the failed state allows a start where the volumes are);
+  taking it offline again retries. Per-item reports are in memory and are rebuilt by the plan.
   Bringing a node online clears its state and cordon; workloads already moved stay where they are.
 - **Panel endpoints** (system setting `agent_endpoints`): addresses agents dial before `--panel`.
   The panel pushes `SetPanelEndpoints` on change and on Hello when the agent's list differs
@@ -1476,15 +1558,121 @@ replication or make an arbitrarily long outage seamless. The independent operato
 handoff proxy remains available for an explicit pause/drain/final-snapshot workflow.
 
 A panel migration remains single-writer: never run the old and new SQLite panels concurrently.
-`berth-panel --standby` (env `BERTH_STANDBY=1`) is what makes that rule enforceable while the
-new machine is prepared: the panel opens its database (a bad restore fails there), binds
+The copies of a moved or restored panel share a CA, so every node trusts each of them; three
+mechanisms keep one writer (`internal/panel/disaster/fence.go`, `agentsrv/epoch.go`):
+
+- **Lock.** A writing panel holds `<data>/panel.lock` (flock, dropped when the process ends):
+  one process per data directory. A standby does not take it.
+- **Retirement.** `berth-panel backup --final` writes `<data>/retired.json` before its
+  snapshot. The running panel sees it within seconds and stops; the archive is made once the
+  lock is free, so nothing is written after it. A retired directory's panel only answers 503
+  `retired` (before it opens the database), whatever starts it: a reboot, systemd's restart.
+  The marker is not in a backup; a failed final backup removes it; `berth-panel retire --undo`
+  gives up a move whose new panel was never promoted.
+- **Epoch.** The system setting `panel_epoch` (1 when unset) is raised by every `restore`.
+  `HelloAck.panel_epoch` carries it with the CA key's signature; an agent keeps the highest in
+  `panel-epoch.json` and presents it in `Hello.panel_epoch`. A panel that meets a proof of a
+  higher epoch refuses the node before saving or sending anything, adopts no node from then
+  on and retires its own data directory. The signature is what a node cannot make up: only
+  panels hold the CA key. An agent also leaves a panel whose acknowledged epoch is lower than
+  the one it follows. Agents from before epochs present none and are protected by the lock and
+  the retirement only.
+
+A restored panel does not know which nodes are down and which have not found it yet. From its
+first start it holds for `--restore-grace` (30 min; `panel_restore_hold`): `ResumeFailovers`
+arms no failover before the hold ends and `presence.RestoreHold` keeps those nodes' backends in
+the routes and east-west proxies, whatever their last-seen time in the snapshot. A failover of
+a node that still runs would start second copies and promote replicas next to their primaries.
+
+The node page drives a move with these mechanisms (`internal/panel/panelmove`, the system
+setting `panel_move`, `/api/v1/nodes/panel-move`): prepare (push the new panel's mesh address
+to the nodes' endpoint lists and its origin to the relays, take a preparatory snapshot, show a
+token once), wait until every node saved the address and supports epochs and the standby
+answers, switch (store the state, retire), and finish on the new panel. The retired panel
+takes the final snapshot under the directory lock and serves it at
+`/api/v1/panel-move/final`, ahead of every other handler; `berth-panel move-in` on the target
+fetches and restores it. The token derives the bearer and the snapshot key; the old panel
+stores a hash of the bearer and the key, never the token. See RECOVERY.md §4a.
+
+The panel's image registry keeps its images in a Docker volume on the panel's machine, outside
+the data directory, so the snapshots carry only its credential. A move copies the images
+through the registry API: the old panel (running or retired) serves a read-only view of its
+registry at `/api/v1/panel-move/registry/v2/...` under the move's bearer, adding the
+registry's credential itself; `move-in` starts the registry on the target's mesh address
+(same container and volume names as the panel's own, a certificate from the restored CA) and
+pushes what it lacks (`panelmove.SyncRegistry`: tags compared by manifest digest, blobs
+streamed from one registry into the other and verified by the receiving one). Everything is
+copied while the standby waits, and the switch waits for it; what is built until the switch
+is copied after the new panel started, so the panel's downtime does not grow with the
+registry. The restored deployments name their images by the old registry's address;
+`panelmove.RewriteImages` renames them to the new one before the panel starts, and
+`--registry-addr` on the target names its mesh address.
+
+`berth-panel --standby` (env `BERTH_STANDBY=1`) keeps the panel being prepared on the new
+machine from writing (it constrains that process only; the mechanisms above cover the other
+one): the panel validates the master key and the CA, opens its database (a bad restore fails there), binds
 `--http` and answers readiness `503 standby` and every other request 503 (`{"code":
 "standby"}`), binds no gRPC port (agents' dials move on to the active panel), joins no mesh and
 runs no orchestrator, certificate, cron, update or backup loop, so it cannot write. Relays and
 Traefik health checks never select it. Promotion is a restart without the flag, after the old
 panel is stopped.
-Keep both ingress paths forwarding until DNS caches expire. Headscale state, certificates and
-mesh control must remain ready independently; moving the panel does not migrate Headscale.
+Keep both ingress paths forwarding until DNS caches expire.
+
+Headscale moves with the panel when it runs next to it as the container the deployment guide
+describes (`--headscale-container`, default `berth-headscale`): the old machine may be shut
+down after a move, and a mesh without its control plane takes no node back. Berth does not
+install Headscale, so the move reproduces the container: its image (`docker save` on the old
+machine, served at `/api/v1/panel-move/headscale-image`, `docker load` on the target; never
+pulled), how it runs, and the host directories it mounts (configuration, TLS material,
+database, noise and DERP keys). Reading those and stopping the container needs root, which
+the panel is not: the agent on the panel's own machine runs the panel program's
+`move-headscale` (`PanelMoveHeadscale`, after checking the program's digest), and `move-in`
+does the target's part. That root process trusts the agent's caller as `PanelMoveIn` does (the
+panel names the program's digest), but not the panel user's data directory: it follows no
+symbolic link there, seals the mounts Docker reports rather than what a file there says, and
+serializes stop and start with a file lock. The order of the switch is fixed: the old panel stores the switching
+state, Headscale is stopped (its restart policy cleared first) and its directories are sealed
+with a key from the move's token, the panel retires, the final snapshot is taken, the target
+restores it, writes Headscale's directories from the sealed copy, starts the container and
+waits for it to answer, and only then starts the panel. The sealed copy exists only after
+the old Headscale stopped and is served only after the switch, so two Headscales never serve
+the mesh. Nothing on the old machine is changed besides the stop; a failure before the
+retirement starts Headscale again; the stop does not end with the request that asked for the
+switch, and a panel that died between the stop and its retirement starts Headscale again
+when it comes back, as does one whose rollback could not start it because this machine's
+agent was away (`Manager.RecoverSwitch`, retried in the background until it works; the node
+page shows it as an alarm). Every way back restores the container's recorded restart policy. A Headscale that does not answer `/health` on
+the target fails `move-in` before the panel is started, which keeps the way back open:
+`berth-panel retire --undo` starts the old Headscale again only after it found nothing
+answering for the mesh's names at the target (or was told so with `--start-headscale`), and
+cancelling the move has the target's agent remove the copy it created before the old one is
+started. The invariant is one Headscale: the old one runs, or the new one runs and the old
+one is stopped.
+
+What the nodes dial does not change: the login server must be a DNS name (an address blocks
+the switch), and pointing it at the new machine is the operator's. Until then a name that is
+passed through an ingress (`--headscale-public-host`, `--derp-host`) keeps working: every
+ingress node other than the control node passes these names on to the control node's
+ingress on its public address (`routing.Refresher.relayedPassthrough`), which passes them to
+its loopback Headscale. The target of such a move must therefore be an ingress node with a
+public IP the panel knows. The names are passed on only to a control node whose Traefik
+confirmed routes from a panel on that machine; which node that is is kept in the store
+(`mesh_relay_control`), so a panel that restarts keeps the other nodes' routes as they are.
+Only a control node that never confirmed has to first: right after a move its Traefik still
+holds the old panel's routes (the names passed on to the old machine), and telling the old
+machine first would make the two pass a connection back and forth. STUN (UDP) is not relayed. The node page lists where
+each name points before and after the move, read from public DNS and never from the host's
+resolver (the hosts file of Headscale's machine maps the name to loopback); a name that
+cannot be read counts as still pointing at the old machine, which may be shut down only once
+nothing is listed.
+
+A Headscale that cannot be moved this way (another machine, a Docker volume, a systemd
+service) stays, and the move only decides how the new panel reaches it
+(`panelmove.MeshControl.Plan`): an address other machines reach is kept; a loopback
+`--headscale-url` becomes the nodes' login server (the API key travels in the sealed
+configuration, and the target probes the address before the switch); with neither, the new
+panel cannot manage the mesh. When it runs on the panel's machine this blocks the switch,
+since that machine could then never be shut down.
 See [RECOVERY.md](RECOVERY.md) and [HANDOFF.md](HANDOFF.md).
 
 ## 11. East-west traffic and isolation
@@ -2500,7 +2688,17 @@ protection and toolbar".
   edge runs (see "Edge availability"). The ACME router is untouched. A (service, environment) whose every domain goes through the edge gets no
   Traefik service; the edge holds its backends (weighted like a canary, with active health
   checks on the service's health path every 10 s and passive skipping of a backend that refused
-  a connection for 10 s). Sleeping or starting previews keep their wake behaviour: the edge
+  a connection for 10 s). The active check uses the service's `health.timeout_seconds`
+  (`EdgeHost.health_timeout_seconds`, the value Traefik's check gets; 2 s from an older panel,
+  at most 60 s). One failed check keeps the backend: it is checked again after 1 s and leaves
+  the pool after 3 consecutive failures, so a slow answer, a restart or a planned writer
+  handoff is not an outage. A backend that is out is checked every second and returns on the
+  first success. With every backend out the host still answers the platform 503: an instance
+  that reports not ready may have lost its writer role, so the edge never falls back to one.
+  Checks do not wait for each other, and a deployment's new table keeps the state of the
+  backends that stay. Each failure up to the one that removes a backend, and its return, is
+  logged with the host, the backend and a reason (`connect`, `timeout`, `status` with the
+  code), never the response. Sleeping or starting previews keep their wake behaviour: the edge
   host's backend is the panel (the same per-ingress panel backend as the wake router), behind
   the gate, without the toolbar.
 - **Edge table** (`ApplyRoutes.edge`): per hostname org, environment, service, protected,
@@ -4575,6 +4773,9 @@ cache. Tests use the same isolated runner and cannot deploy or send notification
 Request rules execute after gate and WAF approval, supporting allow/log/block, safe relative
 redirects and bounded plain-text 4xx/5xx responses. They cannot change upstream destinations
 or credential headers. Fail-closed rules return 503 if unavailable; fail-open rules pass.
+Edge decodes a script profile and checks its source checksum once, when a host table is
+applied, keyed by the profile bytes: hosts with the same profile share the copy, an unchanged
+profile is reused by the next table, and a changed one is decoded again. Requests only read it.
 Old agents incapable of script profiles receive static 503 for fail-closed rules. Global
 disable removes request profiles; deployment bindings remain fail-deny until disabled too.
 

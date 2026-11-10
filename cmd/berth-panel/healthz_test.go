@@ -58,3 +58,29 @@ func TestHealthzStandby(t *testing.T) {
 		})
 	}
 }
+
+// A retired data directory refuses like a standby, for good: no probe ever reports it ready,
+// so no relay or ingress sends it a request after the panel moved away.
+func TestHealthzRetired(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	h := &healthz{retired: true, next: next}
+	for _, tt := range []struct {
+		name, method, path, body string
+	}{
+		{"probe", http.MethodGet, healthzPath, "retired\n"},
+		{"read", http.MethodGet, "/api/v1/me", retiredBody},
+		{"write", http.MethodPost, "/api/v1/orgs", retiredBody},
+		{"ui", http.MethodGet, "/", retiredBody},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
+			if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != tt.body {
+				t.Fatalf("status %d body %q", rec.Code, rec.Body.String())
+			}
+			if rec.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("headers %v", rec.Header())
+			}
+		})
+	}
+}

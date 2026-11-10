@@ -34,6 +34,8 @@ type Manifest struct {
 	Version   string    `json:"berth_version"`
 	CreatedAt time.Time `json:"created_at"`
 	Files     []File    `json:"files"`
+	// Epoch is the panel epoch a restore gave the restored data (fence.go); not in an archive.
+	Epoch uint64 `json:"panel_epoch,omitempty"`
 }
 
 // The allowlist avoids copying tokens, logs, update rollback markers, executables, or user
@@ -435,6 +437,10 @@ func Restore(ctx context.Context, archive, dest string, key []byte) (Manifest, e
 		return m, errors.New("unexpected archive payload")
 	}
 	if err = validateMaterial(ctx, stage); err != nil {
+		return m, err
+	}
+	// After the checks of what the archive carried: the restored data is a new panel epoch.
+	if m.Epoch, err = startRestoredEpoch(ctx, stage); err != nil {
 		return m, err
 	}
 	if err = syncTree(stage); err != nil {

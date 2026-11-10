@@ -60,6 +60,12 @@ type Config struct {
 	MaxInjecting int
 	// HealthConcurrency bounds the active health checks running at once (16).
 	HealthConcurrency int
+	// HealthRetry is how soon a backend is checked again after a failed check, and while it
+	// is out of the pool (1 s, at most HealthInterval).
+	HealthRetry time.Duration
+	// HealthFailures is how many consecutive failed checks take a backend out of the pool (3).
+	// One success puts it back.
+	HealthFailures int
 	// NodeID is hashed into X-Berth-Id (errorpage.NodeTag); the id itself never leaves the node.
 	NodeID string
 	// AnalyticsTransport reaches the analytics provider (tests). Default: a transport that
@@ -77,7 +83,9 @@ type Server struct {
 	tab   atomic.Pointer[table]
 	mu    sync.Mutex // serializes Apply
 	pools map[string]*pool
-	tr    http.RoundTripper
+	// scripts are the decoded request scripts of the applied table, by profile bytes (moe.go).
+	scripts map[string]*scriptProfile
+	tr      http.RoundTripper
 
 	injecting   chan struct{} // MaxInjecting slots
 	analytics   analyticsStats
@@ -88,7 +96,14 @@ type Server struct {
 	// a fixed guess, so the edge does not admit more concurrent inspections than the engine
 	// actually has room for.
 	wafInFlight atomic.Int64
-	wafCapacity atomic.Int64
+	// wafBuffering counts requests receiving their body prefix for inspection (waf.go).
+	wafBuffering atomic.Int64
+	wafCapacity  atomic.Int64
+	// wafResponseHeld counts requests holding a transaction the engine keeps for response
+	// inspection (waf.go wafResponseLimit); wafResponseOverflow those that found no room.
+	wafResponseHeld     atomic.Int64
+	wafResponseOverflow atomic.Uint64
+	wafResponseWarned   atomic.Int64 // unix time of the last "at capacity" log line
 	// wafDropped lists profile ids beyond the 32-active-profile cap (see apply): their hosts
 	// stay routed under their declared failure policy but are not inspected on this node.
 	wafDropped atomic.Pointer[[]string]
@@ -112,6 +127,7 @@ type hostEntry struct {
 	clientIP      *core.WAFClientIP
 	geo           *geoPolicy
 	waf           *core.WAFProfile
+	script        *scriptProfile // nil: no request script
 	cfg           *agentpb.EdgeHost
 	pool          *pool
 	toolbar       []byte // toolbar.json for visitors past the gate
@@ -143,6 +159,13 @@ func New(cfg Config) *Server {
 	if cfg.HealthConcurrency <= 0 {
 		cfg.HealthConcurrency = 16
 	}
+	if cfg.HealthRetry <= 0 {
+		cfg.HealthRetry = time.Second
+	}
+	cfg.HealthRetry = min(cfg.HealthRetry, cfg.HealthInterval)
+	if cfg.HealthFailures <= 0 {
+		cfg.HealthFailures = 3
+	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
 		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport)}
 	s.wafCapacity.Store(32)
@@ -160,6 +183,7 @@ func New(cfg Config) *Server {
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
 	s.cache = newEdgeCache(cfg.CacheDir, s.log, cfg.Now)
 	s.loadState()
+	s.loadAnalytics()
 	return s
 }
 
@@ -238,6 +262,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	}
 	pools := map[string]*pool{}
 	profiles := map[string]core.WAFProfile{}
+	decoded := map[string]*scriptProfile{}
 	for _, h := range ae.GetHosts() {
 		host := strings.ToLower(strings.TrimSuffix(h.GetHost(), "."))
 		if !validHost.MatchString(host) {
@@ -259,8 +284,13 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 		p := s.pools[host]
 		if p == nil || !p.same(bs, h.GetHealthPath()) {
+			old := p
 			p = newPool(bs, h.GetHealthPath())
+			if old != nil {
+				p.inherit(old)
+			}
 		}
+		p.setTimeout(healthTimeout(h.GetHealthTimeoutSeconds()))
 		pools[host] = p
 		// A decode failure here used to fail the whole Apply (ErrStale aside, nothing else in
 		// this loop returns an error), so one host with a WAF/geo profile outside this agent's
@@ -279,7 +309,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
 			gp = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp, clientIP: policy, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: policy, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
 		if h.GetToolbar() && !h.GetWake() {
 			e.toolbar = toolbarJSON(host, h)
 			e.toolbarPublic = toolbarPublicJSON(h)
@@ -321,6 +351,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 	}
 	s.pools = pools
+	s.scripts = decoded
 	s.tab.Store(t)
 	scripts := map[string]bool{}
 	for _, e := range t.hosts {
@@ -492,10 +523,28 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			_ = hs.Close()
 		}
 	}()
+	// The counters are saved while serving too: a crash or a kill loses a minute of them, not
+	// everything since the agent started.
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				s.cache.saveCounters()
+				s.saveAnalytics()
+			}
+		}
+	}()
 	s.running.Store(true)
 	err := hs.Serve(ln)
 	cancel()
 	<-stopped
+	// After the last request: what a restart would lose goes to the cache directory.
+	s.cache.close()
+	s.saveAnalytics()
 	if errors.Is(err, http.ErrServerClosed) {
 		s.setStopped("edge proxy stopped")
 		return nil

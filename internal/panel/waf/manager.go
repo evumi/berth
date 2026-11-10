@@ -495,7 +495,16 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 		}
 		e.NodeID = b.node
 		e.ProjectID = svc.ProjectID
-		e.At = time.Now().UTC()
+		// When it happened, as the node saw it, if that is plausible: events wait on the node
+		// while the panel is away (its upgrade, an agent restart), and stamping them on arrival
+		// would move them all to the moment the panel came back. A node clock that is off
+		// falls back to the arrival time.
+		now := time.Now().UTC()
+		if e.At.IsZero() || e.At.After(now.Add(time.Minute)) || e.At.Before(now.Add(-24*time.Hour)) {
+			e.At = now
+		} else {
+			e.At = e.At.UTC()
+		}
 		e.ID = fmt.Sprintf("%020d-%s", e.At.UnixNano(), ids.New("waf_"))
 		byOrg[e.OrgID] = append(byOrg[e.OrgID], e)
 	}

@@ -48,3 +48,10 @@ func InRegions(region string, regions []string) bool {
 	}
 	return false
 }
+
+// ArchMismatch reports whether an image built for imageArch cannot run on a node of nodeArch
+// (GOARCH names: amd64, arm64). Either side unknown ("": a registry image, assumed multi-arch,
+// or an older agent) is no mismatch.
+func ArchMismatch(imageArch, nodeArch string) bool {
+	return imageArch != "" && nodeArch != "" && imageArch != nodeArch
+}

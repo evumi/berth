@@ -50,6 +50,8 @@ const zh = {
   } as Record<string, string>,
   partialWarning:
     '只有部分实例能从此节点访问。可以切换，但这个域名在此节点上只有部分容量。',
+  placement: { local: '服务在此节点运行', region: '服务在此节点的地域运行', remote: '服务在其他地域' } as Record<string, string>,
+  remoteWarning: (nodes: string) => `这个服务只在 ${nodes} 运行，不在此节点的地域。把域名指向这里可以访问，但每个请求都要跨地域转发；更合适的做法是指向离服务近的入口。`,
   reasons: {
     loopback_on_node: '实例发布在其他节点的 127.0.0.1 上，只有那个节点能访问',
     unreachable: '此节点无法连接到实例',
@@ -98,9 +100,36 @@ const zh = {
   cf: 'Cloudflare 添加记录命令',
   cfHint:
     '仅用于添加不存在的直连记录。在终端设置 CF_ZONE_ID 和 CF_API_TOKEN；已有同名记录请在 DNS 控制台修改，勿重复创建。开启橙云请在控制台操作。',
+  dnsOverall: {
+    incomplete: 'DNS 检测未完成：部分域名查询失败或未检测，无法得出结论。请重新检测。',
+    mismatch: 'DNS 检测完成：部分域名没有记录或指向其他地址。',
+    proxied: 'DNS 检测完成：其余域名都指向此节点，但经 Cloudflare 代理的域名无法核对源站。',
+    pointing: 'DNS 检测完成：所有域名都指向此节点。',
+  } as Record<string, string>,
+  dnsCounts: (s: {
+    total: number
+    points_to_node: number
+    proxy: number
+    other_target: number
+    missing: number
+    lookup_failed: number
+    unchecked: number
+  }) =>
+    [
+      `共 ${s.total} 个域名`,
+      `指向此节点 ${s.points_to_node}`,
+      s.proxy ? `Cloudflare 代理 ${s.proxy}` : '',
+      s.other_target ? `指向其他地址 ${s.other_target}` : '',
+      s.missing ? `没有记录 ${s.missing}` : '',
+      s.lookup_failed ? `查询失败 ${s.lookup_failed}` : '',
+      s.unchecked ? `未检测 ${s.unchecked}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
   states: {
     unchecked: '尚未检测',
-    missing: '未解析或查询失败',
+    missing: '没有记录',
+    lookup_failed: '查询失败',
     points_to_node: '包含此节点',
     other_target: '指向其他地址',
     cloudflare_proxy: 'Cloudflare 代理 · 源站待核对',
@@ -157,6 +186,8 @@ const en: typeof zh = {
   },
   partialWarning:
     'Only some instances are reachable from this node. The hostname can be switched, with reduced capacity on this node.',
+  placement: { local: 'Runs on this node', region: 'Runs in this node’s region', remote: 'Runs in another region' } as Record<string, string>,
+  remoteWarning: (nodes: string) => `This service runs only on ${nodes}, outside this node’s region. Pointing the hostname here works, and every request crosses regions; an ingress near the service is the better target.`,
   reasons: {
     loopback_on_node: 'The instance is published on 127.0.0.1 of another node, which only that node can reach',
     unreachable: 'This node could not connect to the instance',
@@ -205,9 +236,30 @@ const en: typeof zh = {
   cf: 'Cloudflare add-record command',
   cfHint:
     'Only for new DNS-only records. Set CF_ZONE_ID and CF_API_TOKEN in your terminal. Edit existing records in your DNS console instead of creating duplicates. Enable orange cloud in the console if needed.',
+  dnsOverall: {
+    incomplete:
+      'DNS check incomplete: some lookups failed or did not run, so there is no conclusion. Check again.',
+    mismatch: 'DNS check complete: some hostnames have no record or point elsewhere.',
+    proxied:
+      'DNS check complete: the other hostnames point to this node, but the origin of those behind the Cloudflare proxy cannot be verified.',
+    pointing: 'DNS check complete: every hostname points to this node.',
+  },
+  dnsCounts: (s) =>
+    [
+      `${s.total} hostname${s.total === 1 ? '' : 's'}`,
+      `${s.points_to_node} pointing to this node`,
+      s.proxy ? `${s.proxy} behind the Cloudflare proxy` : '',
+      s.other_target ? `${s.other_target} pointing elsewhere` : '',
+      s.missing ? `${s.missing} without a record` : '',
+      s.lookup_failed ? `${s.lookup_failed} lookup${s.lookup_failed === 1 ? '' : 's'} failed` : '',
+      s.unchecked ? `${s.unchecked} not checked` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
   states: {
     unchecked: 'Not checked',
-    missing: 'Missing or lookup failed',
+    missing: 'No record',
+    lookup_failed: 'Lookup failed',
     points_to_node: 'Includes this node',
     other_target: 'Other address',
     cloudflare_proxy: 'Cloudflare proxy · verify origin',

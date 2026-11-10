@@ -442,12 +442,50 @@ func (s *cacheStore) load() {
 		if old := s.entries[e.key]; old != nil {
 			s.remove(old)
 		}
+		// A body small enough for the memory tier was saved by persistMemory when the last
+		// process stopped: it goes back to memory, and its files go (an entry is in one tier).
+		if e.size <= s.threshold {
+			body, err := os.ReadFile(e.file)
+			_ = os.Remove(e.file)
+			_ = os.Remove(strings.TrimSuffix(e.file, ".body") + ".meta")
+			if err != nil || int64(len(body)) != e.size {
+				continue
+			}
+			e.body, e.file, e.disk = body, "", false
+			s.entries[e.key] = e
+			s.primary[e.primary] = append(s.primary[e.primary], e)
+			e.elem = s.memLRU.PushFront(e)
+			s.memBytes += e.size
+			continue
+		}
 		s.entries[e.key] = e
 		s.primary[e.primary] = append(s.primary[e.primary], e)
 		e.elem = s.diskLRU.PushFront(e)
 		s.diskBytes += e.size
 	}
 	s.evict()
+}
+
+// persistMemory saves the memory tier next to the disk tier when the edge stops, so an agent
+// restart (every upgrade is one) does not start with an empty cache: load puts the entries
+// back. Least recently used first, so the files' order is the LRU order load rebuilds. It
+// returns how many entries were saved; without a cache directory nothing is.
+func (s *cacheStore) persistMemory() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dir == "" {
+		return 0
+	}
+	n := 0
+	for el := s.memLRU.Back(); el != nil; el = el.Prev() {
+		e := el.Value.(*cacheEntry)
+		// A copy: requests still being answered read e without the lock.
+		saved := *e
+		if s.writeDisk(&saved) {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *cacheStore) readMeta(metaPath, bodyPath string) (*cacheEntry, bool) {

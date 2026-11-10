@@ -12,6 +12,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/dnscheck"
 )
 
 var cgnat = netip.MustParsePrefix("100.64.0.0/10")
@@ -58,25 +59,22 @@ func (c DomainDNSChecker) Targets(ctx context.Context) ([]core.DomainDNSRecord, 
 	defer cancel()
 	out := []core.DomainDNSRecord{}
 	seen := map[string]bool{}
-	add := func(host, node string) {
-		host = strings.TrimSpace(host)
-		if host == "" {
-			return
+	// A public address that is a DNS name counts as what it resolves to.
+	lookup := func(host string) (ips []netip.Addr) {
+		if c.Resolver == nil || !hostRE.MatchString(strings.ToLower(host)) {
+			return nil
 		}
-		var ips []netip.Addr
-		if ip, err := netip.ParseAddr(host); err == nil {
-			ips = []netip.Addr{ip}
-		} else if c.Resolver != nil && hostRE.MatchString(strings.ToLower(host)) {
-			for _, fam := range []string{"A", "AAAA"} {
-				if ans, err := c.Resolver.Resolve(ctx, host, fam); err == nil {
-					ips = append(ips, ans.Addrs...)
-				}
+		for _, fam := range []string{"A", "AAAA"} {
+			if ans, err := c.Resolver.Resolve(ctx, host, fam); err == nil {
+				ips = append(ips, ans.Addrs...)
 			}
 		}
-		for _, ip := range ips {
-			ip = ip.Unmap().WithZone("")
+		return ips
+	}
+	add := func(host, node string) {
+		for _, ip := range dnscheck.Resolve([]string{host}, lookup) {
 			// CGNAT is the node mesh (Headscale) and other carrier NAT: never what the CA reaches.
-			if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || cgnat.Contains(ip) {
+			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || cgnat.Contains(ip) {
 				continue
 			}
 			if seen[ip.String()] {
@@ -94,8 +92,9 @@ func (c DomainDNSChecker) Targets(ctx context.Context) ([]core.DomainDNSRecord, 
 		if !n.Ingress {
 			continue
 		}
-		add(n.PublicAddress, n.Name)
-		add(n.PublicIP, n.Name)
+		for _, h := range dnscheck.NodeHosts(n) {
+			add(h, n.Name)
+		}
 	}
 	for _, a := range c.ExtraAddresses {
 		add(a, "")
@@ -164,11 +163,15 @@ func (c DomainDNSChecker) Check(ctx context.Context, host string) core.DomainDNS
 		res.Expected = []core.DomainDNSRecord{}
 	}
 	name, _ := recordName(host)
-	known := map[netip.Addr]bool{}
+	var want []netip.Addr
 	for _, t := range expected {
 		if ip, err := netip.ParseAddr(t.Value); err == nil {
-			known[ip] = true
+			want = append(want, ip)
 		}
+	}
+	known := map[netip.Addr]bool{}
+	for _, ip := range want {
+		known[ip] = true
 	}
 
 	type family struct {
@@ -262,12 +265,10 @@ func (c DomainDNSChecker) Check(ctx context.Context, host string) core.DomainDNS
 			viaTarget = viaTarget || cn == t
 		}
 	}
-	var unknown []netip.Addr
-	for _, ip := range addrs {
-		if !known[ip] {
-			unknown = append(unknown, ip)
-		}
-	}
+	// The shared comparison: which answers are ingress addresses, and whether the rest are all
+	// a recognized proxy's.
+	match := dnscheck.Compare(addrs, want, c.ProxyAddress)
+	unknown := match.Unknown
 	switch {
 	case len(unknown) == 0:
 		res.Status, res.Verification, res.Message = core.DomainDNSValid, "direct", "DNS points to Berth's ingress."
@@ -281,10 +282,7 @@ func (c DomainDNSChecker) Check(ctx context.Context, host string) core.DomainDNS
 		return res
 	}
 
-	proxy := c.ProxyAddress != nil
-	for _, ip := range unknown {
-		proxy = proxy && c.ProxyAddress(ip)
-	}
+	proxy := match.Proxy
 	// IPv4 is already proven when every A answer is a known ingress address (only AAAA has
 	// unknown addresses); an IPv6 family the panel cannot reach is then a warning, as when a
 	// probe proves IPv4.

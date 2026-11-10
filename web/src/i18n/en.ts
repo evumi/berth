@@ -1,4 +1,6 @@
 import { regionsEn } from './regions'
+import { nodeMigrationEn } from './node-migration'
+import { panelMoveEn } from './panel-move'
 import { logDrainsEn, logSearchEn } from './log-history'
 import { storageEn } from './storage'
 import { extensionsEn } from './extensions'
@@ -7,6 +9,8 @@ import type { Messages } from './zh'
 
 export const en: Messages = {
   regions: regionsEn,
+  nodeMigration: nodeMigrationEn,
+  panelMove: panelMoveEn,
   storage: storageEn,
   extensions: extensionsEn,
   logSearch: logSearchEn,
@@ -884,6 +888,7 @@ export const en: Messages = {
     colName: 'Name',
     colValue: 'Value',
     ingressNode: (n: string) => `ingress ${n}`,
+    ingressPlacement: { local: 'where the service runs, recommended', region: 'same region as the service, recommended', remote: 'another region than the service: requests cross regions' } as Record<string, string>,
     copyValue: (v: string) => `Copy ${v}`,
     apexHint: 'This is an apex domain, so a CNAME record is not possible. Use the A/AAAA records, or your provider\'s ALIAS/CNAME flattening to the CNAME target.',
     found: 'What we found',
@@ -1253,6 +1258,7 @@ export const en: Messages = {
       empty: 'No services needed to move.', noReport: 'No move report is available for this operation.',
       state: { moving: 'Moving services', offline: 'Out of service', failed: 'Move failed' },
       itemState: { moving: 'Moving', moved: 'Moved', failed: 'Failed' },
+      copied: (size: string) => `${size} copied`,
     },
     backends: {
       title: 'Standby panel backends',

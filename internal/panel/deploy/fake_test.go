@@ -359,6 +359,7 @@ type tenv struct {
 	tokens  GitTokenSource     // nil: StaticGitToken("ghp_tokenvalue123")
 	edge    routing.EdgeSource // nil: no edge routes
 	fw      *fakeForwarder     // nil: no agent forwarder information (every Redis keeps proxies)
+	reserve bool               // placement holds CPU reservations against the store, as in production
 }
 
 type envOpt func(*Config)
@@ -386,6 +387,9 @@ func newTestEnv(t *testing.T, nodes int, opts ...envOpt) *tenv {
 
 func (e *tenv) start(opts ...envOpt) {
 	sched := scheduler.New(e.st.System(), e.agents)
+	if e.reserve {
+		sched.SetReservationStore(e.st)
+	}
 	router := routing.NewRefresher(e.st, e.agents, sched, e.secrets, routing.Options{}, nil)
 	if e.edge != nil {
 		router.SetEdge(e.edge)

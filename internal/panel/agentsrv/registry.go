@@ -93,7 +93,11 @@ type conn struct {
 	pushMu      sync.Mutex
 	epMu        sync.Mutex
 	epSupported bool
-	endpoints   []string
+	// epochSupported: the agent keeps panel epochs (Hello.panel_epoch_supported).
+	epochSupported bool
+	// moveIn: the agent can set its node up as the panel's new home (Hello.panel_move_in).
+	moveIn    bool
+	endpoints []string
 	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md): whether the agent takes
 	// a mesh control address and the one it has (epMu); the stream's peer address and what the
 	// agent reports about its dial (Registry.mu, heartbeats update it).
@@ -815,4 +819,14 @@ func (r *Registry) recordGeoStatus(c *conn, hb *agentpb.Heartbeat) {
 	if hb.GetEdge().GetRunning() && len(hb.GetGeoStatusJson()) < 4096 {
 		c.geoStatus = append([]byte(nil), hb.GetGeoStatusJson()...)
 	}
+}
+
+// PanelMoveIn reports whether the node's agent can take the panel (panelmove).
+func (r *Registry) PanelMoveIn(nodeID string) bool {
+	for _, c := range r.allConns() {
+		if c.nodeID == nodeID {
+			return c.moveIn
+		}
+	}
+	return false
 }

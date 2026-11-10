@@ -69,6 +69,17 @@ describe('DomainDNSDetails', () => {
     expect(html).toContain('198.51.100.7')
     expect(html).toContain(zh.domains.notChecked)
   })
+  it('marks which ingress is near where the service runs, also for a checked domain', () => {
+    const targets = [{ type: 'A' as const, name: '', value: '203.0.113.10', node: 'tokyo-1', region: 'jp', placement: 'remote' as const }]
+    const html = render(domain(), true, { targets, targetsLoaded: true })
+    expect(html).toContain(zh.domains.ingressNode('tokyo-1 (jp)'))
+    expect(html).toContain('data-placement="remote"')
+    expect(html).toContain(zh.domains.ingressPlacement.remote)
+    // Not to be told (no regions in use, or nothing nearer): no mark.
+    const plain = render(domain(), true, { targets: [{ type: 'A' as const, name: '', value: '203.0.113.10', node: 'tokyo-1' }], targetsLoaded: true })
+    expect(plain).not.toContain('data-testid="dns-target-placement"')
+    expect(render(domain())).not.toContain('data-testid="dns-target-placement"')
+  })
   it('says when no ingress address exists', () => {
     expect(render(domain({ dns: dns({ expected: [] }) }))).toContain(zh.domains.dnsNoTargets)
   })

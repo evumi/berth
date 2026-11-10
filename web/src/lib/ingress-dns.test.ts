@@ -119,3 +119,37 @@ it('reports the newest check time', () => {
     ]),
   ).toBe('2026-11-03T10:05:00Z')
 })
+
+import { dnsStateTone, dnsSummaryTone, type IngressDNSSummary } from './ingress-dns'
+
+const dnsSummary = (over: Partial<IngressDNSSummary>): IngressDNSSummary => ({
+  state: 'unchecked',
+  total: 4,
+  points_to_node: 0,
+  proxy: 0,
+  other_target: 0,
+  missing: 0,
+  lookup_failed: 0,
+  unchecked: 0,
+  ...over,
+})
+
+it('only a check where every hostname points to the node reads as passing', () => {
+  expect(dnsSummaryTone(undefined)).toBeUndefined()
+  expect(dnsSummaryTone(dnsSummary({ unchecked: 4 }))).toBeUndefined()
+  expect(dnsSummaryTone(dnsSummary({ state: 'pointing', points_to_node: 4 }))).toBe('ok')
+  expect(dnsSummaryTone(dnsSummary({ state: 'proxied', points_to_node: 3, proxy: 1 }))).toBe('warn')
+  expect(dnsSummaryTone(dnsSummary({ state: 'mismatch', points_to_node: 3, missing: 1 }))).toBe('warn')
+  // failed or unreached lookups: no conclusion, never ok even when the rest point here
+  expect(dnsSummaryTone(dnsSummary({ state: 'incomplete', points_to_node: 3, lookup_failed: 1 }))).toBe('danger')
+  expect(dnsSummaryTone(dnsSummary({ state: 'incomplete', points_to_node: 3, unchecked: 1 }))).toBe('danger')
+})
+
+it('a failed lookup is told apart from a missing record and from an unchecked one', () => {
+  expect(dnsStateTone('points_to_node')).toBe('ok')
+  expect(dnsStateTone('lookup_failed')).toBe('danger')
+  expect(dnsStateTone('missing')).toBe('warn')
+  expect(dnsStateTone('other_target')).toBe('warn')
+  expect(dnsStateTone('unchecked')).toBe('neutral')
+  expect(dnsStateTone('cloudflare_proxy')).toBe('neutral')
+})

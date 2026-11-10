@@ -60,13 +60,16 @@ func (o *Orchestrator) ResumeFailovers(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list nodes: %w", err)
 	}
+	// A node that has not found a restored panel yet still runs its services: failing it over
+	// would start second copies and promote replicas next to running primaries.
+	grace := max(o.cfg.OfflineGrace, o.cfg.FailoverHoldUntil.Sub(o.cfg.Now()))
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, n := range nodes {
 		if (n.Status != core.NodeOffline && n.Status != core.NodeOnline) || n.LastSeen.IsZero() || o.offline[n.ID] != nil || o.connected(n.ID) {
 			continue
 		}
-		o.armFailoverLocked(n.ID, o.cfg.OfflineGrace, 0)
+		o.armFailoverLocked(n.ID, grace, 0)
 	}
 	return nil
 }

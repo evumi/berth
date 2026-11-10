@@ -199,3 +199,18 @@ func TestBlockWindowLast24h(t *testing.T) {
 		t.Fatalf("status without traffic should report zero, not unknown: %+v", s)
 	}
 }
+
+// The agent admits as many requests awaiting response inspection as the engine, given the same
+// memory budget, keeps; none while no plugin runs (the edge then uses its default).
+func TestResponseCapacityFollowsTheRunningPlugin(t *testing.T) {
+	m := &Manager{}
+	if got := m.ResponseCapacity(); got != 0 {
+		t.Fatalf("no plugin running: %d", got)
+	}
+	for _, mb := range []int32{64, 256, 1024, 4096} {
+		m.runningMemoryMB.Store(mb)
+		if got := m.ResponseCapacity(); got != wafwire.ResponseTransactions(int(mb)) {
+			t.Fatalf("%d MiB: %d, want %d", mb, got, wafwire.ResponseTransactions(int(mb)))
+		}
+	}
+}

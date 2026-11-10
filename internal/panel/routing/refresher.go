@@ -76,7 +76,13 @@ type Refresher struct {
 	wafCaps   interface{ WAF(string) bool }
 	moeCaps   interface{ Moe(string) bool }
 	relayCaps RelayCaps // which nodes' agents serve the panel relay; nil: none
-	nodes     map[string]*nodeState
+	// servingControl is the ID of the control node whose Traefik confirmed routes that end
+	// the mesh's names at its own Headscale; the other ingress nodes pass the names on to
+	// that node only (relayedPassthrough). It is kept in the store (meshRelayControlKey), so
+	// a panel that restarts goes on from it; servingLoaded: it was read.
+	servingControl string
+	servingLoaded  bool
+	nodes          map[string]*nodeState
 	// pushed is told every node that confirmed a push (the ingress manager re-verifies the
 	// node's backends after a deployment changed instances); nil: nobody.
 	pushed func(nodeID string)
@@ -283,15 +289,16 @@ func (r *Refresher) CheckIngressBackend(ctx context.Context, n core.Node) error 
 }
 
 // remoteOptions are the options of ingress nodes other than the control node: the panel over
-// the mesh, no passthrough routes (Headscale and its STUN port live on the control node).
+// the mesh, and the mesh's public names passed on to the control node's ingress (Headscale
+// and its STUN port live on the control node).
 func (r *Refresher) remoteOptions(ctx context.Context) Options {
 	o := r.opts
-	o.Passthrough = nil
+	nodes, err := r.store.System().ListNodes(ctx)
+	o.Passthrough = r.relayedPassthrough(ctx, nodes)
 	switch {
 	case o.RemotePanelBackend != "":
 		o.PanelBackend = o.RemotePanelBackend
 	case o.RemotePanelPort > 0:
-		nodes, err := r.store.System().ListNodes(ctx)
 		if err != nil {
 			break
 		}
@@ -460,7 +467,8 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 		return &snapshot{}, nil // rendered only to report a broken table; no version handed out
 	}
 	// Ingress nodes other than the control node get their own variant (panel over the mesh,
-	// no passthrough), nodes without a running edge proxy theirs (Options.NoEdge), and nodes
+	// the passthrough names sent on to the control node), nodes without a running edge proxy
+	// theirs (Options.NoEdge), and nodes
 	// whose agent serves the panel relay theirs (Options.PanelRelay). One version covers them
 	// all, so it changes when any does.
 	type variant struct {
@@ -762,6 +770,64 @@ func (r *Refresher) record(ctx context.Context, id string, ns *nodeState, seq in
 	if err == nil && pushed != nil {
 		pushed(id)
 	}
+	if err == nil {
+		r.controlConfirmed(ctx, id)
+	}
+}
+
+// meshRelayControlKey is the system setting naming the control node that confirmed its
+// routes (servingControl). It names a node, so it means nothing to a panel on another
+// machine: one that was moved or restored elsewhere starts without it, which is the one
+// time the other nodes must wait (see relayedPassthrough).
+const meshRelayControlKey = "mesh_relay_control"
+
+// servingControlID reads servingControl once. The caller holds r.mu.
+func (r *Refresher) servingControlID(ctx context.Context) string {
+	if !r.servingLoaded {
+		b, err := r.store.System().SystemSetting(ctx, meshRelayControlKey)
+		if err == nil {
+			r.servingControl = strings.TrimSpace(string(b))
+		}
+		// A failed read is asked again; "not set" is an answer.
+		r.servingLoaded = err == nil || errors.Is(err, core.ErrNotFound)
+	}
+	return r.servingControl
+}
+
+// controlConfirmed notes that the control node confirmed routes from this panel, the first
+// time for that node, and renders again for the other ingress nodes, which may pass the
+// mesh's names on to it from now on. It is remembered across restarts of the panel: a
+// restart must not take the names away from the other ingress nodes until the control
+// node's agent is back.
+func (r *Refresher) controlConfirmed(ctx context.Context, id string) {
+	r.mu.Lock()
+	isControl := r.isControl
+	skip := len(r.opts.Passthrough) == 0 || isControl == nil || r.servingControlID(ctx) == id
+	r.mu.Unlock()
+	if skip {
+		return
+	}
+	n, err := r.store.System().Node(ctx, id)
+	if err != nil || !isControl(*n) {
+		return
+	}
+	if err := r.store.System().PutSystemSetting(context.WithoutCancel(ctx), meshRelayControlKey, []byte(id)); err != nil {
+		r.log.Warn("remember that the control node serves the mesh's names", "err", err)
+	}
+	r.mu.Lock()
+	first := r.servingControl != id
+	r.servingControl, r.servingLoaded = id, true
+	r.mu.Unlock()
+	if !first {
+		return
+	}
+	time.AfterFunc(0, func() {
+		cctx, cancel := context.WithTimeout(context.Background(), r.timeout)
+		defer cancel()
+		if err := r.Converge(cctx); err != nil && !errors.Is(err, ErrUnconfirmed) {
+			r.log.Warn("push the mesh's names to the other ingress nodes", "err", err)
+		}
+	})
 }
 
 // scheduleRetry arms one Converge after a failed push or render. Retries coalesce into one
@@ -959,4 +1025,47 @@ func (r *Refresher) message(rend *Rendered, ver string) (*agentpb.ApplyRoutes, e
 		m.Certs = append(m.Certs, &agentpb.CertFile{Name: safe(c.ID), CertPem: c.CertPEM, KeyPem: key})
 	}
 	return m, nil
+}
+
+// websecurePort is the TLS entrypoint of every ingress node's Traefik.
+const websecurePort = "443"
+
+// relayedPassthrough are the passthrough routes of an ingress node other than the control
+// node: the same names, sent to the control node's ingress on its public address, which
+// passes them to Headscale. A mesh name whose DNS points at such a node therefore still
+// reaches Headscale; after a panel move that is the old panel's machine, until the record is
+// changed. The public address, not the mesh one: the mesh must not be needed to reach its own
+// control plane. Without a control node that is an ingress node with a known public address
+// there is nothing to pass the names to, and they get no route (as before). The caller
+// holds r.mu.
+func (r *Refresher) relayedPassthrough(ctx context.Context, nodes []core.Node) []Passthrough {
+	// Only to a control node whose ingress is known to end the names at its own Headscale:
+	// one that confirmed routes from a panel on that machine, now or before this panel
+	// restarted. A control node that never did is the new machine right after a panel move
+	// (or a restore elsewhere): its Traefik still has the routes the old panel gave it as an
+	// ordinary ingress node, the names passed on to the old machine. If the old machine were
+	// told first to pass them on to the new one, the two would pass a connection back and
+	// forth without end. That window ends with the new control node's first confirmation;
+	// a restart of the panel on the same machine opens none.
+	if len(r.opts.Passthrough) == 0 {
+		return nil
+	}
+	serving := r.servingControlID(ctx)
+	for _, n := range nodes {
+		if !n.Ingress || !r.control(n) || n.ID != serving {
+			continue
+		}
+		for _, raw := range []string{n.PublicIP, n.PublicAddress} {
+			ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+			if err != nil || ip.IsLoopback() || ip.IsUnspecified() {
+				continue
+			}
+			out := make([]Passthrough, len(r.opts.Passthrough))
+			for i, p := range r.opts.Passthrough {
+				out[i] = Passthrough{Name: p.Name, Host: p.Host, Backend: net.JoinHostPort(ip.Unmap().String(), websecurePort)}
+			}
+			return out
+		}
+	}
+	return nil
 }

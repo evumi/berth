@@ -16,6 +16,11 @@ import (
 	"github.com/evumi/berth/internal/panel/secrets"
 )
 
+// Validate checks that a restored data directory can run a panel: the master key decrypts the
+// organization keys, the CA key matches its certificate and the database is sound. A standby
+// runs it at start, so a bad restore shows before the promotion, not during it.
+func Validate(ctx context.Context, dir string) error { return validateMaterial(ctx, dir) }
+
 func validateMaterial(ctx context.Context, dir string) error {
 	key, err := ReadKey(filepath.Join(dir, "master.key"))
 	if err != nil {
