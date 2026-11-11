@@ -303,11 +303,16 @@ func TestCacheHitMissAndRequestIds(t *testing.T) {
 func TestCacheHeadAndBypass(t *testing.T) {
 	app := publicApp("public, max-age=60")
 	f := cacheFixture(t, app, nil)
+	// A HEAD's flight can outlive its response. Settle after each one, or the GET below may
+	// join it as a follower and store without a flight of its own, which settle cannot see,
+	// so the next HEAD would race the store (seen as a MISS under CI load).
 	h := f.do("HEAD", "/h", nil, nil)
+	f.settle()
 	if h.Header.Get(CacheHeader) != cacheMiss || app.count.Load() != 1 {
 		t.Fatal("HEAD miss goes to the origin")
 	}
 	h = f.do("HEAD", "/h", nil, nil)
+	f.settle()
 	if h.Header.Get(CacheHeader) != cacheMiss || app.count.Load() != 2 {
 		t.Fatal("a HEAD response is never stored")
 	}
