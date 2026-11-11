@@ -595,6 +595,7 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Put("/notifications/scripts/binding", s.bindScript)
 				r.With(owner).Post("/notifications/scripts/test", s.testScript)
 				r.Get("/notifications", s.getNotifications)
+				r.Get("/notifications/telegram-preview", s.telegramPreview)
 				r.With(owner).Put("/notifications", s.putNotifications)
 				s.p2Routes(r)
 				s.externalRoutes(r)

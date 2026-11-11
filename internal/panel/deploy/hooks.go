@@ -22,6 +22,11 @@ type Hooks struct {
 	// Finished is told when a deployment becomes live or failed (notifications). It runs in
 	// its own goroutine; msg is already redacted.
 	Finished func(orgID string, d core.Deployment, svc core.Service, env core.Environment, status core.DeployStatus, msg string)
+	// Progress is told, in its own goroutine, when a run starts working (its first building
+	// or starting status) and when it ends without Finished: cancelled, or failed by restart
+	// recovery. Notifications use it to settle Telegram cards that are edited in place. A
+	// resumed run may report its start again.
+	Progress func(orgID string, d core.Deployment, svc core.Service, env core.Environment, status core.DeployStatus)
 	// ServiceDeleting runs during a delete, before the service's rows go (databases.Manager
 	// removes the link variables a deleted database gave its linked services). It returns what
 	// it removed ("<service>/<environment>/<key>", never values); an error is a warning only.
@@ -67,6 +72,32 @@ func (o *Orchestrator) backendsChangedWait(ctx context.Context, os store.OrgStor
 		}
 	}
 	_ = o.cfg.Sleep(ctx, max(drain, repushGrace))
+}
+
+// recovered tells Progress that restart recovery failed d (Finished is not used: its other
+// consumers react to real rollouts, and recovery already restored the routing).
+func (o *Orchestrator) recovered(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service) {
+	f := o.hooks.Progress
+	if f == nil || svc == nil {
+		return
+	}
+	env, err := os.Environment(ctx, d.EnvironmentID)
+	if err != nil {
+		return
+	}
+	dd := *d
+	dd.Status = core.DeployFailed
+	go f(d.OrgID, dd, *svc, *env, core.DeployFailed)
+}
+
+func (r *run) progress(status core.DeployStatus) {
+	f := r.o.hooks.Progress
+	if f == nil || r.svc == nil || r.env == nil {
+		return
+	}
+	d, svc, env := *r.dep, *r.svc, *r.env
+	d.Status = status
+	go f(r.dep.OrgID, d, svc, env, status)
 }
 
 func (r *run) finished(status core.DeployStatus, msg string) {

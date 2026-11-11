@@ -213,11 +213,19 @@ func TestReminder(t *testing.T) {
 	expect(t, w.eval(), "service.health_failing/resolved")
 }
 
+// A disabled rule closes its incident with a card-only "closed" notice (it settles Telegram
+// widget cards; text channels never see it).
 func TestDisabledRuleClosesQuietly(t *testing.T) {
 	w := newWorld(t)
 	w.m.ContainerEvent("nod_1", &agentpb.ContainerEvent{InstanceId: w.inst.ID, ContainerId: "c1", Action: "oom"})
-	expect(t, w.eval(), "container.oom/firing")
+	fired := w.eval()
+	expect(t, fired, "container.oom/firing")
 	w.setRule(KindOOM, func(r *store.AlertRule) { r.Enabled = false })
+	got := w.eval()
+	expect(t, got, "container.oom/closed")
+	if got[0].IncidentID != fired[0].IncidentID || got[0].Service != "web" || got[0].Project != "shop" {
+		t.Fatalf("closed notice %+v", got[0])
+	}
 	expect(t, w.eval())
 	open, err := w.ms.Org(w.org).OpenAlertIncidents(context.Background())
 	must(t, err)
@@ -229,9 +237,15 @@ func TestDisabledRuleClosesQuietly(t *testing.T) {
 func TestTargetGoneClosesQuietly(t *testing.T) {
 	w := newWorld(t)
 	w.die(3, w.inst.ID)
-	expect(t, w.eval(), "container.crash_loop/firing")
+	fired := w.eval()
+	expect(t, fired, "container.crash_loop/firing")
 	w.inst.State = core.InstanceStopped
 	must(t, w.ms.Org(w.org).UpdateInstance(context.Background(), w.inst))
+	got := w.eval()
+	expect(t, got, "container.crash_loop/closed")
+	if got[0].IncidentID != fired[0].IncidentID || !strings.Contains(got[0].Service, "web") {
+		t.Fatalf("closed notice %+v", got[0])
+	}
 	expect(t, w.eval())
 	open, _ := w.ms.Org(w.org).OpenAlertIncidents(context.Background())
 	if len(open) != 0 {

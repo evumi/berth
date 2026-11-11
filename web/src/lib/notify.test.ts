@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { NotificationSettings } from './types'
-import { CHAT_URL_EXAMPLE, isChatKind, sameNotifySettings, signedChatKind, validBotSecret, validChatUrl } from './notify'
+import { CHAT_URL_EXAMPLE, isChatKind, sameNotifySettings, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from './notify'
 
 const base: NotificationSettings = {
   language: 'zh',
@@ -24,6 +24,7 @@ describe('sameNotifySettings', () => {
     ['events', (s: NotificationSettings) => void s.items[1]!.events.push('backup.failed')],
     ['a rotated secret', (s: NotificationSettings) => void (s.items[0]!.secret_last4 = 'wxyz')],
     ['an edit that changed nothing visible', (s: NotificationSettings) => void (s.items[0]!.updated_at = 't2')],
+    ['a telegram channel switched to widget cards', (s: NotificationSettings) => void (s.items[0]!.format = 'widget')],
   ])('%s is a change', (_name, mutate) => {
     const b = clone()
     mutate(b)
@@ -79,4 +80,16 @@ describe('chat kind helpers', () => {
     expect(validBotSecret('has a space')).toBe(false)
     expect(validBotSecret('x'.repeat(257))).toBe(false)
   })
+})
+
+describe('telegramPrivateChat', () => {
+  it.each([
+    ['424242', true],
+    [' 424242 ', true],
+    ['-1001234567890', false],
+    ['-42', false],
+    ['@ops_channel', false],
+    ['0', false],
+    ['', false],
+  ])('%s → %s', (target, want) => expect(telegramPrivateChat(target)).toBe(want))
 })

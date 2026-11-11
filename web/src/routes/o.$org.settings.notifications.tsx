@@ -1,13 +1,14 @@
 import * as React from 'react'
 import { NotificationMoeSettings } from '@/components/moe-settings'
+import { TelegramWidgetPreview } from '@/components/telegram-widget-preview'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, Pencil, Plus, Send, Trash2, Webhook, Zap, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import { NOTIFY_EVENTS, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
-import { CHAT_KINDS, CHAT_URL_EXAMPLE, StaleSettingsError, isChatKind, sameNotifySettings, signedChatKind, validBotSecret, validChatUrl } from '@/lib/notify'
+import { NOTIFY_EVENTS, type ChannelFormat, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
+import { CHAT_KINDS, CHAT_URL_EXAMPLE, StaleSettingsError, isChatKind, sameNotifySettings, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { secretInputProps } from '@/lib/form'
 import { cn } from '@/lib/utils'
 import { errorText, useT } from '@/i18n'
@@ -42,7 +43,7 @@ const KIND_ICON: Record<ChannelKind, LucideIcon> = {
 
 /** The list as PUT expects it: existing channels by id, secrets omitted (kept server side). */
 function asInputs(items: NotificationChannel[]): ChannelInput[] {
-  return items.map((c) => ({ id: c.id, kind: c.kind, target: c.target || undefined, events: c.events }))
+  return items.map((c) => ({ id: c.id, kind: c.kind, target: c.target || undefined, events: c.events, format: c.format }))
 }
 
 function NotificationsPage() {
@@ -199,6 +200,8 @@ function NotificationsPage() {
       <ChannelDialog
         key={editing === 'new' ? 'new' : editing?.id ?? 'none'}
         open={!!editing}
+        org={org}
+        language={data.language}
         channel={editing === 'new' ? null : editing}
         onOpenChange={(o) => !o && setEditing(null)}
         onSave={(input) =>
@@ -249,6 +252,11 @@ function ChannelSummary({ c }: { c: NotificationChannel }) {
     return (
       <>
         <Mono>{c.target}</Mono> · {t.notify.fields.bot_token} {secret}
+        {c.format === 'widget' && (
+          <Badge tone="accent" className="ml-1.5 align-middle">
+            {t.notify.widgetBadge}
+          </Badge>
+        )}
       </>
     )
   return (
@@ -266,11 +274,15 @@ function randomSecret() {
 
 function ChannelDialog({
   open,
+  org,
+  language,
   channel,
   onOpenChange,
   onSave,
 }: {
   open: boolean
+  org: string
+  language: 'zh' | 'en'
   channel: NotificationChannel | null
   onOpenChange: (v: boolean) => void
   onSave: (c: ChannelInput) => Promise<void>
@@ -281,6 +293,7 @@ function ChannelDialog({
   const [url, setUrl] = React.useState('')
   const [signing, setSigning] = React.useState('')
   const [token, setToken] = React.useState('')
+  const [format, setFormat] = React.useState<ChannelFormat>(channel?.format ?? 'text')
   const [events, setEvents] = React.useState<string[]>(channel?.events ?? [])
   const [error, setError] = React.useState<unknown>(null)
   const [saving, setSaving] = React.useState(false)
@@ -309,6 +322,7 @@ function ChannelDialog({
       ...(url.trim() && (kind === 'webhook' || kind === 'slack' || chat) ? { url: url.trim() } : {}),
       ...(signing && (kind === 'webhook' || signedChatKind(kind)) ? { signing_secret: signing } : {}),
       ...(token.trim() && kind === 'telegram' ? { bot_token: token.trim() } : {}),
+      format: kind === 'telegram' ? format : 'text',
     }
     try {
       await onSave(input)
@@ -440,6 +454,19 @@ function ChannelDialog({
               <Field label={t.notify.fields.chat} htmlFor="n-chat" hint={t.notify.telegramChatHint}>
                 <Input id="n-chat" value={target} onChange={(e) => setTarget(e.target.value)} className="font-mono" placeholder="-1001234567890 / @channel" />
               </Field>
+              <Field label={t.notify.fields.format} hint={t.notify.formatHint}>
+                <Segmented
+                  value={format}
+                  onChange={setFormat}
+                  aria-label={t.notify.fields.format}
+                  options={[
+                    { value: 'text', label: t.notify.formatText },
+                    { value: 'widget', label: t.notify.formatWidget },
+                  ]}
+                />
+              </Field>
+              {format === 'widget' && target.trim() && !telegramPrivateChat(target) && <Callout>{t.notify.formatGroupNote}</Callout>}
+              {format === 'widget' && <TelegramWidgetPreview org={org} lang={language} />}
             </>
           )}
           {kind === 'email' && (

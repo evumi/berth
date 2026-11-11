@@ -352,6 +352,30 @@ func TestNotificationsAPI(t *testing.T) {
 	}
 }
 
+// The settings page's example card: its own sandboxed document, readable by members.
+func TestTelegramWidgetPreviewAPI(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	member := h.login("member@example.com", "member password")
+	path := "/orgs/" + w.orgA + "/notifications/telegram-preview"
+	r := member.must(200, "GET", path+"?sample=failed&lang=en&scheme=dark", nil, nil)
+	if ct := r.header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
+		t.Fatalf("content type %q", ct)
+	}
+	if csp := r.header.Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox allow-scripts") || !strings.Contains(csp, "frame-ancestors 'self'") || !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("csp %q", csp)
+	}
+	if !strings.Contains(string(r.body), `\"b\":\"Failed\"`) || !strings.Contains(string(r.body), "color-scheme:dark") {
+		t.Fatalf("body %s", r.body)
+	}
+	for _, q := range []string{"?sample=nope&lang=en&scheme=dark", "?sample=live&lang=fr&scheme=dark", "?sample=live&lang=en&scheme=blue", ""} {
+		member.must(422, "GET", path+q, nil, nil)
+	}
+	other := "/orgs/org_someoneelse/notifications/telegram-preview?sample=live&lang=en&scheme=light"
+	if r := member.do("GET", other, nil); r.status == 200 {
+		t.Fatalf("previewed in an org the member is not in: %d", r.status)
+	}
+}
+
 func TestDatabaseBindingConflictMessage(t *testing.T) {
 	msg := "database pg has no running primary in environment preview; deploy the database there before binding"
 	err := fmt.Errorf("binding: %w", &databases.LinkConflictError{Message: msg})

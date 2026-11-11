@@ -35,6 +35,7 @@ func buildData(t *testing.T, db *DB, g *graph) *dataFixture {
 	chans := []store.NotificationChannel{{Kind: "webhook", SecretCipher: []byte("c"), SecretNonce: []byte("n"), Events: []string{"deployment.failed"}}}
 	must(t, os.ReplaceNotificationChannels(ctx, chans))
 	f.channel = chans[0]
+	must(t, os.PutNotificationMessage(ctx, &store.NotificationMessage{ChannelID: chans[0].ID, Ref: "deployment:dep_shared", ChatID: "42", MessageID: 7}))
 	must(t, os.SetNotifyLanguage(ctx, "en"))
 	port := 20001
 	if g.org.Slug != "alpha" {
@@ -132,6 +133,25 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 			l, _ := sb.NotificationChannels(ctx)
 			if len(l) != 1 || l[0].ID != fb.channel.ID {
 				t.Fatalf("B's channels changed by a failed replace: %+v", l)
+			}
+		},
+		"NotificationMessage": func(t *testing.T) {
+			// Same channel id and ref as A's row: B sees nothing.
+			_, err := sb.NotificationMessage(ctx, fa.channel.ID, "deployment:dep_shared")
+			notFound(t, err)
+			own, err := sb.NotificationMessage(ctx, fb.channel.ID, "deployment:dep_shared")
+			must(t, err)
+			if own.OrgID != b.org.ID || own.MessageID != 7 {
+				t.Fatalf("B's own row: %+v", own)
+			}
+		},
+		"PutNotificationMessage": func(t *testing.T) {
+			// B cannot attach a message to A's channel, nor overwrite A's row.
+			notFound(t, sb.PutNotificationMessage(ctx, &store.NotificationMessage{ChannelID: fa.channel.ID, Ref: "deployment:dep_shared", ChatID: "9", MessageID: 99}))
+			got, err := db.Org(a.org.ID).NotificationMessage(ctx, fa.channel.ID, "deployment:dep_shared")
+			must(t, err)
+			if got.MessageID != 7 || got.ChatID != "42" {
+				t.Fatalf("A's row changed: %+v", got)
 			}
 		},
 		"NotifyLanguage": func(t *testing.T) {

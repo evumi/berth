@@ -4786,7 +4786,19 @@ resumption. A rollback evaluates the current binding for its newly created deplo
 Existing gate/fork approval rules remain mandatory. Notification templates render once
 before channel secret decryption, and retry the same rendered text; errors fall back to
 built-in messages. Notification templates are org-wide and configured on the existing
-notification settings page; they apply to every notification channel. Notification
+notification settings page; they apply to every notification channel. Telegram widget cards
+do not widen the template contract: templates still return plain title/message, which becomes
+the widget caption, and the card itself is a fixed built-in HTML document fed only structured
+event fields (`internal/panel/notify/widget.go`). It runs in the reader's Telegram app, offline.
+Cards are edited in place (`editMessageWidgetData` and `editMessageCaption`): `deploy.Hooks.Progress`
+reports a run's first building/starting status, its cancellation (also when a failure loses its
+status update to a cancel) and restart recovery failing it; the notifier posts a quiet
+"Deploying" card and settles it on every ending. Alert incidents edit their firing card,
+including a card-only "closed" notice when the rule is turned off or the target removed.
+Deliveries of one subject are serialized; any non-final notice that arrives after the subject
+settled is dropped.
+`notification_messages` (org-scoped, ids only, 30-day TTL, no foreign key to the channel rows
+because saving channels replaces them) remembers which message to edit. Notification
 versions/bindings have empty project scope, accepted only for notification kind. Project
 kinds require a valid owned project. Scoped store transactions validate version bindings
 against the organization, kind and project; organization deletion cascades, and a project

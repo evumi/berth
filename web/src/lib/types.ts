@@ -1268,9 +1268,13 @@ export interface NotificationChannel {
   secret_last4?: string
   /** Empty = every event. */
   events: string[]
+  /** telegram may use "widget": a built-in card in private chats, text elsewhere. */
+  format?: ChannelFormat
   created_at: string
   updated_at: string
 }
+
+export type ChannelFormat = 'text' | 'widget'
 
 export interface NotificationSettings {
   language: 'zh' | 'en'
@@ -1282,6 +1286,8 @@ export interface ChannelInput {
   kind: ChannelKind
   target?: string
   events: string[]
+  /** Omitted on an existing channel keeps the stored format; new channels default to text. */
+  format?: ChannelFormat
   /** Secrets: omitted on an existing channel keeps the stored value. */
   url?: string
   /** webhook (required), feishu and dingtalk (optional; "" removes it). */

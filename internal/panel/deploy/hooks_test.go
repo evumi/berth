@@ -2,7 +2,10 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -140,5 +143,134 @@ func TestTwoOrgsSameVolumeName(t *testing.T) {
 	}
 	if len(names) != 2 || names["org1"] == names["org2"] || !strings.Contains(names["org2"], "org2") || names["org1"] == "data" {
 		t.Fatalf("volumes per org: %v", names)
+	}
+}
+
+// Progress reports a run's start once and its cancellation, for in-place notification cards.
+func TestProgressHook(t *testing.T) {
+	e := newTestEnv(t, 1)
+	e.stop()
+	progress := make(chan string, 8)
+	e.hooks = Hooks{Progress: func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus) {
+		progress <- d.ID + " " + string(st)
+	}}
+	e.start()
+	e.service("svc_x", nil)
+	d1 := e.queue("svc_x", nil)
+	e.wait(d1.ID, core.DeployLive)
+	next := func() string {
+		select {
+		case p := <-progress:
+			return p
+		case <-time.After(5 * time.Second):
+			return "none"
+		}
+	}
+	if got := next(); got != d1.ID+" starting" {
+		t.Fatalf("progress = %q", got)
+	}
+	inHealth := make(chan struct{}, 1)
+	block := make(chan struct{})
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if m.GetHealth() != nil {
+			select {
+			case inHealth <- struct{}{}:
+			default:
+			}
+			<-block
+			return nil, context.Canceled, true
+		}
+		return nil, nil, false
+	})
+	defer close(block)
+	d2 := e.queue("svc_x", nil)
+	<-inHealth
+	if err := e.st.Org(e.org).UpdateDeploymentStatus(context.Background(), d2.ID, core.DeployStarting, core.DeployCancelled, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	e.o.Kick()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(e.events(d2.ID), "cancelled") && time.Now().Before(deadline) {
+		select {
+		case block <- struct{}{}:
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if a, b := next(), next(); a != d2.ID+" starting" || b != d2.ID+" cancelled" {
+		t.Fatalf("progress = %q, %q", a, b)
+	}
+	select {
+	case p := <-progress:
+		t.Fatalf("unexpected progress %q", p)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// Restart recovery fails an interrupted deployment and reports it through Progress, so its
+// notification card does not keep saying "Deploying".
+func TestProgressOnRestartRecovery(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	e.service("svc_rp", nil)
+	e.stop()
+	progress := make(chan string, 4)
+	e.hooks = Hooks{Progress: func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus) {
+		progress <- d.ID + " " + string(st) + " " + svc.ID + " " + env.ID
+	}}
+	d := &core.Deployment{ID: "dep_interrupted", ProjectID: e.proj, ServiceID: "svc_rp", EnvironmentID: e.env, Status: core.DeployStarting, CreatedAt: time.Now()}
+	if err := e.st.Org(e.org).CreateDeployment(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal([]journalEntry{{OrgID: e.org, DeploymentID: d.ID, ServiceID: "svc_rp", EnvID: e.env}})
+	if err := os.WriteFile(filepath.Join(e.dir, "deploy-journal.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	e.wait(d.ID, core.DeployFailed)
+	select {
+	case got := <-progress:
+		if got != d.ID+" failed svc_rp "+e.env {
+			t.Fatalf("progress = %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery did not report the failure")
+	}
+}
+
+// A failure that loses the status update to a concurrent cancel reports the cancel.
+func TestProgressWhenFailureLosesToCancel(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	e.service("svc_lc", nil)
+	e.stop()
+	progress := make(chan string, 4)
+	e.hooks = Hooks{Progress: func(orgID string, d core.Deployment, svc core.Service, env core.Environment, st core.DeployStatus) {
+		progress <- d.ID + " " + string(st)
+	}}
+	e.start()
+	os_ := e.st.Org(e.org)
+	d := &core.Deployment{ID: "dep_lost", ProjectID: e.proj, ServiceID: "svc_lc", EnvironmentID: e.env, Status: core.DeployCancelled, CreatedAt: time.Now()}
+	if err := os_.CreateDeployment(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := os_.Service(ctx, "svc_lc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := os_.Environment(ctx, e.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The run last set "starting"; the API has since moved it to cancelled.
+	r := &run{o: e.o, os: os_, dep: d, svc: svc, env: env, status: core.DeployStarting, red: NewRedactor(), stopped: map[string]bool{},
+		prepared: map[string]bool{}, wrote: map[string]core.InstanceState{}, serving: map[string]bool{}}
+	r.fail(errors.New("health check failed"))
+	select {
+	case got := <-progress:
+		if got != "dep_lost cancelled" {
+			t.Fatalf("progress = %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no progress for the lost failure")
 	}
 }

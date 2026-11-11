@@ -151,6 +151,7 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 	if !d.Status.Terminal() {
 		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now()); err == nil {
 			o.event(ctx, os, d.ID, core.DeployFailed, msg)
+			o.recovered(ctx, os, d, svc)
 		}
 	}
 	o.log.Info("recovered interrupted deployment", "deployment", d.ID, "was", d.Status, "kept_serving", len(keep), "old_serving", oldServing)

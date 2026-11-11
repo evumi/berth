@@ -11,10 +11,10 @@ export class StaleSettingsError extends Error {
 const shape = (s: NotificationSettings) =>
   JSON.stringify([
     s.language,
-    s.items.map((c) => [c.id, c.kind, c.target ?? '', c.secret_last4 ?? '', [...c.events].sort(), c.updated_at]),
+    s.items.map((c) => [c.id, c.kind, c.target ?? '', c.secret_last4 ?? '', [...c.events].sort(), c.format ?? 'text', c.updated_at]),
   ])
 
-/** Same language and the same channels (ids, targets, secrets' last4, events, last change). */
+/** Same language and the same channels (ids, targets, secrets' last4, events, format, last change). */
 export function sameNotifySettings(a: NotificationSettings, b: NotificationSettings): boolean {
   return shape(a) === shape(b)
 }
@@ -74,6 +74,9 @@ export function validChatUrl(kind: ChatChannelKind, raw: string): boolean {
       return u.pathname === '/cgi-bin/webhook/send' && only('key')
   }
 }
+
+/** Telegram draws widgets only in a private chat with the bot: a user's positive numeric id. */
+export const telegramPrivateChat = (target: string) => /^[1-9][0-9]{0,18}$/.test(target.trim())
 
 /** A Feishu or DingTalk signing secret: 8–256 characters, no whitespace. */
 export const validBotSecret = (s: string) => s.length >= 8 && s.length <= 256 && !/\s/.test(s)

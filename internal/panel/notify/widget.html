@@ -1,0 +1,101 @@
+<!doctype html>
+<html><head><style>
+/* Berth design tokens (skills/design-system/references/color.md). light-dark() follows the
+   chat's theme. Fonts are the generic families: widgets cannot load Onest, Lato or Geist. */
+:root{color-scheme:light dark;
+--surface:light-dark(#ffffff,#242321);
+--fill-weak:light-dark(rgba(96,0,0,.031),rgba(255,219,183,.059));
+--fill:light-dark(rgba(96,32,0,.063),rgba(255,219,201,.09));
+--border-light:light-dark(rgba(96,32,0,.063),rgba(255,220,198,.122));
+--text-title:light-dark(#161616,#e5dcd9);
+--text-body:light-dark(#1d1d1c,#dcd2ce);
+--text-description:light-dark(#7a6f6b,#ab9e9a);
+--primary:light-dark(#1d1d1c,#faf7f7);
+--primary-pressed:light-dark(#3e3b3a,#ebe3e0);
+--on-primary:light-dark(#ffffff,#000000);
+--success:#00b489;--warning:#ff8e1d;--danger:#f54b45;--info:#027fff;
+--danger-bg:light-dark(#ffefeb,#450f0a);--danger-border:light-dark(#fdd0c6,#7f251d);--danger-fg:light-dark(#b9241c,#f76e66);
+--warning-bg:light-dark(#fff6e5,#432507);--warning-border:light-dark(#ffe3b2,#7c4712);--warning-fg:light-dark(#c2670c,#d17b12);
+--sans:system-ui,sans-serif;--mono:ui-monospace,monospace}
+[hidden]{display:none!important}
+html,body{background:var(--surface)}
+body{margin:0;padding:16px 16px max(16px,env(safe-area-inset-bottom));font:400 14px/20px var(--sans);color:var(--text-body)}
+.t-ok{--c:var(--success)}.t-bad{--c:var(--danger)}.t-warn{--c:var(--warning)}.t-run{--c:var(--info)}.t-info{--c:var(--text-description)}
+.top{display:flex;align-items:center;height:24px}
+/* status: dot + neutral label; badge: tinted, for states that need attention */
+#s{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;box-sizing:border-box;border:1px solid var(--border-light);border-radius:9999px;font:400 12px/16px var(--sans);color:var(--text-body);white-space:nowrap}
+#s i{width:6px;height:6px;border-radius:9999px;background:var(--c)}
+.t-run #s i{animation:p 1.4s ease-in-out infinite}
+@keyframes p{0%,100%{opacity:.2}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.t-run #s i{animation:none}}
+.t-bad #s,.t-warn #s{gap:4px;height:20px;font-weight:500;background:var(--danger-bg);border-color:var(--danger-border);color:var(--danger-fg)}
+.t-warn #s{background:var(--warning-bg);border-color:var(--warning-border);color:var(--warning-fg)}
+#s svg{display:none;width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.t-bad #s i,.t-warn #s i{display:none}.t-bad #s svg,.t-warn #s svg{display:block}
+#h{margin:8px 0 0;font:500 16px/24px var(--sans);color:var(--text-title);overflow-wrap:break-word}
+#e{margin:0;color:var(--text-description)}
+#f{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:12px 0 0;padding-top:12px;border-top:1px solid var(--border-light)}
+dt{color:var(--text-description)}
+dd{margin:0;color:var(--text-body);font-variant-numeric:tabular-nums;overflow-wrap:break-word;user-select:text;-webkit-user-select:text}
+dd.m{font:400 13px/20px var(--mono);word-break:break-all}
+#m{margin-top:12px}
+.mt{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+#ma{font-weight:500;color:var(--text-title);font-variant-numeric:tabular-nums}
+#mb{font-size:12px;line-height:16px;color:var(--text-description);font-variant-numeric:tabular-nums}
+.bar{position:relative;height:6px;margin-top:4px;border-radius:9999px;background:var(--fill)}
+#mf{position:absolute;left:0;top:0;bottom:0;border-radius:9999px;background:var(--c)}
+#mk{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;border-radius:1px;background:var(--text-title)}
+#r{margin-top:12px;padding:12px;border:1px solid var(--border-light);border-radius:12px;background:var(--fill-weak);color:var(--text-body);white-space:pre-wrap;overflow-wrap:break-word;user-select:text;-webkit-user-select:text}
+#u{display:block;width:100%;height:40px;margin-top:16px;padding:0 16px;border:0;border-radius:9999px;background:var(--primary);color:var(--on-primary);font:500 14px/20px var(--sans);white-space:nowrap}
+#u:active{background:var(--primary-pressed)}
+</style></head><body class="t-info">
+<div class="top"><span id="s"><i></i><svg id="ic" viewBox="0 0 24 24"></svg><span id="b">Berth</span></span></div>
+<h1 id="h" hidden></h1><p id="e" hidden></p>
+<dl id="f" hidden></dl>
+<div id="m" hidden><div class="mt"><span id="ma"></span><span id="mb"></span></div><div class="bar"><i id="mf"></i><b id="mk"></b></div></div>
+<div id="r" hidden></div>
+<button id="u" type="button" hidden></button>
+<script>
+(function () {
+  var W = window.TelegramWidget, d = {};
+  // Lucide circle-alert and triangle-alert.
+  var I = {
+    bad: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
+    warn: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/>'
+  };
+  var T = { ok: 1, bad: 1, warn: 1, run: 1, info: 1 };
+  function $(id) { return document.getElementById(id) }
+  function put(id, v) { var e = $(id); e.textContent = v || ''; e.hidden = !v; return e }
+  function pct(n) { n = +n || 0; return Math.max(0, Math.min(n, 100)) + '%' }
+  function draw() {
+    d = {};
+    try { d = JSON.parse(W && W.publicData) || {} } catch (x) {}
+    var t = T[d.t] ? d.t : 'info', f = $('f'), m = d.m;
+    document.body.className = 't-' + t;
+    $('ic').innerHTML = I[t] || '';
+    $('b').textContent = d.b || 'Berth';
+    put('h', d.h); put('e', d.e);
+    f.textContent = '';
+    (d.f || []).forEach(function (r) {
+      var k = document.createElement('dt'), v = document.createElement('dd');
+      k.textContent = r[0]; v.textContent = r[1];
+      if (/^[a-z]+_\w+$/.test(r[1])) v.className = 'm';
+      f.appendChild(k); f.appendChild(v);
+    });
+    f.hidden = !f.firstChild;
+    $('m').hidden = !m;
+    if (m) {
+      put('ma', m.a); put('mb', m.b);
+      $('mf').style.width = pct(m.p);
+      $('mk').style.left = pct(m.q); $('mk').hidden = !(m.q > 0);
+    }
+    put('r', d.r);
+    put('u', d.u && d.c);
+  }
+  $('u').onclick = function () { if (W && d.u) W.openLink(d.u) };
+  if (W) W.onEvent('publicDataChanged', draw);
+  draw();
+  if (W && W.ready) W.ready();
+})();
+</script>
+</body></html>

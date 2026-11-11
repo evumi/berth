@@ -25,7 +25,7 @@ import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
-import type { ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
+import type { ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
@@ -2959,7 +2959,7 @@ on('DELETE', '/orgs/:org/backup-target', () => {
 })
 on('GET', '/orgs/:org/notifications', () => json(200, F.notifications))
 on('PUT', '/orgs/:org/notifications', (_m, b) => {
-  const items = (b?.items ?? []) as { id?: string; kind: string; target?: string; url?: string; signing_secret?: string; bot_token?: string; events: string[] }[]
+  const items = (b?.items ?? []) as { id?: string; kind: string; target?: string; url?: string; signing_secret?: string; bot_token?: string; events: string[]; format?: string }[]
   if (items.length > 20) return err(422, 'invalid', 'at most 20 channels', 'items')
   const out = []
   for (const [i, it] of items.entries()) {
@@ -2974,6 +2974,8 @@ on('PUT', '/orgs/:org/notifications', (_m, b) => {
       if (signedChatKind(kind) && it.signing_secret && !validBotSecret(it.signing_secret))
         return err(422, 'invalid', "signing_secret must be the bot's signing secret (8-256 characters, no spaces)", `items[${i}].signing_secret`)
     }
+    if (it.format && it.format !== 'text' && it.format !== 'widget') return err(422, 'invalid', 'format must be text or widget', `items[${i}].format`)
+    if (it.format === 'widget' && it.kind !== 'telegram') return err(422, 'invalid', 'only telegram channels can send widgets', `items[${i}].format`)
     const secret = it.url ?? it.bot_token
     out.push({
       id: old?.id ?? rid('nch'),
@@ -2981,6 +2983,7 @@ on('PUT', '/orgs/:org/notifications', (_m, b) => {
       target: it.target,
       secret_last4: secret ? secret.slice(-4) : old?.secret_last4,
       events: it.events ?? [],
+      format: (it.format ?? old?.format ?? 'text') as ChannelFormat,
       created_at: old?.created_at ?? new Date().toISOString(),
       updated_at: new Date().toISOString(),
     })

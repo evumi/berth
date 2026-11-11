@@ -20,6 +20,23 @@ func (n *Notifier) DeploymentFinished(orgID string, d core.Deployment, svc core.
 	} else if status != core.DeployLive {
 		return
 	}
+	n.notifyDeployment(kind, orgID, d, svc, env, detail)
+}
+
+// DeploymentProgress matches deploy.Hooks.Progress: it posts and settles the in-place
+// Telegram card of a deployment (telegram.go). Other channels never see these events.
+func (n *Notifier) DeploymentProgress(orgID string, d core.Deployment, svc core.Service, env core.Environment, status core.DeployStatus) {
+	switch status {
+	case core.DeployBuilding, core.DeployStarting:
+		n.notifyDeployment(DeploymentRunning, orgID, d, svc, env, "")
+	case core.DeployCancelled:
+		n.notifyDeployment(DeploymentCancelled, orgID, d, svc, env, "")
+	case core.DeployFailed: // restart recovery; a run's own failure comes through Finished
+		n.notifyDeployment(DeploymentInterrupted, orgID, d, svc, env, "")
+	}
+}
+
+func (n *Notifier) notifyDeployment(kind, orgID string, d core.Deployment, svc core.Service, env core.Environment, detail string) {
 	project := ""
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

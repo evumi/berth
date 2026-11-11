@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -451,7 +452,7 @@ func (s *orgStore) ProjectSharedLinks(ctx context.Context, projectID string) ([]
 // ---- notifications ----
 
 func (s *orgStore) NotificationChannels(ctx context.Context) ([]store.NotificationChannel, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, kind, target, secret_cipher, secret_nonce, secret_last4, events, created_at, updated_at
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, kind, target, secret_cipher, secret_nonce, secret_last4, events, format, created_at, updated_at
 		FROM notification_channels WHERE org_id = ? ORDER BY created_at, id`, s.org)
 	if err != nil {
 		return nil, err
@@ -462,7 +463,7 @@ func (s *orgStore) NotificationChannels(ctx context.Context) ([]store.Notificati
 		var c store.NotificationChannel
 		var events string
 		var cr, up int64
-		if err := rows.Scan(&c.ID, &c.OrgID, &c.Kind, &c.Target, &c.SecretCipher, &c.SecretNonce, &c.SecretLast4, &events, &cr, &up); err != nil {
+		if err := rows.Scan(&c.ID, &c.OrgID, &c.Kind, &c.Target, &c.SecretCipher, &c.SecretNonce, &c.SecretLast4, &events, &c.Format, &cr, &up); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(events), &c.Events); err != nil {
@@ -501,9 +502,12 @@ func (s *orgStore) ReplaceNotificationChannels(ctx context.Context, chans []stor
 			if c.Events == nil {
 				c.Events = []string{}
 			}
+			if c.Format == "" {
+				c.Format = "text"
+			}
 			_, err := x.d.q.ExecContext(ctx, `INSERT INTO notification_channels(id, org_id, kind, target, secret_cipher, secret_nonce,
-				secret_last4, events, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-				c.ID, x.org, c.Kind, c.Target, c.SecretCipher, c.SecretNonce, c.SecretLast4, jsonCol(c.Events), ts(c.CreatedAt), ts(c.UpdatedAt))
+				secret_last4, events, format, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+				c.ID, x.org, c.Kind, c.Target, c.SecretCipher, c.SecretNonce, c.SecretLast4, jsonCol(c.Events), c.Format, ts(c.CreatedAt), ts(c.UpdatedAt))
 			if err != nil {
 				return mapErr(err, "notification channel")
 			}
@@ -535,6 +539,49 @@ func (s *orgStore) SetNotifyLanguage(ctx context.Context, lang string) error {
 		_, err := x.d.q.ExecContext(ctx, `INSERT INTO notification_settings(org_id, language) VALUES (?, ?)
 			ON CONFLICT(org_id) DO UPDATE SET language = excluded.language`, x.org, lang)
 		return mapErr(err, "notification settings")
+	})
+}
+
+// notificationMessageTTL bounds how long a sent card stays editable from Berth's side.
+const notificationMessageTTL = 30 * 24 * time.Hour
+
+func (s *orgStore) NotificationMessage(ctx context.Context, channelID, ref string) (*store.NotificationMessage, error) {
+	m := store.NotificationMessage{OrgID: s.org, ChannelID: channelID, Ref: ref}
+	var cr, up int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT chat_id, message_id, created_at, updated_at FROM notification_messages
+		WHERE org_id = ? AND channel_id = ? AND ref = ? AND updated_at >= ?`, s.org, channelID, ref, ts(now().Add(-notificationMessageTTL))).
+		Scan(&m.ChatID, &m.MessageID, &cr, &up)
+	if err != nil {
+		return nil, mapErr(err, "notification message")
+	}
+	m.CreatedAt, m.UpdatedAt = fromTS(cr), fromTS(up)
+	return &m, nil
+}
+
+func (s *orgStore) PutNotificationMessage(ctx context.Context, m *store.NotificationMessage) error {
+	if m.ChannelID == "" || m.Ref == "" || m.ChatID == "" || m.MessageID <= 0 {
+		return fmt.Errorf("notification message: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(x *orgStore) error {
+		var one int
+		err := x.d.q.QueryRowContext(ctx, `SELECT 1 FROM notification_channels WHERE org_id = ? AND id = ?`, x.org, m.ChannelID).Scan(&one)
+		if err != nil {
+			return mapErr(err, "notification channel")
+		}
+		n := now()
+		if _, err := x.d.q.ExecContext(ctx, `DELETE FROM notification_messages WHERE org_id = ? AND updated_at < ?`,
+			x.org, ts(n.Add(-notificationMessageTTL))); err != nil {
+			return err
+		}
+		if m.CreatedAt.IsZero() {
+			m.CreatedAt = n
+		}
+		m.OrgID, m.UpdatedAt = x.org, n
+		_, err = x.d.q.ExecContext(ctx, `INSERT INTO notification_messages(org_id, channel_id, ref, chat_id, message_id, created_at, updated_at)
+			VALUES (?,?,?,?,?,?,?) ON CONFLICT(org_id, channel_id, ref) DO UPDATE SET chat_id = excluded.chat_id,
+			message_id = excluded.message_id, updated_at = excluded.updated_at`,
+			x.org, m.ChannelID, m.Ref, m.ChatID, m.MessageID, ts(m.CreatedAt), ts(m.UpdatedAt))
+		return mapErr(err, "notification message")
 	})
 }
 

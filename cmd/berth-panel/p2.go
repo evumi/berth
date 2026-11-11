@@ -90,7 +90,7 @@ func (p *p2) deployHooks() deploy.Hooks {
 		p.notify.DeploymentFinished(orgID, d, svc, env, st, msg)
 		p.dbs.DeploymentFinished(orgID, d, svc, env, st, msg) // shared preview database gateways
 	}
-	return deploy.Hooks{Prepare: p.dbs.PrepareDeploy, Finished: finished, ServiceDeleting: p.dbs.ServiceDeleting}
+	return deploy.Hooks{Prepare: p.dbs.PrepareDeploy, Finished: finished, Progress: p.notify.DeploymentProgress, ServiceDeleting: p.dbs.ServiceDeleting}
 }
 
 func (p *p2) apiDeps() api.P2Deps {

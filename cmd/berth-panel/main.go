@@ -673,6 +673,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
 	router.SetEdge(cacheMgr)
 	data.notify.Template = moeMgr.Template
+	data.notify.PanelURL = pu.URL // Telegram widget links (owner: notify)
 	ew := newEastWest(db, srv, c.multi.offlineGrace, box, log)
 	// ---- project config (ARCHITECTURE "Config") ----
 	cfgSync := &projconfig.Syncer{Store: db, Sender: reg, Log: log.With("component", "config")}

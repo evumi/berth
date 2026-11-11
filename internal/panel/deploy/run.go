@@ -60,6 +60,7 @@ type run struct {
 	noCancel            atomic.Bool
 	freshResourceConfig bool
 	jobCfg              *berthjson.Config // what berth.json / vercel.json declared (jobs.go); nil: nothing
+	progressed          bool              // hooks.Progress was told this run started working
 
 	mu       sync.Mutex
 	newInsts []*core.Instance
@@ -199,6 +200,10 @@ func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error 
 	r.logStatus(ctx, next, msg)
 	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: next})
 	r.event(ctx, next, msg)
+	if (next == core.DeployBuilding || next == core.DeployStarting) && !r.progressed {
+		r.progressed = true
+		r.progress(next)
+	}
 	if next == core.DeployLive {
 		r.finished(next, msg)
 	}
@@ -2166,6 +2171,7 @@ func (r *run) fail(cause error) {
 		if gerr == nil && d.Status == core.DeployCancelled {
 			r.event(ctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
 			r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployCancelled})
+			r.progress(core.DeployCancelled)
 			return
 		}
 		r.o.log.Error("mark deployment failed", "deployment", r.dep.ID, "err", err)
@@ -2187,6 +2193,7 @@ func (r *run) cancelled() {
 	r.logStatus(ctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
 	r.event(ctx, core.DeployCancelled, "Deployment cancelled. The previous version was not changed.")
 	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: core.DeployCancelled})
+	r.progress(core.DeployCancelled)
 }
 
 // humanize turns an error into a sentence for the timeline.

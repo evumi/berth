@@ -92,6 +92,8 @@ export default defineConfig({
   server: {
     port: 5173,
     strictPort: true,
+    // The mock Telegram widget preview imports the panel's template (src/mock/telegram-widget.ts).
+    fs: { allow: [here('.'), here('../internal/panel/notify/widget.html')] },
     // The browser suite (VITE_MOCK) visits every route; compile them up front, not per first visit.
     warmup: process.env.VITE_MOCK ? { clientFiles: ['./src/routes/**/*.tsx', './src/components/**/*.tsx'] } : undefined,
     proxy: {

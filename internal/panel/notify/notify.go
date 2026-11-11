@@ -7,6 +7,9 @@
 //
 // Messages are plain sentences in the org's language (zh by default, en optional) built from
 // names and ids only; variable values never reach them.
+//
+// Telegram channels may opt into the built-in widget format (widget.go): private chats get an
+// HTML card rendered by the Telegram app, everything else the same plain text.
 package notify
 
 import (
@@ -69,6 +72,8 @@ type Config struct {
 // Notifier sends events and holds the channel configuration logic.
 type Notifier struct {
 	Template func(context.Context, Event, string, string, string) (string, string)
+	// PanelURL is the panel's public URL; Telegram widgets link to it when it is https.
+	PanelURL func() string
 	cfg      Config
 	store    store.Store
 	box      Box
@@ -79,6 +84,9 @@ type Notifier struct {
 	mu        sync.Mutex
 	nodeState map[string]core.NodeStatus
 	certSent  map[string]bool // cert id|not_after or domain id|error
+
+	refs    refLocks // telegram.go: one delivery per card subject at a time
+	settled settled
 }
 
 // New builds a notifier.
@@ -127,6 +135,9 @@ type ChannelInput struct {
 	Kind   string   `json:"kind"`
 	Target string   `json:"target"` // email recipient, Telegram chat id
 	Events []string `json:"events"`
+	// Format is "text" or "widget" (telegram only). Omitted on an existing channel it keeps
+	// the stored value; a new channel defaults to text.
+	Format string `json:"format,omitempty"`
 	// Secrets.
 	URL           *string `json:"url"`            // webhook, slack, discord, feishu, dingtalk, wecom
 	SigningSecret *string `json:"signing_secret"` // webhook (HMAC-SHA256 key); feishu, dingtalk (optional)
@@ -140,6 +151,7 @@ type ChannelView struct {
 	Target      string    `json:"target,omitempty"`
 	SecretLast4 string    `json:"secret_last4,omitempty"`
 	Events      []string  `json:"events"`
+	Format      string    `json:"format"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
@@ -173,7 +185,11 @@ func view(c store.NotificationChannel) ChannelView {
 	if ev == nil {
 		ev = []string{}
 	}
-	return ChannelView{ID: c.ID, Kind: c.Kind, Target: c.Target, SecretLast4: c.SecretLast4, Events: ev, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
+	f := c.Format
+	if f == "" {
+		f = FormatText
+	}
+	return ChannelView{ID: c.ID, Kind: c.Kind, Target: c.Target, SecretLast4: c.SecretLast4, Events: ev, Format: f, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
 }
 
 // Get returns the org's settings.
@@ -267,6 +283,20 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 		ch := store.NotificationChannel{ID: c.ID, Kind: c.Kind, Target: strings.TrimSpace(c.Target), Events: c.Events, UpdatedAt: n.cfg.Now().UTC()}
 		if exists {
 			ch.CreatedAt = old.CreatedAt
+		}
+		switch ch.Format = c.Format; ch.Format {
+		case "":
+			ch.Format = FormatText
+			if exists && old.Format != "" {
+				ch.Format = old.Format
+			}
+		case FormatText:
+		case FormatWidget:
+			if c.Kind != "telegram" {
+				return nil, &InputError{f + ".format", "only telegram channels can send widgets"}
+			}
+		default:
+			return nil, &InputError{f + ".format", "format must be text or widget"}
 		}
 		if ch.ID == "" {
 			ch.ID = ids.New("ntf")
@@ -390,13 +420,25 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 	if err != nil {
 		return err
 	}
+	ref := refFor(e)
+	if ref != "" {
+		key := e.OrgID + "|" + ref
+		defer n.refs.lock(key)()
+		if !final(e) && n.settled.has(key) {
+			return nil // the subject already settled: this notice would roll its card back
+		}
+		if final(e) {
+			defer n.settled.add(key, n.cfg.Now())
+		}
+	}
 	title, text := Render(lang, e)
-	if n.Template != nil {
+	// Card-only events are not part of the template contract: scripts never see them.
+	if n.Template != nil && !cardOnly(e) {
 		title, text = n.Template(ctx, e, lang, title, text)
 	}
 	var errs []error
 	for _, c := range chans {
-		if !subscribed(c, e.Kind) {
+		if !wants(c, e) {
 			continue
 		}
 		var sec channelSecret
@@ -413,7 +455,7 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 				continue
 			}
 		}
-		err := n.retry(ctx, func() error { return n.send(ctx, c, sec, e, title, text) })
+		err := n.retry(ctx, func() error { return n.send(ctx, c, sec, lang, e, title, text) })
 		if err != nil {
 			// The error names the channel, never its URL or token.
 			errs = append(errs, fmt.Errorf("channel %s (%s): %w", c.ID, c.Kind, err))
@@ -424,6 +466,8 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 
 // permanent marks an error that retrying cannot fix.
 type permanent struct{ error }
+
+func (p permanent) Unwrap() error { return p.error }
 
 func (n *Notifier) retry(ctx context.Context, f func() error) error {
 	var err error
@@ -478,7 +522,7 @@ func Sign(secret, timestamp string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(m.Sum(nil))
 }
 
-func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec channelSecret, e Event, title, text string) error {
+func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec channelSecret, lang string, e Event, title, text string) error {
 	switch c.Kind {
 	case "webhook":
 		now := n.cfg.Now().UTC()
@@ -497,8 +541,7 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		body, _ := json.Marshal(map[string]string{"text": "*" + title + "*\n" + text})
 		return n.post(ctx, sec.URL, body, nil)
 	case "telegram":
-		body, _ := json.Marshal(map[string]any{"chat_id": c.Target, "text": title + "\n" + text, "disable_web_page_preview": true})
-		return n.post(ctx, strings.TrimRight(n.cfg.TelegramAPI, "/")+"/bot"+sec.BotToken+"/sendMessage", body, nil)
+		return n.sendTelegram(ctx, c, sec, lang, e, title, text)
 	case "email":
 		return n.sendMail(ctx, c.Target, title, text)
 	case "discord", "feishu", "dingtalk", "wecom":
@@ -538,10 +581,12 @@ func (n *Notifier) postRead(ctx context.Context, target string, body []byte, hea
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
 		return answer, nil
+	// The bounded answer comes back with an error too: the Telegram client reads its
+	// description ("message is not modified", "message to edit not found").
 	case resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests:
-		return nil, fmt.Errorf("target answered %d", resp.StatusCode)
+		return answer, fmt.Errorf("target answered %d", resp.StatusCode)
 	default:
-		return nil, permanent{fmt.Errorf("target answered %d", resp.StatusCode)}
+		return answer, permanent{fmt.Errorf("target answered %d", resp.StatusCode)}
 	}
 }
 

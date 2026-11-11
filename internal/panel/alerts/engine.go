@@ -601,7 +601,8 @@ func (m *Manager) observeNodes(rules []store.AlertRule, nodes []core.Node) []obs
 
 // reconcile moves each (kind, target) through ok -> firing (notify) -> resolved (notify),
 // with an optional reminder while it keeps firing. Incidents whose rule was disabled or whose
-// target is gone are closed without a notice.
+// target is gone are closed with a "closed" notice that only settles Telegram widget cards
+// (notify.StateClosed is card-only): no text channel, webhook or template sees it.
 func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string, obs []observation, open []store.AlertIncident, now time.Time) error {
 	byKey := map[string]*store.AlertIncident{}
 	for i := range open {
@@ -616,7 +617,11 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 		switch {
 		case o.rule == nil || !o.rule.Enabled:
 			if inc != nil {
-				errs = append(errs, m.close(ctx, os, inc, now, o.value))
+				if err := m.close(ctx, os, inc, now, o.value); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				m.notify(orgID, o, inc, notify.StateClosed)
 			}
 		case o.unknown:
 		case o.firing && inc == nil:
@@ -651,7 +656,11 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 	}
 	for k, inc := range byKey {
 		if !seen[k] {
-			errs = append(errs, m.close(ctx, os, inc, now, inc.Value))
+			if err := m.close(ctx, os, inc, now, inc.Value); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			m.notifyGone(orgID, inc)
 		}
 	}
 	return errors.Join(errs...)
@@ -664,8 +673,10 @@ func (m *Manager) close(ctx context.Context, os store.OrgStore, inc *store.Alert
 
 func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, state string) {
 	e := notify.Event{Kind: Event(o.kind), OrgID: orgID, Project: o.t.project, Service: o.t.service, ServiceID: o.t.serviceID,
-		Environment: o.t.env, State: state, Value: o.value, Threshold: o.rule.Threshold, Window: window(o.rule),
-		IncidentID: inc.ID, RuleID: o.rule.ID}
+		Environment: o.t.env, State: state, Value: o.value, Threshold: inc.Threshold, IncidentID: inc.ID, RuleID: inc.RuleID}
+	if o.rule != nil { // a closed notice may come after the rule went away
+		e.Threshold, e.Window, e.RuleID = o.rule.Threshold, window(o.rule), o.rule.ID
+	}
 	switch o.kind {
 	case KindCrashLoop:
 		e.Count = int(o.value)
@@ -675,6 +686,23 @@ func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, 
 		e.Monitor, e.Hostname = o.t.monitor, o.t.host
 	}
 	m.cfg.Log.Info("alert", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)
+	m.cfg.Notify(e)
+}
+
+// notifyGone settles the card of an incident whose target no longer exists. Only the stored
+// incident is left: its target name stands in for the names.
+func (m *Manager) notifyGone(orgID string, inc *store.AlertIncident) {
+	e := notify.Event{Kind: Event(inc.Kind), OrgID: orgID, ServiceID: inc.ServiceID, State: notify.StateClosed, Value: inc.Value,
+		Threshold: inc.Threshold, IncidentID: inc.ID, RuleID: inc.RuleID}
+	switch inc.Kind {
+	case KindNodeDisk:
+		e.Node = inc.TargetName
+	case KindUptime:
+		e.Monitor = inc.TargetName
+	default:
+		e.Service = inc.TargetName
+	}
+	m.cfg.Log.Info("alert", "org", orgID, "kind", inc.Kind, "target", inc.TargetKey, "state", notify.StateClosed, "incident", inc.ID)
 	m.cfg.Notify(e)
 }
 

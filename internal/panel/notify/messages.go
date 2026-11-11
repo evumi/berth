@@ -31,6 +31,9 @@ const (
 	StateFiring   = "firing"
 	StateResolved = "resolved"
 	StateReminder = "reminder"
+	// StateClosed: the incident ended without resolving (rule turned off, target removed).
+	// Card-only (telegram.go): it settles Telegram widget cards and reaches nothing else.
+	StateClosed = "closed"
 )
 
 // Kinds lists every event kind.
@@ -85,6 +88,9 @@ func Render(lang string, e Event) (title, text string) {
 	if env == "" {
 		env = "production"
 	}
+	if e.State == StateClosed {
+		return renderClosed(zh, e, where, env)
+	}
 	switch e.Kind {
 	case DeploymentFailed:
 		if zh {
@@ -101,6 +107,30 @@ func Render(lang string, e Event) (title, text string) {
 		} else {
 			title = fmt.Sprintf("Deployment live: %s (%s)", where, env)
 			text = fmt.Sprintf("Deployment %s of %s in %s is live.", e.DeploymentID, where, env)
+		}
+	case DeploymentRunning:
+		if zh {
+			title = fmt.Sprintf("部署中：%s（%s）", where, env)
+			text = fmt.Sprintf("服务 %s 在 %s 环境的部署 %s 已开始。", where, env, e.DeploymentID)
+		} else {
+			title = fmt.Sprintf("Deploying: %s (%s)", where, env)
+			text = fmt.Sprintf("Deployment %s of %s in %s started.", e.DeploymentID, where, env)
+		}
+	case DeploymentInterrupted:
+		if zh {
+			title = fmt.Sprintf("部署已中断：%s（%s）", where, env)
+			text = fmt.Sprintf("服务 %s 在 %s 环境的部署 %s 因面板重启而中断，没有完成。", where, env, e.DeploymentID)
+		} else {
+			title = fmt.Sprintf("Deployment interrupted: %s (%s)", where, env)
+			text = fmt.Sprintf("Deployment %s of %s in %s was interrupted by a panel restart and did not finish.", e.DeploymentID, where, env)
+		}
+	case DeploymentCancelled:
+		if zh {
+			title = fmt.Sprintf("部署已取消：%s（%s）", where, env)
+			text = fmt.Sprintf("服务 %s 在 %s 环境的部署 %s 已取消，线上运行的版本没有变化。", where, env, e.DeploymentID)
+		} else {
+			title = fmt.Sprintf("Deployment cancelled: %s (%s)", where, env)
+			text = fmt.Sprintf("Deployment %s of %s in %s was cancelled. The version that was running is unchanged.", e.DeploymentID, where, env)
 		}
 	case CertExpiring:
 		if zh {
@@ -149,6 +179,31 @@ func Render(lang string, e Event) (title, text string) {
 		}
 	}
 	return title, text
+}
+
+// renderClosed words a closed incident (card-only). A notice for a removed target carries only
+// the stored target name, which already includes the environment.
+func renderClosed(zh bool, e Event, where, env string) (title, text string) {
+	name := where
+	switch {
+	case e.Node != "":
+		name = e.Node
+	case e.Monitor != "":
+		name = e.Monitor
+	case e.Environment != "":
+		name += " (" + env + ")"
+	}
+	label := e.Kind
+	if s, ok := widgetSubjects[e.Kind]; ok {
+		label = s[1]
+		if zh {
+			label = s[0]
+		}
+	}
+	if zh {
+		return "告警已关闭：" + label + " · " + name, "这条告警已关闭：规则被停用，或它监控的对象已被移除。"
+	}
+	return "Alert closed: " + label + " · " + name, "This alert was closed: its rule was turned off or what it watched was removed."
 }
 
 // renderAlert words the alert rule events. Firing and reminder messages say what was

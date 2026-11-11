@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -889,6 +890,28 @@ func (s *server) getNotifications(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// telegramPreview serves an example Telegram widget card as its own sandboxed HTML document,
+// for the iframe on the settings page. It holds sample data only.
+func (s *server) telegramPreview(w http.ResponseWriter, r *http.Request) {
+	if s.d.P2.Notify == nil {
+		s.writeError(w, r, unavailable("notifications"))
+		return
+	}
+	q := r.URL.Query()
+	doc, ok := s.d.P2.Notify.WidgetPreview(q.Get("sample"), q.Get("lang"), q.Get("scheme"))
+	if !ok {
+		s.writeError(w, r, invalid("sample", "sample must be one of "+strings.Join(notify.PreviewSamples, ", ")+"; lang zh or en; scheme light or dark"))
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Content-Security-Policy", notify.PreviewCSP)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(doc)
 }
 
 func (s *server) putNotifications(w http.ResponseWriter, r *http.Request) {

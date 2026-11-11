@@ -21,6 +21,7 @@ type dataTables struct {
 	sharedDB  map[string]*store.SharedDatabase  // service id
 	channels  map[string][]store.NotificationChannel
 	langs     map[string]string
+	messages  map[[3]string]store.NotificationMessage // (org, channel, ref)
 }
 
 // tables must be called with the lock held.
@@ -31,6 +32,7 @@ func (s *Store) tables() *dataTables {
 			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
 			previewDB: map[string]*store.PreviewDatabase{}, sharedDB: map[string]*store.SharedDatabase{},
 			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
+			messages: map[[3]string]store.NotificationMessage{},
 		}
 	}
 	return s.data
@@ -460,6 +462,9 @@ func (o *orgStore) ReplaceNotificationChannels(ctx context.Context, chans []stor
 		if c.Events == nil {
 			c.Events = []string{}
 		}
+		if c.Format == "" {
+			c.Format = "text"
+		}
 		c.OrgID = o.org
 		out[i] = *c
 		out[i].Events = append([]string(nil), c.Events...)
@@ -485,5 +490,36 @@ func (o *orgStore) SetNotifyLanguage(ctx context.Context, lang string) error {
 		return notFound("org", o.org)
 	}
 	o.s.tables().langs[o.org] = lang
+	return nil
+}
+
+func (o *orgStore) NotificationMessage(ctx context.Context, channelID, ref string) (*store.NotificationMessage, error) {
+	defer o.lock()()
+	m, ok := o.s.tables().messages[[3]string{o.org, channelID, ref}]
+	if !ok || time.Since(m.UpdatedAt) > 30*24*time.Hour {
+		return nil, notFound("notification message", ref)
+	}
+	return &m, nil
+}
+
+func (o *orgStore) PutNotificationMessage(ctx context.Context, m *store.NotificationMessage) error {
+	defer o.lock()()
+	if m.ChannelID == "" || m.Ref == "" || m.ChatID == "" || m.MessageID <= 0 {
+		return fmt.Errorf("notification message: %w", core.ErrInvalid)
+	}
+	d := o.s.tables()
+	found := false
+	for _, c := range d.channels[o.org] {
+		found = found || c.ID == m.ChannelID
+	}
+	if !found {
+		return notFound("notification channel", m.ChannelID)
+	}
+	now := time.Now().UTC()
+	if m.CreatedAt.IsZero() {
+		m.CreatedAt = now
+	}
+	m.OrgID, m.UpdatedAt = o.org, now
+	d.messages[[3]string{o.org, m.ChannelID, m.Ref}] = *m
 	return nil
 }

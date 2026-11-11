@@ -207,13 +207,15 @@ var sessionOnly = map[string]bool{
 	"GET /github/manifest/form": true, "GET /github/manifest/callback": true,
 	"GET /oauth/device": true, "GET /oauth/requests/{request}": true, "POST /oauth/requests/{request}/approve": true,
 	"POST /oauth/requests/{request}/deny": true, "GET /oauth/grants": true, "DELETE /oauth/grants/{grant}": true,
-	"POST /orgs":                    true,
-	"GET /analytics/oauth/callback": true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
+	"POST /orgs": true,
+	// An example card document for the settings page's iframe; nothing a CLI needs.
+	"GET /orgs/{org}/notifications/telegram-preview": true,
+	"GET /analytics/oauth/callback":                  true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
 	"GET /orgs/{org}/analytics/providers": true, "DELETE /orgs/{org}/analytics/providers/{provider}": true,
 	"GET /orgs/{org}/analytics/connections": true, "DELETE /orgs/{org}/analytics/connections/{connection}": true,
 	"GET /orgs/{org}/services/{service}/analytics/": true, "DELETE /orgs/{org}/services/{service}/analytics/": true,
 	"POST /orgs/{org}/services/{service}/analytics/connect": true, "POST /orgs/{org}/services/{service}/analytics/bind": true,
-	"POST /orgs/{org}/services/{service}/analytics/collection": true,	"POST /orgs/{org}/services/{service}/analytics/reports/*": true, "GET /orgs/{org}/services/{service}/analytics/site": true,
+	"POST /orgs/{org}/services/{service}/analytics/collection": true, "POST /orgs/{org}/services/{service}/analytics/reports/*": true, "GET /orgs/{org}/services/{service}/analytics/site": true,
 	// Account security: credentials change only from a browser session (security.go).
 	"GET /auth/methods": true, "POST /auth/passkey/begin": true, "POST /auth/passkey/finish": true,
 	"GET /auth/sso/{provider}/start": true, "GET /auth/sso/{provider}/callback": true,

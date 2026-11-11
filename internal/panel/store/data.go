@@ -189,8 +189,22 @@ type NotificationChannel struct {
 	SecretNonce  []byte    `json:"-"`
 	SecretLast4  string    `json:"secret_last4,omitempty"`
 	Events       []string  `json:"events"`
+	Format       string    `json:"format"` // text | widget (telegram only: built-in HTML widget, private chats)
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+// NotificationMessage remembers the Telegram message a channel sent for one subject (Ref, e.g.
+// "deployment:dep_x" or "incident:inc_x"), so a later state of the same subject edits that
+// widget card in place instead of sending another one. Rows hold ids only, never content.
+type NotificationMessage struct {
+	OrgID     string
+	ChannelID string
+	Ref       string
+	ChatID    string
+	MessageID int64
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // DataStore is the P2 part of OrgStore. Every query is constrained to the org; ids of other
@@ -271,6 +285,11 @@ type DataStore interface {
 	// NotifyLanguage is "zh" (default) or "en".
 	NotifyLanguage(ctx context.Context) (string, error)
 	SetNotifyLanguage(ctx context.Context, lang string) error
+	// NotificationMessage is the message channelID sent for ref (core.ErrNotFound if none).
+	NotificationMessage(ctx context.Context, channelID, ref string) (*NotificationMessage, error)
+	// PutNotificationMessage records or replaces it. The channel must belong to the org
+	// (core.ErrNotFound otherwise). Rows of the org older than 30 days are dropped on the way.
+	PutNotificationMessage(ctx context.Context, m *NotificationMessage) error
 }
 
 // DataSystemStore is the P2 part of SystemStore (background jobs that span orgs).

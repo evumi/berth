@@ -1834,14 +1834,15 @@ preview limits.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, created_at, updated_at}]}` |
-| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...]}]}` replaces the list. `kind`: `webhook`, `slack`, `telegram`, `email`, `discord`, `feishu`, `dingtalk`, `wecom`. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. At most 20 channels |
+| GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, format, created_at, updated_at}]}` |
+| GET | `/orgs/{org}/notifications/telegram-preview?sample=&lang=&scheme=` | An example Telegram widget card as an HTML document for an `<iframe sandbox="allow-scripts">`: the built-in template with sample data. `sample`: `deploying`, `live`, `failed`, `firing`, `resolved`; `lang`: `zh` or `en`; `scheme`: `light` or `dark`. Its own CSP (`default-src 'none'`, inline script and style only, `sandbox allow-scripts`, `frame-ancestors 'self'`); it posts `{berthWidgetHeight}` to the parent. No tenant data |
+| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...], format?}]}` replaces the list. `kind`: `webhook`, `slack`, `telegram`, `email`, `discord`, `feishu`, `dingtalk`, `wecom`. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. `format` is `text` (default) or `widget` (telegram only); omitted on an existing channel it keeps the stored value. At most 20 channels |
 
 | Kind | Fields |
 |---|---|
 | `webhook` | `url` (secret), `signing_secret` (≥ 16 chars, secret). `POST` JSON `{event, org_id, project, service, service_id, environment, deployment_id, node, hostname, title, message, at}` with headers `X-Berth-Event`, `X-Berth-Timestamp` (unix seconds) and `X-Berth-Signature: sha256=<hex HMAC-SHA256(signing_secret, "<timestamp>.<body>")>` |
 | `slack` | `url`: the incoming webhook URL (secret, https) |
-| `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel` |
+| `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel`. `format: "widget"` sends private chats (a positive numeric `target`) a built-in [Telegram widget](https://core.telegram.org/bots/widgets) card through `sendWidget`; see below |
 | `email` | `target`: one address; uses enabled platform Resend settings first, otherwise the panel's legacy SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
 | `discord` | `url` (secret): the channel webhook URL, `https://discord.com/api/webhooks/{id}/{token}` (also `discordapp.com`, `canary.`/`ptb.discord.com`, `/api/v{n}/webhooks/...`, `?thread_id=`). Sent as one embed (title ≤ 256, description ≤ 4096 characters, colored by severity) with mentions disabled |
 | `feishu` | `url` (secret): custom bot webhook `https://open.feishu.cn/open-apis/bot/v2/hook/{token}` or `https://open.larksuite.com/...`; optional `signing_secret` (secret): adds `timestamp` (unix seconds) and `sign = base64(HMAC-SHA256(key="<timestamp>\n<secret>", msg=""))`. Sent as an interactive card; a non-zero `code` in the answer is a failure |
@@ -1853,6 +1854,29 @@ fragment), so a channel cannot point the panel at another address. Their `secret
 end of the URL. An omitted `signing_secret` keeps the stored one; `""` removes it. Platform error
 codes for rate limits (Feishu 11232, DingTalk 130101, WeCom 45009, and -1 "busy") are retried like
 429; other non-zero codes are permanent.
+
+Telegram widget cards: the panel sends one fixed, built-in HTML template (no tenant HTML or
+script) with the event as JSON `public_data` (≤ 1024 bytes: tone, badge, headline, rows, a
+percentage meter, the scrubbed reason, and an https panel link when the panel URL is https). The
+caption is the same title and message a text channel gets (including notification template
+output), cut to 1024 characters; it is what push notifications and apps without widget support
+show. Groups, channels and `@name` targets get the text message silently, and so does a private
+chat when Telegram refuses the widget with a non-retryable status. Retryable failures are
+retried as a widget.
+
+Cards are edited in place while their subject changes. A deployment's card is sent quietly
+(`disable_notification`) when the run starts working ("Deploying"), then edited to live, failed,
+cancelled or interrupted (failed by restart recovery); an alert incident's card is sent when it
+fires, then edited for reminders, the resolution, or "closed" when the incident ends because its
+rule was turned off or its target removed. The start card exists only for widget channels
+subscribed to `deployment.live` or `deployment.failed` (or to every event), and is not retried
+after a failed send (the finish posts a card instead). Start, cancelled, interrupted and closed
+notices are not subscribable events and never reach other channels, webhooks or notification
+templates. A card is settled even when the channel does not subscribe to the outcome (a
+failures-only channel's card still turns live); such an outcome only edits the card. Notices
+of a subject that already settled are dropped. Edits do not notify, so live and resolved only
+update the card, while failed and reminders (when subscribed) also send a one-line reply to it. The card's message id is kept per channel and subject for 30 days (ids only); a card that
+can no longer be edited (deleted, too old) is replaced by a new one, which later states edit.
 
 Events (`events` empty = all): `deployment.failed`, `deployment.live`, `certificate.expiring`
 (14 days before expiry), `certificate.failed`, `node.offline` (to the platform admins' org and
