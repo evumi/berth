@@ -3,6 +3,7 @@ import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { PageHeader } from '@/components/common'
 import { pageDefaults } from '@/components/route-defaults'
 import { CliGrantsSection } from '@/components/cli-grants'
+import { AgentConnectSection } from '@/components/agent-connect'
 import { AccountSecuritySection } from '@/components/account-security'
 import { toast } from '@/components/ui/feedback'
 import { useCliAuthText } from '@/i18n/cli-auth'
@@ -44,6 +45,7 @@ function AccountPage() {
       <h2 className="sr-only">{s.title}</h2>
       <AccountSecuritySection org={org} linkError={linkError} onDismissLinkError={() => setLinkError(undefined)} />
       <CliGrantsSection />
+      <AgentConnectSection />
     </div>
   </>
 }

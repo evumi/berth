@@ -102,3 +102,99 @@ func TestOAuthGrantsAreTheUsers(t *testing.T) {
 		t.Fatalf("revoking twice: %v", err)
 	}
 }
+
+func TestOAuthGrantResource(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	sys := db.System()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	for _, tc := range []struct {
+		in, want string
+		err      error
+	}{
+		{"", "", nil},
+		{"cli", "", nil},
+		{store.OAuthResourceMCP, store.OAuthResourceMCP, nil},
+		{"https://evil.example/mcp", "", core.ErrInvalid},
+	} {
+		t.Run("resource="+tc.in, func(t *testing.T) {
+			grant := &store.OAuthGrant{UserID: g.user.ID, ClientID: "https://client.example/meta.json", Resource: tc.in,
+				Scopes: []string{"projects:read"}, OrgIDs: []string{g.org.ID}}
+			err := sys.CreateOAuthGrant(ctx, grant)
+			if tc.err != nil {
+				if !errors.Is(err, tc.err) {
+					t.Fatalf("create: %v", err)
+				}
+				return
+			}
+			must(t, err)
+			got, err := sys.OAuthGrant(ctx, grant.ID)
+			must(t, err)
+			if got.Resource != tc.want || got.ClientID != "https://client.example/meta.json" {
+				t.Fatalf("grant %+v", got)
+			}
+			// Rotation keeps the grant, so the audience survives it.
+			must(t, sys.CreateOAuthTokens(ctx, &store.OAuthToken{Hash: []byte("r1-" + grant.ID), GrantID: grant.ID, Kind: store.OAuthRefresh, ExpiresAt: at.Add(time.Hour)}))
+			must(t, sys.RotateOAuthRefresh(ctx, []byte("r1-"+grant.ID), at,
+				&store.OAuthToken{Hash: []byte("r2-" + grant.ID), GrantID: grant.ID, Kind: store.OAuthRefresh, ExpiresAt: at.Add(time.Hour)}))
+			list, err := sys.OAuthGrants(ctx, g.user.ID)
+			must(t, err)
+			found := false
+			for _, l := range list {
+				if l.ID == grant.ID {
+					found = l.Resource == tc.want
+				}
+			}
+			if !found {
+				t.Fatalf("listed grants %+v", list)
+			}
+		})
+	}
+}
+
+func TestOAuthClients(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	sys := db.System()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+
+	c := &store.OAuthClient{ID: "bdc_a", Name: "Claude Code", RedirectURIs: []string{"http://localhost:5555/callback"}, CreatedIP: "203.0.113.9", CreatedAt: at}
+	must(t, sys.CreateOAuthClient(ctx, c, 2))
+	if err := sys.CreateOAuthClient(ctx, &store.OAuthClient{ID: "bdc_x"}, 2); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("client without redirect: %v", err)
+	}
+	if err := sys.CreateOAuthClient(ctx, &store.OAuthClient{ID: "bdc_a", RedirectURIs: []string{"https://a"}}, 2); err == nil {
+		t.Fatal("duplicate id accepted")
+	}
+	got, err := sys.OAuthClient(ctx, "bdc_a")
+	must(t, err)
+	if got.Name != "Claude Code" || len(got.RedirectURIs) != 1 || got.RedirectURIs[0] != "http://localhost:5555/callback" || !got.CreatedAt.Equal(at) || !got.LastUsedAt.IsZero() {
+		t.Fatalf("client %+v", got)
+	}
+	if _, err := sys.OAuthClient(ctx, "bdc_none"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("unknown client: %v", err)
+	}
+
+	must(t, sys.CreateOAuthClient(ctx, &store.OAuthClient{ID: "bdc_b", RedirectURIs: []string{"https://b.example/cb"}, CreatedAt: at}, 2))
+	if err := sys.CreateOAuthClient(ctx, &store.OAuthClient{ID: "bdc_c", RedirectURIs: []string{"https://c.example/cb"}}, 2); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("over the cap: %v", err)
+	}
+
+	// bdc_a is used recently, bdc_b never: only bdc_b is old enough to go.
+	must(t, sys.TouchOAuthClient(ctx, "bdc_a", at.Add(40*24*time.Hour)))
+	if err := sys.TouchOAuthClient(ctx, "bdc_none", at); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("touch unknown: %v", err)
+	}
+	n, err := sys.PurgeOAuthClients(ctx, at.Add(31*24*time.Hour))
+	must(t, err)
+	if n != 1 {
+		t.Fatalf("purged %d", n)
+	}
+	if _, err := sys.OAuthClient(ctx, "bdc_b"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("bdc_b after purge: %v", err)
+	}
+	if _, err := sys.OAuthClient(ctx, "bdc_a"); err != nil {
+		t.Fatalf("bdc_a after purge: %v", err)
+	}
+}

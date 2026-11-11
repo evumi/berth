@@ -1,10 +1,11 @@
 import * as React from 'react'
 import { NotificationMoeSettings } from '@/components/moe-settings'
 import { TelegramWidgetPreview } from '@/components/telegram-widget-preview'
+import { NotifyTestDialog } from '@/components/notify-test'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, Pencil, Plus, Send, Trash2, Webhook, Zap, type LucideIcon } from 'lucide-react'
+import { BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, FlaskConical, Pencil, Plus, Send, Trash2, Webhook, Zap, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { NOTIFY_EVENTS, type ChannelFormat, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
@@ -56,6 +57,7 @@ function NotificationsPage() {
   const settings = useQuery(q.notifications(org))
   const [editing, setEditing] = React.useState<NotificationChannel | 'new' | null>(null)
   const [removing, setRemoving] = React.useState<NotificationChannel | null>(null)
+  const [testing, setTesting] = React.useState<NotificationChannel | null>(null)
   // PUT replaces the whole list. Reload it first: if someone else changed it since this page
   // loaded, saving our copy would silently undo their change, so stop and show theirs instead.
   const put = useMutation({
@@ -159,6 +161,10 @@ function NotificationsPage() {
                   </div>
                   {isOwner && (
                     <div className="flex shrink-0 gap-1">
+                      <Button size="sm" variant="ghost" aria-label={`${t.notify.test.action} ${t.notify.kinds[c.kind]}`} onClick={() => setTesting(c)} data-testid="notify-test">
+                        <FlaskConical />
+                        <span className="max-sm:hidden">{t.notify.test.action}</span>
+                      </Button>
                       <Button size="icon-sm" variant="ghost" aria-label={`${t.common.edit} ${t.notify.kinds[c.kind]}`} onClick={() => setEditing(c)}>
                         <Pencil />
                       </Button>
@@ -224,6 +230,7 @@ function NotificationsPage() {
           })
         }
       />
+      <NotifyTestDialog org={org} channel={testing} onOpenChange={(o) => !o && setTesting(null)} />
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}

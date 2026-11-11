@@ -36,3 +36,11 @@ func (s *system) DeleteOAuthToken(context.Context, []byte) error { return nil }
 func (s *system) PurgeOAuthTokens(context.Context, time.Time) (int64, error) {
 	return 0, nil
 }
+func (s *system) CreateOAuthClient(context.Context, *store.OAuthClient, int) error { return errNoOAuth }
+func (s *system) OAuthClient(context.Context, string) (*store.OAuthClient, error) {
+	return nil, errNoOAuth
+}
+func (s *system) TouchOAuthClient(context.Context, string, time.Time) error { return errNoOAuth }
+func (s *system) PurgeOAuthClients(context.Context, time.Time) (int64, error) {
+	return 0, nil
+}

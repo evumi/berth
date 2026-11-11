@@ -14,12 +14,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
 
@@ -39,9 +41,18 @@ type harness struct {
 	user  *core.User
 	orgID string
 	db    *sqlite.DB
+	// panel overrides the panel URL (the panel moved to another domain).
+	panel atomic.Value
 }
 
-func newHarness(t *testing.T) *harness {
+func (h *harness) panelURL() string {
+	if p, _ := h.panel.Load().(string); p != "" {
+		return p
+	}
+	return h.srv.URL
+}
+
+func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	t.Helper()
 	ctx := context.Background()
 	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
@@ -62,8 +73,11 @@ func newHarness(t *testing.T) *harness {
 	mux := http.NewServeMux()
 	h.srv = httptest.NewServer(mux)
 	t.Cleanup(h.srv.Close)
-	h.svc, err = New(Config{Store: sys, MasterKey: []byte("master-key-for-tests-0123456789ab"),
-		PanelURL: func() string { return h.srv.URL }, Now: h.clk.now})
+	cfg := Config{Store: sys, MasterKey: []byte("master-key-for-tests-0123456789ab"), PanelURL: h.panelURL, Now: h.clk.now}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	h.svc, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -421,5 +435,39 @@ func TestPendingCapPerIP(t *testing.T) {
 	var oe *oidc.Error
 	if err := st.StoreDeviceAuthorization(ctx, ClientID, randomID(18), "C9999", expires, nil); !errors.As(err, &oe) || oe.ErrorType != oidc.SlowDown {
 		t.Fatalf("device path over the per-IP cap: %v", err)
+	}
+}
+
+// The pending request's audience becomes the grant's and the bearer's, and refresh keeps it.
+func TestGrantResource(t *testing.T) {
+	for _, resource := range []string{"", store.OAuthResourceMCP} {
+		t.Run("resource="+resource, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			dc, p := h.deviceStart()
+			h.svc.pending.mu.Lock()
+			h.svc.pending.byID[p.ID].Resource = resource
+			h.svc.pending.mu.Unlock()
+			a := h.approve(p.ID, "projects:read")
+			if a.Grant.Resource != resource || a.Grant.ClientID != ClientID {
+				t.Fatalf("grant %+v", a.Grant)
+			}
+			code, tok := h.poll(dc)
+			if code != http.StatusOK {
+				t.Fatalf("token: %d %v", code, tok)
+			}
+			b, err := h.svc.AuthenticateBearer(ctx, tok["access_token"].(string))
+			if err != nil || b.ClientID != ClientID || b.Resource != resource {
+				t.Fatalf("bearer %+v %v", b, err)
+			}
+			code, tok = h.post(Path+"/token", url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tok["refresh_token"].(string)}, "client_id": {ClientID}})
+			if code != http.StatusOK {
+				t.Fatalf("refresh: %d %v", code, tok)
+			}
+			b, err = h.svc.AuthenticateBearer(ctx, tok["access_token"].(string))
+			if err != nil || b.Resource != resource || b.GrantID != a.Grant.ID {
+				t.Fatalf("bearer after refresh %+v %v", b, err)
+			}
+		})
 	}
 }

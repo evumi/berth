@@ -42,6 +42,67 @@ type revealLimiter struct {
 	window time.Duration
 }
 
+// allowAll records a hit for every key only when each one has room, so a refusal by one key
+// never spends another key's budget. It returns the longest wait.
+func (l *revealLimiter) allowAll(now time.Time, keys ...string) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var wait time.Duration
+	for _, k := range keys {
+		if ok, w := l.check(k, now); !ok && w > wait {
+			wait = w
+		}
+	}
+	if wait > 0 {
+		return false, wait
+	}
+	for _, k := range keys {
+		l.record(k, now)
+	}
+	return true, 0
+}
+
+// check reports whether key has room at now without recording a hit. Callers hold l.mu.
+func (l *revealLimiter) check(key string, now time.Time) (bool, time.Duration) {
+	limit, window := revealLimit, revealWindow
+	if l.limit > 0 {
+		limit, window = l.limit, l.window
+	}
+	cut := now.Add(-window)
+	h := l.hits[key]
+	for len(h) > 0 && !h[0].After(cut) {
+		h = h[1:]
+	}
+	if len(h) >= limit {
+		return false, max(h[0].Sub(cut), time.Nanosecond)
+	}
+	return true, 0
+}
+
+// record adds a hit for key, which check has just admitted. Callers hold l.mu.
+func (l *revealLimiter) record(key string, now time.Time) {
+	if l.hits == nil {
+		l.hits = map[string][]time.Time{}
+	}
+	window := revealWindow
+	if l.limit > 0 {
+		window = l.window
+	}
+	cut := now.Add(-window)
+	h := l.hits[key]
+	for len(h) > 0 && !h[0].After(cut) {
+		h = h[1:]
+	}
+	l.hits[key] = append(h, now)
+	if len(l.hits) > 10000 { // forget idle keys
+		for k, t := range l.hits {
+			if len(t) == 0 || !t[len(t)-1].After(cut) {
+				delete(l.hits, k)
+			}
+		}
+	}
+}
+
 // allow records a reveal by user at now, or returns how long to wait.
 func (l *revealLimiter) allow(user string, now time.Time) (bool, time.Duration) {
 	l.mu.Lock()

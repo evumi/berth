@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import "errors"
 

@@ -215,6 +215,8 @@ type server struct {
 	flowStarts revealLimiter
 	// logLimits throttles log search/context and drain tests (logsearch.go).
 	logLimits logLimits
+	// notifyTests throttles notification test sends (p2.go).
+	notifyTests revealLimiter
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -260,6 +262,7 @@ func newServer(d Deps) *server {
 		d.PublicIP = "127.0.0.1"
 	}
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
+	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
@@ -597,6 +600,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/notifications", s.getNotifications)
 				r.Get("/notifications/telegram-preview", s.telegramPreview)
 				r.With(owner).Put("/notifications", s.putNotifications)
+				r.With(owner).Post("/notifications/{channel}/test", s.testNotification)
 				s.p2Routes(r)
 				s.externalRoutes(r)
 				s.configRoutes(r)

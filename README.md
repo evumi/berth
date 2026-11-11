@@ -72,6 +72,10 @@ berth help
 
 For a terminal without a browser, use `berth login --panel https://berth.example.com --device`. Linux and Windows binaries are available in the release directory. Upgrade a Homebrew installation with `brew upgrade evumi/berth/cli`. See the [CLI documentation](cli/README.md) for commands, permissions, variable files, and automation.
 
+### AI agents (MCP)
+
+Claude Code, Codex, Cursor and other MCP clients can operate Berth. Remote: point the agent at `https://berth.example.com/mcp` (`claude mcp add --transport http berth https://berth.example.com/mcp`); it signs in through the browser, gets a grant that works only on `/mcp`, and shows up under **Account → Authorized clients**. Local: `claude mcp add berth -- berth mcp` reuses the CLI's sign-in. The **Account** page has copyable setup for each tool. Every call goes through the same permission checks as the CLI, and commands that reveal secrets or database data are hidden unless you turn them on. See [MCP](cli/README.md#mcp).
+
 ## Platform variables
 
 Non-secret deployment metadata, including `BERTH_ENV`, `BERTH_DEPLOYMENT_ID`, `BERTH_GIT_COMMIT_SHA`, and `BERTH_PROJECT_PRODUCTION_URL`, is available during builds and at runtime. See [Deployment variables](docs/DEPLOYMENT-VARIABLES.md) for the full list and usage.

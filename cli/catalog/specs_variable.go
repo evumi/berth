@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ var variableSpecs = []*spec{
 	// ---- variables ----
 	{name: "variable list", use: "Variables of an environment (metadata and last4, never values)", method: "GET", path: envP + "/variables", scope: "variables:read"},
 	{name: "variable set", use: "Upsert one variable, or many with --data-file {items:[...]}", method: "PUT", path: envP + "/variables", scope: "variables:write", dataFile: true,
-		body:   []field{str("key", "_.key", "Variable key"), str("value", "_.value", "Value (prefer --value-file or --data-file over the command line)"), str("value-file", "_.value-file", "Read the value from a file (- for stdin)"), str("service", "_.service", "Only this service (default: all services of the environment)"), boolean("build-time", "_.build-time", "Available at build time")},
+		body:   []field{str("key", "_.key", "Variable key"), str("value", "_.value", "Value (prefer --value-file or --data-file over the command line)"), file("value-file", "_.value-file", "Read the value from a file (- for stdin)"), str("service", "_.service", "Only this service (default: all services of the environment)"), boolean("build-time", "_.build-time", "Available at build time")},
 		before: variableSetBody},
 	{name: "variable delete", use: "Delete a variable", method: "DELETE", path: orgP + "/variables/{variable}", scope: "variables:write"},
 	{name: "variable copy", use: "Copy selected environment or service variables within a project, server side", method: "POST", path: envP + "/variables/copy", scope: "variables:write",
@@ -58,22 +58,26 @@ func variableSetBody(in *invocation) error {
 		return nil
 	}
 	value, hasValue := scratch["value"].(string)
-	if file, ok := scratch["value-file"].(string); ok && file != "" {
+	if f, ok := scratch["value-file"]; ok {
 		if hasValue {
 			return errors.New("--value and --value-file are exclusive")
 		}
-		b, err := readValueFile(file)
+		b, err := load(f, "value-file")
 		if err != nil {
 			return err
 		}
-		value, hasValue = b, true
+		s, ok := b.(string)
+		if !ok {
+			return errors.New("--value-file: loader returned no text")
+		}
+		value, hasValue = s, true
 	}
 	if !hasValue {
 		return errors.New("--value or --value-file is required with --key")
 	}
 	item := map[string]any{"key": key, "value": value}
 	if svc, ok := scratch["service"].(string); ok && svc != "" {
-		if err := validID(svc); err != nil {
+		if err := ValidID(svc); err != nil {
 			return fmt.Errorf("--service: %w", err)
 		}
 		item["service_id"] = svc

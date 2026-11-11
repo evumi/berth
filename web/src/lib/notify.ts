@@ -1,4 +1,4 @@
-import type { ChannelKind, ChatChannelKind, NotificationSettings } from './types'
+import { NOTIFY_EVENTS, type ChannelKind, type ChatChannelKind, type NotificationSettings, type NotifyEvent } from './types'
 
 /** PUT /notifications replaces the whole list; this says the list changed since it was shown. */
 export class StaleSettingsError extends Error {
@@ -17,6 +17,26 @@ const shape = (s: NotificationSettings) =>
 /** Same language and the same channels (ids, targets, secrets' last4, events, format, last change). */
 export function sameNotifySettings(a: NotificationSettings, b: NotificationSettings): boolean {
   return shape(a) === shape(b)
+}
+
+/** Alert rule events: they fire, remind and resolve, so a test picks a state. */
+export const NOTIFY_ALERT_EVENTS: readonly NotifyEvent[] = [
+  'container.crash_loop',
+  'container.oom',
+  'service.health_failing',
+  'service.http_errors',
+  'service.cpu_high',
+  'service.memory_high',
+  'uptime.down',
+  'node.disk_high',
+]
+
+export const isAlertEvent = (e: string) => (NOTIFY_ALERT_EVENTS as readonly string[]).includes(e)
+
+/** The event a test starts with: the channel's first subscription, else a failed deploy. */
+export function defaultTestEvent(events: string[]): NotifyEvent {
+  const first = events.find((e) => (NOTIFY_EVENTS as readonly string[]).includes(e))
+  return (first as NotifyEvent | undefined) ?? 'deployment.failed'
 }
 
 /** The chat platform kinds, in the order the kind picker shows them after the original four. */

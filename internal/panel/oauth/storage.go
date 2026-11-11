@@ -37,7 +37,11 @@ func (st *storage) CreateAuthRequest(ctx context.Context, req *oidc.AuthRequest,
 	if req.CodeChallenge == "" || req.CodeChallengeMethod != oidc.CodeChallengeMethodS256 {
 		return nil, oidc.ErrInvalidRequest().WithDescription("PKCE with code_challenge_method=S256 is required")
 	}
-	a, err := st.s.pending.addAuth(ctx, req)
+	resource, err := st.s.resourceFor(req.ClientID, resourcesFrom(ctx))
+	if err != nil {
+		return nil, err
+	}
+	a, err := st.s.pending.addAuth(ctx, req, resource)
 	if err != nil {
 		return nil, oidc.ErrServerError().WithParent(err).WithDescription("too many sign-ins in progress")
 	}
@@ -64,6 +68,9 @@ func (st *storage) DeleteAuthRequest(_ context.Context, id string) error {
 // --- device flow ---
 
 func (st *storage) StoreDeviceAuthorization(ctx context.Context, clientID, deviceCode, userCode string, expires time.Time, scopes []string) error {
+	if IsThirdParty(clientID) {
+		return oidc.ErrUnauthorizedClient().WithDescription("only the Berth CLI uses the device flow")
+	}
 	err := st.s.pending.addDevice(ctx, clientID, deviceCode, userCode, expires, scopes)
 	// op would answer any storage error with a 500; a full quota is the client's cue to back off.
 	if errors.Is(err, core.ErrQuotaExceeded) {
@@ -84,6 +91,9 @@ func (st *storage) CreateAccessToken(ctx context.Context, req op.TokenRequest) (
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	if err := st.s.checkTokenResource(ctx, req); err != nil {
+		return "", time.Time{}, err
+	}
 	id, tok := st.s.newAccess(grantID, st.s.now())
 	if err := st.s.store.CreateOAuthTokens(ctx, tok); err != nil {
 		return "", time.Time{}, tokenStoreError(err)
@@ -94,6 +104,9 @@ func (st *storage) CreateAccessToken(ctx context.Context, req op.TokenRequest) (
 func (st *storage) CreateAccessAndRefreshTokens(ctx context.Context, req op.TokenRequest, current string) (string, string, time.Time, error) {
 	grantID, err := st.s.grantFor(req)
 	if err != nil {
+		return "", "", time.Time{}, err
+	}
+	if err := st.s.checkTokenResource(ctx, req); err != nil {
 		return "", "", time.Time{}, err
 	}
 	t := st.s.now()
@@ -108,6 +121,33 @@ func (st *storage) CreateAccessAndRefreshTokens(ctx context.Context, req op.Toke
 		return "", "", time.Time{}, tokenStoreError(err)
 	}
 	return id, refresh, access.ExpiresAt, nil
+}
+
+// checkTokenResource holds a token request's resource parameters (RFC 8707 §2.2) to the
+// grant's audience: a client cannot widen an /mcp grant on exchange or refresh. Without the
+// parameter the token simply gets the grant's audience.
+func (s *Service) checkTokenResource(ctx context.Context, req op.TokenRequest) error {
+	requested := resourcesFrom(ctx)
+	if len(requested) == 0 {
+		return nil
+	}
+	var clientID, have string
+	switch r := req.(type) {
+	case *authRequest:
+		clientID, have = r.clientID, r.resource
+	case *refreshRequest:
+		clientID, have = r.clientID, r.resource
+	case *op.DeviceAuthorizationState:
+		clientID = r.ClientID
+	}
+	want, err := s.resourceFor(clientID, requested)
+	if err != nil {
+		return err
+	}
+	if want != have {
+		return errInvalidTarget("the grant was not made for this resource")
+	}
+	return nil
 }
 
 func tokenStoreError(err error) error {
@@ -126,6 +166,7 @@ type refreshRequest struct {
 	grantID  string
 	userID   string
 	clientID string
+	resource string
 	authTime time.Time
 	scopes   []string
 }
@@ -149,7 +190,7 @@ func (st *storage) TokenRequestByRefreshToken(ctx context.Context, token string)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", op.ErrInvalidRefreshToken, err)
 	}
-	return &refreshRequest{grantID: g.ID, userID: g.UserID, clientID: g.ClientID, authTime: g.CreatedAt,
+	return &refreshRequest{grantID: g.ID, userID: g.UserID, clientID: g.ClientID, resource: g.Resource, authTime: g.CreatedAt,
 		scopes: tokenScopes([]string{oidc.ScopeOpenID, oidc.ScopeOfflineAccess}, EffectiveScopes(g, t))}, nil
 }
 
@@ -203,11 +244,15 @@ func (st *storage) KeySet(context.Context) ([]op.Key, error) {
 
 // --- clients and claims ---
 
-func (st *storage) GetClientByClientID(_ context.Context, id string) (op.Client, error) {
-	if id != ClientID {
-		return nil, fmt.Errorf("client %q: %w", id, core.ErrNotFound)
+func (st *storage) GetClientByClientID(ctx context.Context, id string) (op.Client, error) {
+	c, _, err := st.s.clients.client(ctx, id)
+	if err != nil {
+		return nil, err
 	}
-	return cliClient{}, nil
+	if strings.HasPrefix(id, RegisteredPrefix) {
+		st.s.touchClient(ctx, id)
+	}
+	return c, nil
 }
 
 func (st *storage) AuthorizeClientIDSecret(context.Context, string, string) error {
@@ -280,36 +325,44 @@ func (st *storage) ValidateJWTProfileScopes(context.Context, string, []string) (
 
 func (st *storage) Health(context.Context) error { return nil }
 
-// cliClient is the Berth CLI: a public native client that signs in with the device flow or
-// with authorization code + PKCE on a loopback redirect (any port, RFC 8252).
-type cliClient struct{}
-
-func (cliClient) GetID() string { return ClientID }
-func (cliClient) RedirectURIs() []string {
-	return []string{"http://127.0.0.1/callback", "http://[::1]/callback"}
+// publicClient is a public client: PKCE, no secret. The Berth CLI also signs in with the
+// device flow; third-party clients only with authorization code on their exact redirect URIs
+// (a loopback redirect may use any port, RFC 8252 §7.3, as op does for every native client).
+type publicClient struct {
+	id        string
+	redirects []string
+	device    bool
 }
-func (cliClient) PostLogoutRedirectURIs() []string    { return nil }
-func (cliClient) ApplicationType() op.ApplicationType { return op.ApplicationTypeNative }
-func (cliClient) AuthMethod() oidc.AuthMethod         { return oidc.AuthMethodNone }
-func (cliClient) ResponseTypes() []oidc.ResponseType {
+
+// cliClient is the Berth CLI: loopback redirects on any port.
+var cliClient = publicClient{id: ClientID, redirects: []string{"http://127.0.0.1/callback", "http://[::1]/callback"}, device: true}
+
+func (c publicClient) GetID() string                     { return c.id }
+func (c publicClient) RedirectURIs() []string            { return slices.Clone(c.redirects) }
+func (publicClient) PostLogoutRedirectURIs() []string    { return nil }
+func (publicClient) ApplicationType() op.ApplicationType { return op.ApplicationTypeNative }
+func (publicClient) AuthMethod() oidc.AuthMethod         { return oidc.AuthMethodNone }
+func (publicClient) ResponseTypes() []oidc.ResponseType {
 	return []oidc.ResponseType{oidc.ResponseTypeCode}
 }
-func (cliClient) GrantTypes() []oidc.GrantType {
-	return []oidc.GrantType{oidc.GrantTypeCode, oidc.GrantTypeRefreshToken, oidc.GrantTypeDeviceCode}
+func (c publicClient) GrantTypes() []oidc.GrantType {
+	if c.device {
+		return []oidc.GrantType{oidc.GrantTypeCode, oidc.GrantTypeRefreshToken, oidc.GrantTypeDeviceCode}
+	}
+	return []oidc.GrantType{oidc.GrantTypeCode, oidc.GrantTypeRefreshToken}
 }
-func (cliClient) LoginURL(id string) string           { return ConsentPath + "?request=" + url.QueryEscape(id) }
-func (cliClient) AccessTokenType() op.AccessTokenType { return op.AccessTokenTypeBearer }
-func (cliClient) IDTokenLifetime() time.Duration      { return AccessTTL }
-func (cliClient) DevMode() bool                       { return false }
-func (cliClient) RestrictAdditionalIdTokenScopes() func([]string) []string {
+func (publicClient) LoginURL(id string) string {
+	return ConsentPath + "?request=" + url.QueryEscape(id)
+}
+func (publicClient) AccessTokenType() op.AccessTokenType { return op.AccessTokenTypeBearer }
+func (publicClient) IDTokenLifetime() time.Duration      { return AccessTTL }
+func (publicClient) DevMode() bool                       { return false }
+func (publicClient) RestrictAdditionalIdTokenScopes() func([]string) []string {
 	return func(s []string) []string { return s }
 }
-func (cliClient) RestrictAdditionalAccessTokenScopes() func([]string) []string {
+func (publicClient) RestrictAdditionalAccessTokenScopes() func([]string) []string {
 	return func(s []string) []string { return s }
 }
-func (cliClient) IsScopeAllowed(s string) bool {
-	_, ok := LookupScope(s)
-	return ok
-}
-func (cliClient) IDTokenUserinfoClaimsAssertion() bool { return false }
-func (cliClient) ClockSkew() time.Duration             { return 0 }
+func (c publicClient) IsScopeAllowed(s string) bool       { return GrantableTo(c.id, s) }
+func (publicClient) IDTokenUserinfoClaimsAssertion() bool { return false }
+func (publicClient) ClockSkew() time.Duration             { return 0 }

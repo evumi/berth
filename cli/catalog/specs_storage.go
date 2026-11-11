@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import "errors"
 
@@ -20,7 +20,7 @@ var storageSpecs = []*spec{
 		body: []field{boolean("public", "public", "Anonymous GET of objects"), raw("cors", "cors", "JSON array of CORS rules")}},
 	{name: "storage objects", use: "List objects", method: "GET", path: storageP + "/buckets/{bucket}/objects", scope: "databases:read",
 		query: []qparam{envQuery, q("prefix", "prefix", "Key prefix"), q("cursor", "cursor", "Page cursor"), q("limit", "limit", "Page size")}},
-	{name: "storage upload", use: "Upload a file as an object", method: "PUT", path: storageP + "/buckets/{bucket}/objects/content", scope: "databases:query", out: outUpload,
+	{name: "storage upload", use: "Upload a file as an object", method: "PUT", path: storageP + "/buckets/{bucket}/objects/content", scope: "databases:query", out: OutUpload,
 		query: []qparam{envQuery, q("key", "key", "Object key"), q("overwrite", "overwrite", "true to replace an existing object")},
 		before: func(in *invocation) error {
 			if in.query.Get("key") == "" {
@@ -28,7 +28,7 @@ var storageSpecs = []*spec{
 			}
 			return nil
 		}},
-	{name: "storage download", use: "Download an object", method: "GET", path: storageP + "/buckets/{bucket}/objects/content", scope: "databases:read", out: outDownload,
+	{name: "storage download", use: "Download an object", method: "GET", path: storageP + "/buckets/{bucket}/objects/content", scope: "databases:read", out: OutDownload,
 		query: []qparam{envQuery, q("key", "key", "Object key")},
 		before: func(in *invocation) error {
 			if in.query.Get("key") == "" {
@@ -87,9 +87,9 @@ var storageSpecs = []*spec{
 	{name: "worker create", use: "Create the project's Worker (editor starter or a Git repository)", method: "POST", path: projP + "/worker", scope: "services:write", dataFile: true, emptyObject: true,
 		body: []field{str("database", "database", "none, sqlite or libsql"), boolean("d2", "d2", "Bind the project libSQL"), str("repo-url", "source.repo_url", "Git repository"), str("branch", "source.branch", "Branch"), str("subdir", "source.subdir", "Directory")}},
 	{name: "worker save", use: "Save a source revision from a directory (--dir) or a JSON body (--data-file)", method: "PUT", path: projP + "/worker", scope: "services:write", dataFile: true,
-		body: []field{str("dir", "_.dir", "Directory to pack as files (text files only; .git, node_modules and .berth are left out)"),
+		body: []field{file("dir", "_.dir", "Directory to pack as files (text files only; .git, node_modules and .berth are left out)"),
 			req("revision", "revision", "The current revision the save is based on"), str("database", "database", "none, sqlite or libsql (default: unchanged)"),
-			boolean("app", "_.app", "Pack as an app Worker (1000 files, 1 MiB each, 8 MiB; default: editor limits)")},
+			field{flag: "app", key: "_.app", usage: "Pack as an app Worker (1000 files, 1 MiB each, 8 MiB; default: editor limits)", kind: KindBool, cliOnly: true}},
 		before: workerSaveBody},
 	{name: "worker versions", use: "Newest saved revisions", method: "GET", path: projP + "/worker/versions", scope: "services:read"},
 	{name: "worker version", use: "One retained revision with its files", method: "GET", path: projP + "/worker/versions/{revision}", scope: "services:read"},
@@ -105,21 +105,16 @@ var storageSpecs = []*spec{
 		}},
 }
 
-// workerSaveBody packs --dir into files, or checks that --data-file carried them.
+// workerSaveBody takes the files the CLI packed from --dir (its loader honours --app), or
+// checks that the data body carried them.
 func workerSaveBody(in *invocation) error {
 	scratch, _ := in.body["_"].(map[string]any)
 	delete(in.body, "_")
-	dir, _ := scratch["dir"].(string)
-	app, _ := scratch["app"].(bool)
-	if dir != "" {
+	if dir, ok := scratch["dir"]; ok {
 		if in.body["files"] != nil {
 			return errors.New("--dir and files in --data-file are exclusive")
 		}
-		limits := workerEditorLimits
-		if app {
-			limits = workerAppLimits
-		}
-		files, err := packWorkerDir(dir, limits)
+		files, err := load(dir, "dir")
 		if err != nil {
 			return err
 		}

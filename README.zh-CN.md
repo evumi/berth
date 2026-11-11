@@ -72,6 +72,10 @@ berth help
 
 无浏览器的终端使用 `berth login --panel https://berth.example.com --device`。Linux / Windows 也可安装发布目录中的对应二进制；Homebrew 安装的 CLI 用 `brew upgrade evumi/berth/cli` 升级。命令、权限、变量文件和自动化用法见 [CLI 文档](cli/README.md)。
 
+### AI agent（MCP）
+
+Claude Code、Codex、Cursor 等 MCP 客户端可以直接操作 Berth。远程：把 agent 指向 `https://berth.example.com/mcp`（`claude mcp add --transport http berth https://berth.example.com/mcp`），它会在浏览器里请你授权，得到只能用于 `/mcp` 的授权，并出现在「账号 → 已授权的客户端」中。本地：`claude mcp add berth -- berth mcp` 沿用 CLI 的登录。「账号」页面提供各工具可复制的配置。每次调用都经过与 CLI 相同的权限检查；查看密钥明文、读取数据库数据等命令默认隐藏，需要时再开启。详见 [MCP](cli/README.md#mcp)。
+
 ## 平台变量
 
 `BERTH_ENV`、`BERTH_DEPLOYMENT_ID`、`BERTH_GIT_COMMIT_SHA`、`BERTH_PROJECT_PRODUCTION_URL` 等非敏感元数据自动提供给构建和运行环境，完整列表与用法见[部署平台变量](docs/DEPLOYMENT-VARIABLES.zh-CN.md)。

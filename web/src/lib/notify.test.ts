@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { NotificationSettings } from './types'
-import { CHAT_URL_EXAMPLE, isChatKind, sameNotifySettings, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from './notify'
+import { CHAT_URL_EXAMPLE, defaultTestEvent, isAlertEvent, isChatKind, sameNotifySettings, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from './notify'
 
 const base: NotificationSettings = {
   language: 'zh',
@@ -92,4 +92,16 @@ describe('telegramPrivateChat', () => {
     ['0', false],
     ['', false],
   ])('%s → %s', (target, want) => expect(telegramPrivateChat(target)).toBe(want))
+})
+
+describe('test notifications', () => {
+  it('starts from the first subscribed event', () => {
+    expect(defaultTestEvent([])).toBe('deployment.failed')
+    expect(defaultTestEvent(['nope', 'uptime.down'])).toBe('uptime.down')
+  })
+  it('knows which events have alert states', () => {
+    expect(isAlertEvent('service.http_errors')).toBe(true)
+    expect(isAlertEvent('deployment.live')).toBe(false)
+    expect(isAlertEvent('node.offline')).toBe(false)
+  })
 })

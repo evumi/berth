@@ -294,8 +294,13 @@ func scrubSecrets(msg string, sec channelSecret) string {
 					parts = append(parts, s)
 				}
 			}
+			// Short values ("v=1") are no secrets and would mangle every digit of the message.
 			for _, vs := range u.Query() {
-				parts = append(parts, vs...)
+				for _, v := range vs {
+					if len(v) >= 8 {
+						parts = append(parts, v)
+					}
+				}
 			}
 		}
 	}

@@ -943,3 +943,52 @@ func (s *server) putNotifications(w http.ResponseWriter, r *http.Request) {
 	s.audit(r, os, "notifications.set", "org:"+os.OrgID(), map[string]any{"channels": kinds, "language": st.Language})
 	writeJSON(w, http.StatusOK, st)
 }
+
+// notifyTestsPerMinute bounds test sends per channel and per user: each one is a real message
+// to a chat or an outbound request.
+const notifyTestsPerMinute = 6
+
+// testNotification sends a sample event to one saved channel and reports how it went. A
+// delivery failure is a 200 with ok false; the error never carries the channel's secrets.
+func (s *server) testNotification(w http.ResponseWriter, r *http.Request) {
+	os := s.org(r)
+	channel := chi.URLParam(r, "channel")
+	// The id is looked up first, so another org's channel is "not found" even here.
+	chans, err := os.NotificationChannels(r.Context())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !slices.ContainsFunc(chans, func(c store.NotificationChannel) bool { return c.ID == channel }) {
+		s.writeError(w, r, notFound("notification channel"))
+		return
+	}
+	if s.d.P2.Notify == nil {
+		s.writeError(w, r, unavailable("notifications"))
+		return
+	}
+	var in notify.TestInput
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// Bad input is refused before it spends the budget.
+	if err := notify.ValidateTestInput(in); err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	if ok, wait := s.notifyTests.allowAll(s.now(), "channel:"+os.OrgID()+"|"+channel, "user:"+s.user(r).ID); !ok {
+		s.writeError(w, r, rateLimited(w, wait, "too many test notifications; wait before retrying"))
+		return
+	}
+	res, err := s.d.P2.Notify.Test(r.Context(), os.OrgID(), channel, in)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			err = notFound("notification channel")
+		}
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	s.audit(r, os, "notifications.test", "notification_channel:"+channel, map[string]any{"event": in.Event, "state": in.State, "format": in.Format, "ok": res.OK})
+	writeJSON(w, http.StatusOK, res)
+}

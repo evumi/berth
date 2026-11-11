@@ -5021,3 +5021,68 @@ anonymously (as before automatic matching existed) and the install result carrie
 and its host against the resolved image before provisioning databases or writing services.
 The stored Source retains the credential ID for deployment and rollback; the existing deploy
 path rechecks its registry host and decrypts it only for mTLS dispatch to the node agent.
+
+## MCP (AI agents)
+
+Berth serves AI agents over the Model Context Protocol in two forms, built from one package
+(`cli/mcpserver`) and one command table (`cli/catalog`, the same table `berth help` prints):
+
+- **`berth mcp`** (stdio, local): the CLI's own grant and HTTP client; every tool call is an
+  ordinary `/api/v1` request from the user's machine.
+- **`/mcp`** (Streamable HTTP, stateless, `internal/panel/mcp`): for agents that cannot run a
+  local binary. Each request builds a server whose Doer dispatches tool calls **in-process into
+  the `/api/v1` handler** with the caller's own `Authorization` header, a copy of the client
+  address, and no cookie. Authentication, `bearerScopes`, roles, org binding, rate limits and
+  audits all run unchanged; `internal/panel/mcp` never touches the store and adds no data path
+  around the handler chain.
+
+**Tools.** Six meta tools instead of one per route: `berth_context`, `berth_search` (offline,
+over the table), `berth_read` (GET, batches up to 10), `berth_write`, `berth_deploy` (deploys
+and follows the stream to the end) and `berth_logs` (bounded). A few hundred routes as separate
+tools would cost more context than most tasks use, and the split by read/write lets a client
+auto-approve reads and confirm writes. Raw `{method, path}` calls are matched against the
+table, so a hidden command is not reachable by its path either. A 2xx body is passed to the
+model (cut at 24 KiB by default, still valid JSON); a non-2xx body is never passed on: only a
+documented panel error (`catalog.ParsePanelError`) reaches the model, and anything else becomes
+"panel returned HTTP n". Secret values in the `cli` echo are `<redacted>`.
+
+**What is never offered.** Interactive shells, the SQL prompt, binary uploads and downloads,
+`login`/`logout`/`panel`/`self-update`. On `/mcp`, also every command that needs `terminal` or
+`platform:admin`, scopes a third-party client can never be granted.
+
+**High-risk commands are hidden by default** (secret and credential reveal, database data and
+SQL, KV/queue/storage contents, and the `node`, `platform` and `update` groups). They appear
+only with `berth mcp --enable-high-risk` or `/mcp?high_risk=1`, and then still need the
+grant's scope. The reason is prompt injection: anything a tool returns enters the model's
+context, and text planted in a log line, a KV value or a repository can tell the agent to send
+that context elsewhere. A revealed secret in the context is one instruction away from leaving.
+Hiding the commands keeps that out of reach for the common case (deploy, read logs, change a
+setting) and makes reaching it a deliberate choice for one task. Third-party grants add a
+password step-up and a 1 h/24 h expiry to every high-risk scope.
+
+**No JavaScript sandbox.** "Code mode" servers let the model write a script that calls many
+routes in a sandbox. Berth does not: a sandbox (an embedded JS engine with resource limits) is
+a large attack surface inside the control plane, every route it could reach would still have to
+go through the same scope checks, and `berth_read` batches and `berth_search` already cover the
+"many small reads" case that motivates it. Agents that want to script can call the CLI.
+
+**Remote authorization.** `/mcp` accepts only bearer tokens. A third-party client finds the
+authorization server through RFC 9728 protected resource metadata, identifies itself with a
+client ID metadata document URL (fetched through the public-address guard and cached) or by
+dynamic registration (`bdc_…`, unverified and shown as such), and signs the user in with
+authorization code + PKCE and `resource=<panel>/mcp`. The consent page shows the client's name,
+its ID domain and where the browser returns, and offers only what the policy allows. The grant's
+audience is `mcp`: its tokens are refused by `/api/v1` itself and accepted only on `/mcp`, so a
+leaked agent token cannot be replayed against the API or a cookie flow, and a CLI token keeps
+working on both. CORS on `/mcp` and the OAuth endpoints is `*` without credentials, since only
+an `Authorization` header authenticates and a browser never adds one on its own.
+
+**Limits.** 120 tool calls per user per minute, 1 MiB requests, deploy follows capped at 10 min
+remotely. Every change and high-risk read made through MCP is audited as `mcp.tool_called`
+(tool and command, never arguments or results), next to the route's own audit.
+
+Known gaps: loopback redirect ports are not compared (RFC 8252), even for metadata-document
+clients; a registered client's name is whatever it said; a metadata-document client that is not
+in the cache is listed under its host until it is next used; registered clients already in the
+store keep working after `--mcp-dcr=false`; with `--mcp-scope-challenge`, one call lacking a
+scope in a `berth_read` batch turns the whole response into a 403 challenge.

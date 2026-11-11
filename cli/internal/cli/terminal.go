@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/evumi/berth/cli/catalog"
+
 	"github.com/coder/websocket"
 	"golang.org/x/term"
 )
@@ -266,7 +268,7 @@ func clamp(v, lo, hi int) int {
 
 // terminalHandshakeError turns the plain HTTP refusal of the upgrade into a hint.
 func terminalHandshakeError(res *http.Response, body []byte, token string) error {
-	if detail := panelError(res.Header.Get("Content-Type"), body); detail != "" {
+	if detail := catalog.PanelError(res.Header.Get("Content-Type"), body); detail != "" {
 		detail = strings.ReplaceAll(detail, token, "[redacted]")
 		if res.StatusCode == 403 && strings.Contains(detail, "scope") {
 			return fmt.Errorf("API returned HTTP 403: %s (terminal is a step-up scope: berth logout, then berth login --scopes terminal and confirm your password)", detail)
@@ -299,15 +301,15 @@ func terminalSessionError(code, message string) error {
 // newest healthy instance on an online node, else the newest on an online node. The panel
 // lists instances newest first.
 func pickInstance(ctx context.Context, s store, panel string, h *http.Client, org, service, env string) (string, error) {
-	if err := validID(org); err != nil {
+	if err := catalog.ValidID(org); err != nil {
 		return "", fmt.Errorf("--org: %w", err)
 	}
-	if err := validID(service); err != nil {
+	if err := catalog.ValidID(service); err != nil {
 		return "", fmt.Errorf("--service: %w", err)
 	}
 	path := "/orgs/" + org + "/services/" + service + "/instances"
 	if env != "" {
-		if err := validID(env); err != nil {
+		if err := catalog.ValidID(env); err != nil {
 			return "", fmt.Errorf("--env: %w", err)
 		}
 		path += "?environment=" + url.QueryEscape(env)
@@ -330,7 +332,7 @@ func pickInstance(ctx context.Context, s store, panel string, h *http.Client, or
 	}
 	for _, want := range []string{"healthy", ""} {
 		for _, in := range list.Items {
-			if in.NodeOnline && (want == "" || in.State == want) && validID(in.ID) == nil {
+			if in.NodeOnline && (want == "" || in.State == want) && catalog.ValidID(in.ID) == nil {
 				return in.ID, nil
 			}
 		}

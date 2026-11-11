@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import (
 	"errors"
@@ -27,7 +27,7 @@ var serviceSpecs = []*spec{
 	{name: "service check", use: "Zero-downtime readiness hints", method: "GET", path: svcP + "/check", scope: "services:read"},
 	{name: "service production", use: "Production status", method: "GET", path: svcP + "/production", scope: "services:read"},
 	{name: "service instances", use: "Running instances", method: "GET", path: svcP + "/instances", scope: "services:read", query: []qparam{envQuery}},
-	{name: "service terminal", use: "Open a shell in a running instance (scope terminal, step-up)", method: "GET", path: orgP + "/instances/{instance}/terminal", scope: "terminal", out: outTerminal, aliases: []string{"ssh", "service ssh"}},
+	{name: "service terminal", use: "Open a shell in a running instance (scope terminal, step-up)", method: "GET", path: orgP + "/instances/{instance}/terminal", scope: "terminal", out: OutTerminal, aliases: []string{"ssh", "service ssh"}},
 	{name: "service metrics", use: "CPU, memory and network per instance (1-minute points)", method: "GET", path: svcP + "/metrics", scope: "services:read",
 		query: []qparam{envQuery, q("since", "since", "RFC 3339 start (default 1 h ago, at most 7 days)")}},
 	{name: "service build-integration", use: "GitHub Actions build integration (owner)", method: "GET", path: svcP + "/build/integration", scope: "services:read"},
@@ -75,15 +75,16 @@ var serviceSpecs = []*spec{
 	{name: "deployment get", use: "A deployment with its events and instances", method: "GET", path: depP, scope: "services:read"},
 	{name: "deployment rollback", use: "New deployment reusing this deployment's image", method: "POST", path: depP + "/rollback", scope: "deploy", wait: true},
 	{name: "deployment cancel", use: "Cancel before it switches traffic", method: "POST", path: depP + "/cancel", scope: "deploy"},
-	{name: "deployment log", use: "The stored build and run log (text)", method: "GET", path: depP + "/build-log", scope: "logs:read", out: outText, aliases: []string{"deployment build-log"}},
-	{name: "deployment watch", use: "Follow a deployment's status, events and log until it ends", method: "GET", path: depP + "/stream", scope: "logs:read", out: outSSE, aliases: []string{"deployment stream"}},
+	{name: "deployment log", use: "The stored build and run log (text)", method: "GET", path: depP + "/build-log", scope: "logs:read", out: OutText, aliases: []string{"deployment build-log"}},
+	{name: "deployment watch", use: "Follow a deployment's status, events and log until it ends", method: "GET", path: depP + "/stream", scope: "logs:read", out: OutSSE, aliases: []string{"deployment stream"}},
 
 	// ---- logs ----
-	{name: "logs", use: "Container logs of a service (--follow to stream)", method: "GET", path: svcP + "/logs", scope: "logs:read", out: outSSE,
+	{name: "logs", use: "Container logs of a service (--follow to stream)", method: "GET", path: svcP + "/logs", scope: "logs:read", out: OutSSE,
 		query: []qparam{envQuery, q("tail", "tail", "Lines of history (default 200, at most 10000)"), q("instance", "instance", "Only this instance"), q("since", "since", "RFC 3339 time to start after")},
 		body:  []field{boolean("follow", "_.follow", "Keep streaming new lines")},
 		before: func(in *invocation) error {
-			if !*in.bools["follow"] {
+			scratch, _ := in.body["_"].(map[string]any)
+			if follow, _ := scratch["follow"].(bool); !follow {
 				in.query.Set("follow", "0")
 			}
 			delete(in.body, "_")

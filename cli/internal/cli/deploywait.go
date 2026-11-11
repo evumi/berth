@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/evumi/berth/cli/catalog"
 )
 
 // terminalStatus lists the deployment statuses a wait ends on.
@@ -28,7 +30,7 @@ func deployAndWait(ctx context.Context, s store, panel string, h *http.Client, m
 	var dep struct {
 		ID string `json:"id"`
 	}
-	if json.Unmarshal(b, &dep) != nil || validID(dep.ID) != nil {
+	if json.Unmarshal(b, &dep) != nil || catalog.ValidID(dep.ID) != nil {
 		return errors.New("API returned a deployment without an ID")
 	}
 	fmt.Fprintf(errOut, "Deployment %s queued; following its log (Ctrl-C stops following, not the deployment).\n", dep.ID)

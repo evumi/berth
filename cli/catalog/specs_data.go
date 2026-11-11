@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import (
 	"errors"
@@ -21,7 +21,7 @@ var dataSpecs = []*spec{
 			}
 			return nil
 		}},
-	{name: "database ca", use: "Public TLS certificate of external access (PEM); 404 publicly_trusted when tls_issuer is platform (no CA to pin)", method: "GET", path: svcP + "/external-access/ca.pem", scope: "services:read", out: outText},
+	{name: "database ca", use: "Public TLS certificate of external access (PEM); 404 publicly_trusted when tls_issuer is platform (no CA to pin)", method: "GET", path: svcP + "/external-access/ca.pem", scope: "services:read", out: OutText},
 	{name: "database external-dns-check", use: "Compare the platform hostname's DNS answer with the database's node (tls_issuer: platform only)", method: "POST", path: svcP + "/external-access/dns-check", scope: "services:write"},
 	{name: "database members", use: "Replicated database members", method: "GET", path: svcP + "/members", scope: "services:read", query: []qparam{envQuery}},
 	{name: "database browse", use: "Browse a table or collection (scope databases:read)", method: "POST", path: svcP + "/data", scope: "databases:read", emptyObject: true, query: []qparam{envQuery},
@@ -44,7 +44,7 @@ var dataSpecs = []*spec{
 	{name: "cron run", use: "Run a job now", method: "POST", path: projP + "/cron/jobs/{job}/run", scope: "services:write", emptyObject: true, body: []field{str("env", "environment_id", "Environment (default production)")}},
 	{name: "cron runs", use: "Runs of a job, newest first", method: "GET", path: projP + "/cron/jobs/{job}/runs", scope: "services:read", query: []qparam{envQuery, q("limit", "limit", "1-50")}},
 	{name: "cron run-get", use: "One run", method: "GET", path: projP + "/cron/runs/{run}", scope: "services:read"},
-	{name: "cron run-log", use: "A run's output (text)", method: "GET", path: projP + "/cron/runs/{run}/log", scope: "logs:read", out: outText},
+	{name: "cron run-log", use: "A run's output (text)", method: "GET", path: projP + "/cron/runs/{run}/log", scope: "logs:read", out: OutText},
 	{name: "cron run-cancel", use: "Cancel a queued or running run", method: "POST", path: projP + "/cron/runs/{run}/cancel", scope: "services:write"},
 	{name: "cron schedule", use: "Next times of a schedule expression", method: "GET", path: projP + "/cron/schedule", scope: "services:read", query: []qparam{q("expr", "expr", "Schedule expression"), q("count", "count", "1-10")}},
 

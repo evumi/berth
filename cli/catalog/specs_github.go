@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import "errors"
 
@@ -26,9 +26,9 @@ var githubSpecs = []*spec{
 	{name: "https get", use: "Organization HTTPS: DNS providers (own and platform-shared) and certificate requests", method: "GET", path: orgP + "/https/", scope: "projects:read"},
 	{name: "https provider-set", use: "Add or edit an organization DNS provider (owner)", method: "PUT", path: orgP + "/https/providers", scope: "org:admin", dataFile: true,
 		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"),
-			str("token", "token", "API token (Cloudflare; prefer --token-file)"), str("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
+			str("token", "token", "API token (Cloudflare; prefer --token-file)"), file("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
 			str("key-id", "key_id", "Key ID (AliDNS/DNSPod)"),
-			str("key-secret", "key_secret", "Key secret (AliDNS/DNSPod; prefer --key-secret-file)"), str("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)")},
+			str("key-secret", "key_secret", "Key secret (AliDNS/DNSPod; prefer --key-secret-file)"), file("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)")},
 		before: httpsProviderCredentialFiles},
 	{name: "https provider-test", use: "Read-only check of a provider's credentials (not for a platform-shared provider)", method: "POST", path: orgP + "/https/providers/{provider}/test", scope: "org:admin"},
 	{name: "https request", use: "Request certificates; omit --provider to match by DNS zone (422 no_provider_for_zone / ambiguous_provider)", method: "POST", path: orgP + "/https/certificates", scope: "org:admin",
@@ -63,21 +63,21 @@ var githubSpecs = []*spec{
 func httpsProviderCredentialFiles(in *invocation) error {
 	scratch, _ := in.body["_"].(map[string]any)
 	delete(in.body, "_")
-	if f, ok := scratch["token-file"].(string); ok && f != "" {
+	if f, ok := scratch["token-file"]; ok {
 		if in.body["token"] != nil {
 			return errors.New("--token and --token-file are exclusive")
 		}
-		v, err := readValueFile(f)
+		v, err := load(f, "token-file")
 		if err != nil {
 			return err
 		}
 		in.body["token"] = v
 	}
-	if f, ok := scratch["key-secret-file"].(string); ok && f != "" {
+	if f, ok := scratch["key-secret-file"]; ok {
 		if in.body["key_secret"] != nil {
 			return errors.New("--key-secret and --key-secret-file are exclusive")
 		}
-		v, err := readValueFile(f)
+		v, err := load(f, "key-secret-file")
 		if err != nil {
 			return err
 		}

@@ -110,6 +110,11 @@ func (m *Middleware) LoadUser(next http.Handler) http.Handler {
 				m.fail(w, r, err)
 				return
 			}
+			// An MCP grant must not become a general API token (RFC 8707 audience).
+			if b.Resource == store.OAuthResourceMCP && !IsInternalDispatch(r.Context()) {
+				m.fail(w, r, ErrWrongAudience)
+				return
+			}
 			next.ServeHTTP(w, r.WithContext(WithBearer(r.Context(), b)))
 			return
 		}

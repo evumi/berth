@@ -983,6 +983,7 @@ export const notifications: NotificationSettings = {
     { id: 'nch_mail', kind: 'email', target: 'ops@harbor.dev', events: ['node.offline', 'certificate.expiring', 'certificate.failed', 'uptime.down', 'service.health_failing'], created_at: ago(60 * 24 * 7), updated_at: ago(60 * 24 * 7) },
     { id: 'nch_hook', kind: 'webhook', secret_last4: 'e91c', events: [], created_at: ago(60 * 24 * 2), updated_at: ago(60 * 24 * 2) },
     { id: 'nch_feishu', kind: 'feishu', secret_last4: 'b7Kd', events: ['deployment.failed', 'service.http_errors', 'uptime.down'], created_at: ago(60 * 24), updated_at: ago(60 * 24) },
+    { id: 'nch_tg', kind: 'telegram', target: '5730421986', secret_last4: 'Wq3Z', format: 'widget', events: ['deployment.failed', 'deployment.live', 'service.cpu_high'], created_at: ago(60 * 5), updated_at: ago(60 * 5) },
   ],
 }
 

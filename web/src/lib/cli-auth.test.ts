@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  agentSnippet,
   approvalBody,
   cliAuthorizeSearch,
   defaultOrgs,
@@ -7,6 +8,9 @@ import {
   defaultTtl,
   groupScopes,
   highRiskState,
+  isMcpGrant,
+  isThirdParty,
+  mcpUrl,
   normalizeUserCode,
   presetOf,
   readOnlyScopes,
@@ -28,6 +32,7 @@ const view = (over: Partial<CliAuthView> = {}, requested: string[] = []): CliAut
     created_at: '2026-10-30T00:00:00Z', expires_at: '2026-10-30T00:10:00Z',
   },
   client_name: 'Berth CLI',
+  client: { id: 'berth-cli', name: 'Berth CLI', kind: 'cli', verified: true },
   scopes: [
     sc('account:read', { default: true, read_only: true }),
     sc('org:admin'),
@@ -160,5 +165,36 @@ describe('highRiskState', () => {
     expect(highRiskState({ scopes: ['terminal'], high_risk_expires_at: '2026-10-30T01:00:00Z' }, now)).toBe('active')
     expect(highRiskState({ scopes: ['terminal'], high_risk_expires_at: '2026-10-29T23:00:00Z' }, now)).toBe('expired')
     expect(highRiskState({ scopes: ['terminal'], high_risk_expires_at: null }, now)).toBe('expired')
+  })
+})
+
+describe('third-party clients', () => {
+  it('tells the Berth CLI from MCP clients', () => {
+    expect(isThirdParty(view())).toBe(false)
+    expect(isThirdParty(view({ client: { id: 'bdc_x', name: 'Agent', kind: 'registered', verified: false } }))).toBe(true)
+    expect(isThirdParty(view({ client: { id: 'https://a.example/c.json', name: 'A', kind: 'metadata', verified: true, host: 'a.example' } }))).toBe(true)
+    expect(isMcpGrant({ client_kind: 'cli' })).toBe(false)
+    expect(isMcpGrant({ client_kind: 'metadata' })).toBe(true)
+  })
+})
+
+describe('agent setup', () => {
+  const panel = 'https://berth.example.com/'
+  it('names the /mcp URL without a doubled slash', () => {
+    expect(mcpUrl(panel)).toBe('https://berth.example.com/mcp')
+  })
+  it.each([
+    ['claude', 'remote', 'claude mcp add --transport http berth https://berth.example.com/mcp'],
+    ['claude', 'local', 'claude mcp add berth -- berth mcp --panel https://berth.example.com'],
+    ['codex', 'remote', '[mcp_servers.berth]\nurl = "https://berth.example.com/mcp"'],
+    ['codex', 'local', '[mcp_servers.berth]\ncommand = "berth"\nargs = ["mcp", "--panel", "https://berth.example.com"]'],
+  ] as const)('%s %s', (client, mode, code) => {
+    expect(agentSnippet(client, mode, panel).code).toBe(code)
+  })
+  it('writes valid Cursor JSON', () => {
+    expect(JSON.parse(agentSnippet('cursor', 'remote', panel).code)).toEqual({ mcpServers: { berth: { url: 'https://berth.example.com/mcp' } } })
+    expect(JSON.parse(agentSnippet('cursor', 'local', panel).code)).toEqual({
+      mcpServers: { berth: { command: 'berth', args: ['mcp', '--panel', 'https://berth.example.com'] } },
+    })
   })
 })

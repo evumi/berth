@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import "errors"
 
@@ -73,9 +73,9 @@ var platformSpecs = []*spec{
 	{name: "platform https-records", use: "Platform certificate records", method: "GET", path: "/platform/https/records", scope: "platform:admin"},
 	{name: "platform https-provider-set", use: "Add or edit a platform DNS provider, and its organization shares", method: "PUT", path: "/platform/https/providers", scope: "platform:admin", dataFile: true,
 		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"),
-			str("token", "token", "API token (prefer --token-file)"), str("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
+			str("token", "token", "API token (prefer --token-file)"), file("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
 			str("key-id", "key_id", "Key ID"),
-			str("key-secret", "key_secret", "Key secret (prefer --key-secret-file)"), str("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)"),
+			str("key-secret", "key_secret", "Key secret (prefer --key-secret-file)"), file("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)"),
 			list("shared-orgs", "shared_org_ids", "Organization IDs this provider is shared with, whole-list replace (comma-separated; omit to keep, empty revokes every share)")},
 		before: httpsProviderCredentialFiles},
 	{name: "platform https-default-provider", use: "Select the default DNS provider", method: "PUT", path: "/platform/https/default-provider", scope: "platform:admin", body: []field{req("provider", "provider_id", "Provider ID")}},

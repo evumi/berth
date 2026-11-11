@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 import "errors"
 
@@ -42,16 +42,22 @@ func req(flag, key, usage string) field {
 	return field{flag: flag, key: key, usage: usage, required: true}
 }
 func num(flag, key, usage string) field {
-	return field{flag: flag, key: key, usage: usage, kind: kindInt}
+	return field{flag: flag, key: key, usage: usage, kind: KindInt}
 }
 func boolean(flag, key, usage string) field {
-	return field{flag: flag, key: key, usage: usage, kind: kindBool}
+	return field{flag: flag, key: key, usage: usage, kind: KindBool}
 }
 func raw(flag, key, usage string) field {
-	return field{flag: flag, key: key, usage: usage, kind: kindJSON}
+	return field{flag: flag, key: key, usage: usage, kind: KindJSON}
 }
 func list(flag, key, usage string) field {
-	return field{flag: flag, key: key, usage: usage, kind: kindList}
+	return field{flag: flag, key: key, usage: usage, kind: KindList}
+}
+
+// file is a CLI flag naming a file whose content the CLI reads; other clients pass the value
+// through the matching value parameter instead.
+func file(flag, key, usage string) field {
+	return field{flag: flag, key: key, usage: usage, file: true}
 }
 
 const (

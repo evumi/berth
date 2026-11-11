@@ -13,8 +13,11 @@ type OAuthGrant struct {
 	UserID     string
 	ClientID   string
 	DeviceName string
-	Scopes     []string
-	OrgIDs     []string
+	// Resource is the RFC 8707 audience: "" for the CLI and the /api/v1 API, OAuthResourceMCP
+	// for a grant that only the /mcp endpoint accepts.
+	Resource string
+	Scopes   []string
+	OrgIDs   []string
 	// HighRiskExpiresAt ends the grant's high-risk scopes; the others keep working. Zero: the
 	// grant has none.
 	HighRiskExpiresAt time.Time
@@ -23,8 +26,23 @@ type OAuthGrant struct {
 	RevokedAt         time.Time
 }
 
+// OAuthResourceMCP is the audience of grants made for remote MCP clients.
+const OAuthResourceMCP = "mcp"
+
 // HasOrg reports whether the grant covers orgID.
 func (g *OAuthGrant) HasOrg(orgID string) bool { return slices.Contains(g.OrgIDs, orgID) }
+
+// OAuthClient is a client that registered itself with dynamic client registration
+// (RFC 7591). It is public: PKCE, no secret.
+type OAuthClient struct {
+	ID           string
+	Name         string
+	ClientURI    string
+	RedirectURIs []string
+	CreatedIP    string
+	CreatedAt    time.Time
+	LastUsedAt   time.Time
+}
 
 // OAuthTokenKind is "access" or "refresh".
 type OAuthTokenKind string
@@ -71,4 +89,12 @@ type OAuthSystemStore interface {
 	DeleteOAuthToken(ctx context.Context, hash []byte) error
 	// PurgeOAuthTokens deletes tokens that expired before t and returns how many.
 	PurgeOAuthTokens(ctx context.Context, before time.Time) (int64, error)
+
+	// CreateOAuthClient registers a client (core.ErrQuotaExceeded once max clients exist).
+	CreateOAuthClient(ctx context.Context, c *OAuthClient, max int) error
+	// OAuthClient loads a registered client (core.ErrNotFound).
+	OAuthClient(ctx context.Context, id string) (*OAuthClient, error)
+	TouchOAuthClient(ctx context.Context, id string, at time.Time) error
+	// PurgeOAuthClients deletes clients last used (or, never used, created) before t.
+	PurgeOAuthClients(ctx context.Context, before time.Time) (int64, error)
 }

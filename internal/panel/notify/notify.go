@@ -511,6 +511,8 @@ type WebhookPayload struct {
 	Title     string    `json:"title"`
 	Message   string    `json:"message"`
 	At        time.Time `json:"at"`
+	// Test is true for a sample sent with "Send test"; receivers should not act on it.
+	Test bool `json:"test,omitempty"`
 }
 
 // Sign returns the X-Berth-Signature value: hex HMAC-SHA256 over "<timestamp>.<body>".
@@ -528,15 +530,19 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		now := n.cfg.Now().UTC()
 		p := WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
 			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, State: e.State, IncidentID: e.IncidentID,
-			RuleID: e.RuleID, Title: title, Message: text, At: now}
+			RuleID: e.RuleID, Title: title, Message: text, At: now, Test: e.Test}
 		if e.State != "" { // alert rule events
 			p.Value, p.Threshold = &e.Value, &e.Threshold
 		}
 		body, _ := json.Marshal(p)
 		ts := strconv.FormatInt(now.Unix(), 10)
-		return n.post(ctx, sec.URL, body, map[string]string{
+		h := map[string]string{
 			"X-Berth-Event": e.Kind, "X-Berth-Timestamp": ts, "X-Berth-Signature": Sign(sec.SigningSecret, ts, body),
-		})
+		}
+		if e.Test {
+			h["X-Berth-Test"] = "1"
+		}
+		return n.post(ctx, sec.URL, body, h)
 	case "slack":
 		body, _ := json.Marshal(map[string]string{"text": "*" + title + "*\n" + text})
 		return n.post(ctx, sec.URL, body, nil)

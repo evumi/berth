@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/evumi/berth/cli/catalog"
 )
 
 // send performs one authenticated API request and returns the response. The caller owns the
@@ -69,7 +71,7 @@ func checkPath(path string) error {
 func apiError(res *http.Response, b []byte, token string) error {
 	// Only the panel's JSON error envelope is safe to display. Proxy pages and unknown
 	// response formats must not become terminal output.
-	if detail := panelError(res.Header.Get("Content-Type"), b); detail != "" {
+	if detail := catalog.PanelError(res.Header.Get("Content-Type"), b); detail != "" {
 		detail = strings.ReplaceAll(detail, token, "[redacted]")
 		if ra := res.Header.Get("Retry-After"); ra != "" && res.StatusCode == 429 {
 			detail += fmt.Sprintf(" (retry after %ss)", ra)

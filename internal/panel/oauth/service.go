@@ -52,8 +52,13 @@ type Config struct {
 	MasterKey []byte
 	// PanelURL is the panel's current base URL (panelurl.Provider.URL).
 	PanelURL func() string
-	Now      func() time.Time
-	Log      *slog.Logger
+	// DCR turns on dynamic client registration at Path+RegisterPath.
+	DCR bool
+	// MetadataClient fetches client metadata documents (nil: MetadataHTTPClient). Tests
+	// pass one that reaches loopback.
+	MetadataClient *http.Client
+	Now            func() time.Time
+	Log            *slog.Logger
 }
 
 type Service struct {
@@ -65,6 +70,10 @@ type Service struct {
 	key      *signingKey
 	crypto   *tokenCrypto
 	provider *op.Provider
+	dcr      bool
+	clients  *clientRegistry
+	// registrations limits client registrations per IP.
+	registrations *windowLimiter
 
 	touchMu sync.Mutex
 	touched map[string]time.Time
@@ -82,10 +91,13 @@ func New(cfg Config) (*Service, error) {
 		key:      newSigningKey(cfg.MasterKey),
 		crypto:   newTokenCrypto(cfg.MasterKey),
 		touched:  map[string]time.Time{},
+		dcr:      cfg.DCR,
 	}
 	if s.now == nil {
 		s.now = time.Now
 	}
+	s.clients = newClientRegistry(cfg.Store, cfg.MetadataClient, s.now)
+	s.registrations = newWindowLimiter(registerPerIP, registerWindow, s.now)
 	if s.log == nil {
 		s.log = slog.Default()
 	}
@@ -115,7 +127,7 @@ func New(cfg Config) (*Service, error) {
 			op.NewEndpoint("revoke"), op.NewEndpoint("end_session"), op.NewEndpoint("keys")),
 		op.WithCustomIntrospectionEndpoint(op.NewEndpoint("introspect")),
 		op.WithCustomDeviceAuthorizationEndpoint(op.NewEndpoint("device_authorization")),
-		op.WithHttpInterceptors(originInterceptor),
+		op.WithHttpInterceptors(s.interceptor),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("oauth provider: %w", err)
@@ -127,9 +139,63 @@ func New(cfg Config) (*Service, error) {
 // Issuer is the panel's current URL + Path; it follows panel domain changes.
 func (s *Service) Issuer() string { return strings.TrimSuffix(s.panelURL(), "/") + Path }
 
-// Handler serves discovery, authorize, token, device_authorization, userinfo, revoke and keys.
-// Mount it at Path + "/".
-func (s *Service) Handler() http.Handler { return http.StripPrefix(Path, s.provider) }
+// Handler serves discovery, authorize, token, device_authorization, userinfo, revoke, keys
+// and register. Mount it at Path + "/".
+func (s *Service) Handler() http.Handler {
+	return http.StripPrefix(Path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case RegisterPath:
+			s.register(w, r)
+			return
+		case "/.well-known/openid-configuration", "/.well-known/oauth-authorization-server":
+			s.serveDiscovery(w, r)
+			return
+		case "/token", "/revoke":
+			// Browser-based MCP clients exchange codes from their own origin.
+			corsOpen(w)
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		s.provider.ServeHTTP(w, r)
+	}))
+}
+
+// MCPPath is where the panel serves MCP; the panel URL + MCPPath is the only resource
+// (RFC 8707) a token can be bound to.
+const MCPPath = "/mcp"
+
+// MCPResource is the resource identifier of the panel's /mcp endpoint.
+func (s *Service) MCPResource() string { return strings.TrimSuffix(s.panelURL(), "/") + MCPPath }
+
+// ClientInfo describes a client for the consent page and the list of authorized clients. It
+// never fetches: a metadata document client not in the cache is named by its host.
+func (s *Service) ClientInfo(ctx context.Context, clientID string) ClientInfo {
+	return s.clients.info(ctx, clientID)
+}
+
+// resourceFor maps the RFC 8707 resource parameters of a request to a grant audience. The
+// CLI may omit it (a general API grant); a third-party client must name /mcp, so it can never
+// get a token /api/v1 accepts.
+func (s *Service) resourceFor(clientID string, requested []string) (string, error) {
+	switch len(requested) {
+	case 0:
+		if IsThirdParty(clientID) {
+			return "", errInvalidTarget("resource=" + s.MCPResource() + " is required")
+		}
+		return "", nil
+	case 1:
+		if strings.TrimSuffix(requested[0], "/") == s.MCPResource() {
+			return store.OAuthResourceMCP, nil
+		}
+	}
+	return "", errInvalidTarget("the only resource this server issues tokens for is " + s.MCPResource())
+}
+
+func errInvalidTarget(desc string) *oidc.Error {
+	return &oidc.Error{ErrorType: oidc.InvalidTarget, Description: desc}
+}
 
 // Run purges expired tokens until ctx ends.
 func (s *Service) Run(ctx context.Context) {
@@ -141,6 +207,11 @@ func (s *Service) Run(ctx context.Context) {
 		} else if n > 0 {
 			s.log.InfoContext(ctx, "purged oauth tokens", "count", n)
 		}
+		if n, err := s.store.PurgeOAuthClients(ctx, s.now().Add(-clientUnusedAfter)); err != nil && ctx.Err() == nil {
+			s.log.ErrorContext(ctx, "purge oauth clients", "err", err)
+		} else if n > 0 {
+			s.log.InfoContext(ctx, "purged unused oauth clients", "count", n)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -149,17 +220,48 @@ func (s *Service) Run(ctx context.Context) {
 	}
 }
 
-func originInterceptor(next http.Handler) http.Handler {
+// interceptor runs in front of op. It records who is asking (the consent page shows it) and
+// the RFC 8707 resource parameters, which op does not read. A third-party authorize request
+// without a scope gets the MCP defaults (op refuses an empty scope) and always offline_access,
+// so it receives a refresh token.
+func (s *Service) interceptor(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		o := Origin{IP: auth.ClientIP(r), UserAgent: clip(r.UserAgent(), 200)}
+		var resource []string
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/device_authorization") && r.Method == http.MethodPost:
 			o.DeviceName = SanitizeDeviceName(r.PostFormValue("device_name"))
 		case strings.HasSuffix(r.URL.Path, "/authorize"):
-			o.DeviceName = SanitizeDeviceName(r.URL.Query().Get("device_name"))
+			if err := r.ParseForm(); err == nil {
+				o.DeviceName = SanitizeDeviceName(r.Form.Get("device_name"))
+				resource = r.Form["resource"]
+				if id := r.Form.Get("client_id"); id != "" && IsThirdParty(id) {
+					scopes := strings.Fields(r.Form.Get("scope"))
+					if len(catalogScopes(scopes)) == 0 {
+						scopes = append(scopes, MCPDefaultScopes()...)
+					}
+					if !slices.Contains(scopes, oidc.ScopeOfflineAccess) {
+						scopes = append(scopes, oidc.ScopeOfflineAccess)
+					}
+					r.Form.Set("scope", strings.Join(scopes, " "))
+				}
+			}
+		case strings.HasSuffix(r.URL.Path, "/token") && r.Method == http.MethodPost:
+			if err := r.ParseForm(); err == nil {
+				resource = r.PostForm["resource"]
+			}
 		}
-		next.ServeHTTP(w, r.WithContext(withOrigin(r.Context(), o)))
+		ctx := withOrigin(r.Context(), o)
+		ctx = context.WithValue(ctx, resourceKey{}, slices.Clone(resource))
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+type resourceKey struct{}
+
+func resourcesFrom(ctx context.Context) []string {
+	v, _ := ctx.Value(resourceKey{}).([]string)
+	return v
 }
 
 func clip(s string, n int) string {
@@ -200,6 +302,8 @@ func (e *InputError) Error() string { return e.Field + ": " + e.Message }
 // the user is a member of every org, may grant platform:admin and re-entered the password
 // for step-up scopes.
 type Approval struct {
+	// ClientID is the client asking; Approve takes it from the pending request.
+	ClientID    string
 	UserID      string
 	OrgIDs      []string
 	Scopes      []string
@@ -224,6 +328,9 @@ func NormalizeApproval(a Approval, now time.Time) (scopes, orgs []string, highRi
 		if !ok {
 			return nil, nil, time.Time{}, &InputError{Field: "scopes", Message: "unknown scope " + name}
 		}
+		if a.ClientID != "" && !GrantableTo(a.ClientID, name) {
+			return nil, nil, time.Time{}, &InputError{Field: "scopes", Message: name + " cannot be granted to this client"}
+		}
 		if !slices.Contains(scopes, name) {
 			scopes = append(scopes, name)
 		}
@@ -241,12 +348,17 @@ func NormalizeApproval(a Approval, now time.Time) (scopes, orgs []string, highRi
 		return nil, nil, time.Time{}, &InputError{Field: "orgs", Message: "choose at least one organization"}
 	}
 	if highRisk {
+		ttls := HighRiskTTLsFor(a.ClientID)
 		ttl := a.HighRiskTTL
 		if ttl == 0 {
-			ttl = DefaultHighRiskTTL
+			ttl = ttls[len(ttls)-1]
 		}
-		if !slices.Contains(HighRiskTTLs, ttl) {
-			return nil, nil, time.Time{}, &InputError{Field: "high_risk_ttl", Message: "must be 1h, 24h or 168h"}
+		if !slices.Contains(ttls, ttl) {
+			msg := "must be 1h, 24h or 168h"
+			if IsThirdParty(a.ClientID) && a.ClientID != "" {
+				msg = "must be 1h or 24h for this client"
+			}
+			return nil, nil, time.Time{}, &InputError{Field: "high_risk_ttl", Message: msg}
 		}
 		highRiskExpires = now.Add(ttl)
 	}
@@ -256,19 +368,24 @@ func NormalizeApproval(a Approval, now time.Time) (scopes, orgs []string, highRi
 // Approve creates the grant and lets the waiting client finish signing in.
 func (s *Service) Approve(ctx context.Context, id string, a Approval) (*Approved, error) {
 	t := s.now()
-	scopes, orgs, hrExp, err := NormalizeApproval(a, t)
+	p, err := s.pending.beginApproval(id)
 	if err != nil {
 		return nil, err
 	}
-	p, err := s.pending.beginApproval(id)
+	a.ClientID = p.ClientID
+	scopes, orgs, hrExp, err := NormalizeApproval(a, t)
 	if err != nil {
+		s.pending.abortApproval(id)
 		return nil, err
 	}
 	name := SanitizeDeviceName(a.DeviceName)
 	if name == "" {
 		name = p.Origin.DeviceName
 	}
-	g := &store.OAuthGrant{UserID: a.UserID, ClientID: p.ClientID, DeviceName: name, Scopes: scopes, OrgIDs: orgs,
+	if name == "" && IsThirdParty(p.ClientID) {
+		name = s.ClientInfo(ctx, p.ClientID).Name
+	}
+	g := &store.OAuthGrant{UserID: a.UserID, ClientID: p.ClientID, DeviceName: name, Resource: p.Resource, Scopes: scopes, OrgIDs: orgs,
 		HighRiskExpiresAt: hrExp, CreatedAt: t}
 	if err := s.store.CreateOAuthGrant(ctx, g); err != nil {
 		s.pending.abortApproval(id)
@@ -320,7 +437,7 @@ func (s *Service) AuthenticateBearer(ctx context.Context, token string) (*auth.B
 		return nil, notFoundAs(err, errBadToken)
 	}
 	s.touch(ctx, g.ID, t)
-	return &auth.Bearer{User: u, GrantID: g.ID, OrgIDs: g.OrgIDs, Scopes: EffectiveScopes(g, t)}, nil
+	return &auth.Bearer{User: u, GrantID: g.ID, ClientID: g.ClientID, Resource: g.Resource, OrgIDs: g.OrgIDs, Scopes: EffectiveScopes(g, t)}, nil
 }
 
 func notFoundAs(err, as error) error {
@@ -362,6 +479,25 @@ func (s *Service) touch(ctx context.Context, grantID string, t time.Time) {
 	}
 	if err := s.store.TouchOAuthGrant(ctx, grantID, t); err != nil && !errors.Is(err, core.ErrNotFound) {
 		s.log.WarnContext(ctx, "touch oauth grant", "err", err)
+	}
+}
+
+// touchClient keeps a registered client in use, so the 30-day cleanup leaves it alone.
+func (s *Service) touchClient(ctx context.Context, id string) {
+	t := s.now()
+	key := "client:" + id
+	s.touchMu.Lock()
+	last, ok := s.touched[key]
+	due := !ok || t.Sub(last) >= time.Hour
+	if due {
+		s.touched[key] = t
+	}
+	s.touchMu.Unlock()
+	if !due {
+		return
+	}
+	if err := s.store.TouchOAuthClient(ctx, id, t); err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.log.WarnContext(ctx, "touch oauth client", "err", err)
 	}
 }
 

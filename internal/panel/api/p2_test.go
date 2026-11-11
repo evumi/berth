@@ -406,3 +406,47 @@ func TestTemplateInstallPreservesBindingConflict(t *testing.T) {
 		t.Fatalf("binding error misreported: %d %s", r.status, r.body)
 	}
 }
+
+// "Send test": owner only, scoped to the org, secrets never in the answer, throttled.
+func TestNotificationTestAPI(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	c := w.owner
+	path := "/orgs/" + w.orgA + "/notifications"
+	var st notify.Settings
+	c.must(200, "PUT", path, map[string]any{"language": "en", "items": []map[string]any{
+		// The harness refuses private targets: the send fails with a scrubbed reason.
+		{"kind": "webhook", "url": "https://127.0.0.1:9/hook?token=webhook-secret-token", "signing_secret": "signing-secret-0123456789"},
+	}}, &st)
+	test := path + "/" + st.Items[0].ID + "/test"
+	member := h.login("member@example.com", "member password")
+	member.must(403, "POST", test, map[string]any{"event": "deployment.failed"}, nil)
+	c.must(404, "POST", path+"/nch_nope/test", map[string]any{"event": "deployment.failed"}, nil)
+	c.must(422, "POST", test, map[string]any{"event": "nope"}, nil)
+	c.must(422, "POST", test, map[string]any{"event": "service.http_errors", "state": "closed"}, nil)
+	c.must(422, "POST", test, map[string]any{"event": "deployment.live", "format": "widget"}, nil)
+	var res notify.TestResult
+	r := c.must(200, "POST", test, map[string]any{"event": "service.http_errors", "state": "resolved"}, &res)
+	if res.OK || res.Error == "" || !res.Subscribed || strings.Contains(string(r.body), "webhook-secret-token") {
+		t.Fatalf("result %s", r.body)
+	}
+	if r := member.do("POST", "/orgs/org_someoneelse/notifications/"+st.Items[0].ID+"/test", map[string]any{"event": "deployment.failed"}); r.status == 200 {
+		t.Fatalf("tested a channel of another org: %d", r.status)
+	}
+	l, err := h.db.Org(w.orgA).AuditLog(context.Background(), 20, store.AuditCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range l {
+		found = found || e.Action == "notifications.test"
+	}
+	if !found {
+		t.Fatal("no audit record")
+	}
+	for i := 0; i < 10; i++ {
+		if r := c.do("POST", test, map[string]any{"event": "deployment.failed"}); r.status == 429 {
+			return
+		}
+	}
+	t.Fatal("never throttled")
+}

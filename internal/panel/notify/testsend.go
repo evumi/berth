@@ -1,0 +1,282 @@
+package notify
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+// Test sends: one sample event to one saved channel, right away, so an owner can tell whether
+// the channel works after configuring it. A test never touches real state: no Telegram card is
+// recorded or edited, and nothing is retried in the background.
+
+// TestInput picks the sample. State applies to alert events (firing by default). Format
+// overrides a Telegram channel's format for this send only, so both kinds can be tried.
+type TestInput struct {
+	Event  string `json:"event"`
+	State  string `json:"state,omitempty"`
+	Format string `json:"format,omitempty"`
+}
+
+// TestResult says how the test went. A delivery failure is a result, not an API error: Error
+// is the target's answer with the channel's secrets scrubbed.
+type TestResult struct {
+	OK bool `json:"ok"`
+	// DeliveredAs is "text" or "widget" for Telegram.
+	DeliveredAs string `json:"delivered_as,omitempty"`
+	// Subscribed is false when the channel does not normally receive this event.
+	Subscribed bool `json:"subscribed"`
+	// Fallback says why a Telegram widget went out as text: FallbackPrivateOnly (the target is
+	// a group or channel) or FallbackRefused (Telegram refused the widget; Detail says why).
+	Fallback string `json:"fallback,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// Fallback reasons of TestResult.
+const (
+	FallbackPrivateOnly = "private_only"
+	FallbackRefused     = "widget_refused"
+)
+
+// testTimeout bounds one test send: one attempt, no retries.
+const testTimeout = 20 * time.Second
+
+// alertKind reports whether kind is an alert rule event (it has a firing/resolved state).
+func alertKind(kind string) bool {
+	switch kind {
+	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown:
+		return true
+	}
+	return false
+}
+
+// TestStates lists the alert states a test can simulate.
+var TestStates = []string{StateFiring, StateReminder, StateResolved}
+
+// sampleEvent builds a made-up event of kind in state. It names example objects only and
+// carries no tenant data besides the org id.
+func sampleEvent(orgID, kind, state string) (Event, error) {
+	if !ValidKind(kind) {
+		return Event{}, &InputError{"event", "unknown event " + kind}
+	}
+	e := Event{Kind: kind, OrgID: orgID, Project: "example-project", Service: "example-service", ServiceID: "svc_example", Environment: "production", Test: true}
+	if alertKind(kind) {
+		if state == "" {
+			state = StateFiring
+		}
+		ok := false
+		for _, s := range TestStates {
+			ok = ok || s == state
+		}
+		if !ok {
+			return Event{}, &InputError{"state", "state must be one of " + strings.Join(TestStates, ", ")}
+		}
+		e.State, e.IncidentID, e.RuleID, e.Window = state, "inc_example", "rule_example", 5*time.Minute
+	} else if state != "" {
+		return Event{}, &InputError{"state", "only alert events have a state"}
+	}
+	resolved := state == StateResolved
+	switch kind {
+	case DeploymentLive:
+		e.DeploymentID = "dep_example"
+	case DeploymentFailed:
+		e.DeploymentID, e.Detail = "dep_example", "Instance ins_example failed its health check: GET /health: 500."
+	case CertExpiring:
+		e.Hostname, e.Days = "app.example.com", 7
+	case CertFailed:
+		e.Hostname = "app.example.com"
+	case NodeOffline:
+		e.Node = "node-example"
+	case BackupFailed:
+		e.Service, e.Detail = "example-db", "pg_dump exited with status 1."
+	case ContainerCrashLoop:
+		e.Count, e.Value, e.Threshold = 6, 6, 5
+		if resolved {
+			e.Count, e.Value = 0, 0
+		}
+	case ContainerOOM:
+		e.Value, e.Threshold = 2, 1
+	case HealthFailing:
+		e.Value, e.Threshold = 180, 120
+	case HTTPErrors:
+		e.Value, e.Threshold = 12.4, 5
+		if resolved {
+			e.Value = 0.8
+		}
+	case ServiceCPUHigh, ServiceMemoryHigh:
+		e.Value, e.Threshold = 94.2, 90
+		if resolved {
+			e.Value = 41.5
+		}
+	case NodeDiskHigh:
+		e.Node, e.Value, e.Threshold = "node-example", 91.3, 85
+		if resolved {
+			e.Value = 62
+		}
+	case UptimeDown:
+		e.Monitor, e.Hostname, e.Value = "Example homepage", "app.example.com", 3
+	}
+	return e, nil
+}
+
+// ValidateTestInput checks in without sending anything, so a bad request spends no budget.
+func ValidateTestInput(in TestInput) error {
+	switch in.Format {
+	case "", FormatText, FormatWidget:
+	default:
+		return &InputError{"format", "format must be text or widget"}
+	}
+	_, err := sampleEvent("", in.Event, in.State)
+	return err
+}
+
+// testPrefix marks a test in every channel's title, so nobody mistakes it for an incident.
+func testPrefix(lang string) string {
+	if lang == "en" {
+		return "[Test] "
+	}
+	return "[测试] "
+}
+
+// Test sends a sample event to the org's channel channelID. An unknown channel, or one of
+// another org, is core.ErrNotFound.
+func (n *Notifier) Test(ctx context.Context, orgID, channelID string, in TestInput) (*TestResult, error) {
+	os := n.store.Org(orgID)
+	chans, err := os.NotificationChannels(ctx)
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	for i := range chans {
+		if chans[i].ID == channelID {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("notification channel: %w", core.ErrNotFound)
+	}
+	c := chans[idx]
+	switch in.Format {
+	case "":
+	case FormatText, FormatWidget:
+		if c.Kind != "telegram" {
+			return nil, &InputError{"format", "only telegram channels have a format"}
+		}
+		c.Format = in.Format
+	default:
+		return nil, &InputError{"format", "format must be text or widget"}
+	}
+	e, err := sampleEvent(orgID, in.Event, in.State)
+	if err != nil {
+		return nil, err
+	}
+	lang, err := os.NotifyLanguage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var sec channelSecret
+	if len(c.SecretCipher) > 0 {
+		pt, err := Open(ctx, n.box, orgID, "notify", c.ID, c.SecretCipher, c.SecretNonce)
+		if err != nil {
+			return nil, err
+		}
+		err = json.Unmarshal(pt, &sec)
+		clear(pt)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, testTimeout)
+	defer cancel()
+	title, text := Render(lang, e)
+	if n.Template != nil {
+		title, text = n.Template(ctx, e, lang, title, text)
+	}
+	title = testPrefix(lang) + title
+
+	res := &TestResult{Subscribed: subscribed(c, e.Kind)}
+	if c.Kind == "telegram" {
+		err = n.testTelegram(ctx, c.Target, c.Format, sec, lang, e, title, text, res)
+	} else {
+		err = n.send(ctx, c, sec, lang, e, title, text)
+	}
+	if err != nil {
+		n.log.Info("notification test failed", "org", orgID, "channel", c.ID, "kind", c.Kind, "err", scrubTestError(err.Error(), sec))
+		res.Error = publicTestError(c.Kind, err, sec)
+		return res, nil
+	}
+	res.OK = true
+	return res, nil
+}
+
+// testTelegram sends e as text or as a widget card, like sendTelegram, without recording or
+// editing a card. The card's button is left out: the sample's links lead nowhere.
+func (n *Notifier) testTelegram(ctx context.Context, target, format string, sec channelSecret, lang string, e Event, title, text string, res *TestResult) error {
+	api := strings.TrimRight(n.cfg.TelegramAPI, "/") + "/bot" + sec.BotToken
+	sendText := func() error {
+		res.DeliveredAs = FormatText
+		_, err := n.tg(ctx, api, "sendMessage", map[string]any{"chat_id": target, "text": title + "\n" + text, "disable_web_page_preview": true})
+		return err
+	}
+	if format != FormatWidget {
+		return sendText()
+	}
+	if !privateChat(target) {
+		res.Fallback = FallbackPrivateOnly
+		return sendText()
+	}
+	res.DeliveredAs = FormatWidget
+	_, err := n.tg(ctx, api, "sendWidget", map[string]any{"chat_id": target, "html": widgetHTML, "caption": caption(title, text),
+		"public_data": widgetFor(lang, e, "").encode()})
+	var p permanent
+	if err != nil && errors.As(err, &p) {
+		// Real deliveries fall back to text the same way.
+		res.Fallback, res.Detail = FallbackRefused, scrubTestError(err.Error(), sec)
+		return sendText()
+	}
+	return err
+}
+
+// publicTestError words a failed test for the org owner. The target's own answer (an HTTP
+// status, a chat platform's code and message, Telegram's description) is kept, scrubbed. A
+// network failure becomes a fixed category: the dial error would show the addresses the
+// panel's resolver returns for internal names. Email errors describe the operator's mail
+// relay, not the tenant's channel, so they stay in the log.
+func publicTestError(kind string, err error, sec channelSecret) string {
+	if kind == "email" {
+		return "the email could not be sent; the panel operator can find the reason in the panel log"
+	}
+	msg := err.Error()
+	var te *tgError
+	switch {
+	case errors.As(err, &te), strings.Contains(msg, "target answered"), strings.Contains(msg, " answered "):
+		return scrubTestError(msg, sec)
+	case errors.Is(err, context.DeadlineExceeded), strings.Contains(msg, "timeout"):
+		return "the target did not answer in time"
+	case strings.Contains(msg, "private or local address"):
+		return "the target resolves to a private or local address, which this panel does not send to"
+	case strings.Contains(msg, "no such host"):
+		return "the target's host name does not resolve"
+	case strings.Contains(msg, "connection refused"):
+		return "the target refused the connection"
+	case strings.Contains(msg, "certificate"), strings.Contains(msg, "tls:"):
+		return "the TLS handshake with the target failed"
+	case strings.Contains(msg, "invalid target URL"):
+		return "the target URL is not valid"
+	}
+	return "the target could not be reached"
+}
+
+// scrubTestError keeps every secret of the channel out of an error shown to the owner.
+func scrubTestError(msg string, sec channelSecret) string {
+	if sec.BotToken != "" {
+		msg = strings.ReplaceAll(msg, sec.BotToken, "***")
+	}
+	return scrubSecrets(msg, sec)
+}

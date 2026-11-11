@@ -112,6 +112,7 @@ type config struct {
 	queuePerDay    int           // queue messages and alarms per environment and day (capabilities)
 	disaster       disasterFlags // encrypted control-plane recovery archives
 	logs           logFlags      // runtime log history and log drains (runtimelogs.go)
+	mcp            mcpFlags      // remote MCP endpoint (mcp.go)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -291,6 +292,7 @@ func main() {
 	c.update.register()
 	c.panelDomain.register()
 	c.logs.register() // runtime log history and log drains (owner: logs)
+	c.mcp.register()  // remote MCP endpoint (owner: panel-core)
 	c.disaster.register(flag.CommandLine)
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
@@ -510,7 +512,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	deviceKey := auth.DeviceKey(kek) // known-device login cookies (panel-core)
 	// --- panel-core: CLI sign-in (OpenID Provider, ARCHITECTURE §20) ---
 	// Its signing and code keys are derived from the master key, so they need it before clear.
-	cliAuth, cliAuthErr := oauth.New(oauth.Config{Store: db.System(), MasterKey: kek, PanelURL: pu.URL, Log: log.With("component", "oauth")})
+	cliAuth, cliAuthErr := oauth.New(oauth.Config{Store: db.System(), MasterKey: kek, PanelURL: pu.URL,
+		DCR: c.mcp.enabled && c.mcp.dcr, Log: log.With("component", "oauth")})
 	// --- end panel-core ---
 	clear(kek)
 	if cliAuthErr != nil {
@@ -973,7 +976,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if remoteBuilds != nil {
 		mux.Handle("/api/v1/builds/callback", remoteBuilds.Handler())
 	}
-	mux.Handle("/api/", api.New(api.Deps{
+	apiHandler := api.New(api.Deps{
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
@@ -1027,8 +1030,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		// ---- deployment regions (owner: api/placement) ----
 		Regions: sched,
 		// ---- end deployment regions ----
-	}))
-	mux.Handle(oauth.Path+"/", cliAuth.Handler()) // panel-core: CLI sign-in protocol endpoints
+	})
+	mux.Handle("/api/", apiHandler)
+	mux.Handle(oauth.Path+"/", cliAuth.Handler())                               // panel-core: CLI sign-in protocol endpoints
+	mountMCP(mux, c.mcp, apiHandler, cliAuth, pu, log.With("component", "mcp")) // panel-core: remote MCP
 	mux.Handle(gate.AuthorizePath, previewGate)
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())

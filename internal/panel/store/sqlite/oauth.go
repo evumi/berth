@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -11,13 +12,13 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-const oauthGrantCols = `id, user_id, client_id, device_name, scopes, org_ids, high_risk_expires_at, created_at, last_used_at, revoked_at`
+const oauthGrantCols = `id, user_id, client_id, device_name, resource, scopes, org_ids, high_risk_expires_at, created_at, last_used_at, revoked_at`
 
 func scanOAuthGrant(s scanner) (*store.OAuthGrant, error) {
 	var g store.OAuthGrant
 	var scopes, orgs string
 	var highRisk, created, used, revoked int64
-	if err := s.Scan(&g.ID, &g.UserID, &g.ClientID, &g.DeviceName, &scopes, &orgs, &highRisk, &created, &used, &revoked); err != nil {
+	if err := s.Scan(&g.ID, &g.UserID, &g.ClientID, &g.DeviceName, &g.Resource, &scopes, &orgs, &highRisk, &created, &used, &revoked); err != nil {
 		return nil, err
 	}
 	g.Scopes, g.OrgIDs = strings.Fields(scopes), strings.Fields(orgs)
@@ -29,14 +30,21 @@ func (s *systemStore) CreateOAuthGrant(ctx context.Context, g *store.OAuthGrant)
 	if g.UserID == "" || g.ClientID == "" || len(g.Scopes) == 0 || len(g.OrgIDs) == 0 {
 		return fmt.Errorf("oauth grant: %w", core.ErrInvalid)
 	}
+	switch g.Resource {
+	case "cli":
+		g.Resource = "" // the general audience has one spelling on disk
+	case "", store.OAuthResourceMCP:
+	default:
+		return fmt.Errorf("oauth grant resource: %w", core.ErrInvalid)
+	}
 	if g.ID == "" {
 		g.ID = ids.New("grt")
 	}
 	if g.CreatedAt.IsZero() {
 		g.CreatedAt = now()
 	}
-	_, err := s.d.q.ExecContext(ctx, `INSERT INTO oauth_grants(`+oauthGrantCols+`) VALUES (?,?,?,?,?,?,?,?,0,0)`,
-		g.ID, g.UserID, g.ClientID, g.DeviceName, strings.Join(g.Scopes, " "), strings.Join(g.OrgIDs, " "),
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO oauth_grants(`+oauthGrantCols+`) VALUES (?,?,?,?,?,?,?,?,?,0,0)`,
+		g.ID, g.UserID, g.ClientID, g.DeviceName, g.Resource, strings.Join(g.Scopes, " "), strings.Join(g.OrgIDs, " "),
 		ts(g.HighRiskExpiresAt), ts(g.CreatedAt))
 	return mapErr(err, "oauth grant")
 }
@@ -179,6 +187,61 @@ func (s *systemStore) PurgeOAuthTokens(ctx context.Context, before time.Time) (i
 	res, err := s.d.q.ExecContext(ctx, `DELETE FROM oauth_tokens WHERE expires_at <= ?`, ts(before))
 	if err != nil {
 		return 0, mapErr(err, "oauth tokens")
+	}
+	return res.RowsAffected()
+}
+
+func (s *systemStore) CreateOAuthClient(ctx context.Context, c *store.OAuthClient, max int) error {
+	if c.ID == "" || len(c.RedirectURIs) == 0 {
+		return fmt.Errorf("oauth client: %w", core.ErrInvalid)
+	}
+	uris, err := json.Marshal(c.RedirectURIs)
+	if err != nil {
+		return err
+	}
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = now()
+	}
+	return s.d.atomic(ctx, func(d *DB) error {
+		var n int
+		if err := d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM oauth_clients`).Scan(&n); err != nil {
+			return mapErr(err, "oauth clients")
+		}
+		if max > 0 && n >= max {
+			return fmt.Errorf("oauth clients: %w", core.ErrQuotaExceeded)
+		}
+		_, err := d.q.ExecContext(ctx, `INSERT INTO oauth_clients(id, name, client_uri, redirect_uris, created_ip, created_at, last_used_at)
+			VALUES (?,?,?,?,?,?,0)`, c.ID, c.Name, c.ClientURI, string(uris), c.CreatedIP, ts(c.CreatedAt))
+		return mapErr(err, "oauth client")
+	})
+}
+
+func (s *systemStore) OAuthClient(ctx context.Context, id string) (*store.OAuthClient, error) {
+	var c store.OAuthClient
+	var uris string
+	var created, used int64
+	err := s.d.q.QueryRowContext(ctx, `SELECT id, name, client_uri, redirect_uris, created_ip, created_at, last_used_at
+		FROM oauth_clients WHERE id = ?`, id).Scan(&c.ID, &c.Name, &c.ClientURI, &uris, &c.CreatedIP, &created, &used)
+	if err != nil {
+		return nil, mapErr(err, "oauth client")
+	}
+	if err := json.Unmarshal([]byte(uris), &c.RedirectURIs); err != nil {
+		return nil, fmt.Errorf("oauth client redirect uris: %w", err)
+	}
+	c.CreatedAt, c.LastUsedAt = fromTS(created), fromTS(used)
+	return &c, nil
+}
+
+func (s *systemStore) TouchOAuthClient(ctx context.Context, id string, at time.Time) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE oauth_clients SET last_used_at = ? WHERE id = ?`, ts(at), id)
+	return affected(res, err, "oauth client")
+}
+
+func (s *systemStore) PurgeOAuthClients(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM oauth_clients
+		WHERE (last_used_at != 0 AND last_used_at < ?) OR (last_used_at = 0 AND created_at < ?)`, ts(before), ts(before))
+	if err != nil {
+		return 0, mapErr(err, "oauth clients")
 	}
 	return res.RowsAffected()
 }

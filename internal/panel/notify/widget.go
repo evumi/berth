@@ -232,6 +232,9 @@ func widgetFor(lang string, e Event, link string) widgetData {
 	if link != "" {
 		d.U, d.C = link, w.pick("在 Berth 中查看", "Open in Berth")
 	}
+	if e.Test { // a sample from "Send test" must not pass for an incident
+		d.E = w.pick("测试 · ", "Test · ") + d.E
+	}
 	return d
 }
 

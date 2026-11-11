@@ -8,7 +8,7 @@ import { installLogHistoryMock } from './log-history'
 import { installAlertsMock } from './alerts'
 import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
-import { CHAT_URL_EXAMPLE, isChatKind, signedChatKind, validBotSecret, validChatUrl } from '@/lib/notify'
+import { CHAT_URL_EXAMPLE, isAlertEvent, isChatKind, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installRegionsMock } from './regions'
 import { installAccountsMock } from './accounts'
@@ -25,6 +25,7 @@ import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
+import { NOTIFY_EVENTS } from '@/lib/types'
 import type { ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
@@ -2993,6 +2994,23 @@ on('PUT', '/orgs/:org/notifications', (_m, b) => {
   return json(200, F.notifications)
 })
 
+// "Send test": a canned answer per kind, so the dialog's states can be seen without a chat.
+on('POST', '/orgs/:org/notifications/:channel/test', (m, b) => {
+  const c = F.notifications.items.find((x) => x.id === m[2])
+  if (!c) return err(404, 'not_found', 'notification channel not found')
+  const event = String(b?.event ?? '')
+  if (!(NOTIFY_EVENTS as readonly string[]).includes(event)) return err(422, 'invalid', `unknown event ${event}`, 'event')
+  if (b?.state && !isAlertEvent(event)) return err(422, 'invalid', 'only alert events have a state', 'state')
+  if (b?.format && c.kind !== 'telegram') return err(422, 'invalid', 'only telegram channels have a format', 'format')
+  const subscribed = c.events.length === 0 || c.events.includes(event)
+  if (c.kind === 'webhook') return json(200, { ok: false, subscribed, error: 'dial tcp hooks.example.com:443: i/o timeout' })
+  if (c.kind === 'telegram') {
+    const format = b?.format ?? c.format ?? 'text'
+    if (format === 'widget' && !telegramPrivateChat(c.target ?? '')) return json(200, { ok: true, subscribed, delivered_as: 'text', fallback: 'private_only' })
+    return json(200, { ok: true, subscribed, delivered_as: format })
+  }
+  return json(200, { ok: true, subscribed })
+})
 
 // Probes for the SSE endpoints (src/lib/api.ts asks once with fetch after an EventSource error).
 // Counters the screenshot suite reads to prove nothing retries in a loop.

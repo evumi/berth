@@ -41,7 +41,7 @@ func oauthHarnessClock(t *testing.T) (*harness, *httptest.Server, *testClock) {
 	h := newHarness(t, func(d *Deps) {
 		var err error
 		svc, err = oauth.New(oauth.Config{Store: d.Store.System(), MasterKey: []byte("oauth-api-test-master-key-0123456"),
-			PanelURL: func() string { return op.URL }, Now: clk.now})
+			PanelURL: func() string { return op.URL }, Now: clk.now, DCR: true})
 		if err != nil {
 			t.Fatal(err)
 		}

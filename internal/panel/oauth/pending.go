@@ -39,6 +39,11 @@ type Pending struct {
 	ID       string `json:"id"`
 	Kind     Kind   `json:"kind"`
 	ClientID string `json:"client_id"`
+	// Resource becomes the grant's audience: store.OAuthResourceMCP when the client sent
+	// resource=<panel>/mcp (RFC 8707; required of third-party clients), else "".
+	Resource string `json:"resource,omitempty"`
+	// RedirectURI is where the browser flow returns to.
+	RedirectURI string `json:"redirect_uri,omitempty"`
 	// Scopes are the catalog scopes the client asked for; the user may narrow or widen them.
 	Scopes    []string  `json:"scopes"`
 	UserCode  string    `json:"user_code,omitempty"`
@@ -62,6 +67,7 @@ type authRequest struct {
 	authTime     time.Time
 	done         bool
 	grantID      string
+	resource     string
 }
 
 func (a *authRequest) GetID() string                         { return a.id }
@@ -239,7 +245,7 @@ func (p *pendingStore) addLocked(e *entry) error {
 	return nil
 }
 
-func (p *pendingStore) addAuth(ctx context.Context, req *oidc.AuthRequest) (*authRequest, error) {
+func (p *pendingStore) addAuth(ctx context.Context, req *oidc.AuthRequest, resource string) (*authRequest, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	a := &authRequest{
@@ -250,11 +256,13 @@ func (p *pendingStore) addAuth(ctx context.Context, req *oidc.AuthRequest) (*aut
 		scopes:       slices.Clone(req.Scopes),
 		responseType: req.ResponseType,
 		responseMode: req.ResponseMode,
+		resource:     resource,
 	}
 	if req.CodeChallenge != "" {
 		a.challenge = &oidc.CodeChallenge{Challenge: req.CodeChallenge, Method: req.CodeChallengeMethod}
 	}
-	e := &entry{Pending: Pending{Kind: KindBrowser, ClientID: req.ClientID, Scopes: catalogScopes(req.Scopes), Origin: originFrom(ctx)}, auth: a}
+	e := &entry{Pending: Pending{Kind: KindBrowser, ClientID: req.ClientID, Resource: resource, RedirectURI: req.RedirectURI,
+		Scopes: catalogScopes(req.Scopes), Origin: originFrom(ctx)}, auth: a}
 	if err := p.addLocked(e); err != nil {
 		return nil, err
 	}

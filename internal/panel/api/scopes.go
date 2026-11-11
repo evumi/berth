@@ -113,6 +113,7 @@ var bearerScopes = map[string]string{
 	"PATCH /orgs/{org}/members/{user}":                                                  oauth.ScopeOrgAdmin,
 	"GET /orgs/{org}/notifications":                                                     oauth.ScopeOrgRead,
 	"PUT /orgs/{org}/notifications":                                                     oauth.ScopeOrgAdmin,
+	"POST /orgs/{org}/notifications/{channel}/test":                                     oauth.ScopeOrgAdmin,
 	"GET /orgs/{org}/projects":                                                          oauth.ScopeProjectsRead,
 	"POST /orgs/{org}/projects":                                                         oauth.ScopeProjectsWrite,
 	"DELETE /orgs/{org}/projects/{project}":                                             oauth.ScopeProjectsDelete,
@@ -343,7 +344,18 @@ func (s *server) requireScope(next http.Handler) http.Handler {
 				Message: "the CLI sign-in was not granted " + scope + "; run `berth login` again to grant it"})
 			return
 		}
-		if sc, _ := oauth.LookupScope(scope); sc.HighRisk {
+		sc, _ := oauth.LookupScope(scope)
+		if call, ok := auth.MCPCallFrom(r.Context()); ok && (r.Method != http.MethodGet || sc.HighRisk) {
+			// Changes and high-risk reads made by an MCP tool; never arguments or bodies.
+			meta := map[string]any{"grant_id": b.GrantID, "client_id": b.ClientID, "tool": call.Tool, "command": call.Command,
+				"method": r.Method, "route": pattern}
+			if org := rctx.URLParam("org"); org != "" && b.HasOrg(org) && s.isMember(r, org, b.User.ID) {
+				s.audit(r, s.d.Store.Org(org), "mcp.tool_called", "user:"+b.User.ID, meta)
+			} else {
+				s.log.InfoContext(r.Context(), "mcp tool called", "user", b.User.ID, "grant_id", b.GrantID, "tool", call.Tool, "command", call.Command, "route", r.Method+" "+pattern)
+			}
+		}
+		if sc.HighRisk {
 			// High-risk use is recorded whether or not the handler audits its own action.
 			meta := map[string]any{"grant_id": b.GrantID, "scope": scope, "route": r.Method + " " + pattern}
 			// Only into an org the user still belongs to; RequireMember turns the rest away.

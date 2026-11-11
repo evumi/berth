@@ -1,0 +1,74 @@
+package catalog
+
+import (
+	"encoding/json"
+	"fmt"
+	"mime"
+	"strings"
+)
+
+// Error codes the panel documents with safe English messages (docs/API.md). Anything else is
+// shown as a bare status so a proxy's words never reach the terminal or a model.
+var knownErrorCodes = map[string]bool{
+	"not_found": true, "conflict": true, "invalid": true, "forbidden": true, "unauthorized": true, "quota_exceeded": true,
+	"internal": true, "rate_limited": true, "unavailable": true, "not_implemented": true, "too_large": true, "durability_unknown": true,
+	"storage_unreachable": true, "capability_disabled": true, "read_only": true, "kv_full": true, "confirm_required": true,
+	"write_outcome_unknown": true, "query_timeout": true, "database_permission": true, "database_busy": true,
+	// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
+	"no_provider_for_zone": true, "ambiguous_provider": true, "shared_name_not_owned": true,
+	"certificate_pending": true, "publicly_trusted": true,
+}
+
+// PanelErrorDetail is a documented panel error, safe to show.
+type PanelErrorDetail struct {
+	Code, Message, Field, RequiredScope string
+	// Candidates is set for ambiguous_provider only (docs/DNS-PROVIDERS-AND-DB-TLS.md §3.3):
+	// the DNS provider ids the caller can resubmit with --provider.
+	Candidates []string
+}
+
+// ParsePanelError returns the documented error in a JSON error body, or false for anything
+// else (unknown codes, other media types, a proxy's page).
+func ParsePanelError(contentType string, body []byte) (PanelErrorDetail, bool) {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType != "application/json" {
+		return PanelErrorDetail{}, false
+	}
+	var envelope struct {
+		Error struct {
+			Code          string   `json:"code"`
+			Message       string   `json:"message"`
+			Field         string   `json:"field"`
+			RequiredScope string   `json:"required_scope"`
+			Candidates    []string `json:"candidates"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &envelope) != nil {
+		return PanelErrorDetail{}, false
+	}
+	e := envelope.Error
+	if !knownErrorCodes[e.Code] || e.Message == "" {
+		return PanelErrorDetail{}, false
+	}
+	return PanelErrorDetail{Code: e.Code, Message: e.Message, Field: e.Field, RequiredScope: e.RequiredScope, Candidates: e.Candidates}, true
+}
+
+// PanelError formats a documented panel error as one quoted line, or "" when the body is not
+// one. Control characters are quoted so an error cannot inject terminal escape sequences.
+func PanelError(contentType string, body []byte) string {
+	e, ok := ParsePanelError(contentType, body)
+	if !ok {
+		return ""
+	}
+	detail := e.Code + ": " + e.Message
+	if e.Field != "" {
+		detail += " (field: " + e.Field + ")"
+	}
+	if len(e.Candidates) > 0 {
+		detail += "; candidates: " + strings.Join(e.Candidates, ", ")
+	}
+	if e.RequiredScope != "" {
+		detail += "; sign in again and grant scope " + e.RequiredScope
+	}
+	return fmt.Sprintf("%q", detail)
+}

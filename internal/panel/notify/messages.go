@@ -75,6 +75,8 @@ type Event struct {
 	Monitor    string
 	IncidentID string
 	RuleID     string
+	// Test marks a sample sent from the settings page (testsend.go).
+	Test bool
 }
 
 // Render returns a title and a plain-language text in lang ("zh" or "en").

@@ -139,6 +139,74 @@ All data commands print JSON; add `--table` for a table (one row per item, `id` 
 
 `login` requests the read/write scopes of everyday work, including `org:admin`, `projects:delete`, `capabilities:write` and `api_tokens:write`; the consent page is where you narrow them. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
 
+## MCP
+
+`berth mcp` serves the panel to AI agents (Claude Code, Codex, Cursor and other MCP clients) over stdio. It uses the credentials of `berth login` and the same command table as the CLI, so every command and parameter name in `berth help` works in both.
+
+```bash
+berth mcp [--panel URL] [--config-dir DIR] [--read-only] [--enable-high-risk]
+```
+
+Instead of one tool per route, the server offers six:
+
+| Tool | What it does |
+|---|---|
+| `berth_context` | Your user, the grant's organizations and scopes, `BERTH_*` defaults and the server mode; `id` is `user:<id>@<panel host>` |
+| `berth_search` | Finds commands with their parameters (JSON Schema), scope, tool and CLI usage; offline |
+| `berth_read` | Runs a GET command: `{command, args}`, `{path, query}`, or up to 10 at once in `calls` |
+| `berth_write` | Runs one changing command: `{command, args}` or `{method, path, query, body}` |
+| `berth_deploy` | Deploys (or `rollback_of`) and follows to the end with progress notifications; cancelling stops following, not the deployment |
+| `berth_logs` | Recent container logs (`tail` up to 2000) or a deployment's build log; never follows |
+
+Read and write are separate tools so a client can allow `berth_context`, `berth_search`, `berth_read` and `berth_logs` always and confirm each `berth_write` and `berth_deploy`. `--read-only` leaves the last two out. Results are `{status, command, cli, data, truncated}`: `cli` is the equivalent `berth` command (secret values shown as `<redacted>`). Results over 24 KiB (`BERTH_MCP_MAX_RESULT_BYTES`) are cut, still valid JSON, with `--- TRUNCATED ---` where something was left out; `truncate:false` raises the limit to 8 MiB. Panel errors reach the model only when they are documented errors; a missing scope names the `berth login --scopes` that adds it.
+
+Never available over MCP: interactive shells (`service terminal`), `sql`'s prompt, `login`, `logout`, `panel`, `self-update`, and `storage upload` / `storage download`. Hidden unless the server is started with `--enable-high-risk`: commands that need a high-risk scope (`variable reveal`, `database reveal`, `database query`, `kv`, queue messages, storage objects) and the `node`, `platform` and `update` groups. A secret that reaches the model can be carried off by a prompt injection, so turn this on only for a task that needs it; the grant's scopes still apply. Raw paths are matched against the command table and cannot reach a hidden command. The server writes only protocol messages to stdout, runs no shell and reads no files.
+
+```bash
+claude mcp add berth -- berth mcp
+claude mcp add berth-ro -- berth mcp --read-only
+```
+
+```toml
+# ~/.codex/config.toml
+[mcp_servers.berth]
+command = "berth"
+args = ["mcp"]
+```
+
+```json
+{ "mcpServers": { "berth": { "command": "berth", "args": ["mcp"] } } }
+```
+
+Give an agent its own grant: sign in with a separate `BERTH_CONFIG_DIR` and `--name agent` (`BERTH_CONFIG_DIR=~/.config/berth-agent berth login --name agent --scopes ...`), start the server with the same `BERTH_CONFIG_DIR`, and revoke the grant in the panel when the agent no longer needs it.
+
+### Remote MCP
+
+When the agent cannot run `berth` locally (a hosted agent, another machine), connect it to the panel's own endpoint, `https://<panel>/mcp`. It serves the same six tools; the agent signs in through the browser with OAuth and the panel decides everything as for the CLI.
+
+```bash
+claude mcp add --transport http berth https://berth.example.com/mcp
+```
+
+```toml
+# ~/.codex/config.toml, then: codex mcp login berth
+[mcp_servers.berth]
+url = "https://berth.example.com/mcp"
+```
+
+```json
+{ "mcpServers": { "berth": { "url": "https://berth.example.com/mcp" } } }
+```
+
+The first call answers 401 with a pointer to the panel's OAuth metadata; the client registers itself (or presents a client ID metadata document URL), opens the consent page, and you choose organizations and permissions there. The page shows the client's name, where it comes from and where it returns, and warns when the client registered itself, since its name is then unverified. The grant only works on `/mcp` (its tokens are refused by `/api/v1`), appears in **Account → Authorized clients**, and is revoked there. Differences from `berth mcp`:
+
+- `terminal` and `platform:admin` are never granted to a third-party client, so the `node`, `platform` and `update` groups and the shell are not available remotely.
+- High-risk scopes (`secrets:reveal`, `databases:read`, `databases:query`) need your password on the consent page and last at most a day.
+- High-risk commands stay hidden unless the URL is `https://<panel>/mcp?high_risk=1`.
+- Results are cut at 24 KiB (the panel's `--mcp-max-result-bytes`), at most 1 MiB with `truncate:false`, and `berth_deploy` follows for at most 10 minutes. Tool calls are limited to 120 per user per minute.
+
+A `berth login` token also works on `/mcp` as a bearer token. Operators turn the endpoint off with `--mcp=false` and registration with `--mcp-dcr=false` (`docs/API.md`, "OAuth clients and MCP").
+
 ## Credentials and logout
 
 Credentials are stored separately for each panel origin in `berth/` under the OS user configuration directory, using an atomic write and a mode-0600 file (mode-0700 directory). On Unix, existing directories must be owned by the current user and have no group/other permissions. On Windows, credential contents are encrypted with per-user DPAPI; ciphertext file access still follows the parent directory ACL. Use `BERTH_CONFIG_DIR` or `--config-dir` to choose a private directory.

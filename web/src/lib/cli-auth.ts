@@ -123,3 +123,46 @@ export function highRiskState(g: Pick<CliGrant, 'scopes' | 'high_risk_expires_at
   const exp = g.high_risk_expires_at ? Date.parse(g.high_risk_expires_at) : NaN
   return Number.isFinite(exp) && exp > now ? 'active' : 'expired'
 }
+
+/** Anything but the Berth CLI: an MCP client asking for remote access. */
+export const isThirdParty = (v: Pick<CliAuthView, 'client'>) => v.client.kind !== 'cli'
+
+/** A grant made to a third-party (MCP) client. */
+export const isMcpGrant = (g: Pick<CliGrant, 'client_kind'>) => g.client_kind !== 'cli'
+
+export type AgentClient = 'claude' | 'codex' | 'cursor'
+export type AgentMode = 'remote' | 'local'
+
+/** The panel's remote MCP endpoint. */
+export const mcpUrl = (panel: string) => `${panel.replace(/\/+$/, '')}/mcp`
+
+/**
+ * Setup for an AI agent. Remote talks to /mcp and signs in through the browser (OAuth);
+ * local runs `berth mcp`, which uses the CLI's own sign-in.
+ */
+export function agentSnippet(client: AgentClient, mode: AgentMode, panel: string): { code: string; language: 'bash' | 'toml' | 'json'; file?: string } {
+  const origin = panel.replace(/\/+$/, '')
+  const url = mcpUrl(origin)
+  const args = ['mcp', '--panel', origin]
+  switch (client) {
+    case 'claude':
+      return {
+        language: 'bash',
+        code: mode === 'remote' ? `claude mcp add --transport http berth ${url}` : `claude mcp add berth -- berth ${args.join(' ')}`,
+      }
+    case 'codex':
+      return {
+        language: 'toml',
+        file: '~/.codex/config.toml',
+        code: mode === 'remote'
+          ? `[mcp_servers.berth]\nurl = ${JSON.stringify(url)}`
+          : `[mcp_servers.berth]\ncommand = "berth"\nargs = [${args.map((a) => JSON.stringify(a)).join(', ')}]`,
+      }
+    case 'cursor':
+      return {
+        language: 'json',
+        file: '~/.cursor/mcp.json',
+        code: JSON.stringify({ mcpServers: { berth: mode === 'remote' ? { url } : { command: 'berth', args } } }, null, 2),
+      }
+  }
+}

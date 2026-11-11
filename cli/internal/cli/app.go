@@ -3,18 +3,17 @@ package cli
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
+
+	"github.com/evumi/berth/cli/catalog"
 )
 
 const helpHeader = `Berth CLI
@@ -29,6 +28,7 @@ Session:
   panel        List saved panels, show the default, or switch with panel use <URL>
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
+  mcp          Serve this panel to AI agents over MCP on stdio (--read-only, --enable-high-risk)
   self-update  Install the latest signed CLI release (--check, --version)
   version      Show CLI version
 
@@ -78,6 +78,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if args[0] == "panel" {
 		return panelCommand(ctx, args[1:], out, errOut)
 	}
+	if args[0] == "mcp" {
+		return mcpCommand(ctx, args[1:], errOut, version)
+	}
 	if args[0] == "self-update" {
 		// Talks to GitHub only: no panel, no credentials.
 		fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
@@ -115,8 +118,8 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	var in *invocation
 	switch args[0] {
 	case "sql":
-		fs.StringVar(&sqlo.org, "org", os.Getenv("BERTH_ORG"), flagUsage["org"])
-		fs.StringVar(&sqlo.service, "service", os.Getenv("BERTH_SERVICE"), flagUsage["service"])
+		fs.StringVar(&sqlo.org, "org", os.Getenv("BERTH_ORG"), catalog.IDUsage("org"))
+		fs.StringVar(&sqlo.service, "service", os.Getenv("BERTH_SERVICE"), catalog.IDUsage("service"))
 		fs.StringVar(&sqlo.env, "env", os.Getenv("BERTH_ENV"), "Environment ID (default production; or BERTH_ENV)")
 		fs.StringVar(&sqlo.query, "query", "", "One SQL statement (default: read --file, piped stdin, or open a prompt)")
 		fs.StringVar(&sqlo.file, "file", "", "Read one SQL statement from a file (- for stdin)")
@@ -292,20 +295,6 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	return request(ctx, s, normalized, h, in.method, in.url(), body, out)
 }
 
-var commitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
-
-func validID(id string) error {
-	if id == "" {
-		return errors.New("ID is required")
-	}
-	for _, r := range id {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
-			return errors.New("invalid ID")
-		}
-	}
-	return nil
-}
-
 func parseRelative(path string) (*url.URL, error) {
 	u, err := url.Parse(path)
 	if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.IsAbs() || u.Host != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\\\r\n") {
@@ -345,70 +334,7 @@ func call(ctx context.Context, s store, panel string, h *http.Client, method, pa
 	return render(b, out)
 }
 
-// Error codes the panel documents with safe English messages (docs/API.md). Anything else is
-// shown as a bare status so a proxy's words never reach the terminal.
-var knownErrorCodes = map[string]bool{
-	"not_found": true, "conflict": true, "invalid": true, "forbidden": true, "unauthorized": true, "quota_exceeded": true,
-	"internal": true, "rate_limited": true, "unavailable": true, "not_implemented": true, "too_large": true, "durability_unknown": true,
-	"storage_unreachable": true, "capability_disabled": true, "read_only": true, "kv_full": true, "confirm_required": true,
-	"write_outcome_unknown": true, "query_timeout": true, "database_permission": true, "database_busy": true,
-	// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
-	"no_provider_for_zone": true, "ambiguous_provider": true, "shared_name_not_owned": true,
-	"certificate_pending": true, "publicly_trusted": true,
-}
-
-func panelError(contentType string, body []byte) string {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil || mediaType != "application/json" {
-		return ""
-	}
-	var envelope struct {
-		Error struct {
-			Code          string `json:"code"`
-			Message       string `json:"message"`
-			Field         string `json:"field"`
-			RequiredScope string `json:"required_scope"`
-			// Candidates is set for ambiguous_provider only (docs/DNS-PROVIDERS-AND-DB-TLS.md §3.3):
-			// the DNS provider ids the caller can resubmit with --provider.
-			Candidates []string `json:"candidates"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(body, &envelope) != nil {
-		return ""
-	}
-	e := envelope.Error
-	if !knownErrorCodes[e.Code] || e.Message == "" {
-		return ""
-	}
-	detail := e.Code + ": " + e.Message
-	if e.Field != "" {
-		detail += " (field: " + e.Field + ")"
-	}
-	if len(e.Candidates) > 0 {
-		detail += "; candidates: " + strings.Join(e.Candidates, ", ")
-	}
-	if e.RequiredScope != "" {
-		detail += "; sign in again and grant scope " + e.RequiredScope
-	}
-	// Quote control characters so an error cannot inject terminal escape sequences.
-	return fmt.Sprintf("%q", detail)
-}
-
 func removeCredentials(s store, panel string) error { return os.Remove(s.path(panel)) }
-
-func splitList(s string) []string {
-	items := []string{}
-	for _, item := range strings.Split(s, ",") {
-		if item = strings.TrimSpace(item); item != "" {
-			items = append(items, item)
-		}
-	}
-	return items
-}
-
-func isJSON(s string) bool { return json.Valid([]byte(s)) }
-
-func rawJSON(s string) json.RawMessage { return json.RawMessage(strings.TrimSpace(s)) }
 
 // readValueFile reads a variable value from a file or stdin, without a trailing newline.
 func readValueFile(p string) (string, error) {

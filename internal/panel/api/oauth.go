@@ -1,12 +1,13 @@
 package api
 
-// The CLI consent page (/cli/authorize) and the user's list of signed-in CLIs. These routes
-// are cookie-session only: an OAuth access token can never approve another sign-in or list
-// grants (scopes.go maps none of them).
+// The consent page (/cli/authorize) and the user's list of authorized clients: the Berth CLI
+// and third-party (MCP) clients. These routes are cookie-session only: an OAuth access token
+// can never approve another sign-in or list grants (scopes.go maps none of them).
 
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"time"
@@ -26,6 +27,8 @@ type OAuthService interface {
 	PendingByUserCode(code string) (*oauth.Pending, error)
 	Approve(ctx context.Context, id string, a oauth.Approval) (*oauth.Approved, error)
 	Deny(ctx context.Context, id string) (string, error)
+	// ClientInfo describes a client without fetching anything.
+	ClientInfo(ctx context.Context, clientID string) oauth.ClientInfo
 }
 
 // Looking up user codes is how a phished code would be tried, and step-up is a password
@@ -34,7 +37,6 @@ const (
 	oauthLookupLimit  = 20
 	oauthStepUpLimit  = 5
 	oauthLimitWindow  = 5 * time.Minute
-	oauthClientName   = "Berth CLI"
 	oauthMaxBodyBytes = 16 << 10
 )
 
@@ -68,8 +70,12 @@ type oauthOrgView struct {
 }
 
 type oauthRequestView struct {
-	Request       *oauth.Pending `json:"request"`
-	ClientName    string         `json:"client_name"`
+	Request    *oauth.Pending   `json:"request"`
+	ClientName string           `json:"client_name"`
+	Client     oauth.ClientInfo `json:"client"`
+	// RedirectHost is where the browser goes back to after the decision ("" in the device flow).
+	RedirectHost string `json:"redirect_host,omitempty"`
+	// Scopes is the catalog this client may be granted, with its step-up and default policy.
 	Scopes        []oauth.Scope  `json:"scopes"`
 	HighRiskTTLs  []string       `json:"high_risk_ttls"`
 	PlatformAdmin bool           `json:"platform_admin"`
@@ -83,9 +89,13 @@ func (s *server) writeOAuthRequest(w http.ResponseWriter, r *http.Request, p *oa
 		s.writeError(w, r, err)
 		return
 	}
-	v := oauthRequestView{Request: p, ClientName: oauthClientName, Scopes: oauth.Catalog,
+	c := s.d.OAuth.ClientInfo(r.Context(), p.ClientID)
+	v := oauthRequestView{Request: p, ClientName: c.Name, Client: c, Scopes: oauth.CatalogFor(p.ClientID),
 		PlatformAdmin: s.isPlatformAdmin(r.Context(), u.ID), Orgs: make([]oauthOrgView, len(orgs))}
-	for _, d := range oauth.HighRiskTTLs {
+	if ru, err := url.Parse(p.RedirectURI); err == nil {
+		v.RedirectHost = ru.Host
+	}
+	for _, d := range oauth.HighRiskTTLsFor(p.ClientID) {
 		v.HighRiskTTLs = append(v.HighRiskTTLs, ttlString(d))
 	}
 	for i, o := range orgs {
@@ -152,11 +162,17 @@ func (s *server) oauthApprove(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	a := oauth.Approval{UserID: u.ID, OrgIDs: req.Orgs, Scopes: req.Scopes, DeviceName: req.DeviceName}
+	// The pending request names the client; its policy decides what may be granted.
+	p, err := svc.Pending(chi.URLParam(r, "request"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	a := oauth.Approval{ClientID: p.ClientID, UserID: u.ID, OrgIDs: req.Orgs, Scopes: req.Scopes, DeviceName: req.DeviceName}
 	if req.HighRiskTTL != "" {
 		d, err := time.ParseDuration(req.HighRiskTTL)
 		if err != nil {
-			s.writeError(w, r, invalid("high_risk_ttl", "must be 1h, 24h or 168h"))
+			s.writeError(w, r, invalid("high_risk_ttl", "must be one of the offered lifetimes"))
 			return
 		}
 		a.HighRiskTTL = d
@@ -179,11 +195,11 @@ func (s *server) oauthApprove(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, forbidden("only platform admins can grant "+name))
 			return
 		}
-		stepUp = stepUp || sc.StepUp
+		stepUp = stepUp || oauth.NeedsStepUp(p.ClientID, name)
 	}
 	if stepUp {
 		if req.Password == "" {
-			s.writeError(w, r, invalid("password", "enter your password to grant SQL or terminal access"))
+			s.writeError(w, r, invalid("password", "enter your password to grant these high-risk permissions"))
 			return
 		}
 		if ok, wait := s.oauthStepUps.allow(u.ID, s.now()); !ok {
@@ -202,13 +218,16 @@ func (s *server) oauthApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	g := out.Grant
 	meta := map[string]any{"grant_id": g.ID, "client_id": g.ClientID, "device_name": g.DeviceName, "scopes": g.Scopes}
+	if g.Resource != "" {
+		meta["resource"] = g.Resource
+	}
 	if !g.HighRiskExpiresAt.IsZero() {
 		meta["high_risk_expires_at"] = g.HighRiskExpiresAt
 	}
 	for _, id := range g.OrgIDs {
 		s.audit(r, s.d.Store.Org(id), "oauth.grant_created", "user:"+u.ID, meta)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"grant": oauthGrantView(g), "redirect": out.Redirect})
+	writeJSON(w, http.StatusOK, map[string]any{"grant": s.oauthGrantView(ctx, g), "redirect": out.Redirect})
 }
 
 func (s *server) oauthDeny(w http.ResponseWriter, r *http.Request) {
@@ -225,21 +244,59 @@ func (s *server) oauthDeny(w http.ResponseWriter, r *http.Request) {
 }
 
 type oauthGrant struct {
+	ID                string           `json:"id"`
+	ClientID          string           `json:"client_id"`
+	ClientName        string           `json:"client_name"`
+	ClientKind        oauth.ClientKind `json:"client_kind"`
+	ClientVerified    bool             `json:"client_verified"`
+	DeviceName        string           `json:"device_name"`
+	Scopes            []string         `json:"scopes"`
+	OrgIDs            []string         `json:"org_ids"`
+	HighRiskExpiresAt *time.Time       `json:"high_risk_expires_at"`
+	Resource          string           `json:"resource"`
+	CreatedAt         time.Time        `json:"created_at"`
+	LastUsedAt        *time.Time       `json:"last_used_at"`
+}
+
+func (s *server) oauthGrantView(ctx context.Context, g *store.OAuthGrant) oauthGrant {
+	c := s.oauthClient(ctx, g.ClientID)
+	return oauthGrant{ID: g.ID, ClientID: g.ClientID, ClientName: c.Name, ClientKind: c.Kind, ClientVerified: c.Verified, DeviceName: g.DeviceName,
+		Scopes: slices.Clone(g.Scopes), OrgIDs: slices.Clone(g.OrgIDs), HighRiskExpiresAt: optTime(g.HighRiskExpiresAt),
+		Resource: g.Resource, CreatedAt: g.CreatedAt, LastUsedAt: optTime(g.LastUsedAt)}
+}
+
+// oauthClient names a grant's client for people.
+func (s *server) oauthClient(ctx context.Context, clientID string) oauth.ClientInfo {
+	if s.d.OAuth == nil {
+		return oauth.ClientInfo{ID: clientID, Name: clientID}
+	}
+	return s.d.OAuth.ClientInfo(ctx, clientID)
+}
+
+// meGrant is /me's view of the grant behind a bearer request.
+type meGrant struct {
 	ID                string     `json:"id"`
 	ClientID          string     `json:"client_id"`
 	ClientName        string     `json:"client_name"`
-	DeviceName        string     `json:"device_name"`
 	Scopes            []string   `json:"scopes"`
 	OrgIDs            []string   `json:"org_ids"`
 	HighRiskExpiresAt *time.Time `json:"high_risk_expires_at"`
-	CreatedAt         time.Time  `json:"created_at"`
-	LastUsedAt        *time.Time `json:"last_used_at"`
+	Resource          string     `json:"resource"`
 }
 
-func oauthGrantView(g *store.OAuthGrant) oauthGrant {
-	return oauthGrant{ID: g.ID, ClientID: g.ClientID, ClientName: oauthClientName, DeviceName: g.DeviceName,
-		Scopes: slices.Clone(g.Scopes), OrgIDs: slices.Clone(g.OrgIDs), HighRiskExpiresAt: optTime(g.HighRiskExpiresAt),
-		CreatedAt: g.CreatedAt, LastUsedAt: optTime(g.LastUsedAt)}
+// bearerGrant describes the request's grant, or nil for a cookie session. Scopes are the
+// effective ones: expired high-risk scopes are already gone.
+func (s *server) bearerGrant(r *http.Request) (*meGrant, error) {
+	b := auth.BearerFrom(r.Context())
+	if b == nil {
+		return nil, nil
+	}
+	g, err := s.d.Store.System().OAuthGrant(r.Context(), b.GrantID)
+	if err != nil {
+		return nil, err
+	}
+	return &meGrant{ID: b.GrantID, ClientID: b.ClientID, ClientName: s.oauthClient(r.Context(), b.ClientID).Name, Scopes: slices.Clone(b.Scopes),
+		OrgIDs: slices.Clone(b.OrgIDs), HighRiskExpiresAt: optTime(g.HighRiskExpiresAt), Resource: b.Resource}, nil
 }
 
 func (s *server) listOAuthGrants(w http.ResponseWriter, r *http.Request) {
@@ -250,7 +307,7 @@ func (s *server) listOAuthGrants(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]oauthGrant, len(gs))
 	for i := range gs {
-		out[i] = oauthGrantView(&gs[i])
+		out[i] = s.oauthGrantView(r.Context(), &gs[i])
 	}
 	writeJSON(w, http.StatusOK, items(out))
 }

@@ -106,3 +106,82 @@ func EffectiveScopes(g *store.OAuthGrant, t time.Time) []string {
 	}
 	return out
 }
+
+// Third-party clients (remote MCP clients registered by metadata document or DCR) get a
+// narrower policy than the Berth CLI: no terminal or platform administration at all, and
+// high-risk scopes only after the password is re-entered, for at most a day.
+
+// MaxThirdPartyHighRiskTTL bounds the high-risk lifetime a third-party client can be granted.
+const MaxThirdPartyHighRiskTTL = 24 * time.Hour
+
+// HighRiskTTLsFor lists the high-risk lifetimes clientID may be granted ("" is the CLI's).
+func HighRiskTTLsFor(clientID string) []time.Duration {
+	if clientID == "" || !IsThirdParty(clientID) {
+		return slices.Clone(HighRiskTTLs)
+	}
+	return slices.DeleteFunc(slices.Clone(HighRiskTTLs), func(d time.Duration) bool { return d > MaxThirdPartyHighRiskTTL })
+}
+
+// CatalogFor is the consent page's catalog for clientID: only grantable scopes, with
+// StepUp and Default following the client's policy.
+func CatalogFor(clientID string) []Scope {
+	if !IsThirdParty(clientID) {
+		return slices.Clone(Catalog)
+	}
+	defaults := MCPDefaultScopes()
+	var out []Scope
+	for _, s := range Catalog {
+		if !GrantableTo(clientID, s.Name) {
+			continue
+		}
+		s.StepUp = NeedsStepUp(clientID, s.Name)
+		s.Default = slices.Contains(defaults, s.Name)
+		out = append(out, s)
+	}
+	return out
+}
+
+// IsThirdParty reports whether clientID is anything but the Berth CLI.
+func IsThirdParty(clientID string) bool { return clientID != ClientID }
+
+// GrantableTo reports whether scope may be granted to clientID.
+func GrantableTo(clientID, scope string) bool {
+	if !IsThirdParty(clientID) {
+		_, ok := LookupScope(scope)
+		return ok
+	}
+	return scope != ScopeTerminal && scope != ScopePlatformAdmin && slices.ContainsFunc(Catalog, func(s Scope) bool { return s.Name == scope })
+}
+
+// NeedsStepUp reports whether granting scope to clientID needs the password re-entered.
+func NeedsStepUp(clientID, scope string) bool {
+	sc, ok := LookupScope(scope)
+	if !ok {
+		return false
+	}
+	return sc.StepUp || IsThirdParty(clientID) && sc.HighRisk
+}
+
+// MCPDefaultScopes are pre-selected for a third-party client: the read-only scopes and the
+// everyday changes (projects, services, deploys, variables).
+func MCPDefaultScopes() []string {
+	var out []string
+	for _, s := range Catalog {
+		switch {
+		case s.ReadOnly, s.Name == ScopeProjectsWrite, s.Name == ScopeServicesWrite, s.Name == ScopeDeploy, s.Name == ScopeVariablesWrite:
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}
+
+// GrantableScopes lists the catalog scopes clientID may be granted, in catalog order.
+func GrantableScopes(clientID string) []string {
+	var out []string
+	for _, s := range Catalog {
+		if GrantableTo(clientID, s.Name) {
+			out = append(out, s.Name)
+		}
+	}
+	return out
+}

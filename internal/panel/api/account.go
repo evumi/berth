@@ -280,8 +280,17 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 		out[i] = orgRole{Org: orgs[i], Role: ms[i].Role}
 	}
 	// base_domain and public_ip let the UI preview generated hostnames (GeneratedHostname).
-	writeJSON(w, http.StatusOK, map[string]any{"user": u, "orgs": out, "platform_admin": s.isPlatformAdmin(r.Context(), u.ID),
-		"base_domain": strings.ToLower(s.d.BaseDomain), "public_ip": s.d.PublicIP})
+	res := map[string]any{"user": u, "orgs": out, "platform_admin": s.isPlatformAdmin(r.Context(), u.ID),
+		"base_domain": strings.ToLower(s.d.BaseDomain), "public_ip": s.d.PublicIP}
+	g, err := s.bearerGrant(r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if g != nil {
+		res["grant"] = g
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 type nameReq struct {

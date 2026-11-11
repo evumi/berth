@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/evumi/berth/cli/catalog"
+
 	"golang.org/x/term"
 )
 
@@ -45,14 +47,14 @@ const sqlMaxBytes = 32 << 10
 // `database query` also uses: one statement from --query, a file or piped stdin, or an
 // interactive prompt on a terminal. Writes need --write and are confirmed one by one.
 func sqlCommand(ctx context.Context, s store, panel string, h *http.Client, o sqlOpts, out, errOut io.Writer) error {
-	if err := validID(o.org); err != nil {
+	if err := catalog.ValidID(o.org); err != nil {
 		return fmt.Errorf("--org: %w", err)
 	}
-	if err := validID(o.service); err != nil {
+	if err := catalog.ValidID(o.service); err != nil {
 		return fmt.Errorf("--service: %w", err)
 	}
 	if o.env != "" {
-		if err := validID(o.env); err != nil {
+		if err := catalog.ValidID(o.env); err != nil {
 			return fmt.Errorf("--env: %w", err)
 		}
 	}

@@ -1281,6 +1281,30 @@ export interface NotificationSettings {
   items: NotificationChannel[]
 }
 
+/** POST /notifications/{channel}/test: a sample event sent to one saved channel. */
+export interface NotifyTestInput {
+  event: NotifyEvent
+  /** Alert events only: firing (default), reminder or resolved. */
+  state?: NotifyTestState
+  /** Telegram only: overrides the channel's format for this send. */
+  format?: ChannelFormat
+}
+export type NotifyTestState = 'firing' | 'reminder' | 'resolved'
+
+export interface NotifyTestResult {
+  ok: boolean
+  /** Telegram: how it went out. */
+  delivered_as?: ChannelFormat
+  /** False when the channel does not normally receive this event. */
+  subscribed: boolean
+  /** Why a Telegram widget went out as text. */
+  fallback?: 'private_only' | 'widget_refused'
+  /** Telegram's reason for refusing the widget, secrets scrubbed. */
+  detail?: string
+  /** The target's answer when the send failed, secrets scrubbed. */
+  error?: string
+}
+
 export interface ChannelInput {
   id?: string
   kind: ChannelKind
@@ -2040,10 +2064,25 @@ export interface InvitationInfo { email: string; role: Role; org_name: string; e
 // CLI sign-in (docs/API.md "CLI sign-in"): the consent page and the user's signed-in CLIs.
 export type CliHighRiskTtl = '1h' | '24h' | '168h'
 export interface CliScope { name: string; high_risk: boolean; step_up: boolean; platform_admin: boolean; default: boolean; read_only: boolean }
+/** cli: the Berth CLI; metadata: an MCP client named by its client ID metadata document URL; registered: dynamically registered (unverified). */
+export type CliClientKind = 'cli' | 'metadata' | 'registered'
+export interface CliClientInfo {
+  id: string
+  name: string
+  kind: CliClientKind
+  /** False for registered clients: their name is whatever they said. */
+  verified: boolean
+  /** The client_id URL's host (metadata clients). */
+  host?: string
+  uri?: string
+}
 export interface CliAuthRequest {
   id: string
   kind: 'device' | 'browser'
   client_id: string
+  /** Third-party clients bind the grant to the panel's /mcp URL. */
+  resource?: string
+  redirect_uri?: string
   /** Catalog scopes the CLI asked for. */
   scopes: string[]
   user_code?: string
@@ -2054,6 +2093,9 @@ export interface CliAuthRequest {
 export interface CliAuthView {
   request: CliAuthRequest
   client_name: string
+  client: CliClientInfo
+  /** Where the browser returns after a decision (browser flows). */
+  redirect_host?: string
   /** The whole catalog, in display order. */
   scopes: CliScope[]
   high_risk_ttls: CliHighRiskTtl[]
@@ -2065,9 +2107,13 @@ export interface CliGrant {
   id: string
   client_id: string
   client_name: string
+  client_kind: CliClientKind
+  client_verified: boolean
   device_name: string
   scopes: string[]
   org_ids: string[]
+  /** 'mcp' when the grant only works on /mcp; empty for the CLI. */
+  resource?: string
   high_risk_expires_at: string | null
   created_at: string
   last_used_at: string | null

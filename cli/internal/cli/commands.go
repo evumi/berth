@@ -8,67 +8,49 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/evumi/berth/cli/catalog"
 )
 
-// A spec is one "<noun> <verb>" command: one panel route, the flags that fill its path, query
-// and JSON body, and how the answer is shown. Commands are data so that every route a CLI token
-// may call (the panel's bearer scope table) has one line here and one table-driven test.
+// The command table lives in catalog; this file turns it into flags, help and requests.
+
+type outKind = catalog.OutKind
+
+const (
+	outJSON     = catalog.OutJSON
+	outText     = catalog.OutText
+	outSSE      = catalog.OutSSE
+	outDownload = catalog.OutDownload
+	outUpload   = catalog.OutUpload
+	outTerminal = catalog.OutTerminal
+)
+
+// spec is one catalog command as the CLI uses it.
 type spec struct {
-	name    string // "service get"
-	use     string
-	method  string
-	path    string // route under /api/v1; {x} is the value of --x
-	escaped []string
-	query   []qparam
-	body    []field
-	// dataFile adds --data-file: a JSON object merged under the body flags.
-	dataFile bool
-	// rawBody accepts --data-file without the object requirement (arrays, strings).
-	rawBody bool
-	// emptyObject sends {} when no body flag was given (routes that read a JSON body).
-	emptyObject bool
+	name, scope string
 	out         outKind
-	scope       string
-	aliases     []string
-	// before adjusts the invocation after flags are parsed (defaults, cross-field rules).
-	before func(*invocation) error
-	// wait adds --wait: follow the queued deployment to its outcome (deploy, rollback).
-	wait bool
+	wait        bool
+	cmd         catalog.Command
 }
 
-type qparam struct {
-	flag, name, usage string
-}
+var specs = func() []*spec {
+	var out []*spec
+	for _, c := range catalog.All() {
+		out = append(out, &spec{name: c.Name, scope: c.Scope, out: c.Out, wait: c.Wait, cmd: c})
+	}
+	return out
+}()
 
-type kind int
-
-const (
-	kindString kind = iota
-	kindInt
-	kindBool
-	kindJSON
-	kindList
-)
-
-type field struct {
-	flag, key, usage string
-	kind             kind
-	required         bool
-}
-
-type outKind int
-
-const (
-	outJSON outKind = iota
-	outText
-	outSSE
-	outDownload
-	outUpload
-	outTerminal
-)
+// nounUse is the one-line description of each command group in `berth help`.
+var nounUse = func() map[string]string {
+	m := map[string]string{}
+	for _, g := range catalog.Groups() {
+		m[g.Name] = g.Use
+	}
+	return m
+}()
 
 // invocation is one parsed command: the resolved route and its inputs.
 type invocation struct {
@@ -76,7 +58,7 @@ type invocation struct {
 	method string
 	path   string
 	query  url.Values
-	body   map[string]any
+	body   []byte
 	// set lists the flags given on the command line.
 	set map[string]bool
 	// vals holds every flag value by name.
@@ -92,79 +74,51 @@ type invocation struct {
 	wait                      bool
 }
 
-var placeholder = regexp.MustCompile(`\{([a-z_]+)\}`)
-
-// Flags that take a default from the environment, so a shell session can pin its scope.
-var envDefaults = map[string]string{"org": "BERTH_ORG", "project": "BERTH_PROJECT", "service": "BERTH_SERVICE", "env": "BERTH_ENV"}
-
-var flagUsage = map[string]string{
-	"org": "Organization ID (or BERTH_ORG)", "project": "Project ID (or BERTH_PROJECT)", "service": "Service ID (or BERTH_SERVICE)",
-	"env": "Environment ID (or BERTH_ENV)", "deployment": "Deployment ID", "node": "Node ID", "job": "Cron job ID", "run": "Cron run ID",
-	"variable": "Variable ID", "domain": "Domain ID", "share": "Share link ID", "user": "User ID", "invitation": "Invitation ID",
-	"bucket": "Bucket ID", "binding": "Binding ID", "replica": "Replica ID", "credential": "Registry credential ID", "template": "Template ID",
-	"target": "Linked service ID", "token": "API token ID", "certificate": "Certificate request ID", "provider": "DNS provider ID",
-	"revision": "Worker revision", "version": "Config version number", "id": "Message ID", "installation": "GitHub installation ID",
-	"queue": "Queue name", "key": "Key (percent-encoded on the wire)", "capability": "Capability name (cron, kv, queues, alarms, storage, d2)",
-	"instance": "Instance ID", "volume": "Volume name",
-}
-
-func (s *spec) placeholders() []string {
-	var out []string
-	for _, m := range placeholder.FindAllStringSubmatch(s.path, -1) {
-		out = append(out, m[1])
-	}
-	return out
-}
-
 // bind declares the spec's flags on fs and returns the invocation that reads them.
 func (s *spec) bind(fs *flag.FlagSet) *invocation {
-	in := &invocation{spec: s, query: url.Values{}, body: map[string]any{}, set: map[string]bool{}, strs: map[string]*string{}, ints: map[string]*int{}, bools: map[string]*bool{}}
+	in := &invocation{spec: s, query: url.Values{}, set: map[string]bool{}, strs: map[string]*string{}, ints: map[string]*int{}, bools: map[string]*bool{}}
 	declared := map[string]bool{}
-	declare := func(name, usage string) {
+	declare := func(name, usage, env string) {
 		if declared[name] {
 			panic("duplicate flag " + name + " in " + s.name)
 		}
 		declared[name] = true
 		def := ""
-		if env, ok := envDefaults[name]; ok {
+		if env != "" {
 			def = os.Getenv(env)
 		}
 		in.strs[name] = fs.String(name, def, usage)
 	}
-	for _, p := range s.placeholders() {
-		u := flagUsage[p]
-		if u == "" {
-			u = strings.ReplaceAll(p, "_", " ")
+	for _, p := range s.cmd.Params {
+		switch p.In {
+		case catalog.InPath:
+			declare(p.Name, p.Usage, p.EnvDefault)
+		case catalog.InQuery:
+			if !declared[p.Name] {
+				declare(p.Name, p.Usage, p.EnvDefault)
+			}
+		case catalog.InBody:
+			if declared[p.Name] {
+				panic("duplicate flag " + p.Name + " in " + s.name)
+			}
+			usage := p.Usage
+			if p.Required {
+				usage += " (required)"
+			}
+			switch p.Kind {
+			case catalog.KindInt:
+				declared[p.Name] = true
+				in.ints[p.Name] = fs.Int(p.Name, 0, usage)
+			case catalog.KindBool:
+				declared[p.Name] = true
+				in.bools[p.Name] = fs.Bool(p.Name, false, usage)
+			default:
+				declared[p.Name] = false
+				declare(p.Name, usage, p.EnvDefault)
+			}
+		case catalog.InData:
+			in.strs[p.Name] = fs.String(p.Name, "", p.Usage)
 		}
-		declare(p, u)
-	}
-	for _, q := range s.query {
-		if !declared[q.flag] {
-			declare(q.flag, q.usage)
-		}
-	}
-	for _, f := range s.body {
-		if declared[f.flag] {
-			panic("duplicate flag " + f.flag + " in " + s.name)
-		}
-		usage := f.usage
-		if f.required {
-			usage += " (required)"
-		}
-		switch f.kind {
-		case kindInt:
-			declared[f.flag] = true
-			in.ints[f.flag] = fs.Int(f.flag, 0, usage)
-		case kindBool:
-			declared[f.flag] = true
-			in.bools[f.flag] = fs.Bool(f.flag, false, usage)
-		default:
-			declared[f.flag] = false
-			declare(f.flag, usage)
-		}
-	}
-	if s.dataFile || s.rawBody {
-		in.strs["data-file"] = fs.String("data-file", "", "Read a JSON request body from a file (or - for stdin); body flags are merged on top")
 	}
 	switch s.out {
 	case outJSON:
@@ -181,10 +135,10 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 		fs.StringVar(&in.shell, "shell", "", "sh, bash or ash (default: the first the image has)")
 		// Without --instance the newest healthy instance of --service (in --env) is opened.
 		if !declared["service"] {
-			declare("service", "Service ID: open its newest healthy instance when --instance is not given (or BERTH_SERVICE)")
+			declare("service", "Service ID: open its newest healthy instance when --instance is not given (or BERTH_SERVICE)", "BERTH_SERVICE")
 		}
 		if !declared["env"] {
-			declare("env", "Environment ID with --service (default production; or BERTH_ENV)")
+			declare("env", "Environment ID with --service (default production; or BERTH_ENV)", "BERTH_ENV")
 		}
 	}
 	if s.wait {
@@ -195,92 +149,72 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 
 // resolve turns the parsed flags into the request. It is called once fs.Parse succeeded.
 func (in *invocation) resolve(fs *flag.FlagSet) error {
-	s := in.spec
 	fs.Visit(func(f *flag.Flag) { in.set[f.Name] = true })
-	in.method = s.method
-	path := s.path
-	for _, p := range s.placeholders() {
-		v := *in.strs[p]
-		if v == "" {
-			return fmt.Errorf("--%s: ID is required", p)
-		}
-		if contains(s.escaped, p) {
-			if len(v) > 512 || strings.ContainsAny(v, "\r\n\x00") {
-				return fmt.Errorf("--%s: invalid value", p)
-			}
-			v = url.PathEscape(v)
-		} else if err := validID(v); err != nil {
-			return fmt.Errorf("--%s: %w", p, err)
-		}
-		path = strings.ReplaceAll(path, "{"+p+"}", v)
+	req, err := in.spec.cmd.Build(in.args())
+	if err != nil {
+		return err
 	}
-	in.path = path
-	for _, q := range s.query {
-		if in.given(q.flag) {
-			if v := *in.strs[q.flag]; v != "" {
-				in.query.Set(q.name, v)
-			}
-		}
+	if in.spec.out == outUpload && in.file == "" {
+		return errors.New("--file is required")
 	}
-	if p := in.strs["data-file"]; p != nil && *p != "" {
-		raw, err := readJSONFile(*p)
-		if err != nil {
-			return err
+	in.method, in.path, in.query, in.body = req.Method, req.Path, req.Query, req.Body
+	return nil
+}
+
+// args collects the given flags; file flags become loaders the catalog calls when it needs
+// their content.
+func (in *invocation) args() catalog.Args {
+	args := catalog.Args{}
+	for _, p := range in.spec.cmd.Params {
+		if _, done := args[p.Name]; done {
+			continue
 		}
-		if s.rawBody && !s.dataFile {
-			in.body = map[string]any{rawBodyKey: json.RawMessage(raw)}
-		} else {
-			var obj map[string]any
-			if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-				return errors.New("--data-file must hold a JSON object")
-			}
-			in.body = obj
-		}
-	}
-	for _, f := range s.body {
-		if !in.given(f.flag) {
-			if f.required && in.body[strings.SplitN(f.key, ".", 2)[0]] == nil {
-				return fmt.Errorf("--%s is required", f.flag)
+		if p.File {
+			if v := *in.strs[p.Name]; v != "" {
+				args[p.Name] = in.loader(p.Name, v)
 			}
 			continue
 		}
-		var v any
-		switch f.kind {
-		case kindInt:
-			v = *in.ints[f.flag]
-		case kindBool:
-			v = *in.bools[f.flag]
-		case kindJSON:
-			raw := strings.TrimSpace(*in.strs[f.flag])
-			if !json.Valid([]byte(raw)) {
-				return fmt.Errorf("--%s must be valid JSON", f.flag)
-			}
-			v = json.RawMessage(raw)
-		case kindList:
-			var items []string
-			for _, item := range strings.Split(*in.strs[f.flag], ",") {
-				if item = strings.TrimSpace(item); item != "" {
-					items = append(items, item)
-				}
-			}
-			if items == nil {
-				items = []string{}
-			}
-			v = items
+		if p.In == catalog.InPath {
+			// An ID is read even when not typed: berth ssh --service fills --instance itself.
+			args[p.Name] = *in.strs[p.Name]
+			continue
+		}
+		if !in.given(p.Name) {
+			continue
+		}
+		switch {
+		case p.In == catalog.InBody && p.Kind == catalog.KindInt:
+			args[p.Name] = *in.ints[p.Name]
+		case p.In == catalog.InBody && p.Kind == catalog.KindBool:
+			args[p.Name] = *in.bools[p.Name]
+		case p.In == catalog.InBody && p.Kind == catalog.KindJSON:
+			args[p.Name] = json.RawMessage(*in.strs[p.Name])
 		default:
-			v = *in.strs[f.flag]
-		}
-		setPath(in.body, f.key, v)
-	}
-	if s.before != nil {
-		if err := s.before(in); err != nil {
-			return err
+			args[p.Name] = *in.strs[p.Name]
 		}
 	}
-	if s.out == outUpload && in.file == "" {
-		return errors.New("--file is required")
+	return args
+}
+
+func (in *invocation) loader(flag, path string) catalog.Loader {
+	switch flag {
+	case catalog.DataFileFlag:
+		return func() (any, error) { return readJSONFile(path) }
+	case "dir":
+		limits := workerEditorLimits
+		if in.given("app") && *in.bools["app"] {
+			limits = workerAppLimits
+		}
+		return func() (any, error) {
+			files, err := packWorkerDir(path, limits)
+			if err != nil {
+				return nil, err
+			}
+			return files, nil
+		}
 	}
-	return nil
+	return func() (any, error) { return readValueFile(path) }
 }
 
 // given reports whether a flag was typed, or filled from its BERTH_* environment default.
@@ -288,49 +222,23 @@ func (in *invocation) given(flag string) bool {
 	if in.set[flag] {
 		return true
 	}
-	if _, ok := envDefaults[flag]; ok {
-		if v, ok := in.strs[flag]; ok && *v != "" {
-			return true
+	for _, p := range in.spec.cmd.Params {
+		if p.Name == flag && p.EnvDefault != "" {
+			if v, ok := in.strs[flag]; ok && *v != "" {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// rawBodyKey marks a body that is sent as it was read, not as an object.
-const rawBodyKey = "\x00raw"
-
-func (in *invocation) encodedBody() ([]byte, error) {
-	if raw, ok := in.body[rawBodyKey]; ok {
-		return raw.(json.RawMessage), nil
-	}
-	if len(in.body) == 0 {
-		if in.spec.emptyObject {
-			return []byte("{}"), nil
-		}
-		return nil, nil
-	}
-	return json.Marshal(in.body)
-}
+func (in *invocation) encodedBody() ([]byte, error) { return in.body, nil }
 
 func (in *invocation) url() string {
 	if len(in.query) == 0 {
 		return in.path
 	}
 	return in.path + "?" + in.query.Encode()
-}
-
-// setPath writes v at a dotted key ("resources.memory_mb"), creating objects on the way.
-func setPath(m map[string]any, key string, v any) {
-	parts := strings.Split(key, ".")
-	for _, p := range parts[:len(parts)-1] {
-		next, ok := m[p].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			m[p] = next
-		}
-		m = next
-	}
-	m[parts[len(parts)-1]] = v
 }
 
 func readJSONFile(p string) ([]byte, error) {
@@ -355,15 +263,6 @@ func readJSONFile(p string) ([]byte, error) {
 	return b, nil
 }
 
-func contains(list []string, v string) bool {
-	for _, item := range list {
-		if item == v {
-			return true
-		}
-	}
-	return false
-}
-
 // registry resolves command words to specs: "service get", a single-word alias
 // ("projects"), or the first word alone when a spec has that one-word name ("logs").
 type registry struct {
@@ -382,7 +281,7 @@ func newRegistry(specs []*spec) *registry {
 		r.byName[s.name] = s
 		noun := strings.SplitN(s.name, " ", 2)[0]
 		r.byNoun[noun] = append(r.byNoun[noun], s)
-		for _, a := range s.aliases {
+		for _, a := range s.cmd.Aliases {
 			r.aliases[a] = s
 		}
 	}
@@ -438,48 +337,47 @@ func (r *registry) help(w io.Writer, noun string) error {
 	}
 	fmt.Fprintf(w, "berth %s: %s\n\n", noun, nounUse[noun])
 	for _, s := range specs {
-		fmt.Fprintf(w, "  %-34s %s\n", s.name, s.use)
-		flags := []string{}
-		for _, p := range s.placeholders() {
-			flags = append(flags, "--"+p)
-		}
-		for _, q := range s.query {
-			flags = append(flags, "[--"+q.flag+"]")
-		}
-		for _, f := range s.body {
-			name := "[--" + f.flag + "]"
-			if f.required {
-				name = "--" + f.flag
-			}
-			flags = append(flags, name)
-		}
-		if s.dataFile || s.rawBody {
-			flags = append(flags, "[--data-file]")
-		}
-		switch s.out {
-		case outJSON:
-			flags = append(flags, "[--table]")
-		case outUpload:
-			flags = append(flags, "--file", "[--content-type]")
-		case outDownload:
-			flags = append(flags, "[--output]")
-		case outSSE:
-			flags = append(flags, "[--plain]", "[--no-reconnect]")
-		case outTerminal:
-			flags = append(flags, "[--shell]", "[--service]", "[--env]")
-		}
-		if s.wait {
-			flags = append(flags, "[--wait]")
-		}
-		line := fmt.Sprintf("    %s %s", s.method, s.path)
-		if len(flags) > 0 {
-			line += "\n    " + strings.Join(flags, " ")
-		}
-		if s.scope != "" {
-			line += "\n    scope: " + s.scope
-		}
-		fmt.Fprintln(w, line)
+		fmt.Fprintf(w, "  %-34s %s\n", s.name, s.cmd.Use)
+		fmt.Fprintln(w, helpLines(s))
 	}
 	fmt.Fprintln(w, "\nEvery command also takes --panel URL (or BERTH_PANEL; otherwise uses the saved default) and --config-dir DIR (or BERTH_CONFIG_DIR).")
 	return nil
+}
+
+// helpLines is a command's route, flags and scope as `berth help <group>` prints them.
+func helpLines(s *spec) string {
+	flags := []string{}
+	for _, p := range s.cmd.Params {
+		switch {
+		case p.In == catalog.InPath:
+			flags = append(flags, "--"+p.Name)
+		case p.In == catalog.InQuery, p.In == catalog.InData, !p.Required:
+			flags = append(flags, "[--"+p.Name+"]")
+		default:
+			flags = append(flags, "--"+p.Name)
+		}
+	}
+	switch s.out {
+	case outJSON:
+		flags = append(flags, "[--table]")
+	case outUpload:
+		flags = append(flags, "--file", "[--content-type]")
+	case outDownload:
+		flags = append(flags, "[--output]")
+	case outSSE:
+		flags = append(flags, "[--plain]", "[--no-reconnect]")
+	case outTerminal:
+		flags = append(flags, "[--shell]", "[--service]", "[--env]")
+	}
+	if s.wait {
+		flags = append(flags, "[--wait]")
+	}
+	line := fmt.Sprintf("    %s %s", s.cmd.Method, s.cmd.Path)
+	if len(flags) > 0 {
+		line += "\n    " + strings.Join(flags, " ")
+	}
+	if s.scope != "" {
+		line += "\n    scope: " + s.scope
+	}
+	return line
 }

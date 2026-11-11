@@ -3,13 +3,13 @@ import { Tabs } from 'radix-ui'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import {
-  Box, Building2, ChevronDown, CircleCheck, CircleX, Clock, Database, Eye, Globe, KeyRound, Laptop, Layers, Rocket, Server, ShieldCheck,
+  Bot, Box, Building2, ChevronDown, CircleCheck, CircleX, Clock, Database, Eye, Globe, KeyRound, Laptop, Layers, Rocket, Server, ShieldCheck,
   SquareTerminal, Table2, Terminal, Ticket, Timer, TriangleAlert, UserRound, type LucideIcon,
 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import type { CliAuthView, CliGrant, CliHighRiskTtl, CliScope } from '@/lib/types'
 import {
-  approvalBody, defaultOrgs, defaultScopes, defaultTtl, groupScopes, normalizeUserCode, presetOf, readOnlyScopes,
+  approvalBody, defaultOrgs, defaultScopes, defaultTtl, groupScopes, isThirdParty, normalizeUserCode, presetOf, readOnlyScopes,
   selectionState, userCodeComplete, visibleScopes, type ScopeGroup, type ScopePreset,
 } from '@/lib/cli-auth'
 import { cn } from '@/lib/utils'
@@ -339,16 +339,24 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
   const chosenOrgs = view.orgs.filter((o) => orgs.has(o.id)).map((o) => o.name)
   const summary = c.summary(state.count, chosenOrgs.join(c.sep))
   const device = view.request.origin.device_name || c.unnamed
+  const app = isThirdParty(view)
+  const details = [
+    { label: c.client, value: view.client_name },
+    ...(app ? [{ label: c.clientId, value: view.client.id }, ...(view.redirect_host ? [{ label: c.callback, value: view.redirect_host }] : [])] : [{ label: c.device, value: device }]),
+    { label: c.ip, value: view.request.origin.ip || '—' },
+    { label: c.userAgent, value: view.request.origin.user_agent || '—' },
+  ]
 
   return (
     <>
       <div className="mb-5 flex items-start gap-3">
-        <span className="mt-1 grid size-10 shrink-0 place-items-center rounded-xl bg-fill text-title" aria-hidden><Terminal className="size-5" /></span>
+        <span className="mt-1 grid size-10 shrink-0 place-items-center rounded-xl bg-fill text-title" aria-hidden>{app ? <Bot className="size-5" /> : <Terminal className="size-5" />}</span>
         <div className="min-w-0 break-words">
           <Title step={view.request.kind === 'device' ? c.step(2, 2) : undefined} title={c.consentTitle(view.client_name)} />
-          <p className="mt-1 font-desc text-base text-description">{device} · {me.user.email}</p>
+          <p className="mt-1 font-desc text-base text-description">{app ? c.mcpPurpose : device} · {me.user.email}</p>
         </div>
       </div>
+      {app && <ClientIdentity view={view} />}
 
       <div className="grid items-start gap-5 md:grid-cols-[minmax(0,1fr)_280px]">
         <Tabs.Root value={tab} onValueChange={setTab} className="min-w-0 rounded-xl border border-border-light bg-surface">
@@ -368,7 +376,7 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
                 {c.requestDetails}<ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" />
               </summary>
               <dl className="grid gap-3 border-t border-border-light p-3 text-sm">
-                {[{ label: c.client, value: view.client_name }, { label: c.device, value: device }, { label: c.ip, value: view.request.origin.ip || '—' }, { label: c.userAgent, value: view.request.origin.user_agent || '—' }].map(({ label, value }) => <div key={label}><dt className="text-description">{label}</dt><dd className="mt-0.5 break-words text-title">{value}</dd></div>)}
+                {details.map(({ label, value }) => <div key={label}><dt className="text-description">{label}</dt><dd className="mt-0.5 break-words text-title">{value}</dd></div>)}
               </dl>
             </details>
           </Tabs.Content>
@@ -378,7 +386,7 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
               <p className="font-desc text-sm text-description">{c.presets}</p>
               <Segmented<ScopePreset | ''> size="sm" aria-label={c.presets} value={preset ?? ''} onChange={(v) => v && applyPreset(v)} options={[{ value: 'default', label: c.presetDefault }, { value: 'read', label: c.presetRead }]} />
             </div>
-            <p className="mb-3 font-desc text-sm text-description">{c.scopesHint}</p>
+            <p className="mb-3 font-desc text-sm text-description">{app ? c.scopesHintApp : c.scopesHint}</p>
             <div className="divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">
               {groupScopes(visible).map(({ group, scopes: list }) => {
                 const Icon = GROUP_ICON[group]
@@ -390,7 +398,7 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
                     <ChevronDown className="size-4 shrink-0 text-description transition-transform group-open:rotate-180" />
                   </summary>
                   <div className="divide-y divide-border-light border-t border-border-light">
-                    {list.map((s) => <Row key={s.name} checked={scopes.has(s.name)} onChange={(on) => setScopes(toggle(scopes, s.name, on))} title={text(s).label} desc={text(s).desc} code={s.name} tail={<>{asked.has(s.name) && !s.default && <Chip dashed>{c.requested}</Chip>}<Chip>{s.read_only ? c.read : c.write}</Chip></>} />)}
+                    {list.map((s) => <Row key={s.name} checked={scopes.has(s.name)} onChange={(on) => setScopes(toggle(scopes, s.name, on))} title={text(s).label} desc={text(s).desc} code={s.name} tail={<>{asked.has(s.name) && !s.default && <Chip dashed>{app ? c.requestedApp : c.requested}</Chip>}<Chip>{s.read_only ? c.read : c.write}</Chip></>} />)}
                   </div>
                 </details>
               })}
@@ -398,9 +406,9 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
           </Tabs.Content>
 
           <Tabs.Content value="risk" className="p-4 outline-none focus-visible:ring-2 focus-visible:ring-focus">
-            <p className="mb-3 font-desc text-sm text-description">{c.highRiskHint}</p>
+            <p className="mb-3 font-desc text-sm text-description">{app ? c.highRiskHintApp : c.highRiskHint}</p>
             <div className="divide-y divide-danger-line overflow-hidden rounded-lg border border-danger-line bg-danger-wash">
-              {risky.map((s) => <Row key={s.name} danger icon={RISK_ICON[s.name] ?? TriangleAlert} checked={scopes.has(s.name)} onChange={(on) => setScopes(toggle(scopes, s.name, on))} title={text(s).label} desc={text(s).desc} code={s.name} tail={<>{asked.has(s.name) && <Chip dashed>{c.requested}</Chip>}{s.step_up && <Chip className="border-danger-border bg-danger-bg text-danger-fg">{c.needsPassword}</Chip>}</>} />)}
+              {risky.map((s) => <Row key={s.name} danger icon={RISK_ICON[s.name] ?? TriangleAlert} checked={scopes.has(s.name)} onChange={(on) => setScopes(toggle(scopes, s.name, on))} title={text(s).label} desc={text(s).desc} code={s.name} tail={<>{asked.has(s.name) && <Chip dashed>{app ? c.requestedApp : c.requested}</Chip>}{s.step_up && <Chip className="border-danger-border bg-danger-bg text-danger-fg">{c.needsPassword}</Chip>}</>} />)}
             </div>
           </Tabs.Content>
         </Tabs.Root>
@@ -412,7 +420,7 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
               {!orgs.size ? c.pickOrg : !state.count ? c.pickScope : <>{summary[0]}<b className="font-sans font-medium text-title">{summary[1]}</b>{summary[2]}<b className="font-sans font-medium text-title">{summary[3]}</b>{!state.highRisk.length && c.summaryNoRisk}</>}
             </p>
             {extraRequested.length > 0 && <div className="mt-3 border-t border-border-light pt-3" aria-live="polite">
-              <p className="text-sm font-medium text-title">{c.extraRequested}</p>
+              <p className="text-sm font-medium text-title">{app ? c.extraRequestedApp : c.extraRequested}</p>
               <ul className="mt-2 list-inside list-disc text-sm text-subtitle">{extraRequested.map((s) => <li key={s.name}>{text(s).label}</li>)}</ul>
             </div>}
             {state.highRisk.length > 0 && <div className="mt-3 rounded-lg border border-danger-line bg-danger-wash p-3">
@@ -434,11 +442,36 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
           </section>
           <details className="group rounded-lg border border-border-light">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 p-3 text-sm text-description [&::-webkit-details-marker]:hidden">{c.sessionDetails}<ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" /></summary>
-            <div className="space-y-2 border-t border-border-light p-3 font-desc text-xs text-description"><p>{c.fineToken}</p><p><GrantsLink parts={c.fineRevoke} /></p></div>
+            <div className="space-y-2 border-t border-border-light p-3 font-desc text-xs text-description"><p>{app ? c.fineTokenApp : c.fineToken}</p><p><GrantsLink parts={c.fineRevoke} /></p></div>
           </details>
         </aside>
       </div>
     </>
+  )
+}
+
+/** Who is asking, for a third-party client: its name, where its ID lives, where the browser returns, and why. */
+function ClientIdentity({ view }: { view: CliAuthView }) {
+  const c = useCliAuthText()
+  const cl = view.client
+  return (
+    <div className="mb-5 flex flex-col gap-3" data-testid="cli-client-identity">
+      {!cl.verified && <Callout tone="warn" title={c.unverifiedTitle}>{c.unverifiedBody}</Callout>}
+      <p className="font-desc text-base text-subtitle">{c.thirdPartySub(view.client_name)}</p>
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-3 rounded-xl border border-border-light bg-surface p-4 sm:grid-cols-2 lg:grid-cols-4">
+        {[
+          { icon: Bot, label: c.client, value: cl.name || view.client_name },
+          { icon: Globe, label: cl.host ? c.clientHost : c.clientId, value: <Mono>{cl.host || cl.id}</Mono>, title: cl.id },
+          { icon: ShieldCheck, label: c.callback, value: view.redirect_host ? <Mono>{view.redirect_host}</Mono> : '—', title: view.request.redirect_uri },
+          { icon: Server, label: c.purpose, value: c.mcpPurpose },
+        ].map(({ icon: Icon, label, value, title }) => (
+          <div key={label} className="min-w-0">
+            <dt className="flex items-center gap-1.5 font-desc text-sm text-description"><Icon className="size-3.5 shrink-0" strokeWidth={1.8} aria-hidden />{label}</dt>
+            <dd className="mt-0.5 truncate text-base font-medium text-title" title={title}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
   )
 }
 
@@ -459,7 +492,9 @@ function Done({ view, grant, redirecting }: { view: CliAuthView; grant: CliGrant
   return (
     <>
       <ResultIcon ok />
-      <Title title={c.doneTitle(view.client_name)}>{redirecting ? c.returning : c.doneSub}</Title>
+      <Title title={c.doneTitle(view.client_name)}>
+        {isThirdParty(view) ? (redirecting ? c.returningTo(view.redirect_host || view.client_name) : c.doneSubApp) : redirecting ? c.returning : c.doneSub}
+      </Title>
       <MetaList
         rows={[
           { label: c.device, value: grant.device_name || view.request.origin.device_name || c.unnamed },
@@ -493,6 +528,7 @@ function Expired() {
       <pre className="mt-5 rounded-md border border-border-light bg-fill-weak px-3.5 py-3 font-mono text-sm text-title">
         <span className="select-none text-helper">$ </span>{LOGIN_CMD}
       </pre>
+      <p className="mt-3 font-desc text-sm text-description">{c.expiredApp}</p>
     </>
   )
 }

@@ -108,6 +108,8 @@ import type {
   ExternalAccessResult,
   ImportResult,
   NotificationSettings,
+  NotifyTestInput,
+  NotifyTestResult,
   PanelDnsCheck,
   PanelDomainInput,
   PanelDomainState,
@@ -925,6 +927,8 @@ export const api = {
   notifications: (org: string) => request<NotificationSettings>(`${o(org)}/notifications`),
   putNotifications: (org: string, body: { language?: string; items: ChannelInput[] }) =>
     request<NotificationSettings>(`${o(org)}/notifications`, { method: 'PUT', body }),
+  testNotification: (org: string, channel: string, body: NotifyTestInput) =>
+    request<NotifyTestResult>(`${o(org)}/notifications/${id(channel)}/test`, { method: 'POST', body }),
 
   // Alerts and uptime monitors
   alertKinds: (org: string) => request<{ items: AlertKindInfo[] }>(`${o(org)}/alerts/kinds`).then((r) => r.items ?? []),

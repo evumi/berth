@@ -1,4 +1,4 @@
-package cli
+package catalog
 
 var coreSpecs = []*spec{
 	{name: "whoami", use: "Show your account and authorized organizations", method: "GET", path: "/me", scope: "account:read"},

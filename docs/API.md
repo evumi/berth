@@ -61,7 +61,7 @@ cannot be established.
 | POST | `/setup` | `{email, password, name, org_name}`; only when no users; creates owner + first org, logs in |
 | POST | `/auth/login` | `{email, password}` → sets cookies, `{user}`. Rate limited (below): 429 `rate_limited` with `Retry-After` in seconds. Passkey and SSO sign-in: see Account security |
 | POST | `/auth/logout` | also ends at once every open terminal of this session (`revoked`, see Terminal) |
-| GET | `/me` | `{user, orgs: [{org, role}], platform_admin, base_domain, public_ip}`. `base_domain` is the platform base domain (may be `""`), `public_ip` the address used for `sslip.io` names; together they let a client preview generated hostnames (see Domains) |
+| GET | `/me` | `{user, orgs: [{org, role}], platform_admin, base_domain, public_ip}`. `base_domain` is the platform base domain (may be `""`), `public_ip` the address used for `sslip.io` names; together they let a client preview generated hostnames (see Domains). A bearer request (OAuth access token) also gets `grant: {id, client_id, client_name, scopes, org_ids, high_risk_expires_at, resource}`: the grant behind the token, with its effective scopes (expired high-risk scopes are gone; `high_risk_expires_at` is `null` when it has none) and its audience `resource` (`""` for the CLI and this API, `"mcp"` for remote MCP clients). Cookie sessions never get `grant` |
 | POST | `/orgs` | `{name}` → org (caller becomes owner) |
 
 **Login limits.** Clients are keyed by address block: an IPv4 client by its address, an IPv6
@@ -76,6 +76,86 @@ as long before each following one (at most 15 min). Retrying early does not exte
 the owner on a fresh browser gets in after at most 30 s during an attack; a browser with a valid
 known-device cookie for that email skips the per-email cap entirely (its own pair backoff still
 applies).
+
+**Token audience.** Every OAuth grant has an RFC 8707 audience (`resource` in `/me` and
+`GET /oauth/grants`). Grants for the Berth CLI have `""` and work on this API. Grants with
+`"mcp"` belong to remote MCP clients: this API answers 401 `unauthorized` to their access
+tokens, which only the panel's `/mcp` endpoint accepts (it calls this API in-process on the
+caller's behalf, with the same scopes, roles and org binding). Refresh keeps a grant's audience.
+
+## OAuth clients and MCP
+
+The panel is an OAuth 2.1 authorization server at `<panel>/oauth` for two kinds of public
+clients: the Berth CLI (`client_id` `berth-cli`; device and browser flows) and third-party MCP
+clients (authorization code + PKCE only). Third-party clients identify themselves in one of two
+ways:
+
+- **Client ID metadata document**: the `client_id` is an `https` URL whose JSON document lists
+  `client_name`, `redirect_uris` and optionally `client_uri`. The panel fetches it through its
+  public-address guard (no private or loopback targets, no redirects, 5 s, 16 KiB), caches it for
+  its `Cache-Control` max-age (5 min–24 h, default 1 h), remembers a failure for 1 min, and keeps
+  using a known document for up to 7 days while its host is down. The host is shown on the
+  consent page.
+- **Dynamic registration** (RFC 7591, `--mcp-dcr`, on by default): the client registers at
+  `/oauth/register` and gets a `bdc_…` id. Its name is unverified; the consent page says so.
+
+Endpoints outside `/api/v1` (CORS `*`, never with credentials; none of them reads a cookie):
+
+| Method | Path | Result |
+|---|---|---|
+| GET | `/.well-known/oauth-authorization-server/oauth`, `/oauth/.well-known/openid-configuration` | Authorization server metadata (RFC 8414): the OpenID document plus `code_challenge_methods_supported: ["S256"]`, `token_endpoint_auth_methods_supported: ["none"]`, `client_id_metadata_document_supported: true` and, when registration is on, `registration_endpoint` |
+| GET | `/.well-known/oauth-protected-resource/mcp` (also without `/mcp`) | Protected resource metadata (RFC 9728): `{resource: "<panel>/mcp", authorization_servers: ["<panel>/oauth"], scopes_supported, bearer_methods_supported: ["header"], resource_name}`. 404 when MCP is off |
+| POST | `/oauth/register` | `{redirect_uris, client_name?, client_uri?, grant_types?, response_types?, token_endpoint_auth_method?}` → 201 `{client_id, client_id_issued_at, redirect_uris, grant_types: ["authorization_code","refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none", client_name?, client_uri?}`. Only public clients (`none`), only `authorization_code`/`refresh_token` and `code`; redirect URIs are `https` or loopback `http` (`127.0.0.1`, `[::1]`, `localhost`), without fragments. 10 registrations per IP per hour (429 with `Retry-After`); at most 10,000 clients (503 `temporarily_unavailable`). A client unused for 30 days is deleted. 404 when registration is off |
+| GET | `/oauth/authorize` | Authorization code + PKCE (`S256`). A third-party client must send `resource=<panel>/mcp` (RFC 8707); without it, or with another resource, it gets `invalid_target`. Redirect URIs must match exactly, except that a loopback redirect may use any port (RFC 8252) |
+| POST | `/oauth/token`, `/oauth/revoke` | Token and revocation. A third-party token request that names a `resource` must name the grant's; refresh keeps the audience. Access tokens last 1 h; a grant unused for 30 days expires |
+| POST | `/mcp` | The remote MCP endpoint, below |
+
+OAuth errors are `{"error", "error_description"}`: `invalid_target` (wrong or missing
+`resource`), `invalid_client_metadata`, `invalid_redirect_uri` (registration), `unauthorized_client`
+(a third-party client on the device flow), `temporarily_unavailable` (registration full).
+
+**Third-party policy.** The scope catalog is the CLI's minus `terminal` and `platform:admin`,
+which are never granted to a third-party client. Every high-risk scope (`secrets:reveal`,
+`databases:read`, `databases:query`) needs the user's password on the consent page, and lasts
+`1h` or `24h` (no `168h`). The pre-selected scopes are the read-only ones plus
+`projects:write`, `services:write`, `deploy` and `variables:write`. Third-party grants get
+resource `"mcp"` and work only on `/mcp` (see Token audience).
+
+Consent and grant routes (`/api/v1`, browser session; writes need CSRF):
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/oauth/device?user_code=` | The pending device request for a code, as below. Code lookups are rate limited per user (429) |
+| GET | `/oauth/requests/{request}` | `{request: {id, kind: "device"\|"browser", client_id, resource?, redirect_uri?, scopes, user_code?, origin: {ip, user_agent, device_name}, created_at, expires_at}, client_name, client: {id, name, kind: "cli"\|"metadata"\|"registered", verified, host?, uri?}, redirect_host?, scopes: [{name, high_risk, step_up, platform_admin, default, read_only}], high_risk_ttls, platform_admin, orgs: [{id, slug, name, role}]}`. `scopes` and `high_risk_ttls` already follow the client's policy. `verified` is false for registered clients. 404 for an unknown or expired request |
+| POST | `/oauth/requests/{request}/approve` | `{orgs, scopes, high_risk_ttl?, password?, device_name?}` → `{grant, redirect}`. 422 `invalid` with `field` `scopes` (unknown, or "cannot be granted to this client"), `orgs`, `high_risk_ttl` or `password` ("enter your password to grant these high-risk permissions", "wrong password"); password attempts are rate limited (429). A third-party grant is named after its client. `redirect` is where the browser goes next (browser flows) |
+| POST | `/oauth/requests/{request}/deny` | → `{redirect}`; the client gets `access_denied` |
+| GET | `/oauth/grants` | `{items: [{id, client_id, client_name, client_kind, client_verified, device_name, scopes, org_ids, high_risk_expires_at, resource, created_at, last_used_at}]}`: the user's authorized clients |
+| DELETE | `/oauth/grants/{grant}` | Revokes the grant and its tokens; 204 |
+
+Audit actions (in each granted org): `oauth.grant_created` (with `client_id`, scopes and, for
+third parties, `resource`), `oauth.grant_revoked`, `oauth.scope_used` for each high-risk use,
+and `mcp.tool_called` for each change or high-risk read an MCP tool makes (`client_id`, tool,
+command, method, route; never arguments or bodies).
+
+### Remote MCP (`/mcp`)
+
+Streamable HTTP, stateless (`--mcp`, on by default). Only `Authorization: Bearer` authenticates;
+cookies are ignored and never passed on. The token may be a Berth CLI token (resource `""`) or
+a third-party token (resource `"mcp"`); any other audience is refused. Each tool call is
+dispatched in-process into `/api/v1` with the caller's own bearer, so scopes, roles, org
+binding, rate limits and audits apply exactly as for the CLI. The tools are those of
+`berth mcp` (cli/README.md "MCP"). High-risk commands are hidden unless the URL has
+`?high_risk=1`; the grant's scopes still apply.
+
+| Status | When |
+|---|---|
+| 401 + `WWW-Authenticate: Bearer resource_metadata="<panel>/.well-known/oauth-protected-resource/mcp", scope="…"[, error="invalid_token"]` | No bearer, or an invalid, expired or wrong-audience token |
+| 403 + `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"` | Only with `--mcp-scope-challenge`: a call needs a scope the grant lacks (otherwise this is a tool error naming the scope) |
+| 404 `not_found` | MCP is turned off |
+
+Tool calls are limited to 120 per user per minute (`--mcp-rate-limit`); over the limit a call
+returns a tool error. Results are cut at 24 KiB (`--mcp-max-result-bytes`). Request bodies are
+capped at 1 MiB.
 
 ## Platform accounts and email
 
@@ -1837,10 +1917,11 @@ preview limits.
 | GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, format, created_at, updated_at}]}` |
 | GET | `/orgs/{org}/notifications/telegram-preview?sample=&lang=&scheme=` | An example Telegram widget card as an HTML document for an `<iframe sandbox="allow-scripts">`: the built-in template with sample data. `sample`: `deploying`, `live`, `failed`, `firing`, `resolved`; `lang`: `zh` or `en`; `scheme`: `light` or `dark`. Its own CSP (`default-src 'none'`, inline script and style only, `sandbox allow-scripts`, `frame-ancestors 'self'`); it posts `{berthWidgetHeight}` to the parent. No tenant data |
 | PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...], format?}]}` replaces the list. `kind`: `webhook`, `slack`, `telegram`, `email`, `discord`, `feishu`, `dingtalk`, `wecom`. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. `format` is `text` (default) or `widget` (telegram only); omitted on an existing channel it keeps the stored value. At most 20 channels |
+| POST | `/orgs/{org}/notifications/{channel}/test` | owner: `{event, state?, format?}` sends one made-up event to a saved channel right away, to check that it works; see "Test sends" below. → `{ok, subscribed, delivered_as?, fallback?, detail?, error?}` |
 
 | Kind | Fields |
 |---|---|
-| `webhook` | `url` (secret), `signing_secret` (≥ 16 chars, secret). `POST` JSON `{event, org_id, project, service, service_id, environment, deployment_id, node, hostname, title, message, at}` with headers `X-Berth-Event`, `X-Berth-Timestamp` (unix seconds) and `X-Berth-Signature: sha256=<hex HMAC-SHA256(signing_secret, "<timestamp>.<body>")>` |
+| `webhook` | `url` (secret), `signing_secret` (≥ 16 chars, secret). `POST` JSON `{event, org_id, project, service, service_id, environment, deployment_id, node, hostname, title, message, at, test?}` with headers `X-Berth-Event`, `X-Berth-Timestamp` (unix seconds) and `X-Berth-Signature: sha256=<hex HMAC-SHA256(signing_secret, "<timestamp>.<body>")>` |
 | `slack` | `url`: the incoming webhook URL (secret, https) |
 | `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel`. `format: "widget"` sends private chats (a positive numeric `target`) a built-in [Telegram widget](https://core.telegram.org/bots/widgets) card through `sendWidget`; see below |
 | `email` | `target`: one address; uses enabled platform Resend settings first, otherwise the panel's legacy SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
@@ -1848,6 +1929,27 @@ preview limits.
 | `feishu` | `url` (secret): custom bot webhook `https://open.feishu.cn/open-apis/bot/v2/hook/{token}` or `https://open.larksuite.com/...`; optional `signing_secret` (secret): adds `timestamp` (unix seconds) and `sign = base64(HMAC-SHA256(key="<timestamp>\n<secret>", msg=""))`. Sent as an interactive card; a non-zero `code` in the answer is a failure |
 | `dingtalk` | `url` (secret): robot webhook `https://oapi.dingtalk.com/robot/send?access_token={token}`; optional `signing_secret` (secret, `SEC...`): adds query `timestamp` (unix ms) and `sign = urlencode(base64(HMAC-SHA256(secret, "<timestamp>\n<secret>")))`. Sent as markdown; a non-zero `errcode` is a failure |
 | `wecom` | `url` (secret): WeCom group bot webhook `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}`. Sent as markdown (≤ 4096 bytes); a non-zero `errcode` is a failure |
+
+Test sends: `event` is any subscribable event kind (the channel need not subscribe to it;
+`subscribed` says whether it does). `state` is `firing` (default), `reminder` or `resolved`, for
+alert events only. `format` (`text` or `widget`, telegram only) overrides the channel's format for
+this send, so both can be tried. The sample names example objects (`example-project /
+example-service`, `production`, `dep_example`, `inc_example`), its title starts with `[Test]` /
+`[测试]`, a widget card's sub line starts with `Test ·` / `测试 ·`, and notification templates
+apply as they would to a real event. It is one attempt with a 20 s limit (template included) and
+no retries; a Telegram card is sent fresh and never recorded or edited, without the panel link.
+Webhooks get `"test": true` and an `X-Berth-Test: 1` header. A delivery failure is
+`200 {ok: false, error}`. `error` keeps the target's own answer (HTTP status, a chat platform's
+code and message, Telegram's description) with the channel's URL, tokens and signing secret
+scrubbed; network failures become a fixed phrase (timeout, private address refused, host does not
+resolve, connection refused, TLS failure, unreachable) so a test never shows the addresses the
+panel resolves; email failures say only that the panel log has the reason (they describe the
+operator's mail relay). For Telegram, `delivered_as` is `text` or `widget`, and `fallback` says
+why a widget went out as text: `private_only` (a group, channel or `@name`) or `widget_refused`
+(Telegram refused it; `detail` is its answer). A channel id of another org is 404. Invalid input
+is 422 before any budget is spent; then six tests per minute per channel and per user, both
+checked before either is charged (429 with `Retry-After`). Audited as `notifications.test` with
+the event, state, format and outcome.
 
 Chat platform URLs must be https on the platform's own host (no other host, port, credentials or
 fragment), so a channel cannot point the panel at another address. Their `secret_last4` is the
