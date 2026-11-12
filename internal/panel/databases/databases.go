@@ -332,13 +332,32 @@ func Normalize(svc *core.Service) error {
 	if !ok {
 		return fmt.Errorf("database_kind must be postgres, mysql, redis, mongodb or libsql")
 	}
-	if v := svc.Source.DatabaseVersion; v != "" && v != k.Version {
-		return fmt.Errorf("%s version %s is not available; supported: %s", k.Name, v, k.Version)
+	ver, ok := LookupVersion(k.Name, svc.Source.DatabaseVersion)
+	if !ok {
+		return &FieldError{Field: "source.database_version", Message: fmt.Sprintf("%s version %s is not available; supported: %s", k.Name, svc.Source.DatabaseVersion, versionIDs(k.Name))}
 	}
 	if err := ValidatePoolMode(k.Name, svc.Source.DatabasePoolMode); err != nil {
 		return err
 	}
-	svc.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabaseVersion: k.Version, Image: k.Image, DatabasePoolMode: svc.Source.DatabasePoolMode}
+	size := DataVolumeSize(svc)
+	if err := ValidateVolumeSize(size); err != nil {
+		return &FieldError{Field: "volume_size_gb", Message: err.Error()}
+	}
+	src := core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabaseVersion: ver.ID, Image: ver.Image, DatabasePoolMode: svc.Source.DatabasePoolMode}
+	if svc.Source.DatabaseCustomImage {
+		// The caller validates the reference itself (syntax, reserved names, credential).
+		if svc.Source.Image == "" {
+			return &FieldError{Field: "source.image", Message: "a custom database image needs source.image"}
+		}
+		if svc.Platform != "" {
+			return &FieldError{Field: "source.image", Message: "platform databases run Berth's pinned image"}
+		}
+		src.Image, src.DatabaseCustomImage, src.RegistryCredentialID = svc.Source.Image, true, svc.Source.RegistryCredentialID
+	}
+	if k.Name == "postgres" {
+		src.DatabaseDataDir = svc.Source.DatabaseDataDir // server-owned: Create sets it, PATCH keeps it
+	}
+	svc.Source = src
 	svc.Public = false
 	svc.Port = k.Port
 	svc.Stateful = true
@@ -348,8 +367,11 @@ func Normalize(svc *core.Service) error {
 		if k.Name == "mongodb" && svc.Replicas == 2 {
 			return fmt.Errorf("MongoDB requires one member or at least three voting members for rolling updates")
 		}
-		if svc.Replicas > MaxMembers {
-			return fmt.Errorf("a %s database runs at most %d members (one primary and %d replicas)", k.Name, MaxMembers, MaxMembers-1)
+		if svc.Replicas > ver.MaxMembers {
+			if ver.MaxMembers <= 1 {
+				return fmt.Errorf("%s runs as a single member (no replication)", ver.Label)
+			}
+			return fmt.Errorf("a %s database runs at most %d members (one primary and %d replicas)", ver.Label, ver.MaxMembers, ver.MaxMembers-1)
 		}
 		svc.Replicas = max(svc.Replicas, 1)
 		svc.Strategy = core.StrategyRolling
@@ -371,8 +393,8 @@ func Normalize(svc *core.Service) error {
 	if svc.Health.StartTimeoutSecs < k.StartTimeout {
 		svc.Health.StartTimeoutSecs = k.StartTimeout
 	}
-	svc.Command = MemberCommand(k.Name)
-	svc.Volumes = []core.Volume{{Name: "data", MountPath: k.Mount}}
+	svc.Command = memberCommand(k.Name, ver.Engine)
+	svc.Volumes = []core.Volume{{Name: "data", MountPath: ver.Mount, SizeGB: size}}
 	return nil
 }
 
@@ -478,6 +500,11 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 		svc.CreatedAt = m.now()
 	}
 	svc.OrgID = orgID
+	// New PostgreSQL databases get the version's PGDATA for good; a PGDATA variable never moves it.
+	svc.Source.DatabaseDataDir = ""
+	if v, ok := VersionOf(svc); ok && svc.Source.DatabaseKind == "postgres" && svc.Platform == "" {
+		svc.Source.DatabaseDataDir = v.PGDATA
+	}
 	return st.Tx(ctx, func(st store.Store) error {
 		os := st.Org(orgID)
 		for _, id := range opt.LinkTo {

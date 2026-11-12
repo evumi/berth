@@ -5,6 +5,7 @@ import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import type { RegistryCredential, RegistryCredentialInput } from '@/lib/types'
 import { useT } from '@/i18n'
+import { singleLabelServer } from '@/lib/db-options'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { ErrorState } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
@@ -31,7 +32,8 @@ function Credentials() {
     {list.isError && <ErrorState error={list.error} onRetry={() => void list.refetch()} />}
     {list.data?.items.map(c => <div key={c.id} className="flex flex-wrap items-center justify-between gap-3 border-b border-border-light py-3">
       <div><div className="font-medium text-title">{c.name}</div><p className="font-mono text-sm text-description">{c.server} · {c.username} · ••••{c.password_last4}</p></div>
-      <div className="flex gap-2"><Button onClick={() => setEditing(c)}>{b.edit}</Button><Button variant="danger" onClick={() => setRemoving(c)}>{b.remove}</Button></div>
+      <div className="flex gap-2">{!singleLabelServer(c.server) && <Button onClick={() => setEditing(c)}>{b.edit}</Button>}<Button variant="danger" onClick={() => setRemoving(c)}>{b.remove}</Button></div>
+      {singleLabelServer(c.server) && <Callout tone="warn" className="w-full">{t.dbOptions.singleLabelCredential(c.server)}</Callout>}
     </div>)}
     {editing && <CredentialForm key={typeof editing === 'string' ? editing : editing.id} org={org} credential={editing === 'new' ? undefined : editing} onDone={() => setEditing(null)} />}
     {removing && <ConfirmDialog open title={b.remove} body={<>{b.removeHint}<p className="mt-2 font-medium">{removing.name}</p></>} loading={remove.isPending} onOpenChange={open => !open && setRemoving(null)} onConfirm={() => remove.mutate(removing.id)} />}

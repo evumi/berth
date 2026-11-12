@@ -56,10 +56,14 @@ const passwordEnv = "REDIS_PASSWORD"
 // The agents' forwarder probe user (core.RedisProbeUser, ROLE and PING only) follows the default
 // user, its password derived from REDIS_PASSWORD like core.RedisProbePassword and stored as its
 // SHA-256; an older berth-probe line is replaced.
-const startScript = `set -e
+//
+// BERTH_RESEED is one-shot (databases.ReseedGuard): a Docker restart of a reseeded replica that
+// was promoted since keeps its data.
+var startScript = `set -e
 umask 077
 [ -n "$REDIS_PASSWORD" ] || { echo "REDIS_PASSWORD is empty" >&2; exit 1; }
-if [ "${BERTH_ROLE:-}" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
+` + databases.ReseedGuard("/data") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /data/*; fi
+` + databases.RecordStartToken + `
 f=/data/users.acl
 h=$(printf %s "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
 p=$(printf 'berth-probe:%s' "$REDIS_PASSWORD" | sha256sum | cut -c1-64)

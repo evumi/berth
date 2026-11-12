@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 type registrySecretOpener interface {
@@ -26,7 +27,7 @@ func (r *run) loadRemoteRegistry(ctx context.Context) error {
 	if err != nil {
 		return errors.New("the configured registry credential is unavailable")
 	}
-	host, _, ok := strings.Cut(r.image, "/")
+	host, ok := core.ImageRegistryHost(r.image) // Docker Hub when the first part is no host
 	if !ok || !strings.EqualFold(host, cred.Server) {
 		return errors.New("the image registry does not match the pull credential")
 	}

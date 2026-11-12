@@ -177,6 +177,8 @@ export interface Source {
   database_kind?: string
   database_version?: string
   database_pool_mode?: 'transaction' | 'session'
+  /** image is the user's own image built on database_version's official one. */
+  database_custom_image?: boolean
   compose_file?: string
   compose_service?: string
 }
@@ -205,6 +207,8 @@ export interface Resources {
 export interface Volume {
   name: string
   mount_path: string
+  /** Database volumes: size threshold in GB, compared with usage, never enforced. */
+  size_gb?: number
 }
 
 export interface Build {
@@ -1072,6 +1076,47 @@ export interface ImportResult {
 export type DatabaseKind = 'postgres' | 'mysql' | 'redis' | 'mongodb' | 'libsql'
 
 /** A database service with its links (POST services with source.type=database, GET .../links). */
+/** GET /database-catalog (internal/panel/databases/catalog.go). */
+export interface DatabaseVersion {
+  id: string
+  label: string
+  engine: string
+  image: string
+  mount_path: string
+  default: boolean
+  max_members: number
+  eol?: string
+  deprecated?: boolean
+  license: string
+}
+export interface DatabaseCatalogEngine {
+  kind: DatabaseKind
+  port: number
+  url_variable: string
+  default_version: string
+  memory_mb: number
+  versions: DatabaseVersion[]
+  features: { replication: boolean; proxy?: string; probe?: string; external_tls: boolean }
+}
+export interface DatabaseCatalog {
+  engines: DatabaseCatalogEngine[]
+  storage: { driver: string; enforced: boolean; min_gb: number; max_gb: number; warn_percent: number }
+}
+export type VolumeUsageState = 'ok' | 'warning' | 'over' | 'unknown'
+/** GET /services/{service}/storage. */
+export interface DatabaseStorage {
+  service_id: string
+  environment_id: string
+  persistent: boolean
+  driver: string
+  enforced: boolean
+  size_gb: number
+  warn_percent: number
+  mount_path: string
+  volumes: { member: number; role?: string; node_id: string; volume: string; used_bytes: number | null; measured_at?: string; state: VolumeUsageState }[]
+  backups: { schedule_hour: number; target_configured: boolean; last_succeeded_at?: string; last_succeeded_size_bytes?: number }
+}
+
 export interface DatabaseView extends Service {
   link_to: string[]
   /** UTC hour of the daily backup, -1 = off. */

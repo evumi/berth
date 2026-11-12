@@ -350,6 +350,7 @@ func (s *server) routes() http.Handler {
 			r.Post("/orgs", s.createOrg)
 			r.Get("/github/app", s.githubApp)
 			r.Get("/templates", s.listTemplates)
+			r.Get("/database-catalog", s.databaseCatalog)
 			r.Route("/platform/accounts", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.accountSettings)

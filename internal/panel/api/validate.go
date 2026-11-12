@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -179,7 +180,7 @@ func (s *server) normalize(svc *core.Service) error {
 	if err := normalizeService(svc); err != nil {
 		return err
 	}
-	if svc.Source.Type == core.SourceImage {
+	if svc.Source.Type == core.SourceImage || svc.Source.Type == core.SourceDatabase && svc.Source.DatabaseCustomImage {
 		addr := ""
 		if s.d.RegistryAddr != nil {
 			addr = s.d.RegistryAddr()
@@ -229,7 +230,14 @@ func normalizeService(s *core.Service) error {
 	case core.SourceDatabase:
 		// The database kind fixes image, port, volume and privacy (internal/panel/databases).
 		if err := databases.Normalize(s); err != nil {
+			var fe *databases.FieldError
+			if errors.As(err, &fe) {
+				return invalid(fe.Field, fe.Message)
+			}
 			return invalid("source.database_kind", err.Error())
+		}
+		if s.Source.DatabaseCustomImage && !validImage(s.Source.Image) {
+			return invalid("source.image", "image must be a valid image reference, e.g. ghcr.io/acme/postgres:17 or postgis/postgis@sha256:…")
 		}
 	case core.SourceCompose:
 		return invalid("source.type", "compose services are created through POST /projects/{project}/compose")
@@ -261,6 +269,9 @@ func normalizeService(s *core.Service) error {
 		s.Source = core.Source{Type: core.SourceWorker, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir, GitHubRepoID: src.GitHubRepoID}
 	default:
 		return invalid("source.type", "source.type must be git or image")
+	}
+	if s.Source.Type != core.SourceDatabase && slices.ContainsFunc(s.Volumes, func(v core.Volume) bool { return v.SizeGB != 0 }) {
+		return invalid("volumes", "a volume size threshold is only available for database volumes")
 	}
 	if err := duckdb.Normalize(s); err != nil {
 		if ie, ok := errors.AsType[*duckdb.InvalidError](err); ok {

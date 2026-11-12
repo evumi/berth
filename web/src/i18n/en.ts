@@ -4,6 +4,7 @@ import { nodeMigrationEn } from './node-migration'
 import { panelMoveEn } from './panel-move'
 import { logDrainsEn, logSearchEn } from './log-history'
 import { storageEn } from './storage'
+import { dbOptionsEn } from './db-options'
 import { extensionsEn } from './extensions'
 import { alertsEn, uptimeEn } from './alerts'
 import type { Messages } from './zh'
@@ -14,6 +15,7 @@ export const en: Messages = {
   nodeMigration: nodeMigrationEn,
   panelMove: panelMoveEn,
   storage: storageEn,
+  dbOptions: dbOptionsEn,
   extensions: extensionsEn,
   logSearch: logSearchEn,
   logDrains: logDrainsEn,
@@ -1788,7 +1790,7 @@ export const en: Messages = {
     newSubtitle: 'Data lives in its own volume, passwords are generated, and the services you pick get a connection URL.',
     kind: 'Database',
     version: 'Version',
-    versionHint: 'One version per database for now',
+    versionHint: 'Cannot be changed after creation',
     nameHint: (port: number) => `A stable service-ID address is assigned on creation, using port ${port}. Linked services receive it automatically in their connection variables.`,
     nameTaken: 'A service with this name already exists in the project',
     linkTo: 'Which services use it',

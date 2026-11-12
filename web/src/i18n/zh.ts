@@ -4,6 +4,7 @@ import { nodeMigrationZh } from './node-migration'
 import { panelMoveZh } from './panel-move'
 import { logDrainsZh, logSearchZh } from './log-history'
 import { storageZh } from './storage'
+import { dbOptionsZh } from './db-options'
 import { extensionsZh } from './extensions'
 import { alertsZh, uptimeZh } from './alerts'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
@@ -13,6 +14,7 @@ export const zh = {
   nodeMigration: nodeMigrationZh,
   panelMove: panelMoveZh,
   storage: storageZh,
+  dbOptions: dbOptionsZh,
   extensions: extensionsZh,
   logSearch: logSearchZh,
   logDrains: logDrainsZh,
@@ -1773,7 +1775,7 @@ export const zh = {
     newSubtitle: '数据保存在专用的数据卷里，密码自动生成，并自动告诉你选中的服务怎么连接。',
     kind: '数据库类型',
     version: '版本',
-    versionHint: '每种数据库目前只提供这一个版本',
+    versionHint: '创建后不能更改',
     nameHint: (port: number) => `创建后分配稳定的 serviceID 内网地址，端口为 ${port}；连接变量会自动注入所选服务。`,
     nameTaken: '这个项目里已经有同名服务了',
     linkTo: '哪些服务要用它',

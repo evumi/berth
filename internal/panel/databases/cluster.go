@@ -47,6 +47,14 @@ const (
 	EnvPrimaryHost = "BERTH_PRIMARY_HOST" // member alias of the primary (replicas)
 	EnvMemberHost  = "BERTH_MEMBER_HOST"  // own member alias
 	EnvReseed      = "BERTH_RESEED"       // "1": discard the data and copy it from the primary
+	// EnvStartToken is new for every container the panel creates for a Postgres member. The
+	// member script records it in PGDATA, so a restart of the same container (Docker's
+	// on-failure policy) is told apart from a start the panel asked for: only the latter may
+	// reseed or demote a data directory (postgresMemberScript).
+	EnvStartToken = "BERTH_START_TOKEN"
+	// EnvPGDATA is panel-owned for Postgres members: the catalog version decides where the data
+	// lives, never the image or a service variable.
+	EnvPGDATA = "PGDATA"
 )
 
 // Clustered reports whether kind runs as members with replication.
@@ -259,17 +267,38 @@ func ProxyEnv(slug string, primary int) map[string]string {
 //
 // wal_log_hints keeps pg_rewind possible after an unclean switchover; hot_standby_feedback
 // keeps a backup's long pg_dump on a replica from being cancelled by the primary's vacuum.
+//
+// PGDATA is the volume's mount point up to PostgreSQL 17 and cannot be removed itself (EBUSY),
+// so wipe empties it instead.
+//
+// The role comes from the container's environment, which a restart of the same container
+// (Docker's on-failure policy) keeps even after the panel promoted the member in place. So a
+// data directory that is a primary (PG_VERSION without standby.signal; pg_promote removes the
+// signal) is demoted or wiped only on a start the panel asked for: BERTH_START_TOKEN differs
+// from the token the last start recorded in PGDATA. A restart refuses instead of turning the
+// live primary into a standby or emptying it. BERTH_RESEED is one-shot the same way.
 const postgresMemberScript = `set -eu
 export PGPASSWORD="$POSTGRES_PASSWORD"
 hba='host replication all all scram-sha-256'
+wipe() { mkdir -p "$PGDATA"; find "$PGDATA" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; }
+tokenf="$PGDATA/berth-start-token"
+token="${BERTH_START_TOKEN:-}"
+asked=0
+if [ -n "$token" ] && [ "$(cat "$tokenf" 2>/dev/null || true)" != "$token" ]; then asked=1; fi
 mkdir -p /docker-entrypoint-initdb.d
 printf '%s\n' "grep -qxF '$hba' \"\$PGDATA/pg_hba.conf\" || echo '$hba' >> \"\$PGDATA/pg_hba.conf\"" > /docker-entrypoint-initdb.d/00-berth-replication.sh
 if [ "$BERTH_ROLE" = replica ]; then
-	if [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf "$PGDATA"; fi
+	if [ -s "$PGDATA/PG_VERSION" ] && [ ! -e "$PGDATA/standby.signal" ] && [ "$asked" != 1 ]; then
+		echo "berth: refusing to start as a replica: $PGDATA holds a primary (it was promoted) and this restart was not requested by the panel; nothing was changed. Deploy the database to settle the member roles." >&2
+		exit 1
+	fi
+	if [ "${BERTH_RESEED:-}" = 1 ] && { [ "$asked" = 1 ] || [ -z "$token" ]; }; then
+		echo "berth: discarding this replica's data to copy the primary again"; wipe
+	fi
 	if [ ! -s "$PGDATA/PG_VERSION" ]; then
-		rm -rf "$PGDATA"; mkdir -p "$PGDATA"
+		wipe
 		until pg_basebackup -h "$BERTH_PRIMARY_HOST" -p 5432 -U "$POSTGRES_USER" -D "$PGDATA" -X stream -c fast -w; do
-			echo "berth: waiting for the primary $BERTH_PRIMARY_HOST to copy its data"; rm -rf "$PGDATA"; mkdir -p "$PGDATA"; sleep 3
+			echo "berth: waiting for the primary $BERTH_PRIMARY_HOST to copy its data"; wipe; sleep 3
 		done
 	fi
 	sed -i '/ # berth-fence$/d' "$PGDATA/pg_hba.conf"
@@ -280,6 +309,9 @@ if [ "$BERTH_ROLE" = replica ]; then
 	chown -R postgres:postgres "$PGDATA"; chmod 700 "$PGDATA"
 elif [ -s "$PGDATA/PG_VERSION" ]; then
 	rm -f "$PGDATA/standby.signal"
+fi
+if [ -n "$token" ] && [ -s "$PGDATA/PG_VERSION" ]; then
+	printf '%s\n' "$token" > "$tokenf"; chown postgres:postgres "$tokenf" 2>/dev/null || true
 fi
 if [ -s "$PGDATA/pg_hba.conf" ]; then grep -qxF "$hba" "$PGDATA/pg_hba.conf" || echo "$hba" >> "$PGDATA/pg_hba.conf"; fi
 exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_wal_senders=16 -c wal_keep_size=1024 \
@@ -296,14 +328,20 @@ exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_
 // Every existing data directory starts fenced, regardless of persisted role flags copied by
 // CLONE. Only an explicit panel control operation makes the confirmed primary writable.
 // Fresh directories cannot use super_read_only until image initialization has finished.
-const mysqlMemberScript = `set -eu
-if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /var/lib/mysql/* /var/lib/mysql/.[!.]* 2>/dev/null || true; fi
+//
+// BERTH_RESEED is one-shot (ReseedGuard). The start token is recorded only once the image has
+// initialized the directory (MySQL refuses to initialize a non-empty one): by a watcher on the
+// first start, and before every restart of the supervisor loop (CLONE replaces the directory).
+var mysqlMemberScript = `set -eu
+` + ReseedGuard("/var/lib/mysql") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /var/lib/mysql/* /var/lib/mysql/.[!.]* 2>/dev/null || true; fi
+if [ -n "$token" ]; then (until [ -d /var/lib/mysql/mysql ]; do sleep 1; done; printf '%s\n' "$token" > "$tokenf") & fi
 ro=ON
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid"; fi; exit 0' TERM INT
 while :; do
 	super=OFF
 	if [ -d /var/lib/mysql/mysql ]; then super=ON; fi
+	if [ "$super" = ON ]; then ` + recordStartToken + `; fi
 	MYSQLD_PARENT_PID=$$ docker-entrypoint.sh mysqld --server-id=$((BERTH_MEMBER + 1)) --gtid-mode=ON --enforce-gtid-consistency=ON \
 		--report-host="$BERTH_MEMBER_HOST" --plugin-load-add=mysql_clone.so --persisted-globals-load=OFF --read-only="$ro" --super-read-only="$super" &
 	pid=$!
@@ -316,11 +354,15 @@ done`
 // agents' forwarder probe user (core.RedisProbeUser: ROLE and PING only), whose password is
 // derived from REDIS_PASSWORD exactly like core.RedisProbePassword; the file stores only its
 // SHA-256 (core.RedisProbePasswordHash), never a plaintext probe password.
-const redisMemberScript = `set -eu
+//
+// BERTH_RESEED is one-shot (ReseedGuard): a Docker restart of a reseeded replica, which the
+// panel may have promoted in place since, keeps its data.
+var redisMemberScript = `set -eu
 umask 077
 cfg=/data/berth-redis.conf
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/*; fi
+` + ReseedGuard("/data") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /data/*; fi
+` + recordStartToken + `
 printf 'appendonly yes\nrequirepass "%s"\nmasterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
 p=$(printf 'berth-probe:%s' "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
 h=$(printf '%s' "$p" | sha256sum | cut -c1-64)
@@ -336,16 +378,55 @@ exec docker-entrypoint.sh redis-server "$cfg"`
 
 // mongoMemberScript starts mongod as a member of replica set rs0. Members authenticate to each
 // other with the key in MONGO_REPLICA_KEY (written to a file only mongod can read). The agent
-// initiates the set and adds members.
-const mongoMemberScript = `set -eu
-if [ "$BERTH_ROLE" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then rm -rf /data/db/*; fi
+// initiates the set and adds members. BERTH_RESEED is one-shot (ReseedGuard).
+var mongoMemberScript = `set -eu
+` + ReseedGuard("/data/db") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /data/db/*; fi
+` + recordStartToken + `
 umask 077
 printf '%s' "$MONGO_REPLICA_KEY" > /etc/berth-mongo.key
 chown mongodb:mongodb /etc/berth-mongo.key 2>/dev/null || chown 999:999 /etc/berth-mongo.key
 exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /etc/berth-mongo.key --bind_ip_all`
 
-// MemberCommand is the command of a member container of kind.
-func MemberCommand(kind string) []string {
+// ReseedGuard is the shell lines that set reseed=1 when this start of a replica should discard
+// its data: BERTH_RESEED is set and BERTH_START_TOKEN differs from the token the last start
+// recorded in dir (berth-start-token). A Docker restart of the same container (an OOM kill)
+// keeps its environment, BERTH_RESEED included, but not a new token, so it never wipes again,
+// even if the panel promoted the member in place since. Without a token (a container from an
+// older panel) BERTH_RESEED applies as before. It also sets tokenf and token for
+// recordStartToken.
+func ReseedGuard(dir string) string {
+	return `tokenf=` + dir + `/berth-start-token
+token="${BERTH_START_TOKEN:-}"
+reseed=0
+if [ "${BERTH_ROLE:-}" = replica ] && [ "${BERTH_RESEED:-}" = 1 ]; then
+	if [ -z "$token" ] || [ "$(cat "$tokenf" 2>/dev/null || true)" != "$token" ]; then reseed=1
+	else echo "berth: BERTH_RESEED was applied by an earlier start of this container; keeping the data"; fi
+fi
+`
+}
+
+// recordStartToken records this start's token after ReseedGuard (and any wipe).
+const recordStartToken = `if [ -n "$token" ]; then printf '%s\n' "$token" > "$tokenf"; fi`
+
+// RecordStartToken is recordStartToken for scripts outside this package.
+const RecordStartToken = recordStartToken
+
+// valkeyMemberScript is redisMemberScript for Valkey images: they have redis-cli and
+// redis-server links, but run as the valkey user and drop root only for valkey-server.
+var valkeyMemberScript = strings.NewReplacer(
+	"chown redis:redis ", "chown valkey:valkey ",
+	"exec docker-entrypoint.sh redis-server ", "exec docker-entrypoint.sh valkey-server ",
+).Replace(redisMemberScript)
+
+// MemberCommand is the command of a member container of kind on its official image.
+func MemberCommand(kind string) []string { return memberCommand(kind, kind) }
+
+// memberCommand is MemberCommand for a catalog engine (Version.Engine), which differs from
+// the kind for Valkey.
+func memberCommand(kind, engine string) []string {
+	if kind == "redis" && engine == "valkey" {
+		return []string{"sh", "-c", valkeyMemberScript}
+	}
 	switch kind {
 	case "postgres":
 		return []string{"sh", "-c", postgresMemberScript}
@@ -368,7 +449,11 @@ func MemberCommandFor(svc *core.Service) []string {
 	case ReplicatedD2(svc):
 		return []string{"sh", "-c", libsqlMemberScript}
 	}
-	return MemberCommand(svc.Source.DatabaseKind)
+	engine := svc.Source.DatabaseKind
+	if v, ok := VersionOf(svc); ok {
+		engine = v.Engine
+	}
+	return memberCommand(svc.Source.DatabaseKind, engine)
 }
 
 // Proxy images, pinned by multi-arch index digest.

@@ -326,11 +326,14 @@ var bearerScopes = map[string]string{
 	"POST /platform/panel-domain/dns-check":                                             oauth.ScopePlatformAdmin,
 	"POST /platform/panel-domain/switch":                                                oauth.ScopePlatformAdmin,
 	"GET /templates":                                                                    oauth.ScopeProjectsRead,
-	"GET /updates/":                                                                     oauth.ScopePlatformAdmin,
-	"POST /updates/agents":                                                              oauth.ScopePlatformAdmin,
-	"POST /updates/check":                                                               oauth.ScopePlatformAdmin,
-	"PATCH /updates/settings":                                                           oauth.ScopePlatformAdmin,
-	"POST /updates/upgrade":                                                             oauth.ScopePlatformAdmin,
+	"GET /database-catalog":                                                             oauth.ScopeProjectsRead,
+	"GET /orgs/{org}/services/{service}/storage":                                        oauth.ScopeServicesRead,
+	"PUT /orgs/{org}/services/{service}/storage":                                        oauth.ScopeServicesWrite,
+	"GET /updates/":           oauth.ScopePlatformAdmin,
+	"POST /updates/agents":    oauth.ScopePlatformAdmin,
+	"POST /updates/check":     oauth.ScopePlatformAdmin,
+	"PATCH /updates/settings": oauth.ScopePlatformAdmin,
+	"POST /updates/upgrade":   oauth.ScopePlatformAdmin,
 }
 
 // requireScope enforces bearerScopes for OAuth requests; cookie sessions pass through.

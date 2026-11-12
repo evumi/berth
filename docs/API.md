@@ -1791,7 +1791,10 @@ limits) is 502 `template_fetch_failed` and nothing is created. Dry runs neither 
 create resources. No repository is copied into the caller's GitHub account.
 
 | POST | `/orgs/{org}/projects/{project}/compose` | member: `{compose_yaml, repo_url?, branch?}` → 201 `{services, warnings}`; `?dry_run=1` → 200 `{services: [], planned: [{service, variables: [keys], depends_on, compose_name}], warnings}`. All or nothing: any rejected service is 422 with every problem in `message` |
-| POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?}, resources?, link_to?: [service ids], backup_hour?, per_environment_previews?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. New databases are shared by the project's previews (`preview_mode: "shared"`) unless `per_environment_previews: true` |
+| POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?, database_custom_image?, image?, registry_credential_id?}, resources?, link_to?: [service ids], backup_hour?, per_environment_previews?, volume_size_gb?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. New databases are shared by the project's previews (`preview_mode: "shared"`) unless `per_environment_previews: true`. `database_version` is a catalog id (`GET /database-catalog`, default the kind's default); an unknown one is 422 `source.database_version`. Below for custom images and `volume_size_gb` |
+| GET | `/database-catalog` | any signed-in user: `{engines: [{kind, port, url_variable, default_version, memory_mb, versions: [{id, label, engine, image, mount_path, default, max_members, eol?, deprecated?, license}], features: {replication, proxy?, probe?, external_tls}}], storage: {driver: "local", enforced: false, min_gb, max_gb, warn_percent}}` |
+| GET | `/orgs/{org}/services/{service}/storage?environment=` | viewer; database services (422 otherwise), default production: `{service_id, environment_id, persistent: true, driver: "local", enforced: false, size_gb, warn_percent, mount_path, volumes: [{member, role?, node_id, volume, used_bytes \| null, measured_at?, state: ok\|warning\|over\|unknown}], backups: {schedule_hour, target_configured, last_succeeded_at?, last_succeeded_size_bytes?}}`. Usage is measured on each volume's node (`VolumeUsage`, Docker's figure, cached up to a minute); an offline node or older agent leaves `used_bytes: null`, `state: unknown` |
+| PUT | `/orgs/{org}/services/{service}/storage?environment=` | member: `{size_gb}` (1–16384) raises the data volume's size threshold and returns the view above. Lower values are 422 `volume_size_gb`; platform databases 422. Nothing changes on disk and no redeploy is queued. Audited `service.volume_size` `{from_gb, to_gb}` |
 | GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. `preview_mode` `""`: a database from before shared previews, one copy per preview (nothing was migrated) |
 | PUT | `/orgs/{org}/services/{service}/preview-database` | owner (CSRF applies): `{mode: "shared"\|"environment"}` → 200 `{mode, previous, gateway_port, rewritten, customized, redeploy, scope_queued, previews_queued}` (entries `"<service id>/<environment id>"`, never values). 422: not a database or an unknown mode; 409: a platform (D2) database, one being deleted, or all 64 of the project's gateway ports are in use; another org's service 404. Below |
 | POST | `/orgs/{org}/services/{service}/links` | member: `{service_id}`: link an application later; its `link_variables` (`<KIND>_URL`, for libSQL also `LIBSQL_AUTH_TOKEN`) are set in every environment. 409 `conflict` (the message names the other database) when the link would cross the project boundary while the application already gets that kind's URL from another link: a shared database over any link of its kind, or a project database over a shared one |
@@ -1824,6 +1827,43 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 | PUT | `/orgs/{org}/backup-target` | owner: `{endpoint, region?, bucket, prefix?, access_key, secret_key, retention_days?}` → `{endpoint, region, bucket, prefix, access_key, secret_key_last4, retention_days, updated_at}`. `secret_key` is write-only (sealed with the org key); omit it to keep the stored one. `endpoint` must be https (http only with `--backup-allow-http`) and must not resolve to a loopback, private (RFC 1918, ULA), CGNAT/mesh (`100.64.0.0/10`), link-local/metadata or panel-host address (allowed only with `--backup-allow-private`, for development); otherwise 422 `storage_unreachable` "backup storage is not reachable" with `field: endpoint`, details in the panel log. `retention_days` default 14 |
 | GET | `/orgs/{org}/backup-target` | the same view, 404 when none |
 | DELETE | `/orgs/{org}/backup-target` | owner |
+
+### Database versions, custom images and volume size
+
+- **Versions.** Each kind has a curated catalog (internal/panel/databases/catalog.go): PostgreSQL
+  15–18 (17 default), MySQL 8.4 LTS (default) and 8.0 (upstream end of life 2026-04), Redis 7.4
+  (default) and 8.4, Valkey 8.1 and 9.0 (kind `redis`, ids `valkey-8`/`valkey-9`), MongoDB 8.0
+  (default) and 7.0, libSQL 0.24. Patch releases move with Berth upgrades. A version is fixed for
+  the database's life: PATCH to another `database_version` (a major upgrade, a downgrade, Redis to
+  Valkey) is 422 `source.database_version`; create a new database and restore a backup into it. Versions past their upstream
+  end of life (MySQL 8.0) are not offered for new databases (422 `source.database_version`); the
+  databases that already run them keep them.
+- **Custom images.** `database_custom_image: true` with `image` runs the user's image in place
+  of the version's pinned one; `database_version` names the official image it is built on and
+  still decides the data directory, the member script, probe, proxy and backups. The reference is
+  validated like an image service's (`source.image` 422; panel-registry and `berth/` names are
+  reserved). `registry_credential_id` reuses org registry credentials: owners only (403
+  otherwise), the credential's server must be the image's registry host (422), another org's id
+  is 404. The password stays sealed and goes to the pulling agent only in `RegistryAuth`; Berth's
+  proxy images never get it. Without the flag, a sent `image` or credential is ignored.
+  A registry host must be one Docker reads as a host (contains `.` or `:`, or is `localhost`):
+  `acme/postgres:17` is Docker Hub's `acme` namespace, so a credential for a host `acme` never
+  matches it (and `server: "acme"` is 422). A PostgreSQL database created with the catalog
+  records its PGDATA in `source.database_data_dir` (server-owned; `/var/lib/postgresql/data` up
+  to 17, `/var/lib/postgresql/18/docker` for 18) and its members always get it, whatever the
+  image or a variable says. A database from before (`database_data_dir` empty) keeps a PGDATA
+  variable under its data mount (for example `/var/lib/postgresql/data/pgdata`, where its data
+  is); one outside the mount is replaced by the version's directory with a deployment event.
+  Writing a `PGDATA` variable that applies to a PostgreSQL database (service-scoped or
+  environment-wide) is 422 on `items[i].value` for a catalog database, or when it leaves the
+  mount. Berth does not read the custom
+  image's PG_MAJOR: an image of another major than `database_version` fails at start on an
+  existing data directory ("incompatible database files") rather than losing writes.
+- **Volume size.** Every database keeps its data in named Docker volumes on its node, one per
+  member. Docker local volumes cannot enforce a size, so `volume_size_gb` (on create, on PATCH
+  through `volumes[].size_gb`, or PUT `.../storage`) is a threshold: the storage view compares
+  measured usage with it (`warning` from `warn_percent`, `over` at 100 %) and it can only grow.
+  Other services' volumes reject `size_gb` (422 `volumes`).
 
 ### Database connection and external access
 

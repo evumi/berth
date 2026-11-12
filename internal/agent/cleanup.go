@@ -17,6 +17,24 @@ type NodeCleaner interface {
 	RemoveOrphanVolume(ctx context.Context, name string) error
 }
 
+// VolumeMeasurer reports service volume sizes (*docker.Runtime). Optional: without it
+// VolumeUsage is refused and the panel shows usage as unknown.
+type VolumeMeasurer interface {
+	VolumeUsage(ctx context.Context, names []string) (map[string]int64, time.Time, error)
+}
+
+func (d *dispatcher) volumeUsage(ctx context.Context, req *agentpb.VolumeUsage) *agentpb.CommandResult {
+	vm, ok := d.rt.(VolumeMeasurer)
+	if !ok {
+		return &agentpb.CommandResult{Error: "volume usage is not available on this node"}
+	}
+	sizes, at, err := vm.VolumeUsage(ctx, req.GetVolumes())
+	if err != nil {
+		return &agentpb.CommandResult{Error: err.Error()}
+	}
+	return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_VolumeUsage{VolumeUsage: &agentpb.VolumeUsageResult{SizeBytes: sizes, MeasuredAtUnix: at.Unix()}}}
+}
+
 // CacheCleaner prunes build leftovers (*build.Builder). Optional.
 type CacheCleaner interface {
 	PruneCache(ctx context.Context, keepBytes int64) (int64, error)

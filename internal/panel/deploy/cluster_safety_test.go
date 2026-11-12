@@ -27,12 +27,16 @@ func TestPromotionLostReply(t *testing.T) {
 				e.wait(e.queue("svc_db", nil).ID, core.DeployLive)
 				old := e.live("svc_db")[0][0].ContainerID
 				e.agents.reset()
+				lost := false
 				e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 					q := m.GetDatabaseControl()
 					if q == nil {
 						return nil, nil, false
 					}
-					if q.GetOp() == "promote" && q.GetContainerId() != old {
+					// Only the switchover's promote loses its reply; the recreated primary's start
+					// (MySQL makes it writable with a promote too) is answered.
+					if q.GetOp() == "promote" && q.GetContainerId() != old && !lost {
+						lost = true
 						if confirmed {
 							e.agents.mu.Lock()
 							e.agents.primaries[q.GetContainerId()] = true

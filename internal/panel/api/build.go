@@ -130,7 +130,7 @@ func (s *server) checkBuildChange(ctx context.Context, os store.OrgStore, cur, n
 		if err != nil {
 			return err
 		}
-		host, _, ok := strings.Cut(next.Source.Image, "/")
+		host, ok := core.ImageRegistryHost(next.Source.Image) // Docker Hub when the first part is no host
 		if !ok || !strings.EqualFold(host, cred.Server) {
 			return invalid("source.registry_credential_id", "the image registry does not match the pull credential")
 		}

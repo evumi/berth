@@ -65,6 +65,8 @@ type Runtime struct {
 	statsMu sync.Mutex
 	prev    map[string]cpuSample
 
+	volUsage volumeUsageCache
+
 	removedMu sync.Mutex
 	removed   map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
 	jobState  *jobJournal

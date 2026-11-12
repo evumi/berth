@@ -85,6 +85,8 @@ export const qk = {
   panelDomain: ['platform', 'panel-domain'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
+  databaseCatalog: ['database-catalog'] as const,
+  databaseStorage: (org: string, s: string, env?: string) => ['org', org, 'service', s, 'storage', env ?? ''] as const,
   sharedDatabases: (org: string, project: string) => ['org', org, 'shared-databases', project] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
@@ -268,6 +270,9 @@ export const q = {
       },
     }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
+  databaseCatalog: () => queryOptions({ queryKey: qk.databaseCatalog, queryFn: () => api.databaseCatalog(), staleTime: 10 * 60_000 }),
+  databaseStorage: (org: string, s: string, env?: string) =>
+    queryOptions({ queryKey: qk.databaseStorage(org, s, env), queryFn: () => api.databaseStorage(org, s, env), staleTime: 30_000 }),
   sharedDatabases: (org: string, project: string) =>
     queryOptions({ queryKey: qk.sharedDatabases(org, project), queryFn: () => api.sharedDatabases(org, project) }),
   connection: (org: string, s: string, env: string) =>

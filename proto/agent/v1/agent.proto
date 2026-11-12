@@ -378,6 +378,7 @@ message CommandResult {
     bytes panel_move_json = 31; // PanelMoveStatus: the target's progress file
     StorageReportResult storage_report = 32;
     StorageCleanupResult storage_cleanup = 33;
+    VolumeUsageResult volume_usage = 34;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -588,6 +589,7 @@ message PanelMessage {
     // dry run instead of ignoring the flag and pruning.
     StorageReport storage_report = 58;
     StorageCleanup storage_cleanup = 59;
+    VolumeUsage volume_usage = 60;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -793,6 +795,19 @@ message StorageCleanupResult {
 // the service volume form berth-<org>-<service>-<environment>-<name> and no container uses it.
 message RemoveOrphanVolume {
   string name = 1;
+}
+
+// VolumeUsage asks for the disk usage Docker reports for service volumes (the database storage
+// view). Only names of the service volume form are answered. Read-only; the agent may answer
+// from a recent measurement (Docker walks every volume to size it).
+message VolumeUsage {
+  repeated string volumes = 1;
+}
+// VolumeUsageResult: bytes per requested volume; -1 when Docker does not know the size, absent
+// when the volume does not exist on this node.
+message VolumeUsageResult {
+  map<string, int64> size_bytes = 1;
+  int64 measured_at_unix = 2;
 }
 
 // InvokeHTTP sends one HTTP request to the backend address of a container this agent manages

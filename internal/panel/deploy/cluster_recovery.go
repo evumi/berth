@@ -45,6 +45,12 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 			if err := c.finishPromotion(ctx, o, nil); err != nil {
 				return err
 			}
+			// Promoted in place by the interrupted switchover: its container still says replica.
+			if c.inst[o] != nil && (c.kind == "postgres" || c.kind == "mysql" || c.kind == "redis") {
+				if err := c.restartPromoted(ctx, o); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	if len(c.members) == 0 {

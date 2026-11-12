@@ -23,6 +23,7 @@ import { blogAppFiles } from './worker-app'
 import * as F from './fixtures'
 import { MOCK_CNAME_TARGET, MOCK_INGRESS, mockDNS, mockDomainState, recheckMockDomain, tickMockDomain } from './domain-dns'
 import { installStorageMock, storageMockView, resetStoragePreview } from './storage'
+import { MOCK_DB_CATALOG, mockDbStorage, mockDbVersion } from './database-catalog'
 import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries, nodeUsageAt } from './node-memory'
@@ -589,7 +590,23 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
     if (!DB[kind]) return err(422, 'invalid', 'database_kind must be postgres, mysql, redis, mongodb or libsql', 'source.database_kind')
     const name = b.name || kind
     if (F.services.some((s) => s.project_id === m[2] && s.slug === name)) return err(409, 'conflict', 'a service with this name already exists in the project', 'name')
+    const ver = mockDbVersion(kind, b.source.database_version)
+    if (!ver) return err(422, 'invalid', `${kind} version ${b.source.database_version} is not available`, 'source.database_version')
+    const size = b.volume_size_gb ?? 0
+    if (size !== 0 && (!Number.isInteger(size) || size < 1 || size > 16384)) return err(422, 'invalid', 'volume size must be between 1 and 16384 GB', 'volume_size_gb')
+    const custom = !!b.source.database_custom_image
+    if (custom && (!b.source.image || !/^[a-z0-9][a-z0-9._\-/:@]*$/i.test(b.source.image)))
+      return err(422, 'invalid', 'image must be a valid image reference', 'source.image')
+    if (custom && b.source.registry_credential_id) {
+      if (roleOverride !== 'owner') return err(403, 'forbidden', 'only owners can change image pull credentials', 'source.registry_credential_id')
+      const cred = F.registryCredentials.find((c) => c.id === b.source.registry_credential_id && c.org_id === m[1])
+      if (!cred) return err(404, 'not_found', 'registry credential not found')
+      if (b.source.image.split('/')[0].toLowerCase() !== cred.server.toLowerCase()) return err(422, 'invalid', 'the image registry does not match the pull credential', 'source.registry_credential_id')
+    }
     const db = dbService(m[1]!, m[2]!, name, kind)
+    db.source = { ...db.source, database_version: ver.id, image: custom ? b.source.image : ver.image,
+      ...(custom ? { database_custom_image: true, registry_credential_id: b.source.registry_credential_id || undefined } : {}) }
+    db.volumes = [{ name: 'data', mount_path: ver.mount_path, ...(size ? { size_gb: size } : {}) }]
     F.services.push(db)
     for (const k of DB[kind].creds) addVar(prodOf(db.project_id).id, k, db.id)
     for (const t of b.link_to ?? []) linkDb(db, t)
@@ -2572,6 +2589,24 @@ function dbView(s: Service) {
 on('GET', '/orgs/:org/registry-credentials', (m) => roleOverride === 'owner' ? list(F.registryCredentials.filter((credential) => credential.org_id === m[1])) : err(403, 'forbidden', 'owner required'))
 
 on('GET', '/templates', () => list(F.templates))
+on('GET', '/database-catalog', () => json(200, MOCK_DB_CATALOG))
+on('GET', '/orgs/:org/services/:s/storage', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2] && x.org_id === m[1])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  return json(200, mockDbStorage(s, url.searchParams.get('environment') || prodOf(s.project_id).id))
+})
+on('PUT', '/orgs/:org/services/:s/storage', (m, b, url) => {
+  const s = F.services.find((x) => x.id === m[2] && x.org_id === m[1])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (s.source.type !== 'database') return err(422, 'invalid', 'the service is not a database')
+  const data = s.volumes?.find((x) => x.name === 'data')
+  const size = b?.size_gb
+  if (!data || !Number.isInteger(size) || size < 1 || size > 16384) return err(422, 'invalid', 'size_gb must be between 1 and 16384', 'size_gb')
+  if (size < (data.size_gb ?? 0)) return err(422, 'invalid', `the volume size threshold can only grow (from ${data.size_gb} GB)`, 'volume_size_gb')
+  data.size_gb = size
+  return json(200, mockDbStorage(s, url.searchParams.get('environment') || prodOf(s.project_id).id))
+})
 on('POST', '/orgs/:org/projects/:p/templates/:t', (m, b, url) => {
   const tpl = F.templates.find((x) => x.id === m[3])
   if (!tpl) return err(404, 'not_found', 'template not found')

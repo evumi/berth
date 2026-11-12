@@ -47,6 +47,10 @@ func (redisEngine) switchover(ctx context.Context, c *cluster, to int) error {
 	if err := c.setPrimary(ctx, to); err != nil {
 		return err
 	}
+	// Its container still says replica of the former primary (cluster.restartPromoted).
+	if err := c.restartPromoted(ctx, to); err != nil {
+		return err
+	}
 	var errs []error
 	for _, o := range c.ordinals() {
 		if o == to || o == from || c.inst[o] == nil {

@@ -99,6 +99,9 @@ func (e mysqlEngine) switchover(ctx context.Context, c *cluster, to int) (err er
 	if err := c.finishPromotion(ctx, to, perr); err != nil {
 		return err
 	}
+	if err := c.restartPromoted(ctx, to); err != nil {
+		return err
+	}
 	// The old primary is not repointed here: it is replaced as a replica afterwards.
 	var errs []error
 	for _, o := range c.ordinals() {

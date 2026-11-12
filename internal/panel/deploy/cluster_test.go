@@ -141,7 +141,8 @@ func TestClusterRollingSwitchover(t *testing.T) {
 	if p := e.primaryOf("svc_pg"); p != 1 {
 		t.Fatalf("primary %d, want the first replica of the new version", p)
 	}
-	want := []string{"proxy_pause", "proxy_pause", "proxy_pause", "fence", "promote",
+	// The promoted member restarts as the primary (unfenced) before the proxies resume.
+	want := []string{"proxy_pause", "proxy_pause", "proxy_pause", "fence", "promote", "unfence",
 		"proxy_primary>pg--m1", "proxy_resume", "proxy_primary>pg--m1", "proxy_resume", "proxy_primary>pg--m1", "proxy_resume"}
 	if got := e.controls(); !slices.Equal(got, want) {
 		t.Fatalf("controls\n got %v\nwant %v", got, want)
@@ -153,8 +154,24 @@ func TestClusterRollingSwitchover(t *testing.T) {
 			order = append(order, r.GetEnv()[databases.EnvMember]+":"+r.GetEnv()[databases.EnvRole]+":"+r.GetEnv()[databases.EnvPrimaryHost])
 		}
 	}
-	if !slices.Equal(order, []string{"1:replica:pg--m0", "2:replica:pg--m0", "0:replica:pg--m1"}) {
+	// Member 1 is promoted in place, then recreated so its container no longer says replica.
+	if !slices.Equal(order, []string{"1:replica:pg--m0", "2:replica:pg--m0", "1:primary:", "0:replica:pg--m1"}) {
 		t.Fatalf("member starts %v", order)
+	}
+	tokens := map[string]bool{}
+	for _, s := range e.agents.cmds("run") {
+		r := s.msg.GetRun()
+		if r.GetImage() == databases.PgBouncerImage {
+			continue
+		}
+		env := r.GetEnv()
+		if env[databases.EnvRole] == "primary" && env[databases.EnvReseed] != "" {
+			t.Fatalf("a primary started with %s: %v", databases.EnvReseed, env)
+		}
+		if env[databases.EnvPGDATA] != "/var/lib/postgresql/data" || len(env[databases.EnvStartToken]) < 16 || tokens[env[databases.EnvStartToken]] {
+			t.Fatalf("member %s: PGDATA %q, start token %q", env[databases.EnvMember], env[databases.EnvPGDATA], env[databases.EnvStartToken])
+		}
+		tokens[env[databases.EnvStartToken]] = true
 	}
 	live := e.live("svc_pg")
 	for m, is := range live {

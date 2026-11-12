@@ -432,6 +432,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next.Source.GitHubRepoID = cur.Source.GitHubRepoID
+	next.Source.DatabaseDataDir = cur.Source.DatabaseDataDir // server-owned (databases.Manager.Create)
 	// The repository of a GitHub App service is its repository id; its URL is GitHub's. A
 	// different URL would send the installation token elsewhere, so it is refused (create a
 	// new service, or disconnect the repository, to change it).
@@ -455,6 +456,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := checkKindChange(ctx, os, cur, &next); err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if err := databases.CheckChange(cur, &next); err != nil {
+		s.writeError(w, r, databaseFieldError(err))
 		return
 	}
 	if next.DeploymentRegions, err = s.normalizeRegions(ctx, cur.DeploymentRegions, next.DeploymentRegions); err != nil {

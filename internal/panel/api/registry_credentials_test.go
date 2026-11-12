@@ -170,12 +170,12 @@ func TestRegistryCredentialAPI(t *testing.T) {
 }
 
 func TestRegistryCredentialValidation(t *testing.T) {
-	for _, server := range []string{"ghcr.io", "localhost:5000", "registry.internal", "127.0.0.1:443", "[::1]:5000", "[2001:db8::1]"} {
+	for _, server := range []string{"ghcr.io", "localhost:5000", "localhost", "registry.internal", "registry:5000", "127.0.0.1:443", "[::1]:5000", "[2001:db8::1]"} {
 		if !validRegistryServer(server) {
 			t.Errorf("rejected %q", server)
 		}
 	}
-	for _, server := range []string{"", "https://ghcr.io", "ghcr.io/", "user@ghcr.io", "ghcr.io?x", "ghcr.io#x", "ghcr.io:0", "ghcr.io:65536", "ghcr.io:", "ghcr.io:abc", "ghcr.io:+443", "a..b", "-bad.io", "bad_.io", "a b", "ghcr.io\\evil", "[bad]", "::1", "host\x00"} {
+	for _, server := range []string{"", "https://ghcr.io", "ghcr.io/", "user@ghcr.io", "ghcr.io?x", "ghcr.io#x", "ghcr.io:0", "ghcr.io:65536", "ghcr.io:", "ghcr.io:abc", "ghcr.io:+443", "a..b", "-bad.io", "bad_.io", "a b", "ghcr.io\\evil", "[bad]", "::1", "host\x00", "acme", "registry"} {
 		if validRegistryServer(server) {
 			t.Errorf("accepted %q", server)
 		}

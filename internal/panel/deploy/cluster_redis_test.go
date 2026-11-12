@@ -203,7 +203,8 @@ func TestRedisClusterRollingHandover(t *testing.T) {
 			order = append(order, r.GetEnv()[databases.EnvMember]+":"+r.GetEnv()[databases.EnvRole]+":"+r.GetEnv()[databases.EnvPrimaryHost])
 		}
 	}
-	if !slices.Equal(order, []string{"1:replica:x--m0", "2:replica:x--m0", "0:replica:x--m1"}) {
+	// Member 1 takes over, then is recreated so its container no longer follows member 0.
+	if !slices.Equal(order, []string{"1:replica:x--m0", "2:replica:x--m0", "1:primary:", "0:replica:x--m1"}) {
 		t.Fatalf("member starts %v", order)
 	}
 	live := e.live("svc_x")

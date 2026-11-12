@@ -71,7 +71,8 @@ func TestClusterMySQLRollingRedeploy(t *testing.T) {
 	want := []string{
 		"follow>x--m0", "follow>x--m0",
 		"proxy_pause>x--m0", "proxy_pause>x--m0", "proxy_pause>x--m0",
-		"fence", "promote", "follow>x--m1",
+		// The promoted member is recreated as the primary (its start makes it writable).
+		"fence", "promote", "promote", "follow>x--m1",
 		"proxy_resume>x--m0", "proxy_resume>x--m1", "proxy_resume>x--m2",
 		"proxy_resume>x--m0", "proxy_resume>x--m1", "proxy_resume>x--m2",
 		"proxy_resume>x--m0", "proxy_resume>x--m1", "proxy_resume>x--m2",

@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -631,6 +632,19 @@ func (c *cluster) startMember(ctx context.Context, m int, reseed bool) error {
 	// count, so a member that becomes primary later in a resize carries the setting too.
 	delete(env, databases.EnvMinReplicas)
 	maps.Copy(env, databases.QuorumEnv(c.kind, r.svc.Replicas))
+	// A token that tells this start apart from Docker restarting the same container later
+	// (postgresMemberScript, databases.ReseedGuard).
+	env[databases.EnvStartToken] = ids.Random(16)
+	if c.kind == "postgres" {
+		// The data directory: the version's, or an older database's own PGDATA under the mount.
+		user := env[databases.EnvPGDATA]
+		delete(env, databases.EnvPGDATA)
+		data, ignored := databases.MemberDataEnv(r.svc, user)
+		maps.Copy(env, data)
+		if ignored {
+			r.event(ctx, "", fmt.Sprintf("The PGDATA variable is ignored: Berth keeps this database's data in %s, on its volume.", data[databases.EnvPGDATA]))
+		}
+	}
 	aliases := []string{c.alias(m)}
 	if !databases.UsesProxy(c.kind) {
 		aliases = append(aliases, r.svc.Slug)
@@ -1624,7 +1638,35 @@ func (e pgEngine) switchover(ctx context.Context, c *cluster, to int) (err error
 		return abort(err)
 	}
 	_, err = c.control(ctx, c.inst[to], "promote", "", "")
-	return c.finishPromotion(ctx, to, err)
+	if err := c.finishPromotion(ctx, to, err); err != nil {
+		return err
+	}
+	return c.restartPromoted(ctx, to)
+}
+
+// restartPromoted recreates a member promoted in place (Postgres and MySQL while the proxies
+// still hold queries), so its container says what it is: BERTH_ROLE=primary, no BERTH_RESEED.
+// Until then a Docker restart of the old container (an OOM kill) would run the member script
+// as a replica: Postgres refuses to start, Redis would follow the former primary. A failed
+// start is retried once; after that the member stays the recorded primary and the next
+// deployment starts it.
+func (c *cluster) restartPromoted(ctx context.Context, to int) error {
+	cctx := context.WithoutCancel(ctx) // the stopped primary must start again
+	if c.inst[to] != nil {
+		if err := c.stopMember(cctx, to); err != nil {
+			return fmt.Errorf("restart promoted member %d: %w", to, err)
+		}
+	}
+	err := c.startMember(cctx, to, false)
+	if err != nil && c.inst[to] == nil {
+		c.r.event(ctx, "", fmt.Sprintf("The promoted database member %d did not start as the primary (%s); trying once more.", to, c.r.red.String(err.Error())))
+		err = c.startMember(cctx, to, false)
+	}
+	if err != nil {
+		c.r.event(ctx, "", fmt.Sprintf("Database member %d is the recorded primary but is not running; deploy again to start it.", to))
+		return fmt.Errorf("restart promoted member %d: %w", to, err)
+	}
+	return nil
 }
 
 // catchUp waits until member to has replayed the old primary's WAL up to its fence position.

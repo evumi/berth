@@ -203,6 +203,9 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// Minutes of pruning (or measuring) must not hold a command slot deploys need;
 			// cleanupMu serializes cleanups and the report cache measurements instead.
 			sem = nil
+		case *agentpb.PanelMessage_VolumeUsage:
+			// Sizing volumes walks them; the measurement cache serializes it instead.
+			sem = nil
 		case *agentpb.PanelMessage_DatabaseControl:
 			// A switchover runs while the deploy holding command slots waits for it, and a
 			// MySQL clone takes as long as the copy; the runner serializes per container.
@@ -446,6 +449,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return d.storageReport(ctx, c.StorageReport)
 	case *agentpb.PanelMessage_StorageCleanup:
 		return d.storageCleanup(ctx, c.StorageCleanup)
+
+	case *agentpb.PanelMessage_VolumeUsage:
+		return d.volumeUsage(ctx, c.VolumeUsage)
 
 	case *agentpb.PanelMessage_ExportVolume:
 		if d.volumes == nil {

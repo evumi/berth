@@ -5,22 +5,20 @@ package databases
 import (
 	"context"
 	"os"
-	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
+
 	"github.com/evumi/berth/internal/core"
 )
 
-func dockerCmd(ctx context.Context, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
-	return strings.TrimSpace(string(out)), err
-}
-
 // The real member script in a real Redis (BERTH_TEST_REDIS_IMAGE, e.g. an already-cached
 // redis:7): the config with the probe user loads, the probe user authenticates with the derived
-// password and runs ROLE, and is denied anything else.
+// password and runs ROLE, and is denied anything else. Passwords go in the container and exec
+// environments through the Docker API, never in a command line.
 func TestDockerRedisMemberProbeUser(t *testing.T) {
 	image := os.Getenv("BERTH_TEST_REDIS_IMAGE")
 	if image == "" {
@@ -28,26 +26,16 @@ func TestDockerRedisMemberProbeUser(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	r := newDockerRig(t)
 	const pw = "member-admin-pw"
-	name := "berth-test-redis-probe-" + strings.ToLower(strings.ReplaceAll(t.Name(), "/", "-"))
-	if out, err := dockerCmd(ctx, "run", "-d", "--name", name, "--label", "berth.test=1",
-		"-e", "REDIS_PASSWORD="+pw, "-e", "BERTH_ROLE=primary", "-e", "BERTH_MEMBER_HOST=m0",
-		"--entrypoint", "sh", image, "-c", redisMemberScript); err != nil {
-		t.Fatalf("run: %v %s", err, out)
-	}
-	defer func() { _, _ = dockerCmd(context.Background(), "rm", "-f", name) }()
+	name := "berth-test-redis-probe-" + r.run
+	id := r.start(ctx, name, image, "", "", map[string]string{"REDIS_PASSWORD": pw, "BERTH_ROLE": "primary", "BERTH_MEMBER_HOST": "m0"},
+		[]string{"sh", "-c", redisMemberScript})
 	cli := func(user, pass string, args ...string) string {
-		out, _ := dockerCmd(ctx, append([]string{"exec", "-e", "REDISCLI_AUTH=" + pass, name, "redis-cli", "--no-auth-warning", "--user", user}, args...)...)
+		out, _ := r.exec(ctx, id, map[string]string{"REDISCLI_AUTH": pass}, append([]string{"redis-cli", "--no-auth-warning", "--user", user}, args...)...)
 		return out
 	}
-	deadline := time.Now().Add(20 * time.Second)
-	for cli("default", pw, "PING") != "PONG" {
-		if time.Now().After(deadline) {
-			logs, _ := dockerCmd(ctx, "logs", name)
-			t.Fatalf("redis did not start:\n%s", logs)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
+	r.waitFor(ctx, id, func() (bool, string) { out := cli("default", pw, "PING"); return out == "PONG", out })
 	if got := cli(core.RedisProbeUser, core.RedisProbePassword(pw), "ROLE"); !strings.HasPrefix(got, "master") {
 		t.Fatalf("ROLE as the probe user: %q", got)
 	}
@@ -57,7 +45,7 @@ func TestDockerRedisMemberProbeUser(t *testing.T) {
 	if got := cli(core.RedisProbeUser, "wrong", "ROLE"); !strings.Contains(got, "WRONGPASS") {
 		t.Fatalf("wrong password: %q", got)
 	}
-	if conf, _ := dockerCmd(ctx, "exec", name, "cat", "/data/berth-redis.conf"); strings.Contains(conf, core.RedisProbePassword(pw)) {
+	if conf, _ := r.exec(ctx, id, nil, "cat", "/data/berth-redis.conf"); strings.Contains(conf, core.RedisProbePassword(pw)) {
 		t.Fatal("plaintext probe password in the member config")
 	}
 }
@@ -70,18 +58,26 @@ func TestDockerRedisProxyConfigValid(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	for _, role := range []string{""} {
-		script := strings.Replace(haproxyRedisScript, "exec haproxy -W -db -f $cfg", "exec haproxy -c -f $cfg", 1)
-		out, err := dockerCmd(ctx, "run", "--rm", "--label", "berth.test=1", "-e", "BERTH_SLUG=rd", "-e", "BERTH_MAX_ORDINAL=5",
-			"-e", "REDIS_PASSWORD=pw", "--entrypoint", "sh", image, "-c", script)
-		// The only warnings allowed are the missing idle timeouts, which are deliberate.
-		valid := strings.Contains(out, "Configuration file is valid") || strings.Contains(out, "Warnings were found")
-		if err != nil || !valid {
-			t.Fatalf("role %q: haproxy -c: %v\n%s", role, err, out)
-		}
-		if strings.Contains(out, "ALERT") || strings.Count(out, "[WARNING]") != strings.Count(out, "missing timeouts") {
-			t.Fatalf("role %q: %s", role, out)
-		}
-		t.Logf("role %q: %s", role, out)
+	r := newDockerRig(t)
+	script := strings.Replace(haproxyRedisScript, "exec haproxy -W -db -f $cfg", "exec haproxy -c -f $cfg", 1)
+	id := r.start(ctx, "berth-test-haproxy-"+r.run, image, "", "", map[string]string{"BERTH_SLUG": "rd", "BERTH_MAX_ORDINAL": "5", "REDIS_PASSWORD": "pw"},
+		[]string{"sh", "-c", script})
+	res := r.cli.ContainerWait(ctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
+	var code int64
+	select {
+	case w := <-res.Result:
+		code = w.StatusCode
+	case err := <-res.Error:
+		t.Fatal(err)
 	}
+	out := r.logs(id)
+	// The only warnings allowed are the missing idle timeouts, which are deliberate.
+	valid := strings.Contains(out, "Configuration file is valid") || strings.Contains(out, "Warnings were found")
+	if code != 0 || !valid {
+		t.Fatalf("haproxy -c: exit %d\n%s", code, out)
+	}
+	if strings.Contains(out, "ALERT") || strings.Count(out, "[WARNING]") != strings.Count(out, "missing timeouts") {
+		t.Fatal(out)
+	}
+	t.Logf("%s", out)
 }

@@ -11,7 +11,7 @@ import type {
   StorageCleanupView,
   StorageVolumeResult,
   SystemStorage,
-  RegistryCredential, RegistryCredentialInput, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration,
+  RegistryCredential, RegistryCredentialInput, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration, DatabaseCatalog, DatabaseStorage,
   AccountPolicy, MailSettings, AccountSecurity, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   ProjectHTTPS,
   CertificateRecord,
@@ -873,19 +873,32 @@ export const api = {
   createDatabase: (
     org: string,
     project: string,
-    body: { name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; memory_mb?: number; replicas?: number },
+    body: {
+      name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; memory_mb?: number; replicas?: number
+      /** A custom image built on the version's official image, optionally pulled with an org registry credential. */
+      image?: string; registry_credential_id?: string; volume_size_gb?: number
+    },
   ) =>
     request<DatabaseView>(`${o(org)}/projects/${id(project)}/services`, {
       method: 'POST',
       body: {
         name: body.name,
-        source: { type: 'database', database_kind: body.kind, database_version: body.version || undefined },
+        source: {
+          type: 'database', database_kind: body.kind, database_version: body.version || undefined,
+          ...(body.image ? { database_custom_image: true, image: body.image, registry_credential_id: body.registry_credential_id || undefined } : {}),
+        },
+        volume_size_gb: body.volume_size_gb || undefined,
         ...(body.memory_mb ? { resources: { memory_mb: body.memory_mb } } : {}),
         link_to: body.link_to,
         backup_hour: body.backup_hour,
         replicas: body.replicas,
       },
     }),
+  databaseCatalog: () => request<DatabaseCatalog>('/database-catalog'),
+  databaseStorage: (org: string, service: string, environment?: string) =>
+    request<DatabaseStorage>(`${o(org)}/services/${id(service)}/storage`, { query: { environment } }),
+  setDatabaseVolumeSize: (org: string, service: string, sizeGB: number, environment?: string) =>
+    request<DatabaseStorage>(`${o(org)}/services/${id(service)}/storage`, { method: 'PUT', body: { size_gb: sizeGB }, query: { environment } }),
   links: (org: string, service: string) => request<DatabaseView>(`${o(org)}/services/${id(service)}/links`),
   addLink: (org: string, service: string, target: string) =>
     request<DatabaseView>(`${o(org)}/services/${id(service)}/links`, { method: 'POST', body: { service_id: target } }),

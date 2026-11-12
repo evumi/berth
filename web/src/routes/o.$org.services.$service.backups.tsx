@@ -12,6 +12,7 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono } from '@/components/common'
 import { RestoreSteps } from '@/components/backups'
+import { DatabaseStorageCard } from '@/components/database-storage'
 import { envLabel } from '@/components/preview'
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -193,6 +194,8 @@ function BackupsTab() {
           <DataTable className="max-sm:[&_table]:table-fixed" columns={columns} data={backups.data.items} getRowId={(b) => b.id} meta={{ status: { className: 'max-sm:w-28' }, size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }} />
         )}
       </Card>
+
+      <DatabaseStorageCard org={org} service={svc.id} environment={env.id} canWrite={canWrite} />
 
       <Collapsible open={restoreOpen} onOpenChange={setRestoreOpen} className="rounded-lg bg-surface-medium shadow-xs">
         <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-5 py-4 text-left transition-colors hover:bg-fill-weak">

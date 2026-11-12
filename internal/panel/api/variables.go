@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -112,6 +113,12 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 		seen[[2]string{it.ServiceID, it.Key}] = true
 		if it.ServiceID != "" {
 			if err := serviceInProject(ctx, os, it.ServiceID, env.ProjectID); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+		if it.Key == databases.EnvPGDATA {
+			if err := checkPGDATAVariable(ctx, os, env.ProjectID, it.ServiceID, *it.Value, f+".value"); err != nil {
 				s.writeError(w, r, err)
 				return
 			}

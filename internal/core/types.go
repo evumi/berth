@@ -211,6 +211,13 @@ type Source struct {
 	DatabaseKind     string `json:"database_kind,omitempty"` // postgres | mysql | redis | mongodb | libsql
 	DatabaseVersion  string `json:"database_version,omitempty"`
 	DatabasePoolMode string `json:"database_pool_mode,omitempty"` // postgres only: transaction (default) | session
+	// DatabaseCustomImage: Image is the user's own image (built on DatabaseVersion's official
+	// image) instead of that version's pinned one; RegistryCredentialID may pull it.
+	DatabaseCustomImage bool `json:"database_custom_image,omitempty"`
+	// DatabaseDataDir is the PGDATA the panel sets on a PostgreSQL database created with the
+	// version catalog; server-owned. "" (a database from before) honours a PGDATA variable
+	// under the data mount, which older databases may rely on.
+	DatabaseDataDir string `json:"database_data_dir,omitempty"`
 	// compose (P2)
 	ComposeFile    string `json:"compose_file,omitempty"`
 	ComposeService string `json:"compose_service,omitempty"`
@@ -395,6 +402,9 @@ func (s *Service) IsWeb() bool {
 type Volume struct {
 	Name      string `json:"name"`
 	MountPath string `json:"mount_path"`
+	// SizeGB is a database volume's size threshold (0: none). Docker local volumes cannot
+	// enforce a size, so it is compared with measured usage and never enforced.
+	SizeGB int `json:"size_gb,omitempty"`
 }
 
 // DuckDB storage backends.

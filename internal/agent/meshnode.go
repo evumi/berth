@@ -187,6 +187,9 @@ func (m *meshRuntime) StorageCleanup(ctx context.Context, req *agentpb.StorageCl
 func (m *meshRuntime) BuildkitVolumes(ctx context.Context) ([]docker.BuildkitVolume, error) {
 	return m.rt().BuildkitVolumes(ctx)
 }
+func (m *meshRuntime) VolumeUsage(ctx context.Context, names []string) (map[string]int64, time.Time, error) {
+	return m.rt().VolumeUsage(ctx, names)
+}
 
 // The teardown commands must reach Docker through the runtime the agent really uses.
 var (
@@ -196,6 +199,8 @@ var (
 	_ InstanceRemover     = (*docker.Runtime)(nil)
 	_ DataRemover         = (*docker.Runtime)(nil)
 	_ NodeCleaner         = (*docker.Runtime)(nil)
+	_ VolumeMeasurer      = (*meshRuntime)(nil)
+	_ VolumeMeasurer      = (*docker.Runtime)(nil)
 	_ JobRunner           = (*meshRuntime)(nil)
 	_ JobRunner           = (*docker.Runtime)(nil)
 	_ CacheCleaner        = (*build.Builder)(nil)

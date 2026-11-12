@@ -49,6 +49,8 @@ func (s *server) p2Routes(r chi.Router) {
 	// Sharing opens the database to every project of the org: owners only.
 	r.With(owner).Put("/services/{service}/org-share", s.putOrgShare)
 	r.Get("/shared-databases", s.listSharedDatabases)
+	r.Get("/services/{service}/storage", s.getDatabaseStorage)
+	r.With(member).Put("/services/{service}/storage", s.putDatabaseStorage)
 }
 
 // p2Error maps the P2 packages' validation errors to API errors with their messages.
@@ -350,6 +352,8 @@ type databaseReq struct {
 	// PerEnvironmentPreviews gives every preview its own copy (the default is one copy shared
 	// by the project's previews).
 	PerEnvironmentPreviews bool `json:"per_environment_previews"`
+	// VolumeSizeGB is the data volume's size threshold (0: none); see GET .../storage.
+	VolumeSizeGB int `json:"volume_size_gb"`
 }
 
 type databaseView struct {
@@ -424,11 +428,22 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		svc.Resources.MemoryMB = k.MemoryMB
 	}
 	svc.Defaults()
+	svc.Volumes = []core.Volume{{Name: "data", SizeGB: req.VolumeSizeGB}}
 	if err := s.normalize(&svc); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	if err := checkMembers(nil, &svc); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	// End-of-life versions keep running where they already do; new databases start supported.
+	if v, ok := databases.VersionOf(&svc); ok && !databases.Creatable(v, s.now()) {
+		s.writeError(w, r, invalid("source.database_version", v.Label+" has reached its upstream end of life and is not offered for new databases"))
+		return
+	}
+	// A private custom image pulls with an org registry credential, exactly as image services.
+	if err := s.checkBuildChange(ctx, os, nil, &svc, membership(r).Role); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -464,7 +479,8 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		s.writeError(w, r, p2Error(err))
 		return
 	}
-	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID, "database": svc.Source.DatabaseKind})
+	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID, "database": svc.Source.DatabaseKind,
+		"database_version": svc.Source.DatabaseVersion, "custom_image": svc.Source.DatabaseCustomImage})
 	if len(req.LinkTo) > 0 {
 		s.d.P2.Databases.PushPreviews(ctx, os.OrgID(), p.ID)
 	}

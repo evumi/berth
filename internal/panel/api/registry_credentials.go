@@ -75,6 +75,11 @@ func validRegistryServer(server string) bool {
 	if server == "" || len(server) > 259 || strings.ContainsAny(server, "/\\@?#%") || strings.ContainsFunc(server, unicode.IsSpace) {
 		return false
 	}
+	// Docker reads "acme/app" as Docker Hub's acme namespace, so a single-label host never
+	// names a registry an image can reach (core.ImageRegistryHost).
+	if !strings.ContainsAny(server, ".:") && server != "localhost" {
+		return false
+	}
 	host := server
 	if strings.Contains(server, ":") {
 		if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {

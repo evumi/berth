@@ -82,3 +82,18 @@ func PinnedImageIDs(image, arch string) []string {
 	}
 	return out
 }
+
+// ImageRegistryHost is the registry host an image reference names explicitly, by Docker's
+// rule: the first path component is a host only when it contains '.' or ':', is "localhost",
+// or has upper-case letters. Otherwise ("acme/postgres:17") Docker pulls from Docker Hub, and
+// ok is false: a credential saved for a host "acme" must never be sent with it.
+func ImageRegistryHost(image string) (host string, ok bool) {
+	first, _, slash := strings.Cut(image, "/")
+	if !slash || first == "" {
+		return "", false
+	}
+	if strings.ContainsAny(first, ".:") || first == "localhost" || first != strings.ToLower(first) {
+		return first, true
+	}
+	return "", false
+}

@@ -114,5 +114,11 @@ func (r *run) finished(status core.DeployStatus, msg string) {
 // base32 with a prefix, so the result matches Docker's name rules; the user part was validated
 // as a volume label (^[a-z0-9][a-z0-9_.-]{0,62}$).
 func dockerVolumeName(orgID, serviceID, envID, name string) string {
+	return DockerVolumeName(orgID, serviceID, envID, name)
+}
+
+// DockerVolumeName is the Docker volume deployments mount for a service volume (the API's
+// database storage view measures it).
+func DockerVolumeName(orgID, serviceID, envID, name string) string {
 	return "berth-" + strings.ToLower(orgID) + "-" + strings.ToLower(serviceID) + "-" + strings.ToLower(envID) + "-" + name
 }

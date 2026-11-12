@@ -2885,6 +2885,53 @@ protection and toolbar".
   `internal/panel/api/protection_test.go` (push failures surface as `routes_warning`), and the toolbar's
   Playwright suite (`web/playwright.toolbar.config.ts`, a page served by the real edge).
 
+## 15a. Database versions, custom images and persistence
+
+`databases.Normalize` resolves `source.database_version` in the version catalog (`catalog.go`)
+and sets the pinned image, the data mount (PostgreSQL 18 mounts `/var/lib/postgresql`, since its
+image keeps PGDATA in `18/docker` below it; earlier versions mount PGDATA itself) and the member
+command (Valkey runs the Redis member script with the `valkey` user and `valkey-server`).
+`databases.CheckChange` refuses another version on PATCH: Berth never upgrades a data directory
+in place. `TestDockerCatalogVersions` (`docker` tag, `BERTH_TEST_DB_CATALOG=1`) boots every
+catalog image with its member script as a primary and, for PostgreSQL, Redis and Valkey, a
+replica that copies it. A custom image (`database_custom_image`) keeps everything of its base
+version and only replaces the image; it pulls through the agent's Docker client with the org's
+registry credential like an image service (`deploy.loadRemoteRegistry`). A PostgreSQL database
+created with the catalog records its PGDATA (`Source.DatabaseDataDir`, set by
+`databases.Manager.Create`, kept by PATCH) and its members always get it; an older one keeps a
+PGDATA variable under the data mount, the layout it was initialized with
+(`databases.MemberDataEnv`).
+
+Postgres member roles live in the container environment (`BERTH_ROLE`, `BERTH_RESEED`), which a
+Docker restart of the same container keeps. Every member container therefore also gets a fresh
+`BERTH_START_TOKEN`, which the member script records in PGDATA: a data directory that is a
+primary (PG_VERSION without standby.signal) is demoted or wiped only when the token is new (a
+start the panel asked for), and `BERTH_RESEED` is one-shot the same way. A restart of a member
+promoted in place exits with "refusing to start as a replica" and changes nothing; the switchover
+also recreates the promoted member right away, while the proxies still hold queries, so its
+container says `BERTH_ROLE=primary` (`cluster.restartPromoted`; a failed start is retried once,
+then the event says the recorded primary starts with the next deployment). MySQL and Redis
+switchovers recreate the promoted member the same way, and so does `recoverPrimary` when it
+finishes an interrupted promotion. MySQL, Redis, Valkey (also the project Valkey) and MongoDB
+member scripts apply `BERTH_RESEED` once per token too (`databases.ReseedGuard`; MySQL records
+the token only after the image initialized its directory). A Redis replica promoted by the
+orchestrator's automatic failover (`promoteRedis`, outside a deployment) still keeps its replica
+container until the next deployment: a Docker restart in that window no longer wipes it but
+starts it as a replica of the recorded former primary.
+`TestDockerPromotedPostgresPrimarySurvivesARestart` and `TestDockerReseedIsOneShot` (MySQL,
+Redis, Valkey) kill and restart such members.
+
+Persistence: every member's data directory is a named local volume
+`berth-<org>-<service>-<env>-data` (member N > 0: `-data-mN`). Restarts, redeploys (the stateful
+recreate and the cluster's rolling replacement reuse the volume), agent and panel upgrades keep it.
+Volumes are node-local (§3): the service stays pinned to the volume's node, drains leave it, and
+only an admin node migration or the node-offline flow copies it to another node; a lost node loses
+its volumes, so durability beyond one node comes from replicas on other nodes and the daily
+logical backups to the org's backup target. Panel disaster-recovery archives exclude service
+volumes (§8). `Volume.size_gb` is a threshold compared with Docker's measured usage
+(`VolumeUsage`, answered from a one-minute cache); it is never enforced. Volume snapshots and
+alert notifications on the threshold are not implemented.
+
 ## 16. libSQL databases
 
 The fifth database kind (`internal/panel/databases/libsql.go`): Turso's open-source server
