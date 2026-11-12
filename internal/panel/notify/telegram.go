@@ -255,8 +255,9 @@ func (n *Notifier) sendTelegram(ctx context.Context, c store.NotificationChannel
 		if e.Kind == DeploymentRunning {
 			// Never retried: after a timeout the card may have been delivered, and a second
 			// one would leave the first stuck at "Deploying". The finish posts a card if none
-			// was recorded.
-			n.log.Debug("telegram start card not sent", "org", e.OrgID, "channel", c.ID, "err", err)
+			// was recorded. Warn: returning nil keeps this failure out of the "notification"
+			// warning, so it would otherwise be invisible in production logs.
+			n.log.Warn("telegram start card not sent", "org", e.OrgID, "channel", c.ID, "err", err)
 			return nil
 		}
 		var p permanent
