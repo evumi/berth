@@ -93,6 +93,13 @@ export const cliAuthZh = {
   riskExpires: (when: string) => `高危权限${when}到期`, riskExpired: '高危权限已到期',
   revoke: '撤销', revokeTitle: (device: string) => `撤销 ${device} 的登录？`,
   revokeBody: '这台设备上的 CLI 会立即失去访问权限，需要重新运行 berth auth login。', revoked: '已撤销',
+  quickAccess: '本次授权', quickPerms: (n: number) => `${n} 项默认权限`, quickNoRisk: '不包含高危权限',
+  quickSelf: '由你本人授权，不需要其他人审批。CLI 在每个组织里能做的事，不会超过你在该组织的角色。',
+  quickSkipped: (names: string) => `CLI 还请求了 ${names}。高危权限默认不授予；如需授予，请点“自定义权限”。`,
+  customize: '自定义权限',
+  haveNowTitle: '你现在拥有的权限', haveNowHint: '这次登录会替换当前登录；勾选想保留的权限，不勾选就不会再授予。', haveNowName: (name: string) => `${name}（你现在拥有）`,
+  quickExtrasTitle: 'CLI 还请求了', quickExtrasHint: '不勾选就不会授予。', requestedUnchecked: 'CLI 请求了、但未勾选的权限',
+  quickOtherOrgs: (n: number) => `你所在的其他 ${n} 个组织没有包含在内。设备代码登录默认只授权一个组织；如需更多，请点“自定义权限”。`,
 }
 
 export const cliAuthEn: typeof cliAuthZh = {
@@ -180,6 +187,13 @@ export const cliAuthEn: typeof cliAuthZh = {
   riskExpires: (when: string) => `High-risk expires ${when}`, riskExpired: 'High-risk expired',
   revoke: 'Revoke', revokeTitle: (device) => `Revoke the sign-in on ${device}?`,
   revokeBody: 'The CLI on this device loses access immediately and must run berth auth login again.', revoked: 'Revoked',
+  quickAccess: 'Access', quickPerms: (n) => `${n} default ${n === 1 ? 'permission' : 'permissions'}`, quickNoRisk: 'No high-risk permissions',
+  quickSelf: 'Only you approve this; no one else needs to. In each organization the CLI can do only what your role there allows.',
+  quickSkipped: (names) => `The CLI also asked for ${names}. High-risk permissions are never included by default; choose Customize access to grant them.`,
+  customize: 'Customize access',
+  haveNowTitle: 'You have these now', haveNowHint: 'This sign-in replaces the current one; tick what you want to keep. Unticked ones are not granted again.', haveNowName: (name) => `${name} (you have this now)`,
+  quickExtrasTitle: 'Also requested by the CLI', quickExtrasHint: 'Not granted unless you tick them.', requestedUnchecked: 'Requested by the CLI, not selected',
+  quickOtherOrgs: (n) => `${n} other ${n === 1 ? 'organization' : 'organizations'} you belong to ${n === 1 ? 'is' : 'are'} not included. A device sign-in covers one organization by default; choose Customize access to add more.`,
 }
 
 export function useCliAuthText() { return useLang() === 'zh' ? cliAuthZh : cliAuthEn }

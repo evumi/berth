@@ -271,15 +271,15 @@ func terminalHandshakeError(res *http.Response, body []byte, token string) error
 	if detail := catalog.PanelError(res.Header.Get("Content-Type"), body); detail != "" {
 		detail = strings.ReplaceAll(detail, token, "[redacted]")
 		if res.StatusCode == 403 && strings.Contains(detail, "scope") {
-			return fmt.Errorf("API returned HTTP 403: %s (terminal is a step-up scope: berth logout, then berth login --scopes terminal and confirm your password)", detail)
+			return fmt.Errorf("API returned HTTP 403: %s (terminal is a high-risk scope: run berth login --scopes terminal, then on the sign-in page choose Customize access, tick it and confirm your password)", detail)
 		}
 		return fmt.Errorf("API returned HTTP %d: %s", res.StatusCode, detail)
 	}
 	switch res.StatusCode {
 	case 401:
-		return errors.New("API returned 401; run berth logout then berth login --scopes terminal")
+		return errors.New("API returned 401; run berth logout then berth login to renew authorization")
 	case 403:
-		return errors.New("API returned 403; the terminal needs the terminal scope (berth login --scopes terminal, a step-up scope) and an owner role or terminal_for_members")
+		return errors.New("API returned 403; the terminal needs the terminal scope (run berth login --scopes terminal and tick it under Customize access on the sign-in page) and an owner role or terminal_for_members")
 	case 404:
 		return errors.New("instance not found; list running instances with berth service instances")
 	}

@@ -20,6 +20,9 @@ import (
 type credentials struct {
 	Panel string        `json:"panel"`
 	Token *oauth2.Token `json:"token"`
+	// GrantID names the panel grant behind Token, so a login replacing this sign-in can tell
+	// whether another login switched it meanwhile. Empty in credentials saved before it existed.
+	GrantID string `json:"grant_id,omitempty"`
 }
 
 type store struct{ dir string }

@@ -192,7 +192,7 @@ func TestStructuredAPIErrors(t *testing.T) {
 		status                        int
 	}{
 		{"validation", "application/json", `{"error":{"code":"invalid","message":"ref must be a commit SHA","field":"ref"}}`, "field: ref", 422},
-		{"scope", "application/json; charset=utf-8", `{"error":{"code":"forbidden","message":"missing scope","required_scope":"deploy"}}`, "grant scope deploy", 403},
+		{"scope", "application/json; charset=utf-8", `{"error":{"code":"forbidden","message":"missing scope","required_scope":"deploy"}}`, "run berth login --scopes deploy and tick it on the sign-in page", 403},
 		{"conflict", "application/json", `{"error":{"code":"conflict","message":"environment must be resumed before deploying"}}`, "environment must be resumed", 409},
 		{"proxy", "text/html", `<html>access-secret</html>`, "API returned HTTP 502", 502},
 		{"unknown", "application/json", `{"error":{"code":"proxy_error","message":"access-secret"}}`, "API returned HTTP 502", 502},

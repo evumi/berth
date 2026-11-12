@@ -522,7 +522,7 @@ func (s *server) apiError(ctx context.Context, err error) error {
 		msg += "; " + s.signInHint()
 	}
 	if d.RequiredScope != "" {
-		msg += "; " + s.scopeHint(ctx, d.RequiredScope)
+		msg += "; " + s.scopeHint(d.RequiredScope)
 	}
 	return errors.New(msg)
 }
@@ -536,30 +536,16 @@ func (s *server) signInHint() string {
 
 var scopeName = regexp.MustCompile(`^[a-z_]+(:[a-z_]+)?$`)
 
-// scopeHint says how to get the missing scope: a new local login with the current scopes
-// plus it, or a new remote authorization.
-func (s *server) scopeHint(ctx context.Context, scope string) string {
+// scopeHint says how to get the missing scope: a new local login asking for it (berth login
+// offers the current scopes again on its own), or a new remote authorization.
+func (s *server) scopeHint(scope string) string {
 	if !scopeName.MatchString(scope) {
 		return "the grant lacks a required scope"
 	}
 	if s.opts.Surface == SurfaceRemote {
 		return "the grant lacks scope " + scope + "; reconnect the MCP client and grant it"
 	}
-	have := "<current scopes>"
-	if me, err := s.me(ctx); err == nil {
-		if g, ok := me["grant"].(map[string]any); ok {
-			if list, ok := g["scopes"].([]any); ok {
-				var scopes []string
-				for _, v := range list {
-					if sc, ok := v.(string); ok && scopeName.MatchString(sc) && sc != scope {
-						scopes = append(scopes, sc)
-					}
-				}
-				have = strings.Join(scopes, ",")
-			}
-		}
-	}
-	return "the grant lacks scope " + scope + "; run: berth logout && berth login --scopes " + strings.TrimPrefix(have+","+scope, ",")
+	return "the grant lacks scope " + scope + "; run: berth login --scopes " + scope + " and tick it on the sign-in page"
 }
 
 // secretParams are body parameters whose values never appear in the cli field.

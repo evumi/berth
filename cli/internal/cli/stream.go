@@ -71,12 +71,21 @@ func checkPath(path string) error {
 func apiError(res *http.Response, b []byte, token string) error {
 	// Only the panel's JSON error envelope is safe to display. Proxy pages and unknown
 	// response formats must not become terminal output.
-	if detail := catalog.PanelError(res.Header.Get("Content-Type"), b); detail != "" {
-		detail = strings.ReplaceAll(detail, token, "[redacted]")
+	if e, ok := catalog.ParsePanelError(res.Header.Get("Content-Type"), b); ok {
+		// On a 403 the CLI's own hint replaces the generic "sign in again" one. Only a 403's
+		// required_scope is a Berth OAuth scope a token lacked; the panel also sets it on a 409
+		// for the analytics connection's own authorization (sites:write), where berth login
+		// cannot help, so other statuses keep the generic text.
+		hint := ""
+		if res.StatusCode == 403 && scopeToken.MatchString(e.RequiredScope) {
+			hint = scopeHint(e.RequiredScope)
+			e.RequiredScope = ""
+		}
+		detail := strings.ReplaceAll(catalog.FormatPanelError(e), token, "[redacted]")
 		if ra := res.Header.Get("Retry-After"); ra != "" && res.StatusCode == 429 {
 			detail += fmt.Sprintf(" (retry after %ss)", ra)
 		}
-		return fmt.Errorf("API returned HTTP %d: %s", res.StatusCode, detail)
+		return fmt.Errorf("API returned HTTP %d: %s%s", res.StatusCode, detail, hint)
 	}
 	switch res.StatusCode {
 	case 401:
@@ -85,6 +94,15 @@ func apiError(res *http.Response, b []byte, token string) error {
 		return errors.New("API returned 403; check granted organizations, scopes and role")
 	}
 	return fmt.Errorf("API returned HTTP %d", res.StatusCode)
+}
+
+// scopeHint is the CLI's way to get a missing scope: a new login asking for it, ticked on the
+// sign-in page (the one-click review never grants extras on its own). "" when none is named.
+func scopeHint(scope string) string {
+	if !scopeToken.MatchString(scope) {
+		return ""
+	}
+	return fmt.Sprintf("; run berth login --scopes %s and tick it on the sign-in page", scope)
 }
 
 // text prints a text/plain answer (a build log, a cron run log, a PEM) as it is.

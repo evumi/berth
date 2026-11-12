@@ -9,8 +9,8 @@ import {
 import { api, ApiError } from '@/lib/api'
 import type { CliAuthView, CliGrant, CliHighRiskTtl, CliScope } from '@/lib/types'
 import {
-  approvalBody, defaultOrgs, defaultScopes, defaultTtl, groupScopes, isThirdParty, normalizeUserCode, presetOf, readOnlyScopes,
-  selectionState, userCodeComplete, visibleScopes, type ScopeGroup, type ScopePreset,
+  approvalBody, defaultOrgs, defaultScopes, defaultTtl, groupScopes, isThirdParty, normalizeUserCode, presetOf, quickConsent, readOnlyScopes,
+  heldScopes, selectionState, skippedExtras, skippedHighRisk, userCodeComplete, visibleScopes, type ScopeGroup, type ScopePreset,
 } from '@/lib/cli-auth'
 import { cn } from '@/lib/utils'
 import { errorText, relTime, useLang, useT } from '@/i18n'
@@ -308,6 +308,8 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
   const [scopes, setScopes] = React.useState<ReadonlySet<string>>(() => new Set(defaultScopes(view)))
   const [ttl, setTtl] = React.useState<CliHighRiskTtl>(() => defaultTtl(view.high_risk_ttls))
   const [password, setPassword] = React.useState('')
+  // The CLI starts on a one-click review; Customize opens the full editor with the same selection.
+  const [custom, setCustom] = React.useState(() => !quickConsent(view))
   const sel = { orgs, scopes, ttl, password }
   const state = selectionState(view, sel)
   const preset = presetOf(view, scopes)
@@ -315,6 +317,7 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
   const risky = visible.filter((s) => s.high_risk)
   const asked = new Set(view.request.scopes)
   const extraRequested = visible.filter((s) => scopes.has(s.name) && asked.has(s.name) && !s.default && !s.high_risk)
+  const extraUnchecked = skippedExtras(view).filter((s) => !scopes.has(s.name))
   const text = (s: CliScope) => c.scopeText[s.name] ?? { label: s.name, desc: '' }
 
   const approve = useMutation({
@@ -346,6 +349,24 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
     { label: c.ip, value: view.request.origin.ip || '—' },
     { label: c.userAgent, value: view.request.origin.user_agent || '—' },
   ]
+
+  if (!custom)
+    return (
+      <QuickReview
+        view={view}
+        device={device}
+        orgIds={orgs}
+        scopeNames={scopes}
+        onToggle={(name, on) => setScopes(toggle(scopes, name, on))}
+        canApprove={state.canApprove}
+        approving={approve.isPending}
+        denying={denying}
+        error={errMsg ?? denyError}
+        onApprove={() => approve.mutate()}
+        onDeny={onDeny}
+        onCustomize={() => setCustom(true)}
+      />
+    )
 
   return (
     <>
@@ -419,9 +440,13 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
             <p className="mt-2 break-words font-desc text-sm text-description" aria-live="polite">
               {!orgs.size ? c.pickOrg : !state.count ? c.pickScope : <>{summary[0]}<b className="font-sans font-medium text-title">{summary[1]}</b>{summary[2]}<b className="font-sans font-medium text-title">{summary[3]}</b>{!state.highRisk.length && c.summaryNoRisk}</>}
             </p>
-            {extraRequested.length > 0 && <div className="mt-3 border-t border-border-light pt-3" aria-live="polite">
+            {extraRequested.length > 0 && <div className="mt-3 border-t border-border-light pt-3" aria-live="polite" data-testid="cli-extra-checked">
               <p className="text-sm font-medium text-title">{app ? c.extraRequestedApp : c.extraRequested}</p>
               <ul className="mt-2 list-inside list-disc text-sm text-subtitle">{extraRequested.map((s) => <li key={s.name}>{text(s).label}</li>)}</ul>
+            </div>}
+            {extraUnchecked.length > 0 && <div className="mt-3 border-t border-border-light pt-3" aria-live="polite" data-testid="cli-extra-unchecked">
+              <p className="text-sm font-medium text-title">{c.requestedUnchecked}</p>
+              <ul className="mt-2 list-inside list-disc text-sm text-subtitle">{extraUnchecked.map((s) => <li key={s.name}>{text(s).label}</li>)}</ul>
             </div>}
             {state.highRisk.length > 0 && <div className="mt-3 rounded-lg border border-danger-line bg-danger-wash p-3">
               <p className="flex items-center gap-2 text-sm font-medium text-danger-fg"><TriangleAlert className="size-4 shrink-0" />{c.highRisk}</p>
@@ -447,6 +472,90 @@ function Consent({ view, denying, denyError, onDeny, onGone, onApproved }: {
         </aside>
       </div>
     </>
+  )
+}
+
+/**
+ * The Berth CLI's default consent: the catalog defaults, approved by the user alone with one
+ * click. A grant never exceeds the user's role in an org, so nobody else is ever asked. What
+ * the request asked for beyond the defaults is named here and left out: berth-cli is a public
+ * client ID, so a phished link must not get extra scopes by one click.
+ */
+function QuickReview({ view, device, orgIds, scopeNames, canApprove, approving, denying, error, onToggle, onApprove, onDeny, onCustomize }: {
+  view: CliAuthView; device: string; orgIds: ReadonlySet<string>; scopeNames: ReadonlySet<string>; canApprove: boolean; approving: boolean; denying: boolean
+  error: string | null; onToggle: (scope: string, on: boolean) => void; onApprove: () => void; onDeny: () => void; onCustomize: () => void
+}) {
+  const c = useCliAuthText(), t = useT(), me = useMe()
+  const label = (s: CliScope) => c.scopeText[s.name]?.label ?? s.name
+  const chosen = view.orgs.filter((o) => orgIds.has(o.id))
+  const extras = skippedExtras(view)
+  const extraNames = new Set(extras.map((s) => s.name))
+  const granted = visibleScopes(view).filter((s) => scopeNames.has(s.name) && !extraNames.has(s.name))
+  // What this device's current sign-in holds (a re-login asks for it again), shown apart from new requests.
+  const grants = useQuery({ queryKey: ['cli-grants'], queryFn: api.cliGrants, staleTime: 60_000, retry: false })
+  const held = heldScopes(view, grants.data?.items ?? [])
+  const heldExtras = extras.filter((s) => held.has(s.name)), newExtras = extras.filter((s) => !held.has(s.name))
+  const risky = skippedHighRisk(view).map((s) => (held.has(s.name) ? c.haveNowName(label(s)) : label(s)))
+  const extraRow = (s: CliScope) => <Row key={s.name} checked={scopeNames.has(s.name)} onChange={(on) => onToggle(s.name, on)} title={label(s)} desc={c.scopeText[s.name]?.desc} code={s.name} tail={<Chip>{s.read_only ? c.read : c.write}</Chip>} />
+  const o = view.request.origin
+  return (
+    <div className="mx-auto max-w-xl" data-testid="cli-quick-review">
+      <div className="mb-5 flex items-start gap-3">
+        <span className="mt-1 grid size-10 shrink-0 place-items-center rounded-xl bg-fill text-title" aria-hidden><Terminal className="size-5" /></span>
+        <div className="min-w-0 break-words">
+          <Title step={view.request.kind === 'device' ? c.step(2, 2) : undefined} title={c.consentTitle(view.client_name)} />
+          <p className="mt-1 font-desc text-base text-description">{device} · {me.user.email}</p>
+        </div>
+      </div>
+      <dl className="mb-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 rounded-xl bg-fill-weak px-4 py-3 text-sm" data-testid="cli-quick-origin">
+        <dt className="text-description">{c.ip}</dt><dd className="truncate text-right"><Mono>{o.ip || '—'}</Mono></dd>
+        <dt className="text-description">{c.userAgent}</dt><dd className="truncate text-right" title={o.user_agent}><Mono className="text-description">{o.user_agent || '—'}</Mono></dd>
+      </dl>
+      <section className="rounded-xl border border-border-light bg-surface p-4" aria-label={c.quickAccess}>
+        {chosen.length ? (
+          <>
+            <h2 className="text-sm font-medium text-description">{c.orgs}</h2>
+            <ul className="mt-2 divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">
+              {chosen.map((org) => (
+                <li key={org.id} className="flex items-center gap-3 px-3.5 py-2.5">
+                  <Building2 className="size-4 shrink-0 text-description" strokeWidth={1.8} aria-hidden />
+                  <span className="min-w-0 flex-1 truncate text-title">{org.name}</span>
+                  <Chip>{t.roles[org.role]}</Chip>
+                </li>
+              ))}
+            </ul>
+            {chosen.length < view.orgs.length && <p className="mt-2 font-desc text-sm text-description">{c.quickOtherOrgs(view.orgs.length - chosen.length)}</p>}
+            <h2 className="mt-4 text-sm font-medium text-description">{c.scopes}</h2>
+            <details className="group mt-1">
+              <summary className="flex cursor-pointer list-none items-center gap-2 text-title [&::-webkit-details-marker]:hidden">
+                <span>{c.quickPerms(granted.length)} · <span className="text-description">{c.quickNoRisk}</span></span>
+                <ChevronDown className="size-4 shrink-0 text-description transition-transform group-open:rotate-180" aria-hidden />
+              </summary>
+              <ul className="mt-2 list-inside list-disc text-sm text-subtitle">{granted.map((s) => <li key={s.name}>{label(s)}</li>)}</ul>
+            </details>
+          </>
+        ) : <Callout>{c.noOrgs}</Callout>}
+        <p className="mt-4 flex items-start gap-2 font-desc text-sm text-description"><ShieldCheck className="mt-0.5 size-4 shrink-0" aria-hidden />{c.quickSelf}</p>
+        {chosen.length > 0 && heldExtras.length > 0 && <div className="mt-4" data-testid="cli-quick-held">
+          <h2 className="text-sm font-medium text-description">{c.haveNowTitle}</h2>
+          <p className="mt-0.5 font-desc text-sm text-description">{c.haveNowHint}</p>
+          <div className="mt-2 divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">{heldExtras.map(extraRow)}</div>
+        </div>}
+        {chosen.length > 0 && newExtras.length > 0 && <div className="mt-4" data-testid="cli-quick-extras">
+          <h2 className="text-sm font-medium text-description">{c.quickExtrasTitle}</h2>
+          <p className="mt-0.5 font-desc text-sm text-description">{c.quickExtrasHint}</p>
+          <div className="mt-2 divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">{newExtras.map(extraRow)}</div>
+        </div>}
+        {risky.length > 0 && <Callout tone="warn" className="mt-3">{c.quickSkipped(risky.join(c.sep))}</Callout>}
+        {error && <Callout tone="danger" className="mt-3">{error}</Callout>}
+        <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row">
+          <Button size="lg" loading={denying} disabled={approving} onClick={onDeny}>{c.deny}</Button>
+          <Button size="lg" onClick={onCustomize} disabled={approving || denying}>{c.customize}</Button>
+          <Button variant="primary" size="lg" className="sm:flex-1" disabled={!canApprove || denying} loading={approving} onClick={onApprove}>{c.approve}</Button>
+        </div>
+      </section>
+      <Fine items={[{ icon: Clock, text: c.fineToken }, { icon: ShieldCheck, text: <GrantsLink parts={c.fineRevoke} /> }]} />
+    </div>
   )
 }
 

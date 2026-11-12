@@ -47,4 +47,14 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 	if got := catalog.HighRiskScopes(); !slices.Equal(got, want) {
 		t.Errorf("catalog high-risk scopes %v, oauth.Catalog %v", got, want)
 	}
+	// berth login asks for exactly what the one-click consent grants: the defaults.
+	login := []string{"openid", "offline_access"}
+	for _, s := range oauth.Catalog {
+		if s.Default {
+			login = append(login, s.Name)
+		}
+	}
+	if got := catalog.LoginScopes(); !slices.Equal(got, login) {
+		t.Errorf("catalog.LoginScopes() %v, want openid, offline_access and the oauth.Catalog defaults %v", got, login)
+	}
 }

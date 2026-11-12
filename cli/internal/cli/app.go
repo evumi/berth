@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/oauth2"
+
 	"github.com/evumi/berth/cli/catalog"
 )
 
@@ -178,45 +180,13 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		if err := s.initializeDefault(ctx); err != nil {
 			return err
 		}
-		scopes := defaultScopes
-		if scope != "" {
-			scopes = append([]string{"openid", "offline_access"}, strings.Fields(strings.ReplaceAll(scope, ",", " "))...)
+		flow := func(ctx context.Context, cfg *oauth2.Config) (*oauth2.Token, error) {
+			if device {
+				return deviceLogin(ctx, cfg, deviceName, errOut)
+			}
+			return browserLogin(ctx, cfg, deviceName, errOut, openBrowser)
 		}
-		cfg, _, err := discover(ctx, h, normalized, scopes)
-		if err != nil {
-			return err
-		}
-		unlock, err := s.lock(ctx, normalized)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		// Do not overwrite an existing grant and leave it active on the panel.
-		if _, err := os.Stat(s.path(normalized)); err == nil {
-			return errors.New("already signed in; run berth logout before signing in again")
-		}
-		var c credentials
-		c.Panel = normalized
-		authCtx := authContext(ctx, h)
-		if device {
-			c.Token, err = deviceLogin(authCtx, cfg, deviceName, errOut)
-		} else {
-			c.Token, err = browserLogin(authCtx, cfg, deviceName, errOut, openBrowser)
-		}
-		if err != nil {
-			return err
-		}
-		if c.Token.AccessToken == "" || !strings.EqualFold(c.Token.TokenType, "Bearer") || c.Token.RefreshToken == "" {
-			return errors.New("panel returned an incomplete OAuth token response")
-		}
-		if err = s.save(&c); err != nil {
-			return err
-		}
-		if err := s.initializeDefault(ctx); err != nil {
-			return fmt.Errorf("login saved, but could not save default panel; use berth panel use <URL>: %w", err)
-		}
-		fmt.Fprintf(out, "Signed in to %s\n", normalized)
-		return nil
+		return signIn(ctx, s, normalized, h, scope, flow, out, errOut)
 	case "logout":
 		if local {
 			unlock, err := s.lock(ctx, normalized)

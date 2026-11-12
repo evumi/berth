@@ -335,7 +335,7 @@ func TestErrors(t *testing.T) {
 		args    map[string]any
 		want    string
 	}{
-		{SurfaceLocal, scale, "berth logout && berth login --scopes projects:read,services:read,services:write"},
+		{SurfaceLocal, scale, "berth login --scopes services:write and tick it on the sign-in page"},
 		{SurfaceRemote, scale, "reconnect the MCP client"},
 		{SurfaceLocal, map[string]any{"command": "service backup", "args": map[string]any{"org": "org_1", "service": "svc_1"}}, "HTTP 502"},
 		{SurfaceLocal, map[string]any{"command": "service delete", "args": map[string]any{"org": "org_1", "service": "svc_1"}}, "HTTP 400"},

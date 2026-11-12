@@ -7,14 +7,18 @@ import {
   defaultScopes,
   defaultTtl,
   groupScopes,
+  heldScopes,
   highRiskState,
   isMcpGrant,
   isThirdParty,
   mcpUrl,
   normalizeUserCode,
   presetOf,
+  quickConsent,
   readOnlyScopes,
   selectionState,
+  skippedExtras,
+  skippedHighRisk,
   userCodeComplete,
   visibleScopes,
   type Selection,
@@ -100,9 +104,18 @@ describe('scopes', () => {
   it('puts unknown scopes in "other"', () => {
     expect(groupScopes([sc('future:thing')])).toEqual([{ group: 'other', scopes: [sc('future:thing')] }])
   })
-  it('pre-selects defaults plus requested scopes, never high-risk ones', () => {
-    const v = view({}, ['api_tokens:write', 'terminal'])
+  const app = { id: 'bdc_x', name: 'Agent', kind: 'registered', verified: false } as const
+  it('pre-selects only catalog defaults for the Berth CLI and names what it asked for beyond them', () => {
+    // berth-cli is a public client ID: a phished request must not get extras by one click.
+    const v = view({}, ['api_tokens:write', 'org:admin', 'terminal'])
+    expect(defaultScopes(v)).toEqual(['account:read', 'projects:read', 'projects:write', 'deploy'])
+    expect(skippedExtras(v).map((s) => s.name)).toEqual(['org:admin', 'api_tokens:write'])
+    expect(skippedExtras(view({}, ['deploy']))).toEqual([])
+  })
+  it('pre-selects defaults plus requested scopes for a third-party app, never high-risk ones', () => {
+    const v = view({ client: app }, ['api_tokens:write', 'terminal'])
     expect(defaultScopes(v)).toEqual(['account:read', 'projects:read', 'projects:write', 'deploy', 'api_tokens:write'])
+    expect(skippedExtras(v)).toEqual([])
   })
   it('read only keeps the read_only defaults', () => {
     expect(readOnlyScopes(view())).toEqual(['account:read', 'projects:read'])
@@ -114,9 +127,43 @@ describe('scopes', () => {
     expect(presetOf(v, new Set([...readOnlyScopes(v), 'secrets:reveal']))).toBeUndefined()
     expect(presetOf(v, new Set(['deploy']))).toBeUndefined()
   })
-  it('pre-selects only the first org and the longest ttl', () => {
-    expect(defaultOrgs(view())).toEqual(['org_a'])
-    expect(defaultOrgs(view({ orgs: [] }))).toEqual([])
+  it.each([
+    ['the Berth CLI in the browser gets every org', 'browser', undefined, ['org_a', 'org_b'], true],
+    ['the Berth CLI on a device code gets the first org only', 'device', undefined, ['org_a'], true],
+    ['a third-party app gets the first org only', 'browser', app, ['org_a'], false],
+  ] as const)('%s and its consent mode', (_name, kind, client, orgs, quick) => {
+    const base = view()
+    const v = (over: Partial<CliAuthView> = {}) => view({ request: { ...base.request, kind }, ...(client ? { client } : {}), ...over })
+    expect(defaultOrgs(v())).toEqual(orgs)
+    expect(defaultOrgs(v({ orgs: [] }))).toEqual([])
+    expect(quickConsent(v())).toBe(quick)
+  })
+  it('knows what this device\'s newest CLI sign-in holds, only for the loopback browser flow', () => {
+    const now = Date.parse('2026-10-30T00:00:00Z')
+    const g = (over: object) => ({ client_id: 'berth-cli', device_name: 'mbp', scopes: ['deploy'], created_at: '2026-10-01T00:00:00Z', high_risk_expires_at: null, ...over })
+    const base = view()
+    const browser = (over: Partial<CliAuthView['request']> = {}) => view({ request: { ...base.request, kind: 'browser', ...over } })
+    const grants = [
+      g({ scopes: ['deploy', 'projects:delete'] }), // older one whose revoke failed
+      g({ scopes: ['deploy', 'org:admin', 'terminal'], created_at: '2026-10-20T00:00:00Z', high_risk_expires_at: '2026-10-31T00:00:00Z' }),
+      g({ device_name: 'other', scopes: ['capabilities:write'], created_at: '2026-10-25T00:00:00Z' }),
+      g({ client_id: 'bdc_x', scopes: ['api_tokens:write'], created_at: '2026-10-26T00:00:00Z' }),
+    ]
+    expect([...heldScopes(browser(), grants, now)]).toEqual(['deploy', 'org:admin', 'terminal'])
+    // Expired high-risk scopes no longer work, so they are not "held".
+    expect([...heldScopes(browser(), grants, Date.parse('2026-11-01T00:00:00Z'))]).toEqual(['deploy', 'org:admin'])
+    // A device code may come from anyone naming the victim's host: nothing is marked.
+    expect(heldScopes(view(), grants, now).size).toBe(0)
+    expect(heldScopes(view({ client: app, request: { ...base.request, kind: 'browser' } }), grants, now).size).toBe(0)
+    expect(heldScopes(browser({ origin: { ...base.request.origin, device_name: '' } }), grants, now).size).toBe(0)
+    expect(heldScopes(browser(), [], now).size).toBe(0)
+  })
+  it('names requested high-risk scopes the one-click review leaves out, only the visible ones', () => {
+    expect(skippedHighRisk(view({}, ['deploy', 'terminal', 'platform:admin'])).map((s) => s.name)).toEqual(['terminal'])
+    expect(skippedHighRisk(view({ platform_admin: true }, ['platform:admin'])).map((s) => s.name)).toEqual(['platform:admin'])
+    expect(skippedHighRisk(view({}, ['deploy']))).toEqual([])
+  })
+  it('pre-selects the longest ttl', () => {
     expect(defaultTtl(['1h', '24h', '168h'])).toBe('168h')
     expect(defaultTtl(['1h', '24h'])).toBe('24h')
   })

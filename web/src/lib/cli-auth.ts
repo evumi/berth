@@ -52,16 +52,19 @@ export function groupScopes(scopes: CliScope[]): { group: ScopeGroup; scopes: Cl
 }
 
 /**
- * The default preset: catalog defaults plus whatever the CLI asked for. High-risk scopes are
- * never pre-selected, even when requested: each one is an explicit choice.
+ * The default preset. For the Berth CLI it is the catalog defaults only: berth-cli is a public
+ * client ID, so anyone can start a sign-in asking for more and phish the link; what it asks for
+ * beyond the defaults is named on the page and granted only when the user checks it. A
+ * third-party app opens on the full editor, which pre-selects what it asked for and names it.
+ * High-risk scopes are never pre-selected, even when requested: each one is an explicit choice.
  */
-export function defaultScopes(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request'>): string[] {
-  const asked = new Set(v.request.scopes)
+export function defaultScopes(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request' | 'client'>): string[] {
+  const asked = new Set(isThirdParty(v) ? v.request.scopes : [])
   return visibleScopes(v).filter((s) => !s.high_risk && (s.default || asked.has(s.name))).map((s) => s.name)
 }
 
 /** The read-only preset keeps only the read_only scopes of the default preset. */
-export function readOnlyScopes(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request'>): string[] {
+export function readOnlyScopes(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request' | 'client'>): string[] {
   const ro = new Set(v.scopes.filter((s) => s.read_only && !s.high_risk).map((s) => s.name))
   return defaultScopes(v).filter((n) => ro.has(n))
 }
@@ -69,15 +72,65 @@ export function readOnlyScopes(v: Pick<CliAuthView, 'scopes' | 'platform_admin' 
 export type ScopePreset = 'default' | 'read'
 
 /** Which preset the selection matches, if any (a hand-edited selection matches none). */
-export function presetOf(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request'>, selected: ReadonlySet<string>): ScopePreset | undefined {
+export function presetOf(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request' | 'client'>, selected: ReadonlySet<string>): ScopePreset | undefined {
   const same = (names: string[]) => names.length === selected.size && names.every((n) => selected.has(n))
   if (same(defaultScopes(v))) return 'default'
   if (same(readOnlyScopes(v))) return 'read'
   return undefined
 }
 
-/** The first org is pre-selected: granting every org is a choice the user makes. */
-export const defaultOrgs = (v: Pick<CliAuthView, 'orgs'>) => (v.orgs[0] ? [v.orgs[0].id] : [])
+/**
+ * The Berth CLI signing in through the browser on this machine (loopback callback) acts as the
+ * user in every org they belong to, each capped by their role there, so all of them are
+ * pre-selected and the review names them. A device sign-in may have been started by someone
+ * else who sent the link, and a third-party app is someone else's code: both get only the
+ * first org, and granting more is a choice the user makes.
+ */
+export const defaultOrgs = (v: Pick<CliAuthView, 'orgs' | 'client' | 'request'>) =>
+  isThirdParty(v) || v.request.kind === 'device' ? (v.orgs[0] ? [v.orgs[0].id] : []) : v.orgs.map((o) => o.id)
+
+/**
+ * The Berth CLI's consent opens on a one-click review of the defaults; anything else
+ * (an MCP app) opens on the full editor.
+ */
+export const quickConsent = (v: Pick<CliAuthView, 'client'>) => !isThirdParty(v)
+
+/** Requested high-risk scopes the defaults leave out (each one is an explicit choice). */
+export function skippedHighRisk(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request'>): CliScope[] {
+  const asked = new Set(v.request.scopes)
+  return visibleScopes(v).filter((s) => s.high_risk && asked.has(s.name))
+}
+
+/**
+ * Scopes this device's current Berth CLI sign-in holds: `berth login --scopes` on a signed-in
+ * CLI asks for them again, and the review marks them "you have this now" apart from new
+ * requests. Display only; it never pre-checks anything.
+ *
+ * The device name is the requester's choice, so the match is kept narrow: only the loopback
+ * browser flow (started on this machine; a device code may come from anyone using the
+ * victim's hostname), only the newest matching grant (not an older one whose revoke failed,
+ * or another machine with the same name), and only high-risk scopes that still work.
+ */
+export function heldScopes(
+  v: Pick<CliAuthView, 'request' | 'client'>,
+  grants: readonly Pick<CliGrant, 'client_id' | 'device_name' | 'scopes' | 'created_at' | 'high_risk_expires_at'>[],
+  now = Date.now(),
+): ReadonlySet<string> {
+  const device = v.request.origin.device_name
+  if (isThirdParty(v) || v.request.kind !== 'browser' || !device) return new Set()
+  const newest = grants
+    .filter((g) => g.client_id === v.client.id && g.device_name === device)
+    .reduce<(typeof grants)[number] | undefined>((a, g) => (!a || Date.parse(g.created_at) > Date.parse(a.created_at) ? g : a), undefined)
+  if (!newest) return new Set()
+  const riskLive = highRiskState(newest, now) === 'active'
+  return new Set(newest.scopes.filter((s) => riskLive || !HIGH_RISK_SCOPES.has(s)))
+}
+
+/** Requested ordinary scopes the defaults leave out: named on the review, granted only if checked. */
+export function skippedExtras(v: Pick<CliAuthView, 'scopes' | 'platform_admin' | 'request' | 'client'>): CliScope[] {
+  const asked = new Set(v.request.scopes), on = new Set(defaultScopes(v))
+  return visibleScopes(v).filter((s) => !s.high_risk && asked.has(s.name) && !on.has(s.name))
+}
 
 export function defaultTtl(ttls: CliHighRiskTtl[]): CliHighRiskTtl {
   return ttls.includes('168h') ? '168h' : (ttls[ttls.length - 1] ?? '168h')

@@ -91,6 +91,17 @@ func HighRiskScopes() []string {
 	return out
 }
 
+// loginScopes mirrors the panel's default scopes (oauth.Catalog entries with Default), which
+// the one-click consent grants; TestCatalogMatchesBearerScopes keeps them in step.
+var loginScopes = []string{"account:read", "org:read", "projects:read", "projects:write", "services:read", "services:write", "deploy", "logs:read", "previews:access", "variables:read", "variables:write", "capabilities:read"}
+
+// LoginScopes is what berth login asks for by default: the OIDC scopes for a refreshable
+// sign-in plus the panel's default scopes. Anything else is asked for with --scopes and
+// ticked on the consent page.
+func LoginScopes() []string {
+	return append([]string{"openid", "offline_access"}, loginScopes...)
+}
+
 var (
 	commands []Command
 	byName   = map[string]int{}

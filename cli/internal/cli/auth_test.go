@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,8 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+
+	"github.com/evumi/berth/cli/catalog"
 )
 
 func testPanel(t *testing.T, handler http.HandlerFunc) *httptest.Server {
@@ -135,7 +139,7 @@ func TestDeviceLoginAndDenial(t *testing.T) {
 					if r.Form.Get("device_name") != "headless" {
 						t.Error("missing device name")
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"device_code": "device-secret", "user_code": "ABCD-EFGH", "verification_uri": "http://" + r.Host + "/cli/authorize", "expires_in": 30, "interval": 1})
+					_ = json.NewEncoder(w).Encode(map[string]any{"device_code": "device-secret", "user_code": "ABCD-EFGH", "verification_uri": "http://" + r.Host + "/cli/authorize", "verification_uri_complete": "http://" + r.Host + "/cli/authorize?user_code=ABCD-EFGH", "expires_in": 30, "interval": 1})
 				case "/oauth/token":
 					if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:device_code" || r.Form.Get("device_code") != "device-secret" {
 						t.Error("wrong device exchange")
@@ -163,7 +167,7 @@ func TestDeviceLoginAndDenial(t *testing.T) {
 			var out bytes.Buffer
 			tok, err := deviceLogin(ctx, cfg, "headless", &out)
 			if denied {
-				if err == nil || !strings.Contains(err.Error(), "access_denied") {
+				if !errors.Is(err, errLoginDenied) {
 					t.Fatalf("denial: %v", err)
 				}
 			} else if err != nil || tok.AccessToken != "access-secret" {
@@ -172,7 +176,142 @@ func TestDeviceLoginAndDenial(t *testing.T) {
 			if !strings.Contains(out.String(), "ABCD-EFGH") || strings.Contains(out.String(), "device-secret") {
 				t.Fatal("bad device output")
 			}
+			if !strings.Contains(out.String(), "No one else needs to approve") || !strings.Contains(out.String(), "?user_code=ABCD-EFGH") {
+				t.Fatalf("device output lacks status: %q", out.String())
+			}
 		})
+	}
+}
+
+func TestLoginError(t *testing.T) {
+	retrieve := func(code string) error {
+		return &oauth2.RetrieveError{Response: &http.Response{StatusCode: 400}, Body: []byte("secret body"), ErrorCode: code}
+	}
+	timeout := &url.Error{Op: "Post", URL: "https://panel.example/oauth/token", Err: context.DeadlineExceeded}
+	live := context.Background()
+	ended, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	future, past := time.Now().Add(5*time.Minute), time.Now().Add(-time.Second)
+	for _, tc := range []struct {
+		name    string
+		wait    bool // waiting for approval (waitError) rather than exchanging the code (loginError)
+		ctx     context.Context
+		expires time.Time
+		in      error
+		want    error
+		text    string
+	}{
+		{"denied", false, live, time.Time{}, retrieve("access_denied"), errLoginDenied, ""},
+		{"expired code", false, live, time.Time{}, retrieve("expired_token"), errLoginExpired, ""},
+		{"exchange timed out after approval is not expired", false, live, time.Time{}, timeout, errLoginTimeout, ""},
+		{"canceled", false, stopped, time.Time{}, context.Canceled, context.Canceled, ""},
+		{"other protocol error", false, live, time.Time{}, retrieve("invalid_grant"), nil, "invalid_grant"},
+		{"wait ran out (command deadline)", true, ended, time.Time{}, context.DeadlineExceeded, errLoginExpired, ""},
+		{"wait poll timed out after the request expired", true, live, past, timeout, errLoginExpired, ""},
+		{"client timeout before expiry is not expired", true, live, future, timeout, errLoginTimeout, ""},
+		{"client timeout with no known expiry is not expired", true, live, time.Time{}, timeout, errLoginTimeout, ""},
+		{"wait denied", true, live, future, retrieve("access_denied"), errLoginDenied, ""},
+		{"wait canceled", true, stopped, future, context.Canceled, context.Canceled, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := loginError(tc.in)
+			if tc.wait {
+				err = waitError(tc.ctx, tc.in, tc.expires)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if tc.text != "" && !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("got %v, want it to name %s", err, tc.text)
+			}
+			if strings.Contains(err.Error(), "secret body") || strings.Contains(err.Error(), "panel.example") {
+				t.Fatal("provider body or transport detail leaked")
+			}
+		})
+	}
+}
+
+func TestRequestScopes(t *testing.T) {
+	base := catalog.LoginScopes()
+	for _, tc := range []struct {
+		name     string
+		previous []string
+		extra    string
+		want     []string
+	}{
+		{"defaults", nil, "", base},
+		{"extras are added once, defaults kept", nil, "org:admin, deploy  terminal", append(slices.Clone(base), "org:admin", "terminal")},
+		{"the replaced sign-in's scopes are offered again", []string{"deploy", "api_tokens:write"}, "org:admin", append(slices.Clone(base), "api_tokens:write", "org:admin")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := requestScopes(tc.previous, tc.extra); !slices.Equal(got, tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoginWhileSignedIn(t *testing.T) {
+	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected %s", r.URL.Path) })
+	s := store{dir: t.TempDir()}
+	seed(t, s, server.URL, false)
+	err := Run(context.Background(), []string{"login", "--panel", server.URL, "--config-dir", s.dir}, io.Discard, io.Discard, "test")
+	if !errors.Is(err, errAlreadySignedIn) || !strings.Contains(err.Error(), "berth login --scopes") {
+		t.Fatalf("got %v, want the add-permissions hint", err)
+	}
+}
+
+func TestScopeHint(t *testing.T) {
+	const missing = `{"error":{"code":"forbidden","message":"missing scope","required_scope":"org:admin"}}`
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		want    string
+		notWant string
+	}{
+		{"403 names the scope: the CLI hint, once", 403, missing, "; run berth login --scopes org:admin and tick it on the sign-in page", "sign in again"},
+		{"403 without a scope", 403, `{"error":{"code":"forbidden","message":"not an owner"}}`, "not an owner", "berth login --scopes"},
+		{"not a scope name", 403, `{"error":{"code":"forbidden","message":"x","required_scope":"a b; rm"}}`, "grant scope a b; rm", "berth login --scopes"},
+		{"not a 403 keeps the generic text", 401, missing, "sign in again and grant scope org:admin", "berth login --scopes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": {"application/json"}}}
+			got := apiError(res, []byte(tc.body), "access-secret").Error()
+			if !strings.Contains(got, tc.want) || strings.Contains(got, tc.notWant) || strings.Count(got, "org:admin") > 1 {
+				t.Fatalf("got %q, want %q without %q", got, tc.want, tc.notWant)
+			}
+		})
+	}
+}
+
+func TestBrowserLoginDenied(t *testing.T) {
+	server := testPanel(t, func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected %s", r.URL.Path) })
+	ctx, cancel := context.WithTimeout(authContext(context.Background(), transport()), 5*time.Second)
+	defer cancel()
+	cfg, _, err := discover(ctx, transport(), server.URL, defaultScopes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	_, err = browserLogin(ctx, cfg, "test-machine", &output, func(ctx context.Context, target string) error {
+		u, _ := url.Parse(target)
+		q := u.Query()
+		res, err := http.Get(q.Get("redirect_uri") + "?state=" + url.QueryEscape(q.Get("state")) + "&error=access_denied")
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		<-ctx.Done()
+		return nil
+	})
+	if !errors.Is(err, errLoginDenied) {
+		t.Fatalf("got %v, want denial", err)
+	}
+	if !strings.Contains(output.String(), "No one else needs to approve") || !strings.Contains(output.String(), "expires in") {
+		t.Fatalf("missing waiting status: %q", output.String())
 	}
 }
 

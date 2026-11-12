@@ -24,7 +24,7 @@ Tagged releases include `berth-{linux,darwin,windows}-{amd64,arm64}` (Windows bi
 berth login --panel https://berth.example.com
 ```
 
-The default flow opens the browser and uses authorization code + PKCE with a random-port callback bound to `127.0.0.1`. The browser lets you select organizations and permissions. No password is entered in the terminal.
+The default flow opens the browser and uses authorization code + PKCE with a random-port callback bound to `127.0.0.1`. The browser shows a one-click review: the default permissions in every organization you belong to, with your role in each (`--device` covers one organization by default and shows where the request came from). You approve it yourself; no one else is asked, because the CLI can never do more than your role allows in an organization. **Customize access** narrows organizations or permissions, or adds others, including high-risk ones. No password is entered in the terminal.
 
 For SSH sessions and machines without a browser:
 
@@ -32,7 +32,7 @@ For SSH sessions and machines without a browser:
 berth login --panel https://berth.example.com --device
 ```
 
-Open the printed verification URL on another device and enter the displayed code. Both flows time out after ten minutes and can be canceled with Ctrl-C. `--name` sets the machine label. `--scopes` accepts comma- or space-separated permissions; the browser consent page remains the final authority. High-risk permissions are not requested by default.
+Open the printed verification URL on another device and check that it shows the displayed code. While waiting, the CLI says when the request expires. Both flows time out after ten minutes and can be canceled with Ctrl-C; a denied, expired or timed-out request ends with a message saying so, and `berth login` starts a new one. `--name` sets the machine label. `--scopes` accepts comma- or space-separated permissions; the browser consent page remains the final authority. High-risk permissions are not requested by default.
 
 The first login becomes the persisted default panel. Later commands reuse it without
 `--panel`, including in new terminals. Logging in to another panel does not change the default.
@@ -147,7 +147,7 @@ All data commands print JSON; add `--table` for a table (one row per item, `id` 
 `sql --org ID --service ID [--env ID]` runs SQL on a database service through the workbench route (scope `databases:query`, a step-up scope): one statement with `--query`, one from `--file` (`-` for stdin), piped stdin as one statement, or on a terminal a `berth>` prompt where statements end with `;` and `\q` quits. Statements are read-only unless `--write` is given; every write is confirmed by typing `yes`, or with `--yes` in scripts. Results print as an aligned table (`NULL` for nulls, long cells cut), or as the panel's JSON with `--json`. `database query` remains the one-shot spec command.
 
 
-`login` requests the read/write scopes of everyday work, including `org:admin`, `projects:delete`, `capabilities:write` and `api_tokens:write`; the consent page is where you narrow them. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
+`login` requests the panel's default scopes, the read/write scopes of everyday work (projects, services, deploys, logs, variables, previews), which the one-click consent grants. `org:admin`, `projects:delete`, `capabilities:write`, `capabilities:reset` and `api_tokens:write` are not requested by default. To get one, run `berth login --scopes org:admin` (comma- or space-separated; the defaults are always requested too): the one-click review lists each requested extra as an unchecked box, granted only when you tick it. When you are already signed in, this starts a new sign-in that offers your current permissions again (extras unchecked: tick the ones you still want), and other commands keep using the current sign-in while the browser is open, the old sign-in is revoked once the new one is saved, and the CLI then reports what changed (another account, permissions no longer granted, fewer organizations); a plain `berth login` while signed in refuses and says so. A `403` that names a missing scope prints that command. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
 
 ## MCP
 

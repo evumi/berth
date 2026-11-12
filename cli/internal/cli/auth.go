@@ -11,16 +11,37 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
+
+	"github.com/evumi/berth/cli/catalog"
 )
 
 const clientID = "berth-cli"
 
-var defaultScopes = []string{"openid", "offline_access", "account:read", "org:read", "projects:read", "projects:write", "services:read", "services:write", "deploy", "logs:read", "previews:access", "variables:read", "variables:write", "capabilities:read", "capabilities:write", "api_tokens:write", "org:admin", "projects:delete"}
+// defaultScopes are what the one-click consent grants (catalog.LoginScopes). Anything else
+// (org:admin, projects:delete, high-risk scopes, ...) is asked for with --scopes and ticked
+// on the consent page.
+var defaultScopes = catalog.LoginScopes()
+
+var scopeToken = regexp.MustCompile(`^[a-z_]+(:[a-z_]+)?$`)
+
+// requestScopes is what a login asks for: the defaults, the scopes of the sign-in it replaces
+// (so they are offered again) and the --scopes extras, each once, in that order.
+func requestScopes(previous []string, extra string) []string {
+	out := slices.Clone(defaultScopes)
+	for _, s := range append(slices.Clone(previous), strings.Fields(strings.ReplaceAll(extra, ",", " "))...) {
+		if s != "" && !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 func normalizePanel(raw string) (string, error) {
 	u, err := url.Parse(raw)
@@ -51,6 +72,69 @@ func safeAuthError(err error) error {
 		return err
 	}
 	return errors.New("authorization request failed; check the panel address and connection")
+}
+
+// How a sign-in can end without a token; the terminal says what happened and how to retry.
+var (
+	errLoginDenied  = errors.New("sign-in was denied in the browser; run berth login to try again")
+	errLoginExpired = errors.New("sign-in request expired before it was authorized; run berth login to start a new one")
+	errLoginTimeout = errors.New("could not finish sign-in (the panel timed out); run berth login again")
+)
+
+// loginError explains a failed sign-in: denied and expired get their own message, a cancel
+// (Ctrl-C) stays a cancel, and anything else keeps only the protocol error code. A timeout is
+// not "expired" here: it may be one HTTP call, even after the user approved (see waitError).
+func loginError(err error) error {
+	var r *oauth2.RetrieveError
+	switch {
+	case errors.As(err, &r) && r.ErrorCode == "access_denied":
+		return errLoginDenied
+	case errors.As(err, &r) && r.ErrorCode == "expired_token":
+		return errLoginExpired
+	case errors.Is(err, context.DeadlineExceeded):
+		return errLoginTimeout
+	}
+	return safeAuthError(err)
+}
+
+// waitError is loginError for the wait for approval: it is "expired" only when the wait itself
+// ran out (the command's deadline, or the request's expiry has passed). One poll hitting the
+// HTTP client's timeout before then is a timeout, not an expired request.
+func waitError(ctx context.Context, err error, expires time.Time) error {
+	if errors.Is(err, context.DeadlineExceeded) && (errors.Is(ctx.Err(), context.DeadlineExceeded) || !expires.IsZero() && !time.Now().Before(expires)) {
+		return errLoginExpired
+	}
+	return loginError(err)
+}
+
+// waitingFor says who approves (the user, as themselves: a grant never exceeds their role,
+// so nobody else is asked) and until when.
+func waitingFor(out io.Writer, expires time.Time) {
+	fmt.Fprintln(out, "Waiting for you to authorize in the browser. No one else needs to approve: the CLI gets at most what your role allows in each organization.")
+	if d := time.Until(expires); !expires.IsZero() && d > 0 {
+		fmt.Fprintf(out, "The request expires in %s. Press Ctrl-C to cancel; run berth login to retry.\n", minutes(d))
+		return
+	}
+	fmt.Fprintln(out, "Press Ctrl-C to cancel; run berth login to retry.")
+}
+
+func minutes(d time.Duration) string {
+	switch n := int(d.Round(time.Minute).Minutes()); {
+	case n < 1:
+		return "less than a minute"
+	case n == 1:
+		return "1 minute"
+	default:
+		return fmt.Sprintf("%d minutes", n)
+	}
+}
+
+// loginDeadline is when waiting ends: the panel's expiry, or the command's own deadline if sooner.
+func loginDeadline(ctx context.Context, panel time.Time) time.Time {
+	if d, ok := ctx.Deadline(); ok && (panel.IsZero() || d.Before(panel)) {
+		return d
+	}
+	return panel
 }
 
 func discover(ctx context.Context, h *http.Client, panel string, scopes []string) (*oauth2.Config, string, error) {
@@ -126,12 +210,19 @@ func browserLogin(ctx context.Context, cfg *oauth2.Config, device string, out io
 			return
 		}
 		v := result{code: r.URL.Query().Get("code")}
-		if r.URL.Query().Get("error") != "" || v.code == "" {
-			v.err = errors.New("sign-in was denied or did not return a code")
+		switch e := r.URL.Query().Get("error"); {
+		case e == "access_denied":
+			v.err = errLoginDenied
+		case e != "" || v.code == "":
+			v.err = errors.New("sign-in did not complete in the browser; run berth login to try again")
 		}
 		select {
 		case completed <- v:
 		default:
+		}
+		if v.err != nil {
+			fmt.Fprintln(w, "Sign-in was not authorized. You can close this tab; the terminal says how to retry.")
+			return
 		}
 		fmt.Fprintln(w, "Return to the terminal to finish signing in.")
 	})
@@ -139,7 +230,9 @@ func browserLogin(ctx context.Context, cfg *oauth2.Config, device string, out io
 	defer server.Close()
 	go func() { _ = server.Serve(listener) }()
 	target := cfg.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("device_name", device))
-	fmt.Fprintf(out, "Open this URL to sign in:\n%s\n", target)
+	fmt.Fprintf(out, "Opening your browser to authorize this device (%s). If it does not open, visit:\n%s\n", device, target)
+	// The authorization request carries no server expiry, so the command's own deadline is shown.
+	waitingFor(out, loginDeadline(ctx, time.Time{}))
 	opener := make(chan error, 1)
 	go func() { opener <- open(ctx, target) }()
 	for {
@@ -150,14 +243,14 @@ func browserLogin(ctx context.Context, cfg *oauth2.Config, device string, out io
 			}
 			opener = nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, waitError(ctx, ctx.Err(), time.Time{})
 		case v := <-completed:
 			if v.err != nil {
 				return nil, v.err
 			}
 			token, err := cfg.Exchange(ctx, v.code, oauth2.VerifierOption(verifier))
 			if err != nil {
-				return nil, safeAuthError(err)
+				return nil, loginError(err)
 			}
 			return token, nil
 		}
@@ -178,10 +271,16 @@ func deviceLogin(ctx context.Context, cfg *oauth2.Config, device string, out io.
 	if d.DeviceCode == "" || d.UserCode == "" {
 		return nil, errors.New("invalid device authorization response")
 	}
-	fmt.Fprintf(out, "Open %s\nEnter code: %s\nWaiting for approval…\n", d.VerificationURI, d.UserCode)
+	link := d.VerificationURI
+	// The complete URI carries the code so the page opens on it; only a same-panel link is shown.
+	if c, err := url.Parse(d.VerificationURIComplete); err == nil && d.VerificationURIComplete != "" && c.User == nil && c.Scheme == u.Scheme && c.Host == u.Host {
+		link = d.VerificationURIComplete
+	}
+	fmt.Fprintf(out, "To authorize this device (%s), open:\n  %s\nCheck that the page shows the code: %s\n", device, link, d.UserCode)
+	waitingFor(out, loginDeadline(ctx, d.Expiry))
 	tok, err := cfg.DeviceAccessToken(ctx, d)
 	if err != nil {
-		return nil, safeAuthError(err)
+		return nil, waitError(ctx, err, d.Expiry)
 	}
 	return tok, nil
 }

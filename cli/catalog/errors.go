@@ -60,6 +60,12 @@ func PanelError(contentType string, body []byte) string {
 	if !ok {
 		return ""
 	}
+	return FormatPanelError(e)
+}
+
+// FormatPanelError is PanelError for an already parsed error. A caller with its own hint for
+// a missing scope clears RequiredScope first.
+func FormatPanelError(e PanelErrorDetail) string {
 	detail := e.Code + ": " + e.Message
 	if e.Field != "" {
 		detail += " (field: " + e.Field + ")"
