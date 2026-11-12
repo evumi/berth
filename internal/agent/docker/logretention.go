@@ -11,50 +11,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	cerrdefs "github.com/containerd/errdefs"
-	"github.com/moby/moby/client"
 )
 
 // pruneContainerLogs applies log retention to every service instance and job container. Docker
 // caps a json-file log by size only; age, and a cap lowered after the container started, are
 // enforced here on the files Docker writes (the agent runs on the host, next to them).
 func (r *Runtime) pruneContainerLogs(ctx context.Context, maxAge time.Duration, maxBytes int64) (int, int64, error) {
-	list, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true,
-		Filters: client.Filters{}.Add("label", LabelManaged+"=1")})
-	if err != nil {
-		return 0, 0, fmt.Errorf("list containers: %w", err)
-	}
-	now := time.Now()
-	files, bytes := 0, int64(0)
-	var errs []error
-	unreadable := 0
-	for _, c := range list.Items {
-		l := c.Labels
-		if l[LabelInstance] == "" && l[LabelJob] == "" || l[LabelSystem] != "" || l["berth.buildkit"] != "" {
-			continue
-		}
-		ins, err := r.cli.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
-		if cerrdefs.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("inspect %s: %w", strings.TrimPrefix(firstName(c.Names), "/"), err))
-			continue
-		}
-		n, b, err := pruneLogFiles(ins.Container.LogPath, maxAge, maxBytes, now)
-		files, bytes = files+n, bytes+b
-		switch {
-		case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission):
-			unreadable++ // Docker in a VM (Docker Desktop) or a rootless daemon's files
-		case err != nil:
-			errs = append(errs, fmt.Errorf("%s: %w", strings.TrimPrefix(firstName(c.Names), "/"), err))
-		}
-	}
-	if unreadable > 0 {
-		errs = append(errs, fmt.Errorf("the log files of %d containers are not reachable from the agent", unreadable))
-	}
-	return files, bytes, errors.Join(errs...)
+	return r.pruneContainerLogsScoped(ctx, maxAge, maxBytes, ServiceScope{}, false)
 }
 
 // pruneLogFiles enforces retention on one json-file log: path is the file Docker writes,
@@ -64,6 +27,11 @@ func (r *Runtime) pruneContainerLogs(ctx context.Context, maxAge time.Duration, 
 // since) or alone exceeds maxBytes; Docker appends to it, so emptying it in place is safe.
 // A limit of 0 is not applied. It returns the files deleted or emptied and the bytes freed.
 func pruneLogFiles(path string, maxAge time.Duration, maxBytes int64, now time.Time) (int, int64, error) {
+	return planLogFiles(path, maxAge, maxBytes, now, false)
+}
+
+// planLogFiles is pruneLogFiles; with dryRun it only counts what it would delete or empty.
+func planLogFiles(path string, maxAge time.Duration, maxBytes int64, now time.Time, dryRun bool) (int, int64, error) {
 	if path == "" {
 		return 0, 0, nil // not a json-file log
 	}
@@ -110,6 +78,10 @@ func pruneLogFiles(path string, maxAge time.Duration, maxBytes int64, now time.T
 			total += size
 			continue
 		}
+		if dryRun {
+			files, freed = files+1, freed+size
+			continue
+		}
 		if err := os.Remove(f.path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, err)
 			continue
@@ -117,7 +89,9 @@ func pruneLogFiles(path string, maxAge time.Duration, maxBytes int64, now time.T
 		files, freed = files+1, freed+size
 	}
 	if size := active.Size(); size > 0 && (old(active) || maxBytes > 0 && size > maxBytes) {
-		if err := os.Truncate(path, 0); err != nil {
+		if dryRun {
+			files, freed = files+1, freed+size
+		} else if err := os.Truncate(path, 0); err != nil {
 			errs = append(errs, err)
 		} else {
 			files, freed = files+1, freed+size

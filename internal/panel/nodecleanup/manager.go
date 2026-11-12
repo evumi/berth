@@ -139,6 +139,9 @@ type Manager struct {
 	running bool
 	closed  bool
 	wg      sync.WaitGroup
+	storage storageCache
+	// storageWait: see nodeStorage (tests shorten it).
+	storageWait time.Duration
 }
 
 func New(ctx context.Context, c Config) *Manager {
@@ -149,10 +152,11 @@ func New(ctx context.Context, c Config) *Manager {
 		c.Location = time.Local
 	}
 	if c.NodeTimeout <= 0 {
-		c.NodeTimeout = 10 * time.Minute
+		// Longer than the agent's own ten-minute cleanup budget, so its answer still arrives.
+		c.NodeTimeout = 11 * time.Minute
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &Manager{cfg: c, ctx: ctx, cancel: cancel}
+	return &Manager{cfg: c, ctx: ctx, cancel: cancel, storageWait: storageWait}
 }
 
 // Close cancels accepted work and waits before the application's store is closed.
@@ -432,7 +436,11 @@ func (m *Manager) execute(s Settings, slot string) {
 	}
 }
 
-var volumeName = regexp.MustCompile(`^berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}-[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+// volumeName is the agent's service volume form: service and environment ids may carry a
+// second part (svc_<org slug>_<rand>). Three-part environment ids (env_resources_prj_<id>,
+// the project resources environment) match neither this nor the agent's form, so their
+// volumes are never deletable here.
+var volumeName = regexp.MustCompile(`^berth-[a-z]+_[a-z0-9]{1,64}-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?-[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 func (m *Manager) DeleteVolume(ctx context.Context, node, name, confirm string) error {
 	if name != confirm {

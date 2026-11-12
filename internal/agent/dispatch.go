@@ -46,7 +46,9 @@ type dispatcher struct {
 	streamsMu sync.Mutex
 	streams   map[string]context.CancelFunc
 
-	cleanupMu sync.Mutex // one NodeCleanup at a time
+	cleanupMu sync.Mutex // one NodeCleanup (or real StorageCleanup) at a time
+	storage   storageCache
+	dataDir   string // statted for the Storage page when Docker's data root is not reachable
 
 	// P1 multi-node; all optional (nil/empty in single-node tests).
 	meshNode *meshNode
@@ -197,9 +199,9 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			if d.httpSem != nil {
 				sem = d.httpSem
 			}
-		case *agentpb.PanelMessage_NodeCleanup:
-			// Minutes of pruning must not hold a command slot deploys need; cleanupMu
-			// serializes cleanups instead.
+		case *agentpb.PanelMessage_NodeCleanup, *agentpb.PanelMessage_StorageCleanup, *agentpb.PanelMessage_StorageReport:
+			// Minutes of pruning (or measuring) must not hold a command slot deploys need;
+			// cleanupMu serializes cleanups and the report cache measurements instead.
 			sem = nil
 		case *agentpb.PanelMessage_DatabaseControl:
 			// A switchover runs while the deploy holding command slots waits for it, and a
@@ -231,9 +233,9 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil {
 			keep = false
-		} // database rows must not remain in the result cache
+		} // database rows must not remain in the result cache; reports have their own
 		if isLogs {
 			keep = keep || d.streamStopped(id)
 			d.removeStream(id)
@@ -440,6 +442,10 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_NodeCleanup:
 		return d.nodeCleanup(ctx, c.NodeCleanup)
+	case *agentpb.PanelMessage_StorageReport:
+		return d.storageReport(ctx, c.StorageReport)
+	case *agentpb.PanelMessage_StorageCleanup:
+		return d.storageCleanup(ctx, c.StorageCleanup)
 
 	case *agentpb.PanelMessage_ExportVolume:
 		if d.volumes == nil {

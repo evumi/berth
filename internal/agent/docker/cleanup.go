@@ -156,42 +156,7 @@ func firstName(names []string) string {
 // recent. Docker refuses an image a container still uses or one with children; those are
 // skipped. Reclaimed bytes are the drop in Docker's image disk usage.
 func (r *Runtime) pruneImages(ctx context.Context, keep map[string]bool) (int, int64, error) {
-	before := r.imageBytes(ctx)
-	cs, err := r.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
-	if err != nil {
-		return 0, 0, fmt.Errorf("list containers: %w", err)
-	}
-	used := map[string]bool{}
-	for _, c := range cs.Items {
-		used[c.ImageID] = true
-	}
-	imgs, err := r.cli.ImageList(ctx, client.ImageListOptions{All: false})
-	if err != nil {
-		return 0, 0, fmt.Errorf("list images: %w", err)
-	}
-	cutoff := time.Now().Add(-recentImage).Unix()
-	n := 0
-	var errs []error
-	for _, im := range imgs.Items {
-		if !prunable(im, used, cutoff, keep) {
-			continue
-		}
-		_, err := r.cli.ImageRemove(ctx, im.ID, client.ImageRemoveOptions{PruneChildren: false})
-		switch {
-		case err == nil:
-			n++
-		case cerrdefs.IsNotFound(err), cerrdefs.IsConflict(err):
-		default:
-			errs = append(errs, fmt.Errorf("remove %s: %w", shortID(im.ID), err))
-		}
-	}
-	var bytes int64
-	if before >= 0 {
-		if after := r.imageBytes(ctx); after >= 0 && after < before {
-			bytes = before - after
-		}
-	}
-	return n, bytes, errors.Join(errs...)
+	return r.pruneImagesScoped(ctx, keep, ServiceScope{}, false)
 }
 
 // panelMoveImageRepo is the repository a panel move-in tags Headscale's image under.
@@ -232,23 +197,16 @@ func (r *Runtime) orphanVolumes(ctx context.Context, known []string) ([]*agentpb
 	if err != nil {
 		return nil, err
 	}
-	du, err := r.cli.DiskUsage(ctx, client.DiskUsageOptions{Volumes: true})
+	// Verbose: API 1.52 and later return the volume list only on request.
+	du, err := r.cli.DiskUsage(ctx, client.DiskUsageOptions{Volumes: true, Verbose: true})
 	if err != nil {
 		return nil, fmt.Errorf("volume disk usage: %w", err)
 	}
 	var out []*agentpb.OrphanVolume
 	for _, v := range du.Volumes.Items {
-		if !serviceVolumeRE.MatchString(v.Name) || inUse[v.Name] || v.Labels["berth.buildkit"] != "" {
-			continue
+		if orphan(v, inUse, known) {
+			out = append(out, &agentpb.OrphanVolume{Name: v.Name, SizeBytes: volumeSize(v), CreatedAt: v.CreatedAt})
 		}
-		if slices.ContainsFunc(known, func(p string) bool { return p != "" && strings.HasPrefix(v.Name, p) }) {
-			continue
-		}
-		size := int64(-1)
-		if v.UsageData != nil {
-			size = v.UsageData.Size
-		}
-		out = append(out, &agentpb.OrphanVolume{Name: v.Name, SizeBytes: size, CreatedAt: v.CreatedAt})
 	}
 	slices.SortFunc(out, func(a, b *agentpb.OrphanVolume) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil

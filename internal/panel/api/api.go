@@ -158,9 +158,13 @@ type Deps struct {
 	// PanelDomain is the platform panel domain setting (paneldomain.go). Nil: 503.
 	PanelDomain PanelDomain
 	NodeCleanup NodeCleanup
-	Geo         GeoManager
-	WAF         WAFManager
-	Moe         MoeManager
+
+	// SystemStorage serves System settings → Storage; nil: 503.
+	SystemStorage SystemStorage
+
+	Geo GeoManager
+	WAF WAFManager
+	Moe MoeManager
 	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
@@ -449,6 +453,14 @@ func (s *server) routes() http.Handler {
 				r.Put("/", s.putNodeCleanup)
 				r.Post("/run", s.runNodeCleanup)
 				r.Delete("/nodes/{node}/volumes/{name}", s.deleteNodeCleanupVolume)
+			})
+			r.Route("/platform/storage", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getSystemStorage)
+				r.Post("/cleanup/preview", s.systemStorageCleanup(true))
+				r.Post("/cleanup", s.systemStorageCleanup(false))
+				r.Post("/nodes/{node}/volumes/{name}/preview", s.systemStorageVolume(true))
+				r.Delete("/nodes/{node}/volumes/{name}", s.systemStorageVolume(false))
 			})
 
 			r.Route("/platform/panel-domain", func(r chi.Router) {

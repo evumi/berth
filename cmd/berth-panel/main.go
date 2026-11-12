@@ -1025,6 +1025,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		PanelURL:              pu,
 		PanelDomain:           pd,
 		NodeCleanup:           cleanupMgr,
+		SystemStorage:         cleanupMgr,
 		Geo:                   geoMgr,
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,

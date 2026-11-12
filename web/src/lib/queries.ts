@@ -81,6 +81,7 @@ export const qk = {
   nodeMetricsLastHour: (node: string) => ['nodes', node, 'metrics', 'last-hour'] as const,
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
+  systemStorage: ['platform', 'storage'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
@@ -247,6 +248,13 @@ export const q = {
     queryKey: qk.nodeCleanup,
     queryFn: api.nodeCleanup,
     refetchInterval: (query) => query.state.data?.running && !query.state.error ? 2_000 : false,
+  }),
+  // Measuring walks every volume on every node: the panel and agents cache it, and so does this.
+  systemStorage: () => queryOptions({
+    queryKey: qk.systemStorage,
+    queryFn: () => api.systemStorage(),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   }),
   panelDomain: () =>
     queryOptions({

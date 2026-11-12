@@ -4572,6 +4572,54 @@ by confirming its exact name. The panel rechecks the current scopes before sendi
 the agent validates its service-volume form and checks all container mounts again under the
 volume lock, then asks Docker to remove it without force. Docker provides the final in-use
 check. Settings changes, explicit runs, and manual volume deletion are audited without secrets.
+### Storage page
+
+System settings → Storage reuses this package (`nodecleanup/storage.go`) and the agent's cleanup
+code. Two agent commands were added (PanelMessage 58/59, CommandResult 32/33) instead of a dry-run
+flag on `NodeCleanup`, so an older agent rejects a preview ("unknown command", shown as
+`agent_too_old`) rather than ignoring the flag and pruning.
+
+`StorageReport` is read only. The agent makes one Docker disk usage call (verbose: API 1.52 returns
+items only on request), one container list and one inspect per container for its json-file log path;
+buildkitd state volumes are the build cache, and BuildKit's own du API (through the existing
+`dial-stdio` exec, five seconds per daemon) gives what is reclaimable on running daemons; a stopped
+daemon is not started, its whole volume counts as reclaimable. Temp dirs are measured on disk; the
+disk is `statfs` of Docker's data root, or the agent data dir when that is not reachable, and
+`other` is the used space nothing else explains. Images are counted by unique size, in-use images as
+the rest of Docker's layer total, so shared layers count once. Attribution: container
+`berth.org`/`berth.service` labels, the `berth/<service>` tag and `berth.org` label of locally built
+images, and the service volume name. Reclaimable figures use the same predicates as cleanup. The
+agent caches a report for 30 s per protection list and serializes measurements on a mutex of their
+own (the cache fields have a short-held one), so a cleanup holding the cleanup mutex never waits
+for a measurement. The panel caches per node for a minute, answers expired entries at once and
+measures again in the background (one measurement per node at a time, tracked by the manager's
+wait group, always asking the agent for a fresh one); only a node never measured, or a forced
+refresh, waits up to 15 seconds. A failed refresh keeps the last numbers with `refresh_error` and
+is not retried for a minute unless forced. Both caches carry a generation that a cleanup bumps: a
+measurement that started before the cleanup returns its result to its caller but does not store
+it, and the agent dates a report by when its measurement started. A forced
+refresh within ten seconds of the last measurement is answered from cache. Neither command takes
+an ordinary command slot. Volumes of the project resources environment (`env_resources_prj_<id>`,
+a three-part id) are attributed to their service but match neither the agent's nor the panel's
+deletable service volume form, so they are never orphan candidates.
+
+`StorageCleanup` runs the existing steps (`prunable` images, log retention, `PruneCache`,
+`PruneTempDirs`) with a dry run that changes nothing and a service scope (org and service ids) that
+filters images and container logs; build cache and temp dirs are node-wide only. The build cache
+step keeps `build_cache_keep_gb` per daemon like scheduled maintenance, and its preview estimates
+`min(unused, size - keep)` per daemon from the last report's state volumes. Image deletion keeps
+every rule above (any container, running or stopped, keep list, pinned, one-hour grace, non-forcing,
+no parent pruning). A real run takes the agent's cleanup mutex and the panel's maintenance guard; a
+preview takes neither. Volume deletion is one named volume per request, confirmed by its exact name:
+the panel rechecks current prefixes, the agent inspects the volume and checks the service volume
+form, the scope, the buildkit label, the fresh prefix list and all container mounts, then removes
+it without force. No container create path takes the agent's volume lock; Docker's reference count
+(the non-forced remove fails for a volume any container uses) is what protects a volume a
+deployment starts using meanwhile. The size comes from the last report (-1 if none). A refusal (not
+an orphan) is 409; a Docker failure is 502. The panel's node timeout (11 minutes) exceeds the
+agent's 10-minute cleanup budget. Database backups live in object storage and are never touched. Scheduled cleanup
+stays the node maintenance schedule above; the page links to it.
+
 ## GitHub Actions build executor
 
 [Actions build setup](ACTIONS_BUILDS.md) describes the operator configuration and current limits.

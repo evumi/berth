@@ -2089,6 +2089,80 @@ export interface NodeCleanupState {
   timezone: string
   results: NodeCleanupResult[]
 }
+/** Storage page (System settings → Storage). Categories do not overlap; -1 bytes is unknown. */
+export type StorageKind =
+  | 'images_in_use' | 'images_unused' | 'images_dangling' | 'build_cache' | 'containers' | 'container_logs'
+  | 'volumes_service' | 'volumes_orphaned' | 'volumes_platform' | 'temp' | 'other'
+export interface StorageCategory { kind: StorageKind; bytes: number; reclaimable_bytes: number; count: number }
+export interface NodeStorage {
+  node_id: string
+  /** measuring: the node's first measurement runs in the background. */
+  status: 'ok' | 'failed' | 'agent_too_old' | 'offline' | 'measuring'
+  error?: string
+  /** A measurement runs in the background; the numbers are the previous one's. */
+  refreshing: boolean
+  /** The last refresh failed (retried after a minute, or on Measure again); numbers are older. */
+  refresh_error?: string
+  measured_at: string
+  disk_path: string
+  disk_total_bytes: number
+  disk_used_bytes: number
+  disk_free_bytes: number
+  categories: StorageCategory[]
+  orphan_volumes: OrphanVolume[]
+  warnings: string[]
+}
+/** One service over all nodes. Names only for organizations the viewer belongs to. */
+export interface ServiceStorage {
+  org_id: string
+  service_id: string
+  nodes: string[]
+  image_bytes: number
+  volume_bytes: number
+  log_bytes: number
+  container_bytes: number
+  reclaimable_bytes: number
+  orphan_volume_bytes: number
+  visible: boolean
+  deleted: boolean
+  org_name?: string
+  service_name?: string
+  project_id?: string
+}
+export interface SystemStorage {
+  nodes: NodeStorage[]
+  services: ServiceStorage[]
+  log_days: number
+  log_mb: number
+  keep_deployments: number
+  schedule: { enabled: boolean; weekdays: number[]; hour: number; minute: number; timezone: string }
+  running: boolean
+}
+/** Preview or cleanup is chosen by the endpoint, never by the body. */
+export interface StorageCleanupRequest {
+  node_id?: string
+  images?: boolean
+  build_cache?: boolean
+  logs?: boolean
+  temp_dirs?: boolean
+  org_id?: string
+  service_id?: string
+}
+export interface StorageCleanupResult {
+  node_id: string
+  status: NodeStorage['status']
+  error?: string
+  images: number
+  image_bytes: number
+  build_cache_bytes: number
+  log_files: number
+  log_bytes: number
+  temp_dirs: number
+  temp_bytes: number
+  warnings: string[]
+}
+export interface StorageCleanupView { dry_run: boolean; total_bytes: number; results: StorageCleanupResult[] }
+export interface StorageVolumeResult { node_id: string; name: string; size_bytes: number; removed: boolean; dry_run: boolean }
 export interface AccountPolicy { allow_registration: boolean }
 export interface MailSettings { enabled: boolean; provider: 'resend'; from: string; reply_to: string; key_set: boolean }
 export type MailSettingsInput = Omit<MailSettings, 'key_set'> & { api_key?: string }

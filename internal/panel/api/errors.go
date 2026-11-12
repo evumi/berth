@@ -155,6 +155,10 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: oie.Message, Field: oie.Field}
 	case errors.As(err, &nci):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: nci.Message, Field: nci.Field}
+	case errors.Is(err, nodecleanup.ErrNotOrphan):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "the volume is no longer an orphan on this node"}
+	case errors.Is(err, nodecleanup.ErrVolumeFailed):
+		return &Error{Status: http.StatusBadGateway, Code: codeUnavailable, Message: "the node could not delete the volume; check the agent logs"}
 	case errors.Is(err, nodecleanup.ErrUnavailable):
 		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: "node cleanup is unavailable"}
 	case errors.As(err, &ose):

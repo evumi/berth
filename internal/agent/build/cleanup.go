@@ -156,3 +156,98 @@ func dirSize(root string) int64 {
 	})
 	return n
 }
+
+// CacheUsage is the build cache of one buildkitd, from BuildKit's own disk usage.
+type CacheUsage struct {
+	Org         string
+	Preview     bool
+	Running     bool  // false: not measured (a stopped daemon is not started for a report)
+	Bytes       int64 // all cache records
+	Reclaimable int64 // records no build uses: what PruneCache with keep 0 frees
+}
+
+// CacheUsage measures each running buildkitd's cache through its du API. Stopped daemons are
+// listed unmeasured; their state volume's size is what pruning them would free. Each daemon
+// gets a few seconds; one that does not answer is reported in the error and skipped.
+func (b *Builder) CacheUsage(ctx context.Context) ([]CacheUsage, error) {
+	m := b.daemons
+	list, err := m.docker.ContainerList(ctx, client.ContainerListOptions{All: true,
+		Filters: client.Filters{}.Add("label", LabelBuildkit+"=1")})
+	if err != nil {
+		return nil, fmt.Errorf("list buildkitd: %w", err)
+	}
+	var out []CacheUsage
+	var errs []error
+	for _, s := range list.Items {
+		p := poolOf(s.Labels)
+		if p.org == "" || !hasName(s.Names, m.containerName(p)) {
+			continue
+		}
+		u := CacheUsage{Org: p.org, Preview: p.preview, Running: s.State == "running"}
+		if u.Running {
+			if err := m.cacheUsage(ctx, p, Mode(s.Labels[labelMode]), &u); err != nil {
+				u.Running = false
+				errs = append(errs, fmt.Errorf("buildkitd %s: %w", p.id(), err))
+			}
+		}
+		out = append(out, u)
+	}
+	return out, errors.Join(errs...)
+}
+
+func (m *daemons) cacheUsage(ctx context.Context, p pool, mode Mode, u *CacheUsage) error {
+	if mode != ModeRootless && mode != ModeStandard {
+		return errors.New("unknown daemon mode")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, err := m.connect(ctx, m.containerName(p), m.spec(mode).addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	records, err := c.DiskUsage(ctx)
+	if err != nil {
+		return err
+	}
+	for _, r := range records {
+		u.Bytes += r.Size
+		if !r.InUse {
+			u.Reclaimable += r.Size
+		}
+	}
+	return nil
+}
+
+// TempUsage is the size of the build temp directories and the part older than maxAge (what
+// PruneTempDirs(maxAge) removes).
+func (b *Builder) TempUsage(maxAge time.Duration) (total, reclaimable int64, n int, err error) {
+	dir := b.cfg.TempDir
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	return tempUsage(dir, maxAge, time.Now())
+}
+
+func tempUsage(dir string, maxAge time.Duration, now time.Time) (total, reclaimable int64, n int, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !hasTempPrefix(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		size := dirSize(filepath.Join(dir, e.Name()))
+		total += size
+		if now.Sub(info.ModTime()) >= maxAge {
+			reclaimable += size
+			n++
+		}
+	}
+	return total, reclaimable, n, nil
+}

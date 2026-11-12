@@ -2,13 +2,14 @@ import { Link, createFileRoute, redirect } from '@tanstack/react-router'
 import { AccountSettingsSection, MailSettingsSection, PlatformUsersSection } from '@/components/account-settings'
 import { NodeCleanupSettings } from '@/components/node-cleanup-settings'
 import { SsoSettingsSection } from '@/components/sso-settings'
+import { SystemStorageSettings } from '@/components/system-storage'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { useMe } from '@/components/shell'
 import { Callout } from '@/components/ui/feedback'
 import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 import { useAccountText } from '@/i18n/accounts'
 
-const SECTIONS = ['access', 'users', 'sso', 'mail', 'maintenance', 'plugins', 'waf', 'scripts'] as const
+const SECTIONS = ['access', 'users', 'sso', 'mail', 'maintenance', 'storage', 'plugins', 'waf', 'scripts'] as const
 type Section = typeof SECTIONS[number]
 export const Route = createFileRoute('/o/$org/settings/system')({
   validateSearch: (s: Record<string, unknown>): {section: Section} => ({
@@ -38,5 +39,6 @@ function SystemSettingsPage() {
     {section === 'sso' && <SsoSettingsSection />}
     {section === 'mail' && <MailSettingsSection />}
     {section === 'maintenance' && <NodeCleanupSettings />}
+    {section === 'storage' && <SystemStorageSettings />}
   </>
 }

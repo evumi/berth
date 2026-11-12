@@ -376,6 +376,8 @@ message CommandResult {
     ExecuteMoeResult moe = 29;
     bytes edge_logs_json = 30;
     bytes panel_move_json = 31; // PanelMoveStatus: the target's progress file
+    StorageReportResult storage_report = 32;
+    StorageCleanupResult storage_cleanup = 33;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -582,6 +584,10 @@ message PanelMessage {
     PanelMoveIn panel_move_in = 55;
     PanelMoveStatus panel_move_status = 56;
     PanelMoveHeadscale panel_move_headscale = 57;
+    // The Storage page (platform admins). Separate commands, so an older agent rejects a
+    // dry run instead of ignoring the flag and pruning.
+    StorageReport storage_report = 58;
+    StorageCleanup storage_cleanup = 59;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -692,6 +698,95 @@ message NodeCleanup {
   // deleted. 0 skips that limit.
   int64 log_max_age_seconds = 9;
   int64 log_max_bytes = 10;
+}
+
+// StorageReport measures disk use on the node. Read only. The agent answers from a cache of at
+// most 30 s unless fresh is set. keep_images, known_volume_prefixes and the log limits are what
+// a cleanup would apply, so reclaimable bytes match what StorageCleanup's dry run reports.
+message StorageReport {
+  repeated string keep_images = 1;
+  repeated string known_volume_prefixes = 2;
+  int64 log_max_age_seconds = 3;
+  int64 log_max_bytes = 4;
+  bool fresh = 5;
+  int64 build_cache_keep_bytes = 6; // per daemon, as StorageCleanup's
+}
+
+// StorageReportResult: the filesystem holding Docker's data (or the agent's data dir when
+// Docker's is not reachable, as with Docker Desktop) and where its bytes go. A byte count of
+// -1 is unknown. Categories do not overlap.
+message StorageReportResult {
+  int64 disk_total_bytes = 1;
+  int64 disk_used_bytes = 2;
+  int64 disk_free_bytes = 3;
+  string disk_path = 4;
+  repeated StorageCategory categories = 5;
+  repeated ServiceStorage services = 6;
+  repeated OrphanVolume orphan_volumes = 7;
+  repeated string warnings = 8;
+  int64 measured_at_unix = 9;
+}
+
+// StorageCategory kind: images_in_use, images_unused, images_dangling, build_cache,
+// containers (writable layers), container_logs, volumes_service (of a service or database
+// that exists, running or not), volumes_orphaned, volumes_platform, temp, other.
+message StorageCategory {
+  string kind = 1;
+  int64 bytes = 2;
+  int64 reclaimable_bytes = 3; // what StorageCleanup frees (volumes: orphans only)
+  int32 count = 4;
+}
+
+// ServiceStorage attributes bytes by the berth.org/berth.service labels of containers, the
+// berth/<service> tag and berth.org label of images built here, and service volume names. An
+// image several services use counts for each of them.
+message ServiceStorage {
+  string org_id = 1;
+  string service_id = 2;
+  int64 image_bytes = 3;
+  int64 volume_bytes = 4;
+  int64 log_bytes = 5;
+  int64 container_bytes = 6;
+  int64 reclaimable_bytes = 7; // unused images and logs past retention
+  int64 orphan_volume_bytes = 8;
+}
+
+// StorageCleanup frees space with the protection rules of NodeCleanup. dry_run changes
+// nothing and reports what would be freed. With org_id and service_id only that service's
+// images, logs and volume are touched and build cache and temp dirs are refused. volume names
+// one orphan service volume (an admin confirmed it): refused unless it is still an orphan
+// against known_volume_prefixes and no container mounts it.
+message StorageCleanup {
+  bool dry_run = 1;
+  repeated string keep_images = 2;
+  repeated string known_volume_prefixes = 3;
+  bool images = 4;
+  bool build_cache = 5;
+  int64 log_max_age_seconds = 6; // logs step when either limit is set
+  int64 log_max_bytes = 7;
+  bool temp_dirs = 8;
+  string volume = 9;
+  string org_id = 10;
+  string service_id = 11;
+  // Cache each buildkitd keeps (NodeCleanup.build_cache_keep_bytes; 0 prunes all unused).
+  int64 build_cache_keep_bytes = 12;
+}
+
+message StorageCleanupResult {
+  bool dry_run = 1;
+  int32 images = 2;
+  int64 image_bytes = 3;
+  int64 build_cache_bytes = 4;
+  int32 log_files = 5;
+  int64 log_bytes = 6;
+  int32 temp_dirs = 7;
+  int64 temp_bytes = 8;
+  string volume_removed = 9; // the volume (dry run: that would be)
+  int64 volume_bytes = 10; // -1: unknown
+  repeated string warnings = 11;
+  // The volume was refused because it is not (or no longer) an orphan; other failures are
+  // only warnings.
+  bool volume_refused = 12;
 }
 
 // RemoveOrphanVolume removes one service volume an admin confirmed: refused unless the name has

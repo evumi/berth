@@ -3313,6 +3313,59 @@ mounted volumes and non-service volumes. A stale report is therefore not suffici
 to delete a now-used volume. Successful deletion removes the candidate from the stored report.
 Settings changes, run-now requests, and manual deletions create `platform.node_cleanup.*` audit
 records. There is no bulk volume-prune endpoint.
+## Storage (platform admins)
+
+System settings → Storage. All paths require a platform administrator (OAuth scope
+`platform:admin`) and CSRF for writes. Volumes are only ever deleted one at a time by exact name.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/platform/storage?fresh=1` | Per-node disk use and breakdown, per-service usage, log limits, keep count and the node maintenance schedule. Expired entries are answered at once and measured again in the background (`refreshing: true`); a node never measured, or `fresh=1`, waits up to 15 s and is otherwise `measuring`/`refreshing`. A forced refresh within 10 s of the last measurement is answered from cache |
+| POST | `/platform/storage/cleanup/preview` | `{node_id?, images?, build_cache?, logs?, temp_dirs?, org_id?, service_id?}` → `{dry_run: true, total_bytes, results: [...]}`; changes nothing |
+| POST | `/platform/storage/cleanup` | The same body; runs the cleanup → `{dry_run: false, total_bytes, results: [...]}` |
+| POST | `/platform/storage/nodes/{node}/volumes/{name}/preview` | Checks that the volume is still an orphan and returns `{node_id, name, size_bytes, removed: false, dry_run: true}` |
+| DELETE | `/platform/storage/nodes/{node}/volumes/{name}` | Body `{"confirm":"<exact volume name>"}`; deletes one orphan service volume |
+
+Preview or cleanup is chosen by the path only. The body is decoded strictly: an unknown field
+(including `dry_run`, or a misspelling such as `dryRun`) is 422, so no body can turn a preview
+into a cleanup or the reverse. A result has `node_id`, `status`, `error?`, `images`, `image_bytes`,
+`build_cache_bytes`, `log_files`, `log_bytes`, `temp_dirs`, `temp_bytes` and `warnings`; failed
+nodes are reported with 200 and their status. `images` may be non-zero with `image_bytes` 0 (all
+layers shared with other images).
+
+Each node has `node_id`, `status` (`ok`, `failed`, `agent_too_old`, `offline`, `measuring`), `refreshing`,
+`refresh_error?` (the last refresh failed: the numbers are the previous measurement's, `refreshing` is
+false, and the node is not measured again for a minute unless `fresh=1`), `error?`, `measured_at`,
+`disk_path`, `disk_total_bytes`, `disk_used_bytes`, `disk_free_bytes` (-1 unknown), `categories`,
+`orphan_volumes` and `warnings`. A category is `{kind, bytes, reclaimable_bytes, count}`; kinds are
+`images_in_use`, `images_unused`, `images_dangling`, `build_cache`, `containers` (writable layers),
+`container_logs`, `volumes_service` (of an existing service or database, running or not),
+`volumes_orphaned`, `volumes_platform`, `temp` and `other` (disk used minus everything measured);
+they do not overlap. A service row is `{org_id, service_id, nodes, image_bytes, volume_bytes, log_bytes,
+container_bytes, reclaimable_bytes, orphan_volume_bytes, visible, deleted, org_name?, service_name?,
+project_id?}`, summed over nodes and sorted by total. Names are resolved through the org-scoped store
+only for organizations the admin is a member of (`visible`); other rows carry ids and bytes only.
+
+Cleanup uses the node maintenance protection lists (retained images with `keep_deployments`,
+current service/environment volume prefixes) and refuses with an error when either cannot be
+loaded. `logs` applies `log_days`/`log_mb`; `temp_dirs` removes build temp dirs older than 24 hours;
+`build_cache` prunes unused cache of idle daemons down to `build_cache_keep_gb` per daemon (0: all of it), as
+scheduled maintenance does, and the preview estimates the same. With `org_id`+`service_id` only that service's
+images (built `berth/<service>` tags with its org label) and container logs are touched, and
+`build_cache`/`temp_dirs` are 422. No step → 422. A run (not a dry run) shares the node maintenance
+guard: 409 while maintenance or another cleanup runs. Volume deletion: 422 on a wrong confirmation or
+a name not in the service volume form, 404 unknown node, 409 when a current service/environment
+uses the prefix or the agent finds the volume mounted, missing or otherwise not an orphan, 502 when
+the node could not inspect or remove it (Docker failed), 503 when the node is offline or its agent
+is too old. `size_bytes` is -1 when the node has no recent measurement of the volume. Cleanup runs
+and volume deletions are audited twice, on a context the client cannot cancel: the intent before
+dispatch (`platform.storage.cleanup.requested`, `platform.storage.volume_delete.requested`) and the
+outcome after it, also when the handler panics (`platform.storage.cleanup` with the steps, scope,
+freed bytes and failed nodes, or the error; `platform.storage.volume_delete` with node, name and size,
+`size_bytes: 0, size_unknown: true` when the size is not known, or the error). A 422 for a body names
+the offending field only. A request
+refused before dispatch (bad body, wrong confirmation) and previews are not audited.
+
 ## GitHub Actions image builds
 
 See [Actions build setup and limitations](ACTIONS_BUILDS.md) for trust configuration and rollout.

@@ -303,6 +303,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		log:      a.log,
 		edgeLogs: cfg.EdgeLogs,
 		rt:       rt,
+		dataDir:  cfg.DataDir,
 		builder:  deps.Builder,
 		backup:   bk,
 		health:   &health.Checker{State: rt},

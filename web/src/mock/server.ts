@@ -11,6 +11,7 @@ import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import { CHAT_URL_EXAMPLE, isAlertEvent, isChatKind, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { installNodeCleanupMock } from './node-cleanup'
+import { installSystemStorageMock } from './system-storage'
 import { installRegionsMock } from './regions'
 import { installAccountsMock } from './accounts'
 import { installCliAuthMock } from './cli-auth'
@@ -113,6 +114,7 @@ const on = (method: string, pattern: string, h: Handler) =>
 
 installAnalyticsMock({ on, json, err })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
+installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
 installAccountsMock(on, platformAdmin)
 installCliAuthMock(on, platformAdmin, ME)
 installSecurityMock({
