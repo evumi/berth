@@ -62,6 +62,8 @@ sudo sh install.sh --version vX.Y.Z \
 
 其他节点使用面板「节点 → 添加节点」生成的命令，不要在每台机器上运行控制节点安装器。节点“公网地址”、gRPC“面板地址”和应用域名用途不同，见 [节点域名与加入流程](docs/DEPLOYMENT.zh-CN.md#7-节点域名与加入流程)。
 
+卸载见 [卸载 Berth](docs/UNINSTALL.zh-CN.md)：先在面板中移除节点，再在每台机器上运行 [scripts/uninstall.sh](scripts/uninstall.sh)（不加 `--yes` 时只演练；默认 `--keep-data`，`--purge` 删除数据），最后卸载控制节点。
+
 ### CLI
 
 ```sh
@@ -143,6 +145,7 @@ pnpm e2e:real
 | [WORKERS](docs/WORKERS.md)、[PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Worker 与项目平台能力 |
 | [WAF](docs/WAF.md)、[ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | 可选 WAF、GitHub Actions 构建 |
 | [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复和控制面迁移 |
+| [UNINSTALL](docs/UNINSTALL.zh-CN.md) | 移除节点与控制节点、保留数据与完全清除、残留检查 |
 | [AGENTS](AGENTS.md) | 修改本仓库代码前的规则 |
 
 ## 目录

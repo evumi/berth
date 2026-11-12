@@ -798,6 +798,10 @@ sudo systemctl start berth-panel
 
 Adjust paths for the actual installation. This clears the database's domain setting; also inspect the `--panel-url` fallback in installation arguments. If needed, use the same-version installer's `--domain ''` to clear its saved value. This does not change a loopback listener into a public one. Sign in through the SSH tunnel and repair configuration; do not delete SQLite, the master key, or the CA.
 
+### Uninstall
+
+Follow [UNINSTALL](UNINSTALL.md): remove each node from the panel first (drain, take offline, delete), uninstall worker and ingress nodes with [scripts/uninstall.sh](../scripts/uninstall.sh), and uninstall the control node last. The script is a dry run unless given `--yes`; `--keep-data` (the default) keeps data directories, configuration and volumes for a reinstall, `--purge` removes them. Back up first ([RECOVERY](RECOVERY.md)). DNS records and provider tokens are removed at the provider by hand.
+
 ## 12. Troubleshooting
 
 | Symptom | Check first | Next step |
@@ -911,6 +915,7 @@ These settings belong to the **agent process**, not project build variables. Per
 
 - Control-node installation options and behavior: [scripts/install.sh](../scripts/install.sh).
 - New-node installer: [install.sh.tmpl](../internal/panel/install/install.sh.tmpl).
+- Uninstalling: [UNINSTALL](UNINSTALL.md) and [scripts/uninstall.sh](../scripts/uninstall.sh).
 - Domain generation and existing domains: [domains.go](../internal/panel/api/domains.go).
 - Headscale/registry flags: [multinode.go](../cmd/berth-panel/multinode.go); SNI and HTTP backends: [eastwest.go](../cmd/berth-panel/eastwest.go).
 - Platform/organization certificates and sharing: [PROJECT-HTTPS](PROJECT-HTTPS.md); interfaces and permissions: [API](API.md).

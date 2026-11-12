@@ -753,6 +753,10 @@ sudo systemctl start berth-panel
 
 路径需按实际安装调整。该命令清除数据库里的域名设置；还需检查安装参数中 `--panel-url` 的回退值，必要时用同版本安装器 `--domain ''` 清除安装器保存值。它不会自动把 loopback listener 改成公网监听。通过 SSH 隧道重新登录后修复；不要删 SQLite、master key 或 CA。
 
+### 卸载
+
+按 [UNINSTALL](UNINSTALL.zh-CN.md) 操作：先在面板中移除每个节点（排空、下线、删除），再用 [scripts/uninstall.sh](../scripts/uninstall.sh) 卸载 worker 与 ingress 节点，最后卸载控制节点。脚本不加 `--yes` 时只演练；`--keep-data`（默认）保留数据目录、配置和卷以便重装，`--purge` 一并删除。执行前先备份（[RECOVERY](RECOVERY.md)）。DNS 记录和服务商 Token 需在服务商处手工删除。
+
 ## 12. 排错表
 
 | 现象 | 优先检查 | 下一步 |
@@ -831,6 +835,7 @@ scp haproxy.tar node:/tmp/ && ssh node docker load -i /tmp/haproxy.tar
 
 - 控制节点安装参数与行为：[scripts/install.sh](../scripts/install.sh)。
 - 新节点安装器：[install.sh.tmpl](../internal/panel/install/install.sh.tmpl)。
+- 卸载：[UNINSTALL](UNINSTALL.zh-CN.md) 与 [scripts/uninstall.sh](../scripts/uninstall.sh)。
 - 域名生成与已有域名行为：[domains.go](../internal/panel/api/domains.go)。
 - Headscale、registry 参数：[multinode.go](../cmd/berth-panel/multinode.go)；SNI 与 HTTP 后端：[eastwest.go](../cmd/berth-panel/eastwest.go)。
 - 平台 / 组织证书与共享：[PROJECT-HTTPS](PROJECT-HTTPS.md)；接口与权限：[API](API.md)。
