@@ -437,7 +437,7 @@ func TestCollectorStoresInvalidUTF8Cleaned(t *testing.T) {
 	c.offer(big)
 	var buf []core.RuntimeLogLine
 	for len(c.in) > 0 {
-		buf = append(buf, <-c.in)
+		buf = append(buf, *<-c.in)
 	}
 	c.flush(buf)
 	p, err := Search(context.Background(), st.Org(f.org), f.query())
@@ -470,7 +470,7 @@ func TestDropNoticeIsSystemAndKeepsCheckpoint(t *testing.T) {
 	}
 	var buf []core.RuntimeLogLine
 	for len(c.in) > 0 {
-		buf = append(buf, <-c.in)
+		buf = append(buf, *<-c.in)
 	}
 	notes := c.notices(panelNow)
 	if len(notes) != 1 {
@@ -580,7 +580,7 @@ func TestCollectorBudgetsAndOneWritePerFlush(t *testing.T) {
 	}
 	var buf []core.RuntimeLogLine
 	for len(c.in) > 0 {
-		buf = append(buf, <-c.in)
+		buf = append(buf, *<-c.in)
 	}
 	notes := c.notices(now)
 	if len(notes) != 2 || !strings.Contains(notes[0].Line, "more logs than it can keep up with") {

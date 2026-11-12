@@ -77,8 +77,10 @@ type Config struct {
 
 // Manager owns the drains' workers and the CRUD rules of the API.
 type Manager struct {
-	cfg    Config
-	intake chan item
+	cfg Config
+	// intake holds pointers: a slot costs 8 bytes, not an item's ~180, so the 4*QueueSize
+	// slots of an empty intake do not occupy megabytes of heap on a panel without drains.
+	intake chan *item
 	ctx    context.Context
 	// intakeBytes is the size of what waits in intake.
 	intakeBytes atomic.Int64
@@ -164,7 +166,7 @@ func New(cfg Config) *Manager {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 15 * time.Second
 	}
-	return &Manager{cfg: cfg, intake: make(chan item, 4*cfg.QueueSize), workers: map[string]*worker{},
+	return &Manager{cfg: cfg, intake: make(chan *item, 4*cfg.QueueSize), workers: map[string]*worker{},
 		byOrg: map[string][]*worker{}, status: map[string]*counters{}, meta: map[string]metaEntry{}}
 }
 
@@ -340,8 +342,11 @@ func (m *Manager) publish(it item) {
 	}
 	size := it.size()
 	if m.intakeBytes.Add(size) <= m.cfg.IntakeBytes {
+		// A copy, so it itself never escapes: orgs without drains allocate nothing.
+		queued := new(item)
+		*queued = it
 		select {
-		case m.intake <- it:
+		case m.intake <- queued:
 			return
 		default:
 		}
@@ -361,7 +366,7 @@ func (m *Manager) dispatch(ctx context.Context) {
 			return
 		case it := <-m.intake:
 			m.intakeBytes.Add(-it.size())
-			m.route(ctx, it)
+			m.route(ctx, *it)
 		}
 	}
 }

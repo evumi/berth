@@ -47,6 +47,12 @@ type DB struct {
 
 var _ store.Store = (*DB)(nil)
 
+// Connection pool bounds (see Open).
+const (
+	maxConns     = 8
+	connIdleTime = 5 * time.Minute
+)
+
 // Open opens (creating if needed) the database at path and applies pending migrations.
 func Open(path string) (*DB, error) {
 	v := url.Values{}
@@ -61,7 +67,13 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
-	db.SetMaxOpenConns(8)
+	db.SetMaxOpenConns(maxConns)
+	// database/sql keeps 2 idle connections by default: every burst of more concurrent queries
+	// (background loops waking together) closed the extra ones, and the next burst reopened
+	// them, re-reading the whole schema each time (most of an idle panel's CPU). Keep them, but
+	// close one unused for connIdleTime so a quiet panel holds only what it still uses.
+	db.SetMaxIdleConns(maxConns)
+	db.SetConnMaxIdleTime(connIdleTime)
 	d := &DB{db: db, q: db}
 	if err := d.migrate(context.Background()); err != nil {
 		db.Close()

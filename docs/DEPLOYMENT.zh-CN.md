@@ -758,6 +758,7 @@ sudo systemctl start berth-panel
 | 现象 | 优先检查 | 下一步 |
 |---|---|---|
 | 安装器报端口占用 | `ss -lntup`、Docker 已有入口 | 找到所属业务，规划迁移或自管 Traefik；不要直接杀进程 |
+| 空闲节点上 Berth 内存偏高 | 节点内存分解、`/proc/<pid>/status` 中 `berth-panel` / `berth-agent` 的 `RssAnon` | 与 [IDLE-FOOTPRINT.md](IDLE-FOOTPRINT.md) 的基线对比；用 `--pprof` 采样；在服务的环境文件中调整 `GOMEMLIMIT` / `GOGC` |
 | 面板 DNS 检查不通过 | A/AAAA、CDN 代理、在线 ingress、公网 IP | 修正记录或节点实际地址，重新检查 |
 | Preview 能解析但 TLS 错误 | 实际 hostname 层级、SAN、每个入口的证书 | 申请组织层的通配符；不能用上层通配符替代 |
 | DNS Provider 测试成功但签发失败 | TXT 写权限、zone/CNAME 委派、传播、ACME 错误 | 修权限，等待退避或对失败申请 retry |

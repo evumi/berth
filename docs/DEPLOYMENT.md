@@ -803,6 +803,7 @@ Adjust paths for the actual installation. This clears the database's domain sett
 | Symptom | Check first | Next step |
 |---|---|---|
 | Installer reports a port conflict | `ss -lntup`, existing Docker ingress | Identify its owner; plan migration or self-managed Traefik instead of killing a process |
+| Berth memory looks high on an idle node | The node memory breakdown, `RssAnon` of `berth-panel` / `berth-agent` in `/proc/<pid>/status` | Compare with the baseline in [IDLE-FOOTPRINT.md](IDLE-FOOTPRINT.md); profile with `--pprof`; tune `GOMEMLIMIT` / `GOGC` in the unit's environment file |
 | Panel DNS check fails | A/AAAA, CDN proxy, online ingress, public IP | Correct DNS or the node address and check again |
 | Preview DNS resolves but TLS fails | Actual hostname hierarchy, SANs, each ingress certificate | Request the organization-level wildcard; a parent wildcard is insufficient |
 | Provider test succeeds but issuance fails | TXT write permissions, zone/CNAME delegation, propagation, ACME errors | Fix permissions; wait for backoff or retry the failed request |

@@ -169,6 +169,10 @@ func (m *Manager) run() {
 	defer m.stop()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
+	// While the plugin is disabled the loop sleeps until Set kicks it (nil channel): there is
+	// no process to watch, and the runtime directory is removed once, not every second.
+	var ticks <-chan time.Time
+	cleaned := false
 	crashes := 0
 	retry := time.Time{}
 	for {
@@ -179,7 +183,7 @@ func (m *Manager) run() {
 			crashes = 0
 			retry = time.Time{}
 			m.stop()
-		case <-tick.C:
+		case <-ticks:
 		}
 		m.mu.Lock()
 		d := m.desired
@@ -192,9 +196,14 @@ func (m *Manager) run() {
 			m.mu.Lock()
 			m.status = core.WAFPluginStatus{State: "disabled"}
 			m.mu.Unlock()
-			_ = os.RemoveAll(filepath.Join(m.cfg.DataDir, "moe-runtime"))
+			if !cleaned {
+				_ = os.RemoveAll(filepath.Join(m.cfg.DataDir, "moe-runtime"))
+				cleaned = true
+			}
+			ticks = nil
 			continue
 		}
+		ticks, cleaned = tick.C, false
 		if cmd != nil {
 			select {
 			case <-m.wait:

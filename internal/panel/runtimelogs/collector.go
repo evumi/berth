@@ -138,7 +138,9 @@ type Collector struct {
 	store store.Store
 	src   core.LogSource
 	sink  Sink
-	in    chan core.RuntimeLogLine
+	// in holds pointers: an empty queue of queueSize slots costs 160 KiB, not the 3 MiB a
+	// channel of ~160-byte lines preallocates on every panel, busy or idle.
+	in chan *core.RuntimeLogLine
 
 	mu       sync.Mutex
 	streams  map[string]*stream
@@ -159,7 +161,7 @@ type Collector struct {
 // New returns a collector; sink may be nil.
 func New(st store.Store, src core.LogSource, sink Sink, cfg Config) *Collector {
 	cfg.defaults()
-	c := &Collector{cfg: cfg, store: st, src: src, sink: sink, in: make(chan core.RuntimeLogLine, queueSize),
+	c := &Collector{cfg: cfg, store: st, src: src, sink: sink, in: make(chan *core.RuntimeLogLine, queueSize),
 		streams: map[string]*stream{}, cursors: map[string]time.Time{}, retryAt: map[string]time.Time{},
 		failures: map[string]int{}, buckets: map[string]*bucket{}, skipped: map[string]orgCursor{}}
 	c.global.tokens, c.global.last = float64(cfg.GlobalBurstBytes), cfg.Now()
@@ -370,8 +372,10 @@ func (c *Collector) offer(l core.RuntimeLogLine) {
 	g.tokens -= float64(cost)
 	c.queued += cost
 	c.mu.Unlock()
+	queued := new(core.RuntimeLogLine)
+	*queued = l
 	select {
-	case c.in <- l:
+	case c.in <- queued:
 	default:
 		c.mu.Lock()
 		c.queued -= cost
@@ -450,7 +454,7 @@ func (c *Collector) write(ctx context.Context) {
 			for drained := false; !drained; {
 				select {
 				case l := <-c.in:
-					take(l)
+					take(*l)
 				default:
 					drained = true
 				}
@@ -458,7 +462,7 @@ func (c *Collector) write(ctx context.Context) {
 			flush()
 			return
 		case l := <-c.in:
-			take(l)
+			take(*l)
 			if len(buf) >= flushLines {
 				flush()
 			}
