@@ -30,7 +30,7 @@ for (const lang of ['zh', 'en'] as const) {
 
 test('service cache switch and purge button', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
-  await page.goto('/o/org_harbor/services/svc_web/settings?mock=in')
+  await page.goto('/o/org_harbor/services/svc_web/settings?mock=in&tab=networking')
   const sw = page.locator('#edge-cache-service')
   await expect(sw).toHaveAttribute('aria-checked', 'true')
   await sw.click()

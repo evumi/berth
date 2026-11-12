@@ -27,7 +27,8 @@ export function useActiveTabScroll(current: string) {
     if (!nav) return
     const revealCurrent = () => {
       if (nav.clientWidth === 0 || nav.scrollWidth <= nav.clientWidth) return
-      const active = nav.querySelector<HTMLElement>('[aria-current="page"]')
+      // A tab strip marks its tab selected; a nav of links marks the current page.
+      const active = nav.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? nav.querySelector<HTMLElement>('[aria-current="page"]')
       if (!active) return
       nav.scrollLeft += active.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - active.offsetWidth) / 2
     }

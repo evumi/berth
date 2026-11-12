@@ -49,6 +49,7 @@ test('settings: an argv with spaces survives a port-only edit, and arguments edi
   await expect(args).toHaveCount(3)
   expect(await args.evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value))).toEqual(MIGRATE)
 
+  await page.getByRole('tab', { name: zh.settings.tabs.networking }).click()
   await page.locator('#s-port').fill('8081')
   await page.getByRole('button', { name: '保存', exact: true }).click()
   await expect(page.getByText(zh.settings.saveOk)).toBeVisible()
@@ -57,6 +58,7 @@ test('settings: an argv with spaces survives a port-only edit, and arguments edi
   expect('command' in first!.body).toBe(false)
   // Reloaded from the server: still the same three arguments.
   await page.reload()
+  await page.getByRole('tab', { name: zh.settings.tabs.general }).click()
   await expect(args).toHaveCount(3)
   expect(await args.evaluateAll((els) => els.map((e) => (e as HTMLInputElement).value))).toEqual(MIGRATE)
 
@@ -332,8 +334,10 @@ test('mock check hints: no HTTP health path hint for a database (like the API)',
 })
 
 test('settings: a database has no stateful or volume-sharing switch, and its readiness copy does not offer one', async ({ page }) => {
-  await page.goto(`${ORG}/services/svc_pg/settings`)
+  await page.goto(`${ORG}/services/svc_pg/settings?tab=networking`)
   await expect(page.getByRole('switch', { name: zh.wizard.public })).toBeVisible()
+  await page.getByRole('tab', { name: zh.settings.tabs.resources }).click()
+  await expect(page.locator('#s-replicas')).toBeVisible()
   await expect(page.getByRole('switch', { name: zh.wizard.stateful })).toHaveCount(0)
   await expect(page.getByRole('switch', { name: zh.settings.volumeOverlap })).toHaveCount(0)
   await page.goto(`${ORG}/services/svc_pg`)
@@ -342,7 +346,7 @@ test('settings: a database has no stateful or volume-sharing switch, and its rea
 })
 
 test('settings: turning volume sharing off again makes the service stateful with one replica', async ({ page }) => {
-  await page.goto(`${ORG}/services/svc_blog/settings`)
+  await page.goto(`${ORG}/services/svc_blog/settings?tab=resources`)
   const sw = page.getByRole('switch', { name: zh.settings.volumeOverlap })
   await sw.click()
   await page.locator('#s-replicas').fill('2')

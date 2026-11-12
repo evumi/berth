@@ -96,7 +96,7 @@ test('a viewer sees team quotas and safe totals without requesting admin node de
 test('CPU reservations are editable independently from hard limits', async ({ page }, testInfo) => {
   await prep(page, 'zh', 'dark')
   await page.setViewportSize({ width: 360, height: 900 })
-  await page.goto(`${ORG}/services/svc_worker/settings`)
+  await page.goto(`${ORG}/services/svc_worker/settings?tab=resources`)
   await expect(page.getByLabel(zh.wizard.cpuRequest, { exact: true })).toHaveValue('0')
   const limit = page.getByLabel(zh.wizard.cpu, { exact: true })
   const request = page.getByLabel(zh.wizard.cpuRequest, { exact: true })

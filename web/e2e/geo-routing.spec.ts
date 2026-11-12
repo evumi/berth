@@ -136,7 +136,7 @@ test('node region and service opt-in persist independently', async ({
   await expect(
     dialog.getByRole('button', { name: 'Save', exact: true }),
   ).toBeDisabled()
-  await page.goto('/o/org_harbor/services/svc_web/settings?mock=in')
+  await page.goto('/o/org_harbor/services/svc_web/settings?mock=in&tab=networking')
   await page.locator('#geo-production').click()
   await page
     .locator('#geo-production')

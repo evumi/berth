@@ -964,7 +964,7 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('service settings danger zone', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/services/svc_worker/settings`)
+        await page.goto(`${ORG}/services/svc_worker/settings?tab=danger`)
         await expect(page.getByRole('heading', { name: '删除服务' })).toBeVisible()
         await shot(page, n('33-service-settings'))
       })
@@ -972,7 +972,7 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('database delete: what goes', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/services/svc_pg/settings`)
+        await page.goto(`${ORG}/services/svc_pg/settings?tab=danger`)
         const impact = page.getByTestId('delete-impact')
         await expect(impact.getByText('删除数据卷 data')).toBeVisible()
         await expect(impact.getByText(/已经存到 S3 的备份会保留/)).toBeVisible()
@@ -1170,14 +1170,15 @@ for (const [vp, size] of Object.entries(viewports)) {
       test('service settings: volume overlap', async ({ page }) => {
         test.skip(darkOnly && vp === 'mobile')
         await prep(page, theme)
-        await page.goto(`${ORG}/services/svc_blog/settings`)
+        await page.goto(`${ORG}/services/svc_blog/settings?tab=resources`)
         const sw = page.getByRole('switch', { name: '允许两个副本同时挂载数据卷' })
         await expect(sw).not.toBeChecked()
         await expect(page.getByRole('switch', { name: '有状态服务' })).toHaveCount(0)
         await sw.click()
         await expect(page.getByText('确认应用能接受两份同时读写同一份数据')).toBeVisible()
-        await expect(page.getByRole('radio', { name: /蓝绿/ })).toHaveAttribute('aria-checked', 'true')
         await shot(page, n('34-settings-volume-overlap'))
+        await page.getByRole('tab', { name: '构建与部署' }).click()
+        await expect(page.getByRole('radio', { name: /蓝绿/ })).toHaveAttribute('aria-checked', 'true')
         if (darkOnly) return
         await page.getByRole('button', { name: '保存', exact: true }).click()
         expect((await mockRequest(page, 'PATCH', /\/services\/svc_blog$/)).body).toMatchObject({

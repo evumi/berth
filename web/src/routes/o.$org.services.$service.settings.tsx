@@ -4,10 +4,10 @@ import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
 import { BuildSettings } from '@/components/build-settings'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
-import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Database, GitBranch, Info, Package, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { ArrowRight, Cpu, Database, GitBranch, Globe, Info, Network, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/lib/types'
@@ -27,10 +27,44 @@ import { Callout, toast } from '@/components/ui/feedback'
 import { SettingsCard } from '@/components/settings-card'
 import { ServiceDeploymentRegions } from '@/components/deployment-regions'
 import { ServiceNodeMigration } from '@/components/service-node-migration'
+import { ServiceSettingsPanel, ServiceSettingsTabList, isServiceSettingsTab, type ServiceSettingsTab } from '@/components/service-settings-tabs'
 
 export const Route = createFileRoute('/o/$org/services/$service/settings')({
+  // `?tab=<section>` picks a section; general (the default) and unknown values drop it.
+  // `variables` and `domains` open the section that links to those pages.
+  validateSearch: (s: Record<string, unknown>): { tab?: ServiceSettingsTab } => {
+    const tab = typeof s.tab === 'string' ? (TAB_ALIASES[s.tab] ?? s.tab) : undefined
+    return { tab: isServiceSettingsTab(tab) && tab !== 'general' ? tab : undefined }
+  },
   component: SettingsTab,
 })
+
+type FormValues = ReturnType<typeof toValues>
+
+const TAB_ALIASES: Record<string, ServiceSettingsTab> = { variables: 'deploy', domains: 'networking' }
+
+/** Which section shows each field of the service form, for the unsaved-change markers. */
+const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {
+  repoUrl: 'general',
+  branch: 'general',
+  subdir: 'general',
+  dockerfilePath: 'general',
+  image: 'general',
+  registryCredential: 'general',
+  databasePoolMode: 'general',
+  command: 'general',
+  strategy: 'deploy',
+  canaryPercent: 'deploy',
+  healthPath: 'deploy',
+  port: 'networking',
+  public: 'networking',
+  replicas: 'resources',
+  cpu: 'resources',
+  cpuRequest: 'resources',
+  memoryMb: 'resources',
+  stateful: 'resources',
+  volumeOverlap: 'resources',
+}
 
 const STRATEGIES: Strategy[] = ['bluegreen', 'rolling', 'canary', 'recreate']
 
@@ -83,13 +117,24 @@ function SettingsTab() {
   const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: can(role, 'owner') && svc.source.type === 'image' })
   const qc = useQueryClient()
   const navigate = useNavigate()
+  const search = Route.useSearch()
+  const envSearch = search.env ? { env: search.env } : {}
+  const tabs: ServiceSettingsTab[] = canWrite ? ['general', 'deploy', 'networking', 'resources', 'danger'] : ['general', 'deploy', 'networking', 'resources']
+  const tab: ServiceSettingsTab = search.tab && tabs.includes(search.tab) ? search.tab : 'general'
   const [confirm, setConfirm] = React.useState('')
+  // Runs once the section it belongs to is shown (focusing or reporting on a hidden field fails).
+  const pendingReveal = React.useRef<(() => void) | null>(null)
+  React.useEffect(() => {
+    const reveal = pendingReveal.current
+    pendingReveal.current = null
+    if (reveal) requestAnimationFrame(reveal)
+  }, [tab])
   // A D2 database with replicas never goes back to one: its standalone server would open member
   // 0's copy, which may be behind.
   const minReplicas = isD2Database(svc) && svc.replicas > 1 ? 2 : 1
 
   const save = useMutation({
-    mutationFn: (v: ReturnType<typeof toValues>) => {
+    mutationFn: (v: FormValues) => {
       const stateful = effectiveStateful(svc, v)
       const overlapChanged = overlapApplies(svc) && v.volumeOverlap !== !!svc.volume_overlap
       const statefulChanged = stateful !== svc.stateful
@@ -134,6 +179,10 @@ function SettingsTab() {
   const form = useForm({ defaultValues: toValues(svc), onSubmit: ({ value }) => save.mutate(value) })
   const v = useStore(form.store, (s) => s.values)
   const dirty = useStore(form.store, (s) => s.isDirty)
+  // Against the saved service, so a field edited back to its value is not marked.
+  const saved = toValues(svc)
+  const dirtyTabs = new Set<ServiceSettingsTab>()
+  if (dirty) for (const k of Object.keys(FIELD_TAB) as (keyof FormValues)[]) if (JSON.stringify(v[k]) !== JSON.stringify(saved[k])) dirtyTabs.add(FIELD_TAB[k])
   const stateful = effectiveStateful(svc, v)
   const isDb = svc.source.type === 'database'
   const clustered = isReplicableDatabase(svc)
@@ -152,8 +201,7 @@ function SettingsTab() {
   })
   const replicasHint = isD2Database(svc) ? t.cluster.d2Hint : clustered ? t.cluster.membersHint : isWorker && stateful ? w.runtimeHint : t.wizard.replicasHint
   // Databases are always stateful (the API enforces it), so they get no switch for it.
-  const toggles: ('public' | 'stateful' | 'volumeOverlap')[] = ['public']
-  if (!isDb && !isWorker) toggles.push(overlapApplies(svc) ? 'volumeOverlap' : 'stateful')
+  const stateToggles: ('stateful' | 'volumeOverlap')[] = isDb || isWorker ? [] : [overlapApplies(svc) ? 'volumeOverlap' : 'stateful']
 
   const del = useMutation({
     mutationFn: () => api.deleteService(org, svc.id),
@@ -184,211 +232,284 @@ function SettingsTab() {
     </form.Field>
   )
 
-  return (
-    <> <form
-      className="flex flex-col gap-6"
+  const toggleList = (names: readonly ('public' | 'stateful' | 'volumeOverlap')[]) => (
+    <div className="divide-y divide-border-light rounded-lg border border-border-light bg-fill-weak">
+      {names.map((name) => {
+        const label = name === 'public' ? t.wizard.public : name === 'stateful' ? t.wizard.stateful : t.settings.volumeOverlap
+        const hint = name === 'public' ? t.wizard.publicHint : name === 'stateful' ? t.wizard.statefulHint : t.settings.volumeOverlapHint
+        return (
+          <form.Field key={name} name={name}>
+            {(f) => (
+              <div className="flex items-center justify-between gap-4 px-3 py-2.5">
+                <div className="min-w-0">
+                  <div className="text-base font-medium text-title">{label}</div>
+                  <p className="mt-0.5 font-desc text-xs text-description">{hint}</p>
+                </div>
+                <Switch
+                  disabled={!canWrite}
+                  checked={f.state.value}
+                  onCheckedChange={(c) => {
+                    f.handleChange(c)
+                    // Sharing the volumes lifts the forced "stop then start": default to blue-green.
+                    if (name === 'volumeOverlap' && c && form.getFieldValue('strategy') === 'recreate') form.setFieldValue('strategy', 'bluegreen')
+                  }}
+                  aria-label={label}
+                />
+              </div>
+            )}
+          </form.Field>
+        )
+      })}
+    </div>
+  )
+  const openWith = (owner: ServiceSettingsTab, reveal: () => void) => {
+    if (owner === tab) return requestAnimationFrame(reveal)
+    pendingReveal.current = reveal
+    void navigate({ to: '.', search: (prev: Record<string, unknown>) => ({ ...prev, tab: owner === 'general' ? undefined : owner }) })
+  }
+  const submitAll = async () => {
+    // Both kinds of check cover every section, hidden ones too: an invalid field in another tab
+    // opens that tab and points at the field instead of failing silently. Native checks (min/max)
+    // first, then the form's own validators (repository URL, image).
+    for (const el of document.querySelectorAll<HTMLFormElement>('form[data-settings-form]')) {
+      if (el.checkValidity()) continue
+      openWith(el.dataset.settingsForm as ServiceSettingsTab, () => el.reportValidity())
+      return
+    }
+    await form.validateAllFields('submit')
+    const bad = (Object.keys(FIELD_TAB) as (keyof FormValues)[]).find((k) => (form.getFieldMeta(k)?.errors.length ?? 0) > 0)
+    if (bad) {
+      openWith(FIELD_TAB[bad], () => document.getElementById(`s-${bad}`)?.focus())
+      return
+    }
+    void form.handleSubmit()
+  }
+  // One save for the whole service form, shown under the open section's fields and naming any
+  // other sections that hold unsaved edits.
+  const otherDirty = tabs.filter((x) => x !== tab && dirtyTabs.has(x))
+  const saveBar = (
+    <div data-testid="settings-save-bar" className="sticky bottom-0 z-10 flex flex-col gap-3 rounded-lg border border-border-light bg-surface-medium px-4 py-3 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+      <p className={cn('flex min-w-0 items-center gap-1.5 font-desc text-sm', dirty ? 'text-title' : 'text-description')} aria-live="polite">
+        <Info className="size-3.5 shrink-0" />
+        {otherDirty.length > 0 ? t.settings.unsavedIn(otherDirty.map((x) => t.settings.tabs[x]).join(', ')) : dirty ? t.settings.unsaved : t.settings.saveHint}
+      </p>
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" disabled={!dirty} onClick={() => form.reset()}>
+          {t.common.cancel}
+        </Button>
+        <Button type="button" variant="primary" disabled={!dirty} loading={save.isPending} onClick={() => void submitAll()}>
+          {t.common.save}
+        </Button>
+      </div>
+    </div>
+  )
+  const sectionForm = (owner: ServiceSettingsTab, children: React.ReactNode) => (
+    <form
+      data-settings-form={owner}
+      className="flex flex-col gap-4"
       onSubmit={(e) => {
         e.preventDefault()
-        void form.handleSubmit()
+        void submitAll()
       }}
     >
+      {children}
+      {canWrite && owner === tab && saveBar}
+    </form>
+  )
+  const linkRow = (to: '/o/$org/services/$service/variables' | '/o/$org/services/$service/domains', icon: React.ReactNode, body: string, action: string) => (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-light px-4 py-3">
+      <span className="flex min-w-0 items-center gap-2 font-desc text-sm text-description [&_svg]:size-4 [&_svg]:shrink-0">
+        {icon}
+        {body}
+      </span>
+      <Button asChild size="sm" variant="ghost">
+        <Link to={to} params={{ org, service: svc.id }} search={envSearch}>
+          {action}
+          <ArrowRight />
+        </Link>
+      </Button>
+    </div>
+  )
+
+  return (
+    <div className="flex flex-col gap-6">
       {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
-      <SettingsCard icon={svc.source.type === 'git' ? <GitBranch /> : <Package />} title={t.settings.source} description={t.settings.sourceHint}>
-        <div className="grid gap-5 sm:grid-cols-2">
-          {svc.source.type === 'git' ? (
-            <>
-              <div className="sm:col-span-2">{text('repoUrl', t.wizard.repoUrl, undefined, (x) => (!RE.repoUrl.test(x.trim()) ? t.wizard.repoUrlInvalid : undefined))}</div>
-              {text('branch', t.wizard.branch)}
-              {text('subdir', t.wizard.subdir, t.wizard.subdirHint)}
-              {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint)}
-            </>
-          ) : svc.source.type === 'image' ? (
-            <>
-              <div className="sm:col-span-2">{text('image', t.wizard.image, undefined, (x) => (!RE.image.test(x.trim()) ? t.wizard.imageInvalid : undefined))}</div>
-              <form.Field name="registryCredential">{(f) => <Field label={t.remoteBuild.credential}>
-                <select aria-label={t.remoteBuild.credential} className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
-                  <option value="">{t.remoteBuild.none}</option>
-                  {f.state.value && !credentials.data?.items.some(c => c.id === f.state.value) && <option value={f.state.value}>{f.state.value}</option>}
-                  {credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}
-                </select>
-              </Field>}</form.Field>
-            </>
-          ) : null}
-          {isDb && svc.source.database_kind === 'postgres' && (
-            <form.Field name="databasePoolMode">{(f) => (
-              <Field label={t.db.poolMode} hint={t.db.poolModeHint} htmlFor="s-database-pool-mode">
-                <select id="s-database-pool-mode" className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!canWrite} value={f.state.value} onChange={(e) => f.handleChange(e.target.value as 'transaction' | 'session')}>
-                  <option value="transaction">{t.db.poolTransaction}</option>
-                  <option value="session">{t.db.poolSession}</option>
-                </select>
-              </Field>
-            )}</form.Field>
-          )}
-          {isDb ? <p className="sm:col-span-2 font-desc text-sm text-description">{t.db.managedStartup}</p> : <div className="sm:col-span-2">
-            <form.Field name="command">
-              {(f) => (
-                <Field label={t.wizard.command} hint={t.wizard.commandHint}>
-                  <CommandEditor id="s-command" disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
-                </Field>
-              )}
-            </form.Field>
-          </div>}
-        </div>
-      </SettingsCard>
+      <ServiceSettingsTabList org={org} service={svc.id} tabs={tabs} current={tab} labels={t.settings.tabs} dirty={dirtyTabs} label={t.settings.tabsLabel} unsavedLabel={t.settings.unsaved} />
 
-      {svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
-
-      <SettingsCard
-        icon={<SlidersHorizontal />}
-        title={t.settings.runtime}
-        description={t.settings.runtimeHint}
-        footer={
-          canWrite && (
-            <>
-              <p className="flex items-center gap-1.5 font-desc text-sm text-description">
-                <Info className="size-3.5 shrink-0" />
-                {t.settings.saveHint}
-              </p>
-              <div className="flex justify-end gap-2">
-                <Button type="button" variant="ghost" disabled={!dirty} onClick={() => form.reset()}>
-                  {t.common.cancel}
-                </Button>
-                <Button type="submit" variant="primary" disabled={!dirty} loading={save.isPending}>
-                  {t.common.save}
-                </Button>
-              </div>
-            </>
-          )
-        }
-      >
-        <div className="flex flex-col gap-6">
-          {unusedWorkerVolume && (
-            <Callout
-              tone="info"
-              title={w.unusedVolumeTitle}
-              action={canWrite ? <Button type="button" size="sm" loading={dropVolume.isPending} onClick={() => dropVolume.mutate()}>{w.dropVolume}</Button> : undefined}
-            >
-              {w.unusedVolumeBody}
-            </Callout>
-          )}
-          <div className="grid gap-5 sm:grid-cols-2">
-            {num('port', t.wizard.port, t.wizard.portHint, isWorker)}
-            {num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
-            {num('cpu', t.wizard.cpu)}
-            {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
-            {num('memoryMb', t.wizard.memory)}
-          </div>
-          {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)}
-          <div>
-            <div className="mb-1.5 text-base font-medium text-title">{t.wizard.strategy}</div>
-            <form.Field name="strategy">
-              {(f) => (
-                <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
-                  {STRATEGIES.map((s) => {
-                    const active = (clustered ? 'rolling' : stateful ? 'recreate' : f.state.value) === s
-                    return (
-                      <button
-                        key={s}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={!canWrite || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
-                        onClick={() => f.handleChange(s)}
-                        className={cn(
-                          'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
-                          active && 'border-primary bg-fill-weak hover:border-primary',
-                        )}
-                      >
-                        <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
-                          {active && <span className="size-2 rounded-full bg-primary" />}
-                        </span>
-                        <span>
-                          <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
-                          <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
-                        </span>
-                      </button>
-                    )
-                  })}
-                </div>
+      <ServiceSettingsPanel tab="general" current={tab}>
+        {sectionForm('general', (
+          <SettingsCard icon={svc.source.type === 'git' ? <GitBranch /> : <Package />} title={t.settings.source} description={t.settings.sourceHint}>
+            <div className="grid gap-5 sm:grid-cols-2">
+              {svc.source.type === 'git' ? (
+                <>
+                  <div className="sm:col-span-2">{text('repoUrl', t.wizard.repoUrl, undefined, (x) => (!RE.repoUrl.test(x.trim()) ? t.wizard.repoUrlInvalid : undefined))}</div>
+                  {text('branch', t.wizard.branch)}
+                  {text('subdir', t.wizard.subdir, t.wizard.subdirHint)}
+                  {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint)}
+                </>
+              ) : svc.source.type === 'image' ? (
+                <>
+                  <div className="sm:col-span-2">{text('image', t.wizard.image, undefined, (x) => (!RE.image.test(x.trim()) ? t.wizard.imageInvalid : undefined))}</div>
+                  <form.Field name="registryCredential">{(f) => <Field label={t.remoteBuild.credential}>
+                    <select aria-label={t.remoteBuild.credential} className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
+                      <option value="">{t.remoteBuild.none}</option>
+                      {f.state.value && !credentials.data?.items.some(c => c.id === f.state.value) && <option value={f.state.value}>{f.state.value}</option>}
+                      {credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}
+                    </select>
+                  </Field>}</form.Field>
+                </>
+              ) : null}
+              {isDb && svc.source.database_kind === 'postgres' && (
+                <form.Field name="databasePoolMode">{(f) => (
+                  <Field label={t.db.poolMode} hint={t.db.poolModeHint} htmlFor="s-database-pool-mode">
+                    <select id="s-database-pool-mode" className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!canWrite} value={f.state.value} onChange={(e) => f.handleChange(e.target.value as 'transaction' | 'session')}>
+                      <option value="transaction">{t.db.poolTransaction}</option>
+                      <option value="session">{t.db.poolSession}</option>
+                    </select>
+                  </Field>
+                )}</form.Field>
               )}
-            </form.Field>
-          </div>
-          {v.strategy === 'canary' && !stateful && <div className="sm:w-1/2">{num('canaryPercent', t.wizard.canaryPercent)}</div>}
-          <div className="divide-y divide-border-light rounded-lg border border-border-light bg-fill-weak">
-            {toggles.map((name) => {
-              const label = name === 'public' ? t.wizard.public : name === 'stateful' ? t.wizard.stateful : t.settings.volumeOverlap
-              const hint = name === 'public' ? t.wizard.publicHint : name === 'stateful' ? t.wizard.statefulHint : t.settings.volumeOverlapHint
-              return (
-                <form.Field key={name} name={name}>
+              {isDb ? <p className="sm:col-span-2 font-desc text-sm text-description">{t.db.managedStartup}</p> : <div className="sm:col-span-2">
+                <form.Field name="command">
                   {(f) => (
-                    <div className="flex items-center justify-between gap-4 px-3 py-2.5">
-                      <div className="min-w-0">
-                        <div className="text-base font-medium text-title">{label}</div>
-                        <p className="mt-0.5 font-desc text-xs text-description">{hint}</p>
-                      </div>
-                      <Switch
-                        disabled={!canWrite}
-                        checked={f.state.value}
-                        onCheckedChange={(c) => {
-                          f.handleChange(c)
-                          // Sharing the volumes lifts the forced "stop then start": default to blue-green.
-                          if (name === 'volumeOverlap' && c && form.getFieldValue('strategy') === 'recreate') form.setFieldValue('strategy', 'bluegreen')
-                        }}
-                        aria-label={label}
-                      />
+                    <Field label={t.wizard.command} hint={t.wizard.commandHint}>
+                      <CommandEditor id="s-command" disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                    </Field>
+                  )}
+                </form.Field>
+              </div>}
+            </div>
+          </SettingsCard>
+        ))}
+      </ServiceSettingsPanel>
+
+      <ServiceSettingsPanel tab="deploy" current={tab}>
+        {svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
+        {sectionForm('deploy', (
+          <SettingsCard icon={<Rocket />} title={t.settings.deployCard} description={t.settings.deployCardHint}>
+            <div className="flex flex-col gap-6">
+              <div>
+                <div className="mb-1.5 text-base font-medium text-title">{t.wizard.strategy}</div>
+                <form.Field name="strategy">
+                  {(f) => (
+                    <div role="radiogroup" aria-label={t.wizard.strategy} className="grid gap-2 sm:grid-cols-2">
+                      {STRATEGIES.map((s) => {
+                        const active = (clustered ? 'rolling' : stateful ? 'recreate' : f.state.value) === s
+                        return (
+                          <button
+                            key={s}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={!canWrite || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
+                            onClick={() => f.handleChange(s)}
+                            className={cn(
+                              'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
+                              active && 'border-primary bg-fill-weak hover:border-primary',
+                            )}
+                          >
+                            <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
+                              {active && <span className="size-2 rounded-full bg-primary" />}
+                            </span>
+                            <span>
+                              <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
+                              <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
+                            </span>
+                          </button>
+                        )
+                      })}
                     </div>
                   )}
                 </form.Field>
-              )
-            })}
-          </div>
-          {overlapApplies(svc) && v.volumeOverlap && (
-            <Callout tone="warn" title={t.settings.volumeOverlapWarnTitle}>
-              {t.settings.volumeOverlapWarn}
-            </Callout>
-          )}
-        </div>
-      </SettingsCard>
+              </div>
+              {v.strategy === 'canary' && !stateful && <div className="sm:w-1/2">{num('canaryPercent', t.wizard.canaryPercent)}</div>}
+              {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)}
+            </div>
+          </SettingsCard>
+        ))}
+        {linkRow('/o/$org/services/$service/variables', <SlidersHorizontal />, t.settings.variablesLink, t.settings.variablesOpen)}
+      </ServiceSettingsPanel>
 
-      {svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
+      <ServiceSettingsPanel tab="networking" current={tab}>
+        {sectionForm('networking', (
+          <SettingsCard icon={<Network />} title={t.settings.networkCard} description={t.settings.networkCardHint}>
+            <div className="flex flex-col gap-6">
+              <div className="grid gap-5 sm:grid-cols-2">{num('port', t.wizard.port, t.wizard.portHint, isWorker)}</div>
+              {toggleList(['public'])}
+            </div>
+          </SettingsCard>
+        ))}
+        {!isDb && linkRow('/o/$org/services/$service/domains', <Globe />, t.settings.domainsLink, t.settings.domainsOpen)}
+        {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
+        {svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
+        {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
+      </ServiceSettingsPanel>
 
-      <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />
-
-      {me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+      <ServiceSettingsPanel tab="resources" current={tab}>
+        {sectionForm('resources', (
+          <SettingsCard icon={<Cpu />} title={t.settings.resourcesCard} description={t.settings.resourcesCardHint}>
+            <div className="flex flex-col gap-6">
+              {unusedWorkerVolume && (
+                <Callout
+                  tone="info"
+                  title={w.unusedVolumeTitle}
+                  action={canWrite ? <Button type="button" size="sm" loading={dropVolume.isPending} onClick={() => dropVolume.mutate()}>{w.dropVolume}</Button> : undefined}
+                >
+                  {w.unusedVolumeBody}
+                </Callout>
+              )}
+              <div className="grid gap-5 sm:grid-cols-2">
+                {num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
+                {num('cpu', t.wizard.cpu)}
+                {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
+                {num('memoryMb', t.wizard.memory)}
+              </div>
+              {stateToggles.length > 0 && toggleList(stateToggles)}
+              {overlapApplies(svc) && v.volumeOverlap && (
+                <Callout tone="warn" title={t.settings.volumeOverlapWarnTitle}>
+                  {t.settings.volumeOverlapWarn}
+                </Callout>
+              )}
+            </div>
+          </SettingsCard>
+        ))}
+        {svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
+        <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />
+        {me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+      </ServiceSettingsPanel>
 
       {canWrite && (
-        <SettingsCard
-          danger
-          icon={<Trash2 />}
-          title={t.settings.deleteService}
-          description={svc.owner_service_id ? t.settings.deleteOwnedHint : t.settings.deleteServiceHint}
-          footer={
-            <>
-              <span className="hidden sm:block" />
-              <Button type="button" variant="danger" disabled={!!svc.owner_service_id || confirm !== svc.name} loading={del.isPending} onClick={() => del.mutate()}>
-                {t.settings.deleteService}
-              </Button>
-            </>
-          }
-        >
-          {!svc.owner_service_id && <div className="flex flex-col gap-3">
-            <ServiceDeleteImpact org={org} svc={svc} envs={envs} />
-            <p className="font-desc text-xs text-description">{t.deleteImpact.offline}</p>
-            <Input
-              placeholder={t.common.typeToConfirm(svc.name)}
-              aria-label={t.common.typeToConfirm(svc.name)}
-              value={confirm}
-              onChange={(e) => setConfirm(e.target.value)}
-              className="sm:max-w-80"
-            />
-          </div>}
-        </SettingsCard>
+        <ServiceSettingsPanel tab="danger" current={tab}>
+          <SettingsCard
+            danger
+            icon={<Trash2 />}
+            title={t.settings.deleteService}
+            description={svc.owner_service_id ? t.settings.deleteOwnedHint : t.settings.deleteServiceHint}
+            footer={
+              <>
+                <span className="hidden sm:block" />
+                <Button type="button" variant="danger" disabled={!!svc.owner_service_id || confirm !== svc.name} loading={del.isPending} onClick={() => del.mutate()}>
+                  {t.settings.deleteService}
+                </Button>
+              </>
+            }
+          >
+            {!svc.owner_service_id && <div className="flex flex-col gap-3">
+              <ServiceDeleteImpact org={org} svc={svc} envs={envs} />
+              <p className="font-desc text-xs text-description">{t.deleteImpact.offline}</p>
+              <Input
+                placeholder={t.common.typeToConfirm(svc.name)}
+                aria-label={t.common.typeToConfirm(svc.name)}
+                value={confirm}
+                onChange={(e) => setConfirm(e.target.value)}
+                className="sm:max-w-80"
+              />
+            </div>}
+          </SettingsCard>
+        </ServiceSettingsPanel>
       )}
-    </form>
-    {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
-    {svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
-    {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
-    </>
+
+    </div>
   )
 }
 

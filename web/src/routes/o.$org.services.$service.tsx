@@ -16,6 +16,7 @@ import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { useWorkerText } from '@/components/worker/text'
+import type { ServiceSettingsTab } from '@/components/service-settings-tabs'
 
 const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
@@ -23,8 +24,11 @@ export type ServiceTab = (typeof SERVICE_TABS)[number]
 export interface ServiceSearch {
   /** Environment id; absent = production. */
   env?: string
-  /** Deep link to a tab (`?tab=logs`, e.g. from GitHub commit statuses); the index route redirects. */
-  tab?: ServiceTab
+  /**
+   * Deep link to a tab (`?tab=logs`, e.g. from GitHub commit statuses); the index route redirects.
+   * The settings route reuses the key for its own sections, so the type admits both.
+   */
+  tab?: ServiceTab | ServiceSettingsTab
 }
 
 export const Route = createFileRoute('/o/$org/services/$service')({
@@ -60,6 +64,7 @@ function ServiceLayout() {
   const st = summary ? serviceStatusFor(summary, env.id) : undefined
   const path = useRouterState({ select: (s) => s.location.pathname })
   const onDeploymentList = /\/deployments\/?$/.test(path)
+  const onSettings = /\/settings\/?$/.test(path)
   // A deployment's own page carries its actions (open, cancel, rollback, redeploy this version)
   // and its environment, so the service-level picker and buttons would only repeat them.
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
@@ -133,7 +138,10 @@ function ServiceLayout() {
                     navigate({ to: '/o/$org/services/$service/deployments', params: { org, service }, search: { env: id, ...(status ? { status } : {}) }, replace: true })
                     return
                   }
-                  navigate({ to: '.', search: id === envs.find((x) => x.kind === 'production')?.id ? {} : { env: id }, replace: true })
+                  const envPart = id === envs.find((x) => x.kind === 'production')?.id ? {} : { env: id }
+                  // Settings keeps its section: regions and node migration are per environment.
+                  const keepTab = onSettings && search.tab ? { tab: search.tab } : {}
+                  navigate({ to: '.', search: { ...keepTab, ...envPart }, replace: true })
                 }}
                 className="w-40 min-w-0 shrink md:w-48"
               >
