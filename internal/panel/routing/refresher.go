@@ -74,6 +74,7 @@ type Refresher struct {
 	warned    map[string]bool // remote ingress nodes warned about a loopback-only panel
 	edge      EdgeSource      // preview protection and toolbar; nil: no edge routes
 	wafCaps   interface{ WAF(string) bool }
+	onPush    func() // called before every push; must not block
 	moeCaps   interface{ Moe(string) bool }
 	relayCaps RelayCaps // which nodes' agents serve the panel relay; nil: none
 	// servingControl is the ID of the control node whose Traefik confirmed routes that end
@@ -123,6 +124,14 @@ func (r *Refresher) SetMoeCaps(c interface{ Moe(string) bool }) {
 func (r *Refresher) SetWAFCaps(c interface{ WAF(string) bool }) {
 	r.mu.Lock()
 	r.wafCaps = c
+	r.mu.Unlock()
+}
+
+// SetOnPush installs a callback run before every route push (placement-aware DNS follows the
+// same instance changes). It must not block.
+func (r *Refresher) SetOnPush(f func()) {
+	r.mu.Lock()
+	r.onPush = f
 	r.mu.Unlock()
 }
 
@@ -544,6 +553,12 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 // for a node still connected arms a retry (scheduleRetry), so no node keeps old routes until
 // the next unrelated change.
 func (r *Refresher) push(ctx context.Context, nodes []core.Node, skipCurrent bool) error {
+	r.mu.Lock()
+	onPush := r.onPush
+	r.mu.Unlock()
+	if onPush != nil {
+		onPush()
+	}
 	if len(nodes) == 0 {
 		// Still render: a broken route table is an error even without an ingress node.
 		if _, err := r.snapshot(ctx, nil); err != nil {

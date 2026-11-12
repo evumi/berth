@@ -20,16 +20,19 @@ const render = (d: Domain, canWrite = true, extra: Record<string, unknown> = {})
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/'/g, '&#x27;').replace(/"/g, '&quot;')
 
 describe('DomainDNSDetails', () => {
-  it('renders a pending domain: reason, server message, records table and Refresh', () => {
+  it('renders a pending domain: reason, localized next step, records table and Refresh', () => {
     const html = render(domain())
     expect(html).toContain(zh.domains.dnsReason.nxdomain)
-    expect(html).toContain('No records were found for www.example.com.')
+    // The server's message is English only; a known reason shows the localized next step.
+    expect(html).toContain(zh.domains.dnsReasonHelp.nxdomain)
+    expect(html).not.toContain('No records were found for www.example.com.')
     expect(html).toContain('<table')
     expect(html).toContain(`<th scope="col" class="px-2 py-1.5 font-medium">${zh.domains.colType}</th>`)
     expect(html).toContain('ingress.example.net')
     expect(html).toContain(zh.domains.ingressNode('tokyo-1'))
     expect(html).toContain(`aria-label="${zh.domains.copyValue('203.0.113.10')}"`)
-    expect(html).toContain(zh.domains.foundNone)
+    // Nothing found says nothing the reason has not said already.
+    expect(html).not.toContain(zh.domains.foundNone)
     expect(html).toContain(`aria-label="${zh.domains.refreshLabel('www.example.com')}"`)
     expect(html).toContain('<details open=""')
     expect(html).not.toContain(zh.domains.apexHint)

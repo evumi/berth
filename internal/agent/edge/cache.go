@@ -718,6 +718,9 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 		return true
 	}
 	maps.Copy(h, ent.header.Clone())
+	// ServeHTTP already set berth-ingress; an entry without Server-Timing leaves it in place.
+	stripBerthTiming(h)
+	h.Add("Server-Timing", ingressTiming(s.tag))
 	h.Set("Age", age)
 	h.Set("X-Berth-Id", errorpage.ID(s.tag, ent.deploy, rid))
 	h.Set(CacheHeader, result)
@@ -737,6 +740,7 @@ func (s *Server) serveEntry(w http.ResponseWriter, r *http.Request, ent *cacheEn
 // withPool attaches the host's pool and geo choice to the request's context.
 func (s *Server) withPool(r *http.Request, e *hostEntry) *http.Request {
 	ctx := context.WithValue(r.Context(), poolKey{}, e.pool)
+	ctx, _ = withUpstreamTiming(ctx)
 	if e.geo != nil && !e.cfg.GetWake() {
 		ctx = context.WithValue(ctx, geoChoiceKey{}, s.geoChoice(r, e.geo))
 	}

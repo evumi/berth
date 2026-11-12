@@ -639,7 +639,7 @@ application code from copying an explicitly supplied build variable into its out
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of domain views: `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, retry_at?, state, dns?, certificate?, created_at}` (below) |
+| GET | `/orgs/{org}/services/{service}/domains?environment=` | list of domain views: `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, retry_at?, state, dns?, certificate?, routing?, created_at}` (below) |
 | POST | `/orgs/{org}/services/{service}/domains` | member: `{environment_id, hostname}` → 201 domain view. Hostname is lowercased; it must not be under the platform base domain (or `sslip.io` without one) unless it is the generated name; never the panel host, the Headscale or DERP host (422); unique across all orgs (409, `field: hostname`). A custom domain starts with `cert_status: "waiting_dns"`, `state: "verifying"` and `dns.expected` already filled; its first check runs within seconds. Without DNS verification (`--no-acme`) it starts `pending` without `dns`, as before |
 | DELETE | `/orgs/{org}/domains/{domain}` | member |
 | GET | `/orgs/{org}/services/{service}/domain-dns-targets` | where any custom domain may point: `{items:[{type:"CNAME"\|"A"\|"AAAA",name:"",value,node?}],next:""}`: the CNAME target (when `--domain-cname-target` is set), then the public addresses of every ingress node (any status) and the configured extra addresses. `Cache-Control: no-store` |
@@ -675,6 +675,15 @@ renews regardless of DNS (a renewal while DNS does not reach Berth is audited as
 `domain.certificate_renewal_dns_warning`). DNS-01 requests and generated platform certificates
 keep their own validation paths. DNS status transitions are audited as `domain.dns_status`
 (actor empty; hostname, from, to, reason).
+
+`routing` (generated hostnames under the base domain only; ARCHITECTURE "Placement-aware
+generated hostnames"): `{mode, addresses?, cross_region, remote_ingress?, placement_dns}`.
+`mode: "nearest"` means the hostname has its own A records, `addresses`, listing only the
+ingress nodes near the service; `"wildcard"` means the organization wildcard answers with
+every ingress node. With `"wildcard"`, `cross_region` is true when some of those ingress
+nodes (`remote_ingress`, by name) are in another region than every instance while an ingress
+near it exists: requests landing there work over the mesh but cross regions each time.
+`placement_dns` says whether the organization is selected for placement-aware DNS.
 
 
 Generated hostname of a service in an environment: `<service slug>-<env name>.<org slug>.<base_domain>`
@@ -1000,6 +1009,13 @@ ARCHITECTURE §6 has the rules. API clients can rely on these:
   `X-Robots-Tag: noindex`.
 - `X-Berth-Id` (`<nodeTag>::<deploymentId>[::<requestId>]`) names the node and deployment that
   answered. Quote it when reporting a problem; the request id matches the id on an error page.
+  `nodeTag` is the first 8 hex characters of SHA-256 of the ingress node's id (`printf %s
+  <node id> | sha256sum | cut -c1-8`); the request id is present when the edge answered.
+- `Server-Timing` on responses the edge answers: `berth-ingress;desc="<nodeTag>"` always, and on
+  responses fetched from the app `berth-upstream;desc="<nodeTag of the instance's node>";dur=<ms>`
+  (time from the first attempt to the instance's response headers, including the mesh hop when
+  the instance runs on another node). The app's own `Server-Timing` values are kept; cache hits
+  carry only `berth-ingress`.
 - `X-Berth-Error` names a platform error: `NOT_FOUND` (404), `DEPLOYMENT_NOT_READY` (503),
   `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
   `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `REQUEST_RULES_UNAVAILABLE` (503). An application's own response never carries it.

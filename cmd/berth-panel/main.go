@@ -45,6 +45,7 @@ import (
 	"github.com/evumi/berth/internal/panel/georouting"
 	"github.com/evumi/berth/internal/panel/ghoidc"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/hostdns"
 	"github.com/evumi/berth/internal/panel/ingress"
 	"github.com/evumi/berth/internal/panel/moe"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
@@ -85,6 +86,7 @@ type config struct {
 	panelURL            string
 	internalURL         string // operator-only Config fallback (internal_url.go)
 	baseDomain          string
+	placementDNS        string
 	publicIP            string
 	acmeEmail           string
 	acmeDir             string
@@ -262,6 +264,9 @@ func main() {
 	// ---- end trusted internal API origin ----
 	flag.StringVar(&c.baseDomain, "base-domain", "", "base domain for generated hostnames (empty: sslip.io on --public-ip)")
 	flag.StringVar(&c.publicIP, "public-ip", "127.0.0.1", "public IP of the ingress, used for sslip.io names")
+	// ---- placement-aware generated hostnames (owner: integrator) ----
+	flag.StringVar(&c.placementDNS, "placement-dns", os.Getenv("BERTH_PLACEMENT_DNS"), "comma-separated organization slugs or ids (\"*\": all) whose generated hostnames get their own A records, through the platform default DNS provider, listing only the ingress nodes that run them; empty: off, records published before are removed (env BERTH_PLACEMENT_DNS)")
+	// ---- end placement-aware generated hostnames ----
 	flag.StringVar(&c.acmeEmail, "acme-email", "", "ACME account email")
 	flag.StringVar(&c.acmeDir, "acme-directory", "letsencrypt", "letsencrypt | staging | pebble | <directory URL>")
 	flag.BoolVar(&c.acmeOff, "no-acme", false, "do not issue certificates (local development)")
@@ -976,12 +981,25 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if remoteBuilds != nil {
 		mux.Handle("/api/v1/builds/callback", remoteBuilds.Handler())
 	}
+	// ---- placement-aware generated hostnames (owner: integrator) ----
+	hostDNS := hostdns.New(hostdns.Config{
+		System: db.System(), Org: func(id string) hostdns.Tenant { return db.Org(id) },
+		BaseDomain: c.baseDomain, Orgs: splitList(c.placementDNS), Log: log.With("component", "hostdns"),
+		Records: func(ctx context.Context) (hostdns.Records, error) {
+			if certMgr == nil {
+				return nil, errors.New("certificates are off (--no-acme): no DNS provider")
+			}
+			return certMgr.PlatformHostRecords(ctx)
+		},
+	})
+	router.SetOnPush(hostDNS.Kick)
+	// ---- end placement-aware generated hostnames ----
 	apiHandler := api.New(api.Deps{
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
-		BaseDomain: c.baseDomain, PublicIP: c.publicIP,
+		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
 		GitHub: ghApp, GitHubWebhook: webhook, Previews: prev, GitHubSettings: ghSettings,
@@ -1089,6 +1107,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()
 	}
+	go hostDNS.Run(ctx)
 	go func() {
 		if err := hs.Serve(httpLis); !errors.Is(err, http.ErrServerClosed) {
 			errc <- err
@@ -1325,4 +1344,15 @@ func listenPort(addr string, def int) int {
 		return n
 	}
 	return def
+}
+
+// splitList splits a comma-separated flag into trimmed, non-empty items.
+func splitList(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

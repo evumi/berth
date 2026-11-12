@@ -3,7 +3,7 @@ import { customDomainState } from '@/lib/domain-dns'
 import * as React from 'react'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ExternalLink, Globe, HeartPulse, Lock, Plus, ShieldAlert, Trash2 } from 'lucide-react'
+import { ChevronRight, ExternalLink, Globe, HeartPulse, Lock, Plus, ShieldAlert, Trash2, TriangleAlert } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Domain, DomainState } from '@/lib/types'
@@ -15,7 +15,8 @@ import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton } from '@/components/common'
 import { MonitorDialog, useServiceMonitors, type MonitorPrefill } from '@/components/uptime'
 import { ConfirmDialog } from '@/components/confirm'
-import { Badge, Chip } from '@/components/ui/badge'
+import { Badge } from '@/components/ui/badge'
+import { Tooltip } from '@/components/ui/menu'
 import { Button, Spinner } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
@@ -78,88 +79,109 @@ function DomainsTab() {
             <EmptyState icon={Globe} title={t.domains.emptyTitle} body={t.domains.emptyBody} className="py-8" />
           </div>
         ) : (
-          <ul className="flex flex-col gap-2 px-5 pb-5 pt-4">
-            {items.map((d) => (
-              <li key={d.id} className="flex flex-col gap-2 rounded-lg border border-border-light bg-fill-weak p-3 sm:flex-row sm:items-center sm:gap-4">
-                <div className="flex min-w-0 flex-1 items-center gap-3">
+          <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
+            {items.map((d) => {
+              const monitored = production && monitors.data && monitorsForHost(monitors.data.items, d.hostname).length > 0
+              const crossRegion = d.routing?.mode === 'wildcard' && d.routing.cross_region
+              return (
+                <li key={d.id} className="flex gap-3 px-5 py-4">
                   <CertIcon d={d} />
-                  <div className="min-w-0">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <a
-                        href={`https://${d.hostname}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="truncate rounded-xs font-mono text-base font-medium text-title underline-offset-4 hover:underline"
-                      >
-                        {d.hostname}
-                      </a>
-                      <ExternalLink className="size-3 shrink-0 text-description" />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-start gap-3">
+                      <div className="min-w-0 flex-1">
+                        <a
+                          href={`https://${d.hostname}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="group inline-flex max-w-full items-center gap-1.5 rounded-xs font-mono text-base font-medium text-title underline-offset-4 hover:underline"
+                        >
+                          <span className="truncate">{d.hostname}</span>
+                          <ExternalLink className="size-3 shrink-0 text-description" />
+                        </a>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-desc text-xs text-description">
+                          {customDomainState(d) ? <DomainStateBadge state={customDomainState(d)!} /> : (
+                            <Badge tone={d.cert_status === 'failed' ? 'danger' : d.cert_status === 'issued' ? 'ok' : 'warn'}>
+                              {t.certStatus[d.cert_status]}
+                            </Badge>
+                          )}
+                          <span>{d.generated ? t.domains.generated : t.domains.custom}</span>
+                          {d.routing?.mode === 'nearest' && (
+                            <span title={d.routing.addresses ? t.domains.routingNearest(d.routing.addresses.join(', ')) : undefined}>
+                              · {t.domains.routingNearestChip}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="-mr-1.5 -mt-1 flex shrink-0 items-center">
+                        {monitored ? (
+                          <Tooltip content={t.uptime.monitored}>
+                            <Link to="/o/$org/uptime" params={{ org }} aria-label={t.uptime.monitored} className="grid size-8 place-items-center rounded-md text-success-fg hover:bg-fill-weak">
+                              <HeartPulse className="size-4" />
+                            </Link>
+                          </Tooltip>
+                        ) : (
+                          production &&
+                          canWrite &&
+                          monitors.isSuccess && (
+                            <Tooltip content={t.uptime.monitorDomain}>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                aria-label={t.uptime.monitorDomainLabel(d.hostname)}
+                                onClick={() =>
+                                  setMonitoring({
+                                    url: monitorUrlForHost(d.hostname),
+                                    name: `${svc.name} · ${d.hostname}`,
+                                    service_id: svc.id,
+                                    environment_id: env.id,
+                                    linkedLabel: `${svc.name} (${env.name})`,
+                                  })
+                                }
+                              >
+                                <HeartPulse />
+                              </Button>
+                            </Tooltip>
+                          )
+                        )}
+                        <CopyButton value={`https://${d.hostname}`} />
+                        {canWrite && !d.generated && (
+                          <Tooltip content={t.common.delete}>
+                            <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(d)} aria-label={t.common.delete}>
+                              <Trash2 />
+                            </Button>
+                          </Tooltip>
+                        )}
+                      </div>
                     </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                      {customDomainState(d) ? <DomainStateBadge state={customDomainState(d)!} /> : (
-                        <Badge tone={d.cert_status === 'failed' ? 'danger' : d.cert_status === 'issued' ? 'ok' : 'warn'}>
-                          {t.certStatus[d.cert_status]}
-                        </Badge>
-                      )}
-                      <Chip dashed={!d.generated} className="h-5">
-                        {d.generated ? t.domains.generated : t.domains.custom}
-                      </Chip>
-                    </div>
-                    {d.certificate && <details className="mt-2 font-desc text-xs text-description">
-                      <summary className="cursor-pointer rounded-xs text-subtitle focus-visible:outline-2">{t.domains.certificateDetails}</summary>
-                      <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                    {crossRegion && (
+                      <p className="mt-2 flex items-start gap-1.5 font-desc text-xs text-warning-fg">
+                        <TriangleAlert className="mt-px size-3.5 shrink-0" aria-hidden />
+                        <span>
+                          {t.domains.routingCrossRegion((d.routing!.remote_ingress ?? []).join(', '))}
+                          {d.routing!.placement_dns && <> {t.domains.routingPending}</>}
+                        </span>
+                      </p>
+                    )}
+                    {d.certificate && <details className="group mt-2 font-desc text-xs text-description">
+                      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-xs text-subtitle hover:text-title [&::-webkit-details-marker]:hidden">
+                        <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden />
+                        {t.domains.certificateDetails}
+                      </summary>
+                      <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 pl-4">
                         <dt>{t.domains.issuer}</dt><dd className="break-words">{d.certificate.issuer}</dd>
                         <dt>{t.domains.coveredNames}</dt><dd className="break-all font-mono">{d.certificate.names.join(', ')}</dd>
                         <dt>{t.domains.issuedAt}</dt><dd>{new Date(d.certificate.not_before).toLocaleString()}</dd>
                         <dt>{t.domains.expires}</dt><dd>{new Date(d.certificate.not_after).toLocaleString()}</dd>
                       </dl>
-                      <p className="mt-1">{d.certificate.scope==='platform'?t.projectHTTPS.platformTitle:t.projectHTTPS.title} · {d.certificate.wildcard ? t.domains.wildcardCert : t.domains.singleCert}</p>
+                      <p className="mt-1 pl-4">{d.certificate.scope==='platform'?t.projectHTTPS.platformTitle:t.projectHTTPS.title} · {d.certificate.wildcard ? t.domains.wildcardCert : t.domains.singleCert}</p>
                     </details>}
                     {!d.generated && <DomainDNS org={org} service={svc.id} domain={d} canWrite={canWrite} />}
                     {d.retry_at && <p className="mt-1 font-desc text-xs text-description">{t.domains.retryAfter}: {new Date(d.retry_at).toLocaleString()}</p>}
                     {d.cert_error && <p className="mt-1.5 font-desc text-xs text-danger-fg [overflow-wrap:anywhere]">{d.cert_error}</p>}
                   </div>
-                </div>
-                <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 self-end sm:self-auto">
-                  {production && monitors.data && monitorsForHost(monitors.data.items, d.hostname).length > 0 ? (
-                    <Link to="/o/$org/uptime" params={{ org }} className="rounded-full">
-                      <Chip className="h-6">
-                        <HeartPulse />
-                        {t.uptime.monitored}
-                      </Chip>
-                    </Link>
-                  ) : (
-                    production &&
-                    canWrite &&
-                    monitors.isSuccess && (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        aria-label={t.uptime.monitorDomainLabel(d.hostname)}
-                        onClick={() =>
-                          setMonitoring({
-                            url: monitorUrlForHost(d.hostname),
-                            name: `${svc.name} · ${d.hostname}`,
-                            service_id: svc.id,
-                            environment_id: env.id,
-                            linkedLabel: `${svc.name} (${env.name})`,
-                          })
-                        }
-                      >
-                        <HeartPulse />
-                        {t.uptime.monitorDomain}
-                      </Button>
-                    )
-                  )}
-                  <CopyButton value={`https://${d.hostname}`} />
-                  {canWrite && !d.generated && (
-                    <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(d)} aria-label={t.common.delete}>
-                      <Trash2 />
-                    </Button>
-                  )}
-                </div>
-              </li>
-            ))}
+                </li>
+              )
+            })}
           </ul>
         )}
       </Card>
@@ -215,7 +237,7 @@ function DomainsTab() {
 }
 
 function CertIcon({ d }: { d: Domain }) {
-  const cls = 'grid size-9 shrink-0 place-items-center rounded-[10px] border'
+  const cls = 'grid size-8 shrink-0 place-items-center rounded-lg border'
   const state = customDomainState(d)
   if (state) return <StateIcon state={state} cls={cls} />
   if (d.cert_status === 'issued')

@@ -29,6 +29,8 @@ type domainView struct {
 	// State: pending_dns | verifying | invalid_configuration | issuing_certificate |
 	// certificate_active | error (domainState).
 	State string `json:"state"`
+	// Routing is where a generated hostname resolves, for generated domains only.
+	Routing *generatedRouting `json:"routing,omitempty"`
 }
 
 func domainViews(ds []core.Domain, certs []core.Certificate, project string, now time.Time) []domainView {

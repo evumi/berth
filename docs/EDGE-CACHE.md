@@ -101,7 +101,9 @@ A stored entry keeps the origin's headers including `Date`, minus hop-by-hop hea
 `X-Berth-Error`, `X-Berth-Cache`, ... are never stored). Every response served from an entry
 (HIT, STALE, REVALIDATED and the edge's 304) carries `Age` computed for that serve, a fresh
 `X-Berth-Id` for that request (`<node tag>::<deployment id>::<request id>`; the entry's
-deployment id is the host's current one by key construction) and `X-Berth-Cache`.
+deployment id is the host's current one by key construction) and `X-Berth-Cache`. The edge's
+own `Server-Timing` values (`berth-*`) are not stored either; a served entry carries a fresh
+`berth-ingress` and no `berth-upstream` (no origin was asked).
 
 ## Observability
 

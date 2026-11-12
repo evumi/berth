@@ -238,6 +238,7 @@ func storedHeader(h http.Header) http.Header {
 		out.Del(k)
 	}
 	stripBerthHeaders(out)
+	stripBerthTiming(out)
 	return out
 }
 
@@ -252,6 +253,7 @@ func refreshedHeader(stored, from304 http.Header) http.Header {
 		out[k] = append([]string(nil), v...)
 	}
 	stripBerthHeaders(out)
+	stripBerthTiming(out)
 	return out
 }
 

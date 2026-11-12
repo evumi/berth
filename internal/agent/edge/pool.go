@@ -204,6 +204,8 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, errNoBackend
 	}
 	replayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	timing, _ := req.Context().Value(upstreamTimingKey{}).(*upstreamTiming)
+	start := t.now()
 	tried := map[*backend]bool{}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -228,6 +230,7 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		out.URL.Host = b.addr
 		resp, err := t.base.RoundTrip(out)
 		if err == nil {
+			timing.record(b.node, t.now().Sub(start))
 			return resp, nil
 		}
 		lastErr = err

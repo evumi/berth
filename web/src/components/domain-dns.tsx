@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, RefreshCw, X } from 'lucide-react'
+import { Check, ChevronRight, RefreshCw, X } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import { useT, useLang, errorText, relTime, fmtDateTime } from '@/i18n'
@@ -96,13 +96,16 @@ export function DomainDNSDetails({
       {dnsRenewalAtRisk(domain) && <Callout tone="warn">{t.domains.renewalWarning}</Callout>}
       {dns && !settled && (
         <Callout tone={calloutTone(dns.status)} title={headline}>
-          {dns.status === 'exempt' ? t.domains.exemptNote : dns.message || undefined}
+          {dns.status === 'exempt' ? t.domains.exemptNote : (failing && dns.reason && t.domains.dnsReasonHelp[dns.reason]) || dns.message || undefined}
         </Callout>
       )}
 
       <details open={!settled} className="group">
-        <summary className="cursor-pointer rounded-xs font-medium text-subtitle focus-visible:outline-2">{t.domains.dnsTitle}</summary>
-        <div className="mt-2 space-y-2">
+        <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-xs font-medium text-subtitle hover:text-title [&::-webkit-details-marker]:hidden">
+          <ChevronRight className="size-3 transition-transform group-open:rotate-90" aria-hidden />
+          {t.domains.dnsTitle}
+        </summary>
+        <div className="mt-2 space-y-2 pl-4">
           <p className="text-description">{t.domains.dnsIntro}</p>
           {dns?.apex && <Callout>{t.domains.apexHint}</Callout>}
           {targetsError ? <Callout tone="danger">{errorText(t, targetsError)}</Callout> : null}
@@ -110,7 +113,7 @@ export function DomainDNSDetails({
             <div className="overflow-x-auto rounded-md border border-border-light">
               <table className="w-full text-left">
                 <caption className="sr-only">{t.domains.dnsRecordsLabel(domain.hostname)}</caption>
-                <thead className="bg-fill-weak text-description">
+                <thead className="whitespace-nowrap bg-fill-weak text-description">
                   <tr>
                     <th scope="col" className="px-2 py-1.5 font-medium">{t.domains.colType}</th>
                     <th scope="col" className="px-2 py-1.5 font-medium">{t.domains.colName}</th>
@@ -120,12 +123,12 @@ export function DomainDNSDetails({
                 <tbody>
                   {rows.map((r) => (
                     <tr key={`${r.type}:${r.name}:${r.value}`} className="border-t border-border-light align-middle">
-                      <td className="px-2 py-1.5 font-mono">{r.type}</td>
-                      <td className="px-2 py-1.5 font-mono break-all">{r.name}</td>
+                      <td className="whitespace-nowrap px-2 py-1.5 font-mono">{r.type}</td>
+                      <td className="whitespace-nowrap px-2 py-1.5 font-mono">{r.name}</td>
                       <td className="px-2 py-1">
-                        <div className="flex min-w-0 items-center gap-2">
-                          <code className="break-all">{r.value}</code>
-                          {r.node && <span className="text-description">{t.domains.ingressNode(r.region ? `${r.node} (${r.region})` : r.node)}</span>}
+                        <div className="flex min-w-0 flex-wrap items-center gap-x-2">
+                          <code className="[overflow-wrap:anywhere]">{r.value}</code>
+                          {r.node && <span className="whitespace-nowrap text-description">{t.domains.ingressNode(r.region ? `${r.node} (${r.region})` : r.node)}</span>}
                           {r.placement && (
                             <span className={r.placement === 'remote' ? 'text-warning-fg' : 'text-success-fg'} data-testid="dns-target-placement" data-placement={r.placement}>
                               {t.domains.ingressPlacement[r.placement]}
@@ -143,10 +146,10 @@ export function DomainDNSDetails({
         </div>
       </details>
 
-      {showFoundRecords(dns) && (
+      {showFoundRecords(dns) && found.length > 0 && (
         <div>
           <p className="font-medium text-subtitle">{t.domains.found}</p>
-          {found.length === 0 ? <p className="text-description">{t.domains.foundNone}</p> : (
+          {(
             <ul className="mt-1 space-y-1" aria-label={t.domains.found}>
               {found.map((r, i) => {
                 const ok = recordMatches(r, expected)
@@ -181,7 +184,7 @@ export function DomainDNSDetails({
           {nextAt && <> · {t.domains.nextCheck} {time(nextAt)}</>}
         </span>
         {canWrite && (
-          <Button size="sm" variant="outline" loading={refreshing} onClick={onRefresh} aria-label={t.domains.refreshLabel(domain.hostname)}>
+          <Button size="sm" variant="ghost" loading={refreshing} onClick={onRefresh} aria-label={t.domains.refreshLabel(domain.hostname)}>
             <RefreshCw />
             {t.domains.refresh}
           </Button>

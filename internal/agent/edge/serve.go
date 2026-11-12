@@ -111,6 +111,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Server", errorpage.ServerName)
 	h.Set("X-Berth-Id", errorpage.ID(s.tag, deploymentOf(e), rid))
+	h.Set("Server-Timing", ingressTiming(s.tag))
 	if e == nil {
 		// The cache's Prometheus text, for a scraper on this node: the listener is loopback
 		// only and Traefik routes by tenant hostname, so a loopback Host never comes from a
@@ -578,6 +579,12 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 				stripClientHeaders(resp.Header)
 			}
 			resp.Header.Del("Server")
+			stripBerthTiming(resp.Header)
+			if t, _ := resp.Request.Context().Value(upstreamTimingKey{}).(*upstreamTiming); t != nil {
+				if v := t.entry(); v != "" {
+					resp.Header.Add("Server-Timing", v)
+				}
+			}
 			if protected {
 				privatize(resp.Header)
 			}

@@ -707,7 +707,19 @@ export interface Domain {
   state?: DomainState
   /** Custom domains only; absent until the first check on domains made before the field. */
   dns?: DomainDNS
+  /** Generated domains under the base domain only: where the hostname resolves. */
+  routing?: GeneratedRouting
   created_at: string
+}
+
+export interface GeneratedRouting {
+  /** nearest: its own records list the ingress nodes near the service; wildcard: every ingress node. */
+  mode: 'nearest' | 'wildcard'
+  addresses?: string[]
+  /** Resolves to ingress nodes in another region than every instance (served over the mesh). */
+  cross_region: boolean
+  remote_ingress?: string[]
+  placement_dns: boolean
 }
 
 export type DomainState = 'verifying' | 'pending_dns' | 'invalid_configuration' | 'issuing_certificate' | 'certificate_active' | 'error'

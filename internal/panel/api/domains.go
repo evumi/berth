@@ -110,6 +110,10 @@ func (s *server) listDomains(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.addGeneratedRouting(ctx, os, svc, views); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, items(views))
 }
 

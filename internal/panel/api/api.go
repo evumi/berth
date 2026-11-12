@@ -95,6 +95,8 @@ type Deps struct {
 	BaseDomain string
 	// PublicIP is used for sslip.io hostnames when BaseDomain is empty (default 127.0.0.1).
 	PublicIP string
+	// HostDNS is placement-aware DNS of generated hostnames (nil: off).
+	HostDNS HostDNS
 	// Secure marks cookies Secure (set when the panel is served over TLS).
 	Secure bool
 	Clock  func() time.Time

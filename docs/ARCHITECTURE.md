@@ -833,6 +833,31 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   GitHub and records when the admin confirms.
 - Hostnames without a custom domain: `<service>-<env>.<org>.<base domain>` if a base domain is
   configured, else `<service>-<env>-<org>.<ip>.sslip.io`.
+- **Placement-aware generated hostnames** (`internal/panel/hostdns`, `--placement-dns`). The
+  organization wildcard `*.<org>.<base domain>` lists every ingress node, so a service that
+  runs on one node is reached through the others two times in three, each such request
+  crossing regions over the mesh. For the organizations `--placement-dns` selects (slugs or ids,
+  `*` for all; empty: off), the panel gives each generated hostname its own A records through
+  the platform default DNS provider (`certs.PlatformHostRecords`, TTL 60): the first public IPv4
+  address (`public_address`, then `public_ip`) of the online, in-service ingress nodes that run a healthy, routed instance of the hostname's service in that
+  environment; without one, the ingress nodes in those instances' regions. With neither (no
+  instance, or every instance far from every ingress) the name has no record of its own and the
+  wildcard answers, as before. An exact name always wins over the wildcard, so nothing else
+  changes. The set is recomputed every 15 s and 2 s after every route push (a deploy, a scale,
+  a move, a node leaving), and new addresses are added before old ones are removed. DNS lag is
+  harmless: every ingress keeps routing every hostname, so a stale answer is slower, never
+  broken (blue-green handoffs and readiness checks are untouched). Only names this publisher
+  created are changed or removed (`system_settings` key `generated_host_dns`, written before the
+  first record of a name): a name with A records someone else made is left alone and logged
+  once, even when they match, so it is never deleted later. A failed write is retried on the
+  next pass. Tenant rows are read through each selected organization's scoped store. At most
+  25 writes and 50 lookups per pass; every 10 min owned records are compared with the provider
+  in a sweep spread over passes within that budget. A name outside the base domain (after the
+  base domain changed) is forgotten with one warning and has to be removed at the provider by
+  hand. A failure (no DNS provider) is logged once and hourly while it lasts. Deselecting an organization removes its
+  records. A records only: a selected name has no AAAA, so IPv6 clients use IPv4. The domains
+  API reports the outcome (`routing`, API.md "Domains") and the service page warns when a
+  generated hostname still resolves to ingress nodes in other regions.
 - Preview hostnames: `<service>-<env name>.<org slug>.preview.<base domain>` (env name
   `pr-<n>` or `pr-<n>-<repo>`; one label under the per-org wildcard), else the sslip.io form. Hostnames of sleeping or starting previews route to
   the panel's wake page, which redeploys the env's last live images.
@@ -849,7 +874,17 @@ Every response the ingress answers, or forwards from an app, carries:
 
 - `Server: Berth`.
 - `X-Berth-Id: <nodeTag>::<deploymentId>` (`::<requestId>` from the edge). `nodeTag` is the
-  first 8 hex characters of SHA-256 of the node id, so no node name or address leaks.
+  first 8 hex characters of SHA-256 of the id of the ingress node that answered
+  (`printf %s <node id> | sha256sum | cut -c1-8`), so no node name or address leaks.
+- `Server-Timing` from the edge (`internal/agent/edge/timing.go`): `berth-ingress;desc="<nodeTag>"`
+  on every edge response, and on a response fetched from the app
+  `berth-upstream;desc="<nodeTag of the instance's node>";dur=<ms>`: from the first attempt to
+  the instance's response headers, so it includes the mesh hop when the instance runs on
+  another node and failed dials to other backends. A request that a far ingress forwards shows
+  a large `berth-upstream` and different tags. The app's own `Server-Timing` values pass
+  through; `berth-*` values the app sends are dropped, and none is stored in the edge cache
+  (a hit carries only `berth-ingress`). Routes Traefik sends straight to the app (no edge) carry
+  `X-Berth-Id` only.
 - `X-Robots-Tag: noindex` on generated and preview domains only, never on production custom
   domains.
 - `X-Berth-Error: <CODE>` on platform errors only. Tenant routes blank it, and the edge strips

@@ -645,10 +645,10 @@ function shl(id: string, env: string, host: string, by: string, email: string, c
 }
 
 export const domains: Domain[] = [
-  dom('dom_web_gen', 'svc_web', 'env_shop_prod', 'web-production.harbor.berth.example.com', true, 'issued'),
+  { ...dom('dom_web_gen', 'svc_web', 'env_shop_prod', 'web-production.harbor.berth.example.com', true, 'issued'), routing: { mode: 'wildcard', cross_region: true, remote_ingress: ['frankfurt-1'], placement_dns: false } },
   dom('dom_web_shop', 'svc_web', 'env_shop_prod', 'shop.harbor.dev', false, 'issued'),
   dom('dom_web_www', 'svc_web', 'env_shop_prod', 'www.harbor-shop.cn', false, 'waiting_dns'),
-  dom('dom_api_gen', 'svc_api', 'env_shop_prod', 'api-production.harbor.berth.example.com', true, 'issued'),
+  { ...dom('dom_api_gen', 'svc_api', 'env_shop_prod', 'api-production.harbor.berth.example.com', true, 'issued'), routing: { mode: 'nearest', addresses: ['198.51.100.20'], cross_region: false, placement_dns: true } },
   dom('dom_api_custom', 'svc_api', 'env_shop_prod', 'api.harbor.dev', false, 'failed', 'DNS 记录还没指向入口节点（解析到 203.0.113.9，应为 198.51.100.20）'),
   dom('dom_web_pr42', 'svc_web', 'env_shop_pr42', 'web-pr-42.harbor.preview.berth.example.com', true, 'issued'),
   dom('dom_blog_gen', 'svc_blog', 'env_blog_prod', 'site-production.harbor.berth.example.com', true, 'issued'),
