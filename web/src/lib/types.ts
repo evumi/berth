@@ -798,6 +798,8 @@ export interface BerthNode {
   created_at: string
   /** The newest minute of memory by owner; null when the node reported nothing in the last 5 minutes. */
   memory?: NodeMemory | null
+  /** Host CPU and data-disk use from the last heartbeat; null when not connected (older panels omit it). */
+  usage?: NodeUsage | null
   /** "moving" while services are moved off, "offline" once out of service, "failed" when a move could not finish. */
   offline_state?: OfflineState | ''
   offline_error?: string
@@ -912,6 +914,17 @@ export interface PanelEndpoints {
 /** GET/PUT /nodes/panel-backends: panel origins ingress nodes forward to during a planned move. */
 export interface PanelBackends {
   backends: string[]
+}
+
+/** BerthNode.usage: live, not stored; trends come from polling. */
+export interface NodeUsage {
+  /** When the panel last heard from the node (panel clock). */
+  at: string
+  /** 1000 = one busy CPU; 0 when the agent cannot read CPU counters. */
+  cpu_used_milli: number
+  /** MiB as df counts it; 0 for an agent too old to report its disk size. */
+  disk_total_mb: number
+  disk_free_mb: number
 }
 
 /** One minute of a node's memory by owner, in MB (GET /nodes/{node}/metrics). */

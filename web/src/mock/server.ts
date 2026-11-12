@@ -23,7 +23,7 @@ import { MOCK_CNAME_TARGET, MOCK_INGRESS, mockDNS, mockDomainState, recheckMockD
 import { installStorageMock, storageMockView, resetStoragePreview } from './storage'
 import { d2Enabled, enableD2, installD2Mock } from './d2'
 import { certificateRecords } from './certificates'
-import { nodeMemoryAt, nodeMemorySeries } from './node-memory'
+import { nodeMemoryAt, nodeMemorySeries, nodeUsageAt } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import { NOTIFY_EVENTS } from '@/lib/types'
 import type { ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
@@ -1932,7 +1932,7 @@ on('GET', '/nodes', () => {
     }
   }
   const now = Math.floor(Date.now() / 60e3) * 60e3
-  return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)) })))
+  return list(F.nodes.map((n) => ({ ...n, memory: nodeMemoryAt(n, now, Math.round(now / 60e3)), usage: nodeUsageAt(n, Date.now()) })))
 })
 const ingressReadyAt = new Map<string, number>()
 // ?ingress=ok (default) finishes normally. 'activating-error' sticks in the activating phase

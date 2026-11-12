@@ -1,4 +1,4 @@
-import type { BerthNode, NodeMemory } from '@/lib/types'
+import type { BerthNode, NodeMemory, NodeUsage } from '@/lib/types'
 
 // Deterministic per-node memory: a slow wave on workloads, build bursts, a steady platform.
 const PROFILES: Record<string, { workloads: number; builds: number; panel: number; old?: boolean }> = {
@@ -44,4 +44,28 @@ export function nodeMemorySeries(n: BerthNode, since: number): NodeMemory[] {
     if (m) out.push(m)
   }
   return out
+}
+
+// Live CPU and disk per node (GET /nodes `usage`): tokyo-1 busy, tokyo-2 calm, home-nas near a
+// full disk, so every threshold colour shows.
+const USAGE: Record<string, { cpu: number; diskTotal: number; diskUsed: number }> = {
+  node_tokyo1: { cpu: 0.62, diskTotal: 160_000, diskUsed: 0.58 },
+  node_tokyo2: { cpu: 0.18, diskTotal: 80_000, diskUsed: 0.34 },
+  node_home: { cpu: 0.78, diskTotal: 1_900_000, diskUsed: 0.93 },
+}
+
+/** A heartbeat every 15 s whose CPU wobbles, so the page's rolling trend has something to draw. */
+export function nodeUsageAt(n: BerthNode, now: number): NodeUsage | null {
+  const p = USAGE[n.id]
+  if (!p || n.status !== 'online') return null
+  const beat = Math.floor(now / 15e3)
+  const wobble = Math.sin(beat / 2 + n.id.length) * 0.12 + Math.sin(beat * 1.7) * 0.05
+  const cpu = Math.min(0.99, Math.max(0.02, p.cpu + wobble))
+  const used = p.diskUsed + (beat % 40) * 0.0004
+  return {
+    at: new Date(beat * 15e3).toISOString(),
+    cpu_used_milli: Math.round(n.cpu_milli * cpu),
+    disk_total_mb: p.diskTotal,
+    disk_free_mb: Math.round(p.diskTotal * (1 - used)),
+  }
 }

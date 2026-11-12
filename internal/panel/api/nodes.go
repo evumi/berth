@@ -7,11 +7,18 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+// nodeUsageFresh is how long after the panel last heard from a node its heartbeat still shows
+// as live usage. Measured on the panel clock (LastSeen), never the agent's: a skewed agent clock
+// must not flicker or hide it. 45 s leaves room for heartbeat gaps a busy Docker daemon
+// stretches to 20-25 s, and still turns a stalled heartbeat loop on a live stream into null.
+const nodeUsageFresh = 45 * time.Second
 
 // nodeMemoryFresh is how old the newest node memory point may be to show as current.
 const nodeMemoryFresh = 5 * time.Minute
@@ -54,6 +61,29 @@ type nodeWithMemory struct {
 	// EdgeCache is the ingress node's response cache as of its last heartbeat
 	// (docs/EDGE-CACHE.md). Null when the node is not connected or reports none.
 	EdgeCache *agentsrv.EdgeCacheStatus `json:"edge_cache"`
+	// Usage is the host's CPU and disk use from the last heartbeat of the current connection.
+	// Null when the node is not connected or the panel has not heard from it for
+	// nodeUsageFresh.
+	Usage *nodeUsage `json:"usage"`
+}
+
+// nodeUsage is a node's live host usage. CPU and disk are not stored: history comes from
+// polling. At is when the panel last heard from the node (its clock, not the agent's).
+// DiskTotalMB 0 means an agent too old to report its disk size.
+type nodeUsage struct {
+	At           time.Time `json:"at"`
+	CPUUsedMilli int       `json:"cpu_used_milli"`
+	DiskTotalMB  int       `json:"disk_total_mb"`
+	DiskFreeMB   int       `json:"disk_free_mb"`
+}
+
+func toNodeUsage(h *agentpb.Heartbeat, seen time.Time) *nodeUsage {
+	return &nodeUsage{
+		At:           seen.UTC(),
+		CPUUsedMilli: max(0, int(h.GetCpuUsedMilli())),
+		DiskTotalMB:  max(0, int(h.GetDiskTotalMb())),
+		DiskFreeMB:   max(0, int(h.GetDiskFreeMb())),
+	}
 }
 
 // NodeControl is the live control stream view (*agentsrv.Registry).
@@ -88,6 +118,12 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 		if s.d.NodeEdgeCache != nil {
 			if c, ok := s.d.NodeEdgeCache.EdgeCacheStatus(n.ID); ok {
 				out[i].EdgeCache = &c
+			}
+		}
+		if s.d.EdgeAgents != nil {
+			fresh := !n.LastSeen.IsZero() && s.now().Sub(n.LastSeen) <= nodeUsageFresh
+			if hb, ok := s.d.EdgeAgents.LastHeartbeat(n.ID); ok && hb != nil && fresh {
+				out[i].Usage = toNodeUsage(hb, n.LastSeen)
 			}
 		}
 		if p, ok := latest[n.ID]; ok {

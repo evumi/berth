@@ -22,6 +22,7 @@ import { CodeBlock } from '@/components/code-block'
 import { NodeResourcePanel, resourceCPU, resourceMemory } from '@/components/resources'
 import { ConfirmDialog } from '@/components/confirm'
 import { NodeMemoryBar, NodeMemoryDialog } from '@/components/node-memory'
+import { NodeOverview, NodeUsageList } from '@/components/node-charts'
 import { OfflineReportDialog, OfflineStatus, PanelBackendsCard, TakeOfflineDialog } from '@/components/node-operations'
 import { canBringOnline, canTakeOffline } from '@/lib/node-ops'
 import { Badge } from '@/components/ui/badge'
@@ -226,19 +227,6 @@ function NodeWarnings({ nodes }: { nodes: BerthNode[] }) {
   )
 }
 
-/** A summary tile (the portal's `.sum` card). */
-function Sum({ icon, label, value }: { icon: React.ReactNode; label: string; value: React.ReactNode }) {
-  return (
-    <Card className="flex shrink-0 snap-start flex-col gap-0.5 px-4 py-3.5 max-sm:basis-[76%]">
-      <div className="flex items-center gap-1.5 text-sm font-medium text-subtitle [&_svg]:size-4 [&_svg]:text-description">
-        {icon}
-        {label}
-      </div>
-      <div className="mt-1 text-2xl font-medium tabular-nums text-title">{value}</div>
-    </Card>
-  )
-}
-
 function NodesPage() {
   const t = useT()
   const lang = useLang()
@@ -388,8 +376,6 @@ function NodesPage() {
 
   const forbidden = !me.platform_admin || (nodes.error instanceof ApiError && (nodes.error.status === 403 || nodes.error.status === 404))
   const items = nodes.data?.items ?? []
-  const online = items.filter((n) => n.status === 'online').length
-  const ingress = items.filter((n) => n.ingress).length
 
   return (
     <>
@@ -411,16 +397,8 @@ function NodesPage() {
         <ErrorState error={nodes.error} onRetry={() => nodes.refetch()} />
       ) : (
         <div className="flex flex-col gap-6">
-          {items.length > 0 && (
-            <div
-              className="-mx-4 flex snap-x snap-mandatory scroll-px-4 gap-2 overflow-x-auto px-4 scrollbar-none sm:mx-0 sm:grid sm:grid-cols-3 sm:gap-3 sm:overflow-visible sm:px-0"
-              data-testid="node-summary"
-            >
-              <Sum icon={<Server />} label={t.nav.nodes} value={`${items.length} ${t.nodes.summary.total}`} />
-              <Sum icon={<Activity />} label={t.nodeStatus.online} value={`${online} / ${items.length}`} />
-              <Sum icon={<Globe />} label={t.nodes.roles.ingress} value={`${ingress} ${t.nodes.summary.ingress}`} />
-            </div>
-          )}
+          {items.length > 0 && <NodeOverview nodes={items} />}
+          {items.length > 0 && <NodeUsageList nodes={items} onOpenMemory={setMemoryOf} />}
           <NodeResourcePanel />
           {items.length > 0 && <NodeWarnings nodes={items} />}
           {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}

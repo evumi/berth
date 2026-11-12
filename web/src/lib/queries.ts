@@ -76,6 +76,7 @@ export const qk = {
   panelBackends: ['nodes', 'panel-backends'] as const,
   panelMove: ['nodes', 'panel-move'] as const,
   nodeMetrics: (node: string, since: string) => ['nodes', node, 'metrics', since] as const,
+  nodeMetricsLastHour: (node: string) => ['nodes', node, 'metrics', 'last-hour'] as const,
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
@@ -218,6 +219,15 @@ export const q = {
   panelBackends: () => queryOptions({ queryKey: qk.panelBackends, queryFn: api.panelBackends }),
   nodeMetrics: (node: string, since: string) =>
     queryOptions({ queryKey: qk.nodeMetrics(node, since), queryFn: () => api.nodeMetrics(node, since), refetchInterval: 60_000 }),
+  // A sliding window: `since` is taken at each fetch, so a page left open keeps asking for one hour.
+  nodeMetricsLastHour: (node: string) =>
+    queryOptions({
+      queryKey: qk.nodeMetricsLastHour(node),
+      queryFn: () => api.nodeMetrics(node, new Date(Date.now() - 3600e3).toISOString()),
+      refetchInterval: 60_000,
+      // One series per node: a focus or remount within the minute reuses it.
+      staleTime: 55_000,
+    }),
   // Platform admins only. Polls fast while an upgrade runs and while the panel restarts itself
   // (requests fail until the new binary serves; the last good status stays in the cache).
   updates: () =>

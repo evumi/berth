@@ -1129,7 +1129,7 @@ readiness probes.
 
 A node is `{id, name, status, ingress, worker, builder, cordoned, arch, backend_ip, public_ip?, public_address, mesh_relayed, runsc,
 version, cpu_milli, memory_mb, external_allowlist, external_allowlist_error?, external_ports,
-edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory, control}` (`control`: the live control stream, `null` when the node is not connected: `{path: "mesh" | "public", remote_addr, dial_addr?, switch_error?}`; `path` is derived from the peer address of the live stream (inside the tailnet ranges → `mesh`), `remote_addr` is that address, `dial_addr` the panel address the agent dialed and `switch_error` why its last switch to the mesh address failed, both empty for older agents; docs/CONTROL-PLANE-OVER-MESH.md. `arch`: the agent's `GOARCH`, `""` for older agents; `public_ip`: what the agent detected: its `--public-ip`, a
+edge_proxy, edge_port?, warnings, last_seen, capacity_reported_at, created_at, memory, usage, control}` (`control`: the live control stream, `null` when the node is not connected: `{path: "mesh" | "public", remote_addr, dial_addr?, switch_error?}`; `path` is derived from the peer address of the live stream (inside the tailnet ranges → `mesh`), `remote_addr` is that address, `dial_addr` the panel address the agent dialed and `switch_error` why its last switch to the mesh address failed, both empty for older agents; docs/CONTROL-PLANE-OVER-MESH.md. `arch`: the agent's `GOARCH`, `""` for older agents; `public_ip`: what the agent detected: its `--public-ip`, a
 public interface address or the cloud metadata external IP, refreshed by heartbeats;
 `public_address`: the admin's override, `""` when unset; `external_*`: whether the agent enforces database external
 port allowlists, why not, and how many external ports it publishes; `edge_proxy`: an ingress
@@ -1143,6 +1143,14 @@ hostnames answer 503 there; the reason is appended), the forwarder's dataplane p
 answering (connections it carries stay open, route changes wait until it is back; the reason is
 appended), mesh traffic relayed through DERP, and gVisor (`runsc`) missing. Clients show them as they are
 and must not parse them.
+
+`usage` is the host's CPU and data-disk use from the last heartbeat of the node's live
+connection, `null` when it is not connected or the panel has not heard from it for 45 s (measured
+on the panel clock, `last_seen`, never the agent's): `{at, cpu_used_milli, disk_total_mb,
+disk_free_mb}` (`at`: the panel's time of that report; `cpu_used_milli`: 1000 = one busy CPU over
+the heartbeat interval, `0` when the agent cannot read CPU counters; disk in MiB as df counts it,
+`disk_total_mb: 0` for an agent too old to report its disk size).
+It is not stored: CPU and disk trends are what a client sees while polling the list.
 
 `memory` is the node's newest minute of node memory, `null` when it reported none in the last
 5 minutes. Node memory is `{at, detailed, total_mb, used_mb, workloads_mb, buildkit_mb, ingress_mb,
