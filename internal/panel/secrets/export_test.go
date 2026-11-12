@@ -119,6 +119,51 @@ func TestExportKDFIsBounded(t *testing.T) {
 	}
 }
 
+func TestExportDigestRequired(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	a := e.set(t, e.a, "", "TOKEN", "alpha-secret-token-value", false)
+	refs := []ExportRef{{Ref: "p/production/*/TOKEN", EnvironmentID: e.a.prod, VariableID: a.ID}}
+	if _, err := e.box.SealExport(ctx, e.db.Org(e.a.org), refs, testPass, testAPI, ""); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("sealed without a digest: %v", err)
+	}
+	env, err := e.box.SealExport(ctx, e.db.Org(e.a.org), refs, testPass, testAPI, testDigest)
+	must(t, err)
+	if _, err := OpenExport(ctx, env, testPass, testAPI, ""); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("opened without a digest: %v", err)
+	}
+	// An envelope sealed before the digest existed (no digest inside) counts as edited.
+	legacy := &Envelope{Alg: EnvelopeAlg, KDF: env.KDF}
+	key, err := deriveExportKey(ctx, testPass, env.KDF)
+	must(t, err)
+	aead, err := newAEAD(key)
+	must(t, err)
+	plain, _ := json.Marshal(map[string]any{"values": map[string]string{"p/production/*/TOKEN": "x"}})
+	legacy.Nonce, legacy.Ciphertext, err = seal(aead, plain, envelopeAAD(testAPI))
+	must(t, err)
+	if _, err := OpenExport(ctx, legacy, testPass, testAPI, testDigest); !errors.Is(err, ErrExportEdited) {
+		t.Fatalf("legacy envelope: %v", err)
+	}
+}
+
+func TestSealExportDerivesBeforeDecrypting(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for range cap(kdfSlots) {
+		kdfSlots <- struct{}{}
+	}
+	// The reference does not exist: decrypting first would answer not found.
+	_, err := e.box.SealExport(cancelled, e.db.Org(e.a.org), []ExportRef{{Ref: "x", EnvironmentID: e.a.prod, VariableID: "var_missing"}}, testPass, testAPI, testDigest)
+	for range cap(kdfSlots) {
+		<-kdfSlots
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("decrypted before waiting for a slot: %v", err)
+	}
+}
+
 func TestSealExportRefusesPlatformVariables(t *testing.T) {
 	ctx := context.Background()
 	e := setup(t)

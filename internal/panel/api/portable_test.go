@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -375,7 +377,7 @@ func TestTransferBearerScopes(t *testing.T) {
 		if strings.Contains(en.Meta, secretA) || strings.Contains(en.Meta, secretB) {
 			t.Fatal("audit leaked a value")
 		}
-		planned = planned || en.Action == "org.import_planned" && strings.Contains(en.Meta, `"sealed_count":2`)
+		planned = planned || en.Action == "org.import_planned" && strings.Contains(en.Meta, `"sealed_count":2`) && strings.Contains(en.Meta, `"compared_variable_ids":[`) && strings.Contains(en.Meta, w.variable)
 	}
 	if !planned {
 		for _, en := range entries {
@@ -400,7 +402,7 @@ func TestImportRefusesValuesForEditedSettings(t *testing.T) {
 	edited, _ := json.Marshal(doc)
 	other := newOrg(t, w.owner, "Target")
 	res := w.owner.do("POST", "/orgs/"+other+"/import?dry_run=1", map[string]any{"document_text": string(edited), "passphrase": exportPassphrase})
-	if res.status != 422 || !strings.Contains(string(res.body), "changed after it was exported") {
+	if res.status != 422 || !strings.Contains(string(res.body), "changed after it was exported") || !strings.Contains(string(res.body), "re-export the file") {
 		t.Fatalf("%d %s", res.status, res.body)
 	}
 	// Without the passphrase the settings import (and show what they are), values do not.
@@ -554,4 +556,77 @@ func TestImportLimitsValuesAndDropsUnknownRegions(t *testing.T) {
 	if !found || len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0].Message, "mars-1") {
 		t.Fatalf("regions %+v %+v", out.Items, out.Warnings)
 	}
+}
+
+func TestKDFErrorIsRetryable(t *testing.T) {
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		var e *Error
+		if !errors.As(kdfError(fmt.Errorf("derive: %w", err)), &e) || e.Status != 503 || e.Code != codeUnavailable {
+			t.Fatalf("%v: %v", err, e)
+		}
+	}
+	if other := errors.New("x"); kdfError(other) != other {
+		t.Fatal("other errors pass through")
+	}
+}
+
+func TestReimportActionsServiceUnchanged(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
+	svc := &core.Service{ProjectID: w.project, Slug: "ci-built", Name: "ci-built", Port: 8080,
+		Source: core.Source{Type: core.SourceGit, RepoURL: "https://github.com/acme/ci-built", Branch: "main", GitHubRepoID: 7},
+		Build:  core.Build{Executor: core.BuildExecutorActions, Actions: &core.ActionsBuild{ImageRepository: "ghcr.io/acme/ci-built"}}}
+	svc.Defaults()
+	must(t, normalizeBuild(svc))
+	must(t, os.CreateService(ctx, svc))
+	doc, _ := exportDoc(t, w.owner, w.orgA, map[string]any{"service_ids": []string{svc.ID}})
+	if got := docService(t, doc, "ci-built"); got.Build.Executor != core.BuildExecutorActions {
+		t.Fatalf("build %+v", got.Build)
+	}
+	plan := importDoc(t, w.owner, w.orgA, 200, map[string]any{"document": doc}, true)
+	if it := plan.find(t, "service", "ci-built"); it.Status != statusUnchanged {
+		t.Fatalf("unchanged re-import %+v", it)
+	}
+	docService(t, doc, "ci-built").Replicas = 2
+	over := importDoc(t, w.owner, w.orgA, 200, map[string]any{"document": doc, "conflict": "overwrite"}, false)
+	if it := over.find(t, "service", "ci-built"); it.Action != actionUpdate {
+		t.Fatalf("overwrite %+v", it)
+	}
+	got, err := os.Service(ctx, svc.ID)
+	must(t, err)
+	if got.Replicas != 2 || got.Source.GitHubRepoID != 7 || got.Build.Executor != core.BuildExecutorActions {
+		t.Fatalf("after overwrite %+v", got)
+	}
+	// A renamed copy in the same org keeps the repository the Actions build needs.
+	docService(t, doc, "ci-built").Replicas = 3
+	ren := importDoc(t, w.owner, w.orgA, 200, map[string]any{"document": doc, "conflict": "rename"}, false)
+	it := ren.find(t, "service", "ci-built")
+	if it.Action != actionRename {
+		t.Fatalf("rename %+v", it)
+	}
+	cp, err := os.Service(ctx, it.ID)
+	must(t, err)
+	if cp.Source.GitHubRepoID != 7 || cp.Build.Executor != core.BuildExecutorActions {
+		t.Fatalf("renamed copy %+v", cp.Source)
+	}
+}
+
+func TestExportRefusesFilesImportWouldRefuse(t *testing.T) {
+	h := newHarness(t)
+	w := setupWorld(t, h)
+	ctx := context.Background()
+	big := strings.Repeat("v", 60_000)
+	for i := range 80 {
+		v := &core.Variable{OrgID: w.orgA, ProjectID: w.project, EnvironmentID: w.prod, Key: fmt.Sprintf("BIG_%d", i)}
+		must(t, h.box.EncryptVariable(ctx, v, []byte(big)))
+		must(t, h.db.Org(w.orgA).SetVariable(ctx, v))
+	}
+	r := w.owner.do("POST", "/orgs/"+w.orgA+"/export", map[string]any{"project_ids": []string{w.project}, "include_values": true, "passphrase": exportPassphrase})
+	if r.status != 422 || !strings.Contains(string(r.body), "export one project at a time, or without values") {
+		t.Fatalf("%d %.300s", r.status, r.body)
+	}
+	// Names alone still fit.
+	exportDoc(t, w.owner, w.orgA, map[string]any{"project_ids": []string{w.project}})
 }

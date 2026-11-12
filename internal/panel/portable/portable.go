@@ -367,23 +367,24 @@ func (d *Document) Validate() error {
 // Digest is the SHA-256 of the document's settings: everything but metadata and the secrets
 // envelope, in a canonical encoding (sorted keys). The envelope seals it with the values, so
 // values are only ever attached to the settings they were exported with.
-func (d *Document) Digest() string {
+// An encoding failure is an error, never an empty digest that could match another one.
+func (d *Document) Digest() (string, error) {
 	c := *d
 	c.Metadata, c.Secrets = Metadata{}, nil
 	j, err := json.Marshal(c)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("digest: %w", err)
 	}
 	var v any
 	if err := json.Unmarshal(j, &v); err != nil {
-		return ""
+		return "", fmt.Errorf("digest: %w", err)
 	}
 	canon, err := json.Marshal(v) // maps marshal with sorted keys
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("digest: %w", err)
 	}
 	sum := sha256.Sum256(canon)
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // Marshal encodes d as indented JSON or as YAML.

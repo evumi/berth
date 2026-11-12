@@ -59,11 +59,19 @@ func TestParse(t *testing.T) {
 		t.Fatal(err)
 	}
 	d3.Metadata.Scope = "org"
-	if d.Digest() == "" || d.Digest() != d2.Digest() || d.Digest() != d3.Digest() {
+	digest := func(d *Document) string {
+		t.Helper()
+		s, err := d.Digest()
+		if err != nil || s == "" {
+			t.Fatalf("digest %q %v", s, err)
+		}
+		return s
+	}
+	if digest(d) != digest(d2) || digest(d) != digest(d3) {
 		t.Fatal("digest changed in a round trip")
 	}
 	d3.Projects[0].Services[0].Source.Image = "evil"
-	if d3.Digest() == d.Digest() {
+	if digest(d3) == digest(d) {
 		t.Fatal("digest ignores the image")
 	}
 	if d.Projects[0].Protection == nil || !d.Projects[0].Protection.Previews {

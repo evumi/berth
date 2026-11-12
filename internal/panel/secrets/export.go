@@ -99,6 +99,23 @@ func (b *Box) SealExport(ctx context.Context, os store.OrgStore, refs []ExportRe
 	if len(refs) > MaxEnvelopeValues {
 		return nil, fmt.Errorf("at most %d variables per export: %w", MaxEnvelopeValues, core.ErrInvalid)
 	}
+	if digest == "" {
+		return nil, fmt.Errorf("secrets: export digest required: %w", core.ErrInvalid)
+	}
+	// The key first: a request queued for a KDF slot holds no plaintext while it waits.
+	env := &Envelope{Alg: EnvelopeAlg, KDF: KDF{Name: "scrypt", N: exportScryptN, R: exportScryptR, P: exportScryptP, Salt: make([]byte, 16)}}
+	if _, err := rand.Read(env.KDF.Salt); err != nil {
+		return nil, fmt.Errorf("secrets: salt: %w", err)
+	}
+	key, err := deriveExportKey(ctx, passphrase, env.KDF)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(key)
+	a, err := newAEAD(key)
+	if err != nil {
+		return nil, err
+	}
 	byEnv := map[string][]ExportRef{}
 	var order []string
 	for _, r := range refs {
@@ -162,19 +179,6 @@ func (b *Box) SealExport(ctx context.Context, os store.OrgStore, refs []ExportRe
 		return nil, err
 	}
 	defer clear(plain)
-	env := &Envelope{Alg: EnvelopeAlg, KDF: KDF{Name: "scrypt", N: exportScryptN, R: exportScryptR, P: exportScryptP, Salt: make([]byte, 16)}}
-	if _, err := rand.Read(env.KDF.Salt); err != nil {
-		return nil, fmt.Errorf("secrets: salt: %w", err)
-	}
-	key, err := deriveExportKey(ctx, passphrase, env.KDF)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(key)
-	a, err := newAEAD(key)
-	if err != nil {
-		return nil, err
-	}
 	env.Nonce, env.Ciphertext, err = seal(a, plain, envelopeAAD(apiVersion))
 	if err != nil {
 		return nil, err
@@ -216,6 +220,9 @@ type OpenedExport struct {
 func OpenExport(ctx context.Context, env *Envelope, passphrase, apiVersion, digest string) (*OpenedExport, error) {
 	if env == nil || env.Alg != EnvelopeAlg {
 		return nil, fmt.Errorf("unsupported secrets envelope: %w", core.ErrInvalid)
+	}
+	if digest == "" {
+		return nil, fmt.Errorf("secrets: export digest required: %w", core.ErrInvalid)
 	}
 	if err := ValidPassphrase(passphrase); err != nil {
 		return nil, err

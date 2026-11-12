@@ -15,6 +15,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/portable"
 	"github.com/evumi/berth/internal/panel/secrets"
@@ -71,6 +72,16 @@ func (s *server) rateLimitSecrets(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// kdfError maps a key derivation that ended with its request (cancelled, or queued past the
+// deadline for one of the few KDF slots) to a retryable answer instead of an internal error.
+func kdfError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable,
+			Message: "the passphrase key derivation did not finish before the request ended; try again"}
+	}
+	return err
 }
 
 func portableError(err error) error {
@@ -139,14 +150,30 @@ func (s *server) exportOrg(w http.ResponseWriter, r *http.Request) {
 		if !s.rateLimitSecrets(w, r) {
 			return
 		}
-		if doc.Secrets, err = sealer.SealExport(ctx, os, refs, req.Passphrase, portable.APIVersion, doc.Digest()); err != nil {
+		digest, err := doc.Digest()
+		if err != nil {
 			s.writeError(w, r, err)
+			return
+		}
+		if doc.Secrets, err = sealer.SealExport(ctx, os, refs, req.Passphrase, portable.APIVersion, digest); err != nil {
+			s.writeError(w, r, kdfError(err))
 			return
 		}
 	}
 	body, err := portable.Marshal(doc, req.Format)
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	// Never hand out a file the import would refuse (size, counts): sealed values grow by a
+	// third as base64.
+	if _, err := portable.Parse(body); err != nil {
+		msg := err.Error()
+		var pe *portable.Error
+		if errors.As(err, &pe) {
+			msg = pe.Error()
+		}
+		s.writeError(w, r, invalid("", "this export could not be imported ("+msg+"); export one project at a time, or without values"))
 		return
 	}
 	services, variables := 0, 0
@@ -323,10 +350,18 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		if !s.rateLimitSecrets(w, r) {
 			return
 		}
-		if opened, err = secrets.OpenExport(ctx, doc.Secrets, req.Passphrase, doc.APIVersion, doc.Digest()); err != nil {
+		digest, err := doc.Digest()
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if opened, err = secrets.OpenExport(ctx, doc.Secrets, req.Passphrase, doc.APIVersion, digest); err != nil {
 			switch {
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+				err = kdfError(err)
 			case errors.Is(err, secrets.ErrExportEdited):
-				err = invalid("document", "the file's settings were changed after it was exported, so its encrypted values cannot be used; export it again, or import it without the passphrase")
+				// Also what a file sealed before the digest existed gets.
+				err = invalid("document", "the file's settings were changed after it was exported, or it was exported by an older Berth, so its encrypted values cannot be used; re-export the file, or import it without the passphrase")
 			case errors.Is(err, core.ErrInvalid):
 				err = invalid("passphrase", "the passphrase is wrong or the secrets block is damaged")
 			}
@@ -402,7 +437,9 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		"conflicts": view.Summary.Conflict, "skipped": view.Summary.Skipped, "sealed_mode": values, "sealed_count": opened.Len()}
 	if dry {
 		if opened != nil {
-			// A plan that opened an envelope compared values: recorded like a reveal, counts only.
+			// A plan that opened an envelope compared values: recorded like a reveal, with the
+			// compared variables' ids (never their values).
+			meta["compared_variable_ids"] = nonNil(im.compared)
 			s.audit(r, os, "org.import_planned", "org:"+os.OrgID(), meta)
 		}
 	} else {
@@ -465,7 +502,9 @@ type importer struct {
 	routes        bool
 	closePreviews []string
 	varsWritten   int
-	audits        []importAudit
+	// compared lists the variables whose stored values a plan compared with sealed ones.
+	compared []string
+	audits   []importAudit
 }
 
 type importAudit struct {
@@ -476,7 +515,7 @@ type importAudit struct {
 func (im *importer) reset(tx store.Store) {
 	im.tx, im.os = tx, tx.Org(im.orgID)
 	im.items, im.warnings, im.hosts, im.regions = nil, nil, nil, nil
-	im.routes, im.closePreviews, im.varsWritten, im.audits = false, nil, 0, nil
+	im.routes, im.closePreviews, im.varsWritten, im.audits, im.compared = false, nil, 0, nil, nil
 }
 
 func (im *importer) add(it planItem) *planItem {
@@ -1071,6 +1110,11 @@ func (im *importer) planService(ctx context.Context, dp *portable.Project, ds *p
 		}
 		taken[slug] = true
 		it.Status, it.Action, it.Target = statusUpdate, actionRename, slug
+		// A copy of a service of this org may keep its GitHub App repository (an Actions build
+		// needs it); the file never carries one.
+		if want.Source.Type == cur.Source.Type && cur.Source.GitHubRepoID != 0 && github.SameRepoURL(want.Source.RepoURL, cur.Source.RepoURL) {
+			want.Source.GitHubRepoID, want.Source.RepoURL = cur.Source.GitHubRepoID, cur.Source.RepoURL
+		}
 		sp.cur = nil
 		return create(slug, renamedName(ds.Name, slug))
 	case im.policy != policyOverwrite:
@@ -1166,6 +1210,7 @@ func (im *importer) variables(ctx context.Context, dp *portable.Project, e *port
 			it.Changes = append(it.Changes, "build_time")
 		}
 		if has {
+			im.compared = append(im.compared, old.ID)
 			same, err := im.values.ImportedEqual(ctx, im.opened, ref, old)
 			if err != nil {
 				return err
