@@ -56,7 +56,12 @@ for (const theme of ['light', 'dark']) test(`flat content regions and bucket ali
       await expect(page.getByRole('main')).toBeVisible()
       await page.waitForLoadState('networkidle')
       const header = page.getByRole('banner')
-      await expect(header.getByRole('button', { name: /切换团队|切换项目|切换服务/ })).toHaveCount(0)
+      // Team switching lives in the sidebar; only service pages carry project/service switchers,
+      // inside the header breadcrumb, which shows from md up (below that the back link does it).
+      const switchers = /切换团队|切换项目|切换服务/
+      const crumbs = width >= 768 && path.startsWith('services/') ? 2 : 0
+      await expect(header.getByRole('button', { name: switchers })).toHaveCount(crumbs)
+      await expect(header.getByRole('navigation', { name: zh.nav.breadcrumb }).getByRole('button', { name: switchers })).toHaveCount(crumbs)
       expect(await header.evaluate((el) => getComputedStyle(el).borderBottomWidth)).toBe('0px')
       if (path.endsWith('/storage')) {
         const toolbar = page.getByTestId('bucket-toolbar')

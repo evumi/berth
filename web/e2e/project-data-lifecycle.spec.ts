@@ -1,4 +1,5 @@
 import {test,expect} from '@playwright/test'
+import {en} from '../src/i18n/en'
 test.beforeEach(async({page})=>{await page.addInitScript(()=>localStorage.setItem('berth_lang','en'))})
 test('saved variables reveal individually, hide, and clear when the tab becomes hidden',async({page})=>{
  await page.goto('/o/org_harbor/services/svc_web/variables?mock=in')
@@ -74,9 +75,9 @@ test('database members can read SQL but cannot enable writes',async({page})=>{
 })
 test('archived preview only resumes after explicit recreation',async({page})=>{
  await page.goto('/o/org_harbor/projects/prj_shop?mock=in&preview=archived&env=env_shop_pr38')
- await expect(page.getByText('Reclaimed — resume with fresh data',{exact:true})).toBeVisible()
- await page.getByRole('button',{name:'Recreate',exact:true}).click()
- await expect(page.getByText('Reclaimed — resume with fresh data',{exact:true})).toHaveCount(0)
+ await expect(page.getByText(en.preview.archivedTitle,{exact:true})).toBeVisible()
+ await page.getByRole('button',{name:en.preview.resume,exact:true}).click()
+ await expect(page.getByText(en.preview.archivedTitle,{exact:true})).toHaveCount(0)
 })
 
 test('database tabs support arrow keys and interrupted writes retain a warning', async ({ page }) => {

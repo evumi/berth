@@ -1,11 +1,12 @@
 import { expect, test, type Page } from '@playwright/test'
 import { en } from '../src/i18n/en'
-import { selectOption } from './select'
 
 const ORG = '/o/org_harbor'
 const KV = `${ORG}/projects/prj_shop/kv`
 const nav = (page: Page) => page.getByRole('navigation', { name: en.common.pagination.label })
 const next = (page: Page) => nav(page).getByRole('button', { name: en.common.pagination.next, exact: true })
+// Capability data is scoped to production or the shared preview scope, not to each environment.
+const previewScope = (page: Page) => page.getByRole('radiogroup', { name: 'Capability resource scope' }).getByRole('radio', { name: 'Preview', exact: true })
 const previous = (page: Page) => nav(page).getByRole('button', { name: en.common.pagination.previous, exact: true })
 
 // Override only the list API in the existing mock app, including delayed and empty cursor batches.
@@ -62,7 +63,7 @@ test('KV renders one fixed-size page and supports cached previous, prefix and en
   await page.getByRole('textbox', { name: en.kv.search }).fill('')
   await expect(rows).toHaveCount(50)
   await next(page).click()
-  await selectOption(page.getByRole('combobox', { name: /Environment/, exact: true }), 'env_shop_pr42')
+  await previewScope(page).click()
   await expect(page.getByText('preview-key', { exact: true })).toBeVisible()
   await expect(nav(page)).toContainText('Page 1')
   await expect(previous(page)).toBeDisabled()
@@ -134,7 +135,7 @@ test('KV late next-page response cannot change a new prefix or environment', asy
   await expect(nav(page)).toContainText('Page 1')
   await expect(page.getByText('fresh:match', { exact: true })).toBeVisible()
   await expect(page.getByText('second-key', { exact: true })).toHaveCount(0)
-  await selectOption(page.getByRole('combobox', { name: /Environment/, exact: true }), 'env_shop_pr42')
+  await previewScope(page).click()
   await expect(page.getByText('preview-key', { exact: true })).toBeVisible()
   await expect(nav(page)).toContainText('Page 1')
 })

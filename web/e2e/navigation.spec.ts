@@ -50,10 +50,20 @@ test('team switching belongs to the sidebar and mobile drawer, with no header sc
     for (const path of [ORG, `${ORG}/settings`, `${ORG}/projects/prj_shop`, `${ORG}/services/svc_web`]) {
       await page.goto(path)
       const header = page.getByRole('banner')
-      for (const name of [zh.nav.scope, zh.nav.switchOrg, zh.nav.switchProject, zh.nav.switchService]) {
+      for (const name of [zh.nav.scope, zh.nav.switchOrg]) {
         await expect(header.getByRole('button', { name: new RegExp(name), includeHidden: true })).toHaveCount(0)
       }
-      await expect(header.getByRole('link', { name: /港湾科技|在线商城|web/, includeHidden: true })).toHaveCount(0)
+      await expect(header.getByRole('link', { name: '港湾科技', includeHidden: true })).toHaveCount(0)
+      // Service pages keep project and sibling services one click away in a header breadcrumb
+      // (from md up); no other page puts a project or service scope in the header.
+      const crumbs = header.getByRole('navigation', { name: zh.nav.breadcrumb, includeHidden: true })
+      const onService = path.includes('/services/')
+      for (const name of [zh.nav.switchProject, zh.nav.switchService]) {
+        await expect(header.getByRole('button', { name: new RegExp(name), includeHidden: true })).toHaveCount(onService ? 1 : 0)
+        await expect(crumbs.getByRole('button', { name: new RegExp(name), includeHidden: true })).toHaveCount(onService ? 1 : 0)
+      }
+      await expect(header.getByRole('link', { name: /在线商城|web/, includeHidden: true })).toHaveCount(onService ? 2 : 0)
+      if (onService) await (width >= 768 ? expect(crumbs).toBeVisible() : expect(crumbs).toBeHidden())
       if (width < 640) {
         await page.getByRole('button', { name: zh.nav.menu }).click()
         const teams = page.getByRole('dialog').getByRole('region', { name: zh.nav.switchOrg })
@@ -118,7 +128,8 @@ test('scope team selection loads only that team without navigating and recovers 
   await team.click()
   await expect(page).toHaveURL(new RegExp(`${ORG}/services/svc_web/logs$`))
   await expect(team).toHaveAttribute('aria-current', 'true')
-  await expect(popover.getByText(zh.common.loading, { exact: true })).toBeVisible()
+  // Loading is a skeleton list announced as a status, not visible text.
+  await expect(popover.getByRole('status', { name: zh.common.loading, exact: true })).toBeVisible()
   await expect(popover.getByRole('link', { name: '在线商城', exact: true })).toHaveCount(0)
   await expect(popover.getByRole('link', { name: 'web', exact: true })).toHaveCount(0)
   await expect(popover.getByRole('link', { name: zh.nav.allProjects, exact: true })).toHaveAttribute('href', '/o/org_side')
@@ -475,10 +486,10 @@ test.describe('project tabs follow the URL', () => {
 
   test('capability tabs follow the capabilities, in order', async ({ page }) => {
     const names = async () => (await tabs(page).locator(':scope > a.scope-link, :scope > div > button.scope-link').allTextContents()).map((s) => s.trim())
-    // prj_shop: KV, queues and alarms.
+    // prj_shop: KV, queues and alarms, storage and analytics.
     await page.goto(`${ORG}/projects/prj_shop`)
     await expect(tabs(page).getByRole('link', { name: zh.nav.kv })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.analytics, zh.nav.settings])
 
     // Turning on alarms alone adds Queues (which hosts them).
     await page.goto(`${ORG}/projects/prj_internal/settings/capabilities`)
@@ -490,7 +501,7 @@ test.describe('project tabs follow the URL', () => {
     await page.goto(`${ORG}/projects/prj_shop/settings/capabilities`)
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
     await expect(tabs(page).getByRole('link', { name: zh.nav.cron })).toBeVisible()
-    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.settings])
+    expect(await names()).toEqual([zh.nav.services, zh.nav.previews, zh.nav.config, zh.nav.cron, zh.nav.kv, zh.nav.queues, zh.nav.storage, zh.nav.analytics, zh.nav.settings])
 
     // Off again: the tab goes, the route stays and explains how to turn it on.
     await page.getByRole('switch', { name: zh.caps.names.cron }).click()
@@ -633,8 +644,9 @@ test.describe('KV page', () => {
 
   test('each environment has its own keys, and the snippets switch', async ({ page }) => {
     await page.goto(`${ORG}/projects/prj_shop/kv`)
-    await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
-    await expect(page).toHaveURL(/env=env_shop_pr42/)
+    // Capability data has two scopes, production and the previews' shared one.
+    await page.getByRole('radiogroup', { name: '能力资源环境' }).getByRole('radio', { name: '预览环境', exact: true }).click()
+    await expect(page).toHaveURL(/env=preview/)
     await expect(page.getByTestId('kv-keys').getByText('session:pr42a')).toBeVisible()
     await expect(page.getByTestId('kv-keys').getByText('cache:product:1001')).toHaveCount(0)
     await page.getByRole('tab', { name: '连接', exact: true }).click()

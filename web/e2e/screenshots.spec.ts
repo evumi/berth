@@ -1,5 +1,6 @@
 import { selectOption } from './select'
 import { test, expect, type Page } from '@playwright/test'
+import { zh } from '../src/i18n/zh'
 
 // Each case owns its page/mock state and writes a distinct screenshot path.
 test.describe.configure({ mode: 'parallel' })
@@ -202,7 +203,10 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.getByRole('button', { name: '检查改动' }).click()
         const dialog = page.getByRole('dialog')
         await expect(dialog.getByTestId('config-diff')).toBeVisible()
-        await expect(dialog.getByText('maintenance', { exact: true })).toBeVisible()
+        // The paths list, not the line diff, whose lazily highlighted tokens also contain the key.
+        const maintenance = dialog.getByTestId('config-diff-paths').getByRole('listitem').filter({ hasText: '/maintenance' })
+        await expect(maintenance).toHaveCount(1)
+        await expect(maintenance).toHaveAttribute('data-kind', 'added')
         await shot(page, n('41-config-diff'), false)
         if (darkOnly) return
         await dialog.getByRole('button', { name: '保存为版本 5' }).click()
@@ -560,12 +564,14 @@ for (const [vp, size] of Object.entries(viewports)) {
         if (darkOnly) return
         await page.getByRole('button', { name: /Vaultwarden/ }).click()
         const dialog = page.getByRole('dialog')
-        await expect(dialog.getByText('自动生成密码')).toBeVisible()
+        // Vaultwarden's admin token is optional and left empty (the /admin page stays off), so nothing is generated.
+        await expect(dialog.getByRole('textbox', { name: 'ADMIN_TOKEN' })).toHaveValue('')
+        await expect(dialog.getByText('自动生成密码')).toHaveCount(0)
         await dialog.getByLabel(/DOMAIN/).fill('https://vault.harbor.dev')
         await shot(page, n('21b-template-install'), false)
         await dialog.getByRole('button', { name: '查看将创建的内容' }).click()
         await expect(dialog.getByText('将创建这些服务（1 个）')).toBeVisible()
-        expect((await mockRequest(page, 'POST', /\/templates\/vaultwarden$/)).body).toEqual({ variables: { DOMAIN: 'https://vault.harbor.dev', SIGNUPS_ALLOWED: 'false' } })
+        expect((await mockRequest(page, 'POST', /\/templates\/vaultwarden$/)).body).toEqual({ variables: { DOMAIN: 'https://vault.harbor.dev', SIGNUPS_ALLOWED: 'false' }, databases: {} })
         await shot(page, n('21c-template-plan'), false)
         await dialog.getByRole('button', { name: '创建' }).click()
         await expect(page.getByText('已从模板创建 Vaultwarden', { exact: false })).toBeVisible()
@@ -573,6 +579,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.goto(`${ORG}/projects/prj_shop/templates`)
         await page.getByRole('button', { name: /VaultS3/ }).click()
         await expect(page.getByRole('dialog').getByText('VAULTS3_SECRET_KEY')).toBeVisible()
+        await expect(page.getByRole('dialog').getByText('自动生成密码')).toBeVisible()
         await shot(page, n('21d-template-vaults3'), false)
       })
 
@@ -649,14 +656,11 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.getByTestId('db-password').getByRole('button', { name: '显示 访问令牌' }).click()
         await mockRequest(page, 'POST', /\/connection\/reveal$/)
         await expect(page.getByTestId('db-password').locator('[data-secret=shown]')).toHaveText(/^eyJhbGciOiJFZERTQSIs/)
-        // External access: the public URL is plain http, nothing to reveal.
+        // External access is TLS-only and libSQL has no TLS listener, so it cannot be turned on.
         const ext = page.getByTestId('db-external')
-        await ext.getByRole('switch', { name: '开启外部访问' }).click()
-        await ext.getByRole('button', { name: '保存' }).click()
-        await page.getByRole('button', { name: '保存并重建' }).click()
-        await expect(ext.getByTestId('db-external-url').getByText(/^http:\/\/198\.51\.100\.20:2\d{4}$/)).toBeVisible()
-        await expect(ext.getByRole('button', { name: '显示 外部连接 URL' })).toHaveCount(0)
-        await expect(page.getByText('已保存', { exact: true })).toHaveCount(0, { timeout: 15_000 })
+        await expect(ext.getByRole('switch', { name: '开启外部访问' })).toBeDisabled()
+        await expect(ext.getByText(zh.dbConn.tlsUnsupported, { exact: true })).toBeVisible()
+        await expect(ext.getByTestId('db-external-url')).toHaveCount(0)
         await shot(page, n('24f-database-libsql-external'))
         if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '备份', exact: true }).click()
@@ -671,7 +675,8 @@ for (const [vp, size] of Object.entries(viewports)) {
         const internal = page.getByTestId('db-internal')
         await expect(internal.getByText('postgres://app:••••••••@main-db:5432/app?sslmode=disable', { exact: true })).toBeVisible()
         await expect(page.getByTestId('db-external-host').getByText('198.51.100.20', { exact: true })).toBeVisible()
-        await expect(page.getByText('postgres://app:••••••••@198.51.100.20:23817/app?sslmode=disable', { exact: true })).toBeVisible()
+        // External access is always TLS; the default self-signed CA is verified with the downloaded ca.pem.
+        await expect(page.getByText('postgres://app:••••••••@198.51.100.20:23817/app?sslmode=verify-full&sslrootcert=ca.pem', { exact: true })).toBeVisible()
         await expect(page.getByRole('link', { name: '域名' })).toHaveCount(0)
         await shot(page, n('24-database-connection'))
         if (!darkOnly) {
@@ -717,7 +722,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(ext.getByText('不是有效的 IP 或 CIDR')).toBeVisible()
         await expect(ext.getByRole('button', { name: '保存' })).toBeDisabled()
         await ext.getByLabel('允许的 IP 段 3').fill('198.51.100.7')
-        await expect(ext.getByText('开关或端口变更会重建数据库，短暂停机。')).toBeVisible()
+        await expect(ext.getByText(zh.dbConn.warnRecreate)).toBeVisible()
         await ext.getByRole('button', { name: '保存' }).click()
         await expect(page.getByRole('dialog')).toBeVisible()
         await shot(page, n('24c-database-external-confirm'), false)
@@ -726,8 +731,9 @@ for (const [vp, size] of Object.entries(viewports)) {
           enabled: true,
           port: 25432,
           allow_cidrs: ['203.0.113.0/24', '2001:db8:42::/48', '198.51.100.7'],
+          tls_issuer: 'self_signed',
         })
-        await expect(ext.getByText('postgres://app:••••••••@198.51.100.20:25432/app?sslmode=disable', { exact: true })).toBeVisible()
+        await expect(ext.getByText('postgres://app:••••••••@198.51.100.20:25432/app?sslmode=verify-full&sslrootcert=ca.pem', { exact: true })).toBeVisible()
         await expect(ext.getByText('已排队重新部署数据库，几秒钟后生效')).toBeVisible()
         // Turning it off also recreates the database; the address goes away.
         await ext.getByRole('switch', { name: '开启外部访问' }).click()
@@ -761,11 +767,21 @@ for (const [vp, size] of Object.entries(viewports)) {
           await dialog.getByRole('switch', { name: '全部事件' }).click()
           await dialog.getByRole('checkbox', { name: '节点离线' }).check()
           await shot(page, n('26b-notification-add'), false)
+          // The channels the page loaded, read before saving so the comparison does not depend on positions.
+          const fixtureIds: string[] = await page.evaluate(async () => {
+            const { notifications } = await import(/* @vite-ignore */ '/src/mock/fixtures.ts' as string)
+            return notifications.items.map((c: { id: string }) => c.id)
+          })
           await dialog.getByRole('button', { name: '保存' }).click()
           const put = await mockRequest(page, 'PUT', /\/notifications$/)
-          // Existing channels go back without secrets (kept server side); the new one carries its token.
-          expect(put.body.items.slice(0, 3).every((c: any) => !('url' in c) && !('bot_token' in c))).toBe(true)
-          expect(put.body.items[3]).toMatchObject({ kind: 'telegram', target: '@harbor_ops', bot_token: '123456:ABCDEF-secret-token', events: ['deployment.failed', 'node.offline'] })
+          // Every existing channel goes back, without secrets (kept server side); the new one carries its token.
+          expect(put.body.items).toHaveLength(fixtureIds.length + 1)
+          const added = put.body.items.filter((c: any) => c.target === '@harbor_ops')
+          expect(added).toHaveLength(1)
+          const existing = put.body.items.filter((c: any) => c.target !== '@harbor_ops')
+          expect(existing.map((c: any) => c.id).sort()).toEqual([...fixtureIds].sort())
+          expect(existing.every((c: any) => !('url' in c) && !('bot_token' in c))).toBe(true)
+          expect(added[0]).toMatchObject({ kind: 'telegram', target: '@harbor_ops', bot_token: '123456:ABCDEF-secret-token', events: ['deployment.failed', 'node.offline'] })
           await expect(page.getByText('@harbor_ops')).toBeVisible()
           await expect(page.getByText('ABCDEF-secret-token')).toHaveCount(0)
         }
@@ -781,7 +797,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await prep(page, theme)
         await page.goto(`${ORG}/services/svc_web?quota=full`)
         await page.getByRole('button', { name: '重新构建' }).click()
-        await expect(page.getByText('没法部署 web：团队的服务一共要用 34816 MB 内存，上限是 32768 MB。', { exact: false })).toBeVisible()
+        await expect(page.getByText(zh.quota.errors.deployMemory('web', 34816, 32768), { exact: false })).toBeVisible()
         await shot(page, n('28-quota-error'), false)
       })
 
@@ -1087,7 +1103,9 @@ for (const [vp, size] of Object.entries(viewports)) {
           await shot(page, s('60-cron-new'), false)
           if (darkOnly) return
           await page.keyboard.press('Escape')
-          await selectOption(page.getByRole('combobox', { name: /环境|Environment/, exact: true }), 'env_shop_pr42')
+          // Capability data is scoped to production or the previews' shared scope.
+          await page.getByRole('radiogroup', { name: lang === 'zh' ? '能力资源环境' : 'Capability resource scope' })
+            .getByRole('radio', { name: lang === 'zh' ? '预览环境' : 'Preview', exact: true }).click()
           await expect(page.getByTestId('cron-jobs').getByText('smoke-test', { exact: true })).toBeVisible()
           await shot(page, s('61-cron-preview'))
           await page.goto(`${ORG}/projects/prj_shop/cron?cron=off`)

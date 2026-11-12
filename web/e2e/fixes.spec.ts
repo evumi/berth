@@ -329,7 +329,8 @@ test('non-admins never poll /nodes', async ({ page }) => {
 
 test('mock check hints: no HTTP health path hint for a database (like the API)', async ({ page }) => {
   await page.goto(`${ORG}/services/svc_pg`)
-  await expect(page.getByText(zh.hints.stateful_recreate_db!)).toBeVisible()
+  // Postgres is a member cluster (like the API's Hints): its readiness hint is about members.
+  await expect(page.getByText(zh.hints.database_single_member!)).toBeVisible()
   await expect(page.getByText(zh.hints.no_health_path!)).toHaveCount(0)
 })
 
@@ -341,7 +342,7 @@ test('settings: a database has no stateful or volume-sharing switch, and its rea
   await expect(page.getByRole('switch', { name: zh.wizard.stateful })).toHaveCount(0)
   await expect(page.getByRole('switch', { name: zh.settings.volumeOverlap })).toHaveCount(0)
   await page.goto(`${ORG}/services/svc_pg`)
-  await expect(page.getByText(zh.hints.stateful_recreate_db!)).toBeVisible()
+  await expect(page.getByText(zh.hints.database_single_member!)).toBeVisible()
   await expect(page.getByText(zh.hints.stateful_recreate!)).toHaveCount(0)
 })
 

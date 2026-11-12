@@ -1310,7 +1310,8 @@ export function cronLogFor(r: CronRunRow): string {
 
 export const kvData: Record<string, Map<string, KvEntry>> = {
   env_shop_prod: kvSeed(),
-  env_shop_pr42: new Map([
+  // Previews share one capability scope per project (see capabilityScope), not one per PR.
+  env_resources_prj_shop: new Map([
     ['greeting', { type: 'string', value: 'hello from PR #42' }],
     ['session:pr42a', { type: 'string', value: '{"user":"usr_test"}', expiresAt: now + 1800_000 }],
   ]),

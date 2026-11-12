@@ -974,6 +974,7 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
     Object.assign(c.valkey, { status: 'deleting', updated_at: new Date().toISOString() })
     c.settleAt = Date.now() + 4_000
     for (const e of F.environments.filter((x) => x.project_id === p.id)) delete F.kvData[e.id]
+    delete F.kvData[`env_resources_${p.id}`]
   }
   return json(200, capView(p.id))
 })
