@@ -57,7 +57,9 @@ type Hooks struct {
 	OnHello func(ctx context.Context, node core.Node, hello *agentpb.Hello)
 	// OnEvent receives container lifecycle events.
 	OnEvent func(nodeID string, ev *agentpb.ContainerEvent)
-	// OnDisconnect runs when a node's stream ends.
+	// OnDisconnect runs when a node's stream ends. Unlike the others it is called inline,
+	// before a new stream of the node can register (so it never follows that stream's OnHello):
+	// it must only record the loss and start work elsewhere.
 	OnDisconnect func(nodeID string)
 	// OnNodeRemoved runs after RemoveNode revoked a node.
 	OnNodeRemoved func(ctx context.Context, nodeID string)
@@ -106,6 +108,8 @@ type conn struct {
 	remoteAddr    string
 	dialAddr      string
 	switchErr     string
+	// hb is the latest heartbeat received on this connection (Registry.mu); nil until the first.
+	hb *agentpb.Heartbeat
 }
 
 // ControlStatus describes the node's live control stream: Path is derived from the peer
@@ -246,7 +250,8 @@ func (r *Registry) ConnectedNodes() []string {
 	return out
 }
 
-// MemoryUsedMB returns node memory in use from the latest heartbeat.
+// MemoryUsedMB returns node memory in use from the node's last known heartbeat, also one from
+// before a reconnect: the scheduler would otherwise take a just-reconnected node for empty.
 func (r *Registry) MemoryUsedMB(nodeID string) (int, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -280,12 +285,9 @@ type EdgeCacheHost struct {
 }
 
 func (r *Registry) EdgeCacheStatus(nodeID string) (EdgeCacheStatus, bool) {
-	r.mu.Lock()
-	hb := r.heartbeat[nodeID]
-	connected := r.conns[nodeID] != nil
-	r.mu.Unlock()
+	hb, _ := r.LastHeartbeat(nodeID)
 	c := hb.GetEdge().GetCache()
-	if c == nil || !connected {
+	if c == nil {
 		return EdgeCacheStatus{}, false
 	}
 	out := EdgeCacheStatus{Enabled: c.GetEnabled(), Hits: c.GetHits(), Misses: c.GetMisses(), Stale: c.GetStale(), Revalidated: c.GetRevalidated(), Bypass: c.GetBypass(),
@@ -301,12 +303,17 @@ func (r *Registry) HTTPRate(nodeID string) (HTTPRate, bool) {
 	return r.metrics.HTTPRate(nodeID, r.now())
 }
 
-// LastHeartbeat returns the latest heartbeat of a node.
+// LastHeartbeat returns the latest heartbeat of the node's current connection; false when it is
+// not connected or has not sent one on this connection yet. Callers read edge and plugin
+// readiness from it, which a heartbeat from before a reconnect (an agent restart) cannot vouch for.
 func (r *Registry) LastHeartbeat(nodeID string) (*agentpb.Heartbeat, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	hb, ok := r.heartbeat[nodeID]
-	return hb, ok
+	c := r.conns[nodeID]
+	if c == nil || c.hb == nil {
+		return nil, false
+	}
+	return c.hb, true
 }
 
 // Subscribe receives LogChunks tagged with streamID (the request_id of a Build or StreamLogs
@@ -569,10 +576,25 @@ func (r *Registry) waitConn(ctx context.Context, nodeID string) (*conn, error) {
 	case <-w:
 		return r.waitConnNow(nodeID)
 	case <-t.C:
+		r.dropWaiter(nodeID, w)
 		return nil, fmt.Errorf("node %s: %w", nodeID, ErrNodeOffline)
 	case <-ctx.Done():
+		r.dropWaiter(nodeID, w)
 		return nil, fmt.Errorf("node %s: %w", nodeID, ctx.Err())
 	}
+}
+
+// dropWaiter forgets a waiter that gave up: only register clears the rest, and a node that
+// never comes back would collect one per Send.
+func (r *Registry) dropWaiter(nodeID string, w chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ws := slices.DeleteFunc(r.waiters[nodeID], func(x chan struct{}) bool { return x == w })
+	if len(ws) == 0 {
+		delete(r.waiters, nodeID)
+		return
+	}
+	r.waiters[nodeID] = ws
 }
 
 func (r *Registry) waitConnNow(nodeID string) (*conn, error) {
@@ -664,10 +686,14 @@ func (r *Registry) deliverLog(nodeID string, l *agentpb.LogChunk) {
 	}
 }
 
-func (r *Registry) recordHeartbeat(ctx context.Context, nodeID string, hb *agentpb.Heartbeat) {
+// recordHeartbeat stores a heartbeat received on c. A late one from a replaced stream still
+// counts as the node's last known, but never as the state of the connection that replaced it.
+func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
+	nodeID := c.nodeID
 	r.mu.Lock()
 	r.heartbeat[nodeID] = hb
-	if c := r.conns[nodeID]; c != nil {
+	if r.conns[nodeID] == c {
+		c.hb = hb
 		c.isolation, c.isolationErr = hb.GetIsolation(), hb.GetIsolationError()
 		// A heartbeat whose agent could not list its containers says nothing about them.
 		c.legacy, c.legacySeen = hb.GetLegacyResolvers(), !hb.GetLegacyResolversUnknown()

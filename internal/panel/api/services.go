@@ -89,6 +89,11 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	ps, err := loadProjectSummaries(ctx, os, s.d.Store.System(), p.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	out := make([]serviceView, 0, len(svcs))
 	for _, svc := range svcs {
 		v := serviceView{Service: svc, D2: svc.Platform == core.PlatformD2, Environments: []envStatus{}}
@@ -97,7 +102,7 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 			if e.Status == core.EnvDeleted {
 				continue
 			}
-			st, err := s.envSummary(ctx, os, &svc, &e)
+			st, err := ps.summary(ctx, &svc, &e)
 			if err != nil {
 				s.writeError(w, r, err)
 				return
@@ -107,6 +112,116 @@ func (s *server) listServices(w http.ResponseWriter, r *http.Request) {
 		out = append(out, v)
 	}
 	writeJSON(w, http.StatusOK, items(out))
+}
+
+type svcEnv struct{ svc, env string }
+
+// projectSummaries holds what envSummary reads per service and environment, loaded for the
+// whole project in a few queries: a listing with many previews would otherwise make several
+// queries per pair.
+type projectSummaries struct {
+	sys      store.SystemStore
+	latest   map[svcEnv]*core.Deployment
+	live     map[svcEnv]*core.Deployment
+	active   map[svcEnv][]core.Instance // ServiceInstances
+	domains  map[svcEnv][]core.Domain
+	nodes    []core.Node
+	nodesSet bool
+}
+
+func loadProjectSummaries(ctx context.Context, os store.OrgStore, sys store.SystemStore, projectID string) (*projectSummaries, error) {
+	ps := &projectSummaries{sys: sys, latest: map[svcEnv]*core.Deployment{}, live: map[svcEnv]*core.Deployment{},
+		active: map[svcEnv][]core.Instance{}, domains: map[svcEnv][]core.Domain{}}
+	latest, err := os.ProjectLatestDeployments(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range latest {
+		ps.latest[svcEnv{latest[i].ServiceID, latest[i].EnvironmentID}] = &latest[i]
+	}
+	live, err := os.ProjectLiveDeployments(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range live {
+		ps.live[svcEnv{live[i].ServiceID, live[i].EnvironmentID}] = &live[i]
+	}
+	ins, err := os.ProjectServiceInstances(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, in := range ins {
+		k := svcEnv{in.ServiceID, in.EnvironmentID}
+		ps.active[k] = append(ps.active[k], in)
+	}
+	doms, err := os.ProjectDomains(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range doms {
+		k := svcEnv{d.ServiceID, d.EnvironmentID}
+		ps.domains[k] = append(ps.domains[k], d)
+	}
+	return ps, nil
+}
+
+// summary is envSummary from the preloaded rows; keep the two in step.
+func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *core.Environment) (envStatus, error) {
+	k := svcEnv{svc.ID, e.ID}
+	host, err := ps.hostname(ctx, svc, e)
+	if err != nil {
+		return envStatus{}, err
+	}
+	st := envStatus{EnvironmentID: e.ID, InternalHostname: host, Name: e.Name, Kind: e.Kind}
+	if d := ps.latest[k]; d != nil {
+		st.Status, st.DeploymentID = d.Status, d.ID
+		at := d.CreatedAt
+		if !d.FinishedAt.IsZero() {
+			at = d.FinishedAt
+		}
+		at = at.UTC()
+		st.UpdatedAt = &at
+	}
+	if live := ps.live[k]; live != nil {
+		st.LiveID = live.ID
+		// Healthy instances are active, so the pair's active instances hold every one counted.
+		for _, in := range ps.active[k] {
+			if in.DeploymentID == live.ID && in.State == core.InstanceHealthy && (svc.Port == 0 || in.Weight > 0) {
+				st.Instances++
+			}
+		}
+		if svc.Port > 0 && st.Instances < max(svc.Replicas, 1) {
+			st.RuntimeStatus = "degraded"
+			if st.Instances == 0 {
+				st.RuntimeStatus = "unhealthy"
+			}
+		}
+	}
+	for _, d := range ps.domains[k] {
+		if !d.Generated {
+			st.URL = "https://" + d.Hostname
+			break
+		}
+		if st.URL == "" {
+			st.URL = "https://" + d.Hostname
+		}
+	}
+	return st, nil
+}
+
+// hostname is serviceaddress.Hostname over the preloaded instances, with the node list read
+// at most once per listing.
+func (ps *projectSummaries) hostname(ctx context.Context, svc *core.Service, env *core.Environment) (string, error) {
+	return serviceaddress.Choose(svc, env, func() ([]core.Node, error) {
+		if !ps.nodesSet {
+			nodes, err := ps.sys.ListNodes(ctx)
+			if err != nil {
+				return nil, err
+			}
+			ps.nodes, ps.nodesSet = nodes, true
+		}
+		return ps.nodes, nil
+	}, func() ([]core.Instance, error) { return ps.active[svcEnv{svc.ID, env.ID}], nil })
 }
 
 func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Service, e *core.Environment) (envStatus, error) {

@@ -80,8 +80,12 @@ func (r *Runtime) Logs(ctx context.Context, req *agentpb.StreamLogs, emit func(L
 	}
 	defer rc.Close()
 
-	stdout := newLogPipe(red, instance, false, emit)
-	stderr := newLogPipe(red, instance, true, emit)
+	newPipe := newFramedLogPipe
+	if ins.Config.Tty {
+		newPipe = newLogPipe
+	}
+	stdout := newPipe(red, instance, false, emit)
+	stderr := newPipe(red, instance, true, emit)
 	if ins.Config.Tty {
 		_, err = io.Copy(stdout, rc)
 	} else {
@@ -115,13 +119,25 @@ func envSecrets(env []string, keysLabel string) []string {
 	return out
 }
 
-// logPipe strips Docker's per-line RFC 3339 timestamp, then line-buffers and redacts.
+// logPipe strips Docker's per-entry RFC 3339 timestamp, then line-buffers and redacts.
+//
+// The daemon's log copier stores a line longer than partialSize as several entries, and with
+// Timestamps every entry gets a timestamp, continuations included. Continuation timestamps are
+// stripped too, so the line is whole again before redaction and a value across a split matches.
 type logPipe struct {
-	lw      *redact.LineWriter
+	lw *redact.LineWriter
+	// framed: every Write is one entry (one stdcopy frame) and so starts with a header.
+	// Otherwise (TTY, a raw stream) an unfinished entry ends after partialSize payload bytes.
+	framed  bool
 	atStart bool
+	run     int // payload bytes of the current entry (unframed)
 	hdr     []byte
 	at      time.Time
 }
+
+// partialSize is the daemon log copier's buffer (daemon/logger/copier.go): a line without a
+// newline is logged in entries of this many bytes.
+const partialSize = 16 << 10
 
 func newLogPipe(red *redact.Redactor, instance string, stderr bool, emit func(LogLine)) *logPipe {
 	p := &logPipe{atStart: true}
@@ -135,10 +151,20 @@ func newLogPipe(red *redact.Redactor, instance string, stderr bool, emit func(Lo
 	return p
 }
 
+// newFramedLogPipe is a logPipe for stdcopy.StdCopy, which writes one frame per Write.
+func newFramedLogPipe(red *redact.Redactor, instance string, stderr bool, emit func(LogLine)) *logPipe {
+	p := newLogPipe(red, instance, stderr, emit)
+	p.framed = true
+	return p
+}
+
 const maxTimestampLen = 40
 
 func (p *logPipe) Write(b []byte) (int, error) {
 	n := len(b)
+	if p.framed && len(p.hdr) == 0 {
+		p.atStart = true
+	}
 	for len(b) > 0 {
 		if p.atStart {
 			i := bytes.IndexByte(b, ' ')
@@ -146,32 +172,42 @@ func (p *logPipe) Write(b []byte) (int, error) {
 				p.hdr = append(p.hdr, b...)
 				return n, nil
 			}
-			if i < 0 || len(p.hdr)+i > maxTimestampLen {
-				// not a timestamp header: pass through unchanged
-				_, _ = p.lw.Write(p.hdr)
-				p.hdr = p.hdr[:0]
-				p.atStart = false
-				continue
-			}
-			p.hdr = append(p.hdr, b[:i]...)
-			if t, err := time.Parse(time.RFC3339Nano, string(p.hdr)); err == nil {
-				p.at = t
-			} else {
-				_, _ = p.lw.Write(append(p.hdr, ' '))
-			}
-			p.hdr = p.hdr[:0]
 			p.atStart = false
-			b = b[i+1:]
+			if i >= 0 && len(p.hdr)+i <= maxTimestampLen {
+				hdr := append(p.hdr, b[:i]...)
+				if t, err := time.Parse(time.RFC3339Nano, string(hdr)); err == nil {
+					p.at = t
+					p.hdr = hdr[:0]
+					b = b[i+1:]
+					continue
+				}
+			}
+			// not a timestamp header: it is payload, passed through unchanged
+			if len(p.hdr) > 0 {
+				b = append(p.hdr, b...)
+				p.hdr = nil
+			}
 			continue
 		}
 		i := bytes.IndexByte(b, '\n')
-		if i < 0 {
-			_, _ = p.lw.Write(b)
-			return n, nil
+		end := len(b)
+		if i >= 0 {
+			end = i + 1
 		}
-		_, _ = p.lw.Write(b[:i+1])
-		b = b[i+1:]
-		p.atStart = true
+		if room := partialSize - p.run; !p.framed && (i < 0 && len(b) >= room || i >= room) {
+			// a full entry: a newline right after it still comes in an entry of its own
+			end = room
+		}
+		_, _ = p.lw.Write(b[:end])
+		b = b[end:]
+		switch {
+		case i >= 0 && end == i+1:
+			p.run, p.atStart = 0, true
+		case !p.framed:
+			if p.run += end; p.run == partialSize {
+				p.run, p.atStart = 0, true
+			}
+		}
 	}
 	return n, nil
 }

@@ -1,12 +1,15 @@
 import '@evumi/analytics-react/styles.css'
 import { useMemo, useState } from 'react'
-import { EvumiAnalytics, EvumiProvider, createHostClient } from '@evumi/analytics-react'
+import { EvumiAnalytics, EvumiProvider, createHostClient, type ReportState } from '@evumi/analytics-react'
 import { analyticsBase, analyticsFetch } from '@/lib/analytics'
 import { useLang } from '@/i18n'
 import { useTheme } from '@/lib/theme'
 import { ErrorState } from '@/components/common'
 import { AnalyticsSkeleton } from '@/components/loading-skeleton'
 import { AnalyticsOnboarding, SitePicker, needsOnboarding, useAnalyticsState } from '@/components/analytics-collection'
+
+// The service page opens on today's traffic; the SDK defaults to the last 28 days.
+const initialReport: ReportState = { range: { preset: 'today' } }
 
 export default function AnalyticsPanel({ org, service }: { org: string; service: string }) {
   const lang = useLang()
@@ -25,7 +28,7 @@ export default function AnalyticsPanel({ org, service }: { org: string; service:
   }
   return (
     <EvumiProvider client={client} locale={lang === 'zh' ? 'zh-CN' : 'en'} theme={theme}>
-      <EvumiAnalytics />
+      <EvumiAnalytics initialState={initialReport} />
     </EvumiProvider>
   )
 }

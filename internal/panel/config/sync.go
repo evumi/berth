@@ -74,8 +74,11 @@ type Syncer struct {
 	mu        sync.Mutex
 	supported map[string]bool              // node -> its agent serves config (Hello)
 	sent      map[string]map[string]string // node -> env -> fingerprint the agent acknowledged
-	locks     map[string]chan struct{}
-	bg        sync.WaitGroup // background pushes (tests wait for them)
+	// gen counts a node's connections and losses: a sync that began before one must not record
+	// what it sent as the state of the agent after it.
+	gen   map[string]uint64
+	locks map[string]chan struct{}
+	bg    sync.WaitGroup // background pushes (tests wait for them)
 }
 
 func (s *Syncer) log() *slog.Logger {
@@ -88,6 +91,7 @@ func (s *Syncer) log() *slog.Logger {
 func (s *Syncer) init() {
 	if s.supported == nil {
 		s.supported, s.sent, s.locks = map[string]bool{}, map[string]map[string]string{}, map[string]chan struct{}{}
+		s.gen = map[string]uint64{}
 	}
 }
 
@@ -105,6 +109,7 @@ func (s *Syncer) NodeConnected(nodeID string, serves bool) {
 	s.init()
 	s.supported[nodeID] = serves
 	delete(s.sent, nodeID)
+	s.gen[nodeID]++
 	s.mu.Unlock()
 	if !serves {
 		return
@@ -126,6 +131,7 @@ func (s *Syncer) NodeGone(nodeID string) {
 	s.init()
 	delete(s.supported, nodeID)
 	delete(s.sent, nodeID)
+	s.gen[nodeID]++
 	s.mu.Unlock()
 }
 
@@ -396,7 +402,7 @@ func (s *Syncer) SyncNode(ctx context.Context, nodeID string) error {
 	}
 	sort.Strings(ids)
 	s.mu.Lock()
-	prev := s.sent[nodeID]
+	prev, gen := s.sent[nodeID], s.gen[nodeID]
 	s.mu.Unlock()
 	full := prev == nil
 	next := map[string]string{}
@@ -442,7 +448,11 @@ func (s *Syncer) SyncNode(ctx context.Context, nodeID string) error {
 		}
 	}
 	s.mu.Lock()
-	s.sent[nodeID] = next
+	// The agent reconnected meanwhile (maybe restarted, with an empty cache): what was sent is
+	// not its whole state, and the full sync its Hello queued must still find none recorded.
+	if s.gen[nodeID] == gen {
+		s.sent[nodeID] = next
+	}
 	s.mu.Unlock()
 	return nil
 }

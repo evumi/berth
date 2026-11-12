@@ -295,6 +295,17 @@ func TestCrossTenant(t *testing.T) {
 			_, err := sb.LiveDeployment(ctx, a.service.ID, a.prod.ID)
 			notFound(t, err)
 		},
+		// Project listings: A's project id yields nothing, B's own yields only B's rows.
+		"ProjectLatestDeployments": func(t *testing.T) {
+			projectList(t, sb.ProjectLatestDeployments, a.project.ID, b.project.ID, noA)
+		},
+		"ProjectLiveDeployments": func(t *testing.T) {
+			projectList(t, sb.ProjectLiveDeployments, a.project.ID, b.project.ID, noA)
+		},
+		"ProjectServiceInstances": func(t *testing.T) {
+			projectList(t, sb.ProjectServiceInstances, a.project.ID, b.project.ID, noA)
+		},
+		"ProjectDomains": func(t *testing.T) { projectList(t, sb.ProjectDomains, a.project.ID, b.project.ID, noA) },
 		"AddDeployEvent": func(t *testing.T) {
 			notFound(t, sb.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: a.deployment.ID, Message: "evil"}))
 		},
@@ -800,4 +811,21 @@ func assertIntact(t *testing.T, db *DB, a *graph) {
 			t.Error("audit entry leaked into A")
 		}
 	}
+}
+
+// projectList checks a project-scoped list: another org's project lists nothing, and the org's
+// own project lists rows that are all its own.
+func projectList[T any](t *testing.T, list func(context.Context, string) ([]T, error), foreign, own string, noA func(*testing.T, any)) {
+	t.Helper()
+	l, err := list(context.Background(), foreign)
+	must(t, err)
+	if len(l) != 0 {
+		t.Fatalf("another org's project listed %+v", l)
+	}
+	l, err = list(context.Background(), own)
+	must(t, err)
+	if len(l) == 0 {
+		t.Fatal("own project listed nothing")
+	}
+	noA(t, l)
 }

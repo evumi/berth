@@ -16,7 +16,8 @@ cannot be established.
   SameSite flags, same lifetime) so the SPA can read it from `document.cookie`; it is not a
   credential on its own. Login (password, passkey or SSO) and setup set both cookies; logout clears both. Project API
   tokens ("API tokens", under Queues) authenticate only the Cloudflare-compatible queue API at
-  `/client/v4`, never `/api/v1`; API tokens for the panel API (a CLI) are out of scope until later.
+  `/client/v4`, never `/api/v1`. The panel API takes OAuth bearer tokens from the Berth CLI
+  (see **Token audience** below).
 - **Known-device cookie**: a successful login or setup also sets `berth_device` (HttpOnly,
   `SameSite=Strict`, `Path=/api/v1/auth`, 90 days), a value signed with a key derived from the
   panel master key and bound to the user id and email. It is not a credential (it never logs
@@ -2544,7 +2545,7 @@ Under `/orgs/{org}/projects/{project}`:
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `.../api-tokens` | viewer: `{items: [token], next: ""}`, newest first. Revoked tokens are not listed; expired ones are (with `expires_at` in the past) |
-| POST | `.../api-tokens` | member: `{name, environment_id, permissions, expires_in_days?}` → 201 `{token, secret}` with `Cache-Control: no-store`. `name` 1–64 characters on one line; `environment_id` an environment of this project (422 `invalid` otherwise); `permissions` a non-empty subset of `queues:send`, `queues:consume`; `expires_in_days` 1–3650, or null / absent for no expiry. 429 `quota_exceeded` past 50 tokens per project that are not revoked. Audited `api_token.create` (`{api_token, name, environment_id, permissions, expires_at}`, never the secret) |
+| POST | `.../api-tokens` | member: `{name, environment_id, permissions, expires_in_days?}` → 201 `{token, secret}` with `Cache-Control: no-store`. `name` 1–64 characters on one line; `environment_id` an environment of this project (422 `invalid` otherwise); `permissions` a non-empty subset of `queues:send`, `queues:consume`; `expires_in_days` 1–3650, or null / absent for no expiry. 429 `quota_exceeded` past 50 tokens per project that are not revoked. Audited `api_token.create` (`{id, name, environment_id, permissions, expires_at}`, never the secret) |
 | DELETE | `.../api-tokens/{token}` | member: revoke → 204 (also when it was revoked already). Takes effect on the next request. Audited `api_token.revoke` |
 
 Token object: `{id, name, environment_id, environment_name, permissions, prefix, created_by,

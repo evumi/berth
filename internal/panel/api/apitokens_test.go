@@ -79,7 +79,7 @@ func TestAPITokensAPI(t *testing.T) {
 	}
 	var audit list[core.AuditEntry]
 	r = c.must(200, "GET", "/orgs/"+w.orgA+"/audit", nil, &audit)
-	if strings.Contains(string(r.body), created.Secret) || !strings.Contains(string(r.body), "api_token.create") {
+	if strings.Contains(string(r.body), created.Secret) || !strings.Contains(string(r.body), "api_token.create") || !strings.Contains(string(r.body), tk.ID) {
 		t.Fatalf("audit %s", r.body)
 	}
 	if raw := h.rawDB(); bytes.Contains(raw, []byte(created.Secret)) || !bytes.Contains(raw, apitokens.Hash(created.Secret)) {

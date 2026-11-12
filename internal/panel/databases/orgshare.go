@@ -19,6 +19,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -158,7 +159,17 @@ func productionEnv(ctx context.Context, os store.OrgStore, projectID string) (*c
 // linkShared links t, an application of another project, to the shared database db and writes
 // its connection variables in t's production environment. An unshared database is "not found",
 // like a database of another org.
+//
+// It runs under the database's lock so that the read of its links, the Redis index allocation,
+// the Postgres provisioning and the insert are one step for this panel process; the transaction
+// re-reads the links too, so a writer that does not take the lock (a template bind) cannot hand
+// out the same index, and a concurrent delete of either service is seen.
 func (m *Manager) linkShared(ctx context.Context, orgID string, db, t *core.Service, by string) error {
+	unlock, err := m.sharedLocks.lock(ctx, db.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	os := m.Store.Org(orgID)
 	sh, err := os.SharedDatabase(ctx, db.ID)
 	if errors.Is(err, core.ErrNotFound) {
@@ -209,21 +220,50 @@ func (m *Manager) linkShared(ctx context.Context, orgID string, db, t *core.Serv
 		link.IsolatedDB = name
 		c = Credentials{User: name, Password: pw, Database: name}
 	} else {
-		idx, err := allocateRedisDB(links)
-		if err != nil {
+		// Fail fast before touching credentials; the index itself is allocated in the transaction.
+		if _, err := allocateRedisDB(links); err != nil {
 			return err
 		}
 		base, err := m.ensureCredentials(ctx, os, db, src)
 		if err != nil {
 			return err
 		}
-		link.RedisDB = idx
-		c = Credentials{User: base.User, Password: base.Password, Database: strconv.Itoa(idx)}
+		c = Credentials{User: base.User, Password: base.Password}
 	}
+	linked := false
 	err = m.Store.Tx(ctx, func(st store.Store) error {
 		tos := st.Org(orgID)
-		if err := tos.AddServiceLink(ctx, link); err != nil {
+		for _, id := range []string{db.ID, t.ID} {
+			s, err := tos.Service(ctx, id)
+			if err != nil {
+				return err
+			}
+			if s.Deleting {
+				return fmt.Errorf("service %s: %w", id, core.ErrNotFound)
+			}
+		}
+		cur, err := tos.ServiceLinks(ctx, db.ID)
+		if err != nil {
 			return err
+		}
+		for _, l := range cur {
+			if l.ServiceID == t.ID {
+				linked = true
+				return nil
+			}
+		}
+		if kind == "redis" {
+			idx, err := allocateRedisDB(cur)
+			if err != nil {
+				return err
+			}
+			link.RedisDB, c.Database = idx, strconv.Itoa(idx)
+		}
+		if added, err := tos.AddServiceLink(ctx, link); err != nil {
+			return err
+		} else if !added { // re-read above under the lock; kept as the store's own word
+			linked = true
+			return nil
 		}
 		vals := SharedLinkVariables(kind, "", host, sh.GatewayPort, c)
 		if kind == "redis" {
@@ -231,7 +271,8 @@ func (m *Manager) linkShared(ctx context.Context, orgID string, db, t *core.Serv
 		}
 		return m.setVars(ctx, tos, dst, t.ID, vals, by)
 	})
-	if err != nil {
+	if err != nil || linked {
+		// The existing link names its own database: the one created here is unused.
 		if link.IsolatedDB != "" {
 			if derr := m.Isolator.Deprovision(ctx, db, src.ID, link.IsolatedDB); derr != nil {
 				m.log().Warn("drop dedicated database after a failed link", "service", db.ID, "err", derr)
@@ -473,6 +514,11 @@ func dropLinkVars(ctx context.Context, os store.OrgStore, db, t *core.Service, p
 // set, so a later link of the same kind never mixes with a dead address. A dedicated Postgres
 // database keeps its data.
 func (m *Manager) unlinkShared(ctx context.Context, os store.OrgStore, db, t *core.Service) error {
+	unlock, err := m.sharedLocks.lock(ctx, db.ID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	links, err := os.ServiceLinks(ctx, db.ID)
 	if err != nil {
 		return err
@@ -632,4 +678,46 @@ func SharedInUse(ctx context.Context, os store.OrgStore, projectID, databaseID s
 		}
 	}
 	return false, nil
+}
+
+// keyedLocks is a set of context-aware mutexes by key. An entry lives only while someone holds
+// or waits for it, so the map does not grow with every database ever linked. The panel is a
+// single process (one SQLite writer), so an in-process lock is enough.
+type keyedLocks struct {
+	mu sync.Mutex
+	m  map[string]*keyedLock
+}
+
+type keyedLock struct {
+	ch    chan struct{} // holds a token while locked
+	users int           // holders and waiters
+}
+
+// lock waits for key (or ctx) and returns its unlock.
+func (k *keyedLocks) lock(ctx context.Context, key string) (func(), error) {
+	k.mu.Lock()
+	if k.m == nil {
+		k.m = map[string]*keyedLock{}
+	}
+	l := k.m[key]
+	if l == nil {
+		l = &keyedLock{ch: make(chan struct{}, 1)}
+		k.m[key] = l
+	}
+	l.users++
+	k.mu.Unlock()
+	release := func() {
+		k.mu.Lock()
+		if l.users--; l.users == 0 {
+			delete(k.m, key)
+		}
+		k.mu.Unlock()
+	}
+	select {
+	case l.ch <- struct{}{}:
+		return func() { <-l.ch; release() }, nil
+	case <-ctx.Done():
+		release()
+		return nil, ctx.Err()
+	}
 }

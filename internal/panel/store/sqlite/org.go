@@ -796,6 +796,11 @@ func (s *orgStore) Domains(ctx context.Context, serviceID, environmentID string)
 	return queryDomains(ctx, s.d.q, q+` ORDER BY created_at, id`, args...)
 }
 
+func (s *orgStore) ProjectDomains(ctx context.Context, projectID string) ([]core.Domain, error) {
+	return queryDomains(ctx, s.d.q, `SELECT `+domainCols+` FROM domains WHERE org_id = ? AND `+projectServices+` ORDER BY created_at, id`,
+		s.org, s.org, projectID)
+}
+
 // UpdateDomain updates certificate status fields only.
 func (s *orgStore) UpdateDomain(ctx context.Context, d *core.Domain) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE domains SET cert_status = ?, cert_error = ? WHERE org_id = ? AND id = ?`,
@@ -1012,6 +1017,43 @@ func (s *orgStore) LiveDeployment(ctx context.Context, serviceID, environmentID 
 		WHERE org_id = ? AND service_id = ? AND environment_id = ? AND status = 'live' ORDER BY created_at DESC, rowid DESC LIMIT 1`,
 		s.org, serviceID, environmentID))
 	return d, mapErr(err, "live deployment")
+}
+
+// projectServices limits a query to the services of one project of the org.
+const projectServices = `service_id IN (SELECT id FROM services WHERE org_id = ? AND project_id = ?)`
+
+func (s *orgStore) ProjectLatestDeployments(ctx context.Context, projectID string) ([]core.Deployment, error) {
+	return s.newestDeployments(ctx, projectID, "")
+}
+
+func (s *orgStore) ProjectLiveDeployments(ctx context.Context, projectID string) ([]core.Deployment, error) {
+	return s.newestDeployments(ctx, projectID, ` AND d.status = 'live'`)
+}
+
+// newestDeployments picks the newest deployment per (service, environment) in the order of
+// Deployments and LiveDeployment (created_at, then insertion). Deployments are never pruned,
+// so each pair is one seek on deployments_org rather than a ranking of the whole history.
+func (s *orgStore) newestDeployments(ctx context.Context, projectID, filter string) ([]core.Deployment, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+deploymentCols+` FROM deployments WHERE rowid IN (
+		SELECT (SELECT d.rowid FROM deployments d
+			WHERE d.org_id = s.org_id AND d.service_id = s.id AND d.environment_id = e.id`+filter+`
+			ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1)
+		FROM services s JOIN environments e ON e.org_id = s.org_id AND e.project_id = s.project_id
+		WHERE s.org_id = ? AND s.project_id = ?
+	) ORDER BY service_id, environment_id`, s.org, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.Deployment
+	for rows.Next() {
+		d, err := scanDeployment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *d)
+	}
+	return out, rows.Err()
 }
 
 func (s *orgStore) AddDeployEvent(ctx context.Context, e *core.DeployEvent) error {
@@ -1245,6 +1287,11 @@ func (s *orgStore) Instances(ctx context.Context, deploymentID string) ([]core.I
 func (s *orgStore) ServiceInstances(ctx context.Context, serviceID, environmentID string) ([]core.Instance, error) {
 	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE org_id = ? AND service_id = ? AND environment_id = ?
 		AND state IN ('starting','healthy','draining') ORDER BY created_at, id`, s.org, serviceID, environmentID)
+}
+
+func (s *orgStore) ProjectServiceInstances(ctx context.Context, projectID string) ([]core.Instance, error) {
+	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE org_id = ? AND `+projectServices+`
+		AND state IN ('starting','healthy','draining') ORDER BY created_at, id`, s.org, s.org, projectID)
 }
 
 // ---- metrics ----

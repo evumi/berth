@@ -161,7 +161,8 @@ func (s *server) createAPIToken(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "api_token.create", "project:"+p.ID, map[string]any{"api_token": t.ID, "name": t.Name,
+	// "id", not "api_token": audit.Record drops meta keys that look like a secret's name.
+	s.audit(r, os, "api_token.create", "project:"+p.ID, map[string]any{"id": t.ID, "name": t.Name,
 		"environment_id": env.ID, "permissions": perms, "expires_at": optTime(expires)})
 	v := tokenView(t, map[string]string{env.ID: env.Name}, map[string]string{u.ID: u.Email})
 	w.Header().Set("Cache-Control", "no-store")
@@ -192,6 +193,6 @@ func (s *server) revokeAPIToken(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "api_token.revoke", "project:"+p.ID, map[string]any{"api_token": t.ID, "name": t.Name, "environment_id": t.EnvironmentID})
+	s.audit(r, os, "api_token.revoke", "project:"+p.ID, map[string]any{"id": t.ID, "name": t.Name, "environment_id": t.EnvironmentID})
 	noContent(w)
 }

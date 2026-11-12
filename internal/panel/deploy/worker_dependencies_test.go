@@ -29,7 +29,7 @@ func TestWorkerDatabaseReadiness(t *testing.T) {
 				t.Fatal(err)
 			}
 			if scenario != "unlinked external" {
-				if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: svc.ID}); err != nil {
+				if err := linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: svc.ID})); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -93,7 +93,7 @@ func TestWorkerDatabaseWaitsForQueuedDeployment(t *testing.T) {
 	if err := os.CreateService(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: svc.ID}); err != nil {
+	if err := linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: svc.ID})); err != nil {
 		t.Fatal(err)
 	}
 	dep := &core.Deployment{ID: "dep", ServiceID: db.ID, EnvironmentID: "preview", Status: core.DeployQueued, CreatedAt: time.Now()}
@@ -117,3 +117,6 @@ func TestWorkerDatabaseWaitsForQueuedDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// linkErr drops AddServiceLink's added result where a test checks only the error.
+func linkErr(_ bool, err error) error { return err }

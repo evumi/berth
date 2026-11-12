@@ -14,9 +14,9 @@ var githubSpecs = []*spec{
 	{name: "registry list", use: "Pull credentials (metadata)", method: "GET", path: orgP + "/registry-credentials", scope: "org:admin"},
 	{name: "registry get", use: "One credential's metadata", method: "GET", path: orgP + "/registry-credentials/{credential}", scope: "org:admin"},
 	{name: "registry create", use: "Store a pull credential", method: "POST", path: orgP + "/registry-credentials", scope: "org:admin", dataFile: true,
-		body: []field{str("name", "name", "Name"), str("host", "registry", "Registry host"), str("username", "username", "Username"), str("password", "password", "Password or token (prefer --data-file)")}},
+		body: []field{str("name", "name", "Name"), str("host", "server", "Registry host"), str("username", "username", "Username"), str("password", "password", "Password or token (prefer --data-file)")}},
 	{name: "registry update", use: "Update a credential", method: "PUT", path: orgP + "/registry-credentials/{credential}", scope: "org:admin", dataFile: true,
-		body: []field{str("name", "name", "Name"), str("host", "registry", "Registry host"), str("username", "username", "Username"), str("password", "password", "Password or token")}},
+		body: []field{str("name", "name", "Name"), str("host", "server", "Registry host"), str("username", "username", "Username"), str("password", "password", "Password or token")}},
 	{name: "registry delete", use: "Delete a credential", method: "DELETE", path: orgP + "/registry-credentials/{credential}", scope: "org:admin"},
 
 	// ---- organization https (docs/DNS-PROVIDERS-AND-DB-TLS.md §3, §5) ----

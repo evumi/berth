@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -280,5 +283,150 @@ func TestOrgSharedLinkVariablesStaySeparate(t *testing.T) {
 	}
 	if got := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]; got != ownURL {
 		t.Fatalf("own url after relink %q", got)
+	}
+}
+
+// barrier holds the first n callers until all n arrived (or a timeout, when the code under test
+// serializes them), so concurrent links read the same links before either writes.
+type barrier struct {
+	mu      sync.Mutex
+	n, seen int
+	all     chan struct{}
+}
+
+func newBarrier(n int) *barrier { return &barrier{n: n, all: make(chan struct{})} }
+
+func (b *barrier) wait() {
+	b.mu.Lock()
+	b.seen++
+	if b.seen > b.n {
+		b.mu.Unlock()
+		return
+	}
+	if b.seen == b.n {
+		close(b.all)
+	}
+	b.mu.Unlock()
+	select {
+	case <-b.all:
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// gatedStore stops at the barrier after each read of databaseID's links (outside transactions;
+// memstore's Tx hands over the plain store).
+type gatedStore struct {
+	store.Store
+	databaseID string
+	b          *barrier
+}
+
+func (g gatedStore) Org(orgID string) store.OrgStore {
+	return gatedOrg{OrgStore: g.Store.Org(orgID), g: g}
+}
+
+type gatedOrg struct {
+	store.OrgStore
+	g gatedStore
+}
+
+func (o gatedOrg) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {
+	ls, err := o.OrgStore.ServiceLinks(ctx, databaseID)
+	if databaseID == o.g.databaseID {
+		o.g.b.wait()
+	}
+	return ls, err
+}
+
+// Concurrent links to one shared database: Redis consumers get distinct indexes, and two links
+// of the same pair leave one dedicated Postgres database, the one the row and variables name.
+func TestOrgSharedLinkConcurrent(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		kind     string
+		samePair bool
+	}{
+		{"redis", false},
+		{"postgres", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			f := setup(t)
+			iso := &fakeIsolator{}
+			f.m.Isolator, f.m.Push = iso, &pushes{}
+			db := f.newDB(t, tc.kind, f.app.ID)
+			db.Source.DatabasePoolMode = "session"
+			if err := f.os.UpdateService(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			bProd, _, api := f.otherProject(t)
+			second := api
+			if !tc.samePair {
+				second = &core.Service{ID: ids.New(ids.Service), ProjectID: api.ProjectID, Slug: "worker", Name: "worker", Source: core.Source{Type: core.SourceImage, Image: "w:1"}}
+				if err := f.os.CreateService(ctx, second); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.m.Share(ctx, f.org, db.ID, ""); err != nil {
+				t.Fatal(err)
+			}
+			f.m.Store = gatedStore{Store: f.ms, databaseID: db.ID, b: newBarrier(2)}
+
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			for i, svc := range []*core.Service{api, second} {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					errs[i] = f.m.Link(ctx, f.org, db.ID, svc.ID, "")
+				}()
+			}
+			wg.Wait()
+			if err := errors.Join(errs...); err != nil {
+				t.Fatal(err)
+			}
+
+			links, err := f.os.ServiceLinks(ctx, db.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byService := map[string]store.ServiceLink{}
+			for _, l := range links {
+				byService[l.ServiceID] = l
+			}
+			switch tc.kind {
+			case "redis":
+				a, b := byService[api.ID], byService[second.ID]
+				if a.RedisDB < 1 || b.RedisDB < 1 || a.RedisDB == b.RedisDB {
+					t.Fatalf("redis indexes %d and %d", a.RedisDB, b.RedisDB)
+				}
+				for _, l := range []store.ServiceLink{a, b} {
+					url := vars(t, f.os, bProd.ID, l.ServiceID)["REDIS_URL"]
+					if !strings.HasSuffix(url, "/"+strconv.Itoa(l.RedisDB)) {
+						t.Fatalf("%s url %q, link index %d", l.ServiceID, url, l.RedisDB)
+					}
+				}
+			case "postgres":
+				l, ok := byService[api.ID]
+				if !ok || l.IsolatedDB == "" {
+					t.Fatalf("links %+v", links)
+				}
+				live := map[string]int{}
+				for _, p := range iso.provisioned {
+					live[strings.Join(strings.Split(p, "/")[:2], "/")]++
+				}
+				for _, d := range iso.deprovisioned {
+					live[d]--
+				}
+				want := f.prod.ID + "/" + l.IsolatedDB
+				for name, n := range live {
+					if name == want && n != 1 || name != want && n != 0 {
+						t.Fatalf("dedicated databases left %v, link names %s", live, l.IsolatedDB)
+					}
+				}
+				if url := vars(t, f.os, bProd.ID, api.ID)["POSTGRES_URL"]; !strings.Contains(url, "//"+l.IsolatedDB+":") {
+					t.Fatalf("url %q does not use the linked database %s", url, l.IsolatedDB)
+				}
+			}
+		})
 	}
 }

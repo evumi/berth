@@ -34,9 +34,14 @@ type fakeSender struct {
 	mu   sync.Mutex
 	log  []string // "node:kind"
 	msgs map[string][]*agentpb.PanelMessage
+	// hook runs before a command is recorded (set before use).
+	hook func(node string)
 }
 
 func (f *fakeSender) Send(ctx context.Context, node string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	if f.hook != nil {
+		f.hook(node)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.msgs == nil {
@@ -209,6 +214,31 @@ func TestSyncerPushesOnlyHostedEnvironments(t *testing.T) {
 	again := f.send.waitConfigs(t, "nA", 5)[4]
 	if !again.GetPrune() || ids(again.GetUpsert()) != "env_prj1" {
 		t.Fatalf("resync after reconnect: %v", again)
+	}
+}
+
+// An agent that restarts while an incremental sync is in flight receives only that diff on its
+// new connection; the full sync its Hello asks for must still follow.
+func TestSyncNodeInFlightAcrossReconnect(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	f.instance(t, "org1", "i1", f.prod1.ID, "nA", core.InstanceHealthy)
+	f.sync.NodeConnected("nA", true)
+	f.send.waitConfigs(t, "nA", 1)
+	f.sync.bg.Wait()
+	f.instance(t, "org1", "i3", f.prev1.ID, "nA", core.InstanceHealthy)
+	var once sync.Once
+	f.send.hook = func(string) { once.Do(func() { f.sync.NodeConnected("nA", true) }) }
+	if err := f.sync.SyncNode(ctx, "nA"); err != nil {
+		t.Fatal(err)
+	}
+	f.sync.bg.Wait()
+	c := f.send.waitConfigs(t, "nA", 3)
+	if c[1].GetPrune() || ids(c[1].GetUpsert()) != "env_pr1" {
+		t.Fatalf("incremental sync: %v", c[1])
+	}
+	if !c[2].GetPrune() || ids(c[2].GetUpsert()) != "env_pr1,env_prj1" {
+		t.Fatalf("no full sync after the reconnect: %v", c[2])
 	}
 }
 

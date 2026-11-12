@@ -180,35 +180,35 @@ func (y *system) BackupSchedules(ctx context.Context) ([]store.BackupSchedule, e
 	return out, nil
 }
 
-func (o *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) error {
+func (o *orgStore) AddServiceLink(ctx context.Context, l *store.ServiceLink) (bool, error) {
 	defer o.lock()()
 	if l.DatabaseID == "" || l.ServiceID == "" || l.DatabaseID == l.ServiceID {
-		return fmt.Errorf("service link: %w", core.ErrInvalid)
+		return false, fmt.Errorf("service link: %w", core.ErrInvalid)
 	}
 	db, err := o.svc(l.DatabaseID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	sv, err := o.svc(l.ServiceID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if db.ProjectID != sv.ProjectID {
 		if sh, ok := o.s.tables().sharedDB[db.ID]; !ok || sh.OrgID != o.org {
-			return notFound("service", l.ServiceID)
+			return false, notFound("service", l.ServiceID)
 		}
 	}
 	k := [2]string{l.DatabaseID, l.ServiceID}
 	d := o.s.tables()
 	if _, ok := d.links[k]; ok {
-		return nil
+		return false, nil
 	}
 	if l.CreatedAt.IsZero() {
 		l.CreatedAt = time.Now().UTC()
 	}
 	l.OrgID = o.org
 	d.links[k] = cp(l)
-	return nil
+	return true, nil
 }
 
 func (o *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store.ServiceLink, error) {

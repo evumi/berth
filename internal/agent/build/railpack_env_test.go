@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/evumi/berth/internal/agent/redact"
 )
 
 func TestCheckRailpackEnv(t *testing.T) {
@@ -64,14 +66,55 @@ func TestPlanRailpackRefusesConfigOutsideSource(t *testing.T) {
 
 func TestSummarizeBoundsRailpackMessages(t *testing.T) {
 	long := "error reading package.json: " + strings.Repeat("x", 5000)
-	if got := summarize(long); len(got) > maxRailpackMsgLen+3 {
+	if got := summarize(nil, long); len(got) > maxRailpackMsgLen+3 {
 		t.Errorf("len %d", len(got))
 	}
-	if got := summarize("parse failed\nroot:x:0:0:root:/root:/bin/bash\n"); strings.Contains(got, "root:x") {
+	if got := summarize(nil, "parse failed\nroot:x:0:0:root:/root:/bin/bash\n"); strings.Contains(got, "root:x") {
 		t.Errorf("multi-line content kept: %q", got)
 	}
-	if got := summarize("a\x1b[31mb"); strings.ContainsRune(got, 0x1b) {
+	if got := summarize(nil, "a\x1b[31mb"); strings.ContainsRune(got, 0x1b) {
 		t.Errorf("control bytes kept: %q", got)
+	}
+}
+
+// A value past the length limit or the first line used to be cut first and then no longer
+// matched, so its prefix reached the build log and the error.
+func TestSummarizeRedactsBeforeCutting(t *testing.T) {
+	const secret = "sk_live_0123456789abcdefghijklmnop"
+	red := NewRedactor([]string{secret, "line-one-of-key\nline-two-of-key", "tab\tinside-value"})
+	cases := []struct{ name, msg string }{
+		{"across the length limit", "bad config: " + strings.Repeat("x", maxRailpackMsgLen-30) + "token=" + secret},
+		{"at the length limit", strings.Repeat("y", maxRailpackMsgLen-len(secret)/2) + secret},
+		{"split by a control byte", "token=sk_live_0123\x1b456789abcdefghijklmnop"},
+		{"multi-line value", "key: line-one-of-key\nline-two-of-key\nmore"},
+		{"value with a control byte", "v=tab\tinside-value"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := summarize(red, c.msg)
+			if len(got) > maxRailpackMsgLen+len("...") {
+				t.Fatalf("len %d", len(got))
+			}
+			for _, leak := range []string{secret[:8], "line-one", "inside-value"} {
+				if strings.Contains(got, leak) {
+					t.Fatalf("%q leaks %q", got, leak)
+				}
+			}
+			if strings.HasSuffix(got, "*...") && !strings.HasSuffix(got, "***...") {
+				t.Fatalf("%q cuts inside a mask", got)
+			}
+		})
+	}
+	// The cut never splits "***": a mask is whole before the cut, or the cut moves before it.
+	for pad := maxRailpackMsgLen - 4; pad <= maxRailpackMsgLen; pad++ {
+		got := summarize(red, strings.Repeat("z", pad)+secret+" tail")
+		want := strings.Repeat("z", min(pad, maxRailpackMsgLen)) + "..."
+		if pad+len(redact.Mask) <= maxRailpackMsgLen {
+			want = strings.Repeat("z", pad) + string(redact.Mask) + " tail"[:maxRailpackMsgLen-pad-len(redact.Mask)] + "..."
+		}
+		if got != want {
+			t.Fatalf("pad %d: %q, want %q", pad, got[max(0, len(got)-12):], want[max(0, len(want)-12):])
+		}
 	}
 }
 

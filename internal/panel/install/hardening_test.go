@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -102,28 +105,41 @@ func TestTruncatedScriptDoesNothing(t *testing.T) {
 	for _, name := range []string{"id", "docker", "systemctl", "tailscale", "curl", "mktemp", "mkdir", "chmod", "cp", "mv", "sha256sum"} {
 		_ = os.WriteFile(filepath.Join(stubs, name), []byte("#!/bin/sh\necho \""+name+" $*\" >>\"$CALLS\"\n"), 0o755)
 	}
-	root, logf := filepath.Join(dir, "root"), filepath.Join(dir, "calls.log")
-	_ = os.MkdirAll(root, 0o755)
-	sp := filepath.Join(dir, "install.sh")
 	// len(full)-1 only drops the final newline: the call is complete, so it is not a truncation.
 	cuts := []int{len(full) - 2, len(full) - len("main \"$@\"\n"), len(full) - len("\nmain \"$@\"\n") - 1}
 	for i := 1; i < len(full)-2; i += 37 {
 		cuts = append(cuts, i)
 	}
-	for _, sh := range shells() {
-		for _, n := range cuts {
-			_ = os.WriteFile(sp, full[:n], 0o644)
-			cmd := exec.Command(sh, sp, "--panel", goodPanel, "--token", goodToken, "--ca-sha256", goodFP)
-			cmd.Env = append(os.Environ(), "PATH="+stubs+":"+os.Getenv("PATH"), "BERTH_INSTALL_ROOT="+root, "CALLS="+logf)
-			out, _ := cmd.CombinedOutput()
-			if calls, err := os.ReadFile(logf); err == nil && len(calls) > 0 {
-				t.Fatalf("%s: prefix of %d/%d bytes ran commands:\n%s\noutput:\n%s", sh, n, len(full), calls, out)
+	// Hundreds of shell runs: spread them over workers, each with its own root and call log.
+	workers := runtime.GOMAXPROCS(0)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wd := filepath.Join(dir, fmt.Sprintf("w%d", w))
+		root, logf, sp := filepath.Join(wd, "root"), filepath.Join(wd, "calls.log"), filepath.Join(wd, "install.sh")
+		_ = os.MkdirAll(root, 0o755)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, sh := range shells() {
+				for j := w; j < len(cuts); j += workers {
+					n := cuts[j]
+					_ = os.WriteFile(sp, full[:n], 0o644)
+					cmd := exec.Command(sh, sp, "--panel", goodPanel, "--token", goodToken, "--ca-sha256", goodFP)
+					cmd.Env = append(os.Environ(), "PATH="+stubs+":"+os.Getenv("PATH"), "BERTH_INSTALL_ROOT="+root, "CALLS="+logf)
+					out, _ := cmd.CombinedOutput()
+					if calls, err := os.ReadFile(logf); err == nil && len(calls) > 0 {
+						t.Errorf("%s: prefix of %d/%d bytes ran commands:\n%s\noutput:\n%s", sh, n, len(full), calls, out)
+						return
+					}
+					if entries, _ := os.ReadDir(root); len(entries) > 0 {
+						t.Errorf("%s: prefix of %d bytes wrote files", sh, n)
+						return
+					}
+				}
 			}
-			if entries, _ := os.ReadDir(root); len(entries) > 0 {
-				t.Fatalf("%s: prefix of %d bytes wrote files", sh, n)
-			}
-		}
+		}()
 	}
+	wg.Wait()
 }
 
 // TestScriptBakesChecksum: the served script carries the SHA-256 of each binary on disk, and

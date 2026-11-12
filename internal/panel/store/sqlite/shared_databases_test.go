@@ -20,7 +20,7 @@ func sharedDatabaseCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]fun
 	consumer := &core.Service{ProjectID: other.ID, Slug: "api", Name: "api", Port: 8080, Source: core.Source{Type: core.SourceImage, Image: "nginx"}}
 	consumer.Defaults()
 	must(t, sa.CreateService(ctx, consumer))
-	must(t, sa.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: consumer.ID, RedisDB: -1}))
+	must(t, linkErr(sa.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: consumer.ID, RedisDB: -1})))
 	return map[string]func(t *testing.T){
 		"SharedDatabase": func(t *testing.T) {
 			if _, err := sb.SharedDatabase(ctx, pg.ID); !errors.Is(err, core.ErrNotFound) {
@@ -56,7 +56,7 @@ func sharedDatabaseCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]fun
 				}
 			}
 			// B's own service cannot link to A's shared database.
-			err := sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: b.service.ID, RedisDB: -1})
+			err := linkErr(sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: b.service.ID, RedisDB: -1}))
 			if !errors.Is(err, core.ErrNotFound) {
 				t.Fatalf("B linked to A's shared database: %v", err)
 			}
@@ -79,7 +79,7 @@ func TestSharedDatabases(t *testing.T) {
 	must(t, os.CreateService(ctx, api))
 
 	// Not shared: another project's service is "not found".
-	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: api.ID, RedisDB: -1}); !errors.Is(err, core.ErrNotFound) {
+	if err := linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: api.ID, RedisDB: -1})); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("linked an unshared database across projects: %v", err)
 	}
 	if err := os.ShareDatabase(ctx, &store.SharedDatabase{ServiceID: g.service.ID}); !errors.Is(err, core.ErrInvalid) {
@@ -101,8 +101,17 @@ func TestSharedDatabases(t *testing.T) {
 		t.Fatalf("second port %d", d2.GatewayPort)
 	}
 
-	must(t, os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: api.ID, RedisDB: -1}))
-	must(t, os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg2.ID, ServiceID: g.service.ID, RedisDB: -1}))
+	if added, err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: api.ID, RedisDB: -1, IsolatedDB: "first"}); err != nil || !added {
+		t.Fatalf("first link: %v %v", added, err)
+	}
+	// A second link of the pair keeps the first row and says so: its caller drops what it made.
+	if added, err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg.ID, ServiceID: api.ID, RedisDB: -1, IsolatedDB: "second"}); err != nil || added {
+		t.Fatalf("second link: %v %v", added, err)
+	}
+	if ls, _ := os.ServiceLinks(ctx, pg.ID); len(ls) != 1 || ls[0].IsolatedDB != "first" {
+		t.Fatalf("kept link %+v", ls)
+	}
+	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: pg2.ID, ServiceID: g.service.ID, RedisDB: -1})))
 	l, err := os.ProjectSharedLinks(ctx, other.ID)
 	must(t, err)
 	if len(l) != 1 || l[0].DatabaseID != pg.ID || l[0].ServiceID != api.ID {
@@ -122,3 +131,6 @@ func TestSharedDatabases(t *testing.T) {
 		t.Fatalf("still shared: %+v", list)
 	}
 }
+
+// linkErr drops AddServiceLink's added result where a test checks only the error.
+func linkErr(_ bool, err error) error { return err }

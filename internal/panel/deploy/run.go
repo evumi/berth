@@ -2113,7 +2113,7 @@ func (r *run) cleanupNew(state core.InstanceState) {
 			r.mu.Unlock()
 			err := r.o.removeInstance(cp, grace, state)
 			// Graceful ownership transfer can outlast the metadata write budget.
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), r.o.cfg.CleanupWriteBudget)
 			defer cancel()
 			if err != nil {
 				// May still run: out of the routes, draining, for the sweep (never "failed"

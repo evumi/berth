@@ -106,7 +106,9 @@ type projectState struct {
 	enabled  bool
 	envs     []core.Environment
 	services map[string]*core.Service
-	live     map[string]bool // service|env -> has a live deployment
+	// live caches LiveDeployment per service|env for this evaluation; nil when there is none
+	// (or it failed), so each pair is read at most once per tick.
+	live map[string]*core.Deployment
 }
 
 func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*projectState, []store.CronJob, error) {
@@ -128,7 +130,7 @@ func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*pr
 		return nil, nil, err
 	}
 	st := &projectState{os: os, enabled: slices.Contains(caps, core.CapabilityCron), envs: envs,
-		services: map[string]*core.Service{}, live: map[string]bool{}}
+		services: map[string]*core.Service{}, live: map[string]*core.Deployment{}}
 	for i := range svcs {
 		s := svcs[i]
 		s.Defaults()
@@ -137,15 +139,22 @@ func (m *Manager) loadProject(ctx context.Context, orgID, projectID string) (*pr
 	return st, jobs, nil
 }
 
-func (st *projectState) hasLive(ctx context.Context, svcID, envID string) bool {
+// liveDeployment is the pair's live deployment with an image, nil without one.
+func (st *projectState) liveDeployment(ctx context.Context, svcID, envID string) *core.Deployment {
 	k := svcID + "|" + envID
-	if v, ok := st.live[k]; ok {
-		return v
+	if d, ok := st.live[k]; ok {
+		return d
 	}
 	d, err := st.os.LiveDeployment(ctx, svcID, envID)
-	v := err == nil && d.Image != ""
-	st.live[k] = v
-	return v
+	if err != nil || d.Image == "" {
+		d = nil
+	}
+	st.live[k] = d
+	return d
+}
+
+func (st *projectState) hasLive(ctx context.Context, svcID, envID string) bool {
+	return st.liveDeployment(ctx, svcID, envID) != nil
 }
 
 // The resource scope owns the cursor; execution uses the newest live preview deployment.
@@ -160,8 +169,8 @@ func (st *projectState) targetForScope(ctx context.Context, j *store.CronJob, sc
 		if e.Kind != core.EnvPreview || e.CapabilityScope || e.Status != core.EnvActive {
 			continue
 		}
-		d, err := st.os.LiveDeployment(ctx, j.ServiceID, e.ID)
-		if err != nil || d.Image == "" {
+		d := st.liveDeployment(ctx, j.ServiceID, e.ID)
+		if d == nil {
 			continue
 		}
 		at := d.FinishedAt

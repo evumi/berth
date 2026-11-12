@@ -31,7 +31,7 @@ func buildData(t *testing.T, db *DB, g *graph) *dataFixture {
 	f.backup = &store.Backup{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, Trigger: "manual", ObjectKey: g.org.ID + "/k"}
 	must(t, os.CreateBackup(ctx, f.backup))
 	must(t, os.SetBackupSchedule(ctx, f.db.ID, 3))
-	must(t, os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID}))
+	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID})))
 	chans := []store.NotificationChannel{{Kind: "webhook", SecretCipher: []byte("c"), SecretNonce: []byte("n"), Events: []string{"deployment.failed"}}}
 	must(t, os.ReplaceNotificationChannels(ctx, chans))
 	f.channel = chans[0]
@@ -104,8 +104,8 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 			notFound(t, err)
 		},
 		"AddServiceLink": func(t *testing.T) {
-			notFound(t, sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: fa.db.ID, ServiceID: b.service.ID}))
-			notFound(t, sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: fb.db.ID, ServiceID: a.service.ID}))
+			notFound(t, linkErr(sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: fa.db.ID, ServiceID: b.service.ID})))
+			notFound(t, linkErr(sb.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: fb.db.ID, ServiceID: a.service.ID})))
 		},
 		"ServiceLinks": func(t *testing.T) {
 			l, err := sb.ServiceLinks(ctx, fa.db.ID)
@@ -292,7 +292,7 @@ func TestDataCRUD(t *testing.T) {
 		t.Fatalf("hour 24: %v", err)
 	}
 	// Links are idempotent and vanish with the service.
-	must(t, os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID}))
+	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID})))
 	if l, _ := os.ServiceLinks(ctx, f.db.ID); len(l) != 1 {
 		t.Fatalf("links = %d", len(l))
 	}

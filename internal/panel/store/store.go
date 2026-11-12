@@ -121,6 +121,9 @@ type SystemStore interface {
 	ActiveDeployments(ctx context.Context) ([][2]string, error)
 	// AllLiveInstances backs the route table, which spans orgs by nature (one Traefik).
 	AllLiveInstances(ctx context.Context) ([]core.Instance, error)
+	// LiveInstance is one instance of AllLiveInstances by id (core.ErrNotFound when it is not
+	// live): agent container events name the instance, whatever its org.
+	LiveInstance(ctx context.Context, id string) (*core.Instance, error)
 	AllDomains(ctx context.Context) ([]core.Domain, error)
 
 	// Per-container metrics, 1-minute points, pruned after 7 days.
@@ -418,6 +421,9 @@ type OrgStore interface {
 
 	CreateDomain(ctx context.Context, d *core.Domain) error
 	Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error)
+	// ProjectDomains is Domains(service, "") of every service of the project, in Domains' order
+	// within each service and environment.
+	ProjectDomains(ctx context.Context, projectID string) ([]core.Domain, error)
 	UpdateDomain(ctx context.Context, d *core.Domain) error
 	DeleteDomain(ctx context.Context, id string) error
 
@@ -432,6 +438,11 @@ type OrgStore interface {
 	// SetDeploymentWriter records the DuckDB writer protocol the agent verified on its image.
 	SetDeploymentWriter(ctx context.Context, id, writer string) error
 	LiveDeployment(ctx context.Context, serviceID, environmentID string) (*core.Deployment, error)
+	// ProjectLatestDeployments is Deployments(service, environment, 1) of every pair of the
+	// project's services that has a deployment, and ProjectLiveDeployments is LiveDeployment of
+	// every pair that has one: one read for a project listing instead of one per pair.
+	ProjectLatestDeployments(ctx context.Context, projectID string) ([]core.Deployment, error)
+	ProjectLiveDeployments(ctx context.Context, projectID string) ([]core.Deployment, error)
 	AddDeployEvent(ctx context.Context, e *core.DeployEvent) error
 	DeployEvents(ctx context.Context, deploymentID string) ([]core.DeployEvent, error)
 	// AppendBuildLog and AddDeployEvent write nothing (and no error) once the deployment's logs
@@ -467,6 +478,8 @@ type OrgStore interface {
 	Instance(ctx context.Context, id string) (*core.Instance, error)
 	Instances(ctx context.Context, deploymentID string) ([]core.Instance, error)
 	ServiceInstances(ctx context.Context, serviceID, environmentID string) ([]core.Instance, error)
+	// ProjectServiceInstances is ServiceInstances of every service of the project, all environments.
+	ProjectServiceInstances(ctx context.Context, projectID string) ([]core.Instance, error)
 	// VolumeNode is the node recorded as holding the service's volumes in the environment
 	// ("" when none is recorded). Volumes are node-local, so it pins every later copy.
 	VolumeNode(ctx context.Context, serviceID, environmentID string) (string, error)

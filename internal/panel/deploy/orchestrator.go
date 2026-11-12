@@ -52,6 +52,9 @@ type Config struct {
 	FailoverHoldUntil time.Time
 	// Timeouts per step (defaults: build 60 min, pull 15 min, run 5 min, routes 2 min).
 	BuildTimeout, PullTimeout, RunTimeout, RouteTimeout time.Duration
+	// CleanupWriteBudget bounds the instance row write after a failed deployment stopped one of
+	// its containers; it starts after the stop, which can outlast it (default 10 s).
+	CleanupWriteBudget time.Duration
 	// RouteRetry is the pause between route re-pushes while an ingress node has not confirmed
 	// them; old instances are not stopped until every connected ingress node has (default 5 s).
 	RouteRetry time.Duration
@@ -133,6 +136,9 @@ func (c *Config) defaults() {
 	}
 	if c.RouteTimeout == 0 {
 		c.RouteTimeout = 2 * time.Minute
+	}
+	if c.CleanupWriteBudget == 0 {
+		c.CleanupWriteBudget = 10 * time.Second
 	}
 	if c.RouteRetry == 0 {
 		c.RouteRetry = 5 * time.Second

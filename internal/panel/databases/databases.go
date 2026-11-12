@@ -412,6 +412,9 @@ type Manager struct {
 	// Log is used only for best-effort failures that have nowhere better to go (e.g. a failed
 	// rollback of an already-provisioned isolated database); nil means slog.Default().
 	Log *slog.Logger
+
+	// sharedLocks serializes org-shared link/unlink per database (orgshare.go).
+	sharedLocks keyedLocks
 }
 
 // ErrUnavailable means the panel cannot do something a bound database needs (no Isolator).
@@ -559,7 +562,7 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 			return err
 		}
 		for _, id := range opt.LinkTo {
-			if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: svc.ID, ServiceID: id, CreatedAt: m.now(), RedisDB: -1}); err != nil {
+			if _, err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: svc.ID, ServiceID: id, CreatedAt: m.now(), RedisDB: -1}); err != nil {
 				return err
 			}
 			for _, e := range envs {
@@ -720,7 +723,7 @@ func (m *Manager) LinkIn(ctx context.Context, st store.Store, orgID, databaseID,
 	if err := checkLinkConflict(ctx, os, t, db, false); err != nil {
 		return err
 	}
-	if err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now(), RedisDB: -1}); err != nil {
+	if _, err := os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: db.ID, ServiceID: t.ID, CreatedAt: m.now(), RedisDB: -1}); err != nil {
 		return err
 	}
 	envs, err := activeEnvs(ctx, os, db.ProjectID)

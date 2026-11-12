@@ -535,6 +535,17 @@ func (s *systemStore) AllLiveInstances(ctx context.Context) ([]core.Instance, er
 	return queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE state IN ('starting','healthy','draining') ORDER BY created_at, id`)
 }
 
+func (s *systemStore) LiveInstance(ctx context.Context, id string) (*core.Instance, error) {
+	l, err := queryInstances(ctx, s.d.q, `SELECT `+instanceCols+` FROM instances WHERE id = ? AND state IN ('starting','healthy','draining')`, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(l) == 0 {
+		return nil, mapErr(sql.ErrNoRows, "instance")
+	}
+	return &l[0], nil
+}
+
 func (s *systemStore) AllDomains(ctx context.Context) ([]core.Domain, error) {
 	return queryDomains(ctx, s.d.q, `SELECT `+domainCols+` FROM domains ORDER BY hostname`)
 }

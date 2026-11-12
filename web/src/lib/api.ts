@@ -427,14 +427,11 @@ export const api = {
   // Platform-level HTTPS
   projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
   certificateRecords: () => request<List<CertificateRecord>>('/platform/https/records'),
-  platformHTTPS: () => request<ProjectHTTPS>('/platform/https'),
   setPlatformDNSProvider: (body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; shared_org_ids?: string[] }) => request<ProjectHTTPS>('/platform/https/providers', { method: 'PUT', body }),
   testPlatformDNSProvider: (id: string) => request<{ok: boolean}>(`/platform/https/providers/${id}/test`, { method: 'POST' }),
   setPlatformDBCertificate: (enabled: boolean) => request<{ enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' }>('/platform/https/db-certificate', { method: 'PUT', body: { enabled } }),
   platformOrgs: () => request<PlatformOrgsList>('/platform/orgs'),
   // Legacy project-level HTTPS (deprecated)
-  saveDNSProvider: (org: string, project: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${httpsPath(org,project)}/providers`, { method: 'PUT', body }),
-  testDNSProvider: (org: string, project: string, id: string) => request<{ok: boolean}>(`${httpsPath(org,project)}/providers/${id}/test`, { method: 'POST' }),
   requestCertificates: (org: string, project: string, provider_id: string | undefined, names: string[]) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates`, { method: 'POST', body: { provider_id, names } }),
   retryProjectCertificate: (org: string, project: string, id: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}/certificates/${id}/retry`, { method: 'POST' }),
 
@@ -485,8 +482,6 @@ export const api = {
     body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'terminal_for_members'>>,
   ) => request<Org>(o(org), { method: 'PATCH', body }),
   members: (org: string) => list<Member>(`${o(org)}/members`),
-  addMember: (org: string, body: { email: string; role: Role }) =>
-    request<Member>(`${o(org)}/members`, { method: 'POST', body }),
   updateMember: (org: string, user: string, role: Role) =>
     request<Member>(`${o(org)}/members/${id(user)}`, { method: 'PATCH', body: { role } }),
   removeMember: (org: string, user: string) =>

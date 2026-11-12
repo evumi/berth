@@ -333,8 +333,11 @@ func (m *Manager) LinkExisting(ctx context.Context, st store.Store, orgID, datab
 			return err
 		}
 	}
-	if err := os.AddServiceLink(ctx, link); err != nil {
+	if added, err := os.AddServiceLink(ctx, link); err != nil {
 		return err
+	} else if !added {
+		// The kept row has its own Redis index: variables for this one would point elsewhere.
+		return fmt.Errorf("%s is already linked to %s: %w", t.Name, db.Name, core.ErrConflict)
 	}
 	creds := map[string]Credentials{}
 	for _, e := range hosts {
@@ -425,8 +428,11 @@ func (m *Manager) CommitLinkExistingPostgres(ctx context.Context, st store.Store
 	if err != nil {
 		return err
 	}
-	if err := os.AddServiceLink(ctx, link); err != nil {
+	if added, err := os.AddServiceLink(ctx, link); err != nil {
 		return err
+	} else if !added {
+		// The kept row names its own database: the caller's rollback drops the one prepared here.
+		return fmt.Errorf("%s is already linked to %s: %w", t.Name, p.db.Name, core.ErrConflict)
 	}
 	creds := map[string]Credentials{}
 	for _, e := range hosts {

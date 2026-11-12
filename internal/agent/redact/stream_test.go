@@ -68,3 +68,81 @@ func TestStreamNilRedactor(t *testing.T) {
 		t.Fatalf("got %q", out)
 	}
 }
+
+// A value printed over and over without a newline (yes "$TOKEN" | tr -d '\n') is one run of
+// adjacent matches that never ends. Stream must not hold the run back whole: the held tail
+// stays below MaxLen and no fragment of the value or its encodings is emitted.
+func TestStreamBoundedUnderRepeatedValue(t *testing.T) {
+	for _, n := range []int{32, 64} {
+		secret := randomish(n)
+		r := New([]string{secret})
+		for _, form := range variants(secret) {
+			for _, chunk := range []int{4096, 1000, 33, 1} {
+				s := NewStream(r)
+				stream := strings.Repeat(form, 64<<10/len(form)+1)
+				var out strings.Builder
+				for p := stream; len(p) > 0; {
+					k := min(chunk, len(p))
+					out.Write(s.Write([]byte(p[:k])))
+					p = p[k:]
+					if len(s.held) >= r.MaxLen() {
+						t.Fatalf("n=%d chunk=%d: held %d bytes, MaxLen %d", n, chunk, len(s.held), r.MaxLen())
+					}
+				}
+				out.Write(s.Flush())
+				if got := out.String(); got != "***" {
+					t.Fatalf("n=%d chunk=%d form=%q: got %q", n, chunk, form, got[:min(len(got), 80)])
+				}
+			}
+		}
+	}
+}
+
+// randomish is a deterministic value of n bytes that has no short self-overlaps.
+func randomish(n int) string {
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=&% "
+	b := make([]byte, n)
+	x := uint32(2463534242)
+	for i := range b {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		b[i] = alphabet[x%uint32(len(alphabet))]
+	}
+	return string(b)
+}
+
+// However the output is chunked, Stream emits what Redact makes of the whole, so ordinary text
+// is unchanged and a value in it is masked once.
+func TestStreamMatchesRedact(t *testing.T) {
+	secrets := []string{randomish(32), "hunter2-supersecret", "abcd"}
+	r := New(secrets)
+	var pieces []string
+	for _, v := range secrets {
+		pieces = append(pieces, variants(v)...)
+	}
+	pieces = append(pieces, "a", "ab", "abc", "hunter", " ", "\r\n", "/app # ", "plain text ")
+	x := uint32(1)
+	next := func(n int) int {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		return int(x % uint32(n))
+	}
+	for i := 0; i < 500; i++ {
+		var in strings.Builder
+		for j := next(60); j >= 0; j-- {
+			in.WriteString(pieces[next(len(pieces))])
+		}
+		var parts []string
+		for p := in.String(); len(p) > 0; {
+			k := min(1+next(70), len(p))
+			parts = append(parts, p[:k])
+			p = p[k:]
+		}
+		_, got := feed(NewStream(r), parts...)
+		if want := r.String(in.String()); got != want {
+			t.Fatalf("parts %q:\ngot  %q\nwant %q", parts, got, want)
+		}
+	}
+}

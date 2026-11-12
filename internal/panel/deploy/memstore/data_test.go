@@ -43,7 +43,10 @@ func TestDataCrossTenant(t *testing.T) {
 	bk := &store.Backup{ServiceID: aDB.ID, EnvironmentID: aEnv.ID}
 	must(a.CreateBackup(ctx, bk))
 	must(a.SetBackupSchedule(ctx, aDB.ID, 2))
-	must(a.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: aDB.ID, ServiceID: aApp.ID}))
+	must(linkErr(a.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: aDB.ID, ServiceID: aApp.ID})))
+	if added, err := a.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: aDB.ID, ServiceID: aApp.ID}); err != nil || added {
+		t.Fatalf("relink: %v %v", added, err) // the sqlite store answers the same (shared_databases_test.go)
+	}
 	ch := []store.NotificationChannel{{Kind: "slack"}}
 	must(a.ReplaceNotificationChannels(ctx, ch))
 
@@ -61,8 +64,8 @@ func TestDataCrossTenant(t *testing.T) {
 	nf(b.SetBackupSchedule(ctx, aDB.ID, 5))
 	_, err = b.BackupScheduleOf(ctx, aDB.ID)
 	nf(err)
-	nf(b.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: aDB.ID, ServiceID: bApp.ID}))
-	nf(b.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: bDB.ID, ServiceID: aApp.ID}))
+	nf(linkErr(b.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: aDB.ID, ServiceID: bApp.ID})))
+	nf(linkErr(b.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: bDB.ID, ServiceID: aApp.ID})))
 	if l, _ := b.ServiceLinks(ctx, aDB.ID); len(l) != 0 {
 		t.Fatal("listed A's links")
 	}
@@ -89,3 +92,6 @@ func TestDataCrossTenant(t *testing.T) {
 		t.Fatalf("schedules %+v", all)
 	}
 }
+
+// linkErr drops AddServiceLink's added result where a test checks only the error.
+func linkErr(_ bool, err error) error { return err }

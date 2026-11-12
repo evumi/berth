@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"sort"
@@ -425,44 +426,66 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	live, err := o.store.System().AllLiveInstances(ctx)
+	// One indexed read: a crash-looping container sends these often.
+	ip, err := o.store.System().LiveInstance(ctx, ev.GetInstanceId())
 	if err != nil {
 		return
 	}
-	for _, i := range live {
-		if i.ID != ev.GetInstanceId() {
-			continue
-		}
-		if ev.GetAction() == "start" {
-			if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
-				rctx, rcancel := context.WithTimeout(context.Background(), o.cfg.RouteTimeout)
-				if err := o.router.RefreshRoutes(rctx); err != nil {
-					o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)
-				}
-				rcancel()
+	i := *ip
+	if ev.GetAction() == "start" {
+		if o.adoptAddr(ctx, nodeID, i, ev.GetContainerId(), ev.GetBackendAddr(), ev.GetExtraBackendAddrs()) {
+			rctx, rcancel := context.WithTimeout(context.Background(), o.cfg.RouteTimeout)
+			if err := o.router.RefreshRoutes(rctx); err != nil {
+				o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)
 			}
-			return
-		}
-		if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
-			return
-		}
-		if ev.GetAction() == "stop" {
-			// The panel drains an instance before it stops it: a stop of a healthy one came
-			// from outside Berth (docker stop), and is left as it is.
-			if i.State == core.InstanceHealthy {
-				o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
-				o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
-					"Instance %s was stopped outside Berth (docker stop). It is not started again automatically; redeploy the service to start it.", i.ID))
-			}
-			return
-		}
-		o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
-		o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
-		if i.State == core.InstanceHealthy {
-			o.pruneRecoveries(live)
-			o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.recoveryDelay(i.ID))
+			rcancel()
 		}
 		return
+	}
+	if i.NodeID != nodeID || (i.ContainerID != "" && i.ContainerID != ev.GetContainerId()) {
+		return
+	}
+	if ev.GetAction() == "stop" {
+		// The panel drains an instance before it stops it: a stop of a healthy one came
+		// from outside Berth (docker stop), and is left as it is.
+		if i.State == core.InstanceHealthy {
+			o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
+			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
+				"Instance %s was stopped outside Berth (docker stop). It is not started again automatically; redeploy the service to start it.", i.ID))
+		}
+		return
+	}
+	o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", exitMessage(ev, i.Resources))
+	o.log.Warn("instance exited", "node", nodeID, "instance", i.ID, "action", ev.GetAction(), "exit_code", ev.GetExitCode())
+	if i.State == core.InstanceHealthy {
+		o.pruneStaleRecoveries(ctx, i.ID)
+		o.scheduleRecovery(i, nodeID, ev.GetContainerId(), o.recoveryDelay(i.ID))
+	}
+}
+
+// pruneStaleRecoveries drops armed recoveries of instances that are no longer live, as
+// pruneRecoveries does, reading only those instances instead of every live one.
+func (o *Orchestrator) pruneStaleRecoveries(ctx context.Context, keep string) {
+	o.recoverMu.Lock()
+	ids := make([]string, 0, len(o.recoveries))
+	for id := range o.recoveries {
+		if id != keep {
+			ids = append(ids, id)
+		}
+	}
+	o.recoverMu.Unlock()
+	for _, id := range ids {
+		if _, err := o.store.System().LiveInstance(ctx, id); !errors.Is(err, core.ErrNotFound) {
+			continue
+		}
+		o.recoverMu.Lock()
+		if r := o.recoveries[id]; r != nil {
+			if r.cancel != nil {
+				r.cancel()
+			}
+			delete(o.recoveries, id)
+		}
+		o.recoverMu.Unlock()
 	}
 }
 

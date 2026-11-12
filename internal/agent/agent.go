@@ -526,6 +526,9 @@ type stream struct {
 	err    error         // why, valid after done
 	acked  chan struct{} // closed on the panel's HelloAck: the stream was adopted
 	ackMu  sync.Once
+	// adopt runs once, on the first message the panel sends on the stream (only a registered
+	// conn gets any): results move here before that message is dispatched.
+	adopt sync.Once
 }
 
 // openStream dials client's stream, sends Hello and starts the goroutines that serve it.
@@ -604,10 +607,14 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 					r.err = err
 					return
 				}
+				r.adopt.Do(func() { a.setSess(s, nil) })
 				r.ackMu.Do(func() { close(r.acked) })
 				a.log.Debug("panel adopted the stream", "panel", addr, "remote", ack.GetRemoteAddr(), "path", ack.GetPath())
 				continue
 			}
+			// The registry's resend of a command in flight can beat the HelloAck to this stream;
+			// its result must not go to the old stream the panel already cancelled.
+			r.adopt.Do(func() { a.setSess(s, nil) })
 			a.disp.handle(ctx, sctx, msg)
 		}
 	}()
@@ -639,6 +646,7 @@ func (a *agent) session(ctx context.Context, client agentpb.AgentServiceClient, 
 		return addr, err
 	}
 	a.control.dialed(addr)
+	cur.adopt.Do(func() {}) // current from the start; a late first message must not reclaim it
 	a.setSess(cur.sess, nil)
 	defer func() { a.setSess(nil, cur.sess) }()
 
@@ -689,9 +697,9 @@ func (a *agent) takeover(ctx context.Context, cur *stream, addr string) (*stream
 	if err != nil {
 		return nil, nil, err
 	}
-	// Results and heartbeats move to the new stream right away: when it is adopted the old
-	// one is about to end, and when it is refused the panel resends what was lost on it.
-	a.setSess(next.sess, nil)
+	// Results and logs stay on cur until the panel adopts next (its first message on
+	// next, see openStream): a refused or stalled stream is never adopted, and the panel only
+	// resends what was lost on cur once it cancels cur, which it does on adopting next.
 	window := time.NewTimer(a.cfg.MeshTakeoverWindow)
 	defer window.Stop()
 	select {
@@ -699,6 +707,7 @@ func (a *agent) takeover(ctx context.Context, cur *stream, addr string) (*stream
 		if _, err := a.conns.use(addr); err != nil { // renewals now run over the mesh connection
 			a.log.Warn("mesh connection lost right after the takeover", "err", err)
 		}
+		a.setSess(next.sess, nil)
 		a.control.switched(addr)
 		a.log.Info("control stream moved to the mesh address", "panel", addr, "old", cur.addr)
 		return next, client, nil
@@ -709,7 +718,7 @@ func (a *agent) takeover(ctx context.Context, cur *stream, addr string) (*stream
 	}
 	next.cancel()
 	<-next.done
-	a.setSess(cur.sess, nil)
+	a.setSess(cur.sess, nil) // next may have been adopted by a message without the ack
 	return nil, nil, err
 }
 

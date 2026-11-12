@@ -111,7 +111,7 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 				if m.Level != logger.Info {
 					level = " " + string(m.Level)
 				}
-				out.Line(fmt.Sprintf("railpack%s: %s", level, summarize(m.Msg)))
+				out.Line(fmt.Sprintf("railpack%s: %s", level, summarize(out.redact, m.Msg)))
 			}
 			if len(r.res.DetectedProviders) > 0 && r.res.DetectedProviders[0] != "" {
 				out.Line("railpack: detected " + strings.Join(r.res.DetectedProviders, ", "))
@@ -121,7 +121,7 @@ func planRailpack(ctx context.Context, appDir, planDir string, env map[string]st
 			if ctx.Err() != nil || errors.Is(r.err, context.DeadlineExceeded) || errors.Is(r.err, context.Canceled) {
 				return r.err
 			}
-			return fmt.Errorf("railpack: plan (transient, retry): %s", summarize(r.err.Error()))
+			return fmt.Errorf("railpack: plan (transient, retry): %s", summarize(out.redact, r.err.Error()))
 		}
 		if r.res == nil || !r.res.Success || r.res.Plan == nil {
 			return errors.New("railpack: could not plan the app (see build log)")
@@ -144,20 +144,33 @@ const (
 	maxRailpackMsgLen = 300
 )
 
-func summarize(s string) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
-		s = strings.TrimSpace(s[:i]) + " (...)"
+// summarize redacts s before any cut: a value cut to a prefix no longer matches, and its prefix
+// would reach the log. It redacts again after dropping control bytes, which could otherwise
+// join a value split by one; newlines stay until then, so a multi-line value matches whole.
+func summarize(red Redactor, s string) string {
+	if red != nil {
+		s = string(red.Redact([]byte(s)))
 	}
 	s = strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if (r < 0x20 && r != '\n' && r != '\r') || r == 0x7f {
 			return -1
 		}
 		return r
 	}, s)
+	if red != nil {
+		s = string(red.Redact([]byte(s)))
+	}
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, "\r\n"); i >= 0 {
+		s = strings.TrimSpace(s[:i]) + " (...)"
+	}
 	if len(s) > maxRailpackMsgLen {
 		cut := maxRailpackMsgLen
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		// Never between two '*': a cut inside "***" would read as a broken mask.
+		for cut > 0 && s[cut-1] == '*' && s[cut] == '*' {
 			cut--
 		}
 		s = s[:cut] + "..."

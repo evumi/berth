@@ -317,8 +317,8 @@ func (r *Runtime) followJobLogs(ctx context.Context, id string, red *redact.Reda
 		return
 	}
 	defer rc.Close()
-	stdout := newLogPipe(red, "", false, emit)
-	stderr := newLogPipe(red, "", true, emit)
+	stdout := newFramedLogPipe(red, "", false, emit)
+	stderr := newFramedLogPipe(red, "", true, emit)
 	if _, err := stdcopy.StdCopy(stdout, stderr, rc); err != nil && !errors.Is(err, io.EOF) && ctx.Err() == nil {
 		r.log.Debug("job logs", "container", id, "err", err)
 	}

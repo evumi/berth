@@ -85,10 +85,10 @@ var storageSpecs = []*spec{
 	// ---- workers ----
 	{name: "worker get", use: "The project's Worker document", method: "GET", path: projP + "/worker", scope: "services:read"},
 	{name: "worker create", use: "Create the project's Worker (editor starter or a Git repository)", method: "POST", path: projP + "/worker", scope: "services:write", dataFile: true, emptyObject: true,
-		body: []field{str("database", "database", "none, sqlite or libsql"), boolean("d2", "d2", "Bind the project libSQL"), str("repo-url", "source.repo_url", "Git repository"), str("branch", "source.branch", "Branch"), str("subdir", "source.subdir", "Directory")}},
+		body: []field{str("database", "database", "none or libsql"), boolean("d2", "d2", "Bind the project libSQL"), str("repo-url", "source.repo_url", "Git repository"), str("branch", "source.branch", "Branch"), str("subdir", "source.subdir", "Directory")}},
 	{name: "worker save", use: "Save a source revision from a directory (--dir) or a JSON body (--data-file)", method: "PUT", path: projP + "/worker", scope: "services:write", dataFile: true,
 		body: []field{file("dir", "_.dir", "Directory to pack as files (text files only; .git, node_modules and .berth are left out)"),
-			req("revision", "revision", "The current revision the save is based on"), str("database", "database", "none, sqlite or libsql (default: unchanged)"),
+			req("revision", "revision", "The current revision the save is based on"), str("database", "database", "none or libsql (default: unchanged)"),
 			field{flag: "app", key: "_.app", usage: "Pack as an app Worker (1000 files, 1 MiB each, 8 MiB; default: editor limits)", kind: KindBool, cliOnly: true}},
 		before: workerSaveBody},
 	{name: "worker versions", use: "Newest saved revisions", method: "GET", path: projP + "/worker/versions", scope: "services:read"},

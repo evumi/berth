@@ -319,7 +319,15 @@ func (c *cfRecords) deleteA(ctx context.Context, zone, name string) error {
 		if err != nil {
 			return errors.New("Cloudflare A record delete failed")
 		}
+		// A refused delete (403, 429) still answers: without this the stale record stays, unreported.
+		var out struct {
+			Success bool `json:"success"`
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
 		resp.Body.Close()
+		if err != nil || !out.Success {
+			return errors.New("Cloudflare A record delete failed")
+		}
 	}
 	return nil
 }

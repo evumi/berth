@@ -227,8 +227,9 @@ type DataStore interface {
 	BackupScheduleOf(ctx context.Context, serviceID string) (*BackupSchedule, error)
 
 	// AddServiceLink links two services of this org (idempotent): of the same project, or a
-	// service of another project to a database with a SharedDatabase row.
-	AddServiceLink(ctx context.Context, l *ServiceLink) error
+	// service of another project to a database with a SharedDatabase row. added is false when
+	// the pair was linked already: that row, with its own database or Redis index, is kept.
+	AddServiceLink(ctx context.Context, l *ServiceLink) (added bool, err error)
 	// ServiceLinks lists the links of a database service.
 	ServiceLinks(ctx context.Context, databaseID string) ([]ServiceLink, error)
 	DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error

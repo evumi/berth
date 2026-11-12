@@ -86,6 +86,10 @@ type Server struct {
 	removedMu sync.Mutex
 	removed   map[string]bool
 
+	// lifeMus (node id -> *sync.Mutex) orders a stream's registration against the teardown of
+	// the same node's previous one; other nodes connect and disconnect in parallel.
+	lifeMus sync.Map
+
 	// epoch is this panel's signed epoch (nil: none configured). superseded is set once a node
 	// proved a newer panel exists: this one adopts no node from then on (epoch.go).
 	epoch      *agentpb.PanelEpoch
@@ -449,7 +453,13 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		ExternalWarnings(n.ExternalAllowlist, n.ExternalAllowlistError, n.ExternalPorts)...)
 	n.Warnings = append(n.Warnings, EdgeWarnings(n.Ingress, hello.GetEdge())...)
 	n.Warnings = append(n.Warnings, DataplaneWarnings(hello.GetDataplane())...)
+	// The node's lifeMu: the previous stream's teardown either finished (offline row,
+	// OnDisconnect) before this stream's row and registration, or finds itself replaced and does
+	// neither.
+	life := s.lifeMu(n.ID)
+	life.Lock()
 	if err := s.st.System().UpdateNodeIfSerial(ctx, n, n.CertSerial); err != nil {
+		life.Unlock()
 		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrConflict) {
 			return status.Error(codes.PermissionDenied, "node was removed or its certificate changed")
 		}
@@ -471,6 +481,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			DBForwarderOffReason: hello.GetDbForwarderOffReason()},
 		dataplane: hello.GetDataplane()}
 	s.reg.register(c)
+	life.Unlock()
 	// The adoption signal an agent's takeover waits for. It carries a request id so an older
 	// agent answers "unknown command" (dropped here) instead of logging a warning.
 	go func() {
@@ -506,7 +517,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 				s.reg.recordGeoStatus(c, hb)
 				s.reg.recordControl(c, hb)
 			}
-			s.handle(ctx, n.ID, m, hooks, ms)
+			s.handle(ctx, c, m, hooks, ms)
 		}
 	}()
 
@@ -534,6 +545,10 @@ loop:
 		}
 	}
 	cancel()
+	// Under the node's lifeMu, and OnDisconnect before it is released: a stream of the same node
+	// that registers next must not have its online row overwritten, or its OnHello undone, by
+	// this teardown landing late (the node would stay "gone" to the hooks while it is connected).
+	life.Lock()
 	current := s.reg.unregister(c)
 	close(c.done)
 	if current {
@@ -543,10 +558,11 @@ loop:
 		}
 		scancel()
 		if hooks.OnDisconnect != nil {
-			go hooks.OnDisconnect(n.ID)
+			hooks.OnDisconnect(n.ID)
 		}
 		s.log.Info("node disconnected", "node", n.ID)
 	}
+	life.Unlock()
 	if errors.Is(result, context.Canceled) {
 		return nil
 	}
@@ -738,7 +754,8 @@ func (s *Server) recordMesh(ctx context.Context, nodeID string, hb *agentpb.Hear
 	}
 }
 
-func (s *Server) handle(ctx context.Context, nodeID string, m *agentpb.AgentMessage, hooks Hooks, ms *meshSeen) {
+func (s *Server) handle(ctx context.Context, c *conn, m *agentpb.AgentMessage, hooks Hooks, ms *meshSeen) {
+	nodeID := c.nodeID
 	switch x := m.GetMsg().(type) {
 	case *agentpb.AgentMessage_WafEventsJson:
 		if hooks.OnWAFEvents != nil {
@@ -751,7 +768,7 @@ func (s *Server) handle(ctx context.Context, nodeID string, m *agentpb.AgentMess
 	case *agentpb.AgentMessage_ExecOutput:
 		s.reg.deliverExec(nodeID, x.ExecOutput)
 	case *agentpb.AgentMessage_Heartbeat:
-		s.reg.recordHeartbeat(ctx, nodeID, x.Heartbeat)
+		s.reg.recordHeartbeat(c, x.Heartbeat)
 		s.recordMesh(ctx, nodeID, x.Heartbeat, hooks, ms)
 		if err := s.st.System().SetNodeStatus(ctx, nodeID, core.NodeOnline, s.now()); err != nil && ctx.Err() == nil {
 			s.log.Warn("update node status", "node", nodeID, "err", err)
@@ -837,4 +854,11 @@ func (s *Server) RemoveNode(ctx context.Context, nodeID string) error {
 	}
 	s.log.Info("node removed", "node", nodeID)
 	return nil
+}
+
+// lifeMu returns the node's registration/teardown lock. One mutex per node id ever seen is
+// kept: nodes are few, and dropping one while a stream holds it would break the ordering.
+func (s *Server) lifeMu(nodeID string) *sync.Mutex {
+	m, _ := s.lifeMus.LoadOrStore(nodeID, &sync.Mutex{})
+	return m.(*sync.Mutex)
 }

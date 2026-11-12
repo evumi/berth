@@ -5,6 +5,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -16,6 +17,7 @@ import (
 // fakeIsolator is a PostgresIsolator that never talks to an agent; it records every call so
 // tests can assert how many times, and with what, it was invoked.
 type fakeIsolator struct {
+	mu            sync.Mutex
 	requiredModes []string
 	provisioned   []string // "envID/name/password"
 	deprovisioned []string // "envID/name"
@@ -23,6 +25,8 @@ type fakeIsolator struct {
 }
 
 func (f *fakeIsolator) Provision(_ context.Context, _ *core.Service, envID, name, password, requiredPoolMode string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.fail {
 		return errors.New("isolator unavailable")
 	}
@@ -32,6 +36,8 @@ func (f *fakeIsolator) Provision(_ context.Context, _ *core.Service, envID, name
 }
 
 func (f *fakeIsolator) Deprovision(_ context.Context, _ *core.Service, envID, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.deprovisioned = append(f.deprovisioned, envID+"/"+name)
 	return nil
 }

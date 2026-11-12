@@ -127,6 +127,7 @@ func (r *Runtime) Exec(ctx context.Context, req *agentpb.ExecStart) (*ExecProces
 	values = append(values, envSecrets(ins.Config.Env, ins.Config.Labels[LabelRedactEnv])...)
 	fv, err := r.fileSecrets(ctx, ins.ID, ins.Config.Labels[LabelFiles])
 	if err != nil {
+		hj.Close() // the shell is already running: hang up, or it stays in the container
 		return nil, err
 	}
 	values = append(values, fv...)

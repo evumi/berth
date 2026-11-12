@@ -542,6 +542,53 @@ func TestTakeoverIgnoresOldStreamClosingWithoutAck(t *testing.T) {
 	}
 }
 
+// A takeover whose mesh stream passes the checks but is never answered (no HelloAck, never
+// adopted) must leave results on the public stream: the panel never resends what it cannot
+// see was lost, since the public conn stays current.
+func TestStalledTakeoverKeepsResultsOnCurrentStream(t *testing.T) {
+	public, meshLn := listenLoopback(t, "127.0.0.1"), listenLoopback(t, "127.0.0.1")
+	meshAddr := meshLn.Addr().String()
+	panelDir := t.TempDir()
+	p := newMeshPanel(t, memstore.New(), panelDir, public, nil)
+	// Behind the mesh address a server with the panel's CA holds every stream unanswered.
+	stalled, err := agentsrv.NewServer(agentsrv.Config{DataDir: panelDir, AdvertiseAddr: meshAddr, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}, memstore.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := make(chan struct{}, 1)
+	g2 := stalled.GRPCServer(grpc.ChainStreamInterceptor(func(_ any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+		select {
+		case held <- struct{}{}:
+		default:
+		}
+		<-ss.Context().Done()
+		return ss.Context().Err()
+	}))
+	go func() { _ = g2.Serve(meshLn) }()
+	defer g2.Stop()
+	dir := t.TempDir()
+	joinedMesh(t, dir, "127.0.0.1")
+	cli := &meshCLI{running: true, self: "127.0.0.1"}
+	nodeID, _ := runMeshAgent(t, p, dir, cli, nil)
+	p.waitHello(10 * time.Second)
+	p.announce(meshAddr)
+	select {
+	case <-held:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent never opened the mesh stream")
+	}
+	time.Sleep(200 * time.Millisecond) // Hello sent; inside the 3 s takeover window
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if r, err := p.srv.Registry().Send(ctx, nodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Ping{Ping: &agentpb.Ping{}}}); err != nil || !r.GetOk() {
+		t.Fatalf("result during the takeover window: %v %v", r, err)
+	}
+	st := p.waitControl("takeover given up", nodeID, func(st agentsrv.ControlStatus) bool { return st.SwitchError != "" })
+	if st.DialAddr != public.Addr().String() || p.gone.Load() != 0 {
+		t.Fatalf("stream moved or node went offline: %+v %d", st, p.gone.Load())
+	}
+}
+
 // After a switch, an agent restart and a panel restart both come back over the mesh address,
 // the control address can move, and with the public entrance closed the private reconnect
 // still succeeds.

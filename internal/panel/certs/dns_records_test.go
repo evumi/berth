@@ -285,6 +285,15 @@ func TestCFRecordsUpsertUpdateDeleteList(t *testing.T) {
 	if h.calls != 2 {
 		t.Fatalf("delete calls = %d, want 2 (find, delete)", h.calls)
 	}
+	// A refused delete is an error, not a silently kept record.
+	h.calls = 0
+	h.bodies = []string{
+		`{"success":true,"result":[{"id":"rec1"}]}`,
+		`{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}`,
+	}
+	if err := c.deleteA(ctx, "example.com", "shop.db.example.com"); err == nil {
+		t.Fatal("a refused delete reported success")
+	}
 
 	h.calls = 0
 	h.bodies = []string{

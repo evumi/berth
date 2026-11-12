@@ -187,6 +187,7 @@ func (s *cleanupContextStore) UpdateInstanceRouting(ctx context.Context, id stri
 func TestHandoffCleanupMetadataBudgetStartsAfterStop(t *testing.T) {
 	e := newTestEnv(t, 1)
 	e.stop()
+	e.o.cfg.CleanupWriteBudget = 200 * time.Millisecond // stopped above: nothing else reads it
 	svc := e.service("svc_cleanup", func(s *core.Service) { s.StopGrace = 60 })
 	os := &cleanupContextStore{OrgStore: e.st.Org(e.org)}
 	inst := &core.Instance{ID: "ins_cleanup", OrgID: e.org, ServiceID: svc.ID, EnvironmentID: e.env, NodeID: "node1", ContainerID: "ctr-cleanup", State: core.InstanceHealthy}
@@ -195,7 +196,7 @@ func TestHandoffCleanupMetadataBudgetStartsAfterStop(t *testing.T) {
 	}
 	e.agents.setHook(func(_ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 		if msg.GetStop() != nil {
-			time.Sleep(10100 * time.Millisecond)
+			time.Sleep(e.o.cfg.CleanupWriteBudget + 100*time.Millisecond) // a budget started before the stop would be spent
 			return okRes(msg), nil, true
 		}
 		return nil, nil, false

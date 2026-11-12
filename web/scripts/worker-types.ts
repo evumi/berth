@@ -19,7 +19,10 @@ export function workerTypeFiles(): Record<string, string> {
     }
   }
   const tsDir = dirname(require.resolve('typescript'))
-  for (const name of readdirSync(tsDir)) if (/^lib\..*\.d\.ts$/.test(name)) files[`/typescript/${name}`] = readFileSync(join(tsDir, name), 'utf8')
+  // The editor compiles with es2023 + dom (worker-language/service.ts); the Web Worker and
+  // Windows Script Host libraries are reachable only from the lib.*.full bundles it never loads.
+  const unused = /^lib\.(webworker(\..*)?|scripthost|.*\.full)\.d\.ts$/
+  for (const name of readdirSync(tsDir)) if (/^lib\..*\.d\.ts$/.test(name) && !unused.test(name)) files[`/typescript/${name}`] = readFileSync(join(tsDir, name), 'utf8')
   const bunPackage = require.resolve('@types/bun/package.json')
   const bunTypes = require.resolve('bun-types/package.json', { paths: [dirname(bunPackage)] })
   const nodePackage = require.resolve('@types/node/package.json')
