@@ -1,4 +1,7 @@
-//go:build unix
+//go:build linux
+
+// The agent hands sockets over only on Linux; darwin rejects the adopted listener in adopt's
+// socket checks, so these tests run where the code runs.
 
 package handover
 

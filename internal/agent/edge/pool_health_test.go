@@ -243,7 +243,13 @@ func TestHealthSustainedFailureAndRecovery(t *testing.T) {
 	e, logs := healthEdge(t, Config{HealthInterval: 10 * time.Second, HealthRetry: 20 * time.Millisecond, HealthFailures: 3},
 		&agentpb.EdgeHost{Host: host, Backends: []*agentpb.EdgeBackend{{Url: url}}, HealthPath: "/ready"})
 	p := e.tab.Load().hosts[host].pool
-	waitFor(t, 2*time.Second, "the first check", func() bool { return a.checks.Load() >= 1 })
+	// Wait for the first check's result to be recorded, not just for the request: resetting
+	// nextCheck before record() runs would be overwritten with now+interval.
+	waitFor(t, 2*time.Second, "the first check", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return a.checks.Load() >= 1 && !p.backends[0].nextCheck.IsZero()
+	})
 	// Healthy backends are checked once an interval: make this one due again.
 	p.mu.Lock()
 	p.backends[0].nextCheck = time.Time{}
