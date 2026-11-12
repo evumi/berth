@@ -504,7 +504,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	// another node). One it can dial as well keeps its routers; none at all means no router.
 	elsewhere := map[key]bool{}
 	for _, i := range in.Instances {
-		if i.Weight <= 0 || i.State != core.InstanceHealthy || i.BackendAddr == "" {
+		if !Routable(i) {
 			continue
 		}
 		sv, ok := in.Services[i.ServiceID]
@@ -873,6 +873,13 @@ func panelBackends(opt Options) []string {
 		}
 	}
 	return out
+}
+
+// Routable reports whether an instance belongs in the route table, before node presence and
+// per-node reachability are applied. Runtime health and the ingress view share it so they
+// agree with what is rendered.
+func Routable(i core.Instance) bool {
+	return i.Weight > 0 && i.State == core.InstanceHealthy && i.BackendAddr != ""
 }
 
 func healthFor(sv core.Service, opt Options) *healthCheck {

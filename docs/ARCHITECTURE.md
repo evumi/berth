@@ -314,12 +314,20 @@ previous live deployment once the new one is live.
    timeline note and stops until a new deployment. An explicit `docker stop` of a serving
    instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
    are never sent the command.
-   **Runtime health** (`runtime_health.go`). Every 15 seconds, bounded to four concurrent
-   service checks, the panel checks live application instances through agents advertising
-   `runtime_health_recovery`. Running is not readiness: failing checks withdraw the instance
-   (healthy lifecycle state, routing weight zero). After the configured startup window,
-   Berth rechecks and restarts an unhealthy process, using the existing recovery budget and
-   backoff. A Docker start never restores traffic; only successful health probes do. Agent
+   **Runtime health** (`runtime_health.go`). Every 15 seconds (`RuntimeHealthInterval`),
+   bounded to four concurrent service checks, the panel checks live application instances
+   through agents advertising `runtime_health_recovery`; instances that are failing are
+   rechecked every 3 seconds (`RuntimeHealthRecheck`, at most the interval). Running is not
+   readiness: a process that exited or is restarting is withdrawn at once (healthy lifecycle
+   state, routing weight zero). A routed instance passes a check with one answer in the probe
+   window; a withdrawn one needs two in a row to get traffic back. A running process that
+   fails its probes is withdrawn only after two consecutive failed checks, and never as the
+   last routed replica (on an online node) of its service and environment: one probe window (twice the health timeout) is as often a stall (GC
+   pause, CPU burst) as a failure, and withdrawing every replica turns a slow service into
+   the not-ready page while taking its backends out of the ingress pool. The last replica
+   keeps its traffic, with the Traefik/edge health checks deciding per backend, until its
+   restart is due; then it is drained like the others. After the configured startup window,
+   Berth restarts an unhealthy process, using the existing recovery budget and backoff. A Docker start never restores traffic; only successful health probes do. Agent
    connection failures are unknown, not application failures. Recovery occupies the service's
    deployment slot, so stop/delete waits for it and deployment cannot race it. Database cluster
    members retain their own recovery. No-port workers retain process-exit recovery.

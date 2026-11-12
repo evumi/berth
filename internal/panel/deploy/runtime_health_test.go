@@ -39,13 +39,13 @@ func TestRuntimeHealthVerifiesRestartBeforeRestoringTraffic(t *testing.T) {
 	})
 	check := func() { e.o.checkRuntimeHealth(context.Background(), inst); e.o.bg.Wait() }
 	check()
-	if got := e.instances(d.ID)[0]; got.Weight != 0 || restarts != 0 {
-		t.Fatalf("unhealthy should withdraw traffic and allow startup grace: %+v restarts=%d", got, restarts)
+	if got := e.instances(d.ID)[0]; got.Weight != inst.Weight || restarts != 0 {
+		t.Fatalf("the only replica keeps traffic during its startup grace: %+v restarts=%d", got, restarts)
 	}
 	now = now.Add(61 * time.Second)
 	check()
-	if restarts != 1 {
-		t.Fatalf("restarts=%d", restarts)
+	if got := e.instances(d.ID)[0]; got.Weight != 0 || restarts != 1 {
+		t.Fatalf("a due restart should drain first: %+v restarts=%d", got, restarts)
 	}
 	// The start event is NOT readiness; the second process is still broken.
 	e.o.OnEvent(inst.NodeID, &agentpb.ContainerEvent{InstanceId: inst.ID, ContainerId: inst.ContainerID, Action: "start"})

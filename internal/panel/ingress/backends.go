@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy"
+	"github.com/evumi/berth/internal/panel/routing"
 )
 
 // Backend verification. "Ingress ready" (verifyIngress: the public TLS probe reaches this
@@ -142,7 +143,7 @@ func (m *Manager) checkBackends(ctx context.Context, n core.Node) ([]core.Ingres
 		}
 		h := core.IngressHostname{Host: e.host, CheckedAt: now, Instances: []core.IngressBackend{}}
 		for _, i := range insts {
-			if i.State != core.InstanceHealthy || i.Weight <= 0 || i.BackendAddr == "" {
+			if !routing.Routable(i) {
 				continue
 			}
 			node := byID[i.NodeID]

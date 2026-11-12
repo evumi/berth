@@ -9,6 +9,8 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/routing"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // Recovery shares the deployment slot: stop/delete cancels and waits for it, and a
@@ -40,8 +42,11 @@ func (o *Orchestrator) runtimeHealthLoop(ctx context.Context) {
 	if o.cfg.RuntimeHealthInterval < 0 || o.cfg.RecoverGrace < 0 {
 		return
 	}
-	ticker := time.NewTicker(o.cfg.RuntimeHealthInterval)
+	// The loop ticks at the recheck cadence; healthy instances are still checked only every
+	// RuntimeHealthInterval (healthCheckDue).
+	ticker := time.NewTicker(o.cfg.RuntimeHealthRecheck)
 	defer ticker.Stop()
+	checked := map[string]time.Time{} // instance id -> last check, rebuilt from the live set
 	for {
 		select {
 		case <-ctx.Done():
@@ -53,10 +58,18 @@ func (o *Orchestrator) runtimeHealthLoop(ctx context.Context) {
 			continue
 		}
 		o.pruneRecoveries(live)
+		now := o.cfg.Now()
+		next := make(map[string]time.Time, len(live))
 		groups := map[string][]core.Instance{}
 		for _, i := range live {
+			next[i.ID] = checked[i.ID]
+			if !o.healthCheckDue(i.ID, checked[i.ID], now) {
+				continue
+			}
+			next[i.ID] = now
 			groups[i.ServiceID+"|"+i.EnvironmentID] = append(groups[i.ServiceID+"|"+i.EnvironmentID], i)
 		}
+		checked = next
 		var wg sync.WaitGroup
 		slots := make(chan struct{}, 4)
 		for _, instances := range groups {
@@ -80,6 +93,58 @@ func (o *Orchestrator) runtimeHealthLoop(ctx context.Context) {
 		}
 		wg.Wait()
 	}
+}
+
+// healthCheckDue reports whether instance id should be probed now. A failing instance is
+// probed at the recheck cadence: a withdrawal is confirmed, and traffic restored, within
+// seconds instead of a whole RuntimeHealthInterval. Once its restart budget is spent nothing
+// is pending any more, so it falls back to the normal interval.
+func (o *Orchestrator) healthCheckDue(id string, last, now time.Time) bool {
+	if last.IsZero() || now.Sub(last) >= o.cfg.RuntimeHealthInterval {
+		return true
+	}
+	o.recoverMu.Lock()
+	defer o.recoverMu.Unlock()
+	r := o.recoveries[id]
+	return r != nil && !r.unhealthySince.IsZero() && !r.stopped && !r.exhausted
+}
+
+// runtimeHealthConfirm is how many consecutive failed checks withdraw a running instance.
+// One failed probe window (2x the health timeout) is as often a stall (a GC pause, a CPU
+// burst) as a failure, and the ingress health checks (Traefik, the edge pool) already stop
+// sending requests to a backend that does not answer.
+const runtimeHealthConfirm = 2
+
+// shouldWithdraw decides whether a failing routed instance loses its traffic. A process that
+// is gone serves nothing and leaves at once. A running one that fails its probes leaves once
+// the failure is confirmed, but never as the last routed replica of its service: when every
+// replica stalls together, withdrawing all of them turns a slow service into a 503 page and
+// takes the backends out of the ingress pool, whose own checks would have restored them on
+// the first answer. The last replica leaves only when a restart is due (a sustained failure).
+// last is true only when the sibling lookup succeeded and found no other serving replica.
+func (o *Orchestrator) shouldWithdraw(ctx context.Context, os store.OrgStore, i core.Instance, outcome string, failures int, due bool) (withdraw, last bool) {
+	switch {
+	case outcome != "unhealthy" || due:
+		return true, false
+	case failures < runtimeHealthConfirm:
+		return false, false
+	}
+	siblings, err := os.ServiceInstances(ctx, i.ServiceID, i.EnvironmentID)
+	if err != nil {
+		return false, false // unknown: keep serving, the ingress check still applies
+	}
+	for _, s := range siblings {
+		if s.ID == i.ID || !routing.Routable(s) {
+			continue
+		}
+		// The router drops replicas on nodes that are out of service, so only an online node
+		// counts. This is stricter than the router's disconnect grace, which errs toward
+		// keeping this replica.
+		if n, err := o.store.System().Node(ctx, s.NodeID); err == nil && n.Status == core.NodeOnline {
+			return true, false
+		}
+	}
+	return false, true
 }
 
 func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance) {
@@ -109,11 +174,17 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		return
 	}
 	timeout := max(svc.Health.TimeoutSeconds, 1)
+	// A routed instance stays with one answer in the window: two in a row inside 2x the
+	// timeout made one slow response a failure. A withdrawn one needs two to get traffic back.
+	threshold := int32(2)
+	if i.Weight > 0 {
+		threshold = 1
+	}
 	probe, pw := databases.HealthProbe(svc)
 	request := &agentpb.RecoverContainer{
 		InstanceId: i.ID, ContainerId: i.ContainerID, InspectOnly: true, GraceSeconds: int32(max(svc.StopGrace, 1)),
 		Health: &agentpb.CheckHealth{ContainerId: i.ContainerID, BackendAddr: i.BackendAddr,
-			Path: svc.Health.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout), HealthyThreshold: 2,
+			Path: svc.Health.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout), HealthyThreshold: threshold,
 			StartTimeoutSeconds: int32(max(2*timeout, 4)), Probe: probe, ProbePasswordEnv: pw},
 	}
 	call := func() (*agentpb.CommandResult, error) {
@@ -132,6 +203,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		weight := r.weight
 		r.unhealthySince = time.Time{}
 		r.nextRestart = time.Time{}
+		r.failures, r.holding = 0, false
 		o.recoverMu.Unlock()
 		if i.Weight == 0 {
 			if weight <= 0 {
@@ -152,22 +224,34 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if r.unhealthySince.IsZero() {
 		r.unhealthySince = now
 	}
+	r.failures++
 	if i.Weight > 0 {
 		r.weight = i.Weight
 	}
 	// Give a restarted process its configured startup window before intervening again.
 	due := now.Sub(r.unhealthySince) >= time.Duration(max(svc.Health.StartTimeoutSecs, 1))*time.Second && !now.Before(r.nextRestart)
 	stopped = r.stopped
+	failures := r.failures
 	o.recoverMu.Unlock()
 	if stopped {
 		return
 	}
 	if i.Weight > 0 {
-		if os.UpdateInstanceRouting(ctx, i.ID, core.InstanceHealthy, core.InstanceHealthy, 0) != nil {
-			return
+		if withdraw, last := o.shouldWithdraw(ctx, os, *i, outcome, failures, due); !withdraw {
+			o.recoverMu.Lock()
+			report := last && !r.holding
+			r.holding = r.holding || report
+			o.recoverMu.Unlock()
+			if report {
+				o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s is failing runtime health checks (%s) but is the last replica serving traffic; it keeps its traffic and the ingress health check decides per backend. Berth restarts it if it does not recover.", i.ID, outcome))
+			}
+		} else {
+			if ctx.Err() != nil || os.UpdateInstanceRouting(ctx, i.ID, core.InstanceHealthy, core.InstanceHealthy, 0) != nil {
+				return
+			}
+			o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed runtime health checks (%s); traffic withdrawn. Berth will verify recovery before restoring it.", i.ID, outcome))
+			o.settleRoutes()
 		}
-		o.event(ctx, os, i.DeploymentID, "", fmt.Sprintf("Instance %s failed runtime health checks (%s); traffic withdrawn. Berth will verify recovery before restoring it.", i.ID, outcome))
-		o.settleRoutes()
 	}
 	if !due || outcome == "restarting" || ctx.Err() != nil {
 		return

@@ -30,6 +30,8 @@ type recovery struct {
 	unhealthySince time.Time
 	nextRestart    time.Time
 	weight         int
+	failures       int  // consecutive failed runtime health checks
+	holding        bool // kept routed as the last replica while failing; reported once
 }
 
 // scheduleRecovery arms one attempt for the instance after delay, unless one is pending or the
@@ -94,6 +96,7 @@ func (o *Orchestrator) cancelRecovery(nodeID, instID, containerID string) {
 		}
 		r.stopped = false              // an explicit start re-enables recovery after an operator stop
 		r.unhealthySince = time.Time{} // every new process gets its startup grace, never traffic
+		r.failures, r.holding = 0, false
 	}
 }
 

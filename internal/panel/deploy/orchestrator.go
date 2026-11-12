@@ -90,6 +90,10 @@ type Config struct {
 	RecoverWindow      time.Duration
 	// RuntimeHealthInterval is the ongoing probe cadence (default 15s; negative disables).
 	RuntimeHealthInterval time.Duration
+	// RuntimeHealthRecheck is the cadence for instances that are failing runtime health
+	// checks, so a withdrawn replica gets traffic back soon after it answers again (default
+	// 3 s, at most RuntimeHealthInterval).
+	RuntimeHealthRecheck time.Duration
 	// MigrationRetention is how long a migrated service's volumes stay on the node it left
 	// (default 72 h); MigrationSweep is how often the due ones are removed (default 10 min;
 	// negative disables).
@@ -163,6 +167,12 @@ func (c *Config) defaults() {
 	}
 	if c.RuntimeHealthInterval == 0 {
 		c.RuntimeHealthInterval = 15 * time.Second
+	}
+	if c.RuntimeHealthRecheck <= 0 {
+		c.RuntimeHealthRecheck = 3 * time.Second
+	}
+	if c.RuntimeHealthInterval > 0 {
+		c.RuntimeHealthRecheck = min(c.RuntimeHealthRecheck, c.RuntimeHealthInterval)
 	}
 	if c.MigrationRetention <= 0 {
 		c.MigrationRetention = 72 * time.Hour
