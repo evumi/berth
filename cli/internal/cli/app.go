@@ -231,6 +231,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	if err := in.resolve(fs); err != nil {
 		return err
 	}
+	if in.set["value"] && strings.Contains(in.spec.name, "variable") {
+		fmt.Fprintln(errOut, "warning: --value leaves the secret in your shell history; prefer --value-file (- for stdin)")
+	}
 	switch in.spec.out {
 	case outTerminal:
 		return terminal(ctx, s, normalized, h, in.path, in.shell, stdioTerminal(), errOut)

@@ -7,7 +7,14 @@ import { toastError } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 
 /** Mount with a key containing org/env/id/updated_at/permission. No query or mutation cache. */
-export function SavedVariable({ org, env, variable, allowed }: { org: string; env: string; variable: Variable; allowed: boolean }) {
+export function SavedVariable({ org, env, variable, allowed, reveal: revealValue }: {
+  org: string
+  env: string
+  variable: Pick<Variable, 'id' | 'key' | 'last4'>
+  allowed: boolean
+  /** Another reveal endpoint (org variables); the default reveals an environment variable. */
+  reveal?: (signal: AbortSignal) => Promise<{ value: string }>
+}) {
   const t = useT()
   const [value, setValue] = React.useState<string | null>(null)
   const [loading, setLoading] = React.useState(false)
@@ -34,7 +41,7 @@ export function SavedVariable({ org, env, variable, allowed }: { org: string; en
     pending.current = ctl
     setLoading(true)
     try {
-      const v = await api.revealVariable(org, env, variable.id, ctl.signal)
+      const v = revealValue ? await revealValue(ctl.signal) : await api.revealVariable(org, env, variable.id, ctl.signal)
       if (!ctl.signal.aborted) setValue(v.value)
     } catch (e) { if (!ctl.signal.aborted) toastError(t, e) }
     finally { if (pending.current === ctl) { pending.current = null; setLoading(false) } }

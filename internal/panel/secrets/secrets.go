@@ -299,9 +299,13 @@ func Last4(value string) string {
 	return string(r[n-show:])
 }
 
-// Resolve decrypts the variables a service sees at run time: env-wide variables overlaid by the
-// service's own (service wins). redact lists private resolved non-empty values, sorted longest
-// first, for log redaction (the agent adds encodings). This is the only bulk decrypting call.
+// Resolve decrypts the variables a service sees at run time. Precedence, lowest first: org
+// variables that apply to the service (scope and environment class, core.OrgVariable.AppliesTo),
+// then env-wide variables, then the service's own (service > environment > org). A
+// ${{ org.NAME }} reference inside an environment or service value is replaced by that org
+// variable when it applies to the service. redact lists private resolved non-empty values and
+// every org value that reached the result, sorted longest first, for log redaction (the agent
+// adds encodings). This is the only bulk decrypting call.
 func (b *Box) Resolve(ctx context.Context, os store.OrgStore, envID, serviceID string) (env map[string]string, redact []string, err error) {
 	return b.resolve(ctx, os, envID, serviceID, false)
 }
@@ -316,9 +320,9 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 	if err != nil {
 		return nil, nil, err
 	}
+	var svc *core.Service
 	if serviceID != "" {
-		svc, err := os.Service(ctx, serviceID)
-		if err != nil {
+		if svc, err = os.Service(ctx, serviceID); err != nil {
 			return nil, nil, err
 		}
 		if svc.ProjectID != e.ProjectID {
@@ -329,8 +333,22 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 	if err != nil {
 		return nil, nil, err
 	}
-	// Two passes so service-specific values override env-wide ones regardless of order.
+	org, err := b.loadOrgLayer(ctx, os, e, svc)
+	if err != nil {
+		return nil, nil, err
+	}
 	env := map[string]string{}
+	for key, v := range org.vars {
+		if buildOnly && !v.BuildTime {
+			continue
+		}
+		val, _, err := org.value(ctx, key)
+		if err != nil {
+			return nil, nil, err
+		}
+		env[key] = val
+	}
+	// Two passes so service-specific values override env-wide ones regardless of order.
 	for pass := 0; pass < 2; pass++ {
 		for i := range vars {
 			v := &vars[i]
@@ -344,17 +362,28 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 			if err != nil {
 				return nil, nil, err
 			}
-			env[v.Key] = string(pt)
+			val, err := org.expand(ctx, string(pt), buildOnly)
 			clear(pt)
+			if err != nil {
+				return nil, nil, err
+			}
+			env[v.Key] = val
 		}
 	}
 	seen := map[string]bool{}
 	redact := make([]string, 0, len(env))
-	for key, val := range env {
+	add := func(key, val string) {
 		if val != "" && !core.PublicLogVariable(key, val) && !seen[val] {
 			seen[val] = true
 			redact = append(redact, val)
 		}
+	}
+	for key, val := range env {
+		add(key, val)
+	}
+	// An org value referenced inside a longer value is redacted on its own as well.
+	for key := range org.used {
+		add(key, org.vals[key])
 	}
 	sort.Slice(redact, func(i, j int) bool {
 		if len(redact[i]) != len(redact[j]) {
@@ -399,7 +428,18 @@ func (b *Box) resolveKeys(ctx context.Context, os store.OrgStore, envID, service
 	if err != nil {
 		return nil, err
 	}
+	org, err := b.loadOrgLayer(ctx, os, e, svc)
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]string{}
+	for key := range org.vars {
+		if keys[key] {
+			if out[key], _, err = org.value(ctx, key); err != nil {
+				return nil, err
+			}
+		}
+	}
 	for pass := 0; pass < 2; pass++ {
 		for i := range vars {
 			v := &vars[i]
@@ -410,8 +450,12 @@ func (b *Box) resolveKeys(ctx context.Context, os store.OrgStore, envID, service
 			if err != nil {
 				return nil, err
 			}
-			out[v.Key] = string(pt)
+			val, err := org.expand(ctx, string(pt), false)
 			clear(pt)
+			if err != nil {
+				return nil, err
+			}
+			out[v.Key] = val
 		}
 	}
 	return out, nil

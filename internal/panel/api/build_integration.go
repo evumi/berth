@@ -65,6 +65,18 @@ func (s *server) buildIntegration(w http.ResponseWriter, r *http.Request) {
 				seen[v.Key] = true
 			}
 		}
+		// Build-time org variables the service inherits are build secrets too (keys only).
+		orgVars, err := os.OrgVariables(ctx)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		for i := range orgVars {
+			if v := &orgVars[i]; v.BuildTime && v.AppliesTo(&env, svc) && !seen[v.Key] {
+				keys = append(keys, v.Key)
+				seen[v.Key] = true
+			}
+		}
 	}
 	sort.Strings(keys)
 	writeJSON(w, http.StatusOK, struct {

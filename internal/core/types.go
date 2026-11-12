@@ -595,6 +595,61 @@ type Variable struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 }
 
+// OrgVariable is an organization-wide value that services inherit below their environment
+// and service variables (service > environment > org). It is encrypted with the org DEK like
+// a Variable and leaves the server only as metadata. A service receives it when it is in a
+// listed project or is a listed service (both lists empty: every project), and its environment
+// class is allowed: production by Production, previews only by Previews (rule 7).
+type OrgVariable struct {
+	ID         string    `json:"id"`
+	OrgID      string    `json:"org_id"`
+	Key        string    `json:"key"`
+	Ciphertext []byte    `json:"-"`
+	Nonce      []byte    `json:"-"`
+	Last4      string    `json:"last4"`
+	BuildTime  bool      `json:"build_time"`
+	Production bool      `json:"production"`
+	Previews   bool      `json:"previews"`
+	ProjectIDs []string  `json:"project_ids"`
+	ServiceIDs []string  `json:"service_ids"`
+	UpdatedBy  string    `json:"updated_by,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// AppliesTo reports whether the variable reaches svc in env. Platform and database services
+// never inherit org variables: their variables are credentials Berth generates.
+func (v *OrgVariable) AppliesTo(env *Environment, svc *Service) bool {
+	if env == nil || svc == nil || svc.Platform != "" || svc.Source.Type == SourceDatabase || svc.ProjectID != env.ProjectID {
+		return false
+	}
+	switch env.Kind {
+	case EnvProduction:
+		if !v.Production {
+			return false
+		}
+	case EnvPreview:
+		if !v.Previews {
+			return false
+		}
+	default:
+		return false
+	}
+	if len(v.ProjectIDs) == 0 && len(v.ServiceIDs) == 0 {
+		return true
+	}
+	for _, id := range v.ProjectIDs {
+		if id == svc.ProjectID {
+			return true
+		}
+	}
+	for _, id := range v.ServiceIDs {
+		if id == svc.ID {
+			return true
+		}
+	}
+	return false
+}
+
 type OrgKey struct {
 	OrgID      string    `json:"org_id"`
 	WrappedDEK []byte    `json:"-"`

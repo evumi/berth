@@ -535,6 +535,13 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/environments/{env}/variables/copy", s.copyVariables)
 				r.With(member).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
 				r.With(member).Delete("/variables/{variable}", s.deleteVariable)
+				r.Get("/org-variables", s.listOrgVariables)
+				r.With(member).Post("/org-variables", s.createOrgVariable)
+				r.With(member).Patch("/org-variables/{variable}", s.patchOrgVariable)
+				r.With(member).Delete("/org-variables/{variable}", s.deleteOrgVariable)
+				r.Get("/org-variables/{variable}/affected", s.orgVariableAffected)
+				r.With(member).Post("/org-variables/{variable}/reveal", s.revealOrgVariable)
+				r.Get("/services/{service}/inherited-variables", s.inheritedVariables)
 
 				r.With(member).Get("/log-drains", s.listLogDrains)
 				r.With(owner).Post("/log-drains", s.createLogDrain)

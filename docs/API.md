@@ -740,6 +740,61 @@ CLI: `berth export --org ORG [--projects A,B] [--services S] [--format yaml] [--
 `--file -` and `--passphrase-file -` cannot both read stdin. Web: **Export** in a project's
 General settings, **Import** on the organization's projects page.
 
+## Org variables (hidden by default)
+
+Organization variables are defined once and inherited by the services they apply to. They are
+encrypted with the org DEK (AAD `berth-org-variable-v1|org_id|key`) and leave the server only
+as metadata, like environment variables. Every org variable is treated as a secret: it is
+hidden in lists and redacted from runtime, build and job logs (the `core.PublicLogVariable`
+allowlist still applies by key).
+
+**Precedence** (highest first): the service's own variable > the environment-wide variable >
+the org variable. A key set at a closer level replaces the org value for that service. An
+environment or service value may also reference an org variable explicitly with
+`${{ org.NAME }}` (spaces inside the braces are optional); the reference is replaced at deploy
+time by that org variable's value when it applies to the service, and stays literal otherwise,
+so a reference never reaches a value outside the org variable's scope. References are not
+recursive (an org value is used as is).
+
+**Scope.** `project_ids` and `service_ids` (both empty: every project) select where the
+variable applies; a service matches when its project is listed or it is listed itself.
+`production` (default `true`) and `previews` (default `false`) select the environment class.
+Preview environments receive an org variable only when `previews` is `true` (rule 7: a
+production value never reaches a preview implicitly). `previews: true` reaches every preview of
+the selected projects, including previews of fork pull requests once a member approves them
+(fork previews never deploy before approval); scope such values to projects without fork
+previews, or keep them production-only. Platform and database services never
+inherit org variables. A deleted project or service stays in the scope list, so deleting the
+last target never widens a variable to the whole org. `build_time` also mounts the value as a
+BuildKit secret during builds (never a build argument).
+
+Values reach running services at the next deployment. Every write answers with `affected`,
+the `(service, environment)` pairs the variable reaches before or after the write (narrowing a
+scope still lists the targets that lose the value); clients redeploy them with
+`POST /orgs/{org}/services/{service}/deployments` `{environment_id, mode: "redeploy"}`. The web
+offers this as one action for every target with a live deployment, overridden ones included:
+a closer value, or another variable there, may reference `${{ org.KEY }}`, and the server
+does not record references. A stored scope ID whose project or service was deleted is kept and
+not re-validated, so it never blocks a rotation; only IDs a write adds are checked. In
+`ResolveBuild` a reference resolves only to a `build_time` org variable; others stay literal.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/org-variables` | list of `{id, key, last4, build_time, production, previews, project_ids, service_ids, updated_at, updated_by}`, never values |
+| POST | `/orgs/{org}/org-variables` | member: `{key, value, build_time?, production?, previews?, project_ids?, service_ids?}` creates, or replaces by key (fields left out keep their stored value). 201 `{variable, affected}`. At most 500 per org (checked in the write's transaction), 200 IDs per scope list; another org's IDs are 404; database services cannot be listed |
+| PATCH | `/orgs/{org}/org-variables/{variable}` | member: the same fields, all optional; without `value` the stored value is kept. The key cannot change. 200 `{variable, affected}`; a variable deleted concurrently is 404, never re-created. `production` and `previews` cannot both be false |
+| DELETE | `/orgs/{org}/org-variables/{variable}` | member: 200 `{affected}` (the targets it reached before deletion) |
+| GET | `/orgs/{org}/org-variables/{variable}/affected` | list of `{service_id, service_name, project_id, project_name, environment_id, environment_name, environment_kind, live, overridden_by?}`; `overridden_by` is `service` or `environment` when a closer variable of the same key wins there |
+| POST | `/orgs/{org}/org-variables/{variable}/reveal` | member: `{id, value}`; session/CSRF, the same per-user reveal limit as variables, `no-store`, value-free audit `org_variable.revealed` |
+| GET | `/orgs/{org}/services/{service}/inherited-variables?environment=` | the org variables that reach this service in the environment (default production): list of the org variable metadata above plus `overridden_by?`. Metadata only |
+
+Audit actions: `org_variable.set` (key and scope, never the value), `org_variable.delete`,
+`org_variable.revealed`. Scopes for CLI/MCP tokens: `variables:read`, `variables:write` and
+`secrets:reveal`, as for environment variables.
+
+Export and import (above) do not include org variables yet: a moved project's services
+inherit the target organization's org variables, which must be set there.
+
 ## Domains
 
 | Method | Path | Body / notes |

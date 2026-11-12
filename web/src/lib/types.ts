@@ -2312,3 +2312,49 @@ export interface DomainDNS {
   checked_at: string
   next_check_at: string
 }
+
+/** Org variable metadata: never the value (docs/API.md "Org variables"). */
+export interface OrgVariable {
+  id: string
+  key: string
+  last4: string
+  build_time: boolean
+  production: boolean
+  previews: boolean
+  project_ids: string[]
+  service_ids: string[]
+  updated_at: string
+  updated_by?: string
+}
+
+export interface OrgVariableInput {
+  key?: string
+  value?: string
+  build_time?: boolean
+  production?: boolean
+  previews?: boolean
+  project_ids?: string[]
+  service_ids?: string[]
+}
+
+/** One (service, environment) an org variable reaches. */
+export interface OrgVariableTarget {
+  service_id: string
+  service_name: string
+  project_id: string
+  project_name: string
+  environment_id: string
+  environment_name: string
+  environment_kind: 'production' | 'preview'
+  live: boolean
+  overridden_by?: 'service' | 'environment'
+}
+
+export interface OrgVariableWrite {
+  variable: OrgVariable
+  affected: OrgVariableTarget[]
+}
+
+export interface InheritedVariable extends OrgVariable {
+  overridden_by?: 'service' | 'environment'
+}

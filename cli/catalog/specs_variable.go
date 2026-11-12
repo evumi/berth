@@ -27,6 +27,20 @@ var variableSpecs = []*spec{
 		}},
 	{name: "variable reveal", use: "Show one variable's value (scope secrets:reveal; audited, rate limited)", method: "POST", path: envP + "/variables/{variable}/reveal", scope: "secrets:reveal"},
 
+	{name: "variable inherited", use: "Org variables a service inherits in an environment (metadata only, with the level that overrides each)", method: "GET", path: svcP + "/inherited-variables", scope: "variables:read", query: []qparam{envQuery}},
+
+	// ---- org variables ----
+	{name: "org-variable list", use: "Org variables (metadata, scope and last4, never values)", method: "GET", path: orgP + "/org-variables", scope: "variables:read"},
+	{name: "org-variable set", use: "Create or replace an org variable by key; prints the services to redeploy", method: "POST", path: orgP + "/org-variables", scope: "variables:write",
+		body:   append([]field{req("key", "key", "Variable key")}, orgVariableFields...),
+		before: orgVariableValue(true)},
+	{name: "org-variable update", use: "Change an org variable's value or scope; prints the services to redeploy", method: "PATCH", path: orgP + "/org-variables/{variable}", scope: "variables:write", emptyObject: true,
+		body:   orgVariableFields,
+		before: orgVariableValue(false)},
+	{name: "org-variable delete", use: "Delete an org variable; prints the services to redeploy", method: "DELETE", path: orgP + "/org-variables/{variable}", scope: "variables:write"},
+	{name: "org-variable affected", use: "Services and environments an org variable reaches (redeploy each with deployment create --mode redeploy)", method: "GET", path: orgP + "/org-variables/{variable}/affected", scope: "variables:read"},
+	{name: "org-variable reveal", use: "Show one org variable's value (scope secrets:reveal; audited, rate limited)", method: "POST", path: orgP + "/org-variables/{variable}/reveal", scope: "secrets:reveal"},
+
 	// ---- config ----
 	{name: "config get", use: "The environment's configuration document", method: "GET", path: penvP + "/config", scope: "variables:read"},
 	{name: "config set", use: "Write the document (--data-file holds {document, base_version} or use --document/--base-version)", method: "PUT", path: penvP + "/config", scope: "variables:write", dataFile: true,
@@ -87,4 +101,35 @@ func variableSetBody(in *invocation) error {
 	}
 	in.body["items"] = []any{item}
 	return nil
+}
+
+var orgVariableFields = []field{
+	str("value", "value", "Value (prefer --value-file over the command line)"), file("value-file", "_.value-file", "Read the value from a file (- for stdin)"),
+	boolean("build-time", "build_time", "Also available at build time (as a BuildKit secret)"),
+	boolean("production", "production", "Applies to production environments (default true)"),
+	boolean("previews", "previews", "Applies to preview environments (default false)"),
+	list("projects", "project_ids", "Only these projects (comma-separated; empty: every project)"),
+	list("services", "service_ids", "Only these services (comma-separated; with --projects, either matches)"),
+}
+
+// orgVariableValue moves --value-file into value; create requires a value.
+func orgVariableValue(required bool) func(in *invocation) error {
+	return func(in *invocation) error {
+		scratch, _ := in.body["_"].(map[string]any)
+		delete(in.body, "_")
+		if f, ok := scratch["value-file"]; ok {
+			if in.body["value"] != nil {
+				return errors.New("--value and --value-file are exclusive")
+			}
+			b, err := load(f, "value-file")
+			if err != nil {
+				return err
+			}
+			in.body["value"] = b
+		}
+		if required && in.body["value"] == nil {
+			return errors.New("--value or --value-file is required")
+		}
+		return nil
+	}
 }

@@ -65,6 +65,7 @@ type Store struct {
 	envs             map[string]*core.Environment
 	services         map[string]*core.Service
 	variables        map[string]*core.Variable
+	orgVariables     map[string]*core.OrgVariable
 	domains          map[string]*core.Domain
 	deployments      map[string]*core.Deployment
 	events           map[string][]core.DeployEvent
@@ -117,7 +118,7 @@ func New() *Store {
 		certs: map[string]*core.Certificate{}, acme: map[string]acmeToken{},
 		installs: map[string]*core.GitHubInstallation{}, projects: map[string]*core.Project{},
 		envs: map[string]*core.Environment{}, services: map[string]*core.Service{},
-		variables: map[string]*core.Variable{}, domains: map[string]*core.Domain{},
+		variables: map[string]*core.Variable{}, orgVariables: map[string]*core.OrgVariable{}, domains: map[string]*core.Domain{},
 		deployments: map[string]*core.Deployment{}, events: map[string][]core.DeployEvent{},
 		buildLogs: map[string][]byte{}, instances: map[string]*core.Instance{},
 		orgHTTPS: map[string]*store.HTTPSConfig{}, projectHTTPS: map[string]*store.HTTPSConfig{},
@@ -1071,6 +1072,49 @@ func (o *orgStore) DeleteVariable(ctx context.Context, id string) error {
 		return notFound("variable", id)
 	}
 	delete(o.s.variables, id)
+	return nil
+}
+
+func (o *orgStore) SetOrgVariable(ctx context.Context, v *core.OrgVariable) error {
+	defer o.lock()()
+	for id, x := range o.s.orgVariables {
+		if x.OrgID == o.org && x.Key == v.Key {
+			v.ID = id
+		}
+	}
+	if v.ID == "" {
+		v.ID = "ovr_" + v.Key
+	}
+	v.OrgID = o.org
+	o.s.orgVariables[v.ID] = cp(v)
+	return nil
+}
+
+func (o *orgStore) OrgVariable(ctx context.Context, id string) (*core.OrgVariable, error) {
+	defer o.lock()()
+	if x, ok := o.s.orgVariables[id]; ok && x.OrgID == o.org {
+		return cp(x), nil
+	}
+	return nil, notFound("org variable", id)
+}
+
+func (o *orgStore) OrgVariables(ctx context.Context) ([]core.OrgVariable, error) {
+	defer o.lock()()
+	var out []core.OrgVariable
+	for _, v := range o.s.orgVariables {
+		if v.OrgID == o.org {
+			out = append(out, *v)
+		}
+	}
+	return out, nil
+}
+
+func (o *orgStore) DeleteOrgVariable(ctx context.Context, id string) error {
+	defer o.lock()()
+	if x, ok := o.s.orgVariables[id]; !ok || x.OrgID != o.org {
+		return notFound("org variable", id)
+	}
+	delete(o.s.orgVariables, id)
 	return nil
 }
 

@@ -21,7 +21,7 @@ function RouteSkeletonContent({ path }: { path: string }) {
   if (settings && leaf === 'extensions') return <div className="space-y-5 px-5 py-5 max-sm:px-4"><LoadingSkeleton><div className="space-y-3"><Skeleton className="h-5 w-48" /><Skeleton className="h-4 w-full max-w-xl" /><SkeletonTabs /><Skeleton className="h-9 w-full rounded-md" /></div></LoadingSkeleton><EditorSkeleton /><EditorSkeleton lines={6} /></div>
   if (settings) {
     const variant = ['previews', 'capabilities'].includes(leaf) ? 'switch'
-      : ['config', 'api-tokens', 'registry-credentials', 'notifications'].includes(leaf) ? 'list' : 'form'
+      : ['config', 'api-tokens', 'registry-credentials', 'notifications', 'variables'].includes(leaf) ? 'list' : 'form'
     return <SettingsSkeleton variant={variant} />
   }
   const config = project && leaf === 'config'

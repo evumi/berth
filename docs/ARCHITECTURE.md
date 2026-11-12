@@ -639,6 +639,17 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   below 12 (shown as `••••abcd`, or `••••` when empty).
 - `secrets.Resolve(ctx, orgStore, envID, serviceID) map[string]string` is the only bulk
   decrypting call. It is used by the orchestrator right before `RunContainer`/`Build`.
+- Org variables (`org_variables`, migration 0084): one row per (org, key), sealed with the
+  org DEK under AAD `berth-org-variable-v1|org_id|key`, with a scope (project and service ID
+  lists, `production`, `previews`). `Resolve` overlays them below environment-wide and
+  service variables (service > environment > org) for the services they apply to
+  (`core.OrgVariable.AppliesTo`: never platform or database services; previews only when
+  `previews` is set, rule 7), and replaces `${{ org.NAME }}` references inside environment and
+  service values. Only org variables that apply are decrypted; their values join the redact
+  list (a referenced value also on its own), so they reach agents only in `RunContainer`/
+  `Build` over the mTLS stream and are masked in logs. `ResolveBuild` inherits only
+  `build_time` org variables, as BuildKit secret mounts. `RevealOrgVariable` is the explicit,
+  audited single reveal (API §Org variables).
 - Database-specific credential reveal: `secrets.Box.RevealDatabaseCredentials(ctx,
   orgStore, envID, serviceID)` decrypts the credential variables of a **database** service
   (only that service's own rows, only the keys `databases.CredentialKeys` lists for its engine:

@@ -27,7 +27,7 @@ import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries, nodeUsageAt } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import { NOTIFY_EVENTS } from '@/lib/types'
-import type { ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, Service, UpdateStatus, VariableInput } from '@/lib/types'
+import type { ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, OrgVariable, OrgVariableInput, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
@@ -1685,6 +1685,82 @@ on('POST', '/orgs/:org/environments/:env/variables/copy', (m, b) => {
     else F.variables.push({ ...src, id: rid('var'), environment_id: m[2]!, updated_at: new Date().toISOString() })
   }
   return json(200, { items: [], next: '', copied, missing })
+})
+
+// ---------- org variables ----------
+// Metadata only; reveal answers a synthetic value, like environment variables.
+type MockOrgVar = OrgVariable & { org: string }
+const orgVars: MockOrgVar[] = [
+  { org: 'org_harbor', id: 'ovr_sentry', key: 'SENTRY_DSN', last4: 'f00d', build_time: true, production: true, previews: true, project_ids: [], service_ids: [], updated_at: '2026-10-01T08:00:00Z', updated_by: ME },
+  { org: 'org_harbor', id: 'ovr_stripe', key: 'STRIPE_SECRET_KEY', last4: '9z9z', build_time: false, production: true, previews: false, project_ids: ['prj_shop'], service_ids: [], updated_at: '2026-10-02T08:00:00Z', updated_by: ME },
+]
+const orgVarView = ({ org: _o, ...v }: MockOrgVar): OrgVariable => v
+const orgVarApplies = (v: OrgVariable, svc: { id: string; project_id: string; source: { type: string } }, env: { project_id: string; kind: string }) =>
+  svc.source.type !== 'database' && svc.project_id === env.project_id && (env.kind === 'production' ? v.production : v.previews) &&
+  ((v.project_ids.length === 0 && v.service_ids.length === 0) || v.project_ids.includes(svc.project_id) || v.service_ids.includes(svc.id))
+const orgVarOverride = (key: string, svc: string, env: string): 'service' | 'environment' | undefined => {
+  const rows = F.variables.filter((x) => x.environment_id === env && x.key === key)
+  return rows.some((x) => x.service_id === svc) ? 'service' : rows.some((x) => !x.service_id) ? 'environment' : undefined
+}
+const orgVarTargets = (v: OrgVariable) =>
+  F.services.flatMap((svc) => F.environments.filter((e) => orgVarApplies(v, svc, e)).map((e) => ({
+    service_id: svc.id, service_name: svc.name, project_id: svc.project_id, project_name: F.projects.find((p) => p.id === svc.project_id)?.name ?? svc.project_id,
+    environment_id: e.id, environment_name: e.name, environment_kind: e.kind,
+    live: F.deployments.some((d) => d.service_id === svc.id && d.environment_id === e.id && d.status === 'live'),
+    overridden_by: orgVarOverride(v.key, svc.id, e.id),
+  })))
+const orgVarOf = (org: string, id: string) => orgVars.find((v) => v.org === org && v.id === id)
+on('GET', '/orgs/:org/org-variables', (m) => list(orgVars.filter((v) => v.org === m[1]).sort((a, b) => a.key.localeCompare(b.key)).map(orgVarView)))
+const writeOrgVar = (v: MockOrgVar, b: OrgVariableInput) => {
+  if (b.value !== undefined) v.last4 = b.value.length >= 20 ? b.value.slice(-4) : b.value.length >= 12 ? b.value.slice(-2) : ''
+  for (const k of ['build_time', 'production', 'previews'] as const) if (b[k] !== undefined) v[k] = b[k]!
+  if (b.project_ids) v.project_ids = b.project_ids
+  if (b.service_ids) v.service_ids = b.service_ids
+  if (!v.production && !v.previews) return err(422, 'invalid', 'an org variable must apply to production, previews or both', 'production')
+  v.updated_at = new Date().toISOString()
+  return null
+}
+on('POST', '/orgs/:org/org-variables', (m, b: OrgVariableInput) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  if (!b.key || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(b.key) || /^berth_/i.test(b.key)) return err(422, 'invalid', 'bad key', 'key')
+  if (b.value === undefined) return err(422, 'invalid', 'value is required', 'value')
+  let v = orgVars.find((x) => x.org === m[1] && x.key === b.key)
+  const created = !v
+  v ??= { org: m[1]!, id: rid('ovr'), key: b.key, last4: '', build_time: false, production: true, previews: false, project_ids: [], service_ids: [], updated_at: '', updated_by: ME }
+  const bad = writeOrgVar(v, b)
+  if (bad) return bad
+  if (created) orgVars.push(v)
+  return json(201, { variable: orgVarView(v), affected: orgVarTargets(v) })
+})
+on('PATCH', '/orgs/:org/org-variables/:v', (m, b: OrgVariableInput) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const v = orgVarOf(m[1]!, m[2]!)
+  if (!v) return err(404, 'not_found', 'org variable not found')
+  const bad = writeOrgVar(v, b)
+  return bad ?? json(200, { variable: orgVarView(v), affected: orgVarTargets(v) })
+})
+on('DELETE', '/orgs/:org/org-variables/:v', (m) => {
+  const v = orgVarOf(m[1]!, m[2]!)
+  if (!v) return err(404, 'not_found', 'org variable not found')
+  orgVars.splice(orgVars.indexOf(v), 1)
+  return json(200, { affected: orgVarTargets(v) })
+})
+on('GET', '/orgs/:org/org-variables/:v/affected', (m) => {
+  const v = orgVarOf(m[1]!, m[2]!)
+  return v ? list(orgVarTargets(v)) : err(404, 'not_found', 'org variable not found')
+})
+on('POST', '/orgs/:org/org-variables/:v/reveal', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
+  const v = orgVarOf(m[1]!, m[2]!)
+  return v ? json(200, { id: v.id, value: `revealed-fixture-${v.key}` }) : err(404, 'not_found', 'org variable not found')
+})
+on('GET', '/orgs/:org/services/:s/inherited-variables', (m, _b, url) => {
+  const svc = F.services.find((x) => x.id === m[2])
+  if (!svc) return err(404, 'not_found', 'service not found')
+  const envId = url.searchParams.get('environment')
+  const env = F.environments.find((e) => envId ? e.id === envId : e.project_id === svc.project_id && e.kind === 'production')
+  if (!env) return err(404, 'not_found', 'environment not found')
+  return list(orgVars.filter((v) => v.org === m[1] && orgVarApplies(v, svc, env)).map((v) => ({ ...orgVarView(v), overridden_by: orgVarOverride(v.key, svc.id, env.id) })))
 })
 
 // ---------- domains ----------

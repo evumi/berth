@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useGeoText } from '@/i18n/geo'
+import { useOrgVariablesText } from '@/i18n/org-variables'
 import { useEdgeOverviewText } from '@/i18n/edge-overview'
 import { RouteSkeleton } from './page-skeleton'
 import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tanstack/react-router'
@@ -56,6 +57,7 @@ import {
   type LucideIcon,
   Radar,
   Waypoints,
+  KeyRound,
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
@@ -568,7 +570,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText()
+  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText()
   const me = useMe()
   const role = useOrgRole(org)
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
@@ -596,6 +598,7 @@ function useOrgTabs(org: string): TabItem[] {
       { to: '/o/$org/settings', label: t.orgSettings.tabs.general, icon: SlidersHorizontal, exact: true, nested: true },
 
       { to: '/o/$org/settings/git', label: t.github.settingsTitle, icon: GitPullRequest, nested: true },
+      { to: '/o/$org/settings/variables', label: orgVars.nav, icon: KeyRound, nested: true },
       { to: '/o/$org/settings/notifications', label: t.orgSettings.tabs.notifications, icon: Monitor, nested: true },
       { to: '/o/$org/settings/backups', label: t.orgSettings.tabs.backups, icon: Archive, nested: true },
       { to: '/o/$org/settings/analytics', label: t.orgSettings.tabs.analytics, icon: ChartColumn, nested: true },

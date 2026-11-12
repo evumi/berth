@@ -40,6 +40,7 @@ import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.s
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
 import { Route as OOrgSettingsSystemRouteImport } from './routes/o.$org.settings.system'
+import { Route as OOrgSettingsVariablesRouteImport } from './routes/o.$org.settings.variables'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
 import { Route as OOrgProjectsProjectAnalyticsRouteImport } from './routes/o.$org.projects.$project.analytics'
 import { Route as OOrgProjectsProjectComposeRouteImport } from './routes/o.$org.projects.$project.compose'
@@ -231,6 +232,11 @@ const OOrgSettingsRegistryCredentialsRoute =
 const OOrgSettingsSystemRoute = OOrgSettingsSystemRouteImport.update({
   id: '/system',
   path: '/system',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
+const OOrgSettingsVariablesRoute = OOrgSettingsVariablesRouteImport.update({
+  id: '/variables',
+  path: '/variables',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
 const OOrgProjectsProjectIndexRoute =
@@ -469,6 +475,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
+  '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
@@ -534,6 +541,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
+  '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
@@ -602,6 +610,7 @@ export interface FileRoutesById {
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
+  '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
@@ -672,6 +681,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/system'
+    | '/o/$org/settings/variables'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
@@ -737,6 +747,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/system'
+    | '/o/$org/settings/variables'
     | '/o/$org/settings'
     | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
@@ -804,6 +815,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
     | '/o/$org/settings/system'
+    | '/o/$org/settings/variables'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
@@ -1072,6 +1084,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgSettingsSystemRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
+    '/o/$org/settings/variables': {
+      id: '/o/$org/settings/variables'
+      path: '/variables'
+      fullPath: '/o/$org/settings/variables'
+      preLoaderRoute: typeof OOrgSettingsVariablesRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
     '/o/$org/projects/$project/': {
       id: '/o/$org/projects/$project/'
       path: '/projects/$project'
@@ -1330,6 +1349,7 @@ interface OOrgSettingsRouteChildren {
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
   OOrgSettingsSystemRoute: typeof OOrgSettingsSystemRoute
+  OOrgSettingsVariablesRoute: typeof OOrgSettingsVariablesRoute
   OOrgSettingsIndexRoute: typeof OOrgSettingsIndexRoute
 }
 
@@ -1343,6 +1363,7 @@ const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
   OOrgSettingsSystemRoute: OOrgSettingsSystemRoute,
+  OOrgSettingsVariablesRoute: OOrgSettingsVariablesRoute,
   OOrgSettingsIndexRoute: OOrgSettingsIndexRoute,
 }
 

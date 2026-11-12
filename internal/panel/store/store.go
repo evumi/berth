@@ -419,6 +419,13 @@ type OrgStore interface {
 	Variables(ctx context.Context, environmentID string) ([]core.Variable, error)
 	DeleteVariable(ctx context.Context, id string) error
 
+	// SetOrgVariable inserts or replaces by key. Every scoped project and service must be this
+	// org's (core.ErrNotFound otherwise). v.ID is set to the row's id (the existing one on update).
+	SetOrgVariable(ctx context.Context, v *core.OrgVariable) error
+	OrgVariable(ctx context.Context, id string) (*core.OrgVariable, error)
+	OrgVariables(ctx context.Context) ([]core.OrgVariable, error)
+	DeleteOrgVariable(ctx context.Context, id string) error
+
 	CreateDomain(ctx context.Context, d *core.Domain) error
 	Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error)
 	// ProjectDomains is Domains(service, "") of every service of the project, in Domains' order

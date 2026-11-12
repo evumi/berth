@@ -79,6 +79,7 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 | `service` | create, update (every service field as a flag), `scale`, delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode |
 | `deployment`, `logs` | queue (`deploy`, `--wait` follows the build to its outcome), list, inspect, roll back (`--wait` too), cancel, build `log`, `watch` a deployment, stream container logs |
 | `variable`, `config` | environment variables (hidden by default, `reveal` with `secrets:reveal`), configuration documents and versions |
+| `org-variable` | organization variables inherited by services (`set`, `update`, `delete` print the services to redeploy; `affected`; `reveal` with `secrets:reveal`); `variable inherited` shows what a service inherits |
 | `domain`, `https`, `registry`, `github` | custom domains, DNS providers and certificates, image pull credentials, GitHub App connections |
 | `database`, `d2`, `sql` | connection metadata and credential reveal, external access, members, workbench browse and one-shot SQL (`database query`); `sql` runs a statement, a file, piped stdin or an interactive prompt |
 | `cron`, `kv`, `queue`, `alarm`, `capability`, `api-token`, `storage`, `worker` | platform capabilities of a project |

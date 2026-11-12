@@ -678,6 +678,7 @@ func TestCrossTenant(t *testing.T) {
 	cases["AnalyticsDiscovery"] = func(t *testing.T) { _, e := sb.AnalyticsDiscovery(ctx, a.service.ID, a.prod.ID); notFound(t, e) }
 
 	addRuntimeLogCrossTenantCases(t, db, a, b, cases)
+	addOrgVariableCrossTenantCases(t, db, a, b, cases)
 
 	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
 	var missing []string

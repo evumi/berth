@@ -18,6 +18,7 @@ const (
 	Deployment          = "dep"
 	Instance            = "ins"
 	Variable            = "var"
+	OrgVariable         = "ovr"
 	Domain              = "dom"
 	Node                = "nod"
 	JoinToken           = "jtk"

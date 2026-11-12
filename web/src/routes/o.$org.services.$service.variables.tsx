@@ -26,6 +26,7 @@ import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { SharedDatabasesCard } from '@/components/shared-databases'
+import { InheritedVariablesCard } from '@/components/org-variables'
 
 export const Route = createFileRoute('/o/$org/services/$service/variables')({
   component: VariablesTab,
@@ -247,6 +248,7 @@ function VariablesTab() {
         <Info className="size-3.5 shrink-0" />
         {t.variables.pendingDeploy}
       </p>
+      {svc.source.type !== 'database' && <InheritedVariablesCard key={env.id} org={org} svc={svc} env={env} canWrite={canWrite} />}
       {svc.source.type !== 'database' && <SharedDatabasesCard org={org} svc={svc} canWrite={canWrite} />}
 
       <ConfirmDialog

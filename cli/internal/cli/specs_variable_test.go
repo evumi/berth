@@ -13,6 +13,18 @@ var variableCases = []specCase{
 	{args: []string{"variable", "copy", "--org", "org_1", "--env", "env_1", "--from", "env_1", "--from-service", "svc_old", "--keys", "KEY"}, errContains: "required together"},
 	{spec: "variable reveal", args: []string{"variable", "reveal", "--org", "org_1", "--env", "env_1", "--variable", "var_1"}, method: "POST", uri: org + "/environments/env_1/variables/var_1/reveal"},
 
+	{spec: "variable inherited", args: []string{"variable", "inherited", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: org + "/services/svc_1/inherited-variables?environment=env_1"},
+	{spec: "org-variable list", args: []string{"org-variable", "list", "--org", "org_1"}, method: "GET", uri: org + "/org-variables"},
+	{spec: "org-variable set", args: []string{"org-variable", "set", "--org", "org_1", "--key", "API_KEY", "--value", "v1"}, method: "POST", uri: org + "/org-variables", body: `{"key":"API_KEY","value":"v1"}`},
+	{spec: "org-variable set", args: []string{"org-variable", "set", "--org", "org_1", "--key", "TOKEN", "--value-file", "@FILE@", "--previews", "--build-time", "--projects", "prj_1, prj_2", "--services", "svc_1"}, file: "from-file\n", method: "POST", uri: org + "/org-variables", body: `{"build_time":true,"key":"TOKEN","previews":true,"project_ids":["prj_1","prj_2"],"service_ids":["svc_1"],"value":"from-file"}`},
+	{spec: "org-variable update", args: []string{"org-variable", "update", "--org", "org_1", "--variable", "ovr_1", "--production=false", "--previews", "--projects", ""}, method: "PATCH", uri: org + "/org-variables/ovr_1", body: `{"previews":true,"production":false,"project_ids":[]}`},
+	{spec: "org-variable update", args: []string{"org-variable", "update", "--org", "org_1", "--variable", "ovr_1", "--value", "rotated"}, method: "PATCH", uri: org + "/org-variables/ovr_1", body: `{"value":"rotated"}`},
+	{spec: "org-variable delete", args: []string{"org-variable", "delete", "--org", "org_1", "--variable", "ovr_1"}, method: "DELETE", uri: org + "/org-variables/ovr_1"},
+	{spec: "org-variable affected", args: []string{"org-variable", "affected", "--org", "org_1", "--variable", "ovr_1"}, method: "GET", uri: org + "/org-variables/ovr_1/affected"},
+	{spec: "org-variable reveal", args: []string{"org-variable", "reveal", "--org", "org_1", "--variable", "ovr_1"}, method: "POST", uri: org + "/org-variables/ovr_1/reveal"},
+	{args: []string{"org-variable", "set", "--org", "org_1", "--key", "K"}, errContains: "--value or --value-file is required"},
+	{args: []string{"org-variable", "set", "--org", "org_1", "--key", "K", "--value", "a", "--value-file", "b"}, errContains: "exclusive"},
+
 	{spec: "config get", args: []string{"config", "get", "--org", "org_1", "--project", "prj_1", "--env", "env_1"}, method: "GET", uri: penv + "/config"},
 	{spec: "config set", args: []string{"config", "set", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--document", `{"a":1}`, "--base-version", "3"}, method: "PUT", uri: penv + "/config", body: `{"document":{"a":1},"base_version":3}`},
 	{spec: "config set", args: []string{"config", "set", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--data-file", "@FILE@"}, file: `{"document":{"b":true},"base_version":0}`, method: "PUT", uri: penv + "/config", body: `{"document":{"b":true},"base_version":0}`},

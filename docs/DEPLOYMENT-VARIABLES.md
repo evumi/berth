@@ -59,6 +59,27 @@ These names are platform-owned. User-defined values cannot override them or fabr
 
 Git SHA comes from the actual build result, not a branch name, an environment's latest head, or an editor revision. Rollbacks reuse an image: the runtime deployment ID belongs to the new deployment, while the SHA identifies the recorded source commit of the original image. IDs, environments, and URLs compiled into static artifacts still belong to the original build. Reusing an image across environments does not rewrite those artifacts.
 
+## Org variables
+
+Values that many services share (database URLs, API keys) can be defined once under
+**Org settings → Variables** (or `berth org-variable set`). A service receives an org variable
+when it is in a selected project or is a selected service (nothing selected: every project).
+Production environments receive it by default; preview environments only when the variable
+allows previews. Platform and database services never inherit org variables.
+
+Precedence, highest first: **service variable > environment variable > org variable**. To use
+an org value under another name, or inside a longer value, reference it explicitly:
+
+```
+DATABASE_URL=postgres://app:${{ org.DB_PASSWORD }}@db.internal/app
+```
+
+A reference to an org variable that does not apply to the service stays literal. Org variables
+are secrets: hidden in the UI, API and CLI unless a member reveals one (audited), and redacted
+from logs. Mark one as build-time to mount it as a BuildKit secret during builds. Running
+services pick up a change at their next deployment; after saving, the panel lists the affected
+services and redeploys them in one action.
+
 ## Credentials and upgrades
 
 These variables are public deployment metadata. Config, KV, Cron, Queues, Alarms, and S3 capability credentials remain runtime-only and are not automatically exposed to builds. User build secrets still use BuildKit secret mounts and are never converted to build arguments. Log matching exempts only the explicit metadata allowlist; unknown `BERTH_*` variables remain private, and values shared with a private variable are still redacted.

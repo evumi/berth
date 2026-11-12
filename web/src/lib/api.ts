@@ -7,7 +7,7 @@ import type {
   AnalyticsTrackedService,
   NodeCleanupSettings,
   NodeCleanupState,
-  RegistryCredential, RegistryCredentialInput, ProductionState, BuildIntegration,
+  RegistryCredential, RegistryCredentialInput, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration,
   AccountPolicy, MailSettings, AccountSecurity, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   ProjectHTTPS,
   CertificateRecord,
@@ -713,6 +713,20 @@ export const api = {
     request<void>(`${o(org)}/variables/${id(variable)}`, { method: 'DELETE' }),
   copyVariables: (org: string, env: string, body: { from_environment: string; keys: string[] }) =>
     request<CopyVariablesResult>(`${o(org)}/environments/${id(env)}/variables/copy`, { method: 'POST', body }),
+
+  // Org variables: metadata only; writes answer with the targets to redeploy.
+  orgVariables: (org: string) => list<OrgVariable>(`${o(org)}/org-variables`),
+  createOrgVariable: (org: string, body: OrgVariableInput) =>
+    request<OrgVariableWrite>(`${o(org)}/org-variables`, { method: 'POST', body }),
+  updateOrgVariable: (org: string, variable: string, body: OrgVariableInput) =>
+    request<OrgVariableWrite>(`${o(org)}/org-variables/${id(variable)}`, { method: 'PATCH', body }),
+  deleteOrgVariable: (org: string, variable: string) =>
+    request<{ affected: OrgVariableTarget[] }>(`${o(org)}/org-variables/${id(variable)}`, { method: 'DELETE' }),
+  orgVariableAffected: (org: string, variable: string) => list<OrgVariableTarget>(`${o(org)}/org-variables/${id(variable)}/affected`),
+  revealOrgVariable: (org: string, variable: string, signal?: AbortSignal) =>
+    request<{ id: string; value: string }>(`${o(org)}/org-variables/${id(variable)}/reveal`, { method: 'POST', signal }),
+  inheritedVariables: (org: string, service: string, environment: string) =>
+    list<InheritedVariable>(`${o(org)}/services/${id(service)}/inherited-variables`, { environment }),
 
   // Domains
   domainDNSTargets: (org: string, service: string, environment?: string) =>
