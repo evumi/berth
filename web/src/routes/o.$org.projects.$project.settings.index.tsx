@@ -7,6 +7,7 @@ import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { CopyButton } from '@/components/common'
+import { ProjectExport } from '@/components/project-export'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
@@ -82,6 +83,7 @@ function GeneralSettings() {
           </div>
         </CardBody>
       </Card>
+      {canWrite && <ProjectExport org={org} project={projectId} slug={project.slug} />}
     </>
   )
 }

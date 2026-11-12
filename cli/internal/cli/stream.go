@@ -106,8 +106,13 @@ func text(ctx context.Context, s store, panel string, h *http.Client, method, pa
 }
 
 // download writes a storage object to a file or stdout, streaming.
-func download(ctx context.Context, s store, panel string, h *http.Client, path, output string, out io.Writer) error {
-	res, _, err := send(ctx, s, panel, h, "GET", path, nil, -1, "", "*/*")
+func download(ctx context.Context, s store, panel string, h *http.Client, method, path string, body []byte, output string, out io.Writer) error {
+	var r io.Reader
+	size, ct := int64(-1), ""
+	if len(body) > 0 {
+		r, size, ct = bytes.NewReader(body), int64(len(body)), "application/json"
+	}
+	res, _, err := send(ctx, s, panel, h, method, path, r, size, ct, "*/*")
 	if err != nil {
 		return err
 	}

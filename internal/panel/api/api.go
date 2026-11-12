@@ -219,6 +219,9 @@ type server struct {
 	logLimits logLimits
 	// notifyTests throttles notification test sends (p2.go).
 	notifyTests revealLimiter
+	// importTx counts imports holding their write transaction; tests assert no network I/O
+	// happens while it is non-zero (portable.go).
+	importTx atomic.Int32
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -474,6 +477,8 @@ func (s *server) routes() http.Handler {
 
 				r.Get("/projects", s.listProjects)
 				r.With(member).Post("/projects", s.createProject)
+				r.With(member).Post("/export", s.exportOrg)
+				r.With(member).Post("/import", s.importOrg)
 				r.Get("/projects/{project}", s.getProjectP1)
 				r.With(member).Get("/projects/{project}/scripts", s.getScripts)
 				r.With(owner).Post("/projects/{project}/scripts", s.createScript)

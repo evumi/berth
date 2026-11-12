@@ -275,7 +275,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		}
 		return text(ctx, s, normalized, h, in.method, in.url(), body, out)
 	case outDownload:
-		return download(ctx, s, normalized, h, in.url(), in.output, out)
+		return download(ctx, s, normalized, h, in.method, in.url(), in.body, in.output, out)
 	case outUpload:
 		return upload(ctx, s, normalized, h, in.url(), in.file, in.contentType, out)
 	}

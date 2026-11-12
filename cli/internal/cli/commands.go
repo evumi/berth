@@ -150,6 +150,10 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 // resolve turns the parsed flags into the request. It is called once fs.Parse succeeded.
 func (in *invocation) resolve(fs *flag.FlagSet) error {
 	fs.Visit(func(f *flag.Flag) { in.set[f.Name] = true })
+	// Both cannot come from stdin: the first read would swallow the second.
+	if f, p := in.strs["file"], in.strs["passphrase-file"]; f != nil && p != nil && *f == "-" && *p == "-" {
+		return errors.New("--file - and --passphrase-file - cannot both read stdin")
+	}
 	req, err := in.spec.cmd.Build(in.args())
 	if err != nil {
 		return err
@@ -201,6 +205,10 @@ func (in *invocation) loader(flag, path string) catalog.Loader {
 	switch flag {
 	case catalog.DataFileFlag:
 		return func() (any, error) { return readJSONFile(path) }
+	case "file":
+		if in.spec.name == "org import" {
+			return func() (any, error) { return readDocumentFile(path) }
+		}
 	case "dir":
 		limits := workerEditorLimits
 		if in.given("app") && *in.bools["app"] {
@@ -261,6 +269,29 @@ func readJSONFile(p string) ([]byte, error) {
 		return nil, errors.New("request body must be valid JSON up to 12 MiB")
 	}
 	return b, nil
+}
+
+// readDocumentFile reads an export file (JSON or YAML) from a file or stdin.
+func readDocumentFile(p string) (string, error) {
+	var r io.Reader
+	if p == "-" {
+		r = os.Stdin
+	} else {
+		f, err := os.Open(p)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, (4<<20)+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > 4<<20 {
+		return "", errors.New("export files are limited to 4 MiB")
+	}
+	return string(b), nil
 }
 
 // registry resolves command words to specs: "service get", a single-word alias

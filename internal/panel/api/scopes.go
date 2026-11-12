@@ -115,6 +115,8 @@ var bearerScopes = map[string]string{
 	"PUT /orgs/{org}/notifications":                                                     oauth.ScopeOrgAdmin,
 	"POST /orgs/{org}/notifications/{channel}/test":                                     oauth.ScopeOrgAdmin,
 	"GET /orgs/{org}/projects":                                                          oauth.ScopeProjectsRead,
+	"POST /orgs/{org}/export":                                                           oauth.ScopeVariablesRead,
+	"POST /orgs/{org}/import":                                                           oauth.ScopeProjectsWrite,
 	"POST /orgs/{org}/projects":                                                         oauth.ScopeProjectsWrite,
 	"DELETE /orgs/{org}/projects/{project}":                                             oauth.ScopeProjectsDelete,
 	"GET /orgs/{org}/projects/{project}":                                                oauth.ScopeProjectsRead,

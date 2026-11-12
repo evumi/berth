@@ -1,11 +1,12 @@
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, FolderKanban, FolderPlus, GitPullRequest, Search, Server, UserPlus } from 'lucide-react'
+import { ChevronDown, FileUp, FolderKanban, FolderPlus, GitPullRequest, Search, Server, UserPlus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type { DeployStatus, Project, ServiceWithStatus } from '@/lib/types'
 import { useLang, useT, errorText, relTime } from '@/i18n'
+import { useTransferText } from '@/i18n/transfer'
 import { can, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Dot, PageHeader, statusTone } from '@/components/common'
@@ -25,6 +26,7 @@ export const Route = createFileRoute('/o/$org/')({
 
 function ProjectsPage() {
   const t = useT()
+  const x = useTransferText()
   const { org } = Route.useParams()
   const role = useOrgRole(org)
   const me = useMe()
@@ -36,10 +38,16 @@ function ProjectsPage() {
   const shown = needle ? data.items.filter((p) => p.name.toLowerCase().includes(needle)) : data.items
   const canWrite = can(role, 'member')
   const newBtn = canWrite && (
-    <Button variant="primary" onClick={() => setOpen(true)}>
-      <FolderPlus />
-      {t.projects.new}
-    </Button>
+    <>
+      <Button variant="primary" onClick={() => setOpen(true)}>
+        <FolderPlus />
+        {t.projects.new}
+      </Button>
+      <Button onClick={() => navigate({ to: '/o/$org/import', params: { org } })}>
+        <FileUp />
+        {x.importNav}
+      </Button>
+    </>
   )
   const addNew = canWrite && (
     <Menu>
@@ -53,6 +61,10 @@ function ProjectsPage() {
         <MenuItem onSelect={() => setOpen(true)}>
           <FolderPlus />
           {t.projects.new}
+        </MenuItem>
+        <MenuItem onSelect={() => navigate({ to: '/o/$org/import', params: { org } })}>
+          <FileUp />
+          {x.importNav}
         </MenuItem>
         {(role === 'owner' || me.platform_admin) && <MenuSeparator />}
         {role === 'owner' && (

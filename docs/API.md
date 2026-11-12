@@ -635,6 +635,111 @@ are also excluded from reveal. A user-supplied `CRON_SECRET` is a separate user 
 retains the explicit reveal/build-time rules above. BuildKit secret mounts do not prevent
 application code from copying an explicitly supplied build variable into its output.
 
+## Export and import
+
+Moves projects between organizations or panels as one file (issue #95). The file is a
+`BerthExport` document; it never carries IDs, and an import resolves every name in the
+**target** organization.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/orgs/{org}/export` | member: `{project_ids?: [...], service_ids?: [...], include_values?: false, passphrase?, format?: "json"\|"yaml"}` → 200 the document as `application/json` or `application/yaml`, `Content-Disposition: attachment`, always `Cache-Control: no-store`. No IDs: every project of the org; `project_ids`: those projects; `service_ids`: only those services (with their project). An ID of another org → 404. At most 50 IDs. Bearer tokens need `projects:read`, `services:read` and `variables:read` (the document holds service settings and variable metadata). `include_values: true` needs a member or owner (403 for viewers), bearer scope `secrets:reveal` as well, and a `passphrase` of 12–1024 characters (422 otherwise); it counts against the reveal limit (20 requests/5 min/user, shared with variable reveals) → 429 with `Retry-After`. Audited `org.exported` (scope, project ids, counts, `sealed`; never values) |
+| POST | `/orgs/{org}/import?dry_run=1` | member: `{document?: <object>, document_text?: "<JSON or YAML>", passphrase?, conflict?: "skip"\|"overwrite"\|"rename", project_id?}` → 200 plan (below); nothing is written. Bearer tokens need `projects:write`, `services:write` and `variables:write`, and `secrets:reveal` whenever the document has a `secrets` block or a `passphrase` is sent (a plan compares sealed values with stored ones). Opening an envelope counts against the reveal limit; a dry run that opened one is audited `org.import_planned` (counts only). Document up to 4 MiB; body up to 12 MiB to allow for escaping in `document_text` |
+| POST | `/orgs/{org}/import` | same body → 200 the same shape, applied in one transaction. Audited `org.imported` (counts, policy) plus the entries the regular endpoints write, with `from: "import"`: `project.create`, `project.update`, `project.preview_copy_keys`, `project.protection`, `project.previews_closed`, `service.create`, `service.update`, `variable.set` (key, never value) and `domain.create` |
+
+The document (`apiVersion: berth.dev/v1`, `kind: BerthExport`; unknown fields are errors):
+
+```yaml
+apiVersion: berth.dev/v1
+kind: BerthExport
+metadata: {exported_at, scope: org|project|service, values: excluded|encrypted, warnings: [{project, service, message}]}
+projects:
+  - name: Shop
+    slug: shop
+    previews: {enabled, idle_hours, copy_keys: [KEY]}       # optional
+    protection: {previews, production, forward_user}       # optional
+    toolbar: {previews, production}                        # optional
+    services:
+      - {name, slug, source: {type: git|image|compose, repo_url, branch, subdir, dockerfile_path, image, compose_file, compose_service},
+         port, public, replicas, strategy, canary_percent, health, resources: {cpu_milli, cpu_request_milli, memory_mb},
+         drain_seconds, stop_grace_seconds, command, volumes, volume_overlap, duckdb, instance_addressing,
+         deployment_regions, build, production_deploy}
+    environments:
+      - name: production
+        variables: [{key, service: <service slug, absent = every service>, build_time, value: null, encrypted}]
+        domains: [{hostname, service: <service slug>}]
+secrets: {alg: scrypt+aes-256-gcm, kdf: {name: scrypt, n: 32768, r: 8, p: 1, salt}, nonce, ciphertext}   # only with include_values
+```
+
+Limits: 20 projects, 50 services and 100 domains per project, 200 domains and 2000 variables
+per document. `previews`, `protection` and `toolbar` may be left out of a hand-written file: a
+new project then gets the defaults (preview protection and the preview toolbar on, previews
+off) and an existing one keeps its settings, even with `conflict: overwrite`.
+
+- **Values.** `value` is always `null`; a file with any other value is refused (422). With
+  `include_values`, the values are decrypted and re-sealed inside `internal/panel/secrets` with
+  a key derived from the passphrase (scrypt N=2^15, r=8, p=1, the only parameters accepted on
+  import; at most two derivations run at once panel-wide; AES-256-GCM bound to the envelope
+  format and `apiVersion`), so plaintext never appears in the file, in a response, a log or an
+  audit entry. The sealed plaintext also holds the SHA-256 of the document's settings
+  (everything but `metadata` and `secrets`, canonical JSON with sorted keys).
+- **Opening.** A wrong passphrase or a damaged `secrets` block is one 422 (`field:
+  passphrase`). A file whose settings were changed after the export (an image, a command, a
+  build, copy keys, protection, ...) is refused with a distinct 422 (`field: document`): its
+  values are never attached to settings someone edited. Import such a file without the
+  passphrase (settings only), or export it again. Each value is encrypted with the target
+  org's key without leaving the package; values over 64 KiB are a conflict. Variables of
+  platform services (Valkey, D2, storage), of database and Worker services and of other
+  organizations are never exported. Without a passphrase (or a file exported without values) a
+  variable that does not exist yet is skipped, never stored empty; one that exists keeps its
+  value.
+- **Scope.** Projects with their preview settings, protection and toolbar; git, image and
+  compose services with their build and deploy settings; production variables and custom
+  domains. Not exported: database and Worker services (listed in `metadata.warnings`), preview
+  environments, generated and storage hostnames, GitHub App repository links and registry
+  credential IDs (warnings say to reconnect them), cron jobs, config documents, capabilities,
+  geo/cache/WAF settings and data.
+- **Matching.** A project is matched by slug in the target org (or `project_id`, loaded through
+  the target org: another org's project is 404; the file must hold one project); a service by
+  slug in that project; a variable by (service, key) in production; a domain by hostname. An
+  import never deletes anything.
+- **Lock.** Domain DNS records are looked up before the transaction; services are quota-checked
+  once per project. The transaction itself does no network I/O.
+
+Plan: `{dry_run, conflict, values: none|excluded|encrypted|imported, items: [item], summary:
+{create, update, unchanged, conflict, skipped}, warnings}`. `warnings` are the import's own
+findings (a deployment region no node of this panel has is dropped from the service, with a
+warning); the file's `metadata.warnings` are never echoed. Each item is `{kind: project|
+environment|service|variable|domain, project, environment?, service?, name, status, action,
+target?, id?, changes?: [field], details?, reason?}`. `details` shows what a create, rename or
+overwrite writes: for a project `previews` (with `copy_keys`), `protection` and `toolbar`; for a
+service `source` (image, repository), `command`, `build`, `port` and `public`.
+
+| `status` | Meaning |
+|---|---|
+| `create` | does not exist in the target |
+| `update` | exists and differs (`changes` lists the fields) |
+| `unchanged` | exists and matches |
+| `conflict` | cannot be imported as is (`reason`): an invalid service, a quota limit, a value over 64 KiB, a hostname attached to another service of the org or held anywhere else on the panel (never moved or attributed), a platform or unsupported service with that name, an environment other than production |
+
+`action` is what the apply does: `create`, `update` (`conflict: overwrite`), `rename` (`conflict:
+rename`, projects and services: a copy under a free slug in `target`, e.g. `web-3`, never a slug
+the target or the document already uses; its domains then conflict with the original's),
+`skip` (`conflict: skip`, the default, every `conflict` item, and variables without a value) or
+`none`. Overwriting a service changes its settings but never its volumes, `volume_overlap`,
+DuckDB, instance addressing, deployment regions or source type (`reason` lists those kept, and
+they are not validated since they are not applied). `id` is the resource in the target org;
+empty for creates in a dry run. Services are validated exactly like `POST .../services`
+(`deployment_regions` errors name the region), so the plan's conflicts are the errors the apply
+would hit.
+
+CLI: `berth export --org ORG [--projects A,B] [--services S] [--format yaml] [--include-values
+--passphrase-file FILE] --output FILE` and `berth import --org ORG --file FILE --dry-run
+[--conflict skip|overwrite|rename] [--into-project PRJ] [--passphrase-file FILE]` (aliases of
+`org export` and `org import`). The passphrase is read from a file or stdin, never argv;
+`--file -` and `--passphrase-file -` cannot both read stdin. Web: **Export** in a project's
+General settings, **Import** on the organization's projects page.
+
 ## Domains
 
 | Method | Path | Body / notes |

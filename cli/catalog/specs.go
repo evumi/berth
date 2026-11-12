@@ -83,7 +83,7 @@ func allOrIDs(in *invocation) error {
 	return nil
 }
 
-var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, platformSpecs)
+var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, platformSpecs, transferSpecs)
 
 func concat(lists ...[]*spec) []*spec {
 	var out []*spec
