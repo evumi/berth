@@ -439,3 +439,73 @@ func TestReportDeduplicates(t *testing.T) {
 		t.Fatalf("recovery logged %d times", n)
 	}
 }
+
+// A service on a worker whose only regional ingress is offline gets no record: the wildcard
+// answers, rather than an exact record naming only the dead ingress (PR #90 review).
+func TestWantedOfflineRegionalIngress(t *testing.T) {
+	offUS := usWest
+	offUS.Status = core.NodeOffline // agentsrv marks it offline; OfflineState stays in service
+	got := Wanted(base, []core.Domain{dom("web-production.acme."+base, "web")}, []core.Instance{inst("i1", "web", "n_usw")}, []core.Node{offUS, sg, seoul, usWork})
+	if len(got) != 0 {
+		t.Fatalf("Wanted = %v, want the wildcard", got)
+	}
+}
+
+// partialRecords creates the first address of a write, then fails: the provider state a
+// rate limit or timeout leaves halfway through a multi-address SetA.
+type partialRecords struct {
+	fakeRecords
+	failing bool
+}
+
+func (r *partialRecords) SetA(ctx context.Context, n string, ips []string) error {
+	if r.failing && len(ips) > 1 {
+		r.recs[n] = slices.Clone(ips[:1])
+		return errors.New("rate limited")
+	}
+	return r.fakeRecords.SetA(ctx, n, ips)
+}
+
+// The publisher's own partial records stay its own: the name is claimed before the first
+// write, so neither the next pass nor a restarted panel mistakes them for someone else's
+// (PR #90 review).
+func TestPublisherKeepsOwnershipOfPartialWrites(t *testing.T) {
+	ctx := context.Background()
+	host := "evumi-production.evumi." + base
+	for _, restart := range []bool{false, true} {
+		w := newWorld()
+		w.tenants.domains = []core.Domain{dom(host, "web")}
+		w.tenants.instances = []core.Instance{inst("i1", "web", "n_us"), inst("i2", "web", "n_sg")}
+		recs := &partialRecords{fakeRecords: fakeRecords{recs: map[string][]string{}}, failing: true}
+		pub := func() *Publisher {
+			return w.publisher(func(c *Config) { c.Records = func(context.Context) (Records, error) { return recs, nil } })
+		}
+		p := pub()
+		if err := p.Sync(ctx); err == nil {
+			t.Fatal("no error from the partial write")
+		}
+		if got := recs.recs[host]; len(got) != 1 {
+			t.Fatalf("setup: provider holds %v, want one address", got)
+		}
+		if !strings.Contains(string(w.sys.settings[settingKey]), host) {
+			t.Fatalf("restart=%v: the name was not claimed before writing: %s", restart, w.sys.settings[settingKey])
+		}
+		recs.failing = false
+		if restart {
+			p = pub()
+		}
+		must(t, p.Sync(ctx))
+		if got := recs.recs[host]; !slices.Equal(got, []string{"43.0.0.2", "45.0.0.1"}) {
+			t.Fatalf("restart=%v: partial records not completed: %v", restart, got)
+		}
+		if strings.Contains(w.log.String(), "did not create") {
+			t.Fatalf("restart=%v: own partial records treated as someone else's", restart)
+		}
+		// Still the publisher's: turning the organization off removes them.
+		p = w.publisher(func(c *Config) { c.Orgs = nil; c.Records = func(context.Context) (Records, error) { return recs, nil } })
+		must(t, p.Sync(ctx))
+		if _, ok := recs.recs[host]; ok {
+			t.Fatalf("restart=%v: records kept after turning off", restart)
+		}
+	}
+}
