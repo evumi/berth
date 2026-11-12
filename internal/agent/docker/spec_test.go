@@ -56,6 +56,12 @@ func TestValidateRun(t *testing.T) {
 		{"bad env", func(r *agentpb.RunContainer) { r.Env["A=B"] = "x" }, false},
 		{"bad port", func(r *agentpb.RunContainer) { r.ContainerPort = 70000 }, false},
 		{"aliases without network", func(r *agentpb.RunContainer) { r.Network = "" }, false},
+		{"healthcheck argv", func(r *agentpb.RunContainer) { r.HealthcheckCommand = []string{"/bin/check", "--queue", "a b; $(id)"} }, true},
+		{"healthcheck without program", func(r *agentpb.RunContainer) { r.HealthcheckCommand = []string{"", "x"} }, false},
+		{"healthcheck NUL", func(r *agentpb.RunContainer) { r.HealthcheckCommand = []string{"check", "a\x00"} }, false},
+		{"healthcheck negative interval", func(r *agentpb.RunContainer) {
+			r.HealthcheckCommand, r.HealthcheckIntervalSeconds = []string{"check"}, -1
+		}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -260,5 +266,35 @@ func TestDeploymentMetadataLogRedaction(t *testing.T) {
 	r := redact.New(envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")))
 	if got := r.String("1 preview dep_123 commit private-token private-value https://app.example.com"); got != "1 preview dep_123 *** *** *** https://app.example.com" {
 		t.Fatal(got)
+	}
+}
+
+// The liveness argv is Docker's exec form: words reach the program as given, never a shell.
+func TestCreateOptionsHealthcheck(t *testing.T) {
+	ip := netip.MustParseAddr("127.0.0.1")
+	plain := validReq()
+	plain.Labels[LabelHealthcheck] = "1"
+	// "0", never absent: an image LABEL berth.healthcheck=1 must not survive Docker's merge.
+	if c := createOptions(plain, ip, "").Config; c.Healthcheck != nil || c.Labels[LabelHealthcheck] != "0" {
+		t.Fatalf("no command keeps the image's own healthcheck, unlabeled: %+v %v", c.Healthcheck, c.Labels)
+	}
+	req := validReq()
+	req.HealthcheckCommand = []string{"/app/check", "$(id)", "a b"}
+	req.HealthcheckIntervalSeconds, req.HealthcheckTimeoutSeconds, req.HealthcheckStartPeriodSeconds = 17, 3, 90
+	req.Labels[LabelHealthcheck] = "0" // agent-owned: never taken from the request
+	opts := createOptions(req, ip, "")
+	hc := opts.Config.Healthcheck
+	if opts.Config.Labels[LabelHealthcheck] != "1" {
+		t.Fatalf("labels %v", opts.Config.Labels)
+	}
+	if hc == nil || strings.Join(hc.Test, "|") != "CMD|/app/check|$(id)|a b" {
+		t.Fatalf("healthcheck %+v", hc)
+	}
+	if hc.Interval != 17*time.Second || hc.Timeout != 3*time.Second || hc.Retries != 3 || hc.StartPeriod != 90*time.Second || hc.StartInterval != time.Second {
+		t.Fatalf("timing %+v", hc)
+	}
+	req.HealthcheckIntervalSeconds, req.HealthcheckTimeoutSeconds, req.HealthcheckStartPeriodSeconds = 0, 0, 0
+	if hc := createOptions(req, ip, "").Config.Healthcheck; hc.Interval != 10*time.Second || hc.Timeout != 5*time.Second || hc.StartPeriod != 10*time.Second {
+		t.Fatalf("defaults %+v", hc)
 	}
 }

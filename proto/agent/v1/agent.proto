@@ -181,6 +181,8 @@ message Hello {
   bool panel_epoch_supported = 76;
   // This agent can set its node up as the panel's new home (PanelMoveIn).
   bool panel_move_in = 77;
+  // Understands RunContainer.healthcheck_command and CheckHealth probe "container".
+  bool container_healthcheck = 78;
 }
 
 message RunningJob {
@@ -873,6 +875,15 @@ message RunContainer {
   // then echoes it in RunContainerResult.verified_writer. Older agents ignore it and echo
   // nothing, which the panel treats as a refusal.
   string required_writer = 25;
+  // healthcheck_command is the container's Docker HEALTHCHECK in exec form: Test is
+  // ["CMD", argv...], never CMD-SHELL. Empty: the image's own. The interval, timeout and start
+  // period are in seconds (0: 10 s, 5 s and 10 s); during the start period Docker checks every
+  // second. The agent labels such a container berth.healthcheck=1: only then does CheckHealth
+  // probe "container" read its status. Agents with Hello.container_healthcheck only.
+  repeated string healthcheck_command = 26;
+  int32 healthcheck_interval_seconds = 27;
+  int32 healthcheck_timeout_seconds = 28;
+  int32 healthcheck_start_period_seconds = 29;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container
@@ -1045,6 +1056,14 @@ message CheckHealth {
   // Values the agent redacts from that output on top of what StreamLogs redacts (the same list
   // as RunContainer.redact).
   repeated string redact = 11;
+  // probe "grpc": the grpc.health.v1 service name to check over h2c (empty: the whole server).
+  // probe "container": the container's Docker health status (RunContainer.healthcheck_command)
+  // must be healthy; backend_addr may be empty. An older agent ignores "grpc" (TCP instead).
+  string grpc_service = 12;
+  // probe "container": a container without a Berth health check (no berth.healthcheck label,
+  // e.g. one created before the service got a health command) counts as healthy while it runs,
+  // unless this is set (a deploy waiting for its own check, which must have one).
+  bool container_health_required = 13;
 }
 
 // ApplyRoutes replaces the whole dynamic config on an ingress node.

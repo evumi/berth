@@ -723,6 +723,28 @@ func (r *Runtime) ContainerRunning(ctx context.Context, containerID string) (boo
 	return false, detail, nil
 }
 
+// ContainerHealth implements health.ContainerHealth: Docker's health status of a managed
+// container and the output of its latest check. "" unless Berth set the check
+// (LabelHealthcheck): an image's own HEALTHCHECK is not the user's Berth configuration.
+func (r *Runtime) ContainerHealth(ctx context.Context, containerID string) (string, string, error) {
+	ins, found, err := r.inspectManaged(ctx, containerID)
+	if err != nil {
+		return "", "", err
+	}
+	if !found {
+		return "", "", errors.New("container not found")
+	}
+	if ins.State == nil || ins.State.Health == nil || ins.Config == nil || ins.Config.Labels[LabelHealthcheck] != "1" {
+		return "", "", nil
+	}
+	h := ins.State.Health
+	out := ""
+	if n := len(h.Log); n > 0 && h.Log[n-1] != nil {
+		out = h.Log[n-1].Output
+	}
+	return string(h.Status), out, nil
+}
+
 // ContainerEnv implements health.ContainerEnv: one variable of a managed container's environment,
 // for an engine probe's password. The value stays on the agent.
 func (r *Runtime) ContainerEnv(ctx context.Context, containerID, key string) (string, bool, error) {

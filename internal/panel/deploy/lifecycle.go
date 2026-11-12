@@ -10,7 +10,6 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -162,7 +161,7 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 // agent is likely still reconnecting to the restarted panel) does not count as unhealthy: the
 // instance was serving, and node failover handles a node that stays away.
 func (o *Orchestrator) stillHealthy(ctx context.Context, svc *core.Service, i core.Instance) bool {
-	if svc == nil || svc.Port == 0 || i.BackendAddr == "" {
+	if svc == nil || !probed(&i) {
 		return true
 	}
 	h := svc.Health
@@ -170,12 +169,10 @@ func (o *Orchestrator) stillHealthy(ctx context.Context, svc *core.Service, i co
 	start := max(3*timeout, 10)
 	cctx, cancel := context.WithTimeout(ctx, time.Duration(start+10)*time.Second)
 	defer cancel()
-	probe, pwEnv := databases.HealthProbe(svc)
-	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{
+	res, err := o.agents.Send(cctx, i.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: HealthProbe(svc, &i, &agentpb.CheckHealth{
 		BackendAddr: i.BackendAddr, Path: h.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout),
 		HealthyThreshold: 1, StartTimeoutSeconds: int32(start), ContainerId: i.ContainerID,
-		Probe: probe, ProbePasswordEnv: pwEnv,
-	}}})
+	})}})
 	if err != nil {
 		o.log.Warn("recovery: could not health-check a serving instance; keeping it", "instance", i.ID, "node", i.NodeID, "err", err)
 		return true

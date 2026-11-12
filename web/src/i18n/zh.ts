@@ -1,4 +1,5 @@
 import { regionsZh } from './regions'
+import { serviceKindZh } from './service-kind'
 import { nodeMigrationZh } from './node-migration'
 import { panelMoveZh } from './panel-move'
 import { logDrainsZh, logSearchZh } from './log-history'
@@ -8,6 +9,7 @@ import { alertsZh, uptimeZh } from './alerts'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
 export const zh = {
   regions: regionsZh,
+  serviceKind: serviceKindZh,
   nodeMigration: nodeMigrationZh,
   panelMove: panelMoveZh,
   storage: storageZh,
@@ -311,6 +313,8 @@ export const zh = {
     webhook: 'Webhook',
   } as Record<string, string>,
   hints: {
+    grpc_edge_bypass: 'gRPC 流量不经过边缘代理：开启了预览保护、拦截模式 WAF 或脚本的域名会返回 EDGE_UNAVAILABLE；工具栏、统计、地域路由和响应缓存也不生效。',
+    background_no_health_command: '没有设置存活检查命令，容器在运行就算正常，卡住的进程不会被发现。',
     database_single_member: '单成员部署时会暂停写入；Redis 和 MongoDB 客户端可能短暂断开。增加副本后可切换主节点。',
     public_without_port: '设成了公开访问，但没有端口，外面的流量进不来。请填写程序监听的端口。',
     no_health_path: '没设置健康检查路径，只能确认端口能连上，程序还没准备好时流量就可能切过去。建议填一个，比如 /healthz。',

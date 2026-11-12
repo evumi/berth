@@ -608,8 +608,9 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
     slug: b.name,
     name: b.name,
     source: b.source,
-    port: b.port ?? 3000,
-    public: b.public ?? true,
+    kind: b.kind ?? 'http',
+    port: b.kind === 'background' ? 0 : (b.port ?? 3000),
+    public: b.kind === 'background' ? false : (b.public ?? true),
     replicas: b.replicas || 1,
     strategy: b.stateful ? 'recreate' : (b.strategy ?? 'bluegreen'),
     canary_percent: b.canary_percent,
@@ -711,7 +712,7 @@ on('GET', '/orgs/:org/services/:s/check', (m) => {
   const hints: { level: 'warn' | 'info'; code: string; message: string }[] = []
   if (s.public && !s.port) hints.push({ level: 'warn', code: 'public_without_port', message: 'public without port' })
   // Like the API: databases speak their own protocol, so no HTTP health path hint for them.
-  if (s.port && !s.health.path && s.source.type !== 'database') hints.push({ level: 'warn', code: 'no_health_path', message: 'no HTTP health check path' })
+  if (s.port && !s.health.path && s.source.type !== 'database' && s.kind !== 'grpc') hints.push({ level: 'warn', code: 'no_health_path', message: 'no HTTP health check path' })
   if (isClusteredDatabase(s)) {
     if (s.replicas === 1) hints.push({ level: 'info', code: 'database_single_member', message: 'Add a replica for rolling updates.' })
     return list(hints)

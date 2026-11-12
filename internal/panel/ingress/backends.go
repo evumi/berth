@@ -219,9 +219,14 @@ func (m *Manager) checkBackend(ctx context.Context, n core.Node, svc *core.Servi
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	secs := int32(max(1, int(timeout/time.Second)/2))
-	res, err := m.c.Agents.Send(cctx, n.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{
+	req := &agentpb.CheckHealth{
 		BackendAddr: i.BackendAddr, Path: svc.Health.Path, IntervalSeconds: 1, TimeoutSeconds: secs, HealthyThreshold: 1, StartTimeoutSeconds: secs,
-	}}})
+	}
+	if i.ServiceKind() == core.ServiceGRPC {
+		// The probe the instance's runtime checks use: grpc.health.v1 over h2c for gRPC.
+		deploy.HealthProbe(svc, &i, req)
+	}
+	res, err := m.c.Agents.Send(cctx, n.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: req}})
 	switch {
 	case err != nil && ctx.Err() != nil:
 		budgetOut()

@@ -220,11 +220,18 @@ type Source struct {
 func (s Source) WorkerApp() bool { return s.Type == SourceWorker && s.RepoURL != "" }
 
 type HealthCheck struct {
-	Path             string `json:"path,omitempty"` // empty: TCP connect
-	IntervalSeconds  int    `json:"interval_seconds"`
-	TimeoutSeconds   int    `json:"timeout_seconds"`
-	HealthyThreshold int    `json:"healthy_threshold"`
-	StartTimeoutSecs int    `json:"start_timeout_seconds"`
+	Path string `json:"path,omitempty"` // http: empty is a TCP connect
+	// GRPCService is the service name a grpc service's grpc.health.v1 check asks about; empty:
+	// the server as a whole.
+	GRPCService string `json:"grpc_service,omitempty"`
+	// Command is a background service's liveness check: an argv the container runs as its
+	// Docker HEALTHCHECK in exec form (never through a shell). Empty: the container running is
+	// its liveness.
+	Command          []string `json:"command,omitempty"`
+	IntervalSeconds  int      `json:"interval_seconds"`
+	TimeoutSeconds   int      `json:"timeout_seconds"`
+	HealthyThreshold int      `json:"healthy_threshold"`
+	StartTimeoutSecs int      `json:"start_timeout_seconds"`
 }
 
 type Resources struct {
@@ -260,6 +267,26 @@ func (r Resources) CPURequest() int {
 	return min(100, limit)
 }
 
+// ServiceKind is the protocol a service serves (ARCHITECTURE "Service kinds"). It is not a
+// Worker (Source.Type worker), which is an HTTP service built from JavaScript.
+type ServiceKind string
+
+const (
+	// ServiceHTTP is the default: HTTP/1.1 behind Traefik, HTTP health checks, domains.
+	ServiceHTTP ServiceKind = "http"
+	// ServiceGRPC is served over HTTP/2 with TLS at the ingress and h2c to the container, and is
+	// health checked with grpc.health.v1.
+	ServiceGRPC ServiceKind = "grpc"
+	// ServiceBackground runs without a port, domains or ingress: queue consumers and other
+	// processes nothing connects to. Its liveness is the container running, or Health.Command.
+	ServiceBackground ServiceKind = "background"
+)
+
+// ValidServiceKind reports whether k is a known kind (the empty kind is not: Defaults sets it).
+func ValidServiceKind(k ServiceKind) bool {
+	return k == ServiceHTTP || k == ServiceGRPC || k == ServiceBackground
+}
+
 type Service struct {
 	// DNSLabel is allocated by the store and never changes with display names or slugs.
 	DNSLabel string `json:"-"`
@@ -271,6 +298,7 @@ type Service struct {
 	Slug           string      `json:"slug"`
 	Name           string      `json:"name"`
 	Source         Source      `json:"source"`
+	Kind           ServiceKind `json:"kind"` // http (default) | grpc | background
 	Port           int         `json:"port"` // container port; 0 = not exposed (worker / internal)
 	Public         bool        `json:"public"`
 	Replicas       int         `json:"replicas"`
@@ -397,6 +425,9 @@ type DuckDBR2 struct {
 
 // Defaults fills zero fields with platform defaults.
 func (s *Service) Defaults() {
+	if s.Kind == "" {
+		s.Kind = ServiceHTTP
+	}
 	if s.ProductionDeploy == "" {
 		s.ProductionDeploy = ProductionDeployAuto
 	}
@@ -552,8 +583,26 @@ type Instance struct {
 	Resources     *Resources     `json:"resources,omitempty"` // immutable allocation at creation; nil for legacy instances
 	// Member is the database cluster member the instance runs (its volume and node); 0 for
 	// every other service.
-	Member    int       `json:"member,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	Member int `json:"member,omitempty"`
+	// Kind is the service kind the container was created as. Routing and health checks follow
+	// it rather than the service row, so a kind edit changes nothing until a deployment
+	// replaces the instance ("" on rows from before kinds: http).
+	Kind ServiceKind `json:"kind,omitempty"`
+	// Healthcheck: Berth set the container's Docker HEALTHCHECK (a background service's
+	// health.command), so its Docker health status is the instance's liveness.
+	Healthcheck bool `json:"healthcheck,omitempty"`
+	// GRPCService is the health.grpc_service a grpc instance is probed with, fixed at creation
+	// like Kind: a wrong name edited in later never fails (and restarts) running instances.
+	GRPCService string    `json:"grpc_service,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// ServiceKind is the kind the instance was created as (http for rows from before kinds).
+func (i Instance) ServiceKind() ServiceKind {
+	if i.Kind == "" {
+		return ServiceHTTP
+	}
+	return i.Kind
 }
 
 // DBRole is a database cluster member's replication role.

@@ -8,7 +8,6 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -159,7 +158,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	}
 	os := o.store.Org(i.OrgID)
 	svc, err := os.Service(ctx, i.ServiceID)
-	if err != nil || svc.Port == 0 || i.BackendAddr == "" {
+	if err != nil || !probed(i) {
 		return
 	}
 	o.recoverMu.Lock()
@@ -180,12 +179,11 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if i.Weight > 0 {
 		threshold = 1
 	}
-	probe, pw := databases.HealthProbe(svc)
 	request := &agentpb.RecoverContainer{
 		InstanceId: i.ID, ContainerId: i.ContainerID, InspectOnly: true, GraceSeconds: int32(max(svc.StopGrace, 1)),
-		Health: &agentpb.CheckHealth{ContainerId: i.ContainerID, BackendAddr: i.BackendAddr,
+		Health: HealthProbe(svc, i, &agentpb.CheckHealth{ContainerId: i.ContainerID, BackendAddr: i.BackendAddr,
 			Path: svc.Health.Path, IntervalSeconds: 1, TimeoutSeconds: int32(timeout), HealthyThreshold: threshold,
-			StartTimeoutSeconds: int32(max(2*timeout, 4)), Probe: probe, ProbePasswordEnv: pw},
+			StartTimeoutSeconds: int32(max(2*timeout, 4))}),
 	}
 	call := func() (*agentpb.CommandResult, error) {
 		cctx, cancel := context.WithTimeout(ctx, time.Duration(int(request.Health.StartTimeoutSeconds)+int(request.GraceSeconds)+15)*time.Second)
@@ -205,7 +203,8 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 		r.nextRestart = time.Time{}
 		r.failures, r.holding = 0, false
 		o.recoverMu.Unlock()
-		if i.Weight == 0 {
+		// A background service (no port) has no traffic to restore.
+		if i.Weight == 0 && i.BackendAddr != "" {
 			if weight <= 0 {
 				weight = 100
 			} // persisted withdrawal survives a panel restart
@@ -236,7 +235,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	if stopped {
 		return
 	}
-	if i.Weight > 0 {
+	if i.Weight > 0 && i.BackendAddr != "" {
 		if withdraw, last := o.shouldWithdraw(ctx, os, *i, outcome, failures, due); !withdraw {
 			o.recoverMu.Lock()
 			report := last && !r.holding

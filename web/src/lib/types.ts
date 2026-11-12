@@ -181,8 +181,15 @@ export interface Source {
   compose_service?: string
 }
 
+/** What the service serves (docs/API.md "kind"). Not a Worker (source.type worker). */
+export type ServiceKind = 'http' | 'grpc' | 'background'
+
 export interface HealthCheck {
   path?: string
+  /** grpc: the grpc.health.v1 service name ("" checks the whole server). */
+  grpc_service?: string
+  /** background: liveness argv Docker runs in the container (exec form, no shell). */
+  command?: string[]
   interval_seconds: number
   timeout_seconds: number
   healthy_threshold: number
@@ -258,6 +265,8 @@ export interface Service {
   slug: string
   name: string
   source: Source
+  /** Absent from an older panel: http. */
+  kind?: ServiceKind
   port: number
   public: boolean
   replicas: number
@@ -522,6 +531,7 @@ export type CreateServiceInput = Partial<
     | 'production_deploy'
     | 'name'
     | 'source'
+    | 'kind'
     | 'port'
     | 'public'
     | 'replicas'

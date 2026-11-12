@@ -5,7 +5,7 @@ import { useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-quer
 import { ArrowLeft, ArrowRight, Box, Braces, Check, ChevronDown, Database, FileCode2, Globe, LayoutTemplate, Link2, Rocket } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { CreateServiceInput, Service, Strategy } from '@/lib/types'
+import type { CreateServiceInput, Service, ServiceKind, Strategy } from '@/lib/types'
 import { cn, fmtCpu, fmtMem, generatedHostname, guessName, serviceSlug } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { cleanArgs } from '@/lib/command'
@@ -14,6 +14,7 @@ import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Mono, PageHeader } from '@/components/common'
 import { CommandEditor } from '@/components/command-editor'
+import { ServiceKindPicker } from '@/components/service-kind'
 import { GitHubMark } from '@/components/source'
 import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
 import { NewFunctionDialog } from '@/components/worker/new-function'
@@ -55,6 +56,9 @@ const defaults = {
   strategy: 'bluegreen' as Strategy,
   canaryPercent: '10',
   healthPath: '',
+  kind: 'http' as ServiceKind,
+  grpcService: '',
+  healthCommand: [] as string[],
   cpu: '1',
   cpuRequest: '0',
   memoryMb: '512',
@@ -126,7 +130,7 @@ function Wizard() {
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       const go = () => navigate({ to: '/o/$org/services/$service', params: { org, service: svc.id } })
       try {
-        if (value.domain.trim() && prod) await api.addDomain(org, svc.id, { environment_id: prod.id, hostname: value.domain.trim().toLowerCase() })
+        if (value.kind !== 'background' && value.domain.trim() && prod) await api.addDomain(org, svc.id, { environment_id: prod.id, hostname: value.domain.trim().toLowerCase() })
       } catch (e) {
         toastError(t, e)
         return go()
@@ -158,7 +162,7 @@ function Wizard() {
         ? RE.image.test(v.image.trim())
         : false)
   const step2Valid = !v.domain.trim() || RE.hostname.test(v.domain.trim())
-  const port = Math.floor(Number(v.port) || 0)
+  const port = v.kind === 'background' ? 0 : Math.floor(Number(v.port) || 0)
   const isPublic = v.public && port > 0
   const generated =
     v.name && isPublic && serviceSlug(v.name)
@@ -490,7 +494,8 @@ function Wizard() {
                   <SummaryRow label={t.wizard.confirmDomain}>
                     <span className="flex min-w-0 flex-col gap-0.5">
                       {generated ? <Mono className="truncate">{generated}</Mono> : <span className="text-description">{noAddressText}</span>}
-                      {v.domain.trim() && <Mono className="truncate">{v.domain.trim().toLowerCase()}</Mono>}
+                      {v.domain.trim() && v.kind !== 'background' && <Mono className="truncate">{v.domain.trim().toLowerCase()}</Mono>}
+                      {v.domain.trim() && v.kind === 'background' && <span className="text-description">{t.serviceKind.backgroundNoDomain}</span>}
                     </span>
                   </SummaryRow>
                   <SummaryRow label={t.wizard.confirmStrategy}>
@@ -499,7 +504,7 @@ function Wizard() {
                   </SummaryRow>
                   <SummaryRow label={t.wizard.confirmResources}>
                     {fmtCpu(Number(v.cpu) * 1000)} CPU · {fmtMem(Number(v.memoryMb))} · {t.project.replicas(Number(v.replicas) || 1)} ·{' '}
-                    {t.wizard.port} {Number(v.port) || '—'}
+                    {t.wizard.port} {port || '—'}
                   </SummaryRow>
                 </dl>
                 <Advanced form={form} v={v} />
@@ -549,9 +554,12 @@ function Wizard() {
 }
 
 function toInput(v: Values, fromGitHub: boolean): CreateServiceInput {
-  const port = Math.max(0, Math.floor(Number(v.port) || 0))
+  const background = v.kind === 'background'
+  const port = background ? 0 : Math.max(0, Math.floor(Number(v.port) || 0))
+  const healthCommand = cleanArgs(v.healthCommand)
   return {
     name: v.name,
+    kind: v.kind,
     source:
       v.sourceType === 'git'
         ? {
@@ -571,7 +579,12 @@ function toInput(v: Values, fromGitHub: boolean): CreateServiceInput {
     replicas: v.stateful ? 1 : Math.max(1, Math.floor(Number(v.replicas) || 1)),
     strategy: v.stateful ? 'recreate' : v.strategy,
     canary_percent: v.strategy === 'canary' ? Math.min(99, Math.max(1, Number(v.canaryPercent) || 10)) : undefined,
-    health: { path: v.healthPath.trim() || undefined },
+    health:
+      v.kind === 'grpc'
+        ? { grpc_service: v.grpcService.trim() || undefined }
+        : background
+          ? { command: healthCommand.length ? healthCommand : undefined }
+          : { path: v.healthPath.trim() || undefined },
     resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Math.floor(Number(v.memoryMb) || 512) },
     command: cleanArgs(v.command).length ? cleanArgs(v.command) : undefined,
     stateful: v.stateful,
@@ -716,8 +729,11 @@ function Advanced({ form, v }: { form: any; v: Values }) {
       </CollapsibleTrigger>
       <CollapsibleContent className="border-t border-border-light p-4">
         <div className="flex flex-col gap-5">
+          <form.Field name="kind">
+            {(f: any) => <ServiceKindPicker value={f.state.value} onChange={(k) => f.handleChange(k)} />}
+          </form.Field>
           <div className="grid gap-4 sm:grid-cols-2">
-            {num('port', t.wizard.port, t.wizard.portHint, { min: 0, max: 65535 })}
+            {v.kind !== 'background' && num('port', t.wizard.port, t.wizard.portHint, { min: v.kind === 'grpc' ? 1 : 0, max: 65535 })}
             {num('replicas', t.wizard.replicasLabel, t.wizard.replicasHint, { min: 1, max: 20, disabled: v.stateful })}
           </div>
           <div>
@@ -760,7 +776,17 @@ function Advanced({ form, v }: { form: any; v: Values }) {
             </form.Field>
           </div>
           {v.strategy === 'canary' && !v.stateful && num('canaryPercent', t.wizard.canaryPercent, undefined, { min: 1, max: 99 })}
-          {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint, '/healthz')}
+          {v.kind === 'http' && text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint, '/healthz')}
+          {v.kind === 'grpc' && text('grpcService', t.serviceKind.grpcService, t.serviceKind.grpcServiceHint, 'pkg.v1.Users')}
+          {v.kind === 'background' && (
+            <form.Field name="healthCommand">
+              {(f: any) => (
+                <Field label={t.serviceKind.healthCommand} hint={t.serviceKind.healthCommandHint}>
+                  <CommandEditor id="adv-health-command" label={t.serviceKind.healthCommand} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                </Field>
+              )}
+            </form.Field>
+          )}
           <div className="grid gap-4 sm:grid-cols-2">
             {num('cpu', t.wizard.cpu, undefined, { min: 0.01, step: 0.01 })}
             {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint, { min: 0, max: Math.round(Number(v.cpu) * 1000), step: 1 })}
@@ -779,7 +805,7 @@ function Advanced({ form, v }: { form: any; v: Values }) {
               {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint, 'Dockerfile')}
             </div>
           )}
-          <ToggleRow form={form} name="public" label={t.wizard.public} hint={t.wizard.publicHint} />
+          {v.kind !== 'background' && <ToggleRow form={form} name="public" label={t.wizard.public} hint={t.wizard.publicHint} />}
           <ToggleRow form={form} name="stateful" label={t.wizard.stateful} hint={t.wizard.statefulHint} />
         </div>
       </CollapsibleContent>

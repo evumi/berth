@@ -378,6 +378,7 @@ type server struct {
 }
 
 type healthCheck struct {
+	Mode     string `yaml:"mode,omitempty"` // "grpc": grpc.health.v1 instead of an HTTP GET
 	Path     string `yaml:"path"`
 	Interval string `yaml:"interval"`
 	Timeout  string `yaml:"timeout"`
@@ -407,6 +408,9 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	if in.Now.IsZero() {
 		in.Now = time.Now()
 	}
+	// guards is the unfiltered edge table: whether a gRPC host must fail closed does not depend
+	// on whether this node runs an edge.
+	guards := in.Edge
 	if opt.NoEdge {
 		in.Edge = in.Edge.protectedOnly()
 	}
@@ -487,9 +491,13 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		}
 	}
 
-	// Group routed instances per (service, env), then per weight.
+	// Group routed instances per (service, env), then per weight and the kind each instance was
+	// created as: the running containers decide the protocol, not a later edit of the service.
 	type key struct{ svc, env string }
-	groups := map[key]map[int][]string{}
+	groups := map[key]map[pool][]string{}
+	// grpc: the group serves gRPC (some routed instance was created as a grpc service). Its
+	// routers are gRPC-safe, which an HTTP instance in the same group survives as well.
+	grpc := map[key]bool{}
 	backendNodes := map[key]map[string]string{}
 	// A canary group has one X-Berth-Id: the deployment of its highest-weight instance.
 	deployOf := map[key]string{}
@@ -517,40 +525,70 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			continue
 		}
 		if groups[k] == nil {
-			groups[k] = map[int][]string{}
+			groups[k] = map[pool][]string{}
 			backendNodes[k] = map[string]string{}
 		}
-		groups[k][i.Weight] = append(groups[k][i.Weight], "http://"+i.BackendAddr)
-		backendNodes[k]["http://"+i.BackendAddr] = i.NodeID
+		p := pool{i.Weight, i.ServiceKind()}
+		u := backendScheme(p.kind) + i.BackendAddr
+		groups[k][p] = append(groups[k][p], u)
+		grpc[k] = grpc[k] || p.kind == core.ServiceGRPC
+		backendNodes[k][u] = i.NodeID
 		if i.Weight > topWeight[k] {
 			topWeight[k], deployOf[k] = i.Weight, i.DeploymentID
 		}
 	}
 	var expect []string
-	viaEdge := edgeOnly(in)
-	for k, byWeight := range groups {
+	viaEdge := edgeOnly(in, func(svc, env string) bool { return grpc[key{svc, env}] })
+	for k, pools := range groups {
 		if viaEdge[[2]string{k.svc, k.env}] {
 			continue // the edge proxy holds these backends
 		}
 		sv := in.Services[k.svc]
-		hc := healthFor(sv, opt)
 		name := ServiceName(k.svc, k.env)
-		if len(byWeight) == 1 {
-			for _, urls := range byWeight {
-				d.HTTP.Services[name] = service{LoadBalancer: lb(urls, hc)}
+		if len(pools) == 1 {
+			for p, urls := range pools {
+				d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
 			}
 			expect = append(expect, name)
 			continue
 		}
 		// Different weights mean a canary split: one pool per weight under a weighted service.
+		// A kind change mid-rollout splits one weight into an http and a grpc pool (each needs
+		// its own scheme and health check); those share the weight per instance.
+		// Each weight keeps its share; a split one is divided by instance count. Scaling every
+		// pool by m/len(weight's instances) (m: the lcm of those counts) keeps both integral.
+		kinds, count := map[int]int{}, map[int]int{}
+		for p, urls := range pools {
+			kinds[p.weight]++
+			count[p.weight] += len(urls)
+		}
+		split, m := false, 1
+		for wt, n := range kinds {
+			if n > 1 {
+				split = true
+			}
+			m = lcm(m, count[wt])
+		}
 		w := &weighted{}
-		for weight, urls := range byWeight {
-			child := fmt.Sprintf("%s-w%d", name, weight)
-			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, hc)}
+		for p, urls := range pools {
+			child := fmt.Sprintf("%s-w%d", name, p.weight)
+			if p.kind == core.ServiceGRPC {
+				child += "-h2c"
+			}
+			weight := p.weight
+			if split {
+				weight = p.weight * len(urls) * (m / count[p.weight])
+			}
+			d.HTTP.Services[child] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
 			w.Services = append(w.Services, weightedRef{Name: child, Weight: weight})
 			expect = append(expect, child)
 		}
-		sort.Slice(w.Services, func(a, b int) bool { return w.Services[a].Weight > w.Services[b].Weight })
+		sort.Slice(w.Services, func(a, b int) bool {
+			if w.Services[a].Weight != w.Services[b].Weight {
+				return w.Services[a].Weight > w.Services[b].Weight
+			}
+			return w.Services[a].Name < w.Services[b].Name
+		})
 		d.HTTP.Services[name] = service{Weighted: w}
 		expect = append(expect, name)
 	}
@@ -570,7 +608,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		// its router answers with the panel's not-ready page rather than Traefik's default one.
 		hosts[host] = true
 		k := key{dm.ServiceID, dm.EnvironmentID}
-		byWeight, live := groups[k]
+		pools, live := groups[k]
 		if !live && elsewhere[k] && dm.StorageBucket == "" {
 			// Every backend runs on another node and is published on loopback there: this node
 			// cannot serve the hostname at all. No router, so the catch-all answers 404 instead
@@ -585,12 +623,24 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}, Middlewares: []string{compressMiddleware}}
 			continue
 		}
-		if _, ok := in.Edge.host(dm.ID); ok && opt.NoEdge {
+		eh, onEdge := in.Edge.host(dm.ID)
+		isGRPC := grpc[k] || !live && in.Services[dm.ServiceID].Kind == core.ServiceGRPC
+		if isGRPC {
+			// The edge proxy speaks HTTP/1.1 to backends, so gRPC goes straight to the app. A
+			// host whose edge enforces anything (protection, a blocking WAF, a script) stays
+			// closed rather than silently unguarded, on every node alike.
+			if gh, ok := guards.host(dm.ID); ok && gh.guarded() {
+				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.EdgeUnavailable, hostRule(host), 0)
+				continue
+			}
+			onEdge = false
+		}
+		if onEdge && opt.NoEdge {
 			// Protected, and this node cannot check the gate: never the app.
 			d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.EdgeUnavailable, hostRule(host), 0)
 			continue
 		}
-		if eh, ok := in.Edge.host(dm.ID); ok {
+		if onEdge {
 			if opt.NoMoe && eh.Script != nil && eh.Script.FailClosed {
 				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
 				continue
@@ -634,7 +684,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				if !ok || !sv.Public {
 					continue
 				}
-				h.Backends = edgeBackends(byWeight)
+				h.Backends = edgeBackends(byWeightOf(pools))
 				if eh.Geo != nil {
 					for _, b := range h.Backends {
 						b.NodeId = backendNodes[k][b.Url]
@@ -677,6 +727,13 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			EntryPoints: []string{"websecure"}, Rule: hostRule(host), TLS: &struct{}{},
 			Service:     ServiceName(dm.ServiceID, dm.EnvironmentID),
 			Middlewares: []string{errorsMiddleware, hdr, compressMiddleware},
+		}
+		if isGRPC {
+			// gRPC carries its status in trailers: an HTML error page, response compression or
+			// a replayed request would corrupt the stream. Only the response headers apply.
+			rt.Middlewares = []string{hdr}
+			d.HTTP.Routers[name] = rt
+			continue
 		}
 		d.HTTP.Routers[name] = rt
 		read := rt
@@ -882,13 +939,52 @@ func Routable(i core.Instance) bool {
 	return i.Weight > 0 && i.State == core.InstanceHealthy && i.BackendAddr != ""
 }
 
-func healthFor(sv core.Service, opt Options) *healthCheck {
-	if sv.Health.Path == "" {
-		return nil
+// pool is one Traefik load balancer of a (service, env): instances of one weight created as
+// one kind.
+type pool struct {
+	weight int
+	kind   core.ServiceKind
+}
+
+func lcm(a, b int) int {
+	x, y := a, b
+	for y != 0 {
+		x, y = y, x%y
 	}
+	return a / x * b
+}
+
+// byWeightOf flattens pools to their weights (edge backends: http instances only).
+func byWeightOf(pools map[pool][]string) map[int][]string {
+	out := map[int][]string{}
+	for p, urls := range pools {
+		out[p.weight] = append(out[p.weight], urls...)
+	}
+	return out
+}
+
+// backendScheme is how Traefik talks to an instance: h2c (cleartext HTTP/2) for gRPC.
+func backendScheme(kind core.ServiceKind) string {
+	if kind == core.ServiceGRPC {
+		return "h2c://"
+	}
+	return "http://"
+}
+
+// healthFor is the Traefik health check of a pool of instances created as kind.
+func healthFor(sv core.Service, kind core.ServiceKind, opt Options) *healthCheck {
 	timeout := sv.Health.TimeoutSeconds
 	if timeout <= 0 {
 		timeout = 2
+	}
+	if kind == core.ServiceGRPC {
+		// Traefik asks grpc.health.v1 about the whole server (it cannot name a service); the
+		// agent's checks ask about health.grpc_service.
+		return &healthCheck{Mode: "grpc", Path: "/", Interval: opt.HealthInterval.String(),
+			Timeout: (time.Duration(timeout) * time.Second).String()}
+	}
+	if sv.Health.Path == "" {
+		return nil
 	}
 	return &healthCheck{
 		Path:     sv.Health.Path,

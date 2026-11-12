@@ -358,7 +358,11 @@ previous live deployment once the new one is live.
      agent that does not know a `probe` value (older agents, engines without one) uses the path
      or TCP. The probe's detail (shown on the timeline) is redacted on the agent with the
      container's secret values and the probe password, like its logs (rule 5): an engine error
-     or a backend echoing a request can quote them.
+     or a backend echoing a request can quote them. Service kinds ("Service kinds" below): a
+     `grpc` service gets `probe: "grpc"` (grpc.health.v1 over h2c with
+     `CheckHealth.grpc_service`; an older agent ignores it and connects TCP), a `background`
+     service with `health.command` gets `probe: "container"` (Docker's health status of the
+     container, no address), and a `background` service without one is not probed.
    - **Cadence**: the first probe runs as soon as the container is started. A failure is retried
      after 100 ms, each next gap 1.25 times longer, up to `interval_seconds` (reached after about
      9 s of failures); a pass is confirmed 200 ms later (never more than `interval_seconds`). So
@@ -703,7 +707,8 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   the ingress node's local edge proxy instead (`berth-edge`, §15); their backends are in the
   edge table, not in Traefik services.
 - Traefik's `healthCheck` on a service with a health path (every 10 s) is the steady-state check;
-  the start-up check is the agent's (§3).
+  the start-up check is the agent's (§3). A `grpc` service's backends are `h2c://` URLs with a
+  `mode: grpc` health check, and its routers bypass the edge ("Service kinds" below).
 - The agent writes `berth.yaml` through a temp file in `<dynamic dir>/.staging` (temp files a
   crash left there are removed when the agent starts) and renames it into place, so Traefik's non-recursive watch on the dynamic dir sees one event, already with
   the new content. A temp file in the dir itself would first hand Traefik an unchanged
@@ -5142,3 +5147,50 @@ clients; a registered client's name is whatever it said; a metadata-document cli
 in the cache is listed under its host until it is next used; registered clients already in the
 store keep working after `--mcp-dcr=false`; with `--mcp-scope-challenge`, one call lacking a
 scope in a `berth_read` batch turns the whole response into a 403 challenge.
+
+## Service kinds
+
+`core.Service.Kind` (`services.kind`, migration 0083, default `http`) says what a service
+serves. The name avoids "worker", which is a Project Worker (§26, `source.type: worker`, an
+HTTP service).
+
+- **Instances carry their kind.** A new instance records the service's kind
+  (`instances.kind`), whether Berth set its Docker health check (`instances.healthcheck`) and,
+  for grpc, `health.grpc_service` (`instances.grpc_service`), all fixed for the container's life. `routing.Render` and every health check (deploy wait,
+  recovery, runtime loop, ingress check; `deploy.HealthProbe`) use those, never the service row,
+  so editing the kind or the health command of a running service changes nothing until a
+  deployment replaces its instances: a live HTTP/1.1 service switched to grpc keeps `http://`
+  backends and HTTP probes, and is not restart-looped by gRPC probes it cannot answer. A
+  (service, env) with instances of both kinds (a rollout across a kind change) gets one Traefik
+  pool per (weight, kind), each with its own scheme and health check, weighted per instance;
+  its routers use the gRPC-safe middleware set (below), which HTTP instances also survive.
+- **http**: everything above, unchanged.
+- **grpc**: a port is required. Its pools have `h2c://` backend URLs (cleartext HTTP/2 to the
+  container; the `websecure` entrypoint negotiates HTTP/2 over TLS with clients) and a
+  `healthCheck` with `mode: grpc`, which asks about the whole server (Traefik cannot name a
+  service; the agent's probes ask about `health.grpc_service`). Its domain routers carry only the
+  tenant response headers: the 502/504 HTML error pages, compression and the GET/HEAD retry
+  router would break gRPC framing and trailers. The edge proxy is HTTP/1.1 to its backends, so
+  gRPC never goes through it (`edgeOnly` leaves its backends in Traefik). A host on which the
+  edge enforces anything (`EdgeHost.guarded`, decided from the full edge table, so a node
+  without an edge proxy closes the same hosts; guarded means protection, a block-mode WAF with its rate limits
+  and IP rules, or any script, whatever the fail mode) gets the `EDGE_UNAVAILABLE` page instead
+  of a direct route, so a gRPC route is never silently unguarded. Long request streams:
+  `websecure` keeps Traefik's 60 s `readTimeout` (API.md "kind"), deliberately: Traefik v3.5 has
+  no header-read timeout, so it is also the slowloris bound for every tenant. gRPC-Web
+  translation is out of scope.
+- **background**: no port, not public, no domains (the API refuses them), no ingress routes
+  and no HTTP check. Liveness is the container running under Docker's on-failure restart
+  policy. With `health.command`, `RunContainer.healthcheck_command` becomes the container's
+  Docker `HEALTHCHECK` in exec form (`["CMD", argv...]`, never `CMD-SHELL`: the argv is the
+  user's and is never put through a shell), every second during a start period equal to
+  `start_timeout_seconds`, then every `max(interval_seconds, 10 s)` (it execs in every replica,
+  under gVisor too). The agent labels such containers `berth.healthcheck=1`; probe `container`
+  reads Docker's status only for them, so an image's own `HEALTHCHECK` is never acted on. The
+  deploy waits for `healthy` (`container_health_required`); the runtime loop treats a container
+  without a Berth check as healthy while it runs and restarts one that stays unhealthy, without
+  any traffic withdrawal (it has none). Agents advertise `Hello.container_healthcheck`; the
+  registry refuses a `RunContainer` with a health command to an agent without it
+  (`ErrHealthcheckUnsupported`), so a mixed fleet fails such a deploy with an upgrade message
+  before any container is created. The probe's detail is redacted in full and only then cut to
+  300 bytes on a rune boundary.

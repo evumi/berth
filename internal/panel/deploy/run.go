@@ -1222,6 +1222,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		ID: newID("ins_"), OrgID: r.dep.OrgID, DeploymentID: r.dep.ID, ServiceID: r.svc.ID,
 		EnvironmentID: r.env.ID, NodeID: node.ID, State: core.InstanceStarting, Member: spec.member, CreatedAt: r.now(),
 	}
+	snapshotKind(r.svc, inst)
 	resources := spec.resources
 	inst.Resources = &resources
 	r.o.markInflight(inst.ID)
@@ -1289,7 +1290,7 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	r.logf(ctx, "Creating instance %s on node %s…", shortInstance(inst.ID), nodeName(node))
 	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
 	defer cancel()
-	res, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{
+	runReq := &agentpb.RunContainer{
 		InstanceId: inst.ID, Image: spec.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
 		Network: networkName(r.env.ID), NetworkAliases: serviceNetworkAliases(spec.aliases, r.svc, r.env), Env: env,
 		Labels: map[string]string{
@@ -1301,7 +1302,9 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
 		ExtraPorts: spec.extraPorts, RequiredWriter: required,
-	}}})
+	}
+	withHealthcheck(r.svc, runReq)
+	res, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: runReq}})
 	if err != nil {
 		// The agent may still be creating the container (the panel stopped waiting: a cancel,
 		// a delete, a timeout) or may have left one behind (exited during start): remove every
@@ -1375,21 +1378,27 @@ func (r *run) healthWithin(ctx context.Context, inst *core.Instance, startTimeou
 	}
 	r.mu.Lock()
 	addr, cid := inst.BackendAddr, inst.ContainerID // noteAddr may update the copy
+	snap := core.Instance{Kind: inst.Kind, Healthcheck: inst.Healthcheck, BackendAddr: addr}
 	r.mu.Unlock()
-	if r.svc.Port > 0 {
+	checked := probed(&snap)
+	if checked {
 		timeout := time.Duration(h.StartTimeoutSecs)*time.Second + 30*time.Second
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		probe, pwEnv := databases.HealthProbe(r.svc)
-		short := shortInstance(inst.ID)
-		r.logf(ctx, "Waiting for instance %s to pass its health check (%s on port %d); its output follows.", short, probeName(probe, h.Path), r.svc.Port)
-		start := time.Now()
-		res, err := r.callLogged(cctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{
+		req := HealthProbe(r.svc, &snap, &agentpb.CheckHealth{
 			BackendAddr: addr, Path: h.Path, IntervalSeconds: int32(h.IntervalSeconds),
 			TimeoutSeconds: int32(h.TimeoutSeconds), HealthyThreshold: int32(h.HealthyThreshold),
 			StartTimeoutSeconds: int32(h.StartTimeoutSecs), ContainerId: cid,
-			Probe: probe, ProbePasswordEnv: pwEnv, StreamOutput: true, Redact: r.red.Values(),
-		}}}, "["+short+"] ")
+			StreamOutput: true, Redact: r.red.Values(), ContainerHealthRequired: true,
+		})
+		short := shortInstance(inst.ID)
+		if req.GetProbe() == probeContainer {
+			r.logf(ctx, "Waiting for instance %s to pass its health command; its output follows.", short)
+		} else {
+			r.logf(ctx, "Waiting for instance %s to pass its health check (%s on port %d); its output follows.", short, probeName(req.GetProbe(), req.GetPath()), r.svc.Port)
+		}
+		start := time.Now()
+		res, err := r.callLogged(cctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Health{Health: req}}, "["+short+"] ")
 		switch hr := res.GetHealth(); {
 		case err != nil:
 			r.logf(ctx, "Instance %s: health check did not complete after %s: %s", short, since(start), err)
@@ -1417,8 +1426,8 @@ func (r *run) healthWithin(ctx context.Context, inst *core.Instance, startTimeou
 			return fmt.Errorf("instance %s failed its health check: %s", inst.ID, detail)
 		}
 	}
-	if r.svc.Port <= 0 {
-		r.logf(ctx, "Instance %s has no port, so it is not health checked.", shortInstance(inst.ID))
+	if !checked {
+		r.logf(ctx, "Instance %s has no port or health command, so it is not health checked.", shortInstance(inst.ID))
 	}
 	if err := r.os.UpdateInstanceRouting(ctx, inst.ID, core.InstanceStarting, core.InstanceHealthy, 0); err != nil {
 		if errors.Is(err, core.ErrConflict) {

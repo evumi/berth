@@ -2,6 +2,7 @@ package agentsrv
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -68,5 +69,26 @@ func TestContainerWithoutFilesStillSendsToLegacyAgent(t *testing.T) {
 	ch <- &agentpb.CommandResult{RequestId: "no-files", Ok: true}
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A background service's health command is refused up front on an agent that would drop it.
+func TestHealthcheckSendRefusesIncapableConnection(t *testing.T) {
+	r, conns, streams := newExecRegistry(t, "n")
+	conns["n"].caps.ContainerHealthcheck = false
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for name, msg := range map[string]*agentpb.PanelMessage{
+		"run":     {Cmd: &agentpb.PanelMessage_Run{Run: &agentpb.RunContainer{HealthcheckCommand: []string{"/check"}}}},
+		"health":  {Cmd: &agentpb.PanelMessage_Health{Health: &agentpb.CheckHealth{ContainerId: "c1", Probe: "container"}}},
+		"recover": {Cmd: &agentpb.PanelMessage_RecoverContainer{RecoverContainer: &agentpb.RecoverContainer{InstanceId: "i1", Health: &agentpb.CheckHealth{ContainerId: "c1", Probe: "container"}}}},
+	} {
+		_, err := r.Send(ctx, "n", msg)
+		if !errors.Is(err, ErrHealthcheckUnsupported) || !strings.Contains(err.Error(), "upgrade") {
+			t.Fatalf("%s to an incapable connection: %v", name, err)
+		}
+	}
+	if len(streams["n"].msgs()) != 0 {
+		t.Fatal("health command delivered to an incapable connection")
 	}
 }

@@ -20,6 +20,7 @@ import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceDeleteImpact } from '@/components/delete-impact'
 import { CommandEditor } from '@/components/command-editor'
+import { ServiceKindSettings, kindFields, kindPatch } from '@/components/service-kind'
 import { Button } from '@/components/ui/button'
 import { Field, Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
@@ -56,6 +57,7 @@ const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {
   strategy: 'deploy',
   canaryPercent: 'deploy',
   healthPath: 'deploy',
+  kindFields: 'deploy',
   port: 'networking',
   public: 'networking',
   replicas: 'resources',
@@ -82,6 +84,7 @@ function toValues(s: Service) {
     strategy: s.strategy,
     canaryPercent: String(s.canary_percent ?? 10),
     healthPath: s.health.path ?? '',
+    kindFields: kindFields(s),
     cpu: String(s.resources.cpu_milli / 1000),
     cpuRequest: String(s.resources.cpu_request_milli || 0),
     memoryMb: String(s.resources.memory_mb),
@@ -151,15 +154,13 @@ function SettingsTab() {
               : svc.source.type === 'database' && svc.source.database_kind === 'postgres' && v.databasePoolMode !== (svc.source.database_pool_mode ?? 'transaction')
                 ? { ...svc.source, database_pool_mode: v.databasePoolMode }
                 : svc.source,
-        port: Math.max(0, Number(v.port) || 0),
-        public: v.public,
+        ...kindPatch(svc, v.kindFields, { port: Math.max(0, Number(v.port) || 0), public: v.public, healthPath: v.healthPath.trim() }),
         // Statefulness, replicas and strategy go out only when the user changed them (or the
         // overlap switch), so an unrelated save never rewrites how the service deploys.
         ...(statefulChanged || overlapChanged ? { stateful } : {}),
         ...(statefulChanged || replicas !== svc.replicas ? { replicas } : {}),
         ...(statefulChanged || overlapChanged || strategy !== svc.strategy ? { strategy } : {}),
         canary_percent: v.strategy === 'canary' ? Number(v.canaryPercent) || 10 : undefined,
-        health: { path: v.healthPath.trim() },
         resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 },
         // Only a changed argv goes out, so an untouched command is never rewritten.
         command: svc.source.type === 'database' ? undefined : commandPatch(svc.command, v.command),
@@ -187,6 +188,7 @@ function SettingsTab() {
   const isDb = svc.source.type === 'database'
   const clustered = isReplicableDatabase(svc)
   const isWorker = svc.source.type === 'worker'
+  const background = v.kindFields.kind === 'background'
   // Workers deploy like any service; one created before they ran volume-free may drop its unused volume.
   const unusedWorkerVolume = isWorker && svc.stateful && !!svc.volumes?.length
   const dropVolume = useMutation({
@@ -423,7 +425,21 @@ function SettingsTab() {
                 </form.Field>
               </div>
               {v.strategy === 'canary' && !stateful && <div className="sm:w-1/2">{num('canaryPercent', t.wizard.canaryPercent)}</div>}
-              {text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)}
+              {isDb || isWorker ? (
+                text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)
+              ) : (
+                <form.Field name="kindFields">
+                  {(f) => (
+                    <ServiceKindSettings
+                      value={f.state.value}
+                      saved={kindFields(svc).kind}
+                      onChange={(x) => f.handleChange(x)}
+                      disabled={!canWrite}
+                      healthPath={text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)}
+                    />
+                  )}
+                </form.Field>
+              )}
             </div>
           </SettingsCard>
         ))}
@@ -434,8 +450,14 @@ function SettingsTab() {
         {sectionForm('networking', (
           <SettingsCard icon={<Network />} title={t.settings.networkCard} description={t.settings.networkCardHint}>
             <div className="flex flex-col gap-6">
-              <div className="grid gap-5 sm:grid-cols-2">{num('port', t.wizard.port, t.wizard.portHint, isWorker)}</div>
-              {toggleList(['public'])}
+              {background ? (
+                <p className="font-desc text-sm text-description">{t.serviceKind.backgroundNote}</p>
+              ) : (
+                <>
+                  <div className="grid gap-5 sm:grid-cols-2">{num('port', t.wizard.port, t.wizard.portHint, isWorker)}</div>
+                  {toggleList(['public'])}
+                </>
+              )}
             </div>
           </SettingsCard>
         ))}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
@@ -95,8 +96,22 @@ func nextGap(passed bool, failGap, retry, confirm, interval time.Duration) (gap,
 func (c *Checker) Check(ctx context.Context, req *agentpb.CheckHealth) *agentpb.HealthResult {
 	var password string
 	res := c.check(ctx, req, &password)
-	res.Detail = c.redactor(ctx, req, password).String(res.Detail)
+	res.Detail = clip(c.redactor(ctx, req, password).String(res.Detail), maxDetail)
 	return res
+}
+
+// maxDetail bounds a result's detail (a health command's output can be 4 KiB).
+const maxDetail = 300
+
+// clip shortens s to at most n bytes on a rune boundary. Run it after redaction only.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n] + "…"
 }
 
 // redactor redacts the probe password and every secret value of the container.
@@ -138,7 +153,13 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 		threshold = DefaultThreshold
 	}
 	addr := req.GetBackendAddr()
-	if _, _, err := net.SplitHostPort(addr); err != nil {
+	kind := req.GetProbe()
+	if kind == ProbeContainer {
+		// Docker runs the check inside the container: there is no address to dial.
+		if req.GetContainerId() == "" {
+			return &agentpb.HealthResult{Detail: "container health check without a container"}
+		}
+	} else if _, _, err := net.SplitHostPort(addr); err != nil {
 		return &agentpb.HealthResult{Detail: "invalid backend address"}
 	}
 	path := req.GetPath()
@@ -169,6 +190,10 @@ func (c *Checker) check(ctx context.Context, req *agentpb.CheckHealth, pw *strin
 		switch {
 		case engine != nil:
 			return engine(ctx, addr, timeout, password)
+		case kind == ProbeGRPC:
+			return probeGRPC(ctx, addr, timeout, req.GetGrpcService())
+		case kind == ProbeContainer:
+			return c.probeContainer(ctx, req.GetContainerId(), req.GetContainerHealthRequired())
 		case path == "":
 			return probeTCP(ctx, addr, timeout)
 		default:

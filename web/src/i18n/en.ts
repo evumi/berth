@@ -1,4 +1,5 @@
 import { regionsEn } from './regions'
+import { serviceKindEn } from './service-kind'
 import { nodeMigrationEn } from './node-migration'
 import { panelMoveEn } from './panel-move'
 import { logDrainsEn, logSearchEn } from './log-history'
@@ -9,6 +10,7 @@ import type { Messages } from './zh'
 
 export const en: Messages = {
   regions: regionsEn,
+  serviceKind: serviceKindEn,
   nodeMigration: nodeMigrationEn,
   panelMove: panelMoveEn,
   storage: storageEn,
@@ -313,6 +315,9 @@ export const en: Messages = {
     webhook: 'Webhook',
   },
   hints: {
+    grpc_edge_bypass:
+      'gRPC traffic skips the edge proxy: a domain with preview protection, a blocking WAF or a script answers EDGE_UNAVAILABLE, and the toolbar, analytics, geo routing and response cache do not apply.',
+    background_no_health_command: 'No liveness command: a running container counts as healthy, so a hung process is not detected.',
     database_single_member: 'A single member pauses writes during deployment; Redis and MongoDB clients may disconnect briefly. Add a replica to switch primaries.',
     public_without_port:
       'It is set to public but has no port, so no traffic can reach it. Set the port your app listens on.',

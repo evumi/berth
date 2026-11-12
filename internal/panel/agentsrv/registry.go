@@ -30,6 +30,12 @@ var ErrRecoveryUnsupported = errors.New("container recovery refused: upgrade thi
 // ErrExtraPortsUnsupported: the node's agent predates RunContainer.extra_ports.
 var ErrExtraPortsUnsupported = errors.New("extra ports refused: upgrade this node agent to publish database replication ports")
 
+// containerProbe is CheckHealth.probe for a Docker health check (internal/agent/health).
+const containerProbe = "container"
+
+// ErrHealthcheckUnsupported: the node's agent predates RunContainer.healthcheck_command.
+var ErrHealthcheckUnsupported = errors.New("health command refused: the agent on this node is too old to run a background service's health.command; upgrade the agent, or remove health.command")
+
 // ErrWriterCheckUnsupported: the node's agent predates RunContainer.required_writer.
 var ErrWriterCheckUnsupported = errors.New("DuckDB writer refused: upgrade this node agent to verify the image's writer label")
 
@@ -372,6 +378,8 @@ type Capabilities struct {
 	ListenerHandover bool
 	VolumeTransfer   bool
 	ContainerFiles   bool
+	// ContainerHealthcheck: understands RunContainer.healthcheck_command (probe "container").
+	ContainerHealthcheck bool
 	// ExtraPorts: understands RunContainer.extra_ports.
 	ExtraPorts bool
 	// ContainerRecovery: understands RecoverContainer.
@@ -495,6 +503,13 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if len(cmd.GetRun().GetFiles()) > 0 && !c.caps.ContainerFiles {
 			return nil, errors.New("container files refused: upgrade this node agent to support container file installation")
+		}
+		// An older agent would drop the health command and fail (or skip) the liveness check.
+		// A container probe on such an agent answers "invalid backend address", which the
+		// runtime loop would take for an unhealthy instance and restart.
+		if !c.caps.ContainerHealthcheck && (len(cmd.GetRun().GetHealthcheckCommand()) > 0 ||
+			cmd.GetHealth().GetProbe() == containerProbe || cmd.GetRecoverContainer().GetHealth().GetProbe() == containerProbe) {
+			return nil, ErrHealthcheckUnsupported
 		}
 		// An older agent would drop extra_ports and return no address for them: a D2 member on it
 		// could not be reached from another node, so it is refused instead of half started.

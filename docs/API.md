@@ -405,6 +405,52 @@ Service body rules:
   engine's readiness probe instead), `resources` `{cpu_milli: 1000,
   memory_mb: 512}`, `drain_seconds` 30, `stop_grace_seconds` 10. `canary_percent` (1–99) is
   required for `canary` and reset to 0 for the other strategies.
+- `kind` (default `http`; migration 0083 made every existing service `http`): the protocol
+  the service serves. It is not a Worker (`source.type: worker`, which is always `http`); database
+  and Worker services with another kind get 422 `kind`. Other values are 422 `kind`. A change of
+  `kind` or `health.command` takes effect with the next deployment:
+  every instance records the kind, whether Berth set a Docker health check and the
+  `health.grpc_service` it was created with, and routing and health checks follow the running instances, not the service row. During a
+  rollout from one kind to another, old and new instances are routed side by side, each with its
+  own scheme and health check. A change of `kind` is audited in `service.update` as
+  `meta.changes.kind: {old, new}`.
+  - `http`: unchanged behavior. `health.grpc_service` and `health.command` are 422.
+  - `grpc`: `port` (1–65535) is required (422 `port`). Traefik serves the domains over HTTP/2
+    with TLS and reaches the instances over h2c (`h2c://`), health-checking them with
+    grpc.health.v1. Traefik's check always asks about the whole server (it cannot name a
+    service); the agent's deploy, runtime and ingress checks call `grpc.health.v1.Health/Check`
+    with `health.grpc_service` (optional, a service name such as `pkg.v1.Users` up to 256
+    characters of letters, digits, `._-/`; empty: the whole server) and pass on `SERVING`.
+    `health.path` is 422 (use `grpc_service`). gRPC routes skip the edge proxy (no toolbar,
+    analytics, geo routing or response cache) and the HTML error pages, compression and GET
+    retries of HTTP routes. A domain whose edge enforces anything — preview protection, a WAF in
+    block mode (its rules, rate limits and client IP rules) or any script, whatever its fail
+    mode — answers `EDGE_UNAVAILABLE` instead of reaching the app unguarded, on every ingress node
+    (with or without an edge proxy); a log-only WAF is skipped. The `check` hint `grpc_edge_bypass` says so. Streams: Traefik's `websecure`
+    entrypoint keeps its default `respondingTimeouts.readTimeout` of 60 s, which bounds how long
+    a client may keep sending on one stream, so client-streaming and bidirectional calls whose
+    request side stays open longer are cut (unary and server-streaming calls are not:
+    `writeTimeout` is unlimited). Traefik v3.5 has no separate header-read timeout, so raising
+    or disabling it would remove the TLS-handshake and header deadline (slowloris protection)
+    for every tenant; an operator who needs longer request streams can raise
+    `--entrypoints.websecure.transport.respondingTimeouts.readTimeout` on their ingress
+    knowingly. gRPC-Web is not translated.
+  - `background`: queue consumers and other processes nothing connects to. `port` must be 0
+    (422 `port`), `public` false (422 `public`), no `health.path` (422 `health.path`) and no
+    `instance_addressing` (422). No domain is generated and `POST .../domains` answers 422
+    `hostname`; a PATCH to `background` of a service that still has domains is 422 `kind`.
+    Liveness is the container running (Docker restarts it on failure). `health.command` (an
+    argv of at most 32 arguments, each under 1 KiB without NUL) is run by Docker inside the
+    container as its exec-form `HEALTHCHECK` (`["CMD", ...]`, never through a shell, so `$PORT`
+    and other variables are not expanded): every second during the first
+    `start_timeout_seconds`, then every `max(interval_seconds, 10)` seconds, each run bounded by
+    `timeout_seconds`, unhealthy after 3 failures. A deploy waits up to `start_timeout_seconds`
+    for Docker to report it healthy; the runtime health loop restarts an instance that stays
+    unhealthy. Only a check Berth set counts: an image's own `HEALTHCHECK` is ignored, and an
+    instance created before the command was added stays "healthy while running" until the next
+    deployment. Deploying such a service to a node whose agent predates health commands fails at
+    once with "health command refused: … upgrade the agent". Without a command the `check` hint
+    `background_no_health_command` is shown.
 - Health timing: the start-up check probes right after the container starts, retries a failure
   after 100 ms with gaps growing 1.25x up to `interval_seconds`, and confirms a pass 200 ms later,
   so `interval_seconds` is the slowest start-up probe rate, not a wait per probe. `timeout_seconds`
@@ -568,7 +614,9 @@ Readiness hint codes (`check`), each with an English `message`:
 | Code | Level | Meaning |
 |---|---|---|
 | `public_without_port` | warn | public but `port` is 0, so nothing can reach it |
-| `no_health_path` | warn | a port but no `health.path`: readiness is only a TCP connect |
+| `no_health_path` | warn | a port but no `health.path`: readiness is only a TCP connect (not for `grpc` services) |
+| `grpc_edge_bypass` | info | a public `grpc` service: gRPC skips the edge, and domains whose edge enforces protection, a blocking WAF or a script answer `EDGE_UNAVAILABLE` |
+| `background_no_health_command` | info | a `background` service without `health.command`: a running container counts as healthy |
 | `stateful_recreate` | warn | stateful services always deploy with recreate (briefly down: stop old → new healthy, about the app's stop + start time) |
 | `recreate_downtime` | warn | strategy `recreate` on a non-stateful service (downtime) |
 | `single_replica_recreate` | info | one replica + recreate: down during each deploy and node restart |
@@ -661,7 +709,7 @@ projects:
     toolbar: {previews, production}                        # optional
     services:
       - {name, slug, source: {type: git|image|compose, repo_url, branch, subdir, dockerfile_path, image, compose_file, compose_service},
-         port, public, replicas, strategy, canary_percent, health, resources: {cpu_milli, cpu_request_milli, memory_mb},
+         kind (http|grpc|background; always exported, absent in older files = http), port, public, replicas, strategy, canary_percent, health, resources: {cpu_milli, cpu_request_milli, memory_mb},
          drain_seconds, stop_grace_seconds, command, volumes, volume_overlap, duckdb, instance_addressing,
          deployment_regions, build, production_deploy}
     environments:
@@ -720,7 +768,7 @@ service `source` (image, repository), `command`, `build`, `port` and `public`.
 | `create` | does not exist in the target |
 | `update` | exists and differs (`changes` lists the fields) |
 | `unchanged` | exists and matches |
-| `conflict` | cannot be imported as is (`reason`): an invalid service, a quota limit, a value over 64 KiB, a hostname attached to another service of the org or held anywhere else on the panel (never moved or attributed), a platform or unsupported service with that name, an environment other than production |
+| `conflict` | cannot be imported as is (`reason`): an invalid service (including a change to `background` of a service that still has domains), a domain of a `background` service, a quota limit, a value over 64 KiB, a hostname attached to another service of the org or held anywhere else on the panel (never moved or attributed), a platform or unsupported service with that name, an environment other than production |
 
 `action` is what the apply does: `create`, `update` (`conflict: overwrite`), `rename` (`conflict:
 rename`, projects and services: a copy under a free slug in `target`, e.g. `web-3` (a service copy keeps the original's GitHub App repository), never a slug

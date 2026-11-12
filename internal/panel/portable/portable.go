@@ -94,6 +94,7 @@ type Service struct {
 	Name               string           `json:"name"`
 	Slug               string           `json:"slug"`
 	Source             Source           `json:"source"`
+	Kind               core.ServiceKind `json:"kind,omitempty"` // exported always; absent (older files): http
 	Port               int              `json:"port"`
 	Public             bool             `json:"public"`
 	Replicas           int              `json:"replicas"`

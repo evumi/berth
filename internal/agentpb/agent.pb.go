@@ -743,9 +743,11 @@ type Hello struct {
 	// panel again, so a panel move waits for every node to report it.
 	PanelEpochSupported bool `protobuf:"varint,76,opt,name=panel_epoch_supported,json=panelEpochSupported,proto3" json:"panel_epoch_supported,omitempty"`
 	// This agent can set its node up as the panel's new home (PanelMoveIn).
-	PanelMoveIn   bool `protobuf:"varint,77,opt,name=panel_move_in,json=panelMoveIn,proto3" json:"panel_move_in,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	PanelMoveIn bool `protobuf:"varint,77,opt,name=panel_move_in,json=panelMoveIn,proto3" json:"panel_move_in,omitempty"`
+	// Understands RunContainer.healthcheck_command and CheckHealth probe "container".
+	ContainerHealthcheck bool `protobuf:"varint,78,opt,name=container_healthcheck,json=containerHealthcheck,proto3" json:"container_healthcheck,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1145,6 +1147,13 @@ func (x *Hello) GetPanelEpochSupported() bool {
 func (x *Hello) GetPanelMoveIn() bool {
 	if x != nil {
 		return x.PanelMoveIn
+	}
+	return false
+}
+
+func (x *Hello) GetContainerHealthcheck() bool {
+	if x != nil {
+		return x.ContainerHealthcheck
 	}
 	return false
 }
@@ -6419,8 +6428,17 @@ type RunContainer struct {
 	// then echoes it in RunContainerResult.verified_writer. Older agents ignore it and echo
 	// nothing, which the panel treats as a refusal.
 	RequiredWriter string `protobuf:"bytes,25,opt,name=required_writer,json=requiredWriter,proto3" json:"required_writer,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// healthcheck_command is the container's Docker HEALTHCHECK in exec form: Test is
+	// ["CMD", argv...], never CMD-SHELL. Empty: the image's own. The interval, timeout and start
+	// period are in seconds (0: 10 s, 5 s and 10 s); during the start period Docker checks every
+	// second. The agent labels such a container berth.healthcheck=1: only then does CheckHealth
+	// probe "container" read its status. Agents with Hello.container_healthcheck only.
+	HealthcheckCommand            []string `protobuf:"bytes,26,rep,name=healthcheck_command,json=healthcheckCommand,proto3" json:"healthcheck_command,omitempty"`
+	HealthcheckIntervalSeconds    int32    `protobuf:"varint,27,opt,name=healthcheck_interval_seconds,json=healthcheckIntervalSeconds,proto3" json:"healthcheck_interval_seconds,omitempty"`
+	HealthcheckTimeoutSeconds     int32    `protobuf:"varint,28,opt,name=healthcheck_timeout_seconds,json=healthcheckTimeoutSeconds,proto3" json:"healthcheck_timeout_seconds,omitempty"`
+	HealthcheckStartPeriodSeconds int32    `protobuf:"varint,29,opt,name=healthcheck_start_period_seconds,json=healthcheckStartPeriodSeconds,proto3" json:"healthcheck_start_period_seconds,omitempty"`
+	unknownFields                 protoimpl.UnknownFields
+	sizeCache                     protoimpl.SizeCache
 }
 
 func (x *RunContainer) Reset() {
@@ -6626,6 +6644,34 @@ func (x *RunContainer) GetRequiredWriter() string {
 		return x.RequiredWriter
 	}
 	return ""
+}
+
+func (x *RunContainer) GetHealthcheckCommand() []string {
+	if x != nil {
+		return x.HealthcheckCommand
+	}
+	return nil
+}
+
+func (x *RunContainer) GetHealthcheckIntervalSeconds() int32 {
+	if x != nil {
+		return x.HealthcheckIntervalSeconds
+	}
+	return 0
+}
+
+func (x *RunContainer) GetHealthcheckTimeoutSeconds() int32 {
+	if x != nil {
+		return x.HealthcheckTimeoutSeconds
+	}
+	return 0
+}
+
+func (x *RunContainer) GetHealthcheckStartPeriodSeconds() int32 {
+	if x != nil {
+		return x.HealthcheckStartPeriodSeconds
+	}
+	return 0
 }
 
 type ContainerFile struct {
@@ -7730,9 +7776,17 @@ type CheckHealth struct {
 	StreamOutput bool `protobuf:"varint,10,opt,name=stream_output,json=streamOutput,proto3" json:"stream_output,omitempty"`
 	// Values the agent redacts from that output on top of what StreamLogs redacts (the same list
 	// as RunContainer.redact).
-	Redact        []string `protobuf:"bytes,11,rep,name=redact,proto3" json:"redact,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Redact []string `protobuf:"bytes,11,rep,name=redact,proto3" json:"redact,omitempty"`
+	// probe "grpc": the grpc.health.v1 service name to check over h2c (empty: the whole server).
+	// probe "container": the container's Docker health status (RunContainer.healthcheck_command)
+	// must be healthy; backend_addr may be empty. An older agent ignores "grpc" (TCP instead).
+	GrpcService string `protobuf:"bytes,12,opt,name=grpc_service,json=grpcService,proto3" json:"grpc_service,omitempty"`
+	// probe "container": a container without a Berth health check (no berth.healthcheck label,
+	// e.g. one created before the service got a health command) counts as healthy while it runs,
+	// unless this is set (a deploy waiting for its own check, which must have one).
+	ContainerHealthRequired bool `protobuf:"varint,13,opt,name=container_health_required,json=containerHealthRequired,proto3" json:"container_health_required,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *CheckHealth) Reset() {
@@ -7840,6 +7894,20 @@ func (x *CheckHealth) GetRedact() []string {
 		return x.Redact
 	}
 	return nil
+}
+
+func (x *CheckHealth) GetGrpcService() string {
+	if x != nil {
+		return x.GrpcService
+	}
+	return ""
+}
+
+func (x *CheckHealth) GetContainerHealthRequired() bool {
+	if x != nil {
+		return x.ContainerHealthRequired
+	}
+	return false
 }
 
 // ApplyRoutes replaces the whole dynamic config on an ingress node.
@@ -11664,7 +11732,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutput\x12(\n" +
 	"\x0fwaf_events_json\x18\a \x01(\fH\x00R\rwafEventsJsonB\x05\n" +
-	"\x03msg\"\xfe\x10\n" +
+	"\x03msg\"\xb3\x11\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -11727,7 +11795,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vpanel_epoch\x18K \x01(\v2\x1a.berth.agent.v1.PanelEpochR\n" +
 	"panelEpoch\x122\n" +
 	"\x15panel_epoch_supported\x18L \x01(\bR\x13panelEpochSupported\x12\"\n" +
-	"\rpanel_move_in\x18M \x01(\bR\vpanelMoveIn\"s\n" +
+	"\rpanel_move_in\x18M \x01(\bR\vpanelMoveIn\x123\n" +
+	"\x15container_healthcheck\x18N \x01(\bR\x14containerHealthcheck\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -12202,7 +12271,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2).berth.agent.v1.EnsureNetwork.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd8\b\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xd4\n" +
+	"\n" +
 	"\fRunContainer\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12\x14\n" +
@@ -12232,7 +12302,11 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\fexec_command\x18\x17 \x01(\bR\vexecCommand\x12\x1f\n" +
 	"\vextra_ports\x18\x18 \x03(\x05R\n" +
 	"extraPorts\x12'\n" +
-	"\x0frequired_writer\x18\x19 \x01(\tR\x0erequiredWriter\x1a6\n" +
+	"\x0frequired_writer\x18\x19 \x01(\tR\x0erequiredWriter\x12/\n" +
+	"\x13healthcheck_command\x18\x1a \x03(\tR\x12healthcheckCommand\x12@\n" +
+	"\x1chealthcheck_interval_seconds\x18\x1b \x01(\x05R\x1ahealthcheckIntervalSeconds\x12>\n" +
+	"\x1bhealthcheck_timeout_seconds\x18\x1c \x01(\x05R\x19healthcheckTimeoutSeconds\x12G\n" +
+	" healthcheck_start_period_seconds\x18\x1d \x01(\x05R\x1dhealthcheckStartPeriodSeconds\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +
@@ -12342,7 +12416,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aE\n" +
 	"\x17WorkerDependenciesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9d\x03\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xfc\x03\n" +
 	"\vCheckHealth\x12!\n" +
 	"\fbackend_addr\x18\x01 \x01(\tR\vbackendAddr\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12)\n" +
@@ -12355,7 +12429,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x12probe_password_env\x18\t \x01(\tR\x10probePasswordEnv\x12#\n" +
 	"\rstream_output\x18\n" +
 	" \x01(\bR\fstreamOutput\x12\x16\n" +
-	"\x06redact\x18\v \x03(\tR\x06redact\"\xb9\x02\n" +
+	"\x06redact\x18\v \x03(\tR\x06redact\x12!\n" +
+	"\fgrpc_service\x18\f \x01(\tR\vgrpcService\x12:\n" +
+	"\x19container_health_required\x18\r \x01(\bR\x17containerHealthRequired\"\xb9\x02\n" +
 	"\vApplyRoutes\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12!\n" +
 	"\ftraefik_yaml\x18\x02 \x01(\fR\vtraefikYaml\x12.\n" +

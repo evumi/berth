@@ -269,6 +269,9 @@ func normalizeService(s *core.Service) error {
 		}
 		return err
 	}
+	if err := normalizeKind(s); err != nil {
+		return err
+	}
 	if s.InstanceAddressing && s.Source.Type == core.SourceDatabase {
 		// Members have their own addresses; an app alias would shadow them.
 		return invalid("instance_addressing", "database services address their members themselves")

@@ -208,6 +208,10 @@ func (s *server) createDomain(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if svc.Kind == core.ServiceBackground {
+		s.writeError(w, r, errBackgroundDomain())
+		return
+	}
 	env, err := s.envForService(ctx, os, svc, req.EnvironmentID)
 	if err != nil {
 		s.writeError(w, r, err)

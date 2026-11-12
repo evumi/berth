@@ -501,7 +501,10 @@ type importer struct {
 
 	routes        bool
 	closePreviews []string
-	varsWritten   int
+	// background: imported services (by target ID) that are background services, which take
+	// no domains.
+	background  map[string]bool
+	varsWritten int
 	// compared lists the variables whose stored values a plan compared with sealed ones.
 	compared []string
 	audits   []importAudit
@@ -885,6 +888,20 @@ func (im *importer) contents(ctx context.Context, dp *portable.Project, p *core.
 		case sp.cur != nil && sp.it.Status != statusConflict:
 			ids[sp.ds.Slug] = sp.cur.ID
 		}
+		if id, ok := ids[sp.ds.Slug]; ok {
+			kind := core.ServiceHTTP
+			if sp.next != nil {
+				kind = sp.next.Kind
+			} else if sp.cur != nil {
+				kind = sp.cur.Kind
+			}
+			if kind == core.ServiceBackground {
+				if im.background == nil {
+					im.background = map[string]bool{}
+				}
+				im.background[id] = true
+			}
+		}
 	}
 	for i := range dp.Environments {
 		e := &dp.Environments[i]
@@ -943,6 +960,11 @@ func (im *importer) prepareService(ctx context.Context, cur, next *core.Service)
 	if err := checkMembers(cur, next); err != nil {
 		return err
 	}
+	if cur != nil {
+		if err := checkKindChange(ctx, im.os, cur, next); err != nil {
+			return err
+		}
+	}
 	var saved []string
 	if cur != nil {
 		saved = cur.DeploymentRegions
@@ -994,7 +1016,7 @@ func applySafe(cur *core.Service, want *core.Service) core.Service {
 	next.Command = slices.Clone(want.Command)
 	next.Volumes = slices.Clone(cur.Volumes)
 	next.DeploymentRegions = slices.Clone(cur.DeploymentRegions)
-	next.Name, next.Port, next.Public, next.Replicas, next.Strategy, next.Canary = want.Name, want.Port, want.Public, want.Replicas, want.Strategy, want.Canary
+	next.Name, next.Kind, next.Port, next.Public, next.Replicas, next.Strategy, next.Canary = want.Name, want.Kind, want.Port, want.Public, want.Replicas, want.Strategy, want.Canary
 	next.Health, next.DrainSecs, next.StopGrace, next.Build, next.ProductionDeploy = want.Health, want.DrainSecs, want.StopGrace, want.Build, want.ProductionDeploy
 	next.Resources.CPUMilli, next.Resources.CPURequestMilli, next.Resources.MemoryMB = want.Resources.CPUMilli, want.Resources.CPURequestMilli, want.Resources.MemoryMB
 	if want.Source.Type == cur.Source.Type {
@@ -1262,6 +1284,9 @@ func (im *importer) domains(ctx context.Context, dp *portable.Project, e *portab
 			continue
 		case !validHostname(host):
 			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "not a fully qualified domain name"
+			continue
+		case im.background[serviceID]:
+			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "background services receive no traffic, so they have no domains"
 			continue
 		case im.s.reservedHost(host):
 			it.Status, it.Action, it.Reason = statusConflict, actionSkip, "this hostname is used by the platform itself"

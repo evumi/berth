@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -33,6 +34,10 @@ const (
 	// its first nameserver and search domain (ResolverAgent). The earlier "agent" value
 	// still allowed Docker's proxy aliases to win, so it remains legacy during migration.
 	LabelResolver = "berth.resolver"
+	// LabelHealthcheck marks a container whose Docker HEALTHCHECK Berth set from
+	// RunContainer.healthcheck_command (agent-owned). An image's own HEALTHCHECK, which the
+	// user never configured in Berth, is never acted on.
+	LabelHealthcheck = "berth.healthcheck"
 	// LabelImageRef is the image reference the panel asked for (agent-owned): the container
 	// may be created from the local id of a pinned platform image (findPinned), so this, not
 	// Config.Image, names it (proxy_runtime reports it; node cleanup keeps by it).
@@ -164,6 +169,9 @@ func validateRun(req *agentpb.RunContainer) error {
 	if err := validateFiles(req.GetFiles()); err != nil {
 		return err
 	}
+	if err := validateHealthcheck(req); err != nil {
+		return err
+	}
 	if len(req.GetFiles()) > 0 {
 		for _, v := range req.GetVolumes() {
 			p := v.GetMountPath()
@@ -173,6 +181,53 @@ func validateRun(req *agentpb.RunContainer) error {
 		}
 	}
 	return ValidateExternalPorts(req.GetExternalPorts())
+}
+
+// validateHealthcheck bounds the liveness argv. It is exec form, so its words are never
+// interpreted by a shell; only size and NUL bytes need checking.
+func validateHealthcheck(req *agentpb.RunContainer) error {
+	cmd := req.GetHealthcheckCommand()
+	if len(cmd) > 32 {
+		return invalid("healthcheck command has %d arguments", len(cmd))
+	}
+	if len(cmd) > 0 && strings.TrimSpace(cmd[0]) == "" {
+		return invalid("healthcheck command without a program")
+	}
+	for _, a := range cmd {
+		if len(a) > 1024 || strings.ContainsRune(a, 0) {
+			return invalid("healthcheck command argument")
+		}
+	}
+	if req.GetHealthcheckIntervalSeconds() < 0 || req.GetHealthcheckTimeoutSeconds() < 0 || req.GetHealthcheckStartPeriodSeconds() < 0 {
+		return invalid("negative healthcheck timing")
+	}
+	return nil
+}
+
+// healthcheck is the container's Docker HEALTHCHECK: exec form ("CMD"), never "CMD-SHELL", so
+// the user's argv runs as given. nil keeps the image's own.
+func healthcheck(req *agentpb.RunContainer) *container.HealthConfig {
+	cmd := req.GetHealthcheckCommand()
+	if len(cmd) == 0 {
+		return nil
+	}
+	secs := func(v int32, def time.Duration) time.Duration {
+		if v <= 0 {
+			return def
+		}
+		return time.Duration(v) * time.Second
+	}
+	return &container.HealthConfig{
+		Test:     append([]string{"CMD"}, cmd...),
+		Interval: secs(req.GetHealthcheckIntervalSeconds(), 10*time.Second),
+		Timeout:  secs(req.GetHealthcheckTimeoutSeconds(), 5*time.Second),
+		Retries:  3,
+		// Failures in the start period do not count against Retries; the panel sends its start
+		// timeout, so a deploy waits exactly as long. Checks run every second meanwhile, then
+		// every Interval (the panel sends at least 10 s).
+		StartPeriod:   secs(req.GetHealthcheckStartPeriodSeconds(), 10*time.Second),
+		StartInterval: time.Second,
+	}
 }
 
 // redactEnvKeys excludes system variables and validated public diagnostic settings.
@@ -217,6 +272,12 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 	labels[LabelManaged] = "1"
 	delete(labels, LabelExternal) // agent-owned: only external_ports below set it
 	delete(labels, LabelResolver) // agent-owned: only withResolver sets it
+	// Always set: Docker merges the image's labels into the container's, so an image LABEL
+	// berth.healthcheck=1 would otherwise survive.
+	labels[LabelHealthcheck] = "0"
+	if len(req.GetHealthcheckCommand()) > 0 {
+		labels[LabelHealthcheck] = "1"
+	}
 	labels[LabelImageRef] = req.GetImage()
 	delete(labels, LabelExtraPorts)
 	if l := extraPortsLabel(req.GetExtraPorts()); l != "" {
@@ -255,6 +316,8 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 			cfg.Cmd = append([]string(nil), req.GetCommand()[1:]...)
 		}
 	}
+
+	cfg.Healthcheck = healthcheck(req)
 
 	host := &container.HostConfig{
 		LogConfig: logConfig(req.GetLogMaxBytes()),

@@ -837,6 +837,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		PreviewBuildIsolation:   true,
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
+		ContainerHealthcheck:    supportsContainerFiles(a.rt), // the same real Docker runtimes
 		ExtraPorts:              supportsExtraPorts(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),

@@ -11,15 +11,18 @@ export function CommandEditor({
   value,
   onChange,
   disabled,
+  label,
 }: {
   id: string
   value: string[]
   onChange: (v: string[]) => void
   disabled?: boolean
+  /** The group's accessible name (default: the start command). */
+  label?: string
 }) {
   const t = useT()
   return (
-    <div className="flex flex-col gap-2" id={id} role="group" aria-label={t.wizard.command}>
+    <div className="flex flex-col gap-2" id={id} role="group" aria-label={label ?? t.wizard.command}>
       {value.map((arg, i) => (
         <div key={i} className="flex items-center gap-2">
           <Input

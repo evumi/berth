@@ -39,6 +39,10 @@ func TestAnalyticsCapabilityMigration(t *testing.T) {
 	must(t, err)
 	_, err = raw.Exec(string(regions))
 	must(t, err)
+	kind, err := migrationFS.ReadFile("migrations/0083_service_kind.sql")
+	must(t, err)
+	_, err = raw.Exec(string(kind))
+	must(t, err)
 	// 0074 only adds this one domain column.
 	_, err = raw.Exec(`ALTER TABLE domains ADD COLUMN dns_state TEXT NOT NULL DEFAULT ''`)
 	must(t, err)

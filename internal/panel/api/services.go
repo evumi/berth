@@ -377,6 +377,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	next := *cur
 	next.Command = append([]string(nil), cur.Command...)
+	next.Health.Command = append([]string(nil), cur.Health.Command...)
 	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
 	next.DuckDB = duckdb.Clone(cur.DuckDB)
 	// decoding into a slice reuses its backing array, which would rewrite cur's list
@@ -449,6 +450,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := checkMembers(cur, &next); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := checkKindChange(ctx, os, cur, &next); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -537,6 +542,9 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	if regionsChanged {
 		changes["deployment_regions"] = map[string]any{"old": nonNil(cur.DeploymentRegions), "new": next.DeploymentRegions}
+	}
+	if next.Kind != cur.Kind {
+		changes["kind"] = map[string]any{"old": cur.Kind, "new": next.Kind}
 	}
 	if next.ProductionDeploy != cur.ProductionDeploy {
 		changes["production_deploy"] = map[string]any{"old": cur.ProductionDeploy, "new": next.ProductionDeploy}
@@ -756,8 +764,15 @@ func Hints(svc *core.Service) []Hint {
 		add("warn", "public_without_port", "The service is public but exposes no port, so it cannot receive traffic. Set the container port.")
 	}
 	// Databases speak their own protocol, so a TCP check is the right one for them.
-	if svc.Port > 0 && svc.Health.Path == "" && svc.Source.Type != core.SourceDatabase {
+	// grpc services are checked with grpc.health.v1 instead of a path.
+	if svc.Port > 0 && svc.Health.Path == "" && svc.Source.Type != core.SourceDatabase && svc.Kind != core.ServiceGRPC {
 		add("warn", "no_health_path", "No HTTP health check path is set; readiness is only a TCP connect, so traffic may switch before the app can serve requests.")
+	}
+	if svc.Kind == core.ServiceGRPC && svc.Public {
+		add("info", "grpc_edge_bypass", "gRPC traffic skips the edge proxy: a domain with preview protection, a blocking WAF or a script answers EDGE_UNAVAILABLE, and the toolbar, analytics, geo routing and response cache do not apply.")
+	}
+	if svc.Kind == core.ServiceBackground && len(svc.Health.Command) == 0 {
+		add("info", "background_no_health_command", "No health command is set; a running container counts as healthy, so a hung process is not detected. Set health.command to check it.")
 	}
 	if databases.IsCluster(svc) || databases.ReplicatedD2(svc) {
 		if svc.Replicas == 1 {

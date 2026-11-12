@@ -68,14 +68,16 @@ func (r *Refresher) SetEdge(src EdgeSource) {
 
 // edgeOnly lists the (service, env) groups whose every domain goes through the edge: their
 // backends live in the edge table only, so Traefik gets no service for them.
-func edgeOnly(in Input) map[[2]string]bool {
+// grpc reports the (service, env) groups that serve gRPC, which never go through the edge.
+func edgeOnly(in Input, grpc func(svc, env string) bool) map[[2]string]bool {
 	if in.Edge == nil {
 		return nil
 	}
 	edge, direct := map[[2]string]bool{}, map[[2]string]bool{}
 	for _, dm := range in.Domains {
 		k := [2]string{dm.ServiceID, dm.EnvironmentID}
-		if _, ok := in.Edge.Hosts[dm.ID]; ok {
+		// gRPC never goes through the edge (render.go): Traefik keeps its backends.
+		if _, ok := in.Edge.Hosts[dm.ID]; ok && !grpc(dm.ServiceID, dm.EnvironmentID) {
 			edge[k] = true
 		} else {
 			direct[k] = true
@@ -131,11 +133,23 @@ func (e *EdgeInput) protectedOnly() *EdgeInput {
 	out := *e
 	out.Hosts = map[string]EdgeHost{}
 	for id, h := range e.Hosts {
-		if h.Protected || h.Script != nil && h.Script.FailClosed || h.WAF != nil && h.WAF.FailClosed {
+		if h.failClosed() {
 			out.Hosts[id] = h
 		}
 	}
 	return &out
+}
+
+// failClosed reports whether the host must never reach its app without the edge.
+func (h EdgeHost) failClosed() bool {
+	return h.Protected || h.Script != nil && h.Script.FailClosed || h.WAF != nil && h.WAF.FailClosed
+}
+
+// guarded reports whether the edge enforces anything on the host: a gRPC route, which bypasses
+// the edge, must then fail closed. Besides failClosed that is a blocking WAF (its rules, rate
+// limits and IP rules) or any script, whatever its fail mode.
+func (h EdgeHost) guarded() bool {
+	return h.failClosed() || h.Script != nil || h.WAF != nil && h.WAF.Block
 }
 
 func (e *EdgeInput) host(domainID string) (EdgeHost, bool) {
