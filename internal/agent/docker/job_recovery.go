@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -132,9 +133,7 @@ func (r *Runtime) startRecoverableJob(ctx context.Context, req *agentpb.RunJob, 
 		return "", false, fmt.Errorf("persist job acceptance: %w", err)
 	}
 	opts := jobCreateOptions(req, runtime, r.containerDNS(ctx, req.GetContainer().GetNetwork()))
-	for k, v := range r.extra {
-		opts.Config.Labels[k] = v
-	}
+	maps.Copy(opts.Config.Labels, r.extra)
 	opts.Config.Labels[LabelJobRecoverable] = "1"
 	opts.Config.Labels[LabelJobDeadline] = strconv.FormatInt(rec.Deadline.UnixNano(), 10)
 	id, err := r.createJob(ctx, c, opts)
@@ -333,9 +332,7 @@ func (r *Runtime) watchRecoverableJobs(ctx context.Context) {
 				continue
 			}
 			active[rec.RunID] = true
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				defer func() { done <- rec.RunID }()
 				cctx, cancel := context.WithTimeout(ctx, time.Duration(max(rec.Grace, defaultJobGrace))*time.Second+30*time.Second)
 				defer cancel()
@@ -348,7 +345,7 @@ func (r *Runtime) watchRecoverableJobs(ctx context.Context) {
 				if err != nil && ctx.Err() == nil {
 					r.log.Warn("recover job", "run", rec.RunID, "err", err)
 				}
-			}()
+			})
 		}
 	}
 	scan()

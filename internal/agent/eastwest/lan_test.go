@@ -85,7 +85,7 @@ func TestRenderLANGolden(t *testing.T) {
 			t.Fatal(err)
 		}
 		golden(t, map[int]string{4: "rules-lan-v4", 6: "rules-lan-v6"}[fam], doc)
-		for _, l := range strings.Split(string(doc), "\n") {
+		for l := range strings.SplitSeq(string(doc), "\n") {
 			if strings.HasPrefix(l, "-A BERTH-ISO-FWD") && strings.Contains(l, "--dport") {
 				t.Errorf("forward rule matches the post-DNAT port: %s", l)
 			}

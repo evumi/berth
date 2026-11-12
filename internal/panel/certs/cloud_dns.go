@@ -158,11 +158,11 @@ func (a *sdkDNS) create(ctx context.Context, r dnsRecord) (string, error) {
 		return *res.Body.RecordId, nil
 	}
 	q := dnspod.NewCreateRecordRequest()
-	q.Domain = common.StringPtr(r.zone)
-	q.SubDomain = common.StringPtr(r.name)
-	q.RecordType = common.StringPtr("TXT")
-	q.Value = common.StringPtr(r.value)
-	q.RecordLine = common.StringPtr("默认")
+	q.Domain = new(r.zone)
+	q.SubDomain = new(r.name)
+	q.RecordType = new("TXT")
+	q.Value = new(r.value)
+	q.RecordLine = new("默认")
 	q.TTL = common.Uint64Ptr(600)
 	res, err := dnspod.CreateRecordWithContext(ctx, a.tencent, q)
 	if err != nil || res == nil || res.Response == nil || res.Response.RecordId == nil {
@@ -186,7 +186,7 @@ func (a *sdkDNS) remove(ctx context.Context, zone, id string) error {
 		return errors.New("invalid DNS record ID")
 	}
 	q := dnspod.NewDeleteRecordRequest()
-	q.Domain = common.StringPtr(zone)
+	q.Domain = new(zone)
 	q.RecordId = &n
 	if _, err = dnspod.DeleteRecordWithContext(ctx, a.tencent, q); err != nil {
 		return errors.New("DNSPod TXT cleanup failed")
@@ -197,7 +197,7 @@ func (a *sdkDNS) remove(ctx context.Context, zone, id string) error {
 // A lost create response can only be recovered by exact name/type/value matching.
 func (a *sdkDNS) find(ctx context.Context, r dnsRecord) ([]string, error) {
 	ids := []string{}
-	for page := 0; page < 100; page++ {
+	for page := range 100 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -218,11 +218,11 @@ func (a *sdkDNS) find(ctx context.Context, r dnsRecord) ([]string, error) {
 			}
 		} else {
 			q := dnspod.NewDescribeRecordListRequest()
-			q.Domain = common.StringPtr(r.zone)
-			q.Subdomain = common.StringPtr(r.name)
-			q.RecordType = common.StringPtr("TXT")
+			q.Domain = new(r.zone)
+			q.Subdomain = new(r.name)
+			q.RecordType = new("TXT")
 			q.Limit = common.Uint64Ptr(100)
-			q.Offset = common.Uint64Ptr(uint64(page * 100))
+			q.Offset = new(uint64(page * 100))
 			res, err := dnspod.DescribeRecordListWithContext(ctx, a.tencent, q)
 			var e *errorsdk.TencentCloudSDKError
 			if errors.As(err, &e) && e.Code == dnspod.RESOURCENOTFOUND_NODATAOFRECORD {
@@ -269,9 +269,9 @@ func (a *sdkDNS) findA(ctx context.Context, zone, rr string) (id, ip string, err
 		return "", "", nil
 	}
 	q := dnspod.NewDescribeRecordListRequest()
-	q.Domain = common.StringPtr(zone)
-	q.Subdomain = common.StringPtr(rr)
-	q.RecordType = common.StringPtr("A")
+	q.Domain = new(zone)
+	q.Subdomain = new(rr)
+	q.RecordType = new("A")
 	res, err := dnspod.DescribeRecordListWithContext(ctx, a.tencent, q)
 	var e *errorsdk.TencentCloudSDKError
 	if errors.As(err, &e) && e.Code == dnspod.RESOURCENOTFOUND_NODATAOFRECORD {
@@ -324,12 +324,12 @@ func (a *sdkDNS) upsertA(ctx context.Context, zone, name, ip string) error {
 			return errors.New("invalid DNS record ID")
 		}
 		q := dnspod.NewModifyRecordRequest()
-		q.Domain = common.StringPtr(zone)
+		q.Domain = new(zone)
 		q.RecordId = &n
-		q.SubDomain = common.StringPtr(rr)
-		q.RecordType = common.StringPtr("A")
-		q.RecordLine = common.StringPtr("默认")
-		q.Value = common.StringPtr(ip)
+		q.SubDomain = new(rr)
+		q.RecordType = new("A")
+		q.RecordLine = new("默认")
+		q.Value = new(ip)
 		q.TTL = common.Uint64Ptr(60)
 		if _, err := dnspod.ModifyRecordWithContext(ctx, a.tencent, q); err != nil {
 			return errors.New("DNSPod A record update failed")
@@ -337,11 +337,11 @@ func (a *sdkDNS) upsertA(ctx context.Context, zone, name, ip string) error {
 		return nil
 	}
 	q := dnspod.NewCreateRecordRequest()
-	q.Domain = common.StringPtr(zone)
-	q.SubDomain = common.StringPtr(rr)
-	q.RecordType = common.StringPtr("A")
-	q.RecordLine = common.StringPtr("默认")
-	q.Value = common.StringPtr(ip)
+	q.Domain = new(zone)
+	q.SubDomain = new(rr)
+	q.RecordType = new("A")
+	q.RecordLine = new("默认")
+	q.Value = new(ip)
 	q.TTL = common.Uint64Ptr(60)
 	if _, err := dnspod.CreateRecordWithContext(ctx, a.tencent, q); err != nil {
 		return errors.New("DNSPod A record creation failed")
@@ -401,10 +401,10 @@ func (a *sdkDNS) listA(ctx context.Context, zone string) (map[string]string, err
 			return nil, err
 		}
 		q := dnspod.NewDescribeRecordListRequest()
-		q.Domain = common.StringPtr(zone)
-		q.RecordType = common.StringPtr("A")
+		q.Domain = new(zone)
+		q.RecordType = new("A")
 		q.Limit = common.Uint64Ptr(100)
-		q.Offset = common.Uint64Ptr(uint64(page) * 100)
+		q.Offset = new(uint64(page) * 100)
 		res, err := dnspod.DescribeRecordListWithContext(ctx, a.tencent, q)
 		var e *errorsdk.TencentCloudSDKError
 		if errors.As(err, &e) && e.Code == dnspod.RESOURCENOTFOUND_NODATAOFRECORD {

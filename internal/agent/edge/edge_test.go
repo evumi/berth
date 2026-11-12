@@ -721,7 +721,7 @@ func TestBalancing(t *testing.T) {
 		h.Protected = false
 		h.Backends = []*agentpb.EdgeBackend{{Url: a.URL, Weight: 90}, {Url: b.URL, Weight: 10}, {Url: deadURL, Weight: 50}}
 	})
-	for i := 0; i < 150; i++ {
+	for i := range 150 {
 		if resp := f.do("GET", "/", nil, nil); resp.StatusCode != 200 {
 			t.Fatalf("request %d: %d (a dead backend must be skipped)", i, resp.StatusCode)
 		}

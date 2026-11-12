@@ -744,8 +744,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		code := ""
 		if err != nil {
 			code = "execution_failed"
-			var e *moewire.Error
-			if errors.As(err, &e) {
+			if e, ok := errors.AsType[*moewire.Error](err); ok {
 				code = e.Code
 			}
 		}

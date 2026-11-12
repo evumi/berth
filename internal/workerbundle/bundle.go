@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -237,9 +238,7 @@ func Write(parent string, s Source) (string, error) {
 		return "", err
 	}
 	deps := make(map[string]string, len(s.Dependencies)+1)
-	for k, v := range s.Dependencies {
-		deps[k] = v
-	}
+	maps.Copy(deps, s.Dependencies)
 	deps["@evumi/berth"] = "file:./vendor/berth-sdk"
 	b, _ = json.MarshalIndent(map[string]any{"name": "berth-worker", "version": "1.0.0", "private": true, "type": "module", "dependencies": deps}, "", "  ")
 	if err := write("package.json", string(b)+"\n"); err != nil {

@@ -54,8 +54,7 @@ func main() {
 		if err == nil {
 			return out, ""
 		}
-		var e *moeruntime.Error
-		if errors.As(err, &e) {
+		if e, ok := errors.AsType[*moeruntime.Error](err); ok {
 			return nil, e.Code
 		}
 		return nil, "internal"

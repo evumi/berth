@@ -330,11 +330,9 @@ func TestOrgsGetSeparateBuildkitd(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, len(orgs))
 	for i, org := range orgs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, errs[i] = b.Build(ctx, &agentpb.Build{OrgId: org, ProjectId: "p", ServiceId: "s", RepoUrl: url, Image: e.image("org" + fmt.Sprint(i))}, nil)
-		}()
+		})
 	}
 	wg.Wait()
 	for _, err := range errs {
@@ -499,7 +497,7 @@ func startContainer(t *testing.T, docker *client.Client, img string, env []strin
 
 func hostPort(t *testing.T, docker *client.Client, id, port string) string {
 	t.Helper()
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		info, err := docker.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
 		if err != nil {
 			t.Fatal(err)

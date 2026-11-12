@@ -223,7 +223,7 @@ func (u *upg) clients(id string) clientLog {
 		}
 	}
 	w, _ := u.sh(id, 10*time.Second, "cat /tmp/w.log")
-	for _, l := range strings.Split(w, "\n") {
+	for l := range strings.SplitSeq(w, "\n") {
 		l = strings.TrimSpace(l)
 		switch {
 		case l == "":
@@ -326,7 +326,7 @@ func (u *upg) haproxyIPs(cs []ctr) map[string]string {
 func (u *upg) panelLogLines(substr string) []string {
 	b, _ := os.ReadFile(u.panelLog)
 	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
+	for l := range strings.SplitSeq(string(b), "\n") {
 		if strings.Contains(l, substr) {
 			out = append(out, l)
 		}

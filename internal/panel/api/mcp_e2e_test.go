@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -61,9 +62,7 @@ type headerRT struct {
 
 func (rt headerRT) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
-	for k, v := range rt.h {
-		r.Header[k] = v
-	}
+	maps.Copy(r.Header, rt.h)
 	return rt.next.RoundTrip(r)
 }
 
@@ -189,7 +188,7 @@ func TestMCPEndToEnd(t *testing.T) {
 
 	// berth_deploy queues a deployment and follows its stream (dispatched as SSE) to the end.
 	go func() {
-		for i := 0; i < 400; i++ {
+		for range 400 {
 			e.h.deploys.mu.Lock()
 			var ch chan core.DeployUpdate
 			for k, c := range e.h.deploys.subs {
@@ -245,9 +244,7 @@ func (e *mcpEnv) post(t *testing.T, token string, hdr http.Header, body []byte) 
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	for k, v := range hdr {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, hdr)
 	res, err := http.DefaultClient.Do(req)
 	must(t, err)
 	t.Cleanup(func() { res.Body.Close() })

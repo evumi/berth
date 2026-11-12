@@ -57,7 +57,7 @@ func TestConcurrentCreatesRespectQuota(t *testing.T) {
 			var wg sync.WaitGroup
 			var mu sync.Mutex
 			codes := map[int]int{}
-			for i := 0; i < n; i++ {
+			for i := range n {
 				wg.Add(1)
 				go func(i int) {
 					defer wg.Done()
@@ -91,7 +91,7 @@ func TestAuditCursorKeepsTies(t *testing.T) {
 	ctx := context.Background()
 	at := time.Now().Add(time.Hour).UTC() // newest
 	want := map[string]bool{}
-	for i := 0; i < 7; i++ {
+	for range 7 {
 		e := &core.AuditEntry{Action: "tie.test", Target: "x", At: at}
 		if err := h.db.Org(w.orgA).Audit(ctx, e); err != nil {
 			t.Fatal(err)
@@ -100,7 +100,7 @@ func TestAuditCursorKeepsTies(t *testing.T) {
 	}
 	seen := map[string]int{}
 	before := ""
-	for page := 0; page < 20; page++ {
+	for range 20 {
 		var l list[core.AuditEntry]
 		path := "/orgs/" + w.orgA + "/audit?limit=3"
 		if before != "" {

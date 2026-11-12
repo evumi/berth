@@ -75,7 +75,7 @@ func TestDepthAndRegex(t *testing.T) {
 }
 func TestIsolation(t *testing.T) {
 	source := `let calls=0;export default function(){globalThis.mine=(globalThis.mine||0)+1;return {calls:++calls,mine:globalThis.mine,env:typeof process,net:typeof fetch,fs:typeof require,console:typeof console,timer:typeof setTimeout}}`
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		out, err := Execute(context.Background(), Deploy, source, json.RawMessage(`{}`), Limits{})
 		if err != nil {
 			t.Fatal(err)

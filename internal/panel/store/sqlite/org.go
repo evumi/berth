@@ -307,7 +307,7 @@ func (s *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) e
 			return fmt.Errorf("project %s is being deleted: %w", e.ProjectID, core.ErrNotFound)
 		}
 		// Codes are always server-generated, including when callers clone an environment.
-		for attempt := 0; attempt < 32; attempt++ {
+		for range 32 {
 			e.DNSCode = ids.Random(6)
 			res, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_code) WHERE dns_code <> '' DO NOTHING`,
 				e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID, b2i(e.CapabilityScope), e.DNSCode)
@@ -517,7 +517,7 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				return core.ErrInvalid
 			}
 		}
-		for attempt := 0; attempt < 8; attempt++ {
+		for attempt := range 8 {
 			if generated {
 				v.ID = ids.NewService(org.Slug)
 			}

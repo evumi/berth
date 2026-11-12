@@ -310,7 +310,7 @@ func newRegistry(specs []*spec) *registry {
 			panic("duplicate command " + s.name)
 		}
 		r.byName[s.name] = s
-		noun := strings.SplitN(s.name, " ", 2)[0]
+		noun, _, _ := strings.Cut(s.name, " ")
 		r.byNoun[noun] = append(r.byNoun[noun], s)
 		for _, a := range s.cmd.Aliases {
 			r.aliases[a] = s

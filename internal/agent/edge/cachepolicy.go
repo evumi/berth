@@ -18,7 +18,7 @@ type cacheControl struct {
 func parseCacheControl(h http.Header) cacheControl {
 	var c cacheControl
 	for _, line := range h.Values("Cache-Control") {
-		for _, d := range strings.Split(line, ",") {
+		for d := range strings.SplitSeq(line, ",") {
 			d = strings.TrimSpace(d)
 			if d == "" {
 				continue
@@ -114,7 +114,7 @@ func responsePolicy(status int, h http.Header, reqStart, now time.Time) (cachePa
 		return p, false
 	}
 	for _, line := range h.Values("Vary") {
-		for _, v := range strings.Split(line, ",") {
+		for v := range strings.SplitSeq(line, ",") {
 			v = strings.TrimSpace(v)
 			if v == "*" || isClientIdentityHeader(v) {
 				return p, false
@@ -174,14 +174,14 @@ func acceptsEncoding(r *http.Request, enc string) bool {
 	}
 	wildcard := false
 	for _, line := range r.Header.Values("Accept-Encoding") {
-		for _, v := range strings.Split(line, ",") {
+		for v := range strings.SplitSeq(line, ",") {
 			name, params, _ := strings.Cut(strings.TrimSpace(v), ";")
 			name = strings.TrimSpace(name)
 			if !strings.EqualFold(name, enc) && name != "*" {
 				continue
 			}
 			accepted := true
-			for _, p := range strings.Split(params, ";") {
+			for p := range strings.SplitSeq(params, ";") {
 				if k, q, ok := strings.Cut(strings.TrimSpace(p), "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 					if w, err := strconv.ParseFloat(strings.TrimSpace(q), 64); err == nil && w <= 0 {
 						accepted = false
@@ -205,7 +205,7 @@ func notModified(r *http.Request, e *cacheEntry) bool {
 		if strings.TrimSpace(inm) == "*" {
 			return true
 		}
-		for _, t := range strings.Split(inm, ",") {
+		for t := range strings.SplitSeq(inm, ",") {
 			if e.etag != "" && weakETag(t) == weakETag(e.etag) {
 				return true
 			}

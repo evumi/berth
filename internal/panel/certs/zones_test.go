@@ -36,7 +36,7 @@ func TestCloudflareZonesPaginates(t *testing.T) {
 
 func TestCloudflareZonesCapAndTruncate(t *testing.T) {
 	var result []map[string]string
-	for i := 0; i < 600; i++ {
+	for i := range 600 {
 		result = append(result, map[string]string{"name": fmt.Sprintf("z%d.com", i)})
 	}
 	body, err := json.Marshal(map[string]any{"success": true, "result": result, "result_info": map[string]int{"total_pages": 1}})
@@ -61,13 +61,13 @@ func TestAliDNSZonesPaginates(t *testing.T) {
 	page1, _ := json.Marshal(aliapi.DescribeDomainsResponseBody{
 		TotalCount: common.Int64Ptr(3),
 		Domains: &aliapi.DescribeDomainsResponseBodyDomains{Domain: []*aliapi.DescribeDomainsResponseBodyDomainsDomain{
-			{DomainName: common.StringPtr("a.com")}, {DomainName: common.StringPtr("b.com")},
+			{DomainName: new("a.com")}, {DomainName: new("b.com")},
 		}},
 	})
 	page2, _ := json.Marshal(aliapi.DescribeDomainsResponseBody{
 		TotalCount: common.Int64Ptr(3),
 		Domains: &aliapi.DescribeDomainsResponseBodyDomains{Domain: []*aliapi.DescribeDomainsResponseBodyDomainsDomain{
-			{DomainName: common.StringPtr("c.com")},
+			{DomainName: new("c.com")},
 		}},
 	})
 	h := &dnsHTTP{bodies: []string{string(page1), string(page2)}}
@@ -87,8 +87,8 @@ func TestAliDNSZonesCapAndTruncate(t *testing.T) {
 		t.Fatal(err)
 	}
 	domains := make([]*aliapi.DescribeDomainsResponseBodyDomainsDomain, 0, 600)
-	for i := 0; i < 600; i++ {
-		domains = append(domains, &aliapi.DescribeDomainsResponseBodyDomainsDomain{DomainName: common.StringPtr(fmt.Sprintf("z%d.com", i))})
+	for i := range 600 {
+		domains = append(domains, &aliapi.DescribeDomainsResponseBodyDomainsDomain{DomainName: new(fmt.Sprintf("z%d.com", i))})
 	}
 	body, _ := json.Marshal(aliapi.DescribeDomainsResponseBody{
 		TotalCount: common.Int64Ptr(600),
@@ -111,11 +111,11 @@ func TestDNSPodZonesPaginates(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := make([]*dnspod.DomainListItem, 0, 100)
-	for i := 0; i < 100; i++ {
-		full = append(full, &dnspod.DomainListItem{Name: common.StringPtr(fmt.Sprintf("z%d.com", i))})
+	for i := range 100 {
+		full = append(full, &dnspod.DomainListItem{Name: new(fmt.Sprintf("z%d.com", i))})
 	}
 	page1, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeDomainListResponseParams{DomainList: full}})
-	page2, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeDomainListResponseParams{DomainList: []*dnspod.DomainListItem{{Name: common.StringPtr("last.com")}}}})
+	page2, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeDomainListResponseParams{DomainList: []*dnspod.DomainListItem{{Name: new("last.com")}}}})
 	h := &dnsHTTP{bodies: []string{string(page1), string(page2)}}
 	cli.tencent.WithHttpTransport(h)
 	zones, err := dnspodZones(context.Background(), cli.tencent)
@@ -133,8 +133,8 @@ func TestDNSPodZonesCapAndTruncate(t *testing.T) {
 		t.Fatal(err)
 	}
 	full := make([]*dnspod.DomainListItem, 0, 600)
-	for i := 0; i < 600; i++ {
-		full = append(full, &dnspod.DomainListItem{Name: common.StringPtr(fmt.Sprintf("z%d.com", i))})
+	for i := range 600 {
+		full = append(full, &dnspod.DomainListItem{Name: new(fmt.Sprintf("z%d.com", i))})
 	}
 	body, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeDomainListResponseParams{DomainList: full}})
 	h := &dnsHTTP{body: string(body)}

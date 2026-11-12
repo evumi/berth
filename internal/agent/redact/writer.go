@@ -47,10 +47,7 @@ func (w *LineWriter) spill() {
 	if limit <= 0 {
 		limit = DefaultMaxLine
 	}
-	keep := w.R.MaxLen() - 1
-	if keep < 0 {
-		keep = 0
-	}
+	keep := max(w.R.MaxLen()-1, 0)
 	// with limit >= 2*maxLen, a single match starting at 0 always ends before the cut
 	if limit < 2*(keep+1) {
 		limit = 2 * (keep + 1)

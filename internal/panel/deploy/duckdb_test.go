@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -20,9 +21,7 @@ type duckSecrets struct {
 
 func (s duckSecrets) Resolve(ctx context.Context, os store.OrgStore, env, svc string) (map[string]string, []string, error) {
 	out := map[string]string{duckdb.StorageKey: "user-value"}
-	for k, v := range s.vars {
-		out[k] = v
-	}
+	maps.Copy(out, s.vars)
 	return out, nil, nil
 }
 

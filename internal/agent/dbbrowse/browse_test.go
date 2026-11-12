@@ -19,7 +19,7 @@ func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f
 func TestDatabaseBrowseContainerScope(t *testing.T) {
 	for _, label := range []string{"berth.org", "berth.service", "berth.env", "berth.instance"} {
 		t.Run(label, func(t *testing.T) {
-			cli, err := client.NewClientWithOpts(client.WithHost("http://docker.invalid"), client.WithAPIVersion("1.52"), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+			cli, err := client.New(client.WithHost("http://docker.invalid"), client.WithAPIVersion("1.52"), client.WithHTTPClient(&http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 				if !strings.HasSuffix(r.URL.Path, "/containers/ctr/json") {
 					t.Fatalf("foreign container executed: %s", r.URL.Path)
 				}

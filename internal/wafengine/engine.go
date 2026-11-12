@@ -99,7 +99,8 @@ var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 		return nil, err
 	}
 	// Directives contain only validated integers and regexp-quoted/escaped literals.
-	directives := fmt.Sprintf(`Include @coraza.conf-recommended
+	var directives strings.Builder
+	fmt.Fprintf(&directives, `Include @coraza.conf-recommended
 SecRuleEngine On
 SecAuditEngine Off
 SecDebugLogLevel 0
@@ -122,7 +123,7 @@ SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,
 			action = fmt.Sprintf("ctl:ruleRemoveTargetById=%d;%s", x.RuleID, x.Target)
 		}
 		if x.PathPrefix == "" {
-			directives += fmt.Sprintf("SecAction \"id:%d,phase:1,pass,nolog,%s\"\n", 10001+i, action)
+			fmt.Fprintf(&directives, "SecAction \"id:%d,phase:1,pass,nolog,%s\"\n", 10001+i, action)
 		} else {
 			// Match the decoded URI path boundary, rather than interpolating an operator supplied by a tenant.
 			// Coraza's quoted-string unescaper only turns \" into "; it leaves \\ alone (seclang
@@ -132,14 +133,14 @@ SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,
 			// exclusion never matches.
 			pattern := "^" + regexp.QuoteMeta(x.PathPrefix)
 			pattern = strings.ReplaceAll(pattern, `"`, `\"`)
-			directives += fmt.Sprintf("SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", pattern, 10001+i, action)
+			fmt.Fprintf(&directives, "SecRule REQUEST_FILENAME \"@rx %s\" \"id:%d,phase:1,pass,nolog,%s\"\n", pattern, 10001+i, action)
 		}
 	}
-	directives += "Include @owasp_crs/*.conf\n"
+	directives.WriteString("Include @owasp_crs/*.conf\n")
 	if p.ResponseHeaders {
-		directives += `SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" "id:10250,phase:3,deny,status:403,nolog"` + "\n"
+		directives.WriteString(`SecRule TX:BLOCKING_OUTBOUND_ANOMALY_SCORE "@ge 4" "id:10250,phase:3,deny,status:403,nolog"` + "\n")
 	}
-	return coraza.NewWAF(coraza.NewWAFConfig().WithRootFS(coreruleset.FS).WithDirectives(directives))
+	return coraza.NewWAF(coraza.NewWAFConfig().WithRootFS(coreruleset.FS).WithDirectives(directives.String()))
 }
 
 // Configure compiles and applies every profile that compiles, independent of the others: one

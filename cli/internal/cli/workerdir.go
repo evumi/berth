@@ -65,7 +65,7 @@ func packWorkerDir(dir string, limits workerLimits) ([]map[string]string, error)
 			return nil // symlinks, devices, sockets
 		}
 		slash := filepath.ToSlash(rel)
-		for _, seg := range strings.Split(slash, "/") {
+		for seg := range strings.SplitSeq(slash, "/") {
 			if workerSkipDirs[seg] {
 				return nil
 			}

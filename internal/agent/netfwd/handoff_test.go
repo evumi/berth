@@ -65,7 +65,7 @@ func (s *stream) writer() {
 			return
 		default:
 		}
-		for i := 0; i < 512; i++ {
+		for i := range 512 {
 			binary.BigEndian.PutUint64(buf[i*8:], n+uint64(i))
 		}
 		if _, err := s.c.Write(buf); err != nil {
@@ -217,7 +217,7 @@ func TestHandoffRestoreInProcess(t *testing.T) {
 	waitFor(t, "redis master", 2*time.Second, func() bool { return f.Stats()[0].Master == m1.addr().String() })
 
 	var pairs []pair
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		pairs = append(pairs, dialPair(t, la, backend))
 	}
 	// A client that finished sending: its FIN reached the backend, which keeps sending.
@@ -271,7 +271,7 @@ func TestHandoffRestoreInProcess(t *testing.T) {
 	defer g.Close()
 	// No credentials yet, so the probes cannot ask ROLE: the master in use before stands, not
 	// the recorded primary.
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		st := g.Stats()
 		if len(st) != 2 || st[0].Master != m1.addr().String() {
 			t.Fatalf("restored redis route: %+v", st)
@@ -548,7 +548,7 @@ func TestHandoffClosesStuckSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stuck []*stream
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		c, err := net.Dial("tcp", la.String())
 		if err != nil {
 			t.Fatal(err)

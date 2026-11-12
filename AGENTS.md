@@ -7,7 +7,7 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
 
 ## Toolchain
 
-- Go: `go.mod` pins `toolchain go1.26.10`. Run Go with `GOTOOLCHAIN=auto` (the system Go is 1.22).
+- Go: `go.mod` pins `toolchain go1.27.4`. Run Go with `GOTOOLCHAIN=auto` (the system Go is 1.22).
 - Protobuf: `make proto` (protoc + protoc-gen-go + protoc-gen-go-grpc are installed).
 - Web: `pnpm` in `web/`.
 - Tests: `make test` runs `go test ./...`. Tests that need Docker are tagged `//go:build docker`

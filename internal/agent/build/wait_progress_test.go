@@ -31,7 +31,7 @@ func TestGitProgressPreservesDoneAndPhaseChangesAndBoundsOutput(t *testing.T) {
 	if strings.ContainsAny(got, "\x00\x1b\t\r") || strings.Contains(got, "private-token") {
 		t.Fatal("unsafe progress", got)
 	}
-	for _, line := range strings.Split(got, "\n") {
+	for line := range strings.SplitSeq(got, "\n") {
 		if len(line) > 1030 {
 			t.Fatalf("unbounded progress line: %d", len(line))
 		}
@@ -131,7 +131,7 @@ func TestBuildkitPullProgressIsBoundedAndShowsSpeed(t *testing.T) {
 	now := time.Unix(100, 0)
 	p.now = func() time.Time { return now }
 	p.update(jsonstream.Message{ID: "layer1", Status: "Downloading", Progress: &jsonstream.Progress{Current: 1024, Total: 10240}})
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		advanced := p.update(jsonstream.Message{ID: "layer1", Status: "Downloading", Progress: &jsonstream.Progress{Current: 2048, Total: 10240}})
 		if i > 0 && advanced {
 			t.Fatal("repeated messages without byte progress reset the stall timer")

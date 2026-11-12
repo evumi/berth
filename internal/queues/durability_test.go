@@ -63,7 +63,7 @@ func TestPublishBatchSharesOnePersistenceBarrier(t *testing.T) {
 			t.Fatalf("commands=%v", cmds)
 		}
 		out := make([]*agentpb.ValkeyReply, 0, 4)
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			if string(cmds[i][0]) != "EVAL" {
 				t.Fatal("expected publish scripts")
 			}

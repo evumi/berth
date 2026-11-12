@@ -3,6 +3,7 @@ package edge
 import (
 	"encoding/json"
 	"html"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -158,9 +159,7 @@ func (s *Server) AnalyticsCounts() map[string]map[string]uint64 {
 	out := make(map[string]map[string]uint64, len(s.analytics.hosts))
 	for host, c := range s.analytics.hosts {
 		cc := make(map[string]uint64, len(c))
-		for k, v := range c {
-			cc[k] = v
-		}
+		maps.Copy(cc, c)
 		out[host] = cc
 	}
 	return out
@@ -178,7 +177,7 @@ func hostKey(r *http.Request) string {
 // noTransform reports Cache-Control: no-transform, which forbids changing the body.
 func noTransform(h http.Header) bool {
 	for _, v := range h.Values("Cache-Control") {
-		for _, d := range strings.Split(v, ",") {
+		for d := range strings.SplitSeq(v, ",") {
 			if strings.EqualFold(strings.TrimSpace(d), "no-transform") {
 				return true
 			}

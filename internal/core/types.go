@@ -4,6 +4,7 @@ package core
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -686,17 +687,10 @@ func (v *OrgVariable) AppliesTo(env *Environment, svc *Service) bool {
 	if len(v.ProjectIDs) == 0 && len(v.ServiceIDs) == 0 {
 		return true
 	}
-	for _, id := range v.ProjectIDs {
-		if id == svc.ProjectID {
-			return true
-		}
+	if slices.Contains(v.ProjectIDs, svc.ProjectID) {
+		return true
 	}
-	for _, id := range v.ServiceIDs {
-		if id == svc.ID {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(v.ServiceIDs, svc.ID)
 }
 
 type OrgKey struct {

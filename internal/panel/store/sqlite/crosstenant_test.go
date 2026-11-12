@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"reflect"
 	"sort"
 	"testing"
@@ -504,43 +505,29 @@ func TestCrossTenant(t *testing.T) {
 	}
 
 	dataCases, dataIntact := dataCrossTenant(t, db, a, b) // P2 methods (data_crosstenant_test.go)
-	for k, v := range dataCases {
-		cases[k] = v
-	}
-	for k, v := range configCrossTenant(t, db, a, b) { // project config (config_test.go)
-		cases[k] = v
-	}
-	for k, v := range shareCrossTenant(t, db, a, b) { // preview protection (sharelinks_test.go)
-		cases[k] = v
-	}
-	for k, v := range capabilityCrossTenant(t, db, a, b) { // capabilities and Valkey (capabilities_test.go)
-		cases[k] = v
-	}
-	for k, v := range queueCrossTenant(t, db, a, b) { // queue definitions (queues_test.go)
-		cases[k] = v
-	}
-	for k, v := range cronCrossTenant(t, db, a, b) { // cron (cron_test.go)
-		cases[k] = v
-	}
-	for k, v := range alertCrossTenant(t, db, a, b) { // alerts and uptime monitors (alerts_test.go)
-		cases[k] = v
-	}
-	for k, v := range apiTokenCrossTenant(t, db, a, b) { // project API tokens (apitokens_test.go)
-		cases[k] = v
-	}
-	for k, v := range remoteBuildCrossTenant(t, db, a, b) { // Actions builds, registry credentials (remotebuilds_test.go)
-		cases[k] = v
-	}
+	maps.Copy(cases, dataCases)
+	// project config (config_test.go)
+	maps.Copy(cases, configCrossTenant(t, db, a, b))
+	// preview protection (sharelinks_test.go)
+	maps.Copy(cases, shareCrossTenant(t, db, a, b))
+	// capabilities and Valkey (capabilities_test.go)
+	maps.Copy(cases, capabilityCrossTenant(t, db, a, b))
+	// queue definitions (queues_test.go)
+	maps.Copy(cases, queueCrossTenant(t, db, a, b))
+	// cron (cron_test.go)
+	maps.Copy(cases, cronCrossTenant(t, db, a, b))
+	// alerts and uptime monitors (alerts_test.go)
+	maps.Copy(cases, alertCrossTenant(t, db, a, b))
+	// project API tokens (apitokens_test.go)
+	maps.Copy(cases, apiTokenCrossTenant(t, db, a, b))
+	// Actions builds, registry credentials (remotebuilds_test.go)
+	maps.Copy(cases, remoteBuildCrossTenant(t, db, a, b))
 
-	for k, v := range githubOutboxCrossTenant(t, db, a, b) {
-		cases[k] = v
-	}
-	for k, v := range previewDatabaseCrossTenant(t, db, a, b) { // shared preview databases (preview_databases_test.go)
-		cases[k] = v
-	}
-	for k, v := range sharedDatabaseCrossTenant(t, db, a, b) { // org-shared databases (shared_databases_test.go)
-		cases[k] = v
-	}
+	maps.Copy(cases, githubOutboxCrossTenant(t, db, a, b))
+	// shared preview databases (preview_databases_test.go)
+	maps.Copy(cases, previewDatabaseCrossTenant(t, db, a, b))
+	// org-shared databases (shared_databases_test.go)
+	maps.Copy(cases, sharedDatabaseCrossTenant(t, db, a, b))
 
 	cases["ObjectStorage"] = func(t *testing.T) { _, err := sb.ObjectStorage(ctx, a.project.ID); notFound(t, err) }
 	cases["PutObjectStorage"] = func(t *testing.T) {
@@ -680,11 +667,11 @@ func TestCrossTenant(t *testing.T) {
 	addRuntimeLogCrossTenantCases(t, db, a, b, cases)
 	addOrgVariableCrossTenantCases(t, db, a, b, cases)
 
-	iface := reflect.TypeOf((*store.OrgStore)(nil)).Elem()
+	iface := reflect.TypeFor[store.OrgStore]()
 	var missing []string
-	for i := 0; i < iface.NumMethod(); i++ {
-		if _, ok := cases[iface.Method(i).Name]; !ok {
-			missing = append(missing, iface.Method(i).Name)
+	for method := range iface.Methods() {
+		if _, ok := cases[method.Name]; !ok {
+			missing = append(missing, method.Name)
 		}
 	}
 	if len(missing) > 0 {

@@ -138,13 +138,11 @@ func TestRecoverableJobRestartAndDuplicate(t *testing.T) {
 	r2 := recoveryRuntime(t, dir, f)
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if _, started, err := r2.startRecoverableJob(t.Context(), req, "org_a"); err != nil || started {
 				t.Errorf("duplicate start=%v err=%v", started, err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	st, err := r2.InspectJob(t.Context(), req.RunId, "org_a")

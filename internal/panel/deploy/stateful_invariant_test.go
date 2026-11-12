@@ -117,7 +117,7 @@ func TestVolumePinFallsBackToHistory(t *testing.T) {
 	if err := os_.SetVolumeNode(ctx, "svc_db", e.env, ""); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		d := &core.Deployment{ID: "dep_x" + strconv.Itoa(i), ProjectID: e.proj, ServiceID: "svc_db", EnvironmentID: e.env,
 			Status: core.DeployFailed, CreatedAt: time.Now().Add(time.Duration(i) * time.Millisecond)}
 		if err := os_.CreateDeployment(ctx, d); err != nil {

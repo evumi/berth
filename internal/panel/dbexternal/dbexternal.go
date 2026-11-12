@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -222,7 +223,7 @@ func Assign(ctx context.Context, st store.Store, orgID string, a *store.External
 	}
 	// Auto: a concurrent assignment can take the same port between the read and the write;
 	// the unique index refuses the loser, which picks again.
-	for attempt := 0; attempt < 8; attempt++ {
+	for attempt := range 8 {
 		used, err := st.System().ExternalPortsInUse(ctx, a.NodeID, a.ServiceID)
 		if err != nil {
 			return err
@@ -276,7 +277,7 @@ func pick(serviceID string, used []int, pol Policy, attempt int) (int, bool) {
 	_, _ = h.Write([]byte(serviceID))
 	span := AutoMax - AutoMin + 1
 	start := (int(h.Sum32()%uint32(span)) + attempt*97) % span
-	for i := 0; i < span; i++ {
+	for i := range span {
 		p := AutoMin + (start+i)%span
 		if !taken[p] && pol.Allowed(p) == nil {
 			return p, true
@@ -286,12 +287,7 @@ func pick(serviceID string, used []int, pol Policy, attempt int) (int, bool) {
 }
 
 func contains(xs []int, v int) bool {
-	for _, x := range xs {
-		if x == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(xs, v)
 }
 
 // RunPorts is what RunContainer.external_ports carries for a database whose external access is

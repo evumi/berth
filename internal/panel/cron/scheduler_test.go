@@ -58,7 +58,7 @@ func TestEvaluateReadsEachLivePairOncePerTick(t *testing.T) {
 	must(t, w.os.CreateDeployment(ctx, &core.Deployment{ID: "d3", ServiceID: w.svc.ID, EnvironmentID: "pr3", Status: core.DeployLive, CreatedAt: w.clock.Add(2 * time.Second)}))
 	var jobs []string
 	for _, schedule := range []string{"* * * * *", "* * * * *", "0 0 1 1 *"} {
-		j, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{EnvironmentID: "preview", ServiceID: w.svc.ID, Name: sp("shared" + strconv.Itoa(len(jobs))), Schedule: sp(schedule), Target: &cmdTarget}, "usr_a")
+		j, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{EnvironmentID: "preview", ServiceID: w.svc.ID, Name: new("shared" + strconv.Itoa(len(jobs))), Schedule: new(schedule), Target: &cmdTarget}, "usr_a")
 		must(t, err)
 		jobs = append(jobs, j.ID)
 	}

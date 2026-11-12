@@ -103,7 +103,7 @@ func TestComputeNeverCrossesEnvironments(t *testing.T) {
 		"d": svc("d", "org2", "p2", "app", 80),
 	}
 	var insts []core.Instance
-	for n := 0; n < 4; n++ {
+	for n := range 4 {
 		node := fmt.Sprintf("n%d", n)
 		for _, e := range []struct{ org, svc, env string }{{"org1", "a", "e1"}, {"org2", "b", "e2"}, {"org1", "c", "e1"}, {"org2", "d", "e2"}, {"org1", "a", "e3"}} {
 			if (n+len(e.svc)+len(e.env))%2 == 0 {
@@ -204,7 +204,6 @@ func TestManagerSyncVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []core.Service{svc("svc_app", "org1", "prj1", "app", 3000), svc("svc_db", "org1", "prj1", "db", 5432)} {
-		s := s
 		if err := o.CreateService(ctx, &s); err != nil {
 			t.Fatal(err)
 		}
@@ -335,7 +334,7 @@ func TestRunDebounces(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = m.Run(ctx); close(done) }()
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		m.Trigger()
 	}
 	deadline := time.Now().Add(2 * time.Second)

@@ -19,14 +19,14 @@ func TestAuditLogCursorTies(t *testing.T) {
 	os := db.Org(a.org.ID)
 	at := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC) // newer than the fixture's entries
 	var want []string
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		e := &core.AuditEntry{Action: "tie", Target: "x", At: at}
 		must(t, os.Audit(ctx, e))
 		want = append([]string{e.ID}, want...) // newest first = reverse insertion
 	}
 	var got []string
 	var cur store.AuditCursor
-	for page := 0; page < 10; page++ {
+	for range 10 {
 		es, err := os.AuditLog(ctx, 2, cur)
 		must(t, err)
 		for _, e := range es {

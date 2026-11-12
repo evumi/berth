@@ -200,7 +200,7 @@ func TestBSONTrue(t *testing.T) {
 		t.Fatal("a non-boolean counted as true")
 	}
 	// Truncated or lying documents are errors, never true, never a panic.
-	for i := 0; i < len(doc); i++ {
+	for i := range doc {
 		if ok, _ := bsonTrue(doc[:i], "isWritablePrimary"); ok && i < len(doc)-1 {
 			t.Fatalf("truncated at %d reported true", i)
 		}

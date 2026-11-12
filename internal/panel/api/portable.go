@@ -85,8 +85,7 @@ func kdfError(err error) error {
 }
 
 func portableError(err error) error {
-	var pe *portable.Error
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*portable.Error](err); ok {
 		return invalid("", pe.Error())
 	}
 	return err
@@ -169,8 +168,7 @@ func (s *server) exportOrg(w http.ResponseWriter, r *http.Request) {
 	// third as base64.
 	if _, err := portable.Parse(body); err != nil {
 		msg := err.Error()
-		var pe *portable.Error
-		if errors.As(err, &pe) {
+		if pe, ok := errors.AsType[*portable.Error](err); ok {
 			msg = pe.Error()
 		}
 		s.writeError(w, r, invalid("", "this export could not be imported ("+msg+"); export one project at a time, or without values"))

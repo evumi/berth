@@ -901,7 +901,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			return err
 		}
 		ingressAddrs := nonEmpty(c.publicIP)
-		for _, a := range strings.Split(c.ingressAddresses, ",") {
+		for a := range strings.SplitSeq(c.ingressAddresses, ",") {
 			if a = strings.TrimSpace(a); a != "" {
 				ingressAddrs = append(ingressAddrs, a)
 			}
@@ -1327,7 +1327,7 @@ func listenPorts(addrs ...string) []int {
 
 func actionsRefs(raw string) []string {
 	var refs []string
-	for _, ref := range strings.Split(raw, ",") {
+	for ref := range strings.SplitSeq(raw, ",") {
 		if ref = strings.TrimSpace(ref); ref != "" {
 			refs = append(refs, ref)
 		}
@@ -1350,7 +1350,7 @@ func listenPort(addr string, def int) int {
 // splitList splits a comma-separated flag into trimmed, non-empty items.
 func splitList(s string) []string {
 	var out []string
-	for _, v := range strings.Split(s, ",") {
+	for v := range strings.SplitSeq(s, ",") {
 		if v = strings.TrimSpace(v); v != "" {
 			out = append(out, v)
 		}

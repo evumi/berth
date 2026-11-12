@@ -182,11 +182,12 @@ func must(t *testing.T, err error) {
 	}
 }
 
-func sp(s string) *string { return &s }
+//go:fix inline
+func sp(s string) *string { return new(s) }
 
 func (w *world) job(t *testing.T, name, schedule string, target Target) *Job {
 	t.Helper()
-	j, err := w.m.CreateJob(context.Background(), w.org, w.project, JobInput{ServiceID: w.svc.ID, Name: sp(name), Schedule: sp(schedule), Target: &target}, "usr_a")
+	j, err := w.m.CreateJob(context.Background(), w.org, w.project, JobInput{ServiceID: w.svc.ID, Name: new(name), Schedule: new(schedule), Target: &target}, "usr_a")
 	must(t, err)
 	return j
 }
@@ -353,7 +354,7 @@ func TestConcurrencyPerProject(t *testing.T) {
 		ids = append(ids, j.ID)
 	}
 	w.m.Dispatch(ctx)
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		<-w.agents.started
 	}
 	time.Sleep(50 * time.Millisecond)
@@ -434,7 +435,7 @@ func TestVercelJobUsesCronSecret(t *testing.T) {
 	if inv.GetMethod() != "GET" || len(inv.GetBody()) != 0 || inv.GetHeaders()["Authorization"] != "Bearer users-own-secret" {
 		t.Fatalf("vercel invoke: %+v", inv)
 	}
-	if _, _, err := w.m.UpdateJob(ctx, w.org, w.project, jobs[0].ID, JobInput{Schedule: sp("@daily")}); !errors.Is(err, ErrReadOnly) {
+	if _, _, err := w.m.UpdateJob(ctx, w.org, w.project, jobs[0].ID, JobInput{Schedule: new("@daily")}); !errors.Is(err, ErrReadOnly) {
 		t.Fatalf("file job edited: %v", err)
 	}
 }
@@ -445,12 +446,12 @@ func TestStatefulServiceWithVolumesRefusesCommandJobs(t *testing.T) {
 	db := &core.Service{ID: "svc_db", ProjectID: w.project, Name: "db", Slug: "db", Port: 5432, Stateful: true,
 		Volumes: []core.Volume{{Name: "data", MountPath: "/data"}}, Source: core.Source{Type: core.SourceImage, Image: "pg"}}
 	must(t, w.os.CreateService(ctx, db))
-	_, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{ServiceID: db.ID, Name: sp("x"), Schedule: sp("@daily"), Target: &cmdTarget}, "")
+	_, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{ServiceID: db.ID, Name: new("x"), Schedule: new("@daily"), Target: &cmdTarget}, "")
 	var e *Error
 	if !errors.As(err, &e) || e.Status != 422 || e.Field != "target.kind" || !strings.Contains(e.Message, "HTTP job") {
 		t.Fatalf("want 422 target.kind, got %v", err)
 	}
-	if _, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{ServiceID: db.ID, Name: sp("x"), Schedule: sp("@daily"), Target: &Target{Kind: "http", Path: "/x"}}, ""); err != nil {
+	if _, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{ServiceID: db.ID, Name: new("x"), Schedule: new("@daily"), Target: &Target{Kind: "http", Path: "/x"}}, ""); err != nil {
 		t.Fatalf("HTTP job on a stateful service: %v", err)
 	}
 }
@@ -462,11 +463,11 @@ func TestValidationAndQuota(t *testing.T) {
 		in    JobInput
 		field string
 	}{
-		{JobInput{ServiceID: w.svc.ID, Name: sp("x"), Schedule: sp("61 * * * *"), Target: &cmdTarget}, "schedule"},
-		{JobInput{ServiceID: w.svc.ID, Name: sp("bad name"), Schedule: sp("@daily"), Target: &cmdTarget}, "name"},
-		{JobInput{ServiceID: w.svc.ID, Name: sp("x"), Schedule: sp("@daily"), Target: &Target{Kind: "command"}}, "target.command"},
-		{JobInput{ServiceID: w.svc.ID, Name: sp("x"), Schedule: sp("@daily"), Target: &Target{Kind: "http", Path: "nope"}}, "target.path"},
-		{JobInput{ServiceID: "svc_other", Name: sp("x"), Schedule: sp("@daily"), Target: &cmdTarget}, "service_id"},
+		{JobInput{ServiceID: w.svc.ID, Name: new("x"), Schedule: new("61 * * * *"), Target: &cmdTarget}, "schedule"},
+		{JobInput{ServiceID: w.svc.ID, Name: new("bad name"), Schedule: new("@daily"), Target: &cmdTarget}, "name"},
+		{JobInput{ServiceID: w.svc.ID, Name: new("x"), Schedule: new("@daily"), Target: &Target{Kind: "command"}}, "target.command"},
+		{JobInput{ServiceID: w.svc.ID, Name: new("x"), Schedule: new("@daily"), Target: &Target{Kind: "http", Path: "nope"}}, "target.path"},
+		{JobInput{ServiceID: "svc_other", Name: new("x"), Schedule: new("@daily"), Target: &cmdTarget}, "service_id"},
 	}
 	for _, c := range cases {
 		_, err := w.m.CreateJob(ctx, w.org, w.project, c.in, "")
@@ -475,10 +476,10 @@ func TestValidationAndQuota(t *testing.T) {
 			t.Fatalf("%+v: want field %s, got %v", c.in, c.field, err)
 		}
 	}
-	for i := 0; i < MaxJobsPerProject; i++ {
+	for i := range MaxJobsPerProject {
 		w.job(t, "j"+string(rune('a'+i)), "@daily", cmdTarget)
 	}
-	_, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{ServiceID: w.svc.ID, Name: sp("one-more"), Schedule: sp("@daily"), Target: &cmdTarget}, "")
+	_, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{ServiceID: w.svc.ID, Name: new("one-more"), Schedule: new("@daily"), Target: &cmdTarget}, "")
 	if !errors.Is(err, errQuota) {
 		t.Fatalf("quota: %v", err)
 	}
@@ -659,7 +660,7 @@ func TestSharedPreviewScheduleKeepsCursorAcrossTargetChanges(t *testing.T) {
 		must(t, w.os.CreateEnvironment(ctx, &core.Environment{ID: id, ProjectID: w.project, Kind: core.EnvPreview, Name: id, Status: core.EnvActive}))
 		must(t, w.os.CreateDeployment(ctx, &core.Deployment{ID: "deploy-" + id, ServiceID: w.svc.ID, EnvironmentID: id, Status: core.DeployLive, Image: "app:1", CreatedAt: w.clock}))
 	}
-	j, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{EnvironmentID: "preview", ServiceID: w.svc.ID, Name: sp("shared"), Schedule: sp("* * * * *"), Target: &cmdTarget}, "usr_a")
+	j, err := w.m.CreateJob(ctx, w.org, w.project, JobInput{EnvironmentID: "preview", ServiceID: w.svc.ID, Name: new("shared"), Schedule: new("* * * * *"), Target: &cmdTarget}, "usr_a")
 	must(t, err)
 	w.clock = w.clock.Add(time.Minute)
 	w.m.Evaluate(ctx, w.clock)

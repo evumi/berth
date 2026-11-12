@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"strconv"
 	"time"
@@ -161,9 +162,7 @@ func (s *server) auditConfig(r *http.Request, e *core.Environment, action string
 	}
 	meta := map[string]any{"environment_id": e.ID, "version": d.Version, "base_version": ch.BaseVersion,
 		"added": capped(ch.Added), "removed": capped(ch.Removed), "changed": capped(ch.Changed)}
-	for k, v := range extra {
-		meta[k] = v
-	}
+	maps.Copy(meta, extra)
 	s.audit(r, s.org(r), action, "environment:"+e.ID, meta)
 }
 

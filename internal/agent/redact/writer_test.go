@@ -50,7 +50,7 @@ func TestLineWriterOverlapRunKeepsTail(t *testing.T) {
 func TestLineWriterRandomNoLeak(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	const alpha = "abc"
-	for it := 0; it < 50000; it++ {
+	for range 50000 {
 		var pats []string
 		for k := 0; k < 1+rng.IntN(4); k++ {
 			p := make([]byte, 4+rng.IntN(4))

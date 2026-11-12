@@ -23,7 +23,7 @@ func isErr(t *testing.T, err, want error) {
 
 func TestMigrationsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "b.db")
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		db, err := Open(path)
 		if err != nil {
 			t.Fatalf("open %d: %v", i, err)
@@ -425,7 +425,7 @@ func TestBuildLogCap(t *testing.T) {
 		t.Fatalf("empty log %q %v", l, err)
 	}
 	chunk := bytes.Repeat([]byte("x"), 300<<10)
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		must(t, os.AppendBuildLog(ctx, d.ID, chunk))
 	}
 	must(t, os.AppendBuildLog(ctx, d.ID, []byte("TAIL")))
@@ -515,7 +515,7 @@ func TestAuditLog(t *testing.T) {
 	g := buildGraph(t, db, "acme", 1)
 	os := db.Org(g.org.ID)
 	base := time.Now()
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		must(t, os.Audit(ctx, &core.AuditEntry{Action: "a", Target: "x", At: base.Add(time.Duration(i) * time.Second)}))
 	}
 	page, _ := os.AuditLog(ctx, 3, store.AuditCursor{})
@@ -632,12 +632,12 @@ func TestConcurrentWrites(t *testing.T) {
 	db := openTest(t)
 	g := buildGraph(t, db, "acme", 1)
 	errs := make(chan error, 20)
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		go func(i int) {
 			errs <- db.Org(g.org.ID).AppendBuildLog(ctx, g.deployment.ID, []byte("x"))
 		}(i)
 	}
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		must(t, <-errs)
 	}
 	l, _ := db.Org(g.org.ID).BuildLog(ctx, g.deployment.ID)

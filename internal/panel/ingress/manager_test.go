@@ -637,7 +637,7 @@ func TestActivationRetryBudgetRollsBack(t *testing.T) {
 	}
 	fake := time.Now()
 	m.now = func() time.Time { return fake }
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		n, _ = st.System().Node(ctx, "worker")
 		if n.IngressPhase != "activating" {
 			break

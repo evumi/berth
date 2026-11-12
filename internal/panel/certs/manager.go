@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -285,12 +286,7 @@ func (m *Manager) Run(ctx context.Context) error {
 
 // customPlan reports plans that serve a tenant's own hostname (HTTP-01 DNS gate applies).
 func customPlan(p plan) bool {
-	for _, d := range p.domains {
-		if needsDNS(d) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(p.domains, needsDNS)
 }
 
 // plan is one certificate the domains need.
@@ -816,10 +812,7 @@ func (m *Manager) failed(id string, now time.Time, msg string) time.Time {
 	b := m.backoff[id]
 	b.fails++
 	b.err = msg
-	d := 5 * time.Minute << min(b.fails-1, 10)
-	if d > 24*time.Hour {
-		d = 24 * time.Hour
-	}
+	d := min(5*time.Minute<<min(b.fails-1, 10), 24*time.Hour)
 	b.next = now.Add(d)
 	m.backoff[id] = b
 	return b.next

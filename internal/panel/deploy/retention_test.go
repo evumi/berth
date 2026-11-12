@@ -15,7 +15,7 @@ func TestLogRetentionAfterDeploy(t *testing.T) {
 	ctx := context.Background()
 	e.service("svc_web", nil)
 	var ids []string
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		d := e.queue("svc_web", nil)
 		e.wait(d.ID, core.DeployLive)
 		e.settle()

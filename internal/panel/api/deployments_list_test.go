@@ -21,7 +21,7 @@ func TestDeploymentListFiltersAndCursor(t *testing.T) {
 	os := h.db.Org(w.orgA)
 	o := "/orgs/" + w.orgA + "/services/" + w.svc2 + "/deployments"
 	base := time.Now().Add(-time.Hour)
-	for i := 0; i < 7; i++ {
+	for i := range 7 {
 		env := w.prod
 		if i%2 == 1 {
 			env = w.preview

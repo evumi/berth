@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,10 +133,8 @@ func (p *Provider) Hosts() []string {
 		if _, err := netip.ParseAddr(h); err == nil {
 			return
 		}
-		for _, o := range out {
-			if o == h {
-				return
-			}
+		if slices.Contains(out, h) {
+			return
 		}
 		out = append(out, h)
 	}

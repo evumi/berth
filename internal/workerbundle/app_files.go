@@ -63,7 +63,7 @@ func validAppFile(name string) error {
 		strings.ContainsAny(name, "\\\x00") || strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		return fmt.Errorf("worker: invalid file path %q", name)
 	}
-	for _, seg := range strings.Split(name, "/") {
+	for seg := range strings.SplitSeq(name, "/") {
 		switch seg {
 		case "..", ".":
 			return fmt.Errorf("worker: invalid file path %q", name)

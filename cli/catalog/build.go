@@ -10,6 +10,7 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -405,12 +406,7 @@ func load(v any, flag string) (any, error) {
 }
 
 func contains(list []string, v string) bool {
-	for _, item := range list {
-		if item == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, v)
 }
 
 var commitSHA = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
@@ -430,7 +426,7 @@ func ValidID(id string) error {
 
 func splitList(s string) []string {
 	items := []string{}
-	for _, item := range strings.Split(s, ",") {
+	for item := range strings.SplitSeq(s, ",") {
 		if item = strings.TrimSpace(item); item != "" {
 			items = append(items, item)
 		}

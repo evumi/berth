@@ -3,6 +3,7 @@ package objectstorage
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/url"
 	"strconv"
 	"strings"
@@ -542,9 +543,7 @@ func (m *Manager) copyObjects(ctx context.Context, source, target Client, source
 		}
 	}
 	for range 3 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for o := range jobs {
 				release, err := m.transferSlot(ctx)
 				if err != nil {
@@ -564,7 +563,7 @@ func (m *Manager) copyObjects(ctx context.Context, source, target Client, source
 					mu.Unlock()
 				}
 			}
-		}()
+		})
 	}
 	cursor := ""
 scan:
@@ -615,9 +614,7 @@ func copyObject(ctx context.Context, source, target Client, sb, tb, key string) 
 	}
 	defer body.Close()
 	metadata := map[string]string{}
-	for k, v := range o.Metadata {
-		metadata[k] = v
-	}
+	maps.Copy(metadata, o.Metadata)
 	metadata["berth-source-etag"] = o.ETag
 	metadata["berth-source-modified"] = o.LastModified.UTC().Format(time.RFC3339Nano)
 	metadata["berth-source-size"] = strconv.FormatInt(o.Size, 10)

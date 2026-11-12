@@ -25,8 +25,8 @@ func TestBuildIntegration(t *testing.T) {
 		actions               bool
 		subscription          *bool
 	}{
-		{"ready", `{"events":["workflow_run"]}`, "jobs:\n  build:\n    uses: owner/trusted/.github/workflows/build.yml@deadbeef\n", 200, true, boolPtr(true)},
-		{"missing subscription", `{"events":["push"]}`, "jobs: {}", 200, false, boolPtr(false)},
+		{"ready", `{"events":["workflow_run"]}`, "jobs:\n  build:\n    uses: owner/trusted/.github/workflows/build.yml@deadbeef\n", 200, true, new(true)},
+		{"missing subscription", `{"events":["push"]}`, "jobs: {}", 200, false, new(false)},
 		{"unknown subscription", `{}`, "jobs: {}", 200, true, nil},
 		{"missing workflow", `{}`, "", 404, false, nil},
 		{"invalid YAML", `{}`, "jobs: [", 200, true, nil},
@@ -115,4 +115,6 @@ func TestBuildIntegration(t *testing.T) {
 		})
 	}
 }
-func boolPtr(v bool) *bool { return &v }
+
+//go:fix inline
+func boolPtr(v bool) *bool { return new(v) }

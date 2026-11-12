@@ -538,8 +538,7 @@ func probeHeadscale(ctx context.Context, base string) panelmove.MeshProbe {
 			out.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		} else {
 			out.Error = "no answer"
-			var uerr *url.Error
-			if errors.As(err, &uerr) {
+			if uerr, ok := errors.AsType[*url.Error](err); ok {
 				out.Error = uerr.Err.Error() // without the URL: the status is shown on the node page
 			}
 		}

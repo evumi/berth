@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -59,8 +60,7 @@ func newEdgeEnv(t *testing.T) *tenv {
 func (e *tenv) lastEdge(node, domainHost string) *agentpb.EdgeDeployment {
 	e.agents.mu.Lock()
 	defer e.agents.mu.Unlock()
-	for i := len(e.agents.log) - 1; i >= 0; i-- {
-		s := e.agents.log[i]
+	for _, s := range slices.Backward(e.agents.log) {
 		r := s.msg.GetRoutes()
 		if s.node != node || r == nil {
 			continue

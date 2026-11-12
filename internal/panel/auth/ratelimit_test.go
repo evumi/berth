@@ -23,7 +23,7 @@ func TestLoginBackoffPerPair(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
 	r := loginReq("203.0.113.9:1234", "")
-	for i := 0; i < loginFree; i++ {
+	for i := range loginFree {
 		if ok, _ := l.AllowLogin(r, "ada@x.io", false); !ok {
 			t.Fatalf("denied at %d", i)
 		}
@@ -46,7 +46,7 @@ func TestLoginBackoffPerPair(t *testing.T) {
 		t.Fatal("still limited after a successful login")
 	}
 	// quiet time forgets it too
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		l.AllowLogin(r, "bob@x.io", false)
 		now = now.Add(time.Minute)
 	}
@@ -62,7 +62,7 @@ func TestLoginBackoffPerPair(t *testing.T) {
 func TestLoginAttackerCannotLockOutOwner(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
-	for i := 0; i < loginEmailCap; i++ {
+	for i := range loginEmailCap {
 		r := loginReq(fmt.Sprintf("198.51.100.%d:1", i%50), "")
 		if ok, _ := l.AllowLogin(r, "victim@x.io", false); !ok {
 			t.Fatalf("attempt %d denied early", i)
@@ -91,9 +91,9 @@ func TestLoginIPv6RotationIsCapped(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
 	allowed := 0
-	for i := 0; i < 5000; i++ {
+	for i := range 5000 {
 		r := loginReq("[::1]:5555", fmt.Sprintf("2001:db8:1:2::%x", i+1))
-		for j := 0; j < loginFree; j++ {
+		for range loginFree {
 			if ok, _ := l.AllowLogin(r, "owner@x.io", false); ok {
 				allowed++
 			}
@@ -112,7 +112,7 @@ func TestLoginRotationAcrossBlocksIsCapped(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
 	allowed := 0
-	for i := 0; i < 5000; i++ {
+	for i := range 5000 {
 		var r *http.Request
 		if i%2 == 0 {
 			r = loginReq(fmt.Sprintf("10.%d.%d.%d:1", i/65536%256, i/256%256, i%256), "")
@@ -131,7 +131,7 @@ func TestLoginRotationAcrossBlocksIsCapped(t *testing.T) {
 	start := now
 	allowed = 0
 	for now.Sub(start) < loginCapWindow-time.Minute {
-		for i := 0; i < 200; i++ {
+		for i := range 200 {
 			if ok, _ := l.AllowLogin(loginReq(fmt.Sprintf("172.16.%d.1:1", i), ""), "owner@x.io", false); ok {
 				allowed++
 			}
@@ -149,8 +149,8 @@ func TestLoginOwnerDuringSustainedAttack(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
 	attack := func(rounds int) {
-		for k := 0; k < rounds; k++ {
-			for i := 0; i < 300; i++ {
+		for k := range rounds {
+			for i := range 300 {
 				l.AllowLogin(loginReq(fmt.Sprintf("10.%d.%d.1:1", k%200, i), ""), "owner@x.io", false)
 			}
 			now = now.Add(time.Second)
@@ -179,7 +179,7 @@ func TestLoginOwnerDuringSustainedAttack(t *testing.T) {
 		t.Fatalf("fresh browser still refused: %v", w)
 	}
 	// the known device is still subject to its own pair backoff
-	for i := 0; i < loginFree; i++ {
+	for range loginFree {
 		l.AllowLogin(owner, "owner@x.io", true)
 	}
 	if ok, _ := l.AllowLogin(owner, "owner@x.io", true); ok {
@@ -279,7 +279,7 @@ func TestParseTrustedProxies(t *testing.T) {
 func TestLoginKeyBehindProxy(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
-	for i := 0; i < loginFree+1; i++ {
+	for range loginFree + 1 {
 		l.AllowLogin(loginReq("127.0.0.1:5000", "203.0.113.66"), "victim@x.io", false)
 	}
 	if ok, _ := l.AllowLogin(loginReq("127.0.0.1:5000", "203.0.113.66"), "victim@x.io", false); ok {
@@ -314,7 +314,7 @@ func TestLimiterTablesAreBounded(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
 	l.SetMaxKeys(100)
-	for i := 0; i < 5000; i++ {
+	for i := range 5000 {
 		l.AllowLogin(loginReq(fmt.Sprintf("10.%d.%d.1:1", i/250, i%250), ""), fmt.Sprintf("u%d@x.io", i), false)
 		l.Allow(fmt.Sprintf("k%d", i))
 	}
@@ -339,7 +339,7 @@ func TestTrustedProxySource(t *testing.T) {
 	l := NewLoginLimiter(func() time.Time { return now })
 	ingress := netip.MustParsePrefix("100.64.0.2/32")
 	l.SetTrustedProxySource(func() []netip.Prefix { return []netip.Prefix{ingress} })
-	for i := 0; i < loginFree+1; i++ {
+	for range loginFree + 1 {
 		l.AllowLogin(loginReq("100.64.0.2:5000", "203.0.113.66"), "victim@x.io", false)
 	}
 	if ok, _ := l.AllowLogin(loginReq("100.64.0.2:5000", "203.0.113.66"), "victim@x.io", false); ok {

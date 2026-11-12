@@ -1,5 +1,7 @@
 package core
 
+import "slices"
+
 import "fmt"
 
 // MaxDeploymentRegions bounds Service.DeploymentRegions.
@@ -41,10 +43,8 @@ func InRegions(region string, regions []string) bool {
 	if len(regions) == 0 {
 		return true
 	}
-	for _, r := range regions {
-		if r == region {
-			return region != ""
-		}
+	if slices.Contains(regions, region) {
+		return region != ""
 	}
 	return false
 }

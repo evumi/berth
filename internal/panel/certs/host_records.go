@@ -282,9 +282,9 @@ func (a *sdkDNS) aRecords(ctx context.Context, zone, name string) ([]aRecord, er
 		return recs, nil
 	}
 	q := dnspod.NewDescribeRecordListRequest()
-	q.Domain = common.StringPtr(zone)
-	q.Subdomain = common.StringPtr(rr)
-	q.RecordType = common.StringPtr("A")
+	q.Domain = new(zone)
+	q.Subdomain = new(rr)
+	q.RecordType = new("A")
 	q.Limit = common.Uint64Ptr(100)
 	res, err := dnspod.DescribeRecordListWithContext(ctx, a.tencent, q)
 	var e *errorsdk.TencentCloudSDKError
@@ -318,11 +318,11 @@ func (a *sdkDNS) createA(ctx context.Context, zone, name, ip string) error {
 		return nil
 	}
 	q := dnspod.NewCreateRecordRequest()
-	q.Domain = common.StringPtr(zone)
-	q.SubDomain = common.StringPtr(rr)
-	q.RecordType = common.StringPtr("A")
-	q.RecordLine = common.StringPtr("默认")
-	q.Value = common.StringPtr(ip)
+	q.Domain = new(zone)
+	q.SubDomain = new(rr)
+	q.RecordType = new("A")
+	q.RecordLine = new("默认")
+	q.Value = new(ip)
 	q.TTL = common.Uint64Ptr(60)
 	if _, err := dnspod.CreateRecordWithContext(ctx, a.tencent, q); err != nil {
 		return errors.New("DNSPod A record creation failed")

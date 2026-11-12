@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -107,9 +108,7 @@ func (f *fakeHB) LastHeartbeat(string) (*agentpb.Heartbeat, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := map[string]int64{}
-	for k, v := range f.counts {
-		m[k] = v
-	}
+	maps.Copy(m, f.counts)
 	return &agentpb.Heartbeat{RouterRequests: m}, true
 }
 func (f *fakeHB) set(router string, n int64) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -73,9 +74,7 @@ func SharedLinkVariables(kind, prefix, host string, port int, c Credentials) map
 	if prefix == "" {
 		return vals
 	}
-	for k, v := range PrefixedLinkVariables(kind, prefix, host, port, c) {
-		vals[k] = v
-	}
+	maps.Copy(vals, PrefixedLinkVariables(kind, prefix, host, port, c))
 	if kind == "mongodb" {
 		// Restore the gateway's directConnection=true suffix PrefixedLinkVariables does not
 		// know about, on both the key it also set.

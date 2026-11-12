@@ -64,8 +64,7 @@ func authContext(ctx context.Context, h *http.Client) context.Context {
 
 // OAuth errors can contain raw provider bodies, so expose only the protocol error code.
 func safeAuthError(err error) error {
-	var r *oauth2.RetrieveError
-	if errors.As(err, &r) {
+	if r, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 		return fmt.Errorf("authorization failed (%s); run berth login again if your session expired", r.ErrorCode)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

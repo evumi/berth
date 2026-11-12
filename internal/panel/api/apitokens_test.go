@@ -170,7 +170,7 @@ func TestAPITokenQuota(t *testing.T) {
 	w := setupWorld(t, h)
 	base := "/orgs/" + w.orgA + "/projects/" + w.project + "/api-tokens"
 	body := map[string]any{"name": "x", "environment_id": w.prod, "permissions": []string{"queues:send"}}
-	for i := 0; i < maxAPITokensPerProject; i++ {
+	for range maxAPITokensPerProject {
 		w.owner.must(201, "POST", base, body, nil)
 	}
 	if r := w.owner.do("POST", base, body); r.status != 429 || r.errCode() != "quota_exceeded" {

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -110,8 +111,8 @@ func syncTree(dir string) error {
 	}); err != nil {
 		return err
 	}
-	for i := len(dirs) - 1; i >= 0; i-- {
-		if err := syncDir(dirs[i]); err != nil {
+	for _, dir := range slices.Backward(dirs) {
+		if err := syncDir(dir); err != nil {
 			return err
 		}
 	}
@@ -168,7 +169,7 @@ func Create(ctx context.Context, dataDir, output string, key []byte, version str
 	defer os.RemoveAll(stage)
 	for _, p := range paths {
 		parent := dataDir
-		for _, part := range strings.Split(p, "/") {
+		for part := range strings.SplitSeq(p, "/") {
 			parent = filepath.Join(parent, part)
 			if st, e := os.Lstat(parent); e == nil && st.Mode()&os.ModeSymlink != 0 {
 				return m, errors.New("symlinks are not allowed in recovery material")

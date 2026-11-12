@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -189,8 +190,7 @@ func (n *Notifier) tg(ctx context.Context, api, method string, body map[string]a
 			return nil, err
 		}
 		te := &tgError{err: err, desc: truncRunes(r.Description, 200)}
-		var p permanent
-		if errors.As(err, &p) {
+		if _, ok := errors.AsType[permanent](err); ok {
 			return nil, permanent{te}
 		}
 		return nil, te
@@ -260,8 +260,7 @@ func (n *Notifier) sendTelegram(ctx context.Context, c store.NotificationChannel
 			n.log.Warn("telegram start card not sent", "org", e.OrgID, "channel", c.ID, "err", err)
 			return nil
 		}
-		var p permanent
-		if !errors.As(err, &p) {
+		if _, ok := errors.AsType[permanent](err); !ok {
 			return err // retried as a widget
 		}
 		// Refused for good (an older Bot API, a chat that is not private after all): text.
@@ -287,21 +286,17 @@ func (n *Notifier) editCard(ctx context.Context, api string, m *store.Notificati
 	target := map[string]any{"chat_id": m.ChatID, "message_id": m.MessageID}
 	with := func(k, v string) map[string]any {
 		b := map[string]any{k: v}
-		for kk, vv := range target {
-			b[kk] = vv
-		}
+		maps.Copy(b, target)
 		return b
 	}
 	if _, err := n.tg(ctx, api, "editMessageWidgetData", with("public_data", data)); err != nil && !notModified(err) {
-		var p permanent
-		if errors.As(err, &p) {
+		if _, ok := errors.AsType[permanent](err); ok {
 			return false, nil
 		}
 		return false, err
 	}
 	if _, err := n.tg(ctx, api, "editMessageCaption", with("caption", capt)); err != nil && !notModified(err) {
-		var p permanent
-		if !errors.As(err, &p) {
+		if _, ok := errors.AsType[permanent](err); !ok {
 			return false, err
 		}
 		// The card itself changed; an old caption is not worth a second card.

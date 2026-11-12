@@ -26,7 +26,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -755,7 +755,7 @@ func (s *Server) userInstallations(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, id)
 		}
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	list := []map[string]any{}
 	for _, id := range ids {
 		list = append(list, s.installationJSON(id, s.installs[id]))
@@ -801,12 +801,7 @@ func (s *Server) repoID(fullName string) int64 {
 }
 
 func contains(l []int64, v int64) bool {
-	for _, x := range l {
-		if x == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(l, v)
 }
 
 func id64(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }

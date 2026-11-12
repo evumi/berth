@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -250,12 +251,8 @@ func (r *Runtime) EnsureNetwork(ctx context.Context, req *agentpb.EnsureNetwork)
 		return err
 	}
 	labels := map[string]string{}
-	for k, v := range req.GetLabels() {
-		labels[k] = v
-	}
-	for k, v := range r.extra {
-		labels[k] = v
-	}
+	maps.Copy(labels, req.GetLabels())
+	maps.Copy(labels, r.extra)
 	labels[LabelManaged] = "1"
 	_, err := r.cli.NetworkCreate(ctx, name, client.NetworkCreateOptions{
 		Driver:   "bridge",
@@ -409,9 +406,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 			pinBackendPort(&opts, cp, hostPorts[i])
 		}
 	}
-	for k, v := range r.extra {
-		opts.Config.Labels[k] = v
-	}
+	maps.Copy(opts.Config.Labels, r.extra)
 	res, err := r.cli.ContainerCreate(ctx, opts)
 	if cerrdefs.IsConflict(err) {
 		// name taken: ours (lost cache) or a foreign container
@@ -606,7 +601,7 @@ func (r *Runtime) VerifyImageWriter(ctx context.Context, image, writer string) e
 
 // ListsWriter reports whether a WriterLabel value names writer.
 func ListsWriter(label, writer string) bool {
-	for _, w := range strings.Split(label, ",") {
+	for w := range strings.SplitSeq(label, ",") {
 		if strings.TrimSpace(w) == writer {
 			return true
 		}

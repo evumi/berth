@@ -29,7 +29,7 @@ import (
 func TestExternalDirectRouteBlockedDind(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
-	host, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	host, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}

@@ -76,7 +76,7 @@ func cachedRecoveryS3(t *testing.T, cli *client.Client) (string, string) {
 
 func recoveryS3Server(t *testing.T) (*minio.Client, Target) {
 	t.Helper()
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	must(t, err)
 	t.Cleanup(func() { _ = cli.Close() })
 	image, kind := cachedRecoveryS3(t, cli)

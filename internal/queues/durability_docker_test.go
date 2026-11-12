@@ -23,7 +23,7 @@ import (
 func durableValkey(t *testing.T, diskLimit bool) (conn, func() conn) {
 	t.Helper()
 	ctx := context.Background()
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +152,7 @@ func TestQueueLocalAOFRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, line := range strings.Split(string(r[0].GetStr()), "\n") {
+		for line := range strings.SplitSeq(string(r[0].GetStr()), "\n") {
 			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "master_repl_offset:"); ok {
 				n, _ := strconv.ParseInt(v, 10, 64)
 				return n
@@ -195,7 +195,7 @@ func TestQueueAOFFullDiskRefusesSuccess(t *testing.T) {
 	ctx := context.Background()
 	d := Def{Env: "full", Name: "jobs"}
 	var got error
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		_, _, got = Publish(ctx, c, d, New{ID: "msg_" + strconv.Itoa(i), Sealed: []byte(strings.Repeat("x", 128<<10))}, time.Now(), 100)
 		if got != nil {
 			break

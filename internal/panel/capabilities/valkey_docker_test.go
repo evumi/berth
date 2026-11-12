@@ -239,7 +239,7 @@ func newRig(t *testing.T) *rig { return newRigOn(t, dindName, httpAddr, grpcPort
 func newRigOn(t *testing.T, name, httpAddr, grpcPort string) *rig {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	t.Cleanup(cancel)
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}

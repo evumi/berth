@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -129,9 +130,7 @@ func do(ctx context.Context, c HTTPClient, method, u string, hdr http.Header, bo
 	if err != nil {
 		return 0, nil, err
 	}
-	for k, v := range hdr {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, hdr)
 	resp, err := c.Do(req)
 	if err != nil {
 		return 0, nil, err

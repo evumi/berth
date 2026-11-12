@@ -87,7 +87,7 @@ func TestPackWorkerDirLimits(t *testing.T) {
 		}
 		// Ensure 129 distinct paths.
 		files = map[string]string{}
-		for i := 0; i < 129; i++ {
+		for i := range 129 {
 			files[filepath.ToSlash(filepath.Join("d", "f"+itoa(i)+".js"))] = "1"
 		}
 		dir := writeTree(t, files)

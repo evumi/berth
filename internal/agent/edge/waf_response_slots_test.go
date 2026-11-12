@@ -107,7 +107,7 @@ func TestWAFResponseOverflowFailOpen(t *testing.T) {
 	srv, e := responseHost(t, f, false)
 	var releases []func()
 	var first *http.Request
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		r, release, ok, _ := begin(srv, e)
 		if !ok {
 			t.Fatalf("request %d refused", i)

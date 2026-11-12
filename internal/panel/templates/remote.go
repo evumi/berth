@@ -207,8 +207,7 @@ func (r *Remote) get(ctx context.Context, u *url.URL, limit int64, timeout time.
 	req.Header.Set("Accept", "application/json")
 	resp, err := r.client.Do(req)
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
+		if ue, ok := errors.AsType[*url.Error](err); ok {
 			return nil, fmt.Errorf("%s: %w", ue.Op, ue.Err)
 		}
 		return nil, err

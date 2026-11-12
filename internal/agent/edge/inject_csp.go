@@ -29,7 +29,7 @@ func cspAllowsDirect(h http.Header, a *analyticsSnippet, page string) bool {
 // the injected script, so they never match.
 func cspAllows(h http.Header, script, api *url.URL, page string) bool {
 	for _, v := range h.Values("Content-Security-Policy") {
-		for _, policy := range strings.Split(v, ",") {
+		for policy := range strings.SplitSeq(v, ",") {
 			d := parseCSP(policy)
 			if srcs, ok := lookupDirective(d, "script-src-elem", "script-src", "default-src"); ok && !sourcesMatch(srcs, script, page) {
 				return false
@@ -45,7 +45,7 @@ func cspAllows(h http.Header, script, api *url.URL, page string) bool {
 // parseCSP maps each directive to its source list. The first occurrence wins, as in browsers.
 func parseCSP(policy string) map[string][]string {
 	d := map[string][]string{}
-	for _, part := range strings.Split(policy, ";") {
+	for part := range strings.SplitSeq(policy, ";") {
 		f := strings.Fields(part)
 		if len(f) == 0 {
 			continue

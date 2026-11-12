@@ -377,8 +377,7 @@ func TestGitFetchFailureLeavesNothing(t *testing.T) {
 			st, org, p, _, in := gitSetup(t)
 			in.Fetcher = f
 			_, err := in.Install(ctx, org, p.ID, "", gitFixture(), map[string]string{"INPUT": "x"}, false, nil)
-			var fe *FetchError
-			if !errors.As(err, &fe) {
+			if _, ok := errors.AsType[*FetchError](err); !ok {
 				t.Fatalf("want a FetchError, got %v", err)
 			}
 			services, _ := st.Org(org).Services(ctx, p.ID)

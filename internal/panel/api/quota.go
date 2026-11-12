@@ -73,8 +73,7 @@ func lockQuota(orgID string) func() { return quotapkg.Lock(orgID) }
 
 // quotaError turns a quota violation into the API error with its explanation.
 func quotaError(err error) error {
-	var qe *quotapkg.Error
-	if errors.As(err, &qe) {
+	if qe, ok := errors.AsType[*quotapkg.Error](err); ok {
 		return quota(qe.Msg)
 	}
 	return err

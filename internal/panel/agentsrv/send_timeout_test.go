@@ -31,10 +31,10 @@ func TestSendTimeoutTearsDownStuckStream(t *testing.T) {
 
 	start := time.Now()
 	errs := make(chan error, 2)
-	for i := 0; i < 2; i++ { // the second send queues behind the stuck first one
+	for range 2 { // the second send queues behind the stuck first one
 		go func() { errs <- c.send(&agentpb.PanelMessage{RequestId: "r"}) }()
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		select {
 		case err := <-errs:
 			if err == nil {

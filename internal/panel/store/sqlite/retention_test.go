@@ -207,7 +207,7 @@ func TestDeploymentPage(t *testing.T) {
 	svc, _ := seedDeps(t, db, g, time.Now(), nil)
 	base := time.Now().Add(-time.Hour).UTC()
 	// 24 deployments; pairs share a created_at so the cursor must break ties.
-	for i := 0; i < 24; i++ {
+	for i := range 24 {
 		env := g.prod.ID
 		if i%3 == 0 {
 			env = g.preview.ID

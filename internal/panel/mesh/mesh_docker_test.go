@@ -222,7 +222,7 @@ func (a *containerAgents) Send(ctx context.Context, nodeID string, cmd *agentpb.
 	}
 	var ip string
 	var err error
-	for i := 0; i < 40; i++ {
+	for range 40 {
 		if ip, err = joiner.MeshIP(ctx); err == nil {
 			break
 		}
@@ -302,7 +302,7 @@ func TestHeadscaleMeshDocker(t *testing.T) {
 	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "headscale"}}}
 
 	var apiKey string
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		out, code, _ := d.exec(ctx, hs.ID, "headscale", "apikeys", "create", "--expiration", "1h")
 		if code == 0 {
 			lines := strings.Fields(out)

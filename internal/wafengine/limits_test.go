@@ -3,6 +3,7 @@ package wafengine
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -44,7 +45,7 @@ func inspect(t *testing.T, e *Engine, r wafwire.Request) wafwire.Verdict {
 
 func padded(n int, last string) string {
 	var b strings.Builder
-	for i := 0; i < n; i++ {
+	for i := range n {
 		fmt.Fprintf(&b, "p%d=1&", i)
 	}
 	return b.String() + last
@@ -111,9 +112,7 @@ func TestTruncatedBodyIsNotRefusedForItsSize(t *testing.T) {
 	cut := []byte(`{"items":[` + strings.Repeat(item, 400)) // no closing brackets: cut mid-document
 	req := func(truncated bool, hdr http.Header) wafwire.Request {
 		h := http.Header{"Content-Type": {"application/json"}, "Content-Length": {"200000"}}
-		for k, v := range hdr {
-			h[k] = v
-		}
+		maps.Copy(h, hdr)
 		return wafwire.Request{ProfileID: p.ID, URI: "/api/import", Method: "POST", Body: cut, Truncated: truncated, Headers: h}
 	}
 	if v := inspect(t, e, req(true, nil)); v.Action != "allow" {
@@ -144,7 +143,7 @@ func TestTruncatedBodyIsNotRefusedForItsSize(t *testing.T) {
 func TestRequestsBeyondTheEngineLimitsAreRefused(t *testing.T) {
 	attack := "/api/items?id=" + url.QueryEscape("1' OR '1'='1")
 	many := http.Header{}
-	for i := 0; i < 101; i++ {
+	for i := range 101 {
 		many[fmt.Sprintf("X-Pad-%d", i)] = []string{"1"}
 	}
 	for name, r := range map[string]wafwire.Request{
@@ -166,7 +165,7 @@ func TestRequestsBeyondTheEngineLimitsAreRefused(t *testing.T) {
 	// At the limits a request is inspected as any other.
 	e, p := limitsEngine(t, true)
 	hundred := http.Header{}
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		hundred[fmt.Sprintf("X-Pad-%d", i)] = []string{"1"}
 	}
 	if v := inspect(t, e, wafwire.Request{ProfileID: p.ID, URI: "/api/items?page=2", Headers: hundred}); v.Action != "allow" {

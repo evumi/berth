@@ -142,7 +142,7 @@ func redirect(s string) bool {
 	}
 	// Decode every escape layer to reject encoded header/control and authority tricks.
 	decoded := s
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		next, err := url.PathUnescape(decoded)
 		if err != nil {
 			return false
@@ -239,7 +239,7 @@ func gitRef(s string) bool {
 	if len(s) > 255 || !text(s, 255, false) || strings.HasPrefix(s, "-") || strings.ContainsAny(s, " ~^:?*[\\") || strings.Contains(s, "..") || strings.Contains(s, "@{") || s == "@" {
 		return false
 	}
-	for _, part := range strings.Split(s, "/") {
+	for part := range strings.SplitSeq(s, "/") {
 		if part == "" || strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".") || strings.HasSuffix(part, ".lock") {
 			return false
 		}

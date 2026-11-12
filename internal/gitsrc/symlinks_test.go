@@ -16,7 +16,7 @@ import (
 func TestCheckSymlinksPathologicalShapesAreFast(t *testing.T) {
 	long := map[string]string{}
 	target := strings.TrimSuffix(strings.Repeat("x/", 2047), "/")
-	for i := 0; i < maxSymlinks; i++ {
+	for i := range maxSymlinks {
 		long[fmt.Sprintf("l%d", i)] = target
 	}
 
@@ -35,7 +35,7 @@ func TestCheckSymlinksPathologicalShapesAreFast(t *testing.T) {
 	// Within the per-link limits, but together over the tree budget.
 	wide := map[string]string{}
 	t255 := strings.TrimSuffix(strings.Repeat("y/", maxSymlinkComponents-1), "/")
-	for i := 0; i < maxSymlinks; i++ {
+	for i := range maxSymlinks {
 		wide[fmt.Sprintf("d%d/l", i)] = t255
 	}
 
@@ -44,7 +44,7 @@ func TestCheckSymlinksPathologicalShapesAreFast(t *testing.T) {
 	for i := 1; i < maxSymlinkHops; i++ {
 		deep[fmt.Sprintf("c%d", i)] = fmt.Sprintf("c%d/%s", i-1, strings.TrimSuffix(strings.Repeat("w/../", 100), "/"))
 	}
-	for i := 0; i < 5000; i++ {
+	for i := range 5000 {
 		deep[fmt.Sprintf("u%d", i)] = fmt.Sprintf("c%d/q", maxSymlinkHops-1)
 	}
 
@@ -79,7 +79,7 @@ func TestCheckSymlinksPathologicalShapesAreFast(t *testing.T) {
 func TestCheckSymlinksHonoursContext(t *testing.T) {
 	links := map[string]string{}
 	t255 := strings.TrimSuffix(strings.Repeat("y/", maxSymlinkComponents-1), "/")
-	for i := 0; i < maxSymlinks; i++ {
+	for i := range maxSymlinks {
 		links[fmt.Sprintf("d%d/l", i)] = t255
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -91,7 +91,7 @@ func TestCheckSymlinksHonoursContext(t *testing.T) {
 
 func TestSymlinkHopLimit(t *testing.T) {
 	links := map[string]string{}
-	for i := 0; i < 41; i++ {
+	for i := range 41 {
 		links[fmt.Sprintf("h%d", i)] = fmt.Sprintf("h%d", i+1)
 	}
 	links["h41"] = "."
@@ -147,7 +147,7 @@ func TestSymlinkResolverMatchesReference(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
 	names := []string{"l1", "l2", "a/l1", "a/l3", "a/b/l2", "c/l4"}
 	parts := []string{"..", ".", "a", "b", "c", "l1", "l2", "l3", "l4", "x", ""}
-	for iter := 0; iter < 20000; iter++ {
+	for range 20000 {
 		links := map[string]string{}
 		for _, n := range names {
 			if rng.Intn(2) == 0 {
@@ -155,7 +155,7 @@ func TestSymlinkResolverMatchesReference(t *testing.T) {
 			}
 			k := 1 + rng.Intn(6)
 			var p []string
-			for j := 0; j < k; j++ {
+			for range k {
 				p = append(p, parts[rng.Intn(len(parts))])
 			}
 			links[n] = strings.Join(p, "/")

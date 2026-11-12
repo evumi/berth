@@ -350,7 +350,6 @@ func (m *Manager) sync(ctx context.Context) {
 	eg := &errgroup.Group{}
 	eg.SetLimit(sendConcurrency)
 	for _, n := range v.Nodes {
-		n := n
 		if !m.c.Agents.Connected(n.Node) || !m.c.Agents.Capabilities(n.Node).GeoRouting {
 			continue
 		}

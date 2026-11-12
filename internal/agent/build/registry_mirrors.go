@@ -98,7 +98,7 @@ func buildkitMirrorConfig(dockerHub, ghcr []string) ([]byte, string, error) {
 				} else if strings.HasSuffix(u.Host, ":") {
 					valid = false
 				}
-				for _, segment := range strings.Split(u.Path, "/") {
+				for segment := range strings.SplitSeq(u.Path, "/") {
 					if segment == "." || segment == ".." {
 						valid = false
 					}

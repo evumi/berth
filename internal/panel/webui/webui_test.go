@@ -143,7 +143,7 @@ func TestStyleNonce(t *testing.T) {
 	h := New(fstest.MapFS{"_shell.html": {Data: []byte(shell)}, "favicon.svg": {Data: []byte("<svg/>")}})
 	nonceRe := regexp.MustCompile(`style-src 'self' 'nonce-([A-Za-z0-9+/=_-]+)'`)
 	seen := map[string]bool{}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", "/o/org_1", nil))
 		m := nonceRe.FindStringSubmatch(rec.Header().Get("Content-Security-Policy"))

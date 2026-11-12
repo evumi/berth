@@ -283,7 +283,7 @@ func (m *meshNode) join(ctx context.Context, req *agentpb.JoinMesh, hostname str
 	var ip string
 	var err error
 	// tailscaled may need a moment after `up` returns to report its address.
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		if ip, err = m.joiner.MeshIP(ctx); err == nil {
 			break
 		}

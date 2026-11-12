@@ -129,7 +129,7 @@ func TestStreamMatchesRedact(t *testing.T) {
 		x ^= x << 5
 		return int(x % uint32(n))
 	}
-	for i := 0; i < 500; i++ {
+	for range 500 {
 		var in strings.Builder
 		for j := next(60); j >= 0; j-- {
 			in.WriteString(pieces[next(len(pieces))])

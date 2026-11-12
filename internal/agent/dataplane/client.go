@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -415,9 +416,7 @@ func (c *Client) ApplyDNS(nets map[string]vipdns.Network) error {
 // SetLocal replaces the local backend map (eastwest.LocalBackends' changes).
 func (c *Client) SetLocal(m map[netip.AddrPort]netip.AddrPort) error {
 	cp := make(map[netip.AddrPort]netip.AddrPort, len(m))
-	for k, v := range m {
-		cp[k] = v
-	}
+	maps.Copy(cp, m)
 	return c.set(func(a *ApplyRequest) { a.Local = &cp })
 }
 

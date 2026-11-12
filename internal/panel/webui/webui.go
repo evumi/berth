@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -207,12 +208,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func isShell(name string) bool {
-	for _, s := range shellNames {
-		if name == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(shellNames, name)
 }
 
 func (h *handler) setSecurityHeaders(w http.ResponseWriter, r *http.Request, nonce string) {

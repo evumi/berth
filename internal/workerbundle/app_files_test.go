@@ -17,7 +17,7 @@ func TestValidateApp(t *testing.T) {
 		many[strings.Repeat("a", 1+i%200)+"/"+string(rune('a'+i%26))+strings.Repeat("b", i/26)] = ""
 	}
 	big := map[string]string{}
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		big[string(rune('a'+i))] = strings.Repeat("x", MaxAppFileBytes)
 	}
 	cases := map[string]map[string]string{

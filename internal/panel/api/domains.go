@@ -51,7 +51,7 @@ func (s *server) ensureGeneratedDomain(ctx context.Context, os store.OrgStore, s
 	if err != nil {
 		return false, err
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		h := host
 		if attempt > 0 {
 			// Another org's slug combination can collide; disambiguate the first label.

@@ -605,7 +605,7 @@ func (m *Manager) Replay(ctx context.Context, orgID, projectID, envID, name stri
 		return 0, err
 	}
 	total := 0
-	for i := 0; i < 100; i++ { // all: 1000 per call
+	for range 100 { // all: 1000 per call
 		n, err := queues.Replay(ctx, ex, sc.def(q), m.now(), all, ids...)
 		total += n
 		if err != nil {
@@ -628,7 +628,7 @@ func (m *Manager) Purge(ctx context.Context, orgID, projectID, envID, name strin
 		return 0, err
 	}
 	total := 0
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		n, err := queues.Purge(ctx, ex, sc.def(q), all, ids...)
 		total += n
 		if err != nil {

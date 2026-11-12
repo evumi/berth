@@ -59,14 +59,12 @@ func TestSlowBodiesDoNotHoldInspectionSlots(t *testing.T) {
 	// More slow uploads than the engine has slots (capacity 1), none of them finishing.
 	var writers []*io.PipeWriter
 	var wg sync.WaitGroup
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		pr, pw := io.Pipe()
 		writers = append(writers, pw)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			srv.inspectWAF(httptest.NewRecorder(), httptest.NewRequest("POST", "http://example.com/upload", pr), host, "slow")
-		}()
+		})
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for srv.wafBuffering.Load() < 4 && time.Now().Before(deadline) {

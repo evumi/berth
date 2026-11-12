@@ -287,9 +287,7 @@ func TestRegressionDocker(t *testing.T) {
 		limit := regTiming.UserTimeout + 3*time.Second
 		var wg sync.WaitGroup
 		for _, ch := range chans {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				err := lab.WaitFor(ctx, limit, func() error {
 					n, err := e.cl.NumSub(ctx, master, ch)
 					if err == nil && n != 0 {
@@ -302,7 +300,7 @@ func TestRegressionDocker(t *testing.T) {
 					return
 				}
 				t.Logf("new path: %s subscriber cut without FIN; master dropped it after %v", ch, time.Since(start).Round(10*time.Millisecond))
-			}()
+			})
 		}
 		wg.Wait()
 	})
@@ -330,9 +328,7 @@ func TestRegressionDocker(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		for _, s := range ss {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				d, err := regClosedAfter(s.c, start, 5*time.Second)
 				if regIsTimeout(err) {
 					t.Errorf("route %s: session on the old primary still open after 5s", s.route)
@@ -342,12 +338,10 @@ func TestRegressionDocker(t *testing.T) {
 				if d > 1500*time.Millisecond {
 					t.Errorf("route %s: closed after %v, want about a probe interval", s.route, d)
 				}
-			}()
+			})
 		}
 		for name, a := range e.routes {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				err := lab.WaitFor(ctx, 10*time.Second, func() error {
 					id, role, err := lab.RunIDVia(ctx, a.String(), regPassword, time.Second)
 					if err == nil && (id != newID || role != "master") {
@@ -360,7 +354,7 @@ func TestRegressionDocker(t *testing.T) {
 					return
 				}
 				t.Logf("route %s: first connection to the new master (ROLE master) after %v", name, time.Since(start).Round(time.Millisecond))
-			}()
+			})
 		}
 		wg.Wait()
 		if err := e.cl.WaitSettled(ctx, to); err != nil {

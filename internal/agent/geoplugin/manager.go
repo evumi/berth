@@ -98,8 +98,7 @@ func classifyLoadError(err error) string {
 	if err == nil {
 		return ""
 	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if _, ok := errors.AsType[*net.DNSError](err); ok {
 		return "dns"
 	}
 	var certVerify *tls.CertificateVerificationError
@@ -262,8 +261,7 @@ func (m *Manager) Set(enabled bool, version, revision string) error {
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.cancel = cancel
 	m.status = core.GeoStatus{State: "downloading", Version: version, Revision: revision}
-	m.wg.Add(1)
-	go func() { defer m.wg.Done(); m.load(ctx, gen) }()
+	m.wg.Go(func() { ; m.load(ctx, gen) })
 	return nil
 }
 func (m *Manager) Status() core.GeoStatus { m.mu.RLock(); defer m.mu.RUnlock(); return m.status }

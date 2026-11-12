@@ -31,7 +31,7 @@ func (d *DB) backfillEnvironmentDNS(ctx context.Context) error {
 	}
 	for _, e := range pending {
 		assigned := false
-		for attempt := 0; attempt < 32; attempt++ {
+		for range 32 {
 			res, err := d.q.ExecContext(ctx, `UPDATE OR IGNORE environments SET dns_code = ? WHERE org_id = ? AND id = ? AND dns_code = ''`, ids.Random(6), e.org, e.id)
 			if err != nil {
 				return err

@@ -101,7 +101,7 @@ type Cluster struct {
 // creates the probe user on each.
 func (l *Lab) StartCluster(ctx context.Context, net Net, slug string, n int, password, probePW string) (*Cluster, error) {
 	c := &Cluster{Slug: slug, Password: password, ProbePW: probePW}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		cmd := []string{"redis-server", "--requirepass", password, "--masterauth", password, "--save", "", "--appendonly", "no"}
 		if i > 0 {
 			cmd = append(cmd, "--replicaof", slug+"--m0", "6379")
@@ -150,7 +150,7 @@ func (c *Cluster) Info(ctx context.Context, m *Ctr, section string) (string, err
 
 // InfoField extracts "key:value" from an INFO text.
 func InfoField(info, key string) string {
-	for _, l := range strings.Split(info, "\r\n") {
+	for l := range strings.SplitSeq(info, "\r\n") {
 		if v, ok := strings.CutPrefix(l, key+":"); ok {
 			return v
 		}

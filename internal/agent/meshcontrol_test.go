@@ -102,7 +102,7 @@ func relisten(t *testing.T, old *countingListener) *countingListener {
 	t.Helper()
 	var ln net.Listener
 	var err error
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if ln, err = net.Listen("tcp", old.Addr().String()); err == nil {
 			return &countingListener{Listener: ln}
 		}

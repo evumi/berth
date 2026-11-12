@@ -263,8 +263,7 @@ func normalizeService(s *core.Service) error {
 		return invalid("source.type", "source.type must be git or image")
 	}
 	if err := duckdb.Normalize(s); err != nil {
-		var ie *duckdb.InvalidError
-		if errors.As(err, &ie) {
+		if ie, ok := errors.AsType[*duckdb.InvalidError](err); ok {
 			return invalid(ie.Field, ie.Message)
 		}
 		return err

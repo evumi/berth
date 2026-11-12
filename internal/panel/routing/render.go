@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"regexp"
@@ -432,9 +433,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		// Without the relay: a failover chain in list order, never a balancer. Two healthy
 		// panels are two SQLite writers, so a standby takes requests only while every
 		// backend before it is down (the relay's pick, in Traefik's terms).
-		for name, sv := range panelFailoverChain(backends) {
-			d.HTTP.Services[name] = sv
-		}
+		maps.Copy(d.HTTP.Services, panelFailoverChain(backends))
 	default:
 		d.HTTP.Services[panelService] = service{LoadBalancer: &loadBalancer{
 			Servers: []server{{URL: opt.PanelBackend}}, PassHostHeader: true,

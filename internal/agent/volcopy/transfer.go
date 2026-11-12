@@ -217,7 +217,7 @@ func copyArchive(dst io.Writer, src io.Reader, dockerRoot bool) error {
 		}
 		// Device nodes and FIFOs are not portable volume data and need no place in helpers.
 		switch h.Typeflag {
-		case tar.TypeReg, tar.TypeRegA, tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
+		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
 		default:
 			return errors.New("unsupported volume archive entry")
 		}
@@ -269,8 +269,8 @@ func archiveName(name, prefix string) (string, error) {
 	if prefix != "" {
 		if name == prefix {
 			name = "."
-		} else if strings.HasPrefix(name, prefix+"/") {
-			name = strings.TrimPrefix(name, prefix+"/")
+		} else if after, ok := strings.CutPrefix(name, prefix+"/"); ok {
+			name = after
 		} else {
 			return "", errors.New("invalid volume archive root")
 		}

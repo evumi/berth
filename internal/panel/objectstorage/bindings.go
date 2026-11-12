@@ -222,9 +222,7 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 			if err != nil {
 				return nil, err
 			}
-			for k, val := range peers {
-				v.Env[k] = val
-			}
+			maps.Copy(v.Env, peers)
 			v.Redact = append(v.Redact, redact...)
 		}
 		v.Env["VAULTS3_ACCESS_KEY"] = c.AccessKey
@@ -269,9 +267,7 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		if v.Env == nil {
 			v.Env = map[string]string{}
 		}
-		for k, val := range map[string]string{"BERTH_S3_BINDING_ID": r.ID, "BERTH_S3_PERMISSION": r.Permission, "BERTH_S3_ENDPOINT": "https://" + host, "BERTH_S3_REGION": Region, "BERTH_S3_BUCKET": b.Name, "BERTH_S3_ACCESS_KEY_ID": c.AccessKey, "BERTH_S3_SECRET_ACCESS_KEY": c.SecretKey, "BERTH_S3_FORCE_PATH_STYLE": "true"} {
-			v.Env[k] = val
-		}
+		maps.Copy(v.Env, map[string]string{"BERTH_S3_BINDING_ID": r.ID, "BERTH_S3_PERMISSION": r.Permission, "BERTH_S3_ENDPOINT": "https://" + host, "BERTH_S3_REGION": Region, "BERTH_S3_BUCKET": b.Name, "BERTH_S3_ACCESS_KEY_ID": c.AccessKey, "BERTH_S3_SECRET_ACCESS_KEY": c.SecretKey, "BERTH_S3_FORCE_PATH_STYLE": "true"})
 		v.Redact = append(v.Redact, c.AccessKey, c.SecretKey)
 		if svc.DuckDB != nil && svc.DuckDB.Storage == core.DuckDBStorageR2 {
 			// Bucket scope may be shared across previews, while each deployment keeps its own data prefix.

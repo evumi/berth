@@ -172,7 +172,8 @@ func newManager(t *testing.T, st store.Store, pool *x509.CertPool, mod func(*Con
 	return m, cancel
 }
 
-func ptr(s string) *string { return &s }
+//go:fix inline
+func ptr(s string) *string { return new(s) }
 
 func waitFor(t *testing.T, what string, ok func() bool) {
 	t.Helper()
@@ -192,7 +193,7 @@ func TestHTTPExportPayload(t *testing.T) {
 	rcv := newReceiver(t)
 	m, _ := newManager(t, st, rcv.pool(), nil)
 	v, err := m.Create(ctx, st.Org(e.org), Input{Name: "otel", Endpoint: rcv.srv.URL, IncludeBuildLogs: true,
-		Headers: []HeaderInput{{Name: "Authorization", Value: ptr("Bearer s3cr3t-token-value")}}}, "usr")
+		Headers: []HeaderInput{{Name: "Authorization", Value: new("Bearer s3cr3t-token-value")}}}, "usr")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +490,7 @@ func TestCRUDHeadersNeverReturnedAndOriginBinding(t *testing.T) {
 	rcv := newReceiver(t)
 	m, _ := newManager(t, st, rcv.pool(), nil)
 	v, err := m.Create(ctx, st.Org(a.org), Input{Name: "otel", Endpoint: rcv.srv.URL,
-		Headers: []HeaderInput{{Name: "X-Api-Key", Value: ptr("key-1234567890abcdef")}, {Name: "X-Scope", Value: ptr("tenant-a")}}}, "usr")
+		Headers: []HeaderInput{{Name: "X-Api-Key", Value: new("key-1234567890abcdef")}, {Name: "X-Scope", Value: new("tenant-a")}}}, "usr")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -497,9 +498,9 @@ func TestCRUDHeadersNeverReturnedAndOriginBinding(t *testing.T) {
 	var ie *InputError
 	for _, in := range []Input{
 		{Name: "", Endpoint: rcv.srv.URL},
-		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "Host", Value: ptr("x")}}},
-		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "X-A", Value: ptr("a\r\nInjected: 1")}}},
-		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "X-A", Value: ptr("1")}, {Name: "x-a", Value: ptr("2")}}},
+		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "Host", Value: new("x")}}},
+		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "X-A", Value: new("a\r\nInjected: 1")}}},
+		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "X-A", Value: new("1")}, {Name: "x-a", Value: new("2")}}},
 		{Name: "h", Endpoint: rcv.srv.URL, Headers: []HeaderInput{{Name: "X-A"}}},
 	} {
 		if _, err := m.Create(ctx, st.Org(a.org), in, "usr"); !errors.As(err, &ie) {
@@ -597,7 +598,7 @@ func TestGRPCExport(t *testing.T) {
 	defer srv.Stop()
 	m, _ := newManager(t, st, pool, nil)
 	v, err := m.Create(ctx, st.Org(e.org), Input{Name: "grpc", Protocol: "grpc", Endpoint: "https://" + lis.Addr().String(),
-		Headers: []HeaderInput{{Name: "Authorization", Value: ptr("Bearer grpc-token")}}}, "usr")
+		Headers: []HeaderInput{{Name: "Authorization", Value: new("Bearer grpc-token")}}}, "usr")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -910,7 +911,7 @@ func TestReconcileDoesNotBlockPublishing(t *testing.T) {
 	close(box.release)
 	m, _ := newManager(t, st, rcv.pool(), func(c *Config) { c.Box = box })
 	v, err := m.Create(ctx, st.Org(e.org), Input{Name: "otel", Endpoint: rcv.srv.URL,
-		Headers: []HeaderInput{{Name: "Authorization", Value: ptr("Bearer x")}}}, "usr")
+		Headers: []HeaderInput{{Name: "Authorization", Value: new("Bearer x")}}}, "usr")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -921,7 +922,7 @@ func TestReconcileDoesNotBlockPublishing(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := m.Update(ctx, st.Org(e.org), v.ID, Input{Name: "renamed", Endpoint: rcv.srv.URL,
-			Headers: []HeaderInput{{Name: "Authorization", Value: ptr("Bearer y")}}})
+			Headers: []HeaderInput{{Name: "Authorization", Value: new("Bearer y")}}})
 		done <- err
 	}()
 	<-box2.opening

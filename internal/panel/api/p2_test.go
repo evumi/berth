@@ -443,7 +443,7 @@ func TestNotificationTestAPI(t *testing.T) {
 	if !found {
 		t.Fatal("no audit record")
 	}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		if r := c.do("POST", test, map[string]any{"event": "deployment.failed"}); r.status == 429 {
 			return
 		}

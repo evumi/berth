@@ -219,9 +219,7 @@ func TestConcurrentConvergeNeverRegresses(t *testing.T) {
 	r := NewRefresher(st, fs, ing, kek{}, Options{}, nil)
 	var wg sync.WaitGroup
 	for i := range 12 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_ = st.Org("org1").CreateInstance(ctx, &core.Instance{ID: fmt.Sprintf("i%d", i), ServiceID: "svc_s3", EnvironmentID: "env1", NodeID: "nA", BackendAddr: fmt.Sprintf("100.64.0.1:%d", 33000+i), Weight: 100, State: core.InstanceHealthy})
 			switch i % 3 {
 			case 0:
@@ -231,7 +229,7 @@ func TestConcurrentConvergeNeverRegresses(t *testing.T) {
 			default:
 				_ = r.RefreshRoutes(ctx)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if err := r.Converge(ctx); err != nil {

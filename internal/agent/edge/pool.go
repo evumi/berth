@@ -213,7 +213,7 @@ func (t *poolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := t.now()
 	tried := map[*backend]bool{}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		geo, _ := req.Context().Value(geoChoiceKey{}).(*geoChoice)
 		b := p.pickGeo(t.now(), tried, geo)
 		if b == nil {

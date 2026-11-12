@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"path"
 	"regexp"
@@ -265,9 +266,7 @@ func logConfig(maxBytes int64) container.LogConfig {
 // the security-relevant settings are unit-tested without Docker.
 func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime string) client.ContainerCreateOptions {
 	labels := map[string]string{}
-	for k, v := range req.GetLabels() {
-		labels[k] = v
-	}
+	maps.Copy(labels, req.GetLabels())
 	labels[LabelInstance] = req.GetInstanceId()
 	labels[LabelManaged] = "1"
 	delete(labels, LabelExternal) // agent-owned: only external_ports below set it

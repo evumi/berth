@@ -943,7 +943,7 @@ func (e *staleError) Error() string {
 // the same version and polls Traefik again) before it is reported as ErrUnconfirmed.
 func (r *Refresher) pushOne(ctx context.Context, nodeID string, msg *agentpb.ApplyRoutes) error {
 	var err error
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		err = r.pushOnce(ctx, nodeID, msg)
 		if !errors.Is(err, ErrUnconfirmed) || ctx.Err() != nil {
 			return err

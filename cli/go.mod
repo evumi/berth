@@ -1,20 +1,17 @@
 module github.com/evumi/berth/cli
 
-go 1.26.8
+go 1.27.0
 
-toolchain go1.26.10
-
-require (
-	github.com/gofrs/flock v0.12.1
-	golang.org/x/oauth2 v0.37.0
-)
+toolchain go1.27.4
 
 require (
 	github.com/coder/websocket v1.8.15
+	github.com/gofrs/flock v0.13.2
 	github.com/jedisct1/go-minisign v0.0.0-20260527172527-a09352b57a22
 	github.com/modelcontextprotocol/go-sdk v1.8.0
-	golang.org/x/sys v0.49.0
-	golang.org/x/term v0.47.0
+	golang.org/x/oauth2 v0.38.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/term v0.48.0
 )
 
 require (

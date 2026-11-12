@@ -405,15 +405,12 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	go func() { defer wg.Done(); a.renewLoop(ctx, conns.current) }()
 	go func() { defer wg.Done(); a.sweepLoop(ctx) }()
 	if proxyLoop != nil {
-		wg.Add(1)
-		go func() { defer wg.Done(); proxyLoop.Run(ctx, 30*time.Second) }()
+		wg.Go(func() { ; proxyLoop.Run(ctx, 30*time.Second) })
 	}
 	if cfgLoop != nil {
-		wg.Add(1)
-		go func() { defer wg.Done(); cfgLoop.Run(ctx, 30*time.Second) }()
+		wg.Go(func() { ; cfgLoop.Run(ctx, 30*time.Second) })
 		if q, ok := cfgLoop.(interface{ RunQueues(context.Context) }); ok {
-			wg.Add(1)
-			go func() { defer wg.Done(); q.RunQueues(ctx) }() // queue and alarm deliveries
+			wg.Go(func() { ; q.RunQueues(ctx) }) // queue and alarm deliveries
 		}
 	}
 

@@ -125,7 +125,7 @@ func TestExternalPortPostgres(t *testing.T) {
 
 func freeTestPort(t *testing.T) int {
 	t.Helper()
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		n, _ := rand.Int(rand.Reader, big.NewInt(3000))
 		p := 26000 + int(n.Int64())
 		l, err := net.Listen("tcp", ":"+strconv.Itoa(p))
@@ -196,7 +196,7 @@ func pgQueryOne(addr, user, db, password, query string) (string, error) {
 		return h[0], body, err
 	}
 	pgErr := func(body []byte) error {
-		for _, f := range strings.Split(string(body), "\x00") {
+		for f := range strings.SplitSeq(string(body), "\x00") {
 			if strings.HasPrefix(f, "M") {
 				return errors.New(f[1:])
 			}
@@ -283,7 +283,7 @@ func pgQueryOne(addr, user, db, password, query string) (string, error) {
 
 func scramAttrs(s string) map[string]string {
 	out := map[string]string{}
-	for _, kv := range strings.Split(s, ",") {
+	for kv := range strings.SplitSeq(s, ",") {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			out[k] = v
 		}

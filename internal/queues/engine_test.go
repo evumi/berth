@@ -341,7 +341,7 @@ func TestConcurrencyAndBudget(t *testing.T) {
 	c, env := envUser(t, admin)
 	d := Def{Env: env, Name: "bulk"}
 	now := time.UnixMilli(1761470000000)
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		publish(t, c, d, now, `1`, 0, "")
 	}
 	if cl := claim(t, c, d, now, 10, time.Minute, 2); len(cl) != 2 {
@@ -353,7 +353,7 @@ func TestConcurrencyAndBudget(t *testing.T) {
 	// Two big messages: the byte budget stops a claim after the first (and never at zero).
 	big := `"` + strings.Repeat("x", 200<<10) + `"`
 	d2 := Def{Env: env, Name: "big"}
-	for i := 0; i < 12; i++ {
+	for range 12 {
 		publish(t, c, d2, now, big, 0, "")
 	}
 	cl := claim(t, c, d2, now, 100, time.Minute, 0)
@@ -395,7 +395,7 @@ func TestQuotaAndFull(t *testing.T) {
 	d := Def{Env: env, Name: "q"}
 	now := time.Now()
 	ctx := context.Background()
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, _, err := Publish(ctx, c, d, New{ID: NewID(), Sealed: []byte("x")}, now, 2); err != nil {
 			t.Fatal(err)
 		}

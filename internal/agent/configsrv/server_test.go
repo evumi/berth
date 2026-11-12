@@ -210,7 +210,7 @@ func TestServerLongPollAndOffline(t *testing.T) {
 		t.Fatal("long poll not woken")
 	}
 	// many reads with nothing else around
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		req, _ := http.NewRequest("GET", base, nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
 		res, err := http.DefaultClient.Do(req)

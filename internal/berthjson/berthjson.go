@@ -112,7 +112,7 @@ func ValidAppPath(p string) bool {
 	if len(p) > 256 || !appPathRE.MatchString(p) || p == ".berth" || strings.HasPrefix(p, ".berth/") {
 		return false
 	}
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == "." || seg == ".." {
 			return false
 		}
@@ -493,12 +493,10 @@ func parseTimeout(raw json.RawMessage) (time.Duration, error) {
 func isNull(b json.RawMessage) bool { return string(bytes.TrimSpace(b)) == "null" }
 
 func jsonErr(err error) string {
-	var se *json.SyntaxError
-	if errors.As(err, &se) {
+	if se, ok := errors.AsType[*json.SyntaxError](err); ok {
 		return fmt.Sprintf("invalid JSON at byte %d", se.Offset)
 	}
-	var te *json.UnmarshalTypeError
-	if errors.As(err, &te) {
+	if te, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 		if te.Field != "" {
 			return fmt.Sprintf("%s has the wrong type (want %s)", te.Field, te.Type)
 		}

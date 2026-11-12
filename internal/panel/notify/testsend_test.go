@@ -48,7 +48,7 @@ func TestTestSendWebhook(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{})
 	h := newHook(t)
-	s, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/hook"), SigningSecret: ptr("0123456789abcdef"), Events: []string{DeploymentFailed}}})
+	s, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: new(h.srv.URL + "/hook"), SigningSecret: new("0123456789abcdef"), Events: []string{DeploymentFailed}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +80,7 @@ func TestTestSendScopedAndValidated(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{})
 	h := newHook(t)
-	s, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: ptr(h.srv.URL + "/services/T/B/x")}})
+	s, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: new(h.srv.URL + "/services/T/B/x")}})
 	if err != nil {
 		t.Fatal(err)
 	}

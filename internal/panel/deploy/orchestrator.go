@@ -571,9 +571,7 @@ func (o *Orchestrator) settleRoutes() {
 	o.settling = true
 	base := o.runCtx
 	o.mu.Unlock()
-	o.bg.Add(1)
-	go func() {
-		defer o.bg.Done()
+	o.bg.Go(func() {
 		for {
 			ctx, cancel := context.WithTimeout(base, o.cfg.RouteTimeout)
 			err := o.router.Converge(ctx)
@@ -590,7 +588,7 @@ func (o *Orchestrator) settleRoutes() {
 			o.settleAgain = false
 			o.mu.Unlock()
 		}
-	}()
+	})
 }
 
 func (o *Orchestrator) refresh(ctx context.Context) error {

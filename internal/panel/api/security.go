@@ -372,8 +372,7 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := validPassword(in.NewPassword); err != nil {
-		var e *Error
-		if errors.As(err, &e) {
+		if e, ok := errors.AsType[*Error](err); ok {
 			e.Field = "new_password"
 		}
 		s.writeError(w, r, err)

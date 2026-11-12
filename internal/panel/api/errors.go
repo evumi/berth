@@ -101,8 +101,7 @@ var errNotImplemented = &Error{Status: http.StatusNotImplemented, Code: codeNotI
 
 // mapError turns any error into the wire error. It is the only place statuses are chosen.
 func mapError(err error) *Error {
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e
 	}
 	var mbe *http.MaxBytesError

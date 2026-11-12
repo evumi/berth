@@ -425,7 +425,7 @@ func (c *registryCopy) blob(ctx context.Context, repo, digest string) error {
 		return fmt.Errorf("%w: not a sha256 digest", errBrokenImage)
 	}
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():

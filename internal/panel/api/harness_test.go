@@ -57,7 +57,7 @@ func (f *fakeDeploys) Subscribe(orgID, depID string) (<-chan core.DeployUpdate, 
 
 func (f *fakeDeploys) sub(t *testing.T, orgID, depID string) chan core.DeployUpdate {
 	t.Helper()
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		f.mu.Lock()
 		ch := f.subs[orgID+"/"+depID]
 		f.mu.Unlock()

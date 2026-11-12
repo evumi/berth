@@ -502,11 +502,9 @@ func publicAnswer(resolve func(family string) (certs.DNSAnswer, error)) meshAnsw
 	results := make([]result, len(families))
 	var wg sync.WaitGroup
 	for i, family := range families {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			results[i].ans, results[i].err = resolve(family)
-		}()
+		})
 	}
 	wg.Wait()
 	for i := range families {

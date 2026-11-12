@@ -162,7 +162,7 @@ func TestTLSHandshakeTimeoutAndLimit(t *testing.T) {
 	}
 	// Two silent clients take both slots; a third client waits and gets in once they time out.
 	var silent []net.Conn
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		s, err := net.Dial("tcp", l.String())
 		if err != nil {
 			t.Fatal(err)

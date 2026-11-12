@@ -246,8 +246,7 @@ func TestTemporaryAgentInspectionFailureDoesNotBecomeUnknown(t *testing.T) {
 	j := w.job(t, "cleanup", "@daily", cmdTarget)
 	previousRun(t, w, j, "command")
 	f.inspectError = "Docker socket temporarily unavailable"
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	w.m.Recover(ctx)
 	select {
 	case <-f.checked:

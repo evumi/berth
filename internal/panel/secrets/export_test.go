@@ -95,13 +95,11 @@ func TestExportKDFIsBounded(t *testing.T) {
 	// Concurrent opens all succeed while sharing the slots.
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if _, err := OpenExport(ctx, env, testPass, testAPI, testDigest); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	// With every slot taken, a derivation waits and gives up with its request.

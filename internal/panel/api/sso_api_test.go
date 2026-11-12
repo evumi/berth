@@ -267,13 +267,13 @@ func TestSSOStartUnconfigured(t *testing.T) {
 // address (a NAT) must not lock anyone out of SSO sign-in.
 func TestSSOCallbackNotLockedOutByLinksOrCancels(t *testing.T) {
 	e := newSSOEnv(t)
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		if final := e.link(t, e.admin); final != "/o/x/account?sso=linked" {
 			t.Fatalf("link %d: %s", i, final)
 		}
 		e.admin.must(204, "DELETE", "/account/sso/oidc", nil, nil)
 	}
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		a := e.browser(e.h.client())
 		_, to := a.browse("/auth/sso/oidc/start")
 		_, cb := a.browse(to)
@@ -283,7 +283,7 @@ func TestSSOCallbackNotLockedOutByLinksOrCancels(t *testing.T) {
 	}
 	e.link(t, e.admin)
 	// Successful sign-ins are charged once, to the account, and reset it.
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		if final := e.signIn(t, e.browser(e.h.client())); final != "/o/x/projects" {
 			t.Fatalf("sign-in %d: %s", i, final)
 		}
@@ -295,7 +295,7 @@ func TestSSOCallbackLimitedPerClient(t *testing.T) {
 	e := newSSOEnv(t)
 	e.h.s.flowStarts = revealLimiter{limit: 3, window: time.Minute}
 	c := e.browser(e.h.client())
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if _, to := c.browse("/auth/sso/oidc/callback?state=forged&code=x"); to != "/login?sso_error=expired" {
 			t.Fatalf("callback %d: %s", i, to)
 		}

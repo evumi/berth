@@ -2,6 +2,7 @@ package duckdb
 
 import (
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 
@@ -310,9 +311,7 @@ func TestEnvBoundStorageCredentials(t *testing.T) {
 	}
 	for _, key := range []string{"BERTH_S3_BUCKET", "BERTH_S3_ENDPOINT", "BERTH_S3_PERMISSION"} {
 		changed := map[string]string{}
-		for k, v := range binding {
-			changed[k] = v
-		}
+		maps.Copy(changed, binding)
 		changed[key] = "different"
 		if _, _, err := Env(d, env, changed); err == nil {
 			t.Fatalf("accepted mismatched %s", key)

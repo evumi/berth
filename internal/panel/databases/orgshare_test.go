@@ -374,11 +374,9 @@ func TestOrgSharedLinkConcurrent(t *testing.T) {
 			var wg sync.WaitGroup
 			errs := make([]error, 2)
 			for i, svc := range []*core.Service{api, second} {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					errs[i] = f.m.Link(ctx, f.org, db.ID, svc.ID, "")
-				}()
+				})
 			}
 			wg.Wait()
 			if err := errors.Join(errs...); err != nil {

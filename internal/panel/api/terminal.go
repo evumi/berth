@@ -728,8 +728,7 @@ func (s *server) serviceInstances(w http.ResponseWriter, r *http.Request) {
 	}
 	nodes := map[string]*core.Node{}
 	out := make([]instanceView, 0, len(ins))
-	for i := len(ins) - 1; i >= 0; i-- {
-		in := ins[i]
+	for _, in := range slices.Backward(ins) {
 		v := instanceView{ID: in.ID, DeploymentID: in.DeploymentID, NodeID: in.NodeID, State: in.State, CreatedAt: in.CreatedAt.UTC()}
 		if roles != nil {
 			if in.Member == databases.ProxyMember {

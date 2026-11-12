@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"strconv"
@@ -33,9 +34,7 @@ func (r *Registry) createOptions(addr string, m *material) (client.ContainerCrea
 		return client.ContainerCreateOptions{}, err
 	}
 	labels := map[string]string{LabelSystem: "registry", labelSpec: m.spec}
-	for k, v := range r.cfg.Labels {
-		labels[k] = v
-	}
+	maps.Copy(labels, r.cfg.Labels)
 	port, _ := network.PortFrom(5000, network.TCP)
 	return client.ContainerCreateOptions{
 		Name: r.cfg.Name,

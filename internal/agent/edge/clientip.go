@@ -1,6 +1,8 @@
 package edge
 
 import (
+	"slices"
+
 	"github.com/evumi/berth/internal/core"
 	"net"
 	"net/http"
@@ -54,8 +56,8 @@ func resolveClientIP(r *http.Request, c core.WAFClientIP) (string, bool) {
 	}
 	value := r.Header.Get(header)
 	if header == "X-Forwarded-For" {
-		for i := len(chain) - 1; i >= 0; i-- {
-			a, e := netip.ParseAddr(strings.TrimSpace(chain[i]))
+		for _, c := range slices.Backward(chain) {
+			a, e := netip.ParseAddr(strings.TrimSpace(c))
 			if e != nil {
 				return peer.String(), false
 			}

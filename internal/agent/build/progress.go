@@ -97,7 +97,7 @@ type gitProgress struct {
 func newGitProgress(out *lineWriter) *gitProgress {
 	p := &gitProgress{out: out, now: time.Now}
 	p.lines = newLineWriter(out.redact, func(b []byte) {
-		for _, line := range strings.Split(string(b), "\n") {
+		for line := range strings.SplitSeq(string(b), "\n") {
 			// Normalize controls, then redact again before truncation: a remote can insert
 			// controls inside a token that only becomes contiguous after normalization.
 			line = boundedPrintableProgress(string(out.redact.Redact([]byte(printableProgress(line)))))
@@ -129,8 +129,8 @@ func newGitProgress(out *lineWriter) *gitProgress {
 }
 
 func progressStage(line string) string {
-	if i := strings.Index(line, "%"); i >= 0 {
-		if j := strings.LastIndex(line[:i], ":"); j >= 0 {
+	if before, _, ok := strings.Cut(line, "%"); ok {
+		if j := strings.LastIndex(before, ":"); j >= 0 {
 			return line[:j]
 		}
 	}

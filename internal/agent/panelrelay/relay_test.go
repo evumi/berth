@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -94,9 +95,7 @@ func fetch(base string, hdr http.Header) (*http.Response, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	for k, v := range hdr {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, hdr)
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -256,7 +255,7 @@ func TestHealthyStandbyGetsNoTraffic(t *testing.T) {
 	standby := newFakePanel(t, http.StatusOK, nil)
 	r, base := startRelay(t, Config{}, primary.URL, standby.URL)
 	waitFor(t, "both healthy", func() bool { st := r.Status(); return st[0].Healthy && st[1].Healthy })
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		if resp, _, err := fetch(base, nil); err != nil || resp.StatusCode != http.StatusOK {
 			t.Fatalf("request %d: resp=%v err=%v", i, resp, err)
 		}
@@ -294,8 +293,7 @@ func TestWaitingOverflowReturns503(t *testing.T) {
 	r, base := startRelay(t, Config{MaxWaiting: 1, MaxWait: 5 * time.Second}, p.URL)
 	waitFor(t, "the first probe", func() bool { return p.healthHits.Load() > 0 && !r.Status()[0].Healthy })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go func() {
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/x", nil)
 		if resp, err := http.DefaultClient.Do(req); err == nil {
@@ -385,9 +383,7 @@ func TestClientAddressHeadersArePreserved(t *testing.T) {
 	}
 	req, _ := http.NewRequest(http.MethodGet, base+"/x", nil)
 	req.Host = "panel.example.com"
-	for k, v := range hdr {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, hdr)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

@@ -284,8 +284,7 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 func TestDispatcher(t *testing.T) {
 	addr := testValkey(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	env := uniq("qd")
 	port := freePort(t)
 	d := &fakeDocker{nets: map[string]Net{"berth-" + env: {Name: "berth-" + env, Gateways: []netip.Addr{netip.MustParseAddr("127.0.0.2")}}}}
@@ -387,7 +386,7 @@ func TestDispatcher(t *testing.T) {
 		return ""
 	})
 	before := cons.count()
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if code, body := c.do("POST", "127.0.0.2", tok, "/v1/queues/emails/messages", `{"body":`+strconv.Itoa(i)+`}`); code != 201 && code != 200 {
 			t.Fatalf("send %d: %d %s", i, code, body)
 		}

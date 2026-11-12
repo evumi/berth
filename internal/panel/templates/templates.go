@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"regexp"
 	"sort"
 	"strconv"
@@ -676,9 +677,7 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		return nil, nil, err
 	}
 	env := map[string]string{}
-	for k, v := range vars {
-		env[k] = v
-	}
+	maps.Copy(env, vars)
 	resolved, err := in.resolveDatabases(ctx, os, t, projectID, choices)
 	if err != nil {
 		return nil, nil, err

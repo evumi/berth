@@ -100,7 +100,7 @@ func TestRegistryDocker(t *testing.T) {
 	}
 	var code int
 	var body string
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if code, body = get("/v2/", false); code != 0 {
 			break
 		}
@@ -164,7 +164,7 @@ func TestRegistryDocker(t *testing.T) {
 	if changed, err := r.Ensure(ctx, cli); err != nil || !changed {
 		t.Fatalf("Ensure after address change: %v %v", changed, err)
 	}
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if code, body = get("/v2/_catalog", true); code != 0 {
 			break
 		}
@@ -230,7 +230,7 @@ func pullFromSecondNode(ctx context.Context, t *testing.T, cli *client.Client, r
 	if err != nil {
 		t.Fatal(err)
 	}
-	node2, err := client.New(client.WithHost("tcp://127.0.0.1:"+ins.Container.NetworkSettings.Ports[apiPort][0].HostPort), client.WithAPIVersionNegotiation())
+	node2, err := client.New(client.WithHost("tcp://127.0.0.1:" + ins.Container.NetworkSettings.Ports[apiPort][0].HostPort))
 	if err != nil {
 		t.Fatal(err)
 	}

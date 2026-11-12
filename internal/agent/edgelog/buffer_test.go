@@ -18,7 +18,7 @@ func TestEdgeLogsBoundedOrderedAndSanitized(t *testing.T) {
 	h := b.Handler(slog.NewTextHandler(io.Discard, nil))
 	logger := slog.New(h).With("token", "private-token").WithGroup("request")
 	logger.Info("dynamic private-token", "url", "https://secret")
-	for i := 0; i < 250; i++ {
+	for i := range 250 {
 		r := slog.NewRecord(time.Unix(int64(i), 0), slog.LevelDebug, "edge: backend error", 0)
 		r.Add("err", "private-token", "host", "private.example")
 		if err := h.Handle(context.Background(), r); err != nil {
@@ -44,9 +44,9 @@ func TestEdgeLogsConcurrent(t *testing.T) {
 	b := New()
 	l := slog.New(b.Handler(slog.NewTextHandler(io.Discard, nil)))
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		wg.Go(func() {
-			for j := 0; j < 500; j++ {
+			for range 500 {
 				l.Debug("edge: backend error")
 				b.Snapshot()
 			}

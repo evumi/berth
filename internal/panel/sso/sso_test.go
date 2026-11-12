@@ -38,7 +38,8 @@ func newService(t *testing.T) (*sso.Service, *ssotest.Provider) {
 	return s, fake
 }
 
-func ptr(s string) *string { return &s }
+//go:fix inline
+func ptr(s string) *string { return new(s) }
 
 func TestSaveValidation(t *testing.T) {
 	s, fake := newService(t)
@@ -48,14 +49,14 @@ func TestSaveValidation(t *testing.T) {
 		in                    sso.Input
 	}{
 		{"unknown provider", "github", "", sso.Input{}},
-		{"http issuer", sso.OIDC, "issuer", sso.Input{Enabled: true, Issuer: "http://idp.example.com", ClientID: "c", ClientSecret: ptr("s3cret-value"), DisplayName: "Corp"}},
-		{"issuer with query", sso.OIDC, "issuer", sso.Input{Enabled: true, Issuer: fake.URL + "?x=1", ClientID: "c", ClientSecret: ptr("s3cret-value"), DisplayName: "Corp"}},
+		{"http issuer", sso.OIDC, "issuer", sso.Input{Enabled: true, Issuer: "http://idp.example.com", ClientID: "c", ClientSecret: new("s3cret-value"), DisplayName: "Corp"}},
+		{"issuer with query", sso.OIDC, "issuer", sso.Input{Enabled: true, Issuer: fake.URL + "?x=1", ClientID: "c", ClientSecret: new("s3cret-value"), DisplayName: "Corp"}},
 		{"no display name", sso.OIDC, "display_name", sso.Input{Issuer: fake.URL, ClientID: "c"}},
-		{"enable without client id", sso.Google, "client_id", sso.Input{Enabled: true, ClientSecret: ptr("s3cret-value")}},
+		{"enable without client id", sso.Google, "client_id", sso.Input{Enabled: true, ClientSecret: new("s3cret-value")}},
 		{"enable without secret", sso.OIDC, "client_secret", sso.Input{Enabled: true, Issuer: fake.URL, ClientID: "c", DisplayName: "Corp"}},
-		{"secret with spaces", sso.OIDC, "client_secret", sso.Input{Issuer: fake.URL, ClientID: "c", DisplayName: "Corp", ClientSecret: ptr("a b")}},
+		{"secret with spaces", sso.OIDC, "client_secret", sso.Input{Issuer: fake.URL, ClientID: "c", DisplayName: "Corp", ClientSecret: new("a b")}},
 		{"bad scope", sso.OIDC, "scopes", sso.Input{Issuer: fake.URL, ClientID: "c", DisplayName: "Corp", Scopes: []string{"email", "x y"}}},
-		{"unreachable issuer", sso.OIDC, "issuer", sso.Input{Enabled: true, Issuer: "https://127.0.0.1:1", ClientID: "c", ClientSecret: ptr("s3cret-value"), DisplayName: "Corp"}},
+		{"unreachable issuer", sso.OIDC, "issuer", sso.Input{Enabled: true, Issuer: "https://127.0.0.1:1", ClientID: "c", ClientSecret: new("s3cret-value"), DisplayName: "Corp"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,7 +78,7 @@ func TestSaveValidation(t *testing.T) {
 func TestSaveKeepsSecretSealed(t *testing.T) {
 	s, fake := newService(t)
 	ctx := context.Background()
-	v, err := s.Save(ctx, sso.OIDC, sso.Input{Enabled: true, Issuer: " " + fake.URL + " ", ClientID: fake.ClientID, ClientSecret: ptr(fake.ClientSecret),
+	v, err := s.Save(ctx, sso.OIDC, sso.Input{Enabled: true, Issuer: " " + fake.URL + " ", ClientID: fake.ClientID, ClientSecret: new(fake.ClientSecret),
 		DisplayName: "Corp SSO", Scopes: []string{"email", "profile", "email"}})
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +141,7 @@ func TestIssuerWithTrailingSlash(t *testing.T) {
 	s, fake := newService(t)
 	fake.Set(func(p *ssotest.Provider) { p.DiscoveryIssuer = p.URL + "/" })
 	ctx := context.Background()
-	in := sso.Input{Enabled: true, Issuer: fake.URL, ClientID: fake.ClientID, ClientSecret: ptr(fake.ClientSecret), DisplayName: "Corp"}
+	in := sso.Input{Enabled: true, Issuer: fake.URL, ClientID: fake.ClientID, ClientSecret: new(fake.ClientSecret), DisplayName: "Corp"}
 	var ie *sso.ErrInvalid
 	if _, err := s.Save(ctx, sso.OIDC, in); !errors.As(err, &ie) || ie.Field != "issuer" {
 		t.Fatalf("issuer without the slash: err = %v, want invalid issuer", err)
@@ -173,7 +174,7 @@ func TestGoogleIssuerAliasKeepsKey(t *testing.T) {
 	c.Transport = tr
 	s.Client = c
 	ctx := context.Background()
-	if _, err := s.Save(ctx, sso.Google, sso.Input{Enabled: true, ClientID: fake.ClientID, ClientSecret: ptr(fake.ClientSecret)}); err != nil {
+	if _, err := s.Save(ctx, sso.Google, sso.Input{Enabled: true, ClientID: fake.ClientID, ClientSecret: new(fake.ClientSecret)}); err != nil {
 		t.Fatal(err)
 	}
 	st, err := s.Begin(ctx, sso.Google, "https://panel.example.com/cb", "state-1", "nonce-1")
@@ -239,7 +240,7 @@ func TestFinishVerifiesIDToken(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, fake := newService(t)
 			ctx := context.Background()
-			if _, err := s.Save(ctx, sso.OIDC, sso.Input{Enabled: true, Issuer: fake.URL, ClientID: fake.ClientID, ClientSecret: ptr(fake.ClientSecret), DisplayName: "Corp"}); err != nil {
+			if _, err := s.Save(ctx, sso.OIDC, sso.Input{Enabled: true, Issuer: fake.URL, ClientID: fake.ClientID, ClientSecret: new(fake.ClientSecret), DisplayName: "Corp"}); err != nil {
 				t.Fatal(err)
 			}
 			if tc.knob != nil {
@@ -270,7 +271,7 @@ func TestFinishVerifiesIDToken(t *testing.T) {
 func TestDisabledProviderIsNotConfigured(t *testing.T) {
 	s, fake := newService(t)
 	ctx := context.Background()
-	if _, err := s.Save(ctx, sso.OIDC, sso.Input{Issuer: fake.URL, ClientID: fake.ClientID, ClientSecret: ptr(fake.ClientSecret), DisplayName: "Corp"}); err != nil {
+	if _, err := s.Save(ctx, sso.OIDC, sso.Input{Issuer: fake.URL, ClientID: fake.ClientID, ClientSecret: new(fake.ClientSecret), DisplayName: "Corp"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Begin(ctx, sso.OIDC, "https://panel.example.com/cb", "s", "n"); !errors.Is(err, sso.ErrNotConfigured) {

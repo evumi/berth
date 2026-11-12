@@ -127,11 +127,12 @@ func (e *env) liveIn(t *testing.T, en *core.Environment) {
 	}
 }
 
-func ptr(s string) *string { return &s }
+//go:fix inline
+func ptr(s string) *string { return new(s) }
 
 func (e *env) target(t *testing.T) {
 	if _, err := e.m.PutTarget(context.Background(), e.org, "usr_x", TargetInput{Endpoint: "https://s3.example.com", Region: "us-east-1",
-		Bucket: "backups", Prefix: "/berth/", AccessKey: "AKIA", SecretKey: ptr("s3-secret-key-0123456789"), RetentionDays: 7}); err != nil {
+		Bucket: "backups", Prefix: "/berth/", AccessKey: "AKIA", SecretKey: new("s3-secret-key-0123456789"), RetentionDays: 7}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -140,11 +141,11 @@ func TestTarget(t *testing.T) {
 	ctx := context.Background()
 	e := setup(t)
 	bad := []TargetInput{
-		{Endpoint: "http://s3.example.com", Bucket: "b-1", AccessKey: "a", SecretKey: ptr("x")},
-		{Endpoint: "https://s3.example.com/path", Bucket: "b-1", AccessKey: "a", SecretKey: ptr("x")},
-		{Endpoint: "https://s3.example.com", Bucket: "Bad_Bucket", AccessKey: "a", SecretKey: ptr("x")},
-		{Endpoint: "https://s3.example.com", Bucket: "b-1", Prefix: "../x", AccessKey: "a", SecretKey: ptr("x")},
-		{Endpoint: "https://s3.example.com", Bucket: "b-1", SecretKey: ptr("x")},
+		{Endpoint: "http://s3.example.com", Bucket: "b-1", AccessKey: "a", SecretKey: new("x")},
+		{Endpoint: "https://s3.example.com/path", Bucket: "b-1", AccessKey: "a", SecretKey: new("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "Bad_Bucket", AccessKey: "a", SecretKey: new("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "b-1", Prefix: "../x", AccessKey: "a", SecretKey: new("x")},
+		{Endpoint: "https://s3.example.com", Bucket: "b-1", SecretKey: new("x")},
 		{Endpoint: "https://s3.example.com", Bucket: "b-1", AccessKey: "a"}, // first PUT needs the secret
 	}
 	for _, in := range bad {

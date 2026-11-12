@@ -217,7 +217,7 @@ func TestHungAgentBecomesDegraded(t *testing.T) {
 	r.timeout = 20 * time.Millisecond
 	now := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	r.now = func() time.Time { return now }
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := r.RefreshRoutes(ctx); !errors.Is(err, ErrUnconfirmed) {
 			t.Fatalf("push %d: %v", i, err)
 		}

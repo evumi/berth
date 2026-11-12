@@ -47,7 +47,7 @@ func miseReleaseURL(arch, mirror string) (asset, downloadURL string, err error) 
 		} else if strings.HasSuffix(u.Host, ":") {
 			valid = false
 		}
-		for _, part := range strings.Split(u.Path, "/") {
+		for part := range strings.SplitSeq(u.Path, "/") {
 			if part == "." || part == ".." {
 				valid = false
 			}

@@ -23,8 +23,7 @@ import (
 // TestEndToEndDocker drives a real container through the panel protocol: network, run, health,
 // logs (redacted), stop, remove.
 func TestEndToEndDocker(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	run := hex.EncodeToString(b)

@@ -100,7 +100,7 @@ func TestHTTPMetricsReadRouter(t *testing.T) {
 	st, env := httpFixture(t, "svc")
 	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	base := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		at := base.Add(time.Duration(i*10) * time.Second)
 		m.addHTTP("ingress", at, &agentpb.Heartbeat{RouterHttpAtUnixNano: at.UnixNano(), RouterHttp: []*agentpb.RouterHTTPMetric{
 			{Router: "dom-domain_svc@file", StatusCounts: map[int32]int64{500: int64(i * 3)}},
@@ -173,7 +173,7 @@ func TestHTTPMetricsConcurrentDeletionKeepsOtherServices(t *testing.T) {
 	st, env := httpFixture(t, "deleted", "healthy")
 	m := newMetricsAgg(&httpDeletingStore{Store: st}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	base := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		at := base.Add(time.Duration(i*10) * time.Second)
 		m.addHTTP("ingress", at, &agentpb.Heartbeat{RouterHttpAtUnixNano: at.UnixNano(), RouterHttp: []*agentpb.RouterHTTPMetric{
 			{Router: "dom-domain_deleted@file", StatusCounts: map[int32]int64{200: int64(i * 10)}},
@@ -222,7 +222,7 @@ func TestHTTPMetricsFlushIngressAndDomainMapping(t *testing.T) {
 	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	base := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
 	for _, node := range []string{"a", "b", "worker"} {
-		for i := 0; i < 2; i++ {
+		for i := range 2 {
 			at := base.Add(time.Duration(i*10) * time.Second)
 			m.addHTTP(node, at, &agentpb.Heartbeat{RouterHttpAtUnixNano: at.UnixNano(), RouterHttp: []*agentpb.RouterHTTPMetric{
 				{Router: "dom-domain@file", StatusCounts: map[int32]int64{200: int64(100 + i*20), 500: int64(i * 5)}},

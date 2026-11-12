@@ -300,13 +300,11 @@ func TestAnalyticsEventSlotsArePerHost(t *testing.T) {
 	var refused atomic.Int64
 	var wg sync.WaitGroup
 	for range maxAnalyticsEvents {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if post(host) == http.StatusServiceUnavailable {
 				refused.Add(1)
 			}
-		}()
+		})
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	for slow.Load()+refused.Load() < maxAnalyticsEvents && time.Now().Before(deadline) {

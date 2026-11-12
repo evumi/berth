@@ -223,12 +223,10 @@ func (s *Server) pump(ctx context.Context, j job, st *qstate, addrs []string) bo
 		}
 		found = true
 		st.active.Add(1)
-		s.disp.wg.Add(1)
-		go func() {
-			defer s.disp.wg.Done()
+		s.disp.wg.Go(func() {
 			defer st.active.Add(-1)
 			s.deliver(context.WithoutCancel(ctx), j, st, addrs, cl)
-		}()
+		})
 	}
 	return found
 }

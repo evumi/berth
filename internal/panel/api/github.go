@@ -7,6 +7,7 @@ import (
 	"errors"
 	"html"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -83,8 +84,7 @@ func githubErr(err error) error {
 	}
 	// Any other conflict (a deployment or domain race on approve or wake) keeps the generic
 	// message of mapError.
-	var ae *github.APIError
-	if errors.As(err, &ae) {
+	if ae, ok := errors.AsType[*github.APIError](err); ok {
 		return &Error{Status: http.StatusBadGateway, Code: "github_error", Message: "GitHub answered: " + ae.Error()}
 	}
 	return err
@@ -750,9 +750,7 @@ func (b *bufferedResponse) Write(p []byte) (int, error) {
 }
 
 func (b *bufferedResponse) flush(w http.ResponseWriter) {
-	for k, v := range b.header {
-		w.Header()[k] = v
-	}
+	maps.Copy(w.Header(), b.header)
 	if b.status == 0 {
 		b.status = http.StatusOK
 	}

@@ -817,7 +817,7 @@ func HostDNSOptions(resolvConf string) []string {
 func dnsOptionsWithoutNdots(resolvConf string) []string {
 	var opts []string
 	ndots := false
-	for _, line := range strings.Split(resolvConf, "\n") {
+	for line := range strings.SplitSeq(resolvConf, "\n") {
 		if i := strings.IndexAny(line, "#;"); i >= 0 {
 			line = line[:i]
 		}

@@ -41,7 +41,7 @@ func Parse(s string) (Version, bool) {
 	}
 	v := Version{Major: n[0], Minor: n[1], Patch: n[2]}
 	if pre != "" {
-		for _, id := range strings.Split(pre, ".") {
+		for id := range strings.SplitSeq(pre, ".") {
 			if id == "" || strings.Trim(id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-") != "" {
 				return Version{}, false
 			}

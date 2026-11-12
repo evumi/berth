@@ -114,12 +114,12 @@ type ScopedGitToken struct {
 // no orgs it never returns a token (opt-in).
 func NewScopedGitToken(token, hosts, orgs string) ScopedGitToken {
 	s := ScopedGitToken{Token: strings.TrimSpace(token), Hosts: map[string]bool{}, Orgs: map[string]bool{}}
-	for _, h := range strings.Split(hosts, ",") {
+	for h := range strings.SplitSeq(hosts, ",") {
 		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
 			s.Hosts[h] = true
 		}
 	}
-	for _, o := range strings.Split(orgs, ",") {
+	for o := range strings.SplitSeq(orgs, ",") {
 		if o = strings.TrimSpace(o); o != "" {
 			s.Orgs[o] = true
 		}

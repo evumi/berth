@@ -92,7 +92,7 @@ func TestFailoverStopsAfterRepeatedFailedReplacements(t *testing.T) {
 	mustOffline(t, e, source, lost)
 	ctx := context.Background()
 	os := e.st.Org(e.org)
-	for i := 0; i < maxFailoverReplacements; i++ {
+	for i := range maxFailoverReplacements {
 		f := &core.Deployment{ID: newID("dep_"), ProjectID: e.proj, ServiceID: s.ID, EnvironmentID: e.env,
 			Status: core.DeployFailed, Trigger: "config", CreatedAt: lost.Add(time.Duration(i+1) * time.Second)}
 		if err := os.CreateDeployment(ctx, f); err != nil {

@@ -118,13 +118,11 @@ func (r *Runtime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, error) 
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	for i, c := range list.Items {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			out[i] = r.oneStat(ctx, c.ID, c.Labels[LabelInstance])
-		}()
+		})
 	}
 	wg.Wait()
 

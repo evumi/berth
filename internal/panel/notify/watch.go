@@ -139,10 +139,7 @@ func (n *Notifier) CheckCertificates(ctx context.Context) {
 		if c.NotAfter.IsZero() || left > certWarnDays*24*time.Hour {
 			continue
 		}
-		days := int(left.Hours() / 24)
-		if days < 0 {
-			days = 0
-		}
+		days := max(int(left.Hours()/24), 0)
 		for _, d := range domains {
 			if !covers(c.Domains, d.Hostname) {
 				continue

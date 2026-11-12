@@ -113,7 +113,7 @@ func TestCookies(t *testing.T) {
 func TestLimiter(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewLoginLimiter(func() time.Time { return now })
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if !l.Allow("k") {
 			t.Fatalf("denied at %d", i)
 		}

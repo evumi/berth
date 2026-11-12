@@ -20,7 +20,7 @@ func TestWorkerHistoryPrunesBlobsAndPreservesActiveRevisions(t *testing.T) {
 	a.service.Source.Type = core.SourceWorker
 	must(t, os.UpdateService(ctx, a.service))
 	previous := ""
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		doc := &store.WorkerDocument{ProjectID: a.project.ID, ServiceID: a.service.ID, Revision: fmt.Sprint(i), Mode: store.WorkerModeApp, Database: "libsql", CreatedAt: time.Unix(int64(100+i), 0), Files: []store.WorkerFile{{Path: "package.json", Content: `{"name":"app"}`}}}
 		must(t, os.PutWorkerDocument(ctx, doc, previous))
 		previous = doc.Revision

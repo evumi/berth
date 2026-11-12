@@ -151,7 +151,6 @@ func TestDBCertificateLegacyPurposeRepair(t *testing.T) {
 	routing := issued
 	routing.ID, routing.Purpose, routing.DNSManaged = CertID("*.db.apps.example.com"), "", false
 	for _, c := range []core.Certificate{legacy, tenant, routing} {
-		c := c
 		if err := db.System().UpsertCertificate(ctx, &c); err != nil {
 			t.Fatal(err)
 		}
@@ -160,7 +159,7 @@ func TestDBCertificateLegacyPurposeRepair(t *testing.T) {
 		t.Fatal("fixture: legacy row must not be usable before the repair")
 	}
 
-	for i := 0; i < 2; i++ { // idempotent
+	for range 2 { // idempotent
 		if err := m.Sync(ctx); err != nil {
 			t.Fatal(err)
 		}

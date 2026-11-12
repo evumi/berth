@@ -281,8 +281,7 @@ func engineErr(err error) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return Errf(http.StatusGatewayTimeout, CodeInternal, "the queue backend did not answer in time")
 	}
-	var e *Error
-	if errors.As(err, &e) {
+	if e, ok := errors.AsType[*Error](err); ok {
 		return e
 	}
 	return Errf(http.StatusBadGateway, CodeInternal, "the queue backend (the project's Valkey) did not answer")
@@ -295,8 +294,7 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64, v any) error 
 		var err error
 		b, err = io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
-			var mbe *http.MaxBytesError
-			if errors.As(err, &mbe) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				return Errf(http.StatusRequestEntityTooLarge, CodeBatchSize, "the request body is larger than %d bytes", limit)
 			}
 			return Errf(http.StatusBadRequest, CodeBodyMalformed, "could not read the request body")

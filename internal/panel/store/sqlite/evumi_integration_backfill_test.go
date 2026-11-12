@@ -76,7 +76,7 @@ func TestEvumiIntegrationBackfill(t *testing.T) {
 			}
 		}
 	}
-	for run := 0; run < 2; run++ {
+	for run := range 2 {
 		body, err := migrationFS.ReadFile("migrations/0063_evumi_integration_backfill.sql")
 		if err != nil {
 			t.Fatal(err)

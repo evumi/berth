@@ -160,7 +160,7 @@ func bearer(r *http.Request) (string, bool) {
 // etagMatch implements If-None-Match for one strong tag (weak comparison, as RFC 9110 asks for
 // If-None-Match; "*" matches any current document).
 func etagMatch(header, digest string) bool {
-	for _, t := range strings.Split(header, ",") {
+	for t := range strings.SplitSeq(header, ",") {
 		t = strings.TrimSpace(t)
 		if t == "*" {
 			return true

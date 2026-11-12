@@ -102,7 +102,7 @@ func TestWorkerHistoryMigrationDeletesOldBlobs(t *testing.T) {
 	os := db.Org(g.org.ID)
 	doc := &store.WorkerDocument{ProjectID: g.project.ID, ServiceID: g.service.ID, Revision: "current", Files: []store.WorkerFile{{Path: "app.ts", Content: "current"}}}
 	must(t, os.PutWorkerDocument(ctx, doc, ""))
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		doc.Revision = fmt.Sprint(i)
 		raw, err := json.Marshal(doc)
 		must(t, err)

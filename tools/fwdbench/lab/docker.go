@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +41,7 @@ type Lab struct {
 
 // New connects to the local Docker daemon. kind names the user of the lab (reg, bench).
 func New(ctx context.Context, kind string) (*Lab, error) {
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -62,11 +63,11 @@ func (l *Lab) Close() {
 	cs, ns := l.containers, l.networks
 	l.containers, l.networks = nil, nil
 	l.mu.Unlock()
-	for i := len(cs) - 1; i >= 0; i-- {
-		_, _ = l.Cli.ContainerRemove(ctx, cs[i], client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
+	for _, c := range slices.Backward(cs) {
+		_, _ = l.Cli.ContainerRemove(ctx, c, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	}
-	for i := len(ns) - 1; i >= 0; i-- {
-		_, _ = l.Cli.NetworkRemove(ctx, ns[i], client.NetworkRemoveOptions{})
+	for _, n := range slices.Backward(ns) {
+		_, _ = l.Cli.NetworkRemove(ctx, n, client.NetworkRemoveOptions{})
 	}
 	l.Cli.Close()
 }

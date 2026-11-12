@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -108,7 +109,12 @@ func TestIntegrationKeysPersistAndNeedTheKEK(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if bytes.Contains(stored, der) || bytes.Contains(stored, k.D.Bytes()) {
+		scalar, err := k.Bytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Check the fixed-width scalar and its minimal form (no leading zero bytes).
+		if bytes.Contains(stored, der) || bytes.Contains(stored, scalar) || bytes.Contains(stored, bytes.TrimLeft(scalar, "\x00")) {
 			t.Fatal("stored settings contain a plaintext private key")
 		}
 	}
@@ -118,7 +124,12 @@ func TestIntegrationKeysPersistAndNeedTheKEK(t *testing.T) {
 	if !errors.Is(err, ErrDecrypt) {
 		t.Fatalf("load with another KEK: %v, want ErrDecrypt", err)
 	}
-	if strings.Contains(err.Error(), s.current.priv.D.Text(16)) {
+	scalar, scalarErr := s.current.priv.Bytes()
+	if scalarErr != nil {
+		t.Fatal(scalarErr)
+	}
+	fixed := hex.EncodeToString(scalar)
+	if strings.Contains(err.Error(), fixed) || strings.Contains(err.Error(), strings.TrimLeft(fixed, "0")) {
 		t.Fatal("error leaks key material")
 	}
 }

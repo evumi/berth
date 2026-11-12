@@ -69,7 +69,7 @@ func forwardCmd(args []string) error {
 			return fmt.Errorf("forward: route %s: %w", parts[0], err)
 		}
 		var members []netip.AddrPort
-		for _, m := range strings.Split(parts[2], ",") {
+		for m := range strings.SplitSeq(parts[2], ",") {
 			a, err := netip.ParseAddrPort(m)
 			if err != nil {
 				return fmt.Errorf("forward: route %s: %w", parts[0], err)

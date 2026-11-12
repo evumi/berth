@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -279,9 +280,7 @@ func TestAuthorizationCodeFlow(t *testing.T) {
 	}
 	// Only loopback redirects are accepted.
 	bad := url.Values{}
-	for k, v := range q {
-		bad[k] = v
-	}
+	maps.Copy(bad, q)
 	bad.Set("redirect_uri", "https://evil.example/callback")
 	if res := h.authorize(bad); res.StatusCode == http.StatusFound && strings.HasPrefix(res.Header.Get("Location"), "https://evil.example") {
 		t.Fatal("redirected to a foreign host")
@@ -310,9 +309,7 @@ func TestAuthorizationCodeFlow(t *testing.T) {
 	exchange := url.Values{"grant_type": {"authorization_code"}, "code": {back.Query().Get("code")}, "redirect_uri": {redirect},
 		"client_id": {ClientID}, "code_verifier": {verifier}}
 	wrong := url.Values{}
-	for k, v := range exchange {
-		wrong[k] = v
-	}
+	maps.Copy(wrong, exchange)
 	wrong.Set("code_verifier", "x"+verifier)
 	if code, _ := h.post(Path+"/token", wrong); code == http.StatusOK {
 		t.Fatal("exchange with the wrong verifier succeeded")

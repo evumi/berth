@@ -191,7 +191,7 @@ func TestAnalyticsCountersSurviveARestart(t *testing.T) {
 	if err := e.Apply(table("1", "a.example", "b.example")); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		e.analytics.add("a.example", OutcomeInjected)
 	}
 	e.analytics.add("a.example", SkipCSP)

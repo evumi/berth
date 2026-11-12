@@ -33,8 +33,7 @@ func TestUpdateAgentEndToEnd(t *testing.T) {
 	}
 	addr := startPanel(t, p)
 	dir := t.TempDir()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	if err := Enroll(ctx, addr, "join-123", fingerprint(ca.cert.Raw), dir, "h1"); err != nil {
 		t.Fatal(err)
 	}

@@ -51,7 +51,7 @@ func selfSigned(t *testing.T, names ...string) tls.Certificate {
 func TestPassthroughTraefik(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -153,7 +153,7 @@ func TestPassthroughTraefik(t *testing.T) {
 		return tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, &tls.Config{ServerName: sni, InsecureSkipVerify: true})
 	}
 	var conn *tls.Conn
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		if conn, err = dial("derp.example.test"); err == nil {
 			if cn := conn.ConnectionState().PeerCertificates[0].Subject.CommonName; cn == "berth-test-headscale" {
 				break

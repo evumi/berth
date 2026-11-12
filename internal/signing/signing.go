@@ -62,7 +62,7 @@ func Verify(secret []byte, header string, body []byte, now time.Time, tolerance 
 	var t int64
 	haveT := false
 	var sigs []string
-	for _, part := range strings.Split(header, ",") {
+	for part := range strings.SplitSeq(header, ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			return ErrMalformed

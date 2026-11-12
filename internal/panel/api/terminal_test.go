@@ -446,7 +446,7 @@ func TestTerminalUnavailable(t *testing.T) {
 func TestTerminalSessionCaps(t *testing.T) {
 	tw := setupTermWorld(t)
 	var open []*websocket.Conn
-	for i := 0; i < terminalPerUser; i++ {
+	for i := range terminalPerUser {
 		c, _, err := tw.dial(t, tw.owner, tw.orgA, tw.inst, "")
 		if err != nil {
 			t.Fatal(err)
@@ -481,7 +481,7 @@ func TestTerminalSessionCaps(t *testing.T) {
 
 	// org cap across nodes (each node holds at most half for one org)
 	var cnt terminalCounter
-	for i := 0; i < terminalPerOrg; i++ {
+	for i := range terminalPerOrg {
 		if te := cnt.acquire("org", "u"+string(rune('a'+i)), "node"+string(rune('0'+i%3))); te != nil {
 			t.Fatalf("org cap hit at %d: %v", i, te)
 		}
@@ -500,7 +500,7 @@ func TestTerminalSessionCaps(t *testing.T) {
 func TestTerminalNodeCaps(t *testing.T) {
 	var cnt terminalCounter
 	user := func(org string, i int) string { return org + "-u" + string(rune('a'+i/terminalPerUser)) }
-	for i := 0; i < terminalPerOrgNode; i++ {
+	for i := range terminalPerOrgNode {
 		if te := cnt.acquire("orgA", user("A", i), "n1"); te != nil {
 			t.Fatalf("orgA slot %d: %v", i, te)
 		}
@@ -512,7 +512,7 @@ func TestTerminalNodeCaps(t *testing.T) {
 	if te := cnt.acquire("orgA", "A-other", "n2"); te != nil {
 		t.Fatalf("orgA on n2: %v", te)
 	}
-	for i := 0; i < terminalPerNode-terminalPerOrgNode; i++ {
+	for i := range terminalPerNode - terminalPerOrgNode {
 		if te := cnt.acquire("orgB", user("B", i), "n1"); te != nil {
 			t.Fatalf("orgB slot %d: %v", i, te)
 		}
@@ -530,7 +530,7 @@ func TestTerminalNodeCaps(t *testing.T) {
 	for i := 1; i < terminalPerOrgNode; i++ {
 		cnt.release("orgA", user("A", i), "n1")
 	}
-	for i := 0; i < terminalPerNode-terminalPerOrgNode; i++ {
+	for i := range terminalPerNode - terminalPerOrgNode {
 		cnt.release("orgB", user("B", i), "n1")
 	}
 	if len(cnt.byUser)+len(cnt.byOrg)+len(cnt.byNode)+len(cnt.byOrgNode) != 0 {

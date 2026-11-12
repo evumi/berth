@@ -24,9 +24,7 @@ func newPage(t *testing.T, status int, method string, hdr http.Header, body io.R
 	}
 	req.Header.Set("X-Forwarded-Proto", "https") // as forwarded sets it on the outbound request
 	h := http.Header{"Content-Type": {"text/html; charset=utf-8"}}
-	for k, v := range hdr {
-		h[k] = v
-	}
+	maps.Copy(h, hdr)
 	return &http.Response{StatusCode: status, Request: req, Header: h, Body: io.NopCloser(body)}
 }
 

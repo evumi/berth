@@ -77,7 +77,7 @@ func TestForwarderHelperProcess(t *testing.T) {
 		_ = out.Flush()
 	}
 	fail := func(err error) { reply(helperResp{Err: err.Error()}); os.Exit(1) }
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		fail(err)
 	}
@@ -382,7 +382,7 @@ func get(ctx context.Context, cli *client.Client, ctr, url string) (bool, string
 func TestForwarderTwoNodes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	host, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	host, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}

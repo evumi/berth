@@ -100,7 +100,6 @@ func seedDomains(t *testing.T, st *memstore.Store) {
 		{ID: "d3", OrgID: "org1", ServiceID: "s2", EnvironmentID: "e1", Hostname: "api-production.acme.apps.example.com", Generated: true, CertStatus: "pending"},
 		{ID: "d4", OrgID: "org2", ServiceID: "s3", EnvironmentID: "e2", Hostname: "web-pr-7.beta.preview.apps.example.com", Generated: true, CertStatus: "pending"},
 	} {
-		d := d
 		if err := st.Org(d.OrgID).CreateDomain(ctx, &d); err != nil {
 			t.Fatal(err)
 		}

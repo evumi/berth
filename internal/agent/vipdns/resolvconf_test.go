@@ -19,41 +19,41 @@ func TestResolvConf(t *testing.T) {
 	}{
 		{
 			name:         "plain with comments options ipv6",
-			resolv:       ptr("# generated\n; old style comment\nnameserver 1.1.1.1 # trailing\noptions edns0 trust-ad\nnameserver 2606:4700::1111\nnameserver bogus\nsearch lan\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"),
-			systemd:      ptr(systemd),
+			resolv:       new("# generated\n; old style comment\nnameserver 1.1.1.1 # trailing\noptions edns0 trust-ad\nnameserver 2606:4700::1111\nnameserver bogus\nsearch lan\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"),
+			systemd:      new(systemd),
 			wantUp:       []string{"1.1.1.1:53", "[2606:4700::1111]:53", "8.8.8.8:53"},
 			wantFallback: []string{"1.1.1.1", "8.8.8.8"},
 		},
 		{
 			name:         "stub resolver falls back to systemd",
-			resolv:       ptr("nameserver 127.0.0.53\noptions edns0\n"),
-			systemd:      ptr(systemd),
+			resolv:       new("nameserver 127.0.0.53\noptions edns0\n"),
+			systemd:      new(systemd),
 			wantUp:       []string{"127.0.0.53:53", "10.0.0.2:53", "[2001:db8::53]:53"},
 			wantFallback: []string{"10.0.0.2"},
 		},
 		{
 			name:         "stub without systemd file",
-			resolv:       ptr("nameserver 127.0.0.53\n"),
+			resolv:       new("nameserver 127.0.0.53\n"),
 			wantUp:       []string{"127.0.0.53:53"},
 			wantFallback: nil,
 		},
 		{
 			name:         "mixed loopback and real does not consult systemd",
-			resolv:       ptr("nameserver 127.0.0.1\nnameserver 192.168.1.1\n"),
-			systemd:      ptr(systemd),
+			resolv:       new("nameserver 127.0.0.1\nnameserver 192.168.1.1\n"),
+			systemd:      new(systemd),
 			wantUp:       []string{"127.0.0.1:53", "192.168.1.1:53"},
 			wantFallback: []string{"192.168.1.1"},
 		},
 		{
 			name:         "ipv6-only real servers give no container fallback",
-			resolv:       ptr("nameserver ::1\nnameserver fe80::1%eth0\n"),
-			systemd:      ptr(systemd),
+			resolv:       new("nameserver ::1\nnameserver fe80::1%eth0\n"),
+			systemd:      new(systemd),
 			wantUp:       []string{"[::1]:53", "[fe80::1%eth0]:53"},
 			wantFallback: nil,
 		},
 		{
 			name:         "missing resolv.conf uses systemd",
-			systemd:      ptr(systemd),
+			systemd:      new(systemd),
 			wantUp:       []string{"10.0.0.2:53", "[2001:db8::53]:53"},
 			wantFallback: []string{"10.0.0.2"},
 		},
@@ -87,7 +87,8 @@ func TestParseNameserversUnmaps(t *testing.T) {
 	}
 }
 
-func ptr(s string) *string { return &s }
+//go:fix inline
+func ptr(s string) *string { return new(s) }
 
 func write(t *testing.T, dir, name string, content *string) string {
 	t.Helper()

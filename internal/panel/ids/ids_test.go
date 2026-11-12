@@ -33,7 +33,7 @@ func TestOrganizationNamespace(t *testing.T) {
 func TestNew(t *testing.T) {
 	seen := map[string]bool{}
 	for _, p := range []string{User, Org, Project, Environment, Service, Deployment, Instance, Variable, Domain, Node, JoinToken, Certificate, Audit, GitHubInst} {
-		for i := 0; i < 100; i++ {
+		for range 100 {
 			id := New(p)
 			if len(id) != len(p)+21 || !Valid(p, id) {
 				t.Fatalf("bad id %q", id)

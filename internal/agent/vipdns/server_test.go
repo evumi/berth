@@ -403,7 +403,7 @@ func TestForwardSlotsPerNetwork(t *testing.T) {
 		}
 		return r
 	}
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		go ask("127.0.0.1", "slow.")
 	}
 	time.Sleep(200 * time.Millisecond)

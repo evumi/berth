@@ -9,7 +9,7 @@ import (
 // backend's raw reply. WAITAOF, not this health snapshot, confirms each write.
 func CheckPersistence(info string) error {
 	fields := map[string]string{}
-	for _, line := range strings.Split(info, "\n") {
+	for line := range strings.SplitSeq(info, "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if ok {
 			fields[k] = v

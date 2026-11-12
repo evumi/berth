@@ -25,7 +25,7 @@ func TestSameCommandDoesNotRestartTheExecutor(t *testing.T) {
 	if err := m.Set(ctx, cmd); err != nil || !woke() {
 		t.Fatalf("the first command: %v", err)
 	}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if err := m.Set(ctx, &agentpb.SetMoePlugin{Version: "v1.2.3", MemoryLimitMb: 256}); err != nil || woke() {
 			t.Fatalf("the same command again woke the loop (%v)", err)
 		}

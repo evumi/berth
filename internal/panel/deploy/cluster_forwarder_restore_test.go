@@ -114,7 +114,7 @@ func TestRedisForwarderRestoreAttemptsCapped(t *testing.T) {
 	})
 	ctx := context.Background()
 	queued := 0
-	for i := 0; i < maxProxyRestores+2; i++ {
+	for range maxProxyRestores + 2 {
 		offset.Add(int64(forwarderRestoreBackoff + time.Minute))
 		before := latestDeployment(t, e).ID
 		e.o.forwarderPass(ctx)
@@ -171,7 +171,7 @@ func TestRedisForwarderSwitchoverRepushesMembersFirst(t *testing.T) {
 	e.wait(d.ID, core.DeployLive)
 	e.settle()
 	var got []string
-	for i := 0; i < 200; i++ { // the push after the evacuation is asynchronous
+	for range 200 { // the push after the evacuation is asynchronous
 		mu.Lock()
 		got = slices.Clone(order)
 		mu.Unlock()

@@ -42,7 +42,7 @@ func TestTargetRefusesInternalEndpoints(t *testing.T) {
 		"https://[::ffff:127.0.0.1]", "https://0.0.0.0", "https://198.51.100.7", // the panel host itself
 		"https://internal.example.com", "https://metadata.example.com", "https://nxdomain.example.com",
 	} {
-		_, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: ep, Bucket: "b-1", AccessKey: "a", SecretKey: ptr("s3-secret-key-0123456789")})
+		_, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: ep, Bucket: "b-1", AccessKey: "a", SecretKey: new("s3-secret-key-0123456789")})
 		var ie *InputError
 		if !errors.As(err, &ie) || ie.Code != CodeUnreachable || ie.Field != "endpoint" || ie.Msg != "backup storage is not reachable" {
 			t.Errorf("%s: %v", ep, err)
@@ -51,7 +51,7 @@ func TestTargetRefusesInternalEndpoints(t *testing.T) {
 	if !strings.Contains(logs.String(), "backup target refused") {
 		t.Fatal("refusal details not logged")
 	}
-	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "https://s3.example.com", Bucket: "b-1", AccessKey: "a", SecretKey: ptr("x")}); err != nil {
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "https://s3.example.com", Bucket: "b-1", AccessKey: "a", SecretKey: new("x")}); err != nil {
 		t.Fatalf("public endpoint: %v", err)
 	}
 	e.m.cfg.AllowPrivate = true

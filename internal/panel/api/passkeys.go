@@ -253,10 +253,7 @@ func (s *server) allowFlowStart(w http.ResponseWriter, r *http.Request) bool {
 func (s *server) allowLogin(w http.ResponseWriter, r *http.Request, key string, known bool) bool {
 	ok, wait := s.limiter.AllowLogin(r, key, known)
 	if !ok {
-		secs := int(wait.Round(time.Second) / time.Second)
-		if secs < 1 {
-			secs = 1
-		}
+		secs := max(int(wait.Round(time.Second)/time.Second), 1)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many login attempts; try again later"})
 	}

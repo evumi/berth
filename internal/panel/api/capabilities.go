@@ -185,16 +185,16 @@ func (s *server) putValkeyMembers(w http.ResponseWriter, r *http.Request) {
 // percent-encoded (%2F), which routes as one segment.
 func kvKey(r *http.Request) string {
 	p := r.URL.Path
-	i := strings.Index(p, "/environments/")
-	if i < 0 {
+	_, after, ok := strings.Cut(p, "/environments/")
+	if !ok {
 		return ""
 	}
-	rest := p[i+len("/environments/"):]
-	j := strings.Index(rest, "/kv/")
-	if j < 0 {
+	rest := after
+	_, after0, ok0 := strings.Cut(rest, "/kv/")
+	if !ok0 {
 		return ""
 	}
-	return rest[j+len("/kv/"):]
+	return after0
 }
 
 func (s *server) listKV(w http.ResponseWriter, r *http.Request) {

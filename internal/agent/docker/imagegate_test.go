@@ -57,7 +57,7 @@ func (f *fakeImages) listImages(context.Context) ([]localImage, error) {
 	var out []localImage
 	for ref, id := range f.local {
 		li := localImage{ID: id}
-		if at := strings.Index(ref, "@"); at >= 0 {
+		if found := strings.Contains(ref, "@"); found {
 			li.RepoDigests = []string{ref}
 		}
 		out = append(out, li)

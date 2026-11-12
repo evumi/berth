@@ -361,13 +361,11 @@ func TestGeoRealDatabaseRestoreAndUnload(t *testing.T) {
 	waitState(t, restored, "ready")
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 1000 {
 				restored.Country(ip)
 			}
-		}()
+		})
 	}
 	if err := restored.Set(false, "", "test-off"); err != nil {
 		t.Fatal(err)
@@ -398,7 +396,7 @@ func BenchmarkGeoCountry(b *testing.B) {
 // same test binary with -test.run '^$' for a process baseline.
 func TestGeoResidentFootprint(t *testing.T) {
 	m := realManager(t)
-	for i := uint32(0); i < 100000; i++ {
+	for i := range uint32(100000) {
 		x := i * 2654435761
 		m.Country(netip.AddrFrom4([4]byte{byte(x >> 24), byte(x >> 16), byte(x >> 8), byte(x)}))
 	}

@@ -369,9 +369,7 @@ func (m *Manager) startLocked(ctx context.Context, r store.CronRun) {
 	a := &activeRun{id: r.ID, kind: r.ExecutionKind, node: r.NodeID, org: r.OrgID, project: r.ProjectID, service: r.ServiceID, env: r.EnvironmentID, job: r.JobID,
 		cancel: cancel, cancelReq: make(chan struct{}), done: make(chan struct{})}
 	m.active[r.ID] = a
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	m.wg.Go(func() {
 		defer close(a.done)
 		defer cancel()
 		m.execute(rctx, ctx, a, r)
@@ -379,7 +377,7 @@ func (m *Manager) startLocked(ctx context.Context, r store.CronRun) {
 		delete(m.active, r.ID)
 		m.mu.Unlock()
 		m.Kick() // a slot is free
-	}()
+	})
 }
 
 // cancelAll stops every run of this panel (shutdown).

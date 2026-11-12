@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -241,10 +242,5 @@ func (a *agent) meshPeerOnline(ctx context.Context, host string) error {
 }
 
 func peerHasIP(p mesh.Peer, ip string) bool {
-	for _, a := range p.TailscaleIPs {
-		if a == ip {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.TailscaleIPs, ip)
 }

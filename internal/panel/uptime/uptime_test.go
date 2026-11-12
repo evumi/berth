@@ -249,8 +249,7 @@ func TestProbeDefaultGuardRefusesLoopback(t *testing.T) {
 }
 
 func TestRunRecordsChecks(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	defer srv.Close()
 	ms := memstore.New()
@@ -258,7 +257,7 @@ func TestRunRecordsChecks(t *testing.T) {
 	m := New(Config{Store: ms, AllowPrivate: true, Tick: 10 * time.Millisecond, Log: slog.New(slog.DiscardHandler)})
 	u := srv.URL + "/"
 	f := 2
-	mon, err := m.Create(ctx, "org_a", Input{URL: &u, FailuresBeforeAlert: &f, IntervalSeconds: ptrInt(30), TimeoutSeconds: ptrInt(2)}, "usr")
+	mon, err := m.Create(ctx, "org_a", Input{URL: &u, FailuresBeforeAlert: &f, IntervalSeconds: new(30), TimeoutSeconds: new(2)}, "usr")
 	must(t, err)
 	go m.Run(ctx)
 	deadline := time.Now().Add(5 * time.Second)
@@ -281,4 +280,5 @@ func TestRunRecordsChecks(t *testing.T) {
 	t.Fatal("no probe within 5 s")
 }
 
-func ptrInt(v int) *int { return &v }
+//go:fix inline
+func ptrInt(v int) *int { return new(v) }

@@ -139,7 +139,7 @@ func (s *server) createOrgFor(ctx context.Context, st store.Store, name, ownerID
 	if manual != "" && !ids.OrgSlug(manual) {
 		return nil, invalid("slug", "slug must be 5–8 lowercase letters or digits and cannot be a reserved name")
 	}
-	for attempt := 0; attempt < 5; attempt++ {
+	for range 5 {
 		slug := manual
 		if slug == "" {
 			slug = ids.Random(6)
@@ -215,10 +215,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), req.Email, s.now())
 	if ok, wait := s.limiter.AllowLogin(r, req.Email, known); !ok {
-		secs := int(wait.Round(time.Second) / time.Second)
-		if secs < 1 {
-			secs = 1
-		}
+		secs := max(int(wait.Round(time.Second)/time.Second), 1)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many login attempts; try again later"})
 		return

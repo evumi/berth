@@ -65,8 +65,7 @@ func (s *system) NodeEdgeLogPage(_ context.Context, node string, f store.EdgeLog
 		limit = core.EdgeLogLimit
 	}
 	entries := s.edgeLogs[node]
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := entries[i]
+	for _, e := range slices.Backward(entries) {
 		if e.received.Before(f.Since) || f.Before > 0 && e.entry.ID >= f.Before || f.Level != "" && e.entry.Level != f.Level {
 			continue
 		}
@@ -88,8 +87,7 @@ func (s *system) PruneNodeEdgeLogs(_ context.Context, node string, since time.Ti
 	entries := s.edgeLogs[node]
 	kept := []memoryEdgeLog{}
 	var used int64
-	for i := len(entries) - 1; i >= 0; i-- {
-		e := entries[i]
+	for _, e := range slices.Backward(entries) {
 		if e.received.Before(since) {
 			continue
 		}

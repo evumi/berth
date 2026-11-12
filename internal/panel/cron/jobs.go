@@ -199,8 +199,7 @@ func validate(c *berthjson.Cron) error {
 		return invalid("target.kind", "target.kind must be command or http")
 	}
 	if err := berthjson.Validate(c, ""); err != nil {
-		var fe *berthjson.FieldError
-		if errors.As(err, &fe) {
+		if fe, ok := errors.AsType[*berthjson.FieldError](err); ok {
 			f := fe.Field
 			switch {
 			case f == "kind", f == "path", f == "method", strings.HasPrefix(f, "command"):

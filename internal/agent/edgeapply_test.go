@@ -52,8 +52,7 @@ func TestStartEdgePortBusy(t *testing.T) {
 		t.Fatal("non-ingress node reports an edge")
 	}
 	// A free port: Traefik is pointed at it.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	w := &traefik.Writer{Dir: t.TempDir()}
 	free, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := free.Addr().String()

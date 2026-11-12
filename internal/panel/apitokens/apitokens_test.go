@@ -152,7 +152,7 @@ func TestRateLimits(t *testing.T) {
 		_, err := r.Resolve(hr, "x", "jobs", cfcompat.PermSend)
 		return err
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if err := resolve(a, "10.0.0.1:1"); err != nil {
 			t.Fatalf("request %d: %v", i, err)
 		}
@@ -165,7 +165,7 @@ func TestRateLimits(t *testing.T) {
 	}
 	// Bad tokens spend the client's failure budget, then get 429; other clients are not affected.
 	bad := "bat_" + strings.Repeat("y", 43)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := resolve(bad, "10.0.0.9:5"); !errors.Is(err, cfcompat.ErrBadToken) {
 			t.Fatalf("bad %d: %v", i, err)
 		}

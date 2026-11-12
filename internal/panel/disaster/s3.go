@@ -280,10 +280,7 @@ func (c Config) Run(ctx context.Context) error {
 		_ = json.Unmarshal(b, &status)
 	}
 	for {
-		wait := time.Until(status.LastSuccess.Add(c.Interval))
-		if wait > c.Interval {
-			wait = c.Interval
-		}
+		wait := min(time.Until(status.LastSuccess.Add(c.Interval)), c.Interval)
 		if status.Error != "" {
 			wait = 5 * time.Minute
 		}

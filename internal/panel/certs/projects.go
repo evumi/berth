@@ -37,7 +37,7 @@ func providerHash(kind string, creds DNSCredentials) string {
 }
 
 func (m *Manager) mutateHTTPS(ctx context.Context, org string, fn func(*store.HTTPSConfig) error) error {
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		c, err := m.httpsConfig(ctx, org)
 		if err != nil {
 			return err
@@ -327,7 +327,7 @@ func NormalizeCertificateName(raw string) (string, error) {
 	if len(name) > 253 || !hostRE.MatchString(base) {
 		return "", core.ErrInvalid
 	}
-	for _, part := range strings.Split(base, ".") {
+	for part := range strings.SplitSeq(base, ".") {
 		if len(part) > 63 {
 			return "", core.ErrInvalid
 		}
@@ -662,7 +662,6 @@ func (m *Manager) orgPlans(ctx context.Context, domains []core.Domain, certifica
 			return nil, nil, err
 		}
 		for _, r := range cfg.Requests {
-			r := r
 			if !m.allowedCertificateName(org, r.Name) {
 				continue
 			}

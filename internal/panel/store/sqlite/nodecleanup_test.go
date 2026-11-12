@@ -22,7 +22,7 @@ func TestNodeCleanupRetainedImages(t *testing.T) {
 		for _, env := range []string{g.prod.ID, g.preview.ID} {
 			// Equal timestamps deliberately exercise the stable insertion-order tie break.
 			now := time.Now().UTC().Truncate(time.Second)
-			for j := 0; j < 4; j++ {
+			for j := range 4 {
 				img := fmt.Sprintf("history:%s:%s:%d", g.org.ID, env, j)
 				d := &core.Deployment{ServiceID: g.service.ID, EnvironmentID: env, Status: core.DeploySuperseded, Image: img, CreatedAt: now}
 				must(t, os.CreateDeployment(ctx, d))

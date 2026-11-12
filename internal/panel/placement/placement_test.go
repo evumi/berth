@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -86,8 +87,7 @@ func (f *fakeOrg) ExternalAccess(_ context.Context, svc string) (*store.External
 // (deployment id = instance's DeploymentID; one deployment per instance, newest last in insts).
 func (f *fakeOrg) DeploymentPage(_ context.Context, svc string, flt store.DeploymentFilter) ([]core.Deployment, error) {
 	var out []core.Deployment
-	for i := len(f.stopped) - 1; i >= 0; i-- {
-		in := f.stopped[i]
+	for _, in := range slices.Backward(f.stopped) {
 		if in.ServiceID == svc && in.OrgID == f.org && (flt.EnvironmentID == "" || in.EnvironmentID == flt.EnvironmentID) {
 			out = append(out, core.Deployment{ID: in.DeploymentID, ServiceID: svc, EnvironmentID: in.EnvironmentID})
 		}

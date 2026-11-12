@@ -211,7 +211,7 @@ func TestHealthJitterKeepsBackend(t *testing.T) {
 		&agentpb.EdgeHost{Host: host, Backends: []*agentpb.EdgeBackend{{Url: url}}, HealthPath: "/ready"})
 	p := e.tab.Load().hosts[host].pool
 	waitFor(t, 2*time.Second, "the first check", func() bool { return a.checks.Load() >= 1 })
-	for round := 0; round < 3; round++ {
+	for round := range 3 {
 		before := a.checks.Load()
 		a.status.Store(503)
 		waitFor(t, 2*time.Second, "a failed check", func() bool { return a.checks.Load() > before })
@@ -388,7 +388,7 @@ func TestRefusedConnectionStillFailsOver(t *testing.T) {
 		Backends: []*agentpb.EdgeBackend{{Url: dead}, {Url: url}}, HealthPath: "/ready"}}}); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		rec := httptest.NewRecorder()
 		e.ServeHTTP(rec, httptest.NewRequest("GET", "http://"+host+"/", nil))
 		if rec.Code != 200 {

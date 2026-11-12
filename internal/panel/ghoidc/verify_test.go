@@ -184,7 +184,7 @@ func TestCacheRotationAndExpiry(t *testing.T) {
 	check(rotated, "two", true)
 	check(key, "one", false)
 	// New misses share one refresh budget, regardless of their kid.
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		check(key, "missing", false)
 	}
 	if requests.Load() != 2 {
@@ -216,14 +216,12 @@ func TestConcurrentFetch(t *testing.T) {
 	v := verifier(t, server.URL, func() time.Time { return now })
 	token := sign(t, key, jose.RS256, "one", validClaims(now))
 	var wg sync.WaitGroup
-	for i := 0; i < 30; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 30 {
+		wg.Go(func() {
 			if _, err := v.Verify(context.Background(), token, testAudience); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if requests.Load() != 1 {

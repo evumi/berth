@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"regexp"
@@ -149,9 +150,7 @@ func Parse(ctx context.Context, doc []byte, opt Options) (*Plan, error) {
 
 	missing := map[string]bool{}
 	env := types.Mapping{}
-	for k, v := range opt.Env {
-		env[k] = v
-	}
+	maps.Copy(env, opt.Env)
 	details := types.ConfigDetails{
 		WorkingDir:  "/berth-compose-import", // never read: no paths are resolved
 		ConfigFiles: []types.ConfigFile{{Filename: "compose.yaml", Content: doc}},

@@ -53,7 +53,7 @@ func TestLoginKnownDeviceDuringRotationAttack(t *testing.T) {
 		t.Fatal("no known-device cookie after login")
 	}
 	limited := 0
-	for i := 0; i < 400; i++ {
+	for i := range 400 {
 		if res := postLogin(t, h.srv.URL, "owner@example.com", "wrong password", fmt.Sprintf("2001:db8:%x::1", i)); res.StatusCode == 429 {
 			limited++
 		}
@@ -80,7 +80,7 @@ func TestLoginKnownDeviceDuringRotationAttack(t *testing.T) {
 	// account from that account's cap
 	other := h.client()
 	other.hc.Jar.SetCookies(mustURL(h.srv.URL+"/api/v1/auth/login"), []*http.Cookie{{Name: auth.DeviceCookie, Value: dev.Value, Path: "/api/v1/auth"}})
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		postLogin(t, h.srv.URL, "member@example.com", "wrong", fmt.Sprintf("2001:db9:%x::1", i))
 	}
 	if res := other.loginAs(t, "member@example.com", "member password", "203.0.113.31"); res.StatusCode != 429 {
@@ -109,13 +109,13 @@ func TestLoginRefusesOversizedEmail(t *testing.T) {
 	h := newHarness(t)
 	big := strings.Repeat("a", 900<<10) + "@example.com"
 	// refused before the limiter: never 429, never a key
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		if res := postLogin(t, h.srv.URL, big, "x", ""); res.StatusCode != 401 {
 			t.Fatalf("attempt %d: status %d", i, res.StatusCode)
 		}
 	}
 	// nothing was recorded: the same client is not limited for a real attempt
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		if res := postLogin(t, h.srv.URL, "nobody@example.com", "x", ""); res.StatusCode != 401 {
 			t.Fatalf("attempt %d: %d", i, res.StatusCode)
 		}
@@ -127,7 +127,7 @@ func TestLoginRefusesOversizedEmail(t *testing.T) {
 func TestLoginAttackerBehindProxyDoesNotLockOutOwner(t *testing.T) {
 	h := newHarness(t)
 	setupWorld(t, h)
-	for i := 0; i < 11; i++ {
+	for range 11 {
 		postLogin(t, h.srv.URL, "owner@example.com", "wrong password", "203.0.113.66")
 	}
 	if res := postLogin(t, h.srv.URL, "owner@example.com", "wrong password", "203.0.113.66"); res.StatusCode != 429 || res.Header.Get("Retry-After") == "" {

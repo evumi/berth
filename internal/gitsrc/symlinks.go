@@ -3,6 +3,7 @@ package gitsrc
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -83,7 +84,7 @@ func newLinkResolver(ctx context.Context, links map[string]string) *linkResolver
 // node returns the trie node for a link-free directory path, creating it.
 func (r *linkResolver) node(p string) int32 {
 	var cur int32
-	for _, c := range strings.Split(p, "/") {
+	for c := range strings.SplitSeq(p, "/") {
 		if c == "" || c == "." {
 			continue
 		}
@@ -135,7 +136,7 @@ func (r *linkResolver) walk(node int32, off int, target string, depth int) linkR
 		return linkResult{err: err}
 	}
 	hops := 0
-	for _, c := range strings.Split(target, "/") {
+	for c := range strings.SplitSeq(target, "/") {
 		r.steps++
 		if r.steps > maxResolveSteps {
 			return linkResult{err: errBudget}
@@ -205,9 +206,7 @@ func checkSymlinks(ctx context.Context, links map[string]string) error {
 // the repository root.
 func symlinkWithin(links map[string]string, name, target string) bool {
 	all := make(map[string]string, len(links)+1)
-	for k, v := range links {
-		all[k] = v
-	}
+	maps.Copy(all, links)
 	all[name] = target
 	r := newLinkResolver(context.Background(), all)
 	n := r.node(name)

@@ -16,6 +16,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -318,7 +319,7 @@ func parseRequest(req *agentpb.ApplyEnvProxies) ([]parsedEnv, error) {
 				environmentHostname = env.ServiceHostname(id)
 				legacyHostname = core.ServiceHostname(id, envID)
 				for _, name := range sv.ServiceHostnames(env) {
-					for _, label := range strings.Split(name, ".") {
+					for label := range strings.SplitSeq(name, ".") {
 						if !aliasRE.MatchString(label) {
 							return nil, invalid("environment %s: service hostname %q", envID, name)
 						}
@@ -469,9 +470,7 @@ func slots(envID, netName string, labels map[string]string, svcs []Service, keep
 	used := map[int]map[int]bool{}
 	copyLabels := func() map[string]string {
 		l := map[string]string{}
-		for k, v := range labels {
-			l[k] = v
-		}
+		maps.Copy(l, labels)
 		return l
 	}
 	free := func(n int, s Service) bool {

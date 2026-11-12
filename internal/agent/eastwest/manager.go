@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -441,7 +442,7 @@ func placement(cs []ProxyContainer) Placement {
 		if out[env] == nil {
 			out[env] = map[string]int{}
 		}
-		for _, a := range strings.Split(c.Labels[LabelAliases], ",") {
+		for a := range strings.SplitSeq(c.Labels[LabelAliases], ",") {
 			if a != "" {
 				out[env][a] = slot
 			}
@@ -579,12 +580,8 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing [
 			byName[p.Name+replacedSuffix] = c
 		}
 		labels := map[string]string{}
-		for k, v := range m.cfg.ExtraLabels {
-			labels[k] = v
-		}
-		for k, v := range p.Labels {
-			labels[k] = v
-		}
+		maps.Copy(labels, m.cfg.ExtraLabels)
+		maps.Copy(labels, p.Labels)
 		labels[LabelSystem] = SystemProxy
 		labels[LabelSlot] = strconv.Itoa(p.Slot)
 		labels[LabelAliases] = strings.Join(p.Aliases(), ",")

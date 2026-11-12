@@ -239,7 +239,7 @@ func allowedRequest(r *http.Request) bool {
 			return false
 		}
 	}
-	for _, component := range strings.Split(r.URL.Path, "/") {
+	for component := range strings.SplitSeq(r.URL.Path, "/") {
 		if component == "." || component == ".." || strings.ContainsAny(component, "\\\x00") {
 			return false
 		}

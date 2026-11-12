@@ -262,19 +262,19 @@ func TestScopedOverrides(t *testing.T) {
 	}{
 		{"defaults", func(*world) []RuleInput { return nil }, true},
 		{"service off", func(w *world) []RuleInput {
-			return []RuleInput{{Kind: KindCrashLoop, ServiceID: w.service, Enabled: ptr(false)}}
+			return []RuleInput{{Kind: KindCrashLoop, ServiceID: w.service, Enabled: new(false)}}
 		}, false},
 		{"project off", func(w *world) []RuleInput {
-			return []RuleInput{{Kind: KindCrashLoop, ProjectID: w.project, Enabled: ptr(false)}}
+			return []RuleInput{{Kind: KindCrashLoop, ProjectID: w.project, Enabled: new(false)}}
 		}, false},
 		{"higher threshold for the environment", func(w *world) []RuleInput {
-			return []RuleInput{{Kind: KindCrashLoop, ServiceID: w.service, EnvironmentID: w.prod, Threshold: ptr(10.0)}}
+			return []RuleInput{{Kind: KindCrashLoop, ServiceID: w.service, EnvironmentID: w.prod, Threshold: new(10.0)}}
 		}, false},
 		{"service on beats project off", func(w *world) []RuleInput {
-			return []RuleInput{{Kind: KindCrashLoop, ProjectID: w.project, Enabled: ptr(false)}, {Kind: KindCrashLoop, ServiceID: w.service}}
+			return []RuleInput{{Kind: KindCrashLoop, ProjectID: w.project, Enabled: new(false)}, {Kind: KindCrashLoop, ServiceID: w.service}}
 		}, true},
 		{"environment off beats service on", func(w *world) []RuleInput {
-			return []RuleInput{{Kind: KindCrashLoop, ServiceID: w.service}, {Kind: KindCrashLoop, ServiceID: w.service, EnvironmentID: w.prod, Enabled: ptr(false)}}
+			return []RuleInput{{Kind: KindCrashLoop, ServiceID: w.service}, {Kind: KindCrashLoop, ServiceID: w.service, EnvironmentID: w.prod, Enabled: new(false)}}
 		}, false},
 	}
 	for _, tc := range tests {
@@ -463,12 +463,12 @@ func TestCreateRuleValidation(t *testing.T) {
 		{"org-wide override", RuleInput{Kind: KindCPU}, "service_id"},
 		{"environment alone", RuleInput{Kind: KindCPU, ProjectID: "prj_shop", EnvironmentID: "env_pr7"}, "environment_id"},
 		{"node disk scoped", RuleInput{Kind: KindNodeDisk, ServiceID: "svc_web"}, "kind"},
-		{"threshold range", RuleInput{Kind: KindCPU, ServiceID: "svc_web", Threshold: ptr(150.0)}, "threshold"},
-		{"fractional count", RuleInput{Kind: KindCrashLoop, ServiceID: "svc_web", Threshold: ptr(2.5)}, "threshold"},
-		{"window minutes", RuleInput{Kind: KindCPU, ServiceID: "svc_web", WindowSeconds: ptr(130)}, "window_seconds"},
-		{"oom threshold", RuleInput{Kind: KindOOM, ServiceID: "svc_web", Threshold: ptr(1.0)}, "threshold"},
-		{"min requests", RuleInput{Kind: KindHTTP5xx, ServiceID: "svc_web", MinRequests: ptr(0)}, "min_requests"},
-		{"repeat", RuleInput{Kind: KindCPU, ServiceID: "svc_web", RepeatSeconds: ptr(60)}, "repeat_seconds"},
+		{"threshold range", RuleInput{Kind: KindCPU, ServiceID: "svc_web", Threshold: new(150.0)}, "threshold"},
+		{"fractional count", RuleInput{Kind: KindCrashLoop, ServiceID: "svc_web", Threshold: new(2.5)}, "threshold"},
+		{"window minutes", RuleInput{Kind: KindCPU, ServiceID: "svc_web", WindowSeconds: new(130)}, "window_seconds"},
+		{"oom threshold", RuleInput{Kind: KindOOM, ServiceID: "svc_web", Threshold: new(1.0)}, "threshold"},
+		{"min requests", RuleInput{Kind: KindHTTP5xx, ServiceID: "svc_web", MinRequests: new(0)}, "min_requests"},
+		{"repeat", RuleInput{Kind: KindCPU, ServiceID: "svc_web", RepeatSeconds: new(60)}, "repeat_seconds"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -483,7 +483,7 @@ func TestCreateRuleValidation(t *testing.T) {
 	if _, err := w.m.CreateRule(ctx, w.other, RuleInput{Kind: KindCPU, ServiceID: w.service}); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("cross-org scope: %v", err)
 	}
-	r, err := w.m.CreateRule(ctx, w.org, RuleInput{Kind: KindCPU, ServiceID: w.service, Threshold: ptr(75.0)})
+	r, err := w.m.CreateRule(ctx, w.org, RuleInput{Kind: KindCPU, ServiceID: w.service, Threshold: new(75.0)})
 	must(t, err)
 	if r.WindowSeconds != 600 || !r.Enabled || r.Builtin {
 		t.Fatalf("override %+v", r)
@@ -498,9 +498,10 @@ func TestCreateRuleValidation(t *testing.T) {
 	if _, err := w.m.UpdateRule(ctx, w.org, def.ID, RuleInput{Kind: KindMemory}); err == nil {
 		t.Fatal("kind change accepted")
 	}
-	if _, err := w.m.UpdateRule(ctx, w.other, def.ID, RuleInput{Enabled: ptr(true)}); !errors.Is(err, core.ErrNotFound) {
+	if _, err := w.m.UpdateRule(ctx, w.other, def.ID, RuleInput{Enabled: new(true)}); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("cross-org update: %v", err)
 	}
 }
 
-func ptr[T any](v T) *T { return &v }
+//go:fix inline
+func ptr[T any](v T) *T { return new(v) }

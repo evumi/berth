@@ -300,8 +300,8 @@ func (f *fixture) commit(t *testing.T, msg string, files map[string]string) plum
 	for name, content := range files {
 		p := filepath.Join(f.dir, filepath.FromSlash(name))
 		must(t, os.MkdirAll(filepath.Dir(p), 0o755))
-		if strings.HasPrefix(content, "symlink:") {
-			must(t, os.Symlink(strings.TrimPrefix(content, "symlink:"), p))
+		if after, ok := strings.CutPrefix(content, "symlink:"); ok {
+			must(t, os.Symlink(after, p))
 		} else {
 			must(t, os.WriteFile(p, []byte(content), 0o644))
 		}

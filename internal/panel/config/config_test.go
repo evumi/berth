@@ -358,7 +358,7 @@ func TestOrgQuota(t *testing.T) {
 	o := f.st.Org("org1")
 	big := `{"v":"` + strings.Repeat("x", 500<<10) + `"}`
 	var envs []string
-	for i := 0; i < 11; i++ {
+	for i := range 11 {
 		e := &core.Environment{ID: "env_q" + string(rune('a'+i)), ProjectID: "prj1", Kind: core.EnvPreview, Name: "q" + string(rune('a'+i)), Status: core.EnvActive}
 		if err := o.CreateEnvironment(ctx, e); err != nil {
 			t.Fatal(err)

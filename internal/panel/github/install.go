@@ -416,7 +416,7 @@ func (a *App) FindRepo(ctx context.Context, os store.OrgStore, repoID int64) (*R
 	if err != nil {
 		return nil, err
 	}
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		for _, in := range insts {
 			if pass == 1 {
 				a.Forget(in.InstallationID)

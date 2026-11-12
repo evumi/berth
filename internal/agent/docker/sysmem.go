@@ -45,9 +45,7 @@ func (r *Runtime) SystemMemory(ctx context.Context) (SystemMemory, error) {
 			if label == LabelSystem {
 				kind = c.Labels[LabelSystem]
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				if mem, ok := r.containerMemory(ctx, c.ID); ok {
@@ -55,7 +53,7 @@ func (r *Runtime) SystemMemory(ctx context.Context) (SystemMemory, error) {
 					out.add(kind, mem)
 					mu.Unlock()
 				}
-			}()
+			})
 		}
 	}
 	wg.Wait()

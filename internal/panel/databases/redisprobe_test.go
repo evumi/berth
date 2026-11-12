@@ -62,7 +62,7 @@ func TestRedisProxyKeepaliveNoIdleTimeout(t *testing.T) {
 			t.Errorf("config lacks %q", want)
 		}
 	}
-	if first := strings.SplitN(out, "\n", 2)[0]; first != ProxyConfigVersion("redis") {
+	if first, _, _ := strings.Cut(out, "\n"); first != ProxyConfigVersion("redis") {
 		t.Fatalf("version %q", first)
 	}
 }

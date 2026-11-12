@@ -65,7 +65,7 @@ func TestNilAndEmpty(t *testing.T) {
 
 func TestManySecretsMatchesNaive(t *testing.T) {
 	var secrets []string
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		secrets = append(secrets, fmt.Sprintf("secret-%04d-value", i))
 	}
 	r := New(secrets)
@@ -156,7 +156,7 @@ func TestRandomAgainstNaive(t *testing.T) {
 		}
 		return string(b)
 	}
-	for iter := 0; iter < 3000; iter++ {
+	for range 3000 {
 		var pats []string
 		for i := 0; i < 1+rng.IntN(6); i++ {
 			pats = append(pats, gen(4+rng.IntN(4)))
@@ -179,7 +179,7 @@ func TestRandomAgainstNaive(t *testing.T) {
 
 func BenchmarkRedact(b *testing.B) {
 	var secrets []string
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		secrets = append(secrets, fmt.Sprintf("secret-%06d", i))
 	}
 	r := New(secrets)

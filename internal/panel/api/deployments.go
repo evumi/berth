@@ -271,7 +271,7 @@ func (s *server) listDeployments(w http.ResponseWriter, r *http.Request) {
 	}
 	f := store.DeploymentFilter{EnvironmentID: envID, Limit: limit}
 	if v := r.URL.Query().Get("status"); v != "" {
-		for _, st := range strings.Split(v, ",") {
+		for st := range strings.SplitSeq(v, ",") {
 			ds := core.DeployStatus(strings.TrimSpace(st))
 			if !knownDeployStatus(ds) {
 				s.writeError(w, r, invalid("status", "status must be a comma-separated list of deployment statuses"))

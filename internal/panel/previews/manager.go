@@ -226,7 +226,7 @@ func (m *Manager) ensureDomain(ctx context.Context, os store.OrgStore, org *core
 	default:
 		return false, nil
 	}
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		h := host
 		if attempt > 0 {
 			// Another org's slug combination can collide; disambiguate the first label.

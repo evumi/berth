@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -162,12 +163,7 @@ func (s *Server) closeDBConnsLocked(env string, ports ...int) {
 }
 
 func containsInt(xs []int, x int) bool {
-	for _, y := range xs {
-		if y == x {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(xs, x)
 }
 
 // changedDBPorts lists the ports whose route differs between two route sets.

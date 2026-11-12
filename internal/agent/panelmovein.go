@@ -226,7 +226,7 @@ func (p *panelMover) cancel(ctx context.Context) error {
 	wrote, err := os.ReadFile(p.statusPath() + ".files")
 	if err == nil {
 		_ = p.run(ctx, "systemctl", "disable", "--now", "berth-panel.service")
-		for _, path := range strings.Fields(string(wrote)) {
+		for path := range strings.FieldsSeq(string(wrote)) {
 			if clean := filepath.Clean(path); filepath.IsAbs(clean) && strings.Count(clean, "/") >= 2 {
 				_ = os.RemoveAll(filepath.Join(p.fsRoot, clean))
 			}

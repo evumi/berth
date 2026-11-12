@@ -64,7 +64,8 @@ func setup(t *testing.T, cfg Config) *fixture {
 	return f
 }
 
-func ptr(s string) *string { return &s }
+//go:fix inline
+func ptr(s string) *string { return new(s) }
 
 type hook struct {
 	mu    sync.Mutex
@@ -101,15 +102,15 @@ func TestPutValidatesAndHidesSecrets(t *testing.T) {
 		in    ChannelInput
 		field string
 	}{
-		{ChannelInput{Kind: "webhook", URL: ptr("ftp://x")}, ".url"},
-		{ChannelInput{Kind: "webhook", URL: ptr("https://u:p@x.example/h"), SigningSecret: ptr("0123456789abcdef")}, ".url"},
-		{ChannelInput{Kind: "webhook", URL: ptr("https://x.example/h"), SigningSecret: ptr("short")}, ".signing_secret"},
-		{ChannelInput{Kind: "slack", URL: ptr("ftp://hooks.slack.com/x")}, ".url"},
-		{ChannelInput{Kind: "telegram", BotToken: ptr("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ"), Target: "not a chat"}, ".target"},
+		{ChannelInput{Kind: "webhook", URL: new("ftp://x")}, ".url"},
+		{ChannelInput{Kind: "webhook", URL: new("https://u:p@x.example/h"), SigningSecret: new("0123456789abcdef")}, ".url"},
+		{ChannelInput{Kind: "webhook", URL: new("https://x.example/h"), SigningSecret: new("short")}, ".signing_secret"},
+		{ChannelInput{Kind: "slack", URL: new("ftp://hooks.slack.com/x")}, ".url"},
+		{ChannelInput{Kind: "telegram", BotToken: new("123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ"), Target: "not a chat"}, ".target"},
 		{ChannelInput{Kind: "email", Target: "ops@example.com"}, ".kind"}, // no SMTP configured
 		{ChannelInput{Kind: "pager"}, ".kind"},
-		{ChannelInput{Kind: "slack", URL: ptr("https://hooks.slack.com/services/T/B/XXXXXXXX"), Events: []string{"nope"}}, ".events"},
-		{ChannelInput{ID: "ntf_unknown", Kind: "slack", URL: ptr("https://hooks.slack.com/services/T/B/XXXXXXXX")}, ".id"},
+		{ChannelInput{Kind: "slack", URL: new("https://hooks.slack.com/services/T/B/XXXXXXXX"), Events: []string{"nope"}}, ".events"},
+		{ChannelInput{ID: "ntf_unknown", Kind: "slack", URL: new("https://hooks.slack.com/services/T/B/XXXXXXXX")}, ".id"},
 	}
 	for _, c := range bad {
 		_, err := f.n.Put(ctx, f.org, "", []ChannelInput{c.in})
@@ -120,8 +121,8 @@ func TestPutValidatesAndHidesSecrets(t *testing.T) {
 	}
 	slackURL := "https://hooks.slack.com/services/T000/B000/secrettokenABCD"
 	s, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
-		{Kind: "slack", URL: ptr(slackURL), Events: []string{DeploymentFailed}},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "-1001234"},
+		{Kind: "slack", URL: new(slackURL), Events: []string{DeploymentFailed}},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "-1001234"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -165,7 +166,7 @@ func TestWebhookSignedRetriedAndFiltered(t *testing.T) {
 	h := newHook(t)
 	h.fails.Store(2)
 	secret := "whsec-0123456789abcdef"
-	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/hook?token=abc"), SigningSecret: ptr(secret),
+	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "webhook", URL: new(h.srv.URL + "/hook?token=abc"), SigningSecret: new(secret),
 		Events: []string{DeploymentFailed}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +196,7 @@ func TestWebhookAlertCarriesZeroValue(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{})
 	h := newHook(t)
-	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/hook"), SigningSecret: ptr("whsec-0123456789abcdef")}}); err != nil {
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: new(h.srv.URL + "/hook"), SigningSecret: new("whsec-0123456789abcdef")}}); err != nil {
 		t.Fatal(err)
 	}
 	// 5xx back to 0%: a real zero must still reach the receiver.
@@ -228,8 +229,8 @@ func TestSlackTelegramEmail(t *testing.T) {
 	tg := newHook(t)
 	f.n.cfg.TelegramAPI = tg.srv.URL
 	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
-		{Kind: "slack", URL: ptr(slack.srv.URL + "/services/T/B/token")},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "@ops_channel"},
+		{Kind: "slack", URL: new(slack.srv.URL + "/services/T/B/token")},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "@ops_channel"},
 		{Kind: "email", Target: "ops@example.com"},
 	}); err != nil {
 		t.Fatal(err)
@@ -268,7 +269,7 @@ func TestPrivateTargetsRefusedByDefault(t *testing.T) {
 	f := setup(t, Config{Retries: 1})
 	h := newHook(t)
 	f.n = New(Config{Retries: 1}, f.ms, f.box) // AllowPrivate false
-	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/x"), SigningSecret: ptr("0123456789abcdef")}}); err != nil {
+	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "webhook", URL: new(h.srv.URL + "/x"), SigningSecret: new("0123456789abcdef")}}); err != nil {
 		t.Fatal(err)
 	}
 	err := f.n.deliver(ctx, Event{Kind: NodeOffline, OrgID: f.org, Node: "n1"})
@@ -293,7 +294,7 @@ func TestNodeAndCertWatchers(t *testing.T) {
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	f := setup(t, Config{Now: func() time.Time { return now }})
 	h := newHook(t)
-	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: ptr(h.srv.URL + "/services/x")}}); err != nil {
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: new(h.srv.URL + "/services/x")}}); err != nil {
 		t.Fatal(err)
 	}
 	os := f.ms.Org(f.org)

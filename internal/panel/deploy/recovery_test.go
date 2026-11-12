@@ -157,7 +157,7 @@ func TestCrashMidRollingRemovesUnhealthyServing(t *testing.T) {
 // deployments do not wait for it inside their worker, so an unrelated deployment starts.
 func TestUnconfirmedIngressDoesNotStallQueue(t *testing.T) {
 	e := newTestEnv(t, 2)
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		id := fmt.Sprintf("svc_r%d", i)
 		e.service(id, func(s *core.Service) { s.Strategy = core.StrategyRolling; s.Replicas = 2 })
 		d := e.queue(id, nil)
@@ -168,7 +168,7 @@ func TestUnconfirmedIngressDoesNotStallQueue(t *testing.T) {
 	e.agents.unconfirmed = true
 	e.agents.mu.Unlock()
 	var ds []*core.Deployment
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		ds = append(ds, e.queue(fmt.Sprintf("svc_r%d", i), nil))
 	}
 	other := e.queue("svc_r4", nil)
@@ -184,7 +184,7 @@ func TestUnconfirmedIngressDoesNotStallQueue(t *testing.T) {
 	e.agents.unconfirmed = false
 	e.agents.mu.Unlock()
 	e.settle()
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		is, _ := e.st.Org(e.org).ServiceInstances(context.Background(), fmt.Sprintf("svc_r%d", i), e.env)
 		for _, x := range is {
 			if x.State == core.InstanceDraining {

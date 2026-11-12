@@ -117,7 +117,7 @@ func execIn(t *testing.T, cli *client.Client, id string, envs []string, argv ...
 	var out bytes.Buffer
 	_, _ = stdcopy.StdCopy(&out, &out, att.Reader)
 	att.Close()
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		r, err := cli.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
 		if err == nil && !r.Running {
 			return out.String(), r.ExitCode

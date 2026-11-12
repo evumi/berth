@@ -29,8 +29,8 @@ func newCardEnvWith(t *testing.T, retries int, events []string) *cardEnv {
 	ft := newFakeTelegram(t, nil)
 	f.n.cfg.TelegramAPI = ft.srv.URL
 	s, err := f.n.Put(context.Background(), f.org, "en", []ChannelInput{
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "4242", Format: FormatWidget, Events: events},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "-1001234", Format: FormatText},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "4242", Format: FormatWidget, Events: events},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "-1001234", Format: FormatText},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -399,7 +399,7 @@ func TestClosedIsCardOnly(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{Retries: 1})
 	h := newHook(t)
-	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: ptr(h.srv.URL + "/hook"), SigningSecret: ptr("whsec-0123456789abcdef")}}); err != nil {
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "webhook", URL: new(h.srv.URL + "/hook"), SigningSecret: new("whsec-0123456789abcdef")}}); err != nil {
 		t.Fatal(err)
 	}
 	templated := 0

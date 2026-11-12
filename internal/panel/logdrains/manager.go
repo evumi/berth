@@ -390,7 +390,7 @@ func (m *Manager) route(ctx context.Context, it item) {
 			return
 		}
 		res.DeploymentID = dep.ID
-		for _, line := range strings.Split(strings.TrimRight(string(it.build.data), "\n"), "\n") {
+		for line := range strings.SplitSeq(strings.TrimRight(string(it.build.data), "\n"), "\n") {
 			line = strings.TrimSuffix(line, "\r")
 			if line != "" {
 				recs = append(recs, &record{res: res, at: it.build.at, observed: now, build: true, line: line})
@@ -617,10 +617,7 @@ func (w *worker) deliver(ctx context.Context, batch []*record) {
 			w.c.failed.Add(n)
 			return
 		}
-		wait := w.m.backoff(attempt)
-		if se.retryAfter > wait {
-			wait = se.retryAfter
-		}
+		wait := max(se.retryAfter, w.m.backoff(attempt))
 		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

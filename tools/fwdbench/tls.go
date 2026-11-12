@@ -517,7 +517,7 @@ process's utime+stime, over the redis-benchmark run, per request.
 	p("| path | run | TCP p50/p99 | TLS p50/p99 | ready p50/p99 | PING p50/p99 | SET/GET -P 1 | SET/GET -P 16 | CPU µs/req P1/P16 |\n|---|---|---|---|---|---|---|---|---|\n")
 	for _, x := range b.paths {
 		n := max(len(x.Lat), len(x.Plain))
-		for i := 0; i < n; i++ {
+		for i := range n {
 			tp := "– | – | –"
 			if i < len(x.SetP16) {
 				tp = fmt.Sprintf("%.0f/%.0f | %.0f/%.0f | %.2f/%.2f", x.SetP1[i], x.GetP1[i], x.SetP16[i], x.GetP16[i], x.CPUP1[i], x.CPUP16[i])

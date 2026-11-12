@@ -82,7 +82,7 @@ func (g *GitHub) Fetch(ctx context.Context, orgID, repo, branch, subdir string) 
 	}
 	// Pin the branch to a commit first, so the files and the recorded commit agree.
 	ref := make([]string, 0, 4)
-	for _, seg := range strings.Split(branch, "/") {
+	for seg := range strings.SplitSeq(branch, "/") {
 		ref = append(ref, url.PathEscape(seg))
 	}
 	body, err := g.get(ctx, api+"/repos/"+owner+"/"+name+"/commits/"+strings.Join(ref, "/"), "application/vnd.github.sha", token, 256)

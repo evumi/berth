@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,7 @@ func TestDockerLibSQLMembers(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,8 +53,8 @@ func TestDockerLibSQLMembers(t *testing.T) {
 	t.Cleanup(func() {
 		cctx, c := context.WithTimeout(context.Background(), 30*time.Second)
 		defer c()
-		for i := len(cleanup) - 1; i >= 0; i-- {
-			cleanup[i](cctx)
+		for _, c := range slices.Backward(cleanup) {
+			c(cctx)
 		}
 		_, _ = cli.NetworkRemove(cctx, netName, client.NetworkRemoveOptions{})
 	})

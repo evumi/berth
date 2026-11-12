@@ -51,7 +51,7 @@ func validateKind(t *Template) error {
 		if !branchPattern.MatchString(t.Branch) || strings.HasPrefix(t.Branch, "-") || strings.Contains(t.Branch, "..") || strings.Contains(t.Branch, "//") || strings.HasSuffix(t.Branch, "/") || strings.HasSuffix(t.Branch, ".") {
 			return &InputError{"branch", "invalid Git branch"}
 		}
-		for _, part := range strings.Split(t.Branch, "/") {
+		for part := range strings.SplitSeq(t.Branch, "/") {
 			if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
 				return &InputError{"branch", "invalid Git branch"}
 			}

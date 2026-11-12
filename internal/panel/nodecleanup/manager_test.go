@@ -292,8 +292,7 @@ func TestManualVolumeDeletion(t *testing.T) {
 			}
 			err := m.DeleteVolume(context.Background(), "nod_a", name, tc.confirm)
 			if tc.name == "confirm" {
-				var e *InputError
-				if !errors.As(err, &e) {
+				if _, ok := errors.AsType[*InputError](err); !ok {
 					t.Fatal(err)
 				}
 				return

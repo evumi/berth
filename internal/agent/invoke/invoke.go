@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -94,9 +95,7 @@ func (c *Client) Do(ctx context.Context, req Request) Result {
 	if err != nil {
 		return Result{Error: "bad_request"}
 	}
-	for k, v := range req.Header {
-		hr.Header[k] = v
-	}
+	maps.Copy(hr.Header, req.Header)
 	if hr.Header.Get("User-Agent") == "" {
 		hr.Header.Set("User-Agent", "berth-agent")
 	}

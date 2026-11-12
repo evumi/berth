@@ -126,7 +126,7 @@ func readCommand(r *bufio.Reader) ([]string, error) {
 		return nil, errors.New("bad count")
 	}
 	out := make([]string, 0, n)
-	for i := 0; i < n; i++ {
+	for range n {
 		h, err := r.ReadString('\n')
 		if err != nil {
 			return nil, err
@@ -224,7 +224,7 @@ func TestOrdinaryRouteRoundRobinAndRetry(t *testing.T) {
 	if err := f.Apply([]RouteSpec{{Key: "e|svc|6379", Listen: l, Backends: []netip.AddrPort{dead, a.addr(), b.addr()}}}); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		c, err := net.Dial("tcp", l.String())
 		if err != nil {
 			t.Fatal(err)

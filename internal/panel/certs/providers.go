@@ -194,7 +194,7 @@ func dnspodZones(ctx context.Context, cli *dnspod.Client) ([]string, error) {
 		}
 		req := dnspod.NewDescribeDomainListRequest()
 		req.Limit = common.Int64Ptr(limit)
-		req.Offset = common.Int64Ptr(offset)
+		req.Offset = new(offset)
 		resp, err := dnspod.DescribeDomainListWithContext(ctx, cli, req)
 		if err != nil || resp == nil || resp.Response == nil {
 			return nil, errors.New("DNSPod zone listing failed")

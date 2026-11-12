@@ -128,10 +128,7 @@ func (s *Scheduler) free(n core.Node) int {
 	if !ok {
 		return n.MemoryMB
 	}
-	f := n.MemoryMB - used
-	if f < 0 {
-		f = 0
-	}
+	f := max(n.MemoryMB-used, 0)
 	return f
 }
 
@@ -377,7 +374,7 @@ func Spread(cands []Candidate, replicas, memMB int) ([]string, error) {
 		return cands[a].Node.ID < cands[b].Node.ID
 	}
 	out := make([]string, 0, replicas)
-	for r := 0; r < replicas; r++ {
+	for range replicas {
 		best := -1
 		for i := range cands {
 			if free[i] < memMB {
@@ -417,7 +414,7 @@ func spreadRegions(cands []Candidate, replicas, memMB int, rs *regionSpread, exi
 		return rs.less(cands[a].Node, cands[b].Node, count[a], count[b], free[a], free[b])
 	}
 	out := make([]string, 0, replicas)
-	for r := 0; r < replicas; r++ {
+	for range replicas {
 		best := -1
 		for i := range cands {
 			if free[i] < memMB {

@@ -42,7 +42,7 @@ func TestLeasesAndBatchWait(t *testing.T) {
 
 	// A partial batch waits for max_batch_timeout; a full one goes at once.
 	b := Def{Env: env, Name: "batched"}
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		publish(t, c, b, now, `1`, 0, "")
 	}
 	cl, err := Claim(ctx, c, b, now.Add(4*time.Second), 5, time.Minute, 0, 5*time.Second, "n")
@@ -53,7 +53,7 @@ func TestLeasesAndBatchWait(t *testing.T) {
 	if len(cl) != 3 {
 		t.Fatalf("partial batch after the wait: %d", len(cl))
 	}
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		publish(t, c, b, now, `1`, 0, "")
 	}
 	if cl, _ = Claim(ctx, c, b, now, 5, time.Minute, 0, 5*time.Second, "n"); len(cl) != 5 {

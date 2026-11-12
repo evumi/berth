@@ -45,7 +45,7 @@ func testDockerSQLQuery(t *testing.T, kind, imageEnv, portName string, env []str
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,14 +159,14 @@ func testDockerSQLQuery(t *testing.T, kind, imageEnv, portName string, env []str
 			t.Fatalf("insert result: %+v", got)
 		}
 		got = run(t, "SELECT label FROM query_fixture WHERE id = 1", false)
-		assertDockerQueryRows(t, got, []string{"label"}, [][]*string{{dockerQueryString("hello")}})
+		assertDockerQueryRows(t, got, []string{"label"}, [][]*string{{new("hello")}})
 	})
 	if t.Failed() {
 		return
 	}
 	t.Run("select_binary_null_and_exact_integer", func(t *testing.T) {
 		got := run(t, "SELECT label, payload, NULL AS missing, 9007199254740993 AS exact_integer FROM query_fixture WHERE id = 1", false)
-		assertDockerQueryRows(t, got, []string{"label", "payload", "missing", "exact_integer"}, [][]*string{{dockerQueryString("hello"), dockerQueryString(binaryDisplay), nil, dockerQueryString("9007199254740993")}})
+		assertDockerQueryRows(t, got, []string{"label", "payload", "missing", "exact_integer"}, [][]*string{{new("hello"), new(binaryDisplay), nil, new("9007199254740993")}})
 		if got.AffectedRows != 0 || got.Truncated {
 			t.Fatalf("read metadata: %+v", got)
 		}
@@ -190,7 +190,7 @@ func testDockerSQLQuery(t *testing.T, kind, imageEnv, portName string, env []str
 				t.Fatalf("expected MySQL ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, got %v", err)
 			}
 		}
-		assertDockerQueryRows(t, run(t, "SELECT label FROM query_fixture WHERE id = 1", false), []string{"label"}, [][]*string{{dockerQueryString("hello")}})
+		assertDockerQueryRows(t, run(t, "SELECT label FROM query_fixture WHERE id = 1", false), []string{"label"}, [][]*string{{new("hello")}})
 	})
 	t.Run("row_limit", func(t *testing.T) {
 		values := make([]string, QueryMaxRows)
@@ -219,11 +219,12 @@ func testDockerSQLQuery(t *testing.T, kind, imageEnv, portName string, env []str
 		if err != nil || got == nil || got.ErrorCode != "query_failed" || len(got.Json) != 0 {
 			t.Fatalf("oversized result was not rejected: %v %v", got, err)
 		}
-		assertDockerQueryRows(t, run(t, "SELECT id FROM query_fixture WHERE id = 1", false), []string{"id"}, [][]*string{{dockerQueryString("1")}})
+		assertDockerQueryRows(t, run(t, "SELECT id FROM query_fixture WHERE id = 1", false), []string{"id"}, [][]*string{{new("1")}})
 	})
 }
 
-func dockerQueryString(s string) *string { return &s }
+//go:fix inline
+func dockerQueryString(s string) *string { return new(s) }
 
 func assertDockerQueryRows(t *testing.T, got QueryResult, columns []string, rows [][]*string) {
 	t.Helper()

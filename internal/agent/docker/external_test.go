@@ -42,7 +42,7 @@ func TestValidateExternalPorts(t *testing.T) {
 		{"no network", func(r *agentpb.RunContainer) { r.Network, r.NetworkAliases = "", nil }, false},
 		{"no backend port", func(r *agentpb.RunContainer) { r.ContainerPort = 0 }, false},
 		{"too many", func(r *agentpb.RunContainer) {
-			for i := 0; i < 8; i++ {
+			for i := range 8 {
 				r.ExternalPorts = append(r.ExternalPorts, &agentpb.ExternalPort{ContainerPort: 1, HostPort: int32(26000 + i)})
 			}
 		}, false},

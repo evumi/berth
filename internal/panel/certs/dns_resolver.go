@@ -49,7 +49,7 @@ func ResolverFromSpec(spec string) (DNSResolver, error) {
 	servers := DefaultDNSServers
 	if spec != "" {
 		servers = nil
-		for _, s := range strings.Split(spec, ",") {
+		for s := range strings.SplitSeq(spec, ",") {
 			s = strings.TrimSpace(s)
 			if s == "" {
 				continue

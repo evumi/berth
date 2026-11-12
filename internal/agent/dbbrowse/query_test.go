@@ -171,7 +171,7 @@ func postgresQueryPeer(t *testing.T, respond func(*pgproto3.Backend, int, string
 			}
 		}
 		peer.Send(&pgproto3.AuthenticationOk{})
-		peer.Send(&pgproto3.BackendKeyData{ProcessID: 123, SecretKey: 456})
+		peer.Send(&pgproto3.BackendKeyData{ProcessID: 123, SecretKey: []byte{0, 0, 0x01, 0xc8}})
 		peer.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
 		if err = peer.Flush(); err != nil {
 			t.Error(err)
@@ -326,6 +326,32 @@ func TestPostgresQueryExtendedTransactions(t *testing.T) {
 				t.Fatalf("text/null changed: %+v", out)
 			}
 		})
+	}
+}
+
+// pgx 5.8+ reads these from the environment too; each one, honored, would make the
+// plaintext, trust-auth managed connection fail.
+func TestPostgresQueryIgnoresAmbientProtocolSettings(t *testing.T) {
+	t.Setenv("PGCHANNELBINDING", "require")
+	t.Setenv("PGMINPROTOCOLVERSION", "3.2")
+	t.Setenv("PGMAXPROTOCOLVERSION", "3.2")
+	t.Setenv("PGREQUIREAUTH", "scram-sha-256")
+	t.Setenv("PGSSLCERTMODE", "require")
+	t.Setenv("PGSSLNEGOTIATION", "direct")
+	addr, done := postgresQueryPeer(t, func(peer *pgproto3.Backend, step int, sql string) bool {
+		if step == 1 {
+			postgresCommand(peer, "SELECT 0", 'T')
+		} else {
+			postgresCommand(peer, sql, 'T')
+		}
+		return peer.Flush() == nil
+	})
+	out := &QueryResult{}
+	if err := queryPostgres(context.Background(), addr, map[string]string{"POSTGRES_USER": "managed-user", "POSTGRES_DB": "managed-db"}, &agentpb.DatabaseQuery{Sql: "SELECT 1"}, out); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-done; !reflect.DeepEqual(got, []string{"BEGIN READ ONLY", "SELECT 1", "ROLLBACK"}) {
+		t.Fatalf("statements = %q", got)
 	}
 }
 

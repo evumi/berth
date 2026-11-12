@@ -250,8 +250,7 @@ func (f *follower) progress(ctx context.Context, msg string) {
 
 // retryable: a 5xx, a 429 or a transport failure is worth another connection; a refusal is final.
 func retryable(err error) bool {
-	var ae *APIError
-	if errors.As(err, &ae) {
+	if ae, ok := errors.AsType[*APIError](err); ok {
 		return ae.Status >= 500 || ae.Status == 429
 	}
 	return true

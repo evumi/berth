@@ -71,7 +71,7 @@ func TestProjectListingsMatchPerPairReads(t *testing.T) {
 	type key struct{ svc, env string }
 	byPair := func(n int, at func(int) key) map[key][]int {
 		m := map[key][]int{}
-		for i := 0; i < n; i++ {
+		for i := range n {
 			m[at(i)] = append(m[at(i)], i)
 		}
 		return m

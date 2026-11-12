@@ -46,7 +46,7 @@ func serveHTTP(t *testing.T, addr string, h http.Handler) (string, func()) {
 	t.Helper()
 	var ln net.Listener
 	var err error
-	for i := 0; i < 50; i++ { // the port was just released by the panel this one replaces
+	for range 50 { // the port was just released by the panel this one replaces
 		if ln, err = net.Listen("tcp", addr); err == nil {
 			break
 		}

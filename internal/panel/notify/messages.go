@@ -2,6 +2,7 @@ package notify
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -42,12 +43,7 @@ var Kinds = []string{DeploymentFailed, DeploymentLive, ContainerCrashLoop, CertE
 
 // ValidKind reports whether k is an event kind.
 func ValidKind(k string) bool {
-	for _, x := range Kinds {
-		if x == k {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(Kinds, k)
 }
 
 // Event is one notification. Every field is a name, id or a sentence that never contains a
@@ -330,10 +326,7 @@ func duration(zh bool, d time.Duration) string {
 		}
 		return fmt.Sprintf("%d hours", h)
 	}
-	m := int((d + 30*time.Second) / time.Minute)
-	if m < 1 {
-		m = 1
-	}
+	m := max(int((d+30*time.Second)/time.Minute), 1)
 	if zh {
 		return fmt.Sprintf("%d 分钟", m)
 	}

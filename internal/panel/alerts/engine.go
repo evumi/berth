@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -91,8 +92,8 @@ func (m *Manager) ContainerEvent(_ string, ev *agentpb.ContainerEvent) {
 		m.events[id] = append(m.events[id], containerEvent{at: now, oom: true, container: ev.GetContainerId()})
 	case "stop":
 		l := m.events[id]
-		for i := len(l) - 1; i >= 0; i-- {
-			if !l[i].oom && l[i].container == ev.GetContainerId() && now.Sub(l[i].at) < time.Minute {
+		for i, v := range slices.Backward(l) {
+			if !v.oom && v.container == ev.GetContainerId() && now.Sub(v.at) < time.Minute {
 				m.events[id] = append(l[:i], l[i+1:]...)
 				break
 			}

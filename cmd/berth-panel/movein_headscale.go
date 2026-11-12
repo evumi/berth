@@ -515,8 +515,7 @@ func headscaleHealthy(ctx context.Context, base string) error {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		var uerr *url.Error
-		if errors.As(err, &uerr) {
+		if uerr, ok := errors.AsType[*url.Error](err); ok {
 			return uerr.Err
 		}
 		return err

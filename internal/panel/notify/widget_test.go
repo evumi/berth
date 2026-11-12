@@ -202,10 +202,10 @@ func TestTelegramWidgetDelivery(t *testing.T) {
 	f.n.cfg.TelegramAPI = ft.srv.URL
 	f.n.PanelURL = func() string { return "https://berth.example.com" }
 	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "424242", Format: FormatWidget},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "-1001234", Format: FormatWidget},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "@ops_channel", Format: FormatWidget},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "777", Format: FormatText},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "424242", Format: FormatWidget},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "-1001234", Format: FormatWidget},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "@ops_channel", Format: FormatWidget},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "777", Format: FormatText},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestTelegramWidgetRefusedFallsBackToText(t *testing.T) {
 	f := setup(t, Config{Retries: 3})
 	ft := newFakeTelegram(t, map[string]int{"sendWidget": http.StatusBadRequest})
 	f.n.cfg.TelegramAPI = ft.srv.URL
-	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "42", Format: FormatWidget}}); err != nil {
+	if _, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "42", Format: FormatWidget}}); err != nil {
 		t.Fatal(err)
 	}
 	f.n.Notify(Event{Kind: NodeOffline, OrgID: f.org, Node: "edge-1"})
@@ -267,8 +267,8 @@ func TestChannelFormatValidation(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{})
 	for _, in := range []ChannelInput{
-		{Kind: "slack", URL: ptr("https://hooks.slack.com/services/T/B/XXXXXXXX"), Format: FormatWidget},
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "42", Format: "html"},
+		{Kind: "slack", URL: new("https://hooks.slack.com/services/T/B/XXXXXXXX"), Format: FormatWidget},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "42", Format: "html"},
 	} {
 		_, err := f.n.Put(ctx, f.org, "", []ChannelInput{in})
 		var ie *InputError
@@ -277,8 +277,8 @@ func TestChannelFormatValidation(t *testing.T) {
 		}
 	}
 	s, err := f.n.Put(ctx, f.org, "", []ChannelInput{
-		{Kind: "telegram", BotToken: ptr("123456:telegram-bot-token-WXYZ"), Target: "42", Format: FormatWidget},
-		{Kind: "slack", URL: ptr("https://hooks.slack.com/services/T/B/XXXXXXXX")},
+		{Kind: "telegram", BotToken: new("123456:telegram-bot-token-WXYZ"), Target: "42", Format: FormatWidget},
+		{Kind: "slack", URL: new("https://hooks.slack.com/services/T/B/XXXXXXXX")},
 	})
 	if err != nil {
 		t.Fatal(err)

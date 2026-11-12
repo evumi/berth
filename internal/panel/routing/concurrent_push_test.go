@@ -18,7 +18,7 @@ func TestConcurrentPushesStayOrdered(t *testing.T) {
 	r := NewRefresher(st, ag, ingress{{ID: "n1"}, {ID: "n2"}}, kek{}, Options{}, nil)
 	var wg sync.WaitGroup
 	errs := make(chan error, 200)
-	for i := 0; i < 200; i++ {
+	for i := range 200 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()

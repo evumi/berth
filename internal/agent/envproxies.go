@@ -95,7 +95,7 @@ func backendRanges(backendIP, cidr string, ifaces func() ([]netip.Prefix, error)
 	case "":
 	default:
 		var out []netip.Prefix
-		for _, c := range strings.Split(cidr, ",") {
+		for c := range strings.SplitSeq(cidr, ",") {
 			p, err := netip.ParsePrefix(strings.TrimSpace(c))
 			if err != nil {
 				return nil, "", fmt.Errorf("--backend-cidr %q: %w", c, err)

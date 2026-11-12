@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"regexp"
 	"runtime"
@@ -113,7 +114,7 @@ func hostMemBytes() int64 {
 	if err != nil {
 		return 0
 	}
-	for _, line := range strings.Split(string(b), "\n") {
+	for line := range strings.SplitSeq(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) >= 2 && f[0] == "MemTotal:" {
 			kb, err := strconv.ParseInt(f[1], 10, 64)
@@ -408,12 +409,8 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		// one environment; it lists their names in the plan and the frontend mounts each from
 		// the session as a secret, so non-secret build env travels the same way.
 		env := map[string]string{}
-		for k, v := range req.GetBuildEnv() {
-			env[k] = v
-		}
-		for k, v := range req.GetBuildSecrets() {
-			env[k] = v
-		}
+		maps.Copy(env, req.GetBuildEnv())
+		maps.Copy(env, req.GetBuildSecrets())
 		if err := planRailpack(ctx, co.Dir, planDir, env, out); err != nil {
 			return nil, err
 		}
@@ -643,9 +640,7 @@ func labelImageConfig(res *gateway.Result, labels map[string]string) error {
 				return fmt.Errorf("build: image labels: %w", err)
 			}
 		}
-		for lk, lv := range labels {
-			existing[lk] = lv
-		}
+		maps.Copy(existing, labels)
 		var err error
 		if cfg["Labels"], err = json.Marshal(existing); err != nil {
 			return err
@@ -683,9 +678,7 @@ func (e *buildError) Is(target error) bool {
 // Old panels do not send deployment metadata: preserve their request semantics.
 func resolvedBuildEnv(req *agentpb.Build, sha string) map[string]string {
 	env := make(map[string]string, len(req.GetBuildEnv())+1)
-	for k, v := range req.GetBuildEnv() {
-		env[k] = v
-	}
+	maps.Copy(env, req.GetBuildEnv())
 	if env["BERTH"] == "1" {
 		delete(env, "BERTH_GIT_COMMIT_SHA")
 		if req.GetRepoUrl() != "" && sha != "" {

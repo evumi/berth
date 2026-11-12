@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -333,8 +334,8 @@ func Context(ctx context.Context, os store.OrgStore, serviceID, envID string, id
 		}
 	}
 	out := make([]Hit, 0, len(older)+1+len(newer))
-	for i := len(older) - 1; i >= 0; i-- {
-		out = append(out, Hit{RuntimeLogLine: older[i], Stream: streamName(older[i].Stderr)})
+	for _, o := range slices.Backward(older) {
+		out = append(out, Hit{RuntimeLogLine: o, Stream: streamName(o.Stderr)})
 	}
 	out = append(out, Hit{RuntimeLogLine: *l, Stream: streamName(l.Stderr)})
 	for _, x := range newer {

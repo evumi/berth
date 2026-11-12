@@ -129,9 +129,7 @@ func TestDeadPanelAddressDoesNotDelayLiveOne(t *testing.T) {
 	}
 	var held sync.WaitGroup
 	t.Cleanup(func() { hole.Close(); held.Wait() })
-	held.Add(1)
-	go func() {
-		defer held.Done()
+	held.Go(func() {
 		var conns []net.Conn
 		defer func() {
 			for _, c := range conns {
@@ -145,7 +143,7 @@ func TestDeadPanelAddressDoesNotDelayLiveOne(t *testing.T) {
 			}
 			conns = append(conns, c)
 		}
-	}()
+	})
 
 	p := newReconnectPanel(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

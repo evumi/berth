@@ -62,7 +62,7 @@ func extraPortSet(labels map[string]string) map[int32]bool {
 		return nil
 	}
 	out := map[int32]bool{}
-	for _, f := range strings.Split(v, ",") {
+	for f := range strings.SplitSeq(v, ",") {
 		if n, err := strconv.Atoi(f); err == nil && n > 0 && n <= 65535 {
 			out[int32(n)] = true
 		}

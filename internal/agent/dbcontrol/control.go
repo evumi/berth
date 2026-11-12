@@ -688,7 +688,7 @@ func planRedisProbeUser(env map[string]string) (*op, error) {
 
 func parseRedisInfo(out []byte) (*agentpb.DatabaseControlResult, error) {
 	info := map[string]string{}
-	for _, l := range strings.Split(string(out), "\n") {
+	for l := range strings.SplitSeq(string(out), "\n") {
 		if k, v, ok := strings.Cut(strings.TrimSpace(l), ":"); ok {
 			info[k] = v
 		}

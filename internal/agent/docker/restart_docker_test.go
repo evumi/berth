@@ -3,7 +3,6 @@
 package docker
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -18,8 +17,7 @@ import (
 // stays the one that answers, Hello reports it, and every start event carries it.
 func TestDockerRestartKeepsBackendAddr(t *testing.T) {
 	r, run := newTestRuntime(t, imgBusybox)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	inst := "restart-" + run
 	evs := make(chan *agentpb.ContainerEvent, 100)
 	go func() { _ = r.Events(ctx, func(e *agentpb.ContainerEvent) { evs <- e }) }()

@@ -724,7 +724,7 @@ func (m *Manager) usedMemory(ctx context.Context, t *target) (int64, error) {
 	if r[0].GetError() != "" {
 		return 0, errors.New("valkey: " + r[0].GetError())
 	}
-	for _, l := range strings.Split(string(r[0].GetStr()), "\n") {
+	for l := range strings.SplitSeq(string(r[0].GetStr()), "\n") {
 		if v, ok := strings.CutPrefix(strings.TrimSpace(l), "used_memory:"); ok {
 			return strconv.ParseInt(v, 10, 64)
 		}
@@ -770,9 +770,7 @@ func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.S
 	if svc.Platform != core.PlatformValkey || env.Kind != core.EnvProduction {
 		return
 	}
-	m.bg.Add(1)
-	go func() {
-		defer m.bg.Done()
+	m.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		unlock := m.lock(svc.ProjectID)
@@ -793,7 +791,7 @@ func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.S
 				_ = os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID, []string{store.ValkeyProvisioning}, store.ValkeyFailed, msg, m.now())
 			}
 		}
-	}()
+	})
 }
 
 // makeReady applies the users of every live environment and marks the Valkey ready. Called
@@ -885,13 +883,11 @@ func (m *Manager) appliedFP(projectID string) string {
 // startTeardown deletes the Valkey service (containers, volume, rows) in the background, then
 // the Valkey row and its users.
 func (m *Manager) startTeardown(orgID, projectID, serviceID string) {
-	m.bg.Add(1)
-	go func() {
-		defer m.bg.Done()
+	m.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		m.teardown(ctx, orgID, projectID, serviceID)
-	}()
+	})
 }
 
 func (m *Manager) teardown(ctx context.Context, orgID, projectID, serviceID string) {

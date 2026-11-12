@@ -26,7 +26,7 @@ func TestDockerRedisBrowseAndExecDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestDockerRedisBrowseAndExecDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 30; i++ {
+	for range 30 {
 		_, err = valkey.Run(ctx, addr, "", "browse-fixture", []*agentpb.ValkeyCommand{{Args: [][]byte{[]byte("SET"), []byte("fixture"), []byte("hello")}}})
 		if err == nil {
 			break

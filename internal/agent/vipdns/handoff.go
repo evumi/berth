@@ -76,11 +76,9 @@ func (s *Server) Handoff() (files []*os.File, state []byte, err error) {
 	// The duplicates keep the sockets open; the servers let go of theirs.
 	var wg sync.WaitGroup
 	for _, l := range ls {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			l.shutdown()
-		}()
+		})
 	}
 	wg.Wait()
 	s.cancel()

@@ -237,7 +237,7 @@ func (a *apiClient) do(method, path string, body any, out any) int {
 func newRig(t *testing.T) *rig {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Minute)
 	t.Cleanup(cancel)
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -629,7 +629,7 @@ func memory(t *testing.T) {
 	const envs = 20
 	type env struct{ org, project, prod, svc, dep string }
 	var all []env
-	for i := 0; i < envs; i++ {
+	for i := range envs {
 		org := w.orgA
 		if i%2 == 1 {
 			org = w.orgB
@@ -665,11 +665,9 @@ func memory(t *testing.T) {
 		}
 		// one shell in the container starts 10 pollers, so 200 polls cost 20 docker execs
 		script := fmt.Sprintf(`for i in 1 2 3 4 5 6 7 8 9 10; do wget -q -O /dev/null --header "Authorization: Bearer %s" --header 'If-None-Match: %s' '%s/v1/config?wait=60' & done; wait`, tok, etag[1], u)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, _ = r.exec(90*time.Second, nil, "docker", "exec", ctr, "sh", "-c", script)
-		}()
+		})
 	}
 	time.Sleep(10 * time.Second)
 	conns := strings.TrimSpace(r.must(10*time.Second, "sh", "-c", "netstat -tn 2>/dev/null | grep -c ':7300 .*ESTABLISHED' || true"))

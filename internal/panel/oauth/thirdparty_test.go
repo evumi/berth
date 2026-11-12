@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -51,9 +52,7 @@ func (h *harness) startBrowser(clientID, redirect string, extra url.Values) (loc
 	verifier, challenge := pkce()
 	q := url.Values{"client_id": {clientID}, "response_type": {"code"}, "redirect_uri": {redirect}, "state": {"st"},
 		"code_challenge": {challenge}, "code_challenge_method": {"S256"}}
-	for k, v := range extra {
-		q[k] = v
-	}
+	maps.Copy(q, extra)
 	res := h.authorize(q)
 	loc, _ = url.Parse(res.Header.Get("Location"))
 	return loc, verifier
@@ -73,9 +72,7 @@ func (h *harness) finishBrowser(a *Approved, clientID, redirect, verifier string
 	}
 	form := url.Values{"grant_type": {"authorization_code"}, "code": {back.Query().Get("code")}, "redirect_uri": {redirect},
 		"client_id": {clientID}, "code_verifier": {verifier}}
-	for k, v := range extra {
-		form[k] = v
-	}
+	maps.Copy(form, extra)
 	return h.post(Path+"/token", form)
 }
 
@@ -239,9 +236,7 @@ func TestThirdPartyClientFlow(t *testing.T) {
 
 	refresh := func(token string, extra url.Values) (int, map[string]any) {
 		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {id}}
-		for k, v := range extra {
-			form[k] = v
-		}
+		maps.Copy(form, extra)
 		return h.post(Path+"/token", form)
 	}
 	// Refresh cannot move the grant to another resource...

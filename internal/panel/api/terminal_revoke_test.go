@@ -210,13 +210,13 @@ func TestTerminalInputIsRateLimited(t *testing.T) {
 	chunk := make([]byte, 1<<10)
 	start := time.Now()
 	go func() {
-		for i := 0; i < 9; i++ {
+		for range 9 {
 			if conn.Write(context.Background(), websocket.MessageBinary, chunk) != nil {
 				return
 			}
 		}
 	}()
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		select {
 		case <-ft.in:
 		case <-time.After(5 * time.Second):

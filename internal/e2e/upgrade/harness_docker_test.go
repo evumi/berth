@@ -180,7 +180,7 @@ func newRig(t *testing.T, appImages ...string) *rig { return newRigOpts(t, false
 func newRigOpts(t *testing.T, panelOnGateway bool, appImages ...string) *rig {
 	ctx, cancel := context.WithTimeout(context.Background(), 70*time.Minute)
 	t.Cleanup(cancel)
-	cli, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -421,7 +421,7 @@ func (r *rig) pids(sub string) []string {
 		r.t.Fatalf("ps: %v %s", err, out)
 	}
 	var pids []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		f := strings.Fields(l)
 		if len(f) >= 3 && (f[1] == "berth-agent" || strings.HasSuffix(f[1], "/berth-agent")) && f[2] == sub {
 			pids = append(pids, f[0])
@@ -547,14 +547,14 @@ type ctr struct {
 func (r *rig) containers() []ctr {
 	out := r.must(30*time.Second, "docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Labels}}")
 	var cs []ctr
-	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+	for l := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		f := strings.SplitN(l, "\t", 4)
 		if len(f) < 3 {
 			continue
 		}
 		c := ctr{ID: f[0][:12], Name: f[1], Image: f[2], Labels: map[string]string{}}
 		if len(f) == 4 {
-			for _, kv := range strings.Split(f[3], ",") {
+			for kv := range strings.SplitSeq(f[3], ",") {
 				k, v, _ := strings.Cut(kv, "=")
 				c.Labels[k] = v
 			}
@@ -595,7 +595,7 @@ func describe(cs []ctr) string {
 func (r *rig) one(labels map[string]string) ctr {
 	r.t.Helper()
 	var found []ctr
-	for i := 0; i < 120; i++ {
+	for range 120 {
 		found = nil
 		for _, c := range r.containers() {
 			ok := true

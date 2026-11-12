@@ -200,7 +200,7 @@ func TestAccountSecretsAndRateLimits(t *testing.T) {
 	input["enabled"] = false
 	w.owner.must(200, "PUT", "/platform/mail", input, nil)
 	anon := h.client()
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		anon.must(404, "POST", "/auth/reset-password", map[string]string{"token": "invalid", "password": "long password"}, nil)
 	}
 	anon.must(429, "POST", "/auth/reset-password", map[string]string{"token": "invalid", "password": "long password"}, nil)

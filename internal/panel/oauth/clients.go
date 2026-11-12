@@ -272,7 +272,7 @@ func validateClientIDURL(id string) (*url.URL, error) {
 	if u.Path == "" || u.Path == "/" {
 		return nil, errors.New("client_id URL must have a path")
 	}
-	for _, seg := range strings.Split(u.Path, "/") {
+	for seg := range strings.SplitSeq(u.Path, "/") {
 		if seg == "." || seg == ".." {
 			return nil, errors.New("client_id URL must not contain dot segments")
 		}
@@ -333,7 +333,7 @@ func (r *clientRegistry) fetch(ctx context.Context, id string) (publicClient, Cl
 // cacheTTL reads max-age, bounded; no-store and no-cache still cache for the minimum, since
 // every sign-in and refresh would otherwise fetch.
 func cacheTTL(cc string) time.Duration {
-	for _, part := range strings.Split(cc, ",") {
+	for part := range strings.SplitSeq(cc, ",") {
 		k, v, _ := strings.Cut(strings.TrimSpace(strings.ToLower(part)), "=")
 		switch k {
 		case "no-store", "no-cache":

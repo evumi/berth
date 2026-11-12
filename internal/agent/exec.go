@@ -421,7 +421,7 @@ loop:
 
 	code := -1
 	ctx, cancel := context.WithTimeout(bg, 5*time.Second)
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		c, running, err := proc.ExitCode(ctx)
 		if err != nil {
 			break

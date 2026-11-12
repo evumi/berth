@@ -115,9 +115,7 @@ func (s *server) databaseMembers(w http.ResponseWriter, r *http.Request) {
 		if in == nil || s.d.DatabaseAgent == nil {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			cctx, cancel := context.WithTimeout(ctx, memberStatusTimeout)
 			defer cancel()
 			res, err := s.d.DatabaseAgent.Send(cctx, in.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_DatabaseControl{DatabaseControl: &agentpb.DatabaseControl{
@@ -129,7 +127,7 @@ func (s *server) databaseMembers(w http.ResponseWriter, r *http.Request) {
 			}
 			st := res.GetDatabaseControl()
 			out[i].Live = &dbMemberLive{Role: st.GetRole(), Ready: st.GetReady(), Lag: st.GetLag()}
-		}()
+		})
 	}
 	wg.Wait()
 	writeJSON(w, http.StatusOK, map[string]any{"items": out, "lag_unit": lagUnit(svc.Source.DatabaseKind)})

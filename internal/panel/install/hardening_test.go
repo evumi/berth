@@ -117,9 +117,7 @@ func TestTruncatedScriptDoesNothing(t *testing.T) {
 		wd := filepath.Join(dir, fmt.Sprintf("w%d", w))
 		root, logf, sp := filepath.Join(wd, "root"), filepath.Join(wd, "calls.log"), filepath.Join(wd, "install.sh")
 		_ = os.MkdirAll(root, 0o755)
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for _, sh := range shells() {
 				for j := w; j < len(cuts); j += workers {
 					n := cuts[j]
@@ -137,7 +135,7 @@ func TestTruncatedScriptDoesNothing(t *testing.T) {
 					}
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

@@ -142,7 +142,7 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 func TestRevealLimiterWindow(t *testing.T) {
 	var l revealLimiter
 	now := time.Unix(1_800_000_000, 0)
-	for i := 0; i < revealLimit; i++ {
+	for i := range revealLimit {
 		if ok, _ := l.allow("u", now.Add(time.Duration(i)*time.Second)); !ok {
 			t.Fatalf("call %d refused", i)
 		}

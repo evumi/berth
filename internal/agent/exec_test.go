@@ -48,9 +48,9 @@ func (p *fakeProc) Write(b []byte) (int, error) {
 	if _, err := p.w.Write(b); err != nil {
 		return 0, err
 	}
-	if i := strings.Index(line, "exit "); i >= 0 && strings.HasSuffix(line, "\r") {
+	if _, after, ok := strings.Cut(line, "exit "); ok && strings.HasSuffix(line, "\r") {
 		code := 0
-		for _, c := range strings.TrimSuffix(line[i+5:], "\r") {
+		for _, c := range strings.TrimSuffix(after, "\r") {
 			code = code*10 + int(c-'0')
 		}
 		p.exit(code)
@@ -306,7 +306,7 @@ func TestExecLimits(t *testing.T) {
 			name: "max duration", limits: execLimits{MaxDuration: 150 * time.Millisecond},
 			act: func(m *execManager, _ context.CancelFunc) {
 				// input keeps it from idling out but not past the maximum
-				for i := 0; i < 5; i++ {
+				for range 5 {
 					m.input(input("req_1", "x"))
 				}
 			},

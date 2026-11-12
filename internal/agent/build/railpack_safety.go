@@ -33,8 +33,8 @@ var plannerVersion = regexp.MustCompile(`^[A-Za-z0-9*^~<>=][A-Za-z0-9._+*^~<>=| 
 
 func safePlannerVersion(version string) bool {
 	version = strings.TrimSpace(version)
-	if strings.HasPrefix(version, "lts/") {
-		version = strings.TrimPrefix(version, "lts/")
+	if after, ok := strings.CutPrefix(version, "lts/"); ok {
+		version = after
 	}
 	return len(version) > 0 && len(version) <= 128 && plannerVersion.MatchString(version)
 }
@@ -98,7 +98,7 @@ func checkPlannerPackages(packages map[string]string) error {
 // `latest`/`ls-remote`, whose explicit env also disables all config files. Therefore this
 // allowlist, rather than a worker env variable, protects host version resolution.
 func checkRailpackPlanningSafety(dir string, env map[string]string) error {
-	for _, pkg := range strings.Fields(env["RAILPACK_PACKAGES"]) {
+	for pkg := range strings.FieldsSeq(env["RAILPACK_PACKAGES"]) {
 		name, version, hasVersion := strings.Cut(pkg, "@")
 		if !plannerTools[name] || (hasVersion && !safePlannerVersion(version)) {
 			return plannerSafetyError()
@@ -233,7 +233,7 @@ func checkRailpackPlanningSafety(dir string, env map[string]string) error {
 // mise's idiomatic parser accepts a BOM and comments, including on .nvmrc version lines.
 func idiomaticVersionLines(contents string) []string {
 	var out []string
-	for _, line := range strings.Split(strings.TrimPrefix(contents, "\ufeff"), "\n") {
+	for line := range strings.SplitSeq(strings.TrimPrefix(contents, "\ufeff"), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "#") {
 			continue

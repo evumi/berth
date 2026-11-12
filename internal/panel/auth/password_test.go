@@ -45,9 +45,7 @@ func TestHashesRunOneAtATime(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for i := range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			switch i % 3 {
 			case 0:
 				if ok, err := VerifyPassword(h, "correct horse"); err != nil || !ok {
@@ -60,7 +58,7 @@ func TestHashesRunOneAtATime(t *testing.T) {
 			default:
 				DummyVerify("guess")
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if got := f.maxRunning.Load(); got != 1 {

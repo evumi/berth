@@ -355,8 +355,7 @@ func TestReconnectPushesEverything(t *testing.T) {
 	r := startRig(t, sock)
 	be := newEcho(t)
 	c := NewClient(ClientConfig{Socket: sock, StatusEvery: 50 * time.Millisecond})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go c.Start(ctx)
 	waitFor(t, "connected", 2*time.Second, func() bool { return c.State().Up })
 	l := freeAddr(t)
@@ -522,7 +521,7 @@ func TestConcurrentApplies(t *testing.T) {
 		ls[i] = freeAddr(t)
 	}
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for i := range 8 {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()

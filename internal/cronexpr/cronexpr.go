@@ -106,7 +106,7 @@ func isStar(f string) bool { return f == "*" || f == "?" }
 
 func parseField(s string, f field) (uint64, error) {
 	var bitsSet uint64
-	for _, part := range strings.Split(s, ",") {
+	for part := range strings.SplitSeq(s, ",") {
 		if part == "" {
 			return 0, fmt.Errorf("%s: empty list item in %q", f.name, s)
 		}

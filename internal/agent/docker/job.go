@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -207,9 +208,7 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 		runtime = RuntimeGVisor
 	}
 	opts := jobCreateOptions(req, runtime, r.containerDNS(ctx, c.GetNetwork()))
-	for k, v := range r.extra {
-		opts.Config.Labels[k] = v
-	}
+	maps.Copy(opts.Config.Labels, r.extra)
 	id, err := r.createJob(ctx, c, opts)
 	if err != nil {
 		return nil, err

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -85,12 +86,7 @@ type Node struct {
 
 // HasIP reports whether ip is one of the node's tailnet addresses.
 func (n Node) HasIP(ip string) bool {
-	for _, a := range n.IPAddresses {
-		if a == ip {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(n.IPAddresses, ip)
 }
 
 // IPv4 returns the node's first IPv4 tailnet address.

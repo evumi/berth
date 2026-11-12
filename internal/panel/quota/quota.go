@@ -16,6 +16,7 @@ package quota
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/evumi/berth/internal/core"
@@ -75,10 +76,8 @@ func warn(ctx context.Context, msg string) {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, m := range w.list {
-		if m == msg {
-			return
-		}
+	if slices.Contains(w.list, msg) {
+		return
 	}
 	w.list = append(w.list, msg)
 }
@@ -166,10 +165,7 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 }
 
 func footprint(s *core.Service) (mem, cpu, request int) {
-	r := s.Replicas
-	if r < 1 {
-		r = 1
-	}
+	r := max(s.Replicas, 1)
 	return r * s.Resources.MemoryMB, r * s.Resources.CPUMilli, r * s.Resources.CPURequest()
 }
 

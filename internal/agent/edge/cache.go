@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -422,7 +423,7 @@ func (cw *cacheWriter) forwardTrailers() {
 		return
 	}
 	for _, line := range cw.hdr.Values("Trailer") {
-		for _, field := range strings.Split(line, ",") {
+		for field := range strings.SplitSeq(line, ",") {
 			field = http.CanonicalHeaderKey(strings.TrimSpace(field))
 			if field == "" || isBerthClientHeader(field) {
 				continue
@@ -433,8 +434,8 @@ func (cw *cacheWriter) forwardTrailers() {
 		}
 	}
 	for field, values := range cw.hdr {
-		if strings.HasPrefix(field, http.TrailerPrefix) {
-			name := strings.TrimPrefix(field, http.TrailerPrefix)
+		if after, ok := strings.CutPrefix(field, http.TrailerPrefix); ok {
+			name := after
 			if !isBerthClientHeader(name) {
 				cw.w.Header()[field] = append([]string(nil), values...)
 			}
@@ -467,11 +468,8 @@ func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntr
 	now := s.cfg.Now()
 	ent := c.st.lookup(key, r.Header)
 	if ent != nil {
-		for _, field := range ent.vary {
-			if isBerthClientHeader(field) {
-				ent = nil // old entries used untrusted inbound headers as Vary values
-				break
-			}
+		if slices.ContainsFunc(ent.vary, isBerthClientHeader) {
+			ent = nil // old entries used untrusted inbound headers as Vary values
 		}
 	}
 	if ent != nil && !acceptsEncoding(r, ent.encoding) {

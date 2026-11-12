@@ -137,7 +137,7 @@ func TestConcurrentLogins(t *testing.T) {
 	}
 	// State cookies are bounded per browser.
 	many := jar{}
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		many.take(f.do("GET", "/x", map[string]string{"Accept": "text/html", "Cookie": many.header()}, nil))
 		f.now = f.now.Add(time.Second)
 	}
@@ -211,10 +211,8 @@ func TestInjectionMemoryBounded(t *testing.T) {
 	var mu sync.Mutex
 	ok := 0
 	want := Snippet + "</body></html>"
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range n {
+		wg.Go(func() {
 			req, _ := http.NewRequest("GET", f.url+"/", nil)
 			req.Host = host
 			req.Header.Set("Accept", "text/html")
@@ -230,7 +228,7 @@ func TestInjectionMemoryBounded(t *testing.T) {
 				ok++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	// Wait for the prefixes (apart from closing-tag lookbehind) to stream through. A
 	// fixed sleep also counted transient application buffers on busy CI runners.
@@ -470,7 +468,7 @@ func TestHealthChecksConcurrent(t *testing.T) {
 		}
 	})
 	var urls []*agentpb.EdgeBackend
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		srv := httptest.NewServer(slow)
 		t.Cleanup(srv.Close)
 		urls = append(urls, &agentpb.EdgeBackend{Url: srv.URL})

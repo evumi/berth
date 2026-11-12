@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -489,9 +490,7 @@ func (m *daemons) labels(p pool) map[string]string {
 	if p.preview {
 		l[labelPool] = p.label()
 	}
-	for k, v := range m.cfg.Labels {
-		l[k] = v
-	}
+	maps.Copy(l, m.cfg.Labels)
 	return l
 }
 
@@ -606,16 +605,8 @@ func (m *daemons) connect(ctx context.Context, name, addr string) (*bkclient.Cli
 // ---- idle reaper ----
 
 func (m *daemons) startReaper() {
-	interval := m.cfg.IdleTimeout / 4
-	if interval > time.Minute {
-		interval = time.Minute
-	}
-	if interval < time.Second {
-		interval = time.Second
-	}
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	interval := max(min(m.cfg.IdleTimeout/4, time.Minute), time.Second)
+	m.wg.Go(func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -628,7 +619,7 @@ func (m *daemons) startReaper() {
 				cancel()
 			}
 		}
-	}()
+	})
 }
 
 // reap stops running buildkitd containers (of this Builder's name prefix) that have no build in

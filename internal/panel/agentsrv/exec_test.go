@@ -143,7 +143,7 @@ func TestOpenExecOverflow(t *testing.T) {
 	r, _, streams := newExecRegistry(t, "node_a")
 	sess, _ := r.OpenTerminal(context.Background(), "node_a", core.TerminalRequest{InstanceID: "i"})
 	id := sess.(*ExecStream).ID()
-	for i := 0; i < execBuffer+1; i++ {
+	for range execBuffer + 1 {
 		r.deliverExec("node_a", &agentpb.ExecOutput{StreamId: id, Data: []byte("x")})
 	}
 	drain(t, sess)

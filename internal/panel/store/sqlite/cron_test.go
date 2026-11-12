@@ -94,7 +94,7 @@ func TestCronJobsCRUD(t *testing.T) {
 	}
 
 	base := time.Now().Add(-time.Hour)
-	for i := 0; i < store.CronRunsKept+5; i++ {
+	for i := range store.CronRunsKept + 5 {
 		x := &store.CronRun{JobID: j.ID, EnvironmentID: g.prod.ID, Trigger: store.TriggerSchedule, Status: store.RunSucceeded,
 			CreatedAt: base.Add(time.Duration(i) * time.Second), FinishedAt: base.Add(time.Duration(i) * time.Second)}
 		must(t, s.CreateCronRun(ctx, x, time.Time{}))

@@ -41,7 +41,7 @@ func readIdentity(fsys fs.FS, name string) ([]byte, error) {
 // uses identity, and an explicit gzip;q=0 takes precedence over a wildcard.
 func contentEncoding(header string, compressed bool) (string, bool) {
 	qualities := map[string]float64{}
-	for _, item := range strings.Split(header, ",") {
+	for item := range strings.SplitSeq(header, ",") {
 		parts := strings.Split(item, ";")
 		coding := strings.ToLower(strings.TrimSpace(parts[0]))
 		if coding == "" {

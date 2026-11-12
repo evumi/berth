@@ -289,7 +289,7 @@ func scrubSecrets(msg string, sec channelSecret) string {
 		parts = append(parts, sec.URL)
 		if u, err := url.Parse(sec.URL); err == nil {
 			parts = append(parts, u.Path)
-			for _, s := range strings.Split(u.Path, "/") {
+			for s := range strings.SplitSeq(u.Path, "/") {
 				if len(s) >= 8 {
 					parts = append(parts, s)
 				}

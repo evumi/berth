@@ -21,9 +21,6 @@ func addressSpaceLimitBytes(goMemLimitEnv string) uint64 {
 	if n, err := strconv.Atoi(strings.TrimSuffix(goMemLimitEnv, "MiB")); err == nil && n > 0 {
 		mb = n
 	}
-	limit := mb + floorMiB
-	if limit > capMiB {
-		limit = capMiB
-	}
+	limit := min(mb+floorMiB, capMiB)
 	return uint64(limit) << 20
 }

@@ -19,7 +19,8 @@ import (
 	"github.com/evumi/berth/cli/catalog"
 )
 
-func ptr[T any](v T) *T { return &v }
+//go:fix inline
+func ptr[T any](v T) *T { return new(v) }
 
 func obj(props map[string]any, required ...string) map[string]any {
 	out := map[string]any{"type": "object", "properties": props}
@@ -38,7 +39,7 @@ func prop(typ any, desc string) map[string]any {
 }
 
 func (s *server) register(srv *mcp.Server) {
-	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: ptr(false)}
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)}
 	callProps := func(write bool) map[string]any {
 		p := map[string]any{
 			"command":  prop("string", `Catalog command, e.g. "service get"`),
@@ -70,7 +71,7 @@ func (s *server) register(srv *mcp.Server) {
 		Description: "Run a read-only (GET) Berth command: {command, args}, {path, query}, or up to 10 at once in calls."}, s.handle(s.readTool))
 	if !s.opts.ReadOnly {
 		srv.AddTool(&mcp.Tool{Name: toolWrite, InputSchema: obj(callProps(true)),
-			Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(true), OpenWorldHint: ptr(false)},
+			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), OpenWorldHint: new(false)},
 			Description: "Run a Berth command that changes something: {command, args} or {method, path, query, body}. One change per call."}, s.handle(s.writeTool))
 		create, _ := catalog.Lookup("deployment create")
 		deploy := s.schema(create, s.opts.Defaults(context.Background()))
@@ -81,7 +82,7 @@ func (s *server) register(srv *mcp.Server) {
 		props["log_lines"] = prop("integer", "Build log lines to return (default 80)")
 		delete(deploy, "required")
 		srv.AddTool(&mcp.Tool{Name: toolDeploy, InputSchema: deploy,
-			Annotations: &mcp.ToolAnnotations{DestructiveHint: ptr(false), OpenWorldHint: ptr(false)},
+			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(false)},
 			Description: "Deploy a service (or roll back) and follow it to the end. Cancelling stops following, not the deployment."}, s.handle(s.deployTool))
 	}
 	logs, _ := catalog.Lookup("logs")
@@ -605,7 +606,7 @@ func parseRelative(path string) (*url.URL, error) {
 	if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.IsAbs() || u.Host != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\\\r\n") {
 		return nil, errors.New("path must be /api/v1-relative, for example /me")
 	}
-	for _, part := range strings.Split(u.Path, "/") {
+	for part := range strings.SplitSeq(u.Path, "/") {
 		if part == ".." || part == "." {
 			return nil, errors.New("path cannot contain dot segments")
 		}

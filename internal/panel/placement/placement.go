@@ -557,9 +557,9 @@ func (e *evaluator) legacyVolumeNode(ctx context.Context, envID string) (string,
 			if err != nil {
 				return "", err
 			}
-			for i := len(insts) - 1; i >= 0; i-- {
-				if insts[i].ContainerID != "" && insts[i].NodeID != "" && insts[i].State != core.InstanceFailed {
-					return insts[i].NodeID, nil
+			for _, inst := range slices.Backward(insts) {
+				if inst.ContainerID != "" && inst.NodeID != "" && inst.State != core.InstanceFailed {
+					return inst.NodeID, nil
 				}
 			}
 		}

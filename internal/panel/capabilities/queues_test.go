@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,8 +18,11 @@ import (
 	"github.com/evumi/berth/internal/queues"
 )
 
-func strp(s string) *string { return &s }
-func intp(n int) *int       { return &n }
+//go:fix inline
+func strp(s string) *string { return new(s) }
+
+//go:fix inline
+func intp(n int) *int { return new(n) }
 
 // consumerService adds a user service to the fixture's project.
 func (f *fixture) consumerService(t *testing.T, id string) {
@@ -41,7 +45,7 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Definitions work before the Valkey runs; stats are null until then.
-	q, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prod.ID, QueueInput{Name: "emails", ConsumerServiceID: strp("svc_w"), Path: strp("/jobs/email")}, "usr_1")
+	q, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prod.ID, QueueInput{Name: "emails", ConsumerServiceID: new("svc_w"), Path: new("/jobs/email")}, "usr_1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,19 +58,19 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 	}
 	for name, in := range map[string]QueueInput{
 		"name":                {Name: "Bad Name"},
-		"consumer_service_id": {Name: "x", Mode: strp("push"), Path: strp("/x")},
-		"path":                {Name: "x", ConsumerServiceID: strp("svc_w"), Path: strp("no-slash")},
-		"max_batch_size":      {Name: "x", MaxBatchSize: intp(101)},
-		"max_batch_timeout":   {Name: "x", MaxBatchTimeout: intp(61)},
-		"retention_seconds":   {Name: "x", RetentionSeconds: intp(60)},
-		"mode":                {Name: "x", Mode: strp("fanout")},
+		"consumer_service_id": {Name: "x", Mode: new("push"), Path: new("/x")},
+		"path":                {Name: "x", ConsumerServiceID: new("svc_w"), Path: new("no-slash")},
+		"max_batch_size":      {Name: "x", MaxBatchSize: new(101)},
+		"max_batch_timeout":   {Name: "x", MaxBatchTimeout: new(61)},
+		"retention_seconds":   {Name: "x", RetentionSeconds: new(60)},
+		"mode":                {Name: "x", Mode: new("fanout")},
 	} {
 		var ce *Error
 		if _, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prod.ID, in, ""); !errors.As(err, &ce) || ce.Field != name {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prod.ID, QueueInput{Name: "x", ConsumerServiceID: strp("svc_nope"), Path: strp("/x")}, ""); !isField(err, "consumer_service_id") {
+	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prod.ID, QueueInput{Name: "x", ConsumerServiceID: new("svc_nope"), Path: new("/x")}, ""); !isField(err, "consumer_service_id") {
 		t.Fatalf("unknown consumer: %v", err)
 	}
 	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", f.prod.ID, QueueInput{Name: "jobs"}, ""); !isCode(err, "conflict") {
@@ -76,7 +80,7 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 	if _, err := f.m.Queues(ctx, "org2", "prj1", f.prod.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("other org: %v", err)
 	}
-	v, changed, err := f.m.UpdateQueue(ctx, "org1", "prj1", f.prod.ID, "emails", QueueInput{Concurrency: intp(3), Path: strp("/jobs/email")})
+	v, changed, err := f.m.UpdateQueue(ctx, "org1", "prj1", f.prod.ID, "emails", QueueInput{Concurrency: new(3), Path: new("/jobs/email")})
 	if err != nil || v.Concurrency != 3 || strings.Join(changed, ",") != "concurrency" {
 		t.Fatalf("update %+v %v %v", v, changed, err)
 	}
@@ -153,12 +157,7 @@ func TestQueueDefinitionsAndAgentEntry(t *testing.T) {
 }
 
 func containsStr(l []string, s string) bool {
-	for _, x := range l {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(l, s)
 }
 
 func isCode(err error, code string) bool {
@@ -215,7 +214,7 @@ func TestQueueManagementValkey(t *testing.T) {
 	env := f.prod.ID
 	t.Cleanup(func() { _ = queues.DeleteEnvData(context.Background(), adminExec{f.m, &target{}}, env) })
 	_ = queues.DeleteEnvData(ctx, adminExec{f.m, &target{}}, env)
-	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", env, QueueInput{Name: "jobs", MaxAttempts: intp(1)}, "usr_1"); err != nil {
+	if _, err := f.m.CreateQueue(ctx, "org1", "prj1", env, QueueInput{Name: "jobs", MaxAttempts: new(1)}, "usr_1"); err != nil {
 		t.Fatal(err)
 	}
 	sent, err := f.m.SendMessage(ctx, "org1", "prj1", env, "jobs", queues.MessageInput{Body: json.RawMessage(`"hello"`), ContentType: "text"})

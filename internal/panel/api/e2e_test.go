@@ -173,7 +173,7 @@ func TestSetupAndLogin(t *testing.T) {
 
 	// Rate limit: 10 attempts per minute per IP+email.
 	rl := h.client()
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		rl.do("POST", "/auth/login", map[string]string{"email": "victim@example.com", "password": "guess"})
 	}
 	if r := rl.do("POST", "/auth/login", map[string]string{"email": "victim@example.com", "password": "guess"}); r.status != 429 || r.errCode() != "rate_limited" {

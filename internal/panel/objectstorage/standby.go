@@ -515,9 +515,7 @@ func (m *Manager) mirror(ctx context.Context, source, target Client, bucketName 
 		}
 	}
 	for range 3 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for o := range jobs {
 				existing, err := target.Stat(ctx, bucketName, o.Key)
 				if err != nil && !notFoundObject(err) {
@@ -542,7 +540,7 @@ func (m *Manager) mirror(ctx context.Context, source, target Client, bucketName 
 				copied++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	cursor := ""
 scan:

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 )
@@ -105,9 +106,7 @@ func TestBuildStrictTypes(t *testing.T) {
 	base := Args{"org": "org_1", "service": "svc_1"}
 	with := func(a Args, kv ...any) Args {
 		out := Args{}
-		for k, v := range a {
-			out[k] = v
-		}
+		maps.Copy(out, a)
 		for i := 0; i < len(kv); i += 2 {
 			out[kv[i].(string)] = kv[i+1]
 		}

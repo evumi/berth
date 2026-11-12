@@ -414,12 +414,10 @@ func fetchDump(ctx context.Context, url, token string, w io.Writer) error {
 // stripURL drops the request URL and the dialed address (a local address and port) from a
 // client error.
 func stripURL(err error) error {
-	var oe *net.OpError
-	if errors.As(err, &oe) {
+	if oe, ok := errors.AsType[*net.OpError](err); ok {
 		return fmt.Errorf("%s: %w", oe.Op, oe.Err)
 	}
-	var ue *url.Error
-	if errors.As(err, &ue) {
+	if ue, ok := errors.AsType[*url.Error](err); ok {
 		return ue.Err
 	}
 	return err
@@ -441,7 +439,7 @@ func (t *tailWriter) Write(p []byte) (int, error) {
 
 // exitCode waits briefly for the exec to be reported finished.
 func (r *Runner) exitCode(ctx context.Context, execID string) (int, error) {
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		res, err := r.cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
 		if err != nil {
 			return 0, fmt.Errorf("inspect dump: %w", err)

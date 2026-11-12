@@ -119,7 +119,7 @@ func assertStandardBuildkitIsolation(t *testing.T, ctx context.Context, b *Build
 	}
 	for _, field := range []string{"CapEff:", "CapBnd:"} {
 		found := false
-		for _, line := range strings.Split(status.String(), "\n") {
+		for line := range strings.SplitSeq(status.String(), "\n") {
 			words := strings.Fields(line)
 			if len(words) == 2 && words[0] == field {
 				caps, err := strconv.ParseUint(words[1], 16, 64)

@@ -461,7 +461,7 @@ func TestRetryOutOfAttemptsAndLimits(t *testing.T) {
 	q.PerDay = 0
 	var b strings.Builder
 	b.WriteString(`{"messages":[`)
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		if i > 0 {
 			b.WriteString(",")
 		}

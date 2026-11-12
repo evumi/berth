@@ -267,7 +267,7 @@ func parseLocked() {
 	// Children (containers are not, but helper processes might be) must not see the list.
 	_ = os.Unsetenv(EnvKey)
 	seenFD := map[uint64]bool{}
-	for _, pair := range strings.Split(v, ",") {
+	for pair := range strings.SplitSeq(v, ",") {
 		name, num, ok := strings.Cut(pair, "=")
 		if !ok || name == "" || strings.ContainsAny(name, "=, \t\r\n") || num == "" || strings.Trim(num, "0123456789") != "" {
 			continue

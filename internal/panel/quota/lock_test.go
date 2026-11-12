@@ -19,10 +19,8 @@ func TestLockSerializesCheckAndCreate(t *testing.T) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	ok := 0
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 16 {
+		wg.Go(func() {
 			unlock := Lock(os.OrgID())
 			defer unlock()
 			s := &core.Service{ID: ids.New(ids.Service), ProjectID: project, Name: ids.Random(8), Source: img}
@@ -34,7 +32,7 @@ func TestLockSerializesCheckAndCreate(t *testing.T) {
 				ok++
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if ok != 1 {

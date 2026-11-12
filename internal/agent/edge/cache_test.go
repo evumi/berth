@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -53,9 +54,7 @@ func (a *cacheApp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		hook(w, r)
 		return
 	}
-	for k, v := range hdr {
-		w.Header()[k] = v
-	}
+	maps.Copy(w.Header(), hdr)
 	if st == 0 {
 		st = 200
 	}
@@ -498,12 +497,10 @@ func TestCacheSingleflightReleasesOnUncacheable(t *testing.T) {
 	const n = 4
 	var wg sync.WaitGroup
 	for range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			resp := f.do("GET", "/stream", nil, nil)
 			_, _ = io.Copy(io.Discard, resp.Body)
-		}()
+		})
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for app.count.Load() < n && time.Now().Before(deadline) {
@@ -1044,16 +1041,14 @@ func TestCacheStoreRefreshIsCopyOnWrite(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				cur := st.lookup("k", nil)
 				_ = cur.header.Get("X-V")
 				_ = cur.age(now)
 				_ = cur.etag
 			}
-		}()
+		})
 	}
 	for i := range 50 {
 		h := http.Header{"X-V": {strconv.Itoa(i + 2)}}

@@ -188,13 +188,11 @@ func (c DomainDNSChecker) Check(ctx context.Context, host string) core.DomainDNS
 			f.err = fmt.Errorf("no resolver")
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			lookupCtx, cancel := context.WithTimeout(ctx, c.timeout())
 			defer cancel()
 			f.ans, f.err = c.Resolver.Resolve(lookupCtx, host, f.name)
-		}()
+		})
 	}
 	wg.Wait()
 	var chain []string

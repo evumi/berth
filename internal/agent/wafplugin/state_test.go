@@ -17,7 +17,7 @@ func TestEventsAndCountersSurviveAnAgentRestart(t *testing.T) {
 	dir := t.TempDir()
 	m := New(context.Background(), Config{DataDir: dir, Version: "v1.0.0"})
 	now := time.Now()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		m.Event(core.WAFEvent{At: now, RequestID: "req", Host: "app.example.com", Action: "block", Matches: []core.WAFMatch{{RuleID: 942100}}})
 		m.blocked.Add(1)
 		m.blocks.add(now)
@@ -79,7 +79,7 @@ func TestRequeueKeepsUnsentEventsInOrder(t *testing.T) {
 	if len(got) != 4 || got[0].RequestID != "a" || got[2].RequestID != "c" || got[3].RequestID != "d" {
 		t.Fatalf("order after requeue: %+v", got)
 	}
-	for i := 0; i < maxQueuedEvents; i++ {
+	for range maxQueuedEvents {
 		m.Event(core.WAFEvent{RequestID: "x"})
 	}
 	before := m.dropped.Load()

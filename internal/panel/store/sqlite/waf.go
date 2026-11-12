@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -101,25 +102,26 @@ func (s *orgStore) WAFEvents(ctx context.Context, f core.WAFEventFilter) ([]core
 			return nil, core.ErrNotFound
 		}
 	}
-	q := `SELECT event FROM waf_events WHERE org_id = ? AND project_id = ?`
+	var q strings.Builder
+	q.WriteString(`SELECT event FROM waf_events WHERE org_id = ? AND project_id = ?`)
 	args := []any{s.org, f.ProjectID}
 	for _, v := range []struct{ column, value string }{{"environment_id", f.EnvironmentID}, {"service_id", f.ServiceID}, {"action", f.Action}, {"request_id", f.RequestID}} {
 		if v.value != "" {
-			q += " AND " + v.column + " = ?"
+			q.WriteString(" AND " + v.column + " = ?")
 			args = append(args, v.value)
 		}
 	}
 	if f.Before != "" {
-		q += " AND id < ?"
+		q.WriteString(" AND id < ?")
 		args = append(args, f.Before)
 	}
 	if f.RuleID > 0 {
-		q += ` AND EXISTS (SELECT 1 FROM json_each(event,'$.matches') WHERE json_extract(value,'$.rule_id') = ?)`
+		q.WriteString(` AND EXISTS (SELECT 1 FROM json_each(event,'$.matches') WHERE json_extract(value,'$.rule_id') = ?)`)
 		args = append(args, f.RuleID)
 	}
-	q += " ORDER BY id DESC LIMIT ?"
+	q.WriteString(" ORDER BY id DESC LIMIT ?")
 	args = append(args, min(max(f.Limit, 1), 200))
-	rows, err := s.d.q.QueryContext(ctx, q, args...)
+	rows, err := s.d.q.QueryContext(ctx, q.String(), args...)
 	if err != nil {
 		return nil, err
 	}

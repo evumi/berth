@@ -120,8 +120,7 @@ func (r *run) remoteBuild(ctx context.Context) error {
 }
 
 func retryRemotePoll(err error) bool {
-	var api *github.APIError
-	if errors.As(err, &api) {
+	if api, ok := errors.AsType[*github.APIError](err); ok {
 		return api.Status == 429 || api.Status >= 500
 	}
 	var network net.Error

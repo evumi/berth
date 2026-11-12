@@ -146,7 +146,7 @@ func TestCreatedDatabaseKindBackfill(t *testing.T) {
 	}
 	body, err := migrationFS.ReadFile("migrations/0016_database_external_hardening.sql")
 	must(t, err)
-	for _, stmt := range strings.Split(string(body), ";") {
+	for stmt := range strings.SplitSeq(string(body), ";") {
 		s := strings.TrimSpace(stmt)
 		for strings.HasPrefix(s, "--") {
 			_, s, _ = strings.Cut(s, "\n")

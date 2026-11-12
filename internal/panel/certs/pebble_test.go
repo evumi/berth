@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -194,9 +195,7 @@ func pebbleFinalizationBarrier(next http.Handler, mem *db.MemoryStore) http.Hand
 				}
 			}
 		}
-		for name, values := range out.Header() {
-			w.Header()[name] = values
-		}
+		maps.Copy(w.Header(), out.Header())
 		w.WriteHeader(out.Code)
 		_, _ = w.Write(out.Body.Bytes())
 	})

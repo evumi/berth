@@ -653,11 +653,9 @@ func TestRefreshCoalescesConcurrentChecks(t *testing.T) {
 	res := make([]*core.DomainDNS, n)
 	errs := make([]error, n)
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res[i], errs[i] = m.RefreshDomainDNS(context.Background(), d1)
-		}()
+		})
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {

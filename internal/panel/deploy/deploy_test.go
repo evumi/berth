@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -119,12 +120,7 @@ func TestBlueGreenImage(t *testing.T) {
 }
 
 func contains(xs []string, v string) bool {
-	for _, x := range xs {
-		if x == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(xs, v)
 }
 
 func TestHealthFailureLeavesRoutesAndScrubs(t *testing.T) {
@@ -909,7 +905,7 @@ func TestShortHostRegisteredOnContainerAndStableAcrossRedeploy(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc := e.service("svc_web", func(s *core.Service) { s.DNSLabel = "svc-alpha-def567" })
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := range 3 {
 		if attempt == 2 {
 			// Even an offline older agent must not receive a hostname its proxy cannot register.
 			if err := e.st.System().UpsertNode(ctx, &core.Node{ID: "old-node", Status: core.NodeOffline, Version: "v99.0.0", ShortEnvironmentDNS: true}); err != nil {

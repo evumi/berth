@@ -138,11 +138,9 @@ func (m *Manager) Storage(ctx context.Context, fresh bool) (*StorageView, error)
 	out := make([]NodeStorage, len(nodes))
 	var wg sync.WaitGroup
 	for i, n := range nodes {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			out[i] = m.nodeStorage(ctx, n.ID, req)
-		}()
+		})
 	}
 	wg.Wait()
 	m.mu.Lock()
@@ -493,11 +491,9 @@ func (m *Manager) StorageCleanup(ctx context.Context, req CleanupRequest) (*Clea
 	v := &CleanupView{DryRun: req.DryRun, Results: make([]CleanupResult, len(nodes))}
 	var wg sync.WaitGroup
 	for i, n := range nodes {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			v.Results[i] = m.cleanupNode(ctx, n, cmd)
-		}()
+		})
 	}
 	wg.Wait()
 	for _, r := range v.Results {

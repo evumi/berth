@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -38,9 +39,9 @@ func (e *tenv) external(svcID string) *store.ExternalAccess {
 func externalRun(e *tenv) sent {
 	e.t.Helper()
 	runs := e.agents.cmds("run")
-	for i := len(runs) - 1; i >= 0; i-- {
-		if len(runs[i].msg.GetRun().GetExternalPorts()) > 0 {
-			return runs[i]
+	for _, run := range slices.Backward(runs) {
+		if len(run.msg.GetRun().GetExternalPorts()) > 0 {
+			return run
 		}
 	}
 	e.t.Fatal("no RunContainer published external ports")
@@ -131,7 +132,7 @@ func TestExternalPinsTheNode(t *testing.T) {
 	e := newTestEnv(t, 3)
 	dbService(e, "svc_pg")
 	e.setExternal(&store.ExternalAccess{ServiceID: "svc_pg", Enabled: true, Port: 25432, NodeID: "node3"})
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		e.agents.reset()
 		d := e.queue("svc_pg", nil)
 		e.wait(d.ID, core.DeployLive)

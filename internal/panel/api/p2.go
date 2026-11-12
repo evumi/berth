@@ -94,8 +94,7 @@ func (s *server) validateForImport(svc *core.Service) error {
 		err = checkMembers(nil, svc)
 	}
 	if err != nil {
-		var e *Error
-		if errors.As(err, &e) {
+		if e, ok := errors.AsType[*Error](err); ok {
 			return errors.New(e.Message)
 		}
 		return errors.New("invalid service")

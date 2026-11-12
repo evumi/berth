@@ -297,10 +297,7 @@ var (
 )
 
 func cookieTTL(c *gatetoken.Claims, now time.Time) int {
-	ttl := c.Exp - now.Unix()
-	if ttl < 1 {
-		ttl = 1
-	}
+	ttl := max(c.Exp-now.Unix(), 1)
 	return int(ttl)
 }
 
@@ -712,7 +709,7 @@ func stripClientHeaders(h http.Header) {
 
 func variesClientIdentity(h http.Header) bool {
 	for _, line := range h.Values("Vary") {
-		for _, field := range strings.Split(line, ",") {
+		for field := range strings.SplitSeq(line, ",") {
 			if isClientIdentityHeader(strings.TrimSpace(field)) {
 				return true
 			}
@@ -769,7 +766,7 @@ func privatize(h http.Header) {
 	var out []string
 	noStore, private := false, false
 	for _, line := range h.Values("Cache-Control") {
-		for _, d := range strings.Split(line, ",") {
+		for d := range strings.SplitSeq(line, ",") {
 			d = strings.TrimSpace(d)
 			if d == "" {
 				continue
@@ -798,7 +795,7 @@ func privatize(h http.Header) {
 
 func addVary(h http.Header, field string) {
 	for _, line := range h.Values("Vary") {
-		for _, v := range strings.Split(line, ",") {
+		for v := range strings.SplitSeq(line, ",") {
 			v = strings.TrimSpace(v)
 			if v == "*" || strings.EqualFold(v, field) {
 				return
@@ -848,7 +845,7 @@ func stripGateCookies(r *http.Request) {
 	}
 	var keep []string
 	for _, line := range vals {
-		for _, part := range strings.Split(line, ";") {
+		for part := range strings.SplitSeq(line, ";") {
 			p := strings.TrimSpace(part)
 			if p == "" {
 				continue

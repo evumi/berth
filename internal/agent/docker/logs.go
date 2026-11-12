@@ -105,7 +105,7 @@ func envSecrets(env []string, keysLabel string) []string {
 		return nil
 	}
 	keys := map[string]bool{}
-	for _, k := range strings.Split(keysLabel, ",") {
+	for k := range strings.SplitSeq(keysLabel, ",") {
 		keys[k] = true
 	}
 	var out []string

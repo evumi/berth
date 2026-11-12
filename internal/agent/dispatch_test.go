@@ -364,7 +364,7 @@ func TestPingAndUnknown(t *testing.T) {
 }
 
 func TestBackoff(t *testing.T) {
-	for attempt := 0; attempt < 20; attempt++ {
+	for attempt := range 20 {
 		d := backoff(attempt, time.Second, time.Minute)
 		if d < 500*time.Millisecond || d > time.Minute {
 			t.Fatalf("attempt %d: %s", attempt, d)

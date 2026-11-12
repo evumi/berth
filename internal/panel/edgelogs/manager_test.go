@@ -44,7 +44,7 @@ func TestCollectionBoundedAndCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	st := memstore.New().System()
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		id := fmt.Sprint(i)
 		if err := st.UpsertNode(ctx, &core.Node{ID: id, Name: id, Ingress: true}); err != nil {
 			t.Fatal(err)
@@ -54,7 +54,7 @@ func TestCollectionBoundedAndCanceled(t *testing.T) {
 	m := &Manager{Store: st, Source: s}
 	done := make(chan error, 1)
 	go func() { done <- m.Collect(ctx) }()
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		select {
 		case <-s.started:
 		case <-time.After(time.Second):

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	maps0 "maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -570,9 +571,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 	nodeState := maps(m.nodeState)
 	nodeErr := maps(m.nodeErr)
 	caps := make(map[string]nodeCap, len(m.caps))
-	for k, v := range m.caps {
-		caps[k] = v
-	}
+	maps0.Copy(caps, m.caps)
 	m.mu.Unlock()
 	s.Latest, s.Publishing, s.Signed = c.latest, c.publishing, c.signed
 	s.Available = c.available && !s.Dev && selfupdate.Newer(c.latest, m.cfg.Version)
@@ -613,9 +612,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 
 func maps(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
+	maps0.Copy(out, in)
 	return out
 }
 

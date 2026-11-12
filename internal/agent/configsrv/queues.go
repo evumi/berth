@@ -406,8 +406,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, limit int64, v any) bool {
 	}
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			kvErr(w, http.StatusRequestEntityTooLarge, "too_large", "the request body is too large")
 		} else {
 			kvErr(w, http.StatusBadRequest, "bad_request", "could not read the body")

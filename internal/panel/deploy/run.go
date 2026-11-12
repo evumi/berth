@@ -956,9 +956,9 @@ func (r *run) legacyVolumeNode(ctx context.Context) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("could not load previous instances: %w", err)
 			}
-			for i := len(insts) - 1; i >= 0; i-- {
-				if insts[i].ContainerID != "" && insts[i].NodeID != "" && insts[i].State != core.InstanceFailed {
-					return insts[i].NodeID, nil
+			for _, inst := range slices.Backward(insts) {
+				if inst.ContainerID != "" && inst.NodeID != "" && inst.State != core.InstanceFailed {
+					return inst.NodeID, nil
 				}
 			}
 		}
@@ -1149,9 +1149,7 @@ func (r *run) env_() map[string]string {
 	if r.svc.Source.Type == core.SourceWorker {
 		env["BERTH_WORKER_REVISION"] = r.dep.CommitSHA
 	}
-	for k, v := range r.duckEnv {
-		env[k] = v
-	}
+	maps.Copy(env, r.duckEnv)
 	env["BERTH_SERVICE_HOST"] = r.serviceHost
 	if r.svc.Port > 0 {
 		env["PORT"] = strconv.Itoa(r.svc.Port)
@@ -1160,9 +1158,7 @@ func (r *run) env_() map[string]string {
 	defer cancel()
 	// A failed domain lookup must not erase the container's identity metadata.
 	metadata, _ := deploymentvars.Resolve(ctx, r.os, r.dep, r.svc, r.env)
-	for k, v := range metadata {
-		env[k] = v
-	}
+	maps.Copy(env, metadata)
 	return env
 }
 
@@ -1171,10 +1167,8 @@ func (r *run) env_() map[string]string {
 // The stable client name follows the service endpoint, never an individual database replica.
 func serviceNetworkAliases(aliases []string, svc *core.Service, env *core.Environment) []string {
 	out := append([]string(nil), aliases...)
-	for _, alias := range aliases {
-		if alias == svc.Slug {
-			return append(out, svc.ServiceHostnames(*env)...)
-		}
+	if slices.Contains(aliases, svc.Slug) {
+		return append(out, svc.ServiceHostnames(*env)...)
 	}
 	return out
 }
@@ -1733,7 +1727,7 @@ func (r *run) rolling(ctx context.Context) error {
 	nb := (total + batch - 1) / batch
 	remaining := r.oldPtrs(r.old)
 	nOld := len(remaining)
-	for b := 0; b < nb; b++ {
+	for b := range nb {
 		chunk, err := r.place(ctx, min(batch, total-b*batch))
 		if err != nil {
 			return err
@@ -1986,9 +1980,7 @@ func (r *run) drainAsync(insts []*core.Instance) {
 	o.mu.Lock()
 	base := o.runCtx
 	o.mu.Unlock()
-	o.bg.Add(1)
-	go func() {
-		defer o.bg.Done()
+	o.bg.Go(func() {
 		ctx := context.WithoutCancel(base)
 		r.event(ctx, "", fmt.Sprintf("Draining %d previous instance(s) for %ds.", len(insts), r.svc.DrainSecs))
 		_ = o.cfg.Sleep(base, time.Duration(r.svc.DrainSecs)*time.Second)
@@ -2021,7 +2013,7 @@ func (r *run) drainAsync(insts []*core.Instance) {
 		if err := o.journal.remove(r.dep.ID); err != nil {
 			o.log.Warn("deploy journal", "err", err)
 		}
-	}()
+	})
 }
 
 // supersede marks every other live deployment of the service in this environment superseded,

@@ -168,15 +168,11 @@ func (s *server) overlapsInternal(ctx context.Context, cidrs []string) bool {
 		if err != nil || p.Bits() == 0 {
 			continue
 		}
-		for _, r := range internalRanges {
-			if p.Overlaps(r) {
-				return true
-			}
+		if slices.ContainsFunc(internalRanges, p.Overlaps) {
+			return true
 		}
-		for _, a := range backends {
-			if p.Contains(a) {
-				return true
-			}
+		if slices.ContainsFunc(backends, p.Contains) {
+			return true
 		}
 	}
 	return false

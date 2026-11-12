@@ -78,11 +78,9 @@ func TestNetworkIdempotent(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 3)
 	for i := range errs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			errs[i] = r.EnsureNetwork(ctx, &agentpb.EnsureNetwork{Name: name, Labels: map[string]string{"berth.env": "e1"}})
-		}()
+		})
 	}
 	wg.Wait()
 	for _, err := range errs {
@@ -268,8 +266,7 @@ func TestFollowLogsStopOnCancel(t *testing.T) {
 
 func TestEventsAndFailFast(t *testing.T) {
 	r, run := newTestRuntime(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	evs := make(chan *agentpb.ContainerEvent, 100)
 	go func() { _ = r.Events(ctx, func(e *agentpb.ContainerEvent) { evs <- e }) }()
 	time.Sleep(200 * time.Millisecond)
@@ -392,7 +389,7 @@ func TestRunRefusesCachedImageOrgCannotPull(t *testing.T) {
 
 func waitExit(t *testing.T, r *Runtime, id string) {
 	t.Helper()
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		ins, err := r.cli.ContainerInspect(context.Background(), id, client.ContainerInspectOptions{})
 		if err == nil && ins.Container.State != nil && !ins.Container.State.Running {
 			return

@@ -169,7 +169,7 @@ func TestStepUpRequired(t *testing.T) {
 func TestStepUpRateLimited(t *testing.T) {
 	h := newHarness(t)
 	c := setupAdmin(t, h, "admin@example.com", "password-1")
-	for i := 0; i < stepUpLimit; i++ {
+	for range stepUpLimit {
 		c.do("POST", "/account/reauth", map[string]string{"password": "wrong"})
 	}
 	if r := c.do("POST", "/account/reauth", map[string]string{"password": "password-1"}); r.status != 429 {

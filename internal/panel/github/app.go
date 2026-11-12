@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -400,10 +401,7 @@ func (a *App) rateLimitWait(resp *http.Response) (time.Duration, bool) {
 	}
 	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
 		if n, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			d := time.Until(time.Unix(n, 0)) + time.Second
-			if d < time.Second {
-				d = time.Second
-			}
+			d := max(time.Until(time.Unix(n, 0))+time.Second, time.Second)
 			return d, true
 		}
 		return time.Minute, true
@@ -458,7 +456,7 @@ var (
 // expire.
 func (a *App) InstallationToken(ctx context.Context, installationID int64, repoIDs []int64, perms map[string]string) (string, error) {
 	ids := append([]int64(nil), repoIDs...)
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.Sort(ids)
 	pk := make([]string, 0, len(perms))
 	for k, v := range perms {
 		pk = append(pk, k+":"+v)

@@ -108,7 +108,7 @@ func TestDegradedIngressIsExcusedAfterGrace(t *testing.T) {
 		}
 		return n.Warnings
 	}
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		if err := r.RefreshRoutes(ctx); !errors.Is(err, ErrUnconfirmed) {
 			t.Fatalf("push %d: %v", i, err)
 		}

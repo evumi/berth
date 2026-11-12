@@ -114,15 +114,13 @@ func (s *Syncer) NodeConnected(nodeID string, serves bool) {
 	if !serves {
 		return
 	}
-	s.bg.Add(1)
-	go func() {
-		defer s.bg.Done()
+	s.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*s.timeout())
 		defer cancel()
 		if err := s.SyncNode(ctx, nodeID); err != nil {
 			s.log().Warn("config sync after connect", "node", nodeID, "err", err)
 		}
-	}()
+	})
 }
 
 // NodeGone forgets the node.
@@ -137,9 +135,7 @@ func (s *Syncer) NodeGone(nodeID string) {
 
 // EnvChanged pushes the environment to every node that hosts it or still caches it.
 func (s *Syncer) EnvChanged(orgID, envID string) {
-	s.bg.Add(1)
-	go func() {
-		defer s.bg.Done()
+	s.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*s.timeout())
 		defer cancel()
 		hosting, err := s.hosting(ctx)
@@ -166,7 +162,7 @@ func (s *Syncer) EnvChanged(orgID, envID string) {
 				s.log().Warn("config push", "node", n, "environment", envID, "err", err)
 			}
 		}
-	}()
+	})
 }
 
 // EnsureEnv makes sure the node has the environment's current config before an instance of

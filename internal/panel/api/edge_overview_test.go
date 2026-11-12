@@ -13,7 +13,6 @@ import (
 	"github.com/evumi/berth/internal/panel/edgecache"
 	"github.com/evumi/berth/internal/panel/georouting"
 	"github.com/evumi/berth/internal/panel/waf"
-	"google.golang.org/protobuf/proto"
 )
 
 // fakeEdgeAgents stands in for the registry: a node is connected when it has a heartbeat.
@@ -61,7 +60,7 @@ func TestAssembleEdgeOverview(t *testing.T) {
 	blocks, profiles := uint64(7), 3
 	agents := fakeEdgeAgents{
 		heartbeats: map[string]*agentpb.Heartbeat{
-			"new":  {Edge: &agentpb.EdgeStatus{Running: true, Port: 8090, Http3: proto.Bool(true), Cache: &agentpb.EdgeCacheStatus{Enabled: true}}},
+			"new":  {Edge: &agentpb.EdgeStatus{Running: true, Port: 8090, Http3: new(true), Cache: &agentpb.EdgeCacheStatus{Enabled: true}}},
 			"old":  {Edge: &agentpb.EdgeStatus{Running: false, Port: 8090, Error: "port busy"}},
 			"prep": {},
 		},

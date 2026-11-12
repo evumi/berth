@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/mail"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -387,27 +388,20 @@ func tail(s string) string { return secrets.Last4(s) }
 
 // Notify delivers e to the org's subscribed channels in the background.
 func (n *Notifier) Notify(e Event) {
-	n.wg.Add(1)
-	go func() {
-		defer n.wg.Done()
+	n.wg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		if err := n.deliver(ctx, e); err != nil {
 			n.log.Warn("notification", "org", e.OrgID, "event", e.Kind, "err", err)
 		}
-	}()
+	})
 }
 
 func subscribed(c store.NotificationChannel, kind string) bool {
 	if len(c.Events) == 0 {
 		return true
 	}
-	for _, e := range c.Events {
-		if e == kind {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.Events, kind)
 }
 
 func (n *Notifier) deliver(ctx context.Context, e Event) error {
@@ -576,8 +570,7 @@ func (n *Notifier) postRead(ctx context.Context, target string, body []byte, hea
 	resp, err := n.http.Do(req)
 	if err != nil {
 		// url.Error quotes the URL, which can hold a token: keep only the cause.
-		var ue *url.Error
-		if errors.As(err, &ue) {
+		if ue, ok := errors.AsType[*url.Error](err); ok {
 			err = ue.Err
 		}
 		return nil, errors.New(scrubURL(err.Error(), target))

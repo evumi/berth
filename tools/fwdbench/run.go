@@ -306,7 +306,7 @@ func (b *bench) envInfo(ctx context.Context) {
 		add("kernel", string(u))
 	}
 	if ci, err := os.ReadFile("/proc/cpuinfo"); err == nil {
-		for _, l := range strings.Split(string(ci), "\n") {
+		for l := range strings.SplitSeq(string(ci), "\n") {
 			if v, ok := strings.CutPrefix(l, "model name"); ok {
 				add("cpu", fmt.Sprintf("%d × %s", runtime.NumCPU(), strings.TrimLeft(v, "\t :")))
 				break
@@ -410,7 +410,7 @@ func (b *bench) procStat() (cpu time.Duration, rss, hwm uint64, fds int) {
 		}
 	}
 	if s, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
-		for _, l := range strings.Split(string(s), "\n") {
+		for l := range strings.SplitSeq(string(s), "\n") {
 			kb := func(p string) (uint64, bool) {
 				v, ok := strings.CutPrefix(l, p)
 				if !ok {
@@ -585,7 +585,7 @@ func (b *bench) perConnection(ctx context.Context) error {
 	}
 	open := func(addr string) ([]*lab.Conn, error) {
 		var cs []*lab.Conn
-		for i := 0; i < n; i++ {
+		for range n {
 			c, err := lab.DialAuth(ctx, addr, benchPassword, 5*time.Second)
 			if err != nil {
 				for _, c := range cs {
@@ -858,7 +858,7 @@ func (b *bench) failovers(ctx context.Context) error {
 		}
 		sessions := map[string][]*lab.Conn{}
 		for _, t := range targets {
-			for i := 0; i < 3; i++ {
+			for range 3 {
 				c, err := lab.DialAuth(ctx, t.addr.String(), benchPassword, 2*time.Second)
 				if err != nil {
 					return err
@@ -880,9 +880,7 @@ func (b *bench) failovers(ctx context.Context) error {
 			return err
 		}
 		const limit = 10 * time.Second
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			s := &foSample{Closed: -1, First: -1, Stable: -1}
 			_ = lab.WaitFor(ctx, limit, func() error {
 				v, err := b.cl.Do(ctx, to, "ROLE")
@@ -896,16 +894,14 @@ func (b *bench) failovers(ctx context.Context) error {
 			mu.Lock()
 			res[b.foOrder[0]] = s
 			mu.Unlock()
-		}()
+		})
 		for _, t := range targets {
 			s := &foSample{Closed: -1, First: -1, Stable: -1}
 			mu.Lock()
 			res[t.name] = s
 			mu.Unlock()
 			for _, c := range sessions[t.name] {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					defer c.Close()
 					_ = c.C.SetReadDeadline(start.Add(limit))
 					for {
@@ -925,11 +921,9 @@ func (b *bench) failovers(ctx context.Context) error {
 							return
 						}
 					}
-				}()
+				})
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				streak := 0
 				var streakStart time.Duration
 				for time.Since(start) < limit {
@@ -956,7 +950,7 @@ func (b *bench) failovers(ctx context.Context) error {
 					}
 					time.Sleep(10 * time.Millisecond)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 		for _, name := range b.foOrder {

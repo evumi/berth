@@ -206,7 +206,7 @@ func TestRateLimit(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := &Limiter{Rate: 10, Burst: 5, Now: func() time.Time { return now }}
 	n := 0
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		if l.Allow("a") {
 			n++
 		}
@@ -216,7 +216,7 @@ func TestRateLimit(t *testing.T) {
 	}
 	now = now.Add(time.Second / 2)
 	n = 0
-	for i := 0; i < 20; i++ {
+	for range 20 {
 		if l.Allow("a") {
 			n++
 		}
@@ -229,7 +229,7 @@ func TestRateLimit(t *testing.T) {
 	fixed := time.Unix(2000, 0)
 	lim.Now = func() time.Time { return fixed }
 	codes := map[int]int{}
-	for i := 0; i < 210; i++ {
+	for range 210 {
 		res, _ := get(t, srv.URL+"/v1/config", f.tok, nil)
 		codes[res.StatusCode]++
 		if res.StatusCode == 429 && res.Header.Get("Retry-After") != "1" {

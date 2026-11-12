@@ -273,8 +273,7 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	var result wafwire.ConfigureResult
 	err := c.Call(ctx, "/configure", wafwire.Configure{Profiles: ps}, &result)
 	if err != nil {
-		var se *wafwire.StatusError
-		if !errors.As(err, &se) {
+		if _, ok := errors.AsType[*wafwire.StatusError](err); !ok {
 			// The plugin did not answer at all: it may be dead or stuck, worth a restart
 			// attempt. A StatusError means it answered and rejected the request — the process
 			// is fine, the data was bad, and restarting would not fix that (see run()'s wake

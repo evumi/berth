@@ -37,37 +37,37 @@ func TestChatChannelValidation(t *testing.T) {
 		field   string // "" = accepted
 		wantErr string
 	}{
-		{"discord ok", ChannelInput{Kind: "discord", URL: ptr(discordURL)}, "", ""},
-		{"discord legacy host", ChannelInput{Kind: "discord", URL: ptr("https://discordapp.com/api/webhooks/1/tok")}, "", ""},
-		{"discord versioned path and thread", ChannelInput{Kind: "discord", URL: ptr("https://discord.com/api/v10/webhooks/1/tok?thread_id=9")}, "", ""},
-		{"discord signing secret ignored", ChannelInput{Kind: "discord", URL: ptr(discordURL), SigningSecret: ptr("ignored-secret")}, "", ""},
-		{"discord http", ChannelInput{Kind: "discord", URL: ptr("http://discord.com/api/webhooks/1/tok")}, ".url", ""},
-		{"discord other host", ChannelInput{Kind: "discord", URL: ptr("https://evil.example/api/webhooks/1/tok")}, ".url", ""},
-		{"discord lookalike host", ChannelInput{Kind: "discord", URL: ptr("https://discord.com.evil.example/api/webhooks/1/tok")}, ".url", ""},
-		{"discord credentials", ChannelInput{Kind: "discord", URL: ptr("https://u:p@discord.com/api/webhooks/1/tok")}, ".url", ""},
-		{"discord port", ChannelInput{Kind: "discord", URL: ptr("https://discord.com:8443/api/webhooks/1/tok")}, ".url", ""},
-		{"discord no token", ChannelInput{Kind: "discord", URL: ptr("https://discord.com/api/webhooks/1")}, ".url", ""},
-		{"discord other api", ChannelInput{Kind: "discord", URL: ptr("https://discord.com/api/users/1/tok")}, ".url", ""},
-		{"discord unknown query", ChannelInput{Kind: "discord", URL: ptr(discordURL + "?wait=true")}, ".url", ""},
+		{"discord ok", ChannelInput{Kind: "discord", URL: new(discordURL)}, "", ""},
+		{"discord legacy host", ChannelInput{Kind: "discord", URL: new("https://discordapp.com/api/webhooks/1/tok")}, "", ""},
+		{"discord versioned path and thread", ChannelInput{Kind: "discord", URL: new("https://discord.com/api/v10/webhooks/1/tok?thread_id=9")}, "", ""},
+		{"discord signing secret ignored", ChannelInput{Kind: "discord", URL: new(discordURL), SigningSecret: new("ignored-secret")}, "", ""},
+		{"discord http", ChannelInput{Kind: "discord", URL: new("http://discord.com/api/webhooks/1/tok")}, ".url", ""},
+		{"discord other host", ChannelInput{Kind: "discord", URL: new("https://evil.example/api/webhooks/1/tok")}, ".url", ""},
+		{"discord lookalike host", ChannelInput{Kind: "discord", URL: new("https://discord.com.evil.example/api/webhooks/1/tok")}, ".url", ""},
+		{"discord credentials", ChannelInput{Kind: "discord", URL: new("https://u:p@discord.com/api/webhooks/1/tok")}, ".url", ""},
+		{"discord port", ChannelInput{Kind: "discord", URL: new("https://discord.com:8443/api/webhooks/1/tok")}, ".url", ""},
+		{"discord no token", ChannelInput{Kind: "discord", URL: new("https://discord.com/api/webhooks/1")}, ".url", ""},
+		{"discord other api", ChannelInput{Kind: "discord", URL: new("https://discord.com/api/users/1/tok")}, ".url", ""},
+		{"discord unknown query", ChannelInput{Kind: "discord", URL: new(discordURL + "?wait=true")}, ".url", ""},
 		{"discord missing", ChannelInput{Kind: "discord"}, ".url", ""},
-		{"feishu ok", ChannelInput{Kind: "feishu", URL: ptr(feishuURL)}, "", ""},
-		{"feishu lark signed", ChannelInput{Kind: "feishu", URL: ptr("https://open.larksuite.com/open-apis/bot/v2/hook/tok"), SigningSecret: ptr("lark-signing-secret")}, "", ""},
-		{"feishu bad secret", ChannelInput{Kind: "feishu", URL: ptr(feishuURL), SigningSecret: ptr("short")}, ".signing_secret", ""},
-		{"feishu secret with space", ChannelInput{Kind: "feishu", URL: ptr(feishuURL), SigningSecret: ptr("has a space in it")}, ".signing_secret", ""},
-		{"feishu other host", ChannelInput{Kind: "feishu", URL: ptr("https://open.feishu.example/open-apis/bot/v2/hook/tok")}, ".url", "open.feishu.cn"},
-		{"feishu wrong path", ChannelInput{Kind: "feishu", URL: ptr("https://open.feishu.cn/open-apis/im/v1/messages")}, ".url", ""},
-		{"feishu empty token", ChannelInput{Kind: "feishu", URL: ptr("https://open.feishu.cn/open-apis/bot/v2/hook/")}, ".url", ""},
-		{"dingtalk ok", ChannelInput{Kind: "dingtalk", URL: ptr(dingtalkURL)}, "", ""},
-		{"dingtalk signed", ChannelInput{Kind: "dingtalk", URL: ptr(dingtalkURL), SigningSecret: ptr("SECabcdef0123456789")}, "", ""},
-		{"dingtalk no token", ChannelInput{Kind: "dingtalk", URL: ptr("https://oapi.dingtalk.com/robot/send")}, ".url", ""},
-		{"dingtalk extra param", ChannelInput{Kind: "dingtalk", URL: ptr(dingtalkURL + "&sign=x")}, ".url", ""},
-		{"dingtalk other host", ChannelInput{Kind: "dingtalk", URL: ptr("https://oapi.dingtalk.example/robot/send?access_token=x")}, ".url", ""},
-		{"wecom ok", ChannelInput{Kind: "wecom", URL: ptr(wecomURL)}, "", ""},
-		{"wecom no key", ChannelInput{Kind: "wecom", URL: ptr("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?token=x")}, ".url", ""},
-		{"wecom other path", ChannelInput{Kind: "wecom", URL: ptr("https://qyapi.weixin.qq.com/cgi-bin/message/send?key=x")}, ".url", ""},
-		{"wecom fragment", ChannelInput{Kind: "wecom", URL: ptr(wecomURL + "#x")}, ".url", ""},
-		{"wecom bad event", ChannelInput{Kind: "wecom", URL: ptr(wecomURL), Events: []string{"nope"}}, ".events", ""},
-		{"wecom alert event", ChannelInput{Kind: "wecom", URL: ptr(wecomURL), Events: []string{UptimeDown, NodeDiskHigh}}, "", ""},
+		{"feishu ok", ChannelInput{Kind: "feishu", URL: new(feishuURL)}, "", ""},
+		{"feishu lark signed", ChannelInput{Kind: "feishu", URL: new("https://open.larksuite.com/open-apis/bot/v2/hook/tok"), SigningSecret: new("lark-signing-secret")}, "", ""},
+		{"feishu bad secret", ChannelInput{Kind: "feishu", URL: new(feishuURL), SigningSecret: new("short")}, ".signing_secret", ""},
+		{"feishu secret with space", ChannelInput{Kind: "feishu", URL: new(feishuURL), SigningSecret: new("has a space in it")}, ".signing_secret", ""},
+		{"feishu other host", ChannelInput{Kind: "feishu", URL: new("https://open.feishu.example/open-apis/bot/v2/hook/tok")}, ".url", "open.feishu.cn"},
+		{"feishu wrong path", ChannelInput{Kind: "feishu", URL: new("https://open.feishu.cn/open-apis/im/v1/messages")}, ".url", ""},
+		{"feishu empty token", ChannelInput{Kind: "feishu", URL: new("https://open.feishu.cn/open-apis/bot/v2/hook/")}, ".url", ""},
+		{"dingtalk ok", ChannelInput{Kind: "dingtalk", URL: new(dingtalkURL)}, "", ""},
+		{"dingtalk signed", ChannelInput{Kind: "dingtalk", URL: new(dingtalkURL), SigningSecret: new("SECabcdef0123456789")}, "", ""},
+		{"dingtalk no token", ChannelInput{Kind: "dingtalk", URL: new("https://oapi.dingtalk.com/robot/send")}, ".url", ""},
+		{"dingtalk extra param", ChannelInput{Kind: "dingtalk", URL: new(dingtalkURL + "&sign=x")}, ".url", ""},
+		{"dingtalk other host", ChannelInput{Kind: "dingtalk", URL: new("https://oapi.dingtalk.example/robot/send?access_token=x")}, ".url", ""},
+		{"wecom ok", ChannelInput{Kind: "wecom", URL: new(wecomURL)}, "", ""},
+		{"wecom no key", ChannelInput{Kind: "wecom", URL: new("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?token=x")}, ".url", ""},
+		{"wecom other path", ChannelInput{Kind: "wecom", URL: new("https://qyapi.weixin.qq.com/cgi-bin/message/send?key=x")}, ".url", ""},
+		{"wecom fragment", ChannelInput{Kind: "wecom", URL: new(wecomURL + "#x")}, ".url", ""},
+		{"wecom bad event", ChannelInput{Kind: "wecom", URL: new(wecomURL), Events: []string{"nope"}}, ".events", ""},
+		{"wecom alert event", ChannelInput{Kind: "wecom", URL: new(wecomURL), Events: []string{UptimeDown, NodeDiskHigh}}, "", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,10 +97,10 @@ func TestChatChannelSecretsSealed(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{})
 	in := []ChannelInput{
-		{Kind: "discord", URL: ptr(discordURL)},
-		{Kind: "feishu", URL: ptr(feishuURL), SigningSecret: ptr("feishu-signing-secret")},
-		{Kind: "dingtalk", URL: ptr(dingtalkURL), SigningSecret: ptr("SECdingtalk-signing")},
-		{Kind: "wecom", URL: ptr(wecomURL), Target: "ignored"},
+		{Kind: "discord", URL: new(discordURL)},
+		{Kind: "feishu", URL: new(feishuURL), SigningSecret: new("feishu-signing-secret")},
+		{Kind: "dingtalk", URL: new(dingtalkURL), SigningSecret: new("SECdingtalk-signing")},
+		{Kind: "wecom", URL: new(wecomURL), Target: "ignored"},
 	}
 	s, err := f.n.Put(ctx, f.org, "", in)
 	if err != nil {
@@ -125,7 +125,7 @@ func TestChatChannelSecretsSealed(t *testing.T) {
 		}
 	}
 	// Re-PUT without secrets keeps them; an empty signing_secret clears it.
-	keep := []ChannelInput{{ID: s.Items[1].ID, Kind: "feishu"}, {ID: s.Items[2].ID, Kind: "dingtalk", SigningSecret: ptr("")}}
+	keep := []ChannelInput{{ID: s.Items[1].ID, Kind: "feishu"}, {ID: s.Items[2].ID, Kind: "dingtalk", SigningSecret: new("")}}
 	if _, err := f.n.Put(ctx, f.org, "", keep); err != nil {
 		t.Fatal(err)
 	}
@@ -215,10 +215,10 @@ func TestChatChannelsDeliver(t *testing.T) {
 	p := newPlatform(t, f)
 	feishuSecret, dingSecret := "feishu-signing-secret", "SECdingtalk-signing"
 	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
-		{Kind: "discord", URL: ptr(discordURL)},
-		{Kind: "feishu", URL: ptr(feishuURL), SigningSecret: ptr(feishuSecret)},
-		{Kind: "dingtalk", URL: ptr(dingtalkURL), SigningSecret: ptr(dingSecret)},
-		{Kind: "wecom", URL: ptr(wecomURL), Events: []string{HTTPErrors}},
+		{Kind: "discord", URL: new(discordURL)},
+		{Kind: "feishu", URL: new(feishuURL), SigningSecret: new(feishuSecret)},
+		{Kind: "dingtalk", URL: new(dingtalkURL), SigningSecret: new(dingSecret)},
+		{Kind: "wecom", URL: new(wecomURL), Events: []string{HTTPErrors}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestChatChannelsErrorCodes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.kind+" "+tc.answer, func(t *testing.T) {
-			s, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: tc.kind, URL: ptr(tc.url)}})
+			s, err := f.n.Put(ctx, f.org, "", []ChannelInput{{Kind: tc.kind, URL: new(tc.url)}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -361,7 +361,7 @@ func TestChatLongMessagesStayWithinLimits(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t, Config{})
 	p := newPlatform(t, f)
-	if _, err := f.n.Put(ctx, f.org, "zh", []ChannelInput{{Kind: "wecom", URL: ptr(wecomURL)}, {Kind: "discord", URL: ptr(discordURL)}}); err != nil {
+	if _, err := f.n.Put(ctx, f.org, "zh", []ChannelInput{{Kind: "wecom", URL: new(wecomURL)}, {Kind: "discord", URL: new(discordURL)}}); err != nil {
 		t.Fatal(err)
 	}
 	f.n.Notify(Event{Kind: BackupFailed, OrgID: f.org, Service: "pg", Detail: strings.Repeat("错误", 5000)})

@@ -60,7 +60,7 @@ func checkPath(path string) error {
 	if err != nil {
 		return err
 	}
-	for _, part := range strings.Split(u.Path, "/") {
+	for part := range strings.SplitSeq(u.Path, "/") {
 		if part == ".." || part == "." {
 			return errors.New("API path cannot contain dot segments")
 		}

@@ -3,6 +3,7 @@ package certs
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -132,9 +133,7 @@ func TestDomainDNSCheckClassification(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			answers := map[string]DNSAnswer{"edge.berth-host.net|A": {Addrs: addrs("198.51.100.7")}}
-			for k, v := range tt.answers {
-				answers[k] = v
-			}
+			maps.Copy(answers, tt.answers)
 			prober := &fakeProber{v4: tt.v4, v6: tt.v6}
 			c := DomainDNSChecker{Nodes: testIngress, Resolver: fakeResolver{answers: answers, errs: tt.errs}, Prober: prober,
 				ProxyAddress: isCloudflare, ExtraAddresses: []string{"192.0.2.50"}, CNAMETarget: "Ingress.Berth.Example."}

@@ -187,7 +187,7 @@ func (r *Redactor) scan(b []byte) ([]span, int32) {
 	}
 	var out []span
 	s := int32(0)
-	for i := 0; i < len(b); i++ {
+	for i := range b {
 		c := b[i]
 		if s == 0 {
 			s = r.root[c]

@@ -78,7 +78,7 @@ func (lp *listenPorts) pick(key string, ip netip.Addr, port uint16) uint16 {
 	_, _ = io.WriteString(h, key)
 	const size = VIPPortMax - VIPPortMin + 1
 	start := h.Sum32() % size
-	for i := uint32(0); i < size; i++ {
+	for i := range uint32(size) {
 		p := uint16(VIPPortMin + (start+i)%size)
 		if lp.free(ip, p) {
 			return lp.take(ip, p)

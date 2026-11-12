@@ -214,11 +214,9 @@ func (s *Server) Close() error {
 
 	var wg sync.WaitGroup
 	for _, l := range ls {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			l.shutdown()
-		}()
+		})
 	}
 	// Give answered-locally queries their chance first, then abort forwards.
 	wg.Wait()

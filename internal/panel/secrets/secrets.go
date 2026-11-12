@@ -349,7 +349,7 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 		env[key] = val
 	}
 	// Two passes so service-specific values override env-wide ones regardless of order.
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		for i := range vars {
 			v := &vars[i]
 			if buildOnly && !v.BuildTime {
@@ -440,7 +440,7 @@ func (b *Box) resolveKeys(ctx context.Context, os store.OrgStore, envID, service
 			}
 		}
 	}
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		for i := range vars {
 			v := &vars[i]
 			if !keys[v.Key] || (pass == 0 && v.ServiceID != "") || (pass == 1 && v.ServiceID != serviceID) {

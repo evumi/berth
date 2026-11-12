@@ -32,12 +32,10 @@ func (s *server) updatesOr503(w http.ResponseWriter, r *http.Request) bool {
 // updateError turns the manager's refusals into API errors (messages are safe to show and
 // never contain the token).
 func updateError(err error) error {
-	var ce *updates.CheckError
-	if errors.As(err, &ce) {
+	if ce, ok := errors.AsType[*updates.CheckError](err); ok {
 		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: ce.Msg}
 	}
-	var ue *updates.Error
-	if errors.As(err, &ue) {
+	if ue, ok := errors.AsType[*updates.Error](err); ok {
 		switch {
 		case errors.Is(ue.Kind, core.ErrConflict):
 			return conflict(ue.Msg)

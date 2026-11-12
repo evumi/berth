@@ -295,12 +295,10 @@ func (m *Manager) Run(ctx context.Context, orgID, serviceID string, opt RunOptio
 	cmd := &agentpb.RunBackup{ContainerId: inst.ContainerID, Kind: kind.Name, DbEnv: dbEnv, ObjectKey: b.ObjectKey,
 		Target: &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret}}
 	out := *b
-	m.wg.Add(1)
-	go func() {
-		defer m.wg.Done()
+	m.wg.Go(func() {
 		defer m.done(k)
 		m.execute(orgID, svc, env, inst.NodeID, b, t, secret, cmd)
-	}()
+	})
 	return &out, nil
 }
 

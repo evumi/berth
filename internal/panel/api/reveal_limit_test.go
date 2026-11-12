@@ -9,7 +9,7 @@ import (
 func TestRevealLimiterAllowAll(t *testing.T) {
 	l := &revealLimiter{limit: 2, window: time.Minute}
 	now := time.Unix(1000, 0)
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if ok, _ := l.allowAll(now, "channel:a", "user:u"); !ok {
 			t.Fatal("refused early")
 		}

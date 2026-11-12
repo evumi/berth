@@ -73,7 +73,7 @@ func (d dindExec) Run(ctx context.Context, stdin []byte, name string, args ...st
 	}
 	var out bytes.Buffer
 	_, _ = stdcopy.StdCopy(&out, &out, att.Reader)
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		ins, err := d.cli.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
 		if err != nil {
 			return out.Bytes(), err
@@ -168,7 +168,7 @@ func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netN
 		t.Fatal(err)
 	}
 	host := "tcp://127.0.0.1:" + ins.Container.NetworkSettings.Ports[apiPort][0].HostPort
-	nc, err := client.New(client.WithHost(host), client.WithAPIVersionNegotiation())
+	nc, err := client.New(client.WithHost(host))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +262,7 @@ func hostAddrsOf(ex dindExec) func() ([]netip.Addr, error) {
 			return nil, err
 		}
 		var addrs []netip.Addr
-		for _, l := range strings.Split(string(out), "\n") {
+		for l := range strings.SplitSeq(string(out), "\n") {
 			f := strings.Fields(l)
 			if len(f) >= 4 && (f[2] == "inet" || f[2] == "inet6") {
 				if p, err := netip.ParsePrefix(f[3]); err == nil {
@@ -283,7 +283,7 @@ func TestEastWestTwoNodes(t *testing.T) {
 func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
-	host, err := client.New(client.FromEnv, client.WithAPIVersionNegotiation())
+	host, err := client.New(client.FromEnv)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -435,7 +435,7 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	}
 
 	// 1. env X reaches its db on node B by slug, through the proxy, every time.
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		ok, out := fetch(ctx, t, nodeA.cli, netX, "http://db:8080/hostname")
 		if !ok || out != dbHostname {
 			t.Fatalf("env X -> db:8080 (attempt %d): ok=%v out=%q", i, ok, out)

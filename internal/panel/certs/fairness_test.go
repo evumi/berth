@@ -33,7 +33,7 @@ func TestOrderFairness(t *testing.T) {
 	// Two months later org_c's certificate is due while org_a floods new domains (their names
 	// sort first) and org_b adds one.
 	clk.t = clk.t.Add(61 * 24 * time.Hour)
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		add("org_a", fmt.Sprintf("a%02d", i), fmt.Sprintf("a%02d.a.example", i))
 	}
 	add("org_b", "b1", "zz.b.example")

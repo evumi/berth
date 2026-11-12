@@ -3,6 +3,7 @@ package catalog
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 )
 
@@ -223,9 +224,7 @@ func serviceBody(in *invocation) error {
 	}
 	if len(duck) > 0 {
 		if existing, ok := in.body["duckdb"].(map[string]any); ok {
-			for k, v := range duck {
-				existing[k] = v
-			}
+			maps.Copy(existing, duck)
 		} else {
 			in.body["duckdb"] = duck
 		}

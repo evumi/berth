@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -32,12 +33,7 @@ func (p Peer) IPv4() string {
 
 // HasTag reports whether the peer carries tag.
 func (p Peer) HasTag(tag string) bool {
-	for _, t := range p.Tags {
-		if t == tag {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.Tags, tag)
 }
 
 // Status is the part of `tailscale status --json` (ipnstate.Status) the agent reads.

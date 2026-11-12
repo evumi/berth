@@ -53,7 +53,7 @@ func TestDisabledRestoreAndBounds(t *testing.T) {
 	if err := m.Configure(ctx, make([]core.WAFProfile, wafwire.MaxProfiles+1)); err == nil {
 		t.Fatal("unbounded profiles")
 	}
-	for i := 0; i < 1100; i++ {
+	for range 1100 {
 		m.Event(core.WAFEvent{At: time.Now()})
 	}
 	// The queue itself still caps at 1000 (100 of the 1100 dropped); draining now takes most of

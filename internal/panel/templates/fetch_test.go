@@ -130,8 +130,7 @@ func TestGitHubFetchRejects(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := fakeGitHub(t, tc.archive, "")
 			_, err := g.Fetch(ctx, "org_a", tc.repo, tc.branch, tc.subdir)
-			var fe *FetchError
-			if !errors.As(err, &fe) {
+			if _, ok := errors.AsType[*FetchError](err); !ok {
 				t.Fatalf("want a FetchError, got %v", err)
 			}
 		})
@@ -155,7 +154,7 @@ func TestGitHubFetchPrivateUsesOrgToken(t *testing.T) {
 func TestUntarBoundsTheArchive(t *testing.T) {
 	// Highly compressible: a small download that would inflate past the unpack cap.
 	var entries []tarEntry
-	for i := 0; i < 80; i++ {
+	for i := range 80 {
 		entries = append(entries, tarEntry{name: "tpl-bbbb/skip/" + strings.Repeat("x", i+1), body: strings.Repeat("0", 1<<20)})
 	}
 	_, err := untar(bytes.NewReader(tarball(t, entries...)), "keep")

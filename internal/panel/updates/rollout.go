@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	maps0 "maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -68,9 +69,7 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 	}
 	m.mu.Lock()
 	caps := make(map[string]nodeCap, len(m.caps))
-	for k, v := range m.caps {
-		caps[k] = v
-	}
+	maps0.Copy(caps, m.caps)
 	rolling := make(map[string]bool, len(m.rolling))
 	for k := range m.rolling {
 		rolling[k] = true
@@ -158,9 +157,7 @@ func (m *Manager) catchUpAgents(ctx context.Context, deadline time.Time) {
 		}
 		m.mu.Lock()
 		caps := make(map[string]nodeCap, len(m.caps))
-		for k, v := range m.caps {
-			caps[k] = v
-		}
+		maps0.Copy(caps, m.caps)
 		m.mu.Unlock()
 		var ready []string
 		waiting := false
@@ -224,11 +221,9 @@ func (m *Manager) runRollout(ctx context.Context, target string, batches [][]cor
 			m.nodeState[n.ID] = NodeUpdating
 			m.up.Agents.Node = n.Name
 			m.mu.Unlock()
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs[i] = m.updateNode(ctx, n, target, caps[n.ID].arch, sums[caps[n.ID].arch])
-			}()
+			})
 		}
 		wg.Wait()
 		m.mu.Lock()
@@ -305,7 +300,7 @@ func (m *Manager) updateNode(ctx context.Context, n core.Node, target, arch, sum
 		return nil
 	}
 	var last error
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		last = m.d.Routes.RefreshNode(rctx, n.ID)
 		cancel()

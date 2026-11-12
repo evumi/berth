@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"sync"
 	"testing"
@@ -49,9 +50,7 @@ func (f *fakeProviderRecords) listA(context.Context, string) (map[string]string,
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make(map[string]string, len(f.records))
-	for k, v := range f.records {
-		out[k] = v
-	}
+	maps.Copy(out, f.records)
 	return out, nil
 }
 
@@ -142,7 +141,7 @@ func TestSDKARecordsUpsertUpdateDeleteList(t *testing.T) {
 			// No existing record: findA sees none, upsertA creates.
 			if kind == "alidns" {
 				empty, _ := json.Marshal(aliapi.DescribeDomainRecordsResponseBody{DomainRecords: &aliapi.DescribeDomainRecordsResponseBodyDomainRecords{}})
-				created, _ := json.Marshal(aliapi.AddDomainRecordResponseBody{RecordId: common.StringPtr("rec1")})
+				created, _ := json.Marshal(aliapi.AddDomainRecordResponseBody{RecordId: new("rec1")})
 				h.bodies = []string{string(empty), string(created)}
 			} else {
 				empty, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{}})
@@ -160,12 +159,12 @@ func TestSDKARecordsUpsertUpdateDeleteList(t *testing.T) {
 			h.calls = 0
 			if kind == "alidns" {
 				existing, _ := json.Marshal(aliapi.DescribeDomainRecordsResponseBody{DomainRecords: &aliapi.DescribeDomainRecordsResponseBodyDomainRecords{
-					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{{RecordId: common.StringPtr("rec1"), RR: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("1.2.3.4")}},
+					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{{RecordId: new("rec1"), RR: new("shop.db"), Type: new("A"), Value: new("1.2.3.4")}},
 				}})
-				updated, _ := json.Marshal(aliapi.UpdateDomainRecordResponseBody{RecordId: common.StringPtr("rec1")})
+				updated, _ := json.Marshal(aliapi.UpdateDomainRecordResponseBody{RecordId: new("rec1")})
 				h.bodies = []string{string(existing), string(updated)}
 			} else {
-				existing, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{{RecordId: common.Uint64Ptr(1), Name: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("1.2.3.4")}}}})
+				existing, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{{RecordId: common.Uint64Ptr(1), Name: new("shop.db"), Type: new("A"), Value: new("1.2.3.4")}}}})
 				modified, _ := json.Marshal(map[string]any{"Response": dnspod.ModifyRecordResponseParams{RecordId: common.Uint64Ptr(1)}})
 				h.bodies = []string{string(existing), string(modified)}
 			}
@@ -180,11 +179,11 @@ func TestSDKARecordsUpsertUpdateDeleteList(t *testing.T) {
 			h.calls = 0
 			if kind == "alidns" {
 				existing, _ := json.Marshal(aliapi.DescribeDomainRecordsResponseBody{DomainRecords: &aliapi.DescribeDomainRecordsResponseBodyDomainRecords{
-					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{{RecordId: common.StringPtr("rec1"), RR: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("5.6.7.8")}},
+					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{{RecordId: new("rec1"), RR: new("shop.db"), Type: new("A"), Value: new("5.6.7.8")}},
 				}})
 				h.bodies = []string{string(existing)}
 			} else {
-				existing, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{{RecordId: common.Uint64Ptr(1), Name: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("5.6.7.8")}}}})
+				existing, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{{RecordId: common.Uint64Ptr(1), Name: new("shop.db"), Type: new("A"), Value: new("5.6.7.8")}}}})
 				h.bodies = []string{string(existing)}
 			}
 			if err := cli.upsertA(ctx, zone, name, "5.6.7.8"); err != nil {
@@ -198,11 +197,11 @@ func TestSDKARecordsUpsertUpdateDeleteList(t *testing.T) {
 			h.calls = 0
 			if kind == "alidns" {
 				existing, _ := json.Marshal(aliapi.DescribeDomainRecordsResponseBody{DomainRecords: &aliapi.DescribeDomainRecordsResponseBodyDomainRecords{
-					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{{RecordId: common.StringPtr("rec1"), RR: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("5.6.7.8")}},
+					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{{RecordId: new("rec1"), RR: new("shop.db"), Type: new("A"), Value: new("5.6.7.8")}},
 				}})
 				h.bodies = []string{string(existing), `{"RequestId":"x"}`}
 			} else {
-				existing, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{{RecordId: common.Uint64Ptr(1), Name: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("5.6.7.8")}}}})
+				existing, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{{RecordId: common.Uint64Ptr(1), Name: new("shop.db"), Type: new("A"), Value: new("5.6.7.8")}}}})
 				h.bodies = []string{string(existing), `{"Response":{"RequestId":"x"}}`}
 			}
 			if err := cli.deleteA(ctx, zone, name); err != nil {
@@ -217,17 +216,17 @@ func TestSDKARecordsUpsertUpdateDeleteList(t *testing.T) {
 			if kind == "alidns" {
 				page, _ := json.Marshal(aliapi.DescribeDomainRecordsResponseBody{DomainRecords: &aliapi.DescribeDomainRecordsResponseBodyDomainRecords{
 					Record: []*aliapi.DescribeDomainRecordsResponseBodyDomainRecordsRecord{
-						{RR: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("5.6.7.8")},
-						{RR: common.StringPtr("@"), Type: common.StringPtr("A"), Value: common.StringPtr("9.9.9.9")},
-						{RR: common.StringPtr("txt-only"), Type: common.StringPtr("TXT"), Value: common.StringPtr("ignored")},
+						{RR: new("shop.db"), Type: new("A"), Value: new("5.6.7.8")},
+						{RR: new("@"), Type: new("A"), Value: new("9.9.9.9")},
+						{RR: new("txt-only"), Type: new("TXT"), Value: new("ignored")},
 					},
 				}})
 				h.bodies = []string{string(page)}
 			} else {
 				page, _ := json.Marshal(map[string]any{"Response": dnspod.DescribeRecordListResponseParams{RecordList: []*dnspod.RecordListItem{
-					{Name: common.StringPtr("shop.db"), Type: common.StringPtr("A"), Value: common.StringPtr("5.6.7.8")},
-					{Name: common.StringPtr("@"), Type: common.StringPtr("A"), Value: common.StringPtr("9.9.9.9")},
-					{Name: common.StringPtr("txt-only"), Type: common.StringPtr("TXT"), Value: common.StringPtr("ignored")},
+					{Name: new("shop.db"), Type: new("A"), Value: new("5.6.7.8")},
+					{Name: new("@"), Type: new("A"), Value: new("9.9.9.9")},
+					{Name: new("txt-only"), Type: new("TXT"), Value: new("ignored")},
 				}}})
 				h.bodies = []string{string(page)}
 			}
@@ -429,7 +428,7 @@ func TestReconcileDBRecords(t *testing.T) {
 	// The 20-writes-per-call cap: build a batch of 30 changes and confirm only 20 land.
 	delete(fake.fail, "b.db.apps.example.com")
 	big := map[string]string{}
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		big[sprintfName(i)] = "4.4.4.4"
 	}
 	m.cfg.DBRecordsWanted = func(context.Context) (map[string]string, error) { return big, nil }

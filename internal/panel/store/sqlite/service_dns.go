@@ -51,7 +51,7 @@ func (d *DB) backfillServiceDNS(ctx context.Context) error {
 	})
 	for _, s := range pending {
 		assigned := false
-		for attempt := 0; attempt < 32; attempt++ {
+		for attempt := range 32 {
 			id := s.id
 			if attempt > 0 {
 				id = ""

@@ -71,7 +71,7 @@ func (r *rig) requests(ctr string) []req {
 		head, b64, _ := strings.Cut(part, "---\n")
 		body, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 		q := req{header: map[string]string{}, body: body}
-		for _, l := range strings.Split(strings.TrimSpace(head), "\n") {
+		for l := range strings.SplitSeq(strings.TrimSpace(head), "\n") {
 			k, v, _ := strings.Cut(l, ": ")
 			q.header[strings.ToLower(k)] = v
 		}

@@ -41,8 +41,7 @@ func ValidateQuery(text string, write bool) error {
 // queryErrorCode classifies engine rejections that cannot have committed a
 // single statement. It returns only a stable class, never engine text.
 func queryErrorCode(err error) string {
-	var pg *pgconn.PgError
-	if errors.As(err, &pg) {
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pg.Code {
 		case "42601":
 			return "syntax_error"
@@ -54,8 +53,7 @@ func queryErrorCode(err error) string {
 			return "timeout"
 		}
 	}
-	var my *mysql.MySQLError
-	if errors.As(err, &my) {
+	if my, ok := errors.AsType[*mysql.MySQLError](err); ok {
 		switch my.Number {
 		case 1064:
 			return "syntax_error"
@@ -242,6 +240,14 @@ func queryPostgres(ctx context.Context, addr string, env map[string]string, q *a
 	// Do not let PGKRBSRVNAME/PGKRB5... from the agent environment enable Kerberos.
 	cfg.KerberosSrvName = ""
 	cfg.KerberosSpn = ""
+	// pgx 5.8+ also reads PGCHANNELBINDING, PG{MIN,MAX}PROTOCOLVERSION, PGREQUIREAUTH,
+	// PGSSLCERTMODE and PGSSLNEGOTIATION; any of them could break the managed connection.
+	cfg.ChannelBinding = "disable"
+	cfg.MinProtocolVersion = "3.0"
+	cfg.MaxProtocolVersion = "3.0"
+	cfg.RequireAuth = ""
+	cfg.SSLCertMode = "disable"
+	cfg.SSLNegotiation = ""
 	cfg.ConnectTimeout = 3 * time.Second
 	cfg.DialFunc = queryDial
 	cfg.RuntimeParams = map[string]string{"search_path": "pg_catalog,public", "statement_timeout": "8000", "lock_timeout": "1000", "default_transaction_read_only": "on"}

@@ -120,7 +120,8 @@ func (m *Manager) logLine(ctx context.Context, os store.OrgStore, runID, line st
 	_ = os.AppendCronRunLog(context.WithoutCancel(ctx), runID, []byte(line+"\n"))
 }
 
-func intp(v int) *int { return &v }
+//go:fix inline
+func intp(v int) *int { return new(v) }
 
 func (m *Manager) runCommand(ctx context.Context, os store.OrgStore, a *activeRun, j *store.CronJob, r *store.CronRun) result {
 	if m.Orch == nil {
@@ -216,9 +217,9 @@ func (m *Manager) commandResult(ctx context.Context, os store.OrgStore, r *store
 	case jr.GetTimedOut():
 		out.status, out.err = store.RunTimedOut, "the execution exceeded its timeout and was stopped"
 	case jr.GetExitCode() == 0:
-		out.status, out.exit = store.RunSucceeded, intp(0)
+		out.status, out.exit = store.RunSucceeded, new(0)
 	default:
-		out.status, out.exit = store.RunFailed, intp(int(jr.GetExitCode()))
+		out.status, out.exit = store.RunFailed, new(int(jr.GetExitCode()))
 		out.err = fmt.Sprintf("exited with code %d", jr.GetExitCode())
 		if jr.GetOomKilled() {
 			out.err += " (out of memory)"
@@ -313,7 +314,7 @@ func (m *Manager) runHTTP(ctx context.Context, os store.OrgStore, a *activeRun, 
 		m.logLine(ctx, os, r.ID, fmt.Sprintf("<== %s after %d ms", msg, hr.GetDurationMs()))
 		return result{status: status, err: msg, final: true}
 	}
-	out.http = intp(int(hr.GetStatus()))
+	out.http = new(int(hr.GetStatus()))
 	m.logLine(ctx, os, r.ID, fmt.Sprintf("<== HTTP %d in %d ms", hr.GetStatus(), hr.GetDurationMs()))
 	if b := hr.GetBodySnippet(); len(b) > 0 {
 		_ = os.AppendCronRunLog(context.WithoutCancel(ctx), r.ID, append(red.Bytes(b), '\n'))

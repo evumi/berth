@@ -260,7 +260,6 @@ func TestJoinFlow(t *testing.T) {
 		{ID: "node_wrk", Status: core.NodeOnline, Worker: true, BackendIP: "10.0.0.7"},
 		{ID: "node_notun", Status: core.NodeOnline, Worker: true, BackendIP: "10.0.0.8"},
 	} {
-		n := n
 		_ = st.System().UpsertNode(ctx, &n)
 	}
 	agents := &fakeAgents{hs: hs}

@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -150,12 +151,7 @@ func (s *tlsSub) snapshot() (connects, closes int, msgs []string) {
 
 func (s *tlsSub) got(msg string) bool {
 	_, _, msgs := s.snapshot()
-	for _, m := range msgs {
-		if m == msg {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(msgs, msg)
 }
 
 func (s *tlsSub) String() string {

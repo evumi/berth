@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -283,10 +284,8 @@ func waitState(t *testing.T, m *Manager, want ...string) UpgradeStatus {
 		m.mu.Lock()
 		u := m.up
 		m.mu.Unlock()
-		for _, w := range want {
-			if u.State == w {
-				return u
-			}
+		if slices.Contains(want, u.State) {
+			return u
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

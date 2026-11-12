@@ -57,7 +57,7 @@ func TestDeploymentPageTiedTimestamps(t *testing.T) {
 	os := db.Org(g.org.ID)
 	at := time.Now().UTC().Truncate(time.Second)
 	want := map[string]bool{g.deployment.ID: true}
-	for i := 0; i < 7; i++ {
+	for range 7 {
 		d := &core.Deployment{ServiceID: g.service.ID, EnvironmentID: g.prod.ID, Trigger: "push", CreatedAt: at}
 		must(t, os.CreateDeployment(ctx, d))
 		want[d.ID] = true
@@ -65,7 +65,7 @@ func TestDeploymentPageTiedTimestamps(t *testing.T) {
 	for _, f := range []store.DeploymentFilter{{Limit: 2}, {Limit: 3, EnvironmentID: g.prod.ID}, {Limit: 1, Statuses: []core.DeployStatus{core.DeployQueued}}} {
 		seen := map[string]int{}
 		cur := store.DeploymentCursor{}
-		for page := 0; page < 20; page++ {
+		for range 20 {
 			f.Before = cur
 			ds, err := os.DeploymentPage(ctx, g.service.ID, f)
 			must(t, err)
