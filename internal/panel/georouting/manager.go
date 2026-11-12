@@ -119,6 +119,9 @@ func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
+	// Provenance of the default node: empty asks for the control node (auto); any node sent
+	// is the admin's choice, the control node included (the UI shows an auto pick as empty).
+	p.DefaultNodeAuto = p.DefaultNode == ""
 	if p.Enabled && p.DefaultNode == "" {
 		ns, err := m.c.Store.System().ListNodes(ctx)
 		if err != nil {
@@ -160,6 +163,7 @@ func (m *Manager) Put(ctx context.Context, p core.GeoPlatform) error {
 	m.Kick()
 	return nil
 }
+
 // Kick wakes sync() to re-evaluate readiness (a service's geo opt-in changed, or an ingress
 // reconnected). It never resets attempts/commandErrors/failStreak: those track each node's own
 // retry schedule, and a routing-table change is not evidence that a stuck download will now
@@ -489,7 +493,7 @@ func (m *Manager) EdgeInput(ctx context.Context, ds []core.Domain) (*routing.Edg
 			continue
 		}
 		h := out.Hosts[d.ID]
-		h.Geo = &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, Rules: v.Settings.Rules, ClientIP: ip}
+		h.Geo = &core.GeoProfile{DefaultNode: v.Settings.DefaultNode, DefaultNodeAuto: v.Settings.DefaultNodeAuto, Rules: v.Settings.Rules, ClientIP: ip}
 		out.Hosts[d.ID] = h
 	}
 	return out, nil

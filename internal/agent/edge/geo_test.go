@@ -152,3 +152,75 @@ func BenchmarkGeoPool(b *testing.B) {
 		p.pickGeo(now, nil, choice)
 	}
 }
+
+// Issue #104: replicas in Singapore and on the panel's node in US East (the default node,
+// as the platform picks it when the admin leaves it empty). A visitor no rule places (China,
+// no CN rule) whom DNS sent to the Singapore ingress is served by the Singapore replica,
+// not shipped back across the Pacific to the default node.
+func TestGeoUnmatchedPrefersLocalReplicaOverDefaultNode(t *testing.T) {
+	sg := &backend{node: "sg", region: "sg", weight: 1}
+	usEast := &backend{node: "control", region: "us-east", weight: 1}
+	usWest := &backend{node: "usw", region: "us-west", weight: 1}
+	now := time.Now()
+	cases := []struct {
+		name   string
+		choice *geoChoice
+		down   []*backend
+		want   *backend
+	}{
+		{"no rule, at the Singapore ingress", &geoChoice{defaultNode: "control", localNode: "sg"}, nil, sg},
+		{"no rule, at an ingress without a replica", &geoChoice{defaultNode: "control", localNode: "eu"}, nil, usEast},
+		{"rule wins over the local replica", &geoChoice{regions: []string{"us-west"}, defaultNode: "control", localNode: "sg"}, nil, usWest},
+		{"rule region down, local replica next", &geoChoice{regions: []string{"us-west"}, defaultNode: "control", localNode: "sg"}, []*backend{usWest}, sg},
+		{"local replica down, default node next", &geoChoice{defaultNode: "control", localNode: "sg"}, []*backend{sg}, usEast},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newPool([]*backend{sg, usEast, usWest}, "/health")
+			for _, b := range []*backend{sg, usEast, usWest} {
+				p.setHealthy(b, true)
+			}
+			for _, b := range tt.down {
+				p.setHealthy(b, false)
+			}
+			for range 5 {
+				if got := p.pickGeo(now, nil, tt.choice); got != tt.want {
+					t.Fatalf("picked %s, want %s", got.node, tt.want.node)
+				}
+			}
+		})
+	}
+}
+
+// The local preference applies only over an automatically picked default node. An admin's
+// explicit default node (say an EU node for data residency) keeps winning, and a profile
+// from an older panel (no flag) keeps the old order.
+func TestGeoLocalPreferenceOnlyOverAutoDefault(t *testing.T) {
+	backends := []*agentpb.EdgeBackend{{Url: "http://127.0.0.1:9001", NodeId: "sg", Region: "sg", Weight: 1}, {Url: "http://127.0.0.1:9002", NodeId: "eu", Region: "eu", Weight: 1}}
+	for _, tt := range []struct {
+		name    string
+		profile string
+		want    string
+	}{
+		{"auto-picked default: local replica", `{"default_node":"eu","default_node_auto":true,"rules":[],"client_ip":{"mode":"direct"}}`, "127.0.0.1:9001"},
+		{"explicit default: default node", `{"default_node":"eu","rules":[],"client_ip":{"mode":"direct"}}`, "127.0.0.1:9002"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := New(Config{NodeID: "sg", Transport: geoTransport(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(r.URL.Host)), Request: r}, nil
+			})})
+			if err := srv.Apply(&agentpb.ApplyEdge{Hosts: []*agentpb.EdgeHost{{Host: "app.example", GeoProfileJson: []byte(tt.profile), Backends: backends}}}); err != nil {
+				t.Fatal(err)
+			}
+			for range 4 {
+				r := httptest.NewRequest("GET", "http://app.example/", nil)
+				r.RemoteAddr = "127.0.0.1:1234"
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, r)
+				if w.Code != 200 || w.Body.String() != tt.want {
+					t.Fatalf("%d %s", w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}

@@ -449,3 +449,77 @@ func TestSyncSkipsNodesWithEdgeOff(t *testing.T) {
 		t.Fatalf("a node with Edge off was sent SetGeoIP %d times", agents.sendCalls["edge-off"])
 	}
 }
+
+// Issue #104: whether the default node was picked by the platform (the control node) or by
+// an admin is stored, so the edge prefers its local replica only over an automatic pick.
+func TestPutRecordsDefaultNodeProvenance(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	for _, id := range []string{"control", "eu"} {
+		if err := db.System().UpsertNode(ctx, &core.Node{ID: id, Name: id, Ingress: true, EdgeProxy: true, Status: core.NodeOnline}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := New(Config{Store: db, Agents: &fakeAgents{states: map[string]core.GeoStatus{}}, Edge: fakeEdge{}, IPs: fakeIPs{}, IsControl: func(n core.Node) bool { return n.ID == "control" }})
+	for _, tt := range []struct {
+		name     string
+		send     core.GeoPlatform
+		wantNode string
+		wantAuto bool
+	}{
+		{"empty picks the control node automatically", core.GeoPlatform{Enabled: true}, "control", true},
+		{"choosing the auto-picked control node pins it explicitly", core.GeoPlatform{Enabled: true, DefaultNode: "control"}, "control", false},
+		{"empty again is automatic again", core.GeoPlatform{Enabled: true}, "control", true},
+		{"a client cannot claim auto for a node", core.GeoPlatform{Enabled: true, DefaultNode: "eu", DefaultNodeAuto: true}, "eu", false},
+		{"an explicit node stays explicit", core.GeoPlatform{Enabled: true, DefaultNode: "eu"}, "eu", false},
+	} {
+		if err := m.Put(ctx, tt.send); err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		got, err := m.Settings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.DefaultNode != tt.wantNode || got.DefaultNodeAuto != tt.wantAuto {
+			t.Fatalf("%s: got %q auto=%v", tt.name, got.DefaultNode, got.DefaultNodeAuto)
+		}
+	}
+}
+
+// The edge profile carries the provenance.
+func TestEdgeProfileCarriesDefaultNodeAuto(t *testing.T) {
+	ctx := context.Background()
+	db := memstore.New()
+	if err := db.System().UpsertNode(ctx, &core.Node{ID: "control", Name: "control", Ingress: true, EdgeProxy: true, Status: core.NodeOnline}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.System().CreateOrg(ctx, &core.Org{ID: "org"}, "user", nil); err != nil {
+		t.Fatal(err)
+	}
+	os := db.Org("org")
+	env, err := os.CreateProject(ctx, &core.Project{ID: "project", Slug: "project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.CreateService(ctx, &core.Service{ID: "svc", ProjectID: "project", Public: true, Port: 3000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.PutServiceGeoRouting(ctx, "svc", core.ServiceGeoRouting{Production: true}); err != nil {
+		t.Fatal(err)
+	}
+	agents := &fakeAgents{states: map[string]core.GeoStatus{}}
+	m := New(Config{Store: db, Agents: agents, Edge: fakeEdge{}, IPs: fakeIPs{}, Routes: routesFunc(func(context.Context) error { return nil }), IsControl: func(n core.Node) bool { return true }})
+	if err := m.Put(ctx, core.GeoPlatform{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := m.Settings(ctx)
+	agents.states["control"] = core.GeoStatus{State: "ready", Version: core.GeoDatabaseVersion, Revision: p.Revision}
+	m.sync(ctx)
+	in, err := m.EdgeInput(ctx, []core.Domain{{ID: "domain", OrgID: "org", ServiceID: "svc", EnvironmentID: env.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g := in.Hosts["domain"].Geo; g == nil || !g.DefaultNodeAuto || g.DefaultNode != "control" {
+		t.Fatalf("%+v", g)
+	}
+}

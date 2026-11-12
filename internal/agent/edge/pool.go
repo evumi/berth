@@ -97,6 +97,11 @@ func (p *pool) pickGeo(now time.Time, skip map[*backend]bool, geo *geoChoice) *b
 				return b
 			}
 		}
+		if geo.localNode != "" {
+			if b := choose(func(b *backend) bool { return b.node == geo.localNode && healthy(b) }); b != nil {
+				return b
+			}
+		}
 		if geo.defaultNode != "" {
 			if b := choose(func(b *backend) bool { return b.node == geo.defaultNode && healthy(b) }); b != nil {
 				return b

@@ -17,7 +17,7 @@ const zh = {
   automaticControl: '自动选择当前控制节点',
   deletedNode: '（节点已删除）',
   fallback:
-    '未知地域或优先地域无健康副本时，使用默认节点上的同服务实例；不可用时选择其他健康副本，全部不可用返回 503。',
+    '未知地域或优先地域无健康副本时，使用默认节点上的同服务实例（自动选择时先用接收请求的入口节点本机副本）；不可用时选择其他健康副本，全部不可用返回 503。',
   country: '国家 / 地区代码',
   regions: '地域优先顺序',
   regionHint: '用逗号分隔，例如 us-west, sg。地域需先在节点页面配置。',
@@ -74,7 +74,7 @@ const en: typeof zh = {
   automaticControl: 'Select the current control node automatically',
   deletedNode: '(deleted node)',
   fallback:
-    'Unknown locations or unavailable regions use the same service on the default node, then other healthy replicas. No healthy replica returns 503.',
+    'Unknown locations or unavailable regions use the same service on the default node (when picked automatically, a replica on the ingress node that received the request comes first), then other healthy replicas. No healthy replica returns 503.',
   country: 'Country / territory code',
   regions: 'Region preference order',
   regionHint:

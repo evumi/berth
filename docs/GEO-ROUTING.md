@@ -6,6 +6,103 @@ Geographic routing selects application replicas **after a request reaches Berth 
 Operators configure DNS/CDN entry points themselves. This does not provide GeoDNS, Anycast,
 CDN caching, automatic replica placement, or automatic scaling.
 
+## Multi-region request path
+
+The panel is control plane for application traffic: a request to a running, ready service is
+never sent to, redirected by or proxied through the panel. The geo plugin decides inside the
+ingress that received the request, with a local database, and its replica fallback never
+targets the panel. The panel's machine is still on a request's path in these cases:
+
+1. **DNS sends the visitor to it.** The control node is an ingress in the default install, and
+   a hostname that resolves to every ingress (the organization wildcard, or a custom domain
+   with A records for every ingress address) sends part of the traffic there.
+2. **The mesh hop is relayed.** DERP runs on the control node (embedded in Headscale), so an
+   ingress → backend hop that falls back to DERP goes through it.
+3. **The service has a replica on the panel's machine** and the routing picks it: an ordinary
+   pool spreads over every replica with no locality, and a geo rule or an explicit default node
+   can name it.
+4. **Pages the panel serves.** The ingress forwards these to the panel (through its local relay,
+   which may also hold standby origins):
+   - the wake page of a sleeping environment (`routing/render.go`, wake router);
+   - "deployment not ready" while no instance is live;
+   - every 502/504 error page (the `berth-errors` middleware).
+   In practice a sleeping Singapore service is served from US East until it wakes, and a
+   failing backend's error page costs a trip to the panel's region.
+
+Every other hop is direct: a backend address is the instance node's own mesh IP, so an
+ingress reaches a backend on another node over WireGuard between those two nodes, never
+through a third node or another ingress.
+
+### Example: nodes in US West, Singapore and EU, panel in US East, service only in Singapore
+
+A visitor in China. The round-trip times are typical public-internet figures for orientation,
+not measurements by Berth; the edge itself adds microseconds (see the benchmarks below).
+
+| Setup | Path | Network RTT per request |
+|---|---|---|
+| Singapore node is an ingress, generated hostname with `--placement-dns` | China → SG ingress → local replica | China↔SG, ~40–80 ms |
+| Custom domain `CNAME` to that generated hostname | same as above | ~40–80 ms |
+| Service on a Singapore worker, another Singapore node is ingress | China → SG ingress → mesh (in region) → SG worker | ~40–80 ms + ~1 ms |
+| Wildcard DNS (placement DNS off) or custom domain on every ingress | China → any ingress (US East, US West, EU or SG, DNS round robin) → mesh → SG | up to China↔US East + US East↔SG, ~200 + ~220 ms |
+| No ingress in Singapore | China → some far ingress → mesh → SG; placement DNS publishes no record of its own, the wildcard answers | ~150–450 ms |
+| Mesh hop relayed (UDP 41641 blocked) | … → ingress → DERP on the panel host (US East) → SG | adds a US East round trip |
+
+So for the issue's scenario: with the Singapore node an ingress and placement-aware DNS on, a
+visitor in China goes straight to Singapore. Without that, DNS picks any ingress and the
+request crosses regions over the mesh, through the panel's machine when it is one of the
+ingress nodes DNS hands out or the mesh is relayed. A running service is never redirected
+through the panel. A sleeping one, or one with no ready instance, is answered by the panel.
+
+Placement-aware DNS (`internal/panel/hostdns`) lists, for each generated hostname, only the
+online ingress nodes that run a healthy routed instance, else the ingress nodes in the
+instances' regions. Records are recomputed every 15 s and 2 s after every route push, TTL 60.
+A dead ingress leaves the answer only once the panel sees it offline and the next pass runs:
+detection + up to 15 s + the 60 s TTL. Until then, a name whose only answer is that ingress
+fails, and a name with several A records fails for clients that do not retry another address.
+Moving a healthy service is only slower while stale, since every ingress routes every hostname.
+Nothing waits on the panel per request.
+
+Limits: Berth publishes plain A record sets, not GeoDNS. A service with replicas in several
+regions gets every near ingress in its record; a visitor may land on the farther one, and the
+geo plugin then picks the replica by its rules and fallback order (below).
+Nearest-entry for multi-region services needs a GeoDNS/latency-based DNS product, a global
+load balancer or Anycast in front of the ingress nodes; Berth does not provide those.
+
+### What the operator configures
+
+1. An ingress node in every region a service runs in (Nodes → promote to ingress), with its
+   region label (Nodes → Configure region). A worker-only region always costs a cross-region hop.
+2. A base domain, a platform default DNS provider (Cloudflare, AliDNS or DNSPod) and
+   `--placement-dns '*'` (or a list of org slugs/ids) on the panel, so generated hostnames
+   resolve to the ingress nodes near the service.
+3. Custom subdomains: a `CNAME` to the service's generated hostname instead of A records for
+   every ingress (the domain check follows the chain and accepts it). For an apex, use the
+   provider's ALIAS/flattening to that name, or A records of the near ingress nodes only.
+4. UDP 41641 open between all nodes, so mesh hops are direct (see "Spotting relayed ingress
+   nodes" below).
+5. Only when a service runs in several regions: this plugin with country rules (e.g.
+   `CN → sg`), or GeoDNS at the DNS provider.
+6. The panel node can stay an ingress. With placement DNS it is in a service's record only when
+   the service runs on it or in its region.
+7. Expect sleeping previews, not-ready pages and 502/504 pages to come from the panel's
+   region. Keep latency-sensitive production environments awake.
+
+### Spotting relayed ingress nodes
+
+A relayed hop works, but it goes through DERP on the control node, adding a round trip to the
+panel's region on every request.
+
+- The nodes page warns "mesh traffic relayed". The flag is node-wide: it means at least one
+  peer that matters to the node answered only through DERP, not that every path is relayed.
+- On the ingress, `tailscale ping <mesh IP of the backend's node>` answers `via DERP(...)`
+  for a relayed path, and `via <ip>:<port>` for a direct one. `tailscale netcheck` shows
+  whether UDP works and what NAT the node is behind.
+- `Server-Timing: berth-upstream;dur=…` on responses (docs/ARCHITECTURE.md "Response
+  headers") is unusually high for an in-region backend.
+- Fix: allow inbound UDP 41641 on both nodes (cloud security group and host firewall). On a
+  node behind a NAT that cannot hold a mapping, give it a public IP or a port forward. Then
+  ping again until the path shows a direct address.
+
 ## Operator steps
 
 1. Upgrade the panel and all serving ingress agents to a release containing this feature.
@@ -65,8 +162,18 @@ Fastly-Client-IP need no such restart.
 
 The local country lookup selects the first configured region with healthy replicas, then
 uses existing smooth weighted round-robin inside that region. No match, private/invalid IP,
-missing database, or exhausted regions falls back to the selected default node's **same
-service/environment** backend, then any remaining healthy backend. The control-plane HTTP
+missing database, or exhausted regions falls back to the default node's **same
+service/environment** backend, then any remaining healthy backend. When the default node was
+picked automatically (left empty, so the platform saved the control node;
+`default_node_auto`), a healthy replica on **the ingress node that received the request**
+comes before it. DNS already brought the visitor there, and the control node's region may be
+far away. An explicit default node, for example one chosen for data residency, keeps
+winning; selecting any node in **Default fallback node**, the control node included, makes it
+explicit. The dropdown shows **Select the current control node automatically** only when the
+default really is automatic. Existing installs saved before this release show their stored
+node, which counts as explicit: choose the automatic option and save to opt in. Side effect: with an automatic default, unmatched visitors on an ingress that
+runs a replica always get that local replica (weighted only among the replicas on that node),
+so a canary split across nodes does not apply to them. The control-plane HTTP
 process is never an application fallback. If none are healthy, Edge returns 503. Existing
 retries remain restricted to pre-send dial failures with replayable request bodies.
 

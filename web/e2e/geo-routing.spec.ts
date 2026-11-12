@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { selectOption } from './select'
+import { expectSelectValue, selectOption } from './select'
 for (const lang of ['zh', 'en'] as const) {
   test(`geographic plugin settings ${lang}`, async ({ page }) => {
     await page.addInitScript(
@@ -64,6 +64,38 @@ for (const lang of ['zh', 'en'] as const) {
     ).toBeVisible()
   })
 }
+// Issue #104: an auto-picked default node shows as Automatic, so choosing the control node
+// pins it explicitly, and choosing Automatic again returns to the automatic pick.
+test('default fallback node switches between automatic and explicit', async ({
+  page,
+}) => {
+  await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  await page.goto('/o/org_harbor/plugins?plugin=geo&mock=in')
+  const node = page.getByRole('combobox', { name: 'Default fallback node' })
+  const save = page.getByRole('button', { name: 'Save', exact: true })
+  await page.locator('#geo-enabled').click()
+  await save.click()
+  await expect(page.getByText('Active', { exact: true })).toBeVisible({
+    timeout: 15000,
+  })
+  // Saved empty: the mock, like the server, stores the control node with default_node_auto,
+  // and the form shows it as Automatic.
+  await expectSelectValue(node, '')
+  const saved = page.getByText('Settings saved', { exact: true })
+  const saveAndWait = async () => {
+    const before = await saved.count()
+    await save.click()
+    await expect.poll(() => saved.count()).toBeGreaterThan(before)
+    await expect(save).not.toHaveAttribute('aria-busy', 'true')
+  }
+  await selectOption(node, 'node_tokyo1')
+  await saveAndWait()
+  await expectSelectValue(node, 'node_tokyo1')
+  await selectOption(node, '')
+  await saveAndWait()
+  await expectSelectValue(node, '')
+})
 test('legacy firewall entry keeps automatic and custom proxy choices', async ({
   page,
 }) => {

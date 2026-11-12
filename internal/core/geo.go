@@ -15,19 +15,26 @@ type GeoRule struct {
 	Regions []string `json:"regions"`
 }
 type GeoPlatform struct {
-	Revision    string    `json:"revision"` // server-owned activation generation
-	Enabled     bool      `json:"enabled"`
-	DefaultNode string    `json:"default_node"`
-	Rules       []GeoRule `json:"rules"`
+	Revision    string `json:"revision"` // server-owned activation generation
+	Enabled     bool   `json:"enabled"`
+	DefaultNode string `json:"default_node"`
+	// DefaultNodeAuto (server-owned): DefaultNode is the control node the platform picked
+	// because the admin left it empty, not an admin's choice. Settings saved before the field
+	// existed read false, so an upgrade changes no routing.
+	DefaultNodeAuto bool      `json:"default_node_auto"`
+	Rules           []GeoRule `json:"rules"`
 }
 type ServiceGeoRouting struct {
 	Production bool `json:"production"`
 	Previews   bool `json:"previews"`
 }
 type GeoProfile struct {
-	DefaultNode string      `json:"default_node"`
-	Rules       []GeoRule   `json:"rules"`
-	ClientIP    WAFClientIP `json:"client_ip"`
+	DefaultNode string `json:"default_node"`
+	// DefaultNodeAuto: the default node was picked automatically, so a replica on the
+	// receiving ingress is preferred before it. An admin's explicit default node keeps winning.
+	DefaultNodeAuto bool        `json:"default_node_auto,omitempty"`
+	Rules           []GeoRule   `json:"rules"`
+	ClientIP        WAFClientIP `json:"client_ip"`
 }
 type GeoStatus struct {
 	Revision string `json:"revision"`

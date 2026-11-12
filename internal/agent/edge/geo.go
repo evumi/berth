@@ -11,12 +11,17 @@ import (
 type GeoLocator interface{ Country(netip.Addr) string }
 type geoPolicy struct {
 	defaultNode string
+	defaultAuto bool // the platform picked defaultNode (the control node); the admin did not
 	countries   map[string][]string
 	clientIP    core.WAFClientIP
 }
 type geoChoice struct {
 	regions     []string
 	defaultNode string
+	// localNode is set only when the default node was auto-picked (the control node): a
+	// visitor no rule places already reached this ingress through DNS, so its own replica is
+	// nearer than the panel's region. An explicit default node (data residency) keeps winning.
+	localNode string
 }
 type geoChoiceKey struct{}
 
@@ -37,7 +42,7 @@ func decodeGeo(b []byte) (*geoPolicy, error) {
 	if err := p.ClientIP.Validate(); err != nil {
 		return nil, err
 	}
-	out := &geoPolicy{defaultNode: p.DefaultNode, clientIP: p.ClientIP, countries: map[string][]string{}}
+	out := &geoPolicy{defaultNode: p.DefaultNode, defaultAuto: p.DefaultNodeAuto, clientIP: p.ClientIP, countries: map[string][]string{}}
 	for _, r := range p.Rules {
 		out.countries[r.Country] = r.Regions
 	}
@@ -45,6 +50,9 @@ func decodeGeo(b []byte) (*geoPolicy, error) {
 }
 func (s *Server) geoChoice(r *http.Request, p *geoPolicy) *geoChoice {
 	out := &geoChoice{defaultNode: p.defaultNode}
+	if p.defaultAuto {
+		out.localNode = s.cfg.NodeID
+	}
 	ip, _ := resolveClientIP(r, p.clientIP)
 	addr, err := netip.ParseAddr(ip)
 	if err == nil && s.cfg.Geo != nil {

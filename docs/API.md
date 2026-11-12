@@ -3357,7 +3357,7 @@ the existing Danger zone entry and URL remain unchanged.
 ## Geographic routing
 
 See [GEO-ROUTING.md](GEO-ROUTING.md) for activation and fallback semantics.
-Platform admins use GET/PUT `/platform/geo` with `{enabled,default_node,rules:[{country,regions}]}`;
+Platform admins use GET/PUT `/platform/geo` with `{enabled,default_node,rules:[{country,regions}]}` (GET also returns the server-owned `default_node_auto`: the default node was picked automatically because it was saved empty; PUT ignores it, and any non-empty `default_node` is explicit, the control node included);
 `revision` is server-owned, and saved enabled is distinct from observed active.
 Node PATCH accepts admin-owned `region`. Members read GET `/orgs/{org}/services/{service}/geo`;
 member/owner PUT saves `{production,previews}` for eligible public stateless HTTP services.

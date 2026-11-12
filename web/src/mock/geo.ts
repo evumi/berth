@@ -56,7 +56,14 @@ export function installGeoMock(
   }
   on('GET', '/platform/geo', () => json(view()))
   on('PUT', '/platform/geo', (_m, b) => {
-    settings = b
+    // Like the server: an empty default node is auto-picked (the control node), any node
+    // sent is explicit; default_node_auto is server-owned.
+    const auto = !b.default_node
+    settings = {
+      ...b,
+      default_node: auto && b.enabled ? (nodes.find((n) => n.ingress)?.id ?? '') : b.default_node,
+      default_node_auto: auto,
+    }
     since = Date.now()
     return json(view())
   })
