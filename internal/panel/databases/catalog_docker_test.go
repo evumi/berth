@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"strings"
 	"testing"
@@ -143,14 +144,10 @@ func (r *dockerRig) waitFor(ctx context.Context, id string, ok func() (bool, str
 // the version's PGDATA and a fresh start token).
 func memberEnv(svc *core.Service, creds Credentials, member int, role core.DBRole, primaryHost, memberHost string) map[string]string {
 	env := ServiceVariables(svc.Source.DatabaseKind, creds)
-	for k, v := range MemberEnv("db", member, role, 0, false) {
-		env[k] = v
-	}
+	maps.Copy(env, MemberEnv("db", member, role, 0, false))
 	env[EnvPrimaryHost], env[EnvMemberHost] = primaryHost, memberHost
 	data, _ := MemberDataEnv(svc, "")
-	for k, v := range data {
-		env[k] = v
-	}
+	maps.Copy(env, data)
 	env[EnvStartToken] = Password(16) // every member start (deploy.startMember)
 	return env
 }

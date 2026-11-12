@@ -17,8 +17,7 @@ import (
 
 // databaseFieldError maps a refused database change to a 422 on its field.
 func databaseFieldError(err error) error {
-	var fe *databases.FieldError
-	if errors.As(err, &fe) {
+	if fe, ok := errors.AsType[*databases.FieldError](err); ok {
 		return invalid(fe.Field, fe.Message)
 	}
 	return err
@@ -196,9 +195,7 @@ func (s *server) measureVolumes(ctx context.Context, v *storageView) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, storageMeasureParallel)
 	for node, idx := range byNode {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			names := make([]string, len(idx))
@@ -220,7 +217,7 @@ func (s *server) measureVolumes(ctx context.Context, v *storageView) {
 				v.Volumes[i].UsedBytes, v.Volumes[i].MeasuredAt = &size, &at
 				v.Volumes[i].State = usageState(size, v.SizeGB)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

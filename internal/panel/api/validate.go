@@ -230,8 +230,7 @@ func normalizeService(s *core.Service) error {
 	case core.SourceDatabase:
 		// The database kind fixes image, port, volume and privacy (internal/panel/databases).
 		if err := databases.Normalize(s); err != nil {
-			var fe *databases.FieldError
-			if errors.As(err, &fe) {
+			if fe, ok := errors.AsType[*databases.FieldError](err); ok {
 				return invalid(fe.Field, fe.Message)
 			}
 			return invalid("source.database_kind", err.Error())
