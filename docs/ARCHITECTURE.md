@@ -30,6 +30,8 @@ the same change.
   local Docker daemon and buildkitd, health-checks containers, writes Traefik dynamic config
   files (ingress nodes), streams logs and metrics. Recoverable Cron commands also retain
   non-secret execution receipts in the agent data directory (§21), alongside Docker's state.
+  Docker is the only supported engine; Podman/crun/Buildah were evaluated in
+  [CONTAINER-RUNTIME-EVALUATION.md](CONTAINER-RUNTIME-EVALUATION.md) (#109).
 - **berth-agent dataplane** (`berth-agent dataplane`, `internal/agent/dataplane`): one per node
   next to the agent, root, in the host network namespace. It holds the agent forwarder's data
   plane (§11 "Dataplane process"): the virtual-IP listeners and their forwarded sessions, the
