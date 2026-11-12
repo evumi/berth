@@ -65,6 +65,7 @@ import { cn } from '@/lib/utils'
 import { commandKeyHint, isCommandShortcut, otherOverlayOpen } from '@/lib/keys'
 import { dismissVersion, dismissedVersion, fmtVersion } from '@/lib/updates'
 import { setTheme, useTheme, type ThemePref } from '@/lib/theme'
+import { SIDEBAR_COLLAPSED_KEY, setSidebarRootAttr } from '@/lib/sidebar'
 import { setLang, useLang, useT, errorText } from '@/i18n'
 import { Lockup, Logo, PageTitleSlotProvider } from './common'
 import { Button } from './ui/button'
@@ -640,15 +641,15 @@ function TabLinks({ org, items }: { org: string; items: TabItem[] }) {
           >
             <it.icon className="size-4 shrink-0" strokeWidth={1.7} />
             <span className="scope-label inline-flex min-w-0 items-center gap-1.5">
-              {it.label}
+              <span className="min-w-0 truncate">{it.label}</span>
               {!!it.warn && (
-                <span className="inline-flex items-center gap-1 text-xs tabular-nums text-description">
+                <span className="inline-flex shrink-0 items-center gap-1 text-xs tabular-nums text-description">
                   <span className="size-1.5 rounded-full bg-warning" aria-hidden />
                   {it.warn}
                 </span>
               )}
               {it.dot && (
-                <span className="size-1.5 rounded-full bg-info" role="img" aria-label={it.dot} title={it.dot} />
+                <span className="size-1.5 shrink-0 rounded-full bg-info" role="img" aria-label={it.dot} title={it.dot} />
               )}
             </span>
           </Link>
@@ -668,7 +669,7 @@ function SettingsNavGroup({ label, active, children }: { label: string; active: 
   return <div className="min-w-0">
     <button type="button" className={cn(scopeTabCls(false), 'w-full text-left')} title={label} aria-label={label} aria-expanded={expanded} aria-controls={submenuID} onClick={() => setExpanded((value) => !value)}>
       <Settings className="size-4 shrink-0" strokeWidth={1.7} />
-      <span className="scope-label flex-1">{label}</span>
+      <span className="scope-label min-w-0 flex-1 truncate">{label}</span>
       <ChevronDown className={cn('scope-label settings-chevron size-3.5 shrink-0', expanded && 'rotate-180')} />
     </button>
     <div id={submenuID} className="settings-submenu" data-expanded={expanded} inert={!expanded}>
@@ -738,7 +739,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             const currentPath = loc.pathname.replace(/\/+$/, '')
             const active = currentPath === href || (!!section.path && currentPath.startsWith(href + '/'))
             return <Link key={section.key} to={`/o/$org/projects/$project/settings${section.path}` as const} params={{ org, project }} activeOptions={{ exact: !section.path }} activeProps={{ className: '' }} aria-current={active ? 'page' : undefined} className={scopeTabCls(active)} title={t.projectSettings.nav[section.key]}>
-              <section.icon className="size-4 shrink-0" strokeWidth={1.7} /><span className="scope-label">{t.projectSettings.nav[section.key]}</span>
+              <section.icon className="size-4 shrink-0" strokeWidth={1.7} /><span className="scope-label min-w-0 truncate">{t.projectSettings.nav[section.key]}</span>
             </Link>
           })}
         </SettingsNavGroup>
@@ -959,6 +960,10 @@ function UpdateBanner({ org }: { org: string }) {
   )
 }
 
+function readSidebarCollapsed() {
+  try { return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true' } catch { return false }
+}
+
 export function AppShell({ org, children }: { org: string; children: React.ReactNode }) {
   const functionsPage = useRouterState({ select: (state) => /^\/o\/[^/]+\/projects\/[^/]+\/functions\/?$/.test(state.location.pathname) })
   const t = useT()
@@ -979,14 +984,22 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const [collapsed, setCollapsed] = React.useState(false)
   const [workerExpanded, setWorkerExpanded] = React.useState(false)
   const rail = functionsPage ? !workerExpanded : collapsed
-  React.useEffect(() => {
-    try { setCollapsed(localStorage.getItem('berth.sidebar.collapsed') === 'true') } catch {}
+  // Restore before the first paint, and only turn on the width transition once that restored width
+  // has painted, so a persisted rail never animates in on load.
+  const [sidebarMotion, setSidebarMotion] = React.useState(false)
+  React.useLayoutEffect(() => {
+    const restored = readSidebarCollapsed()
+    setCollapsed(restored)
+    setSidebarRootAttr(restored)
+    let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => setSidebarMotion(true)) })
+    return () => cancelAnimationFrame(frame)
   }, [])
   React.useEffect(() => { if (!functionsPage) setWorkerExpanded(false) }, [functionsPage])
   const toggleSidebar = () => {
     if (functionsPage) { setWorkerExpanded((v) => !v); return }
     setCollapsed((v) => {
-      try { localStorage.setItem('berth.sidebar.collapsed', String(!v)) } catch {}
+      try { localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(!v)) } catch {}
+      setSidebarRootAttr(!v)
       return !v
     })
   }
@@ -1005,7 +1018,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
   }, [])
 
   return (
-    <div className={cn('app-shell', rail && 'sidebar-rail', functionsPage && 'app-shell-worker')} data-worker-shell={functionsPage ? '' : undefined}>
+    <div className={cn('app-shell', rail && 'sidebar-rail', functionsPage && 'app-shell-worker')} data-worker-shell={functionsPage ? '' : undefined} data-sidebar-motion={sidebarMotion ? '' : undefined}>
       <aside className="app-sidebar">
         <Link to="/o/$org" params={{ org }} className="sidebar-brand" aria-label="Berth">
           <Logo className="size-7 shrink-0" /><span className="scope-label text-lg font-semibold text-title">Berth</span>
@@ -1016,9 +1029,9 @@ export function AppShell({ org, children }: { org: string; children: React.React
         </div>
         <div className="sidebar-footer">
           <button type="button" onClick={toggleSidebar} aria-label={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} title={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} className="scope-link flex w-full items-center gap-3 rounded-lg px-3 py-2 text-description hover:bg-fill-weak">
-            {rail ? <PanelLeftOpen className="size-4 shrink-0" /> : <PanelLeftClose className="size-4 shrink-0" />}<span className="scope-label text-sm">{t.nav.collapseSidebar}</span>
+            {rail ? <PanelLeftOpen className="size-4 shrink-0" /> : <PanelLeftClose className="size-4 shrink-0" />}<span className="scope-label min-w-0 truncate text-sm">{t.nav.collapseSidebar}</span>
           </button>
-          <div className="flex min-w-0 items-center gap-3 px-2 pt-4"><UserMenu /><div className="scope-label min-w-0"><div className="truncate text-sm font-medium text-title">{me.user.name}</div><div className="truncate text-xs text-description">{me.user.email}</div></div></div>
+          <div className="sidebar-user flex min-w-0 items-center gap-3 pt-4"><UserMenu /><div className="scope-label min-w-0"><div className="truncate text-sm font-medium text-title">{me.user.name}</div><div className="truncate text-xs text-description">{me.user.email}</div></div></div>
         </div>
       </aside>
       <div className="app-sheet">
@@ -1063,8 +1076,8 @@ export function AppShell({ org, children }: { org: string; children: React.React
                 </button>
               </D.Trigger>
               <D.Portal>
-                <D.Overlay className="fixed inset-0 z-40 bg-overlay data-[state=open]:animate-fade-in" />
-                <D.Content onPointerDownOutside={(event) => event.preventDefault()} onInteractOutside={(event) => event.preventDefault()} className="fixed inset-x-0 top-0 z-50 max-h-dvh overflow-y-auto rounded-b-xl bg-surface p-3 pb-4 shadow-modal outline-none data-[state=open]:animate-pop-in">
+                <D.Overlay className="fixed inset-0 z-40 bg-overlay data-[state=open]:animate-fade-in data-[state=closed]:animate-fade-out motion-reduce:data-[state=open]:animate-none motion-reduce:data-[state=closed]:animate-none" />
+                <D.Content onPointerDownOutside={(event) => event.preventDefault()} onInteractOutside={(event) => event.preventDefault()} className="fixed inset-x-0 top-0 z-50 max-h-dvh overflow-y-auto rounded-b-xl bg-surface p-3 pb-4 shadow-modal outline-none data-[state=open]:animate-sheet-down data-[state=closed]:animate-sheet-up motion-reduce:data-[state=open]:animate-none motion-reduce:data-[state=closed]:animate-none">
                   <D.Title className="sr-only">{t.nav.menu}</D.Title>
                   <D.Description className="sr-only">{t.nav.menu}</D.Description>
                   <div className="flex items-center justify-between px-1 pb-2">
@@ -1109,13 +1122,14 @@ export function AppShell({ org, children }: { org: string; children: React.React
 }
 
 export function FullPageSkeleton() {
-  return <div className="app-shell" aria-busy="true">
+  // The prerendered skeleton follows the persisted rail through sidebarBootScript's root attribute.
+  return <div className="app-shell shell-skeleton" aria-busy="true">
     <aside className="app-sidebar" aria-hidden>
-      <div className="sidebar-brand"><Logo className="size-7 opacity-40" /><Skeleton className="h-4 w-20" /></div>
+      <div className="sidebar-brand"><Logo className="size-7 opacity-40" /><Skeleton className="scope-label h-4 w-20" /></div>
       {/* Same boxes as the real switcher (48px, mb-4) and nav rows (40px, 4px apart). */}
       <div className="sidebar-context mb-4"><Skeleton className="h-12 w-full rounded-xl" /></div>
       <div className="sidebar-navigation flex flex-col gap-1">{[0, 1, 2, 3, 4].map((i) => (
-        <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded" /><Skeleton className="h-3.5 w-24" /></div>
+        <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded" /><Skeleton className="scope-label h-3.5 w-24" /></div>
       ))}</div>
     </aside>
     <div className="app-sheet">

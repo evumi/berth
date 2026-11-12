@@ -75,15 +75,14 @@ export function ScopeSwitcher({ org, project, compact, orgs, onCreateOrg }: {
   }}>
     <Popover.Trigger asChild>
       <button type="button" aria-label={t.nav.scope} title={`${team} · ${projectName ?? t.nav.allProjects}`}
-        className={cn('group flex min-h-12 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors duration-100 hover:bg-fill-weak data-[state=open]:bg-fill-weak', compact && 'justify-center px-0')}>
-        <TeamMark name={team} className={cn(compact && 'size-8 text-sm')} />
-        {!compact && <>
-          <span className="min-w-0 flex-1">
-            <span className="block truncate text-xs leading-4 text-description">{team}</span>
-            <span className="block truncate text-base font-medium leading-5 text-title">{projectName ?? t.nav.allProjects}</span>
-          </span>
-          <ChevronsUpDown aria-hidden className="size-4 shrink-0 text-helper group-hover:text-subtitle" />
-        </>}
+        className={cn('group flex min-h-12 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors duration-100 hover:bg-fill-weak data-[state=open]:bg-fill-weak overflow-hidden')}>
+        {/* The text stays mounted in the rail so the sidebar can fade and clip it (.scope-label). */}
+        <TeamMark name={team} />
+        <span className="scope-label min-w-0 flex-1" aria-hidden={compact || undefined}>
+          <span className="block truncate text-xs leading-4 text-description">{team}</span>
+          <span className="block truncate text-base font-medium leading-5 text-title">{projectName ?? t.nav.allProjects}</span>
+        </span>
+        <ChevronsUpDown aria-hidden className="scope-label size-4 shrink-0 text-helper group-hover:text-subtitle" />
       </button>
     </Popover.Trigger>
     <Popover.Portal>

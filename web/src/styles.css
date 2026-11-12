@@ -445,6 +445,9 @@
   --animate-fade-in: fade-in 200ms var(--ease-out);
   --animate-pop-in: pop 200ms var(--ease-out);
   --animate-slide-in-left: drawer-in 200ms var(--ease-out);
+  --animate-sheet-down: sheet-down 220ms cubic-bezier(0.2, 0, 0, 1);
+  --animate-sheet-up: sheet-up 160ms var(--ease-in) both;
+  --animate-fade-out: fade-out 160ms var(--ease-in) both;
   --animate-progress-stripe: stripes 0.6s linear infinite;
 
   @keyframes dot {
@@ -471,6 +474,24 @@
     from {
       opacity: 0;
       transform: scale(0.96) translateY(-4px);
+    }
+  }
+  /* Exit animations need their own names: Radix Presence waits for an exit only when animation-name changes. */
+  @keyframes sheet-up {
+    to {
+      opacity: 0;
+      transform: translateY(-16px);
+    }
+  }
+  @keyframes fade-out {
+    to {
+      opacity: 0;
+    }
+  }
+  @keyframes sheet-down {
+    from {
+      opacity: 0;
+      transform: translateY(-16px);
     }
   }
   @keyframes drawer-in {
@@ -769,19 +790,62 @@
 .resource-card-link:focus-visible::after { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus); }
 .app-header { flex-shrink: 0; min-width: 0; background: var(--bg); }
 .app-content { container-type: inline-size; }
-.sidebar-rail { grid-template-columns: 76px minmax(0, 1fr); }
-.sidebar-rail .app-sidebar { padding-inline: 12px; }
 .settings-submenu { display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition: grid-template-rows 180ms ease, opacity 180ms ease, visibility 180ms; }
 .settings-submenu[data-expanded="true"] { grid-template-rows: 1fr; opacity: 1; visibility: visible; }
-.settings-submenu-links { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 4px 20px; padding-left: 8px; border-left: 1px solid var(--border-light); }
-.settings-chevron { transition: transform 180ms ease; }
-.sidebar-rail .app-sidebar .settings-submenu-links { margin-left: 0; padding-left: 0; border-left: 0; }
+/* A 16px indent (was 28px) fits the longest child labels at the fixed sidebar width. */
+.settings-submenu-links { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 4px 12px; padding-left: 4px; border-left: 1px solid var(--border-light); }
+.settings-chevron { transition: rotate 180ms ease; }
 @media (prefers-reduced-motion: reduce) {
   .settings-submenu, .settings-chevron { transition: none; }
 }
-.sidebar-rail .app-sidebar .scope-label { display: none; }
-.sidebar-rail .app-sidebar .scope-link { justify-content: center; }
-.sidebar-rail .sidebar-brand { justify-content: center; padding-inline: 0; }
+
+/* Rail: the grid track animates so the sheet resizes in step with the sidebar. Every icon keeps
+   its x (68px centres the 16px nav icons at 14px padding + 12px link padding); labels stay in the
+   layout, fade and are clipped instead of reflowing. data-sidebar-motion is set only after the
+   persisted state is restored, so the first paint never animates. */
+.app-shell { --sidebar-ease: cubic-bezier(0.2, 0, 0, 1); --sidebar-duration: 220ms; }
+.sidebar-rail { grid-template-columns: 68px minmax(0, 1fr); }
+.app-sidebar { overflow-x: clip; }
+.sidebar-navigation { overflow-x: hidden; }
+.app-sidebar .scope-link { overflow: hidden; }
+/* Only link labels are single-line (they truncate); other labels such as the nav error text wrap. */
+.app-sidebar .scope-link > .scope-label { white-space: nowrap; }
+.sidebar-user { padding-inline: 8px; }
+.sidebar-rail .app-sidebar .scope-label { opacity: 0; transform: translateX(-6px); visibility: hidden; }
+.sidebar-rail .sidebar-brand { padding-left: 6px; }
+.sidebar-rail .sidebar-user { padding-left: 4px; }
+.sidebar-rail .app-sidebar .settings-submenu-links { margin-left: 0; padding-left: 0; border-left-width: 0; }
+/* The prerendered skeleton, before React knows the state (see sidebarBootScript). Desktop only:
+   below 640px the sidebar is hidden and the shell is one column, which these more specific
+   selectors would otherwise override. */
+@media (min-width: 640px) {
+  :root[data-sidebar="rail"] .shell-skeleton { grid-template-columns: 68px minmax(0, 1fr); }
+  :root[data-sidebar="rail"] .shell-skeleton .scope-label { visibility: hidden; }
+  :root[data-sidebar="rail"] .shell-skeleton .sidebar-brand { padding-left: 6px; }
+}
+.app-shell[data-sidebar-motion] { transition: grid-template-columns var(--sidebar-duration) var(--sidebar-ease); }
+.app-shell[data-sidebar-motion] .app-sidebar .scope-label {
+  transition: opacity 160ms var(--sidebar-ease), transform var(--sidebar-duration) var(--sidebar-ease), visibility var(--sidebar-duration);
+}
+.app-shell[data-sidebar-motion] .app-sidebar .settings-chevron {
+  transition: opacity 160ms var(--sidebar-ease), transform var(--sidebar-duration) var(--sidebar-ease), visibility var(--sidebar-duration), rotate 180ms ease;
+}
+.app-shell[data-sidebar-motion] .sidebar-brand,
+.app-shell[data-sidebar-motion] .sidebar-user,
+.app-shell[data-sidebar-motion] .app-sidebar .settings-submenu-links {
+  transition: padding var(--sidebar-duration) var(--sidebar-ease), margin var(--sidebar-duration) var(--sidebar-ease), border-width var(--sidebar-duration) var(--sidebar-ease);
+}
+/* Expanding: labels wait until the column is mostly open, so a truncation ellipsis never shows
+   sliding right while the track widens. */
+.app-shell[data-sidebar-motion]:not(.sidebar-rail) .app-sidebar .scope-label { transition-delay: 120ms; }
+@media (prefers-reduced-motion: reduce) {
+  .app-shell[data-sidebar-motion],
+  .app-shell[data-sidebar-motion] .app-sidebar .scope-label,
+  .app-shell[data-sidebar-motion] .app-sidebar .settings-chevron,
+  .app-shell[data-sidebar-motion] .sidebar-brand,
+  .app-shell[data-sidebar-motion] .sidebar-user,
+  .app-shell[data-sidebar-motion] .app-sidebar .settings-submenu-links { transition: none; }
+}
 .app-shell-worker { height: 100dvh; min-height: 0; overflow: hidden; }
 .app-shell-worker .app-sheet { min-height: 0; overflow: hidden; }
 @media (max-width: 639px) {

@@ -5,6 +5,7 @@ import appCss from '@/styles.css?url'
 import 'skullet/styles.css'
 import { LoadingProvider } from '@/components/loading'
 import { themeBootScript } from '@/lib/theme'
+import { sidebarBootScript } from '@/lib/sidebar'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
 import { ServerWarnings } from '@/components/quota'
@@ -43,6 +44,7 @@ function RootDocument({ children }: { children: ReactNode }) {
     <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeBootScript }} />
+        <script dangerouslySetInnerHTML={{ __html: sidebarBootScript }} />
         <HeadContent />
       </head>
       <body>
