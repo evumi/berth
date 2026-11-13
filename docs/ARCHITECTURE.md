@@ -4099,7 +4099,7 @@ but do not apply the new CPU weight. Existing containers acquire weights on rede
 Organization HTTPS configuration is stored as a versioned JSON document (CAS) per org (`org_https`; the
 previous per-project `project_https` table is migrated once into it, §3.1 of
 DNS-PROVIDERS-AND-DB-TLS.md, and then kept read-only), with encrypted provider payloads. Cloudflare
-uses a token; AliDNS and Tencent DNSPod use paired cloud API keys. Orders share the existing
+uses a token; AliDNS, Tencent DNSPod and Baidu Cloud DNS use paired cloud API keys. Orders share the existing
 global/organization queue and priority policy. A new request only takes over a domain after a
 valid organization certificate exists; failed wildcard requests cannot suppress an existing leaf
 renewal. Route refresh acknowledgement gates `issued`. Restarted in-flight orders retain their
@@ -4107,7 +4107,7 @@ lease and expose a recoverable interruption. `CertificateRequest.ProjectID` only
 project page a request was made from, for display and filtering (the deprecated per-project API
 alias); it has no effect on matching, credentials or permissions, all of which are organization-wide.
 
-AliDNS/DNSPod adapters use SDK WithContext calls, remember the created TXT record ID and clean only that record. On an unknown create result, cleanup filters exact name/type/value. DNS discovery is read-only and may finish after cancellation; it cannot initiate a subsequent write. Cloudflare retains lego's provider; cleanup errors may leave a stale challenge TXT. ACME has a 10-minute request budget plus resolver/cleanup bounds, not an unconditional wall-clock deadline. Traefik has one shared default TLS certificate store: organization scope controls management and configuration selection, not independent TLS termination per organization; overlapping SANs may be selected by Traefik differently from the configured metadata.
+AliDNS/DNSPod adapters use SDK WithContext calls, remember the created TXT record ID and clean only that record. The Baidu Cloud DNS adapter uses the bce SDK (lego's own dependency) over HTTPS with the order context bound per request; Baidu's create returns no record ID, so its cleanup always uses the exact-match lookup. On an unknown create result, cleanup filters exact name/type/value. DNS discovery is read-only and may finish after cancellation; it cannot initiate a subsequent write. Cloudflare retains lego's provider; cleanup errors may leave a stale challenge TXT. ACME has a 10-minute request budget plus resolver/cleanup bounds, not an unconditional wall-clock deadline. Traefik has one shared default TLS certificate store: organization scope controls management and configuration selection, not independent TLS termination per organization; overlapping SANs may be selected by Traefik differently from the configured metadata.
 
 `RevealVariable` is a separate scoped, audited member action. Bulk variable APIs still return only hints, and platform service secrets cannot be revealed through it.
 

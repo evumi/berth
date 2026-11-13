@@ -57,7 +57,7 @@ test('viewer cannot open the organization HTTPS page', async ({ page }) => {
   expect(status).toBe(403)
 })
 
-for (const kind of ['alidns', 'tencentcloud']) {
+for (const kind of ['alidns', 'tencentcloud', 'baiducloud']) {
   test(`organization HTTPS ${kind}: credentials are hidden and omitted from saved responses`, async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
     await page.goto(orgUrl)

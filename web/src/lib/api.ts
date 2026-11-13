@@ -426,14 +426,14 @@ export const api = {
  queryDatabase: (org:string,service:string,environment:string,body:DatabaseQueryInput,signal?:AbortSignal)=>request<DatabaseQueryResult>(`${o(org)}/services/${id(service)}/query`,{method:'POST',query:{environment},body,signal}),
   // Organization-level HTTPS (new)
   orgHTTPS: (org: string) => request<ProjectHTTPS>(`${o(org)}/https`),
-  saveOrgDNSProvider: (org: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string }) => request<ProjectHTTPS>(`${o(org)}/https/providers`, { method: 'PUT', body }),
+  saveOrgDNSProvider: (org: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; ttl?: number; propagation_timeout?: number }) => request<ProjectHTTPS>(`${o(org)}/https/providers`, { method: 'PUT', body }),
   testOrgDNSProvider: (org: string, id: string) => request<{ok: boolean}>(`${o(org)}/https/providers/${id}/test`, { method: 'POST' }),
   requestOrgCertificates: (org: string, provider_id: string | undefined, names: string[], project_id?: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates`, { method: 'POST', body: { provider_id, names, project_id } }),
   retryOrgCertificate: (org: string, id: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates/${id}/retry`, { method: 'POST' }),
   // Platform-level HTTPS
   projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
   certificateRecords: () => request<List<CertificateRecord>>('/platform/https/records'),
-  setPlatformDNSProvider: (body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; shared_org_ids?: string[] }) => request<ProjectHTTPS>('/platform/https/providers', { method: 'PUT', body }),
+  setPlatformDNSProvider: (body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; ttl?: number; propagation_timeout?: number; shared_org_ids?: string[] }) => request<ProjectHTTPS>('/platform/https/providers', { method: 'PUT', body }),
   testPlatformDNSProvider: (id: string) => request<{ok: boolean}>(`/platform/https/providers/${id}/test`, { method: 'POST' }),
   setPlatformDBCertificate: (enabled: boolean) => request<{ enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' }>('/platform/https/db-certificate', { method: 'PUT', body: { enabled } }),
   platformOrgs: () => request<PlatformOrgsList>('/platform/orgs'),

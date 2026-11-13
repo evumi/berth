@@ -259,7 +259,7 @@ On the platform DNS provider page, confirm that the returned `base_domain` is `p
 ### 5.2 Configure DNS, then certificates
 
 1. In authoritative DNS, add `*.team1.preview.example.com` → ingress IP for the actual organization.
-2. In Platform settings → **DNS Provider**, add Cloudflare, Alibaba Cloud DNS, or Tencent Cloud DNSPod.
+2. In Platform settings → **DNS Provider**, add Cloudflare, Alibaba Cloud DNS, Tencent Cloud DNSPod, or Baidu Cloud DNS.
 3. Save restricted credentials and test connectivity. Confirm the displayed zone covers `example.com`. This test checks reading, not permission to create/delete TXT records.
 4. Select this provider as the **automatic issuance provider**. Once generated domains exist, the system creates wildcard requests for their parent domains; later organizations also receive corresponding requests.
 5. To prepare in advance, explicitly request `*.team1.preview.example.com` in platform certificate requests. Do not request only `*.preview.example.com`.
@@ -270,6 +270,7 @@ On the platform DNS provider page, confirm that the returned `base_domain` is `p
 | Cloudflare | `cloudflare` | API token scoped to the target zone; Zone Read and DNS Edit |
 | Alibaba Cloud DNS | `alidns` | AccessKey ID / Secret; list zones and add, read, delete target-zone records |
 | Tencent Cloud DNSPod | `tencentcloud` | Cloud API SecretId / SecretKey; DescribeDomainList, CreateRecord, DescribeRecordList, DeleteRecord |
+| Baidu Cloud DNS | `baiducloud` | IAM sub-user Access Key ID / Secret Access Key; ListZone, ListRecord, CreateRecord, DeleteRecord (UpdateRecord for platform A records) |
 
 Tencent Cloud uses the cloud API credentials, not legacy DNSPod ID/Token. With `_acme-challenge` CNAME delegation, permissions must also cover the delegated target zone. See the [HTTPS guide](PROJECT-HTTPS.md) for permissions, renewal, and sharing.
 
@@ -287,7 +288,7 @@ berth platform https-request --provider prov_actual --names '*.team1.preview.exa
 berth platform https
 ```
 
-For Alibaba Cloud and DNSPod, use `--key-id` and `--key-secret-file` with the kinds above. Replace `prov_actual` with the real ID. Avoid duplicate providers for the same zone; edit an existing provider using its `--id`. Read existing certificate-request state and retry a failed request when appropriate instead of repeatedly submitting new ones.
+For Alibaba Cloud, DNSPod and Baidu Cloud, use `--key-id` and `--key-secret-file` with the kinds above. Replace `prov_actual` with the real ID. Avoid duplicate providers for the same zone; edit an existing provider using its `--id`. Read existing certificate-request state and retry a failed request when appropriate instead of repeatedly submitting new ones.
 
 ### 5.3 Verify DNS and TLS separately
 

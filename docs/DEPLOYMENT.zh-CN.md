@@ -259,7 +259,7 @@ PR：  web-pr-42.team1.preview.example.com
 ### 5.2 配 DNS，再配证书
 
 1. 在权威 DNS 为实际组织增加 `*.team1.preview.example.com` → 入口 IP 的 A 记录。
-2. 平台设置 → **DNS Provider**，添加 Cloudflare、阿里云 DNS 或腾讯云 DNSPod。
+2. 平台设置 → **DNS Provider**，添加 Cloudflare、阿里云 DNS、腾讯云 DNSPod 或百度智能云 DNS。
 3. 填入受限凭据并保存、测试连接，确认显示的 zone 覆盖 `example.com`。测试只验证读取，不证明创建/删除 TXT 的权限。
 4. 选择该 Provider 作为**自动签发 Provider**。存在生成域名后，系统按其父域建立通配符申请；新组织后续也会自动建立对应申请。
 5. 需要提前准备时，在平台证书申请里显式申请 `*.team1.preview.example.com`。不要只申请 `*.preview.example.com`。
@@ -270,6 +270,7 @@ PR：  web-pr-42.team1.preview.example.com
 | Cloudflare | `cloudflare` | 目标 Zone 的 API Token；Zone Read、DNS Edit |
 | 阿里云 DNS | `alidns` | AccessKey ID / Secret；列 zone，增加、读取、删除目标区域记录 |
 | 腾讯云 DNSPod | `tencentcloud` | 云 API SecretId / SecretKey；DescribeDomainList、CreateRecord、DescribeRecordList、DeleteRecord |
+| 百度智能云 DNS | `baiducloud` | IAM 子用户 Access Key ID / Secret Access Key；ListZone、ListRecord、CreateRecord、DeleteRecord（平台 A 记录另需 UpdateRecord） |
 
 腾讯云这里不是旧版 DNSPod ID/Token。若 `_acme-challenge` 做了 CNAME 委派，还必须能够写委派目标的 zone。详细权限、续期、共享规则见 [HTTPS 指南](PROJECT-HTTPS.md)。
 
@@ -287,7 +288,7 @@ berth platform https-request --provider prov_actual --names '*.team1.preview.exa
 berth platform https
 ```
 
-阿里云和 DNSPod 用 `--key-id`、`--key-secret-file`，kind 见上表。不要把 `prov_actual` 当真实 ID，也不要重复创建多个同 zone Provider；编辑已有 Provider 用其 `--id`。已有申请时先读状态，需要时调用 retry，而非反复下单。
+阿里云、DNSPod 和百度智能云用 `--key-id`、`--key-secret-file`，kind 见上表。不要把 `prov_actual` 当真实 ID，也不要重复创建多个同 zone Provider；编辑已有 Provider 用其 `--id`。已有申请时先读状态，需要时调用 retry，而非反复下单。
 
 ### 5.3 DNS 与 TLS 分别验收
 

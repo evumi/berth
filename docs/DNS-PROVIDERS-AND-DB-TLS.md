@@ -137,11 +137,33 @@ orchestrator 侧（`deploy`）：
 - 热重载是新的 agent 操作：失败回退到替换容器（今天的行为），不会比现在更差。PgBouncer 的 SIGHUP 重载 TLS 若在当前镜像版本不成立，PgBouncer 走替换容器，文档写明。
 - 自动写 A 记录只限 `*.db.<base>` 之下，Provider token 的 DNS:Edit 权限本来就有。
 
+## 7.1 百度智能云 DNS（`baiducloud`，issue #126）
+
+在 Cloudflare / 阿里云 / DNSPod 之后新增的第四种 Provider，能力与阿里云、DNSPod 一致：DNS-01 TXT、zone 列表（自动匹配）、测试连接、平台默认 Provider 的 `*.db.<base>` 与生成域名 A 记录。
+
+实现：直接使用 lego `baiducloud` Provider 依赖的官方 SDK `github.com/baidubce/bce-sdk-go/services/dns`，接入与阿里云/DNSPod 相同的 `cloudDNS`/`sdkDNS` 适配器（`certs/baidu.go`），而不是 lego 的 `baiducloud.DNSProvider` 本身。原因：lego Provider 固定使用 SDK 默认地址 `http://dns.baidubce.com`（明文 HTTP，签名请求可被中间人重放或篡改应答），不接受 context，清理时删除 zone 内第一条值相同的 TXT。适配器改为 `https://dns.baidubce.com`、每个请求绑定签发 context（10 秒网络超时、关闭 SDK 自带的不可取消重试）、清理按名称/类型/值精确匹配。Baidu 的 `CreateRecord` 不返回记录 ID，所以清理总是走精确查找。默认值：验证 TXT 的 TTL 300 秒（lego 默认值，也是免费版域名允许的最小值）、传播等待 120 秒（与其他 Provider 一致，lego 默认是 60 秒）、轮询 2 秒。DB / 生成域名 A 记录使用固定 TTL 300 秒，不受用户 TTL 设置影响（其他 Provider 用 60 秒，但百度免费版低于 300 会被拒绝）。
+
+高级设置 `ttl`（300–86400 秒，只作用于验证 TXT）与 `propagation_timeout`（30–300 秒）只对 `baiducloud` 有效，与 AK/SK 一起加密保存在凭据载荷中（`DNSCredentials`），所以修改它们要同时重填 AK/SK；只填高级设置不填密钥会返回 400，而不是被静默忽略。轮换密钥时留空的设置保留原值，不会被重置为默认值。`propagation_timeout` 上限 300 秒，是因为整次签发（账号、下单、传播等待、验证、finalize）共用固定的 10 分钟 `orderTimeout`，更长的等待永远无法兑现；`TestBaiduPropagationFitsOrderBudget` 保证上限不超过预算的一半。
+
+### 创建最小权限 AK/SK
+
+1. 用主账号登录百度智能云控制台，进入「多用户访问控制（IAM）」→「用户管理」→「子用户」，新建一个只用于 Berth 的子用户，访问方式只勾选「编程访问」（不需要控制台登录）。
+2. 「策略管理」→「创建策略」，按服务选择「智能云解析 DNS」，只授予以下 API 需要的读写权限，资源范围尽量限定为要签证书的域名：
+   - `ListZone`：列出域名（测试连接、zone 自动匹配）；
+   - `ListRecord`、`CreateRecord`、`DeleteRecord`：写入和清理 `_acme-challenge` TXT；
+   - `UpdateRecord`：仅当这个 Provider 是平台默认 Provider、需要维护 `*.db.<base>` 和生成域名的 A 记录时需要。
+   如果控制台的自定义策略不能细到单个操作，就授予「智能云解析 DNS」的读写权限，不要授予主账号级或全产品的管理权限。
+3. 把策略授权给第 1 步的子用户，在子用户详情页「AccessKey」中创建密钥，复制 Access Key ID 和 Secret Access Key（Secret 只显示一次）。
+4. 在 Berth「HTTPS 证书」→「添加 Provider」选择 **Baidu Cloud DNS**，填入两个字段，保存后点「测试」。测试只调用 `ListZone`，通过不代表写权限正确；第一次签发成功才证明写权限。
+5. 轮换：在百度控制台为同一子用户新建第二个 AK，Berth 编辑 Provider 同时填写新 AK/SK 保存，签发成功后在控制台禁用并删除旧 AK。
+
+若 `_acme-challenge` 用 CNAME 委派到别的 zone，子用户还需要该委派目标 zone 的上述权限。
+
 ## 8. 测试
 
 - store/sqlite + memstore：org_https CAS、迁移 backfill（多项目合并、保留 id、ProjectID 记录）、`HTTPSOrgs`。
 - core：`SelectCertificate` 三种作用域隔离。
-- certs：zone 翻页与匹配（三家假 SDK）、`ambiguous`/`no_provider`、共享 Provider 的名字限制与取消共享后的续期、运行时重复合并幂等、`*.db.<base>` 自动申请与 `Purpose`、续期后钩子被调、DNS A 记录 upsert/delete/对账（假 SDK）、名字越界拒绝。
+- certs：zone 翻页与匹配（假 SDK，含百度 `baidu_test.go`）、`ambiguous`/`no_provider`、共享 Provider 的名字限制与取消共享后的续期、运行时重复合并幂等、`*.db.<base>` 自动申请与 `Purpose`、续期后钩子被调、DNS A 记录 upsert/delete/对账（假 SDK）、名字越界拒绝。
 - api：组织路由与旧路由别名、scope 表、平台 `shared_org_ids` 校验、外部访问 `tls_issuer` 的前提校验、主机名、URL、ca.pem 404、dns-check。
 - agent/dbcontrol：`external_tls_rotate` 三种引擎（假 docker）、文件校验、脱敏集合更新、`external_tls_config` 读文件指纹。
 - deploy：`platform` 模式的文件内容、钩子重试、`ensureProxies` 热更新后不替换容器。

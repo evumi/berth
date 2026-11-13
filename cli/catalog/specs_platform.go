@@ -72,7 +72,7 @@ var platformSpecs = []*spec{
 	{name: "platform https", use: "Platform HTTPS: providers (with shared_org_ids) and certificate requests", method: "GET", path: "/platform/https/", scope: "platform:admin"},
 	{name: "platform https-records", use: "Platform certificate records", method: "GET", path: "/platform/https/records", scope: "platform:admin"},
 	{name: "platform https-provider-set", use: "Add or edit a platform DNS provider, and its organization shares", method: "PUT", path: "/platform/https/providers", scope: "platform:admin", dataFile: true,
-		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns or tencentcloud"),
+		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns, tencentcloud or baiducloud"),
 			str("token", "token", "API token (prefer --token-file)"), file("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
 			str("key-id", "key_id", "Key ID"),
 			str("key-secret", "key_secret", "Key secret (prefer --key-secret-file)"), file("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)"),

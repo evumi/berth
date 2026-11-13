@@ -21,7 +21,7 @@ import (
 )
 
 // DNSRecords manages the DNS A records of the database external-access namespace,
-// *.db.<BaseDomain>. Every implementation (Cloudflare, AliDNS, DNSPod) and scopedRecords below
+// *.db.<BaseDomain>. Every implementation (Cloudflare, AliDNS, DNSPod, Baidu) and scopedRecords below
 // refuse any name outside that namespace.
 type DNSRecords interface {
 	// UpsertA creates or updates name's A record to ip (TTL 60).
@@ -118,7 +118,7 @@ func newProviderRecords(c DNSCredentials) (providerRecords, error) {
 	switch c.Kind {
 	case "cloudflare":
 		return &cfRecords{token: c.Token, hc: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
-	case "alidns", "tencentcloud":
+	case "alidns", "tencentcloud", "baiducloud":
 		return newSDKClients(c)
 	}
 	return nil, errors.New("unsupported DNS provider")

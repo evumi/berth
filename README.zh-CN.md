@@ -27,7 +27,7 @@
 | 发布与回滚 | 蓝绿、滚动、金丝雀；新实例通过健康检查后切流量。有状态服务默认先停后起，不能保证所有服务零中断 |
 | PR / 手动 Preview | 独立环境与域名、环境变量隔离、访问保护、分享链接；fork PR 需成员批准，默认不继承生产变量 |
 | Preview 回收 | 默认 24 小时无成功访问后回收容器和环境临时数据、保留配置；项目共享 Preview 能力数据独立保留，不能用 Preview 保存唯一数据副本 |
-| HTTPS | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod；通配符、自动续期、证书复用与全局记录 |
+| HTTPS | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod、百度智能云 DNS；通配符、自动续期、证书复用与全局记录 |
 | 数据库 | Postgres、MySQL、Redis、MongoDB、libSQL；服务关联与凭据注入、数据库管理、备份；外部访问与 TLS 取决于引擎能力 |
 | Worker | 浏览器编辑 TS / 全栈项目、npm 依赖、文件路由、调试、Preview、同一镜像晋升；可接 SQLite/libSQL 文档数据库 |
 | 项目能力 | Config、KV、Cron、Queues、Alarms、S3 对象存储；按项目启用，生产与共享 Preview 作用域隔离，提供 JS / Go SDK 和 Cloudflare Queues REST 兼容接口 |

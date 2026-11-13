@@ -11,6 +11,7 @@ import (
 
 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	"github.com/alibabacloud-go/tea/dara"
+	baidudns "github.com/baidubce/bce-sdk-go/services/dns"
 	aliapi "github.com/go-acme/alidns-20150109/v4/client"
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
@@ -39,7 +40,7 @@ func newDNSProvider(ctx context.Context, c DNSCredentials) (challenge.ProviderTi
 			HTTPClient: &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		})
 		return p, transport, err
-	case "alidns", "tencentcloud":
+	case "alidns", "tencentcloud", "baiducloud":
 		p, err := newCloudDNS(ctx, c)
 		return p, nil, err
 	}
@@ -77,6 +78,16 @@ func testCloudDNS(ctx context.Context, c DNSCredentials) error {
 			return failure
 		}
 		return nil
+	case "baiducloud":
+		cli, err := newBaiduClient(c)
+		if err != nil {
+			return failure
+		}
+		resp, err := baidudns.ListZone(baiduCtx{cli, ctx}, &baidudns.ListZoneRequest{}, "", "", 1)
+		if err != nil || resp == nil || len(resp.Zones) == 0 {
+			return failure
+		}
+		return nil
 	}
 	return failure
 }
@@ -109,6 +120,12 @@ func fetchZones(ctx context.Context, c DNSCredentials) ([]string, error) {
 			return nil, errors.New("DNSPod client unavailable")
 		}
 		return dnspodZones(ctx, cli)
+	case "baiducloud":
+		cli, err := newBaiduClient(c)
+		if err != nil {
+			return nil, err
+		}
+		return baiduZones(ctx, cli, errors.New("Baidu Cloud DNS zone listing failed"))
 	}
 	return nil, errors.New("unsupported DNS provider")
 }

@@ -11,6 +11,7 @@ import (
 
 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	"github.com/alibabacloud-go/tea/dara"
+	baidudns "github.com/baidubce/bce-sdk-go/services/dns"
 	aliapi "github.com/go-acme/alidns-20150109/v4/client"
 	"github.com/go-acme/lego/v4/challenge/dns01"
 	dnspod "github.com/go-acme/tencentclouddnspod/v20210323"
@@ -26,11 +27,13 @@ type cloudRecords interface {
 	remove(context.Context, string, string) error
 }
 type cloudDNS struct {
-	ctx      context.Context
-	api      cloudRecords
-	discover func(context.Context, string, string) (dnsRecord, error)
-	mu       sync.Mutex
-	records  map[string]dnsRecord
+	ctx context.Context
+	// timeout/interval override the 2m/2s propagation wait when set (Baidu's advanced setting).
+	timeout, interval time.Duration
+	api               cloudRecords
+	discover          func(context.Context, string, string) (dnsRecord, error)
+	mu                sync.Mutex
+	records           map[string]dnsRecord
 }
 
 func newCloudDNS(ctx context.Context, c DNSCredentials) (*cloudDNS, error) {
@@ -38,18 +41,26 @@ func newCloudDNS(ctx context.Context, c DNSCredentials) (*cloudDNS, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &cloudDNS{ctx: ctx, api: a, discover: discoverDNSRecord, records: map[string]dnsRecord{}}, nil
+	p := &cloudDNS{ctx: ctx, api: a, discover: discoverDNSRecord, records: map[string]dnsRecord{}}
+	if c.Kind == "baiducloud" {
+		_, p.timeout, p.interval = baiduSettings(c)
+	}
+	return p, nil
 }
 
-// newSDKClients builds the raw AliDNS/DNSPod client for c.Kind, shared by the ACME DNS-01
+// newSDKClients builds the raw AliDNS/DNSPod/Baidu Cloud DNS client for c.Kind, shared by the ACME DNS-01
 // challenge provider (newCloudDNS, TXT records) and the A-record provider (providerRecords,
 // added alongside DNSRecords).
 func newSDKClients(c DNSCredentials) (*sdkDNS, error) {
 	a := &sdkDNS{}
 	var err error
-	if c.Kind == "alidns" {
+	switch c.Kind {
+	case "baiducloud":
+		a.ttl, _, _ = baiduSettings(c)
+		a.baidu, err = newBaiduClient(c)
+	case "alidns":
 		a.ali, err = aliapi.NewClient(new(openapi.Config).SetAccessKeyId(c.KeyID).SetAccessKeySecret(c.KeySecret).SetRegionId("cn-hangzhou").SetReadTimeout(10000).SetConnectTimeout(10000))
-	} else {
+	default:
 		p := profile.NewClientProfile()
 		p.HttpProfile.Endpoint = "dnspod.tencentcloudapi.com"
 		p.HttpProfile.ReqTimeout = 10
@@ -138,16 +149,26 @@ func (p *cloudDNS) CleanUp(domain, token, key string) error {
 	p.mu.Unlock()
 	return nil
 }
-func (*cloudDNS) Timeout() (time.Duration, time.Duration) { return 2 * time.Minute, 2 * time.Second }
+func (p *cloudDNS) Timeout() (time.Duration, time.Duration) {
+	if p.timeout > 0 && p.interval > 0 {
+		return p.timeout, p.interval
+	}
+	return 2 * time.Minute, 2 * time.Second
+}
 
 type sdkDNS struct {
 	ali     *aliapi.Client
 	tencent *dnspod.Client
+	baidu   *baidudns.Client
+	ttl     int32 // Baidu only: challenge TXT TTL (A records and AliDNS/DNSPod use fixed TTLs)
 }
 
 func (a *sdkDNS) create(ctx context.Context, r dnsRecord) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if a.baidu != nil {
+		return "", a.baiduCreate(ctx, r.zone, r.name, "TXT", r.value)
 	}
 	if a.ali != nil {
 		q := new(aliapi.AddDomainRecordRequest).SetDomainName(r.zone).SetRR(r.name).SetType("TXT").SetValue(r.value).SetTTL(600)
@@ -174,6 +195,9 @@ func (a *sdkDNS) remove(ctx context.Context, zone, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if a.baidu != nil {
+		return a.baiduRemove(ctx, zone, id)
+	}
 	if a.ali != nil {
 		_, err := aliapi.DeleteDomainRecordWithContext(ctx, a.ali, new(aliapi.DeleteDomainRecordRequest).SetRecordId(id), &dara.RuntimeOptions{})
 		if err != nil {
@@ -197,6 +221,16 @@ func (a *sdkDNS) remove(ctx context.Context, zone, id string) error {
 // A lost create response can only be recovered by exact name/type/value matching.
 func (a *sdkDNS) find(ctx context.Context, r dnsRecord) ([]string, error) {
 	ids := []string{}
+	if a.baidu != nil {
+		recs, err := a.baiduFind(ctx, r.zone, r.name, "TXT", r.value)
+		if err != nil {
+			return nil, err
+		}
+		for _, rec := range recs {
+			ids = append(ids, rec.id)
+		}
+		return ids, nil
+	}
 	for page := range 100 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -255,6 +289,13 @@ func (a *sdkDNS) findA(ctx context.Context, zone, rr string) (id, ip string, err
 	if err := ctx.Err(); err != nil {
 		return "", "", err
 	}
+	if a.baidu != nil {
+		recs, err := a.baiduFind(ctx, zone, rr, "A", "")
+		if err != nil || len(recs) == 0 {
+			return "", "", err
+		}
+		return recs[0].id, recs[0].ip, nil
+	}
 	if a.ali != nil {
 		q := new(aliapi.DescribeDomainRecordsRequest).SetDomainName(zone).SetRRKeyWord(rr).SetTypeKeyWord("A").SetSearchMode("COMBINATION").SetPageSize(100)
 		res, err := aliapi.DescribeDomainRecordsWithContext(ctx, a.ali, q, &dara.RuntimeOptions{})
@@ -303,6 +344,12 @@ func (a *sdkDNS) upsertA(ctx context.Context, zone, name, ip string) error {
 	}
 	if id != "" && existingIP == ip {
 		return nil // already correct
+	}
+	if a.baidu != nil {
+		if id != "" {
+			return a.baiduUpdateA(ctx, zone, id, rr, ip)
+		}
+		return a.baiduCreate(ctx, zone, rr, "A", ip)
 	}
 	if a.ali != nil {
 		if id != "" {
@@ -374,6 +421,9 @@ func (a *sdkDNS) listA(ctx context.Context, zone string) (map[string]string, err
 			return strings.ToLower(zone)
 		}
 		return strings.ToLower(rr + "." + zone)
+	}
+	if a.baidu != nil {
+		return a.baiduListA(ctx, zone)
 	}
 	if a.ali != nil {
 		for page := int64(1); ; page++ {

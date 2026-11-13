@@ -2049,7 +2049,7 @@ export interface PlatformOrgsList {
 export type DNSProvider = {
   id: string
   name: string
-  kind: 'cloudflare' | 'alidns' | 'tencentcloud'
+  kind: 'cloudflare' | 'alidns' | 'tencentcloud' | 'baiducloud'
   configured: boolean
   updated_at: string
   /** List of DNS zones; only present for configured providers. */

@@ -23,6 +23,10 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
+// orderTimeout bounds one ACME order (account, order, DNS propagation wait, validation,
+// finalize). Provider propagation timeouts must leave room inside it (see baiduMaxPropagation).
+const orderTimeout = 10 * time.Minute
+
 // Keys seals certificate private keys with the master key (*secrets.Box satisfies it).
 type Keys interface {
 	SealCertKey(certID string, keyPEM []byte) (cipherText, nonce []byte, err error)
@@ -494,7 +498,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 				return err
 			}
 		}
-		orderCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		orderCtx, cancel := context.WithTimeout(ctx, orderTimeout)
 		sharedRevoked, err := m.obtain(orderCtx, p, o.renewal)
 		cancel()
 		if err != nil {

@@ -59,6 +59,11 @@ type DNSCredentials struct {
 	Token     string `json:"token,omitempty"`
 	KeyID     string `json:"key_id,omitempty"`
 	KeySecret string `json:"key_secret,omitempty"`
+	// Baidu Cloud DNS advanced settings; 0 = default (TXT TTL 300s, propagation 120s). Sealed
+	// with the keys: changing them means re-entering the key pair, and a key rotation that
+	// leaves them 0 keeps the stored values (SaveDNSProvider).
+	TTL                int `json:"ttl,omitempty"`
+	PropagationTimeout int `json:"propagation_timeout,omitempty"` // seconds
 }
 
 func (c DNSCredentials) valid() bool {
@@ -67,11 +72,18 @@ func (c DNSCredentials) valid() bool {
 			return false
 		}
 	}
+	if c.Kind != "baiducloud" && (c.TTL != 0 || c.PropagationTimeout != 0) {
+		return false
+	}
 	switch c.Kind {
 	case "cloudflare":
 		return c.Token != "" && c.KeyID == "" && c.KeySecret == ""
 	case "alidns", "tencentcloud":
 		return c.KeyID != "" && c.KeySecret != "" && c.Token == ""
+	case "baiducloud":
+		ttlOK := c.TTL == 0 || (c.TTL >= baiduMinTTL && c.TTL <= baiduMaxTTL)
+		propOK := c.PropagationTimeout == 0 || (c.PropagationTimeout >= baiduMinPropagation && c.PropagationTimeout <= baiduMaxPropagation)
+		return c.KeyID != "" && c.KeySecret != "" && c.Token == "" && ttlOK && propOK
 	}
 	return false
 }
@@ -91,12 +103,24 @@ func (m *Manager) SaveDNSProvider(ctx context.Context, org, id, name string, inp
 	if create {
 		id = ids.New("dns")
 	}
-	replace := input.Token != "" || input.KeyID != "" || input.KeySecret != ""
+	// Settings sealed with the keys count as a replacement, so they are never silently dropped.
+	replace := input.Token != "" || input.KeyID != "" || input.KeySecret != "" || input.TTL != 0 || input.PropagationTimeout != 0
 	if input.Kind == "" {
 		input.Kind = "cloudflare"
 	}
 	if (create || replace) && !input.valid() {
 		return "", core.ErrInvalid
+	}
+	if replace && !create && input.Kind == "baiducloud" && (input.TTL == 0 || input.PropagationTimeout == 0) {
+		// Blank advanced settings on a key rotation keep the stored ones, not the defaults.
+		if old, err := m.providerCredentials(ctx, org, id); err == nil && old.Kind == input.Kind {
+			if input.TTL == 0 {
+				input.TTL = old.TTL
+			}
+			if input.PropagationTimeout == 0 {
+				input.PropagationTimeout = old.PropagationTimeout
+			}
+		}
 	}
 	var cipher, nonce []byte
 	if replace {

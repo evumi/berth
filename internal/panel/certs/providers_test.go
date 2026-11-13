@@ -13,7 +13,7 @@ import (
 
 func TestProviderCredentialRotation(t *testing.T) {
 	ctx := context.Background()
-	for _, kind := range []string{"cloudflare", "alidns", "tencentcloud"} {
+	for _, kind := range []string{"cloudflare", "alidns", "tencentcloud", "baiducloud"} {
 		t.Run(kind, func(t *testing.T) {
 			st := memstore.New()
 			p := &core.Project{ID: "p", Name: "P", Slug: "p"}

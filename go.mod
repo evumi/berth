@@ -9,6 +9,7 @@ require (
 	github.com/MoeForge/moejs v0.1.0
 	github.com/alibabacloud-go/darabonba-openapi/v2 v2.2.5
 	github.com/alibabacloud-go/tea v1.5.4
+	github.com/baidubce/bce-sdk-go v0.9.265
 	github.com/coder/websocket v1.8.15
 	github.com/compose-spec/compose-go/v2 v2.16.2
 	github.com/containerd/containerd/v2 v2.4.2

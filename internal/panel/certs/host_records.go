@@ -249,7 +249,7 @@ func (c *cfRecords) deleteRecord(ctx context.Context, zone, rid string) error {
 	return nil
 }
 
-// AliDNS and DNSPod.
+// AliDNS, DNSPod and Baidu Cloud DNS.
 
 func zoneRR(zone, name string) (string, error) {
 	rr := strings.TrimSuffix(name, "."+zone)
@@ -268,6 +268,9 @@ func (a *sdkDNS) aRecords(ctx context.Context, zone, name string) ([]aRecord, er
 		return nil, err
 	}
 	recs := []aRecord{}
+	if a.baidu != nil {
+		return a.baiduFind(ctx, zone, rr, "A", "")
+	}
 	if a.ali != nil {
 		q := new(aliapi.DescribeDomainRecordsRequest).SetDomainName(zone).SetRRKeyWord(rr).SetTypeKeyWord("A").SetSearchMode("COMBINATION").SetPageSize(100)
 		res, err := aliapi.DescribeDomainRecordsWithContext(ctx, a.ali, q, &dara.RuntimeOptions{})
@@ -309,6 +312,9 @@ func (a *sdkDNS) createA(ctx context.Context, zone, name, ip string) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if a.baidu != nil {
+		return a.baiduCreate(ctx, zone, rr, "A", ip)
 	}
 	if a.ali != nil {
 		q := new(aliapi.AddDomainRecordRequest).SetDomainName(zone).SetRR(rr).SetType("A").SetValue(ip).SetTTL(60)

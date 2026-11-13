@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { Plus, ShieldCheck } from 'lucide-react'
+import { ChevronDown, Plus, ShieldCheck } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { errorText, useT } from '@/i18n'
@@ -194,7 +194,9 @@ function FailedCertificateRetry({ scope, org, data }: { scope: Scope; org: strin
     {retried && <p role="status" className="break-words text-sm text-description"><span className="font-mono">{retried.name}</span> · {t.certStatus[retried.status]}</p>}
   </div>
 }
-function providerName(kind: DNSProvider['kind']) { return { cloudflare: 'Cloudflare', alidns: 'Aliyun DNS', tencentcloud: 'Tencent Cloud DNSPod' }[kind] }
+function providerName(kind: DNSProvider['kind']) { return { cloudflare: 'Cloudflare', alidns: 'Aliyun DNS', tencentcloud: 'Tencent Cloud DNSPod', baiducloud: 'Baidu Cloud DNS' }[kind] }
+/** Field labels for the cloud key pair, in each console's own words. */
+function keyLabels(kind: DNSProvider['kind']) { return { alidns: ['AccessKey ID', 'AccessKey Secret'], tencentcloud: ['SecretId', 'SecretKey'], baiducloud: ['Access Key ID', 'Secret Access Key'], cloudflare: ['', ''] }[kind] }
 
 /** A checklist of every organization, for the platform provider's `shared_org_ids` (GET
  * /platform/orgs replaced a free-text org id field here). Checked organizations sort first. */
@@ -229,13 +231,16 @@ function ProviderForm({ scope, org, provider, onClose, onSaved }: { scope: Scope
   const [name, setName] = React.useState(provider?.name ?? ''), [token, setToken] = React.useState('')
   const [kind, setKind] = React.useState<DNSProvider['kind']>(provider?.kind ?? 'cloudflare'), [keyID, setKeyID] = React.useState(''), [keySecret, setKeySecret] = React.useState('')
   const [sharedWith, setSharedWith] = React.useState<string[]>(provider?.shared_org_ids ?? [])
-  const clearSecrets = () => { setToken(''); setKeyID(''); setKeySecret('') }
+  // Baidu advanced settings (seconds); blank = keep the saved value (defaults on create). Sealed with the keys, so they are sent only with a key pair.
+  const [ttl, setTTL] = React.useState(''), [propagation, setPropagation] = React.useState('')
+  const clearSecrets = () => { setToken(''); setKeyID(''); setKeySecret(''); setTTL(''); setPropagation('') }
   const [saving, setSaving] = React.useState(false)
   const save = async () => {
     if (saving) return
     setSaving(true)
     try {
-      const body = { id: provider?.id, name, kind, ...(kind === 'cloudflare' ? { token } : { key_id: keyID, key_secret: keySecret }) }
+      const advanced = kind === 'baiducloud' && keyID && keySecret ? { ...(ttl ? { ttl: Number(ttl) } : {}), ...(propagation ? { propagation_timeout: Number(propagation) } : {}) } : {}
+      const body = { id: provider?.id, name, kind, ...(kind === 'cloudflare' ? { token } : { key_id: keyID, key_secret: keySecret, ...advanced }) }
       if (platform) await api.setPlatformDNSProvider({ ...body, shared_org_ids: sharedWith })
       else await api.saveOrgDNSProvider(org, body)
       clearSecrets()
@@ -245,12 +250,20 @@ function ProviderForm({ scope, org, provider, onClose, onSaved }: { scope: Scope
   }
   React.useEffect(() => { const clear = () => { if (document.hidden) clearSecrets() }; document.addEventListener('visibilitychange', clear); return () => document.removeEventListener('visibilitychange', clear) }, [])
   return <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); void save() }}>
-    <Field htmlFor="dns-kind" label={h.provider}><NativeSelect id="dns-kind" value={kind} disabled={!!provider} onChange={(e) => { setKind(e.target.value as DNSProvider['kind']); clearSecrets() }}>{(['cloudflare', 'alidns', 'tencentcloud'] as const).map((k) => <option key={k} value={k}>{providerName(k)}</option>)}</NativeSelect></Field>
+    <Field htmlFor="dns-kind" label={h.provider}><NativeSelect id="dns-kind" value={kind} disabled={!!provider} onChange={(e) => { setKind(e.target.value as DNSProvider['kind']); clearSecrets() }}>{(['cloudflare', 'alidns', 'tencentcloud', 'baiducloud'] as const).map((k) => <option key={k} value={k}>{providerName(k)}</option>)}</NativeSelect></Field>
     <Field htmlFor="dns-name" label={h.name}><Input id="dns-name" value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required /></Field>
     {kind === 'cloudflare' ? <Field htmlFor="dns-token" label={h.token} hint={h.tokenHint}><Input id="dns-token" type="password" autoComplete="new-password" value={token} onChange={(e) => setToken(e.target.value)} required={!provider} maxLength={4096} /></Field> : <>
       <p className="text-sm text-description">{h.keyHint}</p>
-      <Field htmlFor="dns-key-id" label={kind === 'alidns' ? 'AccessKey ID' : 'SecretId'}><Input id="dns-key-id" type="password" autoComplete="off" value={keyID} onChange={(e) => setKeyID(e.target.value)} required={!provider || !!keySecret} maxLength={4096} /></Field>
-      <Field htmlFor="dns-key-secret" label={kind === 'alidns' ? 'AccessKey Secret' : 'SecretKey'}><Input id="dns-key-secret" type="password" autoComplete="new-password" value={keySecret} onChange={(e) => setKeySecret(e.target.value)} required={!provider || !!keyID} maxLength={4096} /></Field>
+      <Field htmlFor="dns-key-id" label={keyLabels(kind)[0]}><Input id="dns-key-id" type="password" autoComplete="off" value={keyID} onChange={(e) => setKeyID(e.target.value)} required={!provider || !!keySecret} maxLength={4096} /></Field>
+      <Field htmlFor="dns-key-secret" label={keyLabels(kind)[1]}><Input id="dns-key-secret" type="password" autoComplete="new-password" value={keySecret} onChange={(e) => setKeySecret(e.target.value)} required={!provider || !!keyID} maxLength={4096} /></Field>
+      {kind === 'baiducloud' && <details className="group rounded-lg border border-border-light" data-testid="dns-advanced">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-sm text-body [&::-webkit-details-marker]:hidden">{h.advanced}<ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" /></summary>
+        <div className="flex flex-col gap-4 px-3 pb-3">
+          <p className="text-xs text-description">{h.advancedHint}</p>
+          <Field htmlFor="dns-ttl" label={h.ttl} hint={h.ttlHint}><Input id="dns-ttl" type="number" inputMode="numeric" min={300} max={86400} placeholder="300" value={ttl} onChange={(e) => setTTL(e.target.value)} disabled={!keyID || !keySecret} /></Field>
+          <Field htmlFor="dns-propagation" label={h.propagationTimeout} hint={h.propagationTimeoutHint}><Input id="dns-propagation" type="number" inputMode="numeric" min={30} max={300} placeholder="120" value={propagation} onChange={(e) => setPropagation(e.target.value)} disabled={!keyID || !keySecret} /></Field>
+        </div>
+      </details>}
     </>}
     {platform && <Field htmlFor="dns-shared-with" label={h.sharedWith} hint={h.sharedWithHint}><SharedOrgPicker selected={sharedWith} onChange={setSharedWith} /></Field>}
     <div className="flex justify-end gap-2 max-sm:[&>*]:flex-1"><Button type="button" disabled={saving} onClick={() => { clearSecrets(); onClose() }}>{t.common.cancel}</Button><Button type="submit" variant="primary" loading={saving}>{t.common.save}</Button></div>

@@ -1,6 +1,6 @@
 # 平台与组织 HTTPS 证书
 
-DNS Provider 和证书申请分两个作用域，都支持下面三种 Provider（见 [DNS-PROVIDERS-AND-DB-TLS.md](DNS-PROVIDERS-AND-DB-TLS.md) 的作用域模型与 §4 数据库外部访问公共证书）：
+DNS Provider 和证书申请分两个作用域，都支持下面四种 Provider（见 [DNS-PROVIDERS-AND-DB-TLS.md](DNS-PROVIDERS-AND-DB-TLS.md) 的作用域模型与 §4 数据库外部访问公共证书）：
 
 - **平台 Preview HTTPS**：在「设置 → 平台 → DNS Provider / 证书」配置，只能由平台管理员操作。管理 Berth 自动生成的域名和数据库外部访问的 `*.db.<基础域名>` 通配符证书，凭据保存在独立系统表，使用平台主密钥加密。业务组织不能读取、引用或修改这些 Provider 的凭据，但平台管理员可以把某个 Provider **共享**给指定的组织（见下）。
 - **组织 HTTPS 证书**：在「组织设置 → HTTPS 证书」配置，一份凭据供组织下所有项目共用，管理这个组织的自定义域名。组织所有者可以保存凭据、测试连接、申请或重试；其他成员可以查看公开状态。凭据使用组织密钥加密。**项目设置 → HTTPS 证书**页不再提供 Provider 表单，只保留申请表单（结果打上 `project_id` 标签，只用于展示和筛选）和本项目证书列表；Provider 统一在组织设置页管理。
@@ -14,10 +14,11 @@ DNS Provider 和证书申请分两个作用域，都支持下面三种 Provider�
 | Cloudflare | API Token | 目标 Zone 的 Zone:Read、DNS:Edit |
 | 阿里云 DNS | AccessKey ID + AccessKey Secret | 子账号的 `alidns:DescribeDomains`，目标区域的 `AddDomainRecord`、`DescribeDomainRecords`、`DeleteDomainRecord` |
 | 腾讯云 DNSPod | 云 API SecretId + SecretKey | `dnspod:DescribeDomainList`，目标区域的 `CreateRecord`、`DescribeRecordList`、`DeleteRecord` |
+| 百度智能云 DNS | IAM 子用户 Access Key ID + Secret Access Key | 智能云解析 DNS 的 `ListZone`，目标区域的 `CreateRecord`、`ListRecord`、`DeleteRecord`（平台默认 Provider 维护 A 记录时另需 `UpdateRecord`）。创建步骤见 [DNS-PROVIDERS-AND-DB-TLS.md §7.1](DNS-PROVIDERS-AND-DB-TLS.md#71-百度智能云-dnsbaiducloudissue-126) |
 
 腾讯云使用 `dnspod.tencentcloudapi.com` 云 API，不是 DNSPod 传统 ID/Token API。优先创建只授权所需区域的子账号密钥。区域列表检查可能需要列表权限；测试连接只读取，不会创建 DNS 记录，因此测试通过不等于已验证写权限。
 
-编辑 Provider 时，凭据留空保留原值；阿里云/腾讯云轮换需同时填写两个字段。Provider 类型不能就地修改，需新增另一个 Provider。密钥输入默认遮挡，保存或切到其他浏览器标签后清空。每个 Provider 保存（或测试成功）后刷新一次 DNS zone 列表（Cloudflare `/zones`、阿里云 `DescribeDomains`、DNSPod `DescribeDomainList`，翻页取全，上限 500 个），用于下面的自动匹配；zone 列表是明文元数据，不是凭据，组织/平台页都会展示。
+编辑 Provider 时，凭据留空保留原值；阿里云/腾讯云/百度轮换需同时填写两个字段。百度 Provider 另有可选「高级设置」：验证 TXT 的 TTL（300–86400，默认 300 秒）和生效等待超时（30–300，默认 120 秒），与密钥一起加密保存，修改时需重填密钥；轮换密钥时留空则保留原设置。Provider 类型不能就地修改，需新增另一个 Provider。密钥输入默认遮挡，保存或切到其他浏览器标签后清空。每个 Provider 保存（或测试成功）后刷新一次 DNS zone 列表（Cloudflare `/zones`、阿里云 `DescribeDomains`、DNSPod `DescribeDomainList`、百度 `ListZone`，翻页取全，上限 500 个），用于下面的自动匹配；zone 列表是明文元数据，不是凭据，组织/平台页都会展示。
 
 ## 按 zone 自动匹配 Provider
 
@@ -59,10 +60,10 @@ whoami-production.team1.preview.example.com
 
 对象存储的默认地址优先使用 `s3.<团队标识>.<基础域名>`，冲突时为独立源分配带项目/环境的地址。默认地址使用平台证书，自定义 S3 API 域名使用所属组织的证书/Provider。可在存储「管理域名」里添加自定义 API 地址、检查 DNS，并在证书下发完成后设为主地址；旧默认域名继续保留为别名。公开桶的下载域名仍在桶设置中管理，两者共用已有证书管理器和自动续期流程。
 
-一次签发的请求预算为 10 分钟，DNS 传播检查 2 分钟；底层 DNS 解析和清理仍可能额外等待网络期限。阿里云/腾讯云 API 每次网络请求最多 10 秒，并接收签发的取消信号，清理有独立 1 分钟期限。进程重启后的未完成申请显示中断，并保留 15 分钟租约避免立刻重复下单。清理仅针对本次创建的 TXT ID；创建响应丢失时按名称、TXT 类型、值精确找回。Cloudflare 的 lego 清理失败可能留下过期挑战 TXT，不影响已经签好的证书使用。
+一次签发的请求预算为 10 分钟，DNS 传播检查 2 分钟；底层 DNS 解析和清理仍可能额外等待网络期限。阿里云/腾讯云/百度 API 每次网络请求最多 10 秒（百度 Provider 的传播等待按其高级设置，默认 2 分钟，最长 5 分钟），并接收签发的取消信号，清理有独立 1 分钟期限。进程重启后的未完成申请显示中断，并保留 15 分钟租约避免立刻重复下单。清理仅针对本次创建的 TXT ID；创建响应丢失时按名称、TXT 类型、值精确找回。Cloudflare 的 lego 清理失败可能留下过期挑战 TXT，不影响已经签好的证书使用。
 
 组织页列出自己的 Provider 和共享进来的 Provider、本组织全部申请；项目页不再列出任何 Provider 表单，只保留申请与本项目证书列表；服务域名页标明当前证书属于平台还是组织。页面展示的是控制面保存、选用的证书信息。Traefik 使用共享 TLS store；不同组织重叠 SAN 的实际握手选择由 Traefik 决定，这不是独立的每组织 TLS 终止。需要排查实际对外证书时仍应检查对应域名的 TLS 握手。
 
 旧版 `/orgs/{org}/projects/{project}/https...` 接口标记为 deprecated，仍可用：读写同一份组织级配置，GET 按 `project_id` 过滤证书列表并加 `deprecated: true`，POST 证书申请强制把 URL 里的 `{project}` 记成 `project_id`。新客户端应直接用 `/orgs/{org}/https`。
 
-实现依据：[lego DNS Provider](https://go-acme.github.io/lego/dns/)、[阿里云 AddDomainRecord](https://www.alibabacloud.com/help/en/dns/api-alidns-2015-01-09-adddomainrecord)、[腾讯云 CreateRecord](https://cloud.tencent.com/document/api/1427/56180)、[Let’s Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)。真实签发需要管理员保存有效凭据；自动化回归使用假的 DNS/ACME，不能代替目标区域的真实签发验证。
+实现依据：[lego DNS Provider](https://go-acme.github.io/lego/dns/)、[阿里云 AddDomainRecord](https://www.alibabacloud.com/help/en/dns/api-alidns-2015-01-09-adddomainrecord)、[腾讯云 CreateRecord](https://cloud.tencent.com/document/api/1427/56180)、[百度智能云 DNS API](https://cloud.baidu.com/doc/BCD/s/pjwvymihl)、[Let’s Encrypt DNS-01](https://letsencrypt.org/docs/challenge-types/#dns-01-challenge)。真实签发需要管理员保存有效凭据；自动化回归使用假的 DNS/ACME，不能代替目标区域的真实签发验证。
