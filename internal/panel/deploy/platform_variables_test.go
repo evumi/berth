@@ -198,3 +198,6 @@ func TestPlatformVariablesStayOutOfBuilds(t *testing.T) {
 	// must still resolve only explicitly configured build variables.
 	checkBuild(t)
 }
+
+// Connected: every node of this fake is connected (what an Agents without the method meant before).
+func (*platformVariableSink) Connected(string) bool { return true }

@@ -384,3 +384,6 @@ func TestOrgQuota(t *testing.T) {
 		t.Fatalf("over 512 KB: %v", err)
 	}
 }
+
+// Connected: every node of this fake is connected (what an Agents without the method meant before).
+func (*fakeSender) Connected(string) bool { return true }

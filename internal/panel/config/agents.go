@@ -27,6 +27,7 @@ const enrollPath = "/api/v1/integrations/evumi/enroll"
 type AgentsInner interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 	Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
+	Connected(nodeID string) bool
 }
 
 // Agents wraps the orchestrator's agent connection. Every RunContainer gets the environment's
@@ -158,3 +159,7 @@ func (a Agents) logEnrollLookup(err error, id string) {
 func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
 	return a.Inner.Subscribe(streamID)
 }
+
+// Connected passes the registry's answer through: the orchestrator's failover, cleanup and
+// forwarder decisions depend on it.
+func (a Agents) Connected(nodeID string) bool { return a.Inner.Connected(nodeID) }

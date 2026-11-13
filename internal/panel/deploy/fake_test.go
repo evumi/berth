@@ -360,6 +360,9 @@ type tenv struct {
 	edge    routing.EdgeSource // nil: no edge routes
 	fw      *fakeForwarder     // nil: no agent forwarder information (every Redis keeps proxies)
 	reserve bool               // placement holds CPU reservations against the store, as in production
+	// wrap, when set, replaces the agents and router the orchestrator gets (the production
+	// wrapper chain, see connected_chain_test.go).
+	wrap func(e *tenv, a Agents, r Router) (Agents, Router)
 }
 
 type envOpt func(*Config)
@@ -409,7 +412,11 @@ func (e *tenv) start(opts ...envOpt) {
 	if e.fw != nil {
 		rt = fwRouter{router, e.fw}
 	}
-	o, err := New(cfg, Deps{Store: e.st, Agents: e.agents, Placer: sched, Router: rt, Secrets: e.secrets, Hooks: e.hooks, GitTokens: tokens, Registry: e.reg})
+	var agents Agents = e.agents
+	if e.wrap != nil {
+		agents, rt = e.wrap(e, agents, router)
+	}
+	o, err := New(cfg, Deps{Store: e.st, Agents: agents, Placer: sched, Router: rt, Secrets: e.secrets, Hooks: e.hooks, GitTokens: tokens, Registry: e.reg})
 	if err != nil {
 		e.t.Fatal(err)
 	}

@@ -438,3 +438,6 @@ func TestForAgentStripsExtraPorts(t *testing.T) {
 		t.Fatal("no warning recorded")
 	}
 }
+
+// Connected: every node of this fake is connected (what an Agents without the method meant before).
+func (*fakeSender) Connected(string) bool { return true }

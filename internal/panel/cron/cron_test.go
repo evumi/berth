@@ -708,3 +708,6 @@ func TestSharedPreviewScheduleKeepsCursorAcrossTargetChanges(t *testing.T) {
 		t.Fatal("paused slot replayed")
 	}
 }
+
+// Connected: every node of this fake is connected (what an Agents without the method meant before).
+func (*fakeAgents) Connected(string) bool { return true }

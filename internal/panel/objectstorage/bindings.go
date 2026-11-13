@@ -118,6 +118,7 @@ func (m *Manager) Unbind(ctx context.Context, org, project, env, id string) erro
 type AgentsInner interface {
 	Send(context.Context, string, *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 	Subscribe(string) (<-chan *agentpb.LogChunk, func())
+	Connected(string) bool
 }
 
 // Agents injects reserved runtime variables without making them ordinary readable variables
@@ -128,6 +129,9 @@ type Agents struct {
 }
 
 func (a Agents) Subscribe(id string) (<-chan *agentpb.LogChunk, func()) { return a.Inner.Subscribe(id) }
+
+// Connected passes the registry's answer through (see config.Agents).
+func (a Agents) Connected(node string) bool { return a.Inner.Connected(node) }
 func (a Agents) Send(ctx context.Context, node string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	if a.Manager == nil {
 		return a.Inner.Send(ctx, node, cmd)

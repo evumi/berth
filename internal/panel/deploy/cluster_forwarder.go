@@ -45,6 +45,11 @@ const (
 type forwarderSource interface {
 	// SupportsDBForwarder: the node's agent forwards and the pushed routes carry probe credentials.
 	SupportsDBForwarder(nodeID string) bool
+	// DBForwarderState reads the node's connection with its forwarder capabilities
+	// (SupportsDBForwarder, SupportsExternalTLS and the agent's reason when it does not
+	// forward) in one step. A node that is not connected has unknown capabilities, never
+	// "no forwarder".
+	DBForwarderState(nodeID string) (connected, forwarder, externalTLS bool, offReason string)
 	// LegacyResolvers is the node's latest Heartbeat.legacy_resolvers (known false: not reported yet).
 	LegacyResolvers(nodeID string) ([]*agentpb.LegacyResolverEnv, bool)
 	// SyncEastWest pushes the nodes' east-west sets now.
@@ -188,20 +193,22 @@ func (o *Orchestrator) forwarderMode(ctx context.Context, os store.OrgStore, svc
 	pending := ""
 	for _, n := range list {
 		name := o.nodeLabel(ctx, n)
-		if !o.connected(n) {
+		st := o.forwarderState(n)
+		if !st.connected {
+			// Away: its capabilities are unknown, not "no forwarder".
 			pending = "node " + name + " is not connected"
 			continue
 		}
-		if !f.SupportsDBForwarder(n) {
+		if !st.forwarder {
 			why := fmt.Sprintf("the agent on node %s does not forward databases itself", name)
-			if r := o.forwarderOffReason(n); r != "" {
-				why += " (" + r + ")"
+			if st.offReason != "" {
+				why += " (" + st.offReason + ")"
 			} else {
 				why += " (it is older than v0.1.13, or it was started with --forwarder off; upgrade it or check its log for \"agent forwarder off\")"
 			}
 			return fwOff, why, list
 		}
-		if (n == extNode || extAny) && !o.supportsExternalTLS(n) {
+		if (n == extNode || extAny) && !st.externalTLS {
 			return fwOff, fmt.Sprintf("the agent on node %s cannot serve the database's external TLS port itself (upgrade it)", name), list
 		}
 		if dp != nil && dp.DataplaneDown(n) {
@@ -299,12 +306,21 @@ func (o *Orchestrator) nodeLabel(ctx context.Context, id string) string {
 	return id
 }
 
-// forwarderOffReason is the agent's own reason for not forwarding ("" unknown).
-func (o *Orchestrator) forwarderOffReason(nodeID string) string {
-	if x, ok := o.forwarders().(interface{ DBForwarderOffReason(string) string }); ok {
-		return x.DBForwarderOffReason(nodeID)
+// nodeForwarder is one node's forwarder capabilities as seen by one read of its connection.
+type nodeForwarder struct {
+	connected, forwarder, externalTLS bool
+	offReason                         string
+}
+
+// forwarderState snapshots the node's forwarder capabilities. A node that drops during or right
+// after the read is away (pending), never an agent without a forwarder: that verdict restores the
+// HAProxy proxies with a redeploy that restarts members (2026-11-13).
+func (o *Orchestrator) forwarderState(nodeID string) nodeForwarder {
+	c, fw, xt, why := o.forwarders().DBForwarderState(nodeID)
+	if !c || !o.connected(nodeID) {
+		return nodeForwarder{}
 	}
-	return ""
+	return nodeForwarder{connected: true, forwarder: fw, externalTLS: xt, offReason: why}
 }
 
 // forwarderPendingWait bounds how long a deployment waits for a pending forwarder decision (a

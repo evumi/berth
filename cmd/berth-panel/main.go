@@ -24,6 +24,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/errorpage"
+	"github.com/evumi/berth/internal/panel/agentchain"
 	"github.com/evumi/berth/internal/panel/agentsrv"
 	"github.com/evumi/berth/internal/panel/analytics"
 	"github.com/evumi/berth/internal/panel/api"
@@ -745,7 +746,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
 	deps := deploy.Deps{
-		Store: db, Agents: projconfig.Agents{Inner: capabilities.Agents{Inner: cron.AgentsWrapper{Inner: objectstorage.Agents{Inner: eastwest.Agents{Inner: reg, EW: ew}, Manager: storageMgr}, Manager: cronMgr}, Manager: capMgr}, Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}, Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: objectstorage.RuntimeSecrets{Box: box, Storage: storageMgr}, Hooks: hooks,
+		Store: db, Agents: agentchain.Deploy(reg, agentchain.Managers{EastWest: ew, ObjectStorage: storageMgr, Cron: cronMgr, Capabilities: capMgr}, projconfig.Agents{Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}), Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: objectstorage.RuntimeSecrets{Box: box, Storage: storageMgr}, Hooks: hooks,
 		GitTokens: gitTokens,
 		LogLimit:  func(ctx context.Context) int64 { return nodecleanup.LogMaxBytes(ctx, db.System()) },
 	}

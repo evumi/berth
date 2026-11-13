@@ -22,6 +22,10 @@ type Agents interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 	// Subscribe receives LogChunks whose stream_id is streamID (a Build or StreamLogs request id).
 	Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
+	// Connected reports whether the node's agent has a live stream now (agentsrv.Registry).
+	// Required, not optional: every wrapper in the production chain must pass it through, or
+	// the orchestrator takes away nodes for connected ones (failover, cleanup, the forwarder).
+	Connected(nodeID string) bool
 }
 
 // Placer picks nodes (scheduler.Scheduler in production).

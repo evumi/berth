@@ -228,3 +228,6 @@ func TestPreviewsOffClosesPreviews(t *testing.T) {
 		t.Fatalf("CloseAll calls %v", pc.closed)
 	}
 }
+
+// Connected: every node of this fake is connected (what an Agents without the method meant before).
+func (*teardownAgents) Connected(string) bool { return true }

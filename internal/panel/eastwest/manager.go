@@ -640,6 +640,7 @@ func withoutProbePasswords(e *agentpb.EnvProxy) *agentpb.EnvProxy {
 type AgentsInner interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 	Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
+	Connected(nodeID string) bool
 }
 
 // Agents wraps the orchestrator's agent connection. Before a RunContainer it brings the
@@ -681,13 +682,8 @@ func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessa
 }
 
 // Connected passes the inner layer's answer through (the orchestrator does not wait for a node
-// that is away during a delete); an inner layer that cannot tell counts as connected.
-func (a Agents) Connected(nodeID string) bool {
-	if c, ok := a.Inner.(interface{ Connected(string) bool }); ok {
-		return c.Connected(nodeID)
-	}
-	return true
-}
+// that is away during a delete).
+func (a Agents) Connected(nodeID string) bool { return a.Inner.Connected(nodeID) }
 
 func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
 	return a.Inner.Subscribe(streamID)
@@ -740,6 +736,43 @@ func (r Router) SupportsExternalTLS(nodeID string) bool {
 	return ok && r.SupportsDBForwarder(nodeID) && xt.SupportsDBForwarderExternalTLS(nodeID)
 }
 
+// DBForwarderStateSource reads a node's connection and forwarder capabilities in one step
+// (agentsrv.Registry).
+type DBForwarderStateSource interface {
+	DBForwarderState(nodeID string) (connected, forwarder, externalTLS bool, offReason string)
+}
+
+// noSecretsReason: without a secrets box the routes carry no Redis probe credentials.
+const noSecretsReason = "the panel has no secrets box to give the forwarders their Redis probe credentials"
+
+// DBForwarderState is SupportsDBForwarder, SupportsExternalTLS and DBForwarderOffReason read
+// together with the node's connection, so the orchestrator can tell a node that is away (its
+// capabilities unknown) from a connected agent that says it does not forward. A node source
+// without DBForwarderStateSource answers through the separate methods with connected true;
+// callers check the connection themselves too.
+func (r Router) DBForwarderState(nodeID string) (connected, forwarder, externalTLS bool, offReason string) {
+	s, ok := r.EW.nodes.(DBForwarderStateSource)
+	if !ok {
+		fw := r.SupportsDBForwarder(nodeID)
+		why := ""
+		if !fw {
+			why = r.DBForwarderOffReason(nodeID)
+		}
+		return true, fw, r.SupportsExternalTLS(nodeID), why
+	}
+	connected, forwarder, externalTLS, offReason = s.DBForwarderState(nodeID)
+	if !connected {
+		return false, false, false, ""
+	}
+	if r.EW.cfg.Secrets == nil {
+		if offReason == "" {
+			offReason = noSecretsReason
+		}
+		return true, false, false, offReason
+	}
+	return true, forwarder, forwarder && externalTLS, offReason
+}
+
 // DBForwarderOffReason is why the node's agent does not forward databases itself ("" unknown).
 func (r Router) DBForwarderOffReason(nodeID string) string {
 	if x, ok := r.EW.nodes.(interface{ DBForwarderOffReason(string) string }); ok {
@@ -748,7 +781,7 @@ func (r Router) DBForwarderOffReason(nodeID string) string {
 		}
 	}
 	if r.EW.cfg.Secrets == nil {
-		return "the panel has no secrets box to give the forwarders their Redis probe credentials"
+		return noSecretsReason
 	}
 	return ""
 }

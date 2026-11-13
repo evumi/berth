@@ -193,13 +193,9 @@ func (o *Orchestrator) loadCleanup(ctx context.Context) {
 	}
 }
 
-// connected reports whether the node's agent is connected now (agentsrv.Registry); an Agents
-// that cannot tell counts as connected.
+// connected reports whether the node's agent is connected now (agentsrv.Registry).
 func (o *Orchestrator) connected(nodeID string) bool {
-	if c, ok := o.agents.(interface{ Connected(string) bool }); ok {
-		return c.Connected(nodeID)
-	}
-	return true
+	return o.agents.Connected(nodeID)
 }
 
 // removeContainer stops and removes a container. It returns an error only when the container

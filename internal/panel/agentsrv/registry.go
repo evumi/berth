@@ -429,6 +429,19 @@ func (r *Registry) SupportsDBForwarder(nodeID string) bool {
 	return r.Capabilities(nodeID).DBForwarder
 }
 
+// DBForwarderState reads the node's connection and its forwarder capabilities under one lock.
+// Separate Connected and SupportsDBForwarder calls can straddle a disconnect, and the empty
+// capabilities of a node that just dropped would then read as an agent that does not forward.
+func (r *Registry) DBForwarderState(nodeID string) (connected, forwarder, externalTLS bool, offReason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil {
+		return false, false, false, ""
+	}
+	return true, c.caps.DBForwarder, c.caps.DBForwarderExternalTLS, c.caps.DBForwarderOffReason
+}
+
 // DBForwarderOffReason is why the node's connected agent does not forward databases itself
 // (Hello.db_forwarder_off_reason; empty when it does, or an agent too old to say).
 func (r *Registry) DBForwarderOffReason(nodeID string) string {

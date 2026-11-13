@@ -30,6 +30,7 @@ const PlaceholderHost = "kv.berth.invalid:6379"
 type AgentsInner interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 	Subscribe(streamID string) (<-chan *agentpb.LogChunk, func())
+	Connected(nodeID string) bool
 }
 
 // Agents wraps the orchestrator's agent connection: the project's Valkey container gets the
@@ -59,6 +60,9 @@ func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessa
 func (a Agents) Subscribe(streamID string) (<-chan *agentpb.LogChunk, func()) {
 	return a.Inner.Subscribe(streamID)
 }
+
+// Connected passes the registry's answer through (see config.Agents).
+func (a Agents) Connected(nodeID string) bool { return a.Inner.Connected(nodeID) }
 
 // prepareRun returns the changed RunContainer, or nil to send it as it is. A failure to add kv
 // leaves the container without it (it still starts; the app sees no BERTH_KV_URL).

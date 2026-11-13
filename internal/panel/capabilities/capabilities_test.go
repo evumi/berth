@@ -583,3 +583,6 @@ func TestKVBrowser(t *testing.T) {
 		t.Fatalf("put over a hash: %v", err)
 	}
 }
+
+// Connected: every node of this fake is connected (what an Agents without the method meant before).
+func (*fakeAgents) Connected(string) bool { return true }

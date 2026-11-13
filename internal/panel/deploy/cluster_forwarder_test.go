@@ -68,6 +68,13 @@ func (f *fakeForwarder) SupportsDBForwarder(n string) bool {
 	return f.capable[n]
 }
 
+func (f *fakeForwarder) DBForwarderState(n string) (bool, bool, bool, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	// The orchestrator's own connected check (fakeAgents) decides whether the node is away.
+	return true, f.capable[n], f.capable[n] && !f.noTLS[n], ""
+}
+
 func (f *fakeForwarder) LegacyResolvers(n string) ([]*agentpb.LegacyResolverEnv, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

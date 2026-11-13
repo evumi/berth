@@ -24,8 +24,15 @@ func (m *Manager) cronSecret(ctx context.Context, os store.OrgStore, envID, serv
 // unless the service sets its own) to every container of the project: instances (RunContainer) and one-off jobs (RunJob).
 // Both are redacted from logs. A failure leaves the container without them.
 type AgentsWrapper struct {
-	Inner   Agents
+	Inner   ConnectedAgents
 	Manager *Manager
+}
+
+// ConnectedAgents is an Agents that also says whether a node is connected (agentsrv.Registry
+// under the wrappers); the deploy orchestrator needs the answer passed through.
+type ConnectedAgents interface {
+	Agents
+	Connected(nodeID string) bool
 }
 
 func (a AgentsWrapper) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
@@ -51,12 +58,7 @@ func (a AgentsWrapper) Subscribe(streamID string) (<-chan *agentpb.LogChunk, fun
 }
 
 // Connected passes the inner layer's answer through (see eastwest.Agents).
-func (a AgentsWrapper) Connected(nodeID string) bool {
-	if c, ok := a.Inner.(interface{ Connected(string) bool }); ok {
-		return c.Connected(nodeID)
-	}
-	return true
-}
+func (a AgentsWrapper) Connected(nodeID string) bool { return a.Inner.Connected(nodeID) }
 
 // inject adds the environment's platform secrets (envsecrets.Inject: BERTH_SIGNING_SECRET when
 // cron, queues or alarms is on, CRON_SECRET when cron is).
