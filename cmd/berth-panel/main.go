@@ -101,6 +101,7 @@ type config struct {
 	standby        bool // --standby: a restored panel that must not write (healthz.go)
 	gh             githubFlags
 	p2             p2Flags        // P2 data & ecosystem (p2.go)
+	imports        importFlags    // database dump imports (dbimport.go)
 	alerts         alertFlags     // alerts and uptime monitors (alerts.go)
 	multi          multiNodeFlags // P1 multi-node (mesh, registry, installer)
 	edge           edgeFlags      // east-west + multi-ingress routing (eastwest.go)
@@ -290,6 +291,7 @@ func main() {
 	// ---- end project capabilities ----
 	c.gh.register()
 	c.p2.register()
+	c.imports.register()
 	c.alerts.register()
 	c.multi.register()
 	c.edge.register()
@@ -592,7 +594,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
 		DisconnectGrace:    c.multi.offlineGrace,
 	}, log.With("component", "routing"))
-	data := newP2(c.p2, db, box, reg, log) // P2 data & ecosystem (p2.go)
+	data := newP2(c.p2, db, box, reg, log)                                          // P2 data & ecosystem (p2.go)
+	data.imports = newImports(c.imports, c.dataDir, c.publicIP, db, data, srv, log) // database dump imports (dbimport.go)
 	router.SetControl(isControlNode)
 	router.SetRelayCaps(relayCaps{reg})
 	router.SetWAFCaps(relayCaps{reg})

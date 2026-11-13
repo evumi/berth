@@ -10,14 +10,17 @@ import {Card,CardBody} from '@/components/ui/card'
 import {Callout} from '@/components/ui/feedback'
 import {DataTable} from '@/components/ui/data-table'
 import {DatabaseWorkbench} from '@/components/database-workbench'
+import {DatabaseImportCard} from '@/components/database-import'
 export const Route=createFileRoute('/o/$org/services/$service/data')({component:DataPage})
 function DataPage(){
  const {org,svc,env}=useServiceEnv(), t=useT()
  const role=useOrgRole(org),allowed=can(role,'member')
  if(!allowed)return <Callout>{t.databaseData.denied}</Callout>
  if(svc.source.type!=='database')return <Callout>{t.databaseData.notDatabase}</Callout>
- if(['postgres','mysql','libsql'].includes(svc.source.database_kind??''))return <DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${role}`} org={org} service={svc} environment={env} owner={can(role,'owner')}/>
- return <Browser key={`${org}/${svc.id}/${env.id}`} org={org} service={svc.id} env={env.id}/>
+ const view=['postgres','mysql','libsql'].includes(svc.source.database_kind??'')?<DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${role}`} org={org} service={svc} environment={env} owner={can(role,'owner')}/>:<Browser key={`${org}/${svc.id}/${env.id}`} org={org} service={svc.id} env={env.id}/>
+ // Dump imports (postgres, mysql, mongodb): the importers the panel and agents implement.
+ if(!['postgres','mysql','mongodb'].includes(svc.source.database_kind??''))return view
+ return <div className="flex min-w-0 flex-col gap-6">{view}<DatabaseImportCard key={`${org}/${svc.id}/${env.id}`} org={org} service={svc} environment={env} owner={can(role,'owner')}/></div>
 }
 type Position={collection?:string;schema?:string;offset?:number;cursor?:string}
 function Browser({org,service,env}:{org:string;service:string;env:string}){

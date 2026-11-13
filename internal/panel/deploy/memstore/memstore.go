@@ -28,6 +28,7 @@ type acmeToken struct {
 
 // Store is safe for concurrent use.
 type Store struct {
+	dbImports         map[string]*store.DatabaseImport // database import history (dbimport.go)
 	githubTasks       map[string]*store.GitHubTask
 	githubDeployments map[string]*store.GitHubDeployment
 	mu                sync.Mutex

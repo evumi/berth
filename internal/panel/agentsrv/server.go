@@ -99,6 +99,8 @@ type Server struct {
 	volumes      map[string]*volumeTransfer
 	volumeReauth time.Duration // volumeReauthInterval; 0 re-verifies every chunk (tests)
 	volumeStall  time.Duration // 0: volumeStallLimit (tests shorten it)
+	importMu     sync.Mutex
+	imports      map[string]*importOffer // database dumps offered to FetchImport
 }
 
 var _ core.NodeAdmin = (*Server)(nil)
@@ -479,7 +481,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),
 			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck(),
 			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),
-			DBForwarderOffReason: hello.GetDbForwarderOffReason()},
+			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport()},
 		dataplane: hello.GetDataplane()}
 	s.reg.register(c)
 	life.Unlock()

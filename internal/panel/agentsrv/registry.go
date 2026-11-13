@@ -23,6 +23,9 @@ import (
 // within the grace period).
 var ErrNodeOffline = errors.New("node is not connected")
 
+// ErrOutcomeUnknown: a non-retriable command may or may not have run on the node.
+var ErrOutcomeUnknown = errors.New("outcome unknown")
+
 // ErrRecoveryUnsupported is returned by Send for RecoverContainer to an agent that does not
 // advertise it (older agents keep Docker's restart policy as the only recovery).
 var ErrRecoveryUnsupported = errors.New("container recovery refused: upgrade this node agent to support it")
@@ -397,6 +400,8 @@ type Capabilities struct {
 	DBForwarderExternalTLS bool
 	// DBForwarderOffReason: why DBForwarder is false, as the agent says (Hello).
 	DBForwarderOffReason string
+	// DatabaseImport: understands RunImport and FetchImport.
+	DatabaseImport bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -526,6 +531,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		if cmd.GetConfigureIngress() != nil && !c.caps.IngressUpgrade {
 			return nil, errors.New("ingress upgrade requires an upgraded agent")
 		}
+		if cmd.GetRunImport() != nil && !c.caps.DatabaseImport {
+			return nil, errors.New("database import requires an upgraded agent on the database's node")
+		}
 		if cmd.GetGeoIp() != nil && !c.caps.GeoRouting {
 			return nil, errors.New("GeoIP requires an upgraded agent")
 		}
@@ -538,6 +546,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			}
 			if cmd.GetInvokeHttp() != nil {
 				return nil, errors.New("HTTP invocation delivery unknown")
+			}
+			if cmd.GetRunImport() != nil {
+				return nil, fmt.Errorf("database import delivery: %w", ErrOutcomeUnknown)
 			}
 			// The stream is broken; the receive side will notice and close done.
 			select {
@@ -552,7 +563,7 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		case res := <-ch:
 			return res, nil
 		case <-ctx.Done():
-			if cmd.GetDatabaseQuery() != nil {
+			if cmd.GetDatabaseQuery() != nil || cmd.GetRunImport() != nil {
 				go func() {
 					_ = c.send(&agentpb.PanelMessage{RequestId: NewRequestID(), Cmd: &agentpb.PanelMessage_StopStream{StopStream: &agentpb.StopStream{StreamId: cmd.RequestId}}})
 				}()
@@ -564,6 +575,11 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 			}
 			if cmd.GetInvokeHttp() != nil {
 				return nil, errors.New("HTTP invocation disconnected; outcome unknown")
+			}
+			// The transfer is single-use and the agent stops the import with the session: a
+			// retry could only fail, and the first attempt may have applied the dump.
+			if cmd.GetRunImport() != nil {
+				return nil, fmt.Errorf("the node disconnected during the database import: %w", ErrOutcomeUnknown)
 			}
 			r.log.Info("node disconnected while a command was in flight; waiting for it to reconnect",
 				"node", nodeID, "request_id", cmd.RequestId)

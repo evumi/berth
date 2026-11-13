@@ -18,6 +18,7 @@ import (
 	"github.com/evumi/berth/internal/agent/backup"
 	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/dbcontrol"
+	"github.com/evumi/berth/internal/agent/dbimport"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/edgelog"
 	"github.com/evumi/berth/internal/agent/geoplugin"
@@ -360,6 +361,11 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			a.disp.volumes = &volumeRunner{runtime: &volcopy.Runner{Docker: cli}}
 			a.disp.exportSem = make(chan struct{}, 1)
 			a.disp.importSem = make(chan struct{}, 1)
+			a.disp.dbImport = &dbimport.Runner{Docker: cli, Kill: func(ctx context.Context, execID, containerID string) error {
+				_, err := docker.KillExecTree(ctx, cli, execID, containerID)
+				return err
+			}}
+			a.disp.dbImportSem = make(chan struct{}, 2)
 		}
 	} else if deps.Valkey != nil {
 		a.disp.valkey = deps.Valkey
@@ -834,6 +840,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		ShortServiceDns:         true,
 		PreviewBuildIsolation:   true,
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
+		DatabaseImport:          a.disp.dbImport != nil && a.disp.volumes != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
 		ContainerHealthcheck:    supportsContainerFiles(a.rt), // the same real Docker runtimes
 		ExtraPorts:              supportsExtraPorts(a.rt),

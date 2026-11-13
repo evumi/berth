@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/compose"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbimport"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/templates"
@@ -30,6 +31,7 @@ type P2Deps struct {
 	Databases *databases.Manager
 	Backups   *backups.Manager
 	Notify    *notify.Notifier
+	Imports   *dbimport.Manager // database dump imports (dbimport.go)
 }
 
 const composeBodyLimit = compose.MaxFileSize*2 + 4096
@@ -50,6 +52,7 @@ func (s *server) p2Routes(r chi.Router) {
 	// Sharing opens the database to every project of the org: owners only.
 	r.With(owner).Put("/services/{service}/org-share", s.putOrgShare)
 	r.Get("/shared-databases", s.listSharedDatabases)
+	s.dbImportRoutes(r)
 	r.Get("/services/{service}/storage", s.getDatabaseStorage)
 	r.With(member).Put("/services/{service}/storage", s.putDatabaseStorage)
 }

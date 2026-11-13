@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/dbimport"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agent/edgelog"
@@ -86,12 +87,20 @@ type dispatcher struct {
 	volumes   *volumeRunner
 	exportSem chan struct{}
 	importSem chan struct{}
+	// dbImport applies database dumps (RunImport); nil: refused.
+	dbImport    DatabaseImporter
+	dbImportSem chan struct{}
 
 	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
 	// for hours and must not hold a command slot. nil: they share cmdSem (tests).
 	jobSem  chan struct{}
 	httpSem chan struct{}
 	jobs    jobTable
+}
+
+// DatabaseImporter runs RunImport (*dbimport.Runner).
+type DatabaseImporter interface {
+	Run(ctx context.Context, req *agentpb.RunImport, open func(context.Context) (dbimport.Source, error), logf dbimport.LogFunc) (*agentpb.ImportResult, error)
 }
 
 type DatabaseBrowser interface {
@@ -172,7 +181,18 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			d.addStream(id, browseCancel)
 		}
 	}
+	// StopStream with the request id stops an import (registered before it waits for a slot,
+	// so a stop that arrives early is not lost). The session's end stops it too.
+	var importCtx context.Context
+	if msg.GetRunImport() != nil {
+		var stop context.CancelFunc
+		importCtx, stop = context.WithCancel(sessCtx)
+		d.addStream(id, stop)
+	}
 	go func() {
+		if importCtx != nil {
+			defer d.removeStream(id)
+		}
 		sem := d.cmdSem
 		ctx := agentCtx
 		if browseCancel != nil {
@@ -191,6 +211,10 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			sem, ctx = d.exportSem, sessCtx
 		case *agentpb.PanelMessage_ImportVolume:
 			sem, ctx = d.importSem, sessCtx
+		case *agentpb.PanelMessage_RunImport:
+			// The dump streams over this session's connection (FetchImport); a reconnect ends
+			// the import instead of splicing two streams. It may run for hours: own slots.
+			sem, ctx = d.dbImportSem, importCtx
 		case *agentpb.PanelMessage_RunJob:
 			if d.jobSem != nil {
 				sem = d.jobSem
@@ -215,7 +239,13 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
-				d.cache.finish(id, entry, &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}, false)
+				res := &agentpb.CommandResult{RequestId: id, Error: "agent shutting down"}
+				if importCtx != nil {
+					res = canceledImport(nil)
+					res.RequestId = id
+				}
+				d.cache.finish(id, entry, res, false)
+				d.result(agentCtx, res)
 				return
 			}
 			defer func() { <-sem }()
@@ -671,6 +701,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_Build:
 		return d.build(ctx, id, c.Build)
+
+	case *agentpb.PanelMessage_RunImport:
+		return d.runImport(ctx, id, c.RunImport)
 
 	case *agentpb.PanelMessage_Backup:
 		req := c.Backup

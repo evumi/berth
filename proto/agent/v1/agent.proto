@@ -22,6 +22,11 @@ service AgentService {
   // the Connect stream's commands and heartbeats.
   rpc SendVolume(stream VolumeChunk) returns (VolumeSendAck);
   rpc ReceiveVolume(ReceiveVolumeRequest) returns (stream VolumeChunk);
+  // Database import (ARCHITECTURE "Database import"): the agent pulls the dump the panel staged
+  // for a RunImport by transfer_id. The client certificate must name the node the transfer was
+  // offered to; a transfer is streamed once. The last chunk has eof and the sha256 of every
+  // data byte. A separate HTTP/2 stream, like the volume transfers.
+  rpc FetchImport(FetchImportRequest) returns (stream VolumeChunk);
 }
 
 // VolumeChunk is a piece of a volume's tar stream. The first message of a SendVolume stream
@@ -35,6 +40,10 @@ message VolumeChunk {
 }
 message VolumeSendAck { int64 size_bytes = 1; }
 message ReceiveVolumeRequest {
+  string transfer_id = 1;
+  string token = 2;
+}
+message FetchImportRequest {
   string transfer_id = 1;
   string token = 2;
 }
@@ -183,6 +192,8 @@ message Hello {
   bool panel_move_in = 77;
   // Understands RunContainer.healthcheck_command and CheckHealth probe "container".
   bool container_healthcheck = 78;
+  // Understands RunImport and FetchImport (database dump import).
+  bool database_import = 79;
 }
 
 message RunningJob {
@@ -379,6 +390,7 @@ message CommandResult {
     StorageReportResult storage_report = 32;
     StorageCleanupResult storage_cleanup = 33;
     VolumeUsageResult volume_usage = 34;
+    ImportResult import = 35;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -450,6 +462,17 @@ message ApplyRoutesResult { string version = 1; bool confirmed = 2; }
 
 message BackupResult { string object_key = 1; int64 size_bytes = 2; }
 
+// ImportResult: bytes received from FetchImport (as staged, possibly compressed), bytes written
+// to the client's stdin after decompression, and the sha256 (hex) of the received bytes.
+message ImportResult {
+  int64 received_bytes = 1;
+  int64 applied_bytes = 2;
+  string sha256 = 3;
+  // A StopStream (or the end of the session) stopped the import and the client is confirmed
+  // gone without having been handed the whole dump. The CommandResult carries ok=false.
+  bool canceled = 4;
+}
+
 message MeshResult { string mesh_ip = 1; bool relayed = 2; }
 
 // EnvProxiesResult answers ApplyEnvProxies. version is the applied one (newer than the request
@@ -477,6 +500,9 @@ enum LogKind {
   LOG_KIND_DEPLOY = 3;
   // Output of a RunJob container (redacted, capped), stream_id = the RunJob request id.
   LOG_KIND_JOB = 4;
+  // Output of a database import client (psql, pg_restore, mysql, mongorestore), redacted and
+  // capped, stream_id = the RunImport request id.
+  LOG_KIND_IMPORT = 5;
 }
 
 message LogChunk {
@@ -590,6 +616,11 @@ message PanelMessage {
     StorageReport storage_report = 58;
     StorageCleanup storage_cleanup = 59;
     VolumeUsage volume_usage = 60;
+    // Database import: the agent pulls the staged dump with FetchImport and applies it with the
+    // database container's own client (version-matched). Output arrives as LOG_KIND_IMPORT.
+    // Never retried after a reconnect (the transfer is single-use); StopStream with this
+    // request id kills the client and the result says whether it ended (ImportResult.canceled).
+    RunImport run_import = 61;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1323,6 +1354,34 @@ message RunBackup {
   map<string, string> db_env = 3; // credentials the dump tool needs (e.g. PGPASSWORD)
   S3Target target = 4;
   string object_key = 5;        // <org>/<service>/<timestamp>.<ext>.gz
+}
+
+// RunImport applies a dump to a database container through the Docker exec API (argv only,
+// stdin = the dump). Credentials arrive in db_env (as RunBackup.db_env) and are never logged or
+// put in argv. Plain SQL for Postgres is wrapped in one transaction that is committed only after
+// the whole stream arrived and its sha256 matched; pg_restore runs with --single-transaction.
+message RunImport {
+  string container_id = 1;
+  string kind = 2;                // postgres | mysql | mongodb
+  map<string, string> db_env = 3;
+  string transfer_id = 4;
+  string token = 5;
+  // pg_plain | pg_custom | pg_tar | mysql_sql | mongo_archive (internal/dbdump)
+  string format = 6;
+  // none | gzip | zstd: what the FetchImport bytes are (the panel unpacks zip itself)
+  string compression = 7;
+  ImportOptions options = 8;
+  int64 size_bytes = 9;           // FetchImport bytes the panel offers
+  int32 timeout_seconds = 10;     // bounds the client inside the container (0: 6 h)
+}
+
+message ImportOptions {
+  bool clean = 1;                 // pg_restore --clean --if-exists; mongorestore --drop
+  bool no_owner = 2;              // pg_restore --no-owner
+  bool no_privileges = 3;         // pg_restore --no-privileges
+  string schema = 4;              // pg_restore --schema (restore only this schema); psql search_path
+  string database = 5;            // target database (default: the service's own)
+  bool disable_foreign_keys = 6;  // mysql: SET FOREIGN_KEY_CHECKS=0 for the import session
 }
 
 message S3Target {

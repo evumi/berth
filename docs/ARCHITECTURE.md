@@ -607,6 +607,13 @@ reuse; there is no VACUUM.
   (an unknown instance removal is dropped: the agent's Hello reconciliation covers it). `use_runsc` on a node without runsc is an error, never a
   silent fallback. A duplicate `request_id` while running waits for the same result; a command
   cut short by a disconnect is not cached.
+  `RunImport` ("Database import") answers `ImportResult{received_bytes, applied_bytes, sha256}`
+  after streaming `LogChunk{kind: IMPORT}` with `eof`; the dump itself arrives over the separate
+  `FetchImport` RPC. Agents without `Hello.database_import` are never sent one. `RunImport` is
+  never replayed after a reconnect (its transfer is single-use and the first attempt may have
+  applied the dump): the registry answers "outcome unknown", as for `DatabaseQuery`. A
+  `StopStream` with its request id (or the end of the session) kills the client; the result then
+  carries `ImportResult.canceled` once the client is confirmed gone.
 - **Mesh join (P1)**: after a node's Hello the panel checks the Hello `backend_ip` against
   Headscale's node list. If it is not one of the node's tailnet addresses (and Hello says
   `tun`), the panel creates a one-time pre-auth key (10 min, `reusable=false`, tagged
@@ -1032,7 +1039,9 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
   panel domain in its `system_settings` table), `master.key`, `ca/`,
   `agent-binaries/` (served at `/downloads/` unless `--agent-binaries` names another directory),
   `updates/` (`pending.json`, `last-result.json`, the staged release, `agents-prev/`; §19) and
-  `backups/pre-<tag>-<ts>.db` (the newest 3 pre-upgrade database copies).
+  `backups/pre-<tag>-<ts>.db` (the newest 3 pre-upgrade database copies) and `imports/<org>/`
+  (staged database dumps, 0700/0600, deleted when the import ends; `--import-dir` moves them;
+  not part of the recovery archive).
 - Agent: `--data-dir` (default `./.berth/agent`): `node.json` (id, cert, key, ca; 0600),
   `traefik/dynamic/` (0700, files 0600), `traefik/routes-state.json` (last applied version),
   `envproxies-state.json` (last applied `ApplyEnvProxies`, restored at start; 0600),
@@ -4517,6 +4526,65 @@ local adapters default to WAL/FULL. Workers use the libSQL adapter; the Bun adap
 processes outside Berth. Collections are query namespaces, not tenant ACLs. Existing project KV,
 Cron, Queues/Alarms and S3 integrations remain unchanged.
 
+
+## Database import
+
+Loading a dump into a PostgreSQL, MySQL or MongoDB service (`internal/panel/dbimport`,
+`internal/agent/dbimport`, `internal/dbdump`; API in docs/API.md "Database imports").
+
+```
+browser ──PUT chunks──▶ panel staging file ◀──GET (guarded)── URL source
+                          <data-dir>/imports/<org>/<import>.dump
+                          inspect: compression, format, versions → pre-flight
+start ─▶ [backup first: backups.Run, wait for succeeded]
+       ─▶ OfferImport(node, open file) ─▶ RunImport{transfer_id, token, format, ...} ─▶ agent
+agent ──FetchImport(transfer_id, token)──▶ panel streams the staged bytes (1 MiB chunks, sha256)
+agent: decompress (gzip/zstd) ─▶ docker exec -i <db container> timeout -s KILL N <client> (stdin)
+agent ──LogChunk{IMPORT} (redacted, capped)──▶ panel log tail ─▶ GET import (polled by the UI)
+```
+
+- **Staging.** Uploads are appended at an explicit offset (resumable, idempotent per chunk); a
+  URL is fetched by the panel with no proxy, the dial guard `outbound.PublicGuard` on every
+  connection (private, CGNAT/mesh, link-local/metadata, reserved and panel-host addresses are
+  refused after DNS, so rebinding does not help), redirects re-checked and capped, and the
+  optional auth header held in memory for that download only (dropped on a cross-host redirect,
+  never stored, logged or audited). The history keeps the URL without query or user info. Files
+  sit under the data directory but outside the recovery archive's allowlist; the janitor removes
+  orphans, fails imports a restart interrupted (downloads, runs; uploads resume) and discards
+  unstarted ones after 24 h. One unfinished import per database (a partial unique index, and a
+  manager lock around the check) plus three limits bound the disk, since staging shares it with
+  the panel's database: a per-org quota, a panel-wide cap, and a free-space floor
+  (`--import-org-max-bytes`, `--import-total-max-bytes`, `--import-min-free-bytes`). Usage is the
+  staged files plus what declared or announced sizes will still write; it is checked at create,
+  on every upload chunk (free space) and every 64 MiB of a download. The URL guard's "panel host"
+  includes the configured public IP, which cloud NAT keeps off every interface. A zip's central
+  directory is checked (entries, size, position) before `archive/zip` allocates it.
+- **Stopping.** Cancel before `RunImport` is sent cancels the run (a backup wait ends). After,
+  the panel sends `StopStream` and the import stays `running` (phase `canceling`), the database
+  locked, until the agent answers: the agent closes the client's stdin without the plain-SQL
+  `COMMIT`, sends SIGKILL to the exec process and its descendants in the container's cgroup
+  (`docker.KillExecTree`; Docker has no exec kill API), and waits until Docker reports the exec
+  ended. Without host PID visibility (gVisor) the kill fails and the in-container `timeout(1)` is
+  the bound. A client that already applied the whole dump and exits 0 is reported as succeeded;
+  one whose end cannot be confirmed, or a lost session after dump bytes were delivered, is
+  recorded as failed with "outcome unknown", never as canceled.
+- **Version match without node tools.** The client runs inside the database container itself
+  (the primary, `databases.MemberInstance`), through the Docker exec API with an argv slice and
+  stdin attached; credentials go through the exec environment (`PGPASSWORD`, `MYSQL_PWD`) or a
+  0600 file (`mongorestore --config`), user-chosen names are validated identifiers that cannot
+  turn into libpq connection strings, and `--` precedes the MySQL database positional.
+  `timeout(1)` bounds the client even if the agent goes away.
+- **Atomicity.** Plain SQL for psql is wrapped in `BEGIN;` … `COMMIT;` by the agent, and the
+  `COMMIT` is written only after `FetchImport` ended with a matching SHA-256 and the decompressor
+  saw a clean end; a cut stream closes stdin without it and the server rolls back.
+  `pg_restore` runs with `--single-transaction`. MySQL (DDL autocommits) and MongoDB cannot be
+  atomic: the UI says so and offers the backup first.
+- **Engines plug in** through `dbimport.Importer` (agent: argv and stdin framing per kind) and
+  `dbdump.Formats` (panel: which formats a kind takes, detection). Redis RDB, `pg_dump -Fd` and
+  `mongodump --gzip` are recognized or documented but not importable yet.
+- **Redaction.** Client output passes the agent's redactor (credential values and their encoded
+  forms) before it leaves the node; the panel scrubs the command's credentials and token again
+  before storing the error or the 64 KiB log tail.
 
 ## Native database workbench execution
 

@@ -1829,6 +1829,60 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 | GET | `/orgs/{org}/backup-target` | the same view, 404 when none |
 | DELETE | `/orgs/{org}/backup-target` | owner |
 
+### Database imports
+
+Loading a dump into a PostgreSQL, MySQL or MongoDB service (the data page's **Import**;
+ARCHITECTURE "Database import"). An import is staged on the panel's disk, inspected, then applied
+on the node of the database's primary by the database container's own client, so the client
+version always matches the server and the database is never exposed. Staging and running write
+to the database, so they are for owners (like SQL writes); members read the history. One
+unfinished import per database service (enforced by a unique index); a staged import nobody
+starts is discarded after 24 h.
+
+Staging shares the panel's disk with its database, so it is bounded: an organization's
+unfinished imports may hold `--import-org-max-bytes` (default 100 GiB), all organizations together
+`--import-total-max-bytes` (default 200 GiB), and staging never leaves less than
+`--import-min-free-bytes` (default 10 GiB) free on the staging disk. An upload counts its
+declared `size_bytes` from the create on; a download counts its announced length, or its bytes
+so far (re-checked every 64 MiB). Refusals are 422 with `import_quota_exceeded` (the org's
+quota), `import_staging_full` (the panel cap) or `insufficient_storage` (free space), at create,
+on an upload chunk (the upload can resume once there is room) or as a failed download.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/services/{service}/imports?limit=` | member; newest first, default 20: `{items: [import]}` |
+| POST | `/orgs/{org}/services/{service}/imports` | owner: `{environment_id?, source: upload\|url, filename?, size_bytes?, url?, header_name?, header_value?}` → 201 import. `upload`: `size_bytes` 1..`--import-max-bytes` (default 50 GiB, else 422 `too_large`), status `uploading`. `url`: http(s) without user info, fetched by the panel in the background (status `downloading`); the panel's configured public IP counts as its own address; `header_value` (with `header_name`, default `Authorization`) is sent with the first request only, dropped on a redirect to another host, and never stored, logged, audited or returned. A URL whose host resolves to a loopback, private, CGNAT/mesh, link-local/metadata, reserved or panel-host address is 422 `url_not_allowed`, checked before staging and again on every connection and redirect (at most 5; https never redirects to http); `--import-allow-private` lifts this for development. 409 while another import of the service is unfinished; 422 `kind_unsupported` for Redis, libSQL and DuckDB; 422 staging limits above |
+| GET | `/orgs/{org}/services/{service}/imports/{import}` | member, no-store: the import with live `progress` |
+| PUT | `/orgs/{org}/services/{service}/imports/{import}/content?offset=` | owner; raw bytes (at most 16 MiB per request) appended at `offset`. A chunk at another offset is 409 `upload_offset` ("resume at byte N"): read the import and continue at `progress.received_bytes`, which survives a panel restart. More bytes than `size_bytes` is 422. The last chunk inspects the file and the import becomes `ready` (or `failed` for an unreadable archive) |
+| POST | `/orgs/{org}/services/{service}/imports/{import}/start` | owner: `{format?, options: {clean?, no_owner?, no_privileges?, schema?, database?, disable_foreign_keys?, backup_first?}}` → 202 import (`running`). `format` overrides the detected one (`formats` lists what the database takes). `clean`, `no_owner`, `no_privileges`, `schema` (restore only that schema) apply to `pg_custom`/`pg_tar`; `clean` also to MongoDB (`--drop`); `disable_foreign_keys` to MySQL; `database` (default the service's own) to PostgreSQL and MySQL. Anything else is 422. `backup_first` runs a backup (trigger `import`) and applies the dump only after it succeeded; 422 without a backup target. 422 `not_running` without a running primary, 422 `agent_outdated` when the node's agent predates imports, 409 unless `ready` |
+| POST | `/orgs/{org}/services/{service}/imports/{import}/cancel` | owner: discards a staged import (status `canceled`, the file is deleted) or stops a running one. A running import answers 200 still `running` with `progress.phase: canceling`: the node kills the database client, and the import becomes `canceled` only once the agent confirms the client is gone (until then the database stays locked to other imports). A stopped PostgreSQL import rolls back; MySQL and MongoDB keep what was applied, which `error` says. If the client finished before the stop reached it, the import is `succeeded` and `log` says so. 422 `node_unreachable` when the stop cannot reach the node (retry); 409 once it ended |
+
+Import: `{id, service_id, environment_id, status: uploading|downloading|ready|running|succeeded|failed|canceled,
+source, filename, source_url?, size_bytes, format?, preflight: {detected_format?, compression?,
+inner_name?, source_version?, server_version?, flavor?, database?, notes?, warnings?}, options,
+backup_id?, applied_bytes?, error?, log?, created_by, started_by?, created_at, started_at?,
+finished_at?, formats, progress?: {phase: upload|download|backup|import|canceling, received_bytes,
+delivered_bytes, total_bytes}}`. `source_url` keeps scheme, host and path only (no query, which
+often carries a signature). `log` is the client's redacted output (last 64 KiB; live while
+running). Formats: `pg_plain` (`pg_dump -Fp`, applied by `psql` in one transaction that commits
+only after the whole stream arrived with a matching SHA-256), `pg_custom` / `pg_tar` (`-Fc` /
+`-Ft`, `pg_restore --single-transaction --exit-on-error`), `mysql_sql` (`mysqldump` or
+`mariadb-dump`, `mysql`), `mongo_archive` (`mongodump --archive`, `mongorestore --archive`).
+Compression is detected from magic bytes: gzip and zstd travel compressed to the node and are
+decompressed there; a zip must hold exactly one dump file, which the panel unpacks (a gzip or
+zstd file inside it stays compressed for the node: `compression` reads `zip+gzip`; a zip inside a
+zip is refused). A zip's central directory must be small (at most 1000 entries, 1 MiB) and at
+its end. An import whose node disconnected after it received dump bytes is `failed` with "the
+outcome of the import is unknown": RunImport is never replayed, so check the database first. Detection
+reads the first 64 KiB (decompressed) and uses the file name only to break ties. Warnings:
+`newer_major` (the dump's server version is a newer release line than the database's),
+`unknown_format`, `other_engine`, `mariadb_dump`. Notes: `creates_database` (the dump switches
+databases itself, so `database` may not apply), `has_transactions` (plain SQL with its own
+BEGIN/COMMIT). Audit: `database.import.create` `{import_id, source, filename, url, size_bytes,
+auth_header: bool}`, `database.import.start` `{import_id, filename, format, environment_id,
+options, backup_id}`, `database.import.cancel`. Not yet supported: `pg_dump -Fd` directories,
+Redis RDB/AOF, `mongodump --gzip` archives.
+
 ### Database versions, custom images and volume size
 
 - **Versions.** Each kind has a curated catalog (internal/panel/databases/catalog.go): PostgreSQL

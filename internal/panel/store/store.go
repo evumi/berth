@@ -526,6 +526,8 @@ type OrgStore interface {
 
 	// P2: backups, database links, notifications (data.go).
 	DataStore
+	// Database dump import history (dbimport.go).
+	DatabaseImportStore
 	// Project config documents, versions and tokens (config.go).
 	ConfigStore
 	// Project capabilities and the project's Valkey (capabilities.go).

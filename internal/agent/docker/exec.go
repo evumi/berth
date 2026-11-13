@@ -267,3 +267,86 @@ func inContainer(procRoot string, pid int, containerID string) bool {
 	}
 	return false
 }
+
+// ExecInspector is the part of the moby client KillExecTree needs.
+type ExecInspector interface {
+	ExecInspect(ctx context.Context, id string, opts client.ExecInspectOptions) (client.ExecInspectResult, error)
+}
+
+// KillExecTree sends SIGKILL to a (non-TTY) exec process and its descendants that are still in
+// the container's cgroup. A non-TTY exec is not a session leader, so the tree is followed by
+// parent PID instead of the session. Same limits as Signal: it needs the host PID namespace
+// and fails when the runtime hides the PID (gVisor). 0, nil: the exec already ended.
+func KillExecTree(ctx context.Context, cli ExecInspector, execID, containerID string) (int, error) {
+	in, err := cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !in.Running || in.PID <= 1 {
+		return 0, nil
+	}
+	return signalTree("/proc", in.PID, containerID, syscall.SIGKILL, syscall.Kill)
+}
+
+// signalTree signals root and every descendant whose cgroup names the container. The tree is
+// collected before the first signal, so a child reparented by its parent's death is still hit.
+func signalTree(procRoot string, root int, containerID string, sig syscall.Signal, kill func(int, syscall.Signal) error) (int, error) {
+	if containerID == "" || !inContainer(procRoot, root, containerID) {
+		return 0, errors.New("exec process is not visible from the host")
+	}
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return 0, err
+	}
+	children := map[int][]int{}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || pid == root {
+			continue
+		}
+		if ppid, ok := parentID(procRoot, pid); ok {
+			children[ppid] = append(children[ppid], pid)
+		}
+	}
+	tree := []int{root}
+	for i := 0; i < len(tree) && len(tree) < 4096; i++ {
+		tree = append(tree, children[tree[i]]...)
+	}
+	n := 0
+	var firstErr error
+	for _, pid := range tree {
+		if !inContainer(procRoot, pid, containerID) {
+			continue
+		}
+		if err := kill(pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		n++
+	}
+	return n, firstErr
+}
+
+// parentID reads field 4 (ppid) of /proc/<pid>/stat.
+func parentID(procRoot string, pid int) (int, bool) {
+	b, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, false
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, false
+	}
+	f := strings.Fields(s[i+1:])
+	if len(f) < 2 {
+		return 0, false
+	}
+	ppid, err := strconv.Atoi(f[1])
+	return ppid, err == nil
+}

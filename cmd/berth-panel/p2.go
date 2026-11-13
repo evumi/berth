@@ -15,6 +15,7 @@ import (
 	"github.com/evumi/berth/internal/panel/api"
 	"github.com/evumi/berth/internal/panel/backups"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbimport"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/notify"
@@ -67,6 +68,7 @@ type p2 struct {
 	dbs     *databases.Manager
 	notify  *notify.Notifier
 	backups *backups.Manager
+	imports *dbimport.Manager // set by main (dbimport.go); nil: imports answer 503
 }
 
 type agentSender interface {
@@ -94,12 +96,15 @@ func (p *p2) deployHooks() deploy.Hooks {
 }
 
 func (p *p2) apiDeps() api.P2Deps {
-	return api.P2Deps{Databases: p.dbs, Backups: p.backups, Notify: p.notify}
+	return api.P2Deps{Databases: p.dbs, Backups: p.backups, Notify: p.notify, Imports: p.imports}
 }
 
 func (p *p2) run(ctx context.Context) {
 	go p.notify.Run(ctx, 0, 0)
 	go p.backups.Schedule(ctx, 0)
+	if p.imports != nil {
+		go p.imports.Run(ctx, 0)
+	}
 }
 
 // ---- end P2 ----

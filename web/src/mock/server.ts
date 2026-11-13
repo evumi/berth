@@ -1,6 +1,7 @@
 import { analyticsEnabled, installAnalyticsMock, setAnalytics } from './analytics'
 import { installGeoMock } from './geo'
 import { installTransferMock } from './transfer'
+import { installDbImportMock } from './db-import'
 import { installEdgeCacheMock } from './edge-cache'
 import { installEdgeOverviewMock } from './edge-overview'
 import { installWAFMock } from './waf'
@@ -128,6 +129,7 @@ installSecurityMock({
 })
 installGeoMock(on, flag)
 installTransferMock(on)
+installDbImportMock(on, json, err)
 installEdgeCacheMock(on, () => platformAdmin)
 installEdgeOverviewMock(on, () => platformAdmin)
 installWAFMock(on, flag)
