@@ -181,9 +181,14 @@ func TestPanelOutageIsLogged(t *testing.T) {
 	stop := servePanelOn(t, p, ln)
 	logs := &syncBuffer{}
 	enrolledAgent(t, p, addr, Config{ReconnectMin: 20 * time.Millisecond, ReconnectMax: time.Second, DialBudget: 200 * time.Millisecond,
-		Logger: slog.New(slog.NewTextHandler(logs, nil))}, nil)
+		Logger: slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))}, nil)
 	waitHello(t, p, 10*time.Second)
 	ack(t, <-p.sessions)
+	// The ack is handled asynchronously: ending the stream before the agent adopted it would log
+	// adopted=false.
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !strings.Contains(logs.String(), "panel adopted the stream"); {
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	stop()
 	time.Sleep(time.Second)
