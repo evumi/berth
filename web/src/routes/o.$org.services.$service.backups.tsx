@@ -2,12 +2,13 @@ import * as React from 'react'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArchiveRestore, CalendarClock, ChevronDown, DatabaseBackup, HardDriveUpload } from 'lucide-react'
+import { BackupSchedulePicker, ScheduleActions } from '@/components/backup-schedule'
+import { clean, defaultSchedule, describeSchedule, sameSchedule } from '@/lib/backup-schedule'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Backup, BackupStatus, DatabaseKind } from '@/lib/types'
+import type { Backup, BackupSchedule, BackupStatus, DatabaseKind, DatabaseView } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
-import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono } from '@/components/common'
@@ -18,7 +19,6 @@ import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
-import { NativeSelect } from '@/components/ui/input'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
@@ -34,11 +34,14 @@ const tone: Record<BackupStatus, StatusTone> = {
   expired: 'idle',
 }
 
-/** "03:00 UTC (11:00 here)" so a person in UTC+8 knows when it actually runs. */
-function hourLabel(t: Messages, h: number, lang: 'zh' | 'en') {
-  const d = new Date(Date.UTC(2000, 0, 1, h))
-  const local = d.toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
-  return t.backups.hourLabel(`${String(h).padStart(2, '0')}:00`, local)
+/** The stored schedule; views from before backup_schedule existed map the legacy hour. */
+function storedSchedule(v: DatabaseView | undefined): BackupSchedule {
+  if (v?.backup_schedule) {
+    const { next_runs: _n, default_timezone: _d, ...s } = v.backup_schedule
+    return { ...s, retention: s.retention ?? {} }
+  }
+  const h = v?.backup_hour ?? -1
+  return { ...defaultSchedule(h >= 0), hour: h >= 0 ? h : 3, timezone: 'UTC' }
 }
 
 function BackupFile({ backup }: { backup: Backup }) {
@@ -78,11 +81,14 @@ function BackupsTab() {
     },
     onError: (e) => toastError(t, e),
   })
+  const stored = React.useMemo(() => storedSchedule(links.data), [links.data])
+  const [draft, setDraft] = React.useState<BackupSchedule>(stored)
+  React.useEffect(() => setDraft(stored), [stored])
   const schedule = useMutation({
-    mutationFn: (hour: number) => api.putBackupSchedule(org, svc.id, hour),
+    mutationFn: (s: BackupSchedule) => api.putBackupSchedule(org, svc.id, clean(s)),
     onSuccess: (r) => {
-      qc.setQueryData(qk.links(org, svc.id), (old: typeof links.data) => (old ? { ...old, backup_hour: r.hour } : old))
-      toast(r.hour < 0 ? t.backups.scheduleOff : t.backups.scheduleSaved(hourLabel(t, r.hour, lang)))
+      qc.setQueryData(qk.links(org, svc.id), (old: typeof links.data) => (old ? { ...old, backup_hour: r.hour, backup_schedule: r.schedule } : old))
+      toast(r.schedule.enabled ? t.backups.sched.saved(describeSchedule(t, lang, r.schedule, r.schedule.timezone)) : t.backups.scheduleOff)
     },
     onError: (e) => toastError(t, e),
   })
@@ -125,7 +131,6 @@ function BackupsTab() {
   if (!isDb) return <EmptyState icon={DatabaseBackup} title={t.db.notDatabase} />
   if (backups.isError) return <ErrorState error={backups.error} onRetry={() => backups.refetch()} />
 
-  const hour = links.data?.backup_hour ?? -1
   const noTarget = target.isSuccess && !target.data
   const running = backups.data?.items.some((b) => b.status === 'running')
 
@@ -162,30 +167,24 @@ function BackupsTab() {
             )
           }
         />
-        <div className="mx-5 mt-4 flex flex-col gap-2 rounded-lg border border-border-light bg-fill-weak p-3 sm:flex-row sm:items-center sm:justify-between">
+        <section className="mx-5 mt-4 flex flex-col gap-4 rounded-lg border border-border-light p-4" aria-labelledby="backup-schedule-title">
           <div className="flex min-w-0 items-start gap-2.5">
             <CalendarClock className="mt-0.5 size-4 shrink-0 text-description" />
             <div className="min-w-0">
-              <div className="text-base font-medium text-title">{t.backups.schedule}</div>
-              <p className="font-desc text-xs text-description">{t.backups.scheduleHint}</p>
+              <h3 id="backup-schedule-title" className="text-base font-medium text-title">{t.backups.sched.title}</h3>
+              <p className="font-desc text-xs text-description">{t.backups.sched.hint}</p>
             </div>
           </div>
-          <NativeSelect
-            aria-label={t.backups.schedule}
-            value={String(hour)}
+          <BackupSchedulePicker
+            org={org}
+            value={draft}
+            onChange={setDraft}
             disabled={!canWrite || links.isPending || schedule.isPending}
-            onChange={(e) => schedule.mutate(Number(e.target.value))}
-            inputSize="md"
-            className="sm:w-72"
-          >
-            <option value="-1">{t.backups.scheduleNone}</option>
-            {Array.from({ length: 24 }, (_, h) => (
-              <option key={h} value={h}>
-                {t.backups.daily(hourLabel(t, h, lang))}
-              </option>
-            ))}
-          </NativeSelect>
-        </div>
+            saved={links.data?.backup_schedule}
+            targetRetentionDays={target.data?.retention_days}
+          />
+          <ScheduleActions dirty={canWrite && !sameSchedule(draft, stored)} saving={schedule.isPending} onSave={() => schedule.mutate(draft)} onReset={() => setDraft(stored)} />
+        </section>
         {backups.isPending ? (
           <TableSkeleton rows={3} cols={4} />
         ) : backups.data.items.length === 0 ? (

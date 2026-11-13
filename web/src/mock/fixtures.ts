@@ -913,6 +913,7 @@ export const templates: Template[] = [
 
 export const links: Record<string, string[]> = { svc_pg: ['svc_api'] }
 export const backupHours: Record<string, number> = { svc_pg: 3 }
+export const backupSchedules: Record<string, import('@/lib/types').BackupSchedule> = {}
 
 /** Database external access (production only), as stored by the panel. */
 export interface ExternalRow {

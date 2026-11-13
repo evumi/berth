@@ -696,8 +696,11 @@ for (const [vp, size] of Object.entries(viewports)) {
         if (darkOnly) return
         await page.getByRole('button', { name: '立即备份' }).click()
         await expect(page.getByText('进行中')).toBeVisible()
-        await selectOption(page.getByLabel('每日自动备份'), '5')
-        expect((await mockRequest(page, 'PUT', /\/backup-schedule$/)).body).toEqual({ hour: 5 })
+        // The stored legacy hour shows as daily 03:00 UTC; moving it to 05:00 saves the whole schedule.
+        await expect(page.getByLabel('按计划自动备份')).toBeChecked()
+        await page.getByLabel('时间', { exact: true }).fill('05:00')
+        await page.getByRole('button', { name: '保存计划' }).click()
+        expect((await mockRequest(page, 'PUT', /\/backup-schedule$/)).body).toEqual({ enabled: true, frequency: 'daily', hour: 5, minute: 0, timezone: 'UTC', retention: {} })
       })
 
       test('database external access', async ({ page }) => {

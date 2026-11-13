@@ -145,14 +145,18 @@ func (o *orgStore) Backups(ctx context.Context, serviceID string, limit int) ([]
 }
 
 func (o *orgStore) SetBackupSchedule(ctx context.Context, serviceID string, hour int) error {
+	return o.PutBackupSchedule(ctx, serviceID, hour, "")
+}
+
+func (o *orgStore) PutBackupSchedule(ctx context.Context, serviceID string, hour int, spec string) error {
 	defer o.lock()()
-	if hour < -1 || hour > 23 {
-		return fmt.Errorf("backup hour: %w", core.ErrInvalid)
+	if hour < -1 || hour > 23 || len(spec) > 4096 {
+		return fmt.Errorf("backup schedule: %w", core.ErrInvalid)
 	}
 	if _, err := o.svc(serviceID); err != nil {
 		return err
 	}
-	o.s.tables().schedules[serviceID] = &store.BackupSchedule{OrgID: o.org, ServiceID: serviceID, Hour: hour}
+	o.s.tables().schedules[serviceID] = &store.BackupSchedule{OrgID: o.org, ServiceID: serviceID, Hour: hour, Spec: spec}
 	return nil
 }
 

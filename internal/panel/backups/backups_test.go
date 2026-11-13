@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -352,4 +353,132 @@ func TestRunOnReplica(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestScheduleWeeklyInTimezone(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t)
+	e.live(t)
+	// 2026-10-26 is a Monday. 03:00 in Shanghai is 19:00 UTC on Sunday the 25th.
+	sh := mustLoc(t, "Asia/Shanghai")
+	if _, err := SaveSchedule(ctx, e.ms.Org(e.org), e.db.ID, Schedule{Enabled: true, Frequency: FreqWeekly, Weekdays: []int{1}, Hour: 9, Timezone: "Asia/Shanghai"}); err != nil {
+		t.Fatal(err)
+	}
+	steps := []struct {
+		at   time.Time
+		runs int
+	}{
+		{time.Date(2026, 10, 26, 8, 59, 0, 0, sh), 0},
+		{time.Date(2026, 10, 26, 9, 0, 0, 0, sh), 1},
+		{time.Date(2026, 10, 26, 9, 1, 0, 0, sh), 1},
+		{time.Date(2026, 10, 26, 23, 59, 0, 0, sh), 1},
+		{time.Date(2026, 10, 27, 9, 0, 0, 0, sh), 1}, // Tuesday
+		{time.Date(2026, 11, 2, 9, 5, 0, 0, sh), 2},  // next Monday
+	}
+	for _, s := range steps {
+		e.now = s.at
+		e.m.Tick(ctx)
+		e.m.Wait()
+		if len(e.agents.cmds) != s.runs {
+			t.Fatalf("at %v: runs = %d, want %d", s.at, len(e.agents.cmds), s.runs)
+		}
+	}
+}
+
+func TestScheduleHourly(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t)
+	e.live(t)
+	if _, err := SaveSchedule(ctx, e.ms.Org(e.org), e.db.ID, Schedule{Enabled: true, Frequency: FreqHourly, EveryHours: 2, Minute: 0}); err != nil {
+		t.Fatal(err)
+	}
+	// 03:30 → slot 02:00 due now; 03:45 nothing new; 04:00 → slot 04:00.
+	for i, want := range []int{1, 1, 2} {
+		e.m.Tick(ctx)
+		e.m.Wait()
+		if len(e.agents.cmds) != want {
+			t.Fatalf("tick %d at %v: runs = %d, want %d", i, e.now, len(e.agents.cmds), want)
+		}
+		e.now = e.now.Add(15 * time.Minute)
+		if i == 1 {
+			e.now = e.now.Add(15 * time.Minute)
+		}
+	}
+}
+
+func TestScheduleDisabledKeepsSpec(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t)
+	e.live(t)
+	os := e.ms.Org(e.org)
+	if _, err := SaveSchedule(ctx, os, e.db.ID, Schedule{Enabled: false, Frequency: FreqDaily, Hour: 1}); err != nil {
+		t.Fatal(err)
+	}
+	e.m.Tick(ctx)
+	e.m.Wait()
+	if len(e.agents.cmds) != 0 {
+		t.Fatal("a disabled schedule ran")
+	}
+	s, err := LoadSchedule(ctx, os, e.db.ID)
+	if err != nil || s.Enabled || s.Hour != 1 {
+		t.Fatalf("loaded %+v %v", s, err)
+	}
+}
+
+func TestRetentionFromSchedule(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	e.target(t) // target: 7 days
+	e.live(t)
+	prefix := "berth/" + e.org + "/" + e.db.ID + "/" + e.prod.ID + "/"
+	old := func(days int) Object {
+		at := e.now.Add(-time.Duration(days) * 24 * time.Hour)
+		return Object{Key: prefix + at.Format(time.RFC3339) + ".sql.gz", LastModified: at}
+	}
+	cases := []struct {
+		name    string
+		keep    Retention
+		removed []int // ages in days of the removed objects
+	}{
+		{"target default (7 days)", Retention{}, []int{8, 40}},
+		{"keep last 2", Retention{KeepLast: 2}, []int{8, 40}},
+		{"keep last 1", Retention{KeepLast: 1}, []int{3, 8, 40}},
+		{"keep 1 week", Retention{KeepFor: 1, Unit: UnitWeeks}, []int{8, 40}},
+		{"keep 1 month", Retention{KeepFor: 1, Unit: UnitMonths}, []int{40}},
+		{"keep 2 days", Retention{KeepFor: 2, Unit: UnitDays}, []int{3, 8, 40}},
+		{"exactly at the cutoff is kept", Retention{KeepFor: 3, Unit: UnitDays}, []int{8, 40}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := SaveSchedule(ctx, e.ms.Org(e.org), e.db.ID, Schedule{Enabled: true, Frequency: FreqDaily, Hour: 3, Retention: c.keep}); err != nil {
+				t.Fatal(err)
+			}
+			e.s3.objs = []Object{old(1), old(3), old(8), old(40), {Key: prefix + "notes.txt", LastModified: e.now.Add(-90 * 24 * time.Hour)}}
+			e.s3.removed = nil
+			if err := e.m.retain(ctx, e.org, e.db.ID, e.prod, mustTarget(t, e), ""); err != nil {
+				t.Fatal(err)
+			}
+			var want []string
+			for _, d := range c.removed {
+				want = append(want, old(d).Key)
+			}
+			slices.Sort(want)
+			got := slices.Sorted(slices.Values(e.s3.removed))
+			if !slices.Equal(got, want) {
+				t.Fatalf("removed %v\nwant %v", got, want)
+			}
+		})
+	}
+}
+
+func mustTarget(t *testing.T, e *env) *store.BackupTarget {
+	t.Helper()
+	bt, err := e.ms.Org(e.org).BackupTarget(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bt
 }

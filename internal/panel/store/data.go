@@ -50,11 +50,14 @@ type Backup struct {
 	FinishedAt    time.Time    `json:"finished_at,omitempty"`
 }
 
-// BackupSchedule is the daily backup hour (UTC) of one database service. Hour -1 disables it.
+// BackupSchedule is the backup schedule of one database service. Hour -1 disables it. Spec is
+// the JSON schedule (backups.Schedule); empty on rows from before it existed, which mean daily
+// at Hour:00 UTC.
 type BackupSchedule struct {
 	OrgID     string `json:"-"`
 	ServiceID string `json:"service_id"`
 	Hour      int    `json:"hour"`
+	Spec      string `json:"-"`
 }
 
 // ServiceLink says that ServiceID receives the connection URL of DatabaseID as a variable.
@@ -222,7 +225,10 @@ type DataStore interface {
 	// Backups lists a service's backups, newest first.
 	Backups(ctx context.Context, serviceID string, limit int) ([]Backup, error)
 
+	// SetBackupSchedule sets a daily schedule at hour:00 UTC (-1 off) and clears the spec.
 	SetBackupSchedule(ctx context.Context, serviceID string, hour int) error
+	// PutBackupSchedule stores hour (-1 off, else 0-23) and the JSON spec (at most 4 KiB).
+	PutBackupSchedule(ctx context.Context, serviceID string, hour int, spec string) error
 	// BackupScheduleOf returns the service's schedule, ErrNotFound when none is set.
 	BackupScheduleOf(ctx context.Context, serviceID string) (*BackupSchedule, error)
 

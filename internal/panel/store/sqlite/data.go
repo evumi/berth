@@ -141,23 +141,27 @@ func (s *orgStore) Backups(ctx context.Context, serviceID string, limit int) ([]
 // ---- schedules ----
 
 func (s *orgStore) SetBackupSchedule(ctx context.Context, serviceID string, hour int) error {
-	if hour < -1 || hour > 23 {
-		return fmt.Errorf("backup hour: %w", core.ErrInvalid)
+	return s.PutBackupSchedule(ctx, serviceID, hour, "")
+}
+
+func (s *orgStore) PutBackupSchedule(ctx context.Context, serviceID string, hour int, spec string) error {
+	if hour < -1 || hour > 23 || len(spec) > 4096 {
+		return fmt.Errorf("backup schedule: %w", core.ErrInvalid)
 	}
 	return s.tx(ctx, func(x *orgStore) error {
 		if _, err := x.Service(ctx, serviceID); err != nil {
 			return err
 		}
-		_, err := x.d.q.ExecContext(ctx, `INSERT INTO backup_schedules(service_id, org_id, hour) VALUES (?,?,?)
-			ON CONFLICT(service_id) DO UPDATE SET hour = excluded.hour`, serviceID, x.org, hour)
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO backup_schedules(service_id, org_id, hour, spec) VALUES (?,?,?,?)
+			ON CONFLICT(service_id) DO UPDATE SET hour = excluded.hour, spec = excluded.spec`, serviceID, x.org, hour, spec)
 		return mapErr(err, "backup schedule")
 	})
 }
 
 func (s *orgStore) BackupScheduleOf(ctx context.Context, serviceID string) (*store.BackupSchedule, error) {
 	var b store.BackupSchedule
-	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, service_id, hour FROM backup_schedules WHERE org_id = ? AND service_id = ?`, s.org, serviceID).
-		Scan(&b.OrgID, &b.ServiceID, &b.Hour)
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, service_id, hour, spec FROM backup_schedules WHERE org_id = ? AND service_id = ?`, s.org, serviceID).
+		Scan(&b.OrgID, &b.ServiceID, &b.Hour, &b.Spec)
 	if err != nil {
 		return nil, mapErr(err, "backup schedule")
 	}
@@ -165,7 +169,7 @@ func (s *orgStore) BackupScheduleOf(ctx context.Context, serviceID string) (*sto
 }
 
 func (s *systemStore) BackupSchedules(ctx context.Context) ([]store.BackupSchedule, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, service_id, hour FROM backup_schedules WHERE hour >= 0 ORDER BY org_id, service_id`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, service_id, hour, spec FROM backup_schedules WHERE hour >= 0 ORDER BY org_id, service_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +177,7 @@ func (s *systemStore) BackupSchedules(ctx context.Context) ([]store.BackupSchedu
 	var out []store.BackupSchedule
 	for rows.Next() {
 		var b store.BackupSchedule
-		if err := rows.Scan(&b.OrgID, &b.ServiceID, &b.Hour); err != nil {
+		if err := rows.Scan(&b.OrgID, &b.ServiceID, &b.Hour, &b.Spec); err != nil {
 			return nil, err
 		}
 		out = append(out, b)

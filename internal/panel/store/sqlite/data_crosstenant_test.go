@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -99,6 +100,7 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 			}
 		},
 		"SetBackupSchedule": func(t *testing.T) { notFound(t, sb.SetBackupSchedule(ctx, fa.db.ID, 5)) },
+		"PutBackupSchedule": func(t *testing.T) { notFound(t, sb.PutBackupSchedule(ctx, fa.db.ID, 5, `{"frequency":"hourly"}`)) },
 		"BackupScheduleOf": func(t *testing.T) {
 			_, err := sb.BackupScheduleOf(ctx, fa.db.ID)
 			notFound(t, err)
@@ -232,7 +234,7 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 		}
 		sc, err := sa.BackupScheduleOf(ctx, fa.db.ID)
 		must(t, err)
-		if sc.Hour != 3 {
+		if sc.Hour != 3 || sc.Spec != "" {
 			t.Errorf("A's schedule changed: %+v", sc)
 		}
 		links, _ := sa.ServiceLinks(ctx, fa.db.ID)
@@ -290,6 +292,22 @@ func TestDataCRUD(t *testing.T) {
 	}
 	if err := os.SetBackupSchedule(ctx, f.db.ID, 24); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("hour 24: %v", err)
+	}
+	// A spec is stored and listed; SetBackupSchedule (legacy daily hour) clears it.
+	must(t, os.PutBackupSchedule(ctx, f.db.ID, 2, `{"frequency":"weekly"}`))
+	if all, _ := db.System().BackupSchedules(ctx); len(all) != 1 || all[0].Spec != `{"frequency":"weekly"}` || all[0].Hour != 2 {
+		t.Fatalf("schedules = %+v", all)
+	}
+	must(t, os.PutBackupSchedule(ctx, f.db.ID, -1, `{"frequency":"weekly"}`))
+	if sc, _ := os.BackupScheduleOf(ctx, f.db.ID); sc.Hour != -1 || sc.Spec == "" {
+		t.Fatalf("disabled spec = %+v", sc)
+	}
+	must(t, os.SetBackupSchedule(ctx, f.db.ID, 4))
+	if sc, _ := os.BackupScheduleOf(ctx, f.db.ID); sc.Hour != 4 || sc.Spec != "" {
+		t.Fatalf("legacy set = %+v", sc)
+	}
+	if err := os.PutBackupSchedule(ctx, f.db.ID, 1, strings.Repeat("x", 5000)); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("huge spec: %v", err)
 	}
 	// Links are idempotent and vanish with the service.
 	must(t, linkErr(os.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: f.db.ID, ServiceID: g.service.ID})))

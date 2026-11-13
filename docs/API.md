@@ -1791,11 +1791,11 @@ limits) is 502 `template_fetch_failed` and nothing is created. Dry runs neither 
 create resources. No repository is copied into the caller's GitHub account.
 
 | POST | `/orgs/{org}/projects/{project}/compose` | member: `{compose_yaml, repo_url?, branch?}` → 201 `{services, warnings}`; `?dry_run=1` → 200 `{services: [], planned: [{service, variables: [keys], depends_on, compose_name}], warnings}`. All or nothing: any rejected service is 422 with every problem in `message` |
-| POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?, database_custom_image?, image?, registry_credential_id?}, resources?, link_to?: [service ids], backup_hour?, per_environment_previews?, volume_size_gb?}` → 201 service + `{link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. New databases are shared by the project's previews (`preview_mode: "shared"`) unless `per_environment_previews: true`. `database_version` is a catalog id (`GET /database-catalog`, default the kind's default); an unknown one is 422 `source.database_version`. Below for custom images and `volume_size_gb` |
+| POST | `/orgs/{org}/projects/{project}/services` (`source.type = database`) | member: `{name, source: {type: database, database_kind, database_version?, database_custom_image?, image?, registry_credential_id?}, resources?, link_to?: [service ids], backup_hour?, backup_schedule?, per_environment_previews?, volume_size_gb?}` → 201 service + `{link_to, backup_hour, backup_schedule, url_variable, link_variables, preview_mode, preview_gateway_port?}`. New databases are shared by the project's previews (`preview_mode: "shared"`) unless `per_environment_previews: true`. `database_version` is a catalog id (`GET /database-catalog`, default the kind's default); an unknown one is 422 `source.database_version`. Below for custom images and `volume_size_gb` |
 | GET | `/database-catalog` | any signed-in user: `{engines: [{kind, port, url_variable, default_version, memory_mb, versions: [{id, label, engine, image, mount_path, default, max_members, eol?, deprecated?, license}], features: {replication, proxy?, probe?, external_tls}}], storage: {driver: "local", enforced: false, min_gb, max_gb, warn_percent}}` |
 | GET | `/orgs/{org}/services/{service}/storage?environment=` | viewer; database services (422 otherwise), default production: `{service_id, environment_id, persistent: true, driver: "local", enforced: false, size_gb, warn_percent, mount_path, volumes: [{member, role?, node_id, volume, used_bytes \| null, measured_at?, state: ok\|warning\|over\|unknown}], backups: {schedule_hour, target_configured, last_succeeded_at?, last_succeeded_size_bytes?}}`. Usage is measured on each volume's node (`VolumeUsage`, Docker's figure, cached up to a minute); an offline node or older agent leaves `used_bytes: null`, `state: unknown` |
 | PUT | `/orgs/{org}/services/{service}/storage?environment=` | member: `{size_gb}` (1–16384) raises the data volume's size threshold and returns the view above. Lower values are 422 `volume_size_gb`; platform databases 422. Nothing changes on disk and no redeploy is queued. Audited `service.volume_size` `{from_gb, to_gb}` |
-| GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, url_variable, link_variables, preview_mode, preview_gateway_port?}`. `preview_mode` `""`: a database from before shared previews, one copy per preview (nothing was migrated) |
+| GET | `/orgs/{org}/services/{service}/links` | database services: `{...service, link_to, backup_hour, backup_schedule, url_variable, link_variables, preview_mode, preview_gateway_port?}`. `preview_mode` `""`: a database from before shared previews, one copy per preview (nothing was migrated) |
 | PUT | `/orgs/{org}/services/{service}/preview-database` | owner (CSRF applies): `{mode: "shared"\|"environment"}` → 200 `{mode, previous, gateway_port, rewritten, customized, redeploy, scope_queued, previews_queued}` (entries `"<service id>/<environment id>"`, never values). 422: not a database or an unknown mode; 409: a platform (D2) database, one being deleted, or all 64 of the project's gateway ports are in use; another org's service 404. Below |
 | POST | `/orgs/{org}/services/{service}/links` | member: `{service_id}`: link an application later; its `link_variables` (`<KIND>_URL`, for libSQL also `LIBSQL_AUTH_TOKEN`) are set in every environment. 409 `conflict` (the message names the other database) when the link would cross the project boundary while the application already gets that kind's URL from another link: a shared database over any link of its kind, or a project database over a shared one |
 | DELETE | `/orgs/{org}/services/{service}/links/{target}` | member: removes the link. Within a project the URL variable stays (delete it like any variable); an org-shared consumer loses the gateway address and the variables the link set in its production environment, and its dedicated Postgres database is kept |
@@ -1823,7 +1823,8 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/backups` | member, database services: `{environment_id?}` (default production; body optional) → 201 `{id, service_id, environment_id, status: running, trigger, object_key, at}`; the dump runs in the background. 422 without a target or a running instance, 409 while one runs |
 | GET | `/orgs/{org}/services/{service}/backups?limit=` | newest first: `{items: [{id, at, finished_at, status: running\|succeeded\|failed\|expired, trigger: manual\|scheduled, object_key, size_bytes, error}]}` |
-| PUT | `/orgs/{org}/services/{service}/backup-schedule` | member: `{hour}`: UTC hour 0-23 of the daily backup (0 = midnight), -1 disables it; anything else is 422. New databases get the panel flag `--backup-hour` (0-23, default 3; other values fail at startup), or `backup_hour` from the create body (same range) |
+| PUT | `/orgs/{org}/services/{service}/backup-schedule` | member: a schedule (below) → `{service_id, hour, schedule}`. The legacy body `{hour}` (no `frequency`, what `berth service backup-schedule --hour` sends) edits the stored schedule instead of replacing it: -1 pauses it, 0-23 turns it on at that hour in the schedule's timezone (a database without a schedule: daily at that UTC hour, as before); `timezone`, `retention`, weekdays, month day and minute are kept, and an `hourly` or `cron` schedule becomes daily at `hour`:00. Anything else is 422. `enabled` defaults to true, here and in a create body's `backup_schedule`; a disabled schedule keeps its settings. New databases get the panel flag `--backup-hour` (0-23, default 3; other values fail at startup), or `backup_hour` / `backup_schedule` from the create body (`backup_schedule` wins; its errors use the field `backup_schedule.<field>`) |
+| POST | `/orgs/{org}/backup-schedule/preview` | member: a schedule → its normalized form with `next_runs`, nothing saved; 422 as for PUT. The UI's live preview |
 | PUT | `/orgs/{org}/backup-target` | owner: `{endpoint, region?, bucket, prefix?, access_key, secret_key, retention_days?}` → `{endpoint, region, bucket, prefix, access_key, secret_key_last4, retention_days, updated_at}`. `secret_key` is write-only (sealed with the org key); omit it to keep the stored one. `endpoint` must be https (http only with `--backup-allow-http`) and must not resolve to a loopback, private (RFC 1918, ULA), CGNAT/mesh (`100.64.0.0/10`), link-local/metadata or panel-host address (allowed only with `--backup-allow-private`, for development); otherwise 422 `storage_unreachable` "backup storage is not reachable" with `field: endpoint`, details in the panel log. `retention_days` default 14 |
 | GET | `/orgs/{org}/backup-target` | the same view, 404 when none |
 | DELETE | `/orgs/{org}/backup-target` | owner |
@@ -2110,8 +2111,37 @@ it reads from the managed container itself (never an address from the panel), wi
 token the panel minted for that backup (`{"a": "ro"}`, expires after 7 h); a dump that does not
 end with `COMMIT;` counts as failed. Object key
 `[<prefix>/]<org>/<service>/<environment>/<RFC 3339 with nanoseconds>.<sql|rdb|archive>.gz`.
-After each successful backup, objects of that service and environment older than
-`retention_days` are deleted (only keys directly under that environment's prefix ending in
+**Backup schedules.** `{enabled, frequency, every_hours?, hour, minute, weekdays?, month_day?,
+cron?, timezone, retention: {keep_last?, keep_for?, unit?}}`; only the fields of the frequency
+are kept (the rest are dropped):
+
+| frequency | fields | runs |
+|---|---|---|
+| `hourly` | `every_hours` 1, 2, 3, 4, 6, 8 or 12; `minute` 0-59 | at that minute of hours 0, N, 2N, ... |
+| `daily` | `hour` 0-23, `minute` | every day |
+| `weekly` | `weekdays` [0 (Sunday) - 6], `hour`, `minute` | on those days |
+| `monthly` | `month_day` 1-28 or -1 (the last day of the month), `hour`, `minute` | once a month |
+| `cron` | `cron`: 5 fields or a macro (`@daily`, ...) | at most once an hour (more often is 422) |
+
+`timezone` is an IANA zone (default `UTC`); times are wall-clock times there, so a schedule
+keeps its local time across DST changes. A time skipped by a spring-forward change runs when
+the gap ends; a repeated one (fall back) runs once, at the first of the two instants (the
+earlier offset). Views carry `next_runs` (the next 5, RFC 3339
+in the schedule's zone; empty when disabled) and `default_timezone` (the panel's `$TZ`, else
+`UTC`), which new schedules preselect. The scheduler checks every minute and starts a backup
+when the latest run time of the current day (in the schedule's zone) has passed and no scheduled
+backup of the database started since; a run missed while the panel was down is caught up the
+same day. Errors are 422 with `field: schedule.<field>`. Rows stored before schedules existed
+are read as daily at their hour in UTC; a stored spec that no longer validates (say a zone
+missing from the panel's tzdata) falls back the same way and logs a warning. `hour` in responses and `backup_hour` in views are the
+legacy view: -1 when disabled, else the schedule's hour.
+
+`retention` replaces the target's `retention_days` for that database: `keep_last` 1-1000 (the
+newest N backups of each environment), or `keep_for` with `unit` `days` (1-3650), `weeks`
+(1-520) or `months` (1-120; a month before March 31 is February 28). Neither: `retention_days`.
+
+After each successful backup, objects of that service and environment beyond the retention
+(by default older than `retention_days`) are deleted (only keys directly under that environment's prefix ending in
 `.gz`; for production also keys written before the environment was part of the key,
 `<org>/<service>/<time>.gz`) and their records become `expired`. The panel's own S3 client
 (retention) re-checks the resolved address on every connection, uses no proxy and follows no

@@ -1117,10 +1117,38 @@ export interface DatabaseStorage {
   backups: { schedule_hour: number; target_configured: boolean; last_succeeded_at?: string; last_succeeded_size_bytes?: number }
 }
 
+export type BackupFrequency = 'hourly' | 'daily' | 'weekly' | 'monthly' | 'cron'
+export type BackupRetentionUnit = 'days' | 'weeks' | 'months'
+/** keep_last N backups, or keep_for N units; neither: the backup target's retention_days. */
+export interface BackupRetention { keep_last?: number; keep_for?: number; unit?: BackupRetentionUnit }
+/** docs/API.md "Backup schedules". Only the frequency's fields matter. */
+export interface BackupSchedule {
+  enabled: boolean
+  frequency: BackupFrequency
+  /** hourly: 1, 2, 3, 4, 6, 8 or 12 */
+  every_hours?: number
+  hour: number
+  minute: number
+  /** weekly: 0 (Sunday) - 6 */
+  weekdays?: number[]
+  /** monthly: 1-28, or -1 for the last day */
+  month_day?: number
+  cron?: string
+  /** IANA zone; "" means the panel's default */
+  timezone: string
+  retention: BackupRetention
+}
+export interface BackupScheduleView extends BackupSchedule {
+  /** Next runs, RFC 3339 in the schedule's zone; empty when disabled. */
+  next_runs: string[]
+  default_timezone: string
+}
+
 export interface DatabaseView extends Service {
   link_to: string[]
-  /** UTC hour of the daily backup, -1 = off. */
+  /** Legacy view of the schedule: its hour, -1 = off. */
   backup_hour: number
+  backup_schedule?: BackupScheduleView
   /** The variable linked services get, e.g. POSTGRES_URL. */
   url_variable: string
   /** Every variable linked services get (libSQL: LIBSQL_URL and LIBSQL_AUTH_TOKEN). */

@@ -41,6 +41,7 @@ func (s *server) p2Routes(r chi.Router) {
 	r.Get("/backup-target", s.getBackupTarget)
 	r.With(owner).Delete("/backup-target", s.deleteBackupTarget)
 	r.With(member).Put("/services/{service}/backup-schedule", s.putBackupSchedule)
+	r.With(member).Post("/backup-schedule/preview", s.previewBackupSchedule)
 	r.Get("/services/{service}/links", s.listLinks)
 	r.With(member).Post("/services/{service}/links", s.addLink)
 	r.With(member).Delete("/services/{service}/links/{target}", s.deleteLink)
@@ -349,6 +350,8 @@ type databaseReq struct {
 	core.Service
 	LinkTo     []string `json:"link_to"`
 	BackupHour *int     `json:"backup_hour"`
+	// BackupSchedule replaces BackupHour when set (docs/API.md "Backups").
+	BackupSchedule *scheduleBody `json:"backup_schedule"`
 	// PerEnvironmentPreviews gives every preview its own copy (the default is one copy shared
 	// by the project's previews).
 	PerEnvironmentPreviews bool `json:"per_environment_previews"`
@@ -360,7 +363,9 @@ type databaseView struct {
 	core.Service
 	LinkTo     []string `json:"link_to"`
 	BackupHour int      `json:"backup_hour"`
-	URLKey     string   `json:"url_variable"`
+	// BackupSchedule is the full schedule; BackupHour is the legacy view of it (-1 off).
+	BackupSchedule backups.ScheduleView `json:"backup_schedule"`
+	URLKey         string               `json:"url_variable"`
 	// LinkKeys are every variable linked services receive (libSQL: URL and token).
 	LinkKeys []string `json:"link_variables"`
 	// PreviewMode is "shared" (one copy for all the project's previews), "environment" (one per
@@ -451,6 +456,12 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		s.writeError(w, r, invalid("backup_hour", "backup_hour is the UTC hour 0-23, or -1 to disable daily backups"))
 		return
 	}
+	if req.BackupSchedule != nil {
+		if _, err := backups.Normalize(req.BackupSchedule.schedule()); err != nil {
+			s.writeError(w, r, prefixField(p2Error(err), "backup_"))
+			return
+		}
+	}
 	if len(req.LinkTo) > 50 {
 		s.writeError(w, r, invalid("link_to", "at most 50 linked services"))
 		return
@@ -464,6 +475,10 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 	err = s.d.Store.Tx(ctx, func(tx store.Store) error {
 		if err := s.d.P2.Databases.Create(ctx, tx, os.OrgID(), &svc, databases.CreateOptions{LinkTo: req.LinkTo, UpdatedBy: s.user(r).ID,
 			PerEnvironmentPreviews: req.PerEnvironmentPreviews}); err != nil {
+			return err
+		}
+		if req.BackupSchedule != nil {
+			_, err := backups.SaveSchedule(ctx, tx.Org(os.OrgID()), svc.ID, req.BackupSchedule.schedule())
 			return err
 		}
 		if req.BackupHour != nil {
@@ -525,6 +540,11 @@ func (s *server) databaseView(r *http.Request, os store.OrgStore, svc *core.Serv
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return nil, err
 	}
+	sched, err := backups.LoadSchedule(ctx, os, svc.ID)
+	if err != nil {
+		return nil, err
+	}
+	v.BackupSchedule = backups.ViewSchedule(sched, s.now())
 	pd, err := databases.PreviewMode(ctx, os, svc)
 	if err != nil {
 		return nil, err
@@ -827,24 +847,95 @@ func (s *server) putBackupSchedule(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	// Without frequency the body is the legacy {hour}: daily at that UTC hour, -1 off. The
+	// outer hour shadows the schedule's, so it is copied in for the new form.
 	var req struct {
 		Hour *int `json:"hour"`
+		scheduleBody
 	}
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.Hour == nil || *req.Hour < -1 || *req.Hour > 23 {
-		s.writeError(w, r, invalid("hour", "hour is the UTC hour 0-23 of the daily backup, or -1 to disable it"))
-		return
-	}
+	ctx := r.Context()
 	os := s.org(r)
-	if err := os.SetBackupSchedule(r.Context(), svc.ID, *req.Hour); err != nil {
+	var sched backups.Schedule
+	if req.Frequency == "" {
+		if req.Hour == nil || *req.Hour < -1 || *req.Hour > 23 {
+			s.writeError(w, r, invalid("hour", "hour is 0-23 (the backup hour in the schedule's timezone), or -1 to pause the schedule (or send a schedule with frequency)"))
+			return
+		}
+		// The CLI's --hour must not wipe a schedule set in the UI: keep its zone, frequency
+		// and retention and change only the hour or pause it.
+		cur, err := backups.LoadSchedule(ctx, os, svc.ID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if sched, err = backups.SaveSchedule(ctx, os, svc.ID, backups.WithLegacyHour(cur, *req.Hour)); err != nil {
+			s.writeError(w, r, p2Error(err))
+			return
+		}
+	} else {
+		in := req.schedule()
+		if req.Hour != nil {
+			in.Hour = *req.Hour
+		}
+		if sched, err = backups.SaveSchedule(ctx, os, svc.ID, in); err != nil {
+			s.writeError(w, r, p2Error(err))
+			return
+		}
+	}
+	hour, _ := backups.Encode(sched)
+	s.audit(r, os, "backup.schedule", "service:"+svc.ID, map[string]any{"hour": hour, "enabled": sched.Enabled, "frequency": sched.Frequency,
+		"timezone": sched.Timezone})
+	writeJSON(w, http.StatusOK, backupScheduleResponse{ServiceID: svc.ID, Hour: hour, Schedule: backups.ViewSchedule(sched, s.now())})
+}
+
+// scheduleBody is a schedule in a request: enabled defaults to true when omitted, the same
+// on create and on PUT.
+type scheduleBody struct {
+	Enabled *bool `json:"enabled"`
+	backups.Schedule
+}
+
+func (b scheduleBody) schedule() backups.Schedule {
+	s := b.Schedule
+	s.Enabled = b.Enabled == nil || *b.Enabled
+	return s
+}
+
+type backupScheduleResponse struct {
+	ServiceID string               `json:"service_id"`
+	Hour      int                  `json:"hour"` // legacy: -1 off
+	Schedule  backups.ScheduleView `json:"schedule"`
+}
+
+// previewBackupSchedule validates a schedule and lists its next runs without saving it (the
+// UI's live preview).
+func (s *server) previewBackupSchedule(w http.ResponseWriter, r *http.Request) {
+	var in backups.Schedule
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "backup.schedule", "service:"+svc.ID, map[string]any{"hour": *req.Hour})
-	writeJSON(w, http.StatusOK, map[string]any{"service_id": svc.ID, "hour": *req.Hour})
+	in.Enabled = true
+	sched, err := backups.Normalize(in)
+	if err != nil {
+		s.writeError(w, r, p2Error(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, backups.ViewSchedule(sched, s.now()))
+}
+
+// prefixField renames the field of a validation error (schedule.hour → backup_schedule.hour).
+func prefixField(err error, prefix string) error {
+	if e, ok := errors.AsType[*Error](err); ok && e.Field != "" {
+		c := *e
+		c.Field = prefix + c.Field
+		return &c
+	}
+	return err
 }
 
 func (s *server) putBackupTarget(w http.ResponseWriter, r *http.Request) {

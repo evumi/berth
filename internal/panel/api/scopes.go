@@ -236,6 +236,7 @@ var bearerScopes = map[string]string{
 	"GET /orgs/{org}/services/{service}":                                                oauth.ScopeServicesRead,
 	"PATCH /orgs/{org}/services/{service}":                                              oauth.ScopeServicesWrite,
 	"PUT /orgs/{org}/services/{service}/backup-schedule":                                oauth.ScopeServicesWrite,
+	"POST /orgs/{org}/backup-schedule/preview":                                          oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/services/{service}/backups":                                        oauth.ScopeServicesRead,
 	"POST /orgs/{org}/services/{service}/backups":                                       oauth.ScopeServicesWrite,
 	"GET /orgs/{org}/services/{service}/build/integration":                              oauth.ScopeServicesRead,

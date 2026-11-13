@@ -29,7 +29,7 @@ import { certificateRecords } from './certificates'
 import { nodeMemoryAt, nodeMemorySeries, nodeUsageAt } from './node-memory'
 import { mockNodeResources, mockOrgQuota, seedCapacityScenario } from './resources'
 import { NOTIFY_EVENTS } from '@/lib/types'
-import type { ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, OrgVariable, OrgVariableInput, Service, UpdateStatus, VariableInput } from '@/lib/types'
+import type { BackupSchedule, ChannelFormat, ChannelKind, ChatChannelKind, Deployment, DeployStatus, Domain, LogLine, OrgVariable, OrgVariableInput, Service, UpdateStatus, VariableInput } from '@/lib/types'
 import { cidrFamily, isOpenCidr, reservedPort } from '@/lib/dbconn'
 import { nextRuns, parseSchedule } from '@/lib/cron'
 import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
@@ -610,7 +610,8 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
     F.services.push(db)
     for (const k of DB[kind].creds) addVar(prodOf(db.project_id).id, k, db.id)
     for (const t of b.link_to ?? []) linkDb(db, t)
-    F.backupHours[db.id] = b.backup_hour ?? 3
+    F.backupHours[db.id] = b.backup_schedule ? (b.backup_schedule.enabled === false ? -1 : b.backup_schedule.hour ?? 0) : b.backup_hour ?? 3
+    if (b.backup_schedule) F.backupSchedules[db.id] = { ...b.backup_schedule, timezone: b.backup_schedule.timezone || 'UTC' }
     return json(201, dbView(db))
   }
   if (!b.name || !/^[a-z][a-z0-9-]*$/.test(b.name)) return err(422, 'invalid', 'name must be lowercase letters, digits, dashes', 'name')
@@ -2583,7 +2584,7 @@ function sharedConsumers(s: Service) {
     .map((t) => ({ service_id: t.id, service_name: t.name, project_id: t.project_id, project_name: F.projects.find((p) => p.id === t.project_id)?.name ?? '' }))
 }
 function dbView(s: Service) {
-  return { ...s, link_to: (F.links[s.id] ?? []).filter((id) => projectOf(id) === s.project_id), org_shared: orgShared.has(s.id), shared_consumers: sharedConsumers(s), backup_hour: F.backupHours[s.id] ?? -1, url_variable: DB[s.source.database_kind as DbKind]?.url ?? '', link_variables: DB[s.source.database_kind as DbKind] ? linkKeys(s.source.database_kind as DbKind) : [] }
+  return { ...s, link_to: (F.links[s.id] ?? []).filter((id) => projectOf(id) === s.project_id), org_shared: orgShared.has(s.id), shared_consumers: sharedConsumers(s), backup_hour: F.backupHours[s.id] ?? -1, backup_schedule: mockScheduleView(scheduleOf(s.id)), url_variable: DB[s.source.database_kind as DbKind]?.url ?? '', link_variables: DB[s.source.database_kind as DbKind] ? linkKeys(s.source.database_kind as DbKind) : [] }
 }
 
 on('GET', '/orgs/:org/registry-credentials', (m) => roleOverride === 'owner' ? list(F.registryCredentials.filter((credential) => credential.org_id === m[1])) : err(403, 'forbidden', 'owner required'))
@@ -3049,10 +3050,60 @@ on('POST', '/orgs/:org/services/:s/backups', (m, b) => {
   setTimeout(() => Object.assign(bk, { status: 'succeeded', size_bytes: 48_400_128, finished_at: new Date().toISOString() }), 4000)
   return json(201, bk)
 })
+// Rough stand-in for backups.Normalize/Compile: enough for the picker's preview in mock mode.
+function scheduleOf(id: string): BackupSchedule {
+  const h = F.backupHours[id] ?? -1
+  return F.backupSchedules[id] ? { ...F.backupSchedules[id]!, enabled: h >= 0 } : { enabled: h >= 0, frequency: 'daily', hour: h >= 0 ? h : 3, minute: 0, timezone: 'UTC', retention: {} }
+}
+function mockScheduleCheck(s: BackupSchedule): { field: string; msg: string } | null {
+  if (!['hourly', 'daily', 'weekly', 'monthly', 'cron'].includes(s.frequency)) return { field: 'schedule.frequency', msg: 'frequency must be hourly, daily, weekly, monthly or cron' }
+  if (s.frequency === 'weekly' && !s.weekdays?.length) return { field: 'schedule.weekdays', msg: 'pick at least one day of the week' }
+  if (s.frequency === 'cron' && (s.cron ?? '').trim().split(/\s+/).length !== 5 && !(s.cron ?? '').startsWith('@')) return { field: 'schedule.cron', msg: 'a schedule has 5 fields (minute hour day-of-month month day-of-week)' }
+  if (s.retention?.keep_last && s.retention?.keep_for) return { field: 'schedule.retention', msg: 'set keep_last or keep_for, not both' }
+  return null
+}
+function mockScheduleView(s: BackupSchedule) {
+  // UTC only, minute steps over 40 days: the real panel evaluates the schedule's timezone.
+  const runs: string[] = []
+  if (s.enabled && s.frequency !== 'cron') {
+    const t = new Date()
+    t.setUTCSeconds(0, 0)
+    for (let i = 0; i < 40 * 24 * 60 && runs.length < 5; i++) {
+      t.setTime(t.getTime() + 60_000)
+      const last = new Date(t.getTime() + 86400_000).getUTCDate() === 1
+      const ok = t.getUTCMinutes() === s.minute && (s.frequency === 'hourly' ? t.getUTCHours() % (s.every_hours ?? 1) === 0 : t.getUTCHours() === s.hour &&
+        (s.frequency === 'daily' || (s.frequency === 'weekly' && (s.weekdays ?? []).includes(t.getUTCDay())) ||
+          (s.frequency === 'monthly' && (s.month_day === -1 ? last : t.getUTCDate() === s.month_day))))
+      if (ok) runs.push(t.toISOString())
+    }
+  }
+  return { ...s, timezone: s.timezone || 'UTC', next_runs: runs, default_timezone: 'UTC' }
+}
 on('PUT', '/orgs/:org/services/:s/backup-schedule', (m, b) => {
-  if (typeof b?.hour !== 'number' || b.hour < -1 || b.hour > 23) return err(422, 'invalid', 'hour is the UTC hour 0-23, or -1', 'hour')
-  F.backupHours[m[2]!] = b.hour
-  return json(200, { service_id: m[2], hour: b.hour })
+  if (!b?.frequency) {
+    if (typeof b?.hour !== 'number' || b.hour < -1 || b.hour > 23) return err(422, 'invalid', 'hour is the UTC hour 0-23, or -1', 'hour')
+    // As the panel: the legacy hour edits the stored schedule (pause, or move its hour).
+    const cur = F.backupSchedules[m[2]!]
+    if (cur && b.hour >= 0) {
+      F.backupSchedules[m[2]!] = cur.frequency === 'hourly' || cur.frequency === 'cron'
+        ? { enabled: true, frequency: 'daily', hour: b.hour, minute: 0, timezone: cur.timezone, retention: cur.retention }
+        : { ...cur, enabled: true, hour: b.hour }
+    }
+    F.backupHours[m[2]!] = b.hour
+  } else {
+    const bad = mockScheduleCheck(b)
+    if (bad) return err(422, 'invalid', bad.msg, bad.field)
+    const s: BackupSchedule = { ...b, enabled: b.enabled !== false, timezone: b.timezone || 'UTC' }
+    F.backupSchedules[m[2]!] = s
+    F.backupHours[m[2]!] = s.enabled ? s.hour : -1
+  }
+  const s = scheduleOf(m[2]!)
+  return json(200, { service_id: m[2], hour: F.backupHours[m[2]!], schedule: mockScheduleView(s) })
+})
+on('POST', '/orgs/:org/backup-schedule/preview', (_m, b) => {
+  const bad = mockScheduleCheck(b)
+  if (bad) return err(422, 'invalid', bad.msg, bad.field)
+  return json(200, mockScheduleView({ ...b, enabled: true }))
 })
 on('GET', '/orgs/:org/backup-target', () => (F.backupTarget ? json(200, F.backupTarget) : err(404, 'not_found', 'backup target not found')))
 on('PUT', '/orgs/:org/backup-target', (_m, b) => {

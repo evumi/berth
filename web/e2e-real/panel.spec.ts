@@ -365,8 +365,11 @@ test('add a database linked to a service, see connection and backups', async () 
   await page.getByRole('link', { name: 'Backups', exact: true }).click()
   await expect(page.getByText('No backup storage yet')).toBeVisible()
   const sched = page.waitForResponse((r) => r.url().endsWith('/backup-schedule'))
-  await page.getByLabel('Daily backup').selectOption('-1')
-  expect((await sched).status()).toBe(200)
+  await page.getByLabel('Back up on a schedule').uncheck()
+  await page.getByRole('button', { name: 'Save schedule' }).click()
+  const res = await sched
+  expect(res.status()).toBe(200)
+  expect(((await res.json()) as { hour: number }).hour).toBe(-1)
 })
 
 test('database external access: internal info, custom port and allowlist', async () => {

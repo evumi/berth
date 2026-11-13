@@ -1,6 +1,6 @@
 // Package backups runs database backups: a per-org S3-compatible target (secret key sealed
-// with the org DEK, write-only), daily schedules per database service, on-demand runs, and
-// retention. The dump itself happens on the node that hosts the database instance (RunBackup,
+// with the org DEK, write-only), schedules per database service (schedule.go), on-demand runs,
+// and retention. The dump itself happens on the node that hosts the database instance (RunBackup,
 // see internal/agent/backup); the panel only decrypts the credentials it sends over mTLS.
 //
 // Restore is manual; databases.RestoreHint documents the command per kind.
@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -432,19 +433,29 @@ func storageTransportError(msg string) bool {
 	return false
 }
 
-// retain deletes objects of one service environment older than the retention period and
-// marks their records expired. Keys written before the environment was part of the key
-// (<service>/<time>.gz) belong to production.
+// retain deletes objects of one service environment beyond the retention and marks their
+// records expired. The schedule's retention (keep the newest N, or N days/weeks/months)
+// applies when set, else the target's retention_days. Keys written before the environment
+// was part of the key (<service>/<time>.gz) belong to production.
 func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core.Environment, t *store.BackupTarget, secret string) error {
-	days := t.RetentionDays
-	if days <= 0 {
-		days = DefaultRetentionDays
+	var keep Retention
+	if sc, err := m.store.Org(orgID).BackupScheduleOf(ctx, serviceID); err == nil {
+		keep = Decode(sc.Hour, sc.Spec).Retention
+	} else if !errors.Is(err, core.ErrNotFound) {
+		return err
+	}
+	if keep.KeepLast == 0 && keep.KeepFor == 0 {
+		days := t.RetentionDays
+		if days <= 0 {
+			days = DefaultRetentionDays
+		}
+		keep = Retention{KeepFor: days, Unit: UnitDays}
 	}
 	s3, err := m.cfg.S3(t, secret)
 	if err != nil {
 		return err
 	}
-	cutoff := m.cfg.Now().Add(-time.Duration(days) * 24 * time.Hour)
+	cutoff := keep.Cutoff(m.cfg.Now())
 	svcPrefix := servicePrefix(t, orgID, serviceID)
 	prefix := objectPrefix(t, orgID, serviceID, env.ID)
 	legacy := env.Kind == core.EnvProduction
@@ -463,11 +474,13 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 		rest, ok := strings.CutPrefix(key, svcPrefix)
 		return legacy && ok && !strings.Contains(rest, "/")
 	}
+	// Only objects named like ours, so a shared bucket's other files are never touched.
+	objs = slices.DeleteFunc(objs, func(o Object) bool { return !ours(o.Key) || !strings.HasSuffix(o.Key, ".gz") })
+	slices.SortFunc(objs, func(a, b Object) int { return b.LastModified.Compare(a.LastModified) })
 	expired := map[string]bool{}
 	var errs []error
-	for _, o := range objs {
-		// Only objects named like ours, so a shared bucket's other files are never touched.
-		if !ours(o.Key) || !strings.HasSuffix(o.Key, ".gz") || !o.LastModified.Before(cutoff) {
+	for i, o := range objs {
+		if keep.KeepLast > 0 && i < keep.KeepLast || keep.KeepLast == 0 && !o.LastModified.Before(cutoff) {
 			continue
 		}
 		if err := s3.Remove(ctx, t.Bucket, o.Key); err != nil {
@@ -511,18 +524,23 @@ func (m *Manager) Schedule(ctx context.Context, every time.Duration) {
 	}
 }
 
-// Tick starts the scheduled backups that are due: the schedule's UTC hour has come today and
-// no scheduled backup of the service has run today.
+// Tick starts the scheduled backups that are due: the latest run time of the schedule today
+// (in its timezone) has come and no scheduled backup of the service started since then.
 func (m *Manager) Tick(ctx context.Context) {
 	scheds, err := m.store.System().BackupSchedules(ctx)
 	if err != nil {
 		m.cfg.Log.Warn("backup schedules", "err", err)
 		return
 	}
-	now := m.cfg.Now().UTC()
-	day := now.Truncate(24 * time.Hour)
+	now := m.cfg.Now()
 	for _, s := range scheds {
-		if now.Hour() < s.Hour {
+		plan, err := Compile(Decode(s.Hour, s.Spec))
+		if err != nil {
+			m.cfg.Log.Warn("backup schedule", "org", s.OrgID, "service", s.ServiceID, "err", err)
+			continue
+		}
+		slot := plan.Due(now)
+		if slot.IsZero() {
 			continue
 		}
 		os := m.store.Org(s.OrgID)
@@ -532,7 +550,7 @@ func (m *Manager) Tick(ctx context.Context) {
 		}
 		done := false
 		for _, b := range recent {
-			if b.Trigger == "scheduled" && !b.At.Before(day) {
+			if b.Trigger == "scheduled" && !b.At.Before(slot) {
 				done = true
 				break
 			}

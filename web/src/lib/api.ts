@@ -98,6 +98,8 @@ import type {
   ServiceInstance,
   DatabaseMembers,
   Backup,
+  BackupSchedule,
+  BackupScheduleView,
   BackupTarget,
   BackupTargetInput,
   ChannelInput,
@@ -874,7 +876,7 @@ export const api = {
     org: string,
     project: string,
     body: {
-      name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; memory_mb?: number; replicas?: number
+      name: string; kind: DatabaseKind; version?: string; link_to?: string[]; backup_hour?: number; backup_schedule?: BackupSchedule; memory_mb?: number; replicas?: number
       /** A custom image built on the version's official image, optionally pulled with an org registry credential. */
       image?: string; registry_credential_id?: string; volume_size_gb?: number
     },
@@ -890,7 +892,8 @@ export const api = {
         volume_size_gb: body.volume_size_gb || undefined,
         ...(body.memory_mb ? { resources: { memory_mb: body.memory_mb } } : {}),
         link_to: body.link_to,
-        backup_hour: body.backup_hour,
+        backup_hour: body.backup_schedule ? undefined : body.backup_hour,
+        backup_schedule: body.backup_schedule,
         replicas: body.replicas,
       },
     }),
@@ -929,8 +932,11 @@ export const api = {
   backups: (org: string, service: string) => list<Backup>(`${o(org)}/services/${id(service)}/backups`, { limit: 50 }),
   runBackup: (org: string, service: string, environment?: string) =>
     request<Backup>(`${o(org)}/services/${id(service)}/backups`, { method: 'POST', body: environment ? { environment_id: environment } : {} }),
-  putBackupSchedule: (org: string, service: string, hour: number) =>
-    request<{ service_id: string; hour: number }>(`${o(org)}/services/${id(service)}/backup-schedule`, { method: 'PUT', body: { hour } }),
+  putBackupSchedule: (org: string, service: string, schedule: BackupSchedule) =>
+    request<{ service_id: string; hour: number; schedule: BackupScheduleView }>(`${o(org)}/services/${id(service)}/backup-schedule`, { method: 'PUT', body: schedule }),
+  /** Validates a schedule and lists its next runs; nothing is saved. */
+  previewBackupSchedule: (org: string, schedule: BackupSchedule) =>
+    request<BackupScheduleView>(`${o(org)}/backup-schedule/preview`, { method: 'POST', body: schedule }),
   /** null when the org has none (404). */
   backupTarget: async (org: string): Promise<BackupTarget | null> => {
     try {

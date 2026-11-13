@@ -38,13 +38,20 @@ var serviceSpecs = []*spec{
 	{name: "service unlink", use: "Remove a link (the URL variable stays)", method: "DELETE", path: svcP + "/links/{target}", scope: "services:write"},
 	{name: "service backups", use: "List backups of a database", method: "GET", path: svcP + "/backups", scope: "services:read", query: []qparam{q("limit", "limit", "Newest first")}},
 	{name: "service backup", use: "Run a backup now", method: "POST", path: svcP + "/backups", scope: "services:write", emptyObject: true, body: []field{str("env", "environment_id", "Environment (default production)")}},
-	{name: "service backup-schedule", use: "Daily backup hour (UTC), -1 disables", method: "PUT", path: svcP + "/backup-schedule", scope: "services:write", body: []field{num("hour", "hour", "0-23 or -1")},
-		before: func(in *invocation) error {
-			if !in.set["hour"] {
-				return errors.New("--hour is required")
-			}
-			return nil
-		}},
+	{name: "service backup-schedule", use: "Backup schedule: --frequency sets a whole schedule (unset retention follows the storage); --hour alone changes only the hour, -1 pauses", method: "PUT", path: svcP + "/backup-schedule", scope: "services:write",
+		body: []field{num("hour", "hour", "0-23 in the schedule's timezone, or -1 to pause (alone)"),
+			str("frequency", "frequency", "hourly, daily, weekly, monthly or cron"),
+			boolean("enabled", "enabled", "With --frequency: false saves the schedule paused (default true)"),
+			num("every-hours", "every_hours", "hourly: 1, 2, 3, 4, 6, 8 or 12"),
+			num("minute", "minute", "0-59"),
+			list("weekdays", "weekdays", "weekly: days, 0-6 (0 = Sunday) or sun..sat, comma-separated"),
+			num("month-day", "month_day", "monthly: 1-28, or -1 for the last day"),
+			str("cron", "cron", "cron: 5-field expression, at most hourly"),
+			str("timezone", "timezone", "IANA zone (default the panel's)"),
+			num("keep-last", "retention.keep_last", "Keep the newest N backups"),
+			num("keep-for", "retention.keep_for", "Keep backups for N --keep-unit"),
+			str("keep-unit", "retention.unit", "days (default), weeks or months")},
+		before: backupScheduleBody},
 	{name: "service preview-database", use: "Preview mode of a database: shared or environment", method: "PUT", path: svcP + "/preview-database", scope: "services:write", body: []field{req("mode", "mode", "shared or environment")}},
 
 	// ---- deployments ----
@@ -228,6 +235,41 @@ func serviceBody(in *invocation) error {
 		} else {
 			in.body["duckdb"] = duck
 		}
+	}
+	return nil
+}
+
+var weekdayNames = map[string]int{"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+
+// backupScheduleBody checks the two request shapes: the legacy {hour}, which keeps the rest of
+// the stored schedule, or a full schedule with a frequency.
+func backupScheduleBody(in *invocation) error {
+	if !in.set["frequency"] {
+		for _, f := range in.spec.body {
+			if f.flag != "hour" && in.set[f.flag] {
+				return fmt.Errorf("--%s needs --frequency", f.flag)
+			}
+		}
+		if !in.set["hour"] {
+			return errors.New("--hour or --frequency is required")
+		}
+		return nil
+	}
+	if days, ok := in.body["weekdays"].([]string); ok {
+		out := make([]int, 0, len(days))
+		for _, d := range days {
+			n, ok := weekdayNames[strings.ToLower(d)]
+			if !ok {
+				if _, err := fmt.Sscan(d, &n); err != nil || n < 0 || n > 6 || fmt.Sprint(n) != d {
+					return fmt.Errorf("--weekdays: %q is not 0-6 or sun..sat", d)
+				}
+			}
+			out = append(out, n)
+		}
+		in.body["weekdays"] = out
+	}
+	if r, ok := in.body["retention"].(map[string]any); ok && r["keep_for"] != nil && r["unit"] == nil {
+		r["unit"] = "days"
 	}
 	return nil
 }

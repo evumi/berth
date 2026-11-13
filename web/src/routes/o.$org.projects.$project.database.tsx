@@ -4,13 +4,15 @@ import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tansta
 import { Check, Database, HardDrive, Lock } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { DatabaseKind, DatabaseVersion } from '@/lib/types'
+import type { BackupSchedule, DatabaseKind, DatabaseVersion } from '@/lib/types'
 import { catalogVersions, creatableVersions, credentialMatches, defaultVersionId, eolState, parseVolumeSize, validCustomImage } from '@/lib/db-options'
 import { can, useOrgRole } from '@/components/shell'
 import { cn, serviceSlug } from '@/lib/utils'
-import { errorText, useLang, useT } from '@/i18n'
+import { errorText, useT } from '@/i18n'
 import { pageDefaults } from '@/components/route-defaults'
 import { DB_KINDS } from '@/components/backups'
+import { BackupSchedulePicker } from '@/components/backup-schedule'
+import { clean, defaultSchedule } from '@/lib/backup-schedule'
 import { Mono, PageHeader } from '@/components/common'
 import { SourceIcon } from '@/components/source'
 import { Badge } from '@/components/ui/badge'
@@ -46,7 +48,6 @@ const STORAGE_DEFAULTS = { min_gb: 1, max_gb: 16384, warn_percent: 80 }
 
 function NewDatabase() {
   const t = useT()
-  const lang = useLang()
   const { org, project } = Route.useParams()
   const navigate = useNavigate()
   const qc = useQueryClient()
@@ -60,7 +61,8 @@ function NewDatabase() {
   const [name, setName] = React.useState('postgres')
   const [touched, setTouched] = React.useState(false)
   const [links, setLinks] = React.useState<string[]>([])
-  const [hour, setHour] = React.useState(3)
+  const [schedule, setSchedule] = React.useState<BackupSchedule>(() => defaultSchedule())
+  const target = useQuery(q.backupTarget(org))
   const [redisHA, setRedisHA] = React.useState(true)
   const [picked, setPicked] = React.useState<Partial<Record<DatabaseKind, string>>>({})
   const [customOn, setCustomOn] = React.useState(false)
@@ -87,7 +89,7 @@ function NewDatabase() {
 
   const create = useMutation({
     mutationFn: () => api.createDatabase(org, project, {
-      name, kind, version: version.id, link_to: links, backup_hour: hour, replicas: kind === 'redis' ? (ha ? 3 : 1) : undefined,
+      name, kind, version: version.id, link_to: links, backup_schedule: clean(schedule), replicas: kind === 'redis' ? (ha ? 3 : 1) : undefined,
       image: custom ? image.trim() : undefined, registry_credential_id: custom && owner ? pickedCredential || undefined : undefined, volume_size_gb: sizeGB ?? undefined,
     }),
     onSuccess: (db) => {
@@ -96,9 +98,6 @@ function NewDatabase() {
       navigate({ to: '/o/$org/services/$service/connection', params: { org, service: db.id } })
     },
   })
-
-  const local = (h: number) =>
-    new Date(Date.UTC(2000, 0, 1, h)).toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
 
   return (
     <>
@@ -286,16 +285,11 @@ function NewDatabase() {
               </div>
             </details>
 
-            <Field label={t.backups.schedule} htmlFor="db-hour" hint={t.db.backupHint}>
-              <NativeSelect id="db-hour" value={String(hour)} onChange={(e) => setHour(Number(e.target.value))} className="sm:w-72">
-                <option value="-1">{t.backups.scheduleNone}</option>
-                {Array.from({ length: 24 }, (_, h) => (
-                  <option key={h} value={h}>
-                    {t.backups.daily(t.backups.hourLabel(`${String(h).padStart(2, '0')}:00`, local(h)))}
-                  </option>
-                ))}
-              </NativeSelect>
-            </Field>
+            <fieldset className="flex min-w-0 flex-col gap-3">
+              <legend className="text-base font-medium text-title">{t.backups.sched.title}</legend>
+              <p className="-mt-1 font-desc text-xs text-description">{t.db.backupHint}</p>
+              <BackupSchedulePicker org={org} value={schedule} onChange={setSchedule} targetRetentionDays={target.data?.retention_days} idPrefix="db-backup" />
+            </fieldset>
 
             <div className="flex flex-col gap-2 rounded-md border border-border-light bg-fill-weak px-3 py-2.5">
               <div className="flex items-start gap-2">
