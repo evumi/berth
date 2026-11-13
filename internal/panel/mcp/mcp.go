@@ -175,19 +175,31 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 type toolKey struct{}
 
-// toolCalls limits tool calls per user and tells the dispatcher which tool is calling.
+// ResourceReadTool is the tool name audits and logs give a resources/read.
+const ResourceReadTool = "resources/read"
+
+// toolCalls limits tool calls and resource reads per user and tells the dispatcher which tool
+// is calling, so the API records every MCP action.
 func (h *Handler) toolCalls(userID string) sdk.Middleware {
 	return func(next sdk.MethodHandler) sdk.MethodHandler {
 		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
-			call, ok := req.(*sdk.CallToolRequest)
-			if !ok {
+			var tool string
+			switch r := req.(type) {
+			case *sdk.CallToolRequest:
+				tool = r.Params.Name
+			case *sdk.ReadResourceRequest:
+				tool = ResourceReadTool
+			default:
 				return next(ctx, method, req)
 			}
 			if ok, wait := h.limiter.allow(userID); !ok {
 				msg := "too many tool calls; retry in " + wait.Round(time.Second).String()
+				if tool == ResourceReadTool {
+					return nil, errors.New(msg)
+				}
 				return &sdk.CallToolResult{IsError: true, Content: []sdk.Content{&sdk.TextContent{Text: msg}}}, nil
 			}
-			return next(context.WithValue(ctx, toolKey{}, call.Params.Name), method, req)
+			return next(context.WithValue(ctx, toolKey{}, tool), method, req)
 		}
 	}
 }

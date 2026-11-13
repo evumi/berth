@@ -160,7 +160,7 @@ func TestEveryCommandIsClassified(t *testing.T) {
 		switch {
 		case a.tool == toolWrite && c.Method == "GET", a.tool == toolRead && c.Method != "GET":
 			t.Errorf("%s %s goes to %s", c.Method, c.Name, a.tool)
-		case a.tool == "" && c.Out != catalog.OutTerminal && c.Out != catalog.OutUpload && c.Out != catalog.OutDownload:
+		case a.tool == "" && c.Out != catalog.OutTerminal && c.Out != catalog.OutUpload && c.Out != catalog.OutDownload && !c.Secret:
 			t.Errorf("%s hidden even in high-risk mode: %s", c.Name, a.why)
 		}
 	}
@@ -174,10 +174,10 @@ func TestVisibility(t *testing.T) {
 	}{
 		{"default", Options{}, []string{"service get", "service scale", "logs", "deployment create"},
 			[]string{"variable reveal", "database reveal", "database query", "kv get", "node list", "platform settings", "service terminal", "storage upload", "storage download"}},
-		{"high risk", Options{HighRisk: true}, []string{"variable reveal", "database query", "kv get", "node list"},
-			[]string{"service terminal", "storage upload"}},
-		{"remote high risk", Options{HighRisk: true, Surface: SurfaceRemote}, []string{"variable reveal", "database query"},
-			[]string{"node list", "service terminal"}},
+		{"high risk", Options{HighRisk: true}, []string{"database query", "kv get", "node list", "node join-token"},
+			[]string{"service terminal", "storage upload", "variable reveal", "org-variable reveal", "database reveal", "storage presign"}},
+		{"remote high risk", Options{HighRisk: true, Surface: SurfaceRemote}, []string{"database query"},
+			[]string{"node list", "service terminal", "variable reveal", "database reveal"}},
 		{"read only", Options{ReadOnly: true}, []string{"service get"}, []string{"service scale", "deployment create"}},
 	}
 	for _, tc := range cases {
@@ -210,7 +210,9 @@ func TestRawPathCannotBypass(t *testing.T) {
 		want string
 	}{
 		{toolRead, map[string]any{"path": "/orgs/org_1/projects/prj_1/environments/env_1/kv/k"}, "high risk"},
-		{toolWrite, map[string]any{"method": "POST", "path": "/orgs/org_1/environments/env_1/variables/var_1/reveal"}, "high risk"},
+		{toolWrite, map[string]any{"method": "POST", "path": "/orgs/org_1/environments/env_1/variables/var_1/reveal"}, "secret value"},
+		{toolWrite, map[string]any{"method": "POST", "path": "/orgs/org_1/services/svc_1/connection/reveal"}, "secret value"},
+		{toolWrite, map[string]any{"command": "org-variable reveal", "args": map[string]any{"org": "org_1", "variable": "ovar_1"}}, "secret value"},
 		{toolRead, map[string]any{"path": "/orgs/org_1/services/svc_1/logs"}, "berth_logs"},
 		{toolRead, map[string]any{"path": "/orgs/org_1/instances/ins_1/terminal"}, "interactive shells"},
 		{toolWrite, map[string]any{"method": "GET", "path": "/me"}, "berth_read"},

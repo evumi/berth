@@ -370,14 +370,18 @@ func (s *server) requireScope(next http.Handler) http.Handler {
 			return
 		}
 		sc, _ := oauth.LookupScope(scope)
-		if call, ok := auth.MCPCallFrom(r.Context()); ok && (r.Method != http.MethodGet || sc.HighRisk) {
-			// Changes and high-risk reads made by an MCP tool; never arguments or bodies.
-			meta := map[string]any{"grant_id": b.GrantID, "client_id": b.ClientID, "tool": call.Tool, "command": call.Command,
-				"method": r.Method, "route": pattern}
-			if org := rctx.URLParam("org"); org != "" && b.HasOrg(org) && s.isMember(r, org, b.User.ID) {
+		if call, ok := auth.MCPCallFrom(r.Context()); ok {
+			// Every MCP action is recorded with the calling user and grant; never arguments or
+			// bodies. Changes and high-risk reads go to the org's audit log, other reads to the
+			// panel log so the audit log is not flooded by an agent's browsing.
+			org := rctx.URLParam("org")
+			if (r.Method != http.MethodGet || sc.HighRisk) && org != "" && b.HasOrg(org) && s.isMember(r, org, b.User.ID) {
+				meta := map[string]any{"grant_id": b.GrantID, "client_id": b.ClientID, "tool": call.Tool, "command": call.Command,
+					"method": r.Method, "route": pattern}
 				s.audit(r, s.d.Store.Org(org), "mcp.tool_called", "user:"+b.User.ID, meta)
 			} else {
-				s.log.InfoContext(r.Context(), "mcp tool called", "user", b.User.ID, "grant_id", b.GrantID, "tool", call.Tool, "command", call.Command, "route", r.Method+" "+pattern)
+				s.log.InfoContext(r.Context(), "mcp tool called", "user", b.User.ID, "grant_id", b.GrantID, "client_id", b.ClientID,
+					"org", org, "tool", call.Tool, "command", call.Command, "route", r.Method+" "+pattern)
 			}
 		}
 		if sc.HighRisk {

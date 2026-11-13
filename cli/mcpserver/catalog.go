@@ -41,6 +41,9 @@ func (s *server) access(c catalog.Command) access {
 	case catalog.OutUpload, catalog.OutDownload:
 		return access{why: "binary transfers are not available over MCP; use the berth CLI (" + c.Name + ")"}
 	}
+	if c.Secret {
+		return access{why: c.Name + " answers with a secret value, which never goes to a model; run it with the berth CLI in a terminal"}
+	}
 	if s.opts.Surface == SurfaceRemote && remoteNever[c.Scope] {
 		return access{why: "scope " + c.Scope + " is not available over remote MCP"}
 	}
@@ -135,16 +138,20 @@ func summary(c catalog.Command) string {
 }
 
 type searchHit struct {
-	Command  string         `json:"command"`
-	Use      string         `json:"use"`
-	Method   string         `json:"method"`
-	Path     string         `json:"path"`
-	Scope    string         `json:"scope"`
-	HighRisk bool           `json:"high_risk"`
-	ReadOnly bool           `json:"read_only"`
-	Tool     string         `json:"tool"`
-	Params   map[string]any `json:"params"`
-	CLI      string         `json:"cli"`
+	Command  string `json:"command"`
+	Use      string `json:"use"`
+	Method   string `json:"method"`
+	Path     string `json:"path"`
+	Scope    string `json:"scope"`
+	HighRisk bool   `json:"high_risk"`
+	ReadOnly bool   `json:"read_only"`
+	// Destructive and Idempotent are the command's own hints; berth_write as a whole is
+	// marked destructive, so a client confirms each call.
+	Destructive bool           `json:"destructive"`
+	Idempotent  bool           `json:"idempotent"`
+	Tool        string         `json:"tool"`
+	Params      map[string]any `json:"params"`
+	CLI         string         `json:"cli"`
 }
 
 type searchGroup struct {
@@ -220,6 +227,7 @@ func (s *server) search(query, group, method string, limit int, defaults map[str
 		c := h.c
 		out = append(out, searchHit{Command: c.Name, Use: c.Use, Method: c.Method, Path: c.Path, Scope: c.Scope,
 			HighRisk: c.HighRisk || highRiskGroups[c.Group], ReadOnly: c.ReadOnly, Tool: s.access(c).tool,
+			Destructive: c.Destructive, Idempotent: c.Idempotent,
 			Params: s.schema(c, defaults), CLI: usage(c)})
 	}
 	return map[string]any{"commands": out, "matched": len(hits)}

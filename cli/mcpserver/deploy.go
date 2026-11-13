@@ -18,6 +18,10 @@ import (
 // terminalStatus lists the deployment statuses following ends on.
 var terminalStatus = map[string]bool{"live": true, "failed": true, "rolled_back": true, "superseded": true, "cancelled": true}
 
+// deployCommands are the commands berth_deploy runs: a deploy, or a rollback with rollback_of.
+// Its annotations must cover both (TestToolHintsCoverReachableCommands).
+var deployCommands = []string{"deployment create", "deployment rollback"}
+
 func (s *server) deployTool(ctx context.Context, req *mcp.CallToolRequest, m map[string]any) (*result, error) {
 	rollback, err1 := str(m, "rollback_of")
 	wait, err2 := boolean(m, "wait", true)
@@ -31,7 +35,7 @@ func (s *server) deployTool(ctx context.Context, req *mcp.CallToolRequest, m map
 	}
 	name := "deployment create"
 	if rollback != "" {
-		name = "deployment rollback"
+		name = deployCommands[1]
 		if err := only(m, "org"); err != nil {
 			return nil, errors.New("with rollback_of, only org is taken")
 		}

@@ -39,7 +39,15 @@ func prop(typ any, desc string) map[string]any {
 }
 
 func (s *server) register(srv *mcp.Server) {
-	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: new(false)}
+	s.registerTools(srv)
+	s.registerResources(srv)
+	s.registerPrompts(srv)
+}
+
+func (s *server) registerTools(srv *mcp.Server) {
+	// Every tool sets all four hints (TestEveryToolIsAnnotated). The panel is the only
+	// world the tools touch, so none is open-world.
+	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(false), IdempotentHint: true, OpenWorldHint: new(false)}
 	callProps := func(write bool) map[string]any {
 		p := map[string]any{
 			"command":  prop("string", `Catalog command, e.g. "service get"`),
@@ -71,7 +79,7 @@ func (s *server) register(srv *mcp.Server) {
 		Description: "Run a read-only (GET) Berth command: {command, args}, {path, query}, or up to 10 at once in calls."}, s.handle(s.readTool))
 	if !s.opts.ReadOnly {
 		srv.AddTool(&mcp.Tool{Name: toolWrite, InputSchema: obj(callProps(true)),
-			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true), OpenWorldHint: new(false)},
+			Annotations: &mcp.ToolAnnotations{Title: "Change Berth", DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)},
 			Description: "Run a Berth command that changes something: {command, args} or {method, path, query, body}. One change per call."}, s.handle(s.writeTool))
 		create, _ := catalog.Lookup("deployment create")
 		deploy := s.schema(create, s.opts.Defaults(context.Background()))
@@ -82,7 +90,7 @@ func (s *server) register(srv *mcp.Server) {
 		props["log_lines"] = prop("integer", "Build log lines to return (default 80)")
 		delete(deploy, "required")
 		srv.AddTool(&mcp.Tool{Name: toolDeploy, InputSchema: deploy,
-			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false), OpenWorldHint: new(false)},
+			Annotations: &mcp.ToolAnnotations{Title: "Deploy", DestructiveHint: new(true), IdempotentHint: false, OpenWorldHint: new(false)},
 			Description: "Deploy a service (or roll back) and follow it to the end. Cancelling stops following, not the deployment."}, s.handle(s.deployTool))
 	}
 	logs, _ := catalog.Lookup("logs")
@@ -471,6 +479,10 @@ func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Re
 	if decode(res.Body, &data) != nil {
 		return nil, errors.New("the panel did not return JSON")
 	}
+	if cmd != nil && len(cmd.Redact) > 0 {
+		data = redact(data, cmd.Redact)
+		r.Note = "One-time credentials in this answer were withheld: " + strings.Join(cmd.Redact, ", ") + ". Run the cli command in a terminal to see them."
+	}
 	r.Data, r.Truncated = truncateJSON(data, max(budget-len(line)-256, 1<<10))
 	if r.Truncated {
 		r.Hint = "narrow the request (limit, cursor, prefix) or pass truncate:false"
@@ -662,4 +674,28 @@ func integer(m map[string]any, k string, def int) (int, error) {
 		return 0, fmt.Errorf("%s must be an integer", k)
 	}
 	return int(i), nil
+}
+
+// redacted replaces a one-time credential in an answer.
+const redacted = "<withheld over MCP>"
+
+// redact replaces the named keys of an answer object, and of the objects directly under it
+// ({invitation: {...}, url}), wherever they hold a value.
+func redact(v any, keys []string) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	for k, val := range m {
+		if slices.Contains(keys, k) {
+			if val != nil && val != "" {
+				m[k] = redacted
+			}
+			continue
+		}
+		if inner, ok := val.(map[string]any); ok {
+			m[k] = redact(inner, keys)
+		}
+	}
+	return m
 }

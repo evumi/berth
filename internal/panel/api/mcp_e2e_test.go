@@ -346,18 +346,21 @@ func TestMCPHighRiskAudit(t *testing.T) {
 	e := newMCPEnv(t, mcp.Settings{})
 	tok, _ := mintGrantToken(t, e.h, e.userID, store.OAuthResourceMCP, []string{e.w.orgA},
 		[]string{oauth.ScopeAccountRead, oauth.ScopeVariablesRead, oauth.ScopeSecretsReveal})
-	// The minted grant has no high-risk expiry, so secrets:reveal is already expired:
-	// the command is refused by the API, exactly as for the CLI.
-	s := e.connect(t, tok, "?high_risk=1")
-	_, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "variable reveal",
-		"args": map[string]any{"org": e.w.orgA, "env": e.w.prod, "variable": e.w.variable}})
-	if !isErr || !strings.Contains(text, "secrets:reveal") {
-		t.Fatalf("expired high-risk scope: %s", text)
+	// A reveal answers with nothing but the secret: MCP refuses it before the API, even with
+	// high_risk=1 and the scope (CLAUDE.md hard rule 3), so no use is recorded either.
+	for _, q := range []string{"?high_risk=1", ""} {
+		s := e.connect(t, tok, q)
+		_, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "variable reveal",
+			"args": map[string]any{"org": e.w.orgA, "env": e.w.prod, "variable": e.w.variable}})
+		if !isErr || !strings.Contains(text, "secret value") || strings.Contains(text, secretA) {
+			t.Fatalf("reveal %q: %s", q, text)
+		}
 	}
-	// Without high_risk=1 the command is hidden.
-	s = e.connect(t, tok, "")
-	if _, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "variable reveal",
-		"args": map[string]any{"org": e.w.orgA, "env": e.w.prod, "variable": e.w.variable}}); !isErr || !strings.Contains(text, "hidden") {
-		t.Fatalf("hidden: %s", text)
+	entries, err := e.h.db.Org(e.w.orgA).AuditLog(t.Context(), 100, store.AuditCursor{})
+	must(t, err)
+	for _, en := range entries {
+		if en.Action == "oauth.scope_used" || en.Action == "variable.revealed" {
+			t.Fatalf("a refused reveal reached the API: %s %s", en.Action, en.Meta)
+		}
 	}
 }

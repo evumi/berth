@@ -76,6 +76,12 @@ var serviceCases = []specCase{
 	{spec: "domain list", args: []string{"domain", "list", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/domains?environment=env_1"},
 	{spec: "domain add", args: []string{"domain", "add", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--hostname", "app.example.com"}, method: "POST", uri: svc + "/domains", body: `{"environment_id":"env_1","hostname":"app.example.com"}`},
 	{spec: "domain remove", args: []string{"domain", "remove", "--org", "org_1", "--domain", "dom_1"}, method: "DELETE", uri: org + "/domains/dom_1"},
+	{spec: "domain dns-check", args: []string{"domain", "dns-check", "--org", "org_1", "--service", "svc_1", "--domain", "dom_1"}, method: "POST", uri: svc + "/domains/dom_1/dns-check"},
+	{spec: "domain dns-targets", args: []string{"domain", "dns-targets", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/domain-dns-targets?environment=env_1"},
+	{spec: "service log-search", args: []string{"service", "log-search", "--org", "org_1", "--service", "svc_1", "--query", "panic: x", "--stream", "stderr", "--limit", "50"}, method: "GET", uri: svc + "/logs/search?limit=50&q=panic%3A+x&stream=stderr"},
+	{spec: "service log-context", args: []string{"service", "log-context", "--org", "org_1", "--service", "svc_1", "--line", "lin_1", "--before", "5"}, method: "GET", uri: svc + "/logs/context?before=5&id=lin_1"},
+	{spec: "service log-retention", args: []string{"service", "log-retention", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/logs/retention"},
+	{spec: "service http-metrics", args: []string{"service", "http-metrics", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/http-metrics?environment=env_1"},
 
 	// validation
 	{args: []string{"service", "scale", "--org", "org_1", "--service", "svc_1"}, errContains: "one of --replicas"},

@@ -135,8 +135,9 @@ Consent and grant routes (`/api/v1`, browser session; writes need CSRF):
 
 Audit actions (in each granted org): `oauth.grant_created` (with `client_id`, scopes and, for
 third parties, `resource`), `oauth.grant_revoked`, `oauth.scope_used` for each high-risk use,
-and `mcp.tool_called` for each change or high-risk read an MCP tool makes (`client_id`, tool,
-command, method, route; never arguments or bodies).
+and `mcp.tool_called` for each change or high-risk read an MCP tool makes (`grant_id`,
+`client_id`, tool, command, method, route; never arguments or bodies). Other MCP reads,
+including `resources/read`, are logged by the panel (`mcp tool called`) with the same fields.
 
 ### Remote MCP (`/mcp`)
 
@@ -145,8 +146,15 @@ cookies are ignored and never passed on. The token may be a Berth CLI token (res
 a third-party token (resource `"mcp"`); any other audience is refused. Each tool call is
 dispatched in-process into `/api/v1` with the caller's own bearer, so scopes, roles, org
 binding, rate limits and audits apply exactly as for the CLI. The tools are those of
-`berth mcp` (cli/README.md "MCP"). High-risk commands are hidden unless the URL has
-`?high_risk=1`; the grant's scopes still apply.
+`berth mcp` (cli/README.md "MCP", docs/MCP.md), each annotated with `readOnlyHint`,
+`destructiveHint`, `idempotentHint` and `openWorldHint`; the server also offers the
+`berth://` resource templates and prompts listed in docs/MCP.md, read through the same
+commands. High-risk commands are hidden unless the URL has `?high_risk=1`; the grant's scopes
+still apply. Commands whose answer is a secret (`variable reveal`, `org-variable reveal`,
+`database reveal`, `storage presign`) are never available over MCP, and the one-time
+credential in the answer of `api-token create`, `org invite`, `org invite-renew`,
+`preview share`, `node join-token` and `platform reset-password` is replaced with
+`<withheld over MCP>`; the endpoints themselves are unchanged for the CLI and the web UI.
 
 | Status | When |
 |---|---|
@@ -154,8 +162,8 @@ binding, rate limits and audits apply exactly as for the CLI. The tools are thos
 | 403 + `WWW-Authenticate: Bearer error="insufficient_scope", scope="…"` | Only with `--mcp-scope-challenge`: a call needs a scope the grant lacks (otherwise this is a tool error naming the scope) |
 | 404 `not_found` | MCP is turned off |
 
-Tool calls are limited to 120 per user per minute (`--mcp-rate-limit`); over the limit a call
-returns a tool error. Results are cut at 24 KiB (`--mcp-max-result-bytes`). Request bodies are
+Tool calls and resource reads are limited to 120 per user per minute (`--mcp-rate-limit`);
+over the limit a call returns a tool error. Results are cut at 24 KiB (`--mcp-max-result-bytes`). Request bodies are
 capped at 1 MiB.
 
 ## Platform accounts and email

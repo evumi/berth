@@ -52,6 +52,14 @@ var serviceSpecs = []*spec{
 			num("keep-for", "retention.keep_for", "Keep backups for N --keep-unit"),
 			str("keep-unit", "retention.unit", "days (default), weeks or months")},
 		before: backupScheduleBody},
+	{name: "service log-search", use: "Search stored runtime or build log lines, newest first", method: "GET", path: svcP + "/logs/search", scope: "logs:read",
+		query: []qparam{envQuery, q("source", "source", "runtime (default) or build"), q("from", "from", "RFC 3339 start (default 1 h ago)"), q("to", "to", "RFC 3339 end (exclusive)"),
+			q("query", "q", "Case-insensitive substring (at most 256 bytes)"), q("regex", "regex", "1: --query is an RE2 regular expression"), q("stream", "stream", "stdout or stderr"),
+			q("instance", "instance", "Only this instance"), q("node", "node", "Only this node"), q("limit", "limit", "1-500 (default 100)"), q("cursor", "cursor", "The previous page's next")}},
+	{name: "service log-context", use: "Stored lines of the same instance around one search hit, oldest first", method: "GET", path: svcP + "/logs/context", scope: "logs:read",
+		query: []qparam{envQuery, q("line", "id", "ID of a log-search hit"), q("before", "before", "Older lines, 0-200 (default 25)"), q("after", "after", "Newer lines, 0-200 (default 25)")}},
+	{name: "service log-retention", use: "Stored runtime log history policy", method: "GET", path: svcP + "/logs/retention", scope: "logs:read", query: []qparam{envQuery}},
+	{name: "service http-metrics", use: "Requests per minute and status codes", method: "GET", path: svcP + "/http-metrics", scope: "services:read", query: []qparam{envQuery, q("since", "since", "RFC 3339 start (default 1 h ago, at most 7 days)")}},
 	{name: "service preview-database", use: "Preview mode of a database: shared or environment", method: "PUT", path: svcP + "/preview-database", scope: "services:write", body: []field{req("mode", "mode", "shared or environment")}},
 
 	// ---- deployments ----
@@ -104,6 +112,8 @@ var serviceSpecs = []*spec{
 	{name: "domain add", use: "Attach a hostname", method: "POST", path: svcP + "/domains", scope: "services:write",
 		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), req("hostname", "hostname", "Hostname")}},
 	{name: "domain remove", use: "Detach a domain", method: "DELETE", path: orgP + "/domains/{domain}", scope: "services:write"},
+	{name: "domain dns-check", use: "Check a domain's DNS now (also wakes its certificate request); shows dns and certificate state", method: "POST", path: svcP + "/domains/{domain}/dns-check", scope: "services:write"},
+	{name: "domain dns-targets", use: "Where a custom domain may point (CNAME target, ingress addresses)", method: "GET", path: svcP + "/domain-dns-targets", scope: "services:read", query: []qparam{envQuery}},
 }
 
 // inferSourceType sets source.type from the source flags given (image or git).

@@ -51,6 +51,15 @@ type Command struct {
 	ReadOnly bool
 	// Wait commands queue a deployment the caller may follow.
 	Wait bool
+	// Secret commands answer with a credential and nothing else (a revealed value, a signed
+	// URL); MCP never runs them, so no secret reaches a model's context.
+	Secret bool
+	// Redact are top-level answer keys holding a one-time credential (an invitation or share
+	// URL, a token secret); MCP replaces their values so the action itself still works.
+	Redact []string
+	// Destructive commands may remove or overwrite state; Idempotent ones can be repeated
+	// with the same effect. Both become MCP tool hints (see safety.go).
+	Destructive, Idempotent bool
 
 	spec *spec
 }
@@ -126,6 +135,8 @@ func newCommand(s *spec) Command {
 		Name: s.name, Use: s.use, Method: s.method, Path: s.path, Scope: s.scope,
 		Group: strings.SplitN(s.name, " ", 2)[0], Out: s.out, Aliases: s.aliases,
 		HighRisk: highRiskScopes[s.scope], ReadOnly: s.method == "GET", Wait: s.wait, spec: s,
+		Secret: secretAnswers[s.name], Redact: oneTimeCredentials[s.name],
+		Destructive: isDestructive(s), Idempotent: s.method != "POST",
 	}
 	envDefault := func(name string, k Kind) string {
 		if k == KindInt || k == KindBool {

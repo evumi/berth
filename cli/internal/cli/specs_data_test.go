@@ -3,6 +3,8 @@ package cli
 const prj = org + "/projects/prj_1"
 
 var dataCases = []specCase{
+	{spec: "database catalog", args: []string{"database", "catalog"}, method: "GET", uri: "/api/v1/database-catalog"},
+	{spec: "database shared", args: []string{"database", "shared", "--org", "org_1", "--exclude-project", "prj_1"}, method: "GET", uri: org + "/shared-databases?project=prj_1"},
 	{spec: "database connection", args: []string{"database", "connection", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/connection?environment=env_1"},
 	{spec: "database reveal", args: []string{"database", "reveal", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/connection/reveal"},
 	{spec: "database external-access", args: []string{"database", "external-access", "--org", "org_1", "--service", "svc_1", "--enabled", "--port", "25432", "--allow-cidrs", "1.2.3.0/24,10.0.0.0/8", "--tls"}, method: "PUT", uri: svc + "/external-access", body: `{"enabled":true,"port":25432,"allow_cidrs":["1.2.3.0/24","10.0.0.0/8"],"tls":true}`},

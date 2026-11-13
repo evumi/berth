@@ -7,6 +7,9 @@ import (
 
 var dataSpecs = []*spec{
 	// ---- databases ----
+	{name: "database catalog", use: "Engines and versions a database service can be created with (service create --database-kind)", method: "GET", path: "/database-catalog", scope: "projects:read"},
+	{name: "database shared", use: "The organization's databases other projects may link (names only, never credentials)", method: "GET", path: orgP + "/shared-databases", scope: "services:read",
+		query: []qparam{q("exclude-project", "project", "Leave out this project's own databases")}},
 	{name: "database connection", use: "Connection metadata (no credentials)", method: "GET", path: svcP + "/connection", scope: "services:read", query: []qparam{envQuery}},
 	{name: "database reveal", use: "Reveal the database credentials (scope secrets:reveal; audited)", method: "POST", path: svcP + "/connection/reveal", scope: "secrets:reveal", query: []qparam{envQuery}},
 	{name: "database external-access", use: "Set external access", method: "PUT", path: svcP + "/external-access", scope: "services:write",
