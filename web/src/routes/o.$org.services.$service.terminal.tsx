@@ -2,9 +2,12 @@ import * as React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Terminal, type TerminalHandle } from '@wterm/react'
+import type { GhosttyCore } from '@wterm/ghostty'
 import { Link2Off, Lock, Plug, RotateCw, ServerOff, SquareTerminal } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { canUseTerminal, openTerminal, type Shell, type TerminalErrorCode, type TerminalSession } from '@/lib/terminal'
+import { loadTerminalCore } from '@/lib/terminal-core'
+import { useResolvedTheme } from '@/lib/theme'
 import type { ServiceInstance } from '@/lib/types'
 import { cn, shortId } from '@/lib/utils'
 import { useT } from '@/i18n'
@@ -58,7 +61,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
 
   const [phase, setPhase] = React.useState<Phase>('idle')
   const [attempt, setAttempt] = React.useState(0)
-  const [mounted, setMounted] = React.useState(false) // the terminal of this attempt exists
+  const [mounted, setMounted] = React.useState(false) // the session of this attempt started
   const [exitCode, setExitCode] = React.useState<number | null>(null)
   const [error, setError] = React.useState<TerminalErrorCode | null>(null)
   const [shellName, setShellName] = React.useState('')
@@ -66,9 +69,28 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
   const session = React.useRef<TerminalSession | null>(null)
   const term = React.useRef<TerminalHandle | null>(null)
   const termReady = React.useRef(false)
-  const pending = React.useRef<Uint8Array[]>([])
+  const pending = React.useRef<Uint8Array[]>([]) // output that arrived before the terminal
   const box = React.useRef<HTMLDivElement>(null)
   const sessionInstance = React.useRef<ServiceInstance | undefined>(undefined)
+  // The Ghostty core of this attempt; 'builtin' when it failed or timed out and wterm's own core
+  // stands in, so a blocked or stale WASM asset never costs the user their shell.
+  const [core, setCore] = React.useState<GhosttyCore | 'builtin' | null>(null)
+  const coreAttempt = React.useRef(0)
+  // A core that finishes loading after the panel is gone is disposed, not kept.
+  React.useEffect(() => () => {
+    coreAttempt.current = -1
+  }, [])
+  // A core is released after the terminal that used it is gone (children unmount first).
+  React.useEffect(() => () => {
+    if (core && core !== 'builtin') core.dispose()
+  }, [core])
+
+  // Theme tokens are CSS variables; re-read them so the core's default colors (what OSC 10/11
+  // queries answer, what OSC 110/111 restore) follow a light/dark switch mid-session.
+  const scheme = useResolvedTheme()
+  React.useEffect(() => {
+    term.current?.instance?.setThemeColors(null)
+  }, [scheme])
 
   const stop = React.useCallback(() => {
     session.current?.close()
@@ -87,8 +109,21 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
     setExitCode(null)
     setMounted(false)
     setSize(null)
+    setCore(null)
     termReady.current = false
     pending.current = []
+    // Fetch the emulator while the socket handshakes; only the latest attempt keeps its core.
+    coreAttempt.current = n
+    loadTerminalCore().then(
+      (c) => {
+        if (coreAttempt.current === n) setCore(c)
+        else c.dispose()
+      },
+      (err: unknown) => {
+        console.warn('terminal: Ghostty core unavailable, using the built-in core', err)
+        if (coreAttempt.current === n) setCore('builtin')
+      },
+    )
     const s = openTerminal(org, instance.id, { ...estimateSize(box.current), shell }, {
       onReady: (sh) => {
         if (session.current !== s) return
@@ -124,6 +159,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
   }
 
   const active = phase === 'connecting' || phase === 'open'
+  const showTerm = mounted && core !== null
   const shown = sessionInstance.current ?? instance
 
   if (instancesQ.isPending) return <div className="h-64 animate-skeleton rounded-lg border border-border-light bg-fill-weak" />
@@ -209,18 +245,20 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
           {size && mounted && <span className="shrink-0 tabular-nums">{`${size.cols}×${size.rows}`}</span>}
         </div>
         <div ref={box} className="relative h-[min(64vh,600px)] min-h-72">
-          {mounted && (
+          {showTerm && (
             <Terminal
               key={attempt}
               ref={term}
+              core={core === 'builtin' ? undefined : core}
               autoResize
               cursorBlink
               className="berth-tty"
               aria-label={t.service.tabs.terminal}
               onReady={(wt) => {
                 termReady.current = true
+                // Kept, not drained: a remount (React dev mounts twice) re-initializes the shared
+                // core, and the new instance must replay what the session printed before it.
                 for (const p of pending.current) wt.write(p)
-                pending.current = []
                 setSize({ cols: wt.cols, rows: wt.rows })
                 session.current?.resize(wt.cols, wt.rows)
                 wt.focus()
@@ -232,13 +270,14 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
               onData={(d) => session.current?.send(d)}
             />
           )}
-          {!mounted && (
+          {!showTerm && (
             <div className="absolute inset-0 grid place-items-center p-6 text-center">
-              {phase === 'error' && error ? (
+              {phase === 'error' && error && !mounted ? (
                 <ErrorPanel code={error} onRetry={connect} />
               ) : (
                 <p className={cn('max-w-md font-desc text-base text-[var(--tty-8)]')}>
-                  {phase === 'connecting' ? t.terminal.connecting : t.terminal.pickHint}
+                  {/* While the core loads, an ended session says so instead of "connecting". */}
+                  {active ? t.terminal.connecting : mounted ? status : t.terminal.pickHint}
                 </p>
               )}
             </div>

@@ -113,3 +113,60 @@ test('a member can connect once the owner allowed it', async ({ page }) => {
   await page.getByRole('button', { name: '连接' }).click()
   await expect(page.getByTestId('terminal-status')).toContainText('已连接')
 })
+
+test('the Ghostty core renders graphemes, underline styles, links and the alternate screen', async ({ page }) => {
+  const wasm: string[] = []
+  const builtin: string[] = []
+  page.on('request', (r) => {
+    if (r.url().includes('ghostty-vt')) wasm.push(r.url())
+    if (r.url().includes('wasm-inline')) builtin.push(r.url())
+  })
+  const warnings: string[] = []
+  page.on('console', (m) => {
+    if (m.text().includes('Ghostty core unavailable')) warnings.push(m.text())
+  })
+  await connect(page)
+  const box = page.locator('.wterm')
+  await expect(box).toContainText('root@web')
+  await box.click()
+  await page.keyboard.type('vtdemo')
+  await page.keyboard.press('Enter')
+  // A ZWJ family and a combining accent stay whole clusters.
+  const graphemes = box.locator('.term-row', { hasText: 'graphemes:' })
+  await expect(graphemes).toContainText('[\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}] [\u{1F1EF}\u{1F1F5}] [e\u0301] [क्षि]')
+  // SGR 4:3 with an SGR 58 colour is a coloured curly underline; 4:4 is dotted.
+  await expect(box.locator('span', { hasText: /^curly$/ })).toHaveAttribute('style', /text-decoration-style:wavy.*text-decoration-color:rgb\(247, ?110, ?102\)/)
+  await expect(box.locator('span', { hasText: /^dotted$/ })).toHaveAttribute('style', /text-decoration-style:dotted/)
+  // OSC 8 becomes a real link that opens without an opener.
+  const link = box.locator('a.term-link')
+  await expect(link).toHaveAttribute('href', 'https://berth.example.com/docs')
+  await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+
+  // A full-screen app owns the alternate screen; quitting restores the shell's output.
+  await page.keyboard.type('less')
+  await page.keyboard.press('Enter')
+  await expect(box).toContainText('PAGER-SCREEN')
+  await expect(box).not.toContainText('graphemes:')
+  await page.keyboard.type('q')
+  await expect(box).not.toContainText('PAGER-SCREEN')
+  await expect(box).toContainText('graphemes:')
+
+  expect(wasm.length).toBeGreaterThan(0)
+  // A silent fallback to wterm's built-in core would still pass the checks above.
+  expect(warnings).toEqual([])
+  expect(builtin).toEqual([])
+})
+
+test('the emulator loads only once a terminal connects', async ({ page }) => {
+  const loaded: string[] = []
+  page.on('request', (r) => {
+    if (/ghostty|wasm-inline|\.wasm/.test(r.url())) loaded.push(r.url())
+  })
+  await page.goto(`${ORG}/services/svc_web`)
+  await page.getByRole('link', { name: '终端' }).click()
+  await expect(page.getByRole('button', { name: '连接' })).toBeVisible()
+  expect(loaded).toEqual([])
+  await page.getByRole('button', { name: '连接' }).click()
+  await expect(page.getByTestId('terminal-status')).toContainText('已连接')
+  await expect.poll(() => loaded.some((u) => u.includes('ghostty-vt'))).toBe(true)
+})

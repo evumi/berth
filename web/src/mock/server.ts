@@ -3507,6 +3507,15 @@ export class MockEventSource {
 const te = new TextEncoder()
 const td = new TextDecoder()
 
+const VT_DEMO = [
+  'graphemes: [👨‍👩‍👧‍👦] [🇯🇵] [e\u0301] [क्षि] [漢字] [👍🏽]',
+  'sgr: \x1b[1mbold\x1b[0m \x1b[2mdim\x1b[0m \x1b[3mitalic\x1b[0m \x1b[7mreverse\x1b[0m \x1b[9mstrike\x1b[0m',
+  'underline: \x1b[4:1msingle\x1b[0m \x1b[4:2mdouble\x1b[0m \x1b[4:3;58:2::247:110:102mcurly\x1b[0m \x1b[4:4mdotted\x1b[0m \x1b[4:5mdashed\x1b[0m',
+  'ansi: ' + Array.from({ length: 16 }, (_, i) => `\x1b[${i < 8 ? 30 + i : 90 + i - 8}m${i.toString(16)}`).join('') + '\x1b[0m',
+  'rgb: \x1b[38;2;57;135;229mtruecolor\x1b[0m \x1b[48;5;208m 256 \x1b[0m',
+  'link: \x1b]8;;https://berth.example.com/docs\x1b\\berth docs\x1b]8;;\x1b\\',
+].join('\n')
+
 export class MockWebSocket {
   static readonly CONNECTING = 0
   static readonly OPEN = 1
@@ -3520,6 +3529,7 @@ export class MockWebSocket {
   onclose: ((e: CloseEvent) => void) | null = null
   onerror: ((e: Event) => void) | null = null
   private line = ''
+  private pager = false // `less` holds the alternate screen until q
   private cols = 80
   private rows = 24
   private cwd = '/app'
@@ -3604,6 +3614,14 @@ export class MockWebSocket {
     counters.terminal.typed += s
     for (const ch of s) {
       if (this.readyState !== 1) return
+      if (this.pager) {
+        if (ch === 'q') {
+          this.pager = false
+          this.out('\x1b[?1049l')
+          this.prompt()
+        }
+        continue
+      }
       if (ch === '\r' || ch === '\n') {
         this.out('\r\n')
         const cmd = this.line.trim()
@@ -3675,6 +3693,17 @@ export class MockWebSocket {
       case 'uname':
         w('Linux')
         return false
+      case 'vtdemo':
+        // Emulator fixture: graphemes, SGR and underline styles, colors, OSC 8.
+        w(VT_DEMO)
+        return false
+      case 'less': {
+        // A full-screen app: alternate screen, cursor addressing, reverse-video status line.
+        this.pager = true
+        const body = Array.from({ length: Math.max(1, this.rows - 1) }, (_, i) => `\x1b[${i + 1};1H${i === 0 ? 'PAGER-SCREEN' : '~'}`).join('')
+        this.out(`\x1b[?1049h\x1b[H\x1b[2J${body}\x1b[${this.rows};1H\x1b[7m(END) q to quit\x1b[0m`)
+        return true
+      }
       default:
         w(`sh: ${name}: not found`)
         return false

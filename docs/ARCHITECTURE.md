@@ -2452,9 +2452,14 @@ exec with a TTY (`internal/agent/docker/exec.go`). API contract in API.md "Termi
   with 1008, stops relaying input and output, and hangs the process up. Store errors other than
   "not found" keep the session (the next tick checks again). Session expiry has no hook: it is
   noticed within 30 s.
-- **Browser**: `@wterm/react` (WebAssembly core). The CSP allows `'wasm-unsafe-eval'` (WebAssembly
-  compilation only, no JavaScript eval) and `style-src-attr 'unsafe-inline'` (wterm colours cells
-  with style attributes; `<style>` elements still need the nonce) and nothing else unsafe.
+- **Browser**: `@wterm/react` (DOM renderer: native selection, copy/paste, find, screen-reader
+  input) on the libghostty VT core (`@wterm/ghostty`, Ghostty's parser compiled to WebAssembly).
+  The core and its WASM are imported only when a terminal connects (`web/src/lib/terminal-core.ts`)
+  and are served as a hashed `application/wasm` asset; if they fail to load, wterm's built-in core
+  stands in. Theme colours come from the `--tty-*` tokens, re-read on a light/dark switch. The CSP
+  allows `'wasm-unsafe-eval'` (WebAssembly compilation only, no JavaScript eval) and
+  `style-src-attr 'unsafe-inline'` (wterm colours cells with style attributes; `<style>` elements
+  still need the nonce) and nothing else unsafe.
 - **Proven by**: `internal/agent/exec_test.go` (fake runtime: echo, redaction across writes,
   resize, exit codes, close/idle/max/limits, SIGHUP→SIGKILL→drop, rate limit),
   `internal/agent/exec_docker_test.go` (`//go:build docker`, busybox: echo with a redacted env

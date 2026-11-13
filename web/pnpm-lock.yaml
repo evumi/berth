@@ -63,11 +63,14 @@ importers:
         specifier: ^9.3.1
         version: 9.3.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@wterm/dom':
-        specifier: 0.5.5
-        version: 0.5.5
+        specifier: 0.5.7
+        version: 0.5.7
+      '@wterm/ghostty':
+        specifier: 0.5.7
+        version: 0.5.7
       '@wterm/react':
-        specifier: 0.5.5
-        version: 0.5.5(@wterm/dom@0.5.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+        specifier: 0.5.7
+        version: 0.5.7(@wterm/dom@0.5.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       class-variance-authority:
         specifier: ^0.7.1
         version: 0.7.1
@@ -1639,16 +1642,19 @@ packages:
   '@vitest/spy@5.0.5':
     resolution: {integrity: sha512-lwJRExuH417257Q5wv9QYugN9IMJkoxcrKrYxGPQkBzl7wlNpTUxD/5yNX4ESKVUIShKPgkGchYPFMWOOk0wzw==}
 
-  '@wterm/core@0.5.5':
-    resolution: {integrity: sha512-0dvlZuXMDFvaGr1B0wPqXx8qw5UVfE3gc/BkhpLd0t9zsYdmiIRJPEFmEJkFxzIQlffPbnEP5sQ6iT+XyjT1pg==}
+  '@wterm/core@0.5.7':
+    resolution: {integrity: sha512-Dc12KwlWaCrTLABYNqm2OIxlC8vFsTejcJb8uql9oNucn5hj/YVldNOuBDddtSXJCasLBTPJQxdCnhnGZRYHKg==}
 
-  '@wterm/dom@0.5.5':
-    resolution: {integrity: sha512-eUSgc4a0/8WxYLpjp/4UgLUI9K/Ret5O8LKljx4swT0B1bcQpZtyxgt/LZ/Sp7DFxEB2eesgy4OSB0TQsmSS1A==}
+  '@wterm/dom@0.5.7':
+    resolution: {integrity: sha512-yqnn43PnPdexno0ZHEC94iYIOBhximQBTVDr3qhRuhO3IQ69TjbFHNf7d5+ooRaXcEmPYz38bDNV7OXG+qzV/A==}
 
-  '@wterm/react@0.5.5':
-    resolution: {integrity: sha512-io5Ctc5/iSLbuojbUR/1mSmzXxJ0MOlzGrpJ7Sz3ORVh2Hof/aFTEpyxKr/hHFLQ8qufcFWhW81sFjKMtcm79w==}
+  '@wterm/ghostty@0.5.7':
+    resolution: {integrity: sha512-shvpcqzIaz5QuLoTqZ0miotG9GU6/cWPm/7ntjwylhozDRX+wt7DYwvXQenJJ2WtaSSn+wmoMJYplHXDFLjHIQ==}
+
+  '@wterm/react@0.5.7':
+    resolution: {integrity: sha512-g2KSBU7TajJZHpdkOq1u1Tst6RYmTAezeFLx93ymTHq5Y3Q3MKiTnbUwISSny0bRUHRXLrTKevpeBmGErGmMNg==}
     peerDependencies:
-      '@wterm/dom': 0.5.5
+      '@wterm/dom': 0.5.7
       react: ^18.0.0 || ^19.0.0
       react-dom: ^18.0.0 || ^19.0.0
 
@@ -4288,15 +4294,19 @@ snapshots:
 
   '@vitest/spy@5.0.5': {}
 
-  '@wterm/core@0.5.5': {}
+  '@wterm/core@0.5.7': {}
 
-  '@wterm/dom@0.5.5':
+  '@wterm/dom@0.5.7':
     dependencies:
-      '@wterm/core': 0.5.5
+      '@wterm/core': 0.5.7
 
-  '@wterm/react@0.5.5(@wterm/dom@0.5.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+  '@wterm/ghostty@0.5.7':
     dependencies:
-      '@wterm/dom': 0.5.5
+      '@wterm/core': 0.5.7
+
+  '@wterm/react@0.5.7(@wterm/dom@0.5.7)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)':
+    dependencies:
+      '@wterm/dom': 0.5.7
       react: 19.3.1
       react-dom: 19.3.1(react@19.3.1)
 
