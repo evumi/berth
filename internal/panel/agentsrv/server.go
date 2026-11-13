@@ -86,6 +86,11 @@ type Server struct {
 	removedMu sync.Mutex
 	removed   map[string]bool
 
+	// gone: node id -> its last disconnect, for the "node connected" record that ends an
+	// outage (how long it was away and why it left). Lost on restart.
+	goneMu sync.Mutex
+	gone   map[string]goneRecord
+
 	// lifeMus (node id -> *sync.Mutex) orders a stream's registration against the teardown of
 	// the same node's previous one; other nodes connect and disconnect in parallel.
 	lifeMus sync.Map
@@ -492,8 +497,15 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			RemoteAddr: c.remoteAddr, Path: ControlPathOf(c.remoteAddr), PanelEpoch: s.epoch}}})
 	}()
 	go s.pushEndpoints(c)
-	s.log.Info("node connected", "node", n.ID, "version", n.Version, "ingress", n.Ingress,
-		"remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr)
+	connAttrs := []any{"node", n.ID, "version", n.Version, "ingress", n.Ingress,
+		"remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr}
+	if g, ok := s.takeGone(n.ID); ok {
+		connAttrs = append(connAttrs, "away", now.Sub(g.at).Round(time.Second), "left_because", g.reason, "left_via", g.path)
+		if hello.GetControlSwitchError() != "" {
+			connAttrs = append(connAttrs, "agent_switch_error", hello.GetControlSwitchError())
+		}
+	}
+	s.log.Info("node connected", connAttrs...)
 	hooks := s.reg.getHooks()
 	if hooks.OnHello != nil {
 		node := *n
@@ -563,7 +575,17 @@ loop:
 		if hooks.OnDisconnect != nil {
 			hooks.OnDisconnect(n.ID)
 		}
-		s.log.Info("node disconnected", "node", n.ID)
+		lastMu.Lock()
+		quiet := s.now().Sub(last)
+		lastMu.Unlock()
+		reason := disconnectReason(result)
+		s.putGone(n.ID, goneRecord{at: s.now(), reason: reason, path: ControlPathOf(c.remoteAddr)})
+		// The fields say whether the stream died quietly (the network: last message long ago, a
+		// transport error) or was closed (the agent restarting, the panel stopping).
+		s.log.Log(ctx, disconnectLevel(result), "node disconnected", "node", n.ID, "reason", reason, "lasted", s.now().Sub(now).Round(time.Second),
+			"last_message", quiet.Round(time.Second), "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "dialed", c.dialAddr)
+	} else {
+		s.log.Info("node stream replaced", "node", n.ID, "remote", c.remoteAddr, "path", ControlPathOf(c.remoteAddr), "reason", disconnectReason(result))
 	}
 	life.Unlock()
 	if errors.Is(result, context.Canceled) {
@@ -855,6 +877,7 @@ func (s *Server) RemoveNode(ctx context.Context, nodeID string) error {
 			return fmt.Errorf("delete node: %w", err)
 		}
 	}
+	s.takeGone(nodeID)
 	s.log.Info("node removed", "node", nodeID)
 	return nil
 }

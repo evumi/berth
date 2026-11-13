@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/backup"
@@ -66,6 +67,9 @@ type agent struct {
 	conns     *panelConns
 	// control is what the stream reports about its path (meshcontrol.go).
 	control controlState
+	// onAdopt runs when the panel acknowledges a stream (HelloAck): the run loop closes an
+	// outage there, not when a channel merely got READY (outage.go).
+	onAdopt atomic.Pointer[func()]
 
 	sessMu sync.Mutex
 	sess   *session
@@ -421,6 +425,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}
 
 	attempt, unreachable, idx := 0, 0, 0
+	var down outage
 	for {
 		// A changed list restarts at its first address, so a new endpoint is tried right away.
 		// The mesh control address leads once the node joined; it is preferred on every
@@ -444,7 +449,14 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			delay := backoff(unreachable, cfg.ReconnectMin, max(cfg.ReconnectMin, cfg.DialBudget))
 			unreachable++
 			a.control.releaseHold() // a held-off mesh address beats no panel at all
-			a.log.Warn("panel unreachable, retrying", "panels", addrs, "err", err, "in", delay.Round(time.Millisecond))
+			probe := down.failedRound(time.Now(), err)
+			a.log.Warn("panel unreachable, retrying", "panels", addrs, "err", err, "in", delay.Round(time.Millisecond),
+				"down", time.Since(down.start).Round(time.Second), "round", down.rounds)
+			if probe {
+				// In the background: probing (up to its budget) never delays the next dial.
+				snap := down
+				go a.logOutageProbe(ctx, snap, slices.Clone(addrs))
+			}
 			if !sleepCtx(ctx, delay) {
 				return nil
 			}
@@ -453,6 +465,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		unreachable, idx = 0, i
 		addr := addrs[idx]
 		a.log.Info("dialing panel", "panel", addr, "path", a.pathOf(addr))
+		var adopted atomic.Bool
+		restored := a.restoredLogger(ctx, down, addr, &adopted)
+		a.onAdopt.Store(&restored)
 		start := time.Now()
 		conn, err := conns.use(addr)
 		if err == nil {
@@ -462,6 +477,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			return nil
 		}
 		lasted := time.Since(start)
+		a.onAdopt.Store(nil)
 		if lasted > time.Minute {
 			attempt = 0
 		}
@@ -474,7 +490,14 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			idx = i // the session may have moved to the mesh address
 		}
 		idx = nextPanelAddr(len(addrs), idx, lasted)
-		a.log.Warn("panel stream ended, reconnecting", "panel", addr, "err", err, "in", delay.Round(time.Millisecond))
+		a.log.Warn("panel stream ended, reconnecting", "panel", addr, "path", a.pathOf(addr), "err", err, "in", delay.Round(time.Millisecond),
+			"lasted", lasted.Round(time.Second), "adopted", adopted.Load())
+		// A stream the panel never adopted does not end the outage: it goes on, with this error.
+		if adopted.Load() || lasted > time.Minute || !down.active() {
+			down.begin(time.Now(), err)
+		} else {
+			down.streamFailed(err)
+		}
 		if !sleepCtx(ctx, delay) {
 			return nil
 		}
@@ -613,6 +636,9 @@ func (a *agent) openStream(ctx context.Context, client agentpb.AgentServiceClien
 				}
 				r.adopt.Do(func() { a.setSess(s, nil) })
 				r.ackMu.Do(func() { close(r.acked) })
+				if f := a.onAdopt.Load(); f != nil {
+					(*f)()
+				}
 				a.log.Debug("panel adopted the stream", "panel", addr, "remote", ack.GetRemoteAddr(), "path", ack.GetPath())
 				continue
 			}

@@ -39,6 +39,7 @@ func (p Peer) HasTag(tag string) bool {
 // Status is the part of `tailscale status --json` (ipnstate.Status) the agent reads.
 type Status struct {
 	BackendState string          `json:"BackendState"` // Running when logged in and up
+	Health       []string        `json:"Health"`       // tailscaled's own warnings (DERP, DNS, ...)
 	Self         Peer            `json:"Self"`
 	Peer         map[string]Peer `json:"Peer"`
 }

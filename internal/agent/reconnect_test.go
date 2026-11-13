@@ -48,7 +48,9 @@ func enrolledAgent(t *testing.T, p *fakePanel, addr string, cfg Config, pushed [
 		}
 	}
 	cfg.PanelAddr, cfg.DataDir, cfg.Version = addr, dir, "test"
-	cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	cfg.HeartbeatInterval = time.Hour
 	done := make(chan struct{})
 	go func() {
