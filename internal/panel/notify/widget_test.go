@@ -296,3 +296,34 @@ func TestChannelFormatValidation(t *testing.T) {
 		t.Fatalf("format back to text: %+v %v", s, err)
 	}
 }
+
+func TestWidgetResolvedDropsZeroCounts(t *testing.T) {
+	for _, kind := range []string{UptimeDown, HealthFailing, ContainerOOM, ContainerCrashLoop} {
+		e := Event{Kind: kind, OrgID: "o", Service: "api", Monitor: "home", Hostname: "shop.example", State: StateResolved, Threshold: 3, Window: 5 * time.Minute}
+		for _, r := range widgetFor("en", e, "").F {
+			if strings.HasPrefix(r[1], "0") {
+				t.Errorf("%s resolved shows %q: %q", kind, r[0], r[1])
+			}
+		}
+		e.State = StateFiring
+		e.Value = 2
+		if len(widgetFor("en", e, "").F) == 0 {
+			t.Errorf("%s firing lost its rows", kind)
+		}
+	}
+}
+
+func TestWidgetMeterScale(t *testing.T) {
+	tests := []struct{ v, q, p, wq float64 }{
+		{12.4, 5, 50, 20.2}, // small rates: the bar spans twice the larger
+		{0.8, 5, 8, 50},
+		{93, 80, 93, 80}, // otherwise 0-100%
+		{140, 5, 140, 5},
+	}
+	for _, tt := range tests {
+		m := widgetFor("en", Event{Kind: HTTPErrors, Service: "api", State: StateFiring, Value: tt.v, Threshold: tt.q}, "").M
+		if m == nil || m.P != tt.p || m.Q != tt.wq {
+			t.Errorf("%v/%v: %+v", tt.v, tt.q, m)
+		}
+	}
+}

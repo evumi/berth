@@ -1,11 +1,14 @@
 package notify
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHonkValidation(t *testing.T) {
@@ -101,5 +104,54 @@ func TestHonkGateway(t *testing.T) {
 		if got != tt.want || ok != tt.ok {
 			t.Errorf("honkGateway(%q, %v) = %q, %v", tt.raw, tt.allowHTTP, got, ok)
 		}
+	}
+}
+
+func TestHonkCardFitsLimits(t *testing.T) {
+	// Honk's profile v1 limits, the same as Telegram's: 32 KB raw, 4 KB after zlib level 9.
+	var buf bytes.Buffer
+	w, _ := zlib.NewWriterLevel(&buf, zlib.BestCompression)
+	w.Write([]byte(honkCard))
+	w.Close()
+	if len(honkCard) > 32*1024 || buf.Len() > 4*1024 {
+		t.Fatalf("card is %d bytes, %d compressed", len(honkCard), buf.Len())
+	}
+	for _, bad := range []string{"<style", "<script", "<svg", "url("} {
+		if strings.Contains(honkCard, bad) {
+			t.Errorf("card contains %s, which Honk drops", bad)
+		}
+	}
+}
+
+func TestHonkData(t *testing.T) {
+	dep := Event{Kind: DeploymentFailed, OrgID: "org_1", Project: "shop", Service: "web", Environment: "production", DeploymentID: "dep_1", Detail: "build failed"}
+	m := honkCardData(widgetFor("en", dep, "https://panel.example/o/org_1/services/s/deployments/dep_1"))
+	want := map[string]string{
+		"b": "Failed", "h": "shop / web", "e": "Deployment · production", "c": honkTones["bad"].color, "k": honkTones["bad"].tint, "g": "!",
+		"k0": "Deployment ID", "v0": "dep_1", "m0": "monospace", "x1": "none", "x2": "none", "xm": "none",
+		"r": "build failed", "uc": "Open in Berth",
+	}
+	for k, v := range want {
+		if m[k] != v {
+			t.Errorf("%s = %q, want %q", k, m[k], v)
+		}
+	}
+	for _, k := range []string{"xf", "x0", "xr", "xu"} {
+		if _, ok := m[k]; ok {
+			t.Errorf("%s set: a shown section must not carry a hide key", k)
+		}
+	}
+
+	alert := Event{Kind: HTTPErrors, OrgID: "org_1", Project: "shop", Service: "web", State: StateFiring, Value: 140, Threshold: 5, Window: 5 * time.Minute}
+	m = honkCardData(widgetFor("en", alert, ""))
+	if m["mp"] != "100.0" || m["mq"] != "5.0" || m["xm"] != "" || m["xu"] != "none" || m["xr"] != "none" {
+		t.Errorf("meter card %v", m)
+	}
+
+	// A long reason is trimmed so the data stays within Honk's 1 KB.
+	dep.Detail = strings.Repeat("失败原因", 400)
+	b, _ := json.Marshal(honkCardData(widgetFor("zh", dep, "")))
+	if len(b) > widgetDataMax {
+		t.Fatalf("data is %d bytes", len(b))
 	}
 }

@@ -20,20 +20,21 @@
 [hidden]{display:none!important}
 html,body{background:var(--surface)}
 body{margin:0;padding:16px 16px max(16px,env(safe-area-inset-bottom));font:400 14px/20px var(--sans);color:var(--text-body)}
-.t-ok{--c:var(--success)}.t-bad{--c:var(--danger)}.t-warn{--c:var(--warning)}.t-run{--c:var(--info)}.t-info{--c:var(--text-description)}
-.top{display:flex;align-items:center;height:24px}
-/* status: dot + neutral label; badge: tinted, for states that need attention */
-#s{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 8px;box-sizing:border-box;border:1px solid var(--border-light);border-radius:9999px;font:400 12px/16px var(--sans);color:var(--text-body);white-space:nowrap}
-#s i{width:6px;height:6px;border-radius:9999px;background:var(--c)}
-.t-run #s i{animation:p 1.4s ease-in-out infinite}
-@keyframes p{0%,100%{opacity:.2}50%{opacity:1}}
-@media (prefers-reduced-motion:reduce){.t-run #s i{animation:none}}
-.t-bad #s,.t-warn #s{gap:4px;height:20px;font-weight:500;background:var(--danger-bg);border-color:var(--danger-border);color:var(--danger-fg)}
-.t-warn #s{background:var(--warning-bg);border-color:var(--warning-border);color:var(--warning-fg)}
-#s svg{display:none;width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
-.t-bad #s i,.t-warn #s i{display:none}.t-bad #s svg,.t-warn #s svg{display:block}
-#h{margin:8px 0 0;font:500 16px/24px var(--sans);color:var(--text-title);overflow-wrap:break-word}
-#e{margin:0;color:var(--text-description)}
+.t-ok{--c:var(--success);--ct:rgba(0,180,137,.14);--cs:var(--success)}
+.t-bad{--c:var(--danger);--ct:rgba(245,75,69,.14);--cs:var(--danger-fg)}
+.t-warn{--c:var(--warning);--ct:rgba(255,142,29,.16);--cs:var(--warning-fg)}
+.t-run{--c:var(--info);--ct:rgba(2,127,255,.14);--cs:var(--info)}
+.t-info{--c:var(--text-description);--ct:var(--fill);--cs:var(--text-description)}
+/* header: a tone tile with a glyph, then status, title and sub line */
+.top{display:flex;align-items:center;gap:12px}
+#g{flex:none;display:flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:12px;background:var(--ct);color:var(--c);font:600 18px/1 var(--sans)}
+.t-run #g{animation:p 1.6s ease-in-out infinite}
+@keyframes p{0%,100%{opacity:.45}50%{opacity:1}}
+@media (prefers-reduced-motion:reduce){.t-run #g{animation:none}}
+.hd{min-width:0}
+#b{font:500 13px/18px var(--sans);color:var(--cs)}
+#h{margin:2px 0 0;font:600 16px/22px var(--sans);color:var(--text-title);overflow-wrap:break-word}
+#e{margin:0;font-size:13px;line-height:18px;color:var(--text-description);overflow-wrap:break-word}
 #f{display:grid;grid-template-columns:auto 1fr;gap:4px 16px;margin:12px 0 0;padding-top:12px;border-top:1px solid var(--border-light)}
 dt{color:var(--text-description)}
 dd{margin:0;color:var(--text-body);font-variant-numeric:tabular-nums;overflow-wrap:break-word;user-select:text;-webkit-user-select:text}
@@ -45,12 +46,11 @@ dd.m{font:400 13px/20px var(--mono);word-break:break-all}
 .bar{position:relative;height:6px;margin-top:4px;border-radius:9999px;background:var(--fill)}
 #mf{position:absolute;left:0;top:0;bottom:0;border-radius:9999px;background:var(--c)}
 #mk{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;border-radius:1px;background:var(--text-title)}
-#r{margin-top:12px;padding:12px;border:1px solid var(--border-light);border-radius:12px;background:var(--fill-weak);color:var(--text-body);white-space:pre-wrap;overflow-wrap:break-word;user-select:text;-webkit-user-select:text}
-#u{display:block;width:100%;height:40px;margin-top:16px;padding:0 16px;border:0;border-radius:9999px;background:var(--primary);color:var(--on-primary);font:500 14px/20px var(--sans);white-space:nowrap}
-#u:active{background:var(--primary-pressed)}
+#r{margin-top:12px;padding:10px 12px;border-left:3px solid var(--c);border-radius:4px 12px 12px 4px;background:var(--fill-weak);color:var(--text-body);white-space:pre-wrap;overflow-wrap:break-word;user-select:text;-webkit-user-select:text}
+#u{display:block;width:100%;height:40px;margin-top:14px;padding:0 16px;border:0;border-radius:12px;background:var(--fill);color:var(--text-title);font:600 14px/20px var(--sans);white-space:nowrap}
+#u:active{opacity:.7}
 </style></head><body class="t-info">
-<div class="top"><span id="s"><i></i><svg id="ic" viewBox="0 0 24 24"></svg><span id="b">Berth</span></span></div>
-<h1 id="h" hidden></h1><p id="e" hidden></p>
+<div class="top"><div id="g"></div><div class="hd"><div id="b">Berth</div><h1 id="h" hidden></h1><p id="e" hidden></p></div></div>
 <dl id="f" hidden></dl>
 <div id="m" hidden><div class="mt"><span id="ma"></span><span id="mb"></span></div><div class="bar"><i id="mf"></i><b id="mk"></b></div></div>
 <div id="r" hidden></div>
@@ -58,12 +58,8 @@ dd.m{font:400 13px/20px var(--mono);word-break:break-all}
 <script>
 (function () {
   var W = window.TelegramWidget, d = {};
-  // Lucide circle-alert and triangle-alert.
-  var I = {
-    bad: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
-    warn: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/>'
-  };
-  var T = { ok: 1, bad: 1, warn: 1, run: 1, info: 1 };
+  // Tone glyphs; honk.go's honkTones uses the same.
+  var T = { ok: '\u2713', bad: '!', warn: '!', run: '\u21bb', info: '\u2013' };
   function $(id) { return document.getElementById(id) }
   function put(id, v) { var e = $(id); e.textContent = v || ''; e.hidden = !v; return e }
   function pct(n) { n = +n || 0; return Math.max(0, Math.min(n, 100)) + '%' }
@@ -72,7 +68,7 @@ dd.m{font:400 13px/20px var(--mono);word-break:break-all}
     try { d = JSON.parse(W && W.publicData) || {} } catch (x) {}
     var t = T[d.t] ? d.t : 'info', f = $('f'), m = d.m;
     document.body.className = 't-' + t;
-    $('ic').innerHTML = I[t] || '';
+    $('g').textContent = T[t];
     $('b').textContent = d.b || 'Berth';
     put('h', d.h); put('e', d.e);
     f.textContent = '';

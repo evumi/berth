@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -54,8 +55,8 @@ type widgetData struct {
 }
 
 type widgetMeter struct {
-	P float64 `json:"p"` // value, 0-100
-	Q float64 `json:"q"` // threshold, 0-100
+	P float64 `json:"p"` // where the value sits on the bar, 0-100
+	Q float64 `json:"q"` // where the threshold sits on the bar, 0-100
 	A string  `json:"a"` // value as text
 	B string  `json:"b"` // threshold as text
 }
@@ -149,10 +150,19 @@ func widgetFor(lang string, e Event, link string) widgetData {
 	times := func(n int) string { return w.pick(fmt.Sprintf("%d 次", n), strconv.Itoa(n)) }
 	pct := func(v float64) string { return fmt.Sprintf("%.1f%%", v) }
 	meter := func() {
-		d.M = &widgetMeter{P: e.Value, Q: e.Threshold, A: pct(e.Value), B: w.pick("阈值 ", "Threshold ") + pct(e.Threshold)}
+		// A 0-100% bar leaves a 12% error rate against a 5% threshold as a sliver; below half,
+		// the bar spans twice the larger of the two so a breach looks like one.
+		top := 100.0
+		if m := max(e.Value, e.Threshold); m > 0 && m < 50 {
+			top = 2 * m
+		}
+		at := func(v float64) float64 { return math.Round(v/top*1000) / 10 }
+		d.M = &widgetMeter{P: at(e.Value), Q: at(e.Threshold), A: pct(e.Value), B: w.pick("阈值 ", "Threshold ") + pct(e.Threshold)}
 	}
 	window := func() { row("统计窗口", "Window", duration(w.zh, e.Window)) }
 	hostOnly := func(h string) { d.H, d.E = h, subject }
+	// A resolved incident's failure count is usually 0; "0 failed checks" reads as noise.
+	counted := func(v float64) bool { return v > 0 || e.State != StateResolved }
 
 	switch e.Kind {
 	case DeploymentRunning, DeploymentLive, DeploymentFailed, DeploymentCancelled, DeploymentInterrupted:
@@ -189,13 +199,19 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		if n == 0 {
 			n = int(e.Value)
 		}
-		row("退出次数", "Exits", times(n)+w.pick("（阈值 ", " (threshold ")+times(int(e.Threshold))+w.pick("）", ")"))
+		if counted(float64(n)) {
+			row("退出次数", "Exits", times(n)+w.pick("（阈值 ", " (threshold ")+times(int(e.Threshold))+w.pick("）", ")"))
+		}
 		window()
 	case ContainerOOM:
-		row("终止次数", "Kills", times(int(e.Value)))
+		if counted(e.Value) {
+			row("终止次数", "Kills", times(int(e.Value)))
+		}
 		window()
 	case HealthFailing:
-		row("持续失败", "Failing for", duration(w.zh, time.Duration(e.Value*float64(time.Second))))
+		if counted(e.Value) {
+			row("持续失败", "Failing for", duration(w.zh, time.Duration(e.Value*float64(time.Second))))
+		}
 	case HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh:
 		meter()
 		window()
@@ -206,7 +222,9 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		} else if e.Hostname == "" {
 			d.E = subject
 		}
-		row("连续失败", "Failed checks", times(int(e.Value)))
+		if counted(e.Value) {
+			row("连续失败", "Failed checks", times(int(e.Value)))
+		}
 	default:
 		d.T, d.B = "info", e.Kind
 	}
@@ -238,17 +256,19 @@ func widgetFor(lang string, e Event, link string) widgetData {
 	return d
 }
 
-// encode marshals d into at most widgetDataMax bytes, shedding the least important parts
-// first: the reason, then rows from the end, then the link; long names are cut last.
+// encode marshals d into at most widgetDataMax bytes.
 func (d widgetData) encode() string {
-	fits := func() (string, bool) {
+	b, _ := json.Marshal(d.fit(func(d widgetData) int {
 		b, _ := json.Marshal(d)
-		return string(b), len(b) <= widgetDataMax
-	}
-	for {
-		if s, ok := fits(); ok {
-			return s
-		}
+		return len(b)
+	}))
+	return string(b)
+}
+
+// fit returns d trimmed until size(d) is at most widgetDataMax, shedding the least important
+// parts first: the reason, then rows from the end, then the link; long names are cut last.
+func (d widgetData) fit(size func(widgetData) int) widgetData {
+	for size(d) > widgetDataMax {
 		switch {
 		case utf8.RuneCountInString(d.R) > 80:
 			d.R = truncRunes(d.R, utf8.RuneCountInString(d.R)/2)
@@ -264,9 +284,10 @@ func (d widgetData) encode() string {
 			d.H, d.E, d.B = truncRunes(d.H, 40), truncRunes(d.E, 20), truncRunes(d.B, 40)
 		default:
 			// Cannot happen with the fields above; an empty card still renders the caption.
-			return `{"v":1,"t":"info"}`
+			return widgetData{V: 1, T: "info"}
 		}
 	}
+	return d
 }
 
 // widgetLink is the panel page for e under base, or "" when there is none or the panel has
