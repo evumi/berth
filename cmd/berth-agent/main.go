@@ -1,7 +1,9 @@
-// Command berth-agent runs on every node and executes panel commands against local Docker.
+// Command berth-agent runs on every node and executes panel commands against the local
+// container engine: Docker, or rootful Podman with --container-engine podman.
 //
 //	berth-agent enroll --panel HOST:7001 --token TOKEN --ca-sha256 FP [--data-dir DIR]
 //	berth-agent run    --panel HOST:7001 [--data-dir DIR] [--backend-ip IP] [--traefik-api URL]
+//	                   [--container-engine docker|podman] [--engine-socket ADDR]
 //	berth-agent dataplane [--data-dir DIR] [--socket PATH]   (the forwarder's data plane; the agent starts it)
 //	berth-agent trust-registry --server HOST:PORT [--data-dir DIR] [--certs-dir DIR]
 //	berth-agent setup-runtime --name runsc --path /usr/local/bin/runsc [--daemon-json FILE] [--remove] [--dry-run]
@@ -26,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/agent/dataplane"
 	"github.com/evumi/berth/internal/agent/dockerconf"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agent/vip"
 	"github.com/evumi/berth/internal/debugsrv"
@@ -114,7 +117,10 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&cfg.TraefikDynamicDir, "traefik-dynamic-dir", "", "Traefik file provider directory (default <data-dir>/traefik/dynamic)")
 	// P1 previews: idle detection from Traefik's per-router request counters.
 	fs.StringVar(&cfg.TraefikMetrics, "traefik-metrics", "", "Traefik Prometheus metrics URL for per-router request counts (default http://127.0.0.1:18083/metrics; off disables)")
-	fs.StringVar(&cfg.DockerCertsDir, "docker-certs-dir", "", "Docker certs.d directory where the panel registry CA is trusted (default /etc/docker/certs.d)")
+	fs.StringVar(&cfg.DockerCertsDir, "docker-certs-dir", "", "certs.d directory where the panel registry CA is trusted (default /etc/docker/certs.d; /etc/containers/certs.d with Podman)")
+	// ---- container engine (owner: agent-runtime) ----
+	engineKind, engineSocket := engineFlags(fs)
+	// ---- end container engine ----
 	jsonLogs := fs.Bool("json-logs", false, "log as JSON")
 	pprofAddr := fs.String("pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6061 (empty: off)")
 	// ---- builder / agent-runtime flags (security fixes) ----
@@ -186,6 +192,9 @@ func run(ctx context.Context, args []string) error {
 		}
 		cfg.KVPort = p
 	}
+	if cfg.Engine, err = engineConfig(*engineKind, *engineSocket); err != nil {
+		return err
+	}
 	cfg.Logger = newLogger(*jsonLogs)
 	if err := debugsrv.Start(ctx, *pprofAddr, cfg.Logger); err != nil {
 		return err
@@ -198,7 +207,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	cfg.DialDeny = deny
-	bcfg := build.Config{Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
+	bcfg := build.Config{Engine: cfg.Engine, Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
 	// builder: the secrets-hash key lives with the agent's other node state.
 	bcfg.StateDir = cfg.DataDir
 	if *bkMemMB != 0 {
@@ -245,6 +254,26 @@ func run(ctx context.Context, args []string) error {
 // runDataplane runs the forwarder's data plane (ARCHITECTURE §11 "Dataplane process"): the
 // listeners, forwarded sessions, gateway DNS and external TLS ports, configured by the agent over
 // <data-dir>/dataplane.sock and independent of the agent's own restarts.
+// engineFlags registers --container-engine and --engine-socket; both fall back to
+// BERTH_CONTAINER_ENGINE and BERTH_ENGINE_SOCKET, then to Docker from the environment.
+func engineFlags(fs *flag.FlagSet) (kind, socket *string) {
+	kind = fs.String("container-engine", "", "container engine: docker or podman (rootful; env "+engine.EnvKind+"; default docker). The agent refuses to start when the socket is served by the other engine")
+	socket = fs.String("engine-socket", "", "container engine API endpoint (env "+engine.EnvSocket+"; default: DOCKER_HOST or /var/run/docker.sock for docker, CONTAINER_HOST or "+engine.DefaultPodmanSocket+" for podman)")
+	return kind, socket
+}
+
+func engineConfig(kind, socket string) (engine.Config, error) {
+	c := engine.Config{Socket: socket}
+	if kind != "" { // empty: engine.Config falls back to the environment, then Docker
+		k, err := engine.ParseKind(kind)
+		if err != nil {
+			return c, fmt.Errorf("--container-engine: %w", err)
+		}
+		c.Kind = k
+	}
+	return c, nil
+}
+
 func runDataplane(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("dataplane", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "/var/lib/berth/agent", "agent data directory (the control socket lives there)")
@@ -276,10 +305,18 @@ func trustRegistry(args []string) error {
 	fs := flag.NewFlagSet("trust-registry", flag.ExitOnError)
 	server := fs.String("server", "", "registry host:port")
 	dataDir := fs.String("data-dir", "/var/lib/berth/agent", "agent data directory")
-	certsDir := fs.String("certs-dir", "/etc/docker/certs.d", "Docker certs.d directory")
+	certsDir := fs.String("certs-dir", "", "certs.d directory (default /etc/docker/certs.d; /etc/containers/certs.d with --container-engine podman)")
+	engineKind, engineSocket := engineFlags(fs)
 	_ = fs.Parse(args)
 	if *server == "" {
 		return errors.New("trust-registry needs --server")
+	}
+	ec, err := engineConfig(*engineKind, *engineSocket)
+	if err != nil {
+		return err
+	}
+	if *certsDir == "" {
+		*certsDir = ec.EngineKind().CertsDir()
 	}
 	id, err := agent.LoadIdentity(*dataDir)
 	if err != nil {
@@ -302,7 +339,13 @@ func setupRuntime(ctx context.Context, args []string) error {
 	remove := fs.Bool("remove", false, "remove the runtime entry instead of adding/updating it")
 	dryRun := fs.Bool("dry-run", false, "print the resulting daemon.json to stdout; write nothing")
 	check := fs.Bool("check", false, "check Docker's loaded runtime (including runsc DNS compatibility), without editing daemon.json")
+	confDir := fs.String("containers-conf-dir", engine.PodmanConfDir, "Podman: containers.conf drop-in directory the runtime is registered in")
+	engineKind, engineSocket := engineFlags(fs)
 	_ = fs.Parse(args)
+	ec, err := engineConfig(*engineKind, *engineSocket)
+	if err != nil {
+		return err
+	}
 
 	if *name == "" {
 		return errors.New("setup-runtime needs --name")
@@ -312,7 +355,7 @@ func setupRuntime(ctx context.Context, args []string) error {
 	}
 
 	if *check {
-		have, err := dockerconf.CheckRuntime(ctx, *name)
+		have, err := dockerconf.CheckRuntime(ctx, ec, *name)
 		if err != nil {
 			return err
 		}
@@ -331,6 +374,33 @@ func setupRuntime(ctx context.Context, args []string) error {
 		if err := dockerconf.ValidatePath(*path); err != nil {
 			return err
 		}
+	}
+
+	if ec.EngineKind() == engine.Podman {
+		// Podman: Berth's own drop-in, never the operator's containers.conf.
+		if *dryRun {
+			if *remove {
+				return nil
+			}
+			doc, err := engine.RenderPodmanRuntime(*name, *path)
+			if err != nil {
+				return err
+			}
+			fmt.Print(string(doc))
+			return nil
+		}
+		changed, _, err := engine.ApplyPodmanRuntime(*confDir, *name, *path, *remove)
+		switch {
+		case err != nil:
+			return err
+		case !changed:
+			fmt.Println("unchanged")
+		case *remove:
+			fmt.Println("removed")
+		default:
+			fmt.Println("changed: restart podman.service to load the runtime")
+		}
+		return nil
 	}
 
 	res, err := dockerconf.Apply(*daemonJSON, *name, *path, *remove, *dryRun)

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/evumi/berth/internal/agent/atomicfile"
+	"github.com/evumi/berth/internal/agent/engine"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -247,12 +248,22 @@ func Apply(daemonJSONPath, name, runtimePath string, remove, dryRun bool) (Resul
 // CheckRuntime reports whether Docker loaded the named runtime. For runsc it also checks
 // hostinet, required for Docker's embedded DNS on Berth bridges. Install scripts call this
 // after reloading Docker so an already registered but incompatible runsc is repaired too.
-func CheckRuntime(ctx context.Context, name string) (bool, error) {
-	cli, err := client.New(client.FromEnv)
+//
+// On Podman (ec) the check is engine.PodmanRuntimeInstalled, against the running service:
+// there is no embedded DNS, so no hostinet requirement, and a runtime registered since the
+// service started is reported absent until podman.service is restarted.
+func CheckRuntime(ctx context.Context, ec engine.Config, name string) (bool, error) {
+	cli, err := ec.NewClient()
 	if err != nil {
 		return false, fmt.Errorf("docker client: %w", err)
 	}
 	defer cli.Close()
+	if ec.EngineKind() == engine.Podman {
+		if _, err := ec.Verify(ctx, cli); err != nil {
+			return false, err
+		}
+		return engine.PodmanRuntimeInstalled(ctx, cli, name)
+	}
 	info, err := cli.Info(ctx, client.InfoOptions{})
 	if err != nil {
 		return false, fmt.Errorf("docker info: %w", err)

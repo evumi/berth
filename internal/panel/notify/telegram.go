@@ -54,6 +54,9 @@ func deploymentKind(kind string) bool {
 
 // widgetChannel reports whether c draws cards: a telegram widget channel aimed at a private chat.
 func widgetChannel(c store.NotificationChannel) bool {
+	if c.Kind == "honk" {
+		return c.Format == FormatWidget
+	}
 	return c.Kind == "telegram" && c.Format == FormatWidget && privateChat(c.Target)
 }
 

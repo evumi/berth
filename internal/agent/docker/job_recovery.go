@@ -133,6 +133,7 @@ func (r *Runtime) startRecoverableJob(ctx context.Context, req *agentpb.RunJob, 
 		return "", false, fmt.Errorf("persist job acceptance: %w", err)
 	}
 	opts := jobCreateOptions(req, runtime, r.containerDNS(ctx, req.GetContainer().GetNetwork()))
+	r.engineLogConfig(opts.HostConfig)
 	maps.Copy(opts.Config.Labels, r.extra)
 	opts.Config.Labels[LabelJobRecoverable] = "1"
 	opts.Config.Labels[LabelJobDeadline] = strconv.FormatInt(rec.Deadline.UnixNano(), 10)

@@ -235,7 +235,7 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 	}
 	c, err := p.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: ingressContainer,
 		Config:     &container.Config{Image: core.TraefikImage, Entrypoint: entrypoint, Cmd: args, Labels: map[string]string{"berth.system": "traefik", ingressOwner: p.node, ingressOwner + ".mode": mode}},
-		HostConfig: &container.HostConfig{NetworkMode: "host", RestartPolicy: restartPolicy, Mounts: []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: dir, ReadOnly: true}}, LogConfig: container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}}},
+		HostConfig: &container.HostConfig{NetworkMode: "host", RestartPolicy: restartPolicy, Mounts: []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: dir, ReadOnly: true}}, LogConfig: p.cfg.Engine.EngineKind().LogConfig(container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}})},
 	})
 	if err != nil {
 		return false, errors.New("cannot create Traefik")

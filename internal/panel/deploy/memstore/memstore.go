@@ -1281,7 +1281,7 @@ func (o *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, 
 	if d.StartedAt.IsZero() && from == core.DeployQueued {
 		d.StartedAt = at
 	}
-	if to.Terminal() {
+	if to.Terminal() && from != core.DeployLive {
 		d.FinishedAt = at
 	}
 	hook := o.s.StatusHook

@@ -795,7 +795,13 @@ const (
 	NodePending NodeStatus = "pending"
 )
 
-// NodeOfflineState is where taking a node out of service stands.
+// Container engines a node's agent can drive (Node.ContainerEngine).
+const (
+	EngineDocker = "docker"
+	EnginePodman = "podman"
+)
+
+// NodeOfflineStateis where taking a node out of service stands.
 type NodeOfflineState string
 
 const (
@@ -848,6 +854,10 @@ type Node struct {
 	// database external port may use on this node.
 	EdgeProxy bool `json:"edge_proxy"`
 	EdgePort  int  `json:"edge_port,omitempty"`
+	// ContainerEngine is the engine the agent drives ("docker" or "podman") and EngineVersion
+	// its version, from Hello. An agent that predates the fields counts as "docker".
+	ContainerEngine string `json:"container_engine"`
+	EngineVersion   string `json:"engine_version"`
 	// Arch is the agent's GOARCH from its Hello (amd64, arm64). "": older agent, unknown.
 	Arch string `json:"arch"`
 	// Builder: the node runs builds and is preferred for them (a Mac mini or NAS at home).

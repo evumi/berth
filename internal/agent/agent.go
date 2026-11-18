@@ -34,7 +34,6 @@ import (
 	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
-	"github.com/moby/moby/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
@@ -145,6 +144,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	var resolver containerResolver
 	if rt == nil {
 		d, err := newMeshRuntime(ctx, docker.Options{
+			Engine:    cfg.Engine,
 			BackendIP: cfg.BackendIP, Logger: cfg.Logger,
 			Pulls:       docker.NewPullLedger(filepath.Join(cfg.DataDir, "image-pulls.json"), cfg.Logger),
 			JobStateDir: filepath.Join(cfg.DataDir, "jobs"),
@@ -158,7 +158,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}
 	pusher := deps.Pusher
 	if pusher == nil && deps.Runtime == nil {
-		p, err := newDockerPusher()
+		p, err := newDockerPusher(cfg.Engine)
 		if err != nil {
 			return err
 		}
@@ -284,7 +284,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	go a.pubIP.run(ctx, publicIPRefresh)
 	bk := deps.Backup
 	if bk == nil {
-		r, err := backup.New()
+		r, err := backup.New(cfg.Engine)
 		if err != nil {
 			return err
 		}
@@ -341,7 +341,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		moe:        moe,
 	}
 	if deps.Runtime == nil {
-		if cli, err := client.New(client.FromEnv); err == nil {
+		if cli, err := cfg.Engine.NewClient(); err == nil {
 			defer cli.Close()
 			if runtime.GOOS == "linux" {
 				a.disp.ingress = &ingressSetup{cfg: cfg, node: ident.NodeID, cli: cli}
@@ -832,6 +832,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		NodeId:                  ident.NodeID,
 		Version:                 a.cfg.Version,
 		DockerVersion:           caps.DockerVersion,
+		ContainerEngine:         caps.Engine,
+		EngineVersion:           caps.EngineVersion,
 		Runsc:                   caps.Runsc,
 		Tun:                     tunErr == nil,
 		BackendIp:               backend,

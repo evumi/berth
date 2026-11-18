@@ -390,7 +390,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 	if _, err := host.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		t.Skip(err)
 	}
-	pull(ctx, t, host, dindImage)
+	pull(ctx, t, host, nodeImage())
 	bin := buildHelper(t)
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
@@ -488,7 +488,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 	if !netip.MustParsePrefix(vip.DefaultRange).Contains(netip.MustParseAddr(vipDB)) {
 		t.Fatalf("db VIP %q", vipDB)
 	}
-	if ps, _ := (DockerAPI{Client: nodeA.cli}).ListProxies(ctx); len(ps) != 0 {
+	if ps, _ := (nodeAPI(nodeA.cli)).ListProxies(ctx); len(ps) != 0 {
 		t.Fatalf("envproxies without legacy containers: %+v", ps)
 	}
 
@@ -592,7 +592,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 	}
 	h.call(t, helperReq{Op: "refresh"})
 	// db and localsvc share port 8080: two proxy slots, both env X's.
-	ps, _ := (DockerAPI{Client: nodeA.cli}).ListProxies(ctx)
+	ps, _ := (nodeAPI(nodeA.cli)).ListProxies(ctx)
 	if len(ps) != 2 || ps[0].Labels[LabelEnv] != envX || ps[1].Labels[LabelEnv] != envX {
 		t.Fatalf("proxies with a legacy container: %+v", ps)
 	}
@@ -672,12 +672,12 @@ for (;;) {
 		t.Fatalf("legacy after removal = %v", lr)
 	}
 	h.call(t, helperReq{Op: "refresh"})
-	if ps, _ := (DockerAPI{Client: nodeA.cli}).ListProxies(ctx); len(ps) != 2 {
+	if ps, _ := (nodeAPI(nodeA.cli)).ListProxies(ctx); len(ps) != 2 {
 		t.Fatalf("proxy removed before its grace: %+v", ps)
 	}
 	time.Sleep(grace + 500*time.Millisecond)
 	h.call(t, helperReq{Op: "refresh"})
-	if ps, _ := (DockerAPI{Client: nodeA.cli}).ListProxies(ctx); len(ps) != 0 {
+	if ps, _ := (nodeAPI(nodeA.cli)).ListProxies(ctx); len(ps) != 0 {
 		t.Fatalf("proxy left after its grace: %+v", ps)
 	}
 	checkBun(checkBun(3) + 3)

@@ -1176,7 +1176,13 @@ func (r *Runner) proxyRuntime(ctx context.Context, ins container.InspectResponse
 	}
 	network := ""
 	if ins.HostConfig != nil {
-		network = string(ins.HostConfig.NetworkMode)
+		var attached []string
+		if ins.NetworkSettings != nil {
+			for name := range ins.NetworkSettings.Networks {
+				attached = append(attached, name)
+			}
+		}
+		network = docker.ContainerNetwork(string(ins.HostConfig.NetworkMode), attached)
 	}
 	if ins.Config.Labels[docker.LabelResolver] != docker.ResolverAgent && strings.HasPrefix(network, docker.NetworkPrefix) &&
 		r.AgentResolver != nil && r.AgentResolver(ctx, network) {

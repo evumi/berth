@@ -990,6 +990,7 @@ export const en: Messages = {
     share: 'Of used',
   },
   metrics: {
+    views: { label: 'Views', monitor: 'Monitoring', probes: 'Probes' },
     http: 'HTTP requests',
     httpScope: 'Ingress traffic · includes WAF and request-rule responses · excludes direct internal traffic',
     qps: 'QPS',
@@ -1241,6 +1242,7 @@ export const en: Messages = {
     },
   },
   nodes: {
+    tabs: { label: 'Nodes sections', nodes: 'Nodes', overview: 'Overview', panel: 'Panel & network' },
     title: 'Nodes',
     subtitle: 'The machines that run your services. Add machines to run more.',
     add: 'Add node',
@@ -1627,7 +1629,7 @@ export const en: Messages = {
     ownerOnly: 'Only owners can change notification settings.',
     unavailableTitle: 'Notifications are off on this panel',
     unavailableBody: 'The notification service is not running. Ask an admin to check the panel setup.',
-    kinds: { webhook: 'Webhook', slack: 'Slack', telegram: 'Telegram', email: 'Email', discord: 'Discord', feishu: 'Feishu / Lark', dingtalk: 'DingTalk', wecom: 'WeCom' },
+    kinds: { webhook: 'Webhook', slack: 'Slack', telegram: 'Telegram', honk: 'Honk', email: 'Email', discord: 'Discord', feishu: 'Feishu / Lark', dingtalk: 'DingTalk', wecom: 'WeCom' },
     allEvents: 'All events',
     events: {
       'deployment.failed': 'Deploy failed',
@@ -1654,6 +1656,7 @@ export const en: Messages = {
     removeBody: (kind: string) => `Nothing will be sent to this ${kind} channel any more.`,
     secretsHint: 'URLs and tokens are secrets: after saving only their last 4 characters are shown, to anyone.',
     fields: {
+      gateway: 'Gateway',
       url: 'Webhook URL',
       slackUrl: 'Slack incoming webhook URL',
       discordUrl: 'Discord webhook URL',
@@ -1683,6 +1686,11 @@ export const en: Messages = {
     signingHint: 'At least 16 characters. Header X-Berth-Signature = sha256=HMAC(secret, "timestamp.body") proves a message comes from Berth.',
     signingShort: 'The signing secret needs at least 16 characters',
     generate: 'Generate',
+    honkTokenHint: 'Created in the Honk app, as <id>:<secret>.',
+    honkFormatHint: 'Widget sends a card; a deployment updates the same message as it progresses.',
+    honkGatewayHint: 'The platform gateway is used by default; override it to use your own Honk gateway.',
+    honkGatewayBad: 'The gateway must be an https address without a path.',
+    advanced: 'Advanced',
     telegramTokenHint: 'You get it from @BotFather when creating a bot.',
     telegramChatHint: 'A numeric chat id or @channel (add the bot there first).',
     formatText: 'Plain text',

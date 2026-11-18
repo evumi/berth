@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, Link } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { colorLegend, defineChart, lineY } from '@tanstack/charts'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
@@ -17,9 +17,12 @@ import { ServiceUptimeCard } from '@/components/uptime'
 import { Segmented } from '@/components/common'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
+import { tabCls, tabListCls } from '@/components/ui/tabs'
 import { EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/services/$service/metrics')({
+  // ?view=probes opens the probe (uptime) sub-tab; the monitoring view drops the parameter.
+  validateSearch: (s: Record<string, unknown>): { view?: 'probes' } => (s.view === 'probes' ? { view: 'probes' } : {}),
   component: MetricsTab,
 })
 
@@ -33,6 +36,38 @@ interface Row {
 }
 
 function MetricsTab() {
+  const t = useT()
+  const { org, svc, env } = useServiceEnv()
+  const view = Route.useSearch().view
+  const probes = svc.source.type !== 'database' && view === 'probes'
+  return (
+    <div className="flex flex-col gap-4">
+      {svc.source.type !== 'database' && (
+        <nav aria-label={t.metrics.views.label} className={tabListCls}>
+          {(['monitor', 'probes'] as const).map((v) => {
+            const active = (v === 'probes') === probes
+            return (
+              <Link
+                key={v}
+                to="/o/$org/services/$service/metrics"
+                params={{ org, service: svc.id }}
+                search={{ ...(v === 'probes' ? { view: 'probes' as const } : {}), ...(env.kind === 'production' ? {} : { env: env.id }) }}
+                replace
+                aria-current={active ? 'page' : undefined}
+                className={tabCls(active)}
+              >
+                {t.metrics.views[v]}
+              </Link>
+            )
+          })}
+        </nav>
+      )}
+      {probes ? <ServiceUptimeCard org={org} service={svc.id} environment={env.id} /> : <MonitorView />}
+    </div>
+  )
+}
+
+function MonitorView() {
   const t = useT()
   const lang = useLang()
   const { org, svc, env } = useServiceEnv()
@@ -69,7 +104,6 @@ function MetricsTab() {
         />
       </div>
       {hasHTTPIngress && <HTTPMetricsSection org={org} service={svc.id} environment={env.id} since={since} />}
-      {!isDatabase && <ServiceUptimeCard org={org} service={svc.id} environment={env.id} />}
       {m.isPending ? (
         <div className="grid gap-3 lg:grid-cols-2">
           {[0, 1, 2].map((i) => (

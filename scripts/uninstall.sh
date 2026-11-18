@@ -15,6 +15,9 @@
 # systemd units. Docker itself, other containers and other volumes are never touched.
 # Docker is never restarted.
 #
+# On a node installed with --engine podman the same is done through podman (the engine is read
+# from berth-agent.service, or given with --engine podman): Docker is not touched there.
+#
 # Values read from files are validated before use and always quoted; nothing is eval'ed.
 # Everything that acts lives in main, called on the last line, so a truncated download does
 # nothing.
@@ -43,6 +46,10 @@ GV_DIR='/usr/local/lib/gvisor'
 GV_APT_LIST='/etc/apt/sources.list.d/gvisor.list'
 GV_APT_KEY='/usr/share/keyrings/gvisor-archive-keyring.gpg'
 DOCKER_CERTS_DIR='/etc/docker/certs.d'
+PODMAN_CERTS_DIR='/etc/containers/certs.d'
+# Runtime drop-ins of `berth-agent setup-runtime` on a Podman node
+# (internal/agent/engine/podmanconf.go).
+PODMAN_CONF_DIR='/etc/containers/containers.conf.d'
 # Subject of the panel CA (internal/panel/agentsrv/ca.go) that trust-registry copies to certs.d.
 PANEL_CA_CN='Berth panel CA'
 VIP_LINK='berth-vip'
@@ -52,6 +59,10 @@ HEADSCALE_NAME='berth-headscale'
 FILTER_CHAINS=(BERTH-ISOLATION BERTH-ISOLATION-INPUT BERTH-ISO-FWD BERTH-ISO-IN BERTH-EXTERNAL BERTH-EXTERNAL-INPUT)
 FILTER_JUMPS=(DOCKER-USER:BERTH-ISOLATION INPUT:BERTH-ISOLATION-INPUT DOCKER-USER:BERTH-EXTERNAL INPUT:BERTH-EXTERNAL-INPUT)
 NAT_CHAIN='BERTH-VIP-DNAT'
+# On Podman the forwarded-traffic chains live in the mangle table, jumped to from its FORWARD
+# (internal/agent/engine FirewallHook).
+MANGLE_CHAINS=(BERTH-ISOLATION BERTH-ISO-FWD BERTH-EXTERNAL)
+MANGLE_JUMPS=(FORWARD:BERTH-ISOLATION FORWARD:BERTH-EXTERNAL)
 # Docker labels (internal/agent/docker/spec.go, internal/agent/build/buildkitd.go,
 # internal/panel/registry, internal/agent/volcopy).
 CONTAINER_FILTERS=(label=berth.managed=1 label=berth.buildkit label=berth.system)
@@ -88,6 +99,7 @@ Modes:
                            directories (database, keys, CA, node identity), Berth's volumes
                            and the images Berth built, gVisor and its runsc entry in
                            daemon.json when Berth installed them, the registry CA in certs.d,
+                           (on a Podman node: Berth's containers.conf.d drop-in instead),
                            the berth-headscale container and its directories, the mesh login
                            (tailscale logout, only while tailscale is on the login server
                            recorded in <agent data>/mesh.json) and the installer's berth user.
@@ -100,6 +112,9 @@ Options:
   --data-dir DIR           installer data directory (default: from /etc/berth/install.env,
                            else /var/lib/berth)
   --agent-data-dir DIR     agent data directory (default: from the installed units)
+  --engine ENGINE          docker or podman: the engine Berth's containers run on (default:
+                           read from berth-agent.service; needed for a Podman node only when
+                           that unit is already gone)
   -h, --help               this help
 USAGE
 }
@@ -134,6 +149,9 @@ SET_DATA_DIR=0
 AGENT_DATA=''
 SET_AGENT_DATA=0
 GVISOR_SOURCE=''
+ENGINE=''
+ENGINE_NAME='Docker'
+CERTS_DIR=$DOCKER_CERTS_DIR
 
 need_value() {
 	[ "$2" -ge 2 ] || die "$1 needs a value"
@@ -151,6 +169,8 @@ parse_args() {
 		--data-dir=*) DATA_DIR=${1#*=}; SET_DATA_DIR=1; shift ;;
 		--agent-data-dir) need_value "$1" $#; AGENT_DATA=$2; SET_AGENT_DATA=1; shift 2 ;;
 		--agent-data-dir=*) AGENT_DATA=${1#*=}; SET_AGENT_DATA=1; shift ;;
+		--engine) need_value "$1" $#; ENGINE=$2; shift 2 ;;
+		--engine=*) ENGINE=${1#*=}; shift ;;
 		-h | --help) usage; exit 0 ;;
 		*) die "unknown argument: $1 (see --help)" ;;
 		esac
@@ -161,6 +181,7 @@ parse_args() {
 	if [ "$SET_AGENT_DATA" = 1 ] && [ -z "$AGENT_DATA" ]; then
 		die "--agent-data-dir needs a non-empty value"
 	fi
+	case "$ENGINE" in '' | docker | podman) ;; *) die "--engine must be docker or podman" ;; esac
 }
 
 # saved_value FILE KEY prints KEY's value from a KEY=value file (parsed, never sourced).
@@ -217,6 +238,17 @@ discover_settings() {
 	[ -n "$AGENT_DATA" ] || AGENT_DATA="$DATA_DIR/agent"
 	valid_data_dir "$AGENT_DATA" || die "agent data directory is not a safe path: $AGENT_DATA"
 
+	if [ -z "$ENGINE" ]; then
+		ENGINE=docker
+		if grep -qs -e '--container-engine[ =]podman' "$UNIT_DIR/berth-agent.service" "$AGENT_ENV"; then
+			ENGINE=podman
+		fi
+	fi
+	if [ "$ENGINE" = podman ]; then
+		ENGINE_NAME='Podman'
+		CERTS_DIR=$PODMAN_CERTS_DIR
+	fi
+
 	# Host-wide steps (daemon.json, gVisor, tailscale logout, the berth user) run only where
 	# Berth was installed, never on a machine that merely has a Docker or a tailnet.
 	HAS_AGENT=0
@@ -251,7 +283,7 @@ run() {
 has() { command -v "$1" >/dev/null 2>&1; }
 
 IS_ROOT=0
-HAVE_DOCKER=0
+HAVE_ENGINE=0
 HAVE_SYSTEMD=0
 
 check_host() {
@@ -271,10 +303,14 @@ check_host() {
 	if has systemctl && [ -d /run/systemd/system ]; then
 		HAVE_SYSTEMD=1
 	fi
-	if has docker && docker info >/dev/null 2>&1; then
-		HAVE_DOCKER=1
-	elif has docker; then
-		warn "Docker is installed but not reachable: containers, networks and volumes are not checked"
+}
+
+# check_engine runs after discover_settings, which knows the engine.
+check_engine() {
+	if has "$ENGINE" && "$ENGINE" info >/dev/null 2>&1; then
+		HAVE_ENGINE=1
+	elif has "$ENGINE"; then
+		warn "$ENGINE_NAME is installed but not reachable: containers, networks and volumes are not checked"
 	fi
 }
 
@@ -315,48 +351,48 @@ stop_services() {
 	fi
 }
 
-# ---------- Docker ----------
+# ---------- container engine ----------
 
-# list_ids KIND FILTER... prints the unique IDs (or names, for volumes) Docker lists for any
-# of the filters.
+# list_ids KIND FILTER... prints the unique IDs (or names, for volumes) the engine lists for
+# any of the filters. Podman's CLI takes the same arguments.
 list_ids() {
 	local kind=$1 f
 	shift
 	for f in "$@"; do
 		case "$kind" in
-		container) docker ps -aq --no-trunc --filter "$f" ;;
-		network) docker network ls -q --no-trunc --filter "$f" ;;
-		volume) docker volume ls -q --filter "$f" ;;
-		image) docker image ls -q --no-trunc --filter "$f" ;;
+		container) "$ENGINE" ps -aq --no-trunc --filter "$f" ;;
+		network) "$ENGINE" network ls -q --no-trunc --filter "$f" ;;
+		volume) "$ENGINE" volume ls -q --filter "$f" ;;
+		image) "$ENGINE" image ls -q --no-trunc --filter "$f" ;;
 		esac
 	done | sort -u
 }
 
 remove_containers() {
-	step "Docker containers"
-	if [ "$HAVE_DOCKER" = 0 ]; then
-		info "Docker not available; skipped"
+	step "$ENGINE_NAME containers"
+	if [ "$HAVE_ENGINE" = 0 ]; then
+		info "$ENGINE_NAME not available; skipped"
 		return
 	fi
 	local id desc any=0
 	while IFS= read -r id; do
 		[ -n "$id" ] || continue
 		any=1
-		desc=$(docker container inspect -f '{{.Name}} ({{.Config.Image}}) berth.system={{index .Config.Labels "berth.system"}}' "$id" 2>/dev/null || echo "$id")
+		desc=$("$ENGINE" container inspect -f '{{.Name}} ({{.Config.Image}}) berth.system={{index .Config.Labels "berth.system"}}' "$id" 2>/dev/null || echo "$id")
 		info "${desc#/}"
-		run docker rm -f -- "$id"
+		run "$ENGINE" rm -f -- "$id"
 	done < <(list_ids container "${CONTAINER_FILTERS[@]}")
 	# The operator-run Headscale (docs/DEPLOYMENT.md 8.3) has no label: matched by its name and
 	# image, removed with --purge only.
 	local hs_image
-	hs_image=$(docker container inspect -f '{{.Config.Image}}' "$HEADSCALE_NAME" 2>/dev/null || true)
+	hs_image=$("$ENGINE" container inspect -f '{{.Config.Image}}' "$HEADSCALE_NAME" 2>/dev/null || true)
 	case "$hs_image" in
 	'') ;;
 	headscale/headscale* | */headscale/headscale*)
 		any=1
 		if [ "$MODE" = purge ]; then
 			info "$HEADSCALE_NAME ($hs_image)"
-			run docker rm -f -- "$HEADSCALE_NAME"
+			run "$ENGINE" rm -f -- "$HEADSCALE_NAME"
 		else
 			info "kept: $HEADSCALE_NAME ($hs_image); --purge removes it"
 		fi
@@ -367,38 +403,41 @@ remove_containers() {
 }
 
 remove_networks() {
-	step "Docker networks with Berth labels"
-	[ "$HAVE_DOCKER" = 1 ] || { info "Docker not available; skipped"; return; }
-	local id name any=0
+	step "$ENGINE_NAME networks with Berth labels"
+	[ "$HAVE_ENGINE" = 1 ] || { info "$ENGINE_NAME not available; skipped"; return; }
+	local id name fmt any=0
 	while IFS= read -r id; do
 		[ -n "$id" ] || continue
 		any=1
-		name=$(docker network inspect -f '{{.Name}} bridge={{index .Options "com.docker.network.bridge.name"}}' "$id" 2>/dev/null || echo "$id")
+		# Podman has no bridge-name option: the interface is a field of its own.
+		fmt='{{.Name}} bridge={{index .Options "com.docker.network.bridge.name"}}'
+		[ "$ENGINE" != podman ] || fmt='{{.Name}} bridge={{.NetworkInterface}}'
+		name=$("$ENGINE" network inspect -f "$fmt" "$id" 2>/dev/null || echo "$id")
 		info "$name"
-		run docker network rm -- "$id"
+		run "$ENGINE" network rm -- "$id"
 	done < <(list_ids network "${NETWORK_FILTERS[@]}")
 	if [ "$any" = 1 ]; then FOUND=1; else info "no network with a Berth label"; fi
 	# gvisor.sh's smoke test (berth-gvisor-<tmp> network, busybox image) cleans up after itself;
 	# an interrupted install can leave the network behind. It has no label: listed, not removed.
 	local leftover
-	leftover=$(docker network ls --format '{{.Name}}' | LC_ALL=C grep -E '^berth-gvisor-' | tr '\n' ' ' || true)
-	[ -z "$leftover" ] || info "unlabelled gVisor probe networks (remove by hand with docker network rm): $leftover"
+	leftover=$("$ENGINE" network ls --format '{{.Name}}' | LC_ALL=C grep -E '^berth-gvisor-' | tr '\n' ' ' || true)
+	[ -z "$leftover" ] || info "unlabelled gVisor probe networks (remove by hand with $ENGINE network rm): $leftover"
 }
 
 remove_volumes() {
-	step "Docker volumes"
-	[ "$HAVE_DOCKER" = 1 ] || { info "Docker not available; skipped"; return; }
+	step "$ENGINE_NAME volumes"
+	[ "$HAVE_ENGINE" = 1 ] || { info "$ENGINE_NAME not available; skipped"; return; }
 	local v any=0
 	while IFS= read -r v; do
 		[ -n "$v" ] || continue
 		any=1
 		if [ "$MODE" = purge ]; then
 			info "$v"
-			run docker volume rm -- "$v"
+			run "$ENGINE" volume rm -- "$v"
 		else
 			info "kept: $v"
 		fi
-	done < <({ list_ids volume "${VOLUME_FILTERS[@]}"; docker volume ls -q | LC_ALL=C grep -E "$SERVICE_VOLUME_RE" || true; } | sort -u)
+	done < <({ list_ids volume "${VOLUME_FILTERS[@]}"; "$ENGINE" volume ls -q | LC_ALL=C grep -E "$SERVICE_VOLUME_RE" || true; } | sort -u)
 	if [ "$any" = 1 ]; then
 		FOUND=1
 		[ "$MODE" = purge ] || info "volumes hold application and database data; --purge deletes them"
@@ -408,23 +447,23 @@ remove_volumes() {
 }
 
 remove_images() {
-	step "Docker images built or imported by Berth"
-	[ "$HAVE_DOCKER" = 1 ] || { info "Docker not available; skipped"; return; }
+	step "$ENGINE_NAME images built or imported by Berth"
+	[ "$HAVE_ENGINE" = 1 ] || { info "$ENGINE_NAME not available; skipped"; return; }
 	local id tags tag any=0
 	while IFS= read -r id; do
 		[ -n "$id" ] || continue
 		any=1
-		tags=$(docker image inspect -f '{{join .RepoTags ", "}}' "$id" 2>/dev/null || true)
+		tags=$("$ENGINE" image inspect -f '{{join .RepoTags ", "}}' "$id" 2>/dev/null || true)
 		if [ "$MODE" = purge ]; then
 			info "${tags:-$id}"
 			# Each tag first (removing an ID with several tags would need -f), then the ID. No
 			# -f anywhere: an image another container still uses stays.
 			while IFS= read -r tag; do
 				if [ -z "$tag" ] || [ "$tag" = '<none>:<none>' ]; then continue; fi
-				run docker image rm -- "$tag"
-			done < <(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$id" 2>/dev/null || true)
-			if [ "$APPLY" = 0 ] || docker image inspect "$id" >/dev/null 2>&1; then
-				run docker image rm -- "$id"
+				run "$ENGINE" image rm -- "$tag"
+			done < <("$ENGINE" image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$id" 2>/dev/null || true)
+			if [ "$APPLY" = 0 ] || "$ENGINE" image inspect "$id" >/dev/null 2>&1; then
+				run "$ENGINE" image rm -- "$id"
 			fi
 		else
 			info "kept: ${tags:-$id}"
@@ -495,6 +534,29 @@ remove_iptables() {
 				run "$bin" -w 5 -X "$c"
 			fi
 		done
+		# Podman nodes: the same, for the chains kept in the mangle table.
+		for j in "${MANGLE_JUMPS[@]}"; do
+			from=${j%%:*}
+			to=${j#*:}
+			n=0
+			while [ "$n" -lt 10 ] && ipt "$fam" -t mangle -C "$from" -j "$to" >/dev/null 2>&1; do
+				any=1
+				n=$((n + 1))
+				run "$bin" -w 5 -t mangle -D "$from" -j "$to"
+				[ "$APPLY" = 1 ] || break
+			done
+		done
+		for c in "${MANGLE_CHAINS[@]}"; do
+			if ipt "$fam" -t mangle -n -L "$c" >/dev/null 2>&1; then
+				any=1
+				run "$bin" -w 5 -t mangle -F "$c"
+			fi
+		done
+		for c in "${MANGLE_CHAINS[@]}"; do
+			if ipt "$fam" -t mangle -n -L "$c" >/dev/null 2>&1; then
+				run "$bin" -w 5 -t mangle -X "$c"
+			fi
+		done
 	done
 	if [ "$any" = 1 ]; then FOUND=1; else info "no BERTH-* chain"; fi
 }
@@ -525,16 +587,27 @@ remove_vip() {
 remove_runtime() {
 	step "gVisor (runsc) runtime"
 	if [ "$HAS_AGENT" = 0 ] && [ "$HAS_PANEL" = 0 ]; then
-		info "no Berth agent or panel here; Docker's runtimes are left alone"
+		info "no Berth agent or panel here; $ENGINE_NAME's runtimes are left alone"
 		return
 	fi
 	if [ "$MODE" != purge ] || [ "$KEEP_RUNTIME" = 1 ]; then
-		info "kept: the runsc entry in /etc/docker/daemon.json and gVisor"
+		if [ "$ENGINE" = podman ]; then
+			info "kept: Berth's runtime drop-in in $PODMAN_CONF_DIR and gVisor"
+		else
+			info "kept: the runsc entry in /etc/docker/daemon.json and gVisor"
+		fi
 		return
 	fi
-	if [ "$HAVE_DOCKER" = 0 ]; then
-		info "Docker cannot be queried (which containers use runsc?); the runtime is left alone"
+	if [ "$HAVE_ENGINE" = 0 ]; then
+		info "$ENGINE_NAME cannot be queried (which containers use runsc?); the runtime is left alone"
 		return
+	fi
+	# Podman: the drop-ins are Berth's own files, whoever installed runsc.
+	local f dropins=()
+	if [ "$ENGINE" = podman ]; then
+		for f in "$PODMAN_CONF_DIR"/50-berth-runtime-*.conf; do
+			if [ -f "$f" ]; then dropins+=("$f"); fi
+		done
 	fi
 	# Only a gVisor Berth installed: one recorded in install.env, or Berth's own binary layout.
 	local berth_gv=0
@@ -543,22 +616,37 @@ remove_runtime() {
 	if [ -L /usr/local/bin/runsc ]; then
 		case "$(readlink -- /usr/local/bin/runsc)" in "$GV_DIR"/*) berth_gv=1 ;; esac
 	fi
-	if [ "$berth_gv" = 0 ]; then
+	if [ "$berth_gv" = 0 ] && [ "${#dropins[@]}" = 0 ]; then
 		info "kept: runsc was not installed by Berth (no GVISOR_SOURCE, no $GV_DIR); daemon.json is left alone"
 		return
 	fi
-	local id rt users=''
+	# Podman reports the runtime's path or name in .OCIRuntime; HostConfig.Runtime is always "oci".
+	local id rt users='' fmt='{{.HostConfig.Runtime}} {{.Name}}'
+	[ "$ENGINE" != podman ] || fmt='{{.OCIRuntime}} {{.Name}}'
 	while IFS= read -r id; do
 		[ -n "$id" ] || continue
-		rt=$(docker container inspect -f '{{.HostConfig.Runtime}} {{.Name}}' "$id" 2>/dev/null || true)
-		case "$rt" in runsc\ *) users="$users ${rt#runsc }" ;; esac
-	done < <(docker ps -aq --no-trunc)
+		rt=$("$ENGINE" container inspect -f "$fmt" "$id" 2>/dev/null || true)
+		case "$rt" in runsc\ * | */runsc\ *) users="$users ${rt#* }" ;; esac
+	done < <("$ENGINE" ps -aq --no-trunc)
 	if [ -n "$users" ] && [ "$APPLY" = 1 ]; then
-		warn "containers that are not Berth's use runsc:$users. Kept gVisor and its daemon.json entry."
+		warn "containers that are not Berth's use runsc:$users. Kept gVisor and its registration in $ENGINE_NAME."
 		return
 	fi
 	[ -z "$users" ] || info "note: containers other than Berth's use runsc:$users (checked again before applying)"
-	if [ -x "$AGENT_BIN" ]; then
+	if [ "$ENGINE" = podman ]; then
+		if [ "${#dropins[@]}" -gt 0 ]; then
+			FOUND=1
+			run rm -f -- "${dropins[@]}"
+			if [ "$HAVE_SYSTEMD" = 1 ]; then
+				# podman.service only serves the API: restarting it stops no container.
+				run systemctl restart podman.service
+			fi
+		fi
+		if [ "$berth_gv" = 0 ]; then
+			info "kept: runsc itself was not installed by Berth (no GVISOR_SOURCE, no $GV_DIR)"
+			return
+		fi
+	elif [ -x "$AGENT_BIN" ]; then
 		FOUND=1
 		# The agent edits daemon.json through internal/agent/dockerconf and keeps daemon.json.bak.
 		run "$AGENT_BIN" setup-runtime --remove --name runsc
@@ -611,14 +699,14 @@ verify_runtime_absent() {
 }
 
 remove_registry_trust() {
-	step "Registry CA in $DOCKER_CERTS_DIR"
-	[ -d "$DOCKER_CERTS_DIR" ] || { info "no $DOCKER_CERTS_DIR"; return; }
+	step "Registry CA in $CERTS_DIR"
+	[ -d "$CERTS_DIR" ] || { info "no $CERTS_DIR"; return; }
 	if ! has openssl; then
-		info "no openssl to identify the Berth panel CA; check $DOCKER_CERTS_DIR/*/ca.crt by hand"
+		info "no openssl to identify the Berth panel CA; check $CERTS_DIR/*/ca.crt by hand"
 		return
 	fi
 	local f any=0
-	for f in "$DOCKER_CERTS_DIR"/*/ca.crt; do
+	for f in "$CERTS_DIR"/*/ca.crt; do
 		[ -f "$f" ] || continue
 		if openssl x509 -noout -subject -in "$f" 2>/dev/null | grep -q "CN *= *$PANEL_CA_CN"; then
 			any=1
@@ -804,7 +892,7 @@ summary() {
 	echo
 	if [ "$FOUND" = 0 ]; then
 		echo "No Berth installation was found on this host; nothing to do."
-		echo "Checked: the berth-* systemd units and binaries, $CONF_DIR, $DATA_DIR, Docker"
+		echo "Checked: the berth-* systemd units and binaries, $CONF_DIR, $DATA_DIR, $ENGINE_NAME"
 		echo "resources with Berth labels, BERTH-* iptables chains and the $VIP_LINK interface."
 		return
 	fi
@@ -818,10 +906,10 @@ summary() {
 		return
 	fi
 	if [ "$MODE" = purge ]; then
-		echo "Berth was purged from this host. Docker, pulled images and the tailscale client"
+		echo "Berth was purged from this host. $ENGINE_NAME, pulled images and the tailscale client"
 		echo "were left in place."
 	else
-		echo "Berth was uninstalled; data kept: $DATA_DIR, $CONF_DIR, Docker volumes, images,"
+		echo "Berth was uninstalled; data kept: $DATA_DIR, $CONF_DIR, $ENGINE_NAME volumes, images,"
 		echo "gVisor and the mesh login. Running the installer again picks them up; redeploy"
 		echo "services afterwards. --purge deletes the data."
 	fi
@@ -835,12 +923,13 @@ main() {
 	parse_args "$@"
 	check_host
 	discover_settings
+	check_engine
 	if [ "$APPLY" = 1 ]; then
 		echo "berth uninstall: mode $MODE, applying"
 	else
 		echo "berth uninstall: mode $MODE, dry run (nothing is changed without --yes)"
 	fi
-	echo "    data dir $DATA_DIR, panel data $PANEL_DATA, agent data $AGENT_DATA"
+	echo "    data dir $DATA_DIR, panel data $PANEL_DATA, agent data $AGENT_DATA, engine $ENGINE"
 	stop_services
 	remove_containers
 	remove_networks

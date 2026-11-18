@@ -142,7 +142,7 @@ type ChannelInput struct {
 	// Secrets.
 	URL           *string `json:"url"`            // webhook, slack, discord, feishu, dingtalk, wecom
 	SigningSecret *string `json:"signing_secret"` // webhook (HMAC-SHA256 key); feishu, dingtalk (optional)
-	BotToken      *string `json:"bot_token"`      // telegram
+	BotToken      *string `json:"bot_token"`      // telegram, honk
 }
 
 // ChannelView is what the API returns.
@@ -171,7 +171,7 @@ type channelSecret struct {
 }
 
 // ChannelKinds lists every channel kind, in the order the settings page offers them.
-var ChannelKinds = []string{"webhook", "slack", "telegram", "email", "discord", "feishu", "dingtalk", "wecom"}
+var ChannelKinds = []string{"webhook", "slack", "telegram", "email", "discord", "feishu", "dingtalk", "wecom", "honk"}
 
 // InputError is a validation problem safe to show.
 type InputError struct{ Field, Msg string }
@@ -293,8 +293,8 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			}
 		case FormatText:
 		case FormatWidget:
-			if c.Kind != "telegram" {
-				return nil, &InputError{f + ".format", "only telegram channels can send widgets"}
+			if c.Kind != "telegram" && c.Kind != "honk" {
+				return nil, &InputError{f + ".format", "only telegram and honk channels can send widgets"}
 			}
 		default:
 			return nil, &InputError{f + ".format", "format must be text or widget"}
@@ -335,6 +335,15 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			}
 			if !validChatID(ch.Target) {
 				return nil, &InputError{f + ".target", "target must be the numeric chat id or @channelname"}
+			}
+			sec.URL, sec.SigningSecret = "", ""
+			last4 = tail(sec.BotToken)
+		case "honk":
+			if !validHonkToken(sec.BotToken) {
+				return nil, &InputError{f + ".bot_token", "honk channels need the bot token from the Honk app (<id>:<secret>)"}
+			}
+			if _, ok := honkGateway(ch.Target, n.cfg.AllowPrivate); !ok {
+				return nil, &InputError{f + ".target", "the gateway must be an https address without a path"}
 			}
 			sec.URL, sec.SigningSecret = "", ""
 			last4 = tail(sec.BotToken)
@@ -542,6 +551,8 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		return n.post(ctx, sec.URL, body, nil)
 	case "telegram":
 		return n.sendTelegram(ctx, c, sec, lang, e, title, text)
+	case "honk":
+		return n.sendHonk(ctx, c, sec, lang, e, title, text)
 	case "email":
 		return n.sendMail(ctx, c.Target, title, text)
 	case "discord", "feishu", "dingtalk", "wecom":

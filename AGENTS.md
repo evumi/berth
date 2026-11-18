@@ -16,9 +16,11 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
 ## Hard rules (security; a change that breaks one of these is rejected)
 
 1. **Never build shell strings.** No `sh -c`, no `exec.Command("bash", ...)` with user input.
-   Talk to Docker through the moby client API, to BuildKit through its Go client, to git through
-   go-git. If a binary must be run, pass an argv slice, put `--` before user-controlled
-   positionals, and pass secrets through env or files, never argv.
+   Talk to the container engine (Docker, or Podman through its Docker-compatible API) through
+   the moby client API behind `internal/agent/engine`, to BuildKit through its Go client, to git
+   through go-git. Engine-specific host tooling (iptables, systemctl) is argv-only. If a binary
+   must be run, pass an argv slice, put `--` before user-controlled positionals, and pass
+   secrets through env or files, never argv.
 2. **Every tenant query is org-scoped.** Panel code reaches tenant data only through
    `store.Store.Org(orgID)`, which returns an `OrgStore` whose every query carries
    `org_id = ?`. Every ID that arrives in a request (service, environment, domain, node,
@@ -41,8 +43,9 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
    settings in `core.PublicLogVariable` (known ports, runtime modes, log levels) are excluded
    from log matching. Unknown settings remain private; a value shared with a private variable
    is still redacted. This does not change variable API visibility or build secret mounts.
-6. **No Docker socket, no host bind mounts, no privileged mode** for user containers. User
-   containers run with the gVisor runtime (`runsc`) when the node has it.
+6. **No container engine API socket (Docker or Podman), no host bind mounts, no privileged
+   mode** for user containers. User containers run with the gVisor runtime (`runsc`) when the
+   node has it, under either engine; a rootless engine is not a substitute for it.
 7. **Fork PRs never deploy automatically** and preview environments never inherit production
    variables unless a variable is explicitly copied.
 

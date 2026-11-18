@@ -4,6 +4,9 @@
 #   curl -fsSL <panel>/install.sh | sh -s -- --panel HOST:7001 --token TOKEN --ca-sha256 FP [--ingress]
 #   curl -fsSL <panel>/install.sh | sh -s -- --gvisor-only     (add gVisor to an installed node)
 #
+# --engine podman (or BERTH_ENGINE=podman) runs the node on rootful Podman, which must already
+# be installed; Docker is the default.
+#
 # Only the values below are filled in by the panel (from its own configuration and the agent
 # binaries on its disk, validated server-side). Everything else comes from flags, which are
 # validated against strict character sets and always used quoted.
@@ -26,6 +29,7 @@ BIN="$ROOT/usr/local/bin/berth-agent"
 UNIT="$ROOT/etc/systemd/system/berth-agent.service"
 DP_UNIT="$ROOT/etc/systemd/system/berth-dataplane.service"
 TRAEFIK_API='http://127.0.0.1:8082'
+PODMAN_SOCK='/run/podman/podman.sock'
 
 PANEL=''
 TOKEN=''
@@ -39,6 +43,7 @@ CHECK_ONLY=0
 GVISOR=1
 GVISOR_ONLY=0
 YES=0
+ENGINE=''
 
 die() {
 	printf 'berth install: %s\n' "$*" >&2
@@ -61,6 +66,8 @@ usage: install.sh --panel HOST:PORT --token TOKEN --ca-sha256 FINGERPRINT [optio
   --backend-ip IP        address container ports publish on (default: mesh IP, else 127.0.0.1)
   --public-ip IP         public IP of this node
   --hostname NAME        node name shown in the panel (default: system hostname)
+  --engine ENGINE        container engine: docker (default) or podman (rootful Podman 5.8+,
+                         already installed; never falls back to Docker; env BERTH_ENGINE)
   --no-gvisor            do not install gVisor (runsc); user containers then use runc
   --gvisor-only          only install gVisor on a node that is already installed, then
                          restart berth-agent (no other argument needed)
@@ -78,10 +85,70 @@ check_basics() {
 	command -v curl >/dev/null 2>&1 || die "curl is required"
 	command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required (coreutils)"
 	command -v systemctl >/dev/null 2>&1 || die "systemd is required"
+	if [ "$ENGINE" = podman ]; then
+		check_podman
+		return 0
+	fi
 	if ! command -v docker >/dev/null 2>&1; then
 		die "Docker is required. Install Docker Engine first: https://docs.docker.com/engine/install/ (e.g. curl -fsSL https://get.docker.com | sh)"
 	fi
 	docker info >/dev/null 2>&1 || die "Docker is installed but not running (systemctl start docker)"
+}
+
+# check_podman: everything the agent would refuse at start is refused here, with the fix. The
+# installer does not install Podman and never swaps in Docker.
+check_podman() {
+	command -v podman >/dev/null 2>&1 ||
+		die "--engine podman: Podman is not installed. Install Podman 5.8 or newer from your distribution's packages, or rerun without --engine podman to use Docker"
+	command -v iptables >/dev/null 2>&1 ||
+		die "--engine podman: the iptables command is required for Berth's isolation rules (the iptables-nft package is enough, also when netavark uses nftables)"
+	systemctl enable --now podman.socket >/dev/null 2>&1 ||
+		die "--engine podman: could not enable podman.socket, the rootful system socket ($PODMAN_SOCK); see systemctl status podman.socket"
+	# Asked through the socket: that is the service the agent uses, whatever the CLI's own state.
+	pm_info=$(podman --url "unix://$PODMAN_SOCK" info --format '{{.Version.Version}} {{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}' 2>/dev/null) ||
+		die "--engine podman: Podman does not answer on $PODMAN_SOCK (systemctl status podman.socket podman.service)"
+	pm_version=${pm_info%% *}
+	pm_rest=${pm_info#* }
+	pm_major=${pm_version%%.*}
+	pm_minor=${pm_version#*.}
+	pm_minor=${pm_minor%%.*}
+	case "$pm_major.$pm_minor" in
+	. | .* | *. | *[!0-9.]*) die "--engine podman: cannot read the Podman version from: $pm_info" ;;
+	esac
+	if [ "$pm_major" -lt 5 ] || { [ "$pm_major" -eq 5 ] && [ "$pm_minor" -lt 8 ]; }; then
+		die "--engine podman: Podman $pm_version is too old; Berth needs 5.8 or newer"
+	fi
+	case "$pm_rest" in
+	'false v2') ;;
+	true\ *) die "--engine podman: $PODMAN_SOCK is served by rootless Podman; Berth needs the rootful system service" ;;
+	*) die "--engine podman: Berth needs cgroup v2 (Podman reports: ${pm_rest#* }); boot the host with the unified cgroup hierarchy" ;;
+	esac
+	# Without it, containers with a restart policy stay down after a reboot.
+	systemctl enable podman-restart.service >/dev/null 2>&1 ||
+		die "--engine podman: could not enable podman-restart.service (it starts Berth's containers again after a reboot)"
+	echo "berth install: Podman $pm_version (rootful, cgroup v2) answers on $PODMAN_SOCK"
+}
+
+# ensure_engine: the engine must be up before the installer goes on (it pulls Traefik next).
+ensure_engine() {
+	gv_ensure_docker && return 0
+	if [ "$ENGINE" = podman ]; then
+		die "Podman does not answer on $PODMAN_SOCK (systemctl status podman.socket); fix it and rerun the installer"
+	fi
+	die "Docker is not running (systemctl status docker); fix it and rerun the installer"
+}
+
+# The Podman CLI does not send short image names to Docker Hub the way Docker does.
+qualify_image() {
+	case "$1" in
+	*/*)
+		case "${1%%/*}" in
+		*.* | *:* | localhost) printf '%s\n' "$1" ;;
+		*) printf 'docker.io/%s\n' "$1" ;;
+		esac
+		;;
+	*) printf 'docker.io/library/%s\n' "$1" ;;
+	esac
 }
 
 # download_agent fetches this architecture's agent into $TMP/berth-agent and checks it. The
@@ -115,7 +182,7 @@ gvisor_only() {
 	download_agent
 	GV_AGENT=$TMP/berth-agent
 	gvisor_setup
-	gv_ensure_docker || die "Docker is not running (systemctl status docker); fix it and rerun the installer"
+	ensure_engine
 	if [ "$GV_NEW" = 1 ] && systemctl is-active --quiet berth-agent.service; then
 		systemctl restart berth-agent.service || die "systemctl restart berth-agent failed"
 		echo "berth install: restarted berth-agent; the node page shows gVisor within a minute"
@@ -143,6 +210,8 @@ while [ $# -gt 0 ]; do
 	--public-ip=*) PUBLIC_IP=${1#*=}; shift ;;
 	--hostname) need_value "$1" $#; NODE_NAME=$2; shift 2 ;;
 	--hostname=*) NODE_NAME=${1#*=}; shift ;;
+	--engine) need_value "$1" $#; ENGINE=$2; shift 2 ;;
+	--engine=*) ENGINE=${1#*=}; shift ;;
 	--no-gvisor) GVISOR=0; shift ;;
 	--gvisor) GVISOR=1; shift ;;
 	--gvisor-only) GVISOR_ONLY=1; shift ;;
@@ -152,6 +221,38 @@ while [ $# -gt 0 ]; do
 	*) die "unknown argument: $1 (see --help)" ;;
 	esac
 done
+
+# ---------- container engine ----------
+
+# The engine an installed node runs on: there is no in-place switch, and --gvisor-only follows it.
+INSTALLED_ENGINE=''
+if [ -f "$UNIT" ]; then
+	INSTALLED_ENGINE=docker
+	if grep -q -e '--container-engine[ =]podman' "$UNIT"; then INSTALLED_ENGINE=podman; fi
+fi
+[ -n "$ENGINE" ] || ENGINE=${BERTH_ENGINE:-}
+if [ -z "$ENGINE" ] && [ "$GVISOR_ONLY" = 1 ]; then ENGINE=$INSTALLED_ENGINE; fi
+[ -n "$ENGINE" ] || ENGINE=docker
+case "$ENGINE" in
+docker | podman) ;;
+*) die "--engine must be docker or podman" ;;
+esac
+if [ -n "$INSTALLED_ENGINE" ] && [ "$INSTALLED_ENGINE" != "$ENGINE" ]; then
+	die "this node is installed with $INSTALLED_ENGINE (berth-agent.service); a node cannot switch engines in place. Drain it, uninstall it, then install it again with --engine $ENGINE"
+fi
+# berth-agent's subcommands (trust-registry, setup-runtime) and gvisor.sh follow these.
+BERTH_CONTAINER_ENGINE=$ENGINE
+export BERTH_CONTAINER_ENGINE
+GV_ENGINE=$ENGINE
+ENGINE_UNIT=docker.service
+CERTS_DIR=/etc/docker/certs.d
+if [ "$ENGINE" = podman ]; then
+	# The unit the agent runs under has no such variable: use the default socket here too.
+	unset BERTH_ENGINE_SOCKET
+	ENGINE_UNIT=podman.socket
+	CERTS_DIR=/etc/containers/certs.d
+	TRAEFIK_IMAGE=$(qualify_image "$TRAEFIK_IMAGE")
+fi
 
 if [ "$GVISOR_ONLY" = 1 ]; then
 	gvisor_only
@@ -206,8 +307,8 @@ if [ "$INSECURE" = 1 ]; then
 fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
-	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\ngvisor=%s\n' \
-		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME" "$GVISOR"
+	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\ngvisor=%s\nengine=%s\n' \
+		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME" "$GVISOR" "$ENGINE"
 	exit 0
 fi
 
@@ -247,7 +348,7 @@ else
 	BERTH_JOIN_TOKEN=$TOKEN "$BIN" "$@" || die "enrollment failed"
 fi
 if [ -n "$REGISTRY_ADDR" ]; then
-	"$BIN" trust-registry --data-dir "$ROOT$DATA_DIR" --server "$REGISTRY_ADDR" --certs-dir "$ROOT/etc/docker/certs.d" ||
+	"$BIN" trust-registry --data-dir "$ROOT$DATA_DIR" --server "$REGISTRY_ADDR" --certs-dir "$ROOT$CERTS_DIR" ||
 		die "could not trust the panel registry"
 fi
 
@@ -256,7 +357,9 @@ fi
 if [ "$GVISOR" = 1 ]; then
 	GV_AGENT=$BIN
 	gvisor_setup
-	gv_ensure_docker || die "Docker is not running (systemctl status docker); fix it and rerun the installer"
+	ensure_engine
+elif [ "$ENGINE" = podman ]; then
+	echo "berth install: skipping gVisor (--no-gvisor): user containers use Podman's default runtime (crun or runc)"
 else
 	echo "berth install: skipping gVisor (--no-gvisor): user containers use Docker's default runtime (runc)"
 fi
@@ -267,11 +370,11 @@ if [ "$INGRESS" = 1 ]; then
 	DYN="$ROOT$DATA_DIR/traefik/dynamic"
 	mkdir -p "$DYN"
 	chmod 0700 "$DYN"
-	if docker container inspect berth-traefik >/dev/null 2>&1; then
-		docker rm -f berth-traefik >/dev/null
+	if "$ENGINE" container inspect berth-traefik >/dev/null 2>&1; then
+		"$ENGINE" rm -f berth-traefik >/dev/null
 	fi
 	echo "berth install: starting Traefik ($TRAEFIK_IMAGE) on ports 80/443"
-	docker run -d --name berth-traefik --restart unless-stopped --network host \
+	"$ENGINE" run -d --name berth-traefik --restart unless-stopped --network host \
 		--label berth.system=traefik \
 		-v "$DYN:$DYN:ro" \
 		"$TRAEFIK_IMAGE" \
@@ -292,6 +395,9 @@ fi
 # ---------- systemd unit ----------
 
 set -- run --panel "$PANEL" --data-dir "$ROOT$DATA_DIR"
+if [ "$ENGINE" = podman ]; then
+	set -- "$@" --container-engine podman
+fi
 if [ "$INGRESS" = 1 ]; then
 	set -- "$@" --traefik-api "$TRAEFIK_API" --traefik-metrics http://127.0.0.1:8083/metrics --edge 127.0.0.1:8090
 fi
@@ -307,7 +413,7 @@ mkdir -p "$(dirname "$UNIT")"
 {
 	echo "[Unit]"
 	echo "Description=Berth node dataplane (agent forwarder)"
-	echo "After=network-online.target docker.service"
+	echo "After=network-online.target $ENGINE_UNIT"
 	echo "Wants=network-online.target"
 	echo "StartLimitIntervalSec=0"
 	echo ""
@@ -328,8 +434,8 @@ mv -f "$DP_UNIT.new" "$DP_UNIT"
 {
 	echo "[Unit]"
 	echo "Description=Berth node agent"
-	echo "After=network-online.target docker.service tailscaled.service"
-	echo "Wants=network-online.target docker.service berth-dataplane.service"
+	echo "After=network-online.target $ENGINE_UNIT tailscaled.service"
+	echo "Wants=network-online.target $ENGINE_UNIT berth-dataplane.service"
 	echo ""
 	echo "[Service]"
 	echo "ExecStart=/usr/local/bin/berth-agent $*"

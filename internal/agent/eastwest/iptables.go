@@ -18,7 +18,7 @@ import (
 // --noflush: declaring a chain flushes it, other chains are left alone), so a rule can never be
 // left behind half-updated.
 const (
-	ChainForward = "BERTH-ISOLATION"       // jumped to from DOCKER-USER (forwarded traffic)
+	ChainForward = "BERTH-ISOLATION"       // jumped to from the engine's hook, DOCKER-USER or FORWARD (forwarded traffic)
 	ChainInput   = "BERTH-ISOLATION-INPUT" // jumped to from INPUT (traffic to the host itself)
 	// ChainVIPNAT (nat table, jumped to first from PREROUTING) moves a forwarder route's
 	// service port to the port its listener binds (VIPPortMin..VIPPortMax).
@@ -355,13 +355,40 @@ func (HostExec) Run(ctx context.Context, stdin []byte, name string, args ...stri
 // Isolator programs the chains for both families.
 type Isolator struct {
 	Exec Executor
+	// Table and Hook are where the forwarded-traffic chains live and are jumped to from
+	// (engine.Kind.FirewallHook). Empty: the filter table and Docker's DOCKER-USER. On Podman
+	// they are the mangle table's FORWARD, which runs before every filter chain, so netavark's
+	// accepts in filter FORWARD can never come first. The INPUT chains stay in filter.
+	Table string
+	Hook  string
 }
 
-// ErrNoDockerUser means Docker's DOCKER-USER chain does not exist (dockerd with
-// --iptables=false, or Docker not started yet).
-var ErrNoDockerUser = errors.New("Docker's DOCKER-USER chain is missing (is dockerd managing iptables?)")
+func (i *Isolator) hook() string {
+	if i.Hook == "" {
+		return "DOCKER-USER"
+	}
+	return i.Hook
+}
 
-// Apply writes the chains and makes sure DOCKER-USER and INPUT jump to them. IPv4 must succeed;
+// tableArgs selects the forward table for an iptables command; none for filter, the default.
+func (i *Isolator) tableArgs() []string {
+	if i.Table == "" || i.Table == "filter" {
+		return nil
+	}
+	return []string{"-t", i.Table}
+}
+
+// ipt runs one iptables command (-w 5) against the forward table.
+func (i *Isolator) ipt(ctx context.Context, bin string, table []string, args ...string) error {
+	_, err := i.Exec.Run(ctx, nil, bin, append(append([]string{"-w", "5"}, table...), args...)...)
+	return err
+}
+
+// ErrNoDockerUser means the engine's hook chain does not exist: Docker's DOCKER-USER (dockerd
+// with --iptables=false, or Docker not started yet), or the filter table's FORWARD on Podman.
+var ErrNoDockerUser = errors.New("the container engine's firewall hook chain is missing (Docker's DOCKER-USER: is dockerd managing iptables?)")
+
+// Apply writes the chains and makes sure the hook (DOCKER-USER, or FORWARD) and INPUT jump to them. IPv4 must succeed;
 // IPv6 errors are returned separately (they only matter when a Berth network has IPv6).
 func (i *Isolator) Apply(ctx context.Context, in RuleInput) (v6err error, err error) {
 	if err := i.family(ctx, in, 4); err != nil {
@@ -387,7 +414,13 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 		}
 		doc = append(doc, nat...)
 	}
-	if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-n", "-L", "DOCKER-USER"); err != nil {
+	hook, fwd := i.hook(), i.tableArgs()
+	if fwd != nil {
+		if doc, err = moveChains(doc, i.Table, forwardChains...); err != nil {
+			return err
+		}
+	}
+	if err := i.ipt(ctx, ipt, fwd, "-n", "-L", hook); err != nil {
 		if fam == 4 {
 			return fmt.Errorf("%w: %v", ErrNoDockerUser, err)
 		}
@@ -396,11 +429,14 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 	if _, err := i.Exec.Run(ctx, doc, restore, "-w", "5", "--noflush"); err != nil {
 		return err
 	}
-	for _, j := range [][2]string{{"DOCKER-USER", ChainForward}, {"INPUT", ChainInput}, {"DOCKER-USER", ChainExternal}, {"INPUT", ChainExternalInput}} {
-		if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-C", j[0], "-j", j[1]); err == nil {
+	for _, j := range []struct {
+		table       []string
+		from, chain string
+	}{{fwd, hook, ChainForward}, {nil, "INPUT", ChainInput}, {fwd, hook, ChainExternal}, {nil, "INPUT", ChainExternalInput}} {
+		if i.ipt(ctx, ipt, j.table, "-C", j.from, "-j", j.chain) == nil {
 			continue
 		}
-		if _, err := i.Exec.Run(ctx, nil, ipt, "-w", "5", "-I", j[0], "1", "-j", j[1]); err != nil {
+		if err := i.ipt(ctx, ipt, j.table, "-I", j.from, "1", "-j", j.chain); err != nil {
 			return err
 		}
 	}
@@ -415,6 +451,71 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 		}
 	}
 	return nil
+}
+
+// forwardChains are the chains traversed by forwarded traffic: the two the hook jumps to and
+// the helper BERTH-ISOLATION jumps to.
+var forwardChains = []string{ChainForward, chainFwd, ChainExternal}
+
+// moveChains takes the named chains out of the rendered filter table and appends them as a
+// block of their own for table. The chains must stand alone: their rules end in a built-in
+// verdict or jump within the set, and no rule left behind jumps to them, since a jump cannot cross tables.
+func moveChains(doc []byte, table string, chains ...string) ([]byte, error) {
+	const head = "*filter\n"
+	text := string(doc)
+	if !strings.HasPrefix(text, head) {
+		return nil, errors.New("rendered rules do not start with the filter table")
+	}
+	end := strings.Index(text, "COMMIT\n")
+	if end < 0 {
+		return nil, errors.New("rendered filter table is not committed")
+	}
+	moved := map[string]bool{}
+	for _, c := range chains {
+		moved[c] = true
+	}
+	var keep, decl, rules []string
+	for _, line := range strings.Split(strings.TrimSuffix(text[len(head):end], "\n"), "\n") {
+		f := strings.Fields(line)
+		switch {
+		case len(f) > 0 && strings.HasPrefix(f[0], ":") && moved[f[0][1:]]:
+			decl = append(decl, line)
+		case len(f) > 1 && f[0] == "-A" && moved[f[1]]:
+			switch target := ruleTarget(f); {
+			case target == "DROP", target == "RETURN", target == "ACCEPT", moved[target]:
+			default:
+				return nil, fmt.Errorf("rule of %s has target %q, which cannot move to the %s table", f[1], target, table)
+			}
+			rules = append(rules, line)
+		default:
+			if moved[ruleTarget(f)] {
+				return nil, fmt.Errorf("a filter rule jumps to %s, which moves to the %s table", ruleTarget(f), table)
+			}
+			keep = append(keep, line)
+		}
+	}
+	var b strings.Builder
+	b.WriteString(head)
+	for _, l := range keep {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("COMMIT\n*" + table + "\n")
+	for _, l := range append(decl, rules...) {
+		b.WriteString(l + "\n")
+	}
+	b.WriteString("COMMIT\n")
+	b.WriteString(text[end+len("COMMIT\n"):]) // the nat table, when there is one
+	return []byte(b.String()), nil
+}
+
+// ruleTarget is the -j or -g target of a rule split into fields ("" when it has none).
+func ruleTarget(f []string) string {
+	for k := 0; k+1 < len(f); k++ {
+		if f[k] == "-j" || f[k] == "-g" {
+			return f[k+1]
+		}
+	}
+	return ""
 }
 
 // validVIPRoutes drops duplicates and routes outside the range or with an invalid port; routes
@@ -483,7 +584,7 @@ func RenderNAT(in RuleInput) ([]byte, error) {
 // NATAvailable reports whether the nat table can be programmed (Docker manages iptables and the
 // nat table exists): without it, forwarder listeners bind their service ports directly.
 func (i *Isolator) NATAvailable(ctx context.Context) bool {
-	if _, err := i.Exec.Run(ctx, nil, "iptables", "-w", "5", "-n", "-L", "DOCKER-USER"); err != nil {
+	if err := i.ipt(ctx, "iptables", i.tableArgs(), "-n", "-L", i.hook()); err != nil {
 		return false
 	}
 	_, err := i.Exec.Run(ctx, nil, "iptables", "-w", "5", "-t", "nat", "-n", "-L", "PREROUTING")

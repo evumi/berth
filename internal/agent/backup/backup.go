@@ -36,6 +36,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
@@ -63,9 +64,9 @@ type Runner struct {
 	Dial netguard.Policy
 }
 
-// New connects lazily to the Docker daemon from the environment.
-func New() (*Runner, error) {
-	cli, err := client.New(client.FromEnv)
+// New connects lazily to the selected container engine (zero value: Docker from the environment).
+func New(ec engine.Config) (*Runner, error) {
+	cli, err := ec.NewClient()
 	if err != nil {
 		return nil, fmt.Errorf("docker client: %w", err)
 	}

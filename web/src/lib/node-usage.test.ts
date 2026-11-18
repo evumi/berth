@@ -4,7 +4,7 @@ import { appendSamples, cpuReading, diskReading, healthCounts, level, memoryRead
 
 const base: BerthNode = {
   id: 'n1', name: 'n1', status: 'online', ingress: false, worker: true, backend_ip: '', arch: 'amd64', builder: false,
-  cordoned: false, mesh_relayed: false, runsc: true, version: '1', cpu_milli: 4000, memory_mb: 8192, last_seen: '', created_at: '',
+  cordoned: false, mesh_relayed: false, runsc: true, version: '1', container_engine: 'docker', engine_version: '29.5.2', cpu_milli: 4000, memory_mb: 8192, last_seen: '', created_at: '',
 }
 const node = (o: Partial<BerthNode>): BerthNode => ({ ...base, ...o })
 const usage = (at: string, cpu: number, total = 1000, free = 250) => ({ at, cpu_used_milli: cpu, disk_total_mb: total, disk_free_mb: free })

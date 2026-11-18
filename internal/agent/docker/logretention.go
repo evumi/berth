@@ -35,7 +35,7 @@ func planLogFiles(path string, maxAge time.Duration, maxBytes int64, now time.Ti
 	if path == "" {
 		return 0, 0, nil // not a json-file log
 	}
-	if !filepath.IsAbs(path) || !strings.HasSuffix(path, "-json.log") {
+	if !filepath.IsAbs(path) || !isEngineLogFile(path) {
 		return 0, 0, fmt.Errorf("unexpected log path %q", path)
 	}
 	active, err := os.Stat(path)
@@ -98,4 +98,11 @@ func planLogFiles(path string, maxAge time.Duration, maxBytes int64, now time.Ti
 		}
 	}
 	return files, freed, errors.Join(errs...)
+}
+
+// isEngineLogFile reports whether path is a container log the engine writes: Docker's
+// <id>-json.log, or Podman's k8s-file log, <container dir>/userdata/ctr.log. Podman keeps no
+// rotated files, so for it only the active file's age and size rules apply.
+func isEngineLogFile(path string) bool {
+	return strings.HasSuffix(path, "-json.log") || strings.HasSuffix(path, "/userdata/ctr.log")
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/engine"
 )
 
 // Where the official HAProxy image reads its config (its CMD).
@@ -33,6 +34,8 @@ const (
 // namespaced ip_unprivileged_port_start sysctl instead), no-new-privileges and small limits.
 type DockerAPI struct {
 	Client *client.Client
+	// Engine is the engine behind Client (zero value: Docker); it decides the log driver.
+	Engine engine.Kind
 }
 
 // ImagePresent also finds the pinned proxy image under another name or loaded without a repo
@@ -61,7 +64,7 @@ func (d DockerAPI) PullImage(ctx context.Context, image string) error {
 }
 
 // BridgeOption is the network option that names a bridge network's Linux interface.
-const BridgeOption = "com.docker.network.bridge.name"
+const BridgeOption = docker.BridgeNameOption
 
 func (d DockerAPI) Networks(ctx context.Context) ([]NetInfo, error) {
 	res, err := d.Client.NetworkList(ctx, client.NetworkListOptions{Filters: client.Filters{}.Add("driver", "bridge")})
@@ -73,10 +76,7 @@ func (d DockerAPI) Networks(ctx context.Context) ([]NetInfo, error) {
 		if !strings.HasPrefix(n.Name, "berth-") || n.Driver != "bridge" {
 			continue
 		}
-		br := n.Options[BridgeOption]
-		if br == "" && len(n.ID) >= 12 {
-			br = "br-" + n.ID[:12]
-		}
+		br := docker.NetworkBridge(d.Engine == engine.Podman, n.Name, n.ID, n.Options)
 		ni := NetInfo{Name: n.Name, Bridge: br, IPv6: n.EnableIPv6}
 		// Environment networks (EnsureNetwork) serve project config on their gateway.
 		if n.Labels["berth.managed"] == "1" && n.Labels["berth.buildkit"] == "" {
@@ -135,9 +135,9 @@ func (d DockerAPI) CreateProxy(ctx context.Context, s ProxySpec) (string, error)
 		HostConfig: &container.HostConfig{
 			NetworkMode:   container.NetworkMode(s.Network),
 			RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyUnlessStopped},
-			LogConfig: container.LogConfig{
+			LogConfig: d.Engine.LogConfig(container.LogConfig{
 				Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "3"},
-			},
+			}),
 			CapDrop:     []string{"ALL"},
 			SecurityOpt: []string{"no-new-privileges:true"},
 			Sysctls:     map[string]string{"net.ipv4.ip_unprivileged_port_start": "0"},

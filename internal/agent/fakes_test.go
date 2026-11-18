@@ -29,7 +29,7 @@ type fakeRuntime struct {
 }
 
 func (f *fakeRuntime) Capabilities(context.Context) (docker.Capabilities, error) {
-	return docker.Capabilities{DockerVersion: "29.0.0-fake", Runsc: true, NCPU: 4, MemTotalBytes: 8 << 30}, nil
+	return docker.Capabilities{DockerVersion: "29.0.0-fake", Engine: "docker", EngineVersion: "29.0.0-fake", Runsc: true, NCPU: 4, MemTotalBytes: 8 << 30}, nil
 }
 
 func (f *fakeRuntime) ListManaged(context.Context) ([]*agentpb.RunningContainer, error) {

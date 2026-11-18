@@ -85,7 +85,13 @@ func (d DockerAPI) ListExternal(ctx context.Context) ([]ExternalContainer, error
 		if err != nil {
 			continue
 		}
-		out = append(out, ExternalContainer{ID: c.ID, InstanceID: c.Labels[docker.LabelInstance], Network: c.HostConfig.NetworkMode, Specs: specs,
+		var attached []string
+		if c.NetworkSettings != nil {
+			for name := range c.NetworkSettings.Networks {
+				attached = append(attached, name)
+			}
+		}
+		out = append(out, ExternalContainer{ID: c.ID, InstanceID: c.Labels[docker.LabelInstance], Network: docker.ContainerNetwork(c.HostConfig.NetworkMode, attached), Specs: specs,
 			Running: string(c.State) == "running", Created: c.Created})
 	}
 	return out, nil

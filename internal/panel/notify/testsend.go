@@ -165,8 +165,8 @@ func (n *Notifier) Test(ctx context.Context, orgID, channelID string, in TestInp
 	switch in.Format {
 	case "":
 	case FormatText, FormatWidget:
-		if c.Kind != "telegram" {
-			return nil, &InputError{"format", "only telegram channels have a format"}
+		if c.Kind != "telegram" && c.Kind != "honk" {
+			return nil, &InputError{"format", "only telegram and honk channels have a format"}
 		}
 		c.Format = in.Format
 	default:

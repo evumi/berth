@@ -12,6 +12,7 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/edge"
 	"github.com/evumi/berth/internal/agent/edgelog"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
@@ -20,9 +21,12 @@ import (
 
 // Config is the agent configuration. Zero fields get defaults in Run.
 type Config struct {
-	Geo               edge.GeoLocator
-	WAF               edge.WAF
-	Moe               edge.Moe
+	Geo edge.GeoLocator
+	WAF edge.WAF
+	Moe edge.Moe
+	// Engine selects the node's container engine and its socket (--container-engine,
+	// --engine-socket). The zero value is Docker from the environment.
+	Engine            engine.Config
 	PanelAddr         string // host:port of the panel's gRPC server (mTLS)
 	DataDir           string // node.json, traefik/
 	BackendIP         string // default 127.0.0.1
@@ -47,7 +51,7 @@ type Config struct {
 	MaxExecSessions   int           // concurrent terminal sessions, default 16
 
 	// P1 multi-node.
-	DockerCertsDir    string        // where the panel registry's CA is trusted; default /etc/docker/certs.d
+	DockerCertsDir    string        // where the panel registry's CA is trusted; default: the engine's certs.d (/etc/docker/certs.d, /etc/containers/certs.d)
 	MeshCheckInterval time.Duration // mesh IP / DERP-only check, default 60s
 	// Control plane over the mesh (docs/CONTROL-PLANE-OVER-MESH.md). MeshProbeInitial is the
 	// wait before the first switch attempt of a session, MeshProbeMin/Max bound the backoff
@@ -141,7 +145,7 @@ func (c *Config) defaults() {
 		c.ResultTTL = 10 * time.Minute
 	}
 	if c.DockerCertsDir == "" {
-		c.DockerCertsDir = "/etc/docker/certs.d"
+		c.DockerCertsDir = c.Engine.EngineKind().CertsDir()
 	}
 	switch c.EdgeAddr {
 	case "":

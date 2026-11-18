@@ -31,6 +31,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -452,8 +453,10 @@ func runOnce(t *testing.T, docker *client.Client, img string, env []string) stri
 	t.Helper()
 	ctx := context.Background()
 	c, err := docker.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Config:     &container.Config{Image: img, Env: env, Labels: map[string]string{testLabel: "1"}},
-		HostConfig: &container.HostConfig{NetworkMode: "none"},
+		Config: &container.Config{Image: img, Env: env, Labels: map[string]string{testLabel: "1"}},
+		// A file log on either engine: a Podman host's default driver may be journald, which
+		// the logs endpoint cannot read back everywhere.
+		HostConfig: &container.HostConfig{NetworkMode: "none", LogConfig: engine.Config{}.EngineKind().LogConfig(container.LogConfig{Type: "json-file"})},
 	})
 	if err != nil {
 		t.Fatal(err)

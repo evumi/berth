@@ -87,6 +87,43 @@ func BridgeName(network string) string {
 	return BridgePrefix + hex.EncodeToString(h[:])[:11]
 }
 
+// BridgeNameOption is the network option that names a bridge network's Linux interface.
+const BridgeNameOption = "com.docker.network.bridge.name"
+
+// NetworkBridge is the Linux interface of a bridge network as the engine reports it. Docker
+// returns the option the network was created with, and names a network without one
+// br-<id>. Podman honours the option at creation but its Docker-compatible API does not
+// report it back, so there a Berth network's interface is the name it was created with,
+// BridgeName(name).
+func NetworkBridge(podman bool, name, id string, options map[string]string) string {
+	switch br := options[BridgeNameOption]; {
+	case br != "":
+		return br
+	case podman:
+		return BridgeName(name)
+	case len(id) >= 12:
+		return "br-" + id[:12]
+	}
+	return ""
+}
+
+// ContainerNetwork is the Berth network a container was created on. Docker reports it as the
+// container's network mode; Podman reports "bridge" for every bridge network, so there it is
+// the Berth network among the ones the container is attached to (a managed container is
+// created on exactly one). attached lists those names; "" when there is none.
+func ContainerNetwork(mode string, attached []string) string {
+	if strings.HasPrefix(mode, NetworkPrefix) {
+		return mode
+	}
+	found := ""
+	for _, n := range attached {
+		if strings.HasPrefix(n, NetworkPrefix) && (found == "" || n < found) {
+			found = n
+		}
+	}
+	return found
+}
+
 // ErrInvalid marks a request the agent refuses to run.
 var ErrInvalid = errors.New("invalid request")
 
@@ -259,6 +296,14 @@ func logConfig(maxBytes int64) container.LogConfig {
 	return container.LogConfig{
 		Type:   "json-file",
 		Config: map[string]string{"max-size": strconv.FormatInt(kb, 10) + "k", "max-file": strconv.Itoa(logFiles)},
+	}
+}
+
+// engineLogConfig rewrites the log settings createOptions chose for Docker into the engine's
+// (engine.Kind.LogConfig).
+func (r *Runtime) engineLogConfig(hc *container.HostConfig) {
+	if hc != nil {
+		hc.LogConfig = r.engine.EngineKind().LogConfig(hc.LogConfig)
 	}
 }
 

@@ -689,13 +689,14 @@ func (*AgentMessage_ExecOutput) isAgentMessage_Msg() {}
 func (*AgentMessage_WafEventsJson) isAgentMessage_Msg() {}
 
 type Hello struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
-	DockerVersion string                 `protobuf:"bytes,3,opt,name=docker_version,json=dockerVersion,proto3" json:"docker_version,omitempty"`
-	Runsc         bool                   `protobuf:"varint,4,opt,name=runsc,proto3" json:"runsc,omitempty"`                         // gVisor runtime registered with Docker
-	Tun           bool                   `protobuf:"varint,5,opt,name=tun,proto3" json:"tun,omitempty"`                             // /dev/net/tun present
-	BackendIp     string                 `protobuf:"bytes,6,opt,name=backend_ip,json=backendIp,proto3" json:"backend_ip,omitempty"` // address published container ports bind to
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	NodeId  string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Version string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	// The container engine's version. Agents that predate container_engine send only this.
+	DockerVersion string `protobuf:"bytes,3,opt,name=docker_version,json=dockerVersion,proto3" json:"docker_version,omitempty"`
+	Runsc         bool   `protobuf:"varint,4,opt,name=runsc,proto3" json:"runsc,omitempty"`                         // gVisor runtime registered with Docker
+	Tun           bool   `protobuf:"varint,5,opt,name=tun,proto3" json:"tun,omitempty"`                             // /dev/net/tun present
+	BackendIp     string `protobuf:"bytes,6,opt,name=backend_ip,json=backendIp,proto3" json:"backend_ip,omitempty"` // address published container ports bind to
 	// --public-ip, else the default-route interface address when it is a public (global
 	// unicast, not private) address, else the external IP from the cloud metadata service (GCP,
 	// AWS, Azure, DigitalOcean, Hetzner), else empty. Database external access shows it to users
@@ -805,8 +806,12 @@ type Hello struct {
 	ContainerHealthcheck bool `protobuf:"varint,78,opt,name=container_healthcheck,json=containerHealthcheck,proto3" json:"container_healthcheck,omitempty"`
 	// Understands RunImport and FetchImport (database dump import).
 	DatabaseImport bool `protobuf:"varint,79,opt,name=database_import,json=databaseImport,proto3" json:"database_import,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The node's container engine ("docker" or "podman") and its version. Unset (older agents):
+	// the panel records "docker" with docker_version.
+	ContainerEngine string `protobuf:"bytes,80,opt,name=container_engine,json=containerEngine,proto3" json:"container_engine,omitempty"`
+	EngineVersion   string `protobuf:"bytes,81,opt,name=engine_version,json=engineVersion,proto3" json:"engine_version,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1222,6 +1227,20 @@ func (x *Hello) GetDatabaseImport() bool {
 		return x.DatabaseImport
 	}
 	return false
+}
+
+func (x *Hello) GetContainerEngine() string {
+	if x != nil {
+		return x.ContainerEngine
+	}
+	return ""
+}
+
+func (x *Hello) GetEngineVersion() string {
+	if x != nil {
+		return x.EngineVersion
+	}
+	return ""
 }
 
 type RunningJob struct {
@@ -12959,7 +12978,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vexec_output\x18\x06 \x01(\v2\x1a.berth.agent.v1.ExecOutputH\x00R\n" +
 	"execOutput\x12(\n" +
 	"\x0fwaf_events_json\x18\a \x01(\fH\x00R\rwafEventsJsonB\x05\n" +
-	"\x03msg\"\xdc\x11\n" +
+	"\x03msg\"\xae\x12\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -13024,7 +13043,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x15panel_epoch_supported\x18L \x01(\bR\x13panelEpochSupported\x12\"\n" +
 	"\rpanel_move_in\x18M \x01(\bR\vpanelMoveIn\x123\n" +
 	"\x15container_healthcheck\x18N \x01(\bR\x14containerHealthcheck\x12'\n" +
-	"\x0fdatabase_import\x18O \x01(\bR\x0edatabaseImport\"s\n" +
+	"\x0fdatabase_import\x18O \x01(\bR\x0edatabaseImport\x12)\n" +
+	"\x10container_engine\x18P \x01(\tR\x0fcontainerEngine\x12%\n" +
+	"\x0eengine_version\x18Q \x01(\tR\rengineVersion\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +

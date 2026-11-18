@@ -9,8 +9,35 @@
 # /etc/docker/daemon.json with a backup), and defines step, info and warn. gvisor_setup sets
 # GV_SOURCE (apt, binary or empty when runsc was there already), GV_READY (1 when Docker
 # runs containers with runsc) and GV_NEW (1 when this run made it so: restart the agent).
+#
+# GV_ENGINE=podman (node installer only; unset means docker) targets rootful Podman instead:
+# the caller also exports BERTH_CONTAINER_ENGINE=podman, so `setup-runtime` writes a
+# containers.conf.d drop-in and checks the Podman service.
 
 GV_RELEASES='https://storage.googleapis.com/gvisor/releases'
+
+GV_PODMAN_SOCK='unix:///run/podman/podman.sock'
+
+gv_podman() { [ "${GV_ENGINE:-docker}" = podman ]; }
+
+gv_name() {
+	if gv_podman; then echo Podman; else echo Docker; fi
+}
+
+# gv_runc names what runs containers without gVisor.
+gv_runc() {
+	if gv_podman; then echo 'crun or runc'; else echo runc; fi
+}
+
+# gv_engine_up: the engine answers where the agent talks to it (Podman: the system socket; the
+# CLI alone would work without it).
+gv_engine_up() {
+	if gv_podman; then
+		podman --url "$GV_PODMAN_SOCK" info >/dev/null 2>&1
+	else
+		docker info >/dev/null 2>&1
+	fi
+}
 
 # gv_confirm QUESTION: yes with YES=1, else asks on the terminal; no terminal means no.
 gv_confirm() {
@@ -86,16 +113,20 @@ gv_systemctl_restart_docker() {
 
 # gv_ensure_docker: Docker must be up before the installer goes on (it pulls Traefik next).
 gv_ensure_docker() {
-	docker info >/dev/null 2>&1 && return 0
-	systemctl reset-failed docker.service >/dev/null 2>&1 || true
-	systemctl start docker.service >/dev/null 2>&1 || true
+	gv_engine_up && return 0
+	if gv_podman; then
+		systemctl start podman.socket >/dev/null 2>&1 || true
+	else
+		systemctl reset-failed docker.service >/dev/null 2>&1 || true
+		systemctl start docker.service >/dev/null 2>&1 || true
+	fi
 	gv_wait_docker
 }
 
 gv_wait_docker() {
 	gv_i=0
 	while [ "$gv_i" -lt 60 ]; do
-		docker info >/dev/null 2>&1 && return 0
+		gv_engine_up && return 0
 		gv_i=$((gv_i + 1))
 		sleep 1
 	done
@@ -105,7 +136,9 @@ gv_wait_docker() {
 # Load runtime changes by reload first, keeping running containers alive. Older Docker
 # versions or service units may need a restart; ask before restarting apps without live-restore.
 gv_runtime_loaded() {
-	if [ "${1:-present}" = absent ]; then
+	if [ "${1:-present}" = absent ] && gv_podman; then
+		if "$GV_AGENT" setup-runtime --check --name runsc >/dev/null 2>&1; then return 1; fi
+	elif [ "${1:-present}" = absent ]; then
 		gv_loaded=$(docker info --format '{{if index .Runtimes "runsc"}}present{{else}}absent{{end}}' 2>/dev/null) || return 1
 		[ "$gv_loaded" = absent ]
 	else
@@ -114,6 +147,13 @@ gv_runtime_loaded() {
 }
 
 gv_restart_docker() {
+	if gv_podman; then
+		# podman.service only serves the API; conmon keeps the containers, so nothing to ask.
+		info "restarting podman.service to load the runtime configuration; running containers keep running"
+		systemctl restart podman.service || return 1
+		gv_wait_docker
+		return
+	fi
 	if systemctl reload docker.service >/dev/null 2>&1; then
 		gv_reload_attempt=0
 		while [ "$gv_reload_attempt" -lt 5 ]; do
@@ -142,20 +182,29 @@ gv_restart_docker() {
 # A private bridge exercises Docker's real embedded DNS and service-to-service HTTP. The
 # subshell owns its cleanup trap so it cannot replace the enclosing installer's trap.
 gv_smoke() (
+	gv_cli=docker
 	gv_image=busybox:1.37
+	gv_dns=127.0.0.11
+	if gv_podman; then
+		# The Podman CLI wants a full image name, and aardvark-dns answers on the bridge gateway
+		# (the container's resolv.conf): there is no 127.0.0.11.
+		gv_cli=podman
+		gv_image=docker.io/library/busybox:1.37
+		gv_dns=''
+	fi
 	# A registry outage is not evidence that a registered runtime is broken.
-	docker image inspect "$gv_image" >/dev/null 2>&1 || docker pull "$gv_image" >/dev/null 2>&1 || exit 2
+	"$gv_cli" image inspect "$gv_image" >/dev/null 2>&1 || "$gv_cli" pull "$gv_image" >/dev/null 2>&1 || exit 2
 	gv_probe_dir=$(mktemp -d "$TMP/gvisor-probe.XXXXXXXX") || exit 2
 	gv_probe_name="berth-gvisor-$(basename "$gv_probe_dir")"
 	gv_network=''; gv_server=''; gv_client=''
-	trap '[ -z "$gv_client" ] || docker rm -f "$gv_client" >/dev/null 2>&1; [ -z "$gv_server" ] || docker rm -f "$gv_server" >/dev/null 2>&1; [ -z "$gv_network" ] || docker network rm "$gv_network" >/dev/null 2>&1; rmdir "$gv_probe_dir"' 0
+	trap '[ -z "$gv_client" ] || "$gv_cli" rm -f "$gv_client" >/dev/null 2>&1; [ -z "$gv_server" ] || "$gv_cli" rm -f "$gv_server" >/dev/null 2>&1; [ -z "$gv_network" ] || "$gv_cli" network rm "$gv_network" >/dev/null 2>&1; rmdir "$gv_probe_dir"' 0
 	trap 'exit 1' HUP INT TERM
-	gv_network=$(docker network create "$gv_probe_name") || exit 2
-	gv_server=$(docker create --runtime=runsc --network "$gv_network" --network-alias berth-dns-target --cap-drop ALL --security-opt no-new-privileges "$gv_image" httpd -f -p 8080 -h /etc) || exit 1
-	gv_client=$(docker create --runtime=runsc --network "$gv_network" --cap-drop ALL --security-opt no-new-privileges "$gv_image" sleep 60) || exit 1
-	docker start "$gv_server" "$gv_client" >/dev/null || exit 1
-	docker exec "$gv_client" nslookup -timeout=2 berth-dns-target 127.0.0.11 >/dev/null 2>&1 || exit 1
-	docker exec "$gv_client" wget -q -T 5 -O /dev/null http://berth-dns-target:8080/hostname >/dev/null 2>&1
+	gv_network=$("$gv_cli" network create "$gv_probe_name") || exit 2
+	gv_server=$("$gv_cli" create --runtime=runsc --network "$gv_network" --network-alias berth-dns-target --cap-drop ALL --security-opt no-new-privileges "$gv_image" httpd -f -p 8080 -h /etc) || exit 1
+	gv_client=$("$gv_cli" create --runtime=runsc --network "$gv_network" --cap-drop ALL --security-opt no-new-privileges "$gv_image" sleep 60) || exit 1
+	"$gv_cli" start "$gv_server" "$gv_client" >/dev/null || exit 1
+	"$gv_cli" exec "$gv_client" nslookup -timeout=2 berth-dns-target ${gv_dns:+"$gv_dns"} >/dev/null 2>&1 || exit 1
+	"$gv_cli" exec "$gv_client" wget -q -T 5 -O /dev/null http://berth-dns-target:8080/hostname >/dev/null 2>&1
 )
 
 gv_verify() {
@@ -164,7 +213,7 @@ gv_verify() {
 	case "$gv_result" in
 	0)
 		GV_READY=1
-		info "Docker runs containers with runsc; bridge DNS and service HTTP passed"
+		info "$(gv_name) runs containers with runsc; bridge DNS and service HTTP passed"
 		;;
 	2)
 		warn "could not prepare the gVisor network probe (image download or temporary directory); runtime left unchanged, rerun the installer to verify"
@@ -173,8 +222,12 @@ gv_verify() {
 		warn "gVisor bridge DNS/HTTP failed; disabling runsc for new containers"
 		if "$GV_AGENT" setup-runtime --remove --name runsc >/dev/null 2>&1 && gv_restart_docker absent; then
 			GV_NEW=1
+			# Removing the drop-in is not enough when runsc also sits on Podman's stock search path.
+			if gv_podman && ! gv_runtime_loaded absent; then
+				warn "Podman still finds runsc on its default search path, so new containers keep using it; move $(command -v runsc 2>/dev/null || echo runsc) away, then systemctl restart podman.service berth-agent"
+			fi
 		else
-			warn "could not disable runsc in the running daemon; check Docker before deploying new containers"
+			warn "could not disable runsc in the running daemon; check $(gv_name) before deploying new containers"
 		fi
 		;;
 	esac
@@ -187,7 +240,7 @@ gvisor_setup() {
 	step "gVisor sandbox for user containers (runsc)"
 	if "$GV_AGENT" setup-runtime --check --name runsc >/dev/null 2>&1; then
 		gv_bin=$(command -v runsc 2>/dev/null || true)
-		info "Docker already has the runsc runtime${gv_bin:+ ($(gv_version "$gv_bin"))}"
+		info "$(gv_name) already has the runsc runtime${gv_bin:+ ($(gv_version "$gv_bin"))}"
 		gv_verify
 		return 0
 	fi
@@ -198,14 +251,14 @@ gvisor_setup() {
 		elif gv_install_binary; then
 			GV_SOURCE=binary
 		else
-			warn "could not install gVisor; user containers use Docker's default runtime (runc). Rerun the installer to retry."
+			warn "could not install gVisor; user containers use $(gv_name)'s default runtime ($(gv_runc)). Rerun the installer to retry."
 			return 0
 		fi
 		gv_bin=$(command -v runsc 2>/dev/null || true)
-		# Docker gets the real path: runsc finds gvisor-bin/ next to it.
+		# The engine gets the real path: runsc finds gvisor-bin/ next to it.
 		if [ "$GV_SOURCE" = binary ]; then gv_bin="$GV_DIR/runsc"; fi
 		[ -n "$gv_bin" ] || {
-			warn "runsc is not on PATH after installing it; containers use runc"
+			warn "runsc is not on PATH after installing it; containers use $(gv_runc)"
 			return 0
 		}
 		info "installed gVisor $(gv_version "$gv_bin") ($GV_SOURCE: $gv_bin)"
@@ -213,22 +266,33 @@ gvisor_setup() {
 		info "found gVisor $(gv_version "$gv_bin") at $gv_bin"
 	fi
 	# Does this kernel run gVisor at all (nested virtualization, seccomp, ...)? Ask runsc itself
-	# before Docker is touched.
+	# before the engine is touched.
 	if ! "$gv_bin" --network=none 'do' /bin/true >/dev/null 2>&1; then
-		warn "gVisor does not run on this machine (runsc do failed: kernel or virtualization limits); containers use runc. Docker was not changed."
+		warn "gVisor does not run on this machine (runsc do failed: kernel or virtualization limits); containers use $(gv_runc). $(gv_name) was not changed."
 		return 0
 	fi
+	gv_conf=/etc/docker/daemon.json
+	# Podman: Berth's own drop-in, so the service uses exactly the runsc tested above.
+	if gv_podman; then gv_conf=/etc/containers/containers.conf.d; fi
 	if ! gv_out=$("$GV_AGENT" setup-runtime --name runsc --path "$gv_bin" 2>&1); then
-		warn "could not add runsc to /etc/docker/daemon.json: $gv_out. Containers use runc; fix the file and rerun the installer."
+		warn "could not add runsc to $gv_conf: $gv_out. Containers use $(gv_runc); fix the file and rerun the installer."
 		return 0
 	fi
-	info "/etc/docker/daemon.json: $gv_out"
+	info "$gv_conf: $gv_out"
 	if ! gv_restart_docker; then
-		warn "gVisor is installed and registered, but Docker has not loaded it yet. To finish: systemctl restart docker (restarts running containers), then systemctl restart berth-agent."
+		if gv_podman; then
+			warn "gVisor is installed and registered, but Podman has not loaded it yet. To finish: systemctl restart podman.service (running containers keep running), then systemctl restart berth-agent."
+		else
+			warn "gVisor is installed and registered, but Docker has not loaded it yet. To finish: systemctl restart docker (restarts running containers), then systemctl restart berth-agent."
+		fi
 		return 0
 	fi
 	if ! "$GV_AGENT" setup-runtime --check --name runsc >/dev/null 2>&1; then
-		warn "Docker restarted but does not list the runsc runtime (docker info); containers use runc"
+		if gv_podman; then
+			warn "Podman restarted but its service does not find the runsc runtime; containers use $(gv_runc)"
+		else
+			warn "Docker restarted but does not list the runsc runtime (docker info); containers use runc"
+		fi
 		return 0
 	fi
 	GV_NEW=1

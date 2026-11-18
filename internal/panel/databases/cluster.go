@@ -637,9 +637,10 @@ fi
 exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 
 // haproxyRedisScript sends clients to the member reporting role:master. Members are resolved
-// through Docker's DNS at run time (one that does not exist yet is simply down); a member that
-// stops being the primary has its client connections closed so clients reconnect to the new
-// one. HAProxy expands "${REDIS_PASSWORD}" itself (quoted heredoc), so the password is not
+// through the engine's DNS at run time, read from the container's resolv.conf: Docker's embedded
+// resolver at 127.0.0.11, or Podman's aardvark-dns on the bridge gateway (a member that does
+// not exist yet is simply down); a member that stops being the primary has its client
+// connections closed so clients reconnect to the new one. HAProxy expands "${REDIS_PASSWORD}" itself (quoted heredoc), so the password is not
 // written to the file.
 //
 // The demoted primary answers FAILOVER's paused writes with READONLY and keeps answering every
@@ -667,7 +668,7 @@ cat > $cfg <<'EOF'
 global
 	maxconn 20000
 resolvers docker
-	nameserver dns 127.0.0.11:53
+	parse-resolv-conf
 	hold valid 2s
 defaults
 	mode tcp

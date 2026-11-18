@@ -967,6 +967,8 @@ func (s *orgStore) Deployments(ctx context.Context, serviceID, environmentID str
 // UpdateDeploymentStatus is a CAS on status. It returns ErrNotFound for unknown ids and
 // ErrConflict when the current status is not `from`. started_at is set on the first move to
 // building/starting, finished_at on a terminal status; errMsg, when set, replaces the error.
+// Leaving live (superseded, rolled back) keeps finished_at: it is when the deployment finished
+// deploying, not when its successor took over.
 func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, to core.DeployStatus, errMsg string, at time.Time) error {
 	if at.IsZero() {
 		at = now()
@@ -978,7 +980,7 @@ func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, 
 			started_at = CASE WHEN ? AND started_at = 0 THEN ? ELSE started_at END,
 			finished_at = CASE WHEN ? THEN ? ELSE finished_at END
 			WHERE org_id = ? AND id = ? AND status = ?`,
-			to, errMsg, errMsg, b2i(started), ts(at), b2i(to.Terminal()), ts(at), t.org, id, from)
+			to, errMsg, errMsg, b2i(started), ts(at), b2i(to.Terminal() && from != core.DeployLive), ts(at), t.org, id, from)
 		if err != nil {
 			return mapErr(err, "deployment")
 		}

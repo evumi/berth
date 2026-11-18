@@ -208,6 +208,7 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 		runtime = RuntimeGVisor
 	}
 	opts := jobCreateOptions(req, runtime, r.containerDNS(ctx, c.GetNetwork()))
+	r.engineLogConfig(opts.HostConfig)
 	maps.Copy(opts.Config.Labels, r.extra)
 	id, err := r.createJob(ctx, c, opts)
 	if err != nil {

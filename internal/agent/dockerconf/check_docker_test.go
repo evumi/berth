@@ -4,13 +4,14 @@ package dockerconf
 
 import (
 	"context"
+	"github.com/evumi/berth/internal/agent/engine"
 	"testing"
 )
 
 // TestCheckRuntimeAgainstRealDocker needs a real Docker daemon (make test-docker); it never
 // writes to daemon.json, only reads docker info.
 func TestCheckRuntimeAgainstRealDocker(t *testing.T) {
-	have, err := CheckRuntime(context.Background(), "this-runtime-name-should-not-exist-berth-test")
+	have, err := CheckRuntime(context.Background(), engine.Config{}, "this-runtime-name-should-not-exist-berth-test")
 	if err != nil {
 		t.Fatalf("CheckRuntime: %v", err)
 	}

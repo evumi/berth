@@ -322,6 +322,7 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal("no Hello")
 	}
 	if hello.GetNodeId() != "n1" || hello.GetVersion() != "test" || hello.GetDockerVersion() != "29.0.0-fake" ||
+		hello.GetContainerEngine() != "docker" || hello.GetEngineVersion() != "29.0.0-fake" ||
 		!hello.GetRunsc() || !hello.GetIngress() || hello.GetBackendIp() != "127.0.0.1" || hello.GetCpuMilli() != 4000 ||
 		hello.GetMemoryMb() != 8192 || len(hello.GetContainers()) != 1 ||
 		len(hello.GetJobs()) != 1 || hello.GetJobs()[0].GetRunId() != "run_a" {

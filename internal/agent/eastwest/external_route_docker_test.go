@@ -37,7 +37,7 @@ func TestExternalDirectRouteBlockedDind(t *testing.T) {
 	if _, err := host.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		t.Skip(err)
 	}
-	pull(ctx, t, host, dindImage)
+	pull(ctx, t, host, nodeImage())
 	pull(ctx, t, host, busyboxImage)
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
@@ -57,8 +57,8 @@ func TestExternalDirectRouteBlockedDind(t *testing.T) {
 
 	nodeA := startNode(ctx, t, host, "berth-test-rt-a-"+runID, pubName)
 	ex := dindExec{cli: host, ctr: nodeA.name}
-	v, _ := ex.Run(ctx, nil, "docker", "version", "--format", "{{.Server.Version}}")
-	t.Logf("node docker %s (%s)", strings.TrimSpace(string(v)), dindImage)
+	v, _ := ex.Run(ctx, nil, string(nodeEngine), "version", "--format", "{{.Server.Version}}")
+	t.Logf("node %s %s (%s)", nodeEngine, strings.TrimSpace(string(v)), nodeImage())
 	pull(ctx, t, nodeA.cli, busyboxImage)
 	// Backends are published on the node's address on the shared network (the mesh IP's
 	// stand-in), as on a multi-node install.
@@ -69,9 +69,9 @@ func TestExternalDirectRouteBlockedDind(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := New(Config{
-		Docker: DockerAPI{Client: nodeA.cli}, External: DockerAPI{Client: nodeA.cli},
+		Docker: nodeAPI(nodeA.cli), External: nodeAPI(nodeA.cli),
 		ExternalStateFile: t.TempDir() + "/external.json",
-		Isolator:          &Isolator{Exec: ex}, StateFile: t.TempDir() + "/state.json",
+		Isolator:          nodeIsolator(ex), StateFile: t.TempDir() + "/state.json",
 		HostAddrs: hostAddrsOf(ex), ExtraLabels: testLabels, Log: quiet(),
 	})
 	m.Init(ctx)
@@ -162,14 +162,16 @@ func TestExternalDirectRouteBlockedDind(t *testing.T) {
 		t.Error("the backend address is not reachable from another node")
 	}
 	// From the node itself (Traefik and the edge run on the host network).
-	if out, err := ex.Run(ctx, nil, "wget", "-q", "-T", "3", "-O", "-", "http://"+backend+"/hostname"); err != nil {
+	argv := nodeFetch("http://" + backend + "/hostname")
+	if out, err := ex.Run(ctx, nil, argv[0], argv[1:]...); err != nil {
 		t.Errorf("the backend address is not reachable from the node: %v %s", err, out)
 	}
 	// Within the environment, by slug.
 	if ok, _ := fetch(ctx, t, nodeA.cli, netX, "http://db:8080/hostname"); !ok {
 		t.Error("the internal connection by slug broke")
 	}
-	rules, _ := ex.Run(ctx, nil, "iptables", "-S", ChainForward)
+	fwdTable, _ := nodeEngine.FirewallHook()
+	rules, _ := ex.Run(ctx, nil, "iptables", "-t", fwdTable, "-S", ChainForward)
 	t.Logf("BERTH-ISOLATION:\n%s", rules)
 
 	// Removing the container removes its external rules at the next rewrite.

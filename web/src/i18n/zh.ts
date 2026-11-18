@@ -975,6 +975,7 @@ export const zh = {
     share: '占已用',
   },
   metrics: {
+    views: { label: '视图', monitor: '监控', probes: '拨测' },
     http: 'HTTP 请求',
     httpScope: '入口流量 · 包含 WAF 和请求规则的响应 · 不含内部直连请求',
     qps: 'QPS',
@@ -1225,6 +1226,7 @@ export const zh = {
     },
   },
   nodes: {
+    tabs: { label: '节点页面', nodes: '节点', overview: '概览', panel: '面板与网络' },
     title: '节点',
     subtitle: '运行服务的机器。加机器就能跑更多服务。',
     add: '添加节点',
@@ -1612,7 +1614,7 @@ export const zh = {
     ownerOnly: '只有所有者能修改通知设置。',
     unavailableTitle: '这台面板没有启用通知',
     unavailableBody: '通知服务没有运行，请管理员检查面板配置后再试。',
-    kinds: { webhook: 'Webhook', slack: 'Slack', telegram: 'Telegram', email: '邮件', discord: 'Discord', feishu: '飞书 / Lark', dingtalk: '钉钉', wecom: '企业微信' },
+    kinds: { webhook: 'Webhook', slack: 'Slack', telegram: 'Telegram', honk: 'Honk', email: '邮件', discord: 'Discord', feishu: '飞书 / Lark', dingtalk: '钉钉', wecom: '企业微信' },
     allEvents: '全部事件',
     events: {
       'deployment.failed': '部署失败',
@@ -1639,6 +1641,7 @@ export const zh = {
     removeBody: (kind: string) => `之后不会再往这个 ${kind} 渠道发消息。`,
     secretsHint: '地址、令牌这类密钥保存后只显示最后 4 位，任何人都看不到完整值。',
     fields: {
+      gateway: '网关',
       url: 'Webhook 地址',
       slackUrl: 'Slack Incoming Webhook 地址',
       discordUrl: 'Discord Webhook 地址',
@@ -1668,6 +1671,11 @@ export const zh = {
     signingHint: '至少 16 位。请求头 X-Berth-Signature = sha256=HMAC(密钥, "时间戳.正文")，用它确认消息来自 Berth。',
     signingShort: '签名密钥至少要 16 位',
     generate: '生成',
+    honkTokenHint: '在 Honk App 里创建机器人后得到，格式为 <id>:<密钥>。',
+    honkFormatHint: '小组件会发送卡片消息；部署状态会在同一条消息上更新。',
+    honkGatewayHint: '默认使用平台提供的网关，自建 Honk 网关时在这里覆盖。',
+    honkGatewayBad: '网关必须是 https 地址，不带路径。',
+    advanced: '高级设置',
     telegramTokenHint: '找 @BotFather 创建机器人后得到。',
     telegramChatHint: '数字 Chat ID，或 @频道名（机器人要先被加进去）。',
     formatText: '纯文本',

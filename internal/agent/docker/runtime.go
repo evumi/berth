@@ -23,11 +23,17 @@ import (
 	"github.com/moby/moby/api/types/registry"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
 // Options configures a Runtime.
 type Options struct {
+	// Engine selects Docker (zero value) or Podman and its socket.
+	Engine engine.Config
+	// Verified is the result of an earlier New on the same engine; set, New does not identify
+	// the engine again (the mesh runtime rebuilds itself when the backend address changes).
+	Verified  *engine.Info
 	BackendIP string // address published ports bind to
 	Logger    *slog.Logger
 	// ExtraLabels are added to every container and network created (tests use berth.test=1).
@@ -46,6 +52,8 @@ type Options struct {
 // Runtime is safe for concurrent use.
 type Runtime struct {
 	cli       *client.Client
+	engine    engine.Config
+	engineInf engine.Info
 	backendIP netip.Addr
 	log       *slog.Logger
 	extra     map[string]string
@@ -82,8 +90,10 @@ func (r *Runtime) containerDNS(ctx context.Context, network string) *ContainerRe
 	return r.resolver(ctx, network)
 }
 
-// New connects to the Docker daemon from the environment (DOCKER_HOST or the default socket)
-// and negotiates the API version, so it works with Engine 29 (API 1.52) and later.
+// New connects to the selected engine (Docker from DOCKER_HOST or the default socket, unless
+// opts.Engine says otherwise) and negotiates the API version, so it works with Engine 29
+// (API 1.52) and later and with Podman's Docker-compatible API. It refuses an endpoint served
+// by the other engine.
 func New(ctx context.Context, opts Options) (*Runtime, error) {
 	ip := opts.BackendIP
 	if ip == "" {
@@ -93,13 +103,20 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("backend ip: %w", err)
 	}
-	cli, err := client.New(client.FromEnv)
+	cli, err := opts.Engine.NewClient()
 	if err != nil {
 		return nil, fmt.Errorf("docker client: %w", err)
 	}
 	if _, err := cli.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		cli.Close()
-		return nil, fmt.Errorf("docker ping: %w", err)
+		return nil, fmt.Errorf("%s ping: %w", opts.Engine.EngineKind(), err)
+	}
+	var inf engine.Info
+	if opts.Verified != nil {
+		inf = *opts.Verified
+	} else if inf, err = opts.Engine.Verify(ctx, cli); err != nil {
+		cli.Close()
+		return nil, err
 	}
 	log := opts.Logger
 	if log == nil {
@@ -110,7 +127,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		pulls = NewPullLedger("", log)
 	}
 	r := &Runtime{
-		cli: cli, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
+		cli: cli, engine: opts.Engine, engineInf: inf, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
 		redact: map[string][]string{}, prev: map[string]cpuSample{},
 	}
 	if opts.JobStateDir != "" {
@@ -136,12 +153,19 @@ func (r *Runtime) Close() error {
 	return r.cli.Close()
 }
 
+// Engine is the engine this runtime drives, as identified at connect time.
+func (r *Runtime) Engine() engine.Info { return r.engineInf }
+
 // Client exposes the underlying client (the builder runs buildkitd containers with it).
 func (r *Runtime) Client() *client.Client { return r.cli }
 
 // Capabilities is what the node reports in Hello.
 type Capabilities struct {
+	// DockerVersion is Hello's docker_version: the engine's bare version under either engine,
+	// which is all a panel that predates Engine reads.
 	DockerVersion string
+	Engine        string // "docker" or "podman"
+	EngineVersion string
 	Runsc         bool
 	NCPU          int
 	MemTotalBytes int64
@@ -154,11 +178,22 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 		return Capabilities{}, fmt.Errorf("docker info: %w", err)
 	}
 	_, runsc := info.Info.Runtimes[RuntimeGVisor]
+	if r.engine.EngineKind() == engine.Podman {
+		// Podman lists runtimes it only knows a default path for.
+		runsc = engine.PodmanRuntimeFound(info.Info.Runtimes[RuntimeGVisor].Path, RuntimeGVisor)
+	}
 	r.runscMu.Lock()
 	r.runscHave, r.runscAt = runsc, time.Now()
 	r.runscMu.Unlock()
+	// Docker's is what agents always sent; Podman's is the one Verify read from the engine.
+	version := info.Info.ServerVersion
+	if r.engineInf.Kind == engine.Podman && r.engineInf.Version != "" {
+		version = r.engineInf.Version
+	}
 	return Capabilities{
-		DockerVersion: info.Info.ServerVersion,
+		DockerVersion: version,
+		Engine:        string(r.engine.EngineKind()),
+		EngineVersion: version,
 		Runsc:         runsc,
 		NCPU:          info.Info.NCPU,
 		MemTotalBytes: info.Info.MemTotal,
@@ -260,7 +295,7 @@ func (r *Runtime) EnsureNetwork(ctx context.Context, req *agentpb.EnsureNetwork)
 		Driver:   "bridge",
 		Internal: false,
 		Labels:   labels,
-		Options:  map[string]string{"com.docker.network.bridge.name": BridgeName(name)},
+		Options:  map[string]string{BridgeNameOption: BridgeName(name)},
 	})
 	if err != nil && (cerrdefs.IsConflict(err) || cerrdefs.IsAlreadyExists(err)) {
 		// created concurrently by someone else
@@ -315,7 +350,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 			return nil, err
 		}
 		if !ok {
-			return nil, errors.New("runsc requested but the gVisor runtime is not registered with Docker")
+			return nil, errors.New("runsc requested but the gVisor runtime is not registered with the container engine")
 		}
 		runtime = RuntimeGVisor
 	}
@@ -401,6 +436,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 		return "", false, fmt.Errorf("the image does not declare the %s DuckDB writer protocol in its %s label", w, WriterLabel)
 	}
 	opts := createOptions(req, r.backendIP, runtime)
+	r.engineLogConfig(opts.HostConfig)
 	opts.Config.Image = imgRef // a pinned platform image found under another name: its id
 	withResolver(&opts, r.containerDNS(ctx, req.GetNetwork()))
 	for i, cp := range append([]int32{req.GetContainerPort()}, req.GetExtraPorts()...) {

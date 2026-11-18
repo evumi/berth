@@ -34,7 +34,7 @@ func TestExternalAllowlistDind(t *testing.T) {
 	if _, err := host.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		t.Skip(err)
 	}
-	pull(ctx, t, host, dindImage)
+	pull(ctx, t, host, nodeImage())
 	pull(ctx, t, host, busyboxImage)
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
@@ -67,9 +67,9 @@ func TestExternalAllowlistDind(t *testing.T) {
 
 	ex := dindExec{cli: host, ctr: nodeA.name}
 	m := New(Config{
-		Docker: DockerAPI{Client: nodeA.cli}, External: DockerAPI{Client: nodeA.cli},
+		Docker: nodeAPI(nodeA.cli), External: nodeAPI(nodeA.cli),
 		ExternalStateFile: t.TempDir() + "/external.json",
-		Isolator:          &Isolator{Exec: ex}, StateFile: t.TempDir() + "/state.json",
+		Isolator:          nodeIsolator(ex), StateFile: t.TempDir() + "/state.json",
 		HostAddrs: hostAddrsOf(ex), ExtraLabels: testLabels, Log: quiet(),
 	})
 	m.Init(ctx)
@@ -104,7 +104,8 @@ func TestExternalAllowlistDind(t *testing.T) {
 	if ok, why, n := m.ExternalAllowlist(); !ok || n != 1 {
 		t.Fatalf("external allowlist: %v %q %d", ok, why, n)
 	}
-	rules, _ := ex.Run(ctx, nil, "iptables", "-S", ChainExternal)
+	fwdTable, _ := nodeEngine.FirewallHook()
+	rules, _ := ex.Run(ctx, nil, "iptables", "-t", fwdTable, "-S", ChainExternal)
 	t.Logf("node rules:\n%s", rules)
 
 	url := "http://" + nodeA.ip.String() + ":25080/hostname"

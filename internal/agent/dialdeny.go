@@ -12,6 +12,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netguard"
 )
 
@@ -31,7 +32,7 @@ type networkLister interface {
 // NewDialDenyList returns the deny list for host-side dials, loaded from the local Docker
 // daemon on demand. cfg supplies the backend address and --backend-cidr.
 func NewDialDenyList(cfg Config) (*netguard.DenyList, error) {
-	cli, err := client.New(client.FromEnv)
+	cli, err := cfg.Engine.NewClient()
 	if err != nil {
 		return nil, fmt.Errorf("docker client: %w", err)
 	}
@@ -51,8 +52,8 @@ func dialDenyRules(ctx context.Context, nl networkLister, backendIP, backendCIDR
 	}
 	var rules []netguard.Rule
 	for _, n := range res.Items {
-		br := n.Options["com.docker.network.bridge.name"]
-		if n.Name != "bridge" && !strings.HasPrefix(n.Name, "berth-") && !strings.HasPrefix(br, docker.BridgePrefix) && br != "docker0" {
+		br := n.Options[docker.BridgeNameOption]
+		if !engineDefaultNetwork(n.Name, br) && !strings.HasPrefix(n.Name, "berth-") && !strings.HasPrefix(br, docker.BridgePrefix) {
 			continue
 		}
 		for _, c := range n.IPAM.Config {
@@ -69,6 +70,18 @@ func dialDenyRules(ctx context.Context, nl networkLister, backendIP, backendCIDR
 		rules = append(rules, netguard.Rule{Prefix: p, MinPort: ports[0], MaxPort: ports[1]})
 	}
 	return rules, nil
+}
+
+// engineDefaultNetwork reports whether a network is an engine's default bridge (Docker's
+// "bridge" on docker0, Podman's "podman" on podman0). Both are denied whichever engine the
+// node runs: a node being migrated can have both.
+func engineDefaultNetwork(name, bridge string) bool {
+	for _, k := range []engine.Kind{engine.Docker, engine.Podman} {
+		if n, br := k.DefaultNetwork(); name == n || bridge == br {
+			return true
+		}
+	}
+	return false
 }
 
 // localPortRange is the range Docker allocates published ports from, widened to the default

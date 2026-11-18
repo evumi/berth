@@ -6,7 +6,6 @@ import (
 	"net/netip"
 	"net/url"
 
-	"github.com/moby/moby/client"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agent/configsrv"
@@ -19,7 +18,7 @@ import (
 // A new listener refreshes the isolation rules, which let containers reach their own gateway on
 // the config port.
 func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies, nodeID string) (*configsrv.Server, func(), error) {
-	cli, err := client.New(client.FromEnv)
+	cli, err := cfg.Engine.NewClient()
 	if err != nil {
 		return nil, nil, fmt.Errorf("docker client: %w", err)
 	}

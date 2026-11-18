@@ -86,6 +86,15 @@ func newForwarder(ctx context.Context, cfg Config) (*eastwest.Forward, func(), s
 		closeInherited(log)
 		return nil, nil, "disabled (--forwarder off)", nil
 	}
+	if !cfg.Engine.EngineKind().EmbeddedDNS() {
+		// The forwarder's DNS listens on each bridge gateway's port 53 and expects the engine's
+		// resolver at 127.0.0.11 to answer aliases and forward the rest to it. Podman's
+		// aardvark-dns owns <gateway>:53 instead, so until the forwarder's DNS answers aliases
+		// itself, Podman nodes stay on HAProxy envproxies and aardvark-dns.
+		clearDataplane(ctx, socket, log)
+		closeInherited(log)
+		return nil, nil, "not available on Podman yet: aardvark-dns owns the bridge gateways' DNS port", nil
+	}
 	rngText := cfg.VIPRange
 	if rngText == "" {
 		rngText = vip.DefaultRange

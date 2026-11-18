@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/evumi/berth/internal/agent/engine"
 )
 
 func TestValidateName(t *testing.T) {
@@ -289,7 +291,7 @@ func TestCheckRuntimeRequiresLoadedRunscNetworkCompatibility(t *testing.T) {
 			t.Setenv("DOCKER_HOST", srv.URL)
 			t.Setenv("DOCKER_TLS_VERIFY", "")
 			t.Setenv("DOCKER_CERT_PATH", "")
-			got, err := CheckRuntime(t.Context(), tt.name)
+			got, err := CheckRuntime(t.Context(), engine.Config{}, tt.name)
 			if err != nil || got != tt.want {
 				t.Fatalf("check = %v, %v, want %v", got, err, tt.want)
 			}

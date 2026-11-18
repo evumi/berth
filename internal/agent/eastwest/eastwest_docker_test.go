@@ -10,6 +10,7 @@ package eastwest
 // containers of two environments (two orgs).
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -30,6 +31,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
@@ -46,6 +48,64 @@ var dindImage = func() string {
 }()
 
 var testLabels = map[string]string{"berth.test": "1"}
+
+// nodeEngine is the engine the fake nodes run: Docker (docker:dind), or with
+// BERTH_TEST_NODE_ENGINE=podman a rootful Podman API service in a container
+// (BERTH_TEST_PODMAN_IMAGE), so the same suites check the Podman host contracts: the mangle
+// table hook and aardvark-dns instead of DOCKER-USER and the embedded resolver.
+var nodeEngine = func() engine.Kind {
+	k, err := engine.ParseKind(os.Getenv("BERTH_TEST_NODE_ENGINE"))
+	if err != nil {
+		panic(err)
+	}
+	return k
+}()
+
+var podmanNodeImage = func() string {
+	if v := os.Getenv("BERTH_TEST_PODMAN_IMAGE"); v != "" {
+		return v
+	}
+	return "quay.io/podman/stable"
+}()
+
+// podmanNodeInit gives a Podman node an init process as PID 1. Commands are exec'd into the
+// namespaces of the node's PID 1, and with the Podman service itself as PID 1 they were
+// seen, under load, to land in a network namespace holding only lo and none of netavark's
+// rules (the service's main thread left in a removed container's namespace), so the agent's
+// rules were written where no container traffic passes.
+func podmanNodeInit() *bool {
+	if nodeEngine != engine.Podman {
+		return nil
+	}
+	on := true
+	return &on
+}
+
+// nodeFetch is the argv that fetches url from inside a fake node: the dind image has BusyBox
+// wget, the Podman image curl.
+func nodeFetch(url string) []string {
+	if nodeEngine == engine.Podman {
+		return []string{"curl", "-fsS", "-m", "3", url}
+	}
+	return []string{"wget", "-q", "-T", "3", "-O", "-", url}
+}
+
+// nodeImage is the image a fake node runs.
+func nodeImage() string {
+	if nodeEngine == engine.Podman {
+		return podmanNodeImage
+	}
+	return dindImage
+}
+
+// nodeIsolator is the agent's isolator for a fake node, hooked where its engine needs it.
+func nodeIsolator(ex Executor) *Isolator {
+	table, hook := nodeEngine.FirewallHook()
+	return &Isolator{Exec: ex, Table: table, Hook: hook}
+}
+
+// nodeAPI is the east-west Docker API on a fake node's engine.
+func nodeAPI(cli *client.Client) DockerAPI { return DockerAPI{Client: cli, Engine: nodeEngine} }
 
 // dindExec runs argv inside a dind container (its network namespace is the "node").
 type dindExec struct {
@@ -125,6 +185,12 @@ func seedImage(ctx context.Context, t *testing.T, host, target *client.Client, i
 		t.Fatal(err)
 	}
 	defer archive.Close()
+	before := map[string]bool{}
+	if list, err := target.ImageList(ctx, client.ImageListOptions{}); err == nil {
+		for _, i := range list.Items {
+			before[i.ID] = true
+		}
+	}
 	loaded, err := target.ImageLoad(ctx, archive, client.ImageLoadWithQuiet(true))
 	if err != nil {
 		t.Fatal(err)
@@ -133,25 +199,49 @@ func seedImage(ctx context.Context, t *testing.T, host, target *client.Client, i
 	if _, err := io.Copy(io.Discard, loaded); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := target.ImageInspect(ctx, ins.ID); err != nil {
+	if _, err := target.ImageInspect(ctx, ins.ID); err == nil {
+		return ins.ID
+	} else if nodeEngine != engine.Podman {
 		t.Fatal(err)
 	}
-	return ins.ID
+	// Podman names an image by its config digest, the outer Docker (containerd store) by its
+	// manifest digest, and a digest-pinned image arrives without a name: take the image the
+	// load added, else the one the reference already names.
+	after, err := target.ImageList(ctx, client.ImageListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range after.Items {
+		if !before[i.ID] {
+			return i.ID
+		}
+	}
+	got, err := target.ImageInspect(ctx, image)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got.ID
 }
 
 func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netName string) *node {
 	t.Helper()
 	apiPort, _ := network.PortFrom(2375, network.TCP)
+	cfg := &container.Config{
+		Image: dindImage, Env: []string{"DOCKER_TLS_CERTDIR="}, Labels: testLabels,
+		ExposedPorts: network.PortSet{apiPort: {}},
+	}
+	if nodeEngine == engine.Podman {
+		cfg.Image, cfg.Env = podmanNodeImage, nil
+		cfg.Cmd = []string{"podman", "system", "service", "--time=0", "tcp://0.0.0.0:2375"}
+	}
 	_, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
-		Name: name,
-		Config: &container.Config{
-			Image: dindImage, Env: []string{"DOCKER_TLS_CERTDIR="}, Labels: testLabels,
-			ExposedPorts: network.PortSet{apiPort: {}},
-		},
+		Name:   name,
+		Config: cfg,
 		HostConfig: &container.HostConfig{
 			Privileged:   true,
 			NetworkMode:  container.NetworkMode(netName),
 			PortBindings: network.PortMap{apiPort: {{HostIP: netip.MustParseAddr("127.0.0.1"), HostPort: ""}}},
+			Init:         podmanNodeInit(),
 		},
 	})
 	if err != nil {
@@ -160,6 +250,20 @@ func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netN
 	t.Cleanup(func() {
 		_, _ = cli.ContainerRemove(context.Background(), name, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 	})
+	if nodeEngine == engine.Podman {
+		// The image is set up for Podman inside a container and shares the node's UTS
+		// namespace with its containers; a host gives each container its own hostname, which
+		// the fixtures tell apart by.
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		conf := []byte("[containers]\nutsns = \"private\"\n")
+		_ = tw.WriteHeader(&tar.Header{Name: "containers.conf.d/10-berth-test.conf", Mode: 0o644, Size: int64(len(conf))})
+		_, _ = tw.Write(conf)
+		_ = tw.Close()
+		if _, err := cli.CopyToContainer(ctx, name, client.CopyToContainerOptions{DestinationPath: "/etc/containers", Content: &buf}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := cli.ContainerStart(ctx, name, client.ContainerStartOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +286,17 @@ func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netN
 		}
 	}
 	if !up {
-		t.Fatalf("dind %s did not start", name)
+		t.Fatalf("node %s did not start", name)
+	}
+	if nodeEngine == engine.Podman {
+		// The Podman image has nft only; the agent programs iptables (iptables-nft) and the
+		// tests read addresses with ip.
+		ex := dindExec{cli: cli, ctr: name}
+		if _, err := ex.Run(ctx, nil, "iptables", "--version"); err != nil {
+			if out, err := ex.Run(ctx, nil, "dnf", "install", "-y", "-q", "iptables-nft", "iproute"); err != nil {
+				t.Skipf("install iptables in the podman node: %v: %s", err, out)
+			}
+		}
 	}
 	return &node{name: name, ip: ins.Container.NetworkSettings.Networks[netName].IPAddress, cli: nc, host: host}
 }
@@ -191,6 +305,8 @@ func startNode(ctx context.Context, t *testing.T, cli *client.Client, name, netN
 func runtimeFor(ctx context.Context, t *testing.T, n *node, backendIP string, pulledImages ...string) *docker.Runtime {
 	t.Helper()
 	t.Setenv("DOCKER_HOST", n.host)
+	t.Setenv(engine.EnvKind, string(nodeEngine))
+	t.Setenv(engine.EnvSocket, n.host)
 	var ledger *docker.PullLedger
 	if len(pulledImages) > 0 {
 		entries := map[string]any{}
@@ -217,11 +333,15 @@ func runtimeFor(ctx context.Context, t *testing.T, n *node, backendIP string, pu
 	return rt
 }
 
+// lastRun describes the networks of the last container run started (failure diagnostics).
+var lastRun string
+
 // run starts a one-off busybox container on netName and returns its exit code and output.
 func run(ctx context.Context, t *testing.T, cli *client.Client, netName string, argv ...string) (int, string) {
 	t.Helper()
 	cfg := &container.Config{Image: busyboxImage, Cmd: argv, Labels: testLabels}
-	hc := &container.HostConfig{NetworkMode: container.NetworkMode(netName)}
+	// A file log on either engine: the output is read back through the logs endpoint.
+	hc := &container.HostConfig{NetworkMode: container.NetworkMode(netName), LogConfig: nodeEngine.LogConfig(container.LogConfig{Type: "json-file"})}
 	res, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: cfg, HostConfig: hc})
 	if err != nil {
 		t.Fatal(err)
@@ -231,6 +351,12 @@ func run(ctx context.Context, t *testing.T, cli *client.Client, netName string, 
 	}()
 	if _, err := cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
 		t.Fatal(err)
+	}
+	if ins, err := cli.ContainerInspect(ctx, res.ID, client.ContainerInspectOptions{}); err == nil && ins.Container.NetworkSettings != nil {
+		lastRun = fmt.Sprintf("%s mode=%s", res.ID[:12], ins.Container.HostConfig.NetworkMode)
+		for name, ep := range ins.Container.NetworkSettings.Networks {
+			lastRun += fmt.Sprintf(" %s=%s", name, ep.IPAddress)
+		}
 	}
 	wr := cli.ContainerWait(ctx, res.ID, client.ContainerWaitOptions{Condition: container.WaitConditionNotRunning})
 	var code int
@@ -291,7 +417,7 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	if _, err := host.Ping(ctx, client.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		t.Skip(err)
 	}
-	pull(ctx, t, host, dindImage)
+	pull(ctx, t, host, nodeImage())
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)
 	runID := hex.EncodeToString(b)
@@ -368,8 +494,14 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	}
 	gwX := ""
 	if nx, err := nodeA.cli.NetworkInspect(ctx, netX, client.NetworkInspectOptions{}); err == nil {
-		if nx.Network.Options[BridgeOption] != docker.BridgeName(netX) {
-			t.Fatalf("bridge name %q, want %q", nx.Network.Options[BridgeOption], docker.BridgeName(netX))
+		// Podman does not report the option back; the interface itself is checked below.
+		if br := nx.Network.Options[BridgeOption]; br != docker.BridgeName(netX) && (nodeEngine != engine.Podman || br != "") {
+			t.Fatalf("bridge name %q, want %q", br, docker.BridgeName(netX))
+		}
+		if _, err := (dindExec{cli: host, ctr: nodeA.name}).Run(ctx, nil, "ip", "link", "show", "dev", docker.BridgeName(netX)); err != nil && nodeEngine == engine.Podman {
+			// netavark creates the bridge with the first container; the name is asserted
+			// through the per-bridge rules working further down.
+			t.Logf("bridge %s not up yet: %v", docker.BridgeName(netX), err)
 		}
 		gwX = nx.Network.IPAM.Config[0].Gateway.String()
 	}
@@ -387,8 +519,8 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	ex := dindExec{cli: host, ctr: nodeA.name}
 	m := New(Config{
 		Image:       proxyImage,
-		Docker:      DockerAPI{Client: nodeA.cli},
-		Isolator:    &Isolator{Exec: ex},
+		Docker:      nodeAPI(nodeA.cli),
+		Isolator:    nodeIsolator(ex),
 		StateFile:   t.TempDir() + "/state.json",
 		HostAddrs:   hostAddrsOf(ex),
 		MeshRanges:  []netip.Prefix{meshRange},
@@ -411,7 +543,8 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	if err != nil || !res.GetIsolation() {
 		t.Fatalf("apply: %v %v", res, err)
 	}
-	rules, _ := ex.Run(ctx, nil, "iptables", "-S", "BERTH-ISO-FWD")
+	fwdTable, _ := nodeEngine.FirewallHook()
+	rules, _ := ex.Run(ctx, nil, "iptables", "-t", fwdTable, "-S", "BERTH-ISO-FWD")
 	t.Logf("node A rules:\n%s", rules)
 	proxy, _ := m.cfg.Docker.ListProxies(ctx)
 	if len(proxy) != 1 || proxy[0].Name != ProxyName(envX, 0) || proxy[0].Labels[LabelOrg] != "org_x" {
@@ -429,8 +562,15 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	// A known short address must grant neither DNS visibility nor direct-IP access
 	// to another project in the same organization.
 	for _, target := range []string{stableHost + ":8080", proxyIP.String() + ":8080", backend.String()} {
-		if ok, _ := fetch(ctx, t, nodeA.cli, netOtherProject, "http://"+target+"/hostname"); ok {
-			t.Fatal("another project reached the service")
+		if ok, out := fetch(ctx, t, nodeA.cli, netOtherProject, "http://"+target+"/hostname"); ok {
+			for _, argv := range [][]string{
+				{"iptables", "-t", fwdTable, "-L", "-v", "-n"}, {"ip", "-o", "addr", "show"}, {"nft", "list", "ruleset"},
+			} {
+				dump, _ := ex.Run(ctx, nil, argv[0], argv[1:]...)
+				t.Logf("%v:\n%s", argv, dump)
+			}
+			t.Logf("container: %s", lastRun)
+			t.Fatalf("another project reached the service at %s (%q)", target, out)
 		}
 	}
 
@@ -519,7 +659,8 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 			want = cacheHostname
 		}
 		if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+alias+":8080/hostname"); !ok || out != want {
-			rules, _ := ex.Run(ctx, nil, "iptables", "-S", "BERTH-ISO-FWD")
+			fwdTable, _ := nodeEngine.FirewallHook()
+			rules, _ := ex.Run(ctx, nil, "iptables", "-t", fwdTable, "-S", "BERTH-ISO-FWD")
 			for _, p := range ps {
 				lr, _ := nodeA.cli.ContainerLogs(ctx, p.ID, client.ContainerLogsOptions{ShowStdout: true, ShowStderr: true})
 				var lb bytes.Buffer

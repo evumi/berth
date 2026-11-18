@@ -397,7 +397,6 @@ export function DeploymentRow({
           </span>
           <div className="pl-4 font-desc text-xs text-description">
             {dur ?? (tone === 'progress' ? '…' : '—')}
-            {dep.logs_pruned && <span className="text-helper"> · {t.deployments.pruned}</span>}
           </div>
         </div>
       </Tooltip>
@@ -435,7 +434,6 @@ export function DeploymentRow({
             {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
             <span className="font-desc text-xs text-description">
               {t.status[dep.status]}
-              {dep.logs_pruned && <span className="text-helper"> · {t.deployments.pruned}</span>}
             </span>
           </div>
         )}

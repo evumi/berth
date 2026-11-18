@@ -1,5 +1,5 @@
 import * as React from 'react'
-import { createFileRoute } from '@tanstack/react-router'
+import { createFileRoute, Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Activity, AlertTriangle, Ban, Check, Globe, Hammer, MoreHorizontal, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
 import { NodeIngressDialog } from '@/components/node-ingress'
@@ -26,15 +26,23 @@ import { NodeOverview, NodeUsageList } from '@/components/node-charts'
 import { OfflineReportDialog, OfflineStatus, PanelBackendsCard, TakeOfflineDialog } from '@/components/node-operations'
 import { canBringOnline, canTakeOffline } from '@/lib/node-ops'
 import { Badge } from '@/components/ui/badge'
+import { tabCls, tabListCls } from '@/components/ui/tabs'
 import { Button } from '@/components/ui/button'
 import { Card, Tile } from '@/components/ui/card'
+import { nodeEngineLabel } from '@/lib/node-engine'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Switch, Tooltip } from '@/components/ui/menu'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
+// The node list is the default: it is what most visits are for.
+const NODE_TABS = ['nodes', 'overview', 'panel'] as const
+type NodeTab = (typeof NODE_TABS)[number]
+
 export const Route = createFileRoute('/o/$org/nodes')({
+  validateSearch: (s: Record<string, unknown>): { tab?: Exclude<NodeTab, 'nodes'> } =>
+    s.tab === 'overview' || s.tab === 'panel' ? { tab: s.tab } : {},
   component: NodesPage,
 })
 
@@ -229,6 +237,8 @@ function NodeWarnings({ nodes }: { nodes: BerthNode[] }) {
 
 function NodesPage() {
   const t = useT()
+  const { org } = Route.useParams()
+  const tab: NodeTab = Route.useSearch().tab ?? 'nodes'
   const lang = useLang()
   const qc = useQueryClient()
   const me = useMe()
@@ -293,7 +303,7 @@ function NodesPage() {
                   <NodeAddresses n={n} />
                   <div>
                     <p className="font-desc text-xs text-description">
-                      {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}
+                      {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}{nodeEngineLabel(n) && ` · ${nodeEngineLabel(n)}`}
                     </p>
                     <NodeMemoryBar node={n} onOpen={() => setMemoryOf(n)} />
                   </div>
@@ -349,6 +359,7 @@ function NodesPage() {
           <div className="whitespace-nowrap font-desc text-xs text-subtitle tabular-nums">
             {c.row.original.cpu_milli > 0 ? resourceCPU(c.row.original.cpu_milli) : t.resources.unknown} · {c.row.original.memory_mb > 0 ? resourceMemory(c.row.original.memory_mb) : t.resources.unknown}
             <div className="mt-0.5 font-mono text-description">v{c.row.original.version}</div>
+            {nodeEngineLabel(c.row.original) && <div className="mt-0.5 font-mono text-description">{nodeEngineLabel(c.row.original)}</div>}
             <NodeMemoryBar node={c.row.original} onOpen={() => setMemoryOf(c.row.original)} />
           </div>
         ),
@@ -396,17 +407,42 @@ function NodesPage() {
       ) : nodes.isError ? (
         <ErrorState error={nodes.error} onRetry={() => nodes.refetch()} />
       ) : (
-        <div className="flex flex-col gap-6">
-          {items.length > 0 && <NodeOverview nodes={items} />}
-          {items.length > 0 && <NodeUsageList nodes={items} onOpenMemory={setMemoryOf} />}
-          <NodeResourcePanel />
-          {items.length > 0 && <NodeWarnings nodes={items} />}
-          {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
-          <div className="grid items-start gap-4 xl:grid-cols-2">
-            <PanelEndpointsCard nodes={items} />
-            <PanelBackendsCard />
-          </div>
-          <PanelMoveCard nodes={items} />
+        <div className="flex flex-col gap-5">
+          <nav aria-label={t.nodes.tabs.label} className={tabListCls} data-testid="nodes-tabs">
+            {NODE_TABS.map((value) => (
+              <Link
+                key={value}
+                to="/o/$org/nodes"
+                params={{ org }}
+                search={value === 'nodes' ? {} : { tab: value }}
+                replace
+                aria-current={tab === value ? 'page' : undefined}
+                className={tabCls(tab === value)}
+              >
+                {t.nodes.tabs[value]}
+              </Link>
+            ))}
+          </nav>
+          {tab === 'overview' && (
+            <div className="flex flex-col gap-6">
+              {items.length > 0 && <NodeOverview nodes={items} />}
+              {items.length > 0 && <NodeUsageList nodes={items} onOpenMemory={setMemoryOf} />}
+              <NodeResourcePanel />
+            </div>
+          )}
+          {tab === 'panel' && (
+            <div className="flex flex-col gap-6">
+              <div className="grid items-start gap-4 xl:grid-cols-2">
+                <PanelEndpointsCard nodes={items} />
+                <PanelBackendsCard />
+              </div>
+              <PanelMoveCard nodes={items} />
+            </div>
+          )}
+          {tab === 'nodes' && (
+            <>
+              {items.length > 0 && <NodeWarnings nodes={items} />}
+              {items.length === 1 && <Callout title={t.nodes.singleTitle}>{t.nodes.singleBody}</Callout>}
           <Card className="min-w-0" data-testid="nodes-list">
             {nodes.isPending ? (
               <TableSkeleton rows={3} cols={5} />
@@ -442,6 +478,8 @@ function NodesPage() {
               />
             )}
           </Card>
+            </>
+          )}
         </div>
       )}
       <AddNodeDialog open={adding} onOpenChange={setAdding} />

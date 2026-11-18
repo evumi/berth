@@ -803,6 +803,9 @@ export interface BerthNode {
   mesh_relayed: boolean
   runsc: boolean
   version: string
+  /** The container engine the agent drives ("docker", "podman") and its version ("" when unknown). */
+  container_engine: string
+  engine_version: string
   cpu_milli: number
   memory_mb: number
   /** Sentences for the operator (relayed mesh, isolation not enforced, no gVisor); always an array. */
@@ -1347,7 +1350,7 @@ export interface BackupTargetInput {
   retention_days?: number
 }
 
-export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'email' | ChatChannelKind
+export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'honk' | 'email' | ChatChannelKind
 /** Chat platform bots: a sealed webhook URL on the platform's own host (docs/API.md). */
 export type ChatChannelKind = 'discord' | 'feishu' | 'dingtalk' | 'wecom'
 
@@ -1376,7 +1379,7 @@ export interface NotificationChannel {
   secret_last4?: string
   /** Empty = every event. */
   events: string[]
-  /** telegram may use "widget": a built-in card in private chats, text elsewhere. */
+  /** telegram and honk may use "widget": a card (telegram: private chats only, text elsewhere). */
   format?: ChannelFormat
   created_at: string
   updated_at: string

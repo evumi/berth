@@ -22,6 +22,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agentpb"
 )
@@ -81,6 +82,8 @@ func newMeshRuntime(ctx context.Context, opts docker.Options) (*meshRuntime, err
 	if err != nil {
 		return nil, err
 	}
+	inf := d.Engine()
+	opts.Verified = &inf // the engine behind the socket is identified once per agent run
 	return &meshRuntime{opts: opts, cur: d, jobs: d}, nil
 }
 
@@ -425,8 +428,8 @@ type ImagePusher interface {
 // in its own container and would need the CA in its config to push directly.
 type dockerPusher struct{ cli *client.Client }
 
-func newDockerPusher() (*dockerPusher, error) {
-	cli, err := client.New(client.FromEnv)
+func newDockerPusher(ec engine.Config) (*dockerPusher, error) {
+	cli, err := ec.NewClient()
 	if err != nil {
 		return nil, err
 	}

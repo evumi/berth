@@ -1,9 +1,9 @@
 # Container runtime evaluation: Docker vs Podman + crun + Buildah
 
-Status: **evaluation only, no runtime change** (issue #109). The maintainer decided not to
-switch the runtime yet; this page records what a switch would involve so that a later decision
-starts from the code rather than from the feature lists. Nothing here changes behaviour, and
-the hard rules in `AGENTS.md` are unchanged; section 9 lists the wording a switch would need.
+Status: **option B is being implemented** (issue #109): Docker stays the default and rootful
+Podman is an opt-in engine per node. This page records what the switch involves; section 8.7
+lists what was observed on a real Podman service, and the hard rules in `AGENTS.md` carry the
+wording from section 9.
 
 Claims about Berth cite the files they come from. Claims about Podman, crun and Buildah describe
 current upstream behaviour as far as it is documented; every one that Berth would depend on is
@@ -394,6 +394,40 @@ switch the flag back, start Docker, undrain; volumes written under Podman are co
 the same transfer. The agent refuses to start against an engine whose labelled resources it does
 not recognise, so a half-converted node fails closed instead of running two engines' firewall
 rules.
+
+## 8.7 Findings from running against Podman 6.1.3
+
+Option B is being implemented (`internal/agent/engine`, `--container-engine podman`). These were
+observed on a rootful Podman 6.1.3 service (netavark 2.1 with the nftables driver, aardvark-dns,
+crun) running in a container, with the agent's `docker`-tagged tests pointed at it. They replace
+the "verify" notes above where they differ.
+
+| Area | Observed | What the agent does |
+|---|---|---|
+| API version | Compat API 1.44 (Podman 5.8 and later; 5.0 to 5.7 serve 1.41) | Refuses an API older than 1.44 |
+| Identity | `/version` lists a component named "Podman Engine"; `/info` `SecurityOptions` contains `name=rootless` for a rootless service; `CgroupVersion` is `2` | Preflight uses the compat API only; no libpod call |
+| Exec | Hijacked exec with half-close works: terminal sessions and `buildctl dial-stdio` | Unchanged |
+| buildkitd | Empty `MaskedPaths`/`ReadonlyPaths` are ignored (the default masks stay, and build steps cannot mount `/proc`); `SecurityOpt: ["unmask=ALL"]` works | Adds `unmask=ALL` on Podman |
+| Runtimes | `/info` `Runtimes` lists every runtime containers.conf has a search path for, installed or not, with the first path only; a `containers.conf.d` drop-in is read when the service starts | Looks for the binary itself and requires Berth's own drop-in |
+| Logs | `json-file` is accepted and stored as `k8s-file`; `max-file` is accepted and ignored; conmon opens `ctr.log` with `O_APPEND`; a host's default driver may be journald, which the logs endpoint cannot always read back | Asks for `k8s-file` with the whole size budget; retention truncates in place |
+| Networks | `com.docker.network.bridge.name` names the interface, but inspect and list return empty `Options`; the default network is listed as `bridge`; networks created through the compat API are isolated from each other (`NETAVARK-ISOLATION` chains); DNS is always enabled (aardvark-dns on the gateway) | Derives a Berth network's interface from its name |
+| Containers | List and inspect report `HostConfig.NetworkMode: "bridge"` for every bridge network; named volumes also appear under `HostConfig.Binds` | Reads the Berth network from the attached networks |
+| Images | An image loaded from a `docker save` archive has a different id (config digest, not manifest digest), and a digest-pinned image arrives without a name | Pinned-image lookup already handles a nameless image |
+| Firewall | netavark's nftables driver keeps its rules in its own table; `iptables-nft` is still needed for Berth's chains | Forward chains in the mangle table, INPUT chains in filter |
+| DNS for proxies | A container's `resolv.conf` names the bridge gateway, not `127.0.0.11` | The Redis proxy uses `parse-resolv-conf` |
+
+**Isolation suites on Podman nodes.** `TestEastWestTwoNodes`, `TestExternalAllowlistDind` and
+`TestExternalDirectRouteBlockedDind` pass with `BERTH_TEST_NODE_ENGINE=podman` (and unchanged
+on Docker nodes). An intermittent failure seen at first, where another project's container
+reached a remote backend, was the test harness: commands were exec'd into the namespaces of the
+node's PID 1, which was the Podman service itself, and under load that landed in a network
+namespace holding only `lo`, so the rules were written where no container traffic passes. With
+an init process as PID 1 the suite passed 12 of 12 runs under the same load (3 of 12 failed
+before). The agent itself runs in the host's namespaces and is not affected.
+
+Still open: the agent forwarder on Podman (aardvark-dns and the forwarder's DNS both want
+`<gateway>:53`), runsc under Podman, netavark's iptables driver, Podman 5.8 itself, and a host
+that is not a container (systemd units, reboot, SELinux).
 
 ## 9. Hard-rule changes a switch would require (proposed, not applied)
 

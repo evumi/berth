@@ -9,7 +9,7 @@ import { BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, 
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { NOTIFY_EVENTS, type ChannelFormat, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
-import { CHAT_KINDS, CHAT_URL_EXAMPLE, StaleSettingsError, isChatKind, sameNotifySettings, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
+import { CHAT_KINDS, CHAT_URL_EXAMPLE, StaleSettingsError, isChatKind, sameNotifySettings, signedChatKind, HONK_DEFAULT_GATEWAY, validHonkGateway, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { secretInputProps } from '@/lib/form'
 import { cn } from '@/lib/utils'
 import { errorText, useT } from '@/i18n'
@@ -30,11 +30,12 @@ export const Route = createFileRoute('/o/$org/settings/notifications')({
   component: NotificationsPage,
 })
 
-const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'email', ...CHAT_KINDS]
+const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'honk', 'email', ...CHAT_KINDS]
 const KIND_ICON: Record<ChannelKind, LucideIcon> = {
   webhook: Webhook,
   slack: MessageSquare,
   telegram: Send,
+  honk: BellRing,
   email: Mail,
   discord: MessagesSquare,
   feishu: Bird,
@@ -255,6 +256,17 @@ function ChannelSummary({ c }: { c: NotificationChannel }) {
   const t = useT()
   const secret = c.secret_last4 ? <Mono className="text-description">••••{c.secret_last4}</Mono> : null
   if (c.kind === 'email') return <Mono>{c.target}</Mono>
+  if (c.kind === 'honk')
+    return (
+      <>
+        <Mono>{(c.target || HONK_DEFAULT_GATEWAY).replace(/^https:\/\//, '')}</Mono> · {t.notify.fields.bot_token} {secret}
+        {c.format === 'widget' && (
+          <Badge tone="accent" className="ml-1.5 align-middle">
+            {t.notify.widgetBadge}
+          </Badge>
+        )}
+      </>
+    )
   if (c.kind === 'telegram')
     return (
       <>
@@ -301,6 +313,9 @@ function ChannelDialog({
   const [signing, setSigning] = React.useState('')
   const [token, setToken] = React.useState('')
   const [format, setFormat] = React.useState<ChannelFormat>(channel?.format ?? 'text')
+  // Honk: the gateway is prefilled with the platform's; changing it is an advanced override.
+  const [gateway, setGateway] = React.useState(channel?.kind === 'honk' && channel.target ? channel.target : HONK_DEFAULT_GATEWAY)
+  const gatewayBad = kind === 'honk' && !!gateway.trim() && !validHonkGateway(gateway.trim())
   const [events, setEvents] = React.useState<string[]>(channel?.events ?? [])
   const [error, setError] = React.useState<unknown>(null)
   const [saving, setSaving] = React.useState(false)
@@ -316,6 +331,7 @@ function ChannelDialog({
     (kind === 'webhook' && signing && signing.length < 16) ||
     (kind === 'slack' && !editing && !url.trim()) ||
     (kind === 'telegram' && (!target.trim() || (!editing && !token.trim()))) ||
+    (kind === 'honk' && (gatewayBad || (!editing && !token.trim()))) ||
     (kind === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target.trim()))
 
   async function save() {
@@ -325,11 +341,16 @@ function ChannelDialog({
       id: channel?.id,
       kind,
       events,
-      target: kind === 'telegram' || kind === 'email' ? target.trim() : undefined,
+      target:
+        kind === 'telegram' || kind === 'email'
+          ? target.trim()
+          : kind === 'honk' && gateway.trim().replace(/\/+$/, '') !== HONK_DEFAULT_GATEWAY
+            ? gateway.trim().replace(/\/+$/, '')
+            : undefined,
       ...(url.trim() && (kind === 'webhook' || kind === 'slack' || chat) ? { url: url.trim() } : {}),
       ...(signing && (kind === 'webhook' || signedChatKind(kind)) ? { signing_secret: signing } : {}),
-      ...(token.trim() && kind === 'telegram' ? { bot_token: token.trim() } : {}),
-      format: kind === 'telegram' ? format : 'text',
+      ...(token.trim() && (kind === 'telegram' || kind === 'honk') ? { bot_token: token.trim() } : {}),
+      format: kind === 'telegram' || kind === 'honk' ? format : 'text',
     }
     try {
       await onSave(input)
@@ -474,6 +495,32 @@ function ChannelDialog({
               </Field>
               {format === 'widget' && target.trim() && !telegramPrivateChat(target) && <Callout>{t.notify.formatGroupNote}</Callout>}
               {format === 'widget' && <TelegramWidgetPreview org={org} lang={language} />}
+            </>
+          )}
+          {kind === 'honk' && (
+            <>
+              <Field label={t.notify.fields.bot_token} htmlFor="n-token" hint={kept(channel?.secret_last4) ?? t.notify.honkTokenHint}>
+                <Input id="n-token" {...secretInputProps} value={token} onChange={(e) => setToken(e.target.value)} className="font-mono" placeholder="aZ3kQ9xT:Gw2K7mx…" />
+              </Field>
+              <Field label={t.notify.fields.format} hint={t.notify.honkFormatHint}>
+                <Segmented
+                  value={format}
+                  onChange={setFormat}
+                  aria-label={t.notify.fields.format}
+                  options={[
+                    { value: 'text', label: t.notify.formatText },
+                    { value: 'widget', label: t.notify.formatWidget },
+                  ]}
+                />
+              </Field>
+              <details className="rounded-md border border-border-light px-3 py-2" open={gateway.trim() !== HONK_DEFAULT_GATEWAY}>
+                <summary className="cursor-pointer text-sm font-medium text-title">{t.notify.advanced}</summary>
+                <div className="mt-3">
+                  <Field label={t.notify.fields.gateway} htmlFor="n-gateway" hint={gatewayBad ? t.notify.honkGatewayBad : t.notify.honkGatewayHint}>
+                    <Input id="n-gateway" value={gateway} onChange={(e) => setGateway(e.target.value)} className="font-mono" placeholder={HONK_DEFAULT_GATEWAY} />
+                  </Field>
+                </div>
+              </details>
             </>
           )}
           {kind === 'email' && (

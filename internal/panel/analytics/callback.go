@@ -279,6 +279,13 @@ func (s *Service) createDomainSite(ctx context.Context, org store.OrgStore, tx *
 	}
 	created, err := s.ensureSite(ctx, conn, prov, meta, &core.AnalyticsBinding{OrgID: tx.OrgID, ServiceID: tx.ServiceID, SiteDomain: tx.DataDomain, SiteTimezone: tx.Timezone})
 	if err != nil {
+		// A 401 on a token issued moments ago says nothing about the grant, so the mark that call
+		// left is undone. A refresh the provider rejected (invalid_grant) stays: that grant is dead.
+		if errors.Is(err, ErrReauthRequired) {
+			if c, cerr := org.AnalyticsConnection(ctx, conn.ID); cerr == nil && c.Status == core.AnalyticsConnectionReauth && c.ProblemCode == problemUnauthorized {
+				_ = org.SetAnalyticsConnectionState(ctx, conn.ID, core.AnalyticsConnectionActive, "")
+			}
+		}
 		return grantSite{}, false
 	}
 	// Same match rule as binding, whether Evumi keeps or strips a leading www.

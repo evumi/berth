@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/moby/moby/client"
-
 	"github.com/evumi/berth/internal/agent/eastwest"
 )
 
@@ -25,18 +23,19 @@ const NotRootExternal = "the agent does not run as root, so it cannot program ip
 // Heartbeat) instead of failing. The agent forwarder (forwarder.go) needs root too; without it
 // every environment stays on HAProxy envproxies.
 func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), error) {
-	cli, err := client.New(client.FromEnv)
+	cli, err := cfg.Engine.NewClient()
 	if err != nil {
 		return nil, nil, fmt.Errorf("docker client: %w", err)
 	}
+	kind := cfg.Engine.EngineKind()
 	ranges, partial, err := backendRanges(cfg.BackendIP, cfg.BackendCIDR, hostPrefixes)
 	if err != nil {
 		_ = cli.Close()
 		return nil, nil, err
 	}
 	ecfg := eastwest.Config{
-		Docker:            eastwest.DockerAPI{Client: cli},
-		External:          eastwest.DockerAPI{Client: cli},
+		Docker:            eastwest.DockerAPI{Client: cli, Engine: kind},
+		External:          eastwest.DockerAPI{Client: cli, Engine: kind},
 		ExternalStateFile: filepath.Join(cfg.DataDir, "external-allowlist.json"),
 		StateFile:         filepath.Join(cfg.DataDir, "envproxies-state.json"),
 		Log:               cfg.Logger.With("component", "eastwest"),
@@ -50,7 +49,8 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 		}
 	}
 	if os.Geteuid() == 0 {
-		ecfg.Isolator = &eastwest.Isolator{Exec: eastwest.HostExec{}}
+		table, hook := kind.FirewallHook()
+		ecfg.Isolator = &eastwest.Isolator{Exec: eastwest.HostExec{}, Table: table, Hook: hook}
 	} else {
 		ecfg.IsolationOff = NotRootIsolation
 		ecfg.ExternalOff = NotRootExternal
@@ -63,7 +63,7 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 	}
 	if fwd != nil {
 		ecfg.Forward = fwd
-		ecfg.Containers = eastwest.DockerAPI{Client: cli}
+		ecfg.Containers = eastwest.DockerAPI{Client: cli, Engine: kind}
 		cfg.Logger.Info("agent forwarder on: east-west traffic through virtual IPs, HAProxy envproxies only for legacy containers")
 	} else {
 		cfg.Logger.Warn("agent forwarder off: east-west traffic stays on HAProxy envproxies", "reason", why)

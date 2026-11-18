@@ -446,6 +446,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 	if a := hello.GetArch(); a != "" {
 		n.Arch = a
 	}
+	n.ContainerEngine, n.EngineVersion = helloEngine(hello)
 	// Keep the last successful hardware report if Docker info is temporarily unavailable.
 	// Heartbeats update LastSeen, never this hardware timestamp.
 	if hello.GetCpuMilli() > 0 && hello.GetMemoryMb() > 0 {

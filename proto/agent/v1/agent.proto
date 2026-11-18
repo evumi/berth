@@ -81,6 +81,7 @@ message AgentMessage {
 message Hello {
   string node_id = 1;
   string version = 2;
+  // The container engine's version. Agents that predate container_engine send only this.
   string docker_version = 3;
   bool runsc = 4;          // gVisor runtime registered with Docker
   bool tun = 5;            // /dev/net/tun present
@@ -194,6 +195,10 @@ message Hello {
   bool container_healthcheck = 78;
   // Understands RunImport and FetchImport (database dump import).
   bool database_import = 79;
+  // The node's container engine ("docker" or "podman") and its version. Unset (older agents):
+  // the panel records "docker" with docker_version.
+  string container_engine = 80;
+  string engine_version = 81;
 }
 
 message RunningJob {

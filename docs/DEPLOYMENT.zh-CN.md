@@ -472,6 +472,67 @@ Cloudflare"）。Agent 会把信任的网段持久化到数据目录，在该节
 处理 SQLite 与密钥备份恢复、单写者切换、Headscale/镜像仓库数据、面板 HTTP 后端和 Agent gRPC 端点。
 迁移验收完成前保留旧控制节点。参见 [HANDOFF.md](HANDOFF.md)。
 
+### 7.5 Podman 节点（可选）
+
+运行节点或入口节点可以使用 rootful Podman 代替 Docker。Docker 仍是默认引擎；Podman 需要显式启用，
+属于新功能，请先在非生产节点上试用。
+
+前提条件由节点安装脚本检查。缺少任何一项时脚本会说明原因并退出；它不会安装 Podman，也不会回退到 Docker：
+
+- Podman 5.8 或更高版本，在运行安装脚本之前通过发行版软件包安装好。
+- rootful 系统服务：`podman.socket`，监听 `/run/podman/podman.sock`。不接受 rootless Podman。
+- cgroup v2。
+- `iptables` 命令（安装 `iptables-nft` 即可，netavark 使用 nftables 时同样需要）。
+- §7.3 中的常规节点前提（私网配置、mesh 模式下的 Tailscale）。节点上不需要 Docker。
+
+安装：使用 §7.3 的加入命令，并加上 `--engine podman`（或设置 `BERTH_ENGINE=podman`）：
+
+```sh
+curl -fsSLo /tmp/berth-node-install.sh https://berth.example.com/install.sh
+sudo sh /tmp/berth-node-install.sh \
+  --panel berth.example.com:7001 \
+  --token '<面板刚返回的一次性令牌>' \
+  --ca-sha256 '<面板返回的CA指纹>' \
+  --hostname node03 \
+  --public-ip 203.0.113.30 \
+  --engine podman
+```
+
+检查节点：
+
+```sh
+systemctl is-active podman.socket berth-agent berth-dataplane
+systemctl is-enabled podman-restart.service
+sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
+# 仅入口节点：
+sudo podman ps --filter name=berth-traefik
+```
+
+与 Docker 节点的区别：
+
+- **systemd 单元。** `berth-agent.service` 带 `--container-engine podman` 运行，并排在
+  `podman.socket` 之后；安装脚本会启用 `podman.socket`，同时启用 `podman-restart.service`：
+  没有它，带重启策略的容器在主机重启后不会自动恢复。
+- **Registry CA。** 面板 registry 的 CA 信任目录是 `/etc/containers/certs.d`，不是
+  `/etc/docker/certs.d`。
+- **gVisor。** 没有 `daemon.json`。如果 Podman 服务没有在默认搜索路径上找到 `runsc`，安装脚本会通过 drop-in 文件
+  `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf` 注册 `runsc`，并重启
+  `podman.service` 使其生效；这次重启不会停止正在运行的容器。网桥 DNS 由 aardvark-dns 在网桥网关上
+  应答（不存在 `127.0.0.11`），安装脚本的 gVisor 检查也经由它解析。`--no-gvisor` 和
+  `--gvisor-only` 的用法与 Docker 节点相同。
+- **防火墙。** Berth 针对转发流量的隔离链位于 `mangle` 表。
+- **卸载。** `scripts/uninstall.sh` 从 `berth-agent.service` 读取引擎，然后通过 `podman` 清理，
+  不触碰 Docker。如果该单元已被删除，请加上 `--engine podman`。
+
+当前限制：
+
+- Podman 节点上 agent forwarder 处于关闭状态，东西向流量使用 HAProxy env proxy。
+- 控制节点仍然需要 Docker（面板 registry 和 Headscale 运行在其上）；`scripts/install.sh` 没有
+  Podman 选项。
+- 不支持原地迁移。安装脚本拒绝切换已安装节点的引擎（两个方向都拒绝）：先排空节点、从面板移除、
+  卸载，然后重新安装。
+- 低于 5.8 的 Podman、rootless Podman 和 cgroup v1 主机都会被拒绝。
+
 ## 8. 多节点私网与镜像分发
 
 单机可跳过本节。添加第二台机器之前，选定以下一种网络；公网地址、节点在线和私网互通不是同一件事。

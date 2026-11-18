@@ -511,6 +511,71 @@ single-writer handoff for SQLite and keys, Headscale/registry state, panel HTTP 
 Agent gRPC endpoints. Keep the original control node until that migration has been verified.
 See [HANDOFF.md](HANDOFF.md).
 
+### 7.5 Podman nodes (opt-in)
+
+A runtime or ingress node can run on rootful Podman instead of Docker. Docker stays the default;
+Podman is opt-in and new, so try it on a non-production node first.
+
+Prerequisites, checked by the node installer. If one is missing the installer stops with the
+reason; it never installs Podman and never falls back to Docker:
+
+- Podman 5.8 or newer, installed from your distribution's packages before running the installer.
+- The rootful system service: `podman.socket`, serving `/run/podman/podman.sock`. Rootless Podman
+  is refused.
+- cgroup v2.
+- The `iptables` command (the `iptables-nft` package is enough, also when netavark uses nftables).
+- The usual node prerequisites from §7.3 (private networking, Tailscale for mesh mode). Docker is
+  not needed on the node.
+
+Install: use the join command from §7.3 and add `--engine podman` (or set `BERTH_ENGINE=podman`):
+
+```sh
+curl -fsSLo /tmp/berth-node-install.sh https://berth.example.com/install.sh
+sudo sh /tmp/berth-node-install.sh \
+  --panel berth.example.com:7001 \
+  --token '<one-time-token-just-returned-by-panel>' \
+  --ca-sha256 '<CA-fingerprint-returned-by-panel>' \
+  --hostname node03 \
+  --public-ip 203.0.113.30 \
+  --engine podman
+```
+
+Check the node:
+
+```sh
+systemctl is-active podman.socket berth-agent berth-dataplane
+systemctl is-enabled podman-restart.service
+sudo journalctl -u berth-agent --since '10 minutes ago' --no-pager
+# Ingress nodes only:
+sudo podman ps --filter name=berth-traefik
+```
+
+What differs from a Docker node:
+
+- **Units.** `berth-agent.service` runs with `--container-engine podman` and is ordered after
+  `podman.socket`, which the installer enables. It also enables `podman-restart.service`: without
+  it, containers with a restart policy stay down after a reboot.
+- **Registry CA.** The panel registry's CA is trusted in `/etc/containers/certs.d`, not
+  `/etc/docker/certs.d`.
+- **gVisor.** There is no `daemon.json`. Unless the Podman service already finds `runsc` on its
+  default search path, the installer registers it with a drop-in,
+  `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf`, and restarts `podman.service`
+  to load it; that restart does not stop running containers. Bridge DNS is answered by
+  aardvark-dns on the bridge gateway (there is no `127.0.0.11`), and the installer's gVisor check
+  resolves through it. `--no-gvisor` and `--gvisor-only` work as on Docker.
+- **Firewall.** Berth's isolation chains for forwarded traffic live in the `mangle` table.
+- **Uninstall.** `scripts/uninstall.sh` reads the engine from `berth-agent.service` and then works
+  through `podman`, leaving Docker alone. Pass `--engine podman` if that unit is already gone.
+
+Current limitations:
+
+- The agent forwarder is off on Podman nodes; east-west traffic uses the HAProxy env proxies.
+- The control node still requires Docker (the panel registry and Headscale run on it).
+  `scripts/install.sh` has no Podman option.
+- There is no in-place migration. The installer refuses to switch the engine of an installed node
+  in either direction: drain the node, remove it, uninstall, then install it again.
+- Podman older than 5.8, rootless Podman and cgroup v1 hosts are refused.
+
 ## 8. Multi-node networking and image distribution
 
 Skip this section for a single server. Before adding a second machine, choose one networking mode. A public address, online agent, and working private network are separate conditions.

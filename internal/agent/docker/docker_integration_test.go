@@ -19,6 +19,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agentpb"
 )
@@ -134,7 +135,14 @@ func TestRunHealthStatsStopRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	hc := ins.Container.HostConfig
-	if hc.Privileged || len(hc.Binds) != 0 || hc.NanoCPUs != 250_000_000 || hc.Memory != 64<<20 || hc.LogConfig.Type != "json-file" {
+	// Podman's inspect lists named volumes under Binds too ("<volume>:<path>:..."); a host
+	// bind would start with a path.
+	for _, b := range hc.Binds {
+		if r.engine.EngineKind() != engine.Podman || strings.HasPrefix(b, "/") {
+			t.Fatalf("host bind %q", b)
+		}
+	}
+	if hc.Privileged || hc.NanoCPUs != 250_000_000 || hc.Memory != 64<<20 || hc.LogConfig.Type != "json-file" {
 		t.Fatalf("host config %+v", hc)
 	}
 	if _, ok := ins.Container.NetworkSettings.Networks[netName]; !ok {

@@ -33,6 +33,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -42,7 +43,10 @@ import (
 
 // Config configures a Builder. The zero value is usable.
 type Config struct {
-	// Docker is the local daemon. Nil: from the environment (DOCKER_HOST etc.).
+	// Engine selects the container engine buildkitd runs under when Docker is nil. The zero
+	// value is Docker from the environment. BuildKit itself is the same under either engine.
+	Engine engine.Config
+	// Docker is the local daemon. Nil: from Engine.
 	Docker *client.Client
 	// Logger for agent-side diagnostics (never build output). Nil: slog.Default().
 	Logger *slog.Logger
@@ -198,7 +202,7 @@ func New(cfg Config) (*Builder, error) {
 	}
 	b := &Builder{cfg: cfg, docker: cfg.Docker, log: cfg.Logger, slots: make(chan struct{}, cfg.BuildConcurrency)}
 	if b.docker == nil {
-		c, err := client.New(client.FromEnv)
+		c, err := cfg.Engine.NewClient()
 		if err != nil {
 			return nil, fmt.Errorf("build: docker client: %w", err)
 		}

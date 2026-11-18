@@ -13,7 +13,7 @@ async function open(page: Page, lang: 'en' | 'zh', theme: 'light' | 'dark' = 'li
     },
     [lang, theme] as const,
   )
-  await page.goto('/o/org_harbor/nodes')
+  await page.goto('/o/org_harbor/nodes?tab=overview')
 }
 
 for (const lang of ['en', 'zh'] as const) {

@@ -22,6 +22,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/engine"
 )
 
 // Mode selects how buildkitd runs.
@@ -369,11 +370,17 @@ func (m *daemons) create(ctx context.Context, p pool, mode Mode, sp daemonSpec, 
 		CapAdd:       sp.capAdd,
 		SecurityOpt:  sp.secOpts,
 		Mounts:       []mount.Mount{{Type: mount.TypeVolume, Source: volume, Target: sp.stateDir}},
-		LogConfig:    container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}},
+		LogConfig:    m.cfg.Engine.EngineKind().LogConfig(container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}}),
 		Resources:    m.resources(),
 	}
 	if sp.unmask {
 		hc.MaskedPaths, hc.ReadonlyPaths = []string{}, []string{}
+		if m.cfg.Engine.EngineKind() == engine.Podman {
+			// Podman's Docker-compatible API ignores empty masked/readonly path lists (the
+			// container keeps the default masks, and buildkitd's runc cannot mount /proc for
+			// build steps); its own spelling is honoured.
+			hc.SecurityOpt = append(append([]string(nil), hc.SecurityOpt...), "unmask=ALL")
+		}
 	}
 	_, err := m.docker.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Name: name,
@@ -407,7 +414,7 @@ func (m *daemons) ensureNetwork(ctx context.Context, p pool, name string) error 
 	bridge := docker.BridgeName(name)
 	res, err := m.docker.NetworkInspect(ctx, name, client.NetworkInspectOptions{})
 	switch {
-	case err == nil && res.Network.Options[bridgeNameOption] == bridge:
+	case err == nil && docker.NetworkBridge(m.cfg.Engine.EngineKind() == engine.Podman, name, res.Network.ID, res.Network.Options) == bridge:
 		return m.networkReady(ctx)
 	case err == nil:
 		if _, err := m.docker.NetworkRemove(ctx, name, client.NetworkRemoveOptions{}); err != nil && !cerrdefs.IsNotFound(err) {
@@ -427,7 +434,7 @@ func (m *daemons) ensureNetwork(ctx context.Context, p pool, name string) error 
 	return m.networkReady(ctx)
 }
 
-const bridgeNameOption = "com.docker.network.bridge.name"
+const bridgeNameOption = docker.BridgeNameOption
 
 func (m *daemons) networkReady(ctx context.Context) error {
 	m.mu.Lock()

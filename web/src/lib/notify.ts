@@ -100,3 +100,16 @@ export const telegramPrivateChat = (target: string) => /^[1-9][0-9]{0,18}$/.test
 
 /** A Feishu or DingTalk signing secret: 8–256 characters, no whitespace. */
 export const validBotSecret = (s: string) => s.length >= 8 && s.length <= 256 && !/\s/.test(s)
+
+/** The Honk gateway used when a channel names none (the server applies the same default). */
+export const HONK_DEFAULT_GATEWAY = 'https://honk.evumi.dev'
+
+/** A gateway override is an https origin without credentials, path or query. */
+export function validHonkGateway(raw: string): boolean {
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'https:' && !u.username && !u.password && !u.search && !u.hash && u.pathname.replace(/\/+$/, '') === ''
+  } catch {
+    return false
+  }
+}

@@ -552,7 +552,8 @@ reuse; there is no VACUUM.
 ## 4. Agent protocol (`proto/agent/v1/agent.proto`)
 
 - The agent opens one bidirectional stream `AgentService.Connect` to the panel.
-- First message: `Hello` (node id, version, capabilities: docker version, runsc available,
+- First message: `Hello` (node id, version, capabilities: container engine (`docker` or
+  `podman`; agents that predate the field are Docker nodes) and its version, runsc available,
   TUN available, mesh IP, roles, `isolation` + `isolation_error`: whether the east-west
   isolation rules are in place, §11; `external_allowlist` + `external_allowlist_error` +
   `external_ports`: whether database external port allowlists are enforced, §14; `public_ip`).

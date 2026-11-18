@@ -28,7 +28,7 @@ for (const width of [1440, 360]) for (const lang of ['zh', 'en'] as const) for (
     await noOverflow(page)
     if (width === 360) await page.screenshot({ path: testInfo.outputPath('settings.png'), fullPage: true })
 
-    await page.goto(`${ORG}/nodes?capacity=mixed`)
+    await page.goto(`${ORG}/nodes?tab=overview&capacity=mixed`)
     await expect(page.getByTestId('cluster-capacity')).toContainText(t.resources.eligible(2))
     await expect(page.getByTestId('cluster-capacity')).toContainText('5 CPU')
     await expect(page.getByTestId('cluster-capacity')).toContainText(t.resources.unknownNodes(1))
