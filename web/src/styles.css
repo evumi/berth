@@ -3,6 +3,12 @@
 @import '@wterm/dom/src/terminal.css';
 
 @custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+/*
+ * The focus ring follows the last input device (lib/input-modality): after a click it shows only
+ * on fields. Without this a tab or a menu trigger that Radix focuses with script keeps the ring
+ * of the field that had focus before it.
+ */
+@custom-variant focus-visible (&:focus-visible:where(:root:not([data-input='pointer']) *, input, textarea, select, [contenteditable]));
 
 /*
  * Fonts: Onest (headings, body), Lato (descriptions), Geist Mono (code, IDs, logs). Latin subsets,
@@ -527,6 +533,8 @@
   /* The focus ring: a gap in the ground color, then a 2px ring in the focus color. */
   :focus-visible {
     outline: none;
+  }
+  :focus-visible:where(:root:not([data-input='pointer']) *, input, textarea, select, [contenteditable]) {
     box-shadow:
       0 0 0 2px var(--bg),
       0 0 0 4px var(--focus);
@@ -787,7 +795,7 @@
 .resource-card:hover { border-color: var(--border); background: color-mix(in srgb, var(--fill-weak), var(--surface)); }
 .resource-card-link::after { content: ''; position: absolute; inset: 0; border-radius: var(--r-lg); }
 .resource-card-link:focus-visible { box-shadow: none; }
-.resource-card-link:focus-visible::after { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus); }
+.resource-card-link:focus-visible:where(:root:not([data-input='pointer']) *)::after { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus); }
 .app-header { flex-shrink: 0; min-width: 0; background: var(--bg); }
 .app-content { container-type: inline-size; }
 .settings-submenu { display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden; transition: grid-template-rows 180ms ease, opacity 180ms ease, visibility 180ms; }

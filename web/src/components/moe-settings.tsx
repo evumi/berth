@@ -39,7 +39,7 @@ export function PlatformMoeSettings() {
   })
   const settings = q.data?.settings
   return <Card>
-    <CardHeader className={SEC_HEAD} icon={<Code2 />} title={t.title} description={t.description} />
+    <CardHeader className={SEC_HEAD} description={t.description} />
     <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
       <SwitchRow id="moe-enabled" label={t.enable} hint={t.enableHint} checked={settings?.enabled ?? false} disabled={!settings || save.isPending} onChange={enabled => save.mutate(enabled)} />
       {q.isPending && <p role="status" className="font-desc text-sm text-description">{t.loading}</p>}
@@ -67,10 +67,10 @@ export function ProjectMoeSettings({ org, project }: { org: string; project: str
   const q = useQuery({ queryKey: scriptsKey(org, project), queryFn: () => moeAPI.project(org, project) })
   const [kind, setKind] = React.useState<ScriptKind>('request')
   const converter = q.data?.bindings.some(b => b.kind === 'webhook' && b.version_id)
-  return <div className="flex flex-col gap-6">
+  // The page header carries the title and what extensions are for.
+  return <div className="flex flex-col gap-8">
     <Card>
-      <CardHeader className={SEC_HEAD} icon={<Code2 />} title={t.project.title} description={t.project.description} />
-      <CardBody className={`${SEC_BODY} flex flex-col gap-6`}>
+      <CardBody className="flex flex-col gap-5 py-0">
         <div role="tablist" aria-label={t.kindsLabel} className={tabListCls}>
           {PROJECT_KINDS.map(k => <button type="button" role="tab" key={k} aria-selected={kind === k} className={tabCls(kind === k)} onClick={() => setKind(k)}>{t.kinds[k]}</button>)}
         </div>
@@ -205,8 +205,10 @@ function ScriptPanel({ org, project, kind, owner, settings }: { org: string; pro
       {kind === 'notification' && <div className="min-w-0">
         <p className="mb-1 text-sm font-medium text-subtitle">{t.events.title}</p>
         <p className="mb-2 max-w-[70ch] font-desc text-sm text-description">{t.events.hint}</p>
-        <dl className="grid gap-x-8 sm:grid-cols-2">{NOTIFY_EVENTS.map(e => <div key={e} className="flex items-baseline justify-between gap-3 border-b border-border-light py-2">
-          <dt className="font-mono text-sm text-title">{e}</dt><dd className="font-desc text-sm text-description">{T.notify.events[e] ?? e}</dd>
+        {/* Columns follow the room this list has, not the window: a second column appears only
+            when each can hold an event name and its label side by side. */}
+        <dl className="grid gap-x-8 grid-cols-[repeat(auto-fill,minmax(min(22rem,100%),1fr))]">{NOTIFY_EVENTS.map(e => <div key={e} className="flex items-baseline justify-between gap-3 border-b border-border-light py-2">
+          <dt className="shrink-0 font-mono text-sm text-title">{e}</dt><dd className="min-w-0 text-right font-desc text-sm text-description">{T.notify.events[e] ?? e}</dd>
         </div>)}</dl>
       </div>}
     </div>}

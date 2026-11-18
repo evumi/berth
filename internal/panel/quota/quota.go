@@ -166,6 +166,10 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 
 func footprint(s *core.Service) (mem, cpu, request int) {
 	r := max(s.Replicas, 1)
+	if s.Autoscale != nil {
+		// An autoscaled service counts at its maximum, so a scale-up never fails on the quota.
+		r = max(r, s.Autoscale.Max)
+	}
 	return r * s.Resources.MemoryMB, r * s.Resources.CPUMilli, r * s.Resources.CPURequest()
 }
 

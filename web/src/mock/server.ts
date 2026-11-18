@@ -18,6 +18,8 @@ import { installAccountsMock } from './accounts'
 import { installCliAuthMock } from './cli-auth'
 import { installSecurityMock, markFreshAuth } from './security'
 import { installWorkerMock } from './worker'
+import { installReleaseMock } from './release'
+import { autoscaleBlock } from '@/lib/autoscale'
 import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
@@ -114,7 +116,7 @@ const routes: [string, RegExp, Handler][] = []
 const on = (method: string, pattern: string, h: Handler) =>
   routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
 
-installAnalyticsMock({ on, json, err })
+installAnalyticsMock({ on, json, err, flag })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
 installAccountsMock(on, platformAdmin)
@@ -141,6 +143,14 @@ installLogHistoryMock({
   projectIds: () => F.projects.map((p) => p.id),
 })
 installAlertsMock({ on, json, err, role: () => roleOverride, flag })
+const release = installReleaseMock({
+  on, json, err, flag, me: ME, role: () => roleOverride,
+  start: (d) => {
+    const s = F.services.find((x) => x.id === d.service_id)!
+    void simulate(d, s, s.source.type === 'git' && !d.rollback_of)
+  },
+  cancel: (d, message) => setStatus(d, 'cancelled', message),
+})
 const regions = installRegionsMock({
   on, json, err,
   role: () => roleOverride,
@@ -565,8 +575,9 @@ function summary(s: Service) {
     .filter((x) => x.project_id === s.project_id && x.status !== 'deleted')
     .map((e) => {
       const ds = latest(s.id, e.id)
-      const last = ds[0]
       const live = ds.find((d) => d.status === 'live')
+      // A scale deployment never stands for the service's status while a live one exists.
+      const last = ds[0]?.trigger === 'scale' && live ? live : ds[0]
       const dom =
         F.domains.find((d) => d.service_id === s.id && d.environment_id === e.id && !d.generated) ??
         F.domains.find((d) => d.service_id === s.id && d.environment_id === e.id)
@@ -575,6 +586,7 @@ function summary(s: Service) {
         name: e.name,
         kind: e.kind,
         status: last?.status,
+        awaiting_approval: last?.status === 'queued' && !!last.awaiting_approval ? true : undefined,
         deployment_id: last?.id,
         live_deployment_id: live?.id,
         updated_at: last ? (last.finished_at ?? last.created_at) : undefined,
@@ -691,10 +703,26 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
   const regionList = regions.patch(s, b)
   if (regionList instanceof Response) return regionList
   if (regionList) b.deployment_regions = regionList
+  // Like the API: automatic scaling is validated as a whole; null turns it off.
+  if (b.autoscale) {
+    const a = b.autoscale
+    const bad = (message: string, field = 'autoscale') => err(422, 'invalid', message, field)
+    if (autoscaleBlock(s)) return bad('automatic scaling is not available for services with volumes, databases or Workers')
+    if (!Number.isInteger(a.min) || !Number.isInteger(a.max) || a.min < 1 || a.max < a.min || a.max > 20) return bad('replicas must satisfy 1 <= min <= max <= 20', 'autoscale.max')
+    if (!a.cpu_percent && !a.memory_percent && !a.qps_per_replica) return bad('set at least one target', 'autoscale')
+    if (a.cpu_percent && (a.cpu_percent < 10 || a.cpu_percent > 95)) return bad('cpu_percent must be 10 to 95', 'autoscale.cpu_percent')
+    if (a.memory_percent && (a.memory_percent < 10 || a.memory_percent > 95)) return bad('memory_percent must be 10 to 95', 'autoscale.memory_percent')
+    if (a.cpu_percent && !s.resources.cpu_milli) return bad('cpu_percent needs a CPU limit on the service', 'autoscale.cpu_percent')
+    if (a.memory_percent && !s.resources.memory_mb) return bad('memory_percent needs a memory limit on the service', 'autoscale.memory_percent')
+    if (a.qps_per_replica && (a.qps_per_replica < 1 || a.qps_per_replica > 100000)) return bad('qps_per_replica must be 1 to 100000', 'autoscale.qps_per_replica')
+    if (a.qps_per_replica && !(s.public && F.domains.some((d) => d.service_id === s.id))) return bad('qps_per_replica needs a public HTTP domain', 'autoscale.qps_per_replica')
+  }
   const wasOverlap = !!s.volume_overlap
   if (b.duckdb?.writer === 'lease-v1' && b.duckdb.storage !== 'r2') return err(422, 'invalid', 'lease-v1 keeps DuckDB in object storage', 'duckdb.storage')
   const { confirm_migrated: _, ...patch } = b
   Object.assign(s, patch, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources } })
+  if (s.autoscale === null) delete s.autoscale
+  else if (s.autoscale) s.replicas = Math.min(s.autoscale.max, Math.max(s.autoscale.min, s.replicas))
   if (!s.volumes?.length) s.volume_overlap = false
   if (s.volume_overlap) {
     s.stateful = false
@@ -1831,14 +1859,18 @@ on('POST', '/orgs/:org/services/:s/deployments', (m, b) => {
   if (!s) return err(404, 'not_found', 'service not found')
   if (quotaFull)
     return err(429, 'quota_exceeded', `cannot deploy ${s.name}: the org's configured memory limits total 34816 MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits; the team limit is 32768 MB`)
-  const d = createDeployment(s, b.environment_id, 'manual')
+  const g = release.gate(s.project_id, b.environment_id, 'deploy', b)
+  if (g.response) return g.response
+  const d = createDeployment(s, b.environment_id, 'manual', undefined, g)
   return json(201, d)
 })
-on('POST', '/orgs/:org/deployments/:d/rollback', (m) => {
+on('POST', '/orgs/:org/deployments/:d/rollback', (m, b) => {
   const src = F.deployments.find((x) => x.id === m[2])
   if (!src?.image) return err(409, 'conflict', 'deployment has no image to roll back to')
   const s = F.services.find((x) => x.id === src.service_id)!
-  const d = createDeployment(s, src.environment_id, 'rollback', src)
+  const g = release.gate(s.project_id, src.environment_id, 'rollback', b)
+  if (g.response) return g.response
+  const d = createDeployment(s, src.environment_id, 'rollback', src, g)
   return json(201, d)
 })
 on('POST', '/orgs/:org/deployments/:d/cancel', (m) => {
@@ -2590,6 +2622,29 @@ function dbView(s: Service) {
 }
 
 on('GET', '/orgs/:org/registry-credentials', (m) => roleOverride === 'owner' ? list(F.registryCredentials.filter((credential) => credential.org_id === m[1])) : err(403, 'forbidden', 'owner required'))
+// Create, change and delete, so the settings page can be exercised end to end. The password is
+// never kept: only its last four characters, as the real API returns them.
+on('POST', '/orgs/:org/registry-credentials', (m, b: { name: string; server: string; username: string; password?: string }) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'owner required')
+  const now = new Date().toISOString()
+  const c = { id: `rcr_${Math.random().toString(36).slice(2, 10)}`, org_id: m[1]!, name: b.name.trim(), server: b.server.trim(), username: b.username.trim(), password_last4: (b.password ?? '').slice(-4), created_at: now, updated_at: now }
+  F.registryCredentials.push(c)
+  return json(201, c)
+})
+on('PUT', '/orgs/:org/registry-credentials/:id', (m, b: { name: string; server: string; username: string; password?: string }) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'owner required')
+  const c = F.registryCredentials.find((x) => x.id === m[2] && x.org_id === m[1])
+  if (!c) return err(404, 'not_found', 'registry credential not found')
+  Object.assign(c, { name: b.name.trim(), server: b.server.trim(), username: b.username.trim(), updated_at: new Date().toISOString(), ...(b.password ? { password_last4: b.password.slice(-4) } : {}) })
+  return json(200, c)
+})
+on('DELETE', '/orgs/:org/registry-credentials/:id', (m) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'owner required')
+  const i = F.registryCredentials.findIndex((x) => x.id === m[2] && x.org_id === m[1])
+  if (i < 0) return err(404, 'not_found', 'registry credential not found')
+  F.registryCredentials.splice(i, 1)
+  return new Response(null, { status: 204 })
+})
 
 on('GET', '/templates', () => list(F.templates))
 on('GET', '/database-catalog', () => json(200, MOCK_DB_CATALOG))
@@ -3198,7 +3253,8 @@ export const counters = {
   /** The URL of every log stream opened. */
   logUrls: [] as string[],
   /** Terminal sockets: every URL opened, every resize frame, and the bytes typed. */
-  terminal: { urls: [] as string[], resizes: [] as { cols: number; rows: number }[], typed: '' },
+  /** `redraw: false` makes the shell behave like one without line editing: no prompt redraw after a resize. */
+  terminal: { urls: [] as string[], resizes: [] as { cols: number; rows: number }[], typed: '', redraw: true },
   expireSession() {
     loggedIn = false
   },
@@ -3265,7 +3321,7 @@ function setStatus(d: Deployment, st: DeployStatus, message: string, error?: str
   if (['live', 'failed', 'cancelled'].includes(st)) F.applyRetention(d.service_id, d.environment_id)
 }
 
-function createDeployment(s: Service, envId: string, trigger: string, from?: Deployment): Deployment {
+function createDeployment(s: Service, envId: string, trigger: string, from?: Deployment, held: { awaiting?: boolean; override?: string } = {}): Deployment {
   for (const d of F.deployments)
     if (d.service_id === s.id && d.environment_id === envId && d.status === 'queued') setStatus(d, 'cancelled', 'Replaced by a newer deployment')
   const prev = latest(s.id, envId)[0]
@@ -3284,10 +3340,12 @@ function createDeployment(s: Service, envId: string, trigger: string, from?: Dep
     created_by: ME,
     created_at: new Date().toISOString(),
     started_at: new Date().toISOString(),
+    ...(held.awaiting ? { awaiting_approval: true, awaiting_since: new Date().toISOString() } : {}),
+    ...(held.override ? { override_reason: held.override } : {}),
   }
   F.deployments.push(d)
-  F.events.set(d.id, [{ deployment_id: d.id, at: d.created_at, status: 'queued', message: 'Deployment queued' }])
-  void simulate(d, s, s.source.type === 'git' && !from)
+  F.events.set(d.id, [{ deployment_id: d.id, at: d.created_at, status: 'queued', message: held.awaiting ? 'Waiting for approval' : 'Deployment queued' }])
+  if (!held.awaiting) void simulate(d, s, s.source.type === 'git' && !from)
   return d
 }
 
@@ -3547,9 +3605,18 @@ export class MockWebSocket {
       try {
         const c = JSON.parse(data)
         if (c?.type === 'resize') {
+          const changed = this.cols !== c.cols || this.rows !== c.rows
           this.cols = c.cols
           this.rows = c.rows
           counters.terminal.resizes.push({ cols: c.cols, rows: c.rows })
+          // Like a shell with line editing after SIGWINCH: redraw the prompt and what is typed.
+          // The emulator reflows its lines on a resize and can leave the cursor a column off;
+          // the redraw puts it back, as it does with bash in a real container.
+          if (changed && !this.pager && counters.terminal.redraw) {
+            this.out('\r\x1b[K')
+            this.prompt()
+            this.out(this.line)
+          }
         }
       } catch {
         // ignore

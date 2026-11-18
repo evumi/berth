@@ -7,11 +7,12 @@ import { Tooltip } from '@/components/ui/menu'
 import { toast } from '@/components/ui/feedback'
 import { cn } from '@/lib/utils'
 import { useT, errorText } from '@/i18n'
-import type { DeployStatus, EnvStatus, NodeStatus, ServiceEnvStatus } from '@/lib/types'
+import type { EnvStatus, NodeStatus, ServiceEnvStatus } from '@/lib/types'
+import type { StatusKey } from '@/lib/release'
 
 type Tone = 'ok' | 'warn' | 'danger' | 'progress' | 'neutral'
 
-export function statusTone(s: DeployStatus | 'none'): Tone {
+export function statusTone(s: StatusKey | 'none'): Tone {
   switch (s) {
     case 'live':
       return 'ok'
@@ -27,6 +28,7 @@ export function statusTone(s: DeployStatus | 'none'): Tone {
     case 'switching':
       return 'progress'
     case 'rolled_back':
+    case 'awaiting_approval':
       return 'warn'
     default:
       return 'neutral'
@@ -59,7 +61,7 @@ export function Dot({ tone, pulse, className }: { tone: Tone; pulse?: boolean; c
   )
 }
 
-export function DeployStatusBadge({ status, runtimeStatus, className, size }: { runtimeStatus?: ServiceEnvStatus['runtime_status']; status: DeployStatus | 'none'; className?: string; size?: 'md' | 'lg' }) {
+export function DeployStatusBadge({ status, runtimeStatus, className, size }: { runtimeStatus?: ServiceEnvStatus['runtime_status']; status: StatusKey | 'none'; className?: string; size?: 'md' | 'lg' }) {
   const t = useT()
   if (runtimeStatus) {
     return <Tooltip content={t.runtimeStatusHelp}><StatusPill tone={runtimeStatus === 'unhealthy' ? 'failed' : 'pending'} size={size} className={className}>{t.runtimeStatus[runtimeStatus]}</StatusPill></Tooltip>
@@ -195,14 +197,39 @@ export function CopyButton({
   )
 }
 
-/** The page head inside a page's section: title, a description line, actions on the right. */
-const TitleSlot = React.createContext<{ node: HTMLElement | null; set: (node: HTMLElement | null) => void } | null>(null)
+/**
+ * A figure at the right of a list row: the value, its name under it. Rows of one list give
+ * every figure the same width (`className`) so the values line up down the page.
+ */
+export function RowStat({ label, className, valueClassName, children }: { label: string; className?: string; valueClassName?: string; children: React.ReactNode }) {
+  return (
+    <div className={cn('flex w-16 flex-col-reverse text-right', className)}>
+      <dt className="text-xs text-description">{label}</dt>
+      <dd className={cn('text-base tabular-nums text-title', valueClassName)}>{children}</dd>
+    </div>
+  )
+}
 
-/** Lets page context (the environment) sit beside the page title wherever it is rendered. */
+/** The page head inside a page's section: title, a description line, actions on the right. */
+type Slot = { node: HTMLElement | null; set: (node: HTMLElement | null) => void }
+const TitleSlot = React.createContext<(Slot & { actions: Slot }) | null>(null)
+
+/**
+ * Lets page context (the environment) sit beside the page title, and a page's main action sit
+ * on the right of the header, wherever the header is rendered (a layout route usually owns it).
+ */
 export function PageTitleSlotProvider({ children }: { children: React.ReactNode }) {
   const [node, set] = React.useState<HTMLElement | null>(null)
-  const value = React.useMemo(() => ({ node, set }), [node])
+  const [actionsNode, setActions] = React.useState<HTMLElement | null>(null)
+  const value = React.useMemo(() => ({ node, set, actions: { node: actionsNode, set: setActions } }), [node, actionsNode])
   return <TitleSlot.Provider value={value}>{children}</TitleSlot.Provider>
+}
+
+/** Render `children` as the page header's actions (right of the title); inline without a header slot. */
+export function PageActions({ children }: { children: React.ReactNode }) {
+  const slot = React.useContext(TitleSlot)
+  if (!slot) return <>{children}</>
+  return slot.actions.node ? createPortal(children, slot.actions.node) : null
 }
 
 /** Render `children` beside the page title; inline when the page has no header slot. */
@@ -227,7 +254,7 @@ export function PageHeader({
 }) {
   const slot = React.useContext(TitleSlot)
   return (
-    <div className={cn('flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4', className)}>
+    <div className={cn('flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4', className)}>
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         {eyebrow && <div className="text-sm text-description">{eyebrow}</div>}
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
@@ -236,7 +263,8 @@ export function PageHeader({
         </div>
         {description && <p className="max-w-2xl text-pretty font-desc text-base text-description">{description}</p>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2 max-sm:[&>*]:flex-1 sm:pt-0.5">{actions}</div>}
+      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2 max-sm:[&>*]:flex-1">{actions}</div>}
+      {slot && <div ref={slot.actions.set} className="flex shrink-0 flex-wrap items-center gap-2 empty:hidden max-sm:[&>*]:flex-1" />}
     </div>
   )
 }

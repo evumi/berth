@@ -11,6 +11,7 @@ import { toastError } from './shell'
 import { Card, CardHeader, CardBody, CardFooter, Panel } from './ui/card'
 import { Button } from './ui/button'
 import { Field, Input, Checkbox, NativeSelect } from './ui/input'
+import { TimeSelect } from './ui/time-select'
 import { Switch } from './ui/menu'
 import { Callout, toast } from './ui/feedback'
 import { StatusPill } from './ui/badge'
@@ -76,8 +77,8 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
   return <div className="flex flex-col gap-6">
     <form onSubmit={(e) => { e.preventDefault(); if (valid && dirty && !locked) save.mutate() }}>
       <Card>
-        <CardHeader className="px-5 pt-5" title={c.title} description={c.subtitle} />
-        <CardBody className="flex flex-col gap-5 px-5 pb-5">
+        <CardHeader className="pt-5" title={c.title} description={c.subtitle} />
+        <CardBody className="flex flex-col gap-5 pb-5">
           {toggle('enabled', c.enabled)}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label={c.schedule} htmlFor="cleanup-frequency">
@@ -88,8 +89,8 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
               }}><option value="daily">{c.daily}</option><option value="weekly">{c.weekdays}</option></NativeSelect>
             </Field>
             <Field label={c.time} htmlFor="cleanup-time" hint={c.timezone(state.timezone)}>
-              <Input id="cleanup-time" type="time" required disabled={locked} value={`${String(draft.hour).padStart(2, '0')}:${String(draft.minute).padStart(2, '0')}`} onChange={(e) => {
-                const [hour, minute] = e.target.value.split(':').map(Number)
+              <TimeSelect id="cleanup-time" required disabled={locked} value={`${String(draft.hour).padStart(2, '0')}:${String(draft.minute).padStart(2, '0')}`} onChange={(v) => {
+                const [hour = 0, minute = 0] = v.split(':').map(Number)
                 patch({ hour, minute })
               }} />
             </Field>
@@ -111,12 +112,12 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
           </div>
           {save.error && <Callout tone="danger">{errorText(t, save.error)}</Callout>}
         </CardBody>
-        <CardFooter className="min-h-14 justify-end rounded-b-lg bg-fill-weak px-5 py-3"><Button type="submit" variant="primary" size="sm" disabled={!dirty || !valid || locked} loading={save.isPending}>{t.common.save}</Button></CardFooter>
+        <CardFooter className="min-h-14 justify-end py-3"><Button type="submit" variant="primary" size="sm" disabled={!dirty || !valid || locked} loading={save.isPending}>{t.common.save}</Button></CardFooter>
       </Card>
     </form>
     <Card>
-      <CardHeader className="px-5 pt-5" title={c.results} description={c.runHint} actions={<Button variant="secondary" size="sm" disabled={locked || dirty} loading={state.running || run.isPending} onClick={() => run.mutate()}>{state.running ? c.running : c.run}</Button>} />
-      <CardBody className="flex flex-col gap-4 px-5 pb-5" aria-live="polite" aria-busy={state.running}>
+      <CardHeader className="pt-5" title={c.results} description={c.runHint} actions={<Button variant="secondary" size="sm" disabled={locked || dirty} loading={state.running || run.isPending} onClick={() => run.mutate()}>{state.running ? c.running : c.run}</Button>} />
+      <CardBody className="flex flex-col gap-4 pb-5" aria-live="polite" aria-busy={state.running}>
         {!state.results.length && <p className="font-desc text-sm text-description">{c.noResults}</p>}
         {state.results.map((result) => <NodeResult key={result.node_id} result={result} name={nodes.data?.items.find((n) => n.id === result.node_id)?.name ?? result.node_id} running={locked} onDelete={(volume) => setDeleting({ node: result.node_id, volume })} />)}
       </CardBody>

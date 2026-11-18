@@ -18,7 +18,10 @@ export interface ColumnMeta {
 }
 
 // The portal's table: a pill-shaped header on the ground color, 52 px rows with hairlines, and a
-// rounded hover band on clickable rows.
+// rounded hover band on clickable rows. It fills the width it is given: the header pill and the
+// rows line up with whatever sits above (a search field, tabs, the page title). The scroller
+// reaches 4px further on each side (negative margin, same padding) only so focus rings at the
+// edges are not clipped.
 export function DataTable<T extends RowData>({
   columns,
   data,
@@ -44,7 +47,7 @@ export function DataTable<T extends RowData>({
   const shownOnPhone = ids.filter((id) => !m(id)?.hideOnMobile)
   const phoneLast = shownOnPhone.length < ids.length ? shownOnPhone[shownOnPhone.length - 1] : undefined
   return (
-    <div className={cn('relative min-w-0 overflow-x-auto p-1 scrollbar-thin sm:p-2', className)}>
+    <div className={cn('relative -mx-1 min-w-0 overflow-x-auto p-1 scrollbar-thin', className)}>
       <table className="w-full border-separate border-spacing-0 font-desc text-base text-title">
         <thead>
           {table.getHeaderGroups().map((g) => (
@@ -101,7 +104,7 @@ export function DataTable<T extends RowData>({
 
 export function TableSkeleton({ rows = 4, cols = 4 }: { rows?: number; cols?: number }) {
   return (
-    <LoadingSkeleton className="p-1 sm:p-2">
+    <LoadingSkeleton className="py-1">
       <div className="flex h-9 items-center gap-4 rounded-full bg-bg px-3 sm:px-4">
         {Array.from({ length: cols }, (_, j) => <Skeleton key={j} className={cn('h-3 min-w-0 flex-1', j > 1 && 'hidden sm:block')} />)}
       </div>

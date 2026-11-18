@@ -16,6 +16,9 @@ const (
 	CertFailed         = "certificate.failed"
 	NodeOffline        = "node.offline"
 	BackupFailed       = "backup.failed"
+	// ReleaseControl: a production release met its project's release policy. Event.Phase says
+	// how (ReleasePhases).
+	ReleaseControl = "deployment.release_control"
 	// Alert rules (internal/panel/alerts). ContainerCrashLoop above is one of them too. Each
 	// is sent when the incident starts and when it resolves (Event.State).
 	ContainerOOM      = "container.oom"
@@ -38,7 +41,7 @@ const (
 )
 
 // Kinds lists every event kind.
-var Kinds = []string{DeploymentFailed, DeploymentLive, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed,
+var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed,
 	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown}
 
 // ValidKind reports whether k is an event kind.
@@ -71,6 +74,10 @@ type Event struct {
 	Monitor    string
 	IncidentID string
 	RuleID     string
+	// Phase of a ReleaseControl event: awaiting (held for approval), approved, rejected,
+	// expired (nobody decided in time), override (an owner released past the policy; Detail
+	// is their reason) or frozen (a push was not deployed because of a freeze).
+	Phase string
 	// Test marks a sample sent from the settings page (testsend.go).
 	Test bool
 }
@@ -106,6 +113,8 @@ func Render(lang string, e Event) (title, text string) {
 			title = fmt.Sprintf("Deployment live: %s (%s)", where, env)
 			text = fmt.Sprintf("Deployment %s of %s in %s is live.", e.DeploymentID, where, env)
 		}
+	case ReleaseControl:
+		title, text = renderRelease(zh, e, where, env)
 	case DeploymentRunning:
 		if zh {
 			title = fmt.Sprintf("部署中：%s（%s）", where, env)
@@ -334,4 +343,48 @@ func duration(zh bool, d time.Duration) string {
 		return "1 minute"
 	}
 	return fmt.Sprintf("%d minutes", m)
+}
+
+// Phases of a ReleaseControl event.
+const (
+	ReleaseAwaiting = "awaiting"
+	ReleaseApproved = "approved"
+	ReleaseRejected = "rejected"
+	ReleaseExpired  = "expired"
+	ReleaseOverride = "override"
+	ReleaseFrozen   = "frozen"
+)
+
+func renderRelease(zh bool, e Event, where, env string) (title, text string) {
+	type pair struct{ zhTitle, zhText, enTitle, enText string }
+	dep := e.DeploymentID
+	byPhase := map[string]pair{
+		ReleaseAwaiting: {
+			"等待审批：" + where, fmt.Sprintf("服务 %s 的生产发布 %s 正在等待审批，批准后才会开始部署。", where, dep),
+			"Waiting for approval: " + where, fmt.Sprintf("Production release %s of %s waits for approval. It deploys once it is approved.", dep, where)},
+		ReleaseApproved: {
+			"发布已批准：" + where, fmt.Sprintf("服务 %s 的生产发布 %s 已获批准，开始部署。", where, dep),
+			"Release approved: " + where, fmt.Sprintf("Production release %s of %s was approved and is deploying.", dep, where)},
+		ReleaseRejected: {
+			"发布被拒绝：" + where, fmt.Sprintf("服务 %s 的生产发布 %s 被拒绝，已取消。线上版本没有变化。", where, dep),
+			"Release rejected: " + where, fmt.Sprintf("Production release %s of %s was rejected and cancelled. The live version is unchanged.", dep, where)},
+		ReleaseExpired: {
+			"审批超时：" + where, fmt.Sprintf("服务 %s 的生产发布 %s 在规定时间内没有人审批，已取消。", where, dep),
+			"Approval timed out: " + where, fmt.Sprintf("Nobody decided on production release %s of %s in time. It was cancelled.", dep, where)},
+		ReleaseOverride: {
+			"越权发布：" + where, fmt.Sprintf("所有者跳过了发布管控，直接发布了服务 %s（部署 %s）。", where, dep),
+			"Release policy overridden: " + where, fmt.Sprintf("An owner released %s past the release policy (deployment %s).", where, dep)},
+		ReleaseFrozen: {
+			"发布冻结中，未部署：" + where, fmt.Sprintf("服务 %s 收到了新的推送，但现在处于发布冻结期，没有部署。冻结结束后请手动部署。", where),
+			"Frozen, not deployed: " + where, fmt.Sprintf("%s received a push during a release freeze. It was not deployed; deploy it once the freeze ends.", where)},
+	}
+	p, ok := byPhase[e.Phase]
+	if !ok {
+		p = byPhase[ReleaseAwaiting] // a sample or an event without a phase
+	}
+	_ = env // releases under a policy are production's
+	if zh {
+		return p.zhTitle, p.zhText
+	}
+	return p.enTitle, p.enText
 }

@@ -33,6 +33,8 @@ var destructivePosts = map[string]bool{
 	"config rotate-token":          true,
 	"deployment rollback":          true,
 	"deployment cancel":            true,
+	"deployment reject":            true, // cancels the held release
+	"service scale-now":            true, // a lower count stops instances
 	"cron run-cancel":              true,
 	"queue dlq-purge":              true,
 	"alarm dead-purge":             true,

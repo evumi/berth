@@ -130,7 +130,7 @@ function ProviderForm({ provider: p, callback }: { provider: SsoProviderView; ca
           {err && !err.field && <Callout tone="danger">{errorText(t, err)}</Callout>}
           {err?.field && !['display_name', 'issuer', 'client_id', 'client_secret', 'scopes'].includes(err.field) && <Callout tone="danger">{errorText(t, err)}</Callout>}
         </CardBody>
-        <CardFooter className="justify-between bg-fill-weak">
+        <CardFooter className="justify-between">
           <span className="font-desc text-xs text-description">{p.updated_at ? `${s.updated} ${fmtDateTime(lang, p.updated_at)}` : ''}</span>
           <Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>{t.common.save}</Button>
         </CardFooter>

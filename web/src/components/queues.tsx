@@ -233,19 +233,16 @@ export function QueueList({ ctx, onOpen }: { ctx: QueueCtx; onOpen: (name: strin
   return (
     <section className="flex flex-col gap-3" aria-label={t.queues.title}>
       <Card data-testid="queue-list">
-        <CardHeader
-          icon={<ListOrdered />}
-          title={t.queues.title}
-          description={list.data ? t.queues.count(items.length) : undefined}
-          actions={
-            canWrite && (
-              <Button variant="primary" size="sm" onClick={() => setEditing('new')}>
-                <Plus />
-                {t.queues.create}
-              </Button>
-            )
-          }
-        />
+        {/* The page and its tab are already titled "Queues": the list starts with its count and action. */}
+        <div className="flex min-h-9 flex-wrap items-center justify-between gap-3 pb-3">
+          <span className="font-desc text-sm tabular-nums text-description">{list.data ? t.queues.count(items.length) : ''}</span>
+          {canWrite && (
+            <Button variant="primary" size="sm" onClick={() => setEditing('new')}>
+              <Plus />
+              {t.queues.create}
+            </Button>
+          )}
+        </div>
         {list.isError ? (
           <ErrorState error={list.error} onRetry={() => list.refetch()} className="m-3" />
         ) : list.isPending ? (

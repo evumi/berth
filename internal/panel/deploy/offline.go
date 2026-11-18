@@ -884,7 +884,7 @@ func (o *Orchestrator) restoreOnSource(ctx context.Context, nodeID string, j *of
 				return err
 			}
 		}
-		if slices.ContainsFunc(ds, func(d core.Deployment) bool { return d.Status == core.DeployQueued }) {
+		if slices.ContainsFunc(ds, func(d core.Deployment) bool { return d.Status == core.DeployQueued && d.InProgress() }) {
 			return nil
 		}
 		_, err = o.queueOfflineStored(rctx, os, &offlineJob{org: j.org, env: j.env, svc: svc}, "to start the service again on its node: an interrupted move had stopped it, and it could not be moved")
@@ -929,7 +929,11 @@ func (o *Orchestrator) verifyOffline(ctx context.Context, nodeID string, j *offl
 			healthy++
 		}
 	}
-	if healthy < max(j.svc.Replicas, 1) {
+	want := max(j.svc.Replicas, 1)
+	if env, err := o.store.Org(j.org).Environment(ctx, j.env); err == nil {
+		want = j.svc.ReplicasIn(env.Kind)
+	}
+	if healthy < want {
 		return errors.New("replacement instances are not healthy elsewhere")
 	}
 	return nil

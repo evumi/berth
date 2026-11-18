@@ -18,12 +18,8 @@ import { Callout, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
 import { githubReturnSearch, type GitHubReturnSearch } from '@/lib/github-nav'
 import { QuotaUsage } from '@/components/quota'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
-// Settings sections: a bordered card with a title, a description, the fields, and a footer bar
-// with a hint on the left and the action on the right.
-const SEC_HEAD = 'px-5 pt-5'
-const SEC_BODY = 'px-5 pb-5'
-const SEC_FOOT = 'min-h-14 justify-between rounded-b-lg bg-fill-weak px-5 py-3'
 
 /** Set by the panel's GitHub redirects (docs/API.md "GitHub"). */
 export type SettingsSearch = GitHubReturnSearch
@@ -105,7 +101,7 @@ function OrgSettingsPage() {
     <>
       {!isOwner && <Callout>{t.orgSettings.ownerOnly}</Callout>}
       <form
-        className="flex flex-col gap-6"
+        className="flex flex-col gap-8"
         onSubmit={(e) => {
           e.preventDefault()
           void form.handleSubmit()

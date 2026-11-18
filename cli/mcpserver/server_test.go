@@ -503,10 +503,19 @@ func TestContextAndSearch(t *testing.T) {
 			Commands []searchHit `json:"commands"`
 		} `json:"data"`
 	}
-	if json.Unmarshal([]byte(text), &out) != nil || len(out.Data.Commands) == 0 || out.Data.Commands[0].Command != "service scale" || out.Data.Commands[0].Tool != toolWrite {
+	// "service scale-now" matches as well (its path ends in /scale), so find the PATCH one.
+	hit := -1
+	if json.Unmarshal([]byte(text), &out) == nil {
+		for i, h := range out.Data.Commands {
+			if h.Command == "service scale" {
+				hit = i
+			}
+		}
+	}
+	if hit < 0 || out.Data.Commands[hit].Tool != toolWrite {
 		t.Fatalf("search %.400s", text)
 	}
-	if p := out.Data.Commands[0].Params["properties"].(map[string]any); p["replicas"].(map[string]any)["type"] != "integer" {
+	if p := out.Data.Commands[hit].Params["properties"].(map[string]any); p["replicas"].(map[string]any)["type"] != "integer" {
 		t.Fatalf("schema %v", p)
 	}
 	if _, text = callTool(t, offline, toolSearch, map[string]any{"query": "reveal"}); strings.Contains(text, "variable reveal") {

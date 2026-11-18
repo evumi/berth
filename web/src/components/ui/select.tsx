@@ -30,7 +30,8 @@ function readOptions(children: React.ReactNode, disabled = false): (Option | Gro
   })
 }
 
-const triggerBase = 'w-full min-w-0 rounded-sm border border-input bg-surface-medium text-base text-title transition-[border-color] duration-100 ease-out enabled:hover:border-input-hover focus-visible:border-focus focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)] disabled:cursor-default disabled:border-border-light disabled:bg-fill-weak disabled:text-disabled aria-invalid:border-danger aria-invalid:hover:border-danger aria-invalid:focus-visible:border-danger'
+/** The shell of a field that opens a popup (select, date picker): the input's border, focus ring and states. */
+export const triggerBase = 'w-full min-w-0 rounded-sm border border-input bg-surface-medium text-base text-title transition-[border-color] duration-100 ease-out enabled:hover:border-input-hover focus-visible:border-focus focus-visible:outline-none focus-visible:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)] disabled:cursor-default disabled:border-border-light disabled:bg-fill-weak disabled:text-disabled aria-invalid:border-danger aria-invalid:hover:border-danger aria-invalid:focus-visible:border-danger'
 
 /** Keeps the native option/event API; Radix owns single-select keyboard and popup behavior. */
 export const NativeSelect = React.forwardRef<HTMLSelectElement, SelectProps>(function NativeSelect(props, ref) {

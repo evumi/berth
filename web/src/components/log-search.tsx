@@ -28,7 +28,9 @@ import { useServiceEnv } from './service-ctx'
 import { envLabel } from './preview'
 import { CopyButton, ErrorState } from './common'
 import { Button, Spinner } from './ui/button'
-import { Checkbox, IconInput, Input, NativeSelect } from './ui/input'
+import { DatePicker, splitLocal } from './ui/date-picker'
+import { Checkbox, IconInput, NativeSelect } from './ui/input'
+import { TimeSelect } from './ui/time-select'
 import { Card } from './ui/card'
 import { Callout, EmptyState } from './ui/feedback'
 import { Dialog, DialogContent } from './ui/dialog'
@@ -425,7 +427,9 @@ function RangePicker({
   error?: string
   onChange: (p: Partial<LogsSearch>) => void
 }) {
-  const s = useT().logSearch
+  const t = useT()
+  const s = t.logSearch
+  const lang = useLang()
   const kind = rangeKind(search)
   const [custom, setCustom] = React.useState(kind === 'custom')
   const now = Date.now()
@@ -484,24 +488,31 @@ function RangePicker({
             apply()
           }}
         >
-          <div className="grid min-w-0 grid-cols-1 gap-2 min-[420px]:grid-cols-2 sm:flex sm:items-end">
-            <label className="flex min-w-0 flex-col gap-1 text-sm text-subtitle">
-              {s.from}
-              <Input
-                type="datetime-local"
-                inputSize="md"
-                value={from}
-                min={start ? toLocalInput(start) : undefined}
-                max={toLocalInput(now)}
-                aria-invalid={!!shown || undefined}
-                aria-describedby={shown ? `${id}-err` : undefined}
-                onChange={(e) => setFrom(e.target.value)}
-              />
-            </label>
-            <label className="flex min-w-0 flex-col gap-1 text-sm text-subtitle">
-              {s.to}
-              <Input type="datetime-local" inputSize="md" value={to} aria-invalid={!!shown || undefined} onChange={(e) => setTo(e.target.value)} />
-            </label>
+          {/* Each group keeps its width (a date and a time) and wraps as a whole when the row is short. */}
+          <div className="flex min-w-0 flex-wrap items-end gap-2">
+            {/* A date and a time each: the app's own pickers. The range is checked on apply. */}
+            {([['from', s.from, from, setFrom], ['to', s.to, to, setTo]] as const).map(([key, label, value, setValue]) => {
+              const [date, time] = splitLocal(value)
+              return (
+                <div key={key} role="group" aria-label={label} aria-describedby={shown ? `${id}-err` : undefined} className="flex flex-col gap-1 text-sm text-subtitle">
+                  {label}
+                  <div className="flex gap-2">
+                    <DatePicker
+                      className="h-9 w-44"
+                      lang={lang}
+                      labels={t.common.datePicker}
+                      value={date}
+                      onChange={(d) => setValue(`${d}T${time || '00:00'}`)}
+                      min={start ? splitLocal(toLocalInput(start))[0] : undefined}
+                      max={splitLocal(toLocalInput(now))[0]}
+                      aria-label={`${label} · ${s.date}`}
+                      aria-invalid={!!shown}
+                    />
+                    <TimeSelect inputSize="md" className="w-24 shrink-0" step={5} value={time || '00:00'} onChange={(tm) => setValue(`${date}T${tm}`)} aria-label={`${label} · ${s.time}`} aria-invalid={!!shown || undefined} />
+                  </div>
+                </div>
+              )
+            })}
             <Button type="submit" className="justify-self-start">
               {s.apply}
             </Button>

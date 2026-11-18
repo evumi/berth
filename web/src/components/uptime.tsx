@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, Ellipsis, Eye, Pause, Pencil, Play, Plus, Radar, Trash2 } from 'lucide-react'
+import { Ellipsis, Eye, Pause, Pencil, Play, Plus, Radar, Trash2 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import {
@@ -24,27 +24,28 @@ import { cn } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
-import { Dot, ErrorState, Mono, Segmented } from '@/components/common'
+import { Dot, ErrorState, Mono, RowStat, Segmented } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { ListSkeleton } from '@/components/loading-skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardHeader } from '@/components/ui/card'
+import { Card } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Field, Input } from '@/components/ui/input'
 import { Menu, MenuContent, MenuItem, MenuTrigger, Switch } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 
-const TONE_TEXT = { ok: 'text-success-fg', warn: 'text-warning-fg', danger: 'text-danger-fg', neutral: 'text-description' } as const
+// Full uptime reads as plain text; only a shortfall is colored.
+const TONE_TEXT = { ok: 'text-title', warn: 'text-warning-fg', danger: 'text-danger-fg', neutral: 'text-description' } as const
 
+/** A monitor's status: the dot carries the color, the label stays neutral. */
 export function MonitorStatusBadge({ m }: { m: Pick<UptimeMonitor, 'status'> }) {
   const t = useT()
-  const tone = monitorTone(m.status)
   return (
-    <Badge tone={tone} data-status={m.status}>
-      <Dot tone={tone} pulse={m.status === 'down'} />
+    <span className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm text-body" data-status={m.status}>
+      <Dot tone={monitorTone(m.status)} pulse={m.status === 'down'} />
       {t.uptime.status[m.status] ?? m.status}
-    </Badge>
+    </span>
   )
 }
 
@@ -446,68 +447,71 @@ export function UptimeMonitorsPanel({ org, adding, onAddingChange }: { org: stri
           />
         </Card>
       ) : (
-        <ul className="flex flex-col gap-2" aria-label={t.uptime.title}>
+        <ul className="flex flex-col divide-y divide-border-light" aria-label={t.uptime.title}>
           {items.map((m) => (
-            <li key={m.id} className="rounded-lg border border-border-light bg-surface p-3 sm:p-4" data-testid="uptime-monitor" data-status={m.status}>
-              <div className="flex items-start gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      className="min-w-0 rounded-xs text-left text-md font-medium text-title underline-offset-4 hover:underline [overflow-wrap:anywhere]"
-                      onClick={() => setViewing(m)}
-                    >
-                      {m.name}
-                    </button>
-                    <MonitorStatusBadge m={m} />
-                  </div>
-                  <Mono className="mt-0.5 block truncate text-sm text-description">
-                    <span title={m.url}>{m.method !== 'GET' ? `${m.method} ` : ''}{m.url}</span>
-                  </Mono>
-                  <p className="mt-0.5 font-desc text-xs text-description">
-                    {t.uptime.every(t.uptime.intervals[m.interval_seconds] ?? `${m.interval_seconds}s`)} · {lastCheckText(t, lang, m)}
-                  </p>
-                </div>
-                <div className="flex shrink-0 items-center gap-1">
-                  <Menu>
-                    <MenuTrigger asChild>
-                      <Button size="icon-sm" variant="ghost" aria-label={t.uptime.actions(m.name)} title={t.uptime.actions(m.name)}>
-                        <Ellipsis />
-                      </Button>
-                    </MenuTrigger>
-                    <MenuContent align="end">
-                      <MenuItem onSelect={() => setViewing(m)}>
-                        <Eye />
-                        {t.uptime.details}
-                      </MenuItem>
-                      {canWrite && (
-                        <>
-                          <MenuItem onSelect={() => setEditing(m)}>
-                            <Pencil />
-                            {t.uptime.edit}
-                          </MenuItem>
-                          <MenuItem onSelect={() => toggle.mutate(m)} disabled={toggle.isPending}>
-                            {m.enabled ? <Pause /> : <Play />}
-                            {m.enabled ? t.uptime.pause : t.uptime.resume}
-                          </MenuItem>
-                          <MenuItem className="text-danger-fg data-[highlighted]:bg-danger-bg [&_svg]:text-danger-fg" onSelect={() => setRemoving(m)}>
-                            <Trash2 />
-                            {t.uptime.delete}
-                          </MenuItem>
-                        </>
-                      )}
-                    </MenuContent>
-                  </Menu>
-                </div>
+            <li key={m.id} className="flex min-w-0 items-center gap-4 py-4 first:pt-0 last:pb-0" data-testid="uptime-monitor" data-status={m.status}>
+              <div className="min-w-0 flex-1">
+                <button
+                  type="button"
+                  className="max-w-full truncate rounded-xs text-left text-base font-medium text-title underline-offset-4 hover:underline"
+                  onClick={() => setViewing(m)}
+                >
+                  {m.name}
+                </button>
+                <p className="mt-1 flex min-w-0 items-center gap-1.5 text-sm">
+                  <MonitorStatusBadge m={m} />
+                  <span className="min-w-0 truncate text-description">{lastCheckText(t, lang, m)}</span>
+                </p>
+                <p className="mt-1 flex min-w-0 items-baseline gap-1.5 text-xs text-description">
+                  <span className="shrink-0">{t.uptime.every(t.uptime.intervals[m.interval_seconds] ?? `${m.interval_seconds}s`)}</span>
+                  <code className="min-w-0 truncate font-mono" title={m.url}>
+                    {m.method !== 'GET' ? `${m.method} ` : ''}
+                    {m.url}
+                  </code>
+                </p>
+                {/* Phones have no room for the figures on the right. */}
+                <p className="mt-1 text-xs tabular-nums text-description sm:hidden">
+                  {t.uptime.uptime24h} {fmtPercent(m.uptime_24h)} · {t.uptime.uptime7d} {fmtPercent(m.uptime_7d)}
+                </p>
               </div>
-              <div className="mt-3 flex flex-wrap items-end gap-x-6 gap-y-2">
-                <UptimeStat label={t.uptime.uptime24h} pct={m.uptime_24h} />
-                <UptimeStat label={t.uptime.uptime7d} pct={m.uptime_7d} />
-                <div className="min-w-0">
-                  <div className="font-desc text-xs text-description">{t.uptime.avgLatency}</div>
-                  <div className="text-base font-medium tabular-nums text-title">{m.avg_latency_ms_24h === null ? '—' : t.uptime.latencyMs(m.avg_latency_ms_24h)}</div>
-                </div>
-                <Sparkline m={m} className="ml-auto max-sm:ml-0" />
+              <dl className="hidden shrink-0 gap-6 sm:flex">
+                <RowStat label={t.uptime.uptime24h} className="w-20" valueClassName={TONE_TEXT[uptimeTone(m.uptime_24h)]}>{fmtPercent(m.uptime_24h)}</RowStat>
+                <RowStat label={t.uptime.uptime7d} className="w-20" valueClassName={TONE_TEXT[uptimeTone(m.uptime_7d)]}>{fmtPercent(m.uptime_7d)}</RowStat>
+                <RowStat label={t.uptime.avgLatency} className="w-20" valueClassName={m.avg_latency_ms_24h === null ? 'text-description' : undefined}>
+                  {m.avg_latency_ms_24h === null ? '—' : t.uptime.latencyMs(m.avg_latency_ms_24h)}
+                </RowStat>
+              </dl>
+              <Sparkline m={m} className="max-lg:hidden" />
+              <div className="flex shrink-0 items-center gap-1">
+                <Menu>
+                  <MenuTrigger asChild>
+                    <Button size="icon-sm" variant="ghost" aria-label={t.uptime.actions(m.name)} title={t.uptime.actions(m.name)}>
+                      <Ellipsis />
+                    </Button>
+                  </MenuTrigger>
+                  <MenuContent align="end">
+                    <MenuItem onSelect={() => setViewing(m)}>
+                      <Eye />
+                      {t.uptime.details}
+                    </MenuItem>
+                    {canWrite && (
+                      <>
+                        <MenuItem onSelect={() => setEditing(m)}>
+                          <Pencil />
+                          {t.uptime.edit}
+                        </MenuItem>
+                        <MenuItem onSelect={() => toggle.mutate(m)} disabled={toggle.isPending}>
+                          {m.enabled ? <Pause /> : <Play />}
+                          {m.enabled ? t.uptime.pause : t.uptime.resume}
+                        </MenuItem>
+                        <MenuItem className="text-danger-fg data-[highlighted]:bg-danger-bg [&_svg]:text-danger-fg" onSelect={() => setRemoving(m)}>
+                          <Trash2 />
+                          {t.uptime.delete}
+                        </MenuItem>
+                      </>
+                    )}
+                  </MenuContent>
+                </Menu>
               </div>
             </li>
           ))}
@@ -547,58 +551,49 @@ export function ServiceUptimeCard({ org, service, environment }: { org: string; 
   const t = useT()
   const lang = useLang()
   const monitors = useQuery(q.serviceMonitors(org, service, environment))
-  if (monitors.isPending)
-    return (
-      <Card className="p-4">
-        <Skeleton className="h-4 w-24" />
-        <Skeleton className="mt-3 h-8 w-full" />
-      </Card>
-    )
-  // The card is an extra; a failure here must not get in the way of the metrics.
+  if (monitors.isPending) return <ListSkeleton rows={2} />
+  // The list is an extra; a failure here must not get in the way of the metrics.
   if (monitors.isError) return null
   const items = monitors.data.items
   return (
-    <section aria-label={t.uptime.summary.title} data-testid="service-uptime">
-      <Card>
-        <CardHeader
-          className="px-4 pt-4"
-          icon={<Activity />}
-          title={t.uptime.summary.title}
-          description={t.uptime.summary.description}
-          actions={
-            <Link to="/o/$org/uptime" params={{ org }} className="rounded-xs font-desc text-sm text-subtitle underline-offset-4 hover:underline">
-              {t.uptime.summary.viewAll}
-            </Link>
-          }
-        />
-        {items.length === 0 ? (
-          <p className="px-4 pb-4 pt-2 font-desc text-sm text-description">
-            {t.uptime.summary.empty}{' '}
-            <Link to="/o/$org/services/$service/domains" params={{ org, service }} search={{ env: environment }} className="text-title underline underline-offset-4">
-              {t.uptime.summary.addFromDomains}
-            </Link>
-          </p>
-        ) : (
-          <ul className="flex flex-col divide-y divide-border-light px-4 pb-2">
-            {items.map((m) => (
-              <li key={m.id} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:gap-4">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="min-w-0 truncate text-base font-medium text-title">{m.name}</span>
-                    <MonitorStatusBadge m={m} />
-                  </div>
-                  <p className="mt-0.5 truncate font-desc text-xs text-description">{lastCheckText(t, lang, m)}</p>
-                </div>
-                <div className="flex items-end gap-5">
-                  <UptimeStat label={t.uptime.uptime24h} pct={m.uptime_24h} />
-                  <UptimeStat label={t.uptime.uptime7d} pct={m.uptime_7d} />
-                  <Sparkline m={m} />
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
+    <section className="flex min-w-0 flex-col gap-4" aria-label={t.uptime.summary.title} data-testid="service-uptime">
+      {/* The tab names this list: it opens with what it shows and the way to all monitors. */}
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <p className="min-w-0 font-desc text-sm text-description">{t.uptime.summary.description}</p>
+        <Link to="/o/$org/uptime" params={{ org }} className="shrink-0 rounded-xs font-desc text-sm text-subtitle underline-offset-4 hover:underline">
+          {t.uptime.summary.viewAll}
+        </Link>
+      </div>
+      {items.length === 0 ? (
+        <p className="font-desc text-sm text-description">
+          {t.uptime.summary.empty}{' '}
+          <Link to="/o/$org/services/$service/domains" params={{ org, service }} search={{ env: environment }} className="text-title underline underline-offset-4">
+            {t.uptime.summary.addFromDomains}
+          </Link>
+        </p>
+      ) : (
+        <ul className="flex flex-col divide-y divide-border-light">
+          {items.map((m) => (
+            <li key={m.id} className="flex min-w-0 items-center gap-4 py-4 first:pt-0 last:pb-0">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-base font-medium text-title">{m.name}</div>
+                <p className="mt-1 flex min-w-0 items-center gap-1.5 text-sm">
+                  <MonitorStatusBadge m={m} />
+                  <span className="min-w-0 truncate text-description">{lastCheckText(t, lang, m)}</span>
+                </p>
+                <p className="mt-1 text-xs tabular-nums text-description sm:hidden">
+                  {t.uptime.uptime24h} {fmtPercent(m.uptime_24h)} · {t.uptime.uptime7d} {fmtPercent(m.uptime_7d)}
+                </p>
+              </div>
+              <dl className="hidden shrink-0 gap-6 sm:flex">
+                <RowStat label={t.uptime.uptime24h} className="w-20" valueClassName={TONE_TEXT[uptimeTone(m.uptime_24h)]}>{fmtPercent(m.uptime_24h)}</RowStat>
+                <RowStat label={t.uptime.uptime7d} className="w-20" valueClassName={TONE_TEXT[uptimeTone(m.uptime_7d)]}>{fmtPercent(m.uptime_7d)}</RowStat>
+              </dl>
+              <Sparkline m={m} className="max-lg:hidden" />
+            </li>
+          ))}
+        </ul>
+      )}
     </section>
   )
 }

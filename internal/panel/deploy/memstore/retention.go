@@ -60,7 +60,7 @@ func (o *orgStore) DeploymentPage(ctx context.Context, serviceID string, f store
 		if len(out) == limit {
 			break
 		}
-		out = append(out, *d)
+		out = append(out, view(d))
 	}
 	return out, nil
 }

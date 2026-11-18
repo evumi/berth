@@ -458,7 +458,7 @@ func (s *systemStore) QueuedDeployments(ctx context.Context, limit int) ([][2]st
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status = 'queued' ORDER BY created_at, rowid LIMIT ?`, limit)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status = 'queued' AND awaiting_since = 0 ORDER BY created_at, rowid LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}

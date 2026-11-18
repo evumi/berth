@@ -144,9 +144,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
   return (
     <Card className="rounded-xl">
       <CardHeader
-        className="px-5 pt-5"
-        icon={<ArrowUpCircle />}
-        title={t.updates.title}
+        className="pt-5"
         description={
           s.checked_at
             ? t.updates.lastChecked(relTime(lang, s.checked_at)) + (s.next_check_at ? ` · ${t.updates.nextCheck(relTime(lang, s.next_check_at))}` : '')
@@ -345,12 +343,12 @@ function ProgressCard({ s, restarting }: { s: UpdateStatus; restarting: boolean 
   return (
     <Card data-testid="upgrade-progress" className="rounded-xl">
       <CardHeader
-        className="px-5 pt-5"
+        className="pt-5"
         icon={failed ? <CircleAlert className="text-danger-fg" /> : done ? <Check className="text-success-fg" /> : <Spinner />}
         title={failed ? t.updates.failedTitle : done ? t.updates.doneTitle(target) : restarting ? t.updates.restarting : t.updates.progressTitle(target)}
         description={restarting ? t.updates.restartingHint : undefined}
       />
-      <CardBody className="flex flex-col gap-4 px-5 pb-5 pt-4">
+      <CardBody className="flex flex-col gap-4 pb-5 pt-4">
         <ol className="grid gap-2 @[48rem]/updates:grid-cols-2 @[80rem]/updates:grid-cols-3" aria-label={t.updates.progressTitle(target)}>
           {PANEL_STEPS.map((step, i) => {
             const state = done ? 'done' : failed ? (i < stepIdx ? 'done' : 'idle') : i < stepIdx ? 'done' : i === stepIdx ? 'now' : 'idle'
@@ -429,8 +427,8 @@ function LastResult({ s }: { s: UpdateStatus }) {
   const to = fmtVersion(r.to)
   return (
     <Card className="rounded-xl">
-      <CardHeader className="px-5 pt-5" title={t.capabilityViews.lastUpgrade} />
-      <CardBody className="p-5">
+      <CardHeader className="pt-5" title={t.capabilityViews.lastUpgrade} />
+      <CardBody className="py-5">
         {r.ok ? (
           <Callout tone="ok">{t.updates.lastOk(from, to, at)}</Callout>
         ) : (
@@ -487,7 +485,7 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
   return (
     <Card className="rounded-xl">
       <CardHeader
-        className="px-5 pt-5"
+        className="pt-5"
         icon={<Server />}
         title={t.updates.nodes.title}
         description={t.updates.nodes.description}
@@ -500,7 +498,7 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
           )
         }
       />
-      <CardBody className="px-5 pb-5 pt-4">
+      <CardBody className="pb-5 pt-4">
         {nodes.length === 0 ? (
           <p className="font-desc text-sm text-description">{t.updates.nodes.none}</p>
         ) : (
@@ -606,8 +604,8 @@ function SettingsCard({ s }: { s: UpdateStatus }) {
   const dirty = start.trim() !== s.settings.window_start || end.trim() !== s.settings.window_end
   return (
     <Card className="flex min-w-0 flex-col rounded-xl">
-      <CardHeader className="px-5 pt-5" icon={<Settings2 />} title={t.updates.settings.title} description={t.updates.settings.description} />
-      <CardBody className="flex flex-1 flex-col gap-3 px-5 pb-5 pt-4">
+      <CardHeader className="pt-5" icon={<Settings2 />} title={t.updates.settings.title} description={t.updates.settings.description} />
+      <CardBody className="flex flex-1 flex-col gap-3 pb-5 pt-4">
         <SettingRow
           title={t.updates.settings.auto}
           hint={t.updates.settings.autoHint}

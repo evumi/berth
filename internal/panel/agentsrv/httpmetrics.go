@@ -57,12 +57,12 @@ func (m *metricsAgg) addHTTP(node string, received time.Time, hb *agentpb.Heartb
 		m.httpBuckets = map[httpKey]*store.HTTPMetric{}
 	}
 	if hb.GetRouterHttpAtUnixNano() == 0 {
-		delete(m.httpPrev, node)
+		m.dropHTTP(node)
 		return
 	}
 	at := time.Unix(0, hb.GetRouterHttpAtUnixNano())
 	if at.Before(received.Add(-time.Minute)) || at.After(received.Add(time.Minute)) {
-		delete(m.httpPrev, node)
+		m.dropHTTP(node)
 		return
 	}
 	prev, have := m.httpPrev[node]
@@ -73,7 +73,7 @@ func (m *metricsAgg) addHTTP(node string, received time.Time, hb *agentpb.Heartb
 	series := 0
 	for _, r := range hb.GetRouterHttp() {
 		if len(next.routers) >= 20000 || len(r.GetRouter()) > 512 {
-			delete(m.httpPrev, node)
+			m.dropHTTP(node)
 			return
 		}
 		if domainForHTTPRouter(r.GetRouter()) == "" {
@@ -83,7 +83,7 @@ func (m *metricsAgg) addHTTP(node string, received time.Time, hb *agentpb.Heartb
 		for code, count := range r.GetStatusCounts() {
 			series++
 			if code < 100 || code > 599 || count < 0 || series > 100000 {
-				delete(m.httpPrev, node)
+				m.dropHTTP(node)
 				return
 			}
 			counts[code] = count
@@ -96,8 +96,10 @@ func (m *metricsAgg) addHTTP(node string, received time.Time, hb *agentpb.Heartb
 	seconds := at.Sub(prev.at).Seconds()
 	arrivalGap := received.Sub(prev.received)
 	if !have || seconds <= 0 || seconds > 30 || arrivalGap <= 0 || arrivalGap > 30*time.Second || next.started != prev.started {
+		delete(m.httpRates, node) // a new baseline: the old interval is not current
 		return
 	}
+	m.setDomainRates(node, received, seconds, prev, next)
 	var total int64
 	for router, counts := range next.routers {
 		old, ok := prev.routers[router]
@@ -182,7 +184,12 @@ func (m *metricsAgg) flushHTTP(ctx context.Context, now time.Time, all bool) err
 	}
 	for node, p := range m.httpPrev {
 		if now.Sub(p.received) > time.Minute {
-			delete(m.httpPrev, node)
+			m.dropHTTP(node)
+		}
+	}
+	for node, r := range m.httpRates {
+		if now.Sub(r.at) > time.Minute {
+			delete(m.httpRates, node)
 		}
 	}
 	m.mu.Unlock()
@@ -247,4 +254,157 @@ func (m *metricsAgg) retryHTTP(ready map[httpKey]*store.HTTPMetric, now time.Tim
 			}
 		}
 	}
+}
+
+// domainRate is a node's latest scrape interval: requests per second per domain.
+type domainRate struct {
+	at        time.Time // received
+	perDomain map[string]float64
+}
+
+func (m *metricsAgg) dropHTTP(node string) {
+	delete(m.httpPrev, node)
+	delete(m.httpRates, node)
+}
+
+// setDomainRates stores the per-domain rate of the interval prev..next. wake- and notready-
+// routers are placeholder pages, not application traffic; a router whose counters went
+// backwards is skipped. Caller holds m.mu.
+func (m *metricsAgg) setDomainRates(node string, received time.Time, seconds float64, prev, next httpBaseline) {
+	per := map[string]float64{}
+	for router, counts := range next.routers {
+		name, _, _ := strings.Cut(router, "@")
+		if !strings.HasPrefix(name, "dom-") {
+			continue
+		}
+		old, ok := prev.routers[router]
+		if !ok {
+			continue
+		}
+		var delta int64
+		reset := false
+		for code, count := range old {
+			if counts[code] < count {
+				reset = true
+				break
+			}
+		}
+		if reset {
+			continue
+		}
+		for code, count := range counts {
+			delta += count - old[code]
+		}
+		per[domainForHTTPRouter(router)] += float64(delta) / seconds
+	}
+	if m.httpRates == nil {
+		m.httpRates = map[string]domainRate{}
+	}
+	m.httpRates[node] = domainRate{at: received, perDomain: per}
+}
+
+// DomainRates returns requests per second per domain id, summed over the nodes whose last
+// scrape interval ended no more than maxAge before now. ok is false when no node has such an
+// interval (the caller must treat that as "unknown", never as zero traffic). A domain with no
+// requests in the interval is present with 0 only if at least one fresh node knows its router.
+// Unlike flushHTTP this does not filter by the node's ingress flag (that needs a store read):
+// the caller sums what every reporting node measured; non-ingress nodes report no dom-
+// routers in practice.
+func (m *metricsAgg) DomainRates(now time.Time, maxAge time.Duration) (map[string]float64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]float64{}
+	ok := false
+	for _, r := range m.httpRates {
+		if now.Sub(r.at) > maxAge {
+			continue
+		}
+		ok = true
+		for d, v := range r.perDomain {
+			out[d] += v
+		}
+	}
+	return out, ok
+}
+
+const (
+	usageWindow     = 90 * time.Second
+	usageMaxSamples = 32
+)
+
+type usageSample struct {
+	at                 time.Time
+	node               string
+	cpuMilli, memoryMB int
+}
+
+// InstanceUsage is an instance's average use over a recent window.
+type InstanceUsage struct {
+	NodeID   string  // the node that reported it
+	CPUMilli float64 // average over the window
+	MemoryMB float64
+	Samples  int
+	Last     time.Time // newest sample
+}
+
+// addUsage remembers one container sample. Caller holds m.mu.
+func (m *metricsAgg) addUsage(node string, at time.Time, c *agentpb.ContainerStats) {
+	if m.usage == nil {
+		m.usage = map[string][]usageSample{}
+	}
+	id := c.GetInstanceId()
+	s := append(m.usage[id], usageSample{at, node, int(c.GetCpuMilli()), int(c.GetMemoryMb())})
+	if len(s) > usageMaxSamples {
+		s = append(s[:0], s[len(s)-usageMaxSamples:]...)
+	}
+	m.usage[id] = s
+}
+
+// pruneUsage drops samples older than the window before at. Caller holds m.mu.
+func (m *metricsAgg) pruneUsage(at time.Time) {
+	cut := at.Add(-usageWindow)
+	for id, ss := range m.usage {
+		keep := ss[:0]
+		for _, s := range ss {
+			if !s.at.Before(cut) {
+				keep = append(keep, s)
+			}
+		}
+		if len(keep) == 0 {
+			delete(m.usage, id)
+		} else {
+			m.usage[id] = keep
+		}
+	}
+}
+
+// RecentUsage returns, for each of the given instance ids, the average of its samples newer
+// than now-window. Instances without a sample in the window are absent. Only samples reported
+// by the node named in want[instanceID] are used (a node reports only its own containers, so
+// one node can never supply another tenant's numbers); an empty want value accepts any node.
+func (m *metricsAgg) RecentUsage(want map[string]string, now time.Time, window time.Duration) map[string]InstanceUsage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]InstanceUsage{}
+	for id, node := range want {
+		var u InstanceUsage
+		var cpu, mem float64
+		for _, s := range m.usage[id] {
+			if !s.at.After(now.Add(-window)) || (node != "" && s.node != node) {
+				continue
+			}
+			cpu += float64(s.cpuMilli)
+			mem += float64(s.memoryMB)
+			u.Samples++
+			if s.at.After(u.Last) {
+				u.Last, u.NodeID = s.at, s.node
+			}
+		}
+		if u.Samples == 0 {
+			continue
+		}
+		u.CPUMilli, u.MemoryMB = cpu/float64(u.Samples), mem/float64(u.Samples)
+		out[id] = u
+	}
+	return out
 }

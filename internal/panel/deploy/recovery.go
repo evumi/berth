@@ -214,7 +214,8 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 		return nil, "deployments unavailable"
 	}
 	for _, x := range ds {
-		if !x.Status.Terminal() {
+		// A release held for approval may wait for hours; the instance is recovered meanwhile.
+		if x.InProgress() {
 			return nil, "a newer deployment is queued or running"
 		}
 	}

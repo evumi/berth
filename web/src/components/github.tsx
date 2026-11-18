@@ -230,7 +230,8 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
       else toastError(t, e)
     },
   })
-  if (status.isPending) return <SettingsSkeleton embedded />
+  // `compact` sits in the new-service wizard's bordered box, which gives no padding of its own.
+  if (status.isPending) return <div className={compact ? 'px-5' : undefined}><SettingsSkeleton embedded /></div>
   if (status.isError) return <ErrorState className="m-4" error={status.error} onRetry={() => status.refetch()} />
   const s = status.data
   const otherOrigin = typeof window !== 'undefined' && s.panel_url && !s.panel_url.startsWith(window.location.origin)
@@ -240,7 +241,7 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
     start.mutate()
   }
   return (
-    <div className={cn('flex flex-col gap-4', compact ? 'p-5' : 'px-5 pb-5 pt-4')} data-testid="github-create-app">
+    <div className={cn('flex flex-col gap-4', compact ? 'p-5' : 'pb-5 pt-4')} data-testid="github-create-app">
       {compact && (
         <div className="flex gap-3">
           <IconTile>
@@ -403,7 +404,7 @@ function InstallationRow({
   const shown = open ? repos : repos.slice(0, REPOS_FOLDED)
   const isOrg = inst.account_type === 'Organization'
   return (
-    <li className="px-5 py-4" data-testid="github-installation">
+    <li className="py-4" data-testid="github-installation">
       <div className="flex flex-wrap items-center gap-3">
         <AccountAvatar login={inst.account_login} org={isOrg} />
         <div className="min-w-0 flex-1">
@@ -499,7 +500,7 @@ export function GitHubCard({
   return (
     <Card data-testid="github-card">
       <CardHeader
-        className="px-5 pt-5"
+        className="pt-5"
         title={
           <span className="inline-flex items-center gap-2">
             <GitHubMark className="size-4" />
@@ -510,7 +511,7 @@ export function GitHubCard({
         description={t.github.connectionsSubtitle}
         actions={configured && list.length > 0 ? <ConnectGitHubButton org={org} returnTo={returnTo} variant="secondary" label={t.github.addMore} disabled={!canConnect} /> : null}
       />
-      <GitHubReturnCallout returned={returned} className="mx-5 mt-4" />
+      <GitHubReturnCallout returned={returned} className="mt-4" />
       <GitHubGate org={org} canConnect={canConnect} returnTo={returnTo}>
         <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
           {list.map((i) => (
@@ -703,7 +704,7 @@ function AppDetails({ s }: { s: GitHubAppStatus }) {
     [t.githubApp.created, s.created_at ? fmtDate(lang, s.created_at) : '—'],
   ]
   return (
-    <div className="flex flex-col gap-4 px-5 pb-5 pt-4" data-testid="github-app-details">
+    <div className="flex flex-col gap-4 pb-5 pt-4" data-testid="github-app-details">
       {fromFlags && <Callout>{t.githubApp.flagsBody}</Callout>}
       {s.needs_url_update && !fromFlags && (
         <Callout tone="warn" title={t.githubApp.needsUpdateTitle}>
@@ -801,7 +802,7 @@ export function PlatformGitHubSection({ org, returned }: { org: string; returned
   return (
     <Card data-testid="github-app-card">
       <CardHeader
-        className="px-5 pt-5"
+        className="pt-5"
         title={
           <span className="inline-flex items-center gap-2">
             <GitHubMark className="size-4" />
@@ -813,7 +814,7 @@ export function PlatformGitHubSection({ org, returned }: { org: string; returned
         description={t.githubApp.subtitle}
       />
       {returned && (
-        <div className="px-5 pt-4">
+        <div className="pt-4">
           {returned.github_app === 'created' ? (
             <Callout tone="ok" title={t.githubApp.createdTitle}>
               {t.githubApp.createdBody}
@@ -826,7 +827,9 @@ export function PlatformGitHubSection({ org, returned }: { org: string; returned
         </div>
       )}
       {status.isPending ? (
-        <SettingsSkeleton embedded />
+        <div className="px-5">
+          <SettingsSkeleton embedded />
+        </div>
       ) : unavailable ? (
         <div className="p-5">
           <Callout>{t.githubApp.errorReasons.unavailable}</Callout>

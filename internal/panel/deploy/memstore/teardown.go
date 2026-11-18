@@ -59,7 +59,9 @@ func (s *Store) cascadeServiceLocked(id string) {
 		delete(s.deployments, did)
 		delete(s.events, did)
 		delete(s.buildLogs, did)
+		delete(s.scale.approvals, did)
 	}
+	s.scale.dropService(id)
 	for iid, i := range s.instances {
 		if i.ServiceID == id {
 			inst[iid] = true

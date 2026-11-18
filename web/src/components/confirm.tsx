@@ -9,15 +9,21 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   body,
+  children,
   confirmLabel,
   danger,
   loading,
+  confirmDisabled,
   onConfirm,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
   title: React.ReactNode
   body?: React.ReactNode
+  /** Below the description (form fields, notices). */
+  children?: React.ReactNode
+  /** Keeps the confirm button disabled (e.g. a required reason is missing). */
+  confirmDisabled?: boolean
   confirmLabel?: React.ReactNode
   danger?: boolean
   loading?: boolean
@@ -41,12 +47,14 @@ export function ConfirmDialog({
         footer={
           <>
             <Button ref={cancel} disabled={loading} onClick={() => { if (!loading) onOpenChange(false) }}>{t.common.cancel}</Button>
-            <Button ref={confirm} variant={danger ? 'danger' : 'primary'} loading={loading} onClick={() => { if (!loading) onConfirm() }}>
+            <Button ref={confirm} variant={danger ? 'danger' : 'primary'} loading={loading} disabled={confirmDisabled} onClick={() => { if (!loading && !confirmDisabled) onConfirm() }}>
               {confirmLabel ?? t.common.confirm}
             </Button>
           </>
         }
-      />
+      >
+        {children}
+      </DialogContent>
     </Dialog>
   )
 }

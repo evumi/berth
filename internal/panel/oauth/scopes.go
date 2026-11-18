@@ -25,15 +25,19 @@ type Scope struct {
 }
 
 const (
-	ScopeAccountRead       = "account:read"
-	ScopeOrgRead           = "org:read"
-	ScopeOrgAdmin          = "org:admin"
-	ScopeProjectsRead      = "projects:read"
-	ScopeProjectsWrite     = "projects:write"
-	ScopeProjectsDelete    = "projects:delete"
-	ScopeServicesRead      = "services:read"
-	ScopeServicesWrite     = "services:write"
-	ScopeDeploy            = "deploy"
+	ScopeAccountRead    = "account:read"
+	ScopeOrgRead        = "org:read"
+	ScopeOrgAdmin       = "org:admin"
+	ScopeProjectsRead   = "projects:read"
+	ScopeProjectsWrite  = "projects:write"
+	ScopeProjectsDelete = "projects:delete"
+	ScopeServicesRead   = "services:read"
+	ScopeServicesWrite  = "services:write"
+	ScopeDeploy         = "deploy"
+	// ScopeDeployApprove approves or rejects releases held by a release policy and releases
+	// past one. It is never pre-selected, so a token that can deploy cannot approve its own
+	// release unless its user chose to let it.
+	ScopeDeployApprove     = "deploy:approve"
 	ScopeLogsRead          = "logs:read"
 	ScopePreviewsAccess    = "previews:access"
 	ScopeVariablesRead     = "variables:read"
@@ -60,6 +64,7 @@ var Catalog = []Scope{
 	{Name: ScopeServicesRead, Default: true, ReadOnly: true},
 	{Name: ScopeServicesWrite, Default: true},
 	{Name: ScopeDeploy, Default: true},
+	{Name: ScopeDeployApprove},
 	{Name: ScopeLogsRead, Default: true, ReadOnly: true},
 	{Name: ScopePreviewsAccess, Default: true, ReadOnly: true},
 	{Name: ScopeVariablesRead, Default: true, ReadOnly: true},

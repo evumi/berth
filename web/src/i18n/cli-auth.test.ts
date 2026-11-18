@@ -4,7 +4,7 @@ import { cliAuthEn, cliAuthZh } from './cli-auth'
 // The Go catalog (internal/panel/oauth/scopes.go) in consent-page order.
 const CATALOG = [
   'account:read', 'org:read', 'org:admin', 'projects:read', 'projects:write', 'projects:delete', 'services:read',
-  'services:write', 'deploy', 'logs:read', 'previews:access', 'variables:read', 'variables:write', 'capabilities:read',
+  'services:write', 'deploy', 'deploy:approve', 'logs:read', 'previews:access', 'variables:read', 'variables:write', 'capabilities:read',
   'capabilities:write', 'capabilities:reset', 'api_tokens:write', 'secrets:reveal', 'databases:read', 'databases:query',
   'terminal', 'platform:admin',
 ]

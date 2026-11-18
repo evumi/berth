@@ -35,7 +35,7 @@ func (o *orgStore) newestDeployments(projectID string, live bool) []core.Deploym
 	}
 	out := make([]core.Deployment, 0, len(best))
 	for _, d := range best {
-		out = append(out, *d)
+		out = append(out, view(d))
 	}
 	sort.Slice(out, func(a, b int) bool {
 		if out[a].ServiceID != out[b].ServiceID {

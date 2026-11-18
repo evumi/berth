@@ -102,7 +102,7 @@ function NotificationsPage() {
       {section === 'channels' && <>
       <Card>
         <CardHeader
-          className="px-5 pt-5"
+          className="pt-5"
           title={t.notify.title}
           description={t.notify.subtitle}
           actions={
@@ -137,7 +137,7 @@ function NotificationsPage() {
             {items.map((c) => {
               const Icon = KIND_ICON[c.kind]
               return (
-                <li key={c.id} className="flex items-start gap-3 px-5 py-4">
+                <li key={c.id} className="flex items-start gap-3 py-4">
                   <Tile sm>
                     <Icon />
                   </Tile>
@@ -181,8 +181,8 @@ function NotificationsPage() {
         )}
       </Card>
       <Card>
-        <CardHeader className="px-5 pt-5" title={t.notify.language} description={t.notify.languageHint} />
-        <div className="px-5 pb-5 pt-3">
+        <CardHeader className="pt-5" title={t.notify.language} description={t.notify.languageHint} />
+        <div className="pb-5 pt-3">
           <Segmented
             value={data.language}
             onChange={(language) =>
@@ -198,7 +198,7 @@ function NotificationsPage() {
             className={cn(!isOwner && 'pointer-events-none opacity-60')}
           />
         </div>
-        <CardFooter className="min-h-14 justify-start rounded-b-lg bg-fill-weak px-5 py-3">
+        <CardFooter className="min-h-14 justify-start py-3">
           <span className="font-desc text-sm text-description">{t.orgSettings.terminalFooter}</span>
         </CardFooter>
       </Card>

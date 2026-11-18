@@ -507,7 +507,9 @@ type WebhookPayload struct {
 	// Alert rule events only.
 	State      string `json:"state,omitempty"`
 	IncidentID string `json:"incident_id,omitempty"`
-	RuleID     string `json:"rule_id,omitempty"`
+	// Phase of a deployment.release_control event (messages.go ReleasePhases).
+	Phase  string `json:"phase,omitempty"`
+	RuleID string `json:"rule_id,omitempty"`
 	// Pointers so an alert event always carries them, including a real 0.
 	Value     *float64  `json:"value,omitempty"`
 	Threshold *float64  `json:"threshold,omitempty"`
@@ -533,7 +535,7 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		now := n.cfg.Now().UTC()
 		p := WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
 			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, State: e.State, IncidentID: e.IncidentID,
-			RuleID: e.RuleID, Title: title, Message: text, At: now, Test: e.Test}
+			RuleID: e.RuleID, Phase: e.Phase, Title: title, Message: text, At: now, Test: e.Test}
 		if e.State != "" { // alert rule events
 			p.Value, p.Threshold = &e.Value, &e.Threshold
 		}

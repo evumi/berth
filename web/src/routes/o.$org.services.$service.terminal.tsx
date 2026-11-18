@@ -7,6 +7,7 @@ import { Link2Off, Lock, Plug, RotateCw, ServerOff, SquareTerminal } from 'lucid
 import { q } from '@/lib/queries'
 import { canUseTerminal, openTerminal, type Shell, type TerminalErrorCode, type TerminalSession } from '@/lib/terminal'
 import { loadTerminalCore } from '@/lib/terminal-core'
+import { type CursorKeeper, keepCursor } from '@/lib/terminal-cursor'
 import { useResolvedTheme } from '@/lib/theme'
 import type { ServiceInstance } from '@/lib/types'
 import { cn, shortId } from '@/lib/utils'
@@ -66,6 +67,10 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
   const [error, setError] = React.useState<TerminalErrorCode | null>(null)
   const [shellName, setShellName] = React.useState('')
   const [size, setSize] = React.useState<{ cols: number; rows: number } | null>(null)
+  // The size the core starts with: the box's, measured when a session is opened.
+  const [initialSize, setInitialSize] = React.useState({ cols: 80, rows: 24 })
+  const printFirst = React.useRef<(() => void) | null>(null)
+  const printTimer = React.useRef(0)
   const session = React.useRef<TerminalSession | null>(null)
   const term = React.useRef<TerminalHandle | null>(null)
   const termReady = React.useRef(false)
@@ -93,10 +98,44 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
   }, [scheme])
 
   const stop = React.useCallback(() => {
+    clearTimeout(printTimer.current)
     session.current?.close()
     session.current = null
   }, [])
   React.useEffect(() => stop, [stop])
+
+  // The cursor is kept through a resize (lib/terminal-cursor). The mark has to be taken before
+  // the terminal resizes its grid, so this observer is created first: observers of one element
+  // are notified in the order they were made, and the terminal makes its own when it mounts.
+  const keeper = React.useRef<CursorKeeper | null>(null)
+  React.useEffect(() => {
+    keeper.current = core && core !== 'builtin' ? keepCursor(core) : null
+    return () => {
+      keeper.current?.forget()
+      keeper.current = null
+    }
+  }, [core])
+  // The box is not there while the instances load, so the observer follows the element.
+  const [boxEl, setBoxEl] = React.useState<HTMLDivElement | null>(null)
+  React.useEffect(() => {
+    if (!boxEl) return
+    let forget = 0
+    const observer = new ResizeObserver(() => {
+      if (!termReady.current) return
+      const k = keeper.current
+      k?.mark()
+      // The terminal resizes its grid in this same round of observers, or not at all (a few
+      // pixels change nothing). A mark it did not use must not wait for some later resize: the
+      // cursor will have moved on by then.
+      clearTimeout(forget)
+      forget = window.setTimeout(() => k?.forget(), 0)
+    })
+    observer.observe(boxEl)
+    return () => {
+      clearTimeout(forget)
+      observer.disconnect()
+    }
+  }, [boxEl])
 
   function connect() {
     if (!instance) return
@@ -111,6 +150,8 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
     setSize(null)
     setCore(null)
     termReady.current = false
+    clearTimeout(printTimer.current)
+    printFirst.current = null
     pending.current = []
     // Fetch the emulator while the socket handshakes; only the latest attempt keeps its core.
     coreAttempt.current = n
@@ -124,7 +165,9 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
         if (coreAttempt.current === n) setCore('builtin')
       },
     )
-    const s = openTerminal(org, instance.id, { ...estimateSize(box.current), shell }, {
+    const guess = estimateSize(box.current)
+    setInitialSize(guess)
+    const s = openTerminal(org, instance.id, { ...guess, shell }, {
       onReady: (sh) => {
         if (session.current !== s) return
         setShellName(sh)
@@ -232,19 +275,29 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
         </div>
       </div>
 
-      <div className="overflow-hidden rounded-lg border border-border-light bg-[var(--tty-bg)] text-[var(--tty-fg)] shadow-card dark:border-term-border">
-        <div className="flex h-10 items-center justify-between gap-3 border-b border-[color-mix(in_oklab,var(--tty-fg)_12%,transparent)] bg-[color-mix(in_oklab,var(--tty-fg)_3%,var(--tty-bg))] px-3.5 font-mono text-xs text-[var(--tty-8)]">
-          <span className="inline-flex min-w-0 items-center gap-2 text-[var(--tty-fg)]" data-testid="terminal-status">
-            <Dot tone={tone} pulse={phase === 'connecting'} />
-            <span className="truncate">
-              {status}
-              {shown && phase !== 'idle' ? ` · ${shortId(shown.id)}` : ''}
-              {shellName && mounted ? ` · ${shellName}` : ''}
+      {/* The terminal sits in the page as a recessed panel: a hairline, no shadow, no tinted bars.
+          Before the first session it is an empty well; the status line appears with a session. */}
+      <div className={cn('overflow-hidden rounded-xl border border-border-light text-[var(--tty-fg)] dark:border-term-border', phase === 'idle' ? 'bg-fill-weak' : 'bg-[var(--tty-bg)]')}>
+        {phase !== 'idle' && (
+          <div className="flex h-10 items-center justify-between gap-3 border-b border-border-light px-3.5 font-mono text-xs text-[var(--tty-8)] dark:border-term-border">
+            <span className="inline-flex min-w-0 items-center gap-2 text-[var(--tty-fg)]" data-testid="terminal-status">
+              <Dot tone={tone} pulse={phase === 'connecting'} />
+              <span className="truncate">
+                {status}
+                {shown ? ` · ${shortId(shown.id)}` : ''}
+                {shellName && mounted ? ` · ${shellName}` : ''}
+              </span>
             </span>
-          </span>
-          {size && mounted && <span className="shrink-0 tabular-nums">{`${size.cols}×${size.rows}`}</span>}
-        </div>
-        <div ref={box} className="relative h-[min(64vh,600px)] min-h-72">
+            {size && mounted && <span className="shrink-0 tabular-nums">{`${size.cols}×${size.rows}`}</span>}
+          </div>
+        )}
+        <div
+          ref={(el) => {
+            box.current = el
+            setBoxEl(el)
+          }}
+          className="relative h-[min(64vh,600px)] min-h-72"
+        >
           {showTerm && (
             <Terminal
               key={attempt}
@@ -254,18 +307,39 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
               cursorBlink
               className="berth-tty"
               aria-label={t.service.tabs.terminal}
+              cols={initialSize.cols}
+              rows={initialSize.rows}
               onReady={(wt) => {
-                termReady.current = true
-                // Kept, not drained: a remount (React dev mounts twice) re-initializes the shared
-                // core, and the new instance must replay what the session printed before it.
-                for (const p of pending.current) wt.write(p)
-                setSize({ cols: wt.cols, rows: wt.rows })
-                session.current?.resize(wt.cols, wt.rows)
-                wt.focus()
+                // The widget fits itself to its box right after it reports ready. Output printed
+                // before that fit is reflowed by it, and when the box is narrower than the size
+                // the core started with, libghostty leaves the cursor on the wrong column: typed
+                // text then lands on top of the prompt. So the core starts at the box's size and
+                // the session's first output is printed only once the fit has happened.
+                let printed = false
+                const print = () => {
+                  if (printed) return
+                  printed = true
+                  termReady.current = true
+                  // Kept, not drained: a remount (React dev mounts twice) re-initializes the
+                  // shared core, and the new instance must replay what the session printed.
+                  for (const p of pending.current) wt.write(p)
+                  setSize({ cols: wt.cols, rows: wt.rows })
+                  session.current?.resize(wt.cols, wt.rows)
+                  wt.focus()
+                }
+                printFirst.current = print
+                // No fit follows when the first guess was already right. A timer, not a frame
+                // callback: a tab in the background gets no frames. It belongs to this session:
+                // a reconnect clears it, or it would mark the next one ready before it is.
+                clearTimeout(printTimer.current)
+                printTimer.current = window.setTimeout(print, 60)
               }}
               onResize={(cols, rows) => {
+                const back = keeper.current?.restore(cols, rows)
+                if (back) term.current?.write(back)
                 setSize({ cols, rows })
                 session.current?.resize(cols, rows)
+                printFirst.current?.()
               }}
               onData={(d) => session.current?.send(d)}
             />
@@ -274,10 +348,12 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
             <div className="absolute inset-0 grid place-items-center p-6 text-center">
               {phase === 'error' && error && !mounted ? (
                 <ErrorPanel code={error} onRetry={connect} />
+              ) : phase === 'idle' ? (
+                <EmptyState icon={SquareTerminal} title={t.terminal.idle} body={t.terminal.pickHint} className="p-0" />
               ) : (
-                <p className={cn('max-w-md font-desc text-base text-[var(--tty-8)]')}>
+                <p className="max-w-md font-desc text-base text-[var(--tty-8)]">
                   {/* While the core loads, an ended session says so instead of "connecting". */}
-                  {active ? t.terminal.connecting : mounted ? status : t.terminal.pickHint}
+                  {active ? t.terminal.connecting : status}
                 </p>
               )}
             </div>
@@ -286,7 +362,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
         {mounted && (phase === 'exited' || phase === 'error' || phase === 'closed') && (
           <div
             role="status"
-            className="flex flex-wrap items-center justify-between gap-2 border-t border-[color-mix(in_oklab,var(--tty-fg)_12%,transparent)] bg-[color-mix(in_oklab,var(--tty-fg)_3%,var(--tty-bg))] px-3.5 py-1.5 text-sm"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-border-light px-3.5 py-1.5 text-sm dark:border-term-border"
           >
             <span className={cn('font-mono text-xs', phase === 'error' ? 'text-danger-fg' : 'text-[var(--tty-8)]')} data-testid="terminal-ended">
               {phase === 'exited' && exitCode !== null ? t.terminal.exited(exitCode) : phase === 'error' && error ? t.terminal.errors[error] : t.terminal.closed}

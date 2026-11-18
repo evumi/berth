@@ -11,7 +11,7 @@ type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<
 const CATALOG: CliScope[] = (
   [
     ['account:read', 'dr'], ['org:read', 'dr'], ['org:admin', ''], ['projects:read', 'dr'], ['projects:write', 'd'],
-    ['projects:delete', ''], ['services:read', 'dr'], ['services:write', 'd'], ['deploy', 'd'], ['logs:read', 'dr'],
+    ['projects:delete', ''], ['services:read', 'dr'], ['services:write', 'd'], ['deploy', 'd'], ['deploy:approve', ''], ['logs:read', 'dr'],
     ['previews:access', 'dr'], ['variables:read', 'dr'], ['variables:write', 'd'], ['capabilities:read', 'dr'],
     ['capabilities:write', ''], ['capabilities:reset', ''], ['api_tokens:write', ''], ['secrets:reveal', 'h'],
     ['databases:read', 'h'], ['databases:query', 'hs'], ['terminal', 'hs'], ['platform:admin', 'hp'],

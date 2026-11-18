@@ -295,7 +295,34 @@ export interface Service {
   d2?: boolean
   /** Ordered allow-list of node regions (first preferred); [] is Auto. Responses always carry it. */
   deployment_regions: string[]
+  /** Absent: a fixed replica count. Set: `replicas` is the count the autoscaler chose. */
+  autoscale?: Autoscale | null
   created_at: string
+}
+
+/** Automatic replica scaling (docs: autoscaling). At least one target is set. */
+export interface Autoscale {
+  min: number
+  max: number
+  cpu_percent?: number
+  memory_percent?: number
+  qps_per_replica?: number
+}
+
+/** One change of a service's replica count, by a member or the autoscaler. */
+export interface ScaleEvent {
+  id: string
+  service_id: string
+  environment_id: string
+  deployment_id?: string
+  from: number
+  to: number
+  /** A user id, or "autoscale". */
+  actor: string
+  reason: string
+  /** The autoscaler wanted `to` but could not; `reason` says why. */
+  blocked?: boolean
+  at: string
 }
 
 // ---------- Deployment regions (API.md "Deployment regions") ----------
@@ -512,6 +539,8 @@ export interface ServiceEnvStatus {
   kind: EnvKind
   /** Latest deployment's status; absent when the service was never deployed there. */
   status?: DeployStatus
+  /** The latest deployment is queued and held until someone approves it. */
+  awaiting_approval?: boolean
   deployment_id?: string
   live_deployment_id?: string
   /** Current availability, independent of the last deployment outcome. */
@@ -551,6 +580,8 @@ export type CreateServiceInput = Partial<
     | 'deployment_regions'
   >
 > & {
+  /** An object replaces the setting; null turns automatic scaling off. */
+  autoscale?: Autoscale | null
   name: string
   source: Source
   health?: Partial<HealthCheck>
@@ -601,7 +632,12 @@ export interface Deployment {
   service_id: string
   environment_id: string
   status: DeployStatus
-  trigger: 'manual' | 'push' | 'pr' | 'rollback' | 'config' | string
+  trigger: 'manual' | 'push' | 'pr' | 'rollback' | 'config' | 'scale' | string
+  /** Waiting for approvals (status stays `queued`). */
+  awaiting_approval?: boolean
+  awaiting_since?: string
+  /** An owner released past the freeze or the approvals, with this reason. */
+  override_reason?: string
   commit_sha?: string
   commit_message?: string
   image?: string
@@ -1357,6 +1393,7 @@ export type ChatChannelKind = 'discord' | 'feishu' | 'dingtalk' | 'wecom'
 export const NOTIFY_EVENTS = [
   'deployment.failed',
   'deployment.live',
+  'deployment.release_control',
   'container.crash_loop',
   'container.oom',
   'service.health_failing',
@@ -2517,4 +2554,76 @@ export interface OrgVariableWrite {
 
 export interface InheritedVariable extends OrgVariable {
   overridden_by?: 'service' | 'environment'
+}
+
+// ---------- Release controls ----------
+
+export type FreezeKind = 'once' | 'weekly'
+
+export interface FreezeWindow {
+  name: string
+  kind: FreezeKind
+  /** kind once: RFC3339 instants. */
+  start?: string
+  end?: string
+  /** kind weekly: days 0 = Sunday .. 6, times "HH:MM" in `timezone` (an IANA zone). The API omits a day 0. */
+  start_day?: number
+  start_time?: string
+  end_day?: number
+  end_time?: string
+  timezone?: string
+}
+
+export interface ReleasePolicy {
+  project_id?: string
+  deployers: 'member' | 'owner'
+  required_approvals: number
+  approvers: 'owner' | 'member'
+  /** Default false: whoever may approve can approve their own release. */
+  forbid_self_approval: boolean
+  rollback_needs_approval: boolean
+  approval_timeout_hours: number
+  freezes: FreezeWindow[]
+  updated_by?: string
+  updated_at: string
+}
+
+/** What a PUT sends: only the settable fields. The server owns the stamps and the scope ids. */
+export type ReleasePolicyBody = Pick<
+  ReleasePolicy,
+  'deployers' | 'required_approvals' | 'approvers' | 'forbid_self_approval' | 'rollback_needs_approval' | 'approval_timeout_hours' | 'freezes'
+>
+
+export interface FrozenState {
+  name: string
+  until: string
+}
+
+export interface OrgReleasePolicyView {
+  policy: ReleasePolicy | null
+  frozen: FrozenState | null
+}
+
+export interface ProjectReleasePolicyView {
+  policy: ReleasePolicy | null
+  effective: ReleasePolicy | null
+  source: 'project' | 'org' | 'none'
+  frozen: FrozenState | null
+}
+
+export interface Approval {
+  user_id: string
+  user_name?: string
+  decision: 'approved' | 'rejected'
+  comment?: string
+  at: string
+}
+
+export interface ApprovalsView {
+  required: number
+  approved: number
+  approvals: Approval[]
+  can_approve: boolean
+  /** Why the current user cannot decide. */
+  reason?: string
 }

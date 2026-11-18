@@ -1,13 +1,17 @@
-import { Suspense } from 'react'
+import { Suspense, useState } from 'react'
 import { Link, Outlet, createFileRoute, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { ArrowLeft, ArrowUpRight, Braces, Layers, Rocket } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
+import { envStatusKey } from '@/lib/release'
 import { useT } from '@/i18n'
-import { PageSkeleton, can, toastError, useOrgRole } from '@/components/shell'
+import { useReleaseText } from '@/i18n/release'
+import { PageSkeleton, can, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { parseStatusGroup } from '@/components/deployment'
+import { ConfirmDialog } from '@/components/confirm'
+import { FrozenBanner, ReleaseNotice, releaseToast, useReleaseGate } from '@/components/release'
 import { useServiceEnv } from '@/components/service-ctx'
 import { PreviewBanner, envLabel, pullRequestUrl } from '@/components/preview'
 import { DeployStatusBadge } from '@/components/common'
@@ -49,6 +53,7 @@ export const Route = createFileRoute('/o/$org/services/$service')({
 
 function ServiceLayout() {
   const t = useT()
+  const rr = useReleaseText()
   const w = useWorkerText()
   const { org, service } = Route.useParams()
   const search = Route.useSearch()
@@ -72,10 +77,15 @@ function ServiceLayout() {
 
   const production = useQuery({ queryKey: qk.production(org, svc.id), queryFn: () => api.production(org, svc.id), enabled: svc.source.type === 'git' && env.kind === 'production', refetchInterval: 30_000 })
   const pendingSHA = env.kind === 'production' ? production.data?.pending_sha : undefined
+  // The release policy governs production only; an owner may release past a freeze with a reason.
+  const gate = useReleaseGate(org, svc.project_id, env.kind === 'production' && !isWorker && can(role, 'member'))
+  const [overrideOpen, setOverrideOpen] = useState(false)
   const deploy = useMutation({
-    mutationFn: () => api.deploy(org, svc.id, { environment_id: env.id, mode: 'rebuild', ...(pendingSHA ? { ref: pendingSHA } : {}) }),
+    mutationFn: (override?: string) => api.deploy(org, svc.id, { environment_id: env.id, mode: 'rebuild', ...(pendingSHA ? { ref: pendingSHA } : {}), ...(override ? { override_reason: override } : {}) }),
     onSuccess: (d) => {
-      toast(t.deployments.deployOk)
+      setOverrideOpen(false)
+      toast(d.awaiting_approval ? t.status.awaiting_approval : t.deployments.deployOk)
+      void qc.invalidateQueries({ queryKey: qk.pendingApprovals(org) })
       void qc.invalidateQueries({ queryKey: qk.production(org, svc.id) })
       void qc.invalidateQueries({ queryKey: qk.deployments(org, svc.id, env.id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
@@ -87,7 +97,11 @@ function ServiceLayout() {
     },
     onError: (e) => {
       // "unavailable" gets a lasting explanation below the header instead of a toast.
-      if (!(e instanceof ApiError && e.code === 'unavailable')) toastError(t, e)
+      if (gate.owner && gate.refuse(e)) {
+        setOverrideOpen(true)
+        return
+      }
+      if (!(e instanceof ApiError && e.code === 'unavailable')) releaseToast(t, e)
     },
   })
   const deployUnavailable = deploy.error instanceof ApiError && deploy.error.code === 'unavailable'
@@ -105,13 +119,15 @@ function ServiceLayout() {
         <ArrowLeft className="size-4 shrink-0" />
         <span className="truncate">{project.name}</span>
       </Link>
-      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+      {/* The row follows the room the page has (the sidebar takes some of the window), not the
+          window: the actions sit beside the title only when both fit. */}
+      <div className="flex flex-col gap-4 @2xl:flex-row @2xl:items-center @2xl:justify-between">
         <div className="flex min-w-0 flex-1 items-center gap-3.5">
           <SourceIcon service={svc} className="size-11 rounded-full bg-surface shadow-xs [&_svg]:size-5" />
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
               <h1 className="min-w-0 truncate text-3xl font-medium tracking-[-0.02em] text-title max-sm:text-2xl">{svc.name}</h1>
-              <DeployStatusBadge runtimeStatus={st?.runtime_status} status={st?.status ?? 'none'} />
+              <DeployStatusBadge runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               <SourceLine source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
@@ -169,7 +185,7 @@ function ServiceLayout() {
                 </Link>
               </Button>
             ) : can(role, 'member') && (
-              <Button variant="primary" loading={deploy.isPending} onClick={() => deploy.mutate()} disabled={env.status === 'pending_approval'}>
+              <Button variant="primary" loading={deploy.isPending && !overrideOpen} onClick={() => (gate.owner && gate.frozen ? setOverrideOpen(true) : deploy.mutate(undefined))} disabled={env.status === 'pending_approval'}>
                 {!deploy.isPending && <Rocket />}
                 {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : svc.source.type === 'git' && st?.status ? t.remoteBuild.rebuild : t.service.deploy}
               </Button>
@@ -188,6 +204,18 @@ function ServiceLayout() {
           services={list?.items}
         />
       )}
+      {gate.frozen && !onDeploymentDetail && <FrozenBanner frozen={gate.frozen} />}
+      <ConfirmDialog
+        open={overrideOpen}
+        onOpenChange={setOverrideOpen}
+        title={rr.gate.overrideTitle}
+        confirmLabel={rr.gate.overrideConfirm}
+        confirmDisabled={!gate.ready}
+        loading={deploy.isPending}
+        onConfirm={() => deploy.mutate(gate.override || undefined)}
+      >
+        <ReleaseNotice gate={gate} />
+      </ConfirmDialog>
       {deployUnavailable && (
         <div role="alert">
           <Callout

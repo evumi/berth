@@ -702,6 +702,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
 	hooks.Admission = moeMgr.Admit
+	releaseHooks(&hooks, data.notify) // scale.go: release policy gate
 	// Drained database proxies: re-push the gateways and KV/queue entries that pointed at them.
 	hooks.DatabaseBackendsChanged = func(orgID string, svc core.Service, env core.Environment) {
 		data.dbs.BackendsChanged(orgID, svc, env)
@@ -804,6 +805,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
 	orch.SetStatusHook(feedback)
+	// ---- autoscaling and release controls (scale.go) ----
+	autoscaler := newAutoscaler(db, reg, orch, log)
+	approvals := approvalSweeper(db, orch, data.notify, log)
+	// ---- end autoscaling and release controls ----
 	// ---- runtime log history and log drains (owner: logs) ----
 	if err := c.logs.check(); err != nil {
 		return err
@@ -971,7 +976,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		DefaultIdleHours: c.gh.previewIdleHours, DefaultMaxPreviews: c.gh.maxPreviews,
 		Log: log.With("component", "previews"),
 	}, previews.Deps{Store: db, Deploys: orch, Stopper: orch, Routes: orch, Certs: certReq, Secrets: box,
-		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, queues: capMgr, storage: storageMgr, cron: cronMgr}})
+		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, queues: capMgr, storage: storageMgr, cron: cronMgr},
+		ReleaseFrozen: releaseFrozen(data.notify, log)})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
 	if remoteBuilds != nil {
 		webhook.WorkflowRuns = remoteBuilds
@@ -1002,6 +1008,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
+		Scaler: orch, Releases: data.notify,
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
@@ -1108,6 +1115,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go storageMgr.Run(ctx)
 	go func() { _ = cronMgr.Run(ctx) }()
 	go alertMgr.Run(ctx)
+	go autoscaler.Run(ctx)
+	go approvals.Run(ctx)
 	go uptimeMgr.Run(ctx)
 	if certMgr != nil {
 		go func() { errc <- certMgr.Run(ctx) }()

@@ -15,6 +15,8 @@ export function Section({ className, ...props }: React.HTMLAttributes<HTMLElemen
   )
 }
 
+// A card has no outline, so its header, body and footer carry no side padding and no tint of their
+// own: everything in a section starts on the page's left edge and ends on its right edge.
 export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
@@ -24,6 +26,8 @@ export function Card({ className, ...props }: React.HTMLAttributes<HTMLDivElemen
   )
 }
 
+const FLUSH = 'px-0'
+
 export function CardHeader({
   title,
   description,
@@ -31,20 +35,25 @@ export function CardHeader({
   icon,
   className,
 }: {
-  title: React.ReactNode
+  /** Left out when a tab or the page header already names the section: say it once. */
+  title?: React.ReactNode
   description?: React.ReactNode
   actions?: React.ReactNode
   icon?: React.ReactNode
   className?: string
 }) {
   return (
-    <div className={cn('flex min-h-12 flex-wrap items-start justify-between gap-x-3 gap-y-2 px-4 pt-3.5', className)}>
-      <div className="flex min-w-0 items-start gap-2">
-        {icon && <span className="mt-[3px] shrink-0 text-description [&_svg]:size-4">{icon}</span>}
-        <div className="min-w-0">
-          <h3 className="text-md font-medium text-title">{title}</h3>
-          {description && <p className="mt-0.5 font-desc text-sm text-description">{description}</p>}
-        </div>
+    <div className={cn('flex min-h-12 flex-wrap items-center justify-between gap-x-3 gap-y-2 pt-3.5', className, FLUSH)}>
+      {/* One left edge: the description starts under the icon, where the body below starts,
+          not under the title. */}
+      <div className="min-w-0">
+        {title && (
+          <h3 className="flex min-w-0 items-center gap-2 text-md font-medium text-title">
+            {icon && <span className="shrink-0 text-description [&_svg]:size-4">{icon}</span>}
+            <span className="min-w-0">{title}</span>
+          </h3>
+        )}
+        {description && <p className={cn('text-pretty font-desc text-sm text-description', title && 'mt-1')}>{description}</p>}
       </div>
       {actions && <div className="flex shrink-0 flex-wrap items-center gap-1.5">{actions}</div>}
     </div>
@@ -52,13 +61,13 @@ export function CardHeader({
 }
 
 export function CardBody({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
-  return <div className={cn('px-4 pb-4 pt-3', className)} {...props} />
+  return <div className={cn('pb-4 pt-3', className, FLUSH)} {...props} />
 }
 
 export function CardFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
   return (
     <div
-      className={cn('flex flex-wrap items-center justify-end gap-2 border-t border-border-light px-4 py-2.5', className)}
+      className={cn('flex flex-wrap items-center justify-end gap-2 border-t border-border-light py-2.5', className, FLUSH, 'rounded-none bg-transparent')}
       {...props}
     />
   )

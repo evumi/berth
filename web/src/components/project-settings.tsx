@@ -18,11 +18,13 @@ import { Card, CardBody, CardHeader } from './ui/card'
 import { Skeleton } from './ui/feedback'
 import { Switch } from './ui/menu'
 
-// Settings sections, like the org settings: a bordered card with a title and a description, the
-// fields, and an optional footer bar with a hint on the left and the action on the right.
-export const SEC_HEAD = 'px-5 pt-5 max-sm:px-4 max-sm:pt-4'
-export const SEC_BODY = 'px-5 pb-5 max-sm:px-4 max-sm:pb-4'
-export const SEC_FOOT = 'min-h-14 justify-between border-0 bg-transparent px-5 py-3 max-sm:px-4'
+// Settings sections: a title and a description, the fields, and an optional footer bar with a
+// hint on the left and the action on the right.
+// The page sets the 32px between sections, so a section adds no padding above its title or
+// below its last row.
+export const SEC_HEAD = 'min-h-0 pt-0 [&_h3]:text-lg'
+export const SEC_BODY = 'pb-0 pt-4'
+export const SEC_FOOT = 'mt-5 justify-between pb-0 pt-4'
 
 /** Optimistic project PATCH: the cache flips at once and rolls back on error. */
 export function useProjectPatch(org: string, project: string) {

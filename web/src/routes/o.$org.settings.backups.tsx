@@ -97,7 +97,7 @@ function BackupTargetPage() {
       >
         <Card>
           <CardHeader
-            className="px-5 pt-5"
+            className="pt-5"
             title={
               <span className="inline-flex flex-wrap items-center gap-2">
                 {t.backupTarget.title}
@@ -106,7 +106,7 @@ function BackupTargetPage() {
             }
             description={t.backupTarget.subtitle}
           />
-          <CardBody className="grid gap-4 px-5 pb-5 pt-4 sm:grid-cols-2">
+          <CardBody className="grid gap-4 pb-5 pt-4 sm:grid-cols-2">
             <Field label={t.backupTarget.endpoint} htmlFor="bt-endpoint" hint={t.backupTarget.endpointHint} error={fieldErr('endpoint')} className="sm:col-span-2">
               <Input id="bt-endpoint" inputMode="url" disabled={!isOwner} value={d.endpoint} onChange={set('endpoint')} placeholder="https://s3.eu-central-1.amazonaws.com" className="font-mono" />
             </Field>
@@ -149,7 +149,7 @@ function BackupTargetPage() {
             )}
           </CardBody>
           {isOwner && (
-            <CardFooter className="min-h-14 justify-between rounded-b-lg bg-fill-weak px-5 py-3">
+            <CardFooter className="min-h-14 justify-between py-3">
               <span className="font-desc text-sm text-description">{loaded ? t.backupTarget.updated(fmtDateTime(lang, loaded.updated_at)) : ''}</span>
               <div className="flex gap-2">
                 {loaded && (
@@ -167,8 +167,8 @@ function BackupTargetPage() {
       </form>
 
       <Card>
-        <CardHeader className="px-5 pt-5" title={t.backups.restoreTitle} description={t.backups.restoreSubtitle} />
-        <CardBody className="px-5 pb-5 pt-4">
+        <CardHeader className="pt-5" title={t.backups.restoreTitle} description={t.backups.restoreSubtitle} />
+        <CardBody className="pb-5 pt-4">
           <RestoreSteps />
         </CardBody>
       </Card>

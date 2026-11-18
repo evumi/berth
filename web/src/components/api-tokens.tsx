@@ -1,23 +1,26 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { KeyRound, ListOrdered, Plus } from 'lucide-react'
+import { ListOrdered, Plus } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { API_TOKEN_EXPIRY, API_TOKEN_NAME_MAX, API_TOKEN_PERMISSIONS, apiTokenState, checkApiTokenForm } from '@/lib/api-tokens'
 import type { ApiToken, ApiTokenPermission } from '@/lib/types'
-import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
+import { errorText, fmtDate, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { envLabel, visibleEnvs } from './preview'
 import { toastError } from './shell'
-import { CopyButton } from './common'
+import { CopyButton, Dot, PageActions } from './common'
 import { ConfirmDialog } from './confirm'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardFooter } from './ui/card'
+import { DataTable, TableSkeleton, columnHelper } from './ui/data-table'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Checkbox, Field, Input, NativeSelect } from './ui/input'
-import { Callout, Skeleton, toast } from './ui/feedback'
-import { SEC_BODY, SEC_FOOT } from './project-settings'
+import { Callout, toast } from './ui/feedback'
+import { SEC_FOOT } from './project-settings'
+
+const col = columnHelper<ApiToken>()
 
 /**
  * The project's API tokens (Cloudflare Queues REST compatibility): list, create (the secret is
@@ -41,79 +44,110 @@ export function ApiTokenSettings({ org, project, canWrite }: { org: string; proj
     onError: (e) => toastError(t, e),
   })
   const items = tokens.data?.items ?? []
+  // One fact per column, so a token can be read across instead of parsed out of a sentence.
+  // Who created it and when is on the name's tooltip: it is rarely what one scans for.
+  const columns = React.useMemo(
+    () => [
+      col.display({
+        id: 'name',
+        header: T.name,
+        cell: ({ row: { original: x } }) => (
+          <div className="min-w-0" title={T.createdBy(x.created_by_email || x.created_by, fmtDateTime(lang, x.created_at))}>
+            <div className="truncate text-base font-medium text-title">{x.name}</div>
+            <code className="font-mono text-xs text-description" title={T.prefix}>
+              {x.prefix}…
+            </code>
+          </div>
+        ),
+      }),
+      col.display({ id: 'environment', header: T.environment, cell: ({ row: { original: x } }) => <Badge tone="outline">{x.environment_name}</Badge> }),
+      col.display({
+        id: 'permissions',
+        header: T.permissions,
+        cell: ({ row: { original: x } }) => <span className="text-body">{x.permissions.map((p) => T.permShort[p]).join(T.listJoin)}</span>,
+      }),
+      col.display({
+        id: 'expires',
+        header: T.expires,
+        cell: ({ row: { original: x } }) =>
+          x.expires_at ? (
+            <span className="whitespace-nowrap tabular-nums text-body" title={fmtDateTime(lang, x.expires_at)}>
+              {fmtDate(lang, x.expires_at)}
+            </span>
+          ) : (
+            <span className="text-description">{T.never}</span>
+          ),
+      }),
+      col.display({
+        id: 'lastUsed',
+        header: T.lastUsedHead,
+        cell: ({ row: { original: x } }) =>
+          x.last_used_at ? (
+            <span className="whitespace-nowrap text-body" title={fmtDateTime(lang, x.last_used_at)}>
+              {relTime(lang, x.last_used_at)}
+            </span>
+          ) : (
+            <span className="text-description">{T.neverUsed}</span>
+          ),
+      }),
+      col.display({
+        id: 'status',
+        header: T.status,
+        cell: ({ row: { original: x } }) => {
+          const st = apiTokenState(x)
+          return (
+            <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-body">
+              <Dot tone={st === 'active' ? 'ok' : 'neutral'} />
+              {T.state[st]}
+            </span>
+          )
+        },
+      }),
+      ...(canWrite
+        ? [
+            col.display({
+              id: 'actions',
+              header: () => <span className="sr-only">{T.actions}</span>,
+              cell: ({ row: { original: x } }) => (
+                <div className="flex justify-end">
+                  <Button size="sm" variant="ghost" onClick={() => setRevoking(x)} aria-label={`${T.revoke} ${x.name}`}>
+                    {T.revoke}
+                  </Button>
+                </div>
+              ),
+            }),
+          ]
+        : []),
+    ],
+    [T, lang, canWrite],
+  )
   return (
     <Card data-testid="api-tokens">
-      <CardBody className={`${SEC_BODY} flex flex-col gap-3 pt-5 max-sm:pt-4`}>
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h3 className="flex items-center gap-1.5 text-base font-medium text-title">
-              <KeyRound className="size-4 text-description" aria-hidden />
-              {T.title}
-            </h3>
-            <p className="mt-0.5 font-desc text-xs text-description">{T.hint}</p>
-          </div>
-          {canWrite && (
-            <Button size="sm" variant="primary" className="shrink-0" onClick={() => setCreating(true)}>
-              <Plus />
-              {T.create}
-            </Button>
-          )}
-        </div>
+      {/* The page header names this page and says what tokens are for; the one action sits in it. */}
+      {canWrite && (
+        <PageActions>
+          <Button variant="primary" onClick={() => setCreating(true)}>
+            <Plus />
+            {T.create}
+          </Button>
+        </PageActions>
+      )}
+      <CardBody className="flex flex-col gap-4 py-0">
         {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
         {tokens.isPending ? (
-          <div className="flex flex-col gap-2 rounded-lg border border-border-light p-3">
-            <Skeleton className="h-4 w-48" />
-            <Skeleton className="h-4 w-32" />
-          </div>
+          <TableSkeleton rows={3} cols={6} />
         ) : items.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{T.empty}</p>
+          <p className="font-desc text-sm text-description">{T.empty}</p>
         ) : (
-          <ul aria-label={T.listTitle} className="divide-y divide-border-light">
-            {items.map((x) => {
-              const st = apiTokenState(x)
-              return (
-                <li key={x.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-2.5" data-testid="api-token-row">
-                  <div className="min-w-0 flex-1 max-sm:basis-full">
-                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <span className="truncate text-base font-medium text-title">{x.name}</span>
-                      <Badge tone="outline">{x.environment_name}</Badge>
-                      {x.permissions.map((p) => (
-                        <Badge key={p} tone="accent">
-                          {T.permShort[p]}
-                        </Badge>
-                      ))}
-                    </div>
-                    <div className="mt-0.5 font-desc text-xs text-description [overflow-wrap:anywhere]">
-                      <code className="font-mono text-title" title={T.prefix}>
-                        {x.prefix}…
-                      </code>
-                      {' · '}
-                      {T.createdBy(x.created_by_email || x.created_by, relTime(lang, x.created_at))}
-                      {' · '}
-                      {!x.expires_at ? (
-                        T.never
-                      ) : (
-                        <span title={fmtDateTime(lang, x.expires_at)} className="whitespace-nowrap">
-                          {st === 'active' ? T.expiresIn(relTime(lang, x.expires_at)) : T.expiredAt(fmtDateTime(lang, x.expires_at))}
-                        </span>
-                      )}
-                      {' · '}
-                      {x.last_used_at ? <span title={fmtDateTime(lang, x.last_used_at)}>{T.lastUsed(relTime(lang, x.last_used_at))}</span> : T.neverUsed}
-                    </div>
-                  </div>
-                  <Badge tone={st === 'active' ? 'ok' : 'outline'}>{T.state[st]}</Badge>
-                  {canWrite && (
-                    <Button size="sm" variant="outline" onClick={() => setRevoking(x)} aria-label={`${T.revoke} ${x.name}`}>
-                      {T.revoke}
-                    </Button>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
+          <DataTable
+            columns={columns}
+            data={items}
+            getRowId={(x) => x.id}
+            meta={{ actions: { className: 'w-0' }, lastUsed: { hideOnMobile: true }, permissions: { hideOnMobile: true }, expires: { hideOnMobile: true } }}
+          />
         )}
       </CardBody>
-      <CardFooter className={SEC_FOOT}>
+      <CardFooter className={`${SEC_FOOT} mt-4`}>
         <span className="min-w-0 font-desc text-sm text-description">{T.usageHint}</span>
         <Button size="sm" variant="outline" className="shrink-0" asChild>
           <Link to="/o/$org/projects/$project/queues" params={{ org, project }}>

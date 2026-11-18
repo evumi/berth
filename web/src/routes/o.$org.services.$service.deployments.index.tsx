@@ -7,6 +7,8 @@ import { q, qk, serviceStatusFor } from '@/lib/queries'
 import type { DeployStatus, Deployment, List } from '@/lib/types'
 import { foldHead } from '@/lib/pages'
 import { useT } from '@/i18n'
+import { useReleaseText } from '@/i18n/release'
+import { isScale } from '@/lib/release'
 import { can, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ErrorState } from '@/components/common'
@@ -16,7 +18,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { TableSkeleton } from '@/components/ui/data-table'
 import { EmptyState } from '@/components/ui/feedback'
-import { NativeSelect } from '@/components/ui/input'
+import { Checkbox, NativeSelect } from '@/components/ui/input'
 import { useWorkerText } from '@/components/worker/text'
 
 // The filters live in the URL: ?env (the layout's environment, which the header picker sets;
@@ -35,8 +37,11 @@ const ACTIVE: readonly DeployStatus[] = STATUS_GROUPS.active
 
 function DeploymentsList() {
   const t = useT()
+  const rt = useReleaseText().dep
   const w = useWorkerText()
   const { org, svc, envs } = useServiceEnv()
+  // Scale bookkeeping would crowd out the releases people look for; it is one click away.
+  const [showScale, setShowScale] = React.useState(false)
   // Deployments of closed previews stay listed; label them from the full environment list.
   const allEnvs = useQuery(q.environments(org, svc.project_id)).data?.items ?? envs
   const role = useOrgRole(org)
@@ -99,7 +104,9 @@ function DeploymentsList() {
     // Re-armed per list (key), and paused while the list itself is being fetched.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [polling, fetching, keyStr])
-  const items = pages.data?.pages.flatMap((p) => p.items) ?? []
+  const all = pages.data?.pages.flatMap((p) => p.items) ?? []
+  const items = showScale ? all : all.filter((d) => !isScale(d))
+  const hasScale = all.some(isScale)
   // Which deployment serves each environment: the service summary knows, whatever page it is on.
   const summaries = useQuery(q.services(org, svc.project_id))
   const summary = summaries.data?.items.find((x) => x.id === svc.id)
@@ -111,7 +118,8 @@ function DeploymentsList() {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+      {/* Like the service header: the filters sit beside the title only when the page has room. */}
+      <div className="flex flex-col gap-3 @2xl:flex-row @2xl:items-end @2xl:justify-between">
         <div className="min-w-0">
           <h2 className="text-xl font-medium text-title">{t.deployments.listTitle}</h2>
           <p className="mt-1 max-w-2xl text-pretty font-desc text-sm text-description">{t.deployments.listSubtitle}</p>
@@ -123,7 +131,7 @@ function DeploymentsList() {
               aria-label={t.deployments.filterEnvironment}
               value={envFilter}
               onChange={(e) => setFilters({ env: e.target.value })}
-              className="min-w-0 flex-1 md:w-44 md:flex-none"
+              className="min-w-0 flex-1 @2xl:w-44 @2xl:flex-none"
             >
               <option value="all">{t.deployments.allEnvironments}</option>
               {(envs.some((e) => e.id === envFilter) ? envs : [...envs, ...allEnvs.filter((e) => e.id === envFilter)]).map((e) => (
@@ -133,12 +141,18 @@ function DeploymentsList() {
               ))}
             </NativeSelect>
           )}
+          {(hasScale || showScale) && (
+            <label className="flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap font-desc text-sm text-subtitle" title={rt.showScaleHint}>
+              <Checkbox checked={showScale} onChange={(e) => setShowScale(e.target.checked)} />
+              {rt.showScale}
+            </label>
+          )}
           <NativeSelect
             inputSize="md"
             aria-label={t.deployments.filterStatus}
             value={status}
             onChange={(e) => setFilters({ status: parseStatusGroup(e.target.value) ?? 'all' })}
-            className="min-w-0 flex-1 md:w-40 md:flex-none"
+            className="min-w-0 flex-1 @2xl:w-40 @2xl:flex-none"
           >
             {(Object.keys(STATUS_GROUPS) as StatusGroup[]).map((k) => (
               <option key={k} value={k}>

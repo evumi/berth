@@ -26,8 +26,11 @@ import (
 )
 
 var (
-	errCancelled      = errors.New("deployment cancelled")
-	errServiceStopped = errors.New("the service was deleted while this deployment was in progress")
+	errCancelled = errors.New("deployment cancelled")
+	// errAwaitingApproval ends a run that held its deployment for approval: not a failure,
+	// the deployment stays queued and is dispatched again once it is released.
+	errAwaitingApproval = errors.New("deployment awaits approval")
+	errServiceStopped   = errors.New("the service was deleted while this deployment was in progress")
 	// errEnvironmentStopped: a preview environment was closed or put to sleep mid-deployment.
 	errEnvironmentStopped = errors.New("the preview environment was stopped while this deployment was in progress")
 	// errEnvPending: rule 7, nothing is built or started in a preview waiting for approval.
@@ -128,8 +131,8 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 	go r.watch(ctx, cancel)
 
 	err := r.execute(ctx)
-	if err == nil {
-		return
+	if err == nil || errors.Is(err, errAwaitingApproval) {
+		return // held for approval: still queued, picked up again once it is released
 	}
 	cancel(nil)
 	// A step can fail as a side effect of a cancel the watcher has not seen yet.
@@ -206,6 +209,7 @@ func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error 
 	}
 	if next == core.DeployLive {
 		r.finished(next, msg)
+		r.cancelHeldOlder(ctx)
 	}
 	return nil
 }
@@ -230,6 +234,9 @@ func (r *run) execute(ctx context.Context) error {
 		return errors.New("the environment no longer exists")
 	}
 	r.env = env
+	// The one place the replica count of this run is decided: an autoscaled service's previews
+	// run one copy (core.Service.ReplicasIn).
+	svc.Replicas = svc.ReplicasIn(env.Kind)
 	r.serviceHost, err = serviceaddress.Hostname(ctx, r.os, r.o.store.System(), svc.ID, env)
 	if err != nil {
 		return fmt.Errorf("resolve service DNS identity: %w", err)
@@ -237,7 +244,18 @@ func (r *run) execute(ctx context.Context) error {
 	if err := r.checkEnv(ctx); err != nil {
 		return err
 	}
-	if r.o.hooks.Admission != nil {
+	// The release policy first (built in), then the project's deployment policy script. A
+	// scale re-runs the live version and is neither held nor judged.
+	if g := r.o.hooks.Release; g != nil && r.dep.Trigger != core.TriggerScale {
+		hold, err := g(ctx, r.os, r.dep, svc, env)
+		if err != nil {
+			return err
+		}
+		if hold != "" {
+			return r.awaitApproval(ctx, hold)
+		}
+	}
+	if r.o.hooks.Admission != nil && r.dep.Trigger != core.TriggerScale {
 		if err := r.o.hooks.Admission(ctx, r.os, r.dep, svc, env); err != nil {
 			return err
 		}
@@ -344,6 +362,11 @@ func (r *run) execute(ctx context.Context) error {
 		// address are recreated (migrate.go).
 		return r.migrate(ctx)
 	}
+	if r.dep.Trigger == core.TriggerScale {
+		// Same image, same variables, no pre-deploy jobs: instances are only added or removed
+		// (scale.go).
+		return r.scale(ctx)
+	}
 	n := svc.Replicas
 	if err := r.to(ctx, core.DeployStarting, fmt.Sprintf("Starting %d instance(s) of %s (%s strategy).", n, r.image, svc.Strategy)); err != nil {
 		return err
@@ -352,24 +375,9 @@ func (r *run) execute(ctx context.Context) error {
 		return err
 	}
 
-	all, err := r.os.ServiceInstances(ctx, svc.ID, env.ID)
-	if err != nil {
-		return fmt.Errorf("could not load running instances: %w", err)
+	if err := r.loadOld(ctx); err != nil {
+		return err
 	}
-	for _, i := range all {
-		switch {
-		case i.DeploymentID == r.dep.ID:
-		case i.State == core.InstanceHealthy:
-			r.old = append(r.old, i)
-		default:
-			r.leftovers = append(r.leftovers, i)
-		}
-	}
-	snap := make([]oldRouting, len(r.old))
-	for i, x := range r.old {
-		snap[i] = oldRouting{ID: x.ID, Weight: x.Weight, State: x.State}
-	}
-	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.Old = snap })
 
 	if databases.Replicated(svc) {
 		return r.clusterDeploy(ctx)
@@ -391,6 +399,31 @@ func (r *run) execute(ctx context.Context) error {
 	default:
 		return r.blueGreen(ctx, 0)
 	}
+}
+
+// loadOld sorts the service's other instances in this environment into old (healthy: what
+// serves now) and leftovers, and journals the old routing so a crash can restore it. Every
+// kind of run does this once, before it places anything.
+func (r *run) loadOld(ctx context.Context) error {
+	all, err := r.os.ServiceInstances(ctx, r.svc.ID, r.env.ID)
+	if err != nil {
+		return fmt.Errorf("could not load running instances: %w", err)
+	}
+	for _, i := range all {
+		switch {
+		case i.DeploymentID == r.dep.ID:
+		case i.State == core.InstanceHealthy:
+			r.old = append(r.old, i)
+		default:
+			r.leftovers = append(r.leftovers, i)
+		}
+	}
+	snap := make([]oldRouting, len(r.old))
+	for i, x := range r.old {
+		snap[i] = oldRouting{ID: x.ID, Weight: x.Weight, State: x.State}
+	}
+	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.Old = snap })
+	return nil
 }
 
 // ---------- image ----------
@@ -450,6 +483,9 @@ func (r *run) resolveImage(ctx context.Context) error {
 				if err := r.pinLocalImage(ctx, live.ID); err != nil {
 					return err
 				}
+			}
+			if d.Trigger == core.TriggerScale {
+				return nil // never live: the jobs stay with the live deployment
 			}
 			return r.inheritJobConfig(ctx, live.ID)
 		}

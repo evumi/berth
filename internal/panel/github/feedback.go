@@ -185,6 +185,9 @@ func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) er
 		}
 		return err
 	}
+	if d.Trigger == core.TriggerScale {
+		return nil // a scale re-runs the live commit: its statuses say nothing about the commit
+	}
 	env, err := os.Environment(ctx, d.EnvironmentID)
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {

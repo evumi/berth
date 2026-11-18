@@ -114,7 +114,7 @@ export function RawVariables({
   }
 
   return (
-    <div className="flex flex-col gap-3 px-2 pb-4 pt-3 sm:px-5" data-testid="variables-raw-mode">
+    <div className="flex flex-col gap-3 pb-4 pt-3" data-testid="variables-raw-mode">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Segmented<Scope>
           size="sm"

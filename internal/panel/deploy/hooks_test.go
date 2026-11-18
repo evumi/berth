@@ -274,3 +274,114 @@ func TestProgressWhenFailureLosesToCancel(t *testing.T) {
 		t.Fatal("no progress for the lost failure")
 	}
 }
+
+// A scale changes no version and posts no card, so Progress is never told about one:
+// not when it starts, not when it is cancelled mid-run, not when restart recovery fails it.
+func TestProgressIsNeverCalledForAScale(t *testing.T) {
+	t.Run("cancelled while running", func(t *testing.T) {
+		e := newTestEnv(t, 1)
+		e.deployLive("svc_web", nil)
+		rec := hooked(e)
+		inHealth := make(chan struct{}, 1)
+		block := make(chan struct{})
+		e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+			if m.GetHealth() != nil {
+				select {
+				case inHealth <- struct{}{}:
+				default:
+				}
+				<-block
+				return nil, context.Canceled, true
+			}
+			return nil, nil, false
+		})
+		defer close(block)
+		sc, err := e.queueScale("svc_web", 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-inHealth:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the scale never reached its health check")
+		}
+		if err := e.st.Org(e.org).UpdateDeploymentStatus(context.Background(), sc.ID, core.DeployStarting, core.DeployCancelled, "", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		e.o.Kick()
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(e.events(sc.ID), "cancelled") && time.Now().Before(deadline) {
+			select {
+			case block <- struct{}{}:
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		waitEvent(t, e, sc.ID, "Deployment cancelled")
+		e.settle()
+		if e.dep(sc.ID).Status != core.DeployCancelled {
+			t.Fatalf("status %s", e.dep(sc.ID).Status)
+		}
+		if rec.seen(&rec.progressed, sc.ID) {
+			t.Fatalf("Progress was called for a cancelled scale: %v", rec.progressed)
+		}
+		// Control: the same hooks are told about an ordinary deployment.
+		d := e.queue("svc_web", nil)
+		e.agents.setHook(nil)
+		e.wait(d.ID, core.DeployLive)
+		if !rec.seen(&rec.progressed, d.ID) {
+			t.Fatalf("control: Progress not called for a normal deployment: %v", rec.progressed)
+		}
+	})
+
+	t.Run("interrupted by a panel restart", func(t *testing.T) {
+		e := newTestEnv(t, 1)
+		ctx := context.Background()
+		e.service("svc_rs", nil)
+		e.stop()
+		progress := make(chan string, 8)
+		e.hooks = Hooks{Progress: func(_ string, d core.Deployment, _ core.Service, _ core.Environment, st core.DeployStatus) {
+			progress <- d.ID + " " + string(st)
+		}}
+		// The scale comes first in the journal; the ordinary deployment after it is the control.
+		var entries []journalEntry
+		for _, c := range []struct{ id, trigger string }{{"dep_scale_cut", core.TriggerScale}, {"dep_plain_cut", "manual"}} {
+			d := &core.Deployment{ID: c.id, ProjectID: e.proj, ServiceID: "svc_rs", EnvironmentID: e.env, Status: core.DeployStarting, Trigger: c.trigger, CreatedAt: time.Now()}
+			if err := e.st.Org(e.org).CreateDeployment(ctx, d); err != nil {
+				t.Fatal(err)
+			}
+			entries = append(entries, journalEntry{OrgID: e.org, DeploymentID: d.ID, ServiceID: "svc_rs", EnvID: e.env})
+		}
+		b, _ := json.Marshal(entries)
+		if err := os.WriteFile(filepath.Join(e.dir, "deploy-journal.json"), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e.start()
+		e.wait("dep_scale_cut", core.DeployFailed)
+		e.wait("dep_plain_cut", core.DeployFailed)
+		var got []string
+		timeout := time.After(5 * time.Second)
+	collect:
+		for {
+			select {
+			case p := <-progress:
+				got = append(got, p)
+				if p == "dep_plain_cut failed" {
+					break collect
+				}
+			case <-timeout:
+				t.Fatalf("recovery did not report the ordinary deployment: %v", got)
+			}
+		}
+		// Anything about the scale would have arrived before or right after the control.
+		select {
+		case p := <-progress:
+			got = append(got, p)
+		case <-time.After(100 * time.Millisecond):
+		}
+		for _, p := range got {
+			if strings.HasPrefix(p, "dep_scale_cut") {
+				t.Fatalf("Progress was called for a scale failed by recovery: %v", got)
+			}
+		}
+	})
+}

@@ -132,7 +132,7 @@ test('service domains: monitor this domain pre-fills the dialog; metrics shows t
   const errors = watchErrors(page)
   await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
   await page.goto('/o/org_harbor/services/svc_web/domains?mock=in&uptime=default')
-  await expect(page.getByText('Monitored').first()).toBeVisible()
+  await expect(page.getByRole('link', { name: 'Monitored' }).first()).toBeVisible()
   await page.getByRole('button', { name: 'Monitor www.harbor-shop.cn' }).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.locator('#mon-url')).toHaveValue('https://www.harbor-shop.cn/')
@@ -140,7 +140,7 @@ test('service domains: monitor this domain pre-fills the dialog; metrics shows t
   await dialog.getByRole('button', { name: 'Add', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Monitor www.harbor-shop.cn' })).toHaveCount(0)
 
-  await page.goto('/o/org_harbor/services/svc_web/metrics?mock=in')
+  await page.goto('/o/org_harbor/services/svc_web/metrics?view=probes&mock=in')
   const card = page.getByTestId('service-uptime')
   await expect(card).toContainText('web · shop.harbor.dev')
   await expect(card).toContainText('99.95%')

@@ -57,6 +57,11 @@ import type {
   ConfigVersionDetail,
   CopyVariablesResult,
   CreateServiceInput,
+  ApprovalsView,
+  OrgReleasePolicyView,
+  ProjectReleasePolicyView,
+  ReleasePolicyBody,
+  ScaleEvent,
   Deployment,
   DeploymentDetail,
   DeployEvent,
@@ -167,6 +172,7 @@ export type ErrorCode =
   | 'analytics_in_use'
   | 'reauth_required'
   | 'data_migration_required'
+  | 'release_frozen'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -195,6 +201,7 @@ const KNOWN_CODES = new Set<string>([
   'database_permission',
   'query_timeout',
   'data_migration_required',
+  'release_frozen',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -747,10 +754,30 @@ export const api = {
     request<void>(`${o(org)}/domains/${id(domain)}`, { method: 'DELETE' }),
 
   // Deployments
-  deploy: (org: string, service: string, body: { environment_id: string; ref?: string; mode?: 'rebuild' | 'redeploy' }) =>
+  /** `override_reason` (owners): release past a freeze or the approvals. */
+  deploy: (org: string, service: string, body: { environment_id: string; ref?: string; mode?: 'rebuild' | 'redeploy'; override_reason?: string }) =>
     request<Deployment>(`${o(org)}/services/${id(service)}/deployments`, { method: 'POST', body }),
-  rollback: (org: string, deployment: string) =>
-    request<Deployment>(`${o(org)}/deployments/${id(deployment)}/rollback`, { method: 'POST' }),
+  rollback: (org: string, deployment: string, body?: { override_reason?: string }) =>
+    request<Deployment>(`${o(org)}/deployments/${id(deployment)}/rollback`, { method: 'POST', body }),
+  /** Applies a fixed replica count to production now, without a deployment of code. */
+  scaleService: (org: string, service: string, replicas: number) =>
+    request<Deployment>(`${o(org)}/services/${id(service)}/scale`, { method: 'POST', body: { replicas } }),
+  scaleEvents: (org: string, service: string, limit = 50) =>
+    list<ScaleEvent>(`${o(org)}/services/${id(service)}/scale-events`, { limit }),
+  // Release controls
+  orgReleasePolicy: (org: string) => request<OrgReleasePolicyView>(`${o(org)}/release-policy`),
+  putOrgReleasePolicy: (org: string, body: ReleasePolicyBody) => request<OrgReleasePolicyView>(`${o(org)}/release-policy`, { method: 'PUT', body }),
+  deleteOrgReleasePolicy: (org: string) => request<void>(`${o(org)}/release-policy`, { method: 'DELETE' }),
+  projectReleasePolicy: (org: string, project: string) => request<ProjectReleasePolicyView>(`${o(org)}/projects/${id(project)}/release-policy`),
+  putProjectReleasePolicy: (org: string, project: string, body: ReleasePolicyBody) =>
+    request<ProjectReleasePolicyView>(`${o(org)}/projects/${id(project)}/release-policy`, { method: 'PUT', body }),
+  deleteProjectReleasePolicy: (org: string, project: string) => request<void>(`${o(org)}/projects/${id(project)}/release-policy`, { method: 'DELETE' }),
+  deploymentApprovals: (org: string, deployment: string) => request<ApprovalsView>(`${o(org)}/deployments/${id(deployment)}/approvals`),
+  approveDeployment: (org: string, deployment: string, comment?: string) =>
+    request<Deployment>(`${o(org)}/deployments/${id(deployment)}/approve`, { method: 'POST', body: { comment } }),
+  rejectDeployment: (org: string, deployment: string, comment?: string) =>
+    request<Deployment>(`${o(org)}/deployments/${id(deployment)}/reject`, { method: 'POST', body: { comment } }),
+  pendingApprovals: (org: string) => list<Deployment>(`${o(org)}/approvals`),
   cancelDeployment: (org: string, deployment: string) =>
     request<Deployment>(`${o(org)}/deployments/${id(deployment)}/cancel`, { method: 'POST' }),
   deployments: (org: string, service: string, environment?: string, limit?: number) =>

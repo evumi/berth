@@ -28,7 +28,7 @@ const GROUP_OF: Record<string, ScopeGroup> = {
   'account:read': 'account', 'org:read': 'account', 'org:admin': 'account',
   'projects:read': 'projects', 'projects:write': 'projects', 'projects:delete': 'projects',
   'services:read': 'projects', 'services:write': 'projects',
-  deploy: 'deploy', 'logs:read': 'deploy', 'previews:access': 'deploy',
+  deploy: 'deploy', 'deploy:approve': 'deploy', 'logs:read': 'deploy', 'previews:access': 'deploy',
   'variables:read': 'variables', 'variables:write': 'variables',
   'capabilities:read': 'capabilities', 'capabilities:write': 'capabilities', 'capabilities:reset': 'capabilities',
   'api_tokens:write': 'tokens',

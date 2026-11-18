@@ -13,8 +13,15 @@ import (
 // Every field is optional.
 type Hooks struct {
 	Admission func(context.Context, store.OrgStore, *core.Deployment, *core.Service, *core.Environment) error
+	// Release applies the project's release policy (releasepolicy.Gate) before Admission. An
+	// error fails the deployment (a freeze); a non-empty hold leaves it queued and held until
+	// enough approvers accepted it, with hold as the timeline message.
+	Release func(context.Context, store.OrgStore, *core.Deployment, *core.Service, *core.Environment) (hold string, err error)
 	// ServiceResourcesDeleting must succeed before the service row can be removed.
 	ServiceResourcesDeleting func(context.Context, store.OrgStore, *core.Service) ([]string, error)
+	// Held is told, in its own goroutine, when Release held a deployment for approval
+	// (notifications). msg is the hold message.
+	Held func(orgID string, d core.Deployment, svc core.Service, env core.Environment, msg string)
 	// Prepare runs before a deployment resolves its variables (databases.Manager provisions
 	// credentials and link URLs for environments that do not have them yet). An error fails
 	// the deployment.
@@ -78,7 +85,7 @@ func (o *Orchestrator) backendsChangedWait(ctx context.Context, os store.OrgStor
 // consumers react to real rollouts, and recovery already restored the routing).
 func (o *Orchestrator) recovered(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service) {
 	f := o.hooks.Progress
-	if f == nil || svc == nil {
+	if f == nil || svc == nil || d.Trigger == core.TriggerScale {
 		return
 	}
 	env, err := os.Environment(ctx, d.EnvironmentID)
@@ -92,7 +99,8 @@ func (o *Orchestrator) recovered(ctx context.Context, os store.OrgStore, d *core
 
 func (r *run) progress(status core.DeployStatus) {
 	f := r.o.hooks.Progress
-	if f == nil || r.svc == nil || r.env == nil {
+	// A scale changes no version: no card is posted for it, so none is settled either.
+	if f == nil || r.svc == nil || r.env == nil || r.dep.Trigger == core.TriggerScale {
 		return
 	}
 	d, svc, env := *r.dep, *r.svc, *r.env
@@ -102,7 +110,8 @@ func (r *run) progress(status core.DeployStatus) {
 
 func (r *run) finished(status core.DeployStatus, msg string) {
 	f := r.o.hooks.Finished
-	if f == nil || r.svc == nil || r.env == nil {
+	// A scale changes no version: nothing follows it (notifications, cron jobs, capabilities).
+	if f == nil || r.svc == nil || r.env == nil || r.dep.Trigger == core.TriggerScale {
 		return
 	}
 	d, svc, env := *r.dep, *r.svc, *r.env

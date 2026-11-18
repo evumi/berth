@@ -87,6 +87,7 @@ type Store struct {
 	caps             capTables                        // project capabilities and Valkey (capabilities.go)
 	qs               *queueTables                     // queue definitions and environment secrets (queues.go)
 	cron             cronTables                       // cron (cron.go)
+	scale            scaleTables                      // autoscale events, release policies, approvals (scale.go)
 	alerts           alertTables                      // alert rules, incidents, uptime monitors (alerts.go)
 	platformHTTPS    *store.HTTPSConfig
 	orgHTTPS         map[string]*store.HTTPSConfig // org id -> config (https.go)
@@ -141,7 +142,18 @@ func cp[T any](v *T) *T { c := *v; return &c }
 func cpService(sv *core.Service) *core.Service {
 	c := *sv
 	c.DeploymentRegions = append([]string{}, sv.DeploymentRegions...)
+	if sv.Autoscale != nil {
+		c.Autoscale = cp(sv.Autoscale)
+	}
 	return &c
+}
+
+// view copies a stored deployment for a caller. AwaitingApproval is derived (as sqlite does in
+// scanDeployment): a held deployment that moved on is no longer awaiting.
+func view(d *core.Deployment) core.Deployment {
+	c := *d
+	c.AwaitingApproval = !d.AwaitingSince.IsZero() && d.Status == core.DeployQueued
+	return c
 }
 
 func notFound(kind, id string) error { return fmt.Errorf("%s %s: %w", kind, id, core.ErrNotFound) }
@@ -551,7 +563,7 @@ func (y *system) QueuedDeployments(ctx context.Context, limit int) ([][2]string,
 	defer s.mu.Unlock()
 	var ds []*core.Deployment
 	for _, d := range s.deployments {
-		if d.Status == core.DeployQueued {
+		if d.Status == core.DeployQueued && d.AwaitingSince.IsZero() {
 			ds = append(ds, d)
 		}
 	}
@@ -868,6 +880,7 @@ func (o *orgStore) DeleteProject(ctx context.Context, id string) error {
 		}
 	}
 	o.s.caps.dropProject(id)
+	delete(o.s.scale.policies, o.org+"|"+id)
 	delete(o.s.objectStorage, id)
 	delete(o.s.projects, id)
 	return nil
@@ -1243,7 +1256,8 @@ func (o *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 func (o *orgStore) Deployment(ctx context.Context, id string) (*core.Deployment, error) {
 	defer o.lock()()
 	if d, ok := o.s.deployments[id]; ok && d.OrgID == o.org {
-		return cp(d), nil
+		v := view(d)
+		return &v, nil
 	}
 	return nil, notFound("deployment", id)
 }
@@ -1253,7 +1267,7 @@ func (o *orgStore) Deployments(ctx context.Context, serviceID, envID string, lim
 	var out []core.Deployment
 	for _, d := range o.s.deployments {
 		if d.OrgID == o.org && d.ServiceID == serviceID && (envID == "" || d.EnvironmentID == envID) {
-			out = append(out, *d)
+			out = append(out, view(d))
 		}
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a].CreatedAt.After(out[b].CreatedAt) })
@@ -1335,7 +1349,8 @@ func (o *orgStore) LiveDeployment(ctx context.Context, serviceID, envID string) 
 	if best == nil {
 		return nil, notFound("live deployment", serviceID)
 	}
-	return cp(best), nil
+	v := view(best)
+	return &v, nil
 }
 
 func (o *orgStore) AddDeployEvent(ctx context.Context, e *core.DeployEvent) error {

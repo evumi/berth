@@ -39,6 +39,7 @@ import { Route as OOrgSettingsLogDrainsRouteImport } from './routes/o.$org.setti
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
+import { Route as OOrgSettingsReleaseRouteImport } from './routes/o.$org.settings.release'
 import { Route as OOrgSettingsSystemRouteImport } from './routes/o.$org.settings.system'
 import { Route as OOrgSettingsVariablesRouteImport } from './routes/o.$org.settings.variables'
 import { Route as OOrgProjectsProjectIndexRouteImport } from './routes/o.$org.projects.$project.index'
@@ -74,6 +75,7 @@ import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/
 import { Route as OOrgProjectsProjectSettingsExtensionsRouteImport } from './routes/o.$org.projects.$project.settings.extensions'
 import { Route as OOrgProjectsProjectSettingsHttpsRouteImport } from './routes/o.$org.projects.$project.settings.https'
 import { Route as OOrgProjectsProjectSettingsPreviewsRouteImport } from './routes/o.$org.projects.$project.settings.previews'
+import { Route as OOrgProjectsProjectSettingsReleaseRouteImport } from './routes/o.$org.projects.$project.settings.release'
 import { Route as OOrgServicesServiceDeploymentsIndexRouteImport } from './routes/o.$org.services.$service.deployments.index'
 import { Route as OOrgServicesServiceDeploymentsDeploymentRouteImport } from './routes/o.$org.services.$service.deployments.$deployment'
 
@@ -229,6 +231,11 @@ const OOrgSettingsRegistryCredentialsRoute =
     path: '/registry-credentials',
     getParentRoute: () => OOrgSettingsRoute,
   } as any)
+const OOrgSettingsReleaseRoute = OOrgSettingsReleaseRouteImport.update({
+  id: '/release',
+  path: '/release',
+  getParentRoute: () => OOrgSettingsRoute,
+} as any)
 const OOrgSettingsSystemRoute = OOrgSettingsSystemRouteImport.update({
   id: '/system',
   path: '/system',
@@ -431,6 +438,12 @@ const OOrgProjectsProjectSettingsPreviewsRoute =
     path: '/previews',
     getParentRoute: () => OOrgProjectsProjectSettingsRoute,
   } as any)
+const OOrgProjectsProjectSettingsReleaseRoute =
+  OOrgProjectsProjectSettingsReleaseRouteImport.update({
+    id: '/release',
+    path: '/release',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgServicesServiceDeploymentsIndexRoute =
   OOrgServicesServiceDeploymentsIndexRouteImport.update({
     id: '/deployments/',
@@ -474,6 +487,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
+  '/o/$org/settings/release': typeof OOrgSettingsReleaseRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
@@ -509,6 +523,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
+  '/o/$org/projects/$project/settings/release': typeof OOrgProjectsProjectSettingsReleaseRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
   '/o/$org/projects/$project/settings/': typeof OOrgProjectsProjectSettingsIndexRoute
   '/o/$org/services/$service/deployments/': typeof OOrgServicesServiceDeploymentsIndexRoute
@@ -540,6 +555,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
+  '/o/$org/settings/release': typeof OOrgSettingsReleaseRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
@@ -574,6 +590,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
+  '/o/$org/projects/$project/settings/release': typeof OOrgProjectsProjectSettingsReleaseRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsIndexRoute
   '/o/$org/services/$service/deployments': typeof OOrgServicesServiceDeploymentsIndexRoute
@@ -609,6 +626,7 @@ export interface FileRoutesById {
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
+  '/o/$org/settings/release': typeof OOrgSettingsReleaseRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
@@ -644,6 +662,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
+  '/o/$org/projects/$project/settings/release': typeof OOrgProjectsProjectSettingsReleaseRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
   '/o/$org/projects/$project/settings/': typeof OOrgProjectsProjectSettingsIndexRoute
   '/o/$org/services/$service/deployments/': typeof OOrgServicesServiceDeploymentsIndexRoute
@@ -680,6 +699,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
+    | '/o/$org/settings/release'
     | '/o/$org/settings/system'
     | '/o/$org/settings/variables'
     | '/o/$org/settings/'
@@ -715,6 +735,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
+    | '/o/$org/projects/$project/settings/release'
     | '/o/$org/services/$service/deployments/$deployment'
     | '/o/$org/projects/$project/settings/'
     | '/o/$org/services/$service/deployments/'
@@ -746,6 +767,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
+    | '/o/$org/settings/release'
     | '/o/$org/settings/system'
     | '/o/$org/settings/variables'
     | '/o/$org/settings'
@@ -780,6 +802,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
+    | '/o/$org/projects/$project/settings/release'
     | '/o/$org/services/$service/deployments/$deployment'
     | '/o/$org/projects/$project/settings'
     | '/o/$org/services/$service/deployments'
@@ -814,6 +837,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
+    | '/o/$org/settings/release'
     | '/o/$org/settings/system'
     | '/o/$org/settings/variables'
     | '/o/$org/settings/'
@@ -849,6 +873,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
     | '/o/$org/projects/$project/settings/previews'
+    | '/o/$org/projects/$project/settings/release'
     | '/o/$org/services/$service/deployments/$deployment'
     | '/o/$org/projects/$project/settings/'
     | '/o/$org/services/$service/deployments/'
@@ -1075,6 +1100,13 @@ declare module '@tanstack/react-router' {
       path: '/registry-credentials'
       fullPath: '/o/$org/settings/registry-credentials'
       preLoaderRoute: typeof OOrgSettingsRegistryCredentialsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/release': {
+      id: '/o/$org/settings/release'
+      path: '/release'
+      fullPath: '/o/$org/settings/release'
+      preLoaderRoute: typeof OOrgSettingsReleaseRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/settings/system': {
@@ -1322,6 +1354,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsPreviewsRouteImport
       parentRoute: typeof OOrgProjectsProjectSettingsRoute
     }
+    '/o/$org/projects/$project/settings/release': {
+      id: '/o/$org/projects/$project/settings/release'
+      path: '/release'
+      fullPath: '/o/$org/projects/$project/settings/release'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsReleaseRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/services/$service/deployments/': {
       id: '/o/$org/services/$service/deployments/'
       path: '/deployments'
@@ -1348,6 +1387,7 @@ interface OOrgSettingsRouteChildren {
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
+  OOrgSettingsReleaseRoute: typeof OOrgSettingsReleaseRoute
   OOrgSettingsSystemRoute: typeof OOrgSettingsSystemRoute
   OOrgSettingsVariablesRoute: typeof OOrgSettingsVariablesRoute
   OOrgSettingsIndexRoute: typeof OOrgSettingsIndexRoute
@@ -1362,6 +1402,7 @@ const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
+  OOrgSettingsReleaseRoute: OOrgSettingsReleaseRoute,
   OOrgSettingsSystemRoute: OOrgSettingsSystemRoute,
   OOrgSettingsVariablesRoute: OOrgSettingsVariablesRoute,
   OOrgSettingsIndexRoute: OOrgSettingsIndexRoute,
@@ -1416,6 +1457,7 @@ interface OOrgProjectsProjectSettingsRouteChildren {
   OOrgProjectsProjectSettingsExtensionsRoute: typeof OOrgProjectsProjectSettingsExtensionsRoute
   OOrgProjectsProjectSettingsHttpsRoute: typeof OOrgProjectsProjectSettingsHttpsRoute
   OOrgProjectsProjectSettingsPreviewsRoute: typeof OOrgProjectsProjectSettingsPreviewsRoute
+  OOrgProjectsProjectSettingsReleaseRoute: typeof OOrgProjectsProjectSettingsReleaseRoute
   OOrgProjectsProjectSettingsIndexRoute: typeof OOrgProjectsProjectSettingsIndexRoute
 }
 
@@ -1435,6 +1477,8 @@ const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRoute
       OOrgProjectsProjectSettingsHttpsRoute,
     OOrgProjectsProjectSettingsPreviewsRoute:
       OOrgProjectsProjectSettingsPreviewsRoute,
+    OOrgProjectsProjectSettingsReleaseRoute:
+      OOrgProjectsProjectSettingsReleaseRoute,
     OOrgProjectsProjectSettingsIndexRoute:
       OOrgProjectsProjectSettingsIndexRoute,
   }

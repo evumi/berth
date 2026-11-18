@@ -68,14 +68,14 @@ function DomainsTab() {
   return (
     <div className="flex flex-col gap-6">
       <Card>
-        <CardHeader className="px-5 pt-5" icon={<Globe />} title={t.domains.title} description={`${t.domains.subtitle} · ${t.domains.autoRefresh}`} />
+        <CardHeader className="pt-5" icon={<Globe />} title={t.domains.title} description={`${t.domains.subtitle} · ${t.domains.autoRefresh}`} />
         {domains.isPending ? (
           <div className="space-y-3 p-5">
             <Skeleton className="h-5 w-72 max-w-full" />
             <Skeleton className="h-5 w-56" />
           </div>
         ) : items.length === 0 ? (
-          <div className="px-5 pb-3">
+          <div className="pb-3">
             <EmptyState icon={Globe} title={t.domains.emptyTitle} body={t.domains.emptyBody} className="py-8" />
           </div>
         ) : (
@@ -84,7 +84,7 @@ function DomainsTab() {
               const monitored = production && monitors.data && monitorsForHost(monitors.data.items, d.hostname).length > 0
               const crossRegion = d.routing?.mode === 'wildcard' && d.routing.cross_region
               return (
-                <li key={d.id} className="flex gap-3 px-5 py-4">
+                <li key={d.id} className="flex gap-3 py-4">
                   <CertIcon d={d} />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-start gap-3">
@@ -188,9 +188,9 @@ function DomainsTab() {
 
       {canWrite && (
         <Card>
-          <CardHeader className="px-5 pt-5" icon={<Plus />} title={t.domains.add} description={t.domains.dnsHint} />
+          <CardHeader className="pt-5" icon={<Plus />} title={t.domains.add} description={t.domains.dnsHint} />
           <form
-            className="flex flex-col gap-2 px-5 pb-5 pt-4 sm:flex-row sm:items-start"
+            className="flex flex-col gap-2 pb-5 pt-4 sm:flex-row sm:items-start"
             onSubmit={(e) => {
               e.preventDefault()
               if (valid) add.mutate()

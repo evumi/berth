@@ -4,7 +4,8 @@ import { useMutation, useQueries, useQueryClient, useSuspenseQuery } from '@tans
 import { ChevronDown, FileUp, FolderKanban, FolderPlus, GitPullRequest, Search, Server, UserPlus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
-import type { DeployStatus, Project, ServiceWithStatus } from '@/lib/types'
+import type { Project, ServiceWithStatus } from '@/lib/types'
+import { envStatusKey, type StatusKey } from '@/lib/release'
 import { useLang, useT, errorText, relTime } from '@/i18n'
 import { useTransferText } from '@/i18n/transfer'
 import { can, useMe, useOrgRole } from '@/components/shell'
@@ -141,8 +142,8 @@ function ProjectCard({ org, project }: { org: string; project: Project }) {
   const previews = visibleEnvs(envs.data?.items ?? []).filter((e) => e.kind === 'preview').length
   const items = services.data?.items ?? []
   const st = items.map((s) => (prod ? serviceStatusFor(s, prod.id) : undefined))
-  const statuses: (DeployStatus | 'none')[] = st.map((x) => x?.status ?? 'none')
-  const worst = statuses.reduce<DeployStatus | 'none'>((w, s) => (rank[statusTone(s)] > rank[statusTone(w)] ? s : w), 'none')
+  const statuses = st.map(envStatusKey)
+  const worst = statuses.reduce<StatusKey | 'none'>((w, s) => (rank[statusTone(s)] > rank[statusTone(w)] ? s : w), 'none')
   const last = st.map((x) => x?.updated_at).filter((x): x is string => !!x && !!statuses.length).sort().at(-1)
   const main = mainService(items)
   const domain = st.find((x) => x?.live_deployment_id && x.url)?.url

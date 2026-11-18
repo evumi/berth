@@ -42,13 +42,13 @@ export function DatabaseStorageCard({ org, service, environment, canWrite }: { o
   return (
     <Card data-testid="database-storage">
       <CardHeader
-        className="px-5 pt-5"
+        className="pt-5"
         icon={<HardDrive />}
         title={d.storageTitle}
         description={d.cardSubtitle}
         actions={<Badge tone="outline">{d.notEnforced}</Badge>}
       />
-      <div className="flex flex-col gap-4 px-5 pb-5 pt-4">
+      <div className="flex flex-col gap-4 pb-5 pt-4">
         <p className="font-desc text-sm text-description">{d.persistentBody(v.mount_path)}</p>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-description">{d.threshold}:</span>

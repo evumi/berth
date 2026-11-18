@@ -5,6 +5,7 @@ import appCss from '@/styles.css?url'
 import 'skullet/styles.css'
 import { LoadingProvider } from '@/components/loading'
 import { themeBootScript } from '@/lib/theme'
+import { useInputModality } from '@/lib/input-modality'
 import { sidebarBootScript } from '@/lib/sidebar'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
@@ -40,6 +41,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
 })
 
 function RootDocument({ children }: { children: ReactNode }) {
+  useInputModality()
   return (
     <html lang="zh-CN" suppressHydrationWarning>
       <head>

@@ -42,7 +42,7 @@ function Browser({org,service,env}:{org:string;service:string;env:string}){
    <Button variant="primary" loading={busy} onClick={()=>void load(position)}>{h.open}</Button>
   </div>
   {!result&&!busy&&<Callout>{h.cleared}</Callout>}
-  {result&&<Card><CardBody className="min-w-0 p-2">
+  {result&&<Card><CardBody className="min-w-0 py-2">
    {result.rows.length?<DataTable columns={columns} data={result.rows}/>:<p className="p-4 text-description">{h.empty}</p>}
   </CardBody></Card>}
   {result&&<div className="flex items-center justify-between gap-3"><p className="text-sm text-description">{result.rows.length} {h.rows}</p><div className="flex gap-2">

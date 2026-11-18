@@ -238,7 +238,7 @@ function StorageFiles({ ctx, bucket, canWrite }: StorageBucketProps) {
     {objects.isError ? <ErrorState error={objects.error} onRetry={() => objects.refetch()} /> : <Card>
       {objects.isPending ? <TableSkeleton rows={5} /> : <>
         {rows.length === 0 ? <p className="px-4 py-10 text-center font-desc text-description">{t.storage.empty}</p> : <DataTable columns={columns} data={rows} getRowId={(row) => `${row.object ? 'file' : 'folder'}:${row.key}`} meta={{ selected: { className: 'w-0' }, key: { className: 'w-full max-w-0' }, size: { hideOnMobile: true, className: 'text-right' }, last_modified: { hideOnMobile: true }, actions: { className: 'w-0' } }} />}
-        <div className="flex min-h-12 items-center justify-between gap-2 border-t border-border-light px-4 py-2"><span className="font-desc text-sm text-description">{t.storage.browserCount(items.length, prefixes.length)}</span>{objects.hasNextPage && <Button size="sm" loading={objects.isFetchingNextPage} onClick={() => objects.fetchNextPage()}>{t.storage.more}</Button>}</div>
+        <div className="flex min-h-12 items-center justify-between gap-2 border-t border-border-light py-2"><span className="font-desc text-sm text-description">{t.storage.browserCount(items.length, prefixes.length)}</span>{objects.hasNextPage && <Button size="sm" loading={objects.isFetchingNextPage} onClick={() => objects.fetchNextPage()}>{t.storage.more}</Button>}</div>
       </>}
     </Card>}
     {uploading && <UploadObjects ctx={ctx} bucket={bucket} prefix={prefix} mode={uploading} onClose={() => setUploading(undefined)} />}

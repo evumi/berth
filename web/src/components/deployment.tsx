@@ -8,6 +8,7 @@ import {
   Check,
   Download,
   Ellipsis,
+  Gauge,
   Ellipsis as Dot3,
   GitBranch,
   GitCommitHorizontal,
@@ -29,6 +30,9 @@ import type { Deployment, DeployEvent, DeployStatus, Environment, List, Service 
 import { cn, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError } from '@/components/shell'
+import { isFrozenError, isScale, statusKey } from '@/lib/release'
+import { useReleaseText } from '@/i18n/release'
+import { ReleaseNotice, releaseToast, useReleaseGate } from '@/components/release'
 import { CopyButton, Dot, ErrorState, statusTone } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { envLabel } from '@/components/preview'
@@ -49,7 +53,7 @@ export const cancellable = (s: DeployStatus) => ['queued', 'dispatching', 'waiti
 
 /** Rolling back reuses the image of a deployment that once served. */
 export const rollbackable = (d: Deployment, liveId?: string) =>
-  !!d.image && d.id !== liveId && (d.status === 'live' || d.status === 'superseded')
+  !isScale(d) && !!d.image && d.id !== liveId && (d.status === 'live' || d.status === 'superseded')
 
 /** The branch a deployment came from: the preview's branch, else the service's configured one. */
 export function branchFor(svc: Service, env?: Environment): string | undefined {
@@ -99,15 +103,20 @@ export function useRollback(org: string, dep: Deployment) {
   const t = useT()
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: () => api.rollback(org, dep.id),
+    // `override`: an owner's reason for releasing past a freeze (or the approvals).
+    mutationFn: (override?: string) => api.rollback(org, dep.id, override ? { override_reason: override } : undefined),
     onSuccess: (nd) => {
-      toast(t.deployments.rollbackOk)
+      toast(nd.awaiting_approval ? t.status.awaiting_approval : t.deployments.rollbackOk)
       qc.setQueryData(qk.deployments(org, dep.service_id, dep.environment_id), (old: List<Deployment> | undefined) =>
         old ? { ...old, items: [nd, ...old.items] } : old,
       )
       void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
+      void qc.invalidateQueries({ queryKey: qk.pendingApprovals(org) })
     },
-    onError: (e) => toastError(t, e),
+    // A freeze refusal is explained by the dialog, which asks owners for a reason.
+    onError: (e) => {
+      if (!isFrozenError(e)) releaseToast(t, e)
+    },
   })
 }
 
@@ -120,13 +129,16 @@ export function useRedeploy(org: string, dep: Deployment, svc: Service, env?: En
   const qc = useQueryClient()
   const body = deploymentRequest(dep, svc, env, mode)
   const m = useMutation({
-    mutationFn: () => api.deploy(org, dep.service_id, body),
-    onSuccess: () => {
-      toast(t.deployments.redeployOk)
+    mutationFn: (override?: string) => api.deploy(org, dep.service_id, { ...body, ...(override ? { override_reason: override } : {}) }),
+    onSuccess: (nd) => {
+      toast(nd.awaiting_approval ? t.status.awaiting_approval : t.deployments.redeployOk)
+      void qc.invalidateQueries({ queryKey: qk.pendingApprovals(org) })
       void qc.invalidateQueries({ queryKey: qk.service(org, dep.service_id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
     },
-    onError: (e) => toastError(t, e),
+    onError: (e) => {
+      if (!isFrozenError(e)) releaseToast(t, e)
+    },
   })
   return { ...m, rebuildsCommit: !!body.ref }
 }
@@ -145,9 +157,10 @@ export function useCancelDeployment(org: string, dep: Deployment) {
   })
 }
 
-export function RollbackConfirm({ org, dep, onDone }: { org: string; dep: Deployment; onDone: () => void }) {
+export function RollbackConfirm({ org, dep, env, onDone }: { org: string; dep: Deployment; env?: Environment; onDone: () => void }) {
   const t = useT()
   const m = useRollback(org, dep)
+  const gate = useReleaseGate(org, dep.project_id, !env || env.kind === 'production')
   return (
     <ConfirmDialog
       open
@@ -160,8 +173,11 @@ export function RollbackConfirm({ org, dep, onDone }: { org: string; dep: Deploy
         </>
       }
       loading={m.isPending}
-      onConfirm={() => m.mutate(undefined, { onSettled: onDone })}
-    />
+      confirmDisabled={!gate.ready}
+      onConfirm={() => m.mutate(gate.override || undefined, { onSuccess: () => onDone(), onError: (e) => { if (!gate.refuse(e)) onDone() } })}
+    >
+      <ReleaseNotice gate={gate} />
+    </ConfirmDialog>
   )
 }
 
@@ -181,6 +197,7 @@ export function RedeployConfirm({
   const t = useT()
   const [mode, setMode] = React.useState<'rebuild' | 'redeploy'>('rebuild')
   const m = useRedeploy(org, dep, svc, env, mode)
+  const gate = useReleaseGate(org, dep.project_id, !env || env.kind === 'production')
   return (
     <ConfirmDialog
       open
@@ -202,8 +219,11 @@ export function RedeployConfirm({
         </>
       }
       loading={m.isPending}
-      onConfirm={() => m.mutate(undefined, { onSuccess: (nd) => onDone(nd), onError: () => onDone() })}
-    />
+      confirmDisabled={!gate.ready}
+      onConfirm={() => m.mutate(gate.override || undefined, { onSuccess: (nd) => onDone(nd), onError: (e) => { if (!gate.refuse(e)) onDone() } })}
+    >
+      <ReleaseNotice gate={gate} />
+    </ConfirmDialog>
   )
 }
 
@@ -361,16 +381,19 @@ export function DeploymentRow({
   const navigate = useNavigate()
   const [dialog, setDialog] = React.useState<'rollback' | 'redeploy' | null>(null)
   const cancel = useCancelDeployment(org, dep)
-  const tone = statusTone(dep.status)
+  const sk = statusKey(dep)
+  const tone = statusTone(sk)
   const dur = deployDuration(t, dep)
   const branch = branchFor(svc, env)
-  const who = dep.created_by ? userName(dep.created_by) : (t.trigger[dep.trigger] ?? dep.trigger)
+  const autoscaler = useReleaseText().events.autoscaler
+  const who = dep.created_by === 'autoscale' ? autoscaler : dep.created_by ? userName(dep.created_by) : (t.trigger[dep.trigger] ?? dep.trigger)
   const title = dep.commit_message || dep.image || shortId(dep.id)
   const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
   const canRollback = canWrite && deployable && rollbackable(dep, liveId)
   const canRedeploy = canWrite && deployable && dep.status !== 'queued'
   const canCancel = canWrite && cancellable(dep.status)
   const search = { ...envSearch(env), ...back }
+  if (isScale(dep)) return <ScaleRow org={org} dep={dep} env={env} who={who} tone={tone} search={search} />
   return (
     <li className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-3 transition-colors hover:bg-fill-weak lg:grid-cols-[minmax(0,10rem)_minmax(0,9rem)_minmax(0,1fr)_minmax(0,11rem)_auto] lg:gap-x-5">
       <Link
@@ -389,11 +412,11 @@ export function DeploymentRow({
         </span>
       </div>
       {/* status */}
-      <Tooltip content={t.statusHelp[dep.status]}>
+      <Tooltip content={t.statusHelp[sk]}>
         <div className="hidden w-max min-w-0 lg:block">
           <span className="inline-flex items-center gap-2 whitespace-nowrap text-base text-title">
             <Dot tone={tone} pulse={tone === 'progress'} className="size-2" />
-            {t.status[dep.status]}
+            {t.status[sk]}
           </span>
           <div className="pl-4 font-desc text-xs text-description">
             {dur ?? (tone === 'progress' ? '…' : '—')}
@@ -433,7 +456,7 @@ export function DeploymentRow({
             {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
             {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
             <span className="font-desc text-xs text-description">
-              {t.status[dep.status]}
+              {t.status[sk]}
             </span>
           </div>
         )}
@@ -486,7 +509,7 @@ export function DeploymentRow({
           </MenuContent>
         </Menu>
       </div>
-      {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} onDone={() => setDialog(null)} />}
+      {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} env={env} onDone={() => setDialog(null)} />}
       {dialog === 'redeploy' && (
         <RedeployConfirm
           org={org}
@@ -499,6 +522,38 @@ export function DeploymentRow({
           }}
         />
       )}
+    </li>
+  )
+}
+
+/**
+ * A scale is bookkeeping for a replica change, not a release: one quiet line that still opens the
+ * detail page. `superseded` is its normal end, shown as "Done".
+ */
+function ScaleRow({ org, dep, env, who, tone, search }: { org: string; dep: Deployment; env?: Environment; who: string; tone: ReturnType<typeof statusTone>; search: Record<string, unknown> }) {
+  const t = useT()
+  const lang = useLang()
+  const r = useReleaseText().dep
+  return (
+    <li className="group relative flex min-w-0 items-center gap-3 px-4 py-2 text-description transition-colors hover:bg-fill-weak" data-testid="scale-row">
+      <Link
+        to="/o/$org/services/$service/deployments/$deployment"
+        params={{ org, service: dep.service_id, deployment: dep.id }}
+        search={search}
+        className="absolute inset-0 rounded-[inherit] focus-visible:outline-offset-[-2px]"
+        aria-label={`${t.deployments.open}: ${t.trigger.scale}`}
+      />
+      <Gauge className="size-3.5 shrink-0" aria-hidden />
+      <span className="shrink-0 text-sm font-medium">{t.trigger.scale}</span>
+      {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
+      <span className="inline-flex shrink-0 items-center gap-1.5 text-sm">
+        <Dot tone={tone} className="size-1.5" />
+        {t.status[statusKey(dep)]}
+      </span>
+      <span className="hidden min-w-0 flex-1 truncate font-desc text-xs sm:block">{r.scaledBy(who)}</span>
+      <span className="ml-auto shrink-0 font-desc text-xs" title={fmtDateTime(lang, dep.created_at)}>
+        {relTime(lang, dep.created_at)}
+      </span>
     </li>
   )
 }

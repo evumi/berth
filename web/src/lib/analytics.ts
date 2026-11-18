@@ -64,3 +64,15 @@ export function withTimezone(body: string, timezone = browserTimezone()): string
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return body
   return JSON.stringify({ ...parsed, timezone })
 }
+
+/**
+ * The page address without the outcome Evumi's consent page came back with (`evumi_connect`,
+ * `evumi_error`), and that outcome. The clean address is what goes out as the next `returnTo`.
+ */
+export function connectOutcome(href: string): { href: string; result: string | null } {
+  const url = new URL(href)
+  const result = url.searchParams.get('evumi_connect')
+  url.searchParams.delete('evumi_connect')
+  url.searchParams.delete('evumi_error')
+  return { href: url.toString(), result }
+}

@@ -156,6 +156,9 @@ type SystemStore interface {
 	CronSystemStore
 	// Alerts and uptime monitors (alerts.go).
 	AlertSystemStore
+	// Autoscaling and release controls (scale.go).
+	ScaleSystemStore
+	ReleaseSystemStore
 	// Project API tokens (apitokens.go).
 	APITokenSystemStore
 	// OAuth grants and tokens (oauth.go).
@@ -544,6 +547,9 @@ type OrgStore interface {
 	CronStore
 	// Alert rules, incidents and uptime monitors (alerts.go).
 	AlertStore
+	// In-place scaling, autoscaling and release controls (scale.go).
+	ScaleStore
+	ReleaseStore
 	// P1 GitHub + previews.
 	DeleteInstallation(ctx context.Context, installationID int64) error
 	// PreviewCopyKeys are the production variable keys copied into each new preview

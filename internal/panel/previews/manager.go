@@ -95,6 +95,11 @@ type Deps struct {
 	// Config copies production's config into a new preview and drops a closed preview's.
 	// Nil: no config.
 	Config ConfigHooks
+	// ReleaseFrozen reports whether a release freeze stops a push of commit sha from deploying
+	// svc to production now; it records and announces the skipped push itself. The commit is
+	// remembered as the branch head either way, so it can be deployed once the freeze ends.
+	// Nil: never frozen.
+	ReleaseFrozen func(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, sha string) bool
 }
 
 // ConfigHooks is the project config manager (*config.Service).

@@ -87,6 +87,7 @@ import {
 import { Skeleton, toast } from './ui/feedback'
 import { useWorkerText } from './worker/text'
 import { useCliAuthText } from '@/i18n/cli-auth'
+import { useReleaseText } from '@/i18n/release'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 export function useMe(): Me {
@@ -570,9 +571,11 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText()
+  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText()
   const me = useMe()
   const role = useOrgRole(org)
+  // Deployments waiting for approval: an orange count on Release controls, like firing alerts.
+  const waiting = useQuery({ ...q.pendingApprovals(org), enabled: role !== 'viewer', retry: false, refetchInterval: 60_000 })
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
   const nodeWarn = (nodes.data?.items ?? []).filter((n) => n.status !== 'online' || (n.warnings?.length ?? 0) > 0).length
   const items: TabItem[] = [{ to: '/o/$org', label: t.nav.projects, icon: FolderKanban, exact: true }]
@@ -607,6 +610,7 @@ function useOrgTabs(org: string): TabItem[] {
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/https', label: t.orgSettings.tabs.https, icon: ShieldCheck, nested: true })
   // GET /orgs/{org}/log-drains needs member; only owners change drains.
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/log-drains', label: t.logDrains.title, icon: Waypoints, nested: true })
+  if (role !== 'viewer') items.push({ to: '/o/$org/settings/release', label: rel.nav, icon: ShieldCheck, nested: true, warn: waiting.data?.items.length || undefined })
   if (role === 'owner') items.push({ to: '/o/$org/settings/registry-credentials', label: t.remoteBuild.registries, icon: SlidersHorizontal, nested: true })
   if (me.platform_admin) items.push(
     { to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true },
@@ -689,6 +693,7 @@ const PROJECT_SETTINGS_SECTIONS = [
   { path: '/capabilities', key: 'capabilities', icon: Boxes },
   { path: '/api-tokens', key: 'apiTokens', icon: Cable },
   { path: '/extensions', key: 'extensions', icon: Braces },
+  { path: '/release', key: 'release', icon: ShieldCheck },
   { path: '/advanced', key: 'advanced', icon: Settings },
 ] as const
 
@@ -1089,24 +1094,28 @@ export function AppShell({ org, children }: { org: string; children: React.React
                       <X className="size-4" />
                     </D.Close>
                   </div>
-                  <div className="flex items-center gap-2.5 rounded-lg border border-border-light bg-fill-weak p-2.5">
-                    <Avatar name={me.user.name} />
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-base font-medium text-title">{me.user.name}</div>
-                      <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
+                  {/* Navigation comes first; the account and its sign-out close the menu, as they
+                      close the sidebar on wider screens. */}
+                  <div className="flex flex-col gap-1 pb-3 pt-1">{navService ? <ServiceTabs org={org} service={navService} /> : project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</div>
+                  <DrawerScope org={org} project={project} service={service} onNavigate={() => setDrawer(false)} />
+                  <div className="mt-3 flex flex-col gap-3 border-t border-border-light px-1 pt-3">
+                    <div className="flex items-center gap-2">
+                      <span className="flex-1 text-base text-subtitle">{t.common.theme}</span>
+                      <ThemeToggle />
+                      <LangToggle />
+                    </div>
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Avatar name={me.user.name} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-base font-medium text-title">{me.user.name}</div>
+                        <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
+                      </div>
+                      <Button variant="ghost" className="shrink-0" onClick={() => logout.mutate()}>
+                        <LogOut />
+                        {t.auth.logout}
+                      </Button>
                     </div>
                   </div>
-                  <div className="flex flex-col gap-1 pb-3">{navService ? <ServiceTabs org={org} service={navService} /> : project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</div>
-                  <DrawerScope org={org} project={project} service={service} onNavigate={() => setDrawer(false)} />
-                  <div className="mt-3 flex items-center gap-2 border-t border-border-light px-1 pt-3">
-                    <span className="flex-1 text-base text-subtitle">{t.common.theme}</span>
-                    <ThemeToggle />
-                    <LangToggle />
-                  </div>
-                  <Button variant="secondary" className="mt-3 w-full" onClick={() => logout.mutate()}>
-                    <LogOut />
-                    {t.auth.logout}
-                  </Button>
                 </D.Content>
               </D.Portal>
             </D.Root>

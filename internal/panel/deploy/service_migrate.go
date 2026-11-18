@@ -553,7 +553,7 @@ func (o *Orchestrator) queueUnlessStarting(ctx context.Context, os store.OrgStor
 		return err
 	}
 	for _, d := range ds {
-		if d.Status == core.DeployQueued || (d.Status == core.DeployLive && d.CreatedAt.After(m.CreatedAt)) {
+		if d.Status == core.DeployQueued && d.InProgress() || (d.Status == core.DeployLive && d.CreatedAt.After(m.CreatedAt)) {
 			return nil
 		}
 	}

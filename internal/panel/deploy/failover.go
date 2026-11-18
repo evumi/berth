@@ -314,7 +314,7 @@ func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []c
 		if env.Status != core.EnvActive && env.Kind == core.EnvPreview {
 			continue // a closed or sleeping preview has nothing to move
 		}
-		moved, waiting, failed, err := movedSince(ctx, os, svc.ID, env.ID, n.ID, max(svc.Replicas, 1), n.LastSeen)
+		moved, waiting, failed, err := movedSince(ctx, os, svc.ID, env.ID, n.ID, svc.ReplicasIn(env.Kind), n.LastSeen)
 		if err != nil {
 			return err
 		}
@@ -371,7 +371,12 @@ func movedSince(ctx context.Context, os store.OrgStore, svcID, envID, failedNode
 	}
 	streak := true
 	for _, d := range ds {
-		if !d.Status.Terminal() {
+		if d.AwaitingApproval || d.Trigger == core.TriggerScale {
+			// A release held for approval may wait for hours and a scale replaces nothing:
+			// neither is the replacement, nor a reason to wait for one.
+			continue
+		}
+		if d.InProgress() {
 			return true, true, failed, nil
 		}
 		if streak && d.Status == core.DeployFailed && d.CreatedAt.After(lost) {

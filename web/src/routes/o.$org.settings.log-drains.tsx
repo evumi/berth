@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus, Send, Trash2, Waypoints, X } from 'lucide-react'
+import { Pencil, Plus, Send, Trash2, Waypoints, X } from 'lucide-react'
 import { ApiError, api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { LogDrain, LogDrainProtocol, LogDrainTestResult, Project } from '@/lib/types'
@@ -17,13 +17,12 @@ import {
   originChanged,
   rowsNeedingValue,
 } from '@/lib/log-drains'
-import { errorText, relTime, useLang, useT } from '@/i18n'
+import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
-import { ErrorState, Segmented } from '@/components/common'
+import { Dot, ErrorState, PageActions, RowStat, Segmented } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { ConfirmDialog } from '@/components/confirm'
 import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
 import { Checkbox, Field, Input, Radio } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
@@ -58,24 +57,32 @@ function LogDrains() {
     },
     onError: (e) => toastError(t, e),
   })
+  const test = useMutation({
+    mutationFn: (id: string) => api.testLogDrain(org, id),
+    onSuccess: (r: LogDrainTestResult) => {
+      void qc.invalidateQueries({ queryKey: qk.logDrains(org) })
+      if (r.ok) toast(d.testOk)
+      else toast(d.testFailed([errorClassText(t, r.error_class), r.status_code ? d.httpStatus(r.status_code) : ''].filter(Boolean).join(' · ')), 'danger')
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const testing = test.isPending ? test.variables : undefined
+  const runTest = test.mutate
   if (!member) return <Callout>{d.viewerOnly}</Callout>
-  if (list.isPending) return <SettingsSkeleton variant="list" />
+  if (list.isPending) return <SettingsSkeleton variant="list" titled={false} />
   const items = list.data?.items ?? []
   const projectName = new Map((projects.data?.items ?? []).map((p) => [p.id, p.name]))
   return (
-    <section className="flex min-w-0 flex-col gap-5 rounded-lg bg-surface-medium p-4 shadow-xs sm:p-6">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 basis-64">
-          <h2 className="text-2xl font-medium text-title">{d.title}</h2>
-          <p className="mt-1 font-desc text-base text-description">{d.subtitle}</p>
-        </div>
-        {owner && items.length > 0 && (
+    <section className="flex min-w-0 flex-col gap-4">
+      {/* The settings layout's page header carries the title and the description. */}
+      {owner && items.length > 0 && (
+        <PageActions>
           <Button variant="primary" onClick={() => setEditing('new')}>
             <Plus />
             {d.add}
           </Button>
-        )}
-      </div>
+        </PageActions>
+      )}
       {!owner && <Callout>{d.ownerOnly}</Callout>}
       {list.isError ? (
         <ErrorState error={list.error} onRetry={() => void list.refetch()} />
@@ -94,14 +101,16 @@ function LogDrains() {
           }
         />
       ) : (
-        <ul className="flex min-w-0 flex-col">
+        <ul className="flex min-w-0 flex-col divide-y divide-border-light">
           {items.map((drain) => (
             <DrainRow
               key={drain.id}
-              org={org}
               drain={drain}
               owner={owner}
               projectName={projectName}
+              testing={testing === drain.id}
+              busy={testing !== undefined}
+              onTest={() => runTest(drain.id)}
               onEdit={() => setEditing(drain)}
               onRemove={() => setRemoving(drain)}
             />
@@ -138,112 +147,87 @@ function LogDrains() {
   )
 }
 
+// One drain: what it is and how it is doing on the left, three counters and the actions on the
+// right. No badges, boxes or labelled buttons: the dot carries the status color.
 function DrainRow({
-  org,
-  drain,
+  drain: x,
   owner,
   projectName,
+  testing,
+  busy,
+  onTest,
   onEdit,
   onRemove,
 }: {
-  org: string
   drain: LogDrain
   owner: boolean
   projectName: Map<string, string>
+  testing: boolean
+  busy: boolean
+  onTest: () => void
   onEdit: () => void
   onRemove: () => void
 }) {
   const t = useT()
   const d = t.logDrains
   const lang = useLang()
-  const qc = useQueryClient()
-  const [result, setResult] = React.useState<LogDrainTestResult | null>(null)
-  const test = useMutation({
-    mutationFn: () => api.testLogDrain(org, drain.id),
-    onMutate: () => setResult(null),
-    onSuccess: (r) => {
-      setResult(r)
-      void qc.invalidateQueries({ queryKey: qk.logDrains(org) })
-    },
-    onError: (e) => toastError(t, e),
-  })
-  const health = drainHealth(drain)
-  const error = currentError(drain)
-  const st = drain.status
+  const health = drainHealth(x)
+  const error = currentError(x)
+  const st = x.status
+  // Zero is muted; a failure count that is not zero stands out.
+  const count = (n: number, warn?: boolean) => (n === 0 ? 'text-description' : warn ? 'text-warning-fg' : undefined)
+  // The time that explains the status: when it last worked, or when it last failed.
+  const at = health === 'ok' ? st.last_success_at : health === 'failing' ? st.last_error_at : undefined
+  const detail = [error && errorClassText(t, error), at && relTime(lang, at)].filter(Boolean).join(' · ')
+  const times = [
+    st.last_success_at && `${d.lastSuccess} ${fmtDateTime(lang, st.last_success_at)}`,
+    st.last_error_at && `${d.lastError} ${fmtDateTime(lang, st.last_error_at)}`,
+  ].filter(Boolean)
   const scope =
-    drain.project_ids.length === 0
-      ? d.scopeAll
-      : drain.project_ids.length <= 2
-        ? drain.project_ids.map((id) => projectName.get(id) ?? id).join(', ')
-        : d.scopeSome(drain.project_ids.length)
-  const tone = health === 'ok' ? 'ok' : health === 'failing' ? 'danger' : 'neutral'
+    x.project_ids.length === 0
+      ? ''
+      : x.project_ids.length <= 2
+        ? x.project_ids.map((id) => projectName.get(id) ?? id).join(', ')
+        : d.scopeSome(x.project_ids.length)
   return (
-    <li className="flex min-w-0 flex-col gap-3 border-b border-border-light py-4 first:pt-0 last:border-b-0 last:pb-0">
-      <div className="flex min-w-0 flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1 basis-64">
-          <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <h3 className="min-w-0 truncate text-lg font-medium text-title">{drain.name}</h3>
-            <Badge tone={tone}>{d.health[health]}</Badge>
-            <Badge tone="outline">{d.protocols[drain.protocol] ?? drain.protocol}</Badge>
-          </div>
-          <p className="mt-1 font-mono text-sm text-description [overflow-wrap:anywhere]" title={d.endpoint}>
-            {drain.endpoint}
-          </p>
-          <p className="mt-1 font-desc text-sm text-description">
-            {d.scope}: {scope}
-            {drain.include_build_logs ? ` · ${d.withBuildLogs}` : ''}
-            {drain.headers.length > 0 ? ` · ${drain.headers.map((h) => h.name).join(', ')}` : ''}
-          </p>
-        </div>
-        {owner && (
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" onClick={() => test.mutate()} loading={test.isPending} disabled={!drain.enabled}>
-              <Send />
-              {d.test}
-            </Button>
-            <Button size="sm" onClick={onEdit}>
-              {d.edit}
-            </Button>
-            <Button size="icon-sm" variant="danger-ghost" onClick={onRemove} aria-label={`${d.remove} ${drain.name}`} title={d.remove}>
-              <Trash2 />
-            </Button>
-          </div>
-        )}
+    <li className="flex min-w-0 items-center gap-4 py-4 first:pt-0 last:pb-0" data-testid="log-drain">
+      <div className="min-w-0 flex-1">
+        <h3 className="truncate text-base font-medium text-title">{x.name}</h3>
+        <p className="mt-1 flex min-w-0 items-center gap-1.5 text-sm" title={times.join('\n') || undefined}>
+          <Dot tone={health === 'ok' ? 'ok' : health === 'failing' ? 'danger' : 'neutral'} />
+          <span className="shrink-0 text-body">{d.health[health]}</span>
+          {detail && <span className="min-w-0 truncate text-description">{detail}</span>}
+        </p>
+        <p className="mt-1 flex min-w-0 items-baseline gap-1.5 text-xs text-description">
+          <span className="shrink-0">{[d.protocols[x.protocol] ?? x.protocol, scope].filter(Boolean).join(' · ')}</span>
+          <code className="min-w-0 truncate font-mono" title={x.endpoint}>
+            {x.endpoint}
+          </code>
+        </p>
+        {/* Phones have no room for the figures on the right. */}
+        <p className="mt-1 text-xs tabular-nums text-description sm:hidden">
+          {d.sent} {st.sent.toLocaleString()} · {d.failed} {st.failed.toLocaleString()} · {d.dropped} {st.dropped.toLocaleString()}
+        </p>
       </div>
-      <dl className="grid min-w-0 grid-cols-2 gap-x-4 gap-y-2 font-desc text-sm sm:grid-cols-3 lg:grid-cols-6" title={d.countersHint}>
-        <Stat label={d.lastSuccess} value={st.last_success_at ? relTime(lang, st.last_success_at) : d.never} title={st.last_success_at} />
-        <Stat label={d.lastError} value={st.last_error_at ? relTime(lang, st.last_error_at) : d.never} title={st.last_error_at} />
-        <Stat label={d.sent} value={st.sent.toLocaleString()} />
-        <Stat label={d.dropped} value={st.dropped.toLocaleString()} warn={st.dropped > 0} />
-        <Stat label={d.failed} value={st.failed.toLocaleString()} warn={st.failed > 0} />
-        <Stat label={d.queued} value={st.queued.toLocaleString()} />
+      <dl className="hidden shrink-0 gap-6 sm:flex" title={[d.countersHint, `${d.queued} ${st.queued.toLocaleString()}`].join('\n')}>
+        <RowStat label={d.sent} valueClassName={count(st.sent)}>{st.sent.toLocaleString()}</RowStat>
+        <RowStat label={d.failed} valueClassName={count(st.failed, true)}>{st.failed.toLocaleString()}</RowStat>
+        <RowStat label={d.dropped} valueClassName={count(st.dropped, true)}>{st.dropped.toLocaleString()}</RowStat>
       </dl>
-      {error && <Callout tone="danger">{errorClassText(t, error)}</Callout>}
-      {result && (
-        <div role="status">
-          {result.ok ? (
-            <Callout tone="ok">{d.testOk}</Callout>
-          ) : (
-            <Callout tone="danger">
-              {d.testFailed(
-                [errorClassText(t, result.error_class), result.status_code ? d.httpStatus(result.status_code) : ''].filter(Boolean).join(' · '),
-              )}
-            </Callout>
-          )}
+      {owner && (
+        <div className="flex shrink-0 gap-0.5">
+          <Button size="icon-sm" variant="ghost" aria-label={`${d.test} ${x.name}`} title={d.test} loading={testing} disabled={!x.enabled || (busy && !testing)} onClick={onTest}>
+            <Send />
+          </Button>
+          <Button size="icon-sm" variant="ghost" aria-label={`${d.edit} ${x.name}`} title={d.edit} onClick={onEdit}>
+            <Pencil />
+          </Button>
+          <Button size="icon-sm" variant="ghost" aria-label={`${d.remove} ${x.name}`} title={d.remove} onClick={onRemove}>
+            <Trash2 />
+          </Button>
         </div>
       )}
     </li>
-  )
-}
-
-function Stat({ label, value, title, warn }: { label: string; value: string; title?: string; warn?: boolean }) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-description">{label}</dt>
-      <dd className={warn ? 'tabular-nums text-warning-fg' : 'tabular-nums text-title'} title={title}>
-        {value}
-      </dd>
-    </div>
   )
 }
 

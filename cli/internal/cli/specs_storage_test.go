@@ -51,6 +51,7 @@ var storageCases = []specCase{
 	{spec: "worker versions", args: []string{"worker", "versions", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/worker/versions"},
 	{spec: "worker version", args: []string{"worker", "version", "--org", "org_1", "--project", "prj_1", "--revision", "abc123"}, method: "GET", uri: prj + "/worker/versions/abc123"},
 	{spec: "worker deploy", args: []string{"worker", "deploy", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--revision", "abc123"}, method: "POST", uri: prj + "/worker/deploy", body: `{"environment_id":"env_1","revision":"abc123"}`},
+	{spec: "worker deploy", args: []string{"worker", "deploy", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--override-reason", "hotfix"}, method: "POST", uri: prj + "/worker/deploy", body: `{"environment_id":"env_1","override_reason":"hotfix"}`},
 	{spec: "worker invoke", args: []string{"worker", "invoke", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--path", "/health"}, method: "POST", uri: prj + "/worker/invoke", body: `{"environment_id":"env_1","method":"GET","path":"/health"}`},
 	{spec: "worker invoke", args: []string{"worker", "invoke", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--path", "/items", "--method", "POST", "--headers", `{"X-A":"1"}`, "--body", `{"n":1}`}, method: "POST", uri: prj + "/worker/invoke", body: `{"environment_id":"env_1","method":"POST","path":"/items","headers":{"X-A":"1"},"body":"{\"n\":1}"}`},
 

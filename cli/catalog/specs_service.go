@@ -24,6 +24,10 @@ var serviceSpecs = []*spec{
 			}
 			return nil
 		}},
+	{name: "service scale-now", use: "Set a fixed replica count and apply it now to production, without a redeploy (not while autoscaling is on)", method: "POST", path: svcP + "/scale", scope: "deploy",
+		body: []field{field{flag: "replicas", key: "replicas", usage: "Replicas, 1-20", kind: KindInt, required: true}, str("env", "environment_id", "Production environment ID (default production; a preview is refused with 422)")}},
+	{name: "service scale-events", use: "Replica count history, newest first, with the decisions that were blocked", method: "GET", path: svcP + "/scale-events", scope: "services:read",
+		query: []qparam{q("limit", "limit", "1-200 (default 50)")}},
 	{name: "service delete", use: "Delete a service with everything it runs and stores", method: "DELETE", path: svcP, scope: "services:write"},
 	{name: "service check", use: "Zero-downtime readiness hints", method: "GET", path: svcP + "/check", scope: "services:read"},
 	{name: "service production", use: "Production status", method: "GET", path: svcP + "/production", scope: "services:read"},
@@ -64,7 +68,8 @@ var serviceSpecs = []*spec{
 
 	// ---- deployments ----
 	{name: "deployment create", use: "Queue a deployment", method: "POST", path: svcP + "/deployments", scope: "deploy", wait: true, aliases: []string{"deploy"},
-		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("ref", "ref", "Commit SHA (7 to 40 lowercase hex characters)"), str("mode", "mode", "rebuild (default) or redeploy")},
+		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("ref", "ref", "Commit SHA (7 to 40 lowercase hex characters)"), str("mode", "mode", "rebuild (default) or redeploy"),
+			str("override-reason", "override_reason", "Owners only (scope deploy:approve): release past the project's release policy; at most 500 characters")},
 		before: func(in *invocation) error {
 			mode, _ := in.body["mode"].(string)
 			if mode == "" {
@@ -89,7 +94,13 @@ var serviceSpecs = []*spec{
 	{name: "deployment list", use: "Deployments of a service, newest first", method: "GET", path: svcP + "/deployments", scope: "services:read",
 		query: []qparam{envQuery, q("status", "status", "Comma-separated statuses"), q("before", "before", "Cursor from the previous page's next"), q("limit", "limit", "1-100 (default 20)")}},
 	{name: "deployment get", use: "A deployment with its events and instances", method: "GET", path: depP, scope: "services:read"},
-	{name: "deployment rollback", use: "New deployment reusing this deployment's image", method: "POST", path: depP + "/rollback", scope: "deploy", wait: true},
+	{name: "deployment rollback", use: "New deployment reusing this deployment's image", method: "POST", path: depP + "/rollback", scope: "deploy", wait: true,
+		body: []field{str("override-reason", "override_reason", "Owners only (scope deploy:approve): release past the project's release policy; at most 500 characters")}},
+	{name: "deployment approvals", use: "Approvals of a release held by the release policy, and whether you may decide", method: "GET", path: depP + "/approvals", scope: "services:read"},
+	{name: "deployment approve", use: "Approve a held release (the policy says who may; the release starts once enough approved)", method: "POST", path: depP + "/approve", scope: "deploy:approve", emptyObject: true,
+		body: []field{str("comment", "comment", "At most 500 characters")}},
+	{name: "deployment reject", use: "Reject a held release: it is cancelled", method: "POST", path: depP + "/reject", scope: "deploy:approve", emptyObject: true,
+		body: []field{str("comment", "comment", "At most 500 characters")}},
 	{name: "deployment cancel", use: "Cancel before it switches traffic", method: "POST", path: depP + "/cancel", scope: "deploy"},
 	{name: "deployment log", use: "The stored build and run log (text)", method: "GET", path: depP + "/build-log", scope: "logs:read", out: OutText, aliases: []string{"deployment build-log"}},
 	{name: "deployment watch", use: "Follow a deployment's status, events and log until it ends", method: "GET", path: depP + "/stream", scope: "logs:read", out: OutSSE, aliases: []string{"deployment stream"}},
@@ -159,7 +170,8 @@ var serviceFields = []field{
 	str("kind", "kind", "http (default), grpc or background (no port, domains or HTTP checks)"),
 	num("port", "port", "Container port (0 = not exposed)"),
 	boolean("public", "public", "Route a domain to it"),
-	num("replicas", "replicas", "Replicas"),
+	num("replicas", "replicas", "Replicas (autoscaling owns it while --autoscale is set)"),
+	raw("autoscale", "autoscale", "JSON {min, max, cpu_percent, memory_percent, qps_per_replica}, replaced as a whole; null turns autoscaling off"),
 	str("strategy", "strategy", "bluegreen, recreate or canary"),
 	num("canary-percent", "canary_percent", "1-99, with strategy canary"),
 	num("cpu", "resources.cpu_milli", "CPU limit (milli)"),

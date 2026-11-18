@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, Plus, ShieldCheck } from 'lucide-react'
+import { ChevronDown, Plus } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { errorText, useT } from '@/i18n'
@@ -87,7 +87,7 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
       <Field htmlFor="https-default-provider" label={h.defaultProvider}><NativeSelect id="https-default-provider" value={data.default_provider_id ?? ''} disabled={setDefault.isPending || !data.base_domain} onChange={(e) => setDefault.mutate(e.target.value)}><option value="">{h.noDefault}</option>{data.providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</NativeSelect></Field>
     </CardBody></Card>}
     {!canWrite && <Callout>{h.owner}</Callout>}
-    {show('providers') && !projectId && <Card><CardHeader className={SEC_HEAD} title={h.providers} icon={<ShieldCheck />} description={h.providerHint}
+    {show('providers') && !projectId && <Card><CardHeader className={SEC_HEAD} description={h.providerHint}
       actions={canWrite && data.providers.length > 0 && <Button size="sm" onClick={() => setEditing(null)}><Plus />{h.addProvider}</Button>} /><CardBody className={SEC_BODY}>
       {data.providers.length === 0
         ? <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed border-border bg-fill-weak px-4 py-4">

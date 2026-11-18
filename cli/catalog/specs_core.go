@@ -25,6 +25,10 @@ var coreSpecs = []*spec{
 	{name: "org notifications", use: "Notification channels", method: "GET", path: orgP + "/notifications", scope: "org:read"},
 	{name: "org notifications-set", use: "Replace the notification channels (JSON body)", method: "PUT", path: orgP + "/notifications", scope: "org:admin", dataFile: true,
 		body: []field{str("language", "language", "zh or en"), raw("items", "items", "JSON array of channels")}},
+	{name: "org release-policy", use: "Default release policy: who may release to production, approvals, freeze windows", method: "GET", path: orgP + "/release-policy", scope: "org:read"},
+	{name: "org release-policy-set", use: "Replace the default release policy (the whole policy; --data-file for freezes)", method: "PUT", path: orgP + "/release-policy", scope: "org:admin", dataFile: true, body: releasePolicyFields},
+	{name: "org release-policy-delete", use: "Remove the default release policy", method: "DELETE", path: orgP + "/release-policy", scope: "org:admin"},
+	{name: "org approvals", use: "Releases of the organization waiting for approval", method: "GET", path: orgP + "/approvals", scope: "services:read", aliases: []string{"approvals"}},
 	{name: "org backup-target", use: "Show the S3 backup target", method: "GET", path: orgP + "/backup-target", scope: "org:read"},
 	{name: "org backup-target-set", use: "Set the S3 backup target", method: "PUT", path: orgP + "/backup-target", scope: "org:admin", dataFile: true,
 		body: []field{str("endpoint", "endpoint", "https endpoint"), str("region", "region", "Region"), str("bucket", "bucket", "Bucket"), str("prefix", "prefix", "Key prefix"),
@@ -38,6 +42,9 @@ var coreSpecs = []*spec{
 	{name: "project update", use: "Change name, preview settings, protection or toolbar", method: "PATCH", path: projP, scope: "projects:write", dataFile: true,
 		body: []field{str("name", "name", "New name"), boolean("previews-enabled", "previews_enabled", "Deploy pull request previews"), num("preview-idle-hours", "preview_idle_hours", "Archive idle previews after this many hours"),
 			list("preview-copy-keys", "preview_copy_keys", "Variables copied into new previews (comma-separated)"), raw("protection", "protection", "JSON {previews, production, forward_user}"), raw("toolbar", "toolbar", "JSON {previews, production}")}},
+	{name: "project release-policy", use: "The project's release policy, the one that applies and where it comes from", method: "GET", path: projP + "/release-policy", scope: "projects:read"},
+	{name: "project release-policy-set", use: "Replace the project's release policy (the whole policy; it replaces the org default)", method: "PUT", path: projP + "/release-policy", scope: "org:admin", dataFile: true, body: releasePolicyFields},
+	{name: "project release-policy-delete", use: "Remove the project's own policy (the org default applies again)", method: "DELETE", path: projP + "/release-policy", scope: "org:admin"},
 	{name: "project delete", use: "Delete a project and every service in it", method: "DELETE", path: projP, scope: "projects:delete"},
 	{name: "project https", use: "Project HTTPS certificate status", method: "GET", path: projP + "/https", scope: "projects:read"},
 	{name: "project api-tokens", use: "List API tokens (alias of api-token list)", method: "GET", path: projP + "/api-tokens", scope: "projects:read"},
@@ -58,4 +65,16 @@ var coreSpecs = []*spec{
 	{name: "preview share", use: "Create a share link (the URL is shown once)", method: "POST", path: envP + "/share-links", scope: "projects:write", emptyObject: true,
 		body: []field{num("ttl-hours", "ttl_hours", "1-168 (default 24)")}},
 	{name: "preview unshare", use: "Revoke a share link", method: "DELETE", path: orgP + "/share-links/{share}", scope: "projects:write"},
+}
+
+// releasePolicyFields are the fields of core.ReleasePolicy a client sets. A PUT replaces the
+// whole policy, so a field left out takes its default.
+var releasePolicyFields = []field{
+	str("deployers", "deployers", "Least role that may release to production: member (default) or owner"),
+	num("required-approvals", "required_approvals", "0-3: approvals a release needs before it starts"),
+	str("approvers", "approvers", "Least role that may approve: owner (default) or member"),
+	boolean("forbid-self-approval", "forbid_self_approval", "The user who created a release cannot approve it; someone else must (default false: approvers may approve their own release)"),
+	boolean("rollback-needs-approval", "rollback_needs_approval", "Rollbacks need approvals too (freezes never stop one)"),
+	num("approval-timeout-hours", "approval_timeout_hours", "1-168 (default 24): cancel a release nobody decided on"),
+	raw("freezes", "freezes", "JSON array of freeze windows {name, kind once|weekly, start, end, start_day, start_time, end_day, end_time, timezone}"),
 }

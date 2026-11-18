@@ -312,6 +312,16 @@ func (r *Registry) HTTPRate(nodeID string) (HTTPRate, bool) {
 	return r.metrics.HTTPRate(nodeID, r.now())
 }
 
+// RecentUsage is metricsAgg.RecentUsage at the registry's clock.
+func (r *Registry) RecentUsage(want map[string]string, window time.Duration) map[string]InstanceUsage {
+	return r.metrics.RecentUsage(want, r.now(), window)
+}
+
+// DomainRates is metricsAgg.DomainRates at the registry's clock.
+func (r *Registry) DomainRates(maxAge time.Duration) (map[string]float64, bool) {
+	return r.metrics.DomainRates(r.now(), maxAge)
+}
+
 // LastHeartbeat returns the latest heartbeat of the node's current connection; false when it is
 // not connected or has not sent one on this connection yet. Callers read edge and plugin
 // readiness from it, which a heartbeat from before a reconnect (an agent restart) cannot vouch for.
@@ -750,7 +760,7 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 	if hb.GetAtUnix() == 0 {
 		at = r.now()
 	}
-	r.metrics.add(nodeID, at, hb.GetContainers())
+	r.metrics.addAt(nodeID, at, r.now(), hb.GetContainers())
 	r.metrics.addNode(nodeID, at, hb)
 	r.metrics.addHTTP(nodeID, r.now(), hb)
 }
@@ -788,6 +798,8 @@ type metricsAgg struct {
 	httpPrev         map[string]httpBaseline
 	httpBuckets      map[httpKey]*store.HTTPMetric
 	httpClosedBefore int64
+	httpRates        map[string]domainRate
+	usage            map[string][]usageSample
 }
 
 func newMetricsAgg(st store.Store, log *slog.Logger) *metricsAgg {
@@ -795,13 +807,22 @@ func newMetricsAgg(st store.Store, log *slog.Logger) *metricsAgg {
 }
 
 func (m *metricsAgg) add(nodeID string, at time.Time, cs []*agentpb.ContainerStats) {
+	m.addAt(nodeID, at, at, cs)
+}
+
+// addAt is add with the panel's receive time. Minute buckets follow the agent's clock (at),
+// as before; the recent-usage window follows the panel's (received), so a node whose clock is
+// off neither loses its samples nor expires another node's.
+func (m *metricsAgg) addAt(nodeID string, at, received time.Time, cs []*agentpb.ContainerStats) {
 	minute := at.Unix() / 60
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.pruneUsage(received)
 	for _, c := range cs {
 		if c.GetInstanceId() == "" {
 			continue
 		}
+		m.addUsage(nodeID, received, c)
 		k := aggKey{c.GetInstanceId(), minute, nodeID}
 		a := m.aggs[k]
 		if a == nil {

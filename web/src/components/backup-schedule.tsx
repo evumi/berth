@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils'
 import { useLang, useT } from '@/i18n'
 import { Button } from '@/components/ui/button'
 import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
+import { TimeSelect } from '@/components/ui/time-select'
 
 function useDebounced<T>(value: T, ms: number): T {
   const [v, setV] = React.useState(value)
@@ -71,14 +72,12 @@ export function BackupSchedulePicker({ org, value, onChange, disabled, saved, ta
 
   const timeInput = (
     <Field label={T.time} htmlFor={id('time')} error={fieldErr('hour') ?? fieldErr('minute')}>
-      <Input
+      <TimeSelect
         id={id('time')}
-        type="time"
-        step={60}
         value={hhmm(value.hour, value.minute)}
         disabled={disabled}
-        onChange={(e) => {
-          const p = parseTime(e.target.value)
+        onChange={(v) => {
+          const p = parseTime(v)
           if (p) set(p)
         }}
         className="sm:w-36"

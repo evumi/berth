@@ -48,6 +48,11 @@ export const qk = {
   deploymentPages: (org: string, s: string, env: string, status: string) =>
     ['org', org, 'service', s, 'deployment-pages', env, status] as const,
   deployment: (org: string, d: string) => ['org', org, 'deployment', d] as const,
+  deploymentApprovals: (org: string, d: string) => ['org', org, 'deployment', d, 'approvals'] as const,
+  scaleEvents: (org: string, s: string, env: string) => ['org', org, 'service', s, 'scale-events', env] as const,
+  orgReleasePolicy: (org: string) => ['org', org, 'release-policy'] as const,
+  projectReleasePolicy: (org: string, p: string) => ['org', org, 'project', p, 'release-policy'] as const,
+  pendingApprovals: (org: string) => ['org', org, 'approvals'] as const,
   buildLog: (org: string, d: string) => ['org', org, 'deployment', d, 'build-log'] as const,
   domains: (org: string, s: string, env: string) => ['org', org, 'service', s, 'domains', env] as const,
   metrics: (org: string, s: string, env: string, since: string) =>
@@ -147,6 +152,15 @@ export const q = {
     }),
   deployment: (org: string, d: string) =>
     queryOptions({ queryKey: qk.deployment(org, d), queryFn: () => api.deployment(org, d) }),
+  deploymentApprovals: (org: string, d: string) =>
+    queryOptions({ queryKey: qk.deploymentApprovals(org, d), queryFn: () => api.deploymentApprovals(org, d), refetchInterval: 10_000 }),
+  scaleEvents: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.scaleEvents(org, s, env), queryFn: () => api.scaleEvents(org, s, 50), refetchInterval: 15_000 }),
+  orgReleasePolicy: (org: string) => queryOptions({ queryKey: qk.orgReleasePolicy(org), queryFn: () => api.orgReleasePolicy(org) }),
+  projectReleasePolicy: (org: string, p: string) =>
+    queryOptions({ queryKey: qk.projectReleasePolicy(org, p), queryFn: () => api.projectReleasePolicy(org, p), refetchInterval: 60_000 }),
+  pendingApprovals: (org: string) =>
+    queryOptions({ queryKey: qk.pendingApprovals(org), queryFn: () => api.pendingApprovals(org), refetchInterval: 20_000 }),
   buildLog: (org: string, d: string) =>
     queryOptions({ queryKey: qk.buildLog(org, d), queryFn: () => api.buildLog(org, d), staleTime: Infinity }),
   domains: (org: string, s: string, env: string) =>

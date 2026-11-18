@@ -30,7 +30,7 @@ export function AccountSettingsSection() {
   const save = useMutation({ mutationFn: (allow_registration: boolean) => api.saveAccountPolicy({ allow_registration }), onSuccess: (data) => { qc.setQueryData(['platform-accounts'], data); void qc.invalidateQueries({ queryKey: ['registration'] }); toast(a.saved) } })
   if (state.isPending) return <SettingsSkeleton variant="switch" />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => state.refetch()} />
-  return <Card><CardHeader title={a.access} description={a.accessHint} /><CardBody>
+  return <Card><CardHeader description={a.accessHint} /><CardBody>
     <label className="flex items-start justify-between gap-6"><span><span className="block text-base font-medium text-title">{a.registration}</span><span className="mt-1 block max-w-2xl font-desc text-sm text-description">{a.registrationHint}</span></span><Switch aria-label={a.registration} checked={state.data.allow_registration} disabled={save.isPending} onCheckedChange={(v) => save.mutate(v)} /></label>
     {save.error && <Callout tone="danger" className="mt-4">{errorText(t, save.error)}</Callout>}
   </CardBody></Card>
@@ -52,7 +52,7 @@ function MailForm({ settings }: { settings: MailSettings }) {
   const save = useMutation({ gcTime: 0, mutationFn: () => api.saveMailSettings({ enabled, provider: 'resend', from, reply_to: replyTo, ...(clearKey ? {api_key: ''} : key ? {api_key: key} : {}) }), onSuccess: (data) => { setKey(''); setClearKey(false); setFrom(data.from); setReplyTo(data.reply_to); qc.setQueryData(['platform-mail'], data); toast(a.saved); test.reset() } })
   const test = useMutation({ mutationFn: api.testMail, onSuccess: () => toast(a.sent) })
   return <form className="space-y-6" onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
-    <Card><CardHeader title={a.mail} description={a.mailHint} /><CardBody className="space-y-5">
+    <Card><CardHeader description={a.mailHint} /><CardBody className="space-y-5">
       <label className="flex items-center justify-between gap-4 text-base font-medium text-title">{a.mailEnabled}<Switch aria-label={a.mailEnabled} checked={enabled} disabled={save.isPending} onCheckedChange={setEnabled} /></label>
       <div className="grid gap-5 sm:grid-cols-2">
         <Field label={a.provider} htmlFor="mail-provider"><Input id="mail-provider" value="Resend" readOnly /></Field>
@@ -62,7 +62,7 @@ function MailForm({ settings }: { settings: MailSettings }) {
       </div>
       {settings.key_set && <label className="flex items-center gap-3 font-desc text-sm text-description"><input type="checkbox" checked={clearKey} disabled={save.isPending} onChange={(e) => {setClearKey(e.target.checked); if(e.target.checked) {setKey(''); setEnabled(false)}}} />{a.clearKey}</label>}
       {save.error && <Callout tone="danger">{errorText(t, save.error)}</Callout>}
-    </CardBody><CardFooter className="justify-end bg-fill-weak"><Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>{t.common.save}</Button></CardFooter></Card>
+    </CardBody><CardFooter className="justify-end"><Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>{t.common.save}</Button></CardFooter></Card>
     <Card><CardHeader title={a.testMail} description={a.testHint} /><CardBody className="space-y-4"><p className="break-all font-mono text-sm text-description">{me.user.email}</p>{test.error && <Callout tone="danger">{errorText(t, test.error)}</Callout>}<Button type="button" disabled={!settings.enabled || dirty || save.isPending} loading={test.isPending} onClick={() => test.mutate()}>{a.testMail}</Button></CardBody></Card>
   </form>
 }

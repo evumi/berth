@@ -90,24 +90,10 @@ func PlanMigration(ctx context.Context, sys store.SystemStore, os store.OrgStore
 // health check and enters the routes before the old copy leaves them, so the other replicas
 // keep serving throughout and a failure leaves the old copy routed.
 func (r *run) migrate(ctx context.Context) error {
-	all, err := r.os.ServiceInstances(ctx, r.svc.ID, r.env.ID)
+	err := r.loadOld(ctx)
 	if err != nil {
-		return fmt.Errorf("could not load running instances: %w", err)
+		return err
 	}
-	for _, i := range all {
-		switch {
-		case i.DeploymentID == r.dep.ID:
-		case i.State == core.InstanceHealthy:
-			r.old = append(r.old, i)
-		default:
-			r.leftovers = append(r.leftovers, i)
-		}
-	}
-	snap := make([]oldRouting, len(r.old))
-	for i, x := range r.old {
-		snap[i] = oldRouting{ID: x.ID, Weight: x.Weight, State: x.State}
-	}
-	_ = r.o.journal.update(r.dep.ID, func(e *journalEntry) { e.Old = snap })
 
 	nodes := map[string]*core.Node{}
 	var targets []*core.Instance

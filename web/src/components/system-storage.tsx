@@ -69,11 +69,11 @@ function StorageView({ data }: { data: Storage }) {
   })
   return <div className="flex flex-col gap-6">
     <Card>
-      <CardHeader className="px-5 pt-5" icon={<HardDrive />} title={s.title} description={s.subtitle} actions={<div className="flex flex-wrap gap-2">
+      <CardHeader className="pt-5" description={s.subtitle} actions={<div className="flex flex-wrap gap-2">
         <Button size="sm" variant="secondary" loading={refresh.isPending} onClick={() => refresh.mutate()}><RefreshCw />{s.refresh}</Button>
         <Button size="sm" variant="primary" disabled={!data.nodes.some((n) => n.status === 'ok')} onClick={() => setCleanup({ kind: 'all' })}>{s.cleanupAll}</Button>
       </div>} />
-      <CardBody className="flex flex-col gap-4 px-5 pb-5">
+      <CardBody className="flex flex-col gap-4 pb-5">
         <Schedule data={data} />
         {!data.nodes.length && <p className="font-desc text-sm text-description">{s.noNodes}</p>}
         {data.nodes.map((n) => <NodePanel key={n.node_id} node={n} name={nodeName(n.node_id)} onCleanup={() => setCleanup({ kind: 'node', nodeId: n.node_id, name: nodeName(n.node_id) })} onDelete={(volume) => setDeleting({ node: n.node_id, volume })} />)}
@@ -194,7 +194,7 @@ function ServiceTable({ rows, onCleanup }: { rows: ServiceStorage[]; onCleanup: 
     ]
   }, [header, s, onCleanup, label])
   return <Card data-testid="storage-services">
-    <CardHeader className="px-5 pt-5" title={s.services} description={s.servicesHint} />
+    <CardHeader className="pt-5" title={s.services} description={s.servicesHint} />
     {rows.length === 0 ? <EmptyState icon={HardDrive} title={s.noServices} /> : <DataTable columns={columns} data={sorted} getRowId={(r) => r.org_id + '/' + r.service_id} meta={{
       name: { className: 'w-full max-w-0' },
       image_bytes: { hideOnMobile: true, className: 'text-right' },

@@ -1,3 +1,4 @@
+import { ServiceReplicas } from '@/components/autoscale'
 import { ServiceGeoSettings } from '@/components/geo-settings'
 import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
@@ -7,7 +8,7 @@ import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, Cpu, Database, GitBranch, Globe, Info, Network, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { ArrowRight, Database, GitBranch, Globe, Info, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/lib/types'
@@ -448,7 +449,7 @@ function SettingsTab() {
 
       <ServiceSettingsPanel tab="networking" current={tab}>
         {sectionForm('networking', (
-          <SettingsCard icon={<Network />} title={t.settings.networkCard} description={t.settings.networkCardHint}>
+          <SettingsCard description={t.settings.networkCardHint}>
             <div className="flex flex-col gap-6">
               {background ? (
                 <p className="font-desc text-sm text-description">{t.serviceKind.backgroundNote}</p>
@@ -469,7 +470,7 @@ function SettingsTab() {
 
       <ServiceSettingsPanel tab="resources" current={tab}>
         {sectionForm('resources', (
-          <SettingsCard icon={<Cpu />} title={t.settings.resourcesCard} description={t.settings.resourcesCardHint}>
+          <SettingsCard description={t.settings.resourcesCardHint}>
             <div className="flex flex-col gap-6">
               {unusedWorkerVolume && (
                 <Callout
@@ -481,7 +482,17 @@ function SettingsTab() {
                 </Callout>
               )}
               <div className="grid gap-5 sm:grid-cols-2">
-                {num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
+                <div className="sm:col-span-2">
+                  <ServiceReplicas
+                    org={org}
+                    svc={svc}
+                    canWrite={canWrite}
+                    production={env.kind === 'production'}
+                    envId={env.id}
+                    entered={v.replicas}
+                    fixedInput={num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
+                  />
+                </div>
                 {num('cpu', t.wizard.cpu)}
                 {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
                 {num('memoryMb', t.wizard.memory)}

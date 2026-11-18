@@ -31,7 +31,7 @@ async function lastRequest(page: Page, method: string, path: RegExp): Promise<Mo
   return found!
 }
 
-const rows = (page: Page) => page.getByTestId('api-token-row')
+const rows = (page: Page) => page.getByTestId('api-tokens').locator('tbody tr')
 const row = (page: Page, name: string) => rows(page).filter({ hasText: name })
 
 test('create a token: the secret is shown once, then listed by prefix and revoked', async ({ page, context }) => {

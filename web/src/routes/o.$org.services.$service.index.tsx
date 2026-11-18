@@ -23,8 +23,10 @@ import { DatabaseMembers } from '@/components/database-members'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Deployment, Instance } from '@/lib/types'
 import { isTerminal } from '@/lib/types'
+import { statusKey } from '@/lib/release'
 import { cn, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
+import { useReleaseText } from '@/i18n/release'
 import { can, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, DeployStatusBadge, Dot, Mono, Segmented, statusTone } from '@/components/common'
@@ -88,7 +90,9 @@ function OverviewTab() {
   const role = useOrgRole(org)
   const deps = useQuery(q.deployments(org, svc.id, env.id))
   const items = deps.data?.items ?? []
-  const current = items.find((d) => !isTerminal(d.status)) ?? items[0]
+  // What is running now, else the newest. A release held for approval is not running: it only
+  // leads the page when it is the newest deployment.
+  const current = items.find((d) => !isTerminal(d.status) && !d.awaiting_approval) ?? items[0]
   // The serving version comes from the service summary, not from this page of history: a run of
   // newer failed deployments can push it past the newest 30.
   const summaries = useQuery(q.services(org, svc.project_id))
@@ -200,7 +204,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
   const domains = useQuery({ ...q.domains(org, svc.id, env.id), enabled: !db })
   const hosts = dep?.status === 'live' ? (domains.data?.items ?? []).map((d) => d.hostname) : []
   // What the page serves now: the live deployment's status, else the latest one's.
-  const status = dep?.status ?? 'none'
+  const status = dep ? statusKey(dep) : 'none'
   const branch = svc.source.type === 'git' ? svc.source.branch : undefined
   return (
     <Card className="@container/overview rounded-xl p-5">
@@ -312,6 +316,7 @@ function DeploymentCard({
 }) {
   const t = useT()
   const lang = useLang()
+  const rel = useReleaseText()
   const { env } = useServiceEnv()
   const userName = useUserName(org)
   const detail = useDeploymentDetail(org, summary.id)
@@ -348,7 +353,7 @@ function DeploymentCard({
         <div className="flex flex-col gap-3 @[36rem]/deployment:flex-row @[36rem]/deployment:items-start @[36rem]/deployment:justify-between">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <DeployStatusBadge status={dep.status} />
+              <DeployStatusBadge status={statusKey(dep)} />
               {isCurrentLive && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
               {active && (
                 <span className="inline-flex items-center gap-1.5 font-desc text-xs text-info-fg">
@@ -428,7 +433,7 @@ function DeploymentCard({
                 <BuildLogViewer depId={dep.id} text={logText} className="max-h-80" />
               ) : (
                 <p className="rounded-md border border-dashed border-border-light px-4 py-6 text-center font-desc text-base text-description">
-                  {active ? t.common.loading : t.deployments.noDeployLog}
+                  {dep.awaiting_approval ? rel.approvals.hint : active ? t.common.loading : t.deployments.noDeployLog}
                 </p>
               )}
             </div>

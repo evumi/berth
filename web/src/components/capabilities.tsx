@@ -12,10 +12,9 @@ import { storageApi, storageKey, type StorageStandbyStatus, type StorageView } f
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError } from './shell'
 import { Dot, ErrorState, Mono, Segmented } from './common'
-import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
-import { Card, CardBody, CardHeader } from './ui/card'
+import { Card, CardBody } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, Skeleton, toast } from './ui/feedback'
 import { Checkbox, Input } from './ui/input'
@@ -430,8 +429,8 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
   const busy = valkeyBusy(c)
   return (
     <Card>
-      <CardHeader className={SEC_HEAD} title={t.caps.title} description={t.caps.hint} />
-      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-4')}>
+      {/* No section header: the page header names this page, so the list lines up with it. */}
+      <CardBody className="flex flex-col gap-4 py-0">
         {!canWrite && <Callout>{t.caps.readonly}</Callout>}
         <ul className="divide-y divide-border-light" data-testid="capabilities">
           {ORDER.map((name) => {
@@ -439,7 +438,7 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
             const on = !!c?.[name]?.enabled
             const valkey = VALKEY_CAPABILITIES.includes(name)
             return (
-              <li key={name} className="flex items-start gap-3 px-3.5 py-3.5 max-sm:px-3">
+              <li key={name} className="flex items-start gap-3 py-3.5 first:pt-0">
                 <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface text-subtitle shadow-xs [&_svg]:size-4">
                   <Icon strokeWidth={1.8} />
                 </span>

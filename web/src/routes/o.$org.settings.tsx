@@ -1,5 +1,7 @@
 import { Outlet, createFileRoute, useLocation } from '@tanstack/react-router'
 import { useT } from '@/i18n'
+import { useOrgVariablesText } from '@/i18n/org-variables'
+import { useReleaseText } from '@/i18n/release'
 import { PageHeader } from '@/components/common'
 
 export const Route = createFileRoute('/o/$org/settings')({
@@ -8,9 +10,28 @@ export const Route = createFileRoute('/o/$org/settings')({
 
 function SettingsLayout() {
   const t = useT()
-  const path = useLocation({select: (location) => location.pathname})
+  const rel = useReleaseText()
+  const vars = useOrgVariablesText()
+  // Each page is titled after its own subject (the word its nav item uses), with what it is
+  // for underneath. Pages whose first heading used to repeat that no longer carry it.
+  const path = useLocation({ select: (location) => location.pathname })
+  const tabs = t.orgSettings.tabs
+  const pages: Record<string, { title: string; description?: string }> = {
+    system: { title: tabs.system },
+    git: { title: t.github.settingsTitle },
+    https: { title: tabs.https },
+    analytics: { title: tabs.analytics },
+    notifications: { title: tabs.notifications },
+    backups: { title: tabs.backups },
+    platform: { title: tabs.platform },
+    variables: { title: vars.title, description: vars.subtitle },
+    'log-drains': { title: t.logDrains.title, description: t.logDrains.subtitle },
+    'registry-credentials': { title: t.remoteBuild.registries, description: t.remoteBuild.registriesHint },
+    release: { title: rel.nav, description: rel.policy.orgDescription },
+  }
+  const page = pages[path.replace(/\/$/, '').split('/settings/')[1] ?? ''] ?? { title: t.orgSettings.title }
   return <>
-    <PageHeader title={path.endsWith('/settings/system') ? t.orgSettings.tabs.system : path.endsWith('/settings/git') ? t.github.settingsTitle : path.endsWith('/settings/https') ? t.orgSettings.tabs.https : path.endsWith('/settings/analytics') ? t.orgSettings.tabs.analytics : t.orgSettings.title} />
-    <div className="flex min-w-0 flex-col gap-6"><Outlet /></div>
+    <PageHeader title={page.title} description={page.description} />
+    <div className="flex min-w-0 flex-col gap-8"><Outlet /></div>
   </>
 }

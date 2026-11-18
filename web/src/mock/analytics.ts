@@ -5,6 +5,7 @@ type Hooks = {
   on: (method: string, pattern: string, handler: Handler) => void
   json: (status: number, body: unknown) => Response
   err: (status: number, code: string, message: string) => Response
+  flag: (name: string, fallback: string) => string
 }
 
 const dimensions: Record<string, [string, number][]> = {
@@ -45,7 +46,10 @@ const per = (service: string): Per => {
   return s
 }
 const dataStatus = (s: Per) => (s.collection.mode === 'off' ? 'empty' : 'receiving')
-const state = (s: Per) => ({
+// ?analytics=reauth: the Evumi connection expired or was revoked; connecting again clears it.
+let reauth = false
+const state = (s: Per) => reauth ? { ...ready(s), status: 'reauth_required', connection: { ...ready(s).connection, status: 'reauth_required' } } : ready(s)
+const ready = (s: Per) => ({
   contract: 1, status: s.bound ? 'ready' : 'needs_site', dataDomain: s.site.domain,
   providers: [{ id: 'provider_mock', name: 'Evumi', url: 'https://analytics.example.com', kind: 'managed', trusted: true, recommended: true }],
   connection: { id: 'connection_mock', providerId: 'provider_mock', team: { id: 'team_mock', name: 'Harbor' }, scopes: ['reports:read'], status: 'active' },
@@ -58,7 +62,8 @@ const state = (s: Per) => ({
 const isWeb = (s: (typeof F.services)[number]) =>
   s.source.type !== 'database' && s.source.type !== 'worker' && s.port > 0 && s.public
 
-export function installAnalyticsMock({ on, json, err }: Hooks) {
+export function installAnalyticsMock({ on, json, err, flag }: Hooks) {
+  reauth = flag('analytics', 'default') === 'reauth'
   const project = (m: RegExpMatchArray) => F.projects.find((p) => p.org_id === m[1] && p.id === m[2])
   const pbase = '/orgs/:org/projects/:project/analytics'
   const inProject = (p: string) => F.services.filter((s) => s.project_id === p && isWeb(s))
@@ -105,6 +110,12 @@ export function installAnalyticsMock({ on, json, err }: Hooks) {
       return handler(per(service.id), match, body, url)
     })
   register('GET', '', (s) => json(200, state(s)))
+  // The real panel answers with Evumi's consent page; the mock comes straight back, connected.
+  register('POST', '/connect', (_s, _match, body) => {
+    reauth = false
+    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('berth_mock_analytics', 'default')
+    return json(200, { authorizeUrl: typeof body?.returnTo === 'string' ? body.returnTo.split('?')[0] : '/' })
+  })
   register('DELETE', '', (s) => { s.bound = false; s.collection = { mode: 'off', state: 'idle', problem: null }; return json(200, state(s)) })
   register('POST', '/bind', (s, _match, body) => {
     if (body?.siteId !== s.site.id) return err(404, 'not_found', 'Site not found')

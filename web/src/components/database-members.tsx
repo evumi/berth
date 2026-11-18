@@ -11,7 +11,7 @@ export function DatabaseMembers({ org, service, environment }: { org: string; se
   return (
     <Card className="min-w-0 rounded-xl">
       <CardHeader icon={<Database />} title={t.cluster.title} />
-      <div className="px-5 pb-5">
+      <div className="pb-5">
         {members.isPending ? <Skeleton className="h-16 w-full" /> : members.isError ? <Callout>{t.cluster.error}</Callout> : !members.data.items.length ? (
           <p className="text-sm text-description">{t.cluster.empty}</p>
         ) : (

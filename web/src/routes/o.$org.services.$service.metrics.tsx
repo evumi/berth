@@ -14,6 +14,7 @@ import { fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { useLang, useT, type Lang } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceUptimeCard } from '@/components/uptime'
+import { ScaleEvents } from '@/components/autoscale'
 import { Segmented } from '@/components/common'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -21,8 +22,8 @@ import { tabCls, tabListCls } from '@/components/ui/tabs'
 import { EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/services/$service/metrics')({
-  // ?view=probes opens the probe (uptime) sub-tab; the monitoring view drops the parameter.
-  validateSearch: (s: Record<string, unknown>): { view?: 'probes' } => (s.view === 'probes' ? { view: 'probes' } : {}),
+  // ?view=probes and ?view=scaling open those sub-tabs; the monitoring view drops the parameter.
+  validateSearch: (s: Record<string, unknown>): { view?: 'probes' | 'scaling' } => (s.view === 'probes' || s.view === 'scaling' ? { view: s.view } : {}),
   component: MetricsTab,
 })
 
@@ -38,40 +39,63 @@ interface Row {
 function MetricsTab() {
   const t = useT()
   const { org, svc, env } = useServiceEnv()
-  const view = Route.useSearch().view
-  const probes = svc.source.type !== 'database' && view === 'probes'
+  // A database has neither probes nor replicas to scale: it shows the charts alone.
+  const database = svc.source.type === 'database'
+  const search = Route.useSearch()
+  const view = database ? 'monitor' : (search.view ?? 'monitor')
+  const [range, setRange] = React.useState<Range>('1h')
+  // The charts' time range sits at the end of the tab row, where a view's own controls go.
+  const ranges = view === 'monitor' && (
+    <Segmented
+      size="sm"
+      aria-label={t.metrics.rangeLabel}
+      value={range}
+      onChange={setRange}
+      options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
+    />
+  )
   return (
     <div className="flex flex-col gap-4">
-      {svc.source.type !== 'database' && (
-        <nav aria-label={t.metrics.views.label} className={tabListCls}>
-          {(['monitor', 'probes'] as const).map((v) => {
-            const active = (v === 'probes') === probes
-            return (
-              <Link
-                key={v}
-                to="/o/$org/services/$service/metrics"
-                params={{ org, service: svc.id }}
-                search={{ ...(v === 'probes' ? { view: 'probes' as const } : {}), ...(env.kind === 'production' ? {} : { env: env.id }) }}
-                replace
-                aria-current={active ? 'page' : undefined}
-                className={tabCls(active)}
-              >
-                {t.metrics.views[v]}
-              </Link>
-            )
-          })}
-        </nav>
+      {database ? (
+        <div className="flex justify-end">{ranges}</div>
+      ) : (
+        <div className="flex min-w-0 flex-col gap-3 sm:flex-row sm:items-end sm:gap-4">
+          <nav aria-label={t.metrics.views.label} className={tabListCls + ' sm:flex-1'}>
+            {(['monitor', 'probes', 'scaling'] as const).map((v) => {
+              const active = v === view
+              return (
+                <Link
+                  key={v}
+                  to="/o/$org/services/$service/metrics"
+                  params={{ org, service: svc.id }}
+                  search={{ ...(v === 'monitor' ? {} : { view: v }), ...(env.kind === 'production' ? {} : { env: env.id }) }}
+                  replace
+                  aria-current={active ? 'page' : undefined}
+                  className={tabCls(active)}
+                >
+                  {t.metrics.views[v]}
+                </Link>
+              )
+            })}
+          </nav>
+          {ranges && <div className="shrink-0 max-sm:self-end sm:pb-1">{ranges}</div>}
+        </div>
       )}
-      {probes ? <ServiceUptimeCard org={org} service={svc.id} environment={env.id} /> : <MonitorView />}
+      {view === 'probes' ? (
+        <ServiceUptimeCard org={org} service={svc.id} environment={env.id} />
+      ) : view === 'scaling' ? (
+        <ScaleEvents org={org} service={svc.id} environment={env.id} />
+      ) : (
+        <MonitorView range={range} />
+      )}
     </div>
   )
 }
 
-function MonitorView() {
+function MonitorView({ range }: { range: Range }) {
   const t = useT()
   const lang = useLang()
   const { org, svc, env } = useServiceEnv()
-  const [range, setRange] = React.useState<Range>('1h')
   // Round to the minute so the query key is stable between renders.
   const [clock, setClock] = React.useState(Date.now)
   React.useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 30_000); return () => clearInterval(timer) }, [])
@@ -91,18 +115,7 @@ function MonitorView() {
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <h2 className="text-lg font-medium text-title">{t.metrics.title}</h2>
-          {m.isPlaceholderData && <span role="status" className="text-xs text-description">{t.metrics.updating}</span>}
-        </div>
-        <Segmented
-          size="sm"
-          value={range}
-          onChange={setRange}
-          options={(Object.keys(RANGES) as Range[]).map((r) => ({ value: r, label: t.metrics.range[r] ?? r }))}
-        />
-      </div>
+      {m.isPlaceholderData && <span role="status" className="sr-only">{t.metrics.updating}</span>}
       {hasHTTPIngress && <HTTPMetricsSection org={org} service={svc.id} environment={env.id} since={since} />}
       {m.isPending ? (
         <div className="grid gap-3 lg:grid-cols-2">

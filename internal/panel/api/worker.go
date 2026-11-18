@@ -335,6 +335,8 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 		SourceDeploymentID string `json:"source_deployment_id"`
 		// Ref is a commit SHA of a Git app; empty builds the branch head.
 		Ref string `json:"ref"`
+		// OverrideReason releases past the project's release policy (owners; release.go).
+		OverrideReason string `json:"override_reason"`
 	}
 	if err = decode(w, r, &req, 4096); err != nil {
 		s.writeError(w, r, err)
@@ -381,7 +383,8 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, CommitSHA: doc.Revision, Trigger: "manual", CreatedBy: s.user(r).ID}
+	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, CommitSHA: doc.Revision, Trigger: "manual", CreatedBy: s.user(r).ID,
+		OverrideReason: req.OverrideReason}
 	if gitApp {
 		d.CommitSHA = req.Ref
 	}

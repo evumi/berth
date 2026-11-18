@@ -53,7 +53,11 @@ type Deps struct {
 	Store          store.Store
 	Secrets        Secrets
 	Deploys        core.DeployNotifier
-	Logs           core.LogSource
+	// Scaler queues in-place scales (scale.go). Nil: 503.
+	Scaler Scaler
+	// Releases is told about release-control events (release.go). Nil: no notices.
+	Releases ReleaseNotifier
+	Logs     core.LogSource
 	// RuntimeLogs is the stored runtime log history (logs/search). Nil: 503.
 	RuntimeLogs RuntimeLogHistory
 	// LogDrains manages OTLP log drains. Nil: 503.
@@ -612,6 +616,20 @@ func (s *server) routes() http.Handler {
 				r.Get("/deployments/{deployment}", s.getDeployment)
 				r.With(member).Post("/deployments/{deployment}/rollback", s.rollbackDeployment)
 				r.With(member).Post("/deployments/{deployment}/cancel", s.cancelDeployment)
+				// Release controls (release.go): the policy decides which members may approve.
+				r.Get("/deployments/{deployment}/approvals", s.listApprovals)
+				r.With(member).Post("/deployments/{deployment}/approve", s.approveDeployment)
+				r.With(member).Post("/deployments/{deployment}/reject", s.rejectDeployment)
+				r.Get("/approvals", s.listAwaiting)
+				r.Get("/release-policy", s.getReleasePolicy)
+				r.With(owner).Put("/release-policy", s.putReleasePolicy)
+				r.With(owner).Delete("/release-policy", s.deleteReleasePolicy)
+				r.Get("/projects/{project}/release-policy", s.getReleasePolicy)
+				r.With(owner).Put("/projects/{project}/release-policy", s.putReleasePolicy)
+				r.With(owner).Delete("/projects/{project}/release-policy", s.deleteReleasePolicy)
+				// In-place scaling (scale.go).
+				r.With(member).Post("/services/{service}/scale", s.scaleService)
+				r.Get("/services/{service}/scale-events", s.listScaleEvents)
 				r.Get("/deployments/{deployment}/build-log", s.buildLog)
 				r.Get("/deployments/{deployment}/stream", s.streamDeployment)
 

@@ -34,7 +34,7 @@ export const workerApi = {
   create: (org: string, project: string, database: WorkerSource['database'] = 'none', source?: WorkerGitSource, d2 = false) => request<WorkerDocument>(root(org, project), { method: 'POST', body: { database, ...(source ? { source } : {}), ...(d2 ? { d2: true } : {}) } }),
   save: (org: string, project: string, body: WorkerSource & { revision: string }) =>
     request<WorkerDocument>(root(org, project), { method: 'PUT', body }),
-  deploy: (org: string, project: string, body: { environment_id: string; revision?: string; ref?: string; source_deployment_id?: string }) =>
+  deploy: (org: string, project: string, body: { environment_id: string; revision?: string; ref?: string; source_deployment_id?: string; override_reason?: string }) =>
     request<Deployment>(`${root(org, project)}/deploy`, { method: 'POST', body }),
   invoke: (org: string, project: string, body: WorkerInvocation) =>
     request<WorkerResponse>(`${root(org, project)}/invoke`, { method: 'POST', body }),

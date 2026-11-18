@@ -154,7 +154,7 @@ function BackupsTab() {
 
       <Card>
         <CardHeader
-          className="px-5 pt-5"
+          className="pt-5"
           icon={<DatabaseBackup />}
           title={t.backups.title}
           description={t.backups.subtitle(envLabel(t, env))}
@@ -207,7 +207,7 @@ function BackupsTab() {
           </span>
           <ChevronDown className={cn('size-4 text-description transition-transform duration-200', restoreOpen && 'rotate-180')} />
         </CollapsibleTrigger>
-        <CollapsibleContent className="border-t border-border-light px-5 py-5">
+        <CollapsibleContent className="border-t border-border-light py-5">
           <RestoreSteps kind={(svc.source.database_kind ?? 'postgres') as DatabaseKind} />
         </CollapsibleContent>
       </Collapsible>

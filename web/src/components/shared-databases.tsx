@@ -51,17 +51,17 @@ export function SharedDatabasesCard({ org, svc, canWrite }: { org: string; svc: 
 
   return (
     <Card>
-      <CardHeader className="px-5 pt-5" icon={<Database />} title={t.db.sharedTitle} description={t.db.sharedSubtitle} />
+      <CardHeader className="pt-5" icon={<Database />} title={t.db.sharedTitle} description={t.db.sharedSubtitle} />
       {list.isPending ? (
-        <CardBody className="px-5 pb-5">
+        <CardBody className="pb-5">
           <Skeleton className="h-4 w-40" />
         </CardBody>
       ) : list.isError ? (
-        <CardBody className="px-5 pb-5">
+        <CardBody className="pb-5">
           <p className="font-desc text-base text-description">{list.error.message}</p>
         </CardBody>
       ) : dbs.length === 0 ? (
-        <CardBody className="px-5 pb-5">
+        <CardBody className="pb-5">
           <p className="font-desc text-base text-description">{t.db.sharedEmpty}</p>
         </CardBody>
       ) : (
@@ -86,7 +86,7 @@ export function SharedDatabasesCard({ org, svc, canWrite }: { org: string; svc: 
             </ul>
           )}
           {canWrite && free.length > 0 && (
-            <div className="mt-2 flex gap-2 border-t border-border-light bg-fill-weak px-5 py-3">
+            <div className="mt-2 flex gap-2 border-t border-border-light py-3">
               <NativeSelect value={pick} onChange={(e) => setPick(e.target.value)} className="min-w-0 flex-1" aria-label={t.db.sharedPick}>
                 <option value="">{t.db.sharedPick}</option>
                 {free.map((d) => (
@@ -101,7 +101,7 @@ export function SharedDatabasesCard({ org, svc, canWrite }: { org: string; svc: 
             </div>
           )}
           {!canWrite && linked.length === 0 && (
-            <CardBody className="px-5 pb-5">
+            <CardBody className="pb-5">
               <p className="font-desc text-base text-description">{t.db.noLinks}</p>
             </CardBody>
           )}

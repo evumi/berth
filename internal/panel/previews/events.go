@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/audit"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -63,6 +64,10 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 			m.log.Info("ignoring a push of a commit the service already runs", "org", orgID, "service", svc.ID, "sha", ev.SHA)
 			continue
 		}
+		if m.d.ReleaseFrozen != nil && m.d.ReleaseFrozen(ctx, os, svc, prod, ev.SHA) {
+			m.log.Info("push not deployed: release freeze", "org", orgID, "service", svc.ID, "sha", ev.SHA)
+			continue
+		}
 		created, err := m.ensureDomain(ctx, os, org, svc, prod)
 		if err != nil {
 			return err
@@ -72,6 +77,11 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 			CommitMessage: ev.Message, CreatedBy: "github"}
 		if err := m.enqueue(ctx, os, d, "Deployment queued for a push to "+ev.Branch+" (commit "+shortSHA(ev.SHA)+")."); err != nil {
 			return err
+		}
+		// A push releases to production with no member behind it; the audit log says so.
+		if err := audit.Record(ctx, os, "github", "deployment.create", "deployment:"+d.ID,
+			map[string]any{"service_id": svc.ID, "environment_id": prod.ID, "trigger": "push", "commit": ev.SHA}); err != nil {
+			m.log.Warn("audit", "action", "deployment.create", "err", err)
 		}
 		queued = true
 	}

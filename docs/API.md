@@ -43,7 +43,8 @@ cannot be established.
   and external access), `reauth_required` 403 (the session must re-authenticate before changing
   account credentials, see Account security), `data_migration_required` 409 (a deployment-region change would
   leave node-local data outside the selected regions; carries `conflicts`, see Services
-  "Deployment regions"). `field` names the offending input with dots and indexes as in the request body
+  "Deployment regions"), `release_frozen` 409 (a release freeze of the project's release
+  policy is active; the message names the window and when it ends, see "Release controls"). `field` names the offending input with dots and indexes as in the request body
   (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
   error is not about one field. Requests with a body must be `Content-Type: application/json`
   (else 415 `invalid`). Messages are English, safe to show, and never contain secret values;
@@ -121,6 +122,12 @@ which are never granted to a third-party client. Every high-risk scope (`secrets
 `1h` or `24h` (no `168h`). The pre-selected scopes are the read-only ones plus
 `projects:write`, `services:write`, `deploy` and `variables:write`. Third-party grants get
 resource `"mcp"` and work only on `/mcp` (see Token audience).
+
+**Scope `deploy:approve`.** Approves or rejects a release held by a release policy, and lets
+an owner release past a policy (`override_reason`, see "Release controls"). It is in the
+catalog but never pre-selected, for the CLI as well as for third-party clients, so a token
+that can `deploy` cannot approve its own release unless the user ticked this scope on the
+consent page. It is not high-risk: no password, no expiry.
 
 Consent and grant routes (`/api/v1`, browser session; writes need CSRF):
 
@@ -459,6 +466,9 @@ Service body rules:
     deployment. Deploying such a service to a node whose agent predates health commands fails at
     once with "health command refused: … upgrade the agent". Without a command the `check` hint
     `background_no_health_command` is shown.
+- `autoscale` (default `null`): lets the panel move `replicas` between bounds in production from
+  measured load, see "Scaling and autoscaling" below. PATCH replaces it as a whole (a target
+  left out is a target removed); `null` turns it off.
 - Health timing: the start-up check probes right after the container starts, retries a failure
   after 100 ms with gaps growing 1.25x up to `interval_seconds`, and confirms a pass 200 ms later,
   so `interval_seconds` is the slowest start-up probe rate, not a wait per probe. `timeout_seconds`
@@ -524,6 +534,62 @@ Service body rules:
   repository: a PATCH whose `source.repo_url` differs from the stored one (ignoring case, a
   trailing `/` and `.git`) is `422 invalid`, field `source.repo_url`. Create a new service to
   build another repository.
+
+### Scaling and autoscaling
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/orgs/{org}/services/{service}/scale` | member (scope `deploy`): `{replicas, environment_id?}` → 202 deployment (`trigger: scale`, `queued`). Saves `replicas` (1–20) and adds or removes instances of the live version without replacing the others. In-place scaling applies to production only: `environment_id` defaults to production, and the id of a preview is 422 |
+| GET | `/orgs/{org}/services/{service}/scale-events?limit=` | viewer: newest first, `limit` 1–200 (default 50) → `{items: [{id, org_id, service_id, environment_id, deployment_id?, from, to, actor, reason, blocked?, at}], next: ""}`. `actor` is a user id or `autoscale`; `reason` is one sentence without secrets; `blocked` marks an autoscale decision that could not be carried out (no deployment) |
+
+`POST .../scale` answers 422 `replicas` outside 1–20; 409 `conflict` while `autoscale` is set
+(change its bounds instead), for a service that cannot run interchangeable copies (a database,
+a service with volumes or `duckdb`), while a deployment of the service is queued or running in
+that environment (a release held for approval does not count) and when nothing is live there
+yet; and while a canary is in progress (two versions serving): the request is refused when it is
+made, with the message "two versions of this service are serving (a canary in progress); promote or
+roll back the canary, then scale". 422 `invalid` with `field: environment_id` for a preview.
+`quota_exceeded` when the new count does not fit the org quota; 503 `unavailable` without an orchestrator. A scale the orchestrator refuses (busy, nothing live)
+puts the saved count back. A scale that fails later fails its deployment (for example when the live
+version changed while it waited). Audited `service.scale` with `from`, `to`, `environment_id`, `deployment_id`;
+each accepted scale also adds a scale event.
+
+A scale deployment reuses the live image and the saved configuration. It never becomes the live
+deployment: it ends `superseded` (also when there was nothing to change), and the instances it
+started are recorded under the live deployment. It sends no notification and no commit status,
+and release policies and the project's deployment policy script do not apply to it. A canary in
+progress (two versions serving) refuses a scale when it is queued (409, above); one that begins
+after the scale was queued fails that scale deployment. When removing instances, those on the node with
+the most copies go first, newest first, after draining.
+
+`autoscale` is `{min, max, cpu_percent?, memory_percent?, qps_per_replica?}`:
+
+- `min` ≥ 1, `max` ≤ 20, `min` ≤ `max`. At least one target. With several targets the one that
+  asks for the most replicas decides.
+- `cpu_percent` and `memory_percent` (10–95) are the wanted average use of the instance limit,
+  so `resources.cpu_milli` / `resources.memory_mb` must be set (422 `autoscale.cpu_percent` /
+  `autoscale.memory_percent`). `qps_per_replica` (1–100000) is the wanted requests per second of
+  one replica at the ingress, so the service must be HTTP with a port (422
+  `autoscale.qps_per_replica`).
+- 422 `autoscale` for a Worker and for a service that cannot be scaled in place (see above).
+- Setting it clamps the saved `replicas` into `min`–`max`. While it is set, `replicas` is the
+  autoscaler's: a PATCH that keeps `autoscale` ignores a `replicas` it sends.
+- It applies to production only. Previews of an autoscaled service run one copy.
+- The panel looks every 10 s. The signals are the last 30 s of agent heartbeats (container CPU
+  and memory) and of the ingress (request rate), timed by the panel's clock. A scale-up waits 30 s
+  after the previous one and at most doubles the count per step. A scale-down follows the highest
+  demand of the last 5 minutes and removes at most a quarter per step, at least a minute apart. With
+  missing or partial measurements nothing changes, and nothing scales down until the whole
+  5 minutes were watched (also after a panel restart).
+- It looks only when no deployment of the service is queued or running. While a canary is in
+  progress it waits, like it does for a running deployment, and records no failed deployment.
+  A request-rate target (`qps_per_replica`) on a service with no domain in production is
+  recorded as a blocked scale event, "the request-rate target cannot be measured: the service has
+  no domain in production", instead of being skipped silently. A scale that fails
+  puts the saved count back to what runs and is retried with a growing delay; it is recorded
+  as a blocked scale event, at most once per 30 minutes, as is a service that stayed at `max` for 15
+  minutes while the load asked for more. Events are kept 30 days.
+- The quota counts an autoscaled service at its `max`.
 
 ### Deployment regions
 
@@ -912,8 +978,8 @@ characters turned into `-`, at most 32 characters.
 | Method | Path | Body / notes |
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/migrate-backend` | member: `{environment_id, confirm?}` → 201 `{deployment, mode, instances, total, org_id, service_id, service, environment_id}`. Queues a deployment with `trigger: migrate` that reuses the live image and recreates only the routed instances published on a loopback address of a node that has a mesh address (`instances`) and counts every routed instance in `total`. `mode` is `rolling` (a service that may run several copies: one instance at a time on its own node, the new copy is routed before the old one leaves, the others keep serving) or `restart` (a stateful service with volumes or a database: its copy is stopped and started once, a clustered database replaces its members through its own procedure). `restart` without `confirm: true` → 409 `{error, needs_confirm: true, mode, instances, message}` and nothing is queued. Nothing to migrate → 409 `conflict`. Instances that already publish on a mesh address are never touched. Audited `deployment.migrate_backend` |
-| POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, ref?}` → 201 deployment (status queued). `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
-| POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: no body → 201 new deployment reusing that deployment's image (422 when it has none); 503 like above |
+| POST | `/orgs/{org}/services/{service}/deployments` | member: `{environment_id, ref?, override_reason?}` → 201 deployment (status queued). A production release is checked against the project's release policy first ("Release controls"): 403 when it is for owners only, 409 `release_frozen` in a freeze; with required approvals the deployment is queued but held. `ref` is a 7–40 hex commit SHA (git services only). In a preview environment without `ref`, a git service of the pull request's repository is queued with the preview's approved head commit (`commit_sha` is set in the answer; 409 when the preview has none or is `pending_approval`/`deleted`), and a git service of another repository with its branch head (GitHub App services), else the image of its last live deployment in the preview or in production, else its configured branch. Cancels older queued deployments of the same service+env. A public service with a port gets its generated domain on the first deployment request in each environment. 503 `unavailable` when the panel runs without a deployment orchestrator (nothing is created) |
+| POST | `/orgs/{org}/deployments/{deployment}/rollback` | member: body optional `{override_reason?}` → 201 new deployment reusing that deployment's image (422 when it has none); 503 like above. A rollback passes freezes; it needs approvals only when the policy sets `rollback_needs_approval` |
 | POST | `/orgs/{org}/deployments/{deployment}/cancel` | member: no body → the deployment, now `cancelled`; only before `switching` (else 409); a `recreate` deployment enters `switching` before it stops the previous version, so it cannot be cancelled after that |
 | GET | `/orgs/{org}/services/{service}/deployments?environment=&status=&before=&limit=` | newest first, all environments unless `environment` is set; `status` is a comma-separated list of statuses (any of them matches); `limit` 1–100 (default 20). When a full page comes back, `next` is an opaque cursor (the last deployment's time and id) to pass as `before`; deployments that share a timestamp are neither skipped nor repeated. An unknown status or malformed `before` is 422 `invalid` |
 | GET | `/orgs/{org}/deployments/{deployment}` | `{deployment, events, instances}` |
@@ -924,6 +990,12 @@ Every deployment carries `logs_pruned` (bool): its build log and events were del
 retention (per service and environment, the newest 10 deployments created within 5 days keep
 theirs; running and live deployments always do; panel flags `--deploy-log-keep` and
 `--deploy-log-days`, each at least 1). The deployment itself, and rolling back to it, stay available.
+
+`trigger` is `manual`, `push`, `pr`, `rollback`, `promote`, `webhook`, `config`, `wake`,
+`migrate` or `scale`. Release controls add three fields: `awaiting_approval` (bool) and
+`awaiting_since` (time) are set while a release waits for approval (the status stays `queued`),
+and `override_reason` holds the reason an owner gave to release past a policy. All three are
+omitted when empty.
 
 Deployment stream events, in order:
 
@@ -941,6 +1013,90 @@ Deployment stream events, in order:
 The replay starts from the beginning on every (re)connect, so a client resets its log text
 when the stream opens. A chunk published while the stored log is read can appear twice. Without
 a deployment orchestrator the stream answers 503 `unavailable` for a running deployment.
+
+## Release controls
+
+A release policy limits what may go to production: who may release, how many approvals a
+release needs, and freeze windows. There is one optional default per org and one optional policy
+per project; a project's policy replaces the org default as a whole. No policy means no limits.
+
+| Method | Path | Body / notes |
+|---|---|---|
+| GET | `/orgs/{org}/release-policy` | viewer (scope `org:read`): `{policy, frozen}`. `policy` is the stored default or `null`; `frozen` is `{name, until}` while a freeze is active, else `null` |
+| PUT | `/orgs/{org}/release-policy` | owner (scope `org:admin`): the whole policy (below) → the same view. Missing fields take their defaults |
+| DELETE | `/orgs/{org}/release-policy` | owner (scope `org:admin`) → 204 |
+| GET | `/orgs/{org}/projects/{project}/release-policy` | viewer (scope `projects:read`): `{policy, effective, source, frozen}`. `policy` is the project's own or `null`; `effective` the one that applies; `source` is `project`, `org` or `none` |
+| PUT, DELETE | `/orgs/{org}/projects/{project}/release-policy` | owner (scope `org:admin`) like the org routes; deleting makes the org default apply again |
+| GET | `/orgs/{org}/approvals` | viewer (scope `services:read`): `{items: [deployment], next: ""}`, every deployment of the org held for approval, oldest first |
+| GET | `/orgs/{org}/deployments/{deployment}/approvals` | viewer (scope `services:read`): `{required, approved, approvals: [{user_id, user_name?, decision, comment?, at}], can_approve, reason?}`. `can_approve` says whether the caller may decide now; `reason` says why not |
+| POST | `/orgs/{org}/deployments/{deployment}/approve` | member (scope `deploy:approve`): `{comment?}` (≤ 500 characters) → the deployment |
+| POST | `/orgs/{org}/deployments/{deployment}/reject` | member (scope `deploy:approve`): `{comment?}` → the deployment, now `cancelled` |
+
+Policy: `{deployers, required_approvals, approvers, forbid_self_approval, rollback_needs_approval,
+approval_timeout_hours, freezes, updated_by, updated_at}`.
+
+- `deployers`: least role that may release to production, `member` (default) or `owner`.
+- `required_approvals`: 0–3 (default 0). `approvers`: least role that may approve, `owner`
+  (default) or `member`. `forbid_self_approval` (default `false`): by default whoever may approve
+  can approve a release they created, or leave it to someone else. With `true` the creator
+  cannot approve it and someone else must (403 `forbidden` for the creator, and their approval
+  does not count). `approval_timeout_hours`: 1–168 (default 24).
+- `rollback_needs_approval` (default `false`): rollbacks need the approvals too.
+- `freezes`: at most 20 windows `{name, kind, ...}` (name ≤ 80 characters). `kind: "once"` takes
+  `start` and `end` (RFC 3339, `end` after `start`, at most 366 days). `kind: "weekly"` takes
+  `start_day` and `end_day` (0 = Sunday … 6), `start_time` and `end_time` (`HH:MM`) and
+  `timezone` (IANA name, default `UTC`); it may wrap over the end of the week and follows the
+  wall clock of the zone.
+- A PUT takes only these settable fields. `updated_by`, `updated_at`, `org_id` and `project_id`
+  in the body are ignored; the server sets them.
+- 422 `invalid` with `field` names the first bad input (`required_approvals`, `freezes[1].end`, ...).
+  Audited `release_policy.update` (without the freeze details) and `release_policy.delete`.
+  After either, held releases the policy no longer holds go back to the queue.
+
+**What is a release.** A deployment is a release unless its `trigger` is `config`, `pr`, `wake`,
+`migrate` or `scale` (the platform re-running or previewing what is already decided). Policies
+apply to releases to the production environment of application services. Platform services and
+databases are exempt, and so are previews. A trigger the code does not know counts as a release.
+
+**Checks.** Every deployment is checked in two places.
+1. The API (`POST .../deployments`, rollback, Worker deploy) answers at once: 403 `forbidden`
+   when `deployers` is `owner` and the caller is not (scripts and webhooks have no member behind
+   them and pass), 409 `release_frozen` in a freeze. A rollback is never refused for a freeze.
+2. The orchestrator checks again before the deployment policy script runs, whatever queued it
+   (API, push, promotion, webhook, retry). This is the check that enforces the policy: a freeze
+   fails the deployment with the reason; missing approvals hold it; an unreadable policy fails it
+   with "the release policy could not be read; nothing was deployed".
+
+**Held releases.** With `required_approvals` above 0 a release is queued as usual and then held:
+`status` stays `queued`, `awaiting_approval` is `true` and `awaiting_since` is set. The queue
+skips it, and a user's cancel or a newer deployment of the service cancels it like any queued
+one. A scale or an autoscale is not blocked by it. Approvals count when they come from different
+users (the creator too, unless `forbid_self_approval`); one rejection cancels the release
+for good. With enough approvals the deployment returns to the queue and runs. If a freeze is
+active when the last approval arrives, the deployment stays held (`awaiting_approval` stays
+`true`) and the timeline says it deploys when the freeze ends. The sweep, which looks at every
+held release once a minute, returns it to the queue when no freeze applies any more. The same
+sweep also releases any held deployment its policy now allows. `GET .../approvals` reports the real
+`required` and `approved` counts during a freeze, so `approved >= required` with the project
+policy `frozen` means "approved, waiting for the freeze to end". A release nobody
+decided on within `approval_timeout_hours` is cancelled. When a release goes live, held releases of
+the same service that are older than it are cancelled, so an old approval never puts an older
+version over a newer one. Who may decide is the policy's `approvers` (403 `forbidden` with the
+reason otherwise); 409 when the deployment is not held or the caller already decided.
+
+**Overrides.** `override_reason` (≤ 500 characters) on `POST .../deployments`, rollback and Worker
+deploy releases past a freeze and past the required approvals. Only owners may use it, and a
+bearer token also needs `deploy:approve` (403 otherwise). It is ignored when no policy applies.
+Audited `deployment.override`, and a notice goes out.
+
+**Pushes.** A push to the production branch during a freeze queues nothing; it is logged
+(`deployment.held`, actor `github`) and announced. The commit stays the branch head and can be
+deployed after the freeze. A push that is queued is audited `deployment.create` with actor
+`github`, and is held for approval like any other release.
+
+Notifications: kind `deployment.release_control` ("Notifications"). Audit actions:
+`release_policy.update`, `release_policy.delete`, `deployment.approve`, `deployment.reject`,
+`deployment.override`, `deployment.held`.
 
 ## Logs and metrics
 
@@ -2346,7 +2502,11 @@ of a subject that already settled are dropped. Edits do not notify, so live and 
 update the card, while failed and reminders (when subscribed) also send a one-line reply to it. The card's message id is kept per channel and subject for 30 days (ids only); a card that
 can no longer be edited (deleted, too old) is replaced by a new one, which later states edit.
 
-Events (`events` empty = all): `deployment.failed`, `deployment.live`, `certificate.expiring`
+Events (`events` empty = all): `deployment.failed`, `deployment.live`, `deployment.release_control`
+(a production release met its release policy, see "Release controls"; the phase is one of
+awaiting approval, approved, rejected, timed out, overridden by an owner, or a push not deployed
+because of a freeze; webhook bodies carry it as `phase`: `awaiting`, `approved`, `rejected`,
+`expired`, `override`, `frozen`), `certificate.expiring`
 (14 days before expiry), `certificate.failed`, `node.offline` (to the platform admins' org and
 every org with instances on the node), `backup.failed`, and the alert rule events below
 (`container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`,

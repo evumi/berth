@@ -21,6 +21,8 @@ type createDeploymentReq struct {
 	Mode          string `json:"mode"`
 	EnvironmentID string `json:"environment_id"`
 	Ref           string `json:"ref"`
+	// OverrideReason releases past the project's release policy (owners; release.go).
+	OverrideReason string `json:"override_reason"`
 }
 
 func deployableEnv(env *core.Environment) error {
@@ -37,6 +39,10 @@ func deployableEnv(env *core.Environment) error {
 // environment (one active deployment per pair), records an event, and kicks the orchestrator.
 func (s *server) enqueue(r *http.Request, os store.OrgStore, d *core.Deployment) error {
 	ctx := r.Context()
+	// Every release the API queues passes the release policy here (release.go).
+	if err := s.releaseGuard(r, os, d); err != nil {
+		return err
+	}
 	if err := s.checkDeployQuota(ctx, os, d.ServiceID); err != nil {
 		return err
 	}
@@ -47,6 +53,7 @@ func (s *server) enqueue(r *http.Request, os store.OrgStore, d *core.Deployment)
 		return err
 	}
 	s.kick()
+	s.releaseQueued(r, os, d)
 	return nil
 }
 
@@ -108,7 +115,7 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("the deployment orchestrator"))
 		return
 	}
-	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
+	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
 	switch req.Mode {
 	case "", "rebuild":
 	case "redeploy":
@@ -200,9 +207,16 @@ func (s *server) rollbackDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("the deployment orchestrator"))
 		return
 	}
+	var req struct {
+		OverrideReason string `json:"override_reason"`
+	}
+	if err := decodeOptional(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	d := &core.Deployment{ServiceID: target.ServiceID, EnvironmentID: target.EnvironmentID, Trigger: "rollback",
 		Image: target.Image, CommitSHA: target.CommitSHA, CommitMessage: target.CommitMessage, RollbackOf: target.ID,
-		CreatedBy: s.user(r).ID}
+		CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
 	if err := s.enqueue(r, os, d); err != nil {
 		s.writeError(w, r, err)
 		return

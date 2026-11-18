@@ -5,6 +5,7 @@ import { ArrowRightLeft, ArrowUpRight, ChevronDown, ChevronUp, History, RefreshC
 import { streamLogs } from '@/lib/api'
 import { SeenLines } from '@/lib/logs'
 import type { Deployment, LogLine } from '@/lib/types'
+import { statusKey } from '@/lib/release'
 import { workerApi, workerKeys, type WorkerVersion } from '@/lib/worker'
 import { cn } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
@@ -39,7 +40,7 @@ export function WorkerActivity({ git = false, org, project, service, environment
     {tab === 'deployments' && <div className="min-h-0 flex-1 overflow-auto">
       {!deployments.length && <p className="p-4 text-xs text-helper">{w.noDeployments}</p>}
       {deployments.map((deployment) => <div key={deployment.id} className="flex min-w-0 items-center gap-3 border-b border-border-light px-3 py-2 text-xs">
-        <DeployStatusBadge status={deployment.status} /><span className="min-w-0 flex-1 truncate font-mono text-subtitle">{deployment.commit_sha?.slice(0, 10) || deployment.id.slice(-10)}</span><span className="hidden shrink-0 font-mono text-helper sm:inline">{fmtDateTime(lang, deployment.created_at)}</span>
+        <DeployStatusBadge status={statusKey(deployment)} /><span className="min-w-0 flex-1 truncate font-mono text-subtitle">{deployment.commit_sha?.slice(0, 10) || deployment.id.slice(-10)}</span><span className="hidden shrink-0 font-mono text-helper sm:inline">{fmtDateTime(lang, deployment.created_at)}</span>
         {!git && ['live', 'superseded'].includes(deployment.status) && <Button className="h-7 shrink-0 rounded-[6px] px-2 text-[11px]" size="sm" variant="ghost" aria-label={`${w.compareSource} ${deployment.id}`} onClick={() => setComparison(deployment)}><ArrowRightLeft />{w.compareSource}</Button>}
         <Button className="rounded-[6px]" variant="ghost" size="icon-sm" asChild><Link to="/o/$org/services/$service/deployments/$deployment" params={{ org, service, deployment: deployment.id }} aria-label={w.openDeployment}><ArrowUpRight /></Link></Button>
       </div>)}

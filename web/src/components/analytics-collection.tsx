@@ -1,9 +1,9 @@
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChartNoAxesColumn } from 'lucide-react'
+import { ChartNoAxesColumn, Unplug } from 'lucide-react'
 import type { HostState } from '@evumi/analytics-react'
 import { useT } from '@/i18n'
-import { browserTimezone } from '@/lib/analytics'
+import { browserTimezone, connectOutcome } from '@/lib/analytics'
 import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { CodeBlock } from '@/components/code-block'
@@ -12,7 +12,7 @@ import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from '@/components/project-se
 import { toastError } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
-import { toast } from '@/components/ui/feedback'
+import { EmptyState, toast } from '@/components/ui/feedback'
 
 /** The same markup Edge injects (internal/agent/edge/inject_analytics.go), so either way counts once. */
 export function trackerSnippet(appURL: string, domain: string) {
@@ -115,6 +115,54 @@ export function SitePicker({ org, service, state }: { org: string; service: stri
         {!canManage && <p className="mt-3 font-desc text-sm text-description">{c.siteViewerHint}</p>}
       </CardBody>
     </Card>
+  )
+}
+
+/**
+ * The Evumi connection expired or was revoked. Shown in place of the SDK's own panel, whose
+ * button spans the page: the app's empty state, with the one thing there is to do.
+ */
+export function AnalyticsReconnect({ state, onConnect }: { state: HostState; onConnect: (providerId: string, returnTo: string) => Promise<void> }) {
+  const t = useT()
+  const c = t.analyticsCollection
+  const provider = state.connection?.providerId ?? state.providers[0]?.id
+  const connect = useMutation({ mutationFn: (id: string) => onConnect(id, connectOutcome(window.location.href).href), onError: (e) => toastError(t, e) })
+  // Back from a consent that was cancelled or failed. The SDK's panel says so and cleans the
+  // address; it is not mounted in this state, so this does both.
+  const [outcome] = React.useState(() => connectOutcome(window.location.href))
+  React.useEffect(() => {
+    if (outcome.result !== null) window.history.replaceState(window.history.state, '', outcome.href)
+  }, [outcome])
+  // The browser's Back from the consent page can restore this page as it was left: busy.
+  const reset = connect.reset
+  React.useEffect(() => {
+    const restored = (e: PageTransitionEvent) => {
+      if (e.persisted) reset()
+    }
+    window.addEventListener('pageshow', restored)
+    return () => window.removeEventListener('pageshow', restored)
+  }, [reset])
+  const canManage = state.capabilities.manage && !!provider
+  const notice = outcome.result === 'cancelled' ? c.reconnectCancelled : outcome.result === 'failed' ? c.reconnectFailed : null
+  return (
+    <EmptyState
+      icon={Unplug}
+      title={c.reconnectTitle}
+      body={
+        <>
+          {canManage ? c.reconnectBody : `${c.reconnectBody} ${c.reconnectViewerHint}`}
+          {notice && <span role="alert" className="mt-2 block text-danger-fg">{notice}</span>}
+        </>
+      }
+      action={
+        canManage ? (
+          // Stays busy after it succeeds: the browser is leaving for Evumi's consent page.
+          <Button variant="primary" loading={connect.isPending || connect.isSuccess} onClick={() => connect.mutate(provider)}>
+            {c.reconnect}
+          </Button>
+        ) : undefined
+      }
+    />
   )
 }
 

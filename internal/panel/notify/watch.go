@@ -47,6 +47,19 @@ func (n *Notifier) notifyDeployment(kind, orgID string, d core.Deployment, svc c
 		DeploymentID: d.ID, Detail: detail})
 }
 
+// ReleaseEvent sends a ReleaseControl notice for d (api.ReleaseNotifier, and the orchestrator's
+// Held hook through the wiring). detail is the override reason, never anything secret.
+func (n *Notifier) ReleaseEvent(orgID string, d core.Deployment, svc core.Service, env core.Environment, phase, detail string) {
+	project := ""
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if p, err := n.store.Org(orgID).Project(ctx, svc.ProjectID); err == nil {
+		project = p.Name
+	}
+	n.Notify(Event{Kind: ReleaseControl, OrgID: orgID, Project: project, Service: svc.Name, ServiceID: svc.ID, Environment: env.Name,
+		DeploymentID: d.ID, Phase: phase, Detail: detail})
+}
+
 // Run watches nodes and certificates until ctx ends.
 func (n *Notifier) Run(ctx context.Context, nodeEvery, certEvery time.Duration) {
 	if nodeEvery <= 0 {

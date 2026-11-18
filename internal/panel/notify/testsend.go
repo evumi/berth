@@ -85,6 +85,8 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 	switch kind {
 	case DeploymentLive:
 		e.DeploymentID = "dep_example"
+	case ReleaseControl:
+		e.DeploymentID, e.Phase = "dep_example", ReleaseAwaiting
 	case DeploymentFailed:
 		e.DeploymentID, e.Detail = "dep_example", "Instance ins_example failed its health check: GET /health: 500."
 	case CertExpiring:

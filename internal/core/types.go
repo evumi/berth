@@ -310,15 +310,17 @@ type Service struct {
 	Port           int         `json:"port"` // container port; 0 = not exposed (worker / internal)
 	Public         bool        `json:"public"`
 	Replicas       int         `json:"replicas"`
-	Strategy       Strategy    `json:"strategy"`
-	Canary         int         `json:"canary_percent,omitempty"`
-	Health         HealthCheck `json:"health"`
-	Resources      Resources   `json:"resources"`
-	DrainSecs      int         `json:"drain_seconds"`
-	StopGrace      int         `json:"stop_grace_seconds"`
-	Command        []string    `json:"command,omitempty"`
-	Stateful       bool        `json:"stateful"` // forces recreate, never two copies
-	Volumes        []Volume    `json:"volumes,omitempty"`
+	// Autoscale, when set, moves Replicas between its bounds in production (autoscale.go).
+	Autoscale *Autoscale  `json:"autoscale,omitempty"`
+	Strategy  Strategy    `json:"strategy"`
+	Canary    int         `json:"canary_percent,omitempty"`
+	Health    HealthCheck `json:"health"`
+	Resources Resources   `json:"resources"`
+	DrainSecs int         `json:"drain_seconds"`
+	StopGrace int         `json:"stop_grace_seconds"`
+	Command   []string    `json:"command,omitempty"`
+	Stateful  bool        `json:"stateful"` // forces recreate, never two copies
+	Volumes   []Volume    `json:"volumes,omitempty"`
 	// VolumeOverlap: the app tolerates two copies mounting its volumes at the same time (uploads,
 	// caches), so it deploys without downtime instead of as a stateful recreate. Every copy still
 	// runs on the node that holds the volumes. Never allowed for database services.
@@ -532,10 +534,12 @@ type Deployment struct {
 	ServiceID     string       `json:"service_id"`
 	EnvironmentID string       `json:"environment_id"`
 	Status        DeployStatus `json:"status"`
-	Trigger       string       `json:"trigger"` // manual | push | pr | rollback | config | migrate
-	CommitSHA     string       `json:"commit_sha,omitempty"`
-	CommitMessage string       `json:"commit_message,omitempty"`
-	Image         string       `json:"image,omitempty"`
+	// Trigger: manual | push | pr | rollback | promote | webhook | config | wake | migrate |
+	// scale. IsRelease (release.go) says which of them release policies apply to.
+	Trigger       string `json:"trigger"`
+	CommitSHA     string `json:"commit_sha,omitempty"`
+	CommitMessage string `json:"commit_message,omitempty"`
+	Image         string `json:"image,omitempty"`
 	// ImageArch is the architecture a Berth build produced Image for (amd64, arm64). "":
 	// unknown or a registry image (assumed multi-arch), placed on any worker.
 	ImageArch  string `json:"image_arch,omitempty"`
@@ -553,6 +557,15 @@ type Deployment struct {
 	// Writer is the DuckDB writer protocol the agent verified on this deployment's image ("" =
 	// none verified). A later deployment overlaps this one's instances only under the same one.
 	Writer string `json:"writer,omitempty"`
+	// OverrideReason is set when an owner released past a freeze or the required approvals;
+	// it is what they gave as the reason.
+	OverrideReason string `json:"override_reason,omitempty"`
+	// AwaitingApproval: the deployment is queued but held by its project's release policy
+	// until enough approvers accepted it (since AwaitingSince). It stays queued, so everything
+	// that cancels or supersedes a queued deployment applies to it unchanged; the orchestrator
+	// just does not pick it up.
+	AwaitingApproval bool      `json:"awaiting_approval,omitempty"`
+	AwaitingSince    time.Time `json:"awaiting_since,omitzero"`
 }
 
 // DeployEvent is one line of a deployment's timeline.

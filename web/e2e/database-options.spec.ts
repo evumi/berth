@@ -128,7 +128,9 @@ test('a legacy single-label credential is never offered and must be recreated', 
   await page.keyboard.press('Escape')
   await page.getByRole('link', { name: zh.dbOptions.manageCredentials }).click()
   await expect(page.getByText(zh.dbOptions.singleLabelCredential('acme'))).toBeVisible()
-  await expect(page.getByRole('button', { name: zh.remoteBuild.edit, exact: true })).toHaveCount(0)
+  // The delete button is there, so the row rendered; a credential that cannot be used has no edit.
+  await expect(page.getByRole('button', { name: new RegExp(`^${zh.remoteBuild.remove} `) })).toHaveCount(1)
+  await expect(page.getByRole('button', { name: new RegExp(`^${zh.remoteBuild.edit} `) })).toHaveCount(0)
 })
 
 test('members cannot pick a pull credential', async ({ page }) => {

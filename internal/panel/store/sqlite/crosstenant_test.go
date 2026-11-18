@@ -518,6 +518,8 @@ func TestCrossTenant(t *testing.T) {
 	maps.Copy(cases, cronCrossTenant(t, db, a, b))
 	// alerts and uptime monitors (alerts_test.go)
 	maps.Copy(cases, alertCrossTenant(t, db, a, b))
+	// scaling and release controls (scale_test.go)
+	maps.Copy(cases, scaleCrossTenant(t, db, a, b))
 	// project API tokens (apitokens_test.go)
 	maps.Copy(cases, apiTokenCrossTenant(t, db, a, b))
 	// Actions builds, registry credentials (remotebuilds_test.go)

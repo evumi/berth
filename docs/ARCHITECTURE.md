@@ -5230,6 +5230,137 @@ only through `OrgStore`; the prober and retention use `SystemStore.EnabledUptime
   path or query. `--uptime-allow-private` lifts the address rules for development.
 
 
+## In-place scaling and autoscaling
+
+Code: `internal/panel/deploy/scale.go` (the scale), `internal/panel/autoscale` (decisions and the
+controller), `internal/panel/api/scale.go` (routes), wiring in `cmd/berth-panel/scale.go`.
+Migration 0089 adds `services.autoscale` (JSON) and `scale_events`. API contract in API.md
+"Scaling and autoscaling".
+
+- **A scale is a deployment.** `Orchestrator.QueueScale` queues a deployment with trigger
+  `scale` that reuses the live image and the saved configuration; `execute` hands it to
+  `run.scale` once the image and variables are resolved, before anything is placed. Running as a
+  deployment gives it the service's slot, the journal, restart recovery and cancel. It adds
+  instances (`place` and `startBatch` as a failover replacement does, then one route push) or
+  takes instances out of the routes and drains them. The others are never touched.
+- **It never becomes live and ends `superseded`.** The instances it starts are moved to the live
+  deployment (`OrgStore.ReassignInstances`, all or none) once they are routed. Why: service
+  status, failover and local-image pinning assume the live deployment holds every serving
+  instance of its version. A scale that ended `live` would leave the old deployment with a
+  fraction of them. `superseded` is also the end of a scale that found nothing to change. Cron,
+  capabilities, notifications and commit statuses follow versions, so `finished`, `progress` and
+  the pre-deploy job config skip scale deployments. A canary in progress refuses a scale when it is
+  asked for (`QueueScale` returns `ErrScaleCanary`, the API answers 409, the autoscaler waits and
+  records nothing); a canary that began after the scale was queued fails it (two versions serve).
+  Scale-down removes from the node with the most copies, newest first.
+- **One at a time.** `QueueScale` returns `ErrScaleBusy` while another deployment of the service
+  and environment is queued or running (a release held for approval does not count: it can wait
+  for hours) and `ErrNothingLive` when nothing is live. A scale waits its turn instead of
+  queueing behind or cancelling a release. Only services that may run interchangeable copies
+  qualify (`deploy.Scalable`: not databases, not services with volumes or DuckDB). Failover ignores
+  scale deployments when it looks for a replacement.
+- **The saved count is the truth.** Both the API and the autoscaler write `Service.Replicas`
+  first (`OrgStore.SetServiceReplicas`, one column, so a scale never overwrites a setting saved
+  at the same time) and then queue the scale; a refused queue puts the old count back. So every
+  consumer of the replica count (deployments, failover, quota, the UI) keeps working with no
+  autoscale branch. `execute` takes the count through `Service.ReplicasIn(kind)`: previews of an
+  autoscaled service run one copy.
+- **Signals are seconds old.** `agentsrv.Registry.RecentUsage` averages each instance's container
+  samples from heartbeats in the last 30 s (kept 90 s, at most 32 per instance), only from the node
+  the instance is recorded on. `DomainRates` is the per-domain request rate of each ingress's last
+  scrape interval (at most 30 s long and not older than 30 s); no fresh interval is "unknown", never
+  zero. Samples and intervals are stamped with the panel's receive time, not the agent's clock.
+  Placeholder routers (wake, not ready) do not count as traffic.
+- **Decisions** (`autoscale.Decide`, pure and table-tested): for each target, wanted =
+  ceil(current x measured / target); within 10 % of the target nothing changes; the largest
+  wanted count wins. The controller looks every 10 s (the heartbeat period). A scale-up waits 30 s
+  after the last one and at most doubles. A scale-down follows the peak demand of the last 5 min,
+  removes at most a quarter, and waits a minute after any scale. Why asymmetric: a missing replica
+  drops requests, a spare one only costs until the next look.
+- **Never scale down on missing data.** CPU and memory count only when 60 % of the serving
+  instances reported, and a scale-down also needs every instance to have reported (the silent one
+  may be the busy one) and every configured signal to be known. State is in memory; after a panel
+  restart nothing scales down until a whole 5 min was watched again. The controller does nothing
+  while any deployment of the service is queued or running (two versions overlap in a switch).
+- **Failure.** A scale deployment that failed or was cancelled puts the saved count back to what
+  runs, and the next try waits 30 s doubling up to 10 min. Wanted scales that cannot happen are
+  recorded as `scale_events` with `blocked` (at most one per service per 30 min), including a
+  service that stayed at `max` for 15 min while the load asked for more; a request-rate target
+  on a service with no domain in production is one too ("the request-rate target cannot be
+  measured: the service has no domain in production"), because the rate is measured at the
+  ingress and there is none to measure; no alert kind is
+  involved. Events are pruned after 30 days. A saved count that differs from what runs (with no scale pending) is set to what runs.
+- **Quota counts `max`.** `quota.footprint` uses max(`replicas`, `autoscale.max`), so a scale-up
+  never fails on the quota; `POST .../scale` checks the quota with the new count first.
+- **Not covered.** Release policies and the deployment policy script do not judge a scale
+  (`Deployment.IsRelease` is false for it). Scale-to-zero and schedule-based scaling are not
+  built.
+
+## Release controls
+
+Code: `internal/core/release.go`, `internal/panel/releasepolicy` (rules, gate, timeout sweep),
+`internal/panel/api/release.go`, `awaitApproval` in `internal/panel/deploy/scale.go`, wiring in
+`cmd/berth-panel/scale.go`. Migration 0090 adds `release_policies`, `deployment_approvals` and
+`deployments.awaiting_since` / `override_reason`. API contract in API.md "Release controls".
+
+- **Policy storage.** One JSON policy per project and one org default (`project_id = ''`), through
+  `OrgStore` (`ReleasePolicy`, `PutReleasePolicy`, `DeleteReleasePolicy`). `releasepolicy.Effective`
+  reads the project's, else the org's, else none; a project's policy replaces the org's as a whole
+  and there is no merge. No policy means no limits.
+- **What it governs.** `Deployment.IsRelease()` is true for every trigger except `config`, `pr`,
+  `wake`, `migrate` and `scale`: the platform re-running or previewing what is decided is not a
+  release, so a freeze never stops a failover or a scale. The list names the non-releases on
+  purpose: a trigger added later is a release until someone decides otherwise. Only production
+  environments of application services are governed (`releasepolicy.Applies`: platform services
+  and databases are exempt, their deployments are provisioning and member changes).
+- **The gate is the only enforcement point.** `Hooks.Release` (`releasepolicy.Gate`) runs in
+  `run.execute` before the project's deployment policy script (`Hooks.Admission`), for every
+  deployment whatever queued it: API, push, promotion, webhook, retry, recovery. The check in
+  `api.enqueue` (`releaseGuard`) exists only to answer the caller at once (`release_frozen`,
+  owner-only deployers) and to take `override_reason`; skipping it would not skip the policy. The
+  gate fails closed: an unreadable policy fails the deployment. A freeze fails the deployment with
+  its reason; missing approvals call `awaitApproval`.
+- **A held release stays `queued`.** `awaitApproval` sets `awaiting_since` and ends the run with
+  `errAwaitingApproval` (not a failure). No new status: everything that cancels or supersedes a
+  queued deployment (a user's cancel, a newer deployment, teardown, the sweep) applies to a held
+  one unchanged. The queue
+  skips rows with `awaiting_since` set (`deployments_awaiting` index). Code that waits for queued
+  deployments to finish ignores held ones (`QueueScale`, failover `movedSince`, the autoscaler,
+  `restoreOnSource`), since they may wait for hours. When a release goes live,
+  `cancelHeldOlder` cancels held releases of the service created before it, so approving a stale
+  release never puts an older version over a newer one.
+- **Approvals.** `deployment_approvals` has one row per (deployment, user). Self-approval is
+  allowed by default: whoever may approve (`CanApprove`) can approve a release they created, or
+  leave it to someone else. The policy field `forbid_self_approval` (default false) turns that
+  off: `CanApprove` then refuses the creator and `Approvals` leaves their row out of the count.
+  Why this default: the owner asked that people with approval permission can approve on their own
+  or have others approve. Enough approvals: `SetDeploymentAwaiting` with the zero time returns it
+  to the queue and the orchestrator is kicked; the gate then runs again. If a freeze is active
+  when the last approval arrives, `decide` leaves the release held (releasing it would only fail
+  it at the gate) and writes "It deploys when the freeze ends" to the timeline. `GET .../approvals`
+  uses `releasepolicy.Approvals`, so `required` and `approved` are real during a freeze. A
+  rejection cancels with a CAS on `queued`. Changing or deleting a policy re-evaluates the org's
+  held releases (`reevaluateAwaiting`: the ones the policy allows go to the queue). A sweep every
+  minute (`releasepolicy.Sweeper`) cancels releases held longer than `approval_timeout_hours`,
+  and, for the others, `releaseIfAllowed` returns to the queue each one `Check` now allows: that
+  is how a release approved in a freeze goes out when the freeze ends. `Sweeper.Released` writes
+  the timeline event and kicks the orchestrator.
+- **Rollbacks pass freezes.** A rollback is the way out of a bad release, so freezes never refuse
+  one. Approvals apply to it only with `rollback_needs_approval`.
+- **Pushes in a freeze are not queued.** `previews.Manager.Push` asks `Deps.ReleaseFrozen` before
+  it queues; during a freeze it queues nothing, the commit is still recorded as the branch head,
+  and the skipped push is audited (`deployment.held`) and notified. Queueing it would only fail
+  it at the gate. A push outside a freeze is audited `deployment.create` (actor `github`).
+- **Who approves.** Roles come from the policy (`approvers`, default owner; the creator may
+  approve their own release unless `forbid_self_approval` is set). `deploy:approve` is an OAuth scope that is not a default for any client,
+  and is checked for approve, reject and `override_reason`. An agent that can `deploy` cannot approve
+  its own release without that scope either. Owners can release past a policy with `override_reason`: the deployment is
+  marked, audited (`deployment.override`) and announced.
+- **Notifications.** One kind, `deployment.release_control`, with a `Phase`: awaiting, approved,
+  rejected, expired, override, frozen (webhook bodies carry it as `phase`).
+  `cmd/berth-panel/scale.go` installs `Hooks.Held` to send the awaiting notice from the
+  orchestrator.
+
 ### Template image pull credentials
 
 Template installation resolves image references before selecting pull credentials. Each image

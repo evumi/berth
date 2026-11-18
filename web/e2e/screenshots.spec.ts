@@ -698,7 +698,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await expect(page.getByText('进行中')).toBeVisible()
         // The stored legacy hour shows as daily 03:00 UTC; moving it to 05:00 saves the whole schedule.
         await expect(page.getByLabel('按计划自动备份')).toBeChecked()
-        await page.getByLabel('时间', { exact: true }).fill('05:00')
+        await selectOption(page.getByLabel('时间', { exact: true }), '05:00')
         await page.getByRole('button', { name: '保存计划' }).click()
         expect((await mockRequest(page, 'PUT', /\/backup-schedule$/)).body).toEqual({ enabled: true, frequency: 'daily', hour: 5, minute: 0, timezone: 'UTC', retention: {} })
       })
@@ -840,7 +840,7 @@ for (const [vp, size] of Object.entries(viewports)) {
         await page.goto(`${ORG}/settings`)
         if (vp === 'mobile') await page.getByRole('button', { name: '菜单', exact: true }).click()
         await page.getByRole('link', { name: '平台', exact: true }).click()
-        await expect(page.getByRole('heading', { name: '访问域名' })).toBeVisible()
+        await expect(page.getByRole('link', { name: '访问域名', exact: true })).toHaveAttribute('aria-current', 'page')
         await expect(page.getByTestId('panel-url')).toContainText('http://203.0.113.10:7000')
         await expect(page.getByTestId('panel-cert')).toHaveCount(0)
         await shot(page, n('50-panel-domain-empty'))

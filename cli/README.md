@@ -74,10 +74,10 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 
 | Group | What it covers |
 |---|---|
-| `org` | organization, quota, members, invitations, audit log, notifications, backup target |
-| `project`, `environment`, `preview`, `template` | projects and their settings, environments, fork approval, resume, share links, compose and template imports |
-| `service` | create, update (every service field as a flag), `scale`, delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode |
-| `deployment`, `logs` | queue (`deploy`, `--wait` follows the build to its outcome), list, inspect, roll back (`--wait` too), cancel, build `log`, `watch` a deployment, stream container logs |
+| `org` | organization, quota, members, invitations, audit log, notifications, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
+| `project`, `environment`, `preview`, `template` | projects and their settings, project release policy (`release-policy`, `-set`, `-delete`), environments, fork approval, resume, share links, compose and template imports |
+| `service` | create, update (every service field as a flag, `--autoscale` JSON for autoscaling), `scale` (saves replicas, CPU or memory), `scale-now` (applies a replica count to the running service without a redeploy), `scale-events`, delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode |
+| `deployment`, `logs` | queue (`deploy`, `--wait` follows the build to its outcome), list, inspect, roll back (`--wait` too), cancel, `approvals`, `approve` and `reject` for releases held by a release policy, build `log`, `watch` a deployment, stream container logs |
 | `variable`, `config` | environment variables (hidden by default, `reveal` with `secrets:reveal`), configuration documents and versions |
 | `org-variable` | organization variables inherited by services (`set`, `update`, `delete` print the services to redeploy; `affected`; `reveal` with `secrets:reveal`); `variable inherited` shows what a service inherits |
 | `domain`, `https`, `registry`, `github` | custom domains, DNS providers and certificates, image pull credentials, GitHub App connections |
@@ -87,7 +87,7 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 | `api` | any `/api/v1` route |
 | `self-update` | install the latest signed release of this CLI (`--check`, `--version vX.Y.Z`) |
 
-Single-word shortcuts remain: `projects`, `services`, `environments`, `deploy`, `logs`, `ssh`, `nodes`, `templates`, `updates`.
+Single-word shortcuts remain: `projects`, `services`, `environments`, `deploy`, `logs`, `ssh`, `nodes`, `templates`, `updates`, `approvals`.
 
 ```bash
 berth services --project prj_example
@@ -99,6 +99,9 @@ berth sql --service svc_database --query "select count(*) from users"
 berth projects --table
 berth variable set --env env_example --key API_KEY --value-file ./api-key.txt
 berth service scale --service svc_example --replicas 2 --memory 1024
+berth service scale-now --service svc_example --replicas 4
+berth service update --service svc_example --autoscale '{"min":2,"max":6,"cpu_percent":70}'
+berth deployment approve --deployment dep_example --comment "checked the diff"
 berth cron create --project prj_example --service svc_example --name nightly --schedule "0 3 * * *" --command node,scripts/cleanup.js
 berth kv set --project prj_example --env env_example --key flag --value on
 berth storage upload --project prj_example --bucket bkt_example --key img/a.png --file ./a.png --content-type image/png
@@ -110,6 +113,14 @@ berth node drain --node node_example
 `deploy` queues a build and prints the deployment JSON. With `--wait` (also on `deployment rollback`) it writes the build log to stderr until the deployment reaches a final status, prints the final deployment JSON and exits non-zero unless it went live; a dropped stream is reopened and the log continues where it stopped; Ctrl-C stops following, not the deployment. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`.
 
 Flags map one to one onto the route's JSON fields; bodies that are easier to write as a file take `--data-file FILE` (`-` for stdin), on which body flags are merged. Boolean flags are sent only when given (`--enabled`, `--enabled=false`), so a PATCH changes nothing you did not name. Lists take comma-separated values; JSON-valued flags (`--protection`, `--document`, `--items`, `--cors`, `--headers`) take a JSON literal. A secret value can usually be read from a file instead of the command line: `--value-file` (variables), `--token-file`/`--key-secret-file` (`https provider-set`, `platform https-provider-set`); `-` reads stdin. `--token`/`--token-file` and `--key-secret`/`--key-secret-file` are exclusive.
+
+### Scaling and release controls
+
+`service scale-now --replicas N [--env ID]` saves a fixed replica count (1-20) and adds or removes instances of the live production version at once, without a redeploy. It applies to production only: a preview `--env` is refused with `422`. It returns the scale deployment (trigger `scale`). That deployment never goes live: it ends `superseded`, so `--wait` is not offered. It is refused with `409` while autoscaling is on, while another deployment of the service runs, while a canary is in progress, and for services with volumes, DuckDB or databases. `service scale` is a plain service update of replicas, CPU or memory; while autoscaling is on the panel keeps the autoscaler's replica count. `service scale-events` lists replica changes and the autoscale decisions the panel could not carry out.
+
+`service update --autoscale JSON` sets `{min, max, cpu_percent, memory_percent, qps_per_replica}` (at least one target) and replaces the whole setting; `--autoscale null` turns it off. `service create` takes the same flag.
+
+A release policy limits releases to production: who may release, how many approvals, freeze windows. `org release-policy-set` and `project release-policy-set` replace the whole policy (a field left out takes its default); put `freezes` in a `--data-file` or pass `--freezes JSON`. The project policy replaces the org default as a whole. Self-approval is allowed by default: whoever may approve can approve a release they created, or leave it to someone else; `--forbid-self-approval=true` makes someone else approve it. A release held for approval stays `queued` with `awaiting_since` set. `deployment approvals` shows who decided and whether you may; `deployment approve` and `deployment reject` take an optional `--comment`; `approvals` lists every held release of the org. Owners can release past a policy with `--override-reason TEXT` on `deploy`, `deployment rollback` and `worker deploy`; a freeze answers `409 release_frozen` otherwise. Approving, rejecting and overriding need the scope `deploy:approve`, which `berth login` never requests by default: `berth login --scopes deploy:approve`.
 
 ### HTTPS certificates
 
@@ -148,7 +159,7 @@ All data commands print JSON; add `--table` for a table (one row per item, `id` 
 `sql --org ID --service ID [--env ID]` runs SQL on a database service through the workbench route (scope `databases:query`, a step-up scope): one statement with `--query`, one from `--file` (`-` for stdin), piped stdin as one statement, or on a terminal a `berth>` prompt where statements end with `;` and `\q` quits. Statements are read-only unless `--write` is given; every write is confirmed by typing `yes`, or with `--yes` in scripts. Results print as an aligned table (`NULL` for nulls, long cells cut), or as the panel's JSON with `--json`. `database query` remains the one-shot spec command.
 
 
-`login` requests the panel's default scopes, the read/write scopes of everyday work (projects, services, deploys, logs, variables, previews), which the one-click consent grants. `org:admin`, `projects:delete`, `capabilities:write`, `capabilities:reset` and `api_tokens:write` are not requested by default. To get one, run `berth login --scopes org:admin` (comma- or space-separated; the defaults are always requested too): the one-click review lists each requested extra as an unchecked box, granted only when you tick it. When you are already signed in, this starts a new sign-in that offers your current permissions again (extras unchecked: tick the ones you still want), and other commands keep using the current sign-in while the browser is open, the old sign-in is revoked once the new one is saved, and the CLI then reports what changed (another account, permissions no longer granted, fewer organizations); a plain `berth login` while signed in refuses and says so. A `403` that names a missing scope prints that command. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
+`login` requests the panel's default scopes, the read/write scopes of everyday work (projects, services, deploys, logs, variables, previews), which the one-click consent grants. `org:admin`, `projects:delete`, `deploy:approve`, `capabilities:write`, `capabilities:reset` and `api_tokens:write` are not requested by default. To get one, run `berth login --scopes org:admin` (comma- or space-separated; the defaults are always requested too): the one-click review lists each requested extra as an unchecked box, granted only when you tick it. When you are already signed in, this starts a new sign-in that offers your current permissions again (extras unchecked: tick the ones you still want), and other commands keep using the current sign-in while the browser is open, the old sign-in is revoked once the new one is saved, and the CLI then reports what changed (another account, permissions no longer granted, fewer organizations); a plain `berth login` while signed in refuses and says so. A `403` that names a missing scope prints that command. High-risk permissions (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are never requested by default: pass them with `--scopes` when you need `variable reveal`, `database reveal`, the workbench, `kv`, queue messages, storage objects or the `node`, `platform` and `update` groups. `variable reveal` and `database reveal` print the secret once to stdout and are audited by the panel.
 
 ## MCP
 

@@ -1,6 +1,5 @@
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Globe } from 'lucide-react'
 import { api } from '@/lib/api'
 import { geoAPI, type GeoView, type ServiceGeoView } from '@/lib/geo'
 import { q, qk } from '@/lib/queries'
@@ -71,8 +70,6 @@ function GeoForm({ view }: { view: GeoView }) {
       >
         <Card>
           <CardHeader
-            icon={<Globe />}
-            title={t.title}
             description={t.description}
             actions={
               <Badge tone={view.state === 'active' ? 'ok' : 'neutral'}>

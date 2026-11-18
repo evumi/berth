@@ -11,7 +11,8 @@ export function SettingsCard({
   children,
 }: {
   icon?: React.ReactNode
-  title: React.ReactNode
+  /** Left out when the tab already names the card: say it once. */
+  title?: React.ReactNode
   description?: React.ReactNode
   footer?: React.ReactNode
   danger?: boolean
@@ -20,12 +21,15 @@ export function SettingsCard({
   return (
     <section className="min-w-0 overflow-hidden rounded-lg bg-surface-medium shadow-xs">
       <div className="flex flex-col gap-5 p-5 sm:p-6">
-        <div className="flex items-start gap-2.5">
-          {icon && <span className={cn('mt-1 shrink-0 [&_svg]:size-[18px]', danger ? 'text-danger-fg' : 'text-description')}>{icon}</span>}
-          <div className="min-w-0">
-            <h2 className={cn('text-2xl font-medium', danger ? 'text-danger-fg' : 'text-title')}>{title}</h2>
-            {description && <p className="mt-1 text-pretty font-desc text-base text-description">{description}</p>}
-          </div>
+        {/* One left edge: the description starts under the icon, where the fields below start. */}
+        <div className="min-w-0">
+          {title && (
+            <h2 className={cn('flex min-w-0 items-center gap-2.5 text-2xl font-medium', danger ? 'text-danger-fg' : 'text-title')}>
+              {icon && <span className={cn('shrink-0 [&_svg]:size-[18px]', danger ? 'text-danger-fg' : 'text-description')}>{icon}</span>}
+              <span className="min-w-0">{title}</span>
+            </h2>
+          )}
+          {description && <p className={cn('text-pretty font-desc text-base text-description', title && 'mt-1')}>{description}</p>}
         </div>
         {children}
       </div>

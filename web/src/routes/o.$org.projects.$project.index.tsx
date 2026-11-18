@@ -4,6 +4,7 @@ import { useSuspenseQuery } from '@tanstack/react-query'
 import { ChevronDown, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutTemplate, Link2, Plus, Settings2 } from 'lucide-react'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Environment, ServiceWithStatus } from '@/lib/types'
+import { envStatusKey } from '@/lib/release'
 import { envProtected } from '@/lib/protection'
 import { useLang, useT, relTime } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
@@ -230,7 +231,7 @@ function ServiceCard({ org, service, env }: { org: string; service: ServiceWithS
   const t = useT()
   const lang = useLang()
   const st = env ? serviceStatusFor(service, env.id) : undefined
-  const status = st?.status ?? 'none'
+  const status = envStatusKey(st)
   const internal = !service.public || !service.port
   return (
     <article className="resource-card" data-testid="service-card">

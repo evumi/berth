@@ -88,6 +88,8 @@ export function DeployProgress({
 }) {
   const t = useT()
   const status = deployment.status
+  // A held release sits on its first step; that step reads as what it waits for.
+  const label = (s: DeployStatus) => (s === 'queued' && status === 'queued' && deployment.awaiting_approval ? t.status.awaiting_approval : t.status[s])
   const pipeline = deployment.status === 'dispatching' || deployment.status === 'waiting_runner' || deployment.status === 'artifact_ready' || events.some(e => e.status === 'dispatching' || e.status === 'waiting_runner' || e.status === 'artifact_ready')
     ? ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'starting', 'healthy', 'switching', 'live'] as readonly DeployStatus[] : PIPELINE
   const failed = status === 'failed' || status === 'cancelled'
@@ -124,7 +126,7 @@ export function DeployProgress({
           const took = start && nextAt ? Date.parse(nextAt) - Date.parse(start) : undefined
           const state = bad ? t.status[status] : done ? t.deployments.stepDone : current ? t.deployments.stepCurrent : t.deployments.stepPending
           return (
-            <li key={s} className="flex min-w-0 flex-col gap-2" aria-current={current ? 'step' : undefined} aria-label={`${t.status[s]}: ${state}`}>
+            <li key={s} className="flex min-w-0 flex-col gap-2" aria-current={current ? 'step' : undefined} aria-label={`${label(s)}: ${state}`}>
               <span className="flex items-center" aria-hidden>
                 <span
                   className={cn(
@@ -146,7 +148,7 @@ export function DeployProgress({
               </span>
               <span className="flex min-w-0 flex-col pr-2 max-sm:hidden">
                 <span className={cn('truncate text-xs font-medium', bad ? 'text-danger-fg' : done || current ? 'text-title' : 'text-description')}>
-                  {bad ? t.status[status] : t.status[s]}
+                  {bad ? t.status[status] : label(s)}
                 </span>
                 <span className="h-4 truncate font-mono text-[11px] tabular-nums text-description">
                   {took !== undefined ? fmtDuration(t, took) : current && !bad && start ? <Elapsed since={start} /> : ''}
@@ -157,7 +159,7 @@ export function DeployProgress({
         })}
       </ol>
       <p className={cn('flex items-center gap-1.5 text-xs font-medium sm:hidden', failed ? 'text-danger-fg' : 'text-title')}>
-        <span>{failed ? `${t.status[status]} · ${t.status[cur]}` : finished ? t.status[status] : t.status[cur]}</span>
+        <span>{failed ? `${t.status[status]} · ${t.status[cur]}` : finished ? t.status[status] : label(cur)}</span>
         {!failed && !finished && curStart && (
           <span className="font-mono font-normal tabular-nums text-description">
             · <Elapsed since={curStart} />

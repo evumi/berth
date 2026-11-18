@@ -94,7 +94,8 @@ var storageSpecs = []*spec{
 	{name: "worker versions", use: "Newest saved revisions", method: "GET", path: projP + "/worker/versions", scope: "services:read"},
 	{name: "worker version", use: "One retained revision with its files", method: "GET", path: projP + "/worker/versions/{revision}", scope: "services:read"},
 	{name: "worker deploy", use: "Queue a Worker deployment", method: "POST", path: projP + "/worker/deploy", scope: "deploy",
-		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("revision", "revision", "Saved revision (default: current draft)"), str("ref", "ref", "Git commit (Git Workers)"), str("promote", "source_deployment_id", "Preview deployment to promote")}},
+		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("revision", "revision", "Saved revision (default: current draft)"), str("ref", "ref", "Git commit (Git Workers)"), str("promote", "source_deployment_id", "Preview deployment to promote"),
+			str("override-reason", "override_reason", "Owners only (scope deploy:approve): release past the project's release policy; at most 500 characters")}},
 	{name: "worker invoke", use: "Call a live instance", method: "POST", path: projP + "/worker/invoke", scope: "services:write",
 		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), str("method", "method", "HTTP method (default GET)"), req("path", "path", "Absolute path"), raw("headers", "headers", "JSON object"), str("body", "body", "Request body")},
 		before: func(in *invocation) error {

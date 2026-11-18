@@ -37,7 +37,9 @@ type envStatus struct {
 	Kind             core.EnvKind      `json:"kind"`
 	Status           core.DeployStatus `json:"status,omitempty"` // latest deployment's status, empty if never deployed
 	DeploymentID     string            `json:"deployment_id,omitempty"`
-	LiveID           string            `json:"live_deployment_id,omitempty"`
+	// AwaitingApproval: that deployment is queued but held by the release policy.
+	AwaitingApproval bool   `json:"awaiting_approval,omitempty"`
+	LiveID           string `json:"live_deployment_id,omitempty"`
 	// UpdatedAt is when the latest deployment finished, or was created while still running.
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 	// URL is https://<first custom domain>, else the generated hostname; empty without domains.
@@ -165,6 +167,16 @@ func loadProjectSummaries(ctx context.Context, os store.OrgStore, sys store.Syst
 	return ps, nil
 }
 
+// statusDeployment is the deployment whose status stands for the service in an environment:
+// the latest one, except that a scale never stands for it (it changes no version and ends
+// superseded), so the live deployment does while a scale is the latest.
+func statusDeployment(latest, live *core.Deployment) *core.Deployment {
+	if latest != nil && latest.Trigger == core.TriggerScale && live != nil {
+		return live
+	}
+	return latest
+}
+
 // summary is envSummary from the preloaded rows; keep the two in step.
 func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *core.Environment) (envStatus, error) {
 	k := svcEnv{svc.ID, e.ID}
@@ -173,8 +185,8 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 		return envStatus{}, err
 	}
 	st := envStatus{EnvironmentID: e.ID, InternalHostname: host, Name: e.Name, Kind: e.Kind}
-	if d := ps.latest[k]; d != nil {
-		st.Status, st.DeploymentID = d.Status, d.ID
+	if d := statusDeployment(ps.latest[k], ps.live[k]); d != nil {
+		st.Status, st.DeploymentID, st.AwaitingApproval = d.Status, d.ID, d.AwaitingApproval
 		at := d.CreatedAt
 		if !d.FinishedAt.IsZero() {
 			at = d.FinishedAt
@@ -190,7 +202,7 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 				st.Instances++
 			}
 		}
-		if svc.Port > 0 && st.Instances < max(svc.Replicas, 1) {
+		if svc.Port > 0 && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -234,9 +246,19 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 	if err != nil {
 		return st, err
 	}
+	live, err := os.LiveDeployment(ctx, svc.ID, e.ID)
+	if err != nil && !errors.Is(err, core.ErrNotFound) {
+		return st, err
+	}
+	var latest *core.Deployment
 	if len(ds) > 0 {
-		d := ds[0]
-		st.Status, st.DeploymentID = d.Status, d.ID
+		latest = &ds[0]
+	}
+	if errors.Is(err, core.ErrNotFound) {
+		live = nil
+	}
+	if d := statusDeployment(latest, live); d != nil {
+		st.Status, st.DeploymentID, st.AwaitingApproval = d.Status, d.ID, d.AwaitingApproval
 		at := d.CreatedAt
 		if !d.FinishedAt.IsZero() {
 			at = d.FinishedAt
@@ -244,7 +266,6 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 		at = at.UTC()
 		st.UpdatedAt = &at
 	}
-	live, err := os.LiveDeployment(ctx, svc.ID, e.ID)
 	switch {
 	case err == nil:
 		st.LiveID = live.ID
@@ -257,7 +278,7 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 				st.Instances++
 			}
 		}
-		if svc.Port > 0 && st.Instances < max(svc.Replicas, 1) {
+		if svc.Port > 0 && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -382,6 +403,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	next.DuckDB = duckdb.Clone(cur.DuckDB)
 	// decoding into a slice reuses its backing array, which would rewrite cur's list
 	next.DeploymentRegions = slices.Clone(cur.DeploymentRegions)
+	if cur.Autoscale != nil { // decoded into: never share cur's
+		a := *cur.Autoscale
+		next.Autoscale = &a
+	}
 	if cur.Build.Actions != nil { // decoded into: never share cur's
 		a := *cur.Build.Actions
 		a.RunsOn.Labels = append([]string(nil), a.RunsOn.Labels...)
@@ -393,6 +418,27 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	}
 	// The integration mark gates enrollment, so only templates or an owner may set it.
 	next.Integration = cur.Integration
+	// autoscale is replaced as a whole (null turns it off), never merged field by field: a
+	// target left out of the body is a target removed.
+	var scaleProbe struct {
+		Autoscale json.RawMessage `json:"autoscale"`
+	}
+	if json.Unmarshal(body, &scaleProbe) == nil && scaleProbe.Autoscale != nil {
+		next.Autoscale = nil
+		if string(bytes.TrimSpace(scaleProbe.Autoscale)) != "null" {
+			var a core.Autoscale
+			if err := json.Unmarshal(scaleProbe.Autoscale, &a); err != nil {
+				s.writeError(w, r, invalid("autoscale", "malformed autoscale setting"))
+				return
+			}
+			next.Autoscale = &a
+		}
+	}
+	// While autoscaling is on the replica count is the autoscaler's: a settings form that
+	// sends the count it loaded must not undo a scale that happened since.
+	if cur.Autoscale != nil && next.Autoscale != nil {
+		next.Replicas = cur.Replicas
+	}
 	// A source type change replaces the source instead of merging stale fields.
 	var probe struct {
 		Source *core.Source `json:"source"`

@@ -9,7 +9,7 @@ import type { OrgVariable, OrgVariableTarget, Project } from '@/lib/types'
 import { useT } from '@/i18n'
 import { useOrgVariablesText } from '@/i18n/org-variables'
 import { can, toastError, useOrgRole } from '@/components/shell'
-import { ErrorState, Mono } from '@/components/common'
+import { ErrorState, Mono, PageActions } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { ConfirmDialog } from '@/components/confirm'
 import { SavedVariable } from '@/components/saved-variable'
@@ -41,14 +41,10 @@ function OrgVariables() {
   })
   if (list.isPending) return <SettingsSkeleton variant="list" />
   const projectName = (id: string) => projects.data?.items.find((p) => p.id === id)?.name ?? id
-  return <section className="flex flex-col gap-5 rounded-lg bg-surface-medium p-5 shadow-xs sm:p-6">
-    <div className="flex flex-wrap items-start justify-between gap-3">
-      <div className="min-w-0">
-        <h2 className="text-2xl font-medium text-title">{v.title}</h2>
-        <p className="text-sm text-description">{v.subtitle}</p>
-      </div>
-      {canWrite && <Button variant="primary" onClick={() => setEditing('new')}><Plus />{v.add}</Button>}
-    </div>
+  // The settings layout's page header carries the title and what org variables are; the one
+  // action sits in it, and the list lines up with the title.
+  return <section className="flex min-w-0 flex-col gap-5">
+    {canWrite && <PageActions><Button variant="primary" onClick={() => setEditing('new')}><Plus />{v.add}</Button></PageActions>}
     <Callout>{v.precedence}</Callout>
     {!canWrite && <Callout>{v.viewer}</Callout>}
     {affected && <RedeployAffected org={org} title={affected.key} affected={affected.items} canWrite={canWrite} onDone={() => setAffected(null)} />}

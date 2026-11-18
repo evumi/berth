@@ -185,15 +185,15 @@ function ConnectionTab() {
           />
         )}
         <Card>
-          <CardHeader className="px-5 pt-5" icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />
+          <CardHeader className="pt-5" icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />
           {links.isPending ? (
-            <CardBody className="px-5 pb-5">
+            <CardBody className="pb-5">
               <Skeleton className="h-4 w-40" />
             </CardBody>
           ) : (
             <>
               {linked.length === 0 ? (
-                <CardBody className="px-5 pb-5">
+                <CardBody className="pb-5">
                   <p className="font-desc text-base text-description">{t.db.noLinks}</p>
                 </CardBody>
               ) : (
@@ -224,7 +224,7 @@ function ConnectionTab() {
                 </ul>
               )}
               {canWrite && (
-                <div className="mt-2 flex gap-2 border-t border-border-light bg-fill-weak px-5 py-3">
+                <div className="mt-2 flex gap-2 border-t border-border-light py-3">
                   <NativeSelect value={pick} onChange={(e) => setPick(e.target.value)} className="min-w-0 flex-1" aria-label={t.db.linkPick}>
                     <option value="">{t.db.linkPick}</option>
                     {others
@@ -267,7 +267,7 @@ function ConnectionTab() {
 function CardSkeleton() {
   return (
     <Card>
-      <CardBody className="flex flex-col gap-3 px-5 py-5">
+      <CardBody className="flex flex-col gap-3 py-5">
         <Skeleton className="h-4 w-40" />
         <Skeleton className="h-9 w-full" />
       </CardBody>
@@ -382,14 +382,14 @@ function InternalCard({
   const linkVars = i.link_variables ?? (i.url_variable ? [i.url_variable] : [])
   if (i.ready === false) return (
     <Card data-testid="db-internal">
-      <CardHeader className="px-5 pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} />
-      <CardBody className="px-5 pb-5 pt-3"><Callout tone="info">{t.dbConn.notReady}</Callout></CardBody>
+      <CardHeader className="pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} />
+      <CardBody className="pb-5 pt-3"><Callout tone="info">{t.dbConn.notReady}</Callout></CardBody>
     </Card>
   )
   return (
     <Card data-testid="db-internal">
-      <CardHeader className="px-5 pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} description={t.dbConn.internalSubtitle} />
-      <CardBody className="flex flex-col gap-4 px-5 pb-5 pt-3">
+      <CardHeader className="pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} description={t.dbConn.internalSubtitle} />
+      <CardBody className="flex flex-col gap-4 pb-5 pt-3">
         {creds.missing && <Callout tone="info">{envKind === 'preview' ? t.db.credsPreview : t.dbConn.noCredentials}</Callout>}
         <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
           {!token && <CredField label={t.dbConn.user} value={c?.user || i.user} copy={c?.user || i.user} />}
@@ -430,7 +430,7 @@ function InternalCard({
           />
         </div>
       </CardBody>
-      <div className="flex flex-col gap-1 border-t border-border-light px-5 py-3 font-desc text-xs text-description">
+      <div className="flex flex-col gap-1 border-t border-border-light py-3 font-desc text-xs text-description">
         {linkVars.length > 0 && (
           <p className="flex items-start gap-1.5">
             <Link2 className="mt-px size-3.5 shrink-0" />
@@ -587,7 +587,7 @@ function ExternalCard({
   return (
     <Card data-testid="db-external">
       <CardHeader
-        className="px-5 pt-5"
+        className="pt-5"
         icon={<Globe />}
         title={t.dbConn.externalTitle}
         description={t.dbConn.externalSubtitle}
@@ -606,7 +606,7 @@ function ExternalCard({
           </label>
         }
       />
-      <CardBody className="flex flex-col gap-4 px-5 pb-5 pt-3">
+      <CardBody className="flex flex-col gap-4 pb-5 pt-3">
         {!ext.available ? (
           <Callout tone="info">{t.dbConn.productionOnly}</Callout>
         ) : (
@@ -829,7 +829,7 @@ function ExternalCard({
         )}
       </CardBody>
       {editable && (
-        <CardFooter className="justify-between gap-3 px-5 py-3">
+        <CardFooter className="justify-between gap-3 py-3">
           <p className="min-w-0 flex-1 font-desc text-sm text-description">{recreate ? <span className="text-warning-fg">{t.dbConn.warnRecreate}</span> : !dirty ? t.dbConn.noChanges : null}</p>
           <Button variant="primary" disabled={!dirty || invalid} loading={save.isPending && !confirming} onClick={submit}>
             {t.dbConn.save}
@@ -931,8 +931,8 @@ function PreviewModeCard({ org, serviceId, view, canEdit, onSaved }: { org: stri
   })
   return (
     <Card>
-      <CardHeader className="px-5 pt-5" icon={<Server />} title={t.db.previewTitle} />
-      <CardBody className="flex flex-col gap-3 px-5 pb-5">
+      <CardHeader className="pt-5" icon={<Server />} title={t.db.previewTitle} />
+      <CardBody className="flex flex-col gap-3 pb-5">
         <span title={canEdit ? undefined : t.db.previewOwnerOnly}>
           <Segmented
             size="sm"
@@ -996,8 +996,8 @@ function OrgShareCard({
   const title = !canEdit ? t.db.previewOwnerOnly : locked ? t.db.orgShareUnshareLocked : undefined
   return (
     <Card>
-      <CardHeader className="px-5 pt-5" icon={<Globe />} title={t.db.orgShareTitle} />
-      <CardBody className="flex flex-col gap-3 px-5 pb-5">
+      <CardHeader className="pt-5" icon={<Globe />} title={t.db.orgShareTitle} />
+      <CardBody className="flex flex-col gap-3 pb-5">
         <label className="flex items-center justify-between gap-3" title={title}>
           <span className="text-base font-medium text-title">{t.db.orgShareLabel}</span>
           <Switch

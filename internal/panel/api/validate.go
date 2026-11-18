@@ -294,6 +294,9 @@ func normalizeService(s *core.Service) error {
 	if s.Stateful && s.Replicas != 1 && !databases.Replicated(s) {
 		return invalid("replicas", "stateful services run exactly one replica (a service with volumes is stateful unless volume_overlap is on)")
 	}
+	if err := validateAutoscale(s); err != nil {
+		return err
+	}
 	switch s.Strategy {
 	case core.StrategyBlueGreen, core.StrategyRecreate, core.StrategyRolling:
 		s.Canary = 0

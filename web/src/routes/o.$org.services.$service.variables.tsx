@@ -136,7 +136,7 @@ function VariablesTab() {
     <div className="flex flex-col gap-6">
       <Card>
         <CardHeader
-          className="px-5 pt-5"
+          className="pt-5"
           icon={<KeyRound />}
           title={t.variables.title}
           description={t.variables.subtitle}
@@ -168,7 +168,7 @@ function VariablesTab() {
           }
         />
         {env.kind === 'preview' && (
-          <div className="px-5 pt-4">
+          <div className="pt-4">
             <Callout>{t.variables.previewNote}</Callout>
           </div>
         )}

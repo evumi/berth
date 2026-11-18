@@ -116,6 +116,7 @@ var widgetSubjects = map[string][2]string{
 	DeploymentFailed:      {"部署", "Deployment"},
 	DeploymentCancelled:   {"部署", "Deployment"},
 	DeploymentInterrupted: {"部署", "Deployment"},
+	ReleaseControl:        {"生产发布", "Production release"},
 	CertExpiring:          {"证书", "Certificate"},
 	CertFailed:            {"证书", "Certificate"},
 	NodeOffline:           {"节点", "Node"},

@@ -6,6 +6,9 @@ import { ArrowLeft, ArrowUpRight, Ban, FileQuestion, GitBranch, GitCommitHorizon
 import { ApiError } from '@/lib/api'
 import { q, serviceStatusFor } from '@/lib/queries'
 import { isTerminal } from '@/lib/types'
+import { isScale, statusKey } from '@/lib/release'
+import { useReleaseText } from '@/i18n/release'
+import { ApprovalsPanel } from '@/components/release'
 import { cn, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
@@ -106,7 +109,7 @@ function Detail({ back }: { back: React.ReactNode }) {
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
   const userName = useUserName(org)
-  const detail = useQuery({ ...q.deployment(org, id), refetchInterval: query => query.state.data?.build && !['consumed', 'failed', 'cancelled', 'timed_out', 'superseded'].includes(query.state.data.build.status) ? 5_000 : false })
+  const detail = useQuery({ ...q.deployment(org, id), refetchInterval: query => query.state.data?.build && !['consumed', 'failed', 'cancelled', 'timed_out', 'superseded'].includes(query.state.data.build.status) ? 5_000 : query.state.data?.deployment.awaiting_approval ? 10_000 : false })
   const dep = detail.data!.deployment
   const events = detail.data?.events ?? []
   const envs = useQuery(q.environments(org, svc.project_id)).data?.items ?? []
@@ -130,7 +133,8 @@ function Detail({ back }: { back: React.ReactNode }) {
   const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
   const canCancel = canWrite && cancellable(dep.status)
   const canRollback = canWrite && deployable && !isLive && rollbackable(dep)
-  const canRedeploy = canWrite && deployable && isTerminal(dep.status)
+  const canRedeploy = canWrite && deployable && isTerminal(dep.status) && !isScale(dep)
+  const rt = useReleaseText().dep
   const duration = deployDuration(t, dep)
   const branch = branchFor(svc, env)
   const who = dep.created_by ? userName(dep.created_by) : ''
@@ -152,7 +156,7 @@ function Detail({ back }: { back: React.ReactNode }) {
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                <DeployStatusBadge status={dep.status} />
+                <DeployStatusBadge status={statusKey(dep)} />
                 {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
                 {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
                 {active && (
@@ -283,6 +287,14 @@ function Detail({ back }: { back: React.ReactNode }) {
         </div>
       </Card>
 
+      {dep.override_reason && (
+        <Callout tone="warn" title={rt.overrideLabel}>
+          {rt.overridden(dep.override_reason)}
+        </Callout>
+      )}
+
+      <ApprovalsPanel org={org} dep={dep} />
+
       {dep.status === 'failed' && (
         <Callout tone="danger" title={t.deployments.failedReason}>
           <span className="block text-title [overflow-wrap:anywhere]">{dep.error || t.statusHelp.failed}</span>
@@ -316,7 +328,7 @@ function Detail({ back }: { back: React.ReactNode }) {
         )}
       </Card>
 
-      {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} onDone={() => setDialog(null)} />}
+      {dialog === 'rollback' && <RollbackConfirm org={org} dep={dep} env={env} onDone={() => setDialog(null)} />}
       {dialog === 'redeploy' && (
         <RedeployConfirm
           org={org}

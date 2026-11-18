@@ -170,3 +170,76 @@ test('the emulator loads only once a terminal connects', async ({ page }) => {
   await expect(page.getByTestId('terminal-status')).toContainText('已连接')
   await expect.poll(() => loaded.some((u) => u.includes('ghostty-vt'))).toBe(true)
 })
+
+// libghostty rewraps lines on a resize and leaves the cursor on a wrong column; a shell with line
+// editing hides that by redrawing its prompt. With the redraw off (a shell without line editing)
+// the page itself has to put the cursor back, or what is typed next lands on top of the prompt.
+test('the cursor stays after what was typed when the window is narrowed and widened', async ({ page }) => {
+  const cursor = () =>
+    page.evaluate(() => {
+      const w = document.querySelector('.wterm')!
+      const rows = [...w.querySelectorAll('.term-row')]
+      const cur = w.querySelector('.term-cursor')!
+      const row = rows.find((r) => r.contains(cur))!
+      const cell = cur.getBoundingClientRect().width
+      return { line: row.textContent!.trimEnd(), col: Math.round((cur.getBoundingClientRect().left - row.getBoundingClientRect().left) / cell) }
+    })
+  await page.setViewportSize({ width: 800, height: 900 })
+  await connect(page)
+  await expect(page.getByTestId('terminal-status')).toContainText('已连接')
+  await page.evaluate(() => {
+    ;(window as unknown as { __berthMock: { terminal: { redraw: boolean } } }).__berthMock.terminal.redraw = false
+  })
+  // Narrower than 80 columns from the start: the first prompt must not be reflowed either.
+  await expect.poll(cursor).toEqual({ line: 'root@web-web1p:/app#', col: 21 })
+  await page.keyboard.type('echo hi')
+  await expect.poll(cursor).toEqual({ line: 'root@web-web1p:/app# echo hi', col: 28 })
+  // 1440 → 900 px is 143 → 74 columns: without the correction the cursor comes back at column 18.
+  for (const width of [1440, 900, 1300, 780]) {
+    // Wait for the grid to change before looking: the cursor is right until it does.
+    const sent = (await term(page)).resizes.length
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(async () => (await term(page)).resizes.length).toBeGreaterThan(sent)
+    expect(await cursor()).toEqual({ line: 'root@web-web1p:/app# echo hi', col: 28 })
+  }
+  await page.keyboard.type(' there')
+  await expect.poll(cursor).toEqual({ line: 'root@web-web1p:/app# echo hi there', col: 34 })
+})
+
+// A tracked cell is addressed in the whole buffer, the cursor on the screen: with history above
+// the screen the two differ, and lines that rewrap move rows in and out of the history.
+test('the cursor stays in place after a resize when the terminal has scrolled', async ({ page }) => {
+  const cursor = () =>
+    page.evaluate(() => {
+      const w = document.querySelector('.wterm')!
+      const rows = [...w.querySelectorAll('.term-row')]
+      const cur = w.querySelector('.term-cursor')!
+      const row = rows.find((r) => r.contains(cur))!
+      const cell = cur.getBoundingClientRect().width
+      return { line: row.textContent!.trimEnd(), col: Math.round((cur.getBoundingClientRect().left - row.getBoundingClientRect().left) / cell) }
+    })
+  await page.setViewportSize({ width: 780, height: 900 })
+  await connect(page)
+  await expect(page.getByTestId('terminal-status')).toContainText('已连接')
+  await page.evaluate(() => {
+    ;(window as unknown as { __berthMock: { terminal: { redraw: boolean } } }).__berthMock.terminal.redraw = false
+  })
+  await expect.poll(cursor).toEqual({ line: 'root@web-web1p:/app#', col: 21 })
+  // A line longer than the screen is wide (it wraps), then enough output to scroll.
+  await page.keyboard.type(`echo ${'x'.repeat(100)}`)
+  await page.keyboard.press('Enter')
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.type('env')
+    await page.keyboard.press('Enter')
+  }
+  await page.keyboard.type('echo hi')
+  await expect.poll(cursor).toEqual({ line: 'root@web-web1p:/app# echo hi', col: 28 })
+  for (const width of [1440, 800, 1300]) {
+    const sent = (await term(page)).resizes.length
+    await page.setViewportSize({ width, height: 900 })
+    await expect.poll(async () => (await term(page)).resizes.length).toBeGreaterThan(sent)
+    expect(await cursor()).toEqual({ line: 'root@web-web1p:/app# echo hi', col: 28 })
+  }
+  await page.keyboard.type(' there')
+  await expect.poll(cursor).toEqual({ line: 'root@web-web1p:/app# echo hi there', col: 34 })
+})

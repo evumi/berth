@@ -18,11 +18,17 @@ function RouteSkeletonContent({ path }: { path: string }) {
   const settings = parts.includes('settings')
   const service = parts.includes('services')
   const project = parts.includes('projects')
-  if (settings && leaf === 'extensions') return <div className="space-y-5 px-5 py-5 max-sm:px-4"><LoadingSkeleton><div className="space-y-3"><Skeleton className="h-5 w-48" /><Skeleton className="h-4 w-full max-w-xl" /><SkeletonTabs /><Skeleton className="h-9 w-full rounded-md" /></div></LoadingSkeleton><EditorSkeleton /><EditorSkeleton lines={6} /></div>
+  // Settings pages: the layout keeps the title and its description, so the skeleton is the
+  // body only, in the shape of the page that is loading.
+  if (settings && leaf === 'extensions') return <div className="space-y-5"><LoadingSkeleton><div className="space-y-5"><SkeletonTabs /><Skeleton className="h-9 w-full rounded-md" /></div></LoadingSkeleton><EditorSkeleton /><EditorSkeleton lines={6} /></div>
+  if (settings && project && leaf === 'api-tokens') return <TableSkeleton rows={3} cols={6} />
   if (settings) {
     const variant = ['previews', 'capabilities'].includes(leaf) ? 'switch'
-      : ['config', 'api-tokens', 'registry-credentials', 'notifications', 'variables'].includes(leaf) ? 'list' : 'form'
-    return <SettingsSkeleton variant={variant} />
+      : ['config', 'registry-credentials', 'notifications', 'variables', 'log-drains'].includes(leaf) ? 'list' : 'form'
+    // Pages the header already names draw no section title; pages that open on tabs draw them.
+    const untitled = ['capabilities', 'release', 'variables', 'log-drains', 'registry-credentials'].includes(leaf)
+    const tabs = ['release', 'previews', 'platform', 'system', 'notifications'].includes(leaf)
+    return <SettingsSkeleton variant={variant} tabs={tabs} titled={!untitled} />
   }
   const config = project && leaf === 'config'
   const editor = ['compose', 'functions'].includes(leaf)

@@ -66,9 +66,9 @@ export function InheritedVariablesCard({ org, svc, env, canWrite }: { org: strin
   if (inherited.isPending || inherited.isError) return null
   const items = inherited.data.items
   return <Card data-testid="inherited-variables">
-    <CardHeader className="px-5 pt-5" icon={<Building2 />} title={v.inheritedTitle} description={v.inheritedBody}
+    <CardHeader className="pt-5" icon={<Building2 />} title={v.inheritedTitle} description={v.inheritedBody}
       actions={<Link to="/o/$org/settings/variables" params={{ org }} className="text-sm font-medium text-subtitle underline decoration-border underline-offset-4 hover:text-title">{v.manage}</Link>} />
-    {items.length === 0 ? <p className="px-5 py-4 text-sm text-subtitle">{v.inheritedNone}</p> : <ul className="flex flex-col divide-y divide-border-light px-5 py-2">
+    {items.length === 0 ? <p className="py-4 text-sm text-subtitle">{v.inheritedNone}</p> : <ul className="flex flex-col divide-y divide-border-light py-2">
       {items.map((it) => <li key={it.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
         <span className="flex min-w-0 items-center gap-2">
           <Mono className={it.overridden_by ? 'text-sm text-description line-through' : 'text-sm text-title'}>{it.key}</Mono>
@@ -79,6 +79,6 @@ export function InheritedVariablesCard({ org, svc, env, canWrite }: { org: strin
           reveal={(signal) => api.revealOrgVariable(org, it.id, signal)} />
       </li>)}
     </ul>}
-    {env.kind === 'preview' && items.length === 0 && <div className="px-5 pb-4"><Callout>{v.previewsHint}</Callout></div>}
+    {env.kind === 'preview' && items.length === 0 && <div className="pb-4"><Callout>{v.previewsHint}</Callout></div>}
   </Card>
 }

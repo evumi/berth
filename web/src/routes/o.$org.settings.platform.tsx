@@ -18,6 +18,7 @@ import { Card, CardBody, CardFooter, CardHeader, Panel } from '@/components/ui/c
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
 interface PlatformSearch {
   section?: PlatformSection | 'maintenance' | 'github'
@@ -43,9 +44,6 @@ export const Route = createFileRoute('/o/$org/settings/platform')({
   component: PlatformSettingsPage,
 })
 
-const SEC_HEAD = 'px-5 pt-5'
-const SEC_BODY = 'px-5 pb-5'
-const SEC_FOOT = 'min-h-14 justify-between rounded-b-lg bg-fill-weak px-5 py-3'
 const RESET_CMD = 'berth-panel --reset-panel-domain'
 
 type CertShown = Exclude<PanelCert['status'], '' | 'none'>
@@ -176,7 +174,7 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
   const canSave = !!domain && domain !== s.domain
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-8">
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -184,7 +182,7 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
         }}
       >
         <Card>
-          <CardHeader className={SEC_HEAD} title={t.panelDomain.title} description={t.panelDomain.subtitle} />
+          <CardHeader className={SEC_HEAD} description={t.panelDomain.subtitle} />
           <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
             <Panel>
               <dl className="grid gap-3 sm:grid-cols-2">
