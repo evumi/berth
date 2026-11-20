@@ -60,10 +60,12 @@ func TestPauseServiceStopsAndKeepsEverything(t *testing.T) {
 		}
 	}
 	e.settle()
-	queued := e.queue("svc_db", nil) // still queued when the pause starts
+	// Held before it is queued: queue kicks the dispatcher, which could otherwise start it
+	// before the hold and the pause would then fail it instead of cancelling it.
 	e.o.mu.Lock()
-	e.o.held["svc_db|"]++ // keep it queued
+	e.o.held["svc_db|"]++
 	e.o.mu.Unlock()
+	queued := e.queue("svc_db", nil) // still queued when the pause starts
 	e.agents.reset()
 
 	svc, rep, err := e.o.PauseService(ctx, e.org, "svc_db")
