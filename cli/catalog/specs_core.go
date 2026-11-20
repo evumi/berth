@@ -25,6 +25,8 @@ var coreSpecs = []*spec{
 	{name: "org notifications", use: "Notification channels", method: "GET", path: orgP + "/notifications", scope: "org:read"},
 	{name: "org notifications-set", use: "Replace the notification channels (JSON body)", method: "PUT", path: orgP + "/notifications", scope: "org:admin", dataFile: true,
 		body: []field{str("language", "language", "zh or en"), raw("items", "items", "JSON array of channels")}},
+	{name: "org notifications-test", use: "Send one made-up event to a saved channel now (webhook, Slack, Telegram, Honk, ...) to check that it works", method: "POST", path: orgP + "/notifications/{channel}/test", scope: "org:admin",
+		body: []field{req("event", "event", "Event kind, e.g. deployment.failed (the channel need not subscribe to it)"), str("state", "state", "firing, reminder or resolved (alert events only)"), str("format", "format", "text or widget (Telegram only)")}},
 	{name: "org release-policy", use: "Default release policy: who may release to production, approvals, freeze windows", method: "GET", path: orgP + "/release-policy", scope: "org:read"},
 	{name: "org release-policy-set", use: "Replace the default release policy (the whole policy; --data-file for freezes)", method: "PUT", path: orgP + "/release-policy", scope: "org:admin", dataFile: true, body: releasePolicyFields},
 	{name: "org release-policy-delete", use: "Remove the default release policy", method: "DELETE", path: orgP + "/release-policy", scope: "org:admin"},

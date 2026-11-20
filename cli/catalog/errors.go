@@ -19,6 +19,15 @@ var knownErrorCodes = map[string]bool{
 	"certificate_pending": true, "publicly_trusted": true,
 	// A paused service takes no deployment, scale or run (docs/API.md "Pause and resume").
 	"service_paused": true,
+	// A release freeze holds production releases (docs/API.md "Release controls").
+	"release_frozen": true,
+	// A deployment-region change would strand node-local data (docs/API.md "Deployment regions").
+	"data_migration_required": true,
+	// Deleting a DNS provider that certificates still renew through (docs/API.md "Organization
+	// HTTPS certificates"): name a replacement, or the organizations still use it.
+	"provider_in_use": true, "provider_shared_in_use": true,
+	// A remote template could not be fetched; nothing was created (docs/API.md "Templates").
+	"template_fetch_failed": true,
 }
 
 // PanelErrorDetail is a documented panel error, safe to show.

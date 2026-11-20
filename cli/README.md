@@ -136,6 +136,21 @@ DNS providers and certificate requests are organization-scoped: `https get`, `ht
 
 `platform https-provider-set --shared-orgs org_a,org_b` shares a platform DNS provider into those organizations' own certificate requests (whole-list replace; omit to keep the current list, `--shared-orgs ""` revokes every share). `platform https-db-certificate --enabled` turns the automatic `*.db.<base domain>` wildcard certificate on or off; database external access with `tls_issuer: platform` depends on it being issued. `platform orgs` lists every organization (id, name, slug, created_at) to look up the ids `--shared-orgs` takes.
 
+### Custom domain DNS
+
+When one of the organization's own DNS providers manages a custom domain's zone, the panel writes the domain's DNS records itself. `domain list` and `domain dns-check` show how that stands in each domain's `dns_auto`: `status` (`created`, `existing`, `conflict`, `no_permission`, `no_provider`, `failed`, `off`, ...), the provider and zone, and for `no_permission` whether the credentials may not edit records (`reason: edit`) or cannot see the zone (`reason: zone`).
+
+```bash
+berth domain dns-auto --service svc_example --domain dom_example --enabled         # turn on, and write the records now (retry)
+berth domain dns-auto --service svc_example --domain dom_example --enabled=false   # turn off: the records Berth added are deleted
+```
+
+`domain dns-auto` asks for confirmation in MCP clients: it changes records in the organization's DNS zone. Only records Berth created are ever changed or deleted.
+
+### Notifications
+
+`org notifications-test --channel <id> --event deployment.failed` sends one made-up event to a saved channel (webhook, Slack, Telegram, Honk, ...) and prints whether it was delivered; `--state` picks `firing`, `reminder` or `resolved` for alert events and `--format widget` tries a Telegram card. The channel does not need to subscribe to the event.
+
 ### Export and import
 
 `export` (alias of `org export`; scopes `projects:read`, `services:read`, `variables:read`) writes a `BerthExport` file of projects, services, production variable names and custom domains to stdout or `--output FILE` (never overwriting). Values are left out unless `--include-values --passphrase-file FILE` is given (scope `secrets:reveal`): the panel then seals them with that passphrase, so the file never holds plaintext. `import` (alias of `org import`) sends a JSON or YAML export file: `--dry-run` prints the plan (`create`, `update`, `unchanged` or `conflict` per resource), and the same command without it applies it. `--conflict skip|overwrite|rename` decides what happens to resources that exist and differ (default `skip`); `--into-project ID` targets an existing project; `--passphrase-file` opens encrypted values (a file with encrypted values, or a passphrase, needs scope `secrets:reveal`). Passphrases are read from a file or stdin, never the command line, and `--file -` cannot be combined with `--passphrase-file -`. A file whose settings were edited after the export cannot use its encrypted values. See [docs/API.md](../docs/API.md) "Export and import".

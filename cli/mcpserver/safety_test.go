@@ -73,7 +73,7 @@ func TestEveryReachableCommandHasScopeAndHints(t *testing.T) {
 	if reachable < 200 {
 		t.Fatalf("only %d commands reachable", reachable)
 	}
-	for _, name := range []string{"deployment rollback", "deployment cancel", "variable set", "variable delete", "service delete", "service pause", "project delete", "domain remove", "org-variable set"} {
+	for _, name := range []string{"deployment rollback", "deployment cancel", "variable set", "variable delete", "service delete", "service pause", "project delete", "domain remove", "org-variable set", "domain dns-auto", "https provider-delete", "https certificate-provider"} {
 		if c, _ := catalog.Lookup(name); !c.Destructive {
 			t.Errorf("%s must be marked destructive", name)
 		}
