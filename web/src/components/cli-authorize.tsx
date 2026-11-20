@@ -152,7 +152,7 @@ function GrantsLink({ parts }: { parts: [string, string, string] }) {
     <>
       {parts[0]}
       {org ? (
-        <Link to="/o/$org/account" params={{ org }} className="text-title underline decoration-border underline-offset-2 hover:decoration-current">
+        <Link to="/o/$org/account" params={{ org }} search={{ tab: 'access' }} className="text-title underline decoration-border underline-offset-2 hover:decoration-current">
           {parts[1]}
         </Link>
       ) : (

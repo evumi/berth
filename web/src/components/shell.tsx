@@ -16,7 +16,7 @@ import {
   LayoutDashboard,
   Rocket,
   Terminal,
-  TerminalSquare,
+  UserRound,
   Braces,
   Clock,
   Database,
@@ -289,8 +289,8 @@ function UserMenu() {
         {org && (
           <MenuItem asChild>
             <Link to="/o/$org/account" params={{ org }}>
-              <TerminalSquare />
-              {c.grants}
+              <UserRound />
+              {c.accountSettings}
             </Link>
           </MenuItem>
         )}
@@ -986,6 +986,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const navService = service ?? (functionsPage ? workerService.data : undefined)
   const [cmd, setCmd] = React.useState(false)
   const [drawer, setDrawer] = React.useState(false)
+  const accountText = useCliAuthText()
   const locationKey = useRouterState({ select: (s) => s.location.href })
   React.useEffect(() => setDrawer(false), [locationKey])
   const orgTabs = useOrgTabs(org)
@@ -1105,11 +1106,14 @@ export function AppShell({ org, children }: { org: string; children: React.React
                       <LangToggle />
                     </div>
                     <div className="flex min-w-0 items-center gap-2.5">
-                      <Avatar name={me.user.name} />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-base font-medium text-title">{me.user.name}</div>
-                        <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
-                      </div>
+                      {/* The avatar menu is hidden on phones, so this row is the way to the account page. */}
+                      <Link to="/o/$org/account" params={{ org }} onClick={() => setDrawer(false)} aria-label={`${accountText.accountSettings}: ${me.user.email}`} className="-m-1 flex min-w-0 flex-1 items-center gap-2.5 rounded-md p-1 hover:bg-tertiary-hover">
+                        <Avatar name={me.user.name} />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-base font-medium text-title">{me.user.name}</div>
+                          <div className="truncate font-mono text-xs text-description">{me.user.email}</div>
+                        </div>
+                      </Link>
                       <Button variant="ghost" className="shrink-0" onClick={() => logout.mutate()}>
                         <LogOut />
                         {t.auth.logout}

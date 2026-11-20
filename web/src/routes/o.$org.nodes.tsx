@@ -415,6 +415,8 @@ function NodesPage() {
                 to="/o/$org/nodes"
                 params={{ org }}
                 search={value === 'nodes' ? {} : { tab: value }}
+                // Exact, or the bare nodes link also counts as current on the other tabs.
+                activeOptions={{ exact: true, includeSearch: true }}
                 replace
                 aria-current={tab === value ? 'page' : undefined}
                 className={tabCls(tab === value)}

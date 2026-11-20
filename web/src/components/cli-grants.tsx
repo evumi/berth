@@ -12,9 +12,9 @@ import { ConfirmDialog } from './confirm'
 import { toastError, useMe } from './shell'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
-import { Card, CardBody } from './ui/card'
+import { Card, CardBody, CardHeader } from './ui/card'
 import { EmptyState, Skeleton, toast } from './ui/feedback'
-import { SEC_BODY } from './project-settings'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 
 const GRANTS_KEY = ['cli-grants'] as const
 
@@ -35,16 +35,10 @@ export function CliGrantsSection() {
   const items = grants.data?.items ?? []
   return (
     <Card data-testid="cli-grants">
-      <CardBody className={`${SEC_BODY} flex flex-col gap-3 pt-5 max-sm:pt-4`}>
-        <div className="min-w-0">
-          <h3 className="flex items-center gap-1.5 text-base font-medium text-title">
-            <KeyRound className="size-4 text-description" aria-hidden />
-            {c.grants}
-          </h3>
-          <p className="mt-0.5 font-desc text-xs text-description">{c.grantsHint}</p>
-        </div>
+      <CardHeader className={SEC_HEAD} title={c.grants} description={c.grantsHint} />
+      <CardBody className={SEC_BODY}>
         {grants.isPending ? (
-          <div className="flex flex-col gap-2 rounded-lg border border-border-light p-3">
+          <div className="flex flex-col gap-2 py-1">
             <Skeleton className="h-4 w-48" />
             <Skeleton className="h-4 w-72 max-w-full" />
           </div>
@@ -89,7 +83,7 @@ function GrantRow({ grant: g, onRevoke }: { grant: CliGrant; onRevoke: () => voi
   const Icon = app ? Bot : Laptop
   const orgs = g.org_ids.map((id) => me.orgs.find((m) => m.org.id === id)?.org.name ?? id)
   return (
-    <li className="flex flex-wrap items-start gap-x-3 gap-y-2 px-3.5 py-3" data-testid="cli-grant-row">
+    <li className="flex flex-wrap items-start gap-x-3 gap-y-2 py-3 first:pt-0 last:pb-0" data-testid="cli-grant-row">
       <Icon className="mt-0.5 size-4 shrink-0 text-description" aria-hidden />
       <div className="min-w-0 flex-1 max-sm:basis-[calc(100%-28px)]">
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">

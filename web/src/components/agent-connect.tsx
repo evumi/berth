@@ -1,11 +1,10 @@
 import * as React from 'react'
-import { Bot } from 'lucide-react'
 import { agentSnippet, mcpUrl, type AgentClient, type AgentMode } from '@/lib/cli-auth'
 import { useCliAuthText } from '@/i18n/cli-auth'
 import { CopyButton, Mono, Segmented } from './common'
 import { CodeBlock } from './code-block'
-import { Card, CardBody } from './ui/card'
-import { SEC_BODY } from './project-settings'
+import { Card, CardBody, CardHeader } from './ui/card'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 
 const CLIENTS: { value: AgentClient; label: string }[] = [
   { value: 'claude', label: 'Claude Code' },
@@ -25,14 +24,8 @@ export function AgentConnectSection({ panel = window.location.origin }: { panel?
     : client === 'codex' ? withCode(c.codexNote, 'codex mcp login berth') : c.remoteNote
   return (
     <Card data-testid="agent-connect">
-      <CardBody className={`${SEC_BODY} flex flex-col gap-4 pt-5 max-sm:pt-4`}>
-        <div className="min-w-0">
-          <h3 className="flex items-center gap-1.5 text-base font-medium text-title">
-            <Bot className="size-4 text-description" aria-hidden />
-            {c.agent}
-          </h3>
-          <p className="mt-0.5 font-desc text-xs text-description">{c.agentHint}</p>
-        </div>
+      <CardHeader className={SEC_HEAD} title={c.agent} description={c.agentHint} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
         <div className="min-w-0">
           <p className="mb-1 text-sm font-medium text-title">{c.mcpUrl}</p>
           <div className="flex min-w-0 items-center gap-1 rounded-md border border-border-light bg-fill-weak py-1 pl-3 pr-1">

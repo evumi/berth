@@ -113,7 +113,7 @@ export function installCliAuthMock(on: (method: string, path: string, handler: H
       high_risk_expires_at: chosen.some((c) => c.high_risk) ? at(TTLS[ttl]) : null, created_at: at(0), last_used_at: null,
     }
     grants.unshift(g)
-    return json(200, { grant: g, redirect: r.kind === 'browser' ? `/o/${orgIds[0]}/account` : '' })
+    return json(200, { grant: g, redirect: r.kind === 'browser' ? `/o/${orgIds[0]}/account?tab=access` : '' })
   })
   on('POST', '/oauth/requests/:id/deny', (m) => {
     const r = find(m[1]!)
