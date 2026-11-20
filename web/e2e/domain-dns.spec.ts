@@ -20,7 +20,9 @@ test('custom domain lists its DNS records, rechecks DNS and only then issues a c
   await refresh.click()
   await expect(row.getByText(zh.domains.states.pending_dns, { exact: true })).toBeVisible()
   await expect(row.getByText(zh.domains.dnsReason.nxdomain, { exact: true })).toBeVisible()
-  await expect(row.getByText(zh.domains.foundNone, { exact: true })).toBeVisible()
+  // Nothing resolved: the reason and its next step stand alone, with no empty "found" list.
+  await expect(row.getByText(zh.domains.dnsReasonHelp.nxdomain, { exact: true })).toBeVisible()
+  await expect(row.getByRole('list', { name: zh.domains.found })).toHaveCount(0)
   await expect(row.getByText(zh.domains.states.issuing_certificate, { exact: true })).toHaveCount(0)
 
   await refresh.click()

@@ -621,7 +621,8 @@ for (const [vp, size] of Object.entries(viewports)) {
           name: 'redis',
           source: { type: 'database', database_kind: 'redis', database_version: '7' },
           link_to: ['svc_web'],
-          backup_hour: 3,
+          // The schedule picker's default; a create body's backup_schedule replaces backup_hour.
+          backup_schedule: { enabled: true, frequency: 'daily', hour: 3, minute: 0 },
         })
         await expect(page).toHaveURL(/\/connection$/)
         await expect(page.getByText('redis://default:••••••••@redis:6379/0', { exact: true })).toBeVisible()
