@@ -1,0 +1,65 @@
+## 示例 {#examples}
+
+部署指定提交并跟到结束：
+
+```bash
+berth deploy --service svc_example --env env_example --ref 0123abc --wait
+```
+
+不重新构建，复用线上镜像：
+
+```bash
+berth deploy --service svc_example --env env_example --mode redeploy
+```
+
+所有者越过发布策略：
+
+```bash
+berth deploy --service svc_example --env env_example --ref 0123abc --override-reason "修复线上故障"
+```
+
+排队之后再单独跟随：
+
+```bash
+berth deployment watch --deployment dep_example --plain
+```
+
+## 行为 {#behavior}
+
+- 不带 `--wait` 时，命令把部署排入队列，打印部署的 JSON 后返回。
+- 带 `--wait` 时，最后打印最终的部署 JSON；没有上线则退出码非零。
+- 日志流中断会自动重连，从断开的位置继续。
+- Ctrl-C 只停止跟随，不取消部署。
+- 被发布策略拦下的部署保持 `queued`，并带有 `awaiting_since`。
+
+## 最终状态 {#status}
+
+- `live`：已上线，`--wait` 的退出码为 0。
+- `failed`：失败，退出码非零。
+- `rolled_back`：已回滚，退出码非零。
+- `superseded`：被更新的部署取代，退出码非零。
+- `cancelled`：已取消，退出码非零。
+
+## 通过 MCP {#mcp}
+
+`berth_deploy` 接受上面的参数，另外多四个：
+
+| 名称 | 说明 |
+|---|---|
+| `rollback_of` | 改为回滚到这次部署。此时除 `org` 外不接受其他参数。 |
+| `wait` | 默认 `true`，跟到部署结束。 |
+| `timeout_seconds` | 跟随的最长时间。 |
+| `log_lines` | 返回的构建日志行数，默认 80。 |
+
+## 错误 {#errors}
+
+| 错误 | 含义 |
+|---|---|
+| `409 service_paused` | 服务已暂停。先运行 `berth service resume`。 |
+| `409 release_frozen` | 处于发布策略的冻结窗口内。所有者可以用 `--override-reason` 越过。 |
+
+## 相关命令 {#related}
+
+- [berth deployment watch](/docs/commands/deployment-watch)：跟随一次已有的部署
+- [berth deployment rollback](/docs/commands/deployment-rollback)：回滚，同样支持 `--wait`
+- [berth deployment approve](/docs/commands/deployment-approve)：批准被发布策略拦下的部署

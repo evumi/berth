@@ -128,7 +128,8 @@ func (s *server) signInMethodsPublic(w http.ResponseWriter, r *http.Request) {
 		providers = p
 	}
 	_, passkeys := s.passkeyRP(r)
-	writeJSON(w, http.StatusOK, map[string]any{"passkeys": passkeys, "sso": providers})
+	emailCode := s.d.Mail != nil && s.d.Mail.Configured(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"passkeys": passkeys, "sso": providers, "email_code": emailCode})
 }
 
 // ssoLoginStart is a top-level navigation from the sign-in page (GET, no CSRF header): it

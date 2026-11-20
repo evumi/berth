@@ -5,13 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
+	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/mailtmpl"
 	"github.com/evumi/berth/internal/panel/sso"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/go-chi/chi/v5"
@@ -350,8 +352,7 @@ func (s *server) changeEmail(w http.ResponseWriter, r *http.Request) {
 		// The known-device cookie is bound to the email; renew it for the new one.
 		dexp := s.now().Add(auth.DeviceTTL)
 		auth.SetDeviceCookie(w, auth.NewDeviceToken(s.d.DeviceKey, u.ID, email, dexp), dexp, s.secure(r))
-		s.notifyAccount(old, "Berth · Your sign-in email was changed / 登录邮箱已修改",
-			"The sign-in email of your Berth account was changed to "+email+". If you did not do this, contact your Berth administrator now.\n你的 Berth 账号登录邮箱已修改为 "+email+"。如非本人操作，请立即联系管理员。")
+		s.notifyAccount(old, "Berth · 登录邮箱已修改 / Your sign-in email was changed", emailChangedMail(email, s.now().Format(mailTimeFormat)))
 	}
 	cur, err := s.d.Store.System().UserByID(ctx, u.ID)
 	if err != nil {
@@ -429,13 +430,14 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.auditTarget(r, "user.password.change", "user:"+u.ID, map[string]any{"user_id": u.ID, "signed_out_others": others})
-	body := "The password of your Berth account was changed. If you did not do this, reset it or contact your Berth administrator now.\n你的 Berth 账号密码已修改。如非本人操作，请立即重置密码或联系管理员。"
-	if len(keys) > 0 || len(links) > 0 {
-		n, m := strconv.Itoa(len(keys)), strconv.Itoa(len(links))
-		body += "\n\nYour account still has " + n + " passkey(s) and " + m + " linked sign-in account(s); they keep working. Remove any you do not recognize on the account security page." +
-			"\n你的账号仍有 " + n + " 个通行密钥和 " + m + " 个已关联的登录账号，它们仍可登录。如有不认识的，请在账号安全页面移除。"
+	var providers []string
+	for _, l := range links {
+		if name := providerName(l.Provider); !slices.Contains(providers, name) {
+			providers = append(providers, name)
+		}
 	}
-	s.notifyAccount(cur.Email, "Berth · Your password was changed / 密码已修改", body)
+	s.notifyAccount(cur.Email, "Berth · 密码已修改 / Your password was changed",
+		passwordChangedMail(s.now().Format(mailTimeFormat), others, len(keys), providers, s.securityURL(ctx, u.ID)))
 	writeJSON(w, http.StatusOK, map[string]any{"signed_out_others": others, "passkeys_remaining": len(keys), "linked_accounts_remaining": len(links)})
 }
 
@@ -444,19 +446,34 @@ func passwordMatches(hash, password string) bool {
 	return err == nil && ok
 }
 
+// securityURL is the absolute link to the account security tab, or "" without a public
+// origin or an organization to open it under (the page lives below /o/{org}).
+func (s *server) securityURL(ctx context.Context, userID string) string {
+	origin := s.panelOrigin()
+	if !strings.HasPrefix(origin, "https://") && !strings.HasPrefix(origin, "http://") {
+		return ""
+	}
+	orgs, _, err := s.d.Store.System().OrgsForUser(ctx, userID)
+	if err != nil || len(orgs) == 0 {
+		return ""
+	}
+	return origin + "/o/" + url.PathEscape(orgs[0].ID) + "/account?tab=security"
+}
+
 // notifyAccount sends a security notice when mail is configured. It never blocks or fails
 // the change: delivery runs in the background with its own deadline.
-func (s *server) notifyAccount(to, subject, body string) {
+func (s *server) notifyAccount(to, subject string, m mailtmpl.Message) {
 	if s.d.Mail == nil || to == "" {
 		return
 	}
+	m = s.accountMail(m)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if !s.d.Mail.Configured(ctx) {
 			return
 		}
-		if err := s.d.Mail.Send(ctx, to, subject, body); err != nil {
+		if err := s.d.Mail.SendMessage(ctx, to, subject, m); err != nil {
 			s.log.WarnContext(ctx, "account notice not sent", "err", err)
 		}
 	}()

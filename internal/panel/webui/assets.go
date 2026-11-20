@@ -153,11 +153,22 @@ func (h *handler) prepareAsset(name string, meta *assetMetadata) {
 			return
 		}
 		meta.identity = assetRepresentation{int64(n) + rest, fmt.Sprintf(`"%x"`, hash.Sum(nil))}
-		meta.contentType = mime.TypeByExtension(path.Ext(name))
+		meta.contentType = docsContentTypes[path.Ext(name)]
+		if meta.contentType == "" {
+			meta.contentType = mime.TypeByExtension(path.Ext(name))
+		}
 		if meta.contentType == "" {
 			meta.contentType = http.DetectContentType(prefix[:n])
 		}
 	})
+}
+
+// The docs pages ship Markdown twins, llms.txt and JSON data as plain files. A host's mime table
+// may lack .md (the sniffed type would be text/plain), so these are fixed rather than looked up.
+var docsContentTypes = map[string]string{
+	".md":   "text/markdown; charset=utf-8",
+	".txt":  "text/plain; charset=utf-8",
+	".json": "application/json",
 }
 
 type assetBody struct {

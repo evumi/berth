@@ -1,0 +1,84 @@
+/*
+ * Landing page. Colors come from the app's tokens; the variables below exist only here, derived
+ * from tokens so both themes follow. Motion: opacity and transform (plus color) only.
+ */
+.ld {
+  /* Command map cells: read-only is faint, state-changing is strong, filtered-out recedes. */
+  --ld-cell-read: color-mix(in oklab, var(--text-helper) 35%, var(--bg));
+  --ld-cell-write: color-mix(in oklab, var(--text-description) 80%, var(--bg));
+  --ld-cell-off: color-mix(in oklab, var(--text-helper) 14%, var(--bg));
+  /* The inactive headline clauses: quieter than the active one, still readable at 3:1. */
+  --ld-head-muted: color-mix(in oklab, var(--text-helper) 70%, var(--text-description));
+}
+[data-theme='dark'] .ld {
+  --ld-cell-read: color-mix(in oklab, var(--text-helper) 40%, var(--bg));
+  --ld-cell-write: color-mix(in oklab, var(--text-description) 78%, var(--bg));
+  --ld-cell-off: color-mix(in oklab, var(--text-helper) 12%, var(--bg));
+}
+
+/* Sections fade in once as they scroll into view; only armed when motion is allowed. */
+.ld-rv { transition: opacity 300ms var(--ease-out), transform 300ms var(--ease-out); }
+.ld-armed .ld-rv:not(.ld-rv-in) { opacity: 0; transform: translateY(6px); }
+
+.ld-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
+.ld-caret { display: inline-block; width: 8px; height: 16px; margin: 0 1px -3px; background: var(--accent); }
+.ld-caret-lg { width: 10px; height: 22px; margin-bottom: -4px; }
+
+/* Hero stage */
+.ld-cols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ld-col { transition: background-color 200ms var(--ease-in-out); }
+.ld-col:not(:last-child) { border-right: 1px solid var(--border-light); }
+.ld-span2 { grid-column: span 2; }
+.ld-clause {
+  align-self: stretch; min-height: 56px; padding: 0; border: 0; background: transparent; text-align: left;
+  font-size: clamp(28px, 3.2vw, 46px); line-height: 1.2; font-weight: 500; letter-spacing: -0.02em; white-space: nowrap;
+  border-radius: var(--r-xs); transition: color 200ms var(--ease-in-out);
+}
+.ld[data-lang='en'] .ld-clause { font-size: clamp(26px, 2.5vw, 36px); }
+.ld-srow { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; gap: 8px 24px; padding: 16px 24px; border-top: 1px solid var(--border-light); }
+.ld-srow-strong { border-top-color: var(--border); }
+.ld-srow-2 { grid-template-columns: 112px minmax(0, 1fr); }
+.ld-arow { display: grid; grid-template-columns: 56px 72px minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 0 20px; align-items: center; min-height: 32px; }
+@keyframes ld-drop { from { transform: translateY(0); } to { transform: translateY(44px); } }
+.ld-drop { animation: ld-drop 300ms var(--ease-in-out) both; }
+.ld-lit { transition: color 200ms var(--ease-in-out), background-color 200ms var(--ease-in-out), opacity 200ms var(--ease-in-out); }
+.ld-bar { transform-origin: left center; transition: transform 400ms var(--ease-in-out); }
+
+@media (max-width: 760px) {
+  .ld-cols { grid-template-columns: minmax(0, 1fr); }
+  .ld-col:not(:last-child) { border-right: 0; border-bottom: 1px solid var(--border-light); }
+  .ld-col { min-height: 0 !important; }
+  .ld-srow { grid-template-columns: minmax(0, 1fr); }
+  .ld-cols > .ld-span2 { grid-column: auto; padding: 16px 24px !important; }
+  .ld-arow { grid-template-columns: 52px minmax(0, 1fr); }
+  .ld-arow .ld-wide { grid-column: 2; }
+}
+
+/* Permission gates */
+.ld-gate-grid { display: grid; grid-template-columns: 280px minmax(0, 1fr) 210px; gap: 0 16px; align-items: center; }
+.ld-track { position: relative; display: block; height: 44px; }
+.ld-glide { position: absolute; inset: 0; transition: transform 300ms var(--ease-in-out); }
+.ld-gdot {
+  position: absolute; box-sizing: border-box; left: -4px; top: 18px; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--accent); transition: background-color 200ms var(--ease-in-out);
+}
+.ld-gdot[data-kind='pass'] { background: var(--success); }
+.ld-gdot[data-kind='blocked'] { left: -5px; top: 17px; width: 10px; height: 10px; border-radius: 2px; background: var(--bg); border: 2px solid var(--danger); }
+.ld-gdot[data-kind='skipped'] { left: 0; top: 21px; width: 8px; height: 2px; border-radius: 0; background: var(--text-disabled); }
+
+/* Command map */
+.ld-map { display: grid; grid-template-columns: 108px repeat(var(--ld-cols, 31), 10px); grid-auto-rows: 14px; gap: 4px 3px; width: max-content; }
+.ld-cell { align-self: center; height: 10px; border-radius: 2px; transition: background-color 200ms var(--ease-in-out); }
+.ld-cell[data-tone='read'] { background: var(--ld-cell-read); }
+.ld-cell[data-tone='write'] { background: var(--ld-cell-write); }
+.ld-cell[data-tone='off'] { background: var(--ld-cell-off); }
+.ld-cell[data-tone='current'] { background: var(--accent); }
+.ld-swatch-read { background: var(--ld-cell-read); }
+.ld-swatch-write { background: var(--ld-cell-write); }
+@keyframes ld-pulse { 0%, 100% { opacity: 0.5; } 50% { opacity: 1; } }
+.ld-skel { background: var(--fill); animation: ld-pulse 2s var(--ease-in-out) infinite; }
+
+@media (forced-colors: active) {
+  .ld-cell, .ld-gdot { forced-color-adjust: none; }
+}

@@ -1,0 +1,65 @@
+## Examples {#examples}
+
+Deploy a commit and follow it to the end:
+
+```bash
+berth deploy --service svc_example --env env_example --ref 0123abc --wait
+```
+
+Redeploy without rebuilding, reusing the live image:
+
+```bash
+berth deploy --service svc_example --env env_example --mode redeploy
+```
+
+An owner releasing past the release policy:
+
+```bash
+berth deploy --service svc_example --env env_example --ref 0123abc --override-reason "fix for the outage"
+```
+
+Queue first, follow later:
+
+```bash
+berth deployment watch --deployment dep_example --plain
+```
+
+## Behavior {#behavior}
+
+- Without `--wait`, the command queues the deployment, prints the deployment JSON and returns.
+- With `--wait`, it prints the final deployment JSON at the end and exits non-zero unless the deployment went live.
+- A dropped log stream is reopened and continues where it stopped.
+- Ctrl-C stops following, not the deployment.
+- A deployment held by the release policy stays `queued` with `awaiting_since` set.
+
+## Final statuses {#status}
+
+- `live`: the deployment went live; `--wait` exits 0.
+- `failed`: it failed; non-zero exit.
+- `rolled_back`: it was rolled back; non-zero exit.
+- `superseded`: a newer deployment replaced it; non-zero exit.
+- `cancelled`: it was cancelled; non-zero exit.
+
+## Over MCP {#mcp}
+
+`berth_deploy` takes the parameters above and four more:
+
+| Name | What it does |
+|---|---|
+| `rollback_of` | Roll back to this deployment ID instead. Then only `org` is taken. |
+| `wait` | Defaults to `true`: follow until the deployment ends. |
+| `timeout_seconds` | How long to follow. |
+| `log_lines` | Build log lines to return (default 80). |
+
+## Errors {#errors}
+
+| Error | Meaning |
+|---|---|
+| `409 service_paused` | The service is paused. Run `berth service resume` first. |
+| `409 release_frozen` | A freeze window of the release policy is active. Owners can release past it with `--override-reason`. |
+
+## Related commands {#related}
+
+- [berth deployment watch](/docs/commands/deployment-watch): follow an existing deployment
+- [berth deployment rollback](/docs/commands/deployment-rollback): roll back, also with `--wait`
+- [berth deployment approve](/docs/commands/deployment-approve): approve a deployment held by the release policy

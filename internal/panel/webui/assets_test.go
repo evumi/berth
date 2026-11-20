@@ -305,3 +305,25 @@ func TestCorruptAssetMetadataFailsBeforeHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestPackedDocsFilesKeepTheirTypes(t *testing.T) {
+	h := New(fstest.MapFS{
+		"docs/cli/install.md.gz": {Data: compressedBytes(t, "# Install\n")},
+		"llms.txt.gz":            {Data: compressedBytes(t, "# Berth\n")},
+		"docs/commands.json.gz":  {Data: compressedBytes(t, `{"total":1}`)},
+	})
+	for name, want := range map[string]string{
+		"/docs/cli/install.md": "text/markdown; charset=utf-8",
+		"/llms.txt":            "text/plain; charset=utf-8",
+		"/docs/commands.json":  "application/json",
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", name, nil))
+		if w.Code != 200 || w.Header().Get("Content-Type") != want {
+			t.Errorf("%s: status %d, type %q, want %q", name, w.Code, w.Header().Get("Content-Type"), want)
+		}
+		if w.Header().Get("X-Content-Type-Options") != "nosniff" {
+			t.Errorf("%s: missing nosniff", name)
+		}
+	}
+}

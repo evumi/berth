@@ -831,6 +831,12 @@
   :root[data-sidebar="rail"] .shell-skeleton .scope-label { visibility: hidden; }
   :root[data-sidebar="rail"] .shell-skeleton .sidebar-brand { padding-left: 6px; }
 }
+/* "/" while it loads (RoutePending): the prerendered shell carries the console skeleton for every
+   other route, and homeBootScript marks the root on "/" before the first paint so it shows the
+   plain background there instead. */
+.boot-pending { display: contents; }
+:root[data-boot="home"] .boot-pending > .shell-skeleton,
+:root:not([data-boot="home"]) .boot-pending > .home-pending { display: none; }
 .app-shell[data-sidebar-motion] { transition: grid-template-columns var(--sidebar-duration) var(--sidebar-ease); }
 .app-shell[data-sidebar-motion] .app-sidebar .scope-label {
   transition: opacity 160ms var(--sidebar-ease), transform var(--sidebar-duration) var(--sidebar-ease), visibility var(--sidebar-duration);

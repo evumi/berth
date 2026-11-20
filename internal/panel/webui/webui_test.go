@@ -18,6 +18,9 @@ func TestHandler(t *testing.T) {
 		"assets/index-abc12.js": {Data: []byte("console.log(1)")},
 		"assets/styles-x9.css":  {Data: []byte("body{}")},
 		"favicon.svg":           {Data: []byte("<svg/>")},
+		"llms.txt":              {Data: []byte("# Berth")},
+		"docs/cli/install.md":   {Data: []byte("# Install")},
+		"docs/commands.json":    {Data: []byte("{}")},
 	}
 	indexOnly := fstest.MapFS{"index.html": {Data: []byte("<html>index</html>")}}
 	empty := fstest.MapFS{".keep": {Data: nil}}
@@ -39,6 +42,13 @@ func TestHandler(t *testing.T) {
 		{"root file not immutable", built, "GET", "/favicon.svg", 200, "<svg/>", "image/svg+xml", "no-cache"},
 		{"missing asset is 404", built, "GET", "/assets/nope.js", 404, "", "", ""},
 		{"missing file with extension is 404", built, "GET", "/robots.txt", 404, "", "", ""},
+		{"docs guide route serves shell", built, "GET", "/docs/cli/install", 200, "shell", "text/html", "no-cache"},
+		{"docs root serves shell", built, "GET", "/docs", 200, "shell", "text/html", "no-cache"},
+		{"docs command route serves shell", built, "GET", "/docs/commands/deployment-create", 200, "shell", "text/html", "no-cache"},
+		{"docs markdown twin", built, "GET", "/docs/cli/install.md", 200, "# Install", "text/markdown; charset=utf-8", "no-cache"},
+		{"missing docs twin is 404", built, "GET", "/docs/cli/nope.md", 404, "", "", ""},
+		{"llms.txt is plain text", built, "GET", "/llms.txt", 200, "# Berth", "text/plain; charset=utf-8", "no-cache"},
+		{"docs data is json", built, "GET", "/docs/commands.json", 200, "{}", "application/json", "no-cache"},
 		{"api is never the shell", built, "GET", "/api/v1/whatever", 404, "", "", ""},
 		{"api root", built, "GET", "/api", 404, "", "", ""},
 		{"traversal stays inside the fs", built, "GET", "/../../etc/passwd", 200, "shell", "text/html", "no-cache"},

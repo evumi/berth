@@ -1,0 +1,27 @@
+{
+  "total": 7,
+  "groups": [
+    {
+      "name": "deployment",
+      "commands": [
+        { "name": "deployment create", "slug": "deployment-create", "use": "berth deployment create", "method": "POST", "path": "/api/v1/orgs/{org}/services/{service}/deployments", "scope": "deploy", "readOnly": false, "mcpTool": "berth_deploy" },
+        { "name": "deployment list", "slug": "deployment-list", "use": "berth deployment list", "method": "GET", "path": "/api/v1/orgs/{org}/services/{service}/deployments", "scope": "services:read", "readOnly": true, "mcpTool": "berth_read" },
+        { "name": "deployment rollback", "slug": "deployment-rollback", "use": "berth deployment rollback", "method": "POST", "path": "/api/v1/orgs/{org}/deployments/{deployment}/rollback", "scope": "deploy", "readOnly": false, "mcpTool": "berth_deploy" }
+      ]
+    },
+    {
+      "name": "variable",
+      "commands": [
+        { "name": "variable list", "slug": "variable-list", "use": "berth variable list", "method": "GET", "path": "/api/v1/orgs/{org}/variables", "scope": "variables:read", "readOnly": true, "mcpTool": "berth_read" },
+        { "name": "variable reveal", "slug": "variable-reveal", "use": "berth variable reveal", "method": "POST", "path": "/api/v1/orgs/{org}/variables/{variable}/reveal", "scope": "secrets:reveal", "readOnly": false, "mcpTool": "" }
+      ]
+    },
+    {
+      "name": "logs",
+      "commands": [
+        { "name": "logs", "slug": "logs", "use": "berth logs", "method": "GET", "path": "/api/v1/orgs/{org}/services/{service}/logs", "scope": "logs:read", "readOnly": true, "mcpTool": "berth_logs" },
+        { "name": "service scale-now", "slug": "service-scale-now", "use": "berth service scale-now", "method": "POST", "path": "/api/v1/orgs/{org}/services/{service}/scale", "scope": "deploy", "readOnly": false, "mcpTool": "berth_write" }
+      ]
+    }
+  ]
+}

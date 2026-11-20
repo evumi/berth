@@ -2,8 +2,10 @@ package notify
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"mime"
@@ -14,12 +16,13 @@ import (
 	"time"
 )
 
-// sendMail sends one plain-text message through the panel's SMTP relay. Addresses were
+// sendMail sends one message (plain text plus HTML alternative) through the panel's mailer,
+// else the SMTP relay. Addresses were
 // validated when the channel was saved; headers are built from fixed text and the
 // MIME-encoded subject, so no input can add headers.
-func (n *Notifier) sendMail(ctx context.Context, to, subject, body string) error {
+func (n *Notifier) sendMail(ctx context.Context, to, subject, text, html string) error {
 	if n.cfg.Mailer != nil && n.cfg.Mailer.Configured(ctx) {
-		return n.cfg.Mailer.Send(ctx, to, subject, body)
+		return n.cfg.Mailer.SendHTML(ctx, to, subject, text, html)
 	}
 	c := n.cfg.SMTP
 	if c.Host == "" {
@@ -81,14 +84,24 @@ func (n *Notifier) sendMail(ctx context.Context, to, subject, body string) error
 	b.WriteString("To: " + to + "\r\n")
 	b.WriteString("Subject: " + mime.QEncoding.Encode("utf-8", subject) + "\r\n")
 	b.WriteString("Date: " + n.cfg.Now().UTC().Format(time.RFC1123Z) + "\r\n")
-	b.WriteString("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n")
-	b.WriteString("Auto-Submitted: auto-generated\r\n\r\n")
-	enc := base64.StdEncoding.EncodeToString([]byte(body))
-	for len(enc) > 76 {
-		b.WriteString(enc[:76] + "\r\n")
-		enc = enc[76:]
+	boundary := make([]byte, 16)
+	if _, err := rand.Read(boundary); err != nil {
+		return fmt.Errorf("smtp boundary: %w", err)
 	}
-	b.WriteString(enc + "\r\n")
+	bd := "berth-" + hex.EncodeToString(boundary)
+	b.WriteString("MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"" + bd + "\"\r\n")
+	b.WriteString("Auto-Submitted: auto-generated\r\n\r\n")
+	// Plain text first: clients show the last alternative they can render.
+	for _, part := range [][2]string{{"text/plain", text}, {"text/html", html}} {
+		b.WriteString("--" + bd + "\r\nContent-Type: " + part[0] + "; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+		enc := base64.StdEncoding.EncodeToString([]byte(part[1]))
+		for len(enc) > 76 {
+			b.WriteString(enc[:76] + "\r\n")
+			enc = enc[76:]
+		}
+		b.WriteString(enc + "\r\n")
+	}
+	b.WriteString("--" + bd + "--\r\n")
 	if _, err := w.Write([]byte(b.String())); err != nil {
 		return fmt.Errorf("smtp write: %w", err)
 	}

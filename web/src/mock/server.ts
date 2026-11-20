@@ -3339,7 +3339,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
   if (/\/(http-metrics|metrics)$/.test(path) && flag('metricdelay', '') === 'slow')
     await new Promise((r) => setTimeout(r, 1800))
   await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
-  const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration' || path === '/auth/methods' || path.startsWith('/auth/passkey/')
+  const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration' || path === '/auth/methods' || path.startsWith('/auth/code/') || path.startsWith('/auth/passkey/')
   if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')
   if (method !== 'GET' && !open && !new Headers(init.headers).has('X-Berth-CSRF'))
     return err(403, 'forbidden', 'missing CSRF header')

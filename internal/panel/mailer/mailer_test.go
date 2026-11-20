@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/evumi/berth/internal/panel/mailtmpl"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
@@ -75,5 +76,34 @@ func TestResendDeliveryAndRedactedFailures(t *testing.T) {
 	before := calls
 	if s.Send(ctx, "recipient@example.com", "Test", "private body") == nil || calls != before {
 		t.Fatal("disabled mail attempted delivery")
+	}
+}
+
+func TestSendMessageSendsTextAndHTML(t *testing.T) {
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "mail.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	box, _ := secrets.New(make([]byte, 32), db.System())
+	s := New(db, box)
+	key := "re_unit_test_secret"
+	if _, err := s.Save(context.Background(), Input{Enabled: true, Provider: "resend", From: "sender@example.com", APIKey: &key}); err != nil {
+		t.Fatal(err)
+	}
+	var p struct{ Text, HTML string }
+	s.Client.Transport = transportFunc(func(r *http.Request) (*http.Response, error) {
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Header: make(http.Header)}, nil
+	})
+	m := mailtmpl.Message{Title: "Hi", Blocks: []mailtmpl.Block{mailtmpl.Code("123456")}}
+	if err := s.SendMessage(context.Background(), "a@example.com", "S", m); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p.Text, "123456") || !strings.Contains(p.HTML, "<html") || !strings.Contains(p.HTML, "123456") {
+		t.Fatalf("payload %+v", p)
+	}
+	if err := s.SendMessage(context.Background(), "a@example.com", "S", mailtmpl.Message{}); err == nil {
+		t.Fatal("empty message sent")
 	}
 }

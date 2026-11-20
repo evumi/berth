@@ -29,3 +29,19 @@ test('pack keeps preview intact, embeds one representation, and replaces stale o
     await assert.rejects(packAssets(root), /Precompressed input/)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('pack carries the generated docs files (Markdown twins, llms.txt, JSON data) at their own paths', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'berth-docs-assets-'))
+  try {
+    await mkdir(join(root, 'docs/cli'), { recursive: true })
+    await mkdir(join(root, 'docs/data/en/commands'), { recursive: true })
+    const twin = '# Install the CLI\n\nbrew install evumi/berth/cli\n'.repeat(20)
+    await writeFile(join(root, 'docs/cli/install.md'), twin)
+    await writeFile(join(root, 'docs/data/en/commands/whoami.json'), '{"slug":"whoami"}'.repeat(40))
+    await writeFile(join(root, 'llms.txt'), '# Berth\n'.repeat(40))
+    await packAssets(root)
+    assert.equal(gunzipSync(await readFile(join(root, 'packed/docs/cli/install.md.gz'))).toString(), twin)
+    assert.deepEqual(await readdir(join(root, 'packed/docs/data/en/commands')), ['whoami.json.gz'])
+    assert.ok((await readdir(join(root, 'packed'))).includes('llms.txt.gz'))
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

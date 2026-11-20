@@ -1234,7 +1234,10 @@ function AuthShell({ children, wide, busy }: { children: React.ReactNode; wide?:
     <div className="grid min-h-dvh bg-bg lg:grid-cols-[minmax(0,1fr)_clamp(480px,54%,960px)]" aria-busy={busy || undefined}>
       <div className="flex min-h-dvh min-w-0 flex-col">
         <div className="flex h-16 shrink-0 items-center justify-between gap-3 px-5 sm:px-8 lg:h-[76px] lg:px-12">
-          <Lockup />
+          {/* Signed out, "/" is the public landing page. */}
+          <Link to="/" className="-mx-1 flex min-h-11 items-center rounded-sm px-1 hover:opacity-80">
+            <Lockup />
+          </Link>
           <div className="flex items-center gap-2">
             <LangToggle />
             <ThemeToggle />

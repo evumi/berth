@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta name="supported-color-schemes" content="light">
+<title>Berth</title>
+<style>
+:root { color-scheme: light; }
+body { margin: 0; padding: 0; }
+@media only screen and (max-width: 620px) {
+  .outer { padding: 12px 8px !important; }
+  .card { padding: 20px !important; }
+  .mk { width: 72px !important; }
+}
+</style>
+</head>
+<body style="margin:0;padding:0;background-color:#f6f0ec;">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;font-size:1px;line-height:1px;color:#f6f0ec;">{{.Preheader}}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f6f0ec;">
+<tr><td class="outer" align="center" style="padding:32px 16px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px;">
+<tr><td class="card" style="background-color:#ffffff;border:1px solid #ebe4df;border-radius:16px;padding:32px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',Roboto,Helvetica,Arial,sans-serif;color:#1d1d1c;">
+
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td valign="middle" style="padding-bottom:24px;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="20" height="20" bgcolor="#1d1d1c" style="width:20px;height:20px;background-color:#1d1d1c;border-radius:6px;line-height:0;font-size:0;"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true" style="display:block"><path d="M8.6 11.2V8.4a.9.9 0 0 1 .9-.9h3.2l2.6 3.7" stroke="#fbfaf9" stroke-width="1.7" stroke-linejoin="round"/><path d="M4.9 11.2h14.2l-1.75 3.9a1.6 1.6 0 0 1-1.46.95H8.11a1.6 1.6 0 0 1-1.46-.95Z" fill="#fbfaf9"/><path d="M4.6 18.9c1.23.85 2.47.85 3.7 0s2.47-.85 3.7 0 2.47-.85 3.7 0" stroke="#fbfaf9" stroke-width="1.6" stroke-linecap="round"/></svg></td>
+<td style="padding-left:8px;font-size:16px;line-height:20px;font-weight:500;color:#161616;">Berth</td>
+</tr></table>
+</td>
+{{if .Host}}<td valign="middle" align="right" style="padding-bottom:24px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:18px;color:#7a6f6b;">{{.Host}}</td>{{end}}
+</tr>
+</table>
+{{range $p := .Parts}}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"{{if .English}} style="margin-top:24px;border-top:1px solid #ebe4df;"{{end}}>
+{{if .English}}<tr><td style="padding-top:24px;padding-bottom:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:18px;color:#7a6f6b;">English</td></tr>{{end}}
+<tr><td>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+{{if .Dot}}<td width="18" valign="middle" style="width:18px;font-size:0;line-height:0;"><span style="display:inline-block;width:8px;height:8px;border-radius:4px;background-color:{{if eq .Dot "danger"}}#f54b45{{else}}#00b489{{end}};"></span></td>{{end}}
+<td valign="middle"><h1 style="margin:0;font-size:{{if .English}}16px{{else}}20px{{end}};line-height:{{if .English}}24px{{else}}28px{{end}};font-weight:500;color:#161616;">{{.Title}}</h1></td>
+</tr></table>
+</td></tr>
+{{range $b := .Blocks}}<tr><td style="padding-top:16px;">
+{{if $b.Is "p"}}<p style="margin:0;font-size:{{if $p.English}}13px{{else}}15px{{end}};line-height:{{if $p.English}}20px{{else}}24px{{end}};color:#1d1d1c;">{{$b.Text}}</p>
+{{else if $b.Is "code"}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="padding:16px 20px;background-color:#f9f6f5;border:1px solid #ebe4df;border-radius:12px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:{{if $p.English}}20px{{else}}32px{{end}};line-height:1.2;letter-spacing:0.3em;color:#161616;">{{$b.Text}}</td></tr></table>
+{{else if $b.Is "button"}}<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td align="center" bgcolor="{{if $b.Secondary}}#ffffff{{else}}#1d1d1c{{end}}" style="border-radius:999px;background-color:{{if $b.Secondary}}#ffffff{{else}}#1d1d1c{{end}};border:1px solid {{if $b.Secondary}}#dcd3cf{{else}}#1d1d1c{{end}};"><a href="{{$b.URL}}" target="_blank" style="display:inline-block;padding:10px 20px;border-radius:999px;font-size:14px;line-height:20px;font-weight:500;text-decoration:none;color:{{if $b.Secondary}}#161616{{else}}#ffffff{{end}};">{{$b.Label}}</a></td></tr></table>
+{{else if $b.Is "meta"}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:1px solid #ebe4df;">{{range $b.Rows}}<tr><td class="mk" valign="top" width="88" style="width:88px;padding:8px 12px 8px 0;border-bottom:1px solid #ebe4df;font-size:13px;line-height:20px;color:#7a6f6b;">{{.Key}}</td><td valign="top" style="padding:8px 0;border-bottom:1px solid #ebe4df;font-size:13px;line-height:20px;color:#161616;word-break:break-all;{{if .Mono}}font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;{{end}}">{{.Value}}</td></tr>{{end}}</table>
+{{else if $b.Is "warn"}}<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td style="padding:10px 12px;background-color:#fff6e5;border:1px solid #ffe3b2;border-radius:12px;font-size:13px;line-height:20px;color:#c2670c;">{{$b.Text}}</td></tr></table>
+{{else if $b.Is "note"}}<p style="margin:0;font-size:13px;line-height:20px;color:#7a6f6b;">{{$b.Text}}</p>
+{{else if $b.Is "link"}}<p style="margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:18px;color:#554f4c;word-break:break-all;">{{$b.Text}}</p>
+{{end}}</td></tr>
+{{end}}</table>
+{{end}}
+</td></tr>
+{{if .Footer}}<tr><td style="padding:20px 4px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Hiragino Sans GB','Microsoft YaHei',Roboto,Helvetica,Arial,sans-serif;font-size:12px;line-height:18px;color:#7a6f6b;">{{.Footer}}</td></tr>{{end}}
+</table>
+</td></tr>
+</table>
+</body>
+</html>

@@ -9,6 +9,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/mailtmpl"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/go-chi/chi/v5"
 )
@@ -70,7 +71,17 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) {
 }
 func (s *server) invitationResult(w http.ResponseWriter, r *http.Request, i *core.Invitation, token string, send bool, action string) {
 	link := s.accountLink("/invite", url.Values{"org": {i.OrgID}, "token": {token}})
-	delivery := s.deliverAccountLink(r, i.Email, "Berth · Team invitation / 团队邀请", link, send)
+	delivery := s.deliverAccountLink(r, i.Email, func() (string, mailtmpl.Message) {
+		inviter := oneLine(s.user(r).Name)
+		if inviter == "" {
+			inviter = oneLine(s.user(r).Email)
+		}
+		org := "Berth"
+		if o, err := s.org(r).Get(r.Context()); err == nil && oneLine(o.Name) != "" {
+			org = oneLine(o.Name)
+		}
+		return invitationSubject(inviter, org), invitationMail(inviter, org, i.Role, link)
+	}, link, send)
 	s.audit(r, s.org(r), action, "invitation:"+i.ID, map[string]any{"role": i.Role, "delivery": delivery})
 	writeJSON(w, 201, map[string]any{"invitation": i, "url": link, "expires_at": i.ExpiresAt, "delivery": delivery})
 }

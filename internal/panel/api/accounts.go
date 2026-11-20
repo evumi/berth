@@ -14,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/mailer"
+	"github.com/evumi/berth/internal/panel/mailtmpl"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/go-chi/chi/v5"
 )
@@ -173,8 +174,13 @@ func (s *server) testMail(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAccountAdmin(w, r) {
 		return
 	}
+	cfg, err := s.d.Mail.Get(r.Context())
+	if err != nil {
+		s.writeError(w, r, unavailable("email delivery; check Resend credentials and sender domain"))
+		return
+	}
 	// Test delivery only goes to the authenticated administrator.
-	if err := s.d.Mail.Send(r.Context(), s.user(r).Email, "Berth · Test email", "Your Berth Resend configuration is working.\nBerth 邮件配置测试成功。"); err != nil {
+	if err := s.d.Mail.SendMessage(r.Context(), s.user(r).Email, "Berth · 测试邮件 / Test email", s.accountMail(testMail(s.panelHost(), cfg.From, cfg.ReplyTo))); err != nil {
 		s.writeError(w, r, unavailable("email delivery; check Resend credentials and sender domain"))
 		return
 	}
@@ -212,20 +218,20 @@ func (s *server) listPlatformUsers(w http.ResponseWriter, r *http.Request) {
 // Links use the configured public origin, never an untrusted request Host. A relative link
 // remains usable for copying on a panel without a public URL, but cannot be emailed.
 func (s *server) accountLink(path string, values url.Values) string {
-	origin := strings.TrimSuffix(s.d.PanelOrigin, "/")
-	if s.d.PanelURL != nil {
-		origin = strings.TrimSuffix(s.d.PanelURL.URL(), "/")
-	}
-	return origin + path + "#" + values.Encode()
+	return s.panelOrigin() + path + "#" + values.Encode()
 }
-func (s *server) deliverAccountLink(r *http.Request, email, subject, link string, send bool) string {
+
+// deliverAccountLink emails link when send is set. build runs only then, so a request that
+// does not email never loads what the message needs.
+func (s *server) deliverAccountLink(r *http.Request, email string, build func() (string, mailtmpl.Message), link string, send bool) string {
 	if !send {
 		return "not_requested"
 	}
 	if !strings.HasPrefix(link, "https://") && !strings.HasPrefix(link, "http://") {
 		return "failed"
 	}
-	if err := s.d.Mail.Send(r.Context(), email, subject, "Open the following link to continue. If you did not expect this email, you can ignore it.\n打开以下链接继续；如非预期，请忽略本邮件。\n\n"+link); err != nil {
+	subject, m := build()
+	if err := s.d.Mail.SendMessage(r.Context(), email, subject, s.accountMail(m)); err != nil {
 		return "failed"
 	}
 	return "sent"
@@ -253,7 +259,9 @@ func (s *server) createPasswordReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	link := s.accountLink("/reset-password", url.Values{"token": {token}})
-	delivery := s.deliverAccountLink(r, u.Email, "Berth · Reset your password / 重置密码", link, in.SendEmail)
+	delivery := s.deliverAccountLink(r, u.Email, func() (string, mailtmpl.Message) {
+		return "Berth · 重置密码 / Reset your password", passwordResetMail(u.Email, link)
+	}, link, in.SendEmail)
 	s.auditPlatform(r, "user.password_reset.create", map[string]any{"user_id": u.ID, "delivery": delivery})
 	writeJSON(w, 201, map[string]any{"url": link, "expires_at": expires, "delivery": delivery})
 }

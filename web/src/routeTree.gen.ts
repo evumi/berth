@@ -10,12 +10,15 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as DocsRouteImport } from './routes/docs'
 import { Route as InviteRouteImport } from './routes/invite'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as RegisterRouteImport } from './routes/register'
 import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as CliAuthorizeRouteImport } from './routes/cli.authorize'
+import { Route as DocsIndexRouteImport } from './routes/docs.index'
+import { Route as DocsSplatRouteImport } from './routes/docs.$'
 import { Route as OOrgRouteImport } from './routes/o.$org'
 import { Route as OOrgIndexRouteImport } from './routes/o.$org.index'
 import { Route as OOrgAccountRouteImport } from './routes/o.$org.account'
@@ -84,6 +87,11 @@ const IndexRoute = IndexRouteImport.update({
   path: '/',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DocsRoute = DocsRouteImport.update({
+  id: '/docs',
+  path: '/docs',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const InviteRoute = InviteRouteImport.update({
   id: '/invite',
   path: '/invite',
@@ -113,6 +121,16 @@ const CliAuthorizeRoute = CliAuthorizeRouteImport.update({
   id: '/cli/authorize',
   path: '/cli/authorize',
   getParentRoute: () => rootRouteImport,
+} as any)
+const DocsIndexRoute = DocsIndexRouteImport.update({
+  id: '/',
+  path: '/',
+  getParentRoute: () => DocsRoute,
+} as any)
+const DocsSplatRoute = DocsSplatRouteImport.update({
+  id: '/$',
+  path: '/$',
+  getParentRoute: () => DocsRoute,
 } as any)
 const OOrgRoute = OOrgRouteImport.update({
   id: '/o/$org',
@@ -459,13 +477,16 @@ const OOrgServicesServiceDeploymentsDeploymentRoute =
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/docs': typeof DocsRouteWithChildren
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
   '/cli/authorize': typeof CliAuthorizeRoute
+  '/docs/$': typeof DocsSplatRoute
   '/o/$org': typeof OOrgRouteWithChildren
+  '/docs/': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
@@ -536,6 +557,8 @@ export interface FileRoutesByTo {
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
   '/cli/authorize': typeof CliAuthorizeRoute
+  '/docs/$': typeof DocsSplatRoute
+  '/docs': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
@@ -598,13 +621,16 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/docs': typeof DocsRouteWithChildren
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
   '/cli/authorize': typeof CliAuthorizeRoute
+  '/docs/$': typeof DocsSplatRoute
   '/o/$org': typeof OOrgRouteWithChildren
+  '/docs/': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
   '/o/$org/audit': typeof OOrgAuditRoute
@@ -671,13 +697,16 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/docs'
     | '/invite'
     | '/login'
     | '/register'
     | '/reset-password'
     | '/setup'
     | '/cli/authorize'
+    | '/docs/$'
     | '/o/$org'
+    | '/docs/'
     | '/o/$org/account'
     | '/o/$org/alerts'
     | '/o/$org/audit'
@@ -748,6 +777,8 @@ export interface FileRouteTypes {
     | '/reset-password'
     | '/setup'
     | '/cli/authorize'
+    | '/docs/$'
+    | '/docs'
     | '/o/$org/account'
     | '/o/$org/alerts'
     | '/o/$org/audit'
@@ -809,13 +840,16 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/docs'
     | '/invite'
     | '/login'
     | '/register'
     | '/reset-password'
     | '/setup'
     | '/cli/authorize'
+    | '/docs/$'
     | '/o/$org'
+    | '/docs/'
     | '/o/$org/account'
     | '/o/$org/alerts'
     | '/o/$org/audit'
@@ -881,6 +915,7 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  DocsRoute: typeof DocsRouteWithChildren
   InviteRoute: typeof InviteRoute
   LoginRoute: typeof LoginRoute
   RegisterRoute: typeof RegisterRoute
@@ -897,6 +932,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/docs': {
+      id: '/docs'
+      path: '/docs'
+      fullPath: '/docs'
+      preLoaderRoute: typeof DocsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/invite': {
@@ -940,6 +982,20 @@ declare module '@tanstack/react-router' {
       fullPath: '/cli/authorize'
       preLoaderRoute: typeof CliAuthorizeRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/docs/': {
+      id: '/docs/'
+      path: '/'
+      fullPath: '/docs/'
+      preLoaderRoute: typeof DocsIndexRouteImport
+      parentRoute: typeof DocsRoute
+    }
+    '/docs/$': {
+      id: '/docs/$'
+      path: '/$'
+      fullPath: '/docs/$'
+      preLoaderRoute: typeof DocsSplatRouteImport
+      parentRoute: typeof DocsRoute
     }
     '/o/$org': {
       id: '/o/$org'
@@ -1378,6 +1434,18 @@ declare module '@tanstack/react-router' {
   }
 }
 
+interface DocsRouteChildren {
+  DocsSplatRoute: typeof DocsSplatRoute
+  DocsIndexRoute: typeof DocsIndexRoute
+}
+
+const DocsRouteChildren: DocsRouteChildren = {
+  DocsSplatRoute: DocsSplatRoute,
+  DocsIndexRoute: DocsIndexRoute,
+}
+
+const DocsRouteWithChildren = DocsRoute._addFileChildren(DocsRouteChildren)
+
 interface OOrgSettingsRouteChildren {
   OOrgSettingsAnalyticsRoute: typeof OOrgSettingsAnalyticsRoute
   OOrgSettingsBackupsRoute: typeof OOrgSettingsBackupsRoute
@@ -1553,6 +1621,7 @@ const OOrgRouteWithChildren = OOrgRoute._addFileChildren(OOrgRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  DocsRoute: DocsRouteWithChildren,
   InviteRoute: InviteRoute,
   LoginRoute: LoginRoute,
   RegisterRoute: RegisterRoute,

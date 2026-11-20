@@ -217,7 +217,7 @@ var sessionOnly = map[string]bool{
 	"POST /orgs/{org}/services/{service}/analytics/connect": true, "POST /orgs/{org}/services/{service}/analytics/bind": true,
 	"POST /orgs/{org}/services/{service}/analytics/collection": true, "POST /orgs/{org}/services/{service}/analytics/reports/*": true, "GET /orgs/{org}/services/{service}/analytics/site": true,
 	// Account security: credentials change only from a browser session (security.go).
-	"GET /auth/methods": true, "POST /auth/passkey/begin": true, "POST /auth/passkey/finish": true,
+	"GET /auth/methods": true, "POST /auth/passkey/begin": true, "POST /auth/code/send": true, "POST /auth/code/verify": true, "POST /auth/passkey/finish": true,
 	"GET /auth/sso/{provider}/start": true, "GET /auth/sso/{provider}/callback": true,
 	"GET /account/security": true, "POST /account/reauth": true, "POST /account/reauth/passkey/begin": true,
 	"POST /account/reauth/passkey/finish": true, "PUT /account/email": true, "PATCH /account/profile": true, "POST /account/password": true,

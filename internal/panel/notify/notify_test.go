@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -257,10 +256,9 @@ func TestSlackTelegramEmail(t *testing.T) {
 	if !strings.Contains(msg.rcpt, "ops@example.com") || !strings.Contains(msg.data, "Subject: Backup failed") {
 		t.Fatalf("mail %+v", msg)
 	}
-	body := msg.data[strings.Index(msg.data, "\r\n\r\n")+4:]
-	plain, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.TrimSpace(body), "\r\n", ""))
-	if err != nil || !strings.Contains(string(plain), "pg_dump exited") {
-		t.Fatalf("mail body %q %v", plain, err)
+	plain, html := mailParts(t, msg.data)
+	if !strings.Contains(plain, "pg_dump exited") || !strings.Contains(html, "pg_dump exited") || !strings.Contains(html, "<html") {
+		t.Fatalf("mail parts %q / %q", plain, html)
 	}
 }
 

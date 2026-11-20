@@ -225,6 +225,8 @@ type server struct {
 	// passkey and SSO sign-in flows per client (security.go).
 	stepUps    revealLimiter
 	flowStarts revealLimiter
+	// codeSends allows one sign-in code mail per address per minute (logincode.go).
+	codeSends revealLimiter
 	// logLimits throttles log search/context and drain tests (logsearch.go).
 	logLimits logLimits
 	// notifyTests throttles notification test sends (p2.go).
@@ -285,6 +287,7 @@ func newServer(d Deps) *server {
 	s.enrollLimiter = revealLimiter{limit: 10, window: time.Minute}
 	s.stepUps = revealLimiter{limit: stepUpLimit, window: stepUpWindow}
 	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
+	s.codeSends = revealLimiter{limit: 1, window: loginCodeResend}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
@@ -331,6 +334,8 @@ func (s *server) routes() http.Handler {
 		r.Post("/auth/invitations/accept", s.acceptInvitation)
 		r.Post("/auth/reset-password", s.resetPassword)
 		r.Get("/auth/methods", s.signInMethodsPublic)
+		r.Post("/auth/code/send", s.loginCodeSend)
+		r.Post("/auth/code/verify", s.loginCodeVerify)
 		r.Post("/auth/passkey/begin", s.passkeyLoginBegin)
 		r.Post("/auth/passkey/finish", s.passkeyLoginFinish)
 		// Browser navigations (no CSRF header): state + browser binding cookie protect them.

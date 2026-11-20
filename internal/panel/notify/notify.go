@@ -34,6 +34,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/mailtmpl"
 	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
@@ -55,7 +56,7 @@ type Config struct {
 	SMTP   SMTP
 	Mailer interface {
 		Configured(context.Context) bool
-		Send(context.Context, string, string, string) error
+		SendHTML(ctx context.Context, to, subject, text, html string) error
 	}
 	// AllowPrivate lets webhooks reach loopback and private addresses (development and
 	// tests). By default those are refused so a webhook cannot probe the panel's network.
@@ -556,7 +557,12 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 	case "honk":
 		return n.sendHonk(ctx, c, sec, lang, e, title, text)
 	case "email":
-		return n.sendMail(ctx, c.Target, title, text)
+		m := n.mailMessage(ctx, lang, e, title, text)
+		plain, html, err := mailtmpl.Render(m)
+		if err != nil {
+			return permanent{err}
+		}
+		return n.sendMail(ctx, c.Target, title, plain, html)
 	case "discord", "feishu", "dingtalk", "wecom":
 		return n.sendChat(ctx, c.Kind, sec, e, title, text)
 	}

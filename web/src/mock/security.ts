@@ -70,8 +70,17 @@ export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
   // ---------- login page ----------
   on('GET', '/auth/methods', () => json(200, {
     passkeys: available,
+    email_code: flag('emailcode', 'on') !== 'off',
     sso: (['google', 'oidc'] as const).filter((id) => providers[id].enabled).map((id) => ({ id, name: providers[id].display_name })),
   }))
+  // ?emailcode=off hides the tab. Any 6 digits sign in except 000000 (bad_code).
+  on('POST', '/auth/code/send', (_m, b) => (flag('emailcode', 'on') === 'off' ? err(409, 'conflict', 'email_code_unavailable') : typeof b?.email === 'string' && b.email.includes('@') ? json(204) : err(400, 'invalid', 'invalid email', 'email')))
+  on('POST', '/auth/code/verify', (_m, b) => {
+    if (!/^\d{6}$/.test(String(b?.code ?? '')) || b.code === '000000') return err(401, 'unauthorized', 'bad_code')
+    signIn()
+    markFreshAuth()
+    return json(200, { user: user() })
+  })
   on('POST', '/auth/passkey/begin', (_m, b) => {
     if (!available) return err(503, 'unavailable', 'passkeys are not available at this address')
     return json(200, { flow: flow('login'), options: { publicKey: requestOptions(false), ...(b?.conditional ? { mediation: 'conditional' } : {}) } })

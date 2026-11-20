@@ -76,6 +76,10 @@ const (
 	// outside the selected regions (docs/API.md "Deployment regions"); carries conflicts.
 	codeDataMigrationRequired = "data_migration_required"
 	codeServicePaused         = "service_paused"
+	// Sign-in by emailed code (docs/API.md "Sign-in"): email_code_unavailable (409) when mail
+	// is not configured, bad_code (401) for a wrong, expired or exhausted code.
+	codeEmailCodeUnavailable = "email_code_unavailable"
+	codeBadCode              = "bad_code"
 )
 
 func invalid(field, msg string) error {

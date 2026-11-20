@@ -91,6 +91,9 @@ jobs:
           )
         done
         bun test internal/workerbundle/runtime/router.test.ts
+    # The web build embeds /docs data, the Markdown twins and llms.txt (web/public, generated).
+    - name: Generate the docs data
+      run: make docs-data
     - name: Install, check, test and build the web UI once
       working-directory: web
       run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile

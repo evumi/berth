@@ -464,6 +464,8 @@ export const api = {
     request<{ user: User; org?: Org }>('/setup', { method: 'POST', body }),
   login: (body: { email: string; password: string }) =>
     request<{ user: User }>('/auth/login', { method: 'POST', body }),
+  sendLoginCode: (email: string) => request<void>('/auth/code/send', { method: 'POST', body: { email } }),
+  verifyLoginCode: (email: string, code: string) => request<{ user: User }>('/auth/code/verify', { method: 'POST', body: { email, code } }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   me: () => request<Me>('/me'),
   // Account security (passkeys, SSO, step-up). Bearer tokens are refused on all of these.

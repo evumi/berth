@@ -3,7 +3,7 @@ GOBIN_DIR := $(shell GOTOOLCHAIN=local go env GOBIN)
 
 VERSION ?= dev
 
-.PHONY: proto build build-cli test test-cli test-docker web lint dev-up dev-down
+.PHONY: proto build build-cli test test-cli test-docker web lint dev-up dev-down docs-data
 
 proto:
 	PATH="$(GOBIN_DIR):$$PATH" protoc -I proto \
@@ -11,7 +11,7 @@ proto:
 	  --go-grpc_out=. --go-grpc_opt=module=github.com/evumi/berth \
 	  proto/agent/v1/agent.proto
 
-web:
+web: docs-data
 	cd sdk/js-berth && pnpm install --frozen-lockfile
 	cd web && pnpm install --frozen-lockfile && pnpm build
 	rm -rf internal/panel/webui/dist && mkdir -p internal/panel/webui/dist && cp -r web/dist/client/. internal/panel/webui/dist/ && touch internal/panel/webui/dist/.keep
@@ -31,6 +31,11 @@ test-cli:
 
 test-docker:
 	go test -tags docker ./...
+
+# Data for the /docs pages (command table, guides, Markdown twins, llms.txt) into web/public.
+# `make web` runs it; run it yourself before `pnpm dev` so the docs routes have data.
+docs-data:
+	cd docsgen && go run ./cmd/docsgen -out ../web/public
 
 lint:
 	go vet ./...

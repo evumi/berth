@@ -2,9 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -397,15 +394,7 @@ func TestChangePasswordReportsRemainingMethods(t *testing.T) {
 	h := localhostHarness(t)
 	c := setupAdmin(t, h, "admin@example.com", "password-1")
 	c.must(200, "PUT", "/platform/mail", map[string]any{"enabled": true, "provider": "resend", "from": "team@example.com", "api_key": "re_test_only_delivery_key"}, nil)
-	mails := make(chan string, 4)
-	h.s.d.Mail.Client = &http.Client{Transport: accountMailTransport(func(r *http.Request) (*http.Response, error) {
-		var payload struct {
-			Text string `json:"text"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&payload)
-		mails <- payload.Text
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Header: make(http.Header)}, nil
-	})}
+	mails := captureMail(t, h)
 	registerPasskey(t, c, newAuthenticator(t, h.srv.URL), "Laptop")
 	ctx := context.Background()
 	admin, err := h.db.System().UserByEmail(ctx, "admin@example.com")
@@ -425,10 +414,9 @@ func TestChangePasswordReportsRemainingMethods(t *testing.T) {
 		t.Fatal("password change removed the passkey")
 	}
 	select {
-	case body := <-mails:
-		if !strings.Contains(body, "1 passkey(s) and 1 linked sign-in account(s)") {
-			t.Fatalf("notice does not mention remaining methods: %q", body)
-		}
+	case m := <-mails:
+		mustContain(t, "text", m.text, "仍可登录: 1 个通行密钥 · 1 个关联账号（OpenID Connect）", "1 passkey and 1 linked account (OpenID Connect) still work")
+		mustContain(t, "html", m.html, "1 个通行密钥 · 1 个关联账号（OpenID Connect）", "<html")
 	case <-time.After(10 * time.Second):
 		t.Fatal("no password notice sent")
 	}

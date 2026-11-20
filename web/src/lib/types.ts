@@ -2386,7 +2386,7 @@ export interface AccountSecurity {
   passkeys: { available: boolean; rp_id: string; items: PasskeyItem[] }
   sso: AccountSso[]
 }
-export interface SignInMethods { passkeys: boolean; sso: { id: SsoProviderId; name: string }[] }
+export interface SignInMethods { passkeys: boolean; sso: { id: SsoProviderId; name: string }[]; email_code?: boolean }
 /** `{publicKey}` exactly as the server sent it; parsed by lib/webauthn. */
 export interface WebAuthnOptions<P = Record<string, unknown>> { publicKey: P; mediation?: 'conditional' }
 export interface WebAuthnFlow<P = Record<string, unknown>> { flow: string; options: WebAuthnOptions<P> }

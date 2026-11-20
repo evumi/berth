@@ -252,7 +252,9 @@ Sign-in (public):
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/auth/methods` | `{passkeys: bool, sso: [{id, name}]}`: what the sign-in page may offer |
+| GET | `/auth/methods` | `{passkeys: bool, sso: [{id, name}], email_code: bool}`: what the sign-in page may offer; `email_code` is true when the panel has email configured |
+| POST | `/auth/code/send` | `{email}` → 204 whether or not an account exists (no enumeration); the mail goes out in the background. When the account exists it gets a 6-digit one-time code, valid 10 minutes, replacing any earlier one. 400 for a missing or malformed email, 409 `email_code_unavailable` when mail is not configured, 429 `rate_limited` (with `Retry-After`) for a second send to one address within 60 seconds or more than 60 flow starts per client per minute |
+| POST | `/auth/code/verify` | `{email, code}` → `{user}` and session cookies, like `/auth/login` and under its per-email limits (429). The code is single use. 401 `bad_code` ("the code is wrong or has expired") for a wrong, expired or unknown code; the fifth wrong attempt discards the code |
 | POST | `/auth/passkey/begin` | `{conditional: bool}` (optional; true for autofill) → `{flow, options}` (discoverable: no credential list). 60 flows per client per minute |
 | POST | `/auth/passkey/finish` | `{flow, credential}` → `{user}` and session cookies, like `/auth/login` and under its limits (keyed by the passkey's account). 401 when the passkey is rejected, 404 when the flow is used or expired |
 | GET | `/auth/sso/{provider}/start?next=/path` | Browser navigation: 302 to the provider (authorization code + PKCE S256 + state + nonce). Started on another host of the panel, it first redirects to the configured panel URL |

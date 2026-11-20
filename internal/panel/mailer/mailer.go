@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/mailtmpl"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -123,7 +124,27 @@ func (s *Service) Save(ctx context.Context, in Input) (View, error) {
 	})
 	return out, err
 }
+
+// Send sends a plain-text email.
 func (s *Service) Send(ctx context.Context, to, subject, body string) error {
+	return s.send(ctx, to, subject, body, "")
+}
+
+// SendMessage renders m with the shared template and sends both the text and HTML versions.
+func (s *Service) SendMessage(ctx context.Context, to, subject string, m mailtmpl.Message) error {
+	text, html, err := mailtmpl.Render(m)
+	if err != nil {
+		return errors.New("mail template failed")
+	}
+	return s.send(ctx, to, subject, text, html)
+}
+
+// SendHTML sends an already rendered text and HTML pair.
+func (s *Service) SendHTML(ctx context.Context, to, subject, text, html string) error {
+	return s.send(ctx, to, subject, text, html)
+}
+
+func (s *Service) send(ctx context.Context, to, subject, body, html string) error {
 	c, err := read(ctx, s.Store.System())
 	if err != nil {
 		return errors.New("mail configuration unavailable")
@@ -139,6 +160,9 @@ func (s *Service) Send(ctx context.Context, to, subject, body string) error {
 		return errors.New("mail credential unavailable")
 	}
 	payload := map[string]any{"from": c.From, "to": []string{to}, "subject": subject, "text": body}
+	if html != "" {
+		payload["html"] = html
+	}
 	if c.ReplyTo != "" {
 		payload["reply_to"] = c.ReplyTo
 	}

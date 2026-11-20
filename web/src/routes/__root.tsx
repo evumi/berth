@@ -7,6 +7,7 @@ import { LoadingProvider } from '@/components/loading'
 import { themeBootScript } from '@/lib/theme'
 import { useInputModality } from '@/lib/input-modality'
 import { sidebarBootScript } from '@/lib/sidebar'
+import { homeBootScript } from '@/components/landing/skeleton'
 import { CSP_NONCE_META, CSP_NONCE_PLACEHOLDER } from '@/lib/csp'
 import { Toaster } from '@/components/ui/feedback'
 import { ServerWarnings } from '@/components/quota'
@@ -47,6 +48,7 @@ function RootDocument({ children }: { children: ReactNode }) {
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeBootScript }} />
         <script dangerouslySetInnerHTML={{ __html: sidebarBootScript }} />
+        <script dangerouslySetInnerHTML={{ __html: homeBootScript }} />
         <HeadContent />
       </head>
       <body>
