@@ -27,6 +27,25 @@ var dataSpecs = []*spec{
 	{name: "database ca", use: "Public TLS certificate of external access (PEM); 404 publicly_trusted when tls_issuer is platform (no CA to pin)", method: "GET", path: svcP + "/external-access/ca.pem", scope: "services:read", out: OutText},
 	{name: "database external-dns-check", use: "Compare the platform hostname's DNS answer with the database's node (tls_issuer: platform only)", method: "POST", path: svcP + "/external-access/dns-check", scope: "services:write"},
 	{name: "database members", use: "Replicated database members", method: "GET", path: svcP + "/members", scope: "services:read", query: []qparam{envQuery}},
+	{name: "database imports", use: "Imports of a database, newest first", method: "GET", path: svcP + "/imports", scope: "databases:read", query: []qparam{q("limit", "limit", "Default 20")}},
+	{name: "database import", use: "An import with its live progress", method: "GET", path: svcP + "/imports/{import}", scope: "databases:read"},
+	{name: "database import-url", use: "Stage a dump the panel downloads from an http(s) URL (owner; file uploads go through the web UI)", method: "POST", path: svcP + "/imports", scope: "databases:query",
+		body: []field{req("url", "url", "http(s) URL of the dump"), str("env", "environment_id", "Environment ID (default production)"),
+			str("header-name", "header_name", "Request header for the first request (default Authorization)"),
+			str("header-value", "header_value", "Its value, never stored (prefer --header-value-file)"), file("header-value-file", "_.header-value-file", "Read the header value from a file (- for stdin)")},
+		before: func(in *invocation) error {
+			if err := fromFiles(fileFlag{"header-value-file", "header-value", "header_value"})(in); err != nil {
+				return err
+			}
+			in.body["source"] = "url"
+			return nil
+		}},
+	{name: "database import-start", use: "Apply a ready import to the database (owner)", method: "POST", path: svcP + "/imports/{import}/start", scope: "databases:query", emptyObject: true,
+		body: []field{str("format", "format", "Override the detected format"), boolean("clean", "options.clean", "Drop objects before restoring (PostgreSQL archives, MongoDB)"),
+			boolean("no-owner", "options.no_owner", "PostgreSQL archives: skip ownership"), boolean("no-privileges", "options.no_privileges", "PostgreSQL archives: skip grants"),
+			str("schema", "options.schema", "PostgreSQL archives: restore only this schema"), str("database", "options.database", "PostgreSQL or MySQL database (default the service's)"),
+			boolean("disable-foreign-keys", "options.disable_foreign_keys", "MySQL: disable foreign key checks"), boolean("backup-first", "options.backup_first", "Back up first and import only after it succeeded")}},
+	{name: "database import-cancel", use: "Discard a staged import or stop a running one (owner)", method: "POST", path: svcP + "/imports/{import}/cancel", scope: "databases:query"},
 	{name: "database browse", use: "Browse a table or collection (scope databases:read)", method: "POST", path: svcP + "/data", scope: "databases:read", emptyObject: true, query: []qparam{envQuery},
 		body: []field{str("collection", "collection", "Table or collection"), str("schema", "schema", "Schema"), num("offset", "offset", "Row offset"), str("cursor", "cursor", "Page cursor")}},
 	{name: "database query", use: "Run one SQL statement (scope databases:query)", method: "POST", path: svcP + "/query", scope: "databases:query", query: []qparam{envQuery},
@@ -69,14 +88,13 @@ var dataSpecs = []*spec{
 
 	// ---- capabilities ----
 	{name: "capability list", use: "Project capabilities and the Valkey state", method: "GET", path: projP + "/capabilities", scope: "capabilities:read", aliases: []string{"capability get"}},
+	{name: "capability valkey-members", use: "Run the project Valkey with 1, 3 or 5 members (owner; queues its deployment)", method: "PUT", path: projP + "/capabilities/valkey/members", scope: "capabilities:write",
+		body: []field{{flag: "members", key: "members", usage: "1, 3 or 5", kind: KindInt, required: true}}},
+	{name: "capability valkey-regions", use: "Deployment regions of the project Valkey (owner)", method: "PUT", path: projP + "/capabilities/valkey/regions", scope: "capabilities:write",
+		body: []field{{flag: "regions", key: "deployment_regions", usage: "Regions, comma-separated (\"\" = automatic)", kind: KindList, required: true}}},
 	{name: "capability set", use: "Turn a capability on or off", method: "PUT", path: projP + "/capabilities/{capability}", scope: "capabilities:write",
-		body: []field{boolean("enabled", "enabled", "true or false"), str("confirm", "confirm", "Project name, required to turn the last Valkey capability off")},
-		before: func(in *invocation) error {
-			if !in.set["enabled"] {
-				return errors.New("--enabled or --enabled=false is required")
-			}
-			return nil
-		}},
+		body:   []field{boolean("enabled", "enabled", "true or false"), str("confirm", "confirm", "Project name, required to turn the last Valkey capability off")},
+		before: needsBool("enabled")},
 	{name: "capability reset-preview", use: "Delete the shared preview data of a capability (owner)", method: "POST", path: projP + "/capabilities/{capability}/reset-preview", scope: "capabilities:reset",
 		body:   []field{req("confirm", "confirm", "Exact project name")},
 		before: func(in *invocation) error { in.body["scope"] = "preview"; return nil }},

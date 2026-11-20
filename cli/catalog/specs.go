@@ -1,27 +1,30 @@
 package catalog
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // nounUse is the one-line description of each command group in `berth help`.
 var nounUse = map[string]string{
 	"whoami":       "Show your account and authorized organizations",
-	"org":          "Organization, quota, members, invitations, audit log, notifications",
+	"org":          "Organization, quota, members, invitations, audit log, notifications, regions",
 	"project":      "Projects, previews settings, templates and compose imports",
 	"environment":  "Environments of a project",
 	"preview":      "Preview environments: approve forks, resume, share links",
-	"service":      "Services: configuration, scaling, instances, terminal, metrics, domains, links, backups",
+	"service":      "Services: configuration, scaling, instances, terminal, metrics, domains, links, backups, placement, edge cache, geo routing",
 	"deployment":   "Deployments: queue, list, inspect, roll back, cancel, logs",
 	"logs":         "Stream a service's container logs",
 	"variable":     "Environment variables (values are hidden unless revealed)",
 	"org-variable": "Organization variables inherited by services (values are hidden unless revealed)",
 	"config":       "Project configuration documents and their versions",
 	"domain":       "Custom domains of a service",
-	"database":     "Database services: connection, external access, workbench, members",
+	"database":     "Database services: connection, external access, workbench, members, imports",
 	"cron":         "Scheduled jobs and their runs",
 	"kv":           "Key-value browser of an environment",
 	"queue":        "Queues, messages, deliveries and dead letters",
 	"alarm":        "Alarms of an environment",
-	"capability":   "Project capabilities (cron, kv, queues, alarms, storage, d2)",
+	"capability":   "Project capabilities (cron, kv, queues, alarms, storage, d2) and the project Valkey",
 	"storage":      "Object storage: buckets, objects, bindings, replicas, domains",
 	"d2":           "Project libSQL database",
 	"worker":       "Project Workers: source, versions, deploy, invoke",
@@ -29,10 +32,15 @@ var nounUse = map[string]string{
 	"github":       "GitHub App connections of an organization",
 	"registry":     "Image registry pull credentials",
 	"https":        "Organization HTTPS certificates and DNS providers (project-scoped commands are deprecated)",
-	"node":         "Nodes (platform admin): list, scheduling, drain, offline, panel endpoints",
-	"platform":     "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain",
+	"node":         "Nodes (platform admin): list, scheduling, drain, offline, panel endpoints, ingress, panel move",
+	"platform":     "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain, WAF, edge, storage",
 	"update":       "Panel and agent self-update (platform admin)",
 	"template":     "Service templates",
+	"waf":          "Project web application firewall: settings, exclusions, events",
+	"script":       "JavaScript extensions: project scripts, bindings, webhooks, notification templates",
+	"alert":        "Alert rules and incidents",
+	"uptime":       "Uptime monitors",
+	"log-drain":    "Organization log drains (OpenTelemetry export)",
 	"api":          "Call any /api/v1 route",
 }
 
@@ -76,6 +84,27 @@ const (
 
 var envQuery = q("env", "environment", "Environment ID (default production; or BERTH_ENV)")
 
+// needsBody refuses a request without any body field.
+func needsBody(msg string) func(*invocation) error {
+	return func(in *invocation) error {
+		if len(in.body) == 0 {
+			return errors.New(msg)
+		}
+		return nil
+	}
+}
+
+// needsBool requires a boolean flag to be given, true or false, because the panel replaces
+// the value.
+func needsBool(flag string) func(*invocation) error {
+	return func(in *invocation) error {
+		if !in.set[flag] {
+			return fmt.Errorf("--%s or --%s=false is required", flag, flag)
+		}
+		return nil
+	}
+}
+
 // allOrIDs is the body of replay and purge: --all or --ids.
 func allOrIDs(in *invocation) error {
 	if in.body["all"] == nil && in.body["ids"] == nil {
@@ -84,7 +113,7 @@ func allOrIDs(in *invocation) error {
 	return nil
 }
 
-var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, platformSpecs, transferSpecs)
+var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs)
 
 func concat(lists ...[]*spec) []*spec {
 	var out []*spec

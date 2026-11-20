@@ -6,6 +6,7 @@ var coreSpecs = []*spec{
 	// ---- org ----
 	{name: "org get", use: "Show the organization", method: "GET", path: orgP + "/", scope: "org:read"},
 	{name: "org quota", use: "Effective limits, usage and cluster capacity", method: "GET", path: orgP + "/quota", scope: "org:read"},
+	{name: "org regions", use: "Node regions services can deploy to, with available workers", method: "GET", path: orgP + "/regions", scope: "services:read"},
 	{name: "org update", use: "Rename or change settings (quota fields need a platform admin)", method: "PATCH", path: orgP + "/", scope: "org:admin", dataFile: true,
 		body: []field{str("name", "name", "New name"), boolean("terminal-for-members", "terminal_for_members", "Let members open terminals"),
 			num("max-services", "max_services", "Quota: services"), num("max-memory-mb", "max_memory_mb", "Quota: memory (MiB)"), num("max-cpu-milli", "max_cpu_milli", "Quota: CPU (milli)"), num("max-previews", "max_previews", "Quota: previews")}},
@@ -55,7 +56,8 @@ var coreSpecs = []*spec{
 		body:  []field{str("compose-yaml", "compose_yaml", "The compose YAML text"), str("repo-url", "repo_url", "Repository for build contexts"), str("branch", "branch", "Branch")}},
 	{name: "project install-template", use: "Install a template into the project", method: "POST", path: projP + "/templates/{template}", scope: "projects:write", dataFile: true, emptyObject: true,
 		query: []qparam{q("dry-run", "dry_run", "1 to plan without writing")},
-		body:  []field{raw("variables", "variables", "JSON object of template variables")}},
+		body: []field{raw("variables", "variables", "JSON object of template variables"), raw("databases", "databases", "JSON object {ENV_PREFIX: {mode: new|existing, service_id}}"),
+			raw("registry-credentials", "registry_credentials", "JSON object {compose service: registry credential ID}")}},
 	{name: "template list", use: "List service templates", method: "GET", path: "/templates", scope: "projects:read", aliases: []string{"templates"}},
 
 	// ---- environments and previews ----

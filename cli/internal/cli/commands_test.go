@@ -108,7 +108,7 @@ func runCase(t *testing.T, c specCase) (capture, string) {
 
 func allCases() []specCase {
 	var all []specCase
-	for _, group := range [][]specCase{coreCases, serviceCases, variableCases, dataCases, queueCases, storageCases, githubCases, platformCases, transferCases} {
+	for _, group := range [][]specCase{coreCases, serviceCases, variableCases, dataCases, queueCases, storageCases, githubCases, platformCases, transferCases, extensionCases, monitorCases} {
 		all = append(all, group...)
 	}
 	return all

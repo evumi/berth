@@ -106,7 +106,8 @@ var flagUsage = map[string]string{
 	"target": "Linked service ID", "token": "API token ID", "certificate": "Certificate request ID", "provider": "DNS provider ID",
 	"revision": "Worker revision", "version": "Config version number", "id": "Message ID", "installation": "GitHub installation ID",
 	"queue": "Queue name", "key": "Key (percent-encoded on the wire)", "capability": "Capability name (cron, kv, queues, alarms, storage, d2)",
-	"instance": "Instance ID", "volume": "Volume name",
+	"instance": "Instance ID", "volume": "Volume name", "exclusion": "WAF exclusion ID", "kind": "Script kind (request, webhook or deploy)",
+	"webhook": "Script webhook ID", "rule": "Alert rule ID", "monitor": "Uptime monitor ID", "drain": "Log drain ID", "import": "Database import ID",
 }
 
 // IDUsage is the help text of an ID parameter such as "org".

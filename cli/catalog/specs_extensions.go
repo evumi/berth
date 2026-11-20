@@ -1,0 +1,107 @@
+package catalog
+
+import (
+	"errors"
+	"fmt"
+)
+
+var extensionSpecs = []*spec{
+	// ---- project WAF ----
+	{name: "waf get", use: "WAF settings, platform limits and the effective production and preview policy", method: "GET", path: projP + "/waf", scope: "projects:read"},
+	{name: "waf set", use: "Change WAF settings (merged onto the stored ones; a newly enabled environment starts in log mode)", method: "PUT", path: projP + "/waf", scope: "projects:write", dataFile: true,
+		body: []field{boolean("production-enabled", "production.enabled", "Inspect production traffic"), str("production-mode", "production.mode", "Production mode: log or block"),
+			num("production-paranoia", "production.paranoia", "Production paranoia level, 1-4"),
+			boolean("previews-enabled", "previews.enabled", "Inspect preview traffic"), str("previews-mode", "previews.mode", "Preview mode: log or block"),
+			num("previews-paranoia", "previews.paranoia", "Preview paranoia level, 1-4"),
+			str("production-fail-mode", "production.fail_mode", "Production when inspection fails: inherit, open or closed"),
+			str("previews-fail-mode", "previews.fail_mode", "Previews when inspection fails: inherit, open or closed"),
+			boolean("production-response-headers", "production.response_headers", "Also inspect production response headers"),
+			boolean("previews-response-headers", "previews.response_headers", "Also inspect preview response headers"),
+			num("anomaly-threshold", "anomaly_threshold", "CRS anomaly score that blocks, 1-100"), num("body-limit-kb", "body_limit_kb", "Request body inspected, 0-1024 KiB"),
+			boolean("allow-repo-config", "allow_repo_config", "Let the repository's berth config tighten the policy")},
+		before: needsBody("one of the setting flags or --data-file is required")},
+	{name: "waf exclusion-add", use: "Exclude a CRS rule, optionally for a path prefix and target", method: "POST", path: projP + "/waf/exclusions", scope: "projects:write",
+		body: []field{{flag: "rule-id", key: "rule_id", usage: "CRS rule ID", kind: KindInt, required: true}, str("path-prefix", "path_prefix", "Literal path prefix"),
+			str("target", "target", "Rule target, such as ARGS:content"), str("note", "note", "Why the exclusion exists")}},
+	{name: "waf exclusion-remove", use: "Remove a WAF exclusion", method: "DELETE", path: projP + "/waf/exclusions/{exclusion}", scope: "projects:write"},
+	{name: "waf events", use: "Matching WAF events, newest first", method: "GET", path: projP + "/waf/events", scope: "projects:read",
+		query: []qparam{q("env-id", "env", "Only this environment"), q("service-id", "service", "Only this service"), q("action", "action", "log or block"), q("rule-id", "rule_id", "CRS rule ID"),
+			q("request-id", "request_id", "Request ID"), q("before", "before", "The previous page's next"), q("limit", "limit", "1-200 (default 50)")}},
+	{name: "waf stats", use: "Retained matching-event totals", method: "GET", path: projP + "/waf/stats", scope: "projects:read"},
+
+	// ---- JavaScript extensions ----
+	{name: "script list", use: "Script versions and active bindings of a project", method: "GET", path: projP + "/scripts", scope: "projects:read"},
+	{name: "script create", use: "Save an immutable script version (owner)", method: "POST", path: projP + "/scripts", scope: "org:admin",
+		body:   []field{req("name", "name", "Version name"), req("kind", "kind", "request, webhook or deploy"), str("source", "source", "JavaScript source (or --source-file)"), sourceFile},
+		before: scriptSource("")},
+	{name: "script bind", use: "Activate a script version for a kind (owner; --version \"\" disables)", method: "PUT", path: projP + "/scripts/bindings/{kind}", scope: "org:admin",
+		body: scriptBindFields},
+	{name: "script test", use: "Run a script on a synthetic input, with no effects (owner)", method: "POST", path: projP + "/scripts/test", scope: "org:admin",
+		body:   []field{req("kind", "kind", "request, webhook or deploy"), str("source", "source", "JavaScript source (or --source-file)"), sourceFile, raw("input", "input", "JSON test input")},
+		before: scriptSource("")},
+	{name: "script webhooks", use: "Signed webhook endpoints of a project (never their keys)", method: "GET", path: projP + "/scripts/webhooks", scope: "projects:read"},
+	{name: "script webhook-create", use: "Create a signed webhook endpoint that runs the webhook script for a service (owner)", method: "POST", path: projP + "/scripts/webhooks", scope: "org:admin",
+		body: []field{req("service", "service_id", "Service the webhook deploys"), req("env", "environment_id", "Environment ID"),
+			str("secret", "secret", "Signing secret, 32-256 bytes (prefer --secret-file)"), file("secret-file", "_.secret-file", "Read the signing secret from a file (- for stdin)")},
+		before: fromFiles(fileFlag{"secret-file", "secret", "secret"})},
+	{name: "script webhook-delete", use: "Revoke a webhook endpoint (owner)", method: "DELETE", path: projP + "/scripts/webhooks/{webhook}", scope: "org:admin"},
+	{name: "script notification-list", use: "Notification template versions and binding (owner)", method: "GET", path: orgP + "/notifications/scripts", scope: "org:admin"},
+	{name: "script notification-create", use: "Save an immutable notification template version (owner)", method: "POST", path: orgP + "/notifications/scripts", scope: "org:admin",
+		body:   []field{req("name", "name", "Version name"), str("source", "source", "JavaScript source (or --source-file)"), sourceFile},
+		before: scriptSource("notification")},
+	{name: "script notification-bind", use: "Activate a notification template version (owner; --version \"\" disables)", method: "PUT", path: orgP + "/notifications/scripts/binding", scope: "org:admin",
+		body: scriptBindFields},
+	{name: "script notification-test", use: "Run a notification template on a synthetic input (owner)", method: "POST", path: orgP + "/notifications/scripts/test", scope: "org:admin",
+		body:   []field{str("source", "source", "JavaScript source (or --source-file)"), sourceFile, raw("input", "input", "JSON test input")},
+		before: scriptSource("notification")},
+}
+
+var sourceFile = file("source-file", "_.source-file", "Read the JavaScript source from a file (- for stdin)")
+
+var scriptBindFields = []field{req("version", "version_id", "Script version ID (\"\" disables)"), boolean("fail-closed", "fail_closed", "Refuse the request when the script fails"),
+	num("revision", "revision", "The binding's current revision (a stale one is 409)")}
+
+// scriptSource reads --source-file, requires a source and fixes the kind of org templates.
+func scriptSource(kind string) func(*invocation) error {
+	files := fromFiles(fileFlag{"source-file", "source", "source"})
+	return func(in *invocation) error {
+		if err := files(in); err != nil {
+			return err
+		}
+		if in.body["source"] == nil {
+			return errors.New("--source or --source-file is required")
+		}
+		if kind != "" {
+			in.body["kind"] = kind
+		}
+		return nil
+	}
+}
+
+// fileFlag is a file flag ("_."-keyed) whose content becomes a body key that a value flag
+// also fills.
+type fileFlag struct{ file, valueFlag, key string }
+
+// fromFiles reads the given file flags into their body keys; a file and its value flag are
+// exclusive.
+func fromFiles(flags ...fileFlag) func(*invocation) error {
+	return func(in *invocation) error {
+		scratch, _ := in.body["_"].(map[string]any)
+		delete(in.body, "_")
+		for _, f := range flags {
+			v, ok := scratch[f.file]
+			if !ok {
+				continue
+			}
+			if in.body[f.key] != nil {
+				return fmt.Errorf("--%s and --%s are exclusive", f.valueFlag, f.file)
+			}
+			s, err := load(v, f.file)
+			if err != nil {
+				return err
+			}
+			in.body[f.key] = s
+		}
+		return nil
+	}
+}

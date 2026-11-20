@@ -74,16 +74,19 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 
 | Group | What it covers |
 |---|---|
-| `org` | organization, quota, members, invitations, audit log, notifications, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
+| `org` | organization, quota, members, invitations, audit log, notifications, deployment `regions`, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
 | `project`, `environment`, `preview`, `template` | projects and their settings, project release policy (`release-policy`, `-set`, `-delete`), environments, fork approval, resume, share links, compose and template imports |
-| `service` | create, update (every service field as a flag, `--autoscale` JSON for autoscaling), `scale` (saves replicas, CPU or memory), `scale-now` (applies a replica count to the running service without a redeploy), `scale-events`, `pause` and `resume` (stop a service everywhere without deleting anything, and start it again), delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode |
+| `service` | create, update (every service field as a flag, `--autoscale` JSON for autoscaling), `scale` (saves replicas, CPU or memory), `scale-now` (applies a replica count to the running service without a redeploy), `scale-events`, `pause` and `resume` (stop a service everywhere without deleting anything, and start it again), delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode, deployment regions (`placement`, `placement-check`), volume moves between nodes (`node-migrations`, `node-migrate`, platform admin), `migrate-backend`, database volume size (`storage`, `storage-set`), `org-share`, edge `cache` (`cache-set`, `cache-purge`), `geo` routing, `backup-schedule-preview` |
 | `deployment`, `logs` | queue (`deploy`, `--wait` follows the build to its outcome), list, inspect, roll back (`--wait` too), cancel, `approvals`, `approve` and `reject` for releases held by a release policy, build `log`, `watch` a deployment, stream container logs |
 | `variable`, `config` | environment variables (hidden by default, `reveal` with `secrets:reveal`), configuration documents and versions |
 | `org-variable` | organization variables inherited by services (`set`, `update`, `delete` print the services to redeploy; `affected`; `reveal` with `secrets:reveal`); `variable inherited` shows what a service inherits |
 | `domain`, `https`, `registry`, `github` | custom domains, DNS providers and certificates, image pull credentials, GitHub App connections |
-| `database`, `d2`, `sql` | connection metadata and credential reveal, external access, members, workbench browse and one-shot SQL (`database query`); `sql` runs a statement, a file, piped stdin or an interactive prompt |
-| `cron`, `kv`, `queue`, `alarm`, `capability`, `api-token`, `storage`, `worker` | platform capabilities of a project |
-| `node`, `platform`, `update` | platform administration (`platform:admin`): nodes, accounts, mail, GitHub App, HTTPS, node cleanup, panel domain, panel and agent self-update |
+| `database`, `d2`, `sql` | connection metadata and credential reveal, external access, members, workbench browse and one-shot SQL (`database query`), imports from a URL (`import-url`, `import-start`, `import-cancel`; file uploads go through the web UI); `sql` runs a statement, a file, piped stdin or an interactive prompt |
+| `cron`, `kv`, `queue`, `alarm`, `capability`, `api-token`, `storage`, `worker` | platform capabilities of a project, the project Valkey's members and regions (`capability valkey-members`, `valkey-regions`), managed storage standbys (`storage standbys`) |
+| `node`, `platform`, `update` | platform administration (`platform:admin`): nodes, ingress promotion (`node ingress*`), edge logs, panel moves (`node panel-move*`), accounts, mail, GitHub App, HTTPS, node cleanup, storage cleanup, panel domain, WAF, JavaScript runtime (`moe`), geo routing, edge cache and overview, panel and agent self-update |
+| `waf` | a project's web application firewall: settings, rule exclusions, events and stats |
+| `script` | JavaScript extensions: project script versions, bindings, tests and signed webhooks; organization notification templates |
+| `alert`, `uptime`, `log-drain` | alert rules and incidents, uptime monitors, OpenTelemetry log drains |
 | `api` | any `/api/v1` route |
 | `self-update` | install the latest signed release of this CLI (`--check`, `--version vX.Y.Z`) |
 

@@ -5,7 +5,9 @@ import "errors"
 var storageSpecs = []*spec{
 	// ---- storage ----
 	{name: "storage get", use: "Storage view: status, buckets, bindings, replicas, domains", method: "GET", path: storageP, scope: "capabilities:read", query: []qparam{envQuery}},
-	{name: "storage set", use: "Enable (managed or attached) or disable object storage", method: "PUT", path: storageP, scope: "capabilities:write", dataFile: true,
+	{name: "storage standbys", use: "Choose at most two standby nodes for managed storage (owner; a removed standby is deleted with its volumes)", method: "PUT", path: storageP + "/standbys", scope: "capabilities:write",
+		body: []field{{flag: "nodes", key: "nodes", usage: "Node IDs, comma-separated (\"\" removes every standby)", kind: KindList, required: true}}},
+	{name: "storage set", use: "Enable (managed or attached) or disable object storage", method: "PUT", path: storageP, scope: "capabilities:write", dataFile: true, query: []qparam{envQuery},
 		body: []field{boolean("enabled", "enabled", "true or false"), str("mode", "mode", "managed or attached"), str("service", "service_id", "Existing VaultS3 service to attach"), str("node", "node_id", "Node for a managed source"),
 			str("access-key", "access_key", "Attach: admin access key"), str("secret-key", "secret_key", "Attach: admin secret key")},
 		before: func(in *invocation) error {
@@ -64,19 +66,14 @@ var storageSpecs = []*spec{
 		body: []field{req("hostname", "hostname", "Hostname"), str("bucket", "bucket", "Public bucket ID"), str("kind", "kind", "endpoint for an API alias")}},
 	{name: "storage domain-remove", use: "Remove a storage domain", method: "DELETE", path: storageP + "/domains/{domain}", scope: "capabilities:write", query: []qparam{envQuery}},
 	{name: "storage domain-dns-check", use: "Check a storage domain's DNS", method: "POST", path: storageP + "/domains/{domain}/dns-check", scope: "capabilities:write", query: []qparam{envQuery}},
-	{name: "storage endpoint", use: "Select the primary API endpoint alias", method: "PUT", path: storageP + "/endpoint", scope: "capabilities:write", body: []field{req("domain", "domain_id", "Domain ID")}},
+	{name: "storage endpoint", use: "Select the primary API endpoint alias", method: "PUT", path: storageP + "/endpoint", scope: "capabilities:write", query: []qparam{envQuery}, body: []field{req("domain", "domain_id", "Domain ID")}},
 
 	// ---- d2 ----
 	{name: "d2 get", use: "Project libSQL status and bindings", method: "GET", path: projP + "/d2", scope: "services:read", query: []qparam{envQuery}},
-	{name: "d2 set", use: "Enable or disable the project database", method: "PUT", path: projP + "/d2", scope: "services:write", body: []field{boolean("enabled", "enabled", "true or false")},
-		before: func(in *invocation) error {
-			if !in.set["enabled"] {
-				return errors.New("--enabled or --enabled=false is required")
-			}
-			return nil
-		}},
-	{name: "d2 bind", use: "Bind a service", method: "POST", path: projP + "/d2/bindings", scope: "services:write", body: []field{req("service", "service_id", "Service ID (or BERTH_SERVICE)")}},
-	{name: "d2 unbind", use: "Unbind a service", method: "DELETE", path: projP + "/d2/bindings/{service}", scope: "services:write"},
+	{name: "d2 set", use: "Enable or disable the project database", method: "PUT", path: projP + "/d2", scope: "services:write", query: []qparam{envQuery}, body: []field{boolean("enabled", "enabled", "true or false")},
+		before: needsBool("enabled")},
+	{name: "d2 bind", use: "Bind a service", method: "POST", path: projP + "/d2/bindings", scope: "services:write", query: []qparam{envQuery}, body: []field{req("service", "service_id", "Service ID (or BERTH_SERVICE)")}},
+	{name: "d2 unbind", use: "Unbind a service", method: "DELETE", path: projP + "/d2/bindings/{service}", scope: "services:write", query: []qparam{envQuery}},
 	{name: "d2 browse", use: "Browse a table (scope databases:read)", method: "POST", path: projP + "/d2/data", scope: "databases:read", emptyObject: true, query: []qparam{envQuery},
 		body: []field{str("collection", "collection", "Table"), num("offset", "offset", "Row offset"), str("cursor", "cursor", "Page cursor")}},
 	{name: "d2 query", use: "Run one SQL statement (scope databases:query)", method: "POST", path: projP + "/d2/query", scope: "databases:query", query: []qparam{envQuery},
@@ -85,10 +82,12 @@ var storageSpecs = []*spec{
 	// ---- workers ----
 	{name: "worker get", use: "The project's Worker document", method: "GET", path: projP + "/worker", scope: "services:read"},
 	{name: "worker create", use: "Create the project's Worker (editor starter or a Git repository)", method: "POST", path: projP + "/worker", scope: "services:write", dataFile: true, emptyObject: true,
-		body: []field{str("database", "database", "none or libsql"), boolean("d2", "d2", "Bind the project libSQL"), str("repo-url", "source.repo_url", "Git repository"), str("branch", "source.branch", "Branch"), str("subdir", "source.subdir", "Directory")}},
+		body: []field{str("database", "database", "none or libsql"), boolean("d2", "d2", "Bind the project libSQL"), str("repo-url", "source.repo_url", "Git repository"), str("branch", "source.branch", "Branch"), str("subdir", "source.subdir", "Directory"),
+			num("github-repo-id", "source.github_repo_id", "GitHub repository ID (clone URL and default branch come from the GitHub App)")}},
 	{name: "worker save", use: "Save a source revision from a directory (--dir) or a JSON body (--data-file)", method: "PUT", path: projP + "/worker", scope: "services:write", dataFile: true,
 		body: []field{file("dir", "_.dir", "Directory to pack as files (text files only; .git, node_modules and .berth are left out)"),
 			req("revision", "revision", "The current revision the save is based on"), str("database", "database", "none or libsql (default: unchanged)"),
+			raw("dependencies", "dependencies", "JSON object of package name to version"),
 			field{flag: "app", key: "_.app", usage: "Pack as an app Worker (1000 files, 1 MiB each, 8 MiB; default: editor limits)", kind: KindBool, cliOnly: true}},
 		before: workerSaveBody},
 	{name: "worker versions", use: "Newest saved revisions", method: "GET", path: projP + "/worker/versions", scope: "services:read"},

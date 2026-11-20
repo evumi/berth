@@ -21,6 +21,7 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 		t.Fatalf("catalog has %d commands", len(catalog.All()))
 	}
 	fill := strings.NewReplacer("{", "x", "}", "")
+	reached := map[string]bool{}
 	for _, c := range catalog.All() {
 		path := apiPrefix + fill.Replace(c.Path)
 		pattern := mux.Find(chi.NewRouteContext(), c.Method, path)
@@ -29,12 +30,28 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 			continue
 		}
 		key := c.Method + " " + strings.TrimPrefix(pattern, apiPrefix)
+		reached[key] = true
 		scope, ok := bearerScopes[key]
 		switch {
 		case !ok:
 			t.Errorf("%s: %s is session-only; CLI and MCP tokens cannot call it", c.Name, key)
 		case scope != c.Scope:
 			t.Errorf("%s: catalog says scope %q, bearerScopes says %q for %s", c.Name, c.Scope, scope, key)
+		}
+	}
+	// The other direction: a route tokens may call has a command, so CLI users and MCP
+	// clients reach it too, unless it is listed here with the reason it has none.
+	for key := range bearerScopes {
+		if !reached[key] && !withoutCommand[key] {
+			t.Errorf("%s: bearer tokens may call it but no catalog command does (add a spec in cli/catalog or list it in withoutCommand)", key)
+		}
+	}
+	for key := range withoutCommand {
+		if reached[key] {
+			t.Errorf("%s: listed in withoutCommand but a catalog command reaches it", key)
+		}
+		if _, ok := bearerScopes[key]; !ok {
+			t.Errorf("%s: listed in withoutCommand but not in bearerScopes", key)
 		}
 	}
 	var want []string
@@ -57,4 +74,12 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 	if got := catalog.LoginScopes(); !slices.Equal(got, login) {
 		t.Errorf("catalog.LoginScopes() %v, want openid, offline_access and the oauth.Catalog defaults %v", got, login)
 	}
+}
+
+// withoutCommand are bearer routes deliberately left out of the CLI command table.
+var withoutCommand = map[string]bool{
+	// Raw chunked upload of a dump; terminals stage imports from a URL (database import-url).
+	"PUT /orgs/{org}/services/{service}/imports/{import}/content": true,
+	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
+	"POST /orgs/{org}/environments/{env}/wake": true,
 }

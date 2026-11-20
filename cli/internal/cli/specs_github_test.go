@@ -17,6 +17,7 @@ var githubCases = []specCase{
 	// ---- organization https ----
 	{spec: "https get", args: []string{"https", "get", "--org", "org_1"}, method: "GET", uri: org + "/https/"},
 	{spec: "https provider-set", args: []string{"https", "provider-set", "--org", "org_1", "--name", "cf", "--kind", "cloudflare", "--token", "t"}, method: "PUT", uri: org + "/https/providers", body: `{"name":"cf","kind":"cloudflare","token":"t"}`},
+	{spec: "https provider-set", args: []string{"https", "provider-set", "--org", "org_1", "--name", "bd", "--kind", "baiducloud", "--key-id", "k", "--key-secret", "s", "--ttl", "600", "--propagation-timeout", "180"}, method: "PUT", uri: org + "/https/providers", body: `{"name":"bd","kind":"baiducloud","key_id":"k","key_secret":"s","ttl":600,"propagation_timeout":180}`},
 	{spec: "https provider-set", args: []string{"https", "provider-set", "--org", "org_1", "--name", "cf", "--kind", "cloudflare", "--token-file", "@FILE@"}, file: "t-from-file", method: "PUT", uri: org + "/https/providers", body: `{"name":"cf","kind":"cloudflare","token":"t-from-file"}`},
 	{spec: "https provider-test", args: []string{"https", "provider-test", "--org", "org_1", "--provider", "prov_1"}, method: "POST", uri: org + "/https/providers/prov_1/test"},
 	{spec: "https request", args: []string{"https", "request", "--org", "org_1", "--provider", "prov_1", "--names", "a.example.com,b.example.com"}, method: "POST", uri: org + "/https/certificates", body: `{"provider_id":"prov_1","names":["a.example.com","b.example.com"]}`},

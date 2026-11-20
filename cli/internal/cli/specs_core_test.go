@@ -44,6 +44,7 @@ var coreCases = []specCase{
 	{spec: "project api-tokens", args: []string{"project", "api-tokens", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: org + "/projects/prj_1/api-tokens"},
 	{spec: "project compose", args: []string{"project", "compose", "--org", "org_1", "--project", "prj_1", "--dry-run", "1", "--compose-yaml", "services: {}"}, method: "POST", uri: org + "/projects/prj_1/compose?dry_run=1", body: `{"compose_yaml":"services: {}"}`},
 	{spec: "project install-template", args: []string{"project", "install-template", "--org", "org_1", "--project", "prj_1", "--template", "tpl_1", "--variables", `{"K":"v"}`}, method: "POST", uri: org + "/projects/prj_1/templates/tpl_1", body: `{"variables":{"K":"v"}}`},
+	{spec: "project install-template", args: []string{"project", "install-template", "--org", "org_1", "--project", "prj_1", "--template", "tpl_1", "--databases", `{"DB":{"mode":"existing","service_id":"svc_1"}}`, "--registry-credentials", `{"web":"cred_1"}`}, method: "POST", uri: org + "/projects/prj_1/templates/tpl_1", body: `{"databases":{"DB":{"mode":"existing","service_id":"svc_1"}},"registry_credentials":{"web":"cred_1"}}`},
 	{spec: "project install-template", args: []string{"project", "install-template", "--org", "org_1", "--project", "prj_1", "--template", "tpl_1"}, method: "POST", uri: org + "/projects/prj_1/templates/tpl_1", body: `{}`},
 	{spec: "template list", args: []string{"template", "list"}, method: "GET", uri: "/api/v1/templates"},
 
@@ -60,4 +61,5 @@ var coreCases = []specCase{
 	{args: []string{"project", "list", "--org", "../other"}, errContains: "--org"},
 	{args: []string{"org", "member-add", "--org", "org_1", "--email", "x@y"}, errContains: "--role is required"},
 	{args: []string{"project", "update", "--org", "org_1", "--project", "prj_1", "--protection", "{nope"}, errContains: "valid JSON"},
+	{spec: "org regions", args: []string{"org", "regions", "--org", "org_1"}, method: "GET", uri: org + "/regions"},
 }

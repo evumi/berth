@@ -1,7 +1,5 @@
 package catalog
 
-import "errors"
-
 var githubSpecs = []*spec{
 	// ---- github ----
 	{name: "github app", use: "GitHub App status of the panel", method: "GET", path: "/github/app", scope: "projects:read"},
@@ -28,7 +26,8 @@ var githubSpecs = []*spec{
 		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns, tencentcloud, baiducloud, route53, digitalocean or hetzner"),
 			str("token", "token", "API token (Cloudflare/DigitalOcean/Hetzner; prefer --token-file)"), file("token-file", "_.token-file", "Read the API token from a file (- for stdin)"),
 			str("key-id", "key_id", "Key ID (AliDNS/DNSPod/Baidu/Route 53)"),
-			str("key-secret", "key_secret", "Key secret (AliDNS/DNSPod/Baidu/Route 53; prefer --key-secret-file)"), file("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)")},
+			str("key-secret", "key_secret", "Key secret (AliDNS/DNSPod/Baidu/Route 53; prefer --key-secret-file)"), file("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)"),
+			num("ttl", "ttl", "Baidu: TXT record TTL seconds (0 = 300)"), num("propagation-timeout", "propagation_timeout", "Baidu: DNS propagation wait seconds (0 = 120)")},
 		before: httpsProviderCredentialFiles},
 	{name: "https provider-test", use: "Read-only check of a provider's credentials (not for a platform-shared provider)", method: "POST", path: orgP + "/https/providers/{provider}/test", scope: "org:admin"},
 	{name: "https request", use: "Request certificates; omit --provider to match by DNS zone (422 no_provider_for_zone / ambiguous_provider)", method: "POST", path: orgP + "/https/certificates", scope: "org:admin",
@@ -48,7 +47,8 @@ var githubSpecs = []*spec{
 	// ---- deprecated: per-project alias of the organization configuration above ----
 	{name: "https project-status", use: "Deprecated: project-filtered view of the organization's HTTPS config; use `https get`", method: "GET", path: projP + "/https", scope: "projects:read"},
 	{name: "https project-provider", use: "Deprecated: add or edit a DNS provider via the project route; use `https provider-set`", method: "PUT", path: projP + "/https/providers", scope: "org:admin", dataFile: true,
-		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns, tencentcloud, baiducloud, route53, digitalocean or hetzner"), str("token", "token", "API token (Cloudflare)"), str("key-id", "key_id", "Key ID"), str("key-secret", "key_secret", "Key secret")}},
+		body: []field{str("id", "id", "Provider ID (edit)"), str("name", "name", "Name"), str("kind", "kind", "cloudflare, alidns, tencentcloud, baiducloud, route53, digitalocean or hetzner"), str("token", "token", "API token (Cloudflare/DigitalOcean/Hetzner)"), str("key-id", "key_id", "Key ID"), str("key-secret", "key_secret", "Key secret"),
+			num("ttl", "ttl", "Baidu: TXT record TTL seconds (0 = 300)"), num("propagation-timeout", "propagation_timeout", "Baidu: DNS propagation wait seconds (0 = 120)")}},
 	{name: "https project-provider-test", use: "Deprecated: check a provider's credentials via the project route; use `https provider-test`", method: "POST", path: projP + "/https/providers/{provider}/test", scope: "org:admin"},
 	{name: "https project-request", use: "Deprecated: request certificates via the project route; use `https request`", method: "POST", path: projP + "/https/certificates", scope: "org:admin",
 		body: []field{req("provider", "provider_id", "DNS provider ID"), req("names", "names", "Hostnames (comma-separated)")},
@@ -64,28 +64,4 @@ var githubSpecs = []*spec{
 // httpsProviderCredentialFiles merges --token-file/--key-secret-file into the token/key_secret
 // body fields, so a DNS provider credential need not appear on the command line or in shell
 // history (the data-file --token/--key-secret flags remain for scripts that already redact).
-func httpsProviderCredentialFiles(in *invocation) error {
-	scratch, _ := in.body["_"].(map[string]any)
-	delete(in.body, "_")
-	if f, ok := scratch["token-file"]; ok {
-		if in.body["token"] != nil {
-			return errors.New("--token and --token-file are exclusive")
-		}
-		v, err := load(f, "token-file")
-		if err != nil {
-			return err
-		}
-		in.body["token"] = v
-	}
-	if f, ok := scratch["key-secret-file"]; ok {
-		if in.body["key_secret"] != nil {
-			return errors.New("--key-secret and --key-secret-file are exclusive")
-		}
-		v, err := load(f, "key-secret-file")
-		if err != nil {
-			return err
-		}
-		in.body["key_secret"] = v
-	}
-	return nil
-}
+var httpsProviderCredentialFiles = fromFiles(fileFlag{"token-file", "token", "token"}, fileFlag{"key-secret-file", "key-secret", "key_secret"})

@@ -48,6 +48,16 @@ var destructivePosts = map[string]bool{
 	"node offline":                 true,
 	"platform reset-password":      true, // invalidates earlier links
 	"platform panel-domain-switch": true,
+	"service node-migrate":         true, // stops the service while its volumes move
+	"service migrate-backend":      true, // recreates instances; --confirm restarts a stateful one
+	"service cache-purge":          true,
+	"database import-start":        true, // writes the dump into the database
+	"database import-cancel":       true,
+	"node ingress-migrate":         true, // runs migrate-backend for every blocking service
+	"node panel-move-switch":       true, // retires this panel
+	"node panel-move-cancel":       true,
+	"node panel-move-complete":     true, // forgets the finished move
+	"platform storage-cleanup":     true,
 	"update upgrade":               true,
 	"update agents":                true,
 }

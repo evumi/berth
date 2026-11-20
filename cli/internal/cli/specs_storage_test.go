@@ -17,6 +17,7 @@ var storageCases = []specCase{
 	{spec: "storage get", args: []string{"storage", "get", "--org", "org_1", "--project", "prj_1", "--env", "env_1"}, method: "GET", uri: storage + "?environment=env_1"},
 	{spec: "storage set", args: []string{"storage", "set", "--org", "org_1", "--project", "prj_1", "--enabled", "--mode", "managed", "--node", "node_1"}, method: "PUT", uri: storage, body: `{"enabled":true,"mode":"managed","node_id":"node_1"}`},
 	{spec: "storage set", args: []string{"storage", "set", "--org", "org_1", "--project", "prj_1", "--enabled=false"}, method: "PUT", uri: storage, body: `{"enabled":false}`},
+	{spec: "storage set", args: []string{"storage", "set", "--org", "org_1", "--project", "prj_1", "--enabled", "--env", "env_1"}, method: "PUT", uri: storage + "?environment=env_1", body: `{"enabled":true}`},
 	{spec: "storage bucket-create", args: []string{"storage", "bucket-create", "--org", "org_1", "--project", "prj_1", "--name", "assets", "--existing"}, method: "POST", uri: storage + "/buckets", body: `{"name":"assets","existing":true}`},
 	{spec: "storage bucket-update", args: []string{"storage", "bucket-update", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1", "--public", "--cors", "[]"}, method: "PATCH", uri: storage + "/buckets/bkt_1", body: `{"public":true,"cors":[]}`},
 	{spec: "storage objects", args: []string{"storage", "objects", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1", "--prefix", "img/", "--limit", "50"}, method: "GET", uri: storage + "/buckets/bkt_1/objects?limit=50&prefix=img%2F"},
@@ -39,6 +40,7 @@ var storageCases = []specCase{
 
 	{spec: "d2 get", args: []string{"d2", "get", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/d2"},
 	{spec: "d2 set", args: []string{"d2", "set", "--org", "org_1", "--project", "prj_1", "--enabled"}, method: "PUT", uri: prj + "/d2", body: `{"enabled":true}`},
+	{spec: "d2 set", args: []string{"d2", "set", "--org", "org_1", "--project", "prj_1", "--enabled", "--env", "env_1"}, method: "PUT", uri: prj + "/d2?environment=env_1", body: `{"enabled":true}`},
 	{spec: "d2 bind", args: []string{"d2", "bind", "--org", "org_1", "--project", "prj_1", "--service", "svc_1"}, method: "POST", uri: prj + "/d2/bindings", body: `{"service_id":"svc_1"}`},
 	{spec: "d2 unbind", args: []string{"d2", "unbind", "--org", "org_1", "--project", "prj_1", "--service", "svc_1"}, method: "DELETE", uri: prj + "/d2/bindings/svc_1"},
 	{spec: "d2 browse", args: []string{"d2", "browse", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--collection", "t"}, method: "POST", uri: prj + "/d2/data?environment=env_1", body: `{"collection":"t"}`},
@@ -47,7 +49,9 @@ var storageCases = []specCase{
 	{spec: "worker get", args: []string{"worker", "get", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/worker"},
 	{spec: "worker create", args: []string{"worker", "create", "--org", "org_1", "--project", "prj_1"}, method: "POST", uri: prj + "/worker", body: `{}`},
 	{spec: "worker create", args: []string{"worker", "create", "--org", "org_1", "--project", "prj_1", "--database", "libsql", "--d2", "--repo-url", "https://github.com/x/w", "--branch", "main"}, method: "POST", uri: prj + "/worker", body: `{"database":"libsql","d2":true,"source":{"repo_url":"https://github.com/x/w","branch":"main"}}`},
+	{spec: "worker create", args: []string{"worker", "create", "--org", "org_1", "--project", "prj_1", "--github-repo-id", "12345"}, method: "POST", uri: prj + "/worker", body: `{"source":{"github_repo_id":12345}}`},
 	{spec: "worker save", args: []string{"worker", "save", "--org", "org_1", "--project", "prj_1", "--data-file", "@FILE@"}, file: `{"revision":"abc","files":[{"path":"index.js","content":"x"}],"dependencies":{},"database":"none"}`, method: "PUT", uri: prj + "/worker", body: `{"revision":"abc","files":[{"path":"index.js","content":"x"}],"dependencies":{},"database":"none"}`},
+	{spec: "worker save", args: []string{"worker", "save", "--org", "org_1", "--project", "prj_1", "--data-file", "@FILE@", "--dependencies", `{"hono":"4.6.0"}`}, file: `{"revision":"abc","files":[{"path":"index.js","content":"x"}]}`, method: "PUT", uri: prj + "/worker", body: `{"revision":"abc","files":[{"path":"index.js","content":"x"}],"dependencies":{"hono":"4.6.0"}}`},
 	{spec: "worker versions", args: []string{"worker", "versions", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/worker/versions"},
 	{spec: "worker version", args: []string{"worker", "version", "--org", "org_1", "--project", "prj_1", "--revision", "abc123"}, method: "GET", uri: prj + "/worker/versions/abc123"},
 	{spec: "worker deploy", args: []string{"worker", "deploy", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--revision", "abc123"}, method: "POST", uri: prj + "/worker/deploy", body: `{"environment_id":"env_1","revision":"abc123"}`},
@@ -62,6 +66,8 @@ var storageCases = []specCase{
 	{args: []string{"storage", "download", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1"}, errContains: "--key is required"},
 	{args: []string{"worker", "save", "--org", "org_1", "--project", "prj_1"}, errContains: "--revision is required"},
 	{args: []string{"d2", "set", "--org", "org_1", "--project", "prj_1"}, errContains: "--enabled"},
+	{spec: "storage standbys", args: []string{"storage", "standbys", "--org", "org_1", "--project", "prj_1", "--nodes", "node_2,node_3"}, method: "PUT", uri: storage + "/standbys", body: `{"nodes":["node_2","node_3"]}`},
+	{spec: "storage standbys", args: []string{"storage", "standbys", "--org", "org_1", "--project", "prj_1", "--nodes", ""}, method: "PUT", uri: storage + "/standbys", body: `{"nodes":[]}`},
 }
 
 func TestTextUploadDownload(t *testing.T) {

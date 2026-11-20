@@ -17,20 +17,16 @@ var serviceSpecs = []*spec{
 	{name: "service update", use: "Change settings (merged onto the stored service; \"\" clears a string, --command \"\" clears the command)", method: "PATCH", path: svcP, scope: "services:write", dataFile: true,
 		body: serviceFields, before: serviceBody},
 	{name: "service scale", use: "Change replicas, CPU or memory", method: "PATCH", path: svcP, scope: "services:write",
-		body: []field{num("replicas", "replicas", "Replicas"), num("cpu", "resources.cpu_milli", "CPU limit (milli)"), num("memory", "resources.memory_mb", "Memory limit (MiB)")},
-		before: func(in *invocation) error {
-			if len(in.body) == 0 {
-				return errors.New("one of --replicas, --cpu or --memory is required")
-			}
-			return nil
-		}},
+		body:   []field{num("replicas", "replicas", "Replicas"), num("cpu", "resources.cpu_milli", "CPU limit (milli)"), num("memory", "resources.memory_mb", "Memory limit (MiB)")},
+		before: needsBody("one of --replicas, --cpu or --memory is required")},
 	{name: "service scale-now", use: "Set a fixed replica count and apply it now to production, without a redeploy (not while autoscaling is on)", method: "POST", path: svcP + "/scale", scope: "deploy",
 		body: []field{field{flag: "replicas", key: "replicas", usage: "Replicas, 1-20", kind: KindInt, required: true}, str("env", "environment_id", "Production environment ID (default production; a preview is refused with 422)")}},
 	{name: "service scale-events", use: "Replica count history, newest first, with the decisions that were blocked", method: "GET", path: svcP + "/scale-events", scope: "services:read",
 		query: []qparam{q("limit", "limit", "1-200 (default 50)")}},
 	{name: "service pause", use: "Stop a service in every environment and keep it stopped; settings, variables, domains, volumes and history stay", method: "POST", path: svcP + "/pause", scope: "deploy"},
 	{name: "service resume", use: "Start a paused service again from the image of its last live deployment (no rebuild)", method: "POST", path: svcP + "/resume", scope: "deploy"},
-	{name: "service delete", use: "Delete a service with everything it runs and stores", method: "DELETE", path: svcP, scope: "services:write"},
+	{name: "service delete", use: "Delete a service with everything it runs and stores", method: "DELETE", path: svcP, scope: "services:write",
+		query: []qparam{q("confirm", "confirm", "Service slug; required when a dedicated database or role was created for the service")}},
 	{name: "service check", use: "Zero-downtime readiness hints", method: "GET", path: svcP + "/check", scope: "services:read"},
 	{name: "service production", use: "Production status", method: "GET", path: svcP + "/production", scope: "services:read"},
 	{name: "service instances", use: "Running instances", method: "GET", path: svcP + "/instances", scope: "services:read", query: []qparam{envQuery}},
@@ -45,18 +41,7 @@ var serviceSpecs = []*spec{
 	{name: "service backups", use: "List backups of a database", method: "GET", path: svcP + "/backups", scope: "services:read", query: []qparam{q("limit", "limit", "Newest first")}},
 	{name: "service backup", use: "Run a backup now", method: "POST", path: svcP + "/backups", scope: "services:write", emptyObject: true, body: []field{str("env", "environment_id", "Environment (default production)")}},
 	{name: "service backup-schedule", use: "Backup schedule: --frequency sets a whole schedule (unset retention follows the storage); --hour alone changes only the hour, -1 pauses", method: "PUT", path: svcP + "/backup-schedule", scope: "services:write",
-		body: []field{num("hour", "hour", "0-23 in the schedule's timezone, or -1 to pause (alone)"),
-			str("frequency", "frequency", "hourly, daily, weekly, monthly or cron"),
-			boolean("enabled", "enabled", "With --frequency: false saves the schedule paused (default true)"),
-			num("every-hours", "every_hours", "hourly: 1, 2, 3, 4, 6, 8 or 12"),
-			num("minute", "minute", "0-59"),
-			list("weekdays", "weekdays", "weekly: days, 0-6 (0 = Sunday) or sun..sat, comma-separated"),
-			num("month-day", "month_day", "monthly: 1-28, or -1 for the last day"),
-			str("cron", "cron", "cron: 5-field expression, at most hourly"),
-			str("timezone", "timezone", "IANA zone (default the panel's)"),
-			num("keep-last", "retention.keep_last", "Keep the newest N backups"),
-			num("keep-for", "retention.keep_for", "Keep backups for N --keep-unit"),
-			str("keep-unit", "retention.unit", "days (default), weeks or months")},
+		body:   append([]field{num("hour", "hour", "0-23 in the schedule's timezone, or -1 to pause (alone)")}, backupScheduleFields...),
 		before: backupScheduleBody},
 	{name: "service log-search", use: "Search stored runtime or build log lines, newest first", method: "GET", path: svcP + "/logs/search", scope: "logs:read",
 		query: []qparam{envQuery, q("source", "source", "runtime (default) or build"), q("from", "from", "RFC 3339 start (default 1 h ago)"), q("to", "to", "RFC 3339 end (exclusive)"),
@@ -66,6 +51,52 @@ var serviceSpecs = []*spec{
 		query: []qparam{envQuery, q("line", "id", "ID of a log-search hit"), q("before", "before", "Older lines, 0-200 (default 25)"), q("after", "after", "Newer lines, 0-200 (default 25)")}},
 	{name: "service log-retention", use: "Stored runtime log history policy", method: "GET", path: svcP + "/logs/retention", scope: "logs:read", query: []qparam{envQuery}},
 	{name: "service http-metrics", use: "Requests per minute and status codes", method: "GET", path: svcP + "/http-metrics", scope: "services:read", query: []qparam{envQuery, q("since", "since", "RFC 3339 start (default 1 h ago, at most 7 days)")}},
+	{name: "service backup-schedule-preview", use: "Normalize a backup schedule and show its next runs; nothing is saved", method: "POST", path: orgP + "/backup-schedule/preview", scope: "services:write",
+		body: append([]field{num("hour", "hour", "daily, weekly, monthly: 0-23 in the schedule's timezone (default 0)")}, backupScheduleFields...),
+		before: func(in *invocation) error {
+			if !in.set["frequency"] {
+				return errors.New("--frequency is required")
+			}
+			// -1 pauses a saved schedule; a preview always describes an enabled one.
+			if h, ok := in.body["hour"].(int); ok && (h < 0 || h > 23) {
+				return errors.New("--hour must be 0-23 (-1 pauses only in backup-schedule)")
+			}
+			return backupScheduleBody(in)
+		}},
+	{name: "service placement", use: "Placement plan for the saved deployment regions", method: "GET", path: svcP + "/placement", scope: "services:read", query: []qparam{envQuery}},
+	{name: "service placement-check", use: "The placement plan a region list would give, without saving it", method: "POST", path: svcP + "/placement/check", scope: "services:write",
+		body: []field{{flag: "regions", key: "deployment_regions", usage: "Regions, comma-separated (\"\" = automatic)", kind: KindList, required: true}, str("env", "environment_id", "Environment ID (default production)")}},
+	{name: "service node-migrations", use: "Nodes a service with volumes can move to, and its recent moves (platform admin)", method: "GET", path: svcP + "/node-migrations", scope: "platform:admin", query: []qparam{envQuery}},
+	{name: "service node-migrate", use: "Stop a service with volumes, copy them to a node and start it there (platform admin)", method: "POST", path: svcP + "/node-migrations", scope: "platform:admin",
+		body: []field{req("to", "node_id", "Destination node ID"), req("confirm", "confirm", "Exact service name"), str("env", "environment_id", "Environment ID (default production)")}},
+	{name: "service migrate-backend", use: "Republish loopback-published instances on the node's mesh address (queues a deployment; --confirm restarts a stateful service)", method: "POST", path: svcP + "/migrate-backend", scope: "deploy",
+		body: []field{str("env", "environment_id", "Environment ID (default production)"), boolean("confirm", "confirm", "Allow the one restart of a stateful service")}},
+	{name: "service storage", use: "Database volume size threshold, usage and backups", method: "GET", path: svcP + "/storage", scope: "services:read", query: []qparam{envQuery}},
+	{name: "service storage-set", use: "Raise a database volume's size threshold (nothing changes on disk)", method: "PUT", path: svcP + "/storage", scope: "services:write", query: []qparam{envQuery},
+		body: []field{{flag: "size-gb", key: "size_gb", usage: "1-16384", kind: KindInt, required: true}}},
+	{name: "service org-share", use: "Share a Postgres or Redis database with the organization's other projects (owner)", method: "PUT", path: svcP + "/org-share", scope: "services:write",
+		body:   []field{boolean("shared", "shared", "true or false")},
+		before: needsBool("shared")},
+	{name: "service cache", use: "Edge cache setting of a service", method: "GET", path: svcP + "/cache", scope: "services:read"},
+	{name: "service cache-set", use: "Turn the edge cache off or on for a service", method: "PUT", path: svcP + "/cache", scope: "services:write",
+		body:   []field{boolean("off", "off", "true turns caching off (its entries go)")},
+		before: needsBool("off")},
+	{name: "service cache-purge", use: "Purge cached responses of every hostname of the service", method: "POST", path: svcP + "/cache/purge", scope: "services:write",
+		body: []field{str("prefix", "prefix", "Absolute path prefix (default the whole host)")}},
+	{name: "service geo", use: "Geographic routing of a service", method: "GET", path: svcP + "/geo", scope: "services:read"},
+	{name: "service geo-set", use: "Route a public stateless HTTP service by country (an omitted environment is turned off)", method: "PUT", path: svcP + "/geo", scope: "services:write",
+		body: []field{boolean("production", "production", "In production"), boolean("previews", "previews", "In previews")},
+		before: func(in *invocation) error {
+			if len(in.body) == 0 {
+				return errors.New("--production or --previews is required")
+			}
+			for _, k := range []string{"production", "previews"} {
+				if in.body[k] == nil {
+					in.body[k] = false
+				}
+			}
+			return nil
+		}},
 	{name: "service preview-database", use: "Preview mode of a database: shared or environment", method: "PUT", path: svcP + "/preview-database", scope: "services:write", body: []field{req("mode", "mode", "shared or environment")}},
 
 	// ---- deployments ----
@@ -127,7 +158,7 @@ var serviceSpecs = []*spec{
 	{name: "domain remove", use: "Detach a domain", method: "DELETE", path: orgP + "/domains/{domain}", scope: "services:write"},
 	{name: "domain dns-check", use: "Check a domain's DNS now (also wakes its certificate request); shows dns and certificate state", method: "POST", path: svcP + "/domains/{domain}/dns-check", scope: "services:write"},
 	{name: "domain dns-auto", use: "Turn automatic DNS records on (also retries now) or off (Berth's records are deleted) for a custom domain", method: "POST", path: svcP + "/domains/{domain}/dns-auto", scope: "services:write",
-		body: []field{boolean("enabled", "enabled", "Write the records through the organization's DNS provider")}},
+		body: []field{boolean("enabled", "enabled", "Write the records through the organization's DNS provider")}, before: needsBool("enabled")},
 	{name: "domain dns-targets", use: "Where a custom domain may point (CNAME target, ingress addresses)", method: "GET", path: svcP + "/domain-dns-targets", scope: "services:read", query: []qparam{envQuery}},
 }
 
@@ -171,6 +202,11 @@ var serviceFields = []field{
 	list("link-to", "link_to", "Application service IDs a new database links to (create only)"),
 	num("backup-hour", "backup_hour", "UTC hour of the daily backup of a new database (create only)"),
 	boolean("per-environment-previews", "per_environment_previews", "One database copy per preview instead of a shared one (create only)"),
+	str("database-pool-mode", "source.database_pool_mode", "postgres: transaction (default) or session"),
+	num("volume-size-gb", "volume_size_gb", "Data volume size threshold of a database, GiB"),
+	list("regions", "deployment_regions", "Node regions it may run in, in order, comma-separated (\"\" = automatic)"),
+	str("production-deploy", "production_deploy", "auto or manual: push-driven production deploys (owner)"),
+	boolean("instance-addressing", "instance_addressing", "Give every instance its own address (BERTH_INSTANCE_HOST)"),
 	str("kind", "kind", "http (default), grpc or background (no port, domains or HTTP checks)"),
 	num("port", "port", "Container port (0 = not exposed)"),
 	boolean("public", "public", "Route a domain to it"),
@@ -299,3 +335,16 @@ func backupScheduleBody(in *invocation) error {
 	}
 	return nil
 }
+
+// backupScheduleFields are a schedule body (service backup-schedule with --frequency, and its preview).
+var backupScheduleFields = []field{str("frequency", "frequency", "hourly, daily, weekly, monthly or cron"),
+	boolean("enabled", "enabled", "With --frequency: false saves the schedule paused (default true)"),
+	num("every-hours", "every_hours", "hourly: 1, 2, 3, 4, 6, 8 or 12"),
+	num("minute", "minute", "0-59"),
+	list("weekdays", "weekdays", "weekly: days, 0-6 (0 = Sunday) or sun..sat, comma-separated"),
+	num("month-day", "month_day", "monthly: 1-28, or -1 for the last day"),
+	str("cron", "cron", "cron: 5-field expression, at most hourly"),
+	str("timezone", "timezone", "IANA zone (default the panel's)"),
+	num("keep-last", "retention.keep_last", "Keep the newest N backups"),
+	num("keep-for", "retention.keep_for", "Keep backups for N --keep-unit"),
+	str("keep-unit", "retention.unit", "days (default), weeks or months")}
