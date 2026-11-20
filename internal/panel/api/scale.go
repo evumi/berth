@@ -91,6 +91,10 @@ func (s *server) scaleService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("replicas", "replicas must be between 1 and 20"))
 		return
 	}
+	if svc.Paused {
+		s.writeError(w, r, errServicePaused)
+		return
+	}
 	if svc.Autoscale != nil {
 		s.writeError(w, r, conflict("autoscaling manages this service's replicas; change its bounds instead"))
 		return

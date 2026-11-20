@@ -408,19 +408,20 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
 	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale`
 
-// serviceSelect adds the tombstone, which INSERT and UPDATE never write.
-const serviceSelect = serviceCols + `, deleting_at`
+// serviceSelect adds the tombstone and the pause mark, which INSERT and UPDATE never write.
+const serviceSelect = serviceCols + `, deleting_at, paused_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
 	var src, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale string
 	var public, stateful, overlap, addressing int
-	var created, deleting int64
+	var created, deleting, paused int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &deleting); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &deleting, &paused); err != nil {
 		return nil, err
 	}
 	v.Deleting = deleting != 0
+	v.Paused, v.PausedAt = paused != 0, fromTS(paused)
 	v.Kind = core.ServiceKind(kind)
 	v.Public, v.Stateful, v.Strategy, v.CreatedAt = public == 1, stateful == 1, core.Strategy(strategy), fromTS(created)
 	v.VolumeOverlap, v.InstanceAddressing = overlap == 1, addressing == 1
@@ -631,6 +632,11 @@ func (s *orgStore) MarkServiceDeleting(ctx context.Context, id string) error {
 		return err
 	}
 	return nil
+}
+
+func (s *orgStore) SetServicePaused(ctx context.Context, id string, at time.Time) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET paused_at = ? WHERE org_id = ? AND id = ?`, ts(at), s.org, id)
+	return affected(res, err, "service")
 }
 
 func (s *orgStore) CountServices(ctx context.Context) (int, error) {
@@ -900,6 +906,9 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		}
 		if svc.Deleting {
 			return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
+		}
+		if svc.Paused {
+			return fmt.Errorf("service %s: %w", d.ServiceID, core.ErrServicePaused)
 		}
 		if svc.Source.WorkerApp() {
 			// A Git app builds commits: a manual deployment without one builds the branch head;

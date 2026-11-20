@@ -102,6 +102,10 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if svc.Paused {
+		s.writeError(w, r, errServicePaused)
+		return
+	}
 	env, err := s.envForService(ctx, os, svc, req.EnvironmentID)
 	if err == nil {
 		err = deployableEnv(env)

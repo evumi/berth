@@ -213,6 +213,9 @@ type SystemStore interface {
 	// did not finish (a crash); the orchestrator finishes them at startup.
 	DeletingServices(ctx context.Context) ([][2]string, error)
 	DeletingProjects(ctx context.Context) ([][2]string, error)
+	// PausedServices are the (org, id) pairs of paused services that are not being deleted;
+	// the orchestrator stops whatever still runs of them (a pause a crash interrupted).
+	PausedServices(ctx context.Context) ([][2]string, error)
 }
 
 // DeploymentCursor is a position in a deployment list: the last deployment of the previous
@@ -415,6 +418,10 @@ type OrgStore interface {
 	// MarkServiceDeleting tombstones the service (idempotent): CreateDeployment refuses it
 	// (core.ErrNotFound) from then on.
 	MarkServiceDeleting(ctx context.Context, id string) error
+	// SetServicePaused writes only the pause mark: at is when the service was paused, the zero
+	// time resumes it. While it is set CreateDeployment refuses the service
+	// (core.ErrServicePaused). Idempotent.
+	SetServicePaused(ctx context.Context, id string, at time.Time) error
 	CountServices(ctx context.Context) (int, error)
 
 	// SetVariable inserts or replaces by (environment, service, key).

@@ -591,7 +591,7 @@ function summary(s: Service) {
         live_deployment_id: live?.id,
         updated_at: last ? (last.finished_at ?? last.created_at) : undefined,
         url: dom ? `https://${dom.hostname}` : undefined,
-        instances: live ? s.replicas : 0,
+        instances: live && !s.paused ? s.replicas : 0,
       }
     })
 }
@@ -755,6 +755,46 @@ on('DELETE', '/orgs/:org/services/:s', (m) => {
   const gone = F.services.splice(i, 1)
   // Like the real API: what the delete stopped and removed (ARCHITECTURE §17).
   return json(200, teardownReport(gone))
+})
+// Pause and resume (docs/API.md "Pause and resume"): the live deployment row stays, the
+// instances stop, and a resume starts that deployment's image again.
+on('POST', '/orgs/:org/services/:s/pause', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const s = F.services.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (s.d2) return err(409, 'conflict', 'the platform runs this service for a project capability; turn the capability off instead')
+  let cancelled = 0
+  for (const d of F.deployments)
+    if (d.service_id === s.id && !['live', 'failed', 'superseded', 'cancelled', 'rolled_back'].includes(d.status)) {
+      setStatus(d, 'cancelled', 'Cancelled: the service was paused')
+      cancelled++
+    }
+  let stopped = 0
+  for (const i of F.instances)
+    if (i.service_id === s.id && ['starting', 'healthy', 'draining'].includes(i.state)) {
+      i.state = 'stopped'
+      stopped++
+    }
+  if (!s.paused) {
+    s.paused = true
+    s.paused_at = new Date().toISOString()
+  }
+  return json(200, { service: s, containers_stopped: stopped, containers_queued: 0, deployments_cancelled: cancelled })
+})
+on('POST', '/orgs/:org/services/:s/resume', (m) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const s = F.services.find((x) => x.org_id === m[1] && x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (!s.paused) return err(409, 'conflict', 'the service is not paused')
+  s.paused = false
+  delete s.paused_at
+  const deployments = F.environments
+    .filter((e) => e.project_id === s.project_id && e.status === 'active')
+    .flatMap((e) => {
+      const live = latest(s.id, e.id).find((d) => d.status === 'live')
+      return live ? [createDeployment(s, e.id, 'resume', live)] : []
+    })
+  return json(200, { service: s, deployments })
 })
 on('GET', '/orgs/:org/services/:s/check', (m) => {
   const s = F.services.find((x) => x.id === m[2])
@@ -1454,6 +1494,7 @@ function cronPaused(j: F.CronJobRow, env: string): string {
   if (!j.enabled) return 'disabled'
   if (j.target.kind === 'command' && s?.stateful && s.volumes?.length) return 'stateful_volumes'
   if (j.target.kind === 'http' && !s?.port) return 'no_port'
+  if (s?.paused) return 'service_paused'
   if (!cronLive(j.service_id, env)) return 'no_deployment'
   return ''
 }
@@ -1857,6 +1898,7 @@ on('DELETE', '/orgs/:org/domains/:d', (m) => {
 on('POST', '/orgs/:org/services/:s/deployments', (m, b) => {
   const s = F.services.find((x) => x.id === m[2])
   if (!s) return err(404, 'not_found', 'service not found')
+  if (s.paused) return err(409, 'service_paused', 'the service is paused; resume it first')
   if (quotaFull)
     return err(429, 'quota_exceeded', `cannot deploy ${s.name}: the org's configured memory limits total 34816 MB (replicas x memory limit, not memory in use). Reduce replicas or memory limits; the team limit is 32768 MB`)
   const g = release.gate(s.project_id, b.environment_id, 'deploy', b)
@@ -3071,7 +3113,9 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
   }
   const warnings: { code: string; message: string }[] = []
   let redeploy: { queued: boolean; deployment_id?: string } = { queued: false }
-  if (portChanged && deployed) {
+  if (portChanged && deployed && s.paused) {
+    warnings.push({ code: 'service_paused', message: 'the database is paused; the change applies when it is resumed' })
+  } else if (portChanged && deployed) {
     const d = createDeployment(s, prodId, 'config')
     redeploy = { queued: true, deployment_id: d.id }
     warnings.push({ code: 'redeploy_queued', message: 'the database is redeployed (recreate): it is down for a few seconds' })

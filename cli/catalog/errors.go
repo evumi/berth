@@ -17,6 +17,8 @@ var knownErrorCodes = map[string]bool{
 	// DNS provider / certificate scope errors (docs/DNS-PROVIDERS-AND-DB-TLS.md §5).
 	"no_provider_for_zone": true, "ambiguous_provider": true, "shared_name_not_owned": true,
 	"certificate_pending": true, "publicly_trusted": true,
+	// A paused service takes no deployment, scale or run (docs/API.md "Pause and resume").
+	"service_paused": true,
 }
 
 // PanelErrorDetail is a documented panel error, safe to show.

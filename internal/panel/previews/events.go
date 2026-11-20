@@ -54,6 +54,11 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 		if svc.Source.Type != core.SourceGit || branch == "" || branch != ev.Branch || svc.ManualProductionDeploy() {
 			continue
 		}
+		if svc.Paused {
+			// Nothing starts a paused service; the commit is deployed by whoever resumes it.
+			m.log.Info("push not deployed: the service is paused", "org", orgID, "service", svc.ID, "sha", ev.SHA)
+			continue
+		}
 		prod, err := productionEnv(ctx, os, svc.ProjectID)
 		if err != nil {
 			return err

@@ -25,7 +25,8 @@ type ScaleStore interface {
 
 // ScaleSystemStore is what the autoscaler reads across orgs.
 type ScaleSystemStore interface {
-	// AutoscaledServices lists every service with autoscale set that is not being deleted.
+	// AutoscaledServices lists every service with autoscale set that is neither being deleted
+	// nor paused.
 	AutoscaledServices(ctx context.Context) ([]core.Service, error)
 	PruneScaleEvents(ctx context.Context, before time.Time) error
 }

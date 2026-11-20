@@ -60,6 +60,10 @@ func (s *systemStore) DeletingServices(ctx context.Context) ([][2]string, error)
 	return s.pairs(ctx, `SELECT org_id, id FROM services WHERE deleting_at <> 0 ORDER BY deleting_at, id`)
 }
 
+func (s *systemStore) PausedServices(ctx context.Context) ([][2]string, error) {
+	return s.pairs(ctx, `SELECT org_id, id FROM services WHERE paused_at <> 0 AND deleting_at = 0 ORDER BY paused_at, id`)
+}
+
 func (s *systemStore) DeletingProjects(ctx context.Context) ([][2]string, error) {
 	return s.pairs(ctx, `SELECT org_id, id FROM projects WHERE deleting_at <> 0 ORDER BY deleting_at, id`)
 }

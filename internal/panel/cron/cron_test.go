@@ -711,3 +711,38 @@ func TestSharedPreviewScheduleKeepsCursorAcrossTargetChanges(t *testing.T) {
 
 // Connected: every node of this fake is connected (what an Agents without the method meant before).
 func (*fakeAgents) Connected(string) bool { return true }
+
+// A paused service's jobs neither run on schedule nor by hand, say why, and do not catch up on
+// the slots missed once it is resumed.
+func TestPausedServiceJobsDoNotRun(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	w.clock = time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC)
+	j := w.job(t, "hourly", "@hourly", cmdTarget)
+	must(t, w.os.SetServicePaused(ctx, w.svc.ID, w.clock))
+	for _, h := range []int{10, 11} {
+		w.clock = time.Date(2026, 10, 26, h, 0, 5, 0, time.UTC)
+		w.m.Evaluate(ctx, w.clock)
+	}
+	if rs := w.runs(t, j.ID); len(rs) != 0 {
+		t.Fatalf("ran while the service was paused: %+v", rs)
+	}
+	views, err := w.m.Jobs(ctx, w.org, w.project, "")
+	must(t, err)
+	if len(views) != 1 || views[0].PausedReason != PausedService {
+		t.Fatalf("view: %+v", views)
+	}
+	if _, err := w.m.RunNow(ctx, w.org, w.project, j.ID, "", "usr_a"); err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("run now: %v", err)
+	}
+
+	must(t, w.os.SetServicePaused(ctx, w.svc.ID, time.Time{}))
+	w.clock = time.Date(2026, 10, 26, 11, 30, 0, 0, time.UTC)
+	w.m.Evaluate(ctx, w.clock)
+	if rs := w.runs(t, j.ID); len(rs) != 0 {
+		t.Fatalf("caught up a slot missed while paused: %+v", rs)
+	}
+	if views, err = w.m.Jobs(ctx, w.org, w.project, ""); err != nil || len(views) != 1 || views[0].PausedReason != "" {
+		t.Fatalf("view after the resume: %+v %v", views, err)
+	}
+}

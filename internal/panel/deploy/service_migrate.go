@@ -511,7 +511,7 @@ func (o *Orchestrator) settleInterrupted(ctx context.Context, m core.ServiceMigr
 			if eerr != nil && !errors.Is(eerr, core.ErrNotFound) {
 				return eerr
 			}
-			if err == nil && eerr == nil && !svc.Deleting && env.Status != core.EnvSleeping && !env.Status.RemovesData() {
+			if err == nil && eerr == nil && !svc.Deleting && !svc.Paused && env.Status != core.EnvSleeping && !env.Status.RemovesData() {
 				j := &offlineJob{org: m.OrgID, env: m.EnvironmentID, svc: svc}
 				if _, err := o.queueOfflineStored(ctx, os, j, "to restart the service on its source after an interrupted migration"); err != nil {
 					return err
@@ -528,7 +528,7 @@ func (o *Orchestrator) settleInterrupted(ctx context.Context, m core.ServiceMigr
 }
 
 // queueUnlessStarting queues a deployment of the moved service unless one is waiting to run
-// or one went live after the move began. A deleted service or a sleeping or removed
+// or one went live after the move began. A deleted or paused service or a sleeping or removed
 // environment gets none.
 func (o *Orchestrator) queueUnlessStarting(ctx context.Context, os store.OrgStore, m *core.ServiceMigration, why string) error {
 	svc, err := os.Service(ctx, m.ServiceID)
@@ -545,7 +545,7 @@ func (o *Orchestrator) queueUnlessStarting(ctx context.Context, os store.OrgStor
 	if err != nil {
 		return err
 	}
-	if svc.Deleting || env.Status == core.EnvSleeping || env.Status.RemovesData() {
+	if svc.Deleting || svc.Paused || env.Status == core.EnvSleeping || env.Status.RemovesData() {
 		return nil
 	}
 	ds, err := os.Deployments(ctx, m.ServiceID, m.EnvironmentID, 50)

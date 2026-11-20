@@ -221,7 +221,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
             ) : dep ? (
               <span className="flex min-w-0 flex-wrap items-center gap-2">
                 <span title={dep.id} className="min-w-0 max-w-full truncate font-mono text-sm font-medium">{dep.id}</span>
-                {dep.status === 'live' && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
+                {dep.status === 'live' && !svc.paused && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
               </span>
             ) : (
               <span className="font-desc text-description">{t.status.none}</span>
@@ -317,7 +317,7 @@ function DeploymentCard({
   const t = useT()
   const lang = useLang()
   const rel = useReleaseText()
-  const { env } = useServiceEnv()
+  const { env, svc } = useServiceEnv()
   const userName = useUserName(org)
   const detail = useDeploymentDetail(org, summary.id)
   const dep = detail.data?.deployment ?? summary
@@ -354,7 +354,7 @@ function DeploymentCard({
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <DeployStatusBadge status={statusKey(dep)} />
-              {isCurrentLive && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
+              {isCurrentLive && !svc.paused && <Badge tone="ok" className="shrink-0">{t.deployments.live}</Badge>}
               {active && (
                 <span className="inline-flex items-center gap-1.5 font-desc text-xs text-info-fg">
                   <Radio className="size-3.5" />

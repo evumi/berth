@@ -52,7 +52,7 @@ func (o *Orchestrator) DrainNode(ctx context.Context, nodeID string) (DrainRepor
 		seen[k] = true
 		os := o.store.Org(i.OrgID)
 		svc, err := os.Service(ctx, i.ServiceID)
-		if err != nil || svc.Deleting {
+		if err != nil || svc.Deleting || svc.Paused {
 			continue
 		}
 		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {

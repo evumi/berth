@@ -44,7 +44,9 @@ cannot be established.
   account credentials, see Account security), `data_migration_required` 409 (a deployment-region change would
   leave node-local data outside the selected regions; carries `conflicts`, see Services
   "Deployment regions"), `release_frozen` 409 (a release freeze of the project's release
-  policy is active; the message names the window and when it ends, see "Release controls"). `field` names the offending input with dots and indexes as in the request body
+  policy is active; the message names the window and when it ends, see "Release controls"),
+  `service_paused` 409 (the service is paused, so nothing is deployed, scaled or run for it; see
+  Services "Pause and resume"). `field` names the offending input with dots and indexes as in the request body
   (`name`, `source.image`, `health.path`, `items[2].value`, `hostname`); it is omitted when the
   error is not about one field. Requests with a body must be `Content-Type: application/json`
   (else 415 `invalid`). Messages are English, safe to show, and never contain secret values;
@@ -591,6 +593,54 @@ the most copies go first, newest first, after draining.
   minutes while the load asked for more. Events are kept 30 days.
 - The quota counts an autoscaled service at its `max`.
 
+### Pause and resume
+
+A paused service runs nothing: its containers are stopped and removed in every environment
+(production and previews), and nothing starts it again until a member resumes it. It is not a
+delete: settings, variables, domains, certificates, volumes, backups and the deployment history
+stay as they are. Any service the API lists can be paused, databases and their replicas included
+(members and proxies stop, the data stays on its volumes, no replica is promoted meanwhile).
+
+| Method | Path | Body / notes |
+|---|---|---|
+| POST | `/orgs/{org}/services/{service}/pause` | member (scope `deploy`): no body → 200 `{service, containers_stopped, containers_queued, deployments_cancelled}`. `service` is the service with `paused: true` and `paused_at`. Queued and running deployments of the service are cancelled first (a running one ends `failed` with "The service was paused, so nothing is built or started for it."), then its instances leave the routes and are stopped with the service's `stop_grace_seconds`. `containers_queued` counts containers on a node that could not be reached; they are removed when it reconnects. Pausing a paused service is accepted and stops whatever still runs of it |
+| POST | `/orgs/{org}/services/{service}/resume` | member (scope `deploy`): no body → 200 `{service, deployments}`. Clears the pause and queues one deployment (`trigger: resume`) in every `active` environment where the service has a live deployment: that deployment's image starts again with the configuration saved now; nothing is rebuilt. `deployments` is empty for a service that was never deployed (it is simply deployable again). A sleeping preview gets none: its own wake starts the service. If no environment can be queued (an error), the service stays paused |
+
+`GET` of a service and the service list carry `paused` (bool, always present) and `paused_at`
+(time, only while paused). `PATCH` and create ignore both in a body. A paused service's
+environment status carries no `runtime_status`: it runs nothing on purpose.
+
+While a service is paused:
+
+- `POST .../deployments`, `POST .../scale`, a rollback, a promotion and the deploy webhook answer
+  **409 `service_paused`** ("the service is paused; resume it first"). Settings, variables and
+  domains can still be edited; they apply when it is resumed.
+- A push to its branch is not deployed (the commit is not queued for later), previews do not
+  start it, and autoscaling, node failover, container recovery, node drain and moves off a node
+  skip it. Its cron jobs report `paused_reason: "service_paused"`, and a run in progress is
+  cancelled.
+- The hostnames of a public service answer 503 with `X-Berth-Error: SERVICE_PAUSED` and the
+  "Service paused" page (JSON with `Accept: application/json`) instead of
+  `DEPLOYMENT_NOT_READY` or a preview's wake page. Certificates keep renewing. Changing a
+  paused database's external access saves the setting and answers warning `service_paused`
+  instead of queueing a redeploy.
+- It still counts against the org quota, which adds up configured limits, not running containers.
+  `resume` checks the quota like a deployment (429 `quota_exceeded`).
+
+Errors: 403 for a viewer; 404 for a service of another org; 409 `conflict` when resuming a
+service that is not paused, and when pausing a service the platform runs for a project
+capability (D2: turn the capability off instead); 503 `unavailable` without an orchestrator.
+Audited `service.pause` (`name`, `containers_stopped`, `containers_queued`,
+`deployments_cancelled`; not again for a repeated pause) and `service.resume` (`name`,
+`deployments`: the queued deployment ids). A resume deployment is not a release: release
+policies, freezes and the deployment policy script do not apply to it.
+
+CLI: `berth service pause --service ID` and `berth service resume --service ID`. Both are
+catalog commands, so `berth mcp` and the panel's `/mcp` reach them through `berth_write` with
+the caller's `deploy` scope (`service pause` is marked destructive). The application SDKs
+(Config, Queues and Alarms) carry no management calls and have none for this either: their
+token is an environment's runtime credential, which must not be able to stop a service.
+
 ### Deployment regions
 
 `deployment_regions` is an ordered allow-list of node regions (ARCHITECTURE §10 "Deployment
@@ -992,7 +1042,7 @@ theirs; running and live deployments always do; panel flags `--deploy-log-keep` 
 `--deploy-log-days`, each at least 1). The deployment itself, and rolling back to it, stay available.
 
 `trigger` is `manual`, `push`, `pr`, `rollback`, `promote`, `webhook`, `config`, `wake`,
-`migrate` or `scale`. Release controls add three fields: `awaiting_approval` (bool) and
+`migrate`, `scale` or `resume`. Release controls add three fields: `awaiting_approval` (bool) and
 `awaiting_since` (time) are set while a release waits for approval (the status stays `queued`),
 and `override_reason` holds the reason an owner gave to release past a policy. All three are
 omitted when empty.
@@ -1054,7 +1104,7 @@ approval_timeout_hours, freezes, updated_by, updated_at}`.
   After either, held releases the policy no longer holds go back to the queue.
 
 **What is a release.** A deployment is a release unless its `trigger` is `config`, `pr`, `wake`,
-`migrate` or `scale` (the platform re-running or previewing what is already decided). Policies
+`migrate`, `scale` or `resume` (the platform re-running or previewing what is already decided). Policies
 apply to releases to the production environment of application services. Platform services and
 databases are exempt, and so are previews. A trigger the code does not know counts as a release.
 
@@ -1389,7 +1439,7 @@ ARCHITECTURE §6 has the rules. API clients can rely on these:
   the instance runs on another node). The app's own `Server-Timing` values are kept; cache hits
   carry only `berth-ingress`.
 - `X-Berth-Error` names a platform error: `NOT_FOUND` (404), `DEPLOYMENT_NOT_READY` (503),
-  `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
+  `SERVICE_PAUSED` (503, the service was paused by a member), `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
   `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `REQUEST_RULES_UNAVAILABLE` (503). An application's own response never carries it.
 - Error pages are HTML by default. With `Accept: application/json` the body is
   `{"error":{"code","message","id"}}`.
@@ -2854,7 +2904,7 @@ updated_at}`: `target` is `{kind: "command", command: [...]}` or `{kind: "http",
 next scheduled time in the listed environment (absent when it does not run there);
 `paused_reason` is `""` (scheduled) or `capability_disabled`, `disabled` (`enabled: false`),
 `no_deployment` (no live deployment of the service in that environment), `stateful_volumes`,
-`no_port` (HTTP target, service without a port); `last_run` is the newest run there or null.
+`no_port` (HTTP target, service without a port), `service_paused` (the service is paused); `last_run` is the newest run there or null.
 
 A **run** is `{id, job_id, job_name, service_id, environment_id, trigger, status, scheduled_at,
 started_at, finished_at, duration_ms, exit_code, http_status, error, node_id, triggered_by,

@@ -90,6 +90,8 @@ var bearerScopes = map[string]string{
 	"PUT /orgs/{org}/projects/{project}/release-policy":                                 oauth.ScopeOrgAdmin,
 	"DELETE /orgs/{org}/projects/{project}/release-policy":                              oauth.ScopeOrgAdmin,
 	"POST /orgs/{org}/services/{service}/scale":                                         oauth.ScopeDeploy,
+	"POST /orgs/{org}/services/{service}/pause":                                         oauth.ScopeDeploy,
+	"POST /orgs/{org}/services/{service}/resume":                                        oauth.ScopeDeploy,
 	"GET /orgs/{org}/services/{service}/scale-events":                                   oauth.ScopeServicesRead,
 	"POST /orgs/{org}/deployments/{deployment}/rollback":                                oauth.ScopeDeploy,
 	"GET /orgs/{org}/deployments/{deployment}/stream":                                   oauth.ScopeLogsRead,

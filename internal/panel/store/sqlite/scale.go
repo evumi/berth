@@ -85,7 +85,7 @@ func (s *orgStore) ScaleEvents(ctx context.Context, serviceID string, limit int)
 }
 
 func (s *systemStore) AutoscaledServices(ctx context.Context) ([]core.Service, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT `+serviceSelect+` FROM services WHERE autoscale <> '' AND deleting_at = 0 ORDER BY org_id, id`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+serviceSelect+` FROM services WHERE autoscale <> '' AND deleting_at = 0 AND paused_at = 0 ORDER BY org_id, id`)
 	if err != nil {
 		return nil, err
 	}

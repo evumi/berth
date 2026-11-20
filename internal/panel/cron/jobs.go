@@ -425,6 +425,8 @@ func (m *Manager) RunNow(ctx context.Context, orgID, projectID, jobID, envID, by
 		return nil, conflict(errStateful.Message)
 	case PausedNoPort:
 		return nil, conflict("the service has no port, so it cannot receive HTTP jobs")
+	case PausedService:
+		return nil, conflict("the service is paused; resume it first")
 	default:
 		return nil, conflict("the job cannot run now: " + why)
 	}

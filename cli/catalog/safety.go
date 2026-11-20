@@ -35,6 +35,7 @@ var destructivePosts = map[string]bool{
 	"deployment cancel":            true,
 	"deployment reject":            true, // cancels the held release
 	"service scale-now":            true, // a lower count stops instances
+	"service pause":                true, // takes the service offline
 	"cron run-cancel":              true,
 	"queue dlq-purge":              true,
 	"alarm dead-purge":             true,

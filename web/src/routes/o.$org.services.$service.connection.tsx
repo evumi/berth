@@ -890,6 +890,7 @@ function SaveResultMain({ org, serviceId, result }: { org: string; serviceId: st
         {t.dbConn.redeployQueued}
       </Callout>
     )
+  if (result.warnings.some((w) => w.code === 'service_paused')) return <Callout tone="info">{t.dbConn.paused}</Callout>
   if (result.warnings.some((w) => w.code === 'not_deployed')) return <Callout tone="info">{t.dbConn.notDeployed}</Callout>
   if (result.warnings.some((w) => w.code === 'redeploy_unavailable')) return <Callout tone="warn">{t.dbConn.redeployUnavailable}</Callout>
   if (result.allowlist_applied) return <Callout tone="ok">{t.dbConn.allowlistApplied}</Callout>

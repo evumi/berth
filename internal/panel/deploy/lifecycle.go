@@ -526,7 +526,7 @@ func (o *Orchestrator) queueMoves(ctx context.Context, live []core.Instance, nod
 		seen[k] = true
 		os := o.store.Org(i.OrgID)
 		svc, err := os.Service(ctx, i.ServiceID)
-		if err != nil || svc.Deleting {
+		if err != nil || svc.Deleting || svc.Paused {
 			continue
 		}
 		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {

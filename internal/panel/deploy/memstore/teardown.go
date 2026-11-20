@@ -23,6 +23,16 @@ func (o *orgStore) MarkServiceDeleting(ctx context.Context, id string) error {
 	return nil
 }
 
+func (o *orgStore) SetServicePaused(ctx context.Context, id string, at time.Time) error {
+	defer o.lock()()
+	sv, ok := o.s.services[id]
+	if !ok || sv.OrgID != o.org {
+		return notFound("service", id)
+	}
+	sv.Paused, sv.PausedAt = !at.IsZero(), at
+	return nil
+}
+
 func (o *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
 	defer o.lock()()
 	p, ok := o.s.projects[id]
@@ -201,6 +211,20 @@ func (y *system) DeletingServices(ctx context.Context) ([][2]string, error) {
 	var out [][2]string
 	for _, sv := range s.services {
 		if sv.Deleting {
+			out = append(out, [2]string{sv.OrgID, sv.ID})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i][1] < out[j][1] })
+	return out, nil
+}
+
+func (y *system) PausedServices(ctx context.Context) ([][2]string, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out [][2]string
+	for _, sv := range s.services {
+		if sv.Paused && !sv.Deleting {
 			out = append(out, [2]string{sv.OrgID, sv.ID})
 		}
 	}

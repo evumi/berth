@@ -4,6 +4,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -18,6 +19,9 @@ var (
 	ErrForbidden     = errors.New("forbidden")
 	ErrUnauthorized  = errors.New("unauthorized")
 	ErrQuotaExceeded = errors.New("quota exceeded")
+	// ErrServicePaused: nothing is built or started for a paused service (it is a conflict
+	// with the service's state, so errors.Is(err, ErrConflict) holds too).
+	ErrServicePaused = fmt.Errorf("the service is paused: %w", ErrConflict)
 )
 
 type Role string
@@ -353,6 +357,13 @@ type Service struct {
 	// orchestrator finishes at startup): no deployment is created or started for it any more.
 	// The store sets it (MarkServiceDeleting); UpdateService never writes it.
 	Deleting bool `json:"deleting,omitempty"`
+	// Paused: a member stopped the service (ARCHITECTURE "Pausing a service"). Its containers
+	// are stopped and removed in every environment while its configuration, variables,
+	// domains, volumes and deployment history stay; nothing is built or started for it until
+	// it is resumed. The store sets both fields (SetServicePaused); UpdateService never
+	// writes them.
+	Paused   bool      `json:"paused"`
+	PausedAt time.Time `json:"paused_at,omitzero"`
 	// Platform marks a service the platform runs for the project (PlatformValkey: the Valkey
 	// behind the kv, queues and alarms capabilities). It is set on insert and never changed.
 	// Other than D2, these services are hidden from service CRUD. D2 is visible and runs

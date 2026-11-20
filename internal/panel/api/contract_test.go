@@ -214,4 +214,38 @@ func TestServiceSummaryDoesNotCallWithdrawnInstanceHealthy(t *testing.T) {
 	if summary.Status != core.DeployLive || summary.Instances != 0 || summary.RuntimeStatus != "unhealthy" {
 		t.Fatalf("summary: %+v", summary)
 	}
+	// A paused service runs nothing on purpose: neither the single summary nor the list calls
+	// that unhealthy.
+	if err := os.SetServicePaused(ctx, w.svc, h.s.now()); err != nil {
+		t.Fatal(err)
+	}
+	svc, _ = os.Service(ctx, w.svc)
+	if summary, err = h.s.envSummary(ctx, os, svc, env); err != nil || summary.RuntimeStatus != "" || summary.Instances != 0 {
+		t.Fatalf("paused summary: %+v %v", summary, err)
+	}
+	var listed struct {
+		Items []struct {
+			ID           string `json:"id"`
+			Paused       bool   `json:"paused"`
+			Environments []struct {
+				EnvironmentID string `json:"environment_id"`
+				RuntimeStatus string `json:"runtime_status"`
+			} `json:"environments"`
+		} `json:"items"`
+	}
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/services", nil, &listed)
+	checked := false
+	for _, s := range listed.Items {
+		if s.ID != w.svc {
+			continue
+		}
+		for _, e := range s.Environments {
+			if e.EnvironmentID == w.prod {
+				checked = s.Paused && e.RuntimeStatus == ""
+			}
+		}
+	}
+	if !checked {
+		t.Fatalf("service list: %+v", listed.Items)
+	}
 }

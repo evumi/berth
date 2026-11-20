@@ -245,6 +245,10 @@ func (s *server) scriptWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	d := &core.Deployment{ID: id, ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "webhook", CreatedBy: "webhook", CommitSHA: result.Commit}
 	if err := s.enqueue(r, os, d); err != nil {
+		if errors.Is(err, core.ErrServicePaused) {
+			fail(409) // not a transient failure: the sender must not retry until it is resumed
+			return
+		}
 		fail(503)
 		return
 	}

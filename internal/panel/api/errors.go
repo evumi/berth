@@ -71,6 +71,7 @@ const (
 	// data_migration_required (409): a deployment region change would leave node-local data
 	// outside the selected regions (docs/API.md "Deployment regions"); carries conflicts.
 	codeDataMigrationRequired = "data_migration_required"
+	codeServicePaused         = "service_paused"
 )
 
 func invalid(field, msg string) error {
@@ -80,6 +81,10 @@ func invalid(field, msg string) error {
 func conflict(msg string) error {
 	return &Error{Status: http.StatusConflict, Code: codeConflict, Message: msg}
 }
+
+// errServicePaused (409): nothing is deployed, scaled or run for a paused service
+// (docs/API.md "Pause and resume").
+var errServicePaused = &Error{Status: http.StatusConflict, Code: codeServicePaused, Message: "the service is paused; resume it first"}
 
 func notFound(what string) error {
 	return &Error{Status: http.StatusNotFound, Code: codeNotFound, Message: what + " not found"}
@@ -186,6 +191,8 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusRequestEntityTooLarge, Code: codeTooLarge, Message: "request body too large"}
 	case errors.Is(err, core.ErrNotFound):
 		return &Error{Status: http.StatusNotFound, Code: codeNotFound, Message: "not found"}
+	case errors.Is(err, core.ErrServicePaused): // before ErrConflict, which it wraps
+		return errServicePaused
 	case errors.Is(err, core.ErrConflict):
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "conflicts with an existing object or the current state"}
 	case errors.Is(err, core.ErrInvalid):

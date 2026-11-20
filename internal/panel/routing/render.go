@@ -622,6 +622,12 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}, Middlewares: []string{compressMiddleware}}
 			continue
 		}
+		if sv := in.Services[dm.ServiceID]; !live && sv.Paused && sv.Public {
+			// Stopped on purpose: say so, rather than "not ready" (or a preview's wake page,
+			// which could not start it). A service that is not public has no page, as before.
+			d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.ServicePaused, hostRule(host), 0)
+			continue
+		}
 		eh, onEdge := in.Edge.host(dm.ID)
 		isGRPC := grpc[k] || !live && in.Services[dm.ServiceID].Kind == core.ServiceGRPC
 		if isGRPC {

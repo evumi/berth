@@ -114,7 +114,7 @@ func (y *system) AutoscaledServices(ctx context.Context) ([]core.Service, error)
 	defer s.mu.Unlock()
 	var out []core.Service
 	for _, sv := range s.services {
-		if sv.Autoscale != nil && !sv.Deleting {
+		if sv.Autoscale != nil && !sv.Deleting && !sv.Paused {
 			out = append(out, *cpService(sv))
 		}
 	}

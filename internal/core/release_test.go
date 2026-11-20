@@ -17,6 +17,7 @@ func TestDeploymentIsRelease(t *testing.T) {
 		{"config", false},
 		{"pr", false},
 		{"wake", false},
+		{"resume", false},
 		{TriggerMigrate, false},
 		{TriggerScale, false},
 		// A trigger nobody listed is a release: it must be exempted on purpose.

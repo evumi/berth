@@ -390,6 +390,8 @@ export function DeploymentRow({
   const title = dep.commit_message || dep.image || shortId(dep.id)
   const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
   const canRollback = canWrite && deployable && rollbackable(dep, liveId)
+  // A pause keeps the live deployment row but stops what it ran: nothing is serving.
+  const serving = isLive && !svc.paused
   const canRedeploy = canWrite && deployable && dep.status !== 'queued'
   const canCancel = canWrite && cancellable(dep.status)
   const search = { ...envSearch(env), ...back }
@@ -408,7 +410,7 @@ export function DeploymentRow({
         <span className="truncate font-mono text-sm font-medium text-title">{shortId(dep.id)}</span>
         <span className="flex min-w-0 flex-wrap items-center gap-1.5">
           {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
-          {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
+          {serving && <Badge tone="ok">{t.deployments.live}</Badge>}
         </span>
       </div>
       {/* status */}
@@ -451,10 +453,10 @@ export function DeploymentRow({
           {/* Phones: environment, live and time here, the desktop columns are hidden. */}
           <span className="shrink-0 font-desc lg:hidden">{relTime(lang, dep.created_at)}</span>
         </div>
-        {(env || isLive) && (
+        {(env || serving) && (
           <div className="mt-1 flex flex-wrap items-center gap-1.5 pl-4 lg:hidden">
             {env && <Badge tone="neutral">{envLabel(t, env)}</Badge>}
-            {isLive && <Badge tone="ok">{t.deployments.live}</Badge>}
+            {serving && <Badge tone="ok">{t.deployments.live}</Badge>}
             <span className="font-desc text-xs text-description">
               {t.status[sk]}
             </span>

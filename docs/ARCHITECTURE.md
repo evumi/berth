@@ -456,7 +456,8 @@ may have been handled before recovery ran: the agent server and the orchestrator
 together) and queues them otherwise; it also finishes stops the journal recorded
 (`stopped_instances`) whose `StopContainer` may never have reached the agent.
 
-**Stops** (`StopEnvironment`: preview close or sleep; `DeleteService`/`DeleteProject`, §17) first
+**Stops** (`StopEnvironment`: preview close or sleep; `DeleteService`/`DeleteProject`, §17;
+`PauseService`, "Pausing a service") first
 hold the (service, environment) pairs so no new deployment starts, cancel the running deployment
 and wait until its failure handling is done, and only then take the instances out of the routes
 and stop them. A cancelled build is cancelled on its node too (`StopStream` with the build's
@@ -938,6 +939,7 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
 |---|---|---|
 | `NOT_FOUND` | 404 | No route for the host |
 | `DEPLOYMENT_NOT_READY` | 503 | No healthy instance yet |
+| `SERVICE_PAUSED` | 503 | The service was paused by a member ("Pausing a service") |
 | `PREVIEW_SLEEPING` | 503 | Preview paused or starting (wake page) |
 | `PREVIEW_PROTECTED` | 401 | Protected preview without a sign-in or share link |
 | `EDGE_UNAVAILABLE` | 503 | Protected host on a node whose edge proxy is not running |
@@ -5294,7 +5296,70 @@ Migration 0089 adds `services.autoscale` (JSON) and `scale_events`. API contract
   never fails on the quota; `POST .../scale` checks the quota with the new count first.
 - **Not covered.** Release policies and the deployment policy script do not judge a scale
   (`Deployment.IsRelease` is false for it). Scale-to-zero and schedule-based scaling are not
-  built.
+  built; a member can pause a service instead ("Pausing a service"), which the autoscaler then
+  leaves alone.
+
+## Pausing a service
+
+`internal/panel/deploy/pause.go` (orchestrator), `internal/panel/api/pause.go`. API contract in
+API.md "Pause and resume".
+
+A pause stops a service everywhere and keeps it stopped; it deletes nothing. It reuses what
+deletes and preview sleep already do, so there is no agent command of its own: containers stop
+through `StopContainer` (the moby client behind `internal/agent/engine`), and a resume is a
+deployment.
+
+- **The mark.** `services.paused_at` (migration 0091; `Service.Paused`, `PausedAt`), written only
+  by `OrgStore.SetServicePaused`. Like the delete tombstone it is the one fact everything reads:
+  `CreateDeployment` refuses a paused service in both stores (`core.ErrServicePaused`, which wraps
+  `ErrConflict`; the API maps it to 409 `service_paused`), so no caller can queue work for it,
+  whatever it is (the API, push and deploy webhooks, previews, scaling, failover, node moves).
+  `UpdateService` never writes the mark, so a settings save made from a copy read before the
+  pause cannot resume it.
+- **Pause** (`PauseService`): set the mark; hold the service's (service, environment) pairs and
+  cancel its running deployments, waiting for their failure handling (`stopRuns`, cause
+  `errServicePaused`; a run that re-reads the service in `checkEnv` refuses too); cancel the
+  queued ones; take every starting, healthy and draining instance out of the routes in every
+  environment and stop it (`stopAll`: a node that cannot be reached gets a durable cleanup queue
+  entry and the row stays draining). Volumes, networks, rows and the live deployment row are not
+  touched, so no data removal is ever queued. It is idempotent, and it runs detached from the
+  request like a delete.
+- **A crash** between the mark and the stop leaves a paused service with containers. The startup
+  sweep and every agent Hello stop them (`sweepPaused`, next to the sweep of closed and sleeping
+  previews; it starts from `SystemStore.PausedServices`, so a Hello costs one query when
+  nothing is paused).
+- **Resume** (`ResumeService`): clear the mark, then queue one deployment per `active`
+  environment that has a live deployment, with `Trigger: resume` and `RollbackOf` set to that
+  deployment. The run takes the rollback path: the same image (a local image stays on its
+  recorded node), the configuration saved now, no build. `IsRelease` is false for it, so release
+  policies and freezes never hold a resume. Sleeping previews get nothing: their wake starts
+  every service that does not run, and `deployPreview` skips paused ones. An environment that
+  cannot be queued is logged and does not hold back the others; when none can, the mark is put
+  back and the resume fails, so a service is never left resumed with nothing started.
+- **Automation.** Everything that starts containers on its own skips a paused service where it
+  skips a deleted one or a sleeping preview: container recovery, runtime-health restarts (no
+  live instance is left to check), node failover, drain and moves off a node, service node
+  migration and take-offline (the volumes still move; nothing is restarted), automatic
+  database failover (`cluster_promote.go`: a paused cluster's stopped primary is not replaced by
+  a promoted replica) and the autoscaler (`AutoscaledServices` leaves it out). Cron reports
+  `paused_reason: service_paused` and cancels a run in progress within its 15 s watch.
+- **Databases.** A clustered database stops whole, members and proxies; member rows, roles and
+  volume pins stay. The resume deployment is an ordinary cluster deployment over the existing
+  volumes with the recorded primary, so no member is reseeded.
+- **Routing.** `routing.Render` gives a paused public service's hostnames a placeholder router to the
+  panel's `SERVICE_PAUSED` page (`errorpage.ServicePaused`, 503, no retry link) once no instance
+  of it is routed, in place of the not-ready page and of a sleeping preview's wake page. It uses
+  the not-ready router prefix, so it never counts as application traffic. Certificates of its
+  domains keep renewing.
+- **Clients.** `service pause` and `service resume` are entries of `cli/catalog`, which the CLI,
+  `berth mcp` and the panel's `/mcp` share, so all three get them with the API's own scope and
+  role checks; `service pause` is in the catalog's destructive list, and `service_paused` is one
+  of the error codes the CLI and the MCP tools show with its message. The application SDKs
+  have no management API and are unchanged.
+- **Not covered.** A pause is per service, not per environment. Platform services (the project
+  Valkey, D2, object storage) cannot be paused: they follow their capability. A push made while
+  the service was paused is not deployed on resume; the resumed version is the last live one.
+  The quota still counts the service (configured limits, not running containers).
 
 ## Release controls
 

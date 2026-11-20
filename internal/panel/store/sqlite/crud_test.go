@@ -670,3 +670,53 @@ func TestServiceOwnershipScopedAndImmutable(t *testing.T) {
 		t.Fatal("owner changed")
 	}
 }
+
+// The pause mark is written by SetServicePaused only: a settings save keeps it, a paused
+// service takes no deployment, and the autoscaler does not see it.
+func TestServicePause(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "acme", 42)
+	os := db.Org(g.org.ID)
+
+	sv, err := os.Service(ctx, g.service.ID)
+	must(t, err)
+	if sv.Paused || !sv.PausedAt.IsZero() {
+		t.Fatalf("paused by default: %+v", sv)
+	}
+	sv.Autoscale = &core.Autoscale{Min: 1, Max: 3, CPUPercent: 70}
+	must(t, os.UpdateService(ctx, sv))
+	at := time.Now().UTC().Truncate(time.Second)
+	must(t, os.SetServicePaused(ctx, sv.ID, at))
+	must(t, os.SetServicePaused(ctx, sv.ID, at)) // idempotent
+	got, err := os.Service(ctx, sv.ID)
+	must(t, err)
+	if !got.Paused || !got.PausedAt.Equal(at) {
+		t.Fatalf("pause: %+v", got)
+	}
+	// UpdateService with a copy read before the pause must not resume it.
+	sv.Name = "renamed"
+	must(t, os.UpdateService(ctx, sv))
+	if got, _ := os.Service(ctx, sv.ID); !got.Paused || got.Name != "renamed" {
+		t.Fatalf("a settings save changed the pause: %+v", got)
+	}
+	if l, _ := os.Services(ctx, g.project.ID); len(l) != 1 || !l[0].Paused {
+		t.Fatalf("list: %+v", l)
+	}
+	if l, _ := db.System().AutoscaledServices(ctx); len(l) != 0 {
+		t.Fatalf("the autoscaler sees a paused service: %+v", l)
+	}
+	d := &core.Deployment{ServiceID: sv.ID, EnvironmentID: g.prod.ID, Status: core.DeployQueued, Trigger: "manual", CreatedAt: time.Now()}
+	isErr(t, os.CreateDeployment(ctx, d), core.ErrServicePaused)
+	isErr(t, os.CreateDeployment(ctx, d), core.ErrConflict)
+
+	must(t, os.SetServicePaused(ctx, sv.ID, time.Time{}))
+	if got, _ := os.Service(ctx, sv.ID); got.Paused || !got.PausedAt.IsZero() {
+		t.Fatalf("resume: %+v", got)
+	}
+	must(t, os.CreateDeployment(ctx, d))
+	if l, _ := db.System().AutoscaledServices(ctx); len(l) != 1 {
+		t.Fatalf("AutoscaledServices after the resume: %+v", l)
+	}
+	isErr(t, os.SetServicePaused(ctx, "svc_missing", at), core.ErrNotFound)
+}

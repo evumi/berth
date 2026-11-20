@@ -215,6 +215,8 @@ func (st *projectState) paused(ctx context.Context, j *store.CronJob, env *core.
 		return PausedDisabled
 	case svc == nil || svc.Deleting:
 		return PausedNoDeploy
+	case svc.Paused:
+		return PausedService
 	case j.Kind == "command" && svc.Stateful && len(svc.Volumes) > 0:
 		return PausedStateful
 	case j.Kind == "http" && svc.Port <= 0:

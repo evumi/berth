@@ -301,7 +301,7 @@ func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []c
 		if err != nil {
 			return fmt.Errorf("load service %s: %w", i.ServiceID, err)
 		}
-		if svc.Deleting || len(svc.Volumes) > 0 || databases.Replicated(svc) {
+		if svc.Deleting || svc.Paused || len(svc.Volumes) > 0 || databases.Replicated(svc) {
 			continue
 		}
 		env, err := os.Environment(ctx, i.EnvironmentID)

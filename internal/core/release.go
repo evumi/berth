@@ -10,11 +10,15 @@ import "time"
 // purpose before it escapes the policy.
 func (d *Deployment) IsRelease() bool {
 	switch d.Trigger {
-	case "config", "pr", "wake", TriggerMigrate, TriggerScale:
+	case "config", "pr", "wake", TriggerMigrate, TriggerScale, TriggerResume:
 		return false
 	}
 	return true
 }
+
+// TriggerResume is the Deployment.Trigger of resuming a paused service: the image of its last
+// live deployment starts again, with nothing rebuilt.
+const TriggerResume = "resume"
 
 // InProgress reports whether the deployment is on its way to an outcome: queued or running,
 // and not held for approval. A held release may wait for hours, so nothing that waits for

@@ -357,6 +357,9 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 		if svc.Platform != "" {
 			continue // Platform resources have an independent capability lifecycle
 		}
+		if svc.Paused {
+			continue // paused in every environment; resuming it starts it here too
+		}
 		if _, shared, err := databases.SharedPreview(ctx, os, svc); err != nil {
 			return n, err
 		} else if shared {

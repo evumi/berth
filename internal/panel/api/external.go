@@ -803,7 +803,9 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if redeploy && deployed {
+	if redeploy && deployed && svc.Paused {
+		resp.Warnings = append(resp.Warnings, hint{"service_paused", "The database is paused; the change applies when it is resumed."})
+	} else if redeploy && deployed {
 		if s.d.Deploys == nil {
 			resp.Warnings = append(resp.Warnings, hint{"redeploy_unavailable", "No deployment orchestrator is attached: redeploy the database for the change to take effect."})
 		} else {

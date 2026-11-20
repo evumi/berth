@@ -148,7 +148,7 @@ func (o *Orchestrator) process(wctx context.Context, d *core.Deployment) {
 		r.cancelled()
 	case wctx.Err() != nil:
 		cause := context.Cause(wctx)
-		if errors.Is(cause, errServiceStopped) || errors.Is(cause, errEnvironmentStopped) {
+		if errors.Is(cause, errServiceStopped) || errors.Is(cause, errEnvironmentStopped) || errors.Is(cause, errServicePaused) {
 			r.fail(cause)
 		} else if r.dep.BuildExecutor == core.BuildExecutorActions && r.status.PreStart() {
 			// Persisted remote intent survives a graceful shutdown as well as a crash.
@@ -461,7 +461,11 @@ func (r *run) resolveImage(ctx context.Context) error {
 				return err
 			}
 		}
-		r.event(ctx, "", fmt.Sprintf("Rolling back to the image of deployment %s%s.", src.ID, commitSuffix(src.CommitSHA)))
+		verb := "Rolling back to"
+		if d.Trigger == core.TriggerResume {
+			verb = "Starting again from"
+		}
+		r.event(ctx, "", fmt.Sprintf("%s the image of deployment %s%s.", verb, src.ID, commitSuffix(src.CommitSHA)))
 		return r.inheritJobConfig(ctx, src.ID)
 	case d.Image != "":
 		if d.BuildExecutor == core.BuildExecutorActions {
@@ -1116,11 +1120,13 @@ func (r *run) previewOfThisRepo(ctx context.Context) bool {
 // checkEnv re-reads the environment's status: rule 7 refuses to build or start anything in a
 // preview waiting for approval (a fork pushed after this deployment was queued) or closed.
 //
-// It also re-reads the service: one being deleted (tombstoned) gets nothing built or started,
-// even if the delete's cancel has not reached this run yet.
+// It also re-reads the service: one being deleted (tombstoned) or paused gets nothing built or
+// started, even if the delete's or the pause's cancel has not reached this run yet.
 func (r *run) checkEnv(ctx context.Context) error {
 	if svc, err := r.os.Service(ctx, r.dep.ServiceID); errors.Is(err, core.ErrNotFound) || err == nil && svc.Deleting {
 		return errServiceDeleting
+	} else if err == nil && svc.Paused {
+		return errServicePaused
 	}
 	if r.env.Kind != core.EnvPreview {
 		return nil

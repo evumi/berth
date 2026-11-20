@@ -526,7 +526,7 @@ func (o *Orchestrator) NodeRemoved(ctx context.Context, nodeID string) {
 }
 
 // recoverTeardowns finishes deletes a crash interrupted (tombstones), and stops what still runs
-// in closed or sleeping previews. Run calls it at startup.
+// in closed or sleeping previews and of paused services. Run calls it at startup.
 func (o *Orchestrator) recoverTeardowns(ctx context.Context) {
 	sys := o.store.System()
 	if pairs, err := sys.DeletingProjects(ctx); err == nil {
@@ -562,6 +562,7 @@ func (o *Orchestrator) sweepTornDown(ctx context.Context, nodeID string) {
 	}
 	type key struct{ org, env string }
 	seen := map[key]bool{}
+	o.sweepPaused(ctx, live, nodeID)
 	for _, i := range live {
 		k := key{i.OrgID, i.EnvironmentID}
 		if nodeID != "" && i.NodeID != nodeID || seen[k] {

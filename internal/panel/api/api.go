@@ -55,6 +55,8 @@ type Deps struct {
 	Deploys        core.DeployNotifier
 	// Scaler queues in-place scales (scale.go). Nil: 503.
 	Scaler Scaler
+	// Pauser pauses and resumes services (pause.go). Nil: 503.
+	Pauser ServicePauser
 	// Releases is told about release-control events (release.go). Nil: no notices.
 	Releases ReleaseNotifier
 	Logs     core.LogSource
@@ -629,6 +631,8 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Delete("/projects/{project}/release-policy", s.deleteReleasePolicy)
 				// In-place scaling (scale.go).
 				r.With(member).Post("/services/{service}/scale", s.scaleService)
+				r.With(member).Post("/services/{service}/pause", s.pauseService)
+				r.With(member).Post("/services/{service}/resume", s.resumeService)
 				r.Get("/services/{service}/scale-events", s.listScaleEvents)
 				r.Get("/deployments/{deployment}/build-log", s.buildLog)
 				r.Get("/deployments/{deployment}/stream", s.streamDeployment)

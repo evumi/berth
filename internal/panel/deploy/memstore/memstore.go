@@ -1032,6 +1032,7 @@ func (o *orgStore) UpdateService(ctx context.Context, sv *core.Service) error {
 	s2.CreatedDatabaseKind = x.CreatedDatabaseKind // set on insert only, as in sqlite
 	s2.Platform = x.Platform
 	s2.OwnerServiceID = x.OwnerServiceID
+	s2.Paused, s2.PausedAt = x.Paused, x.PausedAt // written by SetServicePaused only
 	o.s.services[sv.ID] = s2
 	return nil
 }
@@ -1207,6 +1208,8 @@ func (o *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		return notFound("service", d.ServiceID) // as sqlite (foreign key)
 	} else if sv.Deleting {
 		return fmt.Errorf("service %s is being deleted: %w", d.ServiceID, core.ErrNotFound)
+	} else if sv.Paused {
+		return fmt.Errorf("service %s: %w", d.ServiceID, core.ErrServicePaused)
 	}
 	if svc := o.s.services[d.ServiceID]; svc.Source.WorkerApp() {
 		if d.CommitSHA == "" && d.Trigger != "manual" {

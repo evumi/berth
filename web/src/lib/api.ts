@@ -62,6 +62,8 @@ import type {
   ProjectReleasePolicyView,
   ReleasePolicyBody,
   ScaleEvent,
+  ServicePauseResult,
+  ServiceResumeResult,
   Deployment,
   DeploymentDetail,
   DeployEvent,
@@ -680,6 +682,12 @@ export const api = {
     request<ServiceMigration>(`${o(org)}/services/${id(service)}/node-migrations`, { method: 'POST', body }),
   deleteService: (org: string, service: string) =>
     request<void>(`${o(org)}/services/${id(service)}`, { method: 'DELETE' }),
+  /** Stops the service in every environment and keeps it stopped; nothing is deleted. */
+  pauseService: (org: string, service: string) =>
+    request<ServicePauseResult>(`${o(org)}/services/${id(service)}/pause`, { method: 'POST' }),
+  /** Starts a paused service again from the image of its last live deployment. */
+  resumeService: (org: string, service: string) =>
+    request<ServiceResumeResult>(`${o(org)}/services/${id(service)}/resume`, { method: 'POST' }),
   /** Running instances (starting, healthy, draining) of the service in an environment, newest first. */
   instances: (org: string, service: string, environment?: string) =>
     list<ServiceInstance>(`${o(org)}/services/${id(service)}/instances`, { environment }),

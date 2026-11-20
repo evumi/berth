@@ -39,6 +39,7 @@ var (
 	WAFUnavailable          = Kind{"waf-unavailable", "WAF_UNAVAILABLE", http.StatusServiceUnavailable, "Firewall unavailable", "This application requires a firewall check that is temporarily unavailable.", "防火墙暂不可用", "此应用要求的防火墙检查暂不可用。"}
 	NotFound                = Kind{"404", "NOT_FOUND", http.StatusNotFound, "Not found", "No application is served at this address.", "未找到", "此地址没有对应的应用。"}
 	DeploymentNotReady      = Kind{"not-ready", "DEPLOYMENT_NOT_READY", http.StatusServiceUnavailable, "Not ready", "This application has no healthy instance yet. Try again in a moment.", "暂未就绪", "此应用还没有健康的实例，请稍后再试。"}
+	ServicePaused           = Kind{"paused", "SERVICE_PAUSED", http.StatusServiceUnavailable, "Service paused", "This application was paused by its owner. It serves again once it is resumed in Berth.", "服务已暂停", "此应用已被所有者暂停，在 Berth 中恢复后即可访问。"}
 	PreviewSleeping         = Kind{"sleeping", "PREVIEW_SLEEPING", http.StatusServiceUnavailable, "Preview paused", "This preview is paused or starting. Sign in to Berth to wake it.", "预览已暂停", "此预览已暂停或正在启动，登录 Berth 后可唤醒。"}
 	PreviewProtected        = Kind{"protected", "PREVIEW_PROTECTED", http.StatusUnauthorized, "Sign-in required", "Open this URL in a browser and sign in to Berth, or use a share link.", "需要登录", "请在浏览器中打开此地址并登录 Berth，或使用分享链接。"}
 	EdgeUnavailable         = Kind{"edge-unavailable", "EDGE_UNAVAILABLE", http.StatusServiceUnavailable, "Unavailable", "This protected application cannot be checked by this ingress node yet. Try again later.", "暂不可用", "此入口节点暂时无法校验这个受保护的应用，请稍后再试。"}
@@ -46,7 +47,7 @@ var (
 	UpstreamTimeout         = Kind{"504", "UPSTREAM_TIMEOUT", http.StatusGatewayTimeout, "Gateway timeout", "The application took too long to answer.", "网关超时", "应用响应超时。"}
 )
 
-var kinds = []Kind{RequestRulesUnavailable, WAFBlocked, WAFUnavailable, NotFound, DeploymentNotReady, PreviewSleeping, PreviewProtected, EdgeUnavailable, UpstreamError, UpstreamTimeout}
+var kinds = []Kind{RequestRulesUnavailable, WAFBlocked, WAFUnavailable, NotFound, DeploymentNotReady, ServicePaused, PreviewSleeping, PreviewProtected, EdgeUnavailable, UpstreamError, UpstreamTimeout}
 
 // Page is one error response. RequestID is shown on the page; empty means a new one.
 type Page struct {
@@ -208,7 +209,8 @@ func renderHTML(k Kind, id string) string {
 }
 
 func retry(k Kind) string {
-	if k.Status >= 500 {
+	// A paused service stays paused until a member resumes it: trying again changes nothing.
+	if k.Status >= 500 && k.Code != ServicePaused.Code {
 		return retryHTML
 	}
 	return ""

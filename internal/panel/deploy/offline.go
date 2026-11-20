@@ -199,8 +199,8 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 		if err != nil {
 			return nil, nil, fmt.Errorf("load service %s: %w", i.ServiceID, err)
 		}
-		if svc.Deleting {
-			skip[k] = true
+		if svc.Deleting || svc.Paused {
+			skip[k] = true // a paused service runs nothing; its volumes move below
 			continue
 		}
 		env, err := os.Environment(ctx, i.EnvironmentID)
@@ -513,6 +513,9 @@ func (o *Orchestrator) wasStoppedByMove(ctx context.Context, os store.OrgStore, 
 	}
 	if env.Status == core.EnvSleeping || env.Status.RemovesData() {
 		return false, nil
+	}
+	if svc, err := os.Service(ctx, serviceID); err == nil && svc.Paused {
+		return false, nil // stopped by its pause, whatever the move did
 	}
 	live, err := os.LiveDeployment(ctx, serviceID, envID)
 	if errors.Is(err, core.ErrNotFound) {
@@ -864,7 +867,7 @@ func (o *Orchestrator) restoreOnSource(ctx context.Context, nodeID string, j *of
 	err := o.store.Tx(rctx, func(tx store.Store) error {
 		os := tx.Org(j.org)
 		svc, err := os.Service(rctx, j.svc.ID)
-		if errors.Is(err, core.ErrNotFound) || (err == nil && svc.Deleting) {
+		if errors.Is(err, core.ErrNotFound) || (err == nil && (svc.Deleting || svc.Paused)) {
 			return nil
 		}
 		if err != nil {

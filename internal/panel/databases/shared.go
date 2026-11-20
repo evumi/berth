@@ -137,8 +137,11 @@ func gatewayPortsInUse(ctx context.Context, sys store.SystemStore) ([]int, error
 }
 
 // ensureDeployment queues a deployment of db in env (the scope, or a preview's own copy)
-// unless one is live or under way. It reports whether one was queued.
+// unless one is live or under way, or the database is paused. It reports whether one was queued.
 func (m *Manager) ensureDeployment(ctx context.Context, os store.OrgStore, db *core.Service, env *core.Environment) (bool, error) {
+	if db.Paused {
+		return false, nil // a paused database starts when it is resumed, never as a side effect
+	}
 	ds, err := os.Deployments(ctx, db.ID, env.ID, 1)
 	if err != nil {
 		return false, err

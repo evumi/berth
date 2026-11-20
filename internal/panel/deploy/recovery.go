@@ -223,6 +223,9 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 	if err != nil || svc.Deleting {
 		return nil, "service is deleted"
 	}
+	if svc.Paused {
+		return nil, "service is paused"
+	}
 	if databases.Replicated(svc) || inst.Member != 0 {
 		return nil, "database cluster members have their own recovery"
 	}

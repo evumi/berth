@@ -175,6 +175,7 @@ export function installReleaseMock(h: ReleaseHooks) {
     if (env && env.kind !== 'production') return err(422, 'invalid', 'in-place scaling applies to production only', 'environment_id')
     const n = b?.replicas
     if (!Number.isInteger(n) || n < 1 || n > 20) return err(422, 'invalid', 'replicas must be 1 to 20', 'replicas')
+    if (s.paused) return err(409, 'service_paused', 'the service is paused; resume it first')
     if (s.autoscale) return err(409, 'conflict', 'automatic scaling is on: turn it off to set the replica count')
     if (autoscaleBlock(s)) return err(409, 'conflict', 'this service cannot scale in place; deploy it with the new replica count')
     const live = F.deployments.some((d) => d.service_id === s.id && d.environment_id === prod && d.status === 'live')

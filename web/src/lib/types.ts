@@ -297,7 +297,24 @@ export interface Service {
   deployment_regions: string[]
   /** Absent: a fixed replica count. Set: `replicas` is the count the autoscaler chose. */
   autoscale?: Autoscale | null
+  /** A member stopped the service everywhere; nothing deploys or starts it until it is resumed. */
+  paused?: boolean
+  paused_at?: string
   created_at: string
+}
+
+/** What a pause stopped (POST /services/{service}/pause). */
+export interface ServicePauseResult {
+  service: Service
+  containers_stopped: number
+  containers_queued: number
+  deployments_cancelled: number
+}
+
+/** The service and the deployments queued to start it again (POST /services/{service}/resume). */
+export interface ServiceResumeResult {
+  service: Service
+  deployments: Deployment[]
 }
 
 /** Automatic replica scaling (docs: autoscaling). At least one target is set. */
@@ -632,7 +649,7 @@ export interface Deployment {
   service_id: string
   environment_id: string
   status: DeployStatus
-  trigger: 'manual' | 'push' | 'pr' | 'rollback' | 'config' | 'scale' | string
+  trigger: 'manual' | 'push' | 'pr' | 'rollback' | 'config' | 'scale' | 'resume' | string
   /** Waiting for approvals (status stays `queued`). */
   awaiting_approval?: boolean
   awaiting_since?: string
@@ -1335,6 +1352,7 @@ export type ExternalAccessWarningCode =
   | 'allowlist_not_enforced'
   | 'not_deployed'
   | 'redeploy_unavailable'
+  | 'service_paused'
   | 'allowlist_internal_range'
   | 'closing'
   | 'closing_not_applied'
@@ -2014,7 +2032,7 @@ export type CronTargetKind = 'command' | 'http'
 export type CronHttpMethod = 'POST' | 'GET'
 export type CronTarget = { kind: 'command'; command: string[] } | { kind: 'http'; method: CronHttpMethod; path: string }
 export type CronSource = 'ui' | 'berth.json' | 'vercel.json'
-export type CronPausedReason = '' | 'capability_disabled' | 'disabled' | 'no_deployment' | 'stateful_volumes' | 'no_port'
+export type CronPausedReason = '' | 'capability_disabled' | 'disabled' | 'no_deployment' | 'stateful_volumes' | 'no_port' | 'service_paused'
 export type CronRunStatus = 'queued' | 'running' | 'recovering' | 'result_unknown' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'skipped'
 export type CronTrigger = 'schedule' | 'catchup' | 'manual'
 

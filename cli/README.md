@@ -76,7 +76,7 @@ Commands are `berth <group> <verb> [flags]`. `berth help` lists the groups and `
 |---|---|
 | `org` | organization, quota, members, invitations, audit log, notifications, backup target, default release policy (`release-policy`, `-set`, `-delete`), releases waiting for approval (`approvals`) |
 | `project`, `environment`, `preview`, `template` | projects and their settings, project release policy (`release-policy`, `-set`, `-delete`), environments, fork approval, resume, share links, compose and template imports |
-| `service` | create, update (every service field as a flag, `--autoscale` JSON for autoscaling), `scale` (saves replicas, CPU or memory), `scale-now` (applies a replica count to the running service without a redeploy), `scale-events`, delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode |
+| `service` | create, update (every service field as a flag, `--autoscale` JSON for autoscaling), `scale` (saves replicas, CPU or memory), `scale-now` (applies a replica count to the running service without a redeploy), `scale-events`, `pause` and `resume` (stop a service everywhere without deleting anything, and start it again), delete, readiness `check`, instances, `terminal` (shell in a running instance, by `--instance` or the newest healthy one of `--service`), metrics, links, backups, preview database mode |
 | `deployment`, `logs` | queue (`deploy`, `--wait` follows the build to its outcome), list, inspect, roll back (`--wait` too), cancel, `approvals`, `approve` and `reject` for releases held by a release policy, build `log`, `watch` a deployment, stream container logs |
 | `variable`, `config` | environment variables (hidden by default, `reveal` with `secrets:reveal`), configuration documents and versions |
 | `org-variable` | organization variables inherited by services (`set`, `update`, `delete` print the services to redeploy; `affected`; `reveal` with `secrets:reveal`); `variable inherited` shows what a service inherits |
@@ -100,6 +100,8 @@ berth projects --table
 berth variable set --env env_example --key API_KEY --value-file ./api-key.txt
 berth service scale --service svc_example --replicas 2 --memory 1024
 berth service scale-now --service svc_example --replicas 4
+berth service pause --service svc_example
+berth service resume --service svc_example
 berth service update --service svc_example --autoscale '{"min":2,"max":6,"cpu_percent":70}'
 berth deployment approve --deployment dep_example --comment "checked the diff"
 berth cron create --project prj_example --service svc_example --name nightly --schedule "0 3 * * *" --command node,scripts/cleanup.js
@@ -113,6 +115,12 @@ berth node drain --node node_example
 `deploy` queues a build and prints the deployment JSON. With `--wait` (also on `deployment rollback`) it writes the build log to stderr until the deployment reaches a final status, prints the final deployment JSON and exits non-zero unless it went live; a dropped stream is reopened and the log continues where it stopped; Ctrl-C stops following, not the deployment. `--ref` selects a commit SHA (7 to 40 lowercase hexadecimal characters); branch and tag names must be resolved to a SHA first. `--mode redeploy` reuses the live image and cannot be combined with `--ref`.
 
 Flags map one to one onto the route's JSON fields; bodies that are easier to write as a file take `--data-file FILE` (`-` for stdin), on which body flags are merged. Boolean flags are sent only when given (`--enabled`, `--enabled=false`), so a PATCH changes nothing you did not name. Lists take comma-separated values; JSON-valued flags (`--protection`, `--document`, `--items`, `--cors`, `--headers`) take a JSON literal. A secret value can usually be read from a file instead of the command line: `--value-file` (variables), `--token-file`/`--key-secret-file` (`https provider-set`, `platform https-provider-set`); `-` reads stdin. `--token`/`--token-file` and `--key-secret`/`--key-secret-file` are exclusive.
+
+### Pause and resume
+
+`service pause` stops a service's containers in every environment (production and previews) and keeps them stopped. Nothing is deleted: settings, variables, domains, volumes, backups and deployment history stay, and its hostnames answer `503 SERVICE_PAUSED`. It prints the service and what was stopped (`containers_stopped`, `containers_queued`, `deployments_cancelled`). While a service is paused, `deploy`, `service scale-now` and `deployment rollback` are refused with `409 service_paused`; pushes, previews, cron jobs and autoscaling do not start it.
+
+`service resume` clears the pause and queues one deployment (trigger `resume`) per active environment the service ran in, from the image of its last live deployment, without a rebuild. It prints the service and those deployments; follow one with `berth deployment watch --deployment ID`. Resuming a service that is not paused is a `409`. Both commands need the `deploy` scope and the member role, and both are available over MCP through `berth_write`.
 
 ### Scaling and release controls
 

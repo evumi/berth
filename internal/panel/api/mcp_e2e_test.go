@@ -364,3 +364,59 @@ func TestMCPHighRiskAudit(t *testing.T) {
 		}
 	}
 }
+
+// Pause and resume are catalog commands, so both MCP surfaces reach them through berth_write
+// with the caller's own scopes; a paused service's refusals come back with their code.
+func TestMCPPauseAndResume(t *testing.T) {
+	e := newMCPEnv(t, mcp.Settings{})
+	w := e.w
+	p := &fakePauser{st: e.h.db}
+	e.h.s.d.Pauser = p
+	stored := func() *core.Service {
+		t.Helper()
+		svc, err := e.h.db.Org(w.orgA).Service(context.Background(), w.svc)
+		must(t, err)
+		return svc
+	}
+	args := map[string]any{"org": w.orgA, "service": w.svc}
+
+	// Without the deploy scope nothing is paused.
+	ro, _ := mintGrantToken(t, e.h, e.userID, store.OAuthResourceMCP, []string{w.orgA}, []string{oauth.ScopeAccountRead, oauth.ScopeServicesRead})
+	if _, text, isErr := callTool(t, e.connect(t, ro, ""), "berth_write", map[string]any{"command": "service pause", "args": args}); !isErr || !strings.Contains(text, oauth.ScopeDeploy) {
+		t.Fatalf("pause without the deploy scope: %s", text)
+	}
+	if len(p.snapshot()) != 0 || stored().Paused {
+		t.Fatal("a call without the scope reached the orchestrator")
+	}
+
+	tok, _ := mintGrantToken(t, e.h, e.userID, store.OAuthResourceMCP, []string{w.orgA}, []string{oauth.ScopeAccountRead, oauth.ScopeServicesRead, oauth.ScopeDeploy})
+	s := e.connect(t, tok, "")
+	if _, text, isErr := callTool(t, s, "berth_search", map[string]any{"query": "pause service"}); isErr || !strings.Contains(text, `"service pause"`) {
+		t.Fatalf("search: %.400s", text)
+	}
+	if _, text, isErr := callTool(t, s, "berth_read", map[string]any{"command": "service pause", "args": args}); !isErr || !strings.Contains(text, "berth_write") {
+		t.Fatalf("pause through berth_read: %s", text)
+	}
+	if _, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "service pause", "args": args}); isErr || !strings.Contains(text, `"paused":true`) {
+		t.Fatalf("pause: %s", text)
+	}
+	if !stored().Paused {
+		t.Fatal("not paused in the store")
+	}
+	if _, text, isErr := callTool(t, s, "berth_read", map[string]any{"command": "service get", "args": args}); isErr || !strings.Contains(text, `"paused":true`) {
+		t.Fatalf("service get: %s", text)
+	}
+	scale := map[string]any{"org": w.orgA, "service": w.svc, "replicas": 2}
+	if _, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "service scale-now", "args": scale}); !isErr || !strings.Contains(text, "service_paused") {
+		t.Fatalf("scale while paused: %s", text)
+	}
+	if _, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "service resume", "args": args}); isErr || !strings.Contains(text, `"paused":false`) || !strings.Contains(text, `"trigger":"resume"`) {
+		t.Fatalf("resume: %s", text)
+	}
+	if stored().Paused {
+		t.Fatal("still paused in the store")
+	}
+	if _, text, isErr := callTool(t, s, "berth_write", map[string]any{"command": "service resume", "args": args}); !isErr || !strings.Contains(text, "not paused") {
+		t.Fatalf("second resume: %s", text)
+	}
+}

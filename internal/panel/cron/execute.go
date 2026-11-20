@@ -106,6 +106,8 @@ func (m *Manager) watch(ctx context.Context, a *activeRun, os store.OrgStore) {
 		why := ""
 		if svc, err := os.Service(ctx, a.service); errors.Is(err, core.ErrNotFound) || err == nil && svc.Deleting {
 			why = "the service was deleted"
+		} else if err == nil && svc.Paused {
+			why = "the service was paused"
 		} else if env, err := os.Environment(ctx, a.env); errors.Is(err, core.ErrNotFound) || err == nil && env.Status != core.EnvActive {
 			why = "the environment was closed or put to sleep"
 		}

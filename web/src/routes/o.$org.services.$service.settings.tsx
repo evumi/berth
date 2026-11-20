@@ -20,6 +20,7 @@ import { useT } from '@/i18n'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceDeleteImpact } from '@/components/delete-impact'
+import { ServicePauseCard } from '@/components/service-pause'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindSettings, kindFields, kindPatch } from '@/components/service-kind'
 import { Button } from '@/components/ui/button'
@@ -513,6 +514,7 @@ function SettingsTab() {
 
       {canWrite && (
         <ServiceSettingsPanel tab="danger" current={tab}>
+          <ServicePauseCard org={org} svc={svc} />
           <SettingsCard
             danger
             icon={<Trash2 />}

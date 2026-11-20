@@ -15,6 +15,7 @@ import { FrozenBanner, ReleaseNotice, releaseToast, useReleaseGate } from '@/com
 import { useServiceEnv } from '@/components/service-ctx'
 import { PreviewBanner, envLabel, pullRequestUrl } from '@/components/preview'
 import { DeployStatusBadge } from '@/components/common'
+import { ResumeServiceButton } from '@/components/service-pause'
 import { SourceIcon, SourceLine } from '@/components/source'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
@@ -127,7 +128,7 @@ function ServiceLayout() {
           <div className="flex min-w-0 flex-col gap-1">
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
               <h1 className="min-w-0 truncate text-3xl font-medium tracking-[-0.02em] text-title max-sm:text-2xl">{svc.name}</h1>
-              <DeployStatusBadge runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
+              <DeployStatusBadge paused={svc.paused} runtimeStatus={st?.runtime_status} status={envStatusKey(st)} />
             </div>
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-description">
               <SourceLine source={svc.source} className="text-sm text-description [&_svg]:size-3.5" />
@@ -184,6 +185,8 @@ function ServiceLayout() {
                   {w.openWorkspace}
                 </Link>
               </Button>
+            ) : can(role, 'member') && svc.paused ? (
+              <ResumeServiceButton org={org} svc={svc} />
             ) : can(role, 'member') && (
               <Button variant="primary" loading={deploy.isPending && !overrideOpen} onClick={() => (gate.owner && gate.frozen ? setOverrideOpen(true) : deploy.mutate(undefined))} disabled={env.status === 'pending_approval'}>
                 {!deploy.isPending && <Rocket />}

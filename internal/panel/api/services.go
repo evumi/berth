@@ -202,7 +202,8 @@ func (ps *projectSummaries) summary(ctx context.Context, svc *core.Service, e *c
 				st.Instances++
 			}
 		}
-		if svc.Port > 0 && st.Instances < svc.ReplicasIn(e.Kind) {
+		// A paused service runs nothing on purpose: that is not a degraded runtime.
+		if svc.Port > 0 && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -278,7 +279,8 @@ func (s *server) envSummary(ctx context.Context, os store.OrgStore, svc *core.Se
 				st.Instances++
 			}
 		}
-		if svc.Port > 0 && st.Instances < svc.ReplicasIn(e.Kind) {
+		// A paused service runs nothing on purpose: that is not a degraded runtime.
+		if svc.Port > 0 && !svc.Paused && st.Instances < svc.ReplicasIn(e.Kind) {
 			st.RuntimeStatus = "degraded"
 			if st.Instances == 0 {
 				st.RuntimeStatus = "unhealthy"
@@ -321,6 +323,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 	// cannot subscribe to someone else's repository.
 	svc.ID, svc.OrgID, svc.ProjectID, svc.CreatedAt = "", os.OrgID(), p.ID, s.now()
 	svc.Integration = "" // set by templates or an owner, never by this request
+	svc.Paused, svc.PausedAt = false, time.Time{}
 	if svc.Source.Type == core.SourceWorker {
 		s.writeError(w, r, invalid("source.type", "create a Worker through the project's worker endpoint"))
 		return
@@ -448,6 +451,9 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		next.Source = *probe.Source
 	}
 	next.ID, next.OrgID, next.ProjectID, next.CreatedAt, next.Slug = cur.ID, cur.OrgID, cur.ProjectID, cur.CreatedAt, cur.Slug
+	// The pause is set by its own endpoints only (pause.go); the store ignores it here, so the
+	// response must not echo one from the body either.
+	next.Paused, next.PausedAt = cur.Paused, cur.PausedAt
 	if (cur.Source.Type == core.SourceWorker) != (next.Source.Type == core.SourceWorker) {
 		s.writeError(w, r, invalid("source.type", "Worker service type cannot be changed"))
 		return

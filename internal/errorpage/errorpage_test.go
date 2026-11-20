@@ -19,6 +19,7 @@ func TestWrite(t *testing.T) {
 		{"html default", NotFound, "", http.StatusNotFound, "text/html; charset=utf-8"},
 		{"html for browser", UpstreamError, "text/html,application/json", http.StatusBadGateway, "text/html; charset=utf-8"},
 		{"json when preferred", PreviewSleeping, "application/json", http.StatusServiceUnavailable, "application/json"},
+		{"paused 503", ServicePaused, "", http.StatusServiceUnavailable, "text/html; charset=utf-8"},
 		{"protected 401", PreviewProtected, "", http.StatusUnauthorized, "text/html; charset=utf-8"},
 		{"timeout 504", UpstreamTimeout, "", http.StatusGatewayTimeout, "text/html; charset=utf-8"},
 	}

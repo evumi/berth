@@ -73,7 +73,7 @@ func TestEveryReachableCommandHasScopeAndHints(t *testing.T) {
 	if reachable < 200 {
 		t.Fatalf("only %d commands reachable", reachable)
 	}
-	for _, name := range []string{"deployment rollback", "deployment cancel", "variable set", "variable delete", "service delete", "project delete", "domain remove", "org-variable set"} {
+	for _, name := range []string{"deployment rollback", "deployment cancel", "variable set", "variable delete", "service delete", "service pause", "project delete", "domain remove", "org-variable set"} {
 		if c, _ := catalog.Lookup(name); !c.Destructive {
 			t.Errorf("%s must be marked destructive", name)
 		}
@@ -137,7 +137,7 @@ func TestIssueSurfaceIsReachable(t *testing.T) {
 	remote := &server{opts: Options{Surface: SurfaceRemote}}
 	for _, name := range []string{
 		"whoami", "org get", "org update", "project list", "project get", "project create", "project update", "project delete",
-		"service list", "service get", "service create", "service update", "service delete", "service metrics", "service http-metrics",
+		"service list", "service get", "service create", "service update", "service delete", "service pause", "service resume", "service metrics", "service http-metrics",
 		"deployment create", "deployment list", "deployment get", "deployment rollback", "deployment cancel", "deployment log",
 		"logs", "service log-search", "service log-context",
 		"variable list", "variable set", "variable delete", "org-variable list", "org-variable set", "org-variable delete",

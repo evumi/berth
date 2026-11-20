@@ -76,7 +76,8 @@ func replicatedClusters(ctx context.Context, o *Orchestrator, live []core.Instan
 			}
 			continue
 		}
-		if svc.Deleting || !databases.Replicated(svc) || svc.Source.DatabaseKind != kind {
+		// A paused cluster is stopped on purpose: no member is promoted in the primary's place.
+		if svc.Deleting || svc.Paused || !databases.Replicated(svc) || svc.Source.DatabaseKind != kind {
 			continue
 		}
 		out = append(out, redisTarget{os: os, svc: svc, env: i.EnvironmentID, any: i})

@@ -38,6 +38,8 @@ const (
 	PausedNoDeploy   = "no_deployment"
 	PausedStateful   = "stateful_volumes"
 	PausedNoPort     = "no_port"
+	// PausedService: a member paused the job's service; nothing of it runs anywhere.
+	PausedService = "service_paused"
 )
 
 // Error is a refusal safe to show; the API maps it as it is.

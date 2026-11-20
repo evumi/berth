@@ -46,6 +46,8 @@ var serviceCases = []specCase{
 	{spec: "service scale-events", args: []string{"service", "scale-events", "--org", "org_1", "--service", "svc_1", "--limit", "20"}, method: "GET", uri: svc + "/scale-events?limit=20"},
 	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--autoscale", `{"min":2,"max":6,"cpu_percent":70}`}, method: "PATCH", uri: svc, body: `{"autoscale":{"min":2,"max":6,"cpu_percent":70}}`},
 	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--autoscale", "null"}, method: "PATCH", uri: svc, body: `{"autoscale":null}`},
+	{spec: "service pause", args: []string{"service", "pause", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/pause"},
+	{spec: "service resume", args: []string{"service", "resume", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/resume"},
 	{spec: "service delete", args: []string{"service", "delete", "--org", "org_1", "--service", "svc_1"}, method: "DELETE", uri: svc},
 	{spec: "service check", args: []string{"service", "check", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/check"},
 	{spec: "service production", args: []string{"service", "production", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/production"},

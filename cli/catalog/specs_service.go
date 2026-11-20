@@ -28,6 +28,8 @@ var serviceSpecs = []*spec{
 		body: []field{field{flag: "replicas", key: "replicas", usage: "Replicas, 1-20", kind: KindInt, required: true}, str("env", "environment_id", "Production environment ID (default production; a preview is refused with 422)")}},
 	{name: "service scale-events", use: "Replica count history, newest first, with the decisions that were blocked", method: "GET", path: svcP + "/scale-events", scope: "services:read",
 		query: []qparam{q("limit", "limit", "1-200 (default 50)")}},
+	{name: "service pause", use: "Stop a service in every environment and keep it stopped; settings, variables, domains, volumes and history stay", method: "POST", path: svcP + "/pause", scope: "deploy"},
+	{name: "service resume", use: "Start a paused service again from the image of its last live deployment (no rebuild)", method: "POST", path: svcP + "/resume", scope: "deploy"},
 	{name: "service delete", use: "Delete a service with everything it runs and stores", method: "DELETE", path: svcP, scope: "services:write"},
 	{name: "service check", use: "Zero-downtime readiness hints", method: "GET", path: svcP + "/check", scope: "services:read"},
 	{name: "service production", use: "Production status", method: "GET", path: svcP + "/production", scope: "services:read"},
