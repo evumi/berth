@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -25,6 +27,16 @@ type resumeResp struct {
 	Service serviceOut `json:"service"`
 	// Deployments queued to start the service again (one per active environment it ran in).
 	Deployments []core.Deployment `json:"deployments"`
+	// NotStarted are the environments whose restart could not be queued: the service is
+	// resumed, but it stays stopped there until someone deploys it.
+	NotStarted []deploy.ResumeFailure `json:"not_started"`
+}
+
+// resumeFollowUp makes up for what a pause skipped (previews.Manager): the service is started
+// in the previews opened meanwhile, and a push made meanwhile is deployed. A Previews
+// dependency without it does neither.
+type resumeFollowUp interface {
+	ServiceResumed(ctx context.Context, orgID, serviceID string, pausedAt time.Time, createdBy string) (int, error)
 }
 
 // pauseService is POST /orgs/{org}/services/{service}/pause (member): stop the service in
@@ -81,10 +93,22 @@ func (s *server) resumeService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	pausedAt := svc.PausedAt
 	svc, deps, err := s.d.Pauser.ResumeService(ctx, os.OrgID(), svc.ID, s.user(r).ID)
+	// Resumed, with some environments left stopped: still a success, and the response says which.
+	notStarted := []deploy.ResumeFailure{}
+	if inc, ok := errors.AsType[*deploy.ResumeIncomplete](err); ok && svc != nil {
+		notStarted, err = inc.Environments, nil
+	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	if p, ok := s.d.Previews.(resumeFollowUp); ok {
+		// The service is resumed either way; what could not be queued here is in the log.
+		if _, err := p.ServiceResumed(ctx, os.OrgID(), svc.ID, pausedAt, s.user(r).ID); err != nil {
+			s.log.WarnContext(ctx, "follow up on a resumed service", "service", svc.ID, "err", err)
+		}
 	}
 	ids := make([]string, 0, len(deps))
 	for _, d := range deps {
@@ -93,6 +117,14 @@ func (s *server) resumeService(w http.ResponseWriter, r *http.Request) {
 	if deps == nil {
 		deps = []core.Deployment{}
 	}
-	s.audit(r, os, "service.resume", "service:"+svc.ID, map[string]any{"name": svc.Name, "deployments": ids})
-	writeJSON(w, http.StatusOK, resumeResp{Service: outService(svc), Deployments: deps})
+	meta := map[string]any{"name": svc.Name, "deployments": ids}
+	if len(notStarted) > 0 {
+		stopped := make([]string, 0, len(notStarted))
+		for _, e := range notStarted {
+			stopped = append(stopped, e.EnvironmentID)
+		}
+		meta["not_started"] = stopped
+	}
+	s.audit(r, os, "service.resume", "service:"+svc.ID, meta)
+	writeJSON(w, http.StatusOK, resumeResp{Service: outService(svc), Deployments: deps, NotStarted: notStarted})
 }

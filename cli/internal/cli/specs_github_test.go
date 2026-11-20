@@ -22,6 +22,9 @@ var githubCases = []specCase{
 	{spec: "https request", args: []string{"https", "request", "--org", "org_1", "--provider", "prov_1", "--names", "a.example.com,b.example.com"}, method: "POST", uri: org + "/https/certificates", body: `{"provider_id":"prov_1","names":["a.example.com","b.example.com"]}`},
 	{spec: "https request", args: []string{"https", "request", "--org", "org_1", "--names", "a.example.com", "--project", "prj_1"}, method: "POST", uri: org + "/https/certificates", body: `{"names":["a.example.com"],"project_id":"prj_1"}`},
 	{spec: "https retry", args: []string{"https", "retry", "--org", "org_1", "--certificate", "cert_1"}, method: "POST", uri: org + "/https/certificates/cert_1/retry"},
+	{spec: "https certificate-provider", args: []string{"https", "certificate-provider", "--org", "org_1", "--certificate", "cert_1", "--provider", "prov_2"}, method: "PUT", uri: org + "/https/certificates/cert_1/provider", body: `{"provider_id":"prov_2"}`},
+	{spec: "https provider-delete", args: []string{"https", "provider-delete", "--org", "org_1", "--provider", "prov_1"}, method: "DELETE", uri: org + "/https/providers/prov_1"},
+	{spec: "https provider-delete", args: []string{"https", "provider-delete", "--org", "org_1", "--provider", "prov_1", "--replace-with", "prov_2"}, method: "DELETE", uri: org + "/https/providers/prov_1?replace_with=prov_2"},
 
 	// ---- deprecated: per-project alias ----
 	{spec: "https project-status", args: []string{"https", "project-status", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: prj + "/https"},

@@ -10,6 +10,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 // pausedPage is what a paused service's router rewrites to.
@@ -414,4 +415,106 @@ func TestResumeThatQueuesNothingStaysPaused(t *testing.T) {
 	if ds, _ := os.Deployments(ctx, "svc_app", pr, 10); len(ds) != 0 {
 		t.Fatalf("preview deployments: %+v", ds)
 	}
+}
+
+// Pause, resume and the paused sweep of one service take turns: a resume that arrives while
+// a pause still stops containers is refused, and the sweep never cancels what a resume queued.
+func TestPauseAndResumeTakeTurns(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	e.service("svc_app", nil)
+	e.wait(e.queue("svc_app", nil).ID, core.DeployLive)
+	e.settle()
+
+	done, ok := e.o.pauseExclusive("svc_app")
+	if !ok {
+		t.Fatal("first turn refused")
+	}
+	if _, _, err := e.o.PauseService(ctx, e.org, "svc_app"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("pause during another turn = %v, want conflict", err)
+	}
+	// Another organization learns nothing about the service, busy or not.
+	if _, _, err := e.o.PauseService(ctx, "org_other", "svc_app"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("cross-org pause during a turn = %v, want not found", err)
+	}
+	if e.svcRow("svc_app").Paused {
+		t.Fatal("a refused pause marked the service")
+	}
+	done()
+	if _, _, err := e.o.PauseService(ctx, e.org, "svc_app"); err != nil {
+		t.Fatal(err)
+	}
+
+	done, _ = e.o.pauseExclusive("svc_app")
+	if _, _, err := e.o.ResumeService(ctx, e.org, "svc_app", "usr1"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("resume during another turn = %v, want conflict", err)
+	}
+	if _, _, err := e.o.ResumeService(ctx, "org_other", "svc_app", "usr1"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("cross-org resume during a turn = %v, want not found", err)
+	}
+	if !e.svcRow("svc_app").Paused {
+		t.Fatal("a refused resume cleared the pause")
+	}
+	done()
+
+	// The sweep had the service on its list as paused; by its turn the resume is done.
+	_, ds, err := e.o.ResumeService(ctx, e.org, "svc_app", "usr1")
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("resume: %+v %v", ds, err)
+	}
+	e.o.sweepPausedService(ctx, e.org, "svc_app")
+	e.resumed(ds)
+	if len(e.runningContainers()) != 1 {
+		t.Fatalf("containers after the resume: %v", e.runningContainers())
+	}
+}
+
+// refusingStore fails CreateDeployment in one environment.
+type refusingStore struct {
+	store.Store
+	env string
+}
+type refusingOrg struct {
+	store.OrgStore
+	env string
+}
+
+func (s *refusingStore) Org(id string) store.OrgStore {
+	return &refusingOrg{OrgStore: s.Store.Org(id), env: s.env}
+}
+func (o *refusingOrg) CreateDeployment(ctx context.Context, d *core.Deployment) error {
+	if d.EnvironmentID == o.env {
+		return errors.New("no space left on device")
+	}
+	return o.OrgStore.CreateDeployment(ctx, d)
+}
+
+// A resume that starts some environments and not others says which stayed stopped.
+func TestResumeReportsEnvironmentsItCouldNotStart(t *testing.T) {
+	e := newTestEnv(t, 1)
+	ctx := context.Background()
+	pr := e.openPreview("env_pr1")
+	e.service("svc_app", nil)
+	e.wait(e.queue("svc_app", nil).ID, core.DeployLive)
+	e.wait(e.queueIn("svc_app", pr).ID, core.DeployLive)
+	e.settle()
+	if _, _, err := e.o.PauseService(ctx, e.org, "svc_app"); err != nil {
+		t.Fatal(err)
+	}
+	e.stop()
+	e.st = &refusingStore{Store: e.st, env: e.env}
+	e.start()
+
+	svc, ds, err := e.o.ResumeService(ctx, e.org, "svc_app", "usr1")
+	var incomplete *ResumeIncomplete
+	if !errors.As(err, &incomplete) {
+		t.Fatalf("resume = %v, want *ResumeIncomplete", err)
+	}
+	if len(incomplete.Environments) != 1 || incomplete.Environments[0].EnvironmentID != e.env || incomplete.Environments[0].Name == "" {
+		t.Fatalf("not started: %+v", incomplete.Environments)
+	}
+	if svc == nil || svc.Paused || len(ds) != 1 || ds[0].EnvironmentID != pr {
+		t.Fatalf("resume: %+v %+v", svc, ds)
+	}
+	e.resumed(ds)
 }

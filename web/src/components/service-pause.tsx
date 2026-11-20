@@ -15,12 +15,12 @@ import { toast } from '@/components/ui/feedback'
 export function useServicePause(org: string, svc: Service) {
   const t = useT()
   const qc = useQueryClient()
-  const done = (next: Service, message: string) => {
+  const done = (next: Service, message: string, tone?: 'warn') => {
     qc.setQueryData(qk.service(org, svc.id), next)
     // The service key prefixes its deployments, instances and status queries.
     void qc.invalidateQueries({ queryKey: qk.service(org, svc.id) })
     void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
-    toast(message)
+    toast(message, tone)
   }
   const pause = useMutation({
     mutationFn: () => api.pauseService(org, svc.id),
@@ -29,7 +29,8 @@ export function useServicePause(org: string, svc: Service) {
   })
   const resume = useMutation({
     mutationFn: () => api.resumeService(org, svc.id),
-    onSuccess: (r) => done(r.service, t.settings.resumeOk),
+    // Resumed, but some environments could not be started: say which, they need a deployment.
+    onSuccess: (r) => (r.not_started?.length ? done(r.service, t.settings.resumePartial(r.not_started.map((e) => e.name).join(', ')), 'warn') : done(r.service, t.settings.resumeOk)),
     onError: (e) => toastError(t, e),
   })
   return { pause, resume }

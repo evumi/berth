@@ -149,7 +149,11 @@ type Manager struct {
 	verifier *domainVerifier
 	checker  *DomainDNSChecker
 
-	syncMu    sync.Mutex
+	syncMu sync.Mutex
+	// bindMu orders deleting a platform provider (write) against binding a request to a
+	// provider (read). Without it a request validated just before the delete is saved
+	// pointing at a provider that is gone. Only this process writes these rows.
+	bindMu    sync.RWMutex
 	mu        sync.Mutex
 	orders    []time.Time
 	orgOrders map[string][]time.Time // first issuances per org in the last hour

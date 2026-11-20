@@ -40,6 +40,10 @@ var githubSpecs = []*spec{
 			return nil
 		}},
 	{name: "https retry", use: "Retry a failed certificate request", method: "POST", path: orgP + "/https/certificates/{certificate}/retry", scope: "org:admin"},
+	{name: "https certificate-provider", use: "Change the DNS provider that renews a certificate; an issued certificate keeps serving", method: "PUT", path: orgP + "/https/certificates/{certificate}/provider", scope: "org:admin",
+		body: []field{req("provider", "provider_id", "DNS provider ID")}},
+	{name: "https provider-delete", use: "Delete an organization DNS provider (409 provider_in_use without --replace-with while certificates use it)", method: "DELETE", path: orgP + "/https/providers/{provider}", scope: "org:admin",
+		query: []qparam{q("replace-with", "replace_with", "Provider ID that takes over this provider's certificates")}},
 
 	// ---- deprecated: per-project alias of the organization configuration above ----
 	{name: "https project-status", use: "Deprecated: project-filtered view of the organization's HTTPS config; use `https get`", method: "GET", path: projP + "/https", scope: "projects:read"},

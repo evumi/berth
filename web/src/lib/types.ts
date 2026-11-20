@@ -315,6 +315,8 @@ export interface ServicePauseResult {
 export interface ServiceResumeResult {
   service: Service
   deployments: Deployment[]
+  /** Environments whose restart could not be queued: resumed, but still stopped there. */
+  not_started: { environment_id: string; name: string }[]
 }
 
 /** Automatic replica scaling (docs: autoscaling). At least one target is set. */

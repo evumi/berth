@@ -37,7 +37,9 @@ cannot be established.
   network details, see Backups), `no_provider_for_zone` 422 and `ambiguous_provider` 422 (with
   `candidates: [provider_id]`; automatic DNS provider matching, see Organization HTTPS
   certificates), `shared_name_not_owned` 422 (a shared platform DNS provider used for a name
-  outside the organization's own domains, same section), `certificate_pending` 409 (a
+  outside the organization's own domains, same section), `provider_in_use` 409 and
+  `provider_shared_in_use` 409 (deleting a DNS provider that certificates still renew
+  through, same section), `certificate_pending` 409 (a
   certificate the request depends on has not been issued yet) and `publicly_trusted` 404
   (there is no CA file to download for a publicly trusted certificate; see Database connection
   and external access), `reauth_required` 403 (the session must re-authenticate before changing
@@ -604,7 +606,7 @@ stay as they are. Any service the API lists can be paused, databases and their r
 | Method | Path | Body / notes |
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/pause` | member (scope `deploy`): no body → 200 `{service, containers_stopped, containers_queued, deployments_cancelled}`. `service` is the service with `paused: true` and `paused_at`. Queued and running deployments of the service are cancelled first (a running one ends `failed` with "The service was paused, so nothing is built or started for it."), then its instances leave the routes and are stopped with the service's `stop_grace_seconds`. `containers_queued` counts containers on a node that could not be reached; they are removed when it reconnects. Pausing a paused service is accepted and stops whatever still runs of it |
-| POST | `/orgs/{org}/services/{service}/resume` | member (scope `deploy`): no body → 200 `{service, deployments}`. Clears the pause and queues one deployment (`trigger: resume`) in every `active` environment where the service has a live deployment: that deployment's image starts again with the configuration saved now; nothing is rebuilt. `deployments` is empty for a service that was never deployed (it is simply deployable again). A sleeping preview gets none: its own wake starts the service. If no environment can be queued (an error), the service stays paused |
+| POST | `/orgs/{org}/services/{service}/resume` | member (scope `deploy`): no body → 200 `{service, deployments, not_started}`. Clears the pause and queues one deployment (`trigger: resume`) in every `active` environment where the service has a live deployment: that deployment's image starts again with the configuration saved now; nothing is rebuilt. `deployments` is empty for a service that was never deployed (it is simply deployable again). A sleeping preview gets none: its own wake starts the service. If no environment can be queued (an error), the service stays paused; if only some cannot, the service is resumed and `not_started: [{environment_id, name}]` (always present, usually empty) names the environments left stopped, which need a deployment. Two things the pause skipped are then made up for, with ordinary deployments that are not in `deployments`: an active preview opened during the pause gets the service (`trigger: pr`, the pull request's commit), and a push to the service's branch made during the pause is deployed to production (`trigger: push`; it supersedes the restart there unless that already runs, and a release freeze still holds it). 409 `conflict` while a pause of the same service is still stopping containers |
 
 `GET` of a service and the service list carry `paused` (bool, always present) and `paused_at`
 (time, only while paused). `PATCH` and create ignore both in a body. A paused service's
@@ -615,8 +617,8 @@ While a service is paused:
 - `POST .../deployments`, `POST .../scale`, a rollback, a promotion and the deploy webhook answer
   **409 `service_paused`** ("the service is paused; resume it first"). Settings, variables and
   domains can still be edited; they apply when it is resumed.
-- A push to its branch is not deployed (the commit is not queued for later), previews do not
-  start it, and autoscaling, node failover, container recovery, node drain and moves off a node
+- A push to its branch is not deployed (the newest one is when the service is resumed),
+  previews do not start it (resuming starts it in those opened meanwhile), and autoscaling, node failover, container recovery, node drain and moves off a node
   skip it. Its cron jobs report `paused_reason: "service_paused"`, and a run in progress is
   cancelled.
 - The hostnames of a public service answer 503 with `X-Berth-Error: SERVICE_PAUSED` and the
@@ -3255,8 +3257,10 @@ provider is shared by every project in the organization.
 | GET | `/` | member (`projects:read`): the organization's view. Below. |
 | PUT | `/providers` | owner (`org:admin`): `{id?,name,kind,token?,key_id?,key_secret?,ttl?,propagation_timeout?}`. `kind`: cloudflare/alidns/tencentcloud/baiducloud. Token for Cloudflare; paired key fields for AliDNS/DNSPod/Baidu. `ttl` (challenge TXT only, 300-86400 s, default 300) and `propagation_timeout` (30-300 s, default 120; the whole order has a 10-minute budget) are Baidu-only, sealed with the keys, and require the key pair (alone they are 400). On a key rotation, an omitted setting keeps its stored value. Omit credentials when editing to preserve them; kind cannot change. |
 | POST | `/providers/{provider}/test` | owner; bounded read-only token/zone-list check, no TXT creation. Does not prove DNS write permission. A platform provider shared into this organization is visible but not testable here (404; only the platform itself tests it). |
-| POST | `/certificates` | owner: `{provider_id?,names:[],project_id?}`, max 20 unique names, max 200 requests/organization. `provider_id` is optional: omitted, the organization's own providers and any providers the platform has shared into it are matched by DNS zone, longest suffix wins; no match is `422 no_provider_for_zone` (names the zone); more than one match is `422 ambiguous_provider` with `candidates: [provider_id]`, for the client to offer a choice. Using a shared platform provider additionally requires the name to be (or be covered by a wildcard of) a domain already added to one of the organization's services; otherwise `422 shared_name_not_owned` (a platform token proves the platform's control of the zone, not this tenant's right to any name in it). `project_id` only tags the request for display (which project page requested it); it does not affect matching or permissions. Existing same-provider names are skipped; a pending/failed request may be rebound by resubmitting with another provider, an in-progress/issued one is 409. |
+| POST | `/certificates` | owner: `{provider_id?,names:[],project_id?}`, max 20 unique names, max 200 requests/organization. `provider_id` is optional: omitted, the organization's own providers and any providers the platform has shared into it are matched by DNS zone, longest suffix wins; no match is `422 no_provider_for_zone` (names the zone); more than one match is `422 ambiguous_provider` with `candidates: [provider_id]`, for the client to offer a choice. Using a shared platform provider additionally requires the name to be (or be covered by a wildcard of) a domain already added to one of the organization's services; otherwise `422 shared_name_not_owned` (a platform token proves the platform's control of the zone, not this tenant's right to any name in it). `project_id` only tags the request for display (which project page requested it); it does not affect matching or permissions. Existing same-provider names are skipped; a pending/failed request may be rebound by resubmitting with another provider, an in-progress/issued one is 409 (move it with PUT `/certificates/{certificate}/provider`). |
 | POST | `/certificates/{certificate}/retry` | owner; failed request only, clears its local backoff while retaining global order limits. |
+| PUT | `/certificates/{certificate}/provider` | owner: `{provider_id}` → the view. Changes which provider renews this certificate, for a zone that moved to another DNS host. An `issued`/`deploying` certificate keeps its status and keeps serving, no new order is placed, and its next renewal uses the new provider; a `failed`/`pending` request is queued again at once (`pending`, backoff cleared). The provider follows the same rules as a new request: the organization's own, or a platform provider shared into it for a name the organization owns (else 404, or `422 shared_name_not_owned`). 409 `conflict` while the certificate is `issuing` (the order in flight keeps its credentials). The same provider is a no-op. Audited `certificate.provider_changed`. |
+| DELETE | `/providers/{provider}` | owner: optional query `replace_with=<provider_id>` → the view. Deletes one of the organization's own providers and its sealed credentials; a platform provider shared into the organization is 404 here. While certificate requests still use it: `409 provider_in_use` without `replace_with`; with it, those requests move to the replacement in the same write (same rules as the PUT above, 409 `conflict` if one is `issuing`) and then the provider is deleted. `422 invalid`, `field: replace_with`, when the replacement is the provider itself or not available here. Audited `dns_provider.deleted` with `{certificates, replaced_by?}`. |
 
 `GET /` response:
 
@@ -3364,10 +3368,18 @@ environment ID and mode before dispatch; no SQL, row values, credentials or engi
 ### Platform preview HTTPS
 
 Platform-admin-only `/platform/https` exposes the same GET, PUT `/providers`, POST
-`/providers/{provider}/test`, POST `/certificates`, and POST
-`/certificates/{certificate}/retry` actions as organization HTTPS above. It additionally
-exposes PUT `/default-provider` with `{provider_id}` (empty disables automatic new requests)
-and PUT `/db-certificate` (below). The GET response includes `scope: "platform"`,
+`/providers/{provider}/test`, POST `/certificates`, POST
+`/certificates/{certificate}/retry`, PUT `/certificates/{certificate}/provider` and DELETE
+`/providers/{provider}` actions as organization HTTPS above. It additionally
+exposes PUT `/default-provider` with `{provider_id, rebind_certificates?}` (an empty
+`provider_id` disables automatic new requests) and PUT `/db-certificate` (below). Changing
+the default provider alone only affects new requests; with `rebind_certificates: true` the
+requests on the previous default provider move to the new one in the same write, as PUT
+`/certificates/{certificate}/provider` does for one (409 `conflict` if one is `issuing`).
+Deleting the default provider needs `replace_with` (else `409 provider_in_use`), and the
+replacement becomes the default. A provider that organizations' certificates still renew
+through, by sharing, cannot be deleted even with a replacement: `409
+provider_shared_in_use` until those organizations move their certificates. The GET response includes `scope: "platform"`,
 `base_domain`, `default_provider_id` and `db_certificate` (below); its `providers` are the
 platform's own only (nothing is "shared into" the platform) but each one's `shared_org_ids`
 is included, unlike an organization's view of its own providers. Organization/project

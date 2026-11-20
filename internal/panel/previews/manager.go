@@ -353,57 +353,14 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 	}
 	n, domains := 0, false
 	for i := range svcs {
-		svc := &svcs[i]
-		if svc.Platform != "" {
-			continue // Platform resources have an independent capability lifecycle
-		}
-		if svc.Paused {
-			continue // paused in every environment; resuming it starts it here too
-		}
-		if _, shared, err := databases.SharedPreview(ctx, os, svc); err != nil {
+		queued, created, err := m.deployPreviewService(ctx, os, org, env, &svcs[i], repoID, rebuild, createdBy)
+		if err != nil {
 			return n, err
-		} else if shared {
-			continue // runs once in the project's preview resource scope, reached through the gateway
-		}
-		ofPR := OfPR(svc, repoID)
-		d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}
-		msg := "Deployment queued for pull request #" + strconv.Itoa(env.PRNumber)
-		if !(rebuild && ofPR) {
-			busy, err := running(ctx, os, svc.ID, env.ID)
-			if err != nil {
-				return n, err
-			}
-			if busy {
-				continue
-			}
-			src, err := lastImage(ctx, os, svc.ID, env.ID)
-			if err != nil {
-				return n, err
-			}
-			// Workers are published explicitly. A Git preview may only restore a
-			// Worker already published in this environment, never publish its draft.
-			if src == nil && (svc.Source.Type == core.SourceWorker || (env.PRNumber == 0 && repoID == 0 && env.HeadSHA == "")) {
-				continue
-			}
-			if src != nil {
-				d.Trigger, d.RollbackOf, d.CommitSHA, d.CommitMessage = "wake", src.ID, src.CommitSHA, src.CommitMessage
-				msg = "Starting the preview again from the image of deployment " + src.ID
-			}
-		}
-		note, err := PinDeployment(ctx, os, env, svc, d, m.d.Branches)
-		if err != nil {
-			return n, fmt.Errorf("%s: %w", svc.Slug, err)
-		}
-		msg += note
-		created, err := m.ensureDomain(ctx, os, org, svc, env)
-		if err != nil {
-			return n, fmt.Errorf("domain for %s: %w", svc.Slug, err)
 		}
 		domains = domains || created
-		if err := m.enqueue(ctx, os, d, msg+"."); err != nil {
-			return n, err
+		if queued {
+			n++
 		}
-		n++
 	}
 	if domains {
 		m.routesChanged(ctx)
@@ -412,6 +369,61 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 		m.kick()
 	}
 	return n, nil
+}
+
+// deployPreviewService is deployPreview for one service: queued reports a deployment was
+// queued, domain that the service got its generated domain (the caller refreshes the routes
+// and kicks the queue).
+func (m *Manager) deployPreviewService(ctx context.Context, os store.OrgStore, org *core.Org, env *core.Environment, svc *core.Service, repoID int64, rebuild bool, createdBy string) (queued, domain bool, err error) {
+	if svc.Platform != "" {
+		return false, false, nil // Platform resources have an independent capability lifecycle
+	}
+	if svc.Paused {
+		return false, false, nil // paused in every environment; ServiceResumed starts it here
+	}
+	if _, shared, err := databases.SharedPreview(ctx, os, svc); err != nil {
+		return false, false, err
+	} else if shared {
+		return false, false, nil // runs once in the project's preview resource scope, reached through the gateway
+	}
+	ofPR := OfPR(svc, repoID)
+	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}
+	msg := "Deployment queued for pull request #" + strconv.Itoa(env.PRNumber)
+	if !(rebuild && ofPR) {
+		busy, err := running(ctx, os, svc.ID, env.ID)
+		if err != nil {
+			return false, false, err
+		}
+		if busy {
+			return false, false, nil
+		}
+		src, err := lastImage(ctx, os, svc.ID, env.ID)
+		if err != nil {
+			return false, false, err
+		}
+		// Workers are published explicitly. A Git preview may only restore a
+		// Worker already published in this environment, never publish its draft.
+		if src == nil && (svc.Source.Type == core.SourceWorker || (env.PRNumber == 0 && repoID == 0 && env.HeadSHA == "")) {
+			return false, false, nil
+		}
+		if src != nil {
+			d.Trigger, d.RollbackOf, d.CommitSHA, d.CommitMessage = "wake", src.ID, src.CommitSHA, src.CommitMessage
+			msg = "Starting the preview again from the image of deployment " + src.ID
+		}
+	}
+	note, err := PinDeployment(ctx, os, env, svc, d, m.d.Branches)
+	if err != nil {
+		return false, false, fmt.Errorf("%s: %w", svc.Slug, err)
+	}
+	msg += note
+	domain, err = m.ensureDomain(ctx, os, org, svc, env)
+	if err != nil {
+		return false, false, fmt.Errorf("domain for %s: %w", svc.Slug, err)
+	}
+	if err := m.enqueue(ctx, os, d, msg+"."); err != nil {
+		return false, domain, err
+	}
+	return true, domain, nil
 }
 
 // running reports whether a service has instances up, or a deployment on its way, in env.

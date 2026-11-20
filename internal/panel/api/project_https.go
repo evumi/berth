@@ -35,6 +35,15 @@ type sharedProviderManager interface {
 	SharedProviders(context.Context, string) ([]store.DNSProvider, error)
 }
 
+// httpsProviderChanger moves certificates between DNS providers and deletes providers. It is
+// separate from projectHTTPSManager so a Certs dependency without it answers 503 on these
+// routes only.
+type httpsProviderChanger interface {
+	SetCertificateProvider(ctx context.Context, org, id, provider string) error
+	DeleteDNSProvider(ctx context.Context, org, id, replacement string) (int, error)
+	SwitchPlatformDNSProvider(ctx context.Context, id string, rebind bool) (int, error)
+}
+
 func (s *server) httpsProject(w http.ResponseWriter, r *http.Request) (*store.HTTPSConfig, bool, string) {
 	var c *store.HTTPSConfig
 	var err error
@@ -344,6 +353,83 @@ func (s *server) retryProjectCertificate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := s.auditHTTPS(r, "certificate.retried", "certificate:"+chi.URLParam(r, "certificate"), map[string]any{}); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.getHTTPSView(w, r)
+}
+
+// setCertificateProvider changes which DNS provider renews one certificate request. The
+// certificate id and the provider are both resolved in the caller's scope.
+func (s *server) setCertificateProvider(w http.ResponseWriter, r *http.Request) {
+	c, ok, org := s.httpsProject(w, r)
+	if !ok {
+		return
+	}
+	id := chi.URLParam(r, "certificate")
+	if !ownsHTTPSRequest(c, id) {
+		s.writeError(w, r, notFound("certificate"))
+		return
+	}
+	var body struct {
+		ProviderID string `json:"provider_id"`
+	}
+	if err := decode(w, r, &body, 4096); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if body.ProviderID == "" {
+		s.writeError(w, r, invalid("provider_id", "required"))
+		return
+	}
+	m, ok := s.d.Certs.(httpsProviderChanger)
+	if !ok {
+		s.writeError(w, r, unavailable("certificate providers"))
+		return
+	}
+	if err := m.SetCertificateProvider(r.Context(), org, id, body.ProviderID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.auditHTTPS(r, "certificate.provider_changed", "certificate:"+id, map[string]any{"provider_id": body.ProviderID}); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.getHTTPSView(w, r)
+}
+
+// deleteDNSProvider removes one of the scope's own providers. A platform provider shared into
+// an organization is not the organization's to delete, so it is "not found" there.
+func (s *server) deleteDNSProvider(w http.ResponseWriter, r *http.Request) {
+	c, ok, org := s.httpsProject(w, r)
+	if !ok {
+		return
+	}
+	id := chi.URLParam(r, "provider")
+	if !ownsHTTPSProvider(c, id) {
+		s.writeError(w, r, notFound("provider"))
+		return
+	}
+	m, ok := s.d.Certs.(httpsProviderChanger)
+	if !ok {
+		s.writeError(w, r, unavailable("certificate providers"))
+		return
+	}
+	replacement := r.URL.Query().Get("replace_with")
+	moved, err := m.DeleteDNSProvider(r.Context(), org, id, replacement)
+	if err != nil {
+		// The only invalid input this call takes is the replacement.
+		if errors.Is(err, core.ErrInvalid) {
+			err = invalid("replace_with", "not another DNS provider available here")
+		}
+		s.writeError(w, r, err)
+		return
+	}
+	meta := map[string]any{"certificates": moved}
+	if replacement != "" {
+		meta["replaced_by"] = replacement
+	}
+	if err := s.auditHTTPS(r, "dns_provider.deleted", "dns_provider:"+id, meta); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

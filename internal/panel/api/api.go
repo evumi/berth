@@ -430,6 +430,8 @@ func (s *server) routes() http.Handler {
 				r.Post("/providers/{provider}/test", s.testDNSProvider)
 				r.Post("/certificates", s.requestCertificates)
 				r.Post("/certificates/{certificate}/retry", s.retryProjectCertificate)
+				r.Put("/certificates/{certificate}/provider", s.setCertificateProvider)
+				r.Delete("/providers/{provider}", s.deleteDNSProvider)
 			})
 
 			r.Route("/platform/orgs", func(r chi.Router) {
@@ -533,6 +535,8 @@ func (s *server) routes() http.Handler {
 					r.With(owner).Post("/providers/{provider}/test", s.testDNSProvider)
 					r.With(owner).Post("/certificates", s.requestCertificates)
 					r.With(owner).Post("/certificates/{certificate}/retry", s.retryProjectCertificate)
+					r.With(owner).Put("/certificates/{certificate}/provider", s.setCertificateProvider)
+					r.With(owner).Delete("/providers/{provider}", s.deleteDNSProvider)
 				})
 
 				r.With(member).Patch("/projects/{project}", s.patchProjectP1)

@@ -169,6 +169,8 @@ export type ErrorCode =
   | 'no_provider_for_zone'
   | 'ambiguous_provider'
   | 'shared_name_not_owned'
+  | 'provider_in_use'
+  | 'provider_shared_in_use'
   | 'certificate_pending'
   | 'publicly_trusted'
   | 'analytics_in_use'
@@ -195,6 +197,8 @@ const KNOWN_CODES = new Set<string>([
   'no_provider_for_zone',
   'ambiguous_provider',
   'shared_name_not_owned',
+  'provider_in_use',
+  'provider_shared_in_use',
   'certificate_pending',
   'publicly_trusted',
   'analytics_in_use',
@@ -430,7 +434,7 @@ export const api = {
   revokeInvitation: (org: string, invitation: string) => request<void>(`${o(org)}/invitations/${id(invitation)}`, {method: 'DELETE'}),
   inspectInvitation: (body: {org: string; token: string}) => request<InvitationInfo>('/auth/invitations/inspect', {method: 'POST', body}),
   acceptInvitation: (body: {org: string; token: string; name: string; password: string}) => request<{org_id: string}>('/auth/invitations/accept', {method: 'POST', body}),
- setPlatformDefaultDNSProvider:(provider_id:string)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id}}),
+ setPlatformDefaultDNSProvider:(provider_id:string,rebind_certificates?:boolean)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id,...(rebind_certificates?{rebind_certificates:true}:{})}}),
  browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
  queryDatabase: (org:string,service:string,environment:string,body:DatabaseQueryInput,signal?:AbortSignal)=>request<DatabaseQueryResult>(`${o(org)}/services/${id(service)}/query`,{method:'POST',query:{environment},body,signal}),
   // Organization-level HTTPS (new)
@@ -438,12 +442,16 @@ export const api = {
   saveOrgDNSProvider: (org: string, body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; ttl?: number; propagation_timeout?: number }) => request<ProjectHTTPS>(`${o(org)}/https/providers`, { method: 'PUT', body }),
   testOrgDNSProvider: (org: string, id: string) => request<{ok: boolean}>(`${o(org)}/https/providers/${id}/test`, { method: 'POST' }),
   requestOrgCertificates: (org: string, provider_id: string | undefined, names: string[], project_id?: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates`, { method: 'POST', body: { provider_id, names, project_id } }),
+  setOrgCertificateProvider: (org: string, id: string, provider_id: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates/${id}/provider`, { method: 'PUT', body: { provider_id } }),
+  deleteOrgDNSProvider: (org: string, id: string, replaceWith?: string) => request<ProjectHTTPS>(`${o(org)}/https/providers/${id}${replaceWith ? `?replace_with=${encodeURIComponent(replaceWith)}` : ''}`, { method: 'DELETE' }),
   retryOrgCertificate: (org: string, id: string) => request<ProjectHTTPS>(`${o(org)}/https/certificates/${id}/retry`, { method: 'POST' }),
   // Platform-level HTTPS
   projectHTTPS: (org: string, project: string) => request<ProjectHTTPS>(`${httpsPath(org,project)}`),
   certificateRecords: () => request<List<CertificateRecord>>('/platform/https/records'),
   setPlatformDNSProvider: (body: { id?: string; name: string; kind?: string; token?: string; key_id?: string; key_secret?: string; ttl?: number; propagation_timeout?: number; shared_org_ids?: string[] }) => request<ProjectHTTPS>('/platform/https/providers', { method: 'PUT', body }),
   testPlatformDNSProvider: (id: string) => request<{ok: boolean}>(`/platform/https/providers/${id}/test`, { method: 'POST' }),
+  setPlatformCertificateProvider: (id: string, provider_id: string) => request<ProjectHTTPS>(`/platform/https/certificates/${id}/provider`, { method: 'PUT', body: { provider_id } }),
+  deletePlatformDNSProvider: (id: string, replaceWith?: string) => request<ProjectHTTPS>(`/platform/https/providers/${id}${replaceWith ? `?replace_with=${encodeURIComponent(replaceWith)}` : ''}`, { method: 'DELETE' }),
   setPlatformDBCertificate: (enabled: boolean) => request<{ enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off' }>('/platform/https/db-certificate', { method: 'PUT', body: { enabled } }),
   platformOrgs: () => request<PlatformOrgsList>('/platform/orgs'),
   // Legacy project-level HTTPS (deprecated)

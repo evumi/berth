@@ -5334,8 +5334,23 @@ deployment.
   recorded node), the configuration saved now, no build. `IsRelease` is false for it, so release
   policies and freezes never hold a resume. Sleeping previews get nothing: their wake starts
   every service that does not run, and `deployPreview` skips paused ones. An environment that
-  cannot be queued is logged and does not hold back the others; when none can, the mark is put
-  back and the resume fails, so a service is never left resumed with nothing started.
+  cannot be queued is logged and does not hold back the others: the caller gets the service,
+  the queued deployments and a `*ResumeIncomplete` naming the environments left stopped (the
+  API's `not_started`). When none can, the mark is put back and the resume fails, so a service
+  is never left resumed with nothing started.
+- **Turns.** Pause, resume and the sweep of one service exclude each other
+  (`Orchestrator.pauseExclusive`): a pause or a resume that arrives during another answers
+  `ErrConflict`, and the sweep skips the service and re-reads the mark once it has the turn.
+  Otherwise a resume landing while a pause or the sweep still stops containers would have its
+  new deployments cancelled by them.
+- **After a resume** the API calls `previews.Manager.ServiceResumed` with the time the service
+  had been paused. Previews opened during the pause never got the service (`deployPreview`
+  skips it), so it is deployed there now, as `deployPreview` would have, one service only.
+  `Push` skipped the service too but still recorded the branch's push head: when that push is
+  newer than the pause and production has no deployment of its commit, it is queued as an
+  ordinary push deployment (release freeze and audit as in `Push`). It supersedes the queued
+  restart, unless that one already runs and it rolls out over it. A push from before the
+  pause is left alone, so a rollback made then stays.
 - **Automation.** Everything that starts containers on its own skips a paused service where it
   skips a deleted one or a sleeping preview: container recovery, runtime-health restarts (no
   live instance is left to check), node failover, drain and moves off a node, service node
@@ -5357,8 +5372,9 @@ deployment.
   of the error codes the CLI and the MCP tools show with its message. The application SDKs
   have no management API and are unchanged.
 - **Not covered.** A pause is per service, not per environment. Platform services (the project
-  Valkey, D2, object storage) cannot be paused: they follow their capability. A push made while
-  the service was paused is not deployed on resume; the resumed version is the last live one.
+  Valkey, D2, object storage) cannot be paused: they follow their capability. A service
+  with no saved branch (it follows the repository's default branch) is not caught up with a
+  push made during its pause: only a push event carries that branch's name.
   The quota still counts the service (configured limits, not running containers).
 
 ## Release controls

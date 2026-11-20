@@ -485,24 +485,38 @@ func (m *Manager) checkSharedNameOwned(ctx context.Context, org, name string, sh
 	if !shared {
 		return nil // org's own provider, no restrictions
 	}
+	owned, err := m.ownedNames(ctx, org)
+	if err != nil {
+		return err
+	}
+	return owned(name)
+}
 
+// ownedNames loads org's custom domains once and returns the check a shared provider needs:
+// the name is one of them, or a wildcard covering one. Callers with several names reuse it.
+func (m *Manager) ownedNames(ctx context.Context, org string) (func(name string) error, error) {
 	// OrgStore.Domains(ctx, serviceID, environmentID) requires a service id and filters
 	// service_id = serviceID; it has no "all services" mode, so it cannot list every domain
 	// the org owns. Go through the system-wide listing instead and filter by OrgID here
 	// (same pattern as Manager.Sync, which also needs every domain regardless of service).
 	all, err := m.st.System().AllDomains(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var hosts []string
 	for _, d := range all {
-		if d.OrgID != org || d.Generated {
-			continue
-		}
-		if name == d.Hostname || core.CertificateCovers(name, d.Hostname) {
-			return nil // org owns this domain
+		if d.OrgID == org && !d.Generated {
+			hosts = append(hosts, d.Hostname)
 		}
 	}
-	return ErrSharedNameNotOwned{Name: name}
+	return func(name string) error {
+		for _, h := range hosts {
+			if name == h || core.CertificateCovers(name, h) {
+				return nil
+			}
+		}
+		return ErrSharedNameNotOwned{Name: name}
+	}, nil
 }
 
 func (m *Manager) RequestCertificates(ctx context.Context, org, provider string, names []string) error {
@@ -513,6 +527,8 @@ func (m *Manager) RequestCertificatesWithProject(ctx context.Context, org, proje
 	if len(names) == 0 || len(names) > 20 {
 		return core.ErrInvalid
 	}
+	m.bindMu.RLock()
+	defer m.bindMu.RUnlock()
 	unique := []string{}
 	seen := map[string]bool{}
 	for _, raw := range names {
@@ -617,6 +633,8 @@ func (m *Manager) RequestCertificatesWithProject(ctx context.Context, org, proje
 	return err
 }
 func (m *Manager) RetryCertificate(ctx context.Context, org, id string) error {
+	m.bindMu.RLock()
+	defer m.bindMu.RUnlock()
 	err := m.mutateHTTPS(ctx, org, func(c *store.HTTPSConfig) error {
 		for i := range c.Requests {
 			r := &c.Requests[i]

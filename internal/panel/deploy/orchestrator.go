@@ -267,6 +267,7 @@ type Orchestrator struct {
 	runCtx     context.Context
 	active     map[string]*activeRun    // service|env -> the running deployment
 	held       map[string]int           // "svc|env", "svc|" or "|env": a stop is in progress, no run starts
+	pausing    map[string]bool          // service ids with a pause, a resume or a paused sweep in progress
 	bcast      chan struct{}            // closed and replaced on every Kick
 	inflight   map[string]bool          // instance ids being created or drained
 	cleanup    map[string][]cleanupItem // node -> queued removals (cleanup.go), mirrored in the store

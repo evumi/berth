@@ -794,7 +794,7 @@ on('POST', '/orgs/:org/services/:s/resume', (m) => {
       const live = latest(s.id, e.id).find((d) => d.status === 'live')
       return live ? [createDeployment(s, e.id, 'resume', live)] : []
     })
-  return json(200, { service: s, deployments })
+  return json(200, { service: s, deployments, not_started: [] })
 })
 on('GET', '/orgs/:org/services/:s/check', (m) => {
   const s = F.services.find((x) => x.id === m[2])
@@ -3927,6 +3927,41 @@ function resolveCertProvider(orgId: string, visible: import('@/lib/types').DNSPr
   }
   return { ok: true as const, providerId: provider.id }
 }
+/** Moves one certificate to another provider (PUT .../certificates/{id}/provider): issued/deploying keep serving, failed/pending re-queue. */
+function moveCertificate(c: import('@/lib/types').ProjectHTTPS['certificates'][number], providerId: string) {
+  if (c.status === 'issuing') return err(409, 'conflict', 'The certificate is being issued; try again shortly')
+  c.provider_id = providerId
+  if (c.status === 'failed' || c.status === 'pending') {
+    c.status = 'pending'
+    c.error = ''
+    c.retry_at = '0001-01-01T00:00:00Z'
+    httpsStarted.set(c.id, Date.now())
+  }
+  c.updated_at = new Date().toISOString()
+  return undefined
+}
+/** DELETE .../providers/{id}[?replace_with=]; `visible` is what the scope may pick as a replacement. */
+function deleteProvider(state: import('@/lib/types').ProjectHTTPS, platform: boolean, id: string, replaceWith: string | null, visible: import('@/lib/types').DNSProvider[]) {
+  const idx = state.providers.findIndex((p) => p.id === id)
+  if (idx < 0) return err(404, 'not_found', 'Provider not found')
+  const used = state.certificates.filter((c) => c.provider_id === id)
+  const isDefault = state.default_provider_id === id
+  if (platform) {
+    for (const [key, other] of httpsStore) {
+      if (key !== 'platform' && other.certificates.some((c) => c.provider_id === id)) return err(409, 'provider_shared_in_use', 'Organizations still renew through this provider')
+    }
+  }
+  if (!replaceWith) {
+    if (used.length || isDefault) return err(409, 'provider_in_use', 'Certificates still use this provider')
+  } else {
+    if (replaceWith === id || !visible.some((p) => p.id === replaceWith)) return err(422, 'invalid', 'Invalid replacement provider', 'replace_with')
+    if (used.some((c) => c.status === 'issuing')) return err(409, 'conflict', 'A certificate is being issued; try again shortly')
+    for (const c of used) moveCertificate(c, replaceWith)
+    if (isDefault) state.default_provider_id = replaceWith
+  }
+  state.providers.splice(idx, 1)
+  return undefined
+}
 function orgView(orgId: string) {
   const state = httpsState(orgId)
   const visible = orgVisibleProviders(orgId)
@@ -4030,6 +4065,25 @@ on('POST', '/orgs/:org/https/certificates/:certificate/retry', (m) => {
   const orgId = m[1]!
   const state = httpsState(orgId)
   const failed = retryCertificate(state, m[2]!)
+  if (failed) return failed
+  return json(200, orgView(orgId))
+})
+
+on('PUT', '/orgs/:org/https/certificates/:certificate/provider', (m, b) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  const c = httpsState(orgId).certificates.find((x) => x.id === m[2])
+  if (!c) return err(404, 'not_found', 'Certificate request not found')
+  if (!orgVisibleProviders(orgId).some((p) => p.id === b?.provider_id)) return err(404, 'not_found', 'DNS provider not found')
+  const failed = moveCertificate(c, b.provider_id)
+  if (failed) return failed
+  return json(200, orgView(orgId))
+})
+on('DELETE', '/orgs/:org/https/providers/:provider', (m, _b, url) => {
+  if (roleOverride !== 'owner') return err(403, 'forbidden', 'Owner required')
+  const orgId = m[1]!
+  const state = httpsState(orgId)
+  const failed = deleteProvider(state, false, m[2]!, url.searchParams.get('replace_with'), orgVisibleProviders(orgId))
   if (failed) return failed
   return json(200, orgView(orgId))
 })
@@ -4207,6 +4261,23 @@ on('POST', '/platform/https/certificates/:certificate/retry', (m) => {
   if (failed) return failed
   return json(200, platformHTTPSState())
 })
+on('PUT', '/platform/https/certificates/:certificate/provider', (m, b) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const state = httpsState('platform')
+  const c = state.certificates.find((x) => x.id === m[1])
+  if (!c) return err(404, 'not_found', 'Certificate request not found')
+  if (!state.providers.some((p) => p.id === b?.provider_id)) return err(404, 'not_found', 'DNS provider not found')
+  const failed = moveCertificate(c, b.provider_id)
+  if (failed) return failed
+  return json(200, platformHTTPSState())
+})
+on('DELETE', '/platform/https/providers/:provider', (m, _b, url) => {
+  if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
+  const state = httpsState('platform')
+  const failed = deleteProvider(state, true, m[1]!, url.searchParams.get('replace_with'), state.providers)
+  if (failed) return failed
+  return json(200, platformHTTPSState())
+})
 on('PUT', '/platform/https/db-certificate', (_m, b) => {
   if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
   platformDBCertState.enabled = !!b?.enabled
@@ -4216,6 +4287,12 @@ on('PUT', '/platform/https/db-certificate', (_m, b) => {
 on('PUT', '/platform/https/default-provider', (_m, b) => {
   if (!platformAdmin) return err(403, 'forbidden', 'Platform admin required')
   const state = httpsState('platform')
+  const prev = state.default_provider_id
+  if (b.rebind_certificates && prev && b.provider_id && prev !== b.provider_id) {
+    const moving = state.certificates.filter((c) => c.provider_id === prev)
+    if (moving.some((c) => c.status === 'issuing')) return err(409, 'conflict', 'A certificate is being issued; try again shortly')
+    for (const c of moving) moveCertificate(c, b.provider_id)
+  }
   state.default_provider_id = b.provider_id
   return json(200, platformHTTPSState())
 })

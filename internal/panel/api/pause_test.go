@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,8 @@ type fakePauser struct {
 	st    store.Store
 	mu    sync.Mutex
 	calls []string // "pause org svc", "resume org svc by"
+	// notStarted makes the next resume report these environments as left stopped.
+	notStarted []deploy.ResumeFailure
 }
 
 func (f *fakePauser) PauseService(ctx context.Context, orgID, serviceID string) (*core.Service, *deploy.PauseReport, error) {
@@ -47,7 +50,69 @@ func (f *fakePauser) ResumeService(ctx context.Context, orgID, serviceID, by str
 		return nil, nil, err
 	}
 	svc, err := os.Service(ctx, serviceID)
+	if err == nil && len(f.notStarted) > 0 {
+		err = &deploy.ResumeIncomplete{Environments: f.notStarted}
+	}
 	return svc, []core.Deployment{{ID: "dep_resume", ServiceID: serviceID, Trigger: core.TriggerResume, Status: core.DeployQueued}}, err
+}
+
+// fakeFollowUp is the previews manager's part of a resume; it embeds the real dependency so
+// the other preview routes keep working.
+type fakeFollowUp struct {
+	Previews
+	mu    sync.Mutex
+	calls []string // "org svc by", with the pause time it was given
+	at    []time.Time
+}
+
+func (f *fakeFollowUp) ServiceResumed(_ context.Context, orgID, serviceID string, pausedAt time.Time, by string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls, f.at = append(f.calls, orgID+" "+serviceID+" "+by), append(f.at, pausedAt)
+	return 0, nil
+}
+
+// A resume that leaves environments stopped is still a 200: the response and the audit record
+// name them, and the previews manager is told when the service had been paused.
+func TestResumeReportsWhatDidNotStart(t *testing.T) {
+	sw := newScaleWorld(t)
+	p := &fakePauser{st: sw.h.db}
+	follow := &fakeFollowUp{Previews: sw.h.s.d.Previews}
+	sw.h.s.d.Pauser, sw.h.s.d.Previews = p, follow
+	id := sw.newSvc(t, "half-resumed", nil)
+	sw.member.must(200, "POST", sw.o+"/services/"+id+"/pause", nil, nil)
+	pausedAt := sw.stored(t, id).PausedAt
+
+	var out struct {
+		Service     core.Service           `json:"service"`
+		Deployments []core.Deployment      `json:"deployments"`
+		NotStarted  []deploy.ResumeFailure `json:"not_started"`
+	}
+	p.notStarted = []deploy.ResumeFailure{{EnvironmentID: "env_x", Name: "production"}}
+	r := sw.member.must(200, "POST", sw.o+"/services/"+id+"/resume", nil, &out)
+	if out.Service.Paused || len(out.Deployments) != 1 || len(out.NotStarted) != 1 || out.NotStarted[0].Name != "production" {
+		t.Fatalf("resume response: %s", r.body)
+	}
+	if len(follow.calls) != 1 || follow.calls[0] != sw.w.orgA+" "+id+" "+sw.w.member || !follow.at[0].Equal(pausedAt) || pausedAt.IsZero() {
+		t.Fatalf("follow-up calls: %v %v (paused at %v)", follow.calls, follow.at, pausedAt)
+	}
+	log, err := sw.h.db.Org(sw.w.orgA).AuditLog(context.Background(), 50, store.AuditCursor{})
+	must(t, err)
+	found := false
+	for _, e := range log {
+		found = found || e.Action == "service.resume" && strings.Contains(e.Meta, "env_x")
+	}
+	if !found {
+		t.Fatal("the audit record does not name the environment left stopped")
+	}
+
+	// Nothing left stopped: the field is an empty list, never null.
+	p.notStarted = nil
+	sw.member.must(200, "POST", sw.o+"/services/"+id+"/pause", nil, nil)
+	r = sw.member.must(200, "POST", sw.o+"/services/"+id+"/resume", nil, nil)
+	if !strings.Contains(string(r.body), `"not_started":[]`) {
+		t.Fatalf("resume response: %s", r.body)
+	}
 }
 
 func (f *fakePauser) snapshot() []string {

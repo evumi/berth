@@ -7,6 +7,7 @@ import { q, qk } from '@/lib/queries'
 import { errorText, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
 import { CertificateRecords } from '@/components/certificate-records'
+import { ConfirmDialog } from '@/components/confirm'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
@@ -18,6 +19,7 @@ import { Switch } from '@/components/ui/menu'
 import { Dot } from '@/components/common'
 import type { DNSProvider, PlatformOrg, ProjectHTTPS } from '@/lib/types'
 
+type Certificate = ProjectHTTPS['certificates'][number]
 type Scope = 'platform' | 'org'
 type Section = 'all' | 'preview' | 'providers' | 'certificates'
 
@@ -56,10 +58,13 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
   const orgName = (id: string) => platformOrgs.data?.items.find((o) => o.id === id)?.name ?? id
   const projectName = (id?: string) => (id ? projects.data?.items.find((p) => p.id === id)?.name ?? id : undefined)
   const [editing, setEditing] = React.useState<DNSProvider | null | undefined>(undefined)
+  const [deleting, setDeleting] = React.useState<DNSProvider | undefined>(undefined), [changing, setChanging] = React.useState<Certificate | undefined>(undefined)
   const [provider, setProvider] = React.useState(''), [names, setNames] = React.useState('')
-  const providerValue = provider || defaultProviderID(data.providers)
+  // A provider picked here and then deleted on this page is no longer a choice.
+  const providerValue = (data.providers.some((p) => p.id === provider) ? provider : '') || defaultProviderID(data.providers)
   const [ambiguous, setAmbiguous] = React.useState<string[] | null>(null)
   const refresh = () => qc.invalidateQueries({ queryKey: platform ? qk.projectHTTPS('', '') : qk.orgHTTPS(org) })
+  const done = (message: string) => { void refresh(); void qc.invalidateQueries({ queryKey: qk.certificateRecords }); toast(message) }
   const test = useMutation({ mutationFn: (id: string) => (platform ? api.testPlatformDNSProvider(id) : api.testOrgDNSProvider(org, id)), onSuccess: () => toast(h.testOK), onError: (e) => toastError(t, e) })
   const nameList = () => names.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
   const submit = useMutation({
@@ -77,6 +82,14 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
   })
   const dbCert = useMutation({ mutationFn: (enabled: boolean) => api.setPlatformDBCertificate(enabled), onSuccess: () => void refresh(), onError: (e) => toastError(t, e) })
   const setDefault = useMutation({ mutationFn: (id: string) => api.setPlatformDefaultDNSProvider(id), onSuccess: () => void refresh(), onError: (e) => toastError(t, e) })
+  const [switchingTo, setSwitchingTo] = React.useState<DNSProvider | undefined>(undefined)
+  const prevDefault = raw.default_provider_id ?? ''
+  const prevCount = prevDefault ? raw.certificates.filter((c) => c.provider_id === prevDefault).length : 0
+  const chooseDefault = (id: string) => {
+    const next = raw.providers.find((p) => p.id === id)
+    if (next && prevDefault && next.id !== prevDefault && prevCount > 0) setSwitchingTo(next)
+    else setDefault.mutate(id)
+  }
   return <>
     {projectId && <Callout><p>{h.projectNotice}</p><Link to="/o/$org/settings/https" params={{ org }} className="mt-2 inline-block rounded-xs text-link underline underline-offset-4">{h.projectNoticeLink}</Link></Callout>}
     {!(platform && section === 'certificates') && !projectId && <p className="text-base text-description">{platform ? h.platformDescription : h.orgDescription}</p>}
@@ -84,8 +97,9 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
     {platform && show('preview') && <Card><CardHeader className={SEC_HEAD} title={h.platformTitle} /><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
       <p className="text-sm text-description">{h.platformHint}</p>
       <p className="break-all text-sm">{h.baseDomain}: {data.base_domain || '—'}</p>
-      <Field htmlFor="https-default-provider" label={h.defaultProvider}><NativeSelect id="https-default-provider" value={data.default_provider_id ?? ''} disabled={setDefault.isPending || !data.base_domain} onChange={(e) => setDefault.mutate(e.target.value)}><option value="">{h.noDefault}</option>{data.providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</NativeSelect></Field>
+      <Field htmlFor="https-default-provider" label={h.defaultProvider}><NativeSelect id="https-default-provider" value={data.default_provider_id ?? ''} disabled={setDefault.isPending || !data.base_domain} onChange={(e) => chooseDefault(e.target.value)}><option value="">{h.noDefault}</option>{data.providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</NativeSelect></Field>
     </CardBody></Card>}
+    {platform && switchingTo && <SwitchDefaultDialog next={switchingTo} prev={raw.providers.find((p) => p.id === prevDefault)} count={prevCount} onClose={() => setSwitchingTo(undefined)} onDone={() => { setSwitchingTo(undefined); done(h.defaultSwitched) }} />}
     {!canWrite && <Callout>{h.owner}</Callout>}
     {show('providers') && !projectId && <Card><CardHeader className={SEC_HEAD} description={h.providerHint}
       actions={canWrite && data.providers.length > 0 && <Button size="sm" onClick={() => setEditing(null)}><Plus />{h.addProvider}</Button>} /><CardBody className={SEC_BODY}>
@@ -97,14 +111,14 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
         : <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="https-providers">{data.providers.map((p) => {
           const shared = p.source === 'platform' && p.shared
           return <li key={p.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5 sm:px-4">
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 basis-full sm:basis-0">
               <p className="flex items-center gap-1.5 break-words text-base font-medium text-title">{p.name}{shared && <Badge tone="outline">{h.shared}</Badge>}</p>
               <p className="flex items-center gap-1.5 text-sm text-description">{providerName(p.kind)}<span aria-hidden>·</span><Dot tone="ok" />{h.configured}</p>
               <p className="mt-1 break-all text-xs text-description">{h.zones}: {p.zones?.length ? p.zones.join(', ') : h.zonesNone}</p>
               {shared && <p className="mt-1 text-xs text-description">{h.sharedHint}</p>}
               {platform && !shared && <p className="mt-1 text-xs text-description">{h.sharedWith}: {p.shared_org_ids?.length ? p.shared_org_ids.map(orgName).join(', ') : h.sharedWithNone}</p>}
             </div>
-            {canWrite && !shared && <div className="flex shrink-0 gap-1"><Button size="sm" variant="ghost" loading={test.isPending && test.variables === p.id} disabled={test.isPending} onClick={() => test.mutate(p.id)}>{h.test}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(p)}>{h.edit}</Button></div>}
+            {canWrite && !shared && <div className="flex shrink-0 gap-1 max-sm:-ml-2"><Button size="sm" variant="ghost" loading={test.isPending && test.variables === p.id} disabled={test.isPending} onClick={() => test.mutate(p.id)}>{h.test}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(p)}>{h.edit}</Button><Button size="sm" variant="ghost" data-testid="https-provider-delete" onClick={() => setDeleting(p)}>{h.deleteProvider}</Button></div>}
           </li>
         })}</ul>}
     </CardBody></Card>}
@@ -114,6 +128,8 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
         <ProviderForm key={editing?.id ?? 'new'} scope={scope} org={org} provider={editing} onClose={() => setEditing(undefined)} onSaved={() => { setEditing(undefined); void refresh() }} />
       </DialogContent>}
     </Dialog>}
+    {canWrite && deleting && <DeleteProviderDialog scope={scope} org={org} provider={deleting} data={raw} onClose={() => setDeleting(undefined)} onDone={() => { setDeleting(undefined); done(h.providerDeleted) }} />}
+    {canWrite && changing && <ChangeProviderDialog scope={scope} org={org} certificate={changing} providers={raw.providers} onClose={() => setChanging(undefined)} onDone={() => { setChanging(undefined); done(h.providerChanged) }} />}
     {canWrite && show('certificates') && <Card><CardHeader className={SEC_HEAD} title={h.batch} /><CardBody className={SEC_BODY}>
       {data.providers.length === 0 ? <p className="font-desc text-sm text-description">{projectId ? h.projectNeedProvider : h.needProvider}</p>
       : <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); submit.mutate(undefined) }}>
@@ -139,7 +155,7 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
     {show('certificates') && data.certificates.length > 0 && <Card><CardHeader className={SEC_HEAD} title={h.list} /><CardBody className={SEC_BODY}>
       <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="https-certificates">
         {data.certificates.map((c) => <li key={c.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5 sm:px-4">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 basis-full sm:basis-0">
             <p className="break-all font-mono text-sm text-title">{c.name}</p>
             <p className="text-xs text-description">
               {!platform && !projectId && c.project_id && <>{h.projectColumn}: {projectName(c.project_id)} · </>}
@@ -148,11 +164,85 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
             {c.error === 'shared_revoked' && <p className="mt-0.5 text-xs text-warning-fg">{h.sharedRevoked}</p>}
           </div>
           <span role="status"><Badge tone={c.status === 'issued' ? 'ok' : c.status === 'failed' ? 'danger' : 'warn'}>{t.certStatus[c.status]}</Badge></span>
+          {canWrite && data.providers.some((p) => p.id !== c.provider_id) && <Button size="sm" variant="ghost" className="shrink-0 max-sm:ml-auto" data-testid="https-certificate-change-provider" disabled={c.status === 'issuing'} onClick={() => setChanging(c)}>{h.changeProvider}</Button>}
         </li>)}
       </ul>
     </CardBody></Card>}
     {!platform && show('certificates') && <Callout><p>{h.recordsNotice}</p>{platformAdmin ? <Link to="/o/$org/settings/platform" params={{ org }} search={{ section: 'certificates' }} className="mt-2 inline-block rounded-xs text-link underline underline-offset-4">{h.recordsLink}</Link> : <p className="mt-1 text-xs text-description">{h.recordsAdmin}</p>}</Callout>}
   </>
+}
+
+/** Second confirmation before a provider and its credentials are deleted. A provider that still
+ * renews certificates (or is the platform default) needs a replacement, which the server applies
+ * in the same request. */
+function DeleteProviderDialog({ scope, org, provider, data, onClose, onDone }: { scope: Scope; org: string; provider: DNSProvider; data: ProjectHTTPS; onClose: () => void; onDone: () => void }) {
+  const t = useT(), h = t.projectHTTPS
+  const platform = scope === 'platform'
+  const [replacement, setReplacement] = React.useState('')
+  const count = data.certificates.filter((c) => c.provider_id === provider.id).length
+  const isDefault = platform && data.default_provider_id === provider.id
+  const inUse = count > 0 || isDefault
+  const others = data.providers.filter((p) => p.id !== provider.id)
+  const remove = useMutation({
+    mutationFn: () => {
+      const replaceWith = inUse ? replacement : undefined
+      return platform ? api.deletePlatformDNSProvider(provider.id, replaceWith) : api.deleteOrgDNSProvider(org, provider.id, replaceWith)
+    },
+    onSuccess: onDone,
+  })
+  return <ConfirmDialog open onOpenChange={(v) => { if (!v) onClose() }} title={h.deleteProviderTitle(provider.name)} body={h.deleteProviderBody} confirmLabel={h.deleteProvider} danger
+    loading={remove.isPending} confirmDisabled={inUse && !replacement} onConfirm={() => remove.mutate()}>
+    <div className="flex flex-col gap-3">
+      {inUse && (others.length === 0
+        ? <Callout tone="warn">{count > 0 ? h.replacementNone(count) : h.replacementNoneDefault}</Callout>
+        : <Field htmlFor="https-provider-replacement" label={h.replacement} hint={h.replacementHint(count, isDefault)}>
+            <NativeSelect id="https-provider-replacement" value={replacement} disabled={remove.isPending} onChange={(e) => setReplacement(e.target.value)}>
+              <option value="">{h.replacementPlaceholder}</option>
+              {others.map((p) => <option key={p.id} value={p.id}>{p.name}{p.source === 'platform' && p.shared ? ` (${h.shared})` : ''}</option>)}
+            </NativeSelect>
+          </Field>)}
+      {remove.error && <Callout tone="danger">{errorText(t, remove.error)}</Callout>}
+    </div>
+  </ConfirmDialog>
+}
+
+/** Switching the default provider while certificates still renew through the old one: offer to move them along. */
+function SwitchDefaultDialog({ next, prev, count, onClose, onDone }: { next: DNSProvider; prev?: DNSProvider; count: number; onClose: () => void; onDone: () => void }) {
+  const t = useT(), h = t.projectHTTPS
+  const [rebind, setRebind] = React.useState(true)
+  const sw = useMutation({ mutationFn: () => api.setPlatformDefaultDNSProvider(next.id, rebind), onSuccess: onDone })
+  return <ConfirmDialog open onOpenChange={(v) => { if (!v) onClose() }} title={h.switchDefaultTitle} body={h.switchDefaultBody(next.name)} loading={sw.isPending} onConfirm={() => sw.mutate()}>
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1">
+        <label className="flex items-center justify-between gap-3 text-base text-title"><span className="min-w-0">{h.rebindCertificates(count, prev?.name ?? '—')}</span><Switch checked={rebind} disabled={sw.isPending} onCheckedChange={setRebind} aria-label={h.rebindCertificates(count, prev?.name ?? '—')} /></label>
+        <p className="text-xs text-description">{h.changeProviderHint}</p>
+      </div>
+      {sw.error && <Callout tone="danger">{errorText(t, sw.error)}</Callout>}
+    </div>
+  </ConfirmDialog>
+}
+
+/** Moves a certificate's renewals to another provider; the issued certificate keeps serving. */
+function ChangeProviderDialog({ scope, org, certificate, providers, onClose, onDone }: { scope: Scope; org: string; certificate: Certificate; providers: DNSProvider[]; onClose: () => void; onDone: () => void }) {
+  const t = useT(), h = t.projectHTTPS
+  const others = providers.filter((p) => p.id !== certificate.provider_id)
+  const [target, setTarget] = React.useState(others[0]?.id ?? '')
+  const change = useMutation({
+    mutationFn: () => (scope === 'platform' ? api.setPlatformCertificateProvider(certificate.id, target) : api.setOrgCertificateProvider(org, certificate.id, target)),
+    onSuccess: onDone,
+  })
+  return <Dialog open onOpenChange={(open) => { if (!open && !change.isPending) onClose() }}>
+    <DialogContent title={h.changeProvider}>
+      <form className="flex flex-col gap-4" onSubmit={(e) => { e.preventDefault(); if (target && !change.isPending) change.mutate() }}>
+        <p className="break-all font-mono text-sm text-title">{certificate.name}</p>
+        <Field htmlFor="https-certificate-provider" label={h.newProviderLabel} hint={h.changeProviderHint}>
+          <NativeSelect id="https-certificate-provider" value={target} onChange={(e) => setTarget(e.target.value)}>{others.map((p) => <option key={p.id} value={p.id}>{p.name}{p.source === 'platform' && p.shared ? ` (${h.shared})` : ''}</option>)}</NativeSelect>
+        </Field>
+        {change.error && <Callout tone="danger">{errorText(t, change.error)}</Callout>}
+        <div className="flex justify-end gap-2 max-sm:[&>*]:flex-1"><Button type="button" disabled={change.isPending} onClick={onClose}>{t.common.cancel}</Button><Button type="submit" variant="primary" loading={change.isPending} disabled={!target}>{t.common.save}</Button></div>
+      </form>
+    </DialogContent>
+  </Dialog>
 }
 
 function DBCertificateCard({ data, enabled, status, reason, error, saving, onToggle }: { data: ProjectHTTPS; enabled: boolean; status: 'issued' | 'pending' | 'failed' | 'off'; reason?: string; error?: string; saving: boolean; onToggle: (v: boolean) => void }) {

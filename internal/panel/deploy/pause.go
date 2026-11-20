@@ -38,6 +38,46 @@ type PauseReport struct {
 	DeploymentsCancelled int `json:"deployments_cancelled"`
 }
 
+// ResumeIncomplete is returned by ResumeService together with the service and the deployments
+// it did queue: the service is resumed, but these environments could not be queued and stay
+// stopped until someone deploys them.
+type ResumeIncomplete struct {
+	Environments []ResumeFailure
+}
+
+// ResumeFailure names an environment a resume could not start. The cause is in the panel log.
+type ResumeFailure struct {
+	EnvironmentID string `json:"environment_id"`
+	Name          string `json:"name"`
+}
+
+func (e *ResumeIncomplete) Error() string {
+	return fmt.Sprintf("the service was resumed, but %d environment(s) could not be started", len(e.Environments))
+}
+
+// errPauseBusy: a pause, a resume or the paused sweep is already working on the service.
+var errPauseBusy = fmt.Errorf("the service is being paused or resumed: %w", core.ErrConflict)
+
+// pauseExclusive makes pause, resume and the paused sweep of one service take turns. Without
+// it a resume that lands while a pause or the sweep is still stopping has its new deployments
+// cancelled by them. ok is false when another one is at work; call done when finished.
+func (o *Orchestrator) pauseExclusive(serviceID string) (done func(), ok bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.pausing[serviceID] {
+		return nil, false
+	}
+	if o.pausing == nil {
+		o.pausing = map[string]bool{}
+	}
+	o.pausing[serviceID] = true
+	return func() {
+		o.mu.Lock()
+		delete(o.pausing, serviceID)
+		o.mu.Unlock()
+	}, true
+}
+
 // Pausable reports why a service cannot be paused ("" when it can).
 func Pausable(svc *core.Service) string {
 	if svc.Platform != "" {
@@ -52,6 +92,16 @@ func (o *Orchestrator) PauseService(ctx context.Context, orgID, serviceID string
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), teardownTimeout)
 	defer cancel()
 	os := o.store.Org(orgID)
+	// The service is loaded through the org before anything is said about it, so another
+	// organization's id is "not found" and never "busy".
+	if _, err := os.Service(ctx, serviceID); err != nil {
+		return nil, nil, err
+	}
+	done, ok := o.pauseExclusive(serviceID)
+	if !ok {
+		return nil, nil, errPauseBusy
+	}
+	defer done()
 	svc, err := os.Service(ctx, serviceID)
 	if err != nil {
 		return nil, nil, err
@@ -117,10 +167,20 @@ func (o *Orchestrator) stopPaused(ctx context.Context, os store.OrgStore, svc *c
 // ResumeService clears the pause and starts the service again where it ran: in every active
 // environment with a live deployment, that deployment's image is deployed as it is. by is the
 // user id. It returns the deployments it queued; none when the service was never deployed
-// (it is then simply deployable again). core.ErrConflict when the service is not paused. When
-// no environment could be queued the service stays paused and the error is returned.
+// (it is then simply deployable again). core.ErrConflict when the service is not paused, or
+// while a pause of it is still stopping containers. When no environment could be queued the
+// service stays paused and the error is returned; when only some could not, the service and
+// the queued deployments come back with a *ResumeIncomplete naming the rest.
 func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by string) (*core.Service, []core.Deployment, error) {
 	os := o.store.Org(orgID)
+	if _, err := os.Service(ctx, serviceID); err != nil {
+		return nil, nil, err
+	}
+	done, ok := o.pauseExclusive(serviceID)
+	if !ok {
+		return nil, nil, errPauseBusy
+	}
+	defer done()
 	svc, err := os.Service(ctx, serviceID)
 	if err != nil {
 		return nil, nil, err
@@ -140,6 +200,7 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 	}
 	var queued []core.Deployment
 	var failed error
+	var stopped []ResumeFailure
 	for _, e := range envs {
 		if e.Status != core.EnvActive {
 			continue // a sleeping or closed preview starts its services itself when it wakes
@@ -163,6 +224,7 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 		// One environment that cannot start does not keep the others stopped.
 		o.log.Warn("resume service: queue the deployment", "service", svc.ID, "environment", e.ID, "err", err)
 		failed = errors.Join(failed, fmt.Errorf("queue the deployment in %s: %w", e.Name, err))
+		stopped = append(stopped, ResumeFailure{EnvironmentID: e.ID, Name: e.Name})
 	}
 	if failed != nil && len(queued) == 0 {
 		// Nothing was started: the service stays paused rather than resumed and stopped.
@@ -176,8 +238,11 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 		o.log.Warn("resume service: routes", "service", svc.ID, "err", err)
 	}
 	o.Kick()
-	o.log.Info("service resumed", "org", orgID, "service", svc.ID, "deployments", len(queued))
+	o.log.Info("service resumed", "org", orgID, "service", svc.ID, "deployments", len(queued), "not_started", len(stopped))
 	svc, err = os.Service(ctx, svc.ID)
+	if err == nil && len(stopped) > 0 {
+		err = &ResumeIncomplete{Environments: stopped}
+	}
 	return svc, queued, err
 }
 
@@ -200,20 +265,26 @@ func (o *Orchestrator) sweepPaused(ctx context.Context, live []core.Instance, no
 		if !running[key{p[0], p[1]}] {
 			continue
 		}
-		o.mu.Lock()
-		busy := o.held[p[1]+"|"] > 0
-		o.mu.Unlock()
-		if busy {
-			continue
-		}
-		os := o.store.Org(p[0])
-		svc, err := os.Service(ctx, p[1])
-		if err != nil || !svc.Paused || svc.Deleting {
-			continue
-		}
-		o.log.Info("stopping what still runs of a paused service", "service", svc.ID)
-		if _, err := o.stopPaused(ctx, os, svc); err != nil {
-			o.log.Warn("stop a paused service", "service", svc.ID, "err", err)
-		}
+		o.sweepPausedService(ctx, p[0], p[1])
+	}
+}
+
+// sweepPausedService stops what runs of one paused service, unless a pause or a resume of it
+// is at work. The service is read after taking the turn: a resume that just finished has
+// cleared the mark, and its deployments must not be cancelled.
+func (o *Orchestrator) sweepPausedService(ctx context.Context, orgID, serviceID string) {
+	done, ok := o.pauseExclusive(serviceID)
+	if !ok {
+		return
+	}
+	defer done()
+	os := o.store.Org(orgID)
+	svc, err := os.Service(ctx, serviceID)
+	if err != nil || !svc.Paused || svc.Deleting {
+		return
+	}
+	o.log.Info("stopping what still runs of a paused service", "service", svc.ID)
+	if _, err := o.stopPaused(ctx, os, svc); err != nil {
+		o.log.Warn("stop a paused service", "service", svc.ID, "err", err)
 	}
 }

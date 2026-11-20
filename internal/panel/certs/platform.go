@@ -61,7 +61,17 @@ func (m *Manager) allowedCertificateName(org, name string) bool {
 }
 
 func (m *Manager) SetPlatformDNSProvider(ctx context.Context, id string) error {
-	err := m.mutateHTTPS(ctx, "", func(c *store.HTTPSConfig) error {
+	_, err := m.SwitchPlatformDNSProvider(ctx, id, false)
+	return err
+}
+
+// SwitchPlatformDNSProvider sets the default provider. With rebind, the requests that used the
+// previous default move to the new one in the same write; otherwise only new requests use it.
+// moved is how many requests changed provider.
+func (m *Manager) SwitchPlatformDNSProvider(ctx context.Context, id string, rebind bool) (moved int, err error) {
+	var requeued []string
+	err = m.mutateHTTPS(ctx, "", func(c *store.HTTPSConfig) error {
+		moved, requeued = 0, nil
 		if id != "" {
 			if m.cfg.BaseDomain == "" {
 				return core.ErrInvalid
@@ -74,13 +84,34 @@ func (m *Manager) SetPlatformDNSProvider(ctx context.Context, id string) error {
 				return core.ErrNotFound
 			}
 		}
+		prev := c.DefaultProviderID
 		c.DefaultProviderID = id
+		if !rebind || id == "" || prev == "" || prev == id {
+			return nil
+		}
+		for i := range c.Requests {
+			r := &c.Requests[i]
+			if r.ProviderID != prev {
+				continue
+			}
+			if r.Status == "issuing" {
+				return core.ErrConflict
+			}
+			if m.rebind(r, id) {
+				requeued = append(requeued, r.ID)
+			}
+			moved++
+		}
 		return nil
 	})
-	if err == nil {
-		m.DomainsChanged()
+	if err != nil {
+		return 0, err
 	}
-	return err
+	for _, rid := range requeued {
+		m.succeeded(rid)
+	}
+	m.DomainsChanged()
+	return moved, nil
 }
 
 // dbCertificateName is the shared database external-access wildcard: *.db.<base>.

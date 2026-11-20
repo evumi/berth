@@ -78,7 +78,7 @@ var platformSpecs = []*spec{
 			str("key-secret", "key_secret", "Key secret (prefer --key-secret-file)"), file("key-secret-file", "_.key-secret-file", "Read the key secret from a file (- for stdin)"),
 			list("shared-orgs", "shared_org_ids", "Organization IDs this provider is shared with, whole-list replace (comma-separated; omit to keep, empty revokes every share)")},
 		before: httpsProviderCredentialFiles},
-	{name: "platform https-default-provider", use: "Select the default DNS provider", method: "PUT", path: "/platform/https/default-provider", scope: "platform:admin", body: []field{req("provider", "provider_id", "Provider ID")}},
+	{name: "platform https-default-provider", use: "Select the default DNS provider", method: "PUT", path: "/platform/https/default-provider", scope: "platform:admin", body: []field{req("provider", "provider_id", "Provider ID"), boolean("rebind-certificates", "rebind_certificates", "Also move the certificates on the previous default provider")}},
 	{name: "platform https-provider-test", use: "Check a provider's credentials", method: "POST", path: "/platform/https/providers/{provider}/test", scope: "platform:admin"},
 	{name: "platform https-request", use: "Request platform certificates", method: "POST", path: "/platform/https/certificates", scope: "platform:admin",
 		body: []field{req("provider", "provider_id", "Provider ID"), req("names", "names", "Hostnames (comma-separated)")},
@@ -89,6 +89,10 @@ var platformSpecs = []*spec{
 			return nil
 		}},
 	{name: "platform https-retry", use: "Retry a failed platform certificate", method: "POST", path: "/platform/https/certificates/{certificate}/retry", scope: "platform:admin"},
+	{name: "platform https-certificate-provider", use: "Change the DNS provider that renews a platform certificate; an issued certificate keeps serving", method: "PUT", path: "/platform/https/certificates/{certificate}/provider", scope: "platform:admin",
+		body: []field{req("provider", "provider_id", "Provider ID")}},
+	{name: "platform https-provider-delete", use: "Delete a platform DNS provider (409 provider_in_use without --replace-with; 409 provider_shared_in_use while organizations use it)", method: "DELETE", path: "/platform/https/providers/{provider}", scope: "platform:admin",
+		query: []qparam{q("replace-with", "replace_with", "Provider ID that takes over this provider's certificates and the default")}},
 	{name: "platform https-db-certificate", use: "Turn the automatic *.db.<base domain> wildcard certificate on or off", method: "PUT", path: "/platform/https/db-certificate", scope: "platform:admin",
 		body: []field{boolean("enabled", "enabled", "true or false")},
 		before: func(in *invocation) error {

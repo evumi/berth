@@ -31,23 +31,40 @@ func (s *server) auditHTTPS(r *http.Request, action, resource string, meta map[s
 func (s *server) setPlatformDNSProvider(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ProviderID string `json:"provider_id"`
+		// RebindCertificates also moves the requests on the previous default provider.
+		RebindCertificates bool `json:"rebind_certificates"`
 	}
 	if err := decode(w, r, &body, 4096); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	m, ok := s.d.Certs.(interface {
-		SetPlatformDNSProvider(context.Context, string) error
-	})
-	if !ok {
-		s.writeError(w, r, unavailable("platform certificates"))
-		return
+	meta := map[string]any{"provider_id": body.ProviderID}
+	if body.RebindCertificates {
+		m, ok := s.d.Certs.(httpsProviderChanger)
+		if !ok {
+			s.writeError(w, r, unavailable("platform certificates"))
+			return
+		}
+		moved, err := m.SwitchPlatformDNSProvider(r.Context(), body.ProviderID, true)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		meta["certificates"] = moved
+	} else {
+		m, ok := s.d.Certs.(interface {
+			SetPlatformDNSProvider(context.Context, string) error
+		})
+		if !ok {
+			s.writeError(w, r, unavailable("platform certificates"))
+			return
+		}
+		if err := m.SetPlatformDNSProvider(r.Context(), body.ProviderID); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 	}
-	if err := m.SetPlatformDNSProvider(r.Context(), body.ProviderID); err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	if err := s.auditHTTPS(r, "dns_provider.default", "platform", map[string]any{"provider_id": body.ProviderID}); err != nil {
+	if err := s.auditHTTPS(r, "dns_provider.default", "platform", meta); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

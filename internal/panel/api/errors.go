@@ -63,8 +63,12 @@ const (
 	codeNoProviderForZone  = "no_provider_for_zone"
 	codeAmbiguousProvider  = "ambiguous_provider"
 	codeSharedNameNotOwned = "shared_name_not_owned"
-	codeCertificatePending = "certificate_pending"
-	codePubliclyTrusted    = "publicly_trusted"
+	// Deleting a DNS provider that certificates still renew through (409). provider_in_use is
+	// solved by naming a replacement; provider_shared_in_use is not, organizations use it.
+	codeProviderInUse       = "provider_in_use"
+	codeProviderSharedInUse = "provider_shared_in_use"
+	codeCertificatePending  = "certificate_pending"
+	codePubliclyTrusted     = "publicly_trusted"
 	// reauth_required (403): the session must re-authenticate (password or passkey) before
 	// changing account credentials (docs/API.md "Account security").
 	codeReauthRequired = "reauth_required"
@@ -120,6 +124,7 @@ func mapError(err error) *Error {
 	var npz certs.ErrNoProviderForZone
 	var amb certs.ErrAmbiguousProvider
 	var sno certs.ErrSharedNameNotOwned
+	var piu certs.ErrProviderInUse
 	var ee *analytics.EnrollError
 	var aie *alerts.InputError
 	var uie *uptime.InputError
@@ -155,6 +160,12 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeNoProviderForZone, Message: npz.Error()}
 	case errors.As(err, &sno):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeSharedNameNotOwned, Message: sno.Error()}
+	case errors.As(err, &piu):
+		code := codeProviderInUse
+		if piu.Shared {
+			code = codeProviderSharedInUse
+		}
+		return &Error{Status: http.StatusConflict, Code: code, Message: piu.Error()}
 	case errors.As(err, &oie):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: oie.Message, Field: oie.Field}
 	case errors.As(err, &nci):

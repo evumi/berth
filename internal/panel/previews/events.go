@@ -55,7 +55,8 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 			continue
 		}
 		if svc.Paused {
-			// Nothing starts a paused service; the commit is deployed by whoever resumes it.
+			// Nothing starts a paused service. The push head is still recorded below, and
+			// ServiceResumed deploys it when the service is resumed.
 			m.log.Info("push not deployed: the service is paused", "org", orgID, "service", svc.ID, "sha", ev.SHA)
 			continue
 		}
