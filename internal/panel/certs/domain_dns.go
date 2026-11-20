@@ -129,11 +129,18 @@ func recordName(host string) (name string, apex bool) {
 // subdomain when one is configured, else (and always at the apex, where CNAME is not
 // allowed) A/AAAA records.
 func (c DomainDNSChecker) Expected(ctx context.Context, host string) ([]core.DomainDNSRecord, bool, error) {
-	name, apex := recordName(host)
 	targets, err := c.Targets(ctx)
 	if err != nil {
+		_, apex := recordName(host)
 		return nil, apex, err
 	}
+	out, apex := c.expectedFrom(host, targets)
+	return out, apex, nil
+}
+
+// expectedFrom is Expected over targets already listed (one listing serves many hosts).
+func (c DomainDNSChecker) expectedFrom(host string, targets []core.DomainDNSRecord) ([]core.DomainDNSRecord, bool) {
+	name, apex := recordName(host)
 	out := []core.DomainDNSRecord{}
 	if t := c.cnameTarget(); t != "" && !apex {
 		out = append(out, core.DomainDNSRecord{Type: "CNAME", Name: name, Value: t})
@@ -142,7 +149,7 @@ func (c DomainDNSChecker) Expected(ctx context.Context, host string) ([]core.Dom
 		t.Name = name
 		out = append(out, t)
 	}
-	return out, apex, nil
+	return out, apex
 }
 
 func (c DomainDNSChecker) cnameTarget() string {

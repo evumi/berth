@@ -285,6 +285,52 @@ func TestCrossTenant(t *testing.T) {
 			})
 			notFound(t, w.UpdateDomainDNS(ctx, a.domain.ID, &core.DomainDNS{Status: core.DomainDNSValid}))
 		},
+		"UpdateDomainDNSAuto": func(t *testing.T) {
+			notFound(t, sb.UpdateDomainDNSAuto(ctx, a.domain.ID, &core.DomainDNSAuto{Status: core.DNSAutoCreated}))
+			// A's row is untouched.
+			ds, err := db.Org(a.org.ID).Domains(ctx, a.service.ID, "")
+			must(t, err)
+			for _, d := range ds {
+				if d.DNSAuto != nil {
+					t.Fatalf("org B wrote org A's dns_auto: %+v", d.DNSAuto)
+				}
+			}
+		},
+		"OwnedDNSRecords": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).AddOwnedDNSRecord(ctx, &store.OwnedDNSRecord{Hostname: "x.alpha.test", ProviderID: "dns_a", Zone: "alpha.test", Type: "A", Value: "1.2.3.4", RecordID: "r1"}))
+			l, err := sb.OwnedDNSRecords(ctx)
+			must(t, err)
+			noA(t, l)
+		},
+		"AddOwnedDNSRecord": func(t *testing.T) {
+			// The same provider and record id in org B is a separate row of B, never A's.
+			must(t, sb.AddOwnedDNSRecord(ctx, &store.OwnedDNSRecord{Hostname: "x.bravo.test", ProviderID: "dns_a", Zone: "bravo.test", Type: "A", Value: "9.9.9.9", RecordID: "r1", OrgID: a.org.ID}))
+			al, err := db.Org(a.org.ID).OwnedDNSRecords(ctx)
+			must(t, err)
+			for _, r := range al {
+				if r.Value == "9.9.9.9" || r.Hostname == "x.bravo.test" {
+					t.Fatalf("org B overwrote org A's record: %+v", r)
+				}
+			}
+			bl, err := sb.OwnedDNSRecords(ctx)
+			must(t, err)
+			if len(bl) != 1 || bl[0].OrgID != b.org.ID {
+				t.Fatalf("org B's record: %+v", bl)
+			}
+		},
+		"DeleteOwnedDNSRecord": func(t *testing.T) {
+			must(t, db.Org(a.org.ID).AddOwnedDNSRecord(ctx, &store.OwnedDNSRecord{Hostname: "d.alpha.test", ProviderID: "dns_d", Zone: "alpha.test", Type: "A", Value: "1.2.3.4", RecordID: "rd"}))
+			must(t, sb.DeleteOwnedDNSRecord(ctx, "dns_d", "rd"))
+			al, err := db.Org(a.org.ID).OwnedDNSRecords(ctx)
+			must(t, err)
+			found := false
+			for _, r := range al {
+				found = found || r.RecordID == "rd"
+			}
+			if !found {
+				t.Fatal("org B deleted org A's record")
+			}
+		},
 		"CreateDeployment": func(t *testing.T) {
 			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: a.service.ID, EnvironmentID: a.prod.ID}))
 			notFound(t, sb.CreateDeployment(ctx, &core.Deployment{ServiceID: b.service.ID, EnvironmentID: a.prod.ID}))

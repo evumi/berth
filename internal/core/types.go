@@ -751,6 +751,46 @@ type Domain struct {
 	// DNS is the last DNS verification of a custom hostname (ARCHITECTURE §6 "Custom domain
 	// DNS"). Nil until the first check; generated names never get one.
 	DNS *DomainDNS `json:"dns,omitempty"`
+	// DNSAuto is the automatic record setup of a custom hostname through the organization's
+	// own DNS provider (ARCHITECTURE "Automatic DNS records for custom domains"). Nil until
+	// the first pass; generated names never get one.
+	DNSAuto *DomainDNSAuto `json:"dns_auto,omitempty"`
+}
+
+// Automatic DNS record statuses of a custom domain (DomainDNSAuto.Status).
+const (
+	DNSAutoOff          = "off"           // a member turned it off for this domain
+	DNSAutoNoProvider   = "no_provider"   // none of the organization's own providers manages the zone
+	DNSAutoAmbiguous    = "ambiguous"     // more than one provider manages it with the same zone
+	DNSAutoPending      = "pending"       // a provider matches; the records are being written
+	DNSAutoCreated      = "created"       // Berth wrote the records and keeps them current
+	DNSAutoExisting     = "existing"      // records someone else made already point at Berth
+	DNSAutoConflict     = "conflict"      // other records at the name; Berth does not overwrite them
+	DNSAutoNoPermission = "no_permission" // the provider refused: no edit right, or no access to the zone
+	DNSAutoFailed       = "failed"        // a call failed otherwise; retried automatically
+)
+
+// DomainDNSAuto is the outcome of the last automatic record pass of a custom domain. It is
+// written by the certificate manager only; messages are safe to show and never hold secrets.
+type DomainDNSAuto struct {
+	// Off: a member turned automatic records off for this domain (default on).
+	Off    bool   `json:"off,omitempty"`
+	Status string `json:"status"`
+	// Reason refines no_permission: "edit" (the credentials may not change records) or
+	// "zone" (they cannot see the zone at all).
+	Reason       string `json:"reason,omitempty"`
+	ProviderID   string `json:"provider_id,omitempty"`
+	ProviderName string `json:"provider_name,omitempty"`
+	ProviderKind string `json:"provider_kind,omitempty"`
+	Zone         string `json:"zone,omitempty"`
+	// Records are the records Berth keeps at the name (created) or found there (existing).
+	Records []DomainDNSRecord `json:"records,omitempty"`
+	// Conflicts are records at the name that Berth did not create (conflict).
+	Conflicts []DomainDNSRecord `json:"conflicts,omitempty"`
+	Message   string            `json:"message,omitempty"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	// VerifiedAt is when the records were last read back from the provider.
+	VerifiedAt time.Time `json:"verified_at,omitzero"`
 }
 
 // Domain DNS verification statuses. Only DomainDNSValid and DomainDNSProxied let a first

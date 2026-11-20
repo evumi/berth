@@ -1,7 +1,7 @@
 // Mock of the custom domain DNS verifier (docs/API.md "Domains"). A new domain starts
 // `verifying`, the background check finds nothing a few seconds later (`pending_dns`), and a
 // Refresh then finds the records, so the certificate is issued shortly after.
-import type { Domain, DomainDNS, DomainDNSRecord, DomainDNSStatus, DomainState } from '@/lib/types'
+import type { Domain, DomainDNS, DomainDNSAuto, DomainDNSRecord, DomainDNSStatus, DomainState } from '@/lib/types'
 
 export const MOCK_CNAME_TARGET = 'ingress.berth.example.com'
 export const MOCK_INGRESS = [
@@ -16,6 +16,13 @@ function split(hostname: string): { apex: boolean; name: string } {
   const suffix = /\.(com|net|org|gov|edu)\.cn$|\.co\.uk$/.test(hostname) ? 3 : 2
   if (labels.length <= suffix) return { apex: true, name: '@' }
   return { apex: false, name: labels.slice(0, labels.length - suffix).join('.') }
+}
+
+/** What the backend writes automatically (desiredRecords): the CNAME alone when there is one. */
+export function mockAutoRecords(hostname: string): DomainDNSRecord[] {
+  const expected = mockExpected(hostname)
+  const cname = expected.filter((r) => r.type === 'CNAME')
+  return cname.length ? cname : expected
 }
 
 export function mockExpected(hostname: string): DomainDNSRecord[] {
@@ -86,4 +93,67 @@ export function recheckMockDomain(d: Domain): Domain {
   else if (d.dns?.status !== 'exempt') d.dns = mockDNS(d.hostname, 'valid')
   // Like the panel, a Refresh never resets the ACME failure backoff of a failed certificate.
   return tickMockDomain(d)
+}
+
+// Automatic DNS records (docs/API.md "Domains"). Defaults are deterministic by fixture id; a
+// toggle or retry overrides them for the rest of the session.
+const autoOverride = new Map<string, DomainDNSAuto>()
+const cf = { provider_id: 'dnsp_cf', provider_name: 'Cloudflare 主账号', provider_kind: 'cloudflare', zone: 'harbor.dev' }
+const AT = '2026-11-09T00:00:00Z'
+
+function forced(d: Domain, mode: string): DomainDNSAuto | undefined {
+  const records = mockAutoRecords(d.hostname)
+  const zone = d.hostname.split('.').slice(-2).join('.')
+  const base = { ...cf, zone, updated_at: AT }
+  switch (mode) {
+    case 'created': return { ...base, status: 'created', records, verified_at: AT }
+    case 'existing': return { ...base, status: 'existing', records, verified_at: AT }
+    case 'pending': return { ...base, status: 'pending' }
+    case 'off': return { status: 'off', off: true, updated_at: AT }
+    case 'no_provider': return { status: 'no_provider', zone, updated_at: AT }
+    case 'ambiguous': return { status: 'ambiguous', zone, updated_at: AT }
+    case 'conflict': return { ...base, status: 'conflict', conflicts: [{ type: 'A', name: mockExpected(d.hostname)[0]!.name, value: '198.51.100.77' }] }
+    case 'failed': return { ...base, status: 'failed', message: 'the DNS provider did not answer in time' }
+    case 'no_permission': return { ...base, status: 'no_permission', reason: 'edit' }
+    case 'zone': return { ...base, status: 'no_permission', reason: 'zone' }
+  }
+  return undefined
+}
+
+function defaultAuto(d: Domain, mode: string): DomainDNSAuto | undefined {
+  if (d.generated) return undefined
+  if (mode === 'none') return undefined
+  const f = forced(d, mode)
+  if (f) return f
+  if (d.id === 'dom_web_shop') return forced(d, 'created')
+  if (d.id === 'dom_web_www') return { ...forced(d, 'no_permission')!, zone: 'harbor-shop.cn' }
+  if (d.id === 'dom_api_custom') return forced(d, 'no_provider')
+  return forced(d, 'no_provider')
+}
+
+/** Adds `dns_auto` to a custom domain view (and drops it for generated ones). */
+export function mockDNSAuto(d: Domain, mode: string): Domain {
+  const a = d.generated ? undefined : autoOverride.get(d.id) ?? defaultAuto(d, mode)
+  if (a) d.dns_auto = a
+  else delete d.dns_auto
+  return d
+}
+
+/** Toggle: off turns it off; on re-runs the pass, which still fails while permission is missing. */
+export function setMockDNSAuto(d: Domain, enabled: boolean, mode: string): Domain {
+  const now = new Date().toISOString()
+  if (!enabled) {
+    autoOverride.set(d.id, { status: 'off', off: true, updated_at: now })
+    return mockDNSAuto(d, mode)
+  }
+  const target = defaultAuto(d, mode)
+  const stuck = !target || ['no_provider', 'ambiguous', 'no_permission', 'conflict', 'failed'].includes(target.status)
+  if (stuck && mode !== 'fixed') {
+    if (target) autoOverride.set(d.id, { ...target, updated_at: now })
+    else autoOverride.delete(d.id)
+  } else {
+    const base = target?.provider_id ? target : { ...cf, zone: d.hostname.split('.').slice(-2).join('.') }
+    autoOverride.set(d.id, { ...base, status: 'created', reason: undefined, conflicts: undefined, message: undefined, records: mockAutoRecords(d.hostname), updated_at: now, verified_at: now } as DomainDNSAuto)
+  }
+  return mockDNSAuto(d, mode)
 }

@@ -120,6 +120,12 @@ func newProviderRecords(c DNSCredentials) (providerRecords, error) {
 		return &cfRecords{token: c.Token, hc: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 	case "alidns", "tencentcloud", "baiducloud":
 		return newSDKClients(c)
+	case "route53":
+		return rrAPI{newRoute53Records(c)}, nil
+	case "digitalocean":
+		return rrAPI{newDigitalOceanRecords(c)}, nil
+	case "hetzner":
+		return rrAPI{newHetznerRecords(c)}, nil
 	}
 	return nil, errors.New("unsupported DNS provider")
 }
@@ -197,6 +203,7 @@ func (s *scopedRecords) ListA(ctx context.Context, suffix string) (map[string]st
 type cfRecords struct {
 	token string
 	hc    *http.Client
+	base  string // API base URL; empty is the real Cloudflare API (tests point it at a server)
 
 	mu      sync.Mutex
 	zoneIDs map[string]string
@@ -211,7 +218,11 @@ func (c *cfRecords) do(ctx context.Context, method, path string, body any) (*htt
 		}
 		r = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://api.cloudflare.com/client/v4"+path, r)
+	base := c.base
+	if base == "" {
+		base = "https://api.cloudflare.com/client/v4"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, r)
 	if err != nil {
 		return nil, err
 	}

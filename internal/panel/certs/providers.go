@@ -15,6 +15,9 @@ import (
 	aliapi "github.com/go-acme/alidns-20150109/v4/client"
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
+	"github.com/go-acme/lego/v4/providers/dns/digitalocean"
+	"github.com/go-acme/lego/v4/providers/dns/hetzner"
+	"github.com/go-acme/lego/v4/providers/dns/route53"
 	dnspod "github.com/go-acme/tencentclouddnspod/v20210323"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/profile"
@@ -43,6 +46,32 @@ func newDNSProvider(ctx context.Context, c DNSCredentials) (challenge.ProviderTi
 	case "alidns", "tencentcloud", "baiducloud":
 		p, err := newCloudDNS(ctx, c)
 		return p, nil, err
+	case "route53":
+		transport := &dnsTransport{ctx: ctx}
+		p, err := route53.NewDNSProviderConfig(&route53.Config{
+			Client:                   newRoute53Client(c, &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
+			TTL:                      120,
+			PropagationTimeout:       2 * time.Minute,
+			PollingInterval:          4 * time.Second,
+			WaitForRecordSetsChanged: true,
+		})
+		return p, transport, err
+	case "digitalocean":
+		transport := &dnsTransport{ctx: ctx}
+		p, err := digitalocean.NewDNSProviderConfig(&digitalocean.Config{
+			BaseURL: doAPIBase, AuthToken: c.Token, TTL: 120,
+			PropagationTimeout: 2 * time.Minute, PollingInterval: 2 * time.Second,
+			HTTPClient: &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		})
+		return p, transport, err
+	case "hetzner":
+		transport := &dnsTransport{ctx: ctx}
+		p, err := hetzner.NewDNSProviderConfig(&hetzner.Config{
+			APIToken: c.Token, TTL: 120,
+			PropagationTimeout: 2 * time.Minute, PollingInterval: 2 * time.Second,
+			HTTPClient: &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		})
+		return p, transport, err
 	}
 	return nil, nil, errors.New("unsupported DNS provider")
 }
@@ -88,6 +117,12 @@ func testCloudDNS(ctx context.Context, c DNSCredentials) error {
 			return failure
 		}
 		return nil
+	case "route53", "digitalocean", "hetzner":
+		zones, err := fetchZones(ctx, c)
+		if err != nil || len(zones) == 0 {
+			return failure
+		}
+		return nil
 	}
 	return failure
 }
@@ -126,6 +161,12 @@ func fetchZones(ctx context.Context, c DNSCredentials) ([]string, error) {
 			return nil, err
 		}
 		return baiduZones(ctx, cli, errors.New("Baidu Cloud DNS zone listing failed"))
+	case "route53":
+		return route53Zones(ctx, c)
+	case "digitalocean":
+		return doZones(ctx, c.Token)
+	case "hetzner":
+		return hetznerZones(ctx, c.Token)
 	}
 	return nil, errors.New("unsupported DNS provider")
 }

@@ -68,6 +68,7 @@ type Store struct {
 	variables        map[string]*core.Variable
 	orgVariables     map[string]*core.OrgVariable
 	domains          map[string]*core.Domain
+	dnsRecords       []store.OwnedDNSRecord // see dns_records.go
 	deployments      map[string]*core.Deployment
 	events           map[string][]core.DeployEvent
 	buildLogs        map[string][]byte
@@ -1144,7 +1145,7 @@ func (o *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 			return core.ErrConflict
 		}
 	}
-	d2 := cp(d)
+	d2 := cpDomain(d)
 	d2.OrgID = o.org
 	o.s.domains[d.ID] = d2
 	return nil
@@ -1168,9 +1169,10 @@ func (o *orgStore) UpdateDomain(ctx context.Context, d *core.Domain) error {
 	if !ok || x.OrgID != o.org {
 		return notFound("domain", d.ID)
 	}
-	d2 := cp(d)
+	d2 := cpDomain(d)
 	d2.OrgID = o.org
-	d2.DNS = x.DNS // as sqlite: only UpdateDomainDNS writes the DNS state
+	d2.DNS = x.DNS         // as sqlite: only UpdateDomainDNS writes the DNS state
+	d2.DNSAuto = x.DNSAuto // and only UpdateDomainDNSAuto this one
 	o.s.domains[d.ID] = d2
 	return nil
 }

@@ -126,6 +126,8 @@ var serviceSpecs = []*spec{
 		body: []field{req("env", "environment_id", "Environment ID (or BERTH_ENV)"), req("hostname", "hostname", "Hostname")}},
 	{name: "domain remove", use: "Detach a domain", method: "DELETE", path: orgP + "/domains/{domain}", scope: "services:write"},
 	{name: "domain dns-check", use: "Check a domain's DNS now (also wakes its certificate request); shows dns and certificate state", method: "POST", path: svcP + "/domains/{domain}/dns-check", scope: "services:write"},
+	{name: "domain dns-auto", use: "Turn automatic DNS records on (also retries now) or off (Berth's records are deleted) for a custom domain", method: "POST", path: svcP + "/domains/{domain}/dns-auto", scope: "services:write",
+		body: []field{boolean("enabled", "enabled", "Write the records through the organization's DNS provider")}},
 	{name: "domain dns-targets", use: "Where a custom domain may point (CNAME target, ingress addresses)", method: "GET", path: svcP + "/domain-dns-targets", scope: "services:read", query: []qparam{envQuery}},
 }
 

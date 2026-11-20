@@ -62,6 +62,7 @@
   - Cloudflare `GET /zones?per_page=50&page=N`，取 `result[].name`。
   - AliDNS `DescribeDomains` `PageSize=100` 翻页，取 `Domains.Domain[].DomainName`。
   - DNSPod `DescribeDomainList` `Limit=100` `Offset` 翻页，取 `DomainList[].Name`。
+  - Route 53 `ListHostedZones`（`Marker` 翻页，只取公有托管区域，去掉末尾点）、DigitalOcean `GET /v2/domains`、Hetzner Cloud `GET /v1/zones`（`page` 翻页）。
 - `RequestCertificates(ctx, org, provider, names)` 的 `provider` 变为可选：为空时对每个名字在「组织 Provider + 共享的平台 Provider」里按**最长 zone 后缀匹配**选一个；没匹配到返回 422 `no_provider_for_zone`（带名字），匹配到多个返回 422 `ambiguous_provider`（带候选 id，让前端弹选择）。指定了 `provider` 就按指定的，不校验 zone（zone 列表可能过期）。
 - 平台作用域同样支持匹配；「默认 Provider 自动签发」保持不变。
 

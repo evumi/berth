@@ -78,8 +78,10 @@ func (c DNSCredentials) valid() bool {
 	switch c.Kind {
 	case "cloudflare":
 		return c.Token != "" && c.KeyID == "" && c.KeySecret == ""
-	case "alidns", "tencentcloud":
+	case "alidns", "tencentcloud", "route53":
 		return c.KeyID != "" && c.KeySecret != "" && c.Token == ""
+	case "digitalocean", "hetzner":
+		return c.Token != "" && c.KeyID == "" && c.KeySecret == ""
 	case "baiducloud":
 		ttlOK := c.TTL == 0 || (c.TTL >= baiduMinTTL && c.TTL <= baiduMaxTTL)
 		propOK := c.PropagationTimeout == 0 || (c.PropagationTimeout >= baiduMinPropagation && c.PropagationTimeout <= baiduMaxPropagation)

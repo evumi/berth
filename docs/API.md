@@ -978,6 +978,7 @@ inherit the target organization's org variables, which must be set there.
 | DELETE | `/orgs/{org}/domains/{domain}` | member |
 | GET | `/orgs/{org}/services/{service}/domain-dns-targets` | where any custom domain may point: `{items:[{type:"CNAME"\|"A"\|"AAAA",name:"",value,node?}],next:""}`: the CNAME target (when `--domain-cname-target` is set), then the public addresses of every ingress node (any status) and the configured extra addresses. `Cache-Control: no-store` |
 | POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-check` | member ("Refresh"): checks DNS now and returns the domain view with the new `dns`. Restarts the hostname's DNS recheck backoff; a passing result wakes the certificate queue. Never places an ACME order itself and never resets the ACME failure backoff (`retry_at`). A request within 5 s of the last check returns that check, and one made while a check of the hostname is running waits for that check's result. Rate-limited per user (20 per 5 minutes, shared with nothing else) → 429 with `Retry-After`. Both service and domain must belong to the current org/service (else 404); a generated/platform hostname → 422; no certificate manager → 503. Audited `domain.dns_check` (hostname, status, reason) |
+| POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-auto` | member: `{enabled}` → the domain view with the new `dns_auto` (below). `true` turns automatic DNS records on and writes them now (the UI's Retry); `false` turns them off and deletes the records Berth created at the name. Custom domains only (422 `field: domain` for a platform hostname). 409 `conflict` while another pass for the domain runs; 503 `unavailable` without a certificate manager. Audited `domain.dns_auto` `{hostname, enabled, status}` |
 
 `dns` (custom domains only; absent until the first check on domains made before this field):
 
@@ -992,6 +993,32 @@ inherit the target organization's org variables, which must be set there.
 | `found` | what public resolvers returned: CNAME chain then addresses, same shape |
 | `warnings` | `[{code, message}]`: `aaaa_lookup_failed`/`a_lookup_failed` (one family failed, the other passes), `ipv6_unverified`, `https_redirect` (the path redirects to HTTPS but still reaches Berth), `system_resolver` (public resolvers unreachable) |
 | `checked_at`, `next_check_at` | last check and the next automatic one (failing: 10 s doubling to 1 h; passing: hourly) |
+
+### Automatic DNS records
+
+When one of the organization's **own** DNS providers (not one the platform shares into it)
+manages a custom domain's zone, Berth writes the records `dns.expected` lists through it: the
+CNAME alone for a subdomain when a CNAME target is configured, else every A and AAAA target
+(TTL 60; Cloudflare not proxied). It only changes or deletes records it created itself, and
+deletes them when the domain is deleted or automatic records are turned off. A pass runs every
+minute and right after a domain is added; records in place are read back every 10 minutes.
+Writes are audited as `domain.dns_records` `{hostname, provider_id, created, deleted}`.
+
+`dns_auto` (custom domains only; absent until the first pass):
+
+| Field | Meaning |
+|---|---|
+| `off` | a member turned automatic records off for this domain; with `status: "off"`, `message` says when some of Berth's records could not be deleted and must be removed at the provider |
+| `status` | `off`, `no_provider` (none of the organization's own providers manages the zone), `ambiguous` (more than one does, at the same zone), `pending` (being written), `created` (Berth's records are in place), `existing` (records someone else made already pass the DNS check, in any expected form), `conflict` (other records at the name; Berth does not overwrite them), `no_permission`, `failed` (any other error; retried after 2 minutes) |
+| `reason` | for `no_permission`: `edit` (the credentials may not change records) or `zone` (they cannot see the zone). Retried every 10 minutes, or at once with `dns-auto {enabled:true}` |
+| `provider_id`, `provider_name`, `provider_kind`, `zone` | the provider and zone used |
+| `records` | the records Berth keeps (`created`) or found (`existing`): `[{type, value}]` |
+| `conflicts` | the records at the name Berth did not create (`conflict`) |
+| `message` | English explanation; never a provider response or a credential |
+| `updated_at`, `verified_at` | last change of the state; last time the records were read back |
+
+Permissions: the record APIs the providers' certificate permissions already cover (create,
+list and delete records). Berth never edits a record in place.
 
 `state` folds DNS and certificate status into what the UI shows: `verifying`, `pending_dns`
 (`dns.status` `not_found`), `invalid_configuration` (`invalid`, `proxy_blocked`),
@@ -3255,7 +3282,7 @@ provider is shared by every project in the organization.
 | Method | Path under `/orgs/{org}/https` | Contract |
 |---|---|---|
 | GET | `/` | member (`projects:read`): the organization's view. Below. |
-| PUT | `/providers` | owner (`org:admin`): `{id?,name,kind,token?,key_id?,key_secret?,ttl?,propagation_timeout?}`. `kind`: cloudflare/alidns/tencentcloud/baiducloud. Token for Cloudflare; paired key fields for AliDNS/DNSPod/Baidu. `ttl` (challenge TXT only, 300-86400 s, default 300) and `propagation_timeout` (30-300 s, default 120; the whole order has a 10-minute budget) are Baidu-only, sealed with the keys, and require the key pair (alone they are 400). On a key rotation, an omitted setting keeps its stored value. Omit credentials when editing to preserve them; kind cannot change. |
+| PUT | `/providers` | owner (`org:admin`): `{id?,name,kind,token?,key_id?,key_secret?,ttl?,propagation_timeout?}`. `kind`: cloudflare/alidns/tencentcloud/baiducloud/route53/digitalocean/hetzner. Token for Cloudflare/DigitalOcean/Hetzner (Hetzner Cloud API token); paired key fields for AliDNS/DNSPod/Baidu/Route 53 (`key_id` = access key ID, `key_secret` = secret access key). `ttl` (challenge TXT only, 300-86400 s, default 300) and `propagation_timeout` (30-300 s, default 120; the whole order has a 10-minute budget) are Baidu-only, sealed with the keys, and require the key pair (alone they are 400). On a key rotation, an omitted setting keeps its stored value. Omit credentials when editing to preserve them; kind cannot change. |
 | POST | `/providers/{provider}/test` | owner; bounded read-only token/zone-list check, no TXT creation. Does not prove DNS write permission. A platform provider shared into this organization is visible but not testable here (404; only the platform itself tests it). |
 | POST | `/certificates` | owner: `{provider_id?,names:[],project_id?}`, max 20 unique names, max 200 requests/organization. `provider_id` is optional: omitted, the organization's own providers and any providers the platform has shared into it are matched by DNS zone, longest suffix wins; no match is `422 no_provider_for_zone` (names the zone); more than one match is `422 ambiguous_provider` with `candidates: [provider_id]`, for the client to offer a choice. Using a shared platform provider additionally requires the name to be (or be covered by a wildcard of) a domain already added to one of the organization's services; otherwise `422 shared_name_not_owned` (a platform token proves the platform's control of the zone, not this tenant's right to any name in it). `project_id` only tags the request for display (which project page requested it); it does not affect matching or permissions. Existing same-provider names are skipped; a pending/failed request may be rebound by resubmitting with another provider, an in-progress/issued one is 409 (move it with PUT `/certificates/{certificate}/provider`). |
 | POST | `/certificates/{certificate}/retry` | owner; failed request only, clears its local backoff while retaining global order limits. |

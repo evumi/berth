@@ -762,6 +762,8 @@ export const api = {
     list<DomainDNSRecord>(`${o(org)}/services/${id(service)}/domain-dns-targets${environment ? `?environment=${encodeURIComponent(environment)}` : ''}`),
   recheckDomainDNS: (org: string, service: string, domain: string) =>
     request<Domain>(`${o(org)}/services/${id(service)}/domains/${id(domain)}/dns-check`, { method: 'POST' }),
+  setDomainDNSAuto: (org: string, service: string, domain: string, enabled: boolean) =>
+    request<Domain>(`${o(org)}/services/${id(service)}/domains/${id(domain)}/dns-auto`, { method: 'POST', body: { enabled } }),
   domains: (org: string, service: string, environment?: string) =>
     list<Domain>(`${o(org)}/services/${id(service)}/domains`, { environment }),
   addDomain: (org: string, service: string, body: { environment_id: string; hostname: string }) =>

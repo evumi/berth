@@ -226,7 +226,7 @@ function DomainsTab() {
         open={!!deleting}
         onOpenChange={(o) => !o && setDeleting(null)}
         title={t.common.delete}
-        body={deleting ? t.domains.deleteConfirm(deleting.hostname) : ''}
+        body={deleting ? (deleting.dns_auto?.status === 'created' ? `${t.domains.deleteConfirm(deleting.hostname)} ${t.domains.deleteAutoDNS}` : t.domains.deleteConfirm(deleting.hostname)) : ''}
         danger
         confirmLabel={t.common.delete}
         loading={del.isPending}

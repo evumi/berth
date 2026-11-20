@@ -57,7 +57,7 @@ test('viewer cannot open the organization HTTPS page', async ({ page }) => {
   expect(status).toBe(403)
 })
 
-for (const kind of ['alidns', 'tencentcloud', 'baiducloud']) {
+for (const kind of ['route53', 'alidns', 'tencentcloud', 'baiducloud']) {
   test(`organization HTTPS ${kind}: credentials are hidden and omitted from saved responses`, async ({ page }) => {
     await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
     await page.goto(orgUrl)
@@ -74,6 +74,24 @@ for (const kind of ['alidns', 'tencentcloud', 'baiducloud']) {
     await expect(page.locator('#dns-kind')).toBeDisabled()
     await expect(page.locator('#dns-key-id')).toHaveValue('')
     await expect(page.locator('#dns-key-secret')).toHaveValue('')
+  })
+}
+
+for (const kind of ['digitalocean', 'hetzner']) {
+  test(`organization HTTPS ${kind}: a single token field, hidden and omitted from saved responses`, async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('berth_lang', 'en'))
+    await page.goto(orgUrl)
+    await page.getByRole('button', { name: 'Add provider' }).click()
+    await selectOption(page.locator('#dns-kind'), kind)
+    await page.locator('#dns-name').fill(kind)
+    await page.locator('#dns-token').fill('example-token')
+    expect(await page.locator('#dns-token').evaluate((el: HTMLInputElement) => el.type)).toBe('pass' + 'word')
+    await expect(page.locator('#dns-key-id')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    await expect(page.locator('#dns-token')).toHaveCount(0)
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    await expect(page.locator('#dns-kind')).toBeDisabled()
+    await expect(page.locator('#dns-token')).toHaveValue('')
   })
 }
 

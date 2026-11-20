@@ -89,6 +89,8 @@ var serviceCases = []specCase{
 	{spec: "domain add", args: []string{"domain", "add", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--hostname", "app.example.com"}, method: "POST", uri: svc + "/domains", body: `{"environment_id":"env_1","hostname":"app.example.com"}`},
 	{spec: "domain remove", args: []string{"domain", "remove", "--org", "org_1", "--domain", "dom_1"}, method: "DELETE", uri: org + "/domains/dom_1"},
 	{spec: "domain dns-check", args: []string{"domain", "dns-check", "--org", "org_1", "--service", "svc_1", "--domain", "dom_1"}, method: "POST", uri: svc + "/domains/dom_1/dns-check"},
+	{spec: "domain dns-auto", args: []string{"domain", "dns-auto", "--org", "org_1", "--service", "svc_1", "--domain", "dom_1", "--enabled"}, method: "POST", uri: svc + "/domains/dom_1/dns-auto", body: `{"enabled":true}`},
+	{spec: "domain dns-auto", args: []string{"domain", "dns-auto", "--org", "org_1", "--service", "svc_1", "--domain", "dom_1", "--enabled=false"}, method: "POST", uri: svc + "/domains/dom_1/dns-auto", body: `{"enabled":false}`},
 	{spec: "domain dns-targets", args: []string{"domain", "dns-targets", "--org", "org_1", "--service", "svc_1", "--env", "env_1"}, method: "GET", uri: svc + "/domain-dns-targets?environment=env_1"},
 	{spec: "service log-search", args: []string{"service", "log-search", "--org", "org_1", "--service", "svc_1", "--query", "panic: x", "--stream", "stderr", "--limit", "50"}, method: "GET", uri: svc + "/logs/search?limit=50&q=panic%3A+x&stream=stderr"},
 	{spec: "service log-context", args: []string{"service", "log-context", "--org", "org_1", "--service", "svc_1", "--line", "lin_1", "--before", "5"}, method: "GET", uri: svc + "/logs/context?before=5&id=lin_1"},

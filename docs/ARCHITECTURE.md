@@ -817,6 +817,39 @@ credentials stay hidden, and environment-only copies preserve their previous sco
     Issued certificates keep serving and renewing (never gated); redeploying a service does not
     touch its domain rows or certificates. Domains without a certificate wait for a passing
     check before their next order.
+- **Automatic DNS records for custom domains** (`internal/panel/certs/domain_records.go`,
+  `record_api.go`; API.md "Automatic DNS records"). When one of the organization's **own** DNS
+  providers manages a custom domain's zone (longest zone, as certificate requests match), the
+  records the DNS check expects are written through it, so nobody has to open the DNS console.
+  Platform providers shared into an organization are never used for this: their credentials
+  stand for the platform's zones, not the tenant's.
+  - *What is written*: the CNAME alone when there is a CNAME target and the name is not the
+    apex, else every A and AAAA target (`desiredRecords` over `DomainDNSChecker.Expected`).
+    TTL 60, Cloudflare not proxied.
+  - *Ownership*: every record Berth creates is a row of `domain_dns_records` (migration 0092,
+    `OrgStore.OwnedDNSRecords`), keyed by the provider's record id. Only those are changed or
+    deleted. A name that already has records Berth did not create is left alone: `existing`
+    when the check accepts every one of them (any expected form: the CNAME or any ingress
+    address), else `conflict` with the records listed. The rows outlive the domain row, so a
+    deleted domain's records are deleted on the next pass; a record whose provider was
+    deleted, whose credentials no longer open, or that the provider refuses to delete, is
+    forgotten and stays in DNS (logged once; turning records off says so in `message`).
+  - *Changes*: records are added before stale ones are removed, so the name never resolves to
+    nothing; a switch between CNAME and addresses removes first. Records are only created and
+    deleted, never edited in place, so no "update record" permission is needed.
+  - *State*: `domains.dns_auto` (`core.DomainDNSAuto`): `off`, `no_provider`, `ambiguous`,
+    `pending`, `created`, `existing`, `conflict`, `no_permission` (reason `edit` or `zone`) or
+    `failed`. Provider refusals are classified by each client into `certs.ErrDNSDenied`
+    (Cloudflare 401/403 and its auth codes, or a zone the token cannot see; the AliDNS, DNSPod
+    and Baidu SDKs' access codes), so the UI can say which permission is missing. Messages
+    never carry provider responses or credentials.
+  - *Passes*: a goroutine of the certificate manager every minute and on `DomainsChanged`;
+    passes and member actions take one turn (`customSem`); a pass lists the ingress addresses
+    once, starts no domain after 15 s and makes at most 25 provider writes, so a member's
+    action (which waits up to 60 s for the turn) is not refused behind it. Records in place
+    are read back every 10 minutes; `no_permission` and `conflict` are retried every 10
+    minutes and `failed` after 2; a member's Retry (`SetDomainDNSAuto`) runs at once. Changes are audited as `domain.dns_records` (system actor) and
+    `domain.dns_auto` (the member).
 - **Panel URL** (`internal/panel/panelurl`): one `Provider` holds the effective panel URL,
   updated atomically, with `Subscribe` for changes. It is `https://<active panel domain>`
   when a platform admin switched to one, else `--panel-url`, else `http://<--http>`.

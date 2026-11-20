@@ -720,3 +720,74 @@ func TestServicePause(t *testing.T) {
 	}
 	isErr(t, os.SetServicePaused(ctx, "svc_missing", at), core.ErrNotFound)
 }
+
+func TestDomainDNSAutoAndOwnedRecords(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	a := buildGraph(t, db, "alpha", 1)
+	os := db.Org(a.org.ID)
+	auto := &core.DomainDNSAuto{Status: core.DNSAutoCreated, ProviderID: "dns_1", Zone: "customer.net",
+		Records:   []core.DomainDNSRecord{{Type: "A", Value: "203.0.113.7"}},
+		UpdatedAt: time.Unix(1700000000, 0).UTC()}
+	d := &core.Domain{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Hostname: "shop.customer.net", DNSAuto: auto}
+	must(t, os.CreateDomain(ctx, d))
+	load := func() core.Domain {
+		t.Helper()
+		ds, err := os.Domains(ctx, a.service.ID, a.prod.ID)
+		must(t, err)
+		for _, x := range ds {
+			if x.ID == d.ID {
+				return x
+			}
+		}
+		t.Fatal("domain missing")
+		return core.Domain{}
+	}
+	if got := load(); !reflect.DeepEqual(got.DNSAuto, auto) {
+		t.Fatalf("round trip: %+v want %+v", got.DNSAuto, auto)
+	}
+	// UpdateDomain leaves dns_auto alone, even from a stale copy without it.
+	must(t, os.UpdateDomain(ctx, &core.Domain{ID: d.ID, CertStatus: "failed"}))
+	if got := load(); got.CertStatus != "failed" || got.DNSAuto == nil || got.DNSAuto.Zone != "customer.net" {
+		t.Fatalf("UpdateDomain clobbered dns_auto: %+v", got)
+	}
+	auto2 := &core.DomainDNSAuto{Status: core.DNSAutoConflict, Off: true, UpdatedAt: time.Unix(1700000100, 0).UTC()}
+	must(t, os.UpdateDomainDNSAuto(ctx, d.ID, auto2))
+	if got := load(); !reflect.DeepEqual(got.DNSAuto, auto2) {
+		t.Fatalf("update: %+v", got.DNSAuto)
+	}
+	must(t, os.UpdateDomainDNSAuto(ctx, d.ID, nil))
+	if got := load(); got.DNSAuto != nil {
+		t.Fatalf("not cleared: %+v", got.DNSAuto)
+	}
+	isErr(t, os.UpdateDomainDNSAuto(ctx, "dom_missing", nil), core.ErrNotFound)
+
+	t0 := time.Unix(1700000000, 0).UTC()
+	add := func(r store.OwnedDNSRecord) {
+		t.Helper()
+		must(t, os.AddOwnedDNSRecord(ctx, &r))
+	}
+	add(store.OwnedDNSRecord{Hostname: "shop.customer.net", ProviderID: "dns_1", Zone: "customer.net", Type: "A", Value: "1", RecordID: "b", CreatedAt: t0})
+	add(store.OwnedDNSRecord{Hostname: "shop.customer.net", ProviderID: "dns_1", Zone: "customer.net", Type: "AAAA", Value: "2", RecordID: "a", CreatedAt: t0})
+	add(store.OwnedDNSRecord{Hostname: "old.customer.net", ProviderID: "dns_1", Zone: "customer.net", Type: "CNAME", Value: "3", RecordID: "c", CreatedAt: t0.Add(-time.Second)})
+	add(store.OwnedDNSRecord{Hostname: "shop.customer.net", ProviderID: "dns_1", Zone: "customer.net", Type: "A", Value: "upserted", RecordID: "b", CreatedAt: t0})
+	got, err := os.OwnedDNSRecords(ctx)
+	must(t, err)
+	if len(got) != 3 || got[0].RecordID != "c" || got[1].RecordID != "a" || got[2].RecordID != "b" {
+		t.Fatalf("order/count: %+v", got)
+	}
+	if got[2].Value != "upserted" || got[0].OrgID != a.org.ID || !got[1].CreatedAt.Equal(t0) {
+		t.Fatalf("fields: %+v", got)
+	}
+	// Records outlive their domain.
+	must(t, os.DeleteDomain(ctx, d.ID))
+	if got, _ = os.OwnedDNSRecords(ctx); len(got) != 3 {
+		t.Fatalf("records after domain delete: %+v", got)
+	}
+	must(t, os.DeleteOwnedDNSRecord(ctx, "dns_1", "a"))
+	must(t, os.DeleteOwnedDNSRecord(ctx, "dns_1", "a"))
+	must(t, os.DeleteOwnedDNSRecord(ctx, "dns_1", "never"))
+	if got, _ = os.OwnedDNSRecords(ctx); len(got) != 2 {
+		t.Fatalf("after delete: %+v", got)
+	}
+}

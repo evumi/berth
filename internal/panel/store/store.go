@@ -443,6 +443,18 @@ type OrgStore interface {
 	ProjectDomains(ctx context.Context, projectID string) ([]core.Domain, error)
 	UpdateDomain(ctx context.Context, d *core.Domain) error
 	DeleteDomain(ctx context.Context, id string) error
+	// UpdateDomainDNSAuto stores the automatic DNS record state of one of this org's domains
+	// (nil clears it). Like UpdateDomainDNS it touches no other column; UpdateDomain never
+	// writes it.
+	UpdateDomainDNSAuto(ctx context.Context, id string, st *core.DomainDNSAuto) error
+	// OwnedDNSRecords lists the DNS records Berth created for this org's custom domains, in
+	// creation order. They outlive the domain row, so a record whose domain was deleted is
+	// still known and removed from the provider.
+	OwnedDNSRecords(ctx context.Context) ([]OwnedDNSRecord, error)
+	// AddOwnedDNSRecord remembers one record Berth created (OrgID is set by the store).
+	AddOwnedDNSRecord(ctx context.Context, r *OwnedDNSRecord) error
+	// DeleteOwnedDNSRecord forgets one record (gone already: nil).
+	DeleteOwnedDNSRecord(ctx context.Context, providerID, recordID string) error
 
 	CreateDeployment(ctx context.Context, d *core.Deployment) error
 	Deployment(ctx context.Context, id string) (*core.Deployment, error)
@@ -610,6 +622,19 @@ type OrgStore interface {
 	DeleteAnalyticsBinding(ctx context.Context, serviceID, environmentID string) error
 	PutAnalyticsDiscovery(ctx context.Context, d *core.AnalyticsDiscovery) error
 	AnalyticsDiscovery(ctx context.Context, serviceID, environmentID string) (*core.AnalyticsDiscovery, error)
+}
+
+// OwnedDNSRecord is one DNS record Berth created in an organization's zone for a custom
+// domain, identified by the provider's record id. Only these are ever changed or deleted.
+type OwnedDNSRecord struct {
+	OrgID      string    `json:"org_id"`
+	Hostname   string    `json:"hostname"`
+	ProviderID string    `json:"provider_id"`
+	Zone       string    `json:"zone"`
+	Type       string    `json:"type"` // A | AAAA | CNAME
+	Value      string    `json:"value"`
+	RecordID   string    `json:"record_id"`
+	CreatedAt  time.Time `json:"created_at"`
 }
 
 // PushHead is the latest push webhook processed for a branch (P1).

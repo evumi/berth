@@ -595,6 +595,7 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/domains", s.listDomains)
 				r.Get("/services/{service}/domain-dns-targets", s.serviceDomainDNSTargets)
 				r.With(member).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)
+				r.With(member).Post("/services/{service}/domains/{domain}/dns-auto", s.setDomainDNSAuto)
 				r.With(member).Post("/services/{service}/data", s.browseDatabase)
 				r.With(member).Post("/services/{service}/query", s.queryDatabase)
 				r.With(member).Post("/services/{service}/domains", s.createDomainP2)

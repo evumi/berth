@@ -1,6 +1,6 @@
 // Pure helpers for the custom domain DNS flow (docs/API.md "Domains"). Kept out of the
 // components so they can be unit tested without a DOM.
-import type { Domain, DomainDNS, DomainDNSRecord, DomainDNSStatus, DomainState } from './types'
+import type { Domain, DomainDNS, DomainDNSAuto, DomainDNSRecord, DomainDNSStatus, DomainState } from './types'
 
 export type DomainTone = 'ok' | 'warn' | 'danger' | 'progress'
 
@@ -95,4 +95,37 @@ export function domainsRefetchInterval(items: Domain[] | undefined): number {
   if (moving.some((d) => activeCert.includes(d.cert_status) || d.state === 'verifying' || d.state === 'issuing_certificate')) return 3_000
   if (moving.some((d) => !d.generated && d.state && d.state !== 'certificate_active')) return 10_000
   return 30_000
+}
+
+/** Statuses where a retry makes sense (permission fixed, conflicting record removed, failure). */
+export function autoRetryable(a: DomainDNSAuto | undefined): boolean {
+  return !!a && (a.status === 'no_permission' || a.status === 'failed' || a.status === 'conflict')
+}
+
+/** The records are reference material once Berth has them handled; otherwise keep them open. */
+/**
+ * What the DNS check's callout shows next to automatic DNS: nothing when the automatic row
+ * already says what is wrong (no permission, a conflict), "added, waiting to take effect"
+ * while records Berth just wrote have not reached the resolvers, else the check itself.
+ */
+export function dnsCalloutMode(d: Domain, settled: boolean): 'hide' | 'propagating' | 'check' {
+  if (!d.dns || settled) return 'hide'
+  if (dnsPassing(d.dns)) return 'check'
+  const s = d.dns_auto?.status
+  if (s === 'no_permission' || s === 'conflict') return 'hide'
+  if ((s === 'created' || s === 'pending') && (d.dns.status === 'not_found' || d.dns.status === 'verifying' || d.dns.status === 'invalid')) return 'propagating'
+  return 'check'
+}
+
+export function manualRecordsOpen(d: Domain, settled: boolean): boolean {
+  const s = d.dns_auto?.status
+  if (s === 'created' || s === 'existing' || s === 'pending') return false
+  return !settled
+}
+
+export type AutoFixKey = 'cloudflare' | 'route53' | 'digitalocean' | 'hetzner' | 'alidns' | 'tencentcloud' | 'baiducloud' | 'other'
+
+/** Which per-kind fix text a no_permission state uses; unknown kinds fall back to a generic one. */
+export function autoFixKey(kind: string | undefined): AutoFixKey {
+  return kind === 'cloudflare' || kind === 'route53' || kind === 'digitalocean' || kind === 'hetzner' || kind === 'alidns' || kind === 'tencentcloud' || kind === 'baiducloud' ? kind : 'other'
 }

@@ -456,3 +456,84 @@ func (s *server) recheckServiceDomainDNS(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, views[0])
 }
+
+// customDNSManager writes custom domains' DNS records through the organization's own DNS
+// provider (certs.Manager; docs/API.md "Automatic DNS records").
+type customDNSManager interface {
+	SetDomainDNSAuto(ctx context.Context, d core.Domain, enabled bool) (*core.DomainDNSAuto, error)
+}
+
+// setDomainDNSAuto is POST .../domains/{domain}/dns-auto (member): turn automatic records on
+// (which also runs them now: the "Retry") or off (Berth's records at the name are deleted).
+func (s *server) setDomainDNSAuto(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decode(w, r, &req, 4096); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if req.Enabled == nil {
+		s.writeError(w, r, invalid("enabled", "enabled is required"))
+		return
+	}
+	domains, err := os.Domains(ctx, svc.ID, "")
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var domain *core.Domain
+	for i := range domains {
+		if domains[i].ID == chi.URLParam(r, "domain") {
+			domain = &domains[i]
+			break
+		}
+	}
+	if domain == nil {
+		s.writeError(w, r, notFound("domain"))
+		return
+	}
+	if domain.Generated || domain.UsesPlatformCertificate() {
+		s.writeError(w, r, invalid("domain", "platform hostnames get their DNS from the platform"))
+		return
+	}
+	m, ok := s.d.Certs.(customDNSManager)
+	if !ok {
+		s.writeError(w, r, unavailable("automatic DNS records"))
+		return
+	}
+	// The provider calls outlive a client that gives up: the outcome is stored for the next list.
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	defer cancel()
+	st, err := m.SetDomainDNSAuto(callCtx, *domain, *req.Enabled)
+	switch {
+	case errors.Is(err, certs.ErrDNSUnavailable):
+		s.writeError(w, r, unavailable("automatic DNS records"))
+		return
+	case errors.Is(err, certs.ErrDNSNotApplicable):
+		s.writeError(w, r, invalid("domain", "platform hostnames get their DNS from the platform"))
+		return
+	case errors.Is(err, certs.ErrCustomDNSBusy):
+		s.writeError(w, r, conflict("automatic DNS records are being updated for this domain; try again in a moment"))
+		return
+	case err != nil:
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "domain.dns_auto", "domain:"+domain.ID, map[string]any{"hostname": domain.Hostname, "enabled": *req.Enabled, "status": st.Status})
+	domain.DNSAuto = st
+	views, err := s.domainViewsFor(ctx, []core.Domain{*domain}, svc.ProjectID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, views[0])
+}

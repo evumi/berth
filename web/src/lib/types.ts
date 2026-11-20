@@ -776,6 +776,8 @@ export interface Domain {
   state?: DomainState
   /** Custom domains only; absent until the first check on domains made before the field. */
   dns?: DomainDNS
+  /** Custom domains only; absent when the API does not manage DNS records. */
+  dns_auto?: DomainDNSAuto
   /** Generated domains under the base domain only: where the hostname resolves. */
   routing?: GeneratedRouting
   created_at: string
@@ -2109,7 +2111,7 @@ export interface PlatformOrgsList {
 export type DNSProvider = {
   id: string
   name: string
-  kind: 'cloudflare' | 'alidns' | 'tencentcloud' | 'baiducloud'
+  kind: 'cloudflare' | 'route53' | 'digitalocean' | 'hetzner' | 'alidns' | 'tencentcloud' | 'baiducloud'
   configured: boolean
   updated_at: string
   /** List of DNS zones; only present for configured providers. */
@@ -2528,6 +2530,25 @@ export interface DomainDNS {
   warnings?: { code: string; message: string }[]
   checked_at: string
   next_check_at: string
+}
+
+export type DomainDNSAutoStatus = 'off' | 'no_provider' | 'ambiguous' | 'pending' | 'created' | 'existing' | 'conflict' | 'no_permission' | 'failed'
+/** Automatic DNS records through the org's own DNS provider (docs/API.md "Domains"). */
+export interface DomainDNSAuto {
+  off?: boolean
+  status: DomainDNSAutoStatus
+  /** no_permission: the credentials may not edit records / cannot see the zone at all. */
+  reason?: 'edit' | 'zone'
+  provider_id?: string
+  provider_name?: string
+  /** More kinds may be added; unknown ones get a generic hint. */
+  provider_kind?: 'cloudflare' | 'route53' | 'digitalocean' | 'hetzner' | 'alidns' | 'tencentcloud' | 'baiducloud' | (string & {})
+  zone?: string
+  records?: DomainDNSRecord[]
+  conflicts?: DomainDNSRecord[]
+  message?: string
+  updated_at: string
+  verified_at?: string
 }
 
 /** Org variable metadata: never the value (docs/API.md "Org variables"). */

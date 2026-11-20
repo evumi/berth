@@ -15,6 +15,9 @@ DNS Provider 和证书申请分两个作用域，都支持下面四种 Provider�
 | 阿里云 DNS | AccessKey ID + AccessKey Secret | 子账号的 `alidns:DescribeDomains`，目标区域的 `AddDomainRecord`、`DescribeDomainRecords`、`DeleteDomainRecord` |
 | 腾讯云 DNSPod | 云 API SecretId + SecretKey | `dnspod:DescribeDomainList`，目标区域的 `CreateRecord`、`DescribeRecordList`、`DeleteRecord` |
 | 百度智能云 DNS | IAM 子用户 Access Key ID + Secret Access Key | 智能云解析 DNS 的 `ListZone`，目标区域的 `CreateRecord`、`ListRecord`、`DeleteRecord`（平台默认 Provider 维护 A 记录时另需 `UpdateRecord`）。创建步骤见 [DNS-PROVIDERS-AND-DB-TLS.md §7.1](DNS-PROVIDERS-AND-DB-TLS.md#71-百度智能云-dnsbaiducloudissue-126) |
+| Amazon Route 53（美国，全球服务） | IAM 用户 Access Key ID + Secret Access Key（不支持 Session Token） | IAM 动作 `route53:ListHostedZones`、`route53:ListHostedZonesByName`、`route53:ListResourceRecordSets`、`route53:ChangeResourceRecordSets`、`route53:GetChange`。Berth 还会写 A/AAAA/CNAME，所以不要用条件键把写入限制为 TXT；可用资源 ARN 限定到目标托管区域 |
+| DigitalOcean DNS（美国） | 个人访问令牌（自定义权限） | 自定义范围令牌，授予 domain 的读取与写入：`domain:read`、`domain:create`、`domain:delete`（Berth 不修改已有记录，无需 `domain:update`） |
+| Hetzner DNS（欧盟，经新的 Hetzner Cloud API） | Hetzner Cloud API Token | 持有目标区域的项目中的 Read & Write 令牌（不再使用旧的 dns.hetzner.com API 与其 Token） |
 
 腾讯云使用 `dnspod.tencentcloudapi.com` 云 API，不是 DNSPod 传统 ID/Token API。优先创建只授权所需区域的子账号密钥。区域列表检查可能需要列表权限；测试连接只读取，不会创建 DNS 记录，因此测试通过不等于已验证写权限。
 

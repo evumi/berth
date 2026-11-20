@@ -24,7 +24,7 @@ import { blogAppFiles } from './worker-app'
 // Hand-written fetch + EventSource mock for VITE_MOCK=1. Only imported dynamically by
 // src/lib/api.ts, so production builds do not contain it.
 import * as F from './fixtures'
-import { MOCK_CNAME_TARGET, MOCK_INGRESS, mockDNS, mockDomainState, recheckMockDomain, tickMockDomain } from './domain-dns'
+import { mockDNSAuto, setMockDNSAuto, MOCK_CNAME_TARGET, MOCK_INGRESS, mockDNS, mockDomainState, recheckMockDomain, tickMockDomain } from './domain-dns'
 import { installStorageMock, storageMockView, resetStoragePreview } from './storage'
 import { MOCK_DB_CATALOG, mockDbStorage, mockDbVersion } from './database-catalog'
 import { d2Enabled, enableD2, installD2Mock } from './d2'
@@ -1863,11 +1863,19 @@ on('POST', '/orgs/:org/services/:s/domains/:d/dns-check', (m) => {
   const domain = F.domains.find((d) => d.id === m[3] && d.service_id === m[2] && d.org_id === m[1])
   if (!domain) return err(404, 'not_found', 'domain not found')
   if (domain.generated) return err(422, 'invalid', 'generated hostnames are not checked')
-  return json(200, recheckMockDomain(domain))
+  return json(200, mockDNSAuto(recheckMockDomain(domain), flag('dnsauto', '')))
+})
+// ?dnsauto=created|existing|pending|off|no_provider|ambiguous|conflict|failed|no_permission|zone|none
+// forces that state for every custom domain; `fixed` keeps the defaults but Retry then succeeds.
+on('POST', '/orgs/:org/services/:s/domains/:d/dns-auto', (m, b) => {
+  if (roleOverride === 'viewer') return err(403, 'forbidden', 'member role required')
+  const domain = F.domains.find((d) => d.id === m[3] && d.service_id === m[2] && d.org_id === m[1])
+  if (!domain || domain.generated) return err(404, 'not_found', 'domain not found')
+  return json(200, setMockDNSAuto(tickMockDomain(domain), !!b.enabled, flag('dnsauto', '')))
 })
 on('GET', '/orgs/:org/services/:s/domains', (m, _b, url) => {
   const env = url.searchParams.get('environment')
-  return list(F.domains.filter((d) => d.service_id === m[2] && (!env || d.environment_id === env)).map((d) => tickMockDomain(d)))
+  return list(F.domains.filter((d) => d.service_id === m[2] && (!env || d.environment_id === env)).map((d) => mockDNSAuto(tickMockDomain(d), flag('dnsauto', ''))))
 })
 on('POST', '/orgs/:org/services/:s/domains', (m, b) => {
   if (!/^([a-z0-9-]+\.)+[a-z]{2,}$/i.test(b.hostname ?? '')) return err(422, 'invalid', 'invalid hostname', 'hostname')
@@ -1885,7 +1893,7 @@ on('POST', '/orgs/:org/services/:s/domains', (m, b) => {
   d.dns = mockDNS(d.hostname, 'verifying')
   d.state = mockDomainState(d)
   F.domains.push(d)
-  return json(201, d)
+  return json(201, mockDNSAuto(d, flag('dnsauto', '')))
 })
 on('DELETE', '/orgs/:org/domains/:d', (m) => {
   const i = F.domains.findIndex((x) => x.id === m[2])
@@ -3870,7 +3878,21 @@ function httpsState(key: string) {
   return state
 }
 function defaultZones(kind: string) {
-  return kind === 'cloudflare' ? ['example.com', 'test.io'] : ['example.org']
+  if (kind === 'cloudflare') return ['example.com', 'test.io']
+  if (kind === 'route53') return ['example.net', 'aws.example.com']
+  if (kind === 'digitalocean') return ['example.dev', 'do.example.com']
+  if (kind === 'hetzner') return ['example.eu', 'hz.example.com']
+  return ['example.org']
+}
+/** Token kinds carry `token`; the rest a `key_id` + `key_secret` pair. A new provider needs them; an edit may leave them blank. */
+function providerCredentialError(b: any, creating: boolean) {
+  const kind = b.kind ?? 'cloudflare'
+  const token = kind === 'cloudflare' || kind === 'digitalocean' || kind === 'hetzner'
+  if (!['cloudflare', 'route53', 'digitalocean', 'hetzner', 'alidns', 'tencentcloud', 'baiducloud'].includes(kind)) return err(422, 'invalid', 'unsupported provider kind', 'kind')
+  if (token) {
+    if (creating && !b.token) return err(422, 'invalid', 'token is required', 'token')
+  } else if (creating ? !b.key_id || !b.key_secret : !!b.key_id !== !!b.key_secret) return err(422, 'invalid', 'key_id and key_secret are required together', 'key_id')
+  return null
 }
 /** Platform providers shared into this org (§3.2), read-only and credential-free. */
 function sharedPlatformProviders(orgId: string): import('@/lib/types').DNSProvider[] {
@@ -3983,6 +4005,8 @@ on('PUT', '/orgs/:org/https/providers', (m, b) => {
   const orgId = m[1]!
   const state = httpsState(orgId)
   const old = state.providers.find((p) => p.id === b.id)
+  const credErr = providerCredentialError(b, !old)
+  if (credErr) return credErr
   const now = new Date().toISOString()
   if (old) {
     old.name = b.name
@@ -4101,6 +4125,8 @@ on('PUT', '/orgs/:org/projects/:project/https/providers', (m, b) => {
   const orgId = m[1]!
   const state = httpsState(orgId)
   const old = state.providers.find((p) => p.id === b.id)
+  const credErr = providerCredentialError(b, !old)
+  if (credErr) return credErr
   const now = new Date().toISOString()
   if (old) { old.name = b.name; old.updated_at = now }
   else state.providers.push({ id: rid('dns'), kind: b.kind ?? 'cloudflare', name: b.name, configured: true, updated_at: now, source: 'org', zones: defaultZones(b.kind), zones_at: now })
@@ -4206,6 +4232,8 @@ on('PUT', '/platform/https/providers', (_m, b) => {
   if (!platformAdmin) return err(403, 'forbidden', 'Owner required')
   const state = httpsState('platform')
   const old = state.providers.find((p) => p.id === b.id)
+  const credErr = providerCredentialError(b, !old)
+  if (credErr) return credErr
   const now = new Date().toISOString()
   if (b.shared_org_ids !== undefined) {
     const unknown = (b.shared_org_ids as string[]).find((id) => !F.orgs.some((o) => o.id === id))

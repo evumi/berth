@@ -141,6 +141,13 @@ type Manager struct {
 	// that do not exercise DNSRecords (New sets it to the real newProviderRecords; tests that
 	// do set it directly, often to an in-memory fake).
 	newRecords func(DNSCredentials) (providerRecords, error)
+	// customRecords builds the record client that writes custom domains' records
+	// (domain_records.go); nil turns that off (tests that do not exercise it).
+	customRecords func(DNSCredentials) (recordAPI, error)
+	// customKick schedules a pass of the custom domain records; customSem is the one turn
+	// passes and member actions share.
+	customKick chan struct{}
+	customSem  chan struct{}
 	// zoneRefreshSem bounds how many refreshZonesNow calls run at once, so a sweep that queues
 	// many providers at once (queueMissingZoneRefreshes) does not fire all their zone-listing
 	// API calls simultaneously. Buffered; acquired/released as a token, never closed.
@@ -203,6 +210,7 @@ func New(cfg Config, st store.Store, keys Keys, routes core.RouteRefresher) (*Ma
 	}
 	m.zones = fetchZones
 	m.newRecords = newProviderRecords
+	m.customRecords = newRecordAPI
 	return m, nil
 }
 
@@ -222,6 +230,7 @@ func newManager(cfg Config, st store.Store, keys Keys, routes core.RouteRefreshe
 		cfg: cfg, st: st, keys: keys, routes: routes, issuer: iss, http: ch, log: cfg.Log,
 		kick: make(chan struct{}, 1), backoff: map[string]backoffState{}, quotaWait: map[string]time.Time{}, orgOrders: map[string][]time.Time{},
 		zoneRefreshSem: make(chan struct{}, zoneRefreshConcurrency),
+		customKick:     make(chan struct{}, 1), customSem: make(chan struct{}, 1),
 	}
 }
 
@@ -240,6 +249,7 @@ func (m *Manager) DomainsChanged() {
 	if m.verifier != nil {
 		m.verifier.wake() // a new domain gets its first DNS check right away
 	}
+	m.customDNSChanged() // and its records, or a deleted one's records go
 }
 
 // Run syncs at start, on every DomainsChanged and every Interval until ctx ends.
@@ -251,6 +261,9 @@ func (m *Manager) Run(ctx context.Context) error {
 	defer t.Stop()
 	if m.verifier != nil {
 		go m.verifier.run(ctx)
+	}
+	if m.customDNSEnabled() {
+		go m.runCustomDNS(ctx)
 	}
 	for {
 		if mergePending {

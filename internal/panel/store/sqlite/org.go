@@ -725,14 +725,14 @@ func (s *orgStore) DeleteVariable(ctx context.Context, id string) error {
 
 // ---- domains ----
 
-const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint, storage_custom, dns_state`
+const domainCols = `id, org_id, service_id, environment_id, hostname, generated, cert_status, cert_error, created_at, storage_bucket, storage_endpoint, storage_custom, dns_state, dns_auto`
 
 func scanDomain(s scanner) (*core.Domain, error) {
 	var d core.Domain
 	var gen int
 	var created int64
-	var dnsState string
-	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint, &d.StorageCustom, &dnsState); err != nil {
+	var dnsState, dnsAuto string
+	if err := s.Scan(&d.ID, &d.OrgID, &d.ServiceID, &d.EnvironmentID, &d.Hostname, &gen, &d.CertStatus, &d.CertError, &created, &d.StorageBucket, &d.StorageEndpoint, &d.StorageCustom, &dnsState, &dnsAuto); err != nil {
 		return nil, err
 	}
 	d.Generated, d.CreatedAt = gen == 1, fromTS(created)
@@ -743,7 +743,22 @@ func scanDomain(s scanner) (*core.Domain, error) {
 			d.DNS = &st
 		}
 	}
+	if dnsAuto != "" {
+		var st core.DomainDNSAuto
+		// Same as dns_state: a malformed row is rewritten by the next pass.
+		if json.Unmarshal([]byte(dnsAuto), &st) == nil {
+			d.DNSAuto = &st
+		}
+	}
 	return &d, nil
+}
+
+func domainDNSAutoJSON(st *core.DomainDNSAuto) (string, error) {
+	if st == nil {
+		return "", nil
+	}
+	b, err := json.Marshal(st)
+	return string(b), err
 }
 
 func domainDNSJSON(st *core.DomainDNS) (string, error) {
@@ -807,8 +822,12 @@ func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 		if err != nil {
 			return err
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint), b2i(d.StorageCustom), dnsState)
+		dnsAuto, err := domainDNSAutoJSON(d.DNSAuto)
+		if err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO domains(`+domainCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			d.ID, t.org, d.ServiceID, d.EnvironmentID, d.Hostname, b2i(d.Generated), d.CertStatus, d.CertError, ts(d.CreatedAt), d.StorageBucket, b2i(d.StorageEndpoint), b2i(d.StorageCustom), dnsState, dnsAuto)
 		return mapErr(err, "domain")
 	})
 }
@@ -846,6 +865,54 @@ func (s *orgStore) UpdateDomainDNS(ctx context.Context, id string, st *core.Doma
 	}
 	res, err := s.d.q.ExecContext(ctx, `UPDATE domains SET dns_state = ? WHERE org_id = ? AND id = ?`, dnsState, s.org, id)
 	return affected(res, err, "domain")
+}
+
+// UpdateDomainDNSAuto stores the automatic DNS record state; UpdateDomain never writes it.
+func (s *orgStore) UpdateDomainDNSAuto(ctx context.Context, id string, st *core.DomainDNSAuto) error {
+	v, err := domainDNSAutoJSON(st)
+	if err != nil {
+		return err
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE domains SET dns_auto = ? WHERE org_id = ? AND id = ?`, v, s.org, id)
+	return affected(res, err, "domain")
+}
+
+func (s *orgStore) OwnedDNSRecords(ctx context.Context) ([]store.OwnedDNSRecord, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, hostname, provider_id, zone, type, value, record_id, created_at
+		FROM domain_dns_records WHERE org_id = ? ORDER BY created_at, record_id`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.OwnedDNSRecord
+	for rows.Next() {
+		var r store.OwnedDNSRecord
+		var created int64
+		if err := rows.Scan(&r.OrgID, &r.Hostname, &r.ProviderID, &r.Zone, &r.Type, &r.Value, &r.RecordID, &created); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = fromTS(created)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) AddOwnedDNSRecord(ctx context.Context, r *store.OwnedDNSRecord) error {
+	r.OrgID = s.org
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = now()
+	}
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO domain_dns_records(org_id, hostname, provider_id, zone, type, value, record_id, created_at)
+		VALUES (?,?,?,?,?,?,?,?)
+		ON CONFLICT(org_id, provider_id, record_id) DO UPDATE SET hostname = excluded.hostname, zone = excluded.zone,
+			type = excluded.type, value = excluded.value, created_at = excluded.created_at`,
+		s.org, r.Hostname, r.ProviderID, r.Zone, r.Type, r.Value, r.RecordID, ts(r.CreatedAt))
+	return mapErr(err, "dns record")
+}
+
+func (s *orgStore) DeleteOwnedDNSRecord(ctx context.Context, providerID, recordID string) error {
+	_, err := s.d.q.ExecContext(ctx, `DELETE FROM domain_dns_records WHERE org_id = ? AND provider_id = ? AND record_id = ?`, s.org, providerID, recordID)
+	return err
 }
 
 func (s *orgStore) DeleteDomain(ctx context.Context, id string) error {
