@@ -36,20 +36,20 @@ func TestPreviewKeysCrossTenant(t *testing.T) {
 	if err := a.CreateEnvironment(ctx, &core.Environment{ID: "env_3", ProjectID: "prj_org_a", Kind: core.EnvPreview, Name: "pr-5-x", PRNumber: 5, PRRepoID: 11}); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("duplicate (repo, PR): %v", err)
 	}
-	if e, err := a.EnvironmentForPR(ctx, "prj_org_a", 12, 5); err != nil || e.ID != "env_2" {
+	if e, err := a.EnvironmentForPR(ctx, "prj_org_a", core.RepoRef{ID: 12}, 5); err != nil || e.ID != "env_2" {
 		t.Fatalf("by repo: %+v %v", e, err)
 	}
-	if _, err := b.EnvironmentForPR(ctx, "prj_org_a", 11, 5); !errors.Is(err, core.ErrNotFound) {
+	if _, err := b.EnvironmentForPR(ctx, "prj_org_a", core.RepoRef{ID: 11}, 5); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("cross-org EnvironmentForPR: %v", err)
 	}
 
 	must(a.SetPushHead(ctx, &store.PushHead{RepoID: 11, Branch: "main", SHA: "a", PushedAt: time.Unix(100, 0)}))
-	if _, err := b.PushHead(ctx, 11, "main"); !errors.Is(err, core.ErrNotFound) {
+	if _, err := b.PushHead(ctx, core.RepoRef{ID: 11}, "main"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("cross-org PushHead: %v", err)
 	}
 	must(b.SetPushHead(ctx, &store.PushHead{OrgID: "org_a", RepoID: 11, Branch: "main", SHA: "evil", PushedAt: time.Unix(200, 0)}))
 	must(a.SetPushHead(ctx, &store.PushHead{RepoID: 11, Branch: "main", SHA: "old", PushedAt: time.Unix(50, 0)}))
-	if h, err := a.PushHead(ctx, 11, "main"); err != nil || h.SHA != "a" {
+	if h, err := a.PushHead(ctx, core.RepoRef{ID: 11}, "main"); err != nil || h.SHA != "a" {
 		t.Fatalf("A's push head: %+v %v", h, err)
 	}
 }

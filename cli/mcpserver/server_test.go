@@ -160,7 +160,7 @@ func TestEveryCommandIsClassified(t *testing.T) {
 		switch {
 		case a.tool == toolWrite && c.Method == "GET", a.tool == toolRead && c.Method != "GET":
 			t.Errorf("%s %s goes to %s", c.Method, c.Name, a.tool)
-		case a.tool == "" && c.Out != catalog.OutTerminal && c.Out != catalog.OutUpload && c.Out != catalog.OutDownload && !c.Secret:
+		case a.tool == "" && c.Out != catalog.OutTerminal && c.Out != catalog.OutUpload && c.Out != catalog.OutDownload && !c.Secret && !c.SecretInput:
 			t.Errorf("%s hidden even in high-risk mode: %s", c.Name, a.why)
 		}
 	}

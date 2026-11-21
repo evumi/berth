@@ -29,8 +29,10 @@ func (s *server) productionStatus(w http.ResponseWriter, r *http.Request) {
 	if out.Mode == "" {
 		out.Mode = core.ProductionDeployAuto
 	}
-	if svc.Source.Type == core.SourceGit && svc.Source.GitHubRepoID != 0 {
-		if out.Branch == "" {
+	if svc.Source.Type == core.SourceGit && !svc.Source.Repo().IsZero() {
+		// A GitLab or Gitea service always has a branch (the default one is filled in on
+		// connect); a GitHub App service may follow the repository's default branch.
+		if out.Branch == "" && svc.Source.GitHubRepoID != 0 {
 			if !s.githubReady() {
 				s.writeError(w, r, unavailable("the GitHub App"))
 				return
@@ -42,10 +44,12 @@ func (s *server) productionStatus(w http.ResponseWriter, r *http.Request) {
 			}
 			out.Branch = repo.DefaultBranch
 		}
-		out.Head, err = os.PushHead(ctx, svc.Source.GitHubRepoID, out.Branch)
-		if err != nil && !errors.Is(err, core.ErrNotFound) {
-			s.writeError(w, r, err)
-			return
+		if out.Branch != "" {
+			out.Head, err = os.PushHead(ctx, svc.Source.Repo(), out.Branch)
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				s.writeError(w, r, err)
+				return
+			}
 		}
 	}
 	envs, err := os.Environments(ctx, svc.ProjectID)

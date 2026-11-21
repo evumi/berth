@@ -505,6 +505,12 @@ type WebhookPayload struct {
 	DeploymentID string `json:"deployment_id,omitempty"`
 	Node         string `json:"node,omitempty"`
 	Hostname     string `json:"hostname,omitempty"`
+	// git.token_expiring only: the connection's name, its provider, the token's expiry date and
+	// the days left (Phase "expired" once past).
+	Connection string `json:"connection,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	ExpiresAt  string `json:"expires_at,omitempty"`
+	Days       *int   `json:"days,omitempty"`
 	// Alert rule events only.
 	State      string `json:"state,omitempty"`
 	IncidentID string `json:"incident_id,omitempty"`
@@ -537,6 +543,9 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		p := WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
 			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, State: e.State, IncidentID: e.IncidentID,
 			RuleID: e.RuleID, Phase: e.Phase, Title: title, Message: text, At: now, Test: e.Test}
+		if e.Kind == GitTokenExpiring {
+			p.Connection, p.Provider, p.ExpiresAt, p.Days = e.Connection, e.Provider, e.Expires.UTC().Format("2006-01-02"), &e.Days
+		}
 		if e.State != "" { // alert rule events
 			p.Value, p.Threshold = &e.Value, &e.Threshold
 		}

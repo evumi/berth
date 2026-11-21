@@ -7,7 +7,7 @@
 | 方案 | 一句话 | 第一期工作量 |
 |---|---|---|
 | [服务自动伸缩](autoscaling.md) | 先补"原地扩缩"，再在 panel 里按 CPU、内存、QPS 自动调副本数。**已实现第 1a、1b 期和快信号**（未做：两个告警、延迟指标、缩到零） | M + M |
-| [接入 GitLab 和 Gitea](git-providers.md) | 用"实例地址 + 令牌"连接，事件流水线和 GitHub 共用 | M（重构）+ M |
+| [接入 GitLab 和 Gitea](git-providers.md) | 用"实例地址 + 令牌"连接，事件流水线和 GitHub 共用。**已实现**（OAuth 按默认决定不做） | M（重构）+ M |
 | [生产发布管控](release-controls.md) | 冻结窗口、发布审批、限定谁能发生产，管控点在编排器。**已实现第 1 到 3 期**（未做：渠道内审批、金丝雀手动晋升） | S + M + M |
 | [数据库时间点恢复](database-pitr.md) | PostgreSQL 先行，agent 持续归档 WAL，恢复成新库 | M + L + M |
 | [对外暴露 TCP / UDP 端口](public-tcp-udp.md) | 复用数据库外部访问的端口发布和白名单机制 | S + M + M |

@@ -54,6 +54,8 @@ type Command struct {
 	// Secret commands answer with a credential and nothing else (a revealed value, a signed
 	// URL); MCP never runs them, so no secret reaches a model's context.
 	Secret bool
+	// SecretInput commands take an access token; MCP never runs them (see secretInputs).
+	SecretInput bool
 	// Redact are top-level answer keys holding a one-time credential (an invitation or share
 	// URL, a token secret); MCP replaces their values so the action itself still works.
 	Redact []string
@@ -135,7 +137,7 @@ func newCommand(s *spec) Command {
 		Name: s.name, Use: s.use, Method: s.method, Path: s.path, Scope: s.scope,
 		Group: strings.SplitN(s.name, " ", 2)[0], Out: s.out, Aliases: s.aliases,
 		HighRisk: highRiskScopes[s.scope], ReadOnly: s.method == "GET", Wait: s.wait, spec: s,
-		Secret: secretAnswers[s.name], Redact: oneTimeCredentials[s.name],
+		Secret: secretAnswers[s.name], SecretInput: secretInputs[s.name], Redact: oneTimeCredentials[s.name],
 		Destructive: isDestructive(s), Idempotent: s.method != "POST",
 	}
 	envDefault := func(name string, k Kind) string {

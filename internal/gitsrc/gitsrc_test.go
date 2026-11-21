@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -482,5 +483,161 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestValidateFetchRef(t *testing.T) {
+	for _, tc := range []struct {
+		ref string
+		ok  bool
+	}{
+		{"", true},
+		{"refs/pull/7/head", true},
+		{"refs/merge-requests/12/head", true},
+		{"main", false},
+		{"pull/7/head", false},
+		{"refs/pull/7/head:refs/heads/x", false},
+		{"refs/pull/*/head", false},
+		{"refs/pull/../x", false},
+		{"refs/pull/7 /head", false},
+		{"refs/pull/7\n/head", false},
+		{"refs/pull/7\t/head", false},
+		{"refs/pull/\x007/head", false},
+		{"+refs/pull/7/head", false},
+		{"refs/heads/-x/", false},
+	} {
+		err := ValidateFetchRef(tc.ref)
+		if tc.ok != (err == nil) || (err != nil && !errors.Is(err, ErrInvalidRef)) {
+			t.Errorf("ValidateFetchRef(%q) = %v, want ok=%v", tc.ref, err, tc.ok)
+		}
+	}
+}
+
+func TestCloneRejectsInvalidFetchRef(t *testing.T) {
+	f := newFixture(t)
+	h := f.commit(t, "c", map[string]string{"README": "x"})
+	_, err := Clone(context.Background(), Options{URL: f.url(), Ref: h.String(), FetchRef: "refs/pull/1/head:x", AllowLocal: true, TempDir: t.TempDir()})
+	if !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// With a local transport that serves the SHA, a valid FetchRef changes nothing.
+func TestCloneLocalFetchRefIgnoredWhenSHAServed(t *testing.T) {
+	f := newFixture(t)
+	h := f.commit(t, "c", map[string]string{"README": "x"})
+	co, err := Clone(context.Background(), Options{URL: f.url(), Ref: h.String(), FetchRef: "refs/pull/1/head", AllowLocal: true, TempDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer co.Close()
+	if co.CommitSHA != h.String() {
+		t.Fatalf("sha %s", co.CommitSHA)
+	}
+}
+
+func TestFetchRefSpec(t *testing.T) {
+	got := FetchRefSpec("refs/pull/7/head")
+	if string(got) != "+refs/pull/7/head:refs/remotes/origin/berth-pull" {
+		t.Fatalf("refspec = %q", got)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNormalizeHostPort(t *testing.T) {
+	for in, want := range map[string]string{
+		"Git.Corp.Example":       "git.corp.example:443",
+		"git.corp.example:8443":  "git.corp.example:8443",
+		"GIT.corp.example.:443":  "git.corp.example:443",
+		"10.0.0.5":               "10.0.0.5:443",
+		"[fd7a:115c:a1e0::1]":    "[fd7a:115c:a1e0::1]:443",
+		"[fd7a:115c:a1e0::1]:81": "[fd7a:115c:a1e0::1]:81",
+	} {
+		if got, ok := normalizeHostPort(in); !ok || got != want {
+			t.Errorf("normalizeHostPort(%q) = %q, %v; want %q", in, got, ok, want)
+		}
+	}
+	for _, in := range []string{"", "  ", ":443", "a b", "evil@host"} {
+		if got, ok := normalizeHostPort(in); ok {
+			t.Errorf("normalizeHostPort(%q) = %q, want refused", in, got)
+		}
+	}
+}
+
+// The allowed host may reach a private address; any other host, and loopback, link-local and
+// metadata addresses even for the allowed host, may not. The dial address is checked as the
+// transport dials it: host:port first, then the resolved IP in the Control hook.
+func TestAllowPrivateHostDialPolicy(t *testing.T) {
+	// Built the way Clone builds it, so the test fails if Clone stops carrying the host.
+	base, err := dialContext(context.Background(), Options{AllowPrivateHost: "Git.Corp.Example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		target    string // what the transport dials (before resolution)
+		resolved  string // what DNS returned
+		wantAllow bool
+	}{
+		{"allowed host, private", "git.corp.example:443", "10.0.0.5:443", true},
+		{"allowed host, mesh", "git.corp.example:443", "100.64.0.7:443", true},
+		{"allowed host, ULA", "git.corp.example:443", "[fd7a:115c:a1e0::1]:443", true},
+		{"allowed host, case", "GIT.corp.example:443", "10.0.0.5:443", true},
+		{"allowed host, public", "git.corp.example:443", "140.82.112.3:443", true},
+		{"allowed host, loopback", "git.corp.example:443", "127.0.0.1:443", false},
+		{"allowed host, link-local", "git.corp.example:443", "169.254.1.1:443", false},
+		{"allowed host, metadata", "git.corp.example:443", "169.254.169.254:443", false},
+		{"allowed host, metadata v6", "git.corp.example:443", "[fd00:ec2::254]:443", false},
+		{"allowed host, unspecified", "git.corp.example:443", "0.0.0.0:443", false},
+		{"other host, private", "evil.example:443", "10.0.0.5:443", false},
+		{"redirect host, private", "other.corp.example:443", "10.0.0.5:443", false},
+		{"allowed host other port", "git.corp.example:8443", "10.0.0.5:8443", false},
+		{"suffix host", "x.git.corp.example:443", "10.0.0.5:443", false},
+		{"other host, public", "evil.example:443", "140.82.112.3:443", true},
+	} {
+		ctx := withHostPolicy(base, tc.target)
+		err := dialControl(ctx, "tcp", tc.resolved, nil)
+		if tc.wantAllow != (err == nil) {
+			t.Errorf("%s: dialControl(%s via %s) = %v, want allow=%v", tc.name, tc.resolved, tc.target, err, tc.wantAllow)
+		}
+	}
+	// Without the option the policy is untouched.
+	noOpt := context.WithValue(context.Background(), policyKey{}, netguard.Policy{})
+	if err := dialControl(withHostPolicy(noOpt, "git.corp.example:443"), "tcp", "10.0.0.5:443", nil); err == nil {
+		t.Error("private address allowed without AllowPrivateHost")
+	}
+	// The agent's Deny list still applies to the allowed host.
+	deny := context.WithValue(context.Background(), policyKey{}, netguard.Policy{Deny: func() ([]netguard.Rule, error) {
+		return []netguard.Rule{{Prefix: netip.MustParsePrefix("172.20.0.0/16")}}, nil
+	}})
+	deny = context.WithValue(deny, allowPrivateHostKey{}, "git.corp.example:443")
+	ctx := withHostPolicy(deny, "git.corp.example:443")
+	if err := dialControl(ctx, "tcp", "172.20.0.9:443", nil); err == nil {
+		t.Error("deny-listed address allowed for the allowed host")
+	}
+	if err := dialControl(ctx, "tcp", "10.0.0.5:443", nil); err != nil {
+		t.Errorf("private address refused for the allowed host: %v", err)
+	}
+}
+
+func TestDialContextRejectsBadAllowedHost(t *testing.T) {
+	if _, err := dialContext(context.Background(), Options{AllowPrivateHost: "a b"}); err == nil {
+		t.Fatal("an invalid allowed host was accepted")
+	}
+	ctx, err := dialContext(context.Background(), Options{})
+	if err != nil || ctx.Value(allowPrivateHostKey{}) != nil {
+		t.Fatalf("no allowed host expected: %v %v", err, ctx.Value(allowPrivateHostKey{}))
+	}
+}
+
+func TestCloneRejectsInvalidUser(t *testing.T) {
+	f := newFixture(t)
+	h := f.commit(t, "c", map[string]string{"README": "x"})
+	for _, user := range []string{"a:b", "a\nb", strings.Repeat("u", 256)} {
+		if _, err := Clone(context.Background(), Options{URL: f.url(), Ref: h.String(), User: user, Token: "t", AllowLocal: true, TempDir: t.TempDir()}); err == nil {
+			t.Errorf("user %q accepted", user)
+		}
 	}
 }

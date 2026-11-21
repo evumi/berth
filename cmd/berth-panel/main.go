@@ -45,6 +45,7 @@ import (
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/georouting"
 	"github.com/evumi/berth/internal/panel/ghoidc"
+	"github.com/evumi/berth/internal/panel/gitconn"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/hostdns"
 	"github.com/evumi/berth/internal/panel/ingress"
@@ -539,6 +540,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return err
 	}
 	feedback := github.NewFeedback(ghApp, db, log.With("component", "github"))
+	// ---- GitLab and Gitea connections (internal/panel/gitconn) ----
+	gitConns := gitconn.New(gitconn.Config{Store: db, Box: box, PanelURL: pu.URL, Log: log.With("component", "git")})
+	feedback.Forge = gitConns
+	// ---- end GitLab and Gitea connections ----
 	reg := srv.Registry()
 	mn, err := c.multi.setup(c, db, srv, box, log)
 	if err != nil {
@@ -745,7 +750,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return err
 	}
-	gitTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
+	ghTokens := &github.GitTokens{App: ghApp, Store: db, Fallback: gitTok}
+	// Services connected through a GitLab or Gitea connection clone through it; others as before.
+	gitTokens := gitconn.Clones{M: gitConns, Next: ghTokens}
 	deps := deploy.Deps{
 		Store: db, Agents: agentchain.Deploy(reg, agentchain.Managers{EastWest: ew, ObjectStorage: storageMgr, Cron: cronMgr, Capabilities: capMgr}, projconfig.Agents{Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}), Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: objectstorage.RuntimeSecrets{Box: box, Storage: storageMgr}, Hooks: hooks,
 		GitTokens: gitTokens,
@@ -770,7 +777,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		for i := range refs {
 			refs[i] = strings.TrimSpace(refs[i])
 		}
-		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: gitTokens, Verifier: verifier, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, Wake: func() {
+		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: ghTokens, Verifier: verifier, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, Wake: func() {
 			if wakeRemote != nil {
 				wakeRemote()
 			}
@@ -979,6 +986,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Notifier: feedback, Heartbeats: reg, Quota: previewLimits, Branches: gitTokens, Config: previewHooks{config: cfgSvc, queues: capMgr, storage: storageMgr, cron: cronMgr},
 		ReleaseFrozen: releaseFrozen(data.notify, log)})
 	webhook := &github.Webhook{App: ghApp, Store: db, Handler: prev, Log: log.With("component", "github")}
+	gitHook := &gitconn.Webhook{M: gitConns, Handler: prev}
 	if remoteBuilds != nil {
 		webhook.WorkflowRuns = remoteBuilds
 	}
@@ -1013,7 +1021,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
-		GitHub: ghApp, GitHubWebhook: webhook, Previews: prev, GitHubSettings: ghSettings,
+		GitHub: ghApp, GitHubWebhook: webhook, GitConnections: gitConns, GitWebhook: gitHook, Previews: prev, GitHubSettings: ghSettings,
 		ActionsWorkflowRefs: actionsRefs(c.actionsWorkflowRefs),
 		P2:                  data.apiDeps(),
 		TrustedProxies:      trusted,
@@ -1047,7 +1055,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ObjectStorage:         storageMgr,
 		D2:                    d2Mgr,
 		// Template source is fetched with the same clone token policy as Git deployments.
-		TemplateFetcher: &templates.GitHub{Tokens: gitTokens},
+		TemplateFetcher: &templates.GitHub{Tokens: ghTokens},
 		Queues:          capMgr,
 		Cron:            cronMgr,
 		Alerts:          alertMgr, // alerts and uptime monitors (alerts.go)
@@ -1109,6 +1117,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		go remoteBuilds.Run(ctx)
 	}
 	go feedback.Run(ctx)
+	// ---- GitLab and Gitea connections: token expiry reminders (internal/panel/gitconn/expiry.go) ----
+	gitConns.SetNotifier(data.notify)
+	go gitConns.RunExpiry(ctx)
+	// ---- end GitLab and Gitea connections ----
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
@@ -1181,6 +1193,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	defer cancel()
 	_ = hs.Shutdown(shutdown)
 	drainWebhooks(webhook, 30*time.Second, log)
+	drainWebhooks(gitHook, 30*time.Second, log)
 	stopRuntime()
 	return nil
 }

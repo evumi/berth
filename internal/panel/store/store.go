@@ -168,6 +168,10 @@ type SystemStore interface {
 	// GitHub Actions builds (remotebuilds.go).
 	GitHubOutboxSystemStore
 	RemoteBuildSystemStore
+	// GitConnectionOrg is the org owning a connection: a provider webhook names only the
+	// connection, and the row itself is then read through that org's OrgStore.
+	GitConnectionOrg(ctx context.Context, id string) (string, error)
+
 	// P1 GitHub + previews.
 	// ClaimWebhookDelivery starts processing a GitHub delivery. It is not fresh (a replay) when
 	// the delivery id or the SHA-256 of the signed body was seen in the last 24 h and is done.
@@ -254,10 +258,12 @@ type DeployScope struct {
 // It wraps core.ErrConflict.
 var ErrDeliveryInProgress = fmt.Errorf("the webhook delivery is still being processed: %w", core.ErrConflict)
 
-// PreviewLink ties a preview environment to its pull request on GitHub (P1).
+// PreviewLink ties a preview environment to its pull request on GitHub, or (ConnectionID set)
+// to its merge or pull request on a GitLab or Gitea connection.
 type PreviewLink struct {
 	OrgID          string `json:"org_id"`
 	EnvironmentID  string `json:"environment_id"`
+	ConnectionID   string `json:"connection_id,omitempty"`
 	InstallationID int64  `json:"installation_id"`
 	RepoID         int64  `json:"repo_id"`        // base repository
 	RepoFullName   string `json:"repo_full_name"` // owner/name of the base repository
@@ -393,9 +399,9 @@ type OrgStore interface {
 	CreateEnvironment(ctx context.Context, e *core.Environment) error
 	Environment(ctx context.Context, id string) (*core.Environment, error)
 	Environments(ctx context.Context, projectID string) ([]core.Environment, error)
-	// EnvironmentForPR finds the preview of pull request pr of GitHub repository repoID (0:
+	// EnvironmentForPR finds the preview of pull request pr of repository repo (zero:
 	// previews not tied to a repository).
-	EnvironmentForPR(ctx context.Context, projectID string, repoID int64, pr int) (*core.Environment, error)
+	EnvironmentForPR(ctx context.Context, projectID string, repo core.RepoRef, pr int) (*core.Environment, error)
 	UpdateEnvironment(ctx context.Context, e *core.Environment) error
 	// UpdateEnvironmentIf writes e like UpdateEnvironment, but only while the stored status and
 	// head_sha are still status and head (CAS; core.ErrConflict otherwise), so a webhook that
@@ -543,8 +549,9 @@ type OrgStore interface {
 
 	AddInstallation(ctx context.Context, inst *core.GitHubInstallation) error
 	Installations(ctx context.Context) ([]core.GitHubInstallation, error)
-	// ServicesByRepo finds services connected to a GitHub repo (webhook fan-out, P1).
-	ServicesByRepo(ctx context.Context, githubRepoID int64) ([]core.Service, error)
+	// ServicesByRepo finds services connected to a repository (webhook fan-out): a GitHub
+	// repository when repo.Connection is empty, else one of that GitLab or Gitea connection.
+	ServicesByRepo(ctx context.Context, repo core.RepoRef) ([]core.Service, error)
 
 	// P2: backups, database links, notifications (data.go).
 	DataStore
@@ -578,11 +585,14 @@ type OrgStore interface {
 	PreviewLink(ctx context.Context, environmentID string) (*PreviewLink, error)
 	// SetPreviewLink inserts or replaces the link of a preview environment of this org.
 	SetPreviewLink(ctx context.Context, l *PreviewLink) error
-	// PushHead is the latest processed push to a branch of a GitHub repository (core.ErrNotFound
+	// PushHead is the latest processed push to a branch of a repository (core.ErrNotFound
 	// before the first).
-	PushHead(ctx context.Context, repoID int64, branch string) (*PushHead, error)
+	PushHead(ctx context.Context, repo core.RepoRef, branch string) (*PushHead, error)
 	// SetPushHead records a processed push. It never moves the head back to an older push.
 	SetPushHead(ctx context.Context, h *PushHead) error
+
+	// Git connections to GitLab and Gitea instances (git.go).
+	GitConnectionStore
 
 	// Share links of protected environments (preview protection). CreateShareLink checks
 	// that the environment belongs to this org.
@@ -639,9 +649,10 @@ type OwnedDNSRecord struct {
 
 // PushHead is the latest push webhook processed for a branch (P1).
 type PushHead struct {
-	OrgID    string    `json:"org_id"`
-	RepoID   int64     `json:"repo_id"`
-	Branch   string    `json:"branch"`
-	SHA      string    `json:"sha"`
-	PushedAt time.Time `json:"pushed_at"`
+	OrgID        string    `json:"org_id"`
+	ConnectionID string    `json:"connection_id,omitempty"` // empty: GitHub
+	RepoID       int64     `json:"repo_id"`
+	Branch       string    `json:"branch"`
+	SHA          string    `json:"sha"`
+	PushedAt     time.Time `json:"pushed_at"`
 }

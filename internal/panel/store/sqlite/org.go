@@ -275,14 +275,14 @@ func (s *orgStore) MarkProjectDeleting(ctx context.Context, id string) error {
 
 // ---- environments ----
 
-const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id, capability_scope, dns_code`
+const envCols = `id, org_id, project_id, kind, name, status, pr_number, branch, head_sha, from_fork, last_active, created_at, pr_repo_id, capability_scope, dns_code, pr_connection_id`
 
 func scanEnv(s scanner) (*core.Environment, error) {
 	var e core.Environment
 	var kind, status string
 	var fork int
 	var la, created int64
-	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID, &e.CapabilityScope, &e.DNSCode); err != nil {
+	if err := s.Scan(&e.ID, &e.OrgID, &e.ProjectID, &kind, &e.Name, &status, &e.PRNumber, &e.Branch, &e.HeadSHA, &fork, &la, &created, &e.PRRepoID, &e.CapabilityScope, &e.DNSCode, &e.PRConnectionID); err != nil {
 		return nil, err
 	}
 	e.Kind, e.Status, e.FromFork, e.LastActive, e.CreatedAt = core.EnvKind(kind), core.EnvStatus(status), fork == 1, fromTS(la), fromTS(created)
@@ -309,8 +309,8 @@ func (s *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) e
 		// Codes are always server-generated, including when callers clone an environment.
 		for range 32 {
 			e.DNSCode = ids.Random(6)
-			res, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_code) WHERE dns_code <> '' DO NOTHING`,
-				e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID, b2i(e.CapabilityScope), e.DNSCode)
+			res, err := t.d.q.ExecContext(ctx, `INSERT INTO environments(`+envCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_code) WHERE dns_code <> '' DO NOTHING`,
+				e.ID, s.org, e.ProjectID, e.Kind, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), ts(e.CreatedAt), e.PRRepoID, b2i(e.CapabilityScope), e.DNSCode, e.PRConnectionID)
 			if err != nil {
 				return mapErr(err, "environment")
 			}
@@ -352,9 +352,9 @@ func (s *orgStore) queryEnvs(ctx context.Context, q string, args ...any) ([]core
 	return out, rows.Err()
 }
 
-func (s *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repoID int64, pr int) (*core.Environment, error) {
+func (s *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repo core.RepoRef, pr int) (*core.Environment, error) {
 	e, err := scanEnv(s.d.q.QueryRowContext(ctx, `SELECT `+envCols+` FROM environments WHERE org_id = ? AND project_id = ? AND kind = 'preview'
-		AND pr_repo_id = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 1`, s.org, projectID, repoID, pr))
+		AND pr_connection_id = ? AND pr_repo_id = ? AND pr_number = ? ORDER BY created_at DESC LIMIT 1`, s.org, projectID, repo.Connection, repo.ID, pr))
 	return e, mapErr(err, "environment")
 }
 
@@ -368,7 +368,7 @@ func (s *orgStore) UpdateEnvironment(ctx context.Context, e *core.Environment) e
 		return core.ErrConflict
 	}
 	res, err := s.d.q.ExecContext(ctx, `UPDATE environments SET name = ?, status = ?, pr_number = ?, branch = ?, head_sha = ?, from_fork = ?, last_active = ?,
-		pr_repo_id = ? WHERE org_id = ? AND id = ?`, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), e.PRRepoID, s.org, e.ID)
+		pr_repo_id = ?, pr_connection_id = ? WHERE org_id = ? AND id = ?`, e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), e.PRRepoID, e.PRConnectionID, s.org, e.ID)
 	return affected(res, err, "environment")
 }
 
@@ -540,10 +540,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				dnsID = ""
 			}
 			v.DNSLabel = serviceDNSLabel(dnsID, org.Slug)
-			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
 				v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 				jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), v.Source.GitHubRepoID)
+				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
 			if err == nil {
 				n, e := res.RowsAffected()
 				if e != nil {
@@ -593,10 +593,10 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 
 // UpdateService updates everything except id, org, project and creation time.
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, port = ?, public = ?, replicas = ?,
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, git_connection_id = ?, git_repo_id = ?, port = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
 		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ? WHERE org_id = ? AND id = ?`,
-		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
 		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), s.org, v.ID)
 	return affected(res, err, "service")
@@ -1521,6 +1521,9 @@ func (s *orgStore) Installations(ctx context.Context) ([]core.GitHubInstallation
 	return out, rows.Err()
 }
 
-func (s *orgStore) ServicesByRepo(ctx context.Context, githubRepoID int64) ([]core.Service, error) {
-	return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND github_repo_id = ? ORDER BY created_at, id`, s.org, githubRepoID)
+func (s *orgStore) ServicesByRepo(ctx context.Context, repo core.RepoRef) ([]core.Service, error) {
+	if repo.Connection == "" {
+		return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND github_repo_id = ? AND git_connection_id = '' ORDER BY created_at, id`, s.org, repo.ID)
+	}
+	return s.queryServices(ctx, `SELECT `+serviceSelect+` FROM services WHERE org_id = ? AND git_connection_id = ? AND git_repo_id = ? ORDER BY created_at, id`, s.org, repo.Connection, repo.ID)
 }

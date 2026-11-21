@@ -20,7 +20,7 @@ export function sourceLabel(s: Source): string {
 
 export function SourceIcon({ service, className }: { service: Pick<Service, 'source' | 'stateful'>; className?: string }) {
   const Icon =
-    service.source.type === 'worker' ? Braces : service.source.type === 'database' || service.stateful ? Database : service.source.type === 'git' ? GitHubMark : Box
+    service.source.type === 'worker' ? Braces : service.source.type === 'database' || service.stateful ? Database : service.source.type === 'git' ? (service.source.git_connection_id ? GitBranch : GitHubMark) : Box
   return (
     <span className={cn('grid size-9 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface shadow-xs', className)}>
       <Icon className="size-4 text-subtitle" />

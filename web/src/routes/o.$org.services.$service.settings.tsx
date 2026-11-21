@@ -10,13 +10,14 @@ import { useForm, useStore } from '@tanstack/react-form'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, Database, GitBranch, Globe, Info, Package, Rocket, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
-import { qk } from '@/lib/queries'
+import { q, qk } from '@/lib/queries'
 import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
 import { commandPatch } from '@/lib/command'
 import { useT } from '@/i18n'
+import { useGitText } from '@/i18n/git'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceDeleteImpact } from '@/components/delete-impact'
@@ -120,6 +121,11 @@ function SettingsTab() {
   const me = useMe()
   const canWrite = can(role, 'member')
   const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: can(role, 'owner') && svc.source.type === 'image' })
+  const g = useGitText()
+  // A repository chosen through a GitLab/Gitea connection is managed there.
+  const gitConnId = svc.source.type === 'git' ? svc.source.git_connection_id : undefined
+  const gitConns = useQuery({ ...q.gitConnections(org), enabled: !!gitConnId })
+  const gitConnName = gitConns.data?.find((c) => c.id === gitConnId)?.name
   const qc = useQueryClient()
   const navigate = useNavigate()
   const search = Route.useSearch()
@@ -220,8 +226,8 @@ function SettingsTab() {
   const text = (name: 'repoUrl' | 'branch' | 'subdir' | 'dockerfilePath' | 'image' | 'healthPath', label: string, hint?: string, validate?: (x: string) => string | undefined) => (
     <form.Field name={name} validators={validate ? { onChange: ({ value }) => validate(value) } : undefined}>
       {(f) => (
-        <Field label={label} hint={hint} htmlFor={`s-${name}`} error={fieldError(f)}>
-          <Input id={`s-${name}`} disabled={!canWrite || (isWorker && name === 'healthPath')} value={f.state.value} onBlur={f.handleBlur} onChange={(e) => f.handleChange(e.target.value)} aria-invalid={!!fieldError(f)} className="font-mono" />
+        <Field label={label} hint={name === 'repoUrl' && gitConnId ? (gitConnName ? g.serviceConnected(gitConnName) : gitConns.isPending ? undefined : g.serviceConnectedMissing) : hint} htmlFor={`s-${name}`} error={fieldError(f)}>
+          <Input id={`s-${name}`} disabled={!canWrite || (isWorker && name === 'healthPath') || (name === 'repoUrl' && !!gitConnId && !!gitConnName)} value={f.state.value} onBlur={f.handleBlur} onChange={(e) => f.handleChange(e.target.value)} aria-invalid={!!fieldError(f)} className="font-mono" />
         </Field>
       )}
     </form.Field>

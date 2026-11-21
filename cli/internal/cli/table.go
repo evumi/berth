@@ -98,6 +98,18 @@ func printRows(items []any, next string, out io.Writer) error {
 		}
 		table = append(table, line)
 	}
+	if err := writeTable(table, widths, out); err != nil {
+		return err
+	}
+	if next != "" {
+		_, err := fmt.Fprintf(out, "\nnext: %s\n", next)
+		return err
+	}
+	return nil
+}
+
+// writeTable prints header and rows with each column padded to its width.
+func writeTable(table [][]string, widths []int, out io.Writer) error {
 	for _, line := range table {
 		var sb strings.Builder
 		for i, v := range line {
@@ -112,10 +124,6 @@ func printRows(items []any, next string, out io.Writer) error {
 		if _, err := fmt.Fprintln(out, strings.TrimRight(sb.String(), " ")); err != nil {
 			return err
 		}
-	}
-	if next != "" {
-		_, err := fmt.Fprintf(out, "\nnext: %s\n", next)
-		return err
 	}
 	return nil
 }

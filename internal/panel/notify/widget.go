@@ -119,6 +119,7 @@ var widgetSubjects = map[string][2]string{
 	ReleaseControl:        {"生产发布", "Production release"},
 	CertExpiring:          {"证书", "Certificate"},
 	CertFailed:            {"证书", "Certificate"},
+	GitTokenExpiring:      {"Git 令牌", "Git token"},
 	NodeOffline:           {"节点", "Node"},
 	BackupFailed:          {"备份", "Backup"},
 	ContainerCrashLoop:    {"容器反复崩溃", "Crash loop"},
@@ -185,6 +186,13 @@ func widgetFor(lang string, e Event, link string) widgetData {
 	case CertExpiring:
 		hostOnly(e.Hostname)
 		d.T, d.B = "warn", w.pick(fmt.Sprintf("%d 天后过期", e.Days), fmt.Sprintf("Expires in %d days", e.Days))
+	case GitTokenExpiring:
+		d.H, d.E = e.Connection, subject+" · "+e.Hostname
+		d.T = "warn"
+		d.B = w.pick(fmt.Sprintf("%d 天后过期", e.Days), fmt.Sprintf("Expires in %d days", e.Days))
+		if e.Phase == PhaseExpired {
+			d.T, d.B = "bad", w.pick("已过期", "Expired")
+		}
 	case CertFailed:
 		hostOnly(e.Hostname)
 		d.B = w.pick("签发失败", "Not issued")
@@ -312,6 +320,8 @@ func widgetLink(base string, e Event) string {
 		path = org + "/alerts"
 	case e.Kind == NodeOffline:
 		path = org + "/nodes"
+	case e.Kind == GitTokenExpiring:
+		path = org + "/settings/git"
 	case e.ServiceID == "":
 		return ""
 	case refFor(e) == "deployment:"+e.DeploymentID && e.DeploymentID != "":

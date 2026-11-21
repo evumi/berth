@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"time"
 
@@ -189,4 +190,22 @@ func covers(names []string, host string) bool {
 		}
 	}
 	return false
+}
+
+// GitTokenExpiring sends the reminder for a GitLab or Gitea connection's access token
+// (gitconn.Notifier). stage is 14 or 3 (the reminder) or -1 once it has expired. The
+// message names the connection and never carries the token.
+func (n *Notifier) GitTokenExpiring(orgID, name, provider, host string, expiresAt time.Time, stage int) {
+	// Whole days left, rounded up ("expires in 3 days" for 2.4 days), never 0 before expiry.
+	days := max(int((expiresAt.Sub(n.cfg.Now())+24*time.Hour-1)/(24*time.Hour)), 1)
+	e := Event{Kind: GitTokenExpiring, OrgID: orgID, Connection: name, Provider: provider, Hostname: host, Expires: expiresAt, Days: days}
+	if stage < 0 {
+		e.Phase, e.Days = PhaseExpired, 0
+	}
+	if n.PanelURL != nil {
+		if base := strings.TrimRight(strings.TrimSpace(n.PanelURL()), "/"); strings.HasPrefix(base, "https://") || strings.HasPrefix(base, "http://") {
+			e.Link = base + "/o/" + url.PathEscape(orgID) + "/settings/git"
+		}
+	}
+	n.Notify(e)
 }

@@ -43,7 +43,7 @@ func TestAnalyticsCapabilityMigration(t *testing.T) {
 	must(t, err)
 	_, err = raw.Exec(string(kind))
 	must(t, err)
-	for _, m := range []string{"0089_autoscale.sql", "0090_release_controls.sql", "0091_service_pause.sql", "0092_domain_dns_auto.sql"} {
+	for _, m := range []string{"0089_autoscale.sql", "0090_release_controls.sql", "0091_service_pause.sql", "0092_domain_dns_auto.sql", "0093_git_connections.sql"} {
 		b, err := migrationFS.ReadFile("migrations/" + m)
 		must(t, err)
 		_, err = raw.Exec(string(b))

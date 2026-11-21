@@ -71,13 +71,13 @@ func TestPushHeads(t *testing.T) {
 	db := openTest(t)
 	a := buildGraph(t, db, "alpha", 111)
 	os := db.Org(a.org.ID)
-	if _, err := os.PushHead(ctx, 9, "main"); !errors.Is(err, core.ErrNotFound) {
+	if _, err := os.PushHead(ctx, core.RepoRef{ID: 9}, "main"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("empty: %v", err)
 	}
 	t0 := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	must(t, os.SetPushHead(ctx, &store.PushHead{RepoID: 9, Branch: "main", SHA: "b", PushedAt: t0.Add(time.Hour)}))
 	must(t, os.SetPushHead(ctx, &store.PushHead{RepoID: 9, Branch: "main", SHA: "a", PushedAt: t0})) // older: ignored
-	h, err := os.PushHead(ctx, 9, "main")
+	h, err := os.PushHead(ctx, core.RepoRef{ID: 9}, "main")
 	must(t, err)
 	if h.SHA != "b" || !h.PushedAt.Equal(t0.Add(time.Hour)) {
 		t.Fatalf("head %+v", h)
@@ -97,14 +97,14 @@ func TestPreviewEnvironmentKey(t *testing.T) {
 	if err := mk("pr-5-other", 11, 5); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("second preview for (repo 11, #5): %v", err)
 	}
-	e11, err := os.EnvironmentForPR(ctx, a.project.ID, 11, 5)
+	e11, err := os.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: 11}, 5)
 	must(t, err)
-	e12, err := os.EnvironmentForPR(ctx, a.project.ID, 12, 5)
+	e12, err := os.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: 12}, 5)
 	must(t, err)
 	if e11.Name != "pr-5-web" || e12.Name != "pr-5-api" || e11.PRRepoID != 11 {
 		t.Fatalf("lookup by repo: %+v %+v", e11, e12)
 	}
-	if _, err := os.EnvironmentForPR(ctx, a.project.ID, 13, 5); !errors.Is(err, core.ErrNotFound) {
+	if _, err := os.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: 13}, 5); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("unknown repo: %v", err)
 	}
 }

@@ -97,6 +97,22 @@ type GitCloneSource interface {
 	GitClone(ctx context.Context, svc *core.Service) (cloneURL, token string, err error)
 }
 
+// GitCloneHints is an optional GitCloneSource extension for self-hosted forges: the ref on
+// the repository that holds a pull request's head (fetched when the server refuses an
+// arbitrary commit), and the one private host the clone may reach (a platform-trusted host).
+type GitCloneHints interface {
+	GitCloneHints(ctx context.Context, svc *core.Service, env *core.Environment) (fetchRef, privateHost string)
+}
+
+// GitBuildCredentials is an optional GitCloneSource extension that mints credentials for one
+// build (a read-only GitLab deploy token) instead of handing out a long-lived token. release
+// (may be nil) is called once the build is over, successful or not; user is the basic auth
+// username ("": the default). ok reports that the credentials are returned (minted, or the
+// long-lived ones when minting was refused); ok false leaves the build to GitClone.
+type GitBuildCredentials interface {
+	GitBuildCredentials(ctx context.Context, svc *core.Service, deploymentID string) (cloneURL, user, token string, release func(), ok bool, err error)
+}
+
 // StaticGitToken is one token for every repository; empty means anonymous clones.
 type StaticGitToken string
 

@@ -149,12 +149,28 @@ func (s *server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, conflict("services of other projects use a database this project shares; unlink them first"))
 		return
 	}
+	// Repositories whose Berth webhooks may go with the project (released once no other
+	// service of the org uses them).
+	var repos []core.RepoRef
+	if all, err := os.Services(ctx, p.ID); err == nil {
+		for _, svc := range all {
+			if ref := svc.Source.Repo(); ref.Connection != "" {
+				repos = append(repos, ref)
+			}
+		}
+	}
+	releaseHooks := func() {
+		for _, ref := range repos {
+			s.releaseGitHook(os.OrgID(), ref)
+		}
+	}
 	if s.d.Teardown != nil {
 		rep, err := s.d.Teardown.DeleteProject(ctx, os.OrgID(), p.ID)
 		if err != nil {
 			s.writeError(w, r, err)
 			return
 		}
+		releaseHooks()
 		s.certsChanged()
 		rep = teardownView(rep)
 		s.audit(r, os, "project.delete", "project:"+p.ID, teardownAudit(p.Name, rep))
@@ -177,6 +193,7 @@ func (s *server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.routesChanged(ctx)
+	releaseHooks()
 	s.audit(r, os, "project.delete", "project:"+p.ID, map[string]any{"name": p.Name})
 	noContent(w)
 }

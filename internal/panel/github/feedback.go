@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/gitprovider"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -25,6 +26,10 @@ import (
 // deploy.StatusHook. Work runs in the background, coalesced per deployment and per preview
 // (only the latest state is sent), so GitHub latency or outages never slow a deployment.
 type Feedback struct {
+	// Forge reports for services connected through GitLab and Gitea connections (the same
+	// statuses and preview comment). Nil: those services get no feedback.
+	Forge Forge
+
 	app   *App
 	store store.Store
 	log   *slog.Logger
@@ -34,6 +39,16 @@ type Feedback struct {
 	mu      sync.Mutex
 	running bool
 	wg      sync.WaitGroup
+}
+
+// errNoApp: a GitHub task waits for the GitHub App to be configured again.
+var errNoApp = errors.New("the GitHub App is not configured")
+
+// Forge is how Feedback reaches GitLab and Gitea (gitconn.Manager): the connection's client for
+// the repository's org.
+type Forge interface {
+	SetStatus(ctx context.Context, orgID string, repo core.RepoRef, sha string, st gitprovider.CommitStatus) error
+	UpsertComment(ctx context.Context, orgID string, repo core.RepoRef, number int, commentID int64, body string) (int64, error)
 }
 
 func NewFeedback(app *App, st store.Store, log *slog.Logger) *Feedback {
@@ -77,7 +92,7 @@ func (f *Feedback) drain(ctx context.Context) {
 	f.running = true
 	f.mu.Unlock()
 	defer func() { f.mu.Lock(); f.running = false; f.mu.Unlock() }()
-	if !f.app.Configured() {
+	if !f.app.Configured() && f.Forge == nil {
 		return
 	}
 	for ctx.Err() == nil {
@@ -103,6 +118,11 @@ func (f *Feedback) drain(ctx context.Context) {
 				err = nil
 			}
 			retry := time.Time{}
+			if errors.Is(err, errNoApp) {
+				// Kept until the app is configured again, as before GitLab and Gitea feedback
+				// shared this outbox: nothing is acknowledged and lost meanwhile.
+				retry, err = time.Now().Add(time.Minute), nil
+			}
 			if err != nil {
 				delay := time.Second * time.Duration(1<<min(task.Attempts, 10))
 				retry = time.Now().Add(delay)
@@ -125,7 +145,18 @@ func (f *Feedback) reportTask(ctx context.Context, t *store.GitHubTask) error {
 		if err := json.Unmarshal([]byte(t.Payload), &p); err != nil {
 			return err
 		}
-		_, err := f.app.UpsertComment(ctx, p.InstallationID, p.RepoID, p.Repo, p.Number, 0, commentMarker+"\n**Berth preview not created**\n\n"+p.Message+"\n")
+		body := commentMarker + "\n**Berth preview not created**\n\n" + p.Message + "\n"
+		if p.ConnectionID != "" {
+			if f.Forge == nil {
+				return nil
+			}
+			_, err := f.Forge.UpsertComment(ctx, t.OrgID, core.RepoRef{Connection: p.ConnectionID, ID: p.RepoID}, p.Number, 0, body)
+			return err
+		}
+		if !f.app.Configured() {
+			return errNoApp
+		}
+		_, err := f.app.UpsertComment(ctx, p.InstallationID, p.RepoID, p.Repo, p.Number, 0, body)
 		return err
 	}
 	return core.ErrInvalid
@@ -141,15 +172,16 @@ func (f *Feedback) PreviewChanged(orgID, envID string) {
 }
 
 type refusedPayload struct {
+	ConnectionID           string `json:",omitempty"`
 	InstallationID, RepoID int64
 	Repo                   string
 	Number                 int
 	Message                string
 }
 
-func (f *Feedback) PreviewRefused(orgID string, installationID, repoID int64, repo string, number int, msg string) {
-	body, _ := json.Marshal(refusedPayload{installationID, repoID, repo, number, msg})
-	f.enqueue(orgID, &store.GitHubTask{Key: fmt.Sprintf("refused|%d|%d", repoID, number), Kind: "refused", Payload: string(body)})
+func (f *Feedback) PreviewRefused(orgID string, ev gitprovider.PullRequestEvent, msg string) {
+	body, _ := json.Marshal(refusedPayload{ev.ConnectionID, ev.InstallationID, ev.RepoID, ev.RepoFullName, ev.Number, msg})
+	f.enqueue(orgID, &store.GitHubTask{Key: fmt.Sprintf("refused|%s|%d|%d", ev.ConnectionID, ev.RepoID, ev.Number), Kind: "refused", Payload: string(body)})
 }
 
 func statusFor(st core.DeployStatus) (state, desc string, ok bool) {
@@ -208,12 +240,31 @@ func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) er
 		}
 		return err
 	}
-	if svc.Source.GitHubRepoID == 0 || !shaRe.MatchString(d.CommitSHA) {
+	if svc.Source.Repo().IsZero() || !shaRe.MatchString(d.CommitSHA) {
 		return nil
 	}
 	state, desc, ok := statusFor(d.Status)
 	if !ok && d.Status != core.DeploySuperseded {
 		return nil
+	}
+	if svc.Source.GitConnectionID != "" {
+		if f.Forge == nil || !ok {
+			return nil
+		}
+		target := f.serviceURL(orgID, svc.ID)
+		if d.Status == core.DeployLive {
+			if u := f.url(ctx, os, svc.ID, env.ID); u != "" {
+				target = u
+			}
+		}
+		if d.Status == core.DeployDispatching || d.Status == core.DeployWaitingRunner {
+			desc = "Waiting to build" // GitHub Actions builds are GitHub-only
+		}
+		return f.Forge.SetStatus(ctx, orgID, svc.Source.Repo(), d.CommitSHA, gitprovider.CommitStatus{State: state, Description: desc,
+			Context: "berth/" + svc.Slug + "/" + env.Name, TargetURL: target})
+	}
+	if !f.app.Configured() {
+		return errNoApp
 	}
 	instID, repoID, repo := int64(0), svc.Source.GitHubRepoID, ""
 	if env.Kind == core.EnvPreview {
@@ -275,12 +326,23 @@ func (f *Feedback) reportPreview(ctx context.Context, orgID, envID string) error
 	if err != nil {
 		return err
 	}
+	if link.ConnectionID != "" && f.Forge == nil {
+		return nil
+	}
+	if link.ConnectionID == "" && !f.app.Configured() {
+		return errNoApp
+	}
 	body, err := f.commentBody(ctx, os, env)
 	if err != nil {
 		f.log.Warn("preview comment", "environment", envID, "err", err)
 		return err
 	}
-	id, err := f.app.UpsertComment(ctx, link.InstallationID, link.RepoID, link.RepoFullName, env.PRNumber, link.CommentID, body)
+	var id int64
+	if link.ConnectionID != "" {
+		id, err = f.Forge.UpsertComment(ctx, orgID, core.RepoRef{Connection: link.ConnectionID, ID: link.RepoID}, env.PRNumber, link.CommentID, body)
+	} else {
+		id, err = f.app.UpsertComment(ctx, link.InstallationID, link.RepoID, link.RepoFullName, env.PRNumber, link.CommentID, body)
+	}
 	if err != nil {
 		f.log.Warn("preview comment", "environment", envID, "err", err)
 		return err
@@ -479,6 +541,9 @@ func (f *Feedback) deactivatePreview(ctx context.Context, os store.OrgStore, env
 			}
 			if err != nil {
 				return err
+			}
+			if !f.app.Configured() {
+				return errNoApp
 			}
 			if mapping.GitHubID < 0 {
 				d.Status = core.DeploySuperseded

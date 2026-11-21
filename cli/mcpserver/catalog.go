@@ -44,6 +44,9 @@ func (s *server) access(c catalog.Command) access {
 	if c.Secret {
 		return access{why: c.Name + " answers with a secret value, which never goes to a model; run it with the berth CLI in a terminal"}
 	}
+	if c.SecretInput {
+		return access{why: c.Name + " sets or replaces a Git access token (or shares its route), which never passes through a model; run it with the berth CLI in a terminal"}
+	}
 	if s.opts.Surface == SurfaceRemote && remoteNever[c.Scope] {
 		return access{why: "scope " + c.Scope + " is not available over remote MCP"}
 	}

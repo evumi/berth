@@ -146,7 +146,7 @@ func TestWebhookRefusesDeliveriesWhileDraining(t *testing.T) {
 	if code := w.send("pull_request", pr(w.a, "opened", 9, sha1, w.a.repo)); code != 503 {
 		t.Fatalf("status %d", code)
 	}
-	if _, err := w.db.Org(w.a.org.ID).EnvironmentForPR(w.ctx, w.a.project.ID, w.a.repo, 9); err == nil {
+	if _, err := w.db.Org(w.a.org.ID).EnvironmentForPR(w.ctx, w.a.project.ID, core.RepoRef{ID: w.a.repo}, 9); err == nil {
 		t.Fatal("a delivery accepted after the drain created a preview")
 	}
 }

@@ -583,7 +583,7 @@ func (r *run) build(ctx context.Context) error {
 	if err := r.to(ctx, core.DeployBuilding, fmt.Sprintf("Building on node %s.", nodeName(node))); err != nil {
 		return err
 	}
-	repoURL, token := r.svc.Source.RepoURL, ""
+	repoURL, token, gitUser := r.svc.Source.RepoURL, "", ""
 	var buildSecrets map[string]string
 	var worker, app *store.WorkerDocument
 	if r.svc.Source.WorkerApp() {
@@ -607,10 +607,20 @@ func (r *run) build(ctx context.Context) error {
 		}
 		r.red = r.red.Add(bred...)
 	} else if worker == nil {
-		if cs, ok := r.o.git.(GitCloneSource); ok {
-			repoURL, token, err = cs.GitClone(ctx, r.svc)
-		} else {
-			token, err = r.o.git.GitToken(ctx, r.svc)
+		minted := false
+		if bc, ok := r.o.git.(GitBuildCredentials); ok {
+			var release func()
+			repoURL, gitUser, token, release, minted, err = bc.GitBuildCredentials(ctx, r.svc, r.dep.ID)
+			if release != nil {
+				defer release() // the build call below returns once the agent is done
+			}
+		}
+		if !minted && err == nil {
+			if cs, ok := r.o.git.(GitCloneSource); ok {
+				repoURL, token, err = cs.GitClone(ctx, r.svc)
+			} else {
+				token, err = r.o.git.GitToken(ctx, r.svc)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("could not get access to the repository: %w", err)
@@ -666,11 +676,14 @@ func (r *run) build(ctx context.Context) error {
 	defer cancel()
 	buildReq := &agentpb.Build{
 		OrgId: r.dep.OrgID, ProjectId: r.svc.ProjectID, ServiceId: r.svc.ID, DeploymentId: r.dep.ID,
-		RepoUrl: repoURL, Ref: ref, GitToken: token, Subdir: r.svc.Source.Subdir,
+		RepoUrl: repoURL, Ref: ref, GitToken: token, GitUser: gitUser, Subdir: r.svc.Source.Subdir,
 		DockerfilePath: r.svc.Source.DockerfilePath, Image: tag, BuildSecrets: buildSecrets, BuildEnv: buildEnv,
 		Redact: r.red.Values(), Push: push,
 		// A preview builds on the org's preview buildkitd, never with production's caches.
 		Preview: r.env.Kind == core.EnvPreview, EnvironmentId: r.env.ID,
+	}
+	if h, ok := r.o.git.(GitCloneHints); ok && worker == nil {
+		buildReq.FetchRef, buildReq.AllowPrivateHost = h.GitCloneHints(ctx, r.svc, r.env)
 	}
 	// A pushed image runs on any worker: when they all share one architecture and the builder
 	// has another (an arm64 Mac mini building for amd64 servers), cross-build for theirs.
@@ -1106,15 +1119,15 @@ func (r *run) volumeName(name string) string {
 // previewOfThisRepo reports whether the preview's pull request is on this service's
 // repository, so its head commit applies. Services of other repositories build their branch.
 func (r *run) previewOfThisRepo(ctx context.Context) bool {
-	repo := r.env.PRRepoID
-	if repo == 0 {
+	repo := r.env.PRRepo()
+	if repo.IsZero() {
 		l, err := r.os.PreviewLink(ctx, r.env.ID)
 		if err != nil {
-			return true // no GitHub link (previews created another way): keep the P0 behaviour
+			return true // no pull request link (previews created another way): keep the P0 behaviour
 		}
-		repo = l.RepoID
+		repo = core.RepoRef{Connection: l.ConnectionID, ID: l.RepoID}
 	}
-	return r.svc.Source.GitHubRepoID == repo
+	return r.svc.Source.Repo() == repo
 }
 
 // checkEnv re-reads the environment's status: rule 7 refuses to build or start anything in a

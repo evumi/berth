@@ -172,6 +172,9 @@ export interface Source {
   subdir?: string
   dockerfile_path?: string
   github_repo_id?: number
+  /** GitLab / Gitea: the org's Git connection and the repository's id on that instance. */
+  git_connection_id?: string
+  git_repo_id?: number
   image?: string
   registry_credential_id?: string
   database_kind?: string
@@ -1428,6 +1431,7 @@ export const NOTIFY_EVENTS = [
   'certificate.failed',
   'node.offline',
   'backup.failed',
+  'git.token_expiring',
 ] as const
 export type NotifyEvent = (typeof NOTIFY_EVENTS)[number]
 
@@ -1568,6 +1572,46 @@ export interface GitHubRepo {
   default_branch: string
   private: boolean
   installation_id: number
+}
+
+// GitLab / Gitea connections (token based). Never hold the token or the webhook secret.
+export type GitProvider = 'gitlab' | 'gitea'
+
+export interface GitConnection {
+  id: string
+  org_id: string
+  provider: GitProvider
+  base_url: string
+  name: string
+  account: string
+  token_last4: string
+  /** Omitted when the token never expires or the expiry is unknown. */
+  token_expires_at?: string
+  status: 'ok' | 'error'
+  problem?: string
+  created_by: string
+  created_at: string
+  webhook_url: string
+  /** Services connected through it. */
+  services: number
+}
+
+export interface GitConnectionInput {
+  provider: GitProvider
+  base_url: string
+  token: string
+  name?: string
+}
+
+/** A repository a connection's token can reach. `can_admin` false: no webhook, no push deploys. */
+export interface GitRepo {
+  id: number
+  full_name: string
+  clone_url: string
+  web_url: string
+  default_branch: string
+  private: boolean
+  can_admin: boolean
 }
 
 export interface GitHubInstallation {

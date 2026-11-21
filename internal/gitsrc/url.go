@@ -92,6 +92,21 @@ func ValidateRef(ref string) error {
 	return nil
 }
 
+// ValidateFetchRef checks a remote ref used to fetch a pull/merge request head. Empty is fine.
+// It is stricter than ValidateRef: a full ref name only, no refspec syntax.
+func ValidateFetchRef(ref string) error {
+	if ref == "" {
+		return nil
+	}
+	if !strings.HasPrefix(ref, "refs/") || strings.ContainsAny(ref, ":*") {
+		return fmt.Errorf("%w: fetch ref %q", ErrInvalidRef, ref)
+	}
+	if err := ValidateRef(ref); err != nil {
+		return fmt.Errorf("%w: fetch ref %q", ErrInvalidRef, ref)
+	}
+	return nil
+}
+
 // CleanRelPath validates a repository-relative path (a subdir or a Dockerfile path) and returns
 // it cleaned, slash-separated, without a leading "./". "" and "." mean the repository root.
 // Absolute paths and paths that climb out of the root are rejected.

@@ -15,47 +15,17 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/gitprovider"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// PushEvent is a push to a branch of a connected repository.
-type PushEvent struct {
-	InstallationID int64
-	RepoID         int64
-	RepoFullName   string
-	DefaultBranch  string
-	Branch         string
-	SHA            string
-	Message        string
-	// PushedAt is repository.pushed_at of the payload (zero when absent). Signed bodies can be
-	// replayed, so a push older than the latest one processed for the branch is ignored.
-	PushedAt time.Time
-}
-
-// PullRequestEvent is an opened/reopened/synchronize/closed pull request.
-type PullRequestEvent struct {
-	Action         string // opened | reopened | synchronize | closed
-	InstallationID int64
-	RepoID         int64 // base repository
-	RepoFullName   string
-	Number         int
-	Title          string
-	HeadSHA        string
-	HeadRef        string
-	HeadRepoID     int64 // 0 when the head repository was deleted
-	Merged         bool
-}
-
-// FromFork reports whether the head lives in another repository than the base. A deleted head
-// repository counts as a fork: its code cannot be attributed to the base repository.
-func (e PullRequestEvent) FromFork() bool { return e.HeadRepoID != e.RepoID }
-
-// EventHandler acts on webhook events for the org that owns the installation. orgID always
-// comes from the panel's own installation table, never from the payload.
-type EventHandler interface {
-	Push(ctx context.Context, orgID string, ev PushEvent) error
-	PullRequest(ctx context.Context, orgID string, ev PullRequestEvent) error
-}
+// The event types are provider-neutral (gitprovider); GitHub events carry InstallationID and
+// no ConnectionID.
+type (
+	PushEvent        = gitprovider.PushEvent
+	PullRequestEvent = gitprovider.PullRequestEvent
+	EventHandler     = gitprovider.EventHandler
+)
 
 // Webhook serves POST /api/v1/github/webhook.
 type Webhook struct {
@@ -363,7 +333,7 @@ func disconnectRepos(ctx context.Context, os store.OrgStore, repoIDs []int64) er
 		if id == 0 {
 			continue
 		}
-		svcs, err := os.ServicesByRepo(ctx, id)
+		svcs, err := os.ServicesByRepo(ctx, core.RepoRef{ID: id})
 		if err != nil {
 			return err
 		}

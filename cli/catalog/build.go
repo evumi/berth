@@ -104,7 +104,7 @@ var flagUsage = map[string]string{
 	"variable": "Variable ID", "domain": "Domain ID", "share": "Share link ID", "user": "User ID", "invitation": "Invitation ID",
 	"bucket": "Bucket ID", "binding": "Binding ID", "replica": "Replica ID", "credential": "Registry credential ID", "template": "Template ID",
 	"target": "Linked service ID", "token": "API token ID", "certificate": "Certificate request ID", "provider": "DNS provider ID",
-	"revision": "Worker revision", "version": "Config version number", "id": "Message ID", "installation": "GitHub installation ID",
+	"revision": "Worker revision", "version": "Config version number", "id": "Message ID", "installation": "GitHub installation ID", "connection": "Git connection ID (gcn_...)",
 	"queue": "Queue name", "key": "Key (percent-encoded on the wire)", "capability": "Capability name (cron, kv, queues, alarms, storage, d2)",
 	"instance": "Instance ID", "volume": "Volume name", "exclusion": "WAF exclusion ID", "kind": "Script kind (request, webhook or deploy)",
 	"webhook": "Script webhook ID", "rule": "Alert rule ID", "monitor": "Uptime monitor ID", "drain": "Log drain ID", "import": "Database import ID",

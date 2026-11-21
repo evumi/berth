@@ -18,6 +18,7 @@ import { Card, CardBody, CardFooter, CardHeader, Panel } from '@/components/ui/c
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
+import { TrustedGitHostsSection } from '@/components/git-connections'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
 interface PlatformSearch {
@@ -86,6 +87,7 @@ function PlatformSections() {
     <>
       <PlatformSectionNav org={org} current={section} />
       {section === 'domain' && <PanelDomainSection />}
+      {section === 'git' && <TrustedGitHostsSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>
           <HTTPSSettings key={section} scope="platform" org={org} canWrite section={section} />

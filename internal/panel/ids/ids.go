@@ -25,6 +25,7 @@ const (
 	Certificate         = "crt"
 	Audit               = "aud"
 	GitHubInst          = "ghi"
+	GitConnection       = "gcn"
 	AnalyticsProvider   = "anp"
 	AnalyticsConnection = "anc"
 	AnalyticsBinding    = "anb"

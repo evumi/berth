@@ -130,7 +130,7 @@ func (b *Builder) prepareSource(ctx context.Context, req *agentpb.Build, worker 
 		progress := newGitProgress(out)
 		defer progress.Flush()
 		var err error
-		co, err = gitsrc.Clone(ctx, gitsrc.Options{Dial: dial, URL: req.GetRepoUrl(), Ref: req.GetRef(), Token: req.GetGitToken(), Subdir: req.GetSubdir(), AllowLocal: b.cfg.AllowLocalGit, AllowPrivate: b.cfg.AllowPrivateGit, MaxBytes: b.cfg.MaxRepoBytes, Timeout: b.cfg.CloneTimeout, StallTimeout: b.cfg.CloneStallTimeout, TempDir: b.cfg.TempDir, Progress: progress, Logf: func(format string, args ...any) { out.Line("git: " + fmt.Sprintf(format, args...)) }})
+		co, err = gitsrc.Clone(ctx, gitsrc.Options{Dial: dial, URL: req.GetRepoUrl(), Ref: req.GetRef(), Token: req.GetGitToken(), User: req.GetGitUser(), FetchRef: req.GetFetchRef(), AllowPrivateHost: req.GetAllowPrivateHost(), Subdir: req.GetSubdir(), AllowLocal: b.cfg.AllowLocalGit, AllowPrivate: b.cfg.AllowPrivateGit, MaxBytes: b.cfg.MaxRepoBytes, Timeout: b.cfg.CloneTimeout, StallTimeout: b.cfg.CloneStallTimeout, TempDir: b.cfg.TempDir, Progress: progress, Logf: func(format string, args ...any) { out.Line("git: " + fmt.Sprintf(format, args...)) }})
 		return err
 	})
 	if err != nil {

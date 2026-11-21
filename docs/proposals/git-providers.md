@@ -1,6 +1,7 @@
 # 方案：接入 GitLab 和 Gitea
 
-> 状态：方案，未实现。事实截至 2026-11-18，代码引用对应当时的 `main`。
+> 状态：第 0 到 4 期已实现，OAuth 按"默认决定"不做（见下）。事实截至 2026-11-18，"现状"一节仍是实现前的代码；实现后的行为以 `docs/ARCHITECTURE.md` "GitLab and Gitea connections" 和 `docs/API.md` "GitLab and Gitea connections" 为准。
+> 与方案的差异：仓库定位用 `core.RepoRef{Connection, ID}`，放在 `internal/core`（存储层也要用），`gitprovider` 只放事件和客户端接口；服务上新增 `git_connection_id`、`git_repo_id` 两列，GitHub 继续用 `github_repo_id`；推送去重表改名为 `git_push_heads`；回写复用 GitHub 的 outbox（`github.Forge` 接口），没有新表；`Build` 加了 `fetch_ref`、`allow_private_host` 和 `git_user`（`git_user` 给 GitLab 每次构建的 deploy token 用，其余仍用 `x-access-token`）；GitLab 推送和 Gitea 推送都不带推送时间，所以改为"推送的提交仍是分支最新提交才部署"；对真实 Gitea（1.24.7 容器）跑过一次完整流程并通过（连接、Webhook 签名、推送、PR、状态、评论、用 `x-access-token` 加令牌克隆私有仓库、断开），之后按要求删掉了这个容器测试和它的 CI 工作流；日常测试 Gitea 和 GitLab 都用 Go 替身（`giteatest`、`gitlabtest`）。vercel-labs/emulate（到 0.14.0）没有 GitLab 和 Gitea 服务，用不上。
 > 【待验证】表示实现前需要对着真实实例确认。Forgejo 的 API 与 Gitea 兼容，下文的 Gitea 都包含 Forgejo【待验证】。
 
 ## 结论先行
@@ -168,7 +169,7 @@
 | 1 | Gitea：连接、列仓库、克隆、推送自动部署、可信主机 | M |
 | 2 | GitLab：同上 | S 到 M（接口已定） |
 | 3 | 两家的 PR / MR 预览、fork 审批、评论、提交状态 | M |
-| 4 | GitLab 每次构建的 deploy token、OAuth 授权、令牌到期提醒 | M |
+| 4 | GitLab 每次构建的 deploy token、令牌到期提醒（**已实现**）；OAuth 授权（**不做**，见默认决定 4） | M |
 
 第 0 期单独合并。先做 Gitea 是因为它能用真实容器做端到端测试，接口也和 GitHub 最像。
 
@@ -179,3 +180,4 @@
 1. **第一期把连接令牌直接下发给构建节点。** 和 GitHub 令牌走同一条 mTLS 通道，同样脱敏。GitLab 每次构建单独签发只读 deploy token 放在第 4 期。文档里建议用户使用权限最小的令牌。
 2. **内网实例通过"平台管理员的可信 Git 主机列表"支持。** 不在列表里的内网地址一律拒绝。
 3. **API 字段不做统一。** 新提供方用 `git_connection_id` 加 `git_repo_id`，GitHub 保留 `github_repo_id`。现有客户端和存量数据不受影响。
+4. **不做 OAuth 授权。** 机器人账号的访问令牌对内网实例同样适用，不需要平台管理员在每个实例上注册应用，也不会因为某个人离职而失效。令牌到期由提醒和每 12 小时的重新校验兜底。

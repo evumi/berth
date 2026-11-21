@@ -25,24 +25,24 @@ type BranchHeads interface {
 // ErrNoApprovedCommit: a preview of the pull request's repository has no commit to deploy.
 var ErrNoApprovedCommit = errors.New("the preview environment has no approved commit to deploy")
 
-// PRRepo is the GitHub id of the repository whose pull request env previews (0: not known).
-func PRRepo(ctx context.Context, os store.OrgStore, env *core.Environment) int64 {
+// PRRepo is the repository whose pull request env previews (zero: not known).
+func PRRepo(ctx context.Context, os store.OrgStore, env *core.Environment) core.RepoRef {
 	if env.PRRepoID != 0 {
-		return env.PRRepoID
+		return env.PRRepo()
 	}
 	if l, err := os.PreviewLink(ctx, env.ID); err == nil {
-		return l.RepoID
+		return core.RepoRef{Connection: l.ConnectionID, ID: l.RepoID}
 	}
-	return 0
+	return core.RepoRef{}
 }
 
 // OfPR reports whether svc builds from the pull request's repository. Without a known
 // repository (previews not made from a GitHub pull request) every git service does.
-func OfPR(svc *core.Service, prRepo int64) bool {
+func OfPR(svc *core.Service, prRepo core.RepoRef) bool {
 	if svc.Source.Type != core.SourceGit {
 		return false
 	}
-	return prRepo == 0 || svc.Source.GitHubRepoID == prRepo
+	return prRepo.IsZero() || svc.Source.Repo() == prRepo
 }
 
 // PinDeployment fills d.CommitSHA (or the image to reuse) for a deployment of svc in the
@@ -71,7 +71,7 @@ func PinDeployment(ctx context.Context, os store.OrgStore, env *core.Environment
 		d.CommitSHA = env.HeadSHA
 		return " (commit " + shortSHA(env.HeadSHA) + ")", nil
 	}
-	if heads != nil && svc.Source.GitHubRepoID != 0 {
+	if heads != nil && !svc.Source.Repo().IsZero() {
 		if sha, err := heads.BranchHead(ctx, os, svc); err == nil && shaRe.MatchString(sha) {
 			d.CommitSHA = sha
 			return " (" + svc.Source.Branch + " at " + shortSHA(sha) + ")", nil
@@ -167,16 +167,16 @@ func EnvName(n int, repoFullName string, multiRepo bool) string {
 	return name + "-" + suffix
 }
 
-// multiRepo reports whether the project's services come from more than one GitHub repository.
+// multiRepo reports whether the project's services come from more than one repository.
 func multiRepo(ctx context.Context, os store.OrgStore, projectID string) (bool, error) {
 	svcs, err := os.Services(ctx, projectID)
 	if err != nil {
 		return false, err
 	}
-	seen := map[int64]bool{}
+	seen := map[core.RepoRef]bool{}
 	for _, s := range svcs {
-		if s.Source.GitHubRepoID != 0 {
-			seen[s.Source.GitHubRepoID] = true
+		if r := s.Source.Repo(); !r.IsZero() {
+			seen[r] = true
 		}
 	}
 	return len(seen) > 1, nil

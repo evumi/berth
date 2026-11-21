@@ -177,7 +177,7 @@ func TestProjectsAndEnvironments(t *testing.T) {
 	_, err := os.CreateProject(ctx, &core.Project{Slug: "app", Name: "dup"})
 	isErr(t, err, core.ErrConflict)
 
-	e, err := os.EnvironmentForPR(ctx, g.project.ID, 0, 8)
+	e, err := os.EnvironmentForPR(ctx, g.project.ID, core.RepoRef{ID: 0}, 8)
 	must(t, err)
 	e.Status, e.HeadSHA, e.LastActive = core.EnvSleeping, "abc", time.Now()
 	must(t, os.UpdateEnvironment(ctx, e))
@@ -248,7 +248,7 @@ func TestServices(t *testing.T) {
 	if updated, _ := os.Service(ctx, s.ID); updated.DuckDB == nil || updated.DuckDB.R2 == nil || updated.DuckDB.R2.Prefix != "app" || updated.DuckDB.Writer != "handoff-v1" || !updated.InstanceAddressing {
 		t.Fatalf("duckdb update %+v", updated.DuckDB)
 	}
-	byRepo, _ := os.ServicesByRepo(ctx, 43)
+	byRepo, _ := os.ServicesByRepo(ctx, core.RepoRef{ID: 43})
 	if len(byRepo) != 1 || byRepo[0].Name != "database" {
 		t.Fatalf("by repo %+v", byRepo)
 	}

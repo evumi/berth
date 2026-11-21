@@ -51,9 +51,81 @@ func TestCrossTenant(t *testing.T) {
 		}
 	}
 
+	addGitFixture(t, db, a)
 	invite := &core.Invitation{ID: "inv_alpha", Email: "invited@example.com", Role: core.RoleMember, TokenHash: []byte("alpha-hash"), CreatedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
 	must(t, db.Org(a.org.ID).CreateInvitation(ctx, invite))
 	cases := map[string]func(t *testing.T){
+		"CreateGitConnection": func(t *testing.T) {
+			// A caller-supplied org id is ignored, and A's connection id cannot be taken over.
+			c := gitConn("bravo")
+			c.OrgID = a.org.ID
+			must(t, sb.CreateGitConnection(ctx, c))
+			if c.OrgID != b.org.ID {
+				t.Fatal("connection created outside B")
+			}
+			if _, err := db.Org(a.org.ID).GitConnection(ctx, c.ID); !errors.Is(err, core.ErrNotFound) {
+				t.Fatalf("A sees B's connection: %v", err)
+			}
+			dup := gitConn("hijack")
+			dup.ID = a.gitConn.ID
+			if err := sb.CreateGitConnection(ctx, dup); !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("reusing A's connection id: %v", err)
+			}
+		},
+		"GitConnection": func(t *testing.T) { _, err := sb.GitConnection(ctx, a.gitConn.ID); notFound(t, err) },
+		"GitConnections": func(t *testing.T) {
+			l, err := sb.GitConnections(ctx)
+			must(t, err)
+			noA(t, l)
+			for _, c := range l {
+				if c.ID == a.gitConn.ID {
+					t.Fatal("listed A's connection")
+				}
+			}
+		},
+		"UpdateGitConnection": func(t *testing.T) {
+			c := *a.gitConn
+			c.Name, c.Account, c.TokenLast4, c.Status = "hijack", "hijack", "evil", "error"
+			c.TokenCipher = []byte("hijacked")
+			notFound(t, sb.UpdateGitConnection(ctx, &c))
+		},
+		"SetGitConnectionName":   func(t *testing.T) { notFound(t, sb.SetGitConnectionName(ctx, a.gitConn.ID, "hijack")) },
+		"SetGitConnectionStatus": func(t *testing.T) { notFound(t, sb.SetGitConnectionStatus(ctx, a.gitConn.ID, "error", "hijack")) },
+		"SetGitConnectionTokenInfo": func(t *testing.T) {
+			notFound(t, sb.SetGitConnectionTokenInfo(ctx, a.gitConn.ID, "hijack", time.Now().Add(time.Hour)))
+		},
+		"SetGitConnectionReminder": func(t *testing.T) { notFound(t, sb.SetGitConnectionReminder(ctx, a.gitConn.ID, 3)) },
+		"DeleteGitConnection":      func(t *testing.T) { notFound(t, sb.DeleteGitConnection(ctx, a.gitConn.ID)) },
+		"PutGitRepoHook": func(t *testing.T) {
+			// Neither a new hook on A's connection nor an overwrite of A's hook.
+			notFound(t, sb.PutGitRepoHook(ctx, &core.GitRepoHook{ConnectionID: a.gitConn.ID, RepoID: 77, HookID: 1}))
+			notFound(t, sb.PutGitRepoHook(ctx, &core.GitRepoHook{ConnectionID: a.gitConn.ID, RepoID: a.gitHook.RepoID, HookID: 1}))
+		},
+		"GitRepoHook": func(t *testing.T) {
+			_, err := sb.GitRepoHook(ctx, a.gitConn.ID, a.gitHook.RepoID)
+			notFound(t, err)
+		},
+		"GitRepoHooks": func(t *testing.T) {
+			l, err := sb.GitRepoHooks(ctx, a.gitConn.ID)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatalf("listed A's hooks: %+v", l)
+			}
+		},
+		"DeleteGitRepoHook": func(t *testing.T) { notFound(t, sb.DeleteGitRepoHook(ctx, a.gitConn.ID, a.gitHook.RepoID)) },
+		"ServicesByConnection": func(t *testing.T) {
+			l, err := sb.ServicesByConnection(ctx, a.gitConn.ID)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatalf("listed A's services: %+v", l)
+			}
+			// The same holds for the repository lookup webhooks use.
+			l, err = sb.ServicesByRepo(ctx, core.RepoRef{Connection: a.gitConn.ID, ID: a.gitHook.RepoID})
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatalf("ServicesByRepo listed A's services: %+v", l)
+			}
+		},
 		"ServiceGeoRouting": func(t *testing.T) { _, e := sb.ServiceGeoRouting(ctx, a.service.ID); notFound(t, e) },
 		"ServiceEdgeCache":  func(t *testing.T) { _, e := sb.ServiceEdgeCache(ctx, a.service.ID); notFound(t, e) },
 		"PutServiceEdgeCache": func(t *testing.T) {
@@ -196,7 +268,7 @@ func TestCrossTenant(t *testing.T) {
 		"Environment":  func(t *testing.T) { _, err := sb.Environment(ctx, a.prod.ID); notFound(t, err) },
 		"Environments": func(t *testing.T) { l, err := sb.Environments(ctx, a.project.ID); must(t, err); noA(t, l) },
 		"EnvironmentForPR": func(t *testing.T) {
-			_, err := sb.EnvironmentForPR(ctx, a.project.ID, a.repoID, a.preview.PRNumber)
+			_, err := sb.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: a.repoID}, a.preview.PRNumber)
 			notFound(t, err)
 		},
 		"UpdateEnvironment": func(t *testing.T) {
@@ -524,7 +596,7 @@ func TestCrossTenant(t *testing.T) {
 		},
 		"Installations": func(t *testing.T) { l, err := sb.Installations(ctx); must(t, err); noA(t, l) },
 		"ServicesByRepo": func(t *testing.T) {
-			l, err := sb.ServicesByRepo(ctx, a.repoID)
+			l, err := sb.ServicesByRepo(ctx, core.RepoRef{ID: a.repoID})
 			must(t, err)
 			noA(t, l)
 			noA(t, mustServices(t, sb, b.repoID))
@@ -538,7 +610,7 @@ func TestCrossTenant(t *testing.T) {
 			notFound(t, sb.SetPreviewCopyKeys(ctx, a.project.ID, []string{"EVIL"}))
 		},
 		"PreviewLink": func(t *testing.T) { _, err := sb.PreviewLink(ctx, a.preview.ID); notFound(t, err) },
-		"PushHead":    func(t *testing.T) { _, err := sb.PushHead(ctx, a.repoID, "main"); notFound(t, err) },
+		"PushHead":    func(t *testing.T) { _, err := sb.PushHead(ctx, core.RepoRef{ID: a.repoID}, "main"); notFound(t, err) },
 		"SetPushHead": func(t *testing.T) {
 			// B recording a push of A's repository id writes B's own row, never A's.
 			h := &store.PushHead{OrgID: a.org.ID, RepoID: a.repoID, Branch: "main", SHA: "evil", PushedAt: time.Unix(5000, 0)}
@@ -755,7 +827,7 @@ func TestCrossTenant(t *testing.T) {
 }
 
 func mustServices(t *testing.T, s store.OrgStore, repo int64) []core.Service {
-	l, err := s.ServicesByRepo(context.Background(), repo)
+	l, err := s.ServicesByRepo(context.Background(), core.RepoRef{ID: repo})
 	must(t, err)
 	if len(l) != 1 {
 		t.Fatalf("ServicesByRepo own = %d", len(l))
@@ -784,7 +856,7 @@ func assertIntact(t *testing.T, db *DB, a *graph) {
 	if len(envs) != 2 {
 		t.Errorf("A has %d envs", len(envs))
 	}
-	pr, err := sa.EnvironmentForPR(ctx, a.project.ID, a.repoID, 7)
+	pr, err := sa.EnvironmentForPR(ctx, a.project.ID, core.RepoRef{ID: a.repoID}, 7)
 	must(t, err)
 	if pr.Status != core.EnvActive {
 		t.Error("preview env changed")
@@ -847,8 +919,11 @@ func assertIntact(t *testing.T, db *DB, a *graph) {
 	if link.CommentID != 99 || link.OrgID != a.org.ID {
 		t.Errorf("preview link changed: %+v", link)
 	}
-	if h, err := sa.PushHead(ctx, a.repoID, "main"); err != nil || h.SHA != "alpha" {
+	if h, err := sa.PushHead(ctx, core.RepoRef{ID: a.repoID}, "main"); err != nil || h.SHA != "alpha" {
 		t.Errorf("push head changed: %+v %v", h, err)
+	}
+	if a.gitConn != nil {
+		assertGitIntact(t, db, a)
 	}
 	log2, _ := sa.AuditLog(ctx, 10, store.AuditCursor{})
 	for _, e := range log2 {

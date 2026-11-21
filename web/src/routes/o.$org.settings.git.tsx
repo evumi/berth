@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQueryClient } from '@tanstack/react-query'
+import { GitConnectionsSection } from '@/components/git-connections'
 import { GitHubCard, PlatformGitHubSection, useAnnounceGitHubReturn, useGitHub, type GitHubAppReturn } from '@/components/github'
 import { can, useMe, useOrgRole } from '@/components/shell'
 import { Callout } from '@/components/ui/feedback'
@@ -61,5 +62,7 @@ function GitSettingsPage() {
       <p className="mt-2 font-desc text-sm text-description">{t.github.appConfigurationHint}</p>
       <div className="mt-4"><PlatformGitHubSection org={org} returned={appReturn?.github_app === 'error' ? appReturn : undefined} /></div>
     </details>}
+    <GitConnectionsSection org={org} provider="gitlab" owner={can(role, 'owner')} />
+    <GitConnectionsSection org={org} provider="gitea" owner={can(role, 'owner')} />
   </>
 }

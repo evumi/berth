@@ -49,6 +49,13 @@ type Options struct {
 	URL   string
 	Ref   string // branch, tag, full ref name, or 40-hex commit; empty = remote HEAD
 	Token string // optional; HTTP basic auth password
+	// User is the basic auth username sent with Token. Empty: BasicAuthUser.
+	User string
+
+	// FetchRef names a ref on the remote that holds the commit Ref (a 40-hex SHA) names, e.g.
+	// refs/pull/7/head or refs/merge-requests/7/head. It is tried when the server refuses to
+	// serve an exact SHA. Ignored when Ref is not a commit SHA.
+	FetchRef string
 
 	// Subdir is the repository-relative directory to build. Empty = root.
 	Subdir string
@@ -59,6 +66,10 @@ type Options struct {
 	// AllowPrivate lets https clones reach private, CGNAT/mesh and ULA addresses (self-hosted
 	// forges). Loopback, link-local, metadata and the host's own addresses stay refused.
 	AllowPrivate bool
+	// AllowPrivateHost is the one host[:port] (port defaults to 443) of URL this clone may reach
+	// although it resolves to a private address. Same limits as AllowPrivate; a redirect to any
+	// other host gets the strict policy. Empty = none.
+	AllowPrivateHost string
 	// Dial overrides the address policy entirely. Tests only.
 	Dial *netguard.Policy
 
@@ -122,6 +133,12 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	if err := ValidateRef(opts.Ref); err != nil {
 		return nil, err
 	}
+	if len(opts.User) > 255 || strings.ContainsFunc(opts.User, func(r rune) bool { return r == ':' || r < ' ' || r == 0x7f }) {
+		return nil, errors.New("gitsrc: invalid basic auth user")
+	}
+	if err := ValidateFetchRef(opts.FetchRef); err != nil {
+		return nil, err
+	}
 	subdir, err := CleanRelPath(opts.Subdir)
 	if err != nil {
 		return nil, err
@@ -148,11 +165,9 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	if u.Scheme == "https" {
 		installHTTPS()
 		ctx = context.WithValue(ctx, budgetKey{}, &budget{left: maxBytes})
-		pol := netguard.Policy{AllowPrivate: opts.AllowPrivate}
-		if opts.Dial != nil {
-			pol = *opts.Dial
+		if ctx, err = dialContext(ctx, opts); err != nil {
+			return nil, err
 		}
-		ctx = context.WithValue(ctx, policyKey{}, pol)
 	}
 
 	parent, err := os.MkdirTemp(opts.TempDir, "berth-src-")
@@ -172,7 +187,11 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 
 	var auth transport.AuthMethod
 	if opts.Token != "" {
-		auth = &githttp.BasicAuth{Username: BasicAuthUser, Password: opts.Token}
+		user := opts.User
+		if user == "" {
+			user = BasicAuthUser
+		}
+		auth = &githttp.BasicAuth{Username: user, Password: opts.Token}
 	}
 	remoteURL := u.String()
 	if u.Scheme == "file" {
@@ -188,7 +207,7 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 		ref = "remote HEAD"
 	}
 	obs.setStage(fmt.Sprintf("fetching ref %q (depth 1, %s)", ref, authDescription), u.Scheme == "https")
-	repo, err := fetch(ctx, root, remoteURL, opts.Ref, auth, opts.Progress)
+	repo, err := fetch(ctx, root, remoteURL, opts.Ref, opts.FetchRef, auth, opts.Progress)
 	if err != nil {
 		if errors.Is(err, netguard.ErrNotAllowed) || strings.Contains(err.Error(), netguard.ErrNotAllowed.Error()) {
 			// the wrapped dial error names the resolved address
@@ -243,9 +262,9 @@ func clone(ctx context.Context, opts Options) (_ *Checkout, retErr error) {
 	}, nil
 }
 
-func fetch(ctx context.Context, root, remoteURL, ref string, auth transport.AuthMethod, progress io.Writer) (*git.Repository, error) {
+func fetch(ctx context.Context, root, remoteURL, ref, fetchRef string, auth transport.AuthMethod, progress io.Writer) (*git.Repository, error) {
 	if IsCommitSHA(ref) {
-		return fetchCommit(ctx, root, remoteURL, ref, auth, progress)
+		return fetchCommit(ctx, root, remoteURL, ref, fetchRef, auth, progress)
 	}
 	cloneOpts := func(name plumbing.ReferenceName) *git.CloneOptions {
 		return &git.CloneOptions{
@@ -286,13 +305,22 @@ func isRefNotFound(err error) bool {
 
 const pinnedRef = "refs/heads/berth-checkout"
 
-func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transport.AuthMethod, progress io.Writer) (*git.Repository, error) {
+// initRemote creates an empty repository at root with remoteURL as origin.
+func initRemote(root, remoteURL string) (*git.Repository, error) {
 	repo, err := git.PlainInit(root, false)
 	if err != nil {
 		return nil, fmt.Errorf("gitsrc: init: %w", err)
 	}
 	if _, err := repo.CreateRemote(&config.RemoteConfig{Name: "origin", URLs: []string{remoteURL}}); err != nil {
 		return nil, fmt.Errorf("gitsrc: remote: %w", err)
+	}
+	return repo, nil
+}
+
+func fetchCommit(ctx context.Context, root, remoteURL, sha, fetchRef string, auth transport.AuthMethod, progress io.Writer) (*git.Repository, error) {
+	repo, err := initRemote(root, remoteURL)
+	if err != nil {
+		return nil, err
 	}
 	err = repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: "origin",
@@ -308,11 +336,45 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transpor
 	if !errors.Is(err, git.ErrExactSHA1NotSupported) {
 		return nil, err
 	}
-	// The server does not serve arbitrary commits: fetch everything and look for it.
-	observation(ctx).log("server does not serve arbitrary commits, fetching all branches and tags")
+	// The server does not serve arbitrary commits. A pull/merge request head ref holds the
+	// commit, and fetching one ref is far cheaper than every branch.
+	refspecs := []config.RefSpec{"+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"}
+	if fetchRef == "" {
+		observation(ctx).log("server does not serve arbitrary commits, fetching all branches and tags")
+	} else {
+		observation(ctx).log("server does not serve arbitrary commits, fetching %s", fetchRef)
+		err = repo.FetchContext(ctx, &git.FetchOptions{
+			RemoteName: "origin",
+			RefSpecs:   []config.RefSpec{FetchRefSpec(fetchRef)},
+			Depth:      1,
+			Auth:       auth,
+			Tags:       git.NoTags,
+			Progress:   progress,
+		})
+		switch {
+		case err == nil || errors.Is(err, git.NoErrAlreadyUpToDate):
+			if _, cerr := repo.CommitObject(plumbing.NewHash(sha)); cerr == nil {
+				return repo, nil
+			}
+			// The ref moved past this commit: look for it among the branches too. The depth-1
+			// fetch left a shallow boundary at the ref's tip that a full fetch would stop at,
+			// so the full fetch starts over in a fresh repository.
+			refspecs = append(refspecs, FetchRefSpec(fetchRef))
+			if err := os.RemoveAll(root); err != nil {
+				return nil, err
+			}
+			if repo, err = initRemote(root, remoteURL); err != nil {
+				return nil, err
+			}
+		case isRefNotFound(err) && ctx.Err() == nil:
+			// the remote has no such ref (anymore); a missing ref must not fail the fallback
+		default:
+			return nil, err
+		}
+	}
 	err = repo.FetchContext(ctx, &git.FetchOptions{
 		RemoteName: "origin",
-		RefSpecs:   []config.RefSpec{"+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"},
+		RefSpecs:   refspecs,
 		Auth:       auth,
 		Tags:       git.NoTags,
 		Progress:   progress,
@@ -321,6 +383,14 @@ func fetchCommit(ctx context.Context, root, remoteURL, sha string, auth transpor
 		return nil, err
 	}
 	return repo, nil
+}
+
+// pullRefDst is where a pull/merge request head lands locally.
+const pullRefDst = "refs/remotes/origin/berth-pull"
+
+// FetchRefSpec is the refspec that fetches the remote ref fetchRef (already validated).
+func FetchRefSpec(fetchRef string) config.RefSpec {
+	return config.RefSpec("+" + fetchRef + ":" + pullRefDst)
 }
 
 func resolve(repo *git.Repository, ref string) (plumbing.Hash, error) {
@@ -443,7 +513,9 @@ func installHTTPS() {
 	installOnce.Do(func() {
 		dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second, ControlContext: dialControl}
 		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.DialContext = dialer.DialContext
+		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialer.DialContext(withHostPolicy(ctx, addr), network, addr)
+		}
 		tr.Proxy = nil // a proxy would bypass the address check
 		c := &http.Client{
 			Transport: &budgetTransport{next: tr},
@@ -462,6 +534,61 @@ func installHTTPS() {
 }
 
 type policyKey struct{}
+
+// dialContext carries the clone's address policy, and the one host it may reach on a private
+// address, to every dial of the clone (dialControl, withHostPolicy).
+func dialContext(ctx context.Context, opts Options) (context.Context, error) {
+	pol := netguard.Policy{AllowPrivate: opts.AllowPrivate}
+	if opts.Dial != nil {
+		pol = *opts.Dial
+	}
+	ctx = context.WithValue(ctx, policyKey{}, pol)
+	if opts.AllowPrivateHost != "" {
+		host, ok := normalizeHostPort(opts.AllowPrivateHost)
+		if !ok {
+			return nil, fmt.Errorf("gitsrc: invalid allowed private host %q", opts.AllowPrivateHost)
+		}
+		ctx = context.WithValue(ctx, allowPrivateHostKey{}, host)
+	}
+	return ctx, nil
+}
+
+// allowPrivateHostKey carries the normalized host:port that may resolve to a private address.
+type allowPrivateHostKey struct{}
+
+// withHostPolicy is applied where the dialer still sees the requested host:port (the Control
+// hook only sees the resolved IP). Redirects and connection reuse are covered because every
+// new connection is dialled through here with its own target.
+func withHostPolicy(ctx context.Context, addr string) context.Context {
+	allowed, _ := ctx.Value(allowPrivateHostKey{}).(string)
+	if allowed == "" {
+		return ctx
+	}
+	if got, ok := normalizeHostPort(addr); !ok || got != allowed {
+		return ctx
+	}
+	pol, _ := ctx.Value(policyKey{}).(netguard.Policy)
+	pol.AllowPrivate = true // loopback, link-local, metadata and the Deny list stay refused
+	return context.WithValue(ctx, policyKey{}, pol)
+}
+
+// normalizeHostPort lowercases host:port, strips brackets and a trailing dot, and defaults the
+// port to 443. It reports false for an empty or unparsable value.
+func normalizeHostPort(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		host, port = strings.Trim(s, "[]"), "443"
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" || port == "" || strings.ContainsAny(host, " /@") {
+		return "", false
+	}
+	return net.JoinHostPort(host, port), true
+}
 
 // dialControl applies the clone's address policy (netguard) to every connection, including
 // redirects. A request without one gets the strict default.

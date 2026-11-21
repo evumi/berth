@@ -602,6 +602,7 @@ export const zh = {
     stepOf: (n: number, total: number) => `第 ${n} / ${total} 步`,
     sourceTitle: '代码从哪里来？',
     sourceGit: 'GitHub 仓库',
+    sourceGitAny: 'Git 仓库',
     sourceGitHint: '有 Dockerfile 就用它，没有也能自动识别',
     sourceImage: 'Docker 镜像',
     sourceImageHint: '已经打包好的镜像，直接运行',
@@ -1723,6 +1724,7 @@ export const zh = {
       'certificate.failed': '证书申请失败',
       'node.offline': '节点离线',
       'backup.failed': '备份失败',
+      'git.token_expiring': 'Git 令牌快过期',
     } as Record<string, string>,
     eventsLabel: '通知哪些事件',
     eventsHint: '不选就是全部事件。',
@@ -2499,7 +2501,7 @@ export const zh = {
   "rows": "行",
   "notDatabase": "此服务不是数据库。"
 },
-  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "maintenance": "维护"},
+  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "maintenance": "维护"},
   certificateRecords: {
     title: '证书记录', description: '统一查看访问域名、Preview、服务和对象存储的证书及申请状态。DNS Provider 和申请权限仍按平台与项目隔离。',
     search: '搜索', searchHint: '域名、项目、Provider 或签发者', scope: '归属', allScopes: '全部归属', platform: '平台', projects: '项目', unknownProject: '未关联项目', organization: '团队',

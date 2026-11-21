@@ -127,7 +127,7 @@ func tone(e Event) string {
 	switch {
 	case e.State == StateResolved || e.Kind == DeploymentLive:
 		return "good"
-	case e.Kind == CertExpiring:
+	case e.Kind == CertExpiring, e.Kind == GitTokenExpiring && e.Phase != PhaseExpired:
 		return "warn"
 	}
 	return "bad"

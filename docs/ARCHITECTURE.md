@@ -135,9 +135,11 @@ Variables belong to (project, environment) and optionally a single service.
   Existing service IDs remain valid and unchanged. Legacy organizations whose slugs do
   not meet the new rules retain the old 20-character service-ID suffix format.
 - A Project has exactly one `production` environment, created with the project, and zero or more
-  `preview` environments (P1), one per (GitHub base repository id, PR number): a project with
+  `preview` environments (P1), one per (connection, base repository id, PR number) — the
+  connection is empty for GitHub, whose repository ids are global, and a GitLab or Gitea
+  connection's id otherwise, since their ids are unique only per instance: a project with
   services from two repositories has a PR #5 of each. Unique index
-  `environments(project_id, pr_repo_id, pr_number)`; names `pr-<n>`, or `pr-<n>-<repo>` in
+  `environments(project_id, pr_connection_id, pr_repo_id, pr_number)`; names `pr-<n>`, or `pr-<n>-<repo>` in
   multi-repository projects (`previews.EnvName`).
 - A Service is one deployable unit: a git repo (Dockerfile or Railpack), an image, a database
   (P2), or one service of a compose file (P2). Its config is per project; per-environment
@@ -1144,6 +1146,36 @@ archives.
   `pnpm e2e:real`); `emulate_test.go` (tag `emulate`) checks the app JWT, token scoping and signed
   webhook delivery against vercel-labs/emulate, which lacks the manifest, user-installation and
   repository-listing endpoints.
+  **GitLab and Gitea connections (`internal/panel/gitconn`, `gitlab`, `gitea`,
+  `gitprovider`).** An org connects an instance with its https URL and an access token (no app
+  registration; OAuth is not implemented). The token and a Berth-generated webhook secret are
+  sealed with the org's key; the API shows the last four characters. `gitprovider` holds the
+  provider-neutral events (`PushEvent`, `PullRequestEvent`, aliased by `github`) and a small
+  `Client` interface; `gitlab` and `gitea` implement it and parse their webhooks
+  (`X-Gitlab-Token` compared in constant time; Gitea's HMAC `X-Gitea-Signature`). Repositories
+  are `core.RepoRef{Connection, ID}`: GitHub's are global (empty connection), a provider's ids
+  are unique only per instance, so `services.git_connection_id`/`git_repo_id`,
+  `environments.pr_connection_id`, `preview_links.connection_id` and `git_push_heads` carry the
+  connection. `POST /api/v1/git/webhook/{connection}` finds the org from the connection id
+  (`SystemStore.GitConnectionOrg` returns the org id only; the row is then read through that
+  org's `OrgStore`), checks that a push is still the branch head on the instance (no push time
+  in GitLab or Gitea payloads), and
+  hands events to the same `previews.Manager` as GitHub's webhook (replay protection by
+  connection-prefixed delivery id and body hash, stale pushes, fork approval, preview limit).
+  `gitconn.Clones` wraps `github.GitTokens` as the orchestrator's clone source: a connection
+  service clones the instance's clone URL for its repository id (same host as the connection)
+  with the connection's token; `Build.fetch_ref` names the pull/merge request ref that holds a
+  fork's head, and `Build.allow_private_host` the one trusted host the agent may reach on a
+  private address. Commit statuses and the preview comment go through the GitHub feedback
+  outbox, which routes connection services to `gitconn.Manager` (`github.Forge`). The panel
+  reaches instances with a guarded client (public addresses only, no redirects); platform
+  admins list trusted hosts (`system_settings` `git.trusted_hosts`) that may resolve to private
+  addresses. GitLab builds get a read-only project deploy token minted per deployment
+  (`deploy.GitBuildCredentials`, revoked when the build returns, 3-hour expiry as a backstop;
+  `Build.git_user` carries its username). Gitea has no such credential, so its builds (and
+  GitLab builds whose token may not mint one) receive the connection token. OAuth sign-in to an
+  instance is not implemented: an access token of a bot user works for internal instances
+  without registering an application, and is not tied to a person.
   Webhook replay protection: a delivery is claimed (`github_deliveries`, 24 h) by its id and by
   the SHA-256 of the signed body, marked done after processing and forgotten when processing
   fails (GitHub's redelivery then runs it again; a claim left `processing` by a restart expires

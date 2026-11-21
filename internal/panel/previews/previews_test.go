@@ -273,7 +273,7 @@ func (w *world) deployments(f orgFix, svc *core.Service, envID string) []core.De
 
 func (w *world) previewEnv(f orgFix, n int) *core.Environment {
 	w.t.Helper()
-	e, err := w.db.Org(f.org.ID).EnvironmentForPR(w.ctx, f.project.ID, f.repo, n)
+	e, err := w.db.Org(f.org.ID).EnvironmentForPR(w.ctx, f.project.ID, core.RepoRef{ID: f.repo}, n)
 	w.must(err)
 	return e
 }
@@ -547,7 +547,7 @@ func TestPreviewsDisabledOrUnconnected(t *testing.T) {
 	p.PreviewsEnabled = false
 	w.must(w.db.Org(w.a.org.ID).UpdateProject(w.ctx, &p))
 	w.send("pull_request", pr(w.a, "opened", 3, sha1, w.a.repo))
-	if _, err := w.db.Org(w.a.org.ID).EnvironmentForPR(w.ctx, w.a.project.ID, w.a.repo, 3); !errors.Is(err, core.ErrNotFound) {
+	if _, err := w.db.Org(w.a.org.ID).EnvironmentForPR(w.ctx, w.a.project.ID, core.RepoRef{ID: w.a.repo}, 3); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("preview created with previews disabled: %v", err)
 	}
 	w.assertBUntouched()
@@ -563,7 +563,7 @@ func TestInstallationRemoved(t *testing.T) {
 		t.Fatalf("service not disconnected: %+v", s.Source)
 	}
 	// Org B's service with the same repository id is not A's to disconnect.
-	bs, _ := w.db.Org(w.b.org.ID).ServicesByRepo(w.ctx, w.a.repo)
+	bs, _ := w.db.Org(w.b.org.ID).ServicesByRepo(w.ctx, core.RepoRef{ID: w.a.repo})
 	if len(bs) != 1 {
 		t.Fatal("org B's service was changed by A's installation event")
 	}
@@ -698,7 +698,7 @@ func TestPreviewLimitRefusesNewPreviews(t *testing.T) {
 	w.clk.Add(time.Minute)
 	before := len(w.gh.Comments())
 	w.send("pull_request", pr(w.a, "opened", 3, sha3, w.a.repo))
-	if _, err := w.db.Org(w.a.org.ID).EnvironmentForPR(w.ctx, w.a.project.ID, w.a.repo, 3); !errors.Is(err, core.ErrNotFound) {
+	if _, err := w.db.Org(w.a.org.ID).EnvironmentForPR(w.ctx, w.a.project.ID, core.RepoRef{ID: w.a.repo}, 3); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("preview over the limit was created: %v", err)
 	}
 	if e := w.previewEnv(w.a, 1); e.Status != core.EnvActive {

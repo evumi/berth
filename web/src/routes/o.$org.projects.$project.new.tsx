@@ -2,7 +2,7 @@ import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useForm, useStore } from '@tanstack/react-form'
 import { useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Box, Braces, Check, ChevronDown, Database, FileCode2, Globe, LayoutTemplate, Link2, Rocket } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Box, Braces, Check, ChevronDown, Database, FileCode2, GitBranch, Globe, LayoutTemplate, Link2, Rocket, Settings2 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { CreateServiceInput, Service, ServiceKind, Strategy } from '@/lib/types'
@@ -10,19 +10,23 @@ import { cn, fmtCpu, fmtMem, generatedHostname, guessName, serviceSlug } from '@
 import { fieldError, RE } from '@/lib/form'
 import { cleanArgs } from '@/lib/command'
 import { useT, errorText } from '@/i18n'
+import { useGitText } from '@/i18n/git'
+import { pickSource } from '@/lib/git-connections'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { Mono, PageHeader } from '@/components/common'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindPicker } from '@/components/service-kind'
 import { GitHubMark } from '@/components/source'
-import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
+import { ErrorState } from '@/components/common'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
+import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, type PickerRepo, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
 import { NewFunctionDialog } from '@/components/worker/new-function'
 import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, Panel } from '@/components/ui/card'
-import { Field, Input } from '@/components/ui/input'
+import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger, Switch } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
 
@@ -39,12 +43,16 @@ type SourceKind = 'git' | 'image' | 'template'
 
 const defaults = {
   sourceType: 'git' as SourceKind,
-  // 'github': a repository of the org's GitHub App installations (push deploys);
+  // 'github': a repository of the org's GitHub App installations or Git connections (push deploys);
   // 'url': any public https repository (manual deploys).
   gitMode: 'github' as 'github' | 'url',
-  githubRepoId: 0,
-  githubFullName: '',
-  githubCloneUrl: '',
+  // The picked repository: of the GitHub App ('github') or of a Git connection (its id).
+  // '' follows the default (GitHub, else the first connection).
+  repoSource: '',
+  repoId: 0,
+  repoFullName: '',
+  repoCloneUrl: '',
+  repoCanAdmin: true,
   repoUrl: '',
   branch: 'main',
   image: '',
@@ -91,6 +99,9 @@ function Wizard() {
   const navigate = useNavigate()
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
   const gh = useGitHub(org)
+  const g = useGitText()
+  const conns = useQuery(q.gitConnections(org))
+  const connections = conns.data ?? []
   const ghRepos = gh.repos.data?.items ?? []
   const role = useOrgRole(org)
   const search = Route.useSearch()
@@ -119,7 +130,7 @@ function Wizard() {
       const deploy = meta.deploy
       let svc: Service
       try {
-        svc = await api.createService(org, project, toInput(value, value.gitMode === 'github' && hasInstallations))
+        svc = await api.createService(org, project, toInput(value, value.gitMode === 'github' ? pickSource(value.repoSource, hasInstallations, connections) : ''))
       } catch (e) {
         setSubmitError(e)
         if (e instanceof ApiError && (e.field === 'name' || e.field?.startsWith('source'))) setStep(0)
@@ -151,13 +162,20 @@ function Wizard() {
   })
   const v = useStore(form.store, (s) => s.values)
   const submitting = useStore(form.store, (s) => s.isSubmitting)
-  const useGitHubRepo = v.sourceType === 'git' && v.gitMode === 'github' && hasInstallations
+  // The repository picker: GitHub installations and/or Git connections to choose from.
+  const source = pickSource(v.repoSource, hasInstallations, connections)
+  const connId = source === 'github' ? '' : source
+  const connection = connections.find((c) => c.id === connId)
+  const connRepos = useQuery({ ...q.gitRepos(org, connId), enabled: !!connId && connection?.status !== 'error' })
+  const useGitHubRepo = v.sourceType === 'git' && v.gitMode === 'github' && !!source
+  const hasPicker = hasInstallations || connections.length > 0
+  const pickerRepos: (PickerRepo & { clone_url: string })[] = connId ? (connRepos.data ?? []) : ghRepos
   const [repoTouched, setRepoTouched] = React.useState(false)
 
   const step1Valid =
     RE.serviceName.test(v.name) &&
     (v.sourceType === 'git'
-      ? (useGitHubRepo ? v.githubRepoId > 0 : RE.repoUrl.test(v.repoUrl.trim())) && !!v.branch.trim()
+      ? (useGitHubRepo ? v.repoId > 0 : RE.repoUrl.test(v.repoUrl.trim())) && !!v.branch.trim()
       : v.sourceType === 'image'
         ? RE.image.test(v.image.trim())
         : false)
@@ -222,8 +240,8 @@ function Wizard() {
                       <SourceChoice
                         active={f.state.value === 'git'}
                         onClick={() => f.handleChange('git')}
-                        icon={<GitHubMark className="size-4" />}
-                        title={t.wizard.sourceGit}
+                        icon={connections.length > 0 ? <GitBranch className="size-4" /> : <GitHubMark className="size-4" />}
+                        title={connections.length > 0 ? t.wizard.sourceGitAny : t.wizard.sourceGit}
                         hint={t.wizard.sourceGitHint}
                       />
                       <SourceChoice
@@ -278,27 +296,68 @@ function Wizard() {
                 {v.sourceType === 'git' && <GitHubReturnCallout returned={returned} />}
                 {v.sourceType === 'git' && useGitHubRepo && (
                   <div className="flex flex-col gap-4">
+                    {connections.length > 0 && (
+                      <Field label={g.source} htmlFor="repo-source">
+                        <NativeSelect
+                          id="repo-source"
+                          value={source}
+                          className="sm:max-w-72"
+                          onChange={(e) => {
+                            form.setFieldValue('repoSource', e.target.value)
+                            form.setFieldValue('repoId', 0)
+                            form.setFieldValue('repoFullName', '')
+                            form.setFieldValue('repoCloneUrl', '')
+                            form.setFieldValue('repoCanAdmin', true)
+                          }}
+                        >
+                          {hasInstallations && <option value="github">{g.github}</option>}
+                          {connections.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </NativeSelect>
+                      </Field>
+                    )}
                     <Field
                       label={t.wizard.githubRepo}
-                      error={repoTouched && !v.githubRepoId ? t.wizard.githubRepoRequired : undefined}
+                      error={repoTouched && !v.repoId ? t.wizard.githubRepoRequired : undefined}
                     >
-                      <RepoPicker
-                        footer={<RepoPickerFooter org={org} returnTo={returnTo} canConnect={can(role, 'member')} />}
-                        repos={ghRepos}
-                        value={v.githubRepoId}
-                        invalid={repoTouched && !v.githubRepoId}
-                        onSelect={(r) => {
-                          form.setFieldValue('githubRepoId', r.id)
-                          form.setFieldValue('githubFullName', r.full_name)
-                          form.setFieldValue('githubCloneUrl', r.clone_url)
-                          form.setFieldValue('branch', r.default_branch || 'main')
-                          if (!v.nameTouched) form.setFieldValue('name', guessName(r.full_name))
-                        }}
-                      />
+                      {connId && connection?.status === 'error' ? (
+                        <Callout tone="warn">{connection.problem || g.connectionProblem(connection.name)}</Callout>
+                      ) : connId && connRepos.isPending ? (
+                        <SettingsSkeleton variant="list" embedded />
+                      ) : connId && connRepos.isError ? (
+                        <ErrorState error={connRepos.error} onRetry={() => void connRepos.refetch()} />
+                      ) : (
+                        <RepoPicker
+                          footer={connId ? (
+                            <Button variant="ghost" size="sm" asChild>
+                              <Link to="/o/$org/settings/git" params={{ org }}>
+                                <Settings2 />
+                                {g.manage}
+                              </Link>
+                            </Button>
+                          ) : <RepoPickerFooter org={org} returnTo={returnTo} canConnect={can(role, 'member')} />}
+                          repos={pickerRepos}
+                          value={v.repoId}
+                          invalid={repoTouched && !v.repoId}
+                          onSelect={(r) => {
+                            form.setFieldValue('repoSource', source)
+                            form.setFieldValue('repoId', r.id)
+                            form.setFieldValue('repoFullName', r.full_name)
+                            form.setFieldValue('repoCloneUrl', r.clone_url)
+                            form.setFieldValue('repoCanAdmin', r.can_admin !== false)
+                            form.setFieldValue('branch', r.default_branch || 'main')
+                            if (!v.nameTouched) form.setFieldValue('name', guessName(r.full_name))
+                          }}
+                        />
+                      )}
                     </Field>
+                    {v.repoId > 0 && !v.repoCanAdmin && <Callout tone="warn">{g.noWebhookNote}</Callout>}
                     <form.Field name="branch">
                       {(f) => (
-                        <Field label={t.wizard.branch} htmlFor="branch" hint={t.wizard.pushDeploys}>
+                        <Field label={t.wizard.branch} htmlFor="branch" hint={v.repoCanAdmin ? t.wizard.pushDeploys : undefined}>
                           <Input id="branch" value={f.state.value} onChange={(e) => f.handleChange(e.target.value)} className="font-mono sm:max-w-60" />
                         </Field>
                       )}
@@ -321,7 +380,7 @@ function Wizard() {
                         validators={{ onChange: ({ value }) => (!RE.repoUrl.test(value.trim()) ? t.wizard.repoUrlInvalid : undefined) }}
                       >
                         {(f) => (
-                          <Field label={hasInstallations ? t.wizard.publicRepoUrl : t.wizard.repoUrl} htmlFor="repo" error={fieldError(f)}>
+                          <Field label={hasPicker ? t.wizard.publicRepoUrl : t.wizard.repoUrl} htmlFor="repo" error={fieldError(f)}>
                             <Input
                               id="repo"
                               autoFocus
@@ -347,7 +406,7 @@ function Wizard() {
                         )}
                       </form.Field>
                     </div>
-                    {hasInstallations ? (
+                    {hasPicker ? (
                       <div className="flex flex-col gap-2">
                         <p className="font-desc text-xs text-description">{t.wizard.publicUrlManual}</p>
                         <button
@@ -355,8 +414,8 @@ function Wizard() {
                           onClick={() => form.setFieldValue('gitMode', 'github')}
                           className="inline-flex items-center gap-1.5 self-start rounded-xs text-base font-medium text-subtitle transition-colors hover:text-title"
                         >
-                          <GitHubMark className="size-3.5" />
-                          {t.wizard.useGitHubRepos}
+                          {hasInstallations ? <GitHubMark className="size-3.5" /> : <Link2 className="size-3.5" />}
+                          {hasInstallations ? t.wizard.useGitHubRepos : g.pickConnected}
                         </button>
                       </div>
                     ) : gh.app.isSuccess ? (
@@ -481,10 +540,10 @@ function Wizard() {
                       {v.sourceType === 'git' ? <GitHubMark className="size-3.5 shrink-0" /> : <Box className="size-3.5 shrink-0" />}
                       <Mono className="truncate">
                         {v.sourceType === 'git'
-                          ? `${useGitHubRepo ? v.githubFullName : v.repoUrl.replace(/^https:\/\//, '')} @ ${v.branch}`
+                          ? `${useGitHubRepo ? v.repoFullName : v.repoUrl.replace(/^https:\/\//, '')} @ ${v.branch}`
                           : v.image}
                       </Mono>
-                      {useGitHubRepo && (
+                      {useGitHubRepo && v.repoCanAdmin && (
                         <Badge tone="ok" className="shrink-0">
                           {t.wizard.autoDeployBadge}
                         </Badge>
@@ -553,7 +612,8 @@ function Wizard() {
   )
 }
 
-function toInput(v: Values, fromGitHub: boolean): CreateServiceInput {
+/** `from`: '' (a typed URL), 'github' (a GitHub App repository) or a Git connection's id. */
+function toInput(v: Values, from: string): CreateServiceInput {
   const background = v.kind === 'background'
   const port = background ? 0 : Math.max(0, Math.floor(Number(v.port) || 0))
   const healthCommand = cleanArgs(v.healthCommand)
@@ -566,9 +626,12 @@ function toInput(v: Values, fromGitHub: boolean): CreateServiceInput {
             type: 'git',
             // With github_repo_id the API takes the clone URL (and an empty branch's default)
             // from GitHub, after checking an installation of this org can reach the repository.
-            ...(fromGitHub && v.githubRepoId
-              ? { github_repo_id: v.githubRepoId, repo_url: v.githubCloneUrl }
-              : { repo_url: v.repoUrl.trim() }),
+            // A Git connection's repository goes by connection and repository id; never both.
+            ...(from === 'github' && v.repoId
+              ? { github_repo_id: v.repoId, repo_url: v.repoCloneUrl }
+              : from && v.repoId
+                ? { git_connection_id: from, git_repo_id: v.repoId, repo_url: v.repoCloneUrl }
+                : { repo_url: v.repoUrl.trim() }),
             branch: v.branch.trim() || 'main',
             subdir: v.subdir.trim() || undefined,
             dockerfile_path: v.dockerfilePath.trim() || undefined,

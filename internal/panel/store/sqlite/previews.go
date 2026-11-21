@@ -42,12 +42,12 @@ func (s *orgStore) SetPreviewCopyKeys(ctx context.Context, projectID string, key
 	return affected(res, err, "project")
 }
 
-const previewLinkCols = `org_id, environment_id, installation_id, repo_id, repo_full_name, head_repo_id, comment_id`
+const previewLinkCols = `org_id, environment_id, installation_id, repo_id, repo_full_name, head_repo_id, comment_id, connection_id`
 
 func (s *orgStore) PreviewLink(ctx context.Context, environmentID string) (*store.PreviewLink, error) {
 	var l store.PreviewLink
 	err := s.d.q.QueryRowContext(ctx, `SELECT `+previewLinkCols+` FROM preview_links WHERE org_id = ? AND environment_id = ?`, s.org, environmentID).
-		Scan(&l.OrgID, &l.EnvironmentID, &l.InstallationID, &l.RepoID, &l.RepoFullName, &l.HeadRepoID, &l.CommentID)
+		Scan(&l.OrgID, &l.EnvironmentID, &l.InstallationID, &l.RepoID, &l.RepoFullName, &l.HeadRepoID, &l.CommentID, &l.ConnectionID)
 	if err != nil {
 		return nil, mapErr(err, "preview link")
 	}
@@ -64,11 +64,11 @@ func (s *orgStore) SetPreviewLink(ctx context.Context, l *store.PreviewLink) err
 		if e.Kind != core.EnvPreview {
 			return fmt.Errorf("preview link on a %s environment: %w", e.Kind, core.ErrInvalid)
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO preview_links(`+previewLinkCols+`) VALUES (?,?,?,?,?,?,?)
-			ON CONFLICT(environment_id) DO UPDATE SET installation_id = excluded.installation_id, repo_id = excluded.repo_id,
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO preview_links(`+previewLinkCols+`) VALUES (?,?,?,?,?,?,?,?)
+			ON CONFLICT(environment_id) DO UPDATE SET connection_id = excluded.connection_id, installation_id = excluded.installation_id, repo_id = excluded.repo_id,
 			repo_full_name = excluded.repo_full_name, head_repo_id = excluded.head_repo_id, comment_id = excluded.comment_id
 			WHERE preview_links.org_id = excluded.org_id`,
-			t.org, l.EnvironmentID, l.InstallationID, l.RepoID, l.RepoFullName, l.HeadRepoID, l.CommentID)
+			t.org, l.EnvironmentID, l.InstallationID, l.RepoID, l.RepoFullName, l.HeadRepoID, l.CommentID, l.ConnectionID)
 		return mapErr(err, "preview link")
 	})
 }
@@ -134,10 +134,10 @@ func (s *systemStore) FinishWebhookDelivery(ctx context.Context, deliveryID stri
 	return err
 }
 
-func (s *orgStore) PushHead(ctx context.Context, repoID int64, branch string) (*store.PushHead, error) {
-	h := store.PushHead{OrgID: s.org, RepoID: repoID, Branch: branch}
+func (s *orgStore) PushHead(ctx context.Context, repo core.RepoRef, branch string) (*store.PushHead, error) {
+	h := store.PushHead{OrgID: s.org, ConnectionID: repo.Connection, RepoID: repo.ID, Branch: branch}
 	var at int64
-	err := s.d.q.QueryRowContext(ctx, `SELECT sha, pushed_at FROM github_push_heads WHERE org_id = ? AND repo_id = ? AND branch = ?`, s.org, repoID, branch).Scan(&h.SHA, &at)
+	err := s.d.q.QueryRowContext(ctx, `SELECT sha, pushed_at FROM git_push_heads WHERE org_id = ? AND connection_id = ? AND repo_id = ? AND branch = ?`, s.org, repo.Connection, repo.ID, branch).Scan(&h.SHA, &at)
 	if err != nil {
 		return nil, mapErr(err, "push head")
 	}
@@ -151,9 +151,9 @@ func (s *orgStore) SetPushHead(ctx context.Context, h *store.PushHead) error {
 		if _, err := t.Get(ctx); err != nil {
 			return err
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO github_push_heads(org_id, repo_id, branch, sha, pushed_at) VALUES (?,?,?,?,?)
-			ON CONFLICT(org_id, repo_id, branch) DO UPDATE SET sha = excluded.sha, pushed_at = excluded.pushed_at
-			WHERE excluded.pushed_at >= github_push_heads.pushed_at`, t.org, h.RepoID, h.Branch, h.SHA, ts(h.PushedAt))
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO git_push_heads(org_id, connection_id, repo_id, branch, sha, pushed_at) VALUES (?,?,?,?,?,?)
+			ON CONFLICT(org_id, connection_id, repo_id, branch) DO UPDATE SET sha = excluded.sha, pushed_at = excluded.pushed_at
+			WHERE excluded.pushed_at >= git_push_heads.pushed_at`, t.org, h.ConnectionID, h.RepoID, h.Branch, h.SHA, ts(h.PushedAt))
 		return mapErr(err, "push head")
 	})
 }

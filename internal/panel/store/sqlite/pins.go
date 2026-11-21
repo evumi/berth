@@ -49,8 +49,8 @@ func (s *systemStore) SetNodeWarning(ctx context.Context, id, warning string, on
 func (s *orgStore) UpdateEnvironmentIf(ctx context.Context, e *core.Environment, status core.EnvStatus, head string) error {
 	return s.tx(ctx, func(t *orgStore) error {
 		res, err := t.d.q.ExecContext(ctx, `UPDATE environments SET name = ?, status = ?, pr_number = ?, branch = ?, head_sha = ?, from_fork = ?,
-			last_active = ?, pr_repo_id = ? WHERE org_id = ? AND id = ? AND status = ? AND head_sha = ?`,
-			e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), e.PRRepoID, t.org, e.ID, status, head)
+			last_active = ?, pr_repo_id = ?, pr_connection_id = ? WHERE org_id = ? AND id = ? AND status = ? AND head_sha = ?`,
+			e.Name, e.Status, e.PRNumber, e.Branch, e.HeadSHA, b2i(e.FromFork), ts(e.LastActive), e.PRRepoID, e.PRConnectionID, t.org, e.ID, status, head)
 		if err != nil {
 			return mapErr(err, "environment")
 		}

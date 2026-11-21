@@ -34,6 +34,7 @@ func ConfigureService(svc *core.Service, src *core.Source) {
 	svc.Source = core.Source{Type: core.SourceWorker}
 	if src != nil {
 		svc.Source.RepoURL, svc.Source.Branch, svc.Source.Subdir, svc.Source.GitHubRepoID = src.RepoURL, src.Branch, src.Subdir, src.GitHubRepoID
+		svc.Source.GitConnectionID, svc.Source.GitRepoID = src.GitConnectionID, src.GitRepoID
 	}
 	svc.Port = 3000
 	svc.Public = true

@@ -173,6 +173,9 @@ func inferSourceType(in *invocation) error {
 	}
 	_, image := src["image"]
 	_, git := src["repo_url"]
+	if _, ok := src["git_repo_id"]; ok {
+		git = true
+	}
 	_, db := src["database_kind"]
 	switch {
 	case image && git, image && db, git && db:
@@ -196,6 +199,8 @@ var serviceFields = []field{
 	str("repo-url", "source.repo_url", "Git source (sets source.type=git)"),
 	str("branch", "source.branch", "Git branch"),
 	str("subdir", "source.subdir", "Build directory"),
+	str("git-connection", "source.git_connection_id", "GitLab/Gitea connection ID (with --git-repo)"),
+	num("git-repo", "source.git_repo_id", "Repository ID from `git repos`"),
 	str("dockerfile", "source.dockerfile_path", "Dockerfile path"),
 	str("database-kind", "source.database_kind", "postgres, mysql, redis, mongodb or libsql (sets source.type=database; create only)"),
 	str("database-version", "source.database_version", "Database version (create only)"),
@@ -244,6 +249,9 @@ var serviceFields = []field{
 func serviceBody(in *invocation) error {
 	scratch, _ := in.body["_"].(map[string]any)
 	delete(in.body, "_")
+	if err := gitSourceCheck(in); err != nil {
+		return err
+	}
 	if err := inferSourceType(in); err != nil {
 		return err
 	}

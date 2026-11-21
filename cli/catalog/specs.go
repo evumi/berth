@@ -30,6 +30,7 @@ var nounUse = map[string]string{
 	"worker":       "Project Workers: source, versions, deploy, invoke",
 	"api-token":    "Project API tokens for the Cloudflare-compatible queue API",
 	"github":       "GitHub App connections of an organization",
+	"git":          "GitLab and Gitea connections of an organization: connect, rotate token, repositories",
 	"registry":     "Image registry pull credentials",
 	"https":        "Organization HTTPS certificates and DNS providers (project-scoped commands are deprecated)",
 	"node":         "Nodes (platform admin): list, scheduling, drain, offline, panel endpoints, ingress, panel move",
@@ -113,7 +114,7 @@ func allOrIDs(in *invocation) error {
 	return nil
 }
 
-var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs)
+var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs)
 
 func concat(lists ...[]*spec) []*spec {
 	var out []*spec

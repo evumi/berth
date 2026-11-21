@@ -228,6 +228,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		}
 		*in.strs["instance"] = id
 	}
+	in.defaultTokenSource()
 	if err := in.resolve(fs); err != nil {
 		return err
 	}
@@ -263,6 +264,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		return deployAndWait(ctx, s, normalized, h, in.method, in.url(), body, *in.strs["org"], out, errOut)
 	}
 	if in.table {
+		if render := tableRenderers[in.spec.name]; render != nil {
+			return call(ctx, s, normalized, h, in.method, in.url(), body, out, render)
+		}
 		return requestTable(ctx, s, normalized, h, in.method, in.url(), body, out)
 	}
 	return request(ctx, s, normalized, h, in.method, in.url(), body, out)

@@ -159,10 +159,12 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 	}
 	svc := core.Service{ProjectID: p.ID, Name: "Worker", Slug: "worker", Resources: core.Resources{CPUMilli: 250, MemoryMB: 128}}
 	var src *core.Source
+	afterGit := func() {}
 	if req.Source != nil {
 		// Server-side rendering needs more than a functions process.
 		svc.Resources = core.Resources{CPUMilli: 500, MemoryMB: 512}
-		src = &core.Source{Type: core.SourceWorker, RepoURL: req.Source.RepoURL, Branch: req.Source.Branch, Subdir: req.Source.Subdir, GitHubRepoID: req.Source.GitHubRepoID}
+		src = &core.Source{Type: core.SourceWorker, RepoURL: req.Source.RepoURL, Branch: req.Source.Branch, Subdir: req.Source.Subdir, GitHubRepoID: req.Source.GitHubRepoID,
+			GitConnectionID: req.Source.GitConnectionID, GitRepoID: req.Source.GitRepoID}
 		probe := core.Service{Source: *src}
 		probe.Source.Type = core.SourceGit
 		if src.GitHubRepoID != 0 {
@@ -172,6 +174,11 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 			}
 			src.RepoURL, src.Branch = probe.Source.RepoURL, probe.Source.Branch
 		}
+		if afterGit, err = s.checkGitConnRepo(ctx, os, &probe, nil); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		src.RepoURL, src.Branch, src.GitHubRepoID = probe.Source.RepoURL, probe.Source.Branch, probe.Source.GitHubRepoID
 		if src.RepoURL == "" {
 			s.writeError(w, r, invalid("source.repo_url", "repo_url or github_repo_id is required"))
 			return
@@ -236,6 +243,7 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	afterGit()
 	s.audit(r, os, "worker.create", "project:"+p.ID, map[string]any{"service_id": svc.ID})
 	v, err := s.workerView(ctx, os, d)
 	if err != nil {

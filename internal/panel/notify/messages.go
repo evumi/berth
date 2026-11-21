@@ -16,6 +16,9 @@ const (
 	CertFailed         = "certificate.failed"
 	NodeOffline        = "node.offline"
 	BackupFailed       = "backup.failed"
+	// GitTokenExpiring: the access token of a GitLab or Gitea connection expires soon or has
+	// expired (internal/panel/gitconn). Event.Days says how soon; Phase is PhaseExpired once past.
+	GitTokenExpiring = "git.token_expiring"
 	// ReleaseControl: a production release met its project's release policy. Event.Phase says
 	// how (ReleasePhases).
 	ReleaseControl = "deployment.release_control"
@@ -41,7 +44,7 @@ const (
 )
 
 // Kinds lists every event kind.
-var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed,
+var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
 	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown}
 
 // ValidKind reports whether k is an event kind.
@@ -62,7 +65,7 @@ type Event struct {
 	DeploymentID string
 	Node         string
 	Hostname     string
-	Days         int    // certificate.expiring
+	Days         int    // certificate.expiring, git.token_expiring
 	Count        int    // container.crash_loop: exits in the window
 	Detail       string // reason, already scrubbed
 	// Alerts: the incident's state, the observed value against the rule's threshold over its
@@ -78,6 +81,13 @@ type Event struct {
 	// expired (nobody decided in time), override (an owner released past the policy; Detail
 	// is their reason) or frozen (a push was not deployed because of a freeze).
 	Phase string
+	// git.token_expiring: the connection's display name, provider ("gitlab", "gitea"), the token's
+	// expiry (Hostname is the instance's host) and, when the panel URL is public, the page that
+	// replaces the token. Never the token itself.
+	Connection string
+	Provider   string
+	Expires    time.Time
+	Link       string
 	// Test marks a sample sent from the settings page (testsend.go).
 	Test bool
 }
@@ -155,6 +165,8 @@ func Render(lang string, e Event) (title, text string) {
 			title = "Certificate failed: " + e.Hostname
 			text = fmt.Sprintf("The certificate for %s could not be issued. Check that its DNS points to this platform.", e.Hostname)
 		}
+	case GitTokenExpiring:
+		title, text = renderGitToken(zh, e)
 	case NodeOffline:
 		if zh {
 			title = "节点离线：" + e.Node
@@ -184,6 +196,43 @@ func Render(lang string, e Event) (title, text string) {
 		} else {
 			text += "\nReason: " + d
 		}
+	}
+	return title, text
+}
+
+// PhaseExpired is the Phase of a GitTokenExpiring event once the token has expired.
+const PhaseExpired = "expired"
+
+func renderGitToken(zh bool, e Event) (title, text string) {
+	name := e.Connection
+	if name == "" {
+		name = e.Hostname
+	}
+	prov := map[string]string{"gitlab": "GitLab", "gitea": "Gitea"}[e.Provider]
+	if prov == "" {
+		prov = "Git"
+	}
+	date := e.Expires.UTC().Format("2006-01-02")
+	expired := e.Phase == PhaseExpired
+	if zh {
+		if expired {
+			title = "Git 令牌已过期：" + name
+			text = fmt.Sprintf("%s 连接“%s”（%s）的访问令牌已于 %s 过期，推送部署、预览和状态回写都会失败。请在“设置 → Git”换一个新令牌。", prov, name, e.Hostname, date)
+		} else {
+			title = "Git 令牌即将过期：" + name
+			text = fmt.Sprintf("%s 连接“%s”（%s）的访问令牌将在 %d 天后（%s）过期。请在“设置 → Git”换一个新令牌。", prov, name, e.Hostname, e.Days, date)
+		}
+	} else {
+		if expired {
+			title = "Git token expired: " + name
+			text = fmt.Sprintf("The access token of the %s connection %q (%s) expired on %s, so push deploys, previews and status updates will fail. Replace it in Settings → Git.", prov, name, e.Hostname, date)
+		} else {
+			title = "Git token expiring: " + name
+			text = fmt.Sprintf("The access token of the %s connection %q (%s) expires in %d days (%s). Replace it in Settings → Git.", prov, name, e.Hostname, e.Days, date)
+		}
+	}
+	if e.Link != "" {
+		text += "\n" + e.Link
 	}
 	return title, text
 }

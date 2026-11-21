@@ -5,16 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/audit"
-	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/gitprovider"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-var _ github.EventHandler = (*Manager)(nil)
+var _ gitprovider.EventHandler = (*Manager)(nil)
 
 // ErrState is returned when an environment is not in a state the action applies to.
 var ErrState = errors.New("the environment is not in a state that allows this")
@@ -23,10 +24,10 @@ var ErrState = errors.New("the environment is not in a state that allows this")
 // repository and branch (an empty service branch follows the repository's default branch).
 // Replays of signed bodies are ignored: a push older than the latest one processed for the
 // branch, and, per service, a commit that is already what the service runs or is deploying.
-func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) error {
+func (m *Manager) Push(ctx context.Context, orgID string, ev gitprovider.PushEvent) error {
 	os := m.d.Store.Org(orgID)
 	if !ev.PushedAt.IsZero() {
-		h, err := os.PushHead(ctx, ev.RepoID, ev.Branch)
+		h, err := os.PushHead(ctx, ev.Repo(), ev.Branch)
 		switch {
 		case err == nil && (ev.PushedAt.Before(h.PushedAt) || (ev.PushedAt.Equal(h.PushedAt) && h.SHA == ev.SHA)):
 			m.log.Info("ignoring a push older than the latest processed one", "org", orgID, "repo", ev.RepoID, "branch", ev.Branch, "sha", ev.SHA)
@@ -35,7 +36,7 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 			return err
 		}
 	}
-	svcs, err := os.ServicesByRepo(ctx, ev.RepoID)
+	svcs, err := os.ServicesByRepo(ctx, ev.Repo())
 	if err != nil {
 		return err
 	}
@@ -80,12 +81,12 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 		}
 		routes = routes || created
 		d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: prod.ID, Trigger: "push", CommitSHA: ev.SHA,
-			CommitMessage: ev.Message, CreatedBy: "github"}
+			CommitMessage: ev.Message, CreatedBy: pushActor(ev.ConnectionID)}
 		if err := m.enqueue(ctx, os, d, "Deployment queued for a push to "+ev.Branch+" (commit "+shortSHA(ev.SHA)+")."); err != nil {
 			return err
 		}
 		// A push releases to production with no member behind it; the audit log says so.
-		if err := audit.Record(ctx, os, "github", "deployment.create", "deployment:"+d.ID,
+		if err := audit.Record(ctx, os, pushActor(ev.ConnectionID), "deployment.create", "deployment:"+d.ID,
 			map[string]any{"service_id": svc.ID, "environment_id": prod.ID, "trigger": "push", "commit": ev.SHA}); err != nil {
 			m.log.Warn("audit", "action", "deployment.create", "err", err)
 		}
@@ -98,7 +99,7 @@ func (m *Manager) Push(ctx context.Context, orgID string, ev github.PushEvent) e
 		m.kick()
 	}
 	if !ev.PushedAt.IsZero() {
-		return os.SetPushHead(ctx, &store.PushHead{RepoID: ev.RepoID, Branch: ev.Branch, SHA: ev.SHA, PushedAt: ev.PushedAt})
+		return os.SetPushHead(ctx, &store.PushHead{ConnectionID: ev.ConnectionID, RepoID: ev.RepoID, Branch: ev.Branch, SHA: ev.SHA, PushedAt: ev.PushedAt})
 	}
 	return nil
 }
@@ -134,9 +135,9 @@ func productionEnv(ctx context.Context, os store.OrgStore, projectID string) (*c
 }
 
 // connectedProjects are the org's projects with previews enabled (or any, with disabled) and at
-// least one service connected to repoID.
-func connectedProjects(ctx context.Context, os store.OrgStore, repoID int64, disabled bool) ([]core.Project, error) {
-	svcs, err := os.ServicesByRepo(ctx, repoID)
+// least one service connected to repo.
+func connectedProjects(ctx context.Context, os store.OrgStore, repo core.RepoRef, disabled bool) ([]core.Project, error) {
+	svcs, err := os.ServicesByRepo(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -160,11 +161,11 @@ func connectedProjects(ctx context.Context, os store.OrgStore, repoID int64, dis
 
 // PullRequest creates, updates or tears down the preview environment of each connected
 // project. Fork pull requests wait for approval and are never deployed here (rule 7).
-func (m *Manager) PullRequest(ctx context.Context, orgID string, ev github.PullRequestEvent) error {
+func (m *Manager) PullRequest(ctx context.Context, orgID string, ev gitprovider.PullRequestEvent) error {
 	os := m.d.Store.Org(orgID)
 	// A close also reaches projects that turned previews off since: their preview of this pull
 	// request (if one is left) is torn down rather than kept forever.
-	projects, err := connectedProjects(ctx, os, ev.RepoID, ev.Action == "closed")
+	projects, err := connectedProjects(ctx, os, ev.Repo(), ev.Action == "closed")
 	if err != nil {
 		return err
 	}
@@ -183,7 +184,7 @@ func (m *Manager) PullRequest(ctx context.Context, orgID string, ev github.PullR
 	return errors.Join(errs...)
 }
 
-func (m *Manager) upsertPreview(ctx context.Context, os store.OrgStore, p *core.Project, ev github.PullRequestEvent) error {
+func (m *Manager) upsertPreview(ctx context.Context, os store.OrgStore, p *core.Project, ev gitprovider.PullRequestEvent) error {
 	unlock := m.lockLifecycle(p.ID)
 	defer unlock()
 	fork := ev.FromFork()
@@ -210,7 +211,7 @@ func (m *Manager) upsertPreview(ctx context.Context, os store.OrgStore, p *core.
 	if err := m.copyVariables(ctx, os, env); err != nil {
 		return fmt.Errorf("copy preview variables: %w", err)
 	}
-	if _, err := m.deployPreview(ctx, os, env, ev.RepoID, true, "github"); err != nil {
+	if _, err := m.deployPreview(ctx, os, env, ev.Repo(), true, pushActor(ev.ConnectionID)); err != nil {
 		return err
 	}
 	m.notify(os.OrgID(), env.ID)
@@ -222,11 +223,11 @@ func (m *Manager) upsertPreview(ctx context.Context, os store.OrgStore, p *core.
 // a conflict: a close that won is never undone), and the preview limit is checked and the
 // preview created or revived under the org's preview lock (two pull requests opened at once
 // cannot both take the last slot). done: nothing more to do for this event.
-func (m *Manager) storePreview(ctx context.Context, os store.OrgStore, p *core.Project, ev github.PullRequestEvent, status core.EnvStatus) (*core.Environment, bool, error) {
+func (m *Manager) storePreview(ctx context.Context, os store.OrgStore, p *core.Project, ev gitprovider.PullRequestEvent, status core.EnvStatus) (*core.Environment, bool, error) {
 	fork := ev.FromFork()
 	closedMeanwhile := false // a conflict showed a close that won the race with this event
 	for attempt := 0; ; attempt++ {
-		env, err := os.EnvironmentForPR(ctx, p.ID, ev.RepoID, ev.Number)
+		env, err := os.EnvironmentForPR(ctx, p.ID, ev.Repo(), ev.Number)
 		switch {
 		case errors.Is(err, core.ErrNotFound):
 			env, err := m.createPreview(ctx, os, p, ev, status)
@@ -246,14 +247,14 @@ func (m *Manager) storePreview(ctx context.Context, os store.OrgStore, p *core.P
 			// The head is stored before the deployments are queued, so a redelivery of an
 			// event whose processing failed half way finds it already set: it is a duplicate
 			// only when the commit was queued (or it waits for approval).
-			done, err := headQueued(ctx, os, env, ev.RepoID, ev.HeadSHA)
+			done, err := headQueued(ctx, os, env, ev.Repo(), ev.HeadSHA)
 			if err != nil || done {
 				return nil, done, err
 			}
 		}
 		readStatus, readHead := env.Status, env.HeadSHA
 		next := *env
-		next.Branch, next.HeadSHA, next.FromFork, next.LastActive, next.PRRepoID = ev.HeadRef, ev.HeadSHA, fork, m.now(), ev.RepoID
+		next.Branch, next.HeadSHA, next.FromFork, next.LastActive, next.PRRepoID, next.PRConnectionID = ev.HeadRef, ev.HeadSHA, fork, m.now(), ev.RepoID, ev.ConnectionID
 		// Every new fork commit needs a new approval; instances of the approved commit keep
 		// running meanwhile.
 		next.Status = status
@@ -297,10 +298,10 @@ var (
 
 // createPreview creates the preview under the org's preview lock, after the limit check. nil,
 // nil: the limit refused it.
-func (m *Manager) createPreview(ctx context.Context, os store.OrgStore, p *core.Project, ev github.PullRequestEvent, status core.EnvStatus) (*core.Environment, error) {
+func (m *Manager) createPreview(ctx context.Context, os store.OrgStore, p *core.Project, ev gitprovider.PullRequestEvent, status core.EnvStatus) (*core.Environment, error) {
 	unlock := m.lockPreviews(os.OrgID())
 	defer unlock()
-	if _, err := os.EnvironmentForPR(ctx, p.ID, ev.RepoID, ev.Number); err == nil {
+	if _, err := os.EnvironmentForPR(ctx, p.ID, ev.Repo(), ev.Number); err == nil {
 		return nil, errRetry
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return nil, err
@@ -313,13 +314,13 @@ func (m *Manager) createPreview(ctx context.Context, os store.OrgStore, p *core.
 		return nil, err
 	}
 	env := &core.Environment{ProjectID: p.ID, Kind: core.EnvPreview, Name: EnvName(ev.Number, ev.RepoFullName, multi),
-		PRNumber: ev.Number, PRRepoID: ev.RepoID, Branch: ev.HeadRef, HeadSHA: ev.HeadSHA, FromFork: ev.FromFork(), Status: status,
+		PRNumber: ev.Number, PRRepoID: ev.RepoID, PRConnectionID: ev.ConnectionID, Branch: ev.HeadRef, HeadSHA: ev.HeadSHA, FromFork: ev.FromFork(), Status: status,
 		LastActive: m.now(), CreatedAt: m.now()}
 	err = os.CreateEnvironment(ctx, env)
 	if errors.Is(err, core.ErrConflict) {
 		// The name is taken (an older single-repository preview, or two repositories with
-		// the same name): the repository id is unique.
-		env.ID, env.Name = "", "pr-"+strconv.Itoa(ev.Number)+"-r"+strconv.FormatInt(ev.RepoID, 10)
+		// the same name): the repository is unique.
+		env.ID, env.Name = "", fallbackEnvName(ev)
 		err = os.CreateEnvironment(ctx, env)
 	}
 	if err != nil {
@@ -349,7 +350,7 @@ func (m *Manager) lockPreviews(orgID string) (unlock func()) {
 // headQueued reports whether a redelivered pull request event for sha has nothing left to do:
 // the preview waits for approval of it, or every service of the pull request's repository has
 // a deployment of it in env.
-func headQueued(ctx context.Context, os store.OrgStore, env *core.Environment, repoID int64, sha string) (bool, error) {
+func headQueued(ctx context.Context, os store.OrgStore, env *core.Environment, repo core.RepoRef, sha string) (bool, error) {
 	if env.Status == core.EnvPending {
 		return true, nil
 	}
@@ -358,7 +359,7 @@ func headQueued(ctx context.Context, os store.OrgStore, env *core.Environment, r
 		return false, err
 	}
 	for i := range svcs {
-		if !OfPR(&svcs[i], repoID) {
+		if !OfPR(&svcs[i], repo) {
 			continue
 		}
 		ds, err := os.Deployments(ctx, svcs[i].ID, env.ID, 20)
@@ -382,7 +383,7 @@ func headQueued(ctx context.Context, os store.OrgStore, env *core.Environment, r
 // previewFits checks the org's preview limit (pending and sleeping previews count) before a
 // preview is created or a closed one comes back. Over the limit, nothing is created or put to
 // sleep; the pull request gets one comment saying why (on opened/reopened, not on every push).
-func (m *Manager) previewFits(ctx context.Context, os store.OrgStore, ev github.PullRequestEvent) (bool, error) {
+func (m *Manager) previewFits(ctx context.Context, os store.OrgStore, ev gitprovider.PullRequestEvent) (bool, error) {
 	var err error
 	if m.d.Quota != nil {
 		err = m.d.Quota.CheckPreview(ctx, os)
@@ -397,7 +398,7 @@ func (m *Manager) previewFits(ctx context.Context, os store.OrgStore, ev github.
 	}
 	m.log.Info("preview not created: the org is at its preview limit", "org", os.OrgID(), "repo", ev.RepoID, "pr", ev.Number)
 	if rn, ok := m.d.Notifier.(RefusalNotifier); ok && ev.Action != "synchronize" {
-		rn.PreviewRefused(os.OrgID(), ev.InstallationID, ev.RepoID, ev.RepoFullName, ev.Number,
+		rn.PreviewRefused(os.OrgID(), ev,
 			"Berth did not create a preview for this pull request: the organization already has as many preview environments as it is allowed. "+
 				"Close or merge another pull request with a preview, or ask an owner to raise the preview limit, then push a new commit or reopen this pull request.")
 	}
@@ -437,7 +438,7 @@ func (m *Manager) checkPreviewLimit(ctx context.Context, os store.OrgStore) erro
 }
 
 // setLink records the pull request coordinates, keeping the comment id already stored.
-func (m *Manager) setLink(ctx context.Context, os store.OrgStore, envID string, ev github.PullRequestEvent) error {
+func (m *Manager) setLink(ctx context.Context, os store.OrgStore, envID string, ev gitprovider.PullRequestEvent) error {
 	return m.d.Store.Tx(ctx, func(st store.Store) error {
 		tos := st.Org(os.OrgID())
 		l := &store.PreviewLink{EnvironmentID: envID}
@@ -446,13 +447,13 @@ func (m *Manager) setLink(ctx context.Context, os store.OrgStore, envID string, 
 		} else if !errors.Is(err, core.ErrNotFound) {
 			return err
 		}
-		l.InstallationID, l.RepoID, l.RepoFullName, l.HeadRepoID = ev.InstallationID, ev.RepoID, ev.RepoFullName, ev.HeadRepoID
+		l.ConnectionID, l.InstallationID, l.RepoID, l.RepoFullName, l.HeadRepoID = ev.ConnectionID, ev.InstallationID, ev.RepoID, ev.RepoFullName, ev.HeadRepoID
 		return tos.SetPreviewLink(ctx, l)
 	})
 }
 
-func (m *Manager) closePreview(ctx context.Context, os store.OrgStore, p *core.Project, ev github.PullRequestEvent) error {
-	env, err := os.EnvironmentForPR(ctx, p.ID, ev.RepoID, ev.Number)
+func (m *Manager) closePreview(ctx context.Context, os store.OrgStore, p *core.Project, ev gitprovider.PullRequestEvent) error {
+	env, err := os.EnvironmentForPR(ctx, p.ID, ev.Repo(), ev.Number)
 	if errors.Is(err, core.ErrNotFound) {
 		return nil
 	}
@@ -542,6 +543,39 @@ func (m *Manager) CloseAll(ctx context.Context, orgID, projectID string) (int, e
 	return n, errors.Join(errs...)
 }
 
+// CloseConnection tears down every open preview of a GitLab or Gitea connection's merge or pull
+// requests. Its webhooks are being removed, so no close event will ever arrive for them.
+func (m *Manager) CloseConnection(ctx context.Context, orgID, connectionID string) (int, error) {
+	if connectionID == "" {
+		return 0, nil
+	}
+	os := m.d.Store.Org(orgID)
+	projects, err := os.Projects(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	var errs []error
+	for _, p := range projects {
+		envs, err := os.Environments(ctx, p.ID)
+		if err != nil {
+			return n, err
+		}
+		for i := range envs {
+			e := &envs[i]
+			if e.Kind != core.EnvPreview || e.PRConnectionID != connectionID || e.Status == core.EnvDeleted {
+				continue
+			}
+			if err := m.teardown(ctx, os, e); err != nil {
+				errs = append(errs, fmt.Errorf("environment %s: %w", e.ID, err))
+				continue
+			}
+			n++
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
 // setStatus moves env to `to` with a CAS from the status it was read with, re-reading it when
 // a concurrent change won (a few times). allowed tells which current statuses may move.
 func (m *Manager) setStatus(ctx context.Context, os store.OrgStore, env *core.Environment, to core.EnvStatus, allowed func(core.EnvStatus) bool) error {
@@ -608,14 +642,11 @@ func (m *Manager) Approve(ctx context.Context, orgID, envID, userID, headSHA str
 		return nil, err
 	}
 	env.Status, env.LastActive = core.EnvActive, now
-	var repoID int64
-	if l, err := os.PreviewLink(ctx, env.ID); err == nil {
-		repoID = l.RepoID
-	}
+	repo := PRRepo(ctx, os, env)
 	if err := m.copyVariables(ctx, os, env); err != nil {
 		return nil, fmt.Errorf("copy preview variables: %w", err)
 	}
-	if _, err := m.deployPreview(ctx, os, env, repoID, true, userID); err != nil {
+	if _, err := m.deployPreview(ctx, os, env, repo, true, userID); err != nil {
 		return nil, err
 	}
 	m.notify(orgID, env.ID)
@@ -691,11 +722,8 @@ func (m *Manager) Wake(ctx context.Context, orgID, envID string) (*core.Environm
 			return nil, err
 		}
 	}
-	var repoID int64
-	if l, err := os.PreviewLink(ctx, env.ID); err == nil {
-		repoID = l.RepoID
-	}
-	if _, err := m.deployPreview(ctx, os, env, repoID, false, "wake"); err != nil {
+	repo := PRRepo(ctx, os, env)
+	if _, err := m.deployPreview(ctx, os, env, repo, false, "wake"); err != nil {
 		return nil, err
 	}
 	m.routesChanged(ctx)
@@ -793,4 +821,22 @@ func (m *Manager) enforceMaxPreviews(ctx context.Context, os store.OrgStore, kee
 		awake = append(awake[:oldest], awake[oldest+1:]...)
 	}
 	return nil
+}
+
+// fallbackEnvName names a preview by its repository when the readable name is taken. GitHub
+// repository ids are global; a GitLab or Gitea id is unique only within its connection, so the
+// connection's id (its random tail) is part of the name too.
+func fallbackEnvName(ev gitprovider.PullRequestEvent) string {
+	name := "pr-" + strconv.Itoa(ev.Number) + "-r" + strconv.FormatInt(ev.RepoID, 10)
+	if ev.ConnectionID != "" {
+		tail := strings.ToLower(ev.ConnectionID)
+		if i := strings.LastIndexByte(tail, '_'); i >= 0 {
+			tail = tail[i+1:]
+		}
+		if len(tail) > 8 {
+			tail = tail[len(tail)-8:]
+		}
+		name += "-" + tail
+	}
+	return name
 }

@@ -44,6 +44,11 @@ type graph struct {
 	instance     *core.Instance
 	install      *core.GitHubInstallation
 	repoID       int64
+	// Set by addGitFixture (git_test.go): a GitLab connection, a webhook on repository 55 and a
+	// service connected through it.
+	gitConn    *core.GitConnection
+	gitHook    *core.GitRepoHook
+	gitService *core.Service
 }
 
 func must(t *testing.T, err error) {

@@ -11,6 +11,16 @@ var secretAnswers = map[string]bool{
 	"storage presign":     true,
 }
 
+// secretInputs are commands that take an access token, or share a route with one that does
+// (git rename is the same PATCH as git rotate, and a raw MCP call cannot tell them apart).
+// MCP never runs them, so a token never sits in a model's context; the CLI reads it from a
+// hidden prompt, stdin or the environment.
+var secretInputs = map[string]bool{
+	"git connect": true,
+	"git rotate":  true,
+	"git rename":  true,
+}
+
 // oneTimeCredentials are the answer keys of commands that also hand out a credential shown
 // once. Over MCP those values are replaced; the CLI prints them as before.
 var oneTimeCredentials = map[string][]string{
@@ -75,7 +85,7 @@ func isDestructive(s *spec) bool {
 }
 
 func init() {
-	for _, m := range []map[string]bool{secretAnswers, destructivePosts} {
+	for _, m := range []map[string]bool{secretAnswers, secretInputs, destructivePosts} {
 		for name := range m {
 			if _, ok := byName[name]; !ok {
 				panic(fmt.Sprintf("catalog safety table names unknown command %q", name))

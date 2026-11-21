@@ -209,6 +209,12 @@ func (in *invocation) loader(flag, path string) catalog.Loader {
 		if in.spec.name == "org import" {
 			return func() (any, error) { return readDocumentFile(path) }
 		}
+	case "token-env":
+		return func() (any, error) { return readTokenEnv(path) }
+	case "token-file":
+		if in.spec.cmd.SecretInput {
+			return func() (any, error) { return readToken(path) }
+		}
 	case "dir":
 		limits := workerEditorLimits
 		if in.given("app") && *in.bools["app"] {

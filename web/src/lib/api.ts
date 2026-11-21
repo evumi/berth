@@ -68,6 +68,9 @@ import type {
   DeploymentDetail,
   DeployEvent,
   DeployStatus,
+  GitConnection,
+  GitConnectionInput,
+  GitRepo,
   GitHubApp,
   GitHubAppStatus,
   GitHubInstallationView,
@@ -894,6 +897,20 @@ export const api = {
   updateGitHubAppURLs: (confirmManual: boolean) =>
     request<GitHubAppStatus>('/platform/github-app/urls', { method: 'POST', body: { confirm_manual: confirmManual } }),
   deleteGitHubApp: () => request<void>('/platform/github-app', { method: 'DELETE' }),
+
+  // GitLab / Gitea connections
+  gitConnections: async (org: string) => (await request<{ connections: GitConnection[] }>(`${o(org)}/git/connections`)).connections ?? [],
+  createGitConnection: (org: string, body: GitConnectionInput) =>
+    request<GitConnection>(`${o(org)}/git/connections`, { method: 'POST', body }),
+  updateGitConnection: (org: string, connection: string, body: { name?: string; token?: string }) =>
+    request<GitConnection>(`${o(org)}/git/connections/${id(connection)}`, { method: 'PATCH', body }),
+  deleteGitConnection: (org: string, connection: string) =>
+    request<void>(`${o(org)}/git/connections/${id(connection)}`, { method: 'DELETE' }),
+  gitRepos: async (org: string, connection: string) =>
+    (await request<{ repos: GitRepo[] }>(`${o(org)}/git/connections/${id(connection)}/repos`)).repos ?? [],
+  gitTrustedHosts: async () => (await request<{ hosts: string[] }>('/platform/git-trusted-hosts')).hosts ?? [],
+  putGitTrustedHosts: async (hosts: string[]) =>
+    (await request<{ hosts: string[] }>('/platform/git-trusted-hosts', { method: 'PUT', body: { hosts } })).hosts ?? [],
 
   // Templates and compose (dry_run: plan without writing)
   templates: () => list<Template>('/templates'),

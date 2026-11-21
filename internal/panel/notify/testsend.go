@@ -91,6 +91,9 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		e.DeploymentID, e.Detail = "dep_example", "Instance ins_example failed its health check: GET /health: 500."
 	case CertExpiring:
 		e.Hostname, e.Days = "app.example.com", 7
+	case GitTokenExpiring:
+		e.Connection, e.Provider, e.Hostname, e.Days = "Company GitLab", "gitlab", "gitlab.example.com", 7
+		e.Expires = time.Now().UTC().AddDate(0, 0, 7)
 	case CertFailed:
 		e.Hostname = "app.example.com"
 	case NodeOffline:

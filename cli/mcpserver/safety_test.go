@@ -313,3 +313,65 @@ func TestPrompts(t *testing.T) {
 		t.Fatalf("prompt %v %v", p, err)
 	}
 }
+
+// A Git access token never passes through a model: connect, rotate and rename (which shares
+// rotate's PATCH route) are refused by name and as raw routes, on every surface; listing
+// connections and repositories works, and disconnect is a destructive write like any delete.
+func TestGitTokensNeverPassThroughAModel(t *testing.T) {
+	for _, name := range []string{"git connect", "git rotate", "git rename"} {
+		if c, _ := catalog.Lookup(name); !c.SecretInput {
+			t.Errorf("%s must be a secret-input command", name)
+		}
+		c, _ := catalog.Lookup(name)
+		for _, p := range c.ToolParams() {
+			if p.Name == "token" || strings.HasPrefix(p.Name, "token-") {
+				t.Errorf("%s offers tool parameter %s", name, p.Name)
+			}
+		}
+	}
+	if c, _ := catalog.Lookup("git disconnect"); !c.Destructive || c.SecretInput {
+		t.Errorf("git disconnect: %+v", c)
+	}
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) { return jsonResponse(`{"connections":[],"repos":[]}`), nil }}
+	for _, surface := range []string{SurfaceLocal, SurfaceRemote} {
+		cs := connect(t, Options{Doer: f, Surface: surface})
+		for _, args := range []map[string]any{
+			{"command": "git connect", "args": map[string]any{"org": "org_1", "provider": "gitlab", "url": "https://gitlab.com", "token": secret}},
+			{"command": "git rotate", "args": map[string]any{"org": "org_1", "connection": "gcn_1", "token": secret}},
+			{"command": "git rename", "args": map[string]any{"org": "org_1", "connection": "gcn_1", "name": "x"}},
+			{"method": "POST", "path": "/orgs/org_1/git/connections", "body": map[string]any{"provider": "gitlab", "base_url": "https://gitlab.com", "token": secret}},
+			{"method": "PATCH", "path": "/api/v1/orgs/org_1/git/connections/gcn_1", "body": map[string]any{"token": secret}},
+		} {
+			res, text := callTool(t, cs, toolWrite, args)
+			if !res.IsError || !strings.Contains(text, "access token") {
+				t.Errorf("%s %v: %v %s", surface, args, res.IsError, text)
+			}
+		}
+		for _, r := range f.requests() {
+			if strings.Contains(r, "git/connections") && !strings.HasPrefix(r, "GET ") && !strings.HasPrefix(r, "DELETE ") {
+				t.Errorf("%s: a token route was sent: %s", surface, r)
+			}
+		}
+		for _, args := range []map[string]any{
+			{"command": "git connections", "args": map[string]any{"org": "org_1"}},
+			{"command": "git repos", "args": map[string]any{"org": "org_1", "connection": "gcn_1"}},
+		} {
+			if res, text := callTool(t, cs, toolRead, args); res.IsError {
+				t.Errorf("%s %v: %s", surface, args, text)
+			}
+		}
+		if res, text := callTool(t, cs, toolWrite, map[string]any{"command": "git disconnect", "args": map[string]any{"org": "org_1", "connection": "gcn_1"}}); res.IsError {
+			t.Errorf("%s disconnect: %s", surface, text)
+		}
+	}
+	// A read-only server offers no write tool, so it cannot disconnect.
+	tools, err := connect(t, Options{Doer: f, ReadOnly: true}).ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools.Tools {
+		if tool.Name == toolWrite {
+			t.Error("read-only server offers berth_write")
+		}
+	}
+}

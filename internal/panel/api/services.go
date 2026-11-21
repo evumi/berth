@@ -332,6 +332,11 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	afterGit, err := s.checkGitConnRepo(ctx, os, &svc, nil)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	svc.Slug = slugify(svc.Name)
 	svc.OwnerServiceID = ""
 	svc.Defaults()
@@ -366,6 +371,7 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	afterGit()
 	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID})
 	writeJSON(w, http.StatusCreated, outService(&svc))
 }
@@ -484,16 +490,21 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next.Source.GitHubRepoID = cur.Source.GitHubRepoID
+	afterGit, err := s.checkGitConnRepo(ctx, os, &next, cur)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	next.Source.DatabaseDataDir = cur.Source.DatabaseDataDir // server-owned (databases.Manager.Create)
 	// The repository of a GitHub App service is its repository id; its URL is GitHub's. A
 	// different URL would send the installation token elsewhere, so it is refused (create a
 	// new service, or disconnect the repository, to change it).
-	if cur.Source.GitHubRepoID != 0 && next.Source.Type == core.SourceGit && next.Source.RepoURL != cur.Source.RepoURL &&
+	if cur.Source.GitHubRepoID != 0 && next.Source.GitConnectionID == "" && next.Source.Type == core.SourceGit && next.Source.RepoURL != cur.Source.RepoURL &&
 		!github.SameRepoURL(next.Source.RepoURL, cur.Source.RepoURL) {
 		s.writeError(w, r, invalid("source.repo_url", "this service is connected to a GitHub repository through the GitHub App; its repository URL cannot be changed"))
 		return
 	}
-	if cur.Source.GitHubRepoID != 0 && next.Source.Type == core.SourceGit {
+	if cur.Source.GitHubRepoID != 0 && next.Source.GitConnectionID == "" && next.Source.Type == core.SourceGit {
 		next.Source.RepoURL = cur.Source.RepoURL // GitHub's spelling
 	}
 	overlapTransition(cur, &next, body)
@@ -609,6 +620,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	if len(changes) > 0 {
 		meta = map[string]any{"changes": changes}
 	}
+	afterGit()
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, outService(&next))
 }
@@ -788,6 +800,7 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.certsChanged()
+		s.releaseGitHook(os.OrgID(), svc.Source.Repo())
 		rep = teardownView(rep)
 		s.audit(r, os, "service.delete", "service:"+svc.ID, teardownAudit(svc.Name, rep))
 		writeJSON(w, http.StatusOK, rep)
@@ -802,6 +815,7 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.routesChanged(ctx)
+	s.releaseGitHook(os.OrgID(), svc.Source.Repo())
 	s.audit(r, os, "service.delete", "service:"+svc.ID, map[string]any{"name": svc.Name})
 	noContent(w)
 }

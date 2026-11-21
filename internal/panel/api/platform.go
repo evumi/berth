@@ -54,8 +54,13 @@ func (o userOrg) Services(ctx context.Context, projectID string) ([]core.Service
 	return visible(svcs), err
 }
 
-func (o userOrg) ServicesByRepo(ctx context.Context, repoID int64) ([]core.Service, error) {
-	svcs, err := o.OrgStore.ServicesByRepo(ctx, repoID)
+func (o userOrg) ServicesByRepo(ctx context.Context, repo core.RepoRef) ([]core.Service, error) {
+	svcs, err := o.OrgStore.ServicesByRepo(ctx, repo)
+	return visible(svcs), err
+}
+
+func (o userOrg) ServicesByConnection(ctx context.Context, connectionID string) ([]core.Service, error) {
+	svcs, err := o.OrgStore.ServicesByConnection(ctx, connectionID)
 	return visible(svcs), err
 }
 

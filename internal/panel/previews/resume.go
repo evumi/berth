@@ -91,10 +91,10 @@ func (m *Manager) ServiceResumed(ctx context.Context, orgID, serviceID string, p
 // a push event carries: it is picked up by the next push.
 func (m *Manager) deployMissedPush(ctx context.Context, os store.OrgStore, svc *core.Service, prod *core.Environment, pausedAt time.Time) (bool, error) {
 	src := svc.Source
-	if src.Type != core.SourceGit || src.GitHubRepoID == 0 || src.Branch == "" || svc.ManualProductionDeploy() {
+	if src.Type != core.SourceGit || src.Repo().IsZero() || src.Branch == "" || svc.ManualProductionDeploy() {
 		return false, nil
 	}
-	head, err := os.PushHead(ctx, src.GitHubRepoID, src.Branch)
+	head, err := os.PushHead(ctx, src.Repo(), src.Branch)
 	if errors.Is(err, core.ErrNotFound) {
 		return false, nil
 	}
@@ -111,13 +111,13 @@ func (m *Manager) deployMissedPush(ctx context.Context, os store.OrgStore, svc *
 		m.log.Info("push made during a pause not deployed: release freeze", "org", os.OrgID(), "service", svc.ID, "sha", head.SHA)
 		return false, nil
 	}
-	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: prod.ID, Trigger: "push", CommitSHA: head.SHA, CreatedBy: "github"}
+	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: prod.ID, Trigger: "push", CommitSHA: head.SHA, CreatedBy: pushActor(src.GitConnectionID)}
 	msg := "Deployment queued for a push to " + src.Branch + " made while the service was paused (commit " + shortSHA(head.SHA) + ")."
 	if err := m.enqueue(ctx, os, d, msg); err != nil {
 		return false, err
 	}
 	// As in Push: a release to production with no member behind it is in the audit log.
-	if err := audit.Record(ctx, os, "github", "deployment.create", "deployment:"+d.ID,
+	if err := audit.Record(ctx, os, pushActor(src.GitConnectionID), "deployment.create", "deployment:"+d.ID,
 		map[string]any{"service_id": svc.ID, "environment_id": prod.ID, "trigger": "push", "commit": head.SHA}); err != nil {
 		m.log.Warn("audit", "action", "deployment.create", "err", err)
 	}

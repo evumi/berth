@@ -56,6 +56,8 @@ type GitHubSettings interface {
 type Previews interface {
 	Approve(ctx context.Context, orgID, envID, userID, headSHA string) (*core.Environment, error)
 	Wake(ctx context.Context, orgID, envID string) (*core.Environment, error)
+	// CloseConnection tears down the previews of a removed GitLab or Gitea connection.
+	CloseConnection(ctx context.Context, orgID, connectionID string) (int, error)
 	// PinDeployment names the commit (or image) a manual deployment into a preview runs.
 	PinDeployment(ctx context.Context, os store.OrgStore, env *core.Environment, svc *core.Service, d *core.Deployment) (string, error)
 }

@@ -3,6 +3,7 @@ import { installGeoMock } from './geo'
 import { installTransferMock } from './transfer'
 import { installDbImportMock } from './db-import'
 import { installEdgeCacheMock } from './edge-cache'
+import { installGitConnectionsMock } from './git-connections'
 import { installEdgeOverviewMock } from './edge-overview'
 import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
@@ -133,6 +134,7 @@ installGeoMock(on, flag)
 installTransferMock(on)
 installDbImportMock(on, json, err)
 installEdgeCacheMock(on, () => platformAdmin)
+const gitConns = installGitConnectionsMock({ on, json, err, flag, admin: () => platformAdmin, role: () => roleOverride })
 installEdgeOverviewMock(on, () => platformAdmin)
 installWAFMock(on, flag)
 installMoeMock(on)
@@ -630,6 +632,12 @@ on('POST', '/orgs/:org/projects/:p/services', (m, b) => {
   }
   if (!b.name || !/^[a-z][a-z0-9-]*$/.test(b.name)) return err(422, 'invalid', 'name must be lowercase letters, digits, dashes', 'name')
   if (F.services.some((s) => s.project_id === m[2] && s.slug === b.name)) return err(409, 'conflict', `service "${b.name}" already exists`, 'name')
+  if (b.source?.git_connection_id || b.source?.git_repo_id) {
+    if (b.source.github_repo_id) return err(422, 'invalid', 'send either github_repo_id or git_connection_id, not both', 'source.git_repo_id')
+    const r = gitConns.resolve(m[1]!, b.source.git_connection_id, b.source.git_repo_id)
+    if ('error' in r) return r.error === 'connection' ? err(422, 'invalid', 'the Git connection does not exist in this org', 'source.git_connection_id') : err(422, 'invalid', 'this repository is not reachable through the connection', 'source.git_repo_id')
+    b.source = { ...b.source, repo_url: r.repo.clone_url, branch: b.source.branch || r.repo.default_branch }
+  }
   if (b.source?.github_repo_id) {
     const r = ghInstalls.length > 0 ? F.githubRepos.find((x) => x.id === b.source.github_repo_id) : undefined
     if (!r) return err(422, 'invalid', "this repository is not available to the org's GitHub App installations", 'source.github_repo_id')

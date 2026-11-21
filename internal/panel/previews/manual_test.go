@@ -24,7 +24,7 @@ func TestManualProductionRecordsPushWithoutDeploying(t *testing.T) {
 	if err := w.m.Push(w.ctx, w.a.org.ID, ev); err != nil {
 		t.Fatal(err)
 	}
-	head, err := os.PushHead(w.ctx, w.a.repo, "main")
+	head, err := os.PushHead(w.ctx, core.RepoRef{ID: w.a.repo}, "main")
 	if err != nil || head.SHA != sha2 {
 		t.Fatalf("pending head: %+v %v", head, err)
 	}

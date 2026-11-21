@@ -8592,6 +8592,19 @@ type Build struct {
 	// request can neither poison nor read a cache a production build uses.
 	Preview       bool   `protobuf:"varint,22,opt,name=preview,proto3" json:"preview,omitempty"`
 	EnvironmentId string `protobuf:"bytes,23,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
+	// fetch_ref is a ref on the remote that holds ref's commit (a pull/merge request head,
+	// refs/pull/<n>/head or refs/merge-requests/<iid>/head): servers that refuse to serve an
+	// arbitrary commit are fetched through it instead of every branch. Empty: none.
+	FetchRef string `protobuf:"bytes,24,opt,name=fetch_ref,json=fetchRef,proto3" json:"fetch_ref,omitempty"`
+	// allow_private_host is the one host[:port] of repo_url that this clone may reach although
+	// it resolves to a private (RFC 1918, CGNAT/mesh, ULA) address: a self-hosted Git instance a
+	// platform admin trusted. Loopback, link-local, metadata and the node's own addresses stay
+	// refused. Empty: the node's default policy.
+	AllowPrivateHost string `protobuf:"bytes,25,opt,name=allow_private_host,json=allowPrivateHost,proto3" json:"allow_private_host,omitempty"`
+	// git_user is the basic auth username sent with git_token. Empty: "x-access-token" (GitHub
+	// installation tokens, GitLab and Gitea access tokens). A GitLab deploy token minted for one
+	// build only authenticates with its own username.
+	GitUser       string `protobuf:"bytes,26,opt,name=git_user,json=gitUser,proto3" json:"git_user,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8783,6 +8796,27 @@ func (x *Build) GetPreview() bool {
 func (x *Build) GetEnvironmentId() string {
 	if x != nil {
 		return x.EnvironmentId
+	}
+	return ""
+}
+
+func (x *Build) GetFetchRef() string {
+	if x != nil {
+		return x.FetchRef
+	}
+	return ""
+}
+
+func (x *Build) GetAllowPrivateHost() string {
+	if x != nil {
+		return x.AllowPrivateHost
+	}
+	return ""
+}
+
+func (x *Build) GetGitUser() string {
+	if x != nil {
+		return x.GitUser
 	}
 	return ""
 }
@@ -13717,7 +13751,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\bprogress\x18\x03 \x01(\bR\bprogress\x12+\n" +
 	"\x11expected_revision\x18\x04 \x01(\tR\x10expectedRevision\">\n" +
 	"\x0fPullImageResult\x12+\n" +
-	"\x11verified_revision\x18\x01 \x01(\tR\x10verifiedRevision\"\xa3\t\n" +
+	"\x11verified_revision\x18\x01 \x01(\tR\x10verifiedRevision\"\x89\n" +
+	"\n" +
 	"\x05Build\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -13745,7 +13780,10 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"worker_app\x18\x14 \x01(\bR\tworkerApp\x12\x1a\n" +
 	"\bplatform\x18\x15 \x01(\tR\bplatform\x12\x18\n" +
 	"\apreview\x18\x16 \x01(\bR\apreview\x12%\n" +
-	"\x0eenvironment_id\x18\x17 \x01(\tR\renvironmentId\x1a?\n" +
+	"\x0eenvironment_id\x18\x17 \x01(\tR\renvironmentId\x12\x1b\n" +
+	"\tfetch_ref\x18\x18 \x01(\tR\bfetchRef\x12,\n" +
+	"\x12allow_private_host\x18\x19 \x01(\tR\x10allowPrivateHost\x12\x19\n" +
+	"\bgit_user\x18\x1a \x01(\tR\agitUser\x1a?\n" +
 	"\x11BuildSecretsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a;\n" +

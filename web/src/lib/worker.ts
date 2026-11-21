@@ -8,7 +8,7 @@ export interface WorkerSource {
   dependencies: Record<string, string>
   database: 'none' | 'libsql'
 }
-export interface WorkerGitSource { repo_url: string; branch?: string; subdir?: string; github_repo_id?: number }
+export interface WorkerGitSource { repo_url: string; branch?: string; subdir?: string; github_repo_id?: number; git_connection_id?: string; git_repo_id?: number }
 /** inline: functions/ and lib/ files; git: built from a repository (read only); app: a whole
  * framework project (copied from a template) edited here and built from its berth.json. */
 export interface WorkerDocument extends WorkerSource { mode?: 'inline' | 'git' | 'app'; service: ServiceWithStatus; revision: string }

@@ -79,6 +79,7 @@ type Store struct {
 	holds            map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
 	dbKeys           map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
 	p1               p1Tables                         // GitHub + previews (previews.go)
+	git              gitTables                        // GitLab and Gitea connections (git.go)
 	shares           map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
 	volumeNodes      map[string]string                // org|service|env -> node (pins.go), created on first use
 	migrations       []core.ServiceMigration          // servicemigrations.go
@@ -898,7 +899,7 @@ func (o *orgStore) CreateEnvironment(ctx context.Context, e *core.Environment) e
 		}
 		// As SQLite: names are unique per project, and so is a preview's (repository, PR).
 		if x.Name == e.Name || (e.Kind == core.EnvPreview && x.Kind == core.EnvPreview && e.PRRepoID != 0 &&
-			x.PRRepoID == e.PRRepoID && x.PRNumber == e.PRNumber) {
+			x.PRRepo() == e.PRRepo() && x.PRNumber == e.PRNumber) {
 			return core.ErrConflict
 		}
 	}
@@ -928,10 +929,10 @@ func (o *orgStore) Environments(ctx context.Context, projectID string) ([]core.E
 	return out, nil
 }
 
-func (o *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repoID int64, pr int) (*core.Environment, error) {
+func (o *orgStore) EnvironmentForPR(ctx context.Context, projectID string, repo core.RepoRef, pr int) (*core.Environment, error) {
 	defer o.lock()()
 	for _, e := range o.s.envs {
-		if e.OrgID == o.org && e.ProjectID == projectID && e.Kind == core.EnvPreview && e.PRRepoID == repoID && e.PRNumber == pr {
+		if e.OrgID == o.org && e.ProjectID == projectID && e.Kind == core.EnvPreview && e.PRRepo() == repo && e.PRNumber == pr {
 			return cp(e), nil
 		}
 	}
@@ -1577,11 +1578,11 @@ func (o *orgStore) Installations(ctx context.Context) ([]core.GitHubInstallation
 	return out, nil
 }
 
-func (o *orgStore) ServicesByRepo(ctx context.Context, repoID int64) ([]core.Service, error) {
+func (o *orgStore) ServicesByRepo(ctx context.Context, repo core.RepoRef) ([]core.Service, error) {
 	defer o.lock()()
 	var out []core.Service
 	for _, sv := range o.s.services {
-		if sv.OrgID == o.org && sv.Source.GitHubRepoID == repoID {
+		if sv.OrgID == o.org && sv.Source.Repo() == repo {
 			out = append(out, *cpService(sv))
 		}
 	}

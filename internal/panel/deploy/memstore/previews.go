@@ -25,7 +25,7 @@ type delivery struct {
 
 type pushKey struct {
 	org    string
-	repo   int64
+	repo   core.RepoRef
 	branch string
 }
 
@@ -148,10 +148,10 @@ func (y *system) FinishWebhookDelivery(ctx context.Context, id string, ok bool, 
 	return nil
 }
 
-func (o *orgStore) PushHead(ctx context.Context, repoID int64, branch string) (*store.PushHead, error) {
+func (o *orgStore) PushHead(ctx context.Context, repo core.RepoRef, branch string) (*store.PushHead, error) {
 	defer o.lock()()
 	o.s.p1.init()
-	if h, ok := o.s.p1.pushHeads[pushKey{o.org, repoID, branch}]; ok {
+	if h, ok := o.s.p1.pushHeads[pushKey{o.org, repo, branch}]; ok {
 		return cp(h), nil
 	}
 	return nil, notFound("push head", branch)
@@ -161,7 +161,7 @@ func (o *orgStore) SetPushHead(ctx context.Context, h *store.PushHead) error {
 	defer o.lock()()
 	o.s.p1.init()
 	h.OrgID = o.org
-	k := pushKey{o.org, h.RepoID, h.Branch}
+	k := pushKey{o.org, core.RepoRef{Connection: h.ConnectionID, ID: h.RepoID}, h.Branch}
 	if cur, ok := o.s.p1.pushHeads[k]; ok && h.PushedAt.Before(cur.PushedAt) {
 		return nil
 	}

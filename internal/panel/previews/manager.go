@@ -19,6 +19,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/gitprovider"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -138,7 +139,16 @@ type Quota interface {
 // RefusalNotifier is implemented by a Notifier that can tell a pull request its preview was
 // not created (github.Feedback posts one PR comment).
 type RefusalNotifier interface {
-	PreviewRefused(orgID string, installationID, repoID int64, repo string, number int, msg string)
+	PreviewRefused(orgID string, ev gitprovider.PullRequestEvent, msg string)
+}
+
+// pushActor names who queued a deployment for a webhook event: "github" for the GitHub App,
+// "git" for a GitLab or Gitea connection.
+func pushActor(connectionID string) string {
+	if connectionID != "" {
+		return "git"
+	}
+	return "github"
 }
 
 // Manager implements github.EventHandler and the preview parts of the API.
@@ -339,7 +349,7 @@ func shortSHA(s string) string {
 // only when nothing of it runs in the environment: from the image of its last live deployment
 // when there is one (waking, reopening), else with a fresh deployment, so the preview is
 // complete. Returns the number of deployments queued.
-func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *core.Environment, repoID int64, rebuild bool, createdBy string) (int, error) {
+func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *core.Environment, repo core.RepoRef, rebuild bool, createdBy string) (int, error) {
 	org, err := os.Get(ctx)
 	if err != nil {
 		return 0, err
@@ -348,12 +358,12 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 	if err != nil {
 		return 0, err
 	}
-	if repoID == 0 {
-		repoID = PRRepo(ctx, os, env)
+	if repo.IsZero() {
+		repo = PRRepo(ctx, os, env)
 	}
 	n, domains := 0, false
 	for i := range svcs {
-		queued, created, err := m.deployPreviewService(ctx, os, org, env, &svcs[i], repoID, rebuild, createdBy)
+		queued, created, err := m.deployPreviewService(ctx, os, org, env, &svcs[i], repo, rebuild, createdBy)
 		if err != nil {
 			return n, err
 		}
@@ -374,7 +384,7 @@ func (m *Manager) deployPreview(ctx context.Context, os store.OrgStore, env *cor
 // deployPreviewService is deployPreview for one service: queued reports a deployment was
 // queued, domain that the service got its generated domain (the caller refreshes the routes
 // and kicks the queue).
-func (m *Manager) deployPreviewService(ctx context.Context, os store.OrgStore, org *core.Org, env *core.Environment, svc *core.Service, repoID int64, rebuild bool, createdBy string) (queued, domain bool, err error) {
+func (m *Manager) deployPreviewService(ctx context.Context, os store.OrgStore, org *core.Org, env *core.Environment, svc *core.Service, repo core.RepoRef, rebuild bool, createdBy string) (queued, domain bool, err error) {
 	if svc.Platform != "" {
 		return false, false, nil // Platform resources have an independent capability lifecycle
 	}
@@ -386,7 +396,7 @@ func (m *Manager) deployPreviewService(ctx context.Context, os store.OrgStore, o
 	} else if shared {
 		return false, false, nil // runs once in the project's preview resource scope, reached through the gateway
 	}
-	ofPR := OfPR(svc, repoID)
+	ofPR := OfPR(svc, repo)
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "pr", CreatedBy: createdBy}
 	msg := "Deployment queued for pull request #" + strconv.Itoa(env.PRNumber)
 	if !(rebuild && ofPR) {
@@ -403,7 +413,7 @@ func (m *Manager) deployPreviewService(ctx context.Context, os store.OrgStore, o
 		}
 		// Workers are published explicitly. A Git preview may only restore a
 		// Worker already published in this environment, never publish its draft.
-		if src == nil && (svc.Source.Type == core.SourceWorker || (env.PRNumber == 0 && repoID == 0 && env.HeadSHA == "")) {
+		if src == nil && (svc.Source.Type == core.SourceWorker || (env.PRNumber == 0 && repo.IsZero() && env.HeadSHA == "")) {
 			return false, false, nil
 		}
 		if src != nil {

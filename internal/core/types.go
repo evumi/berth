@@ -172,12 +172,15 @@ type Environment struct {
 	// PRRepoID is the GitHub id of the pull request's base repository: preview environments
 	// are keyed by (project, repository, PR number), since two repositories of one project
 	// have their own PR numbers.
-	PRRepoID   int64     `json:"pr_repo_id,omitempty"`
-	Branch     string    `json:"branch,omitempty"`
-	HeadSHA    string    `json:"head_sha,omitempty"`
-	FromFork   bool      `json:"from_fork,omitempty"`
-	LastActive time.Time `json:"last_active,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
+	PRRepoID int64 `json:"pr_repo_id,omitempty"`
+	// PRConnectionID is the Git connection of the pull request's repository (GitLab, Gitea);
+	// empty for GitHub. Repository ids are unique only within one connection.
+	PRConnectionID string    `json:"pr_connection_id,omitempty"`
+	Branch         string    `json:"branch,omitempty"`
+	HeadSHA        string    `json:"head_sha,omitempty"`
+	FromFork       bool      `json:"from_fork,omitempty"`
+	LastActive     time.Time `json:"last_active,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
 }
 
 type SourceType string
@@ -208,6 +211,11 @@ type Source struct {
 	Subdir         string `json:"subdir,omitempty"`
 	DockerfilePath string `json:"dockerfile_path,omitempty"` // empty: auto (Dockerfile if present, else Railpack)
 	GitHubRepoID   int64  `json:"github_repo_id,omitempty"`  // P1, set when connected through the GitHub App
+	// GitConnectionID and GitRepoID connect the service through an org's GitLab or Gitea
+	// connection: the repository is the provider's numeric id within that connection.
+	// Server-checked like GitHubRepoID; never both set.
+	GitConnectionID string `json:"git_connection_id,omitempty"`
+	GitRepoID       int64  `json:"git_repo_id,omitempty"`
 	// image
 	Image                string `json:"image,omitempty"`
 	RegistryCredentialID string `json:"registry_credential_id,omitempty"`
@@ -226,6 +234,28 @@ type Source struct {
 	ComposeFile    string `json:"compose_file,omitempty"`
 	ComposeService string `json:"compose_service,omitempty"`
 }
+
+// Repo is the connected repository of a git source (zero when not connected).
+func (s Source) Repo() RepoRef {
+	if s.GitConnectionID != "" {
+		return RepoRef{Connection: s.GitConnectionID, ID: s.GitRepoID}
+	}
+	return RepoRef{ID: s.GitHubRepoID}
+}
+
+// PRRepo is the repository of a preview's pull request (zero when not known).
+func (e Environment) PRRepo() RepoRef {
+	return RepoRef{Connection: e.PRConnectionID, ID: e.PRRepoID}
+}
+
+// RepoRef locates a connected repository: GitHub's global repository id (Connection empty), or
+// a provider's repository id within one GitLab or Gitea connection.
+type RepoRef struct {
+	Connection string `json:"connection_id,omitempty"`
+	ID         int64  `json:"id"`
+}
+
+func (r RepoRef) IsZero() bool { return r.ID == 0 }
 
 // WorkerApp reports a full-stack Worker: built from its Git repository (RepoURL, Branch, Subdir,
 // GitHubRepoID as for git) and berth.json's "worker" section instead of an editor snapshot.
@@ -987,6 +1017,61 @@ type GitHubInstallation struct {
 	InstallationID int64     `json:"installation_id"`
 	AccountLogin   string    `json:"account_login"`
 	CreatedAt      time.Time `json:"created_at"`
+}
+
+// GitProvider is the kind of a Git connection.
+type GitProvider string
+
+const (
+	GitProviderGitLab GitProvider = "gitlab"
+	GitProviderGitea  GitProvider = "gitea" // Forgejo speaks the same API
+)
+
+// GitConnection is an org's link to a GitLab or Gitea instance through an access token. The
+// token and webhook secret are sealed with the org's key and never leave the panel except to
+// the instance itself (and the token to build agents over mTLS).
+type GitConnection struct {
+	ID       string      `json:"id"`
+	OrgID    string      `json:"org_id"`
+	Provider GitProvider `json:"provider"`
+	// BaseURL is the instance's https origin, e.g. https://gitlab.com (no trailing slash).
+	BaseURL string `json:"base_url"`
+	Name    string `json:"name"` // display name; defaults to the host
+	// Account is the login the token acts as (a bot user, or GitLab's token bot).
+	Account    string `json:"account"`
+	TokenLast4 string `json:"token_last4"`
+	// TokenExpiresAt is zero when the token does not expire or the instance does not say.
+	TokenExpiresAt time.Time `json:"token_expires_at,omitzero"`
+	// TokenReminder is the last expiry reminder sent for the token: 0 none, 14 or 3 (days
+	// before expiry), -1 expired. Not part of the API.
+	TokenReminder int `json:"-"`
+	// Status is "ok" or "error" (the last API call failed authentication); Problem says why.
+	Status    string    `json:"status"`
+	Problem   string    `json:"problem,omitempty"`
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+	// Sealed with secrets.Box.SealOrgSecret (purposes "git-token" and "git-webhook").
+	TokenCipher   []byte `json:"-"`
+	TokenNonce    []byte `json:"-"`
+	WebhookCipher []byte `json:"-"`
+	WebhookNonce  []byte `json:"-"`
+}
+
+// Host is the connection's host[:port].
+func (c GitConnection) Host() string {
+	h := strings.TrimPrefix(c.BaseURL, "https://")
+	h, _, _ = strings.Cut(h, "/")
+	return strings.ToLower(h)
+}
+
+// GitRepoHook is the webhook Berth created on a repository of a connection, so it can be
+// removed when the last service disconnects.
+type GitRepoHook struct {
+	OrgID        string    `json:"org_id"`
+	ConnectionID string    `json:"connection_id"`
+	RepoID       int64     `json:"repo_id"`
+	HookID       int64     `json:"hook_id"`
+	CreatedAt    time.Time `json:"created_at"`
 }
 
 // RemovalKind is what a Removal removes from a node.

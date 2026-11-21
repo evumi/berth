@@ -452,3 +452,42 @@ func TestRenderAlertStates(t *testing.T) {
 		t.Fatalf("5xx text %q", text)
 	}
 }
+
+func TestGitTokenExpiringNotice(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
+	f := setup(t, Config{Now: func() time.Time { return now }})
+	f.n.PanelURL = func() string { return "https://panel.test/" }
+	h := newHook(t)
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: new(h.srv.URL + "/services/x")}}); err != nil {
+		t.Fatal(err)
+	}
+	exp := time.Date(2026, 11, 26, 0, 0, 0, 0, time.UTC)
+	f.n.GitTokenExpiring(f.org, "Company GitLab", "gitlab", "gitlab.example.com", exp, 14)
+	f.n.GitTokenExpiring(f.org, "Company GitLab", "gitlab", "gitlab.example.com", exp.Add(-10*24*time.Hour), -1)
+	f.n.Wait()
+	if h.count() != 2 {
+		t.Fatalf("notices = %d", h.count())
+	}
+	all := string(h.body[0]) + string(h.body[1])
+	for _, want := range []string{"Git token expiring: Company GitLab", "expires in 5 days (2026-11-26)", "Settings → Git",
+		"https://panel.test/o/" + f.org + "/settings/git", "Git token expired: Company GitLab"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q in %s", want, all)
+		}
+	}
+
+	// A channel that did not subscribe to the kind gets nothing; one that did, gets it.
+	h2 := newHook(t)
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: new(h2.srv.URL + "/services/y"), Events: []string{NodeOffline}}}); err != nil {
+		t.Fatal(err)
+	}
+	f.n.GitTokenExpiring(f.org, "Company GitLab", "gitlab", "gitlab.example.com", exp, 3)
+	f.n.Wait()
+	if h2.count() != 0 {
+		t.Fatalf("unsubscribed channel got %d notices", h2.count())
+	}
+	if !ValidKind(GitTokenExpiring) {
+		t.Fatal("git.token_expiring is not a subscribable kind")
+	}
+}

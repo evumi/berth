@@ -1020,8 +1020,9 @@ func applySafe(cur *core.Service, want *core.Service) core.Service {
 	if want.Source.Type == cur.Source.Type {
 		src := want.Source
 		src.GitHubRepoID, src.RegistryCredentialID = cur.Source.GitHubRepoID, cur.Source.RegistryCredentialID
-		if cur.Source.GitHubRepoID != 0 {
-			src.RepoURL = cur.Source.RepoURL // the GitHub App service's repository is its id
+		src.GitConnectionID, src.GitRepoID = cur.Source.GitConnectionID, cur.Source.GitRepoID
+		if !cur.Source.Repo().IsZero() {
+			src.RepoURL = cur.Source.RepoURL // a connected service's repository is its id
 		}
 		next.Source = src
 	}

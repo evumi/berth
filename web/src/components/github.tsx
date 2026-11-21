@@ -21,6 +21,7 @@ import { q, qk } from '@/lib/queries'
 import type { GitHubAppStatus, GitHubInstallationView, GitHubRepo } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fmtDate, useLang, useT } from '@/i18n'
+import { useGitText } from '@/i18n/git'
 import { GitHubMark } from './source'
 import { CopyButton, ErrorState, Mono, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
@@ -536,21 +537,32 @@ function useDebounced<T>(value: T, ms: number): T {
 
 const PAGE = 50
 
-/** Searchable list of the org's GitHub repositories (new-service wizard, step 1). */
-export function RepoPicker({
+/** What the picker needs of a repository: GitHub App repositories and Git connection repositories both fit. */
+export interface PickerRepo {
+  id: number
+  full_name: string
+  default_branch: string
+  private: boolean
+  /** false: Berth cannot create the webhook there, so pushes do not deploy. */
+  can_admin?: boolean
+}
+
+/** Searchable list of the org's repositories (new-service wizard, step 1). */
+export function RepoPicker<R extends PickerRepo = GitHubRepo>({
   repos,
   value,
   onSelect,
   invalid,
   footer,
 }: {
-  repos: GitHubRepo[]
+  repos: R[]
   value: number
-  onSelect: (r: GitHubRepo) => void
+  onSelect: (r: R) => void
   invalid?: boolean
   footer?: React.ReactNode
 }) {
   const t = useT()
+  const g = useGitText()
   const [query, setQuery] = React.useState('')
   const [limit, setLimit] = React.useState(PAGE)
   const needle = useDebounced(query.trim().toLowerCase(), 150)
@@ -603,6 +615,11 @@ export function RepoPicker({
                     <Badge tone="outline" className="h-4 px-1.5 text-[10px]">
                       <Lock />
                       {t.github.private}
+                    </Badge>
+                  )}
+                  {r.can_admin === false && (
+                    <Badge tone="warn" className="h-4 px-1.5 text-[10px]" title={g.noWebhookTitle}>
+                      {g.noWebhook}
                     </Badge>
                   )}
                 </span>

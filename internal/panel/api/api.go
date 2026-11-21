@@ -126,8 +126,11 @@ type Deps struct {
 	// P1 GitHub App and previews (github.go). Nil: those routes answer 503.
 	ActionsWorkflowRefs []string
 	GitHub              GitHubApp
-	GitHubWebhook       http.Handler
-	Previews            Previews
+	// GitLab and Gitea connections (gitconn.go). Nil: those routes answer 503.
+	GitConnections GitConnections
+	GitWebhook     GitWebhook
+	GitHubWebhook  http.Handler
+	Previews       Previews
 	// GitHubSettings creates and manages the GitHub App from the UI (platform admins). Nil:
 	// those routes answer 503.
 	GitHubSettings GitHubSettings
@@ -342,7 +345,8 @@ func (s *server) routes() http.Handler {
 		r.Get("/auth/sso/{provider}/start", s.ssoLoginStart)
 		r.Get("/auth/sso/{provider}/callback", s.ssoCallback)
 		r.Post("/script-webhooks/{org}/{webhook}", s.scriptWebhook)
-		r.Post("/github/webhook", s.githubWebhook) // public; HMAC-verified
+		r.Post("/github/webhook", s.githubWebhook)        // public; HMAC-verified
+		r.Post("/git/webhook/{connection}", s.gitWebhook) // public; verified per connection
 		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
 		// its single-use state is bound to, and sends a browser without one to the sign-in page.
 		r.Get("/github/setup", s.githubSetup)
@@ -381,6 +385,8 @@ func (s *server) routes() http.Handler {
 				r.Post("/test", s.testMail)
 			})
 
+			r.With(s.requireAdmin).Get("/platform/git-trusted-hosts", s.getGitTrustedHosts)
+			r.With(s.requireAdmin).Put("/platform/git-trusted-hosts", s.putGitTrustedHosts)
 			r.Route("/platform/github-app", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getGitHubAppSettings)
@@ -651,6 +657,11 @@ func (s *server) routes() http.Handler {
 				r.Get("/github/installations", s.listInstallations)
 				r.With(owner).Delete("/github/installations/{installation}", s.unlinkInstallation)
 				r.Get("/github/repos", s.githubRepos)
+				r.Get("/git/connections", s.listGitConnections)
+				r.With(owner).Post("/git/connections", s.createGitConnection)
+				r.With(owner).Patch("/git/connections/{connection}", s.patchGitConnection)
+				r.With(owner).Delete("/git/connections/{connection}", s.deleteGitConnection)
+				r.Get("/git/connections/{connection}/repos", s.gitConnectionRepos)
 				r.With(owner).Put("/backup-target", s.putBackupTarget)
 				r.With(owner).Get("/notifications/scripts", s.getScripts)
 				r.With(owner).Post("/notifications/scripts", s.createScript)

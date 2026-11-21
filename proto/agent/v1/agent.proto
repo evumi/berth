@@ -1175,6 +1175,19 @@ message Build {
   // request can neither poison nor read a cache a production build uses.
   bool preview = 22;
   string environment_id = 23;
+  // fetch_ref is a ref on the remote that holds ref's commit (a pull/merge request head,
+  // refs/pull/<n>/head or refs/merge-requests/<iid>/head): servers that refuse to serve an
+  // arbitrary commit are fetched through it instead of every branch. Empty: none.
+  string fetch_ref = 24;
+  // allow_private_host is the one host[:port] of repo_url that this clone may reach although
+  // it resolves to a private (RFC 1918, CGNAT/mesh, ULA) address: a self-hosted Git instance a
+  // platform admin trusted. Loopback, link-local, metadata and the node's own addresses stay
+  // refused. Empty: the node's default policy.
+  string allow_private_host = 25;
+  // git_user is the basic auth username sent with git_token. Empty: "x-access-token" (GitHub
+  // installation tokens, GitLab and Gitea access tokens). A GitLab deploy token minted for one
+  // build only authenticates with its own username.
+  string git_user = 26;
 }
 
 message CheckHealth {

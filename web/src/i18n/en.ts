@@ -615,6 +615,7 @@ export const en: Messages = {
     stepOf: (n: number, total: number) => `Step ${n} of ${total}`,
     sourceTitle: 'Where does the code come from?',
     sourceGit: 'GitHub repo',
+    sourceGitAny: 'Git repo',
     sourceGitHint: 'Uses your Dockerfile, or detects the stack without one',
     sourceImage: 'Docker image',
     sourceImageHint: 'An image that is already built',
@@ -1738,6 +1739,7 @@ export const en: Messages = {
       'certificate.failed': 'Certificate failed',
       'node.offline': 'Node offline',
       'backup.failed': 'Backup failed',
+      'git.token_expiring': 'Git token expiring',
     } as Record<string, string>,
     eventsLabel: 'Which events',
     eventsHint: 'None selected means every event.',
@@ -2521,7 +2523,7 @@ export const en: Messages = {
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },
-  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "maintenance": "Maintenance"},
+  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "maintenance": "Maintenance"},
   certificateRecords: {
     title: 'Certificate records', description: 'Review certificates and requests for access domains, previews, services and object storage. DNS providers and issuance permissions remain separate for the platform and each project.',
     search: 'Search', searchHint: 'Domain, project, provider or issuer', scope: 'Ownership', allScopes: 'All ownership', platform: 'Platform', projects: 'Projects', unknownProject: 'Unassigned project', organization: 'Organization',

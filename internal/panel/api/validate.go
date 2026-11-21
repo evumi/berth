@@ -221,7 +221,7 @@ func normalizeService(s *core.Service) error {
 			return invalid("source.dockerfile_path", "dockerfile_path must be a relative path inside the repository")
 		}
 		s.Source = core.Source{Type: src.Type, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir,
-			DockerfilePath: src.DockerfilePath, GitHubRepoID: src.GitHubRepoID}
+			DockerfilePath: src.DockerfilePath, GitHubRepoID: src.GitHubRepoID, GitConnectionID: src.GitConnectionID, GitRepoID: src.GitRepoID}
 	case core.SourceImage:
 		if !validImage(src.Image) {
 			return invalid("source.image", "image must be a valid image reference, e.g. nginx:1.27 or ghcr.io/org/app@sha256:…")
@@ -265,7 +265,8 @@ func normalizeService(s *core.Service) error {
 		if !validRelPath(src.Subdir) {
 			return invalid("source.subdir", "subdir must be a relative path inside the repository")
 		}
-		s.Source = core.Source{Type: core.SourceWorker, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir, GitHubRepoID: src.GitHubRepoID}
+		s.Source = core.Source{Type: core.SourceWorker, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir, GitHubRepoID: src.GitHubRepoID,
+			GitConnectionID: src.GitConnectionID, GitRepoID: src.GitRepoID}
 	default:
 		return invalid("source.type", "source.type must be git or image")
 	}

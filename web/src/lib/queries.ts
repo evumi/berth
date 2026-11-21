@@ -77,6 +77,9 @@ export const qk = {
   githubAppSettings: ['platform', 'github-app'] as const,
   githubRepos: (org: string) => ['org', org, 'github', 'repos'] as const,
   githubInstallations: (org: string) => ['org', org, 'github', 'installations'] as const,
+  gitConnections: (org: string) => ['org', org, 'git', 'connections'] as const,
+  gitRepos: (org: string, connection: string) => ['org', org, 'git', 'connections', connection, 'repos'] as const,
+  gitTrustedHosts: ['platform', 'git-trusted-hosts'] as const,
   nodes: ['nodes'] as const,
   nodeResources: ['nodes', 'resources'] as const,
   panelEndpoints: ['nodes', 'panel-endpoints'] as const,
@@ -219,6 +222,10 @@ export const q = {
       retry: false,
       refetchInterval: 10_000,
     }),
+  gitConnections: (org: string) => queryOptions({ queryKey: qk.gitConnections(org), queryFn: () => api.gitConnections(org), staleTime: 30_000 }),
+  gitRepos: (org: string, connection: string) =>
+    queryOptions({ queryKey: qk.gitRepos(org, connection), queryFn: () => api.gitRepos(org, connection), staleTime: 60_000, retry: false }),
+  gitTrustedHosts: () => queryOptions({ queryKey: qk.gitTrustedHosts, queryFn: api.gitTrustedHosts }),
   githubApp: () => queryOptions({ queryKey: qk.githubApp, queryFn: api.githubApp, staleTime: 60_000 }),
   githubAppSettings: () => queryOptions({ queryKey: qk.githubAppSettings, queryFn: api.githubAppSettings }),
   githubInstallations: (org: string) =>

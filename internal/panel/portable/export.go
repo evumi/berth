@@ -208,6 +208,9 @@ func FromService(svc *core.Service) (Service, []string) {
 	if src.GitHubRepoID != 0 {
 		warns = append(warns, "connected through the GitHub App; reconnect the repository on the target to deploy on push")
 	}
+	if src.GitConnectionID != "" {
+		warns = append(warns, "connected through a GitLab or Gitea connection; reconnect the repository on the target to deploy on push")
+	}
 	if src.RegistryCredentialID != "" {
 		warns = append(warns, "uses an image pull credential; choose one on the target")
 	}
