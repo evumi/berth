@@ -83,7 +83,7 @@ type graphIDs struct {
 func setup(t *testing.T) *env {
 	t.Helper()
 	ctx := context.Background()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

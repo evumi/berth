@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -138,7 +137,7 @@ func TestLimiter(t *testing.T) {
 
 func TestMiddleware(t *testing.T) {
 	ctx := context.Background()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

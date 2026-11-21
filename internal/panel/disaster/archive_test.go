@@ -40,7 +40,7 @@ func fixture(t *testing.T) recoveryFixture {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := sqlite.Open(filepath.Join(dir, "berth.db"))
+	db, err := sqlite.Open(freshTestDB(t, filepath.Join(dir, "berth.db")))
 	must(t, err)
 	t.Cleanup(func() { db.Close() })
 	box, err := secrets.Open(filepath.Join(dir, "master.key"), db.System())

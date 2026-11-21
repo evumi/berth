@@ -16,7 +16,7 @@ import (
 // the admin out) and is a no-op without one.
 func TestResetPanelDomain(t *testing.T) {
 	dir := t.TempDir()
-	db, err := sqlite.Open(filepath.Join(dir, "berth.db"))
+	db, err := sqlite.Open(freshTestDB(t, filepath.Join(dir, "berth.db")))
 	if err != nil {
 		t.Fatal(err)
 	}

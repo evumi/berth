@@ -19,16 +19,22 @@ type Template struct {
 
 func (s *Template) Clone(t *testing.T, initialize func(string) error) string {
 	t.Helper()
+	return s.CloneTo(t, filepath.Join(t.TempDir(), "berth.db"), initialize)
+}
+
+// CloneTo is Clone with a caller-chosen path, for tests whose code under test
+// derives other paths from the database location.
+func (s *Template) CloneTo(t *testing.T, path string, initialize func(string) error) string {
+	t.Helper()
 	s.once.Do(func() {
-		path := filepath.Join(t.TempDir(), "schema.db")
-		if s.err = initialize(path); s.err == nil {
-			s.data, s.err = os.ReadFile(path)
+		tmp := filepath.Join(t.TempDir(), "schema.db")
+		if s.err = initialize(tmp); s.err == nil {
+			s.data, s.err = os.ReadFile(tmp)
 		}
 	})
 	if s.err != nil {
 		t.Fatal(s.err)
 	}
-	path := filepath.Join(t.TempDir(), "berth.db")
 	if err := os.WriteFile(path, s.data, 0o600); err != nil {
 		t.Fatal(err)
 	}

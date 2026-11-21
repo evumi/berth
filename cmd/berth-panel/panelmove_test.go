@@ -53,7 +53,12 @@ func startTestPanel(t *testing.T, dir string) *testPanel {
 	if err != nil {
 		t.Fatalf("lock %s: %v", dir, err)
 	}
-	db, err := sqlite.Open(filepath.Join(dir, "berth.db"))
+	dbPath := filepath.Join(dir, "berth.db")
+	// A restart or restore reuses an existing database; only a new directory gets the template.
+	if _, statErr := os.Stat(dbPath); os.IsNotExist(statErr) {
+		freshTestDB(t, dbPath)
+	}
+	db, err := sqlite.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

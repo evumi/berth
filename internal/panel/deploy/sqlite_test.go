@@ -23,7 +23,7 @@ func newSQLiteEnv(t *testing.T) *tenv {
 	t.Helper()
 	ctx := context.Background()
 	dir := t.TempDir()
-	db, err := sqlite.Open(filepath.Join(dir, "berth.db"))
+	db, err := sqlite.Open(testDBPathAt(t, filepath.Join(dir, "berth.db")))
 	if err != nil {
 		t.Fatal(err)
 	}

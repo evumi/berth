@@ -45,7 +45,7 @@ func must(t *testing.T, err error) {
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	ctx := context.Background()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "berth.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	must(t, err)
 	t.Cleanup(func() { db.Close() })
 	w := &world{db: db, prHost: "web-pr-1.alpha.preview.example.com", prodHost: "web.alpha.example.com",

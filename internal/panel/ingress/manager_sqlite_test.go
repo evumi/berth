@@ -3,7 +3,6 @@ package ingress
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -21,7 +20,7 @@ import (
 func sqliteFixture(t *testing.T) (*Manager, *sqlite.DB, *fakeAgents) {
 	t.Helper()
 	ctx := context.Background()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "berth.sqlite"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

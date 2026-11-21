@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -97,7 +96,7 @@ func must(t *testing.T, e error) {
 func setup(t *testing.T) *fixture {
 	t.Helper()
 	ctx := context.Background()
-	db, e := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
+	db, e := sqlite.Open(testDBPath(t))
 	must(t, e)
 	t.Cleanup(func() { db.Close() })
 	u := &core.User{Email: "a@example.com", Name: "a", PasswordHash: "x"}

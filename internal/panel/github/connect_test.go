@@ -10,7 +10,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,7 +25,7 @@ const callback = "https://panel.example.com/api/v1/github/oauth/callback"
 
 func openDB(t *testing.T) *sqlite.DB {
 	t.Helper()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

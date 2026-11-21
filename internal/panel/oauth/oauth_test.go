@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -56,7 +55,7 @@ func (h *harness) panelURL() string {
 func newHarness(t *testing.T, opts ...func(*Config)) *harness {
 	t.Helper()
 	ctx := context.Background()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -132,8 +132,18 @@ func (d *DB) migrate(ctx context.Context) error {
 		return err
 	}
 	sort.Strings(names)
+	// One read instead of a transaction per migration: every open of an up-to-date database
+	// (each panel start, each test) otherwise paid ~100 IMMEDIATE transactions. A pending
+	// migration is still re-checked inside its own transaction below.
+	applied, err := d.appliedMigrations(ctx)
+	if err != nil {
+		return err
+	}
 	for _, name := range names {
 		version := strings.TrimSuffix(strings.TrimPrefix(name, "migrations/"), ".sql")
+		if applied[version] {
+			continue
+		}
 		body, err := migrationFS.ReadFile(name)
 		if err != nil {
 			return err
@@ -188,6 +198,23 @@ func (d *DB) migrate(ctx context.Context) error {
 		}
 		return t.backfillServiceDNS(ctx)
 	})
+}
+
+func (d *DB) appliedMigrations(ctx context.Context) (map[string]bool, error) {
+	rows, err := d.db.QueryContext(ctx, `SELECT version FROM schema_migrations`)
+	if err != nil {
+		return nil, fmt.Errorf("applied migrations: %w", err)
+	}
+	defer rows.Close()
+	applied := map[string]bool{}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			return nil, fmt.Errorf("applied migrations: %w", err)
+		}
+		applied[v] = true
+	}
+	return applied, rows.Err()
 }
 
 // ---- helpers ----

@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -106,7 +105,7 @@ func TestRetriesAndRateLimit(t *testing.T) {
 func TestGitTokens(t *testing.T) {
 	ctx := context.Background()
 	gh := githubtest.New(t)
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "b.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

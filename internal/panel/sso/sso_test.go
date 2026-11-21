@@ -7,7 +7,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,7 +19,7 @@ import (
 
 func newService(t *testing.T) (*sso.Service, *ssotest.Provider) {
 	t.Helper()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "berth.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

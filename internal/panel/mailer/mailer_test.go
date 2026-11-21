@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,7 +17,7 @@ type transportFunc func(*http.Request) (*http.Response, error)
 
 func (f transportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func TestResendDeliveryAndRedactedFailures(t *testing.T) {
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "mail.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +79,7 @@ func TestResendDeliveryAndRedactedFailures(t *testing.T) {
 }
 
 func TestSendMessageSendsTextAndHTML(t *testing.T) {
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "mail.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

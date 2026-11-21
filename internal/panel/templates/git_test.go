@@ -3,7 +3,6 @@ package templates
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -66,7 +65,7 @@ func (f *fakeD2) Attach(ctx context.Context, st store.Store, orgID, projectID, s
 
 func gitSetup(t *testing.T) (store.Store, string, *core.Project, *core.Environment, *Installer) {
 	t.Helper()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "panel.db"))
+	db, err := sqlite.Open(testDBPath(t))
 	if err != nil {
 		t.Fatal(err)
 	}

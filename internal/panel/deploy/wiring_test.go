@@ -98,7 +98,7 @@ func TestWiringOverGRPC(t *testing.T) {
 	dir := t.TempDir()
 
 	// Store and secrets, as cmd/berth-panel builds them.
-	db, err := sqlite.Open(filepath.Join(dir, "berth.db"))
+	db, err := sqlite.Open(testDBPathAt(t, filepath.Join(dir, "berth.db")))
 	if err != nil {
 		t.Fatal(err)
 	}
