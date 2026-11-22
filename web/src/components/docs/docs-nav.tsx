@@ -45,6 +45,7 @@ export function DocsNav({
   const sections = [
     { key: 'start', title: t.start },
     { key: 'mcp', title: t.mcp },
+    { key: 'apps', title: t.apps },
   ] as const
   return (
     <nav aria-label={t.navLabel} className="flex min-w-0 flex-col">

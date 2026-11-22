@@ -26,7 +26,7 @@ export function GuideView({ path }: { path: string }) {
   return (
     <DocFrame
       path={path}
-      crumb={guide.section === 'mcp' ? t.mcp : t.start}
+      crumb={guide.section === 'mcp' ? t.mcp : guide.section === 'apps' ? t.apps : t.start}
       title={guide.title}
       lead={<span dangerouslySetInnerHTML={{ __html: guide.lead }} className="[&_code]:rounded-xs [&_code]:bg-fill-weak [&_code]:px-1.5 [&_code]:font-mono [&_code]:text-sm [&_code]:text-title" />}
       toc={guide.toc}

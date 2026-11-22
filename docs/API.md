@@ -1471,7 +1471,8 @@ ARCHITECTURE §6 has the rules. API clients can rely on these:
   carry only `berth-ingress`.
 - `X-Berth-Error` names a platform error: `NOT_FOUND` (404), `DEPLOYMENT_NOT_READY` (503),
   `SERVICE_PAUSED` (503, the service was paused by a member), `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
-  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `REQUEST_RULES_UNAVAILABLE` (503). An application's own response never carries it.
+  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `WAF_BLOCKED` (403), `WAF_UNAVAILABLE` (503),
+  `REQUEST_RULES_UNAVAILABLE` (503). An application's own response never carries it.
 - Error pages are HTML by default. With `Accept: application/json` the body is
   `{"error":{"code","message","id"}}`.
 

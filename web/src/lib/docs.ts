@@ -49,7 +49,7 @@ export interface Segment {
   label?: string
   tabs?: { name: string; body: Segment[] }[]
 }
-export interface GuideDoc { path: string; section: 'start' | 'mcp'; nav: string; title: string; summary: string; lead: string; toc: Heading[]; body: Segment[] }
+export interface GuideDoc { path: string; section: 'start' | 'mcp' | 'apps'; nav: string; title: string; summary: string; lead: string; toc: Heading[]; body: Segment[] }
 export interface GuidesFile { lang: string; guides: GuideDoc[] }
 export interface ParamRow { flag: string; where: string; required: boolean; desc: string; default?: string }
 export interface CommandDoc {
@@ -118,7 +118,7 @@ export type DocsTarget =
   | { kind: 'command'; slug: string }
   | { kind: 'unknown' }
 
-const GUIDE_PATHS = new Set(['cli/install', 'cli/login', 'cli/first-deploy', 'mcp/connect', 'mcp/authorization', 'mcp/secrets'])
+const GUIDE_PATHS = new Set(['cli/install', 'cli/login', 'cli/first-deploy', 'mcp/connect', 'mcp/authorization', 'mcp/secrets', 'apps/headers'])
 
 /** What /docs/<splat> shows. */
 export function docsTarget(splat: string | undefined): DocsTarget {

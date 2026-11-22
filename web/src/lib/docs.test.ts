@@ -26,6 +26,7 @@ describe('docsTarget', () => {
   it('resolves the fixed docs URLs', () => {
     expect(docsTarget('cli/install')).toEqual({ kind: 'guide', path: 'cli/install' })
     expect(docsTarget('mcp/secrets/')).toEqual({ kind: 'guide', path: 'mcp/secrets' })
+    expect(docsTarget('apps/headers')).toEqual({ kind: 'guide', path: 'apps/headers' })
     expect(docsTarget('commands')).toEqual({ kind: 'index' })
     expect(docsTarget('commands/deployment-create')).toEqual({ kind: 'command', slug: 'deployment-create' })
   })

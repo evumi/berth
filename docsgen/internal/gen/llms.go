@@ -18,17 +18,16 @@ func (s *Site) LLMsTxt() string {
 			b.WriteString("- [" + titleOf(p) + "](" + s.mdPath(p) + "): " + p.Summary + "\n")
 		}
 	}
-	var start, mcp []*Page
-	for _, p := range s.Guides {
-		if p.Section == "start" {
-			start = append(start, p)
-		} else {
-			mcp = append(mcp, p)
-		}
-	}
 	nav := func(p *Page) string { return p.NavTitle }
-	section(l.T("group.start"), start, nav)
-	section(l.T("group.mcp"), mcp, nav)
+	for _, sec := range []string{"start", "mcp", "apps"} {
+		var pages []*Page
+		for _, p := range s.Guides {
+			if p.Section == sec {
+				pages = append(pages, p)
+			}
+		}
+		section(l.T("group."+sec), pages, nav)
+	}
 	var ref []*Page
 	ref = append(ref, s.Index)
 	for _, g := range s.Groups {
