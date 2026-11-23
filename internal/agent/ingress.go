@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/containerd/errdefs"
 	"github.com/evumi/berth/internal/agent/atomicfile"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/types/container"
@@ -233,9 +235,11 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 		entrypoint = []string{"/bin/busybox", "timeout", "-s", "TERM", "-k", "5", "120", "traefik"}
 		restartPolicy = container.RestartPolicy{Name: "no"}
 	}
+	kind := p.cfg.Engine.EngineKind()
+	binds, mounts := ingressDynamicMount(kind, dir)
 	c, err := p.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: ingressContainer,
 		Config:     &container.Config{Image: core.TraefikImage, Entrypoint: entrypoint, Cmd: args, Labels: map[string]string{"berth.system": "traefik", ingressOwner: p.node, ingressOwner + ".mode": mode}},
-		HostConfig: &container.HostConfig{NetworkMode: "host", RestartPolicy: restartPolicy, Mounts: []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: dir, ReadOnly: true}}, LogConfig: p.cfg.Engine.EngineKind().LogConfig(container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}})},
+		HostConfig: &container.HostConfig{NetworkMode: "host", RestartPolicy: restartPolicy, Binds: binds, Mounts: mounts, LogConfig: kind.LogConfig(container.LogConfig{Type: "json-file", Config: map[string]string{"max-size": "10m", "max-file": "2"}})},
 	})
 	if err != nil {
 		return false, errors.New("cannot create Traefik")
@@ -246,6 +250,19 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 	p.setHTTP3(slices.Contains(args, http3Flag))
 	return p.finish(public, commit)
 }
+
+// ingressDynamicMount mounts Traefik's dynamic configuration directory read-only at its own
+// path. Podman on an SELinux host confines the container, and a directory under the agent's
+// data dir is not labelled for containers, so Traefik could not read it: "z" has Podman
+// relabel the directory (shared), and of its Docker-compatible API only the Binds form carries
+// the option. Where SELinux is off it does nothing. Docker keeps the mount it always had.
+func ingressDynamicMount(kind engine.Kind, dir string) (binds []string, mounts []mount.Mount) {
+	if kind == engine.Podman && !strings.Contains(dir, ":") {
+		return []string{dir + ":" + dir + ":ro,z"}, nil
+	}
+	return nil, []mount.Mount{{Type: mount.TypeBind, Source: dir, Target: dir, ReadOnly: true}}
+}
+
 func (p *ingressSetup) mark() (bool, error) {
 	if ingressPrepared(p.cfg.DataDir) {
 		return false, nil

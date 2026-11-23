@@ -519,11 +519,16 @@ Podman is opt-in and new, so try it on a non-production node first.
 Prerequisites, checked by the node installer. If one is missing the installer stops with the
 reason; it never installs Podman and never falls back to Docker:
 
-- Podman 5.8 or newer, installed from your distribution's packages before running the installer.
+- Podman 6.0 or newer, installed from your distribution's packages before running the installer.
+  Podman 5 is refused: it does not keep Berth's networks apart from the node's other container
+  networks the way Docker and Podman 6 do.
 - The rootful system service: `podman.socket`, serving `/run/podman/podman.sock`. Rootless Podman
   is refused.
 - cgroup v2.
 - The `iptables` command (the `iptables-nft` package is enough, also when netavark uses nftables).
+- The `nft` command and a kernel with the nftables `fib` expression (`nft_fib`). netavark needs
+  both to publish container ports; stock distribution kernels have it, some minimal or custom
+  kernels do not.
 - The usual node prerequisites from §7.3 (private networking, Tailscale for mesh mode). Docker is
   not needed on the node.
 
@@ -557,13 +562,16 @@ What differs from a Docker node:
   it, containers with a restart policy stay down after a reboot.
 - **Registry CA.** The panel registry's CA is trusted in `/etc/containers/certs.d`, not
   `/etc/docker/certs.d`.
-- **gVisor.** There is no `daemon.json`. Unless the Podman service already finds `runsc` on its
-  default search path, the installer registers it with a drop-in,
+- **gVisor.** There is no `daemon.json`. The installer registers `runsc` with a drop-in,
   `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf`, and restarts `podman.service`
-  to load it; that restart does not stop running containers. Bridge DNS is answered by
+  to load it; that restart does not stop running containers. The agent uses `runsc` only while
+  that drop-in exists, also when Podman finds a `runsc` binary on its own search path: the
+  installer writes it after its gVisor check passed and removes it when the check fails. Bridge DNS is answered by
   aardvark-dns on the bridge gateway (there is no `127.0.0.11`), and the installer's gVisor check
   resolves through it. `--no-gvisor` and `--gvisor-only` work as on Docker.
 - **Firewall.** Berth's isolation chains for forwarded traffic live in the `mangle` table.
+- **SELinux.** Traefik's configuration directory is mounted with `z`, so Podman relabels it for
+  the container. This has not been run on an enforcing host yet.
 - **Uninstall.** `scripts/uninstall.sh` reads the engine from `berth-agent.service` and then works
   through `podman`, leaving Docker alone. Pass `--engine podman` if that unit is already gone.
 
@@ -574,7 +582,7 @@ Current limitations:
   `scripts/install.sh` has no Podman option.
 - There is no in-place migration. The installer refuses to switch the engine of an installed node
   in either direction: drain the node, remove it, uninstall, then install it again.
-- Podman older than 5.8, rootless Podman and cgroup v1 hosts are refused.
+- Podman older than 6.0, rootless Podman and cgroup v1 hosts are refused.
 
 ## 8. Multi-node networking and image distribution
 

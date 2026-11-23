@@ -144,10 +144,10 @@ func fakeEngine(t *testing.T, version map[string]any, host map[string]any) *clie
 }
 
 func podmanVersion(v string) map[string]any {
-	api := "1.44"
-	if v < "5.8" {
-		api = "1.41"
-	}
+	return podmanVersionAPI(v, "1.44")
+}
+
+func podmanVersionAPI(v, api string) map[string]any {
 	return map[string]any{"Version": v, "ApiVersion": api, "Components": []map[string]any{{"Name": "Podman Engine", "Version": v}}}
 }
 
@@ -167,13 +167,13 @@ func TestVerify(t *testing.T) {
 	if err != nil || inf.Kind != Docker || inf.Version != "29.5.2" {
 		t.Fatalf("docker: %+v %v", inf, err)
 	}
-	inf, err = (Config{Kind: Podman}).Verify(ctx, fakeEngine(t, podmanVersion("5.8.2"), podmanHost(false, "2")))
-	if err != nil || inf.Kind != Podman || inf.Version != "5.8.2" {
+	inf, err = (Config{Kind: Podman}).Verify(ctx, fakeEngine(t, podmanVersion("6.2.0"), podmanHost(false, "2")))
+	if err != nil || inf.Kind != Podman || inf.Version != "6.2.0" {
 		t.Fatalf("podman: %+v %v", inf, err)
 	}
 
 	// Either engine behind the other's flag is refused, never adopted.
-	if _, err := (Config{Kind: Docker}).Verify(ctx, fakeEngine(t, podmanVersion("5.8.2"), podmanHost(false, "2"))); !errors.Is(err, ErrMismatch) {
+	if _, err := (Config{Kind: Docker}).Verify(ctx, fakeEngine(t, podmanVersion("6.2.0"), podmanHost(false, "2"))); !errors.Is(err, ErrMismatch) {
 		t.Fatalf("podman behind docker: %v", err)
 	}
 	if _, err := (Config{Kind: Podman}).Verify(ctx, fakeEngine(t, dockerV, nil)); !errors.Is(err, ErrMismatch) {
@@ -181,18 +181,27 @@ func TestVerify(t *testing.T) {
 	}
 
 	for name, tc := range map[string]struct {
-		version string
+		version map[string]any
 		host    map[string]any
 		want    string
 	}{
-		"old":      {"4.9.3", podmanHost(false, "2"), "too old"},
-		"old api":  {"5.4.2", podmanHost(false, "2"), "Docker API 1.41"},
-		"rootless": {"6.1.3", podmanHost(true, "2"), "rootless"},
-		"cgroupv1": {"6.1.3", podmanHost(false, "1"), "cgroup"},
+		"old": {podmanVersion("4.9.3"), podmanHost(false, "2"), "too old"},
+		// 5.x isolates Berth's networks from each other only, and 5.8.0/5.8.1 lose
+		// unless-stopped containers on reboot: the whole major is refused.
+		"podman 5": {podmanVersion("5.8.10"), podmanHost(false, "2"), "too old"},
+		"old api":  {podmanVersionAPI("6.0.0", "1.41"), podmanHost(false, "2"), "Docker API 1.41"},
+		"garbage":  {podmanVersion("unknown"), podmanHost(false, "2"), "not understood"},
+		"rootless": {podmanVersion("6.2.0"), podmanHost(true, "2"), "rootless"},
+		"cgroupv1": {podmanVersion("6.2.0"), podmanHost(false, "1"), "cgroup"},
 	} {
-		_, err := (Config{Kind: Podman}).Verify(ctx, fakeEngine(t, podmanVersion(tc.version), tc.host))
+		_, err := (Config{Kind: Podman}).Verify(ctx, fakeEngine(t, tc.version, tc.host))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+	for _, v := range []string{"6.0.0", "6.0.0-rc1", "6.2.0", "10.1.0"} {
+		if _, err := (Config{Kind: Podman}).Verify(ctx, fakeEngine(t, podmanVersion(v), podmanHost(false, "2"))); err != nil {
+			t.Errorf("podman %s refused: %v", v, err)
 		}
 	}
 }

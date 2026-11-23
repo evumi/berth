@@ -41,16 +41,7 @@ func TestExternalAllowlistDind(t *testing.T) {
 	runID := hex.EncodeToString(b)
 
 	pubName := "berth-test-extpub-" + runID
-	nr, err := host.NetworkCreate(ctx, pubName, client.NetworkCreateOptions{Driver: "bridge", Labels: testLabels})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _, _ = host.NetworkRemove(context.Background(), nr.ID, client.NetworkRemoveOptions{}) })
-	ni, err := host.NetworkInspect(ctx, nr.ID, client.NetworkInspectOptions{})
-	if err != nil || len(ni.Network.IPAM.Config) == 0 {
-		t.Fatalf("network: %v", err)
-	}
-	subnet := ni.Network.IPAM.Config[0].Subnet
+	subnet := publicNetwork(ctx, t, host, pubName)
 	// Two "internet" clients at fixed addresses near the end of the subnet.
 	allowedIP, deniedIP := nthAddr(subnet, 200), nthAddr(subnet, 201)
 
@@ -171,6 +162,42 @@ func gateway(ctx context.Context, t *testing.T, cli *client.Client, netName stri
 		return ""
 	}
 	return n.Network.IPAM.Config[0].Gateway.String()
+}
+
+// publicNetwork creates the test's "internet": a bridge network on the outer Docker whose
+// subnet is configured explicitly, which Docker requires before a container may ask for a
+// fixed address on it. Docker picks a free subnet first; the network is then made again with
+// that subnet spelled out, and once more from the start when another network took the
+// subnet in between. It returns the subnet; the network goes with the test.
+func publicNetwork(ctx context.Context, t *testing.T, host *client.Client, name string) netip.Prefix {
+	t.Helper()
+	var last error
+	for range 5 {
+		probe, err := host.NetworkCreate(ctx, name, client.NetworkCreateOptions{Driver: "bridge", Labels: testLabels})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ni, err := host.NetworkInspect(ctx, probe.ID, client.NetworkInspectOptions{})
+		if _, rerr := host.NetworkRemove(ctx, probe.ID, client.NetworkRemoveOptions{}); rerr != nil {
+			t.Fatal(rerr)
+		}
+		if err != nil || len(ni.Network.IPAM.Config) == 0 {
+			t.Fatalf("network: %v", err)
+		}
+		subnet := ni.Network.IPAM.Config[0].Subnet
+		nr, err := host.NetworkCreate(ctx, name, client.NetworkCreateOptions{
+			Driver: "bridge", Labels: testLabels,
+			IPAM: &network.IPAM{Config: []network.IPAMConfig{{Subnet: subnet}}},
+		})
+		if err != nil {
+			last = err
+			continue
+		}
+		t.Cleanup(func() { _, _ = host.NetworkRemove(context.Background(), nr.ID, client.NetworkRemoveOptions{}) })
+		return subnet
+	}
+	t.Fatalf("public network: %v", last)
+	return netip.Prefix{}
 }
 
 // runAt is run with a fixed address on netName.

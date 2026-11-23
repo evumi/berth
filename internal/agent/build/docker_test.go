@@ -50,7 +50,9 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	docker, err := client.New(client.FromEnv)
+	// The engine the environment selects (BERTH_CONTAINER_ENGINE, BERTH_ENGINE_SOCKET), as
+	// the builder itself does for everything that differs between the engines.
+	docker, err := engine.Config{}.NewClient()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -43,16 +43,7 @@ func TestExternalDirectRouteBlockedDind(t *testing.T) {
 	_, _ = rand.Read(b)
 	runID := hex.EncodeToString(b)
 	pubName := "berth-test-rtpub-" + runID
-	nr, err := host.NetworkCreate(ctx, pubName, client.NetworkCreateOptions{Driver: "bridge", Labels: testLabels})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _, _ = host.NetworkRemove(context.Background(), nr.ID, client.NetworkRemoveOptions{}) })
-	ni, err := host.NetworkInspect(ctx, nr.ID, client.NetworkInspectOptions{})
-	if err != nil || len(ni.Network.IPAM.Config) == 0 {
-		t.Fatalf("network: %v", err)
-	}
-	subnet := ni.Network.IPAM.Config[0].Subnet
+	subnet := publicNetwork(ctx, t, host, pubName)
 	allowedIP, deniedIP := nthAddr(subnet, 200), nthAddr(subnet, 201)
 
 	nodeA := startNode(ctx, t, host, "berth-test-rt-a-"+runID, pubName)

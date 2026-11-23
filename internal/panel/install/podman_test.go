@@ -72,6 +72,8 @@ func newPodmanHost(t *testing.T) *podmanHost {
 	h.stub("id", `echo 0`)
 	h.stub("docker", `echo "docker $*" >>"$CALLS"`)
 	h.stub("iptables", `exit 0`)
+	h.stub("nft", `echo "nft $*" >>"$CALLS"
+case "$*" in "-f -") cat >/dev/null; [ -z "$NFT_FAIL" ] || exit 1;; esac`)
 	h.stub("tailscale", `exit 0`)
 	h.stub("systemctl", `echo "systemctl $*" >>"$CALLS"
 case "$*" in "$SYSTEMCTL_FAIL") exit 1;; esac`)
@@ -151,7 +153,7 @@ func TestPodmanInstallFlow(t *testing.T) {
 		"agent trust-registry --data-dir " + dataDir + " --server 100.64.0.1:5000 --certs-dir " + h.root + "/etc/containers/certs.d engine=podman socket=unset",
 		// The stub agent says Podman already finds runsc: nothing is registered or restarted.
 		"agent setup-runtime --check --name runsc engine=podman socket=unset",
-		"podman run -d --name berth-traefik --restart unless-stopped --network host --label berth.system=traefik -v " + dataDir + "/traefik/dynamic:" + dataDir + "/traefik/dynamic:ro docker.io/library/" + DefaultTraefikImage,
+		"podman run -d --name berth-traefik --restart unless-stopped --network host --label berth.system=traefik -v " + dataDir + "/traefik/dynamic:" + dataDir + "/traefik/dynamic:ro,z docker.io/library/" + DefaultTraefikImage,
 		"systemctl enable berth-agent.service", "systemctl restart berth-agent.service",
 	} {
 		if !strings.Contains(c, want) {
@@ -245,9 +247,11 @@ func TestPodmanPrerequisites(t *testing.T) {
 	}{
 		{"no podman", nil, "podman", "Podman is not installed"},
 		{"no iptables", nil, "iptables", "iptables command is required"},
+		{"no nft", nil, "nft", "nft command is required"},
+		{"kernel without fib", []string{"NFT_FAIL=1"}, "", "lacks the nftables fib expression"},
 		{"no socket unit", []string{"SYSTEMCTL_FAIL=enable --now podman.socket"}, "", "could not enable podman.socket"},
 		{"socket silent", []string{"PODMAN_INFO=down"}, "", "does not answer on /run/podman/podman.sock"},
-		{"too old", []string{"PODMAN_INFO=5.7.2 false v2"}, "", "Podman 5.7.2 is too old"},
+		{"too old", []string{"PODMAN_INFO=5.8.10 false v2"}, "", "Podman 5.8.10 is too old"},
 		{"major too old", []string{"PODMAN_INFO=4.9.4 false v2"}, "", "Podman 4.9.4 is too old"},
 		{"garbage version", []string{"PODMAN_INFO=unknown false v2"}, "", "cannot read the Podman version"},
 		{"rootless", []string{"PODMAN_INFO=6.1.3 true v2"}, "", "rootless"},
@@ -275,7 +279,7 @@ func TestPodmanPrerequisites(t *testing.T) {
 		})
 	}
 	// Accepted versions, including pre-releases of the minimum.
-	for _, v := range []string{"5.8.0", "5.8.0-dev", "5.10.1", "6.0.0-rc1", "10.0.0"} {
+	for _, v := range []string{"6.0.0", "6.0.0-rc1", "6.2.0", "10.0.0"} {
 		h := newPodmanHost(t)
 		if out, _, err := h.run([]string{"PODMAN_INFO=" + v + " false v2"}, "--panel", goodPanel, "--token", goodToken, "--ca-sha256", goodFP, "--engine", "podman", "--no-gvisor"); err != nil {
 			t.Fatalf("Podman %s refused: %v\n%s", v, err, out)
@@ -293,13 +297,12 @@ func gvisorPodman(t *testing.T, body string, env ...string) string {
 	for name, stub := range map[string]string{
 		"agent": `echo "agent $* engine=${BERTH_CONTAINER_ENGINE:-unset}" >>"$CALLS"
 case "$*" in
- *--check*) [ -e "$STATE/loaded" ] || { [ -e "$STATE/stock" ] && [ -e "$STATE/restarted" ]; } || exit 3;;
+ *--check*) [ -e "$STATE/loaded" ] || exit 3;;
  *--remove*) rm -f "$STATE/registered";;
  *--path*) : >"$STATE/registered"; echo "changed: restart podman.service to load the runtime";;
 esac`,
 		"systemctl": `echo "systemctl $*" >>"$CALLS"
 if [ "$*" = "restart podman.service" ]; then
- : >"$STATE/restarted"
  if [ -e "$STATE/registered" ]; then : >"$STATE/loaded"; else rm -f "$STATE/loaded"; fi
 fi`,
 		"podman": `echo "podman $*" >>"$CALLS"`,
@@ -368,14 +371,6 @@ func TestGVisorPodman(t *testing.T) {
 			name: "probe fails",
 			body: "gv_smoke() { return 1; }\ngvisor_setup\necho \"ready=$GV_READY new=$GV_NEW\"\n",
 			want: []string{"agent setup-runtime --remove --name runsc engine=podman", "ready=0 new=1"},
-			not:  []string{"still finds runsc"},
-		},
-		{
-			// runsc on Podman's stock search path survives the drop-in's removal: say so.
-			name:  "probe fails, runsc on the stock path",
-			body:  "gv_smoke() { return 1; }\ngvisor_setup\necho \"ready=$GV_READY new=$GV_NEW\"\n",
-			state: "stock",
-			want:  []string{"agent setup-runtime --remove --name runsc engine=podman", "warn: Podman still finds runsc on its default search path", "ready=0 new=1"},
 		},
 		{
 			name: "smoke",

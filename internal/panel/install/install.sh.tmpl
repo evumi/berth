@@ -66,7 +66,7 @@ usage: install.sh --panel HOST:PORT --token TOKEN --ca-sha256 FINGERPRINT [optio
   --backend-ip IP        address container ports publish on (default: mesh IP, else 127.0.0.1)
   --public-ip IP         public IP of this node
   --hostname NAME        node name shown in the panel (default: system hostname)
-  --engine ENGINE        container engine: docker (default) or podman (rootful Podman 5.8+,
+  --engine ENGINE        container engine: docker (default) or podman (rootful Podman 6.0+,
                          already installed; never falls back to Docker; env BERTH_ENGINE)
   --no-gvisor            do not install gVisor (runsc); user containers then use runc
   --gvisor-only          only install gVisor on a node that is already installed, then
@@ -99,9 +99,11 @@ check_basics() {
 # installer does not install Podman and never swaps in Docker.
 check_podman() {
 	command -v podman >/dev/null 2>&1 ||
-		die "--engine podman: Podman is not installed. Install Podman 5.8 or newer from your distribution's packages, or rerun without --engine podman to use Docker"
+		die "--engine podman: Podman is not installed. Install Podman 6.0 or newer from your distribution's packages, or rerun without --engine podman to use Docker"
 	command -v iptables >/dev/null 2>&1 ||
 		die "--engine podman: the iptables command is required for Berth's isolation rules (the iptables-nft package is enough, also when netavark uses nftables)"
+	command -v nft >/dev/null 2>&1 ||
+		die "--engine podman: the nft command is required (netavark programs the firewall with it; install the nftables package)"
 	systemctl enable --now podman.socket >/dev/null 2>&1 ||
 		die "--engine podman: could not enable podman.socket, the rootful system socket ($PODMAN_SOCK); see systemctl status podman.socket"
 	# Asked through the socket: that is the service the agent uses, whatever the CLI's own state.
@@ -110,19 +112,28 @@ check_podman() {
 	pm_version=${pm_info%% *}
 	pm_rest=${pm_info#* }
 	pm_major=${pm_version%%.*}
-	pm_minor=${pm_version#*.}
-	pm_minor=${pm_minor%%.*}
-	case "$pm_major.$pm_minor" in
-	. | .* | *. | *[!0-9.]*) die "--engine podman: cannot read the Podman version from: $pm_info" ;;
+	case "$pm_major" in
+	'' | *[!0-9]*) die "--engine podman: cannot read the Podman version from: $pm_info" ;;
 	esac
-	if [ "$pm_major" -lt 5 ] || { [ "$pm_major" -eq 5 ] && [ "$pm_minor" -lt 8 ]; }; then
-		die "--engine podman: Podman $pm_version is too old; Berth needs 5.8 or newer"
+	# The agent's own minimum (internal/agent/engine MinPodmanMajor): before 6.0 Podman does not
+	# keep Berth's networks apart from the node's other container networks.
+	if [ "$pm_major" -lt 6 ]; then
+		die "--engine podman: Podman $pm_version is too old; Berth needs 6.0 or newer"
 	fi
 	case "$pm_rest" in
 	'false v2') ;;
 	true\ *) die "--engine podman: $PODMAN_SOCK is served by rootless Podman; Berth needs the rootful system service" ;;
 	*) die "--engine podman: Berth needs cgroup v2 (Podman reports: ${pm_rest#* }); boot the host with the unified cgroup hierarchy" ;;
 	esac
+	# netavark publishes a port with the nftables fib expression. A kernel built without it
+	# starts no container that publishes one, which is every service: ask the kernel now, in
+	# a table of the installer's own that hooks into nothing.
+	nft delete table inet berth_install_probe >/dev/null 2>&1 || true
+	if ! printf 'add table inet berth_install_probe\nadd chain inet berth_install_probe c\nadd rule inet berth_install_probe c fib daddr type local counter\n' | nft -f - >/dev/null 2>&1; then
+		nft delete table inet berth_install_probe >/dev/null 2>&1 || true
+		die "--engine podman: this kernel ($(uname -r)) lacks the nftables fib expression (nft_fib), which Podman's netavark needs to publish container ports; use a kernel that has it, or rerun without --engine podman to use Docker"
+	fi
+	nft delete table inet berth_install_probe >/dev/null 2>&1 || true
 	# Without it, containers with a restart policy stay down after a reboot.
 	systemctl enable podman-restart.service >/dev/null 2>&1 ||
 		die "--engine podman: could not enable podman-restart.service (it starts Berth's containers again after a reboot)"
@@ -374,9 +385,13 @@ if [ "$INGRESS" = 1 ]; then
 		"$ENGINE" rm -f berth-traefik >/dev/null
 	fi
 	echo "berth install: starting Traefik ($TRAEFIK_IMAGE) on ports 80/443"
+	# Podman on an SELinux host confines the container: z relabels the directory so Traefik can
+	# read it (nothing happens where SELinux is off). The agent mounts it the same way.
+	DYN_OPTS=ro
+	if [ "$ENGINE" = podman ]; then DYN_OPTS=ro,z; fi
 	"$ENGINE" run -d --name berth-traefik --restart unless-stopped --network host \
 		--label berth.system=traefik \
-		-v "$DYN:$DYN:ro" \
+		-v "$DYN:$DYN:$DYN_OPTS" \
 		"$TRAEFIK_IMAGE" \
 		--entrypoints.web.address=:80 \
 		--entrypoints.websecure.address=:443 \

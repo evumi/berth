@@ -201,12 +201,11 @@ func seedImage(ctx context.Context, t *testing.T, host, target *client.Client, i
 	}
 	if _, err := target.ImageInspect(ctx, ins.ID); err == nil {
 		return ins.ID
-	} else if nodeEngine != engine.Podman {
-		t.Fatal(err)
 	}
-	// Podman names an image by its config digest, the outer Docker (containerd store) by its
-	// manifest digest, and a digest-pinned image arrives without a name: take the image the
-	// load added, else the one the reference already names.
+	// The two stores need not name the image alike: Podman and a Docker with the classic
+	// image store use the config digest, a Docker with the containerd store the manifest
+	// digest, and a digest-pinned image arrives without a name. Take the image the load
+	// added, else the one the reference already names.
 	after, err := target.ImageList(ctx, client.ImageListOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -379,6 +378,58 @@ func run(ctx context.Context, t *testing.T, cli *client.Client, netName string, 
 func fetch(ctx context.Context, t *testing.T, cli *client.Client, netName, url string) (bool, string) {
 	code, out := run(ctx, t, cli, netName, "wget", "-q", "-T", "3", "-O", "-", url)
 	return code == 0, out
+}
+
+// serve starts a busybox HTTP server on netName (port 8080, removed with the test) and
+// returns its address there.
+func serve(ctx context.Context, t *testing.T, cli *client.Client, netName string) string {
+	t.Helper()
+	res, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:     &container.Config{Image: busyboxImage, Cmd: []string{"httpd", "-f", "-p", "8080", "-h", "/etc"}, Labels: testLabels},
+		HostConfig: &container.HostConfig{NetworkMode: container.NetworkMode(netName)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = cli.ContainerRemove(context.Background(), res.ID, client.ContainerRemoveOptions{Force: true})
+	})
+	if _, err := cli.ContainerStart(ctx, res.ID, client.ContainerStartOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ins, err := cli.ContainerInspect(ctx, res.ID, client.ContainerInspectOptions{})
+	if err != nil || ins.Container.NetworkSettings == nil {
+		t.Fatalf("inspect the server on %s: %v", netName, err)
+	}
+	// Podman lists its default network under its own name ("podman"), not the "bridge" it
+	// was asked for: the container is on one network either way.
+	for _, ep := range ins.Container.NetworkSettings.Networks {
+		if ep != nil && ep.IPAddress.IsValid() {
+			return ep.IPAddress.String()
+		}
+	}
+	t.Fatalf("the server on %s has no address: %+v", netName, ins.Container.NetworkSettings.Networks)
+	return ""
+}
+
+// fetchSoon is fetch for a name that must answer with want once a proxy set has been applied.
+// The suites remove a replaced proxy at once (ReplaceGrace -1); an agent keeps it for
+// ReplaceGrace so that clients never see the hand-over. Without the grace there is a moment
+// in which HAProxy is reloading or, on Podman, aardvark-dns has not learnt the new container
+// yet, so the answer is given a few seconds to arrive and every miss is logged. Only for
+// answers that must come; a path that must stay closed uses fetch.
+func fetchSoon(ctx context.Context, t *testing.T, cli *client.Client, netName, url, want string) (bool, string) {
+	t.Helper()
+	var ok bool
+	var out string
+	for attempt := 1; attempt <= 10; attempt++ {
+		if ok, out = fetch(ctx, t, cli, netName, url); ok && out == want {
+			return ok, out
+		}
+		t.Logf("%s from %s, attempt %d: ok=%v out=%q", url, netName, attempt, ok, out)
+		time.Sleep(time.Second)
+	}
+	return ok, out
 }
 
 func hostAddrsOf(ex dindExec) func() ([]netip.Addr, error) {
@@ -616,6 +667,25 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 		t.Fatal("the rules leaked onto a non-Berth network")
 	}
 
+	// 5b. The node's other container networks are closed to a user container, and Berth's to
+	// them. Out of a Berth network that is the engine's own bridge isolation: Docker has it,
+	// and Podman from 6.0 on, where netavark isolates every bridge network from every other.
+	// Podman 5 kept only the networks made through the Docker-compatible API apart from each
+	// other, so the default network was open to a user container: it is refused for that
+	// (engine.MinPodmanMajor). Into a Berth network it is Berth's own rule.
+	other := serve(ctx, t, nodeA.cli, "bridge")
+	if ok, _ := fetch(ctx, t, nodeA.cli, "bridge", "http://"+other+":8080/hostname"); !ok {
+		t.Fatal("baseline: the container on the node's default network is not reachable from that network")
+	}
+	if ok, _ := fetch(ctx, t, nodeA.cli, netX, "http://"+other+":8080/hostname"); ok {
+		dump, _ := ex.Run(ctx, nil, "nft", "list", "ruleset")
+		t.Logf("nft list ruleset:\n%s", dump)
+		t.Fatal("a user container reached a container on the node's default network")
+	}
+	if ok, _ := fetch(ctx, t, nodeA.cli, "bridge", "http://"+proxyIP.String()+":8080/hostname"); ok {
+		t.Fatal("a container on the node's default network reached env X's proxy")
+	}
+
 	// 6. New set: db loses its dead backend (HAProxy reloads in place) and a second service on
 	// the same port needs a second proxy container (one address per container and network).
 	cache, err := rtB.RunContainer(ctx, &agentpb.RunContainer{
@@ -658,7 +728,7 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 		if alias == "cache" || alias == dnsEnv.ServiceHostname("svc_cache") || alias == core.ServiceHostname("svc_cache", envX) {
 			want = cacheHostname
 		}
-		if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+alias+":8080/hostname"); !ok || out != want {
+		if ok, out := fetchSoon(ctx, t, nodeA.cli, netX, "http://"+alias+":8080/hostname", want); !ok || out != want {
 			fwdTable, _ := nodeEngine.FirewallHook()
 			rules, _ := ex.Run(ctx, nil, "iptables", "-t", fwdTable, "-S", "BERTH-ISO-FWD")
 			for _, p := range ps {
@@ -680,7 +750,7 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	}}}); err != nil {
 		t.Fatal(err)
 	}
-	if ok, out := fetch(ctx, t, nodeA.cli, netX, "http://"+stableHost+":8080/hostname"); !ok || out != cacheHostname {
+	if ok, out := fetchSoon(ctx, t, nodeA.cli, netX, "http://"+stableHost+":8080/hostname", cacheHostname); !ok || out != cacheHostname {
 		t.Fatalf("replacement stable host: ok=%v out=%q", ok, out)
 	}
 

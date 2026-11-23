@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/containerd/errdefs"
+	"github.com/distribution/reference"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/client"
 )
@@ -129,7 +130,7 @@ func (p *ingressSetup) recreateTraefikTrustLocked(ctx context.Context, trusted [
 		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
 	}
 	c := existing.Container
-	if c.Config == nil || c.Config.Image != core.TraefikImage {
+	if c.Config == nil || !sameImage(c.Config.Image, core.TraefikImage) {
 		p.logger().Warn("traefik trust: container is not the pinned Traefik image; leaving it alone", "name", ingressContainer)
 		return nil
 	}
@@ -156,4 +157,29 @@ func (p *ingressSetup) recreateTraefikTrustLocked(ctx context.Context, trusted [
 		return fmt.Errorf("start recreated %s: %w", ingressContainer, err)
 	}
 	return nil
+}
+
+// sameImage reports whether a container's image reference is the pinned one. The engines
+// spell it differently: Docker reports the name the container was created with, Podman the
+// full one ("docker.io/library/traefik..." for "traefik..."), without the tag when the
+// reference carries a digest. So the repository must match and, digest-pinned, the digest;
+// a reference that only shares the tag is another image.
+func sameImage(got, pinned string) bool {
+	if got == pinned {
+		return true
+	}
+	g, err := reference.ParseNormalizedNamed(got)
+	if err != nil {
+		return false
+	}
+	p, err := reference.ParseNormalizedNamed(pinned)
+	if err != nil || g.Name() != p.Name() {
+		return false
+	}
+	gd, gok := g.(reference.Digested)
+	pd, pok := p.(reference.Digested)
+	if gok && pok {
+		return gd.Digest() == pd.Digest()
+	}
+	return g.String() == p.String()
 }

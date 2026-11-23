@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -204,6 +205,49 @@ func TestRecreateTraefikTrustLeavesWrongImageAlone(t *testing.T) {
 	}
 	if f.removed != 0 || len(f.creates) != 0 {
 		t.Fatalf("mutated a container on the wrong image: removed=%d creates=%d", f.removed, len(f.creates))
+	}
+}
+
+// Podman reports the pinned image by its full name, with or without the tag; the container is
+// still the agent's Traefik and gets its trusted proxies. Another repository, digest or an
+// unpinned tag is not.
+func TestSameImage(t *testing.T) {
+	name, digest, _ := strings.Cut(core.TraefikImage, "@")
+	repo, _, _ := strings.Cut(name, ":")
+	for ref, want := range map[string]bool{
+		core.TraefikImage:                           true,
+		"docker.io/library/" + core.TraefikImage:    true,
+		"docker.io/library/" + repo + "@" + digest:  true,
+		repo + "@" + digest:                         true,
+		name:                                        false, // the tag alone can be moved
+		"docker.io/library/" + name:                 false,
+		"quay.io/other/" + core.TraefikImage:        false,
+		repo + "@sha256:" + strings.Repeat("0", 64): false,
+		"traefik:v2.0.0":                            false,
+		"not an image":                              false,
+		"":                                          false,
+	} {
+		if got := sameImage(ref, core.TraefikImage); got != want {
+			t.Errorf("sameImage(%q) = %v, want %v", ref, got, want)
+		}
+	}
+}
+
+func TestRecreateTraefikTrustFullyQualifiedImage(t *testing.T) {
+	image := "docker.io/library/" + core.TraefikImage
+	f := newFakeTraefik(map[string]string{ingressOwner: "n1"}, image, []string{"--log.level=INFO"})
+	srv := f.server(t)
+	defer srv.Close()
+	p := &ingressSetup{cli: dockerClient(t, srv.URL), cfg: Config{}, node: "n1"}
+
+	if err := p.recreateTraefikTrustLocked(context.Background(), []string{"10.0.0.0/8"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.removed != 1 || len(f.creates) != 1 || f.starts != 1 {
+		t.Fatalf("removed=%d creates=%d starts=%d", f.removed, len(f.creates), f.starts)
+	}
+	if f.creates[0].Config.Image != image {
+		t.Fatalf("image %q", f.creates[0].Config.Image)
 	}
 }
 

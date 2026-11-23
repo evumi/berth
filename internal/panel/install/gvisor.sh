@@ -136,9 +136,7 @@ gv_wait_docker() {
 # Load runtime changes by reload first, keeping running containers alive. Older Docker
 # versions or service units may need a restart; ask before restarting apps without live-restore.
 gv_runtime_loaded() {
-	if [ "${1:-present}" = absent ] && gv_podman; then
-		if "$GV_AGENT" setup-runtime --check --name runsc >/dev/null 2>&1; then return 1; fi
-	elif [ "${1:-present}" = absent ]; then
+	if [ "${1:-present}" = absent ]; then
 		gv_loaded=$(docker info --format '{{if index .Runtimes "runsc"}}present{{else}}absent{{end}}' 2>/dev/null) || return 1
 		[ "$gv_loaded" = absent ]
 	else
@@ -221,11 +219,9 @@ gv_verify() {
 	*)
 		warn "gVisor bridge DNS/HTTP failed; disabling runsc for new containers"
 		if "$GV_AGENT" setup-runtime --remove --name runsc >/dev/null 2>&1 && gv_restart_docker absent; then
+			# Podman: with the drop-in gone the agent stops asking for runsc, also when Podman
+			# itself still finds the binary on its stock search path (engine.PodmanRuntimeFound).
 			GV_NEW=1
-			# Removing the drop-in is not enough when runsc also sits on Podman's stock search path.
-			if gv_podman && ! gv_runtime_loaded absent; then
-				warn "Podman still finds runsc on its default search path, so new containers keep using it; move $(command -v runsc 2>/dev/null || echo runsc) away, then systemctl restart podman.service berth-agent"
-			fi
 		else
 			warn "could not disable runsc in the running daemon; check $(gv_name) before deploying new containers"
 		fi

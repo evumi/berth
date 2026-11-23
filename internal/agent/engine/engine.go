@@ -33,13 +33,15 @@ const (
 // DefaultPodmanSocket is rootful Podman's API socket (podman.socket).
 const DefaultPodmanSocket = "unix:///run/podman/podman.sock"
 
-// MinPodmanMajor is the oldest Podman major version the agent accepts: from 5.0 on netavark
-// with aardvark-dns is the only network backend.
-const MinPodmanMajor = 5
+// MinPodmanMajor is the oldest Podman major version the agent accepts. Berth leaves keeping a
+// container away from the node's other bridge networks to the engine, and Podman does that
+// only from 6.0 on (docs/CONTAINER-ENGINE-PLAN.md §2.3).
+const MinPodmanMajor = 6
 
-// MinPodmanAPI is the oldest Docker-compatible API version accepted from Podman, the one the
-// agent was run against. Podman serves it from 5.8 on; 5.0 to 5.7 serve 1.41, where the
-// client would silently drop newer create options (a health check's start interval, say).
+// MinPodmanAPI is the oldest Docker-compatible API version accepted from Podman. An older one
+// would have the client silently drop newer create options (a health check's start interval,
+// say). Every supported Podman serves it; the check stays so a build that does not is refused
+// rather than half-working.
 const MinPodmanAPI = "1.44"
 
 // ParseKind reads --container-engine. Empty means Docker.
@@ -207,7 +209,7 @@ func (c Config) NewClient() (*client.Client, error) {
 // Info is what Verify learned about the running engine.
 type Info struct {
 	Kind    Kind
-	Version string // engine version, e.g. "29.5.2" or "5.8.2"
+	Version string // engine version, e.g. "29.5.2" or "6.2.0"
 }
 
 // ErrMismatch means the endpoint is served by the other engine than the one selected.
@@ -260,10 +262,10 @@ func checkPodmanVersion(v, api string) error {
 		return fmt.Errorf("podman version %q not understood", v)
 	}
 	if n < MinPodmanMajor {
-		return fmt.Errorf("podman %s is too old: Berth needs %d.8 or later", v, MinPodmanMajor)
+		return fmt.Errorf("podman %s is too old: Berth needs %d.0 or later", v, MinPodmanMajor)
 	}
 	if apiLess(api, MinPodmanAPI) {
-		return fmt.Errorf("podman %s serves Docker API %s: Berth needs %s (Podman %d.8 or later)", v, api, MinPodmanAPI, MinPodmanMajor)
+		return fmt.Errorf("podman %s serves Docker API %s: Berth needs %s (Podman %d.0 or later)", v, api, MinPodmanAPI, MinPodmanMajor)
 	}
 	return nil
 }

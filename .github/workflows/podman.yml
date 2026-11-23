@@ -1,0 +1,169 @@
+name: Podman engine checks
+
+# The Podman host contracts (docs/CONTAINER-ENGINE-PLAN.md): the docker-tagged suites that
+# differ between the engines, run against the Podman release pinned below. The isolation
+# suites also run on Docker nodes, so an assertion added for one engine holds on both.
+
+on:
+  pull_request:
+    paths:
+      - 'internal/agent/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/podman.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: podman-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: auto
+  # Rootful Podman in a container, standing in for a node. Bump with the release Berth is
+  # tested against (the -immutable tag is never rebuilt); internal/agent/engine
+  # MinPodmanMajor is the oldest one accepted.
+  PODMAN_IMAGE: quay.io/podman/stable:v6.2.0-immutable
+
+jobs:
+  isolation:
+    name: isolation suites (${{ matrix.engine }} nodes)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: docker
+            runner: blacksmith-4vcpu-ubuntu-2404
+          # Podman nodes need a kernel with the nftables fib expression (nft_fib): netavark's
+          # published-port rules use it, and the Blacksmith runner kernel is built without it.
+          - engine: podman
+            runner: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify Docker is available
+        run: docker info
+      - name: Kernel nftables support
+        if: matrix.engine == 'podman'
+        run: |
+          docker run --rm --privileged "$PODMAN_IMAGE" sh -c '
+            nft add table inet berthprobe &&
+            nft add chain inet berthprobe pre "{ type nat hook prerouting priority -100; }" &&
+            nft add rule inet berthprobe pre fib daddr type local counter
+            rc=$?; nft delete table inet berthprobe; exit $rc' || {
+            echo "::error::this runner's kernel ($(uname -r)) lacks the nftables fib expression netavark needs to publish ports"
+            exit 1
+          }
+      - name: East-west isolation and external allowlists
+        env:
+          BERTH_TEST_NODE_ENGINE: ${{ matrix.engine }}
+          BERTH_TEST_PODMAN_IMAGE: ${{ env.PODMAN_IMAGE }}
+        run: |
+          set -o pipefail
+          go test -tags docker ./internal/agent/eastwest \
+            -run '^(TestEastWestTwoNodes|TestExternalAllowlistDind|TestExternalDirectRouteBlockedDind)$' \
+            -count=1 -v -timeout 40m | tee isolation.log
+          # These suites skip when a node cannot be prepared; here that is a failure.
+          if grep -E '^\s*--- SKIP' isolation.log; then
+            echo "::error::a suite was skipped instead of run"
+            exit 1
+          fi
+
+  engine:
+    name: engine suites (podman)
+    runs-on: ubuntu-24.04 # not Blacksmith: see the isolation matrix
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the test binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          for pkg in docker build; do
+            CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/$pkg.test" "./internal/agent/$pkg"
+          done
+          CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/agent.test" ./internal/agent
+      - name: Start a rootful Podman node
+        run: |
+          # As on a host, where the image is set up for Podman inside a container: an init as
+          # PID 1 (the service itself as PID 1 was seen to leave its main thread in a removed
+          # container's network namespace), a hostname per container, and a cgroup per
+          # container (the image disables them, which leaves limits unapplied and stats
+          # refused). For the cgroups this container's own processes leave its root cgroup,
+          # so the controllers can be handed down, as docker:dind does.
+          docker run -d --name berth-podman --privileged --init --cgroupns private \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP/bin:/berth-test:ro" \
+            "$PODMAN_IMAGE" sh -c '
+              mkdir -p /run/podman /etc/containers/containers.conf.d /sys/fs/cgroup/init &&
+              for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done &&
+              sed -e "s/ / +/g" -e "s/^/+/" </sys/fs/cgroup/cgroup.controllers >/sys/fs/cgroup/cgroup.subtree_control &&
+              printf "[containers]\nutsns = \"private\"\ncgroups = \"enabled\"\ncgroupns = \"private\"\n" >/etc/containers/containers.conf.d/10-berth-test.conf &&
+              exec podman system service --time=0 unix:///run/podman/podman.sock'
+          for i in $(seq 1 60); do
+            if docker exec berth-podman podman --url unix:///run/podman/podman.sock version; then exit 0; fi
+            sleep 1
+          done
+          docker logs berth-podman
+          exit 1
+      - name: Kernel nftables support
+        run: |
+          docker exec berth-podman sh -c '
+            nft add table inet berthprobe &&
+            nft add chain inet berthprobe pre "{ type nat hook prerouting priority -100; }" &&
+            nft add rule inet berthprobe pre fib daddr type local counter
+            rc=$?; nft delete table inet berthprobe; exit $rc' || {
+            echo "::error::this runner's kernel ($(uname -r)) lacks the nftables fib expression netavark needs to publish ports"
+            exit 1
+          }
+      - name: Runtime, logs, events and exec
+        run: |
+          set -o pipefail
+          {
+            docker exec -e BERTH_CONTAINER_ENGINE=podman -w "$GITHUB_WORKSPACE/internal/agent/docker" berth-podman \
+              /berth-test/docker.test -test.v -test.count=1 -test.timeout 20m \
+              -test.run '^(TestNetworkIdempotent|TestRunHealthStatsStopRemove|TestLogsAreRedacted|TestFollowLogsStopOnCancel|TestEventsAndFailFast|TestRefusesUnmanagedAndBadRuntime)$'
+            docker exec -e BERTH_CONTAINER_ENGINE=podman -w "$GITHUB_WORKSPACE/internal/agent" berth-podman \
+              /berth-test/agent.test -test.v -test.count=1 -test.timeout 10m -test.run '^TestExecDocker$'
+          } | tee engine.log
+          if grep -E '^\s*--- SKIP' engine.log; then
+            echo "::error::a suite was skipped instead of run"
+            exit 1
+          fi
+      - name: Traefik on the host network (ingress)
+        run: |
+          set -o pipefail
+          # The suite's own client reads DOCKER_HOST; the agent code under test follows
+          # BERTH_CONTAINER_ENGINE. Its helper container expects the image to be there.
+          docker exec berth-podman podman pull -q docker.io/library/busybox:1.37
+          docker exec -e BERTH_CONTAINER_ENGINE=podman -e DOCKER_HOST=unix:///run/podman/podman.sock \
+            -w "$GITHUB_WORKSPACE/internal/agent" berth-podman \
+            /berth-test/agent.test -test.v -test.count=1 -test.timeout 10m -test.run '^TestIngressDockerPrivatePublicRollback$' | tee ingress.log
+          if grep -E '^\s*--- SKIP' ingress.log; then
+            echo "::error::a suite was skipped instead of run"
+            exit 1
+          fi
+      - name: Dockerfile build with a secret (buildkitd under Podman)
+        run: |
+          set -o pipefail
+          docker exec -e BERTH_CONTAINER_ENGINE=podman -w "$GITHUB_WORKSPACE/internal/agent/build" berth-podman \
+            /berth-test/build.test -test.v -test.count=1 -test.timeout 20m -test.run '^TestDockerfileBuildWithSecret$' | tee build.log
+          if grep -E '^\s*--- SKIP' build.log; then
+            echo "::error::a suite was skipped instead of run"
+            exit 1
+          fi
+      - name: Podman service log
+        if: failure()
+        run: |
+          docker logs berth-podman 2>&1 | tail -200
+          docker exec berth-podman podman info --format 'cgroups {{.Host.CgroupsVersion}} manager {{.Host.CgroupManager}} controllers {{.Host.CgroupControllers}}' || true
+          docker exec berth-podman nft list ruleset || true

@@ -11,10 +11,30 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/client"
 )
+
+// Docker keeps the read-only bind mount it always had. Podman gets the Binds form with "z",
+// the only one its Docker-compatible API passes an SELinux relabel through; a path the Binds
+// syntax cannot carry falls back to the plain mount.
+func TestIngressDynamicMount(t *testing.T) {
+	const dir = "/var/lib/berth/agent/traefik/dynamic"
+	binds, mounts := ingressDynamicMount(engine.Docker, dir)
+	if len(binds) != 0 || len(mounts) != 1 || mounts[0].Source != dir || mounts[0].Target != dir || !mounts[0].ReadOnly {
+		t.Fatalf("docker: binds %v mounts %+v", binds, mounts)
+	}
+	binds, mounts = ingressDynamicMount(engine.Podman, dir)
+	if len(mounts) != 0 || len(binds) != 1 || binds[0] != dir+":"+dir+":ro,z" {
+		t.Fatalf("podman: binds %v mounts %+v", binds, mounts)
+	}
+	binds, mounts = ingressDynamicMount(engine.Podman, "/data:odd/dynamic")
+	if len(binds) != 0 || len(mounts) != 1 || !mounts[0].ReadOnly {
+		t.Fatalf("podman, path with a colon: binds %v mounts %+v", binds, mounts)
+	}
+}
 
 func TestIngressRefusesOpeningBeforeRoutes(t *testing.T) {
 	d := &dispatcher{log: slog.Default(), ingress: &ingressSetup{}}

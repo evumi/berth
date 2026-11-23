@@ -391,9 +391,11 @@ For volume-pinned services that cannot move:
 
 Docker stays installed and its data untouched during the opt-in period. Rollback is drain,
 switch the flag back, start Docker, undrain; volumes written under Podman are copied back with
-the same transfer. The agent refuses to start against an engine whose labelled resources it does
-not recognise, so a half-converted node fails closed instead of running two engines' firewall
-rules.
+the same transfer. A half-converted node must fail closed instead of running two engines'
+firewall rules. What exists today: the agent refuses a socket served by the other engine than
+the one selected, and the node installer refuses to change the engine of an installed node.
+Refusing to start while the other engine still holds `berth.managed` containers is not built
+yet (`CONTAINER-ENGINE-PLAN.md`, phase 5).
 
 ## 8.7 Findings from running against Podman 6.1.3
 
@@ -404,13 +406,13 @@ the "verify" notes above where they differ.
 
 | Area | Observed | What the agent does |
 |---|---|---|
-| API version | Compat API 1.44 (Podman 5.8 and later; 5.0 to 5.7 serve 1.41) | Refuses an API older than 1.44 |
+| API version | Compat API 1.44 (Podman 5.8 and later; 5.0 to 5.7 serve 1.41) | Refuses Podman older than 6.0 (see Networks) and an API older than 1.44 |
 | Identity | `/version` lists a component named "Podman Engine"; `/info` `SecurityOptions` contains `name=rootless` for a rootless service; `CgroupVersion` is `2` | Preflight uses the compat API only; no libpod call |
 | Exec | Hijacked exec with half-close works: terminal sessions and `buildctl dial-stdio` | Unchanged |
 | buildkitd | Empty `MaskedPaths`/`ReadonlyPaths` are ignored (the default masks stay, and build steps cannot mount `/proc`); `SecurityOpt: ["unmask=ALL"]` works | Adds `unmask=ALL` on Podman |
 | Runtimes | `/info` `Runtimes` lists every runtime containers.conf has a search path for, installed or not, with the first path only; a `containers.conf.d` drop-in is read when the service starts | Looks for the binary itself and requires Berth's own drop-in |
 | Logs | `json-file` is accepted and stored as `k8s-file`; `max-file` is accepted and ignored; conmon opens `ctr.log` with `O_APPEND`; a host's default driver may be journald, which the logs endpoint cannot always read back | Asks for `k8s-file` with the whole size budget; retention truncates in place |
-| Networks | `com.docker.network.bridge.name` names the interface, but inspect and list return empty `Options`; the default network is listed as `bridge`; networks created through the compat API are isolated from each other (`NETAVARK-ISOLATION` chains); DNS is always enabled (aardvark-dns on the gateway) | Derives a Berth network's interface from its name |
+| Networks | `com.docker.network.bridge.name` names the interface, but inspect and list return empty `Options`; the default network is listed as `bridge`; every bridge network is isolated from every other, the default one included (netavark 2's default, `NETAVARK-ISOLATION` chains; Podman 5 only kept compat-created networks apart from each other); DNS is always enabled (aardvark-dns on the gateway) | Derives a Berth network's interface from its name; leaves isolation between networks to the engine, which is why Podman 5 is refused |
 | Containers | List and inspect report `HostConfig.NetworkMode: "bridge"` for every bridge network; named volumes also appear under `HostConfig.Binds` | Reads the Berth network from the attached networks |
 | Images | An image loaded from a `docker save` archive has a different id (config digest, not manifest digest), and a digest-pinned image arrives without a name | Pinned-image lookup already handles a nameless image |
 | Firewall | netavark's nftables driver keeps its rules in its own table; `iptables-nft` is still needed for Berth's chains | Forward chains in the mangle table, INPUT chains in filter |
@@ -425,13 +427,29 @@ namespace holding only `lo`, so the rules were written where no container traffi
 an init process as PID 1 the suite passed 12 of 12 runs under the same load (3 of 12 failed
 before). The agent itself runs in the host's namespaces and is not affected.
 
+**Podman 6.2.0 in CI.** `.github/workflows/podman.yml` runs the same suites against
+`quay.io/podman/stable:v6.2.0-immutable` on every change to the agent: the three isolation
+suites on Podman nodes (and on Docker nodes), the runtime, logs, events, stats, exec and
+Traefik ingress suites, and a Dockerfile build with a secret under buildkitd. The first runs added these:
+
+| Area | Observed | Consequence |
+|---|---|---|
+| Kernel | netavark's published-port rules use the nftables `fib` expression. On a kernel built without it every container with a published port fails to start (`netavark: nftables error`, `Could not process rule: No such file or directory`) | A host requirement; the node installer probes for it and refuses the host. The Podman jobs run on `ubuntu-24.04`, not on the Blacksmith runner, whose kernel lacks it |
+| cgroups | The `podman/stable` image sets `cgroups = "disabled"` for containers. Then limits are not applied and the stats endpoint answers 409, "this container does not have a cgroup" | Test-image setting only: a host has cgroups. The CI node enables them, so limits and stats run as on a host |
+| Isolation | A user container cannot reach a container on the node's default network, nor the reverse | Now asserted on both engines (`TestEastWestTwoNodes`, step 5b) |
+| Proxy replacement | With a replaced proxy removed at once, as the suites do, a name can miss for a moment (HAProxy reloads on a signal; aardvark-dns learns a replaced container after netavark set it up) | An agent keeps the replaced proxy for `ReplaceGrace` (15 s), so clients do not see it. The suite gives such an answer a few seconds and logs each miss |
+| Traefik | Podman reports the pinned image by its full name (`docker.io/library/traefik...`), and an installer-started Traefik was created under that name | The agent compared names exactly and left such a container alone, so trusted-proxy changes never reached it. It now compares repository and digest |
+| Build helper | The build suite's own client ignored `BERTH_CONTAINER_ENGINE` and skipped on a Podman-only node | It follows the selected engine; a skipped suite fails the job |
+
 Still open: the agent forwarder on Podman (aardvark-dns and the forwarder's DNS both want
-`<gateway>:53`), runsc under Podman, netavark's iptables driver, Podman 5.8 itself, and a host
-that is not a container (systemd units, reboot, SELinux).
+`<gateway>:53`), runsc under Podman, netavark's `firewalld` driver (netavark 2 has no iptables
+driver), and a host that is not a container (systemd units, reboot, SELinux).
+`CONTAINER-ENGINE-PLAN.md` §4 tracks them.
 
-## 9. Hard-rule changes a switch would require (proposed, not applied)
+## 9. Hard-rule changes for a second engine
 
-These are proposals for the integrator; `AGENTS.md` is unchanged by this PR.
+Rules 1 and 6 in `AGENTS.md` now carry the wording proposed here (rule 1 without "netavark":
+the agent runs no netavark command). Rule 4 is unchanged, since Buildah was not adopted.
 
 - **Rule 1**, current: "Talk to Docker through the moby client API, to BuildKit through its Go
   client, to git through go-git." Proposed: "Talk to the container engine (Docker, or Podman

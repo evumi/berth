@@ -479,10 +479,13 @@ Cloudflare"）。Agent 会把信任的网段持久化到数据目录，在该节
 
 前提条件由节点安装脚本检查。缺少任何一项时脚本会说明原因并退出；它不会安装 Podman，也不会回退到 Docker：
 
-- Podman 5.8 或更高版本，在运行安装脚本之前通过发行版软件包安装好。
+- Podman 6.0 或更高版本，在运行安装脚本之前通过发行版软件包安装好。Podman 5 会被拒绝：它不会像
+  Docker 和 Podman 6 那样，把 Berth 的网络与节点上其他容器网络隔开。
 - rootful 系统服务：`podman.socket`，监听 `/run/podman/podman.sock`。不接受 rootless Podman。
 - cgroup v2。
 - `iptables` 命令（安装 `iptables-nft` 即可，netavark 使用 nftables 时同样需要）。
+- `nft` 命令，以及支持 nftables `fib` 表达式（`nft_fib`）的内核。netavark 发布容器端口需要这两者；
+  发行版自带内核都支持，部分精简或自定义内核不支持。
 - §7.3 中的常规节点前提（私网配置、mesh 模式下的 Tailscale）。节点上不需要 Docker。
 
 安装：使用 §7.3 的加入命令，并加上 `--engine podman`（或设置 `BERTH_ENGINE=podman`）：
@@ -515,12 +518,16 @@ sudo podman ps --filter name=berth-traefik
   没有它，带重启策略的容器在主机重启后不会自动恢复。
 - **Registry CA。** 面板 registry 的 CA 信任目录是 `/etc/containers/certs.d`，不是
   `/etc/docker/certs.d`。
-- **gVisor。** 没有 `daemon.json`。如果 Podman 服务没有在默认搜索路径上找到 `runsc`，安装脚本会通过 drop-in 文件
+- **gVisor。** 没有 `daemon.json`。安装脚本通过 drop-in 文件
   `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf` 注册 `runsc`，并重启
-  `podman.service` 使其生效；这次重启不会停止正在运行的容器。网桥 DNS 由 aardvark-dns 在网桥网关上
+  `podman.service` 使其生效；这次重启不会停止正在运行的容器。只有这个 drop-in 存在时 agent 才会
+  使用 `runsc`，即使 Podman 在自己的搜索路径上能找到 `runsc` 也一样：安装脚本在 gVisor 检查通过后
+  写入它，检查失败时删除它。网桥 DNS 由 aardvark-dns 在网桥网关上
   应答（不存在 `127.0.0.11`），安装脚本的 gVisor 检查也经由它解析。`--no-gvisor` 和
   `--gvisor-only` 的用法与 Docker 节点相同。
 - **防火墙。** Berth 针对转发流量的隔离链位于 `mangle` 表。
+- **SELinux。** Traefik 的配置目录以 `z` 选项挂载，由 Podman 为容器重新打标签。目前尚未在
+  enforcing 模式的主机上实测。
 - **卸载。** `scripts/uninstall.sh` 从 `berth-agent.service` 读取引擎，然后通过 `podman` 清理，
   不触碰 Docker。如果该单元已被删除，请加上 `--engine podman`。
 
@@ -531,7 +538,7 @@ sudo podman ps --filter name=berth-traefik
   Podman 选项。
 - 不支持原地迁移。安装脚本拒绝切换已安装节点的引擎（两个方向都拒绝）：先排空节点、从面板移除、
   卸载，然后重新安装。
-- 低于 5.8 的 Podman、rootless Podman 和 cgroup v1 主机都会被拒绝。
+- 低于 6.0 的 Podman、rootless Podman 和 cgroup v1 主机都会被拒绝。
 
 ## 8. 多节点私网与镜像分发
 

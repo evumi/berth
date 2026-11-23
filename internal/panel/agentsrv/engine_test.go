@@ -23,6 +23,10 @@ func TestHelloEngine(t *testing.T) {
 		{"version falls back", &agentpb.Hello{DockerVersion: "6.1.3", ContainerEngine: " Podman "}, core.EnginePodman, "6.1.3"},
 		{"bounded", &agentpb.Hello{ContainerEngine: strings.Repeat("e", 100), EngineVersion: strings.Repeat("9", 100)},
 			strings.Repeat("e", maxEngineLen), strings.Repeat("9", maxEngineVersionLen)},
+		{"distribution version", &agentpb.Hello{ContainerEngine: "podman", EngineVersion: "6.2.0-rc1+fc44~1"}, core.EnginePodman, "6.2.0-rc1+fc44~1"},
+		{"another engine", &agentpb.Hello{ContainerEngine: "containerd", EngineVersion: "2.1"}, "containerd", "2.1"},
+		{"not a name", &agentpb.Hello{ContainerEngine: "<b>podman</b>", EngineVersion: "6.2.0\nINFO forged"}, engineUnknown, ""},
+		{"not ascii", &agentpb.Hello{ContainerEngine: "p\u043edman", EngineVersion: "6.2.0\u200b"}, engineUnknown, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			engine, version := helloEngine(tc.hello)

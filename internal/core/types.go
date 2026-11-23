@@ -895,7 +895,7 @@ const (
 	EnginePodman = "podman"
 )
 
-// NodeOfflineStateis where taking a node out of service stands.
+// NodeOfflineState is where taking a node out of service stands.
 type NodeOfflineState string
 
 const (
