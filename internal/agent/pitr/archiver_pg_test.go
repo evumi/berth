@@ -324,18 +324,29 @@ func TestArchiverGapWhenSlotIsLost(t *testing.T) {
 func TestArchiverFollowsAFailover(t *testing.T) {
 	// The archive ends exactly where the promoted standby's timeline begins: the server answers
 	// the start with the next timeline and no stream.
-	failoverScenario(t, true)
+	failoverScenario(t, true, false)
 }
 
 // The archive is behind the switch: the old timeline is streamed up to the switch point, the
 // server ends it and the archiver hands over to the new one by itself.
 func TestArchiverFollowsAFailoverFromBehind(t *testing.T) {
-	failoverScenario(t, false)
+	failoverScenario(t, false, false)
 }
 
-func failoverScenario(t *testing.T, archiveSecondBatch bool) {
+// The new primary recycled the old timeline's WAL the archive still lacked (no wal_keep_size):
+// the archiver records the stretch as a gap and goes on from the new primary instead of
+// retrying the missing segment forever.
+func TestArchiverRecordsAGapWhenTheNewPrimaryLostTheOldWAL(t *testing.T) {
+	failoverScenario(t, false, true)
+}
+
+// keepWAL is the members' wal_keep_size in small: a promoted standby keeps the old timeline's
+// recent segments for an archive that is behind (databases.PostgresMemberScript sets 1 GB).
+const keepWAL = "-c wal_keep_size=64MB"
+
+func failoverScenario(t *testing.T, archiveSecondBatch, lose bool) {
 	p := newLocalPG(t)
-	p.start()
+	p.start(keepWAL)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	c := p.connect(ctx)
@@ -363,7 +374,11 @@ func failoverScenario(t *testing.T, archiveSecondBatch bool) {
 		t.Fatalf("pg_basebackup: %v\n%s", err, out)
 	}
 	standby := &localPG{t: t, dir: sdir, port: freePort(t), user: p.user, pass: p.pass}
-	standby.start()
+	if lose {
+		standby.start()
+	} else {
+		standby.start(keepWAL)
+	}
 	sc := standby.connect(ctx)
 	p.exec(c, "INSERT INTO t SELECT g, repeat('y', 1000) FROM generate_series(2001, 3000) g")
 	p.exec(c, "SELECT pg_switch_wal()")
@@ -385,6 +400,14 @@ func failoverScenario(t *testing.T, archiveSecondBatch bool) {
 	waitFor(t, "the promotion", 30*time.Second, func() bool {
 		return standby.exec(sc, "SELECT pg_is_in_recovery()::text")[0][0] == "false"
 	})
+	if lose {
+		// Recycle every old segment the archive still lacks (this standby keeps no WAL).
+		for range 4 {
+			standby.exec(sc, "INSERT INTO t SELECT g, repeat('w', 1000) FROM generate_series(1, 500) g")
+			standby.exec(sc, "SELECT pg_switch_wal()")
+			standby.exec(sc, "CHECKPOINT")
+		}
+	}
 	b := testArchiver(standby, objs, prefix)
 	b.cfg.ResumeTLI, b.cfg.ResumeLSN = st.Timeline, st.Archived
 	b.Start(ctx)
@@ -403,7 +426,9 @@ func failoverScenario(t *testing.T, archiveSecondBatch bool) {
 		s := b.Snapshot()
 		return s.Timeline == 2 && s.Archived >= cur2.SegmentStart(1<<20)
 	})
-	if g := b.Snapshot().Gaps; len(g) != 0 {
+	if g := b.Snapshot().Gaps; lose && (len(g) != 1 || g[0].Reason != "wal_removed") {
+		t.Fatalf("gaps after the new primary lost the old WAL: %+v", g)
+	} else if !lose && len(g) != 0 {
 		t.Fatalf("a failover left gaps: %+v", g)
 	}
 	if !objs.has(prefix + "wal/00000002/00000002.history") {
