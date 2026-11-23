@@ -359,12 +359,6 @@ func failoverScenario(t *testing.T, archiveSecondBatch, lose bool) {
 	p.exec(c, "INSERT INTO t SELECT g, repeat('x', 1000) FROM generate_series(1, 2000) g")
 	p.exec(c, "SELECT pg_switch_wal()")
 	var behind Status
-	if !archiveSecondBatch {
-		cur0, _ := ParseLSN(p.exec(c, "SELECT pg_current_wal_lsn()::text")[0][0])
-		waitFor(t, "the first batch to be archived", 30*time.Second, func() bool { return a.Snapshot().Archived >= cur0.SegmentStart(1<<20) })
-		behind = a.Snapshot()
-		a.Stop()
-	}
 
 	// A standby of the primary.
 	sdir := filepath.Join(t.TempDir(), "standby")
@@ -380,6 +374,15 @@ func failoverScenario(t *testing.T, archiveSecondBatch, lose bool) {
 		standby.start(keepWAL)
 	}
 	sc := standby.connect(ctx)
+	if !archiveSecondBatch {
+		// The archive stops behind the switch but not before the standby's first WAL: a standby
+		// never had what precedes its base backup, and stopping earlier makes a real gap (the
+		// base backup can start a segment later than the archive's end when the runner is slow).
+		cur0, _ := ParseLSN(p.exec(c, "SELECT pg_current_wal_lsn()::text")[0][0])
+		waitFor(t, "the first batch to be archived", 30*time.Second, func() bool { return a.Snapshot().Archived >= cur0.SegmentStart(1<<20) })
+		behind = a.Snapshot()
+		a.Stop()
+	}
 	p.exec(c, "INSERT INTO t SELECT g, repeat('y', 1000) FROM generate_series(2001, 3000) g")
 	p.exec(c, "SELECT pg_switch_wal()")
 	cur, _ := ParseLSN(p.exec(c, "SELECT pg_current_wal_lsn()::text")[0][0])

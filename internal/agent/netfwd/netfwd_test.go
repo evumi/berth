@@ -445,7 +445,10 @@ func TestHalfCloseBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer idle.Close()
-	<-srv
+	// Held to the end: an unreferenced conn can be finalized (closed) by the GC, which the idle
+	// check below would read as the forwarder closing the session.
+	idleSrv := <-srv
+	defer idleSrv.Close()
 	c, err := net.Dial("tcp", l.String())
 	if err != nil {
 		t.Fatal(err)
