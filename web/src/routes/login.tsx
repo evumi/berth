@@ -36,7 +36,7 @@ export const Route = createFileRoute('/login')({
         window.location.assign(n.href)
         await new Promise(() => {})
       }
-      throw redirect({ to: '/' })
+      throw redirect({ to: '/console' })
     }
   },
   pendingComponent: AuthSkeleton,
@@ -67,7 +67,7 @@ function LoginPage() {
     const n = loginNext(next)
     if (n?.full) window.location.assign(n.href)
     else if (n) navigate({ href: n.href })
-    else navigate({ to: '/' })
+    else navigate({ to: '/console' })
   }
   const login = useMutation({
     mutationFn: () => api.login({ email, password }),
@@ -152,7 +152,7 @@ function LoginPage() {
     : passkeyErr instanceof ApiError && passkeyErr.code === 'unavailable' ? sx.passkeysUnavailable
     : errorText(t, passkeyErr)
   const sso = methods.data?.sso ?? []
-  const ssoNext = sameSitePath(next)
+  const ssoNext = sameSitePath(next) ?? '/console'
   const alternatives = (passkeysOn && supported) || sso.length > 0
   const pair = sso.length === 2
   const codeTab = tab === 'code'

@@ -1,10 +1,6 @@
 import { FullPageSkeleton } from '@/components/shell'
 
 /**
- * "/" is both the landing page and the console's entry: a visitor stays, a signed-in user is sent
- * on, and only the session check can tell which. A skeleton for either would be wrong half the
- * time and flip to the other, so "/" loads on the plain page background instead.
- *
  * `pnpm build` prerenders "/" into the shell every route serves on a hard load, so that shell
  * carries the console skeleton too. This runs before the first paint (an inline script in the
  * root document) and hides the skeleton on "/" only; every console page keeps it.

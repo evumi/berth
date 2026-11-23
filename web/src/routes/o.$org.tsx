@@ -9,7 +9,7 @@ export const Route = createFileRoute('/o/$org')({
     if (!me.orgs.some((m) => m.org.id === params.org)) {
       const first = me.orgs[0]
       if (first) throw redirect({ to: '/o/$org', params: { org: first.org.id } })
-      throw redirect({ to: '/' })
+      throw redirect({ to: '/console' })
     }
   },
   pendingComponent: FullPageSkeleton,

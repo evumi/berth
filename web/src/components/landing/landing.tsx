@@ -17,7 +17,6 @@ import { Closing } from './closing'
 
 const navLink = 'inline-flex min-h-11 items-center rounded-full px-3 text-subtitle no-underline transition-colors duration-100 hover:bg-fill-weak hover:text-title'
 
-/** The public landing page: what the panel serves at / to a signed-out visitor. */
 export default function Landing() {
   const t = useLandingText()
   const lang = useLang()
@@ -47,7 +46,7 @@ export default function Landing() {
               <a className={navLink} href="#commands">{t.navCommands}</a>
               <a className={cn(navLink, 'font-mono text-sm')} href="#llms">llms.txt</a>
               <a className={navLink} href="/docs/cli/install">{t.navDocs}</a>
-              <Link to="/login" className={cn(buttonVariants({ variant: 'secondary', size: 'lg' }), 'ml-2 min-h-11 px-4')}>{t.navConsole}</Link>
+              <Link to="/console" className={cn(buttonVariants({ variant: 'secondary', size: 'lg' }), 'ml-2 min-h-11 px-4')}>{t.navConsole}</Link>
               <a href="#start" className={cn(buttonVariants({ variant: 'primary', size: 'lg' }), 'ml-1 min-h-11 px-[18px] no-underline')}>{t.navInstall}</a>
               <span className="ml-2 flex items-center gap-2">
                 <ThemeToggle className="max-sm:size-11" />

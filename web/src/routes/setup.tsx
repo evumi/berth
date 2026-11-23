@@ -33,7 +33,7 @@ function SetupPage() {
       qc.setQueryData(qk.setup, { needs_setup: false })
       // ensureQueryData in route guards returns stale data, so load the new session now.
       await qc.fetchQuery({ ...q.me(), staleTime: 0 })
-      navigate({ to: '/' })
+      navigate({ to: '/console' })
     },
   })
   const form = useForm({

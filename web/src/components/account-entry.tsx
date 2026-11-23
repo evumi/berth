@@ -33,7 +33,7 @@ export function RegisterPage() {
   const [slug,setSlug] = React.useState('')
   const [password,setPassword] = React.useState(''), [confirm,setConfirm] = React.useState('')
   const register = useMutation({gcTime:0,mutationFn: async () => {
-    await api.register({email,name,org_name:org,org_slug:slug,password}); setPassword('');setConfirm('');qc.clear();await qc.fetchQuery(q.me());await navigate({to:'/'})
+    await api.register({email,name,org_name:org,org_slug:slug,password}); setPassword('');setConfirm('');qc.clear();await qc.fetchQuery(q.me());await navigate({to:'/console'})
   }})
   return <AuthLayout><h1 className="text-3xl font-medium text-title">{a.register}</h1><p className="mt-2 font-desc text-description">{a.registerHint}</p>
     {state.isPending ? <Skeleton className="mt-6 h-40 w-full" /> : state.isError ? <Callout tone="danger" className="mt-6">{errorText(t,state.error)}<Button onClick={() => state.refetch()}>{t.common.retry}</Button></Callout> : !state.data.allow_registration ? <Callout className="mt-6">{a.registrationClosed}</Callout> : <form className="mt-6 space-y-4" onSubmit={(e) => {e.preventDefault();if(password===confirm) register.mutate()}}>

@@ -69,7 +69,7 @@ export function DocsShell() {
             <LangToggle className="max-sm:size-11" />
             <ThemeToggle className="max-sm:size-11" />
             <Button asChild variant="primary" size="md" className="max-sm:h-11">
-              <Link to="/login">{t.console}</Link>
+              <Link to="/console">{t.console}</Link>
             </Button>
             <D.Root open={menu} onOpenChange={setMenu}>
               <D.Trigger asChild>

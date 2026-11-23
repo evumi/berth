@@ -12,7 +12,9 @@ import {
   Cable,
   ChartColumn,
   ChartNoAxesCombined,
+  BookOpen,
   Globe,
+  House,
   LayoutDashboard,
   Rocket,
   Terminal,
@@ -86,6 +88,7 @@ import {
 } from './ui/menu'
 import { Skeleton, toast } from './ui/feedback'
 import { useWorkerText } from './worker/text'
+import { useDocsText } from '@/i18n/docs'
 import { useCliAuthText } from '@/i18n/cli-auth'
 import { useReleaseText } from '@/i18n/release'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
@@ -264,6 +267,7 @@ function ThemeRadios() {
 function UserMenu() {
   const t = useT()
   const c = useCliAuthText()
+  const docsText = useDocsText()
   const me = useMe()
   const { org } = useParams({ strict: false }) as { org?: string }
   const logout = useLogout()
@@ -294,6 +298,13 @@ function UserMenu() {
             </Link>
           </MenuItem>
         )}
+        <MenuItem asChild>
+          <Link to="/docs"><BookOpen />{docsText.docs}</Link>
+        </MenuItem>
+        <MenuItem asChild>
+          <Link to="/"><House />{docsText.home}</Link>
+        </MenuItem>
+        <MenuSeparator />
         <MenuLabel>{t.common.theme}</MenuLabel>
         <ThemeRadios />
         <MenuSeparator />
@@ -987,6 +998,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const [cmd, setCmd] = React.useState(false)
   const [drawer, setDrawer] = React.useState(false)
   const accountText = useCliAuthText()
+  const docsText = useDocsText()
   const locationKey = useRouterState({ select: (s) => s.location.href })
   React.useEffect(() => setDrawer(false), [locationKey])
   const orgTabs = useOrgTabs(org)
@@ -1104,6 +1116,10 @@ export function AppShell({ org, children }: { org: string; children: React.React
                       <span className="flex-1 text-base text-subtitle">{t.common.theme}</span>
                       <ThemeToggle />
                       <LangToggle />
+                    </div>
+                    <div className="flex gap-2">
+                      <Button asChild variant="ghost"><Link to="/docs"><BookOpen />{docsText.docs}</Link></Button>
+                      <Button asChild variant="ghost"><Link to="/"><House />{docsText.home}</Link></Button>
                     </div>
                     <div className="flex min-w-0 items-center gap-2.5">
                       {/* The avatar menu is hidden on phones, so this row is the way to the account page. */}

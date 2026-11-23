@@ -26,6 +26,45 @@ async function expectNoHorizontalOverflow(page: Page) {
   expect(scroll, 'page scrolls sideways').toBeLessThanOrEqual(client)
 }
 
+for (const width of [1440, phone.width]) {
+  test(`public navigation from the signed-in console at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(ORG)
+    const mobile = width === phone.width
+    const publicLink = async (name: string) => {
+      const header = page.getByRole('banner')
+      if (mobile) {
+        await header.getByRole('button', { name: zh.nav.menu }).click()
+        return page.getByRole('dialog').getByRole('link', { name, exact: true })
+      }
+      await header.getByRole('button', { name: new RegExp(zh.nav.account) }).click()
+      return page.getByRole('menuitem', { name, exact: true })
+    }
+
+    await (await publicLink('文档')).click()
+    await expect(page).toHaveURL(/\/docs\/cli\/install$/)
+    await page.getByRole('link', { name: '控制台', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(ORG + '$'))
+
+    await (await publicLink('Berth 首页')).click()
+    await expect(page).toHaveURL(/\/$/)
+    await expect(page.getByRole('navigation', { name: '主导航' })).toBeVisible()
+    await page.reload()
+    await expect(page.getByRole('navigation', { name: '主导航' })).toBeVisible()
+    await page.getByRole('link', { name: '控制台', exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(ORG + '$'))
+  })
+}
+
+test('public navigation for a signed-out visitor and a fresh install', async ({ page }) => {
+  await page.goto('/?mock=loggedout')
+  await expect(page.getByRole('navigation', { name: '主导航' })).toBeVisible()
+  await page.getByRole('link', { name: '控制台', exact: true }).click()
+  await expect(page).toHaveURL(/\/login$/)
+  await page.goto('/?mock=fresh')
+  await expect(page).toHaveURL(/\/setup$/)
+})
+
 test('team settings submenu expands and preserves the selected child', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(`${ORG}/settings`)
