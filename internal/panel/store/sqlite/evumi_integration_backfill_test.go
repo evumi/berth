@@ -11,6 +11,7 @@ import (
 // The backfill is migration 0063. Re-running its SQL on fixture data checks the matching; the
 // migration itself already ran once when openTest created the database.
 func TestEvumiIntegrationBackfill(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	ctx := context.Background()
 	orgs := []store.OrgStore{

@@ -37,6 +37,7 @@ CA_SHA256=''
 INGRESS=0
 DATA_DIR='/var/lib/berth/agent'
 BACKEND_IP=''
+BACKEND_CIDR=''
 PUBLIC_IP=''
 NODE_NAME=''
 CHECK_ONLY=0
@@ -64,6 +65,8 @@ usage: install.sh --panel HOST:PORT --token TOKEN --ca-sha256 FINGERPRINT [optio
   --ingress              this node is an ingress: also run Traefik on ports 80/443
   --data-dir DIR         agent data directory (default /var/lib/berth/agent)
   --backend-ip IP        address container ports publish on (default: mesh IP, else 127.0.0.1)
+  --backend-cidr CIDR    LAN range of the nodes' backend addresses (a cloud VPC's range) that user
+                         containers may not reach; default: the --backend-ip interface's prefix
   --public-ip IP         public IP of this node
   --hostname NAME        node name shown in the panel (default: system hostname)
   --engine ENGINE        container engine: docker (default) or podman (rootful Podman 6.0+,
@@ -217,6 +220,8 @@ while [ $# -gt 0 ]; do
 	--data-dir=*) DATA_DIR=${1#*=}; shift ;;
 	--backend-ip) need_value "$1" $#; BACKEND_IP=$2; shift 2 ;;
 	--backend-ip=*) BACKEND_IP=${1#*=}; shift ;;
+	--backend-cidr) need_value "$1" $#; BACKEND_CIDR=$2; shift 2 ;;
+	--backend-cidr=*) BACKEND_CIDR=${1#*=}; shift ;;
 	--public-ip) need_value "$1" $#; PUBLIC_IP=$2; shift 2 ;;
 	--public-ip=*) PUBLIC_IP=${1#*=}; shift ;;
 	--hostname) need_value "$1" $#; NODE_NAME=$2; shift 2 ;;
@@ -303,6 +308,13 @@ for ip in "$BACKEND_IP" "$PUBLIC_IP"; do
 	*[!0-9A-Fa-f.:]*) die "invalid IP address: $ip" ;;
 	esac
 done
+# Loose on purpose: the agent parses it strictly. This only keeps junk out of the unit file.
+case "$BACKEND_CIDR" in
+'' | off) ;;
+*/*[!0-9]* | */ | -* | *[!0-9A-Fa-f.:/]*) die "--backend-cidr must be an IPv4/IPv6 CIDR (e.g. 10.0.0.0/16) or 'off': $BACKEND_CIDR" ;;
+*:*/* | *.*.*.*/*) ;;
+*) die "--backend-cidr must be an IPv4/IPv6 CIDR (e.g. 10.0.0.0/16) or 'off': $BACKEND_CIDR" ;;
+esac
 case "$NODE_NAME" in
 -* | *[!A-Za-z0-9.-]*) die "--hostname may only contain letters, digits, '.', '-'" ;;
 esac
@@ -318,8 +330,8 @@ if [ "$INSECURE" = 1 ]; then
 fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
-	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\ngvisor=%s\nengine=%s\n' \
-		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME" "$GVISOR" "$ENGINE"
+	printf 'panel=%s\ntoken=%s\nca_sha256=%s\ningress=%s\ndata_dir=%s\nbackend_ip=%s\npublic_ip=%s\nhostname=%s\ngvisor=%s\nengine=%s\nbackend_cidr=%s\n' \
+		"$PANEL" "$TOKEN" "$CA_SHA256" "$INGRESS" "$DATA_DIR" "$BACKEND_IP" "$PUBLIC_IP" "$NODE_NAME" "$GVISOR" "$ENGINE" "$BACKEND_CIDR"
 	exit 0
 fi
 
@@ -370,6 +382,8 @@ if [ "$GVISOR" = 1 ]; then
 	gvisor_setup
 	ensure_engine
 elif [ "$ENGINE" = podman ]; then
+	# A unit left by an earlier run must not keep serving runsc once gVisor is declined.
+	gv_runsc_unit_remove
 	echo "berth install: skipping gVisor (--no-gvisor): user containers use Podman's default runtime (crun or runc)"
 else
 	echo "berth install: skipping gVisor (--no-gvisor): user containers use Docker's default runtime (runc)"
@@ -419,6 +433,9 @@ fi
 if [ -n "$BACKEND_IP" ]; then
 	set -- "$@" --backend-ip "$BACKEND_IP"
 fi
+if [ -n "$BACKEND_CIDR" ]; then
+	set -- "$@" --backend-cidr "$BACKEND_CIDR"
+fi
 if [ -n "$PUBLIC_IP" ]; then
 	set -- "$@" --public-ip "$PUBLIC_IP"
 fi
@@ -446,11 +463,16 @@ mkdir -p "$(dirname "$UNIT")"
 	echo "WantedBy=multi-user.target"
 } >"$DP_UNIT.new"
 mv -f "$DP_UNIT.new" "$DP_UNIT"
+# Wants, not Requires: the agent starts without the gVisor service.
+AGENT_EXTRA=''
+if [ "$ENGINE" = podman ] && [ -e "$ROOT/etc/systemd/system/berth-podman-runsc.service" ]; then
+	AGENT_EXTRA=' berth-podman-runsc.service'
+fi
 {
 	echo "[Unit]"
 	echo "Description=Berth node agent"
-	echo "After=network-online.target $ENGINE_UNIT tailscaled.service"
-	echo "Wants=network-online.target $ENGINE_UNIT berth-dataplane.service"
+	echo "After=network-online.target $ENGINE_UNIT tailscaled.service$AGENT_EXTRA"
+	echo "Wants=network-online.target $ENGINE_UNIT berth-dataplane.service$AGENT_EXTRA"
 	echo ""
 	echo "[Service]"
 	echo "ExecStart=/usr/local/bin/berth-agent $*"

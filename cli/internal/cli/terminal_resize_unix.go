@@ -5,6 +5,7 @@ package cli
 import (
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 )
 
@@ -22,5 +23,7 @@ func watchTerminalResize(notify func()) func() {
 			}
 		}
 	}()
-	return func() { signal.Stop(signals); close(done) }
+	// Idempotent: a failed session restores the terminal before its deferred restore runs.
+	var once sync.Once
+	return func() { once.Do(func() { signal.Stop(signals); close(done) }) }
 }

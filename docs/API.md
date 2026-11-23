@@ -34,7 +34,8 @@ cannot be established.
   message), `durability_unknown` 503 (a queue/alarm mutation may have applied, but local AOF
   persistence was not confirmed; carries `x-should-retry: false`, see Queues and alarms),
   `storage_unreachable` 422 (backup target endpoint refused or not reachable; no
-  network details, see Backups), `no_provider_for_zone` 422 and `ambiguous_provider` 422 (with
+  network details, see Backups), `pitr_unsupported` / `pitr_not_enabled` / `pitr_out_of_range` /
+  `pitr_unavailable` / `pitr_window` 422 (point-in-time recovery, see Backups), `no_provider_for_zone` 422 and `ambiguous_provider` 422 (with
   `candidates: [provider_id]`; automatic DNS provider matching, see Organization HTTPS
   certificates), `shared_name_not_owned` 422 (a shared platform DNS provider used for a name
   outside the organization's own domains, same section), `provider_in_use` 409 and
@@ -1482,7 +1483,7 @@ An interactive shell in a running instance's container (ARCHITECTURE §13).
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, created_at, member?, role?}` |
+| GET | `/orgs/{org}/services/{service}/instances?environment=` | running instances (`starting`, `healthy`, `draining`) of the service in the environment (default production), newest first: `{id, deployment_id, node_id, node_name, node_online, state, routed?, created_at, member?, role?}`; `routed` (a boolean, present only for instances with a backend address; absent for background services) is `true` when the instance has routing weight and `false` when it is withdrawn from traffic, whatever its `state`: a `healthy` instance whose container exited after a node reboot, or was stopped outside Berth, shows `routed: false` |
 | GET (WebSocket) | `/orgs/{org}/instances/{instance}/terminal?csrf=&cols=80&rows=24&shell=` | see below |
 
 **Permission.** Owners; members only when the org's `terminal_for_members` is true (default
@@ -1547,7 +1548,7 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | GET | `/nodes/{node}/metrics?since=` | admin: `{points: [node memory]}` oldest first, one per minute; `since` (RFC 3339) defaults to 1 h ago and is clamped to 7 days back; 422 `field: since` when it does not parse, 404 for an unknown node |
 | GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
-| PATCH | `/nodes/{node}` | admin: any of `{region, public_address, worker, builder, cordoned}`. `region`: lowercase label such as `hk` or `us-west` (`""` clears; audited `node.region`), used by geographic routing and service deployment regions; changing it moves nothing, the next placement uses it; (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. Agents never write these. Returns the node |
+| PATCH | `/nodes/{node}` | admin: any of `{region, public_address, worker, builder, cordoned}`. `region`: lowercase label such as `hk` or `us-west` (`""` clears; audited `node.region`), used by geographic routing and service deployment regions; changing it moves nothing, the next placement uses it; (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. `database_ingress`: authorizes the node to host database external ingress listeners (multi-ingress mode, ARCHITECTURE §14); withdrawing it closes the node's listeners at once; audited `node.database_ingress`. Agents never write these. Returns the node |
 | POST | `/nodes/{node}/drain` | admin: cordons the node, then queues a move (a `config` redeploy of the live image when it is in the registry) of every stateless service with an instance there. → `{moved: [item], blocked: [item]}`, item `{org_id, service_id, service_name, environment_id, reason?}`; `reason` of a blocked one is `volumes` (node-local data) or `external_access` (the database's external port is reserved there); they stay until their data is moved. Audited as `node.drain` (meta: counts). 503 without an orchestrator |
 | GET | `/nodes/panel-move` | admin → `{move, role, nodes: [{id, name, connected, knows_new_panel, endpoints_supported, epoch_supported}], standby, target_step, target_error, registry, headscale, blockers, warnings}`; `move.headscale` names the Headscale container the move takes along (absent: Headscale is not moved) and `headscale_down` is set while a switch that did not happen left Headscale stopped on the panel's machine and the panel is starting it again; `headscale: {state, error}` is the destination's side of it (`image`, `ready`, `installing`, `running`, `failed`); `target_step` is the destination node's own progress (`config`, `standby`, `waiting`, `restore`, `active`, `failed`), `warnings` what does not move with the panel; `move` is null without one. `role` is `source` on the panel being left and `destination` on the one restored from the move |
 | POST | `/nodes/panel-move` | admin: `{node_id}` → 201 `{move}`. Prepares a move of the panel to that node: adds the new panel's gRPC address to the nodes' endpoint lists and its HTTP origin to the relays' backends, takes a preparatory snapshot and has the node's agent set the node up (the move's token goes to the agent over its stream and is in no API answer). 409 with the reason: a move exists, the node is offline, is the panel's own machine, has no mesh address, is another architecture, its agent is too old or could not start, Headscale's image could not be saved, or the mesh's names are passed through the control node's ingress and the node is not an ingress node |
@@ -2163,6 +2164,12 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 | PUT | `/orgs/{org}/backup-target` | owner: `{endpoint, region?, bucket, prefix?, access_key, secret_key, retention_days?}` → `{endpoint, region, bucket, prefix, access_key, secret_key_last4, retention_days, updated_at}`. `secret_key` is write-only (sealed with the org key); omit it to keep the stored one. `endpoint` must be https (http only with `--backup-allow-http`) and must not resolve to a loopback, private (RFC 1918, ULA), CGNAT/mesh (`100.64.0.0/10`), link-local/metadata or panel-host address (allowed only with `--backup-allow-private`, for development); otherwise 422 `storage_unreachable` "backup storage is not reachable" with `field: endpoint`, details in the panel log. `retention_days` default 14 |
 | GET | `/orgs/{org}/backup-target` | the same view, 404 when none |
 | DELETE | `/orgs/{org}/backup-target` | owner |
+| GET | `/orgs/{org}/services/{service}/pitr?environment=` | viewer, PostgreSQL databases (other kinds 422 `pitr_unsupported`; production only): `{service_id, environment_id, enabled, window_days, status: disabled\|starting\|streaming\|retrying, status_detail?, lag_bytes, lag_seconds, recoverable_until \| null, ranges: [{from, to}], gaps: [{id, timeline, from_lsn, to_lsn, from, to, reason: slot_lost\|wal_removed, detected_at}], storage_bytes, reported_at \| null, bases: [{id, status: running\|succeeded\|failed\|expired, trigger: enable\|scheduled\|manual\|gap, object_key, size_bytes, start_lsn, end_lsn, timeline, server_version, started_at, finished_at, error?}], restores: [{id, source_service_id, new_service_id, target_time, status, replayed_until \| null, error?, created_at, finished_at \| null}]}`. `ranges` are the times a restore can target (merged; a gap splits them), `recoverable_until` the newest one. Never carries a credential |
+| PUT | `/orgs/{org}/services/{service}/pitr` | owner: `{window_days?}` (1 to `--pitr-max-window-days`, default 7 and 30) → the view (`enabled: true`). Starts the WAL archiver on the primary's node, waits up to 20 s for it to stream, then queues the first base backup. Enabling again only changes the window. 422 `pitr_unavailable` (the database is not running, the agent is older, the primary runs without `max_slot_wal_keep_size`, or its login fails; the message says which), `pitr_window`, and the backup-target errors (`configure a backup target first`) |
+| DELETE | `/orgs/{org}/services/{service}/pitr` | owner: stops the archiver and drops its replication slot (so the database stops holding WAL for it) → the view (`enabled: false`). The archive in the bucket is kept, nothing is deleted |
+| POST | `/orgs/{org}/services/{service}/pitr/base-backups` | member: a base backup now → 201 `{id, status: running, trigger: manual, object_key, started_at}`; 409 while one runs |
+| POST | `/orgs/{org}/services/{service}/pitr/restore` | owner: `{target_time (RFC 3339), name?, environment_id?}` → 202 `{id, source_service_id, new_service_id, target_time, status: preparing, ...}`. Creates a NEW database service (same version, size and role/database names, a new password, one member) and restores into it; the source is never touched. 422 `pitr_out_of_range` (the message lists the ranges), `pitr_not_enabled`, `pitr_unavailable`; 409 while a restore of this database runs or the name is taken |
+| GET | `/orgs/{org}/services/{service}/pitr/restores/{restore}` | viewer: the restore with its progress; ids of other services or orgs are 404 |
 
 ### Database imports
 
@@ -2266,7 +2273,9 @@ production instance, not to the service config, and a change may recreate the da
 | POST | `/orgs/{org}/services/{service}/connection/reveal?environment=` | member (viewers 403; CSRF applies); database services only (422 otherwise); default production. The one place a variable value is returned (AGENTS.md rule 3). Below |
 | PUT | `/orgs/{org}/services/{service}/external-access` | member: `{enabled, port?, allow_cidrs?, tls_issuer?}` (`tls` optional, only `true`) → 200 below; database services only (422). Enabling it (or moving its node) while the database runs outside the service's non-empty `deployment_regions` → 409 `data_migration_required` with an `external_access` conflict and nothing saved: deploy first so the database moves into its regions |
 | GET | `/orgs/{org}/services/{service}/external-access/ca.pem` | member: public database TLS certificate as PEM, audited, no-store; 404 until issued (`self_signed`), or 404 `publicly_trusted` for `tls_issuer: "platform"` (its certificate chains to a public root; there is nothing to pin) |
-| POST | `/orgs/{org}/services/{service}/external-access/dns-check` | member: no body → `{host, expected: [ip], actual: [ip], ok}`. `tls_issuer: "platform"` only (422 otherwise); resolves the platform hostname and the database's own node (not an ingress node) and reports whether they overlap |
+| GET | `/orgs/{org}/services/{service}/external-access/ingress` | member: the optional multi-ingress mode (below) → `{enabled, port, nodes: [{node_id, name, region, host, state, reason, ready, checked_at, serving_since}], available: [{node_id, name, region, host}]}`. `nodes` are the selected ingress nodes in preference order (`state`: `serving`, `listening`, `withheld`, `closed`, `pending`, `unavailable` or `off` while the mode is off); `available` are the nodes a platform admin authorized, without the database's own node; a listed node the database has since moved onto stays in `nodes` with `state: "unavailable"`, `reason: "database_node"` |
+| PUT | `/orgs/{org}/services/{service}/external-access/ingress` | member: `{enabled, nodes?}` → `{ingress, warnings}` (the GET view). Needs external access enabled with `tls_issuer: "platform"` (409 otherwise), PostgreSQL or Redis (422), 1-8 `nodes` when enabling, each authorized by a platform admin (`database_ingress`), existing, not the database's own node, and able to enforce a non-empty allowlist (422/409). The database's external port must be free on every selected node (409, naming nobody else). Never queues a deployment: no container, member or volume changes. Turning it off keeps the node list. Audited `database.external_ingress` |
+| POST | `/orgs/{org}/services/{service}/external-access/dns-check` | member: no body → `{host, expected: [ip], actual: [ip], ok}`. `tls_issuer: "platform"` only (422 otherwise); resolves the platform hostname and the database's own node (not an ingress node) and reports whether they overlap; with multi-ingress on, also the ingress nodes that are confirmed serving |
 
 `GET .../connection`:
 
@@ -2351,6 +2360,24 @@ Service overview and project/service cards expose visit links only for a live de
   panel's host and every online worker's, so a certificate pinned before the first deployment
   stays valid wherever the database lands; the placement reissues only for a host it does not
   cover and says so in the deployment log.
+
+`PUT .../external-access/ingress` (optional multi-ingress mode, ARCHITECTURE §14 "Multi-ingress"):
+
+- Off by default; a database without it behaves exactly as before. With it on, the selected ingress
+  nodes also listen on the database's external port (the same port, allowlist and platform
+  certificate) and forward over the private network to the database, which keeps its own node's
+  listener. The database's container, members and volumes are not touched.
+- `tls_issuer` cannot be switched away from `"platform"` while it is on (409: turn multi-ingress
+  off first). A database that is moved or whose port changes keeps its ingress nodes: the port is
+  checked on all of them (409 `field: port`).
+- DNS: the host keeps one A record. It points at the first selected node, in the order sent, that
+  the node's agent reports as listening with its end-to-end check passing (TLS with the right
+  certificate, the protocol's own negotiation, and a connection through to the database); with
+  none, at the database's own node as before. This is a preference with failover, not load
+  balancing: a client resolving the name before a change keeps the old node until its TTL (60 s)
+  expires, which is why a deselected node keeps listening for 3 minutes.
+- `ready` in the view is exactly that confirmation (a fresh report of the set last sent, `serving`
+  for at least 20 s).
 
 `PUT .../external-access` body and rules:
 
@@ -2546,6 +2573,39 @@ A failed backup sends a `backup.failed` notification. Restore is manual:
 | redis | stop the service, put the gunzipped file into the `data` volume as `dump.rdb` (with `appendonly` off for that start), start it |
 | mongodb | `gunzip backup.archive.gz`, `docker cp` it into the container, `mongorestore --archive=<file> --drop -u root --authenticationDatabase admin` |
 | libsql | into an empty database (a new libSQL service, or after dropping the tables), as one Hrana `sequence`: `gunzip -c backup.sql.gz \| jq -Rs '{requests: [{type: "sequence", sql: .}, {type: "close"}]}' \| curl -fsS -H "Authorization: Bearer $LIBSQL_AUTH_TOKEN" --data-binary @- "$LIBSQL_URL/v2/pipeline"` (the URL and token of that database, from a linked service) |
+
+**Point-in-time recovery (PostgreSQL).** Design: docs/proposals/database-pitr.md; the
+mechanism: ARCHITECTURE "Database point-in-time recovery". The operator workflow:
+
+1. `PUT /orgs/{org}/backup-target` (once per org: PITR stores its archive in the same bucket,
+   under `<org>/<service>/<environment>/pitr/`).
+2. `PUT /orgs/{org}/services/{service}/pitr` `{"window_days": 7}`. The view turns `streaming`;
+   the first base backup is `bases[0]` (`running`, then `succeeded`). From the end of that
+   backup on, `ranges` has a range that reaches up to `recoverable_until` (one to two minutes behind now: the archiver uploads the unfinished segment every 60 s and reports every 60 s; 90-150 s measured on real hosts).
+3. Later, after a bad migration: `POST .../pitr/restore` `{"target_time": "2026-11-24T03:34:56Z",
+   "name": "shop-db-before-bug"}`. Poll `GET .../pitr/restores/{id}`: `preparing` (the node builds
+   the volume from the base backup and WAL in the bucket), `deploying`, `replaying` (with
+   `replayed_until`), `finalizing`, then `succeeded`. The new database is an ordinary service of
+   the project: read its connection from `GET .../services/{new_service_id}/connection`,
+   check the data, then point the application at it (link it, or change the variables) and delete
+   the old one yourself when you are sure. A failed restore keeps its new service (its logs are
+   the evidence) and says why; delete it and try again.
+
+Details. The archive is continuous WAL (16 MB segments, the unfinished one every 60 s) plus a
+base backup per day (`pg_basebackup`, tar, in the database container; on a replica when there
+is one). `window_days` is how far back a restore can reach: retention keeps the newest base
+backup that started before the window opens and everything after it. A **gap** (the archiver
+was down longer than the primary may keep WAL, `max_slot_wal_keep_size` 4 GB; a failover onto a
+server that no longer has the WAL) makes the times inside it unrestorable; the next base
+backup, taken at once, starts the next range, and the database owner is notified
+(`database.pitr_lag`, as is an archive that lags 15 minutes or stops reporting; it resolves
+when the archive is healthy again). The roles other than the service's own keep the source's
+passwords in the restored database; it is a copy, reachable only through the new service.
+Restore reads all WAL stored since the base backup it starts from, so a restore takes about
+the time to download one day of WAL. Only production environments, and only PostgreSQL
+15 to 18 on the platform image (the image needs `pg_basebackup`), are covered; MySQL and MongoDB
+are not (see the proposal). Backups and the archive are not encrypted (a separate item).
+Audit actions: `database.pitr.enable`, `.disable`, `.base_backup`, `.restore`.
 
 **Control-plane recovery.** The operator CLI can create and restore encrypted archives of
 the panel database, master key, CA and other allowed recovery material, with optional

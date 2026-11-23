@@ -100,6 +100,7 @@ type Manager struct {
 	clock  presence.Clock // shared with the HTTP routes: who still serves while disconnected
 
 	trigger chan struct{}
+	hooks   []func() // OnTrigger
 
 	// planning serializes "load the table, assign versions", so a later snapshot always gets
 	// the higher version (agents drop older ones). Pushes run outside it, one at a time per
@@ -217,13 +218,21 @@ func New(st store.Store, sender Sender, nodes Connected, cfg Config) *Manager {
 	return m
 }
 
-// Trigger asks for a sync soon (debounced). It never blocks.
+// Trigger asks for a sync soon (debounced). It never blocks. Hooks (OnTrigger) are told too:
+// whatever moves a route (a switch, a drain, a primary change) also moves the database ingress
+// backends, which are computed from the same instances.
 func (m *Manager) Trigger() {
 	select {
 	case m.trigger <- struct{}{}:
 	default:
 	}
+	for _, f := range m.hooks {
+		f()
+	}
 }
+
+// OnTrigger registers f to run (without blocking) on every Trigger. Call before Run.
+func (m *Manager) OnTrigger(f func()) { m.hooks = append(m.hooks, f) }
 
 // NodeConnected forgets what the node was sent (its agent may have restarted) and syncs.
 func (m *Manager) NodeConnected(nodeID string) {

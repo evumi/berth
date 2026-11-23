@@ -45,6 +45,15 @@ func buildData(t *testing.T, db *DB, g *graph) *dataFixture {
 	must(t, os.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: f.db.ID, Enabled: true, Port: port,
 		AllowCIDRs: []string{"203.0.113.0/24"}, NodeID: "node_shared"}))
 	must(t, os.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: g.instance.ID, NodeID: "nod_x", Port: port + 100, ContainerPort: 80}))
+	if g.org.Slug == "alpha" {
+		// A runs its database in multi-ingress mode on a real ingress node (the table has a
+		// foreign key); the same port on that node must stay A's.
+		ing := &core.Node{ID: "nod_ingress", Name: "ingress-1", Status: core.NodeOnline, BackendIP: "127.0.0.1"}
+		must(t, db.System().UpsertNode(ctx, ing))
+		must(t, os.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: f.db.ID, Enabled: true, Port: port, MultiIngress: true,
+			AllowCIDRs: []string{"203.0.113.0/24"}, NodeID: "node_shared"}))
+		must(t, os.SetExternalIngressNodes(ctx, f.db.ID, []string{"nod_ingress"}))
+	}
 	must(t, os.PutDatabaseKey(ctx, &store.DatabaseKey{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, PublicKey: "pub-" + g.org.Slug,
 		KeyCipher: []byte("c-" + g.org.Slug), KeyNonce: []byte("n")}))
 	return f
@@ -180,6 +189,34 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 				t.Fatalf("want conflict, got %v", err)
 			}
 		},
+		"ExternalIngressNodes": func(t *testing.T) {
+			_, err := sb.ExternalIngressNodes(ctx, fa.db.ID)
+			notFound(t, err)
+			own, err := sb.ExternalIngressNodes(ctx, fb.db.ID)
+			must(t, err)
+			if len(own) != 0 {
+				t.Fatalf("B's own ingress nodes: %v", own)
+			}
+		},
+		"SetExternalIngressNodes": func(t *testing.T) {
+			notFound(t, sb.SetExternalIngressNodes(ctx, fa.db.ID, []string{"nod_ingress"}))
+			// B takes A's port on A's ingress node: B only learns "conflict", whichever way it asks.
+			orig, err := sb.ExternalAccess(ctx, fb.db.ID)
+			must(t, err)
+			defer func() { must(t, sb.SetExternalAccess(ctx, orig)) }()
+			err = sb.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: fb.db.ID, Enabled: true, Port: 20001, NodeID: "nod_ingress"})
+			if !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("B pinned on A's ingress node and port: %v", err)
+			}
+			must(t, sb.SetExternalAccess(ctx, &store.ExternalAccess{ServiceID: fb.db.ID, Enabled: true, Port: 20001, MultiIngress: true, NodeID: "node_other"}))
+			err = sb.SetExternalIngressNodes(ctx, fb.db.ID, []string{"nod_ingress"})
+			if !errors.Is(err, core.ErrConflict) {
+				t.Fatalf("B listening on A's ingress node and port: %v", err)
+			}
+			if used, err := db.System().ExternalPortsInUse(ctx, "nod_ingress", fb.db.ID); err != nil || len(used) != 1 || used[0] != 20001 {
+				t.Fatalf("ports in use on the ingress node: %v %v", used, err)
+			}
+		},
 		"HoldExternalPort": func(t *testing.T) {
 			notFound(t, sb.HoldExternalPort(ctx, &store.ExternalHold{InstanceID: a.instance.ID, NodeID: "nod_x", Port: 20199, ContainerPort: 80}))
 		},
@@ -260,6 +297,12 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 		}
 		if hs, err := sa.ExternalHolds(ctx, a.service.ID); err != nil || len(hs) != 1 || hs[0].Port != 20101 || hs[0].NodeID != "nod_x" {
 			t.Errorf("A's holds changed: %+v %v", hs, err)
+		}
+		if ns, err := sa.ExternalIngressNodes(ctx, fa.db.ID); err != nil || len(ns) != 1 || ns[0] != "nod_ingress" {
+			t.Errorf("A's ingress nodes changed: %v %v", ns, err)
+		}
+		if ts, err := db.System().ExternalIngressTargets(ctx); err != nil || len(ts) != 1 || ts[0].OrgID != a.org.ID {
+			t.Errorf("ingress targets: %+v %v", ts, err)
 		}
 		dk, err := sa.DatabaseKey(ctx, fa.db.ID, a.prod.ID)
 		must(t, err)

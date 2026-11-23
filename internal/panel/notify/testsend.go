@@ -100,6 +100,8 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		e.Node = "node-example"
 	case BackupFailed:
 		e.Service, e.Detail = "example-db", "pg_dump exited with status 1."
+	case PitrLag:
+		e.Service, e.Detail = "example-db", "the newest recoverable time is 20m0s old"
 	case ContainerCrashLoop:
 		e.Count, e.Value, e.Threshold = 6, 6, 5
 		if resolved {

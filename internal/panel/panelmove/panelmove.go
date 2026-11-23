@@ -179,7 +179,10 @@ type HeadscaleMover interface {
 // Config wires a Manager.
 type Config struct {
 	DataDir string
-	Version string
+	// Unsupported, when set, is why Start refuses (the panel's state is not a berth.db file the
+	// snapshots can carry, as with PostgreSQL).
+	Unsupported string
+	Version     string
 	// Epoch is this panel's epoch (disaster.Epoch).
 	Epoch     uint64
 	Settings  settings
@@ -308,6 +311,9 @@ func (m *Manager) role(s *State) string {
 // needs, shown once. Errors: core.ErrNotFound for an unknown node, core.ErrConflict when a move
 // exists or the node cannot be a panel.
 func (m *Manager) Start(ctx context.Context, nodeID, by string) (*State, string, error) {
+	if m.cfg.Unsupported != "" {
+		return nil, "", fmt.Errorf("%s: %w", m.cfg.Unsupported, core.ErrConflict)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if cur, err := m.load(ctx); err != nil {
@@ -465,6 +471,10 @@ func (m *Manager) status(ctx context.Context) (*Status, error) {
 	out := &Status{Move: s, Nodes: []NodeStatus{}, Blockers: []string{}, Warnings: []string{}}
 	if m.cfg.Warnings != nil && (s == nil || m.role(s) == "source") {
 		out.Warnings = append(out.Warnings, m.cfg.Warnings(ctx, s)...)
+	}
+	if m.cfg.Unsupported != "" && s == nil {
+		// Shown before the admin picks a target, not only as Start's refusal.
+		out.Blockers = append(out.Blockers, m.cfg.Unsupported)
 	}
 	if m.cfg.MoveBlockers != nil && (s == nil || (m.role(s) == "source" && s.Phase == PhasePrepared)) {
 		out.Blockers = append(out.Blockers, m.cfg.MoveBlockers(ctx, s)...)

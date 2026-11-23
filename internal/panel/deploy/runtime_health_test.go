@@ -71,12 +71,15 @@ func TestRuntimeHealthVerifiesRestartBeforeRestoringTraffic(t *testing.T) {
 func TestRuntimeHealthUnknownAndStoppedAreNotRestarted(t *testing.T) {
 	e := newTestEnv(t, 1)
 	_, d, inst := liveOne(t, e, "svc_unknown", nil)
-	calls := 0
+	calls, restarts := 0, 0
 	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
 		if m.GetRecoverContainer() == nil {
 			return nil, nil, false
 		}
 		calls++
+		if !m.GetRecoverContainer().GetInspectOnly() {
+			restarts++
+		}
 		return nil, errors.New("agent disconnected"), true
 	})
 	e.o.checkRuntimeHealth(context.Background(), inst)
@@ -85,13 +88,59 @@ func TestRuntimeHealthUnknownAndStoppedAreNotRestarted(t *testing.T) {
 	}
 	e.o.stoppedOutside(inst.NodeID, inst.ID, inst.ContainerID)
 	e.o.checkRuntimeHealth(context.Background(), inst)
-	if calls != 1 {
-		t.Fatal("explicitly stopped container was probed/restarted")
+	if calls != 2 || restarts != 0 {
+		t.Fatalf("explicitly stopped container: %d probes, %d restarts; want one inspect-only probe", calls, restarts)
 	}
 	e.o.cancelRecovery(inst.NodeID, inst.ID, inst.ContainerID)
 	e.o.checkRuntimeHealth(context.Background(), inst)
-	if calls != 2 {
+	if calls != 3 || restarts != 0 {
 		t.Fatal("explicit start did not re-enable monitoring")
+	}
+}
+
+// An instance stopped outside Berth (docker stop, podman stop) loses its traffic but is never
+// started again; once its operator starts it and it is healthy, its traffic comes back.
+func TestRuntimeHealthWithdrawsStoppedInstance(t *testing.T) {
+	e := newTestEnv(t, 1)
+	_, d, inst := liveOne(t, e, "svc_stopped", func(s *core.Service) { s.Replicas = 2 })
+	healthy, restarts := false, 0
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		rc := m.GetRecoverContainer()
+		if rc == nil {
+			return nil, nil, false
+		}
+		if !rc.InspectOnly {
+			restarts++
+		}
+		outcome := "exited"
+		if healthy {
+			outcome = "healthy"
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: &agentpb.RecoverContainerResult{Outcome: outcome}}}, nil, true
+	})
+	weight := func() int {
+		for _, x := range e.instances(d.ID) {
+			if x.ID == inst.ID {
+				return x.Weight
+			}
+		}
+		t.Fatal("instance gone")
+		return 0
+	}
+	e.o.stoppedOutside(inst.NodeID, inst.ID, inst.ContainerID)
+	e.o.checkRuntimeHealth(context.Background(), inst)
+	e.o.bg.Wait()
+	if weight() != 0 || restarts != 0 {
+		t.Fatalf("stopped instance: weight %d, restarts %d; want withdrawn, not restarted", weight(), restarts)
+	}
+	e.o.cancelRecovery(inst.NodeID, inst.ID, inst.ContainerID) // the operator's start
+	healthy = true
+	cur := inst
+	cur.Weight = 0
+	e.o.checkRuntimeHealth(context.Background(), cur)
+	e.o.bg.Wait()
+	if weight() == 0 || restarts != 0 {
+		t.Fatalf("started again: weight %d, restarts %d; want traffic back", weight(), restarts)
 	}
 }
 

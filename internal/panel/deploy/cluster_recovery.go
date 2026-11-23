@@ -42,6 +42,19 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 				c.r.event(ctx, "", fmt.Sprintf("An interrupted switchover to database member %d is abandoned; member %d stays the primary.", o, c.primary()))
 				continue
 			}
+			if c.kind == "postgres" && o != c.primary() && c.neverPromoted(ctx, o) {
+				// The claim predates the fence (a fence that failed before Berth withdrew claims
+				// on failure): drop it and lift whatever part of the fence took hold.
+				c.members[o].PromotionPending = false
+				if err := c.r.os.PutDBMember(ctx, c.members[o]); err != nil {
+					return err
+				}
+				if _, err := c.control(ctx, c.inst[c.primary()], "unfence", "", ""); err != nil {
+					return fmt.Errorf("unfence member %d after the interrupted switchover: %w", c.primary(), err)
+				}
+				c.r.event(ctx, "", fmt.Sprintf("An interrupted switchover never promoted database member %d (it still replicates); member %d stays the primary.", o, c.primary()))
+				continue
+			}
 			if err := c.finishPromotion(ctx, o, nil); err != nil {
 				return err
 			}
@@ -133,4 +146,20 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 		return errors.New("no primary member to recover")
 	}
 	return c.startMember(ctx, p, false)
+}
+
+// neverPromoted reports whether a Postgres switchover to member o provably stopped before its
+// promote: the promote is sent only after the old primary is stopped, so a recorded primary
+// that still answers as the primary, beside a target that still replicates, was never replaced.
+// A lost promote reply leaves the old primary stopped and stays unresolved.
+func (c *cluster) neverPromoted(ctx context.Context, o int) bool {
+	p := c.primary()
+	if p < 0 || c.inst[p] == nil || c.inst[o] == nil {
+		return false
+	}
+	if st, err := c.status(ctx, o); err != nil || st.GetRole() != "replica" {
+		return false
+	}
+	st, err := c.status(ctx, p)
+	return err == nil && st.GetRole() == "primary"
 }

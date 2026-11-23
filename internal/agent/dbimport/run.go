@@ -17,6 +17,7 @@ import (
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/dbdump"
@@ -447,8 +448,9 @@ func (r *Runner) copyFile(ctx context.Context, containerID, path string, body []
 	if err := tw.Close(); err != nil {
 		return err
 	}
-	_, err := r.Docker.CopyToContainer(ctx, containerID, client.CopyToContainerOptions{DestinationPath: path[:strings.LastIndex(path, "/")], Content: &buf})
-	return err
+	// Through exec, not the archive API: under gVisor a /tmp file copied in that way is not
+	// visible inside the container (docker.ExecWriteTar).
+	return docker.ExecWriteTar(ctx, r.Docker, containerID, path[:strings.LastIndex(path, "/")], &buf)
 }
 
 func (r *Runner) removeFile(ctx context.Context, containerID, path string) {

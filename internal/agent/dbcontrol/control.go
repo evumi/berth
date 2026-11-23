@@ -322,21 +322,40 @@ sleep 1`}, timeout: 5 * time.Second}
 \if :SHELL_ERROR
 SELECT 1/0;
 \endif
+-- A backend applies a reload between statements, never inside one: the reload and the wait
+-- for it are separate statements, checked here rather than in a single DO block.
+SELECT pg_conf_load_time() AS berth_before \gset
+SELECT pg_reload_conf();
+SELECT pg_sleep(0.1);
+SELECT pg_conf_load_time() > :'berth_before' AS berth_reloaded \gset
+\if :berth_reloaded
+\else
+SELECT pg_sleep(0.5);
+SELECT pg_conf_load_time() > :'berth_before' AS berth_reloaded \gset
+\endif
+\if :berth_reloaded
+\else
+SELECT pg_sleep(2);
+SELECT pg_conf_load_time() > :'berth_before' AS berth_reloaded \gset
+\endif
+\if :berth_reloaded
+\else
+\echo 'configuration reload timed out'
+SELECT 1/0;
+\endif
+-- Other client sessions are listed first and terminated one by one: in a single WHERE the
+-- planner may call pg_terminate_backend before the clause that spares this session.
 DO $fence$
-DECLARE loaded timestamptz := pg_conf_load_time(); attempts int := 0;
+DECLARE p int;
 BEGIN
-  PERFORM pg_reload_conf();
-  WHILE pg_conf_load_time() <= loaded LOOP
-    PERFORM pg_sleep(0.05);
-    attempts := attempts + 1;
-    IF attempts >= 100 THEN RAISE EXCEPTION 'configuration reload timed out'; END IF;
-  END LOOP;
   IF EXISTS (SELECT 1 FROM pg_hba_file_rules WHERE error IS NOT NULL) THEN
     RAISE EXCEPTION 'invalid client authentication rules';
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND NOT pg_terminate_backend(pid, 5000)) THEN
-    RAISE EXCEPTION 'client termination failed';
-  END IF;
+  FOR p IN SELECT pid FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() LOOP
+    IF NOT pg_terminate_backend(p, 5000) AND EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = p) THEN
+      RAISE EXCEPTION 'client termination failed';
+    END IF;
+  END LOOP;
 END $fence$;
 CHECKPOINT;
 `+pgStatusSQL, 60*time.Second)
@@ -713,7 +732,10 @@ func parseRedisInfo(out []byte) (*agentpb.DatabaseControlResult, error) {
 // mongosh from its environment) and connect directly to the local member.
 const mongoConnect = `const c=new Mongo("mongodb://127.0.0.1:27017/?directConnection=true&serverSelectionTimeoutMS=3000&connectTimeoutMS=3000");const a=c.getDB("admin");a.auth(process.env.MONGO_INITDB_ROOT_USERNAME,process.env.MONGO_INITDB_ROOT_PASSWORD);`
 
-const mongoStatus = `function status(){const s=a.runCommand({replSetGetStatus:1});if(!s.ok)return{role:"uninitialized"};const me=s.members.find(m=>m.self);const pr=s.members.find(m=>m.state===1);let lag=0;if(pr&&me&&me.state!==1)lag=Math.max(0,Math.round((pr.optimeDate-me.optimeDate)/1000));return{role:me.state===1?"primary":"replica",ready:me.state===1||me.state===2,lag:lag,position:String(me.optime.ts)};}`
+// mongosh 2 throws a failed command (replSetGetStatus on a member without a config, code 94)
+// instead of returning ok:0, and its async rewriting lets no try/catch see it: hello, which
+// never fails, says whether the member has a config (setName).
+const mongoStatus = `function status(){if(!a.runCommand({hello:1}).setName)return{role:"uninitialized"};const s=a.runCommand({replSetGetStatus:1});const me=s.members.find(m=>m.self);const pr=s.members.find(m=>m.state===1);let lag=0;if(pr&&me&&me.state!==1)lag=Math.max(0,Math.round((pr.optimeDate-me.optimeDate)/1000));return{role:me.state===1?"primary":"replica",ready:me.state===1||me.state===2,lag:lag,position:String(me.optime.ts)};}`
 
 const mongoWaitPrimary = `function waitPrimary(){for(let i=0;i<150;i++){if(a.runCommand({hello:1}).isWritablePrimary)return;sleep(200);}throw new Error("not primary");}`
 
@@ -723,8 +745,7 @@ const mongoWaitPrimary = `function waitPrimary(){for(let i=0;i<150;i++){if(a.run
 const mongoSync = mongoConnect + mongoStatus + mongoWaitPrimary + `
 const want=process.env.BERTH_MEMBERS.split(",").filter(Boolean);
 const ord=h=>parseInt(h.split("--m")[1],10);
-let s=a.runCommand({replSetGetStatus:1});
-if(!s.ok){if(s.code!==94)throw new Error("status "+s.codeName);const me=process.env.BERTH_TARGET;const r=a.runCommand({replSetInitiate:{_id:"rs0",members:[{_id:ord(me),host:me+":27017"}]}});if(!r.ok)throw new Error("initiate "+r.codeName);}
+if(!a.runCommand({hello:1}).setName){const me=process.env.BERTH_TARGET;const r=a.runCommand({replSetInitiate:{_id:"rs0",members:[{_id:ord(me),host:me+":27017"}]}});if(!r.ok)throw new Error("initiate "+r.codeName);}
 waitPrimary();
 for(let i=0;i<32;i++){const cfg=a.runCommand({replSetGetConfig:1}).config;const have=cfg.members.map(m=>m.host.replace(/:27017$/,""));const add=want.find(h=>!have.includes(h));const del=have.find(h=>!want.includes(h));if(!add&&!del)break;
 if(add)cfg.members.push({_id:ord(add),host:add+":27017"});else cfg.members=cfg.members.filter(m=>m.host!==del+":27017");
@@ -962,12 +983,16 @@ func sha256Hex(b []byte) string {
 // docker.ValidateFiles allows (maxOutput is also 64 KiB). Nothing here ever reaches the panel on
 // error: a missing or oversized file is just a cache miss for the caller.
 func (r *Runner) readContainerFile(ctx context.Context, containerID, filePath string) ([]byte, error) {
+	var arch io.Reader
 	res, err := r.Docker.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: filePath})
-	if err != nil {
+	if err == nil {
+		defer res.Content.Close()
+		arch = res.Content
+	} else if arch, err = docker.ExecReadTar(ctx, r.Docker, containerID, filePath, maxOutput+64<<10); err != nil {
+		// Podman cannot read a gVisor container's files from the host; neither way worked.
 		return nil, err
 	}
-	defer res.Content.Close()
-	tr := tar.NewReader(res.Content)
+	tr := tar.NewReader(arch)
 	h, err := tr.Next()
 	if err != nil {
 		return nil, err
@@ -1022,10 +1047,15 @@ func (r *Runner) externalTLSRotate(ctx context.Context, q *agentpb.DatabaseContr
 	if err != nil {
 		return nil, err
 	}
+	// filesArchive is read twice at most: kept for the fallback below.
+	raw := bytes.Clone(tarball.Bytes())
 	if _, err := r.Docker.CopyToContainer(ctx, q.GetContainerId(), client.CopyToContainerOptions{
 		DestinationPath: "/", Content: tarball, CopyUIDGID: true,
 	}); err != nil {
-		return nil, errors.New("could not write the certificate files")
+		// Podman cannot write into a gVisor container from the host: write from inside it.
+		if xerr := docker.ExecWriteTar(ctx, r.Docker, q.GetContainerId(), "/", bytes.NewReader(raw)); xerr != nil {
+			return nil, errors.New("could not write the certificate files")
+		}
 	}
 	if err := r.reloadExternalProxy(ctx, q.GetContainerId(), q.GetKind(), env); err != nil {
 		return nil, fmt.Errorf("the certificate files were written but the proxy could not be reloaded: %w", err)

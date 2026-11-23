@@ -5,9 +5,11 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -26,6 +28,8 @@ type Runtime struct {
 	DataDir       string   // --data-dir
 	Args          []string // os.Args[1:]
 	Environ       []string // os.Environ()
+	// AgentBinDir is where the panel serves agents from (/downloads/, agent upgrades).
+	AgentBinDir string
 }
 
 // Bundle is the old panel's configuration for the target: arguments, BERTH_* environment and
@@ -53,6 +57,21 @@ type Bundle struct {
 	// Headscale is the Headscale that moves with the panel (nil: it stays where it is, or
 	// there is none): the target runs the same container from the old one's image and data.
 	Headscale *HeadscaleInfo `json:"headscale,omitempty"`
+	// AgentBinaries are the agents the old panel serves (file name -> SHA-256): they are not
+	// in the snapshots, so the target downloads them from the old panel and checks them, or
+	// node installs and agent upgrades on the new panel find nothing to serve.
+	AgentBinaries map[string]string `json:"agent_binaries,omitempty"`
+}
+
+// AgentBinDirFor is where the panel on the target serves agents from: its --agent-binaries,
+// moved under the target's data directory like every path there, else the default.
+func (b *Bundle) AgentBinDirFor(dataDir string) string {
+	if args, err := b.TargetArgs(dataDir); err == nil {
+		if v, ok := flagValue(args, "agent-binaries"); ok && v != "" {
+			return v
+		}
+	}
+	return filepath.Join(dataDir, "agent-binaries")
 }
 
 // BundleFile is one file an argument or environment value names.
@@ -104,6 +123,27 @@ func (rt *Runtime) bundle(sc *sidecar) (*Bundle, error) {
 			return nil, fmt.Errorf("read %s for the target: %w", v, err)
 		}
 		b.Files = append(b.Files, BundleFile{Path: v, Mode: uint32(st.Mode().Perm()), Data: data})
+	}
+	if rt.AgentBinDir != "" {
+		ents, _ := os.ReadDir(rt.AgentBinDir)
+		for _, e := range ents {
+			if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), "berth-agent-linux-") || strings.Contains(e.Name(), ".") {
+				continue
+			}
+			f, err := os.Open(filepath.Join(rt.AgentBinDir, e.Name()))
+			if err != nil {
+				continue
+			}
+			h := sha256.New()
+			_, err = io.Copy(h, f)
+			f.Close()
+			if err == nil {
+				if b.AgentBinaries == nil {
+					b.AgentBinaries = map[string]string{}
+				}
+				b.AgentBinaries[e.Name()] = hex.EncodeToString(h.Sum(nil))
+			}
+		}
 	}
 	return b, nil
 }
@@ -207,13 +247,15 @@ func (b *Bundle) TargetArgs(dataDir string) ([]string, error) {
 		args = setFlag(args, "registry-addr", addr)
 	}
 	// A panel that listened on loopback was reached by its own machine's ingress only. The new
-	// one is reached by the other nodes' relays, over the mesh.
+	// one is reached by the other nodes' relays, over the mesh. A specific address (a private
+	// LAN's backend IP) is the old machine's own and cannot be bound on the target either:
+	// only the wildcard stays.
 	http, ok := flagValue(args, "http")
 	if !ok {
 		http = "127.0.0.1:7000"
 	}
 	if host, port, err := net.SplitHostPort(http); err == nil && b.TargetMeshIP != "" {
-		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+		if addr, err := netip.ParseAddr(host); err == nil && !addr.IsUnspecified() {
 			args = setFlag(args, "http", net.JoinHostPort(b.TargetMeshIP, port))
 		}
 	}

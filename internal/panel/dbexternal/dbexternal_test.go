@@ -204,6 +204,35 @@ func TestPlatformHost(t *testing.T) {
 	}
 }
 
+// A listener that was deselected still holds its port on that node until its drain ends: no
+// other database may be given the port meanwhile (its publication would fail to bind).
+func TestAssignAvoidsDrainingIngressPorts(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	org := "org_a"
+	mustDo(t, st.System().CreateOrg(ctx, &core.Org{ID: org, Slug: "a"}, "usr_1", nil))
+	os := st.Org(org)
+	for _, id := range []string{"svc_1", "svc_2"} {
+		mustDo(t, os.CreateService(ctx, &core.Service{ID: id, ProjectID: "prj", Slug: id, Name: id, Source: core.Source{Type: core.SourceDatabase}}))
+	}
+	draining := map[string][]int{"n1": {25000}}
+	pol := Policy{Draining: func(node, except string) []int { return draining[node] }}
+
+	if err := Assign(ctx, st, org, &store.ExternalAccess{ServiceID: "svc_1", Enabled: true, RequestedPort: 25000, NodeID: "n1"}, pol); !errors.Is(err, ErrPortTaken) {
+		t.Fatalf("custom port of a draining listener: %v", err)
+	}
+	// Auto: a current port that is draining on the node is replaced.
+	a := &store.ExternalAccess{ServiceID: "svc_1", Enabled: true, Port: 25000, NodeID: "n1"}
+	mustDo(t, Assign(ctx, st, org, a, pol))
+	if a.Port == 25000 {
+		t.Fatal("auto kept a draining port")
+	}
+	// Other nodes and a finished drain are unaffected.
+	mustDo(t, Assign(ctx, st, org, &store.ExternalAccess{ServiceID: "svc_2", Enabled: true, RequestedPort: 25000, NodeID: "n2"}, pol))
+	delete(draining, "n1")
+	mustDo(t, Assign(ctx, st, org, &store.ExternalAccess{ServiceID: "svc_1", Enabled: true, RequestedPort: 25000, NodeID: "n1"}, pol))
+}
+
 func mustDo(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

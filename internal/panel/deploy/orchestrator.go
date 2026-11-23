@@ -294,6 +294,7 @@ type Orchestrator struct {
 
 	dbCertMu      sync.Mutex
 	dbCertBackoff map[string]dbCertBackoffState // "org|service" -> retry state (external_tls.go)
+	ingress       IngressReadiness              // multi-ingress readiness for DNS (dbcert.go); nil: not wired
 
 	recoverMu  sync.Mutex           // taken before mu, never while holding it
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
@@ -601,8 +602,9 @@ func (o *Orchestrator) refresh(ctx context.Context) error {
 // activeRun is a deployment being processed; done closes when its worker has returned (after
 // its failure handling, so nothing it reverts can land after a stop).
 type activeRun struct {
-	cancel context.CancelCauseFunc
-	done   chan struct{}
+	cancel   context.CancelCauseFunc
+	done     chan struct{}
+	recovery bool // a container recovery (claimRecovery), not a deployment
 }
 
 func (o *Orchestrator) heldLocked(svc, env string) bool {

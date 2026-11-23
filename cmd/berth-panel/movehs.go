@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/panel/panelmove"
+	"github.com/evumi/berth/internal/panel/store/backend"
 )
 
 // "berth-panel move-headscale" is the old panel machine's part of taking Headscale along.
@@ -45,6 +46,9 @@ func moveHeadscaleCommand(args []string, out io.Writer) error {
 	}
 	if fs.NArg() != 0 || *dataDir == "" || !filepath.IsAbs(*dataDir) {
 		return errors.New("move-headscale needs --op and --data-dir")
+	}
+	if err := backend.RequireSQLite(*dataDir, "berth-panel move-headscale"); err != nil {
+		return err
 	}
 	if _, err := os.Stat(filepath.Join(*dataDir, "berth.db")); err != nil {
 		return fmt.Errorf("%s is not a panel data directory: %w", *dataDir, err)

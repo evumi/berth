@@ -73,6 +73,9 @@ type Config struct {
 	Version    string // the running panel's version
 	DataDir    string
 	DBPath     string
+	// PanelUpgradeBlocked, when set, is why StartUpgrade refuses (the panel's store has no
+	// pre-upgrade copy to roll back to, as with PostgreSQL). Agent rollouts are unaffected.
+	PanelUpgradeBlocked string
 	// AgentBinDir is where /downloads/ serves agents from (--agent-binaries, else
 	// <data dir>/agent-binaries); upgrades install the new agents there.
 	AgentBinDir string
@@ -707,6 +710,9 @@ func (m *Manager) maybeAuto(ctx context.Context) {
 
 // StartUpgrade validates the request and runs the upgrade in the background.
 func (m *Manager) StartUpgrade(ctx context.Context, version string, allowUnsigned bool, actor string) error {
+	if m.cfg.PanelUpgradeBlocked != "" {
+		return conflict(m.cfg.PanelUpgradeBlocked)
+	}
 	m.mu.Lock()
 	c := m.check
 	if m.busy {

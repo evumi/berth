@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
@@ -17,7 +16,6 @@ import (
 	"github.com/evumi/berth/internal/panel/gate"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/panelurl"
-	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
 
 type domainFlags struct {
@@ -35,8 +33,11 @@ func (p *domainFlags) register() {
 
 // resetPanelDomain deletes the stored setting. It opens the database directly; the panel must
 // be stopped (a running panel keeps its current state until restart).
-func resetPanelDomain(dataDir string) error {
-	db, err := sqlite.Open(filepath.Join(dataDir, "berth.db"))
+func resetPanelDomain(dataDir string) error { return resetPanelDomainOn(dataDir, "") }
+
+// resetPanelDomainOn is resetPanelDomain on the panel's store: PostgreSQL when dbURL is set.
+func resetPanelDomainOn(dataDir, dbURL string) error {
+	db, err := openStore(context.Background(), dataDir, dbURL)
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}

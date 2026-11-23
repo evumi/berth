@@ -150,7 +150,12 @@ type Deps struct {
 	// dbexternal's fixed list and the registry port. ExternalAllowlists nil: allowlist changes
 	// redeploy the database.
 	ExternalReservedPorts []int
-	ExternalAllowlists    ExternalAllowlists
+	// ExternalDraining: ports of deselected ingress listeners still closing on a node.
+	ExternalDraining   func(nodeID, exceptServiceID string) []int
+	ExternalAllowlists ExternalAllowlists
+	// DatabaseIngress is the optional multi-ingress mode of database external access
+	// (external_ingress.go). Nil: its routes work on the settings but nothing is configured.
+	DatabaseIngress DatabaseIngress
 	// DNSResolver backs POST .../external-access/dns-check (external.go). Nil: net.DefaultResolver.
 	DNSResolver DNSResolver
 	// Credentials reveals a database service's own credentials (*secrets.Box). Nil: the
@@ -629,6 +634,13 @@ func (s *server) routes() http.Handler {
 				r.Get("/instances/{instance}/terminal", s.terminal)
 				r.With(member).Post("/services/{service}/backups", s.runBackup)
 				r.Get("/services/{service}/backups", s.listBackups)
+				// PostgreSQL point-in-time recovery (pitr.go).
+				r.Get("/services/{service}/pitr", s.getPitr)
+				r.With(owner).Put("/services/{service}/pitr", s.putPitr)
+				r.With(owner).Delete("/services/{service}/pitr", s.deletePitr)
+				r.With(member).Post("/services/{service}/pitr/base-backups", s.runPitrBase)
+				r.With(owner).Post("/services/{service}/pitr/restore", s.restorePitr)
+				r.Get("/services/{service}/pitr/restores/{restore}", s.getPitrRestore)
 				r.With(member).Delete("/domains/{domain}", s.deleteDomain)
 
 				r.Get("/deployments/{deployment}", s.getDeployment)
@@ -673,6 +685,7 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Post("/notifications/{channel}/test", s.testNotification)
 				s.p2Routes(r)
 				s.externalRoutes(r)
+				s.externalIngressRoutes(r)
 				s.configRoutes(r)
 				s.capabilityRoutes(r)
 				s.queueRoutes(r)

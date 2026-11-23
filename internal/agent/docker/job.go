@@ -226,7 +226,7 @@ func (r *Runtime) RunJob(ctx context.Context, req *agentpb.RunJob, cancel <-chan
 	defer wcancel()
 	wait := r.cli.ContainerWait(wctx, id, client.ContainerWaitOptions{Condition: container.WaitConditionNextExit})
 	start := time.Now()
-	if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
+	if err := r.startContainer(ctx, id); err != nil {
 		return nil, fmt.Errorf("start container: %w", err)
 	}
 	unlock()
@@ -303,9 +303,12 @@ func (r *Runtime) createJob(ctx context.Context, c *agentpb.RunContainer, opts c
 		return "", err
 	}
 	opts.Config.Image = imgRef
-	res, err := r.cli.ContainerCreate(ctx, opts)
+	res, err := r.create(ctx, opts)
 	if err != nil {
 		return "", fmt.Errorf("create container: %w", err)
+	}
+	if err := r.checkRuntime(ctx, res.ID, opts.HostConfig.Runtime); err != nil {
+		return "", err
 	}
 	return res.ID, nil
 }

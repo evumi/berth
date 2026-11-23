@@ -26,6 +26,15 @@ var dataSpecs = []*spec{
 		}},
 	{name: "database ca", use: "Public TLS certificate of external access (PEM); 404 publicly_trusted when tls_issuer is platform (no CA to pin)", method: "GET", path: svcP + "/external-access/ca.pem", scope: "services:read", out: OutText},
 	{name: "database external-dns-check", use: "Compare the platform hostname's DNS answer with the database's node (tls_issuer: platform only)", method: "POST", path: svcP + "/external-access/dns-check", scope: "services:write"},
+	{name: "database external-ingress", use: "Multi-ingress state: selected nodes, their listener state and the nodes a platform admin authorized", method: "GET", path: svcP + "/external-access/ingress", scope: "services:read"},
+	{name: "database external-ingress-set", use: "Turn multi-ingress on or off and set its ingress nodes (platform certificate; PostgreSQL and Redis; DNS prefers them in this order)", method: "PUT", path: svcP + "/external-access/ingress", scope: "services:write",
+		body: []field{boolean("enabled", "enabled", "Enable multi-ingress"), list("nodes", "nodes", "Ingress node IDs in preference order (comma-separated)")},
+		before: func(in *invocation) error {
+			if !in.set["enabled"] {
+				return errors.New("--enabled or --enabled=false is required")
+			}
+			return nil
+		}},
 	{name: "database members", use: "Replicated database members", method: "GET", path: svcP + "/members", scope: "services:read", query: []qparam{envQuery}},
 	{name: "database imports", use: "Imports of a database, newest first", method: "GET", path: svcP + "/imports", scope: "databases:read", query: []qparam{q("limit", "limit", "Default 20")}},
 	{name: "database import", use: "An import with its live progress", method: "GET", path: svcP + "/imports/{import}", scope: "databases:read"},
@@ -46,6 +55,15 @@ var dataSpecs = []*spec{
 			str("schema", "options.schema", "PostgreSQL archives: restore only this schema"), str("database", "options.database", "PostgreSQL or MySQL database (default the service's)"),
 			boolean("disable-foreign-keys", "options.disable_foreign_keys", "MySQL: disable foreign key checks"), boolean("backup-first", "options.backup_first", "Back up first and import only after it succeeded")}},
 	{name: "database import-cancel", use: "Discard a staged import or stop a running one (owner)", method: "POST", path: svcP + "/imports/{import}/cancel", scope: "databases:query"},
+	{name: "database pitr", use: "Point-in-time recovery (PostgreSQL): status, restorable ranges, gaps, base backups and restores", method: "GET", path: svcP + "/pitr", scope: "services:read", query: []qparam{envQuery}},
+	{name: "database pitr-enable", use: "Turn point-in-time recovery on, or change its window (owner; starts the archiver and a first base backup)", method: "PUT", path: svcP + "/pitr", scope: "services:write", emptyObject: true,
+		body: []field{num("window-days", "window_days", "How many days back a restore can reach (default 7)"), str("env", "environment_id", "Environment ID (default production)")}},
+	{name: "database pitr-disable", use: "Turn point-in-time recovery off and drop its replication slot (owner; the stored archive is kept)", method: "DELETE", path: svcP + "/pitr", scope: "services:write", query: []qparam{envQuery}},
+	{name: "database pitr-base-backup", use: "Take a base backup now", method: "POST", path: svcP + "/pitr/base-backups", scope: "services:write", query: []qparam{envQuery}},
+	{name: "database pitr-restore", use: "Restore the database to a point in time as a NEW database service (owner); the source is never changed", method: "POST", path: svcP + "/pitr/restore", scope: "services:write",
+		body: []field{req("target-time", "target_time", "The moment to restore to, RFC 3339 (must be inside a range of `database pitr`)"), str("name", "name", "Name of the new database (default <name>-restore-<time>)"),
+			str("env", "environment_id", "Environment ID (default production)")}},
+	{name: "database pitr-restore-get", use: "A point-in-time restore with its progress", method: "GET", path: svcP + "/pitr/restores/{restore}", scope: "services:read"},
 	{name: "database browse", use: "Browse a table or collection (scope databases:read)", method: "POST", path: svcP + "/data", scope: "databases:read", emptyObject: true, query: []qparam{envQuery},
 		body: []field{str("collection", "collection", "Table or collection"), str("schema", "schema", "Schema"), num("offset", "offset", "Row offset"), str("cursor", "cursor", "Page cursor")}},
 	{name: "database query", use: "Run one SQL statement (scope databases:query)", method: "POST", path: svcP + "/query", scope: "databases:query", query: []qparam{envQuery},

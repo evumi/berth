@@ -29,6 +29,7 @@ type acmeToken struct {
 // Store is safe for concurrent use.
 type Store struct {
 	dbImports         map[string]*store.DatabaseImport // database import history (dbimport.go)
+	pitrT             *pitrTables                      // point-in-time recovery (pitr.go)
 	githubTasks       map[string]*store.GitHubTask
 	githubDeployments map[string]*store.GitHubDeployment
 	mu                sync.Mutex
@@ -77,6 +78,7 @@ type Store struct {
 	data             *dataTables                      // P2 tables (data.go), created on first use
 	external         map[string]*store.ExternalAccess // service id -> row (external.go)
 	holds            map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
+	ingress          map[string][]string              // service id -> multi-ingress nodes in preference order (external.go)
 	dbKeys           map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
 	p1               p1Tables                         // GitHub + previews (previews.go)
 	git              gitTables                        // GitLab and Gitea connections (git.go)
@@ -438,6 +440,18 @@ func (y *system) SetNodeScheduling(ctx context.Context, id string, sc store.Node
 }
 
 // SetNodeOffline stores the admin's out-of-service state of a node.
+func (y *system) SetNodeDatabaseIngress(ctx context.Context, id string, on bool) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.nodes[id]
+	if !ok {
+		return notFound("node", id)
+	}
+	n.DatabaseIngress = on
+	return nil
+}
+
 func (y *system) SetNodeOffline(ctx context.Context, id string, state core.NodeOfflineState, errMsg string, at *time.Time) error {
 	s := y.st()
 	s.mu.Lock()
@@ -474,6 +488,9 @@ func (y *system) DeleteNode(ctx context.Context, id string) error {
 		if a.NodeID == id {
 			a.NodeID = "" // unpinned, as in sqlite
 		}
+	}
+	for svc, ns := range s.ingress {
+		s.ingress[svc] = slices.DeleteFunc(slices.Clone(ns), func(n string) bool { return n == id })
 	}
 	// Mirror sqlite's clearGeoDefaultNode: a stale default_node 404s the next platform save.
 	if b, ok := s.settings["geo_routing"]; ok {

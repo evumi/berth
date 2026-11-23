@@ -14,6 +14,7 @@ import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono } from '@/components/common'
 import { RestoreSteps } from '@/components/backups'
 import { DatabaseStorageCard } from '@/components/database-storage'
+import { DatabasePitrCard } from '@/components/database-pitr'
 import { envLabel } from '@/components/preview'
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -63,7 +64,8 @@ function BackupsTab() {
   const lang = useLang()
   const { org, svc, env } = useServiceEnv()
   const qc = useQueryClient()
-  const canWrite = can(useOrgRole(org), 'member')
+  const role = useOrgRole(org)
+  const canWrite = can(role, 'member')
   const isDb = svc.source.type === 'database'
   const target = useQuery(q.backupTarget(org))
   const backups = useQuery({ ...q.backups(org, svc.id), enabled: isDb })
@@ -193,6 +195,10 @@ function BackupsTab() {
           <DataTable className="max-sm:[&_table]:table-fixed" columns={columns} data={backups.data.items} getRowId={(b) => b.id} meta={{ status: { className: 'max-sm:w-28' }, size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }} />
         )}
       </Card>
+
+      {svc.source.database_kind === 'postgres' && (
+        <DatabasePitrCard org={org} service={svc.id} serviceName={svc.name} environment={env.id} canWrite={canWrite} isOwner={can(role, 'owner')} />
+      )}
 
       <DatabaseStorageCard org={org} service={svc.id} environment={env.id} canWrite={canWrite} />
 

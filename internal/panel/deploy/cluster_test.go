@@ -460,3 +460,69 @@ func TestPostgresDoesNotResumeAfterPrimaryRewriteFails(t *testing.T) {
 		}
 	}
 }
+
+// A fence that fails (it may already have rejected every client) stops the switchover before
+// any promotion: the old primary is unfenced, nothing stays pending, and the proxies resume on
+// it. It used to report "promotion outcome is unknown" and leave the proxies paused.
+func TestClusterSwitchoverFenceFailureResumes(t *testing.T) {
+	e := newTestEnv(t, 2)
+	pgCluster(e, "svc_pg", 2)
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	e.agents.reset()
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "fence" {
+			return &agentpb.CommandResult{RequestId: m.RequestId, Error: "postgres fence: client exited with status 3"}, nil, true
+		}
+		return nil, nil, false
+	})
+	got := e.wait(e.queue("svc_pg", nil).ID, core.DeployFailed)
+	if strings.Contains(got.Error, "outcome is unknown") {
+		t.Fatalf("error %q", got.Error)
+	}
+	if p := e.primaryOf("svc_pg"); p != 0 {
+		t.Fatalf("primary %d", p)
+	}
+	want := []string{"proxy_pause", "proxy_pause", "fence", "unfence", "proxy_primary>pg--m0", "proxy_resume", "proxy_primary>pg--m0", "proxy_resume"}
+	if c := e.controls(); !slices.Equal(c, want) {
+		t.Fatalf("controls %v, want %v", c, want)
+	}
+	for _, m := range e.members("svc_pg") {
+		if m.PromotionPending {
+			t.Fatalf("member %d left pending", m.Ordinal)
+		}
+	}
+}
+
+// A pending promotion left by a switchover whose fence failed (before the fix that withdraws
+// it) blocked every later deployment ("promotion is unresolved"). The target still replicates,
+// so it was never promoted: the claim is dropped, the recorded primary unfenced, and the
+// deployment proceeds.
+func TestClusterRecoversPendingPromotionThatNeverHappened(t *testing.T) {
+	e := newTestEnv(t, 2)
+	pgCluster(e, "svc_pg", 2)
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	ms := e.members("svc_pg")
+	var m1 core.DBMember
+	for _, m := range ms {
+		if m.Ordinal == 1 {
+			m1 = m
+		}
+	}
+	m1.PromotionPending = true
+	if err := e.st.Org(e.org).PutDBMember(context.Background(), &m1); err != nil {
+		t.Fatal(err)
+	}
+	e.agents.reset()
+	e.wait(e.queue("svc_pg", nil).ID, core.DeployLive)
+	if p := e.primaryOf("svc_pg"); p != 0 && p != 1 {
+		t.Fatalf("primary %d", p)
+	}
+	if c := e.controls(); len(c) == 0 || c[0] != "unfence" {
+		t.Fatalf("controls %v: the recorded primary was not unfenced first", c)
+	}
+	for _, m := range e.members("svc_pg") {
+		if m.PromotionPending {
+			t.Fatalf("member %d still pending", m.Ordinal)
+		}
+	}
+}

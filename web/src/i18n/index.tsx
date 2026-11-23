@@ -101,6 +101,8 @@ export function errorText(t: Messages, err: unknown): string {
       // "Lower your limits" is no advice when there is simply no known worker capacity.
       if (q) return q === t.quota.errors.noCapacity ? q : `${q} ${t.quota.errors.fix}`
     }
+    // PITR messages are written for people (they list the recoverable ranges); show them as sent.
+    if (err.code.startsWith('pitr_') && err.message) return err.message
     const base = (t.errors as Record<string, unknown>)[err.code]
     const msg = typeof base === 'string' ? base : t.errors.generic
     // Server messages are human readable and secret-free; show them for validation-type errors.

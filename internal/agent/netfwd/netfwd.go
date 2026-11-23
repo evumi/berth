@@ -223,7 +223,7 @@ func (f *Forwarder) Apply(specs []RouteSpec) error {
 	}
 	for k, r := range f.routes {
 		s, ok := want[k]
-		if ok && s.Listen == r.spec().Listen && s.Device == r.spec().Device && r.onDevice(s.DeviceIndex) && (s.Redis != nil) == (r.redis != nil) && (s.TLS != nil) == (r.tls != nil) {
+		if ok && s.Listen == r.spec().Listen && s.Device == r.spec().Device && r.onDevice(s.DeviceIndex) && (s.Redis != nil) == (r.redis != nil) && (s.TLS != nil) == (r.tls != nil) && (s.TLS == nil || s.TLS.Postgres == r.tls.postgres) {
 			continue
 		}
 		// Ordinary sessions keep going to the backend they reached; a Redis session loses the
@@ -383,7 +383,7 @@ func (f *Forwarder) open(s RouteSpec) (*route, error) {
 func (f *Forwarder) start(s RouteSpec, ln net.Listener, seed netip.AddrPort, tc *tlsState) *route {
 	r := &route{f: f, key: s.Key, env: s.Env, ln: ln, sessions: map[*session]struct{}{}, down: map[netip.AddrPort]time.Time{}, serveDone: make(chan struct{}), stop: make(chan struct{})}
 	if s.TLS != nil && tc == nil {
-		tc = &tlsState{ready: make(chan struct{})}
+		tc = &tlsState{ready: make(chan struct{}), postgres: s.TLS.Postgres}
 	}
 	r.tls = tc
 	s.TLS = stripTLS(s.TLS)

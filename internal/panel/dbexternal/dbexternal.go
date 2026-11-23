@@ -74,6 +74,10 @@ type Policy struct {
 	Extra []int
 	// More, when set, adds ports that can change at run time (the registry's).
 	More func() []int
+	// Draining, when set, gives the ports of ingress listeners on a node that were deselected
+	// and are still closing (their rows are gone, the listener is not): another database must
+	// not be given one until the listener has closed. Listeners of exceptServiceID are skipped.
+	Draining func(nodeID, exceptServiceID string) []int
 }
 
 // Allowed reports whether a database may take p as its external port.
@@ -198,12 +202,25 @@ func Assign(ctx context.Context, st store.Store, orgID string, a *store.External
 	if err != nil {
 		return err
 	}
+	// In multi-ingress mode the same port is also listened on at every ingress node.
+	ingressUsed, err := ingressPorts(ctx, st, os, a, pol)
+	if err != nil {
+		return err
+	}
+	own = append(own, ingressUsed...)
+	draining, err := drainingPorts(ctx, os, a, pol)
+	if err != nil {
+		return err
+	}
 	if a.RequestedPort != 0 {
 		if err := pol.Allowed(a.RequestedPort); err != nil {
 			return err
 		}
 		if contains(own, a.RequestedPort) {
 			return ErrPortReserved
+		}
+		if contains(draining, a.RequestedPort) {
+			return ErrPortTaken
 		}
 		used, err := st.System().ExternalPortsInUse(ctx, a.NodeID, a.ServiceID)
 		if err != nil {
@@ -228,7 +245,7 @@ func Assign(ctx context.Context, st store.Store, orgID string, a *store.External
 		if err != nil {
 			return err
 		}
-		used = append(used, own...)
+		used = append(append(used, own...), draining...)
 		if attempt > 0 || a.Port == 0 || contains(used, a.Port) || pol.Allowed(a.Port) != nil || a.Port < AutoMin || a.Port > AutoMax {
 			p, ok := pick(a.ServiceID, used, pol, attempt)
 			if !ok {
@@ -245,6 +262,60 @@ func Assign(ctx context.Context, st store.Store, orgID string, a *store.External
 		}
 	}
 	return ErrNoFreePort
+}
+
+// ingressPorts are the ports other services (or the node itself) hold on the service's
+// multi-ingress nodes: the one port must be free on every one of them.
+func ingressPorts(ctx context.Context, st store.Store, os store.OrgStore, a *store.ExternalAccess, pol Policy) ([]int, error) {
+	if !a.MultiIngress {
+		return nil, nil
+	}
+	nodes, err := os.ExternalIngressNodes(ctx, a.ServiceID)
+	if err != nil {
+		return nil, err
+	}
+	var out []int
+	for _, n := range nodes {
+		// The database's own node never serves as its ingress (dbingress skips it), so its
+		// stale row in the list must not reserve anything there.
+		if n == a.NodeID {
+			continue
+		}
+		used, err := st.System().ExternalPortsInUse(ctx, n, a.ServiceID)
+		if err != nil {
+			return nil, err
+		}
+		np, err := nodePorts(ctx, st, n)
+		if err != nil {
+			return nil, err
+		}
+		out = append(append(out, used...), np...)
+	}
+	return out, nil
+}
+
+// drainingPorts are the ports of deselected ingress listeners still closing on the database's
+// node and (in multi-ingress mode) on its ingress nodes.
+func drainingPorts(ctx context.Context, os store.OrgStore, a *store.ExternalAccess, pol Policy) ([]int, error) {
+	if pol.Draining == nil {
+		return nil, nil
+	}
+	var nodes []string
+	if a.NodeID != "" {
+		nodes = append(nodes, a.NodeID)
+	}
+	if a.MultiIngress {
+		ing, err := os.ExternalIngressNodes(ctx, a.ServiceID)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, ing...)
+	}
+	var out []int
+	for _, n := range nodes {
+		out = append(out, pol.Draining(n, a.ServiceID)...)
+	}
+	return out, nil
 }
 
 // nodePorts are the ports of the node's own listeners that its agent reported (the edge

@@ -122,6 +122,7 @@ var widgetSubjects = map[string][2]string{
 	GitTokenExpiring:      {"Git 令牌", "Git token"},
 	NodeOffline:           {"节点", "Node"},
 	BackupFailed:          {"备份", "Backup"},
+	PitrLag:               {"时间点恢复", "Point-in-time recovery"},
 	ContainerCrashLoop:    {"容器反复崩溃", "Crash loop"},
 	ContainerOOM:          {"内存不足被终止", "Out of memory"},
 	HealthFailing:         {"健康检查", "Health checks"},
@@ -326,7 +327,7 @@ func widgetLink(base string, e Event) string {
 		return ""
 	case refFor(e) == "deployment:"+e.DeploymentID && e.DeploymentID != "":
 		path = org + "/services/" + p(e.ServiceID) + "/deployments/" + p(e.DeploymentID)
-	case e.Kind == BackupFailed:
+	case e.Kind == BackupFailed || e.Kind == PitrLag:
 		path = org + "/services/" + p(e.ServiceID) + "/backups"
 	case e.Kind == CertExpiring || e.Kind == CertFailed:
 		path = org + "/services/" + p(e.ServiceID) + "/domains"

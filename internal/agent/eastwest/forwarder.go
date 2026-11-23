@@ -461,6 +461,7 @@ func (m *Manager) forwardLocked(nets []NetInfo) error {
 			}
 		}
 	}
+	extRoutes, extRules = m.ingressRoutesLocked(extRoutes, extRules)
 	f.Alloc.Retain(keys)
 	if err := f.Routes.Apply(specs); err != nil {
 		errs = append(errs, err)

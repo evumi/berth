@@ -148,7 +148,7 @@ func (r *Runtime) startRecoverableJob(ctx context.Context, req *agentpb.RunJob, 
 	if !time.Now().Before(rec.Deadline) {
 		return "", false, errors.New("job deadline elapsed before its container could start")
 	}
-	if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
+	if err := r.startContainer(ctx, id); err != nil {
 		return "", false, fmt.Errorf("start job container: %w", err)
 	}
 	return id, true, nil

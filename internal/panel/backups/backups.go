@@ -49,6 +49,7 @@ type ObjectStore interface {
 type Object struct {
 	Key          string
 	LastModified time.Time
+	Size         int64
 }
 
 // Config tunes the manager.
@@ -71,6 +72,24 @@ type Config struct {
 	Log     *slog.Logger
 	// S3 builds the retention client (tests fake it). Default: minio-go.
 	S3 func(t *store.BackupTarget, secret string) (ObjectStore, error)
+
+	// Point-in-time recovery (pitr.go).
+	//
+	// PitrMaxWindowDays caps a database's recoverable window (default 30).
+	PitrMaxWindowDays int
+	// PitrBaseEvery is the interval of base backups (default 24 h); PitrLagAlert how far the
+	// archive may lag before it notifies (default 15 min); PitrPoll how often a restore looks
+	// at its database (default 5 s).
+	PitrBaseEvery time.Duration
+	PitrLagAlert  time.Duration
+	PitrPoll      time.Duration
+	// VolumeName is the engine volume of a service's named volume (deploy.DockerVolumeName); a
+	// restore builds the new database's volume under that name.
+	VolumeName func(orgID, serviceID, envID, name string) string
+	// Kick wakes the deployment orchestrator after a deployment was queued.
+	Kick func()
+	// Quota checks a new service against the organization's limits (nil: no check).
+	Quota func(ctx context.Context, orgID string, svc *core.Service) error
 }
 
 // Manager runs and schedules backups.
@@ -82,9 +101,10 @@ type Manager struct {
 	agents Agents
 	notify func(notify.Event)
 
-	mu      sync.Mutex
-	running map[string]bool // service|env
-	wg      sync.WaitGroup
+	mu           sync.Mutex
+	running      map[string]bool // service|env
+	pitrRetained map[string]time.Time
+	wg           sync.WaitGroup
 }
 
 // New builds a manager. onFailure may be nil.
@@ -101,7 +121,7 @@ func New(cfg Config, st store.Store, box notify.Box, dbs *databases.Manager, age
 	if cfg.LookupIP == nil {
 		cfg.LookupIP = defaultLookup
 	}
-	m := &Manager{cfg: cfg, store: st, box: box, dbs: dbs, agents: agents, notify: onFailure, running: map[string]bool{}}
+	m := &Manager{cfg: cfg, store: st, box: box, dbs: dbs, agents: agents, notify: onFailure, running: map[string]bool{}, pitrRetained: map[string]time.Time{}}
 	if m.cfg.S3 == nil {
 		m.cfg.S3 = m.minioStore
 	}
@@ -514,8 +534,10 @@ func (m *Manager) Schedule(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	m.recoverInterrupted(ctx)
+	m.resumeRestores(ctx)
 	for {
 		m.Tick(ctx)
+		m.PitrTick(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -614,7 +636,7 @@ func (o minioObjects) List(ctx context.Context, bucket, prefix string) ([]Object
 		if obj.Err != nil {
 			return out, obj.Err
 		}
-		out = append(out, Object{Key: obj.Key, LastModified: obj.LastModified})
+		out = append(out, Object{Key: obj.Key, LastModified: obj.LastModified, Size: obj.Size})
 	}
 	return out, nil
 }

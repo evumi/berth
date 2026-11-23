@@ -16,7 +16,7 @@ func TestAnalyticsCapabilityMigration(t *testing.T) {
 	must(t, err)
 	defer raw.Close()
 	raw.SetMaxOpenConns(1)
-	db := &DB{db: raw, q: raw}
+	db := newRawDB(raw)
 	names, err := fs.Glob(migrationFS, "migrations/*.sql")
 	must(t, err)
 	sort.Strings(names)

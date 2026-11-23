@@ -211,7 +211,7 @@ func TestTerminalErrors(t *testing.T) {
 		s := store{dir: t.TempDir()}
 		seed(t, s, server.URL, false)
 		// Run uses the process stdin, which is not a TTY under go test; it gets EOF at once,
-		// which closes the socket normally with no exit frame: that is "exit unknown" (-1).
+		// which is sent as Ctrl-D, so the fake shell exits.
 		err := Run(context.Background(), []string{"ssh", "--org", "org_1", "--instance", "ins_1", "--panel", server.URL, "--config-dir", s.dir}, io.Discard, io.Discard, "test")
 		var exit *ErrTerminalExit
 		if err != nil && !errors.As(err, &exit) {
@@ -223,6 +223,28 @@ func TestTerminalErrors(t *testing.T) {
 			t.Fatalf("query %s", shell.query)
 		}
 	})
+}
+
+// A piped stdin is forwarded, and its EOF waits for the shell's real exit status instead of
+// hanging the shell up.
+func TestTerminalPipedStdin(t *testing.T) {
+	for _, k := range []string{"BERTH_ORG", "BERTH_PROJECT", "BERTH_SERVICE", "BERTH_ENV"} {
+		t.Setenv(k, "")
+	}
+	shell := &fakeShell{exit: 7}
+	server := testPanel(t, shell.handler(t))
+	s := store{dir: t.TempDir()}
+	seed(t, s, server.URL, false)
+	out := &syncBuffer{}
+	tio := &termIO{in: strings.NewReader("echo hi\n"), out: out, cols: 80, rows: 24, raw: func() (func(), error) { return func() {}, nil }}
+	err := terminal(context.Background(), s, server.URL, transport(), "/orgs/org_1/instances/ins_1/terminal", "sh", tio, io.Discard)
+	var exit *ErrTerminalExit
+	if !errors.As(err, &exit) || exit.Code != 7 {
+		t.Fatalf("exit = %v", err)
+	}
+	if !strings.Contains(out.String(), "ECHO HI") {
+		t.Fatalf("output %q", out.String())
+	}
 }
 
 // ssh --service without --instance opens the newest healthy instance on an online node.

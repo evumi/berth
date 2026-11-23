@@ -251,6 +251,14 @@ type BackupRunner interface {
 	Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.BackupResult, error)
 }
 
+// PitrRunner executes the PostgreSQL point-in-time recovery commands (internal/agent/pitr).
+type PitrRunner interface {
+	Archive(ctx context.Context, req *agentpb.PitrArchive) (*agentpb.PitrArchiveStatus, error)
+	BaseBackup(ctx context.Context, req *agentpb.PitrBaseBackup) (*agentpb.PitrBaseResult, error)
+	RestorePrepare(ctx context.Context, req *agentpb.PitrRestorePrepare) (*agentpb.PitrRestoreResult, error)
+	RestoreFinish(ctx context.Context, req *agentpb.PitrRestoreFinish) (*agentpb.PitrRestoreResult, error)
+}
+
 // EnvProxies is what the agent needs from the east-west package (*eastwest.Manager).
 type EnvProxies interface {
 	// Apply returns ok=false (err) when a proxy could not be brought in line; a warning for a
@@ -258,6 +266,15 @@ type EnvProxies interface {
 	Apply(ctx context.Context, req *agentpb.ApplyEnvProxies) (*agentpb.EnvProxiesResult, string, error)
 	// Isolation reports whether the isolation rules are in place, and why not.
 	Isolation() (bool, string)
+}
+
+// DBIngress is the database external ingress part of the east-west manager
+// (*eastwest.Manager); optional, an EnvProxies without it refuses ApplyDBIngress.
+type DBIngress interface {
+	// Ingress reports whether this node can serve ingress listeners (Hello.db_ingress).
+	Ingress() bool
+	ApplyDBIngress(ctx context.Context, req *agentpb.ApplyDBIngress) (*agentpb.DBIngressStatus, error)
+	DBIngressStatus() *agentpb.DBIngressStatus
 }
 
 // ExternalPorts is the database external access part of the east-west manager

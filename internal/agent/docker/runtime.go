@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,6 +67,12 @@ type Runtime struct {
 	runscMu   sync.Mutex
 	runscAt   time.Time
 	runscHave bool
+	runscOnce sync.Once
+
+	// Podman only: the runsc API service gVisor containers are created through, and the native
+	// API for what the Docker-compatible one does not report (engine/libpod.go).
+	sandbox *client.Client
+	libpod  *engine.Libpod
 
 	redactMu sync.Mutex
 	redact   map[string][]string // instance id -> RunContainer.redact (memory only)
@@ -130,6 +137,14 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 		cli: cli, engine: opts.Engine, engineInf: inf, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
 		redact: map[string][]string{}, prev: map[string]cpuSample{},
 	}
+	if opts.Engine.EngineKind() == engine.Podman {
+		r.libpod = engine.NewLibpod(opts.Engine.Host())
+		// The service may start after the agent: the client connects on first use.
+		if r.sandbox, err = client.New(client.WithHost(opts.Engine.SandboxHost())); err != nil {
+			cli.Close()
+			return nil, fmt.Errorf("podman runsc client: %w", err)
+		}
+	}
 	if opts.JobStateDir != "" {
 		j, err := openJobJournal(opts.JobStateDir)
 		if err != nil {
@@ -149,6 +164,9 @@ func (r *Runtime) Close() error {
 	if r.jobStop != nil {
 		r.jobStop()
 		<-r.jobDone
+	}
+	if r.sandbox != nil {
+		r.sandbox.Close()
 	}
 	return r.cli.Close()
 }
@@ -179,8 +197,10 @@ func (r *Runtime) Capabilities(ctx context.Context) (Capabilities, error) {
 	}
 	_, runsc := info.Info.Runtimes[RuntimeGVisor]
 	if r.engine.EngineKind() == engine.Podman {
-		// Podman lists runtimes it only knows a default path for.
-		runsc = engine.PodmanRuntimeFound(info.Info.Runtimes[RuntimeGVisor].Path, RuntimeGVisor)
+		// Podman's Docker-compatible create ignores HostConfig.Runtime (6.2), so runsc counts
+		// only when the installer registered it and its runsc API service answers with runsc
+		// as the default runtime.
+		runsc = engine.PodmanRuntimeFound(info.Info.Runtimes[RuntimeGVisor].Path, RuntimeGVisor) && r.sandboxReady(ctx)
 	}
 	r.runscMu.Lock()
 	r.runscHave, r.runscAt = runsc, time.Now()
@@ -445,7 +465,7 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 		}
 	}
 	maps.Copy(opts.Config.Labels, r.extra)
-	res, err := r.cli.ContainerCreate(ctx, opts)
+	res, err := r.create(ctx, opts)
 	if cerrdefs.IsConflict(err) {
 		// name taken: ours (lost cache) or a foreign container
 		ins, ierr := r.cli.ContainerInspect(ctx, req.GetName(), client.ContainerInspectOptions{})
@@ -457,7 +477,68 @@ func (r *Runtime) createInstance(ctx context.Context, req *agentpb.RunContainer,
 	if err != nil {
 		return "", false, fmt.Errorf("create container: %w", err)
 	}
+	if err := r.checkRuntime(ctx, res.ID, runtime); err != nil {
+		return "", false, err
+	}
 	return res.ID, true, nil
+}
+
+// create creates a container. On Podman a gVisor container goes through the runsc API service
+// (its compat create cannot select a runtime) with SELinux labelling off: runsc refuses an OCI
+// spec that carries a process label. The sandbox is the confinement; the runsc processes still
+// run as container_runtime_t. Everything after create goes through the main socket.
+func (r *Runtime) create(ctx context.Context, opts client.ContainerCreateOptions) (client.ContainerCreateResult, error) {
+	if r.sandbox == nil || opts.HostConfig == nil || opts.HostConfig.Runtime != RuntimeGVisor {
+		return r.cli.ContainerCreate(ctx, opts)
+	}
+	hc := *opts.HostConfig
+	hc.SecurityOpt = append(slices.Clone(hc.SecurityOpt), "label=disable")
+	opts.HostConfig = &hc
+	return r.sandbox.ContainerCreate(ctx, opts)
+}
+
+// sandboxReady reports whether Podman's runsc API service runs and creates with runsc.
+func (r *Runtime) sandboxReady(ctx context.Context) bool {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	rt, err := engine.NewLibpod(r.engine.SandboxHost()).DefaultRuntime(ctx)
+	ok := err == nil && rt == RuntimeGVisor
+	if !ok {
+		r.runscOnce.Do(func() {
+			r.log.Warn("gVisor is not used on this Podman node: its runsc API service is not answering with runsc", "socket", r.engine.SandboxHost(), "runtime", rt, "err", err)
+		})
+	}
+	return ok
+}
+
+// checkRuntime removes a container the engine created with another runtime than the one asked
+// for: an engine that drops the runtime must not leave a tenant outside the sandbox. Podman's
+// compat inspect always says "oci", so its native inspect is read there.
+func (r *Runtime) checkRuntime(ctx context.Context, id, want string) error {
+	if want == "" {
+		return nil
+	}
+	got, err := r.containerRuntime(ctx, id)
+	if err == nil && got == want {
+		return nil
+	}
+	_, _ = r.cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
+	if err != nil {
+		return fmt.Errorf("inspect the new container's runtime: %w", err)
+	}
+	return fmt.Errorf("the container engine created the container with runtime %q instead of %s; it was removed", got, want)
+}
+
+func (r *Runtime) containerRuntime(ctx context.Context, id string) (string, error) {
+	if r.libpod != nil {
+		c, err := r.libpod.Inspect(ctx, id)
+		return c.RuntimeName(), err
+	}
+	ins, err := r.cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
+	if err != nil || ins.Container.HostConfig == nil {
+		return "", err
+	}
+	return ins.Container.HostConfig.Runtime, nil
 }
 
 // startStopped starts the container unless it runs already. A container this call created is
@@ -476,7 +557,7 @@ func (r *Runtime) startStopped(ctx context.Context, id string, req *agentpb.RunC
 		}
 		return err
 	}
-	if _, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{}); err != nil {
+	if err := r.startContainer(ctx, id); err != nil {
 		if created {
 			_, _ = r.cli.ContainerRemove(context.WithoutCancel(ctx), id, client.ContainerRemoveOptions{Force: true, RemoveVolumes: true})
 		}
@@ -836,7 +917,15 @@ func (r *Runtime) fileSecrets(ctx context.Context, containerID, label string) ([
 	}
 	res, err := r.cli.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: FilesDir})
 	if err != nil {
-		return nil, fmt.Errorf("read container files for redaction: %w", err)
+		if r.libpod == nil {
+			return nil, fmt.Errorf("read container files for redaction: %w", err)
+		}
+		// Podman cannot read a gVisor container's files from the host (execio.go).
+		arch, xerr := ExecReadTar(ctx, r.cli, containerID, FilesDir, 4<<20)
+		if xerr != nil {
+			return nil, fmt.Errorf("read container files for redaction: %w (in the container: %v)", err, xerr)
+		}
+		return secretsFromFilesArchive(arch, label)
 	}
 	defer res.Content.Close()
 	return secretsFromFilesArchive(res.Content, label)

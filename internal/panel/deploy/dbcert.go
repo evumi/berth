@@ -20,8 +20,9 @@ import (
 //
 // store.Store has no cross-org query for "every ExternalAccess with TLSIssuer=platform"
 // (adding one is outside this plan's T4 ownership), so this derives the set from
-// AllLiveInstances' proxy rows (databases.ProxyMember) instead - "placed and the proxy is
-// running" is exactly what OnDBCertificate and DBRecordsWanted need. The gap: a service that
+// AllLiveInstances instead - "placed and running" is exactly what OnDBCertificate and
+// DBRecordsWanted need. A database with no proxy instance (a replicated Redis in forwarder mode)
+// is found through any live member and has an empty proxies list. The gap: a service that
 // just switched to the platform issuer but has never deployed is invisible until it does, but
 // that first deployment is also the earliest point a tenant could select "platform" at all in
 // practice (base domain, default provider and the *.db certificate must already exist).
@@ -29,7 +30,8 @@ type platformExternalAccess struct {
 	orgID, serviceID, environmentID, kind string
 	tlsCertPEM                            string          // the certificate currently persisted on this access's row
 	nodeID                                string          // ext.NodeID: the node the external port is actually published on
-	proxies                               []core.Instance // one per node running this service's proxy
+	multiIngress                          bool            // ext.MultiIngress: ingress nodes listen on the port too (dbingress)
+	proxies                               []core.Instance // one per node running this service's proxy; empty without a proxy (dataplane-served)
 }
 
 // platformExternalAccesses discovers every platform-issuer external access with a live proxy,
@@ -40,39 +42,66 @@ func (o *Orchestrator) platformExternalAccesses(ctx context.Context) ([]platform
 		return nil, err
 	}
 	byKey := map[string]int{} // "org|service" -> index into out
+	skip := map[string]bool{} // services found not to qualify, so their other instances are not re-queried
 	var out []platformExternalAccess
 	for _, in := range insts {
-		if in.Member != databases.ProxyMember || in.OrgID == "" || in.ServiceID == "" || in.ContainerID == "" || in.NodeID == "" {
+		if in.OrgID == "" || in.ServiceID == "" || in.ContainerID == "" || in.NodeID == "" {
 			continue
 		}
 		key := in.OrgID + "|" + in.ServiceID
+		isProxy := in.Member == databases.ProxyMember
+		if skip[key] {
+			continue
+		}
 		if i, ok := byKey[key]; ok {
-			out[i].proxies = append(out[i].proxies, in)
+			if isProxy {
+				out[i].proxies = append(out[i].proxies, in)
+			}
 			continue
 		}
 		osx := o.store.Org(in.OrgID)
 		ext, err := osx.ExternalAccess(ctx, in.ServiceID)
 		if err != nil {
 			if errors.Is(err, core.ErrNotFound) {
+				skip[key] = true
 				continue
 			}
 			return nil, err
 		}
 		if !ext.Enabled || ext.TLSIssuer != platformTLSIssuer || ext.NodeID == "" {
+			skip[key] = true
+			continue
+		}
+		if env, err := osx.Environment(ctx, in.EnvironmentID); err == nil && env.Kind != core.EnvProduction {
+			// External access is production-only: a preview instance of the same service does
+			// not make it live.
 			continue
 		}
 		svc, err := osx.Service(ctx, in.ServiceID)
 		if err != nil {
 			if errors.Is(err, core.ErrNotFound) {
+				skip[key] = true
 				continue
 			}
 			return nil, err
 		}
-		byKey[key] = len(out)
-		out = append(out, platformExternalAccess{
+		// A replicated Redis in forwarder mode has no proxy instance (the node's dataplane
+		// terminates TLS): it is discovered through any live member, with an empty proxy list.
+		// It still wants its DNS record and certificate, and is rotated through the node's
+		// east-west set instead of external_tls_rotate. Any other database is only live
+		// through its proxy, as before: a member alone says nothing about the listener.
+		if !isProxy && !usesForwarder(svc) {
+			continue
+		}
+		entry := platformExternalAccess{
 			orgID: in.OrgID, serviceID: in.ServiceID, environmentID: in.EnvironmentID,
-			kind: svc.Source.DatabaseKind, tlsCertPEM: ext.TLSCertPEM, nodeID: ext.NodeID, proxies: []core.Instance{in},
-		})
+			kind: svc.Source.DatabaseKind, tlsCertPEM: ext.TLSCertPEM, nodeID: ext.NodeID, multiIngress: ext.MultiIngress,
+		}
+		if isProxy {
+			entry.proxies = []core.Instance{in}
+		}
+		byKey[key] = len(out)
+		out = append(out, entry)
 	}
 	return out, nil
 }
@@ -253,6 +282,10 @@ func (o *Orchestrator) rotateDBProxies(ctx context.Context, a platformExternalAc
 		if t, ok := o.router.(interface{ TriggerEastWest() }); ok && len(a.proxies) == 0 {
 			t.TriggerEastWest()
 		}
+		// Multi-ingress listeners carry the certificate from the same row: renew them too.
+		if t, ok := o.ingress.(interface{ Trigger() }); ok && a.multiIngress {
+			t.Trigger()
+		}
 	}()
 	return o.store.Tx(ctx, func(tx store.Store) error {
 		osx := tx.Org(a.orgID)
@@ -307,6 +340,16 @@ func (o *Orchestrator) DBRecordsWanted(ctx context.Context) (map[string]string, 
 		if err != nil {
 			continue
 		}
+		// Multi-ingress (§14): the first ingress node, in the owner's order, that is confirmed
+		// listening and passing its end-to-end check; none ready (or no readiness source): the
+		// database's own node below, as without the mode. One A record per host, so this is a
+		// preference with failover, not load balancing.
+		if a.multiIngress && o.ingress != nil {
+			if ip := o.firstReadyIngressIP(ctx, a, host); ip != "" {
+				want[host] = ip
+				continue
+			}
+		}
 		// The external port is published only on ext.NodeID (a cluster's pinned node), not
 		// necessarily on proxies[0]: AllLiveInstances can return a clustered database's proxy
 		// instances in any order, and a non-pinned member does not listen on the external port
@@ -318,23 +361,51 @@ func (o *Orchestrator) DBRecordsWanted(ctx context.Context) (map[string]string, 
 			}
 			return nil, err
 		}
-		ip := node.PublicIP
-		if node.PublicAddress != "" {
-			// A domain name, not an IP: there is nothing to write an A record to, and no way to
-			// guess one; the operator CNAMEs it themselves (§4.3).
-			if net.ParseIP(node.PublicAddress) == nil {
-				o.log.Warn("database platform DNS record: node's public address is a hostname, not an IP; CNAME it to the platform ingress yourself",
-					"org", a.orgID, "service", a.serviceID, "host", host, "node", node.ID, "public_address", node.PublicAddress)
-				continue
-			}
-			ip = node.PublicAddress
+		if ip := o.nodeDNSIP(a, host, node); ip != "" {
+			want[host] = ip
 		}
-		if ip == "" {
-			continue
-		}
-		want[host] = ip
 	}
 	return want, nil
+}
+
+// IngressReadiness says which of a multi-ingress database's ingress nodes are confirmed serving
+// (dbingress.Manager.ReadyNodes), in the owner's preference order.
+type IngressReadiness interface {
+	ReadyNodes(serviceID string) []string
+}
+
+// SetIngressReadiness wires the multi-ingress state DBRecordsWanted publishes from; nil: ingress
+// nodes are never published (the database's own node is).
+func (o *Orchestrator) SetIngressReadiness(r IngressReadiness) { o.ingress = r }
+
+func (o *Orchestrator) firstReadyIngressIP(ctx context.Context, a platformExternalAccess, host string) string {
+	for _, id := range o.ingress.ReadyNodes(a.serviceID) {
+		node, err := o.store.System().Node(ctx, id)
+		if err != nil {
+			continue
+		}
+		if ip := o.nodeDNSIP(a, host, node); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+// nodeDNSIP is the IPv4 an A record for a database's host points at node with, "" when there is
+// none to write: its admin-set public address when that is an IP, else the one its agent reports.
+func (o *Orchestrator) nodeDNSIP(a platformExternalAccess, host string, node *core.Node) string {
+	ip := node.PublicIP
+	if node.PublicAddress != "" {
+		// A domain name, not an IP: there is nothing to write an A record to, and no way to
+		// guess one; the operator CNAMEs it themselves (§4.3).
+		if net.ParseIP(node.PublicAddress) == nil {
+			o.log.Warn("database platform DNS record: node's public address is a hostname, not an IP; CNAME it to the platform ingress yourself",
+				"org", a.orgID, "service", a.serviceID, "host", host, "node", node.ID, "public_address", node.PublicAddress)
+			return ""
+		}
+		ip = node.PublicAddress
+	}
+	return ip
 }
 
 // dbCertRetryLoop periodically retries a platform-issuer database's hot reload after it failed

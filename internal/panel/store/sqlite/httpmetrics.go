@@ -69,13 +69,7 @@ func (s *orgStore) HTTPMetrics(ctx context.Context, serviceID, envID string, sin
 		return nil, core.ErrInvalid
 	}
 	// SQL groups before rows cross into Go. A seven-day response contains at most 673 buckets.
-	rows, err := s.d.q.QueryContext(ctx, `WITH selected AS (
-        SELECT *, at / ? * ? AS bucket FROM http_metrics
-        WHERE org_id=? AND service_id=? AND environment_id=? AND at>=?
-      ), observed AS (SELECT bucket,COUNT(DISTINCT at) AS minutes FROM selected GROUP BY bucket)
-      SELECT s.bucket,MAX(s.last_sample),j.key,SUM(j.value),SUM(CAST(j.value AS REAL)/s.seconds)/o.minutes
-      FROM selected s JOIN observed o ON o.bucket=s.bucket,json_each(s.statuses) j
-      GROUP BY s.bucket,j.key ORDER BY s.bucket,j.key`, int64(resolution), int64(resolution), s.org, serviceID, envID, ts(since))
+	rows, err := s.d.q.QueryContext(ctx, httpMetricsQuery(s.d.pg), int64(resolution), int64(resolution), s.org, serviceID, envID, ts(since))
 	if err != nil {
 		return nil, err
 	}

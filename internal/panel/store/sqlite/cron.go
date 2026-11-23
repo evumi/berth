@@ -14,7 +14,7 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-const cronJobCols = `id, org_id, project_id, service_id, ifnull(environment_id, ''), source, name, schedule, kind, command, path, method,
+const cronJobCols = `id, org_id, project_id, service_id, COALESCE(environment_id, ''), source, name, schedule, kind, command, path, method,
 	timeout_seconds, previews, vercel_auth, enabled, created_by, created_at, updated_at`
 
 func scanCronJob(s scanner) (*store.CronJob, error) {
@@ -58,7 +58,7 @@ func (s *orgStore) CronJobs(ctx context.Context, projectID string) ([]store.Cron
 	if _, err := s.Project(ctx, projectID); err != nil {
 		return nil, err
 	}
-	return s.queryCronJobs(ctx, `SELECT `+cronJobCols+` FROM cron_jobs WHERE org_id = ? AND project_id = ? ORDER BY service_id, name, ifnull(environment_id, '')`, s.org, projectID)
+	return s.queryCronJobs(ctx, `SELECT `+cronJobCols+` FROM cron_jobs WHERE org_id = ? AND project_id = ? ORDER BY service_id, name, COALESCE(environment_id, '')`, s.org, projectID)
 }
 
 func (s *orgStore) CronJob(ctx context.Context, id string) (*store.CronJob, error) {

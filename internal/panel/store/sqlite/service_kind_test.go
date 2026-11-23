@@ -9,6 +9,7 @@ import (
 
 // Rows written before 0083 have no kind; the column default makes them HTTP services.
 func TestServiceKindMigrationDefault(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	var dflt string
 	if err := db.db.QueryRow(`SELECT dflt_value FROM pragma_table_info('services') WHERE name = 'kind'`).Scan(&dflt); err != nil {

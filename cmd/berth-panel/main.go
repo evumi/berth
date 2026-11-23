@@ -17,6 +17,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -37,6 +38,7 @@ import (
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/d2"
 	"github.com/evumi/berth/internal/panel/dbexternal"
+	"github.com/evumi/berth/internal/panel/dbingress"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/disaster"
 	"github.com/evumi/berth/internal/panel/eastwest"
@@ -80,6 +82,7 @@ var version = "dev"
 
 type config struct {
 	dataDir             string
+	store               storeFlags // --database-url: PostgreSQL instead of SQLite (store.go)
 	templateCatalogURL  string
 	httpAddr            string
 	grpcAddr            string
@@ -240,6 +243,13 @@ func main() {
 		}
 		return
 	}
+	if handled, err := migrateDBCommand(os.Args[1:], os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "berth-panel:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if handled, err := recoveryCommand(os.Args[1:], os.Stdout); handled {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "berth-panel:", err)
@@ -303,6 +313,7 @@ func main() {
 	c.logs.register() // runtime log history and log drains (owner: logs)
 	c.mcp.register()  // remote MCP endpoint (owner: panel-core)
 	c.disaster.register(flag.CommandLine)
+	c.store.register(flag.CommandLine)
 	showVersion := flag.Bool("version", false, "print the version")
 	flag.Parse()
 	if *showVersion {
@@ -310,7 +321,11 @@ func main() {
 		return
 	}
 	if c.panelDomain.reset {
-		if err := resetPanelDomain(c.dataDir); err != nil {
+		dbURL, err := c.store.value()
+		if err == nil {
+			err = resetPanelDomainOn(c.dataDir, dbURL)
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "berth-panel:", err)
 			os.Exit(1)
 		}
@@ -382,6 +397,19 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("control-plane backup configuration: %w", err)
 	}
+	dbURL, err := c.store.value()
+	if err != nil {
+		return err
+	}
+	if dbURL != "" {
+		// The SQLite-file features refuse here, before anything starts (docs/POSTGRES.md).
+		if dr != nil {
+			return errPostgresFeature("scheduled control-plane backups (--dr-*)")
+		}
+		if c.standby {
+			return errPostgresFeature("--standby")
+		}
+	}
 	// Keep dependencies alive while HTTP drains; the signal only requests shutdown.
 	stopCtx, cancelRun := context.WithCancelCause(ctx)
 	defer cancelRun(nil)
@@ -422,7 +450,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		})
 	}
 	// ---- end one writing panel ----
-	db, err := sqlite.Open(filepath.Join(c.dataDir, "berth.db"))
+	db, err := openStore(ctx, c.dataDir, dbURL)
 	if err != nil {
 		return fmt.Errorf("database: %w", err)
 	}
@@ -430,6 +458,24 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		stopRuntime()
 		_ = db.Close()
 	}()
+	if !c.standby {
+		// One panel per PostgreSQL database (SQLite has the data directory lock above).
+		releaseWriter, writerLost, err := db.AcquireSingleWriter(ctx)
+		if err != nil {
+			return fmt.Errorf("database: %w", err)
+		}
+		defer releaseWriter()
+		if writerLost != nil {
+			go func() {
+				select {
+				case <-writerLost:
+					log.Error("the database connection that holds this panel's writer lock was lost; stopping")
+					cancelRun(errRestart)
+				case <-stopCtx.Done():
+				}
+			}()
+		}
+	}
 	if c.standby {
 		// A bad restore fails here, not at the promotion.
 		if err := disaster.Validate(ctx, c.dataDir); err != nil {
@@ -627,23 +673,25 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if r, err := certs.ResolverFromSpec(c.dnsCheckResolvers); err == nil {
 		meshNames.resolve = r
 	}
+	moveOrigins := func(ctx context.Context) ([]string, bool) {
+		meshIP := ""
+		if mn.mesh != nil {
+			meshIP = mn.mesh.ControlIP()
+		}
+		nodes, _ := db.System().ListNodes(ctx)
+		return moveSourceURLs(meshIP, c.httpAddr, controlBackendIP(nodes), pu.URL())
+	}
 	moveMgr := panelmove.New(panelmove.Config{
-		DataDir: c.dataDir, Version: version, Epoch: epoch, Settings: db.System(),
+		DataDir: c.dataDir, Version: version, Epoch: epoch, Settings: db.System(), Unsupported: panelMoveUnsupported(dbURL),
 		Nodes: db.System().ListNodes, Connected: reg.Connected, IsControlNode: isControlNode,
 		Endpoints: srv, Backends: router, GRPCPort: listenPort(c.grpcAddr, 7001), HTTPPort: listenPort(c.httpAddr, 7000),
 		Arch: runtime.GOARCH, Agents: reg, MoveInSupported: reg.PanelMoveIn,
 		// The mesh address first: it reaches this panel directly, also once it is retired and
 		// the ingress relays have no ready panel to forward to.
 		SourceURLs: func() []string {
-			var urls []string
-			if mn.mesh != nil {
-				if ip := mn.mesh.ControlIP(); ip != "" {
-					urls = append(urls, "http://"+net.JoinHostPort(ip, strconv.Itoa(listenPort(c.httpAddr, 7000))))
-				}
-			}
-			if u := pu.URL(); strings.HasPrefix(u, "https://") {
-				urls = append(urls, u)
-			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			urls, _ := moveOrigins(ctx)
 			return urls
 		},
 		BinarySHA256: func() (string, error) { return fileSHA256(moveRuntime.Exe) },
@@ -652,7 +700,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			return moveWarnings(c, meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true))
 		},
 		MoveBlockers: func(ctx context.Context, s *panelmove.State) []string {
-			return meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true).blockers()
+			out := meshMoveFacts(ctx, c, s, moveHeadscale, db.System().ListNodes, meshNames.lookup, true).blockers()
+			if _, ok := moveOrigins(ctx); !ok {
+				out = append(out, noMoveOriginBlocker)
+			}
+			return out
 		},
 		Prefetch: func(ctx context.Context) {
 			nodes, _ := db.System().ListNodes(ctx)
@@ -790,7 +842,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 
 	// ---- database external access: the panel's own ports are never a database's ----
 	ownPorts := listenPorts(c.httpAddr, c.grpcAddr)
-	extPolicy := dbexternal.Policy{Extra: ownPorts, More: func() []int {
+	// The ingress manager is built later; its draining ports are read through this pointer.
+	var ingDrain atomic.Pointer[dbingress.Manager]
+	drainingPorts := func(node, except string) []int {
+		if m := ingDrain.Load(); m != nil {
+			return m.DrainingPorts(node, except)
+		}
+		return nil
+	}
+	extPolicy := dbexternal.Policy{Draining: drainingPorts, Extra: ownPorts, More: func() []int {
 		if p := dbexternal.PortOf(mn.registry.Addr()); p > 0 {
 			return []int{p}
 		}
@@ -835,6 +895,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			return quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}.CheckServices(ctx, os, svc)
 		}}
 	capMgr.D2 = d2Mgr
+	// Point-in-time recovery restores build a new database service and deploy it.
+	data.backups.SetPitrHooks(deploy.DockerVolumeName, orch.Kick, func(ctx context.Context, org string, svc *core.Service) error {
+		return quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}.CheckServices(ctx, db.Org(org), svc)
+	})
 	cfgSync.D2 = d2Mgr
 	// Shared preview databases (ARCHITECTURE "Shared preview databases"): gateway entries ride
 	// on the config push of pull request previews.
@@ -845,8 +909,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- self-update (update.go) ----
 	updMgr := updates.New(updates.Config{
 		Version: version, DataDir: c.dataDir, DBPath: filepath.Join(c.dataDir, "berth.db"),
-		ReleaseURL:  c.update.releaseURL,
-		AgentBinDir: c.multi.agentBinaries, PanelURL: pu.URL, CheckInterval: c.update.checkInterval,
+		PanelUpgradeBlocked: panelUpgradeBlocked(dbURL),
+		ReleaseURL:          c.update.releaseURL,
+		AgentBinDir:         c.multi.agentBinaries, PanelURL: pu.URL, CheckInterval: c.update.checkInterval,
 		Log: log.With("component", "updates"),
 	}, updates.Deps{
 		Store: db, DB: db, Nodes: db.System(), Agents: reg, Routes: router,
@@ -966,6 +1031,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		}
 	}
 	orch.SetExternalTLSDependencies(relayCaps{reg}, func(core.Node) string { return c.publicIP }, c.baseDomain, dbCert)
+	// ---- database external ingress, multi-ingress mode (owner: orchestrator) ----
+	ingMgr := dbingress.New(db, ingressNodes{reg}, ew, box, dbingress.Config{Log: log.With("component", "dbingress")})
+	ingDrain.Store(ingMgr)
+	ew.OnTrigger(ingMgr.Trigger)
+	orch.SetIngressReadiness(ingMgr)
+	// ---- end database external ingress ----
 	// ---- end database external access ----
 	subscribePanelURL(ctx, pu, orch, certReq, log)
 	storageMgr.EnsureDomain = func(ctx context.Context, org string, svc *core.Service, env *core.Environment) (string, error) {
@@ -1037,7 +1108,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Shares:        previewGate,
 		// database external access
 		ExternalReservedPorts: ownPorts,
+		ExternalDraining:      drainingPorts,
 		ExternalAllowlists:    orch,
+		DatabaseIngress:       ingMgr,
 		Credentials:           box,
 		Config:                cfgSvc,
 		Updates:               updMgr,
@@ -1122,6 +1195,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go gitConns.RunExpiry(ctx)
 	// ---- end GitLab and Gitea connections ----
 	go func() { errc <- runEastWest(ctx, ew) }()
+	go func() { errc <- ingMgr.Run(ctx) }() // database external ingress (multi-ingress mode, §14)
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	go storageMgr.Run(ctx)

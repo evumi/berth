@@ -205,8 +205,10 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 	if busy || kept {
 		return nil, "a deployment or stop of the service is in progress"
 	}
+	// A database keeps its proxies across deployments, so a proxy may carry an older one.
+	proxy := inst.Member == databases.ProxyMember
 	d, err := os.LiveDeployment(ctx, inst.ServiceID, inst.EnvironmentID)
-	if err != nil || d.ID != inst.DeploymentID || d.Status != core.DeployLive {
+	if err != nil || (d.ID != inst.DeploymentID && !proxy) || d.Status != core.DeployLive {
 		return nil, "deployment is not the live one"
 	}
 	ds, err := os.Deployments(ctx, inst.ServiceID, inst.EnvironmentID, 20)
@@ -226,20 +228,30 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 	if svc.Paused {
 		return nil, "service is paused"
 	}
-	if databases.Replicated(svc) || inst.Member != 0 {
+	// A database member restarts in place like any container, which is all a node reboot
+	// needs: nothing else starts it again, and Postgres, MySQL and MongoDB members keep the role
+	// they were created with (the panel promotes none behind a deployment's back). Redis and
+	// libSQL clusters with more members promote a replica when a node goes away, so starting the
+	// old primary in place could split them: those redeploy (lifecycle.go).
+	if !proxy && autoPromoting(svc) {
 		return nil, "database cluster members have their own recovery"
 	}
 	env, err := os.Environment(ctx, inst.EnvironmentID)
 	if err != nil || env.Status != core.EnvActive {
 		return nil, "environment is not active"
 	}
-	if len(svc.Volumes) > 0 {
-		// Single writer: nothing else of the service may hold its volumes.
+	if len(svc.Volumes) > 0 && !proxy {
+		// Single writer: nothing else of the service may hold its volumes. A database's proxy
+		// mounts none, so after a node reboot it must not keep the database itself down.
 		others, err := os.ServiceInstances(ctx, inst.ServiceID, inst.EnvironmentID)
 		if err != nil {
 			return nil, "instances unavailable"
 		}
 		for _, x := range others {
+			// Every cluster member has its own volume; a proxy has none.
+			if x.Member != inst.Member {
+				continue
+			}
 			if svc.VolumeOverlap && svc.Source.Type != core.SourceDatabase && x.DeploymentID == inst.DeploymentID {
 				continue
 			}
@@ -255,6 +267,15 @@ func (o *Orchestrator) recoverableRun(ctx context.Context, ev core.Instance, con
 func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, containerID string) {
 	ctx, release, own := o.claimRecovery(ctx, ev)
 	if release == nil {
+		// A reboot exits every instance of a service at once (a database and its proxy): wait for
+		// the other recovery instead of leaving this one to the runtime health loop.
+		if done := o.recoveryInFlight(ev); done != nil {
+			select {
+			case <-done:
+				o.scheduleRecovery(ev, ev.NodeID, containerID, 0)
+			case <-ctx.Done():
+			}
+		}
 		return
 	}
 	defer release()
@@ -288,7 +309,7 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 	}
 	if !res.GetOk() {
 		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-			"Instance %s exited and Docker did not restart it. Berth could not start it again (attempt %d of %d): %s",
+			"Instance %s exited and the container engine did not restart it. Berth could not start it again (attempt %d of %d): %s",
 			inst.ID, n, o.cfg.RecoverMaxAttempts, res.GetError()))
 		o.log.Warn("container recovery failed", "instance", inst.ID, "attempt", n, "err", res.GetError())
 		// Release the service slot before arming the next attempt, including zero-delay clocks.
@@ -300,7 +321,7 @@ func (o *Orchestrator) attemptRecovery(ctx context.Context, ev core.Instance, co
 	switch r.GetOutcome() {
 	case "started":
 		o.event(rctx, os, inst.DeploymentID, "", fmt.Sprintf(
-			"Instance %s exited with code %d and Docker did not restart it. Berth started it again (attempt %d of %d).",
+			"Instance %s exited with code %d and the container engine did not restart it. Berth started it again (attempt %d of %d).",
 			inst.ID, r.GetExitCode(), n, o.cfg.RecoverMaxAttempts))
 		o.log.Warn("container recovered", "instance", inst.ID, "node", inst.NodeID, "attempt", n, "exit_code", r.GetExitCode(), "oom_killed", r.GetOomKilled())
 	case "running", "restarting":
@@ -318,4 +339,28 @@ func (o *Orchestrator) refundAttempt(instID string) {
 	if r := o.recoveries[instID]; r != nil && len(r.attempts) > 0 {
 		r.attempts = r.attempts[:len(r.attempts)-1]
 	}
+}
+
+// recoveryInFlight is the done channel of a container recovery holding inst's service, or nil
+// when nothing or a deployment holds it.
+func (o *Orchestrator) recoveryInFlight(inst core.Instance) <-chan struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if ar := o.active[inst.ServiceID+"|"+inst.EnvironmentID]; ar != nil && ar.recovery {
+		return ar.done
+	}
+	return nil
+}
+
+// autoPromoting reports a database whose replicas the panel promotes when the primary's node
+// goes away (cluster_promote.go, cluster_promote_libsql.go).
+func autoPromoting(svc *core.Service) bool {
+	if !databases.Replicated(svc) || svc.Replicas <= 1 {
+		return false
+	}
+	switch svc.Source.DatabaseKind {
+	case "redis", "libsql":
+		return true
+	}
+	return false
 }

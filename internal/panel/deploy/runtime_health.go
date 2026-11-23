@@ -22,7 +22,7 @@ func (o *Orchestrator) claimRecovery(parent context.Context, i core.Instance) (c
 		return parent, nil, nil
 	}
 	ctx, cancel := context.WithCancelCause(parent)
-	ar := &activeRun{cancel: cancel, done: make(chan struct{})}
+	ar := &activeRun{cancel: cancel, done: make(chan struct{}), recovery: true}
 	o.active[key] = ar
 	var once sync.Once
 	return ctx, func() {
@@ -169,9 +169,8 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	}
 	stopped := r.stopped
 	o.recoverMu.Unlock()
-	if stopped {
-		return
-	}
+	// An instance stopped outside Berth is still checked: its traffic is withdrawn (below), it is
+	// never restarted, and it gets its traffic back once its operator starts it again.
 	timeout := max(svc.Health.TimeoutSeconds, 1)
 	// A routed instance stays with one answer in the window: two in a row inside 2x the
 	// timeout made one slow response a failure. A withdrawn one needs two to get traffic back.
@@ -232,9 +231,6 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 	stopped = r.stopped
 	failures := r.failures
 	o.recoverMu.Unlock()
-	if stopped {
-		return
-	}
 	if i.Weight > 0 && i.BackendAddr != "" {
 		if withdraw, last := o.shouldWithdraw(ctx, os, *i, outcome, failures, due); !withdraw {
 			o.recoverMu.Lock()
@@ -252,7 +248,7 @@ func (o *Orchestrator) checkRuntimeHealth(ctx context.Context, ev core.Instance)
 			o.settleRoutes()
 		}
 	}
-	if !due || outcome == "restarting" || ctx.Err() != nil {
+	if stopped || !due || outcome == "restarting" || ctx.Err() != nil {
 		return
 	}
 	n, ok, report := o.reserveAttempt(i.ID)

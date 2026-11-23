@@ -117,6 +117,18 @@ type daemonSpec struct {
 }
 
 func (m *daemons) spec(mode Mode) daemonSpec {
+	sp := m.baseSpec(mode)
+	if m.cfg.Engine.EngineKind() == engine.Podman {
+		// Under SELinux Podman labels the container container_t, which may not mount /proc
+		// for nested runc. container_engine_t is the confined type meant for engines inside
+		// containers; label=disable would drop confinement. Part of secOpts so runtimeKey
+		// changes and an idle daemon from an older agent is recreated.
+		sp.secOpts = append(append([]string(nil), sp.secOpts...), "label=type:container_engine_t")
+	}
+	return sp
+}
+
+func (m *daemons) baseSpec(mode Mode) daemonSpec {
 	if mode == ModeRootless {
 		return daemonSpec{
 			image:    m.cfg.BuildkitRootlessImage,

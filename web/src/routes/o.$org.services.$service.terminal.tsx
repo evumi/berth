@@ -245,6 +245,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
               {shortId(i.id)} · {i.node_name || shortId(i.node_id)}
               {i.role ? ` · ${t.cluster[i.role]}${i.member !== undefined ? ` #${i.member}` : ''}` : ''}
               {i.node_online ? '' : ` (${t.terminal.nodeOffline})`}
+              {i.node_online && i.state === 'healthy' && i.routed === false ? ` (${t.terminal.notServing})` : ''}
             </option>
           ))}
         </NativeSelect>

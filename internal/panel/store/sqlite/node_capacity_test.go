@@ -33,6 +33,7 @@ func TestNodeCapacityReportTimeIsIndependentOfHeartbeat(t *testing.T) {
 }
 
 func TestExistingNodeMigrationDoesNotInventCapacityReportTime(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	ctx := context.Background()
 	n := &core.Node{ID: "old-worker", Worker: true, CPUMilli: 2000, MemoryMB: 3500, LastSeen: time.Now().UTC()}

@@ -487,7 +487,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),
 			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck(),
 			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),
-			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport()},
+			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport(), DBIngress: hello.GetDbIngress(),
+			DatabasePitr: hello.GetDatabasePitr()},
 		dataplane: hello.GetDataplane()}
 	s.reg.register(c)
 	life.Unlock()

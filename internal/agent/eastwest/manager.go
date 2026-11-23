@@ -99,6 +99,9 @@ type Config struct {
 	// ExternalOff is why external port allowlists are not enforced without an Isolator
 	// (default IsolationOff).
 	ExternalOff string
+	// IngressProbeAddr is the address an ingress listener's end-to-end check dials (tests); nil:
+	// the listener's port on loopback, which the allowlist leaves alone.
+	IngressProbeAddr func(*agentpb.DBIngressListener) string
 	// ConfigPort is the agent's config listener port (internal/agent/configsrv): a container may
 	// open TCP connections to its own bridge's gateway on it and on nothing else of the host.
 	// 0: no exception.
@@ -151,6 +154,8 @@ type Manager struct {
 	extPending  map[string]pendingExternal
 
 	fwd forwardState
+	// ingress: database external ingress listeners (ingress.go). Under mu.
+	ingress ingressState
 }
 
 // SetGatewayPorts sets Config.GatewayPorts (the config server is built after the Manager).
@@ -286,6 +291,7 @@ func (m *Manager) Init(ctx context.Context) {
 			}
 		}
 	}
+	m.loadIngressLocked()
 	if err := m.reconcileLocked(ctx); err != nil {
 		m.cfg.Log.Warn("env proxies at start", "err", err)
 	}

@@ -317,7 +317,11 @@ func TestDeleteGitConnection(t *testing.T) {
 		var col string
 		var repo int64
 		var jsonHasConn, jsonHasRepo bool
-		must(t, db.db.QueryRow(`SELECT git_connection_id, git_repo_id, json_type(source, '$.git_connection_id') IS NOT NULL, json_type(source, '$.git_repo_id') IS NOT NULL
+		jsonProbe := `json_type(source, '$.git_connection_id') IS NOT NULL, json_type(source, '$.git_repo_id') IS NOT NULL`
+		if db.pg {
+			jsonProbe = `jsonb_exists(source::jsonb, 'git_connection_id'), jsonb_exists(source::jsonb, 'git_repo_id')`
+		}
+		must(t, db.q.QueryRowContext(ctx, `SELECT git_connection_id, git_repo_id, `+jsonProbe+`
 			FROM services WHERE id = ?`, s.ID).Scan(&col, &repo, &jsonHasConn, &jsonHasRepo))
 		if col != "" || repo != 0 || jsonHasConn || jsonHasRepo {
 			t.Errorf("%s: columns %q/%d json %v/%v", s.Slug, col, repo, jsonHasConn, jsonHasRepo)

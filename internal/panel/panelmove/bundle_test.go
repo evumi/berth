@@ -96,3 +96,25 @@ func TestTargetArgs(t *testing.T) {
 		t.Fatal("an argument with a space was accepted")
 	}
 }
+
+// Only the wildcard survives the move: any address the old panel names is its own machine's.
+func TestTargetArgsRewriteHTTPToTheTargetsAddress(t *testing.T) {
+	for _, tc := range []struct{ name, http, want string }{
+		{"loopback", "127.0.0.1:7000", "10.77.0.4:7000"},
+		{"v4 wildcard", "0.0.0.0:7000", "0.0.0.0:7000"},
+		{"v6 wildcard", "[::]:7000", "[::]:7000"},
+		{"source private ip", "10.77.0.3:7000", "10.77.0.4:7000"},
+		{"an address that is neither", "192.0.2.50:7100", "10.77.0.4:7100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Bundle{DataDir: "/d", TargetMeshIP: "10.77.0.4", Args: []string{"--http", tc.http}}
+			got, err := b.TargetArgs("/d")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v, _ := flagValue(got, "http"); v != tc.want {
+				t.Fatalf("--http = %q, want %q", v, tc.want)
+			}
+		})
+	}
+}

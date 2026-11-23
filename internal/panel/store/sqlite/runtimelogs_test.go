@@ -284,7 +284,7 @@ func usageMatches(t *testing.T, db *DB) {
 		SELECT u.org_id, u.service_id, u.environment_id, u.bytes, COALESCE(SUM(l.size_bytes), 0) AS actual
 		FROM runtime_log_usage u LEFT JOIN runtime_logs l
 		ON l.org_id = u.org_id AND l.service_id = u.service_id AND l.environment_id = u.environment_id
-		GROUP BY u.org_id, u.service_id, u.environment_id HAVING u.bytes != actual)`).Scan(&bad))
+		GROUP BY u.org_id, u.service_id, u.environment_id HAVING u.bytes != COALESCE(SUM(l.size_bytes), 0))`).Scan(&bad))
 	if bad != 0 {
 		t.Fatalf("%d usage totals differ from the log table", bad)
 	}

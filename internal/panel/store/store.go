@@ -89,6 +89,10 @@ type SystemStore interface {
 	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing
 	// node: core.ErrNotFound.
 	SetNodeScheduling(ctx context.Context, id string, s NodeScheduling) error
+	// SetNodeDatabaseIngress stores whether the node may host database external ingress
+	// listeners (admin-owned like the scheduling flags; UpsertNode and UpdateNodeIfSerial never
+	// write it). Missing node: core.ErrNotFound.
+	SetNodeDatabaseIngress(ctx context.Context, id string, on bool) error
 	// SetNodeOffline stores where taking the node out of service stands (state, safe error,
 	// time it was requested; nil clears it) and writes nothing else. UpsertNode and
 	// UpdateNodeIfSerial never write these columns. Missing node: core.ErrNotFound.
@@ -147,6 +151,8 @@ type SystemStore interface {
 
 	// P2 (data.go).
 	DataSystemStore
+	// Database point-in-time recovery (pitr.go).
+	PitrSystemStore
 	// Project config (config.go).
 	ConfigSystemStore
 	// Project capabilities and Valkey (capabilities.go).
@@ -557,6 +563,8 @@ type OrgStore interface {
 	DataStore
 	// Database dump import history (dbimport.go).
 	DatabaseImportStore
+	// Database point-in-time recovery (pitr.go).
+	PitrStore
 	// Project config documents, versions and tokens (config.go).
 	ConfigStore
 	// Project capabilities and the project's Valkey (capabilities.go).

@@ -1617,7 +1617,7 @@ func (e pgEngine) switchover(ctx context.Context, c *cluster, to int) (err error
 	}
 	fence, err := c.control(ctx, c.inst[from], "fence", "", "")
 	if err != nil {
-		return err
+		return c.fenceFailed(ctx, from, to, err)
 	}
 	if err := c.stopMember(ctx, from); err != nil {
 		return err
@@ -1703,4 +1703,21 @@ func parseLSN(s string) (uint64, bool) {
 		return 0, false
 	}
 	return h<<32 | l, true
+}
+
+// fenceFailed undoes a switchover whose fence failed: nothing was promoted, so the outcome is
+// known. The old primary is unfenced (the fence may have closed its client paths before it
+// failed) and the target's pending promotion is withdrawn, so the deferred release resumes the
+// proxies on the old primary instead of leaving the database unreachable.
+func (c *cluster) fenceFailed(ctx context.Context, from, to int, cause error) error {
+	uctx := context.WithoutCancel(ctx)
+	if _, err := c.control(uctx, c.inst[from], "unfence", "", ""); err != nil {
+		cause = errors.Join(cause, fmt.Errorf("unfence member %d: %w", from, err))
+	}
+	c.members[to].PromotionPending = false
+	if err := c.r.os.PutDBMember(uctx, c.members[to]); err != nil {
+		return errors.Join(cause, err)
+	}
+	c.r.event(ctx, "", fmt.Sprintf("Switchover to member %d stopped before any promotion (%s); member %d stays the primary and the proxies resume.", to, c.r.red.String(cause.Error()), from))
+	return cause
 }

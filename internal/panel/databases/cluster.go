@@ -34,6 +34,10 @@ import (
 // (a keyfile: 64 base64-alphabet characters). Not a connection credential, so never revealed.
 const MongoReplicaKey = "MONGO_REPLICA_KEY"
 
+// PitrMaxSlotWALKeepMB is max_slot_wal_keep_size of every PostgreSQL member (docs/proposals/
+// database-pitr.md 2.2): how much WAL a stalled archive may make the primary keep.
+const PitrMaxSlotWALKeepMB = 4096
+
 // MaxMembers bounds a cluster: one primary and four replicas.
 const MaxMembers = 5
 
@@ -265,6 +269,16 @@ func ProxyEnv(slug string, primary int) map[string]string {
 //     repoints a running replica with ALTER SYSTEM; the password comes from PGPASSWORD;
 //   - a primary drops standby.signal: the panel's member roles are the source of truth.
 //
+// A data directory with berth-restore/target is a point-in-time restore (internal/agent/pitr
+// builds the volume): the first start arms recovery.signal, and while recovery has not ended
+// every start passes the fixed restore_command (a local copy from berth-restore/wal) and the
+// target, which the script re-checks against a strict UTC timestamp before it uses it. Once
+// PostgreSQL promoted itself the signal is gone and the settings are not passed again, even
+// if berth-restore/ is still there; the agent deletes it when the restore is finished.
+//
+// max_slot_wal_keep_size bounds what the PITR archiver's replication slot may make this
+// server keep: an archive that stalls costs the archive a gap, never the database its disk.
+//
 // wal_log_hints keeps pg_rewind possible after an unclean switchover; hot_standby_feedback
 // keeps a backup's long pg_dump on a replica from being cancelled by the primary's vacuum.
 //
@@ -277,7 +291,7 @@ func ProxyEnv(slug string, primary int) map[string]string {
 // signal) is demoted or wiped only on a start the panel asked for: BERTH_START_TOKEN differs
 // from the token the last start recorded in PGDATA. A restart refuses instead of turning the
 // live primary into a standby or emptying it. BERTH_RESEED is one-shot the same way.
-const postgresMemberScript = `set -eu
+var postgresMemberScript = `set -eu
 export PGPASSWORD="$POSTGRES_PASSWORD"
 hba='host replication all all scram-sha-256'
 wipe() { mkdir -p "$PGDATA"; find "$PGDATA" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; }
@@ -314,8 +328,25 @@ if [ -n "$token" ] && [ -s "$PGDATA/PG_VERSION" ]; then
 	printf '%s\n' "$token" > "$tokenf"; chown postgres:postgres "$tokenf" 2>/dev/null || true
 fi
 if [ -s "$PGDATA/pg_hba.conf" ]; then grep -qxF "$hba" "$PGDATA/pg_hba.conf" || echo "$hba" >> "$PGDATA/pg_hba.conf"; fi
+rdir="$PGDATA/berth-restore"
+set --
+if [ "$BERTH_ROLE" != replica ] && [ -s "$PGDATA/PG_VERSION" ] && [ -f "$rdir/target" ]; then
+	target=$(cat "$rdir/target")
+	if ! printf '%s' "$target" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?\+00$'; then
+		echo "berth: refusing to start: the recovery target in $rdir/target is not a UTC timestamp" >&2
+		exit 1
+	fi
+	if [ ! -e "$rdir/started" ]; then touch "$rdir/started" "$PGDATA/recovery.signal"; fi
+	if [ -e "$PGDATA/recovery.signal" ]; then
+		rm -f "$PGDATA/standby.signal"
+		if [ -f "$PGDATA/postgresql.auto.conf" ]; then sed -i '/^primary_conninfo/d' "$PGDATA/postgresql.auto.conf"; fi
+		echo "berth: restoring this database to $target"
+		set -- -c "restore_command=cp $rdir/wal/%f %p" -c "recovery_target_time=$target" -c recovery_target_action=promote -c recovery_target_inclusive=true
+	fi
+	chown -R postgres:postgres "$PGDATA"; chmod 700 "$PGDATA"
+fi
 exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_wal_senders=16 -c wal_keep_size=1024 \
-	-c recovery_target_timeline=latest -c hot_standby_feedback=on`
+	-c max_slot_wal_keep_size=` + strconv.Itoa(PitrMaxSlotWALKeepMB) + ` -c recovery_target_timeline=latest -c hot_standby_feedback=on "$@"`
 
 // mysqlMemberScript starts MySQL with GTIDs (replicas join with CLONE and auto-positioning,
 // driven by the agent) and a server id per member. BERTH_RESEED empties the data directory: the

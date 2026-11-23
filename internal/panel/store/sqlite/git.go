@@ -99,8 +99,7 @@ func (s *orgStore) DeleteGitConnection(ctx context.Context, id string) error {
 			return err
 		}
 		// Services keep their repository URL and clone anonymously from now on.
-		if _, err := t.d.q.ExecContext(ctx, `UPDATE services SET source = json_remove(source, '$.git_connection_id', '$.git_repo_id'),
-			git_connection_id = '', git_repo_id = 0 WHERE org_id = ? AND git_connection_id = ?`, t.org, id); err != nil {
+		if _, err := t.d.q.ExecContext(ctx, unlinkGitSource(t.d.pg), t.org, id); err != nil {
 			return err
 		}
 		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM git_push_heads WHERE org_id = ? AND connection_id = ?`, t.org, id); err != nil {

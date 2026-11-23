@@ -11,6 +11,7 @@ import (
 // 0066 renames duckdb.handoff to the generic writer protocols and keeps instance addresses for
 // the services that had them implicitly.
 func TestDuckDBWriterMigration(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	ctx := context.Background()
 	db := openTest(t)
 	g := buildGraph(t, db, "duck", 1)

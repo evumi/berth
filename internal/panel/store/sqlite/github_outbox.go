@@ -50,7 +50,7 @@ func (s *orgStore) FinishGitHubTask(ctx context.Context, key, claim string, vers
 				return err
 			}
 		}
-		_, err := x.d.q.ExecContext(ctx, `UPDATE github_outbox SET claim='',lease_until=0,next_attempt=CASE WHEN version=? THEN ? ELSE 0 END WHERE org_id=? AND key=? AND claim=?`, version, ts(retry), x.org, key, claim)
+		_, err := x.d.q.ExecContext(ctx, `UPDATE github_outbox SET claim='',lease_until=0,next_attempt=CASE WHEN version=? THEN CAST(? AS BIGINT) ELSE 0 END WHERE org_id=? AND key=? AND claim=?`, version, ts(retry), x.org, key, claim)
 		return err
 	})
 }

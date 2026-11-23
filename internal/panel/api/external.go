@@ -213,7 +213,7 @@ type externalAccessResp struct {
 
 // externalPolicy is the panel's reserved-port policy: the fixed list plus its own ports.
 func (s *server) externalPolicy() dbexternal.Policy {
-	p := dbexternal.Policy{Extra: append([]int(nil), s.d.ExternalReservedPorts...)}
+	p := dbexternal.Policy{Extra: append([]int(nil), s.d.ExternalReservedPorts...), Draining: s.d.ExternalDraining}
 	if s.d.RegistryAddr != nil {
 		if port := dbexternal.PortOf(s.d.RegistryAddr()); port > 0 {
 			p.Extra = append(p.Extra, port)
@@ -599,6 +599,10 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 	a.ServiceID, a.Enabled, a.RequestedPort = svc.ID, *req.Enabled, req.Port
 	a.AllowCIDRs, a.NodeID, a.UpdatedBy, a.UpdatedAt = cidrs, pin, s.user(r).ID, s.now()
 	a.TLSIssuer = issuer
+	if old.MultiIngress && issuer != tlsIssuerPlatform {
+		s.writeError(w, r, conflict("multi-ingress needs the platform certificate: turn multi-ingress off first"))
+		return
+	}
 	if req.TLS != nil && !*req.TLS {
 		s.writeError(w, r, invalid("tls", "external access is always TLS; it cannot be turned off"))
 		return
@@ -847,6 +851,10 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		resp.Warnings = append(resp.Warnings, hint{"allowlist_not_enforced", "The node cannot enforce the IP allowlist (its agent is not root or iptables failed): every address can reach the port."})
 	}
 	resp.Connection = v
+	if old.MultiIngress && s.d.DatabaseIngress != nil {
+		// Port, allowlist, certificate and the off switch reach the ingress nodes at once.
+		s.d.DatabaseIngress.Trigger()
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -986,6 +994,21 @@ func (s *server) checkExternalAccessDNS(w http.ResponseWriter, r *http.Request) 
 	resolver := s.resolver()
 	actual := resolveHost(lctx, resolver, host)
 	expected := resolveHost(lctx, resolver, expectedHost)
+	if a.MultiIngress && s.d.DatabaseIngress != nil {
+		// Multi-ingress (§14): the record may point at a confirmed ingress node instead.
+		for _, st := range s.d.DatabaseIngress.States(svc.ID) {
+			if !st.Ready {
+				continue
+			}
+			n, err := s.d.Store.System().Node(ctx, st.NodeID)
+			if err != nil {
+				continue
+			}
+			if h, _ := s.externalHost(n); h != "" {
+				expected = append(expected, resolveHost(lctx, resolver, h)...)
+			}
+		}
+	}
 	ok := len(dnscheck.Compare(actual, expected, nil).Known) > 0
 	writeJSON(w, http.StatusOK, map[string]any{"host": host, "expected": dnscheck.Strings(expected), "actual": dnscheck.Strings(actual), "ok": ok})
 }

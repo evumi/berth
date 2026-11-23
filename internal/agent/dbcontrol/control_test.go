@@ -156,7 +156,7 @@ func TestPostgresFenceClosesClientPaths(t *testing.T) {
 		t.Fatal("TCP clients not blocked")
 	}
 	s := p.steps[0]
-	if s.argv[3] != "/var/run/postgresql" || !strings.Contains(s.stdin, "pg_terminate_backend(pid, 5000)") || strings.Index(s.stdin, "pg_terminate_backend") > strings.Index(s.stdin, "CHECKPOINT") {
+	if s.argv[3] != "/var/run/postgresql" || !strings.Contains(s.stdin, "pg_terminate_backend(p, 5000)") || strings.Index(s.stdin, "pg_terminate_backend") > strings.Index(s.stdin, "CHECKPOINT") {
 		t.Fatal("fence position sampled before clients finish")
 	}
 }
@@ -525,5 +525,19 @@ func TestRedisProbeUserPlan(t *testing.T) {
 	}
 	if _, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "probe_user"}, env); err == nil {
 		t.Fatal("probe_user accepted for postgres")
+	}
+}
+
+// mongosh 2 throws a failed command instead of returning ok:0, past any try/catch: a script
+// that learns "no config yet" from replSetGetStatus's failure exits before it can initiate the
+// set (found on mongo:8.0.34). Both scripts read it from hello, which never fails.
+func TestMongoScriptsDetectConfigWithHello(t *testing.T) {
+	for name, s := range map[string]string{"status": mongoStatus, "sync": mongoSync} {
+		if !strings.Contains(s, `if(!a.runCommand({hello:1}).setName)`) {
+			t.Errorf("%s does not check for a config with hello", name)
+		}
+		if strings.Contains(s, "s.code!==94") || strings.Contains(s, `replSetGetStatus:1});if(!s.ok)`) {
+			t.Errorf("%s still relies on a failed replSetGetStatus returning", name)
+		}
 	}
 }

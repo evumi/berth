@@ -245,6 +245,8 @@ type patchNodeReq struct {
 	Worker        *bool   `json:"worker"`
 	Builder       *bool   `json:"builder"`
 	Cordoned      *bool   `json:"cordoned"`
+	// DatabaseIngress authorizes the node to host database external ingress listeners.
+	DatabaseIngress *bool `json:"database_ingress"`
 }
 
 // validPublicAddress accepts "" (clear), an IP address without a zone, or a DNS name.
@@ -280,8 +282,8 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.Region == nil && req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil {
-		s.writeError(w, r, invalid("public_address", "region, public_address, worker, builder or cordoned is required"))
+	if req.Region == nil && req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil && req.DatabaseIngress == nil {
+		s.writeError(w, r, invalid("public_address", "region, public_address, worker, builder, cordoned or database_ingress is required"))
 		return
 	}
 	if req.Region != nil && !core.ValidRegion(*req.Region) {
@@ -333,6 +335,16 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		}
 		s.auditNode(r, "node.scheduling", id, map[string]any{"worker": sc.Worker, "builder": sc.Builder, "cordoned": sc.Cordoned})
 		s.kick() // deployments waiting for a worker or builder may run now
+	}
+	if req.DatabaseIngress != nil {
+		if err := s.d.Store.System().SetNodeDatabaseIngress(ctx, id, *req.DatabaseIngress); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.auditNode(r, "node.database_ingress", id, map[string]any{"database_ingress": *req.DatabaseIngress})
+		if s.d.DatabaseIngress != nil {
+			s.d.DatabaseIngress.Trigger() // withdrawing it closes the node's listeners at once
+		}
 	}
 	if req.Region != nil {
 		if err := s.d.Store.System().SetNodeRegion(ctx, id, *req.Region); err != nil {

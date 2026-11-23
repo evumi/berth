@@ -1,0 +1,138 @@
+package docker
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"strings"
+
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/client"
+)
+
+// File I/O on a running container through exec, for where the engine's archive API cannot see
+// the container's filesystem: under gVisor the root filesystem lives in the sandbox. Podman's
+// archive API then fails outright (404/500), and Docker's writes to /tmp land beside gVisor's
+// own /tmp mount, invisible inside. A process in the container sees what the application sees.
+
+// ExecClient is the part of the moby client exec I/O needs.
+type ExecClient interface {
+	ExecCreate(ctx context.Context, id string, opts client.ExecCreateOptions) (client.ExecCreateResult, error)
+	ExecAttach(ctx context.Context, id string, opts client.ExecAttachOptions) (client.ExecAttachResult, error)
+	ExecInspect(ctx context.Context, id string, opts client.ExecInspectOptions) (client.ExecInspectResult, error)
+}
+
+// errExecOutput is returned when a command writes more than its bound.
+var errExecOutput = errors.New("exec output too large")
+
+// ExecIO runs argv in the container with stdin (nil: none) and returns its stdout, at most max
+// bytes, and its exit code. Stderr is dropped: it may echo file contents.
+func ExecIO(ctx context.Context, c ExecClient, id string, argv []string, stdin io.Reader, max int64) ([]byte, int, error) {
+	return execIO(ctx, c, id, "", argv, stdin, max)
+}
+
+// execIO is ExecIO as user ("" = the image's).
+func execIO(ctx context.Context, c ExecClient, id, user string, argv []string, stdin io.Reader, max int64) ([]byte, int, error) {
+	ex, err := c.ExecCreate(ctx, id, client.ExecCreateOptions{User: user, Cmd: argv, AttachStdin: stdin != nil, AttachStdout: true, AttachStderr: true})
+	if err != nil {
+		return nil, -1, fmt.Errorf("exec create: %w", err)
+	}
+	att, err := c.ExecAttach(ctx, ex.ID, client.ExecAttachOptions{})
+	if err != nil {
+		return nil, -1, fmt.Errorf("exec attach: %w", err)
+	}
+	defer att.Close()
+	werr := make(chan error, 1)
+	if stdin != nil {
+		go func() {
+			_, err := io.Copy(att.Conn, stdin)
+			_ = att.CloseWrite()
+			werr <- err
+		}()
+	} else {
+		werr <- nil
+	}
+	var out bytes.Buffer
+	lim := &limitWriter{w: &out, n: max}
+	if _, err := stdcopy.StdCopy(lim, io.Discard, att.Reader); err != nil && !errors.Is(err, io.EOF) {
+		return nil, -1, fmt.Errorf("exec output: %w", err)
+	}
+	if lim.over {
+		return nil, -1, errExecOutput
+	}
+	if err := <-werr; err != nil {
+		return nil, -1, fmt.Errorf("exec input: %w", err)
+	}
+	in, err := c.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
+	if err != nil {
+		return nil, -1, fmt.Errorf("exec inspect: %w", err)
+	}
+	return out.Bytes(), in.ExitCode, nil
+}
+
+// ExecWriteTar unpacks tarball at dir inside the container. tar run as root keeps the archive's
+// owners and modes, as the archive API does with CopyUIDGID.
+func ExecWriteTar(ctx context.Context, c ExecClient, id, dir string, tarball io.Reader) error {
+	// As root, like the archive API, which ignores the image's USER.
+	_, code, err := execIO(ctx, c, id, "0", []string{"tar", "-x", "-f", "-", "-C", dir}, tarball, 64<<10)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("tar in the container exited with %d", code)
+	}
+	return nil
+}
+
+// ExecReadTar is a tar of p (a file or a directory) named like the archive API's: the base
+// name first, so readers of CopyFromContainer read it unchanged.
+func ExecReadTar(ctx context.Context, c ExecClient, id, p string, max int64) (io.Reader, error) {
+	out, code, err := execIO(ctx, c, id, "0", []string{"tar", "-c", "-f", "-", "-C", path.Dir(p), path.Base(p)}, nil, max)
+	if err != nil {
+		return nil, err
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("tar in the container exited with %d", code)
+	}
+	return bytes.NewReader(out), nil
+}
+
+// ExecRuns reports whether argv[0] exists and starts in the container: exit codes 126 and 127
+// are a missing or unusable binary, anything else ran.
+func ExecRuns(ctx context.Context, c ExecClient, id string, argv []string) bool {
+	_, code, err := ExecIO(ctx, c, id, argv, nil, 64<<10)
+	return err == nil && code != 126 && code != 127 && code >= 0
+}
+
+type limitWriter struct {
+	w    io.Writer
+	n    int64
+	over bool
+}
+
+func (l *limitWriter) Write(b []byte) (int, error) {
+	if int64(len(b)) > l.n {
+		l.over = true
+		return 0, errExecOutput
+	}
+	l.n -= int64(len(b))
+	return l.w.Write(b)
+}
+
+// staleFilestore is runsc refusing to start a container whose overlay still holds the filestore
+// of a sandbox that was killed (a node rebooting under it): the failed start removes the file,
+// so the next one succeeds.
+const staleFilestore = "already has a filestore file"
+
+// startContainer starts a container, once more when gVisor stopped at a stale filestore.
+func (r *Runtime) startContainer(ctx context.Context, id string) error {
+	_, err := r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{})
+	if err != nil && strings.Contains(err.Error(), staleFilestore) {
+		r.log.Info("gVisor filestore of a killed sandbox; starting again", "container", id)
+		_, err = r.cli.ContainerStart(ctx, id, client.ContainerStartOptions{})
+	}
+	return err
+}

@@ -962,6 +962,10 @@ type Node struct {
 	// volumes, a database external port, an image only it holds) still lands, so a cordoned
 	// node's stateful services keep deploying in place. Admin-owned.
 	Cordoned bool `json:"cordoned"`
+	// DatabaseIngress: a platform admin authorized the node to host database external ingress
+	// listeners (ARCHITECTURE §14 "Multi-ingress"). Without it no tenant can put a database
+	// listener, or squat a port, on the node. Admin-owned: agents never write it.
+	DatabaseIngress bool `json:"database_ingress"`
 	// OfflineState: a platform admin took the node out of service (POST /nodes/{node}/offline,
 	// ARCHITECTURE "Taking a node offline"). Implies Cordoned. Admin-owned: agents never write
 	// it. OfflineError is a safe, value-free reason when the state is NodeOfflineFailed.

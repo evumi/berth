@@ -28,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/moeplugin"
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/pitr"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agent/volcopy"
@@ -283,6 +284,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}
 	go a.pubIP.run(ctx, publicIPRefresh)
 	bk := deps.Backup
+	// The address policy of backup storage endpoints; point-in-time recovery uses the same one.
+	bkDial := netguard.Policy{AllowPrivate: cfg.AllowPrivateDials}
 	if bk == nil {
 		r, err := backup.New(cfg.Engine)
 		if err != nil {
@@ -298,6 +301,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		if dd != nil {
 			r.Dial.Deny = dd.Rules
 		}
+		bkDial = r.Dial
 		defer r.Close()
 		bk = r
 	}
@@ -362,7 +366,13 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			a.disp.control = &dbcontrol.Runner{Docker: cli, Redact: redact, AgentResolver: func(ctx context.Context, network string) bool {
 				return resolver.dns(ctx, network) != nil
 			}}
-			a.disp.volumes = &volumeRunner{runtime: &volcopy.Runner{Docker: cli}}
+			vol := &volcopy.Runner{Docker: cli}
+			a.disp.volumes = &volumeRunner{runtime: vol}
+			// Point-in-time recovery connects to the same storage endpoints backups do, under the
+			// same address policy.
+			pr := pitr.NewRunner(cli, vol, bkDial, a.log)
+			defer pr.Close()
+			a.disp.pitr = pr
 			a.disp.exportSem = make(chan struct{}, 1)
 			a.disp.importSem = make(chan struct{}, 1)
 			a.disp.dbImport = &dbimport.Runner{Docker: cli, Kill: func(ctx context.Context, execID, containerID string) error {
@@ -416,6 +426,13 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	go func() { defer wg.Done(); a.sweepLoop(ctx) }()
 	if proxyLoop != nil {
 		wg.Go(func() { ; proxyLoop.Run(ctx, 30*time.Second) })
+	}
+	if ing, ok := envProxies.(DBIngress); ok && ing.Ingress() {
+		if p, ok := envProxies.(interface {
+			RunIngressProbes(context.Context, time.Duration)
+		}); ok {
+			wg.Go(func() { p.RunIngressProbes(ctx, 20*time.Second) })
+		}
 	}
 	if cfgLoop != nil {
 		wg.Go(func() { ; cfgLoop.Run(ctx, 30*time.Second) })
@@ -869,6 +886,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		PreviewBuildIsolation:   true,
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		DatabaseImport:          a.disp.dbImport != nil && a.disp.volumes != nil,
+		DatabasePitr:            a.disp.pitr != nil && a.disp.volumes != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
 		ContainerHealthcheck:    supportsContainerFiles(a.rt), // the same real Docker runtimes
 		ExtraPorts:              supportsExtraPorts(a.rt),
@@ -878,6 +896,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		DuckdbWriterCheck:       supportsWriterCheck(a.rt),
 		DbForwarder:             a.dbForwarder(),
 		DbForwarderExternalTls:  a.dbForwarder(),
+		DbIngress:               a.dbIngress(),
 		Dataplane:               dataplaneStatus(),
 		DbForwarderOffReason:    a.dbForwarderOffReason(),
 	}, nil
@@ -920,6 +939,20 @@ func (a *agent) isolation() (bool, string) {
 		return false, "east-west proxies are not available with this runtime"
 	}
 	return a.envProxies.Isolation()
+}
+
+// dbIngress is Hello.db_ingress.
+func (a *agent) dbIngress() bool {
+	i, ok := a.envProxies.(DBIngress)
+	return ok && i.Ingress()
+}
+
+// dbIngressStatus is Heartbeat.db_ingress (nil: none).
+func (a *agent) dbIngressStatus() *agentpb.DBIngressStatus {
+	if i, ok := a.envProxies.(DBIngress); ok && i.Ingress() {
+		return i.DBIngressStatus()
+	}
+	return nil
 }
 
 // externalAllowlist reports the database external access allowlist state.
@@ -972,6 +1005,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			ExternalPorts:          int32(extN),
 			MeshIp:                 meshIP,
 			MeshRelayed:            relayed,
+			DbIngress:              a.dbIngressStatus(),
 			PublicIp:               a.publicIP(),
 			AtUnix:                 time.Now().Unix(),
 			CpuUsedMilli:           n.cpuUsedMilli,

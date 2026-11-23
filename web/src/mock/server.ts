@@ -13,6 +13,7 @@ import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import { CHAT_URL_EXAMPLE, isAlertEvent, isChatKind, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { installNodeCleanupMock } from './node-cleanup'
+import { installPitrMock } from './pitr'
 import { installSystemStorageMock } from './system-storage'
 import { installRegionsMock } from './regions'
 import { installAccountsMock } from './accounts'
@@ -2005,6 +2006,7 @@ on('GET', '/orgs/:org/services/:s/instances', (m, _b, url) => {
           node_name: n?.name ?? '',
           node_online: n?.status === 'online',
           state: i.state,
+          routed: i.state === 'healthy',
           created_at: i.created_at,
           ...(isClusteredDatabase(s) ? { member: 0, role: 'primary' } : {}),
         }
@@ -3145,6 +3147,17 @@ on('PUT', '/orgs/:org/services/:s/external-access', (m, b) => {
     warnings.push({ code: 'allowlist_internal_range', message: "the allowlist includes Berth's internal network" })
   if (closingPorts.length) warnings.push({ code: 'closing', message: 'the old port is closed and stays reserved until the database runs without it' })
   return json(200, { connection: view, redeploy, allowlist_applied: !portChanged && enabled && deployed, warnings })
+})
+installPitrMock({
+  on, json, err, flag,
+  kindOf: (id) => F.services.find((x) => x.id === id)?.source.database_kind,
+  newService: (source, name) => {
+    const src = F.services.find((x) => x.id === source)!
+    const copy = { ...src, id: rid('svc'), name }
+    F.services.push(copy)
+    F.backupHours[copy.id] = -1
+    return copy.id
+  },
 })
 on('GET', '/orgs/:org/services/:s/backups', (m) => list(F.backups.filter((b) => b.service_id === m[2]).sort((a, b) => b.at.localeCompare(a.at))))
 on('POST', '/orgs/:org/services/:s/backups', (m, b) => {

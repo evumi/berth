@@ -569,9 +569,40 @@ What differs from a Docker node:
   installer writes it after its gVisor check passed and removes it when the check fails. Bridge DNS is answered by
   aardvark-dns on the bridge gateway (there is no `127.0.0.11`), and the installer's gVisor check
   resolves through it. `--no-gvisor` and `--gvisor-only` work as on Docker.
+- **gVisor through a second API service.** Podman 6.2's Docker-compatible create call ignores
+  `HostConfig.Runtime` (fixed upstream after 6.2), so the drop-in alone would start tenants under
+  `crun` while the node claimed `runsc`. After the gVisor check passes, the installer therefore
+  also runs `berth-podman-runsc.service`: a second rootful Podman API service with `runsc` as its
+  default runtime, listening on `unix:///run/berth/podman-runsc.sock` (override with
+  `BERTH_RUNSC_SOCKET` in `/etc/berth/agent.env`). The agent creates gVisor containers through
+  that socket and manages them through the main one; both share Podman's storage and networks.
+  The agent counts `runsc` as available only while that service answers with `runsc` (it reads
+  Podman's native inspect, because the compat inspect always says `oci`). Otherwise the node
+  reports no `runsc`, and a container created with another runtime than requested is removed
+  instead of started. Check it with `systemctl is-active berth-podman-runsc.service`.
+  gVisor containers are created with SELinux labelling off (`label=disable`), because `runsc`
+  rejects a labelled spec; `--no-gvisor` containers keep their labels.
+- **Operator stops.** `podman stop` of a Berth container is treated like a stop from Berth: the
+  agent reads `StoppedByUser` from Podman's native inspect (the compat event stream has no stop
+  event), the container stays stopped, and its traffic is withdrawn. Starting it again restores
+  the traffic.
+- **Builds under SELinux.** `buildkitd` runs as `container_engine_t` so its nested `runc` can
+  mount `/proc` on an enforcing host. The installer's `runsc` probe reads stdin from `/dev/null`;
+  an inherited SSH pipe made SELinux deny `setattr`.
+- **Backend range.** Pass `--backend-cidr <vpc-cidr>` (for example `10.0.0.0/16`, or `off`) when
+  the nodes sit in a cloud VPC wider than the node's own subnet; see §8.1. Without it a LAN node
+  reports partial isolation and receives no new work.
+- **firewalld (Fedora, RHEL).** With NetworkManager, the zone of a VPC interface can revert to
+  the default after a reboot, and nodes then lose each other's published host ports. Trust the
+  private subnet by source instead of by interface:
+
+  ```sh
+  sudo firewall-cmd --permanent --zone=trusted --add-source=<private-cidr>
+  sudo firewall-cmd --reload
+  ```
 - **Firewall.** Berth's isolation chains for forwarded traffic live in the `mangle` table.
 - **SELinux.** Traefik's configuration directory is mounted with `z`, so Podman relabels it for
-  the container. This has not been run on an enforcing host yet.
+  the container. See also the buildkitd and gVisor items above for enforcing hosts.
 - **Uninstall.** `scripts/uninstall.sh` reads the engine from `berth-agent.service` and then works
   through `podman`, leaving Docker alone. Pass `--engine podman` if that unit is already gone.
 
@@ -590,7 +621,7 @@ Skip this section for a single server. Before adding a second machine, choose on
 
 ### 8.1 Existing trusted private LAN
 
-All nodes must reach one another's backend addresses privately. Add `--backend-ip <node-private-IP>` to new-node installation commands. The control node's local agent also needs its private address in `BERTH_AGENT_EXTRA_ARGS`; the default loopback is suitable only for one server.
+All nodes must reach one another's backend addresses privately. Add `--backend-ip <node-private-IP>` to new-node installation commands. The node keeps user containers off the backend range: by default the prefix of the interface that carries `--backend-ip`; in a cloud VPC wider than that prefix, add `--backend-cidr <vpc-cidr>` (stored as the agent's `--backend-cidr`), or the node reports partial isolation and gets no new work. The control node's local agent also needs its private address in `BERTH_AGENT_EXTRA_ARGS`; the default loopback is suitable only for one server.
 
 Preserve existing extra arguments and merge this into `/etc/berth/agent.env`, for example:
 

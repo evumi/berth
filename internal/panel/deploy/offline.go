@@ -119,7 +119,11 @@ func (o *Orchestrator) TakeNodeOffline(ctx context.Context, nodeID string) error
 	at := o.cfg.Now()
 	m.active, m.at = true, at
 	m.rep = OfflineReport{NodeID: nodeID, State: core.NodeOfflineMoving, Items: items}
-	m.cordoned, m.cordonKnown = n.Cordoned, true
+	// A retry finds the cordon its earlier attempt set: keep what that attempt recorded, or,
+	// lost to a panel restart, leave it unknown (the node comes back uncordoned).
+	if n.OfflineState == core.NodeInService {
+		m.cordoned, m.cordonKnown = n.Cordoned, true
+	}
 	o.mu.Unlock()
 
 	fail := func(err error) error {
@@ -257,19 +261,27 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 		if err != nil {
 			return nil, nil, fmt.Errorf("load volume pin: %w", err)
 		}
-		if pin == "" && databases.Replicated(svc) {
+		multi := false
+		if databases.Replicated(svc) {
 			members, err := os.DBMembers(ctx, svc.ID, sc.EnvironmentID)
 			if err != nil {
 				return nil, nil, err
 			}
-			for _, m := range members {
-				if m.NodeID == nodeID {
-					pin = nodeID
-					break
+			// With several members each holds its own volume: the service's pin only names
+			// where member 0 once bootstrapped, so the members alone say what is on the node.
+			if multi = len(members) > 1 || svc.Replicas > 1; multi {
+				pin = ""
+			}
+			if pin == "" {
+				for _, m := range members {
+					if m.NodeID == nodeID {
+						pin = nodeID
+						break
+					}
 				}
 			}
 		}
-		if pin == "" {
+		if pin == "" && !multi {
 			insts, err := os.ServiceInstances(ctx, svc.ID, sc.EnvironmentID)
 			if err != nil {
 				return nil, nil, err
@@ -326,6 +338,25 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 	return list, items, nil
 }
 
+// offlineFailureReason is offlineTargetReason plus what the operator can do about a region
+// constraint: regions are hard, so the way out is a worker in them or wider regions.
+func offlineFailureReason(svc *core.Service, err error) string {
+	reason := offlineTargetReason(svc, err)
+	if len(svc.DeploymentRegions) == 0 || !strings.Contains(reason, "deployment regions") {
+		return reason
+	}
+	return reason + "; add an online worker in those regions or widen the service's deployment regions, then take the node offline again"
+}
+
+// rebuildable says whether a service whose live image exists only on one node can be built
+// again on another worker at the same commit: the queued move redeploy carries no image
+// (keepImage), so run.go rebuilds from the source at the live commit while the old instances
+// keep serving. A service with volumes keeps the failure: its data move is the bounded outage
+// and rebuilding on top of it would mix two risks.
+func rebuildable(svc *core.Service, live *core.Deployment) bool {
+	return len(svc.Volumes) == 0 && (svc.Source.Type == core.SourceGit || svc.Source.Type == core.SourceWorker) && live.CommitSHA != ""
+}
+
 // offlineBlocker is why a service cannot move at all ("" when it can). Without a registry an
 // image built on the node exists only there, and a replicated database moves member by member.
 func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (string, error) {
@@ -337,8 +368,8 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 		if err != nil {
 			return "", err
 		}
-		if j.svc.Replicas > 1 || len(members) > 1 {
-			return "a replicated database moves member by member; move it explicitly", nil
+		if (j.svc.Replicas > 1 || len(members) > 1) && !databases.RegionMovable(j.svc) {
+			return "a " + j.svc.Source.DatabaseKind + " database cannot move its members by replication, so its members on this node stay: remove them (lower its replicas) or move its data explicitly, then take the node offline again", nil
 		}
 		if len(members) == 1 && (members[0].Ordinal != 0 || members[0].PromotionPending) {
 			return "the database needs member reconciliation before its data can move", nil
@@ -348,8 +379,8 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		return "", fmt.Errorf("load the live deployment of %s: %w", j.svc.ID, err)
 	}
-	if err == nil && live != nil && strings.HasPrefix(live.Image, o.cfg.LocalImagePrefix) {
-		return "its image is built on this node, and without a registry no other node can run it", nil
+	if err == nil && live != nil && strings.HasPrefix(live.Image, o.cfg.LocalImagePrefix) && !rebuildable(j.svc, live) {
+		return "its image exists only on this node (built without a registry) and cannot be rebuilt: it has no Git or Worker source at a known commit; deploy it from source or configure a registry first", nil
 	}
 	return "", nil
 }
@@ -554,10 +585,6 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		spec.report(OfflineFailed, reason)
 	}
 	mover := o.volumeMover()
-	if len(j.svc.Volumes) > 0 && mover == nil {
-		fail("volume transfer is not configured")
-		return
-	}
 	if !o.connected(nodeID) {
 		fail("the node is unreachable, so its writers cannot be stopped")
 		return
@@ -581,9 +608,19 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		fail("service configuration changed; reconcile it before retrying")
 		return
 	}
+	if databases.RegionMovable(j.svc) {
+		if members, err := os.DBMembers(ctx, j.svc.ID, j.env); err == nil && (j.svc.Replicas > 1 || len(members) > 1) {
+			o.moveClusterOffline(ctx, nodeID, j, spec, release, fail)
+			return
+		}
+	}
+	if len(j.svc.Volumes) > 0 && mover == nil {
+		fail("volume transfer is not configured")
+		return
+	}
 	target, err := spec.target(ctx, j.svc, j.env)
 	if err != nil {
-		fail(offlineTargetReason(j.svc, err))
+		fail(offlineFailureReason(j.svc, err))
 		return
 	}
 	pin, err := os.VolumeNode(ctx, j.svc.ID, j.env)
@@ -989,8 +1026,27 @@ func (o *Orchestrator) stopOffline(ctx context.Context, os store.OrgStore, j *of
 		}
 		_ = o.refresh(rctx)
 	}()
+	// The rolling replace that just went live retires the old instances on its own; one that
+	// it stopped between our read and our update has nothing left to stop.
+	gone := func(i core.Instance) bool {
+		cur, err := os.ServiceInstances(ctx, j.svc.ID, j.env)
+		if err != nil {
+			return false
+		}
+		for _, c := range cur {
+			if c.ID == i.ID {
+				return c.State == core.InstanceStopped || c.State == core.InstanceFailed
+			}
+		}
+		return true
+	}
+	retired := map[string]bool{}
 	for _, i := range stop {
 		if err := os.UpdateInstanceRouting(ctx, i.ID, "", core.InstanceDraining, 0); err != nil {
+			if errors.Is(err, core.ErrConflict) && gone(i) {
+				retired[i.ID], confirmed[i.ID] = true, true
+				continue
+			}
 			return fmt.Errorf("take instance %s out of the routes: %w", i.ID, err)
 		}
 		o.unkeep(i.ID)
@@ -999,6 +1055,9 @@ func (o *Orchestrator) stopOffline(ctx context.Context, os store.OrgStore, j *of
 		return fmt.Errorf("source route withdrawal was not confirmed: %w", err)
 	}
 	for _, i := range stop {
+		if retired[i.ID] {
+			continue
+		}
 		cmd := &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Stop{Stop: &agentpb.StopContainer{ContainerId: i.ContainerID, GraceSeconds: int32(grace)}}}
 		if i.ContainerID == "" {
 			cmd = &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Remove{Remove: &agentpb.RemoveContainer{InstanceId: i.ID}}}
@@ -1008,7 +1067,7 @@ func (o *Orchestrator) stopOffline(ctx context.Context, os store.OrgStore, j *of
 		}
 		confirmed[i.ID] = true
 		*stopped = true
-		if err := os.UpdateInstanceRouting(ctx, i.ID, core.InstanceDraining, core.InstanceStopped, 0); err != nil {
+		if err := os.UpdateInstanceRouting(ctx, i.ID, core.InstanceDraining, core.InstanceStopped, 0); err != nil && !(errors.Is(err, core.ErrConflict) && gone(i)) {
 			return err
 		}
 		o.dequeueItem(i.NodeID, cleanupItem{container: i.ContainerID, instance: i.ID})
@@ -1433,4 +1492,51 @@ func (o *Orchestrator) volumeMover() VolumeMover {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.volumes
+}
+
+// moveClusterOffline evacuates a replicated database's members and proxies from the node: a
+// redeploy treats the node as outside (cluster_regions.go evacuating), adds members elsewhere
+// that copy the primary, switches the primary over when it is on the node, and removes the
+// members there. Clients reconnect through the other proxies; no data is copied off the node.
+func (o *Orchestrator) moveClusterOffline(ctx context.Context, nodeID string, j *offlineJob, spec moveSpec, release func(), fail func(string)) {
+	id, err := o.queueOffline(ctx, j, "to move its members off the node being taken offline")
+	if err != nil {
+		fail("could not queue the redeploy that moves its members")
+		return
+	}
+	j.dep = id
+	release()
+	live, msg, err := o.awaitDeployment(ctx, j.org, id)
+	if err != nil || !live {
+		reason := "the redeploy that moves its members did not go live; they stay on this node"
+		if msg != "" {
+			reason += ": " + msg
+		}
+		fail(reason)
+		return
+	}
+	os := o.store.Org(j.org)
+	members, err := os.DBMembers(ctx, j.svc.ID, j.env)
+	if err != nil {
+		fail("could not load its members")
+		return
+	}
+	for _, m := range members {
+		if m.NodeID == nodeID {
+			fail(fmt.Sprintf("member %d is still on this node", m.Ordinal))
+			return
+		}
+	}
+	insts, err := os.ServiceInstances(ctx, j.svc.ID, j.env)
+	if err != nil {
+		fail("could not load its instances")
+		return
+	}
+	for _, i := range insts {
+		if i.NodeID == nodeID && (i.State == core.InstanceStarting || i.State == core.InstanceHealthy || i.State == core.InstanceDraining) {
+			fail("a member or proxy still runs on this node")
+			return
+		}
+	}
+	spec.report(OfflineMoved, "")
 }

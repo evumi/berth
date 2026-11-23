@@ -99,6 +99,8 @@ export const qk = {
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
   backupTarget: (org: string) => ['org', org, 'backup-target'] as const,
+  pitr: (org: string, s: string, env?: string) => ['org', org, 'service', s, 'pitr', env ?? ''] as const,
+  pitrRestore: (org: string, s: string, restore: string) => ['org', org, 'service', s, 'pitr-restore', restore] as const,
   notifications: (org: string) => ['org', org, 'notifications'] as const,
   // Alerts and monitors: one prefix each so a write refreshes every view of them.
   alerts: (org: string) => ['org', org, 'alerts'] as const,
@@ -304,6 +306,25 @@ export const q = {
       queryFn: () => api.backups(org, s),
       // A running backup finishes in the background; follow it without a stream.
       refetchInterval: (query) => (query.state.data?.items.some((b) => b.status === 'running') ? 3_000 : false),
+    }),
+  // 404 stays an error; the card renders nothing for pitr_unsupported (no retry: it never changes).
+  pitr: (org: string, s: string, env?: string) =>
+    queryOptions({
+      queryKey: qk.pitr(org, s, env),
+      queryFn: () => api.pitr(org, s, env),
+      retry: false,
+      // Lag and ranges move on their own; a base backup or a restore moves faster.
+      refetchInterval: (query) => {
+        const v = query.state.data
+        if (!v?.enabled) return false
+        return v.bases.some((b) => b.status === 'running') ? 3_000 : 30_000
+      },
+    }),
+  pitrRestore: (org: string, s: string, restore: string) =>
+    queryOptions({
+      queryKey: qk.pitrRestore(org, s, restore),
+      queryFn: () => api.pitrRestoreStatus(org, s, restore),
+      refetchInterval: (query) => (query.state.data && ['succeeded', 'failed'].includes(query.state.data.status) ? false : 3_000),
     }),
   backupTarget: (org: string) => queryOptions({ queryKey: qk.backupTarget(org), queryFn: () => api.backupTarget(org) }),
   notifications: (org: string) =>

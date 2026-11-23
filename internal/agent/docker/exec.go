@@ -145,8 +145,13 @@ func clampSize(v int32, def, max uint) uint {
 }
 
 func (r *Runtime) pathExists(ctx context.Context, containerID, p string) bool {
-	_, err := r.cli.ContainerStatPath(ctx, containerID, client.ContainerStatPathOptions{Path: p})
-	return err == nil
+	if _, err := r.cli.ContainerStatPath(ctx, containerID, client.ContainerStatPathOptions{Path: p}); err == nil {
+		return true
+	}
+	// Podman cannot stat into a gVisor container (execio.go): ask the container. Every path
+	// checked here is a shell or a command the operator named, so running it with "-c :" is
+	// harmless; only "not found" (126/127) counts as missing.
+	return r.libpod != nil && ExecRuns(ctx, r.cli, containerID, []string{p, "-c", ":"})
 }
 
 // Read reads terminal output (raw: a TTY exec has one stream).

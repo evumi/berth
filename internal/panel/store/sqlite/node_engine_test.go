@@ -36,6 +36,7 @@ func TestNodeContainerEngineRoundtrip(t *testing.T) {
 }
 
 func TestExistingNodeMigratesAsDocker(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	ctx := context.Background()
 	n := &core.Node{ID: "old-worker", Worker: true, Version: "0.4.0", ContainerEngine: core.EnginePodman, EngineVersion: "6.1.3"}

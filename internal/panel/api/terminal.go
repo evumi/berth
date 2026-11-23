@@ -699,7 +699,11 @@ type instanceView struct {
 	NodeName     string             `json:"node_name"`
 	NodeOnline   bool               `json:"node_online"`
 	State        core.InstanceState `json:"state"`
-	CreatedAt    time.Time          `json:"created_at"`
+	// Routed is false when an instance with a backend has no routing weight: the runtime-health
+	// check withdrew it from traffic, so "healthy" alone does not mean it serves. Absent for
+	// instances nothing is routed to (background services).
+	Routed    *bool     `json:"routed,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 	// Member and Role label the instances of a replicated database: a member's ordinal and
 	// replication role, or role "proxy" (no member).
 	Member *int   `json:"member,omitempty"`
@@ -730,6 +734,10 @@ func (s *server) serviceInstances(w http.ResponseWriter, r *http.Request) {
 	out := make([]instanceView, 0, len(ins))
 	for _, in := range slices.Backward(ins) {
 		v := instanceView{ID: in.ID, DeploymentID: in.DeploymentID, NodeID: in.NodeID, State: in.State, CreatedAt: in.CreatedAt.UTC()}
+		if in.BackendAddr != "" {
+			routed := in.Weight > 0
+			v.Routed = &routed
+		}
 		if roles != nil {
 			if in.Member == databases.ProxyMember {
 				v.Role = "proxy"

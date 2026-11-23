@@ -230,7 +230,7 @@ func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 // panelRuntime is how this panel was started, for the node it moves to.
 func panelRuntime(c config) *panelmove.Runtime {
-	rt := &panelmove.Runtime{Version: version, Arch: runtime.GOARCH, DataDir: c.dataDir, Args: os.Args[1:], Environ: os.Environ()}
+	rt := &panelmove.Runtime{Version: version, Arch: runtime.GOARCH, DataDir: c.dataDir, Args: os.Args[1:], Environ: os.Environ(), AgentBinDir: agentBinDir(c)}
 	rt.Exe, _ = os.Executable()
 	if u, err := user.Current(); err == nil {
 		rt.User = u.Username

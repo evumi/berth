@@ -30,6 +30,9 @@ var ErrOutcomeUnknown = errors.New("outcome unknown")
 // advertise it (older agents keep Docker's restart policy as the only recovery).
 var ErrRecoveryUnsupported = errors.New("container recovery refused: upgrade this node agent to support it")
 
+// ErrPitrUnsupported: the node's agent predates the PostgreSQL point-in-time recovery commands.
+var ErrPitrUnsupported = errors.New("point-in-time recovery requires an upgraded agent on the database's node")
+
 // ErrExtraPortsUnsupported: the node's agent predates RunContainer.extra_ports.
 var ErrExtraPortsUnsupported = errors.New("extra ports refused: upgrade this node agent to publish database replication ports")
 
@@ -94,6 +97,12 @@ type conn struct {
 	legacySeen bool
 	// dataplane: the latest Hello/Heartbeat.dataplane (Registry.mu); nil: none reported.
 	dataplane *agentpb.DataplaneStatus
+	// ingress: the latest database external ingress status (Heartbeat.db_ingress or the result of
+	// ApplyDBIngress) and when it arrived (Registry.mu); connID names this connection, so a
+	// reconnected agent is told apart from the one a set was sent to.
+	ingress   *agentpb.DBIngressStatus
+	ingressAt time.Time
+	connID    uint64
 	nodeID    string
 	mu        sync.Mutex // grpc streams forbid concurrent Send
 	stream    agentpb.AgentService_ConnectServer
@@ -207,6 +216,7 @@ type Registry struct {
 
 	mu        sync.Mutex
 	conns     map[string]*conn
+	connSeq   uint64
 	waiters   map[string][]chan struct{} // node -> closed on (re)connect
 	pending   map[string]chan *agentpb.CommandResult
 	streams   map[string]map[*subscriber]struct{}
@@ -412,6 +422,10 @@ type Capabilities struct {
 	DBForwarderOffReason string
 	// DatabaseImport: understands RunImport and FetchImport.
 	DatabaseImport bool
+	// DBIngress: serves database external ingress listeners (ApplyDBIngress).
+	DBIngress bool
+	// DatabasePitr: understands the PostgreSQL point-in-time recovery commands.
+	DatabasePitr bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -462,6 +476,36 @@ func (r *Registry) DBForwarderOffReason(nodeID string) string {
 // Redis external TLS ports in its dataplane (Hello.db_forwarder_external_tls).
 func (r *Registry) SupportsDBForwarderExternalTLS(nodeID string) bool {
 	return r.Capabilities(nodeID).DBForwarderExternalTLS
+}
+
+// DBIngressObservation is what the panel knows of a node's database external ingress.
+type DBIngressObservation struct {
+	Connected bool
+	Capable   bool   // the connected agent advertised Hello.db_ingress
+	ConnID    uint64 // the connection the status came from
+	Status    *agentpb.DBIngressStatus
+	At        time.Time // when Status arrived (zero: none yet)
+}
+
+// DBIngress reports the node's ingress capability and last reported listener status.
+func (r *Registry) DBIngress(nodeID string) DBIngressObservation {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil {
+		return DBIngressObservation{}
+	}
+	return DBIngressObservation{Connected: true, Capable: c.caps.DBIngress, ConnID: c.connID, Status: c.ingress, At: c.ingressAt}
+}
+
+// RecordDBIngress stores the status an ApplyDBIngress result carried, if the node is still on
+// the connection it was sent over.
+func (r *Registry) RecordDBIngress(nodeID string, connID uint64, st *agentpb.DBIngressStatus) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c := r.conns[nodeID]; c != nil && c.connID == connID {
+		c.ingress, c.ingressAt = st, r.now()
+	}
 }
 
 // DataplaneDown reports whether the node's connected agent last said its dataplane does not
@@ -556,6 +600,9 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if cmd.GetRunImport() != nil && !c.caps.DatabaseImport {
 			return nil, errors.New("database import requires an upgraded agent on the database's node")
+		}
+		if (cmd.GetPitrArchive() != nil || cmd.GetPitrBaseBackup() != nil || cmd.GetPitrRestorePrepare() != nil || cmd.GetPitrRestoreFinish() != nil) && !c.caps.DatabasePitr {
+			return nil, ErrPitrUnsupported
 		}
 		if cmd.GetGeoIp() != nil && !c.caps.GeoRouting {
 			return nil, errors.New("GeoIP requires an upgraded agent")
@@ -687,6 +734,8 @@ func (r *Registry) Disconnect(nodeID string) {
 
 func (r *Registry) register(c *conn) {
 	r.mu.Lock()
+	r.connSeq++
+	c.connID = r.connSeq
 	old := r.conns[c.nodeID]
 	r.conns[c.nodeID] = c
 	ws := r.waiters[c.nodeID]
@@ -753,6 +802,10 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 		c.legacy, c.legacySeen = hb.GetLegacyResolvers(), !hb.GetLegacyResolversUnknown()
 		if dp := hb.GetDataplane(); dp != nil {
 			c.dataplane = dp
+		}
+		if c.caps.DBIngress {
+			// An agent that can serve ingress and reports nothing has no listener.
+			c.ingress, c.ingressAt = hb.GetDbIngress(), r.now()
 		}
 	}
 	r.mu.Unlock()

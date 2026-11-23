@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/panel/disaster"
+	"github.com/evumi/berth/internal/panel/store/backend"
 )
 
 type disasterFlags struct {
@@ -93,6 +94,11 @@ func recoveryCommand(args []string, out io.Writer) (bool, error) {
 	}
 	if *keyFile == "" {
 		return true, errors.New("--key-file is required")
+	}
+	if command == "backup" {
+		if err := backend.RequireSQLite(*dataDir, "berth-panel backup"); err != nil {
+			return true, err
+		}
 	}
 	if command == "recovery-key" {
 		key := make([]byte, 32)
@@ -235,6 +241,9 @@ func retireCommand(args []string, out io.Writer) error {
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected retire arguments")
+	}
+	if err := backend.RequireSQLite(*dataDir, "berth-panel retire"); err != nil {
+		return err
 	}
 	if _, err := os.Stat(filepath.Join(*dataDir, "berth.db")); err != nil {
 		return fmt.Errorf("%s is not a panel data directory: %w", *dataDir, err)

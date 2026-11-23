@@ -16,6 +16,10 @@ const (
 	CertFailed         = "certificate.failed"
 	NodeOffline        = "node.offline"
 	BackupFailed       = "backup.failed"
+	// PitrLag: a database's point-in-time recovery archive lags, is not reporting, or has a gap
+	// (internal/panel/backups). Sent when it starts (State firing) and when it clears
+	// (resolved); Detail says what.
+	PitrLag = "database.pitr_lag"
 	// GitTokenExpiring: the access token of a GitLab or Gitea connection expires soon or has
 	// expired (internal/panel/gitconn). Event.Days says how soon; Phase is PhaseExpired once past.
 	GitTokenExpiring = "git.token_expiring"
@@ -45,7 +49,7 @@ const (
 
 // Kinds lists every event kind.
 var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
-	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown}
+	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown, PitrLag}
 
 // ValidKind reports whether k is an event kind.
 func ValidKind(k string) bool {
@@ -336,6 +340,16 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			subject = "Node disk almost full: " + e.Node
 			firing = fmt.Sprintf("The data disk of node %s is %s full (threshold %s). Free space or grow the disk.", e.Node, pct(e.Value), pct(e.Threshold))
 			resolved = fmt.Sprintf("Disk use of node %s is back to %s.", e.Node, pct(e.Value))
+		}
+	case PitrLag:
+		if zh {
+			subject = fmt.Sprintf("时间点恢复归档异常：%s（%s）", where, env)
+			firing = fmt.Sprintf("数据库 %s 在 %s 环境的 WAL 归档落后或出现缺口，可恢复的时间范围受影响。", where, env)
+			resolved = fmt.Sprintf("数据库 %s 在 %s 环境的 WAL 归档已恢复正常。", where, env)
+		} else {
+			subject = fmt.Sprintf("Point-in-time recovery archive: %s (%s)", where, env)
+			firing = fmt.Sprintf("The WAL archive of %s in %s lags or has a gap; the range you can restore is affected.", where, env)
+			resolved = fmt.Sprintf("The WAL archive of %s in %s is healthy again.", where, env)
 		}
 	case UptimeDown:
 		name := e.Monitor

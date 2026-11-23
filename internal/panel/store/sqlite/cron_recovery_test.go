@@ -75,7 +75,7 @@ func TestCronRecoveryMigrationPreservesExistingRunsAndLogs(t *testing.T) {
 	must(t, err)
 	defer raw.Close()
 	raw.SetMaxOpenConns(1)
-	db := &DB{db: raw, q: raw}
+	db := newRawDB(raw)
 	names, err := fs.Glob(migrationFS, "migrations/*.sql")
 	must(t, err)
 	sort.Strings(names)
@@ -123,6 +123,7 @@ func TestCronRecoveryMigrationPreservesExistingRunsAndLogs(t *testing.T) {
 }
 
 func TestOpenUsesFullDurabilityOnEveryConnection(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	ctx := context.Background()
 	var conns []*sql.Conn

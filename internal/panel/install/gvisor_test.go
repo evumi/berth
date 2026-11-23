@@ -65,6 +65,9 @@ fi
 					t.Fatalf("missing %q in %s", want, log)
 				}
 			}
+			if strings.Contains(log, "label=disable") {
+				t.Fatalf("Docker probe containers must not carry the Podman SELinux option: %s", log)
+			}
 			if tc.name != "dns" && !strings.Contains(log, "wget -q -T 5 -O /dev/null http://berth-dns-target:8080/hostname") {
 				t.Fatal("HTTP not tested")
 			}

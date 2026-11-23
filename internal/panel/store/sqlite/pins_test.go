@@ -64,6 +64,7 @@ func TestVolumeNodePin(t *testing.T) {
 // Rows written before 0015: a service with volumes that is neither stateful nor volume_overlap
 // becomes stateful (one replica) or, if it already ran several replicas, volume_overlap.
 func TestMigrationVolumesImplyStateful(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	ctx := context.Background()
 	db := openTest(t)
 	g := buildGraph(t, db, "alpha", 1)

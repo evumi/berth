@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -239,6 +241,13 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 
 	final := a.path(dataDir)
 	a.created(standbyDir)
+	if err := setAsideRetired(final, b.MoveID); err != nil {
+		return err
+	}
+	// While the old panel still serves them: after the switch it only serves the snapshot.
+	if err := a.fetchAgents(ctx, b, final+".agents", time.Now().Add(5*time.Minute)); err != nil {
+		return fmt.Errorf("agent binaries from the old panel: %w", err)
+	}
 	if _, err := os.Stat(final); err == nil {
 		// A rerun after this move's final restore: only the service is left to (re)start. Any
 		// other directory there is an earlier panel's (this machine was the panel before): it
@@ -267,6 +276,11 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 		if err := a.host.Chown(a.path(standbyDir), b.User); err != nil {
 			return err
 		}
+	}
+	// A node's /var/lib/berth is the agent's (0700, root): the panel's own user must be able to
+	// pass through it to reach the standby and, later, the final data directory.
+	if err := traversable(filepath.Dir(a.path(dataDir)), a.path("/")); err != nil {
+		return err
 	}
 	if err := a.writeService(b, standbyDir, true); err != nil {
 		return err
@@ -330,6 +344,9 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 // control plane, and it was stopped since the switch.
 func (a *autoMoveIn) takeOver(ctx context.Context, b *panelmove.Bundle, bearer, dataDir string) error {
 	final := a.path(dataDir)
+	if err := a.installAgents(b, final+".agents", a.path(b.AgentBinDirFor(dataDir))); err != nil {
+		return err
+	}
 	// The deployments name their images by the old registry's address.
 	if b.Registry != nil {
 		if _, err := panelmove.RewriteImages(ctx, final, b.Registry.Addr, b.TargetRegistryAddr()); err != nil {
@@ -410,8 +427,9 @@ func (a *autoMoveIn) restore(ctx context.Context, stage, bearer string, key []by
 // the retired panel itself.
 func (a *autoMoveIn) fetch(ctx context.Context, stage, bearer string, dst io.Writer, deadline time.Time) error {
 	var last error
+	from := a.sources(stage)
 	for {
-		for _, base := range a.from {
+		for _, base := range from {
 			// What a broken attempt wrote must not stay in front of the next one's bytes.
 			if err := resetWriter(dst); err != nil {
 				return err
@@ -551,4 +569,157 @@ func probeHeadscale(ctx context.Context, base string) panelmove.MeshProbe {
 		case <-time.After(probePause):
 		}
 	}
+}
+
+// traversable adds search permission for others (o+x, never read) to dir and its parents up to
+// stop, so a non-root service can reach its directory below them.
+func traversable(dir, stop string) error {
+	stop = filepath.Clean(stop)
+	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+		fi, err := os.Stat(d)
+		if err != nil {
+			return err
+		}
+		if m := fi.Mode().Perm(); m&0o001 == 0 {
+			if err := os.Chmod(d, m|0o001); err != nil {
+				return fmt.Errorf("let the panel user reach %s: %w", d, err)
+			}
+		}
+		if d == stop || d == filepath.Dir(d) {
+			return nil
+		}
+	}
+}
+
+// setAsideRetired renames the data directory of a panel this machine ran before and gave away by
+// a move (it carries the retired marker), so the panel can come back to this node: that data is
+// a retired copy, never the live state, and it is kept beside for recovery. A directory without
+// the marker, or this move's own, is left to the checks that follow.
+func setAsideRetired(dir, moveID string) error {
+	if got, err := os.ReadFile(filepath.Join(dir, moveInMarker)); err == nil && moveID != "" && strings.TrimSpace(string(got)) == moveID {
+		return nil
+	}
+	r, err := disaster.Retired(dir)
+	if err != nil || r == nil {
+		return nil
+	}
+	aside := dir + ".retired-" + time.Now().UTC().Format("20060102T150405Z")
+	if err := os.Rename(dir, aside); err != nil {
+		return fmt.Errorf("set the retired panel data %s aside: %w", dir, err)
+	}
+	return nil
+}
+
+// fetchAgents downloads the agents the old panel serves into dir and checks each against the
+// digest the bundle carries; a binary already there with that digest is kept.
+func (a *autoMoveIn) fetchAgents(ctx context.Context, b *panelmove.Bundle, dir string, deadline time.Time) error {
+	if len(b.AgentBinaries) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 2 * time.Minute}
+	for name, sum := range b.AgentBinaries {
+		dst := filepath.Join(dir, name)
+		if got, err := fileSHA256(dst); err == nil && got == sum {
+			continue
+		}
+		var last error
+		for done := false; !done; {
+			for _, base := range a.from {
+				if last = downloadChecked(ctx, client, strings.TrimSuffix(base, "/")+"/downloads/"+name, dst, sum); last == nil {
+					done = true
+					break
+				}
+			}
+			if !done {
+				if time.Now().After(deadline) {
+					return fmt.Errorf("%s: %w", name, last)
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(5 * time.Second):
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// downloadChecked writes url to dst when its SHA-256 is sum.
+func downloadChecked(ctx context.Context, client *http.Client, url, dst, sum string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: %s", url, res.Status)
+	}
+	tmp := dst + ".part"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(f, h), io.LimitReader(res.Body, 512<<20))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil && hex.EncodeToString(h.Sum(nil)) != sum {
+		err = fmt.Errorf("%s: checksum mismatch", url)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// installAgents moves the fetched agents to where the new panel serves them from.
+func (a *autoMoveIn) installAgents(b *panelmove.Bundle, from, to string) error {
+	if len(b.AgentBinaries) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(to, 0o755); err != nil {
+		return err
+	}
+	for name, sum := range b.AgentBinaries {
+		src := filepath.Join(from, name)
+		if got, err := fileSHA256(src); err != nil || got != sum {
+			return fmt.Errorf("agent binary %s was not fetched before the switch", name)
+		}
+		if err := os.Rename(src, filepath.Join(to, name)); err != nil {
+			return err
+		}
+	}
+	_ = os.RemoveAll(from)
+	return a.host.Chown(to, b.User)
+}
+
+// sources are the old panel's addresses to fetch a snapshot stage from. Only the retired panel
+// itself serves the final snapshot, and an ingress relay holds a request for a healthy panel
+// origin, which no relay has once the old panel is retired: trying the public URL then costs a
+// minute per round while the private address would answer at once. So the final stage uses
+// the private addresses when there are any.
+func (a *autoMoveIn) sources(stage string) []string {
+	if stage != "final" {
+		return a.from
+	}
+	var private []string
+	for _, u := range a.from {
+		if strings.HasPrefix(u, "http://") {
+			private = append(private, u)
+		}
+	}
+	if len(private) == 0 {
+		return a.from
+	}
+	return private
 }

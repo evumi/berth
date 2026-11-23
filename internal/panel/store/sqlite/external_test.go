@@ -120,6 +120,7 @@ func TestExternalAccessStore(t *testing.T) {
 // Migration 0016 marks the database services that exist before it (what they are today) and
 // unpins rows of nodes that are gone; the store sets the marker on insert and never updates it.
 func TestCreatedDatabaseKindBackfill(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	ctx := context.Background()
 	db := openTest(t)
 	g := buildGraph(t, db, "alpha", 1)

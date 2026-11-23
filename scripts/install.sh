@@ -608,12 +608,67 @@ gv_smoke() (
 	trap '[ -z "$gv_client" ] || "$gv_cli" rm -f "$gv_client" >/dev/null 2>&1; [ -z "$gv_server" ] || "$gv_cli" rm -f "$gv_server" >/dev/null 2>&1; [ -z "$gv_network" ] || "$gv_cli" network rm "$gv_network" >/dev/null 2>&1; rmdir "$gv_probe_dir"' 0
 	trap 'exit 1' HUP INT TERM
 	gv_network=$("$gv_cli" network create "$gv_probe_name") || exit 2
-	gv_server=$("$gv_cli" create --runtime=runsc --network "$gv_network" --network-alias berth-dns-target --cap-drop ALL --security-opt no-new-privileges "$gv_image" httpd -f -p 8080 -h /etc) || exit 1
-	gv_client=$("$gv_cli" create --runtime=runsc --network "$gv_network" --cap-drop ALL --security-opt no-new-privileges "$gv_image" sleep 60) || exit 1
+	# runsc refuses an OCI spec with an SELinux process label, so Podman containers need label=disable.
+	gv_label=''
+	if gv_podman; then gv_label='--security-opt label=disable'; fi
+	# shellcheck disable=SC2086 # gv_label is a fixed two-word option, empty on Docker
+	gv_server=$("$gv_cli" create --runtime=runsc --network "$gv_network" --network-alias berth-dns-target --cap-drop ALL --security-opt no-new-privileges $gv_label "$gv_image" httpd -f -p 8080 -h /etc) || exit 1
+	# shellcheck disable=SC2086
+	gv_client=$("$gv_cli" create --runtime=runsc --network "$gv_network" --cap-drop ALL --security-opt no-new-privileges $gv_label "$gv_image" sleep 60) || exit 1
 	"$gv_cli" start "$gv_server" "$gv_client" >/dev/null || exit 1
 	"$gv_cli" exec "$gv_client" nslookup -timeout=2 berth-dns-target ${gv_dns:+"$gv_dns"} >/dev/null 2>&1 || exit 1
 	"$gv_cli" exec "$gv_client" wget -q -T 5 -O /dev/null http://berth-dns-target:8080/hostname >/dev/null 2>&1
 )
+
+# Podman 6.2's Docker-compatible create API ignores HostConfig.Runtime, so the agent cannot ask
+# the main service for runsc. A second rootful API service with runsc as its default runtime, on
+# its own socket, creates the gVisor containers; they share Podman's storage and networks and are
+# managed through the main socket.
+GV_RUNSC_UNIT=berth-podman-runsc.service
+
+gv_runsc_unit_install() {
+	gv_podman || return 0
+	gv_ru_bin=$1
+	gv_ru_podman=$(command -v podman 2>/dev/null || true)
+	case "$gv_ru_bin" in /*) ;; *) warn "no absolute runsc path; not installing $GV_RUNSC_UNIT"; return 0 ;; esac
+	[ -n "$gv_ru_podman" ] || return 0
+	gv_ru_dir="${ROOT:-}/etc/systemd/system"
+	mkdir -p "$gv_ru_dir"
+	{
+		echo "[Unit]"
+		echo "Description=Podman API with gVisor (runsc) as default runtime, for Berth sandboxed containers"
+		echo "Requires=podman.socket"
+		echo "After=podman.socket"
+		echo ""
+		echo "[Service]"
+		echo "ExecStartPre=/usr/bin/mkdir -p /run/berth"
+		echo "ExecStart=$gv_ru_podman --runtime $gv_ru_bin system service --time=0 unix:///run/berth/podman-runsc.sock"
+		echo "Restart=always"
+		echo "RestartSec=2"
+		echo ""
+		echo "[Install]"
+		echo "WantedBy=multi-user.target"
+	} >"$gv_ru_dir/$GV_RUNSC_UNIT.new"
+	# An unchanged unit is not a reason to restart the agent on every rerun.
+	gv_ru_changed=1
+	if cmp -s "$gv_ru_dir/$GV_RUNSC_UNIT.new" "$gv_ru_dir/$GV_RUNSC_UNIT"; then gv_ru_changed=0; fi
+	mv -f "$gv_ru_dir/$GV_RUNSC_UNIT.new" "$gv_ru_dir/$GV_RUNSC_UNIT"
+	systemctl daemon-reload
+	if ! systemctl enable --now "$GV_RUNSC_UNIT" >/dev/null 2>&1; then
+		warn "could not start $GV_RUNSC_UNIT (journalctl -u $GV_RUNSC_UNIT); gVisor containers are unavailable until it runs"
+		return 0
+	fi
+	if [ "$gv_ru_changed" = 1 ]; then GV_NEW=1; fi
+}
+
+gv_runsc_unit_remove() {
+	gv_podman || return 0
+	gv_ru_dir="${ROOT:-}/etc/systemd/system"
+	[ -e "$gv_ru_dir/$GV_RUNSC_UNIT" ] || return 0
+	systemctl disable --now "$GV_RUNSC_UNIT" >/dev/null 2>&1 || true
+	rm -f "$gv_ru_dir/$GV_RUNSC_UNIT"
+	systemctl daemon-reload
+}
 
 gv_verify() {
 	gv_result=0
@@ -622,12 +677,14 @@ gv_verify() {
 	0)
 		GV_READY=1
 		info "$(gv_name) runs containers with runsc; bridge DNS and service HTTP passed"
+		gv_runsc_unit_install "$gv_bin"
 		;;
 	2)
 		warn "could not prepare the gVisor network probe (image download or temporary directory); runtime left unchanged, rerun the installer to verify"
 		;;
 	*)
 		warn "gVisor bridge DNS/HTTP failed; disabling runsc for new containers"
+		gv_runsc_unit_remove
 		if "$GV_AGENT" setup-runtime --remove --name runsc >/dev/null 2>&1 && gv_restart_docker absent; then
 			# Podman: with the drop-in gone the agent stops asking for runsc, also when Podman
 			# itself still finds the binary on its stock search path (engine.PodmanRuntimeFound).
@@ -673,7 +730,7 @@ gvisor_setup() {
 	fi
 	# Does this kernel run gVisor at all (nested virtualization, seccomp, ...)? Ask runsc itself
 	# before the engine is touched.
-	if ! "$gv_bin" --network=none 'do' /bin/true >/dev/null 2>&1; then
+	if ! "$gv_bin" --network=none 'do' /bin/true </dev/null >/dev/null 2>&1; then
 		warn "gVisor does not run on this machine (runsc do failed: kernel or virtualization limits); containers use $(gv_runc). $(gv_name) was not changed."
 		return 0
 	fi
@@ -1428,6 +1485,9 @@ summary() {
 	ip_url="http://$host:$HTTP_PORT"
 	case "$HTTP_HOST" in
 	127.* | localhost | '[::1]') ip_url='' ;;
+	# A specific --http address is where the panel listens: the public IP may not reach it.
+	'' | 0.0.0.0 | '[::]' | '::') ;;
+	*) ip_url="http://$HTTP_HOST:$HTTP_PORT" ;;
 	esac
 	printf '\n'
 	if [ "$SIGNED" = 1 ]; then

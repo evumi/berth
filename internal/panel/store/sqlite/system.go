@@ -49,7 +49,12 @@ func (s *systemStore) UserByID(ctx context.Context, id string) (*core.User, erro
 }
 
 func (s *systemStore) UserByEmail(ctx context.Context, email string) (*core.User, error) {
-	u, err := scanUser(s.d.q.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE email = ?`, strings.TrimSpace(email)))
+	// SQLite's email column is NOCASE; PostgreSQL has a unique index on lower(email) instead.
+	where := `email = ?`
+	if s.d.pg {
+		where = `lower(email) = lower(?)`
+	}
+	u, err := scanUser(s.d.q.QueryRowContext(ctx, `SELECT `+userCols+` FROM users WHERE `+where, strings.TrimSpace(email)))
 	return u, mapErr(err, "user")
 }
 
@@ -223,19 +228,19 @@ const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
 	arch, builder, cordoned, short_environment_dns, short_service_dns, container_engine, engine_version`
 
-const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error, ingress_backends`
+const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error, ingress_backends, database_ingress`
 
 func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
 	var status string
-	var ingress, worker, relayed, runsc, extAllow, edge, builder, cordoned int
+	var ingress, worker, relayed, runsc, extAllow, edge, builder, cordoned, dbIngress int
 	var seen, created, reported, offlineAt int64
 	var warnings, offlineState, backends string
 	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
 		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS, &n.ContainerEngine, &n.EngineVersion,
-		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError, &backends); err != nil {
+		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError, &backends, &dbIngress); err != nil {
 		return nil, err
 	}
 	if backends != "" {
@@ -243,7 +248,7 @@ func scanNode(s scanner) (*core.Node, error) {
 	}
 	n.ExternalAllowlist = extAllow == 1
 	n.EdgeProxy = edge == 1
-	n.Builder, n.Cordoned = builder == 1, cordoned == 1
+	n.Builder, n.Cordoned, n.DatabaseIngress = builder == 1, cordoned == 1, dbIngress == 1
 	n.OfflineState = core.NodeOfflineState(offlineState)
 	if offlineAt != 0 {
 		at := fromTS(offlineAt)
@@ -312,6 +317,11 @@ func (s *systemStore) SetNodePublicAddress(ctx context.Context, id, addr string)
 func (s *systemStore) SetNodeScheduling(ctx context.Context, id string, sc store.NodeScheduling) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET worker = ?, builder = ?, cordoned = ? WHERE id = ?`,
 		b2i(sc.Worker), b2i(sc.Builder), b2i(sc.Cordoned), id)
+	return affected(res, err, "node")
+}
+
+func (s *systemStore) SetNodeDatabaseIngress(ctx context.Context, id string, on bool) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET database_ingress = ? WHERE id = ?`, b2i(on), id)
 	return affected(res, err, "node")
 }
 
@@ -508,6 +518,9 @@ func (s *systemStore) DeleteNode(ctx context.Context, id string) error {
 		if _, err := d.q.ExecContext(ctx, `UPDATE database_external_access SET node_id = '' WHERE node_id = ?`, id); err != nil {
 			return err
 		}
+		if _, err := d.q.ExecContext(ctx, `DELETE FROM database_external_ingress WHERE node_id = ?`, id); err != nil {
+			return err
+		}
 		if _, err := d.q.ExecContext(ctx, `DELETE FROM node_metrics WHERE node_id = ?`, id); err != nil {
 			return err
 		}
@@ -600,8 +613,12 @@ func (s *systemStore) PutNodeMetrics(ctx context.Context, points []store.NodeMet
 	return s.d.atomic(ctx, func(t *DB) error {
 		for _, p := range points {
 			// A point for a node deleted since its heartbeats were summed is dropped.
-			if _, err := t.q.ExecContext(ctx, `INSERT OR REPLACE INTO node_metrics(`+nodeMetricCols+`)
-				SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?)`,
+			if _, err := t.q.ExecContext(ctx, `INSERT INTO node_metrics(`+nodeMetricCols+`)
+				SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM nodes WHERE id = ?)
+				ON CONFLICT(node_id, at) DO UPDATE SET detailed = excluded.detailed, mem_total_mb = excluded.mem_total_mb,
+				mem_used_mb = excluded.mem_used_mb, workloads_mb = excluded.workloads_mb, buildkit_mb = excluded.buildkit_mb,
+				ingress_mb = excluded.ingress_mb, proxies_mb = excluded.proxies_mb, registry_mb = excluded.registry_mb,
+				agent_mb = excluded.agent_mb, panel_mb = excluded.panel_mb, system_other_mb = excluded.system_other_mb`,
 				p.NodeID, ts(p.At), p.Detailed, p.TotalMB, p.UsedMB, p.WorkloadsMB, p.BuildkitMB, p.IngressMB,
 				p.ProxiesMB, p.RegistryMB, p.AgentMB, p.PanelMB, p.SystemOtherMB, p.NodeID); err != nil {
 				return mapErr(err, "node metrics")

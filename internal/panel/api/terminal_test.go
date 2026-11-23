@@ -409,7 +409,7 @@ func TestTerminalPermissionsAndErrors(t *testing.T) {
 	if err := tw.h.db.System().UpsertNode(ctx, off); err != nil {
 		t.Fatal(err)
 	}
-	onOff := &core.Instance{DeploymentID: tw.dep, NodeID: off.ID, ContainerID: "ctr_off", State: core.InstanceHealthy}
+	onOff := &core.Instance{DeploymentID: tw.dep, NodeID: off.ID, ContainerID: "ctr_off", State: core.InstanceHealthy, Weight: 1, BackendAddr: "10.0.0.9:1234"}
 	if err := tw.h.db.Org(o).CreateInstance(ctx, onOff); err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +428,8 @@ func TestTerminalPermissionsAndErrors(t *testing.T) {
 	// the instances list shows the node's state
 	var l list[instanceView]
 	tw.viewer.must(200, "GET", "/orgs/"+o+"/services/"+tw.svc+"/instances", nil, &l)
-	if len(l.Items) != 2 || l.Items[0].ID != onOff.ID || l.Items[0].NodeOnline || l.Items[1].NodeName != "tokyo-1" || !l.Items[1].NodeOnline {
+	if len(l.Items) != 2 || l.Items[0].ID != onOff.ID || l.Items[0].NodeOnline || l.Items[1].NodeName != "tokyo-1" || !l.Items[1].NodeOnline ||
+		l.Items[0].Routed == nil || !*l.Items[0].Routed || l.Items[1].Routed != nil {
 		t.Fatalf("instances %+v", l.Items)
 	}
 	tw.owner.must(404, "GET", "/orgs/"+o+"/services/"+svc.ID+"/instances", nil, nil)

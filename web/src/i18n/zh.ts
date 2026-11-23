@@ -5,6 +5,7 @@ import { panelMoveZh } from './panel-move'
 import { logDrainsZh, logSearchZh } from './log-history'
 import { storageZh } from './storage'
 import { dbOptionsZh } from './db-options'
+import { pitrZh } from './pitr'
 import { extensionsZh } from './extensions'
 import { alertsZh, uptimeZh } from './alerts'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
@@ -15,6 +16,7 @@ export const zh = {
   panelMove: panelMoveZh,
   storage: storageZh,
   dbOptions: dbOptionsZh,
+  pitr: pitrZh,
   extensions: extensionsZh,
   logSearch: logSearchZh,
   logDrains: logDrainsZh,
@@ -2371,6 +2373,7 @@ export const zh = {
     shell: 'Shell',
     shellAuto: '自动选择',
     nodeOffline: '节点离线',
+    notServing: '已撤出流量',
     connect: '连接',
     reconnect: '重新连接',
     close: '断开',

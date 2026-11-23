@@ -149,8 +149,21 @@ type ExternalAccess struct {
 	TLSKeySealed []byte
 	TLSHosts     []string
 	TLSIssuer    string // "self_signed" (default) or "platform"; empty = self_signed
+	// MultiIngress: the optional multi-ingress mode (ARCHITECTURE §14): besides the node the
+	// port is reserved on, the ingress nodes of ExternalIngressNodes listen on the same port and
+	// forward to the database over the private network. Off by default.
+	MultiIngress bool
 	UpdatedBy    string
 	UpdatedAt    time.Time
+}
+
+// ExternalIngress is one ingress node of a multi-ingress database: Position orders the nodes
+// DNS prefers (lowest first).
+type ExternalIngress struct {
+	OrgID     string
+	ServiceID string
+	NodeID    string
+	Position  int
 }
 
 // ExternalHold is the external port a database instance was started with (migration 0016).
@@ -273,6 +286,14 @@ type DataStore interface {
 	// core.ErrConflict when another enabled row, or a live instance of another service (an
 	// ExternalHold), holds the same (node, port).
 	SetExternalAccess(ctx context.Context, a *ExternalAccess) error
+	// ExternalIngressNodes lists the service's multi-ingress nodes in preference order (empty:
+	// none; the service must be one of this org's, core.ErrNotFound otherwise).
+	ExternalIngressNodes(ctx context.Context, serviceID string) ([]string, error)
+	// SetExternalIngressNodes replaces the list (order = preference) in one transaction. When
+	// the service's access is enabled in multi-ingress mode its port must be free on every node
+	// (no other service's access row, live hold or ingress row there): core.ErrConflict
+	// otherwise, saying nothing of the other tenant. The service's access row must exist.
+	SetExternalIngressNodes(ctx context.Context, serviceID string, nodeIDs []string) error
 	// HoldExternalPort records the external port an instance of this org is about to be started
 	// with (before RunContainer, so the port is reserved from the first moment it may be bound).
 	HoldExternalPort(ctx context.Context, h *ExternalHold) error
@@ -309,6 +330,9 @@ type DataSystemStore interface {
 	// is closing). A database that is not placed yet reserves nothing, so nodeID "" returns
 	// nothing: its port is checked on the node it is placed on. Only port numbers leave this call.
 	ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error)
+	// ExternalIngressTargets lists every ingress node of every enabled multi-ingress database
+	// across orgs (the reconciler loads each service through its org's store afterwards).
+	ExternalIngressTargets(ctx context.Context) ([]ExternalIngress, error)
 	// ExternalPortsBetween lists the external ports in [lo, hi] any database of any org was
 	// given or requested, enabled or not, on any node, plus live holds. Only port numbers leave
 	// this call (shared preview database gateway ports skip them).

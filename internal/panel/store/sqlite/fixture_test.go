@@ -14,6 +14,9 @@ var fixtureSchema dbtemplate.Template
 
 func openTest(t *testing.T) *DB {
 	t.Helper()
+	if pgEnabled() {
+		return openTestPG(t)
+	}
 	path := fixtureSchema.Clone(t, func(path string) error {
 		db, err := Open(path)
 		if err != nil {

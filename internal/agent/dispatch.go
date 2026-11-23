@@ -36,13 +36,15 @@ type dispatcher struct {
 	rt       Runtime
 	builder  Builder
 	backup   BackupRunner
-	health   *health.Checker
-	routes   *traefik.Writer
-	mesh     *mesh.Joiner
-	cache    *resultCache
-	cmdSem   chan struct{}
-	logSem   chan struct{}
-	send     func(ctx context.Context, m *agentpb.AgentMessage) bool
+	// pitr runs the point-in-time recovery commands; nil: refused.
+	pitr   PitrRunner
+	health *health.Checker
+	routes *traefik.Writer
+	mesh   *mesh.Joiner
+	cache  *resultCache
+	cmdSem chan struct{}
+	logSem chan struct{}
+	send   func(ctx context.Context, m *agentpb.AgentMessage) bool
 
 	streamsMu sync.Mutex
 	streams   map[string]context.CancelFunc
@@ -229,6 +231,11 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			sem = nil
 		case *agentpb.PanelMessage_VolumeUsage:
 			// Sizing volumes walks them; the measurement cache serializes it instead.
+			sem = nil
+		case *agentpb.PanelMessage_PitrArchive, *agentpb.PanelMessage_PitrBaseBackup,
+			*agentpb.PanelMessage_PitrRestorePrepare, *agentpb.PanelMessage_PitrRestoreFinish:
+			// A base backup or a volume build runs for hours and the restore finish waits for a
+			// database: none of them may hold the slots deploys need.
 			sem = nil
 		case *agentpb.PanelMessage_DatabaseControl:
 			// A switchover runs while the deploy holding command slots waits for it, and a
@@ -675,6 +682,21 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Error: warn, Result: &agentpb.CommandResult_EnvProxies{EnvProxies: r}}
 
+	case *agentpb.PanelMessage_DbIngress:
+		ing, okIng := d.envProxies.(DBIngress)
+		if !okIng || !ing.Ingress() {
+			return &agentpb.CommandResult{Error: "database external ingress is not available on this node"}
+		}
+		st, err := ing.ApplyDBIngress(ctx, c.DbIngress)
+		if err != nil {
+			res := fail(err, nil)
+			if st != nil {
+				res.Result = &agentpb.CommandResult_DbIngress{DbIngress: st}
+			}
+			return res
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DbIngress{DbIngress: st}}
+
 	case *agentpb.PanelMessage_ExternalAllowlist:
 		ext, okExt := d.envProxies.(ExternalPorts)
 		if !okExt {
@@ -720,6 +742,10 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, red)
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
+
+	case *agentpb.PanelMessage_PitrArchive, *agentpb.PanelMessage_PitrBaseBackup,
+		*agentpb.PanelMessage_PitrRestorePrepare, *agentpb.PanelMessage_PitrRestoreFinish:
+		return d.pitrCommand(ctx, msg)
 
 	case *agentpb.PanelMessage_DatabaseQuery:
 		runner, ok := d.browse.(interface {

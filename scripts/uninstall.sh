@@ -35,7 +35,8 @@ PANEL_ENV="$CONF_DIR/panel.env"
 AGENT_ENV="$CONF_DIR/agent.env"
 UNIT_DIR='/etc/systemd/system'
 # Stopped in this order: the agent first, so it cannot recreate what is removed after it.
-UNITS=(berth-agent.service berth-dataplane.service berth-panel.service)
+# berth-podman-runsc.service exists on Podman nodes only; it is skipped where absent.
+UNITS=(berth-agent.service berth-podman-runsc.service berth-dataplane.service berth-panel.service)
 # Transient (systemd-run --collect) during a panel move: it can be stopped, not disabled.
 MOVE_IN_UNIT='berth-panel-move-in.service'
 
@@ -331,7 +332,7 @@ stop_services() {
 			fi
 		done
 	fi
-	for u in berth-agent.service berth-dataplane.service berth-panel.service; do
+	for u in "${UNITS[@]}"; do
 		if [ -e "$UNIT_DIR/$u" ]; then
 			found=1
 			run rm -f -- "$UNIT_DIR/$u"
@@ -341,6 +342,11 @@ stop_services() {
 			run rm -rf -- "$UNIT_DIR/$u.d"
 		fi
 	done
+	# The gVisor API socket of a Podman node; systemd removes it with the service, this covers a crash.
+	if [ "$ENGINE" = podman ] && [ -e /run/berth/podman-runsc.sock ]; then
+		found=1
+		run rm -f -- /run/berth/podman-runsc.sock
+	fi
 	if [ "$found" = 1 ]; then
 		FOUND=1
 		if [ "$HAVE_SYSTEMD" = 1 ]; then

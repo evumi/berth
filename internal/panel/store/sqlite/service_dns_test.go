@@ -37,6 +37,9 @@ func TestServiceDNSIdentityScopedImmutableAndMigrated(t *testing.T) {
 	if err == nil {
 		t.Fatal("database allowed mutation")
 	}
+	if db.pg {
+		return // the legacy-migration half rewrites the SQLite schema
+	}
 	// Re-run a real migration over old services and keep every identifier/reference unchanged.
 	_, err = db.db.Exec(`DROP TRIGGER services_dns_label_immutable; DROP INDEX services_dns_label; ALTER TABLE services DROP COLUMN dns_label; ALTER TABLE instances DROP COLUMN service_dns_label; ALTER TABLE nodes DROP COLUMN short_service_dns; DELETE FROM schema_migrations WHERE version='0046_service_dns'`)
 	must(t, err)

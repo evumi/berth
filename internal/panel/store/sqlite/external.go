@@ -13,19 +13,18 @@ import (
 
 func (s *orgStore) ExternalAccess(ctx context.Context, serviceID string) (*store.ExternalAccess, error) {
 	var a store.ExternalAccess
-	var enabled int
-	var tlsOn int
+	var enabled, tlsOn, multi int
 	var cidrs, hosts string
 	var up int64
 	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, service_id, enabled, requested_port, port, allow_cidrs, node_id,
-		tls, tls_cert_pem, tls_key_sealed, tls_hosts, tls_issuer, updated_by, updated_at
+		tls, tls_cert_pem, tls_key_sealed, tls_hosts, tls_issuer, updated_by, updated_at, multi_ingress
 		FROM database_external_access WHERE org_id = ? AND service_id = ?`, s.org, serviceID).
 		Scan(&a.OrgID, &a.ServiceID, &enabled, &a.RequestedPort, &a.Port, &cidrs, &a.NodeID,
-			&tlsOn, &a.TLSCertPEM, &a.TLSKeySealed, &hosts, &a.TLSIssuer, &a.UpdatedBy, &up)
+			&tlsOn, &a.TLSCertPEM, &a.TLSKeySealed, &hosts, &a.TLSIssuer, &a.UpdatedBy, &up, &multi)
 	if err != nil {
 		return nil, mapErr(err, "external access")
 	}
-	a.Enabled, a.TLS, a.UpdatedAt = enabled == 1, tlsOn == 1, fromTS(up)
+	a.Enabled, a.TLS, a.UpdatedAt, a.MultiIngress = enabled == 1, tlsOn == 1, fromTS(up), multi == 1
 	a.AllowCIDRs, a.TLSHosts = []string{}, []string{}
 	if err := json.Unmarshal([]byte(cidrs), &a.AllowCIDRs); err != nil {
 		return nil, fmt.Errorf("external access: allow_cidrs: %w", err)
@@ -75,16 +74,119 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 			if n > 0 {
 				return fmt.Errorf("external port: %w", core.ErrConflict)
 			}
+			// Another service's multi-ingress listener on this node holds the port too.
+			if err := x.ingressConflict(ctx, a.ServiceID, a.Port, a.NodeID); err != nil {
+				return err
+			}
+		}
+		if a.Enabled && a.MultiIngress && a.Port > 0 {
+			// The same port must be free on each of this service's own ingress nodes.
+			nodes, err := x.ExternalIngressNodes(ctx, a.ServiceID)
+			if err != nil {
+				return err
+			}
+			for _, n := range nodes {
+				if err := x.portConflict(ctx, a.ServiceID, a.Port, n); err != nil {
+					return err
+				}
+			}
 		}
 		_, err := x.d.q.ExecContext(ctx, `INSERT INTO database_external_access(service_id, org_id, enabled, requested_port, port,
-			allow_cidrs, node_id, tls, tls_cert_pem, tls_key_sealed, tls_hosts, tls_issuer, updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			allow_cidrs, node_id, tls, tls_cert_pem, tls_key_sealed, tls_hosts, tls_issuer, updated_by, updated_at, multi_ingress) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(service_id) DO UPDATE SET enabled=excluded.enabled, requested_port=excluded.requested_port, port=excluded.port,
 			allow_cidrs=excluded.allow_cidrs, node_id=excluded.node_id, tls=excluded.tls, tls_cert_pem=excluded.tls_cert_pem,
-			tls_key_sealed=excluded.tls_key_sealed, tls_hosts=excluded.tls_hosts, tls_issuer=excluded.tls_issuer, updated_by=excluded.updated_by, updated_at=excluded.updated_at
+			tls_key_sealed=excluded.tls_key_sealed, tls_hosts=excluded.tls_hosts, tls_issuer=excluded.tls_issuer, updated_by=excluded.updated_by, updated_at=excluded.updated_at,
+			multi_ingress=excluded.multi_ingress
 			WHERE database_external_access.org_id = excluded.org_id`,
 			a.ServiceID, x.org, b2i(a.Enabled), a.RequestedPort, a.Port, string(cj), a.NodeID,
-			b2i(a.TLS), a.TLSCertPEM, a.TLSKeySealed, string(hj), a.TLSIssuer, a.UpdatedBy, ts(a.UpdatedAt))
+			b2i(a.TLS), a.TLSCertPEM, a.TLSKeySealed, string(hj), a.TLSIssuer, a.UpdatedBy, ts(a.UpdatedAt), b2i(a.MultiIngress))
 		return mapErr(err, "external port")
+	})
+}
+
+// ingressConflict is core.ErrConflict when another service's enabled multi-ingress listener
+// holds port on nodeID.
+func (s *orgStore) ingressConflict(ctx context.Context, serviceID string, port int, nodeID string) error {
+	var n int
+	if err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM database_external_ingress i
+		JOIN database_external_access a ON a.service_id = i.service_id
+		WHERE i.node_id = ? AND a.port = ? AND a.enabled = 1 AND a.multi_ingress = 1 AND i.service_id <> ?`, nodeID, port, serviceID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("external port: %w", core.ErrConflict)
+	}
+	return nil
+}
+
+// portConflict is core.ErrConflict when any other service holds port on nodeID: an enabled
+// access row placed there, a live hold, or a multi-ingress listener.
+func (s *orgStore) portConflict(ctx context.Context, serviceID string, port int, nodeID string) error {
+	var n int
+	if err := s.d.q.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM database_external_access WHERE enabled = 1 AND port = ? AND node_id = ? AND service_id <> ?) +
+		(SELECT COUNT(*) FROM database_external_holds h JOIN instances i ON i.id = h.instance_id
+			WHERE h.node_id = ? AND h.port = ? AND h.service_id <> ? AND i.state IN `+liveStates+`)`,
+		port, nodeID, serviceID, nodeID, port, serviceID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("external port: %w", core.ErrConflict)
+	}
+	return s.ingressConflict(ctx, serviceID, port, nodeID)
+}
+
+func (s *orgStore) ExternalIngressNodes(ctx context.Context, serviceID string) ([]string, error) {
+	if _, err := s.Service(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	rows, err := s.d.q.QueryContext(ctx, `SELECT node_id FROM database_external_ingress WHERE org_id = ? AND service_id = ?
+		ORDER BY position, node_id`, s.org, serviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) SetExternalIngressNodes(ctx context.Context, serviceID string, nodeIDs []string) error {
+	seen := map[string]bool{}
+	for _, n := range nodeIDs {
+		if n == "" || seen[n] {
+			return fmt.Errorf("external ingress node: %w", core.ErrInvalid)
+		}
+		seen[n] = true
+	}
+	return s.tx(ctx, func(x *orgStore) error {
+		a, err := x.ExternalAccess(ctx, serviceID)
+		if err != nil {
+			return err
+		}
+		if a.Enabled && a.MultiIngress && a.Port > 0 {
+			for _, n := range nodeIDs {
+				if err := x.portConflict(ctx, serviceID, a.Port, n); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := x.d.q.ExecContext(ctx, `DELETE FROM database_external_ingress WHERE org_id = ? AND service_id = ?`, x.org, serviceID); err != nil {
+			return err
+		}
+		for i, n := range nodeIDs {
+			if _, err := x.d.q.ExecContext(ctx, `INSERT INTO database_external_ingress(service_id, org_id, node_id, position, created_at) VALUES (?,?,?,?,?)`,
+				serviceID, x.org, n, i, ts(now())); err != nil {
+				return mapErr(err, "external ingress node")
+			}
+		}
+		return nil
 	})
 }
 
@@ -133,6 +235,25 @@ func (s *orgStore) ExternalHolds(ctx context.Context, serviceID string) ([]store
 	return out, rows.Err()
 }
 
+func (s *systemStore) ExternalIngressTargets(ctx context.Context) ([]store.ExternalIngress, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT g.org_id, g.service_id, g.node_id, g.position
+		FROM database_external_ingress g JOIN database_external_access a ON a.service_id = g.service_id AND a.org_id = g.org_id
+		WHERE a.enabled = 1 AND a.multi_ingress = 1 ORDER BY g.service_id, g.position, g.node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.ExternalIngress
+	for rows.Next() {
+		var e store.ExternalIngress
+		if err := rows.Scan(&e.OrgID, &e.ServiceID, &e.NodeID, &e.Position); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func (s *systemStore) ExternalPortsBetween(ctx context.Context, lo, hi int) ([]int, error) {
 	rows, err := s.d.q.QueryContext(ctx, `SELECT port FROM database_external_access WHERE port BETWEEN ? AND ?
 		UNION SELECT requested_port FROM database_external_access WHERE requested_port BETWEEN ? AND ?
@@ -162,7 +283,10 @@ func (s *systemStore) ExternalPortsInUse(ctx context.Context, nodeID, exceptServ
 		UNION
 		SELECT h.port FROM database_external_holds h JOIN instances i ON i.id = h.instance_id
 			WHERE h.service_id <> ? AND h.node_id = ? AND i.state IN `+liveStates+`
-		ORDER BY 1`, exceptServiceID, nodeID, exceptServiceID, nodeID)
+		UNION
+		SELECT a.port FROM database_external_ingress g JOIN database_external_access a ON a.service_id = g.service_id
+			WHERE a.enabled = 1 AND a.multi_ingress = 1 AND a.port > 0 AND g.service_id <> ? AND g.node_id = ?
+		ORDER BY 1`, exceptServiceID, nodeID, exceptServiceID, nodeID, exceptServiceID, nodeID)
 	if err != nil {
 		return nil, err
 	}

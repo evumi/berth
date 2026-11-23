@@ -5,6 +5,7 @@ import { panelMoveEn } from './panel-move'
 import { logDrainsEn, logSearchEn } from './log-history'
 import { storageEn } from './storage'
 import { dbOptionsEn } from './db-options'
+import { pitrEn } from './pitr'
 import { extensionsEn } from './extensions'
 import { alertsEn, uptimeEn } from './alerts'
 import type { Messages } from './zh'
@@ -16,6 +17,7 @@ export const en: Messages = {
   panelMove: panelMoveEn,
   storage: storageEn,
   dbOptions: dbOptionsEn,
+  pitr: pitrEn,
   extensions: extensionsEn,
   logSearch: logSearchEn,
   logDrains: logDrainsEn,
@@ -2393,6 +2395,7 @@ export const en: Messages = {
     shell: 'Shell',
     shellAuto: 'Automatic',
     nodeOffline: 'node offline',
+    notServing: 'not serving traffic',
     connect: 'Connect',
     reconnect: 'Reconnect',
     close: 'Disconnect',

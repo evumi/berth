@@ -166,3 +166,15 @@ type refusingAgent struct{}
 func (refusingAgent) Send(context.Context, string, *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	return &agentpb.CommandResult{Error: "the panel already moved to this node"}, nil
 }
+
+// A panel whose state cannot move (PostgreSQL) says so in its status, before any Start.
+func TestStatusListsUnsupported(t *testing.T) {
+	m := New(Config{DataDir: t.TempDir(), Epoch: 1, Settings: memSettings{}, Unsupported: "this panel stores its state in PostgreSQL"})
+	st, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Blockers) != 1 || st.Blockers[0] != "this panel stores its state in PostgreSQL" {
+		t.Fatalf("blockers %q", st.Blockers)
+	}
+}

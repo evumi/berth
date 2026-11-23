@@ -89,7 +89,14 @@ enables `podman.socket` and `podman-restart.service`, orders the units after `po
 starts Traefik through `podman` with its configuration directory relabelled for SELinux
 (`z`), and never installs Podman or falls back to Docker. It refuses
 to change the engine of an installed node. `gvisor.sh` registers `runsc` through
-`setup-runtime` and runs its smoke test without `127.0.0.11`. `uninstall.sh` reads the engine
+`setup-runtime` and runs its smoke test without `127.0.0.11`. After the smoke test passes it also
+installs `berth-podman-runsc.service`, a second Podman API service on
+`unix:///run/berth/podman-runsc.sock` (`BERTH_RUNSC_SOCKET`) with `runsc` as default runtime:
+Podman 6.2's compat create ignores `HostConfig.Runtime`, so gVisor containers are created through
+that socket, with SELinux labelling off, and managed through the main one. A Podman node reports
+`runsc` only while that service answers with it (checked through libpod inspect); `podman stop`
+is honoured as an operator stop. `install.sh` takes `--backend-cidr`; `buildkitd` runs as
+`container_engine_t` under SELinux. `uninstall.sh` reads the engine
 from the unit and removes the `mangle` chains and the drop-in.
 
 ### 2.6 Tests
@@ -126,7 +133,7 @@ Podman. Running it changed these:
 | # | Phase | Owner | Exit criterion |
 |---|---|---|---|
 | 3b | **Forwarder on Podman.** The forwarder's DNS answers same-environment aliases itself and stops depending on `<gateway>:53` being free, or aardvark-dns forwards to it | agent-runtime | Aliases, VIP names and external names resolve on a Podman node; cross-environment names do not |
-| 4b | **A real host.** Everything so far ran against Podman in a container. Install with `--engine podman` on a host and check: unit ordering, containers after a reboot (`podman-restart.service` starts `always` and `unless-stopped`, not the service containers' `on-failure`), SELinux enforcing (Traefik's dynamic directory is mounted with `z` for it, which has not run on an enforcing host), `runsc` end to end | agent-runtime, installer | A fresh node joins, serves, and comes back after a reboot |
+| 4b | **A real host.** Everything so far ran against Podman in a container. Install with `--engine podman` on a host and check: unit ordering, containers after a reboot (`podman-restart.service` starts `always` and `unless-stopped`, not the service containers' `on-failure`), SELinux enforcing (Traefik's dynamic directory is mounted with `z` for it, which has not run on an enforcing host), `runsc` end to end. A first real-host run (Fedora, enforcing SELinux, Podman 6.2) found and fixed the buildkitd SELinux type, the compat API ignoring the runtime (now the runsc API service, §2.5), and recovery after a reboot; more hosts remain to be tried | agent-runtime, installer | A fresh node joins, serves, and comes back after a reboot |
 | 4c | **Install dialog.** The web node-install dialog offers the engine; `docker_iptables_off` and the "Restarting Docker" hints get engine-neutral text | web | |
 | 5 | **Migration and rollback.** Refuse to start while the other engine still holds `berth.managed` containers; volume transfer between engines (reuse `volcopy`), image re-pull, firewall hand-over | agent-runtime, orchestrator | A volume-pinned service survives Docker → Podman → Docker on one node with data and ownership intact |
 | 6 | **Control node on Podman** (registry container, Headscale moves, `scripts/install.sh`) | orchestrator, integrator | Optional |
@@ -144,7 +151,7 @@ the normal deploy flow.
 | A firewall or firewalld reload flushes the `mangle` jumps | Tenant traffic bypasses Berth's drops until the next apply | The reconcile loop re-asserts the jumps; `isolation=false` stops scheduling |
 | Podman versions differ per distribution | Behaviour drift | One minimum in the agent and the installer; CI pins one release |
 | Two isolation implementations | Review and test cost on every network change | One rule generator, engine-specific only at the hook (`moveChains`); both engines in CI |
-| Never run on a host (phase 4b) | Reboot, SELinux or unit-ordering faults on the first real node | Documented as opt-in for non-production nodes until 4b is done |
+| Little host time (phase 4b) | Reboot, SELinux or unit-ordering faults on the first real node | Documented as opt-in for non-production nodes until 4b is done |
 
 ## 6. Decisions
 

@@ -704,6 +704,8 @@ export interface ServiceInstance {
   node_name: string
   node_online: boolean
   state: 'starting' | 'healthy' | 'draining'
+  /** False when an instance with a backend has no routing weight (withdrawn from traffic); absent when nothing is routed to it. */
+  routed?: boolean
   created_at: string
   /** Clustered databases: the member ordinal. Absent for proxies. */
   member?: number
@@ -2711,4 +2713,62 @@ export interface ApprovalsView {
   can_approve: boolean
   /** Why the current user cannot decide. */
   reason?: string
+}
+
+// ---------- Point-in-time recovery (PostgreSQL) ----------
+export type PitrStatus = 'disabled' | 'starting' | 'streaming' | 'retrying' | 'failed'
+export type PitrBaseStatus = 'running' | 'succeeded' | 'failed' | 'expired'
+export type PitrRestoreStatus = 'preparing' | 'deploying' | 'replaying' | 'finalizing' | 'succeeded' | 'failed'
+
+export interface PitrRange {
+  from: string
+  to: string
+}
+export interface PitrGap extends PitrRange {
+  id: string
+  timeline: number
+  from_lsn: string
+  to_lsn: string
+  reason: string
+  detected_at: string
+}
+export interface PitrBase {
+  id: string
+  status: PitrBaseStatus
+  trigger: 'enable' | 'scheduled' | 'manual' | 'gap'
+  size_bytes: number
+  started_at: string
+  finished_at?: string
+  error?: string
+  start_lsn: string
+  timeline: number
+  server_version: string
+}
+export interface PitrRestore {
+  id: string
+  source_service_id: string
+  new_service_id: string
+  target_time: string
+  status: PitrRestoreStatus
+  replayed_until?: string | null
+  error?: string
+  created_at: string
+  finished_at?: string | null
+}
+export interface PitrView {
+  service_id: string
+  environment_id: string
+  enabled: boolean
+  window_days: number
+  status: PitrStatus
+  status_detail?: string
+  lag_bytes: number
+  lag_seconds: number
+  recoverable_until?: string | null
+  ranges: PitrRange[]
+  gaps: PitrGap[]
+  storage_bytes: number
+  reported_at?: string
+  bases: PitrBase[]
+  restores: PitrRestore[]
 }

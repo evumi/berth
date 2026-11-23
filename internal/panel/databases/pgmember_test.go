@@ -29,7 +29,7 @@ func runPostgresMemberScript(t *testing.T, pgdata string, env map[string]string)
 	script = strings.Replace(script, "mkdir -p /docker-entrypoint-initdb.d\n", "", 1)
 	script = strings.Replace(script, "> /docker-entrypoint-initdb.d/00-berth-replication.sh", "> /dev/null", 1)
 	script = strings.ReplaceAll(script, "chown -R postgres:postgres \"$PGDATA\"", "true")
-	script = script[:strings.Index(script, "exec docker-entrypoint.sh")] + "echo started\n"
+	script = script[:strings.Index(script, "exec docker-entrypoint.sh")] + "echo started\nprintf 'args:%s\\n' \"$*\"\n"
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin:/usr/sbin:/sbin", "PGDATA=" + pgdata, "POSTGRES_PASSWORD=pw", "POSTGRES_USER=app",
 		"BERTH_MEMBER=1", "BERTH_PRIMARY_HOST=pg--m0"}
@@ -44,6 +44,9 @@ func dataDir(t *testing.T, files map[string]string) string {
 	t.Helper()
 	d := t.TempDir()
 	for name, body := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(d, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(d, name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -96,4 +99,13 @@ func TestPostgresMemberScriptGuardsAPromotedPrimary(t *testing.T) {
 			}
 		})
 	}
+}
+
+func readFile(t *testing.T, dir, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

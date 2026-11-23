@@ -29,6 +29,7 @@ type p2Flags struct {
 	backupAllowHTTP    bool
 	backupAllowPrivate bool
 	backupHour         hourFlag
+	pitrMaxWindowDays  int
 }
 
 // hourFlag is a UTC hour 0-23; out-of-range values fail flag parsing. Unset means
@@ -61,6 +62,7 @@ func (f *p2Flags) register() {
 	flag.BoolVar(&f.backupAllowHTTP, "backup-allow-http", false, "accept http:// S3 endpoints for backups (development, e.g. a local MinIO)")
 	flag.BoolVar(&f.backupAllowPrivate, "backup-allow-private", false,
 		"let backup S3 endpoints resolve to loopback/private/mesh/panel-host addresses (development, e.g. a local MinIO)")
+	flag.IntVar(&f.pitrMaxWindowDays, "pitr-max-window-days", backups.PitrDefaultMaxWindowDays, "longest recoverable window a database may ask for with point-in-time recovery, in days")
 	flag.Var(&f.backupHour, "backup-hour", "default UTC hour 0-23 of the daily backup of new databases (0 = midnight)")
 }
 
@@ -82,7 +84,7 @@ func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, log 
 	// ---- wiring (owner: data): template databases bound to an existing Postgres get a
 	// dedicated database/role through the same agent dispatch member control already uses. ----
 	dbs.Isolator = &databases.ControlIsolator{Store: db, Agents: agents}
-	b := backups.New(backups.Config{AllowHTTP: f.backupAllowHTTP, AllowPrivate: f.backupAllowPrivate, Log: log.With("component", "backups")},
+	b := backups.New(backups.Config{AllowHTTP: f.backupAllowHTTP, AllowPrivate: f.backupAllowPrivate, PitrMaxWindowDays: f.pitrMaxWindowDays, Log: log.With("component", "backups")},
 		db, box, dbs, agents, n.Notify)
 	return &p2{dbs: dbs, notify: n, backups: b}
 }

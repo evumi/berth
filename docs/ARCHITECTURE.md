@@ -312,7 +312,7 @@ previous live deployment once the new one is live.
    re-reads the instance, deployment, service and environment and sends `RecoverContainer`
    only if all of these hold: the instance is still healthy on that node with that container,
    its deployment is the live one with nothing newer queued or running, the service is not
-   being deleted and is not a database cluster, the environment is active, and (for services
+   being deleted and is not a database cluster with several members, the environment is active, and (for services
    with volumes) no other instance holds the volumes, except explicitly allowed
    same-deployment `volume_overlap` replicas. The agent inspects the container and
    starts it under the instance lock, and only when it exited and Docker is neither running
@@ -321,6 +321,18 @@ previous live deployment once the new one is live.
    timeline note and stops until a new deployment. An explicit `docker stop` of a serving
    instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
    are never sent the command.
+   After a node reboot every instance the reboot left exited is recovered, not one per
+   service: recoveries of a service take turns, and an attempt that finds another one waits
+   and re-arms instead of being dropped (a deployment still takes precedence). A database
+   with one member and its proxy recover like any container; a proxy kept from an earlier
+   deployment counts as live while its service's deployment is. The reconnect Hello handles
+   multi-member databases: Postgres, MySQL and MongoDB members, whose role the panel never
+   changes outside a deployment, and every proxy (they hold no data and follow the primary) are
+   started again in place; only Redis and libSQL clusters, whose replicas the panel promotes
+   when a node goes away, are redeployed (one queued redeploy, unless one is queued or
+   running). The agent starts a gVisor container once more when `runsc` refuses the start
+   because a killed sandbox left its overlay filestore behind. The config listener retries
+   `EADDRNOTAVAIL` on a bridge gateway quietly for two minutes after a reboot.
    **Runtime health** (`runtime_health.go`). Every 15 seconds (`RuntimeHealthInterval`),
    bounded to four concurrent service checks, the panel checks live application instances
    through agents advertising `runtime_health_recovery`; instances that are failing are
@@ -333,7 +345,10 @@ previous live deployment once the new one is live.
    pause, CPU burst) as a failure, and withdrawing every replica turns a slow service into
    the not-ready page while taking its backends out of the ingress pool. The last replica
    keeps its traffic, with the Traefik/edge health checks deciding per backend, until its
-   restart is due; then it is drained like the others. After the configured startup window,
+   restart is due; then it is drained like the others. An instance stopped outside Berth
+   (`docker stop`, `podman stop`) stays stopped, but runtime health still inspects it: it
+   withdraws its traffic without restarting it and restores the weight once the operator
+   starts it. The instances API reports this as `routed: false`. After the configured startup window,
    Berth restarts an unhealthy process, using the existing recovery budget and backoff. A Docker start never restores traffic; only successful health probes do. Agent
    connection failures are unknown, not application failures. Recovery occupies the service's
    deployment slot, so stop/delete waits for it and deployment cannot race it. Database cluster
@@ -1528,6 +1543,16 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   or a destination does not come back in time the node becomes `failed` and the stopped
   services are deployed on it again (the failed state allows a start where the volumes are);
   taking it offline again retries. Per-item reports are in memory and are rebuilt by the plan.
+  A Git or Worker service whose image was built on the node without a registry is rebuilt on
+  another worker at the same commit (the old instances serve until the replacement is live,
+  as in a drain). A replicated Postgres, MySQL or Redis is evacuated by a redeploy that
+  treats the node as outside its regions (see "Deployment regions"); MongoDB and libSQL are
+  still refused. A multi-member database's members, not the service's bootstrap volume pin,
+  say whether it still has data on the node. The stop step tolerates instances the rolling
+  replace already retired. Bringing the node online restores the cordon the administrator had
+  before the take-offline; a retry keeps what the first attempt recorded (after a panel
+  restart, unknown, which leaves the node uncordoned), so a failed attempt's own cordon is
+  never restored.
   Bringing a node online clears its state and cordon; workloads already moved stay where they are.
 - **Panel endpoints** (system setting `agent_endpoints`): addresses agents dial before `--panel`.
   The panel pushes `SetPanelEndpoints` on change and on Hello when the agent's list differs
@@ -1734,6 +1759,19 @@ takes the final snapshot under the directory lock and serves it at
 `/api/v1/panel-move/final`, ahead of every other handler; `berth-panel move-in` on the target
 fetches and restores it. The token derives the bearer and the snapshot key; the old panel
 stores a hash of the bearer and the key, never the token. See RECOVERY.md §4a.
+Move details that matter without a mesh: a specific `--http` address is rewritten to the
+target's backend IP (only the wildcard is kept), and the target fetches the final snapshot
+only from the old panel's private origin (its `--http` address, or its node's backend IP for
+a wildcard); the public URL is not used there, because the ingress relay holds the request for
+an origin that no longer exists. A panel with no private origin gets a blocker that refuses
+the switch, and so does a panel that stores its state in PostgreSQL; both show in the move
+status before a target is chosen. The bundle names each agent binary the panel serves
+(`/downloads/`, agent upgrades) with its SHA-256; the target downloads and verifies them
+from the old panel and installs them where the new panel serves agents from. The move-in
+grants search permission (`o+x`) on the parents of the data directory, which the node
+installer leaves 0700 root. A node that kept the data directory of a panel it gave away is a
+valid target: the move-in sets that directory aside as `panel.retired-<time>` (kept for
+recovery) when it carries the retirement marker, and still refuses one without it.
 
 The panel's image registry keeps its images in a Docker volume on the panel's machine, outside
 the data directory, so the snapshots carry only its credential. A move copies the images
@@ -2543,6 +2581,15 @@ exec with a TTY (`internal/agent/docker/exec.go`). API contract in API.md "Termi
   rate) and the
   real-panel browser suite (`web/e2e-real`, against the devserver's echo shell).
 
+**File access in gVisor containers.** Under gVisor the root filesystem lives in the sandbox,
+so Podman's archive API cannot read or write a running container (and Docker's writes to
+`/tmp` land beside the sandbox's own `/tmp`). The agent writes temporary files (the MongoDB
+backup and import configuration) through a shared exec helper (tar run in the container as
+root, like the archive API), and falls back to it where the archive API fails: shell
+detection, file secrets, database control file reads and external TLS rotation. The CLI
+terminal sends Ctrl-D on piped stdin EOF and waits for the shell's exit instead of closing the
+socket, so piped input runs.
+
 ## 14. Database external access
 
 An opt-in public port for a database service (Dokploy's "external credentials"). Packages:
@@ -2769,8 +2816,94 @@ connection and external access".
     address, full handshakes): TLS handshake p50/p99 442/638 µs against 561/822 µs for the
     deployed HAProxy proxy, PING over TLS 19/25 µs against 23/31 µs, SET/GET -P 1 116k/121k
     ops/s against 28k/27k (96k/100k without its CPU limit), 13.4 against 18.2 µs CPU per request.
+- **DNS enumeration** (`deploy.platformExternalAccesses`): a database is "live" for DNS and for
+  certificate hot reloads when its proxy runs, or, for a replicated Redis in forwarder mode (no
+  proxy instance: the node's dataplane serves the port), when any member runs. Such a Redis is
+  rotated through its row and the node's east-west set. `DBRecordsWanted` therefore keeps its
+  record across `certs.reconcileDBRecords`, follows `ExternalAccess.NodeID` when the pin moves,
+  and drops it only when access is disabled. A hand-made `CNAME` for the same host (the workaround
+  used while the record was missing) conflicts with the platform's `A` record: delete it, then the
+  next `certs` sync writes the record; the provider refuses an `A` next to a `CNAME`, which is
+  logged ("database DNS record reconcile").
+- **Multi-ingress** (optional, off by default; `database_external_access.multi_ingress`,
+  `database_external_ingress`, `nodes.database_ingress`, migration 0095; `internal/panel/dbingress`,
+  `internal/agent/eastwest/ingress.go`, `internal/agent/netfwd/pgneg.go`): besides the database's
+  own node, ingress nodes listen on the same external port and forward over the private network to
+  the database, so a client may be sent to the nearest or any healthy ingress.
+  - *Scope*: PostgreSQL and Redis, `tls_issuer: "platform"` only (one wildcard certificate covers
+    every node; a self-signed one is name-constrained to one host). It adds listeners; the database
+    stays pinned to its node and keeps that node's listener, so enabling or disabling it never
+    redeploys or moves members or volumes. Unpinning the database from its node (dropping the
+    node-local listener) is not part of it.
+  - *Authorization and reservation*: a platform admin marks a node `database_ingress` (so no
+    tenant can place a listener or squat a port on nodes not offered); the database selects 1-8 of
+    them in preference order. The one port is reserved on every selected node against other
+    databases' pins, live holds and ingress listeners (cross-org, answered only "conflict"), checked
+    in the same transaction as the write (`SetExternalIngressNodes`, `SetExternalAccess`) and by
+    `dbexternal.Assign`'s auto pick. The agent additionally refuses reserved ports and ports a host
+    process listens on.
+  - *Panel loop* (`dbingress.Manager`): every 30 s and on any change (API write, certificate
+    renewal, route refresh, node authorization) it computes each eligible node's full listener
+    set through the org-scoped store and pushes `ApplyDBIngress` where the set changed, was not
+    acknowledged, is not what the node reports (a restarted agent lost the keys), or the node
+    reconnected. Eligible: authorized, in service, connected, `Hello.db_ingress` (older agents are
+    never sent a set; the view says `agent_too_old`). Backends: PostgreSQL, the healthy PgBouncer
+    proxy instances' backend addresses (so connections go through the pooler, which routes to the
+    primary and handles switchover as for internal clients); Redis, the forwarder route (members
+    the node can dial, recorded primary, probe user), which follows `ROLE master`. No backend:
+    the listener is `closed` (port kept, every source dropped), not open to a dead end. The key
+    and probe password travel only over the mTLS stream and are memory-only on the agent.
+  - *Agent*: a listener reuses the external-listener path of §11 (`extRoutes`/`extRules`): the
+    dataplane listens on `[::]:<port>` (dual stack), terminates TLS and forwards; the allowlist is a
+    rule in `BERTH-EXTERNAL-INPUT` for both families, written before the listener opens, matching
+    the **client's own address**: the connection ends on this node, so nothing a downstream hop does
+    can change the source, and the leg to the database is the platform's private network, never
+    reachable from outside. A restricted listener is withheld while rules are not enforced; a closed
+    one is never served; a removed one closes before its rule goes (DROP until closed).
+    PostgreSQL listeners speak the PostgreSQL negotiation, not generic SNI: `SSLRequest` is answered
+    `S` before the handshake, `GSSENCRequest` `N`, PostgreSQL 17 direct TLS (ALPN `postgresql`)
+    works, a plaintext startup or cancel gets an `ErrorResponse` and is never forwarded, and bytes
+    pipelined behind the `SSLRequest` fail the handshake instead of reaching the pooler.
+  - *Confirmation*: every 20 s each open listener is checked from the node itself over loopback (not
+    subject to the allowlist): the listener serves the certificate it was given and it has not
+    expired, the protocol negotiation answers, and a connection reaches the database (Postgres:
+    the connection stays open after the handshake, i.e. the proxy dialed; Redis: `PING` answered by
+    the master). The result rides on every heartbeat (`Heartbeat.db_ingress`) and the apply result.
+    No credentials are sent or logged.
+  - *DNS*: `DBRecordsWanted` publishes the first selected node (the owner's order) whose report is
+    fresh (90 s), names the set last sent, says `serving` and has done so for 20 s; none: the
+    database's own node. The host keeps a single `A` record (the DNS providers write one record per
+    name), so this is a preference with failover, not load balancing; a failed or unconfirmed
+    ingress never produces a record.
+  - *Changes*: allowlist, port, certificate renewal, a proxy or primary move (the backends are
+    recomputed from the live instances), a node going up or down and the off switch all converge
+    through the same loop. Disabling external access, or withdrawing a node's authorization, closes
+    the listeners at once (fail closed). Turning the mode off, or deselecting a node, removes the
+    node from DNS first and keeps it listening for 3 minutes (`DrainFor`) so clients that resolved it
+    earlier are not cut. A panel restart during a drain closes it immediately (the safe direction).
+    The deselected row is already gone, so the manager reports the draining ports
+    (`DrainingPorts`) and `dbexternal.Assign` treats them as taken on that node (`Policy.Draining`)
+    until the listener has closed.
+  - *The database's own node*: the API refuses it when the list is chosen, but the database can
+    move onto a listed node later (offline evacuation, redeploy). The saved list is kept, and the
+    manager never serves ingress on the node the database currently runs on (view reason
+    `database_node`, and a listener already there is closed at once, not drained: the database
+    publishes the same port there). DNS then simply skips it; if the database moves away again the
+    node serves again.
+  - *Reconnect boundary*: an agent or dataplane upgrade keeps listeners but closes established TLS
+    sessions once (their TLS state lives in the process); a Redis master change closes the old
+    master's sessions; a PgBouncer switchover is the pooler's own behaviour. No already open session
+    is moved to another primary.
+  - *Not done here*: several `A` records per host (needs the DNS provider interface to hold record
+    sets), MySQL (ProxySQL's own handshake negotiation), unpinning the database from a node, web UI.
 - **Proven by**: `internal/panel/dbexternal` (reserved ports, CIDR parsing, assignment and
-  uniqueness), `internal/panel/store/sqlite/external_test.go` and the cross-tenant cases,
+  uniqueness), `internal/panel/dbingress` (listener sets, authorization, readiness, drain,
+  revocation), `internal/agent/netfwd/pgneg_test.go` (SSLRequest, GSSENCRequest, direct TLS,
+  plaintext refusal), `internal/agent/eastwest/ingress_test.go` (rules for both families, fail
+  closed, withheld, restart, end-to-end check), `internal/panel/store/sqlite/external_ingress_test.go`
+  and the cross-tenant cases, `internal/panel/deploy/dbcert_forwarder_test.go` and
+  `dbcert_ingress_test.go` (DNS for a forwarder-mode Redis, node moves, only disabling removes the
+  record, ingress DNS), `internal/panel/store/sqlite/external_test.go` and the cross-tenant cases,
   `internal/panel/api/external_test.go` (validation, 409 across orgs without leaking, role,
   redeploy vs live push, closing: closed push, reserved until replaced, audit, no password in
   any response), `internal/panel/api/crossorg_external_test.go` (other org's ids 404, pin to a
@@ -3213,7 +3346,9 @@ only a new or changed member count is checked, so an existing two-member cluster
 - **Switchover** per engine:
   - Postgres: PgBouncer pauses on every proxy (running transactions finish, new ones wait), the
     old primary rejects new TCP and socket clients, terminates existing clients, checkpoints
-    and stops cleanly (which ships all its WAL), the target is promoted
+    and stops cleanly (which ships all its WAL; the fence reloads the configuration in one
+    statement and waits for it in the next, because a backend applies a reload only between
+    statements, and it terminates the other sessions one by one), the target is promoted
     once it replayed up to the old primary's last position (30 s, else the old primary is
     started again and nothing changes), the proxies are pointed at it and resume.
   - MySQL: ProxySQL takes the old primary offline (soft), it is fenced (`super_read_only`
@@ -3274,7 +3409,14 @@ only a new or changed member count is checked, so an existing two-member cluster
   and primary, the deployment fails with the old primary fenced and proxies paused. The marker
   survives panel restarts; subsequent deployments refuse to restart the old primary until the
   target is confirmed. An unresolved marker can require operator recovery. Postgres keeps its
-  fence across container restarts; only an explicit control operation removes it.
+  fence across container restarts; only an explicit control operation removes it. When the
+  fence itself fails, nothing was promoted: the pending promotion is withdrawn, the old primary
+  is unfenced and the proxies resume on it (Postgres, MySQL). A Postgres marker left by an
+  older failure is settled the same way when the recorded primary still answers as primary
+  beside a target that still replicates (a promote is sent only after the old primary is
+  stopped); a lost promote reply stays unresolved.
+- **MongoDB initiation**: `rs_sync` asks `hello` for `setName` instead of `replSetGetStatus`,
+  because mongosh 2 throws a failed command as an error that a `try/catch` does not see.
 - **MongoDB elections**: deployments reconcile the actual primary before replacing members;
   workbench requests discover the live primary instead of trusting stored roles. Two voting
   members are rejected for new configurations; an existing pair must first expand to at least
@@ -4662,6 +4804,85 @@ agent ──LogChunk{IMPORT} (redacted, capped)──▶ panel log tail ─▶ G
   forms) before it leaves the node; the panel scrubs the command's credentials and token again
   before storing the error or the 64 KiB log tail.
 
+## Database point-in-time recovery
+
+PostgreSQL databases can be restored to any moment inside a window (`internal/agent/pitr`,
+`internal/panel/backups/pitr*.go`; API in docs/API.md "Point-in-time recovery"; design and the
+reasons for the choices in docs/proposals/database-pitr.md).
+
+```
+database container (official image, unchanged)         agent of the primary's node            object storage
+┌──────────────────────────┐  replication protocol  ┌──────────────────────────────┐
+│ postgres primary         │───────────────────────▶│ WAL archiver (in-process)    │──▶ pitr/wal/<tli>/<segment>.gz
+│  physical slot berth_pitr│  backend port binding  │  heartbeat transaction / 30 s│    pitr/wal/<tli>/<segment>.partial.gz
+│                          │      moby exec         │                              │
+│ pg_basebackup -D - -Ft ──│───────────────────────▶│ gzip + multipart upload      │──▶ pitr/base/<time>/base.tar.gz, meta.json
+└──────────────────────────┘                        └──────────────────────────────┘
+```
+
+- **Nothing is archived from inside the container and no storage credential enters it.** The
+  agent follows the primary over the replication protocol (`pgconn`; the address is the
+  backend port binding it finds on the managed container itself, like the database browser)
+  and keeps the physical slot `berth_pitr`. Streaming always starts at a segment boundary
+  (a restore reads segment files as they are; PostgreSQL refuses one that starts with
+  zeros). A full segment is uploaded as `<name>.gz` and its `.partial.gz` removed; the
+  unfinished one is overwritten every 60 s when it changed. The slot's flush position is the
+  last uploaded byte, so the primary recycles WAL only after it is in storage.
+- **The recoverable time is exact, not estimated.** A target time is reached by stopping at the
+  first commit record later than it; with none in the archive PostgreSQL refuses to finish. The
+  archiver therefore commits a tiny transaction (`pg_current_xact_id()`) every 30 s and
+  records its start time with the position after its commit; `recoverable_until` is the start
+  time (minus one second) of the newest heartbeat whose commit is archived. A busy or idle
+  database both keep it moving.
+- **The primary's disk is protected.** The member script sets `max_slot_wal_keep_size=4096`
+  (`databases.PitrMaxSlotWALKeepMB`); an archiver that finds `-1` (a database deployed before
+  this release) refuses to create its slot and says to deploy again. A stalled archive makes
+  PostgreSQL invalidate the slot instead of filling the disk. The archiver then makes a new
+  slot, records a **gap** (`pitr_gaps`, from the last archived position to the new start) and
+  the panel takes a base backup at once. The same path handles a failover onto a server that
+  never had the WAL. A promoted primary's new timeline is followed (the server ends the old
+  one; the history file is uploaded and streaming continues on the new timeline from the
+  start of the segment the switch is in).
+- **The panel drives it every minute** (`Manager.PitrTick`, started with the backup
+  scheduler): it sends `PitrArchive ensure` to the node of the current primary with the last
+  archived position as the resume hint (an agent restart brings the archiver back this way;
+  a changed storage key or credentials replace it; a moved primary gets `stop` on the old
+  node first), stores the answer (`database_pitr`), records gaps, runs the daily base backup
+  (a failed one is retried after an hour and notifies `backup.failed`), applies retention
+  hourly (`pitr.go` pitrRetain: keep the newest base that started before the window opens
+  and everything after; WAL stored before it started goes) and raises or clears
+  `database.pitr_lag`. The command is idempotent and answers with the archiver's status, so
+  no unsolicited report channel is needed; panel downtime does not stop archiving.
+- **Ranges and bases** are pure functions of the stored rows (`pitr_plan.go`): a base backup
+  is restorable from its end time up to the archive's end or the first gap after its start; a
+  gap splits the range; a restore uses the newest base that reaches the target.
+- **A restore is always a new database** (`pitr_restore.go`). The panel creates the service
+  (same catalog version, size and role/database names, a new password) and pins its volume to
+  the node; the agent builds the volume through the volume import path a node move uses, from a
+  tar it writes while reading the base backup and the WAL from storage: the base files, then
+  `berth-restore/wal/` (partial segments padded with zeros) and `berth-restore/target`.
+  The deployment then starts the member script, whose restore branch (`postgresMemberScript`)
+  arms `recovery.signal` on the first start, passes a fixed `restore_command` (a local copy)
+  and `recovery_target_time` read from the file after a strict UTC-timestamp check,
+  `recovery_target_action=promote`; after promotion the signal is gone and a restart does not
+  recover again. The panel polls `pg_is_in_recovery()` through the agent, then the agent sets
+  the new password (statement on stdin, never argv) and deletes `berth-restore/`. A restore
+  that was replaying survives a panel restart; one that was building its volume is failed.
+  The restored database archives on its own, in its own prefix, when the source did.
+- **Security.** Storage credentials exist in the panel (sealed) and in agent memory only. Every
+  command is a fixed argv or the replication protocol; the only user-controlled values are the
+  target time (validated twice, see above) and the new service's name (the service name rules).
+  Every id loads through `store.Store.Org(orgID)` (cross-tenant tests in
+  `store/sqlite/pitr_test.go` and `api/pitr_test.go`), object keys carry the org id, the
+  endpoint goes through the backup `netguard` policy and errors are redacted by the agent and
+  scrubbed by the panel.
+- **Verified where.** `internal/agent/pitr` tests run a real PostgreSQL cluster built from local
+  binaries (skipped where `initdb` is missing): WAL equality with `pg_wal`, resume, storage
+  outage, an invalidated slot, and a whole base backup, archive and restore to a target time
+  through the exec path, including the password change. The member script's restore branch is
+  tested as a shell script (`databases/pgrestore_test.go`). What needs real hosts: gVisor under
+  Docker and Podman, the node's port bindings and a real S3 target (see the proposal's status).
+
 ## Native database workbench execution
 
 The existing fixed `/data` browser is retained. `/services/{service}/query` is an explicitly
@@ -5643,3 +5864,66 @@ HTTP service).
   (`ErrHealthcheckUnsupported`), so a mixed fleet fails such a deploy with an upgrade message
   before any container is created. The probe's detail is redacted in full and only then cut to
   300 bytes on a rune boundary.
+
+## PostgreSQL store (optional)
+
+SQLite stays the default: `berth.db` in the data directory, WAL, `synchronous=FULL`. With
+`--database-url postgres://...` (env `BERTH_DATABASE_URL`, or `--database-url-file`) the panel
+keeps its own state in PostgreSQL instead. [POSTGRES.md](POSTGRES.md) is the operator guide; this
+section is the design.
+
+**One implementation, two engines.** `internal/panel/store/sqlite` implements `store.Store` over
+`database/sql`; its package name is historical and it serves both engines (`DB.pg`). Queries are
+written once, in the SQLite dialect with `?` placeholders. `sqlConn`/`sqlTx` (`dialect.go`)
+rewrite a statement for PostgreSQL on its way to the driver (`?` to `$n`, `INSERT OR IGNORE` to
+`ON CONFLICT DO NOTHING`, `instr` to `strpos`, scalar `max(a, b)` to `GREATEST`, `LIMIT -1`), and
+`pgArgs` maps booleans to 0/1 and a nil `[]byte` to an empty blob, as SQLite stores them. The few
+queries that read inside JSON columns (`sqljson.go`) and the email lookup branch on `DB.pg`.
+Statements must stay in the common subset: PostgreSQL infers a parameter's type from its context,
+so a parameter compared with an integer literal is `CAST(? AS BIGINT)`, and a column named in
+`ON CONFLICT ... DO UPDATE SET c = t.c + excluded.c` is table-qualified. Time stays an integer
+(nanoseconds, `BIGINT`), booleans stay integers, JSON stays `TEXT`.
+
+**Schema per engine.** `migrations/` is SQLite's history. `migrations_pg/` is a baseline
+(`0094_baseline.sql`: SQLite's schema at 0094 translated once: `BIGINT`, `BYTEA`, identity
+columns, plpgsql versions of the five triggers, `lower()` unique indexes where SQLite used
+`COLLATE NOCASE`) followed by one file per later migration under the same name. A migration
+added for SQLite therefore needs a `migrations_pg/` twin; `TestMigrationHistoriesMatch` fails
+without it and `TestSchemasMatch` (PostgreSQL run) compares every table and column of the two
+schemas. SQLite's implicit `rowid`, used as the insertion-order tie-breaker in `ORDER BY ...,
+rowid DESC`, is an identity column named `rowid` on the tables whose queries use it
+(deployments, cron_runs, audit_log, scale_events, orgs, worker_versions, deployment_approvals).
+
+**Transactions.** SQLite's `IMMEDIATE` transactions run one writer at a time and the store's
+read-then-write sequences rely on that. On PostgreSQL every `Tx`/`atomic` takes
+`pg_advisory_xact_lock` first, the same exclusion, also across panels. A bare failed statement
+aborts a PostgreSQL transaction (SQLite continues), so a statement whose failure the code handles
+runs in a savepoint (`DB.savepoint`, used by `CreateService`'s slug retry). Reads and
+single-statement writes outside a transaction are not serialized. The lock is deliberately
+conservative: it keeps both engines behaviourally identical and can be narrowed per method later.
+
+**One panel per database.** The panel's loops assume they are alone. `DB.AcquireSingleWriter`
+holds a session advisory lock for the life of the process; a second panel on the same database
+fails at start with a clear error, and a panel whose lock connection breaks stops. This is not
+active/active; the database is a place to keep state, not a failover mechanism for the panel.
+
+**Features that work on `berth.db` as a file refuse with PostgreSQL**, loudly and before they
+touch anything: control-plane backups (`--dr-*`, `berth-panel backup`), `--standby`, panel
+moves (`panelmove.Config.Unsupported`: starting one is refused), `berth-panel retire`,
+`move-headscale`, and the in-panel panel self-update (its safety net is the `VACUUM INTO` pre-upgrade copy; agent rollouts still work).
+A `store-backend` marker file in the data directory (`internal/panel/store/backend`) lets the
+offline commands refuse, and keeps a directory that belongs to a PostgreSQL panel from silently
+starting an empty SQLite one. `master.key` and `ca/` still live in the data directory and still
+have to be backed up with the database.
+
+**Migration.** `berth-panel migrate-db --from <berth.db|data dir> --to <url>` snapshots the SQLite
+file (`VACUUM INTO`, the original is untouched), migrates the snapshot to this binary's schema,
+and copies every table into an empty PostgreSQL database in one transaction (tables in foreign
+key order, batched multi-row inserts, identity sequences moved past the copied values), then
+compares each table's row count on both sides. Any mismatch rolls everything back. A non-empty
+target is refused. On success the data directory is marked as a PostgreSQL panel.
+
+**Tests.** The store suite (`internal/panel/store/sqlite`, including every cross-tenant test)
+runs on SQLite always and on PostgreSQL too when `BERTH_TEST_PG_DSN` is set: each test gets a
+database cloned from one migrated template. Tests that rewrite the SQLite schema to replay an old
+migration are SQLite-only (`skipPG`).

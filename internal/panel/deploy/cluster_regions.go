@@ -32,13 +32,22 @@ import (
 func (c *cluster) regions() []string { return c.r.svc.DeploymentRegions }
 
 // nodeInRegions: node may hold members under the deployment regions. A node whose record was
-// not loaded never counts as in-region.
+// not loaded never counts as in-region, and a node being taken offline never does: its members
+// are evacuated as from a region left out (offline.go), with or without a region list.
 func (c *cluster) nodeInRegions(id string) bool {
+	n, ok := c.nodes[id]
+	if ok && evacuating(n) {
+		return false
+	}
 	if len(c.regions()) == 0 {
 		return true
 	}
-	n, ok := c.nodes[id]
 	return ok && core.InRegions(n.Region, c.regions())
+}
+
+// evacuating reports a node that is being taken offline.
+func evacuating(n core.Node) bool {
+	return n.Cordoned && n.OfflineState == core.NodeOfflineMoving
 }
 
 // proxyOutside reports whether the proxy on node id is outside the regions. load only loads
@@ -46,7 +55,7 @@ func (c *cluster) nodeInRegions(id string) bool {
 // must not read as outside. A node that cannot be loaded is outside (it is gone). In keep mode
 // nothing is outside: the members stay, and so do their proxies.
 func (c *cluster) proxyOutside(ctx context.Context, id string) bool {
-	if c.keep || len(c.regions()) == 0 {
+	if c.keep {
 		return false
 	}
 	_ = c.node(ctx, id)
@@ -122,11 +131,17 @@ func (c *cluster) describeNode(id string) string {
 // that the in-region members can be added; otherwise it only checks the external-access pin.
 func (c *cluster) checkRegions(ctx context.Context, legacy []*core.Instance, want int) error {
 	regions := c.regions()
-	if len(regions) == 0 || c.keep {
+	if c.keep {
 		return nil // keep mode: a proxy restore, nothing moves (and nothing is refused)
+	}
+	if len(regions) == 0 && len(c.outsideMembers()) == 0 {
+		return nil // Auto, and no member on a node being taken offline
 	}
 	r := c.r
 	list := strings.Join(regions, ", ")
+	if list == "" {
+		list = "(any node not being taken offline)"
+	}
 	if pin := r.pinnedNode(); pin != "" {
 		if err := c.node(ctx, pin); err != nil {
 			return err

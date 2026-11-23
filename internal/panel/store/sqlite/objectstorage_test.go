@@ -63,6 +63,7 @@ func TestObjectStorageScopeAndLifecycle(t *testing.T) {
 }
 
 func TestStorageMigrationPreservesEnabledCapabilities(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	db := openTest(t)
 	g := buildGraph(t, db, "existing", 334)
 	ctx := context.Background()

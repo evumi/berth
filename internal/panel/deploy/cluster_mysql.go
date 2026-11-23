@@ -93,7 +93,7 @@ func (e mysqlEngine) switchover(ctx context.Context, c *cluster, to int) (err er
 	}
 	fence, err := c.control(ctx, c.inst[from], "fence", "", "")
 	if err != nil {
-		return err
+		return c.fenceFailed(ctx, from, to, err)
 	}
 	_, perr := c.control(ctx, c.inst[to], "promote", "", fence.GetPosition())
 	if err := c.finishPromotion(ctx, to, perr); err != nil {

@@ -94,6 +94,9 @@ type RedisRoute struct {
 type TLSRoute struct {
 	CertPEM []byte `json:"cert_pem,omitempty"`
 	KeyPEM  []byte `json:"key_pem,omitempty"`
+	// Postgres: PostgreSQL's TLS negotiation (netfwd.TLSSpec.Postgres). Older dataplanes ignore it
+	// and would serve plain TLS, so the agent only sends it to one that reports ingress support.
+	Postgres bool `json:"postgres,omitempty"`
 }
 
 // DNSNet is a vipdns.Network.
@@ -267,7 +270,7 @@ func toSpec(r Route) netfwd.RouteSpec {
 		s.Redis = &netfwd.RedisSpec{Members: append([]netip.AddrPort(nil), r.Redis.Members...), Primary: r.Redis.Primary, User: r.Redis.User, Password: r.Redis.Password}
 	}
 	if r.TLS != nil {
-		s.TLS = &netfwd.TLSSpec{CertPEM: r.TLS.CertPEM, KeyPEM: r.TLS.KeyPEM}
+		s.TLS = &netfwd.TLSSpec{CertPEM: r.TLS.CertPEM, KeyPEM: r.TLS.KeyPEM, Postgres: r.TLS.Postgres}
 	}
 	return s
 }
@@ -279,7 +282,7 @@ func FromSpec(s netfwd.RouteSpec) Route {
 		r.Redis = &RedisRoute{Members: append([]netip.AddrPort(nil), s.Redis.Members...), Primary: s.Redis.Primary, User: s.Redis.User, Password: s.Redis.Password}
 	}
 	if s.TLS != nil {
-		r.TLS = &TLSRoute{CertPEM: s.TLS.CertPEM, KeyPEM: s.TLS.KeyPEM}
+		r.TLS = &TLSRoute{CertPEM: s.TLS.CertPEM, KeyPEM: s.TLS.KeyPEM, Postgres: s.TLS.Postgres}
 	}
 	return r
 }

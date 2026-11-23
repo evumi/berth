@@ -116,7 +116,7 @@ func (s *orgStore) WAFEvents(ctx context.Context, f core.WAFEventFilter) ([]core
 		args = append(args, f.Before)
 	}
 	if f.RuleID > 0 {
-		q.WriteString(` AND EXISTS (SELECT 1 FROM json_each(event,'$.matches') WHERE json_extract(value,'$.rule_id') = ?)`)
+		q.WriteString(wafRuleMatch(s.d.pg))
 		args = append(args, f.RuleID)
 	}
 	q.WriteString(" ORDER BY id DESC LIMIT ?")
@@ -150,6 +150,6 @@ func (s *orgStore) WAFStats(ctx context.Context, project string) (core.WAFStats,
 	if _, err := s.Project(ctx, project); err != nil {
 		return v, err
 	}
-	err := s.d.q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(action='block'),0),coalesce(sum(action='log'),0) FROM waf_events WHERE org_id = ? AND project_id = ?`, s.org, project).Scan(&v.Total, &v.Blocked, &v.Logged)
+	err := s.d.q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(CASE WHEN action='block' THEN 1 ELSE 0 END),0),coalesce(sum(CASE WHEN action='log' THEN 1 ELSE 0 END),0) FROM waf_events WHERE org_id = ? AND project_id = ?`, s.org, project).Scan(&v.Total, &v.Blocked, &v.Logged)
 	return v, err
 }

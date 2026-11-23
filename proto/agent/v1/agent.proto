@@ -199,6 +199,15 @@ message Hello {
   // the panel records "docker" with docker_version.
   string container_engine = 80;
   string engine_version = 81;
+  // The agent serves database external ingress listeners (ApplyDBIngress): TLS listeners on this
+  // node's host addresses that forward to a database on other nodes over the private network.
+  // Needs the forwarder's dataplane (db_forwarder_external_tls). False (older agents): the panel
+  // never selects the node as an ingress.
+  bool db_ingress = 82;
+  // Understands the PitrArchive, PitrBaseBackup, PitrRestorePrepare and PitrRestoreFinish
+  // commands (PostgreSQL point-in-time recovery). Unset (older agents): the panel refuses to
+  // enable it on their nodes.
+  bool database_pitr = 83;
 }
 
 message RunningJob {
@@ -322,6 +331,9 @@ message Heartbeat {
   // The agent could not list its containers for this heartbeat: legacy_resolvers says
   // nothing (the panel must assume legacy containers may exist). Older agents never set it.
   bool legacy_resolvers_unknown = 28;
+  // The node's database external ingress listeners (Hello.db_ingress) and their last end-to-end
+  // checks; unset: the node has none or an older agent.
+  DBIngressStatus db_ingress = 29;
 }
 
 // DataplaneStatus is the forwarder's dataplane process (ARCHITECTURE §11 "Dataplane process").
@@ -396,6 +408,10 @@ message CommandResult {
     StorageCleanupResult storage_cleanup = 33;
     VolumeUsageResult volume_usage = 34;
     ImportResult import = 35;
+    DBIngressStatus db_ingress = 36;
+    PitrArchiveStatus pitr_archive = 37;
+    PitrBaseResult pitr_base = 38;
+    PitrRestoreResult pitr_restore = 39;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -626,6 +642,14 @@ message PanelMessage {
     // Never retried after a reconnect (the transfer is single-use); StopStream with this
     // request id kills the client and the result says whether it ended (ImportResult.canceled).
     RunImport run_import = 61;
+    // The node's full set of database external ingress listeners (Hello.db_ingress).
+    ApplyDBIngress db_ingress = 62;
+    // PostgreSQL point-in-time recovery (docs/proposals/database-pitr.md): continuous WAL
+    // archiving, physical base backups, and restoring them into a new database's volume.
+    PitrArchive pitr_archive = 63;
+    PitrBaseBackup pitr_base_backup = 64;
+    PitrRestorePrepare pitr_restore_prepare = 65;
+    PitrRestoreFinish pitr_restore_finish = 66;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1447,6 +1471,52 @@ message ProxiedService {
   RedisRoute redis = 8;
 }
 
+// ApplyDBIngress replaces the node's database external ingress listeners (ARCHITECTURE §14
+// "Multi-ingress"): each listens on every host address at its port, terminates TLS and forwards
+// over the private network to the database, which does not run on this node. A listener missing
+// from the set is closed (the panel sends a closed one first when a revocation must fail
+// closed). Keys and probe credentials are memory only: the agent strips them from its state file.
+message ApplyDBIngress {
+  string version = 1; // monotonic per panel start; an older one than the applied is ignored
+  repeated DBIngressListener listeners = 2;
+}
+
+message DBIngressListener {
+  string id = 1;                   // the service id: names the listener across applies
+  string kind = 2;                 // "postgres" | "redis"
+  int32 port = 3;
+  repeated string allow_cidrs = 4; // empty: every address (unless closed); enforced here, on the client's address
+  bool closed = 5;                 // no source may connect (fail closed); the listener stays reserved
+  bytes cert_pem = 6;              // leaf first, then intermediates
+  bytes key_pem = 7;
+  // postgres: the database's proxy backends (host:port on the private network): PgBouncer
+  // reaches the primary for every member; connections are balanced and failed over between them.
+  repeated string backends = 8;
+  // redis: the members and the probe credentials; the listener follows the member answering
+  // ROLE master, like the internal route.
+  RedisRoute redis = 9;
+  string host = 10;                // the public host (the end-to-end check's server name)
+}
+
+// DBIngressStatus is what the node's ingress listeners serve now (version: the applied set).
+message DBIngressStatus {
+  string version = 1;
+  repeated DBIngressListenerStatus listeners = 2;
+}
+
+message DBIngressListenerStatus {
+  string id = 1;
+  int32 port = 2;
+  // serving: listening and the last end-to-end check (TLS to the listener, the negotiation of
+  // its protocol, a connection through to the database) passed; listening: open, not checked
+  // (yet) or the check failed; withheld: not opened (allowlist not enforced, certificate
+  // invalid, port busy); closed: closed on purpose.
+  string state = 3;
+  string reason = 4;               // fixed code, no values: allowlist_not_enforced | listen_failed | probe_failed | certificate_invalid | ...
+  int64 checked_unix = 5;          // the last end-to-end check
+  int64 serving_since_unix = 6;    // when the check last started passing
+}
+
 message RedisRoute {
   repeated string members = 1; // member backends host:port, the recorded primary first
   RedisProbe probe = 2;
@@ -1709,3 +1779,110 @@ message SetGeoIP {
 
 // Read-only, bounded in-memory snapshot; no journal or container log access.
 message ReadEdgeLogs {}
+
+// ---------- PostgreSQL point-in-time recovery ----------
+
+// PitrArchive drives the WAL archiver of one database primary. The archiver runs in the agent
+// (never in the tenant container, which holds no storage credentials): it follows the primary
+// over the replication protocol on the container's backend port binding, keeps the physical
+// replication slot berth_pitr, and uploads WAL segments to prefix + "wal/<timeline>/". The
+// command is idempotent: "ensure" starts the archiver or updates its settings and answers with
+// its status; "status" only answers; "stop" ends it (and with drop_slot removes the slot, so
+// the primary stops retaining WAL). The panel repeats "ensure" every minute, which is how an
+// agent restart brings the archiver back. db_env and target carry secrets (never in logs).
+message PitrArchive {
+  string op = 1;                   // ensure | status | stop
+  string container_id = 2;         // the primary's container
+  map<string, string> db_env = 3;  // PGUSER, PGPASSWORD, PGDATABASE (databases.DumpEnv)
+  S3Target target = 4;
+  string prefix = 5;               // [<prefix>/]<org>/<service>/<env>/pitr/
+  // Where the panel last saw the archive end, so a restarted archiver continues from there (a
+  // new primary after a failover has no slot): timeline and LSN ("X/Y"), unset on the first start.
+  int32 resume_timeline = 6;
+  string resume_lsn = 7;
+  bool drop_slot = 8;              // stop only
+  int32 partial_interval_seconds = 9; // 0: 60
+}
+
+message PitrGap {
+  int32 timeline = 1;
+  string from_lsn = 2;
+  string to_lsn = 3;
+  int64 from_unix = 4;
+  int64 to_unix = 5;
+  string reason = 6;               // slot_lost | wal_removed | failover
+}
+
+message PitrArchiveStatus {
+  bool running = 1;
+  string state = 2;                // starting | streaming | retrying | stopped
+  int32 timeline = 3;
+  string archived_lsn = 4;         // every byte below it is in storage
+  string server_lsn = 5;           // the primary's current write position
+  int64 lag_bytes = 6;
+  // The newest time a restore can target: the start time of the last heartbeat transaction
+  // whose commit record is archived. 0 until the first one.
+  int64 recoverable_until_unix = 7;
+  repeated PitrGap gaps = 8;       // detected since the archiver started
+  string last_error = 9;           // redacted
+  string slot_wal_status = 10;     // reserved | extended | unreserved | lost | "" (no slot)
+  int64 uploaded_bytes = 11;
+  int32 max_slot_wal_keep_size_mb = 12; // the primary's setting (-1: unlimited)
+}
+
+// PitrBaseBackup runs pg_basebackup in the database container (argv only, tar on stdout) and
+// streams it, gzip-compressed, to object_key; meta_key gets a small JSON description.
+message PitrBaseBackup {
+  string container_id = 1;
+  map<string, string> db_env = 2;
+  S3Target target = 3;
+  string object_key = 4;
+  string meta_key = 5;
+}
+
+message PitrBaseResult {
+  string object_key = 1;
+  int64 size_bytes = 2;
+  string start_lsn = 3;
+  string end_lsn = 4;
+  int32 timeline = 5;
+  string server_version = 6;       // e.g. "17.11"
+  int64 started_unix = 7;
+  int64 finished_unix = 8;
+}
+
+// PitrRestorePrepare builds a new database volume from a base backup and WAL segments in
+// storage (volume created fresh, refused if it exists). Besides the data it writes
+// berth-restore/ next to PG_VERSION: wal/ with the segments and target, the strict UTC
+// timestamp the member script recovers to. The volume is never mounted by a database
+// container here; the new service deploys on it afterwards.
+message PitrRestorePrepare {
+  string volume = 1;
+  map<string, string> labels = 2;
+  S3Target target = 3;
+  string base_key = 4;
+  repeated string wal_keys = 5;    // in order; *.gz, *.partial.gz (padded) or *.history
+  string target_time = 6;          // "2006-01-02 15:04:05.999999+00"
+  // Directory of PG_VERSION inside the volume ("" = its root): PostgreSQL 18 images keep it
+  // below the mount.
+  string data_subdir = 7;
+}
+
+message PitrRestoreResult {
+  int64 size_bytes = 1;
+  int32 wal_segments = 2;
+  // status: the restored server's state
+  bool in_recovery = 3;
+  int64 replayed_until_unix = 4;
+  bool done = 5;
+}
+
+// PitrRestoreFinish works on the running restored database container: "status" reports
+// whether it still replays and up to when; "finish" (after it left recovery) sets the new
+// password of the role and deletes berth-restore/.
+message PitrRestoreFinish {
+  string op = 1;                   // status | finish
+  string container_id = 2;
+  map<string, string> db_env = 3;  // PGUSER, PGPASSWORD (the new one)
+  string data_subdir = 4;
+}

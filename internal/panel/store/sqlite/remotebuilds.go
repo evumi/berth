@@ -230,9 +230,7 @@ func (s *orgStore) UpdateRegistryCredential(ctx context.Context, c *core.Registr
 func (s *orgStore) DeleteRegistryCredential(ctx context.Context, id string) error {
 	return s.tx(ctx, func(x *orgStore) error {
 		var n int
-		if err := x.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM services WHERE org_id = ? AND
-			(json_extract(source, '$.registry_credential_id') = ? OR
-			CASE WHEN build <> '' THEN json_extract(build, '$.actions.registry_credential_id') END = ?)`, x.org, id, id).Scan(&n); err != nil {
+		if err := x.d.q.QueryRowContext(ctx, registryCredentialUses(x.d.pg), x.org, id, id).Scan(&n); err != nil {
 			return mapErr(err, "services")
 		}
 		if n > 0 {

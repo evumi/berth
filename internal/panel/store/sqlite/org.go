@@ -386,7 +386,7 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 		return core.ErrConflict
 	}
 	return s.tx(ctx, func(t *orgStore) error {
-		res, err := t.d.q.ExecContext(ctx, `UPDATE environments SET status = ?, last_active = CASE WHEN ? > 0 THEN ? ELSE last_active END
+		res, err := t.d.q.ExecContext(ctx, `UPDATE environments SET status = ?, last_active = CASE WHEN CAST(? AS BIGINT) > 0 THEN ? ELSE last_active END
 			WHERE org_id = ? AND id = ? AND status = ? AND (? = '' OR head_sha = ?)`,
 			to, ts(lastActive), ts(lastActive), t.org, id, from, ifHead, ifHead)
 		if err != nil {
@@ -540,10 +540,15 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 				dnsID = ""
 			}
 			v.DNSLabel = serviceDNSLabel(dnsID, org.Slug)
-			res, err := t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
-				v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
-				jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-				ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
+			var res sql.Result
+			// A unique violation (slug) is handled below; the savepoint keeps PostgreSQL's transaction usable.
+			err := t.d.savepoint(ctx, func() (e error) {
+				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+					v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+					jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
+					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
+				return e
+			})
 			if err == nil {
 				n, e := res.RowsAffected()
 				if e != nil {
@@ -610,7 +615,7 @@ func (s *orgStore) DeleteService(ctx context.Context, id string) error {
 			(SELECT id FROM instances WHERE org_id = ? AND service_id = ?)`, t.org, t.org, id); err != nil {
 			return err
 		}
-		if _, err := t.d.q.ExecContext(ctx, `UPDATE queues SET bindings=(SELECT json_group_array(value) FROM json_each(queues.bindings) WHERE value <> ?) WHERE org_id=?`, id, t.org); err != nil {
+		if _, err := t.d.q.ExecContext(ctx, dropQueueBinding(t.d.pg), id, t.org); err != nil {
 			return err
 		}
 		res, err := t.d.q.ExecContext(ctx, `DELETE FROM services WHERE org_id = ? AND id = ?`, t.org, id)
@@ -1069,8 +1074,8 @@ func (s *orgStore) UpdateDeploymentStatus(ctx context.Context, id string, from, 
 	return s.tx(ctx, func(t *orgStore) error {
 		res, err := t.d.q.ExecContext(ctx, `UPDATE deployments SET status = ?,
 			error = CASE WHEN ? <> '' THEN ? ELSE error END,
-			started_at = CASE WHEN ? AND started_at = 0 THEN ? ELSE started_at END,
-			finished_at = CASE WHEN ? THEN ? ELSE finished_at END
+			started_at = CASE WHEN ? <> 0 AND started_at = 0 THEN ? ELSE started_at END,
+			finished_at = CASE WHEN ? <> 0 THEN ? ELSE finished_at END
 			WHERE org_id = ? AND id = ? AND status = ?`,
 			to, errMsg, errMsg, b2i(started), ts(at), b2i(to.Terminal() && from != core.DeployLive), ts(at), t.org, id, from)
 		if err != nil {

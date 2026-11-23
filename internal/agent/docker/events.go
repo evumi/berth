@@ -12,6 +12,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/client"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agentpb"
 )
@@ -40,6 +41,9 @@ func (r *Runtime) Events(ctx context.Context, emit func(*agentpb.ContainerEvent)
 					ev.BackendAddr, ev.ExtraBackendAddrs = r.currentBackend(ctx, ev.ContainerId)
 				}
 				emit(ev)
+				if stop := r.userStop(ctx, ev); stop != nil {
+					emit(stop)
+				}
 			}
 		}
 	}
@@ -72,6 +76,24 @@ func (r *Runtime) currentBackend(ctx context.Context, id string) (string, map[in
 		}
 	}
 	return addr, nil
+}
+
+// userStop is the stop event Docker sends after `docker stop` and Podman's compat event stream
+// leaves out: without it a `podman stop` reads as a crash and the panel starts the container
+// again. Podman records the stop on the container; a reboot's stop is not a user's.
+func (r *Runtime) userStop(ctx context.Context, ev *agentpb.ContainerEvent) *agentpb.ContainerEvent {
+	if r.libpod == nil || ev.Action != string(events.ActionDie) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, err := r.libpod.Inspect(ctx, ev.ContainerId)
+	if err != nil || !c.State.StoppedByUser {
+		return nil
+	}
+	stop := proto.Clone(ev).(*agentpb.ContainerEvent)
+	stop.Action = string(events.ActionStop)
+	return stop
 }
 
 func toEvent(m events.Message) *agentpb.ContainerEvent {

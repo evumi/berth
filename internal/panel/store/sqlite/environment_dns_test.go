@@ -47,6 +47,7 @@ func TestEnvironmentDNSIdentity(t *testing.T) {
 }
 
 func TestEnvironmentDNSMigrationPreservesReferences(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	ctx := context.Background()
 	db := openTest(t)
 	a := buildGraph(t, db, "alpha", 111)
@@ -85,6 +86,7 @@ func TestEnvironmentDNSMigrationPreservesReferences(t *testing.T) {
 }
 
 func TestEnvironmentDNSBackfillsRowsCreatedByOlderPanel(t *testing.T) {
+	skipPG(t) // edits or reads the SQLite schema directly
 	ctx := context.Background()
 	db := openTest(t)
 	a := buildGraph(t, db, "alpha", 111)

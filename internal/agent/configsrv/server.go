@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/evumi/berth/internal/agent/invoke"
@@ -102,6 +103,7 @@ type Server struct {
 	listeners map[string]*listener // gateway address -> listener
 	netGWs    map[string][]string  // network -> gateway addresses listened on
 	failed    map[string]string    // network -> listen error
+	notReady  map[string]time.Time // gateway address -> first EADDRNOTAVAIL, while the bridge is not up
 	closed    bool
 
 	kvListeners map[string]net.Listener          // gateway address -> KV proxy listener
@@ -131,7 +133,7 @@ func New(cfg Config) *Server {
 		cfg.Limiter = &configdoc.Limiter{}
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
-		netGWs: map[string][]string{}, failed: map[string]string{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
+		netGWs: map[string][]string{}, failed: map[string]string{}, notReady: map[string]time.Time{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
 		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
 		wakeCh: make(chan struct{}, 1)}
 	s.vpool.dial = s.dialValkey
@@ -504,9 +506,10 @@ func (s *Server) listen(nets []Net) bool {
 			ln, err := net.Listen("tcp", net.JoinHostPort(key, strconv.Itoa(s.cfg.Port)))
 			if err != nil {
 				s.failed[n.Name] = err.Error()
-				s.cfg.Log.Warn("config listener", "network", n.Name, "addr", key, "err", err)
+				s.logListenErrLocked(n.Name, key, err)
 				continue
 			}
+			delete(s.notReady, key)
 			delete(s.failed, n.Name)
 			s.listeners[key] = &listener{network: n.Name, ln: ln}
 			s.netGWs[n.Name] = append(s.netGWs[n.Name], key)
@@ -521,6 +524,27 @@ func (s *Server) listen(nets []Net) bool {
 		}
 	}
 	return added
+}
+
+// bridgeGrace is how long a gateway address may be missing (the engine has not recreated the
+// bridge yet after a reboot) before failing to bind it is worth a warning.
+const bridgeGrace = 2 * time.Minute
+
+// logListenErrLocked logs a failed bind. EADDRNOTAVAIL right after a reboot is expected and
+// retried by Reconcile, so it stays at Debug until it has lasted bridgeGrace.
+func (s *Server) logListenErrLocked(network, addr string, err error) {
+	if errors.Is(err, syscall.EADDRNOTAVAIL) {
+		first, ok := s.notReady[addr]
+		if !ok {
+			first = time.Now()
+			s.notReady[addr] = first
+		}
+		if time.Since(first) < bridgeGrace {
+			s.cfg.Log.Debug("config listener waiting for the network bridge", "network", network, "addr", addr, "err", err)
+			return
+		}
+	}
+	s.cfg.Log.Warn("config listener", "network", network, "addr", addr, "err", err)
 }
 
 // Run reconciles every interval until ctx ends, then closes every listener.

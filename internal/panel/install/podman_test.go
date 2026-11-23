@@ -318,6 +318,7 @@ GV_ENGINE=podman
 BERTH_CONTAINER_ENGINE=podman
 export BERTH_CONTAINER_ENGINE
 GV_AGENT="$STATE/agent"
+ROOT="$STATE/root"
 TMP="$STATE"
 YES=0
 step() { :; }
@@ -364,8 +365,9 @@ func TestGVisorPodman(t *testing.T) {
 			name:  "already loaded",
 			body:  "gv_smoke() { return 0; }\ngvisor_setup\necho \"ready=$GV_READY new=$GV_NEW\"\n",
 			state: "loaded",
-			want:  []string{"Podman already has the runsc runtime", "ready=1 new=0"},
-			not:   []string{"systemctl restart", "--path"},
+			// The runsc API unit is new here, so the agent restarts to pick it up.
+			want: []string{"Podman already has the runsc runtime", "ready=1 new=1", "systemctl enable --now berth-podman-runsc.service"},
+			not:  []string{"systemctl restart", "--path"},
 		},
 		{
 			name: "probe fails",
@@ -378,6 +380,8 @@ func TestGVisorPodman(t *testing.T) {
 			want: []string{
 				"podman image inspect docker.io/library/busybox:1.37",
 				"podman create --runtime=runsc --network ", "--network-alias berth-dns-target",
+				"--security-opt no-new-privileges --security-opt label=disable docker.io/library/busybox:1.37 httpd",
+				"--security-opt no-new-privileges --security-opt label=disable docker.io/library/busybox:1.37 sleep 60",
 				" nslookup -timeout=2 berth-dns-target\n",
 				" wget -q -T 5 -O /dev/null http://berth-dns-target:8080/hostname\n",
 				"smoke=0",

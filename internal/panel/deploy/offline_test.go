@@ -327,17 +327,73 @@ func TestOfflineStatelessExternalPinMoves(t *testing.T) {
 	}
 }
 
-func TestOfflineReplicatedDatabaseExplicitlyBlocked(t *testing.T) {
-	e := newOfflineEnv(t)
+// A replicated Postgres with a member on the node is evacuated by a redeploy: a member is added
+// on another node (it copies the primary), the primary moves off by a switchover when it was
+// there, and the member and proxy on the node are removed. Nothing of it stays on the node.
+func TestOfflineEvacuatesReplicatedDatabase(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t, 3)
+	for _, id := range []string{"node2", "node3"} {
+		n, _ := e.st.System().Node(ctx, id)
+		n.Ingress = true
+		if err := e.st.System().UpsertNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
 	s := pgCluster(e, "svc_pg_many", 2)
-	if err := e.st.Org(e.org).SetVolumeNode(context.Background(), s.ID, e.env, "node1"); err != nil {
+	e.wait(e.queue(s.ID, nil).ID, core.DeployLive)
+	e.settle()
+	node := ""
+	for _, i := range e.live(s.ID)[0] {
+		node = i.NodeID // the primary's node: the hardest case (a switchover first)
+	}
+	if err := e.o.TakeNodeOffline(ctx, node); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.o.TakeNodeOffline(context.Background(), "node1"); err != nil {
+	r := waitOffline(t, e.o, node)
+	if r.State != core.NodeOfflineDone {
+		t.Fatalf("%+v", r)
+	}
+	ms, err := e.st.Org(e.org).DBMembers(ctx, s.ID, e.env)
+	if err != nil {
 		t.Fatal(err)
 	}
-	r := waitOffline(t, e.o, "node1")
-	if r.State != core.NodeOfflineFailed || len(r.Items) != 1 || !strings.Contains(r.Items[0].Reason, "replicated") {
+	if len(ms) != 2 {
+		t.Fatalf("%d members after the move, want 2", len(ms))
+	}
+	for _, m := range ms {
+		if m.NodeID == node {
+			t.Fatalf("member %d still on %s", m.Ordinal, node)
+		}
+	}
+	for _, is := range e.live(s.ID) {
+		for _, i := range is {
+			if i.NodeID == node {
+				t.Fatalf("instance %s (member %d) still on %s", i.ID, i.Member, node)
+			}
+		}
+	}
+}
+
+// MongoDB cannot move its members by replication: the item fails with what to do.
+func TestOfflineReplicatedMongoBlocked(t *testing.T) {
+	e := newTestEnv(t, 3)
+	for _, id := range []string{"node2", "node3"} {
+		n, _ := e.st.System().Node(context.Background(), id)
+		n.Ingress = true
+		if err := e.st.System().UpsertNode(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := mongoCluster(e, "svc_mongo_many", 3)
+	e.wait(e.queue(s.ID, nil).ID, core.DeployLive)
+	e.settle()
+	node := e.live(s.ID)[0][0].NodeID
+	if err := e.o.TakeNodeOffline(context.Background(), node); err != nil {
+		t.Fatal(err)
+	}
+	r := waitOffline(t, e.o, node)
+	if r.State != core.NodeOfflineFailed || len(r.Items) != 1 || !strings.Contains(r.Items[0].Reason, "cannot move its members by replication") {
 		t.Fatalf("%+v", r)
 	}
 }
@@ -769,6 +825,46 @@ func TestBringNodeOnlineRestoresPriorCordon(t *testing.T) {
 		if n.Cordoned != tt.want || n.OfflineState != core.NodeInService {
 			t.Fatalf("%s after online: cordoned=%v offline=%q, want cordoned=%v", tt.node, n.Cordoned, n.OfflineState, tt.want)
 		}
+	}
+}
+
+// Taking a node offline again after an attempt failed or a panel restart must not mistake the
+// cordon that attempt set for the admin's: the node comes back online uncordoned.
+func TestRetriedOfflineDoesNotKeepItsOwnCordon(t *testing.T) {
+	e := newTestEnv(t, 3)
+	ctx := context.Background()
+	for _, id := range []string{"node1", "node2"} {
+		n, err := e.st.System().Node(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.Ingress = true
+		if err := e.st.System().UpsertNode(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// What a failed attempt before a panel restart leaves: cordoned, failed, nothing in memory.
+	if err := e.st.System().SetNodeScheduling(ctx, "node3", store.NodeScheduling{Worker: true, Cordoned: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.st.System().SetNodeOffline(ctx, "node3", core.NodeOfflineFailed, "1 service(s) could not be moved", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.o.TakeNodeOffline(ctx, "node3"); err != nil {
+		t.Fatal(err)
+	}
+	if r := waitOffline(t, e.o, "node3"); r.State != core.NodeOfflineDone {
+		t.Fatalf("%+v", r)
+	}
+	if err := e.o.BringNodeOnline(ctx, "node3"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := e.st.System().Node(ctx, "node3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.Cordoned {
+		t.Fatal("the retry restored the cordon of the failed attempt")
 	}
 }
 

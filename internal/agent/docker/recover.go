@@ -95,7 +95,7 @@ func (r *Runtime) RecoverContainer(ctx context.Context, req *agentpb.RecoverCont
 			res.Outcome = "exited"
 			return res, nil
 		}
-		if _, err := r.cli.ContainerStart(ctx, ins.ID, client.ContainerStartOptions{}); err != nil {
+		if err := r.startContainer(ctx, ins.ID); err != nil {
 			return nil, fmt.Errorf("start container: %w", err)
 		}
 		res.Outcome = RecoverStarted

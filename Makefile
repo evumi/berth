@@ -3,7 +3,7 @@ GOBIN_DIR := $(shell GOTOOLCHAIN=local go env GOBIN)
 
 VERSION ?= dev
 
-.PHONY: proto build build-cli test test-cli test-docker web lint dev-up dev-down docs-data
+.PHONY: proto build build-cli test test-cli test-docker test-postgres web lint dev-up dev-down docs-data
 
 proto:
 	PATH="$(GOBIN_DIR):$$PATH" protoc -I proto \
@@ -31,6 +31,13 @@ test-cli:
 
 test-docker:
 	go test -tags docker ./...
+
+# The store suite (every cross-tenant test included) and the PostgreSQL commands on a real
+# PostgreSQL 16+ server: BERTH_TEST_PG_DSN=postgres://user@host:port/postgres?sslmode=disable make test-postgres
+# The user needs CREATEDB; every test works in a throwaway database. docs/POSTGRES.md.
+test-postgres:
+	@test -n "$$BERTH_TEST_PG_DSN" || { echo "set BERTH_TEST_PG_DSN (docs/POSTGRES.md)"; exit 2; }
+	go test -count=1 ./internal/panel/store/... ./cmd/berth-panel
 
 # Data for the /docs pages (command table, guides, Markdown twins, llms.txt) into web/public.
 # `make web` runs it; run it yourself before `pnpm dev` so the docs routes have data.

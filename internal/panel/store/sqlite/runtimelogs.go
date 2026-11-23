@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,7 +77,7 @@ func (s *orgStore) appendRuntimeLogs(ctx context.Context, lines []core.RuntimeLo
 	}
 	for key, n := range usage {
 		if _, err := s.d.q.ExecContext(ctx, `INSERT INTO runtime_log_usage(org_id, service_id, environment_id, bytes) VALUES (?,?,?,?)
-			ON CONFLICT(org_id, service_id, environment_id) DO UPDATE SET bytes = bytes + excluded.bytes`, s.org, key[0], key[1], n); err != nil {
+			ON CONFLICT(org_id, service_id, environment_id) DO UPDATE SET bytes = runtime_log_usage.bytes + excluded.bytes`, s.org, key[0], key[1], n); err != nil {
 			return mapErr(err, "runtime log usage")
 		}
 	}
@@ -295,8 +296,17 @@ func asString(v any) string {
 }
 
 func asInt(v any) int64 {
-	if x, ok := v.(int64); ok {
+	switch x := v.(type) {
+	case int64:
 		return x
+	case float64:
+		return int64(x)
+	case string: // PostgreSQL returns SUM() as numeric
+		n, _ := strconv.ParseInt(x, 10, 64)
+		return n
+	case []byte:
+		n, _ := strconv.ParseInt(string(x), 10, 64)
+		return n
 	}
 	return 0
 }

@@ -112,6 +112,9 @@ import type {
   BackupScheduleView,
   BackupTarget,
   BackupTargetInput,
+  PitrBase,
+  PitrRestore,
+  PitrView,
   ChannelInput,
   DatabaseKind,
   DatabaseView,
@@ -180,6 +183,10 @@ export type ErrorCode =
   | 'reauth_required'
   | 'data_migration_required'
   | 'release_frozen'
+  | 'pitr_unsupported'
+  | 'pitr_unavailable'
+  | 'pitr_window'
+  | 'pitr_out_of_range'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -211,6 +218,10 @@ const KNOWN_CODES = new Set<string>([
   'query_timeout',
   'data_migration_required',
   'release_frozen',
+  'pitr_unsupported',
+  'pitr_unavailable',
+  'pitr_window',
+  'pitr_out_of_range',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -991,6 +1002,21 @@ export const api = {
   /** Check DNS resolution for platform-issued external access certificate. */
   checkExternalAccessDNS: (org: string, service: string) =>
     request<{ host: string; expected: string[]; actual: string[]; ok: boolean }>(`${o(org)}/services/${id(service)}/external-access/dns-check`, { method: 'POST' }),
+
+  // Point-in-time recovery (PostgreSQL only; other kinds answer 422 pitr_unsupported).
+  // GET/DELETE/base-backups take the environment as `?environment=`, PUT/restore in the body.
+  pitr: (org: string, service: string, environment?: string) =>
+    request<PitrView>(`${o(org)}/services/${id(service)}/pitr`, { query: { environment } }),
+  enablePitr: (org: string, service: string, windowDays: number, environment?: string) =>
+    request<PitrView>(`${o(org)}/services/${id(service)}/pitr`, { method: 'PUT', body: { window_days: windowDays, environment_id: environment } }),
+  disablePitr: (org: string, service: string, environment?: string) =>
+    request<PitrView>(`${o(org)}/services/${id(service)}/pitr`, { method: 'DELETE', query: { environment } }),
+  pitrBaseBackup: (org: string, service: string, environment?: string) =>
+    request<PitrBase>(`${o(org)}/services/${id(service)}/pitr/base-backups`, { method: 'POST', query: { environment } }),
+  pitrRestore: (org: string, service: string, body: { target_time: string; name?: string }, environment?: string) =>
+    request<PitrRestore>(`${o(org)}/services/${id(service)}/pitr/restore`, { method: 'POST', body: { ...body, environment_id: environment } }),
+  pitrRestoreStatus: (org: string, service: string, restore: string) =>
+    request<PitrRestore>(`${o(org)}/services/${id(service)}/pitr/restores/${id(restore)}`),
 
   // Backups
   backups: (org: string, service: string) => list<Backup>(`${o(org)}/services/${id(service)}/backups`, { limit: 50 }),

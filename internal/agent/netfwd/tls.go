@@ -24,6 +24,12 @@ type TLSSpec struct {
 	// HandshakeTimeout bounds a client's handshake, from accept (waiting for a handshake slot
 	// included), 10 s.
 	HandshakeTimeout time.Duration `json:"-"`
+	// Postgres makes the listener speak PostgreSQL's TLS negotiation: the client first sends an
+	// SSLRequest (or GSSENCRequest, refused) in the clear and the server answers 'S' before the
+	// handshake, or the client starts TLS at once with ALPN "postgresql" (PostgreSQL 17 direct
+	// negotiation). A plaintext startup is refused with an error, never forwarded. It is not a
+	// secret and survives a handover.
+	Postgres bool `json:"postgres,omitempty"`
 }
 
 // stripTLS is what a route keeps of its spec: the marker that it is a TLS route.
@@ -31,7 +37,7 @@ func stripTLS(t *TLSSpec) *TLSSpec {
 	if t == nil {
 		return nil
 	}
-	return &TLSSpec{}
+	return &TLSSpec{Postgres: t.Postgres}
 }
 
 // tlsState is a TLS route's current certificate.
@@ -39,14 +45,17 @@ type tlsState struct {
 	cert    atomic.Pointer[tls.Certificate]
 	pem     atomic.Pointer[[]byte] // CertPEM+KeyPEM of cert, to skip reparsing an unchanged one
 	timeout atomic.Int64
-	config  *tls.Config
+	// postgres: the route negotiates TLS the PostgreSQL way (TLSSpec.Postgres), fixed for the
+	// life of the route (a change reopens the listener).
+	postgres bool
+	config   *tls.Config
 
 	once  sync.Once
 	ready chan struct{} // closed once a certificate is loaded
 }
 
 func newTLSState(s RouteSpec) (*tlsState, error) {
-	t := &tlsState{ready: make(chan struct{})}
+	t := &tlsState{ready: make(chan struct{}), postgres: s.TLS.Postgres}
 	if err := t.set(s); err != nil {
 		return nil, err
 	}
@@ -84,6 +93,7 @@ func (t *tlsState) set(s RouteSpec) error {
 	t.once.Do(func() {
 		t.config = &tls.Config{
 			MinVersion: tls.VersionTLS12,
+			NextProtos: pgALPN(t.postgres),
 			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 				if c := t.cert.Load(); c != nil {
 					return c, nil
@@ -124,7 +134,18 @@ func (r *route) handshake(c *net.TCPConn) (*tls.Conn, bool) {
 		return nil, false
 	}
 	defer func() { <-r.f.handshakes }()
-	tc := tls.Server(c, t.config)
+	var nc net.Conn = c
+	if t.postgres {
+		_ = c.SetDeadline(time.Now().Add(time.Duration(t.timeout.Load())))
+		pc, err := negotiatePostgres(c)
+		_ = c.SetDeadline(time.Time{})
+		if err != nil {
+			r.f.cfg.Log.Debug("forwarder postgres negotiation", "route", r.key, "err", err)
+			return nil, false
+		}
+		nc = pc
+	}
+	tc := tls.Server(nc, t.config)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		r.f.cfg.Log.Debug("forwarder TLS handshake", "route", r.key, "err", err)
 		return nil, false

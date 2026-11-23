@@ -28,6 +28,11 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
+// migrationsPG is the PostgreSQL schema history; see dialect.go.
+//
+//go:embed migrations_pg/*.sql
+var migrationPGFS embed.FS
+
 // BuildLogCap is the maximum persisted build log per deployment; older bytes are dropped.
 const BuildLogCap = 1 << 20
 
@@ -40,9 +45,11 @@ type querier interface {
 
 // DB is the SQLite store. It is safe for concurrent use.
 type DB struct {
-	db   *sql.DB
+	db   *sqlConn
 	q    querier
 	inTx bool
+	pg   bool // PostgreSQL instead of SQLite
+	spN  int  // savepoint counter within this transaction
 }
 
 var _ store.Store = (*DB)(nil)
@@ -52,6 +59,12 @@ const (
 	maxConns     = 8
 	connIdleTime = 5 * time.Minute
 )
+
+// uriPath escapes the characters a SQLite URI filename reads as syntax: a '#' or '?' in a
+// directory name otherwise cuts the path short and opens another file.
+func uriPath(p string) string {
+	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(p)
+}
 
 // Open opens (creating if needed) the database at path and applies pending migrations.
 func Open(path string) (*DB, error) {
@@ -63,7 +76,7 @@ func Open(path string) (*DB, error) {
 	v.Add("_pragma", "synchronous(FULL)")
 	// IMMEDIATE avoids SQLITE_BUSY on read->write lock upgrades, which busy_timeout cannot fix.
 	v.Add("_txlock", "immediate")
-	db, err := sql.Open("sqlite", "file:"+path+"?"+v.Encode())
+	db, err := sql.Open("sqlite", "file:"+uriPath(path)+"?"+v.Encode())
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -74,7 +87,8 @@ func Open(path string) (*DB, error) {
 	// close one unused for connIdleTime so a quiet panel holds only what it still uses.
 	db.SetMaxIdleConns(maxConns)
 	db.SetConnMaxIdleTime(connIdleTime)
-	d := &DB{db: db, q: db}
+	conn := &sqlConn{DB: db}
+	d := &DB{db: conn, q: conn}
 	if err := d.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, err
@@ -101,7 +115,16 @@ func (d *DB) atomic(ctx context.Context, fn func(*DB) error) error {
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
 	}
-	t := &DB{db: d.db, q: tx, inTx: true}
+	t := &DB{db: d.db, q: tx, inTx: true, pg: d.pg}
+	if d.pg {
+		// SQLite's IMMEDIATE transactions run one writer at a time, and the store's
+		// read-then-write sequences rely on it. Take the same exclusion across every panel
+		// connected to this database (released at commit or rollback).
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(?)`, pgTxLockKey); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("lock: %w", err)
+		}
+	}
 	if err := fn(t); err != nil {
 		_ = tx.Rollback()
 		return err
@@ -123,11 +146,27 @@ var migrationAliases = map[string][]string{
 }
 
 func (d *DB) migrate(ctx context.Context) error {
+	if d.pg {
+		// Panels starting together must not run the same migration twice.
+		conn, err := d.db.Conn(ctx)
+		if err != nil {
+			return fmt.Errorf("migrations lock: %w", err)
+		}
+		defer conn.Close()
+		if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, pgMigrateLockKey); err != nil {
+			return fmt.Errorf("migrations lock: %w", err)
+		}
+		defer conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, pgMigrateLockKey)
+	}
 	if _, err := d.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		version TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)`); err != nil {
 		return fmt.Errorf("migrations table: %w", err)
 	}
-	names, err := fs.Glob(migrationFS, "migrations/*.sql")
+	fsys, dir := fs.FS(migrationFS), "migrations"
+	if d.pg {
+		fsys, dir = migrationPGFS, "migrations_pg"
+	}
+	names, err := fs.Glob(fsys, dir+"/*.sql")
 	if err != nil {
 		return err
 	}
@@ -140,11 +179,11 @@ func (d *DB) migrate(ctx context.Context) error {
 		return err
 	}
 	for _, name := range names {
-		version := strings.TrimSuffix(strings.TrimPrefix(name, "migrations/"), ".sql")
+		version := strings.TrimSuffix(strings.TrimPrefix(name, dir+"/"), ".sql")
 		if applied[version] {
 			continue
 		}
-		body, err := migrationFS.ReadFile(name)
+		body, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			return err
 		}
@@ -166,6 +205,10 @@ func (d *DB) migrate(ctx context.Context) error {
 				}
 			}
 			if _, err := t.q.ExecContext(ctx, string(body)); err != nil {
+				return err
+			}
+			if d.pg {
+				_, err := t.q.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)`, version, time.Now().UnixNano())
 				return err
 			}
 			if version == "0046_service_dns" {
@@ -249,6 +292,16 @@ func mapErr(err error, what string) error {
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("%s: %w", what, core.ErrNotFound)
+	}
+	if pe, ok := pgError(err); ok {
+		switch pe.Code {
+		case "23505": // unique_violation
+			return fmt.Errorf("%s already exists: %w", what, core.ErrConflict)
+		case "23503": // foreign_key_violation
+			return fmt.Errorf("%s: referenced object: %w", what, core.ErrNotFound)
+		case "23514", "23502": // check_violation, not_null_violation
+			return fmt.Errorf("%s: %w", what, core.ErrInvalid)
+		}
 	}
 	if se, ok := errors.AsType[*sqlite.Error](err); ok {
 		switch se.Code() {

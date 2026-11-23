@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -317,8 +319,82 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	o.sweepTornDown(ctx, node.ID)
 	// Containers that exited while the node was away, or that Docker gave up on: Docker's
 	// own restarts are over by now, so no grace.
+	var members []core.Instance
 	for k, i := range exited {
+		if o.replicatedCluster(ctx, i) {
+			if i.Member != databases.ProxyMember {
+				members = append(members, i)
+				continue
+			}
+			// A cluster's proxy holds no data and follows the primary: started in place, and
+			// first, because the redeploy below keeps proxies and expects them to run.
+			o.recoverProxy(ctx, i, exitedCtr[k])
+			continue
+		}
 		o.scheduleRecovery(i, node.ID, exitedCtr[k], 0)
+	}
+	o.queueClusterRestarts(ctx, node, members)
+}
+
+// recoverProxy starts an exited database proxy again on its own node, at once.
+func (o *Orchestrator) recoverProxy(ctx context.Context, inst core.Instance, containerID string) {
+	rctx, cancel := context.WithTimeout(ctx, o.cfg.RunTimeout)
+	defer cancel()
+	res, err := o.agents.Send(rctx, inst.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_RecoverContainer{
+		RecoverContainer: &agentpb.RecoverContainer{InstanceId: inst.ID, ContainerId: containerID},
+	}})
+	if err != nil || !res.GetOk() {
+		o.log.Warn("database proxy recovery", "instance", inst.ID, "err", err, "result", res.GetError())
+		return
+	}
+	if res.GetRecoverContainer().GetOutcome() == "started" {
+		o.event(ctx, o.store.Org(inst.OrgID), inst.DeploymentID, "", fmt.Sprintf("Database proxy %s exited while its node was away; Berth started it again.", inst.ID))
+	}
+}
+
+// replicatedCluster reports whether inst belongs to a database whose members container recovery
+// leaves to a redeploy (recoverableRun, autoPromoting).
+func (o *Orchestrator) replicatedCluster(ctx context.Context, inst core.Instance) bool {
+	svc, err := o.store.Org(inst.OrgID).Service(ctx, inst.ServiceID)
+	return err == nil && autoPromoting(svc)
+}
+
+// queueClusterRestarts redeploys each multi-member database that lost members on a
+// node that was away (a reboot). Starting such a member in place could revive a primary another
+// member replaced meanwhile; a deployment recovers the primary first and replaces the rest,
+// which is the clusters' own recovery. Nothing is queued while one runs or is queued already.
+func (o *Orchestrator) queueClusterRestarts(ctx context.Context, node core.Node, exited []core.Instance) {
+	type key struct{ org, svc, env string }
+	seen := map[key]bool{}
+	for _, i := range exited {
+		k := key{i.OrgID, i.ServiceID, i.EnvironmentID}
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		os := o.store.Org(i.OrgID)
+		svc, err := os.Service(ctx, i.ServiceID)
+		if err != nil || svc.Deleting || svc.Paused {
+			continue
+		}
+		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status != core.EnvActive {
+			continue
+		}
+		ds, err := os.Deployments(ctx, i.ServiceID, i.EnvironmentID, 20)
+		if err != nil || slices.ContainsFunc(ds, func(d core.Deployment) bool { return d.InProgress() }) {
+			continue
+		}
+		d := &core.Deployment{
+			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,
+			EnvironmentID: i.EnvironmentID, Status: core.DeployQueued, Trigger: "config",
+			CreatedAt: o.cfg.Now(),
+		}
+		o.keepImage(ctx, os, d)
+		if err := os.CreateDeployment(ctx, d); err != nil {
+			o.log.Error("restart database members: queue redeploy", "service", svc.ID, "err", err)
+			continue
+		}
+		o.event(ctx, os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to restart the database members and proxies that stopped while node %s was away.", node.Name))
 	}
 }
 
@@ -444,11 +520,11 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 	}
 	if ev.GetAction() == "stop" {
 		// The panel drains an instance before it stops it: a stop of a healthy one came
-		// from outside Berth (docker stop), and is left as it is.
+		// from outside Berth (docker stop, podman stop), and is left as it is.
 		if i.State == core.InstanceHealthy {
 			o.stoppedOutside(nodeID, i.ID, ev.GetContainerId())
 			o.event(ctx, o.store.Org(i.OrgID), i.DeploymentID, "", fmt.Sprintf(
-				"Instance %s was stopped outside Berth (docker stop). It is not started again automatically; redeploy the service to start it.", i.ID))
+				"Instance %s was stopped outside Berth (docker stop or podman stop). It is not started again automatically; redeploy the service to start it.", i.ID))
 		}
 		return
 	}

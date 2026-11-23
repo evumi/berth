@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/cli/catalog"
@@ -151,16 +150,15 @@ func terminal(ctx context.Context, s store, panel string, h *http.Client, path, 
 
 	sctx, stop := context.WithCancel(ctx)
 	defer stop()
-	// Set when stdin ended and this side started the normal close. Read may then fail with a
-	// plain closed-connection error instead of the close frame; that is still a normal end.
-	var stdinClosed atomic.Bool
 	// stdin → socket. The reader goroutine outlives a finished session until the next read
 	// returns, which is fine: a stopped stdin read just ends with the process.
 	go func() {
 		buf := make([]byte, 16<<10)
+		var last byte = '\n'
 		for {
 			n, err := t.in.Read(buf)
 			if n > 0 {
+				last = buf[n-1]
 				wctx, cancel := context.WithTimeout(sctx, 10*time.Second)
 				werr := c.Write(wctx, websocket.MessageBinary, buf[:n])
 				cancel()
@@ -170,9 +168,18 @@ func terminal(ctx context.Context, s store, panel string, h *http.Client, path, 
 			}
 			if err != nil {
 				if sctx.Err() == nil {
-					// Local stdin closed (a pipe ended): the shell gets EOF through a close.
-					stdinClosed.Store(true)
-					_ = c.Close(websocket.StatusNormalClosure, "stdin closed")
+					// A pipe ended. Closing the socket would hang the shell up before it ran
+					// the piped input (status -1), and the protocol has no EOF frame, so type
+					// Ctrl-D instead and keep reading until the shell reports its exit. A
+					// second one is needed when the last line had no newline: the first only
+					// flushes it.
+					eof := []byte{4}
+					if last != '\n' {
+						eof = []byte{4, 4}
+					}
+					wctx, cancel := context.WithTimeout(sctx, 10*time.Second)
+					_ = c.Write(wctx, websocket.MessageBinary, eof)
+					cancel()
 				}
 				return
 			}
@@ -204,9 +211,6 @@ func terminal(ctx context.Context, s store, panel string, h *http.Client, path, 
 				return ctx.Err()
 			}
 			status := websocket.CloseStatus(err)
-			if status == -1 && stdinClosed.Load() {
-				status = websocket.StatusNormalClosure
-			}
 			switch status {
 			case websocket.StatusNormalClosure:
 				if exit == 0 {
