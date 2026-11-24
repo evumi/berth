@@ -146,6 +146,7 @@ pnpm e2e:real
 | [WAF](docs/WAF.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF and GitHub Actions builds |
 | [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, and control-plane migration |
 | [UNINSTALL](docs/UNINSTALL.md) / [中文](docs/UNINSTALL.zh-CN.md) | Removing nodes and the control node, keep-data vs purge, verification |
+| [Real-host test report](docs/REAL-HOST-TEST-2026-11.md) / [中文](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | Multi-node Docker + Podman tests on real hosts behind v0.2.0: results, defects found, known limits |
 | [AGENTS](AGENTS.md) | Rules for modifying this repository |
 
 ## Repository layout

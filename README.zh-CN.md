@@ -146,6 +146,7 @@ pnpm e2e:real
 | [WAF](docs/WAF.md)、[ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | 可选 WAF、GitHub Actions 构建 |
 | [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复和控制面迁移 |
 | [UNINSTALL](docs/UNINSTALL.zh-CN.md) | 移除节点与控制节点、保留数据与完全清除、残留检查 |
+| [实机测试报告](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | v0.2.0 之前的 Docker + Podman 多节点实机测试：结果、发现的缺陷、已知限制 |
 | [AGENTS](AGENTS.md) | 修改本仓库代码前的规则 |
 
 ## 目录
