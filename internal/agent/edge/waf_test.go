@@ -170,7 +170,8 @@ func TestWAFCloudflareTrust(t *testing.T) {
 			r.RemoteAddr = tt.remote
 			r.Header.Set("X-Forwarded-For", tt.xff)
 			r.Header.Set("CF-Connecting-IP", tt.cf)
-			got, trust := resolveClientIP(r, c)
+			pol := newClientPolicy(c)
+			got, trust := resolveClientIP(r, &pol)
 			if got != tt.want || trust != tt.trusted {
 				t.Fatalf("%s %v", got, trust)
 			}
@@ -196,7 +197,8 @@ func TestWAFCustomProxyTrust(t *testing.T) {
 				r.Header.Set(tt.header, tt.value)
 			}
 			c := core.WAFClientIP{Mode: "custom", Header: tt.header, TrustedCIDRs: []string{"192.0.2.0/24"}}
-			if ip, cf := resolveClientIP(r, c); ip != tt.want || cf {
+			pol := newClientPolicy(c)
+			if ip, cf := resolveClientIP(r, &pol); ip != tt.want || cf {
 				t.Fatalf("got %q, CF=%v; want %q", ip, cf, tt.want)
 			}
 		})
@@ -372,5 +374,52 @@ func TestWAFDroppedProfilesOverCapacity(t *testing.T) {
 	}
 	if got := srv.DroppedWAFProfiles(); len(got) != 0 {
 		t.Fatalf("want no dropped profiles under capacity, got %v", got)
+	}
+}
+
+// A profile this agent rejects (here: past the size limit) must not turn a fail_closed host
+// into an unguarded one; a fail-open host keeps being served.
+func TestWAFRejectedProfileFollowsFailPolicy(t *testing.T) {
+	oversized := func(closed bool) []byte {
+		p := core.DefaultWAFPlatform()
+		p.Enabled = true
+		s := core.DefaultWAFSettings()
+		s.Production.Enabled = true
+		if closed {
+			s.Production.FailMode = "closed"
+		}
+		prof := core.EffectiveWAF(p, s, core.EnvProduction, nil)
+		// 200 exclusions with long paths and targets pass the settings validation (count and
+		// per-field limits) yet marshal past the decode limit.
+		for range 200 {
+			prof.Exclusions = append(prof.Exclusions, core.WAFExclusion{RuleID: 942100, PathPrefix: "/" + strings.Repeat("a", 250), Target: "ARGS:" + strings.Repeat("b", 120)})
+		}
+		b, _ := json.Marshal(prof)
+		if len(b) <= core.WAFMaxProfileBytes {
+			t.Fatalf("test profile is %d bytes, not oversized", len(b))
+		}
+		return b
+	}
+	f := &fakeWAF{action: "allow"}
+	srv := New(Config{WAF: f})
+	ok := core.EffectiveWAF(core.WAFPlatform{Enabled: true, MaxParanoia: 2, InspectTimeoutMS: 50, BodyLimitKB: 128, ClientIP: core.WAFClientIP{Mode: "direct"}},
+		core.WAFSettings{Production: core.WAFEnvironment{Enabled: true, Mode: "log", Paranoia: 1, FailMode: "open"}, AnomalyThreshold: 5, BodyLimitKB: 128}, core.EnvProduction, nil)
+	okJSON, _ := json.Marshal(ok)
+	if err := srv.Apply(&agentpb.ApplyEdge{Hosts: []*agentpb.EdgeHost{
+		{Host: "closed.example.com", WafProfileJson: oversized(true)},
+		{Host: "open.example.com", WafProfileJson: oversized(false)},
+		{Host: "fine.example.com", WafProfileJson: okJSON},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]bool{"closed.example.com": false, "open.example.com": true, "fine.example.com": true} {
+		r := httptest.NewRequest("GET", "http://"+host+"/", nil)
+		w := httptest.NewRecorder()
+		if got := srv.inspectWAF(w, r, srv.tab.Load().hosts[host], "req"); got != want {
+			t.Fatalf("%s: allowed=%v, want %v", host, got, want)
+		}
+		if !want && w.Code != 503 {
+			t.Fatalf("%s: status=%d", host, w.Code)
+		}
 	}
 }

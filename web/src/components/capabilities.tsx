@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { ValkeyDeploymentRegions } from './deployment-regions'
+import { KvStorageSection } from './kv-regions'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlarmClock, CalendarClock, Check, ChartColumn, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
@@ -7,8 +8,9 @@ import { api, ApiError } from '@/lib/api'
 import { q, qk, valkeyBusy } from '@/lib/queries'
 import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities, type ValkeyStatus } from '@/lib/types'
 import { disablesValkey, tabEnabled, withCapability, type CapabilityTab } from '@/lib/capabilities'
+import { isRegional } from '@/lib/valkey-cells'
 import { cn, fmtBytes, fmtMem } from '@/lib/utils'
-import { storageApi, storageKey, type StorageStandbyStatus, type StorageView } from '@/lib/storage'
+import { storageApi, storageKey, type StorageReadStatus, type StorageStandbyStatus, type StorageView } from '@/lib/storage'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError } from './shell'
 import { Dot, ErrorState, Mono, Segmented } from './common'
@@ -169,6 +171,8 @@ export function ValkeyBadge({ status }: { status: ValkeyStatus }) {
 
 /** The project's Valkey: status, memory, and what turning things on and off does to it. */
 function ValkeyPanel({ caps, onRetry, retrying, members }: { caps: ProjectCapabilities; onRetry?: () => void; retrying?: boolean; members?: React.ReactNode }) {
+  // Regional: the cells (each with its own status, memory and members) are listed in the KV storage section.
+  const regional = isRegional(caps.valkey)
   const t = useT()
   const lang = useLang()
   const v = caps.valkey
@@ -185,10 +189,10 @@ function ValkeyPanel({ caps, onRetry, retrying, members }: { caps: ProjectCapabi
           {v.updated_at && v.status !== 'none' && (
             <span className="font-desc text-xs text-helper max-sm:hidden">{t.caps.updated(relTime(lang, v.updated_at))}</span>
           )}
-          <ValkeyBadge status={v.status} />
+          {!regional && <ValkeyBadge status={v.status} />}
         </span>
       </div>
-      {v.status === 'ready' && (
+      {v.status === 'ready' && !regional && (
         <div className="mt-3">
           <div className="flex items-baseline justify-between gap-3 font-desc text-sm">
             <span className="text-subtitle">{t.caps.memory}</span>
@@ -206,7 +210,7 @@ function ValkeyPanel({ caps, onRetry, retrying, members }: { caps: ProjectCapabi
           </div>
         </div>
       )}
-      {v.status === 'failed' && (
+      {v.status === 'failed' && !regional && (
         <Callout tone="danger" title={t.caps.failedTitle} className="mt-3">
           {v.error && <span className="block break-words font-mono text-xs">{v.error}</span>}
           <span className="mt-1 block">{t.caps.failedHint}</span>
@@ -307,6 +311,8 @@ const standbyTone: Record<StorageStandbyStatus, 'ok' | 'progress' | 'danger' | '
   recovering: 'progress',
 }
 
+const readTone: Record<StorageReadStatus, 'ok' | 'progress' | 'danger'> = { pending: 'progress', ready: 'ok', failed: 'danger' }
+
 /** Object storage high availability: one primary that pushes every write to up to two standbys; owners choose the standby nodes. */
 function StorageStandbys({ org, project, isOwner }: { org: string; project: string; isOwner: boolean }) {
   const t = useT()
@@ -315,18 +321,24 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
   const ctx = { org, project, environment: '' }
   const view = useQuery({ queryKey: storageKey(ctx), queryFn: () => storageApi.view(ctx) })
   const [editing, setEditing] = React.useState<string[]>()
+  // The node whose read switch is saving, and the value it is going to.
+  const [reading, setReading] = React.useState<{ node: string; on: boolean }>()
   const m = useMutation({
-    mutationFn: (nodes: string[]) => storageApi.setStandbys(ctx, nodes),
-    onSuccess: (v) => {
+    mutationFn: ({ nodes, read }: { nodes: string[]; read?: string[] }) => storageApi.setStandbys(ctx, nodes, read),
+    onSuccess: (v, vars) => {
       qc.setQueryData<StorageView>(storageKey(ctx), (prev) => ({ ...prev, ...v, candidates: v.candidates ?? [], buckets: prev?.buckets ?? [], bindings: prev?.bindings ?? [], replicas: prev?.replicas ?? [] }))
       setEditing(undefined)
-      toast(t.storage.ha.saved)
+      toast(vars.read ? t.storage.ha.readSaved : t.storage.ha.saved)
     },
     onError: (e) => toastError(t, e),
-    onSettled: () => void qc.invalidateQueries({ queryKey: ['org', org, 'project', project, 'storage'] }),
+    onSettled: () => {
+      setReading(undefined)
+      void qc.invalidateQueries({ queryKey: ['org', org, 'project', project, 'storage'] })
+    },
   })
   const v = view.data
-  if (!v || !v.enabled) return null
+  // A cluster copies objects across its members itself; standbys apply to single-node storage.
+  if (!v || !v.enabled || v.cluster) return null
   const standbys = v.standbys ?? []
   const managed = v.ownership === 'managed'
   const nodeName = (id: string) => v.replica_nodes?.find((n) => n.id === id)?.name ?? standbys.find((s) => s.node_id === id)?.node_name ?? id
@@ -334,6 +346,12 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
   const choices = [...(v.replica_nodes ?? []).map((n) => ({ id: n.id, name: n.name }))]
   for (const s of standbys) if (!choices.some((c) => c.id === s.node_id)) choices.push({ id: s.node_id, name: s.node_name || s.node_id })
   const unchanged = editing && editing.length === standbys.length && editing.every((n) => standbys.some((s) => s.node_id === n))
+  // Switching one read role sends the whole set, so a concurrent change of another is not lost.
+  const setRead = (node: string, on: boolean) => {
+    setReading({ node, on })
+    m.mutate({ nodes: standbys.map((s) => s.node_id), read: standbys.filter((s) => (s.node_id === node ? on : s.read)).map((s) => s.node_id) })
+  }
+  const canRead = (s: (typeof standbys)[number]) => s.status === 'ready' || s.status === 'seeding' || s.status === 'provisioning' || s.status === 'failed'
   return (
     <section aria-labelledby="storage-ha-title" className="border-t border-border-light pt-4" data-testid="storage-ha">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -366,8 +384,31 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
               <Badge tone={standbyTone[s.status]}>{t.storage.ha.statuses[s.status] ?? s.status}</Badge>
               <span className="text-xs text-helper">{s.last_sync_at ? t.storage.ha.lastSync(relTime(lang, s.last_sync_at)) : t.storage.ha.never}</span>
             </span>
-            <Mono className="truncate text-xs text-description">{s.node_name || s.node_id}</Mono>
+            <span className="flex min-w-0 items-center gap-3">
+              <Mono className="truncate text-xs text-description">{s.node_name || s.node_id}</Mono>
+              {isOwner && managed ? (
+                <label className="flex items-center gap-2 text-xs text-description">
+                  {t.storage.ha.read}
+                  <Switch
+                    checked={reading?.node === s.node_id ? reading.on : !!s.read}
+                    disabled={m.isPending || !canRead(s)}
+                    onCheckedChange={(on) => setRead(s.node_id, on)}
+                    aria-label={t.storage.ha.readSwitch(s.node_name || s.node_id)}
+                    data-testid={`storage-ha-read-${s.node_id}`}
+                  />
+                </label>
+              ) : (
+                s.read && <Badge tone="neutral">{t.storage.ha.read}</Badge>
+              )}
+            </span>
+            {s.read && s.read_status && (
+              <p className="flex w-full items-center gap-2 text-xs text-description" data-testid={`storage-ha-read-status-${s.node_id}`}>
+                <Dot tone={readTone[s.read_status]} pulse={s.read_status === 'pending'} />
+                {t.storage.ha.readStatuses[s.read_status]}
+              </p>
+            )}
             {s.error && <p className="w-full break-words text-xs text-danger-fg">{s.error}</p>}
+            {s.read_error && <p className="w-full break-words text-xs text-danger-fg">{s.read_error}</p>}
           </li>
         ))}
       </ul>
@@ -379,6 +420,7 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
       <p className="mt-2 font-desc text-xs text-description">
         {t.storage.ha.hint} {t.storage.ha.window} {!managed ? t.storage.ha.managedOnly : !isOwner ? t.storage.ha.owners : ''}
       </p>
+      {standbys.length > 0 && <p className="mt-1 font-desc text-xs text-description">{t.storage.ha.readHint}</p>}
       <Dialog open={editing !== undefined} onOpenChange={(o) => !o && !m.isPending && setEditing(undefined)}>
         <DialogContent
           title={t.storage.ha.edit}
@@ -387,7 +429,7 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
           footer={
             <>
               <Button onClick={() => setEditing(undefined)} disabled={m.isPending}>{t.common.cancel}</Button>
-              <Button variant="primary" loading={m.isPending} disabled={unchanged} onClick={() => editing && m.mutate(editing)}>
+              <Button variant="primary" loading={m.isPending} disabled={unchanged} onClick={() => editing && m.mutate({ nodes: editing })}>
                 {t.storage.ha.save}
               </Button>
             </>
@@ -427,7 +469,13 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
   if (caps.isError) return <ErrorState error={caps.error} onRetry={() => caps.refetch()} />
   const c = caps.data
   const busy = valkeyBusy(c)
+  const regional = isRegional(c?.valkey)
+  const retryHome = () => {
+    const name = c && VALKEY_CAPABILITIES.find((n) => c[n]?.enabled)
+    if (name) toggle(name, true)
+  }
   return (
+    <>
     <Card>
       {/* No section header: the page header names this page, so the list lines up with it. */}
       <CardBody className="flex flex-col gap-4 py-0">
@@ -471,10 +519,12 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
           })}
         </ul>
         {c?.storage?.enabled && <StorageStandbys org={org} project={project} isOwner={isOwner} />}
-        {c ? <ValkeyPanel caps={c} members={<><ValkeyMembers org={org} project={project} caps={c} isOwner={isOwner} /><ValkeyDeploymentRegions org={org} project={project} caps={c} isOwner={isOwner} /></>} retrying={!!pending} onRetry={canWrite ? () => { const name = VALKEY_CAPABILITIES.find((n) => c[n]?.enabled); if (name) toggle(name, true) } : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
+        {c ? <ValkeyPanel caps={c} members={regional ? undefined : <><ValkeyMembers org={org} project={project} caps={c} isOwner={isOwner} /><ValkeyDeploymentRegions org={org} project={project} caps={c} isOwner={isOwner} /></>} retrying={!!pending} onRetry={canWrite ? retryHome : undefined} /> : <Skeleton className="h-24 w-full rounded-lg" />}
       </CardBody>
       {dialog}
     </Card>
+    {c && <KvStorageSection org={org} project={project} projectName={projectName} caps={c} isOwner={isOwner} onRetryHome={canWrite ? retryHome : undefined} />}
+    </>
   )
 }
 

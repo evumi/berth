@@ -2,7 +2,7 @@ import * as React from 'react'
 import { SettingsSkeleton } from './settings-skeleton'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
-import type { AccountLink, MailSettings, User } from '@/lib/types'
+import type { AccountLink, MailSettings, PlatformUser, User } from '@/lib/types'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { useAccountText } from '@/i18n/accounts'
 import { CopyButton, ErrorState } from './common'
@@ -12,6 +12,10 @@ import { Card, CardBody, CardFooter, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Field, Input } from './ui/input'
 import { Callout, toast } from './ui/feedback'
+import { Badge } from './ui/badge'
+import { ConfirmDialog } from './confirm'
+import { StepUpProvider, useStepUp } from './step-up'
+import { isStepUpCancelled } from '@/lib/step-up'
 import { Switch } from './ui/menu'
 
 export function AccountLinkResult({ result }: { result: AccountLink }) {
@@ -66,10 +70,15 @@ function MailForm({ settings }: { settings: MailSettings }) {
     <Card><CardHeader title={a.testMail} description={a.testHint} /><CardBody className="space-y-4"><p className="break-all font-mono text-sm text-description">{me.user.email}</p>{test.error && <Callout tone="danger">{errorText(t, test.error)}</Callout>}<Button type="button" disabled={!settings.enabled || dirty || save.isPending} loading={test.isPending} onClick={() => test.mutate()}>{a.testMail}</Button></CardBody></Card>
   </form>
 }
+// Resetting a user's two-factor is a sensitive admin action: it asks for a recent authentication.
 export function PlatformUsersSection() {
+  return <StepUpProvider><PlatformUsers /></StepUpProvider>
+}
+function PlatformUsers() {
   const a = useAccountText(), t = useT()
   const [search, setSearch] = React.useState(''), [offset, setOffset] = React.useState(0)
   const [selected, setSelected] = React.useState<User | null>(null)
+  const [resetting, setResetting] = React.useState<PlatformUser | null>(null)
   const deferredSearch = React.useDeferredValue(search)
   const state = useQuery({ queryKey: ['platform-users', deferredSearch, offset], queryFn: () => api.platformUsers(deferredSearch, offset) })
   const mail = useQuery({ queryKey: ['platform-mail'], queryFn: api.mailSettings })
@@ -77,12 +86,25 @@ export function PlatformUsersSection() {
     <p className="max-w-2xl font-desc text-sm text-description">{a.userHint}</p>
     <Field label={a.search} htmlFor="user-search"><Input id="user-search" type="search" value={search} maxLength={254} className="sm:max-w-md" onChange={(e) => { setSearch(e.target.value); setOffset(0) }} /></Field>
     {state.isPending ? <SettingsSkeleton variant="list" /> : state.isError ? <ErrorState error={state.error} onRetry={() => state.refetch()} /> : <Card>
-      {!state.data.items.length ? <p className="p-8 text-center text-description">{a.noUsers}</p> : <ul className="divide-y divide-border-light">{state.data.items.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"><div className="min-w-0"><p className="break-words font-medium text-title">{u.name}</p><p className="break-all font-mono text-xs text-description">{u.email}</p></div><Button size="sm" onClick={() => setSelected(u)}>{a.reset}</Button></li>)}</ul>}
+      {!state.data.items.length ? <p className="p-8 text-center text-description">{a.noUsers}</p> : <ul className="divide-y divide-border-light">{state.data.items.map((u) => <li key={u.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"><div className="min-w-0"><p className="break-words font-medium text-title">{u.name}</p><p className="break-all font-mono text-xs text-description">{u.email}</p></div><div className="flex shrink-0 flex-wrap items-center gap-2">{u.two_factor && <Badge tone="outline">{a.twoFactor}</Badge>}{u.two_factor && <Button size="sm" onClick={() => setResetting(u)}>{a.resetTwoFactor}</Button>}<Button size="sm" onClick={() => setSelected(u)}>{a.reset}</Button></div></li>)}</ul>}
       <CardFooter className="justify-end gap-2"><Button size="sm" disabled={!offset} onClick={() => setOffset(offset - 25)}>{a.previous}</Button><Button size="sm" disabled={!state.data.has_more} onClick={() => setOffset(offset + 25)}>{a.next}</Button></CardFooter>
     </Card>}
     {mail.error && <Callout tone="danger">{errorText(t, mail.error)}</Callout>}
     {selected && <ResetUserDialog user={selected} emailEnabled={!!mail.data?.enabled} onClose={() => setSelected(null)} />}
+    {resetting && <ResetTwoFactorDialog user={resetting} onClose={() => setResetting(null)} />}
   </div>
+}
+function ResetTwoFactorDialog({ user, onClose }: { user: PlatformUser; onClose: () => void }) {
+  const a = useAccountText(), t = useT(), qc = useQueryClient(), guard = useStepUp()
+  const reset = useMutation({
+    gcTime: 0,
+    mutationFn: () => guard(() => api.resetUserTwoFactor(user.id)),
+    onSuccess: () => { void qc.invalidateQueries({ queryKey: ['platform-users'] }); toast(a.resetTwoFactorDone(user.name)); onClose() },
+  })
+  const err = reset.error && !isStepUpCancelled(reset.error) ? reset.error : null
+  return <ConfirmDialog open onOpenChange={(open) => { if (!open) onClose() }} title={`${a.resetTwoFactor} · ${user.email}`} body={a.resetTwoFactorHint} confirmLabel={a.resetTwoFactor} danger loading={reset.isPending} onConfirm={() => reset.mutate()}>
+    {err && <Callout tone="danger">{errorText(t, err)}</Callout>}
+  </ConfirmDialog>
 }
 function ResetUserDialog({ user, emailEnabled, onClose }: { user: User; emailEnabled: boolean; onClose: () => void }) {
   const a = useAccountText(), t = useT()

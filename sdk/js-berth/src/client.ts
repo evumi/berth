@@ -4,26 +4,56 @@ import { env } from './util.js';
 
 export type { ContentType } from './body.js';
 
-export interface SendOptions {
+/** What one message carries. */
+export interface MessageOptions {
   /** json (default; any JSON value), text (a string) or bytes (Uint8Array/ArrayBuffer). Bytes bodies pick bytes themselves. */
   contentType?: ContentType;
   /** Delay before the first delivery, 0–604800. */
   delaySeconds?: number;
-  /** The same dedupId on the same queue within 24 h stores nothing and returns the first id. */
+  /** The same dedupId on the same queue within 24 h in the same region stores nothing and returns the first id. */
   dedupId?: string;
 }
 
-export interface SendResult {
-  id: string;
-  /** The dedupId was seen within 24 h: id is the first message's and nothing was stored. */
-  deduplicated: boolean;
+/** Where a send goes, for a project whose KV store is regional (one Valkey per region). */
+export interface RegionOptions {
+  /**
+   * Store the message in this region's cell instead of the region this instance runs in. Only the
+   * regions of the project's KV store are accepted ("invalid_region" otherwise). Its consumers
+   * are the ones running in that region.
+   */
+  region?: string;
+  /**
+   * When the instance's own region cannot take the message (its Valkey does not answer), store it
+   * in the next region instead. Off by default: the message leaves its region. Ignored when
+   * region is given. A message may then be delivered twice; consumers must be idempotent.
+   */
+  spill?: boolean;
 }
 
-export interface BatchMessage extends SendOptions {
+export interface SendOptions extends MessageOptions, RegionOptions {}
+
+export interface SendResult {
+  id: string;
+  /** The dedupId was seen within 24 h in this region: id is the first message's and nothing was stored. */
+  deduplicated: boolean;
+  /** The region the message was stored in (regional projects only). */
+  region?: string;
+  /** Set when spill stored the message in region because this instance's own region could not. */
+  spilledFrom?: string;
+}
+
+export interface BatchMessage extends MessageOptions {
   body: unknown;
 }
 
+export interface BatchOptions extends RegionOptions {
+  /** For messages without their own delaySeconds. */
+  delaySeconds?: number;
+}
+
 export interface PullOptions {
+  /** Take messages from this region's cell instead of the instance's own (regional projects only). Ack as usual: the leaseId remembers the region. */
+  region?: string;
   /** 1–100, default 10. */
   batchSize?: number;
   /** A message not acknowledged within this is handed out again with a new leaseId. 1000–43200000, default 30000. */
@@ -60,8 +90,8 @@ export interface AckResult {
 export interface Queue {
   readonly name: string;
   send(body: unknown, opts?: SendOptions): Promise<SendResult>;
-  /** Up to 100 messages; validation is all or nothing. opts.delaySeconds applies to messages without their own. */
-  sendBatch(messages: BatchMessage[], opts?: { delaySeconds?: number }): Promise<{ ids: string[]; items: SendResult[] }>;
+  /** Up to 100 messages to one region; validation is all or nothing. opts.delaySeconds applies to messages without their own. */
+  sendBatch(messages: BatchMessage[], opts?: BatchOptions): Promise<{ ids: string[]; items: SendResult[] }>;
   /** Pull queues only. Maybe empty. */
   pull<T = unknown>(opts?: PullOptions): Promise<{ messages: PulledMessage<T>[] }>;
   ack(req: AckRequest): Promise<AckResult>;
@@ -98,10 +128,16 @@ export interface Client {
   alarm(key: string): Alarm;
 }
 
-function wireMessage(body: unknown, o: SendOptions): Record<string, unknown> {
+function wireMessage(body: unknown, o: MessageOptions): Record<string, unknown> {
   const out: Record<string, unknown> = encodeBody(body, o.contentType);
   if (o.delaySeconds !== undefined) out.delay_seconds = o.delaySeconds;
   if (o.dedupId !== undefined) out.dedup_id = o.dedupId;
+  return out;
+}
+
+function wireRegion(out: Record<string, unknown>, o: RegionOptions): Record<string, unknown> {
+  if (o.region !== undefined && o.region !== '') out.region = o.region;
+  if (o.spill) out.spill = true;
   return out;
 }
 
@@ -114,6 +150,14 @@ function toMs(v: unknown): number {
 }
 
 const seg = (s: string) => encodeURIComponent(s);
+
+/** A send answer from the wire: region and spilledFrom only when the project is regional. */
+function sendResult(r: Record<string, unknown>): SendResult {
+  const out: SendResult = { id: String(r.id), deduplicated: r.deduplicated === true };
+  if (typeof r.region === 'string' && r.region !== '') out.region = r.region;
+  if (typeof r.spilled_from === 'string' && r.spilled_from !== '') out.spilledFrom = r.spilled_from;
+  return out;
+}
 
 /** A client for queues and alarms. URL and token default to the environment, read lazily. */
 export function createClient(opts: ClientOptions = {}): Client {
@@ -161,7 +205,8 @@ export function createClient(opts: ClientOptions = {}): Client {
     return {
       name,
       async send(body, o = {}) {
-        return request<SendResult>('POST', p, wireMessage(body, o));
+        const r = await request<Record<string, unknown>>('POST', p, wireRegion(wireMessage(body, o), o));
+        return sendResult(r);
       },
       async sendBatch(messages, o = {}) {
         const req: Record<string, unknown> = {
@@ -171,14 +216,16 @@ export function createClient(opts: ClientOptions = {}): Client {
           }),
         };
         if (o.delaySeconds !== undefined) req.delay_seconds = o.delaySeconds;
-        const r = await request<{ items?: SendResult[] }>('POST', `${p}/batch`, req);
-        const items = r?.items ?? [];
+        wireRegion(req, o);
+        const r = await request<{ items?: Record<string, unknown>[] }>('POST', `${p}/batch`, req);
+        const items = (r?.items ?? []).map(sendResult);
         return { ids: items.map((i) => i.id), items };
       },
       async pull<T>(o: PullOptions = {}) {
         const req: Record<string, unknown> = {};
         if (o.batchSize !== undefined) req.batch_size = o.batchSize;
         if (o.visibilityTimeoutMs !== undefined) req.visibility_timeout_ms = o.visibilityTimeoutMs;
+        if (o.region !== undefined && o.region !== '') req.region = o.region;
         const r = await request<{ messages?: Record<string, unknown>[] }>('POST', `${p}/pull`, req);
         return {
           messages: (r?.messages ?? []).map((m): PulledMessage<T> => {

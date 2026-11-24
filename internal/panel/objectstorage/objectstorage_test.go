@@ -45,6 +45,7 @@ type fakeObject struct {
 	body string
 }
 type fakeClient struct {
+	standaloneAdmin
 	mu        sync.Mutex
 	settings  map[string]BucketSettings
 	objects   map[string]map[string]fakeObject
@@ -53,6 +54,11 @@ type fakeClient struct {
 	verifyErr error
 	deleteErr error
 	writes    int
+	tag       string // makes the keys this member issues differ from another member's
+	// writeErr and grantErr make object writes and key grants fail; keyTag tells the keys of one
+	// fake storage from another's.
+	writeErr, grantErr error
+	keyTag             string
 }
 
 func newFake() *fakeClient {
@@ -149,6 +155,9 @@ func (f *fakeClient) Write(_ context.Context, b string, o Object, r io.Reader) e
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.writeErr != nil {
+		return f.writeErr
+	}
 	if f.objects[b] == nil {
 		f.objects[b] = map[string]fakeObject{}
 	}
@@ -168,8 +177,11 @@ func (f *fakeClient) Presign(_ context.Context, endpoint, b string, in PresignIn
 func (f *fakeClient) Grant(_ context.Context, user, policy, b, permission string) (credential, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.grantErr != nil {
+		return credential{}, f.grantErr
+	}
 	f.grants[user] = accessPolicy(b, permission)
-	return credential{user + "-access", user + "-secret"}, nil
+	return credential{user + f.tag + "-access" + f.keyTag, user + f.tag + "-secret" + f.keyTag}, nil
 }
 func (f *fakeClient) Revoke(_ context.Context, user, policy, key string) error {
 	f.mu.Lock()

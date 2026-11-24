@@ -1,4 +1,5 @@
-import type { DomainDNSRecord } from './types'
+import type { DomainDNSRecord, ValkeyMode } from './types'
+import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
   AnalyticsCandidate,
@@ -11,8 +12,8 @@ import type {
   StorageCleanupView,
   StorageVolumeResult,
   SystemStorage,
-  RegistryCredential, RegistryCredentialInput, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration, DatabaseCatalog, DatabaseStorage,
-  AccountPolicy, MailSettings, AccountSecurity, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
+  RegistryCredential, RegistryCredentialInput, RegistryCheck, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration, DatabaseCatalog, DatabaseStorage,
+  AccountPolicy, MailSettings, AccountSecurity, PlatformUser, SignInResult, TotpEnrollment, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   ProjectHTTPS,
   CertificateRecord,
   PlatformOrgsList,
@@ -107,6 +108,8 @@ import type {
   ServiceWithStatus,
   ServiceInstance,
   DatabaseMembers,
+  PromotionAssessment,
+  PromotionOutcome,
   Backup,
   BackupSchedule,
   BackupScheduleView,
@@ -181,12 +184,18 @@ export type ErrorCode =
   | 'publicly_trusted'
   | 'analytics_in_use'
   | 'reauth_required'
+  | 'bad_code'
+  | 'two_factor_required'
   | 'data_migration_required'
   | 'release_frozen'
   | 'pitr_unsupported'
   | 'pitr_unavailable'
   | 'pitr_window'
   | 'pitr_out_of_range'
+  | 'quorum'
+  | 'cluster_busy'
+  | 'still_finishing'
+  | 'not_ready'
 
 const KNOWN_CODES = new Set<string>([
   'not_found',
@@ -213,6 +222,8 @@ const KNOWN_CODES = new Set<string>([
   'publicly_trusted',
   'analytics_in_use',
   'reauth_required',
+  'bad_code',
+  'two_factor_required',
   'database_busy',
   'database_permission',
   'query_timeout',
@@ -222,6 +233,10 @@ const KNOWN_CODES = new Set<string>([
   'pitr_unavailable',
   'pitr_window',
   'pitr_out_of_range',
+  'quorum',
+  'cluster_busy',
+  'still_finishing',
+  'not_ready',
 ])
 
 /** Error envelope: {"error": {"code", "message", "field?"}}. */
@@ -436,7 +451,8 @@ export const api = {
   register: (body: {email: string; password: string; name: string; org_name: string; org_slug?: string}) => request<{user: User; org: Org}>('/auth/register', {method: 'POST', body}),
   accountPolicy: () => request<AccountPolicy>('/platform/accounts'),
   saveAccountPolicy: (body: AccountPolicy) => request<AccountPolicy>('/platform/accounts', {method: 'PATCH', body}),
-  platformUsers: (search: string, offset: number) => request<{items: User[]; has_more: boolean}>('/platform/accounts/users', {query: {search, offset, limit: 25}}),
+  platformUsers: (search: string, offset: number) => request<{items: PlatformUser[]; has_more: boolean}>('/platform/accounts/users', {query: {search, offset, limit: 25}}),
+  resetUserTwoFactor: (user: string) => request<void>(`/platform/accounts/users/${id(user)}/two-factor`, {method: 'DELETE'}),
   createPasswordReset: (user: string, send_email: boolean) => request<AccountLink>(`/platform/accounts/users/${id(user)}/reset-password`, {method: 'POST', body: {send_email}}),
   resetPassword: (body: {token: string; password: string}) => request<void>('/auth/reset-password', {method: 'POST', body}),
   mailSettings: () => request<MailSettings>('/platform/mail'),
@@ -447,7 +463,7 @@ export const api = {
   renewInvitation: (org: string, invitation: string, send_email: boolean) => request<AccountLink>(`${o(org)}/invitations/${id(invitation)}/renew`, {method: 'POST', body: {send_email}}),
   revokeInvitation: (org: string, invitation: string) => request<void>(`${o(org)}/invitations/${id(invitation)}`, {method: 'DELETE'}),
   inspectInvitation: (body: {org: string; token: string}) => request<InvitationInfo>('/auth/invitations/inspect', {method: 'POST', body}),
-  acceptInvitation: (body: {org: string; token: string; name: string; password: string}) => request<{org_id: string}>('/auth/invitations/accept', {method: 'POST', body}),
+  acceptInvitation: (body: {org: string; token: string; name: string; password: string; code?: string; recovery_code?: string}) => request<{org_id: string}>('/auth/invitations/accept', {method: 'POST', body}),
  setPlatformDefaultDNSProvider:(provider_id:string,rebind_certificates?:boolean)=>request<ProjectHTTPS>('/platform/https/default-provider',{method:'PUT',body:{provider_id,...(rebind_certificates?{rebind_certificates:true}:{})}}),
  browseDatabase: (org:string,service:string,environment:string,body:{collection?:string;schema?:string;offset?:number;cursor?:string},signal?:AbortSignal)=>request<DatabaseRows>(`${o(org)}/services/${id(service)}/data`,{method:'POST',query:{environment},body,signal}),
  queryDatabase: (org:string,service:string,environment:string,body:DatabaseQueryInput,signal?:AbortSignal)=>request<DatabaseQueryResult>(`${o(org)}/services/${id(service)}/query`,{method:'POST',query:{environment},body,signal}),
@@ -477,9 +493,12 @@ export const api = {
   setup: (body: { email: string; password: string; name: string; org_name: string; org_slug?: string }) =>
     request<{ user: User; org?: Org }>('/setup', { method: 'POST', body }),
   login: (body: { email: string; password: string }) =>
-    request<{ user: User }>('/auth/login', { method: 'POST', body }),
+    request<SignInResult>('/auth/login', { method: 'POST', body }),
+  /** Second step of a sign-in: one of `code` (authenticator app) or `recovery_code`. */
+  loginTwoFactor: (body: { challenge: string; code?: string; recovery_code?: string }) =>
+    request<{ user: User }>('/auth/login/2fa', { method: 'POST', body }),
   sendLoginCode: (email: string) => request<void>('/auth/code/send', { method: 'POST', body: { email } }),
-  verifyLoginCode: (email: string, code: string) => request<{ user: User }>('/auth/code/verify', { method: 'POST', body: { email, code } }),
+  verifyLoginCode: (email: string, code: string) => request<SignInResult>('/auth/code/verify', { method: 'POST', body: { email, code } }),
   logout: () => request<void>('/auth/logout', { method: 'POST' }),
   me: () => request<Me>('/me'),
   // Account security (passkeys, SSO, step-up). Bearer tokens are refused on all of these.
@@ -487,19 +506,25 @@ export const api = {
   passkeyLoginBegin: (conditional: boolean) => request<WebAuthnFlow>('/auth/passkey/begin', { method: 'POST', body: { conditional } }),
   passkeyLoginFinish: (flow: string, credential: unknown) => request<{ user: User }>('/auth/passkey/finish', { method: 'POST', body: { flow, credential } }),
   accountSecurity: () => request<AccountSecurity>('/account/security'),
+  // Two-factor (TOTP). Step-up guarded except where noted; codes and recovery codes are never cached.
+  totpStart: () => request<TotpEnrollment>('/account/two-factor/totp/start', { method: 'POST', body: {} }),
+  totpEnable: (code: string) => request<{ recovery_codes: string[] }>('/account/two-factor/totp/enable', { method: 'POST', body: { code } }),
+  totpDisable: (proof: { code?: string; recovery_code?: string }) => request<void>('/account/two-factor/disable', { method: 'POST', body: proof }),
+  regenerateRecoveryCodes: (proof: { code?: string; recovery_code?: string }) => request<{ recovery_codes: string[] }>('/account/two-factor/recovery-codes', { method: 'POST', body: proof }),
   reauth: (password: string) => request<{ reauth_until: string }>('/account/reauth', { method: 'POST', body: { password } }),
   reauthPasskeyBegin: () => request<WebAuthnFlow>('/account/reauth/passkey/begin', { method: 'POST', body: {} }),
   reauthPasskeyFinish: (flow: string, credential: unknown) => request<{ reauth_until: string }>('/account/reauth/passkey/finish', { method: 'POST', body: { flow, credential } }),
   updateProfile: (name: string) => request<{ user: User }>('/account/profile', { method: 'PATCH', body: { name } }),
   changeEmail: (email: string) => request<{ user: User }>('/account/email', { method: 'PUT', body: { email } }),
-  changePassword: (body: { current_password: string; new_password: string; sign_out_others: boolean }) =>
+  changePassword: (body: { current_password: string; new_password: string; sign_out_others: boolean; code?: string; recovery_code?: string }) =>
     request<{ signed_out_others: boolean }>('/account/password', { method: 'POST', body }),
-  passkeyBegin: () => request<WebAuthnFlow>('/account/passkeys/begin', { method: 'POST' }),
+  // With two-factor on, adding a passkey or linking SSO also needs a code or a recovery code.
+  passkeyBegin: (proof?: { code?: string; recovery_code?: string }) => request<WebAuthnFlow>('/account/passkeys/begin', { method: 'POST', ...(proof ? { body: proof } : {}) }),
   passkeyFinish: (flow: string, credential: unknown, name?: string) =>
     request<PasskeyItem>('/account/passkeys/finish', { method: 'POST', body: { flow, credential, ...(name ? { name } : {}) } }),
   renamePasskey: (passkey: string, name: string) => request<void>(`/account/passkeys/${id(passkey)}`, { method: 'PATCH', body: { name } }),
   deletePasskey: (passkey: string) => request<void>(`/account/passkeys/${id(passkey)}`, { method: 'DELETE' }),
-  linkSso: (provider: SsoProviderId, return_to: string) => request<{ url: string }>(`/account/sso/${id(provider)}/link`, { method: 'POST', body: { return_to } }),
+  linkSso: (provider: SsoProviderId, return_to: string, proof?: { code?: string; recovery_code?: string }) => request<{ url: string }>(`/account/sso/${id(provider)}/link`, { method: 'POST', body: { return_to, ...proof } }),
   unlinkSso: (provider: SsoProviderId) => request<void>(`/account/sso/${id(provider)}`, { method: 'DELETE' }),
   platformSso: () => request<PlatformSso>('/platform/sso'),
   savePlatformSso: (provider: SsoProviderId, body: SsoProviderInput) => request<SsoProviderView>(`/platform/sso/${id(provider)}`, { method: 'PUT', body }),
@@ -566,8 +591,14 @@ export const api = {
   setValkeyRegions: (org: string, project: string, regions: string[]) =>
     request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/regions`, { method: 'PUT', body: { deployment_regions: regions } }),
   /** Owners only. 1, 3 or 5; 422 for an even count, 409 going from several back to one. */
-  setValkeyMembers: (org: string, project: string, members: number) =>
-    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/members`, { method: 'PUT', body: { members } }),
+  setValkeyMembers: (org: string, project: string, members: number, region?: string) =>
+    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/members`, { method: 'PUT', body: region ? { members, region } : { members } }),
+  /**
+   * Owners only. `regional` keeps one cell per listed region (2–4, the home cell's first); dropping a
+   * cell, or going back to `single` with cells, deletes its data and needs `confirm` (the project name).
+   */
+  setValkeyMode: (org: string, project: string, body: { mode: ValkeyMode; regions?: string[]; members_per_cell?: number; confirm?: string }) =>
+    request<ProjectCapabilities>(`${o(org)}/projects/${id(project)}/capabilities/valkey/mode`, { method: 'PUT', body }),
   resetPreviewData: (org: string, project: string, name: 'kv' | 'queues' | 'alarms' | 'storage' | 'd2', confirm: string) =>
     request<void>(`${o(org)}/projects/${id(project)}/capabilities/${id(name)}/reset-preview`, { method: 'POST', body: { confirm, scope: 'preview' } }),
   d2: (org: string, project: string, env: string) =>
@@ -582,35 +613,37 @@ export const api = {
     request<DatabaseRows>(`${o(org)}/projects/${id(project)}/d2/data`, { method: 'POST', query: { environment: env }, body, signal }),
   queryD2: (org: string, project: string, env: string, body: DatabaseQueryInput, signal?: AbortSignal) =>
     request<DatabaseQueryResult>(`${o(org)}/projects/${id(project)}/d2/query`, { method: 'POST', query: { environment: env }, body, signal }),
-  kvKeys: (org: string, project: string, env: string, opts: { prefix?: string; cursor?: string; limit?: number }) =>
-    list<KvItem>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv`, opts),
-  kvGet: (org: string, project: string, env: string, key: string) =>
-    request<KvValue>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`),
-  kvPut: (org: string, project: string, env: string, key: string, body: KvInput) =>
-    request<unknown>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'PUT', body }),
-  kvDelete: (org: string, project: string, env: string, key: string) =>
-    request<void>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'DELETE' }),
+  // `region` picks one cell of a regional KV store; '' or left out is the home cell.
+  kvKeys: (org: string, project: string, env: string, opts: { prefix?: string; cursor?: string; limit?: number; region?: string }) =>
+    list<KvItem>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv`, { ...opts, region: opts.region || undefined }),
+  kvGet: (org: string, project: string, env: string, key: string, region?: string) =>
+    request<KvValue>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { query: regionQuery(region) }),
+  kvPut: (org: string, project: string, env: string, key: string, body: KvInput, region?: string) =>
+    request<unknown>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'PUT', body, query: regionQuery(region) }),
+  kvDelete: (org: string, project: string, env: string, key: string, region?: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/environments/${id(env)}/kv/${id(key)}`, { method: 'DELETE', query: regionQuery(region) }),
   // Queues and alarms: definitions per environment; messages in the project's Valkey (503 while it is not ready).
-  queues: (org: string, project: string, env: string) => list<Queue>(qp(org, project, env)),
-  queue: (org: string, project: string, env: string, name: string) => request<QueueDetail>(`${qp(org, project, env)}/${id(name)}`),
+  // Regional projects: `region` works on one Valkey cell ('' or left out: the home cell).
+  queues: (org: string, project: string, env: string, region?: string) => list<Queue>(qp(org, project, env), regionQuery(region)),
+  queue: (org: string, project: string, env: string, name: string, region?: string) => request<QueueDetail>(`${qp(org, project, env)}/${id(name)}`, { query: regionQuery(region) }),
   createQueue: (org: string, project: string, env: string, body: QueueInput) =>
     request<Queue>(qp(org, project, env), { method: 'POST', body }),
   updateQueue: (org: string, project: string, env: string, name: string, body: QueueInput) =>
     request<Queue>(`${qp(org, project, env)}/${id(name)}`, { method: 'PATCH', body }),
   deleteQueue: (org: string, project: string, env: string, name: string) =>
     request<void>(`${qp(org, project, env)}/${id(name)}`, { method: 'DELETE' }),
-  sendQueueMessage: (org: string, project: string, env: string, name: string, body: SendMessageInput) =>
-    request<SendMessageResult>(`${qp(org, project, env)}/${id(name)}/messages`, { method: 'POST', body }),
-  queueMessage: (org: string, project: string, env: string, name: string, message: string) =>
-    request<QueueMessage>(`${qp(org, project, env)}/${id(name)}/messages/${id(message)}`),
-  queueDeliveries: (org: string, project: string, env: string, name: string, limit = 50) =>
-    list<QueueDelivery>(`${qp(org, project, env)}/${id(name)}/deliveries`, { limit }),
-  queueDlq: (org: string, project: string, env: string, name: string, opts: { cursor?: string; limit?: number } = {}) =>
-    list<DeadLetter>(`${qp(org, project, env)}/${id(name)}/dlq`, opts),
-  replayDlq: (org: string, project: string, env: string, name: string, body: DlqSelection) =>
-    request<{ replayed: number }>(`${qp(org, project, env)}/${id(name)}/dlq/replay`, { method: 'POST', body }),
-  purgeDlq: (org: string, project: string, env: string, name: string, body: DlqSelection) =>
-    request<{ purged: number }>(`${qp(org, project, env)}/${id(name)}/dlq/purge`, { method: 'POST', body }),
+  sendQueueMessage: (org: string, project: string, env: string, name: string, body: SendMessageInput, region?: string) =>
+    request<SendMessageResult>(`${qp(org, project, env)}/${id(name)}/messages`, { method: 'POST', body, query: regionQuery(region) }),
+  queueMessage: (org: string, project: string, env: string, name: string, message: string, region?: string) =>
+    request<QueueMessage>(`${qp(org, project, env)}/${id(name)}/messages/${id(message)}`, { query: regionQuery(region) }),
+  queueDeliveries: (org: string, project: string, env: string, name: string, limit = 50, region?: string) =>
+    list<QueueDelivery>(`${qp(org, project, env)}/${id(name)}/deliveries`, { limit, ...regionQuery(region) }),
+  queueDlq: (org: string, project: string, env: string, name: string, opts: { cursor?: string; limit?: number } = {}, region?: string) =>
+    list<DeadLetter>(`${qp(org, project, env)}/${id(name)}/dlq`, { ...opts, ...regionQuery(region) }),
+  replayDlq: (org: string, project: string, env: string, name: string, body: DlqSelection, region?: string) =>
+    request<{ replayed: number }>(`${qp(org, project, env)}/${id(name)}/dlq/replay`, { method: 'POST', body, query: regionQuery(region) }),
+  purgeDlq: (org: string, project: string, env: string, name: string, body: DlqSelection, region?: string) =>
+    request<{ purged: number }>(`${qp(org, project, env)}/${id(name)}/dlq/purge`, { method: 'POST', body, query: regionQuery(region) }),
   // Alarms of an environment: the target, pending alarms, deliveries and failed ones.
   alarms: async (org: string, project: string, env: string, opts: { cursor?: string; limit?: number } = {}): Promise<AlarmsPage> => {
     const r = await request<AlarmsPage>(ap(org, project, env), { query: opts })
@@ -669,6 +702,7 @@ export const api = {
   createRegistryCredential: (org: string, body: RegistryCredentialInput) => request<RegistryCredential>(`${o(org)}/registry-credentials`, { method: 'POST', body }),
   updateRegistryCredential: (org: string, credential: string, body: RegistryCredentialInput) => request<RegistryCredential>(`${o(org)}/registry-credentials/${id(credential)}`, { method: 'PUT', body }),
   deleteRegistryCredential: (org: string, credential: string) => request<void>(`${o(org)}/registry-credentials/${id(credential)}`, { method: 'DELETE' }),
+  checkRegistryImage: (org: string, image: string, signal?: AbortSignal) => request<RegistryCheck>(`${o(org)}/registry/check`, { method: 'POST', body: { image }, signal }),
   analyticsProviders: (org: string) => list<AnalyticsProvider>(`${o(org)}/analytics/providers`),
   analyticsConnections: (org: string) => list<AnalyticsConnection>(`${o(org)}/analytics/connections`),
   deleteAnalyticsProvider: (org: string, provider: string) => request<void>(`${o(org)}/analytics/providers/${id(provider)}`, { method: 'DELETE' }),
@@ -718,6 +752,12 @@ export const api = {
   /** Members of a clustered database (primary and replicas) in an environment. */
   databaseMembers: (org: string, service: string, environment?: string) =>
     request<DatabaseMembers>(`${o(org)}/services/${id(service)}/members`, { query: { environment } }),
+  /** Whether a PostgreSQL or MySQL replica may be promoted now (the primary's node is lost), and what each would lose. */
+  databasePromotion: (org: string, service: string, environment?: string) =>
+    request<PromotionAssessment>(`${o(org)}/services/${id(service)}/database/promotion`, { query: { environment } }),
+  /** Owner only. Promotes a replica; confirm is the phrase the assessment names for that member. */
+  promoteDatabase: (org: string, service: string, environment: string | undefined, body: { member: number; confirm: string; accept_data_loss: boolean }) =>
+    request<PromotionOutcome>(`${o(org)}/services/${id(service)}/database/promote`, { method: 'POST', query: { environment }, body }),
   serviceCheck: (org: string, service: string) =>
     list<CheckHint>(`${o(org)}/services/${id(service)}/check`),
 

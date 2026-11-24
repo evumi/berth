@@ -33,7 +33,7 @@ func TestManualPreviewResetValkeyIsolation(t *testing.T) {
 				_ = f.m.ResetPreviewData(ctx, "org1", "prj1", cap)
 			}
 		}
-		if err := f.m.KVPut(ctx, "org1", "prj1", env, "binary\x00\xff", []byte("keep or delete"), 0); err != nil {
+		if err := f.m.KVPut(ctx, "org1", "prj1", env, "", "binary\x00\xff", []byte("keep or delete"), 0); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := f.m.CreateQueue(ctx, "org1", "prj1", env, QueueInput{Name: "reset-jobs"}, ""); err != nil {
@@ -74,11 +74,11 @@ func TestManualPreviewResetValkeyIsolation(t *testing.T) {
 	if err = f.m.ResetPreviewData(ctx, "org1", "prj1", "kv"); err != nil {
 		t.Fatal(err)
 	}
-	page, err := f.m.KVList(ctx, "org1", "prj1", "preview", "binary", "", 100)
+	page, err := f.m.KVList(ctx, "org1", "prj1", "preview", "", "binary", "", 100)
 	if err != nil || len(page.Items) != 0 {
 		t.Fatalf("preview KV: %+v %v", page, err)
 	}
-	page, err = f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "binary", "", 100)
+	page, err = f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "", "binary", "", 100)
 	if err != nil || len(page.Items) == 0 {
 		t.Fatalf("production KV lost: %+v %v", page, err)
 	}

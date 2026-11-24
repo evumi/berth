@@ -7,6 +7,8 @@ import type { RegistryCredential, RegistryCredentialInput } from '@/lib/types'
 import { KeyRound, Pencil, Plus, Trash2 } from 'lucide-react'
 import { useT } from '@/i18n'
 import { singleLabelServer } from '@/lib/db-options'
+import { isGhcr } from '@/lib/registry-check'
+import { GhcrHowTo } from '@/components/registry-hint'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { ErrorState, PageActions } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
@@ -72,7 +74,7 @@ function CredentialDialog({ org, credential, onDone }: { org: string; credential
   return <Dialog open onOpenChange={open => !open && onDone()}>
     <DialogContent title={credential ? b.edit : b.add} footer={<><Button onClick={onDone}>{t.common.cancel}</Button><Button form="registry-credential" type="submit" variant="primary" loading={save.isPending}>{t.common.save}</Button></>}>
       <form id="registry-credential" className="flex flex-col gap-5" onSubmit={e => { e.preventDefault(); save.mutate() }}>
-        {(['name', 'server', 'username', 'password'] as const).map(key => <Field key={key} label={b[key]} htmlFor={`registry-${key}`} hint={key === 'password' && credential ? b.passwordHint : key === 'server' ? b.serverHint : undefined}>
+        {(['name', 'server', 'username', 'password'] as const).map(key => <Field key={key} label={b[key]} htmlFor={`registry-${key}`} hint={key === 'password' && credential ? b.passwordHint : key === 'server' ? (isGhcr(value.server) ? <GhcrHowTo /> : b.serverHint) : undefined}>
           <Input id={`registry-${key}`} required={key !== 'password' || !credential} maxLength={key === 'name' ? 64 : key === 'username' ? 256 : key === 'password' ? 16384 : 259} type={key === 'password' ? 'password' : 'text'} autoComplete={key === 'password' ? 'new-password' : 'off'} className={key === 'server' ? 'font-mono' : undefined} value={value[key] || ''} onChange={e => setValue(v => ({ ...v, [key]: e.target.value }))} />
         </Field>)}
       </form>

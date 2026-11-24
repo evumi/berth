@@ -63,8 +63,9 @@ type ingressProbe struct {
 }
 
 // Ingress reports whether the manager can serve ingress listeners (Hello.db_ingress): it needs
-// the forwarder with its dataplane serving external ports.
-func (m *Manager) Ingress() bool { return m.cfg.Forward != nil && m.cfg.Forward.External != nil }
+// the dataplane serving external ports, with the forwarder or, without it (Podman), alone. The
+// listeners need nothing else of the forwarder: no virtual IPs, no DNS, no bridge listeners.
+func (m *Manager) Ingress() bool { return m.externalApplier() != nil }
 
 func (m *Manager) ingressFile() string {
 	if m.cfg.StateFile == "" {
@@ -125,7 +126,10 @@ func validateIngress(req *agentpb.ApplyDBIngress) error {
 		if len(l.GetBackends()) > maxIngressBackends || len(l.GetRedis().GetMembers()) > maxIngressBackends {
 			return fmt.Errorf("ingress %s: too many backends", l.GetId())
 		}
-		for _, b := range append(slices.Clone(l.GetBackends()), l.GetRedis().GetMembers()...) {
+		if len(l.GetNearBackends()) > maxIngressBackends {
+			return fmt.Errorf("ingress %s: too many backends", l.GetId())
+		}
+		for _, b := range slices.Concat(l.GetBackends(), l.GetNearBackends(), l.GetRedis().GetMembers()) {
 			if _, err := parseAddrPort(b); err != nil {
 				return fmt.Errorf("ingress %s: backend %q: %v", l.GetId(), b, err)
 			}
@@ -145,6 +149,12 @@ func ingressRoute(l *agentpb.DBIngressListener) (netfwd.RouteSpec, ExternalRule)
 	for _, b := range l.GetBackends() {
 		ap, _ := parseAddrPort(b) // validated
 		spec.Backends = append(spec.Backends, ap)
+	}
+	for _, b := range l.GetNearBackends() {
+		// Only a preference: an address that is not a backend names nothing.
+		if ap, _ := parseAddrPort(b); slices.Contains(spec.Backends, ap) {
+			spec.Near = append(spec.Near, ap)
+		}
 	}
 	if r := l.GetRedis(); l.GetKind() == "redis" && r != nil {
 		rs := &netfwd.RedisSpec{User: r.GetProbe().GetUser(), Password: r.GetProbe().GetPassword()}

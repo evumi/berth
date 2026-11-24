@@ -2,11 +2,16 @@ package databases
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/evumi/berth/internal/agent/vipdns"
 	"github.com/evumi/berth/internal/core"
 )
 
@@ -180,6 +185,9 @@ func TestRedisProxyDetectsDemotionFast(t *testing.T) {
 				}
 			}
 		}
+		if l == "backend replicas" {
+			break // the read entry's checks (TestRedisProxyServesTheReadPort)
+		}
 		if strings.HasPrefix(l, "tcp-check ") {
 			checks = append(checks, l)
 		}
@@ -347,5 +355,193 @@ func TestPostgresPoolModes(t *testing.T) {
 		if err := ValidatePoolMode(kind, "session"); err == nil {
 			t.Fatalf("accepted pool mode for %s", kind)
 		}
+	}
+}
+
+// Members move into the deployment regions by replication for every replicated engine; a single
+// copy has nothing to replicate from.
+func TestRegionMovable(t *testing.T) {
+	db := func(kind, platform string, replicas int) *core.Service {
+		return &core.Service{Source: core.Source{Type: core.SourceDatabase, DatabaseKind: kind}, Platform: platform, Replicas: replicas}
+	}
+	for _, tc := range []struct {
+		name string
+		svc  *core.Service
+		want bool
+	}{
+		{"postgres members", db("postgres", "", 3), true},
+		{"mysql members", db("mysql", "", 2), true},
+		{"redis members", db("redis", "", 2), true},
+		{"valkey members", db("redis", core.PlatformValkey, 3), true},
+		{"libsql replicas", db("libsql", core.PlatformD2, 3), true},
+		{"single libsql", db("libsql", core.PlatformD2, 1), false},
+		{"mongodb members", db("mongodb", "", 3), true},
+		{"single mongodb", db("mongodb", "", 1), true},
+		{"single valkey", db("redis", core.PlatformValkey, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := RegionMovable(tc.svc); got != tc.want {
+				t.Fatalf("RegionMovable = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A Docker node with the agent forwarder answers a member on another node only under the
+// agent's search domain, which HAProxy's resolver never appends; a Podman node (no forwarder)
+// keeps the single-label names alone.
+func TestRedisProxyResolvesRemoteMembersUnderTheAgentDomain(t *testing.T) {
+	if AgentSearchDomain != vipdns.SearchDomain {
+		t.Fatalf("AgentSearchDomain %q, the agent serves %q", AgentSearchDomain, vipdns.SearchDomain)
+	}
+	render := func(resolv string) string {
+		dir := t.TempDir()
+		rc := dir + "/resolv.conf"
+		if err := os.WriteFile(rc, []byte(resolv), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script := strings.Replace(haproxyRedisScript, "cfg=/tmp/haproxy.cfg", "cfg="+dir+"/haproxy.cfg", 1)
+		script = strings.Replace(script, "< /etc/resolv.conf", "< "+rc, 1)
+		script = strings.Replace(script, "exec haproxy -W -db -f $cfg", "cat $cfg", 1)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"BERTH_SLUG=rd", "BERTH_MAX_ORDINAL=2", "PATH=/usr/bin:/bin"}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	docker := render("nameserver 127.0.0.11\nsearch agent.berth.internal\noptions ndots:15\n")
+	for _, want := range []string{
+		"server m0 rd--m0:6379 check\n", "server m0a rd--m0.agent.berth.internal:6379 check\n",
+		"server m1 rd--m1:6379 check\n", "server m1a rd--m1.agent.berth.internal:6379 check\n",
+	} {
+		if !strings.Contains(docker, want) {
+			t.Errorf("with the agent domain, missing %q:\n%s", want, docker)
+		}
+	}
+	for _, resolv := range []string{"nameserver 10.89.0.1\nsearch dns.podman\n", "search agent.berth.internal.example\n", ""} {
+		if out := render(resolv); strings.Contains(out, "agent.berth.internal:") || !strings.Contains(out, "server m1 rd--m1:6379 check\n") {
+			t.Errorf("resolv.conf %q:\n%s", resolv, out)
+		}
+	}
+}
+
+// A member promoted in place keeps its replica container: a restart of that same container
+// (same start token in the promoted file) starts as the primary; a new container ignores and
+// drops a stale file and follows its primary.
+func TestRedisMemberStartsPromotedInPlace(t *testing.T) {
+	render := func(file string, token string) (string, bool) {
+		dir := t.TempDir()
+		promoted := dir + "/berth-promoted"
+		if file != "" {
+			if err := os.WriteFile(promoted, []byte(file+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := strings.ReplaceAll(redisMemberScript, "/data/", dir+"/")
+		script = script[:strings.Index(script, "chown ")] + `cat "$cfg"`
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "BERTH_ROLE=replica", "BERTH_PRIMARY_HOST=x--m0", "REDIS_PASSWORD=pw", "BERTH_MEMBER_HOST=x--m1", EnvStartToken + "=" + token}
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, serr := os.Stat(promoted)
+		return string(out), serr == nil
+	}
+	if out, kept := render("tok-a", "tok-a"); strings.Contains(out, "replicaof") || !kept {
+		t.Errorf("same container: replicaof present or mark dropped (kept %v):\n%s", kept, out)
+	}
+	if out, kept := render("tok-a", "tok-b"); !strings.Contains(out, "replicaof x--m0 6379\n") || kept {
+		t.Errorf("new container: no replicaof or stale mark kept (kept %v):\n%s", kept, out)
+	}
+	if out, _ := render("", "tok-a"); !strings.Contains(out, "replicaof x--m0 6379\n") {
+		t.Errorf("unmarked replica:\n%s", out)
+	}
+	if out, _ := render("", ""); !strings.Contains(out, "replicaof x--m0 6379\n") {
+		t.Errorf("container without a token:\n%s", out)
+	}
+}
+
+// A MySQL member promoted in place keeps its replica container: a restart of that same
+// container (same start token in the promoted file) starts mysqld writable; a new container
+// drops a stale file and starts read-only, like a member with no file or without a token.
+func TestMySQLMemberStartsPromotedInPlace(t *testing.T) {
+	run := func(file, token string, initialized bool) (string, bool) {
+		dir := t.TempDir()
+		promoted := dir + "/berth-promoted"
+		if initialized {
+			if err := os.Mkdir(dir+"/mysql", 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if file != "" {
+			if err := os.WriteFile(promoted, []byte(file+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := strings.ReplaceAll(mysqlMemberScript, "/var/lib/mysql", dir)
+		// Print the flags the supervisor would hand mysqld instead of starting it.
+		script = strings.Replace(script, "MYSQLD_PARENT_PID=$$ docker-entrypoint.sh mysqld", "MYSQLD_PARENT_PID=$$ echo mysqld", 1)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "BERTH_ROLE=replica", "BERTH_MEMBER=1", "BERTH_MEMBER_HOST=x--m1", EnvStartToken + "=" + token}
+		var out strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &out
+		cmd.WaitDelay = 200 * time.Millisecond // the token watcher keeps the pipe open
+		if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("%v:\n%s", err, out.String())
+		}
+		_ = os.Mkdir(dir+"/mysql", 0o700) // ends the watcher
+		_, serr := os.Stat(promoted)
+		return out.String(), serr == nil
+	}
+	if out, kept := run("tok-a", "tok-a", true); !strings.Contains(out, "--read-only=OFF --super-read-only=OFF") || !strings.Contains(out, "promoted this member in place") || !kept {
+		t.Errorf("same container: not writable or mark dropped (kept %v):\n%s", kept, out)
+	}
+	if out, kept := run("tok-a", "tok-b", true); !strings.Contains(out, "--read-only=ON --super-read-only=ON") || kept {
+		t.Errorf("new container: writable or stale mark kept (kept %v):\n%s", kept, out)
+	}
+	if out, _ := run("", "tok-a", true); !strings.Contains(out, "--read-only=ON --super-read-only=ON") {
+		t.Errorf("unmarked member:\n%s", out)
+	}
+	if out, _ := run("tok-a", "", true); !strings.Contains(out, "--read-only=ON --super-read-only=ON") {
+		t.Errorf("container without a token:\n%s", out)
+	}
+	// A mark without an initialized datadir (a fresh directory cannot use super_read_only yet).
+	if out, kept := run("tok-a", "tok-a", false); !strings.Contains(out, "--read-only=ON --super-read-only=OFF") || kept {
+		t.Errorf("mark on an empty datadir (kept %v):\n%s", kept, out)
+	}
+}
+
+// REDIS_READ_URL works on a database that keeps HAProxy (a Podman node has no agent forwarder):
+// the read port balances over replicas whose link is up and falls back to the primary.
+func TestRedisProxyServesTheReadPort(t *testing.T) {
+	dir := t.TempDir()
+	script := strings.Replace(haproxyRedisScript, "cfg=/tmp/haproxy.cfg", "cfg="+dir+"/haproxy.cfg", 1)
+	script = strings.Replace(script, "exec haproxy -W -db -f $cfg", "cat $cfg", 1)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"BERTH_SLUG=rd", "BERTH_MAX_ORDINAL=2", "PATH=/usr/bin:/bin"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := string(out)
+	read := fmt.Sprintf("frontend redis_read\n\tbind :%d\n\tuse_backend replicas if { nbsrv(replicas) gt 0 }\n\tdefault_backend primary\n", RedisReadPort)
+	if !strings.Contains(cfg, read) {
+		t.Fatalf("no read frontend on %d:\n%s", RedisReadPort, cfg)
+	}
+	_, replicas, ok := strings.Cut(cfg, "backend replicas\n")
+	if !ok {
+		t.Fatalf("no replicas backend:\n%s", cfg)
+	}
+	for _, want := range []string{"tcp-check expect string role:slave\n", "tcp-check expect string master_link_status:up\n", "server m0 rd--m0:6379 check\n", "server m1 rd--m1:6379 check\n"} {
+		if !strings.Contains(replicas, want) {
+			t.Errorf("replicas backend lacks %q:\n%s", want, replicas)
+		}
+	}
+	primary, _, _ := strings.Cut(cfg, "backend replicas\n")
+	if !strings.Contains(primary[strings.Index(primary, "backend primary"):], "server m1 rd--m1:6379 check\n") {
+		t.Errorf("primary backend lost its servers:\n%s", primary)
 	}
 }

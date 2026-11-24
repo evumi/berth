@@ -7,6 +7,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 
 - 一期：能力开关、项目 Valkey、KV、Cron、Queues 和 Alarms 都已实现（顺序见 8）。
 - Queues 和 Alarms 的用法照 Cloudflare：SDK 的形状照 Workers 绑定和 Durable Object 的 alarm，HTTP 字段名照 CF Queues REST API。CF REST 路径的兼容层（二期）已做，见 9.2。
+- 对象存储（Storage）按项目开关，另见 12：单节点、热备和读从节点、3 或 5 个成员的集群、公开桶的 CDN 域名。
 - 选型背景见 [berth-platform-primitives-evaluation.md](berth-platform-primitives-evaluation.md)，整体评估见 [lite-paas-evaluation.md](lite-paas-evaluation.md)。
 
 接口以 `docs/API.md` 为准，结构以 `docs/ARCHITECTURE.md` 为准（Cron 见 §21，Queues 和 Alarms 见 §22）。
@@ -182,6 +183,7 @@ HTTP（`$BERTH_CONFIG_URL`，`Authorization: Bearer $BERTH_CONFIG_TOKEN`，字�
 POST   /v1/queues/{q}/messages          {"body": ..., "content_type": "json", "delay_seconds": 30, "dedup_id": "order-123"}
 POST   /v1/queues/{q}/messages/batch    {"messages": [...], "delay_seconds": 0}
 POST   /v1/queues/{q}/messages/pull     {"batch_size": 10, "visibility_timeout_ms": 30000}
+                                        地域化的项目另有 "region"（发送、批量、拉取）和 "spill"（发送、批量），见 3.6
 POST   /v1/queues/{q}/messages/ack      {"acks": [{"lease_id": ...}], "retries": [{"lease_id": ..., "delay_seconds": 60}]}
 
 PUT    /v1/alarms/{key}                 {"scheduled_time": 1761555600000, "data": ...}
@@ -231,6 +233,20 @@ POST <路径>   Berth-Source: queue   Berth-Queue: emails   Berth-Signature: t=.
 - 详情：最近一小时每分钟的发送、投递、失败，最近的投递记录，死信列表（重放、清空、看内容），发测试消息。
 - 闹钟：闹钟目标，待触发的闹钟（可取消），投递记录，失败的闹钟。
 - 用法示例：发消息、推送消费者（含验签名，Node / Go / Python）、拉取、闹钟。
+
+### 3.6 地域化的项目（`valkey/mode` 是 `regional`）
+
+队列和闹钟用项目的 Valkey（见 5.4）。项目是 `regional` 时：
+
+- **本地域发，本地域收。** 应用的发送落在**本节点所在地域的单元**，推送队列的消费者从**自己节点的单元**领取（每个 agent 只给本节点上的消费者投递）。生产者和消费者之间的网络路径在地域内。接口和变量不变，应用不用改。
+- **`region` 显式发到别的地域。** 发送、批量发送、拉取都可以带 `region`（JS `send(body, { region: 'sgp' })`，Go `SendOptions{Region: "sgp"}`）。agent 只接受 panel 下发的地域名（项目的各个就绪单元），别的是 400 `invalid_region`，租户给不出任意地址。消息等在那个地域的单元里，由**该地域**里运行的消费者收到：该地域没有消费者实例时消息会一直等。队列页对每个单元显示积压、有无消费者，推送队列在某个单元没有消费者时给出警告（`warnings`）。节点用哪个单元是按节点算的（没有单元的地域落到列表里第一个就绪的单元），所以"有无消费者"也按这个算。
+- **拉取 `region`。** `messages/pull` 的 `region` 从那个单元取消息；返回的 `lease_id` 带着地域（`sgp@…`），`ack` 不用再说地域，原样交回就行。本地域单元的 `lease_id` 和以前一样。
+- **`spill`（默认关）。** 发送带 `spill: true` 且没写 `region` 时，本地域单元出了问题（连不上、`durability_unknown`），agent 按下发的地域顺序改发下一个单元，应答里 `region` 是实际地域、`spilled_from` 是本该去的地域。**这是发送方明确允许消息离开本地域**；写了 `region` 的发送不会 spill；每日配额用完（`quota_exceeded`）和内存满（`queue_full`）是该单元自己的答复，不 spill。因为 `durability_unknown` 时第一份可能已经存下，spill 可能让同一条消息投递两次，至少一次的语义本来就要求消费者幂等。
+- **`dedup_id`、每日配额、`maxmemory`、延迟消息、死信、统计都按单元算。** 同一个 `dedup_id` 在两个单元里各存一条；每日限额（`--queue-messages-per-day`）是"每个环境每个单元每天"；延迟消息在发送的那个地域的单元里到点，由该地域的消费者收到。
+- **闹钟永远在 home 单元。** `PUT /v1/alarms/{key}` 保持"一个 key 同时只有一个，再设覆盖"，靠的是单一存储，所以不随 `regional` 拆开。非 home 地域的节点设置、取消闹钟是跨地域写（低频），到点由任一地域里有闹钟目标的节点从 home 单元领取。**home 地域不可达时闹钟不可用**；给 home 单元 3 个成员并放一个灾备成员可以缓解。
+- **管理接口**的队列路由都带 `?region=`（默认 home）：统计、消息、投递记录、死信、重放、清空、测试消息。队列的 GET 还带 `cells`（每个单元的统计和有无消费者）。删除队列会清掉每个单元里它的消息。预览只有 home 单元。
+- **单元不可达**时，发送在本地域得到 503 `durability_unknown`（不改变），消费者停，消息在那个单元的 AOF 里，单元回来后继续；别的地域不受影响。
+
 ## 4. Config
 
 已实现。接口见 `docs/API.md` "Config"，结构见 `docs/ARCHITECTURE.md` §18，读接口的 OpenAPI 在
@@ -298,6 +314,21 @@ POST <路径>   Berth-Source: queue   Berth-Queue: emails   Berth-Signature: t=.
 - panel 用默认用户当管理员，密码只在容器自己的环境变量里，经 agent 的 `ValkeyExec` 执行管理命令。
 - 新预览在第一次部署时得到自己的用户。关闭预览时删掉用户（断开它的连接）和它前缀下的全部键。
 
+### 5.4 按地域的 Valkey 单元
+
+方案见 `docs/proposals/regional-platform-services.md`，接口见 API.md `PUT .../capabilities/valkey/mode`，结构见 ARCHITECTURE §20 "Regional Valkey cells"。已实现：创建、重试、拆除单元；panel 按节点把就近单元下发给 agent（应用的 `BERTH_KV_URL` 和队列接口不变）；KV 就近读 `BERTH_KV_READ_URL`；队列的 `region`、`spill`、按单元的配额和统计、闹钟固定 home。**升级顺序：先升级 agent，再把项目切到 `regional`**。agent 在 Hello 里报 `regional_cells`，没报的旧 agent 仍收到 home 单元，行为和 `single` 一样（**面板暂时不在能力页提示这样的节点**，升级前先确认节点的 agent 版本）。
+
+- **模式。** `single`（默认，今天的行为，已有项目不变）；`regional`：`regions: ["nrt", "sgp"]`，每个地域一个独立的 Valkey，叫"单元"。项目现有的 Valkey 是 **home 单元**，保留数据，所在地域（它的节点的地域标签）必须在列表里，否则 409，**数据不搬**。其余地域各建一个新的空单元，隐藏服务的 `deployment_regions` 固定为该地域，所以每个成员都落在该地域的节点上（今天单个 Valkey 创建时不带 `deployment_regions`，按空闲内存选节点，这一点不变）。
+- **单元之间不复制。** 每个单元是独立的数据集：东京写的键新加坡看不到。适合缓存、限流、会话、去重窗口；不适合"全球唯一"的状态，要这种状态用 `single`。键前缀、环境用户和密码在所有单元里一样（同一个 ACL 用户应用到每个单元）。
+- **闹钟永远在 home 单元**（按 key 覆盖需要单一存储）。预览只用 home 单元：预览共用一个能力范围、一个用户，不会让单元数乘上预览数。
+- **每个单元**有 1、3 或 5 个成员（`members_per_cell`，默认 1；已有单元用 `PUT .../valkey/members` 的 `region` 改），沿用今天的多成员复制、写多数派和自动提升；每个单元有自己的管理员密码、每日备份和 `used_memory`。
+- **限额。** 每个项目最多 `--kv-max-regions` 个地域（默认 4，2 到 4；设成 1 关掉 regional）。隐藏服务不计租户配额，所以这个上限是唯一的约束。地域必须是节点的地域标签，且该地域要有在线的工作节点，否则 409，不创建任何东西。
+- **就近靠 panel 按节点下发，不靠 DNS。** 节点所在地域有单元就用它；没有（节点没有地域标签，或地域不在列表里）就用 `regions` 列表里第一个就绪的单元；单元没就绪时同样顺延，都没就绪时该节点的 KV 和队列等着（和 Valkey 还没起来一样）。列表顺序就是回退顺序，不是测出来的延迟。**节点没有地域标签只能用 home**。节点改了地域标签，在下一次同步（至多一分钟）后推给该节点，agent 断开该环境已有的 KV 连接。同一环境的两个节点收到不同的后端；预览一律用 home。
+- **就近读（`BERTH_KV_READ_URL`）。** 每个应用容器多一个只读端点 `redis://env-…:<密码>@<网关>:7302/0`（`--kv-read-port`，默认 7302，`off` 关；agent 不开时变量不注入，应用回退 `BERTH_KV_URL`）。agent 把新连接转发到本节点那个单元里最近的成员：本节点上的、本地域的、按项目地域顺序靠前的，不管角色，第一个连得上的；连不上的成员 5 秒内跳过。**它可能落后主库**（复制间隔），写入后立刻要读到的值用 `BERTH_KV_URL`。**只读靠成员本身**：副本拒绝写（`READONLY`），但最近的成员恰好是主库时写会成功，所以别拿它写。单成员单元的读端点就是它自己。多成员 Valkey 放在多个地域时（`PUT .../valkey/regions` 加 `members`），`single` 模式下也有读端点，这是把读放在本地域的办法。
+- **失败只影响该单元。** 一个单元部署失败、没有健康实例或节点不可达，只把它标成 `failed`（单元列表里有原因），别的单元不受影响；再调一次同样的 `PUT .../valkey/mode`（或再打开一次能力）就是重试。
+- **队列和闹钟的地域语义**见 3.6。
+- **回到 `single` 或去掉地域**会删除那些单元的数据（要 `confirm: "<项目名>"`）：先把 agent 改回 home，再拆除。关掉最后一个 Valkey 类能力时所有单元一起拆除。
+
 ## 6. KV
 
 已实现。项目打开 `kv` 后可用。
@@ -307,6 +338,7 @@ POST <路径>   Berth-Source: queue   Berth-Queue: emails   Berth-Signature: t=.
 - 每个服务容器注入两个平台变量：
   - `BERTH_KV_URL`：`redis://env-<环境 id>:<密码>@<本环境网桥的网关 IP>:7301/0`。只写不读，日志脱敏。
   - `BERTH_KV_PREFIX`：`e:<环境 id>:`。所有键都要以它开头。
+  - `BERTH_KV_READ_URL`：只读端点（见 5.4），主机是网关 IP 的 7302 端口，指向本地域的成员，**可能落后**。agent 不开读端口时没有这个变量。只写不读，日志脱敏。
 - 任何 Redis 客户端直接用。这是主推的方式。
 - 连接走节点本地的 agent：agent 在每个环境网桥的网关上监听 KV 端口（`--kv-port`，默认 7301），按连接进来的网桥认出环境，转发到本项目的 Valkey，不管它在哪个节点。agent 不解析协议，认证和权限交给 Valkey 的 ACL。
 - iptables 只多开一个口子：容器只能连自己网桥网关的这个端口，和 Config 的 7300 一样。
@@ -367,7 +399,7 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 }
 ```
 
-能力名称支持 `kv`、`queues`、`alarms`、`storage`、`cron`。声明队列隐含启用 queues，声明桶隐含启用 storage。队列字段和限制沿用队列 API；push 消费者只能省略或填 `self`，指向当前部署服务，pull 不能设置消费者或路径。桶目前每个服务最多绑定一个，权限为 `read` 或 `write`（默认 write）；不支持声明 public。物理桶名在逻辑名称后附加环境摘要，生产和预览不会共用桶。
+能力名称支持 `kv`、`queues`、`alarms`、`storage`、`cron`。声明队列隐含启用 queues，声明桶隐含启用 storage。队列字段和限制沿用队列 API；push 消费者只能省略或填 `self`，指向当前部署服务，pull 不能设置消费者或路径。桶目前每个服务最多绑定一个，权限为 `read` 或 `write`（默认 write）；不支持声明 public。桶由项目对象存储提供（VaultS3，镜像钉在上游 5.0.16 的 digest `sha256:e4ff8de8…`，详见 ARCHITECTURE.md "Project object storage"）。物理桶名在逻辑名称后附加环境摘要，生产和预览不会共用桶。
 
 新构建读取配置后，以及预览镜像晋升到生产时，都会在变量准备和 predeploy 之前应用声明。手动预览与生产分别创建资源；晋升使用已验证镜像保存的配置，仅补齐目标环境资源。普通回滚和镜像复用不重新应用声明。只创建缺失资源，不删除或改写已有定义；同名队列配置不同会记录警告，存储绑定不匹配会失败并要求检查绑定。
 
@@ -411,3 +443,22 @@ DELETE $BERTH_CONFIG_URL/v1/kv/{key}
 panel 的 SQLite 快照、主密钥、CA 和必要的身份文件使用独立恢复密钥加密，支持运营者 CLI 手动备份/恢复、定期上传 S3、完整恢复验证和成功后的保留清理。SQLite 使用 `synchronous=FULL`，提升本地提交持久性，同时增加日志等写入的 fsync 成本。
 
 配置、恢复演练和数据边界见 [RECOVERY.md](RECOVERY.md)。控制面归档不包含项目 Valkey、应用数据卷、托管数据库的数据或外部 Headscale 状态，也不代替这些数据的备份。恢复必须先停止旧 panel，避免两个控制面使用同一身份同时运行。
+
+## 12. 对象存储
+
+按项目开关（`storage`），默认关。开启后项目有一个由 Berth 管理的 VaultS3 源（S3 协议，桶、密钥、域名由面板管理），也可以挂接同项目里已有的 VaultS3 服务。接口见 API.md "Object storage"，结构见 ARCHITECTURE.md "Project object storage"。应用侧变量和 `berth.json` 的桶声明见 6 和 8.1。
+
+- **热备和读从节点。** 单节点存储可选最多两个热备节点（`PUT .../storage/standbys`），主节点所在节点失联时面板提升一个热备，应用走 `BERTH_S3_INTERNAL_ENDPOINT` 时不会遇到 403。热备可以标成"读"（`read_nodes`）：校验过只读密钥后，应用得到 `BERTH_S3_READ_ENDPOINT` 和 `BERTH_S3_READ_ACCESS_KEY_ID`/`BERTH_S3_READ_SECRET_ACCESS_KEY`，读请求由读热备应答（本节点的优先，其次本地域，再其次任何读热备，最后是主节点），写请求仍到主节点。热备约落后一秒：刚写入的键从 `BERTH_S3_ENDPOINT` 读，或重试 404。已部署的应用要重新部署一次才拿到读变量。
+- **节点上的 S3 网关。** agent 在每个环境网桥的网关上监听 7305（读口 7306），应用用 `http://s3.berth.invalid:7305` 访问；agent 选最近的健康成员，请求在应答前失败时换成员重放。网关会用成员自己的密钥重新签名，所以故障转移后应用不用重新部署。预签名 URL、`aws-chunked` 上传和直接写公开域名的请求不在此列。agent 没有网关时，应用仍用公开的 `BERTH_S3_ENDPOINT`。
+- **集群。** 项目可以改用 3 或 5 个成员的 VaultS3 Raft 集群（`PUT .../storage/cluster`），每个成员固定在一个节点上，默认同时保存 `min(成员数, 3)` 份。不再标成 beta，但上游 VaultS3 5.0.16 仍称其集群为 beta（见已知限制）。面板拒绝让集群少于 3 个成员、少于副本数，或没有活着的多数的改动（上游不拦）。成员的节点永久丢失时要人工替换（`POST .../cluster/members/{member}/replace`），Berth 不会自动替换。
+- **单节点迁入集群。** 不在原地转换：`POST .../storage/cluster/migrate`（仅 owner）在旁边建好集群，复制全部桶和对象，反复补差，最后一次补差后在一个事务里切换域名和密钥。旧存储在切换前一直在服务，失败时原样保留。切换后旧存储作为归档保留 7 天，期间可以回滚（`POST .../archive/rollback`，要输入项目名）或提前删除。已知代价：切换前签发的预签名 URL 失效；应用在重启完成前对旧密钥得到 403；复制不删除，迁移期间删掉的对象可能在另一侧重新出现。
+- **没有重新部署的密钥。** 故障转移、读热备和迁移后，节点网关把应用手里的密钥翻译成它所连成员的密钥。
+- **公开桶的 CDN 域名。** 公开桶可以绑自己的下载域名；入口节点的 agent 有 `edge_storage` 时，这个域名由入口的 Edge 缓存直接服务，不经面板。只允许 GET、HEAD、OPTIONS，不转发凭证，不列桶。每个桶有缓存设置：`ttl`（默认，新桶 60 秒新鲜 + 300 秒过期可用，对象最大 8 MiB）、`revalidate` 或 `off`，对象自己的 `Cache-Control` 优先。改可见性、CORS 或缓存设置会让所有入口节点丢掉该桶的缓存。可以按前缀清除缓存（`POST .../buckets/{bucket}/cache/purge`）；覆盖和删除不会自动清除，对象最长陈旧 TTL 加过期可用时间。入口节点的 agent 没有 `edge_storage`，或桶不再公开时，仍走面板的匿名代理。缓存细节见 [EDGE-CACHE.md](EDGE-CACHE.md) "Storage hosts"。
+- **可观测和告警。** 存储页显示集群成员状态、容量（逻辑字节、物理占用、放大倍数）、网关计数和公开桶域名在入口的命中率；节点页给出每个节点的网关汇总。有六种组织级告警规则：`storage_member_offline`、`storage_no_quorum`、`storage_no_leader`、`storage_repair`、`storage_disk`、`storage_amplification`（默认关），见 API.md 的告警规则表。这些数据只在面板内存里，面板重启后重新测量。
+
+已知限制（来自 [真机测试报告](REAL-HOST-TEST-2026-11.md) "Open items and known limits"）：
+
+- 上游 VaultS3 5.0.16 仍称其集群为 beta。长时间浸泡、扩到 5 个成员和引擎升级还没有在真机上跑过。
+- 真机上 3 成员集群杀掉 leader 会让 1 到 2 个写请求在选举期间得到 503，之后恢复；这类请求要由 SDK 重试。
+- 单节点存储的热备约落后一秒：切换时最后一秒的写入在旧节点回来之前看不到。
+

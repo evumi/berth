@@ -177,7 +177,7 @@ function OverviewTab() {
 
         <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1">
           <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} legacyWorkerVolume={svc.source.type === 'worker' && svc.stateful} />
-          {hasDatabaseMembers(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} />}
+          {hasDatabaseMembers(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} kind={svc.source.database_kind} regions={svc.deployment_regions} />}
           <Instances org={org} liveId={liveId} />
         </aside>
       </div>

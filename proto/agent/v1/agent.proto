@@ -128,6 +128,11 @@ message Hello {
   repeated string panel_endpoints = 23;
   bool panel_endpoints_supported = 24;
   bool short_environment_dns = 25; // recognizes EnvProxy DNS namespaces; false on older agents
+  // Understands regional Valkey cells (docs/proposals/regional-platform-services.md): the
+  // per-node EnvKV/EnvQueues backends, EnvKV.read_backend and EnvQueues.cells. False (older
+  // agents): the panel keeps sending those agents the home cell's backend only, so they behave
+  // as before and the cells page warns about them.
+  bool regional_cells = 200;
   bool short_service_dns = 26; // recognizes immutable ProxiedService DNS labels
   bool preview_build_isolation = 27; // separate preview buildkitd and state; false on older agents
   // Serves ApplyRoutes.panel_relay on loopback (ARCHITECTURE "Panel relay"). False: the panel
@@ -148,6 +153,9 @@ message Hello {
   bool edge_log_history = 37; // stable boot/sequence IDs for durable event collection
   bool edge_logs = 36; // bounded, sanitized Edge runtime event snapshots
   bool geo_routing = 35; // local MMDB lifecycle and region-aware Edge pools
+  // Understands SetGeoIP.city: loads db-ip City Lite and sets the X-Berth-Client-City/-Region/
+  // -Latitude/-Longitude headers. False (older agents): the panel marks the node as not serving them.
+  bool geo_city = 360;
   bool moe = 34;
   bool runtime_health_recovery = 60; // health-aware recovery of running containers
   bool ingress_upgrade = 61; // prepare private ingress components, then explicitly open public listeners
@@ -208,6 +216,33 @@ message Hello {
   // commands (PostgreSQL point-in-time recovery). Unset (older agents): the panel refuses to
   // enable it on their nodes.
   bool database_pitr = 83;
+  // Evaluates WAFProfile.rules at the edge (custom WAF rules, docs/WAF.md). Unset (older
+  // agents): they ignore the rules field, so the panel does not send it, warns, and keeps the
+  // static 503 for fail-closed hosts that carry rules.
+  bool waf_rules = 84;
+  // Counts requests per client for WAF rules that carry a rate (WAFProfile.rules[].rate) and
+  // answers 429 once a client is over the limit. Unset (older agents): they skip rate rules
+  // while still evaluating the others, so the panel does not send them, warns, and keeps the
+  // static 503 for fail-closed hosts that carry one.
+  bool waf_rate_limit = 85;
+  // Understands the DatabaseControl op proxy_read (PostgreSQL _ro databases and the MySQL read
+  // user's hostgroup behind the replica proxies) and DatabaseControlResult.lag_seconds, and serves
+  // RedisRoute.read_members on its forwarder. False (older agents): the panel sends neither, and
+  // the read entries stay on the primary.
+  bool db_read_routes = 240;
+  // Serves EdgeHost.storage: a public bucket's domain is an edge storage host (request
+  // allow-list, path rewrite to the bucket, bucket cache defaults; docs/EDGE-CACHE.md "Storage
+  // hosts"). Unset (older agents): the panel keeps routing those domains to its own anonymous
+  // storage proxy on this node.
+  bool edge_storage = 220;
+  // Runs the environment-local S3 gateway (EnvConfig.storage). Unset (older agents): the panel
+  // sends no EnvStorage and applications get no internal endpoint.
+  bool s3_gateway = 221;
+  // Serves EnvStorage.read_port, EnvStorage.bindings and EnvStorageMember.read_only: the S3
+  // gateway has a read port and signs for the member it forwards to. Unset (older agents): the
+  // panel sends them no read standby, no keys and no read port, so their write port never
+  // reaches a standby.
+  bool s3_keys = 400;
 }
 
 message RunningJob {
@@ -225,6 +260,9 @@ message ConfigStatus {
   // the same gateways that forwards to the project's Valkey. 0: not served (older agents,
   // --kv-port off); BERTH_KV_URL then keeps its placeholder host.
   int32 kv_port = 4;
+  // The KV read port (BERTH_KV_READ_URL, EnvKV.read_backend): a second TCP listener on the same
+  // gateways that forwards to a nearby member of the node's KV cell. 0: not served.
+  int32 kv_read_port = 260;
   // The agent serves /v1/queues on the config listener and delivers push queues (ARCHITECTURE
   // "Queues and alarms"). false: older agents.
   bool queues = 5;
@@ -274,6 +312,10 @@ message EdgeCacheHost {
   string host = 1;
   int64 hits = 2;
   int64 misses = 3;
+  // Storage hosts only (public bucket domains): what this host's entries hold now, both tiers.
+  int64 bytes = 380;
+  int64 entries = 381;
+  bool storage = 382;
 }
 
 message RunningContainer {
@@ -334,6 +376,31 @@ message Heartbeat {
   // The node's database external ingress listeners (Hello.db_ingress) and their last end-to-end
   // checks; unset: the node has none or an older agent.
   DBIngressStatus db_ingress = 29;
+  // The object storage gateway's counters per environment (docs/ARCHITECTURE.md "Object storage
+  // gateway"); unset: no environment lists storage members here, or an older agent.
+  S3GatewayStatus s3_gateway = 380;
+}
+
+// S3GatewayStatus is the object storage gateway's state as of one heartbeat. Counters count from
+// the agent's start and only grow; the panel shows the latest report and never sums reports of
+// one node over time.
+message S3GatewayStatus {
+  repeated S3GatewayEnv envs = 1;
+}
+
+message S3GatewayEnv {
+  string env_id = 1;
+  int32 active_conns = 2;           // client connections open now
+  repeated S3GatewayMember members = 3;
+}
+
+// S3GatewayMember is one storage member as this node's gateway sees it for one environment.
+message S3GatewayMember {
+  string node_id = 1;               // the member's node, as the panel listed it in EnvStorage
+  int64 picks = 2;                  // connections attached to it (failover re-attaches count again)
+  int64 dial_failures = 3;          // dials (and replays) that failed
+  int64 probe_ewma_micros = 4;      // /ready latency, exponentially weighted; 0: not measured yet
+  bool up = 5;                      // the health probes' verdict
 }
 
 // DataplaneStatus is the forwarder's dataplane process (ARCHITECTURE §11 "Dataplane process").
@@ -1017,6 +1084,11 @@ message RunContainer {
   // Valkey; an agent that runs the KV proxy on this network's gateway replaces the placeholder
   // host with <gateway>:<kv port>. Older agents leave it (the app cannot connect).
   bool kv_gateway = 18;
+  // kv_read_gateway: env BERTH_KV_READ_URL (redis://user:password@<placeholder>/0) is the
+  // read-only endpoint of the project's KV store; an agent that serves the KV read port
+  // (ConfigStatus.kv_read_port) on this network's gateway replaces the placeholder host with
+  // <gateway>:<kv read port>. Older agents leave it (the app falls back to BERTH_KV_URL).
+  bool kv_read_gateway = 260;
   // Scheduling reservation / relative CPU weight; cpu_milli remains the hard cap.
   // Older agents ignore this field and keep enforcing the hard cap.
   int32 cpu_request_milli = 19;
@@ -1330,6 +1402,29 @@ message EdgeHost {
   // Active check timeout: the service's health.timeout_seconds, as Traefik's check uses.
   // 0 (an older panel): 2 s. An older agent ignores the field and keeps its fixed 2 s.
   int32 health_timeout_seconds = 17;
+  // A public bucket's download domain. When set the host is an anonymous, read-only edge storage
+  // host: the gate, toolbar, WAF, scripts, geo routing and analytics fields above are ignored,
+  // and only an agent with Hello.edge_storage understands it. Unset: an ordinary application host.
+  EdgeStorage storage = 220;
+}
+
+// EdgeStorage turns an EdgeHost into a public bucket's storage host.
+message EdgeStorage {
+  string bucket = 1; // S3 bucket name; requests are rewritten to /<bucket>/<prefix><path>
+  string prefix = 2; // optional key prefix with a trailing slash ("" or "a/b/"); the host never serves outside it
+  EdgeStorageCache cache = 3;
+  // This host's most disk-tier bytes in the response cache (MiB); 0: only the node-wide storage
+  // share (half of the disk tier) applies.
+  int32 disk_share_mb = 4;
+}
+
+// EdgeStorageCache is the bucket's cache defaults. They apply to objects that carry no
+// Cache-Control of their own; an object's own header wins. Unset: ttl, 60 s + 300 s.
+message EdgeStorageCache {
+  string mode = 1;           // "ttl" (default), "revalidate" or "off"
+  int32 ttl_seconds = 2;     // mode ttl: freshness lifetime
+  int32 swr_seconds = 3;     // mode ttl: stale-while-revalidate
+  int32 max_object_mb = 4;   // largest cached object (8 when 0, at most 256)
 }
 
 message EdgeAnalytics {
@@ -1469,6 +1564,11 @@ message ProxiedService {
   // follows the member answering ROLE "master" (backends above are for HAProxy envproxies only
   // and stay what older agents expect). Never persisted by the agent (probe credentials).
   RedisRoute redis = 8;
+  // The backends (a subset of backends) that run in the same region as this node. The forwarder
+  // dials them first, round robin, and the others only when every one of them failed; empty: no
+  // preference (every backend is equal, as before). Older agents ignore it and balance over all
+  // backends. Extra ports carry their own (ProxiedPort.near_backends).
+  repeated string near_backends = 9;
 }
 
 // ApplyDBIngress replaces the node's database external ingress listeners (ARCHITECTURE §14
@@ -1496,6 +1596,9 @@ message DBIngressListener {
   // ROLE master, like the internal route.
   RedisRoute redis = 9;
   string host = 10;                // the public host (the end-to-end check's server name)
+  // postgres: the backends in the region of this node. They are dialled first and the others
+  // only when they all failed; empty: no preference.
+  repeated string near_backends = 11;
 }
 
 // DBIngressStatus is what the node's ingress listeners serve now (version: the applied set).
@@ -1525,6 +1628,13 @@ message RedisRoute {
   // with Hello.db_forwarder_external_tls, while no container of the database publishes it: the
   // agent's dataplane terminates TLS on every host address and forwards to the master.
   ExternalTLSListener external = 4;
+  // The read-only route: replicas, nearest first, then the other members (the primary among
+  // them; it serves only while no replica does). The forwarder listens on read_port of the same
+  // virtual IP and sends a new connection to the first member whose ROLE reply says it is a
+  // replica with its replication link up; with none, to the master. For agents with
+  // Hello.db_read_routes; others ignore both fields.
+  repeated string read_members = 240;
+  int32 read_port = 241;
 }
 
 // ExternalTLSListener is a database's published TLS port. The key is memory only: the agent
@@ -1547,6 +1657,7 @@ message RedisProbe {
 message ProxiedPort {
   int32 port = 1;
   repeated string backends = 2;
+  repeated string near_backends = 3; // as ProxiedService.near_backends
 }
 
 // SetConfig updates the node's in-memory config cache (ARCHITECTURE "Config"). The panel sends
@@ -1581,6 +1692,47 @@ message EnvConfig {
   // databases"). The agent listens on this network's gateway at each port and forwards, unparsed,
   // to that database's backends only. Only preview environments get entries.
   repeated EnvDatabase databases = 12;
+  // The project's object storage members for this environment (unset: not enabled, or an agent
+  // that did not advertise Hello.s3_gateway). Memory only, like the rest of the cache.
+  EnvStorage storage = 220;
+}
+
+// EnvStorage is the backend list of the environment-local S3 gateway. The agent dials only
+// these panel-supplied, validated addresses.
+message EnvStorage {
+  repeated EnvStorageMember members = 1; // in the panel's order of preference for this node
+  int32 gateway_port = 2;                // the port the gateway listens on at the environment's gateway
+  string region = 3;                     // the region of the node the gateway runs on ("" unknown)
+  // Fields 400-419 (regional read standbys and keys without a redeploy):
+  // The read gateway's port on the same bridge gateways (0: no read port). It serves GET and HEAD
+  // only, from the nearest read standby, else any, else the source (read_only members first).
+  int32 read_port = 400;
+  // The environment's active bindings and every key of theirs a member accepts or an application
+  // may still hold. The gateway verifies the signature an application made with one of them and
+  // signs the request again with the key of the member it forwards to, so a failover or a read
+  // standby never needs the application redeployed. Memory only, like the rest of the cache; never
+  // logged. Empty: forward bytes untouched.
+  repeated EnvStorageBinding bindings = 401;
+}
+
+message EnvStorageMember {
+  string addr = 1;    // numeric host:port of the member's S3 listener, supplied only by the panel
+  string node_id = 2;
+  string region = 3;
+  string service_id = 400; // the storage service behind addr; EnvStorageKey.service_id names it
+  bool read_only = 401;    // a read standby: reached through the read port only, never for writes
+}
+
+message EnvStorageBinding {
+  string id = 1;                   // the binding; diagnostics only
+  repeated EnvStorageKey keys = 2;
+}
+
+message EnvStorageKey {
+  string access_key = 1;
+  string secret_key = 2;
+  string service_id = 3; // the member it is valid on; empty: on every member (a cluster's keys)
+  bool read_only = 4;    // a read-only key (policy GetObject and ListBucket)
 }
 
 message EnvDatabase {
@@ -1601,6 +1753,10 @@ message EnvDatabase {
 message DatabaseBackend {
   string addr = 1;    // numeric host:port, supplied only by the panel
   string node_id = 2; // loopback addresses are reachable only on this node
+  // The node region of the backend ("": none or unknown). Informational for the agent's
+  // choice among EnvKV.read_members (the panel already orders them nearest first) and for
+  // diagnostics. Older agents ignore it.
+  string region = 200;
 }
 
 message EnvD2 {
@@ -1624,6 +1780,30 @@ message EnvQueues {
   int32 replica_acks = 12;   // replicas a durable write also waits for the AOF fsync of (0: the local disk only)
   repeated DatabaseBackend members = 13; // as EnvKV.members
   RedisProbe probe = 14;
+  // Regional Valkey (agents with Hello.regional_cells). backend, members, probe and
+  // replica_acks above are the cell this node uses (the cell in the node's region, else the next
+  // one in the project's region order, else home: core.ValkeyCellRegion); cell_region names it
+  // ("": a single, non-regional Valkey). cells lists every ready cell, in the project's region
+  // order, so a send can name another region explicitly: the agent accepts only a region listed
+  // here, so a tenant never supplies an address. Alarms always use the home cell (home = true),
+  // wherever the node's own cell is. Empty cells: a single Valkey, as before.
+  string cell_region = 200;
+  repeated QueueCell cells = 201;
+  // A send whose own cell is unreachable may go to the next cell in cells (default off: a
+  // message may not be allowed to leave its region). Acted on by the queue semantics work package.
+  bool spill = 202;
+}
+
+// QueueCell is one Valkey cell of a regional project as an agent reaches it: the same fields
+// EnvQueues carries for the node's own cell. The environment's user, password, prefix and message
+// key are the same in every cell and stay in EnvQueues.
+message QueueCell {
+  string region = 1;
+  string backend = 2;  // host:port of the cell's backend binding ("": not running yet)
+  int32 replica_acks = 3;
+  repeated DatabaseBackend members = 4; // as EnvKV.members
+  RedisProbe probe = 5;
+  bool home = 6;       // the project's original Valkey: the alarms live here
 }
 
 message QueueDef {
@@ -1637,6 +1817,14 @@ message QueueDef {
   int32 retention_seconds = 8;
   int32 max_batch_size = 9;            // push: messages per batch (the alarm queue: 1)
   int32 max_batch_timeout_seconds = 10; // push: how long a partial batch waits
+  // Regional projects, agents with Hello.regional_cells. route_to_consumers: a send without a
+  // region from a node whose own cell has no consumer of this queue goes to the first cell in
+  // EnvQueues.cells that does (the panel's order is the project's region order). consumer_regions
+  // are the cells that have one now: a push queue's consumer instances, by the cell their node
+  // uses, or a pull queue's consumers seen pulling recently. Both unset (older panel or agent,
+  // or the setting off): sends stay in the node's own cell.
+  bool route_to_consumers = 440;
+  repeated string consumer_regions = 441;
 }
 message EnvKV {
   string resource_environment_id = 5; // durable production/preview scope
@@ -1649,6 +1837,18 @@ message EnvKV {
   // primary, used until a probe answers.
   repeated DatabaseBackend members = 6;
   RedisProbe probe = 7;
+  // Regional Valkey and nearby reads (agents with Hello.regional_cells). backend, members and
+  // probe above are the cell this node uses (see EnvQueues.cell_region); cell_region names it
+  // ("": a single, non-regional Valkey).
+  string cell_region = 200;
+  // The read-only endpoint, BERTH_KV_READ_URL: the agent opens one more gateway port that
+  // forwards to a member of the node's cell without following the primary. read_members are
+  // the members it may use, nearest the node first (the panel orders them: the node's region,
+  // then the project's region order); read_backend is the first of them, used until a probe
+  // answers. Both empty: no read endpoint, the port is not opened. The members refuse writes
+  // themselves (READONLY) and carry the same ACL users; a read may lag the primary.
+  string read_backend = 201;
+  repeated DatabaseBackend read_members = 202;
 }
 
 // ValkeyExec runs commands as the admin (default) user in a project's platform-managed Valkey
@@ -1742,6 +1942,12 @@ message DatabaseControlResult {
   // lets the node retire the environment's HAProxy envproxy). Agents without the op refuse it.
   string image = 5;
   bool legacy_resolver = 6;
+  // status (postgres replica): seconds the replay is behind what the replica received, 0 when it
+  // replayed everything it received. Older agents leave it 0 (lag is bytes there).
+  int64 lag_seconds = 240;
+  // status (postgres replica): the host its WAL receiver streams from (a member alias), "" when
+  // it does not stream or the agent is older. A replica can stream from another replica.
+  string upstream = 340;
 }
 
 // A disabled command stops and removes the plugin. Profiles remain independently fail-closed.
@@ -1772,9 +1978,14 @@ message RouterHTTPMetric {
 
 // Data is pinned by the agent binary, never an arbitrary download URL.
 message SetGeoIP {
+  // enabled: the country database should be loaded (geographic routing on). It alone decides
+  // the country; the city setting never replaces it.
   bool enabled = 1;
   string version = 2;
   string revision = 3;
+  // Also load db-ip City Lite, for city, region and coordinates only. Independent of enabled.
+  // Agents without Hello.geo_city ignore it.
+  bool city = 360;
 }
 
 // Read-only, bounded in-memory snapshot; no journal or container log access.

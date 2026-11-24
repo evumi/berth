@@ -63,7 +63,7 @@ func (o *Orchestrator) promoteLibSQL(ctx context.Context, k redisTarget, offline
 	if err != nil {
 		return err
 	}
-	target, best, targetIn := -1, uint64(0), false
+	target, best, targetRank := -1, uint64(0), 0
 	probed := map[int]bool{}
 	for _, m := range ms {
 		i := inst[m.Ordinal]
@@ -90,8 +90,8 @@ func (o *Orchestrator) promoteLibSQL(ctx context.Context, k redisTarget, offline
 			return errFailoverPending
 		}
 		pos, _ := strconv.ParseUint(st.GetPosition(), 10, 64)
-		if in := o.nodeInRegions(ctx, k.svc, i.NodeID); target < 0 || betterPromotion(in, pos, targetIn, best) {
-			target, best, targetIn = m.Ordinal, pos, in
+		if rank := o.promotionRank(ctx, k.svc, i.NodeID); target < 0 || betterPromotion(rank, pos, targetRank, best) {
+			target, best, targetRank = m.Ordinal, pos, rank
 		}
 	}
 	if target < 0 {
@@ -135,8 +135,8 @@ func (o *Orchestrator) promoteLibSQL(ctx context.Context, k redisTarget, offline
 	}
 	o.event(ctx, k.os, d.ID, core.DeployQueued, fmt.Sprintf("Queued to restart database member %d as the primary: the primary's node %s has been offline for more than %s.", target, offline, o.cfg.OfflineGrace))
 	o.log.Warn("libsql failover: promoted a replica", "service", k.svc.ID, "environment", k.env, "member", target, "offline_node", offline)
-	if !targetIn {
-		o.event(ctx, k.os, d.ID, core.DeployQueued, fmt.Sprintf("No replica in the deployment regions %s could take over, so member %d, outside them, becomes the primary; a libSQL database cannot move its members by replication (data migration required).", strings.Join(k.svc.DeploymentRegions, ", "), target))
+	if targetRank == 0 {
+		o.event(ctx, k.os, d.ID, core.DeployQueued, fmt.Sprintf("No replica in the deployment regions %s could take over, so member %d, outside them, becomes the primary; the next deployment moves it into the regions by a switchover.", strings.Join(k.svc.DeploymentRegions, ", "), target))
 	}
 	return nil
 }

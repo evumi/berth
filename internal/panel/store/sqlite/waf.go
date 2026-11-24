@@ -25,7 +25,33 @@ func (s *orgStore) WAFSettings(ctx context.Context, project string) (*core.WAFSe
 		return nil, err
 	}
 	err = json.Unmarshal(b, &out)
+	// Settings stored before custom rules have no rules and no next code.
+	if out.Rules == nil {
+		out.Rules = []core.WAFRule{}
+	}
+	if out.NextRuleCode == 0 {
+		out.NextRuleCode = core.WAFRuleCodeMin
+	}
 	return &out, err
+}
+
+func (s *orgStore) UpdateWAFSettings(ctx context.Context, project string, fn func(*core.WAFSettings) error) (*core.WAFSettings, error) {
+	var out *core.WAFSettings
+	err := s.tx(ctx, func(t *orgStore) error {
+		cur, err := t.WAFSettings(ctx, project)
+		if err != nil {
+			return err
+		}
+		if err = fn(cur); err != nil {
+			return err
+		}
+		if err = t.PutWAFSettings(ctx, project, *cur); err != nil {
+			return err
+		}
+		out = cur
+		return nil
+	})
+	return out, err
 }
 func (s *orgStore) PutWAFSettings(ctx context.Context, project string, v core.WAFSettings) error {
 	if err := v.Validate(); err != nil {

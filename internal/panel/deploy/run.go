@@ -1093,7 +1093,7 @@ func (r *run) prepare(ctx context.Context, node core.Node) error {
 		result, err := r.callLogged(pctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Pull{Pull: &agentpb.PullImage{Image: r.image, Auth: r.registryAuth(), Progress: true, ExpectedRevision: expected}}}, "")
 		if err != nil {
 			r.logf(ctx, "Pull failed after %s: %s", since(start), err)
-			return fmt.Errorf("could not pull %s on node %s: %w", r.image, node.ID, err)
+			return registryPullError(ctx, r.image, node.ID, r.pullAuth != nil, err)
 		}
 		if expected != "" && result.GetPull().GetVerifiedRevision() != expected {
 			return errors.New("agent did not verify the image revision; upgrade the agent before deploying remote artifacts")
@@ -1258,6 +1258,11 @@ func (r *run) appSpec() instanceSpec {
 		auth: r.registryAuth(), resources: r.svc.Resources, external: true, pin: true}
 	if r.svc.DuckDB != nil {
 		spec.writer = r.svc.DuckDB.Writer
+	}
+	if core.StorageClusterMember(r.svc) {
+		// Raft between members: published like the S3 port and forwarded east-west under the
+		// member's alias (eastwest.Compute), so no member needs host networking.
+		spec.extraPorts = []int32{core.StorageRaftPort}
 	}
 	return spec
 }

@@ -68,6 +68,9 @@ func SharedLinkVariables(kind, prefix, host string, port int, c Credentials) map
 		u += "&directConnection=true"
 	}
 	vals := map[string]string{kinds[kind].URLKey: u}
+	if k := ReadURLKey(kind); k != "" {
+		vals[k] = u // the gateway has no read route: reads take the same address
+	}
 	if kind == "libsql" {
 		vals[LibSQLTokenKey] = c.Password
 	}
@@ -127,7 +130,7 @@ func (m *Manager) linkValues(ctx context.Context, os store.OrgStore, sys store.S
 	if err != nil {
 		return nil, err
 	}
-	return LinkVariables(db.Source.DatabaseKind, "", host, c), nil
+	return m.linkVars(ctx, os, db, env, host, c)
 }
 
 // gatewayPortsInUse are the gateway-range ports an external port took before the range was
@@ -261,7 +264,11 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 				}
 				if ok {
 					for _, h := range db.ServiceHostnames(*e) {
-						froms = append(froms, LinkVariables(kind, "", h, c))
+						v, err := m.linkVars(ctx, os, db, e, h, c)
+						if err != nil {
+							return err
+						}
+						froms = append(froms, v)
 					}
 				}
 			} else {
@@ -274,7 +281,9 @@ func (m *Manager) SetPreviewMode(ctx context.Context, orgID, dbID, mode, by stri
 				if err != nil {
 					return err
 				}
-				to = LinkVariables(kind, "", host, c)
+				if to, err = m.linkVars(ctx, os, db, e, host, c); err != nil {
+					return err
+				}
 			}
 			for _, l := range links {
 				resolved, _, err := m.Secrets.Resolve(ctx, os, e.ID, l.ServiceID)

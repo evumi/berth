@@ -29,3 +29,10 @@ func TestDatabaseExtraHosts(t *testing.T) {
 		t.Fatalf("extra hosts without database hosts: %v", h.ExtraHosts)
 	}
 }
+
+func TestDatabaseExtraHostsS3Gateway(t *testing.T) {
+	got := databaseExtraHosts([]string{"s3.berth.invalid:172.21.0.1", "s3.example.com:172.21.0.1", "evil.berth.invalid:172.21.0.1"})
+	if strings.Join(got, ",") != "s3.berth.invalid:172.21.0.1" {
+		t.Fatalf("extra hosts %v", got)
+	}
+}

@@ -107,10 +107,21 @@ export const projects: Project[] = [
     previews_enabled: true,
     preview_idle_hours: 12,
   },
+  // Regional KV and queues: two cells (hk, sg), one of them still being created on first load.
+  {
+    id: 'prj_edge',
+    org_id: 'org_harbor',
+    slug: 'edge',
+    name: 'edge-api',
+    created_at: ago(60 * 24 * 9),
+    previews_enabled: true,
+    preview_idle_hours: 12,
+  },
 ]
 
 export const environments: Environment[] = [
   env('env_shop_prod', 'prj_shop', 'production', 'production', 'active'),
+  env('env_edge_prod', 'prj_edge', 'production', 'production', 'active'),
   {
     ...env('env_shop_pr42', 'prj_shop', 'preview', 'pr-42', 'active'),
     pr_number: 42,
@@ -173,6 +184,19 @@ function svc(p: Partial<Service> & Pick<Service, 'id' | 'project_id' | 'slug' | 
 
 export const services: Service[] = [
   svc({
+    id: 'svc_edge_worker',
+    project_id: 'prj_edge',
+    slug: 'worker',
+    name: 'worker',
+    port: 0,
+    public: false,
+    replicas: 1,
+    source: { type: 'image', image: 'ghcr.io/harbor/edge-worker:1.4.0' },
+    health: { ...health, path: '' },
+    resources: { cpu_milli: 500, memory_mb: 256 },
+    deployment_regions: ['hk'],
+  }),
+  svc({
     id: 'svc_web',
     project_id: 'prj_shop',
     slug: 'web',
@@ -218,6 +242,8 @@ export const services: Service[] = [
     health: { ...health, path: '' },
     resources: { cpu_milli: 1000, memory_mb: 1024 },
     volumes: [{ name: 'data', mount_path: '/var/lib/postgresql/data' }],
+    // The first region is where the primary belongs; it runs on tokyo-1 (hk), which the members card says.
+    deployment_regions: ['us-west', 'hk'],
   }),
   svc({
     id: 'svc_blog',
@@ -407,6 +433,19 @@ addDep(
 )
 addDep({ service_id: 'svc_pg', environment_id: 'env_shop_prod', status: 'live', trigger: 'manual' }, 60 * 24 * 12)
 addDep({ service_id: 'svc_blog', environment_id: 'env_blog_prod', status: 'live', trigger: 'manual' }, 60 * 5)
+// An earlier attempt with a private ghcr.io image: the panel's refusal wording (internal/panel/deploy/pullerror.go).
+addDep(
+  {
+    service_id: 'svc_blog',
+    environment_id: 'env_blog_prod',
+    status: 'failed',
+    trigger: 'manual',
+    image: 'ghcr.io/harbor/site:1.4',
+    error:
+      'Could not pull ghcr.io/harbor/site:1.4 on node node_sg1: the registry ghcr.io refused access, and no registry credential was used for ghcr.io. ghcr.io needs a classic personal access token with read:packages for a private image (a GitHub App token does not work). Add one in Settings → Registry credentials (user: the GitHub username), then choose it on the service. Registry said: pull ghcr.io/harbor/site:1.4: Error response from daemon: Head "https://ghcr.io/v2/harbor/site/manifests/1.4": denied.',
+  },
+  60 * 6,
+)
 addDep(
   { service_id: 'svc_web', environment_id: 'env_shop_pr42', status: 'live', trigger: 'pr', commit_sha: '9f1c2ab7e0d4', commit_message: '结算页 v2' },
   12,
@@ -676,6 +715,7 @@ export const nodes: BerthNode[] = [
   {
     id: 'node_tokyo1',
     name: 'tokyo-1',
+    region: 'hk',
     status: 'online',
     ingress: true,
     worker: true,
@@ -694,6 +734,7 @@ export const nodes: BerthNode[] = [
     last_seen: ago(0.1),
     created_at: ago(60 * 24 * 90),
     control: { path: 'mesh', remote_addr: '100.64.0.1:51822', dial_addr: '100.64.0.1:7001' },
+    s3_gateway: { connections: 6, environments: 2, dial_failures: 0, members_down: 0 },
     edge_cache: {
       enabled: true, hits: 18420, misses: 2310, stale: 96, revalidated: 41, bypass: 5120,
       memory_bytes: 83_886_080, disk_bytes: 402_653_184, entries: 1934, evictions: 12,
@@ -703,6 +744,7 @@ export const nodes: BerthNode[] = [
   {
     id: 'node_tokyo2',
     name: 'tokyo-2',
+    region: 'us-west',
     status: 'online',
     ingress: false,
     worker: true,
@@ -720,6 +762,7 @@ export const nodes: BerthNode[] = [
     last_seen: ago(0.2),
     created_at: ago(60 * 24 * 40),
     control: { path: 'mesh', remote_addr: '100.64.0.2:40112', dial_addr: '100.64.0.1:7001' },
+    s3_gateway: { connections: 3, environments: 1, dial_failures: 41, members_down: 1 },
   },
   {
     id: 'node_home',
@@ -1120,9 +1163,31 @@ export interface CapState {
     updated_at: string
     members: number
     member_status: { ordinal: number; role: 'primary' | 'replica'; node_id: string; running: boolean }[]
+    /** `regional`: one Valkey per region; the fields above are the home cell's. */
+    mode?: 'single' | 'regional'
   }
+  /** Regional mode: every region in fallback order, home first. */
+  regions?: string[]
   /** When a provisioning/deleting instance settles (ms since epoch). */
   settleAt?: number
+}
+
+/** A non-home Valkey cell of a regional project. */
+export interface MockCell {
+  region: string
+  status: 'provisioning' | 'ready' | 'failed' | 'deleting'
+  error: string
+  members: number
+  used_bytes: number
+  node_id: string
+  /** GETs of the capabilities seen while provisioning: the cell is ready after a few. */
+  polls: number
+  updated_at: string
+}
+
+/** Non-home cells by project. */
+export const valkeyCells: Record<string, MockCell[]> = {
+  prj_edge: [{ region: 'sg', status: 'provisioning', error: '', members: 1, used_bytes: 0, node_id: '', polls: 0, updated_at: ago(1) }],
 }
 
 const noValkey = (): CapState['valkey'] => ({ status: 'none', error: '', memory_limit_mb: 64, used_bytes: 0, node_id: '', updated_at: ago(60 * 24 * 25), members: 1, member_status: [] })
@@ -1135,6 +1200,14 @@ export const capabilities: Record<string, CapState> = {
     queues: true,
     alarms: true,
     valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 3_712_448, node_id: 'node_tokyo1', updated_at: ago(60 * 24 * 3), members: 1, member_status: [] },
+  },
+  prj_edge: {
+    cron: false,
+    kv: true,
+    queues: true,
+    alarms: true,
+    regions: ['hk', 'sg'],
+    valkey: { status: 'ready', error: '', memory_limit_mb: 64, used_bytes: 1_204_224, node_id: 'node_tokyo1', updated_at: ago(60 * 24 * 2), members: 1, member_status: [], mode: 'regional' },
   },
   prj_blog: { cron: false, kv: false, queues: false, alarms: false, valkey: noValkey() },
   prj_internal: { cron: true, kv: false, queues: false, alarms: false, valkey: noValkey() },
@@ -1317,8 +1390,19 @@ export function cronLogFor(r: CronRunRow): string {
   return lines.join('\n') + '\n'
 }
 
+const edgeKv = (region: string): Map<string, KvEntry> => {
+  const m = new Map<string, KvEntry>()
+  m.set('greeting', { type: 'string', value: `hello from ${region}` })
+  m.set(`edge:${region}:cache:home`, { type: 'string', value: '<html>…</html>', expiresAt: now + 600_000 })
+  for (let i = 1; i <= (region === 'hk' ? 9 : 4); i++) m.set(`session:${region}:${i}`, { type: 'string', value: JSON.stringify({ user: `usr_${i}`, region }), expiresAt: now + 3600_000 * i })
+  return m
+}
+
 export const kvData: Record<string, Map<string, KvEntry>> = {
   env_shop_prod: kvSeed(),
+  // Regional project: the home cell's data is under the environment, other cells' under `<env>@<region>`.
+  env_edge_prod: edgeKv('hk'),
+  'env_edge_prod@sg': edgeKv('sg'),
   // Previews share one capability scope per project (see capabilityScope), not one per PR.
   env_resources_prj_shop: new Map([
     ['greeting', { type: 'string', value: 'hello from PR #42' }],
@@ -1370,6 +1454,7 @@ export interface MockQueueState {
   max_attempts: number
   timeout_seconds: number
   retention_seconds: number
+  route_to_consumers?: boolean
   created_at: string
   updated_at: string
   ready: number
@@ -1544,8 +1629,21 @@ function pending(n: number, seed: number): MockAlarmState['pending'] {
   }))
 }
 
+function edgeQueues(): MockQueueState[] {
+  const es = qseries(9, 12, 3)
+  const ws = qseries(5, 0, 8)
+  return [
+    qstate({ name: 'orders', mode: 'push', consumer_service_id: 'svc_edge_worker', path: '/jobs/orders', ready: 7, in_flight: 2, delayed: 1, series: es, ...sums(es), deliveries: qdeliveries('push', 30, 2), dlq: qdead(2, 1) }),
+    qstate({ name: 'exports', mode: 'pull', ready: 3, series: ws, ...sums(ws), deliveries: qdeliveries('pull', 12, 4), max_batch_size: 20 }),
+  ]
+}
+
+/** Queue data of the cells other than home: `<env>@<region>` → queue name → state (made on first read). */
+export const queueCells: Record<string, Map<string, MockQueueState>> = {}
+
 export const queueData: Record<string, Map<string, MockQueueState>> = {
   env_shop_prod: new Map(shopProdQueues().map((x) => [x.name, x])),
+  env_edge_prod: new Map(edgeQueues().map((x) => [x.name, x])),
   env_shop_pr42: new Map(shopPr42Queues().map((x) => [x.name, x])),
 }
 
@@ -1564,6 +1662,18 @@ export const alarmData: Record<string, MockAlarmState> = {
 /** Preview definitions are independent from production. */
 export function queueEnv(envId: string): Map<string, MockQueueState> {
   return (queueData[envId] ??= new Map())
+}
+
+/** A queue's messages, deliveries and numbers in one non-home cell; the definition stays the home queue's. */
+export function queueCellState(envId: string, region: string, def: MockQueueState): MockQueueState {
+  const m = (queueCells[`${envId}@${region}`] ??= new Map())
+  let s = m.get(def.name)
+  if (!s) {
+    const series = qseries(def.mode === 'push' ? 4 : 2, 0, 6 + region.length)
+    s = qstate({ name: def.name, mode: def.mode, ready: def.mode === 'push' ? 2 : 0, in_flight: 1, series, ...sums(series), deliveries: qdeliveries(def.mode === 'push' ? 'push' : 'pull', 8, 5), dlq: [] })
+    m.set(def.name, s)
+  }
+  return s
 }
 
 export function alarmEnv(envId: string): MockAlarmState {

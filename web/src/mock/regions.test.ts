@@ -20,9 +20,10 @@ function setup(role = 'owner') {
     { id: 'p2', service_id: 'pg', environment_id: 'prod', node_id: 'node_tokyo2', state: 'healthy' },
   ]
   const nodes = [
-    { id: 'node_tokyo1', name: 'tokyo-1', status: 'online', worker: true },
-    { id: 'node_tokyo2', name: 'tokyo-2', status: 'online', worker: true },
-    { id: 'node_sg1', name: 'singapore-1', status: 'offline', worker: true, cordoned: true },
+    { id: 'node_tokyo1', name: 'tokyo-1', status: 'online', worker: true, container_engine: 'docker' },
+    { id: 'node_tokyo2', name: 'tokyo-2', status: 'online', worker: true, container_engine: 'docker' },
+    { id: 'node_home', name: 'home-nas', status: 'online', worker: false, container_engine: 'podman' },
+    { id: 'node_sg1', name: 'singapore-1', status: 'offline', worker: true, cordoned: true, container_engine: 'podman' },
   ]
   const valkey = { status: 'ready', node_id: 'node_tokyo1', members: 1 }
   const mock = installRegionsMock({
@@ -42,12 +43,12 @@ function setup(role = 'owner') {
 }
 
 describe('deployment regions mock contract', () => {
-  it('lists hk, sg and us-west; sg has no schedulable worker', async () => {
+  it('lists hk, sg and us-west with the engines of their nodes; sg has no schedulable worker', async () => {
     const { call } = setup()
     expect((await call('GET', '/orgs/o/regions')).body.items).toEqual([
-      { region: 'hk', workers: 1, available: true },
-      { region: 'sg', workers: 0, available: false },
-      { region: 'us-west', workers: 1, available: true },
+      { region: 'hk', workers: 1, available: true, engines: ['docker', 'podman'] },
+      { region: 'sg', workers: 0, available: false, engines: ['podman'] },
+      { region: 'us-west', workers: 1, available: true, engines: ['docker'] },
     ])
   })
   it('placement and check give redeploy, replication, data migration and warnings', async () => {
@@ -62,6 +63,7 @@ describe('deployment regions mock contract', () => {
     const blog = (await call('POST', '/orgs/o/services/blog/placement/check', { deployment_regions: ['hk', 'us-west'] })).body as PlacementPlan
     expect(blog.requirement).toBe('data_migration_required')
     expect(blog.conflicts).toMatchObject([{ kind: 'volume', node_name: 'singapore-1', region: 'sg', environment_name: 'production' }])
+    expect(blog.volume).toMatchObject({ node_name: 'singapore-1', container_engine: 'podman' })
     expect(blog.warnings.map((w) => w.code)).toContain('volume_single_region')
     expect((await call('POST', '/orgs/o/services/web/placement/check', { deployment_regions: ['mars'] })).status).toBe(422)
   })

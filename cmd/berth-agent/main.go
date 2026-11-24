@@ -146,6 +146,7 @@ func run(ctx context.Context, args []string) error {
 	// ---- project config (owner: agent-runtime) ----
 	configPort := fs.String("config-port", "7300", "port of the project config listener on every environment bridge's gateway (BERTH_CONFIG_URL); off disables it (apps then read the panel's /v1/config)")
 	kvPort := fs.String("kv-port", "7301", "port of the project KV proxy (BERTH_KV_URL) on every environment bridge's gateway; off disables it (needs the config listener)")
+	kvReadPort := fs.String("kv-read-port", "7302", "port of the KV read endpoint (BERTH_KV_READ_URL) on every environment bridge's gateway: it forwards to a nearby member of the node's KV cell and may lag the primary; off disables it (needs the KV proxy)")
 	// ---- end project config ----
 	// ---- agent forwarder (owner: agent-runtime; ARCHITECTURE §11 "Agent forwarder") ----
 	forwarder := fs.String("forwarder", "on", "forward east-west traffic and replicated Redis natively through per-service virtual IPs and the agent's DNS on each bridge gateway (on), or keep HAProxy envproxies for every environment (off: the rollback)")
@@ -191,6 +192,16 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("--kv-port must be a port number other than --config-port, or off, not %q", *kvPort)
 		}
 		cfg.KVPort = p
+	}
+	switch *kvReadPort {
+	case "off":
+		cfg.KVReadPort = -1
+	default:
+		p, err := strconv.Atoi(*kvReadPort)
+		if err != nil || p < 1 || p > 65535 || p == cfg.ConfigPort || p == cfg.KVPort {
+			return fmt.Errorf("--kv-read-port must be a port number other than --config-port and --kv-port, or off, not %q", *kvReadPort)
+		}
+		cfg.KVReadPort = p
 	}
 	if cfg.Engine, err = engineConfig(*engineKind, *engineSocket); err != nil {
 		return err

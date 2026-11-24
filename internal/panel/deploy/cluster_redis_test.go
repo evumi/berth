@@ -193,19 +193,15 @@ func TestRedisClusterRollingHandover(t *testing.T) {
 	if p := e.primaryOf("svc_x"); p != 1 {
 		t.Fatalf("primary %d, want the first replica of the new version", p)
 	}
-	want := []string{"handover>x--m1", "follow>x--m1"}
+	// Member 1 takes over and is marked as promoted in place instead of being recreated (that
+	// restart refused writes for seconds); member 0, already its replica after FAILOVER, and
+	// member 2 follow it.
+	want := []string{"handover>x--m1", "mark_promoted", "follow>x--m1", "follow>x--m1"}
 	if got := e.controls(); !slices.Equal(got, want) {
 		t.Fatalf("controls\n got %v\nwant %v", got, want)
 	}
-	var order []string
-	for _, s := range e.agents.cmds("run") {
-		if r := s.msg.GetRun(); r.GetImage() != databases.HAProxyImage {
-			order = append(order, r.GetEnv()[databases.EnvMember]+":"+r.GetEnv()[databases.EnvRole]+":"+r.GetEnv()[databases.EnvPrimaryHost])
-		}
-	}
-	// Member 1 takes over, then is recreated so its container no longer follows member 0.
-	if !slices.Equal(order, []string{"1:replica:x--m0", "2:replica:x--m0", "1:primary:", "0:replica:x--m1"}) {
-		t.Fatalf("member starts %v", order)
+	if !slices.Equal(redisMemberStarts(e), []string{"1:replica:x--m0", "2:replica:x--m0", "0:replica:x--m1"}) {
+		t.Fatalf("member starts %v", redisMemberStarts(e))
 	}
 	live := e.live("svc_x")
 	for m := range 3 {
@@ -451,5 +447,124 @@ func TestRedisClusterReplacesOutdatedExternalProxy(t *testing.T) {
 	evs := e.events(d2.ID)
 	if strings.Count(evs, "is replaced (it runs an older configuration)") != 2 || strings.Count(evs, "owns the published port") != 1 {
 		t.Fatalf("events:\n%s", evs)
+	}
+}
+
+func redisMemberStarts(e *tenv) []string {
+	var order []string
+	for _, s := range e.agents.cmds("run") {
+		if r := s.msg.GetRun(); r.GetImage() != databases.HAProxyImage {
+			order = append(order, r.GetEnv()[databases.EnvMember]+":"+r.GetEnv()[databases.EnvRole]+":"+r.GetEnv()[databases.EnvPrimaryHost])
+		}
+	}
+	return order
+}
+
+// An agent without mark_promoted: the promoted member is recreated as the primary, as before.
+func TestRedisClusterHandoverRestartsWithoutMark(t *testing.T) {
+	e := newTestEnv(t, 3)
+	redisCluster(e, "svc_x", 3)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	e.agents.reset()
+	handover := handoverHook(e, "svc_x")
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "mark_promoted" {
+			return nil, errors.New("unsupported database control op"), true
+		}
+		return handover(node, m)
+	})
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	if p := e.primaryOf("svc_x"); p != 1 {
+		t.Fatalf("primary %d", p)
+	}
+	if !slices.Equal(redisMemberStarts(e), []string{"1:replica:x--m0", "2:replica:x--m0", "1:primary:", "0:replica:x--m1"}) {
+		t.Fatalf("member starts %v", redisMemberStarts(e))
+	}
+}
+
+// A replicated project Valkey marks the promoted member only when its start script reads the
+// mark (core.RedisPromotedFile); a service created by an older panel keeps its old command and
+// gets the recreate, since a restart of the in-place primary would otherwise make it follow the
+// old primary, which is its replica after FAILOVER.
+func TestPlatformValkeyHandoverMarksOnlyWithScriptSupport(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command []string
+		want    []string
+		starts  []string
+	}{
+		{"script reads the mark", []string{"sh", "-c", "read " + core.RedisPromotedFile},
+			[]string{"handover>x--m1", "mark_promoted", "follow>x--m1", "follow>x--m1"},
+			[]string{"1:replica:x--m0", "2:replica:x--m0", "0:replica:x--m1"}},
+		{"older script", []string{"sh", "-c", "valkey start script"},
+			[]string{"handover>x--m1", "follow>x--m1", "follow>x--m1"},
+			[]string{"1:replica:x--m0", "2:replica:x--m0", "1:primary:", "0:replica:x--m1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEnv(t, 3)
+			e.service("svc_x", func(s *core.Service) {
+				s.Port, s.Public, s.Stateful = 6379, false, true
+				s.Replicas, s.Strategy = 3, core.StrategyRolling
+				s.Platform = core.PlatformValkey
+				s.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "redis", Image: "valkey/valkey:9.0.6-alpine"}
+				s.Volumes = []core.Volume{{Name: "data", MountPath: "/data"}}
+				s.Command = tc.command
+			})
+			e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+			e.agents.reset()
+			e.agents.setHook(handoverHook(e, "svc_x"))
+			e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+			if p := e.primaryOf("svc_x"); p != 1 {
+				t.Fatalf("primary %d", p)
+			}
+			if got := e.controls(); !slices.Equal(got, tc.want) {
+				t.Fatalf("controls\n got %v\nwant %v", got, tc.want)
+			}
+			if got := redisMemberStarts(e); !slices.Equal(got, tc.starts) {
+				t.Fatalf("member starts %v\nwant %v", got, tc.starts)
+			}
+		})
+	}
+}
+
+// If the old primary cannot be repointed after FAILOVER it may still carry the promoted mark of
+// an earlier in-place promotion, and a restart would make it a second master: the deployment
+// stops (after one retry) instead of replacing it as if it were a replica.
+func TestRedisClusterHandoverStopsWhenOldPrimaryCannotFollow(t *testing.T) {
+	e := newTestEnv(t, 3)
+	redisCluster(e, "svc_x", 3)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	e.agents.reset()
+	handover := handoverHook(e, "svc_x")
+	var mu sync.Mutex
+	var oldPrimary string
+	follows := 0
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		q := m.GetDatabaseControl()
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case q != nil && q.GetOp() == "handover":
+			oldPrimary = q.GetContainerId()
+		case q != nil && q.GetOp() == "follow" && q.GetContainerId() == oldPrimary:
+			follows++
+			return nil, errors.New("client exited with status 1"), true
+		}
+		return handover(node, m)
+	})
+	d := e.queue("svc_x", nil)
+	got := e.wait(d.ID, core.DeployFailed)
+	if !strings.Contains(got.Error, "repoint the old primary, member 0") {
+		t.Fatalf("error %q", got.Error)
+	}
+	if follows != 2 {
+		t.Fatalf("follow attempts on the old primary: %d, want one retry", follows)
+	}
+	if log := e.events(d.ID); !strings.Contains(log, "second primary") {
+		t.Fatalf("log: %s", log)
+	}
+	// Member 0 is not recreated as a replica while its state is unknown.
+	if got := redisMemberStarts(e); !slices.Equal(got, []string{"1:replica:x--m0", "2:replica:x--m0"}) {
+		t.Fatalf("member starts %v", got)
 	}
 }

@@ -697,3 +697,41 @@ func TestDataplaneDownWarning(t *testing.T) {
 	send(&agentpb.DataplaneStatus{Up: true, Pid: 43})
 	waitFor(t, "warning cleared", warned(false))
 }
+
+// Hello.db_read_routes reaches the registry: the panel sends proxy_read and the Redis read
+// route only to agents that advertise it.
+func TestHelloAdvertisesReadRoutes(t *testing.T) {
+	h := newHarness(t, Config{})
+	token, _, _, _ := h.srv.CreateJoinToken(context.Background(), false, "u")
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := h.srv.Registry()
+	if _, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", DbReadRoutes: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "capability", func() bool { return reg.SupportsDBReadRoutes(e.id) })
+	if reg.SupportsDBReadRoutes("node_unknown") {
+		t.Fatal("an unknown node supports read routes")
+	}
+}
+
+// Hello.regional_cells reaches the registry: only agents that advertise it are sent per-node
+// regional KV and queue backends.
+func TestHelloAdvertisesRegionalCells(t *testing.T) {
+	h := newHarness(t, Config{})
+	token, _, _, _ := h.srv.CreateJoinToken(context.Background(), false, "u")
+	e, err := h.enroll(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := h.srv.Registry()
+	if _, err := h.connect(e, &agentpb.Hello{NodeId: e.id, Version: "v99.0.0", RegionalCells: true}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "capability", func() bool { return reg.SupportsRegionalCells(e.id) })
+	if reg.SupportsRegionalCells("node_unknown") {
+		t.Fatal("an unknown node supports regional cells")
+	}
+}

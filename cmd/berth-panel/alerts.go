@@ -3,6 +3,7 @@ package main
 // ---- alerts and uptime monitors (internal/panel/alerts, internal/panel/uptime) ----
 
 import (
+	"context"
 	"flag"
 	"github.com/evumi/berth/internal/panel/outbound"
 	"log/slog"
@@ -41,8 +42,8 @@ func nodeDisk(hb heartbeats) func(string) (float64, bool) {
 	}
 }
 
-func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
-	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Log: log.With("component", "alerts")})
+func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
+	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, Log: log.With("component", "alerts")})
 	u := uptime.New(uptime.Config{Store: db, AllowPrivate: f.uptimeAllowPrivate, Guard: outbound.PublicGuard{LocalAddrs: hostAddrsWith(publicIP)},
 		Log: log.With("component", "uptime")})
 	return a, u

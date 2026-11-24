@@ -261,6 +261,7 @@ func (m *Manager) reconcile(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	m.beginPass()
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			return
@@ -275,6 +276,7 @@ func (m *Manager) reconcile(ctx context.Context) {
 		}
 		m.reconcileProject(ctx, row.OrgID, row.ProjectID)
 	}
+	m.endPass()
 }
 func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 	unlock := m.lock(org, project)
@@ -289,11 +291,17 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		unlock()
 		return
 	}
-	source, err := m.primary(ctx, os, d)
-	if err == nil {
-		err = source.Verify(ctx)
+	// An archive whose time is up goes first: it needs no answering storage to be deleted.
+	if m.expireArchive(ctx, org, project, os, d) {
+		_ = m.save(ctx, os, project, d)
 	}
+	gateway := d.gatewayFingerprint()
+	source, err := m.verifiedPrimary(ctx, os, d)
 	if err != nil {
+		if d.Cluster != nil && m.reconcileCluster(ctx, org, project, os, d) {
+			unlock()
+			return
+		}
 		deps, _ := os.Deployments(ctx, d.ServiceID, d.SourceEnvironmentID, 1)
 		starting := false
 		for _, dep := range deps {
@@ -350,14 +358,26 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		e, err := os.Environment(ctx, b.EnvironmentID)
 		_, serviceErr := os.Service(ctx, b.ServiceID)
 		if err != nil || e.Status.RemovesData() || errors.Is(serviceErr, core.ErrNotFound) {
-			cred, err := m.open(ctx, org, b.Secret)
-			if err == nil && source.Revoke(ctx, b.User, b.Policy, cred.AccessKey) == nil {
+			if m.revokeBinding(ctx, org, source, b) == nil {
 				b.Status = "revoked"
 			}
 		}
 	}
 	m.revokeMembers(ctx, os, d)
-	standbyJobs := m.reconcileStandbys(ctx, org, project, os, d, source)
+	var standbyJobs []func()
+	if d.Cluster != nil {
+		if m.reconcileCluster(ctx, org, project, os, d) {
+			unlock()
+			return
+		}
+		if d.Cluster.Op != nil && d.Cluster.Op.Kind == opForm {
+			d.Status = "provisioning"
+		}
+	} else {
+		standbyJobs = m.reconcileStandbys(ctx, org, project, os, d, source)
+		standbyJobs = append(standbyJobs, m.reconcileMigration(ctx, org, project, os, d)...)
+	}
+	standbyJobs = append(standbyJobs, m.reconcileArchive(ctx, org, project, os, d)...)
 	var ready []replicaRecord
 	for i := range d.Replicas {
 		r := &d.Replicas[i]
@@ -398,7 +418,10 @@ func (m *Manager) reconcileProject(ctx context.Context, org, project string) {
 		r.Pending = false
 		ready = append(ready, *r)
 	}
-	if err = m.save(ctx, os, project, d); err != nil {
+	if err = m.save(ctx, os, project, d); err == nil && d.gatewayFingerprint() != gateway {
+		m.pushProject(ctx, os, project) // read standbys and keys the gateways use changed
+	}
+	if err != nil {
 		m.mu.Lock()
 		for _, r := range ready {
 			delete(m.syncing, org+"/"+project+"/"+r.ID)
@@ -660,4 +683,5 @@ func (m *Manager) DeploymentFinished(org string, d core.Deployment, s core.Servi
 		}
 	}
 	_ = m.save(ctx, os, s.ProjectID, doc)
+	m.pushProject(ctx, os, s.ProjectID) // a redeployed member has a new address
 }

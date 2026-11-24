@@ -211,7 +211,7 @@ function PermissionList({ perms }: { perms: Record<string, string> }) {
 }
 
 /** Platform admin, no app yet: create it on GitHub (manifest flow). */
-export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: boolean }) {
+export function CreateGitHubAppForm({ org, compact, returnTo }: { org: string; compact?: boolean; returnTo?: string }) {
   const t = useT()
   const status = useQuery(q.githubAppSettings())
   const [owner, setOwner] = React.useState<'user' | 'organization'>('user')
@@ -224,7 +224,7 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
     if (status.data && !name) setName(status.data.default_name)
   }, [status.data, name])
   const start = useMutation({
-    mutationFn: () => api.startGitHubManifest({ owner, organization: owner === 'organization' ? orgName.trim() : undefined, name: name.trim(), public: isPublic, org }),
+    mutationFn: () => api.startGitHubManifest({ owner, organization: owner === 'organization' ? orgName.trim() : undefined, name: name.trim(), public: isPublic, org, return_to: returnTo }),
     onSuccess: (r) => void goToGitHub(r.form_url),
     onError: (e) => {
       if (e instanceof ApiError && e.field) setErr({ field: e.field, message: e.message })
@@ -236,10 +236,17 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
   if (status.isError) return <ErrorState className="m-4" error={status.error} onRetry={() => status.refetch()} />
   const s = status.data
   const otherOrigin = typeof window !== 'undefined' && s.panel_url && !s.panel_url.startsWith(window.location.origin)
-  const submit = (e: React.FormEvent) => {
-    e.preventDefault()
+  // Not a <form>: the new-service wizard renders this inside its own form, and a nested form makes
+  // the browser submit (and reload) the page instead of starting the manifest flow.
+  const submit = () => {
+    if (start.isPending || start.isSuccess) return
     setErr(null)
     start.mutate()
+  }
+  const submitOnEnter = (e: React.KeyboardEvent) => {
+    if (e.key !== 'Enter' || !(e.target instanceof HTMLInputElement)) return
+    e.preventDefault() // also keeps an enclosing form from submitting
+    if (name.trim() && (owner !== 'organization' || orgName.trim())) submit()
   }
   return (
     <div className={cn('flex flex-col gap-4', compact ? 'p-5' : 'pb-5 pt-4')} data-testid="github-create-app">
@@ -272,7 +279,7 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
           </Button>
         </div>
       ) : (
-        <form onSubmit={submit} className="flex flex-col gap-4">
+        <div role="group" onKeyDown={submitOnEnter} className="flex flex-col gap-4">
           <Field label={t.githubApp.ownerLabel}>
             <Segmented
               value={owner}
@@ -310,12 +317,12 @@ export function CreateGitHubAppForm({ org, compact }: { org: string; compact?: b
             </p>
           </div>
           <div>
-            <Button type="submit" variant="primary" loading={start.isPending || start.isSuccess} disabled={!name.trim() || (owner === 'organization' && !orgName.trim())} data-testid="github-create-submit">
+            <Button type="button" onClick={submit} variant="primary" loading={start.isPending || start.isSuccess} disabled={!name.trim() || (owner === 'organization' && !orgName.trim())} data-testid="github-create-submit">
               <GitHubMark className="size-4" />
               {start.isPending || start.isSuccess ? t.githubApp.creating : t.githubApp.create}
             </Button>
           </div>
-        </form>
+        </div>
       )}
     </div>
   )
@@ -341,7 +348,7 @@ export function GitHubGate({
   if (app.isPending) return <SettingsSkeleton variant="list" embedded />
   if (app.isError) return <ErrorState className="m-4" error={app.error} onRetry={() => app.refetch()} />
   if (!configured) {
-    if (app.data.can_create) return <CreateGitHubAppForm org={org} compact />
+    if (app.data.can_create) return <CreateGitHubAppForm org={org} compact returnTo={returnTo} />
     if (app.data.source === 'flags')
       return (
         <div className="p-5">

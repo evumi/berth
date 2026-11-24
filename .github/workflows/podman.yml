@@ -11,6 +11,7 @@ on:
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/podman.yml'
+      - '.github/podman-node/**'
   workflow_dispatch:
 
 permissions:
@@ -26,22 +27,21 @@ env:
   # tested against (the -immutable tag is never rebuilt); internal/agent/engine
   # MinPodmanMajor is the oldest one accepted.
   PODMAN_IMAGE: quay.io/podman/stable:v6.2.0-immutable
+  # PODMAN_IMAGE plus the suites' tools and an nft shim for the runner kernel
+  # (.github/podman-node), built in each job.
+  PODMAN_NODE_IMAGE: berth-ci/podman-node:local
 
 jobs:
   isolation:
     name: isolation suites (${{ matrix.engine }} nodes)
-    runs-on: ${{ matrix.runner }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - engine: docker
-            runner: blacksmith-4vcpu-ubuntu-2404
-          # Podman nodes need a kernel with the nftables fib expression (nft_fib): netavark's
-          # published-port rules use it, and the Blacksmith runner kernel is built without it.
           - engine: podman
-            runner: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -50,21 +50,13 @@ jobs:
           cache: false
       - name: Verify Docker is available
         run: docker info
-      - name: Kernel nftables support
+      - name: Build the Podman node image
         if: matrix.engine == 'podman'
-        run: |
-          docker run --rm --privileged "$PODMAN_IMAGE" sh -c '
-            nft add table inet berthprobe &&
-            nft add chain inet berthprobe pre "{ type nat hook prerouting priority -100; }" &&
-            nft add rule inet berthprobe pre fib daddr type local counter
-            rc=$?; nft delete table inet berthprobe; exit $rc' || {
-            echo "::error::this runner's kernel ($(uname -r)) lacks the nftables fib expression netavark needs to publish ports"
-            exit 1
-          }
+        run: docker build -q -t "$PODMAN_NODE_IMAGE" --build-arg PODMAN_IMAGE="$PODMAN_IMAGE" -f .github/podman-node/Containerfile .github/podman-node
       - name: East-west isolation and external allowlists
         env:
           BERTH_TEST_NODE_ENGINE: ${{ matrix.engine }}
-          BERTH_TEST_PODMAN_IMAGE: ${{ env.PODMAN_IMAGE }}
+          BERTH_TEST_PODMAN_IMAGE: ${{ env.PODMAN_NODE_IMAGE }}
         run: |
           set -o pipefail
           go test -tags docker ./internal/agent/eastwest \
@@ -78,7 +70,7 @@ jobs:
 
   engine:
     name: engine suites (podman)
-    runs-on: ubuntu-24.04 # not Blacksmith: see the isolation matrix
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -93,6 +85,8 @@ jobs:
             CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/$pkg.test" "./internal/agent/$pkg"
           done
           CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/agent.test" ./internal/agent
+      - name: Build the Podman node image
+        run: docker build -q -t "$PODMAN_NODE_IMAGE" --build-arg PODMAN_IMAGE="$PODMAN_IMAGE" -f .github/podman-node/Containerfile .github/podman-node
       - name: Start a rootful Podman node
         run: |
           # As on a host, where the image is set up for Podman inside a container: an init as
@@ -103,10 +97,16 @@ jobs:
           # so the controllers can be handed down, as docker:dind does.
           docker run -d --name berth-podman --privileged --init --cgroupns private \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -v "$RUNNER_TEMP/bin:/berth-test:ro" \
-            "$PODMAN_IMAGE" sh -c '
+            "$PODMAN_NODE_IMAGE" sh -c '
               mkdir -p /run/podman /etc/containers/containers.conf.d /sys/fs/cgroup/init &&
-              for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done &&
-              sed -e "s/ / +/g" -e "s/^/+/" </sys/fs/cgroup/cgroup.controllers >/sys/fs/cgroup/cgroup.subtree_control &&
+              ctl=$(sed -e "s/ / +/g" -e "s/^/+/" </sys/fs/cgroup/cgroup.controllers) &&
+              for try in $(seq 1 20); do
+                for p in $(cat /sys/fs/cgroup/cgroup.procs); do echo "$p" >/sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; done
+                # EBUSY while a process is in the root: the readiness check below may exec in.
+                echo "$ctl" >/sys/fs/cgroup/cgroup.subtree_control 2>/dev/null && break
+                [ "$try" = 20 ] && { echo "cannot enable cgroup controllers" >&2; exit 1; }
+                sleep 0.5
+              done &&
               printf "[containers]\nutsns = \"private\"\ncgroups = \"enabled\"\ncgroupns = \"private\"\n" >/etc/containers/containers.conf.d/10-berth-test.conf &&
               exec podman system service --time=0 unix:///run/podman/podman.sock'
           for i in $(seq 1 60); do
@@ -115,16 +115,6 @@ jobs:
           done
           docker logs berth-podman
           exit 1
-      - name: Kernel nftables support
-        run: |
-          docker exec berth-podman sh -c '
-            nft add table inet berthprobe &&
-            nft add chain inet berthprobe pre "{ type nat hook prerouting priority -100; }" &&
-            nft add rule inet berthprobe pre fib daddr type local counter
-            rc=$?; nft delete table inet berthprobe; exit $rc' || {
-            echo "::error::this runner's kernel ($(uname -r)) lacks the nftables fib expression netavark needs to publish ports"
-            exit 1
-          }
       - name: Runtime, logs, events and exec
         run: |
           set -o pipefail

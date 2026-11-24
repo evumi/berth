@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/configdoc"
+	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/queues"
 )
 
@@ -38,18 +39,32 @@ type kvEntry struct {
 	// redis: a Valkey with several members; connections follow the master the environment's
 	// tracker reports, backend (the recorded primary) standing in until a probe answers.
 	redis *redisProbe
+	// cellRegion is the cell this node uses (regional.go; "": one Valkey).
+	cellRegion string
+	// The read-only endpoint (kvread.go): the members a read connection may go to, nearest the
+	// node first, else readBackend alone. Both empty: the read port serves nothing.
+	readBackend string
+	readMembers []redisMember
 }
 
 func newKVEntry(k *agentpb.EnvKV) *kvEntry {
 	if k == nil {
 		return nil
 	}
-	return &kvEntry{backend: k.GetBackend(), user: k.GetUser(), password: k.GetPassword(), prefix: k.GetPrefix(),
-		redis: newRedisProbe(k.GetMembers(), k.GetProbe())}
+	e := &kvEntry{backend: k.GetBackend(), user: k.GetUser(), password: k.GetPassword(), prefix: k.GetPrefix(),
+		redis: newRedisProbe(k.GetMembers(), k.GetProbe()), cellRegion: k.GetCellRegion(), readBackend: k.GetReadBackend()}
+	for _, m := range k.GetReadMembers() {
+		ap, _ := netip.ParseAddrPort(m.GetAddr()) // validated
+		e.readMembers = append(e.readMembers, redisMember{addr: ap, node: m.GetNodeId()})
+	}
+	return e
 }
 
 // ready reports whether the Valkey can be reached at all (it may not be running yet).
 func (a *kvEntry) ready() bool { return a.backend != "" || a.redis != nil }
+
+// readReady reports whether the read port has anything to forward to.
+func (a *kvEntry) readReady() bool { return a.readBackend != "" || len(a.readMembers) > 0 }
 
 // same reports whether open connections may stay. With members, a new recorded primary or new
 // probe credentials change nothing for clients: the tracker already moved them.
@@ -57,8 +72,9 @@ func (a *kvEntry) same(b *kvEntry) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if a.user != b.user || a.password != b.password || a.prefix != b.prefix || (a.redis == nil) != (b.redis == nil) {
-		return false
+	if a.user != b.user || a.password != b.password || a.prefix != b.prefix || (a.redis == nil) != (b.redis == nil) ||
+		a.cellRegion != b.cellRegion || !a.sameRead(b) {
+		return false // a node that moved to another cell, or lost a read member, drops its connections
 	}
 	if a.redis != nil {
 		return a.redis.sameMembers(b.redis)
@@ -86,6 +102,17 @@ func validateKV(e *agentpb.EnvConfig) error {
 	u := k.GetUser()
 	if u == "" || len(u) > 128 || strings.ContainsAny(u, " \t\r\n") || k.GetPassword() == "" {
 		return fmt.Errorf("config: environment %s: kv user and password required", e.GetEnvId())
+	}
+	if r := k.GetCellRegion(); r != "" && !core.ValidRegion(r) {
+		return fmt.Errorf("config: environment %s: bad kv cell region", e.GetEnvId())
+	}
+	if b := k.GetReadBackend(); b != "" {
+		if ap, err := netip.ParseAddrPort(b); err != nil || !ap.Addr().IsValid() || ap.Port() == 0 || ap.Addr().IsUnspecified() {
+			return fmt.Errorf("config: environment %s: kv read backend must be ip:port", e.GetEnvId())
+		}
+	}
+	if err := validateMembers(e.GetEnvId(), "kv read", k.GetReadMembers()); err != nil {
+		return err
 	}
 	return validateMembers(e.GetEnvId(), "kv", k.GetMembers())
 }
@@ -121,10 +148,11 @@ func (s *Server) listenKVLocked(network, gw string) {
 		return
 	}
 	s.kvListeners[gw] = ln
-	go s.acceptKV(ln, network)
+	go s.acceptKV(ln, network, false)
+	s.listenKVReadLocked(network, gw)
 }
 
-func (s *Server) acceptKV(ln net.Listener, network string) {
+func (s *Server) acceptKV(ln net.Listener, network string, read bool) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -135,7 +163,7 @@ func (s *Server) acceptKV(ln net.Listener, network string) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		go s.proxyKV(c, network)
+		go s.proxyKV(c, network, read)
 	}
 }
 
@@ -149,7 +177,7 @@ func (s *Server) dialKV(ctx context.Context, addr string) (net.Conn, error) {
 
 // proxyKV forwards one client connection to its environment's Valkey. Nothing is parsed: the
 // client authenticates as its environment's ACL user, and Valkey enforces the key prefix.
-func (s *Server) proxyKV(c net.Conn, network string) {
+func (s *Server) proxyKV(c net.Conn, network string, read bool) {
 	s.mu.Lock()
 	id, ok := s.byNet[network]
 	var kv *kvEntry
@@ -157,10 +185,10 @@ func (s *Server) proxyKV(c net.Conn, network string) {
 		kv = s.envs[id].kv
 	}
 	var mt *masterTracker
-	if kv != nil && kv.redis != nil {
+	if kv != nil && kv.redis != nil && !read {
 		mt = s.trackers[kvTrackerKey(id)]
 	}
-	if s.closed || kv == nil || !kv.ready() || kv.redis != nil && mt == nil || len(s.kvConns[id]) >= maxKVConnsPerEnv {
+	if s.closed || kv == nil || read && !kv.readReady() || !read && (!kv.ready() || kv.redis != nil && mt == nil) || len(s.kvConns[id]) >= maxKVConnsPerEnv {
 		s.mu.Unlock()
 		_ = c.Close()
 		return
@@ -181,7 +209,13 @@ func (s *Server) proxyKV(c net.Conn, network string) {
 	}()
 	tuneTCP(c)
 	var b net.Conn
-	if mt != nil {
+	if read {
+		conn, ok := s.connectRead(kv)
+		if !ok {
+			return
+		}
+		b = conn
+	} else if mt != nil {
 		// The cached master, never a probe on accept; with none, wait up to the hold.
 		conn, a, ok := s.connectMaster(mt, s.dialKV)
 		if !ok {

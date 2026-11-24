@@ -9,11 +9,19 @@ import (
 )
 
 type GeoLocator interface{ Country(netip.Addr) string }
+
+// CityLocator is what a GeoLocator may also be: it answers city-level lookups. CityEnabled is
+// the platform's setting (off by default): without it no city header is set at all, from the
+// database or from Cloudflare.
+type CityLocator interface {
+	CityEnabled() bool
+	City(netip.Addr) (core.ClientLocation, bool)
+}
 type geoPolicy struct {
 	defaultNode string
 	defaultAuto bool // the platform picked defaultNode (the control node); the admin did not
 	countries   map[string][]string
-	clientIP    core.WAFClientIP
+	clientIP    clientPolicy
 }
 type geoChoice struct {
 	regions     []string
@@ -42,7 +50,7 @@ func decodeGeo(b []byte) (*geoPolicy, error) {
 	if err := p.ClientIP.Validate(); err != nil {
 		return nil, err
 	}
-	out := &geoPolicy{defaultNode: p.DefaultNode, defaultAuto: p.DefaultNodeAuto, clientIP: p.ClientIP, countries: map[string][]string{}}
+	out := &geoPolicy{defaultNode: p.DefaultNode, defaultAuto: p.DefaultNodeAuto, clientIP: newClientPolicy(p.ClientIP), countries: map[string][]string{}}
 	for _, r := range p.Rules {
 		out.countries[r.Country] = r.Regions
 	}
@@ -53,9 +61,7 @@ func (s *Server) geoChoice(r *http.Request, p *geoPolicy) *geoChoice {
 	if p.defaultAuto {
 		out.localNode = s.cfg.NodeID
 	}
-	ip, _ := resolveClientIP(r, p.clientIP)
-	addr, err := netip.ParseAddr(ip)
-	if err == nil && s.cfg.Geo != nil {
+	if addr, _ := resolveAddr(r, &p.clientIP); addr.IsValid() && s.cfg.Geo != nil {
 		out.regions = p.countries[s.cfg.Geo.Country(addr)]
 	}
 	return out

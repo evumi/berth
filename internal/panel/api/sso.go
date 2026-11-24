@@ -170,6 +170,9 @@ func (s *server) ssoLinkStart(w http.ResponseWriter, r *http.Request) {
 	provider := chi.URLParam(r, "provider")
 	var in struct {
 		ReturnTo string `json:"return_to"`
+		// With two-factor on, a code (or recovery code): signing in through SSO skips the
+		// second factor, so linking an identity is as sensitive as turning it off.
+		secondFactor
 	}
 	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
@@ -198,6 +201,9 @@ func (s *server) ssoLinkStart(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if !s.requireTwoFactorCode(w, r, in.secondFactor) {
+		return
 	}
 	to, err := s.beginSSO(w, r, provider, &store.AuthFlow{UserID: u.ID, SessionHash: auth.SessionHashFrom(ctx)},
 		ssoFlow{Mode: ssoModeLink, Next: safeNext(in.ReturnTo)})

@@ -297,7 +297,23 @@ func TestManifestFlowHotReload(t *testing.T) {
 			t.Errorf("%+v: %v", bad, err)
 		}
 	}
-	start, err := s.BeginManifest(base, github.ManifestRequest{Owner: "organization", Organization: "acme", Name: "berth-panel"}, "usr_admin", sess, "org_1")
+	// return_to brings the browser back to the page it started on, within the same org only.
+	for _, tc := range []struct{ in, want string }{
+		{"/o/org_1/projects/p1/new", "/o/org_1/projects/p1/new"},
+		{"/o/org_2/projects/p1/new", "/o/org_1/settings/git"},
+		{"https://evil.example/o/org_1/x", "/o/org_1/settings/git"},
+		{"", "/o/org_1/settings/git"},
+	} {
+		st, err := s.BeginManifest(base, github.ManifestRequest{Name: "berth-panel", ReturnTo: tc.in}, "usr_admin", sess, "org_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ret, err := s.CompleteManifest(ctx, base, "bad code!", st.State, "usr_admin", sess, func(context.Context) error { return nil })
+		if !errors.Is(err, github.ErrState) || ret != tc.want {
+			t.Errorf("return_to %q: got %q (%v), want %q", tc.in, ret, err, tc.want)
+		}
+	}
+	start, err := s.BeginManifest(base, github.ManifestRequest{Owner: "organization", Organization: "acme", Name: "berth-panel", ReturnTo: "/o/org_1/projects/p1/new"}, "usr_admin", sess, "org_1")
 	if err != nil || !strings.HasPrefix(start.ActionURL, gh.URL+"/organizations/acme/settings/apps/new?state=") {
 		t.Fatalf("start %+v %v", start, err)
 	}
@@ -322,12 +338,15 @@ func TestManifestFlowHotReload(t *testing.T) {
 	code := gh.ManifestCode(m)
 	admin := func(context.Context) error { return nil }
 	// Another admin's session cannot finish it.
-	if _, err := s.CompleteManifest(ctx, base, code, start.State, "usr_admin", []byte("stolen"), admin); !errors.Is(err, github.ErrState) {
+	if _, _, err := s.CompleteManifest(ctx, base, code, start.State, "usr_admin", []byte("stolen"), admin); !errors.Is(err, github.ErrState) {
 		t.Fatalf("other session: %v", err)
 	}
-	org, err := s.CompleteManifest(ctx, base, code, start.State, "usr_admin", sess, admin)
-	if err != nil || org != "org_1" {
-		t.Fatalf("complete: %q %v", org, err)
+	org, ret, err := s.CompleteManifest(ctx, base, code, start.State, "usr_admin", sess, admin)
+	if err != nil || org != "org_1" || ret != "/o/org_1/projects/p1/new" {
+		t.Fatalf("complete: %q %q %v", org, ret, err)
+	}
+	if strings.Contains(string(start.Manifest), "return_to") || strings.Contains(string(start.Manifest), "/projects/") {
+		t.Fatal("the return path leaked into the manifest sent to GitHub")
 	}
 	// Hot reload: the same App now has credentials and talks to GitHub, no restart.
 	if !s.App.Configured() || !s.App.OAuthReady() || s.App.Slug() != "berth-test" {
@@ -341,7 +360,7 @@ func TestManifestFlowHotReload(t *testing.T) {
 		t.Fatal("webhook secret not loaded")
 	}
 	// Replays: the state is used up, and so is the code.
-	if _, err := s.CompleteManifest(ctx, base, code, start.State, "usr_admin", sess, admin); !errors.Is(err, github.ErrState) {
+	if _, _, err := s.CompleteManifest(ctx, base, code, start.State, "usr_admin", sess, admin); !errors.Is(err, github.ErrState) {
 		t.Fatalf("replayed state: %v", err)
 	}
 	if _, err := s.BeginManifest(base, github.ManifestRequest{Name: "again"}, "usr_admin", sess, ""); !errors.Is(err, github.ErrAlreadyConfigured) {
@@ -435,17 +454,17 @@ func TestManifestRefusedWithFlagsOrBadState(t *testing.T) {
 		t.Fatal(err)
 	}
 	notAdmin := func(context.Context) error { return core.ErrForbidden }
-	if _, err := s.CompleteManifest(ctx, "http://203.0.113.7:7000", gh.ManifestCode(githubtest.Manifest{Name: "x"}), start.State, "u", []byte("s"), notAdmin); !errors.Is(err, core.ErrForbidden) {
+	if _, _, err := s.CompleteManifest(ctx, "http://203.0.113.7:7000", gh.ManifestCode(githubtest.Manifest{Name: "x"}), start.State, "u", []byte("s"), notAdmin); !errors.Is(err, core.ErrForbidden) {
 		t.Fatalf("no longer admin: %v", err)
 	}
 	if s.App.Configured() || gh.Conversions() != 0 {
 		t.Fatal("converted without an admin")
 	}
 	start, _ = s.BeginManifest("http://203.0.113.7:7000", github.ManifestRequest{Name: "x"}, "u", []byte("s"), "")
-	if _, err := s.CompleteManifest(ctx, "http://203.0.113.7:7000", "mc_unknown", start.State, "u", []byte("s"), func(context.Context) error { return nil }); !errors.Is(err, github.ErrState) {
+	if _, _, err := s.CompleteManifest(ctx, "http://203.0.113.7:7000", "mc_unknown", start.State, "u", []byte("s"), func(context.Context) error { return nil }); !errors.Is(err, github.ErrState) {
 		t.Fatalf("unknown code: %v", err)
 	}
-	if _, err := s.CompleteManifest(ctx, "", "x", "garbage", "u", []byte("s"), func(context.Context) error { return nil }); !errors.Is(err, github.ErrState) {
+	if _, _, err := s.CompleteManifest(ctx, "", "x", "garbage", "u", []byte("s"), func(context.Context) error { return nil }); !errors.Is(err, github.ErrState) {
 		t.Fatalf("garbage state: %v", err)
 	}
 }

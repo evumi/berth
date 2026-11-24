@@ -10,8 +10,10 @@
 //   ?password=unset      → the account has no password (SSO + passkeys only)
 //   ?ssolink=taken       → linking comes back with ?sso_error=taken
 //   ?security=down       → GET /account/security answers 500 (error state)
+//   ?twofactor=on        → two-factor is on for the account (see two-factor.ts)
 // Email taken@example.com answers 409; an issuer containing "bad" fails discovery.
 import type { AccountSecurity, PasskeyItem, SsoProviderId, SsoProviderView, User } from '@/lib/types'
+import { installTwoFactorMock, type TwoFactorMock } from './two-factor'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Deps = {
@@ -20,6 +22,8 @@ type Deps = {
   admin: () => boolean
   user: () => User
   signIn: () => void
+  /** Two-factor state (created first: the platform user list reads it). */
+  tf: TwoFactorMock
 }
 
 const json = (status: number, body?: unknown) =>
@@ -37,7 +41,7 @@ export function markFreshAuth() {
   reauthUntil = Date.now() + WINDOW * 1000
 }
 
-export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
+export function installSecurityMock({ on, flag, admin, user, signIn, tf }: Deps) {
   if (flag('stepup', 'required') === 'fresh') markFreshAuth()
   const available = flag('passkeys', 'on') !== 'off'
   const ssoMode = flag('ssomode', 'both')
@@ -77,6 +81,9 @@ export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
   on('POST', '/auth/code/send', (_m, b) => (flag('emailcode', 'on') === 'off' ? err(409, 'conflict', 'email_code_unavailable') : typeof b?.email === 'string' && b.email.includes('@') ? json(204) : err(400, 'invalid', 'invalid email', 'email')))
   on('POST', '/auth/code/verify', (_m, b) => {
     if (!/^\d{6}$/.test(String(b?.code ?? '')) || b.code === '000000') return err(401, 'unauthorized', 'bad_code')
+    // A mailbox is one factor: with two-factor on the code is only the first step.
+    const second = tf.challenge()
+    if (second) return second
     signIn()
     markFreshAuth()
     return json(200, { user: user() })
@@ -118,7 +125,7 @@ export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
     if (flag('security', 'up') === 'down') return err(500, 'internal', 'mock: security settings unavailable')
     const u = user()
     const body: AccountSecurity = {
-      email: u.email, name: u.name, password_set: passwordSet, reauth_until: until(), step_up_window_seconds: WINDOW,
+      email: u.email, name: u.name, password_set: passwordSet, two_factor: tf.status(), reauth_until: until(), step_up_window_seconds: WINDOW,
       passkeys: { available, rp_id: available ? host() : '', items: passkeys.map(view) },
       sso: (['google', 'oidc'] as const)
         .filter((id) => providers[id].enabled || linked[id])
@@ -148,16 +155,18 @@ export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
     }
     const pw = String(b?.new_password ?? '')
     if ([...pw].length < 8 || new TextEncoder().encode(pw).length > 1024) return err(422, 'invalid', 'password must be 8 characters to 1024 bytes', 'new_password')
+    const needCode = tf.gate(b); if (needCode) return needCode
     passwordSet = true
     markFreshAuth()
     return json(200, { signed_out_others: b?.sign_out_others !== false })
   })
 
   // ---------- passkeys ----------
-  on('POST', '/account/passkeys/begin', () => {
+  on('POST', '/account/passkeys/begin', (_m, b) => {
     const denied = stepUp(); if (denied) return denied
     if (!available) return err(503, 'unavailable', 'passkeys are not available at this address')
     if (passkeys.length >= 20) return err(409, 'conflict', 'you can have at most 20 passkeys')
+    const needCode = tf.gate(b); if (needCode) return needCode
     const u = user()
     return json(200, {
       flow: flow('register'),
@@ -208,6 +217,7 @@ export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
     const denied = stepUp(); if (denied) return denied
     if (!providers[id]?.enabled) return err(404, 'not_found', 'provider not enabled')
     if (linked[id]) return err(409, 'conflict', 'already linked')
+    const needCode = tf.gate(b); if (needCode) return needCode
     const back = typeof b?.return_to === 'string' && b.return_to.startsWith('/') && !b.return_to.startsWith('//') ? b.return_to : '/'
     const sep = back.includes('?') ? '&' : '?'
     // No provider to visit: come straight back with the outcome.
@@ -223,6 +233,8 @@ export function installSecurityMock({ on, flag, admin, user, signIn }: Deps) {
     delete linked[id]
     return json(204)
   })
+
+  installTwoFactorMock({ on, tf, user, admin, stepUp, signIn, markFreshAuth })
 
   // ---------- admin ----------
   const forbidden = () => err(403, 'forbidden', 'platform admin only')

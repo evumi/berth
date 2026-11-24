@@ -15,17 +15,17 @@ import (
 // Queues manages queues and alarms (*capabilities.Manager; docs/API.md "Queue management").
 // Nil: those routes answer 503.
 type Queues interface {
-	Queues(ctx context.Context, orgID, projectID, envID string) ([]capabilities.QueueView, error)
-	Queue(ctx context.Context, orgID, projectID, envID, name string) (*capabilities.QueueView, error)
+	QueuesIn(ctx context.Context, orgID, projectID, envID, region string) ([]capabilities.QueueView, error)
+	QueueIn(ctx context.Context, orgID, projectID, envID, name, region string) (*capabilities.QueueView, error)
 	CreateQueue(ctx context.Context, orgID, projectID, envID string, in capabilities.QueueInput, by string) (*capabilities.QueueView, error)
 	UpdateQueue(ctx context.Context, orgID, projectID, envID, name string, in capabilities.QueueInput) (*capabilities.QueueView, []string, error)
 	DeleteQueue(ctx context.Context, orgID, projectID, envID, name string) error
-	SendMessage(ctx context.Context, orgID, projectID, envID, name string, in queues.MessageInput) (*capabilities.SendResult, error)
-	Message(ctx context.Context, orgID, projectID, envID, name, id string) (*capabilities.MessageView, error)
-	Deliveries(ctx context.Context, orgID, projectID, envID, name string, limit int) ([]queues.Delivery, error)
-	DeadLetters(ctx context.Context, orgID, projectID, envID, name, cursor string, limit int) ([]capabilities.DeadView, string, error)
-	Replay(ctx context.Context, orgID, projectID, envID, name string, ids []string, all bool) (int, error)
-	Purge(ctx context.Context, orgID, projectID, envID, name string, ids []string, all bool) (int, error)
+	SendMessageIn(ctx context.Context, orgID, projectID, envID, name, region string, in queues.MessageInput) (*capabilities.SendResult, error)
+	MessageIn(ctx context.Context, orgID, projectID, envID, name, id, region string) (*capabilities.MessageView, error)
+	DeliveriesIn(ctx context.Context, orgID, projectID, envID, name, region string, limit int) ([]queues.Delivery, error)
+	DeadLettersIn(ctx context.Context, orgID, projectID, envID, name, region, cursor string, limit int) ([]capabilities.DeadView, string, error)
+	ReplayIn(ctx context.Context, orgID, projectID, envID, name, region string, ids []string, all bool) (int, error)
+	PurgeIn(ctx context.Context, orgID, projectID, envID, name, region string, ids []string, all bool) (int, error)
 	Alarms(ctx context.Context, orgID, projectID, envID, cursor string, limit int) (*capabilities.AlarmsView, error)
 	SetAlarmTarget(ctx context.Context, orgID, projectID, envID string, in capabilities.AlarmTargetInput, by string) (*capabilities.AlarmsView, error)
 	DeleteAlarmTarget(ctx context.Context, orgID, projectID, envID string) error
@@ -71,6 +71,15 @@ func (s *server) qscope(w http.ResponseWriter, r *http.Request) (orgID, projectI
 	return s.org(r).OrgID(), chi.URLParam(r, "project"), chi.URLParam(r, "env"), true
 }
 
+// queueRegion is ?region= of the queue routes: the Valkey cell the call works on ("": the home
+// cell). The alarm queue has no region: alarms live in the home cell.
+func queueRegion(w http.ResponseWriter, r *http.Request, s *server, name string) (string, bool) {
+	if name == queues.AlarmQueue {
+		return "", true
+	}
+	return regionParam(w, r, s)
+}
+
 // queueName is {name}; the internal alarm queue is not a queue of the API.
 func queueName(r *http.Request) string {
 	n := chi.URLParam(r, "name")
@@ -85,7 +94,11 @@ func (s *server) listQueues(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	l, err := s.d.Queues.Queues(r.Context(), org, project, env)
+	region, ok := regionParam(w, r, s)
+	if !ok {
+		return
+	}
+	l, err := s.d.Queues.QueuesIn(r.Context(), org, project, env, region)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -98,7 +111,11 @@ func (s *server) getQueue(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, err := s.d.Queues.Queue(r.Context(), org, project, env, queueName(r))
+	region, ok := regionParam(w, r, s)
+	if !ok {
+		return
+	}
+	v, err := s.d.Queues.QueueIn(r.Context(), org, project, env, queueName(r), region)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -178,12 +195,20 @@ func (s *server) sendQueueMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := queueName(r)
-	res, err := s.d.Queues.SendMessage(r.Context(), org, project, env, name, in)
+	region, ok := queueRegion(w, r, s, name)
+	if !ok {
+		return
+	}
+	res, err := s.d.Queues.SendMessageIn(r.Context(), org, project, env, name, region, in)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, s.org(r), "queue.send", "environment:"+env, map[string]any{"queue": name, "id": res.ID})
+	meta := map[string]any{"queue": name, "id": res.ID}
+	if region != "" {
+		meta["region"] = region
+	}
+	s.audit(r, s.org(r), "queue.send", "environment:"+env, meta)
 	writeJSON(w, http.StatusCreated, res)
 }
 
@@ -192,7 +217,11 @@ func (s *server) getQueueMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, err := s.d.Queues.Message(r.Context(), org, project, env, queueName(r), chi.URLParam(r, "id"))
+	region, ok := queueRegion(w, r, s, queueName(r))
+	if !ok {
+		return
+	}
+	v, err := s.d.Queues.MessageIn(r.Context(), org, project, env, queueName(r), chi.URLParam(r, "id"), region)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -211,7 +240,11 @@ func (s *server) deliveries(w http.ResponseWriter, r *http.Request, name string)
 		s.writeError(w, r, err)
 		return
 	}
-	l, err := s.d.Queues.Deliveries(r.Context(), org, project, env, name, limit)
+	region, ok := queueRegion(w, r, s, name)
+	if !ok {
+		return
+	}
+	l, err := s.d.Queues.DeliveriesIn(r.Context(), org, project, env, name, region, limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -237,7 +270,11 @@ func (s *server) dead(w http.ResponseWriter, r *http.Request, name string) {
 		s.writeError(w, r, err)
 		return
 	}
-	l, next, err := s.d.Queues.DeadLetters(r.Context(), org, project, env, name, r.URL.Query().Get("cursor"), limit)
+	region, ok := queueRegion(w, r, s, name)
+	if !ok {
+		return
+	}
+	l, next, err := s.d.Queues.DeadLettersIn(r.Context(), org, project, env, name, region, r.URL.Query().Get("cursor"), limit)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -264,12 +301,16 @@ func (s *server) dlqAction(w http.ResponseWriter, r *http.Request, name string, 
 		s.writeError(w, r, err)
 		return
 	}
+	region, ok := queueRegion(w, r, s, name)
+	if !ok {
+		return
+	}
 	var n int
 	var err error
 	if replay {
-		n, err = s.d.Queues.Replay(r.Context(), org, project, env, name, in.IDs, in.All)
+		n, err = s.d.Queues.ReplayIn(r.Context(), org, project, env, name, region, in.IDs, in.All)
 	} else {
-		n, err = s.d.Queues.Purge(r.Context(), org, project, env, name, in.IDs, in.All)
+		n, err = s.d.Queues.PurgeIn(r.Context(), org, project, env, name, region, in.IDs, in.All)
 	}
 	if err != nil {
 		s.writeError(w, r, err)
@@ -278,6 +319,9 @@ func (s *server) dlqAction(w http.ResponseWriter, r *http.Request, name string, 
 	meta := map[string]any{"count": n, "all": in.All}
 	if name != queues.AlarmQueue {
 		meta["queue"] = name
+	}
+	if region != "" {
+		meta["region"] = region
 	}
 	s.audit(r, s.org(r), action, "environment:"+env, meta)
 	key := "purged"
@@ -358,7 +402,7 @@ func (s *server) getAlarmMessage(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	v, err := s.d.Queues.Message(r.Context(), org, project, env, queues.AlarmQueue, chi.URLParam(r, "id"))
+	v, err := s.d.Queues.MessageIn(r.Context(), org, project, env, queues.AlarmQueue, chi.URLParam(r, "id"), "")
 	if err != nil {
 		s.writeError(w, r, err)
 		return

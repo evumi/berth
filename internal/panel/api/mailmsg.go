@@ -258,3 +258,37 @@ func (s *server) requestOrigin(r *http.Request) string {
 	}
 	return strings.Join(parts, " · ")
 }
+
+// twoFactorMail tells the account owner that their two-factor settings changed (kind is
+// "enabled", "disabled", "reset" by an administrator, "recovery_used" or "recovery_new").
+// remaining is the number of unused recovery codes, shown for "recovery_used".
+func twoFactorMail(kind, when string, remaining int, securityURL string) mailtmpl.Message {
+	var zhT, enT, zhP, enP string
+	switch kind {
+	case "enabled":
+		zhT, enT = "两步验证已开启", "Two-factor authentication was turned on"
+		zhP, enP = "你的 Berth 账号刚刚开启了两步验证。", "Two-factor authentication was just turned on for your Berth account."
+	case "disabled":
+		zhT, enT = "两步验证已关闭", "Two-factor authentication was turned off"
+		zhP, enP = "你的 Berth 账号刚刚关闭了两步验证。", "Two-factor authentication was just turned off for your Berth account."
+	case "reset":
+		zhT, enT = "两步验证已被管理员重置", "An administrator reset your two-factor authentication"
+		zhP, enP = "这个面板的管理员刚刚关闭了你账号的两步验证。需要的话请重新开启。", "An administrator of this panel just turned off two-factor authentication for your account. Turn it on again if you want it."
+	case "recovery_new":
+		zhT, enT = "恢复码已重新生成", "Your recovery codes were regenerated"
+		zhP, enP = "你的 Berth 账号刚刚重新生成了恢复码，之前的恢复码全部失效。", "New recovery codes were just generated for your Berth account; the earlier ones no longer work."
+	default: // recovery_used
+		zhT, enT = "恢复码已被使用", "A recovery code was used"
+		zhP = "你的 Berth 账号刚刚用恢复码完成了登录。剩余 " + strconv.Itoa(remaining) + " 个恢复码。"
+		enP = "A recovery code was just used to sign in to your Berth account. " + plural(remaining, "recovery code") + " left."
+	}
+	zh := []mailtmpl.Block{mailtmpl.Paragraph(zhP), mailtmpl.Meta(mailtmpl.Row{Key: "时间", Value: when})}
+	if securityURL != "" {
+		zh = append(zh, mailtmpl.Button("查看账号安全", securityURL, true))
+	}
+	zh = append(zh, mailtmpl.Warning("如果不是你本人操作，立即修改密码并联系这个面板的管理员。"))
+	return mailtmpl.Message{Title: zhT, Blocks: zh, English: &mailtmpl.Part{Title: enT, Blocks: []mailtmpl.Block{
+		mailtmpl.Paragraph(enP),
+		mailtmpl.Note("If you did not do this, change your password and contact the administrator of this panel now."),
+	}}}
+}

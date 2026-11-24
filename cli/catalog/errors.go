@@ -28,7 +28,21 @@ var knownErrorCodes = map[string]bool{
 	"provider_in_use": true, "provider_shared_in_use": true,
 	// A remote template could not be fetched; nothing was created (docs/API.md "Templates").
 	"template_fetch_failed": true,
+	// Storage clusters (docs/API.md "Object storage"): one change at a time, majority rules.
+	"cluster_busy": true, "quorum": true,
+	// Nodes and agents.
+	"agent_outdated": true, "deregistered": true, "node_busy": true, "node_offline": true, "node_unreachable": true,
+	"instance_conflict": true, "instance_unverified": true, "ipv6_unverified": true, "not_running": true, "not_ready": true,
+	"still_finishing": true, "timeout": true, "output_overflow": true, "system_resolver": true,
+	// Other documented codes.
+	"analytics_in_use": true, "github_error": true, "https_redirect": true, "kind_unsupported": true,
+	"not_integration": true, "not_production": true, "queue_full": true, "secret_key_name": true,
+	"secret_pattern": true, "upload_offset": true, "url_not_allowed": true,
 }
+
+// IsKnownErrorCode reports whether code is one whose message the CLI shows (the panel's own
+// consistency test checks that every documented code is here).
+func IsKnownErrorCode(code string) bool { return knownErrorCodes[code] }
 
 // PanelErrorDetail is a documented panel error, safe to show.
 type PanelErrorDetail struct {

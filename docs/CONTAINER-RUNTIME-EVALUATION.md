@@ -101,7 +101,7 @@ by setting `DOCKER_HOST=unix:///run/podman/podman.sock`. "libpod" is Podman's na
 | `NetworkCreate` bridge with `com.docker.network.bridge.name = bth-…` | `docker/runtime.go` `EnsureNetwork`, `build/buildkitd.go` `ensureNetwork` | compat maps it to netavark's interface name; verify | The east-west wildcard rule matches `bth-*` (`docker.BridgePrefix`), so the name must be honoured exactly. |
 | `NetworkInspect`/`List`/`Remove`/`Disconnect` | `docker/runtime.go`, `dialdeny.go`, `eastwest` | yes | `dialdeny.go` also denies `docker0` and the default `bridge`; Podman's default network is `podman` / `podman0`. |
 | **`DOCKER-USER` chain** | `eastwest/iptables.go` (`BERTH-ISOLATION`, `BERTH-EXTERNAL` jumped to from `DOCKER-USER`; `ErrNoDockerUser`), `eastwest/external.go` | **none** | netavark has no stable user hook evaluated first. Berth would insert its jumps into `FORWARD` itself, re-assert their position after netavark reloads (`podman network reload`, firewalld reload) and handle netavark's nftables driver, the default on newer distributions. With nftables, Berth's iptables-nft rules and netavark's live in different tables: a drop in either still drops, but an accept in Berth's chain no longer short-circuits netavark's rules. The rules are mostly drops, so the model survives; the external-port source filtering (`BERTH-EXTERNAL`, which runs after Docker's DNAT) must be re-derived against netavark's DNAT chains. |
-| **Embedded DNS `127.0.0.11`** | `dockerconf` (`runscNetworkArgs`: hostinet so runsc reaches it), §11 "Names" in ARCHITECTURE.md | **none** | Podman's DNS is aardvark-dns listening on **each bridge gateway, port 53**. The dataplane's `vipdns` also listens on `<gateway>:53` of every environment bridge (`internal/agent/vipdns`, ARCHITECTURE.md §11). The two would collide. Options: disable DNS on Berth networks (`dns_enabled=false`) and make `vipdns` answer aliases too (it then owns all names), or move `vipdns` to another gateway port and point aardvark at it as upstream. Either is a design change in the orchestrator/agent-runtime area, not a mapping. |
+| **Embedded DNS `127.0.0.11`** | `dockerconf` (`runscNetworkArgs`: hostinet so runsc reaches it), §11 "Names" in ARCHITECTURE.md | **none** | Podman's DNS is aardvark-dns listening on **each bridge gateway, port 53**. The dataplane's `vipdns` also listens on `<gateway>:53` of every environment bridge (`internal/agent/vipdns`, ARCHITECTURE.md §11). The two would collide. Options: disable DNS on Berth networks (`dns_enabled=false`) and make `vipdns` answer aliases too (it then owns all names), or move `vipdns` to another gateway port and point aardvark at it as upstream. Either is a design change in the orchestrator/agent-runtime area, not a mapping. **Resolved differently, see 8.7:** aardvark-dns keeps the gateways and forwards to `vipdns` on a per-network address of its own. |
 | runsc `--network=host` (hostinet inside the engine's netns) | `dockerconf.runscNetworkArgs` | possible | Under Podman the runtime flag is set per runtime in `containers.conf` or with a wrapper; the reason for it (reaching `127.0.0.11`) disappears with aardvark, so sandbox networking could be re-evaluated. |
 | Traefik `NetworkMode: host` on 80/443 (+ UDP for HTTP/3) | `ingress.go` | yes (rootful) | Rootless cannot bind <1024 without lowering `net.ipv4.ip_unprivileged_port_start`. |
 
@@ -417,6 +417,8 @@ the "verify" notes above where they differ.
 | Images | An image loaded from a `docker save` archive has a different id (config digest, not manifest digest), and a digest-pinned image arrives without a name | Pinned-image lookup already handles a nameless image |
 | Firewall | netavark's nftables driver keeps its rules in its own table; `iptables-nft` is still needed for Berth's chains | Forward chains in the mangle table, INPUT chains in filter |
 | DNS for proxies | A container's `resolv.conf` names the bridge gateway, not `127.0.0.11` | The Redis proxy uses `parse-resolv-conf` |
+| DNS forwarding | A container's `HostConfig.DNS` servers do not reach its `resolv.conf` (it names the gateway only; `DNSSearch` and `DNSOptions` such as `ndots:15` do). aardvark-dns answers the network's aliases and forwards every other query to the asking container's servers, in order (40 of 40 queries went to the first; the second is tried after about 2.5 s without an answer), over UDP and TCP. The forwarded query comes from the host with the server's own address as its source. A query to another network's gateway is forwarded to the asking container's own servers and does not get the other network's names | The forwarder's DNS gets one address per environment network (below) |
+| Local delivery | A socket bound with `SO_BINDTODEVICE` to `lo` refuses a host process's packet to an address on a dummy interface; bound to the dummy interface it takes it, and it takes nothing that arrives on a bridge | DNS listeners on `berth-vip` addresses are bound to `berth-vip` |
 
 **Isolation suites on Podman nodes.** `TestEastWestTwoNodes`, `TestExternalAllowlistDind` and
 `TestExternalDirectRouteBlockedDind` pass with `BERTH_TEST_NODE_ENGINE=podman` (and unchanged
@@ -434,17 +436,43 @@ Traefik ingress suites, and a Dockerfile build with a secret under buildkitd. Th
 
 | Area | Observed | Consequence |
 |---|---|---|
-| Kernel | netavark's published-port rules use the nftables `fib` expression. On a kernel built without it every container with a published port fails to start (`netavark: nftables error`, `Could not process rule: No such file or directory`) | A host requirement; the node installer probes for it and refuses the host. The Podman jobs run on `ubuntu-24.04`, not on the Blacksmith runner, whose kernel lacks it |
+| Kernel | netavark's published-port rules use the nftables `fib` expression. On a kernel built without it every container with a published port fails to start (`netavark: nftables error`, `Could not process rule: No such file or directory`) | A host requirement; the node installer probes for it and refuses the host. CI runs on Blacksmith, whose kernel has `fib` only for the `ip` and `ip6` families; a CI-only `nft` shim in the Podman node image (`.github/podman-node`) stands in for the `inet` one |
 | cgroups | The `podman/stable` image sets `cgroups = "disabled"` for containers. Then limits are not applied and the stats endpoint answers 409, "this container does not have a cgroup" | Test-image setting only: a host has cgroups. The CI node enables them, so limits and stats run as on a host |
 | Isolation | A user container cannot reach a container on the node's default network, nor the reverse | Now asserted on both engines (`TestEastWestTwoNodes`, step 5b) |
 | Proxy replacement | With a replaced proxy removed at once, as the suites do, a name can miss for a moment (HAProxy reloads on a signal; aardvark-dns learns a replaced container after netavark set it up) | An agent keeps the replaced proxy for `ReplaceGrace` (15 s), so clients do not see it. The suite gives such an answer a few seconds and logs each miss |
 | Traefik | Podman reports the pinned image by its full name (`docker.io/library/traefik...`), and an installer-started Traefik was created under that name | The agent compared names exactly and left such a container alone, so trusted-proxy changes never reached it. It now compares repository and digest |
 | Build helper | The build suite's own client ignored `BERTH_CONTAINER_ENGINE` and skipped on a Podman-only node | It follows the selected engine; a skipped suite fails the job |
 
-Still open: the agent forwarder on Podman (aardvark-dns and the forwarder's DNS both want
-`<gateway>:53`), runsc under Podman, netavark's `firewalld` driver (netavark 2 has no iptables
-driver), and a host that is not a container (systemd units, reboot, SELinux).
-`CONTAINER-ENGINE-PLAN.md` §4 tracks them.
+**Agent forwarder on Podman nodes.** aardvark-dns owns `<gateway>:53` on every network (the
+compat network-create API always enables its DNS), so `vipdns` cannot listen there. It does not
+have to: aardvark-dns stays the containers' only resolver and the forwarder's DNS sits behind it.
+
+- Each environment network gets one DNS address from the forwarder's virtual IP range on
+  `berth-vip` (allocator key `|dns|<network>`, which no service key can equal). `vipdns` listens
+  on its port 53, bound to `berth-vip`, and the destination address tells the networks apart.
+- A container on the network is created with that address as its DNS server, then the host's
+  resolvers, with the same search domain and `ndots:15` as on Docker (runsc containers through
+  the runsc API service too). aardvark-dns answers aliases; the search candidate of a service
+  name reaches `vipdns` first, which answers the virtual IP; public names are forwarded by
+  `vipdns` to the host's resolvers.
+- No rule opens a DNS address to a bridge. The existing drop of the virtual IP range from Berth
+  bridges covers them, so a container can ask neither another environment's address nor its own
+  directly, and with that rule out of the way the query finds no socket (the listener's
+  interface binding). Port 53 on every environment gateway (aardvark-dns's) is accepted from its
+  own bridge only and dropped from the others (`ACCEPT`, so a host firewall with a drop policy
+  does not break it).
+- Docker nodes are unchanged: the listeners stay on the gateways, bound to the bridges, and the
+  rendered rules are the same.
+
+`TestForwarderTwoNodes` runs with `BERTH_TEST_NODE_ENGINE=podman` and on Docker nodes: service
+names resolve to their virtual IPs and connect, a local container's alias and a name only the
+node's resolver knows resolve, another environment gets neither the name nor an answer from
+the DNS address, legacy containers bring the HAProxy env proxies back, and a long-running
+client keeps the virtual IP through their retirement. Not covered by CI: runsc and SELinux
+enforcing with the forwarder (a real host, `CONTAINER-ENGINE-PLAN.md` §4, 4b).
+
+Still open: netavark's `firewalld` driver (netavark 2 has no iptables driver), and a host that
+is not a container (systemd units, reboot, SELinux). `CONTAINER-ENGINE-PLAN.md` §4 tracks them.
 
 ## 9. Hard-rule changes for a second engine
 

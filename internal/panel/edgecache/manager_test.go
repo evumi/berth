@@ -163,3 +163,42 @@ func TestManager(t *testing.T) {
 		t.Fatalf("empty purge: %d %v", n, err)
 	}
 }
+
+// A public bucket's download domains are purged by hostname, which the caller resolved; the
+// purges ride the same edge table as a service's.
+func TestPurgeHostsForStorageHosts(t *testing.T) {
+	ctx := context.Background()
+	routes := &fakeRoutes{}
+	now := time.Unix(1_800_000_000, 0)
+	m := New(Config{Store: memstore.New(), Routes: routes, Edge: fakeEdge{}, Now: func() time.Time { return now }})
+	for _, bad := range []string{"img/", "/a?b", "/a#b", "/a\x00", "/" + string(make([]byte, 600))} {
+		if _, err := m.PurgeHosts(ctx, []string{"cdn.example.org"}, bad); !errors.Is(err, core.ErrInvalid) {
+			t.Fatalf("prefix %q: %v", bad, err)
+		}
+	}
+	if routes.n != 0 {
+		t.Fatal("an invalid purge pushed routes")
+	}
+	if n, err := m.PurgeHosts(ctx, nil, "/"); err != nil || n != 0 || routes.n != 0 {
+		t.Fatalf("no hosts: %d %v pushes=%d", n, err, routes.n)
+	}
+	n, err := m.PurgeHosts(ctx, []string{"CDN.Example.org", "assets.example.org"}, "/img/")
+	if err != nil || n != 2 || routes.n != 1 {
+		t.Fatalf("purge %d %v pushes=%d", n, err, routes.n)
+	}
+	in, err := m.EdgeInput(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.Purges) != 2 || in.Purges[0].Host != "cdn.example.org" || in.Purges[1].Host != "assets.example.org" || in.Purges[0].Prefix != "/img/" || in.Purges[0].ID == in.Purges[1].ID {
+		t.Fatalf("purges %+v", in.Purges)
+	}
+	// A whole-host purge supersedes the host's prefix purges, as for services.
+	if _, err = m.PurgeHosts(ctx, []string{"cdn.example.org"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	in, _ = m.EdgeInput(ctx, nil)
+	if len(in.Purges) != 2 || in.Purges[0].Host != "assets.example.org" || in.Purges[1].Host != "cdn.example.org" || in.Purges[1].Prefix != "" {
+		t.Fatalf("after a host purge: %+v", in.Purges)
+	}
+}

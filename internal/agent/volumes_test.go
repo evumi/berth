@@ -29,6 +29,19 @@ func TestVolumeCapabilityRequiresConcreteRuntime(t *testing.T) {
 	}
 }
 
+// An agent that serves per-node Valkey cells and the KV read endpoint says so, so the panel
+// sends it the cell of its region (Hello.regional_cells).
+func TestHelloAdvertisesRegionalCells(t *testing.T) {
+	a := &agent{rt: &fakeRuntime{}, id: &identityHolder{id: &Identity{NodeID: "node"}}, mesh: &meshNode{}, endpoints: &panelEndpoints{}, disp: &dispatcher{}}
+	h, err := a.hello(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.GetRegionalCells() {
+		t.Fatal("regional_cells not advertised")
+	}
+}
+
 func TestVolumeClientSessionSynchronization(t *testing.T) {
 	r := &volumeRunner{}
 	var wg sync.WaitGroup

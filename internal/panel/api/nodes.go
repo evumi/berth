@@ -61,10 +61,43 @@ type nodeWithMemory struct {
 	// EdgeCache is the ingress node's response cache as of its last heartbeat
 	// (docs/EDGE-CACHE.md). Null when the node is not connected or reports none.
 	EdgeCache *agentsrv.EdgeCacheStatus `json:"edge_cache"`
+	// S3Gateway is what the node's object storage gateway reports (docs/ARCHITECTURE.md "Object
+	// storage gateway"), added up over the environments it serves. Null when the node reports none.
+	S3Gateway *nodeS3Gateway `json:"s3_gateway"`
 	// Usage is the host's CPU and disk use from the last heartbeat of the current connection.
 	// Null when the node is not connected or the panel has not heard from it for
 	// nodeUsageFresh.
 	Usage *nodeUsage `json:"usage"`
+}
+
+// nodeS3Gateway totals one node's S3 gateway: the client connections open now, the environments
+// it serves, the dials to storage members that failed since the agent started, and how many of
+// the members it probes it currently sees down.
+type nodeS3Gateway struct {
+	Connections  int   `json:"connections"`
+	Environments int   `json:"environments"`
+	DialFailures int64 `json:"dial_failures"`
+	MembersDown  int   `json:"members_down"`
+}
+
+func toNodeS3Gateway(n agentsrv.S3GatewayNode) *nodeS3Gateway {
+	g := &nodeS3Gateway{Connections: n.ActiveConns(), Environments: len(n.Envs)}
+	down := map[string]bool{}
+	for _, e := range n.Envs {
+		for _, m := range e.Members {
+			g.DialFailures += m.DialFailures
+			if !m.Up {
+				down[m.NodeID] = true
+			}
+		}
+	}
+	g.MembersDown = len(down)
+	return g
+}
+
+// NodeS3Gateway reports a node's S3 gateway counters from its last heartbeat (agentsrv.Registry).
+type NodeS3Gateway interface {
+	S3Gateway(nodeID string) (agentsrv.S3GatewayNode, bool)
 }
 
 // nodeUsage is a node's live host usage. CPU and disk are not stored: history comes from
@@ -118,6 +151,11 @@ func (s *server) listNodes(w http.ResponseWriter, r *http.Request) {
 		if s.d.NodeEdgeCache != nil {
 			if c, ok := s.d.NodeEdgeCache.EdgeCacheStatus(n.ID); ok {
 				out[i].EdgeCache = &c
+			}
+		}
+		if s.d.NodeS3Gateway != nil {
+			if g, ok := s.d.NodeS3Gateway.S3Gateway(n.ID); ok {
+				out[i].S3Gateway = toNodeS3Gateway(g)
 			}
 		}
 		if s.d.EdgeAgents != nil {

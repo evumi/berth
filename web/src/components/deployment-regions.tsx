@@ -7,6 +7,7 @@ import { qk } from '@/lib/queries'
 import { errorText, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import type { Environment, PlacementConflict, PlacementPlan, PlacementWarning, ProjectCapabilities, RegionOption, Service } from '@/lib/types'
+import { enginesLabel, engineName } from '@/lib/node-engine'
 import { distribution, initRegions, isAuto, isDirty, needsDeploy, regionChoices, regionsReducer, runsOutside, type RegionsAction, type RegionsState } from '@/lib/regions'
 import { cn } from '@/lib/utils'
 import { toastError } from './shell'
@@ -147,6 +148,7 @@ export function RegionsView(p: RegionsViewProps) {
               {choices.map((o) => {
                 const at = state.draft.indexOf(o.region)
                 const on = at >= 0
+                const engines = enginesLabel(o.engines)
                 return (
                   <button
                     key={o.region}
@@ -164,7 +166,15 @@ export function RegionsView(p: RegionsViewProps) {
                     <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border border-border text-xs font-semibold tabular-nums', on && 'border-primary bg-primary text-on-primary')}>
                       {on ? at + 1 : null}
                     </span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-base text-title">{o.region}</span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-mono text-base text-title">{o.region}</span>
+                      {engines && (
+                        // Visible text, not a tooltip: keyboard and touch users never see a title.
+                        <span className="block font-desc text-xs text-description" data-testid={`region-engines-${o.region}`}>
+                          {r.enginesHint(engines)}
+                        </span>
+                      )}
+                    </span>
                     <Badge tone={o.available ? 'ok' : 'warn'} data-testid={`region-availability-${o.region}`} data-available={o.available}>
                       {o.available ? r.available : r.unavailable}
                     </Badge>
@@ -260,7 +270,7 @@ function CurrentPlacement({ r, plan, envName }: { r: R; plan: PlacementPlan; env
       )}
       {plan.volume && (
         <p className={cn('mt-2 font-desc text-xs', plan.mode === 'selected' && !plan.volume.in_selection ? 'text-warning-fg' : 'text-description')} data-testid="regions-volume">
-          {r.volume(plan.volume.node_name, plan.volume.region || r.noRegion)}
+          {r.volume(plan.volume.node_name, plan.volume.region || r.noRegion, plan.volume.container_engine ? engineName(plan.volume.container_engine) : '')}
           {plan.mode === 'selected' && !plan.volume.in_selection && ` · ${r.volumeOutside}`}
         </p>
       )}

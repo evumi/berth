@@ -264,11 +264,12 @@ func TestDatabaseGatewayValidate(t *testing.T) {
 	good := func() *agentpb.EnvConfig {
 		return dbEnv("pra", dbRouteTo(7310, "env_resources_prj", "100.64.0.2:5432"))
 	}
-	if err := validateDatabases(good(), 7300, 7301); err != nil {
+	if err := validateDatabases(good(), 7300, 7301, 7302); err != nil {
 		t.Fatal(err)
 	}
 	for name, mut := range map[string]func(e *agentpb.EnvConfig){
 		"reserved port":  func(e *agentpb.EnvConfig) { e.Databases[0].Port = 7301 },
+		"read port":      func(e *agentpb.EnvConfig) { e.Databases[0].Port = 7302 },
 		"low port":       func(e *agentpb.EnvConfig) { e.Databases[0].Port = 22 },
 		"duplicate port": func(e *agentpb.EnvConfig) { e.Databases = append(e.Databases, e.Databases[0]) },
 		"own scope":      func(e *agentpb.EnvConfig) { e.Databases[0].ResourceEnvironmentId = "pra" },
@@ -279,7 +280,7 @@ func TestDatabaseGatewayValidate(t *testing.T) {
 	} {
 		e := good()
 		mut(e)
-		if err := validateDatabases(e, 7300, 7301); err == nil {
+		if err := validateDatabases(e, 7300, 7301, 7302); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

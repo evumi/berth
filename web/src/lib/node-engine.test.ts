@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { nodeEngineLabel } from './node-engine'
+import { engineName, enginesLabel, nodeEngineLabel } from './node-engine'
 
 describe('nodeEngineLabel', () => {
   it.each([
@@ -10,5 +10,21 @@ describe('nodeEngineLabel', () => {
     ['', '', ''],
   ])('%s %s', (container_engine, engine_version, want) => {
     expect(nodeEngineLabel({ container_engine, engine_version })).toBe(want)
+  })
+})
+
+describe('enginesLabel', () => {
+  it.each([
+    [['docker'], 'Docker'],
+    [['podman', 'docker', 'docker'], 'Docker · Podman'],
+    [['nerdctl'], 'nerdctl'],
+    [[], ''],
+    [undefined, ''],
+  ])('%j', (engines, want) => {
+    expect(enginesLabel(engines)).toBe(want)
+  })
+  it('engineName keeps an unknown engine as is', () => {
+    expect(engineName('podman')).toBe('Podman')
+    expect(engineName('x')).toBe('x')
   })
 })

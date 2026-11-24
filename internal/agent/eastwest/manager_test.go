@@ -24,15 +24,17 @@ type fakeContainer struct {
 }
 
 type fakeDocker struct {
-	mu      sync.Mutex
-	nets    []NetInfo
-	cs      map[string]*fakeContainer // by id
-	seq     int
-	image   bool
-	pulls   int
-	ops     []string
-	failNew bool
-	netErrs int // the next Networks calls that fail
+	mu       sync.Mutex
+	nets     []NetInfo
+	cs       map[string]*fakeContainer // by id
+	seq      int
+	image    bool
+	pulls    int
+	ops      []string
+	failNew  bool
+	netErrs  int                  // the next Networks calls that fail
+	listHook func(call int) error // ListProxies call number (1-based) -> error, when set
+	listN    int
 }
 
 func newFakeDocker(nets ...string) *fakeDocker {
@@ -65,6 +67,12 @@ func (f *fakeDocker) Networks(context.Context) ([]NetInfo, error) {
 func (f *fakeDocker) ListProxies(context.Context) ([]ProxyContainer, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listHook != nil {
+		f.listN++
+		if err := f.listHook(f.listN); err != nil {
+			return nil, err
+		}
+	}
 	var out []ProxyContainer
 	for _, c := range f.cs {
 		out = append(out, c.ProxyContainer)
@@ -187,13 +195,13 @@ func TestManagerLifecycle(t *testing.T) {
 	if res.GetVersion() != "0002" || !res.GetIsolation() {
 		t.Fatalf("result = %v", res)
 	}
-	if got := fd.takeOps(); got != "create berth-envproxy-env_a db; reload berth-envproxy-env_a" {
+	if got := fd.takeOps(); got != "create berth-envproxy-env_a-db db; reload berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s", got)
 	}
 	if fd.pulls != 1 {
 		t.Fatalf("pulls = %d", fd.pulls)
 	}
-	c := fd.byName("berth-envproxy-env_a")
+	c := fd.byName("berth-envproxy-env_a-db")
 	if c.Labels[LabelSystem] != SystemProxy || c.Labels[LabelOrg] != "org_a" || c.Labels["berth.test"] != "1" || c.Labels["berth.instance"] != "" {
 		t.Fatalf("labels = %v", c.Labels)
 	}
@@ -210,7 +218,7 @@ func TestManagerLifecycle(t *testing.T) {
 
 	// New backend, same aliases: config copied and reloaded, container kept.
 	apply("0003", env("env_a", svc("db", 5432, "100.64.0.2:32001", "100.64.0.3:32002")))
-	if got := fd.takeOps(); got != "copy berth-envproxy-env_a; reload berth-envproxy-env_a" {
+	if got := fd.takeOps(); got != "copy berth-envproxy-env_a-db; reload berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s", got)
 	}
 	if !strings.Contains(string(c.config), "server b1 100.64.0.3:32002 check") {
@@ -229,14 +237,24 @@ func TestManagerLifecycle(t *testing.T) {
 		t.Fatalf("stale apply did %s", got)
 	}
 
-	// New alias: the new container starts, and the old one keeps answering (with its backends
-	// allowlisted) for the grace period, for clients that still hold its address.
-	apply("0004", env("env_a", svc("db", 5432, "100.64.0.2:32001"), svc("cache", 6379, "100.64.0.2:32003")),
+	// A new service gets a container of its own; db's is not touched.
+	apply("0004", env("env_a", svc("db", 5432, "100.64.0.2:32001", "100.64.0.3:32002"), svc("cache", 6379, "100.64.0.2:32003")),
 		env("env_b", svc("api", 8080, "100.64.0.4:32004")))
-	want := "rename berth-envproxy-env_a berth-envproxy-env_a-replaced; create berth-envproxy-env_a cache,db; " +
-		"create berth-envproxy-env_b api; reload berth-envproxy-env_a; reload berth-envproxy-env_b"
+	want := "create berth-envproxy-env_a-cache cache; create berth-envproxy-env_b-api api; " +
+		"reload berth-envproxy-env_a-cache; reload berth-envproxy-env_b-api"
 	if got := fd.takeOps(); got != want {
 		t.Fatalf("ops = %s\nwant  %s", got, want)
+	}
+
+	// A service whose own aliases change (here: gains a hostname) is the only container replaced:
+	// the new one starts, and the old one keeps answering (with its backends allowlisted) for the
+	// grace period, for clients that still hold its address.
+	named := svc("db", 5432, "100.64.0.2:32001", "100.64.0.3:32002")
+	named.ServiceId = "svc_db"
+	apply("0004b", env("env_a", named, svc("cache", 6379, "100.64.0.2:32003")),
+		env("env_b", svc("api", 8080, "100.64.0.4:32004")))
+	if got := fd.takeOps(); !strings.HasPrefix(got, "rename berth-envproxy-env_a-db berth-envproxy-env_a-db_replaced; create berth-envproxy-env_a-db db") || strings.Contains(got, "cache") || strings.Contains(got, "env_b") {
+		t.Fatalf("ops = %s", got)
 	}
 	if !strings.Contains(string(fe.stdin["iptables-restore"]), "-s 172.20.0.2/32 -p tcp -m conntrack --ctorigdst 100.64.0.2/32 --ctorigdstport 32001 -j RETURN") {
 		t.Fatal("the replaced proxy lost its allowlist")
@@ -246,7 +264,7 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 	now = now.Add(DefaultReplaceGrace)
 	later[0]()
-	if got := fd.takeOps(); got != "remove berth-envproxy-env_a-replaced" {
+	if got := fd.takeOps(); got != "remove berth-envproxy-env_a-db_replaced" {
 		t.Fatalf("after the grace: %s", got)
 	}
 	if strings.Contains(string(fe.stdin["iptables-restore"]), "-s 172.20.0.2/32") {
@@ -256,7 +274,7 @@ func TestManagerLifecycle(t *testing.T) {
 	// A restarted agent restores the set from its state file and does nothing new.
 	m2 := New(Config{Docker: fd, Isolator: &Isolator{Exec: fe}, StateFile: state, HostAddrs: hosts, Log: quiet()})
 	m2.Init(ctx)
-	if got := fd.takeOps(); !strings.HasPrefix(got, "copy berth-envproxy-env_a; reload") {
+	if got := fd.takeOps(); !strings.Contains(got, "copy berth-envproxy-env_a-db; reload berth-envproxy-env_a-db") {
 		// m2 has no record of what it copied, so it rewrites and reloads each config once.
 		t.Fatalf("restart ops = %s", got)
 	}
@@ -266,11 +284,11 @@ func TestManagerLifecycle(t *testing.T) {
 
 	// Envs no longer listed lose their proxies.
 	res, _ = apply("0005", env("env_b", svc("api", 8080, "100.64.0.4:32004")))
-	if got := fd.takeOps(); got != "remove berth-envproxy-env_a" {
+	if got := fd.takeOps(); got != "remove berth-envproxy-env_a-cache; remove berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s", got)
 	}
 	apply("0006")
-	if got := fd.takeOps(); got != "remove berth-envproxy-env_b" {
+	if got := fd.takeOps(); got != "remove berth-envproxy-env_b-api" {
 		t.Fatalf("ops = %s", got)
 	}
 	_ = res
@@ -294,7 +312,7 @@ func TestManagerMissingNetworkAndNoRoot(t *testing.T) {
 	if res.GetIsolation() || res.GetIsolationError() != "not root" {
 		t.Fatalf("result = %v", res)
 	}
-	if fd.byName("berth-envproxy-env_a") == nil {
+	if fd.byName("berth-envproxy-env_a-db") == nil {
 		t.Fatal("the env with a network must still get its proxy")
 	}
 }
@@ -319,12 +337,13 @@ func TestManagerCreateFailureKeepsOldProxy(t *testing.T) {
 	}
 	fd.takeOps()
 	fd.failNew = true
-	_, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "2", Envs: []*agentpb.EnvProxy{
-		env("env_a", svc("db", 5432, "100.64.0.2:1"), svc("cache", 6379, "100.64.0.2:2"))}})
+	named := svc("db", 5432, "100.64.0.2:1")
+	named.ServiceId = "svc_db" // a service whose aliases change is replaced
+	_, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "2", Envs: []*agentpb.EnvProxy{env("env_a", named)}})
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	if got := fd.takeOps(); got != "rename berth-envproxy-env_a berth-envproxy-env_a-replaced; rename berth-envproxy-env_a-replaced berth-envproxy-env_a" {
+	if got := fd.takeOps(); got != "rename berth-envproxy-env_a-db berth-envproxy-env_a-db_replaced; rename berth-envproxy-env_a-db_replaced berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s", got)
 	}
 }
@@ -332,43 +351,5 @@ func TestManagerCreateFailureKeepsOldProxy(t *testing.T) {
 func TestVersionLess(t *testing.T) {
 	if !versionLess("0000000000000001-aa", "0000000000000002-00") || !versionLess("2", "10") || versionLess("10", "9") || !versionLess("9", "10") {
 		t.Fatal("versionLess")
-	}
-}
-
-// Removing one alias of a port shared by several (cluster members) leaves the others in their
-// containers: a recreated container has a new address, which clients may still have cached.
-func TestManagerKeepsSlots(t *testing.T) {
-	ctx := context.Background()
-	fd := newFakeDocker("berth-env_a")
-	m := New(Config{Docker: fd, IsolationOff: "x", Log: quiet(), HostAddrs: hosts, ReplaceGrace: -1})
-	members := func(ver string, aliases ...string) {
-		t.Helper()
-		var svcs []*agentpb.ProxiedService
-		for _, a := range aliases {
-			svcs = append(svcs, svc(a, 6379, "100.64.0.2:3200"+a[len(a)-1:]))
-		}
-		if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: ver, Envs: []*agentpb.EnvProxy{env("env_a", svcs...)}}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	members("1", "kv--m0", "kv--m1", "kv--m2")
-	fd.takeOps()
-	ids := map[string]string{}
-	for _, n := range []string{"berth-envproxy-env_a-1", "berth-envproxy-env_a-2"} {
-		ids[n] = fd.byName(n).ID
-	}
-	members("2", "kv--m1", "kv--m2")
-	if got := fd.takeOps(); got != "remove berth-envproxy-env_a" {
-		t.Fatalf("ops = %s", got)
-	}
-	for n, id := range ids {
-		if c := fd.byName(n); c == nil || c.ID != id {
-			t.Fatalf("%s was recreated", n)
-		}
-	}
-	// A new member takes the free slot; nothing else moves.
-	members("3", "kv--m1", "kv--m2", "kv--m3")
-	if got := fd.takeOps(); got != "create berth-envproxy-env_a kv--m3" {
-		t.Fatalf("ops = %s", got)
 	}
 }

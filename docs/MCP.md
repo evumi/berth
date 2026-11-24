@@ -139,6 +139,9 @@ covers, among others:
 | Variables | `variable list` (metadata and `last4` only), `set`, `delete`, `copy`, `inherited`; `org-variable list/set/update/delete` |
 | Databases | `database catalog` (engines and versions), `service create` with `database-kind`, `service list`, `database shared`, `database connection` (connection metadata; never credentials), backups |
 | Domains | `domain list/add/remove`, `domain dns-check` (DNS and certificate state), `domain dns-targets`, `https get` |
+| Object storage | `storage get`, `storage standbys` (with `read_nodes`), clusters (`storage cluster-set`, `member-remove`, `member-replace`, `cluster-repair`), `storage migrate`, `migrate-cancel`, `archive-rollback`, `archive-delete`, bucket CDN cache (`storage bucket-cache`, `bucket-cache-set`, `bucket-cache-purge`); the removing and switching ones are marked destructive |
+| Queues and KV | `queue list/get/create/update/delete/send/message/deliveries/dlq/dlq-replay/dlq-purge` and `kv list/get/set/delete`; `region` picks the Valkey cell of a regional project, `route_to_consumers` is a queue setting |
+| WAF | `waf get/set`, `waf presets`, `waf preset-apply`, `waf rule-add/rule-update/rule-remove`, exclusions, `waf events/stats`; platform admins also `platform waf-events` |
 | Nodes (platform admin, local `berth mcp --enable-high-risk` only) | `node list`, `node resources`, `node metrics` |
 
 Find the rest with `berth_search` (empty query lists the groups).

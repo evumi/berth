@@ -26,6 +26,12 @@ const KINDS: AlertKindInfo[] = [
   { kind: 'cpu', event: 'service.cpu_high', threshold: { min: 1, max: 100, default: 90, integer: false, unit: 'percent' }, window: { min: 120, max: 7200, default: 600, integer: true }, min_requests: null, default_enabled: false, scopable: true },
   { kind: 'memory', event: 'service.memory_high', threshold: { min: 1, max: 100, default: 90, integer: false, unit: 'percent' }, window: { min: 120, max: 7200, default: 600, integer: true }, min_requests: null, default_enabled: false, scopable: true },
   { kind: 'node_disk', event: 'node.disk_high', threshold: { min: 1, max: 99, default: 90, integer: false, unit: 'percent' }, window: null, min_requests: null, default_enabled: false, scopable: false },
+  { kind: 'storage_member_offline', event: 'storage.member_offline', threshold: null, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'storage_no_quorum', event: 'storage.no_quorum', threshold: null, window: { min: 60, max: 3600, default: 60, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'storage_no_leader', event: 'storage.no_leader', threshold: null, window: { min: 60, max: 3600, default: 120, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'storage_repair', event: 'storage.repair_unrecoverable', threshold: null, window: { min: 60, max: 86400, default: 600, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'storage_disk', event: 'storage.disk_low', threshold: { min: 1, max: 50, default: 10, integer: false, unit: 'percent' }, window: { min: 60, max: 3600, default: 300, integer: true }, min_requests: null, default_enabled: true, scopable: false },
+  { kind: 'storage_amplification', event: 'storage.amplification', threshold: { min: 10, max: 1000, default: 50, integer: false, unit: 'percent' }, window: { min: 300, max: 86400, default: 1800, integer: true }, min_requests: null, default_enabled: false, scopable: false },
 ]
 
 // Hosts the mock "resolves" to private addresses, like the panel's outbound guard.
@@ -181,6 +187,8 @@ export function installAlertsMock({ on, json, err, role, flag, now = Date.now }:
     inc('health_check', 60 * 30, 6, 240, 0, svcTarget('svc_web', 'env_shop_pr42')),
     inc('node_disk', 60 * 50, 180, 93.1, 90, { target_name: nodes.find((n) => n.id === 'node_tokyo2')?.name ?? 'tokyo-2', node_id: 'node_tokyo2' }),
     inc('memory', 60 * 70, 45, 95.8, 90, svcTarget('svc_blog', 'env_blog_prod')),
+    inc('storage_member_offline', 25, null, 0, 0, { target_name: 'Internal tools / hk-2', project_id: 'prj_internal', node_id: 'node_cl_hk2' }),
+    inc('storage_disk', 60 * 3, 40, 6.2, 10, { target_name: 'Internal tools / hk-3', project_id: 'prj_internal', node_id: 'node_cl_hk3' }),
     // Older history, enough for a second page.
     ...Array.from({ length: 52 }, (_, i) =>
       inc(i % 3 === 0 ? 'crash_loop' : i % 3 === 1 ? 'uptime' : 'http_5xx', 60 * (80 + i * 11), 4 + (i % 7) * 3, i % 3 === 1 ? 3 : i % 3 === 0 ? 4 : 6.1, i % 3 === 2 ? 5 : 3,

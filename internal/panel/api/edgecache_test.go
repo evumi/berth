@@ -112,3 +112,45 @@ func TestNodesCarryEdgeCache(t *testing.T) {
 		t.Fatal("a node without a cache carries one")
 	}
 }
+
+type fakeNodeGateway map[string]agentsrv.S3GatewayNode
+
+func (f fakeNodeGateway) S3Gateway(id string) (agentsrv.S3GatewayNode, bool) {
+	n, ok := f[id]
+	return n, ok
+}
+
+func TestNodesCarryS3GatewayTotals(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	ctx := context.Background()
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "gw-worker", Name: "worker", Worker: true}))
+	must(t, h.db.System().UpsertNode(ctx, &core.Node{ID: "gw-idle", Name: "idle", Worker: true}))
+	h.s.d.NodeS3Gateway = fakeNodeGateway{"gw-worker": {NodeID: "gw-worker", Envs: []agentsrv.S3GatewayEnv{
+		{EnvID: "e1", ActiveConns: 3, Members: []agentsrv.S3GatewayMember{{NodeID: "m1", DialFailures: 2, Up: true}, {NodeID: "m2", DialFailures: 5}}},
+		{EnvID: "e2", ActiveConns: 1, Members: []agentsrv.S3GatewayMember{{NodeID: "m2", DialFailures: 1}}},
+	}}}
+	var out struct {
+		Items []struct {
+			ID        string `json:"id"`
+			S3Gateway *struct {
+				Connections  int   `json:"connections"`
+				Environments int   `json:"environments"`
+				DialFailures int64 `json:"dial_failures"`
+				MembersDown  int   `json:"members_down"`
+			} `json:"s3_gateway"`
+		} `json:"items"`
+	}
+	w.owner.must(200, "GET", "/nodes", nil, &out)
+	for _, n := range out.Items {
+		switch n.ID {
+		case "gw-worker":
+			if g := n.S3Gateway; g == nil || g.Connections != 4 || g.Environments != 2 || g.DialFailures != 8 || g.MembersDown != 1 {
+				t.Fatalf("worker: %+v", g)
+			}
+		case "gw-idle":
+			if n.S3Gateway != nil {
+				t.Fatalf("a node without a gateway report carries %+v", n.S3Gateway)
+			}
+		}
+	}
+}

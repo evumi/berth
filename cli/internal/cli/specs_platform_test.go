@@ -88,6 +88,7 @@ var platformCases = []specCase{
 	{spec: "platform waf", args: []string{"platform", "waf"}, method: "GET", uri: "/api/v1/platform/waf/"},
 	{spec: "platform waf-set", args: []string{"platform", "waf-set", "--data-file", "@FILE@"}, file: `{"enabled":true,"max_paranoia":2}`, method: "PUT", uri: "/api/v1/platform/waf/", body: `{"enabled":true,"max_paranoia":2}`},
 	{spec: "platform waf-reinstall", args: []string{"platform", "waf-reinstall"}, method: "POST", uri: "/api/v1/platform/waf/reinstall"},
+	{spec: "platform waf-events", args: []string{"platform", "waf-events", "--action", "block", "--org", "org_1", "--limit", "20"}, method: "GET", uri: "/api/v1/platform/waf/events?action=block&limit=20&org=org_1"},
 	{spec: "platform moe", args: []string{"platform", "moe"}, method: "GET", uri: "/api/v1/platform/moe/"},
 	{spec: "platform moe-set", args: []string{"platform", "moe-set", "--enabled", "--cpu", "1", "--memory-mb", "256"}, method: "PUT", uri: "/api/v1/platform/moe/", body: `{"enabled":true,"cpu":1,"memory_mb":256}`},
 	{spec: "platform geo", args: []string{"platform", "geo"}, method: "GET", uri: "/api/v1/platform/geo/"},

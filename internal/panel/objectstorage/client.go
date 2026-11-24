@@ -23,10 +23,87 @@ import (
 	"github.com/minio/minio-go/v7/pkg/signer"
 )
 
+// primary is the member the panel talks to for administration and console data: the head of a
+// single source, or for a cluster the first member that has a routable instance (the head first),
+// since any member serves any request and the head may be down.
 func (m *Manager) primary(ctx context.Context, os store.OrgStore, d *document) (Client, error) {
-	return m.localClient(ctx, os, d.ServiceID, d.SourceEnvironmentID, d.Admin)
+	if d.Cluster == nil {
+		return m.localClient(ctx, os, d.ServiceID, d.SourceEnvironmentID, d.Admin)
+	}
+	var first error
+	for _, id := range clusterOrder(d) {
+		c, err := m.memberClient(ctx, os, d, id)
+		if err == nil {
+			return c, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	if first == nil {
+		first = unavailable()
+	}
+	return nil, first
+}
+
+// verifiedPrimary is primary that also answers: the first member whose administrator login works.
+func (m *Manager) verifiedPrimary(ctx context.Context, os store.OrgStore, d *document) (Client, error) {
+	if d.Cluster == nil {
+		c, err := m.primary(ctx, os, d)
+		if err == nil {
+			err = c.Verify(ctx)
+		}
+		return c, err
+	}
+	var first error
+	for _, id := range clusterOrder(d) {
+		c, err := m.memberClient(ctx, os, d, id)
+		if err == nil {
+			err = c.Verify(ctx)
+		}
+		if err == nil {
+			return c, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	if first == nil {
+		first = unavailable()
+	}
+	return nil, first
+}
+
+// clusterOrder lists a cluster's members that are in the configuration, the head first.
+func clusterOrder(d *document) []string {
+	out := []string{}
+	if m := d.Cluster.member(d.ServiceID); m != nil && m.Joined && m.Status != memberLeaving {
+		out = append(out, d.ServiceID)
+	}
+	for _, m := range d.Cluster.Members {
+		if m.ServiceID != d.ServiceID && m.Joined && m.Status != memberLeaving {
+			out = append(out, m.ServiceID)
+		}
+	}
+	if len(out) == 0 {
+		// Forming: the first member is the only one that exists as a cluster.
+		for _, m := range d.Cluster.Members {
+			out = append(out, m.ServiceID)
+		}
+	}
+	return out
 }
 func (m *Manager) localClient(ctx context.Context, os store.OrgStore, service, env string, secret sealed) (Client, error) {
+	cred, err := m.open(ctx, os.OrgID(), secret)
+	if err != nil {
+		return nil, err
+	}
+	return m.localClientAs(ctx, os, service, env, cred)
+}
+
+// localClientAs reaches a storage service on its node with the given credential: the
+// administrator's for management, a binding's key to check what that key may do.
+func (m *Manager) localClientAs(ctx context.Context, os store.OrgStore, service, env string, cred credential) (Client, error) {
 	s, err := os.Service(ctx, service)
 	if err != nil {
 		return nil, err
@@ -37,10 +114,6 @@ func (m *Manager) localClient(ctx context.Context, os store.OrgStore, service, e
 	}
 	if e.ProjectID != s.ProjectID || e.Status.RemovesData() {
 		return nil, core.ErrNotFound
-	}
-	cred, err := m.open(ctx, os.OrgID(), secret)
-	if err != nil {
-		return nil, err
 	}
 	insts, err := os.ServiceInstances(ctx, service, env)
 	if err != nil {
@@ -183,8 +256,14 @@ func (c *s3Client) admin(ctx context.Context, method, path string, in, out any) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// VaultS3 answers {"error": "..."}. The text only classifies the failure (see clusterError);
+		// Error() stays free of it so a message can never reach a log through a wrapped error.
+		var body struct {
+			Error string `json:"error"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&body)
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return &adminError{resp.StatusCode}
+		return &adminError{status: resp.StatusCode, message: body.Error}
 	}
 	if out == nil {
 		_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
@@ -193,7 +272,10 @@ func (c *s3Client) admin(ctx context.Context, method, path string, in, out any) 
 	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
 }
 
-type adminError struct{ status int }
+type adminError struct {
+	status  int
+	message string
+}
 
 func (e *adminError) Error() string {
 	return fmt.Sprintf("storage administration returned HTTP %d", e.status)
@@ -339,7 +421,7 @@ func (c *s3Client) publicAccessBlock(ctx context.Context, method, bucket string)
 		return false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return false, &adminError{resp.StatusCode}
+		return false, &adminError{status: resp.StatusCode}
 	}
 	if method != http.MethodGet {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

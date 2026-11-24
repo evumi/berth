@@ -57,6 +57,9 @@ type Deps struct {
 	Scaler Scaler
 	// Pauser pauses and resumes services (pause.go). Nil: 503.
 	Pauser ServicePauser
+	// Promoter runs the forced promotion of a PostgreSQL or MySQL replica (database_promote.go).
+	// Nil: 503.
+	Promoter DatabasePromoter
 	// Releases is told about release-control events (release.go). Nil: no notices.
 	Releases ReleaseNotifier
 	Logs     core.LogSource
@@ -161,6 +164,9 @@ type Deps struct {
 	// Credentials reveals a database service's own credentials (*secrets.Box). Nil: the
 	// reveal route answers 503.
 	Credentials CredentialRevealer
+	// RegistryChecker backs POST /orgs/{org}/registry/check (registry_check.go). Nil: a
+	// registrycheck.New() that only reaches public https registries.
+	RegistryChecker RegistryChecker
 	// Config manages project config documents (config.go). Nil: those routes answer 503.
 	Config ConfigService
 	// Updates is the self-update manager (updates.go). Nil: those routes answer 503.
@@ -177,12 +183,18 @@ type Deps struct {
 	SystemStorage SystemStorage
 
 	Geo GeoManager
-	WAF WAFManager
-	Moe MoeManager
+	// ConfigPush pushes agents' configuration at once when a node's region label changes
+	// (config.Syncer.NodeRelabeled). Nil: the next full reconcile does.
+	ConfigPush NodeRelabelPusher
+	WAF        WAFManager
+	Moe        MoeManager
 	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
 	NodeEdgeCache NodeEdgeCache
+	// NodeS3Gateway gives each node's object storage gateway counters (agentsrv.Registry). Nil:
+	// nodes carry none.
+	NodeS3Gateway NodeS3Gateway
 	// EdgeAgents feeds the edge overview (edge_overview.go; agentsrv.Registry). Nil: 503.
 	EdgeAgents EdgeOverviewAgents
 	// Capabilities manages project capabilities and the project KV (capabilities.go). Nil: 503.
@@ -219,6 +231,11 @@ type server struct {
 	reveals      revealLimiter
 	scriptTests  revealLimiter
 	scriptHooks  revealLimiter
+	// registryChecks throttles the wizard's anonymous registry probes, per user.
+	registryChecks revealLimiter
+	// registryChecker is the lazily built default when Deps.RegistryChecker is nil.
+	defaultRegistryChecker sync.Once
+	registryChecker        RegistryChecker
 	// mux is the router routes() built; requireScope resolves bearer requests' patterns on it.
 	mux               *chi.Mux
 	oauthLookups      revealLimiter
@@ -231,8 +248,10 @@ type server struct {
 	enrollLimiter revealLimiter
 	// stepUps bounds password/passkey re-authentications per user; flowStarts bounds new
 	// passkey and SSO sign-in flows per client (security.go).
-	stepUps    revealLimiter
-	flowStarts revealLimiter
+	stepUps revealLimiter
+	// totpAttempts bounds two-factor code attempts per user (twofactor.go).
+	totpAttempts revealLimiter
+	flowStarts   revealLimiter
 	// codeSends allows one sign-in code mail per address per minute (logincode.go).
 	codeSends revealLimiter
 	// logLimits throttles log search/context and drain tests (logsearch.go).
@@ -290,10 +309,12 @@ func newServer(d Deps) *server {
 	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
+	s.registryChecks = revealLimiter{limit: registryChecksPerMinute, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
 	s.enrollLimiter = revealLimiter{limit: 10, window: time.Minute}
 	s.stepUps = revealLimiter{limit: stepUpLimit, window: stepUpWindow}
+	s.totpAttempts = revealLimiter{limit: totpAttemptLimit, window: totpAttemptWindow}
 	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
 	s.codeSends = revealLimiter{limit: 1, window: loginCodeResend}
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
@@ -336,6 +357,7 @@ func (s *server) routes() http.Handler {
 		r.Get("/setup", s.getSetup)
 		r.Post("/setup", s.postSetup)
 		r.Post("/auth/login", s.login)
+		r.Post("/auth/login/2fa", s.loginTwoFactor)
 		r.Get("/auth/registration", s.registrationStatus)
 		r.Post("/auth/register", s.register)
 		r.Post("/auth/invitations/inspect", s.inspectInvitation)
@@ -377,6 +399,7 @@ func (s *server) routes() http.Handler {
 				r.Patch("/", s.patchAccountSettings)
 				r.Get("/users", s.listPlatformUsers)
 				r.Post("/users/{user}/reset-password", s.createPasswordReset)
+				r.Delete("/users/{user}/two-factor", s.resetUserTwoFactor)
 			})
 			r.Route("/platform/sso", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -460,6 +483,7 @@ func (s *server) routes() http.Handler {
 			r.Route("/platform/waf", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/", s.getPlatformWAF)
+				r.Get("/events", s.getPlatformWAFEvents)
 				r.Put("/", s.putPlatformWAF)
 				r.Post("/reinstall", s.reinstallWAF)
 			})
@@ -528,6 +552,11 @@ func (s *server) routes() http.Handler {
 				r.With(member).Put("/projects/{project}/waf", s.putProjectWAF)
 				r.With(member).Post("/projects/{project}/waf/exclusions", s.addWAFExclusion)
 				r.With(member).Delete("/projects/{project}/waf/exclusions/{exclusion}", s.deleteWAFExclusion)
+				r.Get("/projects/{project}/waf/presets", s.getWAFPresets)
+				r.With(member).Post("/projects/{project}/waf/presets/{preset}/apply", s.applyWAFPreset)
+				r.With(member).Post("/projects/{project}/waf/rules", s.addWAFRule)
+				r.With(member).Patch("/projects/{project}/waf/rules/{rule}", s.updateWAFRule)
+				r.With(member).Delete("/projects/{project}/waf/rules/{rule}", s.deleteWAFRule)
 				r.Get("/projects/{project}/waf/events", s.getWAFEvents)
 				r.Get("/projects/{project}/waf/stats", s.getWAFStats)
 				r.Get("/projects/{project}/worker", s.getWorker)
@@ -593,6 +622,7 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Get("/registry-credentials/{credential}", s.getRegistryCredential)
 				r.With(owner).Put("/registry-credentials/{credential}", s.updateRegistryCredential)
 				r.With(owner).Delete("/registry-credentials/{credential}", s.deleteRegistryCredential)
+				r.With(member).Post("/registry/check", s.checkRegistryImage)
 				s.analyticsRoutes(r, member, owner)
 				r.Get("/services/{service}", s.getService)
 				r.Get("/services/{service}/production", s.productionStatus)
@@ -631,6 +661,8 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/services/{service}/cache/purge", s.purgeServiceCache)
 				r.Get("/services/{service}/instances", s.serviceInstances)
 				r.Get("/services/{service}/members", s.databaseMembers)
+				r.Get("/services/{service}/database/promotion", s.databasePromotion)
+				r.With(owner).Post("/services/{service}/database/promote", s.databasePromote)
 				r.Get("/instances/{instance}/terminal", s.terminal)
 				r.With(member).Post("/services/{service}/backups", s.runBackup)
 				r.Get("/services/{service}/backups", s.listBackups)

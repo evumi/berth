@@ -35,6 +35,14 @@ const (
 	ServiceMemoryHigh = "service.memory_high"
 	NodeDiskHigh      = "node.disk_high"
 	UptimeDown        = "uptime.down"
+	// Object storage cluster alerts (internal/panel/alerts, docs/proposals/multi-node-object-
+	// storage.md §5). Project names the cluster's project; the member ones also set Node.
+	StorageMemberOffline = "storage.member_offline"
+	StorageNoQuorum      = "storage.no_quorum"
+	StorageNoLeader      = "storage.no_leader"
+	StorageRepairLost    = "storage.repair_unrecoverable"
+	StorageDiskLow       = "storage.disk_low"
+	StorageAmplification = "storage.amplification"
 )
 
 // Alert states of Event.State.
@@ -49,7 +57,8 @@ const (
 
 // Kinds lists every event kind.
 var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
-	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown, PitrLag}
+	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown, PitrLag,
+	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification}
 
 // ValidKind reports whether k is an event kind.
 func ValidKind(k string) bool {
@@ -245,6 +254,9 @@ func renderGitToken(zh bool, e Event) (title, text string) {
 // the stored target name, which already includes the environment.
 func renderClosed(zh bool, e Event, where, env string) (title, text string) {
 	name := where
+	if name == "" {
+		name = e.Project // a storage cluster's alert is about its project
+	}
 	switch {
 	case e.Node != "":
 		name = e.Node
@@ -341,6 +353,8 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			firing = fmt.Sprintf("The data disk of node %s is %s full (threshold %s). Free space or grow the disk.", e.Node, pct(e.Value), pct(e.Threshold))
 			resolved = fmt.Sprintf("Disk use of node %s is back to %s.", e.Node, pct(e.Value))
 		}
+	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
+		subject, firing, resolved = storageAlertText(zh, e, win)
 	case PitrLag:
 		if zh {
 			subject = fmt.Sprintf("时间点恢复归档异常：%s（%s）", where, env)
@@ -450,4 +464,68 @@ func renderRelease(zh bool, e Event, where, env string) (title, text string) {
 		return p.zhTitle, p.zhText
 	}
 	return p.enTitle, p.enText
+}
+
+// storageAlertText words the object storage cluster alerts: the title's subject and the
+// sentences for firing and resolved. e.Project names the cluster, e.Node the member.
+func storageAlertText(zh bool, e Event, win string) (subject, firing, resolved string) {
+	proj, node := e.Project, e.Node
+	pct := func(v float64) string { return fmt.Sprintf("%.1f%%", v) }
+	ratio := func(v float64) string { return fmt.Sprintf("%.1f×", v) }
+	switch e.Kind {
+	case StorageMemberOffline:
+		if zh {
+			return fmt.Sprintf("存储成员离线：%s（%s）", proj, node),
+				fmt.Sprintf("项目 %s 的对象存储集群里，节点 %s 上的成员已经 %s没有响应。其余成员继续服务，它回来后会自动追上。", proj, node, win),
+				fmt.Sprintf("项目 %s 在节点 %s 上的存储成员已恢复。", proj, node)
+		}
+		return fmt.Sprintf("Storage member offline: %s (%s)", proj, node),
+			fmt.Sprintf("The storage member of %s on node %s has not answered for %s. The other members keep serving; it catches up when it returns.", proj, node, win),
+			fmt.Sprintf("The storage member of %s on node %s answers again.", proj, node)
+	case StorageNoQuorum:
+		if zh {
+			return "存储集群失去多数派：" + proj,
+				fmt.Sprintf("项目 %s 的对象存储集群只有 %d 个存活成员，不足多数派（%d），写入已被拒绝，只能读取本成员持有的对象。请尽快恢复成员。", proj, int(e.Value), int(e.Threshold)),
+				fmt.Sprintf("项目 %s 的对象存储集群已重新达到多数派，写入恢复。", proj)
+		}
+		return "Storage cluster lost its majority: " + proj,
+			fmt.Sprintf("The storage cluster of %s has %d live members, fewer than the majority of %d. Writes are refused and only objects a live member holds can be read. Bring members back.", proj, int(e.Value), int(e.Threshold)),
+			fmt.Sprintf("The storage cluster of %s has a majority again and accepts writes.", proj)
+	case StorageNoLeader:
+		if zh {
+			return "存储集群没有 leader：" + proj,
+				fmt.Sprintf("项目 %s 的对象存储集群已 %s没有 leader，尽管多数成员存活。成员变更和写入元数据可能受影响。", proj, win),
+				fmt.Sprintf("项目 %s 的对象存储集群已选出 leader。", proj)
+		}
+		return "Storage cluster has no leader: " + proj,
+			fmt.Sprintf("The storage cluster of %s has had no leader for %s although most members are alive. Membership changes and metadata writes may be affected.", proj, win),
+			fmt.Sprintf("The storage cluster of %s has a leader again.", proj)
+	case StorageRepairLost:
+		if zh {
+			return "存储副本无法恢复：" + proj,
+				fmt.Sprintf("项目 %s 的对象存储修复扫描发现 %d 个对象已没有任何可用副本。请从备份恢复这些对象。", proj, int(e.Value)),
+				fmt.Sprintf("项目 %s 的对象存储修复扫描不再发现无法恢复的对象。", proj)
+		}
+		return "Storage objects cannot be recovered: " + proj,
+			fmt.Sprintf("The repair scan of the storage cluster of %s found %d objects with no copy left. Restore them from a backup.", proj, int(e.Value)),
+			fmt.Sprintf("The repair scan of the storage cluster of %s finds no unrecoverable objects.", proj)
+	case StorageDiskLow:
+		if zh {
+			return fmt.Sprintf("存储成员磁盘空间不足：%s（%s）", proj, node),
+				fmt.Sprintf("项目 %s 在节点 %s 上的存储成员只剩 %s 可用空间（阈值 %s）。可用空间低于 100 MiB 时它会拒绝写入，请清理或扩容。", proj, node, pct(e.Value), pct(e.Threshold)),
+				fmt.Sprintf("项目 %s 在节点 %s 上的存储成员可用空间已回升到 %s。", proj, node, pct(e.Value))
+		}
+		return fmt.Sprintf("Storage member disk low: %s (%s)", proj, node),
+			fmt.Sprintf("The storage member of %s on node %s has %s of its disk free (threshold %s). Below 100 MiB it refuses writes; free space or grow the disk.", proj, node, pct(e.Value), pct(e.Threshold)),
+			fmt.Sprintf("The storage member of %s on node %s has %s of its disk free again.", proj, node, pct(e.Value))
+	default: // StorageAmplification
+		if zh {
+			return "存储占用异常放大：" + proj,
+				fmt.Sprintf("项目 %s 的对象存储实际占用是对象大小的 %s，而 %d 份副本预期约 %d×（超出 %s）。常见原因是未过期的旧版本、删除标记和未完成的分片上传。", proj, ratio(e.Value), e.Count, e.Count, pct(e.Threshold)),
+				fmt.Sprintf("项目 %s 的对象存储占用比已回落到 %s。", proj, ratio(e.Value))
+		}
+		return "Storage use amplified: " + proj,
+			fmt.Sprintf("The storage of %s occupies %s the size of its objects; %d copies should be about %d× (more than %s above that). Old versions, delete markers and unfinished multipart uploads are the usual cause.", proj, ratio(e.Value), e.Count, e.Count, pct(e.Threshold)),
+			fmt.Sprintf("The storage of %s is back to %s the size of its objects.", proj, ratio(e.Value))
+	}
 }

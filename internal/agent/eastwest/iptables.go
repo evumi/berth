@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -77,6 +78,8 @@ type RuleInput struct {
 	ConfigGateways []BridgeAddr
 	// KVPort: the project KV proxy on the same gateways (configsrv/kv.go). 0: none.
 	KVPort int
+	// KVReadPort: the KV read endpoint (configsrv/kvread.go), same gateways, same rule. 0: none.
+	KVReadPort int
 	// GatewayPorts are the shared preview database gateways (configsrv/dbgateway.go): one
 	// port on one bridge's gateway each, never a range and never another bridge's gateway.
 	GatewayPorts []BridgePort
@@ -252,9 +255,11 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	w("-A %s -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN", chainIn)
 	// Project config: a container reaches the agent's listener on its own bridge's gateway, and
 	// only there (another bridge's gateway is a host address like any other: dropped below).
+	// These and the gateway ports below are ACCEPT, not RETURN, for the reason renderForwarder
+	// gives: ufw's INPUT policy dropped KV, queue, config and S3 gateway traffic on Docker nodes.
 	var gwPorts []int
-	for _, p := range []int{in.ConfigPort, in.KVPort} {
-		if p > 0 && p < 65536 && (len(gwPorts) == 0 || gwPorts[0] != p) {
+	for _, p := range []int{in.ConfigPort, in.KVPort, in.KVReadPort} {
+		if p > 0 && p < 65536 && !slices.Contains(gwPorts, p) {
 			gwPorts = append(gwPorts, p)
 		}
 	}
@@ -275,7 +280,7 @@ func Render(in RuleInput, family int) ([]byte, error) {
 				return nil, fmt.Errorf("bridge name %q", g.Bridge)
 			}
 			for _, p := range gwPorts {
-				w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), p)
+				w("-A %s -i %s -d %s -p tcp --dport %d -j ACCEPT", chainIn, g.Bridge, hostPfx(a), p)
 			}
 		}
 	}
@@ -300,7 +305,7 @@ func Render(in RuleInput, family int) ([]byte, error) {
 		if !ifaceRE.MatchString(g.Bridge) {
 			return nil, fmt.Errorf("bridge name %q", g.Bridge)
 		}
-		w("-A %s -i %s -d %s -p tcp --dport %d -j RETURN", chainIn, g.Bridge, hostPfx(a), g.Port)
+		w("-A %s -i %s -d %s -p tcp --dport %d -j ACCEPT", chainIn, g.Bridge, hostPfx(a), g.Port)
 	}
 	if err := renderForwarder(w, in, is4); err != nil {
 		return nil, err

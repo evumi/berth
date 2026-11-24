@@ -16,6 +16,8 @@ var githubSpecs = []*spec{
 	{name: "registry update", use: "Update a credential", method: "PUT", path: orgP + "/registry-credentials/{credential}", scope: "org:admin", dataFile: true,
 		body: []field{str("name", "name", "Name"), str("host", "server", "Registry host"), str("username", "username", "Username"), str("password", "password", "Password or token")}},
 	{name: "registry delete", use: "Delete a credential", method: "DELETE", path: orgP + "/registry-credentials/{credential}", scope: "org:admin"},
+	{name: "registry check", use: "Whether an image pulls anonymously and whether the org has a credential for its registry", method: "POST", path: orgP + "/registry/check", scope: "services:read",
+		body: []field{str("image", "image", "Image reference, e.g. ghcr.io/acme/app:1")}},
 
 	// ---- organization https (docs/DNS-PROVIDERS-AND-DB-TLS.md §3, §5) ----
 	// DNS providers and certificate requests are organization-scoped: one provider is shared

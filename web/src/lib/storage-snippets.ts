@@ -1,7 +1,10 @@
-const jsClient = `import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3'
+// Server-side calls prefer the node-local gateway (BERTH_S3_INTERNAL_ENDPOINT, set only where the
+// node runs one): same signatures, no trip through the public ingress. Presigned URLs are for
+// browsers, so the browser example signs for the public BERTH_S3_ENDPOINT.
+const jsClientFor = (endpoint: string) => `import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3'
 
 const s3 = new S3Client({
-  endpoint: process.env.BERTH_S3_ENDPOINT,
+  endpoint: ${endpoint},
   region: process.env.BERTH_S3_REGION,
   forcePathStyle: true,
   credentials: {
@@ -10,6 +13,8 @@ const s3 = new S3Client({
   },
 })
 const Bucket = process.env.BERTH_S3_BUCKET`
+
+const jsClient = jsClientFor('process.env.BERTH_S3_INTERNAL_ENDPOINT ?? process.env.BERTH_S3_ENDPOINT')
 
 const jsReadWrite = `${jsClient}
 
@@ -24,7 +29,7 @@ export const STORAGE_SNIPPETS = [
   { id: 'bun', label: 'Bun', lang: 'javascript', install: '', code: `import { S3Client } from 'bun'
 
 const s3 = new S3Client({
-  endpoint: Bun.env.BERTH_S3_ENDPOINT,
+  endpoint: Bun.env.BERTH_S3_INTERNAL_ENDPOINT ?? Bun.env.BERTH_S3_ENDPOINT,
   region: Bun.env.BERTH_S3_REGION,
   bucket: Bun.env.BERTH_S3_BUCKET,
   accessKeyId: Bun.env.BERTH_S3_ACCESS_KEY_ID,
@@ -40,7 +45,7 @@ import boto3
 from botocore.config import Config
 
 s3 = boto3.client(
-    's3', endpoint_url=os.environ['BERTH_S3_ENDPOINT'],
+    's3', endpoint_url=os.environ.get('BERTH_S3_INTERNAL_ENDPOINT') or os.environ['BERTH_S3_ENDPOINT'],
     region_name=os.environ['BERTH_S3_REGION'],
     aws_access_key_id=os.environ['BERTH_S3_ACCESS_KEY_ID'],
     aws_secret_access_key=os.environ['BERTH_S3_SECRET_ACCESS_KEY'],
@@ -73,8 +78,10 @@ func main() {
             os.Getenv("BERTH_S3_ACCESS_KEY_ID"), os.Getenv("BERTH_S3_SECRET_ACCESS_KEY"), "")),
     )
     if err != nil { log.Fatal(err) }
+    endpoint := os.Getenv("BERTH_S3_INTERNAL_ENDPOINT")
+    if endpoint == "" { endpoint = os.Getenv("BERTH_S3_ENDPOINT") }
     client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-        o.BaseEndpoint = aws.String(os.Getenv("BERTH_S3_ENDPOINT"))
+        o.BaseEndpoint = aws.String(endpoint)
         o.UsePathStyle = true
     })
     bucket, key := aws.String(os.Getenv("BERTH_S3_BUCKET")), aws.String("hello.txt")
@@ -90,7 +97,7 @@ func main() {
     fmt.Println(string(body))
 }` },
   { id: 'browser', label: 'Browser / 直传', lang: 'javascript', install: 'npm install @aws-sdk/client-s3 @aws-sdk/s3-request-presigner', code: `// SERVER: use this inside your authenticated application's upload endpoint.
-${jsClient}
+${jsClientFor('process.env.BERTH_S3_ENDPOINT')}
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { randomUUID } from 'node:crypto'
 

@@ -13,17 +13,19 @@ import (
 )
 
 const queueCols = `org_id, project_id, environment_id, name, mode, consumer_service_id, path, max_batch_size, max_batch_timeout, concurrency, max_attempts,
-	timeout_seconds, retention_seconds, created_by, created_at, updated_at, bindings`
+	timeout_seconds, retention_seconds, created_by, created_at, updated_at, bindings, route_to_consumers`
 
 func scanQueue(s scanner) (*store.Queue, error) {
 	var q store.Queue
 	var bindings string
 	var consumer sql.NullString
 	var created, updated int64
+	var route int
 	if err := s.Scan(&q.OrgID, &q.ProjectID, &q.EnvironmentID, &q.Name, &q.Mode, &consumer, &q.Path, &q.MaxBatchSize, &q.MaxBatchTimeout, &q.Concurrency, &q.MaxAttempts,
-		&q.TimeoutSeconds, &q.RetentionSeconds, &q.CreatedBy, &created, &updated, &bindings); err != nil {
+		&q.TimeoutSeconds, &q.RetentionSeconds, &q.CreatedBy, &created, &updated, &bindings, &route); err != nil {
 		return nil, err
 	}
+	q.RouteToConsumers = route != 0
 	if err := json.Unmarshal([]byte(bindings), &q.BindingServiceIDs); err != nil {
 		return nil, err
 	}
@@ -138,9 +140,9 @@ func (s *orgStore) CreateQueue(ctx context.Context, q *store.Queue, max int) err
 		if at.IsZero() {
 			at = now()
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO queues(`+queueCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO queues(`+queueCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			t.org, env.ProjectID, env.ID, q.Name, q.Mode, nullable(q.ConsumerServiceID), q.Path, q.MaxBatchSize, q.MaxBatchTimeout, q.Concurrency, q.MaxAttempts,
-			q.TimeoutSeconds, q.RetentionSeconds, q.CreatedBy, ts(at), ts(at), jsonCol(q.BindingServiceIDs))
+			q.TimeoutSeconds, q.RetentionSeconds, q.CreatedBy, ts(at), ts(at), jsonCol(q.BindingServiceIDs), b2i(q.RouteToConsumers))
 		if err != nil {
 			return mapErr(err, "queue "+q.Name)
 		}
@@ -178,8 +180,8 @@ func (s *orgStore) UpdateQueue(ctx context.Context, q *store.Queue) error {
 			at = now()
 		}
 		res, err := t.d.q.ExecContext(ctx, `UPDATE queues SET mode = ?, consumer_service_id = ?, path = ?, max_batch_size = ?, max_batch_timeout = ?, concurrency = ?, max_attempts = ?,
-			timeout_seconds = ?, retention_seconds = ?, updated_at = ?, bindings = ? WHERE org_id = ? AND environment_id = ? AND name = ?`,
-			q.Mode, nullable(q.ConsumerServiceID), q.Path, q.MaxBatchSize, q.MaxBatchTimeout, q.Concurrency, q.MaxAttempts, q.TimeoutSeconds, q.RetentionSeconds, ts(at), jsonCol(q.BindingServiceIDs),
+			timeout_seconds = ?, retention_seconds = ?, updated_at = ?, bindings = ?, route_to_consumers = ? WHERE org_id = ? AND environment_id = ? AND name = ?`,
+			q.Mode, nullable(q.ConsumerServiceID), q.Path, q.MaxBatchSize, q.MaxBatchTimeout, q.Concurrency, q.MaxAttempts, q.TimeoutSeconds, q.RetentionSeconds, ts(at), jsonCol(q.BindingServiceIDs), b2i(q.RouteToConsumers),
 			t.org, q.EnvironmentID, q.Name)
 		if err := affected(res, err, "queue"); err != nil {
 			return err
@@ -220,7 +222,7 @@ func (s *orgStore) CopyQueues(ctx context.Context, fromEnvID, toEnvID string, at
 		}
 		res, err := t.d.q.ExecContext(ctx, `INSERT INTO queues(`+queueCols+`)
 			SELECT org_id, project_id, ?, name, mode, consumer_service_id, path, max_batch_size, max_batch_timeout, concurrency, max_attempts, timeout_seconds,
-				retention_seconds, created_by, ?, ?, bindings FROM queues WHERE org_id = ? AND environment_id = ?`,
+				retention_seconds, created_by, ?, ?, bindings, route_to_consumers FROM queues WHERE org_id = ? AND environment_id = ?`,
 			to.ID, ts(at), ts(at), t.org, from.ID)
 		if err != nil {
 			return mapErr(err, "queues")

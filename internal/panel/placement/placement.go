@@ -152,9 +152,10 @@ type InstanceView struct {
 
 // VolumeView is the node holding a non-replicated service's volumes.
 type VolumeView struct {
-	NodeName    string `json:"node_name"`
-	Region      string `json:"region"`
-	InSelection bool   `json:"in_selection"`
+	NodeName        string `json:"node_name"`
+	Region          string `json:"region"`
+	InSelection     bool   `json:"in_selection"`
+	ContainerEngine string `json:"container_engine,omitempty"`
 }
 
 // Conflict is why a list needs a data migration.
@@ -466,7 +467,7 @@ func (e *evaluator) env(ctx context.Context, env *core.Environment) (*envResult,
 				continue // the node is gone, and its volume with it
 			}
 			if i == 0 {
-				r.volume = &VolumeView{NodeName: n.Name, Region: n.Region, InSelection: core.InRegions(n.Region, e.regions)}
+				r.volume = &VolumeView{NodeName: n.Name, Region: n.Region, InSelection: core.InRegions(n.Region, e.regions), ContainerEngine: n.ContainerEngine}
 			}
 			if len(e.regions) > 0 && !core.InRegions(n.Region, e.regions) {
 				conflict(ConflictVolume, n, "volumes are on "+where(n))

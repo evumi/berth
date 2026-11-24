@@ -46,7 +46,7 @@ func svc(alias string, port int32, backends ...string) *agentpb.ProxiedService {
 	return &agentpb.ProxiedService{Alias: alias, Port: port, Backends: backends}
 }
 
-func TestPlanSlotsAndConfig(t *testing.T) {
+func TestPlanPerServiceAndConfig(t *testing.T) {
 	req := &agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{
 		env("env_b", svc("db", 5432, "100.64.0.2:32001")),
 		env("env_a",
@@ -64,19 +64,19 @@ func TestPlanSlotsAndConfig(t *testing.T) {
 	for _, p := range ps {
 		names = append(names, p.Name+"="+strings.Join(p.Aliases(), ","))
 	}
-	// api and web share port 3000, so web goes to a second container.
-	want := "berth-envproxy-env_a=api,db berth-envproxy-env_a-1=web berth-envproxy-env_b=db"
+	// One container per service, even where two share a port.
+	want := "berth-envproxy-env_a-api=api berth-envproxy-env_a-db=db berth-envproxy-env_a-web=web berth-envproxy-env_b-db=db"
 	if got := strings.Join(names, " "); got != want {
 		t.Fatalf("plan = %s, want %s", got, want)
 	}
-	if got := ps[1].Services[0].Backends; len(got) != 2 || got[0].String() != "100.64.0.2:32011" {
+	if got := ps[2].Services[0].Backends; len(got) != 2 || got[0].String() != "100.64.0.2:32011" {
 		t.Fatalf("backends not deduplicated and sorted: %v", got)
 	}
 	if ps[0].Labels[LabelOrg] != "org_a" || ps[0].Labels[LabelEnv] != "env_a" {
 		t.Fatalf("labels = %v", ps[0].Labels)
 	}
-	golden(t, "haproxy-env_a", ps[0].Config())
-	golden(t, "haproxy-env_a-1", ps[1].Config())
+	golden(t, "haproxy-env_a-api", ps[0].Config())
+	golden(t, "haproxy-env_a-web", ps[2].Config())
 	if ps[0].Key(DefaultImage) == ps[1].Key(DefaultImage) {
 		t.Fatal("different alias sets must have different keys")
 	}
@@ -221,9 +221,9 @@ func TestPlanExtraPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// "other" also listens on 5001, so it cannot share the member's container.
-	if len(ps) != 2 || len(ps[0].Services) != 1 || ps[0].Services[0].Alias != "d2--m0" {
-		t.Fatalf("slots %+v", ps)
+	// "other" also listens on 5001; each service has its own container, so that is no conflict.
+	if len(ps) != 2 || ps[0].Name != ProxyName("env_a", "d2--m0") || len(ps[0].Services) != 1 || ps[0].Services[0].Alias != "d2--m0" {
+		t.Fatalf("proxies %+v", ps)
 	}
 	cfg := string(ps[0].Config())
 	for _, want := range []string{"bind :8080", "bind :5001", "frontend fe_d2--m0_p5001", "server b0 100.64.0.2:40001\n"} {
@@ -247,8 +247,8 @@ func TestPlanExtraPorts(t *testing.T) {
 	}
 }
 
-// Instance aliases (Evumi lease peers) change with every deployment. Each gets a container of
-// its own, so the shared container that carries redis keeps its key (no restart, no dropped
+// Instance aliases (Evumi lease peers) change with every deployment. Every service has its own
+// container, so the container that carries redis keeps its key (no restart, no dropped
 // sessions) whichever instance aliases come and go.
 func TestPlanInstanceProxies(t *testing.T) {
 	inst := func(alias string, backend string) *agentpb.ProxiedService {
@@ -274,11 +274,12 @@ func TestPlanInstanceProxies(t *testing.T) {
 	for _, p := range after {
 		byName[p.Name] = p
 	}
-	if before[0].Name != ProxyName("env_a", 0) || byName[before[0].Name].Key(DefaultImage) != before[0].Key(DefaultImage) {
-		t.Fatal("the shared container changed with the instance aliases")
+	redis := ProxyName("env_a", "redis")
+	if byName[redis].Key(DefaultImage) == "" || byName[redis].Key(DefaultImage) != before[1].Key(DefaultImage) || before[1].Name != redis {
+		t.Fatal("the redis container changed with the instance aliases")
 	}
-	p, ok := byName[InstanceProxyName("env_a", "an--ibbb")]
-	if !ok || p.Slot != InstanceSlot || len(p.Services) != 1 || strings.Join(p.Aliases(), ",") != "an--ibbb" {
+	p, ok := byName[ProxyName("env_a", "an--ibbb")]
+	if !ok || len(p.Services) != 1 || strings.Join(p.Aliases(), ",") != "an--ibbb" {
 		t.Fatalf("instance proxy: %+v", p)
 	}
 
@@ -289,23 +290,37 @@ func TestPlanInstanceProxies(t *testing.T) {
 	}
 }
 
-func TestPlanKeep(t *testing.T) {
-	req := &agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a",
-		svc("api", 3000, "100.64.0.4:1"), svc("db", 5432, "100.64.0.2:2"), svc("web", 3000, "100.64.0.3:3"),
-		svc("cache", 6379, "100.64.0.2:4"))}}
-	keep := Placement{"env_a": {"web": 0, "db": 3, "api": 0, "berth-gone": 1}}
-	ps, err := PlanKeep(req, keep)
-	if err != nil {
-		t.Fatal(err)
+// A service's container name, aliases and key depend on that service alone: whatever other
+// services exist, come, go or change ports, the plan for it is the same. This is what keeps its
+// address (and its clients' connections) stable.
+func TestPlanIsolatesServices(t *testing.T) {
+	a := svc("rdc--m2", 6379, "100.64.0.2:1")
+	mk := func(others ...*agentpb.ProxiedService) map[string]Proxy {
+		ps, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", append([]*agentpb.ProxiedService{a}, others...)...)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]Proxy{}
+		for _, p := range ps {
+			out[p.Name] = p
+		}
+		return out
 	}
-	var names []string
-	for _, p := range ps {
-		names = append(names, p.Name+"="+strings.Join(p.Aliases(), ","))
-	}
-	// api keeps slot 0 and db slot 3. web lost its slot's port to api, so it and the new cache
-	// go first fit into the existing slots; slots 1 and 2 stay unused.
-	want := "berth-envproxy-env_a=api,cache berth-envproxy-env_a-3=db,web"
-	if got := strings.Join(names, " "); got != want {
-		t.Fatalf("plan = %s, want %s", got, want)
+	base := mk()
+	for name, others := range map[string][]*agentpb.ProxiedService{
+		"same port added":  {svc("kv--m1", 6379, "100.64.0.3:1")},
+		"other port added": {svc("mgc--m1", 27017, "100.64.0.3:2"), svc("myc--m3", 3306, "100.64.0.3:3")},
+		"sorts before":     {svc("aaa", 80, "100.64.0.3:4")},
+		"extra port clashes": {func() *agentpb.ProxiedService {
+			s := svc("d2--m1", 8080, "100.64.0.3:5")
+			s.ExtraPorts = []*agentpb.ProxiedPort{{Port: 6379, Backends: []string{"100.64.0.3:6"}}}
+			return s
+		}()},
+	} {
+		got := mk(others...)
+		n := ProxyName("env_a", "rdc--m2")
+		if got[n].Key(DefaultImage) != base[n].Key(DefaultImage) || got[n].Name != n || len(got) != 1+len(others) {
+			t.Errorf("%s: rdc--m2's container changed: %+v", name, got[n])
+		}
 	}
 }

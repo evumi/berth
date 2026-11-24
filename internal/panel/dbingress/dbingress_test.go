@@ -552,3 +552,97 @@ func TestDrainingListenerHoldsItsPort(t *testing.T) {
 		t.Fatalf("port still held after the drain: %v", got)
 	}
 }
+
+// DNS follows readiness: a change in a service's ready nodes calls ReadyChanged after the sync
+// that sees it, and an unchanged sync does not.
+func TestReadyChangeNotifiesDNS(t *testing.T) {
+	r := newRig(t, "postgres")
+	calls := 0
+	r.m.cfg.ReadyChanged = func() { calls++ }
+	r.sync()
+	if calls != 1 {
+		t.Fatalf("first sync: %d calls", calls)
+	}
+	r.now = r.now.Add(time.Second)
+	r.sync()
+	if calls != 1 {
+		t.Fatalf("an unchanged sync notified: %d calls", calls)
+	}
+	r.nodes.agent("ing1").state = "listening" // its end-to-end check fails
+	r.nodes.agent("ing1").connID++
+	r.sync()
+	if calls != 2 || contains(r.m.ReadyNodes(r.svc.ID), "ing1") {
+		t.Fatalf("a failed ingress did not notify: %d calls, ready %v", calls, r.m.ReadyNodes(r.svc.ID))
+	}
+}
+
+// An ingress node asks its agent to dial the proxies in its own region first: a client that
+// lands on the Tokyo ingress is served by a Tokyo proxy while one is up.
+func TestListenerPrefersProxiesInTheIngressRegion(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t, "postgres")
+	for id, region := range map[string]string{"ing1": "tokyo", "ing2": "sg", "dbnode": "tokyo"} {
+		if err := r.st.System().SetNodeRegion(ctx, id, region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// All proxies in one region: there is no preference to express.
+	r.sync()
+	if got := r.listener("ing1").GetNearBackends(); len(got) != 0 {
+		t.Fatalf("every proxy is near, near = %v", got)
+	}
+	if err := r.st.System().UpsertNode(ctx, &core.Node{ID: "dbnode2", Status: core.NodeOnline, Worker: true, BackendIP: "10.0.1.9"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.System().SetNodeRegion(ctx, "dbnode2", "sg"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.Org("org1").CreateInstance(ctx, &core.Instance{ID: "ins_p2", OrgID: "org1", ServiceID: r.svc.ID, EnvironmentID: r.env,
+		NodeID: "dbnode2", ContainerID: "c-p2", State: core.InstanceHealthy, Member: databases.ProxyMember, Weight: 100, BackendAddr: "10.0.1.9:32001"}); err != nil {
+		t.Fatal(err)
+	}
+	r.sync()
+	for node, want := range map[string]string{"ing1": "10.0.0.9:32001", "ing2": "10.0.1.9:32001"} {
+		l := r.listener(node)
+		if got := strings.Join(l.GetNearBackends(), ","); got != want {
+			t.Errorf("%s near = %q, want %q", node, got, want)
+		}
+		if len(l.GetBackends()) != 2 {
+			t.Errorf("%s backends = %v: the preference must not remove a backend", node, l.GetBackends())
+		}
+	}
+	// An ingress node without a region prefers nothing.
+	if err := r.st.System().SetNodeRegion(ctx, "ing2", ""); err != nil {
+		t.Fatal(err)
+	}
+	r.sync()
+	if got := r.listener("ing2").GetNearBackends(); len(got) != 0 {
+		t.Errorf("a node without a region has near = %v", got)
+	}
+}
+
+// The region lookup keys backends by the canonical address: a proxy stored with another spelling
+// of its IPv6 address is still found in its region.
+func TestNearBackendsMatchNonCanonicalAddresses(t *testing.T) {
+	ctx := context.Background()
+	r := newRig(t, "postgres")
+	for id, region := range map[string]string{"ing1": "sg", "ing2": "tokyo", "dbnode": "tokyo"} {
+		if err := r.st.System().SetNodeRegion(ctx, id, region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.st.System().UpsertNode(ctx, &core.Node{ID: "dbnode2", Status: core.NodeOnline, Worker: true, BackendIP: "10.0.1.9"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.System().SetNodeRegion(ctx, "dbnode2", "sg"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.st.Org("org1").CreateInstance(ctx, &core.Instance{ID: "ins_p2", OrgID: "org1", ServiceID: r.svc.ID, EnvironmentID: r.env,
+		NodeID: "dbnode2", ContainerID: "c-p2", State: core.InstanceHealthy, Member: databases.ProxyMember, Weight: 100, BackendAddr: "[2001:DB8:0:0:0:0:0:1]:32001"}); err != nil {
+		t.Fatal(err)
+	}
+	r.sync()
+	if got := strings.Join(r.listener("ing1").GetNearBackends(), ","); got != "[2001:db8::1]:32001" {
+		t.Fatalf("near backends of the sg ingress = %q", got)
+	}
+}

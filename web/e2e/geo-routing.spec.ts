@@ -64,6 +64,40 @@ for (const lang of ['zh', 'en'] as const) {
     ).toBeVisible()
   })
 }
+// City-level location headers: off by default, switched on by the admin, and the node rows
+// then show the City Lite release they serve.
+for (const lang of ['zh', 'en'] as const) {
+  test(`city location headers setting ${lang}`, async ({ page }) => {
+    await page.addInitScript(
+      (lang) => localStorage.setItem('berth_lang', lang),
+      lang,
+    )
+    await page.setViewportSize({ width: lang === 'zh' ? 1440 : 390, height: 1000 })
+    await page.goto('/o/org_harbor/plugins?plugin=geo&mock=in')
+    const city = page.locator('#geo-city')
+    await expect(city).toHaveAttribute('aria-checked', 'false')
+    await expect(page.getByText('X-Berth-Client-City', { exact: false })).toBeVisible()
+    await city.click()
+    await page
+      .getByRole('button', { name: lang === 'zh' ? '保存' : 'Save', exact: true })
+      .click()
+    await expect(city).toHaveAttribute('aria-checked', 'true')
+    await expect(
+      page.getByText(/130\.0 MiB · dbip-city-lite-\d{4}-\d{2}/).first(),
+    ).toBeVisible({ timeout: 15000 })
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= window.innerWidth,
+      ),
+    ).toBe(true)
+    await page.screenshot({ path: `screenshots/geo-city-${lang}.png`, fullPage: true })
+    await city.click()
+    await page
+      .getByRole('button', { name: lang === 'zh' ? '保存' : 'Save', exact: true })
+      .click()
+    await expect(page.getByText(/dbip-city-lite/)).toHaveCount(0, { timeout: 15000 })
+  })
+}
 // Issue #104: an auto-picked default node shows as Automatic, so choosing the control node
 // pins it explicitly, and choosing Automatic again returns to the automatic pick.
 test('default fallback node switches between automatic and explicit', async ({

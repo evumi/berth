@@ -1,7 +1,8 @@
+import * as React from 'react'
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
-import { useQuery, useSuspenseQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { AlarmClock, ListOrdered, Settings2 } from 'lucide-react'
-import { q } from '@/lib/queries'
+import { q, qk } from '@/lib/queries'
 import type { ProjectCapabilities } from '@/lib/types'
 import { useT } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
@@ -13,15 +14,18 @@ import { CapabilityGate, useCapabilityToggle } from '@/components/capabilities'
 import { AlarmUsage, AlarmsOff, AlarmsView, CloudflareUsage, QueueDetailView, QueueList, QueueUsage, type QueueCtx } from '@/components/queues'
 import { Button, Spinner } from '@/components/ui/button'
 import { Callout } from '@/components/ui/feedback'
+import { RegionSwitcher } from '@/components/region-switcher'
+import { isRegional, resolveRegion, selectedCell } from '@/lib/valkey-cells'
 
 type View = 'queues' | 'alarms' | 'docs'
-type Search = { env?: string; view?: View; queue?: string }
+type Search = { env?: string; view?: View; queue?: string; region?: string }
 
 export const Route = createFileRoute('/o/$org/projects/$project/queues')({
   validateSearch: (s: Record<string, unknown>): Search => ({
     ...(typeof s.env === 'string' ? { env: s.env } : {}),
     ...(s.view === 'alarms' || s.view === 'queues' || s.view === 'docs' ? { view: s.view } : {}),
     ...(typeof s.queue === 'string' ? { queue: s.queue } : {}),
+    ...(typeof s.region === 'string' && s.region ? { region: s.region } : {}),
   }),
   loader: ({ context: { queryClient: qc }, params: { org, project } }) =>
     Promise.all([qc.ensureQueryData(q.project(org, project)), qc.ensureQueryData(q.environments(org, project))]),
@@ -48,6 +52,7 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
   const t = useT()
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
+  const qc = useQueryClient()
   const { data: envs } = useSuspenseQuery(q.environments(org, project))
   const shown = capabilityEnvironments(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
@@ -56,25 +61,48 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
   const alarmsOn = caps.alarms.enabled
   const view: View = search.queue ? 'queues' : (search.view ?? (queuesOn || !alarmsOn ? 'queues' : 'alarms'))
   // Previews have queues with the same names, so an open queue stays open across environments.
+  // The region lives in the URL (back/forward and reload keep it). Alarms live in the home cell and previews use it only.
+  const regional = isRegional(caps.valkey)
+  const regionOn = regional && env?.kind !== 'preview' && view !== 'alarms'
+  const region = regionOn ? resolveRegion(caps.valkey, search.region) : ''
+  const cell = regional ? selectedCell(caps.valkey, region) : undefined
   const go = (next: Search, replace = false) =>
     navigate({
-      search: () => ({ ...(next.env && next.env !== prod?.id ? { env: next.env } : {}), ...(next.view ? { view: next.view } : {}), ...(next.queue ? { queue: next.queue } : {}) }),
+      search: () => ({
+        ...(next.env && next.env !== prod?.id ? { env: next.env } : {}),
+        ...(next.view ? { view: next.view } : {}),
+        ...(next.queue ? { queue: next.queue } : {}),
+        ...(next.region ? { region: next.region } : {}),
+      }),
       replace,
     })
-  const here = { env: env?.id, view: search.view }
-  const list = useQuery({ ...q.queues(org, project, env?.id ?? ''), enabled: !!env && queuesOn && (view === 'queues' || view === 'docs') && !search.queue })
-  const detail = useQuery({ ...q.queue(org, project, env?.id ?? '', search.queue ?? ''), enabled: !!env && queuesOn && !!search.queue })
+  const here = { env: env?.id, view: search.view, region: search.region }
+  const list = useQuery({ ...q.queues(org, project, env?.id ?? '', region), enabled: !!env && queuesOn && (view === 'queues' || view === 'docs') && !search.queue })
+  const detail = useQuery({ ...q.queue(org, project, env?.id ?? '', search.queue ?? '', region), enabled: !!env && queuesOn && !!search.queue })
+  // A cell that has just become ready has numbers now: do not wait for the next 10 s poll.
+  const cellStatus = cell?.status
+  const envId = env?.id
+  React.useEffect(() => {
+    if (cellStatus === 'ready' && envId) void qc.invalidateQueries({ queryKey: qk.queuesCell(org, project, envId, region) })
+  }, [cellStatus, envId, org, project, region, qc])
   if (!env) return null
-  const ctx: QueueCtx = { org, project, env, canWrite }
-  const st = caps.valkey.status
+  const ctx: QueueCtx = { org, project, env, canWrite, region }
+  // The cell being looked at (alarms: the home cell).
+  const st = view === 'queues' && cell ? cell.status : caps.valkey.status
   const usageQueue = search.queue ? detail.data : undefined
   return (
     <>
-      <EnvTabs reset={{ org, project, capability: view === 'alarms' ? 'alarms' : 'queues' }} envs={shown} current={env.id} onSelect={(id) => go({ env: id, view: search.view, queue: search.queue }, true)} />
+      <EnvTabs
+        reset={{ org, project, capability: view === 'alarms' ? 'alarms' : 'queues' }}
+        envs={shown}
+        current={env.id}
+        onSelect={(id) => go({ env: id, view: search.view, queue: search.queue, region: search.region }, true)}
+        actions={regionOn ? <RegionSwitcher valkey={caps.valkey} value={region} onChange={(next) => go({ ...here, queue: search.queue, region: next || undefined })} label={t.kvCells.switcherQueues} loading={list.isPlaceholderData || detail.isPlaceholderData} /> : undefined}
+      />
       <CapabilityViews<View>
           label={t.capPage.queues.title}
           value={view}
-          onChange={(v) => go({ env: env.id, view: v })}
+          onChange={(v) => go({ env: env.id, view: v, region: search.region })}
           options={[
             {
               value: 'queues',
@@ -100,13 +128,13 @@ function QueuesView({ org, project, projectName, caps, canWrite }: { org: string
       {!canWrite && <Callout>{t.queues.viewerHint}</Callout>}
       {st === 'provisioning' || st === 'none' ? (
         <Callout title={t.caps.valkeyStatus.provisioning} action={<Spinner />}>
-          {t.queues.provisioning}
+          {regionOn && cell ? t.kvCells.cellNotReady(cell.region) : t.queues.provisioning}
         </Callout>
       ) : st === 'deleting' ? (
         <Callout tone="warn">{t.queues.deleting}</Callout>
       ) : st === 'failed' ? (
         <Callout tone="danger" title={t.queues.failedTitle}>
-          {caps.valkey.error && <span className="block break-words font-mono text-sm">{caps.valkey.error}</span>}
+          {(cell?.error ?? caps.valkey.error) && <span className="block break-words font-mono text-sm">{cell?.error ?? caps.valkey.error}</span>}
           <span className="mt-1 block">{t.caps.failedHint}</span>
         </Callout>
       ) : null}

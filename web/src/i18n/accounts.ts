@@ -27,8 +27,11 @@ const zh = {
   newPassword: '新密码', confirmPassword: '确认新密码', mismatch: '两次输入的密码不一致。',
   passwordHint: '至少 8 个字符。', resetTitle: '设置新密码', resetDone: '密码已更新，请使用新密码登录。',
   joined: '已加入团队', loading: '加载中', generate: '生成链接', close: '完成',
+  twoFactor: '两步验证', resetTwoFactor: '重置两步验证',
+  resetTwoFactorHint: '关闭这个用户的两步验证并删除他们的恢复码，之后只需密码就能登录。适用于用户丢失了手机和恢复码。用户会收到邮件通知，并可以重新开启。',
+  resetTwoFactorDone: (name: string) => `已关闭 ${name} 的两步验证`,
 }
-const en: Record<keyof typeof zh, string> = {
+const en: typeof zh = {
   waf: 'Firewall', system: 'System settings', adminOnly: 'Only platform administrators can manage system settings.',
   access: 'Registration', sso: 'Single sign-on', users: 'Users', mail: 'Email', maintenance: 'Node maintenance', storage: 'Storage', accessHint: 'Control how new users join this Berth platform.',
   registration: 'Allow public registration', registrationHint: 'When disabled, new accounts require a valid invitation. Existing users can still sign in.',
@@ -53,5 +56,8 @@ const en: Record<keyof typeof zh, string> = {
   invalidLink: 'This link is invalid, expired or already used. Ask an administrator for a new link.',
   newPassword: 'New password', confirmPassword: 'Confirm new password', mismatch: 'Passwords do not match.', passwordHint: 'At least 8 characters.',
   resetTitle: 'Set a new password', resetDone: 'Password updated. Sign in with your new password.', joined: 'Joined the team', loading: 'Loading', generate: 'Generate link', close: 'Done',
+  twoFactor: 'Two-factor', resetTwoFactor: 'Reset two-factor',
+  resetTwoFactorHint: 'Turns off this user’s two-factor authentication and deletes their recovery codes, so the password alone signs them in. Use it when they lost their phone and recovery codes. They are told by email and can turn it on again.',
+  resetTwoFactorDone: (name: string) => `Two-factor turned off for ${name}`,
 }
 export function useAccountText() { return useLang() === 'zh' ? zh : en }

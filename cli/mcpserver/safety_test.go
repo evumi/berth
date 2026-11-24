@@ -73,7 +73,8 @@ func TestEveryReachableCommandHasScopeAndHints(t *testing.T) {
 	if reachable < 200 {
 		t.Fatalf("only %d commands reachable", reachable)
 	}
-	for _, name := range []string{"deployment rollback", "deployment cancel", "variable set", "variable delete", "service delete", "service pause", "project delete", "domain remove", "org-variable set", "domain dns-auto", "https provider-delete", "https certificate-provider"} {
+	for _, name := range []string{"deployment rollback", "deployment cancel", "variable set", "variable delete", "service delete", "service pause", "project delete", "domain remove", "org-variable set", "domain dns-auto", "https provider-delete", "https certificate-provider",
+		"storage member-remove", "storage member-replace", "storage migrate-cancel", "storage archive-rollback", "storage archive-delete", "storage bucket-cache-purge", "storage bucket-cache-set", "storage cluster-set", "waf rule-update", "waf rule-remove"} {
 		if c, _ := catalog.Lookup(name); !c.Destructive {
 			t.Errorf("%s must be marked destructive", name)
 		}
@@ -83,7 +84,7 @@ func TestEveryReachableCommandHasScopeAndHints(t *testing.T) {
 			t.Errorf("%s must be marked destructive", name)
 		}
 	}
-	for _, name := range []string{"service create", "project create", "domain add", "deployment create"} {
+	for _, name := range []string{"service create", "project create", "domain add", "deployment create", "storage migrate", "storage cluster-repair", "waf rule-add", "waf preset-apply"} {
 		if c, _ := catalog.Lookup(name); c.Destructive {
 			t.Errorf("%s only adds", name)
 		}

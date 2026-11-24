@@ -5,10 +5,10 @@ import { useT } from '@/i18n'
 import { useEdgeCacheText } from '@/i18n/edge-cache'
 import { useEdgeOverviewText } from '@/i18n/edge-overview'
 import { formatBytes, hitRate } from '@/lib/edge-cache'
+import { WAF_RULES_ONLY, wafStateTone } from '@/lib/waf'
 import { ageParts, edgeOverviewAPI, formatRate, rowState, usagePercent, type EdgeOverview, type EdgeOverviewNode, type RowState, type TriState } from '@/lib/edge-overview'
 import { ErrorState } from './common'
 import { EdgeTraffic } from './edge-flow'
-import { stateTone } from './moe-settings'
 import { SettingsSkeleton } from './settings-skeleton'
 import { Badge } from './ui/badge'
 import { Card, CardBody, CardHeader, Tile } from './ui/card'
@@ -178,14 +178,14 @@ function NodeRow({ n, view }: { n: EdgeOverviewNode; view: EdgeOverview }) {
             <span className="text-description">{t.unknown}</span>
           ) : (
             <>
-              <Badge tone={view.waf?.enabled === false ? 'outline' : stateTone(n.waf.state)} className="h-4 px-1 text-[10px]">
-                {view.waf?.enabled === false ? t.wafOff : n.waf.state}
+              <Badge tone={view.waf?.enabled === false ? 'outline' : wafStateTone(n.waf.state)} className="h-4 px-1 text-[10px]">
+                {view.waf?.enabled === false ? t.wafOff : n.waf.state === WAF_RULES_ONLY ? t.wafRulesOnly : n.waf.state}
               </Badge>
               {n.waf.profiles !== null && <span className="text-subtitle">{t.wafProfiles(n.waf.profiles, n.waf.dropped_profiles)}</span>}
               <span className={n.waf.blocked_24h === null ? 'text-description' : 'text-subtitle'}>
                 {n.waf.blocked_24h === null ? t.wafBlocksUnknown : t.wafBlocks24h(n.waf.blocked_24h)}
               </span>
-              {n.waf.error && <span className="min-w-0 break-words text-danger-fg">{n.waf.error}</span>}
+              {n.waf.error && <span className={'min-w-0 break-words ' + (n.waf.state === WAF_RULES_ONLY ? 'text-warning-fg' : 'text-danger-fg')}>{n.waf.error}</span>}
             </>
           )}
         </dd>

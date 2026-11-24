@@ -17,9 +17,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,8 +69,12 @@ type Config struct {
 	// DrainFor is how long a listener that was deselected (not revoked) keeps serving after DNS
 	// stopped publishing the node, so clients that resolved it earlier are not cut: 3 min.
 	DrainFor time.Duration
-	Log      *slog.Logger
-	Now      func() time.Time
+	// ReadyChanged is called after a sync that found any service's ready nodes changed, so DNS
+	// (certs.Manager.DomainsChanged) follows a failed or recovered ingress node at once instead
+	// of at its own interval (10 min). Nil: nothing is called.
+	ReadyChanged func()
+	Log          *slog.Logger
+	Now          func() time.Time
 }
 
 func (c *Config) defaults() {
@@ -143,6 +149,8 @@ type Manager struct {
 	snap  map[string]*svcSnap  // service -> what was computed last
 	// pushing serializes a node's pushes.
 	pushMu sync.Mutex
+	// ready is each service's ready nodes at the last sync (noticeReady).
+	ready map[string]string
 }
 
 type sentSet struct {
@@ -227,6 +235,7 @@ type plan struct {
 // not what the node reports (a restarted agent). It returns an error naming nodes that did not
 // apply theirs; they are retried at the next sync.
 func (m *Manager) Sync(ctx context.Context) error {
+	defer m.noticeReady()
 	p, err := m.build(ctx)
 	if err != nil {
 		return err
@@ -404,7 +413,7 @@ func (m *Manager) build(ctx context.Context) (*plan, error) {
 				sn.why[t.NodeID] = why
 				continue
 			}
-			l := common.listener(ctx, m, t.NodeID)
+			l := common.listener(ctx, m, t.NodeID, cache)
 			sn.nodes = append(sn.nodes, t.NodeID)
 			p.set[t.NodeID] = append(p.set[t.NodeID], l)
 			if desired[t.NodeID] == nil {
@@ -547,7 +556,9 @@ type svcCommon struct {
 	cidrs    []string
 	nodeID   string   // where the database runs: never its ingress
 	backends []string // postgres
-	insts    []core.Instance
+	// backendNode is the node of each backend address, for the region preference.
+	backendNode map[string]string
+	insts       []core.Instance
 }
 
 // common loads one service's settings through its org's store (rule 2) and validates them. nil
@@ -599,6 +610,16 @@ func (m *Manager) common(ctx context.Context, org, svcID string, all []core.Inst
 	}
 	if kind == "postgres" {
 		c.backends = proxyBackends(c.insts)
+		c.backendNode = map[string]string{}
+		for _, i := range c.insts {
+			// Keyed as proxyBackends writes the addresses, so a spelling of one (upper-case
+			// IPv6, zeros) still finds its node.
+			key := i.BackendAddr
+			if ap, err := netip.ParseAddrPort(key); err == nil {
+				key = ap.String()
+			}
+			c.backendNode[key] = i.NodeID
+		}
 	}
 	return c, ""
 }
@@ -625,12 +646,13 @@ func proxyBackends(insts []core.Instance) []string {
 
 // listener is the listener node serves: closed (the port stays reserved and drops every source)
 // while there is nothing to forward to.
-func (c *svcCommon) listener(ctx context.Context, m *Manager, node string) *agentpb.DBIngressListener {
+func (c *svcCommon) listener(ctx context.Context, m *Manager, node string, cache map[string]*core.Node) *agentpb.DBIngressListener {
 	l := &agentpb.DBIngressListener{Id: c.svc.ID, Kind: c.kind, Port: int32(c.port), AllowCidrs: slices.Clone(c.cidrs),
 		CertPem: slices.Clone(c.certPEM), KeyPem: slices.Clone(c.keyPEM), Host: c.host}
 	switch c.kind {
 	case "postgres":
 		l.Backends = slices.Clone(c.backends)
+		l.NearBackends = c.nearBackends(ctx, m, node, cache)
 		// No proxy to reach: the listener is closed, not open to a dead end (and not removed, so
 		// its port stays reserved and its rules drop every source).
 		l.Closed = len(l.Backends) == 0
@@ -639,6 +661,43 @@ func (c *svcCommon) listener(ctx context.Context, m *Manager, node string) *agen
 		l.Closed = l.Redis == nil
 	}
 	return l
+}
+
+// nearBackends are the proxies in the region of the ingress node: the agent dials them first
+// (a client that lands on a Tokyo ingress is served by a Tokyo proxy while one is up) and the
+// others only when every one of them failed. Nothing is listed when no proxy or all of them are
+// in the region (no preference to express), or the ingress node has no region.
+func (c *svcCommon) nearBackends(ctx context.Context, m *Manager, node string, cache map[string]*core.Node) []string {
+	region := m.nodeRegion(ctx, node, cache)
+	if region == "" {
+		return nil
+	}
+	var near []string
+	for _, b := range c.backends {
+		if m.nodeRegion(ctx, c.backendNode[b], cache) == region {
+			near = append(near, b)
+		}
+	}
+	if len(near) == len(c.backends) {
+		return nil
+	}
+	return near
+}
+
+// nodeRegion is a node's region ("": none, or the node is unknown).
+func (m *Manager) nodeRegion(ctx context.Context, id string, cache map[string]*core.Node) string {
+	n, ok := cache[id]
+	if !ok {
+		var err error
+		if n, err = m.st.System().Node(ctx, id); err != nil {
+			n = nil
+		}
+		cache[id] = n
+	}
+	if n == nil {
+		return ""
+	}
+	return n.Region
 }
 
 // ---------- what DNS and the API read ----------
@@ -706,6 +765,32 @@ func (m *Manager) ReadyNodes(serviceID string) []string {
 		}
 	}
 	return out
+}
+
+// noticeReady calls Config.ReadyChanged when any service's ready nodes differ from the last
+// sync. Readiness moves with the agents' reports (and MinServing), not only with what a sync
+// pushes, so it is compared on every sync, at least every Resync.
+func (m *Manager) noticeReady() {
+	if m.cfg.ReadyChanged == nil {
+		return
+	}
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.snap))
+	for id := range m.snap {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	now := make(map[string]string, len(ids))
+	for _, id := range ids {
+		now[id] = strings.Join(m.ReadyNodes(id), ",")
+	}
+	m.mu.Lock()
+	changed := !maps.Equal(now, m.ready)
+	m.ready = now
+	m.mu.Unlock()
+	if changed {
+		m.cfg.ReadyChanged()
+	}
 }
 
 // sameSet reports whether a and b hold the same strings, in any order.

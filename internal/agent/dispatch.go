@@ -399,7 +399,7 @@ func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelM
 func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessage) *agentpb.CommandResult {
 	switch c := msg.GetCmd().(type) {
 	case *agentpb.PanelMessage_Run:
-		req := d.withDatabaseHosts(ctx, d.withKVURL(d.withConfigURL(ctx, c.Run)))
+		req := d.withDatabaseHosts(ctx, d.withS3Host(d.withKVURL(d.withConfigURL(ctx, c.Run))))
 		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
 		for k, v := range req.GetEnv() {
 			if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
@@ -827,7 +827,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.geo == nil {
 			return &agentpb.CommandResult{Error: "GeoIP requires an ingress node"}
 		}
-		if err := d.geo.Set(c.GeoIp.Enabled, c.GeoIp.Version, c.GeoIp.Revision); err != nil {
+		if err := d.geo.Configure(c.GeoIp.Enabled, c.GeoIp.City, c.GeoIp.Version, c.GeoIp.Revision); err != nil {
 			return &agentpb.CommandResult{Error: err.Error()}
 		}
 		return &agentpb.CommandResult{Ok: true}

@@ -31,6 +31,15 @@ describe('storage tenant and key handling', () => {
     vi.mocked(request).mockResolvedValueOnce({ items: null, prefixes: null, next: 'a+/=' })
     expect(await storageApi.objects(ctx, 'b', '')).toEqual({ items: [], prefixes: [], next: 'a+/=' })
   })
+  it('sends read roles only when asked, so choosing standbys never changes them', async () => {
+    const standbys = { org: ctx.org, project: ctx.project, environment: '' }
+    await storageApi.setStandbys(standbys, ['n1', 'n2'])
+    expect(request).toHaveBeenLastCalledWith(expect.stringContaining('/storage/standbys'), { method: 'PUT', body: { nodes: ['n1', 'n2'] } })
+    await storageApi.setStandbys(standbys, ['n1', 'n2'], ['n2'])
+    expect(request).toHaveBeenLastCalledWith(expect.stringContaining('/storage/standbys'), { method: 'PUT', body: { nodes: ['n1', 'n2'], read_nodes: ['n2'] } })
+    await storageApi.setStandbys(standbys, ['n1'], [])
+    expect(request).toHaveBeenLastCalledWith(expect.any(String), { method: 'PUT', body: { nodes: ['n1'], read_nodes: [] } })
+  })
   it('caches independent environments and tenants separately', () => {
     expect(storageKey(ctx)).not.toEqual(storageKey({ ...ctx, environment: 'production' }))
     expect(storageKey(ctx)).not.toEqual(storageKey({ ...ctx, org: 'other' }))

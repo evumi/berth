@@ -32,6 +32,15 @@ func TarballName(tag, arch string) string { return "berth_" + tag + "_linux_" + 
 // AgentBinary is an agent binary's name, in the release and under /downloads/.
 func AgentBinary(arch string) string { return "berth-agent-linux-" + arch }
 
+// PluginBinary is the WAF plugin a release archive bundles under plugins/, for an architecture.
+func PluginBinary(arch string) string { return "berth-waf-linux-" + arch }
+
+// BundledPluginDir is where a panel keeps the plugins that shipped with the version tag: the
+// directory per version means a rollback finds the plugin of the version it runs again.
+func BundledPluginDir(dataDir, tag string) string {
+	return filepath.Join(dataDir, "plugins", "bundled", tag)
+}
+
 const (
 	maxTarball = 1 << 30   // the whole archive
 	maxBinary  = 512 << 20 // one file inside it
@@ -44,7 +53,10 @@ type Staged struct {
 	Dir    string            // <data dir>/updates/<tag>
 	Panel  string            // the new berth-panel
 	Agents map[string]string // arch → agent binary
-	Signed bool
+	// Plugins: arch → WAF plugin bundled in the archive. Empty for an archive that has none
+	// (older releases); the panel then falls back to the signed release download.
+	Plugins map[string]string
+	Signed  bool
 }
 
 // missingAssets lists what the release lacks for a control node of arch.
@@ -137,7 +149,7 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 	if err := checkSum(list, tarName, tarPath); err != nil {
 		return nil, err
 	}
-	st := &Staged{Tag: r.Tag, Dir: dir, Signed: signed, Agents: map[string]string{}}
+	st := &Staged{Tag: r.Tag, Dir: dir, Signed: signed, Agents: map[string]string{}, Plugins: map[string]string{}}
 	if err := extract(tarPath, dir, r.Tag, o.Arch); err != nil {
 		return nil, err
 	}
@@ -152,6 +164,17 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 			return nil, err
 		}
 		st.Agents[a] = p
+	}
+	for _, a := range Archs {
+		p := filepath.Join(dir, "plugins", PluginBinary(a))
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		// Same rule as the agents: what is in the archive must be what the manifest lists.
+		if err := checkSum(list, PluginBinary(a), p); err != nil {
+			return nil, err
+		}
+		st.Plugins[a] = p
 	}
 	vctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -201,8 +224,17 @@ func extract(tarPath, dir, tag, arch string) error {
 	for _, a := range Archs {
 		want[root+"/agent-binaries/"+AgentBinary(a)] = filepath.Join("agent-binaries", AgentBinary(a))
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "agent-binaries"), 0o700); err != nil {
-		return err
+	// Optional: archives from before the plugin was bundled have none.
+	optional := map[string]bool{}
+	for _, a := range Archs {
+		n := root + "/plugins/" + PluginBinary(a)
+		want[n] = filepath.Join("plugins", PluginBinary(a))
+		optional[n] = true
+	}
+	for _, d := range []string{"agent-binaries", "plugins"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			return err
+		}
 	}
 	tr := tar.NewReader(gz)
 	got := map[string]bool{}
@@ -237,7 +269,7 @@ func extract(tarPath, dir, tag, arch string) error {
 	}
 	var missing []string
 	for n := range want {
-		if !got[n] {
+		if !got[n] && !optional[n] {
 			missing = append(missing, n)
 		}
 	}

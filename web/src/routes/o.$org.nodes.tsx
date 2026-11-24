@@ -29,7 +29,7 @@ import { Badge } from '@/components/ui/badge'
 import { tabCls, tabListCls } from '@/components/ui/tabs'
 import { Button } from '@/components/ui/button'
 import { Card, Tile } from '@/components/ui/card'
-import { nodeEngineLabel } from '@/lib/node-engine'
+import { EngineBadge } from '@/components/node-engine'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Switch, Tooltip } from '@/components/ui/menu'
@@ -106,6 +106,14 @@ function NodeAddresses({ n }: { n: BerthNode }) {
     <dt className="whitespace-nowrap font-desc text-description">{t.nodes.backendIp}</dt>
     <dd className="min-w-0 break-all font-mono text-title">{n.backend_ip || '—'}</dd>
     {n.region && <><dt className="text-description">{geo.nodeRegion}</dt><dd>{n.region}</dd></>}
+    {/* Regional KV cells, deployment regions and storage placement all key on this label. */}
+    {!n.region && n.worker && <>
+      <dt className="text-description">{geo.nodeRegion}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1" data-testid={`node-no-region-${n.id}`}>
+        <Badge tone="neutral" className="h-4 px-1 text-[10px]">{t.regions.nodeNoRegion}</Badge>
+        <span className="min-w-0 font-desc text-description">{t.regions.nodeNoRegionHint}</span>
+      </dd>
+    </>}
     {(n.public_address || n.public_ip) && <>
       <dt className="whitespace-nowrap font-desc text-description">{t.nodes.publicIp}</dt>
       <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
@@ -129,6 +137,16 @@ function NodeAddresses({ n }: { n: BerthNode }) {
             </Badge>
           </Tooltip>
         )}
+      </dd>
+    </>}
+    {n.s3_gateway && <>
+      <dt className="whitespace-nowrap font-desc text-description">{t.storage.gateway.label}</dt>
+      <dd className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1" data-testid={`node-gateway-${n.id}`}>
+        <Tooltip content={t.storage.gateway.hint(n.s3_gateway.environments)}>
+          <span tabIndex={0} className="min-w-0 font-mono tabular-nums text-subtitle">{t.storage.gateway.line(n.s3_gateway.connections)}</span>
+        </Tooltip>
+        {n.s3_gateway.members_down > 0 && <Badge tone="warn" className="h-4 px-1 text-[10px]">{t.storage.gateway.down(n.s3_gateway.members_down)}</Badge>}
+        {n.s3_gateway.dial_failures > 0 && <span className="font-desc tabular-nums text-description">{t.storage.gateway.failures(n.s3_gateway.dial_failures)}</span>}
       </dd>
     </>}
     {n.ingress && n.edge_cache && <>
@@ -298,12 +316,13 @@ function NodesPage() {
                     <NodeStatusBadge status={n.status} />
                     <RoleBadges n={n} />
                     <IsolationBadge n={n} />
+                    <EngineBadge n={n} />
                     <ArchBadge n={n} />
                   </div>
                   <NodeAddresses n={n} />
                   <div>
                     <p className="font-desc text-xs text-description">
-                      {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}{nodeEngineLabel(n) && ` · ${nodeEngineLabel(n)}`}
+                      {n.cpu_milli > 0 ? resourceCPU(n.cpu_milli) : t.resources.unknown} · {n.memory_mb > 0 ? resourceMemory(n.memory_mb) : t.resources.unknown} · v{n.version}
                     </p>
                     <NodeMemoryBar node={n} onOpen={() => setMemoryOf(n)} />
                   </div>
@@ -343,6 +362,7 @@ function NodesPage() {
         cell: (c) => (
           <div className="flex flex-col items-start gap-1.5">
             <IsolationBadge n={c.row.original} />
+            <EngineBadge n={c.row.original} />
             <ArchBadge n={c.row.original} />
           </div>
         ),
@@ -359,7 +379,6 @@ function NodesPage() {
           <div className="whitespace-nowrap font-desc text-xs text-subtitle tabular-nums">
             {c.row.original.cpu_milli > 0 ? resourceCPU(c.row.original.cpu_milli) : t.resources.unknown} · {c.row.original.memory_mb > 0 ? resourceMemory(c.row.original.memory_mb) : t.resources.unknown}
             <div className="mt-0.5 font-mono text-description">v{c.row.original.version}</div>
-            {nodeEngineLabel(c.row.original) && <div className="mt-0.5 font-mono text-description">{nodeEngineLabel(c.row.original)}</div>}
             <NodeMemoryBar node={c.row.original} onOpen={() => setMemoryOf(c.row.original)} />
           </div>
         ),
@@ -722,7 +741,7 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
               <div className="flex flex-col gap-1 border-t border-border-light pt-4" data-testid="mesh-control">
                 <h3 className="text-sm font-medium text-title">{t.nodes.panel.meshTitle}</h3>
                 <p className="font-desc text-xs text-description">
-                  {state === 'known' ? t.nodes.panel.meshKnown(panel.data.mesh_control!.address) : state === 'unknown' ? t.nodes.panel.meshUnknown : t.nodes.panel.meshNone}
+                  {state === 'known' ? t.nodes.panel.meshKnown(panel.data.mesh_control!.address) : state === 'unknown' ? t.nodes.panel.meshUnknown : saved.length > 0 ? t.nodes.panel.meshNoneEndpoints : t.nodes.panel.meshNone}
                 </p>
               </div>
             )

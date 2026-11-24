@@ -209,6 +209,9 @@ var sessionOnly = map[string]bool{
 	"GET /oauth/device": true, "GET /oauth/requests/{request}": true, "POST /oauth/requests/{request}/approve": true,
 	"POST /oauth/requests/{request}/deny": true, "GET /oauth/grants": true, "DELETE /oauth/grants/{grant}": true,
 	"POST /orgs": true,
+	// Forced promotion of a PostgreSQL/MySQL replica is an emergency decision a person confirms by
+	// typing the measured loss; no CLI or MCP token reaches it (database_promote.go).
+	"GET /orgs/{org}/services/{service}/database/promotion": true, "POST /orgs/{org}/services/{service}/database/promote": true,
 	// An example card document for the settings page's iframe; nothing a CLI needs.
 	"GET /orgs/{org}/notifications/telegram-preview": true,
 	"GET /analytics/oauth/callback":                  true, "GET /integrations/jwks.json": true, "POST /integrations/evumi/enroll": true,
@@ -225,6 +228,10 @@ var sessionOnly = map[string]bool{
 	"POST /account/passkeys/begin": true, "POST /account/passkeys/finish": true, "PATCH /account/passkeys/{passkey}": true,
 	"DELETE /account/passkeys/{passkey}": true, "POST /account/sso/{provider}/link": true, "DELETE /account/sso/{provider}": true,
 	"GET /platform/sso/": true, "PUT /platform/sso/{provider}": true,
+	// Two-factor: sign-in step, account settings and the admin reset are browser-session only (twofactor.go).
+	"POST /auth/login/2fa": true, "POST /account/two-factor/totp/start": true, "POST /account/two-factor/totp/enable": true,
+	"POST /account/two-factor/disable": true, "POST /account/two-factor/recovery-codes": true,
+	"DELETE /platform/accounts/users/{user}/two-factor":     true,
 	"GET /orgs/{org}/projects/{project}/analytics/services": true, "POST /orgs/{org}/projects/{project}/analytics/services": true,
 	"DELETE /orgs/{org}/projects/{project}/analytics/services/{service}": true, "GET /orgs/{org}/projects/{project}/analytics/candidates": true,
 }

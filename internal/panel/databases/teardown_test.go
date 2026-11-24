@@ -16,8 +16,8 @@ func TestServiceDeletingRemovesLinkVariables(t *testing.T) {
 		wantGone  bool   // POSTGRES_URL removed from the app
 		wantCount int
 	}{
-		{name: "only link", wantGone: true, wantCount: 2},                                // production and the preview
-		{name: "another kind linked too", second: "redis", wantGone: true, wantCount: 2}, // REDIS_URL stays
+		{name: "only link", wantGone: true, wantCount: 4},                                // production and the preview, the URL and the read URL
+		{name: "another kind linked too", second: "redis", wantGone: true, wantCount: 4}, // REDIS_URL and REDIS_READ_URL stay
 		{name: "same kind linked too", second: "postgres", wantGone: false},              // the key is the other's now
 	}
 	for _, tc := range cases {
@@ -43,7 +43,7 @@ func TestServiceDeletingRemovesLinkVariables(t *testing.T) {
 				t.Fatalf("removed %v", removed)
 			}
 			for _, r := range removed {
-				if strings.Contains(r, "postgres://") || !strings.HasSuffix(r, "/POSTGRES_URL") {
+				if strings.Contains(r, "postgres://") || !strings.HasSuffix(r, "/POSTGRES_URL") && !strings.HasSuffix(r, "/POSTGRES_READ_URL") {
 					t.Fatalf("removed entry %q", r)
 				}
 			}
@@ -51,7 +51,10 @@ func TestServiceDeletingRemovesLinkVariables(t *testing.T) {
 			if _, ok := after["POSTGRES_URL"]; ok == tc.wantGone {
 				t.Fatalf("POSTGRES_URL present=%v, want gone=%v", ok, tc.wantGone)
 			}
-			if tc.second == "redis" && after["REDIS_URL"] != before["REDIS_URL"] {
+			if _, ok := after["POSTGRES_READ_URL"]; ok == tc.wantGone {
+				t.Fatalf("POSTGRES_READ_URL present=%v, want gone=%v: the read URL goes with the link", ok, tc.wantGone)
+			}
+			if tc.second == "redis" && (after["REDIS_URL"] != before["REDIS_URL"] || after["REDIS_READ_URL"] != before["REDIS_READ_URL"] || after["REDIS_READ_URL"] == "") {
 				t.Fatal("another database's link variable was touched")
 			}
 			if links, _ := f.os.ServiceLinks(ctx, db.ID); len(links) != 0 {

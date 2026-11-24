@@ -210,8 +210,50 @@ func CredentialsFromEnv(kind string, env map[string]string) (Credentials, bool) 
 // libSQL's URL carries no credentials (the token is LIBSQL_AUTH_TOKEN) and is http://: the
 // server has no TLS, and the official clients read libsql:// as TLS (https/wss) unless ?tls=0
 // is added, while http:// (Hrana over HTTP) works as is (checked with @libsql/client 0.18).
+//
+// MongoDB names its replica set: mongosh (and any client that treats one seed without it as a
+// direct connection) otherwise talks to whichever member the slug resolves to, often a
+// secondary ("not primary"); with it, every client discovers the set and follows the primary.
 func URL(kind, host string, c Credentials) string {
-	return URLAt(kind, host, kinds[kind].Port, c)
+	return InternalURL(kind, host, kinds[kind].Port, c)
+}
+
+// MongoReplicaSet is the replica set every MongoDB member runs (mongoMemberScript).
+const MongoReplicaSet = "rs0"
+
+// RunsAsReplicaSet reports whether db's MongoDB in env is (or will be, on its first deployment)
+// a replica-set member. A legacy container from before replication (running, no member rows
+// yet) is a standalone mongod until a deployment migrates it, and it rejects clients that name
+// the set, so URLs written meanwhile must not. True for every other kind (nothing to name).
+func RunsAsReplicaSet(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (bool, error) {
+	if db.Source.DatabaseKind != "mongodb" {
+		return true, nil
+	}
+	ms, err := os.DBMembers(ctx, db.ID, envID)
+	if err != nil || len(ms) > 0 {
+		return err == nil, err
+	}
+	insts, err := os.ServiceInstances(ctx, db.ID, envID)
+	if err != nil {
+		return false, err
+	}
+	for _, in := range insts {
+		if in.State == core.InstanceStarting || in.State == core.InstanceHealthy || in.State == core.InstanceDraining {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// InternalURL is URLAt on the database's own environment network, where every member's alias
+// resolves: for MongoDB it names the replica set (see URL). Not for a gateway or an external
+// address, where the members cannot be reached by name.
+func InternalURL(kind, host string, port int, c Credentials) string {
+	u := URLAt(kind, host, port, c)
+	if kind == "mongodb" {
+		u += "&replicaSet=" + MongoReplicaSet
+	}
+	return u
 }
 
 // URLAt is URL for an explicit host and port (the external address, or a database whose
@@ -251,8 +293,30 @@ func redisURLAt(host string, port int, c Credentials) string {
 // LinkVariables are the variables a service linked to the database receives. prefix is "" for
 // an ordinary link (unchanged: only the kind's <KIND>_URL key, and libSQL's token); see
 // PrefixedLinkVariables for a template's bound-existing-database link.
+//
+// host is on the database's own environment network, so a MongoDB URL names the replica set
+// (InternalURL).
 func LinkVariables(kind, prefix, host string, c Credentials) map[string]string {
-	return PrefixedLinkVariables(kind, prefix, host, kinds[kind].Port, c)
+	return LinkVariablesFor(kind, prefix, host, c, true)
+}
+
+// LinkVariablesFor is LinkVariables for a database that may not run as a replica set yet
+// (RunsAsReplicaSet): a standalone MongoDB gets the URL without the set's name.
+func LinkVariablesFor(kind, prefix, host string, c Credentials, replicaSet bool) map[string]string {
+	vals := PrefixedLinkVariables(kind, prefix, host, kinds[kind].Port, c)
+	if prefix == "" && ReadURLKey(kind) != "" {
+		// On the database's own network the read entry is a route of its own; every other
+		// address (a gateway, a bound database) only has the primary's.
+		vals[ReadURLKey(kind)] = ReadURLAt(kind, host, kinds[kind].Port, c)
+	}
+	if kind == "mongodb" && replicaSet {
+		u := InternalURL(kind, host, kinds[kind].Port, c)
+		vals[kinds[kind].URLKey] = u
+		if prefix != "" {
+			vals[prefix+"_URL"] = u
+		}
+	}
+	return vals
 }
 
 // PrefixedLinkVariables is LinkVariables for an explicit port (a shared preview's gateway port,
@@ -270,6 +334,9 @@ func PrefixedLinkVariables(kind, prefix, host string, port int, c Credentials) m
 		u = redisURLAt(host, port, c)
 	}
 	vals := map[string]string{kinds[kind].URLKey: u}
+	if k := ReadURLKey(kind); k != "" {
+		vals[k] = u // no read route here: reads use the address this link has (LinkVariables narrows it)
+	}
 	if kind == "libsql" {
 		vals[LibSQLTokenKey] = c.Password
 	}
@@ -291,6 +358,9 @@ func PrefixedLinkVariables(kind, prefix, host string, port int, c Credentials) m
 // LinkKeys are the keys LinkVariables(kind, prefix, ...) can set.
 func LinkKeys(kind, prefix string) []string {
 	keys := []string{kinds[kind].URLKey}
+	if k := ReadURLKey(kind); k != "" {
+		keys = append(keys, k)
+	}
 	if kind == "libsql" {
 		keys = append(keys, LibSQLTokenKey)
 	}
@@ -597,7 +667,10 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 				if err != nil {
 					return err
 				}
-				vals := LinkVariables(svc.Source.DatabaseKind, "", host, creds[e.ID])
+				vals, err := m.linkVars(ctx, os, svc, &e, host, creds[e.ID])
+				if err != nil {
+					return err
+				}
 				if shared != nil && prPreview(&e) {
 					vals = SharedLinkVariables(svc.Source.DatabaseKind, "", GatewayHost(svc.ID, scope.ID), shared.GatewayPort, creds[scope.ID])
 				}
@@ -608,6 +681,16 @@ func (m *Manager) Create(ctx context.Context, st store.Store, orgID string, svc 
 		}
 		return nil
 	})
+}
+
+// linkVars are the link variables of db at host in env (LinkVariablesFor with the database's
+// current replica-set state).
+func (m *Manager) linkVars(ctx context.Context, os store.OrgStore, db *core.Service, env *core.Environment, host string, c Credentials) (map[string]string, error) {
+	rs, err := RunsAsReplicaSet(ctx, os, db, env.ID)
+	if err != nil {
+		return nil, err
+	}
+	return LinkVariablesFor(db.Source.DatabaseKind, "", host, c, rs), nil
 }
 
 // provision stores freshly generated credentials of db in env: its variables and, for libSQL,
@@ -1114,7 +1197,10 @@ func (m *Manager) PrepareDeploy(ctx context.Context, os store.OrgStore, svc *cor
 		if db.Platform == core.PlatformD2 && env.Kind == core.EnvPreview {
 			host = "berth-d2-gateway.invalid"
 		}
-		all := LinkVariables(kind, "", host, c)
+		all, err := m.linkVars(ctx, os, db, env, host, c)
+		if err != nil {
+			return err
+		}
 		if host == "berth-d2-gateway.invalid" {
 			all["LIBSQL_URL"] = "http://berth-d2-gateway.invalid/v1/d2"
 		}

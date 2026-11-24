@@ -23,6 +23,8 @@ export type GitHubReturn =
 
 export interface GitHubReturnSearch {
   github?: 'connected' | 'updated' | 'requested' | 'error'
+  /** The GitHub App creation (manifest flow) came back here. */
+  github_app?: 'created' | 'error'
   reason?: string
 }
 
@@ -31,6 +33,7 @@ export function githubReturnSearch(s: Record<string, unknown>): GitHubReturnSear
   const g = s.github
   return {
     ...(g === 'connected' || g === 'updated' || g === 'requested' || g === 'error' ? { github: g } : {}),
+    ...(s.github_app === 'created' || s.github_app === 'error' ? { github_app: s.github_app } : {}),
     ...(typeof s.reason === 'string' && s.reason ? { reason: s.reason.slice(0, 64) } : {}),
   }
 }

@@ -69,6 +69,18 @@ func (m *Manager) Bind(ctx context.Context, org, project, env string, in Binding
 		_ = c.Revoke(context.WithoutCancel(ctx), r.User, r.Policy, cred.AccessKey)
 		return nil, err
 	}
+	if hasReadStandby(d) {
+		// Read standbys exist: the application starts with its read key on the primary.
+		key, err := m.grantRead(ctx, org, d, &r, c, d.ServiceID)
+		if err != nil {
+			_ = m.revokeBinding(context.WithoutCancel(ctx), org, c, &r)
+			return nil, err
+		}
+		r.ReadKey = &key
+		if m.verifyReadKey(ctx, os, d, &r, d.ServiceID, key) == nil {
+			r.setReadVerified(d.ServiceID, true)
+		}
+	}
 	d.Bindings = append(d.Bindings, r)
 	if err = m.save(ctx, os, p.ID, d); err != nil {
 		_ = c.Revoke(context.WithoutCancel(ctx), r.User, r.Policy, cred.AccessKey)
@@ -77,6 +89,7 @@ func (m *Manager) Bind(ctx context.Context, org, project, env string, in Binding
 	if err = m.ensureDomain(ctx, org, os, p, e, d); err != nil {
 		return nil, err
 	}
+	m.pushEnv(org, e.ID) // the environment gets its gateway
 	return &r.Binding, nil
 }
 func (m *Manager) Unbind(ctx context.Context, org, project, env, id string) error {
@@ -102,15 +115,15 @@ func (m *Manager) Unbind(ctx context.Context, org, project, env, id string) erro
 		if err != nil {
 			return err
 		}
-		cred, err := m.open(ctx, org, r.Secret)
-		if err != nil {
+		if err = m.revokeBinding(ctx, org, c, r); err != nil {
 			return err
 		}
-		if err = c.Revoke(ctx, r.User, r.Policy, cred.AccessKey); err != nil {
-			return upstreamError(err)
-		}
 		r.Status = "revoked"
-		return m.save(ctx, os, p.ID, d)
+		if err := m.save(ctx, os, p.ID, d); err != nil {
+			return err
+		}
+		m.pushEnv(org, e.ID) // and loses it with the last binding
+		return nil
 	}
 	return core.ErrNotFound
 }
@@ -143,7 +156,7 @@ func (a Agents) Send(ctx context.Context, node string, cmd *agentpb.PanelMessage
 		}
 		if v != nil {
 			cmd = proto.Clone(cmd).(*agentpb.PanelMessage)
-			cmd.Cmd = &agentpb.PanelMessage_Run{Run: v}
+			cmd.Cmd = &agentpb.PanelMessage_Run{Run: a.Manager.withInternalEndpoint(node, v)}
 		}
 	}
 	if j := cmd.GetRunJob(); j != nil && j.GetContainer() != nil {
@@ -153,7 +166,7 @@ func (a Agents) Send(ctx context.Context, node string, cmd *agentpb.PanelMessage
 		}
 		if v != nil {
 			cmd = proto.Clone(cmd).(*agentpb.PanelMessage)
-			cmd.GetRunJob().Container = v
+			cmd.GetRunJob().Container = a.Manager.withInternalEndpoint(node, v)
 		}
 	}
 	return a.Inner.Send(ctx, node, cmd)
@@ -197,8 +210,19 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 	}
 	var c credential
 	admin := false
-	if svcID == d.ServiceID && d.Mode == "managed" && e.ID == d.SourceEnvironmentID {
-		c, err = m.open(ctx, org, d.Admin)
+	// The cluster a migration builds and the archive a switch left are storage setups of their
+	// own, with their own keys; src is the one the service belongs to.
+	src := d
+	if !ownsService(d, svcID) {
+		for _, side := range d.sideDocs() {
+			if ownsService(side, svcID) {
+				src = side
+				break
+			}
+		}
+	}
+	if svcID == src.ServiceID && src.Mode == "managed" && e.ID == d.SourceEnvironmentID {
+		c, err = m.open(ctx, org, src.Admin)
 		admin = true
 	}
 	for _, r := range d.Replicas {
@@ -207,9 +231,17 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 			admin = true
 		}
 	}
-	for _, s := range d.Standbys {
+	for _, s := range src.Standbys {
 		if s.ServiceID == svcID && d.Mode == "managed" && e.ID == d.SourceEnvironmentID {
 			c, err = m.open(ctx, org, s.Admin)
+			admin = true
+		}
+	}
+	// A cluster member runs with the cluster's one administrator key and its cluster settings.
+	var member *memberRecord
+	if src.Cluster != nil && d.Mode == "managed" && e.ID == d.SourceEnvironmentID {
+		if member = src.Cluster.member(svcID); member != nil {
+			c, err = m.open(ctx, org, src.Admin)
 			admin = true
 		}
 	}
@@ -221,13 +253,29 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		if v.Env == nil {
 			v.Env = map[string]string{}
 		}
-		if svcID == d.ServiceID && len(d.Standbys) > 0 {
-			peers, redact, err := m.peerEnv(ctx, os, d)
+		if svcID == src.ServiceID && len(src.Standbys) > 0 {
+			peers, redact, err := m.peerEnv(ctx, os, src)
 			if err != nil {
 				return nil, err
 			}
 			maps.Copy(v.Env, peers)
 			v.Redact = append(v.Redact, redact...)
+		}
+		if member != nil {
+			env, redact, err := m.clusterEnv(ctx, os, src, member)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(v.Env, env)
+			v.Redact = append(v.Redact, redact...)
+			// The service keeps the script it was created with; this panel's script must run, or a
+			// member formed by an older panel ignores settings it now passes (peer_apis). The
+			// image's entrypoint is vaults3 itself, which would take the script as ignored
+			// arguments and start from the default config, so the command replaces it.
+			if len(v.Command) == 4 && v.Command[3] == core.StorageClusterArg {
+				v.Command = ClusterMemberCommand()
+				v.ExecCommand = true
+			}
 		}
 		v.Env["VAULTS3_ACCESS_KEY"] = c.AccessKey
 		v.Env["VAULTS3_SECRET_KEY"] = c.SecretKey
@@ -273,6 +321,16 @@ func (m *Manager) PrepareRun(ctx context.Context, run *agentpb.RunContainer) (*a
 		}
 		maps.Copy(v.Env, map[string]string{"BERTH_S3_BINDING_ID": r.ID, "BERTH_S3_PERMISSION": r.Permission, "BERTH_S3_ENDPOINT": "https://" + host, "BERTH_S3_REGION": Region, "BERTH_S3_BUCKET": b.Name, "BERTH_S3_ACCESS_KEY_ID": c.AccessKey, "BERTH_S3_SECRET_ACCESS_KEY": c.SecretKey, "BERTH_S3_FORCE_PATH_STYLE": "true"})
 		v.Redact = append(v.Redact, c.AccessKey, c.SecretKey)
+		if r.ReadKey != nil && r.readVerified(d.ServiceID) {
+			// The read credential, with the public address as its endpoint; a node whose agent
+			// runs the gateway replaces the address (withInternalEndpoint).
+			rc, err := m.open(ctx, org, *r.ReadKey)
+			if err != nil {
+				return nil, err
+			}
+			maps.Copy(v.Env, map[string]string{core.EnvS3ReadEndpoint: "https://" + host, core.EnvS3ReadAccessKeyID: rc.AccessKey, core.EnvS3ReadSecretAccessKey: rc.SecretKey})
+			v.Redact = append(v.Redact, rc.AccessKey, rc.SecretKey)
+		}
 		if svc.DuckDB != nil && svc.DuckDB.Storage == core.DuckDBStorageR2 {
 			// Bucket scope may be shared across previews, while each deployment keeps its own data prefix.
 			deploymentEnv, err := os.Environment(ctx, envID)

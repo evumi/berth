@@ -21,8 +21,8 @@ import (
 //     flow counts only in-region members against `replicas`, never replaces or restarts an
 //     outside replica, never starts a proxy on an outside node, switches an outside primary
 //     over to an in-region replica, and finally removes the outside members (evacuate);
-//   - engines that cannot do that (MongoDB, libSQL/D2), an external-access port pinned outside,
-//     or a member count above databases.MaxMembers fail before anything changes.
+//   - an external-access port pinned outside, or a member count above databases.MaxMembers,
+//     fail before anything changes.
 //
 // An outside primary is still restarted in place where the flow must bring the serving copy
 // back (recovering a stopped primary, an aborted switchover, a single copy becoming member 0):
@@ -30,6 +30,71 @@ import (
 
 // regions is the service's deployment region list (empty: Auto).
 func (c *cluster) regions() []string { return c.r.svc.DeploymentRegions }
+
+// preferredRegion is the region the primary belongs in: the first entry of the deployment
+// regions ("": Auto, no preference). The list's order is the only setting: it already decides
+// which region a new member goes to first.
+func (c *cluster) preferredRegion() string {
+	if rs := c.regions(); len(rs) > 0 {
+		return rs[0]
+	}
+	return ""
+}
+
+// inPreferred reports whether member o runs in the preferred region.
+func (c *cluster) inPreferred(o int) bool {
+	m, pref := c.members[o], c.preferredRegion()
+	if m == nil || pref == "" {
+		return false
+	}
+	n, ok := c.nodes[m.NodeID]
+	return ok && n.Region == pref
+}
+
+// preferenceNote tells the event log why member to was chosen when that was the preference.
+func (c *cluster) preferenceNote(to int) string {
+	if c.inPreferred(to) {
+		return " in the preferred region " + c.preferredRegion()
+	}
+	return ""
+}
+
+// returnToPreferred moves a primary that is in the deployment regions but not in the preferred
+// one back by a planned switchover, once a replica of this version in the preferred region
+// streams from it. It runs after the rolling update, so a database with a single member in the
+// preferred region (which has nobody to switch to there while it is the primary) ends the
+// deployment in it too, and a failover that promoted a member elsewhere is undone by the next
+// deployment. A primary outside the regions is evacuate's business. Nothing here trades safety
+// for the preference: the target is a ready replica, and without one the primary stays.
+//
+// The move is optional, so a switchover that fails and leaves the primary where it was does not
+// fail an otherwise healthy deployment: the event says why, and the next deployment tries again.
+// A failure after the primary changed (recreating the old primary) is a real one.
+func (c *cluster) returnToPreferred(ctx context.Context) error {
+	if c.kind == "mongodb" && c.preferredRegion() != "" {
+		_, _ = c.reconcileMongoPrimary(ctx) // an election since the switchover decides who is primary
+	}
+	pref, p := c.preferredRegion(), c.primary()
+	if pref == "" || c.keep || len(c.members) < 2 || p < 0 || c.outside(p) || c.inPreferred(p) {
+		return nil
+	}
+	to, err := c.readyReplica(ctx, true)
+	if err != nil {
+		for o := range c.members {
+			if c.inPreferred(o) && !c.outside(o) {
+				c.r.event(ctx, "", fmt.Sprintf("The primary (member %d) stays outside the preferred region %s: no replica there runs this version and streams from it. A later deployment moves it.", p, pref))
+				break
+			}
+		}
+		return nil
+	}
+	err = c.switchPrimary(ctx, p, to, " back to the preferred region "+pref)
+	if err != nil && c.primary() == p && ctx.Err() == nil {
+		c.r.event(ctx, "", fmt.Sprintf("The primary (member %d) stays in its region instead of returning to the preferred region %s: %s. A later deployment moves it.", p, pref, c.r.red.String(err.Error())))
+		return nil
+	}
+	return err
+}
 
 // nodeInRegions: node may hold members under the deployment regions. A node whose record was
 // not loaded never counts as in-region, and a node being taken offline never does: its members
@@ -178,15 +243,18 @@ func (c *cluster) checkRegions(ctx context.Context, legacy []*core.Instance, wan
 	if outside == 0 {
 		return nil
 	}
+	if c.libsqlFailedOver(ctx) {
+		// A failover moved the primary and queued this deployment to restart it as the primary.
+		// Failing here (the member limit, no capacity in the regions) would leave the promoted
+		// member a replica of a lost primary, so no writes: the members restart where they are,
+		// and the next deployment moves them into the regions. Nothing else runs next to the
+		// failover, so a move cannot race it into two primaries.
+		c.keep = true
+		r.event(ctx, "", fmt.Sprintf("Warning: %s %s outside the deployment regions %s. A failover moved the primary, so this deployment restarts the members where they are; the next deployment moves them into the regions by replication.",
+			strings.Join(where, ", "), isAre(outside), list))
+		return nil
+	}
 	if !databases.RegionMovable(r.svc) {
-		if c.libsqlFailedOver(ctx) {
-			// Failing here would leave the promoted member a replica of a lost primary, so no
-			// writes: the members restart where they are, and only new members follow the list.
-			c.keep = true
-			r.event(ctx, "", fmt.Sprintf("Warning: %s %s outside the deployment regions %s. A failover moved the primary, so this deployment restarts the members where they are; a %s database cannot move its members by replication (data migration required).",
-				strings.Join(where, ", "), isAre(outside), list, engineName(c.kind)))
-			return nil
-		}
 		return fmt.Errorf("%s: %s outside the deployment regions %s, and a %s database cannot move its members by replication; data migration required, so nothing was changed: select the region(s) its members are in: %w: %w",
 			strings.Join(where, ", "), isAre(outside), list, engineName(c.kind), scheduler.ErrOutsideRegions, scheduler.ErrNoNode)
 	}
@@ -275,7 +343,13 @@ func (c *cluster) evacuate(ctx context.Context) error {
 		return nil
 	}
 	r := c.r
-	if c.outside(c.primary()) {
+	if c.kind == "mongodb" {
+		_, _ = c.reconcileMongoPrimary(ctx) // an election since the switchover decides who is primary
+	}
+	if p := c.primary(); c.outside(p) {
+		if c.switched && p != c.switchedTo {
+			return fmt.Errorf("an election made member %d, which runs outside the deployment regions, the primary after the switchover, so the members there were not removed; it keeps serving where it is, and a later deployment continues the move", p)
+		}
 		return errOutsidePrimary
 	}
 	for _, o := range gone {
@@ -361,13 +435,29 @@ func (o *Orchestrator) nodeInRegions(ctx context.Context, svc *core.Service, nod
 	return err == nil && core.InRegions(n.Region, svc.DeploymentRegions)
 }
 
+// promotionRank is how well a node's region suits a new primary: 2 in the preferred region (the
+// first deployment region), 1 in another deployment region, 0 outside them. Auto ranks every
+// node 1.
+func (o *Orchestrator) promotionRank(ctx context.Context, svc *core.Service, nodeID string) int {
+	if !o.nodeInRegions(ctx, svc, nodeID) {
+		return 0
+	}
+	if len(svc.DeploymentRegions) > 0 {
+		if n, err := o.store.System().Node(ctx, nodeID); err == nil && n.Region == svc.DeploymentRegions[0] {
+			return 2
+		}
+	}
+	return 1
+}
+
 // betterPromotion orders failover candidates: the most advanced replica first, so a failover
 // never drops writes another replica already has (its followers resync from the new primary
-// and would discard them). The deployment regions only break ties; the next deployment moves
-// an outside primary into the regions by a switchover, which loses nothing.
-func betterPromotion(in bool, pos uint64, curIn bool, curPos uint64) bool {
+// and would discard them). The regions only break ties (rank: promotionRank): the preferred
+// region, then any deployment region, then the lowest ordinal; the next deployment moves a
+// primary that is not in the preferred region back by a switchover, which loses nothing.
+func betterPromotion(rank int, pos uint64, curRank int, curPos uint64) bool {
 	if pos != curPos {
 		return pos > curPos
 	}
-	return in && !curIn
+	return rank > curRank
 }

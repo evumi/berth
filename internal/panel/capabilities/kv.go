@@ -55,8 +55,10 @@ type KVValue struct {
 	TTLSeconds int64  `json:"ttl_seconds"`
 }
 
-// kvTarget checks the environment (and that kv is on for its project) and finds the Valkey.
-func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID string) (*target, string, error) {
+// kvTarget checks the environment (and that kv is on for its project) and finds the Valkey cell
+// in region ("" or the home region: the home cell). A preview with its own ACL user exists in
+// the home cell only.
+func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID, region string) (*target, string, error) {
 	os := m.Store.Org(orgID)
 	env, err := capabilityscope.Resolve(ctx, os, projectID, envID)
 	if err != nil {
@@ -83,10 +85,18 @@ func (m *Manager) kvTarget(ctx context.Context, orgID, projectID, envID string) 
 	if err != nil {
 		return nil, "", err
 	}
-	if pv.Status != store.ValkeyReady {
+	c, err := m.cellOf(ctx, os, pv, region)
+	if err != nil {
+		return nil, "", err
+	}
+	if !c.Home && env.Kind == core.EnvPreview {
+		return nil, "", &Error{Status: http.StatusUnprocessableEntity, Code: "invalid", Field: "region",
+			Message: "a preview environment uses the home region's KV store only"}
+	}
+	if c.Status != store.ValkeyReady {
 		return nil, "", ErrNotReady
 	}
-	t, err := m.target(ctx, os, pv)
+	t, err := m.target(ctx, os, c.ProjectValkey)
 	if err != nil {
 		return nil, "", err
 	}
@@ -117,8 +127,11 @@ func globEscape(s string) string {
 	return b.String()
 }
 
+// The region of each call picks the cell ("" is the home cell); a project that is not regional
+// has the home cell only.
+
 // KVList returns a page of the environment's keys that start with prefix (values are not read).
-func (m *Manager) KVList(ctx context.Context, orgID, projectID, envID, prefix, cursor string, limit int) (*KVPage, error) {
+func (m *Manager) KVList(ctx context.Context, orgID, projectID, envID, region, prefix, cursor string, limit int) (*KVPage, error) {
 	if len(prefix) > MaxKeyBytes {
 		return nil, &Error{Status: http.StatusUnprocessableEntity, Code: "invalid", Message: "prefix is too long"}
 	}
@@ -131,7 +144,7 @@ func (m *Manager) KVList(ctx context.Context, orgID, projectID, envID, prefix, c
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID)
+	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID, region)
 	if err != nil {
 		return nil, err
 	}
@@ -200,11 +213,11 @@ func wrongType(typ string) error {
 }
 
 // KVGet returns a string value (other types: 409 conflict naming the type).
-func (m *Manager) KVGet(ctx context.Context, orgID, projectID, envID, key string) (*KVValue, error) {
+func (m *Manager) KVGet(ctx context.Context, orgID, projectID, envID, region, key string) (*KVValue, error) {
 	if err := checkKey(key); err != nil {
 		return nil, err
 	}
-	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID)
+	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID, region)
 	if err != nil {
 		return nil, err
 	}
@@ -242,14 +255,14 @@ func (m *Manager) KVGet(ctx context.Context, orgID, projectID, envID, key string
 }
 
 // KVPut sets a string value; ttl 0 means no expiry. A key of another type is 409 conflict.
-func (m *Manager) KVPut(ctx context.Context, orgID, projectID, envID, key string, value []byte, ttlSeconds int) error {
+func (m *Manager) KVPut(ctx context.Context, orgID, projectID, envID, region, key string, value []byte, ttlSeconds int) error {
 	if err := checkKey(key); err != nil {
 		return err
 	}
 	if len(value) > MaxValueBytes {
 		return &Error{Status: http.StatusUnprocessableEntity, Code: "too_large", Message: "values are at most 1 MiB"}
 	}
-	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID)
+	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID, region)
 	if err != nil {
 		return err
 	}
@@ -280,11 +293,11 @@ func (m *Manager) KVPut(ctx context.Context, orgID, projectID, envID, key string
 }
 
 // KVDelete removes a key (any type); not_found when it does not exist.
-func (m *Manager) KVDelete(ctx context.Context, orgID, projectID, envID, key string) error {
+func (m *Manager) KVDelete(ctx context.Context, orgID, projectID, envID, region, key string) error {
 	if err := checkKey(key); err != nil {
 		return err
 	}
-	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID)
+	t, envPrefix, err := m.kvTarget(ctx, orgID, projectID, envID, region)
 	if err != nil {
 		return err
 	}

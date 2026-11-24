@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -50,9 +51,12 @@ type Manager struct {
 	client                                                    *wafwire.Client
 	status                                                    core.WAFPluginStatus
 	events                                                    []core.WAFEvent
+	eventBase                                                 int64              // sequence number of events[0]; see eventKey
+	eventSeq                                                  map[eventKey]int64 // newest queued event of a key, by sequence number
 	wake                                                      chan struct{}
 	done                                                      chan struct{}
 	inspections, timeouts, failures, dropped, blocked, logged atomic.Uint64
+	merged                                                    atomic.Uint64         // events folded into a queued one (eventKey)
 	blocks                                                    blockWindow           // blocks per hour for Status.Blocked24h
 	runningCPU                                                atomic.Int32          // CPU limit of the currently running process, 0 when not running
 	runningMemoryMB                                           atomic.Int32          // memory budget of the currently running process, 0 when not running
@@ -168,7 +172,7 @@ func (m *Manager) stateMark() uint64 {
 	m.mu.Lock()
 	queued := uint64(len(m.events))
 	m.mu.Unlock()
-	return m.inspections.Load() + m.timeouts.Load() + m.failures.Load() + m.dropped.Load() + m.blocked.Load()<<20 + m.logged.Load()<<10 + queued<<40 + m.drained.Load()<<50
+	return m.inspections.Load() + m.timeouts.Load() + m.failures.Load() + m.dropped.Load() + m.merged.Load() + m.blocked.Load()<<20 + m.logged.Load()<<10 + queued<<40 + m.drained.Load()<<50
 }
 
 // saveState writes the state when it changed since the last save (every few seconds while
@@ -258,8 +262,12 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	if len(ps) > wafwire.MaxProfiles {
 		return errors.New("too many WAF profiles")
 	}
-	for _, p := range ps {
-		if err := p.Validate(); err != nil {
+	// Custom rules are the edge's business; the engine's profiles carry none, so editing a rule
+	// never makes the engine see a different profile.
+	ps = slices.Clone(ps)
+	for i := range ps {
+		ps[i].Rules = nil
+		if err := ps[i].Validate(); err != nil {
 			return err
 		}
 	}
@@ -293,12 +301,28 @@ func (m *Manager) Configure(ctx context.Context, ps []core.WAFProfile) error {
 	}
 	return nil
 }
+
+// errRulesOnly is Inspect's answer on a node that was given no plugin. The edge treats it like
+// any unavailable engine (the profile's failure policy decides), but it is not a failure of
+// anything: the engine was never installed, and custom rules are judged by the edge itself.
+var errRulesOnly = errors.New("WAF engine not installed (custom rules only)")
+
+// rulesOnly reports that the node has no engine and is not expected to: the panel never gave it
+// a plugin (none bundled, no signed release) or turned it off. m.mu is held.
+func (m *Manager) rulesOnly() bool { return m.desired == nil || !m.desired.Enabled }
+
 func (m *Manager) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdict, error) {
-	m.inspections.Add(1)
 	m.mu.Lock()
 	c := m.client
+	rulesOnly := c == nil && m.rulesOnly()
 	m.mu.Unlock()
 	var v wafwire.Verdict
+	if rulesOnly {
+		// Neither an inspection nor a failure: counting every request here made a healthy
+		// rules-only node look as if its engine failed all of them.
+		return v, errRulesOnly
+	}
+	m.inspections.Add(1)
 	if c == nil {
 		m.failures.Add(1)
 		return v, errors.New("WAF plugin unavailable")
@@ -325,13 +349,66 @@ func (m *Manager) Inspect(ctx context.Context, r wafwire.Request) (wafwire.Verdi
 	}
 	return v, nil
 }
+
+// CountRuleHit adds a hit the edge judged itself (a custom rule) to the node's totals.
+func (m *Manager) CountRuleHit(action string) {
+	switch action {
+	case "block":
+		m.blocked.Add(1)
+		m.blocks.add(time.Now())
+	case "log":
+		m.logged.Add(1)
+	}
+}
+
+// eventMergeWindow is how long a queued event keeps absorbing the same hit: a scanner sending
+// hundreds of requests a second becomes one event per window with a count, instead of filling
+// the node queue (maxQueuedEvents) and the organisation's retained events.
+const eventMergeWindow = 10 * time.Second
+
+// eventKey is what makes two events the same hit: the same rules, from the same client, to the
+// same host, with the same outcome.
+type eventKey struct {
+	org, env, service, host, client, action, rules string
+}
+
+func keyOf(e *core.WAFEvent) eventKey {
+	var rules []byte
+	for i, x := range e.Matches {
+		if i > 0 {
+			rules = append(rules, ',')
+		}
+		rules = strconv.AppendInt(rules, int64(x.RuleID), 10)
+	}
+	return eventKey{e.OrgID, e.EnvironmentID, e.ServiceID, e.Host, e.ClientIP, e.Action, string(rules)}
+}
+
+// Event queues an event for the panel, folding it into the queued one of the same key when
+// that one is at most eventMergeWindow older. Only events still waiting on the node are
+// merged: the panel never sees an event change after it has been handed over. A merged event
+// needs no queue room, so a burst is neither dropped nor counted as dropped.
 func (m *Manager) Event(e core.WAFEvent) {
+	k := keyOf(&e)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if seq, ok := m.eventSeq[k]; ok {
+		if i := seq - m.eventBase; i >= 0 && i < int64(len(m.events)) {
+			q := &m.events[i]
+			if d := e.At.Sub(q.At); d < eventMergeWindow && d > -eventMergeWindow {
+				q.Count = max(q.Count, 1) + max(e.Count, 1)
+				m.merged.Add(1)
+				return
+			}
+		}
+	}
 	if len(m.events) >= maxQueuedEvents {
 		m.dropped.Add(1)
 		return
 	}
+	if m.eventSeq == nil {
+		m.eventSeq = map[eventKey]int64{}
+	}
+	m.eventSeq[k] = m.eventBase + int64(len(m.events))
 	m.events = append(m.events, e)
 }
 
@@ -349,6 +426,9 @@ func (m *Manager) Requeue(events []core.WAFEvent) {
 		m.dropped.Add(uint64(len(events) - max(room, 0)))
 		events = events[:max(room, 0)]
 	}
+	// The queued events move up by len(events); their sequence numbers stay valid by moving
+	// the base down. The put-back events are not merge targets: they are the oldest.
+	m.eventBase -= int64(len(events))
 	m.events = append(append([]core.WAFEvent{}, events...), m.events...)
 }
 
@@ -364,7 +444,14 @@ func (m *Manager) Events() []core.WAFEvent {
 	defer m.mu.Unlock()
 	n := min(len(m.events), eventDrainBatch)
 	out := append([]core.WAFEvent(nil), m.events[:n]...)
+	for i := range out {
+		k := keyOf(&out[i])
+		if m.eventSeq[k] == m.eventBase+int64(i) {
+			delete(m.eventSeq, k)
+		}
+	}
 	m.events = m.events[n:]
+	m.eventBase += int64(n)
 	m.drained.Add(uint64(n))
 	return out
 }
@@ -372,6 +459,11 @@ func (m *Manager) Status() core.WAFPluginStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.status
+	// Profiles are only pushed while the platform WAF is on: a node holding some but no engine
+	// enforces custom rules and nothing else.
+	if s.State == "disabled" && len(m.profiles) > 0 {
+		s.State = core.WAFStateRulesOnly
+	}
 	s.Inspections = m.inspections.Load()
 	s.Timeouts = m.timeouts.Load()
 	s.Failures = m.failures.Load()
@@ -712,6 +804,12 @@ func (m *Manager) InspectResponse(ctx context.Context, r wafwire.Response) (wafw
 	m.mu.Unlock()
 	var v wafwire.Verdict
 	if c == nil {
+		m.mu.Lock()
+		rulesOnly := m.rulesOnly()
+		m.mu.Unlock()
+		if rulesOnly {
+			return v, errRulesOnly
+		}
 		m.failures.Add(1)
 		return v, errors.New("WAF unavailable")
 	}

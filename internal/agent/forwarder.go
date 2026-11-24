@@ -63,6 +63,9 @@ type dataplaneSup struct {
 
 var dpSup atomic.Pointer[dataplaneSup]
 
+// geteuid is the effective user id (tests swap it).
+var geteuid = os.Geteuid
+
 // forwarderHostPrefixes lists the host's networks the VIP range must not overlap (tests swap it).
 var forwarderHostPrefixes = hostPrefixes
 
@@ -85,15 +88,6 @@ func newForwarder(ctx context.Context, cfg Config) (*eastwest.Forward, func(), s
 		clearDataplane(ctx, socket, log)
 		closeInherited(log)
 		return nil, nil, "disabled (--forwarder off)", nil
-	}
-	if !cfg.Engine.EngineKind().EmbeddedDNS() {
-		// The forwarder's DNS listens on each bridge gateway's port 53 and expects the engine's
-		// resolver at 127.0.0.11 to answer aliases and forward the rest to it. Podman's
-		// aardvark-dns owns <gateway>:53 instead, so until the forwarder's DNS answers aliases
-		// itself, Podman nodes stay on HAProxy envproxies and aardvark-dns.
-		clearDataplane(ctx, socket, log)
-		closeInherited(log)
-		return nil, nil, "not available on Podman yet: aardvark-dns owns the bridge gateways' DNS port", nil
 	}
 	rngText := cfg.VIPRange
 	if rngText == "" {
@@ -194,9 +188,71 @@ func newForwarder(ctx context.Context, cfg Config) (*eastwest.Forward, func(), s
 		// The listeners bind ports of their own; one a host service holds on the wildcard
 		// address is skipped.
 		HostListeners: eastwest.ProcListeners,
+		// Podman's aardvark-dns owns the bridge gateways' port 53: the DNS gets addresses of
+		// its own there.
+		EngineDNS: !cfg.Engine.EngineKind().EmbeddedDNS(), LinkName: vip.DefaultLinkName,
 	}
 	// Stopping the agent leaves the dataplane and everything it serves running.
 	return f, func() { cancel(); client.Close() }, "", nil
+}
+
+// newIngressDataplane serves database external ingress listeners (ARCHITECTURE §14) on a Podman
+// node whose forwarder is off (it is on by default there: ARCHITECTURE §11 "Podman nodes").
+// A listener needs only the dataplane's external TLS routes, which listen on the host's
+// addresses, and the allowlist rules the isolator writes into INPUT: no virtual IPs, no DNS, no
+// route bound to a bridge. So the dataplane is started and connected as the forwarder
+// does, but only its external section is ever used. It returns nil and the reason when the
+// listeners cannot be served here (Hello.db_ingress false).
+func newIngressDataplane(ctx context.Context, cfg Config) (eastwest.RouteApplier, func(), string) {
+	s := dpSup.Load()
+	if s == nil || cfg.ForwarderOff {
+		return nil, nil, "disabled (--forwarder off)"
+	}
+	if geteuid() != 0 {
+		return nil, nil, NotRootForwarder
+	}
+	log := s.log
+	var client *dataplane.Client
+	client = dataplane.NewClient(dataplane.ClientConfig{Socket: s.socket, Log: log, Ensure: s.sup.Ensure, Done: ctx.Done(),
+		OnConnect: func(ctx context.Context, h dataplane.Hello) {
+			s.sup.Adopt(h.PID)
+			upgradeDataplane(ctx, log, client, h)
+		}})
+	h, err := client.WaitReady(ctx, dataplaneStartWait)
+	if err != nil {
+		return nil, nil, "dataplane: " + err.Error()
+	}
+	if !h.Ready {
+		client.Close()
+		return nil, nil, "dataplane: " + h.Reason
+	}
+	s.sup.Adopt(h.PID)
+	if h.Stale {
+		upgradeDataplane(ctx, log, client, h)
+	}
+	// A data dir that ran the forwarder before (a Docker install the node left for Podman) may
+	// leave routes and gateway DNS in a dataplane that outlived it: they would keep answering
+	// on the bridges. The external listeners are not touched; the manager owns them.
+	if err := errors.Join(client.ApplyRoutes(nil), client.ApplyDNS(map[string]vipdns.Network{})); err != nil {
+		log.Warn("dataplane: leftover routes and DNS could not be cleared", "err", err)
+	}
+	lctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		client.Start(lctx)
+	}()
+	stopLoop := func() {
+		client.Retire()
+		cancel()
+		select {
+		case <-loopDone:
+		case <-time.After(10 * time.Second):
+			log.Warn("dataplane: the client loop did not stop")
+		}
+	}
+	dpCtl.Store(&dataplaneCtl{client: client, sup: s.sup, log: log, dataDir: s.dataDir, stopLoop: stopLoop})
+	return client.External(), func() { cancel(); client.Close() }, ""
 }
 
 // vipRangeConflict refuses a --vip-range that overlaps the mesh or a network of this host:

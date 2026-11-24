@@ -74,6 +74,10 @@ func safeRequestError(service string, err error) *CheckError {
 
 var errNotFound = errors.New("not found")
 
+// IsNotFound reports whether a release lookup failed because the release does not exist (as
+// opposed to the source being unreachable or answering with something unusable).
+func IsNotFound(err error) bool { return errors.Is(err, errNotFound) }
+
 // NewHTTPClient bounds requests; publicRequest enforces HTTPS and same-origin redirects.
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{

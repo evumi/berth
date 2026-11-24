@@ -2,6 +2,7 @@ package wafplugin
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,8 +18,8 @@ func TestEventsAndCountersSurviveAnAgentRestart(t *testing.T) {
 	dir := t.TempDir()
 	m := New(context.Background(), Config{DataDir: dir, Version: "v1.0.0"})
 	now := time.Now()
-	for range 3 {
-		m.Event(core.WAFEvent{At: now, RequestID: "req", Host: "app.example.com", Action: "block", Matches: []core.WAFMatch{{RuleID: 942100}}})
+	for i := range 3 {
+		m.Event(core.WAFEvent{At: now, RequestID: "req", Host: "app.example.com", ClientIP: fmt.Sprintf("203.0.113.%d", i), Action: "block", Matches: []core.WAFMatch{{RuleID: 942100}}})
 		m.blocked.Add(1)
 		m.blocks.add(now)
 	}
@@ -70,17 +71,17 @@ func TestRequeueKeepsUnsentEventsInOrder(t *testing.T) {
 	m := New(context.Background(), Config{DataDir: t.TempDir(), Version: "v1.0.0"})
 	defer m.Close()
 	for _, id := range []string{"a", "b", "c"} {
-		m.Event(core.WAFEvent{RequestID: id})
+		m.Event(core.WAFEvent{RequestID: id, ClientIP: id})
 	}
 	out := m.Events()
-	m.Event(core.WAFEvent{RequestID: "d"})
+	m.Event(core.WAFEvent{RequestID: "d", ClientIP: "d"})
 	m.Requeue(out)
 	got := m.Events()
 	if len(got) != 4 || got[0].RequestID != "a" || got[2].RequestID != "c" || got[3].RequestID != "d" {
 		t.Fatalf("order after requeue: %+v", got)
 	}
-	for range maxQueuedEvents {
-		m.Event(core.WAFEvent{RequestID: "x"})
+	for i := range maxQueuedEvents {
+		m.Event(core.WAFEvent{RequestID: "x", ClientIP: fmt.Sprintf("x%d", i)})
 	}
 	before := m.dropped.Load()
 	m.Requeue([]core.WAFEvent{{RequestID: "late1"}, {RequestID: "late2"}})

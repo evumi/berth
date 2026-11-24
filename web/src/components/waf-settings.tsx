@@ -3,11 +3,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ShieldCheck } from 'lucide-react'
 import { useT } from '@/i18n'
 import { q as queries } from '@/lib/queries'
-import { wafAPI, type WAFPlatformView, type WAFProjectView, type WAFEnvironment } from '@/lib/waf'
+import { wafAPI, wafStateTone, WAF_RULES_ONLY, type WAFPlatformView, type WAFProjectView, type WAFEnvironment } from '@/lib/waf'
 import { ErrorState, Segmented } from './common'
 import { WAFOverview } from './waf-overview'
+import { PlatformWAFLogs } from './waf-logs'
 import { SettingsSkeleton } from './settings-skeleton'
-import { stateTone } from './moe-settings'
 import { can, useOrgRole, toastError } from './shell'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from './project-settings'
 import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
@@ -16,6 +16,8 @@ import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { Field, Input, NativeSelect } from './ui/input'
 import { Callout, toast } from './ui/feedback'
+import { WAFRules } from './waf-rules'
+import { isCustomRuleCode } from '@/lib/waf-rules'
 
 function Choice({ label, value, onChange, disabled, children }: { label: string; value: string; onChange: (s: string) => void; disabled?: boolean; children: React.ReactNode }) {
   const id = React.useId()
@@ -58,9 +60,9 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
       <Input id={`waf-${key}`} type="number" inputMode="numeric" min={min} max={max} step={1} aria-invalid={bad || undefined} value={raw[key] ?? String(draft[key])} onChange={e => { const s = e.target.value; setRaw(r => ({ ...r, [key]: s })); patch({ [key]: s.trim() === '' ? NaN : Number(s) }) }} />
     </Field>
   }
-  const [tab, setTab] = React.useState<'overview' | 'settings'>(view.settings.enabled ? 'overview' : 'settings')
+  const [tab, setTab] = React.useState<'overview' | 'logs' | 'settings'>(view.settings.enabled ? 'overview' : 'settings')
   return <div className="flex flex-col gap-5">
-    <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'settings', label: t.views.settings }]} />
+    <Segmented aria-label={t.views.label} value={tab} onChange={setTab} className="self-start" options={[{ value: 'overview', label: t.views.overview }, { value: 'logs', label: t.views.logs }, { value: 'settings', label: t.views.settings }]} />
     {tab === 'overview' && <>
     <WAFOverview view={view} updatedAt={updatedAt} />
     <Card>
@@ -70,14 +72,17 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
         <ul className="divide-y divide-border-light">{view.nodes.map(n => <li key={n.node} className="py-4 first:pt-0 last:pb-0">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="break-words text-sm font-medium text-title" title={n.node}>{nodes.data?.items.find(node => node.id === n.node)?.name || n.node}</span>
-            <span className="flex items-center gap-2"><Badge tone={stateTone(n.state)}>{states[n.state as keyof typeof states] ?? n.state}</Badge>{n.version && <span className="font-mono text-xs text-description">{n.version}</span>}</span>
+            <span className="flex items-center gap-2"><Badge tone={wafStateTone(n.state)}>{states[n.state as keyof typeof states] ?? n.state}</Badge>{n.version && <span className="font-mono text-xs text-description">{n.version}</span>}</span>
           </div>
-          {n.error && <p className="mt-1 text-sm text-danger-fg">{n.error}</p>}
-          <p className="mt-2 flex flex-wrap gap-x-4 font-desc text-sm text-description"><span>{t.memoryUsed((n.rss_bytes / 1048576).toFixed(1))}</span><span>{t.nodeCounts(n)}</span></p>
+          {n.error && <p className={n.state === WAF_RULES_ONLY ? 'mt-1 text-sm text-warning-fg' : 'mt-1 text-sm text-danger-fg'} data-testid={`waf-node-note-${n.node}`}>{n.error}</p>}
+          {n.state === WAF_RULES_ONLY
+            ? <p className="mt-2 flex flex-wrap gap-x-4 font-desc text-sm text-description"><span>{t.rulesOnlyCounts(n)}</span></p>
+            : <p className="mt-2 flex flex-wrap gap-x-4 font-desc text-sm text-description"><span>{t.memoryUsed((n.rss_bytes / 1048576).toFixed(1))}</span><span>{t.nodeCounts(n)}</span></p>}
         </li>)}</ul>
       </CardBody>
     </Card>
     </>}
+    {tab === 'logs' && <PlatformWAFLogs />}
     {tab === 'settings' && <form noValidate onSubmit={e => { e.preventDefault(); if (invalid.length) { toast(t.fixErrors, 'info'); document.getElementById(`waf-${invalid[0]}`)?.focus(); return } save.mutate() }}>
       <Card>
         <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />
@@ -125,10 +130,15 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
   const envs = useQuery(queries.environments(org, project))
   const serviceName = (id: string) => services.data?.items.find(s => s.id === id)?.name ?? (services.data ? t.unknown : id)
   const envName = (id: string) => envs.data?.items.find(e => e.id === id)?.name ?? (envs.data ? t.unknown : id)
-  const save = useMutation({ mutationFn: () => wafAPI.putProject(org, project, draft), onSuccess: v => { qc.setQueryData(['project-waf', org, project], v); setDraft(v.settings); toast(v.routes_warning || t.saved) }, onError: e => toastError(T, e) })
+  const save = useMutation({ mutationFn: () => { const { rules: _rules, next_rule_code: _next, ...rest } = draft; return wafAPI.putProject(org, project, rest) }, onSuccess: v => { qc.setQueryData(['project-waf', org, project], v); setDraft(v.settings); toast(v.routes_warning || t.saved) }, onError: e => toastError(T, e) })
   const ruleBad = rule !== '' && !/^9\d{5}$/.test(rule)
   const full = draft.exclusions.length >= 200
-  const [tab, setTab] = React.useState<'protection' | 'exclusions' | 'events'>('protection')
+  const [tab, setTab] = React.useState<'protection' | 'rules' | 'exclusions' | 'events'>('protection')
+  const [focusCode, setFocusCode] = React.useState<number>()
+  const ruleCount = view.settings.rules?.length ?? 0
+  const ruleName = (code: number) => view.settings.rules?.find(r => r.code === code)?.name
+  const openRule = (code: number) => { setFocusCode(code); setTab('rules') }
+  const clearFocus = React.useCallback(() => setFocusCode(undefined), [])
   const prepare = (id: number) => { setRule(String(id)); setTab('exclusions'); requestAnimationFrame(() => document.getElementById('waf-rule')?.focus()) }
 
   const envRow = (key: 'production' | 'previews') => {
@@ -150,9 +160,12 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
       <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={t.title} description={t.description} />
       <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
         {!view.platform_enabled && <Callout>{t.platformOff}</Callout>}
+        {view.rules_warning && <Callout tone="warn">{view.rules_warning}</Callout>}
+        {view.routes_warning && <Callout tone="warn">{view.routes_warning}</Callout>}
         <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
           <Segmented aria-label={t.views.label} value={tab} onChange={setTab} options={[
             { value: 'protection', label: t.views.protection },
+            { value: 'rules', label: <>{T.extensions.waf.rules.tab} <TabCount>{ruleCount}</TabCount></> },
             { value: 'exclusions', label: <>{t.views.exclusions} <TabCount>{draft.exclusions.length}</TabCount></> },
             { value: 'events', label: <>{t.views.events} <TabCount>{stats.data?.total ?? '—'}</TabCount></> },
           ]} />
@@ -160,8 +173,11 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
 
         {tab === 'protection' && <>
           <div className="divide-y divide-border-light">{envRow('production')}{envRow('previews')}</div>
+          <SwitchRow id="waf-api-compat" label={t.apiCompat} hint={t.apiCompatHint} checked={draft.api_compat} disabled={!writable} onChange={api_compat => setDraft(s => ({ ...s, api_compat }))} />
           <SwitchRow id="waf-repo" label={t.repoConfig} hint={t.repoConfigHint} checked={draft.allow_repo_config} disabled={!writable} onChange={allow_repo_config => setDraft(s => ({ ...s, allow_repo_config }))} />
         </>}
+
+        {tab === 'rules' && <WAFRules org={org} project={project} view={view} writable={writable} focusCode={focusCode} onFocused={clearFocus} onApiCompat={api_compat => setDraft(s => ({ ...s, api_compat }))} />}
 
         {tab === 'exclusions' && <section className="flex flex-col gap-3">
           <p className="font-desc text-sm text-description">{t.exclusionsHint}</p>
@@ -195,7 +211,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           {events.data?.items.length === 0 && <p className="font-desc text-sm text-description">{t.noEvents}</p>}
           <ul className="divide-y divide-border-light">{events.data?.items.map(e => <li key={e.id} className="flex flex-col gap-2 py-4 first:pt-0">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="flex flex-wrap items-center gap-2"><Badge tone={e.action === 'block' ? 'danger' : 'outline'}>{t.action[e.action] ?? e.action}</Badge><span className="font-medium text-title">{e.method} {e.host}</span></span>
+              <span className="flex flex-wrap items-center gap-2"><Badge tone={e.action === 'block' ? 'danger' : 'outline'}>{t.action[e.action] ?? e.action}</Badge><span className="font-medium text-title">{e.method} {e.host}</span>{(e.count ?? 0) > 1 && <Badge tone="outline">×{e.count}</Badge>}</span>
               <time dateTime={e.at} className="font-desc text-xs text-description">{new Date(e.at).toLocaleString()}</time>
             </div>
             <p className="flex flex-wrap gap-x-4 gap-y-1 font-desc text-xs text-description">
@@ -204,12 +220,14 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
               <span className="font-mono">{e.client_ip}</span>
               <button type="button" className="break-all font-mono underline decoration-border hover:text-title" onClick={() => { setRequestID(e.request_id); setBefore('') }}>{e.request_id}</button>
             </p>
-            {writable && e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => <Button key={m.rule_id} type="button" size="sm" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}</Button>)}</div>}
+            {e.matches.length > 0 && <div className="flex flex-wrap gap-2">{e.matches.map(m => isCustomRuleCode(m.rule_id)
+              ? <Button key={m.rule_id} type="button" size="sm" variant="outline" onClick={() => openRule(m.rule_id)} title={T.extensions.waf.rules.openRule(m.rule_id)}><span className="font-mono tabular-nums">{m.rule_id}</span>{ruleName(m.rule_id) ?? T.extensions.waf.rules.customRule(m.rule_id)}</Button>
+              : writable && <Button key={m.rule_id} type="button" size="sm" onClick={() => prepare(m.rule_id)}>{t.exclude(m.rule_id)}</Button>)}</div>}
           </li>)}</ul>
           {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
         </div>}
       </CardBody>
-      {writable && tab !== 'events' && <CardFooter className={SEC_FOOT}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
+      {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={SEC_FOOT}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
     </Card>
   </form>
 }

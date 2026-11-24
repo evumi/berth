@@ -71,8 +71,10 @@ type Refresher struct {
 	// isControl tells the control node (the panel host) from other ingress nodes; nil: every
 	// node is the control node (single node).
 	isControl func(core.Node) bool
-	warned    map[string]bool // remote ingress nodes warned about a loopback-only panel
-	edge      EdgeSource      // preview protection and toolbar; nil: no edge routes
+	warned    map[string]bool      // remote ingress nodes warned about a loopback-only panel
+	edge      EdgeSource           // preview protection and toolbar; nil: no edge routes
+	storage   StorageSource        // public bucket domains; nil: all go to the panel's proxy
+	members   StorageMembersSource // storage cluster members; nil: no cluster
 	wafCaps   interface{ WAF(string) bool }
 	onPush    func() // called before every push; must not block
 	moeCaps   interface{ Moe(string) bool }
@@ -125,6 +127,19 @@ func (r *Refresher) SetWAFCaps(c interface{ WAF(string) bool }) {
 	r.mu.Lock()
 	r.wafCaps = c
 	r.mu.Unlock()
+}
+
+// wafRules reports whether the node's agent evaluates WAF custom rules. A capability source
+// that does not know the question (WAFRules missing) counts as "no".
+func (r *Refresher) wafRules(nodeID string) bool {
+	c, ok := r.wafCaps.(interface{ WAFRules(string) bool })
+	return ok && c.WAFRules(nodeID)
+}
+
+// wafRate reports whether the node's agent enforces rate rules; unknown counts as "no".
+func (r *Refresher) wafRate(nodeID string) bool {
+	c, ok := r.wafCaps.(interface{ WAFRateLimit(string) bool })
+	return ok && c.WAFRateLimit(nodeID)
 }
 
 // SetOnPush installs a callback run before every route push (placement-aware DNS follows the
@@ -278,6 +293,22 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 	if r.edge != nil {
 		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
 			return Input{}, fmt.Errorf("edge table: %w", err)
+		}
+	}
+	if r.storage != nil {
+		if in.Storage, err = r.storage.StorageHosts(ctx, domains); err != nil {
+			return Input{}, fmt.Errorf("storage hosts: %w", err)
+		}
+	}
+	if r.members != nil {
+		if in.StorageMembers, err = r.members.StorageMembers(ctx); err != nil {
+			return Input{}, fmt.Errorf("storage members: %w", err)
+		}
+		in.NodeRegions = map[string]string{}
+		for _, n := range nodes {
+			if n.Region != "" {
+				in.NodeRegions[n.ID] = n.Region
+			}
 		}
 	}
 	return in, nil
@@ -481,8 +512,8 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	// whose agent serves the panel relay theirs (Options.PanelRelay). One version covers them
 	// all, so it changes when any does.
 	type variant struct {
-		remote, noEdge, relay, noWAF, noMoe bool
-		tag                                 string
+		remote, noEdge, relay, noWAF, noWAFRules, noWAFRate, noMoe, noEdgeStorage bool
+		tag                                                                       string
 	}
 	// The version covers every ingress node, not only the ones this push targets, so a push to
 	// one node does not change the version of an unchanged table.
@@ -498,7 +529,7 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 	renders := map[variant]*Rendered{}
 	of := map[string]variant{}
 	for _, n := range every {
-		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
+		v := variant{noMoe: r.moeCaps == nil || !r.moeCaps.Moe(n.ID), noWAF: r.wafCaps == nil || !r.wafCaps.WAF(n.ID), noWAFRules: !r.wafRules(n.ID), noWAFRate: !r.wafRate(n.ID), noEdgeStorage: !r.edgeStorage(n.ID), remote: !r.control(n), noEdge: !n.EdgeProxy, relay: r.relayCaps != nil && r.relayCaps.PanelRelay(n.ID), tag: errorpage.NodeTag(n.ID)}
 		of[n.ID] = v
 		if _, ok := renders[v]; ok {
 			continue
@@ -509,6 +540,9 @@ func (r *Refresher) snapshot(ctx context.Context, nodes []core.Node) (*snapshot,
 			o.StandbyPanelBackends = standby
 		}
 		o.NoWAF = v.noWAF
+		o.NoWAFRules = v.noWAFRules
+		o.NoWAFRate = v.noWAFRate
+		o.NoEdgeStorage = v.noEdgeStorage
 		o.NoMoe = v.noMoe
 		o.NoEdge, o.NodeTag, o.PanelRelay = v.noEdge, v.tag, v.relay
 		o.NodeID = n.ID // the tag is per node, so this variant is this node's alone

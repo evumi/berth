@@ -19,7 +19,14 @@ import (
 const (
 	EnvKVURL    = "BERTH_KV_URL"
 	EnvKVPrefix = "BERTH_KV_PREFIX"
+	// EnvKVReadURL is the read-only endpoint (docs/PLATFORM-SERVICES.md "Nearby reads"): the
+	// agent forwards it to a nearby member of the node's KV cell. It may lag the primary and
+	// only a replica refuses writes. Set for nodes whose agent serves it.
+	EnvKVReadURL = "BERTH_KV_READ_URL"
 )
+
+// ReadPlaceholderHost stands in BERTH_KV_READ_URL for the agent's KV read port.
+const ReadPlaceholderHost = "kv-read.berth.invalid:6379"
 
 // PlaceholderHost stands in BERTH_KV_URL for the KV proxy's address, which only the agent knows
 // (its gateway on the container's network); an agent without the proxy leaves it, and it does
@@ -42,13 +49,22 @@ type Agents struct {
 }
 
 func (a Agents) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
+	// Only an agent that serves the KV read port gets BERTH_KV_READ_URL (an older one ignores
+	// kv_read_gateway and the app would see a name that does not resolve).
+	readURL := false
+	switch r, ok := a.Inner.(interface{ SupportsRegionalCells(nodeID string) bool }); {
+	case a.Manager != nil && a.Manager.RegionalCells != nil:
+		readURL = a.Manager.RegionalCells(nodeID) // the production chain wraps the registry several times
+	case ok:
+		readURL = r.SupportsRegionalCells(nodeID)
+	}
 	if run := cmd.GetRun(); run != nil && a.Manager != nil {
-		if c := a.Manager.prepareRun(ctx, run); c != nil {
+		if c := a.Manager.prepareRunOn(ctx, run, readURL); c != nil {
 			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_Run{Run: c}}
 		}
 	}
 	if job := cmd.GetRunJob(); job.GetContainer() != nil && a.Manager != nil {
-		if c := a.Manager.prepareRun(ctx, job.GetContainer()); c != nil && c.Labels[LabelPlatform] == "" {
+		if c := a.Manager.prepareRunOn(ctx, job.GetContainer(), readURL); c != nil && c.Labels[LabelPlatform] == "" {
 			j := proto.Clone(job).(*agentpb.RunJob)
 			j.Container = c
 			cmd = &agentpb.PanelMessage{RequestId: cmd.GetRequestId(), Cmd: &agentpb.PanelMessage_RunJob{RunJob: j}}
@@ -67,6 +83,11 @@ func (a Agents) Connected(nodeID string) bool { return a.Inner.Connected(nodeID)
 // prepareRun returns the changed RunContainer, or nil to send it as it is. A failure to add kv
 // leaves the container without it (it still starts; the app sees no BERTH_KV_URL).
 func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *agentpb.RunContainer {
+	return m.prepareRunOn(ctx, run, false)
+}
+
+// prepareRunOn is prepareRun for a node whose agent serves the KV read port when readURL.
+func (m *Manager) prepareRunOn(ctx context.Context, run *agentpb.RunContainer, readURL bool) *agentpb.RunContainer {
 	l := run.GetLabels()
 	org, envID, svcID := l["berth.org"], l["berth.env"], l["berth.service"]
 	if org == "" || envID == "" || svcID == "" {
@@ -109,6 +130,11 @@ func (m *Manager) prepareRun(ctx context.Context, run *agentpb.RunContainer) *ag
 		c.Env[EnvKVPrefix] = UserPrefix(user)
 		c.KvGateway = true
 		c.Redact = append(c.Redact, string(pw))
+		if readURL {
+			r := url.URL{Scheme: "redis", User: url.UserPassword(user.Username, string(pw)), Host: ReadPlaceholderHost, Path: "/0"}
+			c.Env[EnvKVReadURL] = r.String()
+			c.KvReadGateway = true
+		}
 	}
 	scope, e := capabilityscope.Resolve(ctx, os, svc.ProjectID, env.ID)
 	if e == nil {

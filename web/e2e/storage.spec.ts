@@ -237,6 +237,37 @@ test('sync selects another node, filters source prefix and retains target data o
   await expect(page.getByText(S.noReplicas)).toBeVisible()
 })
 
+test('standbys: the owner chooses which ones serve reads and sees where each stands', async ({ page }) => {
+  const CAPS = '/o/org_harbor/projects/prj_shop/settings/capabilities'
+  await page.goto(`${CAPS}?storageha=read`)
+  const ha = page.getByTestId('storage-ha')
+  await expect(ha).toBeVisible()
+  const tokyo = page.getByTestId('storage-ha-read-node_tokyo2')
+  await expect(tokyo).toBeChecked()
+  await expect(page.getByTestId('storage-ha-read-status-node_tokyo2')).toContainText(S.ha.readStatuses.ready)
+  await expect(page.getByTestId('storage-ha-read-status-node_home')).toContainText(S.ha.readStatuses.pending)
+  await expect(ha).toContainText(S.ha.readHint)
+  await fit(page)
+  // One switch sends the whole standby set with the read roles, nothing else.
+  await tokyo.click()
+  const put = await lastRequest(page, 'PUT', /\/storage\/standbys$/)
+  expect(put.body).toEqual({ nodes: ['node_tokyo2', 'node_home'], read_nodes: ['node_home'] })
+  await expect(tokyo).not.toBeChecked()
+  await expect(page.getByTestId('storage-ha-read-status-node_tokyo2')).toHaveCount(0)
+  // The standby chooser alone leaves the roles as they are (no read_nodes in the request).
+  await ha.getByRole('button', { name: S.ha.edit }).click()
+  await expect(page.getByRole('dialog').getByRole('button', { name: S.ha.save })).toBeDisabled()
+  await page.keyboard.press('Escape')
+})
+
+test('standbys: members see the read roles but cannot change them', async ({ page }) => {
+  await page.goto('/o/org_harbor/projects/prj_shop/settings/capabilities?storageha=read&role=member')
+  const ha = page.getByTestId('storage-ha')
+  await expect(ha).toBeVisible()
+  await expect(page.getByTestId('storage-ha-read-node_tokyo2')).toHaveCount(0)
+  await expect(ha.getByText(S.ha.read, { exact: true }).first()).toBeVisible()
+})
+
 test('viewers see metadata without file contents or mutation controls', async ({ page }) => {
   await page.goto(`${PAGE}?role=viewer`)
   await expect(page.getByText('hello.txt', { exact: true })).toBeVisible()
@@ -435,4 +466,34 @@ test('batch retry skips successful objects and overwrite requires explicit choic
   await expect(dialog).toHaveCount(0)
   uploads = (await requests(page)).filter((r) => r.method === 'PUT' && r.path.endsWith('/objects/content') && r.body.key === 'hello.txt')
   expect(uploads.map((r) => r.body.overwrite)).toEqual([false, true])
+})
+
+test('cluster members show disk, gateway counters and the capacity reading; public domains show the edge hit ratio', async ({ page }) => {
+  await page.goto('/o/org_harbor/projects/prj_internal/storage?cluster=pressure')
+  const C = S.cluster
+  const capacity = page.getByTestId('cluster-capacity')
+  await expect(capacity).toContainText(C.gateways(14, 3))
+  await expect(capacity).toContainText(C.capacityHigh(3))
+  const hk3 = page.getByTestId('cluster-member-node_cl_hk3')
+  await expect(hk3).toContainText(C.freeLow('6%'))
+  await expect(page.getByTestId('cluster-gateway-node_cl_hk2')).toContainText(C.failedDials(38))
+  await expect(page.getByTestId('cluster-gateway-node_cl_hk1')).not.toContainText(S.cluster.failedDials(0))
+  const edge = zh.storage.edge
+  await expect(page.getByTestId('edge-host-cdn.harbor.dev')).toContainText(edge.hit('93%'))
+  await expect(page.getByTestId('edge-host-files.harbor.dev')).toContainText(edge.noRequests)
+  await expect(page.getByTestId('edge-host-media.harbor.dev')).toContainText(edge.notReported)
+  await fit(page)
+  // An offline member is down for the gateways, and has no disk reading.
+  await page.goto('/o/org_harbor/projects/prj_internal/storage?cluster=offline')
+  const hk2 = page.getByTestId('cluster-member-node_cl_hk2')
+  await expect(hk2).toContainText(C.gatewayDown)
+  await expect(hk2).not.toContainText(C.used('0 B'))
+})
+
+test('the nodes page shows each node’s gateway connections', async ({ page }) => {
+  await page.goto('/o/org_harbor/nodes')
+  await expect(page.getByTestId('node-gateway-node_tokyo1').first()).toContainText(zh.storage.gateway.line(6))
+  const busy = page.getByTestId('node-gateway-node_tokyo2').first()
+  await expect(busy).toContainText(zh.storage.gateway.down(1))
+  await expect(busy).toContainText(zh.storage.gateway.failures(41))
 })

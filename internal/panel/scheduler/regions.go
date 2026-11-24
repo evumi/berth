@@ -63,6 +63,9 @@ type RegionStatus struct {
 	// Workers counts schedulable workers (online, connected, in service, uncordoned, isolated).
 	Workers   int  `json:"workers"`
 	Available bool `json:"available"`
+	// Engines are the distinct container engines of the region's nodes ("docker", "podman"),
+	// sorted, so a picker can tell Docker and Podman regions apart.
+	Engines []string `json:"engines,omitempty"`
 }
 
 // Regions lists every non-empty node region with its schedulable worker count, sorted.
@@ -84,6 +87,10 @@ func (s *Scheduler) Regions(ctx context.Context) ([]RegionStatus, error) {
 		if s.Schedulable(n) {
 			st.Workers++
 			st.Available = true
+		}
+		if e := n.ContainerEngine; e != "" && !slices.Contains(st.Engines, e) {
+			st.Engines = append(st.Engines, e)
+			slices.Sort(st.Engines)
 		}
 	}
 	out := make([]RegionStatus, 0, len(by))

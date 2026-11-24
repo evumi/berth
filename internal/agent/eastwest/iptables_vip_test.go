@@ -92,3 +92,59 @@ func TestRenderForwarderRules(t *testing.T) {
 		})
 	}
 }
+
+// A Podman node's rules with the forwarder on: every environment gateway's port 53 is aardvark-dns's
+// and open to its own bridge only (ACCEPT, so a host firewall with a DROP policy on INPUT, ufw or
+// firewalld, still lets the container's queries through), and the agent's own DNS addresses sit
+// in the virtual IP range, which no rule opens to a bridge: they drop with the rest of the range.
+func TestRenderPodmanForwarderGolden(t *testing.T) {
+	in := RuleInput{
+		Bridges:   []string{"bth-aaaaaaaaaaa", "bth-bbbbbbbbbbb"},
+		HostAddrs: []netip.Addr{netip.MustParseAddr("10.0.0.5"), netip.MustParseAddr("100.64.0.1")},
+		VIPRange:  netip.MustParsePrefix("198.18.0.0/15"),
+		VIPNAT:    true,
+		VIPRoutes: []BridgePort{
+			{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("198.18.0.7"), Port: 6379, Listen: 24001},
+			{Bridge: "bth-bbbbbbbbbbb", Addr: netip.MustParseAddr("198.18.0.8"), Port: 5432},
+		},
+		DNSGateways: []BridgeAddr{
+			{Bridge: "bth-bbbbbbbbbbb", Addr: netip.MustParseAddr("10.89.1.1")},
+			{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("10.89.0.1")},
+		},
+		ConfigPort: 9100,
+		ConfigGateways: []BridgeAddr{
+			{Bridge: "bth-aaaaaaaaaaa", Addr: netip.MustParseAddr("10.89.0.1")},
+			{Bridge: "bth-bbbbbbbbbbb", Addr: netip.MustParseAddr("10.89.1.1")},
+		},
+	}
+	doc, err := Render(in, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "rules-podman-forwarder-v4", doc)
+	// The same input rendered for the Podman table split keeps the INPUT rules in filter.
+	moved, err := moveChains(doc, "mangle", forwardChains...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter, mangle, _ := strings.Cut(string(moved), "COMMIT\n*mangle\n")
+	for _, want := range []string{
+		"-A BERTH-ISO-IN -i bth-aaaaaaaaaaa -d 10.89.0.1/32 -p udp --dport 53 -j ACCEPT",
+		"-A BERTH-ISO-IN -d 10.89.0.1/32 -p udp --dport 53 -j DROP",
+		"-A BERTH-ISO-IN -i bth-bbbbbbbbbbb -d 10.89.1.1/32 -p tcp --dport 53 -j ACCEPT",
+		"-A BERTH-ISO-IN -d 198.18.0.0/15 -j DROP",
+	} {
+		if !strings.Contains(filter, want+"\n") || strings.Contains(mangle, want) {
+			t.Fatalf("%q is not a filter-table INPUT rule:\n%s", want, moved)
+		}
+	}
+	// Only a gateway's own bridge is accepted to a gateway, never the other's.
+	for _, bad := range []string{
+		"-i bth-bbbbbbbbbbb -d 10.89.0.1/32 -p udp --dport 53 -j ACCEPT",
+		"-i bth-aaaaaaaaaaa -d 10.89.1.1/32 -p udp --dport 53 -j ACCEPT",
+	} {
+		if strings.Contains(string(doc), bad) {
+			t.Fatalf("%q in\n%s", bad, doc)
+		}
+	}
+}

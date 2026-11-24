@@ -13,6 +13,7 @@ var githubCases = []specCase{
 	{spec: "registry create", args: []string{"registry", "create", "--org", "org_1", "--name", "ghcr", "--host", "ghcr.io", "--username", "u", "--password", "p"}, method: "POST", uri: org + "/registry-credentials", body: `{"name":"ghcr","server":"ghcr.io","username":"u","password":"p"}`},
 	{spec: "registry update", args: []string{"registry", "update", "--org", "org_1", "--credential", "cred_1", "--data-file", "@FILE@"}, file: `{"name":"ghcr","server":"ghcr.io","username":"u2","password":"p2"}`, method: "PUT", uri: org + "/registry-credentials/cred_1", body: `{"name":"ghcr","server":"ghcr.io","username":"u2","password":"p2"}`},
 	{spec: "registry delete", args: []string{"registry", "delete", "--org", "org_1", "--credential", "cred_1"}, method: "DELETE", uri: org + "/registry-credentials/cred_1"},
+	{spec: "registry check", args: []string{"registry", "check", "--org", "org_1", "--image", "ghcr.io/acme/app:1"}, method: "POST", uri: org + "/registry/check", body: `{"image":"ghcr.io/acme/app:1"}`},
 
 	// ---- organization https ----
 	{spec: "https get", args: []string{"https", "get", "--org", "org_1"}, method: "GET", uri: org + "/https/"},

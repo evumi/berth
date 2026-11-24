@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,6 +73,18 @@ func TestStage(t *testing.T) {
 		{name: "sums swapped without re-signing", mutate: func(r *fakeRelease, _ testKey) {
 			r.assets[SumsAsset] = append([]byte(nil), bytes.ReplaceAll(r.assets[SumsAsset], []byte("a"), []byte("b"))...)
 		}, wantErr: "signature"},
+		{name: "plugin differs from the manifest", mutate: func(r *fakeRelease, k testKey) {
+			// The signed SHA256SUMS lists another digest for the arm64 plugin than the archive holds.
+			var out []string
+			for _, l := range strings.Split(strings.TrimSpace(string(r.assets[SumsAsset])), "\n") {
+				if strings.HasSuffix(l, " berth-waf-linux-arm64") {
+					l = strings.Repeat("a", 64) + "  berth-waf-linux-arm64"
+				}
+				out = append(out, l)
+			}
+			r.assets[SumsAsset] = []byte(strings.Join(out, "\n") + "\n")
+			r.assets[SigAsset] = k.sign(t, r.assets[SumsAsset])
+		}, wantErr: "checksum mismatch for berth-waf-linux-arm64"},
 		{name: "wrong version", version: "v0.0.9", wantErr: "reports version"},
 		{name: "missing asset", mutate: func(r *fakeRelease, _ testKey) { delete(r.assets, TarballName("v0.0.2", "amd64")) }, wantErr: "being published"},
 	} {
@@ -115,6 +129,9 @@ func TestStage(t *testing.T) {
 			if b, _ := os.ReadFile(st.Agents["arm64"]); string(b) != "agent v0.0.2 arm64" {
 				t.Fatalf("agent %q", b)
 			}
+			if b, _ := os.ReadFile(st.Plugins["arm64"]); string(b) != "waf v0.0.2 arm64" {
+				t.Fatalf("bundled plugin %q", b)
+			}
 			if st.Signed != !tc.allow {
 				t.Fatalf("signed = %v", st.Signed)
 			}
@@ -122,5 +139,34 @@ func TestStage(t *testing.T) {
 				t.Fatal("the downloaded archive should be removed after extraction")
 			}
 		})
+	}
+}
+
+func TestInstallBundledPlugins(t *testing.T) {
+	data, stagedDir := t.TempDir(), t.TempDir()
+	src := filepath.Join(stagedDir, "berth-waf-linux-amd64")
+	if err := os.WriteFile(src, []byte("waf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, old := range []string{"v0.0.1", "v0.0.2", "v0.0.3"} {
+		if err := os.MkdirAll(BundledPluginDir(data, old), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := &Manager{cfg: Config{DataDir: data, Version: "v0.0.2", Log: slog.New(slog.NewTextHandler(io.Discard, nil))}}
+	m.installBundledPlugins(&Staged{Tag: "v0.0.4", Plugins: map[string]string{"amd64": src}})
+	if b, _ := os.ReadFile(filepath.Join(BundledPluginDir(data, "v0.0.4"), PluginBinary("amd64"))); string(b) != "waf" {
+		t.Fatalf("installed %q", b)
+	}
+	// The running version stays for a rollback; older ones go.
+	for v, keep := range map[string]bool{"v0.0.1": false, "v0.0.2": true, "v0.0.3": false, "v0.0.4": true} {
+		if _, err := os.Stat(BundledPluginDir(data, v)); (err == nil) != keep {
+			t.Errorf("%s kept = %v, want %v", v, err == nil, keep)
+		}
+	}
+	// An archive without plugins changes nothing.
+	m.installBundledPlugins(&Staged{Tag: "v0.0.5"})
+	if _, err := os.Stat(BundledPluginDir(data, "v0.0.4")); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -21,6 +21,11 @@ emails.Send(ctx, job, &berth.SendOptions{DelaySeconds: 600, DedupID: "welcome:42
 emails.Send(ctx, "plain text", &berth.SendOptions{ContentType: berth.ContentText})
 emails.Send(ctx, pngBytes, nil) // []byte 自动用 bytes；json.RawMessage 按 JSON 原样发送
 
+// 项目的 KV 是 regional（每个地域一个 Valkey）时，消息默认存进本实例所在地域的单元。
+emails.Send(ctx, job, &berth.SendOptions{Region: "sgp"})  // 发到新加坡的单元；不在项目的单元里是 invalid_region
+emails.Send(ctx, job, &berth.SendOptions{Spill: true})    // 本地域单元不可达时改发下一个地域（默认关：消息会离开本地域，可能重复投递）
+// res.Region 是实际存进的单元，res.SpilledFrom 是 spill 前本该去的地域；dedup 只在同一个单元内
+
 batch, err := emails.SendBatch(ctx, []berth.BatchMessage{{Body: j1}, {Body: j2, DelaySeconds: 30}}, nil) // batch.IDs
 ```
 

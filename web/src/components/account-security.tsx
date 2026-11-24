@@ -21,6 +21,7 @@ import { Card, CardBody, CardFooter, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, Skeleton, toast } from './ui/feedback'
 import { Field, Input } from './ui/input'
+import { ProofFields, proofBody, proofReady, TwoFactorSection, useProofError, type Proof } from './two-factor'
 
 /** Errors a mutation shows; a dismissed step-up prompt is not one. */
 const shown = (e: unknown) => (e && !isStepUpCancelled(e) ? e : null)
@@ -77,6 +78,7 @@ export function AccountSecuritySection({ org, linkError, onDismissLinkError }: {
     <SecurityData skeleton={<SettingsSkeleton variant="list" />} testId="account-security">
       {(sec) => <>
         <PasswordSection sec={sec} />
+        <TwoFactorSection sec={sec} />
         <PasskeysSection sec={sec} />
         <SsoSection sec={sec} org={org} linkError={linkError} onDismissLinkError={onDismissLinkError} />
       </>}
@@ -208,11 +210,14 @@ function PasswordDialog({ sec, onClose }: { sec: AccountSecurity; onClose: () =>
   const [current, setCurrent] = React.useState(''), [next, setNext] = React.useState(''), [confirm, setConfirm] = React.useState('')
   const [signOutOthers, setSignOutOthers] = React.useState(true)
   const [touched, setTouched] = React.useState(false)
+  // With two-factor on a code (or recovery code) confirms the change as well.
+  const twoFactor = sec.two_factor.enabled
+  const [proof, setProof] = React.useState<Proof>({ code: '' })
   const problem = passwordProblem(next)
   const change = useMutation({
     gcTime: 0,
     mutationFn: () => {
-      const body = { current_password: sec.password_set ? current : '', new_password: next, sign_out_others: signOutOthers }
+      const body = { current_password: sec.password_set ? current : '', new_password: next, sign_out_others: signOutOthers, ...(twoFactor ? proofBody(proof) : {}) }
       // With a password the current one is the confirmation; without one the server wants step-up.
       return sec.password_set ? api.changePassword(body) : guard(() => api.changePassword(body))
     },
@@ -231,7 +236,8 @@ function PasswordDialog({ sec, onClose }: { sec: AccountSecurity; onClose: () =>
   const currentErr = field === 'current_password' ? s.wrongPassword : undefined
   const newErr = field === 'new_password' ? errorText(t, e) : touched && next && problem ? (problem === 'short' ? s.passwordShort : s.passwordLong) : undefined
   const confirmErr = confirm && confirm !== next ? s.mismatch : undefined
-  const ready = (!sec.password_set || !!current) && !problem && next === confirm
+  const proofErr = useProofError(change.error).text
+  const ready = (!sec.password_set || !!current) && !problem && next === confirm && (!twoFactor || proofReady(proof))
   const label = sec.password_set ? s.changePassword : s.setPassword
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !change.isPending) onClose() }}>
@@ -259,7 +265,13 @@ function PasswordDialog({ sec, onClose }: { sec: AccountSecurity; onClose: () =>
             <Input id="security-confirm-password" type="password" autoComplete="new-password" required value={confirm} disabled={change.isPending} aria-invalid={!!confirmErr || undefined} onChange={(ev) => setConfirm(ev.target.value)} />
           </Field>
           <SwitchRow id="security-sign-out-others" label={s.signOutOthers} hint={s.signOutOthersHint} checked={signOutOthers} disabled={change.isPending} onChange={setSignOutOthers} />
-          {e && !currentErr && field !== 'new_password' && <Callout tone="danger">{errorText(t, e)}</Callout>}
+          {twoFactor && (
+            <>
+              <p className="font-desc text-xs text-description">{s.proofForChange}</p>
+              <ProofFields idPrefix="password-proof" proof={proof} setProof={(p) => { setProof(p); change.reset() }} error={proofErr} disabled={change.isPending} autoFocus={false} />
+            </>
+          )}
+          {e && !currentErr && field !== 'new_password' && !proofErr && <Callout tone="danger">{errorText(t, e)}</Callout>}
         </form>
       </DialogContent>
     </Dialog>
@@ -312,7 +324,7 @@ function PasskeysSection({ sec }: { sec: AccountSecurity }) {
         )}
         {last && items.length > 0 && <p id={lastId} className="font-desc text-xs text-description">{s.lastMethod}</p>}
       </CardBody>
-      {adding && <AddPasskeyDialog onClose={() => setAdding(false)} />}
+      {adding && <AddPasskeyDialog twoFactor={sec.two_factor.enabled} onClose={() => setAdding(false)} />}
       {renaming && <RenamePasskeyDialog passkey={renaming} onClose={() => setRenaming(undefined)} />}
       <ConfirmDialog
         open={!!removing}
@@ -351,13 +363,15 @@ function PasskeyRow({ passkey: p, last, lastId, onRename, onRemove }: { passkey:
   )
 }
 
-function AddPasskeyDialog({ onClose }: { onClose: () => void }) {
+function AddPasskeyDialog({ twoFactor, onClose }: { twoFactor: boolean; onClose: () => void }) {
   const s = useSecurityText(), t = useT(), qc = useQueryClient(), guard = useStepUp()
   const [name, setName] = React.useState('')
+  // With two-factor on the ceremony starts only with a code (or recovery code).
+  const [proof, setProof] = React.useState<Proof>({ code: '' })
   const add = useMutation({
     gcTime: 0,
     mutationFn: async () => {
-      const begin = await guard(() => api.passkeyBegin())
+      const begin = await guard(() => api.passkeyBegin(twoFactor ? proofBody(proof) : undefined))
       const credential = await createPasskey(begin.options.publicKey)
       return guard(() => api.passkeyFinish(begin.flow, credential, name.trim()))
     },
@@ -369,6 +383,7 @@ function AddPasskeyDialog({ onClose }: { onClose: () => void }) {
   })
   const e = shown(add.error)
   const nameErr = e instanceof ApiError && e.field === 'name' ? errorText(t, e) : undefined
+  const proofErr = useProofError(add.error).text
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !add.isPending) onClose() }}>
       <DialogContent
@@ -377,14 +392,20 @@ function AddPasskeyDialog({ onClose }: { onClose: () => void }) {
         dismissible={!add.isPending}
         footer={<>
           <Button type="button" disabled={add.isPending} onClick={onClose}>{t.common.cancel}</Button>
-          <Button type="submit" form="add-passkey-form" variant="primary" loading={add.isPending}>{s.continue}</Button>
+          <Button type="submit" form="add-passkey-form" variant="primary" loading={add.isPending} disabled={twoFactor && !proofReady(proof)}>{s.continue}</Button>
         </>}
       >
-        <form id="add-passkey-form" className="flex flex-col gap-4" onSubmit={(ev) => { ev.preventDefault(); if (!add.isPending) add.mutate() }}>
+        <form id="add-passkey-form" className="flex flex-col gap-4" onSubmit={(ev) => { ev.preventDefault(); if (!add.isPending && (!twoFactor || proofReady(proof))) add.mutate() }}>
           <Field label={s.passkeyName} htmlFor="passkey-name" hint={s.passkeyNameHint} error={nameErr}>
             <Input id="passkey-name" autoFocus maxLength={PASSKEY_NAME_MAX} placeholder={s.passkeyNamePlaceholder} value={name} disabled={add.isPending} onChange={(ev) => setName(ev.target.value)} />
           </Field>
-          {e && !nameErr && <Callout tone="danger">{passkeyErrorText(s, t, e)}</Callout>}
+          {twoFactor && (
+            <>
+              <p className="font-desc text-xs text-description">{s.proofForChange}</p>
+              <ProofFields idPrefix="passkey-proof" proof={proof} setProof={(p) => { setProof(p); add.reset() }} error={proofErr} disabled={add.isPending} autoFocus={false} />
+            </>
+          )}
+          {e && !nameErr && !proofErr && <Callout tone="danger">{passkeyErrorText(s, t, e)}</Callout>}
         </form>
       </DialogContent>
     </Dialog>
@@ -430,8 +451,10 @@ function SsoSection({ sec, org, linkError, onDismissLinkError }: { sec: AccountS
   const [unlinking, setUnlinking] = React.useState<AccountSso>()
   const last = signInMethodCount(sec) <= 1
   const lastId = React.useId()
+  // With two-factor on, linking asks for a code first (signing in through SSO skips the code).
+  const [codeFor, setCodeFor] = React.useState<AccountSso>()
   const link = useMutation({
-    mutationFn: (p: AccountSso) => guard(() => api.linkSso(p.id, `/o/${encodeURIComponent(org)}/account`)),
+    mutationFn: ({ p, proof }: { p: AccountSso; proof?: Proof }) => guard(() => api.linkSso(p.id, `/o/${encodeURIComponent(org)}/account`, proof && proofBody(proof))),
     // Leave the pending state on: the browser is navigating to the provider.
     onSuccess: (r) => new Promise<void>(() => window.location.assign(r.url)),
     onError: onlyReal(t),
@@ -465,16 +488,18 @@ function SsoSection({ sec, org, linkError, onDismissLinkError }: { sec: AccountS
                 provider={p}
                 lastLinked={lastLinked(p)}
                 lastId={lastId}
-                linking={link.isPending && link.variables?.id === p.id}
+                linking={link.isPending && link.variables?.p.id === p.id}
                 busy={link.isPending}
-                onLink={() => link.mutate(p)}
+                onLink={() => (sec.two_factor.enabled ? setCodeFor(p) : link.mutate({ p }))}
                 onUnlink={() => setUnlinking(p)}
               />
             ))}
           </ul>
         )}
         {sec.sso.some(lastLinked) && <p id={lastId} className="font-desc text-xs text-description">{s.lastMethod}</p>}
+        {sec.two_factor.enabled && sec.sso.length > 0 && <Callout tone="warn">{s.ssoSkipsTwoFactor}</Callout>}
       </CardBody>
+      {codeFor && <LinkSsoDialog provider={codeFor} pending={link.isPending} error={link.error} onSubmit={(proof) => link.mutate({ p: codeFor, proof })} onClose={() => { setCodeFor(undefined); link.reset() }} />}
       <ConfirmDialog
         open={!!unlinking}
         onOpenChange={(v) => !v && setUnlinking(undefined)}
@@ -486,6 +511,32 @@ function SsoSection({ sec, org, linkError, onDismissLinkError }: { sec: AccountS
         onConfirm={() => unlinking && unlink.mutate(unlinking)}
       />
     </Card>
+  )
+}
+
+function LinkSsoDialog({ provider, pending, error, onSubmit, onClose }: { provider: AccountSso; pending: boolean; error: unknown; onSubmit: (proof: Proof) => void; onClose: () => void }) {
+  const s = useSecurityText(), t = useT()
+  const [proof, setProof] = React.useState<Proof>({ code: '' })
+  const { e, text } = useProofError(error)
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !pending) onClose() }}>
+      <DialogContent
+        title={`${s.link} ${provider.name}`}
+        description={s.proofForChange}
+        className="sm:max-w-md"
+        dismissible={!pending}
+        footer={<>
+          <Button type="button" disabled={pending} onClick={onClose}>{t.common.cancel}</Button>
+          <Button type="submit" form="sso-link-form" variant="primary" loading={pending} disabled={!proofReady(proof)}>{s.continue}</Button>
+        </>}
+      >
+        <form id="sso-link-form" className="flex flex-col gap-4" onSubmit={(ev) => { ev.preventDefault(); if (proofReady(proof) && !pending) onSubmit(proof) }}>
+          <ProofFields idPrefix="sso-link" proof={proof} setProof={setProof} error={text} disabled={pending} />
+          <Callout tone="warn">{s.ssoSkipsTwoFactor}</Callout>
+          {e && !text && <Callout tone="danger">{errorText(t, e)}</Callout>}
+        </form>
+      </DialogContent>
+    </Dialog>
   )
 }
 

@@ -3,6 +3,7 @@ package scheduler_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"sort"
 	"sync"
@@ -17,6 +18,7 @@ type regionNode struct {
 	id, region string
 	cpu, mem   int
 	cordoned   bool
+	engine     string
 }
 
 func regionScheduler(t *testing.T, nodes ...regionNode) (*scheduler.Scheduler, *memstore.Store) {
@@ -31,7 +33,7 @@ func regionScheduler(t *testing.T, nodes ...regionNode) (*scheduler.Scheduler, *
 		if mem == 0 {
 			mem = 8192
 		}
-		if err := st.System().UpsertNode(context.Background(), &core.Node{ID: n.id, Name: n.id, Region: n.region, Worker: true, Cordoned: n.cordoned, Status: core.NodeOnline, CPUMilli: cpu, MemoryMB: mem}); err != nil {
+		if err := st.System().UpsertNode(context.Background(), &core.Node{ID: n.id, Name: n.id, Region: n.region, Worker: true, Cordoned: n.cordoned, Status: core.NodeOnline, CPUMilli: cpu, MemoryMB: mem, ContainerEngine: n.engine}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -241,13 +243,15 @@ func TestRegionBuildNodeOnlyWhenImageStays(t *testing.T) {
 }
 
 func TestRegionsSummary(t *testing.T) {
-	s, _ := regionScheduler(t, regionNode{id: "hk1", region: "hk"}, regionNode{id: "hk2", region: "hk", cordoned: true}, regionNode{id: "us1", region: "us-west", cordoned: true}, regionNode{id: "none"})
+	s, _ := regionScheduler(t, regionNode{id: "hk1", region: "hk", engine: "podman"}, regionNode{id: "hk2", region: "hk", cordoned: true, engine: "docker"},
+		regionNode{id: "hk3", region: "hk", engine: "podman"}, regionNode{id: "us1", region: "us-west", cordoned: true}, regionNode{id: "none"})
 	got, err := s.Regions(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []scheduler.RegionStatus{{Region: "hk", Workers: 1, Available: true}, {Region: "us-west"}}
-	if !slices.Equal(got, want) {
+	// Engines list every node's engine, cordoned ones too (the picker tells regions apart).
+	want := []scheduler.RegionStatus{{Region: "hk", Workers: 2, Available: true, Engines: []string{"docker", "podman"}}, {Region: "us-west"}}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }

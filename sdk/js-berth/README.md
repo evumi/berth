@@ -23,6 +23,17 @@ const { ids } = await EMAILS.sendBatch([{ body: { n: 1 } }, { body: { n: 2 }, de
 
 `contentType` 是 `json`（默认，任意 JSON 值）、`text`（字符串）或 `bytes`（`Uint8Array` / `ArrayBuffer`）。`send` 返回 `{ id, deduplicated }`。
 
+项目的 KV 是 `regional`（每个地域一个 Valkey）时，消息默认存进**本实例所在地域**的单元，本地域的消费者收到。可以显式指定：
+
+```ts
+await EMAILS.send(job, { region: 'sgp' });                  // 发到新加坡的单元，由那里的消费者收到；地域名不在项目的单元里是 invalid_region
+await EMAILS.send(job, { spill: true });                    // 本地域单元不可达时改发下一个地域（默认关：消息会离开本地域，可能重复投递）
+await EMAILS.sendBatch(jobs, { region: 'sgp' });            // 整批
+const { messages } = await JOBS.pull({ region: 'sgp' });    // 从另一个单元拉取；leaseId 原样交给 ack
+```
+
+`send` 的结果在地域化的项目里还有 `region`（实际存进的单元）和 `spilledFrom`。`dedupId` 只在同一个单元内去重。
+
 自己建客户端：
 
 ```ts

@@ -83,6 +83,13 @@ type passkeyFinishReq struct {
 // ---- registration (signed in, recent authentication) ----
 
 func (s *server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
+	// With two-factor on the ceremony starts only with a code; finish needs the flow this
+	// returns, which is bound to this session and user.
+	var in secondFactor
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.recentAuth(r); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -100,6 +107,9 @@ func (s *server) passkeyRegisterBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(pu.Passkeys) >= maxPasskeys {
 		s.writeError(w, r, conflict("an account can have at most "+strconv.Itoa(maxPasskeys)+" passkeys"))
+		return
+	}
+	if !s.requireTwoFactorCode(w, r, in) {
 		return
 	}
 	creation, sess, err := wa.BeginRegistration(pu, webauthn.WithExclusions(pu.Descriptors()))

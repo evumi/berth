@@ -15,11 +15,11 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
 )
@@ -54,10 +54,15 @@ const (
 	RequestIDHeader     = "X-Berth-Request-Id"
 	ClientIPHeader      = "X-Berth-Client-IP"
 	ClientCountryHeader = "X-Berth-Client-Country"
-	prefixPath          = "/_berth/"
-	stateTTL            = 10 * time.Minute
-	bindTTL             = 30 * 24 * time.Hour
-	retryTTL            = 2 * time.Minute
+	// City-level location, set only while the platform's city setting is on (clientlocation.go).
+	ClientCityHeader      = "X-Berth-Client-City"
+	ClientRegionHeader    = "X-Berth-Client-Region"
+	ClientLatitudeHeader  = "X-Berth-Client-Latitude"
+	ClientLongitudeHeader = "X-Berth-Client-Longitude"
+	prefixPath            = "/_berth/"
+	stateTTL              = 10 * time.Minute
+	bindTTL               = 30 * 24 * time.Hour
+	retryTTL              = 2 * time.Minute
 	// maxStates bounds the per-flow state cookies of one browser; the oldest go first.
 	maxStates = 4
 )
@@ -124,6 +129,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})
 		return
 	}
+	if e.storage != nil {
+		// Before /_berth/: a bucket may hold a key under that prefix, and a storage host
+		// serves none of the edge's own endpoints.
+		s.serveStorage(w, r, t, e, rid)
+		return
+	}
 	secure := isHTTPS(r)
 	if strings.HasPrefix(r.URL.Path, prefixPath) {
 		s.serveBerth(w, r, t, e, host, secure, rid)
@@ -145,6 +156,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxy(w, r, t, e, v, rid)
+}
+
+// serveStorage answers a public bucket's domain: the request allow-list, then the cache and
+// the storage service (storage.go).
+func (s *Server) serveStorage(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, rid string) {
+	if !storageRequestAllowed(r) {
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.NotFound, RequestID: rid})
+		return
+	}
+	if storageOverride(r) {
+		http.Error(w, "response-* query parameters are not supported on a public bucket domain", http.StatusBadRequest)
+		return
+	}
+	s.proxy(w, r, t, e, nil, rid)
 }
 
 func deploymentOf(e *hostEntry) string {
@@ -538,6 +563,10 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			out := pr.Out
+			if e.storage != nil {
+				rewriteStorage(pr, e.storage)
+				return
+			}
 			out.URL.Scheme, out.URL.Host = "http", "backend"
 			out.Host = pr.In.Host
 			stripBerthHeaders(out.Header)
@@ -576,6 +605,9 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 				stripClientHeaders(resp.Header)
 			}
 			resp.Header.Del("Server")
+			if e.storage != nil {
+				e.storage.shapeResponse(resp)
+			}
 			stripBerthTiming(resp.Header)
 			if t, _ := resp.Request.Context().Value(upstreamTimingKey{}).(*upstreamTiming); t != nil {
 				if v := t.entry(); v != "" {
@@ -634,52 +666,48 @@ func (s *Server) setClientHeaders(r *http.Request, h http.Header, e *hostEntry) 
 	if !ok {
 		return
 	}
-	h.Set(ClientIPHeader, client.String())
 	country := ""
-	if cloudflare && len(r.Header.Values("CF-IPCountry")) == 1 {
-		country = r.Header.Get("CF-IPCountry")
+	// "Cf-Ipcountry" is CF-IPCountry in canonical form: read the map without re-canonicalising.
+	if v := r.Header["Cf-Ipcountry"]; cloudflare && len(v) == 1 {
+		country = v[0]
 	}
 	if !validCountry(country) && s.cfg.Geo != nil {
 		country = s.cfg.Geo.Country(client)
 	}
-	if validCountry(country) {
-		h.Set(ClientCountryHeader, country)
+	if !validCountry(country) {
+		country = ""
 	}
+	writeClientHeaders(h, client, country, s.clientLocation(r, client, cloudflare))
 }
 
 // clientIP resolves the visitor's address (see setClientHeaders); cloudflare reports that it
 // came from a verified Cloudflare peer. ok is false when there is none to report.
 func (s *Server) clientIP(r *http.Request, e *hostEntry) (client netip.Addr, cloudflare, ok bool) {
-	peer, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		peer = r.RemoteAddr
+	addr, parsed := remoteAddr(r)
+	chain := ""
+	if parsed {
+		chain = xForwardedFor(r.Header)
 	}
-	addr, err := netip.ParseAddr(peer)
-	if err != nil || (addr.IsLoopback() && r.Header.Get("X-Forwarded-For") == "") {
+	if !parsed || (addr.IsLoopback() && chain == "") {
 		return netip.Addr{}, false, false
 	}
-	policy := core.WAFClientIP{Mode: "direct"}
-	if e.clientIP != nil {
-		policy = *e.clientIP
-	} else if e.waf != nil {
-		policy = e.waf.ClientIP
-	} else if e.geo != nil {
-		policy = e.geo.clientIP
-	}
+	policy := e.clientPolicy()
 	// The panel ships Cloudflare's refreshed ranges; the built-in list is for old panels.
-	ranges := cloudflareClientIP
-	if policy.Mode == "cloudflare" && len(policy.TrustedCIDRs) > 0 {
+	ranges := &cloudflarePolicy
+	if policy.mode == "cloudflare" && policy.cidrs > 0 {
 		ranges = policy
 	}
-	ip, cloudflare := resolveClientIP(r, ranges)
-	if !cloudflare {
-		if policy.Mode == "cloudflare" {
-			policy = core.WAFClientIP{Mode: "direct"}
+	// Both lookups start from the same peer and chain hop: work that out once.
+	peer, chain, final := vantage(r, addr)
+	if final {
+		client = peer
+	} else if client, cloudflare = pick(r, peer, chain, ranges); !cloudflare {
+		if policy.mode == "cloudflare" {
+			policy = &directPolicy
 		}
-		ip, _ = resolveClientIP(r, policy)
+		client, _ = pick(r, peer, chain, policy)
 	}
-	client, err = netip.ParseAddr(ip)
-	if err != nil || (addr.IsLoopback() && client.IsLoopback()) {
+	if addr.IsLoopback() && client.IsLoopback() {
 		return netip.Addr{}, false, false
 	}
 	return client, cloudflare, true
@@ -691,8 +719,15 @@ func validCountry(country string) bool {
 
 func isClientIdentityHeader(name string) bool {
 	n := strings.ReplaceAll(strings.ToLower(name), "_", "-")
-	return n == strings.ToLower(ClientIPHeader) || n == strings.ToLower(ClientCountryHeader)
+	return slices.ContainsFunc(clientIdentityHeaders, func(h string) bool { return n == strings.ToLower(h) })
 }
+
+// clientIdentityHeaders are the headers the edge derives from the visitor: a response that
+// varies on one of them bypasses the cache.
+// clientIPKey is ClientIPHeader as Header.Set stores it, so the edge can write the map directly.
+const clientIPKey = "X-Berth-Client-Ip"
+
+var clientIdentityHeaders = []string{ClientIPHeader, ClientCountryHeader, ClientCityHeader, ClientRegionHeader, ClientLatitudeHeader, ClientLongitudeHeader}
 
 func isBerthClientHeader(name string) bool {
 	n := strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(name, http.TrailerPrefix)), "_", "-")

@@ -124,6 +124,8 @@ type invitationInput struct {
 	Token    string `json:"token"`
 	Name     string `json:"name"`
 	Password string `json:"password"`
+	// An existing account with two-factor sign-in also sends a code (acceptInvitation).
+	secondFactor
 }
 
 func (s *server) readInvitation(w http.ResponseWriter, r *http.Request) (invitationInput, *core.Invitation, error) {
@@ -173,6 +175,7 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := s.d.Store.System().UserByEmail(r.Context(), i.Email)
 	existing := err == nil
+	usedRecovery := false
 	if err != nil && !errors.Is(err, core.ErrNotFound) {
 		s.writeError(w, r, err)
 		return
@@ -183,6 +186,29 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 		if e != nil || !ok {
 			s.writeError(w, r, errBadLogin)
 			return
+		}
+		// Accepting signs the user in, so an account with two-factor needs its code here too.
+		// Nothing is spent before the invitation is consumed: a failure leaves it usable.
+		if t, e := s.twoFactorEnrollment(r.Context(), u.ID); e != nil {
+			s.writeError(w, r, e)
+			return
+		} else if t != nil {
+			if in.empty() {
+				s.writeError(w, r, errTwoFactorRequired)
+				return
+			}
+			if !s.allowSecondFactor(w, r, u, true) {
+				return
+			}
+			kind, e := s.checkSecondFactor(r.Context(), u, in.secondFactor)
+			if e != nil {
+				if errors.Is(e, core.ErrNotFound) {
+					e = errBadLogin
+				}
+				s.writeError(w, r, e)
+				return
+			}
+			usedRecovery = kind == "recovery_code"
 		}
 	} else {
 		name, e := validName("name", in.Name, 100)
@@ -231,7 +257,11 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r.WithContext(auth.WithUser(r.Context(), u)), s.d.Store.Org(i.OrgID), "invitation.accept", "invitation:"+i.ID, nil)
+	ar := r.WithContext(auth.WithUser(r.Context(), u))
+	s.audit(ar, s.d.Store.Org(i.OrgID), "invitation.accept", "invitation:"+i.ID, nil)
+	if usedRecovery {
+		s.recoveryCodeUsed(ar, u)
+	}
 	if err := s.startSession(w, r, u); err != nil {
 		s.writeError(w, r, err)
 		return

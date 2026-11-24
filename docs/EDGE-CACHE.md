@@ -2,7 +2,7 @@
 
 A per-ingress-node response cache inside the edge proxy (`internal/agent/edge/cache*.go`).
 RFC 9111 semantics, only for responses the backend explicitly allows. No cross-node sharing,
-no forced-caching rules, no transforms. Every ordinary application hostname goes through the
+no forced-caching rules (public buckets' download domains are the one exception, "Storage hosts"), no transforms. Every ordinary application hostname goes through the
 edge (ARCHITECTURE "Application error provenance"), so every public HTTP service can use it.
 
 ## What is cached
@@ -22,8 +22,9 @@ All of these must hold, else the response passes through with `X-Berth-Cache: BY
 
 A backend opts out entirely with `Cache-Control: no-store`. Only `GET` responses are stored;
 a `HEAD` is answered from the `GET` entry when there is one, else proxied and not stored.
-Responses varying on `X-Berth-Client-IP` or `X-Berth-Client-Country` bypass this cache; old
-entries with either field in `Vary` are not reused. Edge also marks such responses `private` to
+Responses varying on `X-Berth-Client-IP`, `X-Berth-Client-Country` or one of the city headers
+(`X-Berth-Client-City`, `-Region`, `-Latitude`, `-Longitude`) bypass this cache; old
+entries with any of these fields in `Vary` are not reused. Edge also marks such responses `private` to
 prevent downstream shared caches from reusing them. Applications that personalize a response
 using these headers must declare the corresponding `Vary` or prevent shared caching. Without that
 declaration a shared response may be served to other visitors.
@@ -120,6 +121,8 @@ own `Server-Timing` values (`berth-*`) are not stored either; a served entry car
   A beacon never waits for a slot, and page requests do not use these slots.
   `edge_waf_response_transactions`, `edge_waf_response_capacity` and
   `edge_waf_response_overflow_total` are the WAF response-inspection admission (WAF.md);
+  `edge_waf_rate_keys` and `edge_waf_rate_overflow_total` are the clients the custom-rule rate
+  limiter counts and the ones it had no room for (WAF.md "Rate limiting");
 - `EdgeStatus.cache` in Hello and Heartbeat (totals, bytes, per-host hit/miss); `GET /nodes`
   shows it as `edge_cache` so the node page can show hit rate and bytes.
 
@@ -140,6 +143,58 @@ own `Server-Timing` values (`berth-*`) are not stored either; a served entry car
 - CF sends `Accept-Encoding: gzip, br` to the origin, so encoded entries are served to it as
   usual. Range requests from CF bypass the cache.
 - A 304 from the edge refreshes CF's entry.
+
+## Storage hosts
+
+A public bucket's download domain is the one place the cache fills in a lifetime the backend did
+not state (the "no forced-caching rules" above is for application hosts). The panel sends such a
+domain as an `EdgeHost` with `storage {bucket, prefix, cache{mode, ttl_seconds, swr_seconds,
+max_object_mb}, disk_share_mb}` to ingress agents that advertise `Hello.edge_storage`; other
+nodes keep routing it to the panel's anonymous proxy. The host is anonymous and read-only. It
+ignores every other host control (gate, toolbar, WAF, scripts, geo routing, analytics,
+`cache_off`), serves no `/_berth/` endpoint (a bucket may hold such a key), and the S3 service
+never sees a visitor's credential.
+
+- **Allow-list.** Only `GET`, `HEAD` and `OPTIONS` (a preflight for anything but `GET`/`HEAD` is
+  refused); a non-empty key; no `.` or `..` segment, backslash, NUL or ambiguous escape; query
+  parameters only the six `response-*` S3 overrides. Anything else (a presigned URL's signature
+  among it, `?uploads`, `?acl`, `?versionId`) is answered 404 and never reaches the service. An
+  `Authorization` header is dropped and the request is served as an anonymous one, but never from
+  or into the cache (`BYPASS`). Only `Accept`, `Accept-Encoding`, `User-Agent`, `Origin`,
+  `Range`, `If-*` and the two CORS preflight headers travel on; `Set-Cookie` never comes back.
+- **Rewrite.** `/<key>` becomes `/<bucket>/<prefix><key>` (the host serves nothing outside its
+  prefix), keys keep their encoding, and the service is sent its own address as `Host`.
+- **Lifetime.** An object's own `Cache-Control` (`public`, `private`, `no-store`, `no-cache`,
+  `max-age`, `s-maxage`) wins entirely, and `Expires` is its freshness (the object is only made
+  shared-cacheable). Otherwise the bucket's mode fills in: `ttl` adds
+  `public, max-age=<ttl>, stale-while-revalidate=<swr>` (default 60 s + 300 s), `revalidate`
+  adds `public, max-age=0` (the stored copy is checked with its ETag on every request), `off`
+  proxies without a cache. The header is added to what the visitor sees too. The cache key's
+  deployment is the host's pseudo id (`stor-<generation>`, see ARCHITECTURE "Project object
+  storage"): changing visibility, CORS or the cache setting drops the host's entries.
+- **Never stored.** 404, 403 and 410 (a key read before it is written must not be pinned; the
+  entry of an object deleted since is dropped at the next revalidation), 206 and any response
+  with `Range`, a request with query parameters, a request with credentials, objects larger than
+  the bucket's `max_object_mb` (8 by default, up to 256 MiB; they stream through).
+  **Range is a pass-through in this version**: video and resumable downloads are not served from
+  the cache.
+- **Variants.** `Vary: Origin` is added to every cacheable response (the service answers CORS per
+  origin, and a copy stored without it would serve its absence). At most 8 variants are kept per
+  key, and a response whose `Vary` values exceed 256 bytes is not stored: past the cap the
+  response is served from the service every time.
+- **Disk share.** Storage hosts together hold at most half of the disk tier, and a host at most
+  its `disk_share_mb` (0: no cap beyond that half), evicting their own least recently used
+  entries first, so a busy bucket cannot push the applications' pages out.
+- **Purge.** `POST /orgs/{org}/projects/{project}/storage/buckets/{bucket}/cache/purge`
+  `{prefix?}` (member) records a purge per download domain of the bucket, in the same
+  `ApplyRoutes.edge.purge` list as above; the prefix is a path as the visitor requests it.
+  Writes to the bucket do not pass through the edge, so an overwrite or delete is not purged by
+  itself: the longest an object is served stale is TTL plus stale-while-revalidate; use a
+  content-addressed key, `revalidate` mode or a purge when that is too long. A bucket that turns
+  private leaves the table with the next push; objects cached before it reached a node can be
+  served until then (seconds).
+- **Settings.** `GET/PUT /orgs/{org}/projects/{project}/storage/buckets/{bucket}/cache`
+  (API.md "Object storage"); a bucket that never saved one has `ttl`, 60 s, 300 s, 8 MiB.
 
 ## Configuration
 

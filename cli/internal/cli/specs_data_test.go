@@ -37,6 +37,7 @@ var dataCases = []specCase{
 	{spec: "cron schedule", args: []string{"cron", "schedule", "--org", "org_1", "--project", "prj_1", "--expr", "*/15 * * * *", "--count", "3"}, method: "GET", uri: prj + "/cron/schedule?count=3&expr=%2A%2F15+%2A+%2A+%2A+%2A"},
 
 	{spec: "kv list", args: []string{"kv", "list", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--prefix", "user:", "--limit", "10"}, method: "GET", uri: penv + "/kv?limit=10&prefix=user%3A"},
+	{spec: "kv get", args: []string{"kv", "get", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--key", "a", "--region", "sg"}, method: "GET", uri: penv + "/kv/a?region=sg"},
 	{spec: "kv get", args: []string{"kv", "get", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--key", "user/1"}, method: "GET", uri: penv + "/kv/user%2F1"},
 	{spec: "kv set", args: []string{"kv", "set", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--key", "flag", "--value", "on"}, method: "PUT", uri: penv + "/kv/flag", body: `{"value":"on","encoding":"utf8","ttl_seconds":0}`},
 	{spec: "kv set", args: []string{"kv", "set", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--key", "blob", "--value", "AAEC", "--encoding", "base64", "--ttl-seconds", "60"}, method: "PUT", uri: penv + "/kv/blob", body: `{"value":"AAEC","encoding":"base64","ttl_seconds":60}`},
@@ -76,6 +77,7 @@ var dataCases = []specCase{
 	{spec: "capability valkey-members", args: []string{"capability", "valkey-members", "--org", "org_1", "--project", "prj_1", "--members", "3"}, method: "PUT", uri: prj + "/capabilities/valkey/members", body: `{"members":3}`},
 	{spec: "capability valkey-regions", args: []string{"capability", "valkey-regions", "--org", "org_1", "--project", "prj_1", "--regions", "hk,us-west"}, method: "PUT", uri: prj + "/capabilities/valkey/regions", body: `{"deployment_regions":["hk","us-west"]}`},
 	{spec: "capability valkey-regions", args: []string{"capability", "valkey-regions", "--org", "org_1", "--project", "prj_1", "--regions", ""}, method: "PUT", uri: prj + "/capabilities/valkey/regions", body: `{"deployment_regions":[]}`},
+	{spec: "capability valkey-mode", args: []string{"capability", "valkey-mode", "--org", "org_1", "--project", "prj_1", "--mode", "regional", "--regions", "nrt,sgp", "--members-per-cell", "3"}, method: "PUT", uri: prj + "/capabilities/valkey/mode", body: `{"members_per_cell":3,"mode":"regional","regions":["nrt","sgp"]}`},
 	{args: []string{"database", "import-url", "--org", "org_1", "--service", "svc_1", "--url", "https://x", "--header-value", "a", "--header-value-file", "@FILE@"}, file: "b", errContains: "--header-value and --header-value-file are exclusive"},
 	{args: []string{"capability", "valkey-members", "--org", "org_1", "--project", "prj_1"}, errContains: "--members is required"},
 }

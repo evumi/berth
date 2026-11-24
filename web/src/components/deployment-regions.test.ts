@@ -14,6 +14,11 @@ const options: RegionOption[] = [
   { region: 'us-west', workers: 1, available: true },
 ]
 const noop = () => {}
+const engineOptions: RegionOption[] = [
+  { region: 'hk', workers: 2, available: true, engines: ['podman', 'docker'] },
+  { region: 'sg', workers: 0, available: false, engines: ['podman'] },
+  { region: 'us-west', workers: 1, available: true },
+]
 const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;')
 
 function render(p: Partial<RegionsViewProps> & { saved?: string[]; actions?: RegionsAction[] } = {}) {
@@ -35,6 +40,18 @@ const checked = (html: string, testid: string) => new RegExp(`aria-checked="true
 const unchecked = (html: string, testid: string) => new RegExp(`aria-checked="false"[^>]*data-testid="${testid}"`).test(html)
 
 describe('RegionsView', () => {
+  it('shows the engines of each region under its name as visible text, only when the panel reports them', () => {
+    const html = render({ options: engineOptions })
+    expect(html).toContain(`data-testid="region-engines-hk">${r.enginesHint('Docker · Podman')}<`)
+    expect(html).toContain(`data-testid="region-engines-sg">${r.enginesHint('Podman')}<`)
+    expect(html).not.toMatch(/title="[^"]*Podman/)
+    expect(html).not.toContain('region-engines-us-west')
+    expect(render()).not.toContain('region-engines-')
+  })
+  it('names the engine of the volume node', () => {
+    const p = plan({ volume: { node_name: 'hk-1', region: 'hk', in_selection: true, container_engine: 'podman' } })
+    expect(render({ saved: ['hk'], current: p })).toContain(escape(r.volume('hk-1', 'hk', 'Podman')))
+  })
   it('shows Auto (Berth schedules) selected by default, with its explanation and no order', () => {
     const html = render()
     expect(checked(html, 'regions-auto')).toBe(true)

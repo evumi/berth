@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,8 +125,7 @@ func TestAnonymousObjectProxyPreservesEscapingAndHeaders(t *testing.T) {
 		"/dir%2fsub//a+b%252F.txt",
 	} {
 		t.Run(key, func(t *testing.T) {
-			query := "response-content-disposition=inline%3B+filename%3Dtest&response-content-type=image%2Fpng"
-			r := httptest.NewRequest(http.MethodGet, "http://files.example.com"+key+"?"+query, strings.NewReader("discard"))
+			r := httptest.NewRequest(http.MethodGet, "http://files.example.com"+key, strings.NewReader("discard"))
 			r.Host = "FILES.example.com.:443"
 			r.Header.Set("Authorization", "AWS admin-secret")
 			r.Header.Set("Cookie", "session=panel-secret")
@@ -141,7 +141,7 @@ func TestAnonymousObjectProxyPreservesEscapingAndHeaders(t *testing.T) {
 				t.Fatalf("response %d %q", w.Code, w.Body.String())
 			}
 			got := <-requests
-			if want := "/public-bucket" + key + "?" + query; got.uri != want {
+			if want := "/public-bucket" + key; got.uri != want {
 				t.Fatalf("request URI = %q, want %q", got.uri, want)
 			}
 			if got.host != strings.TrimPrefix(upstream.URL, "http://") || got.body != "" {
@@ -159,6 +159,37 @@ func TestAnonymousObjectProxyPreservesEscapingAndHeaders(t *testing.T) {
 				t.Errorf("unexpected response headers: %v", w.Header())
 			}
 		})
+	}
+}
+
+// VaultS3 5.0.11+ answers an anonymous request with response-* parameters 400. The proxy answers
+// that itself, with a message, instead of forwarding it (or dropping the parameters, which would
+// serve another Content-Type or Content-Disposition than the link asked for).
+func TestResponseOverridesAreRefusedWithoutReachingTheBackend(t *testing.T) {
+	var hit atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hit.Add(1) }))
+	defer upstream.Close()
+	h, _ := fixture(t, strings.TrimPrefix(upstream.URL, "http://"))
+	for _, query := range []string{
+		"response-content-type=image%2Fpng", "response-content-disposition=attachment", "response-content-language=en",
+		"response-expires=0", "response-cache-control=no-store", "response-content-encoding=gzip",
+		"response-content-type=text%2Fplain&response-content-disposition=inline",
+	} {
+		r := httptest.NewRequest(http.MethodGet, "http://files.example.com/dir/file.png?"+query, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "response-*") {
+			t.Errorf("%s: %d %q", query, w.Code, w.Body.String())
+		}
+	}
+	// An override next to a parameter that was never allowed is still just not found.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "http://files.example.com/file?response-content-type=x&policy", nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("override with policy: %d", w.Code)
+	}
+	if n := hit.Load(); n != 0 {
+		t.Fatalf("%d requests reached the backend", n)
 	}
 }
 

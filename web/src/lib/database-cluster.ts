@@ -18,3 +18,17 @@ export function isReplicableDatabase(s: Pick<Service, 'source' | 'd2'>): boolean
 export function hasDatabaseMembers(s: Pick<Service, 'source' | 'd2' | 'replicas'>): boolean {
   return isClusteredDatabase(s) || (isD2Database(s) && s.replicas > 1)
 }
+
+/**
+ * The first deployment region is where a replicated database's primary belongs. When the
+ * placement plan shows the primary elsewhere, returns both regions so the page can say so.
+ */
+export function primaryOutsidePreferred(
+  plan: { instances: readonly { role?: string; region: string }[] } | undefined,
+  regions: readonly string[] | undefined,
+): { primary: string; preferred: string } | null {
+  const preferred = regions?.[0]
+  const primary = plan?.instances.find((i) => i.role === 'primary')
+  if (!preferred || !primary || primary.region === preferred) return null
+  return { primary: primary.region, preferred }
+}

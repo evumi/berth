@@ -47,6 +47,7 @@ type Store struct {
 	geoSettings      map[string]core.ServiceGeoRouting
 	edgeCache        map[string]core.ServiceEdgeCache
 	wafSettings      map[string]core.WAFSettings
+	wafUpdate        sync.Mutex // serialises UpdateWAFSettings (mu is taken inside it)
 	wafEvents        []core.WAFEvent
 	scriptVersions   map[string]core.ScriptVersion
 	scriptBindings   map[string]core.ScriptBinding

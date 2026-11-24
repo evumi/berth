@@ -102,7 +102,7 @@ func (m *Manager) EnvQueues(ctx context.Context, orgID, projectID, envID string)
 		}
 		eq.Queues = append(eq.Queues, &agentpb.QueueDef{Name: q.Name, Mode: q.Mode, ConsumerServiceId: q.ConsumerServiceID, Path: q.Path,
 			MaxBatchSize: int32(q.MaxBatchSize), MaxBatchTimeoutSeconds: int32(q.MaxBatchTimeout), Concurrency: int32(q.Concurrency),
-			MaxAttempts: int32(q.MaxAttempts), TimeoutSeconds: int32(q.TimeoutSeconds), RetentionSeconds: int32(q.RetentionSeconds)})
+			MaxAttempts: int32(q.MaxAttempts), TimeoutSeconds: int32(q.TimeoutSeconds), RetentionSeconds: int32(q.RetentionSeconds), RouteToConsumers: q.RouteToConsumers && !alarms})
 	}
 	return eq, nil
 }

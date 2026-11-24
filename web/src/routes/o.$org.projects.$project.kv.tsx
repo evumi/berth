@@ -5,7 +5,9 @@ import { KeyRound, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Environment, KvEncoding, KvItem, ProjectCapabilities } from '@/lib/types'
+import { RegionSwitcher } from '@/components/region-switcher'
 import { KV_SNIPPETS, base64ToUtf8, expires, isBase64, parseTtl, utf8ToBase64, type KvSnippetId } from '@/lib/capabilities'
+import { isRegional, resolveRegion, sameQueryOtherCell, selectedCell } from '@/lib/valkey-cells'
 import { fmtBytes } from '@/lib/utils'
 import { errorText, useLang, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
@@ -29,7 +31,10 @@ import { CodeBlock } from '@/components/code-block'
 import { looksLikeJson } from '@/lib/code-edit'
 
 export const Route = createFileRoute('/o/$org/projects/$project/kv')({
-  validateSearch: (s: Record<string, unknown>): { env?: string } => (typeof s.env === 'string' ? { env: s.env } : {}),
+  validateSearch: (s: Record<string, unknown>): { env?: string; region?: string } => ({
+    ...(typeof s.env === 'string' ? { env: s.env } : {}),
+    ...(typeof s.region === 'string' && s.region ? { region: s.region } : {}),
+  }),
   loader: ({ context: { queryClient: qc }, params: { org, project } }) =>
     Promise.all([qc.ensureQueryData(q.project(org, project)), qc.ensureQueryData(q.environments(org, project))]),
   ...pageDefaults,
@@ -61,12 +66,24 @@ function KvView({ org, project, caps, canWrite }: { org: string; project: string
   const shown = capabilityEnvironments(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
   const env = shown.find((e) => e.id === (envs.items.some((old) => old.id === search.env && old.kind === 'preview') ? 'preview' : search.env)) ?? prod
-  const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
+  // The region stays in the URL, so a reload and back/forward land on the same cell. Previews use the home cell only.
+  const regional = isRegional(caps.valkey)
+  const region = regional && env?.kind !== 'preview' ? resolveRegion(caps.valkey, search.region) : ''
+  const cell = regional ? selectedCell(caps.valkey, region) : undefined
+  const select = (id: string) => navigate({ search: { ...(id === prod?.id ? {} : { env: id }), ...(search.region ? { region: search.region } : {}) }, replace: true })
+  const selectRegion = (next: string) => navigate({ search: (prev) => ({ ...prev, region: next || undefined }) })
   const [view, setView] = React.useState<'data' | 'connect'>('data')
-  const st = caps.valkey.status
+  const st = cell?.status ?? caps.valkey.status
+  const [fetching, setFetching] = React.useState(false)
   return (
     <>
-      <EnvTabs reset={{ org, project, capability: 'kv' }} envs={shown} current={env?.id} onSelect={select} />
+      <EnvTabs
+        reset={{ org, project, capability: 'kv' }}
+        envs={shown}
+        current={env?.id}
+        onSelect={select}
+        actions={regional && view === 'data' ? env?.kind === 'preview' ? <span className="font-desc text-sm text-description">{t.kvCells.noPreviewRegions}</span> : <RegionSwitcher valkey={caps.valkey} value={region} onChange={selectRegion} label={t.kvCells.switcherKv} loading={fetching} /> : undefined}
+      />
       <CapabilityViews value={view} onChange={setView} label={t.capPage.kv.title} options={[
         { value: 'data', label: t.capabilityViews.data },
         { value: 'connect', label: t.capabilityViews.connect },
@@ -75,17 +92,17 @@ function KvView({ org, project, caps, canWrite }: { org: string; project: string
       {!canWrite && <Callout>{t.kv.viewerHint}</Callout>}
       {st === 'provisioning' || st === 'none' ? (
         <Callout title={t.caps.valkeyStatus.provisioning} action={<Spinner />}>
-          {t.kv.provisioning}
+          {cell && regional ? t.kvCells.cellNotReady(cell.region) : t.kv.provisioning}
         </Callout>
       ) : st === 'deleting' ? (
         <Callout tone="warn">{t.kv.deleting}</Callout>
       ) : st === 'failed' ? (
         <Callout tone="danger" title={t.kv.failedTitle}>
-          {caps.valkey.error && <span className="block break-words font-mono text-sm">{caps.valkey.error}</span>}
+          {(cell?.error ?? caps.valkey.error) && <span className="block break-words font-mono text-sm">{cell?.error ?? caps.valkey.error}</span>}
           <span className="mt-1 block">{t.caps.failedHint}</span>
         </Callout>
       ) : (
-        env && <KvBrowser key={JSON.stringify([org, project, env.id])} org={org} project={project} env={env} canWrite={canWrite} />
+        env && <KvBrowser key={JSON.stringify([org, project, env.id])} org={org} project={project} env={env} region={region} canWrite={canWrite} onFetching={setFetching} />
       )}
       </>}
       {view === 'connect' && <KvConnect />}
@@ -103,7 +120,7 @@ function fmtTtl(t: Messages, s: number): string {
 
 const col = columnHelper<KvItem>()
 
-function KvBrowser({ org, project, env, canWrite }: { org: string; project: string; env: Environment; canWrite: boolean }) {
+function KvBrowser({ org, project, env, region, canWrite, onFetching }: { org: string; project: string; env: Environment; region: string; canWrite: boolean; onFetching: (v: boolean) => void }) {
   const t = useT()
   const qc = useQueryClient()
   const [input, setInput] = React.useState('')
@@ -114,12 +131,14 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
   }, [input])
   const [editing, setEditing] = React.useState<KvItem | 'new'>()
   const [deleting, setDeleting] = React.useState<KvItem>()
+  const cellKey = qk.kvCell(org, project, env.id, region)
+  const queryKey = [...cellKey, 'keys', prefix]
   const keys = useInfiniteQuery({
-    queryKey: [...qk.kv(org, project, env.id), prefix],
+    queryKey,
     queryFn: async ({ pageParam }) => {
       const batch = pageParam.buffered.length
         ? { items: pageParam.buffered, next: pageParam.cursor }
-        : await api.kvKeys(org, project, env.id, { prefix, cursor: pageParam.cursor || undefined, limit: PAGE })
+        : await api.kvKeys(org, project, env.id, { prefix, cursor: pageParam.cursor || undefined, limit: PAGE, region })
       // SCAN's COUNT is a hint: preserve oversized batches without rendering over 50 rows.
       const buffered = batch.items.slice(PAGE)
       return { items: batch.items.slice(0, PAGE), next: buffered.length ? 'buffered' : batch.next, cursor: batch.next, buffered }
@@ -127,19 +146,23 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
     initialPageParam: { cursor: '', buffered: [] as KvItem[] },
     getNextPageParam: (last) => last.next ? { cursor: last.cursor, buffered: last.buffered } : undefined,
     retry: false,
+    // Switching region keeps the previous cell's keys on screen until the next cell's arrive.
+    placeholderData: (prev, prevQuery) => (prevQuery && sameQueryOtherCell(prevQuery.queryKey, queryKey) ? prev : undefined),
   })
   // Switched off elsewhere meanwhile: let the page fall back to its "turn on" view.
   React.useEffect(() => {
     if (keys.error instanceof ApiError && keys.error.code === 'capability_disabled') void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) })
   }, [keys.error, qc, org, project])
-  const pagination = useCursorPagination(keys, JSON.stringify([org, project, env.id, prefix]))
+  const pagination = useCursorPagination(keys, JSON.stringify([org, project, env.id, region, prefix]))
   const { items } = pagination
+  const switching = keys.isPlaceholderData
+  React.useEffect(() => onFetching(switching), [onFetching, switching])
   const del = useMutation({
-    mutationFn: (key: string) => api.kvDelete(org, project, env.id, key),
+    mutationFn: (key: string) => api.kvDelete(org, project, env.id, key, region),
     onSuccess: () => {
       setDeleting(undefined)
       toast(t.kv.deleted)
-      void qc.invalidateQueries({ queryKey: qk.kv(org, project, env.id) })
+      void qc.invalidateQueries({ queryKey: cellKey })
       void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) })
     },
     onError: (e) => {
@@ -209,7 +232,7 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
           </Button>
         )}
       </div>
-      <Card data-testid="kv-keys">
+      <Card data-testid="kv-keys" aria-busy={switching || undefined} className={switching ? 'opacity-60 transition-opacity duration-100' : 'transition-opacity duration-100'}>
         {keys.isError && !(keys.error instanceof ApiError && keys.error.code === 'capability_disabled') && (
           <ErrorState error={keys.error} onRetry={() => keys.isFetchNextPageError ? keys.fetchNextPage() : keys.refetch()} />
         )}
@@ -245,6 +268,7 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
           org={org}
           project={project}
           env={env}
+          region={region}
           item={editing === 'new' ? undefined : editing}
           onClose={() => setEditing(undefined)}
         />
@@ -264,13 +288,13 @@ function KvBrowser({ org, project, env, canWrite }: { org: string; project: stri
 }
 
 /** View and edit one key (members), or add a new one. Only string keys can be written. */
-function KvKeyDialog({ org, project, env, item, onClose }: { org: string; project: string; env: Environment; item?: KvItem; onClose: () => void }) {
+function KvKeyDialog({ org, project, env, region, item, onClose }: { org: string; project: string; env: Environment; region: string; item?: KvItem; onClose: () => void }) {
   const t = useT()
   const qc = useQueryClient()
   const isNew = !item
   const current = useQuery({
-    queryKey: [...qk.kv(org, project, env.id), 'value', item?.key ?? ''],
-    queryFn: () => api.kvGet(org, project, env.id, item!.key),
+    queryKey: [...qk.kvCell(org, project, env.id, region), 'value', item?.key ?? ''],
+    queryFn: () => api.kvGet(org, project, env.id, item!.key, region),
     enabled: !isNew,
     retry: false,
     staleTime: 0,
@@ -310,7 +334,7 @@ function KvKeyDialog({ org, project, env, item, onClose }: { org: string; projec
       const secs = parseTtl(ttl)!
       if (isNew) {
         // Adding never overwrites: an existing key is edited from the list.
-        const exists = await api.kvGet(org, project, env.id, k).then(
+        const exists = await api.kvGet(org, project, env.id, k, region).then(
           () => true,
           (e) => {
             if (e instanceof ApiError && e.status === 404 && e.code === 'not_found') return false
@@ -319,11 +343,11 @@ function KvKeyDialog({ org, project, env, item, onClose }: { org: string; projec
         )
         if (exists) throw new KeyExists()
       }
-      return api.kvPut(org, project, env.id, k, { value: encoding === 'base64' ? value.replace(/\s+/g, '') : value, encoding, ttl_seconds: secs })
+      return api.kvPut(org, project, env.id, k, { value: encoding === 'base64' ? value.replace(/\s+/g, '') : value, encoding, ttl_seconds: secs }, region)
     },
     onSuccess: () => {
       toast(t.kv.saved)
-      void qc.invalidateQueries({ queryKey: qk.kv(org, project, env.id) })
+      void qc.invalidateQueries({ queryKey: qk.kvCell(org, project, env.id, region) })
       void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) })
       onClose()
     },

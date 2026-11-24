@@ -204,3 +204,35 @@ describe('default client', () => {
     expect(last().method).toBe('DELETE');
   });
 });
+
+describe('regional queues', () => {
+  it('sends to a region, with spill, and reads where the message went', async () => {
+    const { f, last } = fake({
+      'POST /v1/queues/emails/messages': [201, { id: 'm1', deduplicated: false, region: 'sgp', spilled_from: 'nrt' }],
+      'POST /v1/queues/emails/messages/batch': [201, { items: [{ id: 'b1', deduplicated: false, region: 'sgp' }] }],
+    });
+    const q = createClient({ url: URL_, token: TOKEN, fetch: f }).queue('emails');
+    expect(await q.send({ n: 1 }, { region: 'sgp', spill: true, dedupId: 'd' })).toEqual({ id: 'm1', deduplicated: false, region: 'sgp', spilledFrom: 'nrt' });
+    expect(last().body).toEqual({ body: { n: 1 }, dedup_id: 'd', region: 'sgp', spill: true });
+    // Without options the request is what it always was, and so is the answer.
+    await q.send('x', { contentType: 'text' });
+    expect(last().body).toEqual({ body: 'x', content_type: 'text' });
+    const r = await q.sendBatch([{ body: 1 }], { region: 'sgp', delaySeconds: 3 });
+    expect(last().body).toEqual({ messages: [{ body: 1 }], delay_seconds: 3, region: 'sgp' });
+    expect(r.items).toEqual([{ id: 'b1', deduplicated: false, region: 'sgp' }]);
+    expect(r.ids).toEqual(['b1']);
+  });
+
+  it('pulls from a region and passes the lease back untouched', async () => {
+    const { f, last } = fake({
+      'POST /v1/queues/jobs/messages/pull': [200, { messages: [{ id: 'm', lease_id: 'sgp@m.1', body: 1, content_type: 'json', attempts: 1, timestamp_ms: 5 }] }],
+      'POST /v1/queues/jobs/messages/ack': [200, { acked: 1, retried: 0, dead: 0 }],
+    });
+    const q = createClient({ url: URL_, token: TOKEN, fetch: f }).queue('jobs');
+    const { messages } = await q.pull({ region: 'sgp', batchSize: 5 });
+    expect(last().body).toEqual({ batch_size: 5, region: 'sgp' });
+    expect(messages[0]!.leaseId).toBe('sgp@m.1');
+    await q.ack({ acks: [messages[0]!.leaseId] });
+    expect(last().body).toEqual({ acks: [{ lease_id: 'sgp@m.1' }], retries: [] });
+  });
+});

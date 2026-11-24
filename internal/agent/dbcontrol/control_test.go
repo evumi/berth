@@ -94,6 +94,7 @@ func TestParse(t *testing.T) {
 	}{
 		{"pg primary", parsePgStatus, "0||0|0/3000060\n", "primary", true, 0},
 		{"pg replica", parsePgStatus, "1|streaming|128|0/3000060\n", "replica", true, 128},
+		{"pg replica with upstream", parsePgStatus, "1|streaming|128|0|0/3000060|pg--m1\n", "replica", true, 128},
 		{"pg replica catching up", lastLine(parsePgStatus), "t\n1|startup|0|0/3000060\n", "replica", false, 0},
 		{"mysql primary", parseMySQLStatus, "0\t\t\t0\tuuid:1-5\n", "primary", true, 0},
 		{"mysql replica", parseMySQLStatus, "1\tON\tON\t2\tuuid:1-5\n", "replica", true, 2},
@@ -539,5 +540,147 @@ func TestMongoScriptsDetectConfigWithHello(t *testing.T) {
 		if strings.Contains(s, "s.code!==94") || strings.Contains(s, `replSetGetStatus:1});if(!s.ok)`) {
 			t.Errorf("%s still relies on a failed replSetGetStatus returning", name)
 		}
+	}
+}
+
+// mark_promoted writes the container's own start token (never argv) where the member script
+// reads it; follow removes it before repointing.
+func TestRedisPromotedMark(t *testing.T) {
+	withToken := map[string]string{"REDIS_PASSWORD": secret, core.DBStartTokenEnv: "tok-1"}
+	p, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: "mark_promoted"}, withToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 || !slices.Equal(p.steps[0].argv, []string{"dd", "of=" + core.RedisPromotedFile, "status=none"}) || p.steps[0].stdin != "tok-1\n" {
+		t.Fatalf("mark_promoted steps %+v", p.steps)
+	}
+	if _, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: "mark_promoted"}, env); err == nil {
+		t.Fatal("marked a container without a start token")
+	}
+	f, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: "follow", Target: "db--m1"}, withToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.steps) != 2 || !slices.Equal(f.steps[0].argv, []string{"rm", "-f", core.RedisPromotedFile}) {
+		t.Fatalf("follow steps %+v", f.steps)
+	}
+}
+
+// MySQL: mark_promoted writes the container's own start token (never argv, never a password);
+// fence, follow and clone remove the mark first, so a restart of a demoted member cannot come
+// up writable beside the new primary.
+func TestMySQLPromotedMark(t *testing.T) {
+	withToken := map[string]string{"MYSQL_ROOT_PASSWORD": secret, core.DBStartTokenEnv: "tok-1"}
+	p, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "mark_promoted"}, withToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 || !slices.Equal(p.steps[0].argv, []string{"dd", "of=" + core.MySQLPromotedFile, "status=none"}) || p.steps[0].stdin != "tok-1\n" {
+		t.Fatalf("mark_promoted steps %+v", p.steps)
+	}
+	if _, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "mark_promoted"}, env); err == nil {
+		t.Fatal("marked a container without a start token")
+	}
+	for _, op := range []string{"fence", "follow", "clone"} {
+		q := &agentpb.DatabaseControl{Kind: "mysql", Op: op, Target: "db--m1"}
+		f, err := plan(q, withToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(f.steps) != 2 || !slices.Equal(f.steps[0].argv, []string{"rm", "-f", core.MySQLPromotedFile}) {
+			t.Fatalf("%s steps %+v", op, f.steps)
+		}
+		for _, s := range f.steps {
+			if strings.Contains(strings.Join(s.argv, " "), secret) || strings.Contains(strings.Join(s.argv, " "), "tok-1") {
+				t.Errorf("%s: secret or token in argv %q", op, s.argv)
+			}
+		}
+	}
+	// promote is the only op that reopens the member for writes and leaves the mark alone.
+	pr, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "promote"}, withToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range pr.steps {
+		if slices.Contains(s.argv, core.MySQLPromotedFile) {
+			t.Fatalf("promote touches the mark: %+v", s.argv)
+		}
+	}
+}
+
+// A replaced MySQL member keeps its data but gets a new hostname, which names its relay logs by
+// default: follow resets the replica before repointing it, or START REPLICA cannot open them.
+func TestMySQLFollowResetsReplica(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "follow", Target: "db--m1"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql := p.steps[len(p.steps)-1].stdin
+	stop, reset, change := strings.Index(sql, "STOP REPLICA;"), strings.Index(sql, "RESET REPLICA;"), strings.Index(sql, "CHANGE REPLICATION SOURCE")
+	if stop < 0 || reset < stop || change < reset || strings.Contains(sql, "RESET REPLICA ALL") {
+		t.Fatalf("follow SQL order: %q", strings.ReplaceAll(sql, secret, "***"))
+	}
+}
+
+// Postgres: mark_promoted writes the container's own start token into PGDATA (never argv) where
+// the member script reads it; a missing token is refused.
+func TestPostgresPromotedMark(t *testing.T) {
+	withToken := map[string]string{"POSTGRES_PASSWORD": secret, "PGDATA": "/data/pg", core.DBStartTokenEnv: "tok-1"}
+	p, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "mark_promoted"}, withToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 1 || !slices.Equal(p.steps[0].argv, []string{"dd", "of=/data/pg/" + core.PostgresPromotedName, "status=none"}) || p.steps[0].stdin != "tok-1\n" {
+		t.Fatalf("mark_promoted steps %+v", p.steps)
+	}
+	if strings.Contains(strings.Join(p.steps[0].argv, " "), "tok-1") {
+		t.Fatal("the token is in argv")
+	}
+	// The official image's default data directory when the control environment names none.
+	d, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "mark_promoted"}, map[string]string{core.DBStartTokenEnv: "tok-1"})
+	if err != nil || d.steps[0].argv[1] != "of=/var/lib/postgresql/data/"+core.PostgresPromotedName {
+		t.Fatalf("default path: %v %+v", err, d)
+	}
+	if _, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "mark_promoted"}, env); err == nil {
+		t.Fatal("marked a container without a start token")
+	}
+}
+
+// MySQL promote with no fenced primary's position (a forced promotion) first waits until the
+// replica applied what it received: RESET REPLICA ALL discards the relay logs. With a position
+// (a switchover) it waits for that position instead.
+func TestMySQLPromoteWithoutAPositionDrainsTheRelayLog(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "promote"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.steps) != 2 {
+		t.Fatalf("steps %d", len(p.steps))
+	}
+	sql := p.steps[0].stdin
+	if !strings.Contains(sql, "RECEIVED_TRANSACTION_SET") || !strings.Contains(sql, "WAIT_FOR_EXECUTED_GTID_SET") {
+		t.Fatalf("first step %q", sql)
+	}
+	if p.steps[0].check == nil || p.steps[0].check([]byte("0\n")) != nil || p.steps[0].check([]byte("1\n")) == nil || p.steps[0].check([]byte("-1\n")) == nil {
+		t.Fatal("the drain wait does not reject a timeout")
+	}
+	if !strings.Contains(p.steps[1].stdin, "RESET REPLICA ALL") {
+		t.Fatalf("second step %v", p.steps[1].argv)
+	}
+	q, err := plan(&agentpb.DatabaseControl{Kind: "mysql", Op: "promote", Position: "uuid:1-5"}, env)
+	if err != nil || len(q.steps) != 2 || strings.Contains(q.steps[0].stdin, "RECEIVED_TRANSACTION_SET") {
+		t.Fatalf("switchover promote: %v %+v", err, q)
+	}
+}
+
+func TestParsePgStatusUpstream(t *testing.T) {
+	r, err := parsePgStatus([]byte("1|streaming|0|0|0/3000060|pg--m1\n"))
+	if err != nil || r.GetUpstream() != "pg--m1" || r.GetLagSeconds() != 0 || r.GetPosition() != "0/3000060" {
+		t.Fatalf("%v %v", r, err)
+	}
+	// An agent's older five-column answer has no upstream.
+	r, err = parsePgStatus([]byte("1|streaming|0|7|0/3000060\n"))
+	if err != nil || r.GetUpstream() != "" || r.GetLagSeconds() != 7 {
+		t.Fatalf("%v %v", r, err)
 	}
 }

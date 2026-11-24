@@ -97,6 +97,17 @@ type Manager struct {
 	MessagesPerDay int
 	// MemoryMB is maxmemory of new project Valkeys (default DefaultMemoryMB).
 	MemoryMB int
+	// MaxRegions bounds the regions (cells) of a regional Valkey: 0 is core.MaxValkeyCells,
+	// 1 turns regional mode off (it needs two).
+	MaxRegions int
+	// RegionWorkers counts the schedulable workers in each node region, so a cell is only
+	// created where it can run (the scheduler's view; nil: online worker nodes with that label).
+	RegionWorkers func(ctx context.Context) (map[string]int, error)
+	// RegionalCells reports whether a node's agent understands regional Valkey cells and serves
+	// the KV read port (agentsrv.Registry.SupportsRegionalCells): only those nodes' new
+	// containers get BERTH_KV_READ_URL. nil: asked of the Agents wrapper's Inner when it can
+	// say, else no node.
+	RegionalCells func(nodeID string) bool
 	// Image overrides the Valkey image (tests).
 	Image string
 	Now   func() time.Time
@@ -106,7 +117,10 @@ type Manager struct {
 	locks   map[string]*sync.Mutex // project -> lock
 	applied map[string]string      // project -> fingerprint of the ACL users applied
 	tearing map[string]bool        // project -> a teardown is running
-	bg      sync.WaitGroup
+	// pullSeen is the last answer of "a consumer pulled in this cell" (env|queue|region), kept
+	// for when a cell does not answer (consumerroute.go).
+	pullSeen map[string]bool
+	bg       sync.WaitGroup
 }
 
 func (m *Manager) now() time.Time {
@@ -167,6 +181,12 @@ type ValkeyView struct {
 	MemberStatus []ValkeyMemberView `json:"member_status"`
 	// DeploymentRegions is the Valkey service's region allow-list ([] = Auto).
 	DeploymentRegions []string `json:"deployment_regions"`
+	// Mode is single (one Valkey, the default) or regional (one per region). The fields above
+	// describe the home cell; Cells lists every cell, the home cell first (one entry while
+	// single). HomeRegion is the region the home cell runs in ("" when its node has no label).
+	Mode       core.ValkeyMode  `json:"mode"`
+	HomeRegion string           `json:"home_region"`
+	Cells      []ValkeyCellView `json:"cells"`
 }
 
 // ValkeyMemberView is one member of a replicated project Valkey.
@@ -224,7 +244,8 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			return nil, err
 		}
 	}
-	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB(), Members: 1, MemberStatus: []ValkeyMemberView{}, DeploymentRegions: []string{}}
+	v.Valkey = ValkeyView{Status: "none", MemoryLimitMB: m.memoryMB(), Members: 1, MemberStatus: []ValkeyMemberView{}, DeploymentRegions: []string{},
+		Mode: core.ValkeySingle, Cells: []ValkeyCellView{}}
 	pv, err := os.ProjectValkey(ctx, projectID)
 	switch {
 	case errors.Is(err, core.ErrNotFound):
@@ -234,39 +255,55 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 	}
 	at := pv.UpdatedAt
 	v.Valkey = ValkeyView{Status: pv.Status, Error: pv.Error, MemoryLimitMB: pv.MemoryLimitMB, UsedBytes: pv.UsedBytes, UpdatedAt: &at,
-		Members: 1, MemberStatus: []ValkeyMemberView{}, DeploymentRegions: []string{}}
+		Members: 1, MemberStatus: []ValkeyMemberView{}, DeploymentRegions: []string{}, Mode: pv.Mode, HomeRegion: pv.HomeRegion}
+	if v.Valkey.Mode == "" {
+		v.Valkey.Mode = core.ValkeySingle
+	}
 	if t, err := m.target(ctx, os, pv); err == nil {
 		v.Valkey.NodeID = t.nodeID
 	}
-	if err := m.memberStatus(ctx, os, pv, &v.Valkey); err != nil {
+	members, regions, ms, err := m.memberRows(ctx, os, homeCell(pv))
+	if err != nil {
 		return nil, err
+	}
+	if members > 0 {
+		v.Valkey.Members, v.Valkey.DeploymentRegions, v.Valkey.MemberStatus = members, regions, ms
+	}
+	if v.Valkey.Cells, err = m.cellViews(ctx, os, pv, v.Valkey); err != nil {
+		return nil, err
+	}
+	if v.Valkey.HomeRegion == "" && len(v.Valkey.Cells) > 0 {
+		v.Valkey.HomeRegion = v.Valkey.Cells[0].Region // single: where its node is, when labelled
 	}
 	return v, nil
 }
 
-func (m *Manager) memberStatus(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, v *ValkeyView) error {
-	svc, err := os.Service(ctx, pv.ServiceID)
+// memberRows reads a cell's member count, deployment regions and members from its hidden
+// service. members is 0 while the service is gone (being deleted).
+func (m *Manager) memberRows(ctx context.Context, os store.OrgStore, c *cell) (members int, regions []string, rows []ValkeyMemberView, err error) {
+	rows, regions = []ValkeyMemberView{}, []string{}
+	svc, err := os.Service(ctx, c.ServiceID)
 	if errors.Is(err, core.ErrNotFound) {
-		return nil // being deleted
+		return 0, regions, rows, nil // being deleted
 	}
 	if err != nil {
-		return err
+		return 0, nil, nil, err
 	}
-	v.Members = max(svc.Replicas, 1)
+	members = max(svc.Replicas, 1)
 	if svc.DeploymentRegions != nil {
-		v.DeploymentRegions = slices.Clone(svc.DeploymentRegions)
+		regions = slices.Clone(svc.DeploymentRegions)
 	}
-	env, err := prodEnv(ctx, os, pv.ProjectID)
+	env, err := prodEnv(ctx, os, c.ProjectID)
 	if err != nil {
-		return err
+		return 0, nil, nil, err
 	}
 	ms, err := os.DBMembers(ctx, svc.ID, env.ID)
 	if err != nil {
-		return err
+		return 0, nil, nil, err
 	}
 	insts, err := os.ServiceInstances(ctx, svc.ID, env.ID)
 	if err != nil {
-		return err
+		return 0, nil, nil, err
 	}
 	running := map[int]bool{}
 	for _, i := range insts {
@@ -276,9 +313,9 @@ func (m *Manager) memberStatus(ctx context.Context, os store.OrgStore, pv *store
 	}
 	sort.Slice(ms, func(i, j int) bool { return ms[i].Ordinal < ms[j].Ordinal })
 	for _, mb := range ms {
-		v.MemberStatus = append(v.MemberStatus, ValkeyMemberView{Ordinal: mb.Ordinal, Role: mb.Role, NodeID: mb.NodeID, Running: running[mb.Ordinal]})
+		rows = append(rows, ValkeyMemberView{Ordinal: mb.Ordinal, Role: mb.Role, NodeID: mb.NodeID, Running: running[mb.Ordinal]})
 	}
-	return nil
+	return members, regions, rows, nil
 }
 
 // Change is what a Set did (audit meta; no secrets).
@@ -334,10 +371,16 @@ func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enable
 				}
 				ch.Valkey = store.ValkeyProvisioning
 			case pv.Status == store.ValkeyFailed:
-				if err := m.redeploy(ctx, orgID, p.ID, pv, by); err != nil {
+				if err := m.redeploy(ctx, orgID, homeCell(pv), by); err != nil {
 					return nil, nil, err
 				}
 				ch.Valkey = store.ValkeyProvisioning
+			}
+			// A regional project's failed cells are retried the same way ("turn it on again").
+			if pv != nil && pv.Mode == core.ValkeyRegional && pv.Status != store.ValkeyDeleting {
+				if err := m.retryCells(ctx, orgID, pv, by); err != nil {
+					return nil, nil, err
+				}
 			}
 		}
 	} else {
@@ -369,6 +412,16 @@ func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enable
 		if lastBacked && pv.Status != store.ValkeyDeleting {
 			if err := os.SetProjectValkeyStatus(ctx, p.ID, pv.ServiceID, nil, store.ValkeyDeleting, "", m.now()); err != nil {
 				return nil, nil, err
+			}
+			// The cells go with it: the teardown deletes their services before any row.
+			cells, err := os.ProjectValkeyCells(ctx, p.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, c := range cells {
+				if err := os.SetProjectValkeyCellStatus(ctx, p.ID, c.Region, c.ServiceID, nil, store.ValkeyDeleting, "", m.now()); err != nil {
+					return nil, nil, err
+				}
 			}
 			ch.Valkey = store.ValkeyDeleting
 			m.startTeardown(orgID, p.ID, pv.ServiceID)

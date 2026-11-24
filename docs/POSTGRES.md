@@ -7,6 +7,12 @@ serialized by a single file lock, the database can live on managed storage with 
 replication, backups and point-in-time recovery, and the panel binary no longer depends on the
 disk of one machine for its data. Design: [ARCHITECTURE.md](ARCHITECTURE.md#postgresql-store-optional).
 
+This page is about the panel's own state. PostgreSQL **databases that tenants run on Berth** (read
+URLs, forced promotion when a primary's node is lost) are in [RECOVERY.md](RECOVERY.md) (in
+Chinese, "托管数据库") and [API.md](API.md) "Read URLs" and "Forced promotion"; point-in-time
+recovery is in API.md and [proposals/database-pitr.md](proposals/database-pitr.md). A panel on
+PostgreSQL does not change any of that.
+
 Requirements: PostgreSQL 16 or newer, an empty database the panel's role owns (it creates
 tables, indexes, functions and triggers). Only **one panel** may use a database: a second one
 fails at start. This is not a high-availability setup for the panel itself.

@@ -11,6 +11,7 @@ import { installLogHistoryMock } from './log-history'
 import { installAlertsMock } from './alerts'
 import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
+import * as VC from './valkey-cells'
 import { CHAT_URL_EXAMPLE, isAlertEvent, isChatKind, signedChatKind, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { installNodeCleanupMock } from './node-cleanup'
 import { installPitrMock } from './pitr'
@@ -19,6 +20,7 @@ import { installRegionsMock } from './regions'
 import { installAccountsMock } from './accounts'
 import { installCliAuthMock } from './cli-auth'
 import { installSecurityMock, markFreshAuth } from './security'
+import { createTwoFactorMock } from './two-factor'
 import { installWorkerMock } from './worker'
 import { installReleaseMock } from './release'
 import { autoscaleBlock } from '@/lib/autoscale'
@@ -121,10 +123,11 @@ const on = (method: string, pattern: string, h: Handler) =>
 installAnalyticsMock({ on, json, err, flag })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
-installAccountsMock(on, platformAdmin)
+const twoFactor = createTwoFactorMock(flag)
+installAccountsMock(on, platformAdmin, twoFactor)
 installCliAuthMock(on, platformAdmin, ME)
 installSecurityMock({
-  on, flag, admin: () => platformAdmin, user: () => F.users[0]!,
+  on, flag, admin: () => platformAdmin, user: () => F.users[0]!, tf: twoFactor,
   signIn: () => {
     loggedIn = true
     document.cookie = 'berth_csrf=mock-csrf; path=/'
@@ -137,7 +140,7 @@ installDbImportMock(on, json, err)
 installEdgeCacheMock(on, () => platformAdmin)
 const gitConns = installGitConnectionsMock({ on, json, err, flag, admin: () => platformAdmin, role: () => roleOverride })
 installEdgeOverviewMock(on, () => platformAdmin)
-installWAFMock(on, flag)
+installWAFMock(on, flag, { err, role: () => roleOverride, admin: () => platformAdmin })
 installMoeMock(on)
 installLogHistoryMock({
   on, json, err, flag,
@@ -185,6 +188,9 @@ on('POST', '/setup', (_m, b) => {
 })
 on('POST', '/auth/login', (_m, b) => {
   if (b.password !== 'berth1234' && b.password !== 'password') return err(401, 'unauthorized', 'bad credentials')
+  // With two-factor on the password is only the first step: a challenge, no session yet.
+  const second = twoFactor.challenge()
+  if (second) return second
   loggedIn = true
   markFreshAuth()
   document.cookie = 'berth_csrf=mock-csrf; path=/'
@@ -504,7 +510,7 @@ on('POST', '/platform/github-app/manifest', (_m, b) => {
     action_url: `${action}?state=mock`,
     manifest: { name: b.name, url: PANEL, public: !!b.public },
     state: 'mock',
-    form_url: `/api/v1/github/manifest/form?state=mock&org=${encodeURIComponent(b.org ?? 'org_harbor')}`,
+    form_url: `/api/v1/github/manifest/form?state=mock&org=${encodeURIComponent(b.org ?? 'org_harbor')}${b.return_to ? `&return=${encodeURIComponent(b.return_to)}` : ''}`,
   })
 })
 on('POST', '/platform/github-app/urls', (_m, b) => {
@@ -556,7 +562,10 @@ export function simulateGitHub(url: string): string | null {
   if (u.pathname === '/api/v1/github/manifest/form') {
     sessionStorage.setItem('berth_mock_gh', 'none')
     sessionStorage.setItem('berth_mock_ghapp', 'ui')
-    return `/o/${u.searchParams.get('org') ?? 'org_harbor'}/settings/git?github_app=created`
+    // Like the panel: back to the page the flow started on (same org), else Git settings.
+    const org = u.searchParams.get('org') ?? 'org_harbor'
+    const ret = u.searchParams.get('return')
+    return `${ret && ret.startsWith(`/o/${org}/`) ? ret : `/o/${org}/settings/git`}?github_app=created`
   }
   if (u.pathname.endsWith('/installations/new')) {
     const ret = u.searchParams.get('return') ?? '/o/org_harbor/settings/git'
@@ -1032,13 +1041,22 @@ function capView(project: string) {
     queues: { enabled: c.queues },
     alarms: { enabled: c.alarms },
     analytics: { enabled: analyticsEnabled(project) },
-    valkey: { ...c.valkey, deployment_regions: regions.valkeyRegions(project) },
+    valkey: {
+      ...c.valkey,
+      deployment_regions: regions.valkeyRegions(project),
+      mode: VC.isRegionalProject(project) ? 'regional' : 'single',
+      home_region: VC.homeRegionOf(project),
+      cells: VC.cellViews(project),
+    },
   }
 }
 const capProject = (m: RegExpMatchArray) => F.projects.find((x) => x.org_id === m[1] && x.id === m[2])
-on('GET', '/orgs/:org/projects/:project/capabilities', (m) =>
-  capProject(m) ? json(200, capView(m[2]!)) : err(404, 'not_found', 'project not found'),
-)
+on('GET', '/orgs/:org/projects/:project/capabilities', (m) => {
+  if (!capProject(m)) return err(404, 'not_found', 'project not found')
+  // Each read is a poll: a cell being created moves toward ready (or fails, with ?cells=failed).
+  VC.advance(m[2]!, flag('cells', 'ok') === 'failed')
+  return json(200, capView(m[2]!))
+})
 // ?evumi=1 stands svc_web in for an analytics service: DuckDB on a volume under the file handoff.
 if (flag('evumi', '0') === '1') {
   const web = F.services.find((x) => x.id === 'svc_web')
@@ -1075,7 +1093,50 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
     c.settleAt = Date.now() + 4_000
     for (const e of F.environments.filter((x) => x.project_id === p.id)) delete F.kvData[e.id]
     delete F.kvData[`env_resources_${p.id}`]
+    VC.dropCells(p.id, VC.otherCells(p.id).map((x) => x.region))
+    c.valkey.mode = 'single'
+    c.regions = undefined
   }
+  return json(200, capView(p.id))
+})
+
+on('PUT', '/orgs/:org/projects/:project/capabilities/valkey/mode', (m, b) => {
+  const p = capProject(m)
+  if (!p) return err(404, 'not_found', 'project not found')
+  if (roleOverride === 'viewer' || roleOverride === 'member') return err(403, 'forbidden', 'owners only')
+  const c = F.capsOf(p.id)
+  if (b?.mode !== 'single' && b?.mode !== 'regional') return err(422, 'invalid', 'mode must be single or regional', 'mode')
+  if (c.valkey.status === 'none' || c.valkey.status === 'deleting') return err(409, 'conflict', 'the project has no KV store')
+  const home = VC.homeRegionOf(p.id)
+  const existing = VC.otherCells(p.id)
+  // ?cells=reject-confirm: the server refuses every typed name, to see the inline `confirm_required`.
+  const rejecting = flag('cells', 'ok') === 'reject-confirm'
+  const needConfirm = (drop: number) => drop > 0 && (rejecting || b.confirm !== p.name)
+  if (b.mode === 'single') {
+    if (needConfirm(existing.length)) return err(422, 'confirm_required', 'going back to a single store deletes the other regions’ data; confirm with the project name', 'confirm')
+    VC.dropCells(p.id, existing.map((x) => x.region))
+    c.valkey.mode = 'single'
+    c.regions = undefined
+    return json(200, capView(p.id))
+  }
+  const list = b.regions
+  if (!Array.isArray(list) || list.length < 2 || list.length > 4 || list.some((r: unknown) => typeof r !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/.test(r)) || new Set(list).size !== list.length)
+    return err(422, 'invalid', 'regions must be 2 to 4 distinct region labels', 'regions')
+  const per = b.members_per_cell ?? 1
+  if (!VC.validMembers(per)) return err(422, 'invalid', 'members_per_cell must be 1, 3 or 5', 'members_per_cell')
+  if (!list.includes(home)) return err(409, 'conflict', `the home store runs in ${home || 'a node without a region'}; list that region (data does not move)`)
+  if (c.valkey.status !== 'ready') return err(409, 'conflict', 'the home store must be ready first')
+  const dropped = existing.filter((x) => !list.includes(x.region))
+  if (needConfirm(dropped.length)) return err(422, 'confirm_required', 'dropping a region deletes its data; confirm with the project name', 'confirm')
+  const added = list.filter((r: string) => r !== home && !existing.some((x) => x.region === r))
+  const bad = added.find((r: string) => !VC.regionAvailable(r))
+  if (bad) return err(409, 'conflict', `no online worker in ${bad}`)
+  VC.dropCells(p.id, dropped.map((x) => x.region))
+  const now = new Date().toISOString()
+  for (const x of VC.otherCells(p.id)) if (x.status === 'failed') Object.assign(x, { status: 'provisioning', error: '', polls: 0, updated_at: now })
+  for (const r of added) VC.otherCells(p.id).push({ region: r, status: 'provisioning', error: '', members: per, used_bytes: 0, node_id: '', polls: 0, updated_at: now })
+  c.valkey.mode = 'regional'
+  c.regions = list
   return json(200, capView(p.id))
 })
 
@@ -1086,6 +1147,14 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/valkey/members', (m, b) => 
   const n = b?.members
   if (![1, 3, 5].includes(n)) return err(422, 'invalid', 'members must be 1, 3 or 5', 'members')
   const v = F.capsOf(p.id).valkey
+  const cell = typeof b?.region === 'string' && b.region && b.region !== VC.homeRegionOf(p.id) ? VC.otherCells(p.id).find((x) => x.region === b.region) : undefined
+  if (typeof b?.region === 'string' && b.region && b.region !== VC.homeRegionOf(p.id) && !cell) return err(404, 'not_found', `no KV store in ${b.region}`)
+  if (cell) {
+    if (cell.status !== 'ready') return err(409, 'conflict', `the KV store in ${cell.region} is not ready`)
+    if (n === 1 && cell.members > 1) return err(409, 'conflict', 'a replicated Valkey cannot go back to one member')
+    cell.members = n
+    return json(200, capView(p.id))
+  }
   if (v.status === 'none' || v.status === 'deleting') return err(409, 'conflict', 'the project has no Valkey instance')
   if (n === 1 && v.members > 1) return err(409, 'conflict', 'a replicated Valkey cannot go back to one member')
   const nodes = ['node_tokyo1', 'node_tokyo2', 'node_sg1', 'node_tokyo1', 'node_tokyo2']
@@ -1113,13 +1182,17 @@ on('POST', '/orgs/:org/projects/:project/capabilities/:name/reset-preview', (m, 
 const KV = '/orgs/:org/projects/:project/environments/:env/kv'
 const b64ToUtf8 = (s: string) => new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(s), (ch) => ch.charCodeAt(0)))
 const b64Size = (s: string) => Math.floor((s.replace(/=+$/, '').length * 3) / 4)
-function kvStore(m: RegExpMatchArray): Map<string, F.KvEntry> | Response {
+function kvStore(m: RegExpMatchArray, url: URL): Map<string, F.KvEntry> | Response {
   const p = capProject(m)
   const e = capabilityScope(m[2]!, m[3])
   if (!p || !e) return err(404, 'not_found', 'environment not found')
   if (!F.capsOf(p.id).kv) return err(404, 'capability_disabled', 'kv is not enabled for this project')
-  if (F.capsOf(p.id).valkey.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
-  const s = (F.kvData[e.id] ??= new Map())
+  // ?region= picks one cell of a regional store: '' or the home region is the home cell.
+  const cell = VC.resolveCell(p.id, url.searchParams.get('region'))
+  if (!cell) return err(404, 'not_found', 'no KV store in that region')
+  if (cell.region && e.kind === 'preview') return err(422, 'invalid', 'previews use the home region only', 'region')
+  if (cell.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
+  const s = (F.kvData[cell.region ? `${e.id}@${cell.region}` : e.id] ??= new Map())
   // Expired keys disappear, like Valkey's.
   for (const [k, v] of s) if (v.expiresAt && v.expiresAt <= Date.now()) s.delete(k)
   return s
@@ -1127,7 +1200,7 @@ function kvStore(m: RegExpMatchArray): Map<string, F.KvEntry> | Response {
 const kvTtl = (v: F.KvEntry) => (v.expiresAt ? Math.max(1, Math.round((v.expiresAt - Date.now()) / 1000)) : -1)
 const kvSize = (v: F.KvEntry) => v.size ?? (v.binary ? b64Size(v.value) : new TextEncoder().encode(v.value).length)
 on('GET', KV, (m, _b, url) => {
-  const s = kvStore(m)
+  const s = kvStore(m, url)
   if (s instanceof Response) return s
   const prefix = url.searchParams.get('prefix') ?? ''
   const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') ?? 50)))
@@ -1139,18 +1212,18 @@ on('GET', KV, (m, _b, url) => {
     next: from + limit < keys.length ? String(from + limit) : '',
   })
 })
-on('GET', KV + '/:key', (m) => {
+on('GET', KV + '/:key', (m, _b, url) => {
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
-  const s = kvStore(m)
+  const s = kvStore(m, url)
   if (s instanceof Response) return s
   const key = decodeURIComponent(m[4]!)
   const v = s.get(key)
   if (!v) return err(404, 'not_found', 'key not found')
   return json(200, { key, value: v.value, encoding: v.binary ? 'base64' : 'utf8', ttl_seconds: kvTtl(v) })
 })
-on('PUT', KV + '/:key', (m, b) => {
+on('PUT', KV + '/:key', (m, b, url) => {
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
-  const s = kvStore(m)
+  const s = kvStore(m, url)
   if (s instanceof Response) return s
   const key = decodeURIComponent(m[4]!)
   if (!key || key.length > 512) return err(422, 'invalid', 'key must be 1–512 bytes', 'key')
@@ -1180,9 +1253,9 @@ on('PUT', KV + '/:key', (m, b) => {
   const v = s.get(key)!
   return json(200, { key, value: v.value, encoding: v.binary ? 'base64' : 'utf8', ttl_seconds: kvTtl(v) })
 })
-on('DELETE', KV + '/:key', (m) => {
+on('DELETE', KV + '/:key', (m, _b, url) => {
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
-  const s = kvStore(m)
+  const s = kvStore(m, url)
   if (s instanceof Response) return s
   s.delete(decodeURIComponent(m[4]!))
   return json(204, undefined)
@@ -1202,43 +1275,74 @@ const Q_RANGES = {
   retention_seconds: [3600, 604800],
 } as const
 
-/** The environment, after the capability, role and Valkey checks a route asks for. */
-function qctx(m: RegExpMatchArray, cap: 'queues' | 'alarms', opts: { write?: boolean; data?: boolean } = {}): { envId: string; project: string } | Response {
+/**
+ * The environment, after the capability, role and Valkey checks a route asks for. `url` lets a
+ * queue route take `?region=` (a cell of a regional project; alarms live in the home cell).
+ */
+function qctx(m: RegExpMatchArray, cap: 'queues' | 'alarms', opts: { write?: boolean; data?: boolean; url?: URL } = {}): { envId: string; project: string; region: string; cellStatus: string } | Response {
   const p = capProject(m)
   const e = capabilityScope(m[2]!, m[3])
   if (!p || !e) return err(404, 'not_found', 'environment not found')
   const c = F.capsOf(p.id)
   if (!c[cap]) return err(404, 'capability_disabled', `${cap} is not enabled for this project`)
   if (opts.write && roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
-  if (opts.data && c.valkey.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
-  return { envId: e.id, project: p.id }
+  const cell = VC.resolveCell(p.id, cap === 'queues' ? (opts.url?.searchParams.get('region') ?? null) : null)
+  if (!cell) return err(404, 'not_found', 'no KV store in that region')
+  if (cell.region && e.kind === 'preview') return err(422, 'invalid', 'previews use the home region only', 'region')
+  if (opts.data && cell.status !== 'ready') return err(503, 'unavailable', 'the Valkey instance is not ready')
+  return { envId: e.id, project: p.id, region: cell.region, cellStatus: cell.status }
 }
 const valkeyReady = (project: string) => F.capsOf(project).valkey.status === 'ready'
 const consumerName = (id: string) => F.services.find((s) => s.id === id)?.name ?? ''
 
-function queueView(q: F.MockQueueState, project: string) {
-  const ready = valkeyReady(project)
-  return {
-    name: q.name,
-    mode: q.mode,
-    consumer_service_id: q.consumer_service_id,
-    consumer_service_name: consumerName(q.consumer_service_id),
-    path: q.path,
-    max_batch_size: q.max_batch_size,
-    max_batch_timeout: q.max_batch_timeout,
-    concurrency: q.concurrency,
-    max_attempts: q.max_attempts,
-    timeout_seconds: q.timeout_seconds,
-    retention_seconds: q.retention_seconds,
-    created_at: q.created_at,
-    updated_at: q.updated_at,
-    stats: ready ? { ready: q.ready, in_flight: q.in_flight, delayed: q.delayed, dead: q.dlq.length, delivered_1h: q.delivered_1h, failed_1h: q.failed_1h } : null,
+/** Push queues: whether a healthy consumer instance runs on a node that uses the cell (the worker runs in its service's regions). */
+const hasConsumer = (q: F.MockQueueState, region: string): boolean | null => {
+  if (q.mode !== 'push') return null
+  const where = F.services.find((x) => x.id === q.consumer_service_id)?.deployment_regions ?? []
+  return where.length === 0 || where.includes(region)
+}
+
+const queueStats = (s: F.MockQueueState) => ({ ready: s.ready, in_flight: s.in_flight, delayed: s.delayed, dead: s.dlq.length, delivered_1h: s.delivered_1h, failed_1h: s.failed_1h })
+
+/**
+ * `def` is the queue's definition (the home queue's); `state` the numbers of the cell asked for,
+ * `ready` whether that cell can answer (else `stats` is null). A regional project's view adds
+ * `region`, `cells` (every cell with its own stats) and `warnings`.
+ */
+function queueView(def: F.MockQueueState, project: string, envId: string, region = '', state: F.MockQueueState = def, ready = true) {
+  const view = {
+    name: def.name,
+    mode: def.mode,
+    consumer_service_id: def.consumer_service_id,
+    consumer_service_name: consumerName(def.consumer_service_id),
+    path: def.path,
+    max_batch_size: def.max_batch_size,
+    max_batch_timeout: def.max_batch_timeout,
+    concurrency: def.concurrency,
+    max_attempts: def.max_attempts,
+    timeout_seconds: def.timeout_seconds,
+    retention_seconds: def.retention_seconds,
+    route_to_consumers: def.route_to_consumers ?? false,
+    created_at: def.created_at,
+    updated_at: def.updated_at,
+    stats: ready ? queueStats(state) : null,
   }
+  if (!VC.isRegionalProject(project)) return view
+  const cells = VC.cellViews(project).map((c) => ({
+    region: c.region,
+    home: c.home,
+    status: c.status,
+    stats: c.status === 'ready' ? queueStats(c.home ? def : F.queueCellState(envId, c.region, def)) : null,
+    has_consumer: hasConsumer(def, c.region),
+  }))
+  const warnings = cells.filter((c) => c.status === 'ready' && c.has_consumer === false).map((c) => `No instance of ${consumerName(def.consumer_service_id)} runs on a node that uses the ${c.region} store; messages sent there wait.`)
+  return { ...view, region: region || VC.homeRegionOf(project), cells, warnings }
 }
 
 /** Checks the settable fields; the first bad one as a 422. */
 function checkQueueFields(b: Record<string, unknown>, project: string): Response | undefined {
   if (b.mode !== undefined && b.mode !== 'push' && b.mode !== 'pull') return err(422, 'invalid', 'mode must be push or pull', 'mode')
+  if (b.route_to_consumers !== undefined && typeof b.route_to_consumers !== 'boolean') return err(422, 'invalid', 'route_to_consumers must be true or false', 'route_to_consumers')
   for (const [k, [lo, hi]] of Object.entries(Q_RANGES)) {
     const v = b[k]
     if (v === undefined) continue
@@ -1253,12 +1357,14 @@ function checkQueueFields(b: Record<string, unknown>, project: string): Response
   return undefined
 }
 
-function findQueue(m: RegExpMatchArray, opts: { write?: boolean; data?: boolean } = {}) {
-  const c = qctx(m, 'queues', opts)
+/** `def` is the queue's definition (the home queue); `q` the state of the cell `?region=` names (the same object for home). */
+function findQueue(m: RegExpMatchArray, url: URL, opts: { write?: boolean; data?: boolean } = {}) {
+  const c = qctx(m, 'queues', { ...opts, url })
   if (c instanceof Response) return c
-  const q = F.queueEnv(c.envId).get(decodeURIComponent(m[4]!))
-  if (!q) return err(404, 'not_found', 'queue not found')
-  return { ...c, q }
+  const def = F.queueEnv(c.envId).get(decodeURIComponent(m[4]!))
+  if (!def) return err(404, 'not_found', 'queue not found')
+  const q = c.region ? F.queueCellState(c.envId, c.region, def) : def
+  return { ...c, def, q, ready: c.cellStatus === 'ready' }
 }
 
 function pageOf<T>(items: T[], url: URL) {
@@ -1288,10 +1394,12 @@ function pick(list: F.MockDead[], b: any): F.MockDead[] | Response {
   return list.filter((x) => want.has(x.id))
 }
 
-on('GET', QUEUES, (m) => {
-  const c = qctx(m, 'queues')
+on('GET', QUEUES, (m, _b, url) => {
+  const c = qctx(m, 'queues', { url })
   if (c instanceof Response) return c
-  const items = [...F.queueEnv(c.envId).values()].sort((a, b) => a.name.localeCompare(b.name)).map((q) => queueView(q, c.project))
+  const items = [...F.queueEnv(c.envId).values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((q) => queueView(q, c.project, c.envId, c.region, c.region ? F.queueCellState(c.envId, c.region, q) : q, c.cellStatus === 'ready'))
   return json(200, { items, next: '' })
 })
 on('POST', QUEUES, (m, b) => {
@@ -1313,38 +1421,39 @@ on('POST', QUEUES, (m, b) => {
     consumer_service_id: mode === 'push' ? b.consumer_service_id : '',
     path: mode === 'push' ? b.path : '',
     ...Object.fromEntries(Object.keys(Q_RANGES).filter((k) => b[k] !== undefined).map((k) => [k, b[k]])),
+    route_to_consumers: b.route_to_consumers === true,
     created_at: at,
     updated_at: at,
   })
   qs.set(q.name, q)
-  return json(201, queueView(q, c.project))
+  return json(201, queueView(q, c.project, c.envId))
 })
-on('GET', QUEUES + '/:name', (m) => {
-  const r = findQueue(m)
+on('GET', QUEUES + '/:name', (m, _b, url) => {
+  const r = findQueue(m, url)
   if (r instanceof Response) return r
-  return json(200, { ...queueView(r.q, r.project), series: valkeyReady(r.project) ? r.q.series : null })
+  return json(200, { ...queueView(r.def, r.project, r.envId, r.region, r.q, r.ready), series: r.ready ? r.q.series : null })
 })
-on('PATCH', QUEUES + '/:name', (m, b) => {
-  const r = findQueue(m, { write: true })
+on('PATCH', QUEUES + '/:name', (m, b, url) => {
+  const r = findQueue(m, url, { write: true })
   if (r instanceof Response) return r
   if (b?.name !== undefined && b.name !== r.q.name) return err(422, 'invalid', 'name cannot change', 'name')
   const bad = checkQueueFields(b ?? {}, r.project)
   if (bad) return bad
-  const next = { ...r.q, ...b }
+  const next = { ...r.def, ...b }
   if (next.mode === 'pull') Object.assign(next, { consumer_service_id: '', path: '' })
   else if (!next.consumer_service_id) return err(422, 'invalid', 'a push queue needs consumer_service_id', 'consumer_service_id')
   else if (!next.path) return err(422, 'invalid', 'a push queue needs a path', 'path')
-  Object.assign(r.q, next, { updated_at: new Date().toISOString() })
-  return json(200, queueView(r.q, r.project))
+  Object.assign(r.def, next, { updated_at: new Date().toISOString() })
+  return json(200, queueView(r.def, r.project, r.envId))
 })
-on('DELETE', QUEUES + '/:name', (m) => {
-  const r = findQueue(m, { write: true })
+on('DELETE', QUEUES + '/:name', (m, _b, url) => {
+  const r = findQueue(m, url, { write: true })
   if (r instanceof Response) return r
   F.queueEnv(r.envId).delete(r.q.name)
   return json(204, undefined)
 })
-on('POST', QUEUES + '/:name/messages', (m, b) => {
-  const r = findQueue(m, { write: true, data: true })
+on('POST', QUEUES + '/:name/messages', (m, b, url) => {
+  const r = findQueue(m, url, { write: true, data: true })
   if (r instanceof Response) return r
   const ct = b?.content_type ?? 'json'
   if (!['json', 'text', 'bytes'].includes(ct)) return err(422, 'invalid', 'content_type must be json, text or bytes', 'content_type')
@@ -1358,27 +1467,27 @@ on('POST', QUEUES + '/:name/messages', (m, b) => {
   else r.q.ready++
   const last = r.q.series.at(-1)
   if (last) last.published++
-  return json(201, { id, deduplicated: false })
+  return json(201, { id, deduplicated: false, ...(VC.isRegionalProject(r.project) ? { region: r.region || VC.homeRegionOf(r.project) } : {}) })
 })
-on('GET', QUEUES + '/:name/messages/:id', (m) => {
-  const r = findQueue(m, { write: true, data: true })
+on('GET', QUEUES + '/:name/messages/:id', (m, _b, url) => {
+  const r = findQueue(m, url, { write: true, data: true })
   if (r instanceof Response) return r
   const id = decodeURIComponent(m[5]!)
   const x = r.q.messages.get(id) ?? r.q.dlq.find((d) => d.id === id)
   return x ? json(200, msgView(x)) : err(404, 'not_found', 'message not found')
 })
 on('GET', QUEUES + '/:name/deliveries', (m, _b, url) => {
-  const r = findQueue(m, { data: true })
+  const r = findQueue(m, url, { data: true })
   if (r instanceof Response) return r
   return json(200, { items: r.q.deliveries.slice(0, Math.min(200, Number(url.searchParams.get('limit') ?? 50))), next: '' })
 })
 on('GET', QUEUES + '/:name/dlq', (m, _b, url) => {
-  const r = findQueue(m, { data: true })
+  const r = findQueue(m, url, { data: true })
   if (r instanceof Response) return r
   return json(200, pageOf(r.q.dlq.map(deadView), url))
 })
-on('POST', QUEUES + '/:name/dlq/replay', (m, b) => {
-  const r = findQueue(m, { write: true, data: true })
+on('POST', QUEUES + '/:name/dlq/replay', (m, b, url) => {
+  const r = findQueue(m, url, { write: true, data: true })
   if (r instanceof Response) return r
   const got = pick(r.q.dlq, b)
   if (got instanceof Response) return got
@@ -1387,8 +1496,8 @@ on('POST', QUEUES + '/:name/dlq/replay', (m, b) => {
   r.q.ready += got.length
   return json(200, { replayed: got.length })
 })
-on('POST', QUEUES + '/:name/dlq/purge', (m, b) => {
-  const r = findQueue(m, { write: true, data: true })
+on('POST', QUEUES + '/:name/dlq/purge', (m, b, url) => {
+  const r = findQueue(m, url, { write: true, data: true })
   if (r instanceof Response) return r
   const got = pick(r.q.dlq, b)
   if (got instanceof Response) return got
@@ -1983,6 +2092,35 @@ on('GET', '/orgs/:org/services/:s/members', (m, _b, url) => {
     }),
     lag_unit: s.source.database_kind === 'postgres' ? 'bytes' : ['redis', 'libsql'].includes(s.source.database_kind ?? '') ? '' : 'seconds',
   })
+})
+
+// Forced promotion of a PostgreSQL/MySQL replica (the primary's node is offline).
+function promotionMembers(s: { source: { database_kind?: string } }, env: string | undefined, svcID: string) {
+  const instances = F.instances.filter((i) => i.service_id === svcID && i.environment_id === env && i.state === 'healthy')
+  const bytes = s.source.database_kind === 'postgres'
+  return instances.map((i, ordinal) => {
+    const node = F.nodes.find((n) => n.id === i.node_id)
+    return { ordinal, role: ordinal === 0 ? 'primary' : 'replica', node_id: i.node_id, node_name: node?.name ?? '', reachable: ordinal > 0, streaming: false,
+      position: ordinal === 0 ? undefined : bytes ? `0/${(0x3000000 - ordinal * 0x100).toString(16).toUpperCase()}` : `u:1-${100 - ordinal}`,
+      behind: ordinal > 1 ? (ordinal - 1) * 256 : 0, promotable: ordinal > 0 }
+  })
+}
+on('GET', '/orgs/:org/services/:s/database/promotion', (m, _b, url) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  if (!hasDatabaseMembers(s) || !['postgres', 'mysql'].includes(s.source.database_kind ?? '')) return err(422, 'invalid', 'not a PostgreSQL or MySQL cluster')
+  const env = url.searchParams.get('environment') || F.environments.find((e) => e.project_id === s.project_id && e.kind === 'production')?.id
+  const unit = s.source.database_kind === 'postgres' ? 'bytes' : 'transactions'
+  const members = promotionMembers(s, env, s.id).map((x) => ({ ...x, confirm: x.promotable ? `promote ${s.slug} member ${x.ordinal}${x.behind > 0 ? ` and lose ${x.behind} ${unit}` : ''}` : undefined }))
+  return json(200, { kind: s.source.database_kind, unit, primary: 0, primary_node: members[0]?.node_id ?? '', primary_node_name: members[0]?.node_name ?? '', grace_seconds: 120,
+    eligible: members.some((x) => x.promotable), blockers: [], members })
+})
+on('POST', '/orgs/:org/services/:s/database/promote', (m, b) => {
+  const s = F.services.find((x) => x.id === m[2])
+  if (!s) return err(404, 'not_found', 'service not found')
+  const body = (b ?? {}) as { member?: number }
+  if (typeof body.member !== 'number') return err(422, 'invalid', 'member is the ordinal of the replica to promote')
+  return json(200, { member: body.member, from: 0, loss: 0, unit: 'bytes', reseed: [0], warnings: [] })
 })
 
 // ---------- instances (terminal picker) ----------
@@ -2706,6 +2844,18 @@ on('DELETE', '/orgs/:org/registry-credentials/:id', (m) => {
   return new Response(null, { status: 204 })
 })
 
+// The wizard's early warning: a deterministic stand-in for the anonymous probe. An image whose
+// path contains "private" is private, "unreachable" cannot be told, anything else is public.
+on('POST', '/orgs/:org/registry/check', (m, b: { image?: string }) => {
+  const image = (b?.image ?? '').trim()
+  if (!image || /\s/.test(image)) return err(422, 'invalid', 'image is not a valid image reference', 'image')
+  const first = image.split('/')[0]!.toLowerCase()
+  const host = image.includes('/') && /[.:]|^localhost$/.test(first) ? first : 'docker.io'
+  const has_credential = F.registryCredentials.some((c) => c.org_id === m[1] && c.server.toLowerCase() === host)
+  if (/unreachable/.test(image)) return json(200, { host, public: 'unknown', has_credential, reason: 'unreachable' })
+  return json(200, { host, public: !/private/.test(image), has_credential })
+})
+
 on('GET', '/templates', () => list(F.templates))
 on('GET', '/database-catalog', () => json(200, MOCK_DB_CATALOG))
 on('GET', '/orgs/:org/services/:s/storage', (m, _b, url) => {
@@ -2953,7 +3103,7 @@ function dbURL(kind: DbKind, user: string, hostPort: string, database: string) {
     case 'redis':
       return `redis://${u}/0`
     case 'mongodb':
-      return `mongodb://${u}/?authSource=admin`
+      return `mongodb://${u}/?authSource=admin&replicaSet=rs0`
     case 'libsql':
       return `http://${hostPort}`
   }
@@ -3360,7 +3510,7 @@ export async function mockFetch(input: string, init: RequestInit): Promise<Respo
   if (/\/(http-metrics|metrics)$/.test(path) && flag('metricdelay', '') === 'slow')
     await new Promise((r) => setTimeout(r, 1800))
   await new Promise((r) => setTimeout(r, 120 + Math.random() * 200))
-  const open = path === '/setup' || path === '/auth/login' || path === '/auth/registration' || path === '/auth/methods' || path.startsWith('/auth/code/') || path.startsWith('/auth/passkey/')
+  const open = path === '/setup' || path === '/auth/login' || path === '/auth/login/2fa' || path === '/auth/registration' || path === '/auth/methods' || path.startsWith('/auth/code/') || path.startsWith('/auth/passkey/')
   if (!open && !loggedIn) return err(401, 'unauthorized', 'not signed in')
   if (method !== 'GET' && !open && !new Headers(init.headers).has('X-Berth-CSRF'))
     return err(403, 'forbidden', 'missing CSRF header')

@@ -15,7 +15,7 @@ A lightweight, self-hosted PaaS. Deploy GitHub repositories, Docker images, Comp
 - **Traefik**: HTTP ingress. Agents apply routes; the control plane manages HTTPS certificates through lego.
 - **Headscale + Tailscale**: an optional private network across nodes. The installer does not provision Headscale. A single server does not need it; multiple nodes can also use a connected private LAN.
 - **`berth` CLI**: a standalone client with browser PKCE or device-code authorization and JSON output for terminal workflows and AI automation.
-- **Optional components**: `berth-waf` provides Coraza/CRS; `berth-moe` runs isolated JavaScript extensions. They ship separately and are enabled through configuration. Application containers do not each need a plugin installation.
+- **Optional components**: `berth-waf` provides Coraza/CRS; `berth-moe` runs isolated JavaScript extensions. The WAF plugin is bundled in the release archive (`plugins/`) and the panel stages it from there, falling back to the signed release download; both are enabled through configuration. Application containers do not each need a plugin installation.
 
 Memory usage depends on service count, build concurrency, platform capabilities, and optional components. The control-plane process's memory usage is not a capacity budget for the whole node.
 
@@ -28,15 +28,15 @@ Memory usage depends on service count, build concurrency, platform capabilities,
 | PR / manual previews | Separate environments and domains, isolated variables, access protection, and share links. Fork PRs require member approval; production variables are not inherited by default |
 | Preview reclamation | By default, containers and environment-local data are reclaimed after 24 hours without successful access, while configuration is retained. Shared preview capability data has a separate lifetime; never use a preview as the only copy of important data |
 | HTTPS | Separate management for platform-generated and organization-owned domains; Cloudflare, Alibaba Cloud DNS, Tencent Cloud DNSPod, and Baidu Cloud DNS; wildcards, automatic renewal, certificate reuse, and global records |
-| Databases | Postgres, MySQL, Redis, MongoDB, and libSQL; service linking, secret injection, administration, and backups. External access and TLS depend on the engine |
+| Databases | Postgres, MySQL, Redis, MongoDB, and libSQL; service linking, secret injection, administration, and backups. External access and TLS depend on the engine. Replicated databases take a preferred primary region, read URLs (`POSTGRES_READ_URL`, `MYSQL_READ_URL`, `REDIS_READ_URL`) that read from a nearby replica, and optional multi-ingress external access. Node offline and region moves work for every engine, single-copy databases by replication. Redis, libSQL and MongoDB fail over by themselves; PostgreSQL and MySQL need an owner's forced promotion, and a returning old primary is fenced. See [Recovery](docs/RECOVERY.md) |
 | Workers | Edit TypeScript and full-stack projects in the browser; npm dependencies, file-based routing, debugging, previews, and promotion of the same image. Optional SQLite/libSQL document database |
-| Platform capabilities | Config, KV, Cron, Queues, Alarms, and S3 object storage, enabled per project with separate production and shared preview scopes. JS / Go SDKs and a Cloudflare Queues-compatible REST API |
+| Platform capabilities | Config, KV, Cron, Queues (with delayed messages), Alarms, and S3 object storage, enabled per project with separate production and shared preview scopes. KV and queues can run as one cell per region. Object storage runs on VaultS3 as one node, with standby and read-standby nodes, or as a 3 or 5 member cluster (migrated in from single-node storage, with a 7-day archive and rollback); public buckets can serve through the ingress edge cache on their own domains. JS / Go SDKs and a Cloudflare Queues-compatible REST API. See [Platform services](docs/PLATFORM-SERVICES.md) |
 | Monitoring | Runtime and build logs, CPU/memory/network metrics. Services with public HTTP ingress show QPS, request counts, 5xx ratios, and status-code distributions in the monitoring tab, with 7 days of history |
-| Multiple nodes | Ingress, runtime, and build roles; scheduling, resource views, draining, and migration during node retirement. An optional private registry distributes build images across nodes |
-| Security and extensions | Organization isolation, variables hidden by default, log redaction, gVisor, auditing, optional WAF, and JavaScript extensions for request rules, deployment policies, notification templates, and inbound webhooks |
+| Multiple nodes | Ingress, runtime, and build roles; scheduling, resource views, draining, and migration during node retirement. Worker and ingress nodes run Docker or Podman. An optional private registry distributes build images across nodes |
+| Security and extensions | Organization isolation, variables hidden by default, log redaction, gVisor, auditing, two-factor sign-in (TOTP with recovery codes, admin reset), optional WAF with custom rules, presets, rate limits and a platform log tab, and JavaScript extensions for request rules, deployment policies, notification templates, and inbound webhooks |
 | Operations and recovery | Notifications, quotas, node cleanup, signed R2 updates, encrypted control-plane backups, recovery verification, and planned migrations |
 
-[Optional geographic routing](docs/GEO-ROUTING.md)
+[Optional geographic routing](docs/GEO-ROUTING.md), with optional city-level client location headers (off by default; the country header never depends on them)
 
 HTTP metrics count completed requests observed at ingress; they are not distributed traces or complete access logs. A database does not receive HTTP QPS or status-code metrics merely because its external TCP port is open. Initial samples, restarts, and collection gaps do not generate artificial traffic. See [API: Logs and metrics](docs/API.md#logs-and-metrics).
 
@@ -144,9 +144,9 @@ pnpm e2e:real
 | [ARCHITECTURE](docs/ARCHITECTURE.md), [API](docs/API.md) | Current architecture and API contracts |
 | [WORKERS](docs/WORKERS.md), [PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Workers and project platform capabilities |
 | [WAF](docs/WAF.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF and GitHub Actions builds |
-| [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, and control-plane migration |
+| [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, lost database nodes, and control-plane migration |
 | [UNINSTALL](docs/UNINSTALL.md) / [中文](docs/UNINSTALL.zh-CN.md) | Removing nodes and the control node, keep-data vs purge, verification |
-| [Real-host test report](docs/REAL-HOST-TEST-2026-11.md) / [中文](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | Multi-node Docker + Podman tests on real hosts behind v0.2.0: results, defects found, known limits |
+| [Real-host test report](docs/REAL-HOST-TEST-2026-11.md) / [中文](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | Multi-node Docker + Podman tests on real hosts behind v0.2.0 and v0.2.1: results, defects found, known limits |
 | [AGENTS](AGENTS.md) | Rules for modifying this repository |
 
 ## Repository layout

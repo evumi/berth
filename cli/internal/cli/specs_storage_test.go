@@ -68,6 +68,23 @@ var storageCases = []specCase{
 	{args: []string{"d2", "set", "--org", "org_1", "--project", "prj_1"}, errContains: "--enabled"},
 	{spec: "storage standbys", args: []string{"storage", "standbys", "--org", "org_1", "--project", "prj_1", "--nodes", "node_2,node_3"}, method: "PUT", uri: storage + "/standbys", body: `{"nodes":["node_2","node_3"]}`},
 	{spec: "storage standbys", args: []string{"storage", "standbys", "--org", "org_1", "--project", "prj_1", "--nodes", ""}, method: "PUT", uri: storage + "/standbys", body: `{"nodes":[]}`},
+	{spec: "storage standbys", args: []string{"storage", "standbys", "--org", "org_1", "--project", "prj_1", "--nodes", "node_2,node_3", "--read-nodes", "node_3"}, method: "PUT", uri: storage + "/standbys", body: `{"nodes":["node_2","node_3"],"read_nodes":["node_3"]}`},
+	{spec: "storage standbys", args: []string{"storage", "standbys", "--org", "org_1", "--project", "prj_1", "--nodes", "node_2", "--read-nodes", ""}, method: "PUT", uri: storage + "/standbys", body: `{"nodes":["node_2"],"read_nodes":[]}`},
+	{spec: "storage cluster-set", args: []string{"storage", "cluster-set", "--org", "org_1", "--project", "prj_1", "--nodes", "n1,n2,n3", "--replicas", "2", "--allow-stretch"}, method: "PUT", uri: storage + "/cluster", body: `{"nodes":["n1","n2","n3"],"replicas":2,"allow_stretch":true}`},
+	{spec: "storage member-remove", args: []string{"storage", "member-remove", "--org", "org_1", "--project", "prj_1", "--member", "svc_m1"}, method: "POST", uri: storage + "/cluster/members/svc_m1/remove"},
+	{spec: "storage member-replace", args: []string{"storage", "member-replace", "--org", "org_1", "--project", "prj_1", "--member", "svc_m1", "--node", "n4"}, method: "POST", uri: storage + "/cluster/members/svc_m1/replace", body: `{"node_id":"n4"}`},
+	{spec: "storage member-replace", args: []string{"storage", "member-replace", "--org", "org_1", "--project", "prj_1", "--member", "svc_m1"}, method: "POST", uri: storage + "/cluster/members/svc_m1/replace"},
+	{spec: "storage cluster-repair", args: []string{"storage", "cluster-repair", "--org", "org_1", "--project", "prj_1"}, method: "POST", uri: storage + "/cluster/repair"},
+	{spec: "storage migrate", args: []string{"storage", "migrate", "--org", "org_1", "--project", "prj_1", "--nodes", "n1,n2,n3"}, method: "POST", uri: storage + "/cluster/migrate", body: `{"nodes":["n1","n2","n3"]}`},
+	{spec: "storage migrate", args: []string{"storage", "migrate", "--org", "org_1", "--project", "prj_1"}, method: "POST", uri: storage + "/cluster/migrate", body: `{}`},
+	{spec: "storage migrate-cancel", args: []string{"storage", "migrate-cancel", "--org", "org_1", "--project", "prj_1"}, method: "POST", uri: storage + "/cluster/migrate/cancel"},
+	{spec: "storage archive-rollback", args: []string{"storage", "archive-rollback", "--org", "org_1", "--project", "prj_1", "--confirm", "demo"}, method: "POST", uri: storage + "/archive/rollback", body: `{"confirm":"demo"}`},
+	{args: []string{"storage", "archive-rollback", "--org", "org_1", "--project", "prj_1"}, errContains: "--confirm is required"},
+	{spec: "storage archive-delete", args: []string{"storage", "archive-delete", "--org", "org_1", "--project", "prj_1", "--confirm", "demo"}, method: "DELETE", uri: storage + "/archive", body: `{"confirm":"demo"}`},
+	{spec: "storage bucket-cache", args: []string{"storage", "bucket-cache", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1"}, method: "GET", uri: storage + "/buckets/bkt_1/cache"},
+	{spec: "storage bucket-cache-set", args: []string{"storage", "bucket-cache-set", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1", "--mode", "revalidate", "--ttl-seconds", "120", "--max-object-mb", "16"}, method: "PUT", uri: storage + "/buckets/bkt_1/cache", body: `{"mode":"revalidate","ttl_seconds":120,"max_object_mb":16}`},
+	{args: []string{"storage", "bucket-cache-set", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1"}, errContains: "one of --mode"},
+	{spec: "storage bucket-cache-purge", args: []string{"storage", "bucket-cache-purge", "--org", "org_1", "--project", "prj_1", "--bucket", "bkt_1", "--prefix", "/img/"}, method: "POST", uri: storage + "/buckets/bkt_1/cache/purge", body: `{"prefix":"/img/"}`},
 }
 
 func TestTextUploadDownload(t *testing.T) {

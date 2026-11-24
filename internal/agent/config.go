@@ -91,6 +91,10 @@ type Config struct {
 	// capabilities and Valkey"). Default 7301; negative disables it. It needs the config
 	// listener (no KV proxy when ConfigPort is off).
 	KVPort int
+	// KVReadPort is the port of the KV read endpoint (BERTH_KV_READ_URL) on the same gateways:
+	// it forwards to a nearby member of the node's KV cell. Default 7302; negative disables it.
+	// It needs the KV proxy.
+	KVReadPort int
 
 	// ForwarderOff turns the agent forwarder off (--forwarder off, the rollback): HAProxy
 	// envproxies for every environment, containers keep Docker's DNS, no Hello.db_forwarder.
@@ -165,8 +169,14 @@ func (c *Config) defaults() {
 	if c.KVPort == 0 {
 		c.KVPort = 7301
 	}
+	if c.KVReadPort == 0 {
+		c.KVReadPort = 7302
+	}
 	if c.ConfigPort < 0 {
 		c.KVPort = -1
+	}
+	if c.KVPort < 0 {
+		c.KVReadPort = -1
 	}
 	if c.MeshCheckInterval <= 0 {
 		c.MeshCheckInterval = time.Minute

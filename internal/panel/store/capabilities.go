@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // Project capabilities and the project's platform-managed Valkey (ARCHITECTURE "Project
@@ -26,6 +28,32 @@ type ProjectValkey struct {
 	Error         string // why it failed; never a secret
 	MemoryLimitMB int    // maxmemory; the container gets more (fork headroom)
 	UsedBytes     int64  // used_memory at the last check
+	// Mode is core.ValkeySingle (also what a row without a value means) or core.ValkeyRegional.
+	// In regional mode this row is the home cell and ProjectValkeyCells holds the others.
+	Mode core.ValkeyMode
+	// HomeRegion is the region the home cell runs in; "" until the project first goes regional.
+	HomeRegion string
+	// Regions is the owner's ordered region list, home included (empty while single). A node
+	// uses the cell in its own region, else the first listed region that has a cell, else home
+	// (core.ValkeyCellRegion).
+	Regions   []string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// ProjectValkeyCell is one additional Valkey of a regional project: an independent hidden
+// service pinned to Region (docs/proposals/regional-platform-services.md §2). The home cell is
+// the ProjectValkey row itself, never a cell row. Cells do not replicate and share the
+// environments' ACL users (ValkeyUser: one user and password for every cell).
+type ProjectValkeyCell struct {
+	OrgID         string
+	ProjectID     string
+	Region        string
+	ServiceID     string
+	Status        string // the Valkey statuses
+	Error         string // why it failed; never a secret
+	MemoryLimitMB int
+	UsedBytes     int64
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 }
@@ -61,8 +89,33 @@ type CapabilityStore interface {
 	SetProjectValkeyStatus(ctx context.Context, projectID, serviceID string, from []string, status, errMsg string, at time.Time) error
 	// SetProjectValkeyUsage records used_memory.
 	SetProjectValkeyUsage(ctx context.Context, projectID string, usedBytes int64, at time.Time) error
-	// DeleteProjectValkey removes the row and every environment's ACL user row.
+	// DeleteProjectValkey removes the row, its cells and every environment's ACL user row.
 	DeleteProjectValkey(ctx context.Context, projectID string) error
+	// SetProjectValkeyMode records the layout, the home cell's region (kept when homeRegion is
+	// empty) and the ordered region list. Idempotent; core.ErrNotFound without a Valkey row,
+	// core.ErrInvalid for an unknown mode. Going back to single leaves the cell rows to the
+	// caller (they are torn down: a single project with cell rows is a teardown in progress).
+	SetProjectValkeyMode(ctx context.Context, projectID string, mode core.ValkeyMode, homeRegion string, regions []string, at time.Time) error
+
+	// ProjectValkeyCells lists the additional cells of the project's Valkey, sorted by region
+	// (empty for a single project). core.ErrNotFound when the project is not this org's.
+	ProjectValkeyCells(ctx context.Context, projectID string) ([]ProjectValkeyCell, error)
+	// ProjectValkeyCell is the cell in region (core.ErrNotFound when there is none).
+	ProjectValkeyCell(ctx context.Context, projectID, region string) (*ProjectValkeyCell, error)
+	// UpsertProjectValkeyCell inserts the cell, or replaces service, status, error and memory of
+	// the existing one in the same region (a retry that recreated its service). The project must
+	// have a Valkey row (core.ErrNotFound otherwise); core.ErrInvalid for an empty region,
+	// service or memory limit.
+	UpsertProjectValkeyCell(ctx context.Context, c *ProjectValkeyCell) error
+	// SetProjectValkeyCellStatus writes status and error while the cell still names serviceID
+	// (core.ErrNotFound otherwise); from, when non-empty, must contain the stored status (CAS;
+	// core.ErrConflict otherwise). Like SetProjectValkeyStatus.
+	SetProjectValkeyCellStatus(ctx context.Context, projectID, region, serviceID string, from []string, status, errMsg string, at time.Time) error
+	// SetProjectValkeyCellUsage records the cell's used_memory.
+	SetProjectValkeyCellUsage(ctx context.Context, projectID, region string, usedBytes int64, at time.Time) error
+	// DeleteProjectValkeyCell removes one cell row (core.ErrNotFound when there is none). The
+	// environment users belong to the project and stay.
+	DeleteProjectValkeyCell(ctx context.Context, projectID, region string) error
 
 	// ValkeyUser is the environment's ACL user (core.ErrNotFound when it has none).
 	ValkeyUser(ctx context.Context, environmentID string) (*ValkeyUser, error)

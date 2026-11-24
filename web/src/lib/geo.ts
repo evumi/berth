@@ -7,6 +7,10 @@ export type GeoSettings = {
   // empty. The form shows it as "Automatic", so choosing that node is a real, explicit change.
   default_node_auto?: boolean
   rules: GeoRule[]
+  // City-level location headers (X-Berth-Client-City, ...): ingress nodes load db-ip City Lite
+  // (about 130 MB) in addition to the country database, which keeps deciding the country. Off by
+  // default; a PUT without it turns it off.
+  city: boolean
 }
 export type GeoView = {
   settings: GeoSettings
@@ -20,6 +24,12 @@ export type GeoView = {
     state: string
     version: string
     bytes: number
+    // The country database release the node serves ("dbip-country-lite-2026-12"); city says City
+    // Lite is loaded as well, city_database and city_bytes describe it. Older agents omit them.
+    database?: string
+    city?: boolean
+    city_database?: string
+    city_bytes?: number
     error?: string
   }[]
 }
@@ -33,6 +43,7 @@ export const normalizePlatform = (view: GeoView): GeoView => ({
     ...view.settings,
     default_node: view.settings.default_node_auto ? '' : view.settings.default_node,
     rules: view.settings.rules ?? [],
+    city: view.settings.city ?? false,
   },
 })
 export const geoAPI = {

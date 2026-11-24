@@ -153,7 +153,8 @@ source can resolve it, and omits the IP if
 the source cannot be established. Applications can trust these headers only when requests
 cannot bypass Edge; direct backend connections, old agents and dedicated S3 routes do not
 provide this guarantee. Responses personalized using these headers must declare the relevant
-`Vary` or prohibit shared caching; see [EDGE-CACHE.md](EDGE-CACHE.md).
+`Vary` or prohibit shared caching; see [EDGE-CACHE.md](EDGE-CACHE.md). City-level headers
+(off by default) are described in [City headers](#city-headers).
 A custom header of X-Forwarded-For or X-Real-IP needs each ingress node's own Traefik to
 trust the configured CIDRs before it will forward the header at all; the agent derives and
 persists that trust and recreates Traefik once (seconds of downtime on that node) when it
@@ -182,6 +183,79 @@ failure state; it does not create a second set of regional health probes. Active
 service health path and the existing bounded concurrency. Without a health path, Edge only
 has passive dial-failure detection (plus the panel's healthy-instance eligibility). No regional
 configuration automatically repairs a failed database or establishes cross-region data replication.
+
+### City headers {#city-headers}
+
+City-level location is **off by default** and switched on by a platform admin
+(`city: true` in `PUT /platform/geo`, or the "City-level location headers" switch on the geographic
+routing plugin page). It does not need geographic routing to be on (without it, only the city
+headers are set, not the country one). While it is on, a request
+that reaches an application through Edge can also carry:
+
+| Header | Value |
+|---|---|
+| `X-Berth-Client-City` | the city name, percent-encoded UTF-8 |
+| `X-Berth-Client-Region` | the first subdivision's name (state, province, ...), percent-encoded UTF-8 |
+| `X-Berth-Client-Latitude` | decimal degrees, −90 to 90, at most 4 decimals (`47.3769`) |
+| `X-Berth-Client-Longitude` | decimal degrees, −180 to 180, at most 4 decimals (`8.5417`) |
+
+- Names are percent-encoded: everything outside the RFC 3986 unreserved set (`A-Z a-z 0-9 - . _ ~`)
+  becomes `%XX` per UTF-8 byte, so `Zürich` arrives as `Z%C3%BCrich` and a header never carries a
+  raw non-ASCII or control byte. Decode it (`decodeURIComponent`, `urllib.parse.unquote`).
+- A header is set only when its value is known and valid; it is otherwise absent, never empty.
+  A name is at most 128 bytes before encoding and has no control characters; latitude and
+  longitude are set together or not at all.
+- Source: behind Cloudflare, with its "Add visitor location headers" managed transform on, Edge
+  trusts `cf-ipcity`, `cf-region`, `cf-iplatitude` and `cf-iplongitude` on exactly the terms of
+  `CF-IPCountry` (the request came from a verified Cloudflare peer, and each header appears
+  once). When Cloudflare supplies none of them, or the request did not come from Cloudflare, Edge
+  looks the visitor IP up in the node's City Lite database. Client-sent `X-Berth-Client-*` headers
+  are always stripped first, and a setting that is off sets none of the four, Cloudflare's
+  included.
+- Responses that `Vary` on one of these headers skip the edge cache, like the country header
+  ([EDGE-CACHE.md](EDGE-CACHE.md)).
+- **Accuracy:** city level at best. IP geolocation is an estimate; a mobile network often
+  resolves to the carrier's gateway city, VPN and proxy users to the exit's, and coordinates are
+  the city's centre, not the visitor's. Do not use them for anything that needs a street, a
+  jurisdiction or a verified location.
+
+With the setting on, an ingress node loads **DB-IP City Lite** in addition to the country
+database (`dbip-city-lite-YYYY-MM.mmdb.gz` under `https://download.db-ip.com/free/`, about
+130 MB unpacked, an extra download on top of the country database's 4 MiB). The two are
+independent databases:
+
+- **The country never changes with this setting.** `X-Berth-Client-Country` and geographic routing
+  always come from the country database (Cloudflare's `CF-IPCountry` keeps its precedence and
+  trust rule); City Lite is read only for city, region, latitude and longitude, and its own country
+  field is ignored. The country header appears exactly when it did before city support: while
+  geographic routing is on and the country database is loaded. With geographic routing off, a
+  node loads City Lite alone and sets the city headers but no country header.
+- Each database has its own download, verification, monthly refresh, backoff, restart and
+  temp-file rules (the country database's, below), so one failing never holds up the other.
+- A request does one country lookup and, with the setting on, at most one City Lite lookup for
+  the one parsed client address; with the setting off there is no City Lite lookup at all. An
+  address City Lite does not know, or an empty or invalid field, leaves that header out.
+
+City Lite differs from the country database in these ways:
+
+- there is **no pinned checksum** for City Lite. A month is accepted only from the same fixed
+  HTTPS host, without redirects, when it is a valid MaxMind DB (`Verify`), built no earlier than
+  the pinned month and not in the future, and answers a country **and coordinates** for a
+  well-known public address (a country-only database cannot pass for it);
+- the archive and the expanded file are each capped at 256 MiB (32 MiB for the country database);
+- while City Lite downloads, or when it cannot be had, the country database keeps serving
+  untouched. The node then reports `GeoIP city database download failed (<class>)` and the panel's
+  next resend retries after a backoff (1 minute doubling to 1 hour);
+- turning the setting off closes and removes only the City Lite files from
+  `<agent-data>/geoip/`; the country database keeps answering without a gap;
+- a node's geo status keeps `database` (the country database, `dbip-country-lite-...`) and `bytes`
+  and adds `city` (City Lite is loaded), `city_database` (`dbip-city-lite-2026-12`) and
+  `city_bytes`, so both databases show when both are loaded; the plugin page shows them per node.
+  With geographic routing off and city on, `database` names City Lite, the only database loaded.
+  Agents without `Hello.geo_city` are never asked for City Lite.
+
+Flipping the setting does not change the geographic-routing revision, so routing stays active
+while nodes switch database. Berth does not store or log the city names or coordinates.
 
 ## Data and resources
 
@@ -215,7 +289,10 @@ Integrity differs by month, because the publisher offers no checksums:
 Both compressed and expanded streams have a 32 MiB cap and HTTP has a two-minute limit. No
 caller-supplied URL, executable, account, API key or additional inbound port is needed.
 The official dataset is licensed CC BY 4.0; retain [DB-IP attribution](https://db-ip.com) in
-pages that display/use its results. The plugin page includes the attribution.
+pages that display/use its results. The plugin page includes the attribution ("IP geolocation by
+DB-IP (CC BY 4.0)", linking to db-ip.com); it covers the City Lite database as well, which is
+published under the same licence. If you show a visitor's city or region in your own pages from
+`X-Berth-Client-City`/`-Region`, add the same attribution there.
 
 The reader is a small compiled Edge module; the optional plugin payload is **data**, unlike
 the WAF/JavaScript executable plugins. Disabled nodes do not download or map a database.

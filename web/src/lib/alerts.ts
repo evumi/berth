@@ -1,7 +1,10 @@
 // Alert rules, incidents and uptime monitors (backend contract: feat/alerts-uptime).
 // Types follow the API JSON; helpers here are pure so they can be unit tested.
 
-export const ALERT_KINDS = ['crash_loop', 'oom', 'health_check', 'uptime', 'http_5xx', 'cpu', 'memory', 'node_disk'] as const
+export const ALERT_KINDS = [
+  'crash_loop', 'oom', 'health_check', 'uptime', 'http_5xx', 'cpu', 'memory', 'node_disk',
+  'storage_member_offline', 'storage_no_quorum', 'storage_no_leader', 'storage_repair', 'storage_disk', 'storage_amplification',
+] as const
 export type AlertKind = (typeof ALERT_KINDS)[number]
 
 export interface Bounds {

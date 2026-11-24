@@ -19,7 +19,7 @@ func TestAlertRulesAPI(t *testing.T) {
 	o := "/orgs/" + w.orgA
 	var kinds list[alerts.KindInfo]
 	w.owner.must(200, "GET", o+"/alerts/kinds", nil, &kinds)
-	if len(kinds.Items) != 8 || kinds.Items[0].Kind != alerts.KindCrashLoop || kinds.Items[0].Threshold.Unit != "count" {
+	if len(kinds.Items) != 14 || kinds.Items[0].Kind != alerts.KindCrashLoop || kinds.Items[0].Threshold.Unit != "count" {
 		t.Fatalf("kinds %+v", kinds.Items) // the setup org is the platform org: node_disk included
 	}
 	var rules list[alerts.Rule]
@@ -28,7 +28,7 @@ func TestAlertRulesAPI(t *testing.T) {
 	for _, r := range rules.Items {
 		byKind[r.Kind] = r
 	}
-	if len(rules.Items) != 8 || !byKind["crash_loop"].Enabled || !byKind["uptime"].Enabled || byKind["cpu"].Enabled || !byKind["cpu"].Builtin {
+	if len(rules.Items) != 14 || !byKind["crash_loop"].Enabled || !byKind["uptime"].Enabled || byKind["cpu"].Enabled || !byKind["cpu"].Builtin {
 		t.Fatalf("defaults %+v", rules.Items)
 	}
 

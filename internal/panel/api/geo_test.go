@@ -89,3 +89,51 @@ func TestServiceGeoScopedAndStateless(t *testing.T) {
 	w.owner.must(422, "PUT", path, map[string]bool{"production": true}, nil)
 	w.owner.must(200, "PUT", path, map[string]bool{"production": false}, nil)
 }
+
+// city defaults off, is saved only by a platform admin, and a PUT that leaves it out turns it off.
+func TestPlatformGeoCitySetting(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	h.s.d.Geo = georouting.New(georouting.Config{Store: h.db})
+	var v georouting.View
+	w.owner.must(200, "GET", "/platform/geo", nil, &v)
+	if v.Settings.City {
+		t.Fatal("city is on by default")
+	}
+	member := h.login("member@example.com", "member password")
+	member.must(403, "PUT", "/platform/geo", map[string]any{"enabled": false, "city": true}, nil)
+	w.owner.must(200, "PUT", "/platform/geo", map[string]any{"enabled": false, "city": true}, &v)
+	if !v.Settings.City || v.Settings.Enabled {
+		t.Fatalf("saved %+v", v.Settings)
+	}
+	w.owner.must(200, "GET", "/platform/geo", nil, &v)
+	if !v.Settings.City {
+		t.Fatal("city not persisted")
+	}
+	w.owner.must(200, "PUT", "/platform/geo", map[string]any{"enabled": false}, &v)
+	if v.Settings.City {
+		t.Fatal("city survived a PUT that left it out")
+	}
+}
+
+type relabelRecorder struct{ nodes []string }
+
+func (r *relabelRecorder) NodeRelabeled(id string) { r.nodes = append(r.nodes, id) }
+
+// Changing a node's region pushes configuration at once (config.Syncer.NodeRelabeled); saving the
+// label it already has, or changing anything else, does not.
+func TestNodeRegionChangePushesConfig(t *testing.T) {
+	h, w, _ := p2Harness(t)
+	rec := &relabelRecorder{}
+	h.s.d.ConfigPush = rec
+	must(t, h.db.System().UpsertNode(context.Background(), &core.Node{ID: "relabel-node", Name: "node", Worker: true}))
+	w.owner.must(200, "PATCH", "/nodes/relabel-node", map[string]any{"region": "sg"}, nil)
+	w.owner.must(200, "PATCH", "/nodes/relabel-node", map[string]any{"region": "sg"}, nil)
+	w.owner.must(200, "PATCH", "/nodes/relabel-node", map[string]any{"cordoned": true}, nil)
+	if len(rec.nodes) != 1 || rec.nodes[0] != "relabel-node" {
+		t.Fatalf("pushes after one real relabel: %v", rec.nodes)
+	}
+	w.owner.must(200, "PATCH", "/nodes/relabel-node", map[string]any{"region": ""}, nil)
+	if len(rec.nodes) != 2 {
+		t.Fatalf("clearing the label: %v", rec.nodes)
+	}
+}

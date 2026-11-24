@@ -136,13 +136,13 @@ func TestDeleteDatabaseAPI(t *testing.T) {
 	var rep core.TeardownReport
 	r := c.must(200, "DELETE", o+"/services/"+db.ID, nil, &rep)
 	if rep.ContainersStopped != 1 || len(rep.VolumesRemoved) != 1 || rep.VolumesQueued != 0 ||
-		len(rep.UnlinkedVariables) != 2 || !strings.HasSuffix(rep.UnlinkedVariables[0], "/POSTGRES_URL") { // production and the preview
+		len(rep.UnlinkedVariables) != 4 || !strings.HasSuffix(rep.UnlinkedVariables[0], "/POSTGRES_READ_URL") || !strings.HasSuffix(rep.UnlinkedVariables[1], "/POSTGRES_URL") { // production and the preview, the read URL too
 		t.Fatalf("report %s", r.body)
 	}
 	if strings.Contains(string(r.body), "postgres://") {
 		t.Fatal("a variable value in the response")
 	}
-	if appVars()["POSTGRES_URL"] {
+	if appVars()["POSTGRES_URL"] || appVars()["POSTGRES_READ_URL"] {
 		t.Fatal("the deleted database's link variable is still set on the linked service")
 	}
 	if !appVars()["DATABASE_URL"] {

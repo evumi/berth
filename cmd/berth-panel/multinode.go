@@ -35,7 +35,8 @@ type multiNodeFlags struct {
 	agentBinaries  string
 	offlineGrace   time.Duration
 	restoreGrace   time.Duration
-	insecureHTTP   bool // install.sh over a non-loopback http panel URL
+	readMaxLag     time.Duration // read entries of replicated databases (deploy.Config.ReadMaxLag)
+	insecureHTTP   bool          // install.sh over a non-loopback http panel URL
 }
 
 func (m *multiNodeFlags) register() {
@@ -54,6 +55,8 @@ func (m *multiNodeFlags) register() {
 		"after a restore (a panel move or a recovery), how long from the panel's first start nodes that have not reconnected are not failed over: a restored panel cannot tell a node that is slow to find it from one that is down; 0 keeps --offline-grace only")
 	flag.DurationVar(&m.offlineGrace, "offline-grace", 2*time.Minute,
 		"redeploy services off a node that stays offline this long (negative: never)")
+	flag.DurationVar(&m.readMaxLag, "db-read-max-lag", 30*time.Second,
+		"replication lag above which a replica leaves the read entries of a replicated PostgreSQL or MySQL (POSTGRES_READ_URL, MYSQL_READ_URL); they fall back to the primary when none is left")
 	flag.BoolVar(&m.insecureHTTP, "insecure-http", false,
 		"serve install.sh although the panel URL is plain http on a non-loopback host (agents download in clear text; the script warns)")
 }

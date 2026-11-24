@@ -22,7 +22,8 @@ flowchart LR
 ```
 
 WAF is an inspection side process, not the upstream forwarding proxy. Edge checks preview
-authentication before WAF. It inspects method, URI, headers and a bounded prefix of the
+authentication before WAF. It evaluates the project's custom rules first (see "Custom rules and
+presets"). It then inspects method, URI, headers and a bounded prefix of the
 request body, then replays the complete body to the application. Body limits default to
 128 KiB; the effective limit is the smaller of the project and platform limits. Oversized
 bodies are inspected partially, not rejected solely for their size. An actual request-body
@@ -63,8 +64,16 @@ Events wait on the node, in a queue of at most 1000, until a heartbeat hands the
 The queue and the counters (inspections, blocks, the per-hour blocks behind "blocked in the last
 24 hours") are saved to `waf-state.json` in the agent's data directory every few seconds and
 when the agent stops, and loaded when it starts: an agent restart (so every upgrade) keeps
-them. Events that could not be sent because the stream ended go back to the front of the
-queue. The panel stores an event with the time the node recorded when that is within the last
+them. **Merging:** an event is folded into the queued one with the same rule codes, client
+address, host, environment and action when that one is less than 10 seconds older, and the queued
+event's `count` goes up (it stands for `count` requests; `at`, `request_id` and `method` are the
+first request's, and `count` is absent for a single request). A scanner's burst is one event
+per 10 seconds, so it neither fills the 1000-event queue nor pushes useful events out of the
+organization's retained rows, and a merged event needs no queue room, so it is never counted as
+`dropped`. Only events still on the node merge: what has been handed to the panel never changes.
+The node's blocked and logged counters count every request, merged or not; the project stats
+(`total`, `blocked`, `logged`) count retained **events**. Events that could not be sent because
+the stream ended go back to the front of the queue. The panel stores an event with the time the node recorded when that is within the last
 24 hours and not in the future, so events that waited through a panel restart keep the time
 they happened.
 
@@ -111,6 +120,13 @@ at the request inspection timeout; each inspection call gets its own timeout.
 3. The agent starts the isolated plugin. Its state appears in the platform view.
 4. A project member enables production or previews in project preview settings. First
    enablement forces log mode. Review matching events before choosing block mode.
+5. Matching events are read per project (the project's WAF page) and, for platform administrators,
+   across all organizations on the **Logs** tab of the platform firewall page (Plugins → Firewall).
+   The tab lists events newest first, filters by action, organization and request ID, shows the
+   organization, project, service and environment of each event, and a `×n` badge when the
+   node merged several requests into one. It refreshes while the tab is visible. It reads
+   `GET /platform/waf/events` (below) and shows what the project view shows: rule codes, host,
+   method and client IP, never paths or values.
 
 Platform settings include maximum paranoia (default 2, range 1–4), permission to block,
 default fail_mode, inspection timeout (10–500 ms, default 50), body cap (0–1024 KiB),
@@ -125,6 +141,30 @@ static 503 route for closed policies, never an unknown field that silently bypas
 Open policies on an old agent cannot inspect traffic. Turning the platform off removes
 WAF policy from routes and asynchronously stops/removes node plugin runtime files while
 retaining project settings and historical events.
+
+## REST APIs: `api_compat`
+
+With the CRS defaults, block mode answers 403 to every `PUT`, `PATCH` and `DELETE` (rule 911100
+scores 5, the default threshold) and to request bodies other than form, multipart, XML, SOAP and
+JSON (rule 920420). In log mode each such request is a noise event. The project setting
+`api_compat` (`PUT .../waf`, default `false`, shared by production and previews) sets CRS's
+`tx.allowed_methods` and `tx.allowed_request_content_type` before the rule set loads, from fixed
+lists (see API.md); it is validated as a boolean, so no request text reaches the rules. It is off
+by default and for projects saved earlier, so turning it on is a deliberate change of policy.
+Everything else is unchanged: `TRACE`, `CONNECT`, unlisted content types and all attack rules
+still apply to the new methods and types.
+
+Limit: a body of a type the engine has no parser for is read as URL-encoded arguments, so a
+multi-line `text/plain`, `application/octet-stream` or NDJSON body is also refused by rule
+921150 (CR/LF in an argument name). `api_compat` does not lift that rule; a path that takes such
+bodies adds an exclusion for 921150 with target `ARGS_NAMES`.
+
+`internal/wafengine/coverage_test.go` runs real requests through the engine and is the record
+of what CRS blocks at paranoia 1 (sqlmap and nikto user agents, `/.env`, `/.git/config`, backup
+and dump files, path traversal, SQL injection, XSS, Log4Shell) and of the `api_compat` effect.
+A CRS upgrade that changes a row fails it. Compiling a rule set is keyed by the profile fields
+compilation reads (paranoia, threshold, body limit, response headers, `api_compat`, exclusions):
+changing mode, fail mode, timeout or client-IP ranges reuses the compiled rules.
 
 ## Repository configuration
 
@@ -144,17 +184,184 @@ Exclusions accept validated CRS IDs, optional literal path prefixes and a restri
 parameter/header/cookie target grammar. They are not arbitrary SecLang. Prefix matching
 is literal prefix matching (e.g. `/api` also matches `/api2`).
 
+## Custom rules and presets
+
+CRS covers the attack signatures (SQL injection, XSS, traversal, scanners, restricted files).
+Custom rules cover what it cannot express: probe paths of CMSs and admin tools, an IP allowlist
+for an admin area, countries, user agents. They are data, not SecLang: a rule is a list of
+structured conditions over **literal values**. There is no regular expression and no free text
+that reaches a rule language, so a rule cannot cost unbounded time. Rules are judged by the
+**edge in Go, before the request body is buffered and before the engine is asked**. A request a
+rule blocks costs the engine nothing, editing a rule never recompiles CRS (rules are not part of
+the profile ID and are removed from the profile sent to the plugin), and the rules hold when the
+plugin is down: `fail_mode` only governs the engine, a blocking rule still blocks.
+
+```json
+{"id":"wfr_…","code":970001,"name":"WordPress probes","enabled":true,"action":"block","scope":"all",
+ "conditions":[{"field":"path","op":"under","values":["/wp-admin"],"not":false}],
+ "preset":{"id":"wordpress-probes","version":1}}
+```
+
+| Field | Operators | Values |
+|---|---|---|
+| `path` | `equals`, `under` (the path or anything below it: `/admin` matches `/admin` and `/admin/x`, not `/administrator`), `prefix`, `suffix`, `contains` | literals starting with `/` |
+| `method` | `in` | `GET HEAD POST PUT PATCH DELETE OPTIONS TRACE CONNECT` |
+| `user_agent` | `contains` (case-insensitive), `empty` | literals |
+| `client_ip` | `in` | IP addresses or CIDRs |
+| `country` | `in` | ISO 3166-1 alpha-2, upper case |
+
+All conditions of a rule must hold; the values of one condition are alternatives; `not` negates
+one condition. **Unknown is never blocked:** `client_ip` and `country` conditions are false when
+the address cannot be parsed, the node has no country database, or the lookup finds nothing,
+with or without `not`. Country rules need the geo database on the ingress nodes (platform
+geographic routing, `geo_available` in the project WAF response); without it they never hit.
+
+Paths are normalised before matching: percent-decoded twice, `\` read as `/`, `//`, `/./` and
+`/../` collapsed, `;params` removed from each segment (Java servers ignore them), trailing slash
+removed, lower-cased. A `prefix`, `suffix` or `contains` value ending in `/` matches as if the
+request still had its trailing slash (`prefix /admin/` holds for `/admin`, `/admin/` and `/admin/x`,
+not `/administrator`). Method values are compared upper-cased. A path with a NUL byte after decoding satisfies every path condition, so
+such a request hits any rule whose other conditions hold. An application that gives `;` or
+`%2f` a meaning of its own can still be addressed in a way a rule does not see; rules are a
+filter in front of the application, not a substitute for its authorization.
+
+`action` is `log` or `block`. A `block` rule blocks only in an environment in block mode on a
+platform that allows blocking; otherwise it is logged. The response is the Berth 403 page
+(`WAF_BLOCKED`), or the 429 page (`WAF_RATE_LIMITED`, with `Retry-After`) for a rate rule. Rules run in list order: log hits are collected and the first block hit ends the
+walk. A request's rule hits and the engine's matches go out as **one event**, the rule codes first
+(the engine's matches are cut so that at most 32 are reported). `scope` is `all`, `production` or
+`previews`. Disabled rules are not sent to the edge.
+
+**Codes.** Each rule has a code in 970000–979999, assigned by the panel, increasing per project
+and **never reused** (`next_rule_code` only grows), so an old event never points at a different
+rule. Events report this code in `matches[].rule_id`; the events API and its `rule_id` filter
+already accept the range.
+
+**Limits.** 50 rules per project; 10 conditions per rule; 100 values per condition; 128 bytes
+per value; 100 bytes per name; 40 KiB for the rules as JSON. Rate: 1–10000 requests in
+1–3600 seconds. All of a project's settings together (exclusions, rules, the platform's client IP
+block) must marshal to at most 64 KiB per environment kind (`core.WAFMaxProfileBytes`, the size an
+agent decodes): a save that would pass it is refused with 422, and a repository file's exclusions
+are trimmed to fit. An agent that still cannot use a profile (a newer panel, a corrupt value)
+follows the profile's own failure policy for that host: `fail_closed` hosts answer 503, others are
+served without the WAF.
+
+**Presets.** The catalogue is code (`internal/core/wafpresets.go`), versioned, identical in every
+organization: `dotfile-probes`, `wordpress-probes`, `admin-tool-probes`, `backup-archive-probes`,
+`framework-debug`, `script-clients`, `ai-crawlers`, `empty-user-agent`, `admin-allowlist`,
+`ip-denylist`, `readonly-paths`, `country-block`, `country-allow` (rules judged at the edge),
+`login-rate-limit`, `signup-rate-limit`, `api-rate-limit` (rate limits) and `rest-api-compat` (a
+CRS setting). Applying a preset **copies** it into ordinary, editable rules that record
+`preset.id` and `preset.version`; nothing follows the catalogue afterwards, because WAF rules
+block traffic and a Berth upgrade must not change what a project blocks. When the catalogue holds
+a newer version, the project WAF response lists it in `rule_updates` (rule id → latest version);
+it is never applied automatically. No preset is applied automatically, and a preset applied to a
+project in block mode may be applied with `action: "log"` first. Repository configuration
+(`berth.json`) cannot add rules: a push must not be able to start refusing live traffic.
+
+**Rate limiting.** A rule with `rate` (`requests` in `window_seconds`) counts only the requests
+that match its conditions and hits once a client is over the limit; below it the rule does not
+hit and the request is not an event. A `block` rule then answers 429 with `Retry-After`; a `log`
+rule (or a `block` rule in an environment that is not in block mode) lets the request through
+and records the hit, so a preset can be watched in log mode before it is turned to block. The
+rule's order matters as for any rule: a block rule ahead of it that hits ends the walk first and
+the request is not counted.
+
+- **Per node.** Each ingress node counts for itself and nothing is shared between nodes or kept
+  across an agent restart. A client that reaches every ingress node (round-robin DNS, geo
+  routing, a failover) can therefore make up to `requests` × *the number of ingress nodes*
+  requests per window; set the limit with that worst case in mind. Counting across nodes
+  would need a shared store on the request path, which Berth does not have.
+- **Client.** The address the edge resolved for the request, by the same rules as the WAF
+  (Cloudflare and custom proxy trust; a header from an untrusted peer is ignored). IPv4 counts
+  per address, IPv6 per /56 (a subscriber's allocation is a /64 to a /48; a /56 holder cannot
+  multiply the limit by hopping /64s, a /48 holder still gets up to 256 counts), IPv4-mapped IPv6
+  as the IPv4 address. With no usable address the
+  request is never limited (everyone would share one count). Clients behind one address (an
+  office, a mobile carrier's NAT) share a count.
+- **Window.** A sliding window approximated from two fixed windows: the earlier window counts
+  for the part of it that still lies inside the sliding one, so there is no burst at the window
+  edge. The `requests`+1-th request is the first one refused. Refused requests are not counted,
+  so a client that keeps trying is admitted again at the limit rate rather than locked out for
+  as long as it keeps trying. `Retry-After` is the number of whole seconds after which a
+  request would be admitted (at most twice the window).
+- **State.** An in-memory table of 64 shards, one record per rule and client; the rule's limit
+  and window are part of the key, so editing them starts a fresh count. It survives route-table
+  updates. At most 100,000 clients per node; a full shard first drops records older than two
+  windows, and if it is still full a client it has no record of is **let through** and counted
+  in `edge_waf_rate_overflow_total` (fail-open, like the response-slot overflow: more addresses
+  than that is a flood a per-client limit is not for). `edge_waf_rate_keys` is the number of
+  clients being counted. A record is about 100 bytes, so a full table is on the order of 10 MiB.
+- **Counters.** A request refused by a rate rule counts as a block on the node, like any
+  rule block, and one hit by a log-mode rate rule as logged.
+
+**Not available yet.** The `api_compat` setting is available; a build can still refuse a
+feature it lacks (`core.WAFRateLimitSupported`, `core.WAFAPICompatSupported`) with 501
+`not_implemented` and a reason, never storing a rule and then ignoring it.
+
+**Agents.** `Hello.waf_rules` says an agent evaluates `rules`; `Hello.waf_rate_limit` says it
+also counts requests for rules with `rate`. An agent with `waf_rules` and without
+`waf_rate_limit` (a build between the two) skips rate rules, so the panel never sends them to it.
+For an ingress node without `waf_rules` the panel sends the profile **without** its rules; for
+one without `waf_rate_limit` it sends the profile without its rate rules. Either way it shows
+`rules_unsupported` or `rate_unsupported` on the node's WAF status and `rules_warning` in the
+project WAF response (for `rate_unsupported` only when the project has an enabled rate rule),
+and answers the static 503 for a fail-closed host that carries rules (or rate rules) the node
+cannot enforce: a weaker policy than configured is never silently enforced. This happens only
+during a rolling upgrade.
+
+**Privacy and audit.** Rules hold configuration, not secrets, but events still carry only the
+rule code, never a path or value. Audit records (`project.waf.preset_apply`, `rule_add`,
+`rule_update`, `rule_delete`, and `update` with the resulting modes and what changed) carry the
+rule's shape (code, name, action, scope, `field:op:count` per condition) and never its values.
+
 ## Distribution and lifecycle
 
 Release CI builds `berth-waf-linux-amd64` and `berth-waf-linux-arm64` with CGO disabled.
 They sit beside panel/agent assets in the same version directory at the configured R2
 release root (default `https://releases.evumi.dev/berth`). They are signed through the
-existing SHA256SUMS + minisign mechanism. Default installation tarballs exclude WAF.
-The publisher accepts old releases without WAF, or a complete architecture pair; a partial
-pair fails validation.
+existing SHA256SUMS + minisign mechanism. The publisher accepts old releases without WAF, or a
+complete architecture pair; a partial pair fails validation.
+
+**Bundled plugin (first choice).** The control-node release archive carries both plugins:
+`berth_<version>_linux_<arch>/plugins/berth-waf-linux-amd64` and `…-arm64`, next to
+`agent-binaries/`. `install.sh` (also with `--from-dir`, offline) extracts them, checks each
+against SHA256SUMS like the panel and agent binaries, and installs them to
+`<panel data dir>/plugins/bundled/<version>/berth-waf-linux-{amd64,arm64}` (one directory per
+version, so a rollback finds its own; installs and self-updates keep only the running and the
+new version). An archive without `plugins/` (older releases) still installs; the panel then
+uses the release download below. The panel's self-update extracts and installs them the same
+way, verifying them against the signed SHA256SUMS of the release it downloads.
+
+Trust model: a bundled plugin has the same trust as the panel binary and the agent binaries it
+ships with. Its integrity is established once, at install time (SHA256SUMS, plus the minisign
+signature of SHA256SUMS with `--require-signature`, or the panel's own signature check on a
+self-update); a local file replaced after that is as trusted as a replaced panel binary,
+since both sit in the panel's data directory. The panel computes the digest of the bundled
+file itself and hands that digest to the agents, which check the bytes they download against
+it. The plugin only ever runs on ingress nodes, in the isolated sandbox below, never on the
+control node.
+
+**Staging order.** For a node at the panel's version the panel (1) stages the bundled plugin
+of that version, if the file exists, with no network access; otherwise (2) fetches the signed
+release metadata, `SHA256SUMS` and its signature from the release channel, verifies them and
+downloads the plugin; otherwise (3) reports that there is none (below). A development or
+candidate build, and an air-gapped panel, therefore get the CRS engine from the bundle.
+
+**No plugin.** With neither a bundled plugin nor a signed release for the version
+(`No WAF plugin is bundled with this panel and no signed release exists for version vX (a
+development or candidate build?); custom rules still apply, the CRS engine does not run`) the
+node is in the `rules_only` state: the edge enforces custom rules and rate rules itself, the
+CRS engine does not run, nothing is a failure. Requests that pass the rules reach the engine
+step, which has no engine: they are **not** counted as inspections or failures (the profile's
+`fail_mode` still decides what happens to them: allow by default; reject refuses them with 503).
+A release channel that cannot be reached is reported as that, not as a missing release.
+A plugin the panel did ask for that crashes, times out or is not running counts failures as
+before. Enabling the WAF still waits for a plugin before it promotes a node to ingress.
 
 The panel verifies the signed manifest and binary SHA256 before serving a staged artifact
-at `/downloads/plugins/{version}/berth-waf-linux-{arch}`. The mTLS agent stream carries
+(and computes the SHA256 of a bundled one) at
+`/downloads/plugins/{version}/berth-waf-linux-{arch}`. The mTLS agent stream carries
 `SetWAFPlugin` with version, expected SHA256, URL and resource settings. The agent verifies
 the checksum again and requires its own version to match. The panel currently requires
 node and panel versions to match when enabling. Downloads reject redirects and are capped
@@ -185,7 +392,11 @@ would not fix that — only over an actually unreachable plugin (no HTTP answer 
 The ingress agent must run as root on Linux to establish isolation. The child drops to
 numeric UID/GID 65534 with no supplementary groups, receives a minimal root-owned chroot,
 new PID/network/IPC/mount namespaces and only the inherited Unix listener. No passwd
-entry is needed. Environment variables are limited to GOMAXPROCS, GOMEMLIMIT and GODEBUG.
+entry is needed. The chroot has no writable directory, so the plugin is built with
+Coraza's `no_fs_access` tag: request bodies stay in memory (bounded by the body limit)
+and are never written to disk. A plugin built without it cannot compile any profile there
+(Coraza refuses a WAF whose temp directory is not writable), and the node reports
+`compile failed: ...` for every profile. Environment variables are limited to GOMAXPROCS, GOMEMLIMIT and GODEBUG.
 The child receives no Docker socket, credentials, mounted host files or raw engine log
 sink. Failure to create isolation fails installation; there is no root fallback. This is
 OS namespace/chroot isolation, not a syscall sandbox by itself, and the agent places it in
@@ -289,21 +500,29 @@ the org store before collaborator availability checks, preserving cross-tenant 4
 |---|---|---|
 | GET/PUT | `/platform/waf` | Settings, node status/counters, Cloudflare ranges |
 | POST | `/platform/waf/reinstall` | 202 accepted; retry verified installation |
-| GET/PUT | `/orgs/{org}/projects/{project}/waf` | Settings, platform limits, effective production/previews |
+| GET | `/platform/waf/events` | Platform admin: `{items,next}` across all organizations, newest first; filters action, org, request_id, before, limit (1–200); items add `org_name`, `project_name`, `service_name`, `environment_name` |
+| GET/PUT | `/orgs/{org}/projects/{project}/waf` | Settings (with `rules`, `next_rule_code`, `api_compat`), platform limits, effective production/previews, `geo_available`, `rule_updates`, `rules_warning` |
+| GET | `.../waf/presets` | The preset catalogue, with the rules each generates for its default parameters |
+| POST | `.../waf/presets/{preset}/apply` | Copy a preset into rules (201 `{rules}`); 422 invalid parameters, 409 over 50 rules, 501 not available yet |
+| POST/PATCH/DELETE | `.../waf/rules`, `.../waf/rules/{rule}` | Create, edit and delete one custom rule |
 | POST | `.../waf/exclusions` | Add a validated exclusion |
 | DELETE | `.../waf/exclusions/{exclusion}` | Remove exclusion |
 | GET | `.../waf/events` | `{items,next}`; filters env, service, action, rule_id, request_id, before, limit (1–200) |
 | GET | `.../waf/stats` | `{total,blocked,logged}` for retained project matching events |
 
-SQLite migration 0053 adds `project_waf` and `waf_events`. Platform policy and Cloudflare
+SQLite migration 0053 adds `project_waf` and `waf_events`. Custom rules are part of the `project_waf.settings` JSON (SQLite BLOB, Postgres BYTEA), so they need no migration: settings stored before them load with no rules and the first rule code. Rules are read and written only through `OrgStore.WAFSettings`, `PutWAFSettings` and `UpdateWAFSettings` (one transaction, so two writers cannot hand out the same code). Platform policy and Cloudflare
 ranges use system_settings. All tenant methods are org-scoped with cross-tenant tests.
 Retention runs every reconciliation cycle, defaults to seven days and caps retained rows
 at 100,000 per organization. Matching events contain fixed CRS IDs, action, request ID,
 host, method, client IP and scoped object IDs. No paths, parameter names, body values or
 macro-expanded CRS messages are stored. The node discards raw engine stderr/stdout.
+The platform events list shows the same fields, read organization by organization through the org-scoped store, with the names that place each event; its cursor is the last event ID.
 The panel bounds every one of those fields before it ever reaches storage (request ID and
 client IP at 64 bytes, host at 253, matching Host's own DNS-length bound), not only the ones
 that happened to need it for some other reason.
+
+`edge_waf_rate_keys` and `edge_waf_rate_overflow_total` on the node's metrics page report the
+rate limiter (above).
 
 Node counters are agent-lifetime inspection attempts, block/log verdicts, timeouts, failures
 and dropped events. Response-header verdicts also increment verdict/error counters, so
@@ -326,3 +545,10 @@ logic and the RLIMIT_AS derivation are covered by non-root unit tests instead.
 Cross-compilation is not runtime isolation proof. The unrelated agent suite test
 `TestExternalPortGuardHostListener` failed on this macOS host and is not a WAF
 verification success. Browser preview uses mock API fixtures, not a real node plugin.
+
+Real hosts (v0.2.1 candidates, [REAL-HOST-TEST-2026-11.md](REAL-HOST-TEST-2026-11.md) rounds 3
+and 4): SQL injection, XSS, path traversal, sqlmap and Log4Shell requests got 403, normal pages
+and REST `PUT`/`DELETE` got 200, and a login rate rule answered 429 with `Retry-After` on each
+ingress node, with events merged and counted. The CRS engine first failed with "invalid
+profile" because Coraza needs a writable temporary directory that the plugin's chroot lacks;
+`berth-waf` is now built with `-tags no_fs_access`.

@@ -28,11 +28,3 @@ frontend fe_api
 backend be_api
     balance roundrobin
     server b0 100.64.0.4:32020 check
-
-frontend fe_db
-    bind :5432
-    default_backend be_db
-
-backend be_db
-    balance roundrobin
-    server b0 100.64.0.2:32001 check

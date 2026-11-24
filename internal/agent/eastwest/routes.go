@@ -2,6 +2,7 @@ package eastwest
 
 import (
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -23,6 +24,7 @@ type FwdService struct {
 type FwdPort struct {
 	Port     int
 	Backends []netip.AddrPort
+	Near     []netip.AddrPort // the backends dialled first (see Service.Near)
 	Redis    *RedisRoute
 }
 
@@ -48,11 +50,22 @@ func PlanForward(req *agentpb.ApplyEnvProxies) ([]FwdService, error) {
 			switch {
 			case s.Redis != nil:
 				fs.Ports = append(fs.Ports, FwdPort{Port: s.Port, Redis: s.Redis})
+				if len(s.Redis.Read) > 0 {
+					// The read-only route shares the master route's probe credentials and
+					// listens on a port of its own on the same virtual IP and names.
+					rr := *s.Redis
+					rr.Members, rr.Primary, rr.External, rr.Reader = s.Redis.Read, s.Redis.Primary, nil, true
+					rr.Read, rr.ReadPort = nil, 0
+					if !slices.Contains(rr.Members, rr.Primary) {
+						rr.Primary = netip.AddrPort{}
+					}
+					fs.Ports = append(fs.Ports, FwdPort{Port: s.Redis.ReadPort, Redis: &rr})
+				}
 			case len(s.Backends) > 0:
-				fs.Ports = append(fs.Ports, FwdPort{Port: s.Port, Backends: s.Backends})
+				fs.Ports = append(fs.Ports, FwdPort{Port: s.Port, Backends: s.Backends, Near: s.Near})
 			}
 			for _, x := range s.Extra {
-				fs.Ports = append(fs.Ports, FwdPort{Port: x.Port, Backends: x.Backends})
+				fs.Ports = append(fs.Ports, FwdPort{Port: x.Port, Backends: x.Backends, Near: x.Near})
 			}
 			if len(fs.Ports) > 0 {
 				out = append(out, fs)

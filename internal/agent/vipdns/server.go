@@ -40,9 +40,13 @@ const SearchDomain = "agent.berth.internal"
 
 // Network is one environment bridge network: where the server listens and the names it answers there.
 type Network struct {
-	Gateways []netip.Addr          // IPv4 gateway addresses of the bridge (others ignored)
-	Device   string                // the bridge: listeners take only its packets ("" = any interface)
-	Names    map[string]netip.Addr // lower-case FQDN-less names ("redis", "redis.prod.berth.internal") -> IPv4 VIP
+	// Gateways are the IPv4 addresses to listen on (others ignored): the bridge's gateways, or
+	// the network's own DNS address where the engine's DNS holds the gateways (Podman).
+	Gateways []netip.Addr
+	// Device is the interface whose packets the listeners take ("" = any): the bridge, or the
+	// interface that has the address when only the engine's DNS on the host asks it.
+	Device string
+	Names  map[string]netip.Addr // lower-case FQDN-less names ("redis", "redis.prod.berth.internal") -> IPv4 VIP
 }
 
 // Config configures a Server. Zero values select the documented defaults.

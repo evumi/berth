@@ -2,6 +2,7 @@ import { capabilityScope } from './capability-scope'
 import type { Domain } from '@/lib/types'
 import type { StorageDomain, StorageObject, StorageView } from '@/lib/storage'
 import * as F from './fixtures'
+import { installClusterMock, pollCluster, syncCluster } from './storage-cluster'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
 type Hooks = {
@@ -11,6 +12,9 @@ type Hooks = {
   role: () => string | undefined
   flag: (name: string, fallback: string) => string
 }
+let clusterMode: () => string = () => 'ready'
+// ?storageha=read seeds the project's storage with two standbys, one of them serving reads.
+let haMode: () => string = () => 'none'
 const views = new Map<string, StorageView>()
 const objects = new Map<string, StorageObject[]>()
 const domains = new Map<string, Domain[]>()
@@ -33,7 +37,10 @@ export function storageMockView(project: string, environment = 'env_shop_prod', 
       replica_nodes: [{ id: 'node_tokyo2', name: 'tokyo-2' }, { id: 'node_home', name: 'home-nas' }],
       candidates: [{ service_id: 'svc_vaults3', name: 'vaults3-existing' }],
       buckets: active && environment === 'env_shop_prod' ? [{ id, name: 'uploads', environment_id: environment, public: false, cors: [], created_at: now() }] : [],
-      bindings: [], replicas: [], standbys: [],
+      bindings: [], replicas: [], standbys: active && project === 'prj_shop' && haMode() === 'read' ? [
+        { node_id: 'node_tokyo2', node_name: 'tokyo-2', status: 'ready', last_sync_at: new Date(Date.now() - 40_000).toISOString(), read: true, read_status: 'ready' },
+        { node_id: 'node_home', node_name: 'home-nas', status: 'seeding', read: true, read_status: 'pending' },
+      ] : [],
     })
     objects.set(id, [
       { key: 'hello.txt', size: 16, last_modified: now(), content_type: 'text/plain', etag: 'sample-text' },
@@ -42,7 +49,10 @@ export function storageMockView(project: string, environment = 'env_shop_prod', 
       ...Array.from({ length: 105 }, (_, i) => ({ key: `reports/report-${String(i + 1).padStart(3, '0')}.txt`, size: i + 1, last_modified: now(), content_type: 'text/plain' })),
     ])
   }
-  return views.get(key)!
+  const view = views.get(key)!
+  // The cluster is the project's: every environment's view reflects it.
+  syncCluster(view, project, clusterMode())
+  return view
 }
 
 export function resetStoragePreview(project: string) {
@@ -51,6 +61,8 @@ export function resetStoragePreview(project: string) {
 }
 
 export function installStorageMock({ on, json, err, role, flag }: Hooks) {
+  clusterMode = () => flag('cluster', 'ready')
+  haMode = () => flag('storageha', 'none')
   const base = '/orgs/:org/projects/:project/storage'
   function view(m: RegExpMatchArray, url: URL): StorageView | Response {
     const project = F.projects.find((p) => p.id === m[2] && p.org_id === m[1])
@@ -67,19 +79,27 @@ export function installStorageMock({ on, json, err, role, flag }: Hooks) {
     if (suffix.includes('/buckets/:bucket') && !v.buckets.some((x) => x.id === decodeURIComponent(m[3]!))) return err(404, 'not_found', 'Bucket not found')
     return handler(v, m, b, url)
   })
-  register('GET', '', (v) => json(200, v))
+  // Every read of the view is one poll of a running cluster operation.
+  register('GET', '', (v, m) => { pollCluster(m[2]!, clusterMode()); syncCluster(v, m[2]!, clusterMode()); return json(200, v) })
   register('PUT', '', (v, m, b) => {
     if (b.mode === 'attached' && (!b.service_id || !b.access_key || !b.secret_key)) return err(422, 'invalid', 'Administrator credentials are required')
     for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) Object.assign(item, { enabled: !!b.enabled, status: b.enabled ? 'ready' : 'disabled', ownership: b.mode || item.ownership, service_id: b.service_id || item.service_id || 'svc_storage', node_id: 'node_tokyo1', endpoint: `https://${defaultEndpoint}`, default_domain: defaultEndpoint, primary_domain: defaultEndpoint, error: '' })
     return json(200, v)
   })
+  installClusterMock({ on, json, err, role, flag, view })
   register('PUT', '/standbys', (v, m, b) => {
     if (role() !== 'owner') return err(403, 'forbidden', 'Owners only')
     if (!Array.isArray(b.nodes)) return err(422, 'invalid', 'nodes is required', 'nodes')
     if (b.nodes.length > 2 || new Set(b.nodes).size !== b.nodes.length) return err(422, 'invalid', 'Choose at most two different nodes.', 'nodes')
     const nodes = v.replica_nodes ?? []
     if (b.nodes.some((id: string) => !nodes.some((n) => n.id === id))) return err(422, 'invalid', 'Choose online worker nodes other than the primary.', 'nodes')
-    const standbys = b.nodes.map((id: string) => v.standbys?.find((s) => s.node_id === id) ?? { node_id: id, node_name: nodes.find((n) => n.id === id)?.name, status: 'provisioning' as const })
+    if (b.read_nodes !== undefined && (!Array.isArray(b.read_nodes) || b.read_nodes.some((id: string) => !b.nodes.includes(id)))) return err(422, 'invalid', 'Choose read standbys among the standby nodes.', 'read_nodes')
+    const standbys = b.nodes.map((id: string) => {
+      const s = v.standbys?.find((x) => x.node_id === id) ?? { node_id: id, node_name: nodes.find((n) => n.id === id)?.name, status: 'provisioning' as const }
+      if (b.read_nodes === undefined) return s
+      const read = b.read_nodes.includes(id)
+      return { ...s, read, read_status: read ? (s.status === 'ready' ? 'ready' as const : 'pending' as const) : undefined, read_error: undefined }
+    })
     for (const [key, item] of views) if (key.startsWith(`${m[2]}/`)) item.standbys = standbys
     return json(200, v)
   })

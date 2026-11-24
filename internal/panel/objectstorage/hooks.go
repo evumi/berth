@@ -78,12 +78,8 @@ func (m *Manager) revokeServiceBindings(ctx context.Context, os store.OrgStore, 
 				return out, err
 			}
 		}
-		key, err := m.open(ctx, os.OrgID(), r.Secret)
-		if err != nil {
+		if err = m.revokeBinding(ctx, os.OrgID(), c, r); err != nil {
 			return out, err
-		}
-		if err = c.Revoke(ctx, r.User, r.Policy, key.AccessKey); err != nil {
-			return out, upstreamError(err)
 		}
 		r.Status = "revoked"
 		m.revokeMembers(ctx, os, d)

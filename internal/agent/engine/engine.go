@@ -123,7 +123,8 @@ func (k Kind) LogConfig(docker container.LogConfig) container.LogConfig {
 }
 
 // EmbeddedDNS reports whether containers get the engine's resolver at 127.0.0.11. Podman's
-// aardvark-dns listens on each bridge gateway instead.
+// aardvark-dns listens on each bridge gateway instead, which keeps the agent's own DNS off the
+// gateways: it serves a virtual IP per network there (eastwest.Forward.EngineDNS).
 func (k Kind) EmbeddedDNS() bool { return k != Podman }
 
 // Config is the engine selection of one agent process.

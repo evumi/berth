@@ -3,6 +3,7 @@ package docker
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -164,5 +165,40 @@ func TestPodmanUserStop(t *testing.T) {
 	docker := &Runtime{engine: engine.Config{Kind: engine.Docker}}
 	if docker.userStop(context.Background(), die) != nil {
 		t.Fatal("docker synthesizes stops")
+	}
+}
+
+// On a Podman node the forwarder's resolver is the network's own DNS address (not the gateway,
+// where aardvark-dns answers), and it reaches both services a container can be created through:
+// aardvark-dns forwards names it does not know to the container's --dns servers, in order, so
+// the first one must be the agent's address and the rest the host's resolvers. A runsc
+// container is created with the same settings through the runsc service.
+func TestPodmanAgentDNS(t *testing.T) {
+	ctx := context.Background()
+	main, sandbox := newPodmanFake(t, "/usr/local/lib/gvisor/runsc"), newPodmanFake(t, "")
+	r := podmanRuntime(t, main, sandbox)
+	dnsVIP, fb := netip.MustParseAddr("198.18.0.9"), netip.MustParseAddr("192.0.2.53")
+	rc := &ContainerResolver{Servers: []netip.Addr{dnsVIP, fb}, Search: []string{"agent.berth.internal"}, Options: []string{"edns0", "ndots:15"}}
+	for _, tc := range []struct {
+		name    string
+		runtime string
+		svc     *podmanFake
+	}{{"runc", "", main}, {"runsc", RuntimeGVisor, sandbox}} {
+		opts := createOptions(validReq(), netip.MustParseAddr("10.0.0.1"), tc.runtime)
+		withResolver(&opts, rc)
+		if _, err := r.create(ctx, opts); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got := tc.svc.created()
+		if len(got) != 1 {
+			t.Fatalf("%s: creates %+v", tc.name, got)
+		}
+		h := got[0]
+		if fmt.Sprint(h.DNS) != "[198.18.0.9 192.0.2.53]" || fmt.Sprint(h.DNSSearch) != "[agent.berth.internal]" || fmt.Sprint(h.DNSOptions) != "[edns0 ndots:15]" {
+			t.Fatalf("%s: DNS %v search %v options %v", tc.name, h.DNS, h.DNSSearch, h.DNSOptions)
+		}
+		if opts.Config.Labels[LabelResolver] != ResolverAgent {
+			t.Fatalf("%s: labels %v", tc.name, opts.Config.Labels)
+		}
 	}
 }

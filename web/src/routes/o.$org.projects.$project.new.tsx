@@ -9,6 +9,8 @@ import type { CreateServiceInput, Service, ServiceKind, Strategy } from '@/lib/t
 import { cn, fmtCpu, fmtMem, generatedHostname, guessName, serviceSlug } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { cleanArgs } from '@/lib/command'
+import { credentialMatches } from '@/lib/db-options'
+import { checkApplies, needsCredential, pullHost, useRegistryCheck } from '@/lib/registry-check'
 import { useT, errorText } from '@/i18n'
 import { useGitText } from '@/i18n/git'
 import { pickSource } from '@/lib/git-connections'
@@ -18,9 +20,10 @@ import { Mono, PageHeader } from '@/components/common'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindPicker } from '@/components/service-kind'
 import { GitHubMark } from '@/components/source'
+import { PrivateImageHint, PullCredentialPicker } from '@/components/registry-hint'
 import { ErrorState } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
-import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, type PickerRepo, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
+import { GitHubGate, GitHubReturnCallout, RepoPicker, RepoPickerFooter, type PickerRepo, returnText, useAnnounceGitHubReturn, useGitHub } from '@/components/github'
 import { NewFunctionDialog } from '@/components/worker/new-function'
 import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
 import { Badge } from '@/components/ui/badge'
@@ -56,6 +59,8 @@ const defaults = {
   repoUrl: '',
   branch: 'main',
   image: '',
+  // The saved registry credential that pulls the image ('' none); owners only.
+  registryCredential: '',
   name: '',
   nameTouched: false,
   domain: '',
@@ -108,7 +113,15 @@ function Wizard() {
   const [returned] = React.useState(() => toReturn(search))
   useAnnounceGitHubReturn(org, returned)
   React.useEffect(() => {
-    if (search.github) navigate({ to: '.', search: {}, replace: true })
+    // Back from creating the GitHub App (the panel returns here when the wizard started it).
+    if (search.github_app === 'created') {
+      toast(t.githubApp.createdTitle)
+      void qc.invalidateQueries({ queryKey: qk.githubApp })
+      void qc.invalidateQueries({ queryKey: qk.githubAppSettings })
+    } else if (search.github_app === 'error') {
+      toast(`${t.githubApp.errorTitle}: ${returnText(t, search.reason, t.githubApp.errorReasons)}`, 'danger')
+    }
+    if (search.github || search.github_app) navigate({ to: '.', search: {}, replace: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   const returnTo = `/o/${org}/projects/${project}/new`
@@ -171,6 +184,24 @@ function Wizard() {
   const hasPicker = hasInstallations || connections.length > 0
   const pickerRepos: (PickerRepo & { clone_url: string })[] = connId ? (connRepos.data ?? []) : ghRepos
   const [repoTouched, setRepoTouched] = React.useState(false)
+
+  // The early warning for a private image: debounced, advisory, never blocks the form.
+  const isImage = v.sourceType === 'image'
+  const registry = useRegistryCheck(org, isImage ? v.image : '')
+  const isOwner = can(role, 'owner')
+  const credentials = useQuery({ queryKey: qk.registryCredentials(org), queryFn: () => api.registryCredentials(org), enabled: isOwner && isImage })
+  const usableCredentials = React.useMemo(
+    () => (credentials.data?.items ?? []).filter((c) => credentialMatches(v.image.trim(), c.server)),
+    [credentials.data, v.image],
+  )
+  const [credentialChosen, setCredentialChosen] = React.useState(false)
+  const imageChecked = isImage && checkApplies(registry.data, v.image)
+  React.useEffect(() => {
+    // One matching credential for a private image is the obvious pick; an explicit choice wins.
+    const pick = usableCredentials.some((c) => c.id === v.registryCredential) ? v.registryCredential
+      : !credentialChosen && imageChecked && registry.data?.public === false && usableCredentials.length === 1 ? usableCredentials[0]!.id : ''
+    if (pick !== v.registryCredential) form.setFieldValue('registryCredential', pick)
+  }, [usableCredentials, v.registryCredential, credentialChosen, imageChecked, registry.data?.public, form])
 
   const step1Valid =
     RE.serviceName.test(v.name) &&
@@ -449,6 +480,19 @@ function Wizard() {
                     )}
                   </form.Field>
                 )}
+                {v.sourceType === 'image' && needsCredential(registry.data, v.image) && (
+                  <PrivateImageHint org={org} host={pullHost(v.image)} owner={isOwner} hasCredential={false} />
+                )}
+                {v.sourceType === 'image' && !isOwner && imageChecked && registry.data?.public === false && registry.data.has_credential && (
+                  <PrivateImageHint org={org} host={pullHost(v.image)} owner={false} hasCredential />
+                )}
+                {v.sourceType === 'image' && isOwner && usableCredentials.length > 0 && (
+                  <PullCredentialPicker
+                    credentials={usableCredentials}
+                    value={v.registryCredential}
+                    onChange={(id) => { setCredentialChosen(true); form.setFieldValue('registryCredential', id) }}
+                  />
+                )}
 
                 {v.sourceType !== 'template' && (
                   <form.Field
@@ -636,7 +680,7 @@ function toInput(v: Values, from: string): CreateServiceInput {
             subdir: v.subdir.trim() || undefined,
             dockerfile_path: v.dockerfilePath.trim() || undefined,
           }
-        : { type: 'image', image: v.image.trim() },
+        : { type: 'image', image: v.image.trim(), ...(v.registryCredential ? { registry_credential_id: v.registryCredential } : {}) },
     port,
     public: v.public && port > 0,
     replicas: v.stateful ? 1 : Math.max(1, Math.floor(Number(v.replicas) || 1)),

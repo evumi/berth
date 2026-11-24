@@ -128,6 +128,9 @@ type ManifestRequest struct {
 	Organization string `json:"organization"` // GitHub organization login (owner organization)
 	Name         string `json:"name"`
 	Public       bool   `json:"public"`
+	// ReturnTo is the panel page to come back to (SafeReturn; settings/git otherwise), so creating
+	// the app from the new-service wizard returns to the wizard.
+	ReturnTo string `json:"return_to,omitempty"`
 }
 
 // ManifestStart is the form the browser posts to GitHub.
@@ -419,7 +422,11 @@ func (s *Settings) BeginManifest(base string, req ManifestRequest, userID string
 		action = s.App.WebURL() + "/organizations/" + req.Organization + "/settings/apps/new"
 	}
 	form := &ManifestStart{Manifest: raw}
-	st := s.App.states.issue(Pending{Kind: StateManifest, UserID: userID, Session: session, OrgID: returnOrg, Manifest: &r, Form: form})
+	ret := ""
+	if returnOrg != "" {
+		ret = SafeReturn(req.ReturnTo, returnOrg)
+	}
+	st := s.App.states.issue(Pending{Kind: StateManifest, UserID: userID, Session: session, OrgID: returnOrg, ReturnTo: ret, Manifest: &r, Form: form})
 	// The state is only known once issued; the stored form is completed in place (the
 	// pointer is shared, nothing reads it before this returns).
 	form.State = st
@@ -468,39 +475,39 @@ var slugRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 // CompleteManifest finishes the creation: base is the panel URL the manifest was built for
 // (the callback arrives there). can re-checks that the user is still a platform admin. It
 // returns the Berth org to send the browser back to.
-func (s *Settings) CompleteManifest(ctx context.Context, base, code, state, userID string, session []byte, can func(context.Context) error) (string, error) {
+func (s *Settings) CompleteManifest(ctx context.Context, base, code, state, userID string, session []byte, can func(context.Context) error) (org, returnTo string, err error) {
 	p, err := s.App.states.consume(state, StateManifest, userID, session)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := can(ctx); err != nil {
-		return p.OrgID, err
+		return p.OrgID, p.ReturnTo, err
 	}
 	if s.FromFlags {
-		return p.OrgID, ErrFromFlags
+		return p.OrgID, p.ReturnTo, ErrFromFlags
 	}
 	if !codeRe(code) {
-		return p.OrgID, ErrState
+		return p.OrgID, p.ReturnTo, ErrState
 	}
 	s.mu.Lock()
 	exists := s.rec != nil
 	s.mu.Unlock()
 	if exists {
-		return p.OrgID, ErrAlreadyConfigured
+		return p.OrgID, p.ReturnTo, ErrAlreadyConfigured
 	}
 	var conv conversion
 	if err := s.App.do(ctx, http.MethodPost, "/app-manifests/"+code+"/conversions", "", struct{}{}, &conv); err != nil {
 		if IsNotFound(err) {
-			return p.OrgID, ErrState // expired or used code
+			return p.OrgID, p.ReturnTo, ErrState // expired or used code
 		}
-		return p.OrgID, err
+		return p.OrgID, p.ReturnTo, err
 	}
 	if conv.ID <= 0 || !slugRe.MatchString(conv.Slug) || conv.PEM == "" {
-		return p.OrgID, &APIError{Status: http.StatusBadGateway, Message: "GitHub returned an incomplete app"}
+		return p.OrgID, p.ReturnTo, &APIError{Status: http.StatusBadGateway, Message: "GitHub returned an incomplete app"}
 	}
 	key, err := ParsePrivateKey([]byte(conv.PEM))
 	if err != nil {
-		return p.OrgID, &APIError{Status: http.StatusBadGateway, Message: "GitHub returned an unusable private key"}
+		return p.OrgID, p.ReturnTo, &APIError{Status: http.StatusBadGateway, Message: "GitHub returned an unusable private key"}
 	}
 	u := URLsFor(base)
 	creds := &Credentials{AppID: conv.ID, Slug: conv.Slug, PrivateKey: key, WebhookSecret: conv.WebhookSecret, ClientID: conv.ClientID, ClientSecret: conv.ClientSecret}
@@ -510,7 +517,7 @@ func (s *Settings) CompleteManifest(ctx context.Context, base, code, state, user
 		_, _ = rand.Read(b)
 		creds.WebhookSecret = hex.EncodeToString(b)
 		if err := s.App.updateHookConfig(ctx, creds, u.WebhookURL, creds.WebhookSecret); err != nil {
-			return p.OrgID, fmt.Errorf("set the webhook secret: %w", err)
+			return p.OrgID, p.ReturnTo, fmt.Errorf("set the webhook secret: %w", err)
 		}
 	}
 	rec := &record{AppID: conv.ID, Slug: conv.Slug, Name: conv.Name, ClientID: conv.ClientID, Owner: conv.Owner.Login,
@@ -524,14 +531,14 @@ func (s *Settings) CompleteManifest(ctx context.Context, base, code, state, user
 	}
 	sort.Strings(rec.Events)
 	if err := s.sealInto(rec, []byte(conv.PEM), creds); err != nil {
-		return p.OrgID, err
+		return p.OrgID, p.ReturnTo, err
 	}
 	if err := s.save(ctx, rec); err != nil {
-		return p.OrgID, err
+		return p.OrgID, p.ReturnTo, err
 	}
 	s.App.SetCredentials(creds)
 	s.log().Info("GitHub App created from the UI", "app_id", rec.AppID, "slug", rec.Slug, "owner", rec.Owner)
-	return p.OrgID, nil
+	return p.OrgID, p.ReturnTo, nil
 }
 
 func (s *Settings) sealInto(r *record, pem []byte, c *Credentials) error {

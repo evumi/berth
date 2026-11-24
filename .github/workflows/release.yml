@@ -131,7 +131,10 @@ jobs:
         mkdir -p out
         for arch in amd64 arm64; do
           for cmd in berth-panel berth-agent berth-waf berth-moe; do
-            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
+            # The WAF plugin runs in an empty chroot with no writable /tmp: no_fs_access keeps
+            # Coraza's request bodies in memory (it refuses to start a WAF otherwise).
+            tags=""; [ "$cmd" = berth-waf ] && tags="-tags no_fs_access"
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath $tags \
               -ldflags "-s -w -X main.version=${VERSION}" \
               -o "out/${cmd}-linux-${arch}" "./cmd/${cmd}"
           done
@@ -158,13 +161,17 @@ jobs:
         set -eu
         mkdir -p dist
         # One archive per control-node architecture. agent-binaries/ holds the agents for every
-        # architecture, served to new nodes by install.sh (panel flag --agent-binaries).
+        # architecture, served to new nodes by install.sh (panel flag --agent-binaries). plugins/
+        # holds the WAF plugin for every architecture: install.sh puts it where the panel finds it,
+        # so enabling the WAF needs no second download and works on air-gapped hosts. The archive
+        # is covered by SHA256SUMS (and its signature) like the single binaries it is checked against.
         for arch in amd64 arm64; do
           d="berth_${VERSION}_linux_${arch}"
-          mkdir -p "$d/agent-binaries"
+          mkdir -p "$d/agent-binaries" "$d/plugins"
           cp "out/berth-panel-linux-${arch}" "$d/berth-panel"
           cp "out/berth-agent-linux-${arch}" "$d/berth-agent"
           cp out/berth-agent-linux-amd64 out/berth-agent-linux-arm64 "$d/agent-binaries/"
+          cp out/berth-waf-linux-amd64 out/berth-waf-linux-arm64 "$d/plugins/"
           cp README.md "$d/"
           tar -czf "dist/${d}.tar.gz" "$d"
         done

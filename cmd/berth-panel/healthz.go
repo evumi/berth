@@ -161,6 +161,15 @@ func (c relayCaps) SupportsContainerFiles(nodeID string) bool {
 }
 
 func (c relayCaps) WAF(nodeID string) bool { return c.reg.Capabilities(nodeID).WAF }
+func (c relayCaps) WAFRules(nodeID string) bool {
+	return c.reg.Capabilities(nodeID).WAFRules
+}
+
+func (c relayCaps) WAFRateLimit(nodeID string) bool {
+	return c.reg.Capabilities(nodeID).WAFRateLimit
+}
+
+func (c relayCaps) EdgeStorage(nodeID string) bool { return c.reg.Capabilities(nodeID).EdgeStorage }
 
 func (c relayCaps) Moe(nodeID string) bool { return c.reg.Capabilities(nodeID).Moe }
 

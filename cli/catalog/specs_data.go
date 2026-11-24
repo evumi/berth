@@ -89,9 +89,9 @@ var dataSpecs = []*spec{
 	{name: "cron schedule", use: "Next times of a schedule expression", method: "GET", path: projP + "/cron/schedule", scope: "services:read", query: []qparam{q("expr", "expr", "Schedule expression"), q("count", "count", "1-10")}},
 
 	// ---- kv ----
-	{name: "kv list", use: "Keys of an environment (no values)", method: "GET", path: penvP + "/kv", scope: "databases:read", query: []qparam{q("prefix", "prefix", "Key prefix"), q("cursor", "cursor", "Page cursor"), q("limit", "limit", "1-1000")}},
-	{name: "kv get", use: "A string key's value", method: "GET", path: penvP + "/kv/{key}", scope: "databases:read", escaped: []string{"key"}},
-	{name: "kv set", use: "Write a string key", method: "PUT", path: penvP + "/kv/{key}", scope: "databases:query", escaped: []string{"key"},
+	{name: "kv list", use: "Keys of an environment (no values)", method: "GET", path: penvP + "/kv", scope: "databases:read", query: []qparam{q("prefix", "prefix", "Key prefix"), q("cursor", "cursor", "Page cursor"), q("limit", "limit", "1-1000"), regionQuery}},
+	{name: "kv get", use: "A string key's value", method: "GET", path: penvP + "/kv/{key}", scope: "databases:read", escaped: []string{"key"}, query: []qparam{regionQuery}},
+	{name: "kv set", use: "Write a string key", method: "PUT", path: penvP + "/kv/{key}", scope: "databases:query", escaped: []string{"key"}, query: []qparam{regionQuery},
 		body: []field{req("value", "value", "Value"), str("encoding", "encoding", "utf8 (default) or base64"), num("ttl-seconds", "ttl_seconds", "TTL (0 = none)")},
 		before: func(in *invocation) error {
 			if in.body["encoding"] == nil {
@@ -102,12 +102,15 @@ var dataSpecs = []*spec{
 			}
 			return nil
 		}},
-	{name: "kv delete", use: "Delete a key", method: "DELETE", path: penvP + "/kv/{key}", scope: "databases:query", escaped: []string{"key"}},
+	{name: "kv delete", use: "Delete a key", method: "DELETE", path: penvP + "/kv/{key}", scope: "databases:query", escaped: []string{"key"}, query: []qparam{regionQuery}},
 
 	// ---- capabilities ----
 	{name: "capability list", use: "Project capabilities and the Valkey state", method: "GET", path: projP + "/capabilities", scope: "capabilities:read", aliases: []string{"capability get"}},
 	{name: "capability valkey-members", use: "Run the project Valkey with 1, 3 or 5 members (owner; queues its deployment)", method: "PUT", path: projP + "/capabilities/valkey/members", scope: "capabilities:write",
-		body: []field{{flag: "members", key: "members", usage: "1, 3 or 5", kind: KindInt, required: true}}},
+		body: []field{{flag: "members", key: "members", usage: "1, 3 or 5", kind: KindInt, required: true}, str("region", "region", "Cell of a regional KV store (default: the home cell)")}},
+	{name: "capability valkey-mode", use: "Run the project Valkey as one Valkey (single) or one per region (regional; owner; cells are created in the background)", method: "PUT", path: projP + "/capabilities/valkey/mode", scope: "capabilities:write",
+		body: []field{req("mode", "mode", "single or regional"), list("regions", "regions", "Regional: the regions, comma-separated, home region included (2 to 4)"),
+			num("members-per-cell", "members_per_cell", "Members of each new cell: 1 (default), 3 or 5"), str("confirm", "confirm", "Project name, required when the change deletes cells' data")}},
 	{name: "capability valkey-regions", use: "Deployment regions of the project Valkey (owner)", method: "PUT", path: projP + "/capabilities/valkey/regions", scope: "capabilities:write",
 		body: []field{{flag: "regions", key: "deployment_regions", usage: "Regions, comma-separated (\"\" = automatic)", kind: KindList, required: true}}},
 	{name: "capability set", use: "Turn a capability on or off", method: "PUT", path: projP + "/capabilities/{capability}", scope: "capabilities:write",

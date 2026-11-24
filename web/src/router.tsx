@@ -4,6 +4,7 @@ import { routeTree } from './routeTree.gen'
 import { ApiError } from './lib/api'
 import { applyCspNonce } from './lib/csp'
 import { installAssetRecovery } from './lib/app-recovery'
+import { PageSkeleton } from './components/shell'
 
 export function getRouter() {
   applyCspNonce()
@@ -48,6 +49,10 @@ export function getRouter() {
     context: { queryClient },
     scrollRestoration: true,
     defaultPreload: 'intent',
+    // A page without its own pendingComponent loads inside the shell (sidebar and header stay).
+    // Without a default its pending state reached the org layout's full-page skeleton, which
+    // replaced the whole shell and looked like a reload when switching pages.
+    defaultPendingComponent: PageSkeleton,
     // Query owns caching; loaders only warm it.
     defaultPreloadStaleTime: 0,
   })

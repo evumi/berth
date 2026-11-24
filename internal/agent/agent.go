@@ -219,6 +219,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfg.KVPort > 0 {
 		docker.ReserveHostPorts(cfg.KVPort) // nor the KV proxy's
 	}
+	if cfg.KVReadPort > 0 {
+		docker.ReserveHostPorts(cfg.KVReadPort) // nor the KV read endpoint's
+	}
 	var geo *geoplugin.Manager
 	var waf *wafplugin.Manager
 	var moe *moeplugin.Manager
@@ -809,10 +812,7 @@ func geoStatusReport(g *geoplugin.Manager) any {
 	return struct {
 		core.GeoStatus
 		LoadedAtUnix int64 `json:"loaded_at_unix,omitempty"`
-		// Database is the monthly release the node serves ("dbip-country-lite-2026-12"); Version
-		// stays the dataset the panel asked for. Older agents omit it.
-		Database string `json:"database,omitempty"`
-	}{st, at, g.Database()}
+	}{st, at}
 }
 
 func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, error) {
@@ -863,12 +863,18 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		Jobs:                    jobs,
 		Edge:                    a.edgeStatus(),
 		GeoRouting:              true,
+		GeoCity:                 true,
 		EdgeLogs:                true,
 		EdgeLogHistory:          true,
 		IngressUpgrade:          a.disp.ingress != nil,
 		Waf:                     true,
+		WafRules:                true,
+		WafRateLimit:            true,
+		EdgeStorage:             true,
 		Moe:                     true,
 		Config:                  a.configStatus(),
+		S3Gateway:               a.configStatus().GetRunning(), // the S3 gateway rides on the config listeners
+		S3Keys:                  a.configStatus().GetRunning(),
 		Arch:                    runtime.GOARCH,
 		SelfUpdate:              a.disp.updater != nil,
 		PanelEndpoints:          panelAddrs,
@@ -897,6 +903,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		DbForwarder:             a.dbForwarder(),
 		DbForwarderExternalTls:  a.dbForwarder(),
 		DbIngress:               a.dbIngress(),
+		DbReadRoutes:            true,
+		RegionalCells:           true,
 		Dataplane:               dataplaneStatus(),
 		DbForwarderOffReason:    a.dbForwarderOffReason(),
 	}, nil
@@ -1018,6 +1026,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			LegacyResolvers:        legacy,
 			LegacyResolversUnknown: !legacyKnown,
 			Dataplane:              dataplaneStatus(),
+			S3Gateway:              a.s3GatewayStatus(),
 		}
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())

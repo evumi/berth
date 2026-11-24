@@ -44,6 +44,16 @@ type WAFSettings struct {
 	BodyLimitKB      int            `json:"body_limit_kb"`
 	AllowRepoConfig  bool           `json:"allow_repo_config"`
 	Exclusions       []WAFExclusion `json:"exclusions"`
+	// Rules are the project's custom rules (wafrules.go); NextRuleCode is the next code to
+	// hand out. It only grows, so deleting a rule never lets an old event's code point at a
+	// different rule. Both are set by the panel, never taken from a client as given.
+	Rules        []WAFRule `json:"rules"`
+	NextRuleCode int       `json:"next_rule_code"`
+	// APICompat widens the two CRS allow-lists that break REST APIs in block mode: request
+	// methods (PUT/PATCH/DELETE, rule 911100) and body content types (text/plain, octet-stream,
+	// ..., rule 920420); preset rest-api-compat. Off by default: a stored project must keep
+	// behaving as it did.
+	APICompat bool `json:"api_compat"`
 }
 type WAFExclusion struct {
 	ID         string `json:"id,omitempty"`
@@ -68,6 +78,13 @@ type WAFProfile struct {
 	TimeoutMS        int            `json:"timeout_ms"`
 	Exclusions       []WAFExclusion `json:"exclusions"`
 	ClientIP         WAFClientIP    `json:"client_ip"`
+	// APICompat changes how CRS is compiled, so it is part of the profile ID; omitempty keeps
+	// the ID of every profile without it unchanged, so upgrading recompiles nothing.
+	APICompat bool `json:"api_compat,omitempty"`
+	// Rules are the enabled custom rules of this environment kind, judged by the edge. They are
+	// left out of the profile ID and are not sent to the engine: editing a rule must not
+	// recompile CRS. Names and preset origins are dropped; events report codes only.
+	Rules []WAFRule `json:"rules,omitempty"`
 }
 type WAFMatch struct {
 	RuleID int `json:"rule_id"`
@@ -87,6 +104,10 @@ type WAFEvent struct {
 	ClientIP      string     `json:"client_ip"`
 	Action        string     `json:"action"`
 	Matches       []WAFMatch `json:"matches"`
+	// Count is how many requests the event stands for: the node merges a burst of the same
+	// rules, client, host and action into one event (docs/WAF.md "Events"). At, RequestID and
+	// Method are the first request's. Zero (older agents, a single request) means one.
+	Count int `json:"count,omitempty"`
 }
 type WAFEventFilter struct {
 	ProjectID     string
@@ -98,6 +119,11 @@ type WAFEventFilter struct {
 	RuleID        int
 	Limit         int
 }
+
+// WAFStateRulesOnly is WAFPluginStatus.State of a node that enforces custom rules but has no
+// CRS engine installed (the panel had no plugin to give it). Not a failure.
+const WAFStateRulesOnly = "rules_only"
+
 type WAFPluginStatus struct {
 	State       string `json:"state"`
 	Version     string `json:"version"`
@@ -137,7 +163,7 @@ func DefaultWAFPlatform() WAFPlatform {
 }
 func DefaultWAFSettings() WAFSettings {
 	e := WAFEnvironment{Mode: "log", Paranoia: 1, FailMode: "inherit"}
-	return WAFSettings{Production: e, Previews: e, AnomalyThreshold: 5, BodyLimitKB: 128, Exclusions: []WAFExclusion{}}
+	return WAFSettings{Production: e, Previews: e, AnomalyThreshold: 5, BodyLimitKB: 128, Exclusions: []WAFExclusion{}, Rules: []WAFRule{}, NextRuleCode: WAFRuleCodeMin}
 }
 func wafInvalid(field string) error { return fmt.Errorf("invalid WAF %s: %w", field, ErrInvalid) }
 func (p WAFPlatform) Validate() error {
@@ -198,7 +224,10 @@ func (s WAFSettings) Validate() error {
 	if s.AnomalyThreshold < 1 || s.AnomalyThreshold > 100 || s.BodyLimitKB < 0 || s.BodyLimitKB > 1024 {
 		return wafInvalid("limits")
 	}
-	return ValidateWAFExclusions(s.Exclusions)
+	if err := ValidateWAFExclusions(s.Exclusions); err != nil {
+		return err
+	}
+	return ValidateWAFRules(s.Rules, s.NextRuleCode)
 }
 func (r WAFRepo) Validate() error {
 	if r.Mode != "" && r.Mode != "log" && r.Mode != "block" || r.Paranoia < 0 || r.Paranoia > 4 {
@@ -215,28 +244,94 @@ func EffectiveWAF(p WAFPlatform, s WAFSettings, kind EnvKind, repo *WAFRepo) *WA
 		return nil
 	}
 	xs := append([]WAFExclusion{}, s.Exclusions...)
+	for i := range xs {
+		xs[i].ID = ""
+		xs[i].Note = ""
+	}
+	rules := profileRules(s.Rules, kind)
 	if s.AllowRepoConfig && repo != nil {
 		e.Paranoia = max(e.Paranoia, repo.Paranoia)
 		if repo.Mode == "block" {
 			e.Mode = "block"
 		}
-		// Keep project exclusions first and bound the effective compiler input.
-		xs = append(xs, repo.Exclusions[:min(len(repo.Exclusions), 200-len(xs))]...)
+		// Keep project exclusions first and bound the effective compiler input: by count, and
+		// by the size an agent accepts (WAFMaxProfileBytes), so a repository file can never
+		// push a profile past what the edge decodes.
+		room := WAFMaxProfileBytes - wafProfileSize(&WAFProfile{Exclusions: xs, ClientIP: wafWorstClientIP, Rules: rules})
+		for _, x := range repo.Exclusions[:min(len(repo.Exclusions), max(200-len(xs), 0))] {
+			x.ID, x.Note = "", ""
+			b, _ := json.Marshal(x)
+			if room -= len(b) + 1; room < 0 {
+				break
+			}
+			xs = append(xs, x)
+		}
 	}
 	fail := e.FailMode
 	if fail == "inherit" {
 		fail = p.FailMode
 	}
-	for i := range xs {
-		xs[i].ID = ""
-		xs[i].Note = ""
-	}
-	out := &WAFProfile{ResponseHeaders: e.ResponseHeaders, Paranoia: min(e.Paranoia, p.MaxParanoia), Block: e.Mode == "block" && p.AllowBlockMode, FailClosed: fail == "closed", AnomalyThreshold: s.AnomalyThreshold, BodyLimitKB: min(s.BodyLimitKB, p.BodyLimitKB), TimeoutMS: p.InspectTimeoutMS, Exclusions: xs, ClientIP: p.ClientIP}
+	out := &WAFProfile{ResponseHeaders: e.ResponseHeaders, Paranoia: min(e.Paranoia, p.MaxParanoia), Block: e.Mode == "block" && p.AllowBlockMode, FailClosed: fail == "closed", AnomalyThreshold: s.AnomalyThreshold, BodyLimitKB: min(s.BodyLimitKB, p.BodyLimitKB), TimeoutMS: p.InspectTimeoutMS, Exclusions: xs, ClientIP: p.ClientIP, APICompat: s.APICompat}
 	b, _ := json.Marshal(out)
 	h := sha256.Sum256(b)
 	out.ID = hex.EncodeToString(h[:])
+	// Hashed first: rules never change the ID (see WAFProfile.Rules).
+	out.Rules = rules
 	return out
 }
+
+// WAFMaxProfileBytes is the largest marshalled profile an agent decodes (a host's
+// waf_profile_json). The panel refuses settings whose profile would pass it, and trims
+// repository exclusions to fit: a profile the agent rejects leaves its host without a WAF.
+const WAFMaxProfileBytes = 64 << 10
+
+// wafWorstClientIP is the largest client_ip block a platform can hold (100 CIDRs, IPv6 hosts),
+// used so a settings check does not depend on the platform's current value.
+var wafWorstClientIP = func() WAFClientIP {
+	c := WAFClientIP{Mode: "custom", Header: "Fastly-Client-IP"}
+	for range 100 {
+		c.TrustedCIDRs = append(c.TrustedCIDRs, "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")
+	}
+	return c
+}()
+
+// wafProfileSize is the marshalled size of a profile with its ID filled in.
+func wafProfileSize(p *WAFProfile) int {
+	c := *p
+	c.ID = strings.Repeat("0", 64)
+	b, _ := json.Marshal(c)
+	return len(b)
+}
+
+// CheckProfileSize refuses settings whose effective profile, for production or previews, would
+// exceed WAFMaxProfileBytes. It checks both kinds whether or not they are enabled yet, and
+// against the largest platform client_ip block, so enabling an environment or editing the
+// platform later cannot be what pushes a stored project over.
+func (s WAFSettings) CheckProfileSize() error {
+	p := DefaultWAFPlatform()
+	p.Enabled, p.ClientIP = true, wafWorstClientIP
+	s.Production.Enabled, s.Previews.Enabled = true, true
+	for _, kind := range []EnvKind{EnvProduction, EnvPreview} {
+		if n := wafProfileSize(EffectiveWAF(p, s, kind, nil)); n > WAFMaxProfileBytes {
+			return fmt.Errorf("%w: the WAF profile for %s environments would be %d KiB, over the %d KiB limit; remove some exclusions or rules", ErrInvalid, kind, (n+1023)>>10, WAFMaxProfileBytes>>10)
+		}
+	}
+	return nil
+}
+
+// profileRules selects the enabled rules that apply to an environment kind and strips what the
+// edge does not need. Returns nil when there are none, so the JSON omits the field.
+func profileRules(rules []WAFRule, kind EnvKind) []WAFRule {
+	var out []WAFRule
+	for _, r := range rules {
+		if !r.Enabled || r.Scope == "production" && kind != EnvProduction || r.Scope == "previews" && kind == EnvProduction {
+			continue
+		}
+		out = append(out, WAFRule{Code: r.Code, Enabled: true, Action: r.Action, Scope: r.Scope, Conditions: r.Conditions, Rate: r.Rate})
+	}
+	return out
+}
+
 func (p WAFProfile) Validate() error {
 	s := DefaultWAFSettings()
 	s.Production.Paranoia = p.Paranoia
@@ -249,6 +344,9 @@ func (p WAFProfile) Validate() error {
 	}
 	if p.TimeoutMS < 10 || p.TimeoutMS > 500 || len(p.ID) != 64 {
 		return wafInvalid("profile")
+	}
+	if err := validateWAFRules(p.Rules, 0, true); err != nil {
+		return err
 	}
 	return p.ClientIP.Validate()
 }

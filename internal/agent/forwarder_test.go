@@ -2,16 +2,30 @@ package agent
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
 	"log/slog"
+	"math/big"
+	"net"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/evumi/berth/internal/agent/dataplane"
+	"github.com/evumi/berth/internal/agent/engine"
+	"github.com/evumi/berth/internal/agent/netfwd"
 	"github.com/evumi/berth/internal/agent/vip"
+	"github.com/evumi/berth/internal/agent/vipdns"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -98,6 +112,25 @@ func TestHelloHeartbeatForwarder(t *testing.T) {
 	}
 }
 
+// A Podman node reports the forwarder like a Docker node: Hello.db_forwarder follows whether the
+// east-west manager forwards, and the off reason (which the panel shows) is never the old
+// "not available on Podman" text.
+func TestHelloDBForwarderOnPodman(t *testing.T) {
+	prev := forwarderOff.Load()
+	t.Cleanup(func() { forwarderOff.Store(prev) })
+	podman := Config{Engine: engine.Config{Kind: engine.Podman}}
+	on := &agent{cfg: podman, envProxies: &fakeForwarderProxies{on: true}}
+	if !on.dbForwarder() || on.dbForwarderOffReason() != "" {
+		t.Fatalf("running forwarder: db_forwarder %v, reason %q", on.dbForwarder(), on.dbForwarderOffReason())
+	}
+	why := NotRootForwarder
+	forwarderOff.Store(&why)
+	off := &agent{cfg: podman, envProxies: &fakeForwarderProxies{}}
+	if off.dbForwarder() || off.dbForwarderOffReason() != NotRootForwarder || strings.Contains(off.dbForwarderOffReason(), "Podman") {
+		t.Fatalf("stopped forwarder: db_forwarder %v, reason %q", off.dbForwarder(), off.dbForwarderOffReason())
+	}
+}
+
 func TestNewForwarderOffReasons(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cases := []struct {
@@ -116,7 +149,12 @@ func TestNewForwarderOffReasons(t *testing.T) {
 			cfg     Config
 			why     string
 			wantErr bool
-		}{name: "not root", cfg: Config{}, why: NotRootForwarder})
+		}{name: "not root", cfg: Config{}, why: NotRootForwarder}, struct {
+			name    string
+			cfg     Config
+			why     string
+			wantErr bool
+		}{name: "podman is not refused for its engine", cfg: Config{Engine: engine.Config{Kind: engine.Podman}, VIPRange: "192.0.2.0/24"}, why: NotRootForwarder})
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -168,4 +206,139 @@ func TestVIPRangeConflict(t *testing.T) {
 			t.Errorf("%s: %v", c.rng, err)
 		}
 	}
+}
+
+// A Podman node has no forwarder but still serves database ingress listeners through the
+// dataplane: newIngressDataplane connects to it and hands the manager its external routes only.
+func TestNewIngressDataplane(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	prevEUID, prevSup := geteuid, dpSup.Load()
+	t.Cleanup(func() { geteuid = prevEUID; dpSup.Store(prevSup); dpCtl.Store(nil) })
+
+	t.Run("flag off", func(t *testing.T) {
+		dpSup.Store(&dataplaneSup{log: log})
+		if r, c, why := newIngressDataplane(t.Context(), Config{ForwarderOff: true}); r != nil || c != nil || !strings.Contains(why, "--forwarder off") {
+			t.Fatalf("%v %v %q", r, c != nil, why)
+		}
+	})
+	t.Run("not root", func(t *testing.T) {
+		dpSup.Store(&dataplaneSup{log: log})
+		geteuid = func() int { return 1000 }
+		if r, c, why := newIngressDataplane(t.Context(), Config{}); r != nil || c != nil || why != NotRootForwarder {
+			t.Fatalf("%v %v %q", r, c != nil, why)
+		}
+	})
+	geteuid = func() int { return 0 }
+
+	var srv *dataplane.Server
+	serve := func(t *testing.T, cfg dataplane.ServerConfig) string {
+		t.Helper()
+		dir, err := os.MkdirTemp("", "dp") // Unix socket paths are short
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		sock := filepath.Join(dir, dataplane.SocketName)
+		ln, err := dataplane.ListenSocket(sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Version, cfg.DNS = "test", vipdns.Config{Port: 1}
+		srv = dataplane.NewServer(cfg)
+		s := srv
+		go func() { _ = s.Serve(ln) }()
+		t.Cleanup(func() { _ = ln.Close(); s.Close() })
+		dpSup.Store(&dataplaneSup{sup: &dataplane.Supervisor{Mode: dataplane.ModeSpawn, Socket: sock, DataDir: dir, Log: log}, socket: sock, log: log, dataDir: dir})
+		return sock
+	}
+
+	t.Run("dataplane cannot serve", func(t *testing.T) {
+		skipWithoutPeerCredentials(t)
+		serve(t, dataplane.ServerConfig{NotReady: "DNS on port 53: in use"})
+		if r, c, why := newIngressDataplane(t.Context(), Config{}); r != nil || c != nil || !strings.Contains(why, "DNS on port 53") {
+			t.Fatalf("%v %v %q", r, c != nil, why)
+		}
+	})
+	t.Run("serving", func(t *testing.T) {
+		skipWithoutPeerCredentials(t)
+		serve(t, dataplane.ServerConfig{})
+		r, closeFn, why := newIngressDataplane(t.Context(), Config{})
+		if r == nil || closeFn == nil || why != "" {
+			t.Fatalf("%v %q", r, why)
+		}
+		t.Cleanup(closeFn)
+		// The heartbeat reports the dataplane, and an empty external set is accepted.
+		if st := dataplaneStatus(); st == nil || !st.GetUp() {
+			t.Fatalf("dataplane status %v", st)
+		}
+		if err := r.Apply(nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	// A dataplane that outlived a Docker install of this data dir still serves its east-west
+	// routes; the node (Podman now) never will, so they go, while the external listeners stay.
+	t.Run("leftover routes are cleared", func(t *testing.T) {
+		skipWithoutPeerCredentials(t)
+		sock := serve(t, dataplane.ServerConfig{})
+		old := dataplane.NewClient(dataplane.ClientConfig{Socket: sock, Log: log})
+		if _, err := old.Connect(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(old.Close)
+		free := func() netip.AddrPort {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			return netip.MustParseAddrPort(l.Addr().String())
+		}
+		be := netip.MustParseAddrPort("127.0.0.1:9")
+		if err := old.ApplyRoutes([]netfwd.RouteSpec{{Key: "e|svc|5432", Listen: free(), Backends: []netip.AddrPort{be}}}); err != nil {
+			t.Fatal(err)
+		}
+		cert, key := testCert(t)
+		if err := old.ApplyExternal([]netfwd.RouteSpec{{Key: "ingress|svc|25432", Listen: free(), Backends: []netip.AddrPort{be},
+			TLS: &netfwd.TLSSpec{CertPEM: cert, KeyPEM: key}}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := srv.RouteKeys(); len(got) != 2 {
+			t.Fatalf("seeded routes: %v", got)
+		}
+		_, closeFn, why := newIngressDataplane(t.Context(), Config{})
+		if closeFn == nil || why != "" {
+			t.Fatalf("%q", why)
+		}
+		t.Cleanup(closeFn)
+		if got := srv.RouteKeys(); len(got) != 1 || got[0] != "ingress|svc|25432" {
+			t.Fatalf("after connecting: %v, want only the external listener", got)
+		}
+	})
+}
+
+// The dataplane's control socket checks SO_PEERCRED, which only Linux has.
+func skipWithoutPeerCredentials(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the dataplane control socket is Linux only")
+	}
+}
+
+func testCert(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "db.example.com"}, DNSNames: []string{"db.example.com"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kd, _ := x509.MarshalECPrivateKey(key)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kd})
 }

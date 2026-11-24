@@ -371,7 +371,9 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 		if (j.svc.Replicas > 1 || len(members) > 1) && !databases.RegionMovable(j.svc) {
 			return "a " + j.svc.Source.DatabaseKind + " database cannot move its members by replication, so its members on this node stay: remove them (lower its replicas) or move its data explicitly, then take the node offline again", nil
 		}
-		if len(members) == 1 && (members[0].Ordinal != 0 || members[0].PromotionPending) {
+		// A running single member of any ordinal moves by replication (its volume is not copied);
+		// otherwise only member 0 has the volume the copy moves.
+		if len(members) == 1 && (members[0].PromotionPending || members[0].Ordinal != 0 && !runsInPlan(j, members[0])) {
 			return "the database needs member reconciliation before its data can move", nil
 		}
 	}
@@ -383,6 +385,13 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 		return "its image exists only on this node (built without a registry) and cannot be rebuilt: it has no Git or Worker source at a known commit; deploy it from source or configure a registry first", nil
 	}
 	return "", nil
+}
+
+// runsInPlan: the plan saw member m's container healthy on its node.
+func runsInPlan(j *offlineJob, m core.DBMember) bool {
+	return slices.ContainsFunc(j.insts, func(i core.Instance) bool {
+		return i.Member == m.Ordinal && i.NodeID == m.NodeID && i.State == core.InstanceHealthy
+	})
 }
 
 // runOffline moves the services in the background and then records the node's state. A panel
@@ -590,8 +599,15 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		return
 	}
 	os := o.store.Org(j.org)
-	releaseHold := o.stopRuns(ctx, j.svc.ID+"|"+j.env, spec.cause)
-	var once sync.Once
+	var (
+		once        sync.Once
+		releaseHold func()
+	)
+	hold := func() {
+		once = sync.Once{}
+		releaseHold = o.stopRuns(ctx, j.svc.ID+"|"+j.env, spec.cause)
+	}
+	hold()
 	release = func() { once.Do(releaseHold) }
 	defer release()
 	if ctx.Err() != nil {
@@ -609,9 +625,37 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		return
 	}
 	if databases.RegionMovable(j.svc) {
-		if members, err := os.DBMembers(ctx, j.svc.ID, j.env); err == nil && (j.svc.Replicas > 1 || len(members) > 1) {
-			o.moveClusterOffline(ctx, nodeID, j, spec, release, fail)
-			return
+		if members, err := os.DBMembers(ctx, j.svc.ID, j.env); err == nil {
+			if j.svc.Replicas > 1 || len(members) > 1 {
+				o.moveClusterOffline(ctx, nodeID, j, spec, release, fail, nil)
+				return
+			}
+			// One running copy moves by replication too, so it is not down while its volume is
+			// copied. When that cannot run, its volume is copied as before, and the item says why.
+			single, why, err := o.replicatesSingleCopy(ctx, os, j, nodeID, members)
+			if err != nil {
+				fail("could not load the database's instances")
+				return
+			}
+			if single != nil {
+				if why = o.moveClusterOffline(ctx, nodeID, j, spec, release, fail, single); why == "" {
+					return
+				}
+				hold() // the redeploy is over and nothing of the database moved
+				j.dep = ""
+			}
+			if why != "" {
+				report := spec.report
+				spec.report = func(status, reason string) {
+					switch {
+					case status != OfflineMoved:
+						reason += " (it could not be moved by replication either: " + why + ")"
+					case reason == "":
+						reason = "moved by copying its volume; a move by replication was not possible: " + why
+					}
+					report(status, reason)
+				}
+			}
 		}
 	}
 	if len(j.svc.Volumes) > 0 && mover == nil {
@@ -637,6 +681,11 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		prevMembers, err = os.DBMembers(ctx, j.svc.ID, j.env)
 		if err != nil || len(prevMembers) > 1 || j.svc.Replicas > 1 {
 			fail("replicated database membership changed; retry after reconciling it")
+			return
+		}
+		// Only member 0's volume is the one copied below.
+		if len(prevMembers) == 1 && prevMembers[0].Ordinal != 0 {
+			fail("the database needs member reconciliation before its data can move")
 			return
 		}
 	}
@@ -1494,49 +1543,170 @@ func (o *Orchestrator) volumeMover() VolumeMover {
 	return o.volumes
 }
 
+// singleCopy is a database that runs as one copy on the node, taken before a move by replication
+// so that a failed one can be told apart from one that changed something.
+type singleCopy struct {
+	members []core.DBMember // the sole member
+	copy    core.Instance   // its running container
+}
+
+// replicatesSingleCopy says whether a database that is one member moves off the node being taken
+// offline by replication: a second member starts on another node and copies it, the primary is
+// switched over, and the old member is removed. Nil when it does not apply: the database is
+// not an engine that replicates, is not a single copy on the node, does not run (replication
+// has nothing to copy from, so its volume is copied), or the node is not being taken offline
+// (a service migration copies the volume to the node it was asked for). why says what forces
+// the volume copy for a database that otherwise would replicate.
+func (o *Orchestrator) replicatesSingleCopy(ctx context.Context, os store.OrgStore, j *offlineJob, nodeID string, members []core.DBMember) (single *singleCopy, why string, err error) {
+	if !databases.RegionMovable(j.svc) || j.svc.Replicas > 1 || len(members) > 1 {
+		return nil, "", nil
+	}
+	n, err := o.store.System().Node(ctx, nodeID)
+	if err != nil {
+		return nil, "", err
+	}
+	if !evacuating(*n) {
+		return nil, "", nil
+	}
+	insts, err := os.ServiceInstances(ctx, j.svc.ID, j.env)
+	if err != nil {
+		return nil, "", err
+	}
+	var copies []core.Instance
+	for _, i := range insts {
+		if i.Member != databases.ProxyMember && liveInstance(i.State) {
+			copies = append(copies, i)
+		}
+	}
+	if len(copies) != 1 || copies[0].NodeID != nodeID || copies[0].State != core.InstanceHealthy {
+		return nil, "", nil
+	}
+	if len(members) == 0 {
+		// Replication starts from a member, and a container that never ran as one becomes member 0
+		// by a restart in place, which a node being taken offline refuses (checkStartNode).
+		return nil, "it still runs as a plain single container: it needs one deployment to become member 0 before it can be moved by replication", nil
+	}
+	if m := members[0]; m.NodeID != nodeID || m.Role != core.DBPrimary || m.PromotionPending || copies[0].Member != m.Ordinal {
+		return nil, "", nil
+	}
+	env, err := os.Environment(ctx, j.env)
+	if err != nil {
+		return nil, "", err
+	}
+	if j.svc.Source.Type == core.SourceDatabase && env.Kind == core.EnvProduction {
+		a, err := os.ExternalAccess(ctx, j.svc.ID)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return nil, "", err
+		}
+		// The port is reserved on this node and a replication move does not move the reservation
+		// (a member placed anywhere would leave external clients on the node going away).
+		if err == nil && a.Enabled && a.NodeID == nodeID {
+			return nil, "its external-access port is reserved on this node, which only a volume copy moves", nil
+		}
+	}
+	return &singleCopy{members: members, copy: copies[0]}, "", nil
+}
+
+// singleCopyUnchanged reports whether a failed redeploy left the single copy as it was: the same members
+// and the one container still running (it fails before changing anything when no member fits,
+// the primary cannot be reached from other nodes, ...). Then the volume can still be copied.
+func (o *Orchestrator) singleCopyUnchanged(ctx context.Context, os store.OrgStore, j *offlineJob, single *singleCopy) bool {
+	now, err := os.DBMembers(ctx, j.svc.ID, j.env)
+	if err != nil || len(now) != len(single.members) {
+		return false
+	}
+	for i, m := range now {
+		if b := single.members[i]; m.Ordinal != b.Ordinal || m.NodeID != b.NodeID || m.Role != b.Role {
+			return false
+		}
+	}
+	insts, err := os.ServiceInstances(ctx, j.svc.ID, j.env)
+	if err != nil {
+		return false
+	}
+	running := false
+	for _, i := range insts {
+		if i.Member == databases.ProxyMember || !liveInstance(i.State) {
+			continue
+		}
+		if i.ID != single.copy.ID || i.State != core.InstanceHealthy {
+			return false
+		}
+		running = true
+	}
+	return running
+}
+
+// followVolumePin records the node of the only member as the node of the service's volumes,
+// which the pin named while member 0 ran on the node the database has left.
+func (o *Orchestrator) followVolumePin(ctx context.Context, os store.OrgStore, j *offlineJob, members []core.DBMember) error {
+	if len(j.svc.Volumes) == 0 || len(members) != 1 {
+		return nil
+	}
+	return os.SetVolumeNode(ctx, j.svc.ID, j.env, members[0].NodeID)
+}
+
 // moveClusterOffline evacuates a replicated database's members and proxies from the node: a
 // redeploy treats the node as outside (cluster_regions.go evacuating), adds members elsewhere
 // that copy the primary, switches the primary over when it is on the node, and removes the
 // members there. Clients reconnect through the other proxies; no data is copied off the node.
-func (o *Orchestrator) moveClusterOffline(ctx context.Context, nodeID string, j *offlineJob, spec moveSpec, release func(), fail func(string)) {
-	id, err := o.queueOffline(ctx, j, "to move its members off the node being taken offline")
+// A single copy (single != nil: replicatesSingleCopy) is moved the same way, ending with one
+// member on another node; when the redeploy fails before it changed anything, the reason is
+// returned for the caller to copy the volume instead. Every other outcome is reported here.
+func (o *Orchestrator) moveClusterOffline(ctx context.Context, nodeID string, j *offlineJob, spec moveSpec, release func(), fail func(string), single *singleCopy) (fallback string) {
+	why := "to move its members off the node being taken offline"
+	if single != nil {
+		why = "to move the database off the node being taken offline by replication"
+	}
+	id, err := o.queueOffline(ctx, j, why)
 	if err != nil {
 		fail("could not queue the redeploy that moves its members")
-		return
+		return ""
 	}
 	j.dep = id
 	release()
 	live, msg, err := o.awaitDeployment(ctx, j.org, id)
+	os := o.store.Org(j.org)
 	if err != nil || !live {
 		reason := "the redeploy that moves its members did not go live; they stay on this node"
 		if msg != "" {
 			reason += ": " + msg
 		}
+		if err == nil && single != nil && o.singleCopyUnchanged(ctx, os, j, single) {
+			if msg == "" {
+				msg = "the redeploy did not go live"
+			}
+			return msg
+		}
 		fail(reason)
-		return
+		return ""
 	}
-	os := o.store.Org(j.org)
 	members, err := os.DBMembers(ctx, j.svc.ID, j.env)
 	if err != nil {
 		fail("could not load its members")
-		return
+		return ""
 	}
 	for _, m := range members {
 		if m.NodeID == nodeID {
 			fail(fmt.Sprintf("member %d is still on this node", m.Ordinal))
-			return
+			return ""
 		}
 	}
 	insts, err := os.ServiceInstances(ctx, j.svc.ID, j.env)
 	if err != nil {
 		fail("could not load its instances")
-		return
+		return ""
 	}
 	for _, i := range insts {
 		if i.NodeID == nodeID && (i.State == core.InstanceStarting || i.State == core.InstanceHealthy || i.State == core.InstanceDraining) {
 			fail("a member or proxy still runs on this node")
-			return
+			return ""
 		}
 	}
+	if err := o.followVolumePin(ctx, os, j, members); err != nil {
+		fail("the database moved, but the node of its volumes could not be recorded")
+		return ""
+	}
 	spec.report(OfflineMoved, "")
+	return ""
 }

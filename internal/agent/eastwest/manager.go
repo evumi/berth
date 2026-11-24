@@ -108,6 +108,8 @@ type Config struct {
 	ConfigPort int
 	// KVPort is the project KV proxy's port on the same gateways (0: none).
 	KVPort int
+	// KVReadPort is the KV read endpoint's port on the same gateways (0: none).
+	KVReadPort int
 	// GatewayPorts lists the shared preview database gateway ports per network
 	// (configsrv.Server.DatabasePorts); nil: none. SetGatewayPorts sets it after New.
 	GatewayPorts func() map[string][]int
@@ -119,6 +121,10 @@ type Config struct {
 	// Forward runs the agent forwarder (forwarder.go); nil: HAProxy envproxies for every
 	// listed environment, as before the forwarder (the rollback).
 	Forward *Forward
+	// Ingress serves database external ingress listeners (ingress.go) on a node without the
+	// forwarder: the dataplane's external TLS routes only, no virtual IPs and no DNS (a Podman
+	// node whose forwarder is off). Ignored with Forward set.
+	Ingress RouteApplier
 	// Containers lists Berth's containers for the forwarder (legacy containers, local
 	// backends); nil with Forward: every environment counts as legacy.
 	Containers ContainerSource
@@ -421,8 +427,10 @@ func (m *Manager) saveLocked() error {
 }
 
 // replacedSuffix marks a proxy that is being replaced by a container with other aliases: the
-// old one keeps answering until the new one runs, and for ReplaceGrace after that.
-const replacedSuffix = "-replaced"
+// old one keeps answering until the new one runs, and for ReplaceGrace after that. It holds an
+// underscore, which an alias (aliasRE) never does, so no service's own proxy can carry it. Older
+// agents used "-replaced"; a leftover of that name is no longer wanted and is removed as such.
+const replacedSuffix = "_replaced"
 
 // retiring is a replaced proxy: its name, and the backends its config still forwards to (its
 // allowlist until it goes).
@@ -433,30 +441,6 @@ type retiring struct {
 	until    time.Time
 }
 
-// placement reads where the shared aliases of the running proxies are.
-func placement(cs []ProxyContainer) Placement {
-	out := Placement{}
-	for _, c := range cs {
-		if strings.HasSuffix(c.Name, replacedSuffix) {
-			continue
-		}
-		slot, err := strconv.Atoi(c.Labels[LabelSlot])
-		env := c.Labels[LabelEnv]
-		if err != nil || slot < 0 || env == "" {
-			continue
-		}
-		if out[env] == nil {
-			out[env] = map[string]int{}
-		}
-		for a := range strings.SplitSeq(c.Labels[LabelAliases], ",") {
-			if a != "" {
-				out[env][a] = slot
-			}
-		}
-	}
-	return out
-}
-
 func (m *Manager) reconcileLocked(ctx context.Context) error {
 	existing, err := m.cfg.Docker.ListProxies(ctx)
 	if err != nil {
@@ -465,7 +449,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 	if m.cfg.Forward != nil {
 		m.observeLocked(ctx)
 	}
-	plan, err := PlanKeep(m.haproxyRequestLocked(existing), placement(existing))
+	plan, err := Plan(m.haproxyRequestLocked(existing))
 	if err != nil {
 		return err // validated on Apply; only a hand-edited state file gets here
 	}
@@ -479,17 +463,29 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 		netByName[n.Name] = n
 	}
 	var errs []error
-	started, err := m.containersLocked(ctx, plan, existing, netByName)
-	if err != nil {
-		errs = append(errs, err)
-	}
+	// The forwarder's routes and external rules come first so the rules document written after
+	// each new container (below) is the complete one.
 	if m.cfg.Forward != nil {
 		if err := m.forwardLocked(nets); err != nil {
 			errs = append(errs, err)
 		}
+	} else if m.cfg.Ingress != nil {
+		m.ingressOnlyLocked()
+	}
+	// A new proxy joins DNS the moment it runs, and its traffic to the backends is dropped until
+	// its allowlist entry exists: write the rules after each one, not once for all of them (an
+	// upgrade creates one proxy per service).
+	afterCreate := func() {
+		if m.cfg.Isolator != nil {
+			_ = m.isolateLocked(ctx, plan, nets) // the final pass below reports a failure
+		}
+	}
+	started, err := m.containersLocked(ctx, plan, existing, netByName, afterCreate)
+	if err != nil {
+		errs = append(errs, err)
 	}
 	isoErr := m.isolateLocked(ctx, plan, nets)
-	if m.cfg.Forward != nil {
+	if m.externalApplier() != nil {
 		// After the rules: an external port's allowlist is in place before it listens.
 		if err := m.applyExternalLocked(); err != nil {
 			errs = append(errs, err)
@@ -512,7 +508,7 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 
 // containersLocked brings the proxy containers in line with plan and returns the ids of the
 // containers it started.
-func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing []ProxyContainer, nets map[string]NetInfo) ([]string, error) {
+func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing []ProxyContainer, nets map[string]NetInfo, afterCreate func()) ([]string, error) {
 	var started []string
 	byName := map[string]ProxyContainer{}
 	ids := map[string]bool{}
@@ -572,7 +568,9 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing [
 			}
 			pulled = true
 		}
+		reason := "new service"
 		if have {
+			reason = replaceReason(c, p)
 			// Aliases or image changed: start the new container before the old one goes.
 			if old, ok := byName[p.Name+replacedSuffix]; ok {
 				_ = m.cfg.Docker.Remove(ctx, old.ID)
@@ -589,7 +587,6 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing [
 		maps.Copy(labels, m.cfg.ExtraLabels)
 		maps.Copy(labels, p.Labels)
 		labels[LabelSystem] = SystemProxy
-		labels[LabelSlot] = strconv.Itoa(p.Slot)
 		labels[LabelAliases] = strings.Join(p.Aliases(), ",")
 		labels[LabelKey] = key
 		id, err := m.cfg.Docker.CreateProxy(ctx, ProxySpec{
@@ -609,7 +606,8 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing [
 				until: m.now().Add(m.cfg.ReplaceGrace)}
 			m.after(m.cfg.ReplaceGrace, m.reconcileLater)
 		}
-		m.cfg.Log.Info("env proxy started", "name", p.Name, "aliases", strings.Join(p.Aliases(), ","))
+		m.cfg.Log.Info("env proxy started", "name", p.Name, "aliases", strings.Join(p.Aliases(), ","), "reason", reason)
+		afterCreate()
 	}
 	names := make([]string, 0, len(byName))
 	for n := range byName {
@@ -634,6 +632,35 @@ func (m *Manager) containersLocked(ctx context.Context, plan []Proxy, existing [
 		}
 	}
 	return started, errors.Join(errs...)
+}
+
+// replaceReason says what made a running proxy need a new container (the only event that gives
+// a service's proxy a new address), for the agent log.
+func replaceReason(c ProxyContainer, p Proxy) string {
+	have := map[string]bool{}
+	for a := range strings.SplitSeq(c.Labels[LabelAliases], ",") {
+		if a != "" {
+			have[a] = true
+		}
+	}
+	want := map[string]bool{}
+	var added, removed []string
+	for _, a := range p.Aliases() {
+		want[a] = true
+		if !have[a] {
+			added = append(added, a)
+		}
+	}
+	for a := range have {
+		if !want[a] {
+			removed = append(removed, a)
+		}
+	}
+	sort.Strings(removed)
+	if len(added) == 0 && len(removed) == 0 {
+		return "image or network changed"
+	}
+	return "aliases +[" + strings.Join(added, ",") + "] -[" + strings.Join(removed, ",") + "]"
 }
 
 func (m *Manager) forget(id string) {
@@ -678,7 +705,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 		m.setExternal(false, m.extErr, n)
 		return nil
 	}
-	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort}
+	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort, KVReadPort: m.cfg.KVReadPort}
 	if f := m.cfg.Forward; f != nil {
 		in.VIPRange, in.VIPRoutes, in.DNSGateways, in.VIPNAT = f.Range, m.fwd.vipRules, m.dnsGateways(nets), m.fwd.nat
 	}
@@ -702,6 +729,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	hosts, err := m.cfg.HostAddrs()
 	if err != nil {
 		m.setIsolation(false, "list host addresses: "+err.Error())
+		m.setExternal(false, "list host addresses: "+err.Error(), m.extCountLocked())
 		return err
 	}
 	in.HostAddrs = hosts
@@ -714,6 +742,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	cs, err := m.cfg.Docker.ListProxies(ctx)
 	if err != nil {
 		m.setIsolation(false, "list proxies: "+err.Error())
+		m.setExternal(false, "list proxies: "+err.Error(), len(ext))
 		return err
 	}
 	byName := map[string]ProxyContainer{}

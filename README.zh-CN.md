@@ -28,15 +28,15 @@
 | PR / 手动 Preview | 独立环境与域名、环境变量隔离、访问保护、分享链接；fork PR 需成员批准，默认不继承生产变量 |
 | Preview 回收 | 默认 24 小时无成功访问后回收容器和环境临时数据、保留配置；项目共享 Preview 能力数据独立保留，不能用 Preview 保存唯一数据副本 |
 | HTTPS | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod、百度智能云 DNS；通配符、自动续期、证书复用与全局记录 |
-| 数据库 | Postgres、MySQL、Redis、MongoDB、libSQL；服务关联与凭据注入、数据库管理、备份；外部访问与 TLS 取决于引擎能力 |
+| 数据库 | Postgres、MySQL、Redis、MongoDB、libSQL；服务关联与凭据注入、数据库管理、备份；外部访问与 TLS 取决于引擎能力。复制型数据库有首选主节点地域、从就近副本读取的读地址（`POSTGRES_READ_URL`、`MYSQL_READ_URL`、`REDIS_READ_URL`）和可选的多入口外部访问；所有引擎都支持节点下线和地域迁移，单副本数据库通过复制迁移；Redis、libSQL、MongoDB 自己故障转移，PostgreSQL 和 MySQL 需要所有者强制提升，回来的旧主节点会被隔离。见[灾备与恢复](docs/RECOVERY.md) |
 | Worker | 浏览器编辑 TS / 全栈项目、npm 依赖、文件路由、调试、Preview、同一镜像晋升；可接 SQLite/libSQL 文档数据库 |
-| 项目能力 | Config、KV、Cron、Queues、Alarms、S3 对象存储；按项目启用，生产与共享 Preview 作用域隔离，提供 JS / Go SDK 和 Cloudflare Queues REST 兼容接口 |
+| 项目能力 | Config、KV、Cron、Queues（含延迟消息）、Alarms、S3 对象存储；按项目启用，生产与共享 Preview 作用域隔离。KV 和队列可以按地域各跑一个单元。对象存储基于 VaultS3，可以是单节点、带热备和读热备，或 3 / 5 成员的集群（从单节点迁入，保留 7 天归档并可回滚）；公开桶可以在自己的域名上经入口 Edge 缓存提供。提供 JS / Go SDK 和 Cloudflare Queues REST 兼容接口。见[平台服务](docs/PLATFORM-SERVICES.md) |
 | 监控 | 实时与构建日志、CPU/内存/网络；有对外 HTTP 入口的服务在监控 Tab 显示 QPS、请求数、5xx 比例和状态码分布，历史保留 7 天 |
-| 多节点 | 入口、运行、构建角色；调度、资源视图、排空与下线迁移；跨节点构建分发可启用私有 registry |
-| 安全与扩展 | 组织隔离、变量默认隐藏、日志脱敏、gVisor、审计、可选 WAF，以及请求规则 / 部署策略 / 通知模板 / 入站 Webhook 的 JavaScript 扩展 |
+| 多节点 | 入口、运行、构建角色；调度、资源视图、排空与下线迁移；工作节点和入口节点可用 Docker 或 Podman；跨节点构建分发可启用私有 registry |
+| 安全与扩展 | 组织隔离、变量默认隐藏、日志脱敏、gVisor、审计、两步验证登录（TOTP，带恢复码，管理员可重置）、可选 WAF（自定义规则、预设、限流和平台日志页），以及请求规则 / 部署策略 / 通知模板 / 入站 Webhook 的 JavaScript 扩展 |
 | 运维与恢复 | 通知、配额、节点清理、R2 签名更新；控制面加密灾备、恢复验证、计划内迁移 |
 
-[可选地域路由](docs/GEO-ROUTING.zh-CN.md)
+[可选地域路由](docs/GEO-ROUTING.zh-CN.md)，另有可选的城市级客户端位置请求头（默认关闭；国家请求头不依赖它）
 
 HTTP 统计只计算入口观测到的完成请求，不是调用链追踪或完整访问日志；数据库即使开放了外部 TCP 端口，也不会显示 HTTP QPS 和状态码。服务端指标首次采样、重启和采集缺口不会伪造为流量。详见 [API：Logs and metrics](docs/API.md#logs-and-metrics)。
 
@@ -144,9 +144,9 @@ pnpm e2e:real
 | [ARCHITECTURE](docs/ARCHITECTURE.md)、[API](docs/API.md) | 当前架构与接口契约 |
 | [WORKERS](docs/WORKERS.md)、[PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Worker 与项目平台能力 |
 | [WAF](docs/WAF.md)、[ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | 可选 WAF、GitHub Actions 构建 |
-| [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复和控制面迁移 |
+| [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复、数据库节点丢失和控制面迁移 |
 | [UNINSTALL](docs/UNINSTALL.zh-CN.md) | 移除节点与控制节点、保留数据与完全清除、残留检查 |
-| [实机测试报告](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | v0.2.0 之前的 Docker + Podman 多节点实机测试：结果、发现的缺陷、已知限制 |
+| [实机测试报告](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | v0.2.0 和 v0.2.1 之前的 Docker + Podman 多节点实机测试：结果、发现的缺陷、已知限制 |
 | [AGENTS](AGENTS.md) | 修改本仓库代码前的规则 |
 
 ## 目录

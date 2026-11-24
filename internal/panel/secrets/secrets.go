@@ -9,7 +9,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -93,6 +95,9 @@ type KeySource interface {
 type Box struct {
 	kek  cipher.AEAD
 	keys KeySource
+	// macKey is derived from the KEK for keyed hashes of low-volume secrets (recovery codes),
+	// so the KEK itself is used for nothing but sealing.
+	macKey []byte
 
 	mu   sync.Mutex
 	deks map[string]cipher.AEAD
@@ -108,7 +113,17 @@ func New(kek []byte, keys KeySource) (*Box, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Box{kek: a, keys: keys, deks: map[string]cipher.AEAD{}}, nil
+	m := hmac.New(sha256.New, kek)
+	m.Write([]byte("berth-derived-mac-key-v1"))
+	return &Box{kek: a, keys: keys, macKey: m.Sum(nil), deks: map[string]cipher.AEAD{}}, nil
+}
+
+// RecoveryCodeKey is the HMAC key two-factor recovery codes are stored under: derived from the
+// KEK, so the database alone cannot confirm a guessed code, and stable across restarts.
+func (b *Box) RecoveryCodeKey() []byte {
+	m := hmac.New(sha256.New, b.macKey)
+	m.Write([]byte("recovery-code"))
+	return m.Sum(nil)
 }
 
 // Open loads or creates the KEK at path and returns a Box.
@@ -545,6 +560,30 @@ func (b *Box) RevealVariable(ctx context.Context, os store.OrgStore, envID, vari
 		return string(pt), nil
 	}
 	return "", core.ErrNotFound
+}
+
+// SealUserSecret encrypts a per-user secret that is not tied to an org (a TOTP shared secret)
+// with the KEK. The AAD binds it to (purpose, user id) and is domain-separated from every
+// other kind of ciphertext, so a stored value cannot be swapped between users or purposes.
+func (b *Box) SealUserSecret(userID, purpose string, value []byte) (cipherText, nonce []byte, err error) {
+	if userID == "" || purpose == "" {
+		return nil, nil, fmt.Errorf("secrets: user secret needs a user and a purpose: %w", core.ErrInvalid)
+	}
+	nonce, cipherText, err = seal(b.kek, value, userSecretAAD(userID, purpose))
+	return cipherText, nonce, err
+}
+
+// OpenUserSecret decrypts what SealUserSecret produced for the same (user, purpose).
+func (b *Box) OpenUserSecret(userID, purpose string, cipherText, nonce []byte) ([]byte, error) {
+	pt, err := open(b.kek, nonce, cipherText, userSecretAAD(userID, purpose))
+	if err != nil {
+		return nil, fmt.Errorf("user secret %s: %w", purpose, err)
+	}
+	return pt, nil
+}
+
+func userSecretAAD(userID, purpose string) []byte {
+	return []byte("berth-user-secret-v1|" + purpose + "|" + userID)
 }
 
 func certAAD(certID string) []byte { return []byte("berth-cert|" + certID) }

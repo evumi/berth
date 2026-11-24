@@ -30,6 +30,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/errorpage"
 	"github.com/evumi/berth/internal/gatetoken"
+	"google.golang.org/protobuf/proto"
 )
 
 // URLToken is replaced in the Traefik document with the edge's URL (see traefik.Writer).
@@ -107,6 +108,9 @@ type Server struct {
 	// wafDropped lists profile ids beyond the 32-active-profile cap (see apply): their hosts
 	// stay routed under their declared failure policy but are not inspected on this node.
 	wafDropped atomic.Pointer[[]string]
+	// wafRate counts requests for custom rules with a rate limit. It lives here, not in a
+	// table, so a count survives route-table updates (wafrate.go).
+	wafRate *wafRateLimiter
 
 	running atomic.Bool
 	stopErr atomic.Pointer[string]
@@ -124,16 +128,35 @@ type table struct {
 }
 
 type hostEntry struct {
-	clientIP      *core.WAFClientIP
+	clientIP      *clientPolicy // the platform policy, parsed once per Apply; nil: none
+	wafIP         clientPolicy  // waf.ClientIP, parsed once at decode
 	geo           *geoPolicy
 	waf           *core.WAFProfile
+	rules         *wafRuleSet    // custom WAF rules of waf, compiled; nil: none
+	wafBroken     bool           // the host's WAF profile was rejected and asked for fail_closed: refuse requests
 	script        *scriptProfile // nil: no request script
 	cfg           *agentpb.EdgeHost
 	pool          *pool
 	toolbar       []byte // toolbar.json for visitors past the gate
 	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
 	analytics     *analyticsSnippet
-	cache         bool // responses may be cached: not protected, not asleep, not cache_off
+	cache         bool         // responses may be cached: not protected, not asleep, not cache_off
+	storage       *storageHost // a public bucket's domain: anonymous, read-only (storage.go)
+}
+
+// clientPolicy is the policy that decides this host's visitor address for everything but the
+// WAF's own inspection: the platform's, else the WAF profile's, else the geo profile's, else
+// direct.
+func (e *hostEntry) clientPolicy() *clientPolicy {
+	switch {
+	case e.clientIP != nil:
+		return e.clientIP
+	case e.waf != nil:
+		return &e.wafIP
+	case e.geo != nil:
+		return &e.geo.clientIP
+	}
+	return &directPolicy
 }
 
 // New restores the saved host table, or starts empty (every host answers 404).
@@ -167,7 +190,7 @@ func New(cfg Config) *Server {
 		cfg.HealthFailures = 3
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
-		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport)}
+		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), wafRate: newWAFRateLimiter(cfg.Now)}
 	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
@@ -260,6 +283,11 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	for _, p := range ae.GetPurge() {
 		t.purged[p.GetId()] = true
 	}
+	var platformIP *clientPolicy
+	if policy != nil {
+		v := newClientPolicy(*policy)
+		platformIP = &v
+	}
 	pools := map[string]*pool{}
 	profiles := map[string]core.WAFProfile{}
 	decoded := map[string]*scriptProfile{}
@@ -292,24 +320,50 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 		p.setTimeout(healthTimeout(h.GetHealthTimeoutSeconds()))
 		pools[host] = p
+		if h.GetStorage() != nil {
+			// A storage host is anonymous and read-only whatever else the entry says: the gate,
+			// toolbar, WAF, scripts, geo routing and analytics do not apply to it.
+			sh, err := newStorageHost(h.GetStorage())
+			if err != nil {
+				s.log.Warn("edge: invalid storage host skipped", "host", host, "err", err)
+				delete(pools, host)
+				continue
+			}
+			c := proto.Clone(h).(*agentpb.EdgeHost)
+			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
+			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics = nil, nil, nil, nil
+			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
+			continue
+		}
 		// A decode failure here used to fail the whole Apply (ErrStale aside, nothing else in
 		// this loop returns an error), so one host with a WAF/geo profile outside this agent's
 		// limits (e.g. a newer panel talking to an older agent) took every other host on the
 		// table down with it. Log and serve that one host without the offending profile
 		// (plain routing for geo, no WAF for that host) instead (G6).
 		wp, err := decodeWAF(h.GetWafProfileJson())
+		wafBroken := false
 		if err != nil {
-			s.log.Warn("edge: waf profile rejected; host served without WAF", "host", host)
+			// The profile's own failure policy still applies: a fail_closed host with a
+			// profile this agent cannot use is refused, not served unguarded.
+			wafBroken = wafFailClosedHint(h.GetWafProfileJson())
+			s.log.Warn("edge: waf profile rejected", "host", host, "err", err, "fail_closed", wafBroken)
 			wp = nil
 		} else if wp != nil {
-			profiles[wp.ID] = *wp
+			// The engine compiles the profile without the custom rules (the edge judges
+			// those), so it never sees them: editing a rule recompiles nothing.
+			ep := *wp
+			ep.Rules = nil
+			profiles[wp.ID] = ep
 		}
 		gp, err := decodeGeo(h.GetGeoProfileJson())
 		if err != nil {
 			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
 			gp = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: policy, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
+		if wp != nil {
+			e.wafIP = newClientPolicy(wp.ClientIP)
+		}
 		if h.GetToolbar() && !h.GetWake() {
 			e.toolbar = toolbarJSON(host, h)
 			e.toolbarPublic = toolbarPublicJSON(h)
@@ -339,7 +393,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		err := s.cfg.WAF.Configure(ctx, ps)
 		cancel()
 		if err != nil {
-			s.log.Warn("WAF profiles pending; affected hosts use their failure policy")
+			s.log.Warn("WAF profiles pending; affected hosts use their failure policy", "err", err)
 		}
 		// Keep admission aligned with what the plugin can actually run concurrently, rather than
 		// a fixed guess that can be well below (503 storms under load) or above (false WAF-busy

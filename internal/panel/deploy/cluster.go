@@ -101,6 +101,10 @@ type cluster struct {
 	pulled  map[string]bool // node|image
 	current map[int]bool    // member runs this deployment's version
 	placed  map[int]bool    // member's node was reserved by place
+	// switchedTo is the member the last planned switchover of this deployment made the primary
+	// (switched: one ran). A primary that is another member later was elected by the database.
+	switched   bool
+	switchedTo int
 	// wait is the deployment's cancellable context: members start under WithoutCancel, but
 	// waiting for one to copy the primary stops on a cancel (the member is left syncing).
 	wait context.Context
@@ -160,13 +164,27 @@ func (c *cluster) aliases() []string {
 	return out
 }
 
+// proxyList is the proxies a switchover pauses and resumes: all but those on the node of a
+// stranded member (the lost node of a forced promotion; fencePromoted repoints its PgBouncer
+// when it returns, and ProxySQL follows read_only).
 func (c *cluster) proxyList() []*core.Instance {
 	nodes := slices.Sorted(maps.Keys(c.proxies))
 	out := make([]*core.Instance, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, c.proxies[n])
+		if !c.strandedNode(n) {
+			out = append(out, c.proxies[n])
+		}
 	}
 	return out
+}
+
+func (c *cluster) strandedNode(node string) bool {
+	for o, m := range c.members {
+		if m.NodeID == node && c.stranded(o) {
+			return true
+		}
+	}
+	return false
 }
 
 // reaches reports whether a member on node can dial the primary. A primary published on
@@ -216,6 +234,7 @@ func (c *cluster) deferMembers(ctx context.Context) {
 
 // clusterDeploy is the strategy of a clustered database (see the top of this file).
 func (r *run) clusterDeploy(ctx context.Context) error {
+	defer r.o.kickReadRoutes() // the proxies and the members it left are what the read entries follow
 	eng, err := engineFor(r.svc.Source.DatabaseKind)
 	if err != nil {
 		return err
@@ -302,6 +321,9 @@ func (r *run) clusterDeploy(ctx context.Context) error {
 		if err := c.ensureProxies(sctx); err != nil {
 			return err
 		}
+	}
+	if err := c.returnToPreferred(sctx); err != nil {
+		return err
 	}
 	if err := c.evacuate(sctx); err != nil {
 		return err
@@ -842,9 +864,11 @@ func (c *cluster) setPrimary(ctx context.Context, to int) error {
 		return fmt.Errorf("could not record the new primary: %w", err)
 	}
 	for o, m := range c.members {
+		// As the store does: only the old primary is demoted; a member waiting to be copied again
+		// (the stranded old primary of a forced promotion) stays so.
 		if o == to {
 			m.Role = core.DBPrimary
-		} else {
+		} else if m.Role == core.DBPrimary {
 			m.Role = core.DBReplica
 		}
 	}
@@ -890,7 +914,7 @@ func (c *cluster) replaceReplicas(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if c.kind == "libsql" && !c.r.o.connected(c.members[o].NodeID) {
+		if (c.kind == "libsql" || c.stranded(o)) && !c.r.o.connected(c.members[o].NodeID) {
 			// After a failover the old primary's node is away: the others keep serving, and the
 			// next deployment once it is back copies the primary to it again.
 			c.r.event(ctx, "", fmt.Sprintf("Database member %d is on node %s, which is not connected; it is replaced by a later deployment.", o, nodeName(c.nodes[c.members[o].NodeID])))
@@ -1462,6 +1486,24 @@ func (c *cluster) dropStaleProxies(ctx context.Context) error {
 	return nil
 }
 
+// stranded: member o waits to be copied again on a node that is not connected, as the old
+// primary of a forced promotion does until its node returns (cluster_forced.go). Postgres and
+// MySQL only; it takes part in nothing until then.
+func (c *cluster) stranded(o int) bool {
+	return (c.kind == "postgres" || c.kind == "mysql") && c.members[o].Role == core.DBSyncing && !c.r.o.connected(c.members[o].NodeID)
+}
+
+// liveMembers counts the members that can take part in a switchover: all but the stranded ones.
+func (c *cluster) liveMembers() int {
+	n := 0
+	for o := range c.members {
+		if !c.stranded(o) {
+			n++
+		}
+	}
+	return n
+}
+
 // replacePrimary brings the primary to this version: a switchover to a replica that runs it,
 // then the old primary is recreated as a replica. A single member restarts in place while the
 // proxies hold queries.
@@ -1472,7 +1514,7 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 		return nil
 	}
 	to, err := 0, errNoReadyReplica
-	if len(c.members) > 1 {
+	if c.liveMembers() > 1 {
 		to, err = c.switchTarget(ctx)
 	}
 	// Without a replica to switch to (the only member, or the others wait for this primary to be
@@ -1480,9 +1522,9 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if errors.Is(err, errNoReadyReplica) && c.outside(p) {
 		return errOutsidePrimary // never restarted in place outside the regions
 	}
-	if errors.Is(err, errNoReadyReplica) && (len(c.members) == 1 || c.deferred) {
+	if errors.Is(err, errNoReadyReplica) && (c.liveMembers() == 1 || c.deferred) {
 		msg := "Restarting the only database member with the new version; the proxies hold queries until it is up."
-		if len(c.members) > 1 {
+		if c.liveMembers() > 1 {
 			msg = "No replica on this version streams from the primary, so the primary restarts in place on its node's mesh address; the proxies hold queries until it is up."
 		}
 		if c.forwarder {
@@ -1504,6 +1546,13 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return c.switchPrimary(ctx, p, to, c.preferenceNote(to))
+}
+
+// switchPrimary makes replica to the primary by a planned switchover and recreates the old
+// primary p as a replica of this version. why, when set, is appended to the event.
+func (c *cluster) switchPrimary(ctx context.Context, p, to int, why string) error {
+	r := c.r
 	note := c.eng.switchNote()
 	if c.forwarder {
 		note = forwarderNote
@@ -1511,7 +1560,7 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if c.kind == "postgres" && databases.PostgresPoolMode(r.svc) == "session" {
 		note = "session-pool clients are disconnected and must reconnect and reacquire session locks."
 	}
-	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d; %s", p, to, note))
+	r.event(ctx, "", fmt.Sprintf("Switching the primary over from member %d to member %d%s; %s", p, to, why, note))
 	if sig := c.memberSig(); c.forwarder && sig != c.pushed {
 		// The agents' trackers probe only the members the gateway, KV and queue entries list,
 		// and the target may be new or have a new address in this deployment: push the lists
@@ -1525,6 +1574,7 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 	if c.primary() != to {
 		return fmt.Errorf("switchover to member %d did not record it as the primary", to)
 	}
+	c.switched, c.switchedTo = true, to
 	if c.outside(p) {
 		return nil // evacuate removes it
 	}
@@ -1533,10 +1583,22 @@ func (c *cluster) replacePrimary(ctx context.Context) error {
 }
 
 // switchTarget picks the replica to make the primary: one of this version that streams from
-// the primary, lowest ordinal first.
+// the primary. A replica in the preferred region (the first deployment region) comes first, then
+// the lowest ordinal; a replica that is not ready is never chosen, whatever its region.
 func (c *cluster) switchTarget(ctx context.Context) (int, error) {
+	if c.preferredRegion() != "" {
+		if o, err := c.readyReplica(ctx, true); err == nil {
+			return o, nil
+		}
+	}
+	return c.readyReplica(ctx, false)
+}
+
+// readyReplica is the lowest-ordinal replica of this version that streams from the primary
+// (preferred: only one in the preferred region).
+func (c *cluster) readyReplica(ctx context.Context, preferred bool) (int, error) {
 	for _, o := range c.ordinals() {
-		if c.members[o].Role != core.DBReplica || !c.current[o] || c.outside(o) {
+		if c.members[o].Role != core.DBReplica || !c.current[o] || c.outside(o) || preferred && !c.inPreferred(o) {
 			continue
 		}
 		st, err := c.status(ctx, o)

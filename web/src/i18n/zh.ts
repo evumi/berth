@@ -1,3 +1,4 @@
+import { kvCellsZh } from './kv-cells'
 import { regionsZh } from './regions'
 import { serviceKindZh } from './service-kind'
 import { nodeMigrationZh } from './node-migration'
@@ -6,10 +7,12 @@ import { logDrainsZh, logSearchZh } from './log-history'
 import { storageZh } from './storage'
 import { dbOptionsZh } from './db-options'
 import { pitrZh } from './pitr'
+import { dbPromoteZh } from './db-promote'
 import { extensionsZh } from './extensions'
 import { alertsZh, uptimeZh } from './alerts'
 // Chinese is the source of truth; en.ts must have the same shape (checked by the type).
 export const zh = {
+  kvCells: kvCellsZh,
   regions: regionsZh,
   serviceKind: serviceKindZh,
   nodeMigration: nodeMigrationZh,
@@ -17,6 +20,7 @@ export const zh = {
   storage: storageZh,
   dbOptions: dbOptionsZh,
   pitr: pitrZh,
+  dbPromote: dbPromoteZh,
   extensions: extensionsZh,
   logSearch: logSearchZh,
   logDrains: logDrainsZh,
@@ -130,6 +134,8 @@ export const zh = {
     confirm_required: '需要输入项目名称确认。',
     analytics_in_use: '请先停止跟踪所有分析服务，再关闭分析。',
     reauth_required: '请先验证身份：输入密码或使用通行密钥后继续。',
+    bad_code: '验证码不正确或已过期。',
+    two_factor_required: '请输入验证器应用里的验证码或一个恢复码。',
     capability_disabled: '这个能力还没有开启，请先在项目设置里开启。',
     no_provider_for_zone: '没有 DNS Provider 的 zone 能覆盖这个域名。保存或测试一下 Provider，刷新它的 zone 列表后再试。',
     ambiguous_provider: '有多个 DNS Provider 都能签发这个域名，请选择一个。',
@@ -201,6 +207,20 @@ export const zh = {
     siteStatusStale: '最近 7 天没有数据',
     siteStatusEmpty: '还没有收到数据',
     siteStatusUnknown: '暂时无法读取数据状态',
+  },
+  registryHelp: {
+    privateTitle: (host: string) => `${host} 需要登录才能拉取这个镜像`,
+    privateBody: (host: string) => `还没有保存 ${host} 的镜像仓库凭据，部署会被仓库拒绝。`,
+    addCredential: '添加镜像仓库凭据',
+    ownerOnly: '只有所有者可以添加，请让所有者添加这个仓库的凭据。',
+    memberCredential: '本组织已有这个仓库的凭据，但只有所有者可以把它绑定到服务。',
+    ghcrHowTo: '创建勾选 read:packages 的令牌（classic），用户名填你的 GitHub 用户名。',
+    ghcrCreateToken: '去 GitHub 创建令牌',
+    credentialLabel: '拉取凭据',
+    credentialNone: '不使用',
+    credentialHint: '拉取镜像时发给镜像仓库。',
+    pullFailedAction: '打开镜像仓库凭据',
+    pullFailedOwner: '所有者可以在 设置 → 镜像仓库凭据 里添加或修正凭据。',
   },
   remoteBuild: {
     integration: "GitHub 集成检查",
@@ -391,6 +411,7 @@ export const zh = {
     badCode: '验证码不对或已过期。重新发送一个再试。',
     forgotPassword: '忘记密码？用验证码登录',
     registerPrompt: '还没有账号？',
+    backToLogin: '返回登录',
     loginFineCode: '验证码由这台面板通过你配置的邮件服务发送，只在这台面板上校验。',
     loginFine: ['密码只在这台面板服务器上校验，不会发给任何第三方。', '还没有账号？请联系这个面板的管理员。'],
     setupNext: '接下来',
@@ -1343,6 +1364,11 @@ export const zh = {
       cordoned: '这台机器不再接收新服务。已经在用它的卷或外部端口的服务仍会运行在这里。',
     },
     archHint: 'CPU 架构',
+    engineHint: {
+      docker: '这台机器用 Docker 运行服务。',
+      podman: '这台机器用 Podman 运行服务。',
+    } as Record<string, string>,
+    engineOther: '这台机器的 agent 使用的容器引擎。',
     actions: {
       label: (name: string) => `${name} 的操作`,
       worker: '运行：可以跑服务',
@@ -1406,6 +1432,7 @@ export const zh = {
       meshKnown: (addr: string) => `已加入 mesh 的节点会把控制连接切到面板自己的 mesh 地址 ${addr}。7001 端口只需对正在接入的新节点开放；每个节点都会显示当前走的路径。`,
       meshUnknown: '控制面没有 mesh 地址：这台机器运行 Headscale，但自己没有加入 mesh，所以 agent 仍走公网地址连接。把面板主机加入 mesh 即可。',
       meshNone: '没有配置 mesh，agent 走公网地址连接。',
+      meshNoneEndpoints: '没有配置 mesh：agent 按上面的面板地址依次连接，都连不上时才回退到公网地址。',
     },
     control: {
       label: '控制连接',
@@ -1727,6 +1754,12 @@ export const zh = {
       'node.offline': '节点离线',
       'backup.failed': '备份失败',
       'git.token_expiring': 'Git 令牌快过期',
+      'storage.member_offline': '存储成员离线',
+      'storage.no_quorum': '存储集群失去多数派',
+      'storage.no_leader': '存储集群没有 leader',
+      'storage.repair_unrecoverable': '存储对象无法恢复',
+      'storage.disk_low': '存储成员磁盘不足',
+      'storage.amplification': '存储占用异常放大',
     } as Record<string, string>,
     eventsLabel: '通知哪些事件',
     eventsHint: '不选就是全部事件。',
@@ -2718,7 +2751,7 @@ export const zh = {
     membersHint: '有副本时，主节点所在机器离线约 2 分钟后自动切换到副本；与所有副本失联的主节点会停止写入。',
     membersOwners: '只有 owner 可以修改副本数。',
     membersOneLocked: '加了副本后不能再改回无副本。',
-    membersRole: { primary: '主节点', replica: '副本' },
+    membersRole: { primary: '主节点', replica: '副本', syncing: '同步中' },
     memberStopped: '未运行',
     membersConfirmTitle: (n: number) => `为 Valkey 添加 ${n} 个副本？`,
     membersConfirmBody: (n: number) =>
@@ -2937,6 +2970,8 @@ export const zh = {
       timeoutHint: '1–900 秒，超时算一次失败。',
       retention: '消息保留',
       retentionHint: '超过这个时间还没投递成功的消息会被删除。',
+      routeToConsumers: '发送到最近的有消费者的地域',
+      routeToConsumersHint: '发送方所在地域没有消费者时，改发到最近的有消费者的地域。数据会离开原地域，所以默认关闭。',
       errors: {
         nameRequired: '请填写名称。',
         nameFormat: '只能用小写字母、数字、- 和 _，以字母或数字开头，最多 63 个字符。',

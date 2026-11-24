@@ -32,9 +32,16 @@ type Input struct {
 	// Redis describes replicated Redis/Valkey databases by redisKey(service, environment): the
 	// recorded primary and the probe credentials. Missing: primary 0, no probe.
 	Redis map[string]RedisInfo
+	// Regions is the region of each node (missing or empty: none). A proxy's backends in the
+	// region of the node it is computed for are listed as near_backends, which the agent's
+	// forwarder dials first.
+	Regions map[string]string
 	// ExternalTLS are the forwarder nodes whose dataplane serves external TLS ports
 	// (Hello.db_forwarder_external_tls).
 	ExternalTLS map[string]bool
+	// ReadRoutes are the forwarder nodes whose agent serves RedisRoute.read_members
+	// (Hello.db_read_routes): they get the read-only route of every replicated Redis.
+	ReadRoutes map[string]bool
 }
 
 // RedisInfo is what the forwarder route of a replicated Redis/Valkey needs besides its members.
@@ -193,13 +200,21 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			e.nodeOf[a] = map[netip.AddrPort]string{ap: i.NodeID}
 			e.port[a] = sv.Port
 		}
-		if !routable(i) {
+		// A database member's alias is how its peers and proxies reach it (a replica dials its
+		// primary by it), not client traffic: a member whose traffic was withdrawn after it exited
+		// is still dialled there, or no replica could follow a primary that restarted once until a
+		// health check restored it (which waits while a deployment holds the service).
+		member := databases.Replicated(&sv) && i.Member != databases.ProxyMember
+		if !routable(i) && !(member && peerReachable(i)) {
 			continue
 		}
 		if e.local[i.NodeID] == nil {
 			e.local[i.NodeID] = map[string]bool{}
 		}
 		for _, a := range aliases(&sv, i, proxied[i.ServiceID+"|"+i.EnvironmentID]) {
+			if a == sv.Slug && !routable(i) {
+				continue // the slug carries clients
+			}
 			e.local[i.NodeID][a] = true
 			if e.backends[a] == nil {
 				e.backends[a] = map[string]netip.AddrPort{}
@@ -210,9 +225,13 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 			e.port[a] = sv.Port
 			if a == sv.Slug {
 				e.serviceID[a] = sv.ID
-				continue
+				if !core.StorageClusterMember(&sv) {
+					continue
+				}
 			}
-			// Only member aliases carry extra ports: a replica dials its primary by member alias.
+			// Member aliases carry extra ports: a replica dials its primary by member alias. A storage
+			// cluster member is its own service, so its slug alias is a member alias too (its peers
+			// dial it on the Raft port). Any other service's slug alias never carries them.
 			for cp, addr := range i.ExtraBackends {
 				xp, err := netip.ParseAddrPort(addr)
 				if err != nil || cp <= 0 || cp > 65535 || cp == sv.Port || xp.Addr().IsLoopback() || xp.Addr().IsUnspecified() {
@@ -281,6 +300,7 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 				for _, ap := range addrs {
 					bs = append(bs, ap.String())
 				}
+				near := nearBackends(in.Regions, node, addrs, e.nodeOf[id])
 				var extra []*agentpb.ProxiedPort
 				cps := make([]int, 0, len(e.extra[id]))
 				for cp := range e.extra[id] {
@@ -298,13 +318,13 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 						continue
 					}
 					sort.Slice(xs, func(a, b int) bool { return xs[a].Compare(xs[b]) < 0 })
-					x := &agentpb.ProxiedPort{Port: int32(cp)}
+					x := &agentpb.ProxiedPort{Port: int32(cp), NearBackends: nearBackends(in.Regions, node, xs, e.nodeOf[id])}
 					for _, ap := range xs {
 						x.Backends = append(x.Backends, ap.String())
 					}
 					extra = append(extra, x)
 				}
-				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, ExtraPorts: extra, Instance: e.instance[id]})
+				ps = append(ps, &agentpb.ProxiedService{Alias: id, ServiceId: e.serviceID[id], DnsLabel: in.Services[e.serviceID[id]].DNSLabel, Port: int32(e.port[id]), Backends: bs, NearBackends: near, ExtraPorts: extra, Instance: e.instance[id]})
 			}
 			if in.Forwarder[node] {
 				ps = withRedisRoutes(ps, node, k.env, e.redis, e.redisMembers, in)
@@ -326,6 +346,28 @@ func Compute(in Input) map[string][]*agentpb.EnvProxy {
 	return out
 }
 
+// nearBackends are the addrs that run in the region of node, as strings in the order of addrs:
+// the backends the forwarder dials first (WP7: nearest backend first). Only a preference that
+// separates the backends is worth sending: with none or all of them near, every backend is
+// equal and nothing is listed, which also keeps the set of a single-region setup unchanged. A
+// node without a region has no near backends.
+func nearBackends(regions map[string]string, node string, addrs []netip.AddrPort, nodeOf map[netip.AddrPort]string) []string {
+	region := regions[node]
+	if region == "" {
+		return nil
+	}
+	var near []string
+	for _, ap := range addrs {
+		if regions[nodeOf[ap]] == region {
+			near = append(near, ap.String())
+		}
+	}
+	if len(near) == len(addrs) {
+		return nil
+	}
+	return near
+}
+
 // withRedisRoutes gives a forwarder node a ProxiedService.redis route for every replicated
 // Redis/Valkey of the environment, also where a proxy or member of it runs locally (the slug no
 // longer needs a container there). An entry the legacy computation already made keeps its
@@ -341,6 +383,9 @@ func withRedisRoutes(ps []*agentpb.ProxiedService, node, envID string, redis map
 		if route == nil {
 			continue
 		}
+		if in.ReadRoutes[node] {
+			addReadRoute(route, node, in.Regions, members[slug])
+		}
 		if x := info.External; x != nil && x.Node == node && in.ExternalTLS[node] {
 			route.External = &agentpb.ExternalTLSListener{Port: int32(x.Port), AllowCidrs: slices.Clone(x.AllowCIDRs),
 				CertPem: slices.Clone(x.CertPEM), KeyPem: slices.Clone(x.KeyPEM)}
@@ -354,6 +399,49 @@ func withRedisRoutes(ps []*agentpb.ProxiedService, node, envID string, redis map
 	}
 	sort.SliceStable(ps, func(a, b int) bool { return ps[a].GetAlias() < ps[b].GetAlias() })
 	return ps
+}
+
+// addReadRoute gives route the read-only route (REDIS_READ_URL): every member node can dial,
+// nearest first: on node itself, then in its region, then the rest by ordinal. The forwarder
+// uses the first replica among them and the master only while there is none, so the primary's
+// place in the list does not matter. Regions are only a preference: without one (a node with no
+// region label) the order is by ordinal.
+func addReadRoute(route *agentpb.RedisRoute, node string, regions map[string]string, ms []redisMember) {
+	region := regions[node]
+	rank := func(m redisMember) int {
+		switch {
+		case m.node == node:
+			return 0
+		case region != "" && regions[m.node] == region:
+			return 1
+		}
+		return 2
+	}
+	var dial []redisMember
+	for _, m := range ms {
+		if !m.addr.Addr().IsLoopback() || m.node == node {
+			dial = append(dial, m)
+		}
+	}
+	sort.SliceStable(dial, func(a, b int) bool {
+		if ra, rb := rank(dial[a]), rank(dial[b]); ra != rb {
+			return ra < rb
+		}
+		if dial[a].ordinal != dial[b].ordinal {
+			return dial[a].ordinal < dial[b].ordinal
+		}
+		return dial[a].addr.Compare(dial[b].addr) < 0
+	})
+	seen := map[netip.AddrPort]bool{}
+	for _, m := range dial {
+		if !seen[m.addr] {
+			seen[m.addr] = true
+			route.ReadMembers = append(route.ReadMembers, m.addr.String())
+		}
+	}
+	if len(route.ReadMembers) > 0 {
+		route.ReadPort = databases.RedisReadPort
+	}
 }
 
 // redisRoute lists the members node can dial (a loopback address only on its own node), the

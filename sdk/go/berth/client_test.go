@@ -340,3 +340,42 @@ func TestDefaultClient(t *testing.T) {
 		t.Fatal("token from env not used")
 	}
 }
+
+// A regional project: a send names a region, may allow spill, and the answer says where the
+// message went; a pull names a region; the lease comes back opaque and goes to Ack untouched.
+func TestRegionalQueue(t *testing.T) {
+	f, c := newFake(t)
+	ctx := context.Background()
+	q := c.Queue("emails")
+
+	f.on("POST", "/v1/queues/emails/messages", 201, `{"id":"m1","deduplicated":false,"region":"sgp","spilled_from":"nrt"}`)
+	res, err := q.Send(ctx, map[string]int{"n": 1}, &SendOptions{Region: "sgp", Spill: true, DedupID: "d"})
+	if err != nil || res != (SendResult{ID: "m1", Region: "sgp", SpilledFrom: "nrt"}) {
+		t.Fatalf("send %+v %v", res, err)
+	}
+	jsonEq(t, f.last().Body, `{"body":{"n":1},"dedup_id":"d","region":"sgp","spill":true}`)
+	// Without the options the request is what it always was.
+	if _, err := q.Send(ctx, 1, &SendOptions{DelaySeconds: 3}); err != nil {
+		t.Fatal(err)
+	}
+	jsonEq(t, f.last().Body, `{"body":1,"delay_seconds":3}`)
+
+	f.on("POST", "/v1/queues/emails/messages/batch", 201, `{"items":[{"id":"b1","deduplicated":false,"region":"sgp"}]}`)
+	br, err := q.SendBatch(ctx, []BatchMessage{{Body: 1}}, &SendBatchOptions{Region: "sgp", Spill: true})
+	if err != nil || len(br.Items) != 1 || br.Items[0].Region != "sgp" {
+		t.Fatalf("batch %+v %v", br, err)
+	}
+	jsonEq(t, f.last().Body, `{"messages":[{"body":1}],"region":"sgp","spill":true}`)
+
+	f.on("POST", "/v1/queues/jobs/messages/pull", 200, `{"messages":[{"id":"m","lease_id":"sgp@m.1","body":1,"content_type":"json","attempts":1,"timestamp_ms":5}]}`)
+	f.on("POST", "/v1/queues/jobs/messages/ack", 200, `{"acked":1,"retried":0,"dead":0}`)
+	msgs, err := c.Queue("jobs").Pull(ctx, PullOptions{Region: "sgp", BatchSize: 5})
+	if err != nil || len(msgs) != 1 || msgs[0].LeaseID != "sgp@m.1" {
+		t.Fatalf("pull %+v %v", msgs, err)
+	}
+	jsonEq(t, f.last().Body, `{"batch_size":5,"region":"sgp"}`)
+	if _, err := c.Queue("jobs").Ack(ctx, AckRequest{Acks: []string{msgs[0].LeaseID}}); err != nil {
+		t.Fatal(err)
+	}
+	jsonEq(t, f.last().Body, `{"acks":[{"lease_id":"sgp@m.1"}],"retries":[]}`)
+}

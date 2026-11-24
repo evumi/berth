@@ -498,6 +498,13 @@ func (e *tenv) wait(id string, want core.DeployStatus) *core.Deployment {
 	for time.Now().Before(deadline) {
 		d := e.dep(id)
 		if d.Status == want {
+			// A run records a failed status, then its failure event (run.fail): callers that read
+			// the events next would otherwise race it.
+			if want == core.DeployFailed {
+				for until := time.Now().Add(2 * time.Second); time.Now().Before(until) && !strings.Contains(e.events(id), "["+string(core.DeployFailed)+"]"); {
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
 			return d
 		}
 		if d.Status.Terminal() && d.Status != want {

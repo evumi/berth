@@ -200,28 +200,132 @@ Round 2 found and fixed the defects below. Each has a regression test (which fai
 | SQLite path containing # or ? | Opened the wrong database file | Escape URI characters |
 | Other | Ctrl-D in terminal pipes, EADDRNOTAVAIL log floods, instances stopped outside Berth still receiving traffic | Fixed; the instance API gained `routed` |
 
+## Round 3 (2026-11-24): database moves, multi-ingress DNS, WAF rules
+
+Five Vultr hosts in nrt (control node `ctl` on Ubuntu/Docker; `pod` and `pod2` on Fedora 45/Podman 6.2 with gVisor; `dock` and `dock2` on Ubuntu/Docker), installed from the signed v0.2.0 package, then upgraded through candidates v0.2.1-rc.1 to rc.9. A writer per database wrote once a second (MongoDB every ~4 s) while nodes were taken offline and databases redeployed. A real Cloudflare zone (`apps.example.com`, panel `berth.example.com`) was used for #84 and the app domain.
+
+| Scenario | v0.2.0 | Final candidate |
+| --- | --- | --- |
+| Redis cluster with a member on a Podman node | Deploy failed: a Docker node's HAProxy could not resolve members on other nodes | Deploys; proxies healthy on every node |
+| Redis switchover (rolling redeploy) | 11 failed writes over 20 s (the new primary was restarted) | 0–1 failed writes (one READONLY at the switch, documented) |
+| MySQL switchover | 1 failed write, 13 s stall | 0 failed writes, ~6 s hold |
+| MySQL replica replaced on a rolling deploy | Copied the primary's whole data again every time | Follows at once (0 recopies) |
+| Take offline a node with a MongoDB or libSQL (D2) primary | Refused | 0 failed writes |
+| Podman node: one service's member moving | 46 failed Redis writes over 3 min (shared envproxy recreated) | 0 (one envproxy per service) |
+| Take offline a node with a single-copy MySQL (100 MB) | Down 59 s (volume copy) | 0 failed writes, longest gap 5 s (moved by replication) |
+| Single-copy PostgreSQL with external access | Down 13–22 s | Unchanged by design (volume copy while its port is reserved on the node) |
+| #84 multi-ingress on a real domain | Not tested | verify-full TLS with the public `*.db` certificate through each ingress; DNS fails over in ~4 s and back ~20 s after recovery (was up to 10 min) |
+| Podman node as a database ingress | Not possible | Serves (firewalld must open the port) |
+| Preferred primary region (first deployment region) | Primary flipped every deploy | Stays in the preferred region |
+| WAF custom rules and presets | Did not exist | Probe paths 403, normal pages 200, REST PUT 200 with API compatibility, login rate limit 429 with Retry-After per ingress node, events merged with counts |
+
+Defects found and fixed this round: the Redis HAProxy name resolution above; the Redis and MySQL restart of a promoted member; the MySQL relay-log name following the container hostname; the shared Podman envproxy; DNS for multi-ingress waiting for the 10-minute certificate timer; Podman nodes offered as ingress then shown as `agent_too_old`; MongoDB link URLs without `replicaSet` (mongosh wrote to a secondary); WAF custom rules not sent to nodes whose WAF plugin is not installed; a failed database import holding its staging quota (CI flake `TestDownloadLimits`); a full-page skeleton when switching pages; the no-mesh notice ignoring panel endpoints. New: MongoDB and libSQL node offline and region moves, single-copy replication moves, two-factor sign-in (TOTP), container engine badges, WAF rules, presets and rate limits.
+
+Later in round 3 the WAF CRS engine was verified on real hosts too: SQL injection, XSS, path traversal, sqlmap and Log4Shell probes get 403, normal pages and REST PUT/DELETE 200. It first failed with "invalid profile" because Coraza needs a writable temporary directory that the plugin's chroot does not have; `berth-waf` is now built with `-tags no_fs_access`. Packages that fail on macOS (agent, configsrv, dataplane, vipdns, capabilities, databases, dbexternal) passed on Linux.
+
+## Round 4 (2026-11-24): object storage cluster, regional services, forced promotion
+
+Same five hosts, candidates v0.2.1-rc.10 to rc.24. A node loss was simulated by stopping dock2's agent and every Berth container on it (the Vultr API key had stopped working by then), then starting the containers again before the agent, so a former primary came back still claiming the role.
+
+| Scenario | Result |
+| --- | --- |
+| Object storage as a 3-member VaultS3 cluster (pod, dock, dock2), writes through the S3 gateway from a Podman and a Docker node | Every write that landed on a follower failed (503) until fixed; now 0 failures. Killing the leader under load cost 1–2 writes (503 during the election); all 913 acknowledged objects read back with matching MD5 |
+| Public bucket on a custom domain (CDN) | Certificate in 20 s; first request MISS, then HIT on both ingress nodes; listing, `?acl` and PUT refused |
+| Regional KV (cells in pod2 and dock) | Each region reads and writes its own cell through the same `BERTH_KV_URL`; a key written in one region is absent in the other; `BERTH_KV_READ_URL` works |
+| Regional queues and delayed messages | A send goes to the sender's cell; `region` sends to another region's cell and only its consumers receive it; an unknown region is 400; delayed messages come due in the cell they were sent to |
+| Read URLs | MySQL reads from a replica (`app_ro`, writes refused); PostgreSQL works after the database's next deployment (as documented); Redis refused until fixed, now served by a replica with writes refused |
+| Node with a MySQL cluster primary lost | Forced promotion offered after the 2-minute grace, 0 transactions lost; the writer's insert was held by ProxySQL and completed, 0 failed writes |
+| The lost node returns with the old primary running | Fenced within ~3 s of the agent reconnecting (`super_read_only`), then replaced by a copy of the new primary; the old Redis primary was demoted the same way |
+| Node with a PostgreSQL cluster primary lost | Promoted in 8 s, 0 bytes lost; one write queued in PgBouncer failed after its 2-minute wait, the rest resumed at once. A lagging replica (4112 bytes behind) is refused until the exact loss phrase is typed; the replica that was ahead is then copied again. The promoted member restarts as primary after a crash. A deployment while the node is away skips the stranded member (57 s, 0 failed writes). The returning old primary is fenced within 5–9 s and copied again |
+| Other databases while dock2 was down | MongoDB 11 s gap, libSQL 3 s, both 0 failures; Redis failed over after the 2-minute grace (writes failed for that time); the single-copy MySQL on dock2 was down until it returned |
+| Two-factor sign-in | Enable, challenge, wrong and right code, one-time recovery code, TOTP replay refused, disable, admin reset |
+| WAF | SQL injection, XSS, query-string traversal and Log4Shell 403; normal page 200 |
+
+Defects found and fixed this round:
+
+- **Storage cluster writes on followers (503).** A follower forwards metadata writes to the leader's Raft address, which is the container's address and unreachable from other nodes. The panel now writes `cluster.peer_apis` (each member's alias) into every member's config.
+- **The cluster start script never ran.** The VaultS3 image's entrypoint is `vaults3`, which took the script as ignored arguments and started from the default config, so the replica count never applied either. Members now run the script in place of the entrypoint. A member always gets the current panel's script, and a formed cluster restarts once (leader last) when the script or peer list changes.
+- **Containers on Docker nodes with ufw could not reach the agent's KV, queue, config and S3 gateway listeners.** The rules returned to an INPUT chain that drops by default; they are ACCEPT now.
+- **Forced promotion was refused almost every time.** The lost primary's proxies fail health checks, and each check holds the service slot for a few seconds. The promotion now waits up to 90 s for such checks; a running deployment still refuses at once.
+- **`REDIS_READ_URL` was refused on databases that keep HAProxy** (any environment with a Podman node, which has no agent forwarder yet). The proxy now serves the read port too: replicas whose link is up, otherwise the primary.
+- **The promotion view showed `offline_since` for online nodes.** It is now shown only for offline ones.
+- **A replica could not resolve a primary whose traffic was withdrawn** (it had exited once; health checks restore it, but not while a deployment holds the service), so a deployment right after a promotion waited 10 minutes and then copied again in vain. Database member aliases now stay reachable while withdrawn; only the slug needs a routed instance.
+- **A restarted PostgreSQL replica went back to the primary of the deployment that created it,** cascading from another replica after a switchover, and the promotion check then read that as "the primary is alive" and refused for good. A restart of the same container now keeps the primary the agent last set, and the agent reports the replica's upstream, so only streaming from the primary counts.
+- **A replica that was ahead of the promoted one was only marked to be copied again;** nothing copied it until someone deployed. The promotion now queues that copy.
+
+The Linux-only test packages (agent, configsrv with two Valkey cells, dataplane, vipdns, capabilities, databases, dbexternal, objectstorage) passed in a Linux container on the control node.
+
+## Round 5 (2026-11-24): migration, read standbys, Podman forwarder, city headers
+
+Same five hosts, candidates v0.2.1-rc.25 to rc.30.
+
+| Scenario | Result |
+| --- | --- |
+| Single-node storage (40 seeded objects, a writer once a second) migrated to a 3-member cluster | Done in 91 s: forming 11 s, 1084 objects (35 MB) copied, two diff passes (31 and 8 objects), final pass, cutover. All 40 seeded objects read back with matching MD5; 1160 objects listed; the old storage kept as a 7-day archive. The writer got `403` for about 16 s after cutover (old key revoked until its redeploy finished, the documented window) |
+| Read standby on the application's node | Reads through `BERTH_S3_READ_ENDPOINT` 200, writes through it 403, writes through the normal endpoint 200; the standby reached `read_status: ready` (a verified read and a refused write) |
+| Agent forwarder on Podman | Podman nodes report the forwarder; the replicated Redis moved from HAProxy to forwarder mode once the applications were redeployed (the console names the containers still on the old resolver); `REDIS_URL` reaches the primary and `REDIS_READ_URL` a replica from a Podman node, 0 failed writes |
+| Queue `route_to_consumers` | With the option on, a send from dock without a region went to pod2, the only cell with a consumer, and was pulled there; without it, the message stayed in dock's cell |
+| City-level location headers | City Lite (127 MB) loaded on all ingress nodes in 30–60 s; city, region and coordinates set, forged client values replaced; with city off the request headers are exactly as before; the country header keeps coming from Country Lite and only with routing on |
+| Header cost per request (2 vCPU, real databases) | Country lookup 0.8 µs, city lookup 1.1 µs (2.0 before), the whole location step 4.4–4.8 µs (8.5 before), 4 allocations |
+| GitHub App from the new-service wizard | Reloaded the page (`/new?`) without starting: the create form was nested inside the wizard's form. Fixed; the flow returns to the wizard |
+
+Defects found and fixed this round: the nested GitHub App form; the client IP's trusted CIDR lists parsed on every request; City Lite replacing the country database (the country could change); a failed S3 gateway dial undone by the next probe (2 in 20 Linux test runs); a flaky deploy test that raced its failure event.
+
+## Round 6 (2026-11-24): what rounds 4 and 5 left untested
+
+Same five hosts, candidates v0.2.1-rc.31 and rc.32. Two writers (one on a Podman node, one on a Docker node) put a 32 KB object into the clustered storage once a second throughout.
+
+| Scenario | Result |
+| --- | --- |
+| Storage observability | Capacity per member, the gateway's member picks, write amplification (3.16 with 3 replicas) and per-host edge traffic shown in the API and the console |
+| `storage_member_offline` alert (rule window shortened for the test) | One member stopped: fired at 11:19:08, resolved at 11:21:08 after it returned |
+| Rolling back a migration to the single-node storage | About 4 minutes; all 40 seeded objects read back with matching MD5, 6042 objects listed. The writer got `403` for about 54 s, then recovered without a redeploy once the gateway picked up the new key |
+| Deleting the archive | A wrong confirmation is 422; the right one deletes it |
+| Removing a member of a 3-member cluster | Refused: "A storage cluster keeps at least 3 members. Replace this member instead." |
+| Replacing a member under writes (about 35,000 objects, 880 MB) | 31 minutes: new member started and joined in 23 s, old member removed 6 s later, repair copied the missing replicas, then the older members restarted one at a time to learn the new member's address and a final repair found nothing left. Each writer had 2 failed writes (`503` for about 5 s while the restarted leader was replaced) out of about 2000. All 11,935 objects the Podman writer acknowledged since it started at 08:40 UTC read back with matching MD5 |
+| Queue spill | With dock's own cell stopped, a send from dock with `spill` went to another region's cell (`spilled_from: dock`); without `spill`, 503 |
+| Region relabel | Moving a node to another region reaches the agents' queue routing in about 1 s, both ways |
+| WAF logs | Platform WAF events in the API, the CLI and the console's new **Logs** tab |
+| CLI | WAF rule add (a path blocked with 403), switch to log only (200) and remove; bucket CDN cache set and purge; registry check; `queue list --region` |
+| Console on the real panel | Regional KV, storage cluster, WAF logs, read standby and PostgreSQL pages render the real data with no console errors |
+
+Defects found and fixed this round:
+
+- **The CLI showed only "API returned HTTP 409"** for this round's error codes (`quorum`, `cluster_busy` and 25 more): it prints the panel's message only for codes it knows. Every code the panel documents is now in the CLI's list, and a test fails when one is missing.
+- **A storage repair never finished under steady writes.** Each round found the objects written during the previous one, so a round never came back empty, and the cluster refused other changes (`cluster_busy`) for about 25 minutes. Repair now finishes when a round repairs no more than the round before (from the second round on), as long as nothing is undecidable or unrecoverable.
+
+Still not verified on real hosts: the S3 gateway moving to another member while a node is lost (covered by tests); reads served by the nearest member (unit tests only); Cloudflare's `cf-ipcity` header (needs a zone-level managed transform); building a private repository and pulling a private ghcr.io image (need a GitHub App and a token from the owner).
+
 ## Open items and known limits
 
 None of these block 0.2.0; they are in the release notes or the docs.
 
-- **#84 not tested on real hosts**: needs a real DNS zone Berth can manage (Cloudflare); can be tested later.
 - **Operator stops do not survive a panel restart**: an instance stopped with `podman stop` / `docker stop` is started again after the panel restarts; fixing it needs a storage or protocol change.
 - **Limits of the PostgreSQL panel store**: no panel move, no in-panel self-update and no panel backups; run `pg_dump` yourself and back up `master.key` and `ca/`.
 - **PITR is phase 1 only**: production environments on PostgreSQL 15–18 only; MySQL, MongoDB, restore drills and archive encryption are not done.
 - **The control node still needs Docker**: worker and ingress nodes can all be Podman ([#109](https://github.com/evumi/berth/issues/109), CONTAINER-ENGINE-PLAN phase 6).
 - **No migration tool for switching a node between Docker and Podman**: drain, uninstall and reinstall (CONTAINER-ENGINE-PLAN phase 5).
+- **A single-copy database with external access** still moves by volume copy (a short outage) while its port is reserved on the node.
 - **gVisor on Podman needs a second API service**: the upstream fix (2026-10-19) is not in a Podman release yet; once it is, the service can go. Existing Podman nodes must re-run the node installer to get it.
+- **After upgrading, applications on Podman nodes must be redeployed once** before a replicated Redis leaves HAProxy for the agent forwarder; the console names them.
+- **Migration to a cluster, and rolling one back, has a short `403` window** for bound applications (old keys revoked until their redeploy finishes or the gateway picks up the new key; about 16 s for a migration and 54 s for a rollback here).
+- **Restarting a storage cluster's leader costs a few seconds of `503` on writes** while a new leader is elected (1–2 writes per writer here). It happens when the leader's node is lost and during the rolling restart after a replace or a panel upgrade.
+- **An agent self-update cuts requests in progress on the agent's per-network listeners** (config, KV, queues and the S3 gateway); the edge and panel relay listeners are handed over. One write was cut here. AWS SDKs retry such requests; a plain `curl` does not.
+- **Private ghcr.io images need a registry credential** (a classic token with `read:packages`); the GitHub App's authorization does not cover them.
+- **Forced promotion is manual for PostgreSQL and MySQL**: when a primary's node is lost, writes wait (ProxySQL holds them; PgBouncer fails them) until an owner promotes a replica, at the earliest after `--offline-grace`. Redis fails over by itself after the same grace and fails writes meanwhile.
+- **Two databases of the same kind linked to one application without a prefix**: the later link overwrites `<KIND>_URL` (and now `<KIND>_READ_URL`). Only links that cross a project are refused.
+- **The storage cluster is no longer labelled beta in Berth.** Upstream VaultS3 5.0.16 still calls its clustering beta, and a long soak, growing to 5 members and an engine upgrade have not been run on real hosts yet.
 
 ## Cost
 
-All Vultr resources (instances, VPC, firewall group, temporary SSH key) were deleted through the API after each round, and instances, vpcs, firewalls, ssh-keys, blocks, snapshots and reserved-ips were confirmed empty. The Vultr API key stayed on the operator machine and was never written to cloud-init, remote hosts, code or this report.
+All Vultr resources (instances, VPC, firewall group, temporary SSH key) were deleted through the API after rounds 1 and 2, and instances, vpcs, firewalls, ssh-keys, blocks, snapshots and reserved-ips were confirmed empty. The Vultr API key stayed on the operator machine and was never written to cloud-init, remote hosts, code or this report.
 
 | Round | Nodes | Duration | Cost |
 | --- | --- | --- | --- |
 | Round 1 (v0.1.38 baseline and candidates) | ctl, pod, dock about 2.2–2.75 h each; pod2–pod4 about 0.5 h each | Peak of 6 hosts | About $0.25 (pending bill $0.36) |
 | Round 2 (panel move, offline, backups, PITR, #112) | 4 hosts | 2026-11-23 13:14–19:36 UTC, about 6.4 h | About $0.69 (at most about $0.76 billed by whole hours) |
 
-Every host was vc2-2c-4gb at $0.027 per hour.
+Every host was vc2-2c-4gb at $0.027 per hour. The round 3 and 4 hosts were kept for hands-on testing after the rounds; their cost will be added once they are deleted.
 
 ## Release
 

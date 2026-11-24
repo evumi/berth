@@ -3,6 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tansta
 import { ArrowUp, Download, Ellipsis, Eye, File, Folder, FolderPlus, Globe, HardDrive, LockKeyhole, Plus, Power, RefreshCw, Search, Trash2, Upload } from 'lucide-react'
 import { qk } from '@/lib/queries'
 import { canPreviewObject, parentPrefix, prefixBreadcrumbs, storageApi, storageKey, type StorageBucket, type StorageContext, type StorageObject, type StorageSetup, type StorageView } from '@/lib/storage'
+import { storagePollMs } from '@/lib/storage-cluster'
 import { fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { toastError } from './shell'
@@ -11,6 +12,8 @@ import { CapabilityViews } from './capability-views'
 import { ConfirmDialog } from './confirm'
 import { CreateStorageFolder, UploadObjects } from './storage-upload'
 import { StorageConnections, StorageDocs, StorageReplicas, StorageSettings } from './storage-settings'
+import { StorageCluster } from './storage-cluster'
+import { StorageEdgeHosts } from './storage-edge'
 import { StorageEndpointDomains } from './storage-domains'
 import { Button, Spinner } from './ui/button'
 import { Card } from './ui/card'
@@ -40,10 +43,10 @@ export function useStorageRefresh(ctx: StorageContext) {
   }
 }
 
-export function StorageManager({ ctx, canWrite }: StorageProps) {
+export function StorageManager({ ctx, canWrite, isOwner = false }: StorageProps & { isOwner?: boolean }) {
   const t = useT()
   const refresh = useStorageRefresh(ctx)
-  const data = useQuery({ queryKey: [...storageKey(ctx), 'view'], queryFn: () => storageApi.view(ctx), retry: false, refetchInterval: (q) => q.state.data?.status === 'provisioning' ? 2_000 : 15_000 })
+  const data = useQuery({ queryKey: [...storageKey(ctx), 'view'], queryFn: () => storageApi.view(ctx), retry: false, refetchInterval: (q) => storagePollMs(q.state.data) })
   const [bucketID, setBucketID] = React.useState('')
   const [tab, setTab] = React.useState<'files' | 'connect' | 'settings' | 'replicas' | 'docs'>('files')
   const [creating, setCreating] = React.useState(false)
@@ -59,7 +62,7 @@ export function StorageManager({ ctx, canWrite }: StorageProps) {
     {!canWrite && <Callout>{t.storage.readonly}</Callout>}
     <section aria-labelledby="storage-instance" className="flex min-w-0 flex-col gap-3 rounded-xl border border-border-light bg-fill-weak p-4 max-sm:p-3">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
           <HardDrive aria-hidden className="size-4 shrink-0 text-description" />
           <h2 id="storage-instance" className="text-md font-medium text-title">VaultS3</h2>
           <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-sm text-description"><Dot tone={statusTone} pulse={view.status === 'provisioning'} />{t.storage.status[view.status]}</span>
@@ -85,8 +88,10 @@ export function StorageManager({ ctx, canWrite }: StorageProps) {
         <code className="min-w-0 flex-1 truncate font-mono text-sm text-title" title={view.endpoint}>{view.endpoint}</code>
         <CopyButton value={view.endpoint} />
       </div>}
-      {!view.enabled || view.status === 'failed' ? <StorageSetupForm ctx={ctx} view={view} canWrite={canWrite} /> : view.status === 'provisioning' ? <Callout action={<Spinner />}>{t.storage.provisionHint}</Callout> : <p className="font-desc text-sm text-description">{t.storage.endpointHint}</p>}
+      {(!view.enabled || view.status === 'failed') && !view.cluster ? <StorageSetupForm ctx={ctx} view={view} canWrite={canWrite} /> : view.status === 'provisioning' ? <Callout action={<Spinner />}>{t.storage.provisionHint}</Callout> : <p className="font-desc text-sm text-description">{t.storage.endpointHint}</p>}
     </section>
+    <StorageCluster ctx={ctx} view={view} canWrite={canWrite} isOwner={isOwner} />
+    {view.enabled && !!view.edge_hosts?.length && <StorageEdgeHosts hosts={view.edge_hosts} />}
     {view.enabled && view.status === 'ready' && <section aria-labelledby="storage-bucket-label" className="flex min-w-0 flex-col gap-4">
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2" data-testid="bucket-toolbar">
         <label id="storage-bucket-label" htmlFor="storage-bucket" className="shrink-0 text-md font-medium text-title">{t.storage.bucket}</label>

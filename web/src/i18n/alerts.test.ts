@@ -15,6 +15,15 @@ describe.each([['zh', zh], ['en', en]] as const)('%s alert text', (_, t) => {
   it('labels every notification event, including the alert events', () => {
     for (const e of NOTIFY_EVENTS) expect(t.notify.events[e], e).toBeTruthy()
   })
+  it('words the last value of every storage incident', () => {
+    const v = t.alerts.incidents.value
+    expect(v.storage_member_offline).toBeTruthy()
+    expect(v.storage_no_leader).toBeTruthy()
+    expect(v.storage_no_quorum(1, 2)).toContain('2')
+    expect(v.storage_repair(4)).toContain('4')
+    expect(v.storage_disk('6.2', '10')).toContain('6.2')
+    expect(v.storage_amplification('5.8')).toContain('5.8')
+  })
   it('labels the alert and monitor audit actions', () => {
     for (const a of ['alerts.rule_create', 'alerts.rule_update', 'alerts.rule_delete', 'uptime.monitor_create', 'uptime.monitor_update', 'uptime.monitor_delete'])
       expect((t.audit.actions as Record<string, string>)[a], a).toBeTruthy()

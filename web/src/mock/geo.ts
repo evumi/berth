@@ -13,14 +13,17 @@ export function installGeoMock(
     new Response(JSON.stringify(body), {
       headers: { 'Content-Type': 'application/json' },
     })
-  let settings: GeoSettings = { enabled: false, default_node: '', rules: [] },
+  let settings: GeoSettings = { enabled: false, default_node: '', rules: [], city: false },
     since = 0
   const policies = new Map<string, ServiceGeo>()
   // ?geo=failed → the first ingress node's download/verify fails; ?geo=agent_too_old → it
   // cannot apply geo routing at all; ?geo=error → routes are not yet confirmed fleet-wide.
   const failMode = flag('geo', 'ok')
   const view = (): GeoView => {
+    // Nodes load a database for geographic routing or for the city headers.
+    const wantsDatabase = settings.enabled || settings.city
     const preparing = settings.enabled && Date.now() - since < 1500
+    const loading = wantsDatabase && Date.now() - since < 1500
     const broken = settings.enabled && !preparing && (failMode === 'failed' || failMode === 'agent_too_old')
     const ingress = nodes.filter((n) => n.ingress)
     return {
@@ -39,13 +42,16 @@ export function installGeoMock(
           region: n.region ?? '',
           state: nodeBroken
             ? failMode
-            : settings.enabled
-              ? preparing
+            : wantsDatabase
+              ? loading
                 ? 'downloading'
                 : 'ready'
               : 'disabled',
-          version: settings.enabled ? 'dbip-country-lite-2026-11' : '',
-          bytes: settings.enabled && !preparing && !nodeBroken ? 8515063 : 0,
+          version: wantsDatabase ? 'dbip-country-lite-2026-11' : '',
+          // City Lite is about 130 MB unpacked; the country database about 8 MB.
+          bytes: wantsDatabase && !loading && !nodeBroken ? (settings.city ? 136314880 : 8515063) : 0,
+          database: wantsDatabase && !loading && !nodeBroken ? (settings.city ? 'dbip-city-lite-2026-12' : 'dbip-country-lite-2026-12') : undefined,
+          city: wantsDatabase && !loading && !nodeBroken ? settings.city : undefined,
           error:
             nodeBroken && failMode === 'failed'
               ? 'Agent could not apply GeoIP settings; check its version, connectivity and data directory permissions'
@@ -61,6 +67,7 @@ export function installGeoMock(
     const auto = !b.default_node
     settings = {
       ...b,
+      city: b.city === true,
       default_node: auto && b.enabled ? (nodes.find((n) => n.ingress)?.id ?? '') : b.default_node,
       default_node_auto: auto,
     }

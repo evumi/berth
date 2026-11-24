@@ -18,6 +18,7 @@ type fakeAgents struct {
 	mu           sync.Mutex
 	states       map[string]core.GeoStatus
 	offline, old map[string]bool
+	oldCity      map[string]bool // agents without SetGeoIP.city
 	commands     []*agentpb.SetGeoIP
 	// fail makes Send report a command failure for that node (with failErr, when set, as the
 	// agent's own CommandResult.Error); sendCalls counts attempts actually made per node.
@@ -31,7 +32,7 @@ type fakeAgents struct {
 
 func (f *fakeAgents) Connected(n string) bool { return !f.offline[n] }
 func (f *fakeAgents) Capabilities(n string) agentsrv.Capabilities {
-	return agentsrv.Capabilities{GeoRouting: !f.old[n]}
+	return agentsrv.Capabilities{GeoRouting: !f.old[n], GeoCity: !f.oldCity[n]}
 }
 func (f *fakeAgents) GeoStatus(n string) ([]byte, bool) {
 	s, ok := f.states[n]

@@ -144,6 +144,21 @@ func TestCrossTenant(t *testing.T) {
 
 		"WAFSettings":    func(t *testing.T) { _, e := sb.WAFSettings(ctx, a.project.ID); notFound(t, e) },
 		"PutWAFSettings": func(t *testing.T) { notFound(t, sb.PutWAFSettings(ctx, a.project.ID, core.DefaultWAFSettings())) },
+		"UpdateWAFSettings": func(t *testing.T) {
+			// B's store must neither read nor write A's project, and fn must never run.
+			ran := false
+			_, e := sb.UpdateWAFSettings(ctx, a.project.ID, func(*core.WAFSettings) error { ran = true; return nil })
+			notFound(t, e)
+			if ran {
+				t.Fatal("fn ran for another organization's project")
+			}
+			// A's own update works and survives B's attempt.
+			v, e := db.Org(a.org.ID).UpdateWAFSettings(ctx, a.project.ID, func(s *core.WAFSettings) error { s.APICompat = true; return nil })
+			must(t, e)
+			if !v.APICompat {
+				t.Fatal("update lost")
+			}
+		},
 		"WAFEvents": func(t *testing.T) {
 			_, e := sb.WAFEvents(ctx, core.WAFEventFilter{ProjectID: a.project.ID})
 			notFound(t, e)

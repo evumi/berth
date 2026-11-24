@@ -145,7 +145,7 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 		return nil
 	}
 	target, best, promoted, streaming := -1, uint64(0), -1, false
-	targetIn := false
+	targetRank := 0
 	for _, m := range ms {
 		i := inst[m.Ordinal]
 		if m.Role == core.DBPrimary || i == nil || i.NodeID == offline || !o.connected(i.NodeID) {
@@ -170,8 +170,8 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 			continue
 		}
 		pos, _ := strconv.ParseUint(st.GetPosition(), 10, 64)
-		if in := o.nodeInRegions(ctx, k.svc, i.NodeID); target < 0 || betterPromotion(in, pos, targetIn, best) {
-			target, best, targetIn = m.Ordinal, pos, in
+		if rank := o.promotionRank(ctx, k.svc, i.NodeID); target < 0 || betterPromotion(rank, pos, targetRank, best) {
+			target, best, targetRank = m.Ordinal, pos, rank
 		}
 	}
 	if streaming {
@@ -186,7 +186,7 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 		return errFailoverPending
 	}
 	if promoted >= 0 {
-		target, targetIn = promoted, o.nodeInRegions(ctx, k.svc, inst[promoted].NodeID)
+		target, targetRank = promoted, o.promotionRank(ctx, k.svc, inst[promoted].NodeID)
 	}
 	if target < 0 {
 		return errors.New("no replica on a connected node answers")
@@ -221,7 +221,7 @@ func (o *Orchestrator) promoteRedis(ctx context.Context, k redisTarget, offline 
 		cancel()
 	}
 	o.log.Warn("redis failover: promoted a replica", "service", k.svc.ID, "environment", k.env, "member", target, "offline_node", offline)
-	if !targetIn {
+	if targetRank == 0 {
 		o.log.Warn("redis failover: the most advanced replica is outside the deployment regions, so the primary is too; the next deployment switches it over into them",
 			"service", k.svc.ID, "environment", k.env, "member", target, "regions", k.svc.DeploymentRegions)
 	}

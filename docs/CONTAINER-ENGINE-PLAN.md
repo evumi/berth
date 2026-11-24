@@ -1,6 +1,6 @@
 # Container engine plan: Docker and Podman side by side
 
-Status: **the opt-in Podman engine is built for nodes; migration, the forwarder's DNS and the
+Status: **the opt-in Podman engine is built for nodes, with the agent forwarder; migration and the
 control node are not** (issue #109). This page makes option B of
 `CONTAINER-RUNTIME-EVALUATION.md` concrete: section 2 describes what is in the tree, section 3
 where that departs from the first draft of this plan and why, section 4 what is left.
@@ -44,7 +44,7 @@ that differ between the engines, and the rest of the agent asks it instead of as
 |---|---|---|
 | **Firewall hook** (`Kind.FirewallHook`, `eastwest/iptables.go`) | `filter` table, jumps from `DOCKER-USER` | The forwarded-traffic chains live in the `mangle` table and are jumped to from its `FORWARD`, which runs before every filter chain and which netavark does not use. A drop there holds whichever table netavark writes its accepts to. The INPUT chains stay in `filter` |
 | **Isolation between bridge networks** | Docker's own isolation chains | netavark's: Podman 6 requires netavark 2, which isolates every bridge network from every other unless a network opts out. Berth's rules do not repeat it, which is what sets the minimum version (§2.3) |
-| **DNS** | Embedded resolver at `127.0.0.11` answers aliases and forwards the rest to the agent forwarder's DNS on `<gateway>:53` | aardvark-dns on the bridge gateway answers aliases. It owns `<gateway>:53`, so the **agent forwarder is off** on Podman nodes and east-west traffic uses the HAProxy env proxies (`forwarder.go`) |
+| **DNS** | Embedded resolver at `127.0.0.11` answers aliases and forwards the rest to the agent forwarder's DNS on `<gateway>:53` | aardvark-dns on the bridge gateway answers aliases. It owns `<gateway>:53`, so the agent's DNS listens on **a virtual IP per network** on `berth-vip` instead, and containers get that address as their `--dns` server: aardvark-dns forwards what it does not know there from the host (`eastwest.Forward.EngineDNS`, ARCHITECTURE §11 "Podman nodes"). The forwarder runs on Podman nodes like on Docker ones; when it cannot start the node keeps HAProxy env proxies and still serves database ingress listeners through the dataplane (`newIngressDataplane`) |
 | **Logs** (`Kind.LogConfig`, `docker/logretention.go`) | `json-file`, `max-size` split over `max-file` files | `k8s-file` with the whole budget as `max-size` (conmon keeps one file); retention empties `ctr.log` in place |
 | **Runtime registry** (`engine/podmanconf.go`, `dockerconf`) | `daemon.json` `runtimes.runsc` with `--network=host`; detected through `/info` | A Berth-owned drop-in per runtime, `/etc/containers/containers.conf.d/50-berth-runtime-<name>.conf`. `runsc` counts as available only when that drop-in exists and the binary the service reports is there: Podman's `/info` lists runtimes that are not installed |
 | **Registry trust** (`Kind.CertsDir`) | `/etc/docker/certs.d` | `/etc/containers/certs.d` |
@@ -104,9 +104,11 @@ from the unit and removes the `mangle` chains and the drop-in.
 - `.github/workflows/podman.yml` pins one Podman release (`PODMAN_IMAGE`, 6.2.0 today). It
   runs the two-node isolation suites and the external allowlist suites on Docker nodes and on
   Podman nodes, and the runtime, logs, events, stats, exec, Traefik ingress and
-  Dockerfile-build suites against a Podman service with per-container cgroups. A skipped suite fails the job. The Podman jobs
-  need a kernel with the nftables `fib` expression, which netavark uses to publish ports, so
-  they run on `ubuntu-24.04`; the Blacksmith runner kernel is built without it.
+  Dockerfile-build suites against a Podman service with per-container cgroups. A skipped suite fails the job. All jobs run on
+  Blacksmith. Its runner kernel has the nftables `fib` expression for the `ip` and `ip6`
+  families but not for `inet`, where netavark keeps its published-port rules, so the Podman
+  nodes run a CI image (`.github/podman-node`) whose `nft` shim marks local-destination packets
+  in `ip`/`ip6` tables and turns netavark's `fib daddr type local` into a test of that mark.
 - Locally: the docker-tagged suites take `BERTH_TEST_NODE_ENGINE=podman` (fake nodes run
   `BERTH_TEST_PODMAN_IMAGE`) or `BERTH_CONTAINER_ENGINE=podman` with `BERTH_ENGINE_SOCKET`.
 - Unit tests cover the engine package, the mangle hook, the log translation and the
@@ -121,7 +123,7 @@ Podman. Running it changed these:
 |---|---|---|
 | A thin libpod REST client next to the moby client | Compat API only | Everything the preflight needs is in the compat `/version` and `/info`; no second client to keep in step |
 | Jumps at position 1 of `filter` `FORWARD`, re-asserted after reloads | `mangle` `FORWARD` | netavark's accepts are in `filter` (or its own nftables table); a position in the same chain can be lost, an earlier table cannot be bypassed |
-| DNS off on Berth networks, the forwarder's DNS answers every name | aardvark-dns kept, forwarder off | The compat API cannot create a network with DNS off, and the forwarder's DNS does not answer aliases yet. Phase 3b below |
+| DNS off on Berth networks, the forwarder's DNS answers every name | aardvark-dns kept; the forwarder's DNS behind it on a virtual IP per network | The compat API cannot create a network with DNS off. aardvark-dns forwards unknown names to the container's `--dns` servers, so the forwarder needs neither the gateway's port 53 nor the aliases |
 | Minimum Podman 5.0 | 6.0 | §2.3 |
 | One drop-in `50-berth.conf`; detection through libpod `/info` plus a start probe | One drop-in per runtime; detection through compat `/info`, the drop-in and the binary | A drop-in per runtime is removed without parsing; the installer's smoke test is the start probe |
 | `Hello.oci_runtime` | Not added | Nothing reads it; `runsc` already reports whether tenants are sandboxed |
@@ -132,7 +134,6 @@ Podman. Running it changed these:
 
 | # | Phase | Owner | Exit criterion |
 |---|---|---|---|
-| 3b | **Forwarder on Podman.** The forwarder's DNS answers same-environment aliases itself and stops depending on `<gateway>:53` being free, or aardvark-dns forwards to it | agent-runtime | Aliases, VIP names and external names resolve on a Podman node; cross-environment names do not |
 | 4b | **A real host.** Everything so far ran against Podman in a container. Install with `--engine podman` on a host and check: unit ordering, containers after a reboot (`podman-restart.service` starts `always` and `unless-stopped`, not the service containers' `on-failure`), SELinux enforcing (Traefik's dynamic directory is mounted with `z` for it, which has not run on an enforcing host), `runsc` end to end. A first real-host run (Fedora, enforcing SELinux, Podman 6.2) found and fixed the buildkitd SELinux type, the compat API ignoring the runtime (now the runsc API service, §2.5), and recovery after a reboot; more hosts remain to be tried | agent-runtime, installer | A fresh node joins, serves, and comes back after a reboot |
 | 4c | **Install dialog.** The web node-install dialog offers the engine; `docker_iptables_off` and the "Restarting Docker" hints get engine-neutral text | web | |
 | 5 | **Migration and rollback.** Refuse to start while the other engine still holds `berth.managed` containers; volume transfer between engines (reuse `volcopy`), image re-pull, firewall hand-over | agent-runtime, orchestrator | A volume-pinned service survives Docker → Podman → Docker on one node with data and ownership intact |
@@ -158,8 +159,9 @@ the normal deploy flow.
 Settled by what was built; listed so the issue can be updated.
 
 1. **Buildah and rootless are out.** This departs from the issue text; the reasons are in §1.
-2. **DNS on Podman:** aardvark-dns stays for now and the forwarder is off; the forwarder's own
-   alias answers are phase 3b.
+2. **DNS on Podman:** aardvark-dns stays the containers' resolver; the forwarder's DNS listens on a
+   virtual IP per network and aardvark-dns forwards to it (the former phase 3b). Its checks on a
+   real Fedora host (runsc and SELinux included) are part of 4b.
 3. **Minimum Podman version:** 6.0. Tested release: the one pinned in
    `.github/workflows/podman.yml`.
 4. **netavark firewall drivers:** netavark 2 has no iptables driver. Berth's drops sit in

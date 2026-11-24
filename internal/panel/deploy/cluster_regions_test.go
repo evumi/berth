@@ -309,37 +309,6 @@ func TestClusterRegionsFailureBeforeSwitchoverKeepsOutsidePrimary(t *testing.T) 
 	}
 }
 
-// Engines whose members cannot move by replication fail before any change.
-func TestClusterRegionsUnmovableEnginesFailEarly(t *testing.T) {
-	for _, kind := range []string{"mongodb", "libsql"} {
-		t.Run(kind, func(t *testing.T) {
-			e := newTestEnv(t, 4)
-			labelNodes(t, e, map[string]string{"node1": "hk", "node2": "hk", "node3": "hk", "node4": "us-west"})
-			if kind == "mongodb" {
-				mongoCluster(e, "svc_x", 3)
-			} else {
-				d2Cluster(t, e, "svc_x", 3)
-			}
-			setDeployRegions(t, e, "svc_x", 0, "hk")
-			e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
-			e.settle()
-			before := memberNodes(e, "svc_x")
-			e.agents.reset()
-			setDeployRegions(t, e, "svc_x", 0, "us-west")
-			d := e.wait(e.queue("svc_x", nil).ID, core.DeployFailed)
-			if !strings.Contains(d.Error, "data migration required") || !strings.Contains(d.Error, "cannot move its members by replication") {
-				t.Fatalf("error %q", d.Error)
-			}
-			if k := len(e.agents.cmds("run")) + len(e.agents.cmds("stop")); k != 0 {
-				t.Fatalf("%d container change(s)", k)
-			}
-			if after := memberNodes(e, "svc_x"); len(after) != 3 || after[0] != before[0] || after[1] != before[1] || after[2] != before[2] {
-				t.Fatalf("members changed: %v -> %v", before, after)
-			}
-		})
-	}
-}
-
 // An external-access port pinned outside the regions is a conflict, not a stopped database.
 func TestClusterRegionsExternalPinOutsideFails(t *testing.T) {
 	e := newTestEnv(t, 2)
@@ -531,9 +500,10 @@ func TestRedisFailoverPrefersAdvancedReplica(t *testing.T) {
 }
 
 func TestBetterPromotion(t *testing.T) {
-	if betterPromotion(true, 1, false, 9) || !betterPromotion(false, 9, true, 1) || !betterPromotion(true, 5, true, 4) || betterPromotion(false, 4, false, 5) ||
-		!betterPromotion(true, 5, false, 5) || betterPromotion(false, 5, true, 5) || betterPromotion(true, 5, true, 5) {
-		t.Fatal("the most advanced first, then in-region")
+	if betterPromotion(1, 1, 0, 9) || !betterPromotion(0, 9, 1, 1) || !betterPromotion(1, 5, 1, 4) || betterPromotion(0, 4, 0, 5) ||
+		!betterPromotion(1, 5, 0, 5) || betterPromotion(0, 5, 1, 5) || betterPromotion(1, 5, 1, 5) ||
+		!betterPromotion(2, 5, 1, 5) || betterPromotion(1, 5, 2, 5) || betterPromotion(2, 4, 0, 5) {
+		t.Fatal("the most advanced first, then the preferred region, then any deployment region")
 	}
 }
 

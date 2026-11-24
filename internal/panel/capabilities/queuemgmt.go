@@ -40,22 +40,44 @@ func invalidField(field, msg string) *Error {
 
 // QueueView is a queue as the API shows it.
 type QueueView struct {
-	BindingServiceIDs   []string        `json:"binding_service_ids"`
-	Name                string          `json:"name"`
-	Mode                string          `json:"mode"`
-	ConsumerServiceID   string          `json:"consumer_service_id"`
-	ConsumerServiceName string          `json:"consumer_service_name"`
-	Path                string          `json:"path"`
-	MaxBatchSize        int             `json:"max_batch_size"`
-	MaxBatchTimeout     int             `json:"max_batch_timeout"`
-	Concurrency         int             `json:"concurrency"`
-	MaxAttempts         int             `json:"max_attempts"`
-	TimeoutSeconds      int             `json:"timeout_seconds"`
-	RetentionSeconds    int             `json:"retention_seconds"`
-	CreatedAt           time.Time       `json:"created_at"`
-	UpdatedAt           time.Time       `json:"updated_at"`
-	Stats               *queues.Stats   `json:"stats"`
-	Series              []queues.Minute `json:"series,omitempty"`
+	BindingServiceIDs   []string `json:"binding_service_ids"`
+	Name                string   `json:"name"`
+	Mode                string   `json:"mode"`
+	ConsumerServiceID   string   `json:"consumer_service_id"`
+	ConsumerServiceName string   `json:"consumer_service_name"`
+	Path                string   `json:"path"`
+	MaxBatchSize        int      `json:"max_batch_size"`
+	MaxBatchTimeout     int      `json:"max_batch_timeout"`
+	Concurrency         int      `json:"concurrency"`
+	MaxAttempts         int      `json:"max_attempts"`
+	TimeoutSeconds      int      `json:"timeout_seconds"`
+	RetentionSeconds    int      `json:"retention_seconds"`
+	// RouteToConsumers: a send without region from a node whose own cell has no consumer of this
+	// queue goes to the nearest cell that has one (regional projects; moves data across regions).
+	RouteToConsumers bool            `json:"route_to_consumers"`
+	CreatedAt        time.Time       `json:"created_at"`
+	UpdatedAt        time.Time       `json:"updated_at"`
+	Stats            *queues.Stats   `json:"stats"`
+	Series           []queues.Minute `json:"series,omitempty"`
+	// Region is the cell Stats are of (?region=; the home cell by default). Empty while the KV
+	// store is a single Valkey whose region is unknown. Cells lists every cell of a regional
+	// project, each with its own stats, and Warnings what a push queue needs that a cell lacks.
+	Region   string          `json:"region,omitempty"`
+	Cells    []QueueCellView `json:"cells,omitempty"`
+	Warnings []string        `json:"warnings,omitempty"`
+}
+
+// QueueCellView is one cell's share of a queue of a regional project: messages sent to a region
+// wait in its cell, and only consumers running in that cell's region receive them.
+type QueueCellView struct {
+	Region string `json:"region"`
+	Home   bool   `json:"home"`
+	Status string `json:"status"` // the cell's: provisioning | ready | failed | deleting
+	// Stats is nil while the cell is not ready or did not answer.
+	Stats *queues.Stats `json:"stats"`
+	// HasConsumer says whether an instance of the push queue's consumer runs on a node that uses
+	// this cell (null for a pull queue, which has no consumer to place).
+	HasConsumer *bool `json:"has_consumer"`
 }
 
 // QueueInput creates or changes a queue; nil fields keep their value (or the default).
@@ -71,6 +93,7 @@ type QueueInput struct {
 	MaxAttempts       *int      `json:"max_attempts"`
 	TimeoutSeconds    *int      `json:"timeout_seconds"`
 	RetentionSeconds  *int      `json:"retention_seconds"`
+	RouteToConsumers  *bool     `json:"route_to_consumers"`
 }
 
 // scope is an environment of the project with the capability on.
@@ -106,8 +129,16 @@ func (m *Manager) scope(ctx context.Context, orgID, projectID, envID, capability
 	return &scope{os: os, env: env, caps: caps, namespace: namespace}, nil
 }
 
-// valkey is the project's running Valkey (ErrNotReady otherwise).
+// valkey is the project's running Valkey, its home cell (ErrNotReady otherwise): queue
+// management and the alarms live there until the queue semantics follow the regions.
 func (m *Manager) valkey(ctx context.Context, sc *scope) (adminExec, error) {
+	return m.valkeyIn(ctx, sc, "")
+}
+
+// valkeyIn is the running Valkey cell in region ("" or the home region: the home cell). The
+// commands run as admin on that cell's primary, in the environment's namespace. A preview with
+// its own user exists in the home cell only.
+func (m *Manager) valkeyIn(ctx context.Context, sc *scope, region string) (adminExec, error) {
 	pv, err := sc.os.ProjectValkey(ctx, sc.env.ProjectID)
 	if errors.Is(err, core.ErrNotFound) {
 		return adminExec{}, ErrNotReady
@@ -115,10 +146,18 @@ func (m *Manager) valkey(ctx context.Context, sc *scope) (adminExec, error) {
 	if err != nil {
 		return adminExec{}, err
 	}
-	if pv.Status != store.ValkeyReady {
+	c, err := m.cellOf(ctx, sc.os, pv, region)
+	if err != nil {
+		return adminExec{}, err
+	}
+	if !c.Home && sc.env.Kind == core.EnvPreview {
+		return adminExec{}, &Error{Status: http.StatusUnprocessableEntity, Code: "invalid", Field: "region",
+			Message: "a preview environment uses the home region's KV store only"}
+	}
+	if c.Status != store.ValkeyReady {
 		return adminExec{}, ErrNotReady
 	}
-	t, err := m.target(ctx, sc.os, pv)
+	t, err := m.target(ctx, sc.os, c.ProjectValkey)
 	if err != nil {
 		return adminExec{}, err
 	}
@@ -159,12 +198,18 @@ func (m *Manager) serviceNames(ctx context.Context, sc *scope) map[string]string
 func view(q *store.Queue, names map[string]string) *QueueView {
 	return &QueueView{BindingServiceIDs: q.BindingServiceIDs, Name: q.Name, Mode: q.Mode, ConsumerServiceID: q.ConsumerServiceID, ConsumerServiceName: names[q.ConsumerServiceID],
 		Path: q.Path, MaxBatchSize: q.MaxBatchSize, MaxBatchTimeout: q.MaxBatchTimeout, Concurrency: q.Concurrency,
-		MaxAttempts: q.MaxAttempts, TimeoutSeconds: q.TimeoutSeconds, RetentionSeconds: q.RetentionSeconds,
+		MaxAttempts: q.MaxAttempts, TimeoutSeconds: q.TimeoutSeconds, RetentionSeconds: q.RetentionSeconds, RouteToConsumers: q.RouteToConsumers,
 		CreatedAt: q.CreatedAt, UpdatedAt: q.UpdatedAt}
 }
 
 // Queues lists the environment's queues with their stats (null while the Valkey is not ready).
 func (m *Manager) Queues(ctx context.Context, orgID, projectID, envID string) ([]QueueView, error) {
+	return m.QueuesIn(ctx, orgID, projectID, envID, "")
+}
+
+// QueuesIn is Queues with the stats of the cell in region ("" or the home region: the home
+// cell); a regional project's queues also carry every cell's stats.
+func (m *Manager) QueuesIn(ctx context.Context, orgID, projectID, envID, region string) ([]QueueView, error) {
 	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
 	if err != nil {
 		return nil, err
@@ -174,7 +219,11 @@ func (m *Manager) Queues(ctx context.Context, orgID, projectID, envID string) ([
 		return nil, err
 	}
 	names := m.serviceNames(ctx, sc)
-	ex, vkErr := m.valkey(ctx, sc)
+	ex, vkErr := m.valkeyIn(ctx, sc, region)
+	if vkErr != nil && region != "" && !errors.Is(vkErr, ErrNotReady) {
+		return nil, vkErr // no such cell
+	}
+	cells := m.cellSet(ctx, sc)
 	out := []QueueView{}
 	now := m.now()
 	for i := range defs {
@@ -182,11 +231,13 @@ func (m *Manager) Queues(ctx context.Context, orgID, projectID, envID string) ([
 			continue
 		}
 		v := view(&defs[i], names)
+		v.Region = cells.regionOf(region)
 		if vkErr == nil {
 			if st, _, err := queues.ReadStats(ctx, ex, sc.def(&defs[i]), now); err == nil {
 				v.Stats = st
 			}
 		}
+		v.Cells, v.Warnings = cells.views(ctx, m, sc, &defs[i], now)
 		out = append(out, *v)
 	}
 	return out, nil
@@ -205,6 +256,11 @@ func (m *Manager) loadQueue(ctx context.Context, sc *scope, name string) (*store
 
 // Queue returns one queue with its stats and the last hour per minute.
 func (m *Manager) Queue(ctx context.Context, orgID, projectID, envID, name string) (*QueueView, error) {
+	return m.QueueIn(ctx, orgID, projectID, envID, name, "")
+}
+
+// QueueIn is Queue for the cell in region ("" or the home region: the home cell).
+func (m *Manager) QueueIn(ctx context.Context, orgID, projectID, envID, name, region string) (*QueueView, error) {
 	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
 	if err != nil {
 		return nil, err
@@ -214,11 +270,18 @@ func (m *Manager) Queue(ctx context.Context, orgID, projectID, envID, name strin
 		return nil, err
 	}
 	v := view(q, m.serviceNames(ctx, sc))
-	if ex, err := m.valkey(ctx, sc); err == nil {
+	ex, err := m.valkeyIn(ctx, sc, region)
+	if err != nil && region != "" && !errors.Is(err, ErrNotReady) {
+		return nil, err
+	}
+	cells := m.cellSet(ctx, sc)
+	v.Region = cells.regionOf(region)
+	if err == nil {
 		if st, series, err := queues.ReadStats(ctx, ex, sc.def(q), m.now()); err == nil {
 			v.Stats, v.Series = st, series
 		}
 	}
+	v.Cells, v.Warnings = cells.views(ctx, m, sc, q, m.now())
 	return v, nil
 }
 
@@ -240,6 +303,9 @@ func applyInput(q *store.Queue, in QueueInput) error {
 	}
 	if in.Path != nil {
 		q.Path = *in.Path
+	}
+	if in.RouteToConsumers != nil {
+		q.RouteToConsumers = *in.RouteToConsumers
 	}
 	set := func(dst *int, v *int, field string, lo, hi int) error {
 		if v == nil {
@@ -360,7 +426,8 @@ func (m *Manager) UpdateQueue(ctx context.Context, orgID, projectID, envID, name
 	}{{"mode", cur.Mode, next.Mode}, {"consumer_service_id", cur.ConsumerServiceID, next.ConsumerServiceID}, {"path", cur.Path, next.Path},
 		{"max_batch_size", cur.MaxBatchSize, next.MaxBatchSize}, {"max_batch_timeout", cur.MaxBatchTimeout, next.MaxBatchTimeout},
 		{"concurrency", cur.Concurrency, next.Concurrency}, {"max_attempts", cur.MaxAttempts, next.MaxAttempts},
-		{"timeout_seconds", cur.TimeoutSeconds, next.TimeoutSeconds}, {"retention_seconds", cur.RetentionSeconds, next.RetentionSeconds}} {
+		{"timeout_seconds", cur.TimeoutSeconds, next.TimeoutSeconds}, {"retention_seconds", cur.RetentionSeconds, next.RetentionSeconds},
+		{"route_to_consumers", cur.RouteToConsumers, next.RouteToConsumers}} {
 		if f.a != f.b {
 			changed = append(changed, f.name)
 		}
@@ -391,9 +458,11 @@ func (m *Manager) DeleteQueue(ctx context.Context, orgID, projectID, envID, name
 		return err
 	}
 	m.envChanged(orgID, sc.env.ID)
-	if ex, err := m.valkey(ctx, sc); err == nil {
-		if err := queues.DeleteData(ctx, ex, sc.def(q)); err != nil {
-			m.log().Warn("delete queue data", "environment", sc.env.ID, "queue", q.Name, "err", err)
+	for _, region := range m.cellSet(ctx, sc).deleteRegions() {
+		if ex, err := m.valkeyIn(ctx, sc, region); err == nil {
+			if err := queues.DeleteData(ctx, ex, sc.def(q)); err != nil {
+				m.log().Warn("delete queue data", "environment", sc.env.ID, "queue", q.Name, "region", region, "err", err)
+			}
 		}
 	}
 	return nil
@@ -403,10 +472,18 @@ func (m *Manager) DeleteQueue(ctx context.Context, orgID, projectID, envID, name
 type SendResult struct {
 	ID           string `json:"id"`
 	Deduplicated bool   `json:"deduplicated"`
+	// Region is the cell the message went to (a regional project only).
+	Region string `json:"region,omitempty"`
 }
 
 // SendMessage stores a message as an app would (a member's test message).
 func (m *Manager) SendMessage(ctx context.Context, orgID, projectID, envID, name string, in queues.MessageInput) (*SendResult, error) {
+	return m.SendMessageIn(ctx, orgID, projectID, envID, name, "", in)
+}
+
+// SendMessageIn sends the test message to the cell in region ("" or the home region: the home
+// cell). Dedup, the daily limit and the memory limit are the cell's own.
+func (m *Manager) SendMessageIn(ctx context.Context, orgID, projectID, envID, name, region string, in queues.MessageInput) (*SendResult, error) {
 	sc, err := m.scope(ctx, orgID, projectID, envID, core.CapabilityQueues)
 	if err != nil {
 		return nil, err
@@ -422,7 +499,7 @@ func (m *Manager) SendMessage(ctx context.Context, orgID, projectID, envID, name
 		}
 		return nil, invalidField(ierr.Field, ierr.Msg)
 	}
-	ex, err := m.valkey(ctx, sc)
+	ex, err := m.valkeyIn(ctx, sc, region)
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +517,7 @@ func (m *Manager) SendMessage(ctx context.Context, orgID, projectID, envID, name
 	if err != nil {
 		return nil, engineErr(err)
 	}
-	return &SendResult{ID: got, Deduplicated: dup}, nil
+	return &SendResult{ID: got, Deduplicated: dup, Region: m.cellSet(ctx, sc).regionOf(region)}, nil
 }
 
 func (m *Manager) aad(sc *scope, queue, id string) queues.AAD {
@@ -475,6 +552,11 @@ func info(in *queues.Info) MessageView {
 
 // queueOf loads the queue (or the alarm queue) of a scope for the data routes.
 func (m *Manager) queueOf(ctx context.Context, orgID, projectID, envID, name string) (*scope, *store.Queue, adminExec, error) {
+	return m.queueOfIn(ctx, orgID, projectID, envID, name, "")
+}
+
+// queueOfIn is queueOf in the cell of region; the alarm queue is always the home cell's.
+func (m *Manager) queueOfIn(ctx context.Context, orgID, projectID, envID, name, region string) (*scope, *store.Queue, adminExec, error) {
 	capName := core.CapabilityQueues
 	if name == queues.AlarmQueue {
 		capName = core.CapabilityAlarms
@@ -492,13 +574,22 @@ func (m *Manager) queueOf(ctx context.Context, orgID, projectID, envID, name str
 	if err != nil {
 		return nil, nil, adminExec{}, err
 	}
-	ex, err := m.valkey(ctx, sc)
+	if name == queues.AlarmQueue {
+		region = ""
+	}
+	ex, err := m.valkeyIn(ctx, sc, region)
 	return sc, q, ex, err
 }
 
 // Message returns a stored message with its body.
 func (m *Manager) Message(ctx context.Context, orgID, projectID, envID, name, id string) (*MessageView, error) {
-	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	return m.MessageIn(ctx, orgID, projectID, envID, name, id, "")
+}
+
+// MessageIn is Message in the cell of region ("": home). The management routes below that take
+// a region work on that cell only; the alarm queue ignores it (alarms live in the home cell).
+func (m *Manager) MessageIn(ctx context.Context, orgID, projectID, envID, name, id, region string) (*MessageView, error) {
+	sc, q, ex, err := m.queueOfIn(ctx, orgID, projectID, envID, name, region)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +615,12 @@ func (m *Manager) Message(ctx context.Context, orgID, projectID, envID, name, id
 
 // Deliveries returns the newest delivery records.
 func (m *Manager) Deliveries(ctx context.Context, orgID, projectID, envID, name string, limit int) ([]queues.Delivery, error) {
-	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	return m.DeliveriesIn(ctx, orgID, projectID, envID, name, "", limit)
+}
+
+// DeliveriesIn is Deliveries in the cell of region.
+func (m *Manager) DeliveriesIn(ctx context.Context, orgID, projectID, envID, name, region string, limit int) ([]queues.Delivery, error) {
+	sc, q, ex, err := m.queueOfIn(ctx, orgID, projectID, envID, name, region)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +632,12 @@ type DeadView = MessageView
 
 // DeadLetters lists the DLQ newest first; cursor is the previous page's next.
 func (m *Manager) DeadLetters(ctx context.Context, orgID, projectID, envID, name, cursor string, limit int) ([]DeadView, string, error) {
-	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	return m.DeadLettersIn(ctx, orgID, projectID, envID, name, "", cursor, limit)
+}
+
+// DeadLettersIn is DeadLetters in the cell of region.
+func (m *Manager) DeadLettersIn(ctx context.Context, orgID, projectID, envID, name, region, cursor string, limit int) ([]DeadView, string, error) {
+	sc, q, ex, err := m.queueOfIn(ctx, orgID, projectID, envID, name, region)
 	if err != nil {
 		return nil, "", err
 	}
@@ -597,10 +698,15 @@ func cut(s string, n int) string {
 
 // Replay puts dead-lettered messages back with their attempts reset.
 func (m *Manager) Replay(ctx context.Context, orgID, projectID, envID, name string, ids []string, all bool) (int, error) {
+	return m.ReplayIn(ctx, orgID, projectID, envID, name, "", ids, all)
+}
+
+// ReplayIn is Replay in the cell of region.
+func (m *Manager) ReplayIn(ctx context.Context, orgID, projectID, envID, name, region string, ids []string, all bool) (int, error) {
 	if err := checkIDs(ids, all); err != nil {
 		return 0, err
 	}
-	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	sc, q, ex, err := m.queueOfIn(ctx, orgID, projectID, envID, name, region)
 	if err != nil {
 		return 0, err
 	}
@@ -620,10 +726,15 @@ func (m *Manager) Replay(ctx context.Context, orgID, projectID, envID, name stri
 
 // Purge deletes dead-lettered messages.
 func (m *Manager) Purge(ctx context.Context, orgID, projectID, envID, name string, ids []string, all bool) (int, error) {
+	return m.PurgeIn(ctx, orgID, projectID, envID, name, "", ids, all)
+}
+
+// PurgeIn is Purge in the cell of region.
+func (m *Manager) PurgeIn(ctx context.Context, orgID, projectID, envID, name, region string, ids []string, all bool) (int, error) {
 	if err := checkIDs(ids, all); err != nil {
 		return 0, err
 	}
-	sc, q, ex, err := m.queueOf(ctx, orgID, projectID, envID, name)
+	sc, q, ex, err := m.queueOfIn(ctx, orgID, projectID, envID, name, region)
 	if err != nil {
 		return 0, err
 	}

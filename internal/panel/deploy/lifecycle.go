@@ -245,6 +245,8 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	// offline must stop answering as a primary before anything else reaches it.
 	o.bg.Go(func() { o.fenceRedisUntilDone(node.ID) })
 	o.bg.Go(func() { o.fenceLibSQLUntilDone(node.ID) })
+	// A PostgreSQL or MySQL primary that a forced promotion replaced must refuse writes at once.
+	o.bg.Go(func() { o.fencePromotedUntilDone(node.ID) })
 	if o.cfg.StorageReturned != nil {
 		o.bg.Go(func() { o.cfg.StorageReturned(context.WithoutCancel(ctx), node.ID) })
 	}

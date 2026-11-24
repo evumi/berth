@@ -17,7 +17,7 @@ it.each([
 
 describe('signInMethodCount', () => {
   const s = (o: Partial<AccountSecurity>): AccountSecurity => ({
-    email: 'a@x', name: 'A', password_set: true, reauth_until: null, step_up_window_seconds: 600,
+    email: 'a@x', name: 'A', password_set: true, two_factor: { enabled: false, pending: false, recovery_codes_remaining: 0, enabled_at: null }, reauth_until: null, step_up_window_seconds: 600,
     passkeys: { available: true, rp_id: 'x', items: [] }, sso: [], ...o,
   })
   const pk = { id: 'p', name: 'p', rp_id: 'x', transports: [], backup_eligible: false, backup_state: false, created_at: '' }

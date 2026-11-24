@@ -100,13 +100,26 @@ func (q *QueueClient) path(suffix string) string {
 type SendOptions struct {
 	ContentType  string // ContentJSON (default; a []byte body is sent as ContentBytes), ContentText or ContentBytes
 	DelaySeconds int    // 0–604800
-	DedupID      string // the same id on the same queue within 24 h stores nothing and returns the first id
+	DedupID      string // the same id on the same queue within 24 h in the same region stores nothing and returns the first id
+	// Region stores the message in this region's cell instead of the region this instance runs in
+	// (a project whose KV store is regional: one Valkey per region). Only the project's regions
+	// are accepted (an *Error with Code "invalid_region" otherwise). Its consumers are the ones
+	// running in that region. Empty: this instance's own region.
+	Region string
+	// Spill stores the message in the next region when this instance's own region cannot take it
+	// (its Valkey does not answer). Off by default: a spilled message leaves its region, and may
+	// be delivered twice, so consumers must be idempotent. Ignored when Region is set.
+	Spill bool
 }
 
 // SendResult is the answer to Send.
 type SendResult struct {
 	ID           string `json:"id"`
 	Deduplicated bool   `json:"deduplicated"` // the dedup id was seen within 24 h: nothing was stored
+	// Region is the region the message was stored in (regional projects only), SpilledFrom the
+	// region it should have gone to when Spill stored it elsewhere.
+	Region      string `json:"region,omitempty"`
+	SpilledFrom string `json:"spilled_from,omitempty"`
 }
 
 type wireMessage struct {
@@ -138,8 +151,13 @@ func (q *QueueClient) Send(ctx context.Context, body any, opts *SendOptions) (Se
 	if err != nil {
 		return SendResult{}, err
 	}
+	req := struct {
+		wireMessage
+		Region string `json:"region,omitempty"`
+		Spill  bool   `json:"spill,omitempty"`
+	}{m, o.Region, o.Spill}
 	var out SendResult
-	err = c.do(ctx, http.MethodPost, q.path(""), m, &out)
+	err = c.do(ctx, http.MethodPost, q.path(""), req, &out)
 	return out, err
 }
 
@@ -153,7 +171,9 @@ type BatchMessage struct {
 
 // SendBatchOptions tunes SendBatch.
 type SendBatchOptions struct {
-	DelaySeconds int // for messages without their own
+	DelaySeconds int    // for messages without their own
+	Region       string // see SendOptions.Region: the whole batch goes to this region
+	Spill        bool   // see SendOptions.Spill
 }
 
 // SendBatchResult is the answer to SendBatch, in the order of the messages.
@@ -171,9 +191,11 @@ func (q *QueueClient) SendBatch(ctx context.Context, msgs []BatchMessage, opts *
 	req := struct {
 		Messages     []wireMessage `json:"messages"`
 		DelaySeconds int           `json:"delay_seconds,omitempty"`
+		Region       string        `json:"region,omitempty"`
+		Spill        bool          `json:"spill,omitempty"`
 	}{Messages: make([]wireMessage, len(msgs))}
 	if opts != nil {
-		req.DelaySeconds = opts.DelaySeconds
+		req.DelaySeconds, req.Region, req.Spill = opts.DelaySeconds, opts.Region, opts.Spill
 	}
 	for i, m := range msgs {
 		w, err := newWireMessage(m.Body, SendOptions{ContentType: m.ContentType, DelaySeconds: m.DelaySeconds, DedupID: m.DedupID})
@@ -197,6 +219,9 @@ func (q *QueueClient) SendBatch(ctx context.Context, msgs []BatchMessage, opts *
 
 // PullOptions tunes Pull. Zero values take the server defaults (10 messages, 30 s).
 type PullOptions struct {
+	// Region takes messages from this region's cell instead of the instance's own (regional
+	// projects only). Ack the leases as usual: a lease remembers its region.
+	Region              string
 	BatchSize           int // 1–100
 	VisibilityTimeoutMs int // 1000–43200000: a message not acknowledged by then is handed out again
 }
@@ -222,9 +247,10 @@ func (q *QueueClient) Pull(ctx context.Context, opts PullOptions) ([]PulledMessa
 		return nil, err
 	}
 	req := struct {
-		BatchSize           int `json:"batch_size,omitempty"`
-		VisibilityTimeoutMs int `json:"visibility_timeout_ms,omitempty"`
-	}{opts.BatchSize, opts.VisibilityTimeoutMs}
+		BatchSize           int    `json:"batch_size,omitempty"`
+		VisibilityTimeoutMs int    `json:"visibility_timeout_ms,omitempty"`
+		Region              string `json:"region,omitempty"`
+	}{opts.BatchSize, opts.VisibilityTimeoutMs, opts.Region}
 	var out struct {
 		Messages []struct {
 			ID          string          `json:"id"`

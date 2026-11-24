@@ -231,6 +231,14 @@ export interface RegistryCredential {
   password_last4: string; created_at: string; updated_at: string; created_by?: string
 }
 export interface RegistryCredentialInput { name: string; server: string; username: string; password?: string }
+/** POST /orgs/{org}/registry/check: whether an image pulls anonymously and whether the org has a credential for its host. */
+export interface RegistryCheck {
+  host: string
+  /** true: pulls without credentials; false: the registry asked for them; 'unknown': could not tell (see reason). */
+  public: boolean | 'unknown'
+  has_credential: boolean
+  reason?: 'blocked_address' | 'unreachable' | 'timeout' | 'not_found' | 'unsupported'
+}
 export interface AnalyticsProvider {
   id: string; kind: 'managed' | 'external'; name: string; app_url: string
   status: 'active' | 'unverified' | 'deregistered' | 'unreachable'
@@ -354,6 +362,8 @@ export interface RegionOption {
   region: string
   workers: number
   available: boolean
+  /** Distinct container engines of the region's nodes ("docker", "podman"); absent on panels that do not report them. */
+  engines?: string[]
 }
 
 export type PlacementRequirement = 'none' | 'redeploy' | 'replication' | 'data_migration_required'
@@ -521,7 +531,7 @@ export interface PlacementPlan {
   image_arch?: string
   regions: PlacementRegion[]
   instances: PlacementInstance[]
-  volume: { node_name: string; region: string; in_selection: boolean } | null
+  volume: { node_name: string; region: string; in_selection: boolean; /** Engine of the volume node; absent on panels that do not report it. */ container_engine?: string } | null
   conflicts: PlacementConflict[]
   warnings: PlacementWarning[]
   /** Hostnames whose DNS points to ingress nodes in another region than the service (warning dns_cross_region). */
@@ -730,6 +740,47 @@ export interface DatabaseMembers {
   lag_unit: 'bytes' | 'seconds' | ''
 }
 
+/** One member in a forced-promotion assessment (GET .../database/promotion). */
+export interface PromotionMember {
+  ordinal: number
+  role: 'primary' | 'replica' | 'syncing'
+  node_id: string
+  node_name: string
+  reachable: boolean
+  reported_role?: string
+  streaming: boolean
+  position?: string
+  /** Writes another reachable replica has and this one lacks (bytes of WAL or transactions). */
+  behind: number
+  promotable: boolean
+  /** The phrase that promotes this member. */
+  confirm?: string
+  promotion_pending?: boolean
+  note?: string
+}
+
+export interface PromotionAssessment {
+  kind: 'postgres' | 'mysql'
+  unit: 'bytes' | 'transactions'
+  primary: number
+  primary_node: string
+  primary_node_name: string
+  offline_since?: string
+  grace_seconds: number
+  eligible: boolean
+  blockers: string[]
+  members: PromotionMember[]
+}
+
+export interface PromotionOutcome {
+  member: number
+  from: number
+  loss: number
+  unit: 'bytes' | 'transactions'
+  reseed: number[]
+  warnings: string[]
+}
+
 export interface DeploymentDetail {
   build?: RemoteBuild | null
   deployment: Deployment
@@ -888,6 +939,18 @@ export interface BerthNode {
   control?: NodeControl | null
   /** The ingress node's edge response cache as of its last heartbeat (docs/EDGE-CACHE.md); null when none. */
   edge_cache?: EdgeCacheStatus | null
+  /** The node's object storage gateway as of its last heartbeat, added up over its environments; null when none. */
+  s3_gateway?: NodeS3Gateway | null
+}
+
+export interface NodeS3Gateway {
+  /** Client connections open now. */
+  connections: number
+  environments: number
+  /** Dials to storage members that failed since the agent started. */
+  dial_failures: number
+  /** Members the node's probes currently see down. */
+  members_down: number
 }
 
 /** EdgeStatus.cache as GET /nodes carries it. */
@@ -1434,6 +1497,12 @@ export const NOTIFY_EVENTS = [
   'node.offline',
   'backup.failed',
   'git.token_expiring',
+  'storage.member_offline',
+  'storage.no_quorum',
+  'storage.no_leader',
+  'storage.repair_unrecoverable',
+  'storage.disk_low',
+  'storage.amplification',
 ] as const
 export type NotifyEvent = (typeof NOTIFY_EVENTS)[number]
 
@@ -1547,6 +1616,8 @@ export interface GitHubManifestInput {
   name: string
   public: boolean
   org?: string
+  /** Panel page to return to after GitHub (same org only; settings/git otherwise). */
+  return_to?: string
 }
 
 export interface GitHubManifestStart {
@@ -1849,11 +1920,34 @@ export interface ProjectValkey {
   member_status: ValkeyMember[]
   /** Ordered region allow-list ([] is Auto); absent from panels before deployment regions. */
   deployment_regions?: string[]
+  /** `single` (the default) or `regional`: one independent Valkey per region. Absent from older panels. */
+  mode?: ValkeyMode
+  /** Region the home cell runs in; '' when it has none to show. */
+  home_region?: string
+  /** The cells, home first; one entry while `single`. Absent from older panels. */
+  cells?: ValkeyCell[]
+}
+
+export type ValkeyMode = 'single' | 'regional'
+
+/** One regional Valkey; the home cell is the project's original one and also holds the alarms. */
+export interface ValkeyCell {
+  region: string
+  home: boolean
+  status: ValkeyStatus
+  error?: string
+  memory_limit_mb: number
+  used_bytes: number
+  node_id?: string
+  node_ids?: string[]
+  members: number
+  member_status: ValkeyMember[]
+  updated_at?: string
 }
 
 export interface ValkeyMember {
   ordinal: number
-  role: 'primary' | 'replica'
+  role: 'primary' | 'replica' | 'syncing'
   node_id: string
   running: boolean
 }
@@ -1934,6 +2028,16 @@ export interface QueueStats {
   failed_1h: number
 }
 
+/** A queue as one Valkey cell sees it. */
+export interface QueueCell {
+  region: string
+  home: boolean
+  status: ValkeyStatus
+  stats: QueueStats | null
+  /** Push queues: a healthy consumer instance runs on a node that uses this cell. Null for pull queues. */
+  has_consumer: boolean | null
+}
+
 export interface Queue {
   binding_service_ids?: string[]
   name: string
@@ -1942,6 +2046,12 @@ export interface Queue {
   consumer_service_id?: string
   consumer_service_name?: string
   path?: string
+  /** Regional projects only: the cell `stats` are of ('' or the home region: the home cell). */
+  region?: string
+  /** Regional projects only: every cell with its own stats. */
+  cells?: QueueCell[]
+  /** Regional projects only: one sentence per ready cell a push queue has no consumer in. */
+  warnings?: string[]
   max_batch_size: number
   /** Seconds a partial batch waits for more messages. */
   max_batch_timeout: number
@@ -1950,6 +2060,8 @@ export interface Queue {
   max_attempts: number
   timeout_seconds: number
   retention_seconds: number
+  /** Regional projects: a send without a region goes to the nearest region with a consumer when its own has none. Absent from older panels (off). */
+  route_to_consumers?: boolean
   created_at: string
   updated_at: string
   stats: QueueStats | null
@@ -1980,6 +2092,7 @@ export interface QueueInput {
   max_attempts?: number
   timeout_seconds?: number
   retention_seconds?: number
+  route_to_consumers?: boolean
 }
 
 /** `json`: any JSON value; `text`: a string; `bytes`: a base64 string. */
@@ -1994,6 +2107,8 @@ export interface SendMessageInput {
 export interface SendMessageResult {
   id: string
   deduplicated: boolean
+  /** Regional projects: the cell the message went to. */
+  region?: string
 }
 
 export type MessageState = 'ready' | 'in_flight' | 'delayed' | 'dead'
@@ -2423,10 +2538,26 @@ export interface PasskeyItem {
 }
 export interface SsoIdentity { email: string; created_at: string; last_used_at?: string | null }
 export interface AccountSso { id: SsoProviderId; name: string; enabled: boolean; linked: SsoIdentity | null }
+/** The account's TOTP two-factor state (GET /account/security). */
+export interface TwoFactorStatus {
+  enabled: boolean
+  /** An enrollment was started and not confirmed yet. */
+  pending: boolean
+  recovery_codes_remaining: number
+  enabled_at: string | null
+}
+/** POST /account/two-factor/totp/start: the secret leaves the server only in this answer. */
+export interface TotpEnrollment { secret: string; uri: string; issuer: string; account: string; digits: number; period: number }
+/** A sign-in that needs a second step: no session yet (POST /auth/login, /auth/code/verify). */
+export interface TwoFactorChallenge { two_factor_required: true; challenge: string; expires_in: number; methods: string[] }
+export type SignInResult = { user: User } | TwoFactorChallenge
+/** A user row of the platform's user list. */
+export interface PlatformUser extends User { two_factor: boolean }
 export interface AccountSecurity {
   email: string
   name: string
   password_set: boolean
+  two_factor: TwoFactorStatus
   reauth_until: string | null
   step_up_window_seconds: number
   passkeys: { available: boolean; rp_id: string; items: PasskeyItem[] }

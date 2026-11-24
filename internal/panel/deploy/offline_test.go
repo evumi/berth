@@ -210,6 +210,8 @@ func TestOfflineOnlineRacesRejected(t *testing.T) {
 	waitOffline(t, e.o, source)
 }
 
+// A single member that does not run (no replica to copy from) moves by copying its volume, with
+// the proxy on the node stopped first. A running one moves by replication (offline_single_test.go).
 func TestOfflineSingleDatabaseMovesMemberAndProxy(t *testing.T) {
 	e := newOfflineEnv(t)
 	s := pgCluster(e, "svc_pg", 1)
@@ -217,6 +219,11 @@ func TestOfflineSingleDatabaseMovesMemberAndProxy(t *testing.T) {
 	e.wait(d.ID, core.DeployLive)
 	e.settle()
 	source := e.members(s.ID)[0].NodeID
+	for _, i := range e.live(s.ID)[0] {
+		if err := e.st.Org(e.org).UpdateInstanceRouting(context.Background(), i.ID, "", core.InstanceStopped, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var copies atomic.Int32
 	e.o.SetVolumeMover(volumeMoveFunc(func(ctx context.Context, from, to, name string) error {
 		if name != dockerVolumeName(e.org, s.ID, e.env, "data") {
@@ -372,29 +379,6 @@ func TestOfflineEvacuatesReplicatedDatabase(t *testing.T) {
 				t.Fatalf("instance %s (member %d) still on %s", i.ID, i.Member, node)
 			}
 		}
-	}
-}
-
-// MongoDB cannot move its members by replication: the item fails with what to do.
-func TestOfflineReplicatedMongoBlocked(t *testing.T) {
-	e := newTestEnv(t, 3)
-	for _, id := range []string{"node2", "node3"} {
-		n, _ := e.st.System().Node(context.Background(), id)
-		n.Ingress = true
-		if err := e.st.System().UpsertNode(context.Background(), n); err != nil {
-			t.Fatal(err)
-		}
-	}
-	s := mongoCluster(e, "svc_mongo_many", 3)
-	e.wait(e.queue(s.ID, nil).ID, core.DeployLive)
-	e.settle()
-	node := e.live(s.ID)[0][0].NodeID
-	if err := e.o.TakeNodeOffline(context.Background(), node); err != nil {
-		t.Fatal(err)
-	}
-	r := waitOffline(t, e.o, node)
-	if r.State != core.NodeOfflineFailed || len(r.Items) != 1 || !strings.Contains(r.Items[0].Reason, "cannot move its members by replication") {
-		t.Fatalf("%+v", r)
 	}
 }
 

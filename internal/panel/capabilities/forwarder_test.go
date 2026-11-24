@@ -40,7 +40,7 @@ func TestValkeyForwarderEntries(t *testing.T) {
 		}
 	}
 	pv := f.live(t, "nodeA") // member 0 on nodeA, 100.64.0.9:31000
-	if _, err := f.m.SetMembers(ctx, "org1", "prj1", 3, "usr_1"); err != nil {
+	if _, err := f.m.SetMembers(ctx, "org1", "prj1", "", 3, "usr_1"); err != nil {
 		t.Fatal(err)
 	}
 	svc, _ := os.Service(ctx, pv.ServiceID)
@@ -168,5 +168,52 @@ func TestValkeyBackendsChangedPushes(t *testing.T) {
 	f.m.BackendsChanged("org1", *svc, *f.prod)
 	if got := take(); !slices.Contains(got, f.prod.ID) || !slices.Contains(got, f.prev.ID) {
 		t.Fatalf("pushed %v", got)
+	}
+}
+
+// A Valkey member promoted in place keeps its replica container: a restart of that same
+// container (same start token in the promoted file) starts as the primary, so an OOM kill
+// before the next deployment does not make it follow the old primary, which is its replica now.
+// A new container drops a stale file and follows its primary.
+func TestValkeyMemberStartsPromotedInPlace(t *testing.T) {
+	bin := t.TempDir()
+	_, e1 := os.Stat("/usr/bin/sha256sum")
+	_, e2 := os.Stat("/bin/sha256sum")
+	if e1 != nil && e2 != nil { // macOS has shasum only
+		if err := os.WriteFile(filepath.Join(bin, "sha256sum"), []byte("#!/bin/sh\nexec shasum -a 256\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	render := func(file, token string) (string, bool) {
+		dir := t.TempDir()
+		promoted := filepath.Join(dir, "berth-promoted")
+		if file != "" {
+			if err := os.WriteFile(promoted, []byte(file+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		script := strings.ReplaceAll(startScript, "/data/", dir+"/")
+		script = script[:strings.Index(script, "exec docker-entrypoint.sh")] + `cat "$cfg"`
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "REDIS_PASSWORD=pw", "BERTH_ROLE=replica", "BERTH_PRIMARY_HOST=x--m0",
+			"BERTH_MEMBER_HOST=x--m1", core.DBStartTokenEnv + "=" + token}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v:\n%s", err, out)
+		}
+		_, serr := os.Stat(promoted)
+		return string(out), serr == nil
+	}
+	if out, kept := render("tok-a", "tok-a"); strings.Contains(out, "replicaof") || !kept {
+		t.Errorf("same container: replicaof present or mark dropped (kept %v):\n%s", kept, out)
+	}
+	if out, kept := render("tok-a", "tok-b"); !strings.Contains(out, "replicaof x--m0 6379\n") || kept {
+		t.Errorf("new container: no replicaof or stale mark kept (kept %v):\n%s", kept, out)
+	}
+	if out, _ := render("", "tok-a"); !strings.Contains(out, "replicaof x--m0 6379\n") {
+		t.Errorf("unmarked replica:\n%s", out)
+	}
+	if out, _ := render("tok-a", ""); !strings.Contains(out, "replicaof x--m0 6379\n") {
+		t.Errorf("container without a token:\n%s", out)
 	}
 }

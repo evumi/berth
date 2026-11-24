@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"time"
@@ -55,13 +56,18 @@ func (s *orgStore) SetProjectCapability(ctx context.Context, projectID, name str
 	})
 }
 
-const valkeyCols = `org_id, project_id, service_id, status, error, memory_limit_mb, used_bytes, created_at, updated_at`
+const valkeyCols = `org_id, project_id, service_id, status, error, memory_limit_mb, used_bytes, mode, home_region, regions, created_at, updated_at`
 
 func scanValkey(s scanner) (*store.ProjectValkey, error) {
 	var v store.ProjectValkey
 	var created, updated int64
-	if err := s.Scan(&v.OrgID, &v.ProjectID, &v.ServiceID, &v.Status, &v.Error, &v.MemoryLimitMB, &v.UsedBytes, &created, &updated); err != nil {
+	var mode, regions string
+	if err := s.Scan(&v.OrgID, &v.ProjectID, &v.ServiceID, &v.Status, &v.Error, &v.MemoryLimitMB, &v.UsedBytes, &mode, &v.HomeRegion, &regions, &created, &updated); err != nil {
 		return nil, err
+	}
+	v.Mode = core.ValkeyMode(mode)
+	if err := json.Unmarshal([]byte(regions), &v.Regions); err != nil {
+		return nil, fmt.Errorf("project valkey regions: %w", err)
 	}
 	v.CreatedAt, v.UpdatedAt = fromTS(created), fromTS(updated)
 	return &v, nil
@@ -92,12 +98,23 @@ func (s *orgStore) CreateProjectValkey(ctx context.Context, v *store.ProjectValk
 		if status == "" {
 			status = store.ValkeyProvisioning
 		}
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO project_valkeys(`+valkeyCols+`) VALUES (?,?,?,?,?,?,?,?,?)`,
-			t.org, p.ID, v.ServiceID, status, v.Error, v.MemoryLimitMB, v.UsedBytes, ts(at), ts(at))
+		mode := v.Mode
+		if mode == "" {
+			mode = core.ValkeySingle
+		}
+		if !mode.Valid() {
+			return fmt.Errorf("project valkey mode %q: %w", mode, core.ErrInvalid)
+		}
+		regions, err := json.Marshal(append([]string{}, v.Regions...))
+		if err != nil {
+			return err
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO project_valkeys(`+valkeyCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			t.org, p.ID, v.ServiceID, status, v.Error, v.MemoryLimitMB, v.UsedBytes, string(mode), v.HomeRegion, string(regions), ts(at), ts(at))
 		if err != nil {
 			return mapErr(err, "project valkey")
 		}
-		v.OrgID, v.Status, v.CreatedAt, v.UpdatedAt = t.org, status, at, at
+		v.OrgID, v.Status, v.Mode, v.CreatedAt, v.UpdatedAt = t.org, status, mode, at, at
 		return nil
 	})
 }
@@ -132,8 +149,132 @@ func (s *orgStore) SetProjectValkeyUsage(ctx context.Context, projectID string, 
 	return affected(res, err, "project valkey")
 }
 
+func (s *orgStore) SetProjectValkeyMode(ctx context.Context, projectID string, mode core.ValkeyMode, homeRegion string, regions []string, at time.Time) error {
+	if !mode.Valid() {
+		return fmt.Errorf("project valkey mode %q: %w", mode, core.ErrInvalid)
+	}
+	if at.IsZero() {
+		at = now()
+	}
+	list, err := json.Marshal(append([]string{}, regions...))
+	if err != nil {
+		return err
+	}
+	if homeRegion == "" {
+		res, err := s.d.q.ExecContext(ctx, `UPDATE project_valkeys SET mode = ?, regions = ?, updated_at = ? WHERE org_id = ? AND project_id = ?`, string(mode), string(list), ts(at), s.org, projectID)
+		return affected(res, err, "project valkey")
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE project_valkeys SET mode = ?, home_region = ?, regions = ?, updated_at = ? WHERE org_id = ? AND project_id = ?`,
+		string(mode), homeRegion, string(list), ts(at), s.org, projectID)
+	return affected(res, err, "project valkey")
+}
+
+const cellCols = `org_id, project_id, region, service_id, status, error, memory_limit_mb, used_bytes, created_at, updated_at`
+
+func scanCell(s scanner) (*store.ProjectValkeyCell, error) {
+	var c store.ProjectValkeyCell
+	var created, updated int64
+	if err := s.Scan(&c.OrgID, &c.ProjectID, &c.Region, &c.ServiceID, &c.Status, &c.Error, &c.MemoryLimitMB, &c.UsedBytes, &created, &updated); err != nil {
+		return nil, err
+	}
+	c.CreatedAt, c.UpdatedAt = fromTS(created), fromTS(updated)
+	return &c, nil
+}
+
+func (s *orgStore) ProjectValkeyCells(ctx context.Context, projectID string) ([]store.ProjectValkeyCell, error) {
+	if _, err := s.Project(ctx, projectID); err != nil {
+		return nil, err
+	}
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+cellCols+` FROM project_valkey_cells WHERE org_id = ? AND project_id = ? ORDER BY region`, s.org, projectID)
+	if err != nil {
+		return nil, mapErr(err, "project valkey cells")
+	}
+	defer rows.Close()
+	out := []store.ProjectValkeyCell{}
+	for rows.Next() {
+		c, err := scanCell(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) ProjectValkeyCell(ctx context.Context, projectID, region string) (*store.ProjectValkeyCell, error) {
+	c, err := scanCell(s.d.q.QueryRowContext(ctx, `SELECT `+cellCols+` FROM project_valkey_cells WHERE org_id = ? AND project_id = ? AND region = ?`, s.org, projectID, region))
+	return c, mapErr(err, "project valkey cell")
+}
+
+func (s *orgStore) UpsertProjectValkeyCell(ctx context.Context, c *store.ProjectValkeyCell) error {
+	if c.Region == "" || !core.ValidRegion(c.Region) || c.ServiceID == "" || c.MemoryLimitMB <= 0 {
+		return fmt.Errorf("project valkey cell: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		pv, err := t.ProjectValkey(ctx, c.ProjectID)
+		if err != nil {
+			return err // another org's project has no row here
+		}
+		at := c.CreatedAt
+		if at.IsZero() {
+			at = now()
+		}
+		status := c.Status
+		if status == "" {
+			status = store.ValkeyProvisioning
+		}
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO project_valkey_cells(`+cellCols+`) VALUES (?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(project_id, region) DO UPDATE SET service_id = excluded.service_id, status = excluded.status,
+			error = excluded.error, memory_limit_mb = excluded.memory_limit_mb, used_bytes = 0, updated_at = excluded.updated_at`,
+			t.org, pv.ProjectID, c.Region, c.ServiceID, status, c.Error, c.MemoryLimitMB, c.UsedBytes, ts(at), ts(at))
+		if err != nil {
+			return mapErr(err, "project valkey cell")
+		}
+		c.OrgID, c.Status, c.CreatedAt, c.UpdatedAt = t.org, status, at, at
+		return nil
+	})
+}
+
+func (s *orgStore) SetProjectValkeyCellStatus(ctx context.Context, projectID, region, serviceID string, from []string, status, errMsg string, at time.Time) error {
+	if at.IsZero() {
+		at = now()
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		cur, err := t.ProjectValkeyCell(ctx, projectID, region)
+		if err != nil {
+			return err
+		}
+		if cur.ServiceID != serviceID {
+			return fmt.Errorf("project valkey cell of service %s: %w", serviceID, core.ErrNotFound)
+		}
+		if len(from) > 0 && !slices.Contains(from, cur.Status) {
+			return fmt.Errorf("project valkey cell is %s: %w", cur.Status, core.ErrConflict)
+		}
+		res, err := t.d.q.ExecContext(ctx, `UPDATE project_valkey_cells SET status = ?, error = ?, updated_at = ? WHERE org_id = ? AND project_id = ? AND region = ? AND service_id = ?`,
+			status, errMsg, ts(at), t.org, projectID, region, serviceID)
+		return affected(res, err, "project valkey cell")
+	})
+}
+
+func (s *orgStore) SetProjectValkeyCellUsage(ctx context.Context, projectID, region string, usedBytes int64, at time.Time) error {
+	if at.IsZero() {
+		at = now()
+	}
+	res, err := s.d.q.ExecContext(ctx, `UPDATE project_valkey_cells SET used_bytes = ?, updated_at = ? WHERE org_id = ? AND project_id = ? AND region = ?`,
+		usedBytes, ts(at), s.org, projectID, region)
+	return affected(res, err, "project valkey cell")
+}
+
+func (s *orgStore) DeleteProjectValkeyCell(ctx context.Context, projectID, region string) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM project_valkey_cells WHERE org_id = ? AND project_id = ? AND region = ?`, s.org, projectID, region)
+	return affected(res, err, "project valkey cell")
+}
+
 func (s *orgStore) DeleteProjectValkey(ctx context.Context, projectID string) error {
 	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM project_valkey_cells WHERE org_id = ? AND project_id = ?`, t.org, projectID); err != nil {
+			return mapErr(err, "project valkey cells")
+		}
 		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM valkey_users WHERE org_id = ? AND project_id = ?`, t.org, projectID); err != nil {
 			return mapErr(err, "valkey users")
 		}

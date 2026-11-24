@@ -13,7 +13,7 @@ func (m *Manager) ResetPreviewData(ctx context.Context, org, project, capability
 		return core.ErrInvalid
 	}
 	if capability == "kv" {
-		target, prefix, err := m.kvTarget(ctx, org, project, "preview")
+		target, prefix, err := m.kvTarget(ctx, org, project, "preview", "")
 		if err != nil {
 			return err
 		}

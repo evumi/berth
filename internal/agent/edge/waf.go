@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -115,6 +117,12 @@ const (
 
 func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry, rid string) bool {
 	p := e.waf
+	if p == nil && e.wafBroken && !e.cfg.GetWake() {
+		// The profile was rejected and asked for fail_closed: no inspection is possible, so
+		// no request is served.
+		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFUnavailable, RequestID: rid})
+		return false
+	}
 	if p == nil || e.cfg.GetWake() {
 		return true
 	}
@@ -124,6 +132,25 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		}
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFUnavailable, RequestID: rid})
 		return false
+	}
+	clientIP, trustedCF := resolveClientIP(r, &e.wafIP)
+	// Custom rules come first: before the body is buffered, before an inspection slot is taken,
+	// and before the plugin is even asked, so they hold when it is down (fail-open) and a
+	// blocked request costs the engine nothing.
+	var ruleCodes []int
+	if e.rules != nil {
+		res := s.evalWAFRules(r, e, clientIP)
+		ruleCodes = res.codes
+		if res.blocked {
+			s.wafRuleEvent(r, e, rid, clientIP, "block", ruleCodes, nil)
+			if res.retryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(res.retryAfter))
+				errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFRateLimited, RequestID: rid})
+				return false
+			}
+			errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
+			return false
+		}
 	}
 	if s.cfg.WAF == nil {
 		return unavailable()
@@ -144,7 +171,6 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		}
 	}
 	defer doneBuffering()
-	clientIP, trustedCF := resolveClientIP(r, p.ClientIP)
 	if p.ClientIP.Mode == "cloudflare" && !trustedCF {
 		r.Header.Del("CF-Connecting-IP")
 	}
@@ -229,15 +255,64 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 	if state != nil {
 		state.ready = true
 	}
+	if len(ruleCodes) > 0 && v.Action == "allow" {
+		// Rule hits in log mode on a request the engine let through: the plugin counted nothing.
+		s.countWAFRuleHit("log")
+		v.Action = "log"
+	}
 	if v.Action == "log" || v.Action == "block" {
 		// Paths and parameter names may themselves carry secrets; only fixed rule IDs leave the node.
-		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: clientIP, Action: v.Action, Matches: v.Matches})
+		s.wafRuleEvent(r, e, rid, clientIP, v.Action, ruleCodes, v.Matches)
 	}
 	if v.Action == "block" && p.Block {
 		errorpage.Write(w, r, errorpage.Page{Kind: errorpage.WAFBlocked, RequestID: rid})
 		return false
 	}
 	return true
+}
+
+// wafRuleCounter is an optional capability of the WAF: counting a hit the edge itself judged
+// (custom rules), so the node's blocked and logged totals include them. Implemented by
+// *wafplugin.Manager.
+type wafRuleCounter interface{ CountRuleHit(action string) }
+
+func (s *Server) countWAFRuleHit(action string) {
+	if c, ok := s.cfg.WAF.(wafRuleCounter); ok {
+		c.CountRuleHit(action)
+	}
+}
+
+// evalWAFRules runs the host's custom rules against the request.
+func (s *Server) evalWAFRules(r *http.Request, e *hostEntry, clientIP string) wafRuleResult {
+	q := wafRuleRequest{method: r.Method, userAgent: r.UserAgent(), rawPath: r.URL.EscapedPath()}
+	if a, err := netip.ParseAddr(clientIP); err == nil {
+		q.ip = a.Unmap()
+	}
+	if e.rules.needsCountry && q.ip.IsValid() && s.cfg.Geo != nil {
+		q.country = s.cfg.Geo.Country(q.ip)
+	}
+	return e.rules.eval(&q, e.waf.Block, s.wafRate)
+}
+
+// wafRuleEvent reports a request's WAF hits as one event: the custom rules' codes first, then
+// the engine's matches. Only fixed rule codes leave the node.
+func (s *Server) wafRuleEvent(r *http.Request, e *hostEntry, rid, clientIP, action string, codes []int, engine []core.WAFMatch) {
+	if action == "block" && len(engine) == 0 {
+		// Blocked by a rule alone: the engine never saw the request, so count it here.
+		s.countWAFRuleHit("block")
+	}
+	if s.cfg.WAF == nil {
+		return
+	}
+	matches := make([]core.WAFMatch, 0, min(len(codes)+len(engine), 32))
+	for _, c := range codes {
+		matches = append(matches, core.WAFMatch{RuleID: c})
+	}
+	matches = append(matches, engine...)
+	if len(matches) > 32 {
+		matches = matches[:32]
+	}
+	s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: clientIP, Action: action, Matches: matches})
 }
 
 type replayedBody struct {
@@ -249,7 +324,7 @@ func decodeWAF(b []byte) (*core.WAFProfile, error) {
 	if len(b) == 0 {
 		return nil, nil
 	}
-	if len(b) > 64<<10 {
+	if len(b) > core.WAFMaxProfileBytes {
 		return nil, errors.New("WAF profile too large")
 	}
 	var p core.WAFProfile
@@ -260,6 +335,17 @@ func decodeWAF(b []byte) (*core.WAFProfile, error) {
 		return nil, err
 	}
 	return &p, nil
+}
+
+// wafFailClosedHint reads only the fail_closed field of a profile decodeWAF rejected, so a
+// host whose profile this agent cannot use (too large, a newer panel) still gets the failure
+// policy it asked for. The field is found without decoding the rest, which may be what is
+// wrong; a body that does not parse at all is treated as fail-open, as before.
+func wafFailClosedHint(b []byte) bool {
+	var h struct {
+		FailClosed bool `json:"fail_closed"`
+	}
+	return json.Unmarshal(b, &h) == nil && h.FailClosed
 }
 
 // The lifetime follows the upstream request; a ten-minute engine lease is a crash cleanup bound.
@@ -322,7 +408,7 @@ func (s *Server) inspectWAFResponse(r *http.Request, resp *http.Response, e *hos
 	}
 	state.taken = true
 	if v.Action == "log" || v.Action == "block" {
-		ip, _ := resolveClientIP(r, p.ClientIP)
+		ip, _ := resolveClientIP(r, &e.wafIP)
 		s.cfg.WAF.Event(core.WAFEvent{At: s.cfg.Now().UTC(), RequestID: rid, OrgID: e.cfg.GetOrgId(), EnvironmentID: e.cfg.GetEnvId(), ServiceID: e.cfg.GetServiceId(), Host: e.cfg.GetHost(), Method: r.Method, ClientIP: ip, Action: v.Action, Matches: v.Matches})
 	}
 	if v.Action == "block" && p.Block {

@@ -30,6 +30,10 @@ import (
 // environment's bridge gateway, and a native TCP listener per port bound to that bridge. HAProxy
 // envproxies keep running only for environments with legacy containers (created without the
 // agent resolver), which still find other nodes' services through the proxies' network aliases.
+//
+// Where the engine's own DNS holds port 53 on the gateways (Forward.EngineDNS: Podman's
+// aardvark-dns), the agent's DNS listens on a virtual IP per network instead; dnsListen says how
+// queries get there.
 
 // RouteApplier serves the forwarder's routes (*netfwd.Forwarder).
 type RouteApplier interface {
@@ -71,6 +75,53 @@ type Forward struct {
 	HostListeners func() ([]netip.AddrPort, error)
 	// IfIndex looks an interface's index up by name (0: not found); nil: the host's.
 	IfIndex func(name string) int
+	// EngineDNS: the engine's own DNS server holds port 53 on every bridge gateway (Podman's
+	// aardvark-dns; engine.Kind.EmbeddedDNS is false), so the agent's DNS serves each network
+	// on a virtual IP of its own (dnsListen). False: on the gateways (Docker).
+	EngineDNS bool
+	// LinkName is Link's interface name; empty: vip.DefaultLinkName.
+	LinkName string
+}
+
+// dnsDevice is the interface the DNS listeners on a virtual IP are bound to: Link itself. The
+// engine's DNS asks from the host, and for a socket's device binding a host process's packet
+// to a local address arrives on the interface that has the address (not on lo: a socket bound
+// there refuses it), while a container's arrives on its bridge.
+func (f *Forward) dnsDevice() string {
+	if f.LinkName != "" {
+		return f.LinkName
+	}
+	return vip.DefaultLinkName
+}
+
+// dnsVIPKey is the allocator key of a network's DNS address. A service's key starts with its
+// environment's id, which is never empty.
+func dnsVIPKey(network string) string { return "|dns|" + network }
+
+// dnsListen returns where the agent's DNS serves a network with the given IPv4 gateways: on
+// them, bound to the bridge, where Docker's embedded resolver sends what it cannot answer.
+//
+// With EngineDNS it is one virtual IP per network, bound to the virtual IP interface. A container
+// names it as its DNS server; aardvark-dns, the only resolver in the container's resolv.conf,
+// answers the network's aliases itself and forwards every other query to the asking
+// container's servers in order, from the host. The destination address tells the networks
+// apart, the binding keeps every bridge and other host away from it, and the rules drop the
+// whole virtual IP range from Berth bridges (renderForwarder), so a container cannot ask
+// another environment's address, nor its own, directly. A valid address with an error means
+// it is allocated but could not be added to the interface.
+func (m *Manager) dnsListen(network string, gws []netip.Addr, bridge string) ([]netip.Addr, string, error) {
+	f := m.cfg.Forward
+	if !f.EngineDNS {
+		return gws, bridge, nil
+	}
+	ip, err := f.Alloc.Get(dnsVIPKey(network))
+	if err != nil {
+		return nil, "", fmt.Errorf("forwarder: DNS address of %s: %w", network, err)
+	}
+	if err := f.Link.Add(ip); err != nil {
+		return []netip.Addr{ip}, f.dnsDevice(), fmt.Errorf("forwarder: DNS address of %s: add %s: %w", network, ip, err)
+	}
+	return []netip.Addr{ip}, f.dnsDevice(), nil
 }
 
 func (f *Forward) ifIndex(name string) int {
@@ -360,15 +411,29 @@ func (m *Manager) forwardLocked(nets []NetInfo) error {
 		return fmt.Errorf("forwarder: virtual IP interface: %w", err)
 	}
 	byName := netsByName(nets)
-	dns := map[string]vipdns.Network{}
-	for _, n := range nets {
-		if gws := ipv4(n.Gateways); len(gws) > 0 {
-			dns[n.Name] = vipdns.Network{Gateways: gws, Device: n.Bridge, Names: map[string]netip.Addr{}}
-		}
-	}
 	var errs []error
 	keys := map[string]bool{}
 	want := map[netip.Addr]bool{}
+	dns := map[string]vipdns.Network{}
+	for _, n := range nets {
+		gws := ipv4(n.Gateways)
+		if len(gws) == 0 {
+			continue
+		}
+		listen, dev, err := m.dnsListen(n.Name, gws, n.Bridge)
+		if err != nil {
+			errs = append(errs, err)
+			if len(listen) == 0 {
+				continue
+			}
+			// Allocated but not added: a listener already there keeps serving.
+		}
+		if f.EngineDNS {
+			keys[dnsVIPKey(n.Name)] = true
+			want[listen[0]] = true
+		}
+		dns[n.Name] = vipdns.Network{Gateways: listen, Device: dev, Names: map[string]netip.Addr{}}
+	}
 	var specs []netfwd.RouteSpec
 	var rules []BridgePort
 	var extRoutes []netfwd.RouteSpec
@@ -443,10 +508,10 @@ func (m *Manager) forwardLocked(nets []NetInfo) error {
 			}
 			spec := netfwd.RouteSpec{
 				Key: s.RouteKey(p.Port), Env: s.Env, Listen: netip.AddrPortFrom(ip, listen),
-				Device: n.Bridge, DeviceIndex: idx, Backends: p.Backends,
+				Device: n.Bridge, DeviceIndex: idx, Backends: p.Backends, Near: p.Near,
 			}
 			if r := p.Redis; r != nil {
-				spec.Redis = &netfwd.RedisSpec{Members: r.Members, User: r.User, Password: r.Password, Primary: r.Primary}
+				spec.Redis = &netfwd.RedisSpec{Members: r.Members, User: r.User, Password: r.Password, Primary: r.Primary, Reader: r.Reader}
 			}
 			specs = append(specs, spec)
 			bp := BridgePort{Bridge: n.Bridge, Addr: ip, Port: p.Port}
@@ -471,23 +536,7 @@ func (m *Manager) forwardLocked(nets []NetInfo) error {
 		m.fwd.lastRoutes[sp.Key] = sp
 	}
 	m.fwd.vipRules = rules
-	if f.External == nil {
-		extRoutes, extRules = nil, nil
-	}
-	taken := map[uint16]bool{}
-	for _, r := range extRules {
-		taken[r.HostPort] = true
-	}
-	var closing []ExternalRule
-	for _, sp := range m.fwd.extRoutes {
-		p := sp.Listen.Port()
-		if !m.fwd.extServed[sp.Key] || taken[p] || slices.ContainsFunc(extRoutes, func(n netfwd.RouteSpec) bool { return n.Key == sp.Key }) {
-			continue
-		}
-		closing = append(closing, ExternalRule{Host: true, HostPort: p, Closed: true})
-		taken[p] = true
-	}
-	m.fwd.extRoutes, m.fwd.extRules, m.fwd.extClosing = extRoutes, extRules, closing
+	m.setExternalRoutesLocked(extRoutes, extRules, f.External != nil)
 	if addrs, err := f.Link.Addrs(); err != nil {
 		errs = append(errs, fmt.Errorf("forwarder: list virtual IPs: %w", err))
 	} else {
@@ -507,6 +556,48 @@ func (m *Manager) forwardLocked(nets []NetInfo) error {
 	return errors.Join(errs...)
 }
 
+// setExternalRoutesLocked records the external TLS routes and rules of a pass (database external
+// ports and ingress listeners) and the rules of listeners that just left, which stay as DROPs
+// until their port is closed. serving is false when no dataplane serves external ports.
+func (m *Manager) setExternalRoutesLocked(extRoutes []netfwd.RouteSpec, extRules []ExternalRule, serving bool) {
+	if !serving {
+		extRoutes, extRules = nil, nil
+	}
+	taken := map[uint16]bool{}
+	for _, r := range extRules {
+		taken[r.HostPort] = true
+	}
+	var closing []ExternalRule
+	for _, sp := range m.fwd.extRoutes {
+		p := sp.Listen.Port()
+		if !m.fwd.extServed[sp.Key] || taken[p] || slices.ContainsFunc(extRoutes, func(n netfwd.RouteSpec) bool { return n.Key == sp.Key }) {
+			continue
+		}
+		closing = append(closing, ExternalRule{Host: true, HostPort: p, Closed: true})
+		taken[p] = true
+	}
+	m.fwd.extRoutes, m.fwd.extRules, m.fwd.extClosing = extRoutes, extRules, closing
+}
+
+// externalApplier is the dataplane's external TLS routes: the forwarder's, or on a node without
+// the forwarder (Podman) the listener-only connection (Config.Ingress). Nil: none.
+func (m *Manager) externalApplier() RouteApplier {
+	if f := m.cfg.Forward; f != nil {
+		return f.External
+	}
+	return m.cfg.Ingress
+}
+
+// ingressOnlyLocked is the forwarder pass of a node that serves database ingress listeners
+// without the forwarder: no virtual IPs, routes or DNS, only the external TLS routes and the
+// rules of their allowlists, which isolateLocked renders and applyExternalLocked opens after.
+func (m *Manager) ingressOnlyLocked() {
+	var routes []netfwd.RouteSpec
+	var rules []ExternalRule
+	routes, rules = m.ingressRoutesLocked(routes, rules)
+	m.setExternalRoutesLocked(routes, rules, true)
+}
+
 // natReadyLocked reports whether route listeners bind ports of their own (fwd.nat), checking
 // the nat table until it is available once.
 func (m *Manager) natReadyLocked() bool {
@@ -524,8 +615,8 @@ func (m *Manager) natReadyLocked() bool {
 // not enforced (ARCHITECTURE §14 "Enforcement failure"); one already served keeps serving, as a
 // container keeps publishing, while the rules are retried. A closed one is never served.
 func (m *Manager) applyExternalLocked() error {
-	f := m.cfg.Forward
-	if f == nil || f.External == nil {
+	ext := m.externalApplier()
+	if ext == nil {
 		return nil
 	}
 	enforced, why, _ := m.ExternalAllowlist()
@@ -554,7 +645,7 @@ func (m *Manager) applyExternalLocked() error {
 			return werr
 		}
 	}
-	err := f.External.Apply(serve)
+	err := ext.Apply(serve)
 	if err == nil {
 		m.fwd.extServed = served
 		if len(m.fwd.extClosing) > 0 {
@@ -598,11 +689,20 @@ func (m *Manager) applyDNSLocked(nets map[string]vipdns.Network) error {
 	return nil
 }
 
-// dnsGateways are the gateways the DNS server serves (for the isolation rules).
+// dnsGateways are the gateways the DNS server serves (for the isolation rules). With EngineDNS
+// they are every gateway: the engine's DNS answers there, for its own bridge only as well.
 func (m *Manager) dnsGateways(nets []NetInfo) []BridgeAddr {
+	var out []BridgeAddr
+	if m.cfg.Forward.EngineDNS {
+		for _, n := range nets {
+			for _, g := range ipv4(n.Gateways) {
+				out = append(out, BridgeAddr{Bridge: n.Bridge, Addr: g})
+			}
+		}
+		return out
+	}
 	m.fwd.dnsMu.Lock()
 	defer m.fwd.dnsMu.Unlock()
-	var out []BridgeAddr
 	for _, n := range nets {
 		d, ok := m.fwd.dnsNets[n.Name]
 		if !ok || m.fwd.dnsFailed[n.Name] {
@@ -616,9 +716,10 @@ func (m *Manager) dnsGateways(nets []NetInfo) []BridgeAddr {
 }
 
 // ContainerResolver returns the resolver of a container about to be created on network: the
-// bridge's gateway, where the agent's DNS answers the forwarder's names, then the host's
-// non-loopback resolvers. nil (Docker's defaults, a legacy container) when the forwarder is
-// off, the network has no IPv4 gateway or the DNS server cannot listen there. The listener is
+// bridge's gateway (the network's DNS address with EngineDNS), where the agent's DNS answers
+// the forwarder's names, then the host's non-loopback resolvers. nil (the engine's defaults, a
+// legacy container) when the forwarder is off, the network has no IPv4 gateway or the DNS
+// server cannot listen there. The listener is
 // opened here when the network is new, so the container's first lookup finds it.
 func (m *Manager) ContainerResolver(ctx context.Context, network string) *docker.ContainerResolver {
 	servers := m.containerDNS(ctx, network)
@@ -654,6 +755,7 @@ func (m *Manager) containerDNS(ctx context.Context, network string) []netip.Addr
 		}
 		nets, err = m.cfg.Docker.Networks(ctx)
 	}
+	// gws and dev: where the DNS server listens for this network (dnsListen).
 	var gws []netip.Addr
 	var dev string
 	if err != nil {
@@ -668,8 +770,16 @@ func (m *Manager) containerDNS(ctx context.Context, network string) []netip.Addr
 		gws, dev = cur.Gateways, cur.Device
 	}
 	for _, n := range nets {
-		if n.Name == network {
-			gws, dev = ipv4(n.Gateways), n.Bridge
+		if n.Name != network {
+			continue
+		}
+		if gws, dev = ipv4(n.Gateways), n.Bridge; len(gws) == 0 {
+			return nil
+		}
+		var lerr error
+		if gws, dev, lerr = m.dnsListen(network, gws, dev); lerr != nil {
+			m.cfg.Log.Warn("forwarder DNS for a new container", "network", network, "err", lerr)
+			return nil
 		}
 	}
 	if len(gws) == 0 {

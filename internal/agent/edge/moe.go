@@ -83,15 +83,7 @@ func (s *Server) scriptRequest(w http.ResponseWriter, r *http.Request, e *hostEn
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 50*time.Millisecond)
 	defer cancel()
-	client := core.WAFClientIP{Mode: "direct"}
-	if e.clientIP != nil {
-		client = *e.clientIP
-	} else if e.waf != nil {
-		client = e.waf.ClientIP
-	} else if e.geo != nil {
-		client = e.geo.clientIP
-	}
-	ip, _ := resolveClientIP(r, client)
+	ip, _ := resolveClientIP(r, e.clientPolicy())
 	runner := moehooks.Runner{Execute: func(ctx context.Context, kind, source string, input json.RawMessage) (json.RawMessage, error) {
 		return s.cfg.Moe.Execute(ctx, moewire.Request{Kind: kind, Source: source, Input: input, Limits: moewire.Limits{Timeout: 50 * time.Millisecond}})
 	}}

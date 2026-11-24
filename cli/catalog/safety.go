@@ -52,6 +52,11 @@ var destructivePosts = map[string]bool{
 	"alarm dead-purge":             true,
 	"capability reset-preview":     true,
 	"storage delete":               true,
+	"storage member-remove":        true, // drains the member, then deletes its service and volumes
+	"storage member-replace":       true, // the old member's data is rebuilt from the other copies
+	"storage migrate-cancel":       true, // deletes the members the migration created
+	"storage archive-rollback":     true, // switches the live storage back; the cluster becomes the archive
+	"storage bucket-cache-purge":   true, // every ingress node drops the bucket's cached objects
 	"database query":               true, // --mode write
 	"d2 query":                     true,
 	"node drain":                   true,

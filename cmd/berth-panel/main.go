@@ -117,6 +117,7 @@ type config struct {
 	update         updateFlags   // self-update (update.go)
 	pprofAddr      string        // loopback pprof endpoint (off by default)
 	kvMemoryMB     int           // maxmemory of new project Valkeys (capabilities)
+	kvMaxRegions   int           // regions (cells) of a regional project Valkey; 1 turns it off
 	queuePerDay    int           // queue messages and alarms per environment and day (capabilities)
 	disaster       disasterFlags // encrypted control-plane recovery archives
 	logs           logFlags      // runtime log history and log drains (runtimelogs.go)
@@ -298,6 +299,7 @@ func main() {
 	// ---- end deployment log retention ----
 	flag.StringVar(&c.pprofAddr, "pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6060 (empty: off)")
 	// ---- project capabilities (owner: integrator) ----
+	flag.IntVar(&c.kvMaxRegions, "kv-max-regions", core.MaxValkeyCells, "most regions (one Valkey cell each) a project's KV store can span in regional mode (2 to 4); 1 turns regional mode off")
 	flag.IntVar(&c.kvMemoryMB, "kv-memory-mb", capabilities.DefaultMemoryMB, "maxmemory (MB) of each new project's Valkey (kv, queues, alarms); writes past it fail (noeviction)")
 	flag.IntVar(&c.queuePerDay, "queue-messages-per-day", queues.DefaultMessagesPerDay, "queue messages and alarms each environment may send per UTC day (0: no limit)")
 	// ---- end project capabilities ----
@@ -330,6 +332,10 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	if c.kvMaxRegions < 1 || c.kvMaxRegions > core.MaxValkeyCells {
+		fmt.Fprintf(os.Stderr, "berth-panel: --kv-max-regions must be 1 to %d\n", core.MaxValkeyCells)
+		os.Exit(2)
 	}
 	if c.kvMemoryMB < 16 || c.kvMemoryMB > 1<<20 {
 		fmt.Fprintln(os.Stderr, "berth-panel: --kv-memory-mb must be at least 16")
@@ -750,7 +756,17 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end project config ----
 	// ---- project capabilities and Valkey (ARCHITECTURE "Project capabilities and Valkey") ----
 	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, MessagesPerDay: perDay(c.queuePerDay),
-		Log: log.With("component", "capabilities")}
+		MaxRegions: c.kvMaxRegions, // regional Valkey cells (ARCHITECTURE "Regional Valkey cells")
+		RegionWorkers: func(ctx context.Context) (map[string]int, error) {
+			rs, err := sched.Regions(ctx)
+			out := make(map[string]int, len(rs))
+			for _, r := range rs {
+				out[r.Region] = r.Workers
+			}
+			return out, err
+		},
+		RegionalCells: reg.SupportsRegionalCells, // new containers get BERTH_KV_READ_URL on these nodes
+		Log:           log.With("component", "capabilities")}
 	storageMgr := &objectstorage.Manager{Store: db, Box: box, BaseDomain: c.baseDomain, PublicIP: c.publicIP, Image: defaultStorageImage, CORSOrigins: pu.Origins}
 	storageMgr.Quota = func(ctx context.Context, org string, svc *core.Service) error {
 		return (quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}).CheckServices(ctx, db.Org(org), svc)
@@ -861,13 +877,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		// ---- object storage standbys (objectstorage owner) ----
 		PromoteStorage: storageMgr.NodeOffline, StorageReturned: storageMgr.NodeReturned,
 		// ---- end object storage standbys ----
-		DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace, FailoverHoldUntil: failoverHold,
+		DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace, FailoverHoldUntil: failoverHold, ReadMaxLag: c.multi.readMaxLag,
 		ExternalPolicy: extPolicy, LogKeep: c.deployLogKeep, LogMaxAge: time.Duration(c.deployLogDays) * 24 * time.Hour}, deps)
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
 	}
 	orch.SetVolumeMover(offlineVolumes{server: srv})
-	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, c.publicIP, log) // alerts.go
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), c.publicIP, log) // alerts.go
 	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
@@ -888,7 +904,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end runtime log history and log drains ----
 	capMgr.Teardown, capMgr.Deploys = orch, orch
 	storageMgr.Teardown, storageMgr.Deploys = orch, orch
-	storageMgr.Routes = router // object storage standbys: a failover moves the storage hostnames
+	storageMgr.Routes = router    // object storage standbys: a failover moves the storage hostnames
+	router.SetStorage(storageMgr) // public bucket domains become edge storage hosts on agents that can
+	// ---- object storage clusters (objectstorage owner) ----
+	router.SetStorageMembers(storageMgr)                                                    // every joined member is pooled behind the storage domains
+	storageMgr.NodeSupportsExtraPorts = reg.SupportsExtraPorts                              // a member's agent must forward the Raft port
+	storageMgr.Gateways, storageMgr.EdgeHosts = storageGateways(reg), storageEdgeHosts(reg) // storageobs.go
+	// ---- end object storage clusters ----
 	// D2: the project's hidden libSQL database (internal/panel/d2).
 	d2Mgr := &d2.Manager{Store: db, Databases: data.dbs, Teardown: orch, Deploys: orch,
 		Quota: func(ctx context.Context, os store.OrgStore, svc *core.Service) error {
@@ -904,6 +926,10 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// on the config push of pull request previews.
 	data.dbs.Push = cfgSync
 	cfgSync.Databases = data.dbs
+	cfgSync.Storage = storageMgr // the agent's S3 gateway members
+	cfgSync.S3Gateway = func(id string) bool { return reg.Capabilities(id).S3Gateway }
+	cfgSync.S3Keys = func(id string) bool { return reg.Capabilities(id).S3Keys }
+	storageMgr.Push, storageMgr.S3Gateway, storageMgr.S3Keys = cfgSync, cfgSync.S3Gateway, cfgSync.S3Keys
 	cronMgr.Agents, cronMgr.Orch = orch.Agents(), orch
 	mn.mesh.OnJoined(func(string) { orch.Kick() })
 	// ---- self-update (update.go) ----
@@ -938,7 +964,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			moeMgr.OnHello(n.ID)
 			go mn.mesh.OnHello(ctx, n, h) // a join can take a while; it must not delay route pushes
 			ew.NodeConnected(n.ID)
-			cfgSync.NodeConnected(n.ID, h.GetConfig().GetRunning())
+			cfgSync.NodeHello(n.ID, h.GetConfig().GetRunning(), h.GetRegionalCells())
 			orch.OnHello(ctx, n, h)
 			cronMgr.OnHello(ctx, n.ID, h)
 		},
@@ -1032,7 +1058,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	orch.SetExternalTLSDependencies(relayCaps{reg}, func(core.Node) string { return c.publicIP }, c.baseDomain, dbCert)
 	// ---- database external ingress, multi-ingress mode (owner: orchestrator) ----
-	ingMgr := dbingress.New(db, ingressNodes{reg}, ew, box, dbingress.Config{Log: log.With("component", "dbingress")})
+	ingMgr := dbingress.New(db, ingressNodes{reg}, ew, box, dbingress.Config{Log: log.With("component", "dbingress"),
+		ReadyChanged: func() {
+			if certReq != nil {
+				certReq.DomainsChanged() // the A record follows the first ready ingress node
+			}
+		}})
 	ingDrain.Store(ingMgr)
 	ew.OnTrigger(ingMgr.Trigger)
 	orch.SetIngressReadiness(ingMgr)
@@ -1087,7 +1118,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
-		Scaler: orch, Pauser: orch, Releases: data.notify,
+		Scaler: orch, Pauser: orch, Promoter: orch, Releases: data.notify,
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
@@ -1119,10 +1150,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		NodeCleanup:           cleanupMgr,
 		SystemStorage:         cleanupMgr,
 		Geo:                   geoMgr,
+		ConfigPush:            cfgSync,
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
+		NodeS3Gateway:         reg,
 		EdgeAgents:            reg,
 		Capabilities:          capMgr,
 		ObjectStorage:         storageMgr,

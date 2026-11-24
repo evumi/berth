@@ -212,7 +212,12 @@ func (s *server) listPlatformUsers(w http.ResponseWriter, r *http.Request) {
 	if more {
 		users = users[:limit]
 	}
-	writeJSON(w, 200, map[string]any{"items": users, "has_more": more})
+	items, err := s.viewPlatformUsers(r.Context(), users)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"items": items, "has_more": more})
 }
 
 // Links use the configured public origin, never an untrusted request Host. A relative link

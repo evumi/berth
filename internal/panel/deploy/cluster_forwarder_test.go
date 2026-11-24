@@ -25,6 +25,7 @@ type fakeForwarder struct {
 	down    map[string]bool // dataplane not answering
 	legacy  map[string][]*agentpb.LegacyResolverEnv
 	unknown map[string]bool // nodes that have not reported a heartbeat yet
+	readCap map[string]bool // nodes whose agent serves proxy_read (Hello.db_read_routes)
 	// unknownFor: nodes whose heartbeat arrives after that many more looks
 	unknownFor map[string]int
 	syncs      [][]string
@@ -60,6 +61,12 @@ func (f *fakeForwarder) synced(n string) int {
 		}
 	}
 	return c
+}
+
+func (f *fakeForwarder) SupportsDBReadRoutes(n string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readCap[n]
 }
 
 func (f *fakeForwarder) SupportsDBForwarder(n string) bool {

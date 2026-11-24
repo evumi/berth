@@ -16,6 +16,7 @@ const form = (p: Partial<QueueForm> = {}): QueueForm => ({
   max_attempts: '5',
   timeout_seconds: '30',
   retention_seconds: 604800,
+  route_to_consumers: false,
   ...p,
 })
 
@@ -69,6 +70,12 @@ describe('queueBody', () => {
     expect(queueBody(form(), prev)).toEqual({})
     expect(queueBody(form({ mode: 'pull' }), prev)).toEqual({ mode: 'pull' })
     expect(queueBody(form({ mode: 'pull' }))).not.toHaveProperty('consumer_service_id')
+    // route_to_consumers: absent while off and unchanged, sent when turned on or off again.
+    expect(queueBody(form({ name: 'a' }))).not.toHaveProperty('route_to_consumers')
+    expect(queueBody(form({ name: 'a', route_to_consumers: true }))).toMatchObject({ route_to_consumers: true })
+    expect(queueBody(form({ route_to_consumers: true }), prev)).toEqual({ route_to_consumers: true })
+    expect(queueBody(form({ route_to_consumers: false }), { ...prev, route_to_consumers: true })).toEqual({ route_to_consumers: false })
+    expect(queueBody(form({ route_to_consumers: true }), { ...prev, route_to_consumers: true })).toEqual({})
   })
 })
 

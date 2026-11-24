@@ -38,14 +38,85 @@ type Config struct {
 	Routes                       core.RouteRefresher
 	Edge                         routing.EdgeSource
 	Version, DataDir, ReleaseURL string
-	PanelURL                     func() string
-	HTTP                         *http.Client
-	PublicKey                    string
+	// BundledDir holds the plugins that shipped with this panel build, in a directory per
+	// version (<BundledDir>/<version>/berth-waf-linux-<arch>). Empty: <DataDir>/plugins/bundled.
+	BundledDir string
+	PanelURL   func() string
+	HTTP       *http.Client
+	PublicKey  string
 }
+
+// StateRulesOnly is the node state of an ingress node that enforces custom rules but has no CRS
+// engine installed: the panel has no plugin to give it (none bundled, no signed release).
+const StateRulesOnly = core.WAFStateRulesOnly
+
+// ErrNoPlugin means there is no WAF plugin to install for a version: none bundled with this
+// panel and no signed release. Custom rules still apply on the nodes; the CRS engine does not run.
+var ErrNoPlugin = errors.New("no WAF plugin available")
+
+func noPluginError(why string) error {
+	return fmt.Errorf("%w: No WAF plugin is bundled with this panel and %s (a development or candidate build?); custom rules still apply, the CRS engine does not run", ErrNoPlugin, why)
+}
+
 type NodeStatus struct {
 	Node string `json:"node"`
 	core.WAFPluginStatus
+	// RulesUnsupported: the node's connected agent is too old to evaluate custom rules, so
+	// they are not sent to it and do not apply there.
+	RulesUnsupported bool `json:"rules_unsupported,omitempty"`
+	// RateUnsupported: the node's agent evaluates rules but does not count requests, so rules
+	// with a rate are not sent to it and do not apply there.
+	RateUnsupported bool `json:"rate_unsupported,omitempty"`
 }
+
+// ruleCaps is an optional capability of Agents: whether a node's connected agent evaluates
+// WAFProfile.rules. Without it no node is reported as lacking the capability.
+type ruleCaps interface{ SupportsWAFRules(nodeID string) bool }
+
+func (m *Manager) rulesUnsupported(nodeID string) bool {
+	rc, ok := m.c.Agents.(ruleCaps)
+	return ok && m.c.Agents.Connected(nodeID) && !rc.SupportsWAFRules(nodeID)
+}
+
+// rateCaps is the same for rate rules (Hello.waf_rate_limit).
+type rateCaps interface{ SupportsWAFRateLimit(nodeID string) bool }
+
+func (m *Manager) rateUnsupported(nodeID string) bool {
+	rc, ok := m.c.Agents.(rateCaps)
+	return ok && m.c.Agents.Connected(nodeID) && !rc.SupportsWAFRateLimit(nodeID)
+}
+
+// RateUnsupported lists the connected ingress nodes whose agent does not enforce rate rules.
+// A node that cannot evaluate rules at all is in RulesUnsupported as well.
+func (m *Manager) RateUnsupported(ctx context.Context) ([]string, error) {
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range nodes {
+		if n.Ingress && m.c.Agents != nil && m.rateUnsupported(n.ID) {
+			out = append(out, n.ID)
+		}
+	}
+	return out, nil
+}
+
+// RulesUnsupported lists the connected ingress nodes whose agent cannot evaluate custom rules.
+func (m *Manager) RulesUnsupported(ctx context.Context) ([]string, error) {
+	nodes, err := m.c.Store.System().ListNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, n := range nodes {
+		if n.Ingress && m.c.Agents != nil && m.rulesUnsupported(n.ID) {
+			out = append(out, n.ID)
+		}
+	}
+	return out, nil
+}
+
 type View struct {
 	Settings         core.WAFPlatform `json:"settings"`
 	Nodes            []NodeStatus     `json:"nodes"`
@@ -58,6 +129,7 @@ type Manager struct {
 	reconcile    sync.Mutex
 	err          string
 	nodeErrors   map[string]string
+	rulesOnly    map[string]bool // nodes whose nodeErrors entry is "no plugin to install", not a failure
 	installed    map[string]string
 	ranges       Ranges
 	rangeAttempt time.Time
@@ -79,7 +151,10 @@ func New(c Config) *Manager {
 	if c.PublicKey == "" {
 		c.PublicKey = updates.ReleasePublicKey
 	}
-	m := &Manager{c: c, nodeErrors: map[string]string{}, installed: map[string]string{}, ranges: defaultRanges(), wake: make(chan struct{}, 1), ingest: make(chan batch, 32)}
+	if c.BundledDir == "" && c.DataDir != "" {
+		c.BundledDir = filepath.Join(c.DataDir, "plugins", "bundled")
+	}
+	m := &Manager{c: c, nodeErrors: map[string]string{}, rulesOnly: map[string]bool{}, installed: map[string]string{}, ranges: defaultRanges(), wake: make(chan struct{}, 1), ingest: make(chan batch, 32)}
 	if b, e := c.Store.System().SystemSetting(context.Background(), "waf.cloudflare"); e == nil {
 		var r Ranges
 		if json.Unmarshal(b, &r) == nil && validRanges(r.CIDRs) {
@@ -177,9 +252,14 @@ func (m *Manager) View(ctx context.Context) (*View, error) {
 		if e := m.nodeErrors[n.ID]; e != "" {
 			status.State = "failed"
 			status.Error = e
+			if m.rulesOnly[n.ID] {
+				// Custom rules are enforced by the edge; only the engine is missing, so this is
+				// not a failure of anything that ran.
+				status.State = StateRulesOnly
+			}
 		}
 		m.mu.Unlock()
-		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, WAFPluginStatus: status})
+		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, WAFPluginStatus: status, RulesUnsupported: m.c.Agents != nil && m.rulesUnsupported(n.ID), RateUnsupported: m.c.Agents != nil && m.rateUnsupported(n.ID)})
 	}
 	return v, nil
 }
@@ -248,6 +328,10 @@ func (m *Manager) sync(ctx context.Context) {
 				continue
 			}
 			sum, err := m.stage(ctx, n.Version, arch)
+			if errors.Is(err, ErrNoPlugin) {
+				m.nodeRulesOnly(n.ID, strings.TrimPrefix(err.Error(), ErrNoPlugin.Error()+": "))
+				continue
+			}
 			if err != nil {
 				m.nodeError(n.ID, err.Error())
 				continue
@@ -265,6 +349,7 @@ func (m *Manager) sync(ctx context.Context) {
 		m.mu.Lock()
 		m.installed[n.ID] = want
 		delete(m.nodeErrors, n.ID)
+		delete(m.rulesOnly, n.ID)
 		m.mu.Unlock()
 	}
 	orgs, err := m.c.Store.System().ListOrgs(ctx)
@@ -274,7 +359,22 @@ func (m *Manager) sync(ctx context.Context) {
 		}
 	}
 }
-func (m *Manager) nodeError(id, e string) { m.mu.Lock(); m.nodeErrors[id] = e; m.mu.Unlock() }
+func (m *Manager) nodeError(id, e string) {
+	m.mu.Lock()
+	m.nodeErrors[id] = e
+	delete(m.rulesOnly, id)
+	m.mu.Unlock()
+}
+
+// nodeRulesOnly records that no plugin can be installed on a node. The text still reaches
+// NodeError (promoting an ingress node waits for the engine), but the node is shown as
+// rules_only, not failed.
+func (m *Manager) nodeRulesOnly(id, e string) {
+	m.mu.Lock()
+	m.nodeErrors[id] = e
+	m.rulesOnly[id] = true
+	m.mu.Unlock()
+}
 
 // NodeError returns the last WAF reconciliation failure recorded for a node (sync), or "" if
 // none. The ingress manager surfaces this into a promoting node's phase message so a
@@ -288,10 +388,23 @@ func (m *Manager) stage(ctx context.Context, version, arch string) (string, erro
 	name := "berth-waf-linux-" + arch
 	dir := filepath.Join(m.c.DataDir, "plugins", "waf", version)
 	path := filepath.Join(dir, name)
+	// The plugin that shipped with this panel build comes first: it is covered by the same
+	// install-time verification as the panel binary (SHA256SUMS, minisign with --require-signature)
+	// and needs no network. Only a panel without one asks the release channel.
+	if sum, ok, err := m.stageBundled(version, name, dir, path); ok || err != nil {
+		return sum, err
+	}
 	client := &updates.Client{ReleaseURL: m.c.ReleaseURL, HTTP: m.c.HTTP}
 	rel, err := client.Release(ctx, version)
+	if updates.IsNotFound(err) {
+		return "", noPluginError("no signed release exists for version " + version)
+	}
 	if err != nil {
-		return "", errors.New("WAF release metadata unavailable")
+		var ce *updates.CheckError
+		if errors.As(err, &ce) && ce.Code == updates.CodeNetwork {
+			return "", errors.New("No WAF plugin is bundled with this panel and the release channel is unreachable (" + ce.Msg + "); check the panel's network or reinstall from a release archive")
+		}
+		return "", errors.New("No WAF plugin is bundled with this panel and the release metadata for " + version + " is invalid")
 	}
 	read := func(name string) ([]byte, error) {
 		a, ok := rel.Assets[name]
@@ -320,20 +433,15 @@ func (m *Manager) stage(ctx context.Context, version, arch string) (string, erro
 		return "", errors.New("WAF checksum absent from signed manifest")
 	}
 	sum := hashes[name]
-	if f, e := os.Open(path); e == nil {
-		h := sha256.New()
-		_, e = io.Copy(h, io.LimitReader(f, 64<<20+1))
-		f.Close()
-		if e == nil && hex.EncodeToString(h.Sum(nil)) == sum {
-			return sum, nil
-		}
+	if fileSHA256(path) == sum {
+		return sum, nil
 	}
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
 	a, ok := rel.Assets[name]
 	if !ok {
-		return "", errors.New("this release has no WAF plugin")
+		return "", noPluginError("the signed release for " + version + " has no " + name)
 	}
 	f, err := os.CreateTemp(dir, ".download-*")
 	if err != nil {
@@ -356,6 +464,67 @@ func (m *Manager) stage(ctx context.Context, version, arch string) (string, erro
 		return "", err
 	}
 	return sum, nil
+}
+
+// maxPlugin bounds a plugin binary, bundled or downloaded.
+const maxPlugin = 64 << 20
+
+// fileSHA256 is the hex SHA-256 of a file of at most maxPlugin bytes, "" when it is missing,
+// not a regular file (a symlink is not one: os.Open would follow it to wherever it points,
+// and a bundled or staged plugin is ours, never a link) or too large.
+func fileSHA256(path string) string {
+	li, err := os.Lstat(path)
+	if err != nil || !li.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	// The file opened is the one inspected: a link swapped in between is not followed.
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || !os.SameFile(li, st) || st.Size() > maxPlugin {
+		return ""
+	}
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxPlugin+1)); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// stageBundled stages the plugin that shipped with this panel, if there is one (ok). The
+// checksum is computed here: the bundle is as trusted as the panel binary next to it, which
+// the installer already verified.
+func (m *Manager) stageBundled(version, name, dir, path string) (sum string, ok bool, err error) {
+	if m.c.BundledDir == "" {
+		return "", false, nil
+	}
+	src := filepath.Join(m.c.BundledDir, version, name)
+	sum = fileSHA256(src)
+	if sum == "" {
+		return "", false, nil
+	}
+	if fileSHA256(path) == sum {
+		return sum, true, nil
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return "", true, err
+	}
+	f, err := os.Open(src)
+	if err != nil {
+		return "", true, err
+	}
+	defer f.Close()
+	tmp, err := selfupdate.WriteFileSync(dir, ".verified-*", f, 0600, maxPlugin, sum)
+	if err != nil {
+		return "", true, errors.New("bundled WAF plugin changed while it was being staged")
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", true, err
+	}
+	return sum, true, nil
 }
 func (m *Manager) Download(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" && r.Method != "HEAD" {
@@ -457,6 +626,11 @@ func (m *Manager) Receive(node string, b []byte) {
 	default:
 	}
 }
+
+// maxEventCount bounds WAFEvent.Count on ingestion: a node merges at most what it sees in one
+// merge window, which no node comes near.
+const maxEventCount = 10_000_000
+
 func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 	var es []core.WAFEvent
 	// Matches the agent's per-heartbeat drain batch (wafplugin.eventDrainBatch): a batch this
@@ -493,6 +667,9 @@ func (m *Manager) ingestEvents(ctx context.Context, b batch) {
 		if len(e.RequestID) > 64 || len(e.Method) > 16 || len(e.ClientIP) > 64 || len(e.Host) > 253 || len(e.Matches) > 32 || (e.Action != "log" && e.Action != "block") {
 			continue
 		}
+		// A node reports how many requests a merged event stands for; the value is bounded, not
+		// trusted: it is shown to users and must not overflow what they add up.
+		e.Count = min(max(e.Count, 0), maxEventCount)
 		e.NodeID = b.node
 		e.ProjectID = svc.ProjectID
 		// When it happened, as the node saw it, if that is plausible: events wait on the node

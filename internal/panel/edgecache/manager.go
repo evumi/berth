@@ -177,15 +177,33 @@ func (m *Manager) Purge(ctx context.Context, orgID, serviceID, prefix string) (i
 	if err != nil {
 		return 0, err
 	}
-	now := m.c.Now()
-	m.mu.Lock()
-	n := 0
+	var hosts []string
 	for _, d := range domains {
 		if d.StorageEndpoint || d.StorageBucket != "" {
 			continue
 		}
+		hosts = append(hosts, d.Hostname)
+	}
+	return m.purgeHosts(ctx, hosts, prefix)
+}
+
+// PurgeHosts records a purge of the given storage-host names (a public bucket's domains),
+// optionally limited to a path prefix, and pushes the routes. The caller has resolved the
+// hostnames through the org's own store; nothing here takes a hostname from a request.
+func (m *Manager) PurgeHosts(ctx context.Context, hosts []string, prefix string) (int, error) {
+	if err := validPrefix(prefix); err != nil {
+		return 0, err
+	}
+	return m.purgeHosts(ctx, hosts, prefix)
+}
+
+func (m *Manager) purgeHosts(ctx context.Context, hosts []string, prefix string) (int, error) {
+	now := m.c.Now()
+	m.mu.Lock()
+	n := 0
+	for _, h := range hosts {
 		m.seq++
-		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(d.Hostname), prefix: prefix, at: now}
+		p := purge{id: strconv.FormatInt(now.UnixNano(), 36) + "-" + strconv.FormatInt(m.seq, 36), host: strings.ToLower(h), prefix: prefix, at: now}
 		kept := m.purges[:0]
 		for _, q := range m.purges {
 			if q.host != p.host || !strings.HasPrefix(q.prefix, p.prefix) {

@@ -87,13 +87,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.next(w, r)
 		return
 	}
-	if !allowedRequest(r) || !validBucket(domain.StorageBucket) {
+	verdict := checkRequest(r)
+	if verdict == requestRejected || !validBucket(domain.StorageBucket) {
 		http.NotFound(w, r)
 		return
 	}
 	address, status := h.backend(r.Context(), *domain)
 	if status != 0 {
 		http.Error(w, http.StatusText(status), status)
+		return
+	}
+	if verdict == requestOverride {
+		// VaultS3 5.0.11+ answers anonymous requests with response-* parameters 400, and
+		// dropping them would serve the object with another Content-Type or Content-Disposition
+		// than the link asked for (a text/plain override that keeps HTML from rendering, say).
+		http.Error(w, "response-* query parameters are not supported on a public bucket domain", http.StatusBadRequest)
 		return
 	}
 	proxy := &httputil.ReverseProxy{
@@ -219,43 +227,54 @@ func validBucket(bucket string) bool {
 	return true
 }
 
-func allowedRequest(r *http.Request) bool {
+type requestVerdict int
+
+const (
+	requestRejected requestVerdict = iota
+	requestAllowed
+	// requestOverride is an otherwise valid request carrying a response-* parameter.
+	requestOverride
+)
+
+func checkRequest(r *http.Request) requestVerdict {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-		return false
+		return requestRejected
 	}
 	if r.Method == http.MethodOptions {
 		method := r.Header.Get("Access-Control-Request-Method")
 		if method != "" && method != http.MethodGet && method != http.MethodHead {
-			return false
+			return requestRejected
 		}
 	}
 	if r.URL.Opaque != "" || r.URL.User != nil || !strings.HasPrefix(r.URL.Path, "/") || strings.Trim(r.URL.Path, "/") == "" {
-		return false
+		return requestRejected
 	}
 	// Reject ambiguous escapes rather than letting net/url silently replace RawPath.
 	if r.URL.RawPath != "" {
 		decoded, err := url.PathUnescape(r.URL.RawPath)
 		if err != nil || decoded != r.URL.Path || r.URL.EscapedPath() != r.URL.RawPath {
-			return false
+			return requestRejected
 		}
 	}
 	for component := range strings.SplitSeq(r.URL.Path, "/") {
 		if component == "." || component == ".." || strings.ContainsAny(component, "\\\x00") {
-			return false
+			return requestRejected
 		}
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return false
+		return requestRejected
 	}
+	verdict := requestAllowed
 	for key := range query {
 		switch key {
 		case "response-content-type", "response-content-language", "response-expires", "response-cache-control", "response-content-disposition", "response-content-encoding":
+			verdict = requestOverride
 		default:
-			return false
+			return requestRejected
 		}
 	}
-	return true
+	return verdict
 }
 
 var requestHeaders = []string{

@@ -43,6 +43,7 @@ func TestExternalIngressAPI(t *testing.T) {
 		{ID: "nod_ing1", Name: "sg-ingress", Region: "sg", Status: core.NodeOnline, PublicIP: "203.0.113.51", ExternalAllowlist: true},
 		{ID: "nod_ing2", Name: "us-ingress", Region: "us", Status: core.NodeOnline, PublicIP: "203.0.113.52", ExternalAllowlist: true},
 		{ID: "nod_plain", Name: "plain", Status: core.NodeOnline, PublicIP: "203.0.113.53"},
+		{ID: "nod_pod", Name: "pod-ingress", Status: core.NodeOnline, PublicIP: "203.0.113.54", ExternalAllowlist: true, ContainerEngine: core.EnginePodman},
 	} {
 		n := n
 		must(t, h.db.System().UpsertNode(ctx, &n))
@@ -75,6 +76,22 @@ func TestExternalIngressAPI(t *testing.T) {
 	c.must(200, "PATCH", "/nodes/nod_plain", map[string]any{"database_ingress": true}, nil)
 	c.must(409, "PUT", ing, map[string]any{"enabled": true, "nodes": []string{"nod_plain"}}, nil)
 	c.must(200, "PATCH", "/nodes/nod_plain", map[string]any{"database_ingress": false}, nil)
+	// A Podman node serves listeners like any other (its dataplane, without the forwarder): once
+	// authorized it is offered. Whether its agent can is the sync's call (agent_too_old).
+	c.must(200, "PATCH", "/nodes/nod_pod", map[string]any{"database_ingress": true}, nil)
+	var pv struct {
+		Available []struct {
+			NodeID string `json:"node_id"`
+		} `json:"available"`
+	}
+	c.must(200, "GET", ing, nil, &pv)
+	offered := false
+	for _, a := range pv.Available {
+		offered = offered || a.NodeID == "nod_pod"
+	}
+	if !offered {
+		t.Fatal("an authorized Podman node is not offered as a database ingress")
+	}
 	// Validation of the list.
 	c.must(422, "PUT", ing, map[string]any{"enabled": true, "nodes": []string{}}, nil)
 	c.must(422, "PUT", ing, map[string]any{"enabled": true, "nodes": []string{"nod_ing1", "nod_ing1"}}, nil)
@@ -82,7 +99,7 @@ func TestExternalIngressAPI(t *testing.T) {
 	// Off by default: the GET shows the offer.
 	var v ingressView
 	c.must(200, "GET", ing, nil, &v)
-	if v.Enabled || len(v.Nodes) != 0 || len(v.Available) != 2 {
+	if v.Enabled || len(v.Nodes) != 0 || len(v.Available) != 3 {
 		t.Fatalf("initial view %+v", v)
 	}
 

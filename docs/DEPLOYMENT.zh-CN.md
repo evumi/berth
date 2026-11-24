@@ -102,6 +102,11 @@ ss -lntup
 
 单机不需要组网用的 UDP 端口（41641、3478）；UDP 443 在任何部署方式下都是可选的。7000、7001 不需要向全公网开放。使用 Headscale mesh 时，节点加入 mesh 后 agent 会把控制连接切到面板自己的 mesh 地址（§8.6），因此 TCP 7001 只需在节点注册期间对该节点来源 IP 可达。没有 mesh 时 7001 优先走私网；首次注册尚无私网时仅放行新节点来源 IP。数据库外部访问仅放行实际选用的端口及客户端来源。Berth 不会修改任何防火墙。
 
+**宿主机防火墙（ufw、firewalld）。**
+
+- *网关端口不需要你放行。* 容器通过自己网桥的网关地址访问 agent：项目 config（7300）、KV（7301）、KV 读（7302）、对象存储网关（7305）及其读端口（7306），以及预览数据库网关（7310 起）。agent 在自己的 `BERTH-ISO-IN` 链里装这些规则，本版本起它们是 `ACCEPT` 而不是 `RETURN`，所以 INPUT 默认丢弃的主机（Docker 节点上 ufw 的默认值、firewalld 的 zone）不再丢掉它们。不要把这些端口对网络开放：它们只在网桥网关上应答。升级前，这样的节点上容器访问 7300–7306 会超时（见 §12）。
+- *数据库 multi-ingress。* 被选为数据库入口的节点（`database_ingress`）在宿主机上监听该数据库的外部端口，和 80/443 一样。在宿主机防火墙放行该端口（`sudo ufw allow <端口>/tcp`，或 `firewall-cmd --permanent --add-port=<端口>/tcp && firewall-cmd --reload`；Podman 节点见 §7.5）。Berth 的白名单只收窄来源，打不开防火墙已关的端口。multi-ingress 的 DNS 需要平台基础域名、开启了“数据库证书”的 DNS 提供商和 `*.db` 泛域名证书（§9）；sslip.io / nip.io 做不到。
+
 ## 3. 安装控制节点
 
 ### 3.1 固定版本并取得安装器
@@ -484,7 +489,7 @@ Cloudflare"）。Agent 会把信任的网段持久化到数据目录，在该节
 - rootful 系统服务：`podman.socket`，监听 `/run/podman/podman.sock`。不接受 rootless Podman。
 - cgroup v2。
 - `iptables` 命令（安装 `iptables-nft` 即可，netavark 使用 nftables 时同样需要）。
-- `nft` 命令，以及支持 nftables `fib` 表达式（`nft_fib`）的内核。netavark 发布容器端口需要这两者；
+- `nft` 命令，以及支持 `inet` 族 nftables `fib` 表达式（`nft_fib_inet`）的内核。netavark 发布容器端口需要这两者；
   发行版自带内核都支持，部分精简或自定义内核不支持。
 - §7.3 中的常规节点前提（私网配置、mesh 模式下的 Tailscale）。节点上不需要 Docker。
 
@@ -525,15 +530,29 @@ sudo podman ps --filter name=berth-traefik
   写入它，检查失败时删除它。网桥 DNS 由 aardvark-dns 在网桥网关上
   应答（不存在 `127.0.0.11`），安装脚本的 gVisor 检查也经由它解析。`--no-gvisor` 和
   `--gvisor-only` 的用法与 Docker 节点相同。
+- **firewalld（Fedora、RHEL）。** 作为数据库 multi-ingress 入口的节点在宿主机本机监听数据库的外部端口，
+  firewalld 的 zone 也要放行该端口，和 80/443 一样：
+  `sudo firewall-cmd --permanent --add-port=<端口>/tcp && sudo firewall-cmd --reload`。Berth 在 `iptables`
+  INPUT 里的白名单链只收窄来源，打不开 firewalld 已关的端口。
 - **防火墙。** Berth 针对转发流量的隔离链位于 `mangle` 表。
 - **SELinux。** Traefik 的配置目录以 `z` 选项挂载，由 Podman 为容器重新打标签。目前尚未在
   enforcing 模式的主机上实测。
+- **Agent forwarder 与它的 DNS。** forwarder 在 Podman 节点上与 Docker 节点一样运行（复制型 Redis
+  不再用 HAProxy，读端口有延迟阈值，按就近后端排序，外部 TLS 端口由 dataplane 提供）。aardvark-dns 仍占用
+  每个网桥网关的 53 端口并继续作为容器的解析器；agent 的 DNS 为每个环境网络额外监听一个地址，该地址取自
+  `--vip-range`，位于 `berth-vip` 接口上，容器创建时把它设为 DNS 服务器，aardvark-dns 从宿主机把
+  不认识的服务名和公网域名转发到这个地址。容器无法自己查询这些地址（Berth 的网桥丢弃整个地址段）。
+  宿主机防火墙无需为此放行：aardvark-dns 的查询是宿主机本地流量，容器发往网关的查询由 Berth 自己的
+  INPUT 规则放行（`ACCEPT`，所以 ufw 和 firewalld 的默认策略不会丢弃它们）。agent 更新前创建的容器仍用
+  引擎自带的 DNS，重新部署前都算旧容器；见第 12 节“Podman 节点上的 forwarder”。
 - **卸载。** `scripts/uninstall.sh` 从 `berth-agent.service` 读取引擎，然后通过 `podman` 清理，
   不触碰 Docker。如果该单元已被删除，请加上 `--engine podman`。
 
 当前限制：
 
-- Podman 节点上 agent forwarder 处于关闭状态，东西向流量使用 HAProxy env proxy。
+- Podman 节点上的 agent forwarder 无法运行时（非 root、`--vip-range` 与主机网络重叠、dataplane 无法
+  提供服务），agent 会在日志中记录原因并作为 `db_forwarder_off_reason` 上报，东西向流量仍像以前一样
+  使用 HAProxy env proxy。
 - 控制节点仍然需要 Docker（面板 registry 和 Headscale 运行在其上）；`scripts/install.sh` 没有
   Podman 选项。
 - 不支持原地迁移。安装脚本拒绝切换已安装节点的引擎（两个方向都拒绝）：先排空节点、从面板移除、
@@ -804,6 +823,13 @@ Agent 转发器的监听、已转发的连接（east-west 流量、复制版 Red
 
 ### 升级与离线安装
 
+- 带读地址的版本（`POSTGRES_READ_URL`、`MYSQL_READ_URL`、`REDIS_READ_URL`）：PostgreSQL 和 MySQL 的代理脚本变了，所以**升级后每个 PostgreSQL 和 MySQL 数据库的第一次部署会替换一次代理**。这些数据库的客户端在旧代理排空时重连一次，由代理持有的外部端口在新代理健康前拒绝外部连接；请安排好这次部署（见 ARCHITECTURE §16b "Read entries"）。先升级 panel 再升级 agent；`--db-read-max-lag`（默认 30 秒）决定落后的副本何时离开读入口。Redis 读端口由 agent forwarder 提供；仍用 HAProxy 的数据库由 HAProxy 代理提供（没有延迟阈值）。
+- 区域服务、对象存储集群、数据库迁移和 Podman forwarder 的版本（v0.2.1）。先升级 panel，再升级每个 agent；大多数功能需要新 agent，旧 agent 保持旧行为（没有网关、没有区域单元、没有读热备），控制台会按节点说明。
+  - **Podman 节点：** agent 升级后 forwarder 开始运行（§7.5）。升级前创建的容器仍用引擎自带的 DNS，算旧容器：**把应用重新部署一次**（数据库在下次部署时）才会切到 forwarder。在那之前复制型 Redis 仍用 HAProxy。
+  - **使用对象存储的应用：** `BERTH_S3_INTERNAL_ENDPOINT`，以及有热备提供读之后的 `BERTH_S3_READ_*`，只在部署时注入：在装了新 agent 的节点上把它们重新部署一次。在那之前它们走公开端点，仍能工作。
+  - **区域 KV 和队列：** 先升级所有 agent，再把项目切到 `regional`。旧 agent 仍收到 home 单元，行为和 `single` 一样。
+  - **WAF：** 发布包现在带 `berth-waf` 插件，`install.sh`（和面板自更新）按 `SHA256SUMS` 校验并装到 `<data-dir>/plugins/bundled/<version>/`。没有任何插件的节点显示 `rules_only`，仍执行自定义规则和限流。
+  - **带 ufw 的 Docker 节点：** 升级后的 agent 自己装上 `ACCEPT` 规则，不需要改 ufw。
 - 面板更新使用公开 R2，默认每 6 小时检查；也可手动检查。先 panel 后 agents，确认全部完成，离线节点另行追踪。
 - 可选 WAF/MoeJS 使用匹配版本的独立签名资产；普通业务服务不需要添加插件依赖。
 - 通过同版本安装器重跑可修复安装；升级使用新版本脚本与 `--version`。不要无意降级。
@@ -847,6 +873,17 @@ sudo systemctl start berth-panel
 | 数据库显示外部设置但连不上 | 实际生效状态、port、节点 DNS、CIDR、证书 hosts | 用真实客户端逐层检查，不要把“保存成功”当可连接 |
 | HTTP 指标一直为空 | 是否有公共 HTTP domain、agent 版本、scrape、实际请求 | 等首分钟，查入口指标；数据库/内部服务无此统计是预期 |
 | 升级后数据库部署仍在使用或拉取 HAProxy | 部署时间线里点名节点和原因的那条事件 | 见下文“升级后部署仍使用 HAProxy” |
+| Podman 节点：容器里服务名解析不了，或其 Redis 仍用 HAProxy | `podman exec <ctr> cat /etc/resolv.conf`、`ip -4 addr show dev berth-vip`、`ss -lunp 'sport = :53'` | 见下文“Podman 节点上的 forwarder” |
+| ufw 或 firewalld 节点上的容器访问 KV、队列、config 或 S3 网关（7300–7306）超时 | agent 版本；`iptables -S BERTH-ISO-IN \| grep 'dport 73'` 每个网桥是否都是 `-j ACCEPT` | 升级 agent（旧版写的是 `RETURN`，之后被宿主机的丢弃策略丢掉）；不要把这些端口对网络开放 |
+| 数据库 multi-ingress 节点一直不就绪，或客户端经它连不上 | 数据库外部访问页里该节点的状态和原因；`ss -ltn` 看端口；宿主机防火墙 | 在该节点防火墙放行外部端口（§2、§7.5）；agent 没有 forwarder 的节点是 `agent_too_old`；DNS 在几秒内跟随就绪状态，已解析的客户端会按 60 秒 TTL 保留旧地址 |
+| PostgreSQL 或 MySQL 主节点所在机器没了，写入挂起或失败 | 数据库页的成员卡片，`GET .../database/promotion` 的 `blockers` | 不会自动切换。过了 `--offline-grace`，由所有者提升一个副本，见 [RECOVERY](RECOVERY.md) §5a。Redis、libSQL 和 MongoDB 自己恢复 |
+| 节点回来后，原来的数据库主节点拒绝写入 | 服务时间线里的隔离和排队的复制事件 | 预期行为：原主节点被隔离，并从新主节点重新复制；等面板排的那次部署完成 |
+| 对象存储集群返回 503 或显示 `no_quorum` | 存储页的成员列表和 `storage_*` 告警 | 必须有多数成员在线。把节点恢复，或替换节点已永久丢失的成员；选举期间落到旧 leader 的写入会得到一次 503，由 SDK 重试 |
+| 公开桶域名返回旧对象 | 桶的缓存设置；响应里的 `X-Berth-Cache` | 覆盖和删除不会自动清除缓存：等 TTL 加 stale-while-revalidate，或在存储页按前缀清除；见 [EDGE-CACHE](EDGE-CACHE.md) |
+| 区域队列的消息一直没到 | 队列页里每个地域的积压和消费者 | 带 `region` 发出的消息只由运行在该地域的消费者接收；在那里起一个，或不带 `region` 发送 |
+| 城市请求头（`X-Berth-Client-City`）不出现 | 平台 geo 设置里的 `city`、节点的 geo 状态（`city`、`city_database`）、节点日志里的 `GeoIP city database download failed` | City Lite（约 130 MB）是第二个下载，失败会按退避重试；国家请求头不依赖它。见 [GEO-ROUTING](GEO-ROUTING.zh-CN.md) |
+| WAF 节点显示 `rules_only` | 平台 WAF 页的节点状态和原因 | 没有插件可部署：用带 `berth-waf` 的发布包，或与面板版本一致的签名发布；期间自定义规则和限流仍然生效 |
+| 用户被两步验证拦在登录外 | 他们的恢复码；审计日志 | 用恢复码登录（每个只能用一次）。平台管理员可以为他们关闭两步验证（用户的“重置两步验证”，即 `DELETE /platform/accounts/users/{user}/two-factor`，需二次验证）；用户会收到邮件，并可再次开启 |
 
 ### 升级后部署仍使用 HAProxy
 
@@ -870,6 +907,27 @@ docker ps --filter label=berth.managed=1 \
 ```
 
 运行中、带 `instance` 或 `job`、`resolver` 为空且 `system` 为空的行就是遗留容器。
+
+### Podman 节点上的 forwarder
+
+Podman 节点上的容器通过网络网关上的 aardvark-dns 解析，它把不认识的名字交给 agent 的 DNS，后者监听在该网络专属的
+地址上（`berth-vip` 上的一个 `/32`，取自 `--vip-range`）。按顺序检查：
+
+1. 节点报告了 forwarder：节点页面（或 `journalctl -u berth-agent | grep forwarder`）显示 `agent forwarder on`，
+   或给出关闭原因（非 root、`--vip-range` 与主机网络重叠、dataplane 未响应、53 端口被通配解析器占用）。修好后重启 `berth-agent`。
+2. `ip -4 addr show dev berth-vip` 除服务的虚拟 IP 外，每个环境网络还有一个地址；`ss -lunp 'sport = :53'` 显示
+   `berth-dataplane` 监听在这些地址上，aardvark-dns 监听在各网关（`10.89.x.1`）上。缺少 DNS 地址说明该网络还没在节点上，或
+   agent 添加失败（看它的日志）。
+3. 在容器里：`cat /etc/resolv.conf` 是网关加 `search agent.berth.internal` 与 `ndots:15`；
+   `podman inspect <ctr> --format '{{.HostConfig.Dns}} {{index .Config.Labels "berth.resolver"}}'` 第一个是该网络的 DNS 地址，
+   标签是 `agent-search`。没有该标签的容器是在 agent 更新前（或 forwarder 关闭期间）创建的：重新部署它。
+   相对名字可用（`nslookup redis`）；在宿主机上 `dig @<该网络的 DNS 地址> redis.<env>.berth.internal` 同样能应答。
+4. `iptables -S BERTH-ISO-IN | grep 'dport 53'` 对每个环境网关列出一条来自自己网桥的 `ACCEPT` 和一条 `DROP`；
+   没有规则点名 DNS 地址，且 `-d 198.18.0.0/15 -j DROP` 在它们之前。
+5. 只有公网域名失败：agent 的 DNS 把它们转发到宿主机解析器（`/etc/resolv.conf`，否则 `/run/systemd/resolve/resolv.conf`）；
+   用 systemd-resolved 时 `resolvectl status` 必须有上游。dataplane 停止期间 aardvark-dns 超时后会改用宿主机解析器，所以只有 Berth 名字失败。
+
+在 Podman 节点上查看遗留容器：用 `podman ps`，参数与下面相同。
 
 **节点访问不了 Docker Hub。** agent 会直接使用节点本地已有的 Berth 固定代理镜像（按 digest 固定的 `haproxy`、`edoburu/pgbouncer`、`proxysql/proxysql`），
 不再询问 registry：无论是原引用、经镜像站拉取（同 digest 不同名称），还是 `docker load` 导入的（任何名字，哪怕只是一个普通 tag）。只认节点架构对应的那份镜像，节点清理也会保留它。手工导入方法（在能拉取的机器上，选节点的架构）：

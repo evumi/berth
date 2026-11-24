@@ -8,7 +8,7 @@ import { defineChart, colorLegend, lineY } from '@tanstack/charts'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
-import { AlarmClock, ArrowLeft, Cloud, Eye, KeyRound, ListOrdered, Pencil, Plus, RotateCcw, Send, Settings2, ShieldCheck, Skull, Target, Trash2, X } from 'lucide-react'
+import { AlarmClock, ArrowLeft, Cloud, Eye, KeyRound, ListOrdered, Pencil, Plus, RotateCcw, Send, Settings2, ShieldCheck, Skull, Target, Trash2, TriangleAlert, X } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
@@ -21,6 +21,7 @@ import type {
   List,
   PendingAlarm,
   Queue,
+  QueueCell,
   QueueDelivery,
   QueueDetail,
   QueueMessage,
@@ -49,28 +50,34 @@ import {
   type Snippet,
 } from '@/lib/queues'
 import { cloudflareSnippets } from '@/lib/api-tokens'
+import { isRegional } from '@/lib/valkey-cells'
 import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { toastError } from './shell'
-import { CopyButton, Dot, ErrorState, Segmented } from './common'
+import { CopyButton, Dot, ErrorState, Mono, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
-import { Badge } from './ui/badge'
+import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
 import { DataTable, TableSkeleton, columnHelper } from './ui/data-table'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from './ui/feedback'
 import { Checkbox, Field, Input, NativeSelect } from './ui/input'
+import { SwitchRow } from './project-settings'
 import { CodeEditor } from './code-editor'
 import { CodeBlock } from './code-block'
 import { TabCount } from './ui/tabs'
+
+const cellTone = { none: 'neutral', provisioning: 'progress', ready: 'ok', failed: 'danger', deleting: 'warn' } as const
 
 export interface QueueCtx {
   org: string
   project: string
   env: Environment
   canWrite: boolean
+  /** Regional projects: the Valkey cell queue data comes from ('' is the home cell, and the only one otherwise). */
+  region?: string
 }
 
 const PAGE = 50
@@ -175,7 +182,7 @@ const col = columnHelper<Queue>()
 export function QueueList({ ctx, onOpen }: { ctx: QueueCtx; onOpen: (name: string) => void }) {
   const t = useT()
   const { org, project, env, canWrite } = ctx
-  const list = useQuery(q.queues(org, project, env.id))
+  const list = useQuery(q.queues(org, project, env.id, ctx.region))
   const [editing, setEditing] = React.useState<Queue | 'new'>()
   const [deleting, setDeleting] = React.useState<Queue>()
   const items = list.data?.items ?? []
@@ -185,7 +192,14 @@ export function QueueList({ ctx, onOpen }: { ctx: QueueCtx; onOpen: (name: strin
         header: t.queues.columns.name,
         cell: (c) => (
           <div className="flex min-w-0 flex-col gap-1 py-1">
-            <span className="truncate font-mono text-sm font-medium text-title">{c.getValue()}</span>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <span className="truncate font-mono text-sm font-medium text-title">{c.getValue()}</span>
+              {!!c.row.original.warnings?.length && (
+                <span className="shrink-0 text-warning-fg" role="img" aria-label={c.row.original.warnings.join(' ')} title={c.row.original.warnings.join('\n')} data-testid="queue-warning">
+                  <TriangleAlert className="size-3.5" />
+                </span>
+              )}
+            </span>
             <ModeLine queue={c.row.original} />
           </div>
         ),
@@ -289,6 +303,7 @@ function formOf(qu?: Queue): QueueForm {
     max_attempts: n('max_attempts'),
     timeout_seconds: n('timeout_seconds'),
     retention_seconds: qu?.retention_seconds ?? QUEUE_DEFAULTS.retention_seconds,
+    route_to_consumers: qu?.route_to_consumers ?? false,
   }
 }
 
@@ -311,6 +326,9 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
   const [f, setF] = React.useState<QueueForm>(() => formOf(queue))
   const [error, setError] = React.useState<{ field: QueueFormField | 'form'; text: string }>()
   const hasConsumers = useHasConsumers(ctx)
+  // The setting only means something while the project's KV store is regional.
+  const caps = useQuery(q.capabilities(org, project))
+  const regional = isRegional(caps.data?.valkey)
   const set = <K extends keyof QueueForm>(k: K, v: QueueForm[K]) => setF((p) => ({ ...p, [k]: v }))
   const save = useMutation({
     mutationFn: () => {
@@ -321,7 +339,7 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
       toast(isNew ? F.created : F.saved)
       // Show the answer at once (a reopened dialog must not show the old settings), then refetch.
       if (res)
-        qc.setQueryData<List<Queue>>(q.queues(org, project, env.id).queryKey, (prev) =>
+        qc.setQueryData<List<Queue>>(q.queues(org, project, env.id, ctx.region).queryKey, (prev) =>
           prev ? { ...prev, items: isNew ? [...prev.items, res].sort((a, b) => a.name.localeCompare(b.name)) : prev.items.map((x) => (x.name === res.name ? res : x)) } : prev,
         )
       void qc.invalidateQueries({ queryKey: qk.queues(org, project, env.id) })
@@ -439,6 +457,9 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
               </NativeSelect>
             </Field>
           </div>
+          {(regional || f.route_to_consumers) && (
+            <SwitchRow id="q-route" label={F.routeToConsumers} hint={F.routeToConsumersHint} checked={f.route_to_consumers} onChange={(v) => set('route_to_consumers', v)} />
+          )}
           {error?.field === 'form' && <Callout tone="danger">{error.text}</Callout>}
           <button type="submit" hidden />
         </form>
@@ -501,7 +522,8 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
   const t = useT()
   const qc = useQueryClient()
   const { org, project, env, canWrite } = ctx
-  const detail = useQuery(q.queue(org, project, env.id, name))
+  const region = ctx.region ?? ''
+  const detail = useQuery(q.queue(org, project, env.id, name, region))
   const [tab, setTab] = React.useState<'deliveries' | 'dlq'>('deliveries')
   const [dialog, setDialog] = React.useState<'edit' | 'delete' | 'send'>()
   const back = (
@@ -528,9 +550,10 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
   const qu = detail.data
   const s = qu?.stats ?? undefined
   const S = t.queues.stats
+  // A message, replay or purge changes this queue in this cell: its detail, deliveries and dead letters, and the list's numbers.
   const invalidate = () => {
-    void qc.invalidateQueries({ queryKey: qk.queue(org, project, env.id, name) })
-    void qc.invalidateQueries({ queryKey: [...qk.queues(org, project, env.id), 'list'] })
+    void qc.invalidateQueries({ queryKey: qk.queueCell(org, project, env.id, name, region) })
+    void qc.invalidateQueries({ queryKey: qk.queuesCell(org, project, env.id, region) })
   }
   return (
     <section className="flex min-w-0 flex-col gap-3" aria-label={name} data-testid="queue-detail">
@@ -556,6 +579,11 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
           </div>
         )}
       </div>
+      {qu?.warnings?.map((w) => (
+        <Callout key={w} tone="warn" title={t.kvCells.warningTitle}>
+          <span data-testid="queue-cell-warning">{w}</span>
+        </Callout>
+      ))}
       <StatTiles
         testId="queue-stats"
         loading={!qu}
@@ -566,22 +594,23 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
           { label: S.dead, hint: S.deadHint, value: s?.dead, danger: true },
         ]}
       />
+      {!!qu?.cells?.length && <CellsList cells={qu.cells} current={region} />}
       <div className="grid gap-3 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <SeriesCard qu={qu} />
         <SettingsCard qu={qu} />
       </div>
       <Segmented aria-label={name} value={tab} onChange={setTab} className="self-start" options={(['deliveries', 'dlq'] as const).map((value) => ({ value, label: <>{t.queues.detail.tabs[value]}{value === 'dlq' && s ? <TabCount>{s.dead.toLocaleString()}</TabCount> : null}</> }))} />
       {tab === 'deliveries' ? (
-        <Deliveries query={q.queueDeliveries(org, project, env.id, name)} testId="queue-deliveries" />
+        <Deliveries query={q.queueDeliveries(org, project, env.id, name, region)} testId="queue-deliveries" />
       ) : (
         <DeadList
           ctx={ctx}
           testId="queue-dlq"
-          queryKey={[...qk.queue(org, project, env.id, name), 'dlq']}
-          fetchPage={(cursor) => api.queueDlq(org, project, env.id, name, { cursor, limit: PAGE })}
-          replay={(b) => api.replayDlq(org, project, env.id, name, b).then((r) => r.replayed)}
-          purge={(b) => api.purgeDlq(org, project, env.id, name, b).then((r) => r.purged)}
-          message={(id) => api.queueMessage(org, project, env.id, name, id)}
+          queryKey={[...qk.queueCell(org, project, env.id, name, region), 'dlq']}
+          fetchPage={(cursor) => api.queueDlq(org, project, env.id, name, { cursor, limit: PAGE }, region)}
+          replay={(b) => api.replayDlq(org, project, env.id, name, b, region).then((r) => r.replayed)}
+          purge={(b) => api.purgeDlq(org, project, env.id, name, b, region).then((r) => r.purged)}
+          message={(id) => api.queueMessage(org, project, env.id, name, id, region)}
           onChanged={invalidate}
           copy={{ empty: t.queues.dlq.empty, emptyHint: t.queues.dlq.emptyHint, replayTitle: t.queues.dlq.replayTitle, replayBody: t.queues.dlq.replayBody, replay: t.queues.dlq.replay, replaySelected: t.queues.dlq.replaySelected }}
         />
@@ -684,6 +713,42 @@ function SettingsCard({ qu }: { qu?: QueueDetail }) {
           : Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="my-2.5 h-4 w-full" />)}
       </dl>
     </Card>
+  )
+}
+
+/** A regional queue in every cell: its numbers there and whether a consumer runs on the nodes that use it. */
+function CellsList({ cells, current }: { cells: QueueCell[]; current: string }) {
+  const t = useT()
+  const K = t.kvCells
+  return (
+    <section aria-label={K.cellsTitle} data-testid="queue-cells">
+      <h3 className="text-md font-medium text-title">{K.cellsTitle}</h3>
+      <ul className="mt-2 divide-y divide-border-light border-y border-border-light">
+        {cells.map((c) => {
+          const key = c.home ? '' : c.region
+          const s = c.stats
+          return (
+            <li key={key || 'home'} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2.5" data-testid={`queue-cell-${c.region || 'home'}`} aria-current={key === current ? 'true' : undefined}>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <Dot tone={cellTone[c.status]} pulse={c.status === 'provisioning'} />
+                  <Mono className={cn('text-base', key === current ? 'font-medium text-title' : 'text-subtitle')}>{c.region || K.home}</Mono>
+                  {c.home && !!c.region && <Chip>{K.home}</Chip>}
+                </div>
+                <p className="mt-0.5 font-desc text-sm tabular-nums text-description">{s ? K.cellStats(s.ready, s.in_flight, s.delayed, s.dead) : t.caps.valkeyStatus[c.status]}</p>
+              </div>
+              <span
+                className={cn('flex items-center gap-1.5 font-desc text-sm', c.has_consumer === false ? 'text-warning-fg' : 'text-description')}
+                data-testid={`queue-cell-consumer-${c.region || 'home'}`}
+                data-consumer={c.has_consumer === null ? 'pull' : String(c.has_consumer)}
+              >
+                {c.has_consumer === null ? K.pull : c.has_consumer ? K.hasConsumer : K.noConsumer}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </section>
   )
 }
 
@@ -1106,7 +1171,7 @@ export function SendDialog({ ctx, name, onClose, onSent }: { ctx: QueueCtx; name
   const [delay, setDelay] = React.useState('')
   const [error, setError] = React.useState<{ field: 'body' | 'delay' | 'form'; text: string }>()
   const send = useMutation({
-    mutationFn: (body: Parameters<typeof api.sendQueueMessage>[4]) => api.sendQueueMessage(ctx.org, ctx.project, ctx.env.id, name, body),
+    mutationFn: (body: Parameters<typeof api.sendQueueMessage>[4]) => api.sendQueueMessage(ctx.org, ctx.project, ctx.env.id, name, body, ctx.region),
     onSuccess: (r) => {
       toast(r.deduplicated ? S.deduplicated(r.id) : S.sent(r.id))
       onSent()

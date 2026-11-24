@@ -39,6 +39,7 @@ export type QueueForm = {
   consumer_service_id: string
   path: string
   retention_seconds: number
+  route_to_consumers: boolean
 } & Record<QueueNumberField, string>
 
 export type QueueFormField = 'name' | 'consumer_service_id' | 'path' | QueueNumberField
@@ -87,6 +88,8 @@ export function queueBody(f: QueueForm, prev?: Queue): QueueInput {
     max_attempts: Number(f.max_attempts),
     timeout_seconds: Number(f.timeout_seconds),
     retention_seconds: f.retention_seconds,
+    // Only sent once it matters: older panels know no such field.
+    ...(f.route_to_consumers || prev?.route_to_consumers ? { route_to_consumers: f.route_to_consumers } : {}),
   }
   if (!prev) return { name: f.name.trim(), ...full }
   const out: Record<string, unknown> = {}

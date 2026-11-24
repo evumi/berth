@@ -26,10 +26,11 @@ function StoragePage() {
   const environments = capabilityEnvironments(data.items)
   const production = environments.find((e) => e.kind === 'production')
   const env = environments.find((e) => e.id === (data.items.some((old) => old.id === search.env && old.kind === 'preview') ? 'preview' : search.env)) ?? production
-  const canWrite = can(useOrgRole(org), 'member')
+  const role = useOrgRole(org)
+  const canWrite = can(role, 'member')
   return <>
     <PageHeader title={t.storage.title} description={t.storage.description} />
     <EnvTabs reset={{ org, project, capability: 'storage' }} envs={environments} current={env?.id} onSelect={(id) => navigate({ search: id === production?.id ? {} : { env: id }, replace: true })} />
-    {env && <StorageManager key={env.id} ctx={{ org, project, environment: env.id }} canWrite={canWrite} />}
+    {env && <StorageManager key={env.id} ctx={{ org, project, environment: env.id }} canWrite={canWrite} isOwner={can(role, 'owner')} />}
   </>
 }

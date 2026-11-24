@@ -29,6 +29,7 @@ Berth reads and writes `X-Berth-*` headers in four places. The edge removes ever
 | `UPSTREAM_ERROR` | 502 | the application did not answer |
 | `UPSTREAM_TIMEOUT` | 504 | the application took too long |
 | `WAF_BLOCKED` | 403 | the request was blocked by the firewall |
+| `WAF_RATE_LIMITED` | 429 | a firewall rate rule refused the request; `Retry-After` says when to retry |
 | `WAF_UNAVAILABLE` | 503 | a required firewall check is unavailable |
 | `REQUEST_RULES_UNAVAILABLE` | 503 | required request rules are unavailable |
 
@@ -51,12 +52,15 @@ The header is absent when the cache is off. Behind Cloudflare, a Cloudflare cach
 | `X-Berth-Request-Id` | the request id, the last part of `X-Berth-Id` | always, through the edge |
 | `X-Berth-Client-IP` | the visitor's IP address | when the edge can resolve it |
 | `X-Berth-Client-Country` | two-letter country code such as `SG` | when it can be established |
+| `X-Berth-Client-City`, `X-Berth-Client-Region` | the visitor's city and first-level region, percent-encoded UTF-8 (`Z%C3%BCrich`) | only when a platform admin turned on city headers, and the location is known |
+| `X-Berth-Client-Latitude`, `X-Berth-Client-Longitude` | decimal degrees with at most 4 decimals | same as above, both or neither |
 | `X-Berth-User` | the signed-in visitor's email | only when the project opts in |
 
 - The country comes from a verified Cloudflare request or the node's GeoIP database. When it is unknown the header is absent, never an empty value or `XX`. Client IP is absent in the same way.
+- City, region and coordinates are off by default. They are city-level estimates: mobile networks often resolve to the carrier's city, VPN users to the exit's, and the coordinates are the city's centre. Decode the names (`decodeURIComponent`). The data is DB-IP City Lite (CC BY 4.0): credit DB-IP if you show it to visitors.
 - `X-Berth-User` is sent for hostnames behind Berth sign-in (project settings, Protection), when "Pass the signed-in user's email to the app" is on (`protection.forward_user` in the API). Visitors who arrive with a share link get no `X-Berth-User`.
 - These headers are trustworthy only when requests reach your app through Berth. A direct connection to the container does not carry them.
-- A response whose `Vary` lists `X-Berth-Client-IP` or `X-Berth-Client-Country` skips the edge cache and is marked `private`. If you personalize a response with these headers, send that `Vary`, or `Cache-Control: no-store`, so a shared response is not served to other visitors.
+- A response whose `Vary` lists `X-Berth-Client-IP` or `X-Berth-Client-Country` skips the edge cache and is marked `private`; so does one that lists a city header (`X-Berth-Client-City`, `-Region`, `-Latitude`, `-Longitude`). If you personalize a response with these headers, send that `Vary`, or `Cache-Control: no-store`, so a shared response is not served to other visitors.
 
 ```js
 // Node.js

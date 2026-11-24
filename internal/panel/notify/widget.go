@@ -131,6 +131,12 @@ var widgetSubjects = map[string][2]string{
 	ServiceMemoryHigh:     {"内存使用率", "Memory use"},
 	NodeDiskHigh:          {"磁盘使用率", "Disk use"},
 	UptimeDown:            {"可用性监控", "Uptime check"},
+	StorageMemberOffline:  {"存储成员", "Storage member"},
+	StorageNoQuorum:       {"存储多数派", "Storage quorum"},
+	StorageNoLeader:       {"存储 leader", "Storage leader"},
+	StorageRepairLost:     {"存储副本", "Storage copies"},
+	StorageDiskLow:        {"存储成员磁盘", "Storage member disk"},
+	StorageAmplification:  {"存储占用", "Storage use"},
 }
 
 // widgetFor builds the card for e. link is the https panel page for it, or "".
@@ -224,6 +230,26 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		}
 	case HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh:
 		meter()
+		window()
+	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
+		d.H, d.E = e.Project, subject
+		if e.Node != "" {
+			d.E = subject + " · " + e.Node
+		}
+		switch e.Kind {
+		case StorageNoQuorum:
+			if counted(e.Value) {
+				row("存活成员", "Live members", fmt.Sprintf("%d / %d", int(e.Value), int(e.Threshold)))
+			}
+		case StorageRepairLost:
+			if counted(e.Value) {
+				row("无副本对象", "Lost objects", strconv.Itoa(int(e.Value)))
+			}
+		case StorageDiskLow:
+			row("可用空间", "Free", pct(e.Value)+w.pick("（阈值 ", " (threshold ")+pct(e.Threshold)+w.pick("）", ")"))
+		case StorageAmplification:
+			row("占用 / 对象", "Stored / objects", fmt.Sprintf("%.1f×", e.Value))
+		}
 		window()
 	case UptimeDown:
 		d.H, d.E = e.Monitor, subject+" · "+e.Hostname

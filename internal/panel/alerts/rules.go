@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -179,7 +180,7 @@ func apply(r *store.AlertRule, in RuleInput) error {
 func (m *Manager) CreateRule(ctx context.Context, orgID string, in RuleInput) (*Rule, error) {
 	s, ok := specs[in.Kind]
 	if !ok {
-		return nil, &InputError{"kind", "unknown kind; kinds are crash_loop, oom, health_check, uptime, http_5xx, cpu, memory, node_disk"}
+		return nil, &InputError{"kind", "unknown kind; kinds are " + strings.Join(Kinds, ", ")}
 	}
 	if !s.serviceScoped {
 		return nil, &InputError{"kind", "this kind of rule applies to the whole organization only; edit the default rule"}

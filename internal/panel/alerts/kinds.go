@@ -20,6 +20,13 @@ const (
 	KindMemory      = "memory"
 	KindNodeDisk    = "node_disk"
 	KindUptime      = "uptime"
+	// Object storage cluster kinds (storage.go): org-wide, one target per cluster or member.
+	KindStorageMemberOffline = "storage_member_offline"
+	KindStorageNoQuorum      = "storage_no_quorum"
+	KindStorageNoLeader      = "storage_no_leader"
+	KindStorageRepair        = "storage_repair"
+	KindStorageDisk          = "storage_disk"
+	KindStorageAmplification = "storage_amplification"
 )
 
 // spec describes one kind: its notification event, which parameters it uses with their
@@ -45,10 +52,20 @@ var specs = map[string]spec{
 	KindMemory:      {event: notify.ServiceMemoryHigh, tMin: 1, tMax: 100, tDefault: 90, wMin: 120, wMax: 7200, wDefault: 600, serviceScoped: true},
 	KindNodeDisk:    {event: notify.NodeDiskHigh, tMin: 1, tMax: 99, tDefault: 90, platform: true},
 	KindUptime:      {event: notify.UptimeDown, enabled: true, serviceScoped: true},
+	// The window is the grace period: the condition must hold that long before it fires.
+	KindStorageMemberOffline: {event: notify.StorageMemberOffline, wMin: 60, wMax: 3600, wDefault: 300, enabled: true},
+	KindStorageNoQuorum:      {event: notify.StorageNoQuorum, wMin: 60, wMax: 3600, wDefault: 60, enabled: true},
+	KindStorageNoLeader:      {event: notify.StorageNoLeader, wMin: 60, wMax: 3600, wDefault: 120, enabled: true},
+	KindStorageRepair:        {event: notify.StorageRepairLost, wMin: 60, wMax: 86400, wDefault: 600, enabled: true},
+	// Threshold: the free share of the member's disk, in percent, below which it fires.
+	KindStorageDisk: {event: notify.StorageDiskLow, tMin: 1, tMax: 50, tDefault: 10, wMin: 60, wMax: 3600, wDefault: 300, enabled: true},
+	// Threshold: how far above the replica count the stored-to-object ratio may be, in percent.
+	KindStorageAmplification: {event: notify.StorageAmplification, tMin: 10, tMax: 1000, tDefault: 50, wMin: 300, wMax: 86400, wDefault: 1800},
 }
 
 // Kinds lists the rule kinds in display order.
-var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindNodeDisk}
+var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindNodeDisk,
+	KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification}
 
 // Event is the notification event kind of a rule kind ("" for an unknown kind).
 func Event(kind string) string { return specs[kind].event }

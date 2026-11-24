@@ -110,6 +110,7 @@ Traefik 必须保留真实对端，不要开启 `forwardedHeaders.insecure`。
 优先，否则使用配置的代理策略和本地 GeoIP。CF 网段取自面板刷新后的列表；与 WAF、请求脚本和地域选择不同，自定义代理策略下这两个头仍优先采用已验证的 CF 对端。Edge 会清除客户端提交的同名头；两种来源均无法识别国家时不发送国家头，无法确认来源时也不发送 IP 头。
 服务仅在确保请求只能从可信 Edge 到达时才能信任这些值，直连后端、旧 Agent 和 S3 专用路由不提供此保证。
 按这些头返回不同内容的应用必须设置对应 `Vary` 或禁止共享缓存；详见 [Edge 缓存](EDGE-CACHE.md)。
+城市级请求头（默认关闭）见[城市级位置请求头](#city-headers)。
 
 自定义请求头选 X-Forwarded-For 或 X-Real-IP 时，节点自己的 Traefik 要先信任配置的网段才会转发
 该请求头；Agent 会推导并持久化这份信任，变化时重建一次 Traefik（该节点有几秒停机，见 WAF.md
@@ -128,6 +129,58 @@ Traefik 必须保留真实对端，不要开启 `forwardedHeaders.insecure`。
 并发上限；没设置健康路径时 Edge 只有被动连接失败检测，以及面板对健康实例的筛选。
 只在尚未发出请求的连接失败时重试可重放请求，不重试已发送的写请求。
 
+### 城市级位置请求头 {#city-headers}
+
+城市级位置**默认关闭**，由平台管理员开启（`PUT /platform/geo` 的 `city: true`，或地域路由插件页的
+“城市级位置请求头”开关），不要求同时开启地域路由。开启后，经 Edge 到达应用的请求还可能带有：
+
+| 请求头 | 值 |
+|---|---|
+| `X-Berth-Client-City` | 城市名，UTF-8 百分号编码 |
+| `X-Berth-Client-Region` | 第一级行政区（州、省等）名称，UTF-8 百分号编码 |
+| `X-Berth-Client-Latitude` | 十进制度数，−90 到 90，最多 4 位小数（`47.3769`） |
+| `X-Berth-Client-Longitude` | 十进制度数，−180 到 180，最多 4 位小数（`8.5417`） |
+
+- 名称中 RFC 3986 的非保留字符（`A-Z a-z 0-9 - . _ ~`）以外的每个 UTF-8 字节都写成 `%XX`，
+  如 `Zürich` 为 `Z%C3%BCrich`，请求头里不会出现原始的非 ASCII 或控制字符。应用需要自行解码
+  （`decodeURIComponent`、`urllib.parse.unquote`）。
+- 只有值已知且有效才设置对应请求头，否则不发送，绝不发送空值。名称编码前不超过 128 字节且不含控制字符；
+  纬度和经度要么同时发送，要么都不发送。
+- 来源：在 Cloudflare 之后（需开启其“添加访问者位置标头”托管转换），Edge 按与 `CF-IPCountry` 完全相同的条件
+  （请求来自已验证的 Cloudflare 对端，且每个头只出现一次）采用 `cf-ipcity`、`cf-region`、`cf-iplatitude`、
+  `cf-iplongitude`。Cloudflare 一个也没有提供，或请求不是来自 Cloudflare 时，Edge 用节点上的 City Lite
+  库查询访问者 IP。客户端提交的 `X-Berth-Client-*` 总会先被清除；开关关闭时这四个头一律不发送，
+  Cloudflare 提供的也不例外。
+- `Vary` 里含这些头的响应不进入 Edge 缓存，与国家头一致（见 [Edge 缓存](EDGE-CACHE.md)）。
+- **准确度：**最多到城市级。IP 定位只是估算，移动网络常被定位到运营商网关所在城市，VPN 和代理用户定位到出口，
+  坐标是城市中心而不是访问者本人的位置。不要用于需要街道、司法辖区或经过验证的位置的场景。
+
+开启后，入口节点在国家库之外**另外**下载 **DB-IP City Lite**（`https://download.db-ip.com/free/` 下的
+`dbip-city-lite-YYYY-MM.mmdb.gz`，解压后约 130 MB，是国家库约 4 MiB 之外的额外下载）。两个库相互独立：
+
+- **国家不会因这个开关而改变。** `X-Berth-Client-Country` 和地域路由始终来自国家库（Cloudflare 的
+  `CF-IPCountry` 保持原有优先级和信任规则）；City Lite 只用于城市、地区、纬度和经度，它自带的国家字段被忽略。
+  国家请求头出现的条件与加入城市功能之前完全一致：地域路由开启且国家库已加载。地域路由关闭时，
+  节点只加载 City Lite，设置城市请求头，不设置国家请求头。
+- 两个库各有各的下载、校验、每月更新、退避、重启恢复和临时文件清理（规则见下），一个失败不会拖住另一个。
+- 一次请求只查一次国家库；开关开启时至多再查一次 City Lite，共用已解析的同一个客户端 IP；开关关闭时完全不查
+  City Lite。City Lite 查不到的地址，或为空、无效的字段，对应的请求头不设置。
+
+City Lite 与国家库的区别：
+
+- City Lite **没有固定校验值**。只接受来自同一固定 HTTPS 域名且不跳转的文件，并要求它是结构完整的
+  MaxMind DB（`Verify`）、构建时间不早于固定月份且不在未来、能为公共地址查出国家**和坐标**
+  （只有国家的库不能冒充）；
+- 压缩包和解压文件各限制 256 MiB（国家库为 32 MiB）；
+- City Lite 下载期间或取不到时，国家库照常服务、不受影响；节点报告
+  `GeoIP city database download failed (<原因>)`，面板下一次重发时按退避（1 分钟起翻倍，上限 1 小时）重试；
+- 关闭开关只关闭并删除 `<agent-data>/geoip/` 里的 City Lite 文件，国家库不中断；
+- 节点地域状态保留 `database`（国家库，`dbip-country-lite-...`）和 `bytes`，并增加 `city`（City Lite 已加载）、
+  `city_database`（`dbip-city-lite-2026-12`）和 `city_bytes`，两个库都加载时都能看到，插件页逐节点显示。
+  地域路由关闭、仅开城市时，`database` 是唯一加载的 City Lite。没有 `Hello.geo_city` 的旧 Agent 不会被要求下载 City Lite。
+
+切换该开关不会改变地域路由的 revision，节点换库期间路由保持启用。Berth 不保存也不记录城市名和坐标。
+
 ## 下载、内存和数据更新
 
 这是 Edge 中的可选数据插件；读取代码随 Agent 编译，数据按需下载，与独立可执行的 WAF / JS 插件有所区别。
@@ -136,7 +189,8 @@ DB-IP Country Lite 每月发布一次，文件名为 `dbip-country-lite-YYYY-MM.
 最后回退到固定月份 2026-11（`core.GeoDatabaseVersion`），不会取比它更早的月份。
 下载使用官方固定 HTTPS 域名，禁止跳转，压缩与解压各限制 32 MiB，HTTP 超时两分钟；
 没有任意下载 URL、额外入站端口或账号/API Key。
-[DB-IP 数据](https://db-ip.com/db/download/ip-to-country-lite) 使用 CC BY 4.0，插件页面保留来源署名。
+[DB-IP 数据](https://db-ip.com/db/download/ip-to-country-lite) 使用 CC BY 4.0，插件页面保留来源署名（“IP 地理数据由 DB-IP 提供（CC BY 4.0）”，链接到 db-ip.com），
+City Lite 同样适用，二者许可相同。若你在自己的页面上用 `X-Berth-Client-City`/`-Region` 显示访问者的城市或地区，也请加上同样的署名。
 
 未开启不下载、不映射。每个 ingress 共用一份只读 mmap，不按服务复制，不建立无限增长的访客 IP 缓存，
 不记录地域查询的原始 IP。映射页仍计入节点常驻内存和容器内存，不能视为零内存。
@@ -171,7 +225,7 @@ DB-IP Country Lite 每月发布一次，文件名为 `dbip-country-lite-YYYY-MM.
 
 ## API 与兼容
 
-- `GET/PUT /api/v1/platform/geo`：平台管理员；设置包含 `enabled`、`default_node`、`rules`，
+- `GET/PUT /api/v1/platform/geo`：平台管理员；设置包含 `enabled`、`city`（默认 false，见[城市级位置请求头](#city-headers)；PUT 不带该字段即关闭）、`default_node`、`rules`，
   `revision` 由服务端生成。响应包含观测状态、数据库版本、节点名称及各节点进度。保存成功不等于启用成功。
   只有 `enabled` 翻转或首次保存才会产生新的 `revision`；仅改规则或仅改默认节点会沿用原值。
   这是刻意接受的最终一致性：已就绪的入口可能在几秒内仍按编辑前的规则服务，直到下一次路由推送

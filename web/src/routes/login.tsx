@@ -3,11 +3,13 @@ import { Link, createFileRoute, redirect, useNavigate } from '@tanstack/react-ro
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fingerprint, KeyRound, Lock, Mail, UserRound } from 'lucide-react'
 import { api, ApiError, ssoStartUrl } from '@/lib/api'
+import type { SignInResult } from '@/lib/types'
 import { sameSitePath } from '@/lib/account-security'
 import { conditionalMediationSupported, getPasskey, webauthnFailure, webauthnSupported } from '@/lib/webauthn'
 import { useSecurityText } from '@/i18n/security'
 import { buttonVariants } from '@/components/ui/button'
 import { passkeyErrorText } from '@/components/step-up'
+import { LoginTwoFactorStep } from '@/components/login-two-factor'
 import { cn } from '@/lib/utils'
 import { q } from '@/lib/queries'
 import { loginNext } from '@/lib/protection'
@@ -69,10 +71,17 @@ function LoginPage() {
     else if (n) navigate({ href: n.href })
     else navigate({ to: '/console' })
   }
+  // A first factor that was right but needs a code: the challenge of the second step.
+  const [challenge, setChallenge] = React.useState<string | null>(null)
+  const [expired, setExpired] = React.useState(false)
+  const afterFirstFactor = (r: SignInResult) => {
+    if ('two_factor_required' in r) { setChallenge(r.challenge); setExpired(false); return Promise.resolve() }
+    return signedIn()
+  }
   const login = useMutation({
     mutationFn: () => api.login({ email, password }),
     gcTime: 0,
-    onSuccess: signedIn,
+    onSuccess: afterFirstFactor,
   })
   const emailCodeOn = !!methods.data?.email_code
   const [tabPick, setTabPick] = React.useState<'code' | 'password'>('code')
@@ -101,7 +110,7 @@ function LoginPage() {
   const verify = useMutation({
     mutationFn: () => api.verifyLoginCode(sentTo, code),
     gcTime: 0,
-    onSuccess: signedIn,
+    onSuccess: afterFirstFactor,
   })
   const resetErrors = () => { login.reset(); sendCode.reset(); verify.reset(); setLocalError(null) }
   const pickTab = (v: 'code' | 'password') => { resetErrors(); setTabPick(v) }
@@ -166,6 +175,16 @@ function LoginPage() {
     setLocalError(null)
     verify.mutate()
   }
+  if (challenge) {
+    return (
+      <LoginTwoFactorStep
+        challenge={challenge}
+        onDone={signedIn}
+        onBack={() => { setChallenge(null); setPassword(''); login.reset(); verify.reset() }}
+        onExpired={() => { setChallenge(null); setPassword(''); setExpired(true); login.reset(); verify.reset(); setStep('ask'); setCode('') }}
+      />
+    )
+  }
   return (
     <AuthLayout>
       <h1 className="text-[26px]/[34px] font-medium tracking-[-0.01em] text-title">{t.auth.loginTitle}</h1>
@@ -181,6 +200,7 @@ function LoginPage() {
         />
       )}
       <div className={cn('flex flex-col gap-4', emailCodeOn ? 'mt-5' : 'mt-6')}>
+        {expired && <Callout tone="danger">{sx.challengeExpired}</Callout>}
         {ssoError && <Callout tone="danger">{(sx.ssoErrors as Record<string, string>)[ssoError] ?? sx.ssoErrors.other}</Callout>}
         {codeTab && step === 'ask' && (
           <form

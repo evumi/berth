@@ -148,3 +148,44 @@ func TestQueuesAPI(t *testing.T) {
 		}
 	}
 }
+
+// ?region= picks the Valkey cell of the queue routes: a malformed name is a 422 on the field, a
+// region the project has no cell in is a 404, the alarm routes take no region (alarms live in
+// the home cell), and a send to a region is audited with it.
+func TestQueueRegionParam(t *testing.T) {
+	h := newHarness(t, func(d *Deps) {
+		m := &capabilities.Manager{Store: d.Store, Box: d.Secrets.(capabilities.Sealer), Teardown: capTeardown{d.Store}}
+		d.Capabilities, d.Queues = m, m
+	})
+	w := setupWorld(t, h)
+	base := "/orgs/" + w.orgA + "/projects/" + w.project
+	q := base + "/environments/" + w.prod + "/queues"
+	w.owner.must(200, "PUT", base+"/capabilities/queues", map[string]any{"enabled": true}, nil)
+	w.owner.must(200, "PUT", base+"/capabilities/alarms", map[string]any{"enabled": true}, nil)
+	w.owner.must(201, "POST", q, map[string]any{"name": "jobs"}, nil)
+	for _, p := range []string{q, q + "/jobs", q + "/jobs/deliveries", q + "/jobs/dlq", q + "/jobs/messages/abc"} {
+		if r := w.owner.do("GET", p+"?region=BAD_Region", nil); r.status != 422 || !strings.Contains(string(r.body), `"field":"region"`) {
+			t.Errorf("%s with a malformed region: %d %s", p, r.status, r.body)
+		}
+		if r := w.owner.do("GET", p+"?region=sgp", nil); r.status != 404 {
+			t.Errorf("%s with a region the project has no cell in: %d %s", p, r.status, r.body)
+		}
+	}
+	for _, p := range []string{q + "/jobs/dlq/replay", q + "/jobs/dlq/purge"} {
+		if r := w.owner.do("POST", p+"?region=sgp", map[string]any{"all": true}); r.status != 404 {
+			t.Errorf("POST %s with an unknown region: %d %s", p, r.status, r.body)
+		}
+	}
+	if r := w.owner.do("POST", q+"/jobs/messages?region=sgp", map[string]any{"body": 1}); r.status != 404 {
+		t.Errorf("send to an unknown region: %d %s", r.status, r.body)
+	}
+	// The default is the home cell: still the single project's only Valkey (not running here).
+	if r := w.owner.do("GET", q+"/jobs/dlq", nil); r.status != 503 {
+		t.Errorf("home cell: %d %s", r.status, r.body)
+	}
+	// Alarms ignore the parameter.
+	a := base + "/environments/" + w.prod + "/alarms"
+	if r := w.owner.do("GET", a+"/dead?region=sgp", nil); r.status != 503 {
+		t.Errorf("alarms take no region: %d %s", r.status, r.body)
+	}
+}

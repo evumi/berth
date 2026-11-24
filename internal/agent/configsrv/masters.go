@@ -17,8 +17,9 @@ import (
 // "Cross-project access is unchanged"): the database gateway entry, the project KV and the
 // queues list every member, and the agent follows the master with netfwd's tracker (one
 // persistent ROLE probe per member). One tracker per consumer: a database route
-// ("db|<env>|<port>"), an environment's KV ("kv|<env>") and its queues ("q|<env>"), so an
-// environment only ever reaches the members of its own entries. Probe credentials live in
+// ("db|<env>|<port>"), an environment's KV ("kv|<env>") and its queues ("q|<env>"; one more per
+// other cell of a regional project, "q|<env>|<region>"), so an environment only ever reaches the
+// members of its own entries. Probe credentials live in
 // memory only (the config cache) and never reach a log or an error.
 
 // defaultRedisHold is how long a new connection waits while no member is the master (netfwd's
@@ -255,9 +256,13 @@ func (s *Server) syncTrackersLocked() {
 			if e.kv != nil && e.kv.redis != nil {
 				want[kvTrackerKey(id)] = wantTracker{spec: e.kv.redis.spec(s.cfg.NodeID, parseAddrPort(e.kv.backend)), dial: s.cfg.KVDial}
 			}
-			if e.q != nil && e.q.redis != nil {
-				want[qTrackerKey(id)] = wantTracker{spec: e.q.redis.spec(s.cfg.NodeID, parseAddrPort(e.q.backend)), dial: s.cfg.KVDial,
-					hook: s.vpool.dropBackend}
+			if e.q != nil {
+				for _, c := range e.q.allCells() {
+					if c.redis != nil {
+						want[e.q.trackerKey(c)] = wantTracker{spec: c.redis.spec(s.cfg.NodeID, parseAddrPort(c.backend)), dial: s.cfg.KVDial,
+							hook: s.vpool.dropBackend}
+					}
+				}
 			}
 		}
 	}

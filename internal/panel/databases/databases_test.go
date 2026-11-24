@@ -95,7 +95,7 @@ func TestURLs(t *testing.T) {
 		"postgres": "postgres://app:p%40ss%2Fw%3Ard@db:5432/app?sslmode=disable",
 		"mysql":    "mysql://app:p%40ss%2Fw%3Ard@db:3306/app",
 		"redis":    "redis://app:p%40ss%2Fw%3Ard@db:6379/0",
-		"mongodb":  "mongodb://app:p%40ss%2Fw%3Ard@db:27017/?authSource=admin",
+		"mongodb":  "mongodb://app:p%40ss%2Fw%3Ard@db:27017/?authSource=admin&replicaSet=rs0",
 	} {
 		got := URL(kind, "db", c)
 		if got != want {
@@ -290,5 +290,55 @@ func TestMongoVotingMemberCount(t *testing.T) {
 		if (err != nil) != (n == 2) {
 			t.Fatalf("members %d: %v", n, err)
 		}
+	}
+}
+
+// The URL a linked service receives names the MongoDB replica set; a shared preview gateway
+// connects directly instead.
+func TestMongoLinkNamesReplicaSet(t *testing.T) {
+	c := Credentials{User: "root", Password: "pw"}
+	if got := LinkVariables("mongodb", "", "db", c)["MONGODB_URL"]; got != "mongodb://root:pw@db:27017/?authSource=admin&replicaSet=rs0" {
+		t.Fatalf("link URL %q", got)
+	}
+	if got := SharedLinkVariables("mongodb", "", "gw", 7310, c)["MONGODB_URL"]; strings.Contains(got, "replicaSet") || !strings.Contains(got, "directConnection=true") {
+		t.Fatalf("gateway URL %q", got)
+	}
+	if got := LinkVariables("postgres", "", "db", Credentials{User: "u", Password: "p", Database: "d"})["POSTGRES_URL"]; strings.Contains(got, "replicaSet") {
+		t.Fatalf("postgres URL %q", got)
+	}
+}
+
+// A legacy MongoDB container (running, no member rows: a deployment has not migrated it to a
+// replica set yet) is a standalone mongod and rejects a URL that names the set; a database not
+// yet deployed, or one with members, gets it.
+func TestMongoLinkNamesReplicaSetOnlyWhenItRuns(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	db := f.newDB(t, "mongodb")
+	link := func(t *testing.T) string {
+		t.Helper()
+		app := &core.Service{ID: ids.New(ids.Service), ProjectID: f.project.ID, Slug: "w" + ids.Random(4), Name: "w", Source: core.Source{Type: core.SourceImage, Image: "a:1"}}
+		if err := f.os.CreateService(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.m.Link(ctx, f.org, db.ID, app.ID, "usr_x"); err != nil {
+			t.Fatal(err)
+		}
+		return vars(t, f.os, f.prod.ID, app.ID)["MONGODB_URL"]
+	}
+	if u := link(t); !strings.Contains(u, "replicaSet=rs0") {
+		t.Fatalf("not yet deployed: %q", u)
+	}
+	if err := f.os.CreateInstance(ctx, &core.Instance{ID: "legacy", ServiceID: db.ID, EnvironmentID: f.prod.ID, OrgID: f.org, State: core.InstanceHealthy, ContainerID: "ctr"}); err != nil {
+		t.Fatal(err)
+	}
+	if u := link(t); strings.Contains(u, "replicaSet") {
+		t.Fatalf("legacy standalone container: %q", u)
+	}
+	if err := f.os.PutDBMember(ctx, &core.DBMember{ServiceID: db.ID, EnvironmentID: f.prod.ID, Ordinal: 0, Role: core.DBPrimary, NodeID: "n"}); err != nil {
+		t.Fatal(err)
+	}
+	if u := link(t); !strings.Contains(u, "replicaSet=rs0") {
+		t.Fatalf("with members: %q", u)
 	}
 }

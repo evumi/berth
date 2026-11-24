@@ -102,12 +102,14 @@ type conn struct {
 	// reconnected agent is told apart from the one a set was sent to.
 	ingress   *agentpb.DBIngressStatus
 	ingressAt time.Time
-	connID    uint64
-	nodeID    string
-	mu        sync.Mutex // grpc streams forbid concurrent Send
-	stream    agentpb.AgentService_ConnectServer
-	done      chan struct{}
-	cancel    context.CancelFunc
+	// hbAt is when the latest heartbeat of this connection arrived (Registry.mu).
+	hbAt   time.Time
+	connID uint64
+	nodeID string
+	mu     sync.Mutex // grpc streams forbid concurrent Send
+	stream agentpb.AgentService_ConnectServer
+	done   chan struct{}
+	cancel context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -391,11 +393,24 @@ func (r *Registry) PreviewBuildIsolation(nodeID string) bool {
 
 // Capabilities are what the current connection's Hello advertised (never a version guess).
 type Capabilities struct {
-	IngressUpgrade   bool
-	EdgeLogHistory   bool
-	EdgeLogs         bool
-	GeoRouting       bool
-	WAF              bool
+	IngressUpgrade bool
+	EdgeLogHistory bool
+	EdgeLogs       bool
+	GeoRouting     bool
+	// GeoCity: understands SetGeoIP.city.
+	GeoCity bool
+	WAF     bool
+	// WAFRules: evaluates WAFProfile.rules at the edge.
+	WAFRules bool
+	// WAFRateLimit: counts requests for rules that carry a rate (WAFRules agents without it
+	// skip those rules).
+	WAFRateLimit bool
+	// S3Gateway: runs the environment-local S3 gateway (EnvConfig.storage).
+	S3Gateway bool
+	// S3Keys: the gateway has a read port and signs for the member it forwards to (Hello.s3_keys).
+	S3Keys bool
+	// EdgeStorage: serves EdgeHost.storage (public bucket domains as edge storage hosts).
+	EdgeStorage      bool
 	Moe              bool
 	PanelRelay       bool
 	ListenerHandover bool
@@ -418,6 +433,12 @@ type Capabilities struct {
 	// DBForwarderExternalTLS: the forwarder runs in the dataplane process and serves a
 	// replicated Redis's external TLS port (RedisRoute.external).
 	DBForwarderExternalTLS bool
+	// DBReadRoutes: the agent serves DatabaseControl proxy_read and RedisRoute.read_members
+	// (Hello.db_read_routes).
+	DBReadRoutes bool
+	// RegionalCells: understands the per-node EnvKV/EnvQueues backends of regional Valkey cells
+	// and EnvKV.read_backend (Hello.regional_cells). False: it is sent the home cell only.
+	RegionalCells bool
 	// DBForwarderOffReason: why DBForwarder is false, as the agent says (Hello).
 	DBForwarderOffReason string
 	// DatabaseImport: understands RunImport and FetchImport.
@@ -436,6 +457,14 @@ func (r *Registry) Capabilities(nodeID string) Capabilities {
 		return c.caps
 	}
 	return Capabilities{}
+}
+
+// SupportsWAFRules reports whether the node's connected agent evaluates custom WAF rules.
+func (r *Registry) SupportsWAFRules(nodeID string) bool { return r.Capabilities(nodeID).WAFRules }
+
+// SupportsWAFRateLimit reports whether the node's connected agent enforces rate rules.
+func (r *Registry) SupportsWAFRateLimit(nodeID string) bool {
+	return r.Capabilities(nodeID).WAFRateLimit
 }
 
 // SupportsExtraPorts reports whether the node's connected agent understands extra ports
@@ -470,6 +499,17 @@ func (r *Registry) DBForwarderState(nodeID string) (connected, forwarder, extern
 // (Hello.db_forwarder_off_reason; empty when it does, or an agent too old to say).
 func (r *Registry) DBForwarderOffReason(nodeID string) string {
 	return r.Capabilities(nodeID).DBForwarderOffReason
+}
+
+// SupportsRegionalCells reports whether the node's connected agent advertised
+// Hello.regional_cells.
+func (r *Registry) SupportsRegionalCells(nodeID string) bool {
+	return r.Capabilities(nodeID).RegionalCells
+}
+
+// SupportsDBReadRoutes reports whether the node's connected agent advertised Hello.db_read_routes.
+func (r *Registry) SupportsDBReadRoutes(nodeID string) bool {
+	return r.Capabilities(nodeID).DBReadRoutes
 }
 
 // SupportsDBForwarderExternalTLS reports whether the node's connected agent serves replicated
@@ -796,7 +836,7 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 	r.mu.Lock()
 	r.heartbeat[nodeID] = hb
 	if r.conns[nodeID] == c {
-		c.hb = hb
+		c.hb, c.hbAt = hb, r.now()
 		c.isolation, c.isolationErr = hb.GetIsolation(), hb.GetIsolationError()
 		// A heartbeat whose agent could not list its containers says nothing about them.
 		c.legacy, c.legacySeen = hb.GetLegacyResolvers(), !hb.GetLegacyResolversUnknown()

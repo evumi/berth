@@ -1,8 +1,9 @@
 import type { AccountPolicy, Invitation, MailSettings } from '@/lib/types'
 import * as F from './fixtures'
+import type { TwoFactorMock } from './two-factor'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
-export function installAccountsMock(on: (method:string, path:string, handler:Handler)=>void, admin:boolean) {
+export function installAccountsMock(on: (method:string, path:string, handler:Handler)=>void, admin:boolean, tf?: TwoFactorMock) {
   const json = (status:number,body:unknown) => new Response(body === undefined ? null : JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}})
   const forbidden = () => json(403,{error:{code:'forbidden',message:'platform admin only'}})
   let policy: AccountPolicy = {allow_registration:false}
@@ -15,7 +16,7 @@ export function installAccountsMock(on: (method:string, path:string, handler:Han
   on('GET','/platform/mail',() => admin ? json(200,mail) : forbidden())
   on('PUT','/platform/mail',(_m,b) => {if(!admin)return forbidden();mail={enabled:b.enabled,provider:'resend',from:b.from,reply_to:b.reply_to,key_set:b.api_key === undefined ? mail.key_set : !!b.api_key};return json(200,mail)})
   on('POST','/platform/mail/test',() => admin ? json(204,undefined) : forbidden())
-  on('GET','/platform/accounts/users',(_m,_b,url) => {if(!admin)return forbidden();const q=(url.searchParams.get('search')??'').toLowerCase();return json(200,{items:F.users.filter((u)=>`${u.name} ${u.email}`.toLowerCase().includes(q)),has_more:false})})
+  on('GET','/platform/accounts/users',(_m,_b,url) => {if(!admin)return forbidden();const q=(url.searchParams.get('search')??'').toLowerCase();const rows=tf ? tf.listUsers(F.users) : F.users;return json(200,{items:rows.filter((u)=>`${u.name} ${u.email}`.toLowerCase().includes(q)),has_more:false})})
   on('POST','/platform/accounts/users/:user/reset-password',(_m,b) => admin ? json(201,{url:`/reset-password#token=${crypto.randomUUID()}`,expires_at:new Date(Date.now()+3600000).toISOString(),delivery:b.send_email?'sent':'not_requested'}) : forbidden())
   on('GET','/orgs/:org/invitations',(m) => json(200,{items:invites.filter(i=>i.org_id===m[1]),email_enabled:mail.enabled}))
   on('POST','/orgs/:org/invitations',(m,b) => {

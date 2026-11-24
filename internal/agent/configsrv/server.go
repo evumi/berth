@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +57,9 @@ type Config struct {
 	Limiter *configdoc.Limiter
 	// KVPort is the port of the project KV proxy on every gateway (kv.go); <= 0 disables it.
 	KVPort int
+	// KVReadPort is the port of the KV read endpoint on the same gateways (kvread.go); <= 0
+	// disables it. It needs the KV proxy.
+	KVReadPort int
 	// KVDial connects the proxy and /v1/kv to a Valkey backend (tests). Default: TCP, 5 s.
 	KVDial func(ctx context.Context, addr string) (net.Conn, error)
 	// NodeID names this node in delivery records.
@@ -69,6 +73,12 @@ type Config struct {
 	DBDial func(ctx context.Context, addr string) (net.Conn, error)
 	// RedisTiming tunes the Redis master trackers (tests); zero values are netfwd's defaults.
 	RedisTiming netfwd.Timing
+	// S3Dial connects the S3 gateway to a storage member (tests). Default: TCP, 3 s.
+	S3Dial func(ctx context.Context, addr string) (net.Conn, error)
+	// S3Probe checks that a storage member serves (tests). Default: GET /ready, 3 s.
+	S3Probe func(ctx context.Context, addr string) error
+	// S3ProbeEvery is the member probe interval (default 2 s).
+	S3ProbeEvery time.Duration
 }
 
 type tokenHash struct {
@@ -85,6 +95,7 @@ type entry struct {
 	q       *qEntry  // nil: neither queues nor alarms is enabled for the project
 	d2      *agentpb.EnvD2
 	dbs     map[int]*dbRoute // shared preview database gateway port -> route (dbgateway.go)
+	s3      *s3Route         // nil: the project has no object storage for this environment (s3gateway.go)
 }
 
 type listener struct {
@@ -106,16 +117,30 @@ type Server struct {
 	notReady  map[string]time.Time // gateway address -> first EADDRNOTAVAIL, while the bridge is not up
 	closed    bool
 
-	kvListeners map[string]net.Listener          // gateway address -> KV proxy listener
-	kvConns     map[string]map[net.Conn]struct{} // env id -> open proxied client connections
+	kvListeners map[string]net.Listener // gateway address -> KV proxy listener
+	// kvReadListeners are the read endpoint's; a read member that did not answer a dial is in
+	// readDown until its time (kvread.go).
+	kvReadListeners map[string]net.Listener
+	readDown        map[string]time.Time
+	kvConns         map[string]map[net.Conn]struct{} // env id -> open proxied client connections
 
 	dbListeners map[string]*dbListener              // gateway:port -> database gateway listener
 	dbConns     map[dbConnKey]map[net.Conn]struct{} // open proxied database connections
 
 	trackers map[string]*masterTracker // replicated Redis master trackers by consumer (masters.go)
 
+	s3Listeners map[string]*s3Listener             // gateway:port -> S3 gateway listener (s3gateway.go)
+	s3Conns     map[string]map[*s3Session]struct{} // env id -> open proxied client connections
+	s3probing   bool
+	s3stop      context.CancelFunc
+	s3rot       atomic.Uint64
+	hmu         sync.Mutex                       // guards s3h; taken after mu and a session's mu
+	s3h         map[string]*s3Health             // member address -> health (s3health.go)
+	s3counts    map[string]map[string]*s3Counter // env id -> member address -> counters, guarded by hmu
+
 	vpool      pool          // Valkey connections of /v1/queues, /v1/alarms and the dispatcher
 	wakeCh     chan struct{} // a message was sent on this node
+	pulledAt   sync.Map      // env|queue|region -> time a pull marker was last written (regional.go)
 	disp       dispatcher
 	invokeOnce sync.Once
 	defInvoke  *invoke.Client
@@ -133,8 +158,9 @@ func New(cfg Config) *Server {
 		cfg.Limiter = &configdoc.Limiter{}
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
-		netGWs: map[string][]string{}, failed: map[string]string{}, notReady: map[string]time.Time{}, kvListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
+		netGWs: map[string][]string{}, failed: map[string]string{}, notReady: map[string]time.Time{}, kvListeners: map[string]net.Listener{}, kvReadListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
 		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
+		s3Listeners: map[string]*s3Listener{}, s3Conns: map[string]map[*s3Session]struct{}{}, s3h: map[string]*s3Health{}, s3counts: map[string]map[string]*s3Counter{},
 		wakeCh: make(chan struct{}, 1)}
 	s.vpool.dial = s.dialValkey
 	s.http = &http.Server{
@@ -179,6 +205,9 @@ func (s *Server) Status() *agentpb.ConfigStatus {
 		DatabaseGateway: true}
 	if s.cfg.KVPort > 0 {
 		st.KvPort = int32(s.cfg.KVPort)
+		if s.cfg.KVReadPort > 0 {
+			st.KvReadPort = int32(s.cfg.KVReadPort)
+		}
 	}
 	if len(s.failed) > 0 {
 		nets := make([]string, 0, len(s.failed))
@@ -232,7 +261,10 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		if err := validate(e); err != nil {
 			return err
 		}
-		if err := validateDatabases(e, s.cfg.Port, s.cfg.KVPort); err != nil {
+		if err := validateDatabases(e, s.cfg.Port, s.cfg.KVPort, s.cfg.KVReadPort, int(e.GetStorage().GetGatewayPort())); err != nil {
+			return err
+		}
+		if err := validateStorage(e, s.cfg.Port, s.cfg.KVPort, s.cfg.KVReadPort); err != nil {
 			return err
 		}
 	}
@@ -248,6 +280,7 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		if e, ok := s.envs[id]; ok {
 			s.closeKVConnsLocked(id)
 			s.closeDBConnsLocked(id)
+			s.closeAllS3ConnsLocked(id)
 			close(e.changed) // long polls re-check and find the environment gone
 			delete(s.byNet, e.network)
 			delete(s.envs, id)
@@ -280,9 +313,13 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 			ne.d2 = &agentpb.EnvD2{Backend: d.GetBackend(), NodeId: d.GetNodeId(), ResourceEnvironmentId: d.GetResourceEnvironmentId()}
 		}
 		ne.dbs = newDBRoutes(u)
+		ne.s3 = newS3Route(u)
 		old := s.envs[u.GetEnvId()]
 		if old != nil && !old.kv.same(ne.kv) {
 			s.closeKVConnsLocked(u.GetEnvId()) // a new backend or user, or kv turned off
+		}
+		if old != nil {
+			s.closeS3ConnsLocked(u.GetEnvId(), old.s3, ne.s3) // a member left, the gateway moved or was turned off
 		}
 		if old != nil {
 			// A new primary or proxy set, or a database switched back to per-environment mode.
@@ -309,16 +346,20 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 	pooled := map[string]bool{}
 	for _, e := range s.envs {
 		if e.q != nil {
-			pooled[e.q.backend+"|"+e.q.user] = true
-			if e.q.redis != nil {
-				for _, m := range e.q.redis.members {
-					pooled[m.addr.String()+"|"+e.q.user] = true
+			for _, c := range e.q.allCells() {
+				pooled[c.backend+"|"+e.q.user] = true
+				if c.redis != nil {
+					for _, m := range c.redis.members {
+						pooled[m.addr.String()+"|"+e.q.user] = true
+					}
 				}
 			}
 		}
 	}
 	s.syncTrackersLocked()
 	dbChanged := s.syncDBListenersLocked()
+	dbChanged = s.syncS3ListenersLocked() || dbChanged
+	s.startS3ProberLocked()
 	s.mu.Unlock()
 	s.vpool.drop(func(k string) bool { return pooled[k] })
 	s.wake() // new or changed queues are polled at once
@@ -461,6 +502,10 @@ func (s *Server) Reconcile(ctx context.Context) error {
 				_ = l.Close()
 				delete(s.kvListeners, g)
 			}
+			if l := s.kvReadListeners[g]; l != nil {
+				_ = l.Close()
+				delete(s.kvReadListeners, g)
+			}
 		}
 		delete(s.netGWs, name)
 		delete(s.failed, name)
@@ -471,6 +516,7 @@ func (s *Server) Reconcile(ctx context.Context) error {
 		}
 	}
 	added = s.syncDBListenersLocked() || added
+	added = s.syncS3ListenersLocked() || added
 	s.mu.Unlock()
 	if added {
 		s.onListen(ctx)
@@ -516,6 +562,7 @@ func (s *Server) listen(nets []Net) bool {
 			added = true
 			s.listenKVLocked(n.Name, key)
 			s.syncDBListenersLocked()
+			s.syncS3ListenersLocked()
 			go func() {
 				if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 					s.cfg.Log.Warn("config listener stopped", "addr", key, "err", err)
@@ -578,6 +625,10 @@ func (s *Server) Close() {
 		_ = l.Close()
 		delete(s.kvListeners, g)
 	}
+	for g, l := range s.kvReadListeners {
+		_ = l.Close()
+		delete(s.kvReadListeners, g)
+	}
 	for k, l := range s.dbListeners {
 		_ = l.ln.Close()
 		delete(s.dbListeners, k)
@@ -586,6 +637,16 @@ func (s *Server) Close() {
 		for c := range conns {
 			_ = c.Close()
 		}
+	}
+	for k, l := range s.s3Listeners {
+		_ = l.ln.Close()
+		delete(s.s3Listeners, k)
+	}
+	for id := range s.s3Conns {
+		s.closeAllS3ConnsLocked(id)
+	}
+	if s.s3stop != nil {
+		s.s3stop()
 	}
 	s.syncTrackersLocked() // closed: stops them all
 	s.mu.Unlock()

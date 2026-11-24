@@ -47,7 +47,7 @@ type GitHubSettings interface {
 	Status(base string) github.Status
 	BeginManifest(base string, req github.ManifestRequest, userID string, session []byte, returnOrg string) (*github.ManifestStart, error)
 	ManifestForm(state, userID string, session []byte) (*github.ManifestStart, bool)
-	CompleteManifest(ctx context.Context, base, code, state, userID string, session []byte, can func(context.Context) error) (string, error)
+	CompleteManifest(ctx context.Context, base, code, state, userID string, session []byte, can func(context.Context) error) (org, returnTo string, err error)
 	Remove(ctx context.Context) error
 	UpdateURLs(ctx context.Context, base string, confirmManual bool) error
 }
@@ -481,10 +481,13 @@ func (s *server) githubManifestCallback(w http.ResponseWriter, r *http.Request) 
 		}
 		return nil
 	}
-	org, err := s.d.GitHubSettings.CompleteManifest(r.Context(), s.githubBase(r), q.Get("code"), q.Get("state"), s.user(r).ID, auth.SessionHashFrom(r.Context()), isAdmin)
+	org, returnTo, err := s.d.GitHubSettings.CompleteManifest(r.Context(), s.githubBase(r), q.Get("code"), q.Get("state"), s.user(r).ID, auth.SessionHashFrom(r.Context()), isAdmin)
 	dest := "/"
 	if org != "" {
 		dest = "/o/" + url.PathEscape(org) + "/settings/git"
+	}
+	if returnTo != "" {
+		dest = returnTo // validated by github.SafeReturn when the flow began
 	}
 	if err != nil {
 		s.log.WarnContext(r.Context(), "create the GitHub App", "err", err)

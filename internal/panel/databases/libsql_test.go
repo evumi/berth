@@ -51,7 +51,7 @@ func TestLibSQLCredentials(t *testing.T) {
 	if got := strings.Join(LinkKeys("libsql", ""), ","); got != "LIBSQL_URL,LIBSQL_AUTH_TOKEN" {
 		t.Fatal(got)
 	}
-	if got := strings.Join(LinkKeys("postgres", ""), ","); got != "POSTGRES_URL" {
+	if got := strings.Join(LinkKeys("postgres", ""), ","); got != "POSTGRES_URL,POSTGRES_READ_URL" {
 		t.Fatal(got)
 	}
 	if u := URLTemplate("libsql", "2001:db8::1", 20001); u != "http://[2001:db8::1]:20001" {

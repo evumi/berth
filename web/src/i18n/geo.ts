@@ -9,8 +9,13 @@ const zh = {
   enable: '启用地域路由插件',
   save: '保存',
   saved: '设置已保存',
-  source: 'IP 地理数据由 DB-IP 提供',
+  source: 'IP 地理数据由 DB-IP 提供（CC BY 4.0）',
   database: '国家数据库',
+  cityDatabase: '城市数据库',
+  cityEnable: '城市级位置请求头',
+  cityHint:
+    '向应用请求添加 X-Berth-Client-City、-Region、-Latitude、-Longitude。入口节点会在国家库之外另外下载 DB-IP City Lite（解压后约 130 MB，每月更新），国家始终来自国家库。仅精确到城市；移动网络常被定位到运营商所在城市。',
+  cityOnly: '城市数据库尚未加载',
   lifecycle:
     '启用后才下载数据。所有在用入口节点下载、校验并加载完成，且确认路由后才会显示已启用。关闭会卸载数据库，保留磁盘缓存。',
   defaultNode: '默认回退节点',
@@ -66,8 +71,13 @@ const en: typeof zh = {
   enable: 'Enable geographic routing',
   save: 'Save',
   saved: 'Settings saved',
-  source: 'IP geolocation by DB-IP',
+  source: 'IP geolocation by DB-IP (CC BY 4.0)',
   database: 'Country database',
+  cityDatabase: 'City database',
+  cityEnable: 'City-level location headers',
+  cityHint:
+    'Adds X-Berth-Client-City, -Region, -Latitude and -Longitude to requests sent to your apps. Ingress nodes download DB-IP City Lite (about 130 MB unpacked, updated monthly) in addition to the country database, which still decides the country. City level only; mobile networks often resolve to the carrier\'s city.',
+  cityOnly: 'City database not loaded yet',
   lifecycle:
     'Data downloads only after enabling. All serving ingress nodes must verify and load it and confirm routes before activation. Disabling unloads the reader and keeps the disk cache.',
   defaultNode: 'Default fallback node',

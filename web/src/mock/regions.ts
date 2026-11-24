@@ -3,7 +3,7 @@
 import type { PlacementConflict, PlacementInstance, PlacementPlan, PlacementRegion, PlacementRequirement, PlacementWarning, RegionOption, Service } from '@/lib/types'
 
 type Handler = (m: RegExpMatchArray, body: any, url: URL) => Response | Promise<Response>
-interface MockNode { id: string; name: string; region?: string; status: string; worker: boolean; cordoned?: boolean }
+interface MockNode { id: string; name: string; region?: string; status: string; worker: boolean; cordoned?: boolean; container_engine?: string }
 interface MockInstance { id: string; service_id: string; environment_id: string; node_id: string; state: string }
 interface MockEnv { id: string; project_id: string; name: string; kind: string }
 interface MockValkey { status: string; node_id?: string; members: number; member_status?: { node_id: string; role: string; ordinal: number }[] }
@@ -25,7 +25,7 @@ export interface RegionsHooks {
 
 // The fixture nodes carry no region label; these stand in (a label set through PATCH /nodes wins).
 // singapore-1 is offline and cordoned, so sg has no schedulable worker.
-const DEFAULT_REGION: Record<string, string> = { node_tokyo1: 'hk', node_tokyo2: 'us-west', node_sg1: 'sg' }
+const DEFAULT_REGION: Record<string, string> = { node_tokyo1: 'hk', node_tokyo2: 'us-west', node_sg1: 'sg', node_home: 'hk' }
 const RE = /^[a-z][a-z0-9-]{0,31}$/
 const LIVE = new Set(['starting', 'healthy', 'draining'])
 
@@ -38,14 +38,17 @@ export function installRegionsMock(h: RegionsHooks) {
   }
   const nodeName = (nodeID: string | undefined) => h.nodes().find((x) => x.id === nodeID)?.name ?? nodeID ?? ''
   const options = (): RegionOption[] => {
-    const m = new Map<string, number>()
+    const m = new Map<string, { workers: number; engines: Set<string> }>()
     for (const n of h.nodes()) {
       const r = n.region ?? DEFAULT_REGION[n.id] ?? ''
       if (!r) continue
       const ok = n.status === 'online' && n.worker && !n.cordoned
-      m.set(r, (m.get(r) ?? 0) + (ok ? 1 : 0))
+      const e = m.get(r) ?? { workers: 0, engines: new Set<string>() }
+      e.workers += ok ? 1 : 0
+      if (n.container_engine) e.engines.add(n.container_engine)
+      m.set(r, e)
     }
-    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([region, workers]) => ({ region, workers, available: workers > 0 }))
+    return [...m.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([region, { workers, engines }]): RegionOption => ({ region, workers, available: workers > 0, ...(engines.size ? { engines: [...engines].sort() } : {}) }))
   }
   const available = (r: string) => options().some((o) => o.region === r && o.available)
 
@@ -63,9 +66,8 @@ export function installRegionsMock(h: RegionsHooks) {
     return out
   }
 
-  const replicated = (s: Service) => s.source.type === 'database' && ['postgres', 'mysql', 'redis'].includes(s.source.database_kind ?? '') && s.replicas > 1
-  const membersOnly = (s: Service) => s.source.type === 'database' && ['mongodb', 'libsql'].includes(s.source.database_kind ?? '') && s.replicas > 1
-  const hasVolume = (s: Service) => (s.volumes?.length ?? 0) > 0 && !replicated(s) && !membersOnly(s)
+  const replicated = (s: Service) => s.source.type === 'database' && ['postgres', 'mysql', 'redis', 'mongodb', 'libsql'].includes(s.source.database_kind ?? '') && s.replicas > 1
+  const hasVolume = (s: Service) => (s.volumes?.length ?? 0) > 0 && !replicated(s)
 
   function envPlan(s: Service, list: string[], envID: string) {
     const inSel = (r: string) => !list.length || list.includes(r)
@@ -79,8 +81,9 @@ export function installRegionsMock(h: RegionsHooks) {
       in_selection: inSel(regionOf(i.node_id)),
       ...(db ? { member: n, role: n === 0 ? 'primary' : 'replica' } : {}),
     }))
-    const volNode = hasVolume(s) || (db && !replicated(s) && !membersOnly(s)) ? ins[0]?.node_id : undefined
-    const volume = volNode ? { node_name: nodeName(volNode), region: regionOf(volNode), in_selection: inSel(regionOf(volNode)) } : null
+    const volNode = hasVolume(s) || (db && !replicated(s)) ? ins[0]?.node_id : undefined
+    const volEngine = h.nodes().find((x) => x.id === volNode)?.container_engine
+    const volume = volNode ? { node_name: nodeName(volNode), region: regionOf(volNode), in_selection: inSel(regionOf(volNode)), ...(volEngine ? { container_engine: volEngine } : {}) } : null
     const regions: PlacementRegion[] = list.map((r) => ({ region: r, selected: true, available: available(r), instances: instances.filter((i) => i.region === r).length }))
     for (const i of instances) if (!regions.some((x) => x.region === i.region)) regions.push({ region: i.region, selected: false, available: available(i.region), instances: instances.filter((x) => x.region === i.region).length })
     return { instances, volume, regions }
@@ -105,9 +108,6 @@ export function installRegionsMock(h: RegionsHooks) {
         }
         if (p.volume && !p.volume.in_selection) {
           conflicts.push({ environment_id: e.id, environment_name: e.name, kind: 'volume', node_name: p.volume.node_name, region: p.volume.region, message: `volumes are on node ${p.volume.node_name} (region ${p.volume.region})` })
-        } else if (out.length && membersOnly(s)) {
-          const i = h.instances().find((x) => x.id === out[0]!.id)
-          conflicts.push({ environment_id: e.id, environment_name: e.name, kind: 'database_members', node_name: nodeName(i?.node_id), region: out[0]!.region, message: 'members are outside the selected regions' })
         } else if (out.length && replicated(s)) {
           bump('replication')
           outsideMembers = Math.max(outsideMembers, out.length)

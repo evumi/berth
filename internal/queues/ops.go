@@ -670,3 +670,27 @@ func Backlog(ctx context.Context, ex Execer, d Def) (int64, error) {
 	}
 	return rs[0].GetInt() + rs[1].GetInt() + rs[2].GetInt(), nil
 }
+
+// PullSeenWindow is how long after its last pull a pull queue's consumer still counts as being
+// there (the panel's "has a consumer in this cell", used to route sends to the nearest cell with
+// one). A pull consumer is any HTTP client, so presence can only be inferred from its pulls.
+const PullSeenWindow = 5 * time.Minute
+
+func pulledKey(d Def) []byte { return []byte(d.Base() + "pulled") }
+
+// MarkPulled records that a consumer just pulled from the queue in this cell. The marker is a
+// plain key with a TTL: it is a hint for routing, not a message, so it needs no durability wait.
+func MarkPulled(ctx context.Context, ex Execer, d Def, now time.Time) error {
+	_, err := one(ctx, ex, [][]byte{[]byte("SET"), pulledKey(d), []byte(ms(now)), []byte("PX"), []byte(dms(PullSeenWindow))})
+	return err
+}
+
+// PulledRecently reports whether a consumer pulled from the queue in this cell within
+// PullSeenWindow.
+func PulledRecently(ctx context.Context, ex Execer, d Def) (bool, error) {
+	r, err := one(ctx, ex, [][]byte{[]byte("EXISTS"), pulledKey(d)})
+	if err != nil {
+		return false, err
+	}
+	return num(r) > 0, nil
+}

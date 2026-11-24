@@ -313,6 +313,9 @@ func TestIngestKeepsThePlausibleEventTime(t *testing.T) {
 		{RequestID: "future", At: now.Add(2 * time.Hour)}, // a node clock that runs ahead
 		{RequestID: "ancient", At: now.Add(-72 * time.Hour)},
 		{RequestID: "unset"},
+		{RequestID: "merged", Count: 40},
+		{RequestID: "negative", Count: -5},
+		{RequestID: "huge", Count: 1 << 40},
 	}
 	for i := range events {
 		events[i].OrgID, events[i].ServiceID, events[i].EnvironmentID, events[i].Host, events[i].Action = "org", svc.ID, env.ID, "example.com", "block"
@@ -321,11 +324,26 @@ func TestIngestKeepsThePlausibleEventTime(t *testing.T) {
 	m.ingestEvents(ctx, batch{node: "node", data: b})
 	stored, e := os.WAFEvents(ctx, core.WAFEventFilter{ProjectID: project.ID, Limit: 10})
 	check(e)
-	if len(stored) != 4 {
+	if len(stored) != 7 {
 		t.Fatalf("%d events stored", len(stored))
 	}
 	for _, ev := range stored {
 		switch ev.RequestID {
+		case "merged":
+			if ev.Count != 40 {
+				t.Errorf("merged count %d", ev.Count)
+			}
+			continue
+		case "negative":
+			if ev.Count != 0 {
+				t.Errorf("negative count kept: %d", ev.Count)
+			}
+			continue
+		case "huge":
+			if ev.Count != maxEventCount {
+				t.Errorf("count not bounded: %d", ev.Count)
+			}
+			continue
 		case "held":
 			if !ev.At.Equal(held) {
 				t.Errorf("held event stamped %v, happened %v", ev.At, held)

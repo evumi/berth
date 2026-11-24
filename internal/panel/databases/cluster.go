@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -55,7 +56,7 @@ const (
 	// member script records it in PGDATA, so a restart of the same container (Docker's
 	// on-failure policy) is told apart from a start the panel asked for: only the latter may
 	// reseed or demote a data directory (postgresMemberScript).
-	EnvStartToken = "BERTH_START_TOKEN"
+	EnvStartToken = core.DBStartTokenEnv
 	// EnvPGDATA is panel-owned for Postgres members: the catalog version decides where the data
 	// lives, never the image or a service variable.
 	EnvPGDATA = "PGDATA"
@@ -266,7 +267,9 @@ func ProxyEnv(slug string, primary int) map[string]string {
 //   - every member accepts replication connections with the database password;
 //   - a replica's primary_conninfo names the primary it was started for. It lives in
 //     postgresql.auto.conf, not on the command line (which would override it), so the agent
-//     repoints a running replica with ALTER SYSTEM; the password comes from PGPASSWORD;
+//     repoints a running replica with ALTER SYSTEM, and a restart of the same container keeps
+//     what the agent set (only a new container takes BERTH_PRIMARY_HOST); the password comes
+//     from PGPASSWORD;
 //   - a primary drops standby.signal: the panel's member roles are the source of truth.
 //
 // A data directory with berth-restore/target is a point-in-time restore (internal/agent/pitr
@@ -285,6 +288,11 @@ func ProxyEnv(slug string, primary int) map[string]string {
 // PGDATA is the volume's mount point up to PostgreSQL 17 and cannot be removed itself (EBUSY),
 // so wipe empties it instead.
 //
+// A member promoted in place by a forced promotion (the primary's node is lost) keeps its
+// replica container: the panel writes this container's start token to berth-promoted in PGDATA
+// (control op mark_promoted), and a restart of the same container then starts it as the primary
+// instead of refusing. Another token (a new container) ignores the file.
+//
 // The role comes from the container's environment, which a restart of the same container
 // (Docker's on-failure policy) keeps even after the panel promoted the member in place. So a
 // data directory that is a primary (PG_VERSION without standby.signal; pg_promote removes the
@@ -301,7 +309,12 @@ asked=0
 if [ -n "$token" ] && [ "$(cat "$tokenf" 2>/dev/null || true)" != "$token" ]; then asked=1; fi
 mkdir -p /docker-entrypoint-initdb.d
 printf '%s\n' "grep -qxF '$hba' \"\$PGDATA/pg_hba.conf\" || echo '$hba' >> \"\$PGDATA/pg_hba.conf\"" > /docker-entrypoint-initdb.d/00-berth-replication.sh
-if [ "$BERTH_ROLE" = replica ]; then
+promoted=0
+if [ "$BERTH_ROLE" = replica ] && [ "$asked" != 1 ] && [ -n "$token" ] && [ -s "$PGDATA/PG_VERSION" ] && [ ! -e "$PGDATA/standby.signal" ] && [ "$(cat "$PGDATA/berth-promoted" 2>/dev/null || true)" = "$token" ]; then
+	echo "berth: the panel promoted this member in place; starting it as the primary"
+	promoted=1
+fi
+if [ "$BERTH_ROLE" = replica ] && [ "$promoted" != 1 ]; then
 	if [ -s "$PGDATA/PG_VERSION" ] && [ ! -e "$PGDATA/standby.signal" ] && [ "$asked" != 1 ]; then
 		echo "berth: refusing to start as a replica: $PGDATA holds a primary (it was promoted) and this restart was not requested by the panel; nothing was changed. Deploy the database to settle the member roles." >&2
 		exit 1
@@ -318,8 +331,14 @@ if [ "$BERTH_ROLE" = replica ]; then
 	sed -i '/ # berth-fence$/d' "$PGDATA/pg_hba.conf"
 	touch "$PGDATA/standby.signal"
 	conf="$PGDATA/postgresql.auto.conf"
-	touch "$conf"; sed -i '/^primary_conninfo/d' "$conf"
-	printf "primary_conninfo = 'host=%s port=5432 user=%s application_name=m%s'\n" "$BERTH_PRIMARY_HOST" "$POSTGRES_USER" "$BERTH_MEMBER" >> "$conf"
+	touch "$conf"
+	# A restart of this container keeps the primary the agent last repointed it at (follow): the
+	# environment names the primary of the deployment that created it, which a switchover or a
+	# forced promotion has since changed.
+	if [ "$asked" = 1 ] || ! grep -q '^primary_conninfo' "$conf"; then
+		sed -i '/^primary_conninfo/d' "$conf"
+		printf "primary_conninfo = 'host=%s port=5432 user=%s application_name=m%s'\n" "$BERTH_PRIMARY_HOST" "$POSTGRES_USER" "$BERTH_MEMBER" >> "$conf"
+	fi
 	chown -R postgres:postgres "$PGDATA"; chmod 700 "$PGDATA"
 elif [ -s "$PGDATA/PG_VERSION" ]; then
 	rm -f "$PGDATA/standby.signal"
@@ -363,6 +382,12 @@ exec docker-entrypoint.sh postgres -c wal_log_hints=on -c hot_standby=on -c max_
 // BERTH_RESEED is one-shot (ReseedGuard). The start token is recorded only once the image has
 // initialized the directory (MySQL refuses to initialize a non-empty one): by a watcher on the
 // first start, and before every restart of the supervisor loop (CLONE replaces the directory).
+//
+// A member promoted in place keeps its replica container: recreating it to say
+// BERTH_ROLE=primary would hold writes for the ~20 s MySQL takes to start under gVisor. The
+// panel writes this container's start token to core.MySQLPromotedFile instead (control op
+// mark_promoted), so a restart of the same container (an OOM kill) starts it writable, as the
+// primary. Another token (a new container) drops the file; fence, follow and clone remove it.
 var mysqlMemberScript = `set -eu
 ` + ReseedGuard("/var/lib/mysql") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /var/lib/mysql/* /var/lib/mysql/.[!.]* 2>/dev/null || true; fi
 if [ -n "$token" ]; then (until [ -d /var/lib/mysql/mysql ]; do sleep 1; done; printf '%s\n' "$token" > "$tokenf") & fi
@@ -370,9 +395,18 @@ ro=ON
 pid=
 trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2>/dev/null; wait "$pid"; fi; exit 0' TERM INT
 while :; do
+	ro=ON
 	super=OFF
+	promoted=0
 	if [ -d /var/lib/mysql/mysql ]; then super=ON; fi
+	if [ -f ` + core.MySQLPromotedFile + ` ]; then
+		if [ "$super" = ON ] && [ -n "$token" ] && [ "$(cat ` + core.MySQLPromotedFile + `)" = "$token" ]; then
+			promoted=1
+			echo "berth: the panel promoted this member in place; starting it as the primary"
+		else rm -f ` + core.MySQLPromotedFile + `; fi
+	fi
 	if [ "$super" = ON ]; then ` + recordStartToken + `; fi
+	if [ "$promoted" = 1 ]; then ro=OFF; super=OFF; fi
 	MYSQLD_PARENT_PID=$$ docker-entrypoint.sh mysqld --server-id=$((BERTH_MEMBER + 1)) --gtid-mode=ON --enforce-gtid-consistency=ON \
 		--report-host="$BERTH_MEMBER_HOST" --plugin-load-add=mysql_clone.so --persisted-globals-load=OFF --read-only="$ro" --super-read-only="$super" &
 	pid=$!
@@ -388,17 +422,30 @@ done`
 //
 // BERTH_RESEED is one-shot (ReseedGuard): a Docker restart of a reseeded replica, which the
 // panel may have promoted in place since, keeps its data.
+//
+// A member promoted in place (FAILOVER) keeps its replica container: restarting it to say
+// BERTH_ROLE=primary would refuse writes for seconds, and HAProxy cannot hold them. The panel
+// writes this container's start token to core.RedisPromotedFile instead (control op mark_promoted),
+// so a Docker restart of the same container (an OOM kill) starts it as the primary; a new
+// container (another token) drops the file, and repointing the member (follow) clears it.
 var redisMemberScript = `set -eu
 umask 077
 cfg=/data/berth-redis.conf
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 ` + ReseedGuard("/data") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /data/*; fi
 ` + recordStartToken + `
+role=$BERTH_ROLE
+if [ -f ` + core.RedisPromotedFile + ` ]; then
+	if [ -n "$token" ] && [ "$(cat ` + core.RedisPromotedFile + `)" = "$token" ]; then
+		role=primary
+		echo "berth: the panel promoted this member in place; starting it as the primary"
+	else rm -f ` + core.RedisPromotedFile + `; fi
+fi
 printf 'appendonly yes\nrequirepass "%s"\nmasterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
 p=$(printf 'berth-probe:%s' "$REDIS_PASSWORD" | sha256sum | cut -c1-64)
 h=$(printf '%s' "$p" | sha256sum | cut -c1-64)
 printf 'user berth-probe on #%s -@all +role +ping\n' "$h" >> "$cfg"
-if [ "$BERTH_ROLE" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
+if [ "$role" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
 case "${BERTH_MIN_REPLICAS:-}" in
 '') ;;
 *[!0-9]*) echo "invalid BERTH_MIN_REPLICAS" >&2; exit 1 ;;
@@ -416,7 +463,7 @@ var mongoMemberScript = `set -eu
 umask 077
 printf '%s' "$MONGO_REPLICA_KEY" > /etc/berth-mongo.key
 chown mongodb:mongodb /etc/berth-mongo.key 2>/dev/null || chown 999:999 /etc/berth-mongo.key
-exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /etc/berth-mongo.key --bind_ip_all`
+exec docker-entrypoint.sh mongod --replSet ` + MongoReplicaSet + ` --keyFile /etc/berth-mongo.key --bind_ip_all`
 
 // ReseedGuard is the shell lines that set reseed=1 when this start of a replica should discard
 // its data: BERTH_RESEED is set and BERTH_START_TOKEN differs from the token the last start
@@ -487,6 +534,17 @@ func MemberCommandFor(svc *core.Service) []string {
 	return memberCommand(svc.Source.DatabaseKind, engine)
 }
 
+// StartsPromotedInPlace reports whether svc's member command reads core.RedisPromotedFile, so a
+// member promoted in place (mark_promoted) survives a restart of its container as the primary.
+// The Redis member script always does; a project Valkey keeps the command it was created or last
+// resized with, which older panels wrote without it.
+func StartsPromotedInPlace(svc *core.Service) bool {
+	if svc.Platform != core.PlatformValkey {
+		return true
+	}
+	return slices.ContainsFunc(svc.Command, func(a string) bool { return strings.Contains(a, core.RedisPromotedFile) })
+}
+
 // Proxy images, pinned by multi-arch index digest.
 const (
 	PgBouncerImage = core.PgBouncerImage
@@ -545,10 +603,15 @@ esc() { printf '%s' "$1" | sed 's/"/""/g'; }
 umask 077
 printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /etc/pgbouncer/userlist.txt
 [ -f ` + PgBouncerPrimaryFile + ` ] || printf '* = host=%s port=5432\n' "$BERTH_PRIMARY_HOST" > ` + PgBouncerPrimaryFile + `
+# Until the agent's first proxy_read the read entry of the application database is the primary.
+rodb=${POSTGRES_DB:-app}
+case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
+[ -f ` + PgBouncerReadFile + ` ] || printf '%s_ro = host=%s port=5432 dbname=%s\n' "$rodb" "$BERTH_PRIMARY_HOST" "$rodb" > ` + PgBouncerReadFile + `
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
 # @CONFIG@$mode_version
 [databases]
 %include ` + PgBouncerPrimaryFile + `
+%include ` + PgBouncerReadFile + `
 [pgbouncer]
 listen_addr = 0.0.0.0
 listen_port = 5432
@@ -599,24 +662,31 @@ kill -0 "$ext"
 fi
 exec pgbouncer /etc/pgbouncer/pgbouncer.ini`
 
-// proxysqlScript lists every possible member in ProxySQL. Its monitor reads read_only on each
+// proxysqlTemplate (proxysqlScript with its version line) lists every possible member in ProxySQL. Its monitor reads read_only on each
 // and keeps exactly the writable one in the writer hostgroup: while a switchover drains and
 // fences the old primary and makes the new one writable, the hostgroup is empty for a moment
 // and queries wait (connect_timeout_server_max) instead of failing. The admin interface (the
 // agent drains a member through it) listens on loopback only, with the root password.
 //
+// The read user (the application user + "_ro", same password; ReadUser) has the read hostgroup
+// as its default and no query rules: its queries go to the members hostgroup 30 holds, which the
+// agent narrows to the replicas (proxy_read; every member until its first call). It exists in
+// MySQL with SELECT on the application's database only.
+//
 // With external TLS files present, a second ProxySQL listens on 3307 in front of the first one
 // and requires TLS of every user (use_ssl); it reads its certificate from its datadir.
-const proxysqlScript = `set -eu
+const proxysqlTemplate = `set -eu
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 umask 077
 servers=""
 i=0
 while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
 	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=20, max_connections=1000 },"
+	servers="$servers{ address=\"$BERTH_SLUG--m$i\", port=3306, hostgroup=` + proxysqlReadHG + `, max_connections=1000 },"
 	i=$((i + 1))
 done
 cat > /etc/proxysql.cnf <<EOF
+# @CONFIG@
 datadir="/var/lib/proxysql"
 admin_variables={ admin_credentials="berth:$(esc "$MYSQL_ROOT_PASSWORD")" mysql_ifaces="127.0.0.1:6032" }
 mysql_variables={
@@ -638,7 +708,8 @@ mysql_servers=( ${servers%,} )
 mysql_replication_hostgroups=( { writer_hostgroup=10, reader_hostgroup=20, check_type="read_only" } )
 mysql_users=(
 	{ username="$(esc "$MYSQL_USER")", password="$(esc "$MYSQL_PASSWORD")", default_hostgroup=10, transaction_persistent=1 },
-	{ username="root", password="$(esc "$MYSQL_ROOT_PASSWORD")", default_hostgroup=10, transaction_persistent=1 }
+	{ username="root", password="$(esc "$MYSQL_ROOT_PASSWORD")", default_hostgroup=10, transaction_persistent=1 },
+	{ username="$(esc "${MYSQL_USER}_ro")", password="$(esc "$MYSQL_PASSWORD")", default_hostgroup=` + proxysqlReadHG + `, transaction_persistent=1 }
 )
 EOF
 if [ -f ` + ExternalTLSDir + `proxysql-key.pem ]; then
@@ -667,10 +738,21 @@ kill -0 "$ext"
 fi
 exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 
+// AgentSearchDomain is the agent forwarder's DNS domain (vipdns.SearchDomain), which it adds to
+// the search list of containers on a node it serves.
+const AgentSearchDomain = "agent.berth.internal"
+
 // haproxyRedisScript sends clients to the member reporting role:master. Members are resolved
 // through the engine's DNS at run time, read from the container's resolv.conf: Docker's embedded
 // resolver at 127.0.0.11, or Podman's aardvark-dns on the bridge gateway (a member that does
-// not exist yet is simply down); a member that stops being the primary has its client
+// not exist yet is simply down). HAProxy's resolver does not apply resolv.conf's search list,
+// and Docker's embedded resolver answers a single-label name only for a container on the same
+// node (it does not forward it). So where the agent forwarder serves names (resolv.conf searches
+// AgentSearchDomain), each member also gets a server under that domain: the agent's DNS answers
+// it with the member's virtual IP on every node. A member on the proxy's own node can therefore
+// register both names (the engine's DNS answers the first, the agent's the second); both lead to
+// the same member, so the duplicate costs a second check connection and nothing else. Skipping it
+// would change the script and replace every running proxy, which is not worth it. A member that stops being the primary has its client
 // connections closed so clients reconnect to the new one. HAProxy expands "${REDIS_PASSWORD}" itself (quoted heredoc), so the password is not
 // written to the file.
 //
@@ -689,6 +771,11 @@ exec proxysql -f --initial -c /etc/proxysql.cnf -D /var/lib/proxysql`
 // No client or server idle timeout: an idle SUBSCRIBE or BLPOP k 0 stays open as long as both
 // ends do. TCP keepalive on both legs (idle 30s, then every 10s, 3 probes) reclaims a peer that
 // vanished without a FIN within about a minute, so Redis drops the dead subscriber.
+//
+// The read port (RedisReadPort, REDIS_READ_URL) balances over the replicas whose link to the
+// primary is up and falls back to the primary when none is: the same entry the agent forwarder
+// serves, without its lag threshold, for databases that keep HAProxy (a Podman node, an agent
+// without the forwarder). Before it, the read URL of such a database was refused.
 //
 // In forwarder mode (ARCHITECTURE §11 "Agent forwarder") no such proxy runs: the agents forward
 // the slug and the dataplane of the external-port node serves the TLS port.
@@ -717,6 +804,10 @@ defaults
 frontend redis
 	bind :6379
 	default_backend primary
+frontend redis_read
+	bind :6381
+	use_backend replicas if { nbsrv(replicas) gt 0 }
+	default_backend primary
 backend primary
 	option tcp-check
 	tcp-check connect
@@ -725,11 +816,35 @@ backend primary
 	tcp-check send "INFO replication\r\nQUIT\r\n"
 	tcp-check expect min-recv 40 string role:master
 EOF
-i=0
-while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
-	printf '\tserver m%s %s--m%s:6379 check\n' "$i" "$BERTH_SLUG" "$i" >> $cfg
-	i=$((i + 1))
-done
+agent=
+while read -r key rest; do
+	if [ "$key" = search ]; then
+		case " $rest " in *" ` + AgentSearchDomain + ` "*) agent=1 ;; esac
+	fi
+done < /etc/resolv.conf || :
+servers() {
+	i=0
+	while [ "$i" -lt "$BERTH_MAX_ORDINAL" ]; do
+		printf '\tserver m%s %s--m%s:6379 check\n' "$i" "$BERTH_SLUG" "$i" >> $cfg
+		if [ -n "$agent" ]; then
+			printf '\tserver m%sa %s--m%s.` + AgentSearchDomain + `:6379 check\n' "$i" "$BERTH_SLUG" "$i" >> $cfg
+		fi
+		i=$((i + 1))
+	done
+}
+servers
+cat >> $cfg <<'EOF'
+backend replicas
+	balance roundrobin
+	option tcp-check
+	tcp-check connect
+	tcp-check send "AUTH ${REDIS_PASSWORD}\r\n"
+	tcp-check expect string +OK
+	tcp-check send "INFO replication\r\nQUIT\r\n"
+	tcp-check expect string role:slave
+	tcp-check expect string master_link_status:up
+EOF
+servers
 if [ -f ` + ExternalTLSDir + `server.pem ]; then
 	printf 'frontend external_tls\n\tbind :6380 ssl crt ` + ExternalTLSDir + `server.pem ssl-min-ver TLSv1.2\n\tdefault_backend primary\n' >> $cfg
 fi
@@ -743,6 +858,8 @@ var (
 	haproxyRedisScript = strings.Replace(haproxyRedisTemplate, "# @CONFIG@", redisProxyConfig, 1)
 	pgbouncerConfig    = proxyConfigLine("postgres", pgbouncerTemplate)
 	pgbouncerScript    = strings.Replace(pgbouncerTemplate, "# @CONFIG@", pgbouncerConfig, 1)
+	mysqlProxyConfig   = proxyConfigLine("mysql", proxysqlTemplate)
+	proxysqlScript     = strings.Replace(proxysqlTemplate, "# @CONFIG@", mysqlProxyConfig, 1)
 )
 
 func proxyConfigLine(kind, template string) string {
@@ -751,13 +868,15 @@ func proxyConfigLine(kind, template string) string {
 }
 
 // ProxyConfigVersion is what a current proxy of kind reports to proxy_config, or "" when kind's
-// proxies cannot report one (ProxySQL: its script carries no version line yet).
+// proxies cannot report one.
 func ProxyConfigVersion(kind string) string {
 	switch kind {
 	case "redis":
 		return redisProxyConfig
 	case "postgres":
 		return pgbouncerConfig
+	case "mysql":
+		return mysqlProxyConfig
 	}
 	return ""
 }
@@ -822,15 +941,16 @@ func ProxyCommand(kind string) []string {
 
 // RegionMovable reports whether a deployment can move svc's members into its deployment
 // regions through replication (add in-region members, switch the primary over, remove the
-// others; ARCHITECTURE §10 "Deployment regions"). MongoDB and libSQL membership and promotion
-// rules do not allow the temporary member set, and a single-copy database has nothing to
-// replicate from.
+// others; ARCHITECTURE §10 "Deployment regions"). A single-copy database has nothing to
+// replicate from. MongoDB moves one voter per reconfig (rs_sync) and switches the primary with
+// replSetStepUp; a libSQL (D2) replica copies the primary from frame 0 over its replication
+// link, and the switchover fences the primary and waits for the target's last frame.
 func RegionMovable(svc *core.Service) bool {
 	if !Replicated(svc) {
 		return false
 	}
 	switch svc.Source.DatabaseKind {
-	case "postgres", "mysql", "redis":
+	case "postgres", "mysql", "redis", "mongodb", "libsql":
 		return true
 	}
 	return false

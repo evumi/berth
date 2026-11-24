@@ -50,7 +50,8 @@ const testTimeout = 20 * time.Second
 // alertKind reports whether kind is an alert rule event (it has a firing/resolved state).
 func alertKind(kind string) bool {
 	switch kind {
-	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown:
+	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown,
+		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		return true
 	}
 	return false
@@ -128,6 +129,28 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		}
 	case UptimeDown:
 		e.Monitor, e.Hostname, e.Value = "Example homepage", "app.example.com", 3
+	case StorageMemberOffline:
+		e.Node = "node-example"
+	case StorageNoQuorum:
+		e.Value, e.Threshold = 1, 2
+		if resolved {
+			e.Value = 3
+		}
+	case StorageRepairLost:
+		e.Value = 4
+		if resolved {
+			e.Value = 0
+		}
+	case StorageDiskLow:
+		e.Node, e.Value, e.Threshold = "node-example", 6.2, 10
+		if resolved {
+			e.Value = 31
+		}
+	case StorageAmplification:
+		e.Count, e.Value, e.Threshold = 3, 5.8, 50
+		if resolved {
+			e.Value = 3.1
+		}
 	}
 	return e, nil
 }

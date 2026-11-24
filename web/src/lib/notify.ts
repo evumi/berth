@@ -29,6 +29,12 @@ export const NOTIFY_ALERT_EVENTS: readonly NotifyEvent[] = [
   'service.memory_high',
   'uptime.down',
   'node.disk_high',
+  'storage.member_offline',
+  'storage.no_quorum',
+  'storage.no_leader',
+  'storage.repair_unrecoverable',
+  'storage.disk_low',
+  'storage.amplification',
 ]
 
 export const isAlertEvent = (e: string) => (NOTIFY_ALERT_EVENTS as readonly string[]).includes(e)

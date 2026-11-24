@@ -152,6 +152,13 @@ func (s *server) loginCodeVerify(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, errBadCode)
 		return
 	}
+	// A mailbox is one factor, like a password: two-factor still asks for its code.
+	if handled, err := s.challengeIfTwoFactor(w, r, u, "email_code"); err != nil {
+		s.writeError(w, r, err)
+		return
+	} else if handled {
+		return
+	}
 	if err := s.startSession(w, r, u); err != nil {
 		s.writeError(w, r, err)
 		return

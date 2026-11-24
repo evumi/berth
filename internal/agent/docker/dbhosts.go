@@ -4,16 +4,20 @@ import (
 	"net/netip"
 	"regexp"
 	"strings"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // Shared preview database hostnames (configsrv/dbgateway.go) resolve to the container's own
-// bridge gateway through /etc/hosts. Only *.berth.internal names are accepted, so a request can
-// never shadow a public name, and only IPv4 gateway addresses.
+// bridge gateway through /etc/hosts, and so does the S3 gateway's name (core.S3GatewayHost).
+// Only *.berth.internal names and that one reserved name are accepted, so a request can never
+// shadow a public name, and only IPv4 gateway addresses.
 var dbHostRE = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?){1,6}\.berth\.internal$`)
 
 // ValidDatabaseHost reports whether h may be mapped to a database gateway.
 func ValidDatabaseHost(h string) bool {
-	return len(h) <= 253 && dbHostRE.MatchString(strings.ToLower(h))
+	h = strings.ToLower(h)
+	return h == core.S3GatewayHost || len(h) <= 253 && dbHostRE.MatchString(h)
 }
 
 // databaseExtraHosts turns "<host>:<ipv4>" entries into Docker ExtraHosts; anything else

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -17,6 +18,11 @@ type WAFManager interface {
 	Put(context.Context, core.WAFPlatform) error
 	Kick()
 	Reinstall()
+	// RulesUnsupported lists the ingress nodes whose connected agent cannot evaluate custom rules.
+	RulesUnsupported(context.Context) ([]string, error)
+	// RateUnsupported lists the ingress nodes whose connected agent evaluates rules but does
+	// not enforce rate limits.
+	RateUnsupported(context.Context) ([]string, error)
 }
 
 func (s *server) wafAvailable(w http.ResponseWriter, r *http.Request) bool {
@@ -72,6 +78,20 @@ func (s *server) reinstallWAF(w http.ResponseWriter, r *http.Request) {
 	s.auditPlatform(r, "platform.waf.reinstall", nil)
 	writeJSON(w, 202, map[string]bool{"accepted": true})
 }
+
+// projectWAFView is the project's WAF response: settings, the platform's limits, the effective
+// profile per environment kind, and what the rules page needs to explain itself.
+func (s *server) projectWAFView(ctx context.Context, v core.WAFSettings, p core.WAFPlatform) map[string]any {
+	out := map[string]any{"settings": v, "platform_enabled": p.Enabled, "max_paranoia": p.MaxParanoia, "allow_block_mode": p.AllowBlockMode,
+		"effective":     map[string]any{"production": core.EffectiveWAF(p, v, core.EnvProduction, nil), "previews": core.EffectiveWAF(p, v, core.EnvPreview, nil)},
+		"geo_available": s.geoAvailable(ctx),
+		// Rule ID -> the catalogue version a preset-made rule could be updated to.
+		"rule_updates": ruleUpdates(v.Rules)}
+	if w := s.rulesWarning(ctx, v.Rules); w != "" {
+		out["rules_warning"] = w
+	}
+	return out
+}
 func (s *server) getProjectWAF(w http.ResponseWriter, r *http.Request) {
 	if !s.wafAvailable(w, r) {
 		return
@@ -86,62 +106,145 @@ func (s *server) getProjectWAF(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, e)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"settings": v, "platform_enabled": p.Enabled, "max_paranoia": p.MaxParanoia, "allow_block_mode": p.AllowBlockMode, "effective": map[string]any{"production": core.EffectiveWAF(p, *v, core.EnvProduction, nil), "previews": core.EffectiveWAF(p, *v, core.EnvPreview, nil)}})
+	writeJSON(w, 200, s.projectWAFView(r.Context(), *v, p))
 }
+
+// wafEnvSummary and wafChanged are the audit content of a settings update: what changed and
+// the resulting mode, never rule values.
+func wafEnvSummary(e core.WAFEnvironment) map[string]any {
+	return map[string]any{"enabled": e.Enabled, "mode": e.Mode, "paranoia": e.Paranoia}
+}
+func wafChanged(old, v core.WAFSettings) []string {
+	same := func(a, b any) bool {
+		x, _ := json.Marshal(a)
+		y, _ := json.Marshal(b)
+		return string(x) == string(y)
+	}
+	var out []string
+	for _, c := range []struct {
+		name string
+		a, b any
+	}{{"production", old.Production, v.Production}, {"previews", old.Previews, v.Previews}, {"anomaly_threshold", old.AnomalyThreshold, v.AnomalyThreshold},
+		{"body_limit_kb", old.BodyLimitKB, v.BodyLimitKB}, {"allow_repo_config", old.AllowRepoConfig, v.AllowRepoConfig},
+		{"exclusions", old.Exclusions, v.Exclusions}, {"rules", old.Rules, v.Rules}, {"api_compat", old.APICompat, v.APICompat}} {
+		if !same(c.a, c.b) {
+			out = append(out, c.name)
+		}
+	}
+	return out
+}
+
+// reconcileRules turns the rules a client PUT into stored rules. The server owns IDs and codes:
+// a rule whose ID is stored keeps its code and origin; any other becomes a new rule with the
+// next code. next only ever grows, so a code is never handed out twice.
+func reconcileRules(cur core.WAFSettings, in []core.WAFRule) ([]core.WAFRule, int) {
+	old := map[string]core.WAFRule{}
+	for _, r := range cur.Rules {
+		old[r.ID] = r
+	}
+	next := cur.NextRuleCode
+	out := make([]core.WAFRule, 0, len(in))
+	for _, r := range in {
+		if prev, ok := old[r.ID]; ok && r.ID != "" {
+			r.Code, r.Preset = prev.Code, prev.Preset
+		} else {
+			r.ID, r.Code, r.Preset = ids.New("wfr_"), next, nil
+			next++
+		}
+		out = append(out, r)
+	}
+	return out, next
+}
+
 func (s *server) putProjectWAF(w http.ResponseWriter, r *http.Request) {
 	if !s.wafAvailable(w, r) {
 		return
 	}
 	os := s.org(r)
 	id := chi.URLParam(r, "project")
-	current, e := os.WAFSettings(r.Context(), id)
-	if e != nil {
+	var body json.RawMessage
+	if e := decode(w, r, &body, defaultBodyLimit); e != nil {
 		s.writeError(w, r, e)
 		return
 	}
-	v := *current
-	if e = decode(w, r, &v, defaultBodyLimit); e != nil {
-		s.writeError(w, r, e)
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(body, &keys) != nil {
+		s.writeError(w, r, invalid("", "malformed JSON body"))
 		return
 	}
-	if e = v.Validate(); e != nil {
-		s.writeError(w, r, invalid("settings", e.Error()))
-		return
-	}
+	_, hasRules := keys["rules"]
 	p, e := s.d.WAF.Settings(r.Context())
 	if e != nil {
 		s.writeError(w, r, e)
 		return
 	}
-	if !p.Enabled && (v.Production.Enabled || v.Previews.Enabled) {
-		s.writeError(w, r, conflict("the platform WAF is disabled"))
-		return
-	}
-	for _, pair := range []struct {
-		old  core.WAFEnvironment
-		next *core.WAFEnvironment
-	}{{current.Production, &v.Production}, {current.Previews, &v.Previews}} {
-		if !pair.old.Enabled && pair.next.Enabled {
-			pair.next.Mode = "log"
+	var before core.WAFSettings
+	v, e := os.UpdateWAFSettings(r.Context(), id, func(cur *core.WAFSettings) error {
+		before = *cur
+		// Merge into the stored settings: absent fields keep their value.
+		var next core.WAFSettings
+		b, _ := json.Marshal(cur)
+		if err := json.Unmarshal(b, &next); err != nil {
+			return err
 		}
-	}
-	for i := range v.Exclusions {
-		if v.Exclusions[i].ID == "" {
-			v.Exclusions[i].ID = ids.New("wfx_")
+		if hasRules {
+			next.Rules = nil // elements are decoded fresh, not over the stored ones
 		}
-	}
-	if e = os.PutWAFSettings(r.Context(), id, v); e != nil {
+		if err := json.Unmarshal(body, &next); err != nil {
+			return invalid("", "malformed JSON body")
+		}
+		if hasRules {
+			next.Rules, next.NextRuleCode = reconcileRules(*cur, next.Rules)
+		} else {
+			next.Rules, next.NextRuleCode = cur.Rules, cur.NextRuleCode
+		}
+		if err := next.Validate(); err != nil {
+			return invalid("settings", err.Error())
+		}
+		// The agent drops a profile past its size limit and the host would run unguarded.
+		if err := next.CheckProfileSize(); err != nil {
+			return invalid("settings", err.Error())
+		}
+		if !p.Enabled && (next.Production.Enabled || next.Previews.Enabled) {
+			return conflict("the platform WAF is disabled")
+		}
+		if next.APICompat && !cur.APICompat && !core.WAFAPICompatSupported {
+			return notYet("the API compatibility setting is not available yet")
+		}
+		for _, rule := range next.Rules {
+			if err := rule.Supported(); err != nil {
+				return notYet(err.Error())
+			}
+		}
+		for _, pair := range []struct {
+			old  core.WAFEnvironment
+			next *core.WAFEnvironment
+		}{{cur.Production, &next.Production}, {cur.Previews, &next.Previews}} {
+			if !pair.old.Enabled && pair.next.Enabled {
+				pair.next.Mode = "log"
+			}
+		}
+		for i := range next.Exclusions {
+			if next.Exclusions[i].ID == "" {
+				next.Exclusions[i].ID = ids.New("wfx_")
+			}
+		}
+		*cur = next
+		return nil
+	})
+	if e != nil {
 		s.writeError(w, r, e)
 		return
 	}
-	s.audit(r, os, "project.waf.update", "project:"+id, nil)
+	s.audit(r, os, "project.waf.update", "project:"+id, map[string]any{"production": wafEnvSummary(v.Production), "previews": wafEnvSummary(v.Previews),
+		"api_compat": v.APICompat, "rules": len(v.Rules), "changed": wafChanged(before, *v)})
+	view := s.projectWAFView(r.Context(), *v, p)
 	if s.d.Routes != nil {
 		if e = s.d.Routes.RefreshRoutes(r.Context()); e != nil {
-			writeJSON(w, 200, map[string]any{"settings": v, "platform_enabled": p.Enabled, "max_paranoia": p.MaxParanoia, "allow_block_mode": p.AllowBlockMode, "effective": map[string]any{"production": core.EffectiveWAF(p, v, core.EnvProduction, nil), "previews": core.EffectiveWAF(p, v, core.EnvPreview, nil)}, "routes_warning": "WAF settings saved; some ingress nodes have not confirmed them yet"})
-			return
+			view["routes_warning"] = "WAF settings saved; some ingress nodes have not confirmed them yet"
 		}
 	}
-	s.getProjectWAF(w, r)
+	writeJSON(w, 200, view)
 }
 func (s *server) addWAFExclusion(w http.ResponseWriter, r *http.Request) {
 	if !s.wafAvailable(w, r) {

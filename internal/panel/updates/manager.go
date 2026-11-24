@@ -802,6 +802,7 @@ func (m *Manager) runUpgrade(ctx context.Context, rel *Release, exe string, allo
 		}
 		p.AgentDir, p.AgentPrev = m.cfg.AgentBinDir, prev
 	}
+	m.installBundledPlugins(staged)
 	src, err := os.Open(staged.Panel)
 	if err != nil {
 		restoreAgents(p, m.cfg.Log)
@@ -876,6 +877,35 @@ func pruneBackups(dir string, keep int) {
 	sort.Slice(bs, func(i, j int) bool { return bs[i].mod.After(bs[j].mod) })
 	for i := keep; i < len(bs); i++ {
 		_ = os.Remove(filepath.Join(dir, bs[i].name))
+	}
+}
+
+// installBundledPlugins puts the release's WAF plugins where the new panel looks for them
+// (BundledPluginDir). A failure is only logged: the panel falls back to the signed release.
+func (m *Manager) installBundledPlugins(st *Staged) {
+	if len(st.Plugins) == 0 {
+		return
+	}
+	dir := BundledPluginDir(m.cfg.DataDir, st.Tag)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		m.cfg.Log.Warn("update: bundled WAF plugin not installed", "err", err)
+		return
+	}
+	for a, src := range st.Plugins {
+		if err := selfupdate.CopyFileAtomic(src, filepath.Join(dir, PluginBinary(a)), 0o755); err != nil {
+			m.cfg.Log.Warn("update: bundled WAF plugin not installed", "arch", a, "err", err)
+		}
+	}
+	// Keep the running version's directory too: a failed start rolls back to it.
+	root := filepath.Dir(dir)
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() && e.Name() != st.Tag && e.Name() != m.cfg.Version {
+			_ = os.RemoveAll(filepath.Join(root, e.Name()))
+		}
 	}
 }
 

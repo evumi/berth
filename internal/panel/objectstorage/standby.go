@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -52,6 +51,13 @@ func liveStandby(s standbyRecord) bool { return s.Status != "offline" && s.Statu
 // primary's). New standbys are provisioned and seeded; removed ones are deleted with their
 // copy. Every change redeploys the primary so it pushes to the new set.
 func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []string, by string) (*View, error) {
+	return m.SetStandbysRead(ctx, org, project, nodes, nil, by)
+}
+
+// SetStandbysRead is SetStandbys with the read role: read names the nodes whose standbys serve
+// reads (WP4b), each one of nodes; nil leaves every standby's role as it is, and a standby the
+// call creates starts without one.
+func (m *Manager) SetStandbysRead(ctx context.Context, org, project string, nodes []string, read *[]string, by string) (*View, error) {
 	if len(nodes) > MaxStandbys {
 		return nil, invalid("nodes", "Choose at most two standby nodes.")
 	}
@@ -61,6 +67,13 @@ func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []
 			return nil, invalid("nodes", "Choose distinct nodes.")
 		}
 		seen[n] = true
+	}
+	if read != nil {
+		for _, n := range *read {
+			if !seen[n] {
+				return nil, invalid("read_nodes", "Choose read standbys among the standby nodes.")
+			}
+		}
 	}
 	unlock := m.lock(org, project)
 	defer unlock()
@@ -78,8 +91,11 @@ func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []
 	if err = validateOwner(ctx, os, project, d.OwnerServiceID); err != nil {
 		return nil, err
 	}
-	if d.Mode != "managed" {
-		return nil, &Error{409, "conflict", "Standbys need storage that Berth manages.", "nodes"}
+	if d.Mode != "managed" || d.Cluster != nil {
+		return nil, &Error{409, "conflict", "Standbys need single-node storage that Berth manages; a cluster replicates by itself.", "nodes"}
+	}
+	if d.Migration != nil {
+		return nil, &Error{409, "conflict", "A migration of this storage is running. Change the standbys after it has finished or been cancelled.", "nodes"}
 	}
 	primaryNode, _ := os.VolumeNode(ctx, d.ServiceID, d.SourceEnvironmentID)
 	keep := map[string]bool{}
@@ -106,7 +122,7 @@ func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []
 			return nil, invalid("nodes", "Choose an online worker node.")
 		}
 	}
-	changed := false
+	changed, rolesChanged := false, false
 	var kept []standbyRecord
 	for _, s := range d.Standbys {
 		if keep[s.NodeID] {
@@ -120,11 +136,19 @@ func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []
 			return nil, err
 		}
 		for i := range d.Bindings {
-			delete(d.Bindings[i].Members, s.ServiceID)
+			d.Bindings[i].forget(s.ServiceID)
 		}
 		changed = true
 	}
 	d.Standbys = kept
+	if read != nil {
+		for i := range d.Standbys {
+			if want := slices.Contains(*read, d.Standbys[i].NodeID); want != d.Standbys[i].Read {
+				d.Standbys[i].Read, d.Standbys[i].ReadError = want, ""
+				rolesChanged = true
+			}
+		}
+	}
 	if changed {
 		if err = m.save(ctx, os, p.ID, d); err != nil {
 			return nil, err
@@ -141,7 +165,7 @@ func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []
 		s := m.serviceSpec(project, "S3 standby", organization.Slug)
 		s.Public = false
 		s.Command = MemberCommand()
-		r := standbyRecord{ServiceID: s.ID, NodeID: n, Status: "provisioning"}
+		r := standbyRecord{ServiceID: s.ID, NodeID: n, Status: "provisioning", Read: read != nil && slices.Contains(*read, n)}
 		r.Admin, err = m.seal(ctx, org, project+"/standby/"+s.ID, credential{"berth-" + ids.Random(20), ids.Random(48)})
 		if err != nil {
 			return nil, err
@@ -151,6 +175,13 @@ func (m *Manager) SetStandbys(ctx context.Context, org, project string, nodes []
 			return nil, err
 		}
 		changed = true
+	}
+	if rolesChanged {
+		// No restart: the primary's push set is the same. Reconcile issues or revokes the keys.
+		if err = m.save(ctx, os, p.ID, d); err != nil {
+			return nil, err
+		}
+		m.pushProject(ctx, os, p.ID)
 	}
 	if changed {
 		if err = m.redeployPrimary(ctx, os, d, by); err != nil {
@@ -267,23 +298,28 @@ func settingsFingerprint(d *document) string {
 func (m *Manager) revokeMembers(ctx context.Context, os store.OrgStore, d *document) bool {
 	changed := false
 	clients := map[string]Client{}
+	client := func(svcID string) Client {
+		c, ok := clients[svcID]
+		if !ok {
+			if k := standbyIndex(d, svcID); k >= 0 {
+				c, _ = m.localClient(ctx, os, svcID, d.SourceEnvironmentID, d.Standbys[k].Admin)
+			}
+			clients[svcID] = c
+		}
+		return c
+	}
 	for i := range d.Bindings {
 		b := &d.Bindings[i]
-		if b.Status == "active" || len(b.Members) == 0 {
+		if b.Status == "active" || len(b.Members)+len(b.ReadMembers) == 0 {
 			continue
 		}
 		for svcID, key := range b.Members {
-			k := standbyIndex(d, svcID)
-			if k < 0 {
+			if standbyIndex(d, svcID) < 0 {
 				delete(b.Members, svcID)
 				changed = true
 				continue
 			}
-			c, ok := clients[svcID]
-			if !ok {
-				c, _ = m.localClient(ctx, os, svcID, d.SourceEnvironmentID, d.Standbys[k].Admin)
-				clients[svcID] = c
-			}
+			c := client(svcID)
 			if c == nil {
 				continue
 			}
@@ -293,12 +329,30 @@ func (m *Manager) revokeMembers(ctx context.Context, os store.OrgStore, d *docum
 				changed = true
 			}
 		}
+		for svcID, key := range b.ReadMembers {
+			if standbyIndex(d, svcID) < 0 {
+				delete(b.ReadMembers, svcID)
+				changed = true
+				continue
+			}
+			c := client(svcID)
+			if c == nil {
+				continue
+			}
+			cred, err := m.open(ctx, os.OrgID(), key)
+			if err == nil && c.Revoke(ctx, readUser(b), readPolicy(b), cred.AccessKey) == nil {
+				delete(b.ReadMembers, svcID)
+				changed = true
+			}
+		}
+		b.ReadOK, b.Former = nil, nil // nothing of the binding is left to serve or to map
 	}
 	return changed
 }
 
 // prepareStandby writes buckets, their settings and the binding keys to a reachable standby.
-func (m *Manager) prepareStandby(ctx context.Context, org string, d *document, s *standbyRecord, c Client) error {
+func (m *Manager) prepareStandby(ctx context.Context, os store.OrgStore, d *document, s *standbyRecord, c Client) error {
+	org := os.OrgID()
 	if fp := settingsFingerprint(d); s.Applied != fp {
 		for _, b := range d.Buckets {
 			if b.Retired {
@@ -339,6 +393,7 @@ func (m *Manager) prepareStandby(ctx context.Context, org string, d *document, s
 		}
 		r.Members[s.ServiceID] = key
 	}
+	m.prepareReadKeys(ctx, os, d, s, c)
 	return nil
 }
 
@@ -346,6 +401,8 @@ func (m *Manager) prepareStandby(ctx context.Context, org string, d *document, s
 // with the project lock held and a verified primary client.
 func (m *Manager) reconcileStandbys(ctx context.Context, org, project string, os store.OrgStore, d *document, primary Client) []func() {
 	var jobs []func()
+	m.ensurePrimaryReadKeys(ctx, org, d, primary)
+	m.verifyPrimaryReadKeys(ctx, os, d)
 	for i := range d.Standbys {
 		s := &d.Standbys[i]
 		key := org + "/" + project + "/standby/" + s.ServiceID
@@ -394,7 +451,7 @@ func (m *Manager) reconcileStandbys(ctx context.Context, org, project string, os
 			}))
 			continue
 		}
-		if err := m.prepareStandby(ctx, org, d, s, c); err != nil {
+		if err := m.prepareStandby(ctx, os, d, s, c); err != nil {
 			s.Status, s.Error = "failed", "Bucket settings or keys could not be written to the standby."
 			continue
 		}
@@ -484,94 +541,25 @@ func (m *Manager) standbyJob(ctx context.Context, org, project, key, serviceID, 
 			return
 		}
 		s.Status, s.LastSyncAt = "ready", &now
-		_ = m.save(ctx, os, project, d)
+		if m.save(ctx, os, project, d) == nil && s.Read {
+			m.pushProject(ctx, os, project) // a read standby that is ready serves reads
+		}
 	}
 }
 
-// mirror copies the source bucket's objects the target lacks, and with overwrite those that
-// differ. Deletions are not mirrored.
 // recoverMargin is how far before a lost node's last contact its unpushed writes are looked for.
 const recoverMargin = 10 * time.Minute
 
 // mirror copies source objects the target lacks (or holds differently, with overwrite). A
-// non-zero since skips objects last modified before it.
+// non-zero since skips objects last modified before it. Deletions are not mirrored.
 func (m *Manager) mirror(ctx context.Context, source, target Client, bucketName string, overwrite bool, since time.Time) (int64, error) {
-	if err := target.CreateBucket(ctx, bucketName); err != nil {
-		return 0, err
+	mode := mirrorMissing
+	if overwrite {
+		mode = mirrorDiffer
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan Object)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var first error
-	var copied int64
-	fail := func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if first == nil {
-			first = err
-			cancel()
-		}
-	}
-	for range 3 {
-		wg.Go(func() {
-			for o := range jobs {
-				existing, err := target.Stat(ctx, bucketName, o.Key)
-				if err != nil && !notFoundObject(err) {
-					fail(err)
-					return
-				}
-				if err == nil && (!overwrite || existing.Size == o.Size && (existing.ETag == o.ETag || existing.Metadata["berth-source-etag"] == o.ETag)) {
-					continue
-				}
-				release, err := m.transferSlot(ctx)
-				if err != nil {
-					fail(err)
-					return
-				}
-				_, err = copyObject(ctx, source, target, bucketName, bucketName, o.Key)
-				release()
-				if err != nil {
-					fail(err)
-					return
-				}
-				mu.Lock()
-				copied++
-				mu.Unlock()
-			}
-		})
-	}
-	cursor := ""
-scan:
-	for {
-		page, err := source.List(ctx, bucketName, "", cursor, 1000, true)
-		if err != nil {
-			fail(err)
-			break
-		}
-		for _, o := range page.Items {
-			if !since.IsZero() && o.LastModified.Before(since) {
-				continue
-			}
-			select {
-			case jobs <- o:
-			case <-ctx.Done():
-				break scan
-			}
-		}
-		if page.Next == "" {
-			break
-		}
-		if page.Next == cursor {
-			fail(errors.New("storage repeated a continuation cursor"))
-			break
-		}
-		cursor = page.Next
-	}
-	close(jobs)
-	wg.Wait()
-	return copied, first
+	var st passStats
+	err := m.mirrorBucket(ctx, source, target, bucketName, mode, since, &st)
+	return st.copied.Load(), err
 }
 
 // NodeOffline promotes a ready standby of every storage whose primary is on the node, once the
@@ -603,6 +591,9 @@ func (m *Manager) failover(ctx context.Context, org, project, nodeID string) err
 	d, err := load(ctx, os, project)
 	if err != nil {
 		return err
+	}
+	if d.Enabled && d.Cluster != nil {
+		return m.clusterNodeState(ctx, os, project, d, nodeID, true)
 	}
 	if !d.Enabled || d.Mode != "managed" || len(d.Standbys) == 0 {
 		return nil
@@ -672,6 +663,26 @@ func (m *Manager) failover(ctx context.Context, org, project, nodeID string) err
 		}
 		r.Members[next.ServiceID] = key
 	}
+	// Applications that use the read gateway hold a read key on the primary; the new primary
+	// needs one before the swap too.
+	for i := range d.Bindings {
+		r := &d.Bindings[i]
+		if r.Status != "active" || r.ReadKey == nil {
+			continue
+		}
+		if _, ok := r.ReadMembers[next.ServiceID]; ok {
+			continue
+		}
+		key, err := m.grantRead(ctx, org, d, r, c, next.ServiceID)
+		if err != nil {
+			return err
+		}
+		if r.ReadMembers == nil {
+			r.ReadMembers = map[string]sealed{}
+		}
+		r.ReadMembers[next.ServiceID] = key
+		r.setReadVerified(next.ServiceID, false)
+	}
 	oldID := d.ServiceID
 	var redeploy [][2]string
 	for i := range d.Bindings {
@@ -682,6 +693,20 @@ func (m *Manager) failover(ctx context.Context, org, project, nodeID string) err
 		r.Members[oldID] = r.Secret
 		r.Secret = r.Members[next.ServiceID]
 		delete(r.Members, next.ServiceID)
+		// Applications deployed before may hold the old key: the gateways keep recognizing it and
+		// sign for the new primary (WP4c). The read key moves the same way.
+		if !slices.Contains(r.Former, oldID) {
+			r.Former = append(r.Former, oldID)
+		}
+		if r.ReadKey != nil {
+			if r.ReadMembers == nil {
+				r.ReadMembers = map[string]sealed{}
+			}
+			r.ReadMembers[oldID] = *r.ReadKey
+			rk := r.ReadMembers[next.ServiceID]
+			r.ReadKey = &rk
+			delete(r.ReadMembers, next.ServiceID)
+		}
 		redeploy = append(redeploy, [2]string{r.ServiceID, r.EnvironmentID})
 	}
 	d.ServiceID, d.Admin = next.ServiceID, next.Admin
@@ -710,6 +735,7 @@ func (m *Manager) failover(ctx context.Context, org, project, nodeID string) err
 	if m.Routes != nil {
 		_ = m.Routes.RefreshRoutes(ctx)
 	}
+	m.pushProject(ctx, os, project) // the gateways follow the new primary
 	// Bound applications restart with their key on the new primary, keeping their image.
 	errs := []error{m.redeployPrimary(ctx, os, d, "")}
 	for _, x := range redeploy {
@@ -737,6 +763,10 @@ func (m *Manager) NodeReturned(ctx context.Context, nodeID string) {
 			if err != nil {
 				return
 			}
+			if d.Enabled && d.Cluster != nil {
+				_ = m.clusterNodeState(ctx, os, row.ProjectID, d, nodeID, false)
+				return
+			}
 			changed := false
 			for i := range d.Standbys {
 				s := &d.Standbys[i]
@@ -761,7 +791,11 @@ func (m *Manager) standbyViews(ctx context.Context, d *document) []Standby {
 		}
 	}
 	for _, s := range d.Standbys {
-		out = append(out, Standby{NodeID: s.NodeID, NodeName: names[s.NodeID], Status: s.Status, Error: s.Error, LastSyncAt: s.LastSyncAt})
+		v := Standby{NodeID: s.NodeID, NodeName: names[s.NodeID], Status: s.Status, Error: s.Error, LastSyncAt: s.LastSyncAt, Read: s.Read, ReadStatus: readStatus(d, s)}
+		if v.ReadStatus == "failed" {
+			v.ReadError = s.ReadError // fixed texts, never a key
+		}
+		out = append(out, v)
 	}
 	return out
 }

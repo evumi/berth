@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -222,6 +223,60 @@ func TestIngressWithheldWithoutEnforcement(t *testing.T) {
 	}
 	if l := st.GetListeners()[0]; l.GetState() != IngressWithheld || l.GetReason() != "allowlist_not_enforced" {
 		t.Fatalf("status %v", l)
+	}
+}
+
+// A pass that fails before the rules are written (host addresses, proxy list) must not leave
+// the allowlists marked enforced: a new restricted listener stays closed until a pass succeeds.
+func TestIngressWithheldWhenRulesPassFailsEarly(t *testing.T) {
+	ctx := context.Background()
+	cert, key := ingressCert(t, "h", time.Now().Add(time.Hour))
+	for _, tt := range []struct {
+		name string
+		fail func(h *fwdHarness)
+	}{
+		{"host addresses", func(h *fwdHarness) {
+			h.m.cfg.HostAddrs = func() ([]netip.Addr, error) { return nil, errors.New("no addresses") }
+		}},
+		{"list proxies", func(h *fwdHarness) {
+			// The first listing is the reconcile's own; the one isolateLocked makes fails.
+			h.fd.listHook = func(call int) error {
+				if call == 2 {
+					return errors.New("docker gone")
+				}
+				return nil
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, ext := ingressHarness(t)
+			if _, err := h.m.ApplyDBIngress(ctx, &agentpb.ApplyDBIngress{Version: "1",
+				Listeners: []*agentpb.DBIngressListener{pgListener("a", 25432, cert, key, "203.0.113.0/24")}}); err != nil {
+				t.Fatal(err)
+			}
+			if ok, _, _ := h.m.ExternalAllowlist(); !ok || len(ext.byKey()) != 1 {
+				t.Fatalf("first pass: enforced=%v routes=%v", ok, ext.byKey())
+			}
+			tt.fail(h)
+			st, _ := h.m.ApplyDBIngress(ctx, &agentpb.ApplyDBIngress{Version: "2",
+				Listeners: []*agentpb.DBIngressListener{
+					pgListener("a", 25432, cert, key, "203.0.113.0/24"),
+					pgListener("b", 25433, cert, key, "198.51.100.0/24")}})
+			if ok, why, _ := h.m.ExternalAllowlist(); ok || why == "" {
+				t.Fatalf("allowlist reported enforced after a failed pass (why=%q)", why)
+			}
+			if _, served := ext.byKey()["ingress|b|25433"]; served {
+				t.Fatalf("a new restricted listener opened without its rules: %v", ext.byKey())
+			}
+			if _, served := ext.byKey()["ingress|a|25432"]; !served {
+				t.Fatal("an already served listener was closed")
+			}
+			for _, l := range st.GetListeners() {
+				if l.GetId() == "b" && (l.GetState() != IngressWithheld || l.GetReason() != "allowlist_not_enforced") {
+					t.Fatalf("status %v", l)
+				}
+			}
+		})
 	}
 }
 

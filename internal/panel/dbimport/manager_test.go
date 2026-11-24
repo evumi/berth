@@ -617,11 +617,73 @@ func TestDownloadLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		f := e.await(t, v.ID, store.ImportFailed)
-		if !strings.Contains(f.Error, "staging quota") {
+		if !strings.Contains(f.Error, "200 KiB staging quota") {
 			t.Fatalf("%s: error %q", path, f.Error)
 		}
 	}
 	e.m.Wait()
+}
+
+// releaseCheckStore runs check each time an import's end (failed, canceled, succeeded) is
+// published, the moment a client can see it and retry.
+type releaseCheckStore struct {
+	store.Store
+	check func(st store.ImportStatus)
+}
+
+func (s releaseCheckStore) Org(id string) store.OrgStore {
+	return releaseCheckOrg{OrgStore: s.Store.Org(id), check: s.check}
+}
+
+type releaseCheckOrg struct {
+	store.OrgStore
+	check func(st store.ImportStatus)
+}
+
+func (o releaseCheckOrg) UpdateDatabaseImport(ctx context.Context, im *store.DatabaseImport) error {
+	if im.Status.Finished() {
+		o.check(im.Status)
+	}
+	return o.OrgStore.UpdateDatabaseImport(ctx, im)
+}
+
+// A failed import must already have released its staged bytes and size claim when the failure
+// becomes visible: a client that retries as soon as it sees "failed" is not refused by the
+// quota the dead import still held.
+func TestFinishReleasesStagingBeforePublishing(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(bytes.Repeat([]byte("x"), 300<<10))
+	}))
+	defer srv.Close()
+	old := spaceCheckEvery
+	spaceCheckEvery = 32 << 10
+	defer func() { spaceCheckEvery = old }()
+	e := setup(t, "postgres", "17")
+	e.m.guard = portGuard(portOf(t, srv))
+	e.m.cfg.OrgMaxBytes = 200 << 10
+	var seen atomic.Int32
+	e.m.store = releaseCheckStore{Store: e.ms, check: func(st store.ImportStatus) {
+		seen.Add(1)
+		if u := e.m.usage(e.org, ""); u.org != 0 || u.total != 0 {
+			t.Errorf("%s published while %d staged bytes still count against the org", st, u.org)
+		}
+		e.m.mu.Lock()
+		claims := len(e.m.claims)
+		e.m.mu.Unlock()
+		if claims != 0 {
+			t.Errorf("%s published while %d size claims are held", st, claims)
+		}
+	}}
+	v, err := e.m.Create(ctx, e.org, e.db.ID, "u", CreateInput{Source: "url", URL: srv.URL + "/dump.sql"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.await(t, v.ID, store.ImportFailed)
+	e.m.Wait()
+	if seen.Load() == 0 {
+		t.Fatal("the failed state was never published through the store")
+	}
 }
 
 // Cancel and a download finishing at the same moment: the import ends canceled, never failed

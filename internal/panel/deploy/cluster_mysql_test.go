@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -65,14 +67,17 @@ func TestClusterMySQLRollingRedeploy(t *testing.T) {
 	if p := e.primaryOf("svc_x"); p != 1 {
 		t.Fatalf("primary %d, want the first replica of the new version", p)
 	}
-	// Replicas 1 and 2 are replaced first, following member 0; the switchover pauses the
-	// proxies, fences member 0 and promotes member 1; member 2 is repointed before the proxies
-	// resume; member 0 comes back as a replica of member 1.
+	// Replicas 1 and 2 are replaced first, following member 0; the switchover pauses the old
+	// primary and the target on every proxy (ProxySQL would move the target into the writer
+	// hostgroup once it is writable, while it is still to be restarted), fences member 0 and
+	// promotes member 1, which is marked as promoted in place instead of being recreated (that
+	// restart held writes for ~20 s); member 2 is repointed before the proxies resume; member 0
+	// comes back as a replica of member 1.
 	want := []string{
 		"follow>x--m0", "follow>x--m0",
 		"proxy_pause>x--m0", "proxy_pause>x--m0", "proxy_pause>x--m0",
-		// The promoted member is recreated as the primary (its start makes it writable).
-		"fence", "promote", "promote", "follow>x--m1",
+		"proxy_pause>x--m1", "proxy_pause>x--m1", "proxy_pause>x--m1",
+		"fence", "promote", "mark_promoted", "follow>x--m1",
 		"proxy_resume>x--m0", "proxy_resume>x--m1", "proxy_resume>x--m2",
 		"proxy_resume>x--m0", "proxy_resume>x--m1", "proxy_resume>x--m2",
 		"proxy_resume>x--m0", "proxy_resume>x--m1", "proxy_resume>x--m2",
@@ -92,6 +97,49 @@ func TestClusterMySQLRollingRedeploy(t *testing.T) {
 	}
 	if got := e.dep(d1.ID).Status; got != core.DeploySuperseded {
 		t.Fatalf("previous deployment %s", got)
+	}
+	// Member 1 was started once (as a replica of the new version): the switchover did not
+	// recreate it.
+	if got := mysqlMemberStarts(e); !slices.Equal(got, []string{"1:replica", "2:replica", "0:replica"}) {
+		t.Fatalf("member starts %v", got)
+	}
+}
+
+func mysqlMemberStarts(e *tenv) []string {
+	var order []string
+	for _, s := range e.agents.cmds("run") {
+		if r := s.msg.GetRun(); r.GetImage() != databases.ProxySQLImage {
+			order = append(order, r.GetEnv()[databases.EnvMember]+":"+r.GetEnv()[databases.EnvRole])
+		}
+	}
+	return order
+}
+
+// An agent without mark_promoted: the promoted member is recreated as the primary, as before,
+// still under the proxies' pause.
+func TestClusterMySQLSwitchoverRestartsWithoutMark(t *testing.T) {
+	e := newTestEnv(t, 3)
+	mysqlCluster(e, "svc_x", 3)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	e.agents.reset()
+	e.agents.setHook(func(node string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		if q := m.GetDatabaseControl(); q != nil && q.GetOp() == "mark_promoted" {
+			return nil, errors.New("unsupported database control op"), true
+		}
+		return nil, nil, false
+	})
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	if p := e.primaryOf("svc_x"); p != 1 {
+		t.Fatalf("primary %d", p)
+	}
+	if got := mysqlMemberStarts(e); !slices.Equal(got, []string{"1:replica", "2:replica", "1:primary", "0:replica"}) {
+		t.Fatalf("member starts %v", got)
+	}
+	c := e.controls()
+	i := slices.Index(c, "mark_promoted")
+	// Tried first, then the restart: the new container's start promotes it, before the proxies resume.
+	if i < 0 || c[i+1] != "promote" || !slices.Contains(c[i:], "proxy_resume>x--m1") || slices.Index(c, "proxy_resume>x--m0") < i {
+		t.Fatalf("controls %v", c)
 	}
 }
 
@@ -123,6 +171,7 @@ func TestClusterMySQLSwitchoverAbortsWithoutPromotion(t *testing.T) {
 	want := []string{
 		"follow>x--m0",
 		"proxy_pause>x--m0", "proxy_pause>x--m0",
+		"proxy_pause>x--m1", "proxy_pause>x--m1",
 		"fence", "promote",
 	}
 	if c := e.controls(); !slices.Equal(c, want) {
@@ -150,7 +199,7 @@ func TestClusterMySQLSingleMemberRestartsUnderPause(t *testing.T) {
 	var seq []string
 	for _, k := range e.agents.log {
 		switch q := k.msg.GetDatabaseControl(); {
-		case q != nil && q.GetOp() != "status" && q.GetOp() != "proxy_runtime":
+		case q != nil && q.GetOp() != "status" && q.GetOp() != "proxy_runtime" && q.GetOp() != "proxy_config": // a ProxySQL proxy reports its version now too
 			seq = append(seq, q.GetOp())
 		case k.msg.GetStop() != nil && k.msg.GetStop().GetContainerId() == member:
 			seq = append(seq, "stop")
@@ -191,5 +240,83 @@ func TestClusterMySQLScaleDown(t *testing.T) {
 		"proxy_resume>x--m0", "proxy_resume>x--m0", "proxy_resume>x--m0"}
 	if got := e.controls(); !slices.Equal(got, want) {
 		t.Fatalf("controls\n got %v\nwant %v", got, want)
+	}
+}
+
+// A replaced replica whose server is not taking connections yet is asked to follow again rather
+// than copied from the primary again (that took minutes per deployment on real hosts).
+func TestClusterMySQLReplacedMemberRetriesFollow(t *testing.T) {
+	e := newTestEnv(t, 3, fakeClock())
+	mysqlCluster(e, "svc_x", 3)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	e.agents.reset()
+	var mu sync.Mutex
+	failed := map[string]int{}
+	e.agents.setHook(func(_ string, m *agentpb.PanelMessage) (*agentpb.CommandResult, error, bool) {
+		q := m.GetDatabaseControl()
+		if q == nil || q.GetOp() != "follow" {
+			return nil, nil, false
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if failed[q.GetInstanceId()] < 2 {
+			failed[q.GetInstanceId()]++
+			return nil, errors.New("mysql follow: client exited with status 1"), true
+		}
+		return nil, nil, false
+	})
+	d := e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	if log := storedLog(t, e, d.ID); strings.Contains(log, "Copying the primary's data to it again") {
+		t.Fatalf("a replaced member was copied again:\n%s", log)
+	}
+	for _, c := range e.controls() {
+		if strings.HasPrefix(c, "clone") {
+			t.Fatalf("clone sent: %v", e.controls())
+		}
+	}
+}
+
+// A switchover that stopped after promoting the target but before it resumed the proxies leaves
+// the target paused (OFFLINE_SOFT): the next deployment finishes the promotion and resumes every
+// member on every proxy, not only the ones it moves itself.
+func TestClusterMySQLResumesProxiesAfterInterruptedSwitchover(t *testing.T) {
+	e := newTestEnv(t, 2)
+	mysqlCluster(e, "svc_x", 2)
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	var m1 core.DBMember
+	for _, m := range e.members("svc_x") {
+		if m.Ordinal == 1 {
+			m1 = m
+		}
+	}
+	m1.PromotionPending = true
+	if err := e.st.Org(e.org).PutDBMember(context.Background(), &m1); err != nil {
+		t.Fatal(err)
+	}
+	// The target was promoted before the panel stopped.
+	e.agents.mu.Lock()
+	for o, is := range e.live("svc_x") {
+		for _, i := range is {
+			e.agents.primaries[i.ContainerID] = o == 1
+		}
+	}
+	e.agents.mu.Unlock()
+	e.agents.reset()
+	e.wait(e.queue("svc_x", nil).ID, core.DeployLive)
+	if p := e.primaryOf("svc_x"); p != 1 {
+		t.Fatalf("primary %d, want the promoted member 1", p)
+	}
+	// Before the deployment's own switchover pauses anything again: 2 proxies x 2 members.
+	var resumed []string
+	for _, c := range e.controls() {
+		if strings.HasPrefix(c, "proxy_pause") {
+			break
+		}
+		if strings.HasPrefix(c, "proxy_resume") {
+			resumed = append(resumed, c)
+		}
+	}
+	if len(resumed) != 4 {
+		t.Fatalf("proxy resumes before the first pause %v; controls %v", resumed, e.controls())
 	}
 }

@@ -36,6 +36,7 @@ type Kind struct {
 var (
 	RequestRulesUnavailable = Kind{"request-rules-unavailable", "REQUEST_RULES_UNAVAILABLE", http.StatusServiceUnavailable, "Request rules unavailable", "The request rules required by this application are temporarily unavailable.", "请求规则暂不可用", "此应用要求的请求规则暂不可用。"}
 	WAFBlocked              = Kind{"waf-blocked", "WAF_BLOCKED", http.StatusForbidden, "Request blocked", "This request was blocked by the application firewall.", "请求已拦截", "请求被 Web 应用防火墙拦截。"}
+	WAFRateLimited          = Kind{"rate-limited", "WAF_RATE_LIMITED", http.StatusTooManyRequests, "Too many requests", "Too many requests from your address. Try again later.", "请求过于频繁", "你的地址请求过于频繁，请稍后再试。"}
 	WAFUnavailable          = Kind{"waf-unavailable", "WAF_UNAVAILABLE", http.StatusServiceUnavailable, "Firewall unavailable", "This application requires a firewall check that is temporarily unavailable.", "防火墙暂不可用", "此应用要求的防火墙检查暂不可用。"}
 	NotFound                = Kind{"404", "NOT_FOUND", http.StatusNotFound, "Not found", "No application is served at this address.", "未找到", "此地址没有对应的应用。"}
 	DeploymentNotReady      = Kind{"not-ready", "DEPLOYMENT_NOT_READY", http.StatusServiceUnavailable, "Not ready", "This application has no healthy instance yet. Try again in a moment.", "暂未就绪", "此应用还没有健康的实例，请稍后再试。"}
@@ -47,7 +48,7 @@ var (
 	UpstreamTimeout         = Kind{"504", "UPSTREAM_TIMEOUT", http.StatusGatewayTimeout, "Gateway timeout", "The application took too long to answer.", "网关超时", "应用响应超时。"}
 )
 
-var kinds = []Kind{RequestRulesUnavailable, WAFBlocked, WAFUnavailable, NotFound, DeploymentNotReady, ServicePaused, PreviewSleeping, PreviewProtected, EdgeUnavailable, UpstreamError, UpstreamTimeout}
+var kinds = []Kind{RequestRulesUnavailable, WAFBlocked, WAFRateLimited, WAFUnavailable, NotFound, DeploymentNotReady, ServicePaused, PreviewSleeping, PreviewProtected, EdgeUnavailable, UpstreamError, UpstreamTimeout}
 
 // Page is one error response. RequestID is shown on the page; empty means a new one.
 type Page struct {

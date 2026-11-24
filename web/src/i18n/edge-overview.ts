@@ -46,6 +46,7 @@ const zh = {
   wafBlocksUnknown: '24 小时拦截未知',
   wafProfiles: (n: number, dropped: number) => (dropped > 0 ? `${n} 个规则集，${dropped} 个超限未检查` : `${n} 个规则集`),
   wafOff: '平台未启用',
+  wafRulesOnly: '仅自定义规则',
   geoAge: (n: number, unit: 'minute' | 'hour' | 'day') => `数据库加载于 ${n} ${unit === 'day' ? '天' : unit === 'hour' ? '小时' : '分钟'}前`,
   geoAgeUnknown: '数据库加载时间未知',
   geoState: {
@@ -132,6 +133,7 @@ const en: typeof zh = {
   wafBlocksUnknown: '24 h blocks unknown',
   wafProfiles: (n: number, dropped: number) => (dropped > 0 ? `${n} profile${n === 1 ? '' : 's'}, ${dropped} over capacity` : `${n} profile${n === 1 ? '' : 's'}`),
   wafOff: 'Not enabled on the platform',
+  wafRulesOnly: 'Rules only',
   geoAge: (n: number, unit: 'minute' | 'hour' | 'day') => `database loaded ${n} ${unit}${n === 1 ? '' : 's'} ago`,
   geoAgeUnknown: 'database load time unknown',
   geoState: {

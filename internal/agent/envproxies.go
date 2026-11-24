@@ -46,6 +46,9 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 		ecfg.ConfigPort = cfg.ConfigPort // containers may reach their own gateway's config listener
 		if cfg.KVPort > 0 {
 			ecfg.KVPort = cfg.KVPort // and its KV proxy
+			if cfg.KVReadPort > 0 {
+				ecfg.KVReadPort = cfg.KVReadPort // and the KV read endpoint
+			}
 		}
 	}
 	if os.Geteuid() == 0 {
@@ -67,6 +70,19 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 		cfg.Logger.Info("agent forwarder on: east-west traffic through virtual IPs, HAProxy envproxies only for legacy containers")
 	} else {
 		cfg.Logger.Warn("agent forwarder off: east-west traffic stays on HAProxy envproxies", "reason", why)
+		if !kind.EmbeddedDNS() {
+			// Podman with the forwarder off (--forwarder off is refused by the ingress dataplane
+			// too; not root, a --vip-range conflict or a dataplane that cannot serve are not):
+			// the dataplane can still serve database ingress listeners.
+			ing, closeIng, iwhy := newIngressDataplane(ctx, cfg)
+			if ing != nil {
+				ecfg.Ingress = ing
+				closeFwd = closeIng
+				cfg.Logger.Info("database ingress listeners served by the dataplane (the forwarder is off on this node)")
+			} else {
+				cfg.Logger.Warn("database ingress listeners are not available on this node", "reason", iwhy)
+			}
+		}
 	}
 	forwarderOff.Store(&why)
 	m := eastwest.New(ecfg)

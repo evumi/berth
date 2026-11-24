@@ -17,6 +17,8 @@ type EdgeCacheManager interface {
 	Service(ctx context.Context, orgID, serviceID string) (*edgecache.ServiceView, error)
 	PutService(ctx context.Context, orgID, serviceID string, v core.ServiceEdgeCache) error
 	Purge(ctx context.Context, orgID, serviceID, prefix string) (int, error)
+	// PurgeHosts purges storage hosts (a public bucket's domains) the caller resolved itself.
+	PurgeHosts(ctx context.Context, hosts []string, prefix string) (int, error)
 }
 
 // NodeEdgeCache reports a node's cache status from its last heartbeat (agentsrv.Registry).

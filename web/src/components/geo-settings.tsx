@@ -196,6 +196,14 @@ function GeoForm({ view }: { view: GeoView }) {
             >
               {t.add}
             </Button>
+            <SwitchRow
+              id="geo-city"
+              className="border-t border-border-light pt-5"
+              label={t.cityEnable}
+              hint={t.cityHint}
+              checked={draft.city}
+              onChange={(city) => setDraft({ ...draft, city })}
+            />
             {!valid && <Callout tone="warn">{t.invalid}</Callout>}
             {view.error && <Callout tone="warn">{view.error}</Callout>}
           </CardBody>
@@ -212,7 +220,10 @@ function GeoForm({ view }: { view: GeoView }) {
         </Card>
       </form>
       <Card>
-        <CardHeader title={t.database} description={view.database_version} />
+        <CardHeader
+          title={view.settings.city ? t.cityDatabase : t.database}
+          description={view.settings.city ? undefined : view.database_version}
+        />
         <CardBody className="flex flex-col gap-4">
           {!view.nodes.length && <p>{t.noNodes}</p>}
           {view.nodes.map((n) => (
@@ -228,8 +239,16 @@ function GeoForm({ view }: { view: GeoView }) {
               </div>
               {n.bytes > 0 && (
                 <p className="text-sm text-description">
-                  {(n.bytes / 1048576).toFixed(1)} MiB · {n.version}
+                  {(n.bytes / 1048576).toFixed(1)} MiB · {n.database || n.version}
                 </p>
+              )}
+              {n.city_database && n.city_database !== n.database && (
+                <p className="text-sm text-description">
+                  {((n.city_bytes ?? 0) / 1048576).toFixed(1)} MiB · {n.city_database}
+                </p>
+              )}
+              {view.settings.city && n.state === 'ready' && !n.city && (
+                <p className="text-sm text-description">{t.cityOnly}</p>
               )}
               {n.error && <p className="text-sm text-danger-fg">{n.error}</p>}
             </div>

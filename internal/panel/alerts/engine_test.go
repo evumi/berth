@@ -53,13 +53,15 @@ type world struct {
 	inst             *core.Instance
 	unhealthy        map[string]time.Time
 	disk             map[string]float64
+	clusters         map[string][]StorageHealth // by org
+	storageReady     bool
 	m                *Manager
 }
 
 func newWorld(t *testing.T) *world {
 	t.Helper()
 	ctx := context.Background()
-	w := &world{t: t, ms: memstore.New(), clk: newClock(), sink: &sink{}, unhealthy: map[string]time.Time{}, disk: map[string]float64{}}
+	w := &world{t: t, ms: memstore.New(), clk: newClock(), sink: &sink{}, unhealthy: map[string]time.Time{}, disk: map[string]float64{}, clusters: map[string][]StorageHealth{}, storageReady: true}
 	mkOrg := func(id string, created time.Time) {
 		must(t, w.ms.System().CreateOrg(ctx, &core.Org{ID: id, Slug: id, Name: id, CreatedAt: created}, "usr_x", &core.OrgKey{}))
 	}
@@ -89,7 +91,8 @@ func (w *world) manager() *Manager {
 		NodeDisk: func(id string) (float64, bool) {
 			v, ok := w.disk[id]
 			return v, ok
-		}})
+		},
+		Storage: func(_ context.Context, org string) ([]StorageHealth, bool) { return w.clusters[org], w.storageReady }})
 }
 
 func (w *world) addInstance(id, env string) *core.Instance {

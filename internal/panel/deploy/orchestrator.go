@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
@@ -108,6 +109,12 @@ type Config struct {
 	// proxies the agents no longer need, restoring them after a rollback; default 30s,
 	// negative disables).
 	ForwarderInterval time.Duration
+	// ReadRouteInterval is the cadence of the pass that points the PostgreSQL and MySQL proxies'
+	// read entries at their nearest healthy replicas (readroute.go; default 15s, negative
+	// disables) and ReadMaxLag the replication lag above which a replica leaves them (default
+	// databases.DefaultReadMaxLag).
+	ReadRouteInterval time.Duration
+	ReadMaxLag        time.Duration
 	Sleep             func(ctx context.Context, d time.Duration) error
 	Now               func() time.Time
 	Log               *slog.Logger
@@ -188,6 +195,12 @@ func (c *Config) defaults() {
 	}
 	if c.ForwarderInterval == 0 {
 		c.ForwarderInterval = 30 * time.Second
+	}
+	if c.ReadRouteInterval == 0 {
+		c.ReadRouteInterval = 15 * time.Second
+	}
+	if c.ReadMaxLag <= 0 {
+		c.ReadMaxLag = databases.DefaultReadMaxLag
 	}
 	if c.RecoverGrace == 0 {
 		c.RecoverGrace = 30 * time.Second
@@ -300,6 +313,7 @@ type Orchestrator struct {
 	recoveries map[string]*recovery // instance id -> container recovery state (recovery.go)
 
 	fw forwarderState // cluster_forwarder.go
+	rr readRouteState // readroute.go
 }
 
 var (
@@ -399,7 +413,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
-	rec.Add(7)
+	rec.Add(8)
 	go func() { defer rec.Done(); o.migrationLoop(ctx) }()
 	go func() { defer rec.Done(); o.reconcileKept(ctx) }()
 	go func() { defer rec.Done(); o.logRetentionLoop(ctx) }()
@@ -407,6 +421,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	go func() { defer rec.Done(); o.dbCertRetryLoop(ctx) }()
 	go func() { defer rec.Done(); o.runtimeHealthLoop(ctx) }()
 	go func() { defer rec.Done(); o.forwarderLoop(ctx) }()
+	go func() { defer rec.Done(); o.readRouteLoop(ctx) }()
 
 	t := time.NewTicker(o.cfg.PollInterval)
 	defer t.Stop()

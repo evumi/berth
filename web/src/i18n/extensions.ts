@@ -1,3 +1,5 @@
+import { wafRulesEn, wafRulesZh } from './waf-rules'
+
 // Copy for the optional firewall and JavaScript extensions. Field names and example code stay
 // in the components; only the human sentences live here.
 export const extensionsZh = {
@@ -21,7 +23,7 @@ export const extensionsZh = {
     },
     state: {
       running: '运行中', installing: '安装中', starting: '启动中', pending: '等待中', failed: '失败',
-      disabled: '未启用', offline: '离线', stopped: '已停止', unknown: '状态未知',
+      disabled: '未启用', offline: '离线', stopped: '已停止', unknown: '状态未知', rules_only: '仅自定义规则',
     } as Record<string, string>,
     kinds: { request: '请求规则', webhook: 'Webhook 转换', deploy: '部署策略', notification: '通知模板' },
     kindsLabel: '脚本类型',
@@ -286,13 +288,28 @@ export const extensionsZh = {
       saved: '设置已保存',
       range: (min: number, max: number) => `请填写 ${min}–${max} 之间的整数。`,
       fixErrors: '有字段需要修改，请看标红的输入框。',
-      views: { label: '防火墙页面', overview: '运行概览', settings: '设置' },
+      views: { label: '防火墙页面', overview: '运行概览', logs: '日志', settings: '设置' },
       nodesTitle: '入口节点插件状态',
       noNodes: '暂无入口节点',
       memoryUsed: (mb: string) => `内存 ${mb} MB`,
       nodeCounts: (c: { inspections: number; blocked: number; logged: number; timeouts: number; failures: number; dropped: number }) =>
         `检查 ${c.inspections.toLocaleString()}，拦截 ${c.blocked.toLocaleString()}，记录 ${c.logged.toLocaleString()}，超时 ${c.timeouts.toLocaleString()}，失败 ${c.failures.toLocaleString()}，丢弃事件 ${c.dropped.toLocaleString()}`,
       reinstall: '重试安装',
+      rulesOnlyCounts: (c: { blocked: number; logged: number }) => `仅自定义规则生效（未安装 CRS 引擎）。拦截 ${c.blocked.toLocaleString()}，记录 ${c.logged.toLocaleString()}`,
+      logs: {
+        title: '命中日志',
+        description: '全平台被拦截或记录的请求。不保存请求内容、路径或匹配到的值。',
+        action: '动作',
+        allActions: '全部',
+        org: '组织',
+        allOrgs: '所有组织',
+        requestID: '请求 ID',
+        empty: '暂无命中事件',
+        actions: { block: '已拦截', log: '已记录' } as Record<string, string>,
+        unknown: '已删除',
+        latest: '最新',
+        older: '更早',
+      },
     },
     project: {
       title: 'Web 应用防火墙',
@@ -312,6 +329,8 @@ export const extensionsZh = {
       responseHeaders: '检查响应状态和响应头',
       responseHeadersHint: '默认关闭。不读取响应体，流式响应只检查头部。',
       failClosedWarn: '插件安装中、超时或不可用时，这个环境的请求会返回 503。',
+      apiCompat: '允许 PUT/PATCH/DELETE 和常见 API 请求体',
+      apiCompatHint: '拦截模式下 REST API 需要打开：放行这三种方法，以及 text/plain、octet-stream、NDJSON 等请求体类型。两个环境共用，TRACE 和其余规则不变。',
       repoConfig: '允许 berth.json 配置',
       repoConfigHint: '只对可信仓库的部署生效；fork PR 里的配置一律忽略。',
       exclusions: '规则排除',
@@ -344,6 +363,7 @@ export const extensionsZh = {
       latest: '最新',
       older: '更早',
     },
+    rules: wafRulesZh,
   },
 }
 
@@ -368,7 +388,7 @@ export const extensionsEn: typeof extensionsZh = {
     },
     state: {
       running: 'Running', installing: 'Installing', starting: 'Starting', pending: 'Pending', failed: 'Failed',
-      disabled: 'Disabled', offline: 'Offline', stopped: 'Stopped', unknown: 'Unknown',
+      disabled: 'Disabled', offline: 'Offline', stopped: 'Stopped', unknown: 'Unknown', rules_only: 'Rules only',
     },
     kinds: { request: 'Request rule', webhook: 'Webhook converter', deploy: 'Deployment policy', notification: 'Notification template' },
     kindsLabel: 'Script type',
@@ -633,13 +653,28 @@ export const extensionsEn: typeof extensionsZh = {
       saved: 'Settings saved',
       range: (min: number, max: number) => `Enter a whole number from ${min} to ${max}.`,
       fixErrors: 'Some fields need changes; see the highlighted inputs.',
-      views: { label: 'Firewall view', overview: 'Overview', settings: 'Settings' },
+      views: { label: 'Firewall view', overview: 'Overview', logs: 'Logs', settings: 'Settings' },
       nodesTitle: 'Ingress plugin status',
       noNodes: 'No ingress nodes',
       memoryUsed: (mb: string) => `Memory ${mb} MB`,
       nodeCounts: (c: { inspections: number; blocked: number; logged: number; timeouts: number; failures: number; dropped: number }) =>
         `${c.inspections.toLocaleString()} checked, ${c.blocked.toLocaleString()} blocked, ${c.logged.toLocaleString()} recorded, ${c.timeouts.toLocaleString()} timeouts, ${c.failures.toLocaleString()} failures, ${c.dropped.toLocaleString()} dropped events`,
       reinstall: 'Retry installation',
+      rulesOnlyCounts: (c: { blocked: number; logged: number }) => `Custom rules are enforced; the CRS engine is not installed. Blocked ${c.blocked.toLocaleString()}, logged ${c.logged.toLocaleString()}`,
+      logs: {
+        title: 'Matching events',
+        description: 'Blocked and recorded requests across the platform. Request contents, paths and matched values are never stored.',
+        action: 'Action',
+        allActions: 'All',
+        org: 'Organization',
+        allOrgs: 'All organizations',
+        requestID: 'Request ID',
+        empty: 'No matching events',
+        actions: { block: 'Blocked', log: 'Recorded' } as Record<string, string>,
+        unknown: 'Deleted',
+        latest: 'Latest',
+        older: 'Older',
+      },
     },
     project: {
       title: 'Web application firewall',
@@ -659,6 +694,8 @@ export const extensionsEn: typeof extensionsZh = {
       responseHeaders: 'Inspect response status and headers',
       responseHeadersHint: 'Off by default. Bodies are never read; streams only have headers checked.',
       failClosedWarn: 'Requests to this environment return 503 while the plugin installs, times out or is unavailable.',
+      apiCompat: 'Allow PUT/PATCH/DELETE and common API bodies',
+      apiCompatHint: 'REST APIs need this in block mode: it allows those three methods and body types such as text/plain, octet-stream and NDJSON. Shared by both environments; TRACE and every other rule stay on.',
       repoConfig: 'Allow berth.json configuration',
       repoConfigHint: 'Applies to trusted repository deployments only; configuration from fork PRs is always ignored.',
       exclusions: 'Rule exclusions',
@@ -691,5 +728,6 @@ export const extensionsEn: typeof extensionsZh = {
       latest: 'Latest',
       older: 'Older',
     },
+    rules: wafRulesEn,
   },
 }

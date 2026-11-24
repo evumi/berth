@@ -35,6 +35,7 @@ func (s *server) securityRoutes(r chi.Router) {
 	r.Post("/account/reauth", s.reauthPassword)
 	r.Post("/account/reauth/passkey/begin", s.reauthPasskeyBegin)
 	r.Post("/account/reauth/passkey/finish", s.reauthPasskeyFinish)
+	s.twoFactorRoutes(r)
 	r.Patch("/account/profile", s.changeName)
 	r.Put("/account/email", s.changeEmail)
 	r.Post("/account/password", s.changePassword)
@@ -200,8 +201,14 @@ func (s *server) accountSecurity(w http.ResponseWriter, r *http.Request) {
 	if methods == nil {
 		methods = []ssoMethodView{}
 	}
+	tf, err := s.twoFactorStatus(ctx, u.ID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	rp, ok := s.passkeyRP(r)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"two_factor":             tf,
 		"email":                  cur.Email,
 		"name":                   cur.Name,
 		"password_set":           cur.PasswordHash != "",
@@ -367,6 +374,8 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
 		SignOutOthers   *bool  `json:"sign_out_others"`
+		// With two-factor on, a code (or recovery code) as well.
+		secondFactor
 	}
 	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
@@ -397,6 +406,10 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if len(in.CurrentPassword) > auth.MaxPasswordLen || !passwordMatches(cur.PasswordHash, in.CurrentPassword) {
 		s.writeError(w, r, invalid("current_password", "wrong password"))
+		return
+	}
+	// After the password, so a wrong password never spends a code.
+	if !s.requireTwoFactorCode(w, r, in.secondFactor) {
 		return
 	}
 	hash, err := auth.HashPassword(in.NewPassword)

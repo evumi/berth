@@ -318,6 +318,34 @@ func TestCertKey(t *testing.T) {
 	}
 }
 
+func TestUserSecret(t *testing.T) {
+	box, err := New(bytes.Repeat([]byte{1}, 32), nil)
+	must(t, err)
+	ct, nonce, err := box.SealUserSecret("usr_1", "totp", []byte("shared-secret"))
+	must(t, err)
+	if bytes.Contains(ct, []byte("shared-secret")) {
+		t.Fatal("ciphertext holds the plaintext")
+	}
+	pt, err := box.OpenUserSecret("usr_1", "totp", ct, nonce)
+	if err != nil || string(pt) != "shared-secret" {
+		t.Fatalf("open: %v", err)
+	}
+	if _, err := box.OpenUserSecret("usr_2", "totp", ct, nonce); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("another user: %v", err)
+	}
+	if _, err := box.OpenUserSecret("usr_1", "other", ct, nonce); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("another purpose: %v", err)
+	}
+	// A certificate key sealed under a look-alike id never opens as a user secret.
+	cct, cn, _ := box.SealCertKey("totp|usr_1", []byte("x"))
+	if _, err := box.OpenUserSecret("usr_1", "totp", cct, cn); !errors.Is(err, ErrDecrypt) {
+		t.Fatalf("cert ciphertext: %v", err)
+	}
+	if _, _, err := box.SealUserSecret("", "totp", nil); err == nil {
+		t.Fatal("empty user accepted")
+	}
+}
+
 func TestRevealDatabaseCredentials(t *testing.T) {
 	ctx := context.Background()
 	e := setup(t)

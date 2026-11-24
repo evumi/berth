@@ -1050,6 +1050,19 @@ verify_release() {
 	check_sum "berth-agent-linux-$ARCH" "$X/berth-agent"
 	check_sum berth-agent-linux-amd64 "$X/agent-binaries/berth-agent-linux-amd64"
 	check_sum berth-agent-linux-arm64 "$X/agent-binaries/berth-agent-linux-arm64"
+	# The WAF plugins ride in the archive so the panel needs no release download to enable the CRS
+	# engine (a candidate build or an air-gapped host has none). Optional: older archives lack
+	# them. Present ones must match SHA256SUMS like every other file; the panel runs them only
+	# inside the isolated WAF sandbox on ingress nodes, never here.
+	HAVE_PLUGINS=0
+	for a in amd64 arm64; do
+		tar -xzf "$SRC_DIR/$TARBALL" -C "$TMP/x" "$root/plugins/berth-waf-linux-$a" 2>/dev/null || true
+		[ -e "$X/plugins/berth-waf-linux-$a" ] || continue
+		[ -f "$X/plugins/berth-waf-linux-$a" ] && [ ! -L "$X/plugins/berth-waf-linux-$a" ] ||
+			die "archive entry plugins/berth-waf-linux-$a is not a regular file"
+		check_sum "berth-waf-linux-$a" "$X/plugins/berth-waf-linux-$a"
+		HAVE_PLUGINS=1
+	done
 	chmod 0755 "$X/berth-panel" "$X/berth-agent"
 	info "binaries match SHA256SUMS"
 	# Only now, after the checksums matched, the binaries run.
@@ -1153,6 +1166,23 @@ install_binaries() {
 		install_file "$X/agent-binaries/berth-agent-linux-$a" "$PANEL_DATA/agent-binaries/berth-agent-linux-$a" 0755 || true
 		chown "$SERVICE_USER:$SERVICE_USER" "$PANEL_DATA/agent-binaries/berth-agent-linux-$a"
 	done
+	# The bundled WAF plugins: one directory per version, so a panel rollback finds its own.
+	# The version being replaced keeps its directory (the self-update does the same), and the
+	# files are 0755 like the updater's.
+	if [ "$HAVE_PLUGINS" = 1 ]; then
+		bundled="$PANEL_DATA/plugins/bundled"
+		mkdir -p "$bundled/$VERSION"
+		for a in amd64 arm64; do
+			[ -f "$X/plugins/berth-waf-linux-$a" ] || continue
+			install_file "$X/plugins/berth-waf-linux-$a" "$bundled/$VERSION/berth-waf-linux-$a" 0755 || true
+		done
+		for d in "$bundled"/*; do
+			[ -d "$d" ] || continue
+			[ "${d##*/}" = "$VERSION" ] || [ "${d##*/}" = "$INSTALLED" ] || rm -rf "$d"
+		done
+		chown -R "$SERVICE_USER:$SERVICE_USER" "$PANEL_DATA/plugins"
+		info "$bundled/$VERSION/ (WAF plugins bundled with this release)"
+	fi
 	info "$PANEL_BIN (owned by $SERVICE_USER, so the panel can update itself; $PANEL_LINK links to it)"
 	info "$AGENT_BIN"
 	info "$PANEL_DATA/agent-binaries/ (served to new nodes at /downloads/)"

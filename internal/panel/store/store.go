@@ -171,6 +171,8 @@ type SystemStore interface {
 	OAuthSystemStore
 	// Passkeys, SSO identities, step-up and sign-in flows (accountsecurity.go).
 	AccountSecuritySystemStore
+	// Optional TOTP two-factor sign-in (totp.go).
+	TOTPSystemStore
 	// GitHub Actions builds (remotebuilds.go).
 	GitHubOutboxSystemStore
 	RemoteBuildSystemStore
@@ -361,6 +363,10 @@ type OrgStore interface {
 	PutServiceEdgeCache(context.Context, string, core.ServiceEdgeCache) error
 	WAFSettings(context.Context, string) (*core.WAFSettings, error)
 	PutWAFSettings(context.Context, string, core.WAFSettings) error
+	// UpdateWAFSettings reads the project's settings, lets fn change them and stores the
+	// result in one transaction, so two writers cannot hand out the same rule code. fn's error
+	// aborts and is returned as is. Returns the stored settings.
+	UpdateWAFSettings(ctx context.Context, project string, fn func(*core.WAFSettings) error) (*core.WAFSettings, error)
 	AddWAFEvents(context.Context, []core.WAFEvent) error
 	WAFStats(context.Context, string) (core.WAFStats, error)
 	WAFEvents(context.Context, core.WAFEventFilter) ([]core.WAFEvent, error)

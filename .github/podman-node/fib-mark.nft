@@ -1,0 +1,15 @@
+# Marks packets addressed to this node, with fib in the ip and ip6 families (which the runner
+# kernel has) and before netavark's nat chains (dstnat, -100) look at them. Replaced
+# atomically, so concurrent shim calls never stack rules.
+table ip berth_ci_fib
+delete table ip berth_ci_fib
+table ip berth_ci_fib {
+	chain pre { type filter hook prerouting priority -150; policy accept; fib daddr type local meta mark set meta mark | 0x10000000; }
+	chain out { type filter hook output priority -150; policy accept; fib daddr type local meta mark set meta mark | 0x10000000; }
+}
+table ip6 berth_ci_fib
+delete table ip6 berth_ci_fib
+table ip6 berth_ci_fib {
+	chain pre { type filter hook prerouting priority -150; policy accept; fib daddr type local meta mark set meta mark | 0x10000000; }
+	chain out { type filter hook output priority -150; policy accept; fib daddr type local meta mark set meta mark | 0x10000000; }
+}

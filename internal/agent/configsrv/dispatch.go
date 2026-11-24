@@ -144,7 +144,7 @@ func (s *Server) dispatchOnce(ctx context.Context) {
 			if now.Sub(st.lastTick) >= tickEvery {
 				st.lastTick = now
 				tctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				if err := queues.Tick(tctx, envExec{s, j.q}, j.def.Def, s.cfg.Now(), s.cfg.NodeID); err != nil {
+				if err := queues.Tick(tctx, s.execFor(j.q, j.def.IsAlarms()), j.def.Def, s.cfg.Now(), s.cfg.NodeID); err != nil {
 					s.cfg.Log.Debug("queue tick", "environment", j.q.env, "queue", j.def.Name, "err", err)
 				}
 				cancel()
@@ -212,7 +212,7 @@ func (s *Server) pump(ctx context.Context, j job, st *qstate, addrs []string) bo
 	found := false
 	for int(st.active.Load()) < conc {
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		cl, err := queues.Claim(cctx, envExec{s, j.q}, d.Def, s.cfg.Now(), batch, timeout+leaseGrace, conc*batch, d.BatchWait, s.cfg.NodeID)
+		cl, err := queues.Claim(cctx, s.execFor(j.q, d.IsAlarms()), d.Def, s.cfg.Now(), batch, timeout+leaseGrace, conc*batch, d.BatchWait, s.cfg.NodeID)
 		cancel()
 		if err != nil {
 			s.cfg.Log.Debug("queue claim", "environment", j.q.env, "queue", d.Name, "err", err)
@@ -271,7 +271,7 @@ func delayOf(v *float64) time.Duration {
 // deliver POSTs one claimed batch (or one alarm) and settles it from the answer.
 func (s *Server) deliver(ctx context.Context, j job, st *qstate, addrs []string, cl []queues.Claimed) {
 	d, q := j.def, j.q
-	ex := envExec{s, q}
+	ex := s.execFor(q, d.IsAlarms())
 	leases := make([]string, 0, len(cl))
 	ids := make([]string, 0, len(cl))
 	byID := map[string]string{}

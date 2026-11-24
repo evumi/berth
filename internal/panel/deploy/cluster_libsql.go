@@ -17,11 +17,70 @@ import (
 // libsqlEngine: sqld has no way to change a running member's role, so a switchover fences the
 // primary (writes, including those the replicas forward, are refused), waits until the target
 // has the primary's last frame, and restarts the target as the primary on its own data. The
-// other replicas are restarted to follow it; the old primary is replaced as a replica.
+// other replicas are restarted to follow it; the old primary is replaced as a replica. Members
+// outside the deployment regions (or on a node being taken offline) are not restarted: they
+// leave the routes and evacuate removes them.
 type libsqlEngine struct{}
 
-func (libsqlEngine) joined(context.Context, *cluster, int, bool) error { return nil }
-func (libsqlEngine) leaving(context.Context, *cluster, int) error      { return nil }
+func (libsqlEngine) leaving(context.Context, *cluster, int) error { return nil }
+
+// joined waits for a replica that starts without data (a new member, or one copied again) to
+// hold what the primary holds now. Such a replica pulls the primary's log from frame 0 over the
+// replication link, which takes as long as the database is big, but sqld answers its admin API
+// at once and status calls it ready, so without this wait it would count as streaming while it
+// is still empty: the switchover could pick it as the target (waiting for it only catchUpTimeout),
+// a backup could dump it, and an evacuation could remove the members that hold the data.
+// Reading the primary's index once is enough: the replica keeps following after it. A primary
+// that cannot be read is not waited for (catchUp still guards the switchover).
+func (libsqlEngine) joined(ctx context.Context, c *cluster, m int, fresh bool) error {
+	p := c.primary()
+	if !fresh || m == p || p < 0 || c.inst[p] == nil {
+		return nil
+	}
+	r := c.r
+	ps, err := c.status(ctx, p)
+	if err != nil {
+		r.event(ctx, "", fmt.Sprintf("Warning: the primary's replication index could not be read (%s), so database member %d is not waited for while it copies the primary's data.", r.red.String(humanize(err)), m))
+		return nil
+	}
+	want, err := strconv.ParseUint(ps.GetPosition(), 10, 64)
+	if err != nil {
+		return nil
+	}
+	r.logf(ctx, "Database member %d copies the primary's data (up to index %d).", m, want)
+	deadline := r.now().Add(memberSyncTimeout)
+	var seen string
+	changed := r.now()
+	for {
+		state := "no answer"
+		if st, err := c.status(ctx, m); err == nil {
+			state = st.GetPosition()
+			if got, perr := strconv.ParseUint(state, 10, 64); perr == nil && got >= want {
+				r.logf(ctx, "Database member %d has the primary's data (index %d).", m, got)
+				return nil
+			}
+		} else {
+			state = err.Error()
+		}
+		// A copy in progress moves the index; a primary the member cannot reach does not.
+		if state != seen {
+			seen, changed = state, r.now()
+		}
+		if !r.now().Before(deadline) {
+			return fmt.Errorf("database member %d did not copy the primary's data (index %d) within %s (at %s)", m, want, memberSyncTimeout, state)
+		}
+		if !r.now().Before(changed.Add(memberStallTimeout)) {
+			r.logf(ctx, "Database member %d made no replication progress for %s (at %s); check that it can reach the primary %s.", m, memberStallTimeout, state, c.alias(p))
+			return fmt.Errorf("database member %d made no replication progress for %s (at %s): it may not reach the primary", m, memberStallTimeout, state)
+		}
+		if c.wait != nil && c.wait.Err() != nil {
+			return fmt.Errorf("database member %d is left copying the primary's data (at %s): %w", m, state, context.Cause(c.wait))
+		}
+		if err := r.o.cfg.Sleep(ctx, 2*time.Second); err != nil {
+			return err
+		}
+	}
+}
 
 // No proxy holds queries: a single member's restart is a short outage.
 func (libsqlEngine) hold(context.Context, *cluster) error    { return nil }
@@ -65,6 +124,16 @@ func (e libsqlEngine) switchover(ctx context.Context, c *cluster, to int) error 
 	// The other replicas still pull from the old primary's alias: restart them on the new one.
 	for _, o := range c.ordinals() {
 		if o == to || o == from || c.inst[o] == nil {
+			continue
+		}
+		if c.outside(o) {
+			// Evacuate removes it right after, so it is never restarted (the region constraint
+			// would place it outside again, or its node is being taken offline). It still follows
+			// the old primary: it leaves the routes now instead of serving stale reads and
+			// forwarding writes to a primary that is gone.
+			if err := c.r.drain(ctx, []*core.Instance{c.inst[o]}); err != nil {
+				return err
+			}
 			continue
 		}
 		if !c.r.o.connected(c.members[o].NodeID) {

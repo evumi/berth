@@ -1033,8 +1033,14 @@ func scrub(msg string, cmd *agentpb.RunImport) string {
 	return msg
 }
 
-// finish records the end of an import and drops its staged file and live state.
+// finish records the end of an import and drops its staged file and live state. The staged
+// bytes and the size claim go first: the moment the end is visible, a retry must find the
+// org's quota free again, not refused by the import that just ended.
 func (m *Manager) finish(ctx context.Context, os store.OrgStore, im *store.DatabaseImport, st store.ImportStatus, msg string) {
+	m.removeStage(os.OrgID(), im.ID)
+	m.mu.Lock()
+	delete(m.claims, im.ID)
+	m.mu.Unlock()
 	im.Status, im.FinishedAt = st, m.cfg.Now().UTC()
 	if len(msg) > 2000 {
 		msg = msg[:2000] + "…"
@@ -1046,10 +1052,8 @@ func (m *Manager) finish(ctx context.Context, os store.OrgStore, im *store.Datab
 	if st == store.ImportFailed {
 		m.cfg.Log.Warn("database import failed", "org", os.OrgID(), "service", im.ServiceID, "import", im.ID, "err", im.Error)
 	}
-	m.removeStage(os.OrgID(), im.ID)
 	m.mu.Lock()
 	delete(m.live, im.ID)
-	delete(m.claims, im.ID)
 	m.mu.Unlock()
 }
 

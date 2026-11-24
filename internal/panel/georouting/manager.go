@@ -50,6 +50,8 @@ type NodeStatus struct {
 	// SetGeoIP to a capable node that simply has Edge turned off, so it never downloads a
 	// database nothing on it will ever query (G9).
 	edgeProxy bool
+	// geoCity: the connected agent understands SetGeoIP.city.
+	geoCity bool
 }
 type View struct {
 	Settings        core.GeoPlatform `json:"settings"`
@@ -85,8 +87,15 @@ type Manager struct {
 }
 type desiredSig struct {
 	enabled  bool
+	city     bool
 	revision string
 }
+
+// wantsDatabase: nodes load a database for geographic routing or for the city headers.
+func wantsDatabase(p core.GeoPlatform) bool { return p.Enabled || p.City }
+
+// nodeCity is whether this node is asked for City Lite: the platform wants it and the agent can.
+func nodeCity(p core.GeoPlatform, n NodeStatus) bool { return p.City && n.geoCity }
 
 func New(c Config) *Manager {
 	return &Manager{c: c, wake: make(chan struct{}, 1), attempts: map[string]time.Time{}, commandErrors: map[string]string{}, failStreak: map[string]int{}, lastSig: map[string]desiredSig{}}
@@ -201,7 +210,9 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 			continue
 		}
 		st := core.GeoStatus{State: "offline"}
+		geoCity := false
 		if m.c.Agents != nil && m.c.Agents.Connected(n.ID) {
+			geoCity = m.c.Agents.Capabilities(n.ID).GeoCity
 			st.State = "agent_too_old"
 			if m.c.Agents.Capabilities(n.ID).GeoRouting && n.EdgeProxy {
 				st.State = "pending"
@@ -223,7 +234,7 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 			}
 			ready = false
 		}
-		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, Name: n.Name, Region: n.Region, GeoStatus: st, edgeProxy: n.EdgeProxy})
+		v.Nodes = append(v.Nodes, NodeStatus{Node: n.ID, Name: n.Name, Region: n.Region, GeoStatus: st, edgeProxy: n.EdgeProxy, geoCity: geoCity})
 	}
 	ready = ready && len(v.Nodes) > 0
 	// Include all worker regions so changing a backend's region invalidates activation too.
@@ -256,7 +267,7 @@ func (m *Manager) snapshot(ctx context.Context) (*View, bool, string, error) {
 				v.State = "failed"
 			}
 		}
-	} else {
+	} else if !wantsDatabase(p) {
 		for _, n := range v.Nodes {
 			if n.State == "ready" || n.State == "downloading" || n.State == "verifying" {
 				v.State = "disabling"
@@ -360,13 +371,18 @@ func (m *Manager) sync(ctx context.Context) {
 			// stops the wasted download, not the readiness report.
 			continue
 		}
-		if v.Settings.Enabled && n.State == "ready" && n.Version == core.GeoDatabaseVersion && n.Revision == v.Settings.Revision || !v.Settings.Enabled && n.State == "disabled" {
+		city := nodeCity(v.Settings, n)
+		// want: the node loads some database. The country one follows geographic routing alone
+		// (it also decides whether X-Berth-Client-Country is set); City Lite follows the city
+		// setting and is loaded in addition, so the city setting never changes the country.
+		want := v.Settings.Enabled || city
+		if want && n.State == "ready" && n.Version == core.GeoDatabaseVersion && n.Revision == v.Settings.Revision && n.City == city || !want && n.State == "disabled" {
 			m.mu.Lock()
 			delete(m.failStreak, n.Node)
 			m.mu.Unlock()
 			continue
 		}
-		sig := desiredSig{v.Settings.Enabled, v.Settings.Revision}
+		sig := desiredSig{v.Settings.Enabled, city, v.Settings.Revision}
 		m.mu.Lock()
 		last := m.attempts[n.Node]
 		streak := m.failStreak[n.Node]
@@ -399,7 +415,7 @@ func (m *Manager) sync(ctx context.Context) {
 		m.mu.Unlock()
 		eg.Go(func() error {
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			res, sendErr := m.c.Agents.Send(cctx, n.Node, &agentpb.PanelMessage{RequestId: ids.New("cmd"), Cmd: &agentpb.PanelMessage_GeoIp{GeoIp: &agentpb.SetGeoIP{Enabled: v.Settings.Enabled, Version: core.GeoDatabaseVersion, Revision: v.Settings.Revision}}})
+			res, sendErr := m.c.Agents.Send(cctx, n.Node, &agentpb.PanelMessage{RequestId: ids.New("cmd"), Cmd: &agentpb.PanelMessage_GeoIp{GeoIp: &agentpb.SetGeoIP{Enabled: v.Settings.Enabled, City: city, Version: core.GeoDatabaseVersion, Revision: v.Settings.Revision}}})
 			cancel()
 			m.mu.Lock()
 			delete(m.commandErrors, n.Node)

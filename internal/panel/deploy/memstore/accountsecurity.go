@@ -97,3 +97,20 @@ func (s *system) PutAuthFlow(context.Context, *store.AuthFlow) error { return er
 func (s *system) ConsumeAuthFlow(context.Context, string, []byte, time.Time) (*store.AuthFlow, error) {
 	return nil, errNoAccountSecurity
 }
+
+// Two-factor sign-in is likewise unused by the deploy tests: nobody ever has it enabled.
+var errNoTOTP = fmt.Errorf("memstore keeps no two-factor enrollments: %w", core.ErrNotFound)
+
+func (s *system) TOTP(context.Context, string) (*store.TOTP, error)            { return nil, errNoTOTP }
+func (s *system) BeginTOTP(context.Context, *store.TOTP) error                 { return errNoTOTP }
+func (s *system) DisableTOTP(context.Context, string) error                    { return errNoTOTP }
+func (s *system) AcceptTOTPStep(context.Context, string, int64) error          { return errNoTOTP }
+func (s *system) ReplaceRecoveryCodes(context.Context, string, [][]byte) error { return errNoTOTP }
+func (s *system) EnableTOTP(context.Context, string, int64, [][]byte, time.Time) error {
+	return errNoTOTP
+}
+func (s *system) UseRecoveryCode(context.Context, string, []byte, time.Time) error { return errNoTOTP }
+func (s *system) RecoveryCodesRemaining(context.Context, string) (int, error)      { return 0, nil }
+func (s *system) TOTPEnabledUsers(context.Context, []string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}

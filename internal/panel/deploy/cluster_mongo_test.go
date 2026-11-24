@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -184,5 +186,26 @@ func TestClusterMongoSingleMemberRedeploy(t *testing.T) {
 	}
 	if live := e.live("svc_x"); len(live[0]) != 1 || live[0][0].DeploymentID != d2.ID {
 		t.Fatalf("live %+v", live)
+	}
+}
+
+// The agent reports only "client exited with status N", so that is what rs_sync retries; a
+// timeout, an old agent and a cancelled call are final.
+func TestRsSyncRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{errors.New("rs_sync on instance ins_1: client exited with status 1"), true},
+		{errors.New("rs_sync on instance ins_1: database client unavailable"), true},
+		{errors.New("rs_sync on instance ins_1: timed out"), false},
+		{errors.New("rs_sync on instance ins_1: unsupported database control op"), false},
+		{fmt.Errorf("rs_sync: %w", context.Canceled), false},
+		{fmt.Errorf("rs_sync: %w", context.DeadlineExceeded), false},
+		{nil, false},
+	} {
+		if got := rsSyncRetryable(tc.err); got != tc.want {
+			t.Errorf("rsSyncRetryable(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }

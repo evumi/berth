@@ -37,3 +37,31 @@ func TestWithDatabaseHosts(t *testing.T) {
 		t.Fatalf("no gateway: %v", got.GetDatabaseHosts())
 	}
 }
+
+// BERTH_S3_INTERNAL_ENDPOINT's name resolves to the container's own gateway, only when the
+// panel injected it, and never to another address when the network has no gateway.
+func TestWithS3Host(t *testing.T) {
+	ctx := context.Background()
+	d := &dispatcher{config: &gatewayConfig{gws: map[string]string{"berth-env_pr1": "172.20.0.1"}}}
+	run := func(env map[string]string, network string) []string {
+		req := &agentpb.RunContainer{Network: network, Env: env}
+		return d.withDatabaseHosts(ctx, d.withS3Host(req)).GetDatabaseHosts()
+	}
+	if got := run(map[string]string{"BERTH_S3_INTERNAL_ENDPOINT": "http://s3.berth.invalid:7305"}, "berth-env_pr1"); strings.Join(got, ",") != "s3.berth.invalid:172.20.0.1" {
+		t.Fatalf("hosts %v", got)
+	}
+	if got := run(nil, "berth-env_pr1"); len(got) != 0 {
+		t.Fatalf("no variable, no host: %v", got)
+	}
+	if got := run(map[string]string{"BERTH_S3_INTERNAL_ENDPOINT": "http://evil.example.com:7305"}, "berth-env_pr1"); len(got) != 0 {
+		t.Fatalf("another name: %v", got)
+	}
+	if got := run(map[string]string{"BERTH_S3_INTERNAL_ENDPOINT": "http://s3.berth.invalid:7305"}, "berth-env_other"); len(got) != 0 {
+		t.Fatalf("no gateway on the network: %v", got)
+	}
+	req := &agentpb.RunContainer{Env: map[string]string{"BERTH_S3_INTERNAL_ENDPOINT": "http://s3.berth.invalid:7305"}}
+	d.withS3Host(req)
+	if len(req.GetDatabaseHosts()) != 0 {
+		t.Fatal("the caller's request was modified")
+	}
+}

@@ -28,6 +28,10 @@ type Config struct {
 	// NodeDisk returns the used share (0-100) of a connected node's data disk; ok is false
 	// when it is unknown (an older agent, no heartbeat yet).
 	NodeDisk func(nodeID string) (usedPct float64, ok bool)
+	// Storage returns the org's object storage clusters as the storage manager last saw them,
+	// and whether it has completed a pass since the panel started (objectstorage.Manager.Health).
+	// Nil: the storage kinds have no observations.
+	Storage func(ctx context.Context, orgID string) (clusters []StorageHealth, ready bool)
 	// Interval between evaluations (default 30 s).
 	Interval time.Duration
 	Now      func() time.Time
@@ -41,6 +45,8 @@ type Manager struct {
 
 	mu     sync.Mutex
 	events map[string][]containerEvent // instance id -> recent die/oom events, oldest first
+
+	since map[string]time.Time // org|kind|target -> when a storage condition was first seen (mu)
 
 	lastPrune time.Time
 	ensured   sync.Map // org id -> struct{}: defaults inserted by this process
@@ -69,7 +75,7 @@ func New(cfg Config) *Manager {
 	if cfg.Notify == nil {
 		cfg.Notify = func(notify.Event) {}
 	}
-	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}}
+	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, since: map[string]time.Time{}}
 }
 
 func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }
@@ -169,6 +175,8 @@ type target struct {
 	project, service, env                      string // names for messages
 	preview                                    bool
 	host, monitor                              string // uptime: URL host and monitor name
+	nodeName                                   string // storage member kinds: the member's node
+	replicas                                   int    // storage amplification: the cluster's copies
 	instances                                  []core.Instance
 }
 
@@ -281,6 +289,7 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 		}
 		obs = append(obs, m.observeNodes(rules, nodes)...)
 	}
+	obs = append(obs, m.observeStorage(ctx, os, orgID, rules, open, in.now)...)
 	monitors, err := os.UptimeMonitors(ctx)
 	if err != nil {
 		return err
@@ -685,6 +694,10 @@ func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, 
 		e.Node = o.t.name
 	case KindUptime:
 		e.Monitor, e.Hostname = o.t.monitor, o.t.host
+	case KindStorageMemberOffline, KindStorageDisk:
+		e.Node = o.t.nodeName
+	case KindStorageAmplification:
+		e.Count = o.t.replicas
 	}
 	m.cfg.Log.Info("alert", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)
 	m.cfg.Notify(e)
@@ -700,6 +713,8 @@ func (m *Manager) notifyGone(orgID string, inc *store.AlertIncident) {
 		e.Node = inc.TargetName
 	case KindUptime:
 		e.Monitor = inc.TargetName
+	case KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification:
+		e.Project = inc.TargetName // "project / node" for a member
 	default:
 		e.Service = inc.TargetName
 	}

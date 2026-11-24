@@ -85,7 +85,7 @@ func TestRevealDatabaseCredentials(t *testing.T) {
 		t.Fatalf("redis %+v", v)
 	}
 	member.must(200, "POST", reveal(mg.ID), nil, &v)
-	if v.User != "root" || v.Database != "" || !strings.HasPrefix(v.InternalURL, "mongodb://root:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, mg.ID, w.prod)+":27017/?authSource=admin") {
+	if v.User != "root" || v.Database != "" || !strings.HasPrefix(v.InternalURL, "mongodb://root:") || !strings.HasSuffix(v.InternalURL, "@"+testServiceHostname(t, h, w.orgA, mg.ID, w.prod)+":27017/?authSource=admin&replicaSet=rs0") {
 		t.Fatalf("mongodb %+v", v)
 	}
 

@@ -441,3 +441,28 @@ func TestForAgentStripsExtraPorts(t *testing.T) {
 
 // Connected: every node of this fake is connected (what an Agents without the method meant before).
 func (*fakeSender) Connected(string) bool { return true }
+
+// A member whose traffic was withdrawn (it exited once) keeps its member alias: a replica on
+// another node dials its primary by it. Clients still reach only routed instances (the slug).
+func TestComputeWithdrawnMemberKeepsItsAlias(t *testing.T) {
+	pg := svc("svc_pg", "org1", "prj1", "pg", 5432)
+	pg.Replicas = 2
+	pg.Source = core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres"}
+	member := func(id, node, addr string, m, weight int, st core.InstanceState) core.Instance {
+		i := inst(id, "org1", "svc_pg", "production", node, addr, st, weight)
+		i.Member = m
+		return i
+	}
+	in := Input{Instances: []core.Instance{
+		member("m0", "A", "10.0.0.1:40000", 0, 0, core.InstanceHealthy), // withdrawn
+		member("m1", "B", "10.0.0.2:40000", 1, 100, core.InstanceHealthy),
+		member("px", "B", "10.0.0.2:40100", -1, 100, core.InstanceHealthy),
+		member("m2", "C", "10.0.0.3:40000", 2, 0, core.InstanceFailed),
+	}, Services: map[string]core.Service{"svc_pg": pg}, Nodes: []string{"A", "B"}}
+	got := render(Compute(in), "A", "B")
+	want := "A: production[org1/prj1]{pg:5432=10.0.0.2:40100 pg--m1:5432=10.0.0.2:40000}\n" +
+		"B: production[org1/prj1]{pg--m0:5432=10.0.0.1:40000}\n"
+	if got != want {
+		t.Errorf("got %s want %s", got, want)
+	}
+}

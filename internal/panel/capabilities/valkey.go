@@ -59,6 +59,12 @@ const passwordEnv = "REDIS_PASSWORD"
 //
 // BERTH_RESEED is one-shot (databases.ReseedGuard): a Docker restart of a reseeded replica that
 // was promoted since keeps its data.
+//
+// A member promoted in place (FAILOVER) keeps its replica container; the panel writes this
+// container's start token to core.RedisPromotedFile (control op mark_promoted), so a Docker
+// restart of the same container (an OOM kill) starts it as the primary instead of following the
+// old primary, which is its replica now. A new container (another token) drops the file, and
+// repointing the member (follow) clears it, as in the Redis member script.
 var startScript = `set -e
 umask 077
 [ -n "$REDIS_PASSWORD" ] || { echo "REDIS_PASSWORD is empty" >&2; exit 1; }
@@ -73,9 +79,16 @@ mv "$f.new" "$f"
 set -- --appendonly yes --appendfsync everysec --databases 1 --maxmemory MAXMEMORYmb --maxmemory-policy noeviction --aclfile "$f"
 if [ -n "${BERTH_ROLE:-}" ]; then
 	cfg=/data/berth-valkey.conf
+	role=$BERTH_ROLE
+	if [ -f ` + core.RedisPromotedFile + ` ]; then
+		if [ -n "$token" ] && [ "$(cat ` + core.RedisPromotedFile + `)" = "$token" ]; then
+			role=primary
+			echo "berth: the panel promoted this member in place; starting it as the primary"
+		else rm -f ` + core.RedisPromotedFile + `; fi
+	fi
 	esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 	printf 'masterauth "%s"\nreplica-announce-ip %s\n' "$(esc "$REDIS_PASSWORD")" "$BERTH_MEMBER_HOST" > "$cfg"
-	if [ "$BERTH_ROLE" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
+	if [ "$role" = replica ]; then printf 'replicaof %s 6379\n' "$BERTH_PRIMARY_HOST" >> "$cfg"; fi
 	case "${BERTH_MIN_REPLICAS:-}" in
 	'') ;;
 	*[!0-9]*) echo "invalid BERTH_MIN_REPLICAS" >&2; exit 1 ;;
@@ -96,17 +109,28 @@ func startCommand(maxmemory int) []string {
 	return []string{"sh", "-c", strings.Replace(startScript, "MAXMEMORY", strconv.Itoa(maxmemory), 1)}
 }
 
-// serviceSpec is the hidden service that runs the project's Valkey.
+// serviceSpec is the hidden service that runs the project's (home) Valkey.
 func (m *Manager) serviceSpec(projectID string, maxmemory int) *core.Service {
+	return m.cellSpec(projectID, maxmemory, 1, "")
+}
+
+// cellSpec is the hidden service of a Valkey cell. With a region the service is pinned to it
+// (deployment_regions), so the scheduler places every member on a node of that region; the home
+// cell of a single project has none (Auto), as before.
+func (m *Manager) cellSpec(projectID string, maxmemory, members int, region string) *core.Service {
 	img := Image
 	if m.Image != "" {
 		img = m.Image
 	}
+	name := "Valkey (project KV)"
+	if region != "" {
+		name = "Valkey (project KV, " + region + ")"
+	}
 	svc := &core.Service{
-		ProjectID: projectID, Slug: "berth-valkey-" + ids.Random(6), Name: "Valkey (project KV)",
+		ProjectID: projectID, Slug: "berth-valkey-" + ids.Random(6), Name: name,
 		Source:   core.Source{Type: core.SourceDatabase, DatabaseKind: "redis", DatabaseVersion: "valkey-9.0", Image: img},
 		Port:     Port,
-		Replicas: 1, Stateful: true, Strategy: core.StrategyRecreate,
+		Replicas: max(members, 1), Stateful: true, Strategy: core.StrategyRecreate,
 		Health:    core.HealthCheck{StartTimeoutSecs: 120},
 		Resources: core.Resources{CPUMilli: 500, MemoryMB: containerMemoryMB(maxmemory)},
 		StopGrace: 30,
@@ -114,6 +138,9 @@ func (m *Manager) serviceSpec(projectID string, maxmemory int) *core.Service {
 		Volumes:   []core.Volume{{Name: "data", MountPath: "/data"}},
 		Platform:  core.PlatformValkey,
 		CreatedAt: time.Now().UTC(),
+	}
+	if region != "" {
+		svc.DeploymentRegions = []string{region}
 	}
 	svc.Defaults()
 	return svc
@@ -155,13 +182,14 @@ func (m *Manager) provision(ctx context.Context, orgID string, p *core.Project, 
 // so a primary cut off from its replicas stops accepting writes (databases.QuorumEnv).
 func ValidMembers(n int) bool { return n == 1 || n == 3 || n == 5 }
 
-// SetMembers changes how many members (the hidden service's replicas) the project's Valkey runs
-// and queues a deployment; it returns the previous count. With more than one member it deploys
+// SetMembers changes how many members (the hidden service's replicas) the project's Valkey, or
+// the cell in region ("" or the home region: the home cell), runs and queues a deployment; it
+// returns the previous count. With more than one member it deploys
 // as a replicated database (databases.Replicated): member 0 keeps the existing volume, the
 // others copy the primary, and the panel promotes a replica when the primary's node goes
 // offline. Going back to one member is refused: the remaining copy would be member 0's volume,
 // which need not be the primary's data any more.
-func (m *Manager) SetMembers(ctx context.Context, orgID, projectID string, members int, by string) (int, error) {
+func (m *Manager) SetMembers(ctx context.Context, orgID, projectID, region string, members int, by string) (int, error) {
 	if !ValidMembers(members) {
 		return 0, &Error{Status: http.StatusUnprocessableEntity, Code: "invalid", Field: "members",
 			Message: "members must be 1, 3 or 5: an odd count lets a primary cut off from its replicas stop accepting writes"}
@@ -181,10 +209,14 @@ func (m *Manager) SetMembers(ctx context.Context, orgID, projectID string, membe
 		if err != nil {
 			return err
 		}
-		if pv.Status == store.ValkeyDeleting {
+		c, err := m.cellOf(ctx, os, pv, region)
+		if err != nil {
+			return err
+		}
+		if pv.Status == store.ValkeyDeleting || c.Status == store.ValkeyDeleting {
 			return errDeleting
 		}
-		svc, err := os.Service(ctx, pv.ServiceID)
+		svc, err := os.Service(ctx, c.ServiceID)
 		if err != nil {
 			return err
 		}
@@ -196,7 +228,7 @@ func (m *Manager) SetMembers(ctx context.Context, orgID, projectID string, membe
 		}
 		next := *svc
 		next.Replicas = members
-		next.Command = startCommand(pv.MemoryLimitMB) // older Valkeys started without member support
+		next.Command = startCommand(c.MemoryLimitMB) // older Valkeys started without member support
 		if err := os.UpdateService(ctx, &next); err != nil {
 			return err
 		}
@@ -241,6 +273,9 @@ func (m *Manager) SetRegions(ctx context.Context, orgID, projectID string, check
 		if pv.Status == store.ValkeyDeleting {
 			return errDeleting
 		}
+		if pv.Mode == core.ValkeyRegional {
+			return &Error{Status: http.StatusConflict, Code: "conflict", Message: "the regions of a regional KV store follow its mode and region list; change those instead"}
+		}
 		svc, err := os.Service(ctx, pv.ServiceID)
 		if err != nil {
 			return err
@@ -280,20 +315,20 @@ func (m *Manager) SetRegions(ctx context.Context, orgID, projectID string, check
 	return prev, next, nil
 }
 
-// redeploy retries a failed Valkey.
-func (m *Manager) redeploy(ctx context.Context, orgID, projectID string, pv *store.ProjectValkey, by string) error {
+// redeploy retries a failed Valkey cell (the home cell, or a regional one).
+func (m *Manager) redeploy(ctx context.Context, orgID string, c *cell, by string) error {
 	os := m.Store.Org(orgID)
-	if _, err := m.target(ctx, os, pv); err == nil && !m.deploying(ctx, os, pv) {
+	if _, err := m.target(ctx, os, c.ProjectValkey); err == nil && !m.deploying(ctx, os, c) {
 		// An ACL initialization failure does not need to replace a healthy stateful container.
-		m.makeReady(ctx, os, pv)
+		m.makeReady(ctx, os, c)
 		return nil
 	}
 	err := m.Store.Tx(ctx, func(st store.Store) error {
 		os := st.Org(orgID)
-		if _, err := m.queue(ctx, os, projectID, pv.ServiceID, by, "Deployment queued: retrying the project's KV store"); err != nil {
+		if _, err := m.queue(ctx, os, c.ProjectID, c.ServiceID, by, "Deployment queued: retrying the project's KV store"+c.suffix()); err != nil {
 			return err
 		}
-		return os.SetProjectValkeyStatus(ctx, projectID, pv.ServiceID, []string{store.ValkeyFailed}, store.ValkeyProvisioning, "", m.now())
+		return m.setStatus(ctx, os, c, []string{store.ValkeyFailed}, store.ValkeyProvisioning, "")
 	})
 	if err != nil {
 		return err
@@ -563,11 +598,7 @@ func (m *Manager) ensureUserLocked(ctx context.Context, os store.OrgStore, env *
 		}
 		u, err = os.CreateValkeyUser(ctx, &store.ValkeyUser{EnvironmentID: env.ID, Username: username, Cipher: c, Nonce: n, CreatedAt: m.now()})
 		if err == nil && pv.Status == store.ValkeyReady {
-			if t, terr := m.target(ctx, os, pv); terr == nil {
-				if _, aerr := m.applyUsers(ctx, os, pv, t); aerr != nil {
-					m.log().Warn("valkey user", "environment", env.ID, "err", aerr)
-				}
-			}
+			m.applyNewUser(ctx, os, pv, env.ID)
 		}
 	}
 	if err != nil {
@@ -582,8 +613,11 @@ func (m *Manager) ensureUserLocked(ctx context.Context, os store.OrgStore, env *
 
 // applyUsers writes every environment user of the project into Valkey (and removes the users
 // and the keys of environments that are gone), then saves the ACL file. It returns the
-// fingerprint of what it applied.
-func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, t *target) (string, error) {
+// fingerprint of what it applied. A regional cell other than home gets the users of the
+// production environment and of previews that share its scope only: a preview with its own user
+// uses the home cell (docs/proposals/regional-platform-services.md §2.2).
+func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, c *cell, t *target) (string, error) {
+	pv := c.ProjectValkey
 	users, err := os.ValkeyUsers(ctx, pv.ProjectID)
 	if err != nil {
 		return "", err
@@ -592,16 +626,7 @@ func (m *Manager) applyUsers(ctx context.Context, os store.OrgStore, pv *store.P
 	if err != nil {
 		return "", err
 	}
-	live := map[string]bool{}
-	deferredCleanup := map[string]bool{}
-	for _, e := range envs {
-		if e.Status == core.EnvArchiving || e.Status == core.EnvArchived {
-			deferredCleanup[e.ID] = true
-		}
-		if !e.Status.RemovesData() {
-			live[e.ID] = true
-		}
-	}
+	live, deferredCleanup := liveEnvs(envs, c.Home)
 	var cmds [][]string
 	var gone []store.ValkeyUser
 	fp := []string{""} // the members applied to, filled in below
@@ -738,7 +763,7 @@ func (m *Manager) usedMemory(ctx context.Context, t *target) (int64, error) {
 
 // verifyPersistence surfaces AOF failures in the existing Valkey status. Cached
 // agents still enforce WAITAOF themselves, including while the panel is offline.
-func (m *Manager) verifyPersistence(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, t *target) bool {
+func (m *Manager) verifyPersistence(ctx context.Context, os store.OrgStore, c *cell, t *target) bool {
 	replies, err := m.exec(ctx, t, []string{"INFO", "persistence"})
 	if err != nil || len(replies) != 1 || replies[0].GetError() != "" {
 		err = errors.New("Valkey AOF health could not be verified")
@@ -748,10 +773,9 @@ func (m *Manager) verifyPersistence(ctx context.Context, os store.OrgStore, pv *
 	if err == nil {
 		return true
 	}
-	if pv.Status != store.ValkeyFailed || pv.Error != err.Error() {
-		if serr := os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID,
-			[]string{store.ValkeyProvisioning, store.ValkeyReady, store.ValkeyFailed}, store.ValkeyFailed, err.Error(), m.now()); serr == nil {
-			m.pushProject(ctx, os.OrgID(), pv.ProjectID)
+	if c.Status != store.ValkeyFailed || c.Error != err.Error() {
+		if serr := m.setStatus(ctx, os, c, []string{store.ValkeyProvisioning, store.ValkeyReady, store.ValkeyFailed}, store.ValkeyFailed, err.Error()); serr == nil {
+			m.pushProject(ctx, os.OrgID(), c.ProjectID)
 		}
 	}
 	return false
@@ -781,18 +805,22 @@ func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.S
 		defer unlock()
 		os := m.Store.Org(orgID)
 		pv, err := os.ProjectValkey(ctx, svc.ProjectID)
-		if err != nil || pv.ServiceID != svc.ID || pv.Status == store.ValkeyDeleting {
+		if err != nil || pv.Status == store.ValkeyDeleting {
+			return
+		}
+		c, err := m.cellOfService(ctx, os, pv, svc.ID)
+		if err != nil || c.Status == store.ValkeyDeleting {
 			return
 		}
 		switch status {
 		case core.DeployLive:
-			m.makeReady(ctx, os, pv)
+			m.makeReady(ctx, os, c)
 		case core.DeployFailed:
-			if pv.Status == store.ValkeyProvisioning {
+			if c.Status == store.ValkeyProvisioning {
 				if msg == "" {
 					msg = "the deployment failed"
 				}
-				_ = os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID, []string{store.ValkeyProvisioning}, store.ValkeyFailed, msg, m.now())
+				_ = m.setStatus(ctx, os, c, []string{store.ValkeyProvisioning}, store.ValkeyFailed, msg)
 			}
 		}
 	})
@@ -800,48 +828,47 @@ func (m *Manager) DeploymentFinished(orgID string, d core.Deployment, svc core.S
 
 // makeReady applies the users of every live environment and marks the Valkey ready. Called
 // with the project's lock held.
-func (m *Manager) makeReady(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey) {
+func (m *Manager) makeReady(ctx context.Context, os store.OrgStore, c *cell) {
 	ctx, cancel := context.WithTimeout(ctx, ReadinessTimeout)
 	defer cancel()
-	t, err := m.target(ctx, os, pv)
+	t, err := m.target(ctx, os, c.ProjectValkey)
 	if err != nil {
-		m.readinessFailed(ctx, os, pv, "The KV container is not reachable after deployment. Check the node connection and retry.")
+		m.readinessFailed(ctx, os, c, "The KV container is not reachable after deployment. Check the node connection and retry.")
 		return
 	}
-	if !m.verifyPersistence(ctx, os, pv, t) {
+	if !m.verifyPersistence(ctx, os, c, t) {
 		return
 	}
-	if err := m.ensureAllUsers(ctx, os, pv); err != nil {
-		m.log().Warn("valkey users", "project", pv.ProjectID, "err", err)
-		m.readinessFailed(ctx, os, pv, "Could not initialize KV environment credentials. Retry; existing data is retained.")
+	if err := m.ensureAllUsers(ctx, os, c.ProjectValkey); err != nil {
+		m.log().Warn("valkey users", "project", c.ProjectID, "region", c.Region, "err", err)
+		m.readinessFailed(ctx, os, c, "Could not initialize KV environment credentials. Retry; existing data is retained.")
 		return
 	}
-	fp, err := m.applyUsers(ctx, os, pv, t)
+	fp, err := m.applyUsers(ctx, os, c, t)
 	if err != nil {
-		m.log().Warn("valkey users", "project", pv.ProjectID, "err", err)
-		m.readinessFailed(ctx, os, pv, "Could not apply KV access permissions (initialization limit: 60s; each node command: 30s). Check the node and retry; existing data is retained.")
+		m.log().Warn("valkey users", "project", c.ProjectID, "region", c.Region, "err", err)
+		m.readinessFailed(ctx, os, c, "Could not apply KV access permissions (initialization limit: 60s; each node command: 30s). Check the node and retry; existing data is retained.")
 		return
 	}
-	m.setApplied(pv.ProjectID, fp)
-	if pv.Status != store.ValkeyReady {
-		if err := os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID, []string{store.ValkeyProvisioning, store.ValkeyFailed}, store.ValkeyReady, "", m.now()); err != nil {
+	m.setApplied(c.key(), fp)
+	if c.Status != store.ValkeyReady {
+		if err := m.setStatus(ctx, os, c, []string{store.ValkeyProvisioning, store.ValkeyFailed}, store.ValkeyReady, ""); err != nil {
 			return
 		}
 	}
-	m.pushProject(ctx, os.OrgID(), pv.ProjectID) // a new backend address
+	m.pushProject(ctx, os.OrgID(), c.ProjectID) // a new backend address
 }
 
-func (m *Manager) readinessFailed(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, message string) {
+func (m *Manager) readinessFailed(ctx context.Context, os store.OrgStore, c *cell, message string) {
 	// Persist the failure even when the initialization budget has expired. Never persist the
 	// raw agent error: a server response can include credentials or user data.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if pv.Status == store.ValkeyFailed && pv.Error == message {
+	if c.Status == store.ValkeyFailed && c.Error == message {
 		return
 	}
-	if err := os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID,
-		[]string{store.ValkeyProvisioning, store.ValkeyReady, store.ValkeyFailed}, store.ValkeyFailed, message, m.now()); err != nil {
-		m.log().Warn("record valkey initialization failure", "project", pv.ProjectID, "err", err)
+	if err := m.setStatus(ctx, os, c, []string{store.ValkeyProvisioning, store.ValkeyReady, store.ValkeyFailed}, store.ValkeyFailed, message); err != nil {
+		m.log().Warn("record valkey initialization failure", "project", c.ProjectID, "region", c.Region, "err", err)
 	}
 }
 
@@ -865,27 +892,29 @@ func (m *Manager) ensureAllUsers(ctx context.Context, os store.OrgStore, pv *sto
 	return nil
 }
 
-func (m *Manager) setApplied(projectID, fp string) {
+// setApplied records the fingerprint of the users applied to a cell (cell.key: the project id
+// for the home cell, project/region for the others).
+func (m *Manager) setApplied(key, fp string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.applied == nil {
 		m.applied = map[string]string{}
 	}
 	if fp == "" {
-		delete(m.applied, projectID)
+		delete(m.applied, key)
 	} else {
-		m.applied[projectID] = fp
+		m.applied[key] = fp
 	}
 }
 
-func (m *Manager) appliedFP(projectID string) string {
+func (m *Manager) appliedFP(key string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.applied[projectID]
+	return m.applied[key]
 }
 
-// startTeardown deletes the Valkey service (containers, volume, rows) in the background, then
-// the Valkey row and its users.
+// startTeardown deletes the project's Valkey in the background: every cell's service, then the
+// home service, then the rows and users.
 func (m *Manager) startTeardown(orgID, projectID, serviceID string) {
 	m.bg.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -894,29 +923,61 @@ func (m *Manager) startTeardown(orgID, projectID, serviceID string) {
 	})
 }
 
-func (m *Manager) teardown(ctx context.Context, orgID, projectID, serviceID string) {
+// beginTeardown marks key as being torn down; false when another call already does it.
+func (m *Manager) beginTeardown(key string) (end func(), ok bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.tearing == nil {
 		m.tearing = map[string]bool{}
 	}
-	busy := m.tearing[projectID]
-	m.tearing[projectID] = true
-	m.mu.Unlock()
-	if busy {
+	if m.tearing[key] {
+		return nil, false
+	}
+	m.tearing[key] = true
+	return func() {
+		m.mu.Lock()
+		delete(m.tearing, key)
+		m.mu.Unlock()
+	}, true
+}
+
+// deleteService removes a hidden service with its containers and volumes. False while it cannot
+// (the caller leaves the row "deleting" and the reconcile tries again).
+func (m *Manager) deleteService(ctx context.Context, orgID, projectID, serviceID string) bool {
+	_, err := m.Store.Org(orgID).Service(ctx, serviceID)
+	switch {
+	case err != nil:
+		return true // already gone
+	case m.Teardown == nil:
+		return false
+	}
+	if _, err := m.Teardown.DeleteService(ctx, orgID, serviceID); err != nil {
+		m.log().Warn("delete project valkey", "project", projectID, "service", serviceID, "err", err)
+		return false
+	}
+	return true
+}
+
+func (m *Manager) teardown(ctx context.Context, orgID, projectID, serviceID string) {
+	end, ok := m.beginTeardown(projectID)
+	if !ok {
 		return // the other call finishes it
 	}
-	defer func() {
-		m.mu.Lock()
-		delete(m.tearing, projectID)
-		m.mu.Unlock()
-	}()
+	defer end()
 	os := m.Store.Org(orgID)
-	if _, err := os.Service(ctx, serviceID); err == nil && m.Teardown != nil {
-		if _, err := m.Teardown.DeleteService(ctx, orgID, serviceID); err != nil {
-			m.log().Warn("delete project valkey", "project", projectID, "err", err)
-			return // still "deleting": the reconcile tries again
+	// The cells go first: deleting the project's row deletes theirs, which would orphan their
+	// services.
+	if cells, err := os.ProjectValkeyCells(ctx, projectID); err == nil {
+		for _, c := range cells {
+			if !m.deleteService(ctx, orgID, projectID, c.ServiceID) {
+				return // still "deleting": the reconcile tries again
+			}
 		}
-	} else if err == nil {
+	} else if !errors.Is(err, core.ErrNotFound) {
+		m.log().Warn("project valkey cells", "project", projectID, "err", err)
+		return
+	}
+	if !m.deleteService(ctx, orgID, projectID, serviceID) {
 		return
 	}
 	unlock := m.lock(projectID)
@@ -925,19 +986,58 @@ func (m *Manager) teardown(ctx context.Context, orgID, projectID, serviceID stri
 	if err != nil || pv.ServiceID != serviceID || pv.Status != store.ValkeyDeleting {
 		return
 	}
+	cells, _ := os.ProjectValkeyCells(ctx, projectID)
 	if err := os.DeleteProjectValkey(ctx, projectID); err != nil && !errors.Is(err, core.ErrNotFound) {
 		m.log().Warn("delete project valkey row", "project", projectID, "err", err)
 		return
 	}
 	m.setApplied(projectID, "")
+	for _, c := range cells {
+		m.setApplied(projectID+"/"+c.Region, "")
+	}
 	m.log().Info("project valkey deleted", "org", orgID, "project", projectID, "service", serviceID)
 	m.pushProject(ctx, orgID, projectID)
 }
 
+// startCellTeardown deletes one regional cell in the background (its row is "deleting").
+func (m *Manager) startCellTeardown(orgID, projectID, region, serviceID string) {
+	m.bg.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		m.teardownCell(ctx, orgID, projectID, region, serviceID)
+	})
+}
+
+func (m *Manager) teardownCell(ctx context.Context, orgID, projectID, region, serviceID string) {
+	key := projectID + "/" + region
+	end, ok := m.beginTeardown(key)
+	if !ok {
+		return
+	}
+	defer end()
+	if !m.deleteService(ctx, orgID, projectID, serviceID) {
+		return
+	}
+	unlock := m.lock(projectID)
+	defer unlock()
+	os := m.Store.Org(orgID)
+	c, err := os.ProjectValkeyCell(ctx, projectID, region)
+	if err != nil || c.ServiceID != serviceID || c.Status != store.ValkeyDeleting {
+		return // the region was added again meanwhile, or the project's teardown took it
+	}
+	if err := os.DeleteProjectValkeyCell(ctx, projectID, region); err != nil && !errors.Is(err, core.ErrNotFound) {
+		m.log().Warn("delete project valkey cell row", "project", projectID, "region", region, "err", err)
+		return
+	}
+	m.setApplied(key, "")
+	m.log().Info("project valkey cell deleted", "org", orgID, "project", projectID, "region", region, "service", serviceID)
+	m.pushProject(ctx, orgID, projectID)
+}
+
 // Run reconciles every project Valkey every interval until ctx ends: finishes interrupted
-// deletes, notices a Valkey that became ready or lost its deployment, applies environment
-// users when they or the container changed (new previews, closed previews, a recreate), and
-// records memory use.
+// deletes, notices a Valkey (or a regional cell) that became ready or lost its deployment,
+// applies environment users when they or the container changed (new previews, closed previews,
+// a recreate), and records memory use.
 func (m *Manager) Run(ctx context.Context, every time.Duration) error {
 	if every <= 0 {
 		every = 30 * time.Second
@@ -970,10 +1070,10 @@ func (m *Manager) Reconcile(ctx context.Context) {
 }
 
 func (m *Manager) reconcileOne(ctx context.Context, v store.ProjectValkey) {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
 	os := m.Store.Org(v.OrgID)
 	if v.Status == store.ValkeyDeleting {
+		ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
 		m.teardown(ctx, v.OrgID, v.ProjectID, v.ServiceID)
 		return
 	}
@@ -983,34 +1083,55 @@ func (m *Manager) reconcileOne(ctx context.Context, v store.ProjectValkey) {
 	if err != nil || pv.Status == store.ValkeyDeleting {
 		return
 	}
-	t, err := m.target(ctx, os, pv)
+	cells, err := m.cells(ctx, os, pv)
 	if err != nil {
-		if (pv.Status == store.ValkeyProvisioning || pv.Status == store.ValkeyReady) && !m.deploying(ctx, os, pv) {
-			_ = os.SetProjectValkeyStatus(ctx, pv.ProjectID, pv.ServiceID, []string{store.ValkeyProvisioning, store.ValkeyReady}, store.ValkeyFailed,
-				"the KV store has no healthy instance; check the deployment and retry", m.now())
+		m.log().Warn("valkey cells", "project", v.ProjectID, "err", err)
+		return
+	}
+	// One cell's trouble never holds up another's: each has its own time budget.
+	for _, c := range cells {
+		if ctx.Err() != nil {
+			return
 		}
-		return
-	}
-	if !m.verifyPersistence(ctx, os, pv, t) {
-		return
-	}
-	if pv.Status != store.ValkeyReady || m.needsApply(ctx, os, pv, t) {
-		m.makeReady(ctx, os, pv)
-	}
-	if used, err := m.usedMemory(ctx, t); err != nil {
-		m.readinessFailed(ctx, os, pv, "The KV store is unreachable on its node. Existing data is retained; connectivity will be checked again automatically.")
-	} else if used != pv.UsedBytes {
-		_ = os.SetProjectValkeyUsage(ctx, pv.ProjectID, used, m.now())
+		if c.Status == store.ValkeyDeleting {
+			m.startCellTeardown(v.OrgID, c.ProjectID, c.Region, c.ServiceID)
+			continue
+		}
+		m.reconcileCell(ctx, os, c)
 	}
 }
 
-// deploying reports whether a deployment of the Valkey is queued or in progress.
-func (m *Manager) deploying(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey) bool {
-	env, err := prodEnv(ctx, os, pv.ProjectID)
+func (m *Manager) reconcileCell(ctx context.Context, os store.OrgStore, c *cell) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	t, err := m.target(ctx, os, c.ProjectValkey)
+	if err != nil {
+		if (c.Status == store.ValkeyProvisioning || c.Status == store.ValkeyReady) && !m.deploying(ctx, os, c) {
+			_ = m.setStatus(ctx, os, c, []string{store.ValkeyProvisioning, store.ValkeyReady}, store.ValkeyFailed,
+				"the KV store has no healthy instance; check the deployment and retry")
+		}
+		return
+	}
+	if !m.verifyPersistence(ctx, os, c, t) {
+		return
+	}
+	if c.Status != store.ValkeyReady || m.needsApply(ctx, os, c, t) {
+		m.makeReady(ctx, os, c)
+	}
+	if used, err := m.usedMemory(ctx, t); err != nil {
+		m.readinessFailed(ctx, os, c, "The KV store is unreachable on its node. Existing data is retained; connectivity will be checked again automatically.")
+	} else if used != c.UsedBytes {
+		_ = m.setUsage(ctx, os, c, used)
+	}
+}
+
+// deploying reports whether a deployment of the Valkey cell is queued or in progress.
+func (m *Manager) deploying(ctx context.Context, os store.OrgStore, c *cell) bool {
+	env, err := prodEnv(ctx, os, c.ProjectID)
 	if err != nil {
 		return false
 	}
-	ds, err := os.Deployments(ctx, pv.ServiceID, env.ID, 5)
+	ds, err := os.Deployments(ctx, c.ServiceID, env.ID, 5)
 	if err != nil {
 		return true // unknown: do not fail it
 	}
@@ -1022,37 +1143,65 @@ func (m *Manager) deploying(ctx context.Context, os store.OrgStore, pv *store.Pr
 	return false
 }
 
+// liveEnvs classifies the environments for applyUsers and needsApply: live ones get a user, an
+// archiving one keeps its user until it is archived (deferred cleanup). Outside the home cell
+// previews are left out: a preview with its own user uses the home cell only.
+func liveEnvs(envs []core.Environment, home bool) (live, deferredCleanup map[string]bool) {
+	live, deferredCleanup = map[string]bool{}, map[string]bool{}
+	for _, e := range envs {
+		if e.Status == core.EnvArchiving || e.Status == core.EnvArchived {
+			deferredCleanup[e.ID] = true
+		}
+		if !e.Status.RemovesData() && (home || e.Kind != core.EnvPreview) {
+			live[e.ID] = true
+		}
+	}
+	return live, deferredCleanup
+}
+
 // needsApply compares the users that should exist (and the container) with the last apply.
-func (m *Manager) needsApply(ctx context.Context, os store.OrgStore, pv *store.ProjectValkey, t *target) bool {
-	last := m.appliedFP(pv.ProjectID)
+func (m *Manager) needsApply(ctx context.Context, os store.OrgStore, c *cell, t *target) bool {
+	last := m.appliedFP(c.key())
 	if k := t.key(); last == "" || !strings.HasPrefix(last, k+",") && last != k {
 		return true
 	}
-	users, err := os.ValkeyUsers(ctx, pv.ProjectID)
+	users, err := os.ValkeyUsers(ctx, c.ProjectID)
 	if err != nil {
 		return false
 	}
-	envs, err := os.Environments(ctx, pv.ProjectID)
+	envs, err := os.Environments(ctx, c.ProjectID)
 	if err != nil {
 		return false
 	}
-	live := map[string]bool{}
+	live, _ := liveEnvs(envs, c.Home)
 	for _, e := range envs {
-		if !e.Status.RemovesData() {
-			live[e.ID] = true
-			if !hasUser(users, e.ID) {
-				return true // a new environment
-			}
+		if live[e.ID] && !hasUser(users, e.ID) {
+			return true // a new environment
 		}
 	}
 	n := 0
 	for _, u := range users {
 		if !live[u.EnvironmentID] {
-			return true // a closed preview
+			if c.Home {
+				return true // a closed preview
+			}
+			if e := envByID(envs, u.EnvironmentID); e == nil || e.Kind != core.EnvPreview {
+				return true // another cell's user of a closed environment
+			}
+			continue // a preview's user: it lives in the home cell only
 		}
 		n++
 	}
 	return strings.Count(last, ",") != n
+}
+
+func envByID(envs []core.Environment, id string) *core.Environment {
+	for i := range envs {
+		if envs[i].ID == id {
+			return &envs[i]
+		}
+	}
+	return nil
 }
 
 func hasUser(us []store.ValkeyUser, envID string) bool {

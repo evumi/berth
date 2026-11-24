@@ -232,12 +232,22 @@ func TestEvaluate(t *testing.T) {
 					f.members = append(f.members, core.DBMember{OrgID: org, ServiceID: "svc", EnvironmentID: "env_prod", Ordinal: i, NodeID: n, Role: core.DBReplica})
 				}
 			}, want: Replication, warnings: "replication_member_limit"},
-		{name: "mongodb members need migration", svc: db("mongodb", 3), regions: []string{"hk"},
+		{name: "libsql members move by replication", svc: func() *core.Service {
+			s := db("libsql", 3)
+			s.Platform = core.PlatformD2
+			return s
+		}(), regions: []string{"us-west"},
 			setup: func(f *fakeOrg) {
 				for i, n := range []string{"nod_hk1", "nod_sg1", "nod_us1"} {
 					f.members = append(f.members, core.DBMember{OrgID: org, ServiceID: "svc", EnvironmentID: "env_prod", Ordinal: i, NodeID: n, Role: core.DBReplica})
 				}
-			}, want: DataMigrationRequired, conflicts: []string{"database_members@sg-1", "database_members@us-1"}},
+			}, want: Replication},
+		{name: "mongodb members move by replication", svc: db("mongodb", 3), regions: []string{"hk"},
+			setup: func(f *fakeOrg) {
+				for i, n := range []string{"nod_hk1", "nod_sg1", "nod_us1"} {
+					f.members = append(f.members, core.DBMember{OrgID: org, ServiceID: "svc", EnvironmentID: "env_prod", Ordinal: i, NodeID: n, Role: core.DBReplica})
+				}
+			}, want: Replication},
 		{name: "cluster not deployed as members uses member 0's node", svc: db("mysql", 1), regions: []string{"hk"},
 			setup: func(f *fakeOrg) {
 				f.insts = append(f.insts, inst("m0", "env_prod", "nod_sg1", 0, core.InstanceHealthy))
@@ -259,11 +269,11 @@ func TestEvaluate(t *testing.T) {
 				old.DeploymentID, old.ContainerID = "dep_old", "ctr"
 				f.stopped = append(f.stopped, old, failed)
 			}, want: DataMigrationRequired, conflicts: []string{"volume@sg-1"}},
-		{name: "single mongodb copy outside", svc: db("mongodb", 1), regions: []string{"hk"},
+		{name: "single mongodb copy outside moves by replication", svc: db("mongodb", 1), regions: []string{"hk"},
 			setup: func(f *fakeOrg) {
 				f.insts = append(f.insts, inst("m0", "env_prod", "nod_sg1", 0, core.InstanceHealthy))
 			},
-			want: DataMigrationRequired, conflicts: []string{"database_members@sg-1"}},
+			want: Replication},
 		{name: "one-member valkey is a volume", svc: func() *core.Service {
 			s := db("redis", 1)
 			s.Platform = core.PlatformValkey

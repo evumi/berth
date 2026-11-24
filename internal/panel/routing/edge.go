@@ -58,6 +58,45 @@ type EdgeHost struct {
 	Deployment  *agentpb.EdgeDeployment
 }
 
+// StorageSource says which bucket domains are public right now and how their edge storage
+// hosts are configured (internal/panel/objectstorage). The result is keyed by domain id and
+// holds only domains whose bucket is public: a missing key is a private (or unknown) bucket.
+type StorageSource interface {
+	StorageHosts(ctx context.Context, domains []core.Domain) (map[string]core.StorageEdgeHost, error)
+}
+
+// StorageMembersSource names the members of every storage cluster (internal/panel/objectstorage):
+// the head service that owns the storage domains and the other members whose instances are pooled
+// behind them. The result holds only members that are in the cluster.
+type StorageMembersSource interface {
+	StorageMembers(ctx context.Context) (map[string][]string, error)
+}
+
+// SetStorageMembers installs the cluster source. Call before the first push; nil: every storage
+// domain routes to its own service only.
+func (r *Refresher) SetStorageMembers(src StorageMembersSource) {
+	r.mu.Lock()
+	r.members = src
+	r.mu.Unlock()
+}
+
+// StorageDeploymentPrefix starts the pseudo deployment id of an edge storage host.
+const StorageDeploymentPrefix = "stor-"
+
+// SetStorage installs the storage source. Call before the first push; nil: every bucket
+// domain goes to the panel's anonymous storage proxy.
+func (r *Refresher) SetStorage(src StorageSource) {
+	r.mu.Lock()
+	r.storage = src
+	r.mu.Unlock()
+}
+
+// edgeStorage reports whether the node's agent serves EdgeHost.storage; unknown counts as "no".
+func (r *Refresher) edgeStorage(nodeID string) bool {
+	c, ok := r.relayCaps.(interface{ EdgeStorage(string) bool })
+	return ok && c.EdgeStorage(nodeID)
+}
+
 // SetEdge installs the edge source. Call before the first push; nil: no hostname goes through
 // the edge.
 func (r *Refresher) SetEdge(src EdgeSource) {
@@ -106,6 +145,9 @@ func edgeBackends(byWeight map[int][]string) []*agentpb.EdgeBackend {
 }
 
 func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
+	if in == nil {
+		return &agentpb.ApplyEdge{} // storage hosts only: no gate, no platform cache setting
+	}
 	ae := &agentpb.ApplyEdge{PanelUrl: strings.TrimRight(in.PanelURL, "/")}
 	for _, k := range in.PublicKeys {
 		ae.GatePublicKeys = append(ae.GatePublicKeys, append([]byte(nil), k...))
@@ -146,8 +188,9 @@ func (h EdgeHost) failClosed() bool {
 }
 
 // guarded reports whether the edge enforces anything on the host: a gRPC route, which bypasses
-// the edge, must then fail closed. Besides failClosed that is a blocking WAF (its rules, rate
-// limits and IP rules) or any script, whatever its fail mode.
+// the edge, must then fail closed. Besides failClosed that is a blocking WAF (CRS and custom
+// rules alike: a custom block rule only blocks where the profile blocks) or any script,
+// whatever its fail mode.
 func (h EdgeHost) guarded() bool {
 	return h.failClosed() || h.Script != nil || h.WAF != nil && h.WAF.Block
 }
@@ -158,4 +201,39 @@ func (e *EdgeInput) host(domainID string) (EdgeHost, bool) {
 	}
 	h, ok := e.Hosts[domainID]
 	return h, ok
+}
+
+// storageEdgeHost is the edge table entry of a public bucket's domain, or nil when the domain
+// keeps the panel's proxy: the node has no edge (or an agent without edge storage), the bucket
+// is not public, or the node reaches no storage backend.
+func storageEdgeHost(in Input, opt Options, dm core.Domain, host string, sv core.Service, pools map[pool][]string, nodes map[string]string) *agentpb.EdgeHost {
+	sh, ok := in.Storage[dm.ID]
+	if !ok || opt.NoEdge || opt.NoEdgeStorage || sh.Bucket == "" || sh.Bucket != dm.StorageBucket || len(pools) == 0 {
+		return nil
+	}
+	byWeight := byWeightOf(pools)
+	h := &agentpb.EdgeHost{
+		Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
+		Backends:   edgeBackends(byWeight),
+		HealthPath: sv.Health.Path,
+		// The cache key's generation (docs/EDGE-CACHE.md "Storage hosts"), not a deployment.
+		Deployment: &agentpb.EdgeDeployment{DeploymentId: StorageDeploymentPrefix + sh.Generation},
+		Storage: &agentpb.EdgeStorage{
+			Bucket: sh.Bucket, Prefix: sh.Prefix,
+			Cache: &agentpb.EdgeStorageCache{Mode: sh.Cache.Mode, TtlSeconds: int32(sh.Cache.TTLSeconds), SwrSeconds: int32(sh.Cache.SWRSeconds), MaxObjectMb: int32(sh.Cache.MaxObjectMB)},
+		},
+	}
+	if sv.Health.Path != "" {
+		h.HealthTimeoutSeconds = int32(sv.Health.TimeoutSeconds)
+	}
+	for _, b := range h.Backends {
+		b.NodeId = nodes[b.Url]
+		b.Region = in.NodeRegions[b.NodeId]
+		if in.Edge != nil {
+			if r := in.Edge.NodeRegions[b.NodeId]; r != "" {
+				b.Region = r
+			}
+		}
+	}
+	return h
 }

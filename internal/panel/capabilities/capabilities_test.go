@@ -37,7 +37,7 @@ type fakeAgents struct {
 	mu          sync.Mutex
 	execs       map[string][][]string // node -> commands
 	persistence string
-	data        map[string]string
+	data        map[string]string // node + "\x00" + key: every node is its own Valkey
 	runs        []*agentpb.RunContainer
 }
 
@@ -63,6 +63,7 @@ func (f *fakeAgents) Send(_ context.Context, node string, cmd *agentpb.PanelMess
 		}
 		f.execs[node] = append(f.execs[node], args)
 		rep := &agentpb.ValkeyReply{Str: []byte("OK")}
+		nk := func(key string) string { return node + "\x00" + key }
 		switch args[0] {
 		case "INFO":
 			info := "# Memory\r\nused_memory:4242\r\nused_memory_human:4.1K\r\n"
@@ -74,27 +75,32 @@ func (f *fakeAgents) Send(_ context.Context, node string, cmd *agentpb.PanelMess
 			}
 			rep = &agentpb.ValkeyReply{Str: []byte(info)}
 		case "SET":
-			f.data[args[1]] = args[2]
+			f.data[nk(args[1])] = args[2]
 		case "GET":
-			if d, ok := f.data[args[1]]; ok {
+			if d, ok := f.data[nk(args[1])]; ok {
 				rep = &agentpb.ValkeyReply{Str: []byte(d)}
 			} else {
 				rep = &agentpb.ValkeyReply{IsNil: true}
+			}
+		case "EXISTS":
+			rep = &agentpb.ValkeyReply{IsInt: true}
+			if _, ok := f.data[nk(args[1])]; ok {
+				rep.Int = 1
 			}
 		case "TYPE":
 			rep = &agentpb.ValkeyReply{Str: []byte("none")}
 			if strings.HasSuffix(args[1], ":hashkey") {
 				rep = &agentpb.ValkeyReply{Str: []byte("hash")}
-			} else if _, ok := f.data[args[1]]; ok {
+			} else if _, ok := f.data[nk(args[1])]; ok {
 				rep = &agentpb.ValkeyReply{Str: []byte("string")}
 			}
 		case "STRLEN":
-			rep = &agentpb.ValkeyReply{IsInt: true, Int: int64(len(f.data[args[1]]))}
+			rep = &agentpb.ValkeyReply{IsInt: true, Int: int64(len(f.data[nk(args[1])]))}
 		case "PTTL", "MEMORY":
 			rep = &agentpb.ValkeyReply{IsInt: true, Int: -1}
 		case "UNLINK":
-			_, ok := f.data[args[1]]
-			delete(f.data, args[1])
+			_, ok := f.data[nk(args[1])]
+			delete(f.data, nk(args[1]))
 			rep = &agentpb.ValkeyReply{IsInt: true}
 			if ok {
 				rep.Int = 1
@@ -103,7 +109,7 @@ func (f *fakeAgents) Send(_ context.Context, node string, cmd *agentpb.PanelMess
 			var keys []*agentpb.ValkeyReply
 			pfx := strings.TrimSuffix(args[3], "*")
 			for k := range f.data {
-				if strings.HasPrefix(k, pfx) {
+				if k, ok := strings.CutPrefix(k, node+"\x00"); ok && strings.HasPrefix(k, pfx) {
 					keys = append(keys, &agentpb.ValkeyReply{Str: []byte(k)})
 				}
 			}
@@ -396,7 +402,7 @@ func TestPreviewLifecycle(t *testing.T) {
 	if _, err := os.ValkeyUser(ctx, pr2.ID); !errors.Is(err, core.ErrNotFound) {
 		t.Fatal("created per-PR identity")
 	}
-	if err := f.m.KVPut(ctx, "org1", "prj1", f.prev.ID, "shared", []byte("retained"), 0); err != nil {
+	if err := f.m.KVPut(ctx, "org1", "prj1", f.prev.ID, "", "shared", []byte("retained"), 0); err != nil {
 		t.Fatal(err)
 	}
 	n := len(f.agents.commands("nodeA"))
@@ -412,7 +418,7 @@ func TestPreviewLifecycle(t *testing.T) {
 			t.Fatalf("destructive cleanup: %v", cmd)
 		}
 	}
-	val, err := f.m.KVGet(ctx, "org1", "prj1", pr2.ID, "shared")
+	val, err := f.m.KVGet(ctx, "org1", "prj1", pr2.ID, "", "shared")
 	if err != nil || val.Value != "retained" {
 		t.Fatalf("shared data lost: %+v %v", val, err)
 	}
@@ -507,13 +513,13 @@ func TestFailedValkeyRetries(t *testing.T) {
 func TestKVBrowser(t *testing.T) {
 	ctx := context.Background()
 	f := setup(t)
-	if _, err := f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "", "", 10); !errors.Is(err, ErrDisabled) {
+	if _, err := f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "", "", "", 10); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("kv off: %v", err)
 	}
 	if _, _, err := f.m.Set(ctx, "org1", "prj1", "kv", true, "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "", "", 10); !errors.Is(err, ErrNotReady) {
+	if _, err := f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "", "", "", 10); !errors.Is(err, ErrNotReady) {
 		t.Fatalf("provisioning: %v", err)
 	}
 	f.live(t, "nodeA")
@@ -523,17 +529,17 @@ func TestKVBrowser(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	must(f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "user/1", []byte("alice"), 0))
-	must(f.m.KVPut(ctx, "org1", "prj1", f.prev.ID, "user/1", []byte("preview"), 60))
-	v, err := f.m.KVGet(ctx, "org1", "prj1", f.prod.ID, "user/1")
+	must(f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "", "user/1", []byte("alice"), 0))
+	must(f.m.KVPut(ctx, "org1", "prj1", f.prev.ID, "", "user/1", []byte("preview"), 60))
+	v, err := f.m.KVGet(ctx, "org1", "prj1", f.prod.ID, "", "user/1")
 	if err != nil || v.Value != "alice" || v.Encoding != "utf8" {
 		t.Fatalf("get %+v %v", v, err)
 	}
-	must(f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "bin", []byte{0xff, 0x00}, 0))
-	if v, _ := f.m.KVGet(ctx, "org1", "prj1", f.prod.ID, "bin"); v.Encoding != "base64" || v.Value != "/wA=" {
+	must(f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "", "bin", []byte{0xff, 0x00}, 0))
+	if v, _ := f.m.KVGet(ctx, "org1", "prj1", f.prod.ID, "", "bin"); v.Encoding != "base64" || v.Value != "/wA=" {
 		t.Fatalf("binary %+v", v)
 	}
-	page, err := f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "user/", "", 10)
+	page, err := f.m.KVList(ctx, "org1", "prj1", f.prod.ID, "", "user/", "", 10)
 	if err != nil || len(page.Items) != 1 || page.Items[0].Key != "user/1" {
 		t.Fatalf("list %+v %v", page, err)
 	}
@@ -554,32 +560,32 @@ func TestKVBrowser(t *testing.T) {
 			}
 		}
 	}
-	must(f.m.KVDelete(ctx, "org1", "prj1", f.prod.ID, "user/1"))
+	must(f.m.KVDelete(ctx, "org1", "prj1", f.prod.ID, "", "user/1"))
 	var ce *Error
-	if err := f.m.KVDelete(ctx, "org1", "prj1", f.prod.ID, "user/1"); !errors.As(err, &ce) || ce.Status != 404 {
+	if err := f.m.KVDelete(ctx, "org1", "prj1", f.prod.ID, "", "user/1"); !errors.As(err, &ce) || ce.Status != 404 {
 		t.Fatalf("second delete %v", err)
 	}
-	if v, _ := f.m.KVGet(ctx, "org1", "prj1", f.prev.ID, "user/1"); v.Value != "preview" {
+	if v, _ := f.m.KVGet(ctx, "org1", "prj1", f.prev.ID, "", "user/1"); v.Value != "preview" {
 		t.Fatal("the preview's key went with production's")
 	}
 	// Another org's environment, another project's environment, glob characters in the prefix.
-	if _, err := f.m.KVGet(ctx, "org2", "prj1", f.prod.ID, "user/1"); !errors.Is(err, core.ErrNotFound) {
+	if _, err := f.m.KVGet(ctx, "org2", "prj1", f.prod.ID, "", "user/1"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("other org: %v", err)
 	}
-	if _, err := f.m.KVGet(ctx, "org1", "prj1", f.other.ID, "x"); !errors.Is(err, core.ErrNotFound) {
+	if _, err := f.m.KVGet(ctx, "org1", "prj1", f.other.ID, "", "x"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("other project env: %v", err)
 	}
 	if g := globEscape("a*b?[c]\\"); g != `a\*b\?\[c\]\\` {
 		t.Fatalf("glob %s", g)
 	}
-	if err := f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "", []byte("x"), 0); !errors.As(err, &ce) || ce.Status != 422 {
+	if err := f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "", "", []byte("x"), 0); !errors.As(err, &ce) || ce.Status != 422 {
 		t.Fatalf("empty key %v", err)
 	}
 	// Keys of other types are shown read-only: no value, no overwrite.
-	if _, err := f.m.KVGet(ctx, "org1", "prj1", f.prod.ID, "hashkey"); !errors.As(err, &ce) || ce.Status != 409 || ce.Code != "conflict" {
+	if _, err := f.m.KVGet(ctx, "org1", "prj1", f.prod.ID, "", "hashkey"); !errors.As(err, &ce) || ce.Status != 409 || ce.Code != "conflict" {
 		t.Fatalf("get a hash: %v", err)
 	}
-	if err := f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "hashkey", []byte("x"), 0); !errors.As(err, &ce) || ce.Status != 409 {
+	if err := f.m.KVPut(ctx, "org1", "prj1", f.prod.ID, "", "hashkey", []byte("x"), 0); !errors.As(err, &ce) || ce.Status != 409 {
 		t.Fatalf("put over a hash: %v", err)
 	}
 }

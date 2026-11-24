@@ -1,13 +1,19 @@
 import { useQuery } from '@tanstack/react-query'
 import { Database } from 'lucide-react'
-import { q } from '@/lib/queries'
+import { api } from '@/lib/api'
+import { primaryOutsidePreferred } from '@/lib/database-cluster'
+import { q, qk } from '@/lib/queries'
 import { useT } from '@/i18n'
 import { Card, CardHeader } from '@/components/ui/card'
 import { Callout, Skeleton } from '@/components/ui/feedback'
+import { DatabasePromotion } from '@/components/database-promotion'
 
-export function DatabaseMembers({ org, service, environment }: { org: string; service: string; environment: string }) {
+export function DatabaseMembers({ org, service, environment, kind, regions }: { org: string; service: string; environment: string; kind?: string; /** The service's deployment regions; the first is where the primary belongs. */ regions?: string[] }) {
   const t = useT()
   const members = useQuery({ ...q.databaseMembers(org, service, environment), refetchInterval: 15000 })
+  // Same key and function as the service's region settings, so the plan is fetched once for both.
+  const plan = useQuery({ queryKey: qk.placement(org, service, environment), queryFn: () => api.placement(org, service, environment), enabled: !!regions?.length, refetchInterval: 15000 })
+  const away = primaryOutsidePreferred(plan.data, regions)
   return (
     <Card className="min-w-0 rounded-xl">
       <CardHeader icon={<Database />} title={t.cluster.title} />
@@ -29,6 +35,11 @@ export function DatabaseMembers({ org, service, environment }: { org: string; se
               </li>
             ))}
           </ul>
+        )}
+        {away && <p className="mt-3 text-pretty font-desc text-sm text-description" data-testid="primary-away">{t.regions.primaryAway(away.primary || t.regions.noRegion, away.preferred)}</p>}
+        {/* PostgreSQL and MySQL do not fail over: with the primary's node offline an owner may promote a replica. */}
+        {(kind === 'postgres' || kind === 'mysql') && members.data?.items.some((m) => m.role === 'primary' && !m.node_online) && (
+          <DatabasePromotion org={org} service={service} environment={environment} />
         )}
       </div>
     </Card>

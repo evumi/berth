@@ -136,6 +136,16 @@ func (l *revealLimiter) allow(user string, now time.Time) (bool, time.Duration) 
 	return true, 0
 }
 
+// refund takes back the latest hit of key: an attempt that was charged up front (so parallel
+// requests cannot all pass a check before any is counted) turned out not to be a failed guess.
+func (l *revealLimiter) refund(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if h := l.hits[key]; len(h) > 0 {
+		l.hits[key] = h[:len(h)-1]
+	}
+}
+
 type revealView struct {
 	EnvironmentID string `json:"environment_id"`
 	User          string `json:"user"`
@@ -197,7 +207,14 @@ func (s *server) revealCredentials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := revealView{EnvironmentID: env.ID, User: c.User, Password: c.Password, Database: c.Database,
-		InternalURL: databases.URLAt(kind, conn.Internal.Host, conn.Internal.Port, c)}
+		InternalURL: databases.InternalURL(kind, conn.Internal.Host, conn.Internal.Port, c)}
+	// A legacy MongoDB container (not yet migrated to a replica set) rejects a URL naming it.
+	if rs, err := databases.RunsAsReplicaSet(ctx, os, svc, env.ID); err != nil {
+		s.writeError(w, r, err)
+		return
+	} else if !rs {
+		v.InternalURL = databases.URLAt(kind, conn.Internal.Host, conn.Internal.Port, c)
+	}
 	if e := conn.External; e.Enabled && e.Host != "" && e.Port > 0 {
 		v.ExternalURL = databases.URLAt(kind, e.Host, e.Port, c)
 		if e.TLS {
@@ -273,7 +290,8 @@ func (s *server) auditNode(r *http.Request, action, nodeID string, meta map[stri
 func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := chi.URLParam(r, "node")
-	if _, err := s.d.Store.System().Node(ctx, id); err != nil {
+	before, err := s.d.Store.System().Node(ctx, id)
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -355,6 +373,9 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		if s.d.Geo != nil {
 			s.d.Geo.Kick()
 		}
+		if s.d.ConfigPush != nil && before.Region != *req.Region {
+			s.d.ConfigPush.NodeRelabeled(id)
+		}
 	}
 	n, err := s.d.Store.System().Node(ctx, id)
 	if err != nil {
@@ -366,3 +387,6 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, n)
 }
+
+// NodeRelabelPusher is the config syncer's reaction to a node changing region.
+type NodeRelabelPusher interface{ NodeRelabeled(nodeID string) }

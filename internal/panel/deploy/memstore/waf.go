@@ -22,7 +22,29 @@ func (o *orgStore) WAFSettings(ctx context.Context, id string) (*core.WAFSetting
 	b, _ := json.Marshal(v)
 	var c core.WAFSettings
 	_ = json.Unmarshal(b, &c)
+	if c.Rules == nil {
+		c.Rules = []core.WAFRule{}
+	}
+	if c.NextRuleCode == 0 {
+		c.NextRuleCode = core.WAFRuleCodeMin
+	}
 	return &c, nil
+}
+func (o *orgStore) UpdateWAFSettings(ctx context.Context, id string, fn func(*core.WAFSettings) error) (*core.WAFSettings, error) {
+	// One writer at a time, like the SQL stores' transaction.
+	o.s.wafUpdate.Lock()
+	defer o.s.wafUpdate.Unlock()
+	cur, err := o.WAFSettings(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err = fn(cur); err != nil {
+		return nil, err
+	}
+	if err = o.PutWAFSettings(ctx, id, *cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
 }
 func (o *orgStore) PutWAFSettings(ctx context.Context, id string, v core.WAFSettings) error {
 	if _, err := o.Project(ctx, id); err != nil {

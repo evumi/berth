@@ -88,6 +88,7 @@ type RedisRoute struct {
 	Primary  netip.AddrPort   `json:"primary"`
 	User     string           `json:"user,omitempty"`
 	Password string           `json:"password,omitempty"`
+	Reader   bool             `json:"reader,omitempty"` // netfwd.RedisSpec.Reader
 }
 
 // TLSRoute is netfwd.TLSSpec. Empty PEM keeps the certificate the route has.
@@ -267,7 +268,7 @@ var errNotReady = errors.New("dataplane: not ready")
 func toSpec(r Route) netfwd.RouteSpec {
 	s := netfwd.RouteSpec{Key: r.Key, Env: r.Env, Listen: r.Listen, Device: r.Device, DeviceIndex: r.DeviceIndex, Backends: append([]netip.AddrPort(nil), r.Backends...)}
 	if r.Redis != nil {
-		s.Redis = &netfwd.RedisSpec{Members: append([]netip.AddrPort(nil), r.Redis.Members...), Primary: r.Redis.Primary, User: r.Redis.User, Password: r.Redis.Password}
+		s.Redis = &netfwd.RedisSpec{Members: append([]netip.AddrPort(nil), r.Redis.Members...), Primary: r.Redis.Primary, User: r.Redis.User, Password: r.Redis.Password, Reader: r.Redis.Reader}
 	}
 	if r.TLS != nil {
 		s.TLS = &netfwd.TLSSpec{CertPEM: r.TLS.CertPEM, KeyPEM: r.TLS.KeyPEM, Postgres: r.TLS.Postgres}
@@ -279,7 +280,7 @@ func toSpec(r Route) netfwd.RouteSpec {
 func FromSpec(s netfwd.RouteSpec) Route {
 	r := Route{Key: s.Key, Env: s.Env, Listen: s.Listen, Device: s.Device, DeviceIndex: s.DeviceIndex, Backends: append([]netip.AddrPort(nil), s.Backends...)}
 	if s.Redis != nil {
-		r.Redis = &RedisRoute{Members: append([]netip.AddrPort(nil), s.Redis.Members...), Primary: s.Redis.Primary, User: s.Redis.User, Password: s.Redis.Password}
+		r.Redis = &RedisRoute{Members: append([]netip.AddrPort(nil), s.Redis.Members...), Primary: s.Redis.Primary, User: s.Redis.User, Password: s.Redis.Password, Reader: s.Redis.Reader}
 	}
 	if s.TLS != nil {
 		r.TLS = &TLSRoute{CertPEM: s.TLS.CertPEM, KeyPEM: s.TLS.KeyPEM, Postgres: s.TLS.Postgres}

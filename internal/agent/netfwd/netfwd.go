@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -118,6 +119,9 @@ type RouteSpec struct {
 	DeviceIndex int `json:",omitempty"`
 	// Backends are dialled in round-robin order (ordinary services).
 	Backends []netip.AddrPort
+	// Near are the Backends in the client's region: they are dialled first, round robin, and the
+	// others only after every one of them failed or is marked down. Empty: all are equal.
+	Near []netip.AddrPort `json:",omitempty"`
 	// Redis, when set, makes the route follow the member reporting role:master instead.
 	Redis *RedisSpec
 	// TLS, when set, terminates TLS on the listener (a database's external port, §14): clients
@@ -138,6 +142,12 @@ type RedisSpec struct {
 	// Primary is the member the panel records as the primary: used only while no probe has
 	// answered yet (start-up, missing credentials), never against a probe's answer.
 	Primary netip.AddrPort
+	// Reader makes the route the read-only entry (RedisRoute.read_members): a new connection
+	// goes to the first member, in the panel's order, that answered ROLE as a replica with its
+	// replication link up, and to the master only while there is none. Reads are harmless on any
+	// member, so sessions are closed only when their member stops answering, loses its link or
+	// leaves the list, never because a nearer replica came back.
+	Reader bool
 }
 
 func (s RouteSpec) validate() error {
@@ -575,28 +585,49 @@ func (r *route) run(s *session) {
 	s.close()
 }
 
-// dialAny tries every backend once, starting at the next in round-robin order; backends whose
-// last dial failed go last.
+// dialAny tries every backend once: first the near ones that are not marked down, then the
+// others that are not, then the ones whose last dial failed (near first). Within each group it
+// starts at the next in round-robin order.
 func (r *route) dialAny() *net.TCPConn {
-	bs := r.spec().Backends
+	spec := r.spec()
+	bs := spec.Backends
 	if len(bs) == 0 {
 		return nil
 	}
-	start := int(r.rr.Add(1)-1) % len(bs)
+	turn := int(r.rr.Add(1) - 1)
 	now := time.Now()
-	order := make([]netip.AddrPort, 0, len(bs))
-	var later []netip.AddrPort
+	var nearUp, farUp, nearDown, farDown []netip.AddrPort
 	r.mu.Lock()
-	for i := range bs {
-		b := bs[(start+i)%len(bs)]
+	for _, b := range bs {
+		near := slices.Contains(spec.Near, b)
+		down := false
 		if until, ok := r.down[b]; ok && now.Before(until) {
-			later = append(later, b)
-			continue
+			down = true
 		}
-		order = append(order, b)
+		switch {
+		case near && !down:
+			nearUp = append(nearUp, b)
+		case !near && !down:
+			farUp = append(farUp, b)
+		case near:
+			nearDown = append(nearDown, b)
+		default:
+			farDown = append(farDown, b)
+		}
 	}
 	r.mu.Unlock()
-	for _, b := range append(order, later...) {
+	// Rotate each group by its own length: a start taken over all backends would hand the near
+	// ones uneven shares ([far far far n1 n2] would send n1 four of five connections).
+	rotate := func(g []netip.AddrPort) []netip.AddrPort {
+		if len(g) < 2 {
+			return g
+		}
+		k := turn % len(g)
+		return slices.Concat(g[k:], g[:k])
+	}
+	nearUp, farUp, nearDown, farDown = rotate(nearUp), rotate(farUp), rotate(nearDown), rotate(farDown)
+	order := slices.Concat(nearUp, farUp, nearDown, farDown)
+	for _, b := range order {
 		c, err := r.f.dial(context.Background(), b)
 		if err == nil {
 			r.mu.Lock()

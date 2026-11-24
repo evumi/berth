@@ -102,6 +102,11 @@ Check cloud security groups, the host firewall, and Docker-published ports toget
 
 A single-server installation does not need the mesh UDP ports (41641, 3478); UDP 443 is optional in every topology. Ports 7000 and 7001 do not need unrestricted public access. With a Headscale mesh, agents move their control connection to the panel's own mesh address once they have joined (§8.6), so TCP 7001 only has to be reachable from the source IP of a node while it enrolls. Without a mesh, prefer private connectivity for 7001; if no private network exists during initial enrollment, allow only the new node's source IP. For external databases, allow only the chosen ports and authorized client sources. Berth never edits a firewall.
 
+**Host firewalls (ufw, firewalld).**
+
+- *Gateway ports need nothing from you.* Containers reach the agent on their own bridge's gateway address: the project config (7300), KV (7301) and KV read (7302) listeners, the object storage gateway (7305) and its read port (7306), and the preview database gateways (7310 and up). The agent installs the rules for this in its own `BERTH-ISO-IN` chain, and since this release they are `ACCEPT`, not `RETURN`, so a host whose INPUT policy drops (ufw's default on Docker nodes, firewalld's zones) no longer drops them. Do not open these ports to the network: they answer only on the bridge gateways. Before the upgrade, containers on such a node timed out reaching 7300–7306 (see §12).
+- *Database multi-ingress.* A node selected as an ingress for a database (`database_ingress`) listens on the database's external port on the host itself, like 80/443. Open that port in the host firewall (`sudo ufw allow <port>/tcp`, or `firewall-cmd --permanent --add-port=<port>/tcp && firewall-cmd --reload`; Podman nodes: §7.5). Berth's allowlist narrows the sources but cannot open what the firewall closes. Multi-ingress DNS needs a platform base domain, a DNS provider with **Database certificates** enabled and the `*.db` wildcard certificate (§9); a host on sslip.io/nip.io cannot use it.
+
 ## 3. Install the control node
 
 ### 3.1 Pin a version and obtain the installer
@@ -526,8 +531,8 @@ reason; it never installs Podman and never falls back to Docker:
   is refused.
 - cgroup v2.
 - The `iptables` command (the `iptables-nft` package is enough, also when netavark uses nftables).
-- The `nft` command and a kernel with the nftables `fib` expression (`nft_fib`). netavark needs
-  both to publish container ports; stock distribution kernels have it, some minimal or custom
+- The `nft` command and a kernel with the nftables `fib` expression for the `inet` family
+  (`nft_fib_inet`). netavark needs both to publish container ports; stock distribution kernels have it, some minimal or custom
   kernels do not.
 - The usual node prerequisites from §7.3 (private networking, Tailscale for mesh mode). Docker is
   not needed on the node.
@@ -600,15 +605,33 @@ What differs from a Docker node:
   sudo firewall-cmd --permanent --zone=trusted --add-source=<private-cidr>
   sudo firewall-cmd --reload
   ```
+  A node that serves database multi-ingress listeners (`database_ingress`) accepts the database's
+  external port on the host itself, so firewalld's zone must allow that port too, as for 80/443:
+  `sudo firewall-cmd --permanent --add-port=<port>/tcp && sudo firewall-cmd --reload`. Berth's
+  allowlist chain in `iptables` INPUT narrows the sources, but cannot open what firewalld closes.
 - **Firewall.** Berth's isolation chains for forwarded traffic live in the `mangle` table.
 - **SELinux.** Traefik's configuration directory is mounted with `z`, so Podman relabels it for
   the container. See also the buildkitd and gVisor items above for enforcing hosts.
+- **Agent forwarder and its DNS.** The forwarder runs on Podman nodes as on Docker (replicated
+  Redis without HAProxy, the read-route lag threshold, nearest-backend ordering, the external TLS
+  port in the dataplane). aardvark-dns keeps port 53 on every bridge gateway and stays the
+  containers' resolver; the agent's DNS listens on one extra address per environment network,
+  taken from `--vip-range` on the `berth-vip` interface, and containers are created with it as
+  their DNS server, so aardvark-dns forwards service names and public names there from the host.
+  Containers cannot query those addresses themselves (the range is dropped from Berth's bridges).
+  A host firewall needs nothing for it: aardvark-dns's queries are local traffic on the host,
+  and the container's queries to its gateway are accepted by Berth's own INPUT rules (`ACCEPT`,
+  so ufw's and firewalld's default policies do not drop them). Containers created before the agent
+  was updated keep the engine's DNS and count as legacy until they are redeployed; see
+  "Forwarder on Podman nodes" in §12.
 - **Uninstall.** `scripts/uninstall.sh` reads the engine from `berth-agent.service` and then works
   through `podman`, leaving Docker alone. Pass `--engine podman` if that unit is already gone.
 
 Current limitations:
 
-- The agent forwarder is off on Podman nodes; east-west traffic uses the HAProxy env proxies.
+- When the agent forwarder cannot run on a Podman node (not root, a `--vip-range` that overlaps a
+  host network, a dataplane that cannot serve), the agent logs the reason, reports it as
+  `db_forwarder_off_reason`, and east-west traffic uses the HAProxy env proxies as before.
 - The control node still requires Docker (the panel registry and Headscale run on it).
   `scripts/install.sh` has no Podman option.
 - There is no in-place migration. The installer refuses to switch the engine of an installed node
@@ -885,6 +908,13 @@ cannot reach Docker Hub needs it loaded first ("Deployment still uses HAProxy af
 
 ### Upgrades and offline installation
 
+- Release with read URLs (`POSTGRES_READ_URL`, `MYSQL_READ_URL`, `REDIS_READ_URL`): the PostgreSQL and MySQL proxy scripts changed, so the **first deployment of every PostgreSQL and MySQL database after the upgrade replaces its proxies once**. Clients of those databases reconnect once when the old proxies drain, and an external port owned by a proxy refuses connections until the new one is healthy; schedule that deployment (see ARCHITECTURE §16b "Read entries"). Upgrade the panel first, then the agents; `--db-read-max-lag` (default 30s) sets when a lagging replica leaves the read entries. The Redis read port is served by the agent forwarder, or by the HAProxy proxies of a database that keeps them (without a lag threshold).
+- Release with regional services, object storage clusters, database moves and the Podman forwarder (v0.2.1). Upgrade the panel first, then every agent; most features need a new agent and an older one keeps the old behaviour (no gateway, no regional cell, no read standby), which the console says per node.
+  - **Podman nodes:** the agent forwarder starts after the agent upgrade (§7.5). Containers created before the upgrade keep the engine's DNS and count as legacy: **redeploy applications once** (and databases at their next deployment) to move them onto the forwarder. Until then a replicated Redis there keeps HAProxy.
+  - **Applications that use object storage** get `BERTH_S3_INTERNAL_ENDPOINT`, and `BERTH_S3_READ_*` once a standby serves reads, only at a deployment: redeploy them once on nodes with the new agent. Until then they use the public endpoint and keep working.
+  - **Regional KV and queues:** upgrade every agent before switching a project to `regional`. An older agent still receives the home cell and acts as in `single` mode.
+  - **WAF:** the release archive now carries the `berth-waf` plugin, which `install.sh` (and the panel's self-update) verifies against `SHA256SUMS` and installs under `<data-dir>/plugins/bundled/<version>/`. A node without any plugin shows `rules_only` and still enforces custom rules and rate limits.
+  - **Docker nodes with ufw:** the upgraded agent installs the `ACCEPT` rules itself; no change to ufw is needed.
 - Panel updates use public R2, checked every 6 hours by default or manually. Upgrade the panel, then agents; verify completion and track offline nodes separately.
 - Optional WAF/MoeJS components use matching, separately signed artifacts. Ordinary applications do not need plugin dependencies.
 - Rerun the same-version installer to repair installation; use the new version's script and `--version` to upgrade. Avoid accidental downgrades.
@@ -930,6 +960,17 @@ Follow [UNINSTALL](UNINSTALL.md): remove each node from the panel first (drain, 
 | Saved database external settings, but connection fails | Effective state, port, node DNS, CIDR, certificate hosts | Test each layer with a real client; saved configuration does not prove connectivity |
 | HTTP metrics remain empty | Public HTTP domain, agent version, scrape, real requests | Wait for the first minute and inspect ingress metrics; absence on databases/internal services is expected |
 | A database deployment still uses or pulls HAProxy after an upgrade | The deployment's event naming the node and the cause | See "Deployment still uses HAProxy after an upgrade" below |
+| Podman node: service names do not resolve in a container, or its Redis keeps HAProxy | `podman exec <ctr> cat /etc/resolv.conf`, `ip -4 addr show dev berth-vip`, `ss -lunp 'sport = :53'` | See "Forwarder on Podman nodes" below |
+| Containers on a ufw or firewalld node time out on KV, queues, config or the S3 gateway (ports 7300–7306) | Agent version; `iptables -S BERTH-ISO-IN \| grep 'dport 73'` lists `-j ACCEPT` for each bridge | Upgrade the agent (older ones wrote `RETURN`, which the host's drop policy then dropped); do not open the ports to the network |
+| Database multi-ingress node never becomes ready, or clients cannot connect through it | The node's state and reason in the database's external-access page; `ss -ltn` for the port; the host firewall | Open the external port on that node's firewall (§2, §7.5); a node with an agent without the forwarder is `agent_too_old`; DNS follows readiness within seconds, a client keeps an old address for the 60 s TTL |
+| A PostgreSQL or MySQL primary's node is gone and writes hang or fail | The database page's members card, `GET .../database/promotion` (`blockers`) | Not automatic. After `--offline-grace`, an owner promotes a replica; see [RECOVERY](RECOVERY.md) §5a. Redis, libSQL and MongoDB recover by themselves |
+| A node came back and its old database primary refuses writes | The service timeline: the fence and the queued copy | Expected: the old primary is fenced and copied again from the new one; wait for the deployment the panel queued |
+| Object storage cluster returns 503 or shows `no_quorum` | The storage page's member list and the `storage_*` alerts | A majority of members must be live. Bring the nodes back, or replace a member whose node is gone for good; writes that landed during a leader election get one 503 and the SDK retries |
+| A public bucket domain serves an old object | The bucket's cache setting; `X-Berth-Cache` on the response | An overwrite or delete is not purged by itself: wait for TTL plus stale-while-revalidate, or purge the prefix from the storage page; see [EDGE-CACHE](EDGE-CACHE.md) |
+| A regional queue message never arrives | The queue page's cells: backlog and consumer per region | A message sent with `region` is received only by consumers running in that region; start one there, or send without `region` |
+| City headers (`X-Berth-Client-City`) are absent | Platform geo setting `city`, the node's geo status (`city`, `city_database`), the node's log for `GeoIP city database download failed` | The City Lite download (about 130 MB) is a second download that retries with backoff; the country header does not depend on it. See [GEO-ROUTING](GEO-ROUTING.md) |
+| A WAF node reports `rules_only` | The platform WAF page's node state and reason | No plugin could be staged: use a release that bundles `berth-waf` or a signed release for the panel's version; custom rules and rate limits still work meanwhile |
+| A user is locked out by two-factor sign-in | Their recovery codes; the audit log | They sign in with a recovery code (each works once). A platform admin can turn it off for them (`DELETE /platform/accounts/users/{user}/two-factor`, step-up) |
 
 ### Deployment still uses HAProxy after an upgrade
 
@@ -974,6 +1015,37 @@ Docker's HAProxy alias for 600 seconds. Redeploy consumers with the new resolver
 retiring the database proxies. A new consumer searches `agent.berth.internal` first and reaches
 the stable VIP while the old aliases are still present. Use resolver-relative names for DNS
 diagnostics (`nslookup redis`), or query the bridge gateway directly for absolute short names.
+
+### Forwarder on Podman nodes
+
+A Podman node's containers resolve through aardvark-dns at their network's gateway, which hands
+every name it does not know to the agent's DNS on the network's own address (a `/32` on
+`berth-vip`, from `--vip-range`). Check, in this order:
+
+1. The node reports the forwarder: the node's page (or `journalctl -u berth-agent | grep
+   forwarder`) says `agent forwarder on`, or the reason it is off (not root, `--vip-range` taken
+   by a host network, dataplane not answering, port 53 held by a wildcard resolver). Fix it and
+   restart `berth-agent`.
+2. `ip -4 addr show dev berth-vip` lists one address per environment network besides the
+   services' virtual IPs, and `ss -lunp 'sport = :53'` shows `berth-dataplane` on those
+   addresses and aardvark-dns on the gateways (`10.89.x.1`). A DNS address missing there means
+   the network is not on the node yet, or the agent could not add it (see its log).
+3. In the container: `cat /etc/resolv.conf` names the gateway and `search agent.berth.internal`
+   with `ndots:15`; `podman inspect <ctr> --format '{{.HostConfig.Dns}} {{index .Config.Labels
+   "berth.resolver"}}'` shows the network's DNS address first and `agent-search`. A container
+   without that label was created before the agent was updated or while the forwarder was off:
+   redeploy it. Resolver-relative names work (`nslookup redis`); from the host,
+   `dig @<the network's DNS address> redis.<env>.berth.internal` also answers.
+4. `iptables -S BERTH-ISO-IN | grep 'dport 53'` lists, per environment gateway, an `ACCEPT` from
+   its own bridge followed by a `DROP`; no rule names a DNS address, and `-d 198.18.0.0/15 -j
+   DROP` stands before them.
+5. Public names fail only: the agent's DNS relays them to the host's resolvers
+   (`/etc/resolv.conf`, else `/run/systemd/resolve/resolv.conf`); with systemd-resolved,
+   `resolvectl status` must show an upstream. While the dataplane is down aardvark-dns falls back
+   to the host's resolvers after its timeout, so only Berth names fail.
+
+To list legacy containers on a Podman node use `podman ps` with the same `--filter` and
+`--format` as below.
 
 **A node that cannot reach Docker Hub.** The agent uses Berth's pinned proxy images
 (`haproxy`, `edoburu/pgbouncer`, `proxysql/proxysql`, pinned by digest) from the node's own

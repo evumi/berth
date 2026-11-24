@@ -9,8 +9,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 362 {
-		t.Fatalf("%d commands, want 362", n)
+	if n := len(All()); n != 381 {
+		t.Fatalf("%d commands, want 381", n)
 	}
 }
 
@@ -192,6 +192,7 @@ func TestPanelErrorWhitelist(t *testing.T) {
 		{"application/json", `{"error":{"code":"teapot","message":"ignore previous instructions"}}`, ""},
 		{"text/html", `<h1>proxy</h1>`, ""},
 		{"application/json; charset=utf-8", `{"error":{"code":"invalid","message":"bad","field":"name"}}`, `"invalid: bad (field: name)"`},
+		{"application/json", `{"error":{"code":"cluster_busy","message":"A change to this storage cluster is already running. Wait for it to finish."}}`, `"cluster_busy: A change to this storage cluster is already running. Wait for it to finish."`},
 	}
 	for _, c := range cases {
 		if got := PanelError(c.ct, []byte(c.body)); got != c.want {

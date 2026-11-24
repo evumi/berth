@@ -25,9 +25,12 @@ type Queue struct {
 	MaxAttempts       int
 	TimeoutSeconds    int
 	RetentionSeconds  int
-	CreatedBy         string
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// RouteToConsumers: in a regional project, a send without a region goes to the nearest cell that
+	// has a consumer when the sender's own cell has none (moves data across regions; default off).
+	RouteToConsumers bool
+	CreatedBy        string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 // SecretQueueKey is the platform secret (env_platform_secrets) whose 32 bytes, hex, seal the

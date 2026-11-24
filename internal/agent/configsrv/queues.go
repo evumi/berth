@@ -48,6 +48,13 @@ type qEntry struct {
 	redis *redisProbe
 	defs  map[string]qdef
 	sum   string // detects a change
+
+	// Regional Valkey (regional.go): backend, redis and replicaAcks above are this node's cell
+	// (own); cells are every cell the panel listed, in its order (empty: one Valkey). A send may
+	// name any listed region and nothing else.
+	cellRegion string
+	own        *qCell
+	cells      []*qCell
 }
 
 // ready reports whether the Valkey can be reached at all (it may not be running yet).
@@ -57,6 +64,11 @@ type qdef struct {
 	queues.Def
 	consumer string // push: service id
 	path     string
+	// route: a send without a region goes to the nearest cell that has a consumer when this
+	// node's cell has none (regional.go sendCell). consumerRegions are the cells that have one,
+	// as the panel last saw them.
+	route           bool
+	consumerRegions []string
 }
 
 func newQEntry(e *agentpb.EnvConfig) *qEntry {
@@ -68,12 +80,14 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 		password: q.GetPassword(), key: append([]byte(nil), q.GetMessageKey()...), secret: q.GetSigningSecret(),
 		queuesOn: q.GetQueuesEnabled(), alarms: q.GetAlarms(), perDay: int(q.GetMessagesPerDay()), replicaAcks: int(q.GetReplicaAcks()), defs: map[string]qdef{}}
 	out.redis = newRedisProbe(q.GetMembers(), q.GetProbe())
+	out.setCells(q)
 	out.resourceEnv = q.GetResourceEnvironmentId()
 	if out.resourceEnv == "" {
 		out.resourceEnv = out.env
 	}
 	var sum strings.Builder
 	fmt.Fprintf(&sum, "%s|%s|%x|%t|%t|%d|%d", out.backend, out.user, out.key[:4], out.queuesOn, out.alarms, out.perDay, out.replicaAcks)
+	out.sumCells(&sum)
 	for _, d := range q.GetQueues() {
 		def := queues.Def{Env: out.resourceEnv, Name: d.GetName(), Mode: d.GetMode(), BatchSize: int(d.GetMaxBatchSize()),
 			BatchWait: time.Duration(d.GetMaxBatchTimeoutSeconds()) * time.Second, Concurrency: int(d.GetConcurrency()),
@@ -84,7 +98,8 @@ func newQEntry(e *agentpb.EnvConfig) *qEntry {
 			def.Mode = d.GetMode()
 		}
 		def.Namespace = out.namespace
-		out.defs[d.GetName()] = qdef{Def: def, consumer: d.GetConsumerServiceId(), path: d.GetPath()}
+		out.defs[d.GetName()] = qdef{Def: def, consumer: d.GetConsumerServiceId(), path: d.GetPath(),
+			route: d.GetRouteToConsumers() && !def.IsAlarms(), consumerRegions: d.GetConsumerRegions()}
 		fmt.Fprintf(&sum, "|%s/%s/%s/%s/%d/%d/%d/%d/%d", d.GetName(), d.GetMode(), d.GetConsumerServiceId(), d.GetPath(),
 			d.GetMaxBatchSize(), d.GetMaxBatchTimeoutSeconds(), d.GetConcurrency(), d.GetMaxAttempts(), d.GetTimeoutSeconds())
 	}
@@ -119,6 +134,9 @@ func validateQueues(e *agentpb.EnvConfig) error {
 		return fmt.Errorf("config: environment %s: queues need the org and project", e.GetEnvId())
 	}
 	if err := validateMembers(e.GetEnvId(), "queues", q.GetMembers()); err != nil {
+		return err
+	}
+	if err := validateCells(e.GetEnvId(), q); err != nil {
 		return err
 	}
 	for _, d := range q.GetQueues() {
@@ -264,21 +282,35 @@ func (p *pool) drop(keep func(k string) bool) {
 	}
 }
 
-// envExec runs commands as an environment's user.
+// envExec runs commands as an environment's user in the Valkey cell of this node.
 type envExec struct {
 	s *Server
 	q *qEntry
 }
 
 func (x envExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
+	return cellExec{x.s, x.q, x.q.ownCell()}.Exec(ctx, cmds...)
+}
+
+// ReplicaAcks makes durable writes wait for the replicas of a Valkey with several members.
+func (x envExec) ReplicaAcks() int { return x.q.ownCell().replicaAcks }
+
+// cellExec runs commands as an environment's user in one Valkey cell.
+type cellExec struct {
+	s *Server
+	q *qEntry
+	c *qCell
+}
+
+func (x cellExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyReply, error) {
 	p := &x.s.vpool
-	backend := x.q.backend
+	backend := x.c.backend
 	var mt *masterTracker
-	if x.q.redis != nil {
+	if x.c.redis != nil {
 		// The pool is keyed by the resolved member, so after a demotion the next command dials
 		// the new master.
 		x.s.mu.RLock()
-		mt = x.s.trackers[qTrackerKey(x.q.env)]
+		mt = x.s.trackers[x.q.trackerKey(x.c)]
 		x.s.mu.RUnlock()
 		if mt == nil {
 			return nil, errNoMaster
@@ -320,7 +352,7 @@ func (x envExec) Exec(ctx context.Context, cmds ...[][]byte) ([]*agentpb.ValkeyR
 }
 
 // ReplicaAcks makes durable writes wait for the replicas of a Valkey with several members.
-func (x envExec) ReplicaAcks() int { return x.q.replicaAcks }
+func (x cellExec) ReplicaAcks() int { return x.c.replicaAcks }
 
 func (s *Server) dialValkey(ctx context.Context, addr string) (*valkey.Conn, error) {
 	if s.cfg.KVDial != nil {
@@ -472,30 +504,42 @@ func (s *Server) serveQueues(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	ex := envExec{s, q}
 	switch op {
 	case "messages":
-		var in queues.MessageInput
+		var in struct {
+			queues.MessageInput
+			Region string `json:"region"`
+			Spill  bool   `json:"spill"`
+		}
 		if !readJSON(w, r, maxQueueRequest, &in) {
 			return
 		}
-		m, ierr := queues.ParseMessage(in, nil, "")
+		if !s.knownRegion(w, q, in.Region) {
+			return
+		}
+		m, ierr := queues.ParseMessage(in.MessageInput, nil, "")
 		if ierr != nil {
 			inputErr(w, ierr)
 			return
 		}
-		res, err := s.publish(ctx, ex, q, d, []queues.Message{m})
+		res, meta, err := s.publishRegional(ctx, q, d, []queues.Message{m}, in.Region, in.Spill)
 		if err != nil {
 			engineErr(w, err)
 			return
 		}
+		res[0].Region, res[0].SpilledFrom = meta.region, meta.spilledFrom
 		writeQJSON(w, http.StatusCreated, res[0])
 	case "messages/batch":
 		var in struct {
 			Messages     []queues.MessageInput `json:"messages"`
 			DelaySeconds *float64              `json:"delay_seconds"`
+			Region       string                `json:"region"`
+			Spill        bool                  `json:"spill"`
 		}
 		if !readJSON(w, r, maxBatchRequest, &in) {
+			return
+		}
+		if !s.knownRegion(w, q, in.Region) {
 			return
 		}
 		if len(in.Messages) == 0 || len(in.Messages) > queues.MaxBatch {
@@ -511,26 +555,83 @@ func (s *Server) serveQueues(w http.ResponseWriter, r *http.Request) {
 			}
 			ms = append(ms, m)
 		}
-		res, err := s.publish(ctx, ex, q, d, ms)
+		res, meta, err := s.publishRegional(ctx, q, d, ms, in.Region, in.Spill)
 		if err != nil {
 			engineErr(w, err)
 			return
 		}
+		for i := range res {
+			res[i].Region, res[i].SpilledFrom = meta.region, meta.spilledFrom
+		}
 		writeQJSON(w, http.StatusCreated, map[string]any{"items": res})
 	case "messages/pull":
-		s.pull(ctx, w, r, ex, q, d)
+		s.pull(ctx, w, r, q, d)
 	case "messages/ack":
-		s.ack(ctx, w, r, ex, q, d)
+		s.ack(ctx, w, r, q, d)
 	}
 }
 
 type sent struct {
 	ID           string `json:"id"`
 	Deduplicated bool   `json:"deduplicated"`
+	// Region is the cell the message was stored in and SpilledFrom the cell it should have gone
+	// to when spill sent it elsewhere (a regional project only).
+	Region      string `json:"region,omitempty"`
+	SpilledFrom string `json:"spilled_from,omitempty"`
+}
+
+// knownRegion answers 400 and reports false when region is not one of the regions the panel
+// listed for this environment ("" is the node's own cell).
+func (s *Server) knownRegion(w http.ResponseWriter, q *qEntry, region string) bool {
+	if q.cellFor(region) != nil {
+		return true
+	}
+	if len(q.cells) == 0 {
+		kvErr(w, http.StatusBadRequest, "invalid_region", "this project's KV store is not regional: leave region out")
+		return false
+	}
+	kvErr(w, http.StatusBadRequest, "invalid_region", "region is not one of this project's regions: "+strings.Join(q.regions(), ", "))
+	return false
+}
+
+type sendMeta struct{ region, spilledFrom string }
+
+// publishRegional stores messages in the cell region names ("": the node's own cell, or the
+// nearest cell with a consumer when the queue routes to consumers: sendCell). With spill
+// and no region named, a send whose own cell cannot take it goes to the next cell in the
+// panel's order: it is the sender's explicit permission to leave the region, and it is not
+// duplicate-safe on its own (durability_unknown may have stored the first copy), which an
+// at-least-once consumer already has to cope with. Quota and a full Valkey are the cell's
+// answers and are never retried elsewhere.
+func (s *Server) publishRegional(ctx context.Context, q *qEntry, d qdef, ms []queues.Message, region string, spill bool) ([]sent, sendMeta, error) {
+	cell := q.cellFor(region)
+	if region == "" {
+		cell = q.sendCell(d)
+	}
+	meta := sendMeta{}
+	if len(q.cells) > 0 {
+		meta.region = cell.region
+	}
+	res, err := s.publish(ctx, cellExec{s, q, cell}, q, d, ms)
+	if err == nil || !spill || region != "" || len(q.cells) < 2 || errors.Is(err, queues.ErrQuota) || errors.Is(err, queues.ErrFull) {
+		return res, meta, err
+	}
+	for _, c := range q.cells {
+		if c.region == cell.region {
+			continue
+		}
+		res2, err2 := s.publish(ctx, cellExec{s, q, c}, q, d, ms)
+		if err2 != nil {
+			continue
+		}
+		s.cfg.Log.Warn("queue send spilled to another cell", "environment", q.env, "queue", d.Name, "from", cell.region, "to", c.region)
+		return res2, sendMeta{region: c.region, spilledFrom: cell.region}, nil
+	}
+	return nil, meta, err
 }
 
 // publish seals and stores messages, one script call each in one pipeline.
-func (s *Server) publish(ctx context.Context, ex envExec, q *qEntry, d qdef, ms []queues.Message) ([]sent, error) {
+func (s *Server) publish(ctx context.Context, ex queues.Execer, q *qEntry, d qdef, ms []queues.Message) ([]sent, error) {
 	now := s.cfg.Now()
 	messages := make([]queues.New, 0, len(ms))
 	for _, m := range ms {
@@ -562,13 +663,23 @@ type pulledMessage struct {
 	TimestampMS int64           `json:"timestamp_ms"`
 }
 
-func (s *Server) pull(ctx context.Context, w http.ResponseWriter, r *http.Request, ex envExec, q *qEntry, d qdef) {
+func (s *Server) pull(ctx context.Context, w http.ResponseWriter, r *http.Request, q *qEntry, d qdef) {
 	var in struct {
 		BatchSize           *int   `json:"batch_size"`
 		VisibilityTimeoutMS *int64 `json:"visibility_timeout_ms"`
+		Region              string `json:"region"`
 	}
 	if !readJSON(w, r, 4096, &in) {
 		return
+	}
+	if !s.knownRegion(w, q, in.Region) {
+		return
+	}
+	cell := q.cellFor(in.Region)
+	// A lease taken in another cell says so, so the ack finds its way back to that cell.
+	leaseRegion := ""
+	if cell.region != q.cellRegion {
+		leaseRegion = cell.region
 	}
 	if d.Mode != queues.ModePull {
 		kvErr(w, http.StatusConflict, "conflict", "this queue delivers by push; only pull queues can be pulled")
@@ -590,18 +701,19 @@ func (s *Server) pull(ctx context.Context, w http.ResponseWriter, r *http.Reques
 		}
 		vis = v
 	}
-	cl, err := queues.Claim(ctx, ex, d.Def, s.cfg.Now(), n, vis, 0, 0, s.cfg.NodeID)
+	cl, err := queues.Claim(ctx, cellExec{s, q, cell}, d.Def, s.cfg.Now(), n, vis, 0, 0, s.cfg.NodeID)
 	if err != nil {
 		engineErr(w, err)
 		return
 	}
+	s.markPulled(ctx, q, d, cell)
 	out := make([]pulledMessage, 0, len(cl))
 	for _, c := range cl {
 		p, err := queues.Open(q.key, q.aad(d.Name, c.ID), c.Sealed)
 		if err != nil {
 			continue // a payload that does not open (another key): it expires to the DLQ
 		}
-		out = append(out, pulledMessage{ID: c.ID, LeaseID: c.Lease(), Body: queues.Body(p), ContentType: p.ContentType,
+		out = append(out, pulledMessage{ID: c.ID, LeaseID: prefixLease(leaseRegion, c.Lease()), Body: queues.Body(p), ContentType: p.ContentType,
 			Attempts: c.Attempt, TimestampMS: c.Published.UnixMilli()})
 	}
 	writeQJSON(w, http.StatusOK, map[string]any{"messages": out})
@@ -623,7 +735,7 @@ func (l *leaseRef) UnmarshalJSON(b []byte) error {
 	return json.Unmarshal(b, (*plain)(l))
 }
 
-func (s *Server) ack(ctx context.Context, w http.ResponseWriter, r *http.Request, ex envExec, q *qEntry, d qdef) {
+func (s *Server) ack(ctx context.Context, w http.ResponseWriter, r *http.Request, q *qEntry, d qdef) {
 	var in struct {
 		Acks    []leaseRef `json:"acks"`
 		Retries []leaseRef `json:"retries"`
@@ -635,18 +747,41 @@ func (s *Server) ack(ctx context.Context, w http.ResponseWriter, r *http.Request
 		kvErr(w, http.StatusBadRequest, "bad_request", "at most 100 acks and 100 retries")
 		return
 	}
-	var acks []string
+	// Leases are grouped by the cell they were taken in (see pull).
+	type group struct {
+		cell    *qCell
+		acks    []string
+		retries map[time.Duration][]string
+	}
+	groups := map[string]*group{}
+	groupOf := func(field, lease string) (*group, string, bool) {
+		region, bare := regionOfLease(lease)
+		cell := q.cellFor(region)
+		if cell == nil {
+			kvErr(w, http.StatusBadRequest, "bad_request", field+": the lease is from a region this project does not have")
+			return nil, "", false
+		}
+		if _, _, ok := queues.ParseLease(bare); !ok {
+			kvErr(w, http.StatusBadRequest, "bad_request", field+": not a lease_id")
+			return nil, "", false
+		}
+		g := groups[cell.region]
+		if g == nil {
+			g = &group{cell: cell, retries: map[time.Duration][]string{}}
+			groups[cell.region] = g
+		}
+		return g, bare, true
+	}
 	for _, a := range in.Acks {
-		if _, _, ok := queues.ParseLease(a.LeaseID); !ok {
-			kvErr(w, http.StatusBadRequest, "bad_request", "acks: not a lease_id")
+		g, bare, ok := groupOf("acks", a.LeaseID)
+		if !ok {
 			return
 		}
-		acks = append(acks, a.LeaseID)
+		g.acks = append(g.acks, bare)
 	}
-	groups := map[time.Duration][]string{}
 	for _, rt := range in.Retries {
-		if _, _, ok := queues.ParseLease(rt.LeaseID); !ok {
-			kvErr(w, http.StatusBadRequest, "bad_request", "retries: not a lease_id")
+		g, bare, ok := groupOf("retries", rt.LeaseID)
+		if !ok {
 			return
 		}
 		delay := time.Duration(-1)
@@ -658,7 +793,7 @@ func (s *Server) ack(ctx context.Context, w http.ResponseWriter, r *http.Request
 			}
 			delay = dd
 		}
-		groups[delay] = append(groups[delay], rt.LeaseID)
+		g.retries[delay] = append(g.retries[delay], bare)
 	}
 	now := s.cfg.Now()
 	res := struct {
@@ -666,20 +801,23 @@ func (s *Server) ack(ctx context.Context, w http.ResponseWriter, r *http.Request
 		Retried int `json:"retried"`
 		Dead    int `json:"dead"`
 	}{}
-	n, err := queues.Ack(ctx, ex, d.Def, now, queues.Outcome{Result: "ack", Node: s.cfg.NodeID}, acks...)
-	if err != nil {
-		engineErr(w, err)
-		return
-	}
-	res.Acked = n
-	for delay, ids := range groups {
-		rn, dn, err := queues.Fail(ctx, ex, d.Def, now, queues.Outcome{Result: "retry", Node: s.cfg.NodeID}, delay, ids...)
+	for _, g := range groups {
+		ex := cellExec{s, q, g.cell}
+		n, err := queues.Ack(ctx, ex, d.Def, now, queues.Outcome{Result: "ack", Node: s.cfg.NodeID}, g.acks...)
 		if err != nil {
 			engineErr(w, err)
 			return
 		}
-		res.Retried += rn
-		res.Dead += dn
+		res.Acked += n
+		for delay, ids := range g.retries {
+			rn, dn, err := queues.Fail(ctx, ex, d.Def, now, queues.Outcome{Result: "retry", Node: s.cfg.NodeID}, delay, ids...)
+			if err != nil {
+				engineErr(w, err)
+				return
+			}
+			res.Retried += rn
+			res.Dead += dn
+		}
 	}
 	writeQJSON(w, http.StatusOK, res)
 }
@@ -704,7 +842,7 @@ func (s *Server) serveAlarms(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	ex := envExec{s, q}
+	ex := s.execFor(q, true) // one alarm per key needs one store: the home cell, from every region
 	d := queues.AlarmDef(q.resourceEnv, queues.DefaultTimeout)
 	d.Namespace = q.namespace
 	switch r.Method {

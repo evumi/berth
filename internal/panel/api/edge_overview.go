@@ -122,6 +122,8 @@ type edgeOverviewGeo struct {
 	Revision   string     `json:"revision"`
 	Error      string     `json:"error,omitempty"`
 	Bytes      int64      `json:"bytes"`
+	Database   string     `json:"database,omitempty"` // the monthly release served ("dbip-city-lite-2026-12")
+	City       bool       `json:"city,omitempty"`
 	LoadedAt   *time.Time `json:"loaded_at"`
 	AgeSeconds *int64     `json:"age_seconds"`
 }
@@ -201,7 +203,7 @@ func assembleEdgeOverview(nodes []core.Node, agents EdgeOverviewAgents, cache *e
 			row.WAF = &edgeOverviewWAF{State: s.State, Version: s.Version, Error: s.Error, Blocked: s.Blocked, Blocked24h: s.Blocked24h, Profiles: s.Profiles, DroppedProfiles: len(s.DroppedProfiles)}
 		}
 		if s, ok := geoByNode[n.ID]; ok {
-			g := &edgeOverviewGeo{State: s.State, Version: s.Version, Revision: s.Revision, Error: s.Error, Bytes: s.Bytes}
+			g := &edgeOverviewGeo{State: s.State, Version: s.Version, Revision: s.Revision, Error: s.Error, Bytes: s.Bytes, Database: s.Database, City: s.City}
 			if s.State == "ready" {
 				if raw, ok := agents.GeoStatus(n.ID); ok {
 					var rep struct {

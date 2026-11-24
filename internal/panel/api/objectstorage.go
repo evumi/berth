@@ -24,6 +24,8 @@ type ObjectStorage interface {
 	CreateBucket(context.Context, string, string, string, objectstorage.BucketInput, string) (*objectstorage.Bucket, error)
 	PatchBucketSettings(context.Context, string, string, string, string, *bool, *[]objectstorage.CORSRule, string) (*objectstorage.Bucket, error)
 	ResolveBucket(context.Context, string, string, string, string) (*objectstorage.Bucket, error)
+	BucketCache(ctx context.Context, org, project, env, bucket string) (core.StorageBucketCache, error)
+	SetBucketCache(ctx context.Context, org, project, env, bucket string, c core.StorageBucketCache) (*objectstorage.Bucket, error)
 	ListObjects(context.Context, string, string, string, string, string, string, int) (*objectstorage.ObjectPage, error)
 	Upload(context.Context, string, string, string, string, objectstorage.Object, io.Reader, bool) error
 	OpenObject(context.Context, string, string, string, string, string) (objectstorage.Object, io.ReadCloser, error)
@@ -34,7 +36,16 @@ type ObjectStorage interface {
 	AddReplica(context.Context, string, string, string, objectstorage.ReplicaInput, string) (*objectstorage.Replica, error)
 	SyncNow(context.Context, string, string, string, string) error
 	RemoveReplica(context.Context, string, string, string, string, bool) error
-	SetStandbys(context.Context, string, string, []string, string) (*objectstorage.View, error)
+	SetStandbysRead(ctx context.Context, org, project string, nodes []string, read *[]string, by string) (*objectstorage.View, error)
+	SetCluster(ctx context.Context, org, project string, in objectstorage.ClusterInput, by string) (*objectstorage.View, error)
+	RemoveMember(ctx context.Context, org, project, member, by string) (*objectstorage.View, error)
+	ReplaceMember(ctx context.Context, org, project, member, node, by string) (*objectstorage.View, error)
+	RepairCluster(ctx context.Context, org, project, by string) (*objectstorage.View, error)
+	// Migrating single-node storage into a cluster and the archive that leaves behind.
+	Migrate(ctx context.Context, org, project string, in objectstorage.ClusterInput, by string) (*objectstorage.View, error)
+	CancelMigration(ctx context.Context, org, project, by string) (*objectstorage.View, error)
+	RollbackArchive(ctx context.Context, org, project, confirm, by string) (*objectstorage.View, error)
+	DeleteArchive(ctx context.Context, org, project, confirm, by string) (*objectstorage.View, error)
 }
 
 func (s *server) storageRoutes(r chi.Router) {
@@ -44,6 +55,11 @@ func (s *server) storageRoutes(r chi.Router) {
 	r.With(member).Put(base, s.putStorage)
 	r.With(member).Post(base+"/buckets", s.createStorageBucket)
 	r.With(member).Patch(base+"/buckets/{bucket}", s.patchStorageBucket)
+	// CDN: the cache setting of a public bucket's download domains, and the purge of what the
+	// ingress nodes cached for them (docs/EDGE-CACHE.md "Storage hosts").
+	r.Get(base+"/buckets/{bucket}/cache", s.getStorageBucketCache)
+	r.With(member).Put(base+"/buckets/{bucket}/cache", s.putStorageBucketCache)
+	r.With(member).Post(base+"/buckets/{bucket}/cache/purge", s.purgeStorageBucketCache)
 	r.Get(base+"/buckets/{bucket}/objects", s.listStorageObjects)
 	r.With(member).Put(base+"/buckets/{bucket}/objects/content", s.uploadStorageObject)
 	r.With(member).Get(base+"/buckets/{bucket}/objects/content", s.downloadStorageObject)
@@ -62,6 +78,19 @@ func (s *server) storageRoutes(r chi.Router) {
 	r.With(member).Put(base+"/endpoint", s.setStorageEndpoint)
 	// Standbys add services on other nodes and restart the primary: owners decide.
 	r.With(s.mw.RequireRole(core.RoleOwner)).Put(base+"/standbys", s.putStorageStandbys)
+	// A storage cluster (docs/proposals/multi-node-object-storage.md): members and operations are
+	// project work like the rest of storage, so members decide. Every call is audited without keys.
+	r.With(member).Put(base+"/cluster", s.putStorageCluster)
+	r.With(member).Post(base+"/cluster/members/{member}/remove", s.removeStorageClusterMember)
+	r.With(member).Post(base+"/cluster/members/{member}/replace", s.replaceStorageClusterMember)
+	r.With(member).Post(base+"/cluster/repair", s.repairStorageCluster)
+	// Moving single-node storage into a cluster restarts the bound applications and ends their
+	// signed URLs, and the archive it leaves holds the old data: owners decide.
+	owner := s.mw.RequireRole(core.RoleOwner)
+	r.With(owner).Post(base+"/cluster/migrate", s.migrateStorage)
+	r.With(owner).Post(base+"/cluster/migrate/cancel", s.cancelStorageMigration)
+	r.With(owner).Post(base+"/archive/rollback", s.rollbackStorageArchive)
+	r.With(owner).Delete(base+"/archive", s.deleteStorageArchive)
 }
 func (s *server) storageScope(w http.ResponseWriter, r *http.Request) (org, project, env string, ok bool) {
 	org = s.org(r).OrgID()
@@ -512,6 +541,8 @@ func (s *server) putStorageStandbys(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		Nodes *[]string `json:"nodes"`
+		// ReadNodes are the standby nodes that serve reads; absent leaves every role as it is.
+		ReadNodes *[]string `json:"read_nodes"`
 	}
 	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
@@ -521,9 +552,172 @@ func (s *server) putStorageStandbys(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("nodes", "nodes is required"))
 		return
 	}
-	v, err := s.d.ObjectStorage.SetStandbys(r.Context(), o, p, *in.Nodes, s.user(r).ID)
+	v, err := s.d.ObjectStorage.SetStandbysRead(r.Context(), o, p, *in.Nodes, in.ReadNodes, s.user(r).ID)
 	if err == nil {
-		s.storageAudit(r, "standbys", map[string]any{"nodes": *in.Nodes})
+		meta := map[string]any{"nodes": *in.Nodes}
+		if in.ReadNodes != nil {
+			meta["read_nodes"] = *in.ReadNodes
+		}
+		s.storageAudit(r, "standbys", meta)
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) putStorageCluster(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Nodes        *[]string `json:"nodes"`
+		Replicas     int       `json:"replicas"`
+		AllowStretch bool      `json:"allow_stretch"`
+	}
+	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if in.Nodes == nil {
+		s.writeError(w, r, invalid("nodes", "nodes is required"))
+		return
+	}
+	v, err := s.d.ObjectStorage.SetCluster(r.Context(), o, p, objectstorage.ClusterInput{Nodes: *in.Nodes, Replicas: in.Replicas, AllowStretch: in.AllowStretch}, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "cluster", map[string]any{"nodes": *in.Nodes, "replicas": in.Replicas, "allow_stretch": in.AllowStretch})
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) removeStorageClusterMember(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	member := chi.URLParam(r, "member")
+	v, err := s.d.ObjectStorage.RemoveMember(r.Context(), o, p, member, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "cluster.remove", map[string]any{"member": member})
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) replaceStorageClusterMember(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		NodeID string `json:"node_id"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(w, r, &in, defaultBodyLimit); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	member := chi.URLParam(r, "member")
+	v, err := s.d.ObjectStorage.ReplaceMember(r.Context(), o, p, member, in.NodeID, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "cluster.replace", map[string]any{"member": member, "node_id": in.NodeID})
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) repairStorageCluster(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	v, err := s.d.ObjectStorage.RepairCluster(r.Context(), o, p, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "cluster.repair", nil)
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+// migrateStorage starts the migration of single-node storage into a cluster, or retries one that
+// failed (then the body may be empty).
+func (s *server) migrateStorage(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Nodes        []string `json:"nodes"`
+		Replicas     int      `json:"replicas"`
+		AllowStretch bool     `json:"allow_stretch"`
+	}
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	v, err := s.d.ObjectStorage.Migrate(r.Context(), o, p, objectstorage.ClusterInput{Nodes: in.Nodes, Replicas: in.Replicas, AllowStretch: in.AllowStretch}, s.user(r).ID)
+	if err == nil {
+		if len(in.Nodes) == 0 {
+			s.storageAudit(r, "migrate.retry", nil)
+		} else {
+			s.storageAudit(r, "migrate", map[string]any{"nodes": in.Nodes, "replicas": in.Replicas, "allow_stretch": in.AllowStretch})
+		}
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) cancelStorageMigration(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	v, err := s.d.ObjectStorage.CancelMigration(r.Context(), o, p, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "migrate.cancel", nil)
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+// confirmation reads the typed project name from the body (or ?confirm=, for a DELETE).
+func confirmation(w http.ResponseWriter, r *http.Request) (string, error) {
+	var in struct {
+		Confirm string `json:"confirm"`
+	}
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		return "", err
+	}
+	if in.Confirm == "" {
+		in.Confirm = r.URL.Query().Get("confirm")
+	}
+	return in.Confirm, nil
+}
+
+func (s *server) rollbackStorageArchive(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	confirm, err := confirmation(w, r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	v, err := s.d.ObjectStorage.RollbackArchive(r.Context(), o, p, confirm, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "archive.rollback", nil)
+	}
+	s.storageResult(w, r, 200, v, err)
+}
+
+func (s *server) deleteStorageArchive(w http.ResponseWriter, r *http.Request) {
+	o, p, _, ok := s.storageScope(w, r)
+	if !ok {
+		return
+	}
+	confirm, err := confirmation(w, r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	v, err := s.d.ObjectStorage.DeleteArchive(r.Context(), o, p, confirm, s.user(r).ID)
+	if err == nil {
+		s.storageAudit(r, "archive.delete", nil)
 	}
 	s.storageResult(w, r, 200, v, err)
 }

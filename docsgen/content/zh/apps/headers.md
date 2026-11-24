@@ -29,6 +29,7 @@ Berth 在四个地方读写 `X-Berth-*` 头。边缘会删掉客户端发来的�
 | `UPSTREAM_ERROR` | 502 | 应用没有响应 |
 | `UPSTREAM_TIMEOUT` | 504 | 应用响应超时 |
 | `WAF_BLOCKED` | 403 | 请求被防火墙拦截 |
+| `WAF_RATE_LIMITED` | 429 | 请求被防火墙的限速规则拒绝，`Retry-After` 给出重试时间 |
 | `WAF_UNAVAILABLE` | 503 | 要求的防火墙检查暂不可用 |
 | `REQUEST_RULES_UNAVAILABLE` | 503 | 要求的请求规则暂不可用 |
 
@@ -51,12 +52,15 @@ Berth 在四个地方读写 `X-Berth-*` 头。边缘会删掉客户端发来的�
 | `X-Berth-Request-Id` | 请求 ID，即 `X-Berth-Id` 的最后一段 | 经过边缘时总是有 |
 | `X-Berth-Client-IP` | 访客的 IP 地址 | 边缘能确定时 |
 | `X-Berth-Client-Country` | 两位国家代码，如 `SG` | 能确定时 |
+| `X-Berth-Client-City`、`X-Berth-Client-Region` | 访客所在城市和一级行政区，UTF-8 百分号编码（`Z%C3%BCrich`） | 平台管理员开启城市级请求头且位置已知时 |
+| `X-Berth-Client-Latitude`、`X-Berth-Client-Longitude` | 十进制度数，最多 4 位小数 | 同上，成对出现或都不出现 |
 | `X-Berth-User` | 已登录访客的邮箱 | 仅在项目开启后 |
 
 - 国家来自经过验证的 Cloudflare 请求或节点的 GeoIP 库。未知时这个头不会出现，不会是空值或 `XX`；客户端 IP 同理。
+- 城市、地区和坐标默认关闭。它们只是城市级估算：移动网络常被定位到运营商所在城市，VPN 用户定位到出口，坐标是城市中心。名称需要自行解码（`decodeURIComponent`）。数据来自 DB-IP City Lite（CC BY 4.0），向访客展示时请标注 DB-IP。
 - `X-Berth-User` 用于启用了 Berth 登录保护的域名（项目设置的“保护”），并且开启了“把登录用户的邮箱传给应用”（API 中的 `protection.forward_user`）。通过分享链接进入的访客没有 `X-Berth-User`。
 - 只有请求经过 Berth 时，这些头才可信。直接连到容器的请求不带它们。
-- 响应的 `Vary` 列出 `X-Berth-Client-IP` 或 `X-Berth-Client-Country` 时，边缘不会缓存它，并标记为 `private`。如果你用这些头做个性化，请带上对应的 `Vary` 或 `Cache-Control: no-store`，避免共享缓存把响应给到其他访客。
+- 响应的 `Vary` 列出 `X-Berth-Client-IP` 或 `X-Berth-Client-Country` 时，边缘不会缓存它，并标记为 `private`；列出城市类头（`X-Berth-Client-City`、`-Region`、`-Latitude`、`-Longitude`）的响应同样如此。如果你用这些头做个性化，请带上对应的 `Vary` 或 `Cache-Control: no-store`，避免共享缓存把响应给到其他访客。
 
 ```js
 // Node.js

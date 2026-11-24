@@ -191,3 +191,56 @@ func queueCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testin
 		},
 	}
 }
+
+// route_to_consumers is off by default, survives create, update and the copy a preview gets, and
+// another organization can neither read nor change it.
+func TestQueueRouteToConsumers(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "alpha", 1)
+	other := buildGraph(t, db, "beta", 2)
+	os := db.Org(g.org.ID)
+
+	plain := testQueue(g.prod.ID, "plain", "")
+	must(t, os.CreateQueue(ctx, plain, 0))
+	routed := testQueue(g.prod.ID, "routed", "")
+	routed.RouteToConsumers = true
+	must(t, os.CreateQueue(ctx, routed, 0))
+	for name, want := range map[string]bool{"plain": false, "routed": true} {
+		got, err := os.Queue(ctx, g.prod.ID, name)
+		must(t, err)
+		if got.RouteToConsumers != want {
+			t.Fatalf("%s: route_to_consumers %v, want %v", name, got.RouteToConsumers, want)
+		}
+	}
+	upd := *plain
+	upd.RouteToConsumers = true
+	must(t, os.UpdateQueue(ctx, &upd))
+	if got, _ := os.Queue(ctx, g.prod.ID, "plain"); !got.RouteToConsumers {
+		t.Fatal("update did not store the setting")
+	}
+	upd.RouteToConsumers = false
+	must(t, os.UpdateQueue(ctx, &upd))
+	if got, _ := os.Queue(ctx, g.prod.ID, "plain"); got.RouteToConsumers {
+		t.Fatal("update did not clear the setting")
+	}
+	if _, err := os.CopyQueues(ctx, g.prod.ID, g.preview.ID, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Queue(ctx, g.preview.ID, "routed"); err != nil || !got.RouteToConsumers {
+		t.Fatalf("copied: %+v %v", got, err)
+	}
+	// Another org: not found, and its update of the same ids changes nothing.
+	oo := db.Org(other.org.ID)
+	if _, err := oo.Queue(ctx, g.prod.ID, "routed"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("another org reads it: %v", err)
+	}
+	steal := *routed
+	steal.RouteToConsumers = false
+	if err := oo.UpdateQueue(ctx, &steal); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("another org updates it: %v", err)
+	}
+	if got, _ := os.Queue(ctx, g.prod.ID, "routed"); !got.RouteToConsumers {
+		t.Fatal("another org changed the setting")
+	}
+}

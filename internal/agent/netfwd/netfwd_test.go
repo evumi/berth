@@ -21,6 +21,7 @@ import (
 type fakeRedis struct {
 	ln       net.Listener
 	role     atomic.Value // string
+	link     atomic.Value // string: a replica's replication link state in ROLE ("connected")
 	pass     string
 	mu       sync.Mutex
 	clients  map[net.Conn]bool
@@ -35,6 +36,7 @@ func newFakeRedis(t *testing.T, role, pass string) *fakeRedis {
 	}
 	f := &fakeRedis{ln: ln, pass: pass, clients: map[net.Conn]bool{}}
 	f.role.Store(role)
+	f.link.Store("connected")
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -97,7 +99,12 @@ func (f *fakeRedis) serve(c net.Conn) {
 			out = "-NOAUTH Authentication required.\r\n"
 		case cmd == "ROLE":
 			role := f.role.Load().(string)
-			out = fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n*0\r\n", len(role), role)
+			if role == "master" {
+				out = fmt.Sprintf("*3\r\n$%d\r\n%s\r\n:0\r\n*0\r\n", len(role), role)
+			} else {
+				link := f.link.Load().(string)
+				out = fmt.Sprintf("*5\r\n$%d\r\n%s\r\n$9\r\n127.0.0.1\r\n:6379\r\n$%d\r\n%s\r\n:0\r\n", len(role), role, len(link), link)
+			}
 		case cmd == "PING":
 			out = "+PONG\r\n"
 		case cmd == "ECHO" && len(args) == 2:

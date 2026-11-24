@@ -65,6 +65,9 @@ const pgbouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 // pgbouncerConfigFile must match the config databases.pgbouncerTemplate writes.
 const pgbouncerConfigFile = "/etc/pgbouncer/pgbouncer.ini"
 
+// proxysqlConfigFile must match the config databases.proxysqlScript writes.
+const proxysqlConfigFile = "/etc/proxysql.cnf"
+
 const maxOutput = 64 << 10
 
 // maxRotatePayload bounds external_tls_rotate's Position (a JSON-encoded file list; see
@@ -148,6 +151,12 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 		}
 	case "proxy_runtime":
 		return r.proxyRuntime(ctx, ins), nil
+	case "proxy_read":
+		res, err := proxyRead(ctx, q, env, func(ctx context.Context, s step) ([]byte, error) { return r.exec(ctx, q.GetContainerId(), s) })
+		if err != nil {
+			return nil, fmt.Errorf("%s proxy_read: %w", q.GetKind(), err)
+		}
+		return res, nil
 	case "external_tls_config":
 		return &agentpb.DatabaseControlResult{Position: r.externalTLSFingerprint(ctx, q.GetContainerId(), q.GetKind(), env)}, nil
 	case "external_tls_rotate":
@@ -294,7 +303,10 @@ func psql(env map[string]string, sql string, timeout time.Duration, vars ...stri
 const pgStatusSQL = `SELECT pg_is_in_recovery()::int,
 	COALESCE((SELECT status FROM pg_stat_wal_receiver LIMIT 1), ''),
 	COALESCE(pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()), 0)::bigint,
-	CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_last_wal_replay_lsn()::text, '') ELSE pg_current_wal_lsn()::text END;
+	CASE WHEN pg_last_wal_receive_lsn() IS NOT DISTINCT FROM pg_last_wal_replay_lsn() THEN 0
+		ELSE COALESCE(EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp()), 0)::bigint END,
+	CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_last_wal_replay_lsn()::text, '') ELSE pg_current_wal_lsn()::text END,
+	COALESCE((SELECT sender_host FROM pg_stat_wal_receiver WHERE status = 'streaming' LIMIT 1), '');
 `
 
 func planPostgres(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
@@ -364,6 +376,19 @@ CHECKPOINT;
 	case "promote":
 		sql := "SELECT CASE WHEN pg_is_in_recovery() THEN pg_promote(true, 60) ELSE true END;\n" + pgStatusSQL
 		return &op{steps: []step{psql(env, sql, 75*time.Second)}, parse: lastLine(parsePgStatus)}, nil
+	case "mark_promoted":
+		// The member was promoted in place: a restart of this container starts it as the primary
+		// (the panel's Postgres member script), without recreating it. The token is the
+		// container's own; it travels on stdin, never in argv.
+		token := env[core.DBStartTokenEnv]
+		if token == "" {
+			return nil, errors.New("the container has no start token")
+		}
+		dir := env["PGDATA"]
+		if dir == "" {
+			dir = "/var/lib/postgresql/data"
+		}
+		return &op{steps: []step{{argv: []string{"dd", "of=" + path.Join(dir, core.PostgresPromotedName), "status=none"}, stdin: token + "\n", timeout: 5 * time.Second}}}, nil
 	case "follow":
 		if err := needTarget(q); err != nil {
 			return nil, err
@@ -412,12 +437,23 @@ DROP ROLE IF EXISTS :"name";
 
 func parsePgStatus(out []byte) (*agentpb.DatabaseControlResult, error) {
 	f := strings.Split(strings.TrimSpace(string(out)), "|")
+	// role | receiver status | bytes received but not replayed | replay delay in seconds | position
+	// | upstream (a status of an agent before the delay column has four fields, without it).
+	var secs int64
+	upstream := ""
+	if len(f) == 6 {
+		upstream, f = f[5], f[:5]
+	}
+	if len(f) == 5 {
+		secs, _ = strconv.ParseInt(f[3], 10, 64)
+		f = append(f[:3], f[4])
+	}
 	if len(f) != 4 {
 		return nil, errors.New("unexpected status output")
 	}
 	lag, _ := strconv.ParseInt(f[2], 10, 64)
 	if f[0] == "1" {
-		return &agentpb.DatabaseControlResult{Role: "replica", Ready: f[1] == "streaming", Lag: lag, Position: f[3]}, nil
+		return &agentpb.DatabaseControlResult{Role: "replica", Ready: f[1] == "streaming", Lag: lag, LagSeconds: secs, Position: f[3], Upstream: upstream}, nil
 	}
 	return &agentpb.DatabaseControlResult{Role: "primary", Ready: true, Position: f[3]}, nil
 }
@@ -561,10 +597,34 @@ func planMySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	case "fence":
 		// After ProxySQL drained the member: no client can write any more, and the returned
 		// GTID set is everything the new primary must apply before it takes writes.
+		// The in-place mark goes first: if this fails half way, a restart then comes up
+		// read-only (the panel reopens it) instead of writable beside the new primary.
 		sql := "SET PERSIST super_read_only = ON;\nSET PERSIST read_only = ON;\n" + mysqlStatusSQL
-		return &op{steps: []step{mysqlRoot(env, sql, 30*time.Second)}, parse: parseMySQLStatus}, nil
+		return &op{steps: []step{mysqlClearPromoted(), mysqlRoot(env, sql, 30*time.Second)}, parse: parseMySQLStatus}, nil
+	case "mark_promoted":
+		// The member was promoted in place: a restart of this container starts it writable
+		// (the panel's MySQL member script), without recreating it.
+		token := env[core.DBStartTokenEnv]
+		if token == "" {
+			return nil, errors.New("the container has no start token")
+		}
+		return &op{steps: []step{{argv: []string{"dd", "of=" + core.MySQLPromotedFile, "status=none"}, stdin: token + "\n", timeout: 5 * time.Second}}}, nil
 	case "promote":
 		var steps []step
+		if strings.TrimSpace(q.GetPosition()) == "" {
+			// No fenced primary to name a position (a forced promotion, or a member that is
+			// the primary already): what the replica received but its applier has not run yet
+			// is part of what it has, and RESET REPLICA ALL below discards the relay logs.
+			// Nothing received is an empty set, which needs no wait.
+			drain := mysqlRoot(env, "SELECT IF(r = '', 0, WAIT_FOR_EXECUTED_GTID_SET(r, 60)) FROM (SELECT IFNULL((SELECT RECEIVED_TRANSACTION_SET FROM performance_schema.replication_connection_status LIMIT 1), '') AS r) t;\n", 70*time.Second)
+			drain.check = func(out []byte) error {
+				if strings.TrimSpace(string(out)) != "0" {
+					return errors.New("the replica did not apply everything it received within 60 s")
+				}
+				return nil
+			}
+			steps = append(steps, drain)
+		}
 		if p := strings.TrimSpace(q.GetPosition()); p != "" {
 			// Everything the fenced primary committed must be applied here first.
 			wait := mysqlRoot(env, "SELECT WAIT_FOR_EXECUTED_GTID_SET("+sqlString(p)+", 60);\n", 70*time.Second)
@@ -582,10 +642,15 @@ func planMySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		if err := needTarget(q); err != nil {
 			return nil, err
 		}
-		sql := "SET PERSIST read_only = ON;\nSET PERSIST super_read_only = ON;\nSTOP REPLICA;\n" +
+		// RESET REPLICA drops the relay logs and their metadata: their default name follows the
+		// container's hostname, so a replaced container (same data, new hostname) failed START
+		// REPLICA (relay log info not found) on every rolling deployment and was copied again.
+		// GTID auto-positioning fetches anything not yet applied again, so nothing is lost.
+		sql := "SET PERSIST read_only = ON;\nSET PERSIST super_read_only = ON;\nSTOP REPLICA;\nRESET REPLICA;\n" +
 			"CHANGE REPLICATION SOURCE TO SOURCE_HOST=" + sqlString(q.GetTarget()) + ", SOURCE_PORT=3306, SOURCE_USER='root', SOURCE_PASSWORD=" +
 			sqlString(env["MYSQL_ROOT_PASSWORD"]) + ", SOURCE_AUTO_POSITION=1, GET_SOURCE_PUBLIC_KEY=1, SOURCE_CONNECT_RETRY=2;\nSTART REPLICA;\n"
-		return &op{steps: []step{mysqlRoot(env, sql, 30*time.Second)}}, nil
+		// A member that follows another is no longer the in-place primary (mark_promoted).
+		return &op{steps: []step{mysqlClearPromoted(), mysqlRoot(env, sql, 30*time.Second)}}, nil
 	case "clone":
 		// Replaces the member's data with the primary's; the server then restarts (the member
 		// script supervises it), which ends this client with an error. The panel waits for the
@@ -599,9 +664,14 @@ func planMySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		s.tolerate = func(stderr string) bool {
 			return strings.Contains(stderr, "Lost connection") || strings.Contains(stderr, "server has gone away") || strings.Contains(stderr, "3707")
 		}
-		return &op{steps: []step{s}}, nil
+		return &op{steps: []step{mysqlClearPromoted(), s}}, nil
 	}
 	return nil, unsupported(q)
+}
+
+// mysqlClearPromoted removes the in-place promotion mark (mark_promoted).
+func mysqlClearPromoted() step {
+	return step{argv: []string{"rm", "-f", core.MySQLPromotedFile}, timeout: 5 * time.Second}
 }
 
 func parseMySQLStatus(out []byte) (*agentpb.DatabaseControlResult, error) {
@@ -626,6 +696,13 @@ func proxysqlAdmin(env map[string]string, sql string) step {
 }
 
 func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
+	if q.GetOp() == "proxy_config" {
+		// The configuration's first line names its version (databases.proxysqlScript).
+		return &op{steps: []step{{argv: []string{"sed", "-n", "1p", proxysqlConfigFile}, timeout: 5 * time.Second}},
+			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
+				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
+			}}, nil
+	}
 	if err := needTarget(q); err != nil {
 		return nil, err
 	}
@@ -678,7 +755,17 @@ func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		if err := needTarget(q); err != nil {
 			return nil, err
 		}
-		return &op{steps: []step{redisCLI(env, 10*time.Second, "REPLICAOF", q.GetTarget(), "6379")}}, nil
+		// A member that follows another is no longer the in-place primary (mark_promoted).
+		clear := step{argv: []string{"rm", "-f", core.RedisPromotedFile}, timeout: 5 * time.Second}
+		return &op{steps: []step{clear, redisCLI(env, 10*time.Second, "REPLICAOF", q.GetTarget(), "6379")}}, nil
+	case "mark_promoted":
+		// The member was promoted in place: a restart of this container starts it as the
+		// primary (the panel's Redis member script), without recreating it.
+		token := env[core.DBStartTokenEnv]
+		if token == "" {
+			return nil, errors.New("the container has no start token")
+		}
+		return &op{steps: []step{{argv: []string{"dd", "of=" + core.RedisPromotedFile, "status=none"}, stdin: token + "\n", timeout: 5 * time.Second}}}, nil
 	case "probe_user":
 		return planRedisProbeUser(env)
 	}

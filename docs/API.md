@@ -14,7 +14,7 @@ cannot be established.
   SHA-256 is stored. State-changing requests also need header `X-Berth-CSRF` equal to cookie
   `berth_csrf` (double submit). `berth_csrf` is deliberately **not** HttpOnly (same Secure and
   SameSite flags, same lifetime) so the SPA can read it from `document.cookie`; it is not a
-  credential on its own. Login (password, passkey or SSO) and setup set both cookies; logout clears both. Project API
+  credential on its own. Login (password, passkey or SSO) and setup set both cookies (a password or email-code login of an account with two-factor sets them only at the second step, see Two-factor authentication); logout clears both. Project API
   tokens ("API tokens", under Queues) authenticate only the Cloudflare-compatible queue API at
   `/client/v4`, never `/api/v1`. The panel API takes OAuth bearer tokens from the Berth CLI
   (see **Token audience** below).
@@ -66,7 +66,8 @@ cannot be established.
 |---|---|---|
 | GET | `/setup` | `{needs_setup: bool}`; true when there are no users |
 | POST | `/setup` | `{email, password, name, org_name}`; only when no users; creates owner + first org, logs in |
-| POST | `/auth/login` | `{email, password}` → sets cookies, `{user}`. Rate limited (below): 429 `rate_limited` with `Retry-After` in seconds. Passkey and SSO sign-in: see Account security |
+| POST | `/auth/login` | `{email, password}` → sets cookies, `{user}`. When the account has two-factor on it sets no cookie and answers 200 `{two_factor_required: true, challenge, expires_in, methods}`; finish with `POST /auth/login/2fa` (Two-factor authentication). Rate limited (below): 429 `rate_limited` with `Retry-After` in seconds. Passkey and SSO sign-in: see Account security |
+| POST | `/auth/login/2fa` | Public: `{challenge, code}` or `{challenge, recovery_code}` → sets cookies, `{user}`. See Two-factor authentication |
 | POST | `/auth/logout` | also ends at once every open terminal of this session (`revoked`, see Terminal) |
 | GET | `/me` | `{user, orgs: [{org, role}], platform_admin, base_domain, public_ip}`. `base_domain` is the platform base domain (may be `""`), `public_ip` the address used for `sslip.io` names; together they let a client preview generated hostnames (see Domains). A bearer request (OAuth access token) also gets `grant: {id, client_id, client_name, scopes, org_ids, high_risk_expires_at, resource}`: the grant behind the token, with its effective scopes (expired high-risk scopes are gone; `high_risk_expires_at` is `null` when it has none) and its audience `resource` (`""` for the CLI and this API, `"mcp"` for remote MCP clients). Cookie sessions never get `grant` |
 | POST | `/orgs` | `{name}` → org (caller becomes owner) |
@@ -190,9 +191,10 @@ write-only and encrypted with the panel master key. All responses are `no-store`
 | GET | `/auth/registration` | Public `{allow_registration}` |
 | POST | `/auth/register` | `{email, password, name, org_name}` → 201 `{user, org}` and session cookies; 403 when registration is closed. Creates a separate team, never platform-admin privileges. Initial setup must be completed first |
 | GET / PATCH | `/platform/accounts` | Admin: `{allow_registration}`; persisted, effective immediately; audited `platform.registration.update` |
-| GET | `/platform/accounts/users?search=&offset=0&limit=50` | Admin: `{items: User[], has_more}`; search by name/email, limit 1–100. No password hashes |
+| GET | `/platform/accounts/users?search=&offset=0&limit=50` | Admin: `{items: (User + two_factor: bool)[], has_more}`; search by name/email, limit 1–100. No password hashes. `two_factor` is true when the user has two-factor sign-in on |
+| DELETE | `/platform/accounts/users/{user}/two-factor` | Admin, *step-up*: turns off the user's two-factor sign-in and deletes their recovery codes; 204. 404 when the user has none, 409 for the admin's own account (they use Account → Security, with a code). Audited `platform.user.two_factor.reset`; the user is told by mail when mail is configured. Browser sessions only |
 | POST | `/platform/accounts/users/{user}/reset-password` | Admin: `{send_email: bool}` → 201 `{url, expires_at, delivery}`. New one-hour link invalidates previous reset links for this user. Does not change the password until used |
-| POST | `/auth/reset-password` | Public: `{token, password}`. Atomically consumes the token, changes the password, revokes all sessions and removes the user's passkeys and SSO bindings (account recovery: the user adds them again); 204. Invalid/expired/used token → 404. Open terminals recheck immediately. No automatic login |
+| POST | `/auth/reset-password` | Public: `{token, password}`. Atomically consumes the token, changes the password, revokes all sessions and removes the user's passkeys and SSO bindings (account recovery: the user adds them again); 204. Two-factor is **kept** (see Two-factor authentication). Invalid/expired/used token → 404. Open terminals recheck immediately. No automatic login |
 | GET / PUT | `/platform/mail` | Admin: `{enabled, provider: "resend", from, reply_to, key_set}`. PUT accepts these fields except `key_set`, plus optional `api_key`: omitted keeps it; empty clears it. Enabling requires a sender and key. Only Resend is supported in UI configuration |
 | POST | `/platform/mail/test` | Admin: sends a test to the current admin's email using saved settings; 204 if accepted, 503 if delivery fails |
 
@@ -217,7 +219,9 @@ The signed-in user's own profile and credentials: display name, sign-in email, p
 bindings. Browser sessions only (bearer tokens are refused), session + CSRF on writes, every
 response `no-store`. Audit entries (platform audit log, never values): `user.name.change`, `user.email.change`,
 `user.password.change`, `user.passkey.add|rename|delete`, `user.sso.link|unlink`, `user.login`
-(`meta.method` = `passkey` or `sso`), `platform.sso.update`.
+(`meta.method` = `passkey`, `sso`, or `password` / `email_code` completed with two-factor, where
+`meta.two_factor` = `totp` or `recovery_code`), `user.two_factor.enable|disable`,
+`user.two_factor.recovery.regenerate|use`, `platform.user.two_factor.reset`, `platform.sso.update`.
 
 **Step-up.** Routes marked *step-up* need a sign-in or re-authentication of this session within
 the last 10 minutes; otherwise 403 `reauth_required`. The client re-authenticates with
@@ -227,16 +231,16 @@ password, a passkey, or an identity of an enabled SSO provider) can never be rem
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `/account/security` | `{email, name, password_set, reauth_until (time\|null), step_up_window_seconds, passkeys: {available, rp_id, items: [{id, name, rp_id, transports, backup_eligible, backup_state, created_at, last_used_at}]}, sso: [{id, name, enabled, linked: null\|{email, created_at, last_used_at}}]}`. `passkeys.available` is false where the address cannot use passkeys (below). `sso` lists enabled providers plus linked identities of disabled ones (unlink only) |
+| GET | `/account/security` | `{email, name, password_set, two_factor: {enabled, pending, recovery_codes_remaining, enabled_at (time\|null)}, reauth_until (time\|null), step_up_window_seconds, passkeys: {available, rp_id, items: [{id, name, rp_id, transports, backup_eligible, backup_state, created_at, last_used_at}]}, sso: [{id, name, enabled, linked: null\|{email, created_at, last_used_at}}]}`. `passkeys.available` is false where the address cannot use passkeys (below). `sso` lists enabled providers plus linked identities of disabled ones (unlink only) |
 | POST | `/account/reauth` | `{password}` → `{reauth_until}`; 422 `password` when wrong |
 | POST | `/account/reauth/passkey/begin` → `/finish` | Begin → `{flow, options}` (request options listing the user's passkeys); finish `{flow, credential}` → `{reauth_until}` |
 | PATCH | `/account/profile` | `{name}` → `{user}`. Changes the display name (`users.name`) with the registration rules: trimmed, 1–100 characters, no control characters (422 `name`). Not a credential, so no step-up; audited `user.name.change` without the value |
 | PUT | `/account/email` | *Step-up.* `{email}` → `{user}`. Same validation as registration; 409 when another account uses it or an organization has a pending, unexpired invitation for it. The new address is not verified yet (a confirmation mail to it is a follow-up). Sessions, memberships and audit entries reference the user id, so they follow the change. A notice goes to the old address when mail is configured |
-| POST | `/account/password` | `{current_password, new_password, sign_out_others (default true)}` → `{signed_out_others, passkeys_remaining, linked_accounts_remaining}`. The current password is the re-authentication (an account without a password needs *step-up* instead); same strength rules as registration. Signing out others deletes every other session and revokes the user's CLI grants; the current session stays. Pending reset links are invalidated. Passkeys and linked SSO accounts are kept (the user is present); the counts of those that remain are returned and named in the notice mail (sent when configured). An admin password reset removes them instead |
-| POST | `/account/passkeys/begin` → `/finish` | *Step-up.* Begin → `{flow, options}` (creation options: discoverable credential and user verification required, no attestation, existing passkeys excluded); finish `{flow, name, credential}` → 201 passkey. At most 20 per user |
+| POST | `/account/password` | `{current_password, new_password, sign_out_others (default true)}` (with two-factor on also `code` or `recovery_code`: 422 `two_factor_required` without one, 422 `code` when wrong) → `{signed_out_others, passkeys_remaining, linked_accounts_remaining}`. The current password is the re-authentication (an account without a password needs *step-up* instead); same strength rules as registration. Signing out others deletes every other session and revokes the user's CLI grants; the current session stays. Pending reset links are invalidated. Passkeys and linked SSO accounts are kept (the user is present); the counts of those that remain are returned and named in the notice mail (sent when configured). An admin password reset removes them instead |
+| POST | `/account/passkeys/begin` → `/finish` | *Step-up.* With two-factor on, begin also takes `{code}` or `{recovery_code}` (422 `two_factor_required` without one); finish needs the flow begin returned, which is bound to the session. Begin → `{flow, options}` (creation options: discoverable credential and user verification required, no attestation, existing passkeys excluded); finish `{flow, name, credential}` → 201 passkey. At most 20 per user |
 | PATCH | `/account/passkeys/{id}` | `{name}` (≤ 64 characters) → 204 |
 | DELETE | `/account/passkeys/{id}` | *Step-up.* 204; 409 when it is the last way to sign in |
-| POST | `/account/sso/{provider}/link` | *Step-up.* `{return_to}` (a path) → `{url}`; the browser navigates there. The callback returns to `return_to` with `?sso=linked` or `?sso_error=taken\|mismatch\|cancelled\|failed\|expired\|rate_limited`. Must be called on the configured panel URL (409 otherwise) |
+| POST | `/account/sso/{provider}/link` | *Step-up.* `{return_to}` (a path; with two-factor on also `code` or `recovery_code`, 422 `two_factor_required` without one) → `{url}`; the browser navigates there. The callback returns to `return_to` with `?sso=linked` or `?sso_error=taken\|mismatch\|cancelled\|failed\|expired\|rate_limited`. Must be called on the configured panel URL (409 otherwise) |
 | DELETE | `/account/sso/{provider}` | *Step-up.* 204; 409 when it is the last way to sign in |
 
 **Passkeys (WebAuthn).** `options` is `{"publicKey": {...}}` in the WebAuthn JSON form (binary
@@ -248,6 +252,68 @@ ID is the hostname the panel is opened at, and it must be one of the panel's own
 passkeys are unavailable at `http://<ip>:7000` (503 `unavailable`). A passkey works only on the
 hostname it was registered on: after switching the panel to a new domain, users register new
 passkeys there. Counters that go backwards (a cloned authenticator) are refused.
+
+**Two-factor authentication (TOTP).** Optional, per account, turned on by the user in Account →
+Security. Codes are RFC 6238 (HMAC-SHA-1, 30-second steps, 6 digits), which every authenticator app
+supports; a code is accepted one step either side of now and **never twice** (the last accepted
+step is stored and the update is a compare-and-set, so two racing requests cannot both spend it).
+The 160-bit shared secret is sealed with the panel master key (`secrets.Box.SealUserSecret`, AAD
+bound to the user) and is returned once, by `/account/two-factor/totp/start`; no read API returns it
+again and it is never logged or audited. Recovery codes are 10 random 60-bit codes
+(`xxxxxx-xxxxxx`), stored only as HMAC-SHA-256 hashes keyed from the panel master key (codes issued before the hash was keyed are still accepted, once), shown once when two-factor is enabled or the codes are
+regenerated, and each works once.
+
+| Method | Path | Body / result |
+|---|---|---|
+| POST | `/account/two-factor/totp/start` | *Step-up.* → `{secret (base32), uri (otpauth://), issuer, account, digits, period}`. Stores an unconfirmed enrollment (starting again replaces it; it takes no part in sign-in). 409 when two-factor is already on |
+| POST | `/account/two-factor/totp/enable` | *Step-up.* `{code}` → `{recovery_codes: [10 strings]}`. 422 `code` when wrong; 409 without a started enrollment or when already on. Audited `user.two_factor.enable`; notice mail |
+| POST | `/account/two-factor/disable` | *Step-up.* `{code}` or `{recovery_code}` → 204. 422 `code` when the code is wrong (never 401, which a signed-in client reads as "signed out"); 409 when two-factor is off. Audited `user.two_factor.disable`; notice mail |
+| POST | `/account/two-factor/recovery-codes` | *Step-up.* `{code}` or `{recovery_code}` → `{recovery_codes}`: replaces all codes, spent or not; 422 `code` when wrong. Audited `user.two_factor.recovery.regenerate`; notice mail |
+
+Disabling and regenerating need both a recent authentication (the *step-up*: the user's password
+or a passkey) and a valid current code, so neither a stolen session nor a stolen password alone
+can weaken or replace the second factor. The same holds for the changes that add a way in or
+renew the password: with two-factor on, **changing the password, adding a passkey and linking an SSO
+account also need a valid `code` or `recovery_code`** on top of the step-up (a recovery code used there
+is audited and mailed like one used at sign-in). All of these answer `Cache-Control: no-store` and are
+browser-session only.
+
+Signing in with two-factor on:
+
+1. `POST /auth/login` (or `/auth/code/verify`) with a correct first factor answers 200
+   `{two_factor_required: true, challenge, expires_in: 300, methods: ["totp","recovery_code"]}` and sets
+   **no cookies**. The challenge is a single-use server-side row bound to the user and to the password
+   it was issued for (a reset or password change voids it), valid 5 minutes.
+2. `POST /auth/login/2fa` `{challenge, code}` or `{challenge, recovery_code}` consumes the challenge and
+   answers like `/auth/login`: cookies and `{user}`. A wrong code is 401 `bad_code`, and the challenge
+   survives it; the fifth wrong code (or an expired or used challenge) makes the next call 404, and the
+   client starts over from the password. A recovery code works once and is audited
+   (`user.two_factor.recovery.use`) with a notice mail. Sending both fields is 422; sending neither is
+   401 `two_factor_required`.
+
+Wrong codes are limited per user (10 per 15 minutes across sign-in, enrollment, disable, regenerate
+and the changes above; 429 with `Retry-After`; a correct code does not count, so frequent sign-ins are
+never throttled, while someone who knows only the password can still use up the budget with wrong
+codes, bounded by the sign-in limiter and the five misses a challenge survives) and, for sign-in, per client and email by the same limiter as
+`/auth/login` (the second step is one more login attempt). A refused attempt (429) does not use up
+the challenge. A fully successful sign-in clears the client's backoff.
+
+Which sign-ins are asked for a code:
+
+| Way in | Two-factor |
+|---|---|
+| Password (`/auth/login`) | Yes, second step |
+| Emailed code (`/auth/code/verify`) | Yes, second step: a mailbox is one factor, like a password |
+| Invitation acceptance by an existing account | Yes: `code` / `recovery_code` in the accept request (above) |
+| Passkey | **No**: a passkey (device plus required user verification) already is two factors |
+| SSO (Google / OIDC) | **No, by design, and there is no option to enforce it yet**: signing in through a linked SSO account never asks for a code; only the identity provider's own sign-in and MFA policy applies. Treat a linked SSO account as a complete way in that bypasses the authenticator: an account that wants a code on every sign-in should not link SSO (unlink it in Account → Security). Linking an identity needs a code once two-factor is on |
+| CLI / OAuth device login and MCP | They run on an existing browser session, which cannot exist without having passed the above; bearer tokens never reach the routes that change two-factor |
+| Password reset | Does not sign in (no automatic login). It **keeps** two-factor: the new password alone still needs a code, so access to a mailbox is not enough to take over the account. Passkeys and SSO bindings are still removed (each is a complete sign-in by itself, so an attacker could have planted one); an authenticator cannot sign in alone |
+
+A user who lost the device and the recovery codes asks a platform admin to reset their two-factor
+(`DELETE /platform/accounts/users/{user}/two-factor`, then they sign in with the password and turn it on
+again). That admin action, and an admin-created password reset, are the only recovery paths: there is no
+self-service bypass.
 
 Sign-in (public):
 
@@ -294,7 +360,7 @@ Callback URLs use the configured panel URL, so set the panel domain or `--panel-
 | POST | `/orgs/{org}/invitations/{invitation}/renew` | Owner: `{send_email}` → new link and seven-day expiry; old link invalidated. Can renew expired invitations, not accepted/revoked ones |
 | DELETE | `/orgs/{org}/invitations/{invitation}` | Owner: revoke pending/expired invitation; 204 |
 | POST | `/auth/invitations/inspect` | Public: `{org, token}` → `{email, role, org_name, existing_user, expires_at}`; invalid/expired/used/revoked → 404 |
-| POST | `/auth/invitations/accept` | Public: `{org, token, name, password}` → `{org_id, user}` and session cookies. New users choose name/password even when public registration is off. Existing users must verify their current password; name/password are never overwritten. Existing membership retains its role |
+| POST | `/auth/invitations/accept` | Public: `{org, token, name, password}` → `{org_id, user}` and session cookies. New users choose name/password even when public registration is off. Existing users must verify their current password; name/password are never overwritten. Existing membership retains its role. An existing user with two-factor on must also send `code` or `recovery_code`; without one the answer is 401 `two_factor_required` and nothing is consumed, so the invitation can be retried with the code |
 
 Every invitation lookup/mutation is org-scoped, including public lookup by token. Acceptance
 consumes the invitation and creates the account/membership in one transaction. Invitation
@@ -343,7 +409,7 @@ environments receive a code during migration; API identifiers remain unchanged.
 | GET | `/orgs/{org}/projects/{project}/services` | each service plus `environments: [{environment_id, name, kind, status?, deployment_id?, live_deployment_id?, updated_at?, url?, instances, runtime_status?}]`, one entry per non-deleted environment (see below) |
 | POST | `/orgs/{org}/projects/{project}/services` | `core.Service` fields (`name, source, port, public, replicas, strategy, canary_percent, health, resources, drain_seconds, stop_grace_seconds, command, volumes, stateful, volume_overlap, duckdb`); defaults applied; returns service. Does not deploy. |
 | GET/PATCH/DELETE | `/orgs/{org}/services/{service}` | PATCH merges (below), and answers 409 when the service changed between its read and its write (reload and retry); DELETE (member) deletes the service with everything it runs and stores → 200 delete report (below). If a template bound this service to an existing database and created it a dedicated database/role (ARCHITECTURE "Template databases"), DELETE needs `?confirm=<service slug>` (422 `confirm` otherwise); the bound database itself is never deleted |
-| GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available}], next: ""}` (below) |
+| GET | `/orgs/{org}/regions` | viewer: deployment region options `{items: [{region, workers, available, engines?}], next: ""}` (below); `engines` lists the distinct container engines of the region's nodes (`docker`, `podman`), sorted |
 | GET | `/orgs/{org}/services/{service}/placement?environment=` | viewer: placement plan for the saved `deployment_regions` (below); environment defaults to production |
 | GET, POST | `/orgs/{org}/services/{service}/node-migrations` | platform admin: move a service with volumes to a chosen node ("Moving a service with volumes to another node") |
 | GET | `/orgs/{org}/services/{service}/domain-dns-targets?environment=` | the addresses a custom domain may point to; each ingress address carries `node`, `region` and `placement` (`local`, `region`, `remote`: how the node relates to where the service runs in the environment, default production), nearest first |
@@ -527,7 +593,8 @@ Service body rules:
   (a platform value that replaces a variable of that name). `writer: "lease-v1"` sets it.
   Audited as `meta.changes.instance_addressing: {old, new}`.
 - `deployment_regions` (default `[]`): the node regions the service may run in, in order of
-  preference; see "Deployment regions" below. Absent on create → `[]`; absent on PATCH →
+  preference (for a replicated database the first is also the region its primary belongs in);
+  see "Deployment regions" below. Absent on create → `[]`; absent on PATCH →
   kept; `[]` → Auto. Responses always carry an array.
 - PATCH merges the body onto the stored service: absent fields keep their value, including
   fields nested in `source`, `health` and `resources`; send `""` to clear a string such as
@@ -654,6 +721,13 @@ A non-empty list is strict for every placement: deploy, scale, rollback, failure
 drain/offline moves, previews and database members. More regions never add replicas; with
 enough replicas copies spread over distinct selected regions first, then distinct nodes.
 
+For a replicated database (PostgreSQL, MySQL, Redis/Valkey, MongoDB, libSQL) the **first entry
+is the preferred primary region**: no extra field. Each deployment's switchover goes to a ready
+replica in that region when there is one and moves a primary that is elsewhere in the list back
+there (never to a replica that is not ready); reordering the list and deploying moves the
+primary by a planned switchover without data loss. Automatic failover after a node loss is not
+affected: it promotes the most advanced replica and uses the order only to break ties.
+
 Validation (422, `field: deployment_regions` or `deployment_regions[i]`): each entry is a
 lowercase region (`^[a-z][a-z0-9-]{0,31}$`), at most 16; duplicates are dropped keeping the
 first; a region that is not already saved on the service must be the label of at least one
@@ -694,7 +768,7 @@ regions on every request. It is information: it never refuses a list.
              {"region": "sg", "selected": false, "available": true, "instances": 1}],
  "instances": [{"id": "ins_…", "state": "healthy", "node_name": "sg-1", "region": "sg",
                 "in_selection": false, "member": 0, "role": "primary"}],
- "volume": {"node_name": "hk-1", "region": "hk", "in_selection": true},
+ "volume": {"node_name": "hk-1", "region": "hk", "in_selection": true, "container_engine": "docker"},
  "conflicts": [], "warnings": [{"code": "replicas_below_regions", "message": "…"}]}
 ```
 
@@ -732,7 +806,8 @@ no CPU room there, or a pin (volumes, external port, image present only on one n
 outside them. Nothing ever runs outside a non-empty list.
 
 The project Valkey (kv, queues, alarms) is not a service in CRUD; its list is set with
-`PUT /orgs/{org}/projects/{project}/capabilities/valkey/regions` (owner)
+`PUT /orgs/{org}/projects/{project}/capabilities/valkey/regions` (owner; 409 `conflict` for a
+regional KV store, whose cells are pinned to their regions through `.../valkey/mode`)
 `{deployment_regions: [...]}` → the capabilities shape, whose `valkey` adds
 `deployment_regions`. Same validation and 409 rule; a change queues the Valkey's deployment
 when the requirement is `redeploy` or `replication`. Audited `capability.valkey_regions`
@@ -1348,6 +1423,31 @@ of the line, else INFO for stdout and ERROR for stderr. Resource attributes: `se
 `berth.environment`, `berth.environment.name`, `berth.service`, `berth.deployment`,
 `berth.instance`, `berth.node` (build records have no instance or node).
 
+## Read URLs
+
+A link of a PostgreSQL, MySQL or Redis/Valkey database sets a second variable next to the URL:
+`POSTGRES_READ_URL`, `MYSQL_READ_URL`, `REDIS_READ_URL` (listed in `link_variables`, removed with
+the link like `<KIND>_URL`, hidden by default like every variable: metadata and `last4` only). It connects to the same host. PostgreSQL uses the database
+`<db>_ro` (`/app_ro`), MySQL the user `<user>_ro` (`app_ro`, same password), Redis/Valkey port
+`6381`. Behind it, a replica **near the proxy** (same node, else same region, else any) serves the
+connection; a replica that lags more than `--db-read-max-lag` (default 30 s), does not replicate or
+does not answer leaves, and with none left the primary serves it. A single-copy database sets
+the variable too, pointing at its primary, so the application needs no change when replicas are
+added. MongoDB and libSQL have no read URL (MongoDB: `readPreference=nearest`; D2 routes a
+node's requests to its nearest member by itself).
+
+**Read-your-writes is not guaranteed** on a read URL: replication is asynchronous, so a read
+right after a write through the primary URL may not see it (normally a lag of tens to hundreds of
+milliseconds, more in write bursts, never more than the threshold while replicas serve). Use the
+primary URL for anything that must reflect a write just made. Writes through a read URL are
+rejected by a replica, but not while the entry serves from the primary (PostgreSQL), and MySQL's
+read user has `SELECT` only. Redis `REDIS_READ_URL` is served by the agent forwarder on the
+application's node or, for a database that keeps HAProxy (a node with `--forwarder off`), by the
+HAProxy proxies' read port, which has no lag threshold: replicas whose link to the primary is up,
+else the primary. Databases created before the variable existed get it
+at their next link refresh; it reaches the proxies at the database's next deployment (ARCHITECTURE
+§16b "Read entries" has the one-time reconnect that deployment causes).
+
 ## Replicated database members
 
 `GET /orgs/{org}/services/{service}/members?environment=` returns
@@ -1358,6 +1458,53 @@ The environment defaults to production. Stored roles are `primary`, `replica`, o
 MySQL and MongoDB, and an empty string for Redis and D2.
 Proxies are excluded. Non-clustered services, including a D2 database with one instance,
 return 422; another organization's service or environment returns 404.
+
+### Forced promotion (PostgreSQL and MySQL)
+
+PostgreSQL and MySQL primaries never fail over by themselves: with no witness the panel cannot
+tell a lost node from a cut link. When the recorded primary's node is lost for good, an owner
+promotes a replica. Redis, Valkey and libSQL promote automatically and MongoDB elects; the two
+routes below answer 422 `invalid` for them and for a database that is not replicated.
+
+`GET /orgs/{org}/services/{service}/database/promotion?environment=` (any member) changes nothing
+and returns the panel's measurement:
+`{kind, unit, primary, primary_node, primary_node_name, offline_since?, grace_seconds, eligible,
+blockers: [string], members: [{ordinal, role, node_id, node_name, reachable, reported_role?,
+streaming, position?, behind, promotable, confirm?, promotion_pending?, note?}]}`.
+`unit` is `bytes` of WAL (PostgreSQL) or `transactions` (MySQL GTIDs). `behind` is how much a
+reachable replica lacks of what another reachable replica holds, and `confirm` is the exact
+phrase that promotes that member (`promote <slug> member <n>`, or `... and lose <behind> <unit>`
+when `behind` is above zero). `blockers` are the reasons a promotion is refused now; `eligible`
+is true when there are none and a replica can be promoted. The route asks every member that can
+answer, so it takes a few seconds with an unresponsive container.
+
+`POST /orgs/{org}/services/{service}/database/promote?environment=` (owner)
+`{member, confirm, accept_data_loss}` → 200
+`{member, from, loss, unit, reseed: [ordinal], warnings: [string]}`. Refused (409 `conflict`,
+nothing changed, the message lists every reason) unless all of these hold:
+
+- the recorded primary's node is offline, no agent is connected for it, and it has been out of
+  contact for longer than `--offline-grace` (2 minutes when the node failover is off);
+- every other member whose node is connected answers, none reports itself as a primary
+  (a promotion Berth never recorded; settle that first) and none still streams from the primary
+  (it is alive and only the panel lost it; a PostgreSQL replica that cascades from another
+  replica does not count, and its member shows the `note` "streams from …, another replica");
+- no deployment or recovery holds the database's slot, and no earlier promotion is unresolved
+  for a different member.
+
+`member` must be a replica that answered (not the recorded primary, not one waiting to be copied
+again), else 409. A member that lacks writes another reachable replica holds needs
+`accept_data_loss: true` (without it: 409 naming the loss); `confirm` must equal the phrase the
+assessment names for that member (wrong or missing: 422 `invalid` on `confirm`, the message
+carries the phrase). A missing `member` is 422; another organization's service or environment is
+404. Audited `database.promote` with `{environment_id, member, from, loss, unit, reseed,
+warnings, accept_data_loss}`; an attempt that failed after it began (a state the response says:
+"nothing changed", or "unresolved, retry it to settle it") is audited `database.promote_failed`.
+A refusal is not audited. Both routes are browser-session only: no OAuth bearer token, so no CLI
+or MCP client, reaches them. `warnings` lists steps that did not complete but leave the promotion
+standing (a replica or proxy that could not be repointed); they carry no agent output. The old
+primary, and every member that held other writes or could not be asked, becomes `syncing` and is
+copied again; see ARCHITECTURE §16b "Forced promotion".
 
 Service responses (list, get, create, PATCH) carry `d2: true` for the project's D2 database.
 Its `replicas` (1–5) is set through the ordinary service PATCH; with two or more it runs one
@@ -1472,7 +1619,8 @@ ARCHITECTURE §6 has the rules. API clients can rely on these:
   carry only `berth-ingress`.
 - `X-Berth-Error` names a platform error: `NOT_FOUND` (404), `DEPLOYMENT_NOT_READY` (503),
   `SERVICE_PAUSED` (503, the service was paused by a member), `PREVIEW_SLEEPING` (503), `PREVIEW_PROTECTED` (401), `EDGE_UNAVAILABLE` (503),
-  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `WAF_BLOCKED` (403), `WAF_UNAVAILABLE` (503),
+  `UPSTREAM_ERROR` (502), `UPSTREAM_TIMEOUT` (504), `WAF_BLOCKED` (403), `WAF_RATE_LIMITED` (429, with
+  `Retry-After`: a WAF rate rule), `WAF_UNAVAILABLE` (503),
   `REQUEST_RULES_UNAVAILABLE` (503). An application's own response never carries it.
 - Error pages are HTML by default. With `Accept: application/json` the body is
   `{"error":{"code","message","id"}}`.
@@ -1548,7 +1696,7 @@ instance stopped), and hangs the process up. An expired session is noticed at th
 | GET | `/nodes/{node}/metrics?since=` | admin: `{points: [node memory]}` oldest first, one per minute; `since` (RFC 3339) defaults to 1 h ago and is clamped to 7 days back; 422 `field: since` when it does not parse, 404 for an unknown node |
 | GET | `/nodes/resources` | admin: `{at, summary, items, next: ""}` with cluster planning totals and each node's resource detail (below) |
 | POST | `/nodes/join-tokens` | admin: `{ingress: bool}` → 201 `{token, command, expires_at}`; the token is shown once. 503 without node enrollment |
-| PATCH | `/nodes/{node}` | admin: any of `{region, public_address, worker, builder, cordoned}`. `region`: lowercase label such as `hk` or `us-west` (`""` clears; audited `node.region`), used by geographic routing and service deployment regions; changing it moves nothing, the next placement uses it; (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. `database_ingress`: authorizes the node to host database external ingress listeners (multi-ingress mode, ARCHITECTURE §14); withdrawing it closes the node's listeners at once; audited `node.database_ingress`. Agents never write these. Returns the node |
+| PATCH | `/nodes/{node}` | admin: any of `{region, public_address, worker, builder, cordoned}`. `region`: lowercase label such as `hk` or `us-west` (`""` clears; audited `node.region`), used by geographic routing and service deployment regions; changing it moves nothing, the next placement uses it, but it pushes configuration at once to the node and to the nodes whose configuration depends on it (the Valkey cell a node uses, the nearest read member, where consumers of a queue that routes to consumers are); (at least one, else 422 `field: public_address`). `public_address`: an IP address (no zone, not unspecified) or a DNS name shown as the node's public host for database external access instead of the IP its agent reports; `""` clears it. Stored lowercased; anything else is 422 `field: public_address`; audited as `node.public_address`. `worker`: runs instances. `builder`: preferred for builds; may be set with `worker: false` (a Mac mini or NAS that only builds; without a registry builds still run on workers, since the image stays where it was built). `cordoned`: gets no new work; services whose volumes or external port are on it keep landing there. Fields not sent keep their value; audited as `node.scheduling` with all three. `database_ingress`: authorizes the node to host database external ingress listeners (multi-ingress mode, ARCHITECTURE §14); withdrawing it closes the node's listeners at once; audited `node.database_ingress`. Agents never write these. Returns the node |
 | POST | `/nodes/{node}/drain` | admin: cordons the node, then queues a move (a `config` redeploy of the live image when it is in the registry) of every stateless service with an instance there. → `{moved: [item], blocked: [item]}`, item `{org_id, service_id, service_name, environment_id, reason?}`; `reason` of a blocked one is `volumes` (node-local data) or `external_access` (the database's external port is reserved there); they stay until their data is moved. Audited as `node.drain` (meta: counts). 503 without an orchestrator |
 | GET | `/nodes/panel-move` | admin → `{move, role, nodes: [{id, name, connected, knows_new_panel, endpoints_supported, epoch_supported}], standby, target_step, target_error, registry, headscale, blockers, warnings}`; `move.headscale` names the Headscale container the move takes along (absent: Headscale is not moved) and `headscale_down` is set while a switch that did not happen left Headscale stopped on the panel's machine and the panel is starting it again; `headscale: {state, error}` is the destination's side of it (`image`, `ready`, `installing`, `running`, `failed`); `target_step` is the destination node's own progress (`config`, `standby`, `waiting`, `restore`, `active`, `failed`), `warnings` what does not move with the panel; `move` is null without one. `role` is `source` on the panel being left and `destination` on the one restored from the move |
 | POST | `/nodes/panel-move` | admin: `{node_id}` → 201 `{move}`. Prepares a move of the panel to that node: adds the new panel's gRPC address to the nodes' endpoint lists and its HTTP origin to the relays' backends, takes a preparatory snapshot and has the node's agent set the node up (the move's token goes to the agent over its stream and is in no API answer). 409 with the reason: a move exists, the node is offline, is the panel's own machine, has no mesh address, is another architecture, its agent is too old or could not start, Headscale's image could not be saved, or the mesh's names are passed through the control node's ingress and the node is not an ingress node |
@@ -2461,7 +2609,9 @@ Service overview and project/service cards expose visit links only for a live de
   requested_port, allow_cidrs, redeploy, allowlist_applied, closing_ports, tls_issuer}`
   (`closing_ports`: how many). Never credentials.
 - Security: the published port accepts only TLS; an IP allowlist additionally limits who can
-  connect. The cloud security group must also allow the port.
+  connect. The cloud security group must also allow the port, and so must a host firewall such
+  as firewalld on an ingress node that serves it from the agent (multi-ingress, below): Berth
+  never edits one.
 
 **Compose mapping.** Parsed with compose-go; no file is ever read (`env_file`, `include`,
 `extends.file`, `secrets`, `configs` are reported, not followed) and `${VAR}` interpolation sees no
@@ -2743,7 +2893,9 @@ connection's token is within 14 days or 3 days of expiry, or has expired; see "G
 connections"), `node.offline` (to the platform admins' org and
 every org with instances on the node), `backup.failed`, and the alert rule events below
 (`container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`,
-`service.cpu_high`, `service.memory_high`, `node.disk_high`, `uptime.down`). An alert event
+`service.cpu_high`, `service.memory_high`, `node.disk_high`, `uptime.down`,
+`storage.member_offline`, `storage.no_quorum`, `storage.no_leader`,
+`storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`). An alert event
 is sent when its incident starts, when it resolves and, with `repeat_seconds`, as a reminder
 while it keeps firing; webhook bodies then also carry `state` (`firing`, `resolved`,
 `reminder`), `incident_id`, `rule_id`, `value` and `threshold`.
@@ -2772,6 +2924,18 @@ Viewers read; owners change rules; members and owners manage monitors.
 | `http_5xx` | `service.http_errors` | percent of 5xx responses at the ingress, 0.1–100 (5); needs `min_requests` (1–1000000, 100) in the window | 60–3600 (300) | off |
 | `cpu` / `memory` | `service.cpu_high` / `service.memory_high` | percent of the instance's limit, 1–100 (90), every minute of the window | 120–7200 (600) | off |
 | `node_disk` | `node.disk_high` | percent of the node's data disk used, 1–99 (90); platform admins' org only, never scoped | – | off |
+| `storage_member_offline` | `storage.member_offline` | – (a storage cluster member whose node is offline, or that does not answer or is not a voter) | 60–3600 (300): grace | on |
+| `storage_no_quorum` | `storage.no_quorum` | – (live members fewer than a majority; the incident's `value` is the live count, `threshold` the majority) | 60–3600 (60): grace | on |
+| `storage_no_leader` | `storage.no_leader` | – (a majority is live but no leader; not reported without a majority) | 60–3600 (120): grace | on |
+| `storage_repair` | `storage.repair_unrecoverable` | – (the repair scans found `unrecoverable > 0`; `value` is the count) | 60–86400 (600): grace | on |
+| `storage_disk` | `storage.disk_low` | percent of the member's filesystem that is free, 1–50 (10); below it fires | 60–3600 (300): grace | on |
+| `storage_amplification` | `storage.amplification` | percent by which stored bytes over object bytes may exceed the replica count, 10–1000 (50); needs 1 GiB of objects and every member's footprint measured; `value` is the ratio | 300–86400 (1800) | off |
+
+The six `storage_*` kinds are org-wide only (never scoped), one target per cluster (per member
+for `storage_member_offline` and `storage_disk`; `target_name` is `project / node`, `project_id`
+and for members `node_id` are set). The window is a grace period: the condition must hold that
+long before the incident opens; each resolves by itself when the condition clears. They watch the
+org's own storage clusters only (`View.cluster`).
 
 `window_seconds` is whole minutes. `repeat_seconds` is 0 (no reminder, default) or
 300–604800. A parameter a kind does not have is 0 in responses and 422 when sent.
@@ -2913,9 +3077,10 @@ definitions and stops scheduling them.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/capabilities` | viewer: `{cron, kv, queues, alarms, valkey}`, each capability `{enabled}`; `valkey` is `{status, error, memory_limit_mb, used_bytes, node_id, updated_at}` with `status` `none` (no Valkey; `updated_at` null, `memory_limit_mb` the default for a new one), `provisioning`, `ready`, `failed` (`error` says why) or `deleting`. `used_bytes` is Valkey's `used_memory` at the last check (every 30 s); `node_id` the node it runs on ("" when not running) |
+| GET | `/orgs/{org}/projects/{project}/capabilities` | viewer: `{cron, kv, queues, alarms, valkey}`, each capability `{enabled}`; `valkey` is `{status, error, memory_limit_mb, used_bytes, node_id, updated_at, mode, home_region, cells}` with `status` `none` (no Valkey; `updated_at` null, `memory_limit_mb` the default for a new one), `provisioning`, `ready`, `failed` (`error` says why) or `deleting`. `used_bytes` is Valkey's `used_memory` at the last check (every 30 s); `node_id` the node it runs on ("" when not running). `mode` is `single` (the default: one Valkey) or `regional`; `home_region` the region the home cell runs in ("" when it has none to show); `cells` the Valkey cells, the home cell first, each `{region, home, status, error, memory_limit_mb, used_bytes, node_id, node_ids, members, member_status, updated_at}`: one entry while `single`, and the fields above describe the home cell |
 | PUT | `/orgs/{org}/projects/{project}/capabilities/{name}` | member: `{enabled: true}` or `{enabled: false, confirm}` → the same shape as GET. Turning on the first of kv/queues/alarms starts provisioning (`status` `provisioning`, then `ready` or `failed`, asynchronously); turning one on while the Valkey is `failed` retries it; while it is `deleting` is 409 `conflict`. Turning off the last of them needs `confirm` equal to the project's name, else 422 `confirm_required`; it then deletes the Valkey, its volume and every key (`status` `deleting`, then `none`). Turning `analytics` off while the project still tracks a service is 409 `analytics_in_use`. Unknown `{name}`: 404. Idempotent. Audited `project.capability` with `{name, enabled, valkey?}` (`valkey`: `provisioning` or `deleting` when this started it) |
-| PUT | `/orgs/{org}/projects/{project}/capabilities/valkey/members` | owner: `{members: 1\|3\|5}` → the same shape as GET. Other counts: 422 `invalid`. No Valkey, a Valkey `deleting`, or going from several members back to one: 409 `conflict`. Unchanged count: no-op. A change queues the Valkey's deployment; with more than one member it runs as a replicated database (one primary, the rest replicas, promoted automatically when the primary's node stays offline). GET's `valkey` adds `members` and `member_status: [{ordinal, role: primary\|replica\|syncing, node_id, running}]`. Audited `capability.valkey_members` with `{members, previous}` |
+| PUT | `/orgs/{org}/projects/{project}/capabilities/valkey/members` | owner: `{members: 1\|3\|5, region?}` → the same shape as GET. Other counts: 422 `invalid`. No Valkey, a Valkey `deleting`, or going from several members back to one: 409 `conflict`. Unchanged count: no-op. A change queues the Valkey's deployment; with more than one member it runs as a replicated database (one primary, the rest replicas, promoted automatically when the primary's node stays offline). GET's `valkey` adds `members` and `member_status: [{ordinal, role: primary\|replica\|syncing, node_id, running}]`. Audited `capability.valkey_members` with `{members, previous}`. `region` (regional mode) names the cell to change ("" or the home region: the home cell); a region without a cell is 404 `not_found`. Audited with `region` when set |
+| PUT | `/orgs/{org}/projects/{project}/capabilities/valkey/mode` | owner: `{mode: "single"\|"regional", regions?, members_per_cell?, confirm?}` → the same shape as GET. `regional` keeps one independent Valkey ("cell") per region in `regions` (2 to 4, at most `--kv-max-regions`; the order is the fallback order of a node whose region has no cell). The project's current Valkey becomes the **home cell**: it keeps its data and the alarms, and must run in a listed region (else 409 `conflict`: data does not move; its node needs a region label too). Each other region gets a new, empty hidden Valkey pinned to that region (`members_per_cell` 1, 3 or 5, default 1, for the cells this call creates); cells provision asynchronously (`cells[].status` `provisioning`, then `ready` or `failed`) and do not replicate. The home cell must be `ready`; a region without an online worker is 409 `conflict`. Calling it again with the same regions creates nothing and retries failed cells; a longer list adds cells; a shorter one deletes the dropped cells with their data and needs `confirm` equal to the project's name (422 `confirm_required`). `single` deletes every other cell the same way (and needs `confirm` when there are any). Environments keep their user and password in every cell; previews use the home cell only. Nothing else changes for apps: `BERTH_KV_URL` and the queue interface stay as they are, but each node is now sent the cell of its own region (the first ready region in `regions` when its region has no cell, home when it has no region label), within a minute of a change. Agents that predate regional cells keep reaching the home cell. 422 `invalid` for `mode`, `regions` (`field` names it) or `members_per_cell`; no KV store or one that is `deleting`: 409. Audited `capability.valkey_mode` with `{mode, previous, home_region, regions, added, removed}` |
 
 ### Production and shared preview
 
@@ -2957,12 +3122,18 @@ provides replication or guarantees recovery after losing the Valkey node or volu
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/projects/{project}/environments/{env}/kv?prefix=&cursor=&limit=` | viewer: `{items: [{key, key_base64?, type, size, ttl_seconds}], next}`; no values. `type` is Valkey's (`string`, `hash`, `list`, `set`, `zset`, `stream`), `size` bytes (`MEMORY USAGE`, -1 unknown), `ttl_seconds` -1 for no expiry. `limit` 1–1000 (default 100; a page may hold fewer, even none, with `next` set: SCAN semantics), `cursor` the previous page's `next` (`""` at the end). A key that is not UTF-8 also has `key_base64` |
+| GET | `/orgs/{org}/projects/{project}/environments/{env}/kv?prefix=&cursor=&limit=&region=` | viewer: `{items: [{key, key_base64?, type, size, ttl_seconds}], next}`; no values. `type` is Valkey's (`string`, `hash`, `list`, `set`, `zset`, `stream`), `size` bytes (`MEMORY USAGE`, -1 unknown), `ttl_seconds` -1 for no expiry. `limit` 1–1000 (default 100; a page may hold fewer, even none, with `next` set: SCAN semantics), `cursor` the previous page's `next` (`""` at the end). A key that is not UTF-8 also has `key_base64` |
 | GET | `.../kv/{key}` | member: `{key, type, value, encoding, size, ttl_seconds}`; `encoding` `utf8` or `base64` (binary values). 404 `not_found`; 409 `conflict` when the key is not a string (the list shows its `type`; other types are read-only in the browser); 422 `too_large` above 1 MiB |
 | PUT | `.../kv/{key}` | member: `{value, encoding: "utf8"\|"base64", ttl_seconds}` (`ttl_seconds` 0 = no expiry, which also clears an earlier one; at most 10 years) → the stored value as GET. Values up to 1 MiB. 409 `conflict` when the key holds another type than string (never overwritten here). 507 `kv_full` when the project's memory limit is reached (Valkey runs with `noeviction`) |
 | DELETE | `.../kv/{key}` | member: 204; 404 `not_found` |
 
 `{key}` is one path segment: percent-encode it (`user%2F1` for `user/1`); 1–512 bytes.
+
+All four routes take `?region=` to browse one cell of a regional KV store ("" or the home region:
+the home cell). Each cell is its own dataset: a key written in one region is not in another.
+A region without a cell is 404 `not_found`, a malformed one 422 `invalid`, a cell that is not
+`ready` 503 `unavailable`, and a preview environment with any region but the home one 422
+`invalid` (previews use the home cell only).
 
 ### KV from an app
 
@@ -2983,6 +3154,16 @@ the API; `BERTH_KV_URL` holds the password and is redacted from logs, `BERTH_KV_
   which does not resolve.
 - `BERTH_KV_PREFIX`: `e:<environment id>:`. **Every key (and pub/sub channel) the app uses must
   start with it**; anything else is `NOPERM`.
+- `BERTH_KV_READ_URL` (only on nodes whose agent serves it; absent otherwise, fall back to
+  `BERTH_KV_URL`): the same user, password and prefix at `<gateway>:7302` (`--kv-read-port`),
+  which the agent forwards to a **nearby member** of the node's Valkey cell (a member on the node,
+  then the node's region, then the project's region order), without following the primary. It is
+  for reads: the data **may lag** the primary by a replication interval, so a value that must be
+  read right after it is written is read through `BERTH_KV_URL`. A replica refuses writes
+  (`READONLY`); the primary does not, so do not write through it. A cell with one member serves
+  its reads from that member.
+  In a regional project `BERTH_KV_URL` itself reaches the cell of the node's region (each cell is a
+  separate dataset: a key written in one region is not in another).
 
 Commands the environment user may not run (NOPERM): everything in Valkey's `@admin` and
 `@dangerous` categories (`FLUSHALL`, `FLUSHDB`, `KEYS`, `CONFIG`, `DEBUG`, `SHUTDOWN`, `ACL`,
@@ -3171,8 +3352,8 @@ off. Routes that read or write messages or alarms answer 503 `unavailable` while
 Valkey is not `ready`; definitions can be listed and changed regardless.
 
 Queue object: `{name, mode, consumer_service_id, consumer_service_name, path, max_batch_size,
-max_batch_timeout, concurrency, max_attempts, timeout_seconds, retention_seconds, created_at,
-updated_at, stats}`.
+max_batch_timeout, concurrency, max_attempts, timeout_seconds, retention_seconds,
+route_to_consumers, created_at, updated_at, stats}`.
 
 - `name`: `^[a-z0-9][a-z0-9_-]{0,62}$`, unique per environment; it is what apps use.
 - `mode`: `push` (the platform POSTs batches to `consumer_service_id` at `path`) or `pull`
@@ -3184,6 +3365,10 @@ updated_at, stats}`.
 - `concurrency` 1–100 (default 10): batches in flight at once for the queue, across all nodes.
 - `max_attempts` 1–20 (default 5), `timeout_seconds` 1–900 (default 30) for one delivery,
   `retention_seconds` 3600–604800 (default 604800).
+- `route_to_consumers` (default `false`): regional projects only (see "Regional queues" below; a
+  project that is not regional stores it and nothing changes). A send without `region` whose node's
+  own cell has no consumer of this queue goes to the nearest cell that has one. **Off by default
+  because it moves messages across regions.**
 - `stats` (null when the Valkey is not ready): `{ready, in_flight, delayed, dead, delivered_1h,
   failed_1h}`: messages waiting for delivery, delivered or pulled and not yet settled, waiting
   for their delay or retry, in the DLQ; messages delivered and failed in the last 60 minutes.
@@ -3191,16 +3376,30 @@ updated_at, stats}`.
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `.../queues` | viewer: `{items: [queue], next: ""}`, sorted by name |
-| POST | `.../queues` | member: `{name, mode, consumer_service_id?, path?, max_batch_size?, max_batch_timeout?, concurrency?, max_attempts?, timeout_seconds?, retention_seconds?}` → 201 queue. 409 `conflict` (field `name`) for a taken name; 429 `quota_exceeded` past 20 queues in the environment; 422 `invalid` with `field`. Audited `queue.create` |
+| POST | `.../queues` | member: `{name, mode, consumer_service_id?, path?, max_batch_size?, max_batch_timeout?, concurrency?, max_attempts?, timeout_seconds?, retention_seconds?, route_to_consumers?}` → 201 queue. 409 `conflict` (field `name`) for a taken name; 429 `quota_exceeded` past 20 queues in the environment; 422 `invalid` with `field`. Audited `queue.create` |
 | GET | `.../queues/{name}` | viewer: queue plus `series`: 60 items `{minute, published, delivered, failed}` (oldest first; `minute` RFC 3339) |
 | PATCH | `.../queues/{name}` | member: any of the settable fields except `name` → queue. Audited `queue.update` with the changed field names |
 | DELETE | `.../queues/{name}` | member: 204. Deletes the definition and every message and DLQ entry of the queue in this environment. Audited `queue.delete` |
-| POST | `.../queues/{name}/messages` | member: send a message as an app would: `{body, content_type?, delay_seconds?, dedup_id?}` (below) → 201 `{id, deduplicated}`. Audited `queue.send` (`{queue, id}`, never the body) |
+| POST | `.../queues/{name}/messages` | member: send a message as an app would: `{body, content_type?, delay_seconds?, dedup_id?}` (below) → 201 `{id, deduplicated}`, plus `region` (the cell it went to) while the project is regional. `?region=` picks the cell (below). Audited `queue.send` (`{queue, id, region?}`, never the body) |
 | GET | `.../queues/{name}/messages/{id}` | member: `{id, attempts, published_at, state, body, content_type, last_status, last_error, reason, dead_at}`; `state` `ready`, `in_flight`, `delayed` or `dead`. 404 when the message is gone (delivered, purged or expired) |
 | GET | `.../queues/{name}/deliveries?limit=` | viewer: the newest delivery records, at most 200 kept per queue, one per message and attempt: items `{message_id, attempt, source, result, status, duration_ms, error, at, node_id}`; `result` is `ok` (acknowledged by a 2xx answer), `failed` (a non-2xx answer, a timeout, a reset: `error` says which), `retry` (the consumer asked for a retry), `dead` (that failure used the last attempt), `ack` (pull), `expired` (not answered or acknowledged in time); `status` the HTTP status (0 when there was none). `limit` 1–200 (default 50) |
 | GET | `.../queues/{name}/dlq?limit=&cursor=` | viewer: newest first, items `{id, attempts, reason, last_status, last_error, published_at, dead_at, size}`; no body (members read it with GET `messages/{id}`). `reason` `max_attempts` or `expired`. `limit` 1–200 (default 50); `next` is an opaque cursor |
 | POST | `.../queues/{name}/dlq/replay` | member: `{ids: [...]}` or `{all: true}` → `{replayed}`: the messages go back to the queue with their attempts reset. Audited `queue.dlq_replay` (`{queue, count}`) |
 | POST | `.../queues/{name}/dlq/purge` | member: `{ids: [...]}` or `{all: true}` → `{purged}`. Audited `queue.dlq_purge` |
+
+**Regional projects** (`capabilities.valkey.mode` `regional`): every queue route above takes `?region=`
+to work on one Valkey cell ("" or the home region: the home cell): the list and `GET {name}` read
+that cell's `stats` (and `series`), `messages/{id}`, `deliveries`, `dlq`, `dlq/replay`, `dlq/purge`
+and a test message `messages` act on that cell only (message ids, dedup ids, the daily limit and
+the memory limit are the cell's own). A region the project has no cell in is 404 `not_found`, a
+malformed one 422 `invalid`, a cell that is not `ready` 503 `unavailable` on the data routes (the
+list and `GET {name}` answer 200 with `stats` null instead), a preview with a non-home region
+422 `invalid`. The alarm routes below take no region: alarms live in the home
+cell. The queue view adds, only for a regional project, `region` (the cell `stats` are of),
+`cells`: `[{region, home, status, stats, has_consumer}]` (every cell with its own stats; for a push
+queue `has_consumer` is whether a healthy instance of the consumer runs on a node that uses that
+cell, `null` for a pull queue) and `warnings`: one sentence per ready cell a push queue has no
+consumer in (messages sent there wait). Deleting a queue deletes its messages in every cell.
 
 Alarms of the environment:
 
@@ -3235,9 +3434,9 @@ listener also serves Cloudflare's own REST paths and envelope at `$BERTH_CONFIG_
 
 | Method | Path | Body → answer |
 |---|---|---|
-| POST | `/v1/queues/{q}/messages` | `{body, content_type?, delay_seconds?, dedup_id?}` → 201 `{id, deduplicated}` |
-| POST | `/v1/queues/{q}/messages/batch` | `{messages: [{body, content_type?, delay_seconds?, dedup_id?}, ...at most 100], delay_seconds?}` (the outer delay applies to messages without their own) → 201 `{items: [{id, deduplicated}]}`. Validation is all or nothing |
-| POST | `/v1/queues/{q}/messages/pull` | `{batch_size?: 1–100 (10), visibility_timeout_ms?: 1000–43200000 (30000)}` → 200 `{messages: [{id, lease_id, body, content_type, attempts, timestamp_ms}]}` (maybe empty). Only `pull` queues (409 `conflict` otherwise). A message not acknowledged within the visibility timeout is delivered again with a new `lease_id` |
+| POST | `/v1/queues/{q}/messages` | `{body, content_type?, delay_seconds?, dedup_id?, region?, spill?}` → 201 `{id, deduplicated}` (regional projects add `region` and, after a spill, `spilled_from`) |
+| POST | `/v1/queues/{q}/messages/batch` | `{messages: [{body, content_type?, delay_seconds?, dedup_id?}, ...at most 100], delay_seconds?, region?, spill?}` (the outer delay applies to messages without their own; `region` and `spill` apply to the whole batch) → 201 `{items: [{id, deduplicated}]}`. Validation is all or nothing |
+| POST | `/v1/queues/{q}/messages/pull` | `{batch_size?: 1–100 (10), visibility_timeout_ms?: 1000–43200000 (30000), region?}` → 200 `{messages: [{id, lease_id, body, content_type, attempts, timestamp_ms}]}` (maybe empty). Only `pull` queues (409 `conflict` otherwise). A message not acknowledged within the visibility timeout is delivered again with a new `lease_id` |
 | POST | `/v1/queues/{q}/messages/ack` | `{acks: [{lease_id}], retries: [{lease_id, delay_seconds?}]}` (at most 100 each; a bare string is taken as a `lease_id`) → 200 `{acked, retried, dead}`. A lease that expired (the message was handed out again) or is unknown is ignored. Retries without `delay_seconds` use the backoff; a message out of attempts goes to the DLQ |
 | PUT | `/v1/alarms/{key}` | `{scheduled_time, data?}`: `scheduled_time` a Unix time in milliseconds (or an RFC 3339 string), at most 365 days ahead (a past time fires at once); `data` any JSON value (at most 256 KiB) → 200 `{key, scheduled_time, replaced}`. One alarm per key: setting it again replaces the pending one |
 | GET | `/v1/alarms/{key}` | → 200 `{key, scheduled_time, data}`; 404 `not_found` when none is pending (it fired or was deleted) |
@@ -3249,6 +3448,9 @@ listener also serves Cloudflare's own REST paths and envelope at `$BERTH_CONFIG_
 - `delay_seconds` 0–604800 (7 days). `dedup_id` 1–200 characters: the same `dedup_id` on the same
   queue within 24 h returns the first message's id with `deduplicated: true`, creates no new
   message, and keeps the original dedup expiry. Keep it stable when retrying an uncertain send.
+- `region`, `spill` (regional projects; see "Regional queues" below). An agent that predates
+  regional cells ignores both fields, so a send meant for another region would go to the home
+  cell: upgrade the agents before relying on them.
 - Alarm `{key}`: `^[A-Za-z0-9._:@-]{1,200}$`.
 - Errors as `/v1/kv`: 401 `unauthorized`, 404 `capability_disabled` (queues off for the queue
   routes, alarms off for the alarm routes), 404 `not_found` (no such queue in this
@@ -3257,6 +3459,50 @@ listener also serves Cloudflare's own REST paths and envelope at `$BERTH_CONFIG_
   default 100,000), 503 `unavailable` (Valkey not running yet), 503 `durability_unknown`
   (`x-should-retry: false`; the mutation may have applied), 507 `queue_full` (the project's
   Valkey memory limit is reached; nothing is evicted), 502 when a read cannot reach Valkey.
+
+### Regional queues
+
+When the project's KV store is `regional` (one Valkey cell per region; `PUT .../valkey/mode`),
+the agent on each node uses the cell of **its own region** (the panel picks it per node: the cell
+in the node's region, else the first ready region in the project's order, else home), so a send
+is stored in, and a push consumer receives from, the cell of the node it runs on. Apps change
+nothing. What they can add:
+
+- `region` on a send, a batch or a pull: the cell of that region instead of the node's own. Only
+  the regions the panel listed for the project (its ready cells) are accepted: anything else is
+  400 `invalid_region` (the message names the valid ones). A project that is not regional has no
+  regions: 400 `invalid_region`. The message waits in that cell for the consumers that run in that
+  region.
+- `lease_id` of a pull from another cell is `<region>@<lease>`; pass it to `ack` as it is.
+- `spill: true` on a send or a batch without `region`: when the node's own cell cannot take the
+  messages (`durability_unknown`, the Valkey does not answer; not `quota_exceeded`, not
+  `queue_full`), they are stored in the next cell of the project's region order and the answer
+  carries `region` (where) and `spilled_from`. **This lets the message leave its region**, so it
+  is off by default; a spilled message may be delivered twice. A send that names a `region` never
+  spills.
+- **Routing to consumers** (`route_to_consumers: true` on the queue definition, default off): a
+  send (or batch) **without `region`** from a node whose own cell has no consumer of the queue
+  goes to the nearest ready cell that has one, in the project's region order (the same order the
+  fallback of a node without a cell uses), and the answer carries `region` like an explicit
+  `region`. A cell **has a consumer** when a push queue's consumer service has a healthy instance
+  on a node that uses that cell (the cell is chosen by the node's region as above, so an instance
+  on a node of a region without a cell counts for the cell that node falls back to), or, for a
+  pull queue, when some client pulled from that cell within the last 5 minutes (every pull leaves
+  a marker in the cell it pulled from). When the node's own cell has a consumer, or no cell has
+  one, or the queue is not set, the send stays in the node's own cell as before. A send that
+  names a `region` is never re-routed; `spill` still applies to the cell the send was routed to
+  (`spilled_from` names it). It **lets messages leave their region**, which is why it is a
+  per-queue opt-in. The panel recomputes the cells that have consumers with each configuration
+  push (at the latest the one-minute reconcile; a queue change and a node changing region push at
+  once), so right after a consumer appears or goes away a send
+  may still use the previous answer. Agents without regional cells ignore the setting.
+- Everything the cell holds is its own: `dedup_id` (24 h) deduplicates within a cell only, the
+  daily message limit (`--queue-messages-per-day`) is per environment *and cell*, the memory limit
+  is the cell's, delayed messages come due in the cell they were sent to.
+- **Alarms** (`/v1/alarms`) are **always in the home cell**, from any node: one alarm per key
+  needs one store. A node outside the home region reads and writes them across regions, and a
+  consumer in any region receives due alarms from the home cell. The home region being
+  unreachable makes alarms unavailable.
 
 ### Push delivery
 
@@ -3631,7 +3877,7 @@ Mutating requests require CSRF protection; content GETs require the current auth
 
 | Method | Path | Body / result |
 |---|---|---|
-| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node (`node_id`, `node_name`), standbys and last failover, default domain, effective primary domain/endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
+| GET | `` | Safe storage view: enabled, status/error, mode, service/source environment, node (`node_id`, `node_name`), standbys (with their read role, below) and last failover, `cluster` (when the storage is a cluster: `{state: forming\|ready\|degraded\|no_quorum, replicas, allow_stretch, voters, live, quorum, leader?, members: [{service_id, node_id, node_name?, region?, status: provisioning\|joining\|ready\|degraded\|offline\|leaving\|failed, error?, head?, leader?, joined_at?}], operation?: {kind: form\|add\|remove\|replace\|reconfigure\|repair\|migrate, step, target?, started_at, error?}, last_error?, repair?: {scanned, repaired, undecidable, unrecoverable, bytes_copied, last_run?, running}, migration?: {step: forming\|copying\|diffing\|final, pass, objects_copied, bytes_copied, pass_objects_copied, pass_bytes_copied, objects_scanned, bytes_scanned, last_pass_objects, last_pass_bytes, apps, failed, error?, started_at}}`; `no_quorum` means writes are refused and only objects a live member holds can be read; observed every 30 s or so and kept in memory only: members also carry `voter?`, `used_bytes?` (what its data directories occupy), `disk_total_bytes?`, `disk_free_bytes?` and `gateway?: {picks, dial_failures, probe_ms, down?}` (the application gateways' work since they started, summed over the project's environments), the cluster `object_bytes?`, `stored_bytes?`, `amplification?` (stored over object bytes; absent while a reachable member has not measured), `observed_at?` and `gateway?: {connections, nodes}`; `migration` is present while a [migration](#migrating-single-node-storage-into-a-cluster) fills the cluster beside the serving single-node storage, and then `cluster` describes the new members, which hold no domain yet), `archive?: {kind: single\|cluster, status: finishing\|ready\|rolling_back, since, expires_at, nodes, members, standbys, rollback?, error?}` (the storage the last switch retired), `migration_nodes` (single-node storage only: online workers a migration may use, the current storage's node included, `[{id, name, region}]`, `region` is `""` for an unlabeled node), `edge_hosts` (the public bucket domains with what the ingress edge reports, totalled over the nodes: `[{host, bucket, hits, misses, hit_ratio \| null, bytes, entries, nodes}]`; `nodes: 0` means no ingress node reports it yet), default domain, effective primary domain/endpoint, region, buckets, bindings, replicas and attach candidates. No credentials or ciphertext. |
 | PUT | `` | `{enabled, mode?: "managed"\|"attached", service_id?, node_id?, access_key?, secret_key?}`. Attachment requires administrator credentials; encrypted at rest and never echoed. Repeated enable reuses the existing source. Disable revokes application keys, makes tracked public buckets private and pauses copying; source/replica data and volumes are retained. |
 | POST | `/buckets` | `{name, existing?: bool}`. Private by default. New buckets allow the panel origins for browser transfers. Adopting an existing backend bucket requires the source environment and preserves settings. |
 | PATCH | `/buckets/{bucket}` | `{public?, cors?}`. CORS rules use `AllowedOrigins`, `AllowedMethods`, `AllowedHeaders`, `ExposeHeaders`, `MaxAgeSeconds`. Public means anonymous GetObject, not bucket listing or writes. |
@@ -3645,12 +3891,69 @@ Mutating requests require CSRF protection; content GETs require the current auth
 | POST | `/replicas` | `{mode: "node"\|"s3", source_bucket, node_id?, endpoint?, region?, bucket?, prefix?, access_key?, secret_key?, interval_seconds?}`. Node mode selects another online worker; S3 mode requires a public HTTPS endpoint and existing destination bucket. Prefix selects source keys without rewriting them. |
 | POST | `/replicas/{replica}/sync` | Queues an asynchronous scan; 204. |
 | DELETE | `/replicas/{replica}` | Stops synchronization and preserves destination objects and any managed replica service/volumes; 204. |
-| PUT | `/standbys` | Owner only; no `?environment`. `{nodes: [node_id, ...]}` (required, may be empty) chooses at most two standby nodes for a managed source: online workers, distinct, not the primary's node, else 422 `invalid`; attached storage is 409. Returns the storage view, whose `standbys: [{node_id, node_name?, status, error?, last_sync_at?}]` (`provisioning`, `seeding`, `ready`, `failed`, `offline`, `recovering`) and `last_failover?: {at, from_node, to_node}` describe high availability. Adding standbys restarts the primary so it starts pushing; a removed standby is deleted with its volumes. Audited `storage.standbys` with node IDs only. |
+| PUT | `/standbys` | Owner only; no `?environment`. `{nodes: [node_id, ...]}` (required, may be empty) chooses at most two standby nodes for a managed source: online workers, distinct, not the primary's node, else 422 `invalid`; attached storage is 409. Optional `read_nodes: [node_id, ...]` (each one of `nodes`, else 422 `invalid` on `read_nodes`) names the standbys that serve reads; absent, every standby keeps its role, `[]` clears them, and a standby the call creates starts without the role. Returns the storage view, whose `standbys: [{node_id, node_name?, status, error?, last_sync_at?, read, read_status?, read_error?}]` (`provisioning`, `seeding`, `ready`, `failed`, `offline`, `recovering`) and `last_failover?: {at, from_node, to_node}` describe high availability. `read` is the owner's choice; `read_status` (`pending`, `ready`, `failed`; absent when `read` is false) says whether the gateways send reads to it yet: `ready` means the standby is `ready` and every active binding's read-only key on it was verified by use (a read succeeded and a write was refused), `failed` carries a fixed `read_error` text, never a key. Adding standbys restarts the primary so it starts pushing; a removed standby is deleted with its volumes, and changing only roles restarts nothing. Audited `storage.standbys` with node IDs only (`read_nodes` too when sent). |
+| PUT | `/cluster` | Member; no `?environment`. `{nodes: [node_id, ...], replicas?: 2..members, allow_stretch?: bool}`: storage as a Raft **cluster** of VaultS3 members, one hidden storage service pinned to each node. Without storage it creates a cluster of 3 or 5 members (online workers that take new work, distinct, one region unless `allow_stretch`, their agent able to forward the Raft port; else 422 `invalid` with the `field`), copies default to `min(members, 3)`, and returns at once with `cluster.state: "forming"`. On a cluster it adds the nodes not yet members (a superset of the current ones, 3 or 5 in all; 409 `quorum` unless every member is healthy and the last repair left nothing unplaced) and applies a new `replicas` with a rolling restart. **Single-node storage is not converted in place** (409 `conflict`): use `/cluster/migrate`, which keeps it serving while the cluster is filled. One change at a time (409 `cluster_busy`). Quota counts every member. Audited `storage.cluster` with node IDs, never a key. |
+| POST | `/cluster/members/{member}/remove` | Member. `{member}` is a member's service ID from `cluster.members[].service_id` (404 for anything else, including another organization's service). Takes the member out: drain, leave, repair the rest, then delete its service and volumes. 409 `quorum` when it would leave fewer than 3 members, fewer members than copies, or a majority that is not live (the panel enforces this; upstream refuses nothing). Audited `storage.cluster.remove`. |
+| POST | `/cluster/members/{member}/replace` | Member. Optional `{node_id}` (default: the member's own node). For a member that is gone for good: a fresh member starts, the old one leaves the Raft configuration, the new one joins, repair restores the copies, the old service is deleted. 409 `quorum` unless a majority of the current members is live without it. Nothing replaces a member by itself. Audited `storage.cluster.replace`. |
+| POST | `/cluster/migrate` | Owner; no `?environment`. `{nodes, replicas?, allow_stretch?}` (the rules of `PUT /cluster`): builds a cluster beside the project's Berth-managed single-node storage and moves everything into it without losing data. Returns the view at once with `cluster.migration.step: "forming"`. 409 `conflict` for storage that is attached, owned by a service, already a cluster, or while an archive is kept; 409 `not_ready` when the current storage does not answer. On a migration that **failed** (`cluster.migration.failed`) the same call (body ignored, may be empty) retries it. Audited `storage.migrate` (node IDs; `storage.migrate.retry` for a retry). See [Migrating single-node storage into a cluster](#migrating-single-node-storage-into-a-cluster). |
+| POST | `/cluster/migrate/cancel` | Owner. Stops a migration that has not switched over yet and deletes the members it created; the current storage was never touched. 409 `conflict` when no migration runs. Audited `storage.migrate.cancel`. |
+| POST | `/archive/rollback` | Owner. `{confirm}` must be the project's name (422 `confirm_required`). Switches the storage back to the archive: what was written to the cluster since the switch is copied back (diff passes in reverse), then the document, domains and binding keys move back, the bound applications restart once and the cluster becomes the archive. 404 without an archive; 409 `still_finishing` until the switch has revoked its keys and restarted the applications; 409 `not_ready` when the archive does not answer; on a rollback that failed the same call retries it. Audited `storage.archive.rollback`. |
+| DELETE | `/archive` | Owner. `{confirm}` (body, or `?confirm=`) must be the project's name (422 `confirm_required`). Deletes the archive's services and volumes for good; a rollback in progress is stopped. 404 without an archive. Audited `storage.archive.delete`. |
+| POST | `/cluster/repair` | Member. Runs a replica repair scan on every member, round after round until one finds nothing to do; the view's `cluster.repair` and `cluster.operation` show progress. Audited `storage.cluster.repair`. |
+| GET | `/buckets/{bucket}/cache` | The bucket's CDN cache setting: `{settings: {mode, ttl_seconds, swr_seconds, max_object_mb}, default, public}`. `mode` is `ttl` (default), `revalidate` or `off`; a new bucket has `ttl`, 60 s fresh, 300 s stale-while-revalidate, objects up to 8 MiB (`default: true` until one is saved). Any role of the org may read; `Cache-Control: no-store`. |
+| PUT | `/buckets/{bucket}/cache` | Member. `{mode?, ttl_seconds?, swr_seconds?, max_object_mb?}`: given fields replace the current setting's, the rest stay (`ttl_seconds` and `swr_seconds` 0 to one year, `max_object_mb` 1 to 256, else 422 `invalid`). The setting only fills in what an object leaves unsaid: an object's own `Cache-Control` wins. Saving it changes the download domains' cache generation, so every ingress node drops what it cached for the bucket. Pushes routes; audited `storage.bucket.cache` with the settings. Returns the same view as GET. |
+| POST | `/buckets/{bucket}/cache/purge` | Member. Optional `{prefix}` (an absolute path as visitors request it, at most 512 characters, else 422); without one the whole bucket. Records a purge for each of the bucket's own public download domains (never a hostname from the request) that every ingress node runs once; 202 `{accepted: true, hosts}`, 503 when the edge cache is not available. Audited `storage.bucket.cache.purge`. Overwrites and deletes are not purged by themselves: the longest an object stays stale is its TTL plus stale-while-revalidate (see [EDGE-CACHE.md](EDGE-CACHE.md) "Storage hosts"). |
 | GET | `/domains` | `{items, next}` of S3 API endpoints and selected environment's public bucket domains. `storage_endpoint` identifies authenticated S3 routes, `storage_custom` identifies user-owned API domains, and `is_default` / `is_primary` distinguish the platform default from the effective address. Includes safe certificate metadata. |
-| POST | `/domains` | `{hostname, kind: "endpoint"}` adds a custom authenticated S3 API alias. The existing `{hostname, bucket}` creates a public download domain and requires a public bucket. Both reject platform-reserved hostnames and follow existing project TLS issuance/reuse. |
+| POST | `/domains` | `{hostname, kind: "endpoint"}` adds a custom authenticated S3 API alias. The existing `{hostname, bucket}` creates a public download domain and requires a public bucket. On ingress nodes whose agent advertises `edge_storage` the download domain is an edge storage host (cached, no hop through the panel); on others it keeps the panel's anonymous proxy. Both reject platform-reserved hostnames and follow existing project TLS issuance/reuse. |
 | PUT | `/endpoint` | `{domain_id}` selects an API alias belonging to this project's source environment. Requires an issued, deployed, valid covering certificate; returns the updated storage view. Redeploy bound applications to update `BERTH_S3_ENDPOINT`. |
 | POST | `/domains/{domain}/dns-check` | Member-only DNS check after project/environment authorization. Returns `{domain, status, resolved, expected, message}`; rate-limited and CSRF protected. |
 | DELETE | `/domains/{domain}` | Removes a custom bucket domain or inactive custom API alias. The default and effective primary endpoint cannot be deleted. |
+
+### Migrating single-node storage into a cluster
+
+`POST /cluster/migrate` (owners) moves a project's Berth-managed single-node storage, with its
+standbys, into a cluster of 3 or 5 members. The old storage **keeps serving, untouched,** until the
+switch; a failure before the switch leaves it exactly as it was.
+
+1. **forming.** The panel creates the member services (one hidden service per node, new volumes,
+   so a node may be one that already runs the old storage) and forms the Raft cluster. They count
+   toward the organization's quota while both exist. `cluster.migration.step` is `forming`.
+2. **copying** (pass 1). Every bucket, its settings (public policy, CORS; cache settings live in the
+   panel) and every object are copied with the same stream copy standbys use. The view's
+   `objects_scanned` / `bytes_scanned` are what the pass has listed so far and `pass_objects_copied`
+   / `pass_bytes_copied` what it has written; the totals over all passes are `objects_copied` /
+   `bytes_copied`.
+3. **diffing** (passes 2 to n). Each pass copies what is new or differs, including buckets created
+   meanwhile. When a pass copies at most 25 objects and 64 MiB the next one is the final pass; if
+   writes keep outrunning the copy for 30 passes the migration stops as failed.
+4. **final.** One more diff pass right before the switch. If it still finds more than that, the
+   migration goes back to diffing.
+5. **The switch**, in one transaction: the document's service, administrator key, endpoint and the
+   domain rows move to the cluster's head; every active binding gets a new key on the cluster
+   (issued before the transaction, so a failure there changes nothing) and its old key is queued
+   for revocation; the old source and standbys become the **archive**. Right after it the panel
+   revokes the old keys, queues a `config` redeploy that keeps the live image for every bound
+   application that is running, and copies what the old storage accepted after the final pass.
+   Applications that are not running pick their new key up when they next deploy.
+
+Consequences the console states before it starts: a bound application gets 403 from the revocation
+of its old key until its restart finishes (the same window as a standby failover), and
+**pre-signed URLs issued before the switch stop working** because the signing keys are revoked.
+
+A step that fails is retried; after three failures in a row the migration is `failed`
+(`cluster.migration.failed`, with `error`), waits for the owner and leaves the old storage serving.
+Retry it with `POST /cluster/migrate` or cancel it. Cancelling deletes the new members and their
+volumes. While a migration runs, `PUT /standbys`, disabling storage and a second migration are
+refused with 409.
+
+**The archive** (`archive`) holds the old source and its standbys read-only for 7 days: its binding
+keys are revoked and nothing routes to it, so only the panel touches it. `status` is `finishing`
+while keys are revoked and applications restarted, `ready` after, `rolling_back` during a rollback.
+Within the 7 days the owner can `POST /archive/rollback`, or delete it early with `DELETE /archive`;
+after them the panel deletes it. A rollback runs the switch backwards with the same diff passes,
+and then the cluster is the archive, so it can be switched back to the same way. Objects deleted on
+one storage are not deleted on the other by a copy, in either direction, so an object deleted
+during a migration (or after the switch, before a rollback) can reappear.
 
 The dashboard file manager uses the same-origin content endpoints, so its uploads, previews and
 downloads do not need bucket CORS or a relaxed panel CSP. CORS settings apply to applications
@@ -3669,8 +3972,37 @@ Use an application S3 SDK for larger objects or multipart/resumable workflows.
 
 Application variables are injected only at deployment dispatch:
 `BERTH_S3_ENDPOINT`, `BERTH_S3_REGION`, `BERTH_S3_BUCKET`, `BERTH_S3_ACCESS_KEY_ID`,
-`BERTH_S3_SECRET_ACCESS_KEY`, `BERTH_S3_FORCE_PATH_STYLE=true`. Use a normal S3 SDK with path
-style addressing. Node.js, native Bun S3, Python and Go examples are available in the storage connection
+`BERTH_S3_SECRET_ACCESS_KEY`, `BERTH_S3_FORCE_PATH_STYLE=true`, and, on nodes whose agent runs the
+node-local S3 gateway, `BERTH_S3_INTERNAL_ENDPOINT=http://s3.berth.invalid:7305`. Once a standby
+serves reads (`read: true` and a verified read key) and the application is deployed, it also gets
+`BERTH_S3_READ_ENDPOINT`, `BERTH_S3_READ_ACCESS_KEY_ID` and `BERTH_S3_READ_SECRET_ACCESS_KEY`: a
+read-only credential (GetObject and ListBucket on the binding's bucket, on every member) and where
+to send reads. On a node whose agent runs the gateway with the read port the endpoint is
+`http://s3.berth.invalid:7306`, answered by the nearest read standby (this node's region, else any
+read standby, else the source) and refusing anything but GET and HEAD with 403 `AccessDenied`;
+elsewhere it is the public `BERTH_S3_ENDPOINT` address, which reaches the source. A standby is up
+to about a second behind: read a key you just wrote from `BERTH_S3_ENDPOINT` or retry a 404 there.
+The read variables are never returned by any API and are redacted from logs like the others.
+Applications deployed before a standby first served reads need one redeploy to get them.
+**Keys and failover.** The internal gateway checks the signature of each request (with the secret
+the panel holds for the key id the application signed with) and signs the same request again with
+the key of the member it forwards to, so after a failover an application that still holds the
+former primary's key keeps working without a redeploy: no 403 on `BERTH_S3_INTERNAL_ENDPOINT` or
+`BERTH_S3_READ_ENDPOINT`. What it cannot translate: `aws-chunked` streaming uploads (the chunks
+are signed with the key), presigned URLs and anything sent to the public `BERTH_S3_ENDPOINT`.
+Those need the new key, which a redeploy brings; the failover queues that redeploy for bound
+applications as before. A gateway whose agent predates the read port is sent no read standby and
+no keys, and behaves as it did. Use a normal S3 SDK
+with path style addressing. `BERTH_S3_ENDPOINT` is the public HTTPS address and is always set; server-side
+clients should use `BERTH_S3_INTERNAL_ENDPOINT` when it is present (it reaches the storage through the
+agent on the application's own node, picks the nearest healthy member and retries past a member that
+is down) and fall back to `BERTH_S3_ENDPOINT` when it is not. Sign requests for the endpoint you send
+them to: the gateway forwards the request as it came (only the `Authorization` header can change, see
+above), so the signed `Host` is `s3.berth.invalid:7305` (`:7306` for reads), taken from the endpoint
+by any S3 SDK; do not override it. Presigned URLs are for browsers and must be
+generated against `BERTH_S3_ENDPOINT`, whose host the browser will use. The internal endpoint is plain
+HTTP on the container's own bridge and exists only inside the environment; it needs the application
+redeployed after its node's agent is upgraded. Node.js, native Bun S3, Python and Go examples are available in the storage connection
 page. These are server credentials; browser code receives short-lived signed URLs instead.
 Write bindings grant data operations, not IAM, bucket policy, CORS or other administration.
 
@@ -3922,6 +4254,43 @@ independently of previews.
 
 Credential writes accept `name`, `server`, `username`, `password`; create requires password,
 update may omit it. Read responses expose metadata and `password_last4`, never the password.
+
+### Registry check (new-service wizard)
+
+`POST /orgs/{org}/registry/check` (member, scope `services:read`; `berth registry check`) body
+`{image}` → `{host, public, has_credential, reason?}`. It answers, before a service exists,
+whether the image pulls without credentials and whether this org has a credential for its
+registry:
+
+- `host`: the registry as the image names it (`docker.io` for Docker Hub short names).
+- `public`: `true` (the manifest was served anonymously), `false` (the registry asked for
+  credentials: a 401 or 403 on the token or the manifest, or Basic-only auth) or `"unknown"`.
+  `reason` explains `"unknown"`: `blocked_address`, `unreachable`, `timeout`, `not_found` (404:
+  a missing image and a private one look alike on some registries), `unsupported`.
+- `has_credential`: this org has a registry credential for `host` (Docker Hub's aliases and an
+  explicit `:443` are one registry). Only the org's own credentials count, and nothing about them
+  is returned.
+
+The panel probes anonymously with the standard token flow (`GET /v2/` and its
+`WWW-Authenticate`, an anonymous token for `repository:<name>:pull`, `HEAD` on the manifest) and
+never sends a stored credential. Requests are https only, without redirects or environment
+proxies, with short timeouts (4 s per request, 8 s in all), and refuse loopback, private,
+link-local, CGNAT and unspecified addresses after DNS resolution, for the registry and for the
+token realm. Answers are cached for 30 s. Limited to 30 checks a minute per user (429 with
+`Retry-After`); an invalid reference is 422 `image`. Responses carry `Cache-Control: no-store`.
+The check is advisory: a failed or slow check never blocks creating a service.
+
+**Pull failures.** When a pull is refused (`unauthorized`, `denied`, 401 or 403, or
+`manifest unknown` / `not found`, in Docker and Podman wording) the deployment `error` and the
+timeline `failed` event say so in plain words, naming the registry and whether a credential
+was used, followed by `Registry said: <the engine's text>`. The wording is stable, because the
+console links on it: `…: the registry <host> refused access…` or `…: the registry <host> did not
+find the image…`, then `and no registry credential was used for <host>` or `and the credential
+Berth sent for <host> was not accepted for it`. For `ghcr.io` it says a classic personal access
+token with `read:packages` is needed (a GitHub App installation token is not accepted by the
+container registry) and points to Settings → Registry credentials. No credential value is ever
+part of the message. Other pull failures (network, timeout) keep the plain `could not pull
+<image> on node <node>: <error>`.
 Tenant IDs are always resolved through the org scope.
 
 Deployment creation accepts `mode:rebuild|redeploy`, default `rebuild`. Redeploy uses the live
@@ -3993,16 +4362,77 @@ application's own store, such as Redis) decides the holder and the others forwar
 
 ## Optional WAF
 
-Platform administrators use `GET/PUT /platform/waf` and `POST /platform/waf/reinstall`.
+Platform administrators use `GET/PUT /platform/waf` and `POST /platform/waf/reinstall`, and
+read matching events of every organization with `GET /platform/waf/events` (`{items,next}`,
+newest first; filters `action` `block`/`log`, `org`, `request_id`, `before`, `limit` 1–200,
+default 50; each item is a project event plus `org_name`, `project_name`, `service_name` and
+`environment_name`; an unknown `org` gives an empty list; `Cache-Control: no-store`).
 Project members read `GET /orgs/{org}/projects/{project}/waf`, `/waf/events`, and `/waf/stats`;
 member/owner writes use `PUT .../waf`, `POST .../waf/exclusions` and
 `DELETE .../waf/exclusions/{exclusion}`. All paths have the normal `/api/v1` prefix.
 Production/previews independently support `response_headers` (default false), enabled,
-mode, paranoia and fail_mode. Stats are retained matching-event totals, not throughput.
+mode, paranoia and fail_mode. The project-wide `api_compat` (default false, also for projects
+saved before it existed) widens two CRS allow-lists for REST APIs in block mode: methods gain
+`PUT`, `PATCH` and `DELETE` (CRS rule 911100) and request body types gain
+`application/octet-stream`, `text/plain`, `application/x-ndjson`, `application/vnd.api+json`,
+`application/merge-patch+json`, `application/json-patch+json` and `application/graphql` (rule
+920420). `TRACE`, `CONNECT` and every other rule stay enforced; the lists are fixed, never
+caller text. Stats are retained matching-event totals, not throughput.
 Platform `client_ip.mode` uses `cloudflare` for automatic direct/Cloudflare detection, or
 `custom` with an explicit header and trusted CIDRs. Legacy `direct` input and stored values
 normalize to `cloudflare`; the default is automatic. Custom mode remains independent.
 See [WAF.md](WAF.md) for contracts, filters, privacy and effective-policy rules.
+
+### Custom rules and presets
+
+Rules are part of the project's WAF settings and are judged by the ingress edge
+([WAF.md](WAF.md) "Custom rules and presets"). Reads need `projects:read`, writes
+`projects:write` plus member/owner; writes carry the CSRF header like every session write.
+Every ID is loaded through the organization-scoped store: another organization's project or
+rule is `404`. All responses are `Cache-Control: no-store`; `503` while the platform WAF feature
+is not available.
+
+A rule:
+
+```json
+{"id":"wfr_…","code":970001,"name":"WordPress probes","enabled":true,"action":"block","scope":"all",
+ "conditions":[{"field":"path","op":"under","values":["/wp-admin"],"not":false}],
+ "rate":null,"preset":{"id":"wordpress-probes","version":1}}
+```
+
+`field`/`op`: `path` with `equals|under|prefix|suffix|contains`; `method` `in`; `user_agent`
+`contains|empty`; `client_ip` `in`; `country` `in`. `action` is `log|block`, `scope`
+`all|production|previews`. `id`, `code` and `preset` are server-owned. `rate`
+(`{"requests":n,"window_seconds":s}`) is described below; a build without rate limiting
+(`core.WAFRateLimitSupported`) refuses it with `501`.
+
+| Method | Path | Body → result |
+|---|---|---|
+| GET | `/orgs/{org}/projects/{project}/waf` | `{settings, platform_enabled, max_paranoia, allow_block_mode, effective: {production, previews}, geo_available, rule_updates, rules_warning?, routes_warning?}`. `settings` gains `rules` (list), `next_rule_code` and `api_compat`. `effective.*.rules` are the enabled rules of that environment kind (codes, actions, conditions only). `geo_available`: a ready country database exists, so country rules can match. `rule_updates`: rule id → newer catalogue version of its preset (informational). `rules_warning`: the project has enabled rules and ingress nodes whose agent cannot evaluate them |
+| PUT | `/orgs/{org}/projects/{project}/waf` | Merged into the stored settings as before. `rules`, when present, replaces the list: an entry whose `id` is stored keeps its `code` and `preset`; any other entry becomes a new rule with a new id and the next code. `next_rule_code` in the body is ignored. `422` invalid, `501` only for a feature the build lacks (`api_compat: true`, a rate rule). Returns the GET shape |
+| GET | `/orgs/{org}/projects/{project}/waf/presets` | `{items: [preset]}`, preset: `{id, version, category: "compat\|probes\|bots\|rate\|access\|geo", kind: "rules\|setting", action, recommended, risk: "low\|medium\|high", requires: ["rate_limit"\|"geo"\|"api_compat"], params: [{name, kind: "paths\|cidrs\|countries", required, default?}], available, unavailable_reason?, rules: [rule for the default parameters, empty when a required parameter has no default]}`. Static: no tenant data |
+| POST | `/orgs/{org}/projects/{project}/waf/presets/{preset}/apply` | `{params?: {name: [values]}, action?: "log\|block"}` → `201 {rules: [created rules]}`. Copies the preset; the rules are ordinary rules with `preset.{id,version}`. `404` unknown preset, `422` invalid or missing parameters, `409` more than 50 rules or no codes left, `501` the preset needs a feature this build lacks |
+| POST | `/orgs/{org}/projects/{project}/waf/rules` | `{name, action, conditions, enabled?: true, scope?: "all", rate?}` → `201` rule |
+| PATCH | `/orgs/{org}/projects/{project}/waf/rules/{rule}` | any of `name, enabled, action, scope, conditions, rate` (`rate: null` removes it); other fields are `422` → `200` rule |
+| DELETE | `/orgs/{org}/projects/{project}/waf/rules/{rule}` | `204`. The rule's code is never assigned again |
+
+Audit actions: `project.waf.preset_apply` (`preset`, `version`, `action`, `codes`),
+`project.waf.rule_add`, `project.waf.rule_update` (`code`, `fields`), `project.waf.rule_delete`,
+and `project.waf.update`, which now records `production`/`previews` (`enabled`, `mode`,
+`paranoia`), `api_compat`, the rule count and `changed` (the names of the settings that
+changed). They carry rule shapes, never condition values.
+
+The node WAF status in `GET /platform/waf` gains `rules_unsupported` and `rate_unsupported` (each
+omitted when false): the node's agent cannot evaluate rules at all, or evaluates them but cannot
+count requests for rules with `rate`. `rules_warning` covers both (it names the rate limits only
+when the project has an enabled rate rule).
+
+`rate` is `{requests: 1–10000, window_seconds: 1–3600}`. A rule with it counts only the requests
+that match its conditions, per client address and per ingress node, and hits once the client is
+over the limit: `block` answers `429` (`WAF_RATE_LIMITED`) with `Retry-After`, `log` records it
+(WAF.md "Rate limiting"). **Events** (`GET .../waf/events`) gain `count`: the number of requests
+the event stands for, present only when more than one (the node merges the same rules, client,
+host and action within 10 seconds); `at`, `request_id` and `method` are the first request's.
 
 
 ## Optional JavaScript extensions
@@ -4049,7 +4479,7 @@ the existing Danger zone entry and URL remain unchanged.
 ## Geographic routing
 
 See [GEO-ROUTING.md](GEO-ROUTING.md) for activation and fallback semantics.
-Platform admins use GET/PUT `/platform/geo` with `{enabled,default_node,rules:[{country,regions}]}` (GET also returns the server-owned `default_node_auto`: the default node was picked automatically because it was saved empty; PUT ignores it, and any non-empty `default_node` is explicit, the control node included);
+Platform admins use GET/PUT `/platform/geo` with `{enabled,city,default_node,rules:[{country,regions}]}` (`city`, default false: ingress nodes load db-ip City Lite in addition to the country database, which keeps deciding the country, and the edge sets the `X-Berth-Client-City/-Region/-Latitude/-Longitude` request headers, see [GEO-ROUTING.md](GEO-ROUTING.md#city-headers); a PUT that leaves it out turns it off; each node in the GET reports `database` (the country database), `city`, `city_database` and `city_bytes`) (GET also returns the server-owned `default_node_auto`: the default node was picked automatically because it was saved empty; PUT ignores it, and any non-empty `default_node` is explicit, the control node included);
 `revision` is server-owned, and saved enabled is distinct from observed active.
 Node PATCH accepts admin-owned `region`. Members read GET `/orgs/{org}/services/{service}/geo`;
 member/owner PUT saves `{production,previews}` for eligible public stateless HTTP services.
@@ -4069,13 +4499,19 @@ See [EDGE-CACHE.md](EDGE-CACHE.md). All paths have the `/api/v1` prefix; respons
 `GET /nodes` adds `edge_cache` to each node: the status above as of the node's last heartbeat,
 or `null` when the node is not connected or its agent has no cache.
 
+`GET /nodes` also adds `s3_gateway` to each node: `{connections, environments, dial_failures,
+members_down}`, the node's object storage gateway as of its last heartbeat added up over its
+environments (`dial_failures` count from the agent's start; `members_down` is how many storage
+members its probes see down), or `null` when the node reports none, is not connected or has been
+silent for 60 s.
+
 ## Edge overview
 
 See [EDGE-OVERVIEW.md](EDGE-OVERVIEW.md). `/api/v1` prefix, `Cache-Control: no-store`.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/platform/edge/overview` | admin: `{totals: {ingress, activating, failed, connected}, cache: {settings, nodes, entries, memory_bytes, disk_bytes, memory_limit_bytes, disk_limit_bytes}, waf: {enabled} \| null, geo: {enabled, state, database_version, error?} \| null, nodes: [row]}`. A row: `{node, name, version, connected, ingress, ingress_phase?, ingress_error?, edge: {running, port, error?} \| null, control: {path, remote_addr, dial_addr?, switch_error?} \| null, http3, compression, cache: edge_cache \| null, waf: {state, version, error?, blocked, blocked_24h, profiles, dropped_profiles} \| null, geo: {state, version, revision, error?, bytes, loaded_at, age_seconds} \| null, http: {requests_per_second, at} \| null}`. `http3` and `compression` are `"on"`, `"off"` or `"unknown"`. `blocked_24h`, `profiles`, `loaded_at` and `age_seconds` are `null` when the agent does not report them. Rows are the nodes that serve ingress or have an `ingress_phase`. The cache limits are the platform setting times the nodes that report a cache. 503 without the agent registry |
+| GET | `/platform/edge/overview` | admin: `{totals: {ingress, activating, failed, connected}, cache: {settings, nodes, entries, memory_bytes, disk_bytes, memory_limit_bytes, disk_limit_bytes}, waf: {enabled} \| null, geo: {enabled, state, database_version, error?} \| null, nodes: [row]}`. A row: `{node, name, version, connected, ingress, ingress_phase?, ingress_error?, edge: {running, port, error?} \| null, control: {path, remote_addr, dial_addr?, switch_error?} \| null, http3, compression, cache: edge_cache \| null, waf: {state, version, error?, blocked, blocked_24h, profiles, dropped_profiles} \| null, geo: {state, version, revision, error?, bytes, database?, city?, loaded_at, age_seconds} \| null, http: {requests_per_second, at} \| null}`. `http3` and `compression` are `"on"`, `"off"` or `"unknown"`. `blocked_24h`, `profiles`, `loaded_at` and `age_seconds` are `null` when the agent does not report them. Rows are the nodes that serve ingress or have an `ingress_phase`. The cache limits are the platform setting times the nodes that report a cache. 503 without the agent registry |
 
 ## Node Edge runtime logs
 

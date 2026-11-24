@@ -1,0 +1,11 @@
+# The CI stand-in for a Podman node: the pinned Podman release plus the tools the suites use,
+# and an nft shim for runner kernels without nft_fib_inet (see nft-shim.sh).
+ARG PODMAN_IMAGE
+FROM ${PODMAN_IMAGE}
+RUN dnf install -y -q iptables-nft iproute && dnf clean all
+COPY fib-mark.nft /usr/local/share/berth-ci/fib-mark.nft
+COPY nft-shim.sh /usr/local/libexec/berth-ci/nft-shim
+RUN chmod 0755 /usr/local/libexec/berth-ci/nft-shim && \
+    nft=$(readlink -f "$(command -v nft)") && mv "$nft" "$nft.real" && \
+    ln -s /usr/local/libexec/berth-ci/nft-shim "$nft" && \
+    printf '%s\n' "$nft.real" > /usr/local/share/berth-ci/nft-real

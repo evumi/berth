@@ -296,8 +296,12 @@ func TestStorageRemovedVolumeNodeFailsClosed(t *testing.T) {
 	if pin, _ := e.st.Org(e.org).VolumeNode(context.Background(), "svc_storage", e.env); pin != node {
 		t.Fatalf("lost data pin: %q", pin)
 	}
-	if !strings.Contains(e.events(second.ID), "restore its data") {
-		t.Fatal(e.events(second.ID))
+	// The failure event is written just after the status: wait for it rather than race it.
+	for deadline := time.Now().Add(2 * time.Second); !strings.Contains(e.events(second.ID), "restore its data"); {
+		if time.Now().After(deadline) {
+			t.Fatal(e.events(second.ID))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

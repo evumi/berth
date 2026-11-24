@@ -13,6 +13,10 @@ import (
 // every possible member up front, so a member joining or leaving needs no proxy change.
 type mysqlEngine struct{}
 
+// mysqlFollowRetry bounds how long a replaced member on its own data is asked to follow before
+// the deployment copies the primary's data to it again.
+const mysqlFollowRetry = time.Minute
+
 func (mysqlEngine) joined(ctx context.Context, c *cluster, m int, fresh bool) error {
 	inst := c.inst[m]
 	if m == c.primary() {
@@ -28,14 +32,20 @@ func (mysqlEngine) joined(ctx context.Context, c *cluster, m int, fresh bool) er
 			return fmt.Errorf("could not copy the primary's data: %w", err)
 		}
 	}
-	// A clone restarts the server, so it is briefly unreachable.
+	// A clone restarts the server, so it is briefly unreachable. A replaced member on its old
+	// data passes its health check before mysqld takes local connections (seen under gVisor:
+	// ~10 s), so it gets a shorter retry too; failing at once made the deployment copy all of
+	// the primary's data to it again.
 	deadline := c.r.now().Add(memberReadyTimeout)
+	if !fresh {
+		deadline = c.r.now().Add(mysqlFollowRetry)
+	}
 	for {
 		_, err := c.control(ctx, inst, "follow", primary, "")
 		if err == nil {
 			return nil
 		}
-		if !fresh || !c.r.now().Before(deadline) {
+		if !c.r.now().Before(deadline) {
 			return fmt.Errorf("could not follow the primary: %w", err)
 		}
 		if serr := c.r.o.cfg.Sleep(ctx, 2*time.Second); serr != nil {
@@ -88,6 +98,16 @@ func (e mysqlEngine) switchover(ctx context.Context, c *cluster, to int) (err er
 			err = errors.Join(err, fmt.Errorf("the proxies could not resume: %w", rerr))
 		}
 	}()
+	// ProxySQL's read_only monitor moves the target into the writer hostgroup as soon as the
+	// promotion makes it writable (read_only is what its monitor checks, and promote clears it
+	// without a restart), possibly before the other members follow it or an older agent's
+	// restartPromoted ran: writes sent in between were refused. Pausing it too keeps them
+	// waiting until release resumes every member.
+	for _, p := range c.proxyList() {
+		if _, err := c.control(ctx, p, "proxy_pause", c.alias(to), ""); err != nil {
+			return fmt.Errorf("the proxies could not pause member %d: %w", to, err)
+		}
+	}
 	if err := c.beginPromotion(ctx, to); err != nil {
 		return err
 	}
@@ -99,8 +119,14 @@ func (e mysqlEngine) switchover(ctx context.Context, c *cluster, to int) (err er
 	if err := c.finishPromotion(ctx, to, perr); err != nil {
 		return err
 	}
-	if err := c.restartPromoted(ctx, to); err != nil {
-		return err
+	// Its container still says replica of the former primary. Recreating it (restartPromoted)
+	// holds writes for as long as MySQL takes to start (~20 s under gVisor), which most drivers
+	// time out on, so the member is marked as promoted instead: a restart of this container
+	// starts it as the primary. An agent without mark_promoted gets the restart.
+	if _, err := c.control(ctx, c.inst[to], "mark_promoted", "", ""); err != nil {
+		if err := c.restartPromoted(ctx, to); err != nil {
+			return err
+		}
 	}
 	// The old primary is not repointed here: it is replaced as a replica afterwards.
 	var errs []error

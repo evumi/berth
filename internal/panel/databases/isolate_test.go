@@ -353,6 +353,8 @@ func TestPrefixedLinkVariablesIncludesBaseAndSplitKeys(t *testing.T) {
 	want := map[string]string{
 		"REDIS_URL": "redis://app:pw@db:6379/3", "CACHE_HOST": "db", "CACHE_PORT": "6379",
 		"CACHE_USER": "app", "CACHE_PASSWORD": "pw", "CACHE_NAME": "3", "CACHE_URL": "redis://app:pw@db:6379/3", "CACHE_DB": "3",
+		// A bound link has no read route of its own: the read URL is the link's one address.
+		"REDIS_READ_URL": "redis://app:pw@db:6379/3",
 	}
 	if len(got) != len(want) {
 		t.Fatalf("got %v", got)
@@ -368,7 +370,7 @@ func TestPrefixedLinkVariablesIncludesBaseAndSplitKeys(t *testing.T) {
 	// prefix "" is the ordinary, unprefixed shape every pre-existing link still gets: index 0,
 	// exactly like every other redis URL this package has ever produced (URLAt), regardless of
 	// c.Database. Only a prefixed (bound) link ever points at a different index.
-	if got := PrefixedLinkVariables("redis", "", "db", 6379, c); len(got) != 1 || got["REDIS_URL"] != "redis://app:pw@db:6379/0" {
+	if got := PrefixedLinkVariables("redis", "", "db", 6379, c); len(got) != 2 || got["REDIS_URL"] != "redis://app:pw@db:6379/0" || got["REDIS_READ_URL"] != got["REDIS_URL"] {
 		t.Fatalf("unprefixed = %v", got)
 	}
 }

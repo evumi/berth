@@ -3,6 +3,8 @@ package wafengine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +29,9 @@ import (
 type entry struct {
 	profile core.WAFProfile
 	waf     coraza.WAF
+	// key is compileKey(profile): profiles that differ only in what compilation does not read
+	// (block mode, timeout, client IP) share one compiled waf.
+	key string
 }
 type profiles map[string]entry
 type pending struct {
@@ -94,6 +99,27 @@ const (
 // would only need a long URI or many headers to switch the inspection off.
 var errOverLimit = errors.New("WAF request exceeds limit")
 
+// compileKey identifies what compile builds a rule set from. A profile's id hashes every field,
+// so flipping log to block, changing the timeout or a Cloudflare range refresh would otherwise
+// compile (and hold in memory) a second CRS instance for the same rules. Block and the timeout
+// act in verdict/the caller, never in the compiled directives. TestCompileKeyCoversProfileFields
+// fails when a profile field is added without deciding which side it is on.
+func compileKey(p core.WAFProfile) string {
+	b, _ := json.Marshal(struct {
+		Paranoia, Threshold, BodyLimitKB int
+		ResponseHeaders, APICompat       bool
+		Exclusions                       []core.WAFExclusion
+	}{p.Paranoia, p.AnomalyThreshold, p.BodyLimitKB, p.ResponseHeaders, p.APICompat, p.Exclusions})
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// apiCompatDirective widens the CRS allow-lists in crs-setup (it must run before the rules are
+// included: rule 901 only fills these variables when they are unset). Both values are fixed
+// constants; TRACE and CONNECT stay refused, as do all other content types.
+const apiCompatDirective = `SecAction "id:10300,phase:1,pass,nolog,setvar:'tx.allowed_methods=GET HEAD POST OPTIONS PUT PATCH DELETE',setvar:'tx.allowed_request_content_type=|application/x-www-form-urlencoded| |multipart/form-data| |text/xml| |application/xml| |application/soap+xml| |application/json| |application/merge-patch+json| |application/json-patch+json| |application/vnd.api+json| |application/x-ndjson| |application/graphql| |application/octet-stream| |text/plain|'"
+`
+
 var compile = func(p core.WAFProfile) (coraza.WAF, error) {
 	if err := p.Validate(); err != nil {
 		return nil, err
@@ -117,6 +143,9 @@ SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:1,t:none,deny,status:400,no
 SecRule ARGUMENTS_LIMIT_REACHED "@eq 1" "id:%d,phase:2,t:none,deny,status:400,nolog,tag:'attack-generic'"
 SecRule REQUEST_HEADERS:`+truncatedHeader+` "@streq 1" "id:10902,phase:1,t:none,pass,nolog,ctl:ruleRemoveById=200002"
 `, max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), max(p.BodyLimitKB*1024, 1), p.Paranoia, p.Paranoia, p.AnomalyThreshold, argumentsLimit, RuleArgumentsLimit, RuleArgumentsLimit+1)
+	if p.APICompat {
+		directives.WriteString(apiCompatDirective)
+	}
 	for i, x := range p.Exclusions {
 		action := fmt.Sprintf("ctl:ruleRemoveById=%d", x.RuleID)
 		if x.Target != "" {
@@ -157,6 +186,12 @@ func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) ([]core.WA
 	defer e.configure.Unlock()
 	next := profiles{}
 	old := *e.tab.Load()
+	// Compiled rule sets by compileKey, from the previous table and from this call, so a profile
+	// that differs only in uncompiled fields reuses one instead of compiling its own.
+	compiled := map[string]coraza.WAF{}
+	for _, v := range old {
+		compiled[v.key] = v.waf
+	}
 	var failed []core.WAFConfigureFailure
 	for _, p := range ps {
 		if ctx.Err() != nil {
@@ -175,12 +210,25 @@ func (e *Engine) Configure(ctx context.Context, ps []core.WAFProfile) ([]core.WA
 			next[p.ID] = v
 			continue
 		}
-		w, err := compile(p)
-		if err != nil {
+		// Validate covers fields the key leaves out (timeout, client IP), so a profile is
+		// checked even when it reuses another's compiled rules.
+		if p.Validate() != nil {
 			failed = append(failed, core.WAFConfigureFailure{ProfileID: p.ID, Reason: "invalid profile"})
 			continue
 		}
-		next[p.ID] = entry{p, w}
+		key := compileKey(p)
+		w, ok := compiled[key]
+		if !ok {
+			var err error
+			if w, err = compile(p); err != nil {
+				// The directives hold only validated settings, so the error carries no request data;
+				// saying why beats a bare "invalid profile" (an unwritable temp dir looked like one).
+				failed = append(failed, core.WAFConfigureFailure{ProfileID: p.ID, Reason: compileReason(err)})
+				continue
+			}
+			compiled[key] = w
+		}
+		next[p.ID] = entry{p, w, key}
 	}
 	e.tab.Store(&next)
 	return failed, nil
@@ -449,4 +497,13 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 func write(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// compileReason is a bounded, single-line description of a compile failure.
+func compileReason(err error) string {
+	r := strings.Join(strings.Fields("compile failed: "+err.Error()), " ")
+	if len(r) > 200 {
+		r = r[:200]
+	}
+	return r
 }

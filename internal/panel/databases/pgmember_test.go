@@ -77,6 +77,13 @@ func TestPostgresMemberScriptGuardsAPromotedPrimary(t *testing.T) {
 		// Reseed is one-shot: a restart of the reseeded replica keeps the copy it made.
 		{name: "restart of a reseeded replica", files: map[string]string{"PG_VERSION": "17\n", "standby.signal": "", "pg_hba.conf": "", "base": "live data", "berth-start-token": "tok-r\n"},
 			env: map[string]string{"BERTH_ROLE": "replica", "BERTH_RESEED": "1", "BERTH_START_TOKEN": "tok-r"}, wantData: true, wantSince: true},
+		// mark_promoted: the panel promoted the member in place and recorded this container's token.
+		{name: "restart of a member promoted in place", files: map[string]string{"PG_VERSION": "17\n", "pg_hba.conf": "", "base": "live data", "berth-start-token": "tok-old\n", "berth-promoted": "tok-old\n"},
+			env: map[string]string{"BERTH_ROLE": "replica", "BERTH_START_TOKEN": "tok-old"}, wantData: true},
+		{name: "a mark of another container is ignored", files: map[string]string{"PG_VERSION": "17\n", "pg_hba.conf": "", "base": "live data", "berth-start-token": "tok-old\n", "berth-promoted": "tok-other\n"},
+			env: map[string]string{"BERTH_ROLE": "replica", "BERTH_START_TOKEN": "tok-old"}, wantErr: true, wantData: true},
+		{name: "the mark is not a reseed", files: map[string]string{"PG_VERSION": "17\n", "pg_hba.conf": "", "base": "live data", "berth-start-token": "tok-new2\n", "berth-promoted": "tok-old\n"},
+			env: map[string]string{"BERTH_ROLE": "replica", "BERTH_RESEED": "1", "BERTH_START_TOKEN": "tok-new"}, wantCopy: true, wantSince: true},
 		{name: "primary restarts as primary", files: primary, env: map[string]string{"BERTH_ROLE": "primary", "BERTH_START_TOKEN": "tok-old"}, wantData: true},
 	}
 	for _, tt := range tests {
@@ -108,4 +115,36 @@ func readFile(t *testing.T, dir, name string) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// A restart of the same replica container keeps the primary the agent repointed it at (follow,
+// after a switchover or a forced promotion); a new container takes the deployment's primary.
+func TestPostgresMemberScriptKeepsTheFollowedPrimaryOnRestart(t *testing.T) {
+	followed := "primary_conninfo = 'host=pg--m2 port=5432 user=app application_name=m1'\n"
+	replica := func() map[string]string {
+		return map[string]string{"PG_VERSION": "17\n", "standby.signal": "", "pg_hba.conf": "", "base": "data", "berth-start-token": "tok-a\n", "postgresql.auto.conf": followed}
+	}
+	for _, tc := range []struct {
+		name, token, want string
+	}{
+		{"restart of the same container", "tok-a", "host=pg--m2 "},
+		{"a new container", "tok-b", "host=pg--m0 "},
+	} {
+		d := dataDir(t, replica())
+		if out, err := runPostgresMemberScript(t, d, map[string]string{"BERTH_ROLE": "replica", "BERTH_START_TOKEN": tc.token}); err != nil {
+			t.Fatalf("%s: %v\n%s", tc.name, err, out)
+		}
+		conf := readFile(t, d, "postgresql.auto.conf")
+		if strings.Count(conf, "primary_conninfo") != 1 || !strings.Contains(conf, tc.want) {
+			t.Errorf("%s: auto.conf %q", tc.name, conf)
+		}
+	}
+	// A replica that never had one gets the deployment's primary.
+	d := dataDir(t, map[string]string{"PG_VERSION": "17\n", "standby.signal": "", "pg_hba.conf": "", "berth-start-token": "tok-a\n"})
+	if _, err := runPostgresMemberScript(t, d, map[string]string{"BERTH_ROLE": "replica", "BERTH_START_TOKEN": "tok-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if conf := readFile(t, d, "postgresql.auto.conf"); !strings.Contains(conf, "host=pg--m0 ") {
+		t.Errorf("fresh conninfo %q", conf)
+	}
 }

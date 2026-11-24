@@ -167,7 +167,7 @@ Variables belong to (project, environment) and optionally a single service.
   projects or environments. Nothing else is attached to the network.
 - `BERTH_SERVICE_ID`, `BERTH_ENVIRONMENT_ID`, and `BERTH_SERVICE_HOST` are runtime identity
   variables set by the orchestrator. One proxied service exposes its slug, short DNS name and
-  legacy DNS name on the same proxy and port, rather than consuming extra proxy slots. Local DNS keeps the existing Docker
+  legacy DNS name on the same proxy and port, rather than needing a proxy each. Local DNS keeps the existing Docker
   endpoint behavior; adding a name does not implement health-gated or weighted local routing.
   Panel-first rolling updates retain legacy displayed and injected endpoints until every
   enrolled agent advertises short-DNS support in Hello and every active instance of the
@@ -290,6 +290,12 @@ previous live deployment once the new one is live.
    against the resolved image on every deployment and sends it only over the agent stream.
    External registry credentials omit the agent auth `server` field: Docker resolves the host
    from the image and retains system roots instead of installing the panel CA for that host.
+   A pull the registry refuses (401/403, `denied`, `unauthorized`, `manifest unknown`) fails the
+   deployment with a message naming the registry host and whether a credential was used
+   (`deploy/pullerror.go`; for `ghcr.io` it asks for a classic PAT with `read:packages`); the
+   engine's text stays as detail and no credential is included. The wizard's early warning is
+   `POST /orgs/{org}/registry/check` (`internal/panel/registrycheck`): an anonymous token-flow
+   probe through the SSRF-guarded `outbound` client, plus whether the org has a credential for the host.
 3. **starting**: the scheduler places `replicas` instances. For each, the panel sends
    `RunContainer` with the image, env (decrypted variables + system variables), the env
    network, resource limits, runtime (`runsc` if the node advertises it), labels, and the
@@ -1094,6 +1100,8 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
 - Panel: `--data-dir` (default `./.berth/panel`): `berth.db` (platform settings such as the
   panel domain in its `system_settings` table), `master.key`, `ca/`,
   `agent-binaries/` (served at `/downloads/` unless `--agent-binaries` names another directory),
+  `plugins/bundled/<version>/` (the WAF plugins of the release archive; `plugins/waf/<version>/` holds
+  the copy staged for agents),
   `updates/` (`pending.json`, `last-result.json`, the staged release, `agents-prev/`; §19) and
   `backups/pre-<tag>-<ts>.db` (the newest 3 pre-upgrade database copies) and `imports/<org>/`
   (staged database dumps, 0700/0600, deleted when the import ends; `--import-dir` moves them;
@@ -1545,10 +1553,34 @@ and `UpdateNodeIfSerial` never write `worker`, `builder` or `cordoned`.
   taking it offline again retries. Per-item reports are in memory and are rebuilt by the plan.
   A Git or Worker service whose image was built on the node without a registry is rebuilt on
   another worker at the same commit (the old instances serve until the replacement is live,
-  as in a drain). A replicated Postgres, MySQL or Redis is evacuated by a redeploy that
-  treats the node as outside its regions (see "Deployment regions"); MongoDB and libSQL are
-  still refused. A multi-member database's members, not the service's bootstrap volume pin,
-  say whether it still has data on the node. The stop step tolerates instances the rolling
+  as in a drain). A replicated Postgres, MySQL, Redis, MongoDB or libSQL (D2) is evacuated by a
+  redeploy that treats the node as outside its regions (see "Deployment regions"). A database's members, not the service's bootstrap volume pin,
+  say whether it still has data on the node.
+  **A single copy moves by replication too, while it runs.** A Postgres, MySQL, Redis or MongoDB
+  with one member (`replicas` 1: what a default database is) that is healthy on the node does not
+  stop for a volume copy, whose outage grows with the data (measured: Postgres with 120 MB 13–22 s,
+  MySQL with 100 MB about 59 s). `moveStateful` (`replicatesSingleCopy`) queues the same evacuation
+  redeploy as for several members: a second member starts on another eligible worker and copies
+  the primary through the engine's join path, the primary is switched over (proxies hold queries
+  for Postgres and MySQL, `FAILOVER` for Redis, a step-up for MongoDB), and the member on the
+  node is removed, ending with one member on the new node and the saved `replicas` unchanged.
+  Clients wait only for the switchover. The old member's volume stays on the node, as in a
+  scale-down. A member that ends with ordinal 1 is a valid single member (the "member
+  reconciliation" blocker applies only to one that does not run); the service's volume pin follows
+  the remaining member (`followVolumePin`), so neither the node left behind nor the placement
+  evaluator reads a stale pin, and `planOffline` lets the members, not the pin, decide for every
+  database that has any. The volume copy remains for: a copy that does not run (stopped, failed,
+  asleep: nothing to replicate from), a database that is not replicated (a one-member project
+  Valkey, a D2 without replicas, other engines), a single container that never ran as a member
+  (it becomes member 0 by a restart in place, which a node being taken offline refuses: one
+  deployment makes it member 0), a database whose external-access port is reserved on the node
+  (replication does not move the reservation), a service migration (the node is not being taken
+  offline) and a redeploy that fails before it changed anything (no capacity for a second member,
+  the primary published on loopback, ...): then the volume is copied and the item's reason says
+  why. A redeploy that fails after it changed something (a member was added) fails the item
+  without copying: the old member keeps serving, and taking the node offline again continues
+  from the members that exist (several members, so the multi-member path). PITR archiving follows
+  the primary through its tick, as for any switchover. The stop step tolerates instances the rolling
   replace already retired. Bringing the node online restores the cordon the administrator had
   before the take-offline; a retry keeps what the first attempt recorded (after a panel
   restart, unknown, which leaves the node uncordoned), so a failed attempt's own cordon is
@@ -1630,13 +1662,13 @@ all environments:
 
 - `none`: everything already runs inside the list (or the list is Auto).
 - `redeploy`: stateless instances run outside; the next deployment replaces them in-region.
-- `replication`: a replicated PostgreSQL, MySQL or Redis/Valkey (more than one member for the
-  platform Valkey) has members outside. The next deployment moves them through replication
+- `replication`: a replicated PostgreSQL, MySQL, Redis/Valkey (more than one member for the
+  platform Valkey), MongoDB or libSQL (D2 with replicas) has members outside. The next deployment moves them through replication
   (below). Saved.
 - `data_migration_required` (PATCH answers 409, nothing saved): a node-local volume of a
   non-replicated service (stateful apps, `volume_overlap` apps, single-copy databases such as
   one-member project Valkey or D2, local DuckDB), an external-access port, members of a
-  MongoDB or libSQL cluster, or the volumes of a database with no member and no running copy
+  or the volumes of a database with no member and no running copy
   (a stopped or failed single copy: replication has nothing to copy from, so member 0 would
   start on an empty volume) are on a node outside the list. A volume pin that was never
   recorded is judged by the newest copy that did not fail, as the deploy path pins it. Berth has no per-service volume
@@ -1680,13 +1712,39 @@ primary recovered at the start of a deployment, the old primary after an aborted
 switchover, and a single-copy database becoming member 0 on its own node (then moved as
 above). Automatic promotion after a node loss (Redis/Valkey, libSQL) always takes the most advanced
 replica, inside or outside the list (a lagging in-region replica would drop writes the others
-already have, and they resync from it); the regions only break a tie. The next deployment
-moves an outside primary into the regions by a switchover, which loses nothing. MongoDB and libSQL clusters are not evacuated (their membership and
-promotion rules do not allow the temporary member set): with members outside, a deployment
-fails before changing anything with "data migration required"; the API reports
-`data_migration_required`. Only the deployment a libSQL failover queues (the recorded primary
-still runs as a replica) proceeds, restarting the members where they are, so the failover
-completes.
+already have, and they resync from it); the regions only break a tie, the preferred region
+(below) first, then any listed region, then the lowest ordinal. The next deployment
+moves an outside primary into the regions by a switchover, which loses nothing. **Preferred primary region.** The first entry of `deployment_regions` is the region the
+primary belongs in; there is no separate setting, the list's order already decides which region
+a new member goes to first. Every deployment of a replicated database replaces the primary by a
+switchover, and the target is chosen as follows (`cluster.switchTarget`): a replica of the new
+version that streams from the primary (status `replica`, ready) **in the preferred region**,
+lowest ordinal first; without one, any such replica, lowest ordinal first (a database whose
+list is `[]` picks by ordinal only, as before). Preference never overrides readiness: a replica
+that is not ready is never the target, whatever its region. After the rolling update
+(`cluster.returnToPreferred`) a primary that is in the list but not in the preferred region is
+moved back by a second planned switchover as soon as a ready replica of the new version runs
+there, so a database with a single member in the preferred region (two members in two regions)
+also ends every deployment with its primary there (two short switchovers per deployment instead
+of a primary that flips between the regions on every deployment). When no replica in the
+preferred region is ready the primary stays where it is and the deployment says so; a later
+deployment moves it. The move back is optional: if its switchover fails and the primary stays
+where it was, the deployment still goes live with an event saying so, and the next deployment
+tries again (a failure after the primary changed is an error as before). A database with two
+members in the preferred region ends the deployment after one switchover. Changing the order of the list and deploying moves the primary the same
+way (a planned switchover, nothing is lost), and so does the next deployment after a failover
+that promoted a replica elsewhere. All engines use the same selection (PostgreSQL, MySQL, Redis/Valkey,
+MongoDB through `replSetStepUp` on the chosen member, libSQL); MongoDB elections after a crash
+are not biased, they are corrected by the next deployment. A primary outside the list is
+evacuated as before. Nothing here changes automatic failover: it takes the most advanced replica
+and the regions only break ties.
+
+A MongoDB replica set is evacuated like the SQL engines
+(§16b "MongoDB elections" has the replica-set rules the flow keeps), and so is a replicated libSQL (D2)
+(see "D2 replicas" for what its members do). The deployment a libSQL failover queues (the recorded
+primary still runs as a replica) is the exception: it restarts the members where they are, even when the
+move would be refused (the member limit, no capacity in the regions), so the failover
+completes first and the next deployment moves them.
 
 ### Panel HTTP relay and agent listener handover
 
@@ -1897,19 +1955,22 @@ and `internal/agent/eastwest` (proxies, iptables).
   instance is left to Docker DNS (a proxy alias next to it would split traffic); loopback
   backends (single host) are skipped. A database member alias may also carry extra ports
   (`ProxiedService.extra_ports`, e.g. D2's replication port 5001) with their own published
-  backends; each gets its own HAProxy frontend, and slot packing counts every port. Extra-port
+  backends; each gets its own HAProxy frontend in the service's proxy. Extra-port
   servers carry no active `check` (a TCP probe of a TLS listener only logs handshake errors);
   retries and redispatch still cover a failed connect. A node whose agent lacks
   `Hello.extra_ports` (rolled back) is sent its set without extra ports, with one warning per
-  node, instead of a set it would misread.
+  node, instead of a set it would misread. A storage cluster member (below, "Storage clusters")
+  is its own service, so its slug alias carries the Raft port 9001 the same way
+  (`core.StorageClusterMember`: a storage service whose command ends in
+  `core.StorageClusterArg`); no other service's slug alias ever carries extra ports.
 - **Instance aliases**: services with `instance_addressing` (`duckdb.PeerAddressed`; lease
   writers forward to the holder) are reachable one instance at a time. Each container carries
   the alias `<slug>--i<id>` (`duckdb.InstanceAlias`) and Berth sets `BERTH_INSTANCE_HOST` to
   it; every other
   node of the environment lists that alias (`ProxiedService.instance`, one backend: the mesh
   address) while the instance is starting, healthy or draining. The agent gives each instance
-  alias a container of its own (`berth-envproxy-<envid>-<alias>`), so instance churn never
-  recreates the shared proxy. A node whose agent lacks `Hello.instance_proxies` gets its set
+  alias a container of its own like every other service (`berth-envproxy-<envid>-<alias>`), so
+  instance churn never recreates another service's proxy. A node whose agent lacks `Hello.instance_proxies` gets its set
   without instance aliases (one warning per node). A sync is also triggered after every
   `RunContainer`, so a starting holder is reachable before it is healthy.
 - **When**: `ApplyEnvProxies` (the node's full set, version `%016d-<hash>`, monotonic across
@@ -1921,10 +1982,19 @@ and `internal/agent/eastwest` (proxies, iptables).
   change, and every 30 s. Triggers are debounced (250 ms); syncs are serialized; a node that
   reconnects is sent its set again.
 - **Proxies** (agent; with `db_forwarder` only for environments with legacy containers, see
-  "Agent forwarder" below): per (environment, node) one system container
-  `berth-envproxy-<envid>` (more, `-<n>`, only when two proxied services use the same port: a
-  container has one address per network) on `berth-<envid>` with network aliases = the listed
-  slugs and their stable service/environment hostnames. Both names share one listener.
+  "Agent forwarder" below): per (environment, node, **service**) one system container
+  `berth-envproxy-<envid>-<alias>` on `berth-<envid>` with network aliases = the service's slug
+  and its stable service/environment hostnames (all its ports share the one container). Both
+  names share one listener. One container per service, never shared, because network aliases
+  and the container's address are fixed at create time and a recreated container gets a new
+  address: with shared containers (earlier versions packed services into
+  `berth-envproxy-<envid>[-<n>]` first-fit by port) any service joining, leaving or renaming
+  recreated its neighbours' proxy, and clients (a Redis HAProxy re-resolving `rdc--m2`, a
+  client writing every second) saw refused connections and a new address on every change of
+  an unrelated service. The container name, aliases and key now depend on that service alone;
+  there is no assignment to keep stable, no repacking, and an agent
+  restart changes nothing. A service moving between nodes, or a database member added or
+  removed on another node, creates or removes only that member's own proxy.
   Image: pinned `haproxy:3.4.7-alpine@sha256:…` (66 MB). TCP mode, round robin,
   no client or server timeout (idleness never closes a session) with TCP keepalive on both
   sides (`clitcpka`/`srvtcpka`, 30 s/10 s/3),
@@ -1940,8 +2010,26 @@ and `internal/agent/eastwest` (proxies, iptables).
   256 pids, `unless-stopped`. Labels: `berth.system=envproxy`, `berth.org`, `berth.project`,
   `berth.env`, slot, aliases and a key over image + network + aliases. Never `berth.instance`,
   so no user-container code path (stop, remove, logs, reconciliation) touches them. A changed
-  backend list is a reload; a changed alias set starts a new container before the old one
-  (renamed `-replaced`) is removed; environments no longer listed lose their proxies. The agent
+  backend list (a database member added or removed, a service moving) is a reload in place:
+  the config is copied in and `SIGUSR2` reloads the master-worker, so the container keeps its
+  address and established connections, and only that service's proxy is touched. Only a
+  change of the service's own names (slug or hostname, image) needs another container: it
+  starts before the old one (renamed `_replaced`, a marker no alias can produce, so it never
+  collides with a service whose slug ends in `-replaced`), which keeps running for `ReplaceGrace`
+  and then goes (the log line `env proxy started` carries the `reason`: `new service`, or the
+  aliases added and removed). Network connect/disconnect with new aliases was not used to
+  avoid the recreation: it tears down the endpoint, dropping every established connection of
+  the container and not guaranteeing the address on every engine. Services no longer
+  listed, and environments no longer listed, lose their proxies. An upgrade from the shared
+  `berth-envproxy-<envid>[-<n>]` containers creates the per-service ones first and then
+  removes the old ones (one address change per service, once); the allowlist rules are written
+  after each new proxy starts, so no proxy is in DNS while its backends are still dropped.
+  **Container count:** one proxy per service that has backends in each listed environment, so a
+  node with `--forwarder off` (or a Podman node whose forwarder could not start; with the
+  forwarder on only environments with legacy containers keep proxies) runs as many extra containers as it has proxied services, plus
+  one more per service for `ReplaceGrace` while a rename is in flight. Each is capped at 128 MB
+  (a container limit, not a reservation; measured use is lower) and 256 pids, so
+  `proxied services x 128 MB` bounds the memory they can take on the node. The agent
   validates everything (env id, network = `berth-<envid>`, aliases are DNS labels, backends are
   IP:port, only the three labels), restores its last set from `envproxies-state.json` at start
   and re-reconciles every 30 s.
@@ -1967,8 +2055,9 @@ and `internal/agent/eastwest` (proxies, iptables).
   anything else (the internet) → allowed. To the host itself: established/related, DNS and
   TCP 80/443 on non-mesh addresses (the public ingress, reachable from the internet anyway; it
   lets a service call another's public hostname on an ingress node) → allowed, TCP to the
-  container's own bridge gateway on the config port (§18) and the KV proxy port (§20; `-i
-  <bridge> -d <gateway>`, never another bridge's gateway) → allowed, everything
+  container's own bridge gateway on the config port (§18), the KV proxy port (§20; `-i
+  <bridge> -d <gateway>`, never another bridge's gateway), the shared preview database gateway
+  ports and the S3 gateway port (§ "Object storage gateway") → allowed, everything
   else (dockerd, SSH, the agent, the bridge gateway) → drop. Separate environments were already
   separate bridges, which Docker isolates from each other.
   Without root (or without `DOCKER-USER`, or when `iptables-restore` fails) the agent logs a
@@ -1995,7 +2084,7 @@ and `internal/agent/eastwest` (proxies, iptables).
   (with a dead first backend, so every request also exercises the retry); a user container of
   env X cannot reach the backend directly, node A's dockerd on its mesh or gateway address, and
   env Y (another org) on the same node can neither resolve the slug nor reach the proxy or the
-  backend; a container off Berth's bridges is unaffected; a reload, a second proxy slot and
+  backend; a container off Berth's bridges is unaffected; a reload, a second service's proxy and
   removal work. `internal/panel/mesh/mesh_docker_test.go` shows the ACL with a real Headscale.
 
 ### Agent forwarder (`Hello.db_forwarder`)
@@ -2027,7 +2116,7 @@ and the node behaves exactly as before (`db_forwarder` false).
 
 - **Names.** Containers the agent creates on an environment network (RunContainer, RunJob and
   recovered jobs; gVisor containers too) get `HostConfig.DNS = [<their bridge gateway>, <host
-  resolvers that are not loopback>]`, search domain `agent.berth.internal`, `ndots:15` and the
+  resolvers that are not loopback>]` (on Podman the network's own DNS address, see "Podman nodes" below), search domain `agent.berth.internal`, `ndots:15` and the
   label `berth.resolver=agent-search` (a label of that name sent by the panel is dropped).
   System resolver lookups of slugs and service FQDNs first append that search domain. Docker
   forwards those candidates to the agent, which strips the suffix and answers only names in
@@ -2055,6 +2144,53 @@ and the node behaves exactly as before (`db_forwarder` false).
   legacy); a failure to list Docker's networks is retried and a network already served keeps its
   known gateway, since such a container would stay legacy for good. A new network that reuses a
   gone network's gateway address drops that network's names at once.
+- **Podman nodes.** Podman's resolver is aardvark-dns, which owns `<gateway>:53` on every
+  environment network (the compat network-create API always enables its DNS) and answers
+  network aliases and container names; there is no `127.0.0.11`. The agent's DNS therefore
+  cannot listen on the gateways, and sits behind aardvark-dns instead
+  (`eastwest.Forward.EngineDNS`, set from `engine.Kind.EmbeddedDNS()`; Docker is unchanged):
+  - *One DNS address per environment network.* Allocator key `|dns|<network>` (a service's key
+    starts with its environment id, so none can equal it), from the same range on `berth-vip`
+    and persisted in `vips.json`, so an agent restart gives the network the address its
+    containers were created with. It goes with the network (the allocator keeps only listed
+    keys, and the sweep that removes unwanted addresses from `berth-vip` leaves wanted ones). The
+    dataplane's DNS listens on its port 53, UDP and TCP, **bound to `berth-vip`**
+    (`SO_BINDTODEVICE`): aardvark-dns asks from the host, and a host process's packet to a local
+    address arrives on the interface that owns the address, so the socket takes aardvark-dns's
+    queries and no bridge's or LAN host's. The destination address tells the networks apart;
+    each one answers only its own environment's names. An address that cannot be added to the
+    interface, or a network without an IPv4 gateway, gives a container created as before
+    (legacy).
+  - *The container's resolver.* The same `withResolver` as on Docker (runc and runsc, jobs and
+    recovered jobs, the runsc API service included): `HostConfig.DNS = [<the network's DNS
+    address>, <host resolvers>]`, search domain `agent.berth.internal`, `ndots:15`, label
+    `berth.resolver=agent-search`. Podman keeps aardvark-dns, at the gateway, as the container's
+    only resolver and hands it the container's `--dns` list as its upstream: aardvark-dns
+    answers aliases itself and forwards every other query, from the host, to those servers in
+    order. So the search candidate `redis.agent.berth.internal` reaches the agent's DNS (virtual
+    IP, or NXDOMAIN for a name it does not list), the plain name of a local container then
+    resolves through aardvark-dns, and a public name is relayed by the agent's DNS to the host's
+    resolvers. While the dataplane is down the address refuses (ICMP) and aardvark-dns moves on
+    to the host resolvers, as Docker's resolver does.
+  - *Rules.* No rule opens a DNS address to a bridge: the drop of the whole VIP range (above)
+    keeps every container away from every network's address, its own included; only
+    aardvark-dns on the host uses it. The gateways are ACCEPT from the gateway's own bridge and
+    DROP from every other one, for **every** environment network's gateway (not only those the
+    agent's DNS serves, as on Docker): aardvark-dns answers there whether or not the forwarder
+    does, and a host firewall that drops bridge traffic to the host (ufw, firewalld) must not
+    drop it. The VIP routes (bridge-bound listeners, `BERTH-VIP-DNAT` in the nat table,
+    `BERTH-ISO-IN`) are engine-independent; the forwarded-traffic chains are in `mangle` as
+    always on Podman.
+  - *Capability.* `Hello.db_forwarder` is true on a Podman node whenever the forwarder starts
+    (root, `berth-vip`, the dataplane serving). The panel needs nothing engine-specific:
+    replicated Redis runs in forwarder mode on mixed and all-Podman environments, with the
+    read-route lag threshold, nearest-backend ordering and the external port in the dataplane.
+    Containers created before the agent update have the engine's DNS only and count as legacy,
+    exactly as on a Docker node at the forwarder's introduction; their environments keep
+    HAProxy proxies until they are recreated. When the forwarder cannot start (not root, a
+    `--vip-range` that overlaps a host network, a dataplane that cannot serve) a Podman node
+    behaves as before: HAProxy envproxies, and database ingress listeners through the dataplane
+    alone (§14).
 - **Virtual IPs.** One IPv4 address per (environment, alias) on the dummy interface
   `berth-vip`, allocated from the VIP range (RFC 2544, never routed) by hashing the key with
   linear probing, persisted in `<data dir>/vips.json`, so a restarted agent gives every name the
@@ -2092,7 +2228,20 @@ and the node behaves exactly as before (`db_forwarder` false).
   exceptions. With the
   forwarder off the rules are byte-identical to before. Ordinary services forward round robin
   over the listed backends; a failed dial (2 s) moves on to the next and that backend is tried
-  last for 3 s (HAProxy's retries and redispatch, without active checks). A backend on this node
+  last for 3 s (HAProxy's retries and redispatch, without active checks). **Nearest first:** the
+  panel lists the backends in the region of the node it computes the route for as
+  `near_backends` (`ProxiedService`, `ProxiedPort`; computed from the nodes' region labels,
+  sent only when the preference separates the backends: some but not all are near and the node
+  has a region). The forwarder dials the near backends first, round robin among them, then the
+  others, then the backends marked down (near first); a client's own node needs no entry, since a
+  service with a routed instance on the node is not proxied there. `backends` stays the full
+  sorted list, so agents and HAProxy envproxies that predate the field balance over all of them.
+  Nearest-first is applied only by the forwarder and the database ingress listener: HAProxy
+  envproxies (nodes with `--forwarder off`) ignore `near_backends` and balance over all
+  backends, so there east-west traffic does not prefer the client's region.
+  The database multi-ingress listener of a PostgreSQL does the same with `DBIngressListener.near_backends`
+  (§14 "Multi-ingress"): the proxies in the region of the ingress node are dialled first. A
+  node's region label change re-pushes the set; sessions already open stay where they are. A backend on this node
   is dialled at its container's bridge address instead of the published port (from the
   containers' port bindings, rebuilt on every reconcile and right after a container start, stop
   or death), so there is no NAT or docker-proxy hop. Extra ports (D2 replication) are listeners
@@ -2854,7 +3003,22 @@ connection and external access".
     the listener is `closed` (port kept, every source dropped), not open to a dead end. The key
     and probe password travel only over the mTLS stream and are memory-only on the agent.
   - *Agent*: a listener reuses the external-listener path of §11 (`extRoutes`/`extRules`): the
-    dataplane listens on `[::]:<port>` (dual stack), terminates TLS and forwards; the allowlist is a
+    dataplane listens on `[::]:<port>` (dual stack), terminates TLS and forwards. It needs the
+    dataplane's external-TLS section and the isolator's INPUT chain, and nothing else of the
+    forwarder (no virtual IPs, no DNS, no bridge-bound routes). So a node without the forwarder
+    serves it too: on a **Podman** node whose forwarder is off (not root, a `--vip-range` conflict, a
+    dataplane that cannot serve; with it on, the forwarder's own dataplane connection serves the
+    listeners), `newIngressDataplane` (`internal/agent/forwarder.go`) still starts and
+    connects the dataplane and gives the east-west manager only its external routes
+    (`eastwest.Config.Ingress`; with the forwarder on, `Forward.External` is used and `Ingress`
+    ignored). The dataplane is the same process and unit; the agent pushes it no routes or DNS
+    there beyond one empty set when it connects, which clears what a previous Docker install of
+    the data dir left in a surviving dataplane (external listeners are kept), so aardvark-dns
+    and the HAProxy envproxies are untouched. The allowlist rules are the
+    ones a published database port already has on Podman: `BERTH-EXTERNAL-INPUT` in the `filter`
+    table's INPUT (only the forwarded-traffic chains live in `mangle` on Podman). Berth does not
+    edit firewalld: the operator opens the ingress port there (and in the cloud security group),
+    a firewalld drop is not overridden by Berth's ACCEPT; the allowlist is a
     rule in `BERTH-EXTERNAL-INPUT` for both families, written before the listener opens, matching
     the **client's own address**: the connection ends on this node, so nothing a downstream hop does
     can change the source, and the leg to the database is the platform's private network, never
@@ -2874,7 +3038,14 @@ connection and external access".
     fresh (90 s), names the set last sent, says `serving` and has done so for 20 s; none: the
     database's own node. The host keeps a single `A` record (the DNS providers write one record per
     name), so this is a preference with failover, not load balancing; a failed or unconfirmed
-    ingress never produces a record.
+    ingress never produces a record. A sync (at least every 30 s) that sees a service's ready
+    nodes change calls `certs.Manager.DomainsChanged`, so the record follows at once rather than
+    at the certificate manager's 10-minute interval (A record TTL 60 s). Podman nodes can be
+    ingress nodes: a listener needs only the dataplane, not the forwarder (see *Agent*), so a
+    Podman agent whose forwarder is off still advertises `Hello.db_ingress` while `db_forwarder` is false. One that does not
+    (an agent from before this, or a dataplane that cannot start: not root, or a resolver on a
+    wildcard `:53`, which the dataplane's start-up check refuses for the whole process; the reason is in the agent's log) is
+    `agent_too_old` here.
   - *Changes*: allowlist, port, certificate renewal, a proxy or primary move (the backends are
     recomputed from the live instances), a node going up or down and the off switch all converge
     through the same loop. Disabling external access, or withdrawing a node's authorization, closes
@@ -3128,9 +3299,22 @@ start the panel asked for), and `BERTH_RESEED` is one-shot the same way. A resta
 promoted in place exits with "refusing to start as a replica" and changes nothing; the switchover
 also recreates the promoted member right away, while the proxies still hold queries, so its
 container says `BERTH_ROLE=primary` (`cluster.restartPromoted`; a failed start is retried once,
-then the event says the recorded primary starts with the next deployment). MySQL and Redis
-switchovers recreate the promoted member the same way, and so does `recoverPrimary` when it
-finishes an interrupted promotion. MySQL, Redis, Valkey (also the project Valkey) and MongoDB
+then the event says the recorded primary starts with the next deployment). `recoverPrimary`
+recreates a member the same way when it finishes an interrupted promotion. MySQL and Redis
+switchovers do not recreate the promoted member (MySQL takes about 20 s to start under gVisor,
+and neither proxy can hold the writes meanwhile): the agent marks it instead (control op
+`mark_promoted`: its container's start token written to `core.MySQLPromotedFile` on the data
+volume, or `core.RedisPromotedFile`), and the member script starts a restart of that same
+container as the primary, writable for MySQL (`--read-only=OFF --super-read-only=OFF`; a new
+container has another token and drops the file). `fence` (MySQL), `follow` and `clone` remove
+the mark first, so a demoted member that carried one from an earlier promotion cannot restart
+writable beside the new primary. An agent without `mark_promoted` still gets the recreate, and so does
+a project Valkey whose stored start command predates the mark (`databases.StartsPromotedInPlace`: its
+script does not read `core.RedisPromotedFile`; a Valkey created or resized by this version does, so a
+restart of the promoted member starts it as the primary instead of following the old one). On Redis a
+failed `follow` of the old primary (retried once) stops the switchover step, since it may still carry a
+mark from an earlier in-place promotion. After an interrupted MySQL promotion `recoverPrimary` also
+resumes every member on every proxy (the target was paused). MySQL, Redis, Valkey (also the project Valkey) and MongoDB
 member scripts apply `BERTH_RESEED` once per token too (`databases.ReseedGuard`; MySQL records
 the token only after the image initialized its directory). A Redis replica promoted by the
 orchestrator's automatic failover (`promoteRedis`, outside a deployment) still keeps its replica
@@ -3324,7 +3508,7 @@ only a new or changed member count is checked, so an existing two-member cluster
   wait while it is empty), and for Redis the agent forwarder on every node (§11 "Agent
   forwarder": it follows the member answering `ROLE` with `master`; HAProxy proxies only while
   a legacy consumer or a node without `db_forwarder` needs them; the external TLS port is served
-  by the external-port node's dataplane, §14). MongoDB has no proxy: the slug is a seed and drivers follow the replica set. Members are
+  by the external-port node's dataplane, §14). MongoDB has no proxy: the slug is a seed and drivers follow the replica set; the link and revealed internal URLs name it (`replicaSet=rs0`; not for a legacy standalone container that no deployment has migrated yet, which rejects the option: `databases.RunsAsReplicaSet`), so mongosh and other clients that treat a single seed as a direct connection follow the primary too (a shared preview gateway keeps `directConnection=true`). Members are
   reached as `<slug>--m<k>` (`MemberAlias`; `--` never appears in a slug) through the east-west
   proxy. Proxies list every ordinal below `MaxOrdinal` up front, so adding or removing a member
   never restarts a proxy.
@@ -3340,7 +3524,8 @@ only a new or changed member count is checked, so an existing two-member cluster
   does not catch up is copied from the primary again) → add members (lowest free ordinal, a
   free node, a full copy of the primary before it counts) → reuse existing proxies (including
   proxies on nodes whose members were removed) → switch the primary over to an up-to-date replica
-  of the new version → recreate the old primary as a replica. Every instance started is marked
+  of the new version (one in the service's first deployment region when it has a ready one: "Deployment regions", "Preferred primary region") → recreate the old primary as a replica
+  (and, if the primary is not in the preferred region but a ready replica is, switch back once more). Every instance started is marked
   serving at once, so a failure or cancel keeps what was replaced and the next deployment
   continues from there; from the switchover on, cancel does not interrupt.
 - **Switchover** per engine:
@@ -3352,8 +3537,11 @@ only a new or changed member count is checked, so an existing two-member cluster
     once it replayed up to the old primary's last position (30 s, else the old primary is
     started again and nothing changes), the proxies are pointed at it and resume.
   - MySQL: ProxySQL takes the old primary offline (soft), it is fenced (`super_read_only`
-    persisted) and reports its GTID set, the target applies that set and is promoted, the other
-    replicas follow it. Existing data directories start read-only even when persisted flags
+    persisted) and reports its GTID set, the target applies that set and is promoted (`read_only`
+    off, which is what ProxySQL's monitor checks) and marked as promoted in place instead of
+    restarted, so writes held by the proxies (the target stays paused on them until the other
+    replicas follow it) wait for milliseconds, not for a restart; the old primary is replaced
+    as a replica afterwards. Existing data directories start read-only even when persisted flags
     say otherwise; only an explicit control operation opens the confirmed primary for writes.
   - Redis: `FAILOVER TO` on the old primary (writes pause, the target catches up and takes
     over; Redis rolls it back itself after 15 s), then the other replicas follow it. The pause
@@ -3372,9 +3560,13 @@ only a new or changed member count is checked, so an existing two-member cluster
     the new one joins within about 0.5 s, during which a new connection can reach either member
     (or, briefly, none). The Redis HAProxy has no client or server timeout and TCP keepalive
     on both sides (30 s/10 s/3), so an idle `SUBSCRIBE` is never cut; the template change
-    replaces each existing proxy once at the next deployment. Proxies are reused across deployments, so the configuration's first
+    replaces each existing proxy once at the next deployment. HAProxy's resolver does not apply
+    the search list, and Docker's embedded resolver does not forward a single-label name, so on a
+    node whose agent forwarder serves names (resolv.conf searches `agent.berth.internal`) each
+    member also gets a server under that domain, which the agent answers with the member's
+    virtual IP; without it a proxy there could not reach a primary on another node. Proxies are reused across deployments, so the configuration's first
     line carries a hash of the proxy script (`databases.ProxyConfigVersion`, read with control
-    op `proxy_config`; PgBouncer and ProxySQL report none yet). Before the switchover, an
+    op `proxy_config`; HAProxy, PgBouncer and ProxySQL each report one). Before the switchover, an
     outdated proxy is replaced, and an outdated one kept on a node whose members were removed is
     stopped; the old proxies drain together once the new ones run, closing their client
     sessions once. The proxy owning the published external port cannot overlap its
@@ -3421,6 +3613,23 @@ only a new or changed member count is checked, so an existing two-member cluster
   workbench requests discover the live primary instead of trusting stored roles. Two voting
   members are rejected for new configurations; an existing pair must first expand to at least
   three before rolling replacement, or shrink to a single member.
+- **MongoDB region and node-offline moves**: the member flow of "Deployment regions" applies
+  (a single member moves through a temporary pair). MongoDB's rules for the temporary set:
+  every `replSetReconfig` adds or removes one voter (4.4+), so each `rs_sync` call names a
+  single change and the script applies one per reconfig; a joining member counts as a copy only
+  once it is `SECONDARY` (`newlyAdded` members do not vote and cannot be elected, and
+  `STARTUP2`/`RECOVERING` are not ready), so the primary is switched to it and an outside
+  member removed only after that. `rs_sync` is retried (up to 12 times, 2 s apart) on any failure except a
+  timeout or an agent that lacks the operation: the first reconfig after the switchover's election
+  fails with `CurrentConfigNotCommittedYet` until the new primary's term commits, but the agent
+  never forwards the client's stderr (it can quote secrets), so the panel sees only "client exited
+  with status N" and cannot tell that cause from another (the operation is declarative, so running it
+  again is safe). The step-up is retried a few times (a member just behind
+  the primary, or still clearing `newlyAdded`, loses the election). Elections are not pinned
+  by priority: before a member joins or leaves, and before the outside members are removed,
+  the primary is read from the set again (also before the return to the preferred region); a member
+  that is the primary again is not removed (the deployment fails, saying that an election made an
+  outside member the primary, the outside primary keeps serving, and the next deployment continues).
 - **One member**: the primary restarts in place. PgBouncer and ProxySQL hold queries meanwhile;
   Redis and MongoDB clients see a short interruption. `GET /services/{id}/check` hints to add a
   replica.
@@ -3455,8 +3664,49 @@ only a new or changed member count is checked, so an existing two-member cluster
   reconnects, a member recorded as a replica that still runs as a primary is made to follow
   the recorded primary before anything else; until then a partition that the replicas did not
   see could leave two masters behind HAProxy.
+- **Forced promotion** (`deploy/cluster_forced.go`, `POST .../database/promote`, API.md "Forced
+  promotion"): PostgreSQL and MySQL never promote by themselves (no witness separates a lost node
+  from a cut link, and a second primary costs more than waiting for a person), so an owner
+  promotes a replica once the recorded primary's node is lost. The panel refuses unless the
+  node is offline with no connected agent for longer than the grace; every connected member
+  answers, none reports itself a primary and none still streams from the primary (a
+  PostgreSQL replica streaming from another replica, a cascade, does not count; the agent
+  reports the WAL receiver's `upstream`, and an older agent's streaming replica still counts); the chosen
+  replica is the most advanced reachable one (PostgreSQL: received WAL, replay position plus
+  lag; MySQL: GTID sets, compared as sets, so two diverged replicas are each behind the other)
+  or the owner typed the phrase that names the measured loss and accepted it; and no deployment
+  holds the service's slot (`claimRecovery`, the same slot the Redis and libSQL failover use).
+  The sequence follows the switchover's own markers: `PromotionPending` is persisted first;
+  PgBouncer and ProxySQL on reachable nodes are held (best effort: with the primary gone nothing
+  is being protected); `promote` (MySQL with no position, which first waits for the replica to
+  apply what it received, since RESET REPLICA ALL discards the relay logs); the member is read
+  again and must be a ready primary; one transaction records it (`SetDBPrimary`), marks the old
+  primary, any member that was ahead of it and any member that could not be asked `syncing` (they
+  are copied again), and clears the pending marker; `mark_promoted` writes the container's start
+  token (MySQL `berth-promoted` in the datadir, Postgres in PGDATA, which the member script
+  honours for the same container only) so a restart of the replica container starts it as the
+  primary, never a recreate; the proxies are pointed at it (PgBouncer's primary file; ProxySQL
+  follows `read_only`) and resumed; the other replicas follow it. A promote that failed and
+  provably changed nothing (the member still answers as a replica) withdraws the pending marker
+  and resumes the proxies on their old target: nothing is half promoted. One whose outcome
+  cannot be read keeps the marker and the held proxies and says so; retrying settles it from the
+  member's own answer (it is never promoted twice), and only that member can be promoted
+  meanwhile. When the old primary's node returns, `OnHello` runs `fencePromotedPrimaries` before
+  anything else: a member recorded as a replica or `syncing` that still answers as a primary is
+  fenced (Postgres: client connections rejected and terminated; MySQL: `super_read_only`), its
+  node's PgBouncer is repointed at the recorded primary, and a deployment is queued to copy the
+  primary to it (an event names why). Any member recorded as a replica that answers as a primary
+  is fenced the same way wherever it runs: the recorded primary wins, the other refuses writes,
+  and a promotion that ran but was never recorded (the panel stopped between the two) is recorded
+  first. The old primary never rejoins as a primary; its data after the promotion is discarded.
+  Until its node returns a stranded member (`syncing` on a disconnected node) takes no part in
+  the next deployment: it is skipped, its proxies are not held, and it does not count as a
+  replica to switch to. Writes the old primary acknowledged but had not replicated are lost
+  (asynchronous replication), and so is whatever the promoted replica lacked of the most advanced
+  one when the owner accepted that.
 - **Not in this version**: automatic failover of Postgres, MySQL and MongoDB primaries when their
-  node fails (their primary changes only during a deployment); replicas left following the old primary between a switchover and
+  node fails (PostgreSQL and MySQL have the owner-confirmed forced promotion above; their primary
+  otherwise changes only during a deployment); replicas left following the old primary between a switchover and
   their next replacement may replicate through it (cascading) until the next deployment; the
   volumes of removed members are not deleted; a panel restart in the middle of replacing a
   member can leave that member stopped until the next deployment; Postgres session features
@@ -3464,6 +3714,91 @@ only a new or changed member count is checked, so an existing two-member cluster
   lock ownership across transactions, exclusion and explicit unlock, disconnect cleanup,
   holding new connections and wildcard databases, and reconnecting to a rewritten primary
   target. It uses two disposable independent databases and does not test replication.
+
+### Read entries (`POSTGRES_READ_URL`, `MYSQL_READ_URL`, `REDIS_READ_URL`)
+
+Reads can go to a replica near the application instead of crossing a region to the primary. A
+link of a PostgreSQL, MySQL or Redis/Valkey database gets `<KIND>_READ_URL` next to `<KIND>_URL`
+(`databases.ReadURLKey`, in `LinkKeys`, so it is written, kept and removed with the link, stored
+and redacted like every link variable). It is set for **single-copy databases too**, where it leads
+to the primary: an application written against it keeps working when the database later gains
+replicas, and nothing is relinked. MongoDB (drivers use `readPreference=nearest` on the replica-set
+URL) and libSQL (below) have none. Bound template links, shared preview gateways and every other
+address that has no read route give the read URL the link's one address.
+
+**Read-your-writes is not guaranteed on a read URL.** Replication is asynchronous (a round trip
+plus the apply time, normally tens to hundreds of milliseconds, longer in write bursts, and the
+fallback below only bounds it at 30 s by default). A value written through `<KIND>_URL` can be
+missing from the next read through `<KIND>_READ_URL`. Berth does no session-level consistency:
+read what must reflect a write just made through `<KIND>_URL`, or wait for it yourself
+(`pg_last_wal_replay_lsn()`, `WAIT_FOR_EXECUTED_GTID_SET`).
+
+- **PostgreSQL**: the same proxy and port, the database `<db>_ro` (`app` → `app_ro`). PgBouncer's
+  `[databases]` includes `berth-read.ini` next to `berth-primary.ini`; the agent writes one
+  `<db>_ro = host=<members> port=5432 dbname=<db>` for every database of the cluster (read from the
+  cluster through the proxy, so a database created later gets its entry within
+  `databases.ReadRefresh`, 5 minutes) and reloads (`DatabaseControl proxy_read`; it checks with
+  `SHOW DATABASES` that the entries loaded, and reloads nothing when the file is unchanged). The
+  proxy script seeds `<POSTGRES_DB>_ro` on the primary so reads work before the first
+  `proxy_read`. A replica rejects writes, so a write on the read URL fails; **while the entry falls
+  back to the primary it does not**: the read entry is a routing choice, not a role, so use a
+  `SELECT`-only role when the application must not be able to write through it.
+- **MySQL**: the same proxy and port, the user `<user>_ro` (`app` → `app_ro`, same password). ProxySQL
+  carries it with default hostgroup 30, which holds the members the entry reads from (every
+  member until the first `proxy_read`, then exactly the chosen ones; the writer and reader
+  hostgroups 10 and 20 and their `read_only` monitor are unchanged). The user also exists in MySQL
+  with `SELECT` on the application's database only (not on `mysql.*`), created once by
+  `proxy_read` through the proxy's writer and replicated to the members, so even a fallback read
+  cannot write. Its password is the application user's at creation; rotating `MYSQL_PASSWORD` is
+  not followed (recreate the user, or redeploy after dropping it). The external TLS port (3307)
+  has no read entry.
+- **Redis/Valkey**: the same host, port `6381` (`databases.RedisReadPort`). Each node's forwarder
+  serves a second route on the service's virtual IP (`RedisRoute.read_members`, `read_port`):
+  a new connection goes to the first member, in the panel's order, whose `ROLE` reply says
+  replica with the link `connected`, and to the master only while there is none. Reads are
+  harmless on any member, so a session is closed only when its member stops answering, loses
+  its link or is removed, never because a nearer replica returned. Redis has no lag threshold:
+  `ROLE` reports the link, not a delay. **HAProxy mode** (a node with `--forwarder off`, an older
+  agent): the proxy script also listens on 6381 and sends a connection to the replicas whose link
+  is up, else to the primary (`haproxyRedisTemplate`, `frontend redis_read`). The
+  external TLS port has no read route.
+
+**Nearest first.** For PostgreSQL and MySQL a proxy on node N in region R reads from, in this
+order: the healthy replicas on N, else those in R, else every healthy replica, else the primary
+(`databases.ReadMembers`; the tier's members are listed comma-separated and PgBouncer
+round-robins among them, ProxySQL by weight). For Redis the panel lists the members node,
+then region, then ordinal (`eastwest.addReadRoute`). Regions are the nodes' labels, a preference
+and not a measured latency; without a label the order is by ordinal. An application on a node
+that runs no proxy reaches the proxies as it reaches the primary entry (the east-west route's
+near backends); a node with a local proxy uses it.
+
+**Lag fallback.** The deploy orchestrator's read pass (`deploy/readroute.go`, every 15 s and when a
+deployment ends) asks every running replica for `status` and keeps a replica in the lists only
+while it replicates, answered, and lags at most `--db-read-max-lag` (default 30 s; PostgreSQL's
+lag is the replay delay `DatabaseControlResult.lag_seconds`, zero when everything received was
+replayed, a broken stream being "not replicating"; MySQL's the applier delay in seconds). With none
+left the list is the primary alone, once noted on the service's timeline, and again when replicas
+serve. A list is sent only when it changed (and every 5 minutes), to proxies of the current script
+(`proxy_config` equal) on nodes whose agent advertises `Hello.db_read_routes`; it does not run while
+a deployment holds the service, so a database's read entry is complete (MySQL's read user created,
+the lists narrowed to replicas) within one pass after its deployment ends, up to 15 s; until then PostgreSQL
+reads use the seeded entry on the primary and MySQL's read user may not exist yet. Between two passes a replica that died is not replaced in the lists: ProxySQL shuns it,
+and PgBouncer skips a failing host only while its tier has another (a tier of one replica
+errors until the next pass; real-host verification pending).
+
+**Upgrade.** The PgBouncer and ProxySQL scripts changed, so every PostgreSQL and MySQL proxy
+is replaced once at the next deployment of its database (their configuration version
+differs; ProxySQL reported none before). That is the same one-time reconnect as any proxy
+replacement: the old proxies drain together once the new ones run and close their client
+sessions once; a proxy that owns the published external port refuses external connections
+until its replacement is healthy. Upgrade the panel and then the agents (the new variables are
+filled into existing links as soon as the panel has them, but only reach the proxies, and only
+work, after the redeployment; the agents' forwarders serve the Redis read port from the first
+route push). Until a database is redeployed its `*_READ_URL` of PostgreSQL leads to a database
+`app_ro` that the old proxy does not have and of MySQL to a user it does not have: redeploy the
+databases, then the applications that use the read URL. A rollback to an older panel keeps the
+variables and brings back proxies without the entries, so reads on the read URL fail until the
+variables are removed.
 
 ### Proxy resources
 
@@ -3838,7 +4173,9 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
   Valkey: its service id, status `provisioning | ready | failed | deleting`, error, maxmemory,
   the last `used_memory`), `valkey_users` (one per environment: user name and password sealed
   with the org DEK, `SealOrgSecret` purpose `valkey-user`, id = environment). Users cascade with
-  the environment and the Valkey row; everything cascades with the project.
+  the environment and the Valkey row; everything cascades with the project. Migration 0098 adds
+  `project_valkeys.mode/home_region/regions` and `project_valkey_cells` (see "Regional Valkey
+  cells").
   `services.platform` (`valkey`, else empty) marks the hidden service; set on insert, never
   updated. `ProjectValkeys` is the one platform-wide query (the reconcile loop).
 - **The Valkey is a hidden database service** (`Platform: valkey`, `database_kind` redis, image
@@ -3880,6 +4217,99 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
   of the members) instead of `WAITAOF 1 0`; a timeout is a retryable error, not an
   acknowledgment. Every node gets the same KV/queue backend: the newest proxy on an online node. Going back to one member is refused: member 0's
   volume need not hold the primary's data any more.
+- **Regional Valkey cells** (migration 0098; proposal `docs/proposals/regional-platform-services.md`,
+  user-facing semantics in `docs/PLATFORM-SERVICES.md` §5): `project_valkeys.mode` is `single`
+  (the default, and what every row that predates the migration is) or `regional`. In regional
+  mode the project has one independent Valkey, a **cell**, per region in `project_valkeys.regions`
+  (an ordered JSON list, home included; at most `--kv-max-regions`, default 4). The project's
+  original Valkey is the **home cell** and stays the `project_valkeys` row (`home_region` is the
+  region its node was in when the project went regional); every other cell is a
+  `project_valkey_cells` row (project, region, service, status, error, memory, `used_memory`)
+  with its own hidden Valkey service created with `deployment_regions = [region]`, so the
+  scheduler places every member on a node of that region (`scheduler.WithRegions`). A cell has
+  1, 3 or 5 members exactly like the home one (`SetMembers` takes a region), and cells never
+  replicate. Alarms live on the home cell only (their per-key overwrite needs one store).
+  `capabilities.cell` projects the project's row onto a cell (service, status, error, memory,
+  usage are the cell's), so `target`, the readiness probe, `applyUsers`, backups and the reconcile
+  work on a cell unchanged; status writes go through `setStatus`, which picks the right table.
+  Each cell has its own admin password (generated on its first deploy, like any Redis) and its
+  own backup schedule and backup objects (the service id is in the key); the **environments'
+  ACL users are not per cell**: `valkey_users` stays one row per environment, the same user and
+  password are applied to every cell (`applyUsers`, and `applyNewUser` when a user is created
+  while cells run), except that the shared preview scope's user is applied to the home cell only
+  (previews use the home cell: they never multiply the cell count). The applied-users
+  fingerprint is kept per cell (`project` for home, `project/region` for the others). The
+  reconcile gives each cell its own time budget, so one cell's trouble (no healthy instance, an
+  unreachable node) marks only that cell `failed` and never holds up another.
+  `PUT .../capabilities/valkey/mode` (`Manager.SetMode`, asynchronous, one project lock):
+  `single → regional` needs the home cell `ready` and its node's region label inside the list
+  (data does not move), checks each new region has an online worker, then creates each new cell
+  (service, row, daily backup schedule, queued production deployment) in one transaction; the
+  same call again retries failed cells, a longer list adds cells, a shorter one marks the dropped
+  cells `deleting` (project-name confirmation: their data is deleted). `regional → single` flips
+  the mode first and pushes the project to the agents (so they use the home backend), then tears
+  the cells down in the background (`Teardown.DeleteService`, durable removals), then deletes
+  their rows. Turning the last Valkey-backed capability off tears the cells down before the home
+  service, so no cell service is ever orphaned by the cascade. The KV browser and `ValkeyExec`
+  take a cell: `kvTarget`/`valkeyIn` resolve a region to a cell and its primary.
+  **Per-node push (work package 2).** `config.Syncer.entry(ctx, org, env, node)` builds an entry
+  for one node (`config.Node`: id, region label, and whether its agent reported
+  `Hello.regional_cells`); the D2 per-node backend (`EnvD2On`) goes through the same step, there is
+  no second per-node path. For an agent with `regional_cells` the syncer asks
+  `capabilities.Manager.EnvKVOn`/`EnvQueuesOn` (`config.NodeKVSource`/`NodeQueuesSource`), which
+  take `CellRoutes(org, project).Pick(nodeRegion)` (a preview always the home cell: its ACL user
+  exists there only) and fill `EnvKV.cell_region`, `read_backend`, `read_members` and
+  `EnvQueues.cell_region`, `cells` (the ready cells in the project's region order, `home` marked).
+  `cell_region` is empty while the project is `single`. Older agents keep `EnvKV`/`EnvQueues`,
+  the home cell, and none of the new fields. The fingerprint of an entry carries the node's region
+  and a hash of the per-node KV entry, so a node relabelled to another region, a cell that comes up
+  or goes away, or a new read member pushes that node (only). A node's region `PATCH` calls
+  `Syncer.NodeRelabeled`: the relabeled node first, then every other connected node, are synced
+  at once, and the fingerprints decide who gets a message (the cell, the read member order and a
+  queue's consumer regions can all change with a label); everything else waits for the
+  one-minute resync. The agents' `Hello` sets
+  `regional_cells`, and `agentsrv.Registry.SupportsRegionalCells` exposes it (the capabilities
+  wrapper only adds `BERTH_KV_READ_URL` for such nodes).
+  **KV read endpoint.** `BERTH_KV_READ_URL` (`redis://env-<env>:<pw>@kv-read.berth.invalid:6379/0`,
+  `kv_read_gateway: true`; the agent rewrites the host to `<gateway>:<--kv-read-port>`, default
+  7302, `off` disables, and drops the variable when it does not serve one) is a second TCP
+  listener per gateway, next to the KV proxy and with the same connection cap, rate and ACL
+  user. A new connection is forwarded, unparsed, to the first of `EnvKV.read_members` (nearest
+  first: a member on the node, then its region, then the project's region order, ties by address
+  so a failover does not reorder them) that answers a 3 s dial; a member that failed is skipped for
+  5 s. No ROLE probe and no master tracking: the member may be a replica (it refuses writes
+  itself, `READONLY`) or the primary (it does not: the endpoint is read-only by convention) and
+  the data may lag. Loopback members of other nodes are skipped. Connections end when the entry's
+  cell, backend or read member set changes (a reordering alone changes nothing). The port is one
+  more `BERTH-ISO-IN` opening on the container's own gateway (`RuleInput.KVReadPort`), and is
+  reserved against database external ports. `ConfigStatus.kv_read_port` reports it.
+  **Queue cells (work package 3).** `qEntry` holds the node's own cell (the top-level fields) and
+  `cells`; each cell has its own master tracker (`q|<env>` for the own cell, `q|<env>|<region>`
+  for the others) and connection pool entries. The dispatcher claims and ticks from the node's own
+  cell only, except the alarm queue, which always uses the home cell (`execFor`): an alarm is one
+  per key, so it lives in the home cell, and a consumer in any region receives it from there. A
+  send's `region` (and a pull's) must be in `cells`, else 400 `invalid_region`: a tenant never
+  supplies an address. A lease taken from another cell is returned as `<region>@<lease>` so `ack`
+  finds its cell; leases of the own cell are bare as before. `spill: true` (a send option; no
+  region named, at least two cells) stores the message in the next cell in the panel's order when
+  the own cell fails with anything but quota or `queue_full`; the answer says `spilled_from`.
+  Quota (`--queue-messages-per-day`), the `maxmemory` limit, dedup ids, delayed messages, the DLQ
+  and stats are all properties of the cell the message is in. The panel's management routes
+  take `?region=` (`valkeyIn(ctx, sc, region)`; the alarm queue ignores it), the queue view adds
+  `cells` (per-cell stats and, for a push queue, whether a consumer instance runs on a node that
+  uses that cell) and `warnings`.
+  **Routing to consumers** (migration 0099, `queues.route_to_consumers`). For a queue that sets
+  it, `EnvQueuesOn` fills `QueueDef.route_to_consumers` and `consumer_regions`: the cells (in the
+  `cells` order) that have a consumer, the same for every node of the environment. A push queue's
+  come from the healthy instances of its consumer service placed by the cell their node uses
+  (`serviceCells`, which the queue view's `has_consumer` shares); a pull queue's from a marker the
+  agent writes on every pull (`<queue>:pulled`, a plain key with a 5 minute TTL, refreshed at most
+  every 30 s per queue and cell; `queues.MarkPulled`/`PulledRecently`) that the panel reads in
+  each cell when it builds the entry (a cell that does not answer keeps its last answer). The
+  agent decides on every send without `region` (`qEntry.sendCell`): its own cell when it is
+  listed or nothing is, else the first cell of `cells` that is. The list is part of the entry's
+  fingerprint, so a change reaches the agents with the next push. Previews, which have one cell,
+  and the alarm queue never route.
 - **Environment users**: `env-<env id>`, a random 32-character password, rules `reset on
   #<sha256> ~e:<env>:* resetchannels &e:<env>:* +@all -@admin -@dangerous -keys -scan -randomkey
   -dbsize -pubsub -function -script|flush -script|kill -acl -config -debug -shutdown -module
@@ -3908,7 +4338,9 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
 - **Apps** (kv on): the capabilities wrapper adds `BERTH_KV_URL`
   (`redis://env-<env>:<pw>@kv.berth.invalid:6379/0`), `BERTH_KV_PREFIX` (`e:<env>:`, a system
   variable, not redacted), `kv_gateway: true` and the password to `redact`. The agent rewrites
-  the host to `<gateway>:<--kv-port>` when its KV proxy listens on the container's network.
+  the host to `<gateway>:<--kv-port>` when its KV proxy listens on the container's network; on
+  nodes that serve the read endpoint (see "Regional Valkey cells") it also adds
+  `BERTH_KV_READ_URL` and `kv_read_gateway`.
   Turning kv off (queues still on) stops the injection and removes the kv entry from the agents,
   which closes the environment's proxied connections; running containers keep the variable until
   they are redeployed.
@@ -3922,7 +4354,8 @@ site, so existing analytics kept working, and dropped empty discovery-only bindi
   listener reads and writes `prefix+key` as the environment's user (the config token, the same
   rate limit). The config Syncer includes the kv entry in the entry's fingerprint, so a new
   backend (a recreate on another node) reaches every agent at once on ready and otherwise within
-  the minute. The port is reserved against database external ports (agent and panel).
+  the minute. The port is reserved against database external ports (agent and panel). Which
+  backend the entry holds is chosen per node (see "Regional Valkey cells").
 - **Isolation**: the only new opening is `BERTH-ISO-IN: -i <bridge> -d <its gateway> -p tcp
   --dport <kv port> -j RETURN`, exactly like the config port. The proxy is a host process, so
   its dial to another node's backend address goes over the mesh like the east-west proxies';
@@ -4373,9 +4806,18 @@ share the bounded/fair ACME queue and the existing Traefik TLS store boundary de
 reads and background reconciliation create nothing. Enable provisions a stateful VaultS3 source in
 production (optionally with standbys, below), or authenticates an attached service in the same project.
 The standard S3 protocol and object files remain in VaultS3; Berth manages provisioning,
-bucket configuration, identities, domains and transfers. The source image is pinned to the
-independently built CORS-fixed fork; the focused upstream fix is
-<https://github.com/Kodiqa-Solutions/VaultS3/pull/64>.
+bucket configuration, identities, domains and transfers. The source image is pinned by digest
+to the upstream VaultS3 **5.0.16** release (`ghcr.io/kodiqa-solutions/vaults3@sha256:e4ff8de82a8af230d69dbaf7b15d2dce610a7e7690ffb302dba49976c3a6148c`,
+the multi-platform index also published as `eniz1806/vaults3:5.0.16`; upstream tag `v5.0.16`,
+commit `7c170967`). It replaces an independently built fork of 5.0.7 plus the browser CORS fix,
+which upstream shipped in 5.0.8 (<https://github.com/Kodiqa-Solutions/VaultS3/pull/64>). Existing
+sources keep the image recorded on their service; only newly provisioned sources use the pin.
+5.0.9 to 5.0.16 changed behaviour Berth meets: anonymous `response-*` overrides are refused with
+400, so the public-bucket proxy no longer allow-lists or forwards them: it answers such a request
+itself with 400 and a message (stripping them would serve another Content-Type or
+Content-Disposition than the link asked for), after the usual bucket visibility checks, `arn:aws:s3:::bucket/*` no longer covers the
+bucket itself (Berth's key policies already name both ARNs), and new object data is refused with 507
+below `storage.min_free_mb` (100 MiB).
 
 `project_object_storage` is org-scoped and cascades with project deletion. Its versioned JSON
 stores non-secret configuration and org-bound encrypted credentials. Public DTOs are separate
@@ -4413,8 +4855,38 @@ Buckets separate environment data on the shared endpoint. Custom public bucket d
 carry `StorageBucket` and route to the panel's narrow anonymous streaming proxy, including on
 older ingress agents. It checks current capability/bucket visibility and environment state,
 permits object GET/HEAD/OPTIONS only, preserves encoded keys, and forwards to a verified live
-service backend without credentials. These custom-domain downloads currently traverse the
-panel; they provide a public origin for a CDN, not edge caching.
+service backend without credentials. That proxy stays the route for ingress nodes whose
+agent does not advertise `Hello.edge_storage`, and for a bucket that is not public.
+
+**Edge storage hosts (CDN).** On an ingress node whose agent advertises `Hello.edge_storage`
+(and whose edge proxy runs) the panel renders a public bucket's download domain as an edge host
+carrying `EdgeHost.storage` instead (routing sends it to the node's edge, not the panel). Which
+domains qualify comes from `objectstorage.Manager.StorageHosts` (a `routing.StorageSource`): the
+bucket is public right now, storage is enabled, its environment is live, every domain resolved
+through its own org's store; the answer carries the bucket's cache setting
+(`core.StorageBucketCache`, kept on the bucket in the existing `project_object_storage`
+document: same JSON version, a compatible optional field, no migration) and a generation.
+The generation hashes only the public configuration (org, project, bucket, visibility, CORS,
+cache setting) and is the host's pseudo deployment id `stor-<generation>`, the deployment part
+of the edge cache key: a member upgrade, a move or a failover leaves the cache alone, while a
+change of visibility, CORS or cache setting drops what every node cached. `StorageHosts` reads
+the document without the per-project lock because a failover holding it waits for the route
+render. The backends are the storage service's routable instances reachable from the node (the
+same rule as any host); a node that reaches none, or a bucket the source does not list, keeps the
+panel proxy. A bucket turned private is removed from the next route push, the host leaves the
+edge table and the agent drops its entries. `routing.Options.NoEdgeStorage` (per node, from the
+capability) and `NoEdge` select the fallback; the table of a node is its own, so old and new
+agents serve the same domain side by side. The agent side is in [EDGE-CACHE.md](EDGE-CACHE.md)
+"Storage hosts".
+
+*Wire contract* (`proto/agent/v1/agent.proto`, every field added to an existing message numbered
+220 to 239, so older agents and panels skip it): `Hello.edge_storage = 220` (serves
+`EdgeHost.storage`), `EdgeHost.storage = 220` (`EdgeStorage{bucket, prefix, cache, disk_share_mb}`
+with `EdgeStorageCache{mode, ttl_seconds, swr_seconds, max_object_mb}`), and, declared for the
+multi-node storage work, `Hello.s3_gateway = 221` and `EnvConfig.storage = 220`
+(`EnvStorage{members[{addr, node_id, region}], gateway_port, region}`: the backends of the
+environment-local S3 gateway, now sent by the config Syncer and served by the agent: "Object
+storage gateway" below).
 
 The dashboard transfers object bodies through member-only, same-origin content endpoints.
 The panel resolves org/project/environment/bucket scope and streams to the verified internal
@@ -4446,12 +4918,259 @@ document's primary service, administrator key and binding keys, moves the `Stora
 `StorageBucket` domain rows to the new primary and records `storage.failover {from_node,
 to_node}`. It then refreshes routes, redeploys the new primary (now pushing to the remaining
 standbys) and queues config deployments for live bound applications so they receive the new
-member's key. The old primary becomes an `offline` standby. `StorageReturned` (agent hello) and
+member's key. The old primary's key stays in the binding (`bindingRecord.Former`, its key under
+`Members`) and goes to the agents' gateways, which sign for the new primary: applications on the
+internal endpoint see no 403 in between (see "Keys without a redeploy"). The old primary becomes an `offline` standby. `StorageReturned` (agent hello) and
 the reconciler redeploy it as `recovering`; once live, objects it holds that the primary lacks
 are copied back without overwriting, then it is seeded again. Known windows: writes in the
 last second before the crash are invisible until the old node returns; concurrent writes to
-one key during the switch resolve to the later arrival; bound applications get 403 until
-their redeploy. The stored document is version 2; version 1 loads with no standbys.
+one key during the switch resolve to the later arrival; bound applications that use the public
+endpoint or direct credentials get 403 until their redeploy. The stored document is version 2
+(3 with a cluster); version 1 loads with no standbys.
+
+**Read standbys.** The owner marks a standby `read` (`PUT .../storage/standbys`, `read_nodes`;
+`standbyRecord.Read`). Each active binding then holds a read-only key (`bindingRecord.ReadKey` on
+the primary, issued once a read standby exists and kept until the binding goes, and
+`ReadMembers[<standby>]` on each read standby; the IAM user and policy are the binding's with
+`-ro`, policy GetObject and ListBucket). Reconcile issues them, and a key serves only after the
+panel used it (`verifyReadKey`: a list must succeed and a delete of an absent key must be refused),
+recorded in `bindingRecord.ReadOK`. A standby is `read_status: ready` when it is ready and every
+active binding's read key on it is verified; a role switched off revokes the standby's keys but not
+the primary's, so applications deployed with `BERTH_S3_READ_*` keep working against the source. A
+binding made while a read standby exists starts with its primary read key. `PromoteStorage` moves
+the promoted standby's read key to `ReadKey` (granting one first if it had none), keeps the old
+primary's under `ReadMembers`/`Former`, and the former primary comes back as a standby without the
+role. The document keeps its version: every field is additive and optional, so a rolled-back panel
+reads it (and drops the read fields on its next write; the keys then remain unused on the
+members).
+
+### Object storage gateway (`Hello.s3_gateway`)
+
+Applications reach their project's storage through the agent on their own node instead of the
+public hostname (which goes to a random ingress and back across the mesh). The design is the KV
+proxy's (§20): a TCP listener on every environment bridge's gateway, forwarding unparsed.
+
+- **Variable.** A bound application gets `BERTH_S3_INTERNAL_ENDPOINT=http://s3.berth.invalid:7305`
+  (`core.S3InternalEndpoint`) next to the public `BERTH_S3_ENDPOINT`, only when its node's
+  agent advertises `Hello.s3_gateway` (`objectstorage.Agents`, the node is known at dispatch).
+  A binding with a verified read key also gets `BERTH_S3_READ_ENDPOINT=http://s3.berth.invalid:7306`
+  (`core.S3ReadInternalEndpoint`) on nodes whose agent advertises `Hello.s3_keys`, else the public
+  address, with `BERTH_S3_READ_ACCESS_KEY_ID` and `BERTH_S3_READ_SECRET_ACCESS_KEY` (the primary's
+  read-only key; redacted like the others, never in an API response).
+  The public endpoint never changes: presigned URLs are for browsers and sign the public host.
+  Server-side SDK clients prefer the internal one (the storage page's snippets do).
+  `s3.berth.invalid` is resolved by the agent: `withS3Host` appends it to the container's
+  `database_hosts`, which become an `/etc/hosts` entry for this bridge's IPv4 gateway (no DNS
+  involved, so it works with Docker's embedded DNS, Podman's aardvark and the forwarder's
+  resolver alike). Without a gateway on the network the name stays unresolved: it never falls
+  back to another address.
+- **Signing.** The gateway terminates no TLS and, unless a key has to be translated (below),
+  rewrites nothing, so SigV4 is untouched: the member checks the signature over the request as the
+  client sent it. **The SDK signs
+  `Host: s3.berth.invalid:7305`** (the endpoint's host and port, exactly as the HTTP client puts
+  them in the header; the SDKs derive it from the endpoint and force path-style addressing, which
+  `BERTH_S3_FORCE_PATH_STYLE=true` already says). Do not override the Host header, and do not
+  sign requests for one endpoint and send them to the other. The endpoint is plain HTTP on the
+  bridge, like the other node-local gateways; a member on another node is reached over the
+  encrypted mesh.
+- **Panel.** `config.Syncer` asks a `StorageSource` (`objectstorage.Manager.EnvStorageMembers`)
+  for the members of each environment that has an active storage binding and pushes
+  `EnvConfig.storage = EnvStorage{members, gateway_port, region}` to the nodes whose agent has
+  `s3_gateway` (`storageForNode`): the node's own member first, then its region's, then the
+  rest, each group in the source's order, with the node's region; other nodes get no entry.
+  The fingerprint includes the ordered list, so a member change or a node changing region is
+  pushed to exactly the nodes it changes (`EnvChanged` on bind, unbind, a storage deployment
+  finishing and failover; otherwise the one-minute resync). The members are the healthy
+  instances of the services `document.memberServiceIDs` names, on online nodes, at the
+  `BackendAddr` the node reported (it must be the node's own backend address). Today that is the
+  primary only: a standby holds a different key for every binding and lags by about a second, so
+  a request sent to it would be refused or read stale data. A storage cluster, whose keys are
+  replicated, lists every member there and nothing else changes.
+- **Agent** (`configsrv/s3gateway.go`, `s3health.go`; listens only where an environment has
+  `EnvConfig.storage`, at its `gateway_port` on that environment's bridge gateways, IPv4 and
+  IPv6, never another bridge's; `GatewayPorts` feeds the same per-bridge isolation rule as the
+  database gateways). The entry is validated (port 1024-65535, not the config, KV or an own
+  database gateway port; at most 16 members, each a numeric `ip:port`, never unspecified,
+  multicast or link-local; a loopback member only on its own node) and held in memory. At most
+  512 open connections per environment; an environment with no entry, or whose entry lists no
+  member, has its connections closed.
+- **Choosing a member.** Every 2 s each listed member gets `GET /ready` (3 s timeout; one record
+  per address, shared by all environments), with a latency EWMA; 2 failures mark it down, 1
+  success up, and a refused dial marks it down at once. A new connection tries, in order: the
+  healthy members of the nearest tier (this node's, then this region's, then the rest) whose
+  latency is within 1.5x (or 2 ms) of the tier's best, rotated for load; then the other healthy
+  ones by tier and latency; then the down members as a last resort (a stale verdict must not make
+  a recovered member unreachable). A member that is down is skipped, not failed.
+- **Failover without a client error.** Until the first byte of a response, the client's bytes
+  (up to 1 MiB) are kept. If the member fails before answering (refused after accept, reset,
+  closed, or taken down by the probes) the connection moves to the next member and the bytes are
+  replayed, so a write whose member dies in flight still succeeds (S3 requests are idempotent).
+  A member that goes down also loses its connections: the ones that have not answered yet (they
+  are replayed) and the ones that have been silent for two probe intervals (a powered-off node
+  never closes anything; a transfer that is still moving survives a late `/ready`). What L4
+  cannot do: a request larger than 1 MiB, or a connection already answering, fails to the client
+  as through any proxy, and so does an HTTP-level error such as a 503 from a member without
+  quorum; the SDK retries those.
+- **Config changes.** A new entry closes the environment's connections to a member it no longer
+  lists, and all of them when the gateway port moves or the entry goes away; reordering or adding
+  members leaves them alone.
+- **Older agents.** Without `Hello.s3_gateway` the panel sends no `EnvConfig.storage` and no
+  internal endpoint, so applications there keep the public one.
+
+**Keys without a redeploy and the read port (`Hello.s3_keys`, WP4b/WP4c).** Members do not share
+keys: VaultS3 issues every key itself, so after a failover or on a read standby the key an
+application holds is not the one the member it reaches accepts. The gateway therefore translates.
+
+- **Panel.** `config.StorageKeySource` (`objectstorage.Manager.EnvStorageKeys`) adds to
+  `EnvStorage` the read port (`7306`, only when a binding has a verified read key) and, per active
+  binding of the environment, its keys: the primary's (`service_id` of the primary, empty for a
+  cluster, whose keys are replicated), the former primaries' that applications may hold, the
+  primary's and verified read standbys' read-only keys (`read_only`). A binding with one distinct
+  key id is left out, so a project that never failed over and has no read standby sends no key and
+  its gateway stays plain L4. Read standbys join `members` with `read_only` and their
+  `service_id`. Agents without `Hello.s3_keys` get no read standby, no keys and no read port
+  (`storageForNode`); their write port would otherwise reach a read standby. The keys travel only
+  in this mTLS config push and live in agent memory; the panel's fingerprint holds their hash.
+- **Agent** (`configsrv/s3stream.go`, `s3sign.go`). When the route has keys, or on the read port,
+  the session follows the client's HTTP/1.1 requests (Content-Length and chunked framing; an
+  upgrade, two framings, an oversized head or any parse doubt turns the rest of the connection into
+  plain forwarding). For a request signed with a key id of a binding that the attached member does
+  not hold, it checks the signature with the pushed secret for that id (a request that fails the
+  check is forwarded as it came, so a client that knows a key id but not its secret is never lent
+  another key: the member refuses it) and replaces only the `Authorization` header with the same
+  request signed by the member's key of the same kind. A request already signed with the member's
+  own key, an unknown key id, a presigned URL, and an `aws-chunked` body (whose chunk signatures
+  depend on the key) go through unchanged. A failover replays the bytes the client sent, signed
+  anew for the next member. The secrets never reach a log or an error (validation errors name no
+  key), and the entry is validated (at most 256 bindings, 16 keys each, key ids without spaces,
+  slashes or commas).
+- **Read port.** A second listener on the same bridge gateways (`EnvStorage.read_port`, counted in
+  `GatewayPorts` so the isolation rule opens it). Members are ordered in tiers: a read standby on
+  this node, one in this region, any read standby, then the source (the members that take
+  writes), each tier by health and latency as for writes. Only GET and HEAD pass: anything else is
+  answered 403 `AccessDenied` at the gateway, and whatever key the application signed with, the
+  request reaches a member signed with that member's read-only key (the source's own if it falls
+  back to the source). The write port never forwards to a `read_only` member.
+- **After a promotion** `pushProject` re-sends every environment: the promoted standby is the
+  write member, the surviving read standbys stay read members, the old primary's keys are in the
+  list, and the connections to a member that left are closed (a change in whether keys exist
+  closes all of them, so none keeps a path made without the rewriter).
+- **Still needs a redeploy**: applications that use `BERTH_S3_ENDPOINT` (the public address) or
+  direct credentials outside the gateway, presigned URLs, `aws-chunked` uploads, and applications
+  deployed before a standby first served reads (they lack `BERTH_S3_READ_*`). The failover keeps
+  queueing the config redeploy of bound applications for them.
+
+**Storage clusters.** A project may instead opt into a VaultS3 Raft cluster of 3 or 5
+members (`PUT .../storage/cluster`; design and decisions in
+[proposals/multi-node-object-storage.md](proposals/multi-node-object-storage.md)). Single-node
+storage is not converted in place: it is migrated (below) and keeps serving meanwhile. The stored document is version 3
+only when it carries `cluster` (a document without one is still written as version 2, so a panel
+rollback reads every project that never opted in). Each member is a hidden `PlatformStorage`
+service pinned to its node with its own `data` and `metadata` volumes and the fixed start command
+`sh -c <clusterScript> berth-s3-cluster-member`; the head (member 0) is the one whose service owns
+the storage domains, and routing pools every joined member behind them. Members share one
+administrator key (`document.Admin`) and one cluster secret (sealed, `secretPurpose`, injected
+and redacted; the panel's own admin calls use the admin session and never send the secret).
+Raft ports are not published on the host network: each member binds its Raft listener to its own
+alias (`VAULTS3_CLUSTER_BIND_ADDR=<slug>`, resolved by the engine's network DNS to the container's
+own address), publishes 9001 as an extra port, and its peers dial `<slug>:9001` and `<slug>:9000`
+through the east-west forwarders. The panel joins every member, the bootstrap one included, with
+its alias address (`Join` of a known ID updates the recorded address), so a restart onto another
+container address changes nothing. Bootstrap is set only for the first member until the cluster
+formed. The panel changes membership one operation at a time (`clusterOp`: `form`, `add`,
+`remove`, `replace`, `reconfigure`, `repair`), advanced by the reconcile pass (10 s): a member is
+started and confirmed answering before it is joined (upstream's join is an immediate voter), and
+the quorum rules are the panel's (never fewer than 3 members or fewer members than copies, never a
+change without a live majority; upstream refuses nothing). After a membership change `repair`
+runs on every member (it is per member upstream) until a round finds nothing to do; a removed
+member's volume is deleted only after that. `NodeOffline` / `NodeReturned` only change a member's
+recorded state: no promotion, no 403 window, bound applications keep their cluster-wide key.
+`primary()` for console data is the first answering member (head first). Ingress: the refresher
+gives `routing.Input.StorageMembers` (head service -> other joined members) and `NodeRegions`;
+the members' routable instances join the head's group, split into a near and a far pool by the
+ingress node's region (weights 10:1, children health-checked so a region with no healthy member
+sends nothing) when both exist. Beyond the pool, an edge storage host lists every member as a
+backend.
+
+**Migrating single-node storage into a cluster** (`objectstorage/migration.go`, `archive.go`;
+proposal §2.7 path 1). The document gains `migration` (the cluster being built) and `archive` (the
+storage a switch retired); both are `storageSetup`s, the set of fields a switch swaps
+(`ServiceID`, `Admin`, `Standbys`, `Cluster`). While `migration` exists `document.Cluster` stays
+nil, so every code path that serves (`primary()`, routing, the gateway members, standby failover)
+still sees the old source; `storageSetup.document` gives the cluster or the archive a document
+view of its own so `probeCluster`, `observe`, `startMembers`/`joinMembers` (the cluster formation
+code), `clusterEnv` and `PrepareRun` work on it unchanged, and the members' services receive their
+own administrator key and cluster secret. `POST .../cluster/migrate` creates the members (the
+migration's own `memberRecord`s, services `Public` only for the head, no domain yet) and reconcile
+(10 s) advances `forming -> copying -> diffing -> final`. A pass is one background transfer job per
+project (`syncing[org/project/transfer]`, cancelled by `CancelMigration`, `Disable` and archive
+deletion; its result is applied only if the transfer id, pass and step are unchanged): for every
+bucket, create it on the target, write its settings and `mirrorBucket` the objects the target
+lacks or holds in another version (`mirrorDiffer`, the standby seeding copy with counters), three
+at a time within the panel's three-slot transfer budget. Progress (`objects`, `bytes`, the running
+pass's counters, written every few seconds) is stored in the record and shown in `View.cluster.migration`.
+A pass that copied at most 25 objects and 64 MiB leads to a final pass; 30 passes without
+converging, or three failed passes or switch attempts in a row, stop the migration as `failed`
+(it waits for a retry or a cancel; the old storage was never touched). **The switch**
+(`switchStorage`, project lock held): the final pass found little; keys for every active binding
+are issued on the target first (a failure changes nothing); then one transaction moves the
+domain rows to the new head, swaps the setups, replaces every binding's key, and records the
+archive with the old keys to revoke (on the old source, on each standby, or on any cluster
+member) and the running bound applications to restart. `drainArchive` then revokes the old keys
+and queues `queueRestart` redeploys (`config` trigger, keeping the live image) and retries
+whatever could not be done until it has. The archive's catch-up job copies, from the old storage,
+what it accepted after the final pass (`mirrorStale`: objects the cluster lacks and copies of
+older versions, never an object the cluster wrote itself). The archive is kept 7 days (`archiveTTL`):
+`RollbackArchive` runs the same transfer in reverse (`kindRollback`: cluster to archive, diff
+passes, final pass) and `switchStorage` again, after which the cluster is the archive;
+`DeleteArchive` (confirmed with the project name) and the expiry delete every service of the
+archive. A copy never deletes: an object removed on one side while it runs, or after the switch
+before a rollback, can come back. Pre-signed URLs from before a switch die with the revoked key.
+
+**Observability of storage clusters and the gateway.** Everything here is in memory; nothing is
+stored beyond what the view needs, and a panel restart measures again.
+
+- *Cluster samples* (`objectstorage/cluster_health.go`). The reconcile pass (10 s) already probes
+  every member (`ClusterStatus`, `RepairStatus`, bucket list). At most every 30 s (`infoEvery`)
+  it also reads the capacity rollup `GET /api/v1/cluster/info` from the leader, else the first
+  answering member (VaultS3 5.0.16 `internal/api/system.go`; the admin session, as for every
+  cluster call). Three sizes come back and are never mixed: `objectBytes` is logical (every
+  member reports the same figure, so it is not summed), a node's `usage.bytes` is the physical
+  footprint of its directories (nil until its first background walk), `disk` is the filesystem.
+  The amplification ratio is the stored bytes over the object bytes, and is unknown while any
+  reachable member has not measured (a partial sum understates). A failed reading keeps the
+  previous one until it is stale (3 min). The sample feeds `View.cluster` (per member: `voter`,
+  `used_bytes`, `disk_total_bytes`, `disk_free_bytes`, `gateway`; cluster: `object_bytes`,
+  `stored_bytes`, `amplification`, `observed_at`, `gateway`) and `Manager.Health(org)`, which
+  returns only that org's samples. A project that a complete pass did not reconcile (storage
+  disabled, project deleted) is dropped; until the first complete pass after a start, absence
+  means "not looked at yet".
+- *Alerts* (`alerts/storage.go`, wired in `cmd/berth-panel/storageobs.go`). Six org-wide kinds
+  read `Health`: `storage_member_offline` (per member), `storage_no_quorum`,
+  `storage_no_leader` (only while a majority is live, otherwise it is the quorum alert),
+  `storage_repair` (a completed repair scan found `unrecoverable > 0`), `storage_disk` (per
+  member, free share of its filesystem below the threshold; VaultS3 itself refuses writes below
+  `storage.min_free_mb`, 100 MiB) and `storage_amplification` (stored/object ratio above the
+  replica count by more than the threshold percent, and at least 1 GiB of objects). The rule's
+  window is a grace period measured from the first evaluation that saw the condition
+  (`Manager.since`); while it holds but the window has not elapsed an open incident is neither
+  resolved nor repeated, so a panel restart cannot close a true incident. A stale or forming
+  cluster gives no observation. A cluster that disappears after the first complete pass closes
+  its incidents with the card-only `closed` notice.
+- *Gateway counters.* Each agent's `configsrv.Server.S3GatewayStatus` reports, per environment
+  that lists members, the open client connections and per member (keyed by the member's node ID)
+  picks (successful attaches, failovers count again), failed dials, the probe latency EWMA and
+  the probe verdict, in `Heartbeat.s3_gateway` (field 380). Counters are cumulative from the
+  agent's start and forgotten for members or environments the panel dropped. The registry keeps
+  the latest report of each node's current connection only (`agentsrv/s3gateway.go`): a report
+  replaces the previous one, a heartbeat without one clears it, and a node that disconnects or
+  stays silent for 60 s reports nothing. The storage view adds the reports of every node for the
+  project's own environments (loaded through the org's store, so another org's environment IDs
+  never match); `GET /nodes` totals each node's report.
+- *Edge storage hosts.* The edge cache reports per host hits and misses, and for storage hosts
+  (`EdgeCacheHost.storage`, fields 380-382) the bytes and entries its entries hold (computed from
+  the index at heartbeat time). The view lists the project's public bucket domains
+  (`View.edge_hosts`) with these totals over the ingress nodes that report them.
 
 Node replicas are separately pinned VaultS3 stores, with independent credentials/volumes;
 external targets are standard S3 endpoints. Scheduled full scans backfill and copy current
@@ -4497,8 +5216,14 @@ rolling updates, the member command from `databases.MemberCommandFor`.
   `--primary-grpc-url` on replicas) over mutual TLS. The panel issues a per-database CA and
   member certificates (`databases/libsql_members.go`); they travel as run files (`0600` for the
   key), never argv or env. Replicas serve reads and forward writes to the primary, so clients keep
-  one address and token; `d2.EnvD2` sends bound services to the recorded primary when it is
-  healthy, otherwise to any healthy replica.
+  one address and token. `d2.EnvD2On` (the config syncer pushes per node) sends a node's bound
+  services to the nearest healthy member: one on the node itself, else one in its region, else
+  the recorded primary, else any member (another node's loopback address is never chosen);
+  `d2.EnvD2` without a node keeps the primary. **Reads through a replica are not guaranteed to
+  see the write just made** (read-your-writes), as for the other read entries; a service that
+  needs it still reaches the primary only by running on its node or in a region without a
+  replica. The pick follows replica changes at the next sync (at most a minute) and costs
+  no variable and no restart.
 - **No way back to one.** `CheckMemberCount` refuses `replicas: 1` once a D2 has replicas: the
   standalone server would open member 0's copy, which may be behind.
 - **Agent control** (`internal/agent/dbcontrol`, op set for `libsql`): `status` reads the
@@ -4518,6 +5243,21 @@ rolling updates, the member command from `databases.MemberCommandFor`.
   promotion candidate, and a member whose role cannot be read is copied again rather than
   resumed. A returning former primary is fenced in `OnHello` (`fenceLibSQLPrimaries`) before it
   can accept a write, then reseeded as a replica.
+- **Moving members** (a region change, or taking a member's node offline; "Deployment
+  regions"): the deployment adds in-region members, each a replica that starts without data and
+  pulls the primary's log from frame 0 over the replication link (the CA derives from the
+  database's signing key, so a certificate for any new ordinal is trusted). sqld answers at
+  once and reports no copy state, so the deploy waits (`libsqlEngine.joined`) until the new
+  member's replication index reaches the primary's index read when it started; it stays
+  `syncing` until then (never a failover candidate or a backup source) and fails after 15
+  minutes without a change of index or 6 hours in all, before the primary is fenced. The
+  switchover then fences the primary for only the catch-up of the target, which is always an
+  in-region member. Replicas outside the regions are not restarted to follow the new primary
+  (the region constraint would place them outside again, or their node is being taken
+  offline): they leave the routes and are removed once the primary is in-region. Only the
+  deployment a failover queued keeps the members where they are. Every deployment, including
+  this one, replaces the primary last by a switchover, so writes are refused for a few
+  seconds even when only a replica's node is taken offline.
 - **Interrupted switchover**: when the panel stops between the target's stop and its start, the
   next deployment drops the pending promotion (the target never served as primary) and starts
   the recorded primary again. Members on disconnected nodes are left for a later deployment.
@@ -5138,6 +5878,33 @@ keyed by (provider, issuer, subject) and are created only by a signed-in, recent
 user linking one; sign-in never creates users or matches emails. Redirect URIs use the configured
 panel URL, so flows started on another panel host are redirected there first.
 
+### Two-factor sign-in (TOTP)
+
+Migration 0097 adds `user_totp` (one row per user: the shared secret sealed with the KEK through
+`Box.SealUserSecret`, AAD `berth-user-secret-v1|totp|<user>`; `enabled`; `last_step`, the newest
+accepted time step) and `user_recovery_codes` (`(user_id, code_hash)`, `used_at`; hashes only,
+`SHA-256` bound to the user, over 60 random bits). Both are system tables with `ON DELETE
+CASCADE`. `auth/totp.go` implements RFC 6238 on the standard library (SHA-1, 30 s, 6 digits,
+±1 step); every candidate step is compared in constant time and a step at or before `last_step` is
+refused. `AcceptTOTPStep` is a single `UPDATE ... WHERE last_step < ?`, so concurrent requests cannot
+both spend one code. An unconfirmed enrollment (`enabled = 0`) is replaced by the next start and never
+takes part in sign-in.
+
+Sessions come only from `startSession`. The first-factor-only paths (password, emailed code) call
+`challengeIfTwoFactor` first: with two-factor on they store a `login_2fa` `auth_flows` row (5 minutes,
+single use, carrying a fingerprint of the password hash and a miss counter) and answer with the
+challenge instead of cookies; `POST /auth/login/2fa` consumes it, so guesses are serial, and puts it
+back with `misses+1` after a wrong code (burned at five) or unchanged after a rate-limit refusal.
+Code attempts are charged to a per-user limiter (10 per 15 minutes) and, for sign-in, to the login
+limiter's client and email budgets. Passkey sign-in (user verification is required at
+registration) and SSO (the identity provider's own MFA) deliberately skip the second step; invitation
+acceptance by an existing account takes the code in the same request. A password reset keeps the
+enrollment (an authenticator cannot sign in alone, and removing it would let a mailbox take over the
+account) while still removing passkeys and SSO bindings. Disabling, regenerating and enrolling need a
+recent authentication; disabling and regenerating also a valid code. A platform admin can remove
+another user's enrollment (audited, step-up, not for their own account). No secret, code or recovery
+code is logged or audited; audit entries carry only the user id.
+
 ## Template databases
 
 A compose template may declare more than one managed database (`internal/panel/templates`:
@@ -5259,12 +6026,33 @@ description.
 
 The optional `berth-waf` process contains Coraza/CRS; panel and agent binaries do not import
 the engine. Platform policy is off by default. Signed versioned R2 assets are staged by
-the panel and installed on demand by ingress agents. Edge performs request inspection
+the panel and installed on demand by ingress agents; the release archive also bundles the
+plugin (`plugins/berth-waf-linux-*`, installed to `<data dir>/plugins/bundled/<version>/`), which
+the panel stages first, so a candidate or air-gapped panel needs no download. A bundled plugin has
+the trust of the panel and agent binaries it ships with, verified at install time (WAF.md). A node
+with no plugin at all is `rules_only`: custom rules are enforced by Edge, the CRS engine is not,
+and it counts no inspections or failures. Edge performs request inspection
 and optional response status/header phase 3 over an inherited private Unix socket.
 The default visitor-IP policy handles direct and Cloudflare traffic together, trusting
 CF-Connecting-IP only from official Cloudflare peers; custom proxies are configured separately.
 Organization-scoped SQLite settings/events, failure behavior, resource bounds, isolation
 and verification limitations are specified in [WAF.md](WAF.md).
+
+Custom WAF rules (structured conditions over literals, log or block, codes 970000–979999) and the
+versioned preset catalogue in `internal/core/wafpresets.go` extend it without touching the
+engine: the edge judges the rules in Go (`internal/agent/edge/wafrules.go`) before it buffers the
+body or asks the plugin, so rules hold when the plugin is down and a rule edit never recompiles
+CRS (`WAFProfile.Rules` is outside the profile ID and is removed before the profile is sent to the
+plugin). Applying a preset copies it into ordinary rules; nothing follows the catalogue. Rules are
+stored in the project's WAF settings JSON; `Hello.waf_rules` gates them per agent (routing sends
+older agents the profile without rules, and a fail-closed host that carries rules gets the static
+503). Rules with `rate` are counted at the edge per client and per ingress node
+(`internal/agent/edge/wafrate.go`: sharded in-memory table, two-window sliding approximation,
+100,000 clients per node, fail-open when full; the answer is 429 with `Retry-After`), and
+`Hello.waf_rate_limit` gates them separately from `waf_rules`. The node's event queue folds a burst
+of the same rule codes, client, host and action into one event with a `count`
+(`wafplugin.Manager.Event`), so a scanner cannot fill the queue or the organization's retained
+events. The web UI is a later work package (`docs/proposals/waf-rule-presets.md`).
 
 
 ## Optional JavaScript extensions
@@ -5393,6 +6181,12 @@ when its value cannot be established. These headers are trustworthy only when th
 receives requests exclusively through a trusted Edge; direct backend connections and legacy or S3
 routes do not have this guarantee. See [GEO-ROUTING.md](GEO-ROUTING.md) for proxy trust and
 GeoIP availability, and [EDGE-CACHE.md](EDGE-CACHE.md) for personalized response caching.
+When a platform admin turns the city setting on (`city` in `/platform/geo`, off by default),
+Edge also sets `X-Berth-Client-City`, `-Region`, `-Latitude` and `-Longitude` (names
+percent-encoded, coordinates at most 4 decimals, each only when known and valid) from the same
+verified Cloudflare headers (`cf-ipcity`, `cf-region`, `cf-iplatitude`, `cf-iplongitude`) or
+from DB-IP City Lite, which ingress nodes then load in addition to the country database (the
+country always comes from the country database; `SetGeoIP.city`, `Hello.geo_city`); see [GEO-ROUTING.md](GEO-ROUTING.md#city-headers).
 
 ### Edge HTTP response cache
 
@@ -5843,8 +6637,8 @@ HTTP service).
   router would break gRPC framing and trailers. The edge proxy is HTTP/1.1 to its backends, so
   gRPC never goes through it (`edgeOnly` leaves its backends in Traefik). A host on which the
   edge enforces anything (`EdgeHost.guarded`, decided from the full edge table, so a node
-  without an edge proxy closes the same hosts; guarded means protection, a block-mode WAF with its rate limits
-  and IP rules, or any script, whatever the fail mode) gets the `EDGE_UNAVAILABLE` page instead
+  without an edge proxy closes the same hosts; guarded means protection, a block-mode WAF (CRS and custom
+  rules: a custom block rule only blocks where the profile blocks), or any script, whatever the fail mode) gets the `EDGE_UNAVAILABLE` page instead
   of a direct route, so a gRPC route is never silently unguarded. Long request streams:
   `websecure` keeps Traefik's 60 s `readTimeout` (API.md "kind"), deliberately: Traefik v3.5 has
   no header-read timeout, so it is also the slowloris bound for every tenant. gRPC-Web

@@ -29,15 +29,15 @@ func TestValkeyMembers(t *testing.T) {
 	}
 	pv := f.live(t, "nodeA")
 	for _, n := range []int{0, 2, 4, 6} {
-		if _, err := f.m.SetMembers(ctx, "org1", "prj1", n, "usr_1"); status(err) != http.StatusUnprocessableEntity {
+		if _, err := f.m.SetMembers(ctx, "org1", "prj1", "", n, "usr_1"); status(err) != http.StatusUnprocessableEntity {
 			t.Fatalf("%d members: %v", n, err)
 		}
 	}
-	if _, err := f.m.SetMembers(ctx, "org2", "prj1", 3, "usr_1"); !errors.Is(err, core.ErrNotFound) {
+	if _, err := f.m.SetMembers(ctx, "org2", "prj1", "", 3, "usr_1"); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("another org's project: %v", err)
 	}
 	kicks := f.kick.n
-	prev, err := f.m.SetMembers(ctx, "org1", "prj1", 3, "usr_1")
+	prev, err := f.m.SetMembers(ctx, "org1", "prj1", "", 3, "usr_1")
 	if err != nil || prev != 1 || f.kick.n != kicks+1 {
 		t.Fatalf("prev %d err %v kicks %d", prev, err, f.kick.n)
 	}
@@ -49,7 +49,7 @@ func TestValkeyMembers(t *testing.T) {
 	if len(ds) == 0 || ds[0].Status != core.DeployQueued {
 		t.Fatalf("deployments %+v", ds)
 	}
-	if _, err := f.m.SetMembers(ctx, "org1", "prj1", 1, "usr_1"); status(err) != http.StatusConflict {
+	if _, err := f.m.SetMembers(ctx, "org1", "prj1", "", 1, "usr_1"); status(err) != http.StatusConflict {
 		t.Fatalf("back to one member: %v", err)
 	}
 

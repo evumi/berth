@@ -257,9 +257,16 @@ func TestStorageStandbysAPI(t *testing.T) {
 	if r := w.owner.do("PUT", standbys, map[string]any{"nodes": []string{"a", "b", "c"}}); r.status != 422 {
 		t.Fatalf("three nodes: %d %s", r.status, r.body)
 	}
+	// The read role is the owner's too, and names standby nodes only.
+	if r := h.login("member@example.com", "member password").do("PUT", standbys, map[string]any{"nodes": []string{}, "read_nodes": []string{}}); r.status != 403 {
+		t.Fatalf("member sets a read role: %d", r.status)
+	}
+	if r := w.owner.do("PUT", standbys, map[string]any{"nodes": []string{}, "read_nodes": []string{"node_a"}}); r.status != 422 || r.errCode() != "invalid" {
+		t.Fatalf("read node that is no standby: %d %s", r.status, r.body)
+	}
 	var other core.Org
 	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Other"}, &other)
-	if r := w.owner.do("PUT", "/orgs/"+other.ID+"/projects/"+w.project+"/storage/standbys", map[string]any{"nodes": []string{}}); r.status != 404 {
+	if r := w.owner.do("PUT", "/orgs/"+other.ID+"/projects/"+w.project+"/storage/standbys", map[string]any{"nodes": []string{}, "read_nodes": []string{}}); r.status != 404 {
 		t.Fatalf("cross org: %d", r.status)
 	}
 	var v objectstorage.View

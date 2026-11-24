@@ -5,6 +5,7 @@ import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
 import { metricPlaceholder } from './metrics'
 import { domainsRefetchInterval } from './domain-dns'
+import { CELL, cellsBusy, sameQueryOtherCell } from './valkey-cells'
 
 // One key prefix per resource so mutations can invalidate precisely.
 export const qk = {
@@ -43,6 +44,7 @@ export const qk = {
   placementCheck: (org: string, s: string, env: string, regions: readonly string[]) => ['org', org, 'service', s, 'placement-check', env, ...regions] as const,
   instances: (org: string, s: string, env: string) => ['org', org, 'service', s, 'instances', env] as const,
   databaseMembers: (org: string, s: string, env: string) => ['org', org, 'service', s, 'members', env] as const,
+  databasePromotion: (org: string, s: string, env: string) => ['org', org, 'service', s, 'promotion', env] as const,
   deployments: (org: string, s: string, env: string) => ['org', org, 'service', s, 'deployments', env] as const,
   // Under the service prefix, so every mutation that refreshes the service refreshes it too.
   deploymentPages: (org: string, s: string, env: string, status: string) =>
@@ -65,9 +67,13 @@ export const qk = {
   apiTokens: (org: string, p: string) => ['org', org, 'project', p, 'api-tokens'] as const,
   capabilities: (org: string, p: string) => ['org', org, 'project', p, 'capabilities'] as const,
   kv: (org: string, p: string, env: string) => ['org', org, 'project', p, 'kv', env] as const,
+  // Each Valkey cell of a regional project is its own dataset: keys, values and stats sit under its region ('' is the home cell).
+  kvCell: (org: string, p: string, env: string, region: string) => ['org', org, 'project', p, 'kv', env, CELL, region] as const,
   // Everything about one environment's queues sits under this prefix (list, detail, DLQ, ...).
   queues: (org: string, p: string, env: string) => ['org', org, 'project', p, 'queues', env] as const,
+  queuesCell: (org: string, p: string, env: string, region: string) => ['org', org, 'project', p, 'queues', env, CELL, region] as const,
   queue: (org: string, p: string, env: string, name: string) => ['org', org, 'project', p, 'queues', env, 'q', name] as const,
+  queueCell: (org: string, p: string, env: string, name: string, region: string) => ['org', org, 'project', p, 'queues', env, 'q', name, CELL, region] as const,
   alarms: (org: string, p: string, env: string) => ['org', org, 'project', p, 'alarms', env] as const,
   cron: (org: string, p: string) => ['org', org, 'project', p, 'cron'] as const,
   cronJobs: (org: string, p: string, env: string) => ['org', org, 'project', p, 'cron', 'jobs', env] as const,
@@ -148,6 +154,8 @@ export const q = {
     queryOptions({ queryKey: qk.instances(org, s, env), queryFn: () => api.instances(org, s, env), refetchInterval: 15_000 }),
   databaseMembers: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.databaseMembers(org, s, env), queryFn: () => api.databaseMembers(org, s, env), refetchInterval: 10_000 }),
+  databasePromotion: (org: string, s: string, env: string) =>
+    queryOptions({ queryKey: qk.databasePromotion(org, s, env), queryFn: () => api.databasePromotion(org, s, env), refetchInterval: 15_000 }),
   check: (org: string, s: string) =>
     queryOptions({ queryKey: qk.check(org, s), queryFn: () => api.serviceCheck(org, s) }),
   deployments: (org: string, s: string, env: string) =>
@@ -203,20 +211,41 @@ export const q = {
       queryKey: qk.capabilities(org, p),
       queryFn: () => api.capabilities(org, p),
       retry: false,
-      refetchInterval: (query) => (valkeyBusy(query.state.data) ? 2_000 : false),
+      // Also while a regional cell is being created: stops once every cell has settled.
+      refetchInterval: (query) => (valkeyBusy(query.state.data) || cellsBusy(query.state.data?.valkey) ? 2_000 : false),
     }),
-  // Stats move by themselves; follow them while the page is open.
-  queues: (org: string, p: string, env: string) =>
-    queryOptions({ queryKey: [...qk.queues(org, p, env), 'list'], queryFn: () => api.queues(org, p, env), retry: false, refetchInterval: 10_000 }),
-  queue: (org: string, p: string, env: string, name: string) =>
-    queryOptions({ queryKey: [...qk.queue(org, p, env, name), 'detail'], queryFn: () => api.queue(org, p, env, name), retry: false, refetchInterval: 10_000 }),
-  queueDeliveries: (org: string, p: string, env: string, name: string) =>
-    queryOptions({
-      queryKey: [...qk.queue(org, p, env, name), 'deliveries'],
-      queryFn: () => api.queueDeliveries(org, p, env, name, 50),
+  // Stats move by themselves; follow them while the page is open. A region switch keeps the
+  // previous cell's numbers on screen until the next cell's arrive.
+  queues: (org: string, p: string, env: string, region = '') => {
+    const queryKey = [...qk.queuesCell(org, p, env, region), 'list']
+    return queryOptions({
+      queryKey,
+      queryFn: () => api.queues(org, p, env, region),
       retry: false,
       refetchInterval: 10_000,
-    }),
+      placeholderData: (prev, prevQuery) => (prevQuery && sameQueryOtherCell(prevQuery.queryKey, queryKey) ? prev : undefined),
+    })
+  },
+  queue: (org: string, p: string, env: string, name: string, region = '') => {
+    const queryKey = [...qk.queueCell(org, p, env, name, region), 'detail']
+    return queryOptions({
+      queryKey,
+      queryFn: () => api.queue(org, p, env, name, region),
+      retry: false,
+      refetchInterval: 10_000,
+      placeholderData: (prev, prevQuery) => (prevQuery && sameQueryOtherCell(prevQuery.queryKey, queryKey) ? prev : undefined),
+    })
+  },
+  queueDeliveries: (org: string, p: string, env: string, name: string, region = '') => {
+    const queryKey = [...qk.queueCell(org, p, env, name, region), 'deliveries']
+    return queryOptions({
+      queryKey,
+      queryFn: () => api.queueDeliveries(org, p, env, name, 50, region),
+      retry: false,
+      refetchInterval: 10_000,
+      placeholderData: (prev, prevQuery) => (prevQuery && sameQueryOtherCell(prevQuery.queryKey, queryKey) ? prev : undefined),
+    })
+  },
   alarmDeliveries: (org: string, p: string, env: string) =>
     queryOptions({
       queryKey: [...qk.alarms(org, p, env), 'deliveries'],

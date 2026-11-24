@@ -32,7 +32,7 @@ export function workerTypeFiles(): Record<string, string> {
   const undici = require.resolve('undici-types/package.json', { paths: [dirname(nodePackage)] })
   collect(dirname(undici), '/node_modules/undici-types', false)
   // Names only: these optional bindings never contain an organization's actual values.
-  const bindings = ['BERTH_CONFIG_URL', 'BERTH_CONFIG_TOKEN', 'BERTH_KV_URL', 'BERTH_KV_PREFIX', 'BERTH_SIGNING_SECRET', 'BERTH_WORKER_DATABASE', 'LIBSQL_URL', 'LIBSQL_AUTH_TOKEN', 'BERTH_S3_ENDPOINT', 'BERTH_S3_REGION', 'BERTH_S3_BUCKET', 'BERTH_S3_ACCESS_KEY_ID', 'BERTH_S3_SECRET_ACCESS_KEY', 'BERTH_S3_FORCE_PATH_STYLE', 'BERTH_SERVICE', 'BERTH_ENVIRONMENT', 'PORT', 'PREVIEW_URL', 'PR_NUMBER']
+  const bindings = ['BERTH_CONFIG_URL', 'BERTH_CONFIG_TOKEN', 'BERTH_KV_URL', 'BERTH_KV_PREFIX', 'BERTH_SIGNING_SECRET', 'BERTH_WORKER_DATABASE', 'LIBSQL_URL', 'LIBSQL_AUTH_TOKEN', 'BERTH_S3_ENDPOINT', 'BERTH_S3_INTERNAL_ENDPOINT', 'BERTH_S3_REGION', 'BERTH_S3_BUCKET', 'BERTH_S3_ACCESS_KEY_ID', 'BERTH_S3_SECRET_ACCESS_KEY', 'BERTH_S3_FORCE_PATH_STYLE', 'BERTH_SERVICE', 'BERTH_ENVIRONMENT', 'PORT', 'PREVIEW_URL', 'PR_NUMBER']
   files['/platform-env.d.ts'] = `declare namespace Bun { interface Env { ${bindings.map((key) => `/** Optional platform binding. */ ${key}?: string;`).join('\n')} } }`
 
   for (const [folder, name] of [['js-berth', '@evumi/berth'], ['js', '@evumi/berth-config']] as const) {

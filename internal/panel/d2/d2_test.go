@@ -647,3 +647,73 @@ func TestEnvD2PrefersTheReplicatedPrimary(t *testing.T) {
 		t.Fatalf("backend %s, want the new primary", got)
 	}
 }
+
+// A replicated D2 database's backend for a node's agent is the nearest healthy member: one on the
+// node itself, else one in its region, else the primary; a member behind another node's loopback
+// is never chosen for it; without a node (EnvD2) the primary still wins.
+func TestEnvD2OnPicksTheNearestMember(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.m.Enable(e.ctx, e.org, e.project, "u"); err != nil {
+		t.Fatal(err)
+	}
+	db := e.d2Services()[0]
+	db.Replicas = 4
+	if err := e.store().UpdateService(e.ctx, &db); err != nil {
+		t.Fatal(err)
+	}
+	regions := map[string]string{"nodeA": "nrt", "nodeB": "nrt", "nodeC": "sgp", "nodeD": "sgp", "nodeE": "sgp"}
+	for n, r := range regions {
+		if err := e.ms.System().UpsertNode(e.ctx, &core.Node{ID: n, Name: n}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ms.System().SetNodeRegion(e.ctx, n, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// member 0 (primary) on nodeA, 1 on nodeB, 2 on nodeC (sgp), 3 on nodeD behind a loopback.
+	members := []struct {
+		node, addr string
+	}{{"nodeA", "10.0.0.1:20000"}, {"nodeB", "10.0.0.2:20001"}, {"nodeC", "10.0.0.3:20002"}, {"nodeD", "127.0.0.1:20003"}}
+	for o, m := range members {
+		if err := e.store().CreateInstance(e.ctx, &core.Instance{ID: ids.New(ids.Instance), ServiceID: db.ID, EnvironmentID: e.prod, NodeID: m.node,
+			Member: o, State: core.InstanceHealthy, Weight: 1, BackendAddr: m.addr}); err != nil {
+			t.Fatal(err)
+		}
+		role := core.DBReplica
+		if o == 0 {
+			role = core.DBPrimary
+		}
+		if err := e.store().PutDBMember(e.ctx, &core.DBMember{ServiceID: db.ID, EnvironmentID: e.prod, Ordinal: o, NodeID: m.node, Role: role}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		node, want, wantNode string
+	}{
+		{"nodeB", "10.0.0.2:20001", "nodeB"},  // a replica on the node itself
+		{"nodeA", "10.0.0.1:20000", "nodeA"},  // the primary is on the node itself
+		{"nodeD", "127.0.0.1:20003", "nodeD"}, // its own loopback
+		{"nodeE", "10.0.0.3:20002", "nodeC"},  // no member on nodeE: the one in its region (sgp), not the loopback one on nodeD
+		{"nodeZ", "10.0.0.1:20000", "nodeA"},  // an unknown node: the primary
+		{"", "10.0.0.1:20000", "nodeA"},       // EnvD2: the primary, as before
+	} {
+		r, err := e.m.EnvD2On(e.ctx, e.org, e.project, e.prod, tc.node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.GetBackend() != tc.want || r.GetNodeId() != tc.wantNode {
+			t.Errorf("node %q: backend %s on %s, want %s on %s", tc.node, r.GetBackend(), r.GetNodeId(), tc.want, tc.wantNode)
+		}
+	}
+	// A node in a region with no member of its own and only loopback members elsewhere falls
+	// back to the primary rather than to a backend it cannot reach.
+	if err := e.ms.System().UpsertNode(e.ctx, &core.Node{ID: "nodeF", Name: "nodeF"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ms.System().SetNodeRegion(e.ctx, "nodeF", "fra"); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := e.m.EnvD2On(e.ctx, e.org, e.project, e.prod, "nodeF"); r.GetBackend() != "10.0.0.1:20000" {
+		t.Errorf("a node with no member in its region got %s, want the primary", r.GetBackend())
+	}
+}

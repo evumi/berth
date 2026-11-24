@@ -1,3 +1,4 @@
+import { kvCellsEn } from './kv-cells'
 import { regionsEn } from './regions'
 import { serviceKindEn } from './service-kind'
 import { nodeMigrationEn } from './node-migration'
@@ -6,11 +7,13 @@ import { logDrainsEn, logSearchEn } from './log-history'
 import { storageEn } from './storage'
 import { dbOptionsEn } from './db-options'
 import { pitrEn } from './pitr'
+import { dbPromoteEn } from './db-promote'
 import { extensionsEn } from './extensions'
 import { alertsEn, uptimeEn } from './alerts'
 import type { Messages } from './zh'
 
 export const en: Messages = {
+  kvCells: kvCellsEn,
   regions: regionsEn,
   serviceKind: serviceKindEn,
   nodeMigration: nodeMigrationEn,
@@ -18,6 +21,7 @@ export const en: Messages = {
   storage: storageEn,
   dbOptions: dbOptionsEn,
   pitr: pitrEn,
+  dbPromote: dbPromoteEn,
   extensions: extensionsEn,
   logSearch: logSearchEn,
   logDrains: logDrainsEn,
@@ -141,6 +145,8 @@ export const en: Messages = {
     data_migration_required: 'The service’s data is on nodes outside the selected regions; migrate the data before saving this region setting.',
     analytics_in_use: 'Stop tracking every analytics service first, then turn analytics off.',
     reauth_required: 'Confirm it is you to continue: sign in again with your password or a passkey.',
+    bad_code: 'That code is wrong or has expired.',
+    two_factor_required: 'Enter the code from your authenticator app or a recovery code.',
     generic: 'Something went wrong',
     loginFailed: 'Email or password is incorrect.',
     detail: (msg: string) => `Details: ${msg}`,
@@ -203,6 +209,22 @@ export const en: Messages = {
     siteStatusStale: 'No data in the last 7 days',
     siteStatusEmpty: 'No data received yet',
     siteStatusUnknown: 'Data status unavailable',
+  },
+  registryHelp: {
+    // The wizard's callout under the image field and the credential dialog's GitHub line.
+    privateTitle: (host: string) => `${host} asks for a login to pull this image`,
+    privateBody: (host: string) => `No registry credential is saved for ${host}, so a deployment would be refused.`,
+    addCredential: 'Add a registry credential',
+    ownerOnly: 'Only an owner can add one. Ask an owner to add a credential for this registry.',
+    memberCredential: 'This organization has a credential for it. Only an owner can attach it to the service.',
+    ghcrHowTo: 'Create a token (classic) with read:packages; the user is your GitHub username.',
+    ghcrCreateToken: 'Create the token on GitHub',
+    credentialLabel: 'Pull credential',
+    credentialNone: 'None',
+    credentialHint: 'Sent to the registry when the image is pulled.',
+    // The deployment error view, for a pull the registry refused.
+    pullFailedAction: 'Open registry credentials',
+    pullFailedOwner: 'An owner can add or fix the credential under Settings → Registry credentials.',
   },
   remoteBuild: {
     integration: "GitHub integration checklist",
@@ -404,6 +426,7 @@ export const en: Messages = {
     badCode: 'That code is wrong or has expired. Send a new one and try again.',
     forgotPassword: 'Forgot your password? Use an email code',
     registerPrompt: 'No account yet? ',
+    backToLogin: 'Back to sign in',
     loginFineCode: 'Codes are sent by this panel through the mail service you configured, and checked only on this panel.',
     loginFine: ['Your password is checked by this panel only and never sent to a third party.', 'No account yet? Ask the admin of this panel.'],
     setupNext: 'What happens next',
@@ -1359,6 +1382,11 @@ export const en: Messages = {
       cordoned: 'No new services are placed here. Services that already use its volumes or external port still run here.',
     },
     archHint: 'CPU architecture',
+    engineHint: {
+      docker: 'This node runs services with Docker.',
+      podman: 'This node runs services with Podman.',
+    } as Record<string, string>,
+    engineOther: 'The container engine this node\'s agent drives.',
     actions: {
       label: (name: string) => `Actions for ${name}`,
       worker: 'Worker: runs services',
@@ -1422,6 +1450,7 @@ export const en: Messages = {
       meshKnown: (addr: string) => `Agents in the mesh move their connection to ${addr}, the panel's own mesh address. Port 7001 only needs to stay reachable from a node you are enrolling; each node shows which path it uses.`,
       meshUnknown: 'The control plane has no mesh address: this machine runs Headscale but is not a member of the mesh itself, so agents keep connecting over the public address. Join the panel host to the mesh to change that.',
       meshNone: 'No mesh is configured; agents connect over the public address.',
+      meshNoneEndpoints: 'No mesh is configured: agents dial the panel endpoints above in order and fall back to the public address only when none answers.',
     },
     control: {
       label: 'Control',
@@ -1742,6 +1771,12 @@ export const en: Messages = {
       'node.offline': 'Node offline',
       'backup.failed': 'Backup failed',
       'git.token_expiring': 'Git token expiring',
+      'storage.member_offline': 'Storage member offline',
+      'storage.no_quorum': 'Storage cluster lost quorum',
+      'storage.no_leader': 'Storage cluster has no leader',
+      'storage.repair_unrecoverable': 'Storage objects unrecoverable',
+      'storage.disk_low': 'Storage member disk low',
+      'storage.amplification': 'Storage use amplified',
     } as Record<string, string>,
     eventsLabel: 'Which events',
     eventsHint: 'None selected means every event.',
@@ -2740,7 +2775,7 @@ export const en: Messages = {
     membersHint: 'With replicas, the panel fails over to one about 2 minutes after the primary\'s node goes offline. A primary cut off from all its replicas stops accepting writes.',
     membersOwners: 'Only owners can change the replica count.',
     membersOneLocked: 'Once replicas are added, Valkey cannot go back to none.',
-    membersRole: { primary: 'Primary', replica: 'Replica' },
+    membersRole: { primary: 'Primary', replica: 'Replica', syncing: 'Syncing' },
     memberStopped: 'Not running',
     membersConfirmTitle: (n: number) => `Add ${n} replicas to Valkey?`,
     membersConfirmBody: (n: number) =>
@@ -2959,6 +2994,8 @@ export const en: Messages = {
       timeoutHint: '1–900 per delivery; a timeout counts as a failure.',
       retention: 'Keep messages for',
       retentionHint: 'Messages not delivered by then are dropped.',
+      routeToConsumers: 'Send to the nearest region with a consumer',
+      routeToConsumersHint: 'Goes to the nearest region with a consumer when the sender’s has none. Data leaves its region, so it is off by default.',
       errors: {
         nameRequired: 'Enter a name.',
         nameFormat: 'Use lowercase letters, digits, - and _, starting with a letter or digit, up to 63 characters.',

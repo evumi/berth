@@ -79,6 +79,17 @@ type Options struct {
 	NoEdge bool
 	NoMoe  bool
 	NoWAF  bool // agent cannot interpret WAF profiles; closed policies use a static 503
+	// NoWAFRules: the agent interprets WAF profiles but not their custom rules. The rules are
+	// not sent; a fail-closed profile that carries rules gets the static 503 instead, since the
+	// agent would otherwise enforce a weaker policy than the one configured.
+	NoWAFRules bool
+	// NoWAFRate: the agent evaluates custom rules but does not count requests, so it would skip
+	// rules that carry a rate. Those are not sent; a fail-closed profile that carries one gets
+	// the static 503, for the same reason as NoWAFRules.
+	NoWAFRate bool
+	// NoEdgeStorage: the agent does not serve EdgeHost.storage (Hello.edge_storage), so a public
+	// bucket's domain keeps going to the panel's anonymous storage proxy on this node.
+	NoEdgeStorage bool
 	// NodeTag is the ingress node's errorpage.NodeTag, sent in X-Berth-Id. Empty: no X-Berth-Id.
 	NodeTag string
 	// NodeID is the ingress node this document is for. An instance published on a loopback
@@ -162,6 +173,17 @@ type Input struct {
 	Edge *EdgeInput
 	// Previews are the ids of all preview environments; their hostnames get X-Robots-Tag noindex.
 	Previews map[string]bool
+	// Storage holds the public bucket domains (by domain id) the ingress edge may serve as
+	// storage hosts; nil: none.
+	Storage map[string]core.StorageEdgeHost
+	// StorageMembers maps the head service of a storage cluster (the one that owns the storage
+	// domains) to its other members. Their routable instances are pooled behind the head's
+	// domains: any member serves any request, since the cluster shares keys and metadata. Only a
+	// storage service of the head's organization and project joins; nil: no cluster.
+	StorageMembers map[string][]string
+	// NodeRegions is the region of each node (missing or empty: none). A cluster's pool prefers the
+	// members in the region of the ingress node this document is for (Options.NodeID).
+	NodeRegions map[string]string
 }
 
 // Rendered is one dynamic config document plus what goes along with it.
@@ -387,6 +409,9 @@ type healthCheck struct {
 
 type weighted struct {
 	Services []weightedRef `yaml:"services"`
+	// HealthCheck (empty) makes the weighted service skip a child whose servers are all down, so a
+	// region with no healthy member sends nothing to it.
+	HealthCheck *struct{} `yaml:"healthCheck,omitempty"`
 }
 
 type weightedRef struct {
@@ -503,22 +528,43 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	topWeight := map[key]int{}
 	storageEndpoints := map[key]bool{}
 	for _, domain := range in.Domains {
-		if domain.StorageEndpoint {
+		// A bucket domain's edge host needs the storage service's backends as much as an
+		// endpoint does, even in a project that has no endpoint domain of its own.
+		if domain.StorageEndpoint || domain.StorageBucket != "" {
 			storageEndpoints[key{domain.ServiceID, domain.EnvironmentID}] = true
 		}
 	}
 	// elsewhere: (service, env) pairs with routed instances this node cannot dial (loopback on
 	// another node). One it can dial as well keeps its routers; none at all means no router.
 	elsewhere := map[key]bool{}
+	heads := memberHeads(in)
+	// cluster: groups that pool a storage cluster's members behind the head's domains.
+	cluster := map[key]bool{}
+	for head, members := range in.StorageMembers {
+		if len(members) > 0 {
+			cluster[key{head, ""}] = true
+		}
+	}
 	for _, i := range in.Instances {
 		if !Routable(i) {
 			continue
 		}
-		sv, ok := in.Services[i.ServiceID]
-		if !ok || sv.Port == 0 || (!sv.Public && !storageEndpoints[key{i.ServiceID, i.EnvironmentID}]) {
+		// A storage cluster member's instances join the head's group: the domains are the head's.
+		svcID := i.ServiceID
+		if head, ok := heads[svcID]; ok {
+			svcID = head
+		}
+		sv, ok := in.Services[svcID]
+		if !ok || sv.Port == 0 || (!sv.Public && !storageEndpoints[key{svcID, i.EnvironmentID}]) {
 			continue
 		}
-		k := key{i.ServiceID, i.EnvironmentID}
+		if svcID != i.ServiceID && sv.OrgID != i.OrgID {
+			continue
+		}
+		k := key{svcID, i.EnvironmentID}
+		if cluster[key{svcID, ""}] {
+			cluster[k] = true
+		}
 		if !ReachableFrom(i, opt.NodeID) {
 			elsewhere[k] = true
 			continue
@@ -546,7 +592,18 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		name := ServiceName(k.svc, k.env)
 		if len(pools) == 1 {
 			for p, urls := range pools {
-				d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
+				if near, far := nearFar(in, in.NodeRegions[opt.NodeID], urls, backendNodes[k]); cluster[k] && len(near) > 0 && len(far) > 0 {
+					// A storage cluster pool with members in the ingress node's region and elsewhere:
+					// prefer the region, and cross it only for the share a weight leaves or when it is down.
+					hc := healthFor(sv, p.kind, opt)
+					d.HTTP.Services[name+"-near"] = service{LoadBalancer: lb(near, hc)}
+					d.HTTP.Services[name+"-far"] = service{LoadBalancer: lb(far, hc)}
+					d.HTTP.Services[name] = service{Weighted: &weighted{HealthCheck: &struct{}{}, Services: []weightedRef{
+						{Name: name + "-near", Weight: storageNearWeight}, {Name: name + "-far", Weight: storageFarWeight}}}}
+					expect = append(expect, name+"-far", name+"-near")
+				} else {
+					d.HTTP.Services[name] = service{LoadBalancer: lb(urls, healthFor(sv, p.kind, opt))}
+				}
 			}
 			expect = append(expect, name)
 			continue
@@ -617,8 +674,19 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		noindex := dm.Generated || in.Previews[dm.EnvironmentID]
 		name := DomainRouterPrefix + safe(dm.ID)
 		if dm.StorageBucket != "" {
+			// A public bucket is served by this node's edge when the agent can (storage hosts:
+			// the request allow-list, the bucket's cache, no hop through the panel).
+			if h := storageEdgeHost(in, opt, dm, host, in.Services[dm.ServiceID], pools, backendNodes[k]); h != nil && live {
+				if ae == nil {
+					ae = newEdge(in.Edge)
+				}
+				ae.Hosts = append(ae.Hosts, h)
+				d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}, Middlewares: []string{compressMiddleware}}
+				continue
+			}
 			// The panel's narrow anonymous object proxy enforces bucket-only reads even on
-			// older ingress agents. It preserves object paths and streams response bodies.
+			// older ingress agents (and for a private bucket, where it answers 404). It
+			// preserves object paths and streams response bodies.
 			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}, Middlewares: []string{compressMiddleware}}
 			continue
 		}
@@ -654,6 +722,14 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
 				continue
 			}
+			if opt.NoWAFRules && eh.WAF != nil && eh.WAF.FailClosed && len(eh.WAF.Rules) > 0 {
+				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+				continue
+			}
+			if opt.NoWAFRate && eh.WAF != nil && eh.WAF.FailClosed && slices.ContainsFunc(eh.WAF.Rules, func(r core.WAFRule) bool { return r.Rate != nil }) {
+				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+				continue
+			}
 			if ae == nil {
 				ae = newEdge(in.Edge)
 			}
@@ -665,8 +741,28 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			if eh.Script != nil && !opt.NoMoe {
 				h.ScriptProfileJson, _ = json.Marshal(eh.Script)
 			}
-			if eh.WAF != nil && !opt.NoWAF {
-				h.WafProfileJson, _ = json.Marshal(eh.WAF)
+			// A node without the WAF plugin (not installed yet, or its install failed) still gets
+			// the custom rules of a fail-open host: the edge judges them itself before it would ask
+			// the plugin, and without one the CRS part fails open as the profile says. A fail-closed
+			// host was answered with the unavailable page above.
+			rulesOnly := opt.NoWAF && eh.WAF != nil && !eh.WAF.FailClosed && !opt.NoWAFRules && len(eh.WAF.Rules) > 0
+			if eh.WAF != nil && (!opt.NoWAF || rulesOnly) {
+				prof := eh.WAF
+				if opt.NoWAFRules && len(prof.Rules) > 0 {
+					c := *prof
+					c.Rules = nil
+					prof = &c
+				} else if opt.NoWAFRate {
+					// Dropping them is what the agent would do anyway; sending them to an agent
+					// that does not count would only make the table look enforceable.
+					c := *prof
+					c.Rules = slices.DeleteFunc(slices.Clone(prof.Rules), func(r core.WAFRule) bool { return r.Rate != nil })
+					if len(c.Rules) == 0 {
+						c.Rules = nil
+					}
+					prof = &c
+				}
+				h.WafProfileJson, _ = json.Marshal(prof)
 			}
 			if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 				h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
@@ -883,6 +979,51 @@ func encodeDocument(d doc) ([]byte, error) {
 		return nil, fmt.Errorf("encode traefik config: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// Storage cluster pools: a request goes to a member in the ingress node's region about
+// storageNearWeight times in storageNearWeight+storageFarWeight, and to the other regions' members
+// otherwise; with no member left in the region (all down) it goes to the others.
+const (
+	storageNearWeight = 10
+	storageFarWeight  = 1
+)
+
+// memberHeads maps each member of a storage cluster to its head service. The map is built by the
+// panel from org-scoped documents; the renderer still admits only storage services of one
+// organization and project, so a wrong map can never pool another tenant's backends.
+func memberHeads(in Input) map[string]string {
+	out := map[string]string{}
+	for head, members := range in.StorageMembers {
+		h, ok := in.Services[head]
+		if !ok || h.Platform != core.PlatformStorage {
+			continue
+		}
+		for _, id := range members {
+			m, ok := in.Services[id]
+			if !ok || id == head || m.Platform != core.PlatformStorage || m.OrgID != h.OrgID || m.ProjectID != h.ProjectID {
+				continue
+			}
+			if _, isHead := in.StorageMembers[id]; isHead {
+				continue
+			}
+			out[id] = head
+		}
+	}
+	return out
+}
+
+// nearFar splits a cluster group's backend URLs into those in the ingress node's region and the
+// rest. A node without a region (or an ingress node without one) has no near set.
+func nearFar(in Input, region string, urls []string, nodes map[string]string) (near, far []string) {
+	for _, u := range urls {
+		if region != "" && in.NodeRegions[nodes[u]] == region {
+			near = append(near, u)
+		} else {
+			far = append(far, u)
+		}
+	}
+	return near, far
 }
 
 func lb(urls []string, hc *healthCheck) *loadBalancer {

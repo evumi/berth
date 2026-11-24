@@ -87,6 +87,18 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.health_check(fmtSpan(t, i.value * 1000))
     case 'uptime':
       return v.uptime(i.value)
+    case 'storage_member_offline':
+      return v.storage_member_offline
+    case 'storage_no_quorum':
+      return v.storage_no_quorum(i.value, i.threshold)
+    case 'storage_no_leader':
+      return v.storage_no_leader
+    case 'storage_repair':
+      return v.storage_repair(i.value)
+    case 'storage_disk':
+      return v.storage_disk(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
+    case 'storage_amplification':
+      return v.storage_amplification(fmtNum(lang, i.value))
     default:
       return v.percent(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
   }
@@ -679,6 +691,15 @@ function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident
       to="/o/$org/services/$service"
       params={{ org, service: i.service_id }}
       search={i.environment_id ? { env: i.environment_id } : {}}
+      className="rounded-xs font-medium text-title underline-offset-4 hover:underline [overflow-wrap:anywhere]"
+      aria-label={t.alerts.incidents.openTarget(i.target_name)}
+    >
+      {i.target_name}
+    </Link>
+  ) : i.kind.startsWith('storage_') && i.project_id ? (
+    <Link
+      to="/o/$org/projects/$project/storage"
+      params={{ org, project: i.project_id }}
       className="rounded-xs font-medium text-title underline-offset-4 hover:underline [overflow-wrap:anywhere]"
       aria-label={t.alerts.incidents.openTarget(i.target_name)}
     >

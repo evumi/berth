@@ -273,11 +273,21 @@ func (c *edgeCache) status() *agentpb.EdgeCacheStatus {
 	st := c.st.stats()
 	out := &agentpb.EdgeCacheStatus{Enabled: c.enabled.Load(), Hits: c.hits.Load(), Misses: c.misses.Load(), Stale: c.stale.Load(), Revalidated: c.revalidated.Load(),
 		Bypass: c.bypass.Load(), MemoryBytes: st.memBytes, DiskBytes: st.diskBytes, Entries: int64(st.memEntries + st.diskEntries), Evictions: st.evictions}
+	storage := c.st.storageHosts()
 	c.hmu.Lock()
 	for h, hc := range c.hosts {
-		out.Hosts = append(out.Hosts, &agentpb.EdgeCacheHost{Host: h, Hits: hc.hits.Load(), Misses: hc.misses.Load()})
+		eh := &agentpb.EdgeCacheHost{Host: h, Hits: hc.hits.Load(), Misses: hc.misses.Load()}
+		if sh, ok := storage[h]; ok {
+			eh.Storage, eh.Bytes, eh.Entries = true, sh.bytes, sh.entries
+			delete(storage, h)
+		}
+		out.Hosts = append(out.Hosts, eh)
 	}
 	c.hmu.Unlock()
+	// Entries restored from disk before the host's first request.
+	for h, sh := range storage {
+		out.Hosts = append(out.Hosts, &agentpb.EdgeCacheHost{Host: h, Storage: true, Bytes: sh.bytes, Entries: sh.entries})
+	}
 	sort.Slice(out.Hosts, func(i, j int) bool { return out.Hosts[i].Host < out.Hosts[j].Host })
 	return out
 }
@@ -457,7 +467,8 @@ func (s *Server) cacheApplies(e *hostEntry) bool {
 func (s *Server) serveCached(w http.ResponseWriter, r *http.Request, e *hostEntry, v *visitor, rid string) {
 	c := s.cache
 	host := hostOnly(r.Host)
-	if !requestCacheable(r) {
+	// A storage host never caches a request with query parameters (S3 response overrides).
+	if !requestCacheable(r) || e.storage != nil && r.URL.RawQuery != "" {
 		c.count(host, cacheBypass)
 		w.Header().Set(CacheHeader, cacheBypass)
 		s.reverseProxy(r, e, v, rid).ServeHTTP(w, s.withPool(r, e))
@@ -552,6 +563,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 	var respTime time.Time // when the origin's headers arrived (RFC 9111 response_time)
 	verdict := cacheMiss
 	_, _, maxObject := c.st.limits()
+	if e.storage != nil {
+		maxObject = e.storage.maxObject
+	}
 	cw := newCacheWriter(w, maxObject, f, func(status int, h http.Header) cacheAction {
 		now := s.cfg.Now()
 		respTime = now
@@ -579,6 +593,9 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			return actPass
 		}
 		p, ok := responsePolicy(status, h, start, now)
+		if e.storage != nil && !storageStatusCacheable(status) {
+			ok = false
+		}
 		if cl, err := strconv.ParseInt(h.Get("Content-Length"), 10, 64); ok && err == nil && cl > maxObject {
 			ok = false
 		}
@@ -629,6 +646,15 @@ func (s *Server) fetch(w http.ResponseWriter, r *http.Request, e *hostEntry, v *
 			storedAt: respTime, initAge: params.initAge, ttl: params.ttl, swr: params.swr, sie: params.sie, vary: params.vary, varyVals: varyValues(r.Header, params.vary),
 			encoding: params.encoding, etag: params.etag, lastMod: params.lastMod}
 		ne.header.Set("Content-Length", strconv.Itoa(len(ne.body)))
+		if sh := e.storage; sh != nil {
+			if !storageVaryStorable(ne.varyVals) {
+				if w != nil {
+					c.count(host, verdict)
+				}
+				return nil
+			}
+			ne.storage, ne.objLimit, ne.maxVariants, ne.hostDiskLimit = true, sh.maxObject, storageMaxVariants, sh.diskShare
+		}
 		if w != nil {
 			c.count(host, verdict)
 		}

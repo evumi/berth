@@ -239,6 +239,13 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, errBadLogin)
 		return
 	}
+	// With two-factor on the password is only the first step: no cookies yet (twofactor.go).
+	if handled, err := s.challengeIfTwoFactor(w, r, u, "password"); err != nil {
+		s.writeError(w, r, err)
+		return
+	} else if handled {
+		return
+	}
 	if err := s.startSession(w, r, u); err != nil {
 		s.writeError(w, r, err)
 		return

@@ -79,14 +79,19 @@ func load(ctx context.Context, os store.OrgStore, project string) (*document, er
 		return nil, err
 	}
 	var d document
-	// Version 2 adds standbys; a version 1 document reads as one without any.
-	if json.Unmarshal(r.Data, &d) != nil || d.Version != 1 && d.Version != 2 {
+	// Version 2 adds standbys and version 3 the cluster; older documents read as ones without.
+	if json.Unmarshal(r.Data, &d) != nil || d.Version < 1 || d.Version > 3 {
 		return nil, errors.New("invalid stored object storage configuration")
 	}
 	return &d, nil
 }
 func (m *Manager) save(ctx context.Context, os store.OrgStore, p string, d *document) error {
+	// A document without a cluster stays version 2, so a panel rolled back to a release that does
+	// not know clusters still reads every project that never opted in.
 	d.Version = 2
+	if d.Cluster != nil {
+		d.Version = 3
+	}
 	b, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -178,6 +183,15 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, 
 		}
 	}
 	sort.Slice(v.ReplicaNodes, func(i, j int) bool { return v.ReplicaNodes[i].Name < v.ReplicaNodes[j].Name })
+	v.MigrationNodes = []MigrationNode{}
+	if d.Cluster == nil && d.Migration == nil && d.ServiceID != "" {
+		for _, n := range nodes {
+			if n.Worker && n.Status == core.NodeOnline && !n.Cordoned && n.OfflineState == core.NodeInService {
+				v.MigrationNodes = append(v.MigrationNodes, MigrationNode{ID: n.ID, Name: n.Name, Region: n.Region})
+			}
+		}
+		sort.Slice(v.MigrationNodes, func(i, j int) bool { return v.MigrationNodes[i].Name < v.MigrationNodes[j].Name })
+	}
 	for _, b := range d.Buckets {
 		if b.EnvironmentID == e.ID && !b.Retired {
 			v.Buckets = append(v.Buckets, b)
@@ -195,6 +209,15 @@ func (m *Manager) view(ctx context.Context, os store.OrgStore, p *core.Project, 
 	}
 	v.Standbys = m.standbyViews(ctx, d)
 	v.LastFailover = d.LastFailover
+	if d.Cluster != nil {
+		v.Cluster = m.clusterView(ctx, os, p.ID, d)
+	} else if d.Migration != nil {
+		v.Cluster = m.migrationView(ctx, os, p.ID, d)
+	}
+	if d.Archive != nil {
+		v.Archive = m.archiveView(ctx, os, d)
+	}
+	v.EdgeHosts = m.edgeHosts(ctx, os, p.ID, d)
 	svcs, err := os.Services(ctx, p.ID)
 	if err != nil {
 		return nil, err
@@ -470,6 +493,9 @@ func (m *Manager) Disable(ctx context.Context, org, project, env string) (*View,
 	if d.ServiceID == "" {
 		return m.view(ctx, os, p, e, d)
 	}
+	if d.Migration != nil {
+		return nil, conflict("A migration of this storage is running. Cancel it before disabling storage.")
+	}
 	m.mu.Lock()
 	for key, cancel := range m.cancels {
 		if strings.HasPrefix(key, org+"/"+project+"/") {
@@ -496,12 +522,8 @@ func (m *Manager) Disable(ctx context.Context, org, project, env string) (*View,
 		if b.Status == "revoked" {
 			continue
 		}
-		cred, err := m.open(ctx, org, b.Secret)
-		if err != nil {
+		if err = m.revokeBinding(ctx, org, c, b); err != nil {
 			return nil, err
-		}
-		if err = c.Revoke(ctx, b.User, b.Policy, cred.AccessKey); err != nil {
-			return nil, upstreamError(err)
 		}
 		b.Status = "revoked"
 		if err = m.save(ctx, os, p.ID, d); err != nil {

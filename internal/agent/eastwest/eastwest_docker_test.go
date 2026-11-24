@@ -598,7 +598,7 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	rules, _ := ex.Run(ctx, nil, "iptables", "-t", fwdTable, "-S", "BERTH-ISO-FWD")
 	t.Logf("node A rules:\n%s", rules)
 	proxy, _ := m.cfg.Docker.ListProxies(ctx)
-	if len(proxy) != 1 || proxy[0].Name != ProxyName(envX, 0) || proxy[0].Labels[LabelOrg] != "org_x" {
+	if len(proxy) != 1 || proxy[0].Name != ProxyName(envX, "db") || proxy[0].Labels[LabelOrg] != "org_x" {
 		t.Fatalf("proxies = %+v", proxy)
 	}
 	proxyIP := proxy[0].IPs[netX]
@@ -720,7 +720,7 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 	for _, p := range ps {
 		names[p.Name] = p.ID
 	}
-	if len(ps) != 2 || names[ProxyName(envX, 1)] == "" {
+	if len(ps) != 2 || names[ProxyName(envX, "cache")] == "" {
 		t.Fatalf("proxies = %+v", ps)
 	}
 	for _, alias := range []string{"db", "cache", stableHost, dnsEnv.ServiceHostname("svc_cache"), core.ServiceHostname("svc_db", envX), core.ServiceHostname("svc_cache", envX)} {
@@ -740,8 +740,8 @@ func testEastWestTwoNodes(t *testing.T, kind core.EnvKind) {
 			t.Fatalf("env X -> %s:8080 after the update: ok=%v out=%q\n%s", alias, ok, out, rules)
 		}
 	}
-	if names[ProxyName(envX, 0)] != before {
-		t.Fatal("db's proxy was recreated although only cache joined (in a slot of its own)")
+	if names[ProxyName(envX, "db")] != before {
+		t.Fatal("db's proxy was recreated although only cache joined (each service has its own proxy)")
 	}
 	// A replacement backend and a renamed display slug keep the exact same service hostname.
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "0000000000000003-a", Envs: []*agentpb.EnvProxy{{

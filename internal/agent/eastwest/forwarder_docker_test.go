@@ -38,6 +38,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netfwd"
 	"github.com/evumi/berth/internal/agent/vip"
 	"github.com/evumi/berth/internal/agent/vipdns"
@@ -105,15 +106,15 @@ func TestForwarderHelperProcess(t *testing.T) {
 	defer fwd.Close()
 	dns := vipdns.New(vipdns.Config{Log: log, Upstreams: func() []string { return vipdns.HostUpstreams("/etc/resolv.conf", "") }})
 	defer dns.Close()
-	api := DockerAPI{Client: cli}
+	api := nodeAPI(cli)
 	m := New(Config{
-		Image: os.Getenv("BERTH_FWD_IMAGE"), Docker: api, Containers: api, Isolator: &Isolator{Exec: HostExec{}},
+		Image: os.Getenv("BERTH_FWD_IMAGE"), Docker: api, Containers: api, Isolator: nodeIsolator(HostExec{}),
 		StateFile: filepath.Join(dir, "envproxies-state.json"), MeshRanges: []netip.Prefix{mesh},
 		ExtraLabels: testLabels, ReplaceGrace: time.Duration(graceMS) * time.Millisecond, Log: log,
 		Forward: &Forward{Routes: fwd, DNS: dns, Link: link, Alloc: alloc, Range: rng, Local: local,
 			Fallback:      func() []netip.Addr { return vipdns.ContainerFallback("/etc/resolv.conf", "") },
 			Options:       func() []string { return HostDNSOptions("/etc/resolv.conf") },
-			HostListeners: ProcListeners},
+			HostListeners: ProcListeners, EngineDNS: !nodeEngine.EmbeddedDNS()},
 	})
 	ctx := context.Background()
 	var held []net.Listener
@@ -313,7 +314,7 @@ func startHelper(ctx context.Context, t *testing.T, host *client.Client, n *node
 	}
 	ex, err := host.ExecCreate(ctx, n.name, client.ExecCreateOptions{
 		Cmd: []string{"/usr/local/bin/ewhelper", "-test.run", "^TestForwarderHelperProcess$"},
-		Env: append([]string{"BERTH_FWD_HELPER=1"}, env...), AttachStdin: true, AttachStdout: true, AttachStderr: true,
+		Env: append(helperEnv(), env...), AttachStdin: true, AttachStdout: true, AttachStderr: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -335,6 +336,16 @@ func startHelper(ctx context.Context, t *testing.T, host *client.Client, n *node
 		t.Fatalf("helper start: %v\n%s", err, h.log())
 	}
 	return h
+}
+
+// helperEnv selects the node's engine for the helper: nodeEngine is read from the environment,
+// and a Podman node serves its API on TCP only.
+func helperEnv() []string {
+	env := []string{"BERTH_FWD_HELPER=1"}
+	if nodeEngine == engine.Podman {
+		env = append(env, "BERTH_TEST_NODE_ENGINE="+string(nodeEngine), "DOCKER_HOST=tcp://127.0.0.1:2375")
+	}
+	return env
 }
 
 // lockedWriter appends the helper's stderr to its log, which a failing call prints.
@@ -447,7 +458,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 	}
 	// A local backend of env X on node A (a Redis member here would be listed like this).
 	local, err := rtA.RunContainer(ctx, &agentpb.RunContainer{InstanceId: "ins_local" + runID, Image: busyboxImage, Name: "berth-local-" + runID,
-		Network: netX, ContainerPort: 8080, Command: httpd, Labels: labelsX})
+		Network: netX, NetworkAliases: []string{"localalias"}, ContainerPort: 8080, Command: httpd, Labels: labelsX})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,9 +477,18 @@ func TestForwarderTwoNodes(t *testing.T) {
 	}
 	nx, _ := nodeA.cli.NetworkInspect(ctx, netX, client.NetworkInspectOptions{})
 	gwX := nx.Network.IPAM.Config[0].Gateway
+	// The containers' DNS server: the gateway, or on Podman (aardvark-dns holds the gateway's
+	// port 53) the network's own address on berth-vip.
+	dnsX := gwX
+	if !nodeEngine.EmbeddedDNS() {
+		dnsX = netip.MustParseAddr(h.call(t, helperReq{Op: "vip", Key: dnsVIPKey(netX)}).Addr)
+		if dnsY := h.call(t, helperReq{Op: "vip", Key: dnsVIPKey(netY)}).Addr; !netip.MustParsePrefix(vip.DefaultRange).Contains(dnsX) || dnsY == dnsX.String() {
+			t.Fatalf("DNS addresses: env X %s, env Y %s", dnsX, dnsY)
+		}
+	}
 	cx, _ := nodeA.cli.ContainerInspect(ctx, clientX.GetContainerId(), client.ContainerInspectOptions{})
-	if cx.Container.Config.Labels[docker.LabelResolver] != docker.ResolverAgent || len(cx.Container.HostConfig.DNS) == 0 || cx.Container.HostConfig.DNS[0] != gwX {
-		t.Fatalf("client X: labels %v DNS %v (gateway %s)", cx.Container.Config.Labels, cx.Container.HostConfig.DNS, gwX)
+	if cx.Container.Config.Labels[docker.LabelResolver] != docker.ResolverAgent || len(cx.Container.HostConfig.DNS) == 0 || cx.Container.HostConfig.DNS[0] != dnsX {
+		t.Fatalf("client X: labels %v DNS %v (want %s)", cx.Container.Config.Labels, cx.Container.HostConfig.DNS, dnsX)
 	}
 
 	apply := func(ver string) {
@@ -507,6 +527,18 @@ func TestForwarderTwoNodes(t *testing.T) {
 			t.Fatalf("env X -> db (attempt %d): %v %q\n%s", i, ok, out, h.log())
 		}
 	}
+	// Aliases still come from the engine's DNS: the local container by its own, next to the
+	// forwarder's names.
+	if ok, out := get(ctx, nodeA.cli, clientX.GetContainerId(), "http://localalias:8080/hostname"); !ok || out != localHostname {
+		t.Fatalf("env X -> a local alias: %v %q\n%s", ok, out, h.log())
+	}
+	// A name that is neither goes to the node's resolvers: the other node's name on the mesh
+	// network, which only the outer Docker's DNS knows (with the network's name: Docker's
+	// embedded DNS answers a single-label name itself, see HostDNSOptions).
+	external := nodeB.name + "." + meshName + "."
+	if code, out := execIn(ctx, nodeA.cli, clientX.GetContainerId(), "nslookup", external); code != 0 || !strings.Contains(out, nodeB.ip.String()) {
+		t.Fatalf("env X: an external name (%s): %d %q\n%s", external, code, out, h.log())
+	}
 	// A job on env X gets the same resolver.
 	var jobOut bytes.Buffer
 	jr, err := rtA.RunJob(ctx, &agentpb.RunJob{RunId: "fwjob" + runID, TimeoutSeconds: 30, Container: &agentpb.RunContainer{
@@ -526,9 +558,27 @@ func TestForwarderTwoNodes(t *testing.T) {
 	if ok, _ := get(ctx, nodeA.cli, clientY.GetContainerId(), "http://"+vipDB+":8080/hostname"); ok {
 		t.Fatal("env Y reached env X's VIP")
 	}
+	ex := dindExec{cli: host, ctr: nodeA.name}
+	if dnsX != gwX {
+		// Podman: env X's DNS address answers the engine's DNS on the node only. Another
+		// environment's query is dropped, and with the rule out of the way it finds no socket
+		// (the listener is bound to berth-vip, where only the node's own packets arrive).
+		askX := []string{"nslookup", "-timeout=2", "db.", dnsX.String()}
+		if code, out := execIn(ctx, nodeA.cli, clientY.GetContainerId(), askX...); code == 0 && strings.Contains(out, vipDB) {
+			t.Fatalf("env Y asked env X's DNS address for its names: %q", out)
+		}
+		for _, proto := range []string{"udp", "tcp"} {
+			if _, err := ex.Run(ctx, nil, "iptables", "-I", "BERTH-ISO-IN", "1", "-i", docker.BridgeName(netY), "-d", dnsX.String()+"/32", "-p", proto, "--dport", "53", "-j", "ACCEPT"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if code, out := execIn(ctx, nodeA.cli, clientY.GetContainerId(), askX...); code == 0 && strings.Contains(out, vipDB) {
+			t.Fatalf("env Y asked env X's DNS address past the interface binding: %q", out)
+		}
+		h.call(t, helperReq{Op: "refresh"})
+	}
 	// ...and not even with the iptables rule out of the way: the listener is bound to env X's
 	// bridge (SO_BINDTODEVICE), so the connection finds no socket.
-	ex := dindExec{cli: host, ctr: nodeA.name}
 	if _, err := ex.Run(ctx, nil, "iptables", "-I", "BERTH-ISO-IN", "1", "-i", docker.BridgeName(netY), "-d", vipDB+"/32", "-p", "tcp", "--dport", "8080", "-j", "RETURN"); err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +619,8 @@ func TestForwarderTwoNodes(t *testing.T) {
 	if _, err := ex.Run(ctx, nil, "iptables", append([]string{"-I"}, block...)...); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ex.Run(ctx, nil, "wget", "-q", "-T", "2", "-O", "-", "http://"+localBackend.String()+"/hostname"); err == nil {
+	fetchLocal := nodeFetch("http://" + localBackend.String() + "/hostname")
+	if _, err := ex.Run(ctx, nil, fetchLocal[0], fetchLocal[1:]...); err == nil {
 		t.Fatal("the published port is not blocked on node A")
 	}
 	if ok, out := get(ctx, nodeA.cli, clientX.GetContainerId(), "http://localsvc:8080/hostname"); !ok || out != localHostname {
@@ -591,7 +642,7 @@ func TestForwarderTwoNodes(t *testing.T) {
 		t.Fatalf("legacy = %v", lr)
 	}
 	h.call(t, helperReq{Op: "refresh"})
-	// db and localsvc share port 8080: two proxy slots, both env X's.
+	// db and localsvc each get a proxy of their own, both env X's.
 	ps, _ := (nodeAPI(nodeA.cli)).ListProxies(ctx)
 	if len(ps) != 2 || ps[0].Labels[LabelEnv] != envX || ps[1].Labels[LabelEnv] != envX {
 		t.Fatalf("proxies with a legacy container: %+v", ps)
@@ -702,6 +753,8 @@ for (;;) {
 func runtimeWith(ctx context.Context, t *testing.T, n *node, backendIP string, resolver func(context.Context, string) *docker.ContainerResolver, pulledImages ...string) *docker.Runtime {
 	t.Helper()
 	t.Setenv("DOCKER_HOST", n.host)
+	t.Setenv(engine.EnvKind, string(nodeEngine))
+	t.Setenv(engine.EnvSocket, n.host)
 	entries := map[string]any{}
 	for _, id := range pulledImages {
 		entries[id] = map[string]any{"principals": []string{"*"}, "at": time.Now()}

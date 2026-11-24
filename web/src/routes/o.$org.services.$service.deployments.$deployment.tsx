@@ -6,6 +6,7 @@ import { ArrowLeft, ArrowUpRight, Ban, FileQuestion, GitBranch, GitCommitHorizon
 import { ApiError } from '@/lib/api'
 import { q, serviceStatusFor } from '@/lib/queries'
 import { isTerminal } from '@/lib/types'
+import { registryPullFailure } from '@/lib/registry-check'
 import { isScale, statusKey } from '@/lib/release'
 import { useReleaseText } from '@/i18n/release'
 import { ApprovalsPanel } from '@/components/release'
@@ -108,9 +109,11 @@ function Detail({ back }: { back: React.ReactNode }) {
   const { org, svc } = useServiceEnv()
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
+  const isOwner = can(role, 'owner')
   const userName = useUserName(org)
   const detail = useQuery({ ...q.deployment(org, id), refetchInterval: query => query.state.data?.build && !['consumed', 'failed', 'cancelled', 'timed_out', 'superseded'].includes(query.state.data.build.status) ? 5_000 : query.state.data?.deployment.awaiting_approval ? 10_000 : false })
   const dep = detail.data!.deployment
+  const registryFailure = dep.status === 'failed' ? registryPullFailure(dep.error) : null
   const events = detail.data?.events ?? []
   const envs = useQuery(q.environments(org, svc.project_id)).data?.items ?? []
   const env = envs.find((e) => e.id === dep.environment_id)
@@ -298,6 +301,13 @@ function Detail({ back }: { back: React.ReactNode }) {
       {dep.status === 'failed' && (
         <Callout tone="danger" title={t.deployments.failedReason}>
           <span className="block text-title [overflow-wrap:anywhere]">{dep.error || t.statusHelp.failed}</span>
+          {registryFailure && (
+            <span className="mt-1 block" data-testid="registry-pull-help">
+              {isOwner ? (
+                <Link to="/o/$org/settings/registry-credentials" params={{ org }} className="font-medium text-primary underline underline-offset-4">{t.registryHelp.pullFailedAction}</Link>
+              ) : t.registryHelp.pullFailedOwner}
+            </span>
+          )}
           <span className="mt-1 block">{t.deployments.oldStillServing}</span>
         </Callout>
       )}

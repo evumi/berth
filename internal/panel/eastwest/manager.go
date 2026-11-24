@@ -53,6 +53,12 @@ type ExternalTLSSupport interface {
 	SupportsDBForwarderExternalTLS(nodeID string) bool
 }
 
+// ReadRouteSupport reports whether a node's connected agent serves the read-only database routes
+// (Hello.db_read_routes; agentsrv.Registry).
+type ReadRouteSupport interface {
+	SupportsDBReadRoutes(nodeID string) bool
+}
+
 // DataplaneHealth reports whether a node's dataplane is down (agentsrv.Registry).
 type DataplaneHealth interface {
 	DataplaneDown(nodeID string) bool
@@ -169,7 +175,7 @@ func (m *Manager) withoutInstances(nodeID string, envs []*agentpb.EnvProxy) []*a
 
 // withoutExtraPorts drops the extra ports of envs for a node whose agent would ignore them (one
 // rolled back to an older binary), so its proxies are what it can serve, and warns once that D2
-// members there cannot replicate across nodes. Called with sentMu held.
+// and storage cluster members there cannot reach peers on other nodes. Called with sentMu held.
 func (m *Manager) withoutExtraPorts(nodeID string, envs []*agentpb.EnvProxy) []*agentpb.EnvProxy {
 	caps, ok := m.nodes.(ExtraPortsSupport)
 	if !ok || caps.SupportsExtraPorts(nodeID) {
@@ -192,7 +198,7 @@ func (m *Manager) withoutExtraPorts(nodeID string, envs []*agentpb.EnvProxy) []*
 			m.warned = map[string]bool{}
 		}
 		m.warned[nodeID] = true
-		m.cfg.Log.Warn("the node's agent does not forward extra ports: D2 members there cannot replicate across nodes until it is upgraded", "node", nodeID)
+		m.cfg.Log.Warn("the node's agent does not forward extra ports: D2 members and storage cluster members there cannot reach their peers on other nodes until it is upgraded", "node", nodeID)
 	}
 	return out
 }
@@ -336,7 +342,12 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 	}
 	nodes := m.nodes.ConnectedNodes()
 	sort.Strings(nodes)
-	in := Input{Instances: insts, Services: services, Environments: environments, Nodes: nodes}
+	in := Input{Instances: insts, Services: services, Environments: environments, Nodes: nodes, Regions: map[string]string{}}
+	for _, n := range allNodes {
+		if n.Region != "" {
+			in.Regions[n.ID] = n.Region
+		}
+	}
 	if fw, ok := m.nodes.(DBForwarderSupport); ok {
 		xt, _ := m.nodes.(ExternalTLSSupport)
 		for _, n := range nodes {
@@ -346,6 +357,12 @@ func (m *Manager) Build(ctx context.Context) (map[string][]*agentpb.EnvProxy, er
 				}
 				in.Forwarder[n] = true
 				in.ExternalTLS[n] = xt != nil && xt.SupportsDBForwarderExternalTLS(n)
+				if rr, ok := m.nodes.(ReadRouteSupport); ok && rr.SupportsDBReadRoutes(n) {
+					if in.ReadRoutes == nil {
+						in.ReadRoutes = map[string]bool{}
+					}
+					in.ReadRoutes[n] = true
+				}
 			}
 		}
 	}
@@ -743,6 +760,14 @@ func (r Router) SupportsDBForwarder(nodeID string) bool {
 func (r Router) SupportsExternalTLS(nodeID string) bool {
 	xt, ok := r.EW.nodes.(ExternalTLSSupport)
 	return ok && r.SupportsDBForwarder(nodeID) && xt.SupportsDBForwarderExternalTLS(nodeID)
+}
+
+// SupportsDBReadRoutes reports whether the node's agent serves the read-only database routes
+// (proxy_read, RedisRoute.read_members): the deploy pass that points the proxies' read entries
+// only talks to such nodes.
+func (r Router) SupportsDBReadRoutes(nodeID string) bool {
+	rr, ok := r.EW.nodes.(ReadRouteSupport)
+	return ok && rr.SupportsDBReadRoutes(nodeID)
 }
 
 // DBForwarderStateSource reads a node's connection and forwarder capabilities in one step

@@ -1,11 +1,13 @@
 // Package eastwest gives services of one environment on different nodes a way to reach each
 // other by slug (docs/ARCHITECTURE.md, "East-west traffic and isolation").
 //
-// For every environment the panel lists for this node, the agent runs one or more system proxy
-// containers (berth-envproxy-<envid>, pinned HAProxy) on the environment's network. Their
-// network aliases are the slugs of services that have no routed instance on this node, and
-// they forward TCP <alias>:<port> to the remote backends (mesh IP:published port) with a
-// connect timeout, active health checks and a retry on the next backend.
+// For every service the panel lists for this node, the agent runs one system proxy container
+// (berth-envproxy-<envid>-<alias>, pinned HAProxy) on the environment's network. Its network
+// aliases are the service's slug and hostnames (the service has no routed instance on this
+// node), and it forwards TCP <alias>:<port> to the remote backends (mesh IP:published port)
+// with a connect timeout, active health checks and a retry on the next backend. One container
+// per service, because network aliases and the container address are fixed at create time: a
+// service whose names change is the only one whose container is replaced.
 //
 // The isolation half (iptables.go) keeps every container on a berth-* bridge off the mesh and
 // host addresses, except each proxy container, which may reach exactly its listed backends.
@@ -21,7 +23,6 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/evumi/berth/internal/agent/docker"
@@ -37,14 +38,13 @@ const (
 	LabelOrg     = "berth.org"
 	LabelProject = "berth.project"
 	LabelEnv     = "berth.env"
-	LabelSlot    = "berth.envproxy.slot"
 	LabelAliases = "berth.envproxy.aliases"
 	// LabelKey covers what cannot change on a running container (image, network, aliases).
 	LabelKey = "berth.envproxy.key"
 
 	NamePrefix = "berth-envproxy-"
 
-	// MaxServicesPerEnv bounds one environment's proxy set (and the generated config).
+	// MaxServicesPerEnv bounds one environment's proxy set (one container per service).
 	MaxServicesPerEnv = 256
 	maxBackends       = 64
 )
@@ -73,10 +73,13 @@ type Service struct {
 	EnvironmentHostname string
 	Port                int
 	Backends            []netip.AddrPort // sorted, deduplicated
+	// Near are the backends in this node's region (subset of Backends): the forwarder dials them
+	// first and the others when they all failed. HAProxy envproxies ignore it.
+	Near []netip.AddrPort
 	// Extra are further ports the same names listen on (a D2 member's replication port).
 	Extra []Listener
-	// Instance: the alias of one instance, which changes with every deployment. It gets a
-	// container of its own (InstanceProxyName), so its churn never restarts another alias.
+	// Instance: the alias of one instance, which changes with every deployment (it has no
+	// hostnames or extra ports).
 	Instance bool
 	// Redis: the agent forwarder follows the member reporting role:master on Port (HAProxy
 	// envproxies never see it; they use Backends, which may be empty).
@@ -93,6 +96,12 @@ type RedisRoute struct {
 	// External is the database's external TLS port on this node (RedisRoute.external); nil:
 	// none here.
 	External *ExternalListener
+	// Read are the members of the read-only route, nearest first, and ReadPort the port it
+	// listens on (RedisRoute.read_members, read_port); none: no read route. Reader marks the
+	// route PlanForward derives from them.
+	Read     []netip.AddrPort
+	ReadPort int
+	Reader   bool
 }
 
 // ExternalListener is a database external port the dataplane serves with TLS on every host
@@ -128,6 +137,7 @@ func (s Service) names() []string {
 type Listener struct {
 	Port     int
 	Backends []netip.AddrPort // sorted, deduplicated
+	Near     []netip.AddrPort // the backends in this node's region, dialled first (subset of Backends)
 }
 
 // ports are every port s listens on.
@@ -139,17 +149,15 @@ func (s Service) ports() []int {
 	return out
 }
 
-// Proxy is one proxy container. An environment needs more than one when two proxied services
-// listen on the same port: a container has one address per network, so every alias on it
-// shares the port space.
+// Proxy is one proxy container: one service, all its names and ports. Services never share a
+// container, so a change to one service's names (the only thing a running container cannot take
+// in place) never restarts, re-addresses or reloads another service's proxy.
 type Proxy struct {
-	EnvID   string
-	Network string
-	// Slot numbers the shared containers; an instance proxy has InstanceSlot.
-	Slot     int
+	EnvID    string
+	Network  string
 	Name     string
 	Labels   map[string]string // org, project, env (validated)
-	Services []Service         // sorted by alias
+	Services []Service         // exactly one
 }
 
 // Aliases are the network aliases of the container.
@@ -195,49 +203,30 @@ func addrPortLess(a, b netip.AddrPort) bool {
 	return a.Port() < b.Port()
 }
 
-// InstanceSlot is the slot label of an instance proxy.
-const InstanceSlot = -1
+// ProxyName is the container name of a service's proxy. Environment ids have no hyphen, so the
+// name is unambiguous.
+func ProxyName(envID, alias string) string { return NamePrefix + envID + "-" + alias }
 
-// InstanceProxyName is the container name of an instance alias's proxy. An alias is never all
-// digits, so it cannot take a numbered slot's name.
-func InstanceProxyName(envID, alias string) string { return NamePrefix + envID + "-" + alias }
-
-// ProxyName is the container name of an environment's proxy slot.
-func ProxyName(envID string, slot int) string {
-	if slot == 0 {
-		return NamePrefix + envID
-	}
-	return NamePrefix + envID + "-" + strconv.Itoa(slot)
-}
-
-// Placement is where shared aliases run now: environment id -> alias -> slot.
-type Placement map[string]map[string]int
-
-// Plan validates a request and turns it into proxy containers, sorted by name. Services without
-// backends are dropped (nothing to forward to). The output is deterministic.
-func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) { return PlanKeep(req, nil) }
-
-// PlanKeep is Plan that keeps every alias of keep in its slot where the ports allow: a container
-// whose aliases change is recreated with a new address, so one alias leaving or joining must
-// not move the others.
-func PlanKeep(req *agentpb.ApplyEnvProxies, keep Placement) ([]Proxy, error) {
+// Plan validates a request and turns it into one proxy container per service, sorted by name.
+// Services without backends are dropped (nothing to forward to). The output is deterministic
+// and depends on the service alone: nothing about other services decides where it runs, so
+// there is no assignment to keep stable.
+func Plan(req *agentpb.ApplyEnvProxies) ([]Proxy, error) {
 	envs, err := parseRequest(req)
 	if err != nil {
 		return nil, err
 	}
 	var out []Proxy
 	for _, e := range envs {
-		// HAProxy forwards only listed backends; a Redis route without them is the forwarder's.
-		var svcs []Service
 		for _, s := range e.Services {
-			if len(s.Backends) > 0 {
-				svcs = append(svcs, s)
+			// HAProxy forwards only listed backends; a Redis route without them is the forwarder's.
+			if len(s.Backends) == 0 {
+				continue
 			}
+			labels := map[string]string{}
+			maps.Copy(labels, e.Labels)
+			out = append(out, Proxy{EnvID: e.ID, Network: e.Network, Name: ProxyName(e.ID, s.Alias), Labels: labels, Services: []Service{s}})
 		}
-		if len(svcs) == 0 {
-			continue
-		}
-		out = append(out, slots(e.ID, e.Network, e.Labels, svcs, keep[e.ID])...)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -340,6 +329,10 @@ func parseRequest(req *agentpb.ApplyEnvProxies) ([]parsedEnv, error) {
 			if err != nil {
 				return nil, err
 			}
+			near, err := parseNear(envID, alias, s.GetNearBackends(), backends)
+			if err != nil {
+				return nil, err
+			}
 			redis, err := parseRedis(envID, alias, s.GetRedis())
 			if err != nil {
 				return nil, err
@@ -364,12 +357,19 @@ func parseRequest(req *agentpb.ApplyEnvProxies) ([]parsedEnv, error) {
 				if err != nil {
 					return nil, err
 				}
+				near, err := parseNear(envID, alias, x.GetNearBackends(), bs)
+				if err != nil {
+					return nil, err
+				}
 				if len(bs) > 0 {
-					extra = append(extra, Listener{Port: int(x.GetPort()), Backends: bs})
+					extra = append(extra, Listener{Port: int(x.GetPort()), Backends: bs, Near: near})
 				}
 			}
+			if redis != nil && redis.ReadPort != 0 && seenPort[int32(redis.ReadPort)] {
+				return nil, invalid("environment %s: %s: Redis read port %d is another listener's", envID, alias, redis.ReadPort)
+			}
 			sort.Slice(extra, func(i, j int) bool { return extra[i].Port < extra[j].Port })
-			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Extra: extra, Instance: s.GetInstance(), Redis: redis})
+			svcs = append(svcs, Service{Alias: alias, Hostname: hostname, LegacyHostname: legacyHostname, EnvironmentHostname: environmentHostname, Port: int(s.GetPort()), Backends: backends, Near: near, Extra: extra, Instance: s.GetInstance(), Redis: redis})
 		}
 		if len(svcs) == 0 {
 			continue
@@ -414,6 +414,26 @@ func parseRedis(envID, alias string, r *agentpb.RedisRoute) (*RedisRoute, error)
 			return nil, invalid("environment %s: %s: Redis primary %q is not a member", envID, alias, p)
 		}
 		out.Primary = ap
+	}
+	if len(r.GetReadMembers()) > 0 {
+		if len(r.GetReadMembers()) > maxBackends {
+			return nil, invalid("environment %s: %s: more than %d Redis read members", envID, alias, maxBackends)
+		}
+		if p := r.GetReadPort(); p < 1 || p > 65535 {
+			return nil, invalid("environment %s: %s: Redis read port %d", envID, alias, p)
+		}
+		out.ReadPort = int(r.GetReadPort())
+		seenRead := map[netip.AddrPort]bool{}
+		for _, m := range r.GetReadMembers() {
+			ap, err := parseAddrPort(m)
+			if err != nil {
+				return nil, invalid("environment %s: %s: Redis read member %q", envID, alias, m)
+			}
+			if !seenRead[ap] {
+				seenRead[ap] = true
+				out.Read = append(out.Read, ap)
+			}
+		}
 	}
 	if x := r.GetExternal(); x != nil {
 		// The same rules as a container's external port (range, reserved ports, prefixes).
@@ -460,77 +480,21 @@ func parseBackends(envID, alias string, in []string) ([]netip.AddrPort, error) {
 	return out, nil
 }
 
-// slots packs services into containers with unique ports per container. Aliases in keep stay
-// in their slot when its ports are free; the rest go first fit in alias order into the existing
-// slots, then into the lowest free slot number. Instance aliases stay out of the packing, one
-// container each, so adding or removing one changes no other container.
-func slots(envID, netName string, labels map[string]string, svcs []Service, keep map[string]int) []Proxy {
-	var own []Proxy
-	bySlot := map[int]*Proxy{}
-	used := map[int]map[int]bool{}
-	copyLabels := func() map[string]string {
-		l := map[string]string{}
-		maps.Copy(l, labels)
-		return l
+// parseNear validates the near backends and keeps those that are also in backends (a stray
+// address names no backend). They are only a preference, so an unknown one is dropped, not an
+// error; a malformed one is.
+func parseNear(envID, alias string, in []string, backends []netip.AddrPort) ([]netip.AddrPort, error) {
+	if len(in) == 0 {
+		return nil, nil
 	}
-	free := func(n int, s Service) bool {
-		for _, p := range s.ports() {
-			if used[n][p] {
-				return false
-			}
-		}
-		return true
+	if len(in) > maxBackends {
+		return nil, invalid("environment %s: %s: more than %d near backends", envID, alias, maxBackends)
 	}
-	put := func(n int, s Service) {
-		if bySlot[n] == nil {
-			bySlot[n] = &Proxy{EnvID: envID, Network: netName, Slot: n, Name: ProxyName(envID, n), Labels: copyLabels()}
-			used[n] = map[int]bool{}
-		}
-		for _, p := range s.ports() {
-			used[n][p] = true
-		}
-		bySlot[n].Services = append(bySlot[n].Services, s)
+	all, err := parseBackends(envID, alias, in)
+	if err != nil {
+		return nil, err
 	}
-	var rest []Service
-	for _, s := range svcs {
-		if s.Instance {
-			own = append(own, Proxy{EnvID: envID, Network: netName, Slot: InstanceSlot, Name: InstanceProxyName(envID, s.Alias), Labels: copyLabels(), Services: []Service{s}})
-			continue
-		}
-		if n, ok := keep[s.Alias]; ok && n >= 0 && n < MaxServicesPerEnv && free(n, s) {
-			put(n, s)
-			continue
-		}
-		rest = append(rest, s)
-	}
-	for _, s := range rest {
-		n, placed := 0, false
-		for _, i := range sortedSlots(bySlot) {
-			if free(i, s) {
-				n, placed = i, true
-				break
-			}
-		}
-		for ; !placed && bySlot[n] != nil; n++ {
-		}
-		put(n, s)
-	}
-	var ps []Proxy
-	for _, n := range sortedSlots(bySlot) {
-		p := *bySlot[n]
-		sort.Slice(p.Services, func(i, j int) bool { return p.Services[i].Alias < p.Services[j].Alias })
-		ps = append(ps, p)
-	}
-	return append(ps, own...)
-}
-
-func sortedSlots(m map[int]*Proxy) []int {
-	out := make([]int, 0, len(m))
-	for n := range m {
-		out = append(out, n)
-	}
-	sort.Ints(out)
-	return out
+	return slices.DeleteFunc(all, func(ap netip.AddrPort) bool { return !slices.Contains(backends, ap) }), nil
 }
 
 // Config renders the HAProxy configuration of a proxy. Every interpolated value was validated

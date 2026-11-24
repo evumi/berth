@@ -403,7 +403,7 @@ func TestForwarderLegacyEnvproxies(t *testing.T) {
 	h.m.Init(ctx)
 	kvOnly := redisSvc("kv", 6379, "", "100.64.0.3:1")
 	h.apply(t, "1", env("env_a", svc("db", 5432, "100.64.0.2:32001"), kvOnly), env("env_b", svc("db", 5432, "100.64.0.2:32002")))
-	if got := h.fd.takeOps(); got != "create berth-envproxy-env_a db; reload berth-envproxy-env_a" {
+	if got := h.fd.takeOps(); got != "create berth-envproxy-env_a-db db; reload berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s (only the legacy env, without its Redis-only service)", got)
 	}
 	if got, _ := h.m.LegacyResolvers(ctx); len(got) != 1 || got[0].GetEnvId() != "env_a" || got[0].GetContainers() != 1 || !slices.Equal(got[0].GetInstanceIds(), []string{"ins_old"}) {
@@ -430,7 +430,7 @@ func TestForwarderLegacyEnvproxies(t *testing.T) {
 	}
 	*h.now = h.now.Add(DefaultReplaceGrace)
 	(*h.later)[0]()
-	if got := h.fd.takeOps(); got != "remove berth-envproxy-env_a" {
+	if got := h.fd.takeOps(); got != "remove berth-envproxy-env_a-db" {
 		t.Fatalf("after the grace: %q", got)
 	}
 	if strings.Contains(string(h.fe.stdin["iptables-restore"]), "--ctorigdstport 32001 -j RETURN") {
@@ -440,7 +440,7 @@ func TestForwarderLegacyEnvproxies(t *testing.T) {
 	// A legacy container again (a node rolled back and forth): the proxy comes back.
 	h.cs.set(userContainer("env_a", "ins_old2", false))
 	_ = h.m.Refresh(ctx)
-	if got := h.fd.takeOps(); !strings.HasPrefix(got, "create berth-envproxy-env_a db") {
+	if got := h.fd.takeOps(); !strings.HasPrefix(got, "create berth-envproxy-env_a-db db") {
 		t.Fatalf("ops = %q", got)
 	}
 
@@ -449,7 +449,7 @@ func TestForwarderLegacyEnvproxies(t *testing.T) {
 	h.cs.err = errors.New("docker down")
 	h.cs.mu.Unlock()
 	h.apply(t, "2", env("env_a", svc("db", 5432, "100.64.0.2:32001")), env("env_b", svc("db", 5432, "100.64.0.2:32002")))
-	if got := h.fd.takeOps(); !strings.Contains(got, "create berth-envproxy-env_b db") {
+	if got := h.fd.takeOps(); !strings.Contains(got, "create berth-envproxy-env_b-db db") {
 		t.Fatalf("ops = %q", got)
 	}
 }
@@ -466,7 +466,7 @@ func TestForwarderOffIsHAProxyOnly(t *testing.T) {
 	if _, _, err := m.Apply(ctx, &agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", svc("db", 5432, "100.64.0.2:1"), redisSvc("kv", 6379, "", "100.64.0.3:1"))}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := fd.takeOps(); got != "create berth-envproxy-env_a db; reload berth-envproxy-env_a" {
+	if got := fd.takeOps(); got != "create berth-envproxy-env_a-db db; reload berth-envproxy-env_a-db" {
 		t.Fatalf("ops = %s", got)
 	}
 	if lr, _ := m.LegacyResolvers(ctx); m.Forwarder() || lr != nil || m.ContainerResolver(ctx, "berth-env_a") != nil {
@@ -663,5 +663,35 @@ func TestForwarderRoutesCarryTheBridgeIndex(t *testing.T) {
 	_ = h.m.Refresh(ctx)
 	if r := h.routes.byKey()["env_a|db|5432"]; r.DeviceIndex != 9 {
 		t.Fatalf("after the bridge was recreated: device index %d, want 9", r.DeviceIndex)
+	}
+}
+
+// The near backends of a service and of its extra ports reach the forwarder's routes; an
+// address that is not one of the backends names nothing and is dropped, a malformed one is
+// refused.
+func TestPlanForwardNearBackends(t *testing.T) {
+	s := svc("api", 8080, "100.64.0.2:32001", "100.64.0.3:32001", "100.64.0.4:32001")
+	s.NearBackends = []string{"100.64.0.4:32001", "100.64.0.2:32001", "100.64.0.9:1"}
+	s.ExtraPorts = []*agentpb.ProxiedPort{{Port: 5001, Backends: []string{"100.64.0.2:32002", "100.64.0.3:32002"}, NearBackends: []string{"100.64.0.3:32002"}}}
+	s.ServiceId = "svc_api"
+	got, err := PlanForward(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", s)}})
+	if err != nil || len(got) != 1 || len(got[0].Ports) != 2 {
+		t.Fatalf("plan = %+v %v", got, err)
+	}
+	if n := fmt.Sprint(got[0].Ports[0].Near); n != "[100.64.0.2:32001 100.64.0.4:32001]" {
+		t.Errorf("main port near = %s", n)
+	}
+	if n := fmt.Sprint(got[0].Ports[1].Near); n != "[100.64.0.3:32002]" {
+		t.Errorf("extra port near = %s", n)
+	}
+	s.NearBackends = []string{"not an address"}
+	if _, err := PlanForward(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", s)}}); err == nil {
+		t.Error("a malformed near backend was accepted")
+	}
+	// HAProxy's plan ignores the preference: its backends are unchanged.
+	s.NearBackends = []string{"100.64.0.2:32001"}
+	ps, err := Plan(&agentpb.ApplyEnvProxies{Version: "1", Envs: []*agentpb.EnvProxy{env("env_a", s)}})
+	if err != nil || len(ps) != 1 || len(ps[0].Services[0].Backends) != 3 {
+		t.Fatalf("HAProxy plan = %+v %v", ps, err)
 	}
 }

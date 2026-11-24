@@ -46,7 +46,7 @@ func (s *server) putPlatformGeo(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.auditPlatform(r, "platform.geo.update", map[string]any{"enabled": p.Enabled})
+	s.auditPlatform(r, "platform.geo.update", map[string]any{"enabled": p.Enabled, "city": p.City})
 	s.getPlatformGeo(w, r)
 }
 func (s *server) getServiceGeo(w http.ResponseWriter, r *http.Request) {

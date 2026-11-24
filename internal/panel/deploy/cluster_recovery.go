@@ -64,36 +64,21 @@ func (c *cluster) recoverPrimary(ctx context.Context) error {
 					return err
 				}
 			}
+			// The switchover paused the target on the proxies (ProxySQL) and may have stopped
+			// before it resumed them: without this the member stays OFFLINE_SOFT.
+			if c.kind == "mysql" {
+				if err := c.eng.release(ctx, c); err != nil {
+					return fmt.Errorf("resume the database proxies after the interrupted switchover: %w", err)
+				}
+			}
 		}
 	}
 	if len(c.members) == 0 {
 		return nil
 	}
 	if c.kind == "mongodb" {
-		actual := -1
-		for _, o := range c.ordinals() {
-			if c.inst[o] == nil {
-				continue
-			}
-			st, err := c.status(ctx, o)
-			if err != nil {
-				return fmt.Errorf("cannot establish MongoDB election state: %w", err)
-			}
-			if st.GetRole() == "primary" && st.GetReady() {
-				if actual >= 0 {
-					return errors.New("multiple MongoDB primaries reported; refusing deployment")
-				}
-				actual = o
-			}
-		}
-		if actual >= 0 {
-			if actual != c.primary() {
-				return c.setPrimary(ctx, actual)
-			}
-			return nil
-		}
-		if len(c.members) > 1 {
-			return errors.New("MongoDB has no confirmed primary; wait for an election before deploying")
+		if settled, err := c.reconcileMongoPrimary(ctx); err != nil || settled {
+			return err
 		}
 	}
 	p := c.primary()
@@ -162,4 +147,37 @@ func (c *cluster) neverPromoted(ctx context.Context, o int) bool {
 	}
 	st, err := c.status(ctx, p)
 	return err == nil && st.GetRole() == "primary"
+}
+
+// reconcileMongoPrimary records the member the replica set actually elected as the primary
+// (MongoDB elects without the panel). settled: a primary was found and is recorded. Without one,
+// a set of several members is an error (an election is running) and a single member falls
+// through to the generic recovery.
+func (c *cluster) reconcileMongoPrimary(ctx context.Context) (settled bool, err error) {
+	actual := -1
+	for _, o := range c.ordinals() {
+		if c.inst[o] == nil {
+			continue
+		}
+		st, err := c.status(ctx, o)
+		if err != nil {
+			return false, fmt.Errorf("cannot establish MongoDB election state: %w", err)
+		}
+		if st.GetRole() == "primary" && st.GetReady() {
+			if actual >= 0 {
+				return false, errors.New("multiple MongoDB primaries reported; refusing deployment")
+			}
+			actual = o
+		}
+	}
+	if actual >= 0 {
+		if actual != c.primary() {
+			return true, c.setPrimary(ctx, actual)
+		}
+		return true, nil
+	}
+	if len(c.members) > 1 {
+		return false, errors.New("MongoDB has no confirmed primary; wait for an election before deploying")
+	}
+	return false, nil
 }

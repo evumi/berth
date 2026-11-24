@@ -1245,3 +1245,36 @@ func TestCacheBackgroundRevalidationBound(t *testing.T) {
 	close(release)
 	f.settle()
 }
+
+// Storage hosts report what they hold in the heartbeat; application hosts only their counters.
+func TestCacheStatusReportsStorageHostBytesAndEntries(t *testing.T) {
+	c := newEdgeCache("", quietLog(), time.Now)
+	c.st.configure(1<<20, 1<<20, 1<<20)
+	mk := func(primary, host string, size int, storage bool) *cacheEntry {
+		e := entry(primary, host, "dep_1", size)
+		e.storage = storage
+		return e
+	}
+	for _, e := range []*cacheEntry{mk("a", "files.example", 100, true), mk("b", "files.example", 250, true), mk("c", "app.example", 40, false), mk("d", "cold.example", 7, true)} {
+		if !c.st.put(e) {
+			t.Fatal(e.primary)
+		}
+	}
+	c.count("files.example", cacheHit)
+	c.count("files.example", cacheMiss)
+	c.count("app.example", cacheHit)
+	got := map[string]*agentpb.EdgeCacheHost{}
+	for _, h := range c.status().Hosts {
+		got[h.Host] = h
+	}
+	if f := got["files.example"]; f == nil || !f.Storage || f.Bytes != 350 || f.Entries != 2 || f.Hits != 1 || f.Misses != 1 {
+		t.Fatalf("files: %v", f)
+	}
+	if a := got["app.example"]; a == nil || a.Storage || a.Bytes != 0 || a.Entries != 0 || a.Hits != 1 {
+		t.Fatalf("app: %v", a)
+	}
+	// Restored from disk before its first request: still reported.
+	if d := got["cold.example"]; d == nil || !d.Storage || d.Bytes != 7 || d.Entries != 1 {
+		t.Fatalf("cold: %v", d)
+	}
+}

@@ -73,6 +73,18 @@ test.describe('github flows', () => {
     await expect(page.getByRole('link', { name: /调整仓库权限/ }).first()).toHaveAttribute('href', /github\.com\/.*settings\/installations\//)
   })
 
+  test('new service: create the GitHub App from the repository step and come back to it', async ({ page }) => {
+    // Regression: the create form sat inside the wizard's form, so the button reloaded the page.
+    await prep(page)
+    await page.goto(`${NEW}?mock=in&gh=off&admin=1`)
+    await page.getByTestId('github-create-open').click()
+    await page.getByTestId('github-create-submit').click()
+    // The mock returns here only when the request carried return_to (otherwise Git settings).
+    await expect(page).toHaveURL(new RegExp(`${NEW}$`))
+    await expect(page.getByText('GitHub App 已创建').first()).toBeVisible()
+    await expect(page.getByTestId('wizard-github-gate').getByTestId('github-connect')).toBeVisible()
+  })
+
   test('the GitHub user cannot access the installation', async ({ page }) => {
     await prep(page)
     await page.goto(`${ORG}/settings/git?mock=in&gh=none&ghsim=deny`)

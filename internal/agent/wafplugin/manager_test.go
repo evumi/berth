@@ -3,6 +3,8 @@ package wafplugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -53,8 +55,9 @@ func TestDisabledRestoreAndBounds(t *testing.T) {
 	if err := m.Configure(ctx, make([]core.WAFProfile, wafwire.MaxProfiles+1)); err == nil {
 		t.Fatal("unbounded profiles")
 	}
-	for range 1100 {
-		m.Event(core.WAFEvent{At: time.Now()})
+	for i := range 1100 {
+		// Distinct clients: identical events would merge into one (TestEventsMerge...).
+		m.Event(core.WAFEvent{At: time.Now(), ClientIP: fmt.Sprintf("10.0.%d.%d", i>>8, i&255)})
 	}
 	// The queue itself still caps at 1000 (100 of the 1100 dropped); draining now takes most of
 	// a full queue in one call (eventDrainBatch) instead of a tenth of it.
@@ -64,8 +67,10 @@ func TestDisabledRestoreAndBounds(t *testing.T) {
 	if remaining := len(m.Events()); remaining != 1000-eventDrainBatch {
 		t.Fatalf("remaining queued events = %d, want %d", remaining, 1000-eventDrainBatch)
 	}
-	if _, err := m.Inspect(ctx, wafwire.Request{}); err == nil || m.Status().Failures != 1 {
-		t.Fatal("missing plugin not counted")
+	// Disabled is not down: nothing was asked of the engine, so nothing failed (see
+	// TestInspectCountsOnlyWhatARequestedPluginDid for a plugin that was asked for).
+	if _, err := m.Inspect(ctx, wafwire.Request{}); err == nil || m.Status().Failures != 0 || m.Status().Inspections != 0 {
+		t.Fatal("a disabled plugin counted engine work")
 	}
 }
 
@@ -211,6 +216,98 @@ func TestResponseCapacityFollowsTheRunningPlugin(t *testing.T) {
 		m.runningMemoryMB.Store(mb)
 		if got := m.ResponseCapacity(); got != wafwire.ResponseTransactions(int(mb)) {
 			t.Fatalf("%d MiB: %d, want %d", mb, got, wafwire.ResponseTransactions(int(mb)))
+		}
+	}
+}
+
+// Custom rules are the edge's: the engine's /configure never sees them (its decoder rejects
+// unknown fields, and a rule edit must not look like a different profile).
+func TestConfigureStripsCustomRules(t *testing.T) {
+	var body []byte
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wafwire.ConfigureResult{})
+	}))
+	defer ts.Close()
+	m := &Manager{client: fakeClient(ts.Listener.Addr().String())}
+	p := testManagerProfile()
+	p.Rules = []core.WAFRule{{Code: 970000, Enabled: true, Action: "block", Scope: "all",
+		Conditions: []core.WAFCondition{{Field: "path", Op: "under", Values: []string{"/wp-admin"}}}}}
+	in := []core.WAFProfile{p}
+	if err := m.Configure(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "rules") || strings.Contains(string(body), "wp-admin") {
+		t.Fatalf("the engine was sent the rules: %s", body)
+	}
+	if len(in[0].Rules) != 1 {
+		t.Fatal("Configure modified the caller's slice")
+	}
+	if len(m.profiles) != 1 || len(m.profiles[0].Rules) != 0 {
+		t.Fatalf("held profiles %+v", m.profiles)
+	}
+}
+
+func TestCountRuleHit(t *testing.T) {
+	m := &Manager{}
+	m.CountRuleHit("block")
+	m.CountRuleHit("block")
+	m.CountRuleHit("log")
+	m.CountRuleHit("allow")
+	if m.blocked.Load() != 2 || m.logged.Load() != 1 {
+		t.Fatalf("blocked %d logged %d", m.blocked.Load(), m.logged.Load())
+	}
+	if n := m.blocks.last24h(time.Now()); n != 2 {
+		t.Fatalf("24h blocks %d", n)
+	}
+}
+
+// No plugin was given to the node: requests reaching the engine step are not inspections and
+// not failures (the edge still applies its failure policy). A plugin the panel asked for that is
+// not running is a failure, counted as before.
+func TestInspectCountsOnlyWhatARequestedPluginDid(t *testing.T) {
+	m := &Manager{status: core.WAFPluginStatus{State: "disabled"}}
+	for range 3 {
+		if _, err := m.Inspect(context.Background(), wafwire.Request{}); err == nil {
+			t.Fatal("inspected without a plugin")
+		}
+		if _, err := m.InspectResponse(context.Background(), wafwire.Response{}); err == nil {
+			t.Fatal("inspected a response without a plugin")
+		}
+	}
+	if s := m.Status(); s.Inspections != 0 || s.Failures != 0 || s.Timeouts != 0 {
+		t.Fatalf("rules-only counted engine work: %+v", s)
+	}
+	// Turned off explicitly: the same.
+	m.desired = &agentpb.SetWAFPlugin{Enabled: false}
+	_, _ = m.Inspect(context.Background(), wafwire.Request{})
+	if s := m.Status(); s.Inspections != 0 || s.Failures != 0 {
+		t.Fatalf("a disabled plugin counted engine work: %+v", s)
+	}
+	// Requested but not running (crashed, still starting): real failures.
+	m.desired = &agentpb.SetWAFPlugin{Enabled: true}
+	_, _ = m.Inspect(context.Background(), wafwire.Request{})
+	_, _ = m.InspectResponse(context.Background(), wafwire.Response{})
+	if s := m.Status(); s.Inspections != 1 || s.Failures != 2 {
+		t.Fatalf("a requested plugin that is down: %+v", s)
+	}
+}
+
+func TestStatusIsRulesOnlyWhenProfilesHaveNoPlugin(t *testing.T) {
+	m := &Manager{status: core.WAFPluginStatus{State: "disabled"}}
+	if s := m.Status(); s.State != "disabled" {
+		t.Fatalf("no profiles: %q", s.State)
+	}
+	m.profiles = []core.WAFProfile{{ID: "p"}}
+	if s := m.Status(); s.State != core.WAFStateRulesOnly {
+		t.Fatalf("profiles without a plugin: %q", s.State)
+	}
+	// A failed or running plugin keeps its own state.
+	for _, st := range []string{"failed", "running", "installing"} {
+		m.status.State = st
+		if s := m.Status(); s.State != st {
+			t.Fatalf("%s became %q", st, s.State)
 		}
 	}
 }
