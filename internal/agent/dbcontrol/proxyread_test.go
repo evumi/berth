@@ -225,3 +225,43 @@ func TestProxySQLProxyConfigReadsVersionLine(t *testing.T) {
 		t.Fatalf("%+v %v", r, err)
 	}
 }
+
+// With the databases the panel read on the primary, proxy_read runs no client in the proxy
+// when nothing changed: only the read file is read, without the timeout wrapper.
+func TestPostgresProxyReadWithTheListRunsNoClient(t *testing.T) {
+	want := "app_ro = host=db--m1 port=5432 dbname=app\n"
+	f := &fakeProxy{readFile: want}
+	q := readQ("postgres", "db--m1")
+	q.Position = "app\npostgres"
+	if err := validate(q); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proxyRead(context.Background(), q, proxyEnv, f.exec); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range f.steps {
+		if argv := execArgv(s); argv[0] != "cat" {
+			t.Errorf("an unchanged read list ran %q in the proxy", argv)
+		}
+	}
+	for _, bad := range []string{"app\nx;drop", "app\n", strings.Repeat("a\n", 40000)} {
+		q.Position = bad
+		if validate(q) == nil {
+			t.Errorf("database list %.20q accepted", bad)
+		}
+	}
+}
+
+func TestPostgresDatabasesOnAMember(t *testing.T) {
+	p, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: "databases"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if argv := execArgv(p.steps[0]); argv[0] != "timeout" || argv[4] != "psql" {
+		t.Fatalf("databases runs %q, want psql under timeout (postgres reaps)", argv)
+	}
+	r, err := p.parse([]byte("app\nshop\n\n"))
+	if err != nil || r.GetPosition() != "app\nshop" {
+		t.Fatalf("parse %+v %v", r, err)
+	}
+}

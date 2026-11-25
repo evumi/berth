@@ -101,7 +101,7 @@ func TestPgBouncerScriptHasReadEntry(t *testing.T) {
 	render := func(db string) (conf, read string) {
 		dir = t.TempDir() + "/"
 		script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
-		script = strings.Replace(script, "exec pgbouncer "+dir+"pgbouncer.ini", "cat "+dir+"pgbouncer.ini", 1)
+		script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ncat "+dir+"pgbouncer.ini &", 1)
 		cmd := exec.Command("sh", "-c", script)
 		cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg--m0", "PATH=/usr/bin:/bin"}
 		if db != "" {

@@ -684,3 +684,45 @@ func TestParsePgStatusUpstream(t *testing.T) {
 		t.Fatalf("%v %v", r, err)
 	}
 }
+
+// The periodic reads of a proxy's own files (proxy_config every read pass for an unverified
+// proxy, the read file on every proxy_read) run without BusyBox timeout, whose watcher becomes a
+// zombie of a PgBouncer PID 1; clients that talk to a server keep the in-container timeout, so
+// they end even when the agent goes away.
+func TestFileReadsRunWithoutTheTimeoutWrapper(t *testing.T) {
+	for _, kind := range []string{"postgres", "mysql", "redis"} {
+		p, err := plan(&agentpb.DatabaseControl{Kind: kind, Op: "proxy_config"}, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if argv := execArgv(p.steps[0]); argv[0] != "sed" {
+			t.Errorf("%s proxy_config runs %q, want sed itself", kind, argv)
+		}
+	}
+	f := &fakeProxy{dbs: "app\n"}
+	if _, err := proxyRead(context.Background(), readQ("postgres", "db--m1"), proxyEnv, f.exec); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range f.steps {
+		argv := execArgv(s)
+		switch s.argv[0] {
+		case "cat":
+			if argv[0] != "cat" {
+				t.Errorf("the read file is read through %q", argv)
+			}
+		default:
+			if argv[0] != "timeout" || argv[1] != "-s" || argv[2] != "KILL" || argv[4] != s.argv[0] {
+				t.Errorf("%s runs as %q, want it under timeout -s KILL", s.argv[0], argv)
+			}
+		}
+	}
+	for _, op := range []string{"proxy_pause", "proxy_resume"} {
+		p, err := plan(&agentpb.DatabaseControl{Kind: "postgres", Op: op}, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if argv := execArgv(p.steps[0]); argv[0] != "timeout" {
+			t.Errorf("%s runs %q without the in-container timeout", op, argv)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -212,7 +213,7 @@ func TestRedisProxyDetectsDemotionFast(t *testing.T) {
 func TestPgBouncerConfigVersionAndRoleAuth(t *testing.T) {
 	dir := t.TempDir() + "/"
 	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
-	script = strings.Replace(script, "exec pgbouncer "+dir+"pgbouncer.ini", "cat "+dir+"pgbouncer.ini", 1)
+	script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ncat "+dir+"pgbouncer.ini &", 1)
 	cmd := exec.Command("sh", "-c", script)
 	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg-0", "PATH=/usr/bin:/bin"}
 	out, err := cmd.Output()
@@ -339,7 +340,7 @@ func TestPostgresPoolModes(t *testing.T) {
 			}
 			dir := t.TempDir() + "/"
 			script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
-			script = strings.Replace(script, "exec pgbouncer "+dir+"pgbouncer.ini", "cat "+dir+"pgbouncer.ini", 1)
+			script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ncat "+dir+"pgbouncer.ini &", 1)
 			cmd := exec.Command("sh", "-c", script)
 			cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg--m0", PostgresPoolModeEnv + "=" + mode, "PATH=/usr/bin:/bin"}
 			out, err := cmd.Output()
@@ -543,5 +544,90 @@ func TestRedisProxyServesTheReadPort(t *testing.T) {
 	primary, _, _ := strings.Cut(cfg, "backend replicas\n")
 	if !strings.Contains(primary[strings.Index(primary, "backend primary"):], "server m1 rd--m1:6379 check\n") {
 		t.Errorf("primary backend lost its servers:\n%s", primary)
+	}
+}
+
+// The PgBouncer script stays PID 1 (it reaps the agent's exec leftovers): it survives the HUP of
+// the agent's pkill -f external.ini, passes TERM on, and exits with PgBouncer's status.
+func TestPgBouncerScriptShellForwardsSignals(t *testing.T) {
+	dir := t.TempDir() + "/"
+	bin := dir + "bin/"
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A stand-in PgBouncer: it records that it runs, and exits 3 on TERM.
+	fake := "#!/bin/sh\ntrap 'exit 3' TERM\ntouch " + dir + "running\nwhile :; do sleep 0.05; done\n"
+	if err := os.WriteFile(bin+"pgbouncer", []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg--m0", "PATH=" + bin + ":/usr/bin:/bin"}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(dir + "running"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("PgBouncer did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond) // the traps are set right after the start
+	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the script ended on HUP: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 3 {
+			t.Fatalf("the script ended with %v, want PgBouncer's status 3", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("TERM did not reach PgBouncer")
+	}
+}
+
+// v0.2.1's PgBouncer script stays current (same pooling mode), so upgrading replaces no proxy;
+// older scripts and the other mode do not.
+func TestProxyConfigCurrentAcceptsV021(t *testing.T) {
+	pg := func(mode string) *core.Service {
+		return &core.Service{Source: core.Source{DatabaseKind: "postgres", DatabasePoolMode: mode}}
+	}
+	const v021 = "# berth-postgres-proxy 3a68738aa46c"
+	if ProxyConfigVersion("postgres") == v021 {
+		t.Fatal("the script did not change; drop the compatible version")
+	}
+	for _, tc := range []struct {
+		svc  *core.Service
+		got  string
+		want bool
+	}{
+		{pg(""), ProxyConfigVersion("postgres"), true},
+		{pg("session"), ProxyConfigVersion("postgres") + " session", true},
+		{pg(""), v021, true},
+		{pg("session"), v021 + " session", true},
+		{pg("session"), v021, false},
+		{pg(""), v021 + " session", false},
+		{pg("session"), "# berth-config postgres e4179fc4c6f4 session", false},
+		{pg(""), "", false},
+		{&core.Service{Source: core.Source{DatabaseKind: "mysql"}}, v021, false},
+	} {
+		if got := ProxyConfigCurrent(tc.svc, tc.got); got != tc.want {
+			t.Errorf("ProxyConfigCurrent(%q mode, %q) = %v, want %v", tc.svc.Source.DatabasePoolMode, tc.got, got, tc.want)
+		}
 	}
 }

@@ -22,6 +22,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,6 +106,19 @@ type step struct {
 	tolerate func(stderr string) bool
 	// check rejects a successful run's output (a wait that timed out).
 	check func(out []byte) error
+	// fileRead marks a read of one of the container's own files (no stdin, no network): it
+	// ends by itself, so it runs without the in-container timeout. BusyBox's timeout leaves its
+	// watcher process to PID 1, and a PID 1 that does not reap (PgBouncer in proxies started
+	// before the reaping script) keeps it as a zombie, about 70 KiB of gVisor memory each.
+	// These reads are the periodic ones (proxy_config, proxy_read); the agent's context still
+	// bounds the wait for them. Clients that wait on a server (psql, redis-cli) keep the
+	// timeout: none of them bounds every wait itself (redis-cli -t bounds only the connect).
+	fileRead bool
+}
+
+// readFirstLine is a configuration's version line (databases.proxyConfigLine).
+func readFirstLine(file string) step {
+	return step{argv: []string{"sed", "-n", "1p", file}, timeout: 5 * time.Second, fileRead: true}
 }
 
 // op is a planned operation: steps run in order, parse reads the last one's output.
@@ -249,6 +263,18 @@ func validate(q *agentpb.DatabaseControl) error {
 		}
 		return nil
 	}
+	if q.GetKind() == "postgres" && q.GetOp() == "proxy_read" && q.GetPosition() != "" {
+		// Position carries the cluster's databases, one name per line (the primary's databases).
+		if len(q.GetPosition()) > 64<<10 {
+			return errors.New("invalid database list")
+		}
+		for name := range strings.SplitSeq(q.GetPosition(), "\n") {
+			if !identRe.MatchString(name) {
+				return errors.New("invalid database list")
+			}
+		}
+		return nil
+	}
 	if len(q.GetPosition()) > 64<<10 || !gtidRe.MatchString(q.GetPosition()) {
 		return errors.New("invalid position")
 	}
@@ -309,12 +335,21 @@ const pgStatusSQL = `SELECT pg_is_in_recovery()::int,
 	COALESCE((SELECT sender_host FROM pg_stat_wal_receiver WHERE status = 'streaming' LIMIT 1), '');
 `
 
+// pgDatabasesSQL lists the databases a read entry is made for (proxy_read).
+const pgDatabasesSQL = "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY 1;\n"
+
 func planPostgres(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	switch q.GetOp() {
 	case "status":
 		s := psql(env, pgStatusSQL, 10*time.Second)
 		s.argv[3] = "/var/run/postgresql"
 		return &op{steps: []step{s}, parse: parsePgStatus}, nil
+	case "databases":
+		// Listed on a member, whose PID 1 (postgres) reaps what BusyBox timeout leaves behind,
+		// rather than through a proxy, whose PgBouncer PID 1 (older scripts) does not.
+		s := psql(env, pgDatabasesSQL, 10*time.Second)
+		s.argv[3] = "/var/run/postgresql"
+		return &op{steps: []step{s}, parse: parsePgDatabases}, nil
 	case "unfence":
 		clear := step{argv: []string{"sed", "-i", "/ # berth-fence$/d", env["PGDATA"] + "/pg_hba.conf"}, timeout: 5 * time.Second}
 		// Official images default PGDATA when it is omitted from the control environment.
@@ -435,6 +470,20 @@ DROP ROLE IF EXISTS :"name";
 	return nil, unsupported(q)
 }
 
+// parsePgDatabases returns the database names, one per line, in Position.
+func parsePgDatabases(out []byte) (*agentpb.DatabaseControlResult, error) {
+	var names []string
+	for l := range strings.SplitSeq(string(out), "\n") {
+		if l = strings.TrimSpace(l); identRe.MatchString(l) {
+			names = append(names, l)
+		}
+	}
+	if len(names) == 0 {
+		return nil, errors.New("no databases listed")
+	}
+	return &agentpb.DatabaseControlResult{Position: strings.Join(names, "\n")}, nil
+}
+
 func parsePgStatus(out []byte) (*agentpb.DatabaseControlResult, error) {
 	f := strings.Split(strings.TrimSpace(string(out)), "|")
 	// role | receiver status | bytes received but not replayed | replay delay in seconds | position
@@ -487,7 +536,7 @@ func planPgBouncer(q *agentpb.DatabaseControl, env map[string]string) (*op, erro
 		return &op{steps: []step{write, pgbouncerAdmin(env, "RELOAD", 10*time.Second, nil)}}, nil
 	case "proxy_config":
 		// The configuration's first line names its version (databases.pgbouncerTemplate).
-		return &op{steps: []step{{argv: []string{"sed", "-n", "1p", pgbouncerConfigFile}, timeout: 5 * time.Second}},
+		return &op{steps: []step{readFirstLine(pgbouncerConfigFile)},
 			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
 				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
 			}}, nil
@@ -698,7 +747,7 @@ func proxysqlAdmin(env map[string]string, sql string) step {
 func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	if q.GetOp() == "proxy_config" {
 		// The configuration's first line names its version (databases.proxysqlScript).
-		return &op{steps: []step{{argv: []string{"sed", "-n", "1p", proxysqlConfigFile}, timeout: 5 * time.Second}},
+		return &op{steps: []step{readFirstLine(proxysqlConfigFile)},
 			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
 				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
 			}}, nil
@@ -732,7 +781,7 @@ func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 	if q.GetOp() == "proxy_config" {
 		// On the HAProxy proxy: the configuration's first line names its version, so the panel
 		// can replace a proxy started with an older one.
-		return &op{steps: []step{{argv: []string{"sed", "-n", "1p", haproxyConfig}, timeout: 5 * time.Second}},
+		return &op{steps: []step{readFirstLine(haproxyConfig)},
 			parse: func(out []byte) (*agentpb.DatabaseControlResult, error) {
 				return &agentpb.DatabaseControlResult{Position: strings.TrimSpace(string(out))}, nil
 			}}, nil
@@ -1230,11 +1279,11 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 // exec runs s in the container. The in-container timeout bounds the client even if the agent
-// goes away (Docker does not end exec processes on disconnect).
+// goes away (Docker does not end exec processes on disconnect); a fileRead needs none.
 func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout+5*time.Second)
 	defer cancel()
-	argv := append([]string{"timeout", "-s", "KILL", strconv.Itoa(int(s.timeout.Seconds()))}, s.argv...)
+	argv := execArgv(s)
 	ex, err := r.Docker.ExecCreate(ctx, id, client.ExecCreateOptions{Cmd: argv, Env: s.env, AttachStdin: s.stdin != "", AttachStdout: true, AttachStderr: true})
 	if err != nil {
 		return nil, errors.New("database client unavailable")
@@ -1275,6 +1324,13 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 		return nil, fmt.Errorf("client exited with status %d", state.ExitCode)
 	}
 	return out.Bytes(), nil
+}
+
+func execArgv(s step) []string {
+	if s.fileRead {
+		return slices.Clone(s.argv)
+	}
+	return append([]string{"timeout", "-s", "KILL", strconv.Itoa(int(s.timeout.Seconds()))}, s.argv...)
 }
 
 // proxyRuntime reports what a database proxy container was created with, beyond its

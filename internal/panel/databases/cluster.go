@@ -251,6 +251,33 @@ func ServiceProxyConfigVersion(svc *core.Service) string {
 	return ProxyConfigVersion(svc.Source.DatabaseKind)
 }
 
+// compatiblePgBouncerConfigs are earlier PgBouncer script versions a running proxy may keep:
+// they differ from the current script only where a new container is not needed (v0.2.1 ran
+// PgBouncer itself as PID 1, which does not reap; the agent no longer leaves it periodic
+// orphans). Such a proxy is replaced only when it is replaced anyway, so the upgrade closes no
+// client connection; containers started from now on get the current script.
+var compatiblePgBouncerConfigs = []string{"# berth-postgres-proxy 3a68738aa46c"}
+
+// ProxyConfigCurrent reports whether a proxy that reports the configuration version got
+// (proxy_config) serves svc as it is configured: the current version, or a compatible earlier
+// one with the same pooling mode.
+func ProxyConfigCurrent(svc *core.Service, got string) bool {
+	want := ServiceProxyConfigVersion(svc)
+	if got == want {
+		return true
+	}
+	if svc.Source.DatabaseKind != "postgres" || got == "" {
+		return false
+	}
+	mode := strings.TrimPrefix(want, pgbouncerConfig) // "" or " session"
+	for _, c := range compatiblePgBouncerConfigs {
+		if got == c+mode {
+			return true
+		}
+	}
+	return false
+}
+
 // ProxyEnv is what a proxy container gets on top of the service variables. The primary only
 // seeds PgBouncer's first configuration: later switchovers rewrite it in the container.
 func ProxyEnv(slug string, primary int) map[string]string {
@@ -593,6 +620,12 @@ const PgBouncerPrimaryFile = "/etc/pgbouncer/berth-primary.ini"
 // PgBouncer listens on 6432 and requires TLS, in session pooling in front of the first one:
 // internal clients keep the plaintext listener, the published port accepts only TLS, and
 // switchovers (PAUSE, primary rewrite) stay on the first one.
+//
+// The shell stays PID 1 and reaps: PgBouncer never waits for children it did not start, and
+// the agent's BusyBox timeout leaves its watcher process to PID 1 on every exec, so under a
+// PgBouncer PID 1 each exec left a zombie (about 70 KiB of gVisor sentry memory each). The
+// shell passes TERM and INT on and ignores HUP, which the agent's pkill -f external.ini also
+// sends it (its own command line names that file).
 const pgbouncerTemplate = `set -eu
 case "${BERTH_PG_POOL_MODE:-transaction}" in
   transaction) pool_mode=transaction; mode_version= ;;
@@ -660,7 +693,16 @@ ext=$!
 sleep 1
 kill -0 "$ext"
 fi
-exec pgbouncer /etc/pgbouncer/pgbouncer.ini`
+pgbouncer /etc/pgbouncer/pgbouncer.ini &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || :' TERM
+trap 'kill -INT "$pid" 2>/dev/null || :' INT
+trap : HUP
+while kill -0 "$pid" 2>/dev/null; do
+status=0
+wait "$pid" || status=$?
+done
+exit "$status"`
 
 // proxysqlTemplate (proxysqlScript with its version line) lists every possible member in ProxySQL. Its monitor reads read_only on each
 // and keeps exactly the writable one in the writer hostgroup: while a switchover drains and

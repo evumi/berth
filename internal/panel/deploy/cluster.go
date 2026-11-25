@@ -1378,7 +1378,7 @@ func (c *cluster) proxyOutdated(ctx context.Context, p *core.Instance) (string, 
 			c.r.event(ctx, "", "Warning: the configuration of database proxy "+p.ID+" could not be read, so it is kept and may still route clients with an older configuration (for Redis: up to about 2 s of READONLY after a switchover); the next deployment checks again. "+c.r.red.String(humanize(err)))
 			return "", nil
 		}
-		if res.GetPosition() != want {
+		if !databases.ProxyConfigCurrent(c.r.svc, res.GetPosition()) {
 			return olderConfigReason, nil
 		}
 	}
