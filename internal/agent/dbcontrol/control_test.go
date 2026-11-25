@@ -706,14 +706,25 @@ func TestFileReadsRunWithoutTheTimeoutWrapper(t *testing.T) {
 	for _, s := range f.steps {
 		argv := execArgv(s)
 		switch s.argv[0] {
-		case "cat":
-			if argv[0] != "cat" {
-				t.Errorf("the read file is read through %q", argv)
+		case "cat", "dd":
+			if argv[0] != s.argv[0] {
+				t.Errorf("the read file is handled through %q", argv)
 			}
 		default:
 			if argv[0] != "timeout" || argv[1] != "-s" || argv[2] != "KILL" || argv[4] != s.argv[0] {
 				t.Errorf("%s runs as %q, want it under timeout -s KILL", s.argv[0], argv)
 			}
+		}
+	}
+	// A Redis member's PID 1 (redis-server) does not reap either: its promoted marker is
+	// written and removed without the wrapper.
+	for _, op := range []string{"follow", "mark_promoted"} {
+		p, err := plan(&agentpb.DatabaseControl{Kind: "redis", Op: op, Target: "db--m1"}, map[string]string{core.DBStartTokenEnv: "t"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if argv := execArgv(p.steps[0]); argv[0] == "timeout" {
+			t.Errorf("redis %s runs %q under the in-container timeout", op, argv)
 		}
 	}
 	for _, op := range []string{"proxy_pause", "proxy_resume"} {

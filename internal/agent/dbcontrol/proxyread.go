@@ -105,14 +105,14 @@ func pgProxyRead(ctx context.Context, hosts, dbs []string, env map[string]string
 		}
 	}
 	want := pgReadEntries(dbs, hosts)
-	cur, err := exec(ctx, step{argv: []string{"cat", pgbouncerReadFile}, timeout: 5 * time.Second, tolerate: contains("No such file"), fileRead: true})
+	cur, err := exec(ctx, step{argv: []string{"cat", pgbouncerReadFile}, timeout: 5 * time.Second, tolerate: contains("No such file"), fileOp: true})
 	if err != nil {
 		return nil, err
 	}
 	if string(cur) == want {
 		return &agentpb.DatabaseControlResult{Ready: true}, nil
 	}
-	if _, err := exec(ctx, step{argv: []string{"dd", "of=" + pgbouncerReadFile, "status=none"}, stdin: want, timeout: 5 * time.Second}); err != nil {
+	if _, err := exec(ctx, step{argv: []string{"dd", "of=" + pgbouncerReadFile, "status=none"}, stdin: want, timeout: 5 * time.Second, fileOp: true}); err != nil {
 		return nil, err
 	}
 	if _, err := exec(ctx, pgbouncerAdmin(env, "RELOAD", 10*time.Second, nil)); err != nil {

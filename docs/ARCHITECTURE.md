@@ -3814,8 +3814,8 @@ PID 1 that never waits for strangers keeps one zombie per exec: measured on gVis
 pinned PgBouncer image, about 70 KiB of sentry memory each, charged to the container's cgroup
 (1250 zombies: 20 → 119 MB of a 128 MB proxy limit). The PgBouncer script therefore keeps its
 shell as PID 1 (it waits for PgBouncer, which also reaps every orphan, passes TERM and INT on and
-ignores HUP), and reads of a container's own files (`proxy_config`, the read file of
-`proxy_read`) run without `timeout`, since they end by themselves; clients that wait on a server
+ignores HUP), and reads and writes of a container's own files (`proxy_config`, the read file of
+`proxy_read`, a member's promoted marker) run without `timeout`, since they end by themselves; clients that wait on a server
 keep it (`psql` and `redis-cli` cannot bound every wait themselves). The databases of
 `proxy_read` are listed on the primary member (postgres reaps), so a proxy's periodic work runs
 no client. v0.2.1's script (`databases.ProxyConfigCurrent`) stays current: its proxies are not
@@ -3824,9 +3824,9 @@ only for client execs on events (a switchover, a changed read list). Redis membe
 (`redis-server` as PID 1 on Alpine) do not reap either, so the agent sends their control commands
 (`status`, `fence`, `promote`, `handover`, `follow`, `probe_user`: `INFO`, `REPLICAOF`, `FAILOVER`,
 `ACL SETUSER`) over RESP to the member's backend binding, as the workbench browser already did,
-bounded by the connection's deadline; only a member without a binding gets the exec. What still
-execs there are the promoted-file steps of an in-place promotion (`rm`, `dd`, once per event) and
-backups (`redis-cli --rdb`, which runs as the exec's own process and leaves nothing).
+bounded by the connection's deadline; only a member without a binding gets the exec. The
+promoted marker of an in-place promotion (`dd`, `rm`) is a file step without `timeout`, and backups
+(`redis-cli --rdb`) run as the exec's own process, so a member's control leaves no zombie.
 
 ### Proxy resources
 

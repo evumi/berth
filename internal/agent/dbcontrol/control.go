@@ -108,14 +108,15 @@ type step struct {
 	tolerate func(stderr string) bool
 	// check rejects a successful run's output (a wait that timed out).
 	check func(out []byte) error
-	// fileRead marks a read of one of the container's own files (no stdin, no network): it
-	// ends by itself, so it runs without the in-container timeout. BusyBox's timeout leaves its
-	// watcher process to PID 1, and a PID 1 that does not reap (PgBouncer in proxies started
-	// before the reaping script) keeps it as a zombie, about 70 KiB of gVisor memory each.
-	// These reads are the periodic ones (proxy_config, proxy_read); the agent's context still
-	// bounds the wait for them. Clients that wait on a server (psql, redis-cli) keep the
+	// fileOp marks a read, write or removal of one of the container's own files (no network,
+	// stdin the agent closes): it ends by itself, so it runs without the in-container timeout.
+	// BusyBox's timeout leaves its watcher process to PID 1, and a PID 1 that does not reap
+	// (PgBouncer in proxies started before the reaping script, redis-server in members) keeps
+	// it as a zombie, about 70 KiB of gVisor memory each. These are the periodic reads
+	// (proxy_config, proxy_read), the read file's rewrite and a member's promoted marker; the
+	// agent's context still bounds the wait for them. Clients that wait on a server (psql, redis-cli) keep the
 	// timeout: none of them bounds every wait itself (redis-cli -t bounds only the connect).
-	fileRead bool
+	fileOp bool
 	// resp is the same command sent to a Redis member over its published port (RESP), which
 	// the step prefers to an exec: redis-server as PID 1 does not reap either, so every
 	// redis-cli under BusyBox timeout left a zombie in the member. The connection's deadline
@@ -125,7 +126,7 @@ type step struct {
 
 // readFirstLine is a configuration's version line (databases.proxyConfigLine).
 func readFirstLine(file string) step {
-	return step{argv: []string{"sed", "-n", "1p", file}, timeout: 5 * time.Second, fileRead: true}
+	return step{argv: []string{"sed", "-n", "1p", file}, timeout: 5 * time.Second, fileOp: true}
 }
 
 // op is a planned operation: steps run in order, parse reads the last one's output.
@@ -430,7 +431,7 @@ CHECKPOINT;
 		if dir == "" {
 			dir = "/var/lib/postgresql/data"
 		}
-		return &op{steps: []step{{argv: []string{"dd", "of=" + path.Join(dir, core.PostgresPromotedName), "status=none"}, stdin: token + "\n", timeout: 5 * time.Second}}}, nil
+		return &op{steps: []step{{argv: []string{"dd", "of=" + path.Join(dir, core.PostgresPromotedName), "status=none"}, stdin: token + "\n", timeout: 5 * time.Second, fileOp: true}}}, nil
 	case "follow":
 		if err := needTarget(q); err != nil {
 			return nil, err
@@ -664,7 +665,7 @@ func planMySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		if token == "" {
 			return nil, errors.New("the container has no start token")
 		}
-		return &op{steps: []step{{argv: []string{"dd", "of=" + core.MySQLPromotedFile, "status=none"}, stdin: token + "\n", timeout: 5 * time.Second}}}, nil
+		return &op{steps: []step{{argv: []string{"dd", "of=" + core.MySQLPromotedFile, "status=none"}, stdin: token + "\n", timeout: 5 * time.Second, fileOp: true}}}, nil
 	case "promote":
 		var steps []step
 		if strings.TrimSpace(q.GetPosition()) == "" {
@@ -871,7 +872,7 @@ func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 			return nil, err
 		}
 		// A member that follows another is no longer the in-place primary (mark_promoted).
-		clear := step{argv: []string{"rm", "-f", core.RedisPromotedFile}, timeout: 5 * time.Second}
+		clear := step{argv: []string{"rm", "-f", core.RedisPromotedFile}, timeout: 5 * time.Second, fileOp: true}
 		return &op{steps: []step{clear, redisCLI(env, 10*time.Second, "REPLICAOF", q.GetTarget(), "6379")}}, nil
 	case "mark_promoted":
 		// The member was promoted in place: a restart of this container starts it as the
@@ -880,7 +881,7 @@ func planRedis(q *agentpb.DatabaseControl, env map[string]string) (*op, error) {
 		if token == "" {
 			return nil, errors.New("the container has no start token")
 		}
-		return &op{steps: []step{{argv: []string{"dd", "of=" + core.RedisPromotedFile, "status=none"}, stdin: token + "\n", timeout: 5 * time.Second}}}, nil
+		return &op{steps: []step{{argv: []string{"dd", "of=" + core.RedisPromotedFile, "status=none"}, stdin: token + "\n", timeout: 5 * time.Second, fileOp: true}}}, nil
 	case "probe_user":
 		return planRedisProbeUser(env)
 	}
@@ -1345,7 +1346,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 // exec runs s in the container. The in-container timeout bounds the client even if the agent
-// goes away (Docker does not end exec processes on disconnect); a fileRead needs none.
+// goes away (Docker does not end exec processes on disconnect); a fileOp needs none.
 func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout+5*time.Second)
 	defer cancel()
@@ -1393,7 +1394,7 @@ func (r *Runner) exec(ctx context.Context, id string, s step) ([]byte, error) {
 }
 
 func execArgv(s step) []string {
-	if s.fileRead {
+	if s.fileOp {
 		return slices.Clone(s.argv)
 	}
 	return append([]string{"timeout", "-s", "KILL", strconv.Itoa(int(s.timeout.Seconds()))}, s.argv...)
