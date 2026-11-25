@@ -3821,8 +3821,12 @@ keep it (`psql` and `redis-cli` cannot bound every wait themselves). The databas
 no client. v0.2.1's script (`databases.ProxyConfigCurrent`) stays current: its proxies are not
 replaced for this, keep PgBouncer as PID 1 until they are replaced anyway, and leave a zombie
 only for client execs on events (a switchover, a changed read list). Redis members
-(`redis-server` as PID 1 on Alpine) do not reap either: every exec there (`status` of the members
-view, the workbench, backups) leaves one until the member restarts.
+(`redis-server` as PID 1 on Alpine) do not reap either, so the agent sends their control commands
+(`status`, `fence`, `promote`, `handover`, `follow`, `probe_user`: `INFO`, `REPLICAOF`, `FAILOVER`,
+`ACL SETUSER`) over RESP to the member's backend binding, as the workbench browser already did,
+bounded by the connection's deadline; only a member without a binding gets the exec. What still
+execs there are the promoted-file steps of an in-place promotion (`rm`, `dd`, once per event) and
+backups (`redis-cli --rdb`, which runs as the exec's own process and leaves nothing).
 
 ### Proxy resources
 

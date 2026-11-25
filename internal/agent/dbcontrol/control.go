@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"path"
 	"regexp"
 	"slices"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/dbbrowse"
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/valkey"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/api/pkg/stdcopy"
@@ -114,6 +116,11 @@ type step struct {
 	// bounds the wait for them. Clients that wait on a server (psql, redis-cli) keep the
 	// timeout: none of them bounds every wait itself (redis-cli -t bounds only the connect).
 	fileRead bool
+	// resp is the same command sent to a Redis member over its published port (RESP), which
+	// the step prefers to an exec: redis-server as PID 1 does not reap either, so every
+	// redis-cli under BusyBox timeout left a zombie in the member. The connection's deadline
+	// bounds it; the exec remains for a member without a backend binding.
+	resp []string
 }
 
 // readFirstLine is a configuration's version line (databases.proxyConfigLine).
@@ -189,7 +196,7 @@ func (r *Runner) Control(ctx context.Context, q *agentpb.DatabaseControl) (*agen
 		last := i == len(p.steps)-1
 		deadline := time.Now().Add(p.pollFor)
 		for {
-			if out, err = r.exec(ctx, q.GetContainerId(), s); err == nil && s.check != nil {
+			if out, err = r.run(ctx, q.GetContainerId(), ins, env, s); err == nil && s.check != nil {
 				err = s.check(out)
 			}
 			if err != nil {
@@ -771,7 +778,66 @@ func planProxySQL(q *agentpb.DatabaseControl, env map[string]string) (*op, error
 
 func redisCLI(env map[string]string, timeout time.Duration, args ...string) step {
 	return step{argv: append([]string{"redis-cli", "-h", "127.0.0.1", "-p", "6379", "--no-auth-warning"}, args...),
-		env: []string{"REDISCLI_AUTH=" + env["REDIS_PASSWORD"]}, timeout: timeout}
+		env: []string{"REDISCLI_AUTH=" + env["REDIS_PASSWORD"]}, timeout: timeout, resp: args}
+}
+
+// run runs s over RESP when it has a resp form and the container a Redis backend binding,
+// else as an exec.
+func (r *Runner) run(ctx context.Context, id string, ins container.InspectResponse, env map[string]string, s step) ([]byte, error) {
+	if len(s.resp) > 0 {
+		if addr := redisBackend(ins); addr != "" {
+			return respRun(ctx, addr, env["REDIS_PASSWORD"], s)
+		}
+	}
+	return r.exec(ctx, id, s)
+}
+
+// redisBackend is the member's 6379 binding on a specific host address (the node's backend
+// address, as dbbrowse uses), or "".
+func redisBackend(ins container.InspectResponse) string {
+	if ins.NetworkSettings == nil {
+		return ""
+	}
+	for p, bs := range ins.NetworkSettings.Ports {
+		if p.String() != "6379/tcp" {
+			continue
+		}
+		for _, b := range bs {
+			if b.HostIP.IsValid() && !b.HostIP.IsUnspecified() && b.HostPort != "" {
+				return net.JoinHostPort(b.HostIP.String(), b.HostPort)
+			}
+		}
+	}
+	return ""
+}
+
+// respRun sends one command and returns its reply as redis-cli prints a plain one. An error
+// reply fails the step; like a client's stderr, its text stays here.
+func respRun(ctx context.Context, addr, password string, s step) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	cmd := &agentpb.ValkeyCommand{}
+	for _, a := range s.resp {
+		cmd.Args = append(cmd.Args, []byte(a))
+	}
+	res, err := valkey.Run(ctx, addr, "", password, []*agentpb.ValkeyCommand{cmd})
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, errors.New("timed out")
+		}
+		return nil, errors.New("database client unavailable")
+	}
+	if len(res.GetReplies()) != 1 {
+		return nil, errors.New("unexpected reply")
+	}
+	rep := res.GetReplies()[0]
+	switch {
+	case rep.GetError() != "":
+		return nil, errors.New("the command was refused")
+	case rep.GetIsInt():
+		return []byte(strconv.FormatInt(rep.GetInt(), 10) + "\n"), nil
+	}
+	return append(rep.GetStr(), '\n'), nil
 }
 
 // haproxyConfig must match the cfg path of databases.haproxyRedisTemplate.
