@@ -292,7 +292,12 @@ func (f *Feedback) reportDeployment(ctx context.Context, orgID, depID string) er
 			return err
 		}
 	}
-	return f.reportGitHubDeployment(ctx, os, d, env, instID, repoID, repo)
+	err = f.reportGitHubDeployment(ctx, os, d, env, instID, repoID, repo)
+	if env.Kind == core.EnvProduction && ok {
+		// After the statuses so a comment failure never hides them; both retry with the task.
+		err = errors.Join(err, f.reportProduction(ctx, os, env, svc, instID, repoID, repo))
+	}
+	return err
 }
 
 func (f *Feedback) serviceURL(orgID, serviceID string) string {

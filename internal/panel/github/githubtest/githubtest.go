@@ -63,6 +63,15 @@ type Comment struct {
 	Edits  int
 }
 
+// Pull is an open pull request of the fake: Repo is its base repository, HeadRepo the
+// repository of its head branch (a fork when different).
+type Pull struct {
+	Repo     string
+	Number   int
+	Branch   string
+	HeadRepo string
+}
+
 // Manifest is the app manifest the fake received (POST /settings/apps/new).
 type Manifest struct {
 	Name           string               `json:"name"`
@@ -106,7 +115,9 @@ type Server struct {
 	comments      map[int64]*Comment
 	nextID        int64
 	branches      map[string]string // "owner/name|branch" -> head sha
-	failNext      map[string]int    // method+" "+path prefix -> number of 502 answers
+	pulls         []Pull
+	nextDeploy    int64
+	failNext      map[string]int // method+" "+path prefix -> number of 502 answers
 	rateLimitNext int
 
 	manifestCodes map[string]Manifest // code -> manifest (single use)
@@ -300,6 +311,13 @@ func (s *Server) SetBranch(fullName, branch, sha string) {
 	s.mu.Unlock()
 }
 
+// AddPull registers an open pull request (GET /repos/{repo}/pulls).
+func (s *Server) AddPull(p Pull) {
+	s.mu.Lock()
+	s.pulls = append(s.pulls, p)
+	s.mu.Unlock()
+}
+
 // SetCloneURL overrides the clone_url GitHub reports for a repository (default
 // https://github.com/<full name>.git).
 func (s *Server) SetCloneURL(repoID int64, cloneURL string) {
@@ -377,6 +395,9 @@ var (
 	reStatus     = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/statuses/([0-9a-f]{40})$`)
 	reComments   = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/(\d+)/comments$`)
 	reComment    = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/issues/comments/(\d+)$`)
+	rePulls      = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/pulls$`)
+	reDeploys    = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/deployments$`)
+	reDeployStat = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/deployments/\d+/statuses$`)
 	reBranch     = regexp.MustCompile(`^/repos/([^/]+/[^/]+)/branches/(.+)$`)
 	reConversion = regexp.MustCompile(`^/app-manifests/([A-Za-z0-9_-]+)/conversions$`)
 	reRevoke     = regexp.MustCompile(`^/applications/([^/]+)/token$`)
@@ -506,6 +527,48 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.statuses = append(s.statuses, Status{Repo: m[1], SHA: m[2], State: in.State, Context: in.Context, Description: in.Description, TargetURL: in.TargetURL})
 		s.mu.Unlock()
 		write(w, 201, map[string]any{"state": in.State})
+	case r.Method == http.MethodGet && rePulls.MatchString(p):
+		m := rePulls.FindStringSubmatch(p)
+		if _, ok := s.checkToken(w, r, s.repoID(m[1]), "pull_requests"); !ok {
+			return
+		}
+		head := r.URL.Query().Get("head")
+		out := []map[string]any{}
+		s.mu.Lock()
+		for _, pr := range s.pulls {
+			owner, _, _ := strings.Cut(pr.HeadRepo, "/")
+			if pr.Repo != m[1] || (head != "" && head != owner+":"+pr.Branch) {
+				continue
+			}
+			out = append(out, map[string]any{"number": pr.Number, "state": "open",
+				"head": map[string]any{"ref": pr.Branch, "repo": map[string]any{"id": s.repoIDLocked(pr.HeadRepo), "full_name": pr.HeadRepo}}})
+		}
+		s.mu.Unlock()
+		write(w, 200, out)
+	case r.Method == http.MethodGet && reComments.MatchString(p):
+		m := reComments.FindStringSubmatch(p)
+		if _, ok := s.checkToken(w, r, s.repoID(m[1]), "pull_requests"); !ok {
+			return
+		}
+		out := []map[string]any{}
+		s.mu.Lock()
+		for id := int64(0); id <= s.nextID; id++ {
+			if c, ok := s.comments[id]; ok && c.Repo == m[1] && c.Number == int(id64(m[2])) {
+				out = append(out, map[string]any{"id": c.ID, "body": c.Body, "performed_via_github_app": map[string]any{"id": s.AppID}})
+			}
+		}
+		s.mu.Unlock()
+		write(w, 200, out)
+	case r.Method == http.MethodGet && reDeploys.MatchString(p):
+		write(w, 200, []any{})
+	case r.Method == http.MethodPost && reDeploys.MatchString(p):
+		s.mu.Lock()
+		s.nextDeploy++
+		id := s.nextDeploy
+		s.mu.Unlock()
+		write(w, 201, map[string]any{"id": id})
+	case r.Method == http.MethodPost && reDeployStat.MatchString(p):
+		write(w, 201, map[string]any{})
 	case r.Method == http.MethodPost && reComments.MatchString(p):
 		m := reComments.FindStringSubmatch(p)
 		if _, ok := s.checkToken(w, r, s.repoID(m[1]), "pull_requests"); !ok {
@@ -790,6 +853,10 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request, clientID string)
 func (s *Server) repoID(fullName string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.repoIDLocked(fullName)
+}
+
+func (s *Server) repoIDLocked(fullName string) int64 {
 	for _, in := range s.installs {
 		for _, r := range in.repos {
 			if r.FullName == fullName {

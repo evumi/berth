@@ -1945,7 +1945,7 @@ addresses: the app can still be created, but GitHub cannot deliver webhooks unti
 a public https address (then use `POST /platform/github-app/urls`).
 
 - **Permissions.** `contents: read` (clone tokens, branch heads), `metadata: read` (required),
-  `pull_requests: write` (the preview comment, through the issue comments API), `statuses:
+  `pull_requests: write` (the preview and production comments, through the issue comments API), `statuses:
   write` (a commit status per deployment). Events: `push`, `pull_request`; GitHub sends
   `installation` and `installation_repositories` to every app.
 - **Secrets.** The private key, webhook secret and OAuth client secret are sealed with the
@@ -1989,7 +1989,14 @@ a public https address (then use `POST /platform/github-app/urls`).
 - **Feedback.** Every deployment of a connected service sets a commit status
   (`berth/<service>/<environment>`: pending → success | failure | error) and every preview keeps
   one pull request comment up to date (edited in place, recreated if deleted) with each
-  service's status and URL. Feedback is sent in the background with retries and rate-limit
+  service's status and URL. A production deployment of a GitHub service also keeps one
+  `<!-- berth:production env=<id> -->` comment, separate from preview comments, on each open pull
+  request whose head is the service's production branch in the same repository (forks get
+  none): the latest deployment of each production service from that branch, with status, URL
+  when live, short commit and deployment link. The comment is found again by its marker and the
+  app's identity, so a restart edits it instead of adding one; superseded deployments add
+  nothing, and no open pull request means no comment. GitLab and Gitea have no production
+  comment. Feedback is sent in the background with retries and rate-limit
   waits; it never delays a deployment and never contains variable values or error text.
 
 ## GitLab and Gitea connections
