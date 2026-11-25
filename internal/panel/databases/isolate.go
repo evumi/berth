@@ -108,7 +108,7 @@ func (c *ControlIsolator) checkPoolMode(ctx context.Context, db *core.Service, e
 		if err != nil {
 			return fmt.Errorf("verify PostgreSQL pool mode: %w", err)
 		}
-		if !res.GetOk() || res.GetDatabaseControl().GetPosition() != ServiceProxyConfigVersion(db) {
+		if !res.GetOk() || !ProxyConfigCurrent(db, res.GetDatabaseControl().GetPosition()) {
 			return &LinkConflictError{Message: "deploy the PostgreSQL service's selected pool mode before binding"}
 		}
 	}

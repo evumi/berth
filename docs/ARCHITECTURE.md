@@ -1155,8 +1155,8 @@ archives.
   secret, optional `--github-client-id`/secret) win when `--github-app-id` is set, so headless
   installs stay deterministic; the UI shows them read only. `--github-api-url` and
   `--github-url` point the panel at GitHub Enterprise or an emulator. Requested permissions:
-  contents read, metadata read, pull_requests write (the preview comment via the issue comments
-  API), statuses write; events push and pull_request (installation events come to every app).
+  contents read, metadata read, pull_requests write (the preview comment, and the production comment on open
+  same-repository pull requests from a production branch, via the issue comments API), statuses write; events push and pull_request (installation events come to every app).
   Orgs connect accounts with the install flow: install page → Setup URL → GitHub user
   authorization → OAuth callback, where the installation is bound only if it appears in that
   user's `GET /user/installations` (the user token is used once and revoked, never stored), it
@@ -3735,9 +3735,10 @@ read what must reflect a write just made through `<KIND>_URL`, or wait for it yo
 
 - **PostgreSQL**: the same proxy and port, the database `<db>_ro` (`app` → `app_ro`). PgBouncer's
   `[databases]` includes `berth-read.ini` next to `berth-primary.ini`; the agent writes one
-  `<db>_ro = host=<members> port=5432 dbname=<db>` for every database of the cluster (read from the
-  cluster through the proxy, so a database created later gets its entry within
-  `databases.ReadRefresh`, 5 minutes) and reloads (`DatabaseControl proxy_read`; it checks with
+  `<db>_ro = host=<members> port=5432 dbname=<db>` for every database of the cluster (listed on
+  the primary member, `DatabaseControl databases`, and passed in `proxy_read`'s `position`, so
+  the proxy runs no client; an agent without the op lists them through the proxy. A database
+  created later gets its entry within `databases.ReadRefresh`, 5 minutes) and reloads (`DatabaseControl proxy_read`; it checks with
   `SHOW DATABASES` that the entries loaded, and reloads nothing when the file is unchanged). The
   proxy script seeds `<POSTGRES_DB>_ro` on the primary so reads work before the first
   `proxy_read`. A replica rejects writes, so a write on the read URL fails; **while the entry falls
@@ -3779,7 +3780,13 @@ lag is the replay delay `DatabaseControlResult.lag_seconds`, zero when everythin
 replayed, a broken stream being "not replicating"; MySQL's the applier delay in seconds). With none
 left the list is the primary alone, once noted on the service's timeline, and again when replicas
 serve. A list is sent only when it changed (and every 5 minutes), to proxies of the current script
-(`proxy_config` equal) on nodes whose agent advertises `Hello.db_read_routes`; it does not run while
+(`proxy_config` equal) on nodes whose agent advertises `Hello.db_read_routes`. The pass asks a
+proxy's `proxy_config` once per container and wanted version (the pooling mode is part of it): a
+proxy that names an older version is left alone until a new container or a new wanted version,
+and one that does not answer (an agent error, or an empty first line while a restarting proxy
+rewrites its file) is asked again after 15 s, then 30 s, doubling up to 5 minutes. A saved but
+undeployed pooling mode therefore stops the proxy_read of the proxies of the other mode until
+the deployment replaces them; it does not run while
 a deployment holds the service, so a database's read entry is complete (MySQL's read user created,
 the lists narrowed to replicas) within one pass after its deployment ends, up to 15 s; until then PostgreSQL
 reads use the seeded entry on the primary and MySQL's read user may not exist yet. Between two passes a replica that died is not replaced in the lists: ProxySQL shuns it,
@@ -3799,6 +3806,27 @@ route push). Until a database is redeployed its `*_READ_URL` of PostgreSQL leads
 databases, then the applications that use the read URL. A rollback to an older panel keeps the
 variables and brings back proxies without the entries, so reads on the read URL fail until the
 variables are removed.
+
+**Proxy PID 1 and agent execs.** The agent runs its clients in a proxy as `timeout -s KILL <n>
+<client>` so they end even when the agent goes away. BusyBox's `timeout` (Alpine images:
+PgBouncer, HAProxy) forks a watcher that outlives its parent and is reparented to PID 1, so a
+PID 1 that never waits for strangers keeps one zombie per exec: measured on gVisor with the
+pinned PgBouncer image, about 70 KiB of sentry memory each, charged to the container's cgroup
+(1250 zombies: 20 → 119 MB of a 128 MB proxy limit). The PgBouncer script therefore keeps its
+shell as PID 1 (it waits for PgBouncer, which also reaps every orphan, passes TERM and INT on and
+ignores HUP), and reads and writes of a container's own files (`proxy_config`, the read file of
+`proxy_read`, a member's promoted marker) run without `timeout`, since they end by themselves; clients that wait on a server
+keep it (`psql` and `redis-cli` cannot bound every wait themselves). The databases of
+`proxy_read` are listed on the primary member (postgres reaps), so a proxy's periodic work runs
+no client. v0.2.1's script (`databases.ProxyConfigCurrent`) stays current: its proxies are not
+replaced for this, keep PgBouncer as PID 1 until they are replaced anyway, and leave a zombie
+only for client execs on events (a switchover, a changed read list). Redis members
+(`redis-server` as PID 1 on Alpine) do not reap either, so the agent sends their control commands
+(`status`, `fence`, `promote`, `handover`, `follow`, `probe_user`: `INFO`, `REPLICAOF`, `FAILOVER`,
+`ACL SETUSER`) over RESP to the member's backend binding, as the workbench browser already did,
+bounded by the connection's deadline; only a member without a binding gets the exec. The
+promoted marker of an in-place promotion (`dd`, `rm`) is a file step without `timeout`, and backups
+(`redis-cli --rdb`) run as the exec's own process, so a member's control leaves no zombie.
 
 ### Proxy resources
 
