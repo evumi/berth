@@ -2103,7 +2103,12 @@ error), `--dataplane auto|systemd|spawn` (how the dataplane process runs, below)
 runs only as root, with the `berth-vip` interface up, the dataplane answering within 20 s of the
 agent's start and able to serve port 53 (it checks by listening on `127.0.0.2:53`, which a
 wildcard `:53` resolver such as dnsmasq would hold); otherwise it is off, the reason is logged
-and the node behaves exactly as before (`db_forwarder` false).
+and the node behaves exactly as before (`db_forwarder` false). One failure of that check passes
+on its own: `EADDRNOTAVAIL`, a loopback that a node still booting has not configured yet. The
+dataplane then repeats the check every 2 s and turns ready without a restart (`Hello.retrying`
+meanwhile); the agent's 20 s wait covers it, and an agent that started without the forwarder
+because of it restarts in place, as for a self-update, once the dataplane is ready. A port 53
+that is taken is not rechecked.
 
 ```
  app (env E, bridge bth-E)          node agent (host netns)                    member / instance

@@ -41,6 +41,13 @@ type ServerConfig struct {
 	// NotReady, when set, is why the dataplane cannot serve: it still answers Hello (so the
 	// agent learns why) and refuses configurations.
 	NotReady string
+	// Probe, when set and NotReady is not, checks at start that the dataplane can serve. An
+	// error is why it cannot, as NotReady is. again says the cause passes on its own (an address
+	// that is not configured yet on a node still booting): the probe then runs every ProbeEvery
+	// until it passes, and the dataplane serves from then on without a restart.
+	Probe func() (again bool, err error)
+	// ProbeEvery is the pace of those further probes (default 2 s).
+	ProbeEvery time.Duration
 	// Stale reports whether the binary on disk differs from the running one (nil: never).
 	Stale func() bool
 	// Upgrade is called (once, after the answer went out) when the agent asks for an upgrade;
@@ -55,6 +62,13 @@ type Server struct {
 	log     *slog.Logger
 	started time.Time
 	local   atomic.Pointer[map[netip.AddrPort]netip.AddrPort]
+
+	// why is the reason the dataplane cannot serve now (nil: it can); probing is whether a
+	// failed start-up probe is still being repeated. done ends that loop.
+	why      atomic.Pointer[string]
+	probing  atomic.Bool
+	done     chan struct{}
+	doneOnce sync.Once
 
 	mu       sync.Mutex // serializes configuration changes
 	fwd      *netfwd.Forwarder
@@ -90,7 +104,64 @@ func NewServer(cfg ServerConfig) *Server {
 	s.fwd = netfwd.New(s.fwdConfig())
 	s.ext = netfwd.New(s.fwdConfig())
 	s.dns = vipdns.New(s.cfg.DNS)
+	s.done = make(chan struct{})
+	switch {
+	case cfg.NotReady != "":
+		s.why.Store(&cfg.NotReady)
+	case cfg.Probe != nil:
+		if again, err := cfg.Probe(); err != nil {
+			why := err.Error()
+			s.why.Store(&why)
+			if again {
+				s.probing.Store(true)
+				go s.probeAgain()
+			}
+		}
+	}
 	return s
+}
+
+// notReady is why the dataplane cannot serve now ("": it can).
+func (s *Server) notReady() string {
+	if p := s.why.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// probeAgain repeats a start-up probe whose failure passes on its own, until it passes (the
+// dataplane is ready from then on), fails for a reason that does not, or the server closes.
+// Nothing is configured meanwhile (apply refuses), so the probe has port 53 to itself.
+func (s *Server) probeAgain() {
+	every := s.cfg.ProbeEvery
+	if every <= 0 {
+		every = 2 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-t.C:
+		}
+		again, err := s.cfg.Probe()
+		if err == nil {
+			s.probing.Store(false)
+			s.why.Store(nil)
+			s.log.Info("dataplane can serve now", "after", time.Since(s.started).Round(time.Second))
+			return
+		}
+		why := err.Error()
+		if s.notReady() != why {
+			s.log.Warn("dataplane still cannot serve", "reason", why, "retrying", again)
+		}
+		s.why.Store(&why)
+		if !again {
+			s.probing.Store(false)
+			return
+		}
+	}
 }
 
 func (s *Server) fwdConfig() netfwd.Config {
@@ -162,6 +233,7 @@ func (s *Server) Restore(name string, files []*os.File, state []byte) error {
 // (Stash each bundle, then handover.Exec). External TLS sessions are closed (their state lives
 // in this process); every listener and east-west session goes along.
 func (s *Server) Handoff() (map[string][]*os.File, map[string][]byte, error) {
+	s.doneOnce.Do(func() { close(s.done) })
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -183,6 +255,7 @@ func (s *Server) Handoff() (map[string][]*os.File, map[string][]byte, error) {
 
 // Close stops everything and closes every connection (a stop of the dataplane).
 func (s *Server) Close() {
+	s.doneOnce.Do(func() { close(s.done) })
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -289,7 +362,7 @@ func (s *Server) handle(c *net.UnixConn) {
 					k++
 				}
 			}
-			if s.cfg.NotReady != "" {
+			if why := s.notReady(); why != "" {
 				// The agent keeps HAProxy envproxies on a node whose dataplane cannot serve: the
 				// sockets must not be served here behind its back.
 				for _, f := range files {
@@ -297,7 +370,7 @@ func (s *Server) handle(c *net.UnixConn) {
 						_ = f.Close()
 					}
 				}
-				res.Err = fmt.Errorf("%w: %s", errNotReady, s.cfg.NotReady).Error()
+				res.Err = fmt.Errorf("%w: %s", errNotReady, why).Error()
 			} else if err := s.Restore(a.Name, files, a.State); err != nil {
 				res.Err = err.Error()
 			}
@@ -344,8 +417,9 @@ func (s *Server) hello() Hello {
 	s.mu.Lock()
 	gen := s.gen
 	s.mu.Unlock()
-	h := Hello{Protocol: Protocol, Version: s.cfg.Version, PID: os.Getpid(), Ready: s.cfg.NotReady == "", Reason: s.cfg.NotReady,
-		Started: s.started, Generation: gen}
+	why := s.notReady()
+	h := Hello{Protocol: Protocol, Version: s.cfg.Version, PID: os.Getpid(), Ready: why == "", Reason: why,
+		Retrying: why != "" && s.probing.Load(), Started: s.started, Generation: gen}
 	if s.cfg.Stale != nil {
 		h.Stale = s.cfg.Stale()
 	}
@@ -377,8 +451,8 @@ func (s *Server) status() Status {
 
 // apply replaces the sections the request carries.
 func (s *Server) apply(a *ApplyRequest) error {
-	if s.cfg.NotReady != "" {
-		return fmt.Errorf("%w: %s", errNotReady, s.cfg.NotReady)
+	if why := s.notReady(); why != "" {
+		return fmt.Errorf("%w: %s", errNotReady, why)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

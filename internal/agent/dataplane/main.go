@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -85,9 +86,7 @@ func Main(ctx context.Context, cfg MainConfig) error {
 	}
 	handover.CloseUnused()
 	if scfg.NotReady == "" && len(inherited) == 0 && cfg.DNSPort == 0 {
-		if err := probeDNS(dcfg); err != nil {
-			scfg.NotReady = "DNS on port 53: " + err.Error()
-		}
+		scfg.Probe = func() (bool, error) { return dnsProbe(dcfg) }
 	}
 	srv := NewServer(scfg)
 	for _, t := range inherited {
@@ -98,8 +97,8 @@ func Main(ctx context.Context, cfg MainConfig) error {
 	if len(inherited) > 0 {
 		log.Info("dataplane: sockets taken over from the previous binary", "sessions", srv.status().Sessions)
 	}
-	if scfg.NotReady != "" {
-		log.Warn("dataplane cannot serve; the agent keeps HAProxy envproxies", "reason", scfg.NotReady)
+	if why := srv.notReady(); why != "" {
+		log.Warn("dataplane cannot serve; the agent keeps HAProxy envproxies", "reason", why, "retrying", srv.probing.Load())
 	}
 	ln, err := ListenSocket(cfg.Socket)
 	if err != nil {
@@ -138,6 +137,18 @@ func Main(ctx context.Context, cfg MainConfig) error {
 	err = handover.Exec(exe)
 	// Exec returns only on failure, after closing what it would have passed.
 	return fmt.Errorf("dataplane upgrade: exec %s: %w", exe, err)
+}
+
+// dnsProbe is the start-up check that DNS can be served, with whether a failure passes on its
+// own. EADDRNOTAVAIL does: the probe address is loopback, and a node that is still booting may
+// not have configured it yet (2026-11-26: a dataplane that started then stayed not ready for
+// good, and the node's containers lost their DNS and virtual IPs until someone restarted it).
+// Another resolver holding port 53 does not: that takes an operator.
+func dnsProbe(cfg vipdns.Config) (again bool, err error) {
+	if err = probeDNS(cfg); err == nil {
+		return false, nil
+	}
+	return errors.Is(err, syscall.EADDRNOTAVAIL), fmt.Errorf("DNS on port 53: %w", err)
 }
 
 // probeDNS opens and closes a listener on dnsProbeAddr:53.

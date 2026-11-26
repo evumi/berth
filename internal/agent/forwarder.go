@@ -143,7 +143,13 @@ func newForwarder(ctx context.Context, cfg Config) (*eastwest.Forward, func(), s
 		// The node stays on HAProxy envproxies: handed-over sockets close here rather than be
 		// served behind them (the dataplane refuses them too).
 		closeBundles(adopt)
-		client.Close()
+		if h.Retrying && cfg.restart != nil {
+			// It may still turn ready (a loopback configured late in boot). The forwarder is
+			// chosen once per agent process, so that is taken up by the next one.
+			go restartWhenDataplaneReady(ctx, log, client, cfg.restart, dataplaneReadyPoll)
+		} else {
+			client.Close()
+		}
 		return nil, nil, "dataplane: " + h.Reason, nil
 	}
 	for _, b := range adopt {
@@ -194,6 +200,39 @@ func newForwarder(ctx context.Context, cfg Config) (*eastwest.Forward, func(), s
 	}
 	// Stopping the agent leaves the dataplane and everything it serves running.
 	return f, func() { cancel(); client.Close() }, "", nil
+}
+
+// dataplaneReadyPoll is how often an agent that started without the forwarder asks a dataplane
+// that was still checking whether it can serve now.
+const dataplaneReadyPoll = 5 * time.Second
+
+// restartWhenDataplaneReady restarts the agent once a dataplane that could not serve when the
+// agent started can (it kept checking, or was restarted). Whether the forwarder is on is
+// decided at start and everything built after it depends on the answer, so the agent takes the
+// same path as a self-update: the next process starts with the forwarder on, and the loopback
+// listeners are handed over. It ends without a restart when the dataplane gives up checking.
+func restartWhenDataplaneReady(ctx context.Context, log *slog.Logger, client *dataplane.Client, restart func(), every time.Duration) {
+	defer client.Close()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		h, err := client.Connect(ctx)
+		switch {
+		case err != nil: // restarting: ask again
+		case h.Ready:
+			log.Warn("the dataplane can serve now, which it could not when this agent started: restarting the agent to turn the forwarder on")
+			restart()
+			return
+		case !h.Retrying:
+			log.Warn("the dataplane stopped checking whether it can serve; the forwarder stays off", "reason", h.Reason)
+			return
+		}
+	}
 }
 
 // newIngressDataplane serves database external ingress listeners (ARCHITECTURE §14) on a Podman

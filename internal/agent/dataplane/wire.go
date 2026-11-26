@@ -134,6 +134,9 @@ type Hello struct {
 	// Ready: it can serve (root, port 53 on bridge gateways); Reason says why not.
 	Ready  bool   `json:"ready"`
 	Reason string `json:"reason,omitempty"`
+	// Retrying: not ready for a reason that passes on its own (an address not configured yet);
+	// the dataplane keeps checking and turns ready without a restart.
+	Retrying bool `json:"retrying,omitempty"`
 	// Stale: the binary on disk is not the one running (an upgrade is due).
 	Stale      bool      `json:"stale,omitempty"`
 	Started    time.Time `json:"started"`

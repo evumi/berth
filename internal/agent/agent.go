@@ -112,6 +112,7 @@ func Run(ctx context.Context, cfg Config, deps Deps) error {
 }
 
 func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
+	cfg.restart = restart
 	explicitBackend := cfg.BackendIP != ""
 	cfg.defaults()
 	if cfg.PanelAddr == "" {

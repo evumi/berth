@@ -119,7 +119,9 @@ func (c *Client) Connect(ctx context.Context) (Hello, error) {
 // when its clock is behind them.
 const generationLead = 1 << 40
 
-// WaitReady connects within d, starting the dataplane (Ensure) when it does not answer.
+// WaitReady connects within d, starting the dataplane (Ensure) when it does not answer. A
+// dataplane that is not ready yet but still checking (Hello.Retrying) is asked again until it
+// is ready or d is over; the caller then gets its last Hello, not ready.
 func (c *Client) WaitReady(ctx context.Context, d time.Duration) (Hello, error) {
 	ctx, cancel := context.WithTimeout(ctx, d)
 	defer cancel()
@@ -128,7 +130,10 @@ func (c *Client) WaitReady(ctx context.Context, d time.Duration) (Hello, error) 
 	for {
 		h, err := c.Connect(ctx)
 		if err == nil {
-			return h, nil
+			if h.Ready || !h.Retrying || !sleepCtx(ctx, 200*time.Millisecond) {
+				return h, nil
+			}
+			continue
 		}
 		last = err
 		if c.cfg.Ensure != nil && time.Since(ensured) > 5*time.Second {
