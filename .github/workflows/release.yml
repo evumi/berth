@@ -53,6 +53,18 @@ jobs:
         - 127.0.0.1:6379:6379
     steps:
     - uses: actions/checkout@v5
+    - name: Use umask 022
+      # The Sengi runners start jobs with umask 077: the checkout comes out 0600/0700, and what
+      # the tests, the builds and the packaging create loses its group and other bits (three
+      # mode tests failed on it, 2026-11-26). Every later bash step reads BASH_ENV.
+      run: |
+        echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
+        echo "BASH_ENV=$RUNNER_TEMP/umask.sh" >> "$GITHUB_ENV"
+        chmod -R u+rwX,go+rX,go-w .
+    - name: Check the umask
+      run: |
+        test "$(umask)" = 0022
+        test "$(stat -c %a Makefile)" = 644
     - uses: oven-sh/setup-bun@v2
       with:
         bun-version: 1.4.3
