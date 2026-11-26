@@ -4085,7 +4085,7 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   warns) is installed only when the admin confirms "unsigned" (`allow_unsigned`), never
   automatically. Rotating the key needs a release signed with the old key that ships the new
   public key.
-- **Release checks**: main and manual runs validate without publishing. A single Blacksmith
+- **Release checks**: main and manual runs validate without publishing. A single
   runner installs/tests/builds web and SDKs, runs root/CLI/Go SDK race and vet checks with
   Valkey/Bun integration, then builds the binaries. All intermediates remain local to the
   runner; no Actions artifact storage or build caches are required. Tag runs sign and

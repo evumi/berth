@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   mirror:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     steps:
       - uses: actions/checkout@v5
       - name: Install R2 publishing dependency

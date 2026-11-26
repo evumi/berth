@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"sort"
+	"sync"
+	"time"
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/edge"
@@ -23,11 +26,39 @@ type EdgeApplier interface {
 
 // edgeRunner is the node's edge proxy as Hello and Heartbeat report it.
 type edgeRunner struct {
-	srv  *edge.Server // nil: not running (off, or the port could not be bound)
 	port int
-	why  string // why srv is nil
 	stop context.CancelFunc
 	done chan struct{}
+
+	mu   sync.Mutex
+	srv  *edge.Server       // nil: not running (off, or the address cannot be bound yet)
+	why  string             // why srv is nil: the latest listen error, not the first one
+	onUp func(*edge.Server) // tells the dispatcher about a listener that came up after startup
+}
+
+// server is the edge proxy once its listener is bound; nil before that and when it is off.
+func (r *edgeRunner) server() *edge.Server {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.srv
+}
+
+// attach hands the edge to the dispatcher: now when it is already listening, else as soon as a
+// retry binds the address.
+func (r *edgeRunner) attach(up func(*edge.Server)) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onUp = up
+	srv := r.srv
+	r.mu.Unlock()
+	if srv != nil {
+		up(srv)
+	}
 }
 
 // status is EdgeStatus for Hello and Heartbeat; nil on nodes that are not ingress nodes.
@@ -35,11 +66,14 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 	if r == nil {
 		return nil
 	}
-	if r.srv == nil {
-		return &agentpb.EdgeStatus{Port: int32(r.port), Error: r.why}
+	r.mu.Lock()
+	srv, why := r.srv, r.why
+	r.mu.Unlock()
+	if srv == nil {
+		return &agentpb.EdgeStatus{Port: int32(r.port), Error: why}
 	}
-	ok, why := r.srv.Running()
-	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why, Cache: r.srv.CacheStatus(), Analytics: analyticsHosts(r.srv.AnalyticsCounts())}
+	ok, why := srv.Running()
+	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why, Cache: srv.CacheStatus(), Analytics: analyticsHosts(srv.AnalyticsCounts())}
 }
 
 func analyticsHosts(counts map[string]map[string]uint64) []*agentpb.EdgeAnalyticsHost {
@@ -51,11 +85,25 @@ func analyticsHosts(counts map[string]map[string]uint64) []*agentpb.EdgeAnalytic
 	return out
 }
 
+// edgeListenRetry is the wait between attempts to bind the edge address: short at first (a
+// loopback that is configured late in boot is there within seconds), then every max.
+type edgeListenRetry struct{ min, max time.Duration }
+
+var defaultEdgeListenRetry = edgeListenRetry{min: time.Second, max: 15 * time.Second}
+
 // startEdge runs the edge proxy on ingress nodes and points the Traefik writer at it. The port
-// is bound before Traefik is told about it: an edge that cannot listen (port busy) leaves
-// EdgeURL empty, so nothing is routed to a dead or foreign listener, and Hello reports it so
-// the panel sends the node no hostname that needs the edge (protected ones fail closed).
+// is bound before Traefik is told about it: an edge that cannot listen (port busy, loopback not
+// configured yet) leaves EdgeURL empty, so nothing is routed to a dead or foreign listener, and
+// Hello reports it so the panel sends the node no hostname that needs the edge (protected ones
+// fail closed). The bind is retried until it succeeds; the next Heartbeat then reports the edge
+// as running and the panel pushes the routes again.
 func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, routes *traefik.Writer) *edgeRunner {
+	return startEdgeWith(ctx, cfg, nodeID, ingress, routes, nil, defaultEdgeListenRetry)
+}
+
+// startEdgeWith is startEdge with the listen call (nil: the edge's own) and the retry pace.
+func startEdgeWith(ctx context.Context, cfg Config, nodeID string, ingress bool, routes *traefik.Writer,
+	listen func(*edge.Server) (net.Listener, error), retry edgeListenRetry) *edgeRunner {
 	if !ingress {
 		return nil
 	}
@@ -67,31 +115,99 @@ func startEdge(ctx context.Context, cfg Config, nodeID string, ingress bool, rou
 		logger.Warn("edge proxy is off (--edge off): protected hostnames answer 503 on this node and toolbars are not injected")
 		return &edgeRunner{why: "edge proxy is off (--edge off)"}
 	}
+	if listen == nil {
+		listen = (*edge.Server).Listen
+	}
+	if retry.min <= 0 || retry.max < retry.min {
+		retry = defaultEdgeListenRetry
+	}
 	e := edge.New(edge.Config{Geo: cfg.Geo, WAF: cfg.WAF, Moe: cfg.Moe, Addr: cfg.EdgeAddr, StateFile: filepath.Join(cfg.DataDir, "edge-table.json"),
 		CacheDir: filepath.Join(cfg.DataDir, "edge-cache"), Log: logger, NodeID: nodeID})
 	r := &edgeRunner{port: e.Port()}
 	// Never a database's external port, whether or not the edge got its port.
 	docker.ReserveHostPorts(r.port)
-	ln, err := e.Listen()
+	ln, err := listen(e)
 	if err != nil {
-		logger.Error("EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the agent restarts with a free --edge address",
-			"addr", cfg.EdgeAddr, "err", err)
 		r.why = err.Error()
-		return r
+		// Only the operating system's answer can change: an address the edge refuses to use
+		// (not loopback) stays refused until the agent is started with another one.
+		var op *net.OpError
+		if !errors.As(err, &op) {
+			logger.Error("EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the agent restarts with a loopback --edge address",
+				"addr", cfg.EdgeAddr, "err", err)
+			return r
+		}
+		logger.Error("EDGE PROXY NOT RUNNING: protected hostnames answer 503 on this node until the edge address can be bound; retrying",
+			"addr", cfg.EdgeAddr, "err", err)
+	} else {
+		r.srv = e
+		routes.EdgeURL = e.URL()
 	}
-	logger.Info("edge: listener started")
-	r.srv = e
-	routes.EdgeURL = e.URL()
 	ctx, r.stop = context.WithCancel(ctx)
 	r.done = make(chan struct{})
 	go func() {
 		defer close(r.done)
+		if ln == nil {
+			if ln = r.listenAgain(ctx, e, listen, retry, logger); ln == nil {
+				return
+			}
+		}
+		logger.Info("edge: listener started")
 		defer logger.Info("edge: listener stopped")
 		if err := e.Serve(ctx, ln); err != nil {
 			logger.Error("edge proxy stopped; protected and toolbar hostnames answer 502", "err", err)
 		}
 	}()
 	return r
+}
+
+// listenAgain retries the bind until it succeeds or ctx ends (nil). Each failure replaces the
+// reported reason, so a Heartbeat says why the edge is down now, not why it was at startup.
+func (r *edgeRunner) listenAgain(ctx context.Context, e *edge.Server, listen func(*edge.Server) (net.Listener, error),
+	retry edgeListenRetry, logger *slog.Logger) net.Listener {
+	wait := retry.min
+	for attempt := 2; ; attempt++ {
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil
+		case <-t.C:
+		}
+		ln, err := listen(e)
+		if err == nil {
+			// Bound first, announced second, as at startup: requests Traefik sends before Serve
+			// accepts wait in the kernel's queue.
+			r.mu.Lock()
+			r.srv, r.why = e, ""
+			up := r.onUp
+			r.mu.Unlock()
+			if up != nil {
+				up(e)
+			}
+			logger.Info("edge: address bound after retrying", "addr", e.URL(), "attempts", attempt)
+			return ln
+		}
+		r.mu.Lock()
+		changed := r.why != err.Error()
+		r.why = err.Error()
+		r.mu.Unlock()
+		if changed {
+			logger.Warn("edge proxy still not running; retrying", "err", err)
+		}
+		wait = min(wait*2, retry.max)
+	}
+}
+
+// edgeStarted points route applies at an edge whose listener came up, at startup or after a
+// retry. Under routeMu: a route document is applied against one edge state, never half of each.
+func (d *dispatcher) edgeStarted(s *edge.Server) {
+	d.routeMu.Lock()
+	defer d.routeMu.Unlock()
+	d.edge = s
+	if d.routes != nil {
+		d.routes.EdgeURL = s.URL()
+	}
 }
 
 // applyEdge installs the edge table that travels with a route document before the document is

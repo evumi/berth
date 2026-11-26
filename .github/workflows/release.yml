@@ -19,7 +19,7 @@ jobs:
   # a release tag already names its commit; untagged main pushes still validate.
   branch-push-gate:
     if: github.event_name == 'push' && github.ref_type == 'branch'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
@@ -38,7 +38,7 @@ jobs:
     # !cancelled(): run when the gate was skipped (tag push, manual run) or failed (validate
     # rather than silently skip).
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' }}"
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     concurrency:
       group: berth-r2-publish

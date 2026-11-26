@@ -33,10 +33,15 @@ func TestStartEdgePortBusy(t *testing.T) {
 	defer ln.Close()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	routes := &traefik.Writer{Dir: t.TempDir()}
-	r := startEdge(context.Background(), Config{EdgeAddr: ln.Addr().String(), Logger: log}, "n1", true, routes)
+	// The bind is retried in the background (TestEdgeListensOnceLoopbackIsThere); it ends with
+	// the test, before the port is released.
+	busyCtx, stopBusy := context.WithCancel(context.Background())
+	r := startEdge(busyCtx, Config{EdgeAddr: ln.Addr().String(), Logger: log}, "n1", true, routes)
+	defer r.close()
+	defer stopBusy()
 	st := r.status()
-	if r.srv != nil || routes.EdgeURL != "" || st.GetRunning() || st.GetError() == "" || int(st.GetPort()) != ln.Addr().(*net.TCPAddr).Port {
-		t.Fatalf("busy port: srv=%v url=%q status=%v", r.srv, routes.EdgeURL, st)
+	if r.server() != nil || routes.EdgeURL != "" || st.GetRunning() || st.GetError() == "" || int(st.GetPort()) != ln.Addr().(*net.TCPAddr).Port {
+		t.Fatalf("busy port: srv=%v url=%q status=%v", r.server(), routes.EdgeURL, st)
 	}
 	err = docker.ValidateExternalPorts([]*agentpb.ExternalPort{{HostPort: st.GetPort(), ContainerPort: 5432}})
 	if err == nil {
@@ -58,7 +63,7 @@ func TestStartEdgePortBusy(t *testing.T) {
 	addr := free.Addr().String()
 	free.Close()
 	r = startEdge(ctx, Config{EdgeAddr: addr, Logger: log, DataDir: t.TempDir()}, "n1", true, w)
-	if r.srv == nil || w.EdgeURL != "http://"+addr {
+	if r.server() == nil || w.EdgeURL != "http://"+addr {
 		t.Fatalf("free port: %+v %q", r, w.EdgeURL)
 	}
 	// The running edge reports its response cache (docs/EDGE-CACHE.md) in the status.

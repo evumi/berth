@@ -34,7 +34,7 @@ env:
 jobs:
   isolation:
     name: isolation suites (${{ matrix.engine }} nodes)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -70,7 +70,7 @@ jobs:
 
   engine:
     name: engine suites (podman)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5

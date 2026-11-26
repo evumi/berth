@@ -240,7 +240,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if ident.Ingress {
 		cfg.EdgeLogs = edgelog.New()
 	}
-	edgeRun := startEdge(ctx, cfg, ident.NodeID, ident.Ingress, routes)
+	edgeRun := startEdgeWith(ctx, cfg, ident.NodeID, ident.Ingress, routes, deps.EdgeListen, deps.EdgeListenRetry)
 	defer edgeRun.close()
 	relayRun := startRelay(ctx, cfg, ident.Ingress, routes)
 	defer relayRun.close()
@@ -392,9 +392,8 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if deps.SelfUpdate != nil {
 		deps.SelfUpdate(a.disp.updater)
 	}
-	if edgeRun != nil && edgeRun.srv != nil {
-		a.disp.edge = edgeRun.srv
-	}
+	// Now, or when a retried bind succeeds (a loopback that was not there at startup).
+	edgeRun.attach(a.disp.edgeStarted)
 	if relayRun != nil && relayRun.srv != nil {
 		a.disp.relay = relayRun.srv
 	}
@@ -1038,8 +1037,8 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			status := a.waf.Status()
 			// The capacity (32 active profiles) is enforced by the edge's routing table, not
 			// the plugin process, so which profiles are over it is reported from there.
-			if a.edge != nil && a.edge.srv != nil {
-				status.DroppedProfiles = a.edge.srv.DroppedWAFProfiles()
+			if srv := a.edge.server(); srv != nil {
+				status.DroppedProfiles = srv.DroppedWAFProfiles()
 			}
 			hb.WafStatusJson, _ = json.Marshal(status)
 			if events := a.waf.Events(); len(events) > 0 {

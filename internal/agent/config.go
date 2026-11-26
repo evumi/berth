@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"log/slog"
+	"net"
 	"path/filepath"
 	"time"
 
@@ -319,4 +320,8 @@ type Deps struct {
 	DialOptions []grpc.DialOption
 	// SelfUpdate lets tests replace the updater's executable, version check and client.
 	SelfUpdate func(*selfUpdater)
+	// EdgeListen replaces the edge proxy's bind, and EdgeListenRetry the pace of its retries
+	// (tests: an address that cannot be bound at startup).
+	EdgeListen      func(*edge.Server) (net.Listener, error)
+	EdgeListenRetry edgeListenRetry
 }

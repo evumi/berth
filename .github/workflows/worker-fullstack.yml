@@ -21,7 +21,10 @@ concurrency:
 
 jobs:
   worker:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    # Known red on this runner (2026-11-26): the last step's BuildKit build hangs in
+    # `bun install`, which gets no outbound network from the nested build container. Every
+    # other step passes. GitHub-hosted runners refuse the job (billing), Blacksmith is paid.
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: auto
@@ -43,4 +46,6 @@ jobs:
       - name: Verify Docker is available
         run: docker info
       - name: Verify BuildKit image, assets and secret isolation
-        run: go test -tags docker ./internal/agent/build -run '^TestGitAppTanStackBuildKit$' -count=1 -v
+        # Longer than the test's own 10-minute build deadline, so a slow build fails with its
+        # BuildKit log instead of go test's timeout dump.
+        run: go test -tags docker ./internal/agent/build -run '^TestGitAppTanStackBuildKit$' -count=1 -v -timeout 20m
