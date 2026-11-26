@@ -38,7 +38,9 @@ jobs:
     # !cancelled(): run when the gate was skipped (tag push, manual run) or failed (validate
     # rather than silently skip).
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' }}"
-    runs-on: sengi-basic-2-ubuntu-2404
+    # Four vCPUs: on the two-vCPU size the race tests take 21 minutes (7.5 on the previous
+    # runners) and tests that wait on the clock start to lose.
+    runs-on: sengi-basic-4-ubuntu-2404
     timeout-minutes: 45
     concurrency:
       group: berth-r2-publish

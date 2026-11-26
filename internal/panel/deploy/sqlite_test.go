@@ -78,7 +78,7 @@ func TestSQLiteStore(t *testing.T) {
 	d2 := e.queue("svc_web", nil)
 	e.wait(d2.ID, core.DeployLive)
 	e.settle()
-	if e.dep(d1.ID).Status != core.DeploySuperseded {
+	if e.supersededStatus(d1.ID) != core.DeploySuperseded {
 		t.Fatal("d1 not superseded")
 	}
 	for _, i := range e.instances(d1.ID) {

@@ -217,7 +217,7 @@ func TestRedisClusterRollingHandover(t *testing.T) {
 	if len(live[databases.ProxyMember]) != 3 || len(live) != 4 {
 		t.Fatalf("live %+v", live)
 	}
-	if got := e.dep(d1.ID).Status; got != core.DeploySuperseded {
+	if got := e.supersededStatus(d1.ID); got != core.DeploySuperseded {
 		t.Fatalf("previous deployment %s", got)
 	}
 }

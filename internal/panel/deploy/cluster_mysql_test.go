@@ -95,7 +95,7 @@ func TestClusterMySQLRollingRedeploy(t *testing.T) {
 	if len(live[databases.ProxyMember]) != 3 {
 		t.Fatalf("proxies %+v", live[databases.ProxyMember])
 	}
-	if got := e.dep(d1.ID).Status; got != core.DeploySuperseded {
+	if got := e.supersededStatus(d1.ID); got != core.DeploySuperseded {
 		t.Fatalf("previous deployment %s", got)
 	}
 	// Member 1 was started once (as a replica of the new version): the switchover did not

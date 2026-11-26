@@ -110,7 +110,7 @@ func TestClusterMongoRollingRedeploy(t *testing.T) {
 			t.Fatalf("member %d instances %+v", m, live[m])
 		}
 	}
-	if got := e.dep(d1.ID).Status; got != core.DeploySuperseded {
+	if got := e.supersededStatus(d1.ID); got != core.DeploySuperseded {
 		t.Fatalf("previous deployment %s", got)
 	}
 }

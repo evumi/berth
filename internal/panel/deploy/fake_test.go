@@ -516,6 +516,19 @@ func (e *tenv) wait(id string, want core.DeployStatus) *core.Deployment {
 	return nil
 }
 
+// supersededStatus is the status of a deployment that the one which just went live replaces. A
+// run marks itself live first and the previous deployment superseded right after, so a caller
+// that has only waited for "live" would otherwise race that second write.
+func (e *tenv) supersededStatus(id string) core.DeployStatus {
+	e.t.Helper()
+	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(5 * time.Millisecond) {
+		if e.dep(id).Status == core.DeploySuperseded {
+			break
+		}
+	}
+	return e.dep(id).Status
+}
+
 // settle waits until no drain is running.
 func (e *tenv) settle() {
 	// A worker starts its drain after marking the deployment live; wait for workers first so

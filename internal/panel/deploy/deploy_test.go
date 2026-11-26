@@ -96,7 +96,7 @@ func TestBlueGreenImage(t *testing.T) {
 	d2 := e.queue("svc_web", nil)
 	e.wait(d2.ID, core.DeployLive)
 	e.settle()
-	if e.dep(d1.ID).Status != core.DeploySuperseded {
+	if e.supersededStatus(d1.ID) != core.DeploySuperseded {
 		t.Fatalf("d1 = %s", e.dep(d1.ID).Status)
 	}
 	for _, i := range e.instances(d1.ID) {
@@ -325,7 +325,7 @@ func TestCanary(t *testing.T) {
 	d3 := e.queue("svc_c", nil)
 	e.wait(d3.ID, core.DeployLive)
 	e.settle()
-	if e.dep(d1.ID).Status != core.DeploySuperseded || e.dep(d2.ID).Status != core.DeploySuperseded {
+	if e.supersededStatus(d1.ID) != core.DeploySuperseded || e.supersededStatus(d2.ID) != core.DeploySuperseded {
 		t.Fatal("canary deployments not superseded")
 	}
 	if r := e.routed("svc_c"); len(r) != 1 || r[d3.ID] != 2 {
