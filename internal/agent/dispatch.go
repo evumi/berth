@@ -247,9 +247,11 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// Sizing volumes walks them; the measurement cache serializes it instead.
 			sem = nil
 		case *agentpb.PanelMessage_PitrArchive, *agentpb.PanelMessage_PitrBaseBackup,
-			*agentpb.PanelMessage_PitrRestorePrepare, *agentpb.PanelMessage_PitrRestoreFinish:
-			// A base backup or a volume build runs for hours and the restore finish waits for a
-			// database: none of them may hold the slots deploys need.
+			*agentpb.PanelMessage_PitrRestorePrepare, *agentpb.PanelMessage_PitrRestoreFinish,
+			*agentpb.PanelMessage_RunRestore, *agentpb.PanelMessage_RunVolumeBackup,
+			*agentpb.PanelMessage_RunVolumeRestore:
+			// Base backups, restores and volume snapshots may run for hours and must not hold
+			// the command slots deployments need.
 			sem = nil
 		case *agentpb.PanelMessage_DatabaseControl:
 			// A switchover runs while the deploy holding command slots waits for it, and a
@@ -769,6 +771,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_Backup:
 		req := c.Backup
+		defer clearBackupEnc(req.GetEncryption())
 		vals := []string{req.GetTarget().GetSecretKey()}
 		for _, v := range req.GetDbEnv() {
 			vals = append(vals, v)
@@ -782,6 +785,58 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, red)
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Backup{Backup: r}}
+
+	case *agentpb.PanelMessage_RunRestore:
+		req := c.RunRestore
+		defer clearBackupEnc(req.GetEncryption())
+		vals := []string{req.GetTarget().GetSecretKey()}
+		for _, v := range req.GetDbEnv() {
+			vals = append(vals, v)
+		}
+		red := redact.New(vals)
+		runner, ok := d.backup.(interface {
+			RunRestore(context.Context, *agentpb.RunRestore) (*agentpb.RestoreResult, error)
+		})
+		if !ok {
+			return &agentpb.CommandResult{Error: "database restore requires an updated node agent"}
+		}
+		r, err := runner.RunRestore(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Restore{Restore: r}}
+
+	case *agentpb.PanelMessage_RunVolumeBackup:
+		req := c.RunVolumeBackup
+		defer clearBackupEnc(req.GetEncryption())
+		red := redact.New([]string{req.GetTarget().GetSecretKey()})
+		runner, ok := d.backup.(interface {
+			RunVolumeBackup(context.Context, *agentpb.RunVolumeBackup) (*agentpb.VolumeBackupResult, error)
+		})
+		if !ok {
+			return &agentpb.CommandResult{Error: "volume backups require an updated node agent"}
+		}
+		r, err := runner.RunVolumeBackup(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_VolumeBackup{VolumeBackup: r}}
+
+	case *agentpb.PanelMessage_RunVolumeRestore:
+		req := c.RunVolumeRestore
+		defer clearBackupEnc(req.GetEncryption())
+		red := redact.New([]string{req.GetTarget().GetSecretKey()})
+		runner, ok := d.backup.(interface {
+			RunVolumeRestore(context.Context, *agentpb.RunVolumeRestore) (*agentpb.VolumeRestoreResult, error)
+		})
+		if !ok {
+			return &agentpb.CommandResult{Error: "volume restore requires an updated node agent"}
+		}
+		r, err := runner.RunVolumeRestore(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_VolumeRestore{VolumeRestore: r}}
 
 	case *agentpb.PanelMessage_PitrArchive, *agentpb.PanelMessage_PitrBaseBackup,
 		*agentpb.PanelMessage_PitrRestorePrepare, *agentpb.PanelMessage_PitrRestoreFinish:

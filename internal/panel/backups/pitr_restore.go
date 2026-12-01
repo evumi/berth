@@ -305,11 +305,18 @@ func (m *Manager) runRestore(j *restoreJob) {
 		return
 	}
 	if j.walKeys != nil { // not a resumed restore: build the volume
+		decKeys, err := m.allDecryptionKeysForService(ctx, j.orgID, rs.SourceServiceID)
+		if err != nil {
+			fail(fmt.Errorf("load backup decryption keys: %w", err))
+			return
+		}
+		defer clearEncs(decKeys)
 		volume := m.cfg.VolumeName(j.orgID, ns.ID, rs.NewEnvironmentID, "data")
 		cmd := &agentpb.PitrRestorePrepare{Volume: volume,
-			Labels:  map[string]string{"berth.managed": "1", "berth.org": j.orgID, "berth.service": ns.ID, "berth.env": rs.NewEnvironmentID},
-			Target:  &agentpb.S3Target{Endpoint: j.target.Endpoint, Region: j.target.Region, Bucket: j.target.Bucket, AccessKey: j.target.AccessKey, SecretKey: j.secret},
-			BaseKey: j.base.ObjectKey, WalKeys: j.walKeys, TargetTime: FormatTarget(rs.TargetTime), DataSubdir: dataSubdir(ns)}
+			Labels:         map[string]string{"berth.managed": "1", "berth.org": j.orgID, "berth.service": ns.ID, "berth.env": rs.NewEnvironmentID},
+			Target:         &agentpb.S3Target{Endpoint: j.target.Endpoint, Region: j.target.Region, Bucket: j.target.Bucket, AccessKey: j.target.AccessKey, SecretKey: j.secret},
+			BaseKey:        j.base.ObjectKey, WalKeys: j.walKeys, TargetTime: FormatTarget(rs.TargetTime), DataSubdir: dataSubdir(ns),
+			DecryptionKeys: decKeys}
 		pctx, pcancel := context.WithTimeout(ctx, m.cfg.Timeout)
 		res, err := m.agents.Send(pctx, rs.NodeID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_PitrRestorePrepare{PitrRestorePrepare: cmd}})
 		pcancel()

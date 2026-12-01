@@ -452,14 +452,16 @@ func (c *cluster) migrate(ctx context.Context, legacy []*core.Instance) error {
 func (c *cluster) bootstrap(ctx context.Context) error {
 	r := c.r
 	var prefer []string
+	var strictVolumePin bool
 	if pin := r.pinnedNode(); pin != "" {
 		prefer = []string{pin} // the external port is reserved there
 	} else if pin, err := r.volumeNode(ctx); err != nil {
 		return err
 	} else if pin != "" {
-		prefer = []string{pin} // volumes of an earlier attempt
+		prefer = []string{pin} // volumes of an earlier attempt or a restored backup
+		strictVolumePin = true
 	}
-	node, err := c.place(ctx, prefer)
+	node, err := c.placeMode(ctx, prefer, strictVolumePin)
 	if err != nil {
 		return err
 	}
@@ -474,6 +476,10 @@ func (c *cluster) bootstrap(ctx context.Context) error {
 
 // place picks the node of a new member: one of prefer, else a node without a member, else any.
 func (c *cluster) place(ctx context.Context, prefer []string) (core.Node, error) {
+	return c.placeMode(ctx, prefer, false)
+}
+
+func (c *cluster) placeMode(ctx context.Context, prefer []string, strict bool) (core.Node, error) {
 	r := c.r
 	ctx = scheduler.WithExisting(ctx, c.stayingNodes()) // region-first around the members that stay
 	try := func(only []string) (core.Node, error) {
@@ -507,8 +513,12 @@ func (c *cluster) place(ctx context.Context, prefer []string) (core.Node, error)
 		return nodes[0], nil
 	}
 	if len(prefer) > 0 {
-		if n, err := try(prefer); err == nil {
+		n, err := try(prefer)
+		if err == nil {
 			return n, nil
+		}
+		if strict {
+			return core.Node{}, fmt.Errorf("volumes are pinned to node %s, which is not schedulable: %w", prefer[0], err)
 		}
 	}
 	all, err := r.o.store.System().ListNodes(ctx)

@@ -831,9 +831,14 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		o.Kick()
 		fail(reason)
 	}
+	gen, err := os.VolumeGeneration(ctx, j.svc.ID, j.env)
+	if err != nil {
+		rollback("could not load the service's volume generation; source data retained")
+		return
+	}
 	names := make([]string, 0, len(j.svc.Volumes))
 	for _, v := range j.svc.Volumes {
-		names = append(names, dockerVolumeName(j.org, j.svc.ID, j.env, v.Name))
+		names = append(names, DockerVolumeNameGen(j.org, j.svc.ID, j.env, v.Name, gen))
 	}
 	step := func(phase string) bool {
 		if spec.phase == nil {

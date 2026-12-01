@@ -1,5 +1,10 @@
 package catalog
 
+import (
+	"errors"
+	"strings"
+)
+
 var coreSpecs = []*spec{
 	{name: "whoami", use: "Show your account and authorized organizations", method: "GET", path: "/me", scope: "account:read"},
 
@@ -35,7 +40,12 @@ var coreSpecs = []*spec{
 	{name: "org backup-target", use: "Show the S3 backup target", method: "GET", path: orgP + "/backup-target", scope: "org:read"},
 	{name: "org backup-target-set", use: "Set the S3 backup target", method: "PUT", path: orgP + "/backup-target", scope: "org:admin", dataFile: true,
 		body: []field{str("endpoint", "endpoint", "https endpoint"), str("region", "region", "Region"), str("bucket", "bucket", "Bucket"), str("prefix", "prefix", "Key prefix"),
-			str("access-key", "access_key", "Access key"), str("secret-key", "secret_key", "Secret key (omit to keep)"), num("retention-days", "retention_days", "Retention in days")}},
+			str("access-key", "access_key", "Access key"), str("secret-key", "secret_key", "Secret key (omit to keep)"), num("retention-days", "retention_days", "Retention in days"),
+			file("encryption-passphrase-file", "_.encryption-passphrase-file", "Read backup encryption passphrase (>=16 chars) from a file (- for stdin)")},
+		before: backupPassphraseFromFile("encryption-passphrase-file", "encryption_passphrase", false)},
+	{name: "org backup-encryption-set", use: "Configure or rotate the organization's backup encryption passphrase (owner; older key versions stay active for reading historical backups)", method: "POST", path: orgP + "/backup-target/encryption", scope: "org:admin",
+		body:   []field{file("passphrase-file", "_.passphrase-file", "Read backup encryption passphrase (>=16 chars) from a file (- for stdin)")},
+		before: backupPassphraseFromFile("passphrase-file", "passphrase", true)},
 	{name: "org backup-target-delete", use: "Remove the backup target", method: "DELETE", path: orgP + "/backup-target", scope: "org:admin"},
 	{name: "org machine-tokens", use: "List active CI/CD machine tokens (owner)", method: "GET", path: orgP + "/machine-tokens", scope: "org:admin"},
 	{name: "org machine-token-create", use: "Create a CI/CD machine token (owner; secret is shown once)", method: "POST", path: orgP + "/machine-tokens", scope: "org:admin", dataFile: true,
@@ -92,4 +102,29 @@ var releasePolicyFields = []field{
 	boolean("rollback-needs-approval", "rollback_needs_approval", "Rollbacks need approvals too (freezes never stop one)"),
 	num("approval-timeout-hours", "approval_timeout_hours", "1-168 (default 24): cancel a release nobody decided on"),
 	raw("freezes", "freezes", "JSON array of freeze windows {name, kind once|weekly, start, end, start_day, start_time, end_day, end_time, timezone}"),
+}
+
+func backupPassphraseFromFile(flagName, bodyKey string, required bool) func(*invocation) error {
+	return func(in *invocation) error {
+		scratch, _ := in.body["_"].(map[string]any)
+		delete(in.body, "_")
+		f, ok := scratch[flagName]
+		if !ok {
+			if required {
+				return errors.New("--" + flagName + " is required")
+			}
+			return nil
+		}
+		v, err := load(f, flagName)
+		if err != nil {
+			return err
+		}
+		s, ok := v.(string)
+		if !ok {
+			return errors.New("--" + flagName + ": loader returned no text")
+		}
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "\n"), "\r")
+		in.body[bodyKey] = s
+		return nil
+	}
 }

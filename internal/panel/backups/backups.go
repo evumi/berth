@@ -23,6 +23,7 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/backupcrypto"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -37,6 +38,13 @@ const DefaultRetentionDays = 14
 // Agents sends commands to nodes (agentsrv.Registry).
 type Agents interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
+}
+
+// ServiceLifecycle coordinates container quiescing and Blue-Green volume generation swaps
+// with the deployment orchestrator.
+type ServiceLifecycle interface {
+	HoldQuiesce(ctx context.Context, orgID, serviceID, envID, reason string) (resume func(context.Context) error, err error)
+	SwapVolumeGeneration(ctx context.Context, orgID, serviceID, envID string, newGen int, targetNodeID, by string) error
 }
 
 // ObjectStore is what retention needs from S3 (minio.Client in production).
@@ -86,10 +94,18 @@ type Config struct {
 	// VolumeName is the engine volume of a service's named volume (deploy.DockerVolumeName); a
 	// restore builds the new database's volume under that name.
 	VolumeName func(orgID, serviceID, envID, name string) string
+	// VolumeNameGen returns the engine volume name for a given Blue-Green generation.
+	VolumeNameGen func(orgID, serviceID, envID, name string, gen int) string
+	// Lifecycle coordinates quiesced volume backups and Blue-Green volume generation swaps.
+	Lifecycle ServiceLifecycle
 	// Kick wakes the deployment orchestrator after a deployment was queued.
 	Kick func()
 	// Quota checks a new service against the organization's limits (nil: no check).
 	Quota func(ctx context.Context, orgID string, svc *core.Service) error
+	// DownloadMaxBytes caps panel-streamed decrypted downloads (default 4 GiB).
+	DownloadMaxBytes int64
+	// DownloadConcurrency caps simultaneous panel-streamed decrypted downloads (default 4).
+	DownloadConcurrency int
 }
 
 // Manager runs and schedules backups.
@@ -101,10 +117,12 @@ type Manager struct {
 	agents Agents
 	notify func(notify.Event)
 
-	mu           sync.Mutex
-	running      map[string]bool // service|env
-	pitrRetained map[string]time.Time
-	wg           sync.WaitGroup
+	mu             sync.Mutex
+	running        map[string]bool // service|env
+	pitrRetained   map[string]time.Time
+	downloadTokens map[string]downloadToken
+	downloadSem    chan struct{}
+	wg             sync.WaitGroup
 }
 
 // New builds a manager. onFailure may be nil.
@@ -121,11 +139,33 @@ func New(cfg Config, st store.Store, box notify.Box, dbs *databases.Manager, age
 	if cfg.LookupIP == nil {
 		cfg.LookupIP = defaultLookup
 	}
-	m := &Manager{cfg: cfg, store: st, box: box, dbs: dbs, agents: agents, notify: onFailure, running: map[string]bool{}, pitrRetained: map[string]time.Time{}}
+	dlConc := cfg.DownloadConcurrency
+	if dlConc <= 0 {
+		dlConc = defaultDownloadConcurrency
+	}
+	m := &Manager{
+		cfg:            cfg,
+		store:          st,
+		box:            box,
+		dbs:            dbs,
+		agents:         agents,
+		notify:         onFailure,
+		running:        map[string]bool{},
+		pitrRetained:   map[string]time.Time{},
+		downloadTokens: map[string]downloadToken{},
+		downloadSem:    make(chan struct{}, dlConc),
+	}
 	if m.cfg.S3 == nil {
 		m.cfg.S3 = m.minioStore
 	}
 	return m
+}
+
+// SetVolumeHooks wires generation-aware volume naming and lifecycle orchestration (quiesce/swap)
+// constructed after the backup manager.
+func (m *Manager) SetVolumeHooks(volumeNameGen func(orgID, serviceID, envID, name string, gen int) string, lifecycle ServiceLifecycle) {
+	m.cfg.VolumeNameGen = volumeNameGen
+	m.cfg.Lifecycle = lifecycle
 }
 
 // Wait blocks until running backups finish (tests, shutdown).
@@ -141,15 +181,17 @@ func (e *InputError) Unwrap() error { return core.ErrInvalid }
 // ErrNoTarget means the org has not configured a backup target.
 var ErrNoTarget = &InputError{Field: "", Msg: "configure a backup target first (PUT /orgs/{org}/backup-target)"}
 
-// TargetInput is the PUT body. SecretKey is write-only: omitted, the stored one is kept.
+// TargetInput is the PUT body. SecretKey and EncryptionPassphrase are write-only: when omitted,
+// the stored secret / encryption key is kept unchanged.
 type TargetInput struct {
-	Endpoint      string  `json:"endpoint"`
-	Region        string  `json:"region"`
-	Bucket        string  `json:"bucket"`
-	Prefix        string  `json:"prefix"`
-	AccessKey     string  `json:"access_key"`
-	SecretKey     *string `json:"secret_key"`
-	RetentionDays int     `json:"retention_days"`
+	Endpoint             string  `json:"endpoint"`
+	Region               string  `json:"region"`
+	Bucket               string  `json:"bucket"`
+	Prefix               string  `json:"prefix"`
+	AccessKey            string  `json:"access_key"`
+	SecretKey            *string `json:"secret_key"`
+	RetentionDays        int     `json:"retention_days"`
+	EncryptionPassphrase *string `json:"encryption_passphrase,omitempty"`
 }
 
 var (
@@ -189,6 +231,11 @@ func (m *Manager) PutTarget(ctx context.Context, orgID, by string, in TargetInpu
 	case in.RetentionDays < 0 || in.RetentionDays > 3650:
 		return nil, &InputError{Field: "retention_days", Msg: "retention_days must be between 1 and 3650 (0 = default 14)"}
 	}
+	if in.EncryptionPassphrase != nil {
+		if err := backupcrypto.ValidatePassphrase(*in.EncryptionPassphrase); err != nil {
+			return nil, &InputError{Field: "encryption_passphrase", Msg: err.Error()}
+		}
+	}
 	if in.RetentionDays == 0 {
 		in.RetentionDays = DefaultRetentionDays
 	}
@@ -225,6 +272,11 @@ func (m *Manager) PutTarget(ctx context.Context, orgID, by string, in TargetInpu
 	}
 	if err := os.PutBackupTarget(ctx, t); err != nil {
 		return nil, err
+	}
+	if in.EncryptionPassphrase != nil {
+		if _, err := m.SetEncryptionPassphrase(ctx, orgID, by, *in.EncryptionPassphrase); err != nil {
+			return nil, err
+		}
 	}
 	return t, nil
 }
@@ -277,16 +329,20 @@ type RunOptions struct {
 	By            string
 }
 
-// Run starts a backup of a database service and returns its record (status running). The
-// dump runs in the background; the record is updated when it finishes.
+// Run starts a backup of a database service or an ordinary service with named volumes and
+// returns its record (status running). The backup runs in the background; the record is
+// updated when it finishes.
 func (m *Manager) Run(ctx context.Context, orgID, serviceID string, opt RunOptions) (*store.Backup, error) {
 	os := m.store.Org(orgID)
 	svc, err := os.Service(ctx, serviceID)
 	if err != nil {
 		return nil, err
 	}
+	if IsVolumeBackupService(svc) {
+		return m.runVolumeBackup(ctx, os, svc, opt)
+	}
 	if !databases.IsDatabase(svc) {
-		return nil, &InputError{Field: "", Msg: "only database services can be backed up"}
+		return nil, &InputError{Field: "", Msg: "only database services or services with named volumes can be backed up"}
 	}
 	kind, _ := databases.Lookup(svc.Source.DatabaseKind)
 	env, err := m.environment(ctx, os, svc, opt.EnvironmentID)
@@ -305,10 +361,15 @@ func (m *Manager) Run(ctx context.Context, orgID, serviceID string, opt RunOptio
 	if err != nil {
 		return nil, &InputError{Field: "", Msg: "the database has no credentials in this environment"}
 	}
+	enc, err := m.encryptionForService(ctx, orgID, svc.ID)
+	if err != nil {
+		return nil, err
+	}
 	k := svc.ID + "|" + env.ID
 	m.mu.Lock()
 	if m.running[k] {
 		m.mu.Unlock()
+		clearEnc(enc)
 		return nil, fmt.Errorf("a backup of this database is already running: %w", core.ErrConflict)
 	}
 	m.running[k] = true
@@ -319,17 +380,28 @@ func (m *Manager) Run(ctx context.Context, orgID, serviceID string, opt RunOptio
 	if trigger == "" {
 		trigger = "manual"
 	}
-	b := &store.Backup{ID: ids.New("bak"), ServiceID: svc.ID, EnvironmentID: env.ID, Status: store.BackupRunning, Trigger: trigger,
-		ObjectKey: objectPrefix(t, orgID, svc.ID, env.ID) + now.Format(time.RFC3339Nano) + "." + kind.Ext + ".gz", CreatedBy: opt.By, At: now}
+	objKey := objectPrefix(t, orgID, svc.ID, env.ID) + now.Format(time.RFC3339Nano) + "." + kind.Ext + ".gz"
+	encAlg := ""
+	keyVer := 0
+	if enc != nil {
+		objKey += ".enc"
+		encAlg = backupcrypto.Algorithm
+		keyVer = int(enc.GetKeyVersion())
+	}
+	b := &store.Backup{ID: ids.New("bak"), ServiceID: svc.ID, EnvironmentID: env.ID, BackupType: store.BackupTypeLogical, Status: store.BackupRunning, Trigger: trigger,
+		ObjectKey: objKey, Encryption: encAlg, KeyVersion: keyVer, CreatedBy: opt.By, At: now}
 	if err := os.CreateBackup(ctx, b); err != nil {
 		m.done(k)
+		clearEnc(enc)
 		return nil, err
 	}
 	cmd := &agentpb.RunBackup{ContainerId: inst.ContainerID, Kind: kind.Name, DbEnv: dbEnv, ObjectKey: b.ObjectKey,
-		Target: &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret}}
+		Target:     &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret},
+		Encryption: enc}
 	out := *b
 	m.wg.Go(func() {
 		defer m.done(k)
+		defer clearEnc(enc)
 		m.execute(orgID, svc, env, inst.NodeID, b, t, secret, cmd)
 	})
 	return &out, nil
@@ -407,7 +479,11 @@ func (m *Manager) execute(orgID string, svc *core.Service, env *core.Environment
 			b.Error = CodeUnreachable + ": " + ErrUnreachable.Msg
 		}
 	} else {
-		b.Status, b.SizeBytes, b.ObjectKey = store.BackupSucceeded, res.GetBackup().GetSizeBytes(), res.GetBackup().GetObjectKey()
+		br := res.GetBackup()
+		b.Status, b.SizeBytes, b.ObjectKey, b.SHA256 = store.BackupSucceeded, br.GetSizeBytes(), br.GetObjectKey(), br.GetSha256()
+		if br.GetEncryption() != "" {
+			b.Encryption, b.KeyVersion = br.GetEncryption(), int(br.GetKeyVersion())
+		}
 	}
 	if uerr := os.UpdateBackup(ctx, b); uerr != nil {
 		m.cfg.Log.Error("record backup", "backup", b.ID, "err", uerr)
@@ -506,12 +582,46 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 		rest, ok := strings.CutPrefix(key, svcPrefix)
 		return legacy && ok && !strings.Contains(rest, "/")
 	}
-	// Only objects named like ours, so a shared bucket's other files are never touched.
-	objs = slices.DeleteFunc(objs, func(o Object) bool { return !ours(o.Key) || !strings.HasSuffix(o.Key, ".gz") })
-	slices.SortFunc(objs, func(a, b Object) int { return b.LastModified.Compare(a.LastModified) })
+	isBackupObject := func(key string) bool {
+		return strings.HasSuffix(key, ".gz") || strings.HasSuffix(key, ".gz.enc")
+	}
+	// Logical backups: direct children of prefix (or legacy svcPrefix for production).
+	var logical []Object
+	// Volume backups: grouped by <prefix>volumes/<backup_id>/<vol>.tar.gz[.enc].
+	type volGroup struct {
+		prefix  string
+		backup  string
+		newest  time.Time
+		objects []Object
+	}
+	volGroups := map[string]*volGroup{}
+	volRoot := prefix + "volumes/"
+	for _, o := range objs {
+		if ours(o.Key) && isBackupObject(o.Key) {
+			logical = append(logical, o)
+			continue
+		}
+		if rest, ok := strings.CutPrefix(o.Key, volRoot); ok {
+			bakID, file, hasSlash := strings.Cut(rest, "/")
+			if hasSlash && bakID != "" && !strings.Contains(file, "/") && isBackupObject(file) {
+				g := volGroups[bakID]
+				if g == nil {
+					g = &volGroup{prefix: volRoot + bakID + "/", backup: bakID, newest: o.LastModified}
+					volGroups[bakID] = g
+				}
+				if o.LastModified.After(g.newest) {
+					g.newest = o.LastModified
+				}
+				g.objects = append(g.objects, o)
+			}
+		}
+	}
+
+	slices.SortFunc(logical, func(a, b Object) int { return b.LastModified.Compare(a.LastModified) })
 	expired := map[string]bool{}
+	expiredIDs := map[string]bool{}
 	var errs []error
-	for i, o := range objs {
+	for i, o := range logical {
 		if keep.KeepLast > 0 && i < keep.KeepLast || keep.KeepLast == 0 && !o.LastModified.Before(cutoff) {
 			continue
 		}
@@ -521,12 +631,35 @@ func (m *Manager) retain(ctx context.Context, orgID, serviceID string, env *core
 		}
 		expired[o.Key] = true
 	}
-	if len(expired) > 0 {
+
+	groups := make([]*volGroup, 0, len(volGroups))
+	for _, g := range volGroups {
+		groups = append(groups, g)
+	}
+	slices.SortFunc(groups, func(a, b *volGroup) int { return b.newest.Compare(a.newest) })
+	for i, g := range groups {
+		if keep.KeepLast > 0 && i < keep.KeepLast || keep.KeepLast == 0 && !g.newest.Before(cutoff) {
+			continue
+		}
+		failed := false
+		for _, o := range g.objects {
+			if err := s3.Remove(ctx, t.Bucket, o.Key); err != nil {
+				errs = append(errs, err)
+				failed = true
+			}
+		}
+		if !failed {
+			expired[g.prefix] = true
+			expiredIDs[g.backup] = true
+		}
+	}
+
+	if len(expired) > 0 || len(expiredIDs) > 0 {
 		os := m.store.Org(orgID)
 		list, err := os.Backups(ctx, serviceID, 1000)
 		if err == nil {
 			for i := range list {
-				if expired[list[i].ObjectKey] && list[i].Status == store.BackupSucceeded {
+				if (expired[list[i].ObjectKey] || expiredIDs[list[i].ID]) && list[i].Status == store.BackupSucceeded {
 					list[i].Status = store.BackupExpired
 					_ = os.UpdateBackup(ctx, &list[i])
 				}
@@ -603,24 +736,31 @@ func (m *Manager) Tick(ctx context.Context) {
 	}
 }
 
-// recoverInterrupted marks backups still "running" from a previous panel process as failed.
+// recoverInterrupted marks backups and restores still "running" from a previous panel process
+// as failed (covers both manual and scheduled backups).
 func (m *Manager) recoverInterrupted(ctx context.Context) {
-	scheds, err := m.store.System().BackupSchedules(ctx)
-	if err != nil {
-		return
-	}
-	for _, s := range scheds {
-		os := m.store.Org(s.OrgID)
-		list, err := os.Backups(ctx, s.ServiceID, 20)
-		if err != nil {
-			continue
-		}
+	now := m.cfg.Now().UTC()
+	if list, err := m.store.System().BackupsRunning(ctx); err == nil {
 		for i := range list {
 			b := &list[i]
-			if b.Status == store.BackupRunning && m.cfg.Now().Sub(b.At) > m.cfg.Timeout+5*time.Minute {
-				b.Status, b.Error, b.FinishedAt = store.BackupFailed, "interrupted: the panel restarted during the backup", m.cfg.Now().UTC()
-				_ = os.UpdateBackup(ctx, b)
+			k := b.ServiceID + "|" + b.EnvironmentID
+			m.mu.Lock()
+			active := m.running[k]
+			m.mu.Unlock()
+			if active {
+				continue
 			}
+			b.Status, b.Error, b.FinishedAt = store.BackupFailed, "interrupted: the panel restarted during the backup", now
+			_ = m.store.Org(b.OrgID).UpdateBackup(ctx, b)
+		}
+	}
+	if rs, err := m.store.System().BackupRestoresRunning(ctx); err == nil {
+		for i := range rs {
+			r := rs[i]
+			r.Status = store.BackupRestoreFailed
+			r.Error = "interrupted: the panel restarted during the restore"
+			r.FinishedAt = now
+			_ = m.store.Org(r.OrgID).UpdateBackupRestore(ctx, &r)
 		}
 	}
 }
@@ -657,16 +797,20 @@ func (o minioObjects) Remove(ctx context.Context, bucket, key string) error {
 	return o.c.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{})
 }
 
-// View is the API shape of a target: the secret key appears as last4 only.
+// View is the API shape of a target: the secret key appears as last4 only; encryption
+// passphrase is write-only and never returned.
 type View struct {
-	Endpoint       string    `json:"endpoint"`
-	Region         string    `json:"region"`
-	Bucket         string    `json:"bucket"`
-	Prefix         string    `json:"prefix"`
-	AccessKey      string    `json:"access_key"`
-	SecretKeyLast4 string    `json:"secret_key_last4"`
-	RetentionDays  int       `json:"retention_days"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	Endpoint               string     `json:"endpoint"`
+	Region                 string     `json:"region"`
+	Bucket                 string     `json:"bucket"`
+	Prefix                 string     `json:"prefix"`
+	AccessKey              string     `json:"access_key"`
+	SecretKeyLast4         string     `json:"secret_key_last4"`
+	RetentionDays          int        `json:"retention_days"`
+	UpdatedAt              time.Time  `json:"updated_at"`
+	EncryptionEnabled      bool       `json:"encryption_enabled"`
+	EncryptionKeyVersion   int        `json:"encryption_key_version,omitempty"`
+	EncryptionKeyUpdatedAt *time.Time `json:"encryption_key_updated_at,omitempty"`
 }
 
 // ViewOf converts a stored target.

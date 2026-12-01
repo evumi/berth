@@ -111,9 +111,9 @@ func SelectWAL(objs []Object, walPrefix string, base store.PitrBase) []string {
 			continue
 		}
 		switch {
-		case strings.HasSuffix(name, ".history"):
+		case strings.HasSuffix(name, ".history") || strings.HasSuffix(name, ".history.enc"):
 			keys = append(keys, o.Key)
-		case strings.HasSuffix(name, ".gz"):
+		case strings.HasSuffix(name, ".gz") || strings.HasSuffix(name, ".gz.enc"):
 			if !o.LastModified.Before(base.StartedAt.Add(-walMargin)) {
 				keys = append(keys, o.Key)
 			}
@@ -158,7 +158,8 @@ func Expendable(bases []store.PitrBase, objs []Object, walPrefix string, pivot s
 	cut := pivot.StartedAt.Add(-walMargin)
 	for _, o := range objs {
 		rest, ok := strings.CutPrefix(o.Key, walPrefix)
-		if !ok || strings.HasSuffix(rest, ".history") || !strings.HasSuffix(rest, ".gz") {
+		if !ok || strings.HasSuffix(rest, ".history") || strings.HasSuffix(rest, ".history.enc") ||
+			(!strings.HasSuffix(rest, ".gz") && !strings.HasSuffix(rest, ".gz.enc")) {
 			continue
 		}
 		if o.LastModified.Before(cut) {
@@ -186,8 +187,16 @@ func FormatTarget(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04:05.000000") + "+00"
 }
 
-// baseKeys are the object keys of a base backup started at t.
+// baseKeys are the object keys of an unencrypted base backup started at t.
 func baseKeys(prefix string, t time.Time) (object, meta string) {
+	return baseKeysFor(prefix, t, false)
+}
+
+// baseKeysFor returns the object keys of a base backup started at t, appending .enc when encrypted.
+func baseKeysFor(prefix string, t time.Time, encrypted bool) (object, meta string) {
 	dir := path.Join(prefix, "base", t.UTC().Format("20060102T150405Z"))
+	if encrypted {
+		return dir + "/base.tar.gz.enc", dir + "/meta.json"
+	}
 	return dir + "/base.tar.gz", dir + "/meta.json"
 }

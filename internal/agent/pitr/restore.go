@@ -42,10 +42,13 @@ func ValidTarget(s string) bool { return targetRe.MatchString(s) }
 
 // RestoreSpec is what a restore volume is built from.
 type RestoreSpec struct {
-	BaseKey string
-	WALKeys []string
-	Target  string
-	Subdir  string // where PG_VERSION lives inside the volume ("" = its root)
+	BaseKey   string
+	WALKeys   []string
+	Target    string
+	Subdir    string // where PG_VERSION lives inside the volume ("" = its root)
+	OrgID     string
+	ServiceID string
+	Keys      map[uint16][]byte // optional key_version -> 32-byte per-service subkey
 }
 
 // RestoreStats reports what was written.
@@ -91,7 +94,7 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 	}
 	in := func(name string) string { return path.Join(spec.Subdir, name) }
 
-	r, err := objs.Get(ctx, spec.BaseKey)
+	r, err := openObject(ctx, objs, spec.BaseKey, spec.OrgID, spec.ServiceID, spec.Keys)
 	if err != nil {
 		return st, fmt.Errorf("read the base backup: %w", err)
 	}
@@ -140,6 +143,16 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 			return st, fmt.Errorf("read the base backup: %w", err)
 		}
 	}
+	if err := zr.Close(); err != nil {
+		return st, fmt.Errorf("read the base backup: %w", err)
+	}
+	// Drain underlying reader so BERTHBK1 verifies its mandatory trailing authenticated frame.
+	if n, err := io.Copy(io.Discard, r); err != nil || n != 0 {
+		if err != nil {
+			return st, fmt.Errorf("read the base backup: %w", err)
+		}
+		return st, errors.New("read the base backup: unexpected trailing data")
+	}
 
 	if err := dir(in(RestoreDir)); err != nil {
 		return st, err
@@ -147,47 +160,74 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 	if err := dir(in(RestoreDir + "/wal")); err != nil {
 		return st, err
 	}
-	// A full segment wins over the partial copy of the same one.
-	full := map[string]bool{}
-	for _, k := range spec.WALKeys {
-		if n, ok := strings.CutSuffix(path.Base(k), ".gz"); ok && !strings.HasSuffix(n, ".partial") {
-			full[n] = true
-		}
+	// Deduplicate WAL and history keys by canonical archive filename so toggling encryption
+	// mid-archive never writes duplicate tar headers. Priority: full > partial, .enc > plain.
+	stripEnc := func(s string) string { return strings.TrimSuffix(s, ".enc") }
+	type walChoice struct {
+		key      string
+		base     string
+		name     string
+		priority int // bit 1: full/history (2) vs partial (0); bit 0: .enc (1) vs plain (0)
 	}
+	chosen := map[string]walChoice{}
+	var order []string
 	for _, key := range spec.WALKeys {
-		if ctx.Err() != nil {
-			return st, ctx.Err()
-		}
-		base := path.Base(key)
-		var data []byte
+		rawBase := path.Base(key)
+		isEnc := strings.HasSuffix(rawBase, ".enc")
+		base := stripEnc(rawBase)
 		var name string
+		prio := 0
+		if isEnc {
+			prio |= 1
+		}
 		switch {
 		case strings.HasSuffix(base, ".partial.gz"):
 			name = strings.TrimSuffix(base, ".partial.gz")
 			if !segNameRe.MatchString(name) {
 				return st, fmt.Errorf("unexpected object %s", base)
 			}
-			if full[name] {
-				continue
-			}
-			if segBytes == 0 {
-				return st, errors.New("the base backup does not say how large a WAL segment is")
-			}
-			b, err := getGzip(ctx, objs, key, segBytes)
-			if err != nil {
-				return st, fmt.Errorf("read WAL %s: %w", name, err)
-			}
-			data = append(b, make([]byte, int(segBytes)-len(b))...)
 		case strings.HasSuffix(base, ".gz"):
 			name = strings.TrimSuffix(base, ".gz")
 			if !segNameRe.MatchString(name) {
 				return st, fmt.Errorf("unexpected object %s", base)
 			}
+			prio |= 2
+		case histRe.MatchString(base):
+			name = base
+			prio |= 2
+		default:
+			return st, fmt.Errorf("unexpected object %s", base)
+		}
+		if prev, exists := chosen[name]; !exists {
+			order = append(order, name)
+			chosen[name] = walChoice{key: key, base: base, name: name, priority: prio}
+		} else if prio > prev.priority {
+			chosen[name] = walChoice{key: key, base: base, name: name, priority: prio}
+		}
+	}
+	for _, name := range order {
+		if ctx.Err() != nil {
+			return st, ctx.Err()
+		}
+		ch := chosen[name]
+		key, base := ch.key, ch.base
+		var data []byte
+		switch {
+		case strings.HasSuffix(base, ".partial.gz"):
+			if segBytes == 0 {
+				return st, errors.New("the base backup does not say how large a WAL segment is")
+			}
+			b, err := getGzipDec(ctx, objs, key, segBytes, spec.OrgID, spec.ServiceID, spec.Keys)
+			if err != nil {
+				return st, fmt.Errorf("read WAL %s: %w", name, err)
+			}
+			data = append(b, make([]byte, int(segBytes)-len(b))...)
+		case strings.HasSuffix(base, ".gz"):
 			limit := segBytes
 			if limit == 0 {
 				limit = 1 << 30
 			}
-			b, err := getGzip(ctx, objs, key, limit)
+			b, err := getGzipDec(ctx, objs, key, limit, spec.OrgID, spec.ServiceID, spec.Keys)
 			if err != nil {
 				return st, fmt.Errorf("read WAL %s: %w", name, err)
 			}
@@ -196,8 +236,7 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 			}
 			data = b
 		case histRe.MatchString(base):
-			name = base
-			rc, err := objs.Get(ctx, key)
+			rc, err := openObject(ctx, objs, key, spec.OrgID, spec.ServiceID, spec.Keys)
 			if err != nil {
 				return st, fmt.Errorf("read %s: %w", base, err)
 			}
@@ -207,8 +246,6 @@ func BuildRestoreTar(ctx context.Context, objs Objects, spec RestoreSpec, w io.W
 				return st, err
 			}
 			data = b
-		default:
-			return st, fmt.Errorf("unexpected object %s", base)
 		}
 		if err := tw.WriteHeader(&tar.Header{Name: in(RestoreDir + "/wal/" + name), Mode: 0o600, Size: int64(len(data)), ModTime: now}); err != nil {
 			return st, err
@@ -266,6 +303,37 @@ var errRestoreStopped = errors.New("restore stopped")
 // stay in this process.
 func Prepare(ctx context.Context, vr *volcopy.Runner, objs Objects, req *agentpb.PitrRestorePrepare) (*agentpb.PitrRestoreResult, error) {
 	spec := RestoreSpec{BaseKey: req.GetBaseKey(), WALKeys: req.GetWalKeys(), Target: req.GetTargetTime(), Subdir: req.GetDataSubdir()}
+	keys := map[uint16][]byte{}
+	addKey := func(p *agentpb.BackupEncryption) error {
+		if p == nil || len(p.GetKey()) == 0 {
+			return nil
+		}
+		ec, err := encConfigFromProto(p)
+		if err != nil {
+			return err
+		}
+		keys[ec.Meta.KeyVersion] = ec.Key
+		if spec.OrgID == "" {
+			spec.OrgID, spec.ServiceID = ec.OrgID, ec.ServiceID
+		}
+		return nil
+	}
+	defer func() {
+		for _, k := range keys {
+			clear(k)
+		}
+	}()
+	if err := addKey(req.GetEncryption()); err != nil {
+		return nil, err
+	}
+	for _, dk := range req.GetDecryptionKeys() {
+		if err := addKey(dk); err != nil {
+			return nil, err
+		}
+	}
+	if len(keys) > 0 {
+		spec.Keys = keys
+	}
 	if err := spec.validate(); err != nil {
 		return nil, err
 	}

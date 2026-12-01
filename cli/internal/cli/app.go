@@ -30,6 +30,7 @@ Session:
   panel        List saved panels, show the default, or switch with panel use <URL>
   api          Call a relative /api/v1 path (JSON output)
   sql          Run SQL on a database service: one statement, a file, stdin or a prompt
+  backup       Offline backup utilities (backup decrypt)
   mcp          Serve this panel to AI agents over MCP on stdio (--read-only, --enable-high-risk)
   self-update  Install the latest signed CLI release (--check, --version)
   version      Show CLI version
@@ -80,6 +81,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	currentVersion = version
 	if args[0] == "panel" {
 		return panelCommand(ctx, args[1:], out, errOut)
+	}
+	if args[0] == "backup" {
+		return backupCommand(args[1:], out, errOut)
 	}
 	if args[0] == "mcp" {
 		return mcpCommand(ctx, args[1:], errOut, version)

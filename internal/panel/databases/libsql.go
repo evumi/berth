@@ -164,6 +164,20 @@ func (m *Manager) libsqlBackupEnv(ctx context.Context, os store.OrgStore, db *co
 	}
 }
 
+// libsqlRestoreEnv mints a short-lived read-write token for one restore, or returns the stored
+// full token for a database whose signing key is not in the panel.
+func (m *Manager) libsqlRestoreEnv(ctx context.Context, os store.OrgStore, db *core.Service, envID string, c Credentials) (map[string]string, error) {
+	priv, _, err := m.signingKey(ctx, os, db.ID, envID)
+	switch {
+	case err == nil:
+		return map[string]string{"BERTH_DB_TOKEN": MintToken(priv, "rw", m.now(), backupTokenTTL)}, nil
+	case errors.Is(err, core.ErrNotFound):
+		return DumpEnv("libsql", c), nil
+	default:
+		return nil, err
+	}
+}
+
 // BrowseToken never falls back to an administrator token.
 func (m *Manager) BrowseToken(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (string, error) {
 	return m.QueryToken(ctx, os, db, envID, false)

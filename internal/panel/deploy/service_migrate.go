@@ -92,9 +92,13 @@ func (o *Orchestrator) MigrateService(ctx context.Context, orgID, serviceID, env
 		}
 		dormant = !down
 	}
+	gen, err := os.VolumeGeneration(ctx, svc.ID, envID)
+	if err != nil {
+		return nil, err
+	}
 	m := &core.ServiceMigration{
 		ID: newID("mig_"), OrgID: orgID, ServiceID: svc.ID, EnvironmentID: envID, FromNodeID: from, ToNodeID: toNode,
-		State: core.MigrationMoving, CreatedBy: by, CreatedAt: o.cfg.Now(), Volumes: serviceVolumeNames(orgID, svc, envID), Dormant: dormant,
+		State: core.MigrationMoving, CreatedBy: by, CreatedAt: o.cfg.Now(), Volumes: serviceVolumeNamesGen(orgID, svc, envID, gen), Dormant: dormant,
 	}
 	if err := os.CreateServiceMigration(ctx, m); err != nil {
 		if errors.Is(err, core.ErrConflict) {
@@ -116,9 +120,13 @@ func liveInstance(s core.InstanceState) bool {
 }
 
 func serviceVolumeNames(orgID string, svc *core.Service, envID string) []string {
+	return serviceVolumeNamesGen(orgID, svc, envID, 0)
+}
+
+func serviceVolumeNamesGen(orgID string, svc *core.Service, envID string, gen int) []string {
 	names := make([]string, 0, len(svc.Volumes))
 	for _, v := range svc.Volumes {
-		names = append(names, dockerVolumeName(orgID, svc.ID, envID, v.Name))
+		names = append(names, DockerVolumeNameGen(orgID, svc.ID, envID, v.Name, gen))
 	}
 	return names
 }

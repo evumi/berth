@@ -12,14 +12,14 @@ import (
 // Database point-in-time recovery (migration 0096).
 
 const pitrCols = `org_id, service_id, environment_id, enabled, window_days, status, status_detail, node_id, container_id, timeline, archived_lsn,
-	server_lsn, lag_bytes, recoverable_until, slot_wal_status, storage_bytes, reported_at, alert_state, enabled_by, enabled_at, updated_at`
+	server_lsn, lag_bytes, recoverable_until, slot_wal_status, storage_bytes, reported_at, alert_state, enabled_by, enabled_at, updated_at, key_version`
 
 func scanPitrConfig(sc scanner) (*store.PitrConfig, error) {
 	var c store.PitrConfig
 	var en int
 	var until, rep, enAt, up int64
 	if err := sc.Scan(&c.OrgID, &c.ServiceID, &c.EnvironmentID, &en, &c.WindowDays, &c.Status, &c.StatusDetail, &c.NodeID, &c.ContainerID, &c.Timeline,
-		&c.ArchivedLSN, &c.ServerLSN, &c.LagBytes, &until, &c.SlotWALStatus, &c.StorageBytes, &rep, &c.AlertState, &c.EnabledBy, &enAt, &up); err != nil {
+		&c.ArchivedLSN, &c.ServerLSN, &c.LagBytes, &until, &c.SlotWALStatus, &c.StorageBytes, &rep, &c.AlertState, &c.EnabledBy, &enAt, &up, &c.KeyVersion); err != nil {
 		return nil, err
 	}
 	c.Enabled = en != 0
@@ -62,16 +62,16 @@ func (s *orgStore) PutPitrConfig(ctx context.Context, c *store.PitrConfig) error
 		if err := x.checkServiceEnv(ctx, c.ServiceID, c.EnvironmentID, "pitr config"); err != nil {
 			return err
 		}
-		_, err := x.d.q.ExecContext(ctx, `INSERT INTO database_pitr(`+pitrCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO database_pitr(`+pitrCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(service_id, environment_id) DO UPDATE SET enabled=excluded.enabled, window_days=excluded.window_days,
 			status=excluded.status, status_detail=excluded.status_detail, node_id=excluded.node_id, container_id=excluded.container_id, timeline=excluded.timeline,
 			archived_lsn=excluded.archived_lsn, server_lsn=excluded.server_lsn, lag_bytes=excluded.lag_bytes,
 			recoverable_until=excluded.recoverable_until, slot_wal_status=excluded.slot_wal_status, storage_bytes=excluded.storage_bytes,
 			reported_at=excluded.reported_at, alert_state=excluded.alert_state, enabled_by=excluded.enabled_by,
-			enabled_at=excluded.enabled_at, updated_at=excluded.updated_at WHERE database_pitr.org_id = excluded.org_id`,
+			enabled_at=excluded.enabled_at, updated_at=excluded.updated_at, key_version=excluded.key_version WHERE database_pitr.org_id = excluded.org_id`,
 			x.org, c.ServiceID, c.EnvironmentID, b2i(c.Enabled), c.WindowDays, c.Status, c.StatusDetail, c.NodeID, c.ContainerID, c.Timeline,
 			c.ArchivedLSN, c.ServerLSN, c.LagBytes, ts(c.RecoverableUntil), c.SlotWALStatus, c.StorageBytes, ts(c.ReportedAt),
-			c.AlertState, c.EnabledBy, ts(c.EnabledAt), ts(c.UpdatedAt))
+			c.AlertState, c.EnabledBy, ts(c.EnabledAt), ts(c.UpdatedAt), c.KeyVersion)
 		return mapErr(err, "pitr config")
 	})
 }
@@ -79,9 +79,9 @@ func (s *orgStore) PutPitrConfig(ctx context.Context, c *store.PitrConfig) error
 func (s *orgStore) PutPitrStatus(ctx context.Context, c *store.PitrConfig) (bool, error) {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE database_pitr SET status = ?, status_detail = ?, node_id = ?, container_id = ?, timeline = ?,
 		archived_lsn = ?, server_lsn = ?, lag_bytes = ?, recoverable_until = ?, slot_wal_status = ?, storage_bytes = ?, reported_at = ?,
-		alert_state = ?, updated_at = ? WHERE org_id = ? AND service_id = ? AND environment_id = ? AND enabled = 1`,
+		alert_state = ?, updated_at = ?, key_version = ? WHERE org_id = ? AND service_id = ? AND environment_id = ? AND enabled = 1`,
 		c.Status, c.StatusDetail, c.NodeID, c.ContainerID, c.Timeline, c.ArchivedLSN, c.ServerLSN, c.LagBytes, ts(c.RecoverableUntil),
-		c.SlotWALStatus, c.StorageBytes, ts(c.ReportedAt), c.AlertState, ts(c.UpdatedAt), s.org, c.ServiceID, c.EnvironmentID)
+		c.SlotWALStatus, c.StorageBytes, ts(c.ReportedAt), c.AlertState, ts(c.UpdatedAt), c.KeyVersion, s.org, c.ServiceID, c.EnvironmentID)
 	if err != nil {
 		return false, mapErr(err, "pitr status")
 	}
@@ -97,13 +97,13 @@ func (s *orgStore) FinishPitrStop(ctx context.Context, serviceID, environmentID 
 }
 
 const pitrBaseCols = `id, org_id, service_id, environment_id, status, trigger, object_key, meta_key, size_bytes, start_lsn, end_lsn, timeline,
-	server_version, started_at, finished_at, error, created_by`
+	server_version, encryption, key_version, started_at, finished_at, error, created_by`
 
 func scanPitrBase(sc scanner) (*store.PitrBase, error) {
 	var b store.PitrBase
 	var started, fin int64
 	if err := sc.Scan(&b.ID, &b.OrgID, &b.ServiceID, &b.EnvironmentID, &b.Status, &b.Trigger, &b.ObjectKey, &b.MetaKey, &b.SizeBytes,
-		&b.StartLSN, &b.EndLSN, &b.Timeline, &b.ServerVersion, &started, &fin, &b.Error, &b.CreatedBy); err != nil {
+		&b.StartLSN, &b.EndLSN, &b.Timeline, &b.ServerVersion, &b.Encryption, &b.KeyVersion, &started, &fin, &b.Error, &b.CreatedBy); err != nil {
 		return nil, err
 	}
 	b.StartedAt, b.FinishedAt = fromTS(started), fromTS(fin)
@@ -125,17 +125,17 @@ func (s *orgStore) CreatePitrBase(ctx context.Context, b *store.PitrBase) error 
 		if err := x.checkServiceEnv(ctx, b.ServiceID, b.EnvironmentID, "pitr base"); err != nil {
 			return err
 		}
-		_, err := x.d.q.ExecContext(ctx, `INSERT INTO database_pitr_bases(`+pitrBaseCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err := x.d.q.ExecContext(ctx, `INSERT INTO database_pitr_bases(`+pitrBaseCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			b.ID, x.org, b.ServiceID, b.EnvironmentID, b.Status, b.Trigger, b.ObjectKey, b.MetaKey, b.SizeBytes, b.StartLSN, b.EndLSN,
-			b.Timeline, b.ServerVersion, ts(b.StartedAt), ts(b.FinishedAt), b.Error, b.CreatedBy)
+			b.Timeline, b.ServerVersion, b.Encryption, b.KeyVersion, ts(b.StartedAt), ts(b.FinishedAt), b.Error, b.CreatedBy)
 		return mapErr(err, "pitr base")
 	})
 }
 
 func (s *orgStore) UpdatePitrBase(ctx context.Context, b *store.PitrBase) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE database_pitr_bases SET status = ?, object_key = ?, meta_key = ?, size_bytes = ?, start_lsn = ?,
-		end_lsn = ?, timeline = ?, server_version = ?, finished_at = ?, error = ? WHERE org_id = ? AND id = ?`,
-		b.Status, b.ObjectKey, b.MetaKey, b.SizeBytes, b.StartLSN, b.EndLSN, b.Timeline, b.ServerVersion, ts(b.FinishedAt), b.Error, s.org, b.ID)
+		end_lsn = ?, timeline = ?, server_version = ?, encryption = ?, key_version = ?, finished_at = ?, error = ? WHERE org_id = ? AND id = ?`,
+		b.Status, b.ObjectKey, b.MetaKey, b.SizeBytes, b.StartLSN, b.EndLSN, b.Timeline, b.ServerVersion, b.Encryption, b.KeyVersion, ts(b.FinishedAt), b.Error, s.org, b.ID)
 	return affected(res, err, "pitr base")
 }
 

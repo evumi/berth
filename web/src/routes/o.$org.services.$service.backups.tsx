@@ -1,12 +1,19 @@
 import * as React from 'react'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArchiveRestore, CalendarClock, ChevronDown, DatabaseBackup, HardDriveUpload } from 'lucide-react'
+import { ArchiveRestore, CalendarClock, ChevronDown, DatabaseBackup, Download, HardDriveUpload, Lock, LockOpen, RotateCcw } from 'lucide-react'
 import { BackupSchedulePicker, ScheduleActions } from '@/components/backup-schedule'
+import {
+  BackupDownloadDialog,
+  DatabaseRestoreDialog,
+  VolumeBackupSettingsCard,
+  VolumeRestoreDialog,
+  parseVolumeManifest,
+} from '@/components/backup-actions'
 import { clean, defaultSchedule, describeSchedule, sameSchedule } from '@/lib/backup-schedule'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Backup, BackupSchedule, BackupStatus, DatabaseKind, DatabaseView } from '@/lib/types'
+import type { Backup, BackupSchedule, BackupScheduleView, BackupStatus, DatabaseKind, DatabaseView, ServiceBackupSettings } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
@@ -16,7 +23,7 @@ import { RestoreSteps } from '@/components/backups'
 import { DatabaseStorageCard } from '@/components/database-storage'
 import { DatabasePitrCard } from '@/components/database-pitr'
 import { envLabel } from '@/components/preview'
-import { StatusPill, type StatusTone } from '@/components/ui/badge'
+import { Badge, StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
@@ -35,23 +42,39 @@ const tone: Record<BackupStatus, StatusTone> = {
   expired: 'idle',
 }
 
-/** The stored schedule; views from before backup_schedule existed map the legacy hour. */
-function storedSchedule(v: DatabaseView | undefined): BackupSchedule {
-  if (v?.backup_schedule) {
-    const { next_runs: _n, default_timezone: _d, ...s } = v.backup_schedule
+function toSchedule(v: BackupScheduleView | undefined, legacyHour: number | undefined): BackupSchedule {
+  if (v) {
+    const { next_runs: _n, default_timezone: _d, ...s } = v
     return { ...s, retention: s.retention ?? {} }
   }
-  const h = v?.backup_hour ?? -1
+  const h = legacyHour ?? -1
   return { ...defaultSchedule(h >= 0), hour: h >= 0 ? h : 3, timezone: 'UTC' }
 }
 
+/** The stored schedule from either backup-settings (works for both DB and volume services) or legacy database links. */
+function storedSchedule(settings: ServiceBackupSettings | undefined, dbView: DatabaseView | undefined): BackupSchedule {
+  if (settings?.schedule) return toSchedule(settings.schedule, settings.schedule_hour)
+  return toSchedule(dbView?.backup_schedule, dbView?.backup_hour)
+}
+
 function BackupFile({ backup }: { backup: Backup }) {
+  const t = useT()
+  const manifest = React.useMemo(() => parseVolumeManifest(backup), [backup])
   return (
     <div className="min-w-0 max-w-[28rem]">
       {backup.object_key && (
         <div className="flex min-w-0 items-start gap-1">
           <Mono className="min-w-0 break-all text-xs text-subtitle sm:truncate">{backup.object_key}</Mono>
           <CopyButton value={backup.object_key} className="shrink-0" />
+        </div>
+      )}
+      {manifest && (
+        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-description">
+          <span>{t.backups.volumeCount(manifest.volumes.length)}</span>
+          <span>·</span>
+          <span className="font-mono">{manifest.consistency_mode}</span>
+          <span>·</span>
+          <span>{manifest.volumes.map((v) => v.name).join(', ')}</span>
         </div>
       )}
       {backup.error && <p className="mt-0.5 text-xs text-danger-fg [overflow-wrap:anywhere]">{backup.error}</p>}
@@ -66,11 +89,19 @@ function BackupsTab() {
   const qc = useQueryClient()
   const role = useOrgRole(org)
   const canWrite = can(role, 'member')
+  const isOwner = can(role, 'owner')
   const isDb = svc.source.type === 'database'
+  const hasVolumes = (svc.volumes?.length ?? 0) > 0 && !svc.owner_service_id
+  const isBackupable = isDb || hasVolumes
+
   const target = useQuery(q.backupTarget(org))
-  const backups = useQuery({ ...q.backups(org, svc.id), enabled: isDb })
+  const backups = useQuery({ ...q.backups(org, svc.id), enabled: isBackupable })
+  const settings = useQuery({ ...q.backupSettings(org, svc.id, env.id), enabled: isBackupable })
   const links = useQuery({ ...q.links(org, svc.id), enabled: isDb })
+
   const [restoreOpen, setRestoreOpen] = React.useState(false)
+  const [downloadTarget, setDownloadTarget] = React.useState<Backup | null>(null)
+  const [restoreTarget, setRestoreTarget] = React.useState<Backup | null>(null)
 
   const run = useMutation({
     mutationFn: () => api.runBackup(org, svc.id, env.id),
@@ -83,13 +114,16 @@ function BackupsTab() {
     },
     onError: (e) => toastError(t, e),
   })
-  const stored = React.useMemo(() => storedSchedule(links.data), [links.data])
+
+  const stored = React.useMemo(() => storedSchedule(settings.data, links.data), [settings.data, links.data])
   const [draft, setDraft] = React.useState<BackupSchedule>(stored)
   React.useEffect(() => setDraft(stored), [stored])
+
   const schedule = useMutation({
     mutationFn: (s: BackupSchedule) => api.putBackupSchedule(org, svc.id, clean(s)),
     onSuccess: (r) => {
       qc.setQueryData(qk.links(org, svc.id), (old: typeof links.data) => (old ? { ...old, backup_hour: r.hour, backup_schedule: r.schedule } : old))
+      qc.setQueryData(qk.backupSettings(org, svc.id, env.id), (old: typeof settings.data) => (old ? { ...old, schedule_hour: r.hour, schedule: r.schedule } : old))
       toast(r.schedule.enabled ? t.backups.sched.saved(describeSchedule(t, lang, r.schedule, r.schedule.timezone)) : t.backups.scheduleOff)
     },
     onError: (e) => toastError(t, e),
@@ -99,9 +133,25 @@ function BackupsTab() {
     () => [
       col.accessor('status', {
         header: t.backups.columns.status,
-        cell: (c) => (
-          <StatusPill tone={tone[c.getValue()]}>{t.backups.status[c.getValue()]}</StatusPill>
-        ),
+        cell: (c) => {
+          const b = c.row.original
+          return (
+            <div className="flex flex-col items-start gap-1">
+              <StatusPill tone={tone[c.getValue()]}>{t.backups.status[c.getValue()]}</StatusPill>
+              {b.encryption ? (
+                <Badge tone="ok" className="gap-1">
+                  <Lock className="size-3" />
+                  {t.backups.encryptedBadge(b.key_version)}
+                </Badge>
+              ) : (
+                <Badge tone="neutral" className="gap-1">
+                  <LockOpen className="size-3" />
+                  {t.backups.unencryptedBadge}
+                </Badge>
+              )}
+            </div>
+          )
+        },
       }),
       col.accessor('at', {
         header: t.backups.columns.time,
@@ -126,15 +176,38 @@ function BackupsTab() {
         header: t.backups.columns.object,
         cell: (c) => <BackupFile backup={c.row.original} />,
       }),
+      col.display({
+        id: 'actions',
+        header: t.backups.columns.actions,
+        cell: (c) => {
+          const b = c.row.original
+          if (!isOwner || b.status !== 'succeeded') return null
+          return (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <Button size="sm" variant="secondary" onClick={() => setRestoreTarget(b)}>
+                <RotateCcw className="size-3.5" />
+                {t.backups.actions.restore}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setDownloadTarget(b)}>
+                <Download className="size-3.5" />
+                {t.backups.actions.download}
+              </Button>
+            </div>
+          )
+        },
+      }),
     ],
-    [t, lang],
+    [t, lang, isOwner],
   )
 
-  if (!isDb) return <EmptyState icon={DatabaseBackup} title={t.db.notDatabase} />
+  if (!isBackupable) return <EmptyState icon={DatabaseBackup} title={t.backups.notBackupable} />
   if (backups.isError) return <ErrorState error={backups.error} onRetry={() => backups.refetch()} />
+  if (settings.isError) return <ErrorState error={settings.error} onRetry={() => settings.refetch()} />
 
   const noTarget = target.isSuccess && !target.data
   const running = backups.data?.items.some((b) => b.status === 'running')
+  const savedSched = settings.data?.schedule ?? links.data?.backup_schedule
+  const availableNodes = settings.data?.available_nodes ?? []
 
   return (
     <div className="flex flex-col gap-6">
@@ -154,12 +227,22 @@ function BackupsTab() {
         </Callout>
       )}
 
+      {!isDb && settings.data && (
+        <VolumeBackupSettingsCard
+          org={org}
+          service={svc.id}
+          environment={env.id}
+          settings={settings.data}
+          canWrite={canWrite}
+        />
+      )}
+
       <Card>
         <CardHeader
           className="pt-5"
           icon={<DatabaseBackup />}
           title={t.backups.title}
-          description={t.backups.subtitle(envLabel(t, env))}
+          description={isDb ? t.backups.subtitle(envLabel(t, env)) : t.backups.volumeSubtitle(envLabel(t, env))}
           actions={
             canWrite && (
               <Button variant="primary" loading={run.isPending} disabled={noTarget || running} onClick={() => run.mutate()}>
@@ -181,42 +264,78 @@ function BackupsTab() {
             org={org}
             value={draft}
             onChange={setDraft}
-            disabled={!canWrite || links.isPending || schedule.isPending}
-            saved={links.data?.backup_schedule}
+            disabled={!canWrite || settings.isPending || schedule.isPending}
+            saved={savedSched}
             targetRetentionDays={target.data?.retention_days}
           />
           <ScheduleActions dirty={canWrite && !sameSchedule(draft, stored)} saving={schedule.isPending} onSave={() => schedule.mutate(draft)} onReset={() => setDraft(stored)} />
         </section>
         {backups.isPending ? (
-          <TableSkeleton rows={3} cols={4} />
+          <TableSkeleton rows={3} cols={5} />
         ) : backups.data.items.length === 0 ? (
           <p className="px-5 py-12 text-center font-desc text-base text-description">{t.backups.empty}</p>
         ) : (
-          <DataTable className="max-sm:[&_table]:table-fixed" columns={columns} data={backups.data.items} getRowId={(b) => b.id} meta={{ status: { className: 'max-sm:w-28' }, size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }} />
+          <DataTable
+            className="max-sm:[&_table]:table-fixed"
+            columns={columns}
+            data={backups.data.items}
+            getRowId={(b) => b.id}
+            meta={{ status: { className: 'max-sm:w-28' }, size_bytes: { hideOnMobile: true }, object_key: { hideOnMobile: true } }}
+          />
         )}
       </Card>
 
-      {svc.source.database_kind === 'postgres' && (
-        <DatabasePitrCard org={org} service={svc.id} serviceName={svc.name} environment={env.id} canWrite={canWrite} isOwner={can(role, 'owner')} />
+      {isDb && svc.source.database_kind === 'postgres' && (
+        <DatabasePitrCard org={org} service={svc.id} serviceName={svc.name} environment={env.id} canWrite={canWrite} isOwner={isOwner} />
       )}
 
-      <DatabaseStorageCard org={org} service={svc.id} environment={env.id} canWrite={canWrite} />
+      {isDb && <DatabaseStorageCard org={org} service={svc.id} environment={env.id} canWrite={canWrite} />}
 
-      <Collapsible open={restoreOpen} onOpenChange={setRestoreOpen} className="rounded-lg bg-surface-medium shadow-xs">
-        <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-5 py-4 text-left transition-colors hover:bg-fill-weak">
-          <span className="flex items-center gap-2.5">
-            <ArchiveRestore className="size-4 shrink-0 text-description" />
-            <span>
-              <span className="block text-md font-medium text-title">{t.backups.restoreTitle}</span>
-              <span className="block font-desc text-sm text-description">{t.backups.restoreSubtitle}</span>
+      {isDb && (
+        <Collapsible open={restoreOpen} onOpenChange={setRestoreOpen} className="rounded-lg bg-surface-medium shadow-xs">
+          <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-5 py-4 text-left transition-colors hover:bg-fill-weak">
+            <span className="flex items-center gap-2.5">
+              <ArchiveRestore className="size-4 shrink-0 text-description" />
+              <span>
+                <span className="block text-md font-medium text-title">{t.backups.restoreTitle}</span>
+                <span className="block font-desc text-sm text-description">{t.backups.restoreSubtitle}</span>
+              </span>
             </span>
-          </span>
-          <ChevronDown className={cn('size-4 text-description transition-transform duration-200', restoreOpen && 'rotate-180')} />
-        </CollapsibleTrigger>
-        <CollapsibleContent className="border-t border-border-light py-5">
-          <RestoreSteps kind={(svc.source.database_kind ?? 'postgres') as DatabaseKind} />
-        </CollapsibleContent>
-      </Collapsible>
+            <ChevronDown className={cn('size-4 text-description transition-transform duration-200', restoreOpen && 'rotate-180')} />
+          </CollapsibleTrigger>
+          <CollapsibleContent className="border-t border-border-light py-5">
+            <RestoreSteps kind={(svc.source.database_kind ?? 'postgres') as DatabaseKind} />
+          </CollapsibleContent>
+        </Collapsible>
+      )}
+
+      <BackupDownloadDialog
+        open={!!downloadTarget}
+        onOpenChange={(v) => { if (!v) setDownloadTarget(null) }}
+        org={org}
+        service={svc.id}
+        backup={downloadTarget}
+      />
+
+      {isDb ? (
+        <DatabaseRestoreDialog
+          open={!!restoreTarget}
+          onOpenChange={(v) => { if (!v) setRestoreTarget(null) }}
+          org={org}
+          svc={svc}
+          backup={restoreTarget}
+          nodes={availableNodes}
+        />
+      ) : (
+        <VolumeRestoreDialog
+          open={!!restoreTarget}
+          onOpenChange={(v) => { if (!v) setRestoreTarget(null) }}
+          org={org}
+          svc={svc}
+          backup={restoreTarget}
+          nodes={availableNodes}
+        />
+      )}
     </div>
   )
 }

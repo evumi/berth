@@ -1465,15 +1465,38 @@ export interface ExternalAccessResult {
 }
 
 export type BackupStatus = 'running' | 'succeeded' | 'failed' | 'expired'
+export type BackupConsistencyMode = 'online' | 'quiesce'
+
+export interface VolumeBackupItem {
+  name: string
+  mount_path?: string
+  volume_name?: string
+  object_key: string
+  size_bytes: number
+  sha256: string
+}
+
+export interface VolumeBackupManifest {
+  consistency_mode: BackupConsistencyMode | string
+  exclude_globs?: string[]
+  generation: number
+  node_id: string
+  volumes: VolumeBackupItem[]
+}
 
 export interface Backup {
   id: string
   service_id: string
   environment_id: string
+  backup_type?: 'logical' | 'volume' | string
   status: BackupStatus
   trigger: 'manual' | 'scheduled' | string
   object_key: string
   size_bytes: number
+  encryption?: string
+  key_version?: number
+  sha256?: string
+  manifest_json?: string
   error?: string
   created_by?: string
   at: string
@@ -1489,6 +1512,9 @@ export interface BackupTarget {
   secret_key_last4: string
   retention_days: number
   updated_at: string
+  encryption_enabled?: boolean
+  encryption_key_version?: number
+  encryption_key_updated_at?: string
 }
 
 export interface BackupTargetInput {
@@ -1500,6 +1526,84 @@ export interface BackupTargetInput {
   /** Write-only; omit to keep the stored one. */
   secret_key?: string
   retention_days?: number
+  /** Write-only (>=16 chars); omit to keep the active encryption key. */
+  encryption_passphrase?: string
+}
+
+export interface BackupNodeOption {
+  id: string
+  name: string
+  region?: string
+}
+
+export interface ServiceBackupSettings {
+  service_id: string
+  environment_id: string
+  backup_type: 'logical' | 'volume' | string
+  consistency_mode: BackupConsistencyMode
+  exclude_globs: string[]
+  volume_generation: number
+  volume_node_id?: string
+  volumes: Volume[]
+  schedule_hour: number
+  schedule: BackupScheduleView
+  target_configured: boolean
+  encryption_enabled: boolean
+  encryption_key_version?: number
+  available_nodes: BackupNodeOption[]
+}
+
+export interface ServiceBackupSettingsInput {
+  consistency_mode: BackupConsistencyMode
+  exclude_globs: string[]
+}
+
+export interface BackupRestore {
+  id: string
+  backup_id: string
+  source_service_id: string
+  source_environment_id: string
+  target_service_id?: string
+  target_environment_id?: string
+  target_node_id?: string
+  kind: 'database' | 'volume_in_place' | 'volume_clone' | string
+  status: 'preparing' | 'deploying' | 'restoring' | 'switching' | 'succeeded' | 'failed' | string
+  previous_generation?: number
+  new_generation?: number
+  restored_bytes?: number
+  error?: string
+  created_by?: string
+  created_at: string
+  updated_at: string
+  finished_at?: string
+}
+
+export interface BackupRestoreInput {
+  name?: string
+  version?: string
+  confirm?: string
+  mode?: 'in_place' | 'clone'
+  new_service_name?: string
+  target_node_id?: string
+}
+
+export interface BackupDownloadInput {
+  format: 'raw' | 'decrypted'
+  volume?: string
+}
+
+export interface BackupDownloadResponse {
+  format: 'raw' | 'decrypted'
+  url: string
+  token?: string
+  expires_at: string
+  filename: string
+  object_key: string
+  org_id: string
+  service_id: string
+  encrypted: boolean
+  key_version?: number
+  size_bytes: number
 }
 
 export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'honk' | 'email' | ChatChannelKind

@@ -956,6 +956,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	data.backups.SetPitrHooks(deploy.DockerVolumeName, orch.Kick, func(ctx context.Context, org string, svc *core.Service) error {
 		return quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}.CheckServices(ctx, db.Org(org), svc)
 	})
+	data.backups.SetVolumeHooks(deploy.DockerVolumeNameGen, orch)
 	cfgSync.D2 = d2Mgr
 	// Shared preview databases (ARCHITECTURE "Shared preview databases"): gateway entries ride
 	// on the config push of pull request previews.

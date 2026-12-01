@@ -5,10 +5,11 @@ import "fmt"
 // secretAnswers are commands whose whole answer is a credential. They stay with the CLI,
 // where the value goes to a terminal instead of a model (CLAUDE.md hard rule 3, issue #124).
 var secretAnswers = map[string]bool{
-	"variable reveal":     true,
-	"org-variable reveal": true,
-	"database reveal":     true,
-	"storage presign":     true,
+	"variable reveal":         true,
+	"org-variable reveal":     true,
+	"database reveal":         true,
+	"storage presign":         true,
+	"service backup-download": true,
 }
 
 // secretInputs are commands that take an access token, or share a route with one that does
@@ -16,9 +17,11 @@ var secretAnswers = map[string]bool{
 // MCP never runs them, so a token never sits in a model's context; the CLI reads it from a
 // hidden prompt, stdin or the environment.
 var secretInputs = map[string]bool{
-	"git connect": true,
-	"git rotate":  true,
-	"git rename":  true,
+	"git connect":               true,
+	"git rotate":                true,
+	"git rename":                true,
+	"org backup-target-set":     true,
+	"org backup-encryption-set": true,
 }
 
 // oneTimeCredentials are the answer keys of commands that also hand out a credential shown
@@ -77,6 +80,7 @@ var destructivePosts = map[string]bool{
 	"platform storage-cleanup":     true,
 	"update upgrade":               true,
 	"update agents":                true,
+	"service backup-restore":       true,
 }
 
 // isDestructive: reads never are; PUT, PATCH and DELETE replace or remove what is there; a

@@ -16,6 +16,7 @@ func (d *dispatcher) pitrCommand(ctx context.Context, msg *agentpb.PanelMessage)
 	switch c := msg.GetCmd().(type) {
 	case *agentpb.PanelMessage_PitrArchive:
 		req := c.PitrArchive
+		defer clearBackupEnc(req.GetEncryption())
 		red := pitrRedactor(req.GetDbEnv(), req.GetTarget())
 		st, err := d.pitr.Archive(ctx, req)
 		if err != nil {
@@ -24,6 +25,7 @@ func (d *dispatcher) pitrCommand(ctx context.Context, msg *agentpb.PanelMessage)
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PitrArchive{PitrArchive: st}}
 	case *agentpb.PanelMessage_PitrBaseBackup:
 		req := c.PitrBaseBackup
+		defer clearBackupEnc(req.GetEncryption())
 		red := pitrRedactor(req.GetDbEnv(), req.GetTarget())
 		res, err := d.pitr.BaseBackup(ctx, req)
 		if err != nil {
@@ -32,6 +34,12 @@ func (d *dispatcher) pitrCommand(ctx context.Context, msg *agentpb.PanelMessage)
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PitrBase{PitrBase: res}}
 	case *agentpb.PanelMessage_PitrRestorePrepare:
 		req := c.PitrRestorePrepare
+		defer func() {
+			clearBackupEnc(req.GetEncryption())
+			for _, dk := range req.GetDecryptionKeys() {
+				clearBackupEnc(dk)
+			}
+		}()
 		red := pitrRedactor(nil, req.GetTarget())
 		res, err := d.pitr.RestorePrepare(ctx, req)
 		if err != nil {
@@ -48,6 +56,13 @@ func (d *dispatcher) pitrCommand(ctx context.Context, msg *agentpb.PanelMessage)
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PitrRestore{PitrRestore: res}}
 	}
 	return &agentpb.CommandResult{Error: "unknown command"}
+}
+
+func clearBackupEnc(e *agentpb.BackupEncryption) {
+	if e != nil && len(e.Key) > 0 {
+		clear(e.Key)
+		e.Key = nil
+	}
 }
 
 func pitrRedactor(env map[string]string, t *agentpb.S3Target) *redact.Redactor {

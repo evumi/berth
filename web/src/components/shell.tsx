@@ -811,7 +811,7 @@ const ALL_TABS = [
   { to: '/o/$org/services/$service/data', key: 'data', db: true, member: true },
   { to: '/o/$org/services/$service/variables', key: 'variables' },
   { to: '/o/$org/services/$service/domains', key: 'domains', app: true },
-  { to: '/o/$org/services/$service/backups', key: 'backups', db: true },
+  { to: '/o/$org/services/$service/backups', key: 'backups', backupable: true },
   { to: '/o/$org/services/$service/metrics', key: 'metrics' },
   { to: '/o/$org/services/$service/settings', key: 'settings' },
 ] as const
@@ -839,9 +839,11 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const isDb = svc.source.type === 'database'
   const isWorker = svc.source.type === 'worker'
   const otelActive = serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled)
+  const hasVolumes = (svc.volumes?.length ?? 0) > 0 && !svc.owner_service_id
+  const isBackupable = isDb || hasVolumes
   return (
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
-      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
+      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('backupable' in tab) || isBackupable) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
         const Icon = TAB_ICONS[tab.key]
         if (tab.key === 'functions') {
           const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`

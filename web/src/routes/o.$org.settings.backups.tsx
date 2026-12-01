@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { ShieldCheck, ShieldOff } from 'lucide-react'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -42,6 +43,8 @@ function BackupTargetPage() {
   const target = useQuery(q.backupTarget(org))
   const [d, setD] = React.useState<Draft>(toDraft(null))
   const [removing, setRemoving] = React.useState(false)
+  const [passphrase, setPassphrase] = React.useState('')
+  const [passphraseConfirm, setPassphraseConfirm] = React.useState('')
   const loaded = target.data
   React.useEffect(() => {
     if (target.isSuccess) setD(toDraft(target.data))
@@ -79,6 +82,20 @@ function BackupTargetPage() {
     },
     onError: (e) => toastError(t, e),
   })
+  const rotateKey = useMutation({
+    mutationFn: () => api.setBackupEncryption(org, passphrase),
+    gcTime: 0,
+    onSuccess: (b) => {
+      qc.setQueryData(qk.backupTarget(org), b)
+      setPassphrase('')
+      setPassphraseConfirm('')
+      toast(t.backupTarget.encryptionSaved(b.encryption_key_version ?? 1))
+    },
+    onError: (e) => toastError(t, e),
+  })
+  const passTooShort = passphrase.length > 0 && passphrase.length < 16
+  const passMismatch = passphraseConfirm.length > 0 && passphrase !== passphraseConfirm
+  const passValid = !!loaded && passphrase.length >= 16 && passphrase === passphraseConfirm
   const set = (k: keyof Draft) => (e: React.ChangeEvent<HTMLInputElement>) => setD((x) => ({ ...x, [k]: e.target.value }))
   const fieldErr = (f: string) => (save.error instanceof ApiError && save.error.field === f ? errorText(t, save.error) : undefined)
   const valid = /^https?:\/\/[^\s/]+\/?$/.test(d.endpoint.trim()) && !!d.bucket.trim() && !!d.access_key.trim() && (!!loaded || !!d.secret_key)
@@ -161,6 +178,84 @@ function BackupTargetPage() {
                   {t.common.save}
                 </Button>
               </div>
+            </CardFooter>
+          )}
+        </Card>
+      </form>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (passValid) rotateKey.mutate()
+        }}
+      >
+        <Card>
+          <CardHeader
+            className="pt-5"
+            icon={loaded?.encryption_enabled ? <ShieldCheck /> : <ShieldOff />}
+            title={
+              <span className="inline-flex flex-wrap items-center gap-2">
+                {t.backupTarget.encryptionTitle}
+                {loaded?.encryption_enabled ? (
+                  <Badge tone="ok">{t.backupTarget.encryptionEnabled(loaded.encryption_key_version ?? 1)}</Badge>
+                ) : (
+                  <Badge tone="neutral">{t.backupTarget.encryptionDisabled}</Badge>
+                )}
+              </span>
+            }
+            description={t.backupTarget.encryptionSubtitle}
+          />
+          <CardBody className="grid gap-4 pb-5 pt-4 sm:grid-cols-2">
+            {!loaded && (
+              <Callout className="sm:col-span-2">{t.backupTarget.encryptionNeedsTarget}</Callout>
+            )}
+            {loaded?.encryption_enabled && (
+              <Callout className="sm:col-span-2">{t.backupTarget.encryptionRotateHint}</Callout>
+            )}
+            <Field
+              label={t.backupTarget.encryptionPassphrase}
+              htmlFor="bt-enc-pass"
+              hint={t.backupTarget.encryptionPassphraseHint}
+              error={passTooShort ? t.backupTarget.encryptionMinLen : undefined}
+            >
+              <Input
+                id="bt-enc-pass"
+                type="password"
+                {...secretInputProps}
+                disabled={!isOwner || !loaded || rotateKey.isPending}
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                placeholder="16+ characters"
+                className="font-mono"
+              />
+            </Field>
+            <Field
+              label={t.backupTarget.encryptionPassphraseConfirm}
+              htmlFor="bt-enc-pass-confirm"
+              error={passMismatch ? t.backupTarget.encryptionMismatch : undefined}
+            >
+              <Input
+                id="bt-enc-pass-confirm"
+                type="password"
+                {...secretInputProps}
+                disabled={!isOwner || !loaded || rotateKey.isPending}
+                value={passphraseConfirm}
+                onChange={(e) => setPassphraseConfirm(e.target.value)}
+                className="font-mono"
+              />
+            </Field>
+            <p className="font-mono text-xs text-description sm:col-span-2 [overflow-wrap:anywhere]">
+              {t.backupTarget.encryptionOfflineHint}
+            </p>
+          </CardBody>
+          {isOwner && (
+            <CardFooter className="min-h-14 justify-between py-3">
+              <span className="font-desc text-sm text-description">
+                {loaded?.encryption_key_updated_at ? t.backupTarget.encryptionUpdated(fmtDateTime(lang, loaded.encryption_key_updated_at)) : ''}
+              </span>
+              <Button type="submit" size="sm" variant="primary" disabled={!passValid} loading={rotateKey.isPending}>
+                {loaded?.encryption_enabled ? t.backupTarget.encryptionRotateAction : t.backupTarget.encryptionEnableAction}
+              </Button>
             </CardFooter>
           )}
         </Card>

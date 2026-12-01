@@ -66,6 +66,59 @@ func (o *orgStore) SetVolumeNode(ctx context.Context, serviceID, envID, nodeID s
 	return nil
 }
 
+func (o *orgStore) VolumeGeneration(ctx context.Context, serviceID, envID string) (int, error) {
+	defer o.lock()()
+	return o.s.volumeGens[o.org+"|"+serviceID+"|"+envID], nil
+}
+
+func (o *orgStore) SetVolumeGeneration(ctx context.Context, serviceID, envID string, gen int) error {
+	defer o.lock()()
+	if gen < 0 {
+		return fmt.Errorf("volume generation: %w", core.ErrInvalid)
+	}
+	svc, ok := o.s.services[serviceID]
+	env, ok2 := o.s.envs[envID]
+	if !ok || !ok2 || svc.OrgID != o.org || env.OrgID != o.org || env.ProjectID != svc.ProjectID {
+		return notFound("service", serviceID)
+	}
+	if o.s.volumeGens == nil {
+		o.s.volumeGens = map[string]int{}
+	}
+	if o.s.volumeMaxGens == nil {
+		o.s.volumeMaxGens = map[string]int{}
+	}
+	k := o.org + "|" + serviceID + "|" + envID
+	o.s.volumeGens[k] = gen
+	if gen > o.s.volumeMaxGens[k] {
+		o.s.volumeMaxGens[k] = gen
+	}
+	return nil
+}
+
+func (o *orgStore) AllocateVolumeGeneration(ctx context.Context, serviceID, envID string) (int, int, error) {
+	defer o.lock()()
+	svc, ok := o.s.services[serviceID]
+	env, ok2 := o.s.envs[envID]
+	if !ok || !ok2 || svc.OrgID != o.org || env.OrgID != o.org || env.ProjectID != svc.ProjectID {
+		return 0, 0, notFound("service", serviceID)
+	}
+	if o.s.volumeGens == nil {
+		o.s.volumeGens = map[string]int{}
+	}
+	if o.s.volumeMaxGens == nil {
+		o.s.volumeMaxGens = map[string]int{}
+	}
+	k := o.org + "|" + serviceID + "|" + envID
+	cur := o.s.volumeGens[k]
+	hi := o.s.volumeMaxGens[k]
+	if cur > hi {
+		hi = cur
+	}
+	next := hi + 1
+	o.s.volumeMaxGens[k] = next
+	return cur, next, nil
+}
+
 func (o *orgStore) DBMembers(ctx context.Context, serviceID, envID string) ([]core.DBMember, error) {
 	defer o.lock()()
 	svc, ok := o.s.services[serviceID]

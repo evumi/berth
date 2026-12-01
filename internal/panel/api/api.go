@@ -269,6 +269,10 @@ type server struct {
 	otelTestLimiter revealLimiter
 	// notifyTests throttles notification test sends (p2.go).
 	notifyTests revealLimiter
+	// backupDownloads throttles backup download requests per user and backup (backup_ext.go).
+	backupDownloads revealLimiter
+	// backupKeyRotations throttles Argon2id backup passphrase rotations per user and org (backup_ext.go, p2.go).
+	backupKeyRotations revealLimiter
 	// importTx counts imports holding their write transaction; tests assert no network I/O
 	// happens while it is non-zero (portable.go).
 	importTx atomic.Int32
@@ -352,6 +356,8 @@ func newServer(d Deps) *server {
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
 	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
+	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
+	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.deployHooks = revealLimiter{limit: deployHookPerHookPerMin, window: time.Minute}

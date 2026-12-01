@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"time"
 
@@ -134,4 +135,14 @@ func dockerVolumeName(orgID, serviceID, envID, name string) string {
 // database storage view measures it).
 func DockerVolumeName(orgID, serviceID, envID, name string) string {
 	return "berth-" + strings.ToLower(orgID) + "-" + strings.ToLower(serviceID) + "-" + strings.ToLower(envID) + "-" + name
+}
+
+// DockerVolumeNameGen returns the Docker volume name for a given Blue-Green volume generation.
+// Generation 0 preserves the legacy name without a suffix; generation N >= 1 appends "-g<N>".
+func DockerVolumeNameGen(orgID, serviceID, envID, name string, gen int) string {
+	base := DockerVolumeName(orgID, serviceID, envID, name)
+	if gen <= 0 {
+		return base
+	}
+	return base + "-g" + strconv.Itoa(gen)
 }

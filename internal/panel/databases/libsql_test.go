@@ -150,6 +150,16 @@ func TestLibSQLCreateLinkAndKeys(t *testing.T) {
 	if err != nil || claims["a"] != "ro" || claims["exp"] == nil || len(env) != 1 {
 		t.Fatalf("backup env %v claims %v err %v", env, claims, err)
 	}
+
+	// Restores get a short-lived read-write token with an expiry so /v2/pipeline replay succeeds.
+	renv, err := f.m.RestoreCredentials(ctx, f.os, db, f.prod.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rclaims, err := VerifyToken(vars(t, f.os, f.prod.ID, db.ID)["SQLD_AUTH_JWT_KEY"], renv["BERTH_DB_TOKEN"])
+	if err != nil || rclaims["a"] != "rw" || rclaims["exp"] == nil || len(renv) != 1 {
+		t.Fatalf("restore env %v claims %v err %v", renv, rclaims, err)
+	}
 }
 
 func TestLibSQLRepairAndPreviewProvisioning(t *testing.T) {

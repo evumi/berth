@@ -55,6 +55,7 @@ func (s *server) p2Routes(r chi.Router) {
 	s.dbImportRoutes(r)
 	r.Get("/services/{service}/storage", s.getDatabaseStorage)
 	r.With(member).Put("/services/{service}/storage", s.putDatabaseStorage)
+	s.backupExtRoutes(r)
 }
 
 // p2Error maps the P2 packages' validation errors to API errors with their messages.
@@ -805,7 +806,7 @@ func (s *server) deleteLink(w http.ResponseWriter, r *http.Request) {
 // ---------- backups ----------
 
 func (s *server) runBackup(w http.ResponseWriter, r *http.Request) {
-	svc, err := s.databaseService(r)
+	svc, err := s.backupableService(r)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -827,12 +828,12 @@ func (s *server) runBackup(w http.ResponseWriter, r *http.Request) {
 	b, err := s.d.P2.Backups.Run(r.Context(), os.OrgID(), svc.ID, backups.RunOptions{EnvironmentID: req.EnvironmentID, Trigger: "manual", By: s.user(r).ID})
 	if err != nil {
 		if errors.Is(err, core.ErrConflict) {
-			err = conflict("a backup of this database is already running")
+			err = conflict("a backup of this service is already running")
 		}
 		s.writeError(w, r, p2Error(err))
 		return
 	}
-	s.audit(r, os, "backup.run", "service:"+svc.ID, map[string]any{"backup_id": b.ID})
+	s.audit(r, os, "backup.run", "service:"+svc.ID, map[string]any{"backup_id": b.ID, "backup_type": b.BackupType})
 	writeJSON(w, http.StatusCreated, b)
 }
 
@@ -857,7 +858,7 @@ func (s *server) listBackups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) putBackupSchedule(w http.ResponseWriter, r *http.Request) {
-	svc, err := s.databaseService(r)
+	svc, err := s.backupableService(r)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -954,6 +955,7 @@ func prefixField(err error, prefix string) error {
 }
 
 func (s *server) putBackupTarget(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if s.d.P2.Backups == nil {
 		s.writeError(w, r, unavailable("backups"))
 		return
@@ -964,17 +966,32 @@ func (s *server) putBackupTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	os := s.org(r)
+	hasPass := req.EncryptionPassphrase != nil
+	if hasPass {
+		if ok, wait := s.backupKeyRotations.allowAll(s.now(), "user:"+s.user(r).ID, "org:"+os.OrgID()); !ok {
+			req.EncryptionPassphrase = nil
+			s.writeError(w, r, rateLimited(w, wait, "too many backup encryption key rotations; wait before retrying"))
+			return
+		}
+	}
 	t, err := s.d.P2.Backups.PutTarget(r.Context(), os.OrgID(), s.user(r).ID, req)
+	req.EncryptionPassphrase = nil
 	if err != nil {
 		s.writeError(w, r, p2Error(err))
 		return
 	}
+	v := s.backupTargetView(r, os, t)
 	s.audit(r, os, "backup_target.set", "org:"+os.OrgID(), map[string]any{"endpoint": t.Endpoint, "bucket": t.Bucket})
-	writeJSON(w, http.StatusOK, backups.ViewOf(t))
+	if hasPass {
+		s.audit(r, os, "backup_encryption.set", "org:"+os.OrgID(), map[string]any{"key_version": v.EncryptionKeyVersion})
+	}
+	writeJSON(w, http.StatusOK, v)
 }
 
 func (s *server) getBackupTarget(w http.ResponseWriter, r *http.Request) {
-	t, err := s.org(r).BackupTarget(r.Context())
+	w.Header().Set("Cache-Control", "no-store")
+	os := s.org(r)
+	t, err := os.BackupTarget(r.Context())
 	if err != nil {
 		if errors.Is(err, core.ErrNotFound) {
 			err = notFound("backup target")
@@ -982,7 +999,7 @@ func (s *server) getBackupTarget(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, backups.ViewOf(t))
+	writeJSON(w, http.StatusOK, s.backupTargetView(r, os, t))
 }
 
 func (s *server) deleteBackupTarget(w http.ResponseWriter, r *http.Request) {

@@ -60,15 +60,18 @@ func (s *orgStore) DeleteBackupTarget(ctx context.Context) error {
 
 // ---- backups ----
 
-const backupCols = `id, org_id, service_id, environment_id, status, trigger, object_key, size_bytes, error, created_by, created_at, finished_at`
+const backupCols = `id, org_id, service_id, environment_id, backup_type, status, trigger, object_key, size_bytes, encryption, key_version, sha256, manifest_json, error, created_by, created_at, finished_at`
 
 func scanBackup(sc scanner) (*store.Backup, error) {
 	var b store.Backup
 	var st string
 	var at, fin int64
-	if err := sc.Scan(&b.ID, &b.OrgID, &b.ServiceID, &b.EnvironmentID, &st, &b.Trigger, &b.ObjectKey, &b.SizeBytes, &b.Error,
-		&b.CreatedBy, &at, &fin); err != nil {
+	if err := sc.Scan(&b.ID, &b.OrgID, &b.ServiceID, &b.EnvironmentID, &b.BackupType, &st, &b.Trigger, &b.ObjectKey, &b.SizeBytes,
+		&b.Encryption, &b.KeyVersion, &b.SHA256, &b.ManifestJSON, &b.Error, &b.CreatedBy, &at, &fin); err != nil {
 		return nil, err
+	}
+	if b.BackupType == "" {
+		b.BackupType = store.BackupTypeLogical
 	}
 	b.Status, b.At, b.FinishedAt = store.BackupStatus(st), fromTS(at), fromTS(fin)
 	return &b, nil
@@ -83,6 +86,9 @@ func (s *orgStore) CreateBackup(ctx context.Context, b *store.Backup) error {
 	}
 	if b.Status == "" {
 		b.Status = store.BackupRunning
+	}
+	if b.BackupType == "" {
+		b.BackupType = store.BackupTypeLogical
 	}
 	b.OrgID = s.org
 	return s.tx(ctx, func(x *orgStore) error {
@@ -99,16 +105,16 @@ func (s *orgStore) CreateBackup(ctx context.Context, b *store.Backup) error {
 				return fmt.Errorf("backup: environment %s: %w", b.EnvironmentID, core.ErrNotFound)
 			}
 		}
-		_, err = x.d.q.ExecContext(ctx, `INSERT INTO backups(`+backupCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			b.ID, x.org, b.ServiceID, b.EnvironmentID, b.Status, b.Trigger, b.ObjectKey, b.SizeBytes, b.Error, b.CreatedBy,
-			ts(b.At), ts(b.FinishedAt))
+		_, err = x.d.q.ExecContext(ctx, `INSERT INTO backups(`+backupCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			b.ID, x.org, b.ServiceID, b.EnvironmentID, b.BackupType, b.Status, b.Trigger, b.ObjectKey, b.SizeBytes,
+			b.Encryption, b.KeyVersion, b.SHA256, b.ManifestJSON, b.Error, b.CreatedBy, ts(b.At), ts(b.FinishedAt))
 		return mapErr(err, "backup")
 	})
 }
 
 func (s *orgStore) UpdateBackup(ctx context.Context, b *store.Backup) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE backups SET status = ?, object_key = ?, size_bytes = ?, error = ?, finished_at = ?
-		WHERE org_id = ? AND id = ?`, b.Status, b.ObjectKey, b.SizeBytes, b.Error, ts(b.FinishedAt), s.org, b.ID)
+	res, err := s.d.q.ExecContext(ctx, `UPDATE backups SET status = ?, object_key = ?, size_bytes = ?, encryption = ?, key_version = ?, sha256 = ?, manifest_json = ?, error = ?, finished_at = ?
+		WHERE org_id = ? AND id = ?`, b.Status, b.ObjectKey, b.SizeBytes, b.Encryption, b.KeyVersion, b.SHA256, b.ManifestJSON, b.Error, ts(b.FinishedAt), s.org, b.ID)
 	return affected(res, err, "backup")
 }
 
@@ -181,6 +187,23 @@ func (s *systemStore) BackupSchedules(ctx context.Context) ([]store.BackupSchedu
 			return nil, err
 		}
 		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+func (s *systemStore) BackupsRunning(ctx context.Context) ([]store.Backup, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+backupCols+` FROM backups WHERE status = ? ORDER BY created_at, id`, store.BackupRunning)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.Backup
+	for rows.Next() {
+		b, err := scanBackup(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *b)
 	}
 	return out, rows.Err()
 }

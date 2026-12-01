@@ -424,6 +424,11 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			}}
 			vol := &volcopy.Runner{Docker: cli}
 			a.disp.volumes = &volumeRunner{runtime: vol}
+			// Share the volcopy runner so per-volume locks serialize node migrations,
+			// PITR prepares, Redis restores, and volume backups on the same volume.
+			if br, ok := a.disp.backup.(*backup.Runner); ok {
+				br.Volumes = vol
+			}
 			// Point-in-time recovery connects to the same storage endpoints backups do, under the
 			// same address policy.
 			pr := pitr.NewRunner(cli, vol, bkDial, a.log)
@@ -946,6 +951,9 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		VolumeTransfer:          a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		DatabaseImport:          a.disp.dbImport != nil && a.disp.volumes != nil,
 		DatabasePitr:            a.disp.pitr != nil && a.disp.volumes != nil,
+		BackupEncryption:        true,
+		BackupRestore:           a.disp.backup != nil,
+		VolumeBackup:            a.disp.backup != nil && a.disp.volumes != nil && a.disp.volumes.runtime != nil,
 		ContainerFiles:          supportsContainerFiles(a.rt),
 		ContainerHealthcheck:    supportsContainerFiles(a.rt), // the same real Docker runtimes
 		ExtraPorts:              supportsExtraPorts(a.rt),

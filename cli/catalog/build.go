@@ -109,6 +109,7 @@ var flagUsage = map[string]string{
 	"instance": "Instance ID", "volume": "Volume name", "exclusion": "WAF exclusion ID", "kind": "Script kind (request, webhook or deploy)",
 	"webhook": "Script webhook ID", "rule": "Alert rule ID", "monitor": "Uptime monitor ID", "drain": "Log drain ID", "import": "Database import ID",
 	"trace": "Trace ID (hex)", "destination": "OTel destination ID",
+	"backup": "Backup ID", "restore": "Restore ID",
 }
 
 // IDUsage is the help text of an ID parameter such as "org".

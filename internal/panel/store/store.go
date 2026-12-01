@@ -540,6 +540,16 @@ type OrgStore interface {
 	VolumeNode(ctx context.Context, serviceID, environmentID string) (string, error)
 	// SetVolumeNode records (replaces) that node; "" forgets it.
 	SetVolumeNode(ctx context.Context, serviceID, environmentID, nodeID string) error
+	// VolumeGeneration returns the active volume generation for (service, env); 0 is the
+	// original generation (berth-<org>-<svc>-<env>-<name>), N >= 1 appends -g<N>.
+	VolumeGeneration(ctx context.Context, serviceID, environmentID string) (int, error)
+	// SetVolumeGeneration records the active volume generation for (service, env).
+	// The monotonic max_generation floor never decreases on rollback.
+	SetVolumeGeneration(ctx context.Context, serviceID, environmentID string, gen int) error
+	// AllocateVolumeGeneration atomically reserves the next never-used volume generation
+	// (max(generation, max_generation) + 1) without changing the active generation, returning
+	// (currentActive, allocatedNext).
+	AllocateVolumeGeneration(ctx context.Context, serviceID, environmentID string) (current int, next int, err error)
 	// CreateServiceMigration records a migration. One service and environment has at most one
 	// moving migration: a second is core.ErrConflict. A service or environment of another org is
 	// core.ErrNotFound.

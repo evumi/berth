@@ -815,6 +815,7 @@ func TestCrossTenant(t *testing.T) {
 	addPitrCrossTenantCases(t, db, a, b, cases)
 	addCICrossTenantCases(t, db, a, b, cases)
 	addStatusPageCrossTenantCases(t, db, a, b, cases)
+	addBackupExtCrossTenantCases(t, db, a, b, cases)
 
 	iface := reflect.TypeFor[store.OrgStore]()
 	var missing []string

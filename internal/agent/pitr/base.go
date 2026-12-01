@@ -16,6 +16,8 @@ import (
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/backupcrypto"
 )
 
 // Exec is the part of the engine client a base backup needs (docker.ExecClient).
@@ -49,6 +51,8 @@ type BaseMeta struct {
 	Finished      string `json:"finished"`
 	SizeBytes     int64  `json:"size_bytes"`
 	Object        string `json:"object"`
+	Encryption    string `json:"encryption,omitempty"`
+	KeyVersion    uint32 `json:"key_version,omitempty"`
 }
 
 // baseArgv is pg_basebackup as a fixed argv: a tar on stdout, the WAL it needs inside it (so
@@ -131,10 +135,14 @@ func (t *tailBuf) Write(p []byte) (int, error) {
 }
 
 // BaseBackup runs pg_basebackup in the container and streams its tar, gzip-compressed, to
-// objectKey, then writes metaKey. The database password reaches the tool through the exec
-// environment (never argv); the container is checked to be a managed, running one by the
-// caller.
+// objectKey, then writes metaKey.
 func BaseBackup(ctx context.Context, cli Exec, containerID string, env map[string]string, objs Objects, objectKey, metaKey string, now func() time.Time) (*BaseResult, error) {
+	return BaseBackupEncrypted(ctx, cli, containerID, env, objs, objectKey, metaKey, nil, now)
+}
+
+// BaseBackupEncrypted runs pg_basebackup and streams its tar, gzip-compressed and optionally
+// BERTHBK1-encrypted, to objectKey, then writes metaKey.
+func BaseBackupEncrypted(ctx context.Context, cli Exec, containerID string, env map[string]string, objs Objects, objectKey, metaKey string, enc *EncConfig, now func() time.Time) (*BaseResult, error) {
 	if now == nil {
 		now = time.Now
 	}
@@ -156,7 +164,7 @@ func BaseBackup(ctx context.Context, cli Exec, containerID string, env map[strin
 	}
 	defer att.Close()
 
-	// stdout -> tar scanner (facts) and gzip -> object upload
+	// stdout -> tar scanner (facts) and gzip (-> optional BERTHBK1) -> object upload
 	upR, upW := io.Pipe()
 	scanR, scanW := io.Pipe()
 	upload := make(chan error, 1)
@@ -176,7 +184,23 @@ func BaseBackup(ctx context.Context, cli Exec, containerID string, env map[strin
 		scanErr <- err
 	}()
 	counter := &countWriter{w: upW}
-	gz := gzip.NewWriter(counter)
+	var payloadDst io.Writer = counter
+	var ew *backupcrypto.EncryptWriter
+	if enc != nil {
+		ew, err = backupcrypto.NewEncryptWriter(counter, enc.Key, enc.Meta, backupcrypto.Scope{
+			OrgID: enc.OrgID, ServiceID: enc.ServiceID, ObjectKey: objectKey,
+		})
+		if err != nil {
+			_ = scanW.Close()
+			<-scanned
+			<-scanErr
+			_ = upW.CloseWithError(err)
+			<-upload
+			return nil, err
+		}
+		payloadDst = ew
+	}
+	gz := gzip.NewWriter(payloadDst)
 	out := io.MultiWriter(gz, scanW)
 	stderr := &tailBuf{max: 64 << 10}
 	_, copyErr := stdcopy.StdCopy(out, stderr, att.Reader)
@@ -207,6 +231,11 @@ func BaseBackup(ctx context.Context, cli Exec, containerID string, env map[strin
 	if err := gz.Close(); err != nil {
 		return fail(err)
 	}
+	if ew != nil {
+		if err := ew.Close(); err != nil {
+			return fail(err)
+		}
+	}
 	_ = upW.Close()
 	if err := <-upload; err != nil {
 		_ = objs.Remove(context.WithoutCancel(ctx), objectKey)
@@ -229,8 +258,13 @@ func BaseBackup(ctx context.Context, cli Exec, containerID string, env map[strin
 		return nil, errors.New("pg_basebackup did not report where its WAL range starts")
 	}
 	if metaKey != "" {
-		meta, _ := json.Marshal(BaseMeta{StartLSN: res.StartLSN, EndLSN: res.EndLSN, Timeline: res.Timeline, ServerVersion: res.ServerVersion,
-			WALSegmentMB: res.WALSegmentMB, Started: res.Started.Format(time.RFC3339), Finished: res.Finished.Format(time.RFC3339), SizeBytes: res.Size, Object: objectKey})
+		bm := BaseMeta{StartLSN: res.StartLSN, EndLSN: res.EndLSN, Timeline: res.Timeline, ServerVersion: res.ServerVersion,
+			WALSegmentMB: res.WALSegmentMB, Started: res.Started.Format(time.RFC3339), Finished: res.Finished.Format(time.RFC3339), SizeBytes: res.Size, Object: objectKey}
+		if enc != nil {
+			bm.Encryption = backupcrypto.Algorithm
+			bm.KeyVersion = uint32(enc.Meta.KeyVersion)
+		}
+		meta, _ := json.Marshal(bm)
 		if err := objs.Put(ctx, metaKey, bytes.NewReader(meta), int64(len(meta))); err != nil {
 			return nil, fmt.Errorf("write the backup description: %w", err)
 		}

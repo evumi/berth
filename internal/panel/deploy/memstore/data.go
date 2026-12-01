@@ -13,22 +13,27 @@ import (
 
 // P2 tables, mirroring store/sqlite/data.go.
 type dataTables struct {
-	targets   map[string]*store.BackupTarget // org -> target
-	backups   map[string]*store.Backup
-	schedules map[string]*store.BackupSchedule  // service -> schedule
-	links     map[[2]string]*store.ServiceLink  // (database, service)
-	previewDB map[string]*store.PreviewDatabase // service id
-	sharedDB  map[string]*store.SharedDatabase  // service id
-	channels  map[string][]store.NotificationChannel
-	langs     map[string]string
-	messages  map[[3]string]store.NotificationMessage // (org, channel, ref)
+	targets        map[string]*store.BackupTarget // org -> target
+	backupKeys     map[string][]store.OrgBackupKey // org -> keys
+	backupSettings map[string]*store.ServiceBackupSettings // service -> settings
+	backupRestores map[string]*store.BackupRestore
+	backups        map[string]*store.Backup
+	schedules      map[string]*store.BackupSchedule  // service -> schedule
+	links          map[[2]string]*store.ServiceLink  // (database, service)
+	previewDB      map[string]*store.PreviewDatabase // service id
+	sharedDB       map[string]*store.SharedDatabase  // service id
+	channels       map[string][]store.NotificationChannel
+	langs          map[string]string
+	messages       map[[3]string]store.NotificationMessage // (org, channel, ref)
 }
 
 // tables must be called with the lock held.
 func (s *Store) tables() *dataTables {
 	if s.data == nil {
 		s.data = &dataTables{
-			targets: map[string]*store.BackupTarget{}, backups: map[string]*store.Backup{},
+			targets: map[string]*store.BackupTarget{}, backupKeys: map[string][]store.OrgBackupKey{},
+			backupSettings: map[string]*store.ServiceBackupSettings{}, backupRestores: map[string]*store.BackupRestore{},
+			backups: map[string]*store.Backup{},
 			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
 			previewDB: map[string]*store.PreviewDatabase{}, sharedDB: map[string]*store.SharedDatabase{},
 			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
@@ -101,6 +106,9 @@ func (o *orgStore) CreateBackup(ctx context.Context, b *store.Backup) error {
 	if b.Status == "" {
 		b.Status = store.BackupRunning
 	}
+	if b.BackupType == "" {
+		b.BackupType = store.BackupTypeLogical
+	}
 	b.OrgID = o.org
 	o.s.tables().backups[b.ID] = cp(b)
 	return nil
@@ -112,7 +120,8 @@ func (o *orgStore) UpdateBackup(ctx context.Context, b *store.Backup) error {
 	if !ok || x.OrgID != o.org {
 		return notFound("backup", b.ID)
 	}
-	x.Status, x.ObjectKey, x.SizeBytes, x.Error, x.FinishedAt = b.Status, b.ObjectKey, b.SizeBytes, b.Error, b.FinishedAt
+	x.Status, x.ObjectKey, x.SizeBytes, x.Encryption, x.KeyVersion, x.SHA256, x.ManifestJSON, x.Error, x.FinishedAt =
+		b.Status, b.ObjectKey, b.SizeBytes, b.Encryption, b.KeyVersion, b.SHA256, b.ManifestJSON, b.Error, b.FinishedAt
 	return nil
 }
 
@@ -181,6 +190,25 @@ func (y *system) BackupSchedules(ctx context.Context) ([]store.BackupSchedule, e
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].OrgID+out[i].ServiceID < out[j].OrgID+out[j].ServiceID })
+	return out, nil
+}
+
+func (y *system) BackupsRunning(ctx context.Context) ([]store.Backup, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []store.Backup
+	for _, b := range s.tables().backups {
+		if b.Status == store.BackupRunning {
+			out = append(out, *b)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].At.Equal(out[j].At) {
+			return out[i].At.Before(out[j].At)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 

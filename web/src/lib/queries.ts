@@ -113,6 +113,9 @@ export const qk = {
   sharedDatabases: (org: string, project: string) => ['org', org, 'shared-databases', project] as const,
   connection: (org: string, s: string, env: string) => ['org', org, 'service', s, 'connection', env] as const,
   backups: (org: string, s: string) => ['org', org, 'service', s, 'backups'] as const,
+  backupSettings: (org: string, s: string, env?: string) => ['org', org, 'service', s, 'backup-settings', env ?? ''] as const,
+  backupRestores: (org: string, s: string, bak: string) => ['org', org, 'service', s, 'backups', bak, 'restores'] as const,
+  backupRestore: (org: string, s: string, bak: string, rst: string) => ['org', org, 'service', s, 'backups', bak, 'restores', rst] as const,
   backupTarget: (org: string) => ['org', org, 'backup-target'] as const,
   pitr: (org: string, s: string, env?: string) => ['org', org, 'service', s, 'pitr', env ?? ''] as const,
   pitrRestore: (org: string, s: string, restore: string) => ['org', org, 'service', s, 'pitr-restore', restore] as const,
@@ -349,6 +352,18 @@ export const q = {
       queryFn: () => api.backups(org, s),
       // A running backup finishes in the background; follow it without a stream.
       refetchInterval: (query) => (query.state.data?.items.some((b) => b.status === 'running') ? 3_000 : false),
+    }),
+  backupSettings: (org: string, s: string, env?: string) =>
+    queryOptions({
+      queryKey: qk.backupSettings(org, s, env),
+      queryFn: () => api.serviceBackupSettings(org, s, env),
+      retry: false,
+    }),
+  backupRestore: (org: string, s: string, bak: string, rst: string) =>
+    queryOptions({
+      queryKey: qk.backupRestore(org, s, bak, rst),
+      queryFn: () => api.backupRestoreStatus(org, s, bak, rst),
+      refetchInterval: (query) => (query.state.data && ['succeeded', 'failed'].includes(query.state.data.status) ? false : 2_000),
     }),
   // 404 stays an error; the card renders nothing for pitr_unsupported (no retry: it never changes).
   pitr: (org: string, s: string, env?: string) =>

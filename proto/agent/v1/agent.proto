@@ -247,6 +247,12 @@ message Hello {
   // panel sends them no read standby, no keys and no read port, so their write port never
   // reaches a standby.
   bool s3_keys = 400;
+  // Understands BackupEncryption on RunBackup, PitrArchive, PitrBaseBackup and PitrRestorePrepare.
+  bool backup_encryption = 410;
+  // Understands RunRestore (direct S3-to-database restore for all 5 engines).
+  bool backup_restore = 411;
+  // Understands RunVolumeBackup and RunVolumeRestore (application volume backups & swaps).
+  bool volume_backup = 412;
 }
 
 message RunningJob {
@@ -487,6 +493,9 @@ message CommandResult {
     PitrArchiveStatus pitr_archive = 37;
     PitrBaseResult pitr_base = 38;
     PitrRestoreResult pitr_restore = 39;
+    RestoreResult restore = 70;
+    VolumeBackupResult volume_backup = 71;
+    VolumeRestoreResult volume_restore = 72;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -556,7 +565,38 @@ message HealthResult { bool healthy = 1; string detail = 2; }
 
 message ApplyRoutesResult { string version = 1; bool confirmed = 2; }
 
-message BackupResult { string object_key = 1; int64 size_bytes = 2; }
+message BackupResult {
+  string object_key = 1;
+  int64 size_bytes = 2;
+  string sha256 = 30;
+  string encryption = 31;
+  uint32 key_version = 32;
+}
+
+message RestoreResult {
+  int64 downloaded_bytes = 1;
+  int64 applied_bytes = 2;
+  string sha256 = 3;
+}
+
+message VolumeBackupItemResult {
+  string name = 1;
+  string object_key = 2;
+  int64 size_bytes = 3;
+  string sha256 = 4;
+}
+
+message VolumeBackupResult {
+  repeated VolumeBackupItemResult items = 1;
+  int64 total_size_bytes = 2;
+  string encryption = 3;
+  uint32 key_version = 4;
+}
+
+message VolumeRestoreResult {
+  int64 total_bytes = 1;
+  int32 volumes_restored = 2;
+}
 
 // ImportResult: bytes received from FetchImport (as staged, possibly compressed), bytes written
 // to the client's stdin after decompression, and the sha256 (hex) of the received bytes.
@@ -729,6 +769,10 @@ message PanelMessage {
     SetOtelPlugin otel_plugin = 67;
     SetOtelConfig otel_config = 68;
     OtelBatchAck otel_batch_ack = 69;
+    // One-click database restore, application volume backups, and volume restore.
+    RunRestore run_restore = 70;
+    RunVolumeBackup run_volume_backup = 71;
+    RunVolumeRestore run_volume_restore = 72;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1498,6 +1542,20 @@ message JoinMesh {
   repeated string tags = 3;
 }
 
+// BackupEncryption carries the per-service subkey derived from the org's backup KEK
+// (HKDF-SHA256) and the KDF metadata embedded in each object's BERTHBK1 header. Memory only;
+// never logged, cleared on exit.
+message BackupEncryption {
+  bytes key = 1;           // 32-byte per-service subkey
+  bytes org_salt = 2;      // 16-byte org Argon2id salt
+  uint32 kdf_mem_mib = 3;  // Argon2id memory in MiB
+  uint32 kdf_time = 4;     // Argon2id iterations
+  uint32 kdf_threads = 5;  // Argon2id threads
+  uint32 key_version = 6;  // org key version (>= 1)
+  string org_id = 7;       // AAD binding
+  string service_id = 8;   // AAD binding
+}
+
 // RunBackup dumps a database container through the Docker exec API (argv only) and streams the
 // dump to S3-compatible storage (libsql: sqld's GET /dump over the container's backend port, db_env
 // BERTH_DB_TOKEN). Credentials arrive here and are never logged (P2).
@@ -1506,7 +1564,55 @@ message RunBackup {
   string kind = 2;              // postgres | mysql | redis | mongodb | libsql
   map<string, string> db_env = 3; // credentials the dump tool needs (e.g. PGPASSWORD)
   S3Target target = 4;
-  string object_key = 5;        // <org>/<service>/<timestamp>.<ext>.gz
+  string object_key = 5;        // <org>/<service>/<env>/<timestamp>.<ext>.gz[.enc]
+  BackupEncryption encryption = 10; // optional; unset = legacy unencrypted
+}
+
+// RunRestore pulls a logical database backup directly from S3 (validated via netguard),
+// decrypts in-memory if encrypted, verifies sha256, decompresses, and restores into the new
+// database container (or, for redis/valkey, prepares a fresh volume with dump.rdb before start).
+message RunRestore {
+  string container_id = 1;        // running new DB container (postgres, mysql, mongodb, libsql)
+  string kind = 2;                // postgres | mysql | redis | mongodb | libsql
+  map<string, string> db_env = 3; // credentials of the new DB container
+  S3Target target = 4;
+  string object_key = 5;
+  string expected_sha256 = 6;     // optional hex sha256 of the .gz stream (pre-encryption)
+  BackupEncryption encryption = 7;
+  // redis/valkey only: fresh named volume to populate with dump.rdb before container start
+  string volume_name = 8;
+  map<string, string> volume_labels = 9;
+}
+
+message VolumeBackupEntry {
+  string name = 1;          // logical volume name (e.g. "data")
+  string docker_volume = 2; // engine volume name (e.g. "berth-org-svc-env-data" or "...-g1")
+  string object_key = 3;    // S3 object key for this volume
+}
+
+// RunVolumeBackup archives one or more named service volumes directly to S3.
+message RunVolumeBackup {
+  repeated VolumeBackupEntry volumes = 1;
+  string consistency_mode = 2;     // "online" | "quiesce"
+  repeated string exclude_globs = 3;
+  S3Target target = 4;
+  BackupEncryption encryption = 5; // optional
+}
+
+message VolumeRestoreEntry {
+  string name = 1;
+  string docker_volume = 2; // fresh target engine volume name (must not exist)
+  string object_key = 3;
+  string expected_sha256 = 4;
+}
+
+// RunVolumeRestore downloads, decrypts, verifies sha256, and extracts volumes from S3 into
+// brand-new engine volumes without stopping existing workloads.
+message RunVolumeRestore {
+  repeated VolumeRestoreEntry volumes = 1;
+  map<string, string> labels = 2;
+  S3Target target = 3;
+  BackupEncryption encryption = 4; // optional
 }
 
 // RunImport applies a dump to a database container through the Docker exec API (argv only,
@@ -2131,6 +2237,7 @@ message PitrArchive {
   string resume_lsn = 7;
   bool drop_slot = 8;              // stop only
   int32 partial_interval_seconds = 9; // 0: 60
+  BackupEncryption encryption = 20;   // optional; encrypts uploaded WAL segments and history
 }
 
 message PitrGap {
@@ -2167,6 +2274,7 @@ message PitrBaseBackup {
   S3Target target = 3;
   string object_key = 4;
   string meta_key = 5;
+  BackupEncryption encryption = 20; // optional; encrypts the base backup tar.gz stream
 }
 
 message PitrBaseResult {
@@ -2195,6 +2303,8 @@ message PitrRestorePrepare {
   // Directory of PG_VERSION inside the volume ("" = its root): PostgreSQL 18 images keep it
   // below the mount.
   string data_subdir = 7;
+  BackupEncryption encryption = 20;              // optional single decryption key
+  repeated BackupEncryption decryption_keys = 21; // all org key versions for rotated archives
 }
 
 message PitrRestoreResult {

@@ -62,6 +62,8 @@ type ArchiverConfig struct {
 	Scrub func(string) string
 	Log   *slog.Logger
 	Now   func() time.Time
+	// Encryption, when non-nil, encrypts uploaded WAL segments and timeline history files.
+	Encryption *EncConfig
 }
 
 // Gap is a stretch of WAL the archive does not have.
@@ -158,6 +160,7 @@ func (a *Archiver) Stop() {
 	}
 	cancel()
 	<-done
+	a.cfg.Encryption.Clear()
 	a.mu.Lock()
 	a.st.State = StateStopped
 	a.mu.Unlock()
@@ -735,9 +738,12 @@ func (a *Archiver) uploadHistory(ctx context.Context, rc *pgconn.PgConn, tli uin
 		return fmt.Errorf("TIMELINE_HISTORY: %w", orUnexpected(err))
 	}
 	key := a.cfg.Prefix + "wal/" + fmt.Sprintf("%08X", tli) + "/" + HistoryFileName(tli)
+	if a.cfg.Encryption != nil {
+		key += ".enc"
+	}
 	uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	return a.cfg.Objects.Put(uctx, key, strings.NewReader(rows[0][1]), int64(len(rows[0][1])))
+	return putRawEnc(uctx, a.cfg.Objects, key, a.cfg.Encryption, []byte(rows[0][1]))
 }
 
 func (a *Archiver) segKey(tli uint32, segno uint64, partial bool) string {
@@ -745,6 +751,9 @@ func (a *Archiver) segKey(tli uint32, segno uint64, partial bool) string {
 	suffix := ".gz"
 	if partial {
 		suffix = ".partial.gz"
+	}
+	if a.cfg.Encryption != nil {
+		suffix += ".enc"
 	}
 	return a.cfg.Prefix + "wal/" + fmt.Sprintf("%08X", tli) + "/" + name + suffix
 }
@@ -791,12 +800,17 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 	complete := func(segno uint64, data []byte) error {
 		uctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
-		n, err := putGzip(uctx, a.cfg.Objects, a.segKey(tli, segno, false), data)
+		n, err := putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, segno, false), a.cfg.Encryption, data)
 		if err != nil {
 			return fmt.Errorf("upload WAL segment: %w", err)
 		}
 		// The unfinished copy is superseded; a failed delete only leaves a small object.
-		_ = a.cfg.Objects.Remove(uctx, a.segKey(tli, segno, true))
+		// If encryption was enabled mid-segment, also clear the unencrypted partial copy.
+		partialKey := a.segKey(tli, segno, true)
+		_ = a.cfg.Objects.Remove(uctx, partialKey)
+		if plainPartial, hadEnc := strings.CutSuffix(partialKey, ".enc"); hadEnc {
+			_ = a.cfg.Objects.Remove(uctx, plainPartial)
+		}
 		a.archived(tli, SegLSN(segno+1, a.segSize), n)
 		return nil
 	}
@@ -825,7 +839,7 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 			lastPart = now
 			if segno, data, ok := seg.Partial(); ok && seg.Dirty() {
 				uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				n, err := putGzip(uctx, a.cfg.Objects, a.segKey(tli, segno, true), data)
+				n, err := putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, segno, true), a.cfg.Encryption, data)
 				cancel()
 				if err != nil {
 					return fmt.Errorf("upload partial WAL segment: %w", err)
@@ -910,7 +924,7 @@ func (a *Archiver) leg(ctx context.Context, rc, cc *pgconn.PgConn, tli uint32, s
 			// CopyDone and read the next timeline.
 			if segno, data, ok := seg.Partial(); ok && seg.Dirty() {
 				uctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-				n, err := putGzip(uctx, a.cfg.Objects, a.segKey(tli, segno, true), data)
+				n, err := putGzipEnc(uctx, a.cfg.Objects, a.segKey(tli, segno, true), a.cfg.Encryption, data)
 				cancel()
 				if err != nil {
 					return 0, 0, fmt.Errorf("upload partial WAL segment: %w", err)

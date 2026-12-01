@@ -156,6 +156,10 @@ func fingerprint(req *agentpb.PitrArchive) string {
 	for _, k := range keys {
 		fmt.Fprintf(h, "%s=%s\x00", k, req.GetDbEnv()[k])
 	}
+	if enc := req.GetEncryption(); enc != nil && len(enc.GetKey()) > 0 {
+		kh := sha256.Sum256(enc.GetKey())
+		fmt.Fprintf(h, "enc=%d:%x:%s:%s\x00", enc.GetKeyVersion(), kh, enc.GetOrgId(), enc.GetServiceId())
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -199,7 +203,7 @@ func (r *Runner) stopArchiver(ctx context.Context, req *agentpb.PitrArchive) (*a
 		if err != nil {
 			return nil, err
 		}
-		a := r.newArchiver(req, c, nil)
+		a := r.newArchiver(req, c, nil, nil)
 		if err := DropSlot(ctx, a); err != nil {
 			return nil, fmt.Errorf("drop the replication slot: %s", a.cfg.Scrub(err.Error()))
 		}
@@ -207,7 +211,7 @@ func (r *Runner) stopArchiver(ctx context.Context, req *agentpb.PitrArchive) (*a
 	return &agentpb.PitrArchiveStatus{State: StateStopped}, nil
 }
 
-func (r *Runner) newArchiver(req *agentpb.PitrArchive, c container.InspectResponse, objs Objects) *Archiver {
+func (r *Runner) newArchiver(req *agentpb.PitrArchive, c container.InspectResponse, objs Objects, enc *EncConfig) *Archiver {
 	env := req.GetDbEnv()
 	rl, _ := ParseLSN(req.GetResumeLsn())
 	cfg := ArchiverConfig{
@@ -234,6 +238,7 @@ func (r *Runner) newArchiver(req *agentpb.PitrArchive, c container.InspectRespon
 		HeartbeatEvery: 0,
 		Scrub:          r.scrubber(env, req.GetTarget()),
 		Log:            r.Log,
+		Encryption:     enc,
 	}
 	_ = c
 	return NewArchiver(cfg)
@@ -271,11 +276,16 @@ func (r *Runner) ensure(ctx context.Context, req *agentpb.PitrArchive) (*agentpb
 	if x != nil {
 		x.a.Stop()
 	}
+	enc, err := encConfigFromProto(req.GetEncryption())
+	if err != nil {
+		return nil, err
+	}
 	objs, err := r.objects(ctx, req.GetTarget())
 	if err != nil {
+		enc.Clear()
 		return nil, errors.New(scrub(err.Error()))
 	}
-	a := r.newArchiver(req, c, objs)
+	a := r.newArchiver(req, c, objs, enc)
 	a.Start(r.ctx)
 	r.mu.Lock()
 	r.archivers[id] = &running{a: a, fp: fp}
@@ -330,13 +340,18 @@ func (r *Runner) BaseBackup(ctx context.Context, req *agentpb.PitrBaseBackup) (*
 	if req.GetDbEnv()["PGUSER"] == "" || req.GetDbEnv()["PGPASSWORD"] == "" {
 		return nil, errors.New("database credentials required")
 	}
+	enc, err := encConfigFromProto(req.GetEncryption())
+	if err != nil {
+		return nil, err
+	}
+	defer enc.Clear()
 	objs, err := r.objects(ctx, req.GetTarget())
 	if err != nil {
 		return nil, errors.New(scrub(err.Error()))
 	}
 	ctx, cancel := context.WithTimeout(ctx, backup.MaxDuration)
 	defer cancel()
-	res, err := BaseBackup(ctx, r.Docker, req.GetContainerId(), req.GetDbEnv(), objs, req.GetObjectKey(), req.GetMetaKey(), nil)
+	res, err := BaseBackupEncrypted(ctx, r.Docker, req.GetContainerId(), req.GetDbEnv(), objs, req.GetObjectKey(), req.GetMetaKey(), enc, nil)
 	if err != nil {
 		return nil, errors.New(scrub(err.Error()))
 	}

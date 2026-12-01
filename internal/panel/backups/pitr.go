@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/backupcrypto"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/ids"
@@ -96,9 +97,10 @@ func (m *Manager) primaryInstance(ctx context.Context, os store.OrgStore, svc *c
 }
 
 // archiveMsg builds a PitrArchive command.
-func archiveMsg(op string, inst *core.Instance, cfg *store.PitrConfig, t *store.BackupTarget, secret string, dbEnv map[string]string, prefix string, drop bool) *agentpb.PanelMessage {
+func archiveMsg(op string, inst *core.Instance, cfg *store.PitrConfig, t *store.BackupTarget, secret string, dbEnv map[string]string, prefix string, drop bool, enc *agentpb.BackupEncryption) *agentpb.PanelMessage {
 	cmd := &agentpb.PitrArchive{Op: op, ContainerId: inst.ContainerID, DbEnv: dbEnv, Prefix: prefix, DropSlot: drop,
-		Target: &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret}}
+		Target:     &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret},
+		Encryption: enc}
 	if cfg != nil && cfg.ArchivedLSN != "" && cfg.Timeline > 0 {
 		cmd.ResumeTimeline, cmd.ResumeLsn = int32(cfg.Timeline), cfg.ArchivedLSN
 	}
@@ -197,9 +199,14 @@ func (m *Manager) PitrEnable(ctx context.Context, orgID, serviceID string, in Pi
 	}
 	prefix := pitrPrefix(t, orgID, svc.ID, env.ID)
 	vals := dbEnvValues(dbEnv, secret)
+	enc, err := m.encryptionForService(ctx, orgID, svc.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer clearEnc(enc)
 	// A restart of an earlier archive is not resumed: the new one starts from now, so the
 	// recoverable range begins with the first base backup.
-	res, err := m.sendPitr(ctx, inst.NodeID, archiveMsg("ensure", inst, nil, t, secret, dbEnv, prefix, false), vals)
+	res, err := m.sendPitr(ctx, inst.NodeID, archiveMsg("ensure", inst, nil, t, secret, dbEnv, prefix, false, enc), vals)
 	if err != nil {
 		return nil, pitrErr(CodePitrUnavailable, "the archiver could not be started: %s", err)
 	}
@@ -211,18 +218,18 @@ func (m *Manager) PitrEnable(ctx context.Context, orgID, serviceID string, in Pi
 			return nil, ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
-		if res, err = m.sendPitr(ctx, inst.NodeID, archiveMsg("status", inst, nil, t, secret, dbEnv, prefix, false), vals); err != nil {
+		if res, err = m.sendPitr(ctx, inst.NodeID, archiveMsg("status", inst, nil, t, secret, dbEnv, prefix, false, nil), vals); err != nil {
 			break
 		}
 		st = res.GetPitrArchive()
 	}
 	if st.GetLastError() != "" {
-		_, _ = m.sendPitr(ctx, inst.NodeID, archiveMsg("stop", inst, nil, t, secret, dbEnv, prefix, true), vals)
+		_, _ = m.sendPitr(ctx, inst.NodeID, archiveMsg("stop", inst, nil, t, secret, dbEnv, prefix, true, nil), vals)
 		return nil, pitrErr(CodePitrUnavailable, "the archiver could not start: %s", st.GetLastError())
 	}
 	now := m.cfg.Now().UTC()
 	c := &store.PitrConfig{ServiceID: svc.ID, EnvironmentID: env.ID, Enabled: true, WindowDays: in.WindowDays, Status: store.PitrStarting,
-		NodeID: inst.NodeID, ContainerID: inst.ContainerID, EnabledBy: in.By, EnabledAt: now, UpdatedAt: now}
+		NodeID: inst.NodeID, ContainerID: inst.ContainerID, KeyVersion: int(enc.GetKeyVersion()), EnabledBy: in.By, EnabledAt: now, UpdatedAt: now}
 	m.applyArchiveStatus(c, st, now)
 	if err := os.PutPitrConfig(ctx, c); err != nil {
 		return nil, err
@@ -291,7 +298,7 @@ func (m *Manager) stopArchiver(ctx context.Context, os store.OrgStore, svc *core
 		m.cfg.Log.Warn("stop the WAL archiver without dropping its slot: no database credentials", "org", os.OrgID(), "service", svc.ID)
 	}
 	inst := &core.Instance{NodeID: cfg.NodeID, ContainerID: cfg.ContainerID}
-	if _, err := m.sendPitr(ctx, cfg.NodeID, archiveMsg("stop", inst, nil, t, secret, dbEnv, pitrPrefix(t, os.OrgID(), svc.ID, env.ID), drop), dbEnvValues(dbEnv, secret)); err != nil {
+	if _, err := m.sendPitr(ctx, cfg.NodeID, archiveMsg("stop", inst, nil, t, secret, dbEnv, pitrPrefix(t, os.OrgID(), svc.ID, env.ID), drop, nil), dbEnvValues(dbEnv, secret)); err != nil {
 		m.cfg.Log.Warn("stop the WAL archiver", "org", os.OrgID(), "service", svc.ID, "err", err)
 		return err
 	}
@@ -417,27 +424,41 @@ func (m *Manager) pitrBase(ctx context.Context, orgID string, svc *core.Service,
 	if err != nil {
 		return nil, &InputError{Msg: "the database has no credentials in this environment"}
 	}
+	enc, err := m.encryptionForService(ctx, orgID, svc.ID)
+	if err != nil {
+		return nil, err
+	}
 	k := pitrKey(svc.ID, env.ID) + "|base"
 	m.mu.Lock()
 	if m.running[k] {
 		m.mu.Unlock()
+		clearEnc(enc)
 		return nil, fmt.Errorf("a base backup of this database is already running: %w", core.ErrConflict)
 	}
 	m.running[k] = true
 	m.mu.Unlock()
 	now := m.cfg.Now().UTC()
-	objKey, metaKey := baseKeys(pitrPrefix(t, orgID, svc.ID, env.ID), now)
+	objKey, metaKey := baseKeysFor(pitrPrefix(t, orgID, svc.ID, env.ID), now, enc != nil)
+	encAlg := ""
+	keyVer := 0
+	if enc != nil {
+		encAlg = backupcrypto.Algorithm
+		keyVer = int(enc.GetKeyVersion())
+	}
 	b := &store.PitrBase{ID: ids.New("pbk"), ServiceID: svc.ID, EnvironmentID: env.ID, Status: store.PitrBaseRunning, Trigger: trigger,
-		ObjectKey: objKey, MetaKey: metaKey, StartedAt: now, CreatedBy: by}
+		ObjectKey: objKey, MetaKey: metaKey, Encryption: encAlg, KeyVersion: keyVer, StartedAt: now, CreatedBy: by}
 	if err := os.CreatePitrBase(ctx, b); err != nil {
 		m.done(k)
+		clearEnc(enc)
 		return nil, err
 	}
 	cmd := &agentpb.PitrBaseBackup{ContainerId: inst.ContainerID, DbEnv: dbEnv, ObjectKey: objKey, MetaKey: metaKey,
-		Target: &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret}}
+		Target:     &agentpb.S3Target{Endpoint: t.Endpoint, Region: t.Region, Bucket: t.Bucket, AccessKey: t.AccessKey, SecretKey: secret},
+		Encryption: enc}
 	out := *b
 	m.wg.Go(func() {
 		defer m.done(k)
+		defer clearEnc(enc)
 		m.executeBase(orgID, svc, env, inst.NodeID, b, cmd, dbEnvValues(dbEnv, secret), t, secret)
 	})
 	return &out, nil
@@ -640,7 +661,12 @@ func (m *Manager) pitrDrive(ctx context.Context, c *store.PitrConfig) error {
 	}
 	prefix := pitrPrefix(t, c.OrgID, svc.ID, env.ID)
 	vals := dbEnvValues(dbEnv, secret)
-	res, err := m.sendPitr(ctx, inst.NodeID, archiveMsg("ensure", inst, c, t, secret, dbEnv, prefix, false), vals)
+	enc, err := m.encryptionForService(ctx, c.OrgID, svc.ID)
+	if err != nil {
+		return err
+	}
+	defer clearEnc(enc)
+	res, err := m.sendPitr(ctx, inst.NodeID, archiveMsg("ensure", inst, c, t, secret, dbEnv, prefix, false, enc), vals)
 	if err != nil {
 		c.Status, c.StatusDetail = store.PitrRetrying, err.Error()
 		c.UpdatedAt = now
@@ -651,7 +677,7 @@ func (m *Manager) pitrDrive(ctx context.Context, c *store.PitrConfig) error {
 	}
 	st := res.GetPitrArchive()
 	prevReport := c.ReportedAt
-	c.NodeID, c.ContainerID = inst.NodeID, inst.ContainerID
+	c.NodeID, c.ContainerID, c.KeyVersion = inst.NodeID, inst.ContainerID, int(enc.GetKeyVersion())
 	m.applyArchiveStatus(c, st, now)
 	c.UpdatedAt = now
 	newGap := false

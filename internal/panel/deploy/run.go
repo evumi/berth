@@ -72,6 +72,7 @@ type run struct {
 	// routed (draining, kept, or starting rows a crash left). A recreate stops them too.
 	leftovers []core.Instance
 	volPin    string          // node recorded as holding the volumes (store.VolumeNode)
+	volGen    int             // active Blue-Green volume generation (store.VolumeGeneration)
 	stopped   map[string]bool // old instance ids already stopped
 	prepared  map[string]bool // nodes with network (and image) ready
 	routed    bool
@@ -234,6 +235,13 @@ func (r *run) execute(ctx context.Context) error {
 		return errors.New("the environment no longer exists")
 	}
 	r.env = env
+	if len(svc.Volumes) > 0 {
+		gen, err := r.os.VolumeGeneration(ctx, svc.ID, env.ID)
+		if err != nil {
+			return fmt.Errorf("could not load the service's volume generation: %w", err)
+		}
+		r.volGen = gen
+	}
 	// The one place the replica count of this run is decided: an autoscaled service's previews
 	// run one copy (core.Service.ReplicasIn).
 	svc.Replicas = svc.ReplicasIn(env.Kind)
@@ -1113,7 +1121,7 @@ func (r *run) prepare(ctx context.Context, node core.Node) error {
 // last part. So two orgs or services that both call a volume "data" never share it, and a
 // preview never mounts production's volume (rule 7).
 func (r *run) volumeName(name string) string {
-	return dockerVolumeName(r.dep.OrgID, r.svc.ID, r.env.ID, name)
+	return DockerVolumeNameGen(r.dep.OrgID, r.svc.ID, r.env.ID, name, r.volGen)
 }
 
 // previewOfThisRepo reports whether the preview's pull request is on this service's

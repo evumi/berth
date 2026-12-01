@@ -1289,6 +1289,27 @@ func (m *Manager) BackupCredentials(ctx context.Context, os store.OrgStore, db *
 	return DumpEnv(db.Source.DatabaseKind, c), nil
 }
 
+// RestoreCredentials returns the restore client environment for the database in env.
+// For libSQL it mints a short-lived "rw" JWT (unlike BackupCredentials which stays strictly "ro");
+// for all other engines it delegates to BackupCredentials.
+func (m *Manager) RestoreCredentials(ctx context.Context, os store.OrgStore, db *core.Service, envID string) (map[string]string, error) {
+	if !IsDatabase(db) {
+		return nil, ErrNotDatabase
+	}
+	if db.Source.DatabaseKind != "libsql" {
+		return m.BackupCredentials(ctx, os, db, envID)
+	}
+	resolved, _, err := m.Secrets.Resolve(ctx, os, envID, db.ID)
+	if err != nil {
+		return nil, err
+	}
+	c, ok := CredentialsFromEnv(db.Source.DatabaseKind, resolved)
+	if !ok {
+		return nil, errors.New("the database has no credentials in this environment")
+	}
+	return m.libsqlRestoreEnv(ctx, os, db, envID, c)
+}
+
 // RestoreHint is the documented manual restore command per kind (restore is not automated).
 func RestoreHint(kind string) string {
 	switch kind {

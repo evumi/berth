@@ -48,6 +48,7 @@ type PitrConfig struct {
 	EnabledBy  string    `json:"enabled_by,omitempty"`
 	EnabledAt  time.Time `json:"enabled_at,omitzero"`
 	UpdatedAt  time.Time `json:"updated_at"`
+	KeyVersion int       `json:"key_version,omitempty"`
 }
 
 // PitrBase statuses.
@@ -73,6 +74,8 @@ type PitrBase struct {
 	EndLSN        string    `json:"end_lsn,omitempty"`
 	Timeline      int       `json:"timeline,omitempty"`
 	ServerVersion string    `json:"server_version,omitempty"`
+	Encryption    string    `json:"encryption,omitempty"`
+	KeyVersion    int       `json:"key_version,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
 	FinishedAt    time.Time `json:"finished_at,omitzero"`
 	Error         string    `json:"error,omitempty"`

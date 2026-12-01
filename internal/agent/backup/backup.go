@@ -16,6 +16,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +42,9 @@ import (
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/redact"
+	"github.com/evumi/berth/internal/agent/volcopy"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/backupcrypto"
 )
 
 // LabelInstance marks containers the agent manages; backups only run in those.
@@ -57,9 +61,21 @@ var (
 	keyRe   = regexp.MustCompile(`^[A-Za-z0-9!_.*'()/:+-]+$`) // length checked separately
 )
 
-// Runner runs backups against the local Docker daemon.
+// execDocker is the subset of the container engine client Runner uses for database
+// exec/inspect calls; *client.Client satisfies it.
+type execDocker interface {
+	Close() error
+	ContainerInspect(context.Context, string, client.ContainerInspectOptions) (client.ContainerInspectResult, error)
+	ExecCreate(context.Context, string, client.ExecCreateOptions) (client.ExecCreateResult, error)
+	ExecAttach(context.Context, string, client.ExecAttachOptions) (client.ExecAttachResult, error)
+	ExecInspect(context.Context, string, client.ExecInspectOptions) (client.ExecInspectResult, error)
+	ExecStart(context.Context, string, client.ExecStartOptions) (client.ExecStartResult, error)
+}
+
+// Runner runs backups, restores, and volume snapshots against the local container engine.
 type Runner struct {
-	cli *client.Client
+	cli     execDocker
+	Volumes *volcopy.Runner
 	// Dial limits the S3 endpoints the host connects to (the endpoint is tenant input). The
 	// zero value allows public addresses only.
 	Dial netguard.Policy
@@ -71,11 +87,17 @@ func New(ec engine.Config) (*Runner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("docker client: %w", err)
 	}
-	return &Runner{cli: cli}, nil
+	return &Runner{cli: cli, Volumes: &volcopy.Runner{Docker: cli}}, nil
 }
 
 // NewWithClient uses an existing Docker client.
-func NewWithClient(cli *client.Client) *Runner { return &Runner{cli: cli} }
+func NewWithClient(cli *client.Client) *Runner {
+	var vr *volcopy.Runner
+	if cli != nil {
+		vr = &volcopy.Runner{Docker: cli}
+	}
+	return &Runner{cli: cli, Volumes: vr}
+}
 
 // Close releases the Docker client.
 func (r *Runner) Close() error { return r.cli.Close() }
@@ -285,17 +307,47 @@ func (r *Runner) Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.Back
 		dumpURL = "http://" + addr + "/dump"
 	}
 
+	enc := req.GetEncryption()
+	var encKey []byte
+	if enc != nil && len(enc.GetKey()) > 0 {
+		encKey = slices.Clone(enc.GetKey())
+		defer clear(encKey)
+		if err := validateEncryptionProto(enc); err != nil {
+			return nil, err
+		}
+	}
+
 	pr, pw := io.Pipe()
 	upload := make(chan error, 1)
+	contentType := "application/gzip"
+	if len(encKey) > 0 {
+		contentType = "application/octet-stream"
+	}
 	go func() {
 		_, err := s3.PutObject(ctx, req.GetTarget().GetBucket(), req.GetObjectKey(), pr, -1, minio.PutObjectOptions{
-			ContentType: "application/gzip", PartSize: partSize,
+			ContentType: contentType, PartSize: partSize,
 		})
 		_ = pr.CloseWithError(err) // unblock the writer if the upload stops early
 		upload <- err
 	}()
 	counter := &countingWriter{w: pw}
-	gz := gzip.NewWriter(counter)
+	var payloadDst io.Writer = counter
+	var ew *backupcrypto.EncryptWriter
+	if len(encKey) > 0 {
+		ew, err = backupcrypto.NewEncryptWriter(counter, encKey, protoHeaderMeta(enc), backupcrypto.Scope{
+			OrgID:     enc.GetOrgId(),
+			ServiceID: enc.GetServiceId(),
+			ObjectKey: req.GetObjectKey(),
+		})
+		if err != nil {
+			_ = pw.CloseWithError(err)
+			<-upload
+			return nil, err
+		}
+		payloadDst = ew
+	}
+	sum := sha256.New()
+	gz := gzip.NewWriter(io.MultiWriter(payloadDst, sum))
 	if p.httpDump {
 		err = fetchDump(ctx, dumpURL, p.token, gz)
 	} else {
@@ -303,6 +355,9 @@ func (r *Runner) Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.Back
 	}
 	if err == nil {
 		err = gz.Close()
+	}
+	if err == nil && ew != nil {
+		err = ew.Close()
 	}
 	if err != nil {
 		// Closing the pipe with an error makes PutObject abort without completing an object.
@@ -315,7 +370,49 @@ func (r *Runner) Run(ctx context.Context, req *agentpb.RunBackup) (*agentpb.Back
 	if err := <-upload; err != nil {
 		return nil, scrub(fmt.Errorf("upload to %s: %w", req.GetTarget().GetBucket(), err))
 	}
-	return &agentpb.BackupResult{ObjectKey: req.GetObjectKey(), SizeBytes: counter.n}, nil
+	res := &agentpb.BackupResult{
+		ObjectKey: req.GetObjectKey(),
+		SizeBytes: counter.n,
+		Sha256:    hex.EncodeToString(sum.Sum(nil)),
+	}
+	if len(encKey) > 0 {
+		res.Encryption = backupcrypto.Algorithm
+		res.KeyVersion = enc.GetKeyVersion()
+	}
+	return res, nil
+}
+
+func validateEncryptionProto(enc *agentpb.BackupEncryption) error {
+	if len(enc.GetKey()) != backupcrypto.KeySize {
+		return backupcrypto.ErrInvalidKey
+	}
+	if len(enc.GetOrgSalt()) != backupcrypto.SaltSize {
+		return errors.New("invalid backup encryption salt")
+	}
+	if enc.GetKeyVersion() == 0 || enc.GetKeyVersion() > 0xffff {
+		return errors.New("invalid backup encryption key version")
+	}
+	if enc.GetOrgId() == "" || enc.GetServiceId() == "" {
+		return backupcrypto.ErrInvalidScope
+	}
+	p := backupcrypto.KDFParams{
+		MemMiB:  uint16(enc.GetKdfMemMib()),
+		Time:    uint8(enc.GetKdfTime()),
+		Threads: uint8(enc.GetKdfThreads()),
+	}
+	return p.Validate()
+}
+
+func protoHeaderMeta(enc *agentpb.BackupEncryption) backupcrypto.HeaderMeta {
+	return backupcrypto.HeaderMeta{
+		KDF: backupcrypto.KDFParams{
+			MemMiB:  uint16(enc.GetKdfMemMib()),
+			Time:    uint8(enc.GetKdfTime()),
+			Threads: uint8(enc.GetKdfThreads()),
+		},
+		KeyVersion: uint16(enc.GetKeyVersion()),
+		OrgSalt:    enc.GetOrgSalt(),
+	}
 }
 
 // execDump runs the plan's dump tool in the container and copies its stdout to w.

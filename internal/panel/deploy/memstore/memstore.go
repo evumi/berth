@@ -85,6 +85,8 @@ type Store struct {
 	git              gitTables                        // GitLab and Gitea connections (git.go)
 	shares           map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
 	volumeNodes      map[string]string                // org|service|env -> node (pins.go), created on first use
+	volumeGens       map[string]int                   // org|service|env -> generation (pins.go), created on first use
+	volumeMaxGens    map[string]int                   // org|service|env -> monotonic max generation (pins.go), created on first use
 	migrations       []core.ServiceMigration          // servicemigrations.go
 	dbMembers        map[string][]core.DBMember       // service|env -> members by ordinal (pins.go)
 	cfg              configTables                     // project config (config.go)

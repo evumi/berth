@@ -129,10 +129,11 @@ func (s *server) getDatabaseStorage(w http.ResponseWriter, r *http.Request) {
 func (s *server) databaseStorage(ctx context.Context, os store.OrgStore, svc *core.Service, envID string) (*storageView, error) {
 	v := &storageView{ServiceID: svc.ID, EnvironmentID: envID, Persistent: true, Driver: "local", SizeGB: databases.DataVolumeSize(svc),
 		WarnPercent: databases.VolumeWarnPercent, Volumes: []storageVolume{}, Backups: storageBackups{ScheduleHour: -1}}
+	gen, _ := os.VolumeGeneration(ctx, svc.ID, envID)
 	base := ""
 	for _, vol := range svc.Volumes {
 		if vol.Name == "data" {
-			v.MountPath, base = vol.MountPath, deploy.DockerVolumeName(os.OrgID(), svc.ID, envID, vol.Name)
+			v.MountPath, base = vol.MountPath, deploy.DockerVolumeNameGen(os.OrgID(), svc.ID, envID, vol.Name, gen)
 		}
 	}
 	if base != "" {

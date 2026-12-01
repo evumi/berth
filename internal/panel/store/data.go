@@ -32,18 +32,94 @@ const (
 	BackupSucceeded BackupStatus = "succeeded"
 	BackupFailed    BackupStatus = "failed"
 	BackupExpired   BackupStatus = "expired" // object deleted by retention
+
+	BackupTypeLogical = "logical"
+	BackupTypeVolume  = "volume"
+
+	BackupConsistencyOnline  = "online"
+	BackupConsistencyQuiesce = "quiesce"
+
+	RestoreKindDatabase      = "database"
+	RestoreKindVolumeInPlace = "volume_in_place"
+	RestoreKindVolumeClone   = "volume_clone"
+
+	BackupRestorePreparing = "preparing"
+	BackupRestoreDeploying = "deploying"
+	BackupRestoreRestoring = "restoring"
+	BackupRestoreSwitching = "switching"
+	BackupRestoreSucceeded = "succeeded"
+	BackupRestoreFailed    = "failed"
 )
 
-// Backup is one dump of a database service.
+// OrgBackupKey stores one version of an org's passphrase-derived Backup KEK wrapped with
+// the org's DEK. Key versions are append-only so historical backups remain decryptable
+// after passphrase rotation.
+type OrgBackupKey struct {
+	OrgID      string    `json:"-"`
+	KeyVersion int       `json:"key_version"`
+	Salt       []byte    `json:"-"`
+	KDFMemMiB  int       `json:"kdf_mem_mib"`
+	KDFTime    int       `json:"kdf_time"`
+	KDFThreads int       `json:"kdf_threads"`
+	Cipher     []byte    `json:"-"`
+	Nonce      []byte    `json:"-"`
+	Active     bool      `json:"active"`
+	CreatedBy  string    `json:"created_by,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// ServiceBackupSettings holds per-service volume backup configuration.
+type ServiceBackupSettings struct {
+	OrgID           string    `json:"-"`
+	ServiceID       string    `json:"service_id"`
+	ConsistencyMode string    `json:"consistency_mode"` // online (default) | quiesce
+	ExcludeGlobs    []string  `json:"exclude_globs"`
+	UpdatedBy       string    `json:"updated_by,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// BackupRestore tracks one logical database restore or application volume restore job.
+type BackupRestore struct {
+	ID                  string    `json:"id"`
+	OrgID               string    `json:"-"`
+	BackupID            string    `json:"backup_id"`
+	SourceServiceID     string    `json:"source_service_id"`
+	SourceEnvironmentID string    `json:"source_environment_id"`
+	TargetServiceID     string    `json:"target_service_id,omitempty"`
+	TargetEnvironmentID string    `json:"target_environment_id,omitempty"`
+	TargetNodeID        string    `json:"target_node_id,omitempty"`
+	Kind                string    `json:"kind"` // database | volume_in_place | volume_clone
+	Status              string    `json:"status"`
+	PreviousGeneration  int       `json:"previous_generation,omitempty"`
+	NewGeneration       int       `json:"new_generation,omitempty"`
+	RestoredBytes       int64     `json:"restored_bytes,omitempty"`
+	Error               string    `json:"error,omitempty"`
+	CreatedBy           string    `json:"created_by,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+	FinishedAt          time.Time `json:"finished_at,omitzero"`
+}
+
+// Finished reports whether the restore ended.
+func (r *BackupRestore) Finished() bool {
+	return r.Status == BackupRestoreSucceeded || r.Status == BackupRestoreFailed
+}
+
+// Backup is one dump of a database service or one volume snapshot of a stateful service.
 type Backup struct {
 	ID            string       `json:"id"`
 	OrgID         string       `json:"-"`
 	ServiceID     string       `json:"service_id"`
 	EnvironmentID string       `json:"environment_id"`
+	BackupType    string       `json:"backup_type"` // logical | volume
 	Status        BackupStatus `json:"status"`
 	Trigger       string       `json:"trigger"` // manual | scheduled
 	ObjectKey     string       `json:"object_key"`
 	SizeBytes     int64        `json:"size_bytes"`
+	Encryption    string       `json:"encryption,omitempty"` // "" | "xchacha20poly1305-v1"
+	KeyVersion    int          `json:"key_version,omitempty"`
+	SHA256        string       `json:"sha256,omitempty"`
+	ManifestJSON  string       `json:"manifest_json,omitempty"`
 	Error         string       `json:"error,omitempty"` // human readable, no secrets
 	CreatedBy     string       `json:"created_by,omitempty"`
 	At            time.Time    `json:"at"`
@@ -230,6 +306,28 @@ type DataStore interface {
 	PutBackupTarget(ctx context.Context, t *BackupTarget) error
 	DeleteBackupTarget(ctx context.Context) error
 
+	// OrgBackupKeys lists all active backup encryption key versions for this org, oldest first.
+	OrgBackupKeys(ctx context.Context) ([]OrgBackupKey, error)
+	// OrgBackupKey returns a specific key version for this org.
+	OrgBackupKey(ctx context.Context, version int) (*OrgBackupKey, error)
+	// LatestOrgBackupKey returns the highest active key version for this org, or ErrNotFound.
+	LatestOrgBackupKey(ctx context.Context) (*OrgBackupKey, error)
+	// AddOrgBackupKey inserts a new active key version (assigning next monotonic key_version)
+	// while keeping older versions active for reading historical backups.
+	AddOrgBackupKey(ctx context.Context, k *OrgBackupKey) error
+
+	// ServiceBackupSettingsOf returns the service's volume backup settings (ErrNotFound if unset).
+	ServiceBackupSettingsOf(ctx context.Context, serviceID string) (*ServiceBackupSettings, error)
+	// PutServiceBackupSettings saves consistency_mode and exclude_globs for a service of this org.
+	PutServiceBackupSettings(ctx context.Context, s *ServiceBackupSettings) error
+
+	// CreateBackupRestore records a new logical DB or volume restore job.
+	CreateBackupRestore(ctx context.Context, r *BackupRestore) error
+	UpdateBackupRestore(ctx context.Context, r *BackupRestore) error
+	BackupRestore(ctx context.Context, id string) (*BackupRestore, error)
+	// BackupRestores lists restores of serviceID (filtered to backupID when non-empty), newest first.
+	BackupRestores(ctx context.Context, serviceID, backupID string, limit int) ([]BackupRestore, error)
+
 	// CreateBackup records a backup of a service of this org (the service must exist).
 	CreateBackup(ctx context.Context, b *Backup) error
 	// UpdateBackup sets status, object key, size, error and finish time.
@@ -325,6 +423,11 @@ type DataSystemStore interface {
 	// BackupSchedules returns every enabled schedule across orgs (the backup scheduler loads
 	// each service through Org(orgID) afterwards).
 	BackupSchedules(ctx context.Context) ([]BackupSchedule, error)
+	// BackupsRunning returns all backups currently in BackupRunning state across orgs
+	// (manual and scheduled) so restart recovery can mark interrupted jobs failed.
+	BackupsRunning(ctx context.Context) ([]Backup, error)
+	// BackupRestoresRunning returns unfinished backup restores across orgs (for restart recovery).
+	BackupRestoresRunning(ctx context.Context) ([]BackupRestore, error)
 	// ExternalPortsInUse lists the ports reserved on nodeID by other services (any org): enabled
 	// external access rows placed on nodeID and the holds of live instances there (a port that
 	// is closing). A database that is not placed yet reserves nothing, so nodeID "" returns

@@ -75,7 +75,7 @@ func (o *orgStore) PutPitrStatus(ctx context.Context, c *store.PitrConfig) (bool
 	}
 	cur.Status, cur.StatusDetail, cur.NodeID, cur.ContainerID, cur.Timeline = c.Status, c.StatusDetail, c.NodeID, c.ContainerID, c.Timeline
 	cur.ArchivedLSN, cur.ServerLSN, cur.LagBytes, cur.RecoverableUntil = c.ArchivedLSN, c.ServerLSN, c.LagBytes, c.RecoverableUntil
-	cur.SlotWALStatus, cur.StorageBytes, cur.ReportedAt, cur.AlertState, cur.UpdatedAt = c.SlotWALStatus, c.StorageBytes, c.ReportedAt, c.AlertState, c.UpdatedAt
+	cur.SlotWALStatus, cur.StorageBytes, cur.ReportedAt, cur.AlertState, cur.UpdatedAt, cur.KeyVersion = c.SlotWALStatus, c.StorageBytes, c.ReportedAt, c.AlertState, c.UpdatedAt, c.KeyVersion
 	return true, nil
 }
 
@@ -114,7 +114,7 @@ func (o *orgStore) UpdatePitrBase(ctx context.Context, b *store.PitrBase) error 
 		return notFound("pitr base", b.ID)
 	}
 	x.Status, x.ObjectKey, x.MetaKey, x.SizeBytes, x.StartLSN, x.EndLSN = b.Status, b.ObjectKey, b.MetaKey, b.SizeBytes, b.StartLSN, b.EndLSN
-	x.Timeline, x.ServerVersion, x.FinishedAt, x.Error = b.Timeline, b.ServerVersion, b.FinishedAt, b.Error
+	x.Timeline, x.ServerVersion, x.Encryption, x.KeyVersion, x.FinishedAt, x.Error = b.Timeline, b.ServerVersion, b.Encryption, b.KeyVersion, b.FinishedAt, b.Error
 	return nil
 }
 

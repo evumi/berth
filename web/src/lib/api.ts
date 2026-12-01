@@ -115,10 +115,16 @@ import type {
   PromotionAssessment,
   PromotionOutcome,
   Backup,
+  BackupDownloadInput,
+  BackupDownloadResponse,
+  BackupRestore,
+  BackupRestoreInput,
   BackupSchedule,
   BackupScheduleView,
   BackupTarget,
   BackupTargetInput,
+  ServiceBackupSettings,
+  ServiceBackupSettingsInput,
   PitrBase,
   PitrRestore,
   PitrView,
@@ -1082,7 +1088,21 @@ export const api = {
   },
   putBackupTarget: (org: string, body: BackupTargetInput) =>
     request<BackupTarget>(`${o(org)}/backup-target`, { method: 'PUT', body }),
+  setBackupEncryption: (org: string, passphrase: string) =>
+    request<BackupTarget>(`${o(org)}/backup-target/encryption`, { method: 'POST', body: { passphrase } }),
   deleteBackupTarget: (org: string) => request<void>(`${o(org)}/backup-target`, { method: 'DELETE' }),
+  serviceBackupSettings: (org: string, service: string, environment?: string) =>
+    request<ServiceBackupSettings>(`${o(org)}/services/${id(service)}/backup-settings`, { query: environment ? { environment } : undefined }),
+  putServiceBackupSettings: (org: string, service: string, body: ServiceBackupSettingsInput, environment?: string) =>
+    request<ServiceBackupSettings>(`${o(org)}/services/${id(service)}/backup-settings`, { method: 'PUT', body, query: environment ? { environment } : undefined }),
+  restoreBackup: (org: string, service: string, backup: string, body: BackupRestoreInput) =>
+    request<BackupRestore>(`${o(org)}/services/${id(service)}/backups/${id(backup)}/restore`, { method: 'POST', body }),
+  backupRestores: (org: string, service: string, backup: string) =>
+    list<BackupRestore>(`${o(org)}/services/${id(service)}/backups/${id(backup)}/restores`, { limit: 50 }),
+  backupRestoreStatus: (org: string, service: string, backup: string, restore: string) =>
+    request<BackupRestore>(`${o(org)}/services/${id(service)}/backups/${id(backup)}/restores/${id(restore)}`),
+  prepareBackupDownload: (org: string, service: string, backup: string, body: BackupDownloadInput) =>
+    request<BackupDownloadResponse>(`${o(org)}/services/${id(service)}/backups/${id(backup)}/download`, { method: 'POST', body }),
 
   // Notifications
   logRetention: (org: string, service: string, environment: string) => request<LogRetention>(`${o(org)}/services/${id(service)}/logs/retention`, { query: { environment } }),
