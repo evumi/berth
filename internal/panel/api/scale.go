@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -118,6 +119,15 @@ func (s *server) scaleService(w http.ResponseWriter, r *http.Request) {
 	if why := deploy.Scalable(svc); why != "" {
 		s.writeError(w, r, conflict(why))
 		return
+	}
+	if req.Replicas > 1 {
+		if pubPorts, err := os.ServicePublicPorts(ctx, svc.ID); err != nil {
+			s.writeError(w, r, err)
+			return
+		} else if dbexternal.HasDirectPorts(pubPorts) {
+			s.writeError(w, r, conflict("services with direct public ports cannot scale above 1 replica; switch ports to forwarded mode first"))
+			return
+		}
 	}
 	var env *core.Environment
 	if req.EnvironmentID != "" {

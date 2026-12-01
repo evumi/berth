@@ -64,6 +64,7 @@ import (
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/previews"
+	"github.com/evumi/berth/internal/panel/publictcp"
 	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/remotebuild"
 	declresources "github.com/evumi/berth/internal/panel/resources"
@@ -1011,6 +1012,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// A route push after a deployment changed instances re-verifies the node's backends.
 	router.SetPushed(ingressMgr.RoutesPushed)
 	// ---- end node cleanup ----
+	// ---- public TCP/UDP ports forwarder (owner: orchestrator) ----
+	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{Log: log.With("component", "publictcp")})
+	// ---- end public TCP/UDP ports forwarder ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,
 		OnOtelBatch: otelMgr.HandleBatch,
@@ -1024,6 +1028,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			cfgSync.NodeHello(n.ID, h.GetConfig().GetRunning(), h.GetRegionalCells())
 			orch.OnHello(ctx, n, h)
 			cronMgr.OnHello(ctx, n.ID, h)
+			pubTCPMgr.NodeReconnected(n.ID)
 		},
 		OnEvent: func(node string, ev *agentpb.ContainerEvent) {
 			orch.OnEvent(node, ev)
@@ -1033,12 +1038,14 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			orch.NodeDisconnected(id)
 			ew.NodeGone(id)
 			cfgSync.NodeGone(id)
+			pubTCPMgr.Trigger()
 		},
 		OnNodeRemoved: func(ctx context.Context, id string) {
 			mn.mesh.NodeRemoved(ctx, id)
 			orch.NodeRemoved(ctx, id)
 			ew.NodeGone(id)
 			cfgSync.NodeGone(id)
+			pubTCPMgr.Trigger()
 		},
 		OnNodeChanged: func(id string) {
 			mn.mesh.NodeChanged(id)
@@ -1125,6 +1132,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			DBCertificateNeeded: orch.DBCertificateNeeded,
 			OnDBCertificate:     orch.OnDBCertificate,
 			DBRecordsWanted:     orch.DBRecordsWanted,
+			TCPRecordsWanted:    orch.TCPRecordsWanted,
 			// ---- end database platform certificate hooks ----
 		}, db, box, orch)
 		if err != nil {
@@ -1157,6 +1165,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	ingDrain.Store(ingMgr)
 	ew.OnTrigger(ingMgr.Trigger)
 	orch.SetIngressReadiness(ingMgr)
+	orch.SetPublicPortHooks(deploy.PublicPortHooks{
+		SyncPublicTCP: pubTCPMgr.Sync,
+		DNSChanged: func() {
+			if certReq != nil {
+				certReq.DomainsChanged()
+			}
+		},
+		SupportsPublicUDP: reg.SupportsPublicUDP,
+	})
 	// ---- end database external ingress ----
 	// ---- end database external access ----
 	subscribePanelURL(ctx, pu, orch, certReq, log)
@@ -1229,6 +1246,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ExternalDraining:      drainingPorts,
 		ExternalAllowlists:    orch,
 		DatabaseIngress:       ingMgr,
+		PublicTCPProxy:        pubTCPMgr,
+		PublicPortAllowlists:  orch,
+		PublicPortCaps:        reg,
 		Credentials:           box,
 		Config:                cfgSvc,
 		Updates:               updMgr,
@@ -1325,6 +1345,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end GitLab and Gitea connections ----
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- ingMgr.Run(ctx) }() // database external ingress (multi-ingress mode, §14)
+	go pubTCPMgr.Run(ctx)                   // public TCP L4 forwarder (Phase 2)
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	go storageMgr.Run(ctx)

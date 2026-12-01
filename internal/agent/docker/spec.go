@@ -199,8 +199,17 @@ func validateRun(req *agentpb.RunContainer) error {
 		}
 		seen[v.GetMountPath()] = true
 	}
-	if len(req.GetExternalPorts()) > 0 && (req.GetNetwork() == "" || req.GetContainerPort() <= 0) {
-		return invalid("external ports need a network and a container port")
+	if len(req.GetExternalPorts()) > 0 {
+		if req.GetNetwork() == "" {
+			return invalid("external ports need a network")
+		}
+		if req.GetContainerPort() <= 0 {
+			for _, e := range req.GetExternalPorts() {
+				if e.GetProtocol() != "udp" {
+					return invalid("external tcp ports need a container port")
+				}
+			}
+		}
 	}
 	if err := validateExtraPorts(req); err != nil {
 		return err
@@ -401,11 +410,15 @@ func createOptions(req *agentpb.RunContainer, backendIP netip.Addr, runtime stri
 			host.PortBindings[xp] = []network.PortBinding{{HostIP: backendIP, HostPort: ""}}
 		}
 	}
-	// Database external access: the same container port again, on every host address (the
-	// unspecified HostIP: 0.0.0.0 and ::), at the fixed host port. The BERTH-EXTERNAL chains
-	// (internal/agent/eastwest) filter the sources.
+	// External ports (databases and direct TCP/UDP public ports): published on every host address
+	// (the unspecified HostIP: 0.0.0.0 and ::) at the fixed host port. The BERTH-EXTERNAL chains
+	// (internal/agent/eastwest) filter sources and enforce optional UDP rate limits.
 	for _, e := range req.GetExternalPorts() {
-		port, _ := network.PortFrom(uint16(e.GetContainerPort()), network.TCP)
+		proto := network.TCP
+		if e.GetProtocol() == "udp" {
+			proto = network.UDP
+		}
+		port, _ := network.PortFrom(uint16(e.GetContainerPort()), proto)
 		if cfg.ExposedPorts == nil {
 			cfg.ExposedPorts = network.PortSet{}
 		}

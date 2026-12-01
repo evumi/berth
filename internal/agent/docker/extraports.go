@@ -14,9 +14,9 @@ import (
 // ports) so the listing and event paths never take one of them for the backend port.
 const LabelExtraPorts = "berth.extra_ports"
 
-// MaxExtraPorts bounds RunContainer.extra_ports, and so the extra ports of a proxied service
-// (eastwest.Plan); a D2 member needs one.
-const MaxExtraPorts = 4
+// MaxExtraPorts bounds RunContainer.extra_ports, covering D2 replication ports and forwarded
+// TCP public ports (up to core.MaxPublicPortsPerService = 8).
+const MaxExtraPorts = 8
 
 func validateExtraPorts(req *agentpb.RunContainer) error {
 	xs := req.GetExtraPorts()
@@ -40,7 +40,7 @@ func validateExtraPorts(req *agentpb.RunContainer) error {
 		seen[p] = true
 	}
 	for _, e := range req.GetExternalPorts() {
-		if e.GetContainerPort() != req.GetContainerPort() && seen[e.GetContainerPort()] {
+		if e.GetProtocol() != "udp" && e.GetContainerPort() != req.GetContainerPort() && seen[e.GetContainerPort()] {
 			return invalid("extra port %d is also an external port", e.GetContainerPort())
 		}
 	}

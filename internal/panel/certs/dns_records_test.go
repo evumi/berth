@@ -452,3 +452,43 @@ func sprintfName(i int) string {
 	const letters = "abcdefghijklmnopqrstuvwxyz0123456789"
 	return string(letters[i%len(letters)]) + string(letters[(i/len(letters))%len(letters)]) + ".db.apps.example.com"
 }
+
+func TestReconcileTCPRecords(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	m := NewWithIssuer(Config{BaseDomain: "apps.example.com"}, st, fakeKeys{}, &countRoutes{}, &fakeIssuer{})
+	provider, err := m.SaveDNSProvider(ctx, "", "", "Platform", DNSCredentials{Kind: "cloudflare", Token: "tok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetPlatformDNSProvider(ctx, provider); err != nil {
+		t.Fatal(err)
+	}
+	setZones(t, st, provider, []string{"apps.example.com"})
+	fake := &fakeProviderRecords{records: map[string]string{
+		"stale.tcp.apps.example.com": "9.9.9.9",
+		"keep.db.apps.example.com":   "8.8.8.8", // db namespace must not be touched by TCP reconcile
+	}, fail: map[string]error{}}
+	m.newRecords = func(DNSCredentials) (providerRecords, error) { return fake, nil }
+
+	wanted := map[string]string{
+		"acme-mc.tcp.apps.example.com": "203.0.113.10",
+	}
+	m.cfg.TCPRecordsWanted = func(context.Context) (map[string]string, error) { return wanted, nil }
+	if err := m.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fake.records["acme-mc.tcp.apps.example.com"] != "203.0.113.10" {
+		t.Fatalf("tcp record not upserted: %+v", fake.records)
+	}
+	if _, exists := fake.records["stale.tcp.apps.example.com"]; exists {
+		t.Fatalf("stale tcp record not deleted: %+v", fake.records)
+	}
+	if fake.records["keep.db.apps.example.com"] != "8.8.8.8" {
+		t.Fatalf("db record touched by tcp reconcile: %+v", fake.records)
+	}
+	// CheckGeneratedName refuses tcp.<base>.
+	if _, err := CheckGeneratedName("apps.example.com", "acme-mc.tcp.apps.example.com"); err == nil {
+		t.Fatal("CheckGeneratedName should reject *.tcp.<base>")
+	}
+}

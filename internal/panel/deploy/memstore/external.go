@@ -51,26 +51,13 @@ func (o *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 	}
 	rows := o.s.externalRows()
 	if a.Enabled && a.Port > 0 && a.NodeID != "" {
-		for id, x := range rows {
-			if _, live := o.s.services[id]; !live || id == a.ServiceID {
-				continue
-			}
-			if x.Enabled && x.Port == a.Port && x.NodeID == a.NodeID {
-				return fmt.Errorf("external port already exists: %w", core.ErrConflict)
-			}
-		}
-		if o.s.ingressHolds(a.ServiceID, a.Port, a.NodeID) {
-			return fmt.Errorf("external port is used by an ingress listener: %w", core.ErrConflict)
-		}
-		for _, h := range o.s.liveHolds() {
-			if h.ServiceID != a.ServiceID && h.NodeID == a.NodeID && h.Port == a.Port {
-				return fmt.Errorf("external port is closing on the node: %w", core.ErrConflict)
-			}
+		if o.s.portHeldProto(a.ServiceID, core.PublicPortTCP, a.Port, a.NodeID) {
+			return fmt.Errorf("external port already exists: %w", core.ErrConflict)
 		}
 	}
 	if a.Enabled && a.MultiIngress && a.Port > 0 {
 		for _, n := range o.s.ingress[a.ServiceID] {
-			if o.s.portHeld(a.ServiceID, a.Port, n) {
+			if o.s.portHeldProto(a.ServiceID, core.PublicPortTCP, a.Port, n) {
 				return fmt.Errorf("external port is used on an ingress node: %w", core.ErrConflict)
 			}
 		}
@@ -97,19 +84,9 @@ func (s *Store) ingressHolds(serviceID string, port int, nodeID string) bool {
 	return false
 }
 
-// portHeld: any other service holds port on nodeID (access row, live hold or ingress listener).
+// portHeld: any other service holds TCP port on nodeID (access row, live hold, ingress listener, or public port).
 func (s *Store) portHeld(serviceID string, port int, nodeID string) bool {
-	for id, x := range s.externalRows() {
-		if _, live := s.services[id]; live && id != serviceID && x.Enabled && x.Port == port && x.NodeID == nodeID {
-			return true
-		}
-	}
-	for _, h := range s.liveHolds() {
-		if h.ServiceID != serviceID && h.NodeID == nodeID && h.Port == port {
-			return true
-		}
-	}
-	return s.ingressHolds(serviceID, port, nodeID)
+	return s.portHeldProto(serviceID, core.PublicPortTCP, port, nodeID)
 }
 
 func (o *orgStore) ExternalIngressNodes(ctx context.Context, serviceID string) ([]string, error) {
@@ -249,42 +226,22 @@ func (y *system) ExternalPortsBetween(ctx context.Context, lo, hi int) ([]int, e
 	for _, h := range s.liveHolds() {
 		add(h.Port)
 	}
+	for id, ps := range s.publicPorts {
+		if _, live := s.services[id]; !live {
+			continue
+		}
+		for _, p := range ps {
+			add(p.HostPort)
+			add(p.RequestedPort)
+		}
+	}
+	for _, h := range s.livePublicPortHolds() {
+		add(h.HostPort)
+	}
 	sort.Ints(out)
 	return out, nil
 }
 
 func (y *system) ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error) {
-	if nodeID == "" {
-		return nil, nil
-	}
-	s := y.st()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	seen := map[int]bool{}
-	var out []int
-	add := func(p int) {
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
-	for id, x := range s.externalRows() {
-		if _, live := s.services[id]; !live || id == exceptServiceID || !x.Enabled || x.Port <= 0 || x.NodeID != nodeID {
-			continue
-		}
-		add(x.Port)
-	}
-	for _, h := range s.liveHolds() {
-		if h.ServiceID != exceptServiceID && h.NodeID == nodeID {
-			add(h.Port)
-		}
-	}
-	for svc, nodes := range s.ingress {
-		x, ok := s.externalRows()[svc]
-		if _, live := s.services[svc]; ok && live && svc != exceptServiceID && x.Enabled && x.MultiIngress && x.Port > 0 && slices.Contains(nodes, nodeID) {
-			add(x.Port)
-		}
-	}
-	sort.Ints(out)
-	return out, nil
+	return y.PortsInUse(ctx, nodeID, core.PublicPortTCP, exceptServiceID)
 }

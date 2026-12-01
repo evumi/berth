@@ -286,6 +286,15 @@ message Hello {
   // Reports per-service 30s latency histogram buckets and in-flight request counts in
   // EdgeStatus (tags 25-28) for latency and concurrency autoscaling.
   bool edge_latency_metrics = 430;
+  // Understands ExternalPort.protocol ("udp") and publishes UDP external ports with
+  // protocol-aware BERTH-EXTERNAL iptables rules (and optional hashlimit). False (older agents):
+  // the panel refuses to deploy UDP public ports on this node.
+  bool public_udp = 440;
+  // Serves forwarded public TCP ports through the dataplane (ApplyPublicTCPProxy). False (older
+  // agents or dataplane unavailable): the panel never selects this node as a forwarded TCP listener.
+  bool public_tcp_forwarder = 441;
+  // Emits PROXY protocol v2 headers when PublicTCPProxyListener.proxy_protocol is true.
+  bool public_tcp_proxy_protocol = 442;
 }
 
 message RunningJob {
@@ -549,6 +558,7 @@ message CommandResult {
     VolumeRestoreResult volume_restore = 72;
     StageStaticBundleResult stage_static_bundle = 75;
     PruneStaticBundlesResult prune_static_bundles = 76;
+    PublicTCPProxyStatus public_tcp_proxy = 80;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -834,6 +844,8 @@ message PanelMessage {
     // Zero-container static site bundle lifecycle on ingress nodes (Hello.static_edge).
     StageStaticBundle stage_static_bundle = 75;
     PruneStaticBundles prune_static_bundles = 76;
+    // The node's full set of forwarded public TCP listeners (Hello.public_tcp_forwarder).
+    ApplyPublicTCPProxy public_tcp_proxy = 80;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1262,6 +1274,13 @@ message ExternalPort {
   // is being turned off or moved, until a container without it replaces this one). The panel
   // also sends allow_cidrs ["0.0.0.0/32", "::/128"], which no client has, for older agents.
   bool closed = 4;
+  // protocol is "tcp" (default when empty) or "udp" (requires Hello.public_udp).
+  string protocol = 10;
+  // rate_limit_pps is an optional per-source packet/flow rate limit (iptables hashlimit) for
+  // flood/amplification protection; 0 disables rate limiting.
+  int32 rate_limit_pps = 11;
+  // rate_limit_burst is the optional hashlimit burst; 0 uses a default when rate_limit_pps > 0.
+  int32 rate_limit_burst = 12;
 }
 
 // SetExternalAllowlist replaces the allow_cidrs of a running container's external ports
@@ -1856,6 +1875,38 @@ message DBIngressListenerStatus {
   string reason = 4;               // fixed code, no values: allowlist_not_enforced | listen_failed | probe_failed | certificate_invalid | ...
   int64 checked_unix = 5;          // the last end-to-end check
   int64 serving_since_unix = 6;    // when the check last started passing
+}
+
+// ApplyPublicTCPProxy replaces the node's forwarded public TCP listeners (Phase 2 L4 TCP
+// forwarder, Hello.public_tcp_forwarder): each listens on every host address at its port on
+// the dataplane and balances connections (least connections) across healthy backend instances
+// locally or over the mesh. Existing connections drain naturally on backend updates.
+message ApplyPublicTCPProxy {
+  string version = 1; // monotonic; older versions are ignored
+  repeated PublicTCPProxyListener listeners = 2;
+}
+
+message PublicTCPProxyListener {
+  string id = 1;                       // stable listener identifier (public port id)
+  int32 port = 2;                      // host port to listen on (0.0.0.0 and ::)
+  repeated string allow_cidrs = 3;     // empty: every address (unless closed)
+  bool closed = 4;                     // fail closed (DROP all sources)
+  repeated string backends = 5;        // healthy instance backend host:port addresses
+  repeated string near_backends = 6;   // subset of backends in this node's region
+  bool proxy_protocol = 7;             // emit PROXY protocol v2 header (Hello.public_tcp_proxy_protocol)
+  int32 max_conns = 8;                 // 0: forwarder default (20000)
+}
+
+message PublicTCPProxyStatus {
+  string version = 1;
+  repeated PublicTCPProxyListenerStatus listeners = 2;
+}
+
+message PublicTCPProxyListenerStatus {
+  string id = 1;
+  int32 port = 2;
+  string state = 3;  // listening | withheld | closed
+  string reason = 4; // fixed code: allowlist_not_enforced | listen_failed | no_backend | ...
 }
 
 message RedisRoute {

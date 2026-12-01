@@ -55,7 +55,7 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   }
   const { usage: u, limits: effective, capacity, cpu_accounting } = query.data
   const cpuUsed = cpu_accounting === 'requests' ? u.cpu_request_milli : u.cpu_milli
-  const eff = (k: 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews') => ({ limit: effective[k], isDefault: limits[k] === 0 })
+  const eff = (k: 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_public_ports') => ({ limit: effective[k], isDefault: limits[k] === 0 })
   const staticLimitBytes = (effective.max_static_mb || 1024) * 1024 * 1024
   const n = (x: number) => String(x)
   // Compare with the planning budget: a worker that is briefly disconnected or cordoned is not
@@ -73,6 +73,7 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
       <div className="grid gap-x-8 gap-y-5 sm:grid-cols-2" data-testid="quota-usage">
         <Meter label={t.quota.services} used={u.services} fmt={n} {...eff('max_services')} />
         <Meter label={t.quota.previews} used={u.previews} fmt={n} {...eff('max_previews')} />
+        <Meter label={t.quota.publicPorts} used={u.public_ports ?? 0} fmt={n} {...eff('max_public_ports')} />
         <Meter label={t.quota.memory} used={u.memory_mb} fmt={resourceMemory} {...eff('max_memory_mb')} />
         <Meter label={cpu_accounting === 'requests' ? t.quota.cpuRequests : t.quota.cpuLimits} used={cpuUsed} fmt={resourceCPU} {...eff('max_cpu_milli')} />
         <Meter

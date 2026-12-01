@@ -181,6 +181,20 @@ func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, s
 			}
 		}
 	}
+	if ports, err := os.ServicePublicPorts(ctx, svc.ID); err == nil {
+		for _, p := range ports {
+			if p.HostPort > 0 && !slices.Contains(rep.ExternalPorts, p.HostPort) {
+				rep.ExternalPorts = append(rep.ExternalPorts, p.HostPort)
+			}
+		}
+	}
+	if holds, err := os.PublicPortHolds(ctx, svc.ID); err == nil {
+		for _, h := range holds {
+			if h.HostPort > 0 && !slices.Contains(rep.ExternalPorts, h.HostPort) {
+				rep.ExternalPorts = append(rep.ExternalPorts, h.HostPort)
+			}
+		}
+	}
 	nodes := map[string]bool{}
 	var stop []core.Instance
 	for _, e := range envs {
@@ -241,6 +255,7 @@ func (o *Orchestrator) stopTornDown(ctx context.Context, os store.OrgStore, stop
 	if err := o.refresh(ctx); err != nil {
 		rep.Warnings = append(rep.Warnings, "routes: "+err.Error())
 	}
+	o.notifyPublicPortsDNS()
 	stopped, queued := o.stopAll(ctx, os, stop, grace)
 	rep.ContainersStopped += stopped
 	rep.ContainersQueued += queued
@@ -361,6 +376,7 @@ func (o *Orchestrator) finishTeardown(ctx context.Context, rep *core.TeardownRep
 	if err := o.refresh(ctx); err != nil {
 		rep.Warnings = append(rep.Warnings, "routes: "+err.Error())
 	}
+	o.notifyPublicPortsDNS()
 	list := make([]string, 0, len(nodes))
 	for n := range nodes {
 		list = append(list, n)

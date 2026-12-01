@@ -63,6 +63,9 @@ type ApplyRequest struct {
 	Routes     *[]Route           `json:"routes,omitempty"`
 	DNS        *map[string]DNSNet `json:"dns,omitempty"`
 	External   *[]Route           `json:"external,omitempty"`
+	// PublicTCP serves L4 passthrough TCP public ports (netfwd without TLS, with optional
+	// least-connections balancing and PROXY protocol v2).
+	PublicTCP *[]Route `json:"public_tcp,omitempty"`
 	// Local maps listed backends on this node to their containers' bridge addresses
 	// (eastwest.LocalBackends): dialled there, skipping the published port's NAT.
 	Local *map[netip.AddrPort]netip.AddrPort `json:"local,omitempty"`
@@ -75,10 +78,15 @@ type Route struct {
 	Listen netip.AddrPort `json:"listen"`
 	Device string         `json:"device,omitempty"`
 	// DeviceIndex is Device's interface index (absent from older agents: not compared).
-	DeviceIndex int              `json:"device_index,omitempty"`
-	Backends    []netip.AddrPort `json:"backends,omitempty"`
-	Redis       *RedisRoute      `json:"redis,omitempty"`
-	TLS         *TLSRoute        `json:"tls,omitempty"`
+	DeviceIndex     int              `json:"device_index,omitempty"`
+	Backends        []netip.AddrPort `json:"backends,omitempty"`
+	Near            []netip.AddrPort `json:"near,omitempty"`
+	Balance               string           `json:"balance,omitempty"`
+	ProxyProtocolV2       bool             `json:"proxy_protocol_v2,omitempty"`
+	MaxConns              int              `json:"max_conns,omitempty"`
+	CloseSessionsOnRemove bool             `json:"close_sessions_on_remove,omitempty"`
+	Redis                 *RedisRoute      `json:"redis,omitempty"`
+	TLS             *TLSRoute        `json:"tls,omitempty"`
 }
 
 // RedisRoute is netfwd.RedisSpec with the probe credentials. An empty password keeps the
@@ -141,18 +149,22 @@ type Hello struct {
 	Stale      bool      `json:"stale,omitempty"`
 	Started    time.Time `json:"started"`
 	Generation uint64    `json:"generation"`
+	// PublicTCP: this dataplane binary serves ApplyRequest.PublicTCP (L4 TCP forwarder + PROXY v2).
+	PublicTCP bool `json:"public_tcp,omitempty"`
 }
 
 // Status is the dataplane's health for the agent's Heartbeat.
 type Status struct {
 	Hello
-	Routes    int      `json:"routes"`
-	External  int      `json:"external"`
-	Sessions  int64    `json:"sessions"`
-	Networks  int      `json:"networks"`
-	Errors    []string `json:"errors,omitempty"` // of the last apply, per section
-	Restored  int      `json:"restored,omitempty"`
-	ExtActive int64    `json:"ext_active,omitempty"`
+	Routes          int      `json:"routes"`
+	External        int      `json:"external"`
+	PublicTCP       int      `json:"public_tcp,omitempty"`
+	Sessions        int64    `json:"sessions"`
+	Networks        int      `json:"networks"`
+	Errors          []string `json:"errors,omitempty"` // of the last apply, per section
+	Restored        int      `json:"restored,omitempty"`
+	ExtActive       int64    `json:"ext_active,omitempty"`
+	PublicTCPActive int64    `json:"public_tcp_active,omitempty"`
 }
 
 func writeFrame(w io.Writer, v any) error {
@@ -269,7 +281,19 @@ func peerOK(c *net.UnixConn) error {
 var errNotReady = errors.New("dataplane: not ready")
 
 func toSpec(r Route) netfwd.RouteSpec {
-	s := netfwd.RouteSpec{Key: r.Key, Env: r.Env, Listen: r.Listen, Device: r.Device, DeviceIndex: r.DeviceIndex, Backends: append([]netip.AddrPort(nil), r.Backends...)}
+	s := netfwd.RouteSpec{
+		Key:             r.Key,
+		Env:             r.Env,
+		Listen:          r.Listen,
+		Device:          r.Device,
+		DeviceIndex:     r.DeviceIndex,
+		Backends:        append([]netip.AddrPort(nil), r.Backends...),
+		Near:            append([]netip.AddrPort(nil), r.Near...),
+		Balance:               r.Balance,
+		ProxyProtocolV2:       r.ProxyProtocolV2,
+		MaxConns:              r.MaxConns,
+		CloseSessionsOnRemove: r.CloseSessionsOnRemove,
+	}
 	if r.Redis != nil {
 		s.Redis = &netfwd.RedisSpec{Members: append([]netip.AddrPort(nil), r.Redis.Members...), Primary: r.Redis.Primary, User: r.Redis.User, Password: r.Redis.Password, Reader: r.Redis.Reader}
 	}
@@ -281,7 +305,19 @@ func toSpec(r Route) netfwd.RouteSpec {
 
 // FromSpec is the wire form of a route.
 func FromSpec(s netfwd.RouteSpec) Route {
-	r := Route{Key: s.Key, Env: s.Env, Listen: s.Listen, Device: s.Device, DeviceIndex: s.DeviceIndex, Backends: append([]netip.AddrPort(nil), s.Backends...)}
+	r := Route{
+		Key:                   s.Key,
+		Env:                   s.Env,
+		Listen:                s.Listen,
+		Device:                s.Device,
+		DeviceIndex:           s.DeviceIndex,
+		Backends:              append([]netip.AddrPort(nil), s.Backends...),
+		Near:                  append([]netip.AddrPort(nil), s.Near...),
+		Balance:               s.Balance,
+		ProxyProtocolV2:       s.ProxyProtocolV2,
+		MaxConns:              s.MaxConns,
+		CloseSessionsOnRemove: s.CloseSessionsOnRemove,
+	}
 	if s.Redis != nil {
 		r.Redis = &RedisRoute{Members: append([]netip.AddrPort(nil), s.Redis.Members...), Primary: s.Redis.Primary, User: s.Redis.User, Password: s.Redis.Password, Reader: s.Redis.Reader}
 	}

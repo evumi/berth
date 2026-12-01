@@ -138,21 +138,24 @@ type scopedRecords struct {
 	api  providerRecords
 }
 
-func (s *scopedRecords) dbSuffix() string { return "db." + s.base }
+func (s *scopedRecords) dbSuffix() string  { return "db." + s.base }
+func (s *scopedRecords) tcpSuffix() string { return "tcp." + s.base }
 
-// checkName normalizes and validates name is exactly <label>.db.<base>, label matching
-// [a-z0-9-]{1,63}. Returns the normalized (lowercase, no trailing dot) name.
+// checkName normalizes and validates name is exactly <label>.db.<base> or <label>.tcp.<base>,
+// label matching [a-z0-9-]{1,63}. Returns the normalized (lowercase, no trailing dot) name.
 func (s *scopedRecords) checkName(name string) (string, error) {
 	norm := strings.ToLower(strings.TrimSuffix(name, "."))
-	suffix := "." + s.dbSuffix()
-	if !strings.HasSuffix(norm, suffix) {
-		return "", ErrRecordNameOutOfScope{Name: name}
+	for _, ns := range []string{s.dbSuffix(), s.tcpSuffix()} {
+		suffix := "." + ns
+		if strings.HasSuffix(norm, suffix) {
+			label := strings.TrimSuffix(norm, suffix)
+			if dnsLabelRE.MatchString(label) {
+				return norm, nil
+			}
+			return "", ErrRecordNameOutOfScope{Name: name}
+		}
 	}
-	label := strings.TrimSuffix(norm, suffix)
-	if !dnsLabelRE.MatchString(label) {
-		return "", ErrRecordNameOutOfScope{Name: name}
-	}
-	return norm, nil
+	return "", ErrRecordNameOutOfScope{Name: name}
 }
 
 func (s *scopedRecords) UpsertA(ctx context.Context, name, ip string) error {
@@ -177,7 +180,7 @@ func (s *scopedRecords) DeleteA(ctx context.Context, name string) error {
 
 func (s *scopedRecords) ListA(ctx context.Context, suffix string) (map[string]string, error) {
 	norm := strings.ToLower(strings.TrimSuffix(suffix, "."))
-	if norm != s.dbSuffix() {
+	if norm != s.dbSuffix() && norm != s.tcpSuffix() {
 		return nil, ErrRecordNameOutOfScope{Name: suffix}
 	}
 	all, err := s.api.listA(ctx, s.zone)
@@ -404,9 +407,39 @@ func (m *Manager) reconcileDBRecords(ctx context.Context) {
 		return
 	}
 	suffix := "db." + strings.ToLower(m.cfg.BaseDomain)
+	m.reconcileRecordsSuffix(ctx, recs, suffix, wanted, "database")
+}
+
+// reconcileTCPRecords keeps the *.tcp.<BaseDomain> A records in sync with what service public
+// TCP/UDP ports want (Config.TCPRecordsWanted). Called at the end of every Sync; never fails Sync.
+func (m *Manager) reconcileTCPRecords(ctx context.Context) {
+	if m.cfg.TCPRecordsWanted == nil || m.cfg.BaseDomain == "" {
+		return
+	}
+	rawWanted, err := m.cfg.TCPRecordsWanted(ctx)
+	if err != nil {
+		m.log.Warn("public TCP DNS records: load wanted set", "err", err)
+		return
+	}
+	wanted := make(map[string]string, len(rawWanted))
+	for name, ip := range rawWanted {
+		wanted[strings.ToLower(name)] = ip
+	}
+	recs, err := m.PlatformDNSRecords(ctx)
+	if err != nil {
+		if len(wanted) > 0 {
+			m.log.Warn("public TCP DNS records: provider unavailable", "err", err)
+		}
+		return
+	}
+	suffix := "tcp." + strings.ToLower(m.cfg.BaseDomain)
+	m.reconcileRecordsSuffix(ctx, recs, suffix, wanted, "public TCP")
+}
+
+func (m *Manager) reconcileRecordsSuffix(ctx context.Context, recs DNSRecords, suffix string, wanted map[string]string, kind string) {
 	current, err := recs.ListA(ctx, suffix)
 	if err != nil {
-		m.log.Warn("database DNS records: list failed", "err", err)
+		m.log.Warn(kind+" DNS records: list failed", "err", err)
 		return
 	}
 	type change struct {
@@ -440,7 +473,7 @@ func (m *Manager) reconcileDBRecords(ctx context.Context) {
 			if c.upsert {
 				op = "upsert"
 			}
-			m.log.Warn("database DNS record reconcile", "op", op, "name", c.name, "err", err)
+			m.log.Warn(kind+" DNS record reconcile", "op", op, "name", c.name, "err", err)
 		}
 	}
 }

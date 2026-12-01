@@ -1,4 +1,5 @@
 import { DomainDNS, DomainStateBadge } from '@/components/domain-dns'
+import { PublicPortsCard } from '@/components/public-ports'
 import { customDomainState } from '@/lib/domain-dns'
 import * as React from 'react'
 import { Link, createFileRoute } from '@tanstack/react-router'
@@ -10,7 +11,7 @@ import type { Domain, DomainState } from '@/lib/types'
 import { RE } from '@/lib/form'
 import { monitorsForHost, monitorUrlForHost } from '@/lib/alerts'
 import { useT, errorText } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { canEditArchitecture, canManageMonitorsOrSilences, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton } from '@/components/common'
 import { MonitorDialog, useServiceMonitors, type MonitorPrefill } from '@/components/uptime'
@@ -29,8 +30,9 @@ export const Route = createFileRoute('/o/$org/services/$service/domains')({
 function DomainsTab() {
   const t = useT()
   const { org, svc, env } = useServiceEnv()
-  const role = useOrgRole(org)
-  const canWrite = can(role, 'member')
+  const effRole = useEffectiveProjectRole(org, svc.project_id)
+  const canWrite = canEditArchitecture(effRole)
+  const canMonitor = canManageMonitorsOrSilences(effRole)
   const qc = useQueryClient()
   const key = qk.domains(org, svc.id, env.id)
   const domains = useQuery(q.domains(org, svc.id, env.id))
@@ -121,7 +123,7 @@ function DomainsTab() {
                           </Tooltip>
                         ) : (
                           production &&
-                          canWrite &&
+                          canMonitor &&
                           monitors.isSuccess && (
                             <Tooltip content={t.uptime.monitorDomain}>
                               <Button
@@ -219,6 +221,7 @@ function DomainsTab() {
           </form>
         </Card>
       )}
+      {svc.kind !== 'static' && <PublicPortsCard org={org} svc={svc} production={production} canWrite={canWrite} />}
       {!canWrite && <Callout>{t.common.readonlyHint}</Callout>}
 
       {monitoring && <MonitorDialog org={org} prefill={monitoring} onClose={() => setMonitoring(null)} />}

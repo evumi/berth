@@ -24,7 +24,7 @@ import (
 )
 
 // Builtin are the platform defaults used when neither the org nor the panel sets a limit.
-var Builtin = core.Org{MaxServices: 50, MaxMemoryMB: 32768, MaxCPUMilli: 32000, MaxPreviews: 10, MaxStaticMB: core.DefaultMaxStaticMB}
+var Builtin = core.Org{MaxServices: 50, MaxMemoryMB: 32768, MaxCPUMilli: 32000, MaxPreviews: 10, MaxStaticMB: core.DefaultMaxStaticMB, MaxPublicPorts: 5}
 
 // Error is a quota violation with a message that is safe to show. It wraps
 // core.ErrQuotaExceeded.
@@ -113,11 +113,12 @@ func (c Checker) Limits(o *core.Org) core.Org {
 	}
 	d := c.Defaults
 	return core.Org{
-		MaxServices: pick(o.MaxServices, d.MaxServices, Builtin.MaxServices),
-		MaxMemoryMB: pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
-		MaxCPUMilli: pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
-		MaxPreviews: pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
-		MaxStaticMB: pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
+		MaxServices:    pick(o.MaxServices, d.MaxServices, Builtin.MaxServices),
+		MaxMemoryMB:    pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
+		MaxCPUMilli:    pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
+		MaxPreviews:    pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
+		MaxStaticMB:    pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
+		MaxPublicPorts: pick(o.MaxPublicPorts, d.MaxPublicPorts, Builtin.MaxPublicPorts),
 	}
 }
 
@@ -154,6 +155,7 @@ type Usage struct {
 	CPURequestMilli int   `json:"cpu_request_milli"`
 	Previews        int   `json:"previews"`
 	StaticBytes     int64 `json:"static_bytes"`
+	PublicPorts     int   `json:"public_ports"`
 }
 
 // ReadUsage is the configured org footprint shown by the API, using the enforcement rules.
@@ -164,9 +166,13 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 	}
 	u.Previews, err = previewCount(ctx, os)
 	if err != nil {
-		return u, err
+		return Usage{}, err
 	}
 	u.StaticBytes, err = os.OrgStaticBytes(ctx)
+	if err != nil {
+		return Usage{}, err
+	}
+	u.PublicPorts, err = os.CountOrgPublicPorts(ctx, "")
 	return u, err
 }
 
@@ -449,6 +455,31 @@ func (c Checker) CheckPreview(ctx context.Context, os store.OrgStore) error {
 	}
 	if n+1 > q.MaxPreviews {
 		return &Error{fmt.Sprintf("the org has reached its limit of %d preview environments", q.MaxPreviews)}
+	}
+	return nil
+}
+
+// CheckPublicPorts verifies that setting serviceID to have newCount public ports keeps the org
+// within its MaxPublicPorts limit (counting enabled database external ports + service public
+// ports). Keeping or lowering the service's current count is always allowed.
+func (c Checker) CheckPublicPorts(ctx context.Context, os store.OrgStore, serviceID string, newCount int) error {
+	o, err := os.Get(ctx)
+	if err != nil {
+		return err
+	}
+	q := c.Limits(o)
+	total, err := os.CountOrgPublicPorts(ctx, "")
+	if err != nil {
+		return err
+	}
+	other, err := os.CountOrgPublicPorts(ctx, serviceID)
+	if err != nil {
+		return err
+	}
+	curForService := total - other
+	nextTotal := other + newCount
+	if nextTotal > q.MaxPublicPorts && newCount > curForService {
+		return &Error{fmt.Sprintf("the org has reached its limit of %d public ports (using %d; this would use %d)", q.MaxPublicPorts, total, nextTotal)}
 	}
 	return nil
 }

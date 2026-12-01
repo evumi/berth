@@ -345,6 +345,7 @@ type OrgUpdate struct {
 	MaxCPUMilli        *int
 	MaxPreviews        *int
 	MaxStaticMB        *int
+	MaxPublicPorts     *int
 	TerminalForMembers *bool
 }
 

@@ -545,3 +545,31 @@ func (o projectOrg) DeleteDeployHook(ctx context.Context, id string) error {
 	}
 	return o.OrgStore.DeleteDeployHook(ctx, id)
 }
+
+func (o projectOrg) ServicePublicPorts(ctx context.Context, serviceID string) ([]core.ServicePublicPort, error) {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.ServicePublicPorts(ctx, serviceID)
+}
+
+func (o projectOrg) SetServicePublicPorts(ctx context.Context, serviceID string, ports []core.ServicePublicPort) error {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return err
+	}
+	return o.OrgStore.SetServicePublicPorts(ctx, serviceID, ports)
+}
+
+func (o projectOrg) HoldPublicPort(ctx context.Context, h *core.PublicPortHold) error {
+	if _, err := o.Service(ctx, h.ServiceID); err != nil {
+		return err
+	}
+	return o.OrgStore.HoldPublicPort(ctx, h)
+}
+
+func (o projectOrg) PublicPortHolds(ctx context.Context, serviceID string) ([]core.PublicPortHold, error) {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.PublicPortHolds(ctx, serviceID)
+}

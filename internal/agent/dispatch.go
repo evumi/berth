@@ -744,6 +744,21 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DbIngress{DbIngress: st}}
 
+	case *agentpb.PanelMessage_PublicTcpProxy:
+		pt, okPT := d.envProxies.(PublicTCPProxy)
+		if !okPT || !pt.PublicTCPForwarder() {
+			return &agentpb.CommandResult{Error: "public tcp forwarder is not available on this node"}
+		}
+		st, err := pt.ApplyPublicTCPProxy(ctx, c.PublicTcpProxy)
+		if err != nil {
+			res := fail(err, nil)
+			if st != nil {
+				res.Result = &agentpb.CommandResult_PublicTcpProxy{PublicTcpProxy: st}
+			}
+			return res
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PublicTcpProxy{PublicTcpProxy: st}}
+
 	case *agentpb.PanelMessage_ExternalAllowlist:
 		ext, okExt := d.envProxies.(ExternalPorts)
 		if !okExt {

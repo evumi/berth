@@ -282,6 +282,7 @@ type Orchestrator struct {
 	staticQuota     StaticQuota
 	staticCaps      StaticCaps
 	externalTLSDeps externalTLSDeps
+	pubPortHooks    PublicPortHooks
 	log             *slog.Logger
 	hub             *hub
 	journal         *journal
@@ -384,7 +385,9 @@ func (o *Orchestrator) kicked() <-chan struct{} {
 
 // RefreshRoutes implements core.RouteRefresher.
 func (o *Orchestrator) RefreshRoutes(ctx context.Context) error {
-	return o.router.RefreshRoutes(ctx)
+	err := o.router.RefreshRoutes(ctx)
+	o.syncPublicTCP(ctx)
+	return err
 }
 
 // Run recovers from a previous run, then processes the queue until ctx ends. On return all
@@ -424,6 +427,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 	} else {
 		o.stopKept(ctx, kept)
 	}
+	o.syncPublicTCP(rctx)
 	cancel()
 	o.sweepLeftovers(ctx, "") // after the routes above no longer include them
 	var rec sync.WaitGroup
@@ -611,6 +615,7 @@ func (o *Orchestrator) settleRoutes() {
 		for {
 			ctx, cancel := context.WithTimeout(base, o.cfg.RouteTimeout)
 			err := o.router.Converge(ctx)
+			o.syncPublicTCP(ctx)
 			cancel()
 			if err != nil && !errors.Is(err, routing.ErrUnconfirmed) && base.Err() == nil {
 				o.log.Warn("push routes after a deployment ended", "err", err)
@@ -630,7 +635,9 @@ func (o *Orchestrator) settleRoutes() {
 func (o *Orchestrator) refresh(ctx context.Context) error {
 	rctx, cancel := context.WithTimeout(ctx, o.cfg.RouteTimeout)
 	defer cancel()
-	return o.router.RefreshRoutes(rctx)
+	err := o.router.RefreshRoutes(rctx)
+	o.syncPublicTCP(rctx)
+	return err
 }
 
 // activeRun is a deployment being processed; done closes when its worker has returned (after

@@ -18,6 +18,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/github"
 	"github.com/evumi/berth/internal/panel/oauth"
@@ -594,6 +595,29 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	if err := checkKindChange(ctx, os, cur, &next); err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	if pubPorts, err := os.ServicePublicPorts(ctx, cur.ID); err != nil {
+		s.writeError(w, r, err)
+		return
+	} else if len(pubPorts) > 0 {
+		if next.Kind == core.ServiceGRPC {
+			s.writeError(w, r, invalid("kind", "remove public TCP/UDP ports before changing this service to gRPC"))
+			return
+		}
+		if next.Kind == core.ServiceKindStatic {
+			s.writeError(w, r, invalid("kind", "remove public TCP/UDP ports before changing this service to a static site"))
+			return
+		}
+		if dbexternal.HasDirectPorts(pubPorts) {
+			if next.Replicas > 1 {
+				s.writeError(w, r, invalid("replicas", "services with direct public ports require replicas = 1; switch ports to forwarded mode first"))
+				return
+			}
+			if next.Autoscale != nil {
+				s.writeError(w, r, invalid("autoscale", "services with direct public ports cannot use autoscaling; switch ports to forwarded mode first"))
+				return
+			}
+		}
 	}
 	if err := databases.CheckChange(cur, &next); err != nil {
 		s.writeError(w, r, databaseFieldError(err))

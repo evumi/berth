@@ -141,6 +141,8 @@ var serviceCases = []specCase{
 	{spec: "service cache-set", args: []string{"service", "cache-set", "--org", "org_1", "--service", "svc_1", "--off"}, method: "PUT", uri: svc + "/cache", body: `{"off":true}`},
 	{spec: "service cache-purge", args: []string{"service", "cache-purge", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/cache/purge"},
 	{spec: "service cache-purge", args: []string{"service", "cache-purge", "--org", "org_1", "--service", "svc_1", "--prefix", "/assets/"}, method: "POST", uri: svc + "/cache/purge", body: `{"prefix":"/assets/"}`},
+	{spec: "service public-ports", args: []string{"service", "public-ports", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/public-ports"},
+	{spec: "service public-ports-set", args: []string{"service", "public-ports-set", "--org", "org_1", "--service", "svc_1", "--ports", `[{"container_port":25565,"protocol":"tcp","mode":"forwarded"}]`}, method: "PUT", uri: svc + "/public-ports", body: `{"ports":[{"container_port":25565,"protocol":"tcp","mode":"forwarded"}]}`},
 	{spec: "service geo", args: []string{"service", "geo", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/geo"},
 	{spec: "service geo-set", args: []string{"service", "geo-set", "--org", "org_1", "--service", "svc_1", "--production"}, method: "PUT", uri: svc + "/geo", body: `{"production":true,"previews":false}`},
 	{args: []string{"service", "backup-schedule-preview", "--org", "org_1", "--frequency", "daily", "--hour", "-1"}, errContains: "--hour must be 0-23"},

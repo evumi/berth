@@ -63,20 +63,16 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 		if _, err := x.Service(ctx, a.ServiceID); err != nil {
 			return err
 		}
+		if _, err := x.d.q.ExecContext(ctx, `DELETE FROM node_port_reservations WHERE org_id = ? AND service_id = ? AND mode IN ('database','database_ingress')`, x.org, a.ServiceID); err != nil {
+			return err
+		}
 		if a.Enabled && a.Port > 0 && a.NodeID != "" {
-			// A port another service's live container still publishes (closing) is taken too.
-			// The write transaction is immediate, so this check and the insert are atomic.
-			var n int
-			if err := x.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM database_external_holds h JOIN instances i ON i.id = h.instance_id
-				WHERE h.node_id = ? AND h.port = ? AND h.service_id <> ? AND i.state IN `+liveStates, a.NodeID, a.Port, a.ServiceID).Scan(&n); err != nil {
+			if err := x.portHoldConflict(ctx, a.ServiceID, core.PublicPortTCP, a.Port, a.NodeID); err != nil {
 				return err
 			}
-			if n > 0 {
-				return fmt.Errorf("external port: %w", core.ErrConflict)
-			}
-			// Another service's multi-ingress listener on this node holds the port too.
-			if err := x.ingressConflict(ctx, a.ServiceID, a.Port, a.NodeID); err != nil {
-				return err
+			if _, err := x.d.q.ExecContext(ctx, `INSERT INTO node_port_reservations(node_id, protocol, host_port, org_id, service_id, container_port, mode, created_at)
+				VALUES (?,?,?,?,?,?,?,?)`, a.NodeID, string(core.PublicPortTCP), a.Port, x.org, a.ServiceID, 0, "database", ts(a.UpdatedAt)); err != nil {
+				return mapErr(err, "external port")
 			}
 		}
 		if a.Enabled && a.MultiIngress && a.Port > 0 {
@@ -86,8 +82,15 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 				return err
 			}
 			for _, n := range nodes {
-				if err := x.portConflict(ctx, a.ServiceID, a.Port, n); err != nil {
+				if n == "" || n == a.NodeID {
+					continue
+				}
+				if err := x.portHoldConflict(ctx, a.ServiceID, core.PublicPortTCP, a.Port, n); err != nil {
 					return err
+				}
+				if _, err := x.d.q.ExecContext(ctx, `INSERT INTO node_port_reservations(node_id, protocol, host_port, org_id, service_id, container_port, mode, created_at)
+					VALUES (?,?,?,?,?,?,?,?)`, n, string(core.PublicPortTCP), a.Port, x.org, a.ServiceID, 0, "database_ingress", ts(a.UpdatedAt)); err != nil {
+					return mapErr(err, "external port")
 				}
 			}
 		}
@@ -104,36 +107,30 @@ func (s *orgStore) SetExternalAccess(ctx context.Context, a *store.ExternalAcces
 	})
 }
 
-// ingressConflict is core.ErrConflict when another service's enabled multi-ingress listener
-// holds port on nodeID.
-func (s *orgStore) ingressConflict(ctx context.Context, serviceID string, port int, nodeID string) error {
+// portHoldConflict is core.ErrConflict when a live instance of another service still holds
+// (nodeID, proto, port) in either database_external_holds (for TCP) or service_public_port_holds.
+func (s *orgStore) portHoldConflict(ctx context.Context, serviceID string, proto core.PublicPortProtocol, port int, nodeID string) error {
 	var n int
-	if err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM database_external_ingress i
-		JOIN database_external_access a ON a.service_id = i.service_id
-		WHERE i.node_id = ? AND a.port = ? AND a.enabled = 1 AND a.multi_ingress = 1 AND i.service_id <> ?`, nodeID, port, serviceID).Scan(&n); err != nil {
-		return err
+	if proto == core.PublicPortTCP {
+		if err := s.d.q.QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM database_external_holds h JOIN instances i ON i.id = h.instance_id
+				WHERE h.node_id = ? AND h.port = ? AND h.service_id <> ? AND i.state IN `+liveStates+`) +
+			(SELECT COUNT(*) FROM service_public_port_holds h JOIN instances i ON i.id = h.instance_id
+				WHERE h.node_id = ? AND h.protocol = ? AND h.host_port = ? AND h.service_id <> ? AND i.state IN `+liveStates+`)`,
+			nodeID, port, serviceID, nodeID, string(proto), port, serviceID).Scan(&n); err != nil {
+			return err
+		}
+	} else {
+		if err := s.d.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_public_port_holds h JOIN instances i ON i.id = h.instance_id
+			WHERE h.node_id = ? AND h.protocol = ? AND h.host_port = ? AND h.service_id <> ? AND i.state IN `+liveStates,
+			nodeID, string(proto), port, serviceID).Scan(&n); err != nil {
+			return err
+		}
 	}
 	if n > 0 {
 		return fmt.Errorf("external port: %w", core.ErrConflict)
 	}
 	return nil
-}
-
-// portConflict is core.ErrConflict when any other service holds port on nodeID: an enabled
-// access row placed there, a live hold, or a multi-ingress listener.
-func (s *orgStore) portConflict(ctx context.Context, serviceID string, port int, nodeID string) error {
-	var n int
-	if err := s.d.q.QueryRowContext(ctx, `SELECT
-		(SELECT COUNT(*) FROM database_external_access WHERE enabled = 1 AND port = ? AND node_id = ? AND service_id <> ?) +
-		(SELECT COUNT(*) FROM database_external_holds h JOIN instances i ON i.id = h.instance_id
-			WHERE h.node_id = ? AND h.port = ? AND h.service_id <> ? AND i.state IN `+liveStates+`)`,
-		port, nodeID, serviceID, nodeID, port, serviceID).Scan(&n); err != nil {
-		return err
-	}
-	if n > 0 {
-		return fmt.Errorf("external port: %w", core.ErrConflict)
-	}
-	return s.ingressConflict(ctx, serviceID, port, nodeID)
 }
 
 func (s *orgStore) ExternalIngressNodes(ctx context.Context, serviceID string) ([]string, error) {
@@ -170,19 +167,25 @@ func (s *orgStore) SetExternalIngressNodes(ctx context.Context, serviceID string
 		if err != nil {
 			return err
 		}
-		if a.Enabled && a.MultiIngress && a.Port > 0 {
-			for _, n := range nodeIDs {
-				if err := x.portConflict(ctx, serviceID, a.Port, n); err != nil {
-					return err
-				}
-			}
+		if _, err := x.d.q.ExecContext(ctx, `DELETE FROM node_port_reservations WHERE org_id = ? AND service_id = ? AND mode = 'database_ingress'`, x.org, serviceID); err != nil {
+			return err
 		}
 		if _, err := x.d.q.ExecContext(ctx, `DELETE FROM database_external_ingress WHERE org_id = ? AND service_id = ?`, x.org, serviceID); err != nil {
 			return err
 		}
+		at := ts(now())
 		for i, n := range nodeIDs {
+			if a.Enabled && a.MultiIngress && a.Port > 0 && n != a.NodeID {
+				if err := x.portHoldConflict(ctx, serviceID, core.PublicPortTCP, a.Port, n); err != nil {
+					return err
+				}
+				if _, err := x.d.q.ExecContext(ctx, `INSERT INTO node_port_reservations(node_id, protocol, host_port, org_id, service_id, container_port, mode, created_at)
+					VALUES (?,?,?,?,?,?,?,?)`, n, string(core.PublicPortTCP), a.Port, x.org, serviceID, 0, "database_ingress", at); err != nil {
+					return mapErr(err, "external port")
+				}
+			}
 			if _, err := x.d.q.ExecContext(ctx, `INSERT INTO database_external_ingress(service_id, org_id, node_id, position, created_at) VALUES (?,?,?,?,?)`,
-				serviceID, x.org, n, i, ts(now())); err != nil {
+				serviceID, x.org, n, i, at); err != nil {
 				return mapErr(err, "external ingress node")
 			}
 		}
@@ -258,7 +261,10 @@ func (s *systemStore) ExternalPortsBetween(ctx context.Context, lo, hi int) ([]i
 	rows, err := s.d.q.QueryContext(ctx, `SELECT port FROM database_external_access WHERE port BETWEEN ? AND ?
 		UNION SELECT requested_port FROM database_external_access WHERE requested_port BETWEEN ? AND ?
 		UNION SELECT port FROM database_external_holds WHERE port BETWEEN ? AND ?
-		ORDER BY 1`, lo, hi, lo, hi, lo, hi)
+		UNION SELECT host_port FROM service_public_ports WHERE host_port BETWEEN ? AND ?
+		UNION SELECT requested_port FROM service_public_ports WHERE requested_port BETWEEN ? AND ?
+		UNION SELECT host_port FROM service_public_port_holds WHERE host_port BETWEEN ? AND ?
+		ORDER BY 1`, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi)
 	if err != nil {
 		return nil, err
 	}
@@ -275,29 +281,5 @@ func (s *systemStore) ExternalPortsBetween(ctx context.Context, lo, hi int) ([]i
 }
 
 func (s *systemStore) ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error) {
-	if nodeID == "" {
-		return nil, nil // not placed: nothing to collide with until it is
-	}
-	rows, err := s.d.q.QueryContext(ctx, `SELECT port FROM database_external_access
-			WHERE enabled = 1 AND port > 0 AND service_id <> ? AND node_id = ?
-		UNION
-		SELECT h.port FROM database_external_holds h JOIN instances i ON i.id = h.instance_id
-			WHERE h.service_id <> ? AND h.node_id = ? AND i.state IN `+liveStates+`
-		UNION
-		SELECT a.port FROM database_external_ingress g JOIN database_external_access a ON a.service_id = g.service_id
-			WHERE a.enabled = 1 AND a.multi_ingress = 1 AND a.port > 0 AND g.service_id <> ? AND g.node_id = ?
-		ORDER BY 1`, exceptServiceID, nodeID, exceptServiceID, nodeID, exceptServiceID, nodeID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int
-	for rows.Next() {
-		var p int
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
+	return s.PortsInUse(ctx, nodeID, core.PublicPortTCP, exceptServiceID)
 }

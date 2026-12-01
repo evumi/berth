@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -613,6 +614,17 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("enabled", dbexternal.ErrTLSUnsupported))
 		return
 	}
+	var releaseQuota = func() {}
+	if a.Enabled && !old.Enabled {
+		unlockQuota := lockQuota(os.OrgID())
+		var quotaOnce sync.Once
+		releaseQuota = func() { quotaOnce.Do(unlockQuota) }
+		defer releaseQuota()
+		if err := quotaError(s.quotaChecker().CheckPublicPorts(ctx, s.quotaOrg(os), svc.ID, 1)); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
 	// Choosing the platform certificate has its own preconditions (docs §4.1), checked
 	// whether or not access is enabled yet, so a client can be told it is missing something
 	// before it tries to turn access on.
@@ -713,9 +725,11 @@ func (s *server) putExternalAccess(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := dbexternal.Assign(ctx, s.d.Store, os.OrgID(), a, pol); err != nil {
+		releaseQuota()
 		s.writeError(w, r, externalErr(err))
 		return
 	}
+	releaseQuota()
 
 	resp := externalAccessResp{Warnings: []hint{}}
 	toggled := old.Enabled != a.Enabled

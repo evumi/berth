@@ -40,13 +40,14 @@ func (s *server) getOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchOrgReq struct {
-	Slug        json.RawMessage `json:"slug"` // explicitly reject immutable namespace writes
-	Name        *string         `json:"name"`
-	MaxServices *int            `json:"max_services"`
-	MaxMemoryMB *int            `json:"max_memory_mb"`
-	MaxCPUMilli *int            `json:"max_cpu_milli"`
-	MaxPreviews *int            `json:"max_previews"`
-	MaxStaticMB *int            `json:"max_static_mb"`
+	Slug           json.RawMessage `json:"slug"` // explicitly reject immutable namespace writes
+	Name           *string         `json:"name"`
+	MaxServices    *int            `json:"max_services"`
+	MaxMemoryMB    *int            `json:"max_memory_mb"`
+	MaxCPUMilli    *int            `json:"max_cpu_milli"`
+	MaxPreviews    *int            `json:"max_previews"`
+	MaxStaticMB    *int            `json:"max_static_mb"`
+	MaxPublicPorts *int            `json:"max_public_ports"`
 	// TerminalForMembers lets members open terminals (owner).
 	TerminalForMembers *bool `json:"terminal_for_members"`
 }
@@ -88,6 +89,7 @@ func (s *server) patchOrg(w http.ResponseWriter, r *http.Request) {
 		{"max_cpu_milli", req.MaxCPUMilli, &u.MaxCPUMilli, 1 << 24},
 		{"max_previews", req.MaxPreviews, &u.MaxPreviews, 10000},
 		{"max_static_mb", req.MaxStaticMB, &u.MaxStaticMB, 1 << 20},
+		{"max_public_ports", req.MaxPublicPorts, &u.MaxPublicPorts, 1000},
 	}
 	for _, q := range quotas {
 		if q.in == nil {
@@ -151,6 +153,7 @@ func orgChanges(old *core.Org, u store.OrgUpdate) map[string]fieldChange {
 		{"max_cpu_milli", old.MaxCPUMilli, u.MaxCPUMilli},
 		{"max_previews", old.MaxPreviews, u.MaxPreviews},
 		{"max_static_mb", old.MaxStaticMB, u.MaxStaticMB},
+		{"max_public_ports", old.MaxPublicPorts, u.MaxPublicPorts},
 	} {
 		if f.new != nil && *f.new != f.old {
 			out[f.name] = fieldChange{f.old, *f.new}

@@ -14,7 +14,7 @@ var coreSpecs = []*spec{
 	{name: "org regions", use: "Node regions services can deploy to, with available workers", method: "GET", path: orgP + "/regions", scope: "services:read"},
 	{name: "org update", use: "Rename or change settings (quota fields need a platform admin)", method: "PATCH", path: orgP + "/", scope: "org:admin", dataFile: true,
 		body: []field{str("name", "name", "New name"), boolean("terminal-for-members", "terminal_for_members", "Let members open terminals"),
-			num("max-services", "max_services", "Quota: services"), num("max-memory-mb", "max_memory_mb", "Quota: memory (MiB)"), num("max-cpu-milli", "max_cpu_milli", "Quota: CPU (milli)"), num("max-previews", "max_previews", "Quota: previews")}},
+			num("max-services", "max_services", "Quota: services"), num("max-memory-mb", "max_memory_mb", "Quota: memory (MiB)"), num("max-cpu-milli", "max_cpu_milli", "Quota: CPU (milli)"), num("max-previews", "max_previews", "Quota: previews"), num("max-public-ports", "max_public_ports", "Quota: public TCP/UDP ports")}},
 	{name: "org members", use: "List members", method: "GET", path: orgP + "/members", scope: "org:read"},
 	{name: "org member-add", use: "Add an existing user", method: "POST", path: orgP + "/members", scope: "org:admin", dataFile: true,
 		body: []field{req("email", "email", "User email"), req("role", "role", "owner, eng, qa or viewer"),

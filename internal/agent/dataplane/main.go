@@ -79,7 +79,7 @@ func Main(ctx context.Context, cfg MainConfig) error {
 		state []byte
 	}
 	var inherited []taken
-	for _, name := range []string{BundleForwarder, BundleExternal, BundleDNS} {
+	for _, name := range []string{BundleForwarder, BundleExternal, BundlePublicTCP, BundleDNS} {
 		if files, state, ok := handover.Take(name); ok {
 			inherited = append(inherited, taken{name, files, state})
 		}

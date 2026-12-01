@@ -308,6 +308,7 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 			err = cerr
 		}
 	}
+	o.syncPublicTCP(rctx)
 	cancel()
 	if err != nil {
 		o.log.Warn("push routes to reconnected node", "node", node.ID, "err", err)
@@ -516,6 +517,7 @@ func (o *Orchestrator) OnEvent(nodeID string, ev *agentpb.ContainerEvent) {
 			if err := o.router.RefreshRoutes(rctx); err != nil {
 				o.log.Warn("push routes after an instance moved", "instance", i.ID, "err", err)
 			}
+			o.syncPublicTCP(rctx)
 			rcancel()
 		}
 		return

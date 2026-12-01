@@ -254,6 +254,20 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 				if a != nil && a.Enabled && a.NodeID == nodeID && env.Kind == core.EnvProduction {
 					jobs[k] = &offlineJob{org: sc.OrgID, env: sc.EnvironmentID, svc: svc, dormant: true}
 				}
+			} else {
+				ports, err := os.ServicePublicPorts(ctx, svc.ID)
+				if err != nil {
+					return nil, nil, err
+				}
+				if dbexternal.HasDirectPorts(ports) && dbexternal.DirectNode(ports) == nodeID {
+					env, err := os.Environment(ctx, sc.EnvironmentID)
+					if err != nil {
+						return nil, nil, err
+					}
+					if env.Kind == core.EnvProduction {
+						jobs[k] = &offlineJob{org: sc.OrgID, env: sc.EnvironmentID, svc: svc, dormant: true}
+					}
+				}
 			}
 			continue
 		}
@@ -308,6 +322,41 @@ func (o *Orchestrator) planOffline(ctx context.Context, nodeID string) ([]*offli
 			return nil, nil, err
 		}
 		j.down, j.dormant = down, !down
+	}
+
+	// Also include dormant services with no volume scopes that reserve direct public ports on nodeID.
+	if allPub, err := o.store.System().AllServicePublicPorts(ctx); err != nil {
+		return nil, nil, fmt.Errorf("load service public ports: %w", err)
+	} else {
+		for _, p := range allPub {
+			if p.Mode != core.PublicPortDirect || p.ListenerNodeID != nodeID {
+				continue
+			}
+			os := o.store.Org(p.OrgID)
+			svc, err := os.Service(ctx, p.ServiceID)
+			if err != nil {
+				if errors.Is(err, core.ErrNotFound) {
+					continue
+				}
+				return nil, nil, fmt.Errorf("load public port service: %w", err)
+			}
+			if svc.Deleting {
+				continue
+			}
+			envs, err := os.Environments(ctx, svc.ProjectID)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, e := range envs {
+				if e.Kind != core.EnvProduction {
+					continue
+				}
+				k := key{p.OrgID, svc.ID, e.ID}
+				if jobs[k] == nil {
+					jobs[k] = &offlineJob{org: p.OrgID, env: e.ID, svc: svc, dormant: true}
+				}
+			}
+		}
 	}
 
 	list := make([]*offlineJob, 0, len(jobs))
@@ -690,6 +739,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		}
 	}
 	var prevExt *store.ExternalAccess
+	var prevPubPorts []core.ServicePublicPort
 	env, err := os.Environment(ctx, j.env)
 	if err != nil {
 		fail("could not load the deployment environment")
@@ -705,12 +755,21 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 			prev := *a
 			prevExt = &prev
 		}
+	} else if env.Kind == core.EnvProduction {
+		ports, err := os.ServicePublicPorts(ctx, j.svc.ID)
+		if err != nil {
+			fail("could not load public ports")
+			return
+		}
+		if dbexternal.HasDirectPorts(ports) && dbexternal.DirectNode(ports) == nodeID {
+			prevPubPorts = ports
+		}
 	}
-	if len(j.svc.Volumes) == 0 && prevExt == nil && spec.volumesOnly {
+	if len(j.svc.Volumes) == 0 && prevExt == nil && len(prevPubPorts) == 0 && spec.volumesOnly {
 		fail("the service no longer has data on the node; nothing was moved")
 		return
 	}
-	if len(j.svc.Volumes) == 0 && prevExt == nil {
+	if len(j.svc.Volumes) == 0 && prevExt == nil && len(prevPubPorts) == 0 {
 		id, err := o.queueOffline(ctx, j, "to move off the node being taken offline")
 		if err != nil {
 			fail("could not queue replacement")
@@ -812,6 +871,11 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 						return err
 					}
 				}
+				if len(prevPubPorts) > 0 {
+					if err := o.moveOfflinePublicPorts(rctx, tx, j.org, j.svc.ID, target, nodeID); err != nil {
+						return err
+					}
+				}
 			}
 			if spec.rollback != nil {
 				if err := spec.rollback(rctx, tx, target, placementCommitted); err != nil {
@@ -826,6 +890,9 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		}); err != nil {
 			fail(reason + "; source recovery could not be recorded; source remains fenced")
 			return
+		}
+		if placementCommitted && len(prevPubPorts) > 0 {
+			o.notifyPublicPortsDNS()
 		}
 		release()
 		o.Kick()
@@ -898,6 +965,11 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 				return err
 			}
 		}
+		if len(prevPubPorts) > 0 {
+			if err := o.moveOfflinePublicPorts(ctx, tx, j.org, j.svc.ID, nodeID, target); err != nil {
+				return err
+			}
+		}
 		if len(j.svc.Volumes) > 0 {
 			if err := os.SetVolumeNode(ctx, j.svc.ID, j.env, target); err != nil {
 				return err
@@ -927,6 +999,9 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		return
 	}
 	placementCommitted = true
+	if len(prevPubPorts) > 0 {
+		o.notifyPublicPortsDNS()
+	}
 	if j.dormant {
 		spec.report(OfflineMoved, "data moved; environment remains asleep")
 		return
@@ -1007,6 +1082,54 @@ func (o *Orchestrator) moveOfflineExternal(ctx context.Context, tx store.Store, 
 	}
 	a.NodeID = to
 	return dbexternal.Assign(ctx, tx, orgID, a, o.cfg.ExternalPolicy)
+}
+
+func (o *Orchestrator) moveOfflinePublicPorts(ctx context.Context, tx store.Store, orgID, svcID, from, to string) error {
+	ports, err := tx.Org(orgID).ServicePublicPorts(ctx, svcID)
+	if errors.Is(err, core.ErrNotFound) || len(ports) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !dbexternal.HasDirectPorts(ports) {
+		return nil
+	}
+	if dbexternal.DirectNode(ports) != from {
+		return fmt.Errorf("public port placement changed during node migration: %w", core.ErrConflict)
+	}
+	node, err := tx.System().Node(ctx, to)
+	if err != nil {
+		return err
+	}
+	for _, p := range ports {
+		if p.Mode != core.PublicPortDirect {
+			continue
+		}
+		if len(p.AllowCIDRs) > 0 && !node.ExternalAllowlist {
+			return fmt.Errorf("destination node does not enforce public port allowlists: %w", core.ErrConflict)
+		}
+		if p.Protocol == core.PublicPortUDP && o.pubPortHooks.SupportsPublicUDP != nil && !o.pubPortHooks.SupportsPublicUDP(node.ID) {
+			return fmt.Errorf("destination node does not support UDP public ports: %w", core.ErrConflict)
+		}
+	}
+	settings, err := dbexternal.LoadPublicPortSettings(ctx, tx.System())
+	if err != nil {
+		return err
+	}
+	custom, _, err := dbexternal.ParseCustomPortRanges(settings.AllowedCustomPorts, o.cfg.ExternalPolicy)
+	if err != nil {
+		return err
+	}
+	moved := make([]core.ServicePublicPort, len(ports))
+	copy(moved, ports)
+	for i := range moved {
+		if moved[i].Mode == core.PublicPortDirect {
+			moved[i].ListenerNodeID = to
+		}
+	}
+	_, err = dbexternal.AssignServicePublicPorts(ctx, tx, orgID, svcID, moved, o.cfg.ExternalPolicy, custom)
+	return err
 }
 
 func (o *Orchestrator) verifyOffline(ctx context.Context, nodeID string, j *offlineJob) error {
@@ -1175,6 +1298,36 @@ func (o *Orchestrator) offlineTarget(ctx context.Context, svc *core.Service, env
 	// The destination is where the service runs next: inside its deployment regions.
 	if allowed = regionDestinations(all, allowed, svc.DeploymentRegions); len(allowed) == 0 {
 		return "", errNoRegionDestination
+	}
+	// If this production service has direct public ports, keep only destinations where all
+	// direct ports are free and required allowlist/UDP capabilities are available.
+	if svc.Source.Type != core.SourceDatabase {
+		if env, err := o.store.Org(svc.OrgID).Environment(ctx, envID); err == nil && env.Kind == core.EnvProduction {
+			ports, err := o.store.Org(svc.OrgID).ServicePublicPorts(ctx, svc.ID)
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				return "", err
+			}
+			if dbexternal.HasDirectPorts(ports) {
+				byID := make(map[string]core.Node, len(all))
+				for _, n := range all {
+					byID[n.ID] = n
+				}
+				var filtered []string
+				for _, nid := range allowed {
+					ok, _, err := o.publicPortNodeCanHost(ctx, byID[nid], svc.ID, ports)
+					if err != nil {
+						return "", err
+					}
+					if ok {
+						filtered = append(filtered, nid)
+					}
+				}
+				if len(filtered) == 0 {
+					return "", errors.New("no eligible destination worker has the service's direct public port(s) available")
+				}
+				allowed = filtered
+			}
+		}
 	}
 	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
 	// Its data pins every replica to the destination, so the node must take all of them.

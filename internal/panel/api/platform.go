@@ -206,3 +206,24 @@ func (o userOrg) DeleteVariable(ctx context.Context, id string) error {
 	}
 	return o.OrgStore.DeleteVariable(ctx, id)
 }
+
+func (o userOrg) ServicePublicPorts(ctx context.Context, serviceID string) ([]core.ServicePublicPort, error) {
+	if o.platform(ctx, serviceID) {
+		return nil, hidden(serviceID)
+	}
+	return o.OrgStore.ServicePublicPorts(ctx, serviceID)
+}
+
+func (o userOrg) SetServicePublicPorts(ctx context.Context, serviceID string, ports []core.ServicePublicPort) error {
+	if o.platform(ctx, serviceID) {
+		return hidden(serviceID)
+	}
+	return o.OrgStore.SetServicePublicPorts(ctx, serviceID, ports)
+}
+
+func (o userOrg) PublicPortHolds(ctx context.Context, serviceID string) ([]core.PublicPortHold, error) {
+	if o.platform(ctx, serviceID) {
+		return nil, hidden(serviceID)
+	}
+	return o.OrgStore.PublicPortHolds(ctx, serviceID)
+}

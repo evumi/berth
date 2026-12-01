@@ -127,6 +127,9 @@ type Config struct {
 	// forwarder: the dataplane's external TLS routes only, no virtual IPs and no DNS (a Podman
 	// node whose forwarder is off). Ignored with Forward set.
 	Ingress RouteApplier
+	// PublicTCP serves L4 passthrough public TCP listeners (public_tcp.go) on a node without
+	// the forwarder. Ignored with Forward set.
+	PublicTCP RouteApplier
 	// Containers lists Berth's containers for the forwarder (legacy containers, local
 	// backends); nil with Forward: every environment counts as legacy.
 	Containers ContainerSource
@@ -164,6 +167,8 @@ type Manager struct {
 	fwd forwardState
 	// ingress: database external ingress listeners (ingress.go). Under mu.
 	ingress ingressState
+	// pubTCP: Phase 2 forwarded L4 TCP public port listeners (public_tcp.go). Under mu.
+	pubTCP publicTCPState
 }
 
 // SetGatewayPorts sets Config.GatewayPorts (the config server is built after the Manager).
@@ -307,6 +312,7 @@ func (m *Manager) Init(ctx context.Context) {
 		}
 	}
 	m.loadIngressLocked()
+	m.loadPublicTCPLocked()
 	if err := m.reconcileLocked(ctx); err != nil {
 		m.cfg.Log.Warn("env proxies at start", "err", err)
 	}
@@ -481,6 +487,9 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 	} else if m.cfg.Ingress != nil {
 		m.ingressOnlyLocked()
 	}
+	if m.publicTCPApplier() != nil {
+		m.preparePublicTCPLocked()
+	}
 	// A new proxy joins DNS the moment it runs, and its traffic to the backends is dropped until
 	// its allowlist entry exists: write the rules after each one, not once for all of them (an
 	// upgrade creates one proxy per service).
@@ -497,6 +506,11 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 	if m.externalApplier() != nil {
 		// After the rules: an external port's allowlist is in place before it listens.
 		if err := m.applyExternalLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if m.publicTCPApplier() != nil {
+		if err := m.applyPublicTCPLocked(); err != nil {
 			errs = append(errs, err)
 		}
 	}

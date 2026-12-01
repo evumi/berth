@@ -116,6 +116,12 @@ var platformSpecs = []*spec{
 	{name: "platform panel-domain-delete", use: "Remove the panel domain", method: "DELETE", path: "/platform/panel-domain/", scope: "platform:admin"},
 	{name: "platform panel-domain-switch", use: "Make https://<domain> the panel URL", method: "POST", path: "/platform/panel-domain/switch", scope: "platform:admin"},
 	{name: "platform panel-domain-dns-check", use: "Check a domain's DNS against the ingress nodes", method: "POST", path: "/platform/panel-domain/dns-check", scope: "platform:admin", body: []field{req("domain", "domain", "Hostname")}},
+	{name: "platform public-ports", use: "Platform custom public port allowlist and default UDP rate limit", method: "GET", path: "/platform/public-ports/", scope: "platform:admin"},
+	{name: "platform public-ports-set", use: "Update platform custom allowed public ports/ranges and default UDP rate limit", method: "PUT", path: "/platform/public-ports/", scope: "platform:admin", dataFile: true,
+		body: []field{
+			str("allowed-custom-ports", "allowed_custom_public_ports", "Comma-separated custom ports/ranges outside 20000-29999 (e.g. 1883,25565,19132)"),
+			num("udp-rate-limit-pps", "default_udp_rate_limit_pps", "Default per-IP UDP packet rate limit (0 disables)"),
+		}},
 	{name: "platform waf", use: "Platform WAF settings, node status and counters", method: "GET", path: "/platform/waf/", scope: "platform:admin"},
 	{name: "platform waf-set", use: "Replace platform WAF settings (JSON body; omitted fields take their defaults)", method: "PUT", path: "/platform/waf/", scope: "platform:admin", dataFile: true,
 		before: needsBody("--data-file is required")},

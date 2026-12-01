@@ -10,6 +10,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -174,6 +175,24 @@ func (o *Orchestrator) migrationTargetReady(ctx context.Context, svc *core.Servi
 		return fmt.Errorf("node %s has no region, and the service is limited to deployment regions; give the node a region or set the service's regions to Auto: %w", nodeName(*n), core.ErrConflict)
 	case core.ArchMismatch(arch, n.Arch):
 		return fmt.Errorf("node %s is %s, and the service's image is built for %s, so it cannot start there: %w", nodeName(*n), n.Arch, arch, core.ErrConflict)
+	}
+	// Check direct public port availability and capabilities on toNode when migrating production.
+	if svc.Source.Type != core.SourceDatabase {
+		if env, err := o.store.Org(svc.OrgID).Environment(ctx, envID); err == nil && env.Kind == core.EnvProduction {
+			ports, err := o.store.Org(svc.OrgID).ServicePublicPorts(ctx, svc.ID)
+			if err != nil && !errors.Is(err, core.ErrNotFound) {
+				return err
+			}
+			if dbexternal.HasDirectPorts(ports) {
+				ok, why, err := o.publicPortNodeCanHost(ctx, *n, svc.ID, ports)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return fmt.Errorf("node %s cannot host this service's direct public ports (%s): %w", nodeName(*n), why, core.ErrConflict)
+				}
+			}
+		}
 	}
 	// The destination's region is added to the service's regions with the switch, so capacity
 	// is checked on the node alone. Volumes are node-local: every replica lands there.

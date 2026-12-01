@@ -106,7 +106,7 @@ func CheckGeneratedName(base, name string) (string, error) {
 		return "", ErrRecordNameOutOfScope{Name: name}
 	}
 	labels := strings.Split(rest, ".")
-	if len(labels) < 2 || labels[len(labels)-1] == "db" { // the database namespace is reconcileDBRecords'
+	if len(labels) < 2 || labels[len(labels)-1] == "db" || labels[len(labels)-1] == "tcp" { // db and tcp namespaces belong to reconcileDBRecords/reconcileTCPRecords
 		return "", ErrRecordNameOutOfScope{Name: name}
 	}
 	for _, l := range labels {

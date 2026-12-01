@@ -80,9 +80,11 @@ type Store struct {
 	instances        map[string]*core.Instance
 	audit            []core.AuditEntry
 	data             *dataTables                      // P2 tables (data.go), created on first use
-	external         map[string]*store.ExternalAccess // service id -> row (external.go)
-	holds            map[string]*store.ExternalHold   // instance id -> external port hold (external.go)
-	ingress          map[string][]string              // service id -> multi-ingress nodes in preference order (external.go)
+	external         map[string]*store.ExternalAccess  // service id -> row (external.go)
+	holds            map[string]*store.ExternalHold    // instance id -> external port hold (external.go)
+	ingress          map[string][]string               // service id -> multi-ingress nodes in preference order (external.go)
+	publicPorts      map[string][]core.ServicePublicPort // service id -> rows (public_ports.go)
+	publicPortHolds  map[string][]core.PublicPortHold  // instance id -> holds (public_ports.go)
 	dbKeys           map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
 	p1               p1Tables                         // GitHub + previews (previews.go)
 	git              gitTables                        // GitLab and Gitea connections (git.go)
@@ -515,6 +517,14 @@ func (y *system) DeleteNode(ctx context.Context, id string) error {
 	for svc, ns := range s.ingress {
 		s.ingress[svc] = slices.DeleteFunc(slices.Clone(ns), func(n string) bool { return n == id })
 	}
+	for svc, ps := range s.publicPorts {
+		for i := range ps {
+			if ps[i].ListenerNodeID == id {
+				ps[i].ListenerNodeID = ""
+			}
+		}
+		s.publicPorts[svc] = ps
+	}
 	// Mirror sqlite's clearGeoDefaultNode: a stale default_node 404s the next platform save.
 	if b, ok := s.settings["geo_routing"]; ok {
 		var p core.GeoPlatform
@@ -784,7 +794,7 @@ func (o *orgStore) UpdateQuotas(ctx context.Context, org *core.Org) error {
 	if !ok {
 		return notFound("org", o.org)
 	}
-	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews, x.MaxStaticMB = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews, org.MaxStaticMB
+	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews, x.MaxStaticMB, x.MaxPublicPorts = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews, org.MaxStaticMB, org.MaxPublicPorts
 	x.Name, x.TerminalForMembers = org.Name, org.TerminalForMembers
 	return nil
 }
@@ -808,6 +818,7 @@ func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	set(&x.MaxMemoryMB, u.MaxMemoryMB)
 	set(&x.MaxCPUMilli, u.MaxCPUMilli)
 	set(&x.MaxPreviews, u.MaxPreviews)
+	set(&x.MaxPublicPorts, u.MaxPublicPorts)
 	if u.TerminalForMembers != nil {
 		x.TerminalForMembers = *u.TerminalForMembers
 	}

@@ -407,7 +407,7 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		break
 	}
 
-	if req.GetContainerPort() <= 0 {
+	if req.GetContainerPort() <= 0 && len(req.GetExternalPorts()) == 0 {
 		return &agentpb.RunContainerResult{ContainerId: id}, nil
 	}
 	// The binding appears once the container is running; it can lag start by a moment.
@@ -417,10 +417,16 @@ func (r *Runtime) RunContainer(ctx context.Context, req *agentpb.RunContainer) (
 		if err != nil {
 			return nil, fmt.Errorf("inspect container: %w", err)
 		}
-		if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
-			if extra, ok := extraBackendAddrs(ins.Container, req.GetExtraPorts(), r.backendIP); ok {
-				return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr, ExtraBackendAddrs: extra,
-					ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+		if req.GetContainerPort() > 0 {
+			if addr, ok := backendAddr(ins.Container, req.GetContainerPort(), r.backendIP); ok {
+				if extra, ok := extraBackendAddrs(ins.Container, req.GetExtraPorts(), r.backendIP); ok {
+					return &agentpb.RunContainerResult{ContainerId: id, BackendAddr: addr, ExtraBackendAddrs: extra,
+						ExternalHostPorts: publishedExternal(ins.Container, req.GetExternalPorts())}, nil
+				}
+			}
+		} else {
+			if ext := publishedExternal(ins.Container, req.GetExternalPorts()); len(ext) == len(req.GetExternalPorts()) {
+				return &agentpb.RunContainerResult{ContainerId: id, ExternalHostPorts: ext}, nil
 			}
 		}
 		if st := ins.Container.State; st != nil && !st.Running && !st.Restarting {

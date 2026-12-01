@@ -64,12 +64,13 @@ export function mockNodeResources(): NodeResourceList {
 export function mockOrgQuota(org: Org, scenario: string): OrgQuota {
   const snapshot = mockNodeResources()
   const { allocated: _allocated, available: _available, cpu_limit_milli: _limits, ...capacity } = snapshot.summary
-  const defaults = { max_services: 50, max_previews: 10, max_cpu_milli: capacity.planning!.cpu_milli, max_memory_mb: capacity.planning!.memory_mb }
+  const defaults = { max_services: 50, max_previews: 10, max_public_ports: 5, max_cpu_milli: capacity.planning!.cpu_milli, max_memory_mb: capacity.planning!.memory_mb }
   if (scenario === 'custom') { defaults.max_memory_mb = 6144; defaults.max_cpu_milli = 2750 }
   const services = F.services.filter((s) => s.org_id === org.id)
-  const usage = services.reduce((u, s) => ({ ...u, services: u.services + 1, cpu_request_milli: u.cpu_request_milli + Math.max(1, s.replicas) * cpuRequest(s.resources), cpu_milli: u.cpu_milli + Math.max(1, s.replicas) * s.resources.cpu_milli, memory_mb: u.memory_mb + Math.max(1, s.replicas) * s.resources.memory_mb }), { services: 0, cpu_request_milli: 0, cpu_milli: 0, memory_mb: 0, previews: F.environments.filter((e) => e.org_id === org.id && e.kind === 'preview' && e.status !== 'deleted').length })
+  const usage = services.reduce((u, s) => ({ ...u, services: u.services + 1, cpu_request_milli: u.cpu_request_milli + Math.max(1, s.replicas) * cpuRequest(s.resources), cpu_milli: u.cpu_milli + Math.max(1, s.replicas) * s.resources.cpu_milli, memory_mb: u.memory_mb + Math.max(1, s.replicas) * s.resources.memory_mb }), { services: 0, cpu_request_milli: 0, cpu_milli: 0, memory_mb: 0, previews: F.environments.filter((e) => e.org_id === org.id && e.kind === 'preview' && e.status !== 'deleted').length, public_ports: 0 })
   return { cpu_accounting: org.max_cpu_milli > 0 || scenario === 'custom' ? 'limits' : 'requests', defaults, usage, capacity: { ...capacity, at: snapshot.at }, limits: {
     max_services: org.max_services || defaults.max_services, max_previews: org.max_previews || defaults.max_previews,
+    max_public_ports: org.max_public_ports || defaults.max_public_ports,
     max_cpu_milli: org.max_cpu_milli || defaults.max_cpu_milli, max_memory_mb: org.max_memory_mb || defaults.max_memory_mb,
   } }
 }

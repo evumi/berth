@@ -30,11 +30,34 @@ const (
 
 // ExternalSpec is one external port of a container.
 type ExternalSpec struct {
-	HostPort      int      `json:"host_port"`
-	ContainerPort int      `json:"container_port"`
-	AllowCIDRs    []string `json:"allow_cidrs,omitempty"`
+	HostPort       int      `json:"host_port"`
+	ContainerPort  int      `json:"container_port"`
+	Protocol       string   `json:"protocol,omitempty"` // "" or "tcp", or "udp"
+	AllowCIDRs     []string `json:"allow_cidrs,omitempty"`
+	RateLimitPPS   int      `json:"rate_limit_pps,omitempty"`
+	RateLimitBurst int      `json:"rate_limit_burst,omitempty"`
 	// Closed: no source may connect (SetExternalAllowlist of a port being turned off or moved).
 	Closed bool `json:"closed,omitempty"`
+}
+
+// Proto returns the normalized protocol ("tcp" or "udp").
+func (s ExternalSpec) Proto() string {
+	if s.Protocol == "udp" {
+		return "udp"
+	}
+	return "tcp"
+}
+
+// NormalizeExternalProtocol validates and normalizes an ExternalPort protocol string.
+func NormalizeExternalProtocol(proto string) (string, error) {
+	switch proto {
+	case "", "tcp":
+		return "tcp", nil
+	case "udp":
+		return "udp", nil
+	default:
+		return "", invalid("external protocol %q must be tcp or udp", proto)
+	}
 }
 
 // reservedHostPorts are host ports of the agent itself (the edge proxy) that no database may
@@ -50,15 +73,23 @@ func ReserveHostPorts(ports ...int) {
 	}
 }
 
-// ValidateExternalPorts checks RunContainer/SetExternalAllowlist external ports: TCP ports in
-// range, host ports outside the ephemeral range and distinct, allowlists of canonical
-// prefixes.
+// ValidateExternalPorts checks RunContainer/SetExternalAllowlist external ports: TCP or UDP
+// ports in range, host ports outside the ephemeral range and distinct per protocol, allowlists
+// of canonical prefixes, and non-negative rate limits.
 func ValidateExternalPorts(ports []*agentpb.ExternalPort) error {
 	if len(ports) > maxExternalPorts {
 		return invalid("at most %d external ports", maxExternalPorts)
 	}
-	seen := map[int32]bool{}
+	type protoPort struct {
+		proto string
+		port  int32
+	}
+	seen := map[protoPort]bool{}
 	for _, p := range ports {
+		proto, err := NormalizeExternalProtocol(p.GetProtocol())
+		if err != nil {
+			return err
+		}
 		if c := p.GetContainerPort(); c <= 0 || c > 65535 {
 			return invalid("external container port %d", c)
 		}
@@ -66,13 +97,14 @@ func ValidateExternalPorts(ports []*agentpb.ExternalPort) error {
 		if h < minExternalPort || h > 65535 || (h >= ephemeralMin && h <= ephemeralMax) {
 			return invalid("external host port %d must be %d-65535 and outside %d-%d", h, minExternalPort, ephemeralMin, ephemeralMax)
 		}
-		if seen[h] {
-			return invalid("duplicate external host port %d", h)
+		key := protoPort{proto: proto, port: h}
+		if seen[key] {
+			return invalid("duplicate external %s host port %d", proto, h)
 		}
 		if _, ok := reservedHostPorts.Load(h); ok {
 			return invalid("external host port %d is used by the agent (edge proxy)", h)
 		}
-		seen[h] = true
+		seen[key] = true
 		if len(p.GetAllowCidrs()) > maxExternalCIDRs {
 			return invalid("at most %d allowed ranges per external port", maxExternalCIDRs)
 		}
@@ -80,6 +112,12 @@ func ValidateExternalPorts(ports []*agentpb.ExternalPort) error {
 			if _, err := ParseAllowCIDR(c); err != nil {
 				return err
 			}
+		}
+		if r := p.GetRateLimitPps(); r < 0 || r > 10000 {
+			return invalid("external rate limit %d out of range (0-10000)", r)
+		}
+		if b := p.GetRateLimitBurst(); b < 0 || b > 10000 {
+			return invalid("external rate limit burst %d out of range (0-10000)", b)
 		}
 	}
 	return nil
@@ -98,10 +136,25 @@ func ParseAllowCIDR(s string) (netip.Prefix, error) {
 func specsOf(ports []*agentpb.ExternalPort) []ExternalSpec {
 	out := make([]ExternalSpec, 0, len(ports))
 	for _, p := range ports {
-		out = append(out, ExternalSpec{HostPort: int(p.GetHostPort()), ContainerPort: int(p.GetContainerPort()),
-			AllowCIDRs: append([]string(nil), p.GetAllowCidrs()...)})
+		proto := ""
+		if p.GetProtocol() == "udp" {
+			proto = "udp"
+		}
+		out = append(out, ExternalSpec{
+			HostPort:       int(p.GetHostPort()),
+			ContainerPort:  int(p.GetContainerPort()),
+			Protocol:       proto,
+			AllowCIDRs:     append([]string(nil), p.GetAllowCidrs()...),
+			RateLimitPPS:   int(p.GetRateLimitPps()),
+			RateLimitBurst: int(p.GetRateLimitBurst()),
+		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].HostPort < out[j].HostPort })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].HostPort != out[j].HostPort {
+			return out[i].HostPort < out[j].HostPort
+		}
+		return out[i].Proto() < out[j].Proto()
+	})
 	return out
 }
 
@@ -122,7 +175,7 @@ func ParseExternalLabel(v string) ([]ExternalSpec, error) {
 	return out, nil
 }
 
-// externalHostPorts is the set of external host ports (as Docker prints them) in labels.
+// externalHostPorts is the set of external TCP host ports (as Docker prints them) in labels.
 func externalHostPorts(labels map[string]string) map[string]bool {
 	specs, err := ParseExternalLabel(labels[LabelExternal])
 	if err != nil || len(specs) == 0 {
@@ -130,7 +183,9 @@ func externalHostPorts(labels map[string]string) map[string]bool {
 	}
 	out := make(map[string]bool, len(specs))
 	for _, s := range specs {
-		out[strconv.Itoa(s.HostPort)] = true
+		if s.Proto() == "tcp" {
+			out[strconv.Itoa(s.HostPort)] = true
+		}
 	}
 	return out
 }
@@ -142,7 +197,11 @@ func publishedExternal(ins container.InspectResponse, ports []*agentpb.ExternalP
 	}
 	var out []int32
 	for _, p := range ports {
-		port, _ := network.PortFrom(uint16(p.GetContainerPort()), network.TCP)
+		proto := network.TCP
+		if p.GetProtocol() == "udp" {
+			proto = network.UDP
+		}
+		port, _ := network.PortFrom(uint16(p.GetContainerPort()), proto)
 		want := strconv.Itoa(int(p.GetHostPort()))
 		for _, b := range ins.NetworkSettings.Ports[port] {
 			if b.HostPort == want {

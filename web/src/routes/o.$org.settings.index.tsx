@@ -43,6 +43,7 @@ const toValues = (o: Org) => ({
   max_cpu_milli: String(o.max_cpu_milli),
   max_previews: String(o.max_previews),
   max_static_mb: String(o.max_static_mb ?? 0),
+  max_public_ports: String(o.max_public_ports),
 })
 
 function OrgSettingsPage() {
@@ -64,6 +65,7 @@ function OrgSettingsPage() {
           max_cpu_milli: Number(v.max_cpu_milli) || 0,
           max_previews: Number(v.max_previews) || 0,
           max_static_mb: Number(v.max_static_mb) || 0,
+          max_public_ports: Number(v.max_public_ports) || 0,
         }),
       }),
     onSuccess: (o) => {
@@ -80,6 +82,7 @@ function OrgSettingsPage() {
   const quotas = [
     ['max_services', t.orgSettings.maxServices],
     ['max_previews', t.orgSettings.maxPreviews],
+    ['max_public_ports', t.orgSettings.maxPublicPorts],
     ['max_memory_mb', t.orgSettings.maxMemory],
     ['max_cpu_milli', t.orgSettings.maxCpu],
     ['max_static_mb', t.orgSettings.maxStatic],

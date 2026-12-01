@@ -22,7 +22,7 @@ func TestValidateExtraPorts(t *testing.T) {
 		{"twice", func(r *agentpb.RunContainer) { r.ExtraPorts = []int32{5001, 5001} }, false},
 		{"zero", func(r *agentpb.RunContainer) { r.ExtraPorts = []int32{0} }, false},
 		{"too large", func(r *agentpb.RunContainer) { r.ExtraPorts = []int32{70000} }, false},
-		{"too many", func(r *agentpb.RunContainer) { r.ExtraPorts = []int32{1, 2, 3, 4, 5} }, false},
+		{"too many", func(r *agentpb.RunContainer) { r.ExtraPorts = []int32{1, 2, 3, 4, 5, 6, 7, 8, 9} }, false},
 		{"no service port", func(r *agentpb.RunContainer) { r.ExtraPorts, r.ContainerPort = []int32{5001}, 0 }, false},
 		{"also external", func(r *agentpb.RunContainer) {
 			r.ExtraPorts = []int32{5001}

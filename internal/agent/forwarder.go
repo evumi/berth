@@ -187,7 +187,7 @@ func newForwarder(ctx context.Context, cfg Config) (*eastwest.Forward, func(), s
 	}
 	dpCtl.Store(&dataplaneCtl{client: client, sup: sup, log: log, dataDir: cfg.DataDir, stopLoop: stopLoop})
 	f := &eastwest.Forward{
-		Routes: client.Routes(), External: client.External(), DNS: client.DNS(),
+		Routes: client.Routes(), External: client.External(), PublicTCP: client.PublicTCP(), DNS: client.DNS(),
 		Link: link, Alloc: alloc, Range: rng.Masked(), Local: local,
 		Fallback: func() []netip.Addr { return vipdns.ContainerFallback(resolvConf, systemdResolvConf) },
 		Options:  func() []string { return eastwest.HostDNSOptions(resolvConf) },

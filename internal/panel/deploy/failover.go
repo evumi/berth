@@ -13,6 +13,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -122,6 +123,7 @@ func (o *Orchestrator) refreshRoutesAsync(nodeID string, onlineOnly bool) {
 		if err := o.router.RefreshRoutes(ctx); err != nil && base.Err() == nil {
 			o.log.Warn("refresh routes after node status change", "node", nodeID, "err", err)
 		}
+		o.syncPublicTCP(ctx)
 	}()
 }
 
@@ -325,16 +327,10 @@ func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []c
 			o.log.Warn("failover replacement failed repeatedly; not queued again", "node", n.ID, "service", svc.ID, "failed", failed)
 			continue
 		}
-		pending = pending || waiting || !moved
 		if moved {
+			pending = pending || waiting
 			continue
 		}
-		d := &core.Deployment{
-			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,
-			EnvironmentID: i.EnvironmentID, Status: core.DeployQueued, Trigger: "config",
-			CreatedAt: o.cfg.Now(),
-		}
-		o.keepImage(ctx, os, d)
 		// Cancellation and fresh connection checks cover a reconnect while tenant rows were read.
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -342,6 +338,33 @@ func (o *Orchestrator) queueFailover(ctx context.Context, n *core.Node, live []c
 		if current, err := o.offlineNode(ctx, n.ID); current == nil || err != nil {
 			return err
 		}
+		if svc.Source.Type != core.SourceDatabase && env.Kind == core.EnvProduction {
+			ports, err := os.ServicePublicPorts(ctx, svc.ID)
+			if err != nil {
+				return fmt.Errorf("load public ports of %s: %w", svc.ID, err)
+			}
+			if dbexternal.HasDirectPorts(ports) && dbexternal.DirectNode(ports) == n.ID {
+				target, err := o.findPublicPortTarget(ctx, n.ID, svc, env.ID, ports)
+				if err != nil {
+					return fmt.Errorf("find failover target for public ports of %s: %w", svc.ID, err)
+				}
+				if target == "" {
+					o.log.Warn("skipping failover: direct public port conflicts on all online workers", "node", n.ID, "service", svc.ID)
+					continue
+				}
+				if err := o.migrateDirectPublicPorts(ctx, i.OrgID, svc.ID, target, ports); err != nil {
+					o.log.Warn("skipping failover: could not migrate direct public ports", "node", n.ID, "service", svc.ID, "target", target, "err", err)
+					continue
+				}
+			}
+		}
+		pending = true
+		d := &core.Deployment{
+			ID: newID("dep_"), OrgID: i.OrgID, ProjectID: svc.ProjectID, ServiceID: svc.ID,
+			EnvironmentID: i.EnvironmentID, Status: core.DeployQueued, Trigger: "config",
+			CreatedAt: o.cfg.Now(),
+		}
+		o.keepImage(ctx, os, d)
 		if err := os.CreateDeployment(ctx, d); err != nil {
 			return fmt.Errorf("queue redeploy of %s: %w", svc.ID, err)
 		}

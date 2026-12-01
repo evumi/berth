@@ -1,4 +1,4 @@
-import type { DomainDNSRecord, ValkeyMode } from './types'
+import type { DomainDNSRecord, PlatformPublicPortsSettings, PublicPortInput, ServicePublicPortsResponse, ValkeyMode } from './types'
 import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
@@ -562,7 +562,7 @@ export const api = {
   quota: (org: string) => request<OrgQuota>(`${o(org)}/quota`),
   updateOrg: (
     org: string,
-    body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb' | 'terminal_for_members'>>,
+    body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb' | 'max_public_ports' | 'terminal_for_members'>>,
   ) => request<Org>(o(org), { method: 'PATCH', body }),
   orgStaticStorage: (org: string) => request<StaticStorageConfigView>(`${o(org)}/static-storage`),
   putOrgStaticStorage: (org: string, body: StaticStorageConfigInput) =>
@@ -974,6 +974,12 @@ export const api = {
     const r = await request<PanelDnsCheck>('/platform/panel-domain/dns-check', { method: 'POST', body: { domain } })
     return { ...r, resolved: r.resolved ?? [], expected: r.expected ?? [] }
   },
+  publicPorts: (org: string, svc: string) => request<ServicePublicPortsResponse>(`${o(org)}/services/${id(svc)}/public-ports`),
+  putPublicPorts: (org: string, svc: string, ports: PublicPortInput[]) =>
+    request<ServicePublicPortsResponse>(`${o(org)}/services/${id(svc)}/public-ports`, { method: 'PUT', body: { ports } }),
+  platformPublicPorts: () => request<PlatformPublicPortsSettings>('/platform/public-ports'),
+  putPlatformPublicPorts: (body: { allowed_custom_public_ports: string; default_udp_rate_limit_pps: number }) =>
+    request<PlatformPublicPortsSettings>('/platform/public-ports', { method: 'PUT', body }),
 
   // GitHub App
   githubApp: () => request<GitHubApp>('/github/app'),

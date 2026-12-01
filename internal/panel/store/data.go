@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // P2 data and ecosystem: database links, backups, notification channels. These types live here
@@ -399,6 +401,20 @@ type DataStore interface {
 	// ExternalHolds lists the holds of a service's live instances.
 	ExternalHolds(ctx context.Context, serviceID string) ([]ExternalHold, error)
 
+	// ServicePublicPorts lists the public TCP/UDP ports configured on a service of this org.
+	ServicePublicPorts(ctx context.Context, serviceID string) ([]core.ServicePublicPort, error)
+	// SetServicePublicPorts replaces the public TCP/UDP ports of a service of this org in one
+	// transaction, syncing node_port_reservations and checking unified reservations and live holds.
+	// Returns core.ErrConflict on any (node, protocol, host_port) collision without leaking tenant info.
+	SetServicePublicPorts(ctx context.Context, serviceID string, ports []core.ServicePublicPort) error
+	// HoldPublicPort records a direct public port an instance of this org is about to publish.
+	HoldPublicPort(ctx context.Context, h *core.PublicPortHold) error
+	// PublicPortHolds lists the live direct public port holds of a service of this org.
+	PublicPortHolds(ctx context.Context, serviceID string) ([]core.PublicPortHold, error)
+	// CountOrgPublicPorts counts enabled database external ports plus configured service public
+	// ports in this org, excluding exceptServiceID when non-empty.
+	CountOrgPublicPorts(ctx context.Context, exceptServiceID string) (int, error)
+
 	// DatabaseKey returns the signing key of a database service in an environment,
 	// core.ErrNotFound when none is stored.
 	DatabaseKey(ctx context.Context, serviceID, envID string) (*DatabaseKey, error)
@@ -429,11 +445,16 @@ type DataSystemStore interface {
 	BackupsRunning(ctx context.Context) ([]Backup, error)
 	// BackupRestoresRunning returns unfinished backup restores across orgs (for restart recovery).
 	BackupRestoresRunning(ctx context.Context) ([]BackupRestore, error)
-	// ExternalPortsInUse lists the ports reserved on nodeID by other services (any org): enabled
-	// external access rows placed on nodeID and the holds of live instances there (a port that
-	// is closing). A database that is not placed yet reserves nothing, so nodeID "" returns
-	// nothing: its port is checked on the node it is placed on. Only port numbers leave this call.
+	// ExternalPortsInUse lists the TCP ports reserved on nodeID by other services (any org).
+	// Equivalent to PortsInUse(ctx, nodeID, core.PublicPortTCP, exceptServiceID).
 	ExternalPortsInUse(ctx context.Context, nodeID, exceptServiceID string) ([]int, error)
+	// PortsInUse lists the host ports reserved on nodeID for protocol ("tcp" or "udp") by any
+	// service other than exceptServiceID (across all orgs): unified node_port_reservations plus
+	// live container holds. Only port numbers leave this call.
+	PortsInUse(ctx context.Context, nodeID string, protocol core.PublicPortProtocol, exceptServiceID string) ([]int, error)
+	// AllServicePublicPorts lists all configured service public ports across orgs (for the
+	// panel's forwarded TCP proxy manager and DNS reconciler; callers reload each service via OrgStore).
+	AllServicePublicPorts(ctx context.Context) ([]core.ServicePublicPort, error)
 	// ExternalIngressTargets lists every ingress node of every enabled multi-ingress database
 	// across orgs (the reconciler loads each service through its org's store afterwards).
 	ExternalIngressTargets(ctx context.Context) ([]ExternalIngress, error)

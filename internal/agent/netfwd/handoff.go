@@ -34,10 +34,11 @@ type routeHandoff struct {
 }
 
 type sessionHandoff struct {
-	Route  string          `json:"route"`
-	Member *netip.AddrPort `json:"member,omitempty"` // Redis: the member it was sent to
-	Client int             `json:"client"`
-	Server int             `json:"server"`
+	Route   string          `json:"route"`
+	Member  *netip.AddrPort `json:"member,omitempty"`  // Redis: the member it was sent to
+	Backend *netip.AddrPort `json:"backend,omitempty"` // ordinary: the backend it was sent to (least_conn)
+	Client  int             `json:"client"`
+	Server  int             `json:"server"`
 	// UpDone: the client's FIN was passed on (client->server ended); DownDone: the server's.
 	UpDone   bool `json:"up_done,omitempty"`
 	DownDone bool `json:"down_done,omitempty"`
@@ -190,6 +191,10 @@ func (f *Forwarder) Handoff() (files []*os.File, state []byte, err error) {
 			a := s.member.addr
 			sh.Member = &a
 		}
+		if s.backend.IsValid() {
+			a := s.backend
+			sh.Backend = &a
+		}
 		files = append(files, cf, sf)
 		st.Sessions = append(st.Sessions, sh)
 		passed++
@@ -323,8 +328,15 @@ func (r *route) resume(client, server *net.TCPConn, sh sessionHandoff) bool {
 		m = &member{addr: *sh.Member}
 	}
 	s := newSession(client, server, m)
+	if sh.Backend != nil && sh.Backend.IsValid() {
+		s.backend = *sh.Backend
+	}
 	s.upDone, s.downDone = sh.UpDone, sh.DownDone
-	if n := r.active.Add(1); n > int64(r.f.cfg.MaxConns) {
+	maxConns := r.spec().MaxConns
+	if maxConns <= 0 {
+		maxConns = r.f.cfg.MaxConns
+	}
+	if n := r.active.Add(1); n > int64(maxConns) {
 		r.active.Add(-1)
 		s.close()
 		return false

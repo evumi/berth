@@ -40,11 +40,12 @@ type Org struct {
 	Slug      string    `json:"slug"`
 	Name      string    `json:"name"`
 	// Quotas; zero means the platform default.
-	MaxServices int `json:"max_services"`
-	MaxMemoryMB int `json:"max_memory_mb"`
-	MaxCPUMilli int `json:"max_cpu_milli"`
-	MaxPreviews int `json:"max_previews"`
-	MaxStaticMB int `json:"max_static_mb"`
+	MaxServices    int `json:"max_services"`
+	MaxMemoryMB    int `json:"max_memory_mb"`
+	MaxCPUMilli    int `json:"max_cpu_milli"`
+	MaxPreviews    int `json:"max_previews"`
+	MaxStaticMB    int `json:"max_static_mb"`
+	MaxPublicPorts int `json:"max_public_ports"`
 	// TerminalForMembers lets members (not only owners) open terminals into containers.
 	TerminalForMembers bool `json:"terminal_for_members"`
 }

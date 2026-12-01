@@ -818,6 +818,7 @@ func TestCrossTenant(t *testing.T) {
 	addBackupExtCrossTenantCases(t, db, a, b, cases)
 	addStaticSiteCrossTenantCases(t, db, a, b, cases)
 	addRBACCollabCrossTenantCases(t, db, a, b, cases)
+	addPublicPortCrossTenantCases(t, db, a, b, cases)
 
 	iface := reflect.TypeFor[store.OrgStore]()
 	var missing []string

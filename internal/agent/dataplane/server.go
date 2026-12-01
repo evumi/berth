@@ -28,6 +28,7 @@ const (
 	BundleForwarder = "netfwd"
 	BundleDNS       = "vipdns"
 	BundleExternal  = "netfwd-ext"
+	BundlePublicTCP = "netfwd-pub"
 )
 
 // ServerConfig wires a Server.
@@ -73,10 +74,12 @@ type Server struct {
 	mu       sync.Mutex // serializes configuration changes
 	fwd      *netfwd.Forwarder
 	ext      *netfwd.Forwarder
+	pub      *netfwd.Forwarder
 	dns      *vipdns.Server
 	gen      uint64
 	routes   map[string]netfwd.RouteSpec // with credentials, memory only
 	extSpecs map[string]netfwd.RouteSpec
+	pubSpecs map[string]netfwd.RouteSpec
 	nets     map[string]vipdns.Network
 	errs     map[string]string // section -> error of its last apply
 	restored int               // sessions taken over at start
@@ -96,13 +99,14 @@ func NewServer(cfg ServerConfig) *Server {
 		cfg.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, started: time.Now(), routes: map[string]netfwd.RouteSpec{}, extSpecs: map[string]netfwd.RouteSpec{},
-		nets: map[string]vipdns.Network{}, errs: map[string]string{}, open: map[*net.UnixConn]bool{}}
+		pubSpecs: map[string]netfwd.RouteSpec{}, nets: map[string]vipdns.Network{}, errs: map[string]string{}, open: map[*net.UnixConn]bool{}}
 	s.local.Store(&map[netip.AddrPort]netip.AddrPort{})
 	if cfg.DNS.Log == nil {
 		s.cfg.DNS.Log = cfg.Log
 	}
 	s.fwd = netfwd.New(s.fwdConfig())
 	s.ext = netfwd.New(s.fwdConfig())
+	s.pub = netfwd.New(s.fwdConfig())
 	s.dns = vipdns.New(s.cfg.DNS)
 	s.done = make(chan struct{})
 	switch {
@@ -192,10 +196,13 @@ func (s *Server) Restore(name string, files []*os.File, state []byte) error {
 		return errors.New("dataplane: closed")
 	}
 	switch name {
-	case BundleForwarder, BundleExternal:
+	case BundleForwarder, BundleExternal, BundlePublicTCP:
 		cur := s.fwd
-		if name == BundleExternal {
+		switch name {
+		case BundleExternal:
 			cur = s.ext
+		case BundlePublicTCP:
+			cur = s.pub
 		}
 		if len(cur.Stats()) > 0 {
 			closeAll()
@@ -208,9 +215,12 @@ func (s *Server) Restore(name string, files []*os.File, state []byte) error {
 			n += int(st.Active)
 		}
 		s.restored += n
-		if name == BundleExternal {
+		switch name {
+		case BundleExternal:
 			s.ext = f
-		} else {
+		case BundlePublicTCP:
+			s.pub = f
+		default:
 			s.fwd = f
 		}
 		s.log.Info("dataplane: sockets taken over", "bundle", name, "routes", len(f.Stats()), "sessions", n)
@@ -242,7 +252,7 @@ func (s *Server) Handoff() (map[string][]*os.File, map[string][]byte, error) {
 	var errs []error
 	for name, h := range map[string]interface {
 		Handoff() ([]*os.File, []byte, error)
-	}{BundleForwarder: s.fwd, BundleExternal: s.ext, BundleDNS: s.dns} {
+	}{BundleForwarder: s.fwd, BundleExternal: s.ext, BundlePublicTCP: s.pub, BundleDNS: s.dns} {
 		fs, st, err := h.Handoff()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
@@ -264,6 +274,7 @@ func (s *Server) Close() {
 	s.closed = true
 	s.fwd.Close()
 	s.ext.Close()
+	s.pub.Close()
 	_ = s.dns.Close()
 }
 
@@ -419,7 +430,7 @@ func (s *Server) hello() Hello {
 	s.mu.Unlock()
 	why := s.notReady()
 	h := Hello{Protocol: Protocol, Version: s.cfg.Version, PID: os.Getpid(), Ready: why == "", Reason: why,
-		Retrying: why != "" && s.probing.Load(), Started: s.started, Generation: gen}
+		Retrying: why != "" && s.probing.Load(), Started: s.started, Generation: gen, PublicTCP: true}
 	if s.cfg.Stale != nil {
 		h.Stale = s.cfg.Stale()
 	}
@@ -439,8 +450,13 @@ func (s *Server) status() Status {
 		st.Sessions += r.Active
 		st.ExtActive += r.Active
 	}
+	for _, r := range s.pub.Stats() {
+		st.PublicTCP++
+		st.Sessions += r.Active
+		st.PublicTCPActive += r.Active
+	}
 	st.Networks = len(s.nets)
-	for _, k := range []string{"routes", "dns", "external"} {
+	for _, k := range []string{"routes", "dns", "external", "public_tcp"} {
 		if e := s.errs[k]; e != "" {
 			st.Errors = append(st.Errors, k+": "+e)
 		}
@@ -501,6 +517,18 @@ func (s *Server) apply(a *ApplyRequest) error {
 		note("external", s.ext.Apply(specs))
 		s.extSpecs = byKey(specs)
 	}
+	if a.PublicTCP != nil {
+		specs := make([]netfwd.RouteSpec, 0, len(*a.PublicTCP))
+		for _, r := range *a.PublicTCP {
+			sp := toSpec(r)
+			sp.TLS = nil
+			sp.Redis = nil
+			sp.CloseSessionsOnRemove = true
+			specs = append(specs, sp)
+		}
+		note("public_tcp", s.pub.Apply(specs))
+		s.pubSpecs = byKey(specs)
+	}
 	return errors.Join(errs...)
 }
 
@@ -542,6 +570,7 @@ func (s *Server) release() ([]AdoptRequest, []*os.File, error) {
 	}
 	s.released = true
 	s.ext.Close()
+	s.pub.Close()
 	var out []AdoptRequest
 	var all []*os.File
 	for _, part := range []struct {
@@ -572,7 +601,7 @@ func (s *Server) RouteKeys() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []string
-	for _, st := range append(s.fwd.Stats(), s.ext.Stats()...) {
+	for _, st := range append(append(s.fwd.Stats(), s.ext.Stats()...), s.pub.Stats()...) {
 		out = append(out, st.Key)
 	}
 	sort.Strings(out)

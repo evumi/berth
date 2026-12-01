@@ -57,6 +57,9 @@ type Forward struct {
 	// External serves the TLS listeners of database external ports (RedisRoute.external) on
 	// every host address; nil: none (the panel keeps a container for them).
 	External RouteApplier
+	// PublicTCP serves L4 passthrough TCP public ports (ApplyPublicTCPProxy) on every host
+	// address; nil: none.
+	PublicTCP RouteApplier
 	DNS      DNSApplier
 	Link     vip.Link
 	Alloc    VIPAllocator

@@ -98,6 +98,8 @@ var platformCases = []specCase{
 	{args: []string{"platform", "otel-set", "--cpu-limit", "1"}, errContains: "--enabled is required"},
 	{spec: "platform edge-cache", args: []string{"platform", "edge-cache"}, method: "GET", uri: "/api/v1/platform/edge-cache/"},
 	{spec: "platform edge-cache-set", args: []string{"platform", "edge-cache-set", "--memory-mb", "512", "--disk-mb", "0"}, method: "PUT", uri: "/api/v1/platform/edge-cache/", body: `{"memory_mb":512,"disk_mb":0}`},
+	{spec: "platform public-ports", args: []string{"platform", "public-ports"}, method: "GET", uri: "/api/v1/platform/public-ports/"},
+	{spec: "platform public-ports-set", args: []string{"platform", "public-ports-set", "--allowed-custom-ports", "1883,25565", "--udp-rate-limit-pps", "500"}, method: "PUT", uri: "/api/v1/platform/public-ports/", body: `{"allowed_custom_public_ports":"1883,25565","default_udp_rate_limit_pps":500}`},
 	{spec: "platform edge-overview", args: []string{"platform", "edge-overview"}, method: "GET", uri: "/api/v1/platform/edge/overview"},
 	{spec: "platform storage", args: []string{"platform", "storage", "--fresh", "1"}, method: "GET", uri: "/api/v1/platform/storage/?fresh=1"},
 	{spec: "platform storage-cleanup-preview", args: []string{"platform", "storage-cleanup-preview", "--node", "node_1", "--images", "--build-cache"}, method: "POST", uri: "/api/v1/platform/storage/cleanup/preview", body: `{"node_id":"node_1","images":true,"build_cache":true}`},

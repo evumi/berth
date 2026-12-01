@@ -28,17 +28,20 @@ func HealthProbe(svc *core.Service, inst *core.Instance, req *agentpb.CheckHealt
 	case inst.ServiceKind() == core.ServiceGRPC:
 		req.Probe, req.GrpcService, req.Path = probeGRPC, inst.GRPCService, ""
 	case inst.ServiceKind() == core.ServiceBackground:
-		// Created without a health command: nothing to probe (probed() is false).
+		// Without health.command: if a TCP public port populated BackendAddr, TCP dial probe it
+		// (clear HTTP Path so agent health checker performs TCP connect). Otherwise probed() is false.
+		req.Probe, req.Path = "", ""
 	default:
 		req.Probe, req.ProbePasswordEnv = databases.HealthProbe(svc)
 	}
 	return req
 }
 
-// probed reports whether an instance is health checked at all: a published port, or a Berth
-// health check. Anything else is healthy while its container runs.
+// probed reports whether an instance is health checked at all: a published TCP port (including a
+// background service's first TCP public port), or a Berth health check command. UDP-only and
+// non-networked background services without health.command are healthy while their container runs.
 func probed(inst *core.Instance) bool {
-	return inst.Healthcheck || inst.BackendAddr != "" && inst.ServiceKind() != core.ServiceBackground
+	return inst.Healthcheck || inst.BackendAddr != ""
 }
 
 // containerChecked reports a background service whose liveness is its own health command.

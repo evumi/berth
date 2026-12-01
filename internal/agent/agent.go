@@ -998,6 +998,9 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		RegionalCells:           true,
 		Dataplane:               dataplaneStatus(),
 		DbForwarderOffReason:    a.dbForwarderOffReason(),
+		PublicUdp:               true,
+		PublicTcpForwarder:      a.publicTCPForwarder(),
+		PublicTcpProxyProtocol:  a.publicTCPForwarder(),
 	}, nil
 }
 
@@ -1044,6 +1047,12 @@ func (a *agent) isolation() (bool, string) {
 func (a *agent) dbIngress() bool {
 	i, ok := a.envProxies.(DBIngress)
 	return ok && i.Ingress()
+}
+
+// publicTCPForwarder is Hello.public_tcp_forwarder and Hello.public_tcp_proxy_protocol.
+func (a *agent) publicTCPForwarder() bool {
+	p, ok := a.envProxies.(PublicTCPProxy)
+	return ok && p.PublicTCPForwarder()
 }
 
 // dbIngressStatus is Heartbeat.db_ingress (nil: none).

@@ -73,6 +73,32 @@ func TestListensOn(t *testing.T) {
 	}
 }
 
+func TestUDPBoundOnAndGuard(t *testing.T) {
+	const udpTable = `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops
+   0: 00000000:4ABC 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 1 2 0000000000000000 0
+   1: 0100007F:4ABD 0100007F:1234 01 00000000:00000000 00:00000000 00000000     0        0 2 2 0000000000000000 0
+`
+	for _, c := range []struct {
+		port int
+		want bool
+	}{{0x4ABC, true}, {0x4ABD, true}, {0x4ABE, false}} {
+		got, err := boundOn(strings.NewReader(udpTable), c.port, "07", "01")
+		if err != nil || got != c.want {
+			t.Errorf("udp port %d: %v %v", c.port, got, err)
+		}
+	}
+	g := &externalPortGuard{
+		listening:    func(p int) (bool, error) { return p == 25565, nil },
+		listeningUDP: func(p int) (bool, error) { return p == 29132, nil },
+	}
+	if err := g.check([]*agentpb.ExternalPort{{HostPort: 25565, ContainerPort: 25565, Protocol: "udp"}}); err != nil {
+		t.Fatalf("UDP 25565 should not be blocked by TCP listener on 25565: %v", err)
+	}
+	if err := g.check([]*agentpb.ExternalPort{{HostPort: 29132, ContainerPort: 19132, Protocol: "udp"}}); err == nil {
+		t.Fatal("UDP 29132 should be blocked by UDP listener on 29132")
+	}
+}
+
 type fakeExtProxies struct {
 	prepared int
 	err      error

@@ -56,6 +56,7 @@ type Client struct {
 	routes    *[]Route
 	dns       *map[string]DNSNet
 	ext       *[]Route
+	pub       *[]Route
 	local     *map[netip.AddrPort]netip.AddrPort
 	hello     *Hello
 	status    *Status
@@ -315,9 +316,9 @@ func (c *Client) push() error {
 		return ErrDown
 	}
 	c.mu.Lock()
-	a := &ApplyRequest{Generation: c.gen, Routes: c.routes, DNS: c.dns, External: c.ext, Local: c.local}
+	a := &ApplyRequest{Generation: c.gen, Routes: c.routes, DNS: c.dns, External: c.ext, PublicTCP: c.pub, Local: c.local}
 	c.mu.Unlock()
-	if a.Routes == nil && a.DNS == nil && a.External == nil && a.Local == nil {
+	if a.Routes == nil && a.DNS == nil && a.External == nil && a.PublicTCP == nil && a.Local == nil {
 		return nil
 	}
 	return c.sendApplyLocked(a)
@@ -350,6 +351,9 @@ func (c *Client) set(fill func(a *ApplyRequest)) error {
 	if tmp.External != nil {
 		c.ext = tmp.External
 	}
+	if tmp.PublicTCP != nil {
+		c.pub = tmp.PublicTCP
+	}
 	if tmp.Local != nil {
 		c.local = tmp.Local
 	}
@@ -374,6 +378,9 @@ func (c *Client) set(fill func(a *ApplyRequest)) error {
 	}
 	if tmp.External != nil {
 		a.External = c.ext
+	}
+	if tmp.PublicTCP != nil {
+		a.PublicTCP = c.pub
 	}
 	if tmp.Local != nil {
 		a.Local = c.local
@@ -412,6 +419,15 @@ func (c *Client) ApplyExternal(specs []netfwd.RouteSpec) error {
 	return c.set(func(a *ApplyRequest) { a.External = &rs })
 }
 
+// ApplyPublicTCP replaces the L4 passthrough public TCP routes.
+func (c *Client) ApplyPublicTCP(specs []netfwd.RouteSpec) error {
+	rs := make([]Route, 0, len(specs))
+	for _, s := range specs {
+		rs = append(rs, FromSpec(s))
+	}
+	return c.set(func(a *ApplyRequest) { a.PublicTCP = &rs })
+}
+
 // ApplyDNS replaces the gateway DNS networks (eastwest.DNSApplier).
 func (c *Client) ApplyDNS(nets map[string]vipdns.Network) error {
 	n := fromNets(nets)
@@ -430,6 +446,9 @@ func (c *Client) Routes() RouteApplierFunc { return c.ApplyRoutes }
 
 // External adapts the client to an applier of external TLS routes.
 func (c *Client) External() RouteApplierFunc { return c.ApplyExternal }
+
+// PublicTCP adapts the client to an applier of L4 passthrough public TCP routes.
+func (c *Client) PublicTCP() RouteApplierFunc { return c.ApplyPublicTCP }
 
 // DNS adapts the client to the DNS applier.
 func (c *Client) DNS() DNSApplierFunc { return c.ApplyDNS }

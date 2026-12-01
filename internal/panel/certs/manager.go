@@ -112,6 +112,10 @@ type Config struct {
 	// db.<BaseDomain> -> IPv4) that database external access currently wants. Sync
 	// reconciles the platform's default DNS provider to match it. nil: no reconciliation.
 	DBRecordsWanted func(ctx context.Context) (map[string]string, error)
+	// TCPRecordsWanted, when set, returns the full map of DNS A records (hostname under
+	// tcp.<BaseDomain> -> IPv4) that service public TCP/UDP ports currently want. Sync
+	// reconciles the platform's default DNS provider to match it. nil: no reconciliation.
+	TCPRecordsWanted func(ctx context.Context) (map[string]string, error)
 }
 
 func (c *Config) defaults() {
@@ -637,6 +641,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 	}
 
 	m.reconcileDBRecords(ctx)
+	m.reconcileTCPRecords(ctx)
 	return nil
 }
 

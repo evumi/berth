@@ -17,6 +17,7 @@ import (
 	"github.com/evumi/berth/internal/berthjson"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/deploymentvars"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/routing"
@@ -56,9 +57,10 @@ type run struct {
 	only                []string // nodes the image exists on (locally built images)
 	imageArch           string   // architecture the image was built for ("" when unknown)
 	vars                map[string]string
-	duckEnv             map[string]string     // platform DuckDB variables, over vars
-	ext                 *store.ExternalAccess // enabled database external access (external.go)
-	ownImage            bool                  // image is in the panel registry and was built by this service
+	duckEnv             map[string]string        // platform DuckDB variables, over vars
+	ext                 *store.ExternalAccess    // enabled database external access (external.go)
+	pubPorts            []core.ServicePublicPort // production TCP/UDP public ports (public_ports.go)
+	ownImage            bool                     // image is in the panel registry and was built by this service
 	userCancelled       atomic.Bool
 	noCancel            atomic.Bool
 	freshResourceConfig bool
@@ -272,6 +274,9 @@ func (r *run) execute(ctx context.Context) error {
 		return r.executeStatic(ctx)
 	}
 	if r.ext, err = r.loadExternal(ctx); err != nil {
+		return err
+	}
+	if r.pubPorts, err = r.loadPublicPorts(ctx); err != nil {
 		return err
 	}
 
@@ -1294,6 +1299,11 @@ func (r *run) appSpec() instanceSpec {
 			}
 		}
 	}
+	for _, ep := range r.publicPortExtraPorts(r.publicPortContainerPort()) {
+		if !slices.Contains(spec.extraPorts, ep) {
+			spec.extraPorts = append(spec.extraPorts, ep)
+		}
+	}
 	return spec
 }
 
@@ -1333,7 +1343,11 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	var extPorts []*agentpb.ExternalPort
 	var err error
 	if spec.external {
-		extPorts, err = r.externalPorts(ctx, node)
+		if r.ext != nil {
+			extPorts, err = r.externalPorts(ctx, node)
+		} else if dbexternal.HasDirectPorts(r.pubPorts) {
+			extPorts, err = r.directPublicPorts(ctx, node)
+		}
 	}
 	var files []*agentpb.ContainerFile
 	if err == nil {
@@ -1341,7 +1355,11 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		files = append(files, spec.files...)
 	}
 	if err == nil {
-		err = r.holdExternal(ctx, inst, node, extPorts)
+		if r.ext != nil {
+			err = r.holdExternal(ctx, inst, node, extPorts)
+		} else if len(extPorts) > 0 {
+			err = r.holdPublicPorts(ctx, inst, node, extPorts)
+		}
 	}
 	if err != nil {
 		inst.State = core.InstanceFailed
@@ -1382,11 +1400,12 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 		labels["berth.no_exec"] = "1"
 	}
 	otelSpec, env := r.applyOTel(ctx, inst, spec, env)
+	containerPort := r.publicPortContainerPort()
 	runReq := &agentpb.RunContainer{
 		InstanceId: inst.ID, Image: spec.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
 		Network: networkName(r.env.ID), NetworkAliases: serviceNetworkAliases(spec.aliases, r.svc, r.env), Env: env,
 		Labels:        labels,
-		ContainerPort: int32(r.svc.Port), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
+		ContainerPort: int32(containerPort), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
@@ -1444,8 +1463,8 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	if spec.pin {
 		r.pinVolumes(ctx, node.ID)
 	}
-	if r.svc.Port > 0 && run.GetBackendAddr() == "" {
-		return inst, fmt.Errorf("instance %s started but the agent reported no address for port %d", inst.ID, r.svc.Port)
+	if containerPort > 0 && run.GetBackendAddr() == "" {
+		return inst, fmt.Errorf("instance %s started but the agent reported no address for port %d", inst.ID, containerPort)
 	}
 	if err := checkExternal(extPorts, run.GetExternalHostPorts(), node); err != nil {
 		return inst, err

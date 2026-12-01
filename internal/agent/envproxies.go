@@ -80,6 +80,9 @@ func newEnvProxies(ctx context.Context, cfg Config, otelGRPCPort int) (*eastwest
 			ing, closeIng, iwhy := newIngressDataplane(ctx, cfg)
 			if ing != nil {
 				ecfg.Ingress = ing
+				if ctl := dpCtl.Load(); ctl != nil {
+					ecfg.PublicTCP = ctl.client.PublicTCP()
+				}
 				closeFwd = closeIng
 				cfg.Logger.Info("database ingress listeners served by the dataplane (the forwarder is off on this node)")
 			} else {

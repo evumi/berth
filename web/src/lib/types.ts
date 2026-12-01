@@ -35,11 +35,12 @@ export interface Org {
   max_previews: number
   /** Static site storage quota in MiB (0 = platform default 1024 MiB). */
   max_static_mb?: number
+  max_public_ports: number
   /** Members (not only owners) may open a terminal into running containers. Viewers never can. */
   terminal_for_members: boolean
 }
 
-export type QuotaLimits = Pick<Org, 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb'>
+export type QuotaLimits = Pick<Org, 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb' | 'max_public_ports'>
 
 export interface ResourceAmounts {
   cpu_milli: number
@@ -67,7 +68,7 @@ export interface OrgQuota {
   cpu_accounting: 'requests' | 'limits'
   limits: QuotaLimits
   defaults: QuotaLimits
-  usage: ResourceAmounts & { services: number; previews: number; cpu_request_milli: number; static_bytes?: number }
+  usage: ResourceAmounts & { services: number; previews: number; cpu_request_milli: number; static_bytes?: number; public_ports?: number }
   capacity: ClusterCapacity & { at: string }
 }
 
@@ -3412,4 +3413,82 @@ export interface PitrView {
   reported_at?: string
   bases: PitrBase[]
   restores: PitrRestore[]
+}
+
+export type PublicPortProtocol = 'tcp' | 'udp'
+export type PublicPortMode = 'direct' | 'forwarded'
+
+export interface PublicPortInput {
+  id?: string
+  container_port: number
+  protocol: PublicPortProtocol
+  host_port: number
+  mode: PublicPortMode
+  allow_cidrs: string[]
+  proxy_protocol?: boolean
+  listener_node_id?: string
+  rate_limit_pps?: number
+}
+
+export interface PublicPortView {
+  id: string
+  container_port: number
+  protocol: PublicPortProtocol
+  requested_port: number
+  host_port: number
+  mode: PublicPortMode
+  allow_cidrs: string[]
+  open_to_all: boolean
+  proxy_protocol: boolean
+  listener_node_id?: string
+  rate_limit_pps?: number
+  host?: string
+  host_source?: string
+  address?: string
+  dns_address?: string
+  state: string
+  reason?: string
+  allowlist_enforced?: boolean
+  allowlist_error?: string
+  allowlist_error_code?: string
+}
+
+export interface PublicPortNodeOption {
+  node_id: string
+  name: string
+  region?: string
+  host?: string
+  ingress: boolean
+  proxy_protocol: boolean
+}
+
+export interface PublicPortClosing {
+  protocol: PublicPortProtocol
+  host_port: number
+}
+
+export interface ServicePublicPortsResponse {
+  available: boolean
+  unavailable_reason?: string
+  ports: PublicPortView[]
+  closing_ports: PublicPortClosing[]
+  dns_host?: string
+  auto_min: number
+  auto_max: number
+  allowed_custom_public_ports: string
+  default_udp_rate_limit_pps: number
+  max_per_service: number
+  org_used: number
+  org_limit: number
+  listener_nodes: PublicPortNodeOption[]
+  redeploy_queued?: boolean
+  warnings: string[]
+}
+
+export interface PlatformPublicPortsSettings {
+  allowed_custom_public_ports: string
+  default_udp_rate_limit_pps: number
+  auto_min: number
+  auto_max: number
+  reserved_ports: number[]
 }

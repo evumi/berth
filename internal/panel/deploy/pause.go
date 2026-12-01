@@ -160,6 +160,7 @@ func (o *Orchestrator) stopPaused(ctx context.Context, os store.OrgStore, svc *c
 	if err := o.refresh(ctx); err != nil {
 		o.log.Warn("pause service: routes", "service", svc.ID, "err", err)
 	}
+	o.notifyPublicPortsDNS()
 	rep.ContainersStopped, rep.ContainersQueued = o.stopAll(ctx, os, stop, map[string]int{svc.ID: svc.StopGrace})
 	return rep, nil
 }
@@ -237,6 +238,7 @@ func (o *Orchestrator) ResumeService(ctx context.Context, orgID, serviceID, by s
 	if err := o.refresh(ctx); err != nil {
 		o.log.Warn("resume service: routes", "service", svc.ID, "err", err)
 	}
+	o.notifyPublicPortsDNS()
 	o.Kick()
 	o.log.Info("service resumed", "org", orgID, "service", svc.ID, "deployments", len(queued), "not_started", len(stopped))
 	svc, err = os.Service(ctx, svc.ID)

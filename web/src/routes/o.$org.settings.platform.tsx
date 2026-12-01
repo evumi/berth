@@ -20,6 +20,7 @@ import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
 import { TrustedGitHostsSection } from '@/components/git-connections'
 import { StaticStorageSettingsCard } from '@/components/static-storage-settings'
+import { PlatformPublicPortsSection } from '@/components/public-ports'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
 interface PlatformSearch {
@@ -90,6 +91,7 @@ function PlatformSections() {
       {section === 'domain' && <PanelDomainSection />}
       {section === 'git' && <TrustedGitHostsSection />}
       {section === 'staticStorage' && <StaticStorageSettingsCard scope="platform" org={org} canEdit />}
+      {section === 'publicPorts' && <PlatformPublicPortsSection />}
       {(section === 'preview' || section === 'providers' || section === 'certificates') && (
         <React.Suspense key={section} fallback={<SettingsSkeleton variant={section === 'providers' || section === 'certificates' ? 'list' : 'form'} />}>
           <HTTPSSettings key={section} scope="platform" org={org} canWrite section={section} />

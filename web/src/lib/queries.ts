@@ -110,6 +110,8 @@ export const qk = {
   platformStaticStorage: ['platform', 'static-storage'] as const,
   orgStaticStorage: (org: string) => ['org', org, 'static-storage'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
+  platformPublicPorts: ['platform', 'public-ports'] as const,
+  publicPorts: (org: string, s: string) => ['org', org, 'service', s, 'public-ports'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
   databaseCatalog: ['database-catalog'] as const,
@@ -354,6 +356,8 @@ export const q = {
         return d.cert.status === 'pending' ? 5_000 : d.cert.status === 'failed' ? 30_000 : false
       },
     }),
+  platformPublicPorts: () => queryOptions({ queryKey: qk.platformPublicPorts, queryFn: api.platformPublicPorts, retry: false }),
+  publicPorts: (org: string, s: string) => queryOptions({ queryKey: qk.publicPorts(org, s), queryFn: () => api.publicPorts(org, s), refetchInterval: 15_000 }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   databaseCatalog: () => queryOptions({ queryKey: qk.databaseCatalog, queryFn: () => api.databaseCatalog(), staleTime: 10 * 60_000 }),
   databaseStorage: (org: string, s: string, env?: string) =>

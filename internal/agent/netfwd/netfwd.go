@@ -122,6 +122,18 @@ type RouteSpec struct {
 	// Near are the Backends in the client's region: they are dialled first, round robin, and the
 	// others only after every one of them failed or is marked down. Empty: all are equal.
 	Near []netip.AddrPort `json:",omitempty"`
+	// Balance selects the backend balancing policy for non-Redis routes: "" or "round_robin"
+	// (default) or "least_conn" (prefer backend with fewest active forwarded connections).
+	Balance string `json:",omitempty"`
+	// ProxyProtocolV2, when true, writes a HAProxy PROXY protocol v2 binary header to the
+	// backend carrying the accepted client's source/destination address and port before copying.
+	ProxyProtocolV2 bool `json:",omitempty"`
+	// MaxConns overrides Config.MaxConns for this route when > 0.
+	MaxConns int `json:",omitempty"`
+	// CloseSessionsOnRemove closes established sessions immediately when the route is removed
+	// or closed (used for public TCP forwarded ports so deleting/closing a port terminates
+	// active plaintext sessions while rolling backend updates still drain gracefully).
+	CloseSessionsOnRemove bool `json:",omitempty"`
 	// Redis, when set, makes the route follow the member reporting role:master instead.
 	Redis *RedisSpec
 	// TLS, when set, terminates TLS on the listener (a database's external port, §14): clients
@@ -162,6 +174,12 @@ func (s RouteSpec) validate() error {
 	}
 	if s.TLS != nil && s.Device != "" {
 		return fmt.Errorf("netfwd: route %q: a TLS route is not bound to a bridge", s.Key)
+	}
+	if s.Balance != "" && s.Balance != "round_robin" && s.Balance != "least_conn" {
+		return fmt.Errorf("netfwd: route %q: invalid balance %q", s.Key, s.Balance)
+	}
+	if s.MaxConns < 0 {
+		return fmt.Errorf("netfwd: route %q: negative max_conns %d", s.Key, s.MaxConns)
 	}
 	for _, b := range append(append([]netip.AddrPort(nil), s.Backends...), redisMembers(s.Redis)...) {
 		if !b.IsValid() || b.Port() == 0 || b.Addr().IsUnspecified() {
@@ -238,8 +256,9 @@ func (f *Forwarder) Apply(specs []RouteSpec) error {
 		}
 		// Ordinary sessions keep going to the backend they reached; a Redis session loses the
 		// probe that would close it on a demotion, so it is closed now, and so is a TLS session
-		// (a closed external port must not keep serving).
-		r.close(r.redis != nil || r.tls != nil)
+		// or a public TCP port whose CloseSessionsOnRemove flag is set (a closed external port
+		// must not keep serving).
+		r.close(r.redis != nil || r.tls != nil || r.spec().CloseSessionsOnRemove)
 		delete(f.routes, k)
 	}
 	keys := make([]string, 0, len(want))
@@ -391,7 +410,7 @@ func (f *Forwarder) open(s RouteSpec) (*route, error) {
 // route's certificate state (nil: plaintext, or a TLS route restored without its key, which
 // accepts nothing until Apply supplies one).
 func (f *Forwarder) start(s RouteSpec, ln net.Listener, seed netip.AddrPort, tc *tlsState) *route {
-	r := &route{f: f, key: s.Key, env: s.Env, ln: ln, sessions: map[*session]struct{}{}, down: map[netip.AddrPort]time.Time{}, serveDone: make(chan struct{}), stop: make(chan struct{})}
+	r := &route{f: f, key: s.Key, env: s.Env, ln: ln, sessions: map[*session]struct{}{}, down: map[netip.AddrPort]time.Time{}, backendConns: map[netip.AddrPort]int64{}, serveDone: make(chan struct{}), stop: make(chan struct{})}
 	if s.TLS != nil && tc == nil {
 		tc = &tlsState{ready: make(chan struct{}), postgres: s.TLS.Postgres}
 	}
@@ -418,10 +437,11 @@ type route struct {
 
 	rr atomic.Uint64
 
-	mu       sync.Mutex
-	sessions map[*session]struct{}
-	down     map[netip.AddrPort]time.Time // backend -> skipped until
-	closed   bool
+	mu           sync.Mutex
+	sessions     map[*session]struct{}
+	down         map[netip.AddrPort]time.Time // backend -> skipped until
+	backendConns map[netip.AddrPort]int64     // backend -> active sessions (least_conn)
+	closed       bool
 
 	active, accepted, dialErrors, refused, handshakeErrors atomic.Int64
 
@@ -527,7 +547,12 @@ func (r *route) handle(c net.Conn) {
 		_ = c.Close()
 		return
 	}
-	if n := r.active.Add(1); n > int64(r.f.cfg.MaxConns) {
+	spec := r.spec()
+	maxConns := spec.MaxConns
+	if maxConns <= 0 {
+		maxConns = r.f.cfg.MaxConns
+	}
+	if n := r.active.Add(1); n > int64(maxConns) {
 		r.active.Add(-1)
 		r.refused.Add(1)
 		_ = client.Close()
@@ -551,19 +576,41 @@ func (r *route) handle(c net.Conn) {
 	}
 	var (
 		server *net.TCPConn
+		picked netip.AddrPort
 		m      *member
 	)
 	if r.redis != nil {
 		server, m = r.redis.connect()
 	} else {
-		server = r.dialAny()
+		server, picked = r.dialAny()
 	}
 	if server == nil {
 		r.refused.Add(1)
 		_ = front.Close()
 		return
 	}
+	if spec.ProxyProtocolV2 {
+		var src, dst netip.AddrPort
+		if a, ok := client.RemoteAddr().(*net.TCPAddr); ok {
+			src = a.AddrPort()
+		}
+		if a, ok := client.LocalAddr().(*net.TCPAddr); ok {
+			dst = a.AddrPort()
+		}
+		_ = server.SetWriteDeadline(time.Now().Add(r.f.t.DialTimeout))
+		err := WriteProxyV2(server, src, dst)
+		_ = server.SetWriteDeadline(time.Time{})
+		if err != nil {
+			r.dialErrors.Add(1)
+			r.refused.Add(1)
+			r.f.cfg.Log.Debug("forwarder proxy protocol v2 write", "route", r.key, "err", err)
+			_ = server.Close()
+			_ = front.Close()
+			return
+		}
+	}
 	s := newSession(front, server, m)
+	s.backend = picked
 	if !r.register(s) {
 		setupDone()
 		s.close()
@@ -587,18 +634,27 @@ func (r *route) run(s *session) {
 
 // dialAny tries every backend once: first the near ones that are not marked down, then the
 // others that are not, then the ones whose last dial failed (near first). Within each group it
-// starts at the next in round-robin order.
-func (r *route) dialAny() *net.TCPConn {
+// starts at the next in round-robin order, or orders by fewest active sessions when Balance is
+// "least_conn" (breaking ties via round-robin).
+func (r *route) dialAny() (*net.TCPConn, netip.AddrPort) {
 	spec := r.spec()
 	bs := spec.Backends
 	if len(bs) == 0 {
-		return nil
+		return nil, netip.AddrPort{}
 	}
 	turn := int(r.rr.Add(1) - 1)
 	now := time.Now()
+	leastConn := spec.Balance == "least_conn"
 	var nearUp, farUp, nearDown, farDown []netip.AddrPort
+	var counts map[netip.AddrPort]int64
+	if leastConn {
+		counts = make(map[netip.AddrPort]int64, len(bs))
+	}
 	r.mu.Lock()
 	for _, b := range bs {
+		if leastConn {
+			counts[b] = r.backendConns[b]
+		}
 		near := slices.Contains(spec.Near, b)
 		down := false
 		if until, ok := r.down[b]; ok && now.Before(until) {
@@ -618,14 +674,20 @@ func (r *route) dialAny() *net.TCPConn {
 	r.mu.Unlock()
 	// Rotate each group by its own length: a start taken over all backends would hand the near
 	// ones uneven shares ([far far far n1 n2] would send n1 four of five connections).
-	rotate := func(g []netip.AddrPort) []netip.AddrPort {
+	orderGroup := func(g []netip.AddrPort) []netip.AddrPort {
 		if len(g) < 2 {
 			return g
 		}
 		k := turn % len(g)
-		return slices.Concat(g[k:], g[:k])
+		g = slices.Concat(g[k:], g[:k])
+		if leastConn {
+			sort.SliceStable(g, func(i, j int) bool {
+				return counts[g[i]] < counts[g[j]]
+			})
+		}
+		return g
 	}
-	nearUp, farUp, nearDown, farDown = rotate(nearUp), rotate(farUp), rotate(nearDown), rotate(farDown)
+	nearUp, farUp, nearDown, farDown = orderGroup(nearUp), orderGroup(farUp), orderGroup(nearDown), orderGroup(farDown)
 	order := slices.Concat(nearUp, farUp, nearDown, farDown)
 	for _, b := range order {
 		c, err := r.f.dial(context.Background(), b)
@@ -633,7 +695,7 @@ func (r *route) dialAny() *net.TCPConn {
 			r.mu.Lock()
 			delete(r.down, b)
 			r.mu.Unlock()
-			return c
+			return c, b
 		}
 		r.dialErrors.Add(1)
 		r.f.cfg.Log.Debug("forwarder dial", "route", r.key, "backend", b.String(), "err", err)
@@ -641,7 +703,7 @@ func (r *route) dialAny() *net.TCPConn {
 		r.down[b] = time.Now().Add(r.f.t.DownFor)
 		r.mu.Unlock()
 	}
-	return nil
+	return nil, netip.AddrPort{}
 }
 
 func (r *route) register(s *session) bool {
@@ -651,12 +713,22 @@ func (r *route) register(s *session) bool {
 		return false
 	}
 	r.sessions[s] = struct{}{}
+	if s.backend.IsValid() {
+		r.backendConns[s.backend]++
+	}
 	r.mu.Unlock()
 	if r.redis != nil && s.member != nil && !r.redis.register(s) {
 		// The master changed between the dial and now: the session never runs, so it must not
 		// stay listed (Handoff waits for every listed session to halt).
 		r.mu.Lock()
 		delete(r.sessions, s)
+		if s.backend.IsValid() {
+			if n := r.backendConns[s.backend] - 1; n > 0 {
+				r.backendConns[s.backend] = n
+			} else {
+				delete(r.backendConns, s.backend)
+			}
+		}
 		r.mu.Unlock()
 		close(s.halted)
 		return false
@@ -667,6 +739,13 @@ func (r *route) register(s *session) bool {
 func (r *route) unregister(s *session) {
 	r.mu.Lock()
 	delete(r.sessions, s)
+	if s.backend.IsValid() {
+		if n := r.backendConns[s.backend] - 1; n > 0 {
+			r.backendConns[s.backend] = n
+		} else {
+			delete(r.backendConns, s.backend)
+		}
+	}
 	r.mu.Unlock()
 	if r.redis != nil && s.member != nil {
 		r.redis.unregister(s)
@@ -681,11 +760,12 @@ type halfConn interface {
 
 // session is one forwarded connection.
 type session struct {
-	client halfConn // *net.TCPConn, or *tls.Conn on a TLS route
-	server *net.TCPConn
-	member *member       // Redis: the member it was sent to
-	halted chan struct{} // closed when its copying stopped
-	once   sync.Once
+	client  halfConn // *net.TCPConn, or *tls.Conn on a TLS route
+	server  *net.TCPConn
+	backend netip.AddrPort // ordinary route: backend chosen by dialAny
+	member  *member        // Redis: the member it was sent to
+	halted  chan struct{}  // closed when its copying stopped
+	once    sync.Once
 
 	mu sync.Mutex
 	// upDone: the client's FIN was passed on to the server (client->server ended);

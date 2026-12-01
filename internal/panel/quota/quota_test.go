@@ -128,3 +128,41 @@ func TestDedicatedStorageCountsAgainstQuota(t *testing.T) {
 		t.Fatalf("storage service count bypass: %v", err)
 	}
 }
+
+func TestCheckPublicPorts(t *testing.T) {
+	ctx := context.Background()
+	os, pid := setup(t, core.Org{MaxPublicPorts: 3}, svc(1, 128, 100), svc(1, 128, 100))
+	svcs, err := os.Services(ctx, pid)
+	if err != nil || len(svcs) != 2 {
+		t.Fatalf("services: %v (%d)", err, len(svcs))
+	}
+	// One database external port + 2 service public ports = 3 (at limit).
+	if err := os.SetExternalAccess(ctx, &store.ExternalAccess{
+		ServiceID: svcs[0].ID, Enabled: true, Port: 25432, NodeID: "n1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Checker{}).CheckPublicPorts(ctx, os, svcs[1].ID, 2); err != nil {
+		t.Fatalf("1 DB + 2 service ports should fit limit 3: %v", err)
+	}
+	if err := (Checker{}).CheckPublicPorts(ctx, os, svcs[1].ID, 3); !errors.Is(err, core.ErrQuotaExceeded) {
+		t.Fatalf("1 DB + 3 service ports should exceed limit 3: %v", err)
+	}
+	// Updating existing service's ports replaces its count rather than double-counting.
+	if err := os.SetServicePublicPorts(ctx, svcs[1].ID, []core.ServicePublicPort{
+		{ID: "p1", ContainerPort: 25565, Protocol: core.PublicPortTCP, HostPort: 25565, Mode: core.PublicPortDirect, ListenerNodeID: "n1"},
+		{ID: "p2", ContainerPort: 19132, Protocol: core.PublicPortUDP, HostPort: 29132, Mode: core.PublicPortDirect, ListenerNodeID: "n1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Checker{}).CheckPublicPorts(ctx, os, svcs[1].ID, 2); err != nil {
+		t.Fatalf("updating svcs[1] in place should not double-count: %v", err)
+	}
+	u, err := ReadUsage(ctx, os)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.PublicPorts != 3 {
+		t.Fatalf("ReadUsage.PublicPorts = %d, want 3", u.PublicPorts)
+	}
+}

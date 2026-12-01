@@ -1073,3 +1073,31 @@ func (o scopedOrg) DeleteStaticBundle(ctx context.Context, deploymentID string) 
 	}
 	return o.OrgStore.DeleteStaticBundle(ctx, deploymentID)
 }
+
+func (o scopedOrg) ServicePublicPorts(ctx context.Context, serviceID string) ([]core.ServicePublicPort, error) {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.ServicePublicPorts(ctx, serviceID)
+}
+
+func (o scopedOrg) SetServicePublicPorts(ctx context.Context, serviceID string, ports []core.ServicePublicPort) error {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return err
+	}
+	return o.OrgStore.SetServicePublicPorts(ctx, serviceID, ports)
+}
+
+func (o scopedOrg) HoldPublicPort(ctx context.Context, h *core.PublicPortHold) error {
+	if _, err := o.serviceProject(ctx, h.ServiceID); err != nil {
+		return err
+	}
+	return o.OrgStore.HoldPublicPort(ctx, h)
+}
+
+func (o scopedOrg) PublicPortHolds(ctx context.Context, serviceID string) ([]core.PublicPortHold, error) {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.PublicPortHolds(ctx, serviceID)
+}

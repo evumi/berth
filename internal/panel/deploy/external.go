@@ -46,12 +46,13 @@ func (r *run) loadExternal(ctx context.Context) (*store.ExternalAccess, error) {
 	return a, nil
 }
 
-// pinnedNode is the node an enabled external access holds its port on ("" when not placed).
+// pinnedNode is the node an enabled database external access or direct service public port
+// holds its port reservation on ("" when not placed).
 func (r *run) pinnedNode() string {
-	if r.ext == nil {
-		return ""
+	if r.ext != nil {
+		return r.ext.NodeID
 	}
-	return r.ext.NodeID
+	return dbexternal.DirectNode(r.pubPorts)
 }
 
 // placeOnly narrows the placement to the external access node.
@@ -113,12 +114,19 @@ func (r *run) externalPorts(ctx context.Context, node core.Node) ([]*agentpb.Ext
 }
 
 // checkExternal fails a start whose agent did not publish the requested external ports (an
-// agent older than the feature ignores the field).
+// agent older than the feature ignores the field). Counts multiplicities so publishing both
+// TCP and UDP on the same host port verifies both bindings.
 func checkExternal(want []*agentpb.ExternalPort, got []int32, node core.Node) error {
+	have := map[int32]int{}
+	for _, p := range got {
+		have[p]++
+	}
 	for _, p := range want {
-		if !slices.Contains(got, p.GetHostPort()) {
-			return fmt.Errorf("the agent on node %s did not publish external port %d (upgrade the agent to use database external access)", nodeName(node), p.GetHostPort())
+		hp := p.GetHostPort()
+		if have[hp] <= 0 {
+			return fmt.Errorf("the agent on node %s did not publish external port %d (upgrade the agent to use external ports)", nodeName(node), hp)
 		}
+		have[hp]--
 	}
 	return nil
 }

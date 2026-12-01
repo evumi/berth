@@ -49,6 +49,7 @@ export const orgs: Org[] = [
     max_memory_mb: 0,
     max_cpu_milli: 0,
     max_previews: 0,
+    max_public_ports: 0,
     terminal_for_members: false,
   },
   {
@@ -60,6 +61,7 @@ export const orgs: Org[] = [
     max_memory_mb: 4096,
     max_cpu_milli: 4000,
     max_previews: 3,
+    max_public_ports: 5,
     terminal_for_members: false,
   },
 ]

@@ -164,6 +164,11 @@ type Deps struct {
 	// StaticStore manages zero-container static site .site bundle storage (local, internal_s3, external_s3).
 	StaticStore StaticStorageManager
 	DatabaseIngress DatabaseIngress
+	// PublicTCPProxy, PublicPortAllowlists, and PublicPortCaps back service public TCP/UDP ports
+	// (public_ports.go). Nil: routes still save settings and redeploy on changes.
+	PublicTCPProxy       PublicTCPProxy
+	PublicPortAllowlists PublicPortAllowlists
+	PublicPortCaps       PublicPortCaps
 	// DNSResolver backs POST .../external-access/dns-check (external.go). Nil: net.DefaultResolver.
 	DNSResolver DNSResolver
 	// Credentials reveals a database service's own credentials (*secrets.Box). Nil: the
@@ -613,6 +618,11 @@ func (s *server) routes() http.Handler {
 				r.Post("/switch", s.switchPanelDomain)
 				r.Post("/dns-check", s.checkPanelDomainDNS)
 			})
+			r.Route("/platform/public-ports", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformPublicPorts)
+				r.Put("/", s.putPlatformPublicPorts)
+			})
 
 			r.Route("/orgs/{org}", func(r chi.Router) {
 				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }), s.loadOrgAccess, s.requireProjectScope)
@@ -754,6 +764,8 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/node-migrations", s.listServiceMigrations)
 				r.Post("/services/{service}/node-migrations", s.migrateService)
 				r.Get("/services/{service}/domains", s.listDomains)
+				r.Get("/services/{service}/public-ports", s.getPublicPorts)
+				r.With(arch).Put("/services/{service}/public-ports", s.putPublicPorts)
 				r.Get("/services/{service}/domain-dns-targets", s.serviceDomainDNSTargets)
 				r.With(arch).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)
 				r.With(arch).Post("/services/{service}/domains/{domain}/dns-auto", s.setDomainDNSAuto)

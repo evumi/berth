@@ -39,17 +39,27 @@ const (
 
 // ExternalRule is one external port to filter.
 type ExternalRule struct {
-	// Host: the port is the dataplane's own TLS listener (no container, no DNAT): only the
+	// Host: the port is the dataplane's own listener (no container, no DNAT): only the
 	// INPUT chain matches it, and allowed sources are accepted there, so a host firewall in
 	// INPUT does not close a port Docker's DNAT used to route around it.
-	Host          bool
-	Bridge        string // the container's network interface
-	HostPort      uint16
-	ContainerPort uint16
-	Allow         []netip.Prefix // empty: every address, unless Closed
+	Host           bool
+	Bridge         string // the container's network interface
+	Protocol       string // "" or "tcp", or "udp"
+	HostPort       uint16
+	ContainerPort  uint16
+	Allow          []netip.Prefix // empty: every address, unless Closed
+	RateLimitPPS   int            // >0: per-srcip iptables hashlimit (packets/sec)
+	RateLimitBurst int            // >0: hashlimit burst (default max(2*pps, 50))
 	// Closed: no source may connect (a list whose entries were all unreadable must not mean
 	// "open to everyone").
 	Closed bool
+}
+
+func (r ExternalRule) proto() string {
+	if r.Protocol == "udp" {
+		return "udp"
+	}
+	return "tcp"
 }
 
 // ExternalContainer is a container with external ports, as Docker lists it.
@@ -104,9 +114,15 @@ func renderExternal(w func(string, ...any), rules []ExternalRule, bridges []stri
 		if rs[i].HostPort != rs[j].HostPort {
 			return rs[i].HostPort < rs[j].HostPort
 		}
+		if rs[i].proto() != rs[j].proto() {
+			return rs[i].proto() < rs[j].proto()
+		}
 		return rs[i].Bridge < rs[j].Bridge
 	})
 	for _, r := range rs {
+		if r.Protocol != "" && r.Protocol != "tcp" && r.Protocol != "udp" {
+			return fmt.Errorf("external protocol %q", r.Protocol)
+		}
 		if !r.Host && !ifaceRE.MatchString(r.Bridge) {
 			return fmt.Errorf("bridge name %q", r.Bridge)
 		}
@@ -119,14 +135,35 @@ func renderExternal(w func(string, ...any), rules []ExternalRule, bridges []stri
 				}
 				continue
 			}
-			if r.HostPort == 0 || r.ContainerPort == 0 || (len(r.Allow) == 0 && !r.Closed) {
+			if r.HostPort == 0 || r.ContainerPort == 0 || (len(r.Allow) == 0 && !r.Closed && r.RateLimitPPS <= 0) {
 				continue
 			}
+			proto := r.proto()
 			// Matched on the conntrack tuple like the isolation chain: the original destination
 			// port is the host port, the reply comes from the container port.
-			match := fmt.Sprintf("-o %s -p tcp -m conntrack --ctstate DNAT --ctorigdstport %d --ctreplsrcport %d", r.Bridge, r.HostPort, r.ContainerPort)
+			match := fmt.Sprintf("-o %s -p %s -m conntrack --ctstate DNAT --ctorigdstport %d --ctreplsrcport %d", r.Bridge, proto, r.HostPort, r.ContainerPort)
+			hashTag := "f"
 			if chain == ChainExternalInput {
-				match = fmt.Sprintf("! -i lo -p tcp --dport %d", r.HostPort)
+				match = fmt.Sprintf("! -i lo -p %s --dport %d", proto, r.HostPort)
+				hashTag = "i"
+			}
+			if !r.Closed && r.RateLimitPPS > 0 {
+				pps := min(r.RateLimitPPS, 10000)
+				burst := r.RateLimitBurst
+				if burst <= 0 {
+					burst = max(pps*2, 50)
+				}
+				// Linux xt_hashlimit caps burst at 10000 and name at 15 chars (IFNAMSIZ-1).
+				burst = min(burst, 10000)
+				protoTag := byte('t')
+				if proto == "udp" {
+					protoTag = 'u'
+				}
+				w("-A %s %s -m hashlimit --hashlimit-above %d/sec --hashlimit-burst %d --hashlimit-mode srcip --hashlimit-name bp_%s_%c_%d -j DROP",
+					chain, match, pps, burst, hashTag, protoTag, r.HostPort)
+			}
+			if len(r.Allow) == 0 && !r.Closed {
+				continue
 			}
 			allow := append([]netip.Prefix(nil), r.Allow...)
 			sort.Slice(allow, func(i, j int) bool { return allow[i].String() < allow[j].String() })
@@ -146,9 +183,10 @@ func renderExternal(w func(string, ...any), rules []ExternalRule, bridges []stri
 // from anywhere else, allowed ranges (every address when the list is empty) accepted, the rest
 // dropped.
 func renderHostExternal(w func(string, ...any), r ExternalRule, bridges []string, is4 bool) {
-	match := fmt.Sprintf("! -i lo -p tcp --dport %d", r.HostPort)
+	proto := r.proto()
+	match := fmt.Sprintf("! -i lo -p %s --dport %d", proto, r.HostPort)
 	for _, b := range bridges {
-		w("-A %s -i %s -p tcp --dport %d -j RETURN", ChainExternalInput, b, r.HostPort)
+		w("-A %s -i %s -p %s --dport %d -j RETURN", ChainExternalInput, b, proto, r.HostPort)
 	}
 	if r.Closed {
 		w("-A %s %s -j DROP", ChainExternalInput, match)
@@ -221,8 +259,19 @@ type pendingExternal struct {
 func specsFrom(ports []*agentpb.ExternalPort) []docker.ExternalSpec {
 	out := make([]docker.ExternalSpec, 0, len(ports))
 	for _, p := range ports {
-		out = append(out, docker.ExternalSpec{HostPort: int(p.GetHostPort()), ContainerPort: int(p.GetContainerPort()),
-			AllowCIDRs: append([]string(nil), p.GetAllowCidrs()...), Closed: p.GetClosed()})
+		proto := ""
+		if p.GetProtocol() == "udp" {
+			proto = "udp"
+		}
+		out = append(out, docker.ExternalSpec{
+			HostPort:       int(p.GetHostPort()),
+			ContainerPort:  int(p.GetContainerPort()),
+			Protocol:       proto,
+			AllowCIDRs:     append([]string(nil), p.GetAllowCidrs()...),
+			RateLimitPPS:   int(p.GetRateLimitPps()),
+			RateLimitBurst: int(p.GetRateLimitBurst()),
+			Closed:         p.GetClosed(),
+		})
 	}
 	return out
 }
@@ -360,7 +409,7 @@ func samePorts(a, b []docker.ExternalSpec) bool {
 	key := func(s []docker.ExternalSpec) string {
 		ks := make([]string, len(s))
 		for i, x := range s {
-			ks[i] = fmt.Sprintf("%d:%d", x.HostPort, x.ContainerPort)
+			ks[i] = fmt.Sprintf("%s:%d:%d", x.Proto(), x.HostPort, x.ContainerPort)
 		}
 		sort.Strings(ks)
 		return strings.Join(ks, ",")
@@ -387,12 +436,16 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 	// must exist before Docker restarts it). The dataplane's own listener comes after a
 	// running or pending container (which owns the port then: Docker's DNAT reaches it first)
 	// and before a stopped one.
+	type portKey struct {
+		proto string
+		port  uint16
+	}
 	type owner struct {
 		rank    int // 0 running, 1 pending, 2 dataplane listener, 3 stopped
 		created int64
 		rules   []ExternalRule
 	}
-	byPort := map[uint16]*owner{}
+	byPort := map[portKey]*owner{}
 	add := func(network string, specs []docker.ExternalSpec, rank int, created int64) {
 		br := ""
 		if n, ok := netByName[network]; ok {
@@ -404,7 +457,14 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 			return
 		}
 		for _, s := range specs {
-			r := ExternalRule{Bridge: br, HostPort: uint16(s.HostPort), ContainerPort: uint16(s.ContainerPort)}
+			r := ExternalRule{
+				Bridge:         br,
+				Protocol:       s.Proto(),
+				HostPort:       uint16(s.HostPort),
+				ContainerPort:  uint16(s.ContainerPort),
+				RateLimitPPS:   s.RateLimitPPS,
+				RateLimitBurst: s.RateLimitBurst,
+			}
 			if s.Closed {
 				r.Closed = true
 			} else {
@@ -415,10 +475,11 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 				}
 				r.Closed = len(s.AllowCIDRs) > 0 && len(r.Allow) == 0
 			}
-			cur := byPort[r.HostPort]
+			pk := portKey{r.proto(), r.HostPort}
+			cur := byPort[pk]
 			switch {
 			case cur == nil || rank < cur.rank || (rank == cur.rank && created > cur.created):
-				byPort[r.HostPort] = &owner{rank: rank, created: created, rules: []ExternalRule{r}}
+				byPort[pk] = &owner{rank: rank, created: created, rules: []ExternalRule{r}}
 			case rank == cur.rank && created == cur.created:
 				cur.rules = append(cur.rules, r)
 			}
@@ -443,8 +504,15 @@ func (m *Manager) externalRulesLocked(ctx context.Context, netByName map[string]
 		}
 	}
 	for _, r := range append(append([]ExternalRule(nil), m.fwd.extRules...), m.fwd.extClosing...) {
-		if cur := byPort[r.HostPort]; cur == nil || cur.rank > 2 {
-			byPort[r.HostPort] = &owner{rank: 2, rules: []ExternalRule{r}}
+		pk := portKey{r.proto(), r.HostPort}
+		if cur := byPort[pk]; cur == nil || cur.rank > 2 {
+			byPort[pk] = &owner{rank: 2, rules: []ExternalRule{r}}
+		}
+	}
+	for _, r := range append(append([]ExternalRule(nil), m.pubTCP.rules...), m.pubTCP.closing...) {
+		pk := portKey{r.proto(), r.HostPort}
+		if cur := byPort[pk]; cur == nil || cur.rank > 2 {
+			byPort[pk] = &owner{rank: 2, rules: []ExternalRule{r}}
 		}
 	}
 	var out []ExternalRule

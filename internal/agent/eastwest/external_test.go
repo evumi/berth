@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -250,6 +251,90 @@ func TestExternalStaleContainerDoesNotApply(t *testing.T) {
 	defer done()
 	if doc := restored(fe, "iptables-restore"); strings.Contains(doc, "192.0.2.0/24") || strings.Contains(doc, "203.0.113.0/24") || !strings.Contains(doc, "-s 198.51.100.0/24") {
 		t.Fatalf("pending container's rules expected:\n%s", doc)
+	}
+}
+
+func TestExternalUDPRulesAndHashlimit(t *testing.T) {
+	ctx := context.Background()
+	fd := newFakeDocker("berth-env_a")
+	// TCP and UDP on the SAME host port 25565 must coexist without overwriting each other!
+	c := ExternalContainer{
+		ID: "ctr_game", InstanceID: "ins_game", Network: "berth-env_a", Running: true,
+		Specs: []docker.ExternalSpec{
+			{HostPort: 25565, ContainerPort: 25565, Protocol: "tcp", AllowCIDRs: []string{"198.51.100.0/24"}},
+			{HostPort: 25565, ContainerPort: 19132, Protocol: "udp", AllowCIDRs: []string{"203.0.113.0/24"}, RateLimitPPS: 300, RateLimitBurst: 600},
+			{HostPort: 29132, ContainerPort: 19133, Protocol: "udp", RateLimitPPS: 100}, // open-to-all with rate limit only
+		},
+	}
+	fx := &fakeExternal{cs: []ExternalContainer{c}}
+	fe := &fakeExec{}
+	m := New(Config{Docker: fd, External: fx, Isolator: &Isolator{Exec: fe}, Log: quiet(), HostAddrs: hosts})
+	m.Init(ctx)
+	doc := restored(fe, "iptables-restore")
+
+	for _, want := range []string{
+		"-A BERTH-EXTERNAL -s 198.51.100.0/24 -o bth-00000000000 -p tcp -m conntrack --ctstate DNAT --ctorigdstport 25565 --ctreplsrcport 25565 -j RETURN",
+		"-A BERTH-EXTERNAL -o bth-00000000000 -p tcp -m conntrack --ctstate DNAT --ctorigdstport 25565 --ctreplsrcport 25565 -j DROP",
+		"-A BERTH-EXTERNAL -o bth-00000000000 -p udp -m conntrack --ctstate DNAT --ctorigdstport 25565 --ctreplsrcport 19132 -m hashlimit --hashlimit-above 300/sec --hashlimit-burst 600 --hashlimit-mode srcip --hashlimit-name bp_f_u_25565 -j DROP",
+		"-A BERTH-EXTERNAL -s 203.0.113.0/24 -o bth-00000000000 -p udp -m conntrack --ctstate DNAT --ctorigdstport 25565 --ctreplsrcport 19132 -j RETURN",
+		"-A BERTH-EXTERNAL -o bth-00000000000 -p udp -m conntrack --ctstate DNAT --ctorigdstport 25565 --ctreplsrcport 19132 -j DROP",
+		"-A BERTH-EXTERNAL-INPUT ! -i lo -p udp --dport 25565 -m hashlimit --hashlimit-above 300/sec --hashlimit-burst 600 --hashlimit-mode srcip --hashlimit-name bp_i_u_25565 -j DROP",
+		"-A BERTH-EXTERNAL-INPUT -s 203.0.113.0/24 ! -i lo -p udp --dport 25565 -j RETURN",
+		"-A BERTH-EXTERNAL-INPUT ! -i lo -p udp --dport 25565 -j DROP",
+		// Open-to-all UDP port 29132 gets hashlimit (default burst 200) and NO trailing DROP.
+		"-A BERTH-EXTERNAL -o bth-00000000000 -p udp -m conntrack --ctstate DNAT --ctorigdstport 29132 --ctreplsrcport 19133 -m hashlimit --hashlimit-above 100/sec --hashlimit-burst 200 --hashlimit-mode srcip --hashlimit-name bp_f_u_29132 -j DROP",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("missing rule:\n  %s\nin:\n%s", want, doc)
+		}
+	}
+	if strings.Contains(doc, "--ctorigdstport 29132 --ctreplsrcport 19133 -j DROP") {
+		t.Fatalf("open-to-all rate-limited UDP port must not emit unconditional DROP:\n%s", doc)
+	}
+	// Hashlimit must appear BEFORE RETURN for allowlisted UDP port 25565.
+	hlIdx := strings.Index(doc, "--hashlimit-name bp_f_u_25565 -j DROP")
+	retIdx := strings.Index(doc, "-s 203.0.113.0/24 -o bth-00000000000 -p udp")
+	if hlIdx < 0 || retIdx < 0 || hlIdx >= retIdx {
+		t.Fatalf("hashlimit rule must precede allowlist RETURN (hl=%d ret=%d)", hlIdx, retIdx)
+	}
+}
+
+// P0-2: Linux xt_hashlimit rejects names > 15 chars and burst > 10000 (causing iptables-restore failure).
+func TestExternalHashlimitNameAndBurstBounds(t *testing.T) {
+	ctx := context.Background()
+	fd := newFakeDocker("berth-env_a")
+	c := ExternalContainer{
+		ID: "ctr_max", InstanceID: "ins_max", Network: "berth-env_a", Running: true,
+		Specs: []docker.ExternalSpec{
+			{HostPort: 65535, ContainerPort: 19132, Protocol: "udp", RateLimitPPS: 9000},                        // default burst 18000 must clamp to 10000
+			{HostPort: 65534, ContainerPort: 19133, Protocol: "udp", RateLimitPPS: 50000, RateLimitBurst: 50000}, // extreme values must clamp to 10000
+		},
+	}
+	fx := &fakeExternal{cs: []ExternalContainer{c}}
+	fe := &fakeExec{}
+	m := New(Config{Docker: fd, External: fx, Isolator: &Isolator{Exec: fe}, Log: quiet(), HostAddrs: hosts})
+	m.Init(ctx)
+	doc := restored(fe, "iptables-restore")
+
+	fields := strings.Fields(doc)
+	names, bursts := 0, 0
+	for i := 0; i < len(fields)-1; i++ {
+		switch fields[i] {
+		case "--hashlimit-name":
+			names++
+			if len(fields[i+1]) > 15 {
+				t.Fatalf("--hashlimit-name %q exceeds 15-char xt_hashlimit limit (%d)", fields[i+1], len(fields[i+1]))
+			}
+		case "--hashlimit-burst":
+			bursts++
+			v, err := strconv.Atoi(fields[i+1])
+			if err != nil || v <= 0 || v > 10000 {
+				t.Fatalf("--hashlimit-burst %q must be in 1..10000", fields[i+1])
+			}
+		}
+	}
+	if names < 4 || bursts < 4 {
+		t.Fatalf("expected >=4 hashlimit rules, saw names=%d bursts=%d\n%s", names, bursts, doc)
 	}
 }
 

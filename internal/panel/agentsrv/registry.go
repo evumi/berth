@@ -51,6 +51,15 @@ var ErrStaticEdgeUnsupported = errors.New("static site staging refused: upgrade 
 // ErrStaticBuildUnsupported: the node's agent predates zero-image static site builds.
 var ErrStaticBuildUnsupported = errors.New("static site build refused: upgrade this builder node agent to support static builds")
 
+// ErrPublicUDPUnsupported: the node's agent predates UDP ExternalPort publishing and iptables rules.
+var ErrPublicUDPUnsupported = errors.New("public UDP port refused: upgrade this node agent to support UDP port publishing")
+
+// ErrPublicTCPForwarderUnsupported: the node's agent does not advertise L4 TCP forwarder support.
+var ErrPublicTCPForwarderUnsupported = errors.New("forwarded TCP port refused: this node's dataplane TCP forwarder is unavailable or the agent needs an upgrade")
+
+// ErrPublicTCPProxyProtocolUnsupported: the node's agent does not support PROXY protocol v2.
+var ErrPublicTCPProxyProtocolUnsupported = errors.New("PROXY protocol v2 refused: upgrade this node agent to support PROXY protocol")
+
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
@@ -468,6 +477,12 @@ type Capabilities struct {
 	DBIngress bool
 	// DatabasePitr: understands the PostgreSQL point-in-time recovery commands.
 	DatabasePitr bool
+	// PublicUDP: supports direct UDP port publishing and UDP iptables/hashlimit rules.
+	PublicUDP bool
+	// PublicTCPForwarder: serves forwarded L4 TCP public ports via ApplyPublicTCPProxy.
+	PublicTCPForwarder bool
+	// PublicTCPProxyProtocol: supports HAProxy PROXY protocol v2 on forwarded TCP listeners.
+	PublicTCPProxyProtocol bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -547,6 +562,21 @@ func (r *Registry) SupportsDBReadRoutes(nodeID string) bool {
 // Redis external TLS ports in its dataplane (Hello.db_forwarder_external_tls).
 func (r *Registry) SupportsDBForwarderExternalTLS(nodeID string) bool {
 	return r.Capabilities(nodeID).DBForwarderExternalTLS
+}
+
+// SupportsPublicUDP reports whether the node's connected agent supports UDP ExternalPorts.
+func (r *Registry) SupportsPublicUDP(nodeID string) bool {
+	return r.Capabilities(nodeID).PublicUDP
+}
+
+// SupportsPublicTCPForwarder reports whether the node's connected agent supports ApplyPublicTCPProxy.
+func (r *Registry) SupportsPublicTCPForwarder(nodeID string) bool {
+	return r.Capabilities(nodeID).PublicTCPForwarder
+}
+
+// SupportsPublicTCPProxyProtocol reports whether the node's connected agent supports PROXY protocol v2.
+func (r *Registry) SupportsPublicTCPProxyProtocol(nodeID string) bool {
+	return r.Capabilities(nodeID).PublicTCPProxyProtocol
 }
 
 // DBIngressObservation is what the panel knows of a node's database external ingress.
@@ -686,6 +716,21 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if cmd.GetBuild().GetStaticSite() && !c.caps.StaticBuild {
 			return nil, ErrStaticBuildUnsupported
+		}
+		if hasUDPExternalPort(cmd.GetRun().GetExternalPorts()) || hasUDPExternalPort(cmd.GetExternalAllowlist().GetExternalPorts()) {
+			if !c.caps.PublicUDP {
+				return nil, ErrPublicUDPUnsupported
+			}
+		}
+		if pt := cmd.GetPublicTcpProxy(); pt != nil {
+			if !c.caps.PublicTCPForwarder {
+				return nil, ErrPublicTCPForwarderUnsupported
+			}
+			for _, l := range pt.GetListeners() {
+				if l.GetProxyProtocol() && !c.caps.PublicTCPProxyProtocol {
+					return nil, ErrPublicTCPProxyProtocolUnsupported
+				}
+			}
 		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {
@@ -1049,6 +1094,15 @@ func (r *Registry) PanelMoveIn(nodeID string) bool {
 	for _, c := range r.allConns() {
 		if c.nodeID == nodeID {
 			return c.moveIn
+		}
+	}
+	return false
+}
+
+func hasUDPExternalPort(ports []*agentpb.ExternalPort) bool {
+	for _, p := range ports {
+		if strings.EqualFold(p.GetProtocol(), "udp") {
+			return true
 		}
 	}
 	return false

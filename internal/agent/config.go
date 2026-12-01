@@ -295,6 +295,14 @@ type DBIngress interface {
 	DBIngressStatus() *agentpb.DBIngressStatus
 }
 
+// PublicTCPProxy is the Phase 2 L4 TCP forwarder part of the east-west manager
+// (*eastwest.Manager); optional, an EnvProxies without it refuses ApplyPublicTCPProxy.
+type PublicTCPProxy interface {
+	PublicTCPForwarder() bool
+	ApplyPublicTCPProxy(ctx context.Context, req *agentpb.ApplyPublicTCPProxy) (*agentpb.PublicTCPProxyStatus, error)
+	PublicTCPStatus() *agentpb.PublicTCPProxyStatus
+}
+
 // ExternalPorts is the database external access part of the east-west manager
 // (*eastwest.Manager); optional, an EnvProxies without it refuses external ports.
 type ExternalPorts interface {

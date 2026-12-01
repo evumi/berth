@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/dbexternal"
 )
 
 // DrainItem is one service in one environment that ran on a drained node.
@@ -27,8 +28,9 @@ type DrainReport struct {
 
 // Drain reasons.
 const (
-	DrainVolumes  = "volumes"         // node-local data: moving it would start on empty volumes
-	DrainExternal = "external_access" // the database's external port is reserved on this node
+	DrainVolumes            = "volumes"              // node-local data: moving it would start on empty volumes
+	DrainExternal           = "external_access"      // the database's external port is reserved on this node
+	DrainPublicPortConflict = "public_port_conflict" // direct public port conflicts on all eligible target workers
 )
 
 // DrainNode queues a move of every stateless service with an instance on the node. Call it
@@ -55,7 +57,8 @@ func (o *Orchestrator) DrainNode(ctx context.Context, nodeID string) (DrainRepor
 		if err != nil || svc.Deleting || svc.Paused {
 			continue
 		}
-		if env, err := os.Environment(ctx, i.EnvironmentID); err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {
+		env, err := os.Environment(ctx, i.EnvironmentID)
+		if err != nil || env.Status == core.EnvDeleted || env.Status == core.EnvSleeping {
 			continue // nothing runs to move (queueMoves skips it too)
 		}
 		item := DrainItem{OrgID: i.OrgID, ServiceID: svc.ID, ServiceName: svc.Name, EnvironmentID: i.EnvironmentID}
@@ -67,8 +70,24 @@ func (o *Orchestrator) DrainNode(ctx context.Context, nodeID string) (DrainRepor
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return rep, fmt.Errorf("load external access of %s: %w", svc.ID, err)
 			}
-			if err == nil && a.Enabled && a.NodeID == nodeID {
+			if err == nil && a.Enabled && a.NodeID == nodeID && env.Kind == core.EnvProduction {
 				item.Reason = DrainExternal
+			}
+		case env.Kind == core.EnvProduction:
+			ports, err := os.ServicePublicPorts(ctx, svc.ID)
+			if err != nil {
+				return rep, fmt.Errorf("load public ports of %s: %w", svc.ID, err)
+			}
+			if dbexternal.HasDirectPorts(ports) && dbexternal.DirectNode(ports) == nodeID {
+				target, err := o.findPublicPortTarget(ctx, nodeID, svc, i.EnvironmentID, ports)
+				if err != nil {
+					return rep, fmt.Errorf("find target for public ports of %s: %w", svc.ID, err)
+				}
+				if target == "" {
+					item.Reason = DrainPublicPortConflict
+				} else if err := o.migrateDirectPublicPorts(ctx, i.OrgID, svc.ID, target, ports); err != nil {
+					item.Reason = DrainPublicPortConflict
+				}
 			}
 		}
 		if item.Reason != "" {
