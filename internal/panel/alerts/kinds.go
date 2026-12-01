@@ -25,6 +25,8 @@ const (
 	KindOTelErrorRate    = "otel_error_rate"
 	KindOTelP95Latency   = "otel_p95_latency"
 	KindOTelDropped      = "otel_dropped"
+	KindErrorNew         = "error_new"
+	KindErrorSpike       = "error_spike"
 	// Object storage cluster kinds (storage.go): org-wide, one target per cluster or member.
 	KindStorageMemberOffline = "storage_member_offline"
 	KindStorageNoQuorum      = "storage_no_quorum"
@@ -63,6 +65,8 @@ var specs = map[string]spec{
 	KindOTelErrorRate:    {event: notify.OTelErrorRate, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
 	KindOTelP95Latency:   {event: notify.OTelP95Latency, tMin: 50, tMax: 60000, tDefault: 1000, unit: "ms", wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
 	KindOTelDropped:      {event: notify.OTelDropped, tMin: 1, tMax: 1_000_000, tDefault: 10, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
+	KindErrorNew:         {event: notify.ErrorNew, wMin: 60, wMax: 86400, wDefault: 300, serviceScoped: true},
+	KindErrorSpike:       {event: notify.ErrorSpike, tMin: 1, tMax: 1_000_000, tDefault: 50, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
 	// The window is the grace period: the condition must hold that long before it fires.
 	KindStorageMemberOffline: {event: notify.StorageMemberOffline, wMin: 60, wMax: 3600, wDefault: 300, enabled: true},
 	KindStorageNoQuorum:      {event: notify.StorageNoQuorum, wMin: 60, wMax: 3600, wDefault: 60, enabled: true},
@@ -75,7 +79,7 @@ var specs = map[string]spec{
 }
 
 // Kinds lists the rule kinds in display order.
-var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindNodeDisk,
+var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike, KindNodeDisk,
 	KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification}
 
 // Event is the notification event kind of a rule kind ("" for an unknown kind).

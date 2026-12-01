@@ -3,6 +3,7 @@ import { otelStrings } from '@/i18n/otel'
 import { capabilityTabs, disablesValkey } from '@/lib/capabilities'
 import {
   bearerHeaderValue,
+  buildErrorTrendBars,
   buildSpanTree,
   detectOTelProvider,
   EMPTY_OTEL_PROVIDER_AUTH,
@@ -18,6 +19,8 @@ import {
   otelDestRowsNeedingValue,
   otelRangeWindow,
   serviceOtelActive,
+  shortCommitSha,
+  unresolvedErrorCount,
   validTraceUrlTemplate,
   type OTelDestination,
   type OTelSpan,
@@ -460,5 +463,58 @@ describe('OTel mock API contract', () => {
 
     const del = await call('DELETE', `/orgs/org_harbor/otel-destinations/${created.body.id}`)
     expect(del.status).toBe(204)
+  })
+
+  it('supports error tracking helpers and project/service/detail/patch/delete endpoints', async () => {
+    const now = Date.UTC(2026, 11, 1, 12, 30, 0)
+    const bars24 = buildErrorTrendBars(
+      [
+        { bucket: new Date(Date.UTC(2026, 11, 1, 12, 0, 0)).toISOString(), count: 7 },
+        { bucket: new Date(Date.UTC(2026, 11, 1, 10, 0, 0)).toISOString(), count: 3 },
+      ],
+      24,
+      1,
+      now,
+    )
+    expect(bars24).toHaveLength(24)
+    expect(bars24[23]!.count).toBe(7)
+    expect(bars24[21]!.count).toBe(3)
+    expect(shortCommitSha('f3c91a4b82e7051')).toBe('f3c91a4')
+    expect(shortCommitSha('')).toBe('')
+    expect(unresolvedErrorCount({ open: 2, regressed: 1, resolved: 4, ignored: 1 })).toBe(3)
+
+    const { call } = createHarness()
+    const proj = await call('GET', '/orgs/org_harbor/projects/prj_shop/errors?status=unresolved')
+    expect(proj.status).toBe(200)
+    expect(proj.body.counts.open).toBe(2)
+    expect(proj.body.counts.regressed).toBe(1)
+    expect(proj.body.items).toHaveLength(3)
+
+    const svc = await call('GET', '/orgs/org_harbor/services/svc_api/errors?q=deadlock')
+    expect(svc.status).toBe(200)
+    expect(svc.body.items).toHaveLength(1)
+    const issueId = svc.body.items[0].id as string
+
+    const detail = await call('GET', `/orgs/org_harbor/errors/${issueId}`)
+    expect(detail.status).toBe(200)
+    expect(detail.body.sample_stacktrace).toContain('ReserveStock')
+    expect(detail.body.buckets_1h.length).toBeGreaterThan(0)
+
+    // Cross-org access returns 404.
+    const cross = await call('GET', `/orgs/org_side/errors/${issueId}`)
+    expect(cross.status).toBe(404)
+
+    // Invalid assignee returns 422; valid resolve + unassign succeeds.
+    const badAssign = await call('PATCH', `/orgs/org_harbor/errors/${issueId}`, { assigned_to: 'usr_nonexistent' })
+    expect(badAssign.status).toBe(422)
+    const resolved = await call('PATCH', `/orgs/org_harbor/errors/${issueId}`, { status: 'resolved', assigned_to: '' })
+    expect(resolved.status).toBe(200)
+    expect(resolved.body.status).toBe('resolved')
+    expect(resolved.body.assigned_to).toBe('')
+
+    const del = await call('DELETE', `/orgs/org_harbor/errors/${issueId}`)
+    expect(del.status).toBe(204)
+    const gone = await call('GET', `/orgs/org_harbor/errors/${issueId}`)
+    expect(gone.status).toBe(404)
   })
 })

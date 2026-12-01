@@ -226,6 +226,11 @@ func (h *orgHandle) ingestTraces(ctx context.Context, batchID string, bundles []
 	if err != nil {
 		return 0, err
 	}
+	if bundlesHaveErrorCandidates(bundles) {
+		if err := h.ensureErrorSchema(ctx, db); err != nil {
+			return 0, err
+		}
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -244,7 +249,7 @@ func (h *orgHandle) ingestTraces(ctx context.Context, batchID string, bundles []
 	}
 
 	for _, tb := range bundles {
-		if err := upsertTraceBundle(ctx, tx, tb); err != nil {
+		if err := upsertTraceBundle(ctx, tx, h.orgID, tb, now); err != nil {
 			return 0, err
 		}
 	}
@@ -289,7 +294,7 @@ type existingSummary struct {
 	sizeBytes      int64
 }
 
-func upsertTraceBundle(ctx context.Context, tx *sql.Tx, tb otelwire.TraceBundle) error {
+func upsertTraceBundle(ctx context.Context, tx *sql.Tx, orgID string, tb otelwire.TraceBundle, now time.Time) error {
 	status := normalizeStatus(tb.Status)
 	errMsg := truncateString(tb.ErrorMessage, maxMessageBytes)
 	errType := truncateString(tb.ErrorType, maxMessageBytes)
@@ -351,8 +356,11 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, tb otelwire.TraceBundle)
 		if err != nil {
 			return err
 		}
-		_, _, spansBytes, err := insertSpans(ctx, tx, rowID, tb)
+		insertedSpans, _, spansBytes, err := insertSpans(ctx, tx, rowID, tb)
 		if err != nil {
+			return err
+		}
+		if err := upsertErrorEventsForTrace(ctx, tx, orgID, tb, insertedSpans, true, now); err != nil {
 			return err
 		}
 		totalBytes := baseSize + spansBytes
@@ -369,10 +377,16 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, tb otelwire.TraceBundle)
 	ex.hasRoot = hasRootInt != 0
 
 	// Existing trace: cross-node trace stitching.
-	insertedSpans, insertedErrors, insertedBytes, err := insertSpans(ctx, tx, ex.id, tb)
+	insertedSpanList, insertedErrors, insertedBytes, err := insertSpans(ctx, tx, ex.id, tb)
 	if err != nil {
 		return err
 	}
+	if len(insertedSpanList) > 0 {
+		if err := upsertErrorEventsForTrace(ctx, tx, orgID, tb, insertedSpanList, false, now); err != nil {
+			return err
+		}
+	}
+	insertedSpans := len(insertedSpanList)
 
 	var addedSpans, addedErrors int
 	if len(tb.Spans) > 0 {
@@ -480,7 +494,7 @@ func upsertTraceBundle(ctx context.Context, tx *sql.Tx, tb otelwire.TraceBundle)
 	return nil
 }
 
-func insertSpans(ctx context.Context, tx *sql.Tx, traceRowID int64, tb otelwire.TraceBundle) (inserted int, errSpans int, bytesAdded int64, err error) {
+func insertSpans(ctx context.Context, tx *sql.Tx, traceRowID int64, tb otelwire.TraceBundle) (inserted []otelwire.SpanWire, errSpans int, bytesAdded int64, err error) {
 	for _, sp := range tb.Spans {
 		spanID := strings.ToLower(strings.TrimSpace(sp.SpanID))
 		if spanID == "" {
@@ -532,7 +546,7 @@ func insertSpans(ctx context.Context, tx *sql.Tx, traceRowID int64, tb otelwire.
 		}
 		n, _ := res.RowsAffected()
 		if n > 0 {
-			inserted++
+			inserted = append(inserted, sp)
 			bytesAdded += spanSize
 			if st == "error" {
 				errSpans++

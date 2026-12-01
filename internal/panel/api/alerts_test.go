@@ -19,7 +19,7 @@ func TestAlertRulesAPI(t *testing.T) {
 	o := "/orgs/" + w.orgA
 	var kinds list[alerts.KindInfo]
 	w.owner.must(200, "GET", o+"/alerts/kinds", nil, &kinds)
-	if len(kinds.Items) != 19 || kinds.Items[0].Kind != alerts.KindCrashLoop || kinds.Items[0].Threshold.Unit != "count" {
+	if len(kinds.Items) != 21 || kinds.Items[0].Kind != alerts.KindCrashLoop || kinds.Items[0].Threshold.Unit != "count" {
 		t.Fatalf("kinds %+v", kinds.Items) // the setup org is the platform org: node_disk included
 	}
 	var rules list[alerts.Rule]
@@ -28,7 +28,7 @@ func TestAlertRulesAPI(t *testing.T) {
 	for _, r := range rules.Items {
 		byKind[r.Kind] = r
 	}
-	if len(rules.Items) != 19 || !byKind["crash_loop"].Enabled || !byKind["uptime"].Enabled || !byKind["autoscale_blocked"].Enabled || !byKind["autoscale_at_max"].Enabled || byKind["cpu"].Enabled || !byKind["cpu"].Builtin || byKind["otel_error_rate"].Enabled || !byKind["otel_error_rate"].Builtin {
+	if len(rules.Items) != 21 || !byKind["crash_loop"].Enabled || !byKind["uptime"].Enabled || !byKind["autoscale_blocked"].Enabled || !byKind["autoscale_at_max"].Enabled || byKind["cpu"].Enabled || !byKind["cpu"].Builtin || byKind["otel_error_rate"].Enabled || !byKind["otel_error_rate"].Builtin || byKind["error_new"].Enabled || !byKind["error_new"].Builtin || byKind["error_spike"].Enabled || !byKind["error_spike"].Builtin {
 		t.Fatalf("defaults %+v", rules.Items)
 	}
 

@@ -67,6 +67,70 @@ func (a otelAlertAdapter) QueryDropped(ctx context.Context, orgID, serviceID, en
 	return a.m.QueryAlertDropped(ctx, orgID, serviceID, envID)
 }
 
+func (a otelAlertAdapter) QueryNewErrors(ctx context.Context, orgID, serviceID, envID string, window time.Duration) ([]alerts.OTelErrorIssueObservation, bool) {
+	items, ok := a.m.QueryAlertNewErrors(ctx, orgID, serviceID, envID, window)
+	if !ok {
+		return nil, false
+	}
+	out := make([]alerts.OTelErrorIssueObservation, 0, len(items))
+	for _, it := range items {
+		out = append(out, alerts.OTelErrorIssueObservation{
+			IssueID:          it.ID,
+			ErrorType:        it.ErrorType,
+			Title:            it.Title,
+			Culprit:          it.Culprit,
+			Status:           it.Status,
+			TotalCount:       it.TotalCount,
+			LastDeploymentID: it.LastDeploymentID,
+			LastCommitSHA:    it.LastCommitSHA,
+			SampleTraceID:    it.SampleTraceID,
+			FirstSeenAt:      it.FirstSeenAt,
+			RegressedAt:      it.RegressedAt,
+		})
+	}
+	return out, true
+}
+
+func (a otelAlertAdapter) QueryErrorIssues(ctx context.Context, orgID string, issueIDs []string) (map[string]alerts.OTelErrorIssueObservation, bool) {
+	items, ok := a.m.QueryAlertErrorIssues(ctx, orgID, issueIDs)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]alerts.OTelErrorIssueObservation, len(items))
+	for id, it := range items {
+		out[id] = alerts.OTelErrorIssueObservation{
+			IssueID:          it.ID,
+			ErrorType:        it.ErrorType,
+			Title:            it.Title,
+			Culprit:          it.Culprit,
+			Status:           it.Status,
+			TotalCount:       it.TotalCount,
+			LastDeploymentID: it.LastDeploymentID,
+			LastCommitSHA:    it.LastCommitSHA,
+			SampleTraceID:    it.SampleTraceID,
+			FirstSeenAt:      it.FirstSeenAt,
+			RegressedAt:      it.RegressedAt,
+		}
+	}
+	return out, true
+}
+
+func (a otelAlertAdapter) QueryErrorSpike(ctx context.Context, orgID, serviceID, envID string, window time.Duration) (alerts.OTelErrorSpikeObservation, bool) {
+	s, ok := a.m.QueryAlertErrorSpike(ctx, orgID, serviceID, envID, window)
+	if !ok {
+		return alerts.OTelErrorSpikeObservation{}, false
+	}
+	return alerts.OTelErrorSpikeObservation{
+		Count:         s.Count,
+		TopIssueID:    s.TopIssueID,
+		TopErrorType:  s.TopErrorType,
+		TopTitle:      s.TopTitle,
+		TopCulprit:    s.TopCulprit,
+		TopCommitSHA:  s.TopCommitSHA,
+		SampleTraceID: s.SampleTraceID,
+	}, true
+}
+
 func autoscaleAtMax(c *autoscale.Controller) func() map[string]alerts.AutoscaleAtMaxState {
 	if c == nil {
 		return nil

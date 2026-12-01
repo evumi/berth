@@ -1827,3 +1827,271 @@ func TestExtractBerthRequestIDFromArrayValueHeaders(t *testing.T) {
 		t.Fatalf("array x_berth_request_id got %q, want ReqArr99", got)
 	}
 }
+
+func TestExceptionStacktracePreservedAndRedacted(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	eng := New(context.Background(), Config{Now: func() time.Time { return now }})
+	defer eng.Close()
+	secret := "sk_live_super_secret_token_987654"
+	eng.ApplyConfig(otelwire.PluginConfig{
+		NodeID: "nod_1",
+		Orgs: []otelwire.OrgConfig{{
+			OrgID:   "org_1",
+			OrgSlug: "acme",
+			Services: []otelwire.ServicePolicy{{
+				ServiceID:        "svc_1",
+				EnvironmentID:    "env_1",
+				ServiceName:      "api",
+				StoreNormalRatio: 0, // even with 0 normal retention, exception traces are retained
+				Enabled:          true,
+			}},
+		}},
+		RedactByInst: map[string][]string{"inst_1": {secret}},
+	})
+	// 8 KiB stacktrace containing a secret — must be redacted AND preserved well beyond old 1 KiB cap.
+	var sb strings.Builder
+	sb.WriteString("TypeError: bad token=" + secret + "\n")
+	for i := range 120 {
+		fmt.Fprintf(&sb, "    at handler%d (/app/src/orders/handler.ts:%d:11)\n", i, 10+i)
+	}
+	stack := sb.String()
+	if len(stack) < 5000 {
+		t.Fatalf("expected test stack > 5 KiB, got %d", len(stack))
+	}
+
+	b, _ := proto.Marshal(&coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId:           makeID(0x71, 16),
+					SpanId:            makeID(0x72, 8),
+					Name:              "POST /v1/orders",
+					Kind:              tracepb.Span_SPAN_KIND_SERVER,
+					StartTimeUnixNano: uint64(now.UnixNano()),
+					EndTimeUnixNano:   uint64(now.Add(15 * time.Millisecond).UnixNano()),
+					Events: []*tracepb.Span_Event{{
+						Name:         "exception",
+						TimeUnixNano: uint64(now.Add(5 * time.Millisecond).UnixNano()),
+						Attributes: []*commonpb.KeyValue{
+							strKV("exception.type", "TypeError"),
+							strKV("exception.message", "bad token="+secret),
+							strKV("exception.stacktrace", stack),
+						},
+					}},
+				}},
+			}},
+		}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(b))
+	setStdHeaders(req)
+	req.Header.Set(otelwire.HeaderDeploymentID, "dep_42")
+	rec := httptest.NewRecorder()
+	eng.Handler().ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("ingest status = %d", rec.Code)
+	}
+
+	batch := eng.DrainBatch(4 << 20)
+	if len(batch.Traces) != 1 || len(batch.Traces[0].Spans) != 1 {
+		t.Fatalf("expected 1 retained trace/span, got %+v", batch.Traces)
+	}
+	sp := batch.Traces[0].Spans[0]
+	if sp.DeploymentID != "dep_42" {
+		t.Fatalf("span DeploymentID = %q, want dep_42", sp.DeploymentID)
+	}
+	if len(sp.Events) != 1 {
+		t.Fatalf("expected 1 event, got %+v", sp.Events)
+	}
+	gotStack := sp.Events[0].Attributes["exception.stacktrace"]
+	if strings.Contains(gotStack, secret) || !strings.Contains(gotStack, "***") {
+		t.Fatalf("stacktrace secret not redacted: %q", gotStack[:min(200, len(gotStack))])
+	}
+	if len(gotStack) < 4000 || !strings.Contains(gotStack, "handler119") {
+		t.Fatalf("stacktrace truncated too aggressively: len=%d", len(gotStack))
+	}
+}
+
+func TestExceptionEventTimestampClampingAndEvictionPriority(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	agg := newAggregator(func() time.Time { return now })
+	id := verifiedIdentity{
+		OrgID:       "org_1",
+		OrgSlug:     "acme",
+		ProjectID:   "prj_1",
+		ServiceID:   "svc_1",
+		ServiceSlug: "api",
+		EnvID:       "env_1",
+	}
+	pol := otelwire.ServicePolicy{
+		ServiceID:        "svc_1",
+		EnvironmentID:    "env_1",
+		ServiceName:      "api",
+		StoreNormalRatio: 1.0,
+		Enabled:          true,
+	}
+
+	// Fill aggregator capacity with normal (non-error, non-slow) traces.
+	for i := range maxRetainedTraces {
+		tid := make([]byte, 16)
+		tid[0] = 0x01
+		tid[14] = byte(i >> 8)
+		tid[15] = byte(i)
+		sid := make([]byte, 8)
+		sid[0] = 0x01
+		sid[6] = byte(i >> 8)
+		sid[7] = byte(i)
+		agg.IngestTraces(&coltracepb.ExportTraceServiceRequest{
+			ResourceSpans: []*tracepb.ResourceSpans{{
+				ScopeSpans: []*tracepb.ScopeSpans{{
+					Spans: []*tracepb.Span{{
+						TraceId:           tid,
+						SpanId:            sid,
+						Name:              "GET /health",
+						Kind:              tracepb.Span_SPAN_KIND_SERVER,
+						StartTimeUnixNano: uint64(now.Add(-time.Minute).UnixNano()),
+						EndTimeUnixNano:   uint64(now.Add(-time.Minute + 2*time.Millisecond).UnixNano()),
+					}},
+				}},
+			}},
+		}, id, pol, true, "api")
+	}
+
+	// Ingest an exception-only trace (span status OK, not slow) whose event timestamps are
+	// wildly in the future (+365d) and ancient (-365d): it MUST evict a normal trace to be
+	// retained (P2 #1) AND clamp out-of-window event timestamps back to spanStartNS (P1 #1).
+	spanStart := now.Add(-10 * time.Second)
+	exTraceID := makeID(0xee, 16)
+	agg.IngestTraces(&coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId:           exTraceID,
+					SpanId:            makeID(0xef, 8),
+					Name:              "POST /v1/charge",
+					Kind:              tracepb.Span_SPAN_KIND_SERVER,
+					StartTimeUnixNano: uint64(spanStart.UnixNano()),
+					EndTimeUnixNano:   uint64(spanStart.Add(5 * time.Millisecond).UnixNano()),
+					Events: []*tracepb.Span_Event{
+						{
+							Name:         "exception",
+							TimeUnixNano: uint64(now.Add(365 * 24 * time.Hour).UnixNano()),
+							Attributes: []*commonpb.KeyValue{
+								strKV("exception.type", "FutureError"),
+								strKV("exception.message", "clock skewed future"),
+							},
+						},
+						{
+							Name:         "exception",
+							TimeUnixNano: uint64(now.Add(-365 * 24 * time.Hour).UnixNano()),
+							Attributes: []*commonpb.KeyValue{
+								strKV("exception.type", "AncientError"),
+								strKV("exception.message", "clock skewed past"),
+							},
+						},
+					},
+				}},
+			}},
+		}},
+	}, id, pol, true, "api")
+
+	batch := agg.Drain("nod_1", 16<<20)
+	var found *otelwire.TraceBundle
+	wantHex := hex.EncodeToString(exTraceID)
+	for i := range batch.Traces {
+		if batch.Traces[i].TraceID == wantHex {
+			found = &batch.Traces[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("exception-only trace was dropped instead of evicting a lower-priority normal trace")
+	}
+	if len(found.Spans) != 1 || len(found.Spans[0].Events) != 2 {
+		t.Fatalf("unexpected exception span/events: %+v", found.Spans)
+	}
+	for i, ev := range found.Spans[0].Events {
+		if ev.TimeUnixNS != spanStart.UnixNano() {
+			t.Fatalf("event[%d].TimeUnixNS = %d, want clamped to spanStart %d", i, ev.TimeUnixNS, spanStart.UnixNano())
+		}
+	}
+}
+
+func TestOversizedPythonTracebackPreservesTailThroughEngineIngest(t *testing.T) {
+	var pyBuf strings.Builder
+	pyBuf.WriteString("Traceback (most recent call last):\n")
+	for i := 0; i < 320; i++ {
+		fmt.Fprintf(&pyBuf, "  File \"/usr/lib/python3.12/site-packages/middleware/layer_%03d.py\", line %d, in dispatch\n    return nxt(req)\n", i, i+10)
+	}
+	pyBuf.WriteString("  File \"/app/billing/charge.py\", line 88, in charge_card\n    raise ValueError('declined')\nValueError: declined\n")
+	rawPy := pyBuf.String()
+	if len(rawPy) <= maxAttrBytes {
+		t.Fatalf("fixture too short: len=%d, want > %d", len(rawPy), maxAttrBytes)
+	}
+
+	now := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+	eng := New(context.Background(), Config{Now: func() time.Time { return now }})
+	defer eng.Close()
+	eng.ApplyConfig(otelwire.PluginConfig{
+		NodeID: "nod_py",
+		Orgs: []otelwire.OrgConfig{{
+			OrgID:   "org_1",
+			OrgSlug: "acme",
+			Services: []otelwire.ServicePolicy{{
+				ServiceID:     "svc_1",
+				EnvironmentID: "env_1",
+				ServiceName:   "py-api",
+				Enabled:       true,
+			}},
+		}},
+		RedactByInst: map[string][]string{"inst_1": {"dummy-secret-val"}},
+	})
+
+	reqPB := &coltracepb.ExportTraceServiceRequest{
+		ResourceSpans: []*tracepb.ResourceSpans{{
+			ScopeSpans: []*tracepb.ScopeSpans{{
+				Spans: []*tracepb.Span{{
+					TraceId:           makeID(77, 16),
+					SpanId:            makeID(77, 8),
+					Name:              "POST /charge",
+					Kind:              tracepb.Span_SPAN_KIND_SERVER,
+					StartTimeUnixNano: uint64(now.UnixNano()),
+					EndTimeUnixNano:   uint64(now.Add(15 * time.Millisecond).UnixNano()),
+					Status:            &tracepb.Status{Code: tracepb.Status_STATUS_CODE_ERROR},
+					Events: []*tracepb.Span_Event{{
+						Name:         "exception",
+						TimeUnixNano: uint64(now.Add(5 * time.Millisecond).UnixNano()),
+						Attributes: []*commonpb.KeyValue{
+							strKV("exception.type", "ValueError"),
+							strKV("exception.message", "declined"),
+							strKV("exception.stacktrace", rawPy),
+						},
+					}},
+				}},
+			}},
+		}},
+	}
+	body, err := proto.Marshal(reqPB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(body))
+	setStdHeaders(req)
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	rec := httptest.NewRecorder()
+	eng.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ingest status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	batch := eng.DrainBatch(16 << 20)
+	if len(batch.Traces) != 1 || len(batch.Traces[0].Spans) != 1 || len(batch.Traces[0].Spans[0].Events) != 1 {
+		t.Fatalf("unexpected drained traces: %+v", batch.Traces)
+	}
+	gotStack := batch.Traces[0].Spans[0].Events[0].Attributes["exception.stacktrace"]
+	if !strings.Contains(gotStack, "/app/billing/charge.py") || !strings.Contains(gotStack, "charge_card") {
+		t.Fatalf("oversized Python traceback lost innermost culprit through otelengine: tail=%q", gotStack[max(0, len(gotStack)-200):])
+	}
+	if len(gotStack) > maxAttrBytes {
+		t.Fatalf("stacktrace exceeded maxAttrBytes: len=%d", len(gotStack))
+	}
+}

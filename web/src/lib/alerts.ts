@@ -14,6 +14,8 @@ export const ALERT_KINDS = [
   'otel_error_rate',
   'otel_p95_latency',
   'otel_dropped',
+  'error_new',
+  'error_spike',
   'node_disk',
   'storage_member_offline',
   'storage_no_quorum',

@@ -32,9 +32,9 @@ export interface ServiceSearch {
   env?: string
   /**
    * Deep link to a tab (`?tab=logs`, e.g. from GitHub commit statuses); the index route redirects.
-   * The settings and backups routes reuse the key for their own sections, so the type admits them.
+   * The settings, backups, and otel routes reuse the key for their own sections, so the type admits them.
    */
-  tab?: ServiceTab | ServiceSettingsTab | ServiceBackupTab
+  tab?: ServiceTab | ServiceSettingsTab | ServiceBackupTab | 'errors'
 }
 
 export const Route = createFileRoute('/o/$org/services/$service')({
@@ -73,6 +73,7 @@ function ServiceLayout() {
   const onDeploymentList = /\/deployments\/?$/.test(path)
   const onSettings = /\/settings\/?$/.test(path)
   const onBackups = /\/backups\/?$/.test(path)
+  const onOtel = /\/otel\/?$/.test(path)
   // A deployment's own page carries its actions (open, cancel, rollback, redeploy this version)
   // and its environment, so the service-level picker and buttons would only repeat them.
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
@@ -160,8 +161,11 @@ function ServiceLayout() {
                     return
                   }
                   const envPart = id === envs.find((x) => x.kind === 'production')?.id ? {} : { env: id }
-                  // Settings and backups keep their section when switching environments.
-                  const keepTab = (onSettings || onBackups) && search.tab ? { tab: search.tab } : {}
+                  // Settings and backups keep their section; OTel keeps ?tab=errors (dropping the old env's ?issue=).
+                  const keepTab =
+                    ((onSettings || onBackups) && search.tab) || (onOtel && search.tab === 'errors')
+                      ? { tab: search.tab }
+                      : {}
                   navigate({ to: '.', search: { ...keepTab, ...envPart }, replace: true })
                 }}
                 className="w-40 min-w-0 shrink md:w-48"

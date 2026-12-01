@@ -51,7 +51,7 @@ const testTimeout = 20 * time.Second
 func alertKind(kind string) bool {
 	switch kind {
 	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, UptimeDown,
-		OTelErrorRate, OTelP95Latency, OTelDropped,
+		OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
 		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		return true
 	}
@@ -158,6 +158,26 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		e.Value, e.Threshold = 120, 50
 		if resolved {
 			e.Value = 0
+		}
+	case ErrorNew:
+		e.ErrorIssueID = "err_example"
+		e.ErrorType = "PaymentTimeoutError"
+		e.ErrorTitle = "stripe charge timed out after 700ms"
+		e.ErrorCulprit = "worker/payments.ts:chargeIntent"
+		e.ErrorCommitSHA = "a1b2c3d"
+		e.Value = 3
+		if resolved {
+			e.Value = 0
+		}
+	case ErrorSpike:
+		e.ErrorIssueID = "err_example"
+		e.ErrorType = "PaymentTimeoutError"
+		e.ErrorTitle = "stripe charge timed out after 700ms"
+		e.ErrorCulprit = "worker/payments.ts:chargeIntent"
+		e.ErrorCommitSHA = "a1b2c3d"
+		e.Value, e.Threshold = 84, 50
+		if resolved {
+			e.Value = 2
 		}
 	case StorageMemberOffline:
 		e.Node = "node-example"

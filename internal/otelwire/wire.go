@@ -126,10 +126,13 @@ type REDBucket struct {
 type TraceBundle struct {
 	OrgID          string     `json:"org_id"`
 	OrgSlug        string     `json:"org_slug"`
+	ProjectID      string     `json:"project_id,omitempty"`
 	ServiceID      string     `json:"service_id"`
 	ServiceName    string     `json:"service_name"`
-	EnvironmentID  string     `json:"environment_id"`
-	DeploymentID   string     `json:"deployment_id,omitempty"`
+	EnvironmentID         string     `json:"environment_id"`
+	DeploymentID          string     `json:"deployment_id,omitempty"`
+	DeploymentCreatedAtNS int64      `json:"deployment_created_at_ns,omitempty"`
+	CommitSHA             string     `json:"commit_sha,omitempty"`
 	InstanceID     string     `json:"instance_id,omitempty"`
 	TraceID        string     `json:"trace_id"` // 32 lowercase hex chars
 	RequestID      string     `json:"request_id,omitempty"`
@@ -152,9 +155,13 @@ type TraceBundle struct {
 type SpanWire struct {
 	SpanID        string               `json:"span_id"` // 16 lowercase hex chars
 	ParentSpanID  string               `json:"parent_span_id,omitempty"`
+	ProjectID     string               `json:"project_id,omitempty"`
 	ServiceID     string               `json:"service_id"`
 	ServiceName   string               `json:"service_name"`
-	EnvironmentID string               `json:"environment_id"`
+	EnvironmentID         string               `json:"environment_id"`
+	DeploymentID          string               `json:"deployment_id,omitempty"`
+	DeploymentCreatedAtNS int64                `json:"deployment_created_at_ns,omitempty"`
+	CommitSHA             string               `json:"commit_sha,omitempty"`
 	Name          string               `json:"name"`
 	Kind          string               `json:"kind"`
 	StartUnixNS   int64                `json:"start_unix_ns"`

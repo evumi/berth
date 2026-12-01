@@ -170,6 +170,8 @@ func TestWidgetLink(t *testing.T) {
 		{"https://berth.example.com/", dep, "https://berth.example.com/o/org_1/services/svc_1/deployments/dep_1"},
 		{"https://example.com/panel", Event{Kind: NodeOffline, OrgID: "org_1"}, "https://example.com/panel/o/org_1/nodes"},
 		{"https://b.example", Event{Kind: HTTPErrors, OrgID: "org_1", ServiceID: "svc_1", State: StateFiring}, "https://b.example/o/org_1/alerts"},
+		{"https://b.example", Event{Kind: ErrorNew, OrgID: "org_1", ServiceID: "svc_1", ErrorIssueID: "err_abc", State: StateFiring}, "https://b.example/o/org_1/services/svc_1/otel?tab=errors&issue=err_abc"},
+		{"https://b.example", Event{Kind: ErrorSpike, OrgID: "org_1", ServiceID: "svc_1", State: StateFiring}, "https://b.example/o/org_1/services/svc_1/otel?tab=errors"},
 		{"https://b.example", Event{Kind: UptimeDown, OrgID: "org_1", State: StateFiring}, "https://b.example/o/org_1/uptime"},
 		{"https://b.example", Event{Kind: CertFailed, OrgID: "org_1"}, ""}, // no service to open
 		{"http://127.0.0.1:8080", dep, ""}, // Telegram opens https only

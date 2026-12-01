@@ -31,10 +31,40 @@ type OTelREDObservation struct {
 	SampleErrorMessage string
 }
 
-// OTelSource supplies RED metrics and per-node dropped counts for OTel alert rules (satisfied via internal/panel/otel).
+// OTelErrorIssueObservation is one newly seen or recently regressed error issue for KindErrorNew.
+type OTelErrorIssueObservation struct {
+	IssueID          string
+	ErrorType        string
+	Title            string
+	Culprit          string
+	Status           string // open | regressed
+	TotalCount       int64
+	LastDeploymentID string
+	LastCommitSHA    string
+	SampleTraceID    string
+	FirstSeenAt      time.Time
+	RegressedAt      time.Time
+}
+
+// OTelErrorSpikeObservation summarizes exception counts over a window for KindErrorSpike.
+type OTelErrorSpikeObservation struct {
+	Count         int64
+	TopIssueID    string
+	TopErrorType  string
+	TopTitle      string
+	TopCulprit    string
+	TopCommitSHA  string
+	SampleTraceID string
+}
+
+// OTelSource supplies RED metrics, per-node dropped counts, and error tracking observations
+// for OTel alert rules (satisfied via internal/panel/otel).
 type OTelSource interface {
 	QueryRED(ctx context.Context, orgID, serviceID, envID string, window time.Duration) (OTelREDObservation, bool)
 	QueryDropped(ctx context.Context, orgID, serviceID, envID string) (map[string]uint64, bool)
+	QueryNewErrors(ctx context.Context, orgID, serviceID, envID string, window time.Duration) ([]OTelErrorIssueObservation, bool)
+	QueryErrorIssues(ctx context.Context, orgID string, issueIDs []string) (map[string]OTelErrorIssueObservation, bool)
+	QueryErrorSpike(ctx context.Context, orgID, serviceID, envID string, window time.Duration) (OTelErrorSpikeObservation, bool)
 }
 
 // MoeExecutor invokes low-frequency moejs hooks (satisfied by (*moe.Manager).Execute).
@@ -231,13 +261,15 @@ type target struct {
 
 // observation is what one evaluation saw for a (kind, target).
 type observation struct {
-	kind    string
-	t       *target
-	rule    *store.AlertRule // nil: no rule applies
-	firing  bool
-	unknown bool // keep the incident as it is: no data, or not enough history to resolve
-	value   float64
-	otel    *OTelREDObservation
+	kind     string
+	t        *target
+	rule     *store.AlertRule // nil: no rule applies
+	firing   bool
+	unknown  bool // keep the incident as it is: no data, or not enough history to resolve
+	value    float64
+	otel     *OTelREDObservation
+	errIssue *OTelErrorIssueObservation
+	errSpike *OTelErrorSpikeObservation
 }
 
 // Evaluate runs one round over every org.
@@ -329,9 +361,10 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 		if in.http[t.serviceID+"|"+t.envID] {
 			obs = append(obs, m.observeHTTP(ctx, os, resolve(rules, KindHTTP5xx, t), t, in.now))
 		}
-		for _, kind := range []string{KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped} {
+		for _, kind := range []string{KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorSpike} {
 			obs = append(obs, m.observeOTel(ctx, orgID, kind, resolve(rules, kind, t), t, in.now))
 		}
+		obs = append(obs, m.observeOTelErrorNew(ctx, orgID, resolve(rules, KindErrorNew, t), t, open)...)
 		cpuMem = append(cpuMem, t)
 	}
 	obs = append(obs, m.observeResources(ctx, os, rules, cpuMem, in.now)...)
@@ -626,8 +659,170 @@ func (m *Manager) observeOTel(ctx context.Context, orgID, kind string, r *store.
 		if !o.firing && now.Sub(m.started.UTC()) < w {
 			o.unknown = true
 		}
+	case KindErrorSpike:
+		spike, ok := m.cfg.OTel.QueryErrorSpike(ctx, orgID, t.serviceID, t.envID, w)
+		if !ok {
+			o.unknown = true
+			return o
+		}
+		o.errSpike = &spike
+		o.value = float64(spike.Count)
+		o.firing = float64(spike.Count) >= r.Threshold
 	}
 	return o
+}
+
+// errorNewTag returns the stable lifecycle tag for an error_new incident: "new" for an initial
+// open issue, or "reg:<regressed_at_ms>" for a regression (never keyed on LastDeploymentID so
+// subsequent deployments while still regressed do not re-fire duplicate regression alerts).
+func errorNewTag(iss OTelErrorIssueObservation) string {
+	if iss.Status == core.ErrorStatusRegressed {
+		return fmt.Sprintf("reg:%d", iss.RegressedAt.UTC().UnixMilli())
+	}
+	return "new"
+}
+
+func parseErrorNewTargetKey(prefix, key string) (issueID, tag string, ok bool) {
+	rest, cut := strings.CutPrefix(key, prefix)
+	if !cut {
+		return "", "", false
+	}
+	issueID, tag, ok = strings.Cut(rest, ":")
+	if !ok || issueID == "" || tag == "" {
+		return "", "", false
+	}
+	return issueID, tag, true
+}
+
+// observeOTelErrorNew emits firing observations for newly opened or recently regressed error
+// issues and tracks already-open KindErrorNew incidents through active, resolved, or deleted
+// transitions so resolving/ignoring emits StateResolved and open issues survive window expiry.
+func (m *Manager) observeOTelErrorNew(ctx context.Context, orgID string, r *store.AlertRule, t *target, open []store.AlertIncident) []observation {
+	prefix := "err:" + t.serviceID + ":" + t.envID + ":"
+	if r == nil || !r.Enabled {
+		// Let any open incidents for this service/env close cleanly when the rule is disabled.
+		var out []observation
+		for _, inc := range open {
+			if inc.Kind == KindErrorNew && strings.HasPrefix(inc.TargetKey, prefix) {
+				cp := *t
+				cp.key = inc.TargetKey
+				cp.name = inc.TargetName
+				out = append(out, observation{kind: KindErrorNew, t: &cp, rule: r})
+			}
+		}
+		return out
+	}
+	if m.cfg.OTel == nil {
+		var out []observation
+		for _, inc := range open {
+			if inc.Kind == KindErrorNew && strings.HasPrefix(inc.TargetKey, prefix) {
+				cp := *t
+				cp.key = inc.TargetKey
+				cp.name = inc.TargetName
+				out = append(out, observation{kind: KindErrorNew, t: &cp, rule: r, unknown: true})
+			}
+		}
+		return out
+	}
+	issues, ok := m.cfg.OTel.QueryNewErrors(ctx, orgID, t.serviceID, t.envID, window(r))
+	if !ok {
+		var out []observation
+		for _, inc := range open {
+			if inc.Kind == KindErrorNew && strings.HasPrefix(inc.TargetKey, prefix) {
+				cp := *t
+				cp.key = inc.TargetKey
+				cp.name = inc.TargetName
+				out = append(out, observation{kind: KindErrorNew, t: &cp, rule: r, unknown: true})
+			}
+		}
+		return out
+	}
+	out := make([]observation, 0, len(issues))
+	emitted := make(map[string]bool, len(issues))
+	for i := range issues {
+		iss := issues[i]
+		tag := errorNewTag(iss)
+		cp := *t
+		cp.key = prefix + iss.IssueID + ":" + tag
+		if iss.ErrorType != "" {
+			cp.name = t.name + " · " + iss.ErrorType
+		}
+		issCopy := iss
+		emitted[cp.key] = true
+		out = append(out, observation{
+			kind:     KindErrorNew,
+			t:        &cp,
+			rule:     r,
+			firing:   true,
+			value:    float64(max(iss.TotalCount, 1)),
+			errIssue: &issCopy,
+		})
+	}
+
+	// Inspect any already-open KindErrorNew incidents for this target not emitted above
+	// (either aged past window(r), resolved/ignored, superseded by a newer regression, or deleted).
+	type trackedInc struct {
+		inc     store.AlertIncident
+		issueID string
+		tag     string
+	}
+	var tracked []trackedInc
+	seenIDs := map[string]bool{}
+	var lookupIDs []string
+	for _, inc := range open {
+		if inc.Kind != KindErrorNew || emitted[inc.TargetKey] {
+			continue
+		}
+		issueID, tag, parsed := parseErrorNewTargetKey(prefix, inc.TargetKey)
+		if !parsed {
+			continue
+		}
+		tracked = append(tracked, trackedInc{inc: inc, issueID: issueID, tag: tag})
+		if !seenIDs[issueID] {
+			seenIDs[issueID] = true
+			lookupIDs = append(lookupIDs, issueID)
+		}
+	}
+	if len(tracked) == 0 {
+		return out
+	}
+
+	byID, ok := m.cfg.OTel.QueryErrorIssues(ctx, orgID, lookupIDs)
+	if !ok {
+		for _, tr := range tracked {
+			cp := *t
+			cp.key = tr.inc.TargetKey
+			cp.name = tr.inc.TargetName
+			out = append(out, observation{kind: KindErrorNew, t: &cp, rule: r, unknown: true})
+		}
+		return out
+	}
+
+	for _, tr := range tracked {
+		cur, exists := byID[tr.issueID]
+		if !exists {
+			// Deleted issue: omit observation so reconcile closes quietly via notifyGone.
+			continue
+		}
+		cp := *t
+		cp.key = tr.inc.TargetKey
+		cp.name = tr.inc.TargetName
+		if cur.ErrorType != "" {
+			cp.name = t.name + " · " + cur.ErrorType
+		}
+		curCopy := cur
+		stillActive := (tr.tag == "new" && cur.Status == core.ErrorStatusOpen) ||
+			(strings.HasPrefix(tr.tag, "reg:") && cur.Status == core.ErrorStatusRegressed && errorNewTag(cur) == tr.tag)
+		out = append(out, observation{
+			kind:     KindErrorNew,
+			t:        &cp,
+			rule:     r,
+			firing:   stillActive,
+			value:    float64(max(cur.TotalCount, 1)),
+			errIssue: &curCopy,
+		})
+	}
+	return out
 }
 
 // observeResources reads the minute metrics of every watched instance in one query. An
@@ -942,7 +1137,23 @@ func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o
 		e.Node = o.t.name
 	case KindUptime:
 		e.Monitor, e.Hostname = o.t.monitor, o.t.host
-	case KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped:
+	case KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindErrorNew, KindErrorSpike:
+		if o.errIssue != nil {
+			e.ErrorIssueID = o.errIssue.IssueID
+			e.ErrorType = o.errIssue.ErrorType
+			e.ErrorTitle = o.errIssue.Title
+			e.ErrorCulprit = o.errIssue.Culprit
+			e.ErrorCommitSHA = o.errIssue.LastCommitSHA
+			e.ErrorRegressed = o.errIssue.Status == core.ErrorStatusRegressed
+			e.ErrorTraceID = o.errIssue.SampleTraceID
+		} else if o.errSpike != nil {
+			e.ErrorIssueID = o.errSpike.TopIssueID
+			e.ErrorType = o.errSpike.TopErrorType
+			e.ErrorTitle = o.errSpike.TopTitle
+			e.ErrorCulprit = o.errSpike.TopCulprit
+			e.ErrorCommitSHA = o.errSpike.TopCommitSHA
+			e.ErrorTraceID = o.errSpike.SampleTraceID
+		}
 		if state != notify.StateClosed && m.cfg.Moe != nil && strings.TrimSpace(o.t.otelAlertScript) != "" {
 			if m.enrichOTelAlert(ctx, os, o, &e) {
 				m.cfg.Log.Info("otel alert suppressed by hook", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)

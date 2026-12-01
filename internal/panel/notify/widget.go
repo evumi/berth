@@ -139,6 +139,8 @@ var widgetSubjects = map[string][2]string{
 	OTelErrorRate:         {"OTel 错误率", "OTel error rate"},
 	OTelP95Latency:        {"OTel P95 延迟", "OTel P95 latency"},
 	OTelDropped:           {"OTel 遥测丢弃", "OTel dropped"},
+	ErrorNew:              {"异常追踪", "Error tracking"},
+	ErrorSpike:            {"异常激增", "Error spike"},
 	StorageMemberOffline:  {"存储成员", "Storage member"},
 	StorageNoQuorum:       {"存储多数派", "Storage quorum"},
 	StorageNoLeader:       {"存储 leader", "Storage leader"},
@@ -249,6 +251,30 @@ func widgetFor(lang string, e Event, link string) widgetData {
 			row("丢弃计数", "Dropped", times(int(e.Value))+w.pick("（阈值 ", " (threshold ")+times(int(e.Threshold))+w.pick("）", ")"))
 		}
 		window()
+	case ErrorNew:
+		if s := formatErrorSummary(e.ErrorType, e.ErrorTitle); s != "" {
+			row("异常", "Error", truncRunes(s, 100))
+		}
+		if e.ErrorCulprit != "" {
+			row("位置", "Culprit", truncRunes(cleanNotifyLine(e.ErrorCulprit, 80), 80))
+		}
+		if sha := shortCommitSHA(e.ErrorCommitSHA); sha != "" {
+			row("版本", "Commit", sha)
+		}
+		if counted(e.Value) {
+			row("次数", "Occurrences", times(max(int(e.Value), 1)))
+		}
+	case ErrorSpike:
+		if counted(e.Value) {
+			row("异常次数", "Exceptions", times(int(e.Value))+w.pick("（阈值 ", " (threshold ")+times(int(e.Threshold))+w.pick("）", ")"))
+		}
+		if s := formatErrorSummary(e.ErrorType, e.ErrorTitle); s != "" {
+			row("主要异常", "Top error", truncRunes(s, 90))
+		}
+		if sha := shortCommitSHA(e.ErrorCommitSHA); sha != "" {
+			row("版本", "Commit", sha)
+		}
+		window()
 	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		d.H, d.E = e.Project, subject
 		if e.Node != "" {
@@ -284,7 +310,11 @@ func widgetFor(lang string, e Event, link string) widgetData {
 	}
 	switch e.State {
 	case StateFiring:
-		d.T, d.B = "bad", w.pick("告警中", "Firing")
+		if e.Kind == ErrorNew && e.ErrorRegressed {
+			d.T, d.B = "bad", w.pick("已回归", "Regressed")
+		} else {
+			d.T, d.B = "bad", w.pick("告警中", "Firing")
+		}
 	case StateReminder:
 		d.T, d.B = "bad", w.pick("仍未恢复", "Still firing")
 	case StateResolved:
@@ -359,6 +389,11 @@ func widgetLink(base string, e Event) string {
 	org := "/o/" + p(e.OrgID)
 	var path string
 	switch {
+	case (e.Kind == ErrorNew || e.Kind == ErrorSpike) && e.ServiceID != "":
+		path = org + "/services/" + p(e.ServiceID) + "/otel?tab=errors"
+		if e.ErrorIssueID != "" {
+			path += "&issue=" + url.QueryEscape(e.ErrorIssueID)
+		}
 	case e.State != "" && e.Kind == UptimeDown:
 		path = org + "/uptime"
 	case e.State != "":
@@ -383,4 +418,17 @@ func widgetLink(base string, e Event) string {
 		return ""
 	}
 	return s
+}
+
+func errorTrackingLink(base string, e Event) string {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(base), "/"))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil || e.OrgID == "" || e.ServiceID == "" {
+		return ""
+	}
+	p := url.PathEscape
+	path := "/o/" + p(e.OrgID) + "/services/" + p(e.ServiceID) + "/otel?tab=errors"
+	if e.ErrorIssueID != "" {
+		path += "&issue=" + url.QueryEscape(e.ErrorIssueID)
+	}
+	return u.Scheme + "://" + u.Host + u.EscapedPath() + path
 }

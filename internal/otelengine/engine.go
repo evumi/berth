@@ -842,12 +842,53 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:i]
 }
 
+func isPythonTraceback(s string) bool {
+	return strings.Contains(s, "Traceback (") || strings.Contains(s, `File "`)
+}
+
+// truncateTailUTF8 trims s to its final maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateTailUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := len(s) - maxBytes
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+// truncateStacktraceUTF8 preserves the tail for Python tracebacks (where innermost raising frames
+// appear at the bottom) and the prefix for top-first stack formats (Go, JS, Java).
+func truncateStacktraceUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if isPythonTraceback(s) {
+		return truncateTailUTF8(s, maxBytes)
+	}
+	return truncateUTF8(s, maxBytes)
+}
+
 func redactString(s string, red *redact.Redactor) (string, bool) {
 	if s != "" && red != nil {
 		s = red.String(s)
 	}
 	if len(s) > maxAttrBytes {
 		return truncateUTF8(s, maxAttrBytes), true
+	}
+	return s, false
+}
+
+func redactStacktraceString(s string, red *redact.Redactor) (string, bool) {
+	if s != "" && red != nil {
+		s = red.String(s)
+	}
+	if len(s) > maxAttrBytes {
+		return truncateStacktraceUTF8(s, maxAttrBytes), true
 	}
 	return s, false
 }
@@ -942,6 +983,17 @@ func sanitizeKeyValues(kvs []*commonpb.KeyValue, red *redact.Redactor) ([]*commo
 			kv.Key = k
 			if tr {
 				truncated = true
+			}
+		}
+		if kv.Key == "exception.stacktrace" {
+			if sv, ok := kv.GetValue().GetValue().(*commonpb.AnyValue_StringValue); ok {
+				s, tr := redactStacktraceString(sv.StringValue, red)
+				sv.StringValue = s
+				if tr {
+					truncated = true
+				}
+				filtered = append(filtered, kv)
+				continue
 			}
 		}
 		if sanitizeAnyValue(kv.Value, red) {

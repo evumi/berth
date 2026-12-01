@@ -4,6 +4,10 @@ import {
   serviceOtelActive,
   validTraceUrlTemplate,
   type OTelDestination,
+  type OTelErrorBucket,
+  type OTelErrorCounts,
+  type OTelErrorIssue,
+  type OTelErrorIssueDetail,
   type OTelNodeStatus,
   type OTelOrgStorage,
   type OTelPlatformSettings,
@@ -907,5 +911,330 @@ export function installOTelMock({ on, json, err, flag }: Hooks) {
     d.status.last_success_at = new Date().toISOString()
     d.status.traces_sent += 1
     return json(200, { ok: true, status_code: 200 })
+  })
+
+  // ---------- Built-in Lightweight Error Tracking mock ----------
+  const issuesByOrg = new Map<string, OTelErrorIssueDetail[]>()
+
+  const makeMockBuckets = (pattern: number[]): OTelErrorBucket[] => {
+    const HOUR = 3_600_000
+    const endHour = Math.floor(Date.now() / HOUR) * HOUR
+    const out: OTelErrorBucket[] = []
+    for (let i = 0; i < pattern.length; i++) {
+      const c = pattern[i] ?? 0
+      if (c <= 0) continue
+      const ts = endHour - (pattern.length - 1 - i) * HOUR
+      out.push({ bucket: new Date(ts).toISOString(), count: c })
+    }
+    return out
+  }
+
+  const seedIssues = (org: string): OTelErrorIssueDetail[] => {
+    let list = issuesByOrg.get(org)
+    if (list) return list
+    if (org !== 'org_harbor') {
+      list = []
+      issuesByOrg.set(org, list)
+      return list
+    }
+    const members = F.membersOf(org)
+    const chen = members.find((m) => m.user.id === 'usr_chen')?.user
+    const lin = members.find((m) => m.user.id === 'usr_lin')?.user
+    const b14Payment = makeMockBuckets([
+      ...Array.from({ length: 100 }, (_, i) => (i % 9 === 0 ? 3 : 0)),
+      1, 2, 0, 0, 4, 6, 3, 5, 9, 12, 8, 14, 18, 22, 16, 11, 7, 9, 13, 19, 25, 31, 28, 34,
+    ])
+    const b14Deadlock = makeMockBuckets([
+      ...Array.from({ length: 80 }, (_, i) => (i % 12 === 0 ? 2 : 0)),
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 5, 8, 11, 9, 6, 12, 15, 19,
+    ])
+    const b14Smtp = makeMockBuckets([
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 3, 2, 4, 1, 2, 0, 1, 2, 3,
+    ])
+    const b14Null = makeMockBuckets([
+      4, 6, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    const last24 = (bs: OTelErrorBucket[]) => {
+      const cutoff = Date.now() - 24 * 3_600_000
+      return bs.filter((b) => Date.parse(b.bucket) >= cutoff)
+    }
+
+    list = [
+      {
+        id: 'err_mock_payment_timeout',
+        org_id: 'org_harbor',
+        project_id: 'prj_shop',
+        service_id: 'svc_worker',
+        service_name: 'worker',
+        environment_id: 'env_shop_prod',
+        fingerprint: 'a94a8fe5ccb19ba61c4c0873d391e987982fbbd3f19001122334455667788990',
+        error_type: 'PaymentTimeoutError',
+        title: 'stripe charge timed out after 700ms (auth=***)',
+        culprit: 'worker/payments.ts:chargeIntent',
+        status: 'regressed',
+        assigned_to: chen?.id ?? '',
+        assignee: chen ? { id: chen.id, name: chen.name, email: chen.email } : undefined,
+        resolved_at: F.ago(60 * 14),
+        resolved_in_deployment_id: 'dep_worker_01',
+        regressed_at: F.ago(38),
+        first_seen_at: F.ago(60 * 24 * 6),
+        first_deployment_id: 'dep_worker_01',
+        first_commit_sha: '8a1f2c9d4e7b3105992a8e41c6b701d9e2f0a11b',
+        last_seen_at: F.ago(4),
+        last_deployment_id: 'dep_worker_02',
+        last_commit_sha: 'f3c91a4b82e7051dd84c20f9e53b771c90a4e821',
+        total_count: 248,
+        sample_trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+        sample_span_id: 'a100000000000005',
+        sample_route: 'charge.stripe.intent',
+        sample_message: 'stripe charge timed out after 700ms (auth=***)',
+        sample_stacktrace:
+          'PaymentTimeoutError: stripe charge timed out after 700ms (auth=***)\n' +
+          '    at chargeIntent (worker/payments.ts:84:11)\n' +
+          '    at processOrder (worker/orders.ts:42:9)\n' +
+          '    at consumeQueue (worker/runtime.ts:118:15)',
+        sample_attrs: {
+          'rpc.system': 'http',
+          'payment.provider': 'stripe',
+          'berth.service': 'svc_worker',
+          'payment.secret_ref': '***',
+        },
+        buckets: last24(b14Payment),
+        buckets_1h: b14Payment,
+      },
+      {
+        id: 'err_mock_order_deadlock',
+        org_id: 'org_harbor',
+        project_id: 'prj_shop',
+        service_id: 'svc_api',
+        service_name: 'api',
+        environment_id: 'env_shop_prod',
+        fingerprint: 'b72c18aa9044d7e10b223344556677889900aabbccddeeff1122334455667788',
+        error_type: 'pgconn.PgError',
+        title: 'ERROR: deadlock detected (SQLSTATE 40P01) updating inventory row',
+        culprit: 'internal/orders/repo.go:ReserveStock',
+        status: 'open',
+        assigned_to: lin?.id ?? '',
+        assignee: lin ? { id: lin.id, name: lin.name, email: lin.email } : undefined,
+        first_seen_at: F.ago(60 * 24 * 2),
+        first_deployment_id: 'dep_api_12',
+        first_commit_sha: '31b0e7aa9f44120c8d771e66509b221a774c8901',
+        last_seen_at: F.ago(12),
+        last_deployment_id: 'dep_api_14',
+        last_commit_sha: 'c4e98b102d739f4401aa65bc91de2047f3a8120c',
+        total_count: 89,
+        sample_trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+        sample_span_id: 'a100000000000003',
+        sample_route: 'POST /v1/orders',
+        sample_message: 'ERROR: deadlock detected (SQLSTATE 40P01) while locking tuple (12,4) in relation "inventory"',
+        sample_stacktrace:
+          'github.com/harbor/shop/internal/orders.(*Repo).ReserveStock\n' +
+          '\t/app/internal/orders/repo.go:142\n' +
+          'github.com/harbor/shop/internal/orders.(*Handler).Create\n' +
+          '\t/app/internal/orders/handler.go:68',
+        sample_attrs: {
+          'http.request.method': 'POST',
+          'http.route': '/v1/orders',
+          'http.response.status_code': '502',
+          'db.system': 'postgresql',
+        },
+        buckets: last24(b14Deadlock),
+        buckets_1h: b14Deadlock,
+      },
+      {
+        id: 'err_mock_smtp_421',
+        org_id: 'org_harbor',
+        project_id: 'prj_shop',
+        service_id: 'svc_worker',
+        service_name: 'worker',
+        environment_id: 'env_shop_prod',
+        fingerprint: 'c910f3a47d62e11899aabbccddeeff00112233445566778899aabbccddeeff11',
+        error_type: 'SMTPError',
+        title: 'SMTP 421 temporary failure sending order receipt',
+        culprit: 'jobs.send_receipt',
+        status: 'open',
+        assigned_to: '',
+        first_seen_at: F.ago(60 * 18),
+        first_deployment_id: 'dep_worker_02',
+        first_commit_sha: 'f3c91a4b82e7051dd84c20f9e53b771c90a4e821',
+        last_seen_at: F.ago(37),
+        last_deployment_id: 'dep_worker_02',
+        last_commit_sha: 'f3c91a4b82e7051dd84c20f9e53b771c90a4e821',
+        total_count: 21,
+        sample_trace_id: '9a2d55e10c7849f2b14477e08aa30419',
+        sample_span_id: 'd400000000000001',
+        sample_route: 'jobs.send_receipt',
+        sample_message: 'SMTP 421 temporary failure from relay.mail.internal',
+        sample_stacktrace: '',
+        sample_attrs: {
+          'messaging.system': 'berth_queue',
+          'messaging.destination.name': 'receipts',
+        },
+        buckets: last24(b14Smtp),
+        buckets_1h: b14Smtp,
+      },
+      {
+        id: 'err_mock_web_hydration',
+        org_id: 'org_harbor',
+        project_id: 'prj_shop',
+        service_id: 'svc_web',
+        service_name: 'web',
+        environment_id: 'env_shop_prod',
+        fingerprint: 'd502a1bb88c34e990011223344556677889900aabbccddeeff22334455667788',
+        error_type: 'TypeError',
+        title: "Cannot read properties of undefined (reading 'currency')",
+        culprit: 'src/checkout/summary.tsx:formatPrice',
+        status: 'resolved',
+        assigned_to: '',
+        resolved_at: F.ago(60 * 19),
+        resolved_in_deployment_id: 'dep_web_21',
+        first_seen_at: F.ago(60 * 24 * 5),
+        first_deployment_id: 'dep_web_19',
+        first_commit_sha: '55ab109ce2210f4488a901c2d3e4f5a6b7c8d9e0',
+        last_seen_at: F.ago(60 * 20),
+        last_deployment_id: 'dep_web_20',
+        last_commit_sha: '71ef99a200314b88cc011223344556677889900a',
+        total_count: 16,
+        sample_trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+        sample_span_id: 'a100000000000001',
+        sample_route: 'POST /checkout',
+        sample_message: "Cannot read properties of undefined (reading 'currency')",
+        sample_stacktrace:
+          "TypeError: Cannot read properties of undefined (reading 'currency')\n" +
+          '    at formatPrice (src/checkout/summary.tsx:27:19)\n' +
+          '    at CheckoutPage (src/routes/checkout.tsx:104:12)',
+        sample_attrs: { 'http.request.method': 'POST', 'http.route': '/checkout' },
+        buckets: last24(b14Null),
+        buckets_1h: b14Null,
+      },
+    ]
+    issuesByOrg.set(org, list)
+    return list
+  }
+
+  const listSummary = (d: OTelErrorIssueDetail): OTelErrorIssue => {
+    const { sample_message: _m, sample_stacktrace: _s, sample_attrs: _a, buckets_1h: _b, ...rest } = d
+    return rest
+  }
+
+  const filterErrors = (org: string, url: URL, scope: { project?: string; service?: string; envId: string }) => {
+    const all = seedIssues(org)
+    const serviceFilter = scope.service || (url.searchParams.get('service_id') || '').trim()
+    const statusFilter = (url.searchParams.get('status') || 'unresolved').trim().toLowerCase()
+    const qStr = (url.searchParams.get('q') || '').trim().toLowerCase()
+    const rangeStr = (url.searchParams.get('range') || '14d').trim().toLowerCase()
+    const sortStr = (url.searchParams.get('sort') || 'last_seen').trim().toLowerCase()
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit') || 50)))
+    const cursor = Number(url.searchParams.get('cursor') || 0)
+
+    const rangeMs: Record<string, number> = {
+      '24h': 24 * 3_600_000,
+      '7d': 7 * 86_400_000,
+      '14d': 14 * 86_400_000,
+      '30d': 30 * 86_400_000,
+    }
+    const cutoff = rangeMs[rangeStr] ? Date.now() - rangeMs[rangeStr]! : 0
+
+    const scoped = all.filter((it) => {
+      if (scope.project && it.project_id !== scope.project) return false
+      if (serviceFilter && it.service_id !== serviceFilter) return false
+      if (scope.envId && it.environment_id !== scope.envId) return false
+      if (cutoff && Date.parse(it.last_seen_at) < cutoff) return false
+      if (qStr) {
+        const hay = `${it.error_type} ${it.title} ${it.culprit} ${it.sample_route ?? ''}`.toLowerCase()
+        if (!hay.includes(qStr)) return false
+      }
+      return true
+    })
+
+    const counts: OTelErrorCounts = { open: 0, regressed: 0, resolved: 0, ignored: 0 }
+    for (const it of scoped) {
+      counts[it.status] += 1
+    }
+
+    const filtered = scoped.filter((it) => {
+      if (statusFilter === 'all') return true
+      if (statusFilter === 'unresolved') return it.status === 'open' || it.status === 'regressed'
+      return it.status === statusFilter
+    })
+
+    filtered.sort((a, b) => {
+      if (sortStr === 'first_seen') return Date.parse(b.first_seen_at) - Date.parse(a.first_seen_at)
+      if (sortStr === 'count') return b.total_count - a.total_count || Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at)
+      return Date.parse(b.last_seen_at) - Date.parse(a.last_seen_at)
+    })
+
+    const start = Number.isFinite(cursor) && cursor > 0 ? cursor : 0
+    const slice = filtered.slice(start, start + limit)
+    const next = start + limit < filtered.length ? String(start + limit) : ''
+    return { items: slice.map(listSummary), counts, next }
+  }
+
+  on('GET', '/orgs/:org/projects/:project/errors', (m, _b, url) => {
+    const project = F.projects.find((p) => p.org_id === m[1] && p.id === m[2])
+    if (!project) return err(404, 'not_found', 'project not found')
+    const env = resolveEnv(project.id, url.searchParams.get('environment_id') || '')
+    if (!env) return err(404, 'not_found', 'environment not found')
+    return json(200, filterErrors(m[1]!, url, { project: project.id, envId: env.id }))
+  })
+
+  on('GET', '/orgs/:org/services/:service/errors', (m, _b, url) => {
+    const svc = F.services.find((s) => s.id === m[2] && F.projects.some((p) => p.id === s.project_id && p.org_id === m[1]))
+    if (!svc) return err(404, 'not_found', 'service not found')
+    const env = resolveEnv(svc.project_id, url.searchParams.get('environment_id') || '')
+    if (!env) return err(404, 'not_found', 'environment not found')
+    return json(200, filterErrors(m[1]!, url, { service: svc.id, envId: env.id }))
+  })
+
+  on('GET', '/orgs/:org/errors/:issue', (m) => {
+    const found = seedIssues(m[1]!).find((x) => x.id === m[2])
+    if (!found) return err(404, 'not_found', 'error issue not found')
+    return json(200, found)
+  })
+
+  on('PATCH', '/orgs/:org/errors/:issue', (m, body) => {
+    const list = seedIssues(m[1]!)
+    const idx = list.findIndex((x) => x.id === m[2])
+    if (idx < 0) return err(404, 'not_found', 'error issue not found')
+    if (body?.status === undefined && body?.assigned_to === undefined) {
+      return err(422, 'invalid', 'status or assigned_to is required', 'status')
+    }
+    const cur = { ...list[idx]! }
+    if (body?.status !== undefined) {
+      const st = String(body.status).trim().toLowerCase()
+      if (st !== 'open' && st !== 'resolved' && st !== 'ignored') {
+        return err(422, 'invalid', 'status must be open, resolved, or ignored', 'status')
+      }
+      cur.status = st
+      if (st === 'resolved') {
+        cur.resolved_at = new Date().toISOString()
+        cur.resolved_in_deployment_id = cur.last_deployment_id || 'dep_live'
+      } else {
+        cur.resolved_at = undefined
+        cur.resolved_in_deployment_id = undefined
+      }
+    }
+    if (body?.assigned_to !== undefined) {
+      const uid = String(body.assigned_to).trim()
+      if (uid === '') {
+        cur.assigned_to = ''
+        cur.assignee = undefined
+      } else {
+        const member = F.membersOf(m[1]!).find((mm) => mm.user.id === uid)
+        if (!member) return err(422, 'invalid', 'assignee must be a member of this organization', 'assigned_to')
+        cur.assigned_to = uid
+        cur.assignee = { id: member.user.id, name: member.user.name, email: member.user.email }
+      }
+    }
+    list[idx] = cur
+    return json(200, cur)
+  })
+
+  on('DELETE', '/orgs/:org/errors/:issue', (m) => {
+    const list = seedIssues(m[1]!)
+    const idx = list.findIndex((x) => x.id === m[2])
+    if (idx < 0) return err(404, 'not_found', 'error issue not found')
+    list.splice(idx, 1)
+    return new Response(null, { status: 204 })
   })
 }

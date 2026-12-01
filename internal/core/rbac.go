@@ -226,6 +226,15 @@ func CanManageMonitorsAndSilences(role Role) bool {
 	return false
 }
 
+// CanTriageErrors reports whether role may triage error tracking issues (resolve, ignore, reopen, assign).
+func CanTriageErrors(role Role) bool {
+	switch NormalizeRole(role) {
+	case RoleOwner, RoleProjectAdmin, RoleEng, RoleQA:
+		return true
+	}
+	return false
+}
+
 // CanReadProject reports whether role grants read access to a project.
 func CanReadProject(role Role) bool {
 	switch NormalizeRole(role) {

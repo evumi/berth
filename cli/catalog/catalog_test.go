@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 420 {
-		t.Fatalf("%d commands, want 420", n)
+	if n := len(All()); n != 425 {
+		t.Fatalf("%d commands, want 425", n)
 	}
 }
 
@@ -283,5 +283,17 @@ func TestOtelRange(t *testing.T) {
 	}
 	if req.Query.Get("deployment_id") != "dep_42" {
 		t.Fatalf("deployment_id = %q, want dep_42 (%s)", req.Query.Get("deployment_id"), req.URL())
+	}
+
+	eu, ok := Lookup("otel error-update")
+	if !ok {
+		t.Fatal("otel error-update missing")
+	}
+	req, err = eu.Build(Args{"org": "org_1", "issue": "err_1", "assigned-to": ""})
+	if err != nil {
+		t.Fatalf("unassign error-update: %v", err)
+	}
+	if string(req.Body) != `{"assigned_to":""}` {
+		t.Fatalf("unassign body = %s, want {\"assigned_to\":\"\"}", req.Body)
 	}
 }

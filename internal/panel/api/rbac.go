@@ -241,6 +241,16 @@ func (s *server) resolveProjectID(r *http.Request) (string, error) {
 		}
 		return svc.ProjectID, nil
 	}
+	if id := chi.URLParam(r, "issue"); id != "" {
+		if s.d.OTel == nil {
+			return "", unavailable("OpenTelemetry")
+		}
+		det, err := s.loadScopedErrorIssue(r, id)
+		if err != nil {
+			return "", err
+		}
+		return det.ProjectID, nil
+	}
 	return "", nil
 }
 

@@ -36,6 +36,11 @@ var monitorCases = []specCase{
 	{spec: "otel red", args: []string{"otel", "red", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-01T01:00:00Z"}, method: "GET", uri: svc + "/otel/red?environment_id=env_1&from=2026-12-01T00%3A00%3A00Z&to=2026-12-01T01%3A00%3A00Z"},
 	{spec: "otel traces", args: []string{"otel", "traces", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--status", "error", "--operation", "GET /api/orders", "--http-status", "500", "--min-ms", "250", "--limit", "50"}, method: "GET", uri: svc + "/otel/traces?environment_id=env_1&http_status=500&limit=50&min_duration_ms=250&operation=GET+%2Fapi%2Forders&status=error"},
 	{spec: "otel trace", args: []string{"otel", "trace", "--org", "org_1", "--trace", "4bf92f3577b34da6a3ce929d0e0e4736"}, method: "GET", uri: org + "/traces/4bf92f3577b34da6a3ce929d0e0e4736"},
+	{spec: "otel project-errors", args: []string{"otel", "project-errors", "--org", "org_1", "--project", "prj_1", "--env", "env_1", "--service-id", "svc_1", "--status", "unresolved", "--q", "TypeError", "--range", "7d", "--sort", "count", "--limit", "25"}, method: "GET", uri: org + "/projects/prj_1/errors?environment_id=env_1&limit=25&q=TypeError&range=7d&service_id=svc_1&sort=count&status=unresolved"},
+	{spec: "otel errors", args: []string{"otel", "errors", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--status", "regressed", "--range", "24h"}, method: "GET", uri: svc + "/errors?environment_id=env_1&range=24h&status=regressed"},
+	{spec: "otel error", args: []string{"otel", "error", "--org", "org_1", "--issue", "err_1"}, method: "GET", uri: org + "/errors/err_1"},
+	{spec: "otel error-update", args: []string{"otel", "error-update", "--org", "org_1", "--issue", "err_1", "--status", "resolved", "--assigned-to", "usr_1"}, method: "PATCH", uri: org + "/errors/err_1", body: `{"assigned_to":"usr_1","status":"resolved"}`},
+	{spec: "otel error-delete", args: []string{"otel", "error-delete", "--org", "org_1", "--issue", "err_1"}, method: "DELETE", uri: org + "/errors/err_1"},
 
 	{spec: "otel-destinations list", args: []string{"otel-destinations", "list", "--org", "org_1"}, method: "GET", uri: org + "/otel-destinations"},
 	{spec: "otel-destinations create", args: []string{"otel-destinations", "create", "--org", "org_1", "--name", "axiom", "--target-type", "external", "--protocol", "http", "--endpoint", "https://api.axiom.co/v1/traces", "--signals", "traces,metrics", "--projects", "prj_1", "--include-previews", "--trace-url-template", "https://app.axiom.co/traces/{trace_id}"}, method: "POST", uri: org + "/otel-destinations", body: `{"name":"axiom","target_type":"external","protocol":"http","endpoint":"https://api.axiom.co/v1/traces","signals":["traces","metrics"],"project_ids":["prj_1"],"include_previews":true,"trace_url_template":"https://app.axiom.co/traces/{trace_id}"}`},
@@ -53,4 +58,5 @@ var monitorCases = []specCase{
 	{args: []string{"otel", "red", "--org", "org_1", "--service", "svc_1", "--range", "1h", "--from", "2026-12-01T00:00:00Z"}, errContains: "--range cannot be combined"},
 	{args: []string{"otel", "red", "--org", "org_1", "--service", "svc_1", "--range", "bad"}, errContains: "--range \"bad\""},
 	{args: []string{"uptime", "update", "--org", "org_1", "--monitor", "upm_1"}, errContains: "a monitor field"},
+	{args: []string{"otel", "error-update", "--org", "org_1", "--issue", "err_1"}, errContains: "one of --status or --assigned-to is required"},
 }

@@ -17,8 +17,11 @@ import (
 )
 
 type fakeOTelSource struct {
-	red     map[string]OTelREDObservation
-	dropped map[string]map[string]uint64 // serviceID:envID -> nodeID -> cumulative drops
+	red       map[string]OTelREDObservation
+	dropped   map[string]map[string]uint64 // serviceID:envID -> nodeID -> cumulative drops
+	newErrors map[string][]OTelErrorIssueObservation
+	issues    map[string]OTelErrorIssueObservation // issueID -> latest status/metadata
+	spikes    map[string]OTelErrorSpikeObservation
 }
 
 func (f *fakeOTelSource) QueryRED(_ context.Context, _, serviceID, envID string, _ time.Duration) (OTelREDObservation, bool) {
@@ -32,6 +35,38 @@ func (f *fakeOTelSource) QueryDropped(_ context.Context, _, serviceID, envID str
 		return nil, false
 	}
 	return maps.Clone(v), true
+}
+
+func (f *fakeOTelSource) QueryNewErrors(_ context.Context, _, serviceID, envID string, _ time.Duration) ([]OTelErrorIssueObservation, bool) {
+	if f.newErrors == nil {
+		return nil, true
+	}
+	v, ok := f.newErrors[serviceID+":"+envID]
+	if !ok {
+		return nil, true
+	}
+	return append([]OTelErrorIssueObservation(nil), v...), true
+}
+
+func (f *fakeOTelSource) QueryErrorIssues(_ context.Context, _ string, issueIDs []string) (map[string]OTelErrorIssueObservation, bool) {
+	out := make(map[string]OTelErrorIssueObservation, len(issueIDs))
+	for _, id := range issueIDs {
+		if v, ok := f.issues[id]; ok {
+			out[id] = v
+		}
+	}
+	return out, true
+}
+
+func (f *fakeOTelSource) QueryErrorSpike(_ context.Context, _, serviceID, envID string, _ time.Duration) (OTelErrorSpikeObservation, bool) {
+	if f.spikes == nil {
+		return OTelErrorSpikeObservation{}, true
+	}
+	v, ok := f.spikes[serviceID+":"+envID]
+	if !ok {
+		return OTelErrorSpikeObservation{}, true
+	}
+	return v, true
 }
 
 func makeScriptVersion(id, projectID, kind, name, source string) *core.ScriptVersion {
@@ -249,4 +284,151 @@ func TestOTelDroppedMultiNodeResetAndStartupGrace(t *testing.T) {
 	if got[0].Value != 11 {
 		t.Fatalf("dropped delta Value = %v, want 11 (5 + 6)", got[0].Value)
 	}
+}
+
+func TestOTelErrorNewRegressionAndSpikeAlerts(t *testing.T) {
+	ctx := context.Background()
+	w := newWorld(t)
+
+	src := &fakeOTelSource{
+		red:       map[string]OTelREDObservation{},
+		dropped:   map[string]map[string]uint64{},
+		newErrors: map[string][]OTelErrorIssueObservation{},
+		issues:    map[string]OTelErrorIssueObservation{},
+		spikes:    map[string]OTelErrorSpikeObservation{},
+	}
+	w.m = New(Config{
+		Store:  w.ms,
+		Notify: w.sink.Notify,
+		Now:    w.clk.Now,
+		OTel:   src,
+	})
+	must(t, w.m.ensure(ctx, w.org))
+	w.setRule(KindErrorNew, func(r *store.AlertRule) { r.Enabled = true; r.WindowSeconds = 300 })
+	w.setRule(KindErrorSpike, func(r *store.AlertRule) { r.Enabled = true; r.Threshold = 10; r.WindowSeconds = 300 })
+
+	key := w.service + ":" + w.prod
+
+	// 1. New open issue fires once and deduplicates on repeated evaluation within window.
+	openIssue := OTelErrorIssueObservation{
+		IssueID:          "err_issue_1",
+		ErrorType:        "PaymentTimeoutError",
+		Title:            "stripe charge timed out",
+		Culprit:          "worker/payments.ts:chargeIntent",
+		Status:           core.ErrorStatusOpen,
+		TotalCount:       3,
+		LastDeploymentID: "dep_1",
+		LastCommitSHA:    "a1b2c3d4e5f6",
+		SampleTraceID:    "4bf92f3577b34da6a3ce929d0e0e4736",
+		FirstSeenAt:      w.clk.Now(),
+	}
+	src.newErrors[key] = []OTelErrorIssueObservation{openIssue}
+	src.issues["err_issue_1"] = openIssue
+	got := w.eval()
+	expect(t, got, "service.error_new/firing")
+	if got[0].ErrorIssueID != "err_issue_1" || got[0].ErrorType != "PaymentTimeoutError" || got[0].ErrorRegressed || got[0].ErrorCommitSHA != "a1b2c3d4e5f6" {
+		t.Fatalf("unexpected error_new event: %+v", got[0])
+	}
+	for _, lang := range []string{"en", "zh"} {
+		title, text := notify.Render(lang, got[0])
+		if !strings.Contains(text, "PaymentTimeoutError") || !strings.Contains(text, "worker/payments.ts:chargeIntent") || !strings.Contains(text, "a1b2c3d") || title == got[0].Kind {
+			t.Fatalf("error_new render %s = %q / %q", lang, title, text)
+		}
+	}
+
+	// Second tick: same issue still open -> deduplicated (no notification).
+	w.clk.Add(30 * time.Second)
+	if dup := w.eval(); len(dup) != 0 {
+		t.Fatalf("expected deduplication, got %+v", dup)
+	}
+
+	// Window expires (10m > 5m): QueryNewErrors no longer returns it, but issue is still open
+	// in store -> incident MUST stay open (no false StateClosed / StateResolved).
+	w.clk.Add(10 * time.Minute)
+	src.newErrors[key] = nil
+	if aged := w.eval(); len(aged) != 0 {
+		t.Fatalf("open issue falsely closed after window expiry: %+v", aged)
+	}
+
+	// User marks issue resolved -> MUST emit StateResolved (not StateClosed / notifyGone).
+	resolvedIssue := openIssue
+	resolvedIssue.Status = core.ErrorStatusResolved
+	src.issues["err_issue_1"] = resolvedIssue
+	got = w.eval()
+	expect(t, got, "service.error_new/resolved")
+	if titleEn, textEn := notify.Render("en", got[0]); !strings.Contains(titleEn, "Resolved:") || !strings.Contains(textEn, "PaymentTimeoutError") {
+		t.Fatalf("resolved error_new render en = %q / %q", titleEn, textEn)
+	}
+
+	// 2. Regression on a newer deployment dep_2 fires a regression alert!
+	regAt := w.clk.Now()
+	regIssue := OTelErrorIssueObservation{
+		IssueID:          "err_issue_1",
+		ErrorType:        "PaymentTimeoutError",
+		Title:            "stripe charge timed out",
+		Culprit:          "worker/payments.ts:chargeIntent",
+		Status:           core.ErrorStatusRegressed,
+		TotalCount:       7,
+		LastDeploymentID: "dep_2",
+		LastCommitSHA:    "fedcba987654",
+		SampleTraceID:    "4bf92f3577b34da6a3ce929d0e0e4736",
+		RegressedAt:      regAt,
+	}
+	src.newErrors[key] = []OTelErrorIssueObservation{regIssue}
+	src.issues["err_issue_1"] = regIssue
+	got = w.eval()
+	expect(t, got, "service.error_new/firing")
+	if !got[0].ErrorRegressed || got[0].ErrorCommitSHA != "fedcba987654" {
+		t.Fatalf("expected regressed firing event, got %+v", got)
+	}
+	titleEn, textEn := notify.Render("en", got[0])
+	if !strings.Contains(titleEn, "Error regressed") || !strings.Contains(textEn, "fedcba9") {
+		t.Fatalf("regressed render en = %q / %q", titleEn, textEn)
+	}
+	titleZh, textZh := notify.Render("zh", got[0])
+	if !strings.Contains(titleZh, "异常回归") || !strings.Contains(textZh, "fedcba9") {
+		t.Fatalf("regressed render zh = %q / %q", titleZh, textZh)
+	}
+
+	// Subsequent deployment dep_3 while STILL regressed (same regressed_at) MUST NOT mutate
+	// TargetKey or re-fire a duplicate regression alert!
+	w.clk.Add(1 * time.Minute)
+	regIssueDep3 := regIssue
+	regIssueDep3.LastDeploymentID = "dep_3"
+	regIssueDep3.LastCommitSHA = "112233445566"
+	regIssueDep3.TotalCount = 12
+	src.newErrors[key] = []OTelErrorIssueObservation{regIssueDep3}
+	src.issues["err_issue_1"] = regIssueDep3
+	if dupReg := w.eval(); len(dupReg) != 0 {
+		t.Fatalf("subsequent deployment while still regressed re-fired duplicate alert: %+v", dupReg)
+	}
+
+	// Marking the regressed issue ignored resolves the alert cleanly with StateResolved.
+	src.newErrors[key] = nil
+	ignoredIssue := regIssueDep3
+	ignoredIssue.Status = core.ErrorStatusIgnored
+	src.issues["err_issue_1"] = ignoredIssue
+	expect(t, w.eval(), "service.error_new/resolved")
+
+	// 3. Error spike alert: below threshold (9) does not fire; >= threshold (14) fires; drop back (2) resolves.
+	src.spikes[key] = OTelErrorSpikeObservation{Count: 9}
+	if got = w.eval(); len(got) != 0 {
+		t.Fatalf("below spike threshold fired: %+v", got)
+	}
+	src.spikes[key] = OTelErrorSpikeObservation{
+		Count:        14,
+		TopIssueID:   "err_issue_1",
+		TopErrorType: "PaymentTimeoutError",
+		TopTitle:     "stripe charge timed out",
+		TopCulprit:   "worker/payments.ts:chargeIntent",
+		TopCommitSHA: "fedcba987654",
+	}
+	got = w.eval()
+	expect(t, got, "service.error_spike/firing")
+	if got[0].Value != 14 || got[0].ErrorType != "PaymentTimeoutError" {
+		t.Fatalf("unexpected spike event: %+v", got[0])
+	}
+	src.spikes[key] = OTelErrorSpikeObservation{Count: 2}
+	got = w.eval()
+	expect(t, got, "service.error_spike/resolved")
 }

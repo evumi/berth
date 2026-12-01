@@ -44,6 +44,8 @@ const (
 	OTelErrorRate     = "service.otel_error_rate"
 	OTelP95Latency    = "service.otel_p95_latency"
 	OTelDropped       = "service.otel_dropped"
+	ErrorNew          = "service.error_new"
+	ErrorSpike        = "service.error_spike"
 	// Object storage cluster alerts (internal/panel/alerts, docs/proposals/multi-node-object-
 	// storage.md §5). Project names the cluster's project; the member ones also set Node.
 	StorageMemberOffline = "storage.member_offline"
@@ -68,7 +70,7 @@ const (
 var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ApprovalRequested, ApprovalApproved, ApprovalRejected,
 	ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
 	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, UptimeDown, PitrLag,
-	OTelErrorRate, OTelP95Latency, OTelDropped,
+	OTelErrorRate, OTelP95Latency, OTelDropped, ErrorNew, ErrorSpike,
 	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification}
 
 // ValidKind reports whether k is an event kind.
@@ -118,6 +120,14 @@ type Event struct {
 	// CustomTitle and CustomMessage allow bounded plain-text overrides from hooks (e.g. otel_alert).
 	CustomTitle   string
 	CustomMessage string
+	// Error tracking (service.error_new, service.error_spike): redacted error issue metadata.
+	ErrorIssueID   string
+	ErrorType      string
+	ErrorTitle     string
+	ErrorCulprit   string
+	ErrorCommitSHA string
+	ErrorRegressed bool
+	ErrorTraceID   string
 }
 
 // Render returns a title and a plain-language text in lang ("zh" or "en").
@@ -468,6 +478,79 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			firing = fmt.Sprintf("OTel telemetry for %s in %s experienced drops or rate limiting over the last %s (count %d, threshold %d).", where, env, win, int(e.Value), int(e.Threshold))
 			resolved = fmt.Sprintf("OTel telemetry ingestion for %s in %s has recovered.", where, env)
 		}
+	case ErrorNew:
+		errSummary := formatErrorSummary(e.ErrorType, e.ErrorTitle)
+		culprit := cleanNotifyLine(e.ErrorCulprit, 120)
+		sha := shortCommitSHA(e.ErrorCommitSHA)
+		count := max(int(e.Value), 1)
+		if zh {
+			if e.ErrorRegressed {
+				subject = fmt.Sprintf("异常回归：%s（%s）", where, env)
+				firing = fmt.Sprintf("服务 %s 在 %s 环境出现已解决异常回归：%s（累计 %d 次）。", where, env, errSummary, count)
+			} else {
+				subject = fmt.Sprintf("发现新异常：%s（%s）", where, env)
+				firing = fmt.Sprintf("服务 %s 在 %s 环境首次发现新异常：%s（累计 %d 次）。", where, env, errSummary, count)
+			}
+			if culprit != "" {
+				firing += "\n位置：" + culprit
+			}
+			if sha != "" {
+				firing += "\n版本：" + sha
+			}
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的异常 %s 已恢复。", where, env, errSummary)
+		} else {
+			if e.ErrorRegressed {
+				subject = fmt.Sprintf("Error regressed: %s (%s)", where, env)
+				firing = fmt.Sprintf("A resolved error regressed in %s (%s): %s (%d occurrences).", where, env, errSummary, count)
+			} else {
+				subject = fmt.Sprintf("New error: %s (%s)", where, env)
+				firing = fmt.Sprintf("New error in %s (%s): %s (%d occurrences).", where, env, errSummary, count)
+			}
+			if culprit != "" {
+				firing += "\nLocation: " + culprit
+			}
+			if sha != "" {
+				firing += "\nCommit: " + sha
+			}
+			resolved = fmt.Sprintf("Error %s in %s (%s) is resolved.", errSummary, where, env)
+		}
+		if e.Link != "" {
+			firing += "\n" + e.Link
+		}
+	case ErrorSpike:
+		errSummary := formatErrorSummary(e.ErrorType, e.ErrorTitle)
+		culprit := cleanNotifyLine(e.ErrorCulprit, 120)
+		sha := shortCommitSHA(e.ErrorCommitSHA)
+		if zh {
+			subject = fmt.Sprintf("异常数量激增：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境最近 %s 发生 %d 次异常（阈值 %d 次）。", where, env, win, int(e.Value), int(e.Threshold))
+			if errSummary != "" {
+				firing += "\n主要异常：" + errSummary
+			}
+			if culprit != "" {
+				firing += "\n位置：" + culprit
+			}
+			if sha != "" {
+				firing += "\n版本：" + sha
+			}
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境最近 %s 的异常数量已回落到 %d 次。", where, env, win, int(e.Value))
+		} else {
+			subject = fmt.Sprintf("Error spike: %s (%s)", where, env)
+			firing = fmt.Sprintf("%s in %s recorded %d exceptions over the last %s (threshold %d).", where, env, int(e.Value), win, int(e.Threshold))
+			if errSummary != "" {
+				firing += "\nTop error: " + errSummary
+			}
+			if culprit != "" {
+				firing += "\nLocation: " + culprit
+			}
+			if sha != "" {
+				firing += "\nCommit: " + sha
+			}
+			resolved = fmt.Sprintf("Exceptions in %s (%s) dropped back to %d over the last %s.", where, env, int(e.Value), win)
+		}
+		if e.Link != "" {
+			firing += "\n" + e.Link
+		}
 	default:
 		return "", "", false
 	}
@@ -633,4 +716,39 @@ func storageAlertText(zh bool, e Event, win string) (subject, firing, resolved s
 			fmt.Sprintf("The storage of %s occupies %s the size of its objects; %d copies should be about %d× (more than %s above that). Old versions, delete markers and unfinished multipart uploads are the usual cause.", proj, ratio(e.Value), e.Count, e.Count, pct(e.Threshold)),
 			fmt.Sprintf("The storage of %s is back to %s the size of its objects.", proj, ratio(e.Value))
 	}
+}
+
+func formatErrorSummary(errType, errTitle string) string {
+	t := cleanNotifyLine(errType, 64)
+	m := cleanNotifyLine(errTitle, 140)
+	switch {
+	case t != "" && m != "" && m != t:
+		return t + ": " + m
+	case t != "":
+		return t
+	case m != "":
+		return m
+	default:
+		return ""
+	}
+}
+
+func cleanNotifyLine(s string, maxRunes int) string {
+	s = strings.Join(strings.Fields(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ")), " ")
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func shortCommitSHA(sha string) string {
+	s := strings.TrimSpace(sha)
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
 }

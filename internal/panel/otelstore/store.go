@@ -86,9 +86,10 @@ type orgHandle struct {
 	metricsPath string
 
 	// dbMu guards lazy creation of tracesDB/metricsDB within an already-pooled orgHandle.
-	dbMu      sync.Mutex
-	tracesDB  *sql.DB
-	metricsDB *sql.DB
+	dbMu             sync.Mutex
+	tracesDB         *sql.DB
+	metricsDB        *sql.DB
+	errorSchemaReady bool
 
 	// writeMu serializes writes and prunes for this org without blocking any other org.
 	writeMu sync.Mutex
@@ -488,6 +489,7 @@ func (h *orgHandle) closeDBs() error {
 	h.dbMu.Lock()
 	tdb, mdb := h.tracesDB, h.metricsDB
 	h.tracesDB, h.metricsDB = nil, nil
+	h.errorSchemaReady = false
 	h.dbMu.Unlock()
 
 	var firstErr error
@@ -680,6 +682,162 @@ CREATE TABLE IF NOT EXISTS trace_usage (
 		return err
 	}
 	_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_trace_summaries_request_id ON trace_summaries(request_id) WHERE request_id != ''`)
+	return err
+}
+
+// ensureErrorSchema idempotently creates the error tracking tables inside traces.db on
+// first error write so orgs with zero errors pay zero schema page overhead.
+func (h *orgHandle) ensureErrorSchema(ctx context.Context, db *sql.DB) error {
+	h.dbMu.Lock()
+	if h.errorSchemaReady {
+		h.dbMu.Unlock()
+		return nil
+	}
+	h.dbMu.Unlock()
+
+	if err := initErrorsSchema(ctx, db); err != nil {
+		return err
+	}
+
+	h.dbMu.Lock()
+	h.errorSchemaReady = true
+	h.dbMu.Unlock()
+	return nil
+}
+
+func (h *orgHandle) hasErrorSchema(ctx context.Context, db *sql.DB) (bool, error) {
+	h.dbMu.Lock()
+	ready := h.errorSchemaReady
+	h.dbMu.Unlock()
+	if ready {
+		return true, nil
+	}
+	var name string
+	err := db.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'error_issues'`).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	// Ensure newer indexes/tables (e.g. error_events_1m) exist on already-initialized DBs.
+	if err := initErrorsSchema(ctx, db); err != nil {
+		return false, err
+	}
+	h.dbMu.Lock()
+	h.errorSchemaReady = true
+	h.dbMu.Unlock()
+	return true, nil
+}
+
+func initErrorsSchema(ctx context.Context, db *sql.DB) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS error_issues (
+	id TEXT PRIMARY KEY,
+	org_id TEXT NOT NULL,
+	project_id TEXT NOT NULL DEFAULT '',
+	service_id TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	fingerprint TEXT NOT NULL,
+	error_type TEXT NOT NULL,
+	title TEXT NOT NULL,
+	culprit TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'open',
+	assigned_to TEXT NOT NULL DEFAULT '',
+	resolved_at INTEGER NOT NULL DEFAULT 0,
+	resolved_in_deployment_id TEXT NOT NULL DEFAULT '',
+	resolved_in_deployment_at INTEGER NOT NULL DEFAULT 0,
+	regressed_at INTEGER NOT NULL DEFAULT 0,
+	first_seen_at INTEGER NOT NULL,
+	first_deployment_id TEXT NOT NULL DEFAULT '',
+	first_commit_sha TEXT NOT NULL DEFAULT '',
+	last_seen_at INTEGER NOT NULL,
+	last_deployment_id TEXT NOT NULL DEFAULT '',
+	last_commit_sha TEXT NOT NULL DEFAULT '',
+	total_count INTEGER NOT NULL DEFAULT 1,
+	sample_trace_id TEXT NOT NULL DEFAULT '',
+	sample_span_id TEXT NOT NULL DEFAULT '',
+	sample_message TEXT NOT NULL DEFAULT '',
+	sample_stacktrace TEXT NOT NULL DEFAULT '',
+	sample_route TEXT NOT NULL DEFAULT '',
+	sample_attrs_json TEXT NOT NULL DEFAULT '{}',
+	UNIQUE(org_id, service_id, environment_id, fingerprint)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_error_issues_proj_env_status
+	ON error_issues(org_id, project_id, environment_id, status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_error_issues_svc_env_status
+	ON error_issues(org_id, service_id, environment_id, status, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS error_buckets_1h (
+	issue_id TEXT NOT NULL REFERENCES error_issues(id) ON DELETE CASCADE,
+	org_id TEXT NOT NULL,
+	bucket_ts INTEGER NOT NULL,
+	count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (issue_id, bucket_ts)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_error_buckets_org_ts
+	ON error_buckets_1h(org_id, bucket_ts);
+
+CREATE TABLE IF NOT EXISTS error_events_1m (
+	org_id TEXT NOT NULL,
+	service_id TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	bucket_ts INTEGER NOT NULL,
+	count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (org_id, service_id, environment_id, bucket_ts)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_error_events_1m_org_ts
+	ON error_events_1m(org_id, bucket_ts);
+
+CREATE TABLE IF NOT EXISTS error_issue_buckets_1m (
+	issue_id TEXT NOT NULL REFERENCES error_issues(id) ON DELETE CASCADE,
+	org_id TEXT NOT NULL,
+	bucket_ts INTEGER NOT NULL,
+	count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (issue_id, bucket_ts)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_error_issue_buckets_1m_org_ts
+	ON error_issue_buckets_1m(org_id, bucket_ts);
+`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+	return ensureErrorIssueColumn(ctx, db, "resolved_in_deployment_at", "INTEGER NOT NULL DEFAULT 0")
+}
+
+func ensureErrorIssueColumn(ctx context.Context, db *sql.DB, colName, colDef string) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(error_issues)`)
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == colName {
+			found = true
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if found {
+		return nil
+	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE error_issues ADD COLUMN `+colName+` `+colDef)
 	return err
 }
 

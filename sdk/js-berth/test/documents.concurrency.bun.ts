@@ -18,7 +18,7 @@ if (process.argv[2] === 'child') {
   const db = new Database(join(directory, 'shared.sqlite'));
   const stats = { pid: process.pid, role, identity: Number(identity), attempts: 0, successes: 0, reads: 0, failures: 0, busyErrors: 0, invalidReads: 0, elapsedMs: 0 };
   try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=15000;');
+    db.exec('PRAGMA busy_timeout=15000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
     const client: DocumentClient = { async execute({ sql, args }) {
       try { return { rows: db.query(sql).all(...args) as Record<string, unknown>[] }; }
       catch (error) {

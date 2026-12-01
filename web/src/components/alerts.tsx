@@ -104,6 +104,10 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.ms(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
     case 'otel_dropped':
       return v.otel_dropped(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
+    case 'error_new':
+      return v.error_new(fmtNum(lang, i.value))
+    case 'error_spike':
+      return v.error_spike(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
     case 'storage_member_offline':
       return v.storage_member_offline
     case 'storage_no_quorum':
@@ -712,7 +716,17 @@ export function AlertIncidentsPanel({ org }: { org: string }) {
 function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident: AlertIncident; t: Messages; lang: Lang; now: number }) {
   const firing = i.state === 'firing'
   const dur = fmtSpan(t, incidentDurationMs(i, now))
-  const target = i.service_id ? (
+  const target = (i.kind === 'error_new' || i.kind === 'error_spike') && i.service_id ? (
+    <Link
+      to="/o/$org/services/$service/otel"
+      params={{ org, service: i.service_id }}
+      search={{ ...(i.environment_id ? { env: i.environment_id } : {}), tab: 'errors' }}
+      className="rounded-xs font-medium text-title underline-offset-4 hover:underline [overflow-wrap:anywhere]"
+      aria-label={t.alerts.incidents.openTarget(i.target_name)}
+    >
+      {i.target_name}
+    </Link>
+  ) : i.service_id ? (
     <Link
       to="/o/$org/services/$service"
       params={{ org, service: i.service_id }}

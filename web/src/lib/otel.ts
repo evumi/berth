@@ -272,6 +272,92 @@ export interface OTelTraceQuery {
   before_id?: number
 }
 
+// ---------- Built-in Lightweight Error Tracking ----------
+
+export type OTelErrorStatus = 'open' | 'regressed' | 'resolved' | 'ignored'
+export type OTelErrorStatusFilter = 'unresolved' | 'open' | 'regressed' | 'resolved' | 'ignored' | 'all'
+export const OTEL_ERROR_RANGES = ['24h', '7d', '14d', '30d', 'all'] as const
+export type OTelErrorRange = (typeof OTEL_ERROR_RANGES)[number]
+export const OTEL_ERROR_SORTS = ['last_seen', 'first_seen', 'count'] as const
+export type OTelErrorSort = (typeof OTEL_ERROR_SORTS)[number]
+
+export interface OTelErrorBucket {
+  bucket: string
+  count: number
+}
+
+export interface OTelErrorAssignee {
+  id: string
+  name: string
+  email: string
+}
+
+export interface OTelErrorCounts {
+  open: number
+  regressed: number
+  resolved: number
+  ignored: number
+}
+
+export interface OTelErrorIssue {
+  id: string
+  org_id: string
+  project_id: string
+  service_id: string
+  service_name?: string
+  environment_id: string
+  fingerprint: string
+  error_type: string
+  title: string
+  culprit: string
+  status: OTelErrorStatus
+  assigned_to: string
+  assignee?: OTelErrorAssignee
+  resolved_at?: string
+  resolved_in_deployment_id?: string
+  regressed_at?: string
+  first_seen_at: string
+  first_deployment_id?: string
+  first_commit_sha?: string
+  last_seen_at: string
+  last_deployment_id?: string
+  last_commit_sha?: string
+  total_count: number
+  sample_trace_id?: string
+  sample_span_id?: string
+  sample_route?: string
+  buckets: OTelErrorBucket[]
+}
+
+export interface OTelErrorIssueDetail extends OTelErrorIssue {
+  sample_message: string
+  sample_stacktrace: string
+  sample_attrs: Record<string, string>
+  buckets_1h: OTelErrorBucket[]
+}
+
+export interface OTelErrorIssueList {
+  items: OTelErrorIssue[]
+  counts: OTelErrorCounts
+  next: string
+}
+
+export interface OTelErrorQuery {
+  environment_id?: string
+  service_id?: string
+  status?: OTelErrorStatusFilter
+  q?: string
+  range?: OTelErrorRange
+  sort?: OTelErrorSort
+  limit?: number
+  cursor?: string
+}
+
+export interface OTelErrorUpdateInput {
+  status?: 'open' | 'resolved' | 'ignored'
+  assigned_to?: string
+}
+
 const enc = (s: string) => encodeURIComponent(s)
 const orgRoot = (org: string) => `/orgs/${enc(org)}`
 
@@ -307,6 +393,21 @@ export const otelAPI = {
 
   trace: (org: string, traceId: string) =>
     request<OTelTraceDetail>(`${orgRoot(org)}/traces/${enc(traceId)}`),
+
+  projectErrors: (org: string, project: string, q: OTelErrorQuery) =>
+    request<OTelErrorIssueList>(`${orgRoot(org)}/projects/${enc(project)}/errors`, {
+      query: q as Record<string, string | number | undefined>,
+    }),
+  serviceErrors: (org: string, service: string, q: OTelErrorQuery) =>
+    request<OTelErrorIssueList>(`${orgRoot(org)}/services/${enc(service)}/errors`, {
+      query: q as Record<string, string | number | undefined>,
+    }),
+  errorDetail: (org: string, issueId: string) =>
+    request<OTelErrorIssueDetail>(`${orgRoot(org)}/errors/${enc(issueId)}`),
+  updateError: (org: string, issueId: string, body: OTelErrorUpdateInput) =>
+    request<OTelErrorIssueDetail>(`${orgRoot(org)}/errors/${enc(issueId)}`, { method: 'PATCH', body }),
+  deleteError: (org: string, issueId: string) =>
+    request<void>(`${orgRoot(org)}/errors/${enc(issueId)}`, { method: 'DELETE' }),
 
   destinations: (org: string) =>
     request<OTelDestinationsView>(`${orgRoot(org)}/otel-destinations`),
@@ -1012,3 +1113,53 @@ export default {
 ] as const
 
 export type OTelSnippetId = (typeof OTEL_SDK_SNIPPETS)[number]['id']
+
+// ---------- Error tracking presentation helpers ----------
+
+export function shortCommitSha(sha?: string): string {
+  const s = (sha ?? '').trim()
+  return s.length > 7 ? s.slice(0, 7) : s
+}
+
+export interface OTelErrorTrendBar {
+  ts: number
+  endTs: number
+  iso: string
+  count: number
+}
+
+/**
+ * Projects sparse hourly buckets onto a dense fixed-width timeline ending at the current UTC hour.
+ * Used for both 24h row sparklines (stepHours=1) and 14d detail trend charts (stepHours=6).
+ */
+export function buildErrorTrendBars(
+  buckets: readonly OTelErrorBucket[] | undefined,
+  totalHours: number,
+  stepHours = 1,
+  now = Date.now(),
+): OTelErrorTrendBar[] {
+  const HOUR = 3_600_000
+  const stepMs = Math.max(1, stepHours) * HOUR
+  const numBars = Math.max(1, Math.ceil(totalHours / Math.max(1, stepHours)))
+  const endAligned = Math.floor(now / HOUR) * HOUR + HOUR
+  const startAligned = endAligned - numBars * stepMs
+  const bars: OTelErrorTrendBar[] = Array.from({ length: numBars }, (_, i) => {
+    const ts = startAligned + i * stepMs
+    return { ts, endTs: ts + stepMs, iso: new Date(ts).toISOString(), count: 0 }
+  })
+  if (!buckets?.length) return bars
+  for (const b of buckets) {
+    const t = Date.parse(b.bucket)
+    if (Number.isNaN(t) || t < startAligned || t >= endAligned) continue
+    const idx = Math.floor((t - startAligned) / stepMs)
+    if (idx >= 0 && idx < bars.length) {
+      bars[idx]!.count += Math.max(0, b.count)
+    }
+  }
+  return bars
+}
+
+export function unresolvedErrorCount(counts?: OTelErrorCounts): number {
+  if (!counts) return 0
+  return (counts.open ?? 0) + (counts.regressed ?? 0)
+}

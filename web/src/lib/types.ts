@@ -1773,6 +1773,8 @@ export const NOTIFY_EVENTS = [
   'service.otel_dropped',
   'service.autoscale_blocked',
   'service.autoscale_at_max',
+  'service.error_new',
+  'service.error_spike',
   'uptime.down',
   'node.disk_high',
   'certificate.expiring',

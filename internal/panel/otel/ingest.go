@@ -146,12 +146,72 @@ func (m *Manager) HandleBatch(ctx context.Context, nodeID string, batch *agentpb
 			m.cfg.Log.Debug("otel batch dropped org over storage cap", "node", nodeID, "org", orgID, "bytes", usage.TotalBytes, "max_bytes", maxBytes)
 			continue
 		}
-		// Never trust batch-supplied OrgSlug; always stamp canonical slug from store.
+		// Never trust batch-supplied OrgSlug, ProjectID, CommitSHA, or DeploymentCreatedAtNS;
+		// resolve authoritatively via org-scoped store.
+		os := m.cfg.Store.Org(orgID)
+		svcProjects := map[string]string{}
+		type depMeta struct {
+			sha         string
+			createdAtNS int64
+		}
+		depCache := map[string]depMeta{}
+		resolveProject := func(svcID string) string {
+			if svcID == "" {
+				return ""
+			}
+			if p, ok := svcProjects[svcID]; ok {
+				return p
+			}
+			p := ""
+			if svc, serr := os.Service(ctx, svcID); serr == nil && svc != nil {
+				p = svc.ProjectID
+			}
+			svcProjects[svcID] = p
+			return p
+		}
+		resolveDep := func(depID string) depMeta {
+			if depID == "" {
+				return depMeta{}
+			}
+			if dm, ok := depCache[depID]; ok {
+				return dm
+			}
+			var dm depMeta
+			if dep, derr := os.Deployment(ctx, depID); derr == nil && dep != nil {
+				dm.sha = dep.CommitSHA
+				if !dep.CreatedAt.IsZero() {
+					dm.createdAtNS = dep.CreatedAt.UTC().UnixNano()
+				}
+			}
+			depCache[depID] = dm
+			return dm
+		}
+
 		for i := range data.buckets {
 			data.buckets[i].OrgSlug = org.Slug
 		}
 		for i := range data.traces {
-			data.traces[i].OrgSlug = org.Slug
+			tr := &data.traces[i]
+			tr.OrgSlug = org.Slug
+			tr.ProjectID = resolveProject(tr.ServiceID)
+			trDep := resolveDep(tr.DeploymentID)
+			tr.CommitSHA = trDep.sha
+			tr.DeploymentCreatedAtNS = trDep.createdAtNS
+			for j := range tr.Spans {
+				sp := &tr.Spans[j]
+				svcID := sp.ServiceID
+				if svcID == "" {
+					svcID = tr.ServiceID
+				}
+				sp.ProjectID = resolveProject(svcID)
+				depID := sp.DeploymentID
+				if depID == "" && svcID == tr.ServiceID {
+					depID = tr.DeploymentID
+				}
+				spDep := resolveDep(depID)
+				sp.CommitSHA = spDep.sha
+				sp.DeploymentCreatedAtNS = spDep.createdAtNS
+			}
 		}
 		_, err = m.cfg.Telemetry.IngestBatch(ctx, orgID, org.Slug, batchID, data.buckets, data.traces, now)
 		if err != nil {

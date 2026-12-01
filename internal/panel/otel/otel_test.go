@@ -151,6 +151,34 @@ func (f *fakeTelemetry) QueryServiceMap(_ context.Context, _, _ string, _ []stri
 	return []core.OTelServiceMapEdge{{SourceServiceID: "svc_web", TargetServiceID: "svc_api", Calls: 42}}, nil
 }
 
+func (f *fakeTelemetry) QueryErrors(_ context.Context, _, _ string, _ ErrorFilter) (*core.OTelErrorIssueList, error) {
+	return &core.OTelErrorIssueList{Items: []core.OTelErrorIssue{}}, nil
+}
+
+func (f *fakeTelemetry) GetErrorIssue(_ context.Context, _, _, _ string) (*core.OTelErrorIssueDetail, error) {
+	return nil, core.ErrNotFound
+}
+
+func (f *fakeTelemetry) UpdateErrorIssue(_ context.Context, _, _, _ string, _ ErrorUpdate) (*core.OTelErrorIssueDetail, error) {
+	return nil, core.ErrNotFound
+}
+
+func (f *fakeTelemetry) DeleteErrorIssue(_ context.Context, _, _, _ string) (string, error) {
+	return "", core.ErrNotFound
+}
+
+func (f *fakeTelemetry) QueryRecentNewErrors(_ context.Context, _, _, _, _ string, _ time.Time) ([]otelstore.RecentErrorIssue, error) {
+	return nil, nil
+}
+
+func (f *fakeTelemetry) QueryErrorIssuesByIDs(_ context.Context, _, _ string, _ []string) (map[string]otelstore.RecentErrorIssue, error) {
+	return map[string]otelstore.RecentErrorIssue{}, nil
+}
+
+func (f *fakeTelemetry) QueryErrorSpike(_ context.Context, _, _, _, _ string, _, _ time.Time) (otelstore.ErrorSpikeSummary, error) {
+	return otelstore.ErrorSpikeSummary{}, nil
+}
+
 func (f *fakeTelemetry) OrgUsage(_ context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (core.OTelOrgStorageUsage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

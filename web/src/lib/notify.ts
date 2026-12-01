@@ -32,6 +32,8 @@ export const NOTIFY_ALERT_EVENTS: readonly NotifyEvent[] = [
   'service.otel_dropped',
   'service.autoscale_blocked',
   'service.autoscale_at_max',
+  'service.error_new',
+  'service.error_spike',
   'uptime.down',
   'node.disk_high',
   'storage.member_offline',

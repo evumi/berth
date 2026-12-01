@@ -131,9 +131,12 @@ func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDa
 	}
 
 	var deletedTraces int64
+	hasErrSchema := false
 
 	// 1. Time-based retention.
 	traceCutoffNS := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).UnixNano()
+	errorCutoffMS := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).UnixMilli()
+	error1mCutoffMS := now.Add(-time.Duration(min(retentionDays, errorEvents1mRetainDays)) * 24 * time.Hour).UnixMilli()
 	if tdb != nil {
 		for {
 			n, err := deleteTracesBefore(ctx, tdb, traceCutoffNS, pruneChunkSize)
@@ -143,6 +146,14 @@ func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDa
 			}
 			if n < pruneChunkSize {
 				break
+			}
+		}
+		if ok, err := h.hasErrorSchema(ctx, tdb); err != nil {
+			return deletedTraces, err
+		} else if ok {
+			hasErrSchema = true
+			if err := pruneExpiredErrors(ctx, tdb, errorCutoffMS, error1mCutoffMS); err != nil {
+				return deletedTraces, err
 			}
 		}
 		_, _ = tdb.ExecContext(ctx, `DELETE FROM acked_batches WHERE acked_at < ?`, now.Add(-ackRetention).Unix())
@@ -256,6 +267,42 @@ func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDa
 			}
 			tracesBytes = newTracesBytes
 			totalBytes = newTotal
+		}
+
+		// 2c. If traces.db still exceeds the org storage cap, evict stale resolved/ignored error
+		// issues first (oldest last_seen_at first), then oldest remaining error issues.
+		const errorPruneChunkSize = 200
+		if hasErrSchema && totalBytes > watermark {
+			for _, onlyStale := range []bool{true, false} {
+				for totalBytes > watermark {
+					n, err := deleteOldestErrorIssues(ctx, tdb, onlyStale, errorPruneChunkSize)
+					if err != nil {
+						return deletedTraces, err
+					}
+					if n == 0 {
+						break
+					}
+					reclaimDB(ctx, tdb)
+					newTracesBytes := dbDiskBytes(h.tracesPath)
+					metricsBytes = dbDiskBytes(h.metricsPath)
+					newTotal := newTracesBytes + metricsBytes
+					if newTotal >= totalBytes {
+						var rem int64
+						q := `SELECT COUNT(*) FROM error_issues`
+						if onlyStale {
+							q += ` WHERE status IN ('resolved', 'ignored')`
+						}
+						if err := tdb.QueryRowContext(ctx, q).Scan(&rem); err != nil || rem == 0 {
+							break
+						}
+					}
+					tracesBytes = newTracesBytes
+					totalBytes = newTotal
+				}
+				if totalBytes <= watermark {
+					break
+				}
+			}
 		}
 	}
 
@@ -434,6 +481,112 @@ func deleteOldestMetricBuckets(ctx context.Context, db *sql.DB, table string, ch
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+func pruneExpiredErrors(ctx context.Context, db *sql.DB, errorCutoffMS, error1mCutoffMS int64) error {
+	if _, err := db.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE bucket_ts < ?`, errorCutoffMS); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM error_events_1m WHERE bucket_ts < ?`, error1mCutoffMS); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM error_issue_buckets_1m WHERE bucket_ts < ?`, error1mCutoffMS); err != nil {
+		return err
+	}
+	for {
+		n, err := deleteErrorIssuesBefore(ctx, db, errorCutoffMS, 500)
+		if err != nil {
+			return err
+		}
+		if n < 500 {
+			break
+		}
+	}
+	return nil
+}
+
+func deleteErrorIssuesBefore(ctx context.Context, db *sql.DB, cutoffMS int64, limit int) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM error_issues WHERE last_seen_at < ? ORDER BY last_seen_at ASC LIMIT ?`, cutoffMS, limit)
+	if err != nil {
+		return 0, err
+	}
+	var idsList []any
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		idsList = append(idsList, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(idsList) == 0 {
+		return 0, nil
+	}
+	ph := placeholders(len(idsList))
+	if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (`+ph+`)`, idsList...); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE id IN (`+ph+`)`, idsList...); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(idsList)), nil
+}
+
+func deleteOldestErrorIssues(ctx context.Context, db *sql.DB, onlyStale bool, limit int) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	q := `SELECT id FROM error_issues`
+	if onlyStale {
+		q += ` WHERE status IN ('resolved', 'ignored')`
+	}
+	q += ` ORDER BY last_seen_at ASC LIMIT ?`
+
+	rows, err := tx.QueryContext(ctx, q, limit)
+	if err != nil {
+		return 0, err
+	}
+	var idsList []any
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		idsList = append(idsList, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(idsList) == 0 {
+		return 0, nil
+	}
+	ph := placeholders(len(idsList))
+	if _, err := tx.ExecContext(ctx, `DELETE FROM error_buckets_1h WHERE issue_id IN (`+ph+`)`, idsList...); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM error_issues WHERE id IN (`+ph+`)`, idsList...); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(idsList)), nil
 }
 
 // refreshMetricUsage recomputes metric_usage from live rows so it never grows monotonically

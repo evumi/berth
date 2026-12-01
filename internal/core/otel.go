@@ -527,3 +527,81 @@ type OTelOrgStorageUsage struct {
 	TraceCount    int64      `json:"trace_count"`
 	OldestTraceAt *time.Time `json:"oldest_trace_at,omitempty"`
 }
+
+// ---------- Built-in Lightweight Error Tracking ----------
+
+// Error tracking issue statuses.
+const (
+	ErrorStatusOpen      = "open"
+	ErrorStatusResolved  = "resolved"
+	ErrorStatusIgnored   = "ignored"
+	ErrorStatusRegressed = "regressed"
+)
+
+// OTelErrorBucket is one 1-hour occurrence bucket for an error issue.
+type OTelErrorBucket struct {
+	Bucket time.Time `json:"bucket"`
+	Count  int64     `json:"count"`
+}
+
+// OTelErrorAssignee identifies the organization member assigned to an error issue.
+type OTelErrorAssignee struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
+// OTelErrorCounts summarizes issue counts by status for the active scope/filters.
+type OTelErrorCounts struct {
+	Open      int64 `json:"open"`
+	Regressed int64 `json:"regressed"`
+	Resolved  int64 `json:"resolved"`
+	Ignored   int64 `json:"ignored"`
+}
+
+// OTelErrorIssue is one grouped exception issue returned by list endpoints.
+type OTelErrorIssue struct {
+	ID                     string             `json:"id"`
+	OrgID                  string             `json:"org_id"`
+	ProjectID              string             `json:"project_id"`
+	ServiceID              string             `json:"service_id"`
+	ServiceName            string             `json:"service_name,omitempty"`
+	EnvironmentID          string             `json:"environment_id"`
+	Fingerprint            string             `json:"fingerprint"`
+	ErrorType              string             `json:"error_type"`
+	Title                  string             `json:"title"`
+	Culprit                string             `json:"culprit"`
+	Status                 string             `json:"status"`
+	AssignedTo             string             `json:"assigned_to"`
+	Assignee               *OTelErrorAssignee `json:"assignee,omitempty"`
+	ResolvedAt             *time.Time         `json:"resolved_at,omitempty"`
+	ResolvedInDeploymentID string             `json:"resolved_in_deployment_id,omitempty"`
+	RegressedAt            *time.Time         `json:"regressed_at,omitempty"`
+	FirstSeenAt            time.Time          `json:"first_seen_at"`
+	FirstDeploymentID      string             `json:"first_deployment_id,omitempty"`
+	FirstCommitSHA         string             `json:"first_commit_sha,omitempty"`
+	LastSeenAt             time.Time          `json:"last_seen_at"`
+	LastDeploymentID       string             `json:"last_deployment_id,omitempty"`
+	LastCommitSHA          string             `json:"last_commit_sha,omitempty"`
+	TotalCount             int64              `json:"total_count"`
+	SampleTraceID          string             `json:"sample_trace_id,omitempty"`
+	SampleSpanID           string             `json:"sample_span_id,omitempty"`
+	SampleRoute            string             `json:"sample_route,omitempty"`
+	Buckets                []OTelErrorBucket  `json:"buckets"`
+}
+
+// OTelErrorIssueDetail is the full issue payload returned by GET /orgs/{org}/errors/{issue}.
+type OTelErrorIssueDetail struct {
+	OTelErrorIssue
+	SampleMessage    string            `json:"sample_message"`
+	SampleStacktrace string            `json:"sample_stacktrace"`
+	SampleAttrs      map[string]string `json:"sample_attrs"`
+	Buckets1h        []OTelErrorBucket `json:"buckets_1h"`
+}
+
+// OTelErrorIssueList is returned by project/service error listing endpoints.
+type OTelErrorIssueList struct {
+	Items  []OTelErrorIssue `json:"items"`
+	Counts OTelErrorCounts  `json:"counts"`
+	Next   string           `json:"next"`
+}

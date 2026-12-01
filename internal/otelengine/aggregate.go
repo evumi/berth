@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,16 +22,20 @@ import (
 )
 
 const (
-	maxOpsPerSvcMin     = 200
-	overflowOpName      = "__other__"
-	maxOpNameBytes      = 128
-	maxREDBuckets       = 4096
-	maxRetainedTraces   = 2048
-	maxSpansPerTrace    = 64
-	maxSpanAttrsBytes   = 4 << 10 // 4 KiB per span
-	maxSpanEventsBytes  = 2 << 10 // 2 KiB per span
-	maxErrorMsgBytes    = 256
-	defaultNormalRatio  = 0.1
+	maxOpsPerSvcMin             = 200
+	overflowOpName              = "__other__"
+	maxOpNameBytes              = 128
+	maxREDBuckets               = 4096
+	maxRetainedTraces           = 2048
+	maxSpansPerTrace            = 64
+	maxSpanAttrsBytes           = 4 << 10  // 4 KiB per span
+	maxSpanEventsBytes          = 20 << 10 // 20 KiB per span (accommodates 16 KiB redacted stacktrace)
+	maxExceptionStacktraceBytes = 16 << 10 // 16 KiB cap for exception.stacktrace
+	maxExceptionMessageBytes    = 2 << 10  // 2 KiB cap for exception.message
+	maxErrorMsgBytes            = 256
+	defaultNormalRatio          = 0.1
+	maxEventClockFuture         = 5 * time.Minute
+	maxEventClockPast           = 90 * 24 * time.Hour
 )
 
 type redKey struct {
@@ -161,6 +166,7 @@ type parsedSpan struct {
 	status       string
 	statusMsg    string
 	isError      bool
+	hasException bool
 	isEntry      bool
 	httpMethod   string
 	httpRoute    string
@@ -283,14 +289,15 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 		return
 	}
 	var (
-		minStart = spans[0].startNS
-		maxEnd   = spans[0].endNS
-		anyError bool
-		rootIdx  = -1
-		entryIdx = -1
-		errType  string
-		errMsg   string
-		reqID    = normalizeBerthRequestID(id.RequestID)
+		minStart     = spans[0].startNS
+		maxEnd       = spans[0].endNS
+		anyError     bool
+		anyException bool
+		rootIdx      = -1
+		entryIdx     = -1
+		errType      string
+		errMsg       string
+		reqID        = normalizeBerthRequestID(id.RequestID)
 	)
 	for i, sp := range spans {
 		if reqID == "" && sp.requestID != "" {
@@ -301,6 +308,15 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 		}
 		if sp.endNS > maxEnd {
 			maxEnd = sp.endNS
+		}
+		if sp.hasException {
+			anyException = true
+			if errType == "" && sp.errorType != "" {
+				errType = sp.errorType
+			}
+			if errMsg == "" && sp.errorMessage != "" {
+				errMsg = sp.errorMessage
+			}
 		}
 		if sp.isError {
 			anyError = true
@@ -329,7 +345,7 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 	defer a.mu.Unlock()
 
 	existing := a.traces[tk]
-	if existing == nil && !anyError && !isSlow && !sampleNormalTrace(traceID, normalRatio) {
+	if existing == nil && !anyError && !anyException && !isSlow && !sampleNormalTrace(traceID, normalRatio) {
 		return
 	}
 
@@ -354,9 +370,11 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 		if newEndNS > existing.bundle.StartedAtNS {
 			existing.bundle.DurationUS = (newEndNS - existing.bundle.StartedAtNS) / 1000
 		}
-		if anyError {
+		if anyError || anyException {
 			existing.isError = true
-			existing.bundle.Status = "error"
+			if anyError {
+				existing.bundle.Status = "error"
+			}
 			if existing.bundle.ErrorType == "" {
 				existing.bundle.ErrorType = errType
 			}
@@ -381,6 +399,9 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 		if rootIdx >= 0 {
 			existing.bundle.RootSpanName = root.name
 			existing.bundle.RootKind = root.kind
+			if id.ProjectID != "" {
+				existing.bundle.ProjectID = id.ProjectID
+			}
 			if id.ServiceID != "" {
 				existing.bundle.ServiceID = id.ServiceID
 			}
@@ -413,7 +434,7 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 	}
 
 	if len(a.traces) >= maxRetainedTraces {
-		if !a.evictOneTraceLocked(anyError, isSlow) {
+		if !a.evictOneTraceLocked(anyError || anyException, isSlow) {
 			a.dropped.Add(1)
 			return
 		}
@@ -429,6 +450,7 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 	bundle := otelwire.TraceBundle{
 		OrgID:          id.OrgID,
 		OrgSlug:        id.OrgSlug,
+		ProjectID:      id.ProjectID,
 		ServiceID:      id.ServiceID,
 		ServiceName:    root.serviceName,
 		EnvironmentID:  id.EnvID,
@@ -452,7 +474,7 @@ func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []pa
 	}
 	a.traces[tk] = &retainedTrace{
 		bundle:    bundle,
-		isError:   anyError,
+		isError:   anyError || anyException,
 		isSlow:    isSlow,
 		approxSz:  estimateTraceBytes(&bundle),
 		updatedAt: a.now().UnixNano(),
@@ -647,8 +669,10 @@ func parseSpan(sp *tracepb.Span, id verifiedIdentity, svcName string, fallbackNS
 	}
 
 	var errType, errMsg string
+	hasException := false
 	for _, ev := range sp.GetEvents() {
-		if ev.GetName() == "exception" {
+		if isExceptionSpanEvent(ev) {
+			hasException = true
 			if t := attrString(ev.GetAttributes(), "exception.type"); t != "" && errType == "" {
 				errType = truncateStr(t, maxErrorMsgBytes)
 			}
@@ -667,9 +691,11 @@ func parseSpan(sp *tracepb.Span, id verifiedIdentity, svcName string, fallbackNS
 	wire := otelwire.SpanWire{
 		SpanID:        spanID,
 		ParentSpanID:  parentID,
+		ProjectID:     id.ProjectID,
 		ServiceID:     id.ServiceID,
 		ServiceName:   svcName,
 		EnvironmentID: id.EnvID,
+		DeploymentID:  id.DeploymentID,
 		Name:          truncateStr(sp.Name, 256),
 		Kind:          kind,
 		StartUnixNS:   startNS,
@@ -677,7 +703,7 @@ func parseSpan(sp *tracepb.Span, id verifiedIdentity, svcName string, fallbackNS
 		Status:        status,
 		StatusMessage: statusMsg,
 		Attributes:    trimSpanAttributes(attrs, maxSpanAttrsBytes),
-		Events:        trimSpanEvents(sp.GetEvents(), maxSpanEventsBytes),
+		Events:        trimSpanEvents(sp.GetEvents(), maxSpanEventsBytes, startNS, fallbackNS),
 	}
 
 	reqID := extractBerthRequestID(attrs, id.RequestID)
@@ -695,6 +721,7 @@ func parseSpan(sp *tracepb.Span, id verifiedIdentity, svcName string, fallbackNS
 		status:       status,
 		statusMsg:    statusMsg,
 		isError:      isError,
+		hasException: hasException,
 		isEntry:      isEntry,
 		httpMethod:   truncateStr(httpMethod, 32),
 		httpRoute:    truncateStr(httpRoute, 128),
@@ -848,7 +875,7 @@ func trimSpans(spans []otelwire.SpanWire, limit int) []otelwire.SpanWire {
 		switch {
 		case s.ParentSpanID == "":
 			roots = append(roots, s)
-		case s.Status == "error":
+		case s.Status == "error" || spanWireHasException(s):
 			errs = append(errs, s)
 		default:
 			rest = append(rest, s)
@@ -940,19 +967,152 @@ func trimSpanAttributes(kvs []*commonpb.KeyValue, budget int) map[string]string 
 	return out
 }
 
+func isExceptionSpanEvent(ev *tracepb.Span_Event) bool {
+	if ev == nil {
+		return false
+	}
+	if ev.Name == "exception" {
+		return true
+	}
+	for _, kv := range ev.Attributes {
+		if kv == nil {
+			continue
+		}
+		switch kv.Key {
+		case "exception.type", "exception.message", "exception.stacktrace":
+			if anyValueToString(kv.GetValue()) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func spanWireHasException(s otelwire.SpanWire) bool {
+	for _, ev := range s.Events {
+		if ev.Name == "exception" {
+			return true
+		}
+		if ev.Attributes["exception.type"] != "" || ev.Attributes["exception.message"] != "" || ev.Attributes["exception.stacktrace"] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// trimExceptionEventAttributes preserves redacted exception.type, exception.message (up to 2 KiB),
+// and exception.stacktrace (up to 16 KiB) within the given JSON byte budget.
+func trimExceptionEventAttributes(kvs []*commonpb.KeyValue, budget int) map[string]string {
+	if len(kvs) == 0 || budget <= 16 {
+		return nil
+	}
+	out := make(map[string]string, len(kvs))
+	// Pull priority exception fields first with dedicated bounds.
+	var extra []*commonpb.KeyValue
+	for _, kv := range kvs {
+		if kv == nil || kv.Key == "" {
+			continue
+		}
+		switch kv.Key {
+		case "exception.type":
+			out[kv.Key] = truncateUTF8(anyValueToString(kv.GetValue()), maxErrorMsgBytes)
+		case "exception.message":
+			out[kv.Key] = truncateUTF8(anyValueToString(kv.GetValue()), maxExceptionMessageBytes)
+		case "exception.stacktrace":
+			out[kv.Key] = truncateStacktraceUTF8(anyValueToString(kv.GetValue()), maxExceptionStacktraceBytes)
+		default:
+			extra = append(extra, kv)
+		}
+	}
+	// Fit optional extra event attributes if remaining budget allows.
+	if b, err := json.Marshal(out); err == nil && len(b) < budget-64 && len(extra) > 0 {
+		for k, v := range trimSpanAttributes(extra, min(budget-len(b)-32, 1024)) {
+			if _, exists := out[k]; !exists {
+				out[k] = v
+			}
+		}
+	}
+	// Verify exact JSON byte size and shrink stacktrace/message on UTF-8 boundary if escaping pushed over budget.
+	b, err := json.Marshal(out)
+	if err == nil && len(b) <= budget {
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	// Drop non-core keys first.
+	for k := range out {
+		if k != "exception.type" && k != "exception.message" && k != "exception.stacktrace" {
+			delete(out, k)
+		}
+	}
+	for _, key := range []string{"exception.stacktrace", "exception.message"} {
+		b, err = json.Marshal(out)
+		if err == nil && len(b) <= budget {
+			break
+		}
+		v, ok := out[key]
+		if !ok || len(v) == 0 {
+			continue
+		}
+		// Binary search the longest UTF-8 slice whose JSON encoding fits budget,
+		// preserving the tail for Python tracebacks and the prefix otherwise.
+		lo, hi := 0, len(v)
+		best := ""
+		for lo <= hi {
+			mid := (lo + hi) / 2
+			var cand string
+			if key == "exception.stacktrace" {
+				cand = truncateStacktraceUTF8(v, mid)
+			} else {
+				cand = truncateUTF8(v, mid)
+			}
+			out[key] = cand
+			if cb, cerr := json.Marshal(out); cerr == nil && len(cb) <= budget {
+				best = cand
+				lo = mid + 1
+			} else {
+				hi = mid - 1
+			}
+		}
+		out[key] = best
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func clampEventTimeNS(raw uint64, spanStartNS, nowNS int64) int64 {
+	minNS := nowNS - int64(maxEventClockPast)
+	maxNS := nowNS + int64(maxEventClockFuture)
+	inWindow := func(ns int64) bool {
+		return ns > 0 && ns >= minNS && ns <= maxNS
+	}
+	if raw > 0 && raw <= math.MaxInt64 {
+		if ts := int64(raw); inWindow(ts) {
+			return ts
+		}
+	}
+	if inWindow(spanStartNS) {
+		return spanStartNS
+	}
+	return nowNS
+}
+
 // trimSpanEvents keeps exception events first (and others if budget permits) capped at <= budget JSON bytes.
-func trimSpanEvents(evs []*tracepb.Span_Event, budget int) []core.OTelSpanEvent {
+func trimSpanEvents(evs []*tracepb.Span_Event, budget int, spanStartNS, nowNS int64) []core.OTelSpanEvent {
 	if len(evs) == 0 {
 		return nil
 	}
 	ordered := make([]*tracepb.Span_Event, 0, len(evs))
 	for _, ev := range evs {
-		if ev != nil && ev.Name == "exception" {
+		if isExceptionSpanEvent(ev) {
 			ordered = append(ordered, ev)
 		}
 	}
 	for _, ev := range evs {
-		if ev != nil && ev.Name != "exception" {
+		if ev != nil && !isExceptionSpanEvent(ev) {
 			ordered = append(ordered, ev)
 		}
 	}
@@ -965,23 +1125,23 @@ func trimSpanEvents(evs []*tracepb.Span_Event, budget int) []core.OTelSpanEvent 
 		}
 		var attrs map[string]string
 		if len(ev.Attributes) > 0 {
-			attrs = trimSpanAttributes(ev.Attributes, min(rem, 1536))
+			if isExceptionSpanEvent(ev) {
+				attrs = trimExceptionEventAttributes(ev.Attributes, rem)
+			} else {
+				attrs = trimSpanAttributes(ev.Attributes, min(rem, 1536))
+			}
 		}
 		we := core.OTelSpanEvent{
 			Name:       truncateStr(ev.Name, 128),
-			TimeUnixNS: int64(ev.TimeUnixNano),
+			TimeUnixNS: clampEventTimeNS(ev.TimeUnixNano, spanStartNS, nowNS),
 			Attributes: attrs,
 		}
 		cand := append(out, we)
 		b, err := json.Marshal(cand)
 		if err != nil || len(b) > budget {
-			// If even a single exception event is over budget, trim its stacktrace aggressively.
+			// If even a single exception event is over budget, shrink its stacktrace to fit.
 			if len(out) == 0 && len(we.Attributes) > 0 {
-				for k, v := range we.Attributes {
-					if len(v) > 256 {
-						we.Attributes[k] = truncateUTF8(v, 256)
-					}
-				}
+				we.Attributes = trimExceptionEventAttributes(ev.Attributes, max(budget-128, 64))
 				if b2, err2 := json.Marshal([]core.OTelSpanEvent{we}); err2 == nil && len(b2) <= budget {
 					out = append(out, we)
 				}

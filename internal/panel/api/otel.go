@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -33,6 +35,11 @@ type OTelManager interface {
 	ServiceTraces(ctx context.Context, orgID, serviceID, envID string, f otel.TraceFilter) ([]core.OTelTraceSummary, error)
 	ProjectTraces(ctx context.Context, orgID, projectID, envID string, f otel.TraceFilter) ([]core.OTelTraceSummary, error)
 	TraceDetail(ctx context.Context, orgID, traceID string) (*core.OTelTraceDetail, error)
+	ProjectErrors(ctx context.Context, orgID, projectID, envID string, f otel.ErrorFilter) (*core.OTelErrorIssueList, error)
+	ServiceErrors(ctx context.Context, orgID, serviceID, envID string, f otel.ErrorFilter) (*core.OTelErrorIssueList, error)
+	ErrorDetail(ctx context.Context, orgID, issueID string) (*core.OTelErrorIssueDetail, error)
+	UpdateError(ctx context.Context, orgID, issueID string, in otel.ErrorUpdateInput) (*core.OTelErrorIssueDetail, error)
+	DeleteError(ctx context.Context, orgID, issueID string) (string, error)
 	ProjectServiceMap(ctx context.Context, orgID, projectID, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error)
 	OrgStorageUsage(ctx context.Context, orgID string) (core.OTelOrgStorageUsage, error)
 	EffectiveEnvPreview(ctx context.Context, orgID string, svc *core.Service, env *core.Environment) (*otel.EnvPreview, error)
@@ -491,6 +498,248 @@ func (s *server) getOrgOTelTrace(w http.ResponseWriter, r *http.Request) {
 		detail = &cp
 	}
 	writeJSON(w, http.StatusOK, detail)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
+// ---- Error Tracking routes ----
+
+func parseOTelErrorFilter(r *http.Request, now time.Time) (otel.ErrorFilter, error) {
+	q := r.URL.Query()
+	status := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	if status == "" {
+		status = "unresolved"
+	}
+	switch status {
+	case "open", "regressed", "resolved", "ignored", "unresolved", "all":
+	default:
+		return otel.ErrorFilter{}, invalid("status", "status must be open, regressed, resolved, ignored, unresolved, or all")
+	}
+
+	sortMode := strings.ToLower(strings.TrimSpace(q.Get("sort")))
+	if sortMode == "" {
+		sortMode = "last_seen"
+	}
+	switch sortMode {
+	case "last_seen", "first_seen", "count":
+	default:
+		return otel.ErrorFilter{}, invalid("sort", "sort must be last_seen, first_seen, or count")
+	}
+
+	rangeVal := strings.ToLower(strings.TrimSpace(q.Get("range")))
+	if rangeVal == "" {
+		rangeVal = "14d"
+	}
+	var from time.Time
+	switch rangeVal {
+	case "24h":
+		from = now.Add(-24 * time.Hour)
+	case "7d":
+		from = now.Add(-7 * 24 * time.Hour)
+	case "14d":
+		from = now.Add(-14 * 24 * time.Hour)
+	case "30d":
+		from = now.Add(-30 * 24 * time.Hour)
+	case "all":
+	default:
+		return otel.ErrorFilter{}, invalid("range", "range must be 24h, 7d, 14d, 30d, or all")
+	}
+
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 200 {
+			return otel.ErrorFilter{}, invalid("limit", "limit must be 1 to 200")
+		}
+		limit = n
+	}
+
+	search := truncateUTF8Bytes(strings.TrimSpace(q.Get("q")), 200)
+
+	return otel.ErrorFilter{
+		ServiceID: strings.TrimSpace(q.Get("service_id")),
+		Status:    status,
+		Query:     search,
+		From:      from,
+		Sort:      sortMode,
+		Limit:     limit,
+		Cursor:    strings.TrimSpace(q.Get("cursor")),
+	}, nil
+}
+
+func (s *server) getProjectErrors(w http.ResponseWriter, r *http.Request) {
+	if !s.otelAvailable(w, r) {
+		return
+	}
+	ctx := r.Context()
+	os := s.org(r)
+	p, err := os.Project(ctx, chi.URLParam(r, "project"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	env, err := s.resolveOTelEnv(ctx, os, p.ID, strings.TrimSpace(r.URL.Query().Get("environment_id")))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	f, err := parseOTelErrorFilter(r, s.now())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	res, err := s.d.OTel.ProjectErrors(ctx, os.OrgID(), p.ID, env.ID, f)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *server) getServiceErrors(w http.ResponseWriter, r *http.Request) {
+	if !s.otelAvailable(w, r) {
+		return
+	}
+	ctx := r.Context()
+	os := s.org(r)
+	svc, err := os.Service(ctx, chi.URLParam(r, "service"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	env, err := s.resolveOTelEnv(ctx, os, svc.ProjectID, strings.TrimSpace(r.URL.Query().Get("environment_id")))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	f, err := parseOTelErrorFilter(r, s.now())
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	res, err := s.d.OTel.ServiceErrors(ctx, os.OrgID(), svc.ID, env.ID, f)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// loadScopedErrorIssue fetches issueID for the caller's org and verifies its owning service
+// and project are visible through the caller's scoped OrgStore (404 invisibility for
+// unauthorized selected_projects members and project-scoped machine tokens).
+func (s *server) loadScopedErrorIssue(r *http.Request, issueID string) (*core.OTelErrorIssueDetail, error) {
+	ctx := r.Context()
+	os := s.org(r)
+	detail, err := s.d.OTel.ErrorDetail(ctx, os.OrgID(), issueID)
+	if err != nil {
+		return nil, err
+	}
+	if detail.ServiceID == "" {
+		return nil, notFound("error issue")
+	}
+	svc, err := os.Service(ctx, detail.ServiceID)
+	if err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return nil, notFound("error issue")
+		}
+		return nil, err
+	}
+	projectID := detail.ProjectID
+	if projectID == "" {
+		projectID = svc.ProjectID
+	}
+	if _, err := os.Project(ctx, projectID); err != nil {
+		if errors.Is(err, core.ErrNotFound) {
+			return nil, notFound("error issue")
+		}
+		return nil, err
+	}
+	detail.ProjectID = projectID
+	return detail, nil
+}
+
+func (s *server) getOrgError(w http.ResponseWriter, r *http.Request) {
+	if !s.otelAvailable(w, r) {
+		return
+	}
+	detail, err := s.loadScopedErrorIssue(r, chi.URLParam(r, "issue"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *server) patchOrgError(w http.ResponseWriter, r *http.Request) {
+	if !s.otelAvailable(w, r) {
+		return
+	}
+	os := s.org(r)
+	issueID := chi.URLParam(r, "issue")
+	detail, err := s.loadScopedErrorIssue(r, issueID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !core.CanTriageErrors(s.effectiveRole(r, detail.ProjectID)) {
+		s.writeError(w, r, forbidden("viewers cannot triage error issues"))
+		return
+	}
+	var in otel.ErrorUpdateInput
+	if err := decode(w, r, &in, 4096); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	updated, err := s.d.OTel.UpdateError(r.Context(), os.OrgID(), issueID, in)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "error_issue.update", "error_issue:"+updated.ID, map[string]any{
+		"service_id":  updated.ServiceID,
+		"status":      updated.Status,
+		"assigned_to": updated.AssignedTo,
+	})
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *server) deleteOrgError(w http.ResponseWriter, r *http.Request) {
+	if !s.otelAvailable(w, r) {
+		return
+	}
+	os := s.org(r)
+	issueID := chi.URLParam(r, "issue")
+	detail, err := s.loadScopedErrorIssue(r, issueID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if !core.CanEditArchitecture(s.effectiveRole(r, detail.ProjectID)) {
+		s.writeError(w, r, forbidden("requires engineer, project admin, or owner role"))
+		return
+	}
+	svcID, err := s.d.OTel.DeleteError(r.Context(), os.OrgID(), issueID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "error_issue.delete", "error_issue:"+issueID, map[string]any{
+		"service_id": svcID,
+	})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // ---- Org OTel export destinations (/api/v1/orgs/{org}/otel-destinations) ----

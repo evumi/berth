@@ -530,6 +530,9 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 			defer n.settled.add(key, n.cfg.Now())
 		}
 	}
+	if (e.Kind == ErrorNew || e.Kind == ErrorSpike) && e.Link == "" && n.PanelURL != nil && !e.Test {
+		e.Link = errorTrackingLink(n.PanelURL(), e)
+	}
 	title, text := Render(lang, e)
 	// Card-only events are not part of the template contract: scripts never see them.
 	if n.Template != nil && !cardOnly(e) {

@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -709,4 +711,498 @@ func TestPortableImportOTelOverwriteAndScripts(t *testing.T) {
 	if spy.notified.Load() != 1 {
 		t.Fatalf("refused member create import should not notify OTel, got %d", spy.notified.Load())
 	}
+}
+
+func TestOTelErrorTrackingAPIAndCrossTenant(t *testing.T) {
+	ctx := context.Background()
+	ts, err := otelstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ts.Close() })
+
+	var otelMgr *otel.Manager
+	h := newHarness(t, func(d *Deps) {
+		otelMgr = otel.New(otel.Config{
+			Store:        d.Store,
+			Telemetry:    ts,
+			Box:          d.Secrets.(otel.Box),
+			AllowPrivate: true,
+			DataDir:      t.TempDir(),
+		})
+		d.OTel = otelMgr
+		d.Capabilities = &capabilities.Manager{
+			Store: d.Store,
+			OTelAvailable: func(ctx context.Context) bool {
+				st, err := otelMgr.Settings(ctx)
+				return err == nil && st.Enabled
+			},
+		}
+	})
+	w := setupWorld(t, h)
+	member := h.login("member@example.com", "member password")
+
+	// Add a viewer in orgA and an outsider not in orgA.
+	h.createUser("viewer@example.com", "viewer password")
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/members", map[string]string{"email": "viewer@example.com", "role": "viewer"}, nil)
+	viewer := h.login("viewer@example.com", "viewer password")
+	outsider := h.createUser("outsider@example.com", "outsider password")
+
+	// Attach a commit SHA and live state to w.dep, plus create a newer deployment for regression testing.
+	must(t, h.db.Org(w.orgA).SetDeploymentImage(ctx, w.dep, "nginx:1.27", "deadbeef111122223333", ""))
+	must(t, h.db.Org(w.orgA).UpdateDeploymentStatus(ctx, w.dep, core.DeployQueued, core.DeployLive, "", time.Now().UTC()))
+	var depNew core.Deployment
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/services/"+w.svc+"/deployments", map[string]string{"environment_id": w.prod}, &depNew)
+	must(t, h.db.Org(w.orgA).SetDeploymentImage(ctx, depNew.ID, "nginx:1.28", "cafebabe999988887777", ""))
+
+	sendBatch := func(batchID string, traces []otelwire.TraceBundle) {
+		t.Helper()
+		raw, err := json.Marshal(otelwire.UplinkBatch{
+			Version:         1,
+			NodeID:          "nod_1",
+			GeneratedAtUnix: time.Now().UTC().Unix(),
+			Traces:          traces,
+		})
+		must(t, err)
+		var gz bytes.Buffer
+		zw := gzip.NewWriter(&gz)
+		_, _ = zw.Write(raw)
+		must(t, zw.Close())
+		ack := otelMgr.HandleBatch(ctx, "nod_1", &agentpb.OtelTelemetryBatch{
+			BatchId:     batchID,
+			NodeId:      "nod_1",
+			GzipPayload: gz.Bytes(),
+		})
+		if !ack.GetAccepted() {
+			t.Fatalf("batch %s not accepted: %+v", batchID, ack)
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	ev1 := []core.OTelSpanEvent{{
+		Name: "exception",
+		Attributes: map[string]string{
+			"exception.type":       "TypeError",
+			"exception.message":    "Cannot read properties of undefined (reading 'card') for user 999",
+			"exception.stacktrace": "TypeError: Cannot read\n    at chargeCard (/app/src/checkout.ts:42:10)\n    at handleCheckout (/app/src/routes.ts:18:5)",
+		},
+	}}
+	ev2 := []core.OTelSpanEvent{{
+		Name: "exception",
+		Attributes: map[string]string{
+			"exception.type":       "pgconn.PgError",
+			"exception.message":    "deadlock detected in job 1234",
+			"exception.stacktrace": "main.runJob\n\t/app/worker/job.go:88",
+		},
+	}}
+	sendBatch("nod_1:err1", []otelwire.TraceBundle{
+		{
+			OrgID: w.orgA, ServiceID: w.svc, ServiceName: "web-frontend", EnvironmentID: w.prod,
+			DeploymentID: w.dep, TraceID: "aaaa1111222233334444555566667777",
+			RootSpanName: "POST /checkout", RootKind: "server", HTTPMethod: "POST", HTTPRoute: "/checkout",
+			HTTPStatus: 500, Status: "error", StartedAtNS: now.Add(-10 * time.Minute).UnixNano(),
+			DurationUS: 120_000, SpanCount: 1, ErrorSpanCount: 1,
+			Spans: []otelwire.SpanWire{{
+				SpanID: "1111111111111111", ServiceID: w.svc, ServiceName: "web-frontend",
+				EnvironmentID: w.prod, DeploymentID: w.dep, Name: "POST /checkout", Kind: "server",
+				StartUnixNS: now.Add(-10 * time.Minute).UnixNano(), DurationUS: 120_000, Status: "error",
+				Attributes: map[string]string{"http.route": "/checkout", "http.request.method": "POST"}, Events: ev1,
+			}},
+		},
+		{
+			OrgID: w.orgA, ServiceID: w.svc2, ServiceName: "jobs", EnvironmentID: w.prod,
+			DeploymentID: w.dep2, TraceID: "bbbb1111222233334444555566667777",
+			RootSpanName: "sync_orders", RootKind: "internal", Status: "error",
+			StartedAtNS: now.Add(-5 * time.Minute).UnixNano(), DurationUS: 80_000, SpanCount: 1, ErrorSpanCount: 1,
+			Spans: []otelwire.SpanWire{{
+				SpanID: "2222222222222222", ServiceID: w.svc2, ServiceName: "jobs",
+				EnvironmentID: w.prod, DeploymentID: w.dep2, Name: "sync_orders", Kind: "internal",
+				StartUnixNS: now.Add(-5 * time.Minute).UnixNano(), DurationUS: 80_000, Status: "error",
+				Events: ev2,
+			}},
+		},
+	})
+
+	// Project errors list (viewer can read; counts include both issues; commit SHA resolved authoritatively from store).
+	var projList core.OTelErrorIssueList
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/errors?environment_id="+w.prod, nil, &projList)
+	if len(projList.Items) != 2 || projList.Counts.Open != 2 {
+		t.Fatalf("project errors = %+v", projList)
+	}
+	var webIssue, jobIssue core.OTelErrorIssue
+	for _, it := range projList.Items {
+		if it.ServiceID == w.svc {
+			webIssue = it
+		} else if it.ServiceID == w.svc2 {
+			jobIssue = it
+		}
+	}
+	if webIssue.ID == "" || jobIssue.ID == "" {
+		t.Fatalf("missing expected issues: %+v", projList.Items)
+	}
+	if webIssue.FirstCommitSHA != "deadbeef111122223333" || webIssue.LastCommitSHA != "deadbeef111122223333" {
+		t.Fatalf("expected authoritative commit sha, got first=%q last=%q", webIssue.FirstCommitSHA, webIssue.LastCommitSHA)
+	}
+
+	// Pagination (limit=1 + cursor), search (q), and service-scoped endpoint.
+	var page1, page2 core.OTelErrorIssueList
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/errors?environment_id="+w.prod+"&limit=1&sort=last_seen", nil, &page1)
+	if len(page1.Items) != 1 || page1.Next == "" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/errors?environment_id="+w.prod+"&limit=1&sort=last_seen&cursor="+page1.Next, nil, &page2)
+	if len(page2.Items) != 1 || page2.Items[0].ID == page1.Items[0].ID || page2.Next != "" {
+		t.Fatalf("page2 = %+v (page1=%s)", page2, page1.Items[0].ID)
+	}
+
+	var searchList core.OTelErrorIssueList
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/errors?environment_id="+w.prod+"&q=TypeError", nil, &searchList)
+	if len(searchList.Items) != 1 || searchList.Items[0].ID != webIssue.ID {
+		t.Fatalf("searchList = %+v", searchList)
+	}
+
+	var svcList core.OTelErrorIssueList
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/services/"+w.svc+"/errors?environment_id="+w.prod, nil, &svcList)
+	if len(svcList.Items) != 1 || svcList.Items[0].ID != webIssue.ID {
+		t.Fatalf("svcList = %+v", svcList)
+	}
+
+	// Invalid query params return 422.
+	if r := viewer.do("GET", "/orgs/"+w.orgA+"/services/"+w.svc+"/errors?status=bogus", nil); r.status != 422 || r.errField() != "status" {
+		t.Fatalf("bad status: %d %s", r.status, r.body)
+	}
+	if r := viewer.do("GET", "/orgs/"+w.orgA+"/services/"+w.svc+"/errors?range=99y", nil); r.status != 422 || r.errField() != "range" {
+		t.Fatalf("bad range: %d %s", r.status, r.body)
+	}
+
+	// Issue detail returns stacktrace, attributes, and 14d hourly buckets.
+	var detail core.OTelErrorIssueDetail
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, nil, &detail)
+	if detail.SampleTraceID != "aaaa1111222233334444555566667777" || !strings.Contains(detail.SampleStacktrace, "chargeCard") || len(detail.Buckets1h) == 0 {
+		t.Fatalf("detail = %+v", detail)
+	}
+
+	// Viewer cannot PATCH or DELETE (403).
+	viewer.must(403, "PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{"status": "resolved"}, nil)
+	viewer.must(403, "DELETE", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, nil, nil)
+
+	// Member validation on PATCH: empty body, invalid status, non-member assignee rejected with 422.
+	if r := member.do("PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{}); r.status != 422 {
+		t.Fatalf("empty patch: %d %s", r.status, r.body)
+	}
+	if r := member.do("PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{"status": "regressed"}); r.status != 422 || r.errField() != "status" {
+		t.Fatalf("regressed patch: %d %s", r.status, r.body)
+	}
+	if r := member.do("PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{"assigned_to": outsider.ID}); r.status != 422 || r.errField() != "assigned_to" {
+		t.Fatalf("outsider assignee: %d %s", r.status, r.body)
+	}
+
+	// Member assigns to themselves and resolves issue (captures live deployment w.dep).
+	var patched core.OTelErrorIssueDetail
+	member.must(200, "PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{
+		"status":      "resolved",
+		"assigned_to": w.member,
+	}, &patched)
+	if patched.Status != core.ErrorStatusResolved || patched.AssignedTo != w.member || patched.Assignee == nil || patched.Assignee.Email != "member@example.com" || patched.ResolvedInDeploymentID != w.dep {
+		t.Fatalf("patched = %+v", patched)
+	}
+
+	// Unassign with empty string works.
+	var unassigned core.OTelErrorIssueDetail
+	member.must(200, "PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{"assigned_to": ""}, &unassigned)
+	if unassigned.AssignedTo != "" || unassigned.Assignee != nil {
+		t.Fatalf("unassigned = %+v", unassigned)
+	}
+
+	// Same exception arriving in newer deployment triggers automatic regression!
+	sendBatch("nod_1:err2", []otelwire.TraceBundle{{
+		OrgID: w.orgA, ServiceID: w.svc, ServiceName: "web-frontend", EnvironmentID: w.prod,
+		DeploymentID: depNew.ID, TraceID: "cccc1111222233334444555566667777",
+		RootSpanName: "POST /checkout", RootKind: "server", HTTPMethod: "POST", HTTPRoute: "/checkout",
+		HTTPStatus: 500, Status: "error", StartedAtNS: now.UnixNano(),
+		DurationUS: 90_000, SpanCount: 1, ErrorSpanCount: 1,
+		Spans: []otelwire.SpanWire{{
+			SpanID: "3333333333333333", ServiceID: w.svc, ServiceName: "web-frontend",
+			EnvironmentID: w.prod, DeploymentID: depNew.ID, Name: "POST /checkout", Kind: "server",
+			StartUnixNS: now.UnixNano(), DurationUS: 90_000, Status: "error", Events: ev1,
+		}},
+	}})
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, nil, &detail)
+	if detail.Status != core.ErrorStatusRegressed || detail.TotalCount != 2 || detail.LastDeploymentID != depNew.ID || detail.LastCommitSHA != "cafebabe999988887777" {
+		t.Fatalf("regressed detail = %+v", detail)
+	}
+
+	// Cross-tenant isolation: Org B gets 404 for Org A's error issue on GET, PATCH, DELETE.
+	var orgB core.Org
+	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Bravo"}, &orgB)
+	w.owner.must(404, "GET", "/orgs/"+orgB.ID+"/errors/"+webIssue.ID, nil, nil)
+	w.owner.must(404, "PATCH", "/orgs/"+orgB.ID+"/errors/"+webIssue.ID, map[string]any{"status": "ignored"}, nil)
+	w.owner.must(404, "DELETE", "/orgs/"+orgB.ID+"/errors/"+webIssue.ID, nil, nil)
+
+	// Member deletes issue -> 204, subsequent GET -> 404.
+	member.must(204, "DELETE", "/orgs/"+w.orgA+"/errors/"+jobIssue.ID, nil, nil)
+	viewer.must(404, "GET", "/orgs/"+w.orgA+"/errors/"+jobIssue.ID, nil, nil)
+
+	// Audit log contains update & delete actions without leaking stacktraces or exception messages.
+	var auditLog list[core.AuditEntry]
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/audit", nil, &auditLog)
+	seenAudit := map[string]bool{}
+	for _, entry := range auditLog.Items {
+		seenAudit[entry.Action] = true
+		rawMeta, _ := json.Marshal(entry.Meta)
+		if strings.Contains(string(rawMeta), "chargeCard") || strings.Contains(string(rawMeta), "deadlock") {
+			t.Fatalf("audit entry leaked error payload: %s", rawMeta)
+		}
+	}
+	if !seenAudit["error_issue.update"] || !seenAudit["error_issue.delete"] {
+		t.Fatalf("missing error_issue audit actions: %+v", seenAudit)
+	}
+
+	// P1 #4 end-to-end: resolving when depNew is live prevents a delayed draining event from
+	// older w.dep from triggering a false regression!
+	must(t, h.db.Org(w.orgA).UpdateDeploymentStatus(ctx, depNew.ID, core.DeployQueued, core.DeployLive, "", time.Now().UTC()))
+	member.must(200, "PATCH", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, map[string]any{"status": "resolved"}, &patched)
+	if patched.Status != core.ErrorStatusResolved || patched.ResolvedInDeploymentID != depNew.ID {
+		t.Fatalf("re-resolved in depNew = %+v", patched)
+	}
+	sendBatch("nod_1:err_drain_old", []otelwire.TraceBundle{{
+		OrgID: w.orgA, ServiceID: w.svc, ServiceName: "web-frontend", EnvironmentID: w.prod,
+		DeploymentID: w.dep, TraceID: "dddd1111222233334444555566667777",
+		RootSpanName: "POST /checkout", RootKind: "server", HTTPMethod: "POST", HTTPRoute: "/checkout",
+		HTTPStatus: 500, Status: "error", StartedAtNS: now.Add(5 * time.Second).UnixNano(),
+		DurationUS: 90_000, SpanCount: 1, ErrorSpanCount: 1,
+		Spans: []otelwire.SpanWire{{
+			SpanID: "4444444444444444", ServiceID: w.svc, ServiceName: "web-frontend",
+			EnvironmentID: w.prod, DeploymentID: w.dep, Name: "POST /checkout", Kind: "server",
+			StartUnixNS: now.Add(5 * time.Second).UnixNano(), DurationUS: 90_000, Status: "error", Events: ev1,
+		}},
+	}})
+	viewer.must(200, "GET", "/orgs/"+w.orgA+"/errors/"+webIssue.ID, nil, &detail)
+	if detail.Status != core.ErrorStatusResolved {
+		t.Fatalf("draining old dep %s falsely regressed issue resolved in %s: status=%s", w.dep, depNew.ID, detail.Status)
+	}
+
+	// P2 #4: >200-byte multi-byte UTF-8 search query truncates cleanly on a UTF-8 rune boundary.
+	longCJK := strings.Repeat("异常", 80) // 480 bytes
+	req := httptest.NewRequest("GET", "/?q="+url.QueryEscape(longCJK), nil)
+	parsedF, err := parseOTelErrorFilter(req, now)
+	if err != nil {
+		t.Fatalf("parseOTelErrorFilter CJK err = %v", err)
+	}
+	if len(parsedF.Query) > 200 || !utf8.ValidString(parsedF.Query) || len(parsedF.Query) == 0 {
+		t.Fatalf("invalid UTF-8 truncation: len=%d valid=%v", len(parsedF.Query), utf8.ValidString(parsedF.Query))
+	}
+}
+
+func TestOTelErrorTrackingRBACAndProjectIsolation(t *testing.T) {
+	ctx := context.Background()
+	ts, err := otelstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ts.Close() })
+
+	var otelMgr *otel.Manager
+	h := newHarness(t, func(d *Deps) {
+		otelMgr = otel.New(otel.Config{
+			Store:        d.Store,
+			Telemetry:    ts,
+			Box:          d.Secrets.(otel.Box),
+			AllowPrivate: true,
+			DataDir:      t.TempDir(),
+		})
+		d.OTel = otelMgr
+		d.Capabilities = &capabilities.Manager{
+			Store: d.Store,
+			OTelAvailable: func(ctx context.Context) bool {
+				st, err := otelMgr.Settings(ctx)
+				return err == nil && st.Enabled
+			},
+		}
+	})
+	w := setupWorld(t, h)
+	o := "/orgs/" + w.orgA
+
+	// Create a second project B with its own service.
+	var projB struct {
+		Project core.Project     `json:"project"`
+		Prod    core.Environment `json:"production_environment"`
+	}
+	w.owner.must(201, "POST", o+"/projects", map[string]any{"name": "project-b"}, &projB)
+	var svcB core.Service
+	w.owner.must(201, "POST", o+"/projects/"+projB.Project.ID+"/services", map[string]any{
+		"name":   "billing-b",
+		"source": map[string]any{"type": "image", "image": "nginx:alpine"},
+		"port":   80,
+	}, &svcB)
+
+	// Ingest distinct error issues into project A (3 issues so we can test deletion cleanly) and project B (1 issue).
+	now := time.Now().UTC().Truncate(time.Second)
+	ingestErr := func(batchID, svcID, svcName, envID, traceHex, errType, errMsg string) {
+		t.Helper()
+		raw, err := json.Marshal(otelwire.UplinkBatch{
+			Version:         1,
+			NodeID:          "nod_1",
+			GeneratedAtUnix: now.Unix(),
+			Traces: []otelwire.TraceBundle{{
+				OrgID: w.orgA, ServiceID: svcID, ServiceName: svcName, EnvironmentID: envID,
+				TraceID: traceHex, RootSpanName: "GET /fail", RootKind: "server", Status: "error",
+				StartedAtNS: now.UnixNano(), DurationUS: 50_000, SpanCount: 1, ErrorSpanCount: 1,
+				Spans: []otelwire.SpanWire{{
+					SpanID: traceHex[:16], ServiceID: svcID, ServiceName: svcName, EnvironmentID: envID,
+					Name: "GET /fail", Kind: "server", StartUnixNS: now.UnixNano(), DurationUS: 50_000, Status: "error",
+					Events: []core.OTelSpanEvent{{
+						Name: "exception",
+						Attributes: map[string]string{
+							"exception.type":       errType,
+							"exception.message":    errMsg,
+							"exception.stacktrace": errType + "\n    at handler (/app/" + errType + ".ts:10:2)",
+						},
+					}},
+				}},
+			}},
+		})
+		must(t, err)
+		var gz bytes.Buffer
+		zw := gzip.NewWriter(&gz)
+		_, _ = zw.Write(raw)
+		must(t, zw.Close())
+		ack := otelMgr.HandleBatch(ctx, "nod_1", &agentpb.OtelTelemetryBatch{
+			BatchId: batchID, NodeId: "nod_1", GzipPayload: gz.Bytes(),
+		})
+		if !ack.GetAccepted() {
+			t.Fatalf("batch %s rejected: %+v", batchID, ack)
+		}
+	}
+	ingestErr("nod_1:rbac1", w.svc, "web", w.prod, "11110000111100001111000011110001", "AlphaError", "alpha fail")
+	ingestErr("nod_1:rbac2", w.svc, "web", w.prod, "11110000111100001111000011110002", "BetaError", "beta fail")
+	ingestErr("nod_1:rbac3", w.svc, "web", w.prod, "11110000111100001111000011110003", "GammaError", "gamma fail")
+	ingestErr("nod_1:rbac4", svcB.ID, "billing-b", projB.Prod.ID, "22220000222200002222000022220001", "SecretBError", "secret b fail")
+
+	var listA, listB core.OTelErrorIssueList
+	w.owner.must(200, "GET", o+"/projects/"+w.project+"/errors?environment_id="+w.prod, nil, &listA)
+	w.owner.must(200, "GET", o+"/projects/"+projB.Project.ID+"/errors?environment_id="+projB.Prod.ID, nil, &listB)
+	if len(listA.Items) != 3 || len(listB.Items) != 1 {
+		t.Fatalf("seeded issues: projA=%d projB=%d", len(listA.Items), len(listB.Items))
+	}
+	issueA1, issueA2, issueA3 := listA.Items[0].ID, listA.Items[1].ID, listA.Items[2].ID
+	issueB := listB.Items[0].ID
+
+	// Create org-wide roles: eng, qa, viewer, plus an org viewer elevated to project admin on project A.
+	h.createUser("eng@example.com", "eng password")
+	h.createUser("qa@example.com", "qa password")
+	h.createUser("viewer@example.com", "viewer password")
+	padminUser := h.createUser("padmin@example.com", "padmin password")
+	w.owner.must(201, "POST", o+"/members", map[string]any{"email": "eng@example.com", "role": "eng"}, nil)
+	w.owner.must(201, "POST", o+"/members", map[string]any{"email": "qa@example.com", "role": "qa"}, nil)
+	w.owner.must(201, "POST", o+"/members", map[string]any{"email": "viewer@example.com", "role": "viewer"}, nil)
+	w.owner.must(201, "POST", o+"/members", map[string]any{"email": "padmin@example.com", "role": "viewer"}, nil)
+	w.owner.must(200, "PUT", o+"/projects/"+w.project+"/members/"+padminUser.ID, map[string]any{"role": "admin"}, nil)
+
+	eng := h.login("eng@example.com", "eng password")
+	qa := h.login("qa@example.com", "qa password")
+	viewer := h.login("viewer@example.com", "viewer password")
+	padmin := h.login("padmin@example.com", "padmin password")
+
+	// Create selected_projects users granted ONLY project A (eng, qa, viewer).
+	h.createUser("scoped-eng@example.com", "scoped password")
+	h.createUser("scoped-qa@example.com", "scoped password")
+	h.createUser("scoped-viewer@example.com", "scoped password")
+	for _, sc := range []struct {
+		email string
+		role  string
+	}{
+		{"scoped-eng@example.com", "eng"},
+		{"scoped-qa@example.com", "qa"},
+		{"scoped-viewer@example.com", "viewer"},
+	} {
+		w.owner.must(201, "POST", o+"/members", map[string]any{
+			"email":        sc.email,
+			"role":         sc.role,
+			"access_scope": "selected_projects",
+			"project_grants": []map[string]any{
+				{"project_id": w.project, "role": sc.role},
+			},
+		}, nil)
+	}
+	scopedEng := h.login("scoped-eng@example.com", "scoped password")
+	scopedQA := h.login("scoped-qa@example.com", "scoped password")
+	scopedViewer := h.login("scoped-viewer@example.com", "scoped password")
+
+	// 1. All roles with access to project A can read issues.
+	for _, cl := range []*client{w.owner, padmin, eng, qa, viewer, scopedEng, scopedQA, scopedViewer} {
+		cl.must(200, "GET", o+"/projects/"+w.project+"/errors?environment_id="+w.prod, nil, nil)
+		cl.must(200, "GET", o+"/services/"+w.svc+"/errors?environment_id="+w.prod, nil, nil)
+		cl.must(200, "GET", o+"/errors/"+issueA1, nil, nil)
+	}
+
+	// 2. Triage (PATCH resolve/ignore/reopen): owner, padmin, eng, qa allowed; viewer & scopedViewer get 403.
+	qa.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "resolved"}, nil)
+	scopedQA.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "ignored"}, nil)
+	eng.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "open"}, nil)
+	padmin.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "resolved"}, nil)
+	w.owner.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "open"}, nil)
+	viewer.must(403, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "resolved"}, nil)
+	scopedViewer.must(403, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "resolved"}, nil)
+	// Project admin on A is still viewer on B -> 403 on PATCH/DELETE of issueB.
+	padmin.must(403, "PATCH", o+"/errors/"+issueB, map[string]any{"status": "resolved"}, nil)
+	padmin.must(403, "DELETE", o+"/errors/"+issueB, nil, nil)
+
+	// 3. Delete (DELETE /errors/{issue}): qa and viewer blocked with 403; eng/padmin/owner/scopedEng allowed.
+	qa.must(403, "DELETE", o+"/errors/"+issueA1, nil, nil)
+	scopedQA.must(403, "DELETE", o+"/errors/"+issueA1, nil, nil)
+	viewer.must(403, "DELETE", o+"/errors/"+issueA1, nil, nil)
+	scopedViewer.must(403, "DELETE", o+"/errors/"+issueA1, nil, nil)
+
+	// 4. selected_projects isolation: ALL endpoints targeting project B return 404 (never 403!).
+	for _, cl := range []*client{scopedEng, scopedQA, scopedViewer} {
+		cl.must(404, "GET", o+"/projects/"+projB.Project.ID+"/errors?environment_id="+projB.Prod.ID, nil, nil)
+		cl.must(404, "GET", o+"/services/"+svcB.ID+"/errors?environment_id="+projB.Prod.ID, nil, nil)
+		cl.must(404, "GET", o+"/errors/"+issueB, nil, nil)
+		cl.must(404, "PATCH", o+"/errors/"+issueB, map[string]any{"status": "resolved"}, nil)
+		cl.must(404, "DELETE", o+"/errors/"+issueB, nil, nil)
+	}
+
+	// 5. Project-scoped machine tokens (scoped to project A).
+	newTokenClient := func(name, role string) *client {
+		t.Helper()
+		var created struct {
+			Secret string `json:"secret"`
+		}
+		w.owner.must(201, "POST", o+"/machine-tokens", map[string]any{
+			"name":            name,
+			"project_id":      w.project,
+			"role":            role,
+			"scopes":          []string{oauth.ScopeProjectsRead, oauth.ScopeServicesRead, oauth.ScopeServicesWrite},
+			"expires_in_days": 7,
+		}, &created)
+		cl := h.client()
+		cl.bearer = created.Secret
+		return cl
+	}
+	tokEng := newTokenClient("ci-eng", "eng")
+	tokQA := newTokenClient("ci-qa", "qa")
+	tokViewer := newTokenClient("ci-viewer", "viewer")
+
+	for _, cl := range []*client{tokEng, tokQA, tokViewer} {
+		cl.must(200, "GET", o+"/projects/"+w.project+"/errors?environment_id="+w.prod, nil, nil)
+		cl.must(200, "GET", o+"/services/"+w.svc+"/errors?environment_id="+w.prod, nil, nil)
+		cl.must(200, "GET", o+"/errors/"+issueA1, nil, nil)
+		// Cross-project invisibility: 404 for every token role!
+		cl.must(404, "GET", o+"/projects/"+projB.Project.ID+"/errors?environment_id="+projB.Prod.ID, nil, nil)
+		cl.must(404, "GET", o+"/services/"+svcB.ID+"/errors?environment_id="+projB.Prod.ID, nil, nil)
+		cl.must(404, "GET", o+"/errors/"+issueB, nil, nil)
+		cl.must(404, "PATCH", o+"/errors/"+issueB, map[string]any{"status": "resolved"}, nil)
+		cl.must(404, "DELETE", o+"/errors/"+issueB, nil, nil)
+	}
+	tokQA.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "resolved"}, nil)
+	tokQA.must(403, "DELETE", o+"/errors/"+issueA1, nil, nil)
+	tokViewer.must(403, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "open"}, nil)
+	tokViewer.must(403, "DELETE", o+"/errors/"+issueA1, nil, nil)
+	tokEng.must(200, "PATCH", o+"/errors/"+issueA1, map[string]any{"status": "open"}, nil)
+
+	// Authorized deletes succeed with 204 (scopedEng, padmin, tokEng).
+	scopedEng.must(204, "DELETE", o+"/errors/"+issueA1, nil, nil)
+	padmin.must(204, "DELETE", o+"/errors/"+issueA2, nil, nil)
+	tokEng.must(204, "DELETE", o+"/errors/"+issueA3, nil, nil)
 }

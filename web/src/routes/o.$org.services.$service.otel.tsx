@@ -1,17 +1,26 @@
 import * as React from 'react'
-import { createFileRoute, Link } from '@tanstack/react-router'
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Settings2 } from 'lucide-react'
 import { useOTelText } from '@/i18n/otel'
-import { serviceOtelActive, type OTelRange } from '@/lib/otel'
+import { OTEL_RANGES, serviceOtelActive, type OTelRange } from '@/lib/otel'
 import { q } from '@/lib/queries'
+import { Segmented } from '@/components/common'
+import { OTelErrorTrackingView } from '@/components/otel-errors'
 import { OTelRedDashboard, OTelTraceExplorer } from '@/components/otel-explorer'
 import { useServiceEnv } from '@/components/service-ctx'
 import { useMe } from '@/components/shell'
 import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/feedback'
 
+type ServiceOtelTab = 'overview' | 'errors'
+
 export const Route = createFileRoute('/o/$org/services/$service/otel')({
+  validateSearch: (s: Record<string, unknown>): { tab?: 'errors'; issue?: string } => {
+    const issue = typeof s.issue === 'string' && s.issue.trim() ? s.issue.trim() : undefined
+    const tab = s.tab === 'errors' || issue ? 'errors' : undefined
+    return { tab, issue }
+  },
   loader: async ({ context: { queryClient: qc }, params: { org, service } }) => {
     const svc = await qc.ensureQueryData(q.service(org, service))
     void qc.prefetchQuery(q.capabilities(org, svc.project_id))
@@ -22,14 +31,39 @@ export const Route = createFileRoute('/o/$org/services/$service/otel')({
 function ServiceOTelPage() {
   const ot = useOTelText()
   const me = useMe()
+  const navigate = useNavigate({ from: Route.fullPath })
+  const search = Route.useSearch()
   const { org, svc, env } = useServiceEnv()
   const caps = useQuery(q.capabilities(org, svc.project_id))
   const [range, setRange] = React.useState<OTelRange>('1h')
   const [operation, setOperation] = React.useState('')
 
+  const tab: ServiceOtelTab = search.tab === 'errors' || search.issue ? 'errors' : 'overview'
   const active = serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled, env.kind)
   const slowMs = svc.otel?.slow_threshold_ms || 500
   const envSearch = env.kind === 'production' ? {} : { env: env.id }
+
+  const setTab = (next: ServiceOtelTab) => {
+    void navigate({
+      search: (prev) => ({
+        ...prev,
+        tab: next === 'errors' ? ('errors' as const) : undefined,
+        issue: next === 'errors' ? prev.issue : undefined,
+      }),
+      replace: true,
+    })
+  }
+
+  const handleIssueSelect = (issueId: string | null) => {
+    void navigate({
+      search: (prev) => ({
+        ...prev,
+        tab: 'errors' as const,
+        issue: issueId || undefined,
+      }),
+      replace: true,
+    })
+  }
 
   return (
     <div className="flex flex-col gap-5" data-testid="service-otel-page">
@@ -62,26 +96,62 @@ function ServiceOTelPage() {
         </Callout>
       )}
 
-      <OTelRedDashboard
-        org={org}
-        serviceId={svc.id}
-        environmentId={env.id}
-        range={range}
-        onRangeChange={setRange}
-        selectedOperation={operation}
-        onSelectOperation={setOperation}
-      />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Segmented<ServiceOtelTab>
+          aria-label={ot.errors.serviceTabs.label}
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'overview', label: ot.errors.serviceTabs.overview },
+            { value: 'errors', label: ot.errors.serviceTabs.errors },
+          ]}
+        />
+        {tab === 'overview' && (
+          <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
+            <Segmented<OTelRange>
+              size="sm"
+              aria-label={ot.explorer.rangeLabel}
+              value={range}
+              onChange={setRange}
+              options={OTEL_RANGES.map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
+            />
+          </div>
+        )}
+      </div>
 
-      <OTelTraceExplorer
-        org={org}
-        scope="service"
-        serviceId={svc.id}
-        environmentId={env.id}
-        range={range}
-        slowThresholdMs={slowMs}
-        operationFilter={operation}
-        onOperationFilterChange={setOperation}
-      />
+      {tab === 'errors' ? (
+        <OTelErrorTrackingView
+          org={org}
+          scope="service"
+          projectId={svc.project_id}
+          serviceId={svc.id}
+          environmentId={env.id}
+          initialIssueId={search.issue}
+          onIssueSelect={handleIssueSelect}
+        />
+      ) : (
+        <>
+          <OTelRedDashboard
+            org={org}
+            serviceId={svc.id}
+            environmentId={env.id}
+            range={range}
+            selectedOperation={operation}
+            onSelectOperation={setOperation}
+          />
+
+          <OTelTraceExplorer
+            org={org}
+            scope="service"
+            serviceId={svc.id}
+            environmentId={env.id}
+            range={range}
+            slowThresholdMs={slowMs}
+            operationFilter={operation}
+            onOperationFilterChange={setOperation}
+          />
+        </>
+      )}
     </div>
   )
 }

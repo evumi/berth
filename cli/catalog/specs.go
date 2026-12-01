@@ -42,7 +42,7 @@ var nounUse = map[string]string{
 	"alert":             "Alert rules and incidents",
 	"uptime":            "Uptime monitors",
 	"log-drain":         "Organization log drains (OpenTelemetry export)",
-	"otel":              "OpenTelemetry observability: overview, RED metrics, traces, service map",
+	"otel":              "OpenTelemetry observability: overview, RED metrics, traces, service map, error tracking",
 	"otel-destinations": "Organization OpenTelemetry export destinations",
 	"api":               "Call any /api/v1 route",
 }

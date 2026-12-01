@@ -383,6 +383,27 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 				return
 			}
 		}
+		if id := rctx.URLParam("issue"); id != "" {
+			if s.d.OTel == nil {
+				s.writeError(w, r, unavailable("OpenTelemetry"))
+				return
+			}
+			det, err := s.d.OTel.ErrorDetail(ctx, m.OrgID, id)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			issuePID := det.ProjectID
+			if issuePID == "" && det.ServiceID != "" {
+				if svc, serr := os.Service(ctx, det.ServiceID); serr == nil {
+					issuePID = svc.ProjectID
+				}
+			}
+			if issuePID != pid {
+				s.writeError(w, r, notFound("error issue"))
+				return
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
 }

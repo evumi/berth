@@ -15,14 +15,15 @@ import {
   type OTelRange,
 } from '@/lib/otel'
 import { q, qk } from '@/lib/queries'
-import type { OTelMode } from '@/lib/types'
+import { normalizeRole, type OTelMode } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { CapabilityGate } from '@/components/capabilities'
 import { ErrorState, PageHeader, Segmented } from '@/components/common'
 import { OTelDestinations } from '@/components/otel-destinations'
+import { OTelErrorTrackingView } from '@/components/otel-errors'
 import { OTelDataStatusBadge, OTelSdkQuickstart, OTelServiceMapView, OTelTraceExplorer } from '@/components/otel-explorer'
 import { pageDefaults } from '@/components/route-defaults'
-import { can, toastError, useMe, useOrgRole } from '@/components/shell'
+import { canEditArchitecture, toastError, useEffectiveProjectRole, useMe, useOrgMembership } from '@/components/shell'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
@@ -45,7 +46,7 @@ export const Route = createFileRoute('/o/$org/projects/$project/otel')({
   component: ProjectOTelPage,
 })
 
-type ProjectOtelTab = 'services' | 'traces' | 'map' | 'destinations' | 'quickstart'
+type ProjectOtelTab = 'services' | 'errors' | 'traces' | 'map' | 'destinations' | 'quickstart'
 
 const overviewCol = columnHelper<OTelOverviewItem>()
 
@@ -53,19 +54,46 @@ function ProjectOTelPage() {
   const ot = useOTelText()
   const { org, project } = Route.useParams()
   const { data } = useSuspenseQuery(q.project(org, project))
-  const role = useOrgRole(org)
-  const canWrite = can(role, 'member')
+  const effRole = useEffectiveProjectRole(org, project)
+  const membership = useOrgMembership(org)
+  const canWrite = canEditArchitecture(effRole)
+  const canSeeDestinations =
+    normalizeRole(membership?.role) === 'owner' ||
+    (membership?.access_scope !== 'selected_projects' && canEditArchitecture(normalizeRole(membership?.role)))
   return (
     <>
       <PageHeader title={ot.project.title} description={ot.project.description} />
       <CapabilityGate org={org} project={project} projectName={data.name} tab="otel" canWrite={canWrite}>
-        {() => <ProjectOTelBody org={org} project={project} projectId={data.id} projectName={data.name} canWrite={canWrite} />}
+        {() => (
+          <ProjectOTelBody
+            org={org}
+            project={project}
+            projectId={data.id}
+            projectName={data.name}
+            canWrite={canWrite}
+            canSeeDestinations={canSeeDestinations}
+          />
+        )}
       </CapabilityGate>
     </>
   )
 }
 
-function ProjectOTelBody({ org, project, projectId, projectName, canWrite }: { org: string; project: string; projectId: string; projectName: string; canWrite: boolean }) {
+function ProjectOTelBody({
+  org,
+  project,
+  projectId,
+  projectName,
+  canWrite,
+  canSeeDestinations,
+}: {
+  org: string
+  project: string
+  projectId: string
+  projectName: string
+  canWrite: boolean
+  canSeeDestinations: boolean
+}) {
   const T = useT()
   const lang = useLang()
   const ot = useOTelText()
@@ -112,7 +140,7 @@ function ProjectOTelBody({ org, project, projectId, projectName, canWrite }: { o
   const destinations = useQuery({
     queryKey: qk.otelDestinations(org),
     queryFn: () => otelAPI.destinations(org),
-    enabled: tab === 'map' && canWrite,
+    enabled: tab === 'map' && canSeeDestinations,
     gcTime: 0,
   })
 
@@ -299,9 +327,10 @@ function ProjectOTelBody({ org, project, projectId, projectName, canWrite }: { o
             onChange={setTab}
             options={[
               { value: 'services', label: t.views.services },
+              { value: 'errors', label: t.views.errors },
               { value: 'traces', label: t.views.traces },
               { value: 'map', label: t.views.map },
-              ...(canWrite ? [{ value: 'destinations' as const, label: t.views.destinations }] : []),
+              ...(canSeeDestinations ? [{ value: 'destinations' as const, label: t.views.destinations }] : []),
               { value: 'quickstart', label: t.views.quickstart },
             ]}
           />
@@ -368,7 +397,18 @@ function ProjectOTelBody({ org, project, projectId, projectName, canWrite }: { o
         </Card>
       )}
 
-      {/* View 2: Cross-service Trace Search & Waterfall */}
+      {/* View 2: Built-in Error Tracking */}
+      {tab === 'errors' && (
+        <OTelErrorTrackingView
+          org={org}
+          scope="project"
+          projectId={project}
+          environmentId={envId}
+          services={items.map((x) => ({ id: x.service_id, name: x.service_name }))}
+        />
+      )}
+
+      {/* View 3: Cross-service Trace Search & Waterfall */}
       {tab === 'traces' && (
         <OTelTraceExplorer
           org={org}
@@ -404,7 +444,7 @@ function ProjectOTelBody({ org, project, projectId, projectName, canWrite }: { o
       )}
 
       {/* View 4: Project-scoped Export Targets */}
-      {tab === 'destinations' && canWrite && (
+      {tab === 'destinations' && canSeeDestinations && (
         <OTelDestinations org={org} projectId={projectId} projectName={projectName} />
       )}
 

@@ -81,6 +81,12 @@ export function canManageMonitorsOrSilences(role: Role | ProjectRole): boolean {
   return norm === 'owner' || norm === 'eng' || norm === 'qa'
 }
 
+export function canTriageErrors(role: Role | ProjectRole): boolean {
+  if (role === 'admin') return true
+  const norm = normalizeRole(role)
+  return norm === 'owner' || norm === 'eng' || norm === 'qa'
+}
+
 export function effectiveProjectRoleFor(m: OrgMembership | undefined, project: string): Role | ProjectRole {
   if (!m) return 'viewer'
   const orgRole = normalizeRole(m.role)

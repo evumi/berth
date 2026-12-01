@@ -16,6 +16,8 @@ describe.each([['zh', zh], ['en', en]] as const)('%s alert text', (lang, t) => {
     expect(incidentValue(t, lang, { kind: 'otel_p95_latency', value: 1500, threshold: 1000 })).toContain('1,500 ms')
     expect(incidentValue(t, lang, { kind: 'otel_dropped', value: 42, threshold: 10 })).toContain('42')
     expect(incidentValue(t, lang, { kind: 'otel_error_rate', value: 8.5, threshold: 5 })).toContain('8.5%')
+    expect(incidentValue(t, lang, { kind: 'error_new', value: 3, threshold: 0 })).toContain('3')
+    expect(incidentValue(t, lang, { kind: 'error_spike', value: 120, threshold: 50 })).toContain('120')
   })
   it('labels every notification event, including the alert events', () => {
     for (const e of NOTIFY_EVENTS) expect(t.notify.events[e], e).toBeTruthy()

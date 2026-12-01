@@ -173,7 +173,7 @@ export function OTelRedDashboard({
   serviceId: string
   environmentId: string
   range: OTelRange
-  onRangeChange: (r: OTelRange) => void
+  onRangeChange?: (r: OTelRange) => void
   selectedOperation: string
   onSelectOperation: (op: string) => void
 }) {
@@ -266,31 +266,35 @@ export function OTelRedDashboard({
   return (
     <div className="flex flex-col gap-5" data-testid="otel-red-dashboard">
       {/* Range toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          {selectedOperation && (
-            <Badge tone="accent" className="gap-1.5">
-              <span className="max-w-56 truncate font-mono">{selectedOperation}</span>
-              <button
-                type="button"
-                className="underline hover:opacity-80"
-                onClick={() => onSelectOperation('')}
-              >
-                ×
-              </button>
-            </Badge>
+      {(selectedOperation || onRangeChange) && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            {selectedOperation && (
+              <Badge tone="accent" className="gap-1.5">
+                <span className="max-w-56 truncate font-mono">{selectedOperation}</span>
+                <button
+                  type="button"
+                  className="underline hover:opacity-80"
+                  onClick={() => onSelectOperation('')}
+                >
+                  ×
+                </button>
+              </Badge>
+            )}
+          </div>
+          {onRangeChange && (
+            <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
+              <Segmented<OTelRange>
+                size="sm"
+                aria-label={t.rangeLabel}
+                value={range}
+                onChange={onRangeChange}
+                options={OTEL_RANGES.map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
+              />
+            </div>
           )}
         </div>
-        <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
-          <Segmented<OTelRange>
-            size="sm"
-            aria-label={t.rangeLabel}
-            value={range}
-            onChange={onRangeChange}
-            options={OTEL_RANGES.map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
-          />
-        </div>
-      </div>
+      )}
 
       {red.isError ? (
         <ErrorState error={red.error} onRetry={() => red.refetch()} />

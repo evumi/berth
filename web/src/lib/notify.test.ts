@@ -104,6 +104,8 @@ describe('test notifications', () => {
     expect(isAlertEvent('service.otel_error_rate')).toBe(true)
     expect(isAlertEvent('service.otel_p95_latency')).toBe(true)
     expect(isAlertEvent('service.otel_dropped')).toBe(true)
+    expect(isAlertEvent('service.error_new')).toBe(true)
+    expect(isAlertEvent('service.error_spike')).toBe(true)
     expect(isAlertEvent('deployment.live')).toBe(false)
     expect(isAlertEvent('node.offline')).toBe(false)
   })

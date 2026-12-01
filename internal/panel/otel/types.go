@@ -64,6 +64,12 @@ type BackendResolver interface {
 // so *otelstore.Store satisfies TelemetryStore directly without an adapter).
 type TraceFilter = otelstore.TraceFilter
 
+// ErrorFilter constrains built-in error issue listing queries.
+type ErrorFilter = otelstore.ErrorFilter
+
+// ErrorUpdate modifies workflow state on an error issue.
+type ErrorUpdate = otelstore.ErrorUpdate
+
 // TelemetryStore is the consumer-defined interface satisfied directly by *otelstore.Store
 // (<DataDir>/otel/<org-slug>/{traces,metrics}.db).
 type TelemetryStore interface {
@@ -72,10 +78,23 @@ type TelemetryStore interface {
 	QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceFilter) ([]core.OTelTraceSummary, error)
 	GetTrace(ctx context.Context, orgID, orgSlug, traceID string) (*core.OTelTraceDetail, error)
 	QueryServiceMap(ctx context.Context, orgID, orgSlug string, serviceIDs []string, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error)
+	QueryErrors(ctx context.Context, orgID, orgSlug string, f ErrorFilter) (*core.OTelErrorIssueList, error)
+	GetErrorIssue(ctx context.Context, orgID, orgSlug, issueID string) (*core.OTelErrorIssueDetail, error)
+	UpdateErrorIssue(ctx context.Context, orgID, orgSlug, issueID string, u ErrorUpdate) (*core.OTelErrorIssueDetail, error)
+	DeleteErrorIssue(ctx context.Context, orgID, orgSlug, issueID string) (string, error)
+	QueryRecentNewErrors(ctx context.Context, orgID, orgSlug, serviceID, envID string, since time.Time) ([]otelstore.RecentErrorIssue, error)
+	QueryErrorIssuesByIDs(ctx context.Context, orgID, orgSlug string, issueIDs []string) (map[string]otelstore.RecentErrorIssue, error)
+	QueryErrorSpike(ctx context.Context, orgID, orgSlug, serviceID, envID string, since, until time.Time) (otelstore.ErrorSpikeSummary, error)
 	OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (core.OTelOrgStorageUsage, error)
 	AllOrgUsage(ctx context.Context, orgs map[string]string, maxBytes int64, retentionDays int) ([]core.OTelOrgStorageUsage, error)
 	PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDays int, maxBytes int64, now time.Time) (int64, error)
 	DeleteOrg(ctx context.Context, orgSlug string) error
+}
+
+// ErrorUpdateInput is the PATCH payload for updating an error issue's workflow state or assignee.
+type ErrorUpdateInput struct {
+	Status     *string `json:"status"`
+	AssignedTo *string `json:"assigned_to"`
 }
 
 // Config configures the OTel plugin & telemetry manager.

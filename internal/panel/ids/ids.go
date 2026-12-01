@@ -29,6 +29,7 @@ const (
 	AnalyticsProvider   = "anp"
 	AnalyticsConnection = "anc"
 	AnalyticsBinding    = "anb"
+	ErrorIssue          = "err"
 )
 
 var enc = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

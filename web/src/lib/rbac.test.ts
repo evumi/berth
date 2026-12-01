@@ -9,6 +9,7 @@ import {
   canManageAnyMonitorsOrSilences,
   canManageMonitorsOrSilences,
   canQueryDatabase,
+  canTriageErrors,
   canWriteEnv,
   effectiveProjectRoleFor,
   shouldQueryReleasePolicy,
@@ -62,6 +63,12 @@ describe('frontend RBAC helpers', () => {
     expect(canManageMonitorsOrSilences('qa')).toBe(true)
     expect(canManageMonitorsOrSilences('admin')).toBe(true)
     expect(canManageMonitorsOrSilences('viewer')).toBe(false)
+
+    expect(canTriageErrors('owner')).toBe(true)
+    expect(canTriageErrors('admin')).toBe(true)
+    expect(canTriageErrors('eng')).toBe(true)
+    expect(canTriageErrors('qa')).toBe(true)
+    expect(canTriageErrors('viewer')).toBe(false)
 
     // Org viewer with a project QA/admin grant can manage silences on granted projects.
     const elevated = makeMem({ role: 'viewer', project_roles: { prj_a: 'qa' } })
