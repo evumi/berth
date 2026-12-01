@@ -709,9 +709,10 @@ pid=$!
 trap 'kill -TERM "$pid" 2>/dev/null || :' TERM
 trap 'kill -INT "$pid" 2>/dev/null || :' INT
 trap : HUP
-while kill -0 "$pid" 2>/dev/null; do
 status=0
-wait "$pid" || status=$?
+while :; do
+wait "$pid" && status=0 || status=$?
+kill -0 "$pid" 2>/dev/null || break
 done
 exit "$status"`
 

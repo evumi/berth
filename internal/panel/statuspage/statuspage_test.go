@@ -1,6 +1,17 @@
 package statuspage
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/panel/store/sqlite"
+)
 
 func TestComputeOverallStatus(t *testing.T) {
 	cases := []struct {
@@ -38,5 +49,89 @@ func TestValidSlug(t *testing.T) {
 		if _, err := validSlug(bad); err == nil {
 			t.Errorf("validSlug(%q) expected error", bad)
 		}
+	}
+}
+
+func TestPublicPagePreservesActiveIncidentPastResolvedLimit(t *testing.T) {
+	st, err := sqlite.Open(t.TempDir() + "/status.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	if err := st.System().CreateUser(ctx, &core.User{ID: "usr_1", Email: "a@example.com", Name: "A"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().CreateOrg(ctx, &core.Org{ID: "org_1", Name: "Acme", Slug: "acme1"}, "usr_1", &core.OrgKey{OrgID: "org_1", WrappedDEK: make([]byte, 32), KEKVersion: 1}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	mgr := New(Config{
+		Store:    st,
+		PanelURL: func() string { return "https://panel.example.com" },
+		Now:      func() time.Time { return now },
+	})
+	slug, title := "acme-live", "Acme Status"
+	page, err := mgr.Create(ctx, "org_1", PageInput{Slug: &slug, Title: &title}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create one older ongoing major outage.
+	active := &store.StatusIncident{
+		ID:              "inc_active_old",
+		OrgID:           "org_1",
+		PageID:          page.ID,
+		Title:           "Ongoing DB degradation",
+		Status:          "investigating",
+		Impact:          "critical",
+		AffectedItemIDs: []string{},
+		CreatedBy:       "usr_1",
+		CreatedAt:       now.Add(-48 * time.Hour),
+		UpdatedAt:       now.Add(-48 * time.Hour),
+	}
+	if err := st.Org("org_1").CreateStatusIncident(ctx, active, &store.StatusIncidentUpdate{
+		ID: "siu_active", OrgID: "org_1", IncidentID: active.ID, Status: "investigating", Message: "Looking into it", CreatedBy: "usr_1", CreatedAt: active.CreatedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Create 65 newer resolved incidents (exceeding both MaxIncidentsOnPublic=30 and old query limit=60).
+	for i := 0; i < 65; i++ {
+		ts := now.Add(-time.Duration(65-i) * time.Minute)
+		inc := &store.StatusIncident{
+			ID:              fmt.Sprintf("inc_res_%03d", i),
+			OrgID:           "org_1",
+			PageID:          page.ID,
+			Title:           fmt.Sprintf("Resolved blip %d", i),
+			Status:          "resolved",
+			Impact:          "minor",
+			AffectedItemIDs: []string{},
+			CreatedBy:       "usr_1",
+			CreatedAt:       ts,
+			UpdatedAt:       ts,
+			ResolvedAt:      ts,
+		}
+		if err := st.Org("org_1").CreateStatusIncident(ctx, inc, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cached, err := mgr.Public(ctx, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pub PublicPage
+	if err := json.Unmarshal(cached.JSON, &pub); err != nil {
+		t.Fatal(err)
+	}
+	if pub.OverallStatus != "major_outage" {
+		t.Fatalf("overall_status = %q, want major_outage", pub.OverallStatus)
+	}
+	if len(pub.Incidents) != MaxIncidentsOnPublic {
+		t.Fatalf("incidents len = %d, want %d", len(pub.Incidents), MaxIncidentsOnPublic)
+	}
+	if pub.Incidents[0].ID != active.ID {
+		t.Fatalf("first incident = %q, want active %q", pub.Incidents[0].ID, active.ID)
+	}
+	if !strings.Contains(string(cached.Atom), active.Title) {
+		t.Fatalf("atom feed missing active incident %q", active.Title)
 	}
 }

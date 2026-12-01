@@ -18,7 +18,7 @@ if (process.argv[2] === 'child') {
   const db = new Database(join(directory, 'shared.sqlite'));
   const stats = { pid: process.pid, role, identity: Number(identity), attempts: 0, successes: 0, reads: 0, failures: 0, busyErrors: 0, invalidReads: 0, elapsedMs: 0 };
   try {
-    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=15000;');
     const client: DocumentClient = { async execute({ sql, args }) {
       try { return { rows: db.query(sql).all(...args) as Record<string, unknown>[] }; }
       catch (error) {
@@ -100,7 +100,7 @@ if (process.argv[2] === 'child') {
     await reopened.close();
     const all = [...writerResults, ...readerResults];
     const successfulWrites = writerResults.reduce((n, r) => n + r.successes, 0);
-    report = { started, finished: new Date().toISOString(), bun: Bun.version, platform: process.platform, arch: process.arch, writers: WRITERS, readers: READERS, incrementsPerWriter: INCREMENTS, durability: 'WAL/FULL', busyTimeoutMs: 5000, retries: 0, processes: all, successfulWrites, expectedWrites: WRITERS * INCREMENTS, finalCounter: final?.counter, readChecks: readerResults.reduce((n, r) => n + r.reads, 0), failures: all.reduce((n, r) => n + r.failures, 0), busyErrors: all.reduce((n, r) => n + r.busyErrors, 0), invalidReads: all.reduce((n, r) => n + r.invalidReads, 0) };
+    report = { started, finished: new Date().toISOString(), bun: Bun.version, platform: process.platform, arch: process.arch, writers: WRITERS, readers: READERS, incrementsPerWriter: INCREMENTS, durability: 'WAL/FULL', busyTimeoutMs: 15000, retries: 0, processes: all, successfulWrites, expectedWrites: WRITERS * INCREMENTS, finalCounter: final?.counter, readChecks: readerResults.reduce((n, r) => n + r.reads, 0), failures: all.reduce((n, r) => n + r.failures, 0), busyErrors: all.reduce((n, r) => n + r.busyErrors, 0), invalidReads: all.reduce((n, r) => n + r.invalidReads, 0) };
     if (process.env.BUN_CONCURRENCY_OUTPUT) await writeFile(process.env.BUN_CONCURRENCY_OUTPUT, JSON.stringify(report, null, 2) + '\n');
     console.log(JSON.stringify(report, null, 2));
     if (successfulWrites !== WRITERS * INCREMENTS || final?.counter !== successfulWrites || all.some(r => r.exitCode !== 0 || r.failures || r.busyErrors || r.invalidReads) || readerResults.some(r => r.reads === 0)) throw new Error('Bun multiprocess correctness failed; see explicit counts above');

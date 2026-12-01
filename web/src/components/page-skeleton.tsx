@@ -1,3 +1,4 @@
+import * as React from 'react'
 import { useRouterState } from '@tanstack/react-router'
 import { LoadingSkeleton } from './loading'
 import { AnalyticsSkeleton, ConfigEditorSkeleton, EditorSkeleton, ResourceGridSkeleton, SkeletonTabs } from './loading-skeleton'
@@ -5,10 +6,25 @@ import { SettingsSkeleton } from './settings-skeleton'
 import { TableSkeleton } from './ui/data-table'
 import { Skeleton } from './ui/feedback'
 
-/** Pending content follows the destination; the surrounding shell stays mounted. */
-export function RouteSkeleton() {
+/**
+ * Pending content follows the destination; the surrounding shell stays mounted.
+ * Client navigations defer mounting the skullet-measured tree by 150ms so fast/cached route
+ * switches never pay synchronous getBoundingClientRect/getComputedStyle layout work.
+ */
+export function RouteSkeleton({ immediate = false }: { immediate?: boolean } = {}) {
   const path = useRouterState({ select: (state) => state.location.pathname })
-  return <div className="min-w-0 [animation:skeleton-appear_1ms_300ms_backwards]"><RouteSkeletonContent path={path} /></div>
+  const [mounted, setMounted] = React.useState(() => immediate || typeof window === 'undefined')
+  React.useEffect(() => {
+    if (mounted) return
+    const id = window.setTimeout(() => setMounted(true), 150)
+    return () => window.clearTimeout(id)
+  }, [mounted])
+  if (!mounted) return null
+  return (
+    <div className={immediate ? 'min-w-0 [animation:skeleton-appear_1ms_300ms_backwards]' : 'min-w-0 [animation:skeleton-appear_1ms_150ms_backwards]'}>
+      <RouteSkeletonContent path={path} />
+    </div>
+  )
 }
 
 function RouteSkeletonContent({ path }: { path: string }) {

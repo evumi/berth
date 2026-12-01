@@ -64,6 +64,7 @@ export function BackupSchedulePicker({ org, value, onChange, disabled, saved, ta
   const tz = value.timezone || defaultTz
   const mine = browserTimezone()
   const zones = React.useMemo(() => timezoneList(value.timezone, mine), [value.timezone, mine])
+  const zoneOptions = React.useMemo(() => zones.map((z) => ({ value: z, label: tzWithOffset(z) })), [zones])
   const set = (patch: Partial<BackupSchedule>) => onChange({ ...value, ...patch })
   const err = preview.error instanceof ApiError ? preview.error : null
   const errField = err?.field?.replace(/^schedule\./, '') ?? ''
@@ -215,7 +216,7 @@ export function BackupSchedulePicker({ org, value, onChange, disabled, saved, ta
           >
             <NativeSelect id={id('tz')} value={value.timezone} disabled={disabled} onChange={(e) => set({ timezone: e.target.value })} className="sm:w-96">
               <option value="">{T.tzDefault(tzWithOffset(defaultTz))}</option>
-              {zones.map((z) => <option key={z} value={z}>{tzWithOffset(z)}</option>)}
+              {zoneOptions.map((z) => <option key={z.value} value={z.value}>{z.label}</option>)}
             </NativeSelect>
           </Field>
 
@@ -291,7 +292,7 @@ function SchedulePreview({ summary, runs, tz, pending, error }: { summary: strin
   const T = t.backups.sched
   const mine = browserTimezone()
   return (
-    <div className="rounded-lg border border-border-light bg-fill-weak p-3" aria-live="polite">
+    <div className="rounded-lg bg-fill-weak p-3.5" aria-live="polite">
       <div className="flex items-start gap-2.5">
         <CalendarClock className="mt-0.5 size-4 shrink-0 text-description" />
         <div className="min-w-0">

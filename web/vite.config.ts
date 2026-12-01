@@ -104,6 +104,17 @@ export default defineConfig({
   build: {
     // The panel's CSP has no data: fonts (font-src 'self'); ship fonts as files, however small.
     assetsInlineLimit: (file) => (/\.(woff2?|ttf|otf)$/.test(file) ? false : undefined),
+    // Keep Lucide icons in one shared chunk instead of ~100 tiny per-icon files so route switches
+    // do not fan out dozens of tiny module fetches over high-RTT links.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'icons', test: /node_modules[\\/]lucide-react[\\/]/, priority: 20 },
+          ],
+        },
+      },
+    },
   },
   plugins: [
     routeLazyRecovery(),

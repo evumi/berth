@@ -24,7 +24,7 @@ function SettingsLayout() {
     https: { title: tabs.https },
     analytics: { title: tabs.analytics },
     notifications: { title: tabs.notifications },
-    backups: { title: tabs.backups },
+    backups: { title: tabs.backups, description: t.backupTarget.subtitle },
     platform: { title: tabs.platform },
     variables: { title: vars.title, description: vars.subtitle },
     'log-drains': { title: t.logDrains.title, description: t.logDrains.subtitle },

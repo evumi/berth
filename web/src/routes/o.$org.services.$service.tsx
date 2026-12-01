@@ -22,6 +22,7 @@ import { NativeSelect } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { useWorkerText } from '@/components/worker/text'
 import type { ServiceSettingsTab } from '@/components/service-settings-tabs'
+import type { ServiceBackupTab } from '@/components/service-backup-tabs'
 
 const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'otel', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
@@ -31,9 +32,9 @@ export interface ServiceSearch {
   env?: string
   /**
    * Deep link to a tab (`?tab=logs`, e.g. from GitHub commit statuses); the index route redirects.
-   * The settings route reuses the key for its own sections, so the type admits both.
+   * The settings and backups routes reuse the key for their own sections, so the type admits them.
    */
-  tab?: ServiceTab | ServiceSettingsTab
+  tab?: ServiceTab | ServiceSettingsTab | ServiceBackupTab
 }
 
 export const Route = createFileRoute('/o/$org/services/$service')({
@@ -71,6 +72,7 @@ function ServiceLayout() {
   const path = useRouterState({ select: (s) => s.location.pathname })
   const onDeploymentList = /\/deployments\/?$/.test(path)
   const onSettings = /\/settings\/?$/.test(path)
+  const onBackups = /\/backups\/?$/.test(path)
   // A deployment's own page carries its actions (open, cancel, rollback, redeploy this version)
   // and its environment, so the service-level picker and buttons would only repeat them.
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
@@ -156,8 +158,8 @@ function ServiceLayout() {
                     return
                   }
                   const envPart = id === envs.find((x) => x.kind === 'production')?.id ? {} : { env: id }
-                  // Settings keeps its section: regions and node migration are per environment.
-                  const keepTab = onSettings && search.tab ? { tab: search.tab } : {}
+                  // Settings and backups keep their section when switching environments.
+                  const keepTab = (onSettings || onBackups) && search.tab ? { tab: search.tab } : {}
                   navigate({ to: '.', search: { ...keepTab, ...envPart }, replace: true })
                 }}
                 className="w-40 min-w-0 shrink md:w-48"

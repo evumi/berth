@@ -10,7 +10,6 @@ import { fmtDateTime, useLang, useT } from '@/i18n'
 import { useStatusPageText } from '@/i18n/status-pages'
 import { Badge, Chip } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/status/$slug')({
@@ -115,7 +114,7 @@ function PublicStatusPageRoute() {
   const atomHref = `/api/v1/public/status/${encodeURIComponent(page.slug)}/feed.atom`
 
   return (
-    <div className="min-h-screen bg-bg text-body">
+    <div className="min-h-[100dvh] bg-bg text-body">
       <main className="mx-auto max-w-4xl space-y-8 px-4 py-10 sm:px-6 sm:py-14">
         {/* Header */}
         <header className="flex flex-wrap items-start justify-between gap-4">
@@ -163,9 +162,13 @@ function PublicStatusPageRoute() {
         {/* Grouped services & 90-day uptime bars */}
         <section className="space-y-5">
           {page.groups.map((group) => (
-            <Card key={group.name || '_default'}>
-              {group.name && <CardHeader title={group.name} />}
-              <CardBody className="divide-y divide-border-light p-0">
+            <div key={group.name || '_default'} className="overflow-hidden rounded-xl border border-border-light bg-surface shadow-xs">
+              {group.name && (
+                <div className="border-b border-border-light px-5 py-3.5">
+                  <h2 className="text-sm font-semibold text-title">{group.name}</h2>
+                </div>
+              )}
+              <div className="divide-y divide-border-light">
                 {group.items.map((item) => (
                   <PublicServiceRow
                     key={item.id}
@@ -174,8 +177,8 @@ function PublicStatusPageRoute() {
                     showLatency={page.show_latency}
                   />
                 ))}
-              </CardBody>
-            </Card>
+              </div>
+            </div>
           ))}
         </section>
 
@@ -183,11 +186,9 @@ function PublicStatusPageRoute() {
         <section className="space-y-4">
           <h2 className="text-lg font-semibold text-title">{sp.pub.pastIncidents}</h2>
           {pastIncidents.length === 0 ? (
-            <Card>
-              <CardBody className="py-8 text-center font-desc text-sm text-description">
-                {sp.pub.noRecentIncidents}
-              </CardBody>
-            </Card>
+            <div className="rounded-xl border border-border-light bg-surface px-5 py-8 text-center font-desc text-sm text-description shadow-xs">
+              {sp.pub.noRecentIncidents}
+            </div>
           ) : (
             <div className="space-y-4">
               {pastIncidents.map((inc) => (
@@ -301,45 +302,41 @@ function PublicIncidentCard({
   const lang = useLang()
 
   return (
-    <Card>
-      <CardHeader
-        title={
-          <span className="flex flex-wrap items-center gap-2">
-            <span>{incident.title}</span>
-            <Badge tone={incident.status === 'resolved' ? 'ok' : IMPACT_TONE[incident.impact]}>
-              {sp.statuses[incident.status]}
-            </Badge>
-            {incident.impact !== 'none' && <Badge tone={IMPACT_TONE[incident.impact]}>{sp.impacts[incident.impact]}</Badge>}
-          </span>
-        }
-        description={
-          incident.resolved_at
+    <article className="space-y-4 rounded-xl border border-border-light bg-surface p-5 shadow-xs">
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-md font-medium text-title">{incident.title}</h3>
+          <Badge tone={incident.status === 'resolved' ? 'ok' : IMPACT_TONE[incident.impact]}>
+            {sp.statuses[incident.status]}
+          </Badge>
+          {incident.impact !== 'none' && <Badge tone={IMPACT_TONE[incident.impact]}>{sp.impacts[incident.impact]}</Badge>}
+        </div>
+        <p className="mt-1 font-desc text-xs text-description">
+          {incident.resolved_at
             ? `${sp.pub.resolvedAt} ${fmtDateTime(lang, incident.resolved_at)}`
-            : `${sp.pub.updatedAt} ${fmtDateTime(lang, incident.updated_at)}`
-        }
-      />
-      <CardBody className="space-y-4">
-        {incident.affected_item_ids.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {incident.affected_item_ids.map((id) => (
-              <Chip key={id}>{itemNameById.get(id) ?? id}</Chip>
-            ))}
-          </div>
-        )}
-        {incident.updates.length > 0 && (
-          <ol className="space-y-3 border-l-2 border-border-light pl-4">
-            {[...incident.updates].reverse().map((u) => (
-              <li key={u.id} className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge tone={u.status === 'resolved' ? 'ok' : 'neutral'}>{sp.statuses[u.status]}</Badge>
-                  <span className="font-desc text-xs text-description">{fmtDateTime(lang, u.created_at)}</span>
-                </div>
-                <p className="whitespace-pre-wrap text-sm text-body">{u.message}</p>
-              </li>
-            ))}
-          </ol>
-        )}
-      </CardBody>
-    </Card>
+            : `${sp.pub.updatedAt} ${fmtDateTime(lang, incident.updated_at)}`}
+        </p>
+      </div>
+      {incident.affected_item_ids.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {incident.affected_item_ids.map((id) => (
+            <Chip key={id}>{itemNameById.get(id) ?? id}</Chip>
+          ))}
+        </div>
+      )}
+      {incident.updates.length > 0 && (
+        <ol className="space-y-3 border-l-2 border-border-light pl-4">
+          {[...incident.updates].reverse().map((u) => (
+            <li key={u.id} className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge tone={u.status === 'resolved' ? 'ok' : 'neutral'}>{sp.statuses[u.status]}</Badge>
+                <span className="font-desc text-xs text-description">{fmtDateTime(lang, u.created_at)}</span>
+              </div>
+              <p className="whitespace-pre-wrap text-sm text-body">{u.message}</p>
+            </li>
+          ))}
+        </ol>
+      )}
+    </article>
   )
 }

@@ -31,6 +31,16 @@ import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { NativeSelect } from '@/components/ui/input'
 
 export const Route = createFileRoute('/o/$org/projects/$project/otel')({
+  loader: ({ context: { queryClient: qc }, params: { org, project } }) => {
+    // Warm capabilities, environments, and overview in parallel without blocking route entry on /services.
+    void qc.prefetchQuery(q.capabilities(org, project))
+    void qc.prefetchQuery(q.environments(org, project))
+    void qc.prefetchQuery({
+      queryKey: qk.otelOverview(org, project, ''),
+      queryFn: () => otelAPI.projectOverview(org, project),
+    })
+    return qc.ensureQueryData(q.project(org, project))
+  },
   ...pageDefaults,
   component: ProjectOTelPage,
 })

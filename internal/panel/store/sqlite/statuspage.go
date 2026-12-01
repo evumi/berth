@@ -238,7 +238,7 @@ func (s *orgStore) StatusIncidents(ctx context.Context, pageID string, limit int
 		limit = 50
 	}
 	rows, err := s.d.q.QueryContext(ctx, `SELECT `+statusIncidentCols+` FROM status_incidents WHERE org_id = ? AND page_id = ?
-		ORDER BY created_at DESC, id DESC LIMIT ?`, s.org, pageID, limit)
+		ORDER BY CASE WHEN status != 'resolved' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT ?`, s.org, pageID, limit)
 	if err != nil {
 		return nil, mapErr(err, "status incidents")
 	}

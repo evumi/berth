@@ -57,15 +57,24 @@ export function parseTime(v: string): { hour: number; minute: number } | null {
   return hour <= 23 && minute <= 59 ? { hour, minute } : null
 }
 
+const tzOffsetCache = new Map<string, string>()
+
 /** "UTC+8", "UTC+5:30", "UTC-3", "UTC" for a zone at `at` (offsets move with DST). */
-export function tzOffsetLabel(tz: string, at: Date = new Date()): string {
+export function tzOffsetLabel(tz: string, at?: Date): string {
+  const key = at ? '' : `${tz || 'UTC'}@${Math.floor(Date.now() / 3_600_000)}`
+  if (key) {
+    const hit = tzOffsetCache.get(key)
+    if (hit !== undefined) return hit
+  }
   try {
     const part = new Intl.DateTimeFormat('en-US', { timeZone: tz || 'UTC', timeZoneName: 'shortOffset' })
-      .formatToParts(at)
+      .formatToParts(at ?? new Date())
       .find((p) => p.type === 'timeZoneName')?.value
     if (!part) return tz
     const label = part.replace(/^(GMT|UTC)/, 'UTC')
-    return /^UTC([+-]0(:00)?)?$/.test(label) ? 'UTC' : label
+    const out = /^UTC([+-]0(:00)?)?$/.test(label) ? 'UTC' : label
+    if (key) tzOffsetCache.set(key, out)
+    return out
   } catch {
     return tz
   }

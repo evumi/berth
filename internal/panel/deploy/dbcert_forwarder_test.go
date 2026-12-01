@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,30 +118,35 @@ func TestDBRecordsWantedMemberOnlyPostgresStaysOut(t *testing.T) {
 
 type ewTrigger struct {
 	Router
-	n int
+	n atomic.Int64
 }
 
-func (r *ewTrigger) TriggerEastWest() { r.n++ }
+func (r *ewTrigger) TriggerEastWest() { r.n.Add(1) }
 
 // The renewal path shares the enumeration: a forwarder Redis is rotated through its row (no
 // proxy to call) and the node's east-west set is asked for.
 func TestOnDBCertificateForwarderRedis(t *testing.T) {
 	e := newTestEnv(t, 2)
-	defer e.stop()
+	e.stop()
 	ctx := context.Background()
 	box, err := secrets.New(make([]byte, 32), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.o.secrets = box
+	e.secrets = box
+	var trig *ewTrigger
+	e.wrap = func(_ *tenv, a Agents, r Router) (Agents, Router) {
+		trig = &ewTrigger{Router: r}
+		return a, trig
+	}
+	e.start()
+	defer e.stop()
 	svc := forwarderRedisSetup(t, e, "org10", "iota", "svc_rd10", "cache10", "node1")
 	certPEM, keyPEM, err := dbexternal.IssueCert([]string{"iota-cache10.db.example.com"}, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.o.SetExternalTLSDependencies(filesCapability(true), nil, "example.com", fakeDBCert(string(certPEM), keyPEM, nil))
-	trig := &ewTrigger{Router: e.o.router}
-	e.o.router = trig
 	if err := e.o.OnDBCertificate(ctx, core.Certificate{CertPEM: certPEM, Purpose: "db-external"}); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +160,7 @@ func TestOnDBCertificateForwarderRedis(t *testing.T) {
 	if key, err := dbexternal.OpenKey(box, "org10", ext); err != nil || string(key) != string(keyPEM) {
 		t.Fatalf("key not persisted: %v", err)
 	}
-	if trig.n == 0 {
+	if trig.n.Load() == 0 {
 		t.Fatal("the east-west set was not requested after the certificate changed")
 	}
 }

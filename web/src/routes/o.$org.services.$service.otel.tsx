@@ -12,6 +12,10 @@ import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/services/$service/otel')({
+  loader: async ({ context: { queryClient: qc }, params: { org, service } }) => {
+    const svc = await qc.ensureQueryData(q.service(org, service))
+    void qc.prefetchQuery(q.capabilities(org, svc.project_id))
+  },
   component: ServiceOTelPage,
 })
 

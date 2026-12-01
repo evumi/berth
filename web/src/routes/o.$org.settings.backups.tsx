@@ -9,9 +9,11 @@ import { q, qk } from '@/lib/queries'
 import type { BackupTarget, BackupTargetInput } from '@/lib/types'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
-import { ErrorState } from '@/components/common'
+import { BesideTitle, ErrorState } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { RestoreSteps } from '@/components/backups'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
+import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
@@ -100,11 +102,14 @@ function BackupTargetPage() {
   const fieldErr = (f: string) => (save.error instanceof ApiError && save.error.field === f ? errorText(t, save.error) : undefined)
   const valid = /^https?:\/\/[^\s/]+\/?$/.test(d.endpoint.trim()) && !!d.bucket.trim() && !!d.access_key.trim() && (!!loaded || !!d.secret_key)
 
-  if (target.isPending) return <SettingsSkeleton variant="form" />
+  if (target.isPending) return <SettingsSkeleton variant="form" titled={false} />
   if (target.isError) return <ErrorState error={target.error} onRetry={() => target.refetch()} />
 
   return (
-    <div className="flex flex-col gap-6">
+    <>
+      <BesideTitle>
+        {loaded ? <Badge tone="ok">{t.backupTarget.configured}</Badge> : <Badge tone="neutral">{t.backupTarget.notConfigured}</Badge>}
+      </BesideTitle>
       {!isOwner && <Callout>{t.backupTarget.ownerOnly}</Callout>}
       <form
         onSubmit={(e) => {
@@ -113,17 +118,7 @@ function BackupTargetPage() {
         }}
       >
         <Card>
-          <CardHeader
-            className="pt-5"
-            title={
-              <span className="inline-flex flex-wrap items-center gap-2">
-                {t.backupTarget.title}
-                {loaded ? <Badge tone="ok">{t.backupTarget.configured}</Badge> : <Badge tone="neutral">{t.backupTarget.notConfigured}</Badge>}
-              </span>
-            }
-            description={t.backupTarget.subtitle}
-          />
-          <CardBody className="grid gap-4 pb-5 pt-4 sm:grid-cols-2">
+          <CardBody className="grid gap-4 pb-0 pt-0 sm:grid-cols-2">
             <Field label={t.backupTarget.endpoint} htmlFor="bt-endpoint" hint={t.backupTarget.endpointHint} error={fieldErr('endpoint')} className="sm:col-span-2">
               <Input id="bt-endpoint" inputMode="url" disabled={!isOwner} value={d.endpoint} onChange={set('endpoint')} placeholder="https://s3.eu-central-1.amazonaws.com" className="font-mono" />
             </Field>
@@ -166,9 +161,9 @@ function BackupTargetPage() {
             )}
           </CardBody>
           {isOwner && (
-            <CardFooter className="min-h-14 justify-between py-3">
-              <span className="font-desc text-sm text-description">{loaded ? t.backupTarget.updated(fmtDateTime(lang, loaded.updated_at)) : ''}</span>
-              <div className="flex gap-2">
+            <CardFooter className={SEC_FOOT}>
+              <span className="min-w-0 font-desc text-sm text-description">{loaded ? t.backupTarget.updated(fmtDateTime(lang, loaded.updated_at)) : ''}</span>
+              <div className="flex shrink-0 gap-2">
                 {loaded && (
                   <Button type="button" size="sm" variant="danger-ghost" onClick={() => setRemoving(true)}>
                     {t.common.delete}
@@ -184,6 +179,7 @@ function BackupTargetPage() {
       </form>
 
       <form
+        className="border-t border-border-light pt-8"
         onSubmit={(e) => {
           e.preventDefault()
           if (passValid) rotateKey.mutate()
@@ -191,7 +187,7 @@ function BackupTargetPage() {
       >
         <Card>
           <CardHeader
-            className="pt-5"
+            className={SEC_HEAD}
             icon={loaded?.encryption_enabled ? <ShieldCheck /> : <ShieldOff />}
             title={
               <span className="inline-flex flex-wrap items-center gap-2">
@@ -205,7 +201,7 @@ function BackupTargetPage() {
             }
             description={t.backupTarget.encryptionSubtitle}
           />
-          <CardBody className="grid gap-4 pb-5 pt-4 sm:grid-cols-2">
+          <CardBody className={cn(SEC_BODY, 'grid gap-4 sm:grid-cols-2')}>
             {!loaded && (
               <Callout className="sm:col-span-2">{t.backupTarget.encryptionNeedsTarget}</Callout>
             )}
@@ -225,7 +221,7 @@ function BackupTargetPage() {
                 disabled={!isOwner || !loaded || rotateKey.isPending}
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
-                placeholder="16+ characters"
+                placeholder={t.backupTarget.encryptionPassphrasePlaceholder}
                 className="font-mono"
               />
             </Field>
@@ -244,16 +240,16 @@ function BackupTargetPage() {
                 className="font-mono"
               />
             </Field>
-            <p className="font-mono text-xs text-description sm:col-span-2 [overflow-wrap:anywhere]">
+            <p className="rounded-lg bg-fill-weak px-3.5 py-2.5 font-mono text-xs text-subtitle sm:col-span-2 [overflow-wrap:anywhere]">
               {t.backupTarget.encryptionOfflineHint}
             </p>
           </CardBody>
           {isOwner && (
-            <CardFooter className="min-h-14 justify-between py-3">
-              <span className="font-desc text-sm text-description">
+            <CardFooter className={SEC_FOOT}>
+              <span className="min-w-0 font-desc text-sm text-description">
                 {loaded?.encryption_key_updated_at ? t.backupTarget.encryptionUpdated(fmtDateTime(lang, loaded.encryption_key_updated_at)) : ''}
               </span>
-              <Button type="submit" size="sm" variant="primary" disabled={!passValid} loading={rotateKey.isPending}>
+              <Button type="submit" size="sm" variant="primary" className="shrink-0" disabled={!passValid} loading={rotateKey.isPending}>
                 {loaded?.encryption_enabled ? t.backupTarget.encryptionRotateAction : t.backupTarget.encryptionEnableAction}
               </Button>
             </CardFooter>
@@ -261,9 +257,9 @@ function BackupTargetPage() {
         </Card>
       </form>
 
-      <Card>
-        <CardHeader className="pt-5" title={t.backups.restoreTitle} description={t.backups.restoreSubtitle} />
-        <CardBody className="pb-5 pt-4">
+      <Card className="border-t border-border-light pt-8">
+        <CardHeader className={SEC_HEAD} title={t.backups.restoreTitle} description={t.backups.restoreSubtitle} />
+        <CardBody className={SEC_BODY}>
           <RestoreSteps />
         </CardBody>
       </Card>
@@ -278,6 +274,6 @@ function BackupTargetPage() {
         loading={del.isPending}
         onConfirm={() => del.mutate()}
       />
-    </div>
+    </>
   )
 }

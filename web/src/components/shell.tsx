@@ -178,9 +178,13 @@ function SidebarScopeSwitcher({ org, project, service, compact }: { org: string;
 /** The scope the current URL is in: team, project, or service (whose project comes from the cache). */
 function useScope(org: string) {
   const params = useParams({ strict: false }) as { project?: string; service?: string }
-  const svc = useQuery({ ...q.service(org, params.service ?? ''), enabled: !!params.service })
-  const project = params.project ?? svc.data?.project_id
-  return { project, service: params.service }
+  const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const pathProject = /^\/o\/[^/]+\/projects\/([^/]+)/.exec(pathname)?.[1]
+  const pathService = /^\/o\/[^/]+\/services\/([^/]+)/.exec(pathname)?.[1]
+  const service = params.service ?? pathService
+  const svc = useQuery({ ...q.service(org, service ?? ''), enabled: !!service })
+  const project = params.project ?? pathProject ?? svc.data?.project_id
+  return { project, service }
 }
 
 const themeIcon: Record<ThemePref, LucideIcon> = { light: Sun, dark: Moon, system: Monitor }
@@ -634,6 +638,11 @@ function useOrgTabs(org: string): TabItem[] {
   return items
 }
 
+function OrgTabs({ org }: { org: string }) {
+  const items = useOrgTabs(org)
+  return <TabLinks org={org} items={items} />
+}
+
 export function scopeTabCls(active: boolean) {
   return cn(
     'scope-link flex min-h-10 min-w-0 items-center gap-3 rounded-lg px-3 py-2 text-base text-description transition-colors hover:bg-fill-weak hover:text-title',
@@ -773,10 +782,13 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
             : ({ to: PROJECT_TAB_PATHS[it.key], params: { org, project }, search: {} } as const)
         // A plain anchor: the router's Link marks Services and Previews both current, since they share one path.
+        const preload = () => { void router.preloadRoute(opts) }
         return (
           <a
             key={it.key}
             href={router.buildLocation(opts).href}
+            onMouseEnter={preload}
+            onFocus={preload}
             onClick={(e) => {
               if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
               e.preventDefault()
@@ -827,20 +839,49 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const path = useRouterState({ select: (s) => s.location.pathname })
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
-  const caps = useQuery({ ...q.capabilities(org, svc?.project_id ?? ''), enabled: !!svc && !!me.otel_plugin_enabled })
+  const isDb = svc?.source.type === 'database'
+  const caps = useQuery({ ...q.capabilities(org, svc?.project_id ?? ''), enabled: !!svc && !isDb && !!me.otel_plugin_enabled })
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, serviceQuery.data?.project_id ?? ''),
     queryFn: () => api.analyticsTracked(org, serviceQuery.data?.project_id ?? '').then((l) => l.items),
-    enabled: !!serviceQuery.data,
+    enabled: !!svc && !isDb,
   })
   const analyticsTracked = !!tracked.data?.some((s) => s.service_id === service)
+  const router = useRouter()
+  const isWorker = svc?.source.type === 'worker'
+  const otelActive = svc ? serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled) : false
+  const hasVolumes = (svc?.volumes?.length ?? 0) > 0 && !svc?.owner_service_id
+  const isBackupable = !!isDb || hasVolumes
+  // Warm sibling service tab JS chunks during idle time so switching tabs on high-RTT links
+  // never stalls waiting for uncached route modules (child tabs have no blocking loaders).
+  React.useEffect(() => {
+    if (!svc) return
+    const visible = ALL_TABS.filter((tab) =>
+      tab.key !== 'functions' &&
+      (isDb ? !('app' in tab) : !('db' in tab)) &&
+      (!('backupable' in tab) || isBackupable) &&
+      (!('worker' in tab) || isWorker) &&
+      (!('member' in tab) || can(role, 'member')) &&
+      (tab.key !== 'analytics' || analyticsTracked) &&
+      (tab.key !== 'otel' || otelActive),
+    )
+    const run = () => {
+      for (const tab of visible) {
+        if (tab.key === 'otel') continue
+        void router.preloadRoute({ to: tab.to, params: { org, service }, search: envSearch }).catch(() => {})
+      }
+    }
+    const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback
+    const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback
+    if (ric) {
+      const id = ric(run, { timeout: 1500 })
+      return () => cic?.(id)
+    }
+    const id = window.setTimeout(run, 600)
+    return () => window.clearTimeout(id)
+  }, [svc?.id, org, service, isDb, isBackupable, isWorker, role, analyticsTracked, otelActive, router])
   if (serviceQuery.isError) return <div role="alert" className="flex min-w-0 flex-col gap-2 px-2 py-3"><p className="scope-label break-words text-xs text-description">{errorText(t, serviceQuery.error)}</p><Button size="sm" variant="ghost" onClick={() => serviceQuery.refetch()} aria-label={t.common.retry}><RefreshCw className="size-4 shrink-0" /><span className="scope-label">{t.common.retry}</span></Button></div>
   if (!svc) return <div aria-busy="true" className="space-y-3 px-3 py-2">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-5 w-full" />)}</div>
-  const isDb = svc.source.type === 'database'
-  const isWorker = svc.source.type === 'worker'
-  const otelActive = serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled)
-  const hasVolumes = (svc.volumes?.length ?? 0) > 0 && !svc.owner_service_id
-  const isBackupable = isDb || hasVolumes
   return (
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
       {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('backupable' in tab) || isBackupable) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
@@ -1012,7 +1053,6 @@ export function AppShell({ org, children }: { org: string; children: React.React
   const docsText = useDocsText()
   const locationKey = useRouterState({ select: (s) => s.location.href })
   React.useEffect(() => setDrawer(false), [locationKey])
-  const orgTabs = useOrgTabs(org)
   const [collapsed, setCollapsed] = React.useState(false)
   const [workerExpanded, setWorkerExpanded] = React.useState(false)
   const rail = functionsPage ? !workerExpanded : collapsed
@@ -1057,7 +1097,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
         </Link>
         <div className="sidebar-context mb-4"><SidebarScopeSwitcher org={org} project={project} service={service} compact={rail} /></div>
         <div className="sidebar-navigation">
-          {navService ? <ServiceTabs org={org} service={navService} /> : <nav aria-label={project ? t.nav.services : current?.org.name ?? 'Berth'} className="flex min-w-0 flex-col gap-1">{project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</nav>}
+          {navService ? <ServiceTabs org={org} service={navService} /> : <nav aria-label={project ? t.nav.services : current?.org.name ?? 'Berth'} className="flex min-w-0 flex-col gap-1">{project ? <ProjectTabs org={org} project={project} /> : <OrgTabs org={org} />}</nav>}
         </div>
         <div className="sidebar-footer">
           <button type="button" onClick={toggleSidebar} aria-label={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} title={rail ? t.nav.expandSidebar : t.nav.collapseSidebar} className="scope-link flex w-full items-center gap-3 rounded-lg px-3 py-2 text-description hover:bg-fill-weak">
@@ -1120,7 +1160,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
                   </div>
                   {/* Navigation comes first; the account and its sign-out close the menu, as they
                       close the sidebar on wider screens. */}
-                  <div className="flex flex-col gap-1 pb-3 pt-1">{navService ? <ServiceTabs org={org} service={navService} /> : project ? <ProjectTabs org={org} project={project} /> : <TabLinks org={org} items={orgTabs} />}</div>
+                  <div className="flex flex-col gap-1 pb-3 pt-1">{navService ? <ServiceTabs org={org} service={navService} /> : project ? <ProjectTabs org={org} project={project} /> : <OrgTabs org={org} />}</div>
                   <DrawerScope org={org} project={project} service={service} onNavigate={() => setDrawer(false)} />
                   <div className="mt-3 flex flex-col gap-3 border-t border-border-light px-1 pt-3">
                     <div className="flex items-center gap-2">
@@ -1159,7 +1199,7 @@ export function AppShell({ org, children }: { org: string; children: React.React
           <PageTitleSlotProvider><React.Suspense fallback={<PageSkeleton />}>{children}</React.Suspense></PageTitleSlotProvider>
         </main>
       </div>
-      <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />
+      {cmd && <CommandMenu org={org} open={cmd} onOpenChange={setCmd} />}
     </div>
   )
 }
@@ -1177,7 +1217,7 @@ export function FullPageSkeleton() {
     </aside>
     <div className="app-sheet">
       <div className="app-header flex h-16 items-center justify-between gap-3 px-5"><Skeleton className="h-4 w-32" /><Skeleton className="size-8 rounded-full" /></div>
-      <div className={cn(containerCls, 'app-content pt-8')}><PageSkeleton /></div>
+      <div className={cn(containerCls, 'app-content pt-8')}><PageSkeleton immediate /></div>
     </div>
   </div>
 }
@@ -1193,8 +1233,8 @@ export function AuthSkeleton() {
   </AuthShell>
 }
 
-export function PageSkeleton() {
-  return <RouteSkeleton />
+export function PageSkeleton({ immediate }: { immediate?: boolean } = {}) {
+  return <RouteSkeleton immediate={immediate} />
 }
 
 const artTimes = ['0:01', '0:38', '0:06', '0:01']

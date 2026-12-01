@@ -11,6 +11,8 @@ import { fmtDateTime, useLang, useT } from '@/i18n'
 import { toastError } from '@/components/shell'
 import { ErrorState } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
+import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
@@ -28,7 +30,7 @@ const isTerminal = (r: PitrRestore) => r.status === 'succeeded' || r.status === 
  * Continuous archiving and restore-to-a-moment for a PostgreSQL database. A restore always makes
  * a new database service. Renders nothing for other database kinds (422 pitr_unsupported).
  */
-export function DatabasePitrCard({ org, service, serviceName, environment, canWrite, isOwner }: { org: string; service: string; serviceName: string; environment: string; canWrite: boolean; isOwner: boolean }) {
+export function DatabasePitrCard({ org, service, serviceName, environment, canWrite, isOwner, embedded = false }: { org: string; service: string; serviceName: string; environment: string; canWrite: boolean; isOwner: boolean; embedded?: boolean }) {
   const t = useT()
   const p = t.pitr
   const qc = useQueryClient()
@@ -60,6 +62,7 @@ export function DatabasePitrCard({ org, service, serviceName, environment, canWr
     onError: (e) => toastError(t, e),
   })
 
+  if (pitr.isPending) return embedded ? <SettingsSkeleton variant="form" titled={false} /> : null
   if (pitr.isError) {
     if (pitr.error instanceof ApiError && pitr.error.code === 'pitr_unsupported') return null
     return <ErrorState error={pitr.error} onRetry={() => pitr.refetch()} />
@@ -72,9 +75,9 @@ export function DatabasePitrCard({ org, service, serviceName, environment, canWr
   return (
     <Card data-testid="database-pitr">
       <CardHeader
-        className="pt-5"
-        icon={<DatabaseZap />}
-        title={p.title}
+        className={SEC_HEAD}
+        icon={embedded ? undefined : <DatabaseZap />}
+        title={embedded ? undefined : p.title}
         description={p.subtitle}
         actions={
           v.enabled && (
@@ -87,7 +90,7 @@ export function DatabasePitrCard({ org, service, serviceName, environment, canWr
           )
         }
       />
-      <div className="flex flex-col gap-5 pb-5 pt-4">
+      <div className={cn(SEC_BODY, 'flex flex-col gap-6')}>
         {!v.enabled ? (
           <div className="flex flex-col gap-3">
             <p className="font-desc text-sm text-description">{p.disabledBody}</p>
@@ -182,9 +185,9 @@ function Bases({ v, canWrite, running, onRun }: { v: PitrView; canWrite: boolean
       {rows.length === 0 ? (
         <p className="font-desc text-sm text-description">{p.noBases}</p>
       ) : (
-        <ul className="flex flex-col divide-y divide-border-light rounded-lg border border-border-light">
+        <ul className="flex flex-col divide-y divide-border-light border-t border-border-light">
           {rows.map((b) => (
-            <li key={b.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2 text-sm">
+            <li key={b.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2.5 text-sm">
               <span className="flex items-center gap-2">
                 <StatusPill tone={baseTone[b.status]}>{p.baseStatus[b.status]}</StatusPill>
                 <span className="text-subtitle">{p.baseTrigger[b.trigger] ?? b.trigger}</span>
@@ -229,7 +232,7 @@ function RestoreForm({ org, service, serviceName, environment, v, onStarted }: {
   })
   if (!days) return null
   return (
-    <section className="flex flex-col gap-3 rounded-lg border border-border-light p-4" aria-labelledby="pitr-restore">
+    <section className="flex flex-col gap-3 border-t border-border-light pt-5" aria-labelledby="pitr-restore">
       <div>
         <h4 id="pitr-restore" className="text-base font-medium text-title">{p.restoreTitle}</h4>
         <p className="font-desc text-xs text-description">{p.restoreNote}</p>
@@ -270,7 +273,7 @@ function RestoreProgress({ org, service, restore, onDone }: { org: string; servi
   }, [done, onDone])
   const step = restoreStep(r.status)
   return (
-    <section className="flex flex-col gap-3 rounded-lg border border-border-light p-4" aria-live="polite" data-testid="pitr-restore-progress">
+    <section className="flex flex-col gap-3 rounded-lg bg-fill-weak p-4" aria-live="polite" data-testid="pitr-restore-progress">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-base font-medium text-title">{p.restoreTo(fmtDateTime(lang, r.target_time))}</h4>
         {r.status === 'succeeded' && (

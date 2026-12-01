@@ -28,7 +28,7 @@ import { ServicePauseCard } from '@/components/service-pause'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindSettings, kindFields, kindPatch } from '@/components/service-kind'
 import { Button } from '@/components/ui/button'
-import { Field, Input } from '@/components/ui/input'
+import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
 import { SettingsCard } from '@/components/settings-card'
@@ -143,6 +143,13 @@ function SettingsTab() {
     ...(canWrite ? (['danger'] as const) : []),
   ]
   const tab: ServiceSettingsTab = search.tab && tabs.includes(search.tab) ? search.tab : 'general'
+  // Independent query-heavy cards mount lazily on first visit to their tab, then stay mounted so
+  // unsaved edits survive tab switches without firing 7+ hidden-tab API requests on initial open.
+  const [visitedTabs, setVisitedTabs] = React.useState<ReadonlySet<ServiceSettingsTab>>(() => new Set([tab]))
+  React.useEffect(() => {
+    setVisitedTabs((prev) => (prev.has(tab) ? prev : new Set(prev).add(tab)))
+  }, [tab])
+  const tabMounted = (t: ServiceSettingsTab) => tab === t || visitedTabs.has(t)
   const [confirm, setConfirm] = React.useState('')
   // Runs once the section it belongs to is shown (focusing or reporting on a hidden field fails).
   const pendingReveal = React.useRef<(() => void) | null>(null)
@@ -372,21 +379,21 @@ function SettingsTab() {
                 <>
                   <div className="sm:col-span-2">{text('image', t.wizard.image, undefined, (x) => (!RE.image.test(x.trim()) ? t.wizard.imageInvalid : undefined))}</div>
                   <form.Field name="registryCredential">{(f) => <Field label={t.remoteBuild.credential}>
-                    <select aria-label={t.remoteBuild.credential} className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
+                    <NativeSelect aria-label={t.remoteBuild.credential} disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
                       <option value="">{t.remoteBuild.none}</option>
                       {f.state.value && !credentials.data?.items.some(c => c.id === f.state.value) && <option value={f.state.value}>{f.state.value}</option>}
                       {credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}
-                    </select>
+                    </NativeSelect>
                   </Field>}</form.Field>
                 </>
               ) : null}
               {isDb && svc.source.database_kind === 'postgres' && (
                 <form.Field name="databasePoolMode">{(f) => (
                   <Field label={t.db.poolMode} hint={t.db.poolModeHint} htmlFor="s-database-pool-mode">
-                    <select id="s-database-pool-mode" className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={!canWrite} value={f.state.value} onChange={(e) => f.handleChange(e.target.value as 'transaction' | 'session')}>
+                    <NativeSelect id="s-database-pool-mode" disabled={!canWrite} value={f.state.value} onChange={(e) => f.handleChange(e.target.value as 'transaction' | 'session')}>
                       <option value="transaction">{t.db.poolTransaction}</option>
                       <option value="session">{t.db.poolSession}</option>
-                    </select>
+                    </NativeSelect>
                   </Field>
                 )}</form.Field>
               )}
@@ -405,7 +412,7 @@ function SettingsTab() {
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="deploy" current={tab}>
-        {svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
+        {tabMounted('deploy') && svc.source.type === 'git' && <BuildSettings key={svc.id + JSON.stringify(svc.build) + svc.production_deploy} org={org} svc={svc} />}
         {sectionForm('deploy', (
           <SettingsCard icon={<Rocket />} title={t.settings.deployCard} description={t.settings.deployCardHint}>
             <div className="flex flex-col gap-6">
@@ -463,7 +470,7 @@ function SettingsTab() {
           </SettingsCard>
         ))}
         {linkRow('/o/$org/services/$service/variables', <SlidersHorizontal />, t.settings.variablesLink, t.settings.variablesOpen)}
-        {!isDb && <ServiceDeployHooks org={org} svc={svc} canWrite={canWrite} />}
+        {tabMounted('deploy') && !isDb && <ServiceDeployHooks org={org} svc={svc} canWrite={canWrite} />}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="networking" current={tab}>
@@ -482,9 +489,9 @@ function SettingsTab() {
           </SettingsCard>
         ))}
         {!isDb && linkRow('/o/$org/services/$service/domains', <Globe />, t.settings.domainsLink, t.settings.domainsOpen)}
-        {svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
-        {svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
-        {svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
+        {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
+        {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
+        {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="resources" current={tab}>
@@ -525,20 +532,20 @@ function SettingsTab() {
             </div>
           </SettingsCard>
         ))}
-        {svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
-        <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />
-        {me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+        {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
+        {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
+        {tabMounted('resources') && me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
       </ServiceSettingsPanel>
 
       {showOtel && (
         <ServiceSettingsPanel tab="otel" current={tab}>
-          <ServiceOTelSettings org={org} svc={svc} env={env} canWrite={canWrite} />
+          {tabMounted('otel') && <ServiceOTelSettings org={org} svc={svc} env={env} canWrite={canWrite} />}
         </ServiceSettingsPanel>
       )}
 
       {canWrite && (
         <ServiceSettingsPanel tab="danger" current={tab}>
-          <ServicePauseCard org={org} svc={svc} />
+          {tabMounted('danger') && <ServicePauseCard org={org} svc={svc} />}
           <SettingsCard
             danger
             icon={<Trash2 />}
@@ -554,7 +561,7 @@ function SettingsTab() {
             }
           >
             {!svc.owner_service_id && <div className="flex flex-col gap-3">
-              <ServiceDeleteImpact org={org} svc={svc} envs={envs} />
+              {tabMounted('danger') && <ServiceDeleteImpact org={org} svc={svc} envs={envs} />}
               <p className="font-desc text-xs text-description">{t.deleteImpact.offline}</p>
               <Input
                 placeholder={t.common.typeToConfirm(svc.name)}

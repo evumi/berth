@@ -17,7 +17,7 @@ import { can, toastError, useOrgRole } from './shell'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Skeleton, toast } from './ui/feedback'
-import { Checkbox, Field, Input } from './ui/input'
+import { Checkbox, Field, Input, Textarea } from './ui/input'
 
 interface FormState {
   mode: OTelMode
@@ -360,14 +360,14 @@ export function ServiceOTelSettings({
                   <div className="mt-3 space-y-2">
                     <p className="font-mono text-xs text-description">{t.browserRumEndpoint}</p>
                     <Field label={t.browserOrigins} hint={t.browserOriginsHint} htmlFor={`${ids}-rum-origins`}>
-                      <textarea
+                      <Textarea
                         id={`${ids}-rum-origins`}
                         rows={2}
                         disabled={!canWrite}
                         placeholder="https://docs.example.com"
                         value={form.browserOrigins}
                         onChange={(e) => set({ browserOrigins: e.target.value })}
-                        className="w-full rounded-lg border border-border bg-surface px-3 py-2 font-mono text-xs text-title placeholder:text-hint focus:border-primary focus:outline-none disabled:opacity-60"
+                        className="font-mono text-xs"
                       />
                     </Field>
                   </div>

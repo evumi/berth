@@ -243,6 +243,11 @@ func (o *orgStore) StatusIncidents(ctx context.Context, pageID string, limit int
 		}
 	}
 	sort.Slice(out, func(a, b int) bool {
+		aActive := out[a].Status != "resolved"
+		bActive := out[b].Status != "resolved"
+		if aActive != bActive {
+			return aActive
+		}
 		if !out[a].CreatedAt.Equal(out[b].CreatedAt) {
 			return out[a].CreatedAt.After(out[b].CreatedAt)
 		}

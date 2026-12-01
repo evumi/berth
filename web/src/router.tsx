@@ -32,7 +32,7 @@ export function getRouter() {
     mutationCache: new MutationCache({ onError: onAuthError }),
     defaultOptions: {
       queries: {
-        staleTime: 10_000,
+        staleTime: 30_000,
         refetchOnWindowFocus: false,
         retry: (count, err) => {
           if (err instanceof ApiError && err.status < 500) return false
@@ -49,6 +49,7 @@ export function getRouter() {
     context: { queryClient },
     scrollRestoration: true,
     defaultPreload: 'intent',
+    defaultPreloadDelay: 30,
     // A page without its own pendingComponent loads inside the shell (sidebar and header stay).
     // Without a default its pending state reached the org layout's full-page skeleton, which
     // replaced the whole shell and looked like a reload when switching pages.

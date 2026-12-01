@@ -16,8 +16,10 @@ import type {
   VolumeBackupManifest,
 } from '@/lib/types'
 import { useT } from '@/i18n'
+import { cn } from '@/lib/utils'
 import { toastError } from '@/components/shell'
 import { CopyButton, Mono } from '@/components/common'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Badge, StatusPill } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
@@ -57,12 +59,14 @@ export function VolumeBackupSettingsCard({
   environment,
   settings,
   canWrite,
+  embedded = false,
 }: {
   org: string
   service: string
   environment: string
   settings: ServiceBackupSettings
   canWrite: boolean
+  embedded?: boolean
 }) {
   const t = useT()
   const vs = t.backups.volumeSettings
@@ -90,42 +94,57 @@ export function VolumeBackupSettingsCard({
   return (
     <Card>
       <CardHeader
-        className="pt-5"
-        icon={<HardDrive />}
+        className={SEC_HEAD}
+        icon={embedded ? undefined : <HardDrive />}
         title={
-          <span className="inline-flex flex-wrap items-center gap-2">
-            {vs.title}
-            <Badge tone="neutral">{vs.generation(settings.volume_generation)}</Badge>
-          </span>
+          embedded ? undefined : (
+            <span className="inline-flex flex-wrap items-center gap-2">
+              {vs.title}
+              <Badge tone="neutral">{vs.generation(settings.volume_generation)}</Badge>
+            </span>
+          )
         }
         description={vs.subtitle}
+        actions={embedded ? <Badge tone="neutral">{vs.generation(settings.volume_generation)}</Badge> : undefined}
       />
-      <CardBody className="flex flex-col gap-4 pb-5 pt-4">
+      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-5')}>
         <div className="flex flex-col gap-2">
-          <span className="text-sm font-medium text-title">{vs.mode}</span>
+          <span className="text-base font-medium text-title">{vs.mode}</span>
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light p-3 hover:bg-fill-weak">
+            <label
+              className={cn(
+                'flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium p-3.5 transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                mode === 'online' && 'border-primary bg-fill-weak hover:border-primary',
+              )}
+            >
               <Radio
                 name="vol-consistency-mode"
+                className="mt-0.5"
                 checked={mode === 'online'}
                 disabled={!canWrite || save.isPending}
                 onChange={() => setMode('online')}
               />
               <span className="min-w-0">
-                <span className="block text-sm font-medium text-title">{vs.online}</span>
-                <span className="block font-desc text-xs text-description">{vs.onlineHint}</span>
+                <span className="block text-base font-medium text-title">{vs.online}</span>
+                <span className="mt-0.5 block font-desc text-xs text-description">{vs.onlineHint}</span>
               </span>
             </label>
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light p-3 hover:bg-fill-weak">
+            <label
+              className={cn(
+                'flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium p-3.5 transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                mode === 'quiesce' && 'border-primary bg-fill-weak hover:border-primary',
+              )}
+            >
               <Radio
                 name="vol-consistency-mode"
+                className="mt-0.5"
                 checked={mode === 'quiesce'}
                 disabled={!canWrite || save.isPending}
                 onChange={() => setMode('quiesce')}
               />
               <span className="min-w-0">
-                <span className="block text-sm font-medium text-title">{vs.quiesce}</span>
-                <span className="block font-desc text-xs text-description">{vs.quiesceHint}</span>
+                <span className="block text-base font-medium text-title">{vs.quiesce}</span>
+                <span className="mt-0.5 block font-desc text-xs text-description">{vs.quiesceHint}</span>
               </span>
             </label>
           </div>
@@ -150,11 +169,12 @@ export function VolumeBackupSettingsCard({
         </Field>
       </CardBody>
       {canWrite && (
-        <CardFooter className="min-h-14 justify-end gap-2 py-3">
+        <CardFooter className={cn(SEC_FOOT, 'justify-end gap-2')}>
           {dirty && (
             <Button
               type="button"
               size="sm"
+              variant="ghost"
               disabled={save.isPending}
               onClick={() => {
                 setMode(settings.consistency_mode || 'online')
@@ -276,16 +296,26 @@ export function BackupDownloadDialog({
           <div className="flex flex-col gap-2">
             <span className="text-sm font-medium text-title">{dl.format}</span>
             {isEncrypted && (
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light p-3 hover:bg-fill-weak">
-                <Radio name="dl-format" checked={format === 'decrypted'} onChange={() => setFormat('decrypted')} />
+              <label
+                className={cn(
+                  'flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium p-3 transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                  format === 'decrypted' && 'border-primary bg-fill-weak hover:border-primary',
+                )}
+              >
+                <Radio name="dl-format" className="mt-0.5" checked={format === 'decrypted'} onChange={() => setFormat('decrypted')} />
                 <span className="min-w-0">
                   <span className="block text-sm font-medium text-title">{dl.decrypted}</span>
                   <span className="block font-desc text-xs text-description">{dl.decryptedHint}</span>
                 </span>
               </label>
             )}
-            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light p-3 hover:bg-fill-weak">
-              <Radio name="dl-format" checked={format === 'raw'} onChange={() => setFormat('raw')} />
+            <label
+              className={cn(
+                'flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium p-3 transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                format === 'raw' && 'border-primary bg-fill-weak hover:border-primary',
+              )}
+            >
+              <Radio name="dl-format" className="mt-0.5" checked={format === 'raw'} onChange={() => setFormat('raw')} />
               <span className="min-w-0">
                 <span className="block text-sm font-medium text-title">{dl.raw}</span>
                 <span className="block font-desc text-xs text-description">{dl.rawHint}</span>
@@ -294,7 +324,7 @@ export function BackupDownloadDialog({
           </div>
 
           {offlineCmd && (
-            <div className="rounded-lg border border-border-light bg-surface-weak p-3">
+            <div className="rounded-lg bg-fill-weak p-3.5">
               <div className="mb-1 flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-title">{dl.offlineCommand}</span>
                 <CopyButton value={offlineCmd} />
@@ -368,6 +398,7 @@ export function DatabaseRestoreDialog({
   svc,
   backup,
   nodes,
+  onStarted,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
@@ -375,6 +406,7 @@ export function DatabaseRestoreDialog({
   svc: Service
   backup: Backup | null
   nodes: BackupNodeOption[]
+  onStarted?: (r: BackupRestore) => void
 }) {
   const t = useT()
   const dr = t.backups.dbRestore
@@ -413,6 +445,8 @@ export function DatabaseRestoreDialog({
     },
     onSuccess: (r) => {
       setStarted(r)
+      onStarted?.(r)
+      void qc.invalidateQueries({ queryKey: qk.backupRestores(org, svc.id, r.backup_id) })
       toast(dr.started)
     },
     onError: (e) => toastError(t, e),
@@ -500,6 +534,7 @@ export function VolumeRestoreDialog({
   svc,
   backup,
   nodes,
+  onStarted,
 }: {
   open: boolean
   onOpenChange: (v: boolean) => void
@@ -507,6 +542,7 @@ export function VolumeRestoreDialog({
   svc: Service
   backup: Backup | null
   nodes: BackupNodeOption[]
+  onStarted?: (r: BackupRestore) => void
 }) {
   const t = useT()
   const vr = t.backups.volumeRestore
@@ -547,6 +583,8 @@ export function VolumeRestoreDialog({
     },
     onSuccess: (r) => {
       setStarted(r)
+      onStarted?.(r)
+      void qc.invalidateQueries({ queryKey: qk.backupRestores(org, svc.id, r.backup_id) })
       toast(vr.started)
     },
     onError: (e) => toastError(t, e),
@@ -594,15 +632,25 @@ export function VolumeRestoreDialog({
             <>
               <div className="flex flex-col gap-2">
                 <span className="text-sm font-medium text-title">{vr.mode}</span>
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light p-3 hover:bg-fill-weak">
-                  <Radio name="vol-rst-mode" checked={mode === 'in_place'} onChange={() => setMode('in_place')} />
+                <label
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium p-3 transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                    mode === 'in_place' && 'border-primary bg-fill-weak hover:border-primary',
+                  )}
+                >
+                  <Radio name="vol-rst-mode" className="mt-0.5" checked={mode === 'in_place'} onChange={() => setMode('in_place')} />
                   <span className="min-w-0">
                     <span className="block text-sm font-medium text-title">{vr.inPlace}</span>
                     <span className="block font-desc text-xs text-description">{vr.inPlaceHint}</span>
                   </span>
                 </label>
-                <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light p-3 hover:bg-fill-weak">
-                  <Radio name="vol-rst-mode" checked={mode === 'clone'} onChange={() => setMode('clone')} />
+                <label
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium p-3 transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                    mode === 'clone' && 'border-primary bg-fill-weak hover:border-primary',
+                  )}
+                >
+                  <Radio name="vol-rst-mode" className="mt-0.5" checked={mode === 'clone'} onChange={() => setMode('clone')} />
                   <span className="min-w-0">
                     <span className="block text-sm font-medium text-title">{vr.clone}</span>
                     <span className="block font-desc text-xs text-description">{vr.cloneHint}</span>

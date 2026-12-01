@@ -8,14 +8,13 @@ import type { MachineToken, MachineTokenCreated, MachineTokenRole } from '@/lib/
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { MACHINE_TOKEN_SCOPES, useCIText } from '@/i18n/ci'
 import { can, toastError, useOrgRole } from '@/components/shell'
-import { CopyButton, ErrorState, Mono } from '@/components/common'
+import { CopyButton, ErrorState, Mono, PageActions } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { Badge, Chip } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, Input } from '@/components/ui/input'
+import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/settings/machine-tokens')({
@@ -57,89 +56,83 @@ function MachineTokensPage() {
   if (!isOwner) {
     return <Callout>{ci.ownerOnly}</Callout>
   }
-  if (tokens.isPending) return <SettingsSkeleton variant="list" />
+  if (tokens.isPending) return <SettingsSkeleton variant="list" titled={false} />
   if (tokens.isError) return <ErrorState error={tokens.error} onRetry={() => tokens.refetch()} />
 
   const list = tokens.data.items
   const now = Date.now()
+  const add = (
+    <Button variant="primary" onClick={() => setCreating(true)}>
+      <Plus />
+      {ci.create}
+    </Button>
+  )
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <p className="max-w-2xl font-desc text-sm text-description">{ci.description}</p>
-        <Button variant="primary" onClick={() => setCreating(true)}>
-          <Plus />
-          {ci.create}
-        </Button>
-      </div>
+    <section className="flex min-w-0 flex-col gap-4">
+      {/* The settings layout's page header carries the title and description. */}
+      {list.length > 0 && <PageActions>{add}</PageActions>}
 
       {list.length === 0 ? (
         <EmptyState
           icon={KeyRound}
           title={ci.empty}
           body={ci.emptyHint}
-          action={
-            <Button variant="primary" onClick={() => setCreating(true)}>
-              <Plus />
-              {ci.create}
-            </Button>
-          }
+          action={add}
         />
       ) : (
-        <Card>
-          <ul className="divide-y divide-border-light">
-            {list.map((tok) => {
-              const isRevoked = !!tok.revoked_at
-              const isExpired = !isRevoked && Date.parse(tok.expires_at) <= now
-              return (
-                <li key={tok.id} className="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-medium text-title">{tok.name}</span>
-                      <Badge tone={isRevoked ? 'neutral' : isExpired ? 'warn' : 'ok'}>
-                        {isRevoked ? ci.statusRevoked : isExpired ? ci.statusExpired : ci.statusActive}
-                      </Badge>
-                      <Badge tone="outline">{tok.role}</Badge>
-                      <Chip>{tok.project_id ? tok.project_name || tok.project_id : ci.orgWide}</Chip>
-                      <Mono className="text-xs text-description">bmt_…{tok.token_last4}</Mono>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {tok.scopes.map((sc) => (
-                        <Chip key={sc} mono>
-                          {sc}
-                        </Chip>
-                      ))}
-                      {tok.allow_cidrs.map((cidr) => (
-                        <Chip key={cidr} mono dashed>
-                          {cidr}
-                        </Chip>
-                      ))}
-                    </div>
-                    <div className="flex flex-wrap gap-x-4 gap-y-1 font-desc text-xs text-description">
-                      <span>
-                        {ci.expires}: {fmtDateTime(lang, tok.expires_at)}
-                      </span>
-                      <span>
-                        {ci.lastUsed}: {tok.last_used_at ? relTime(lang, tok.last_used_at) : ci.neverUsed}
-                      </span>
-                      {tok.created_by_email && (
-                        <span>
-                          {ci.createdBy}: {tok.created_by_email}
-                        </span>
-                      )}
-                    </div>
+        <ul className="flex min-w-0 flex-col divide-y divide-border-light">
+          {list.map((tok) => {
+            const isRevoked = !!tok.revoked_at
+            const isExpired = !isRevoked && Date.parse(tok.expires_at) <= now
+            return (
+              <li key={tok.id} className="flex flex-wrap items-start justify-between gap-4 py-4 first:pt-0 last:pb-0">
+                <div className="min-w-0 flex-1 space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-title">{tok.name}</span>
+                    <Badge tone={isRevoked ? 'neutral' : isExpired ? 'warn' : 'ok'}>
+                      {isRevoked ? ci.statusRevoked : isExpired ? ci.statusExpired : ci.statusActive}
+                    </Badge>
+                    <Badge tone="outline">{tok.role}</Badge>
+                    <Chip>{tok.project_id ? tok.project_name || tok.project_id : ci.orgWide}</Chip>
+                    <Mono className="text-xs text-description">bmt_…{tok.token_last4}</Mono>
                   </div>
-                  {!isRevoked && (
-                    <Button size="sm" variant="ghost" onClick={() => setRevoking(tok)}>
-                      <Trash2 />
-                      {ci.revoke}
-                    </Button>
-                  )}
-                </li>
-              )
-            })}
-          </ul>
-        </Card>
+                  <div className="flex flex-wrap gap-1.5">
+                    {tok.scopes.map((sc) => (
+                      <Chip key={sc} mono>
+                        {sc}
+                      </Chip>
+                    ))}
+                    {tok.allow_cidrs.map((cidr) => (
+                      <Chip key={cidr} mono dashed>
+                        {cidr}
+                      </Chip>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 font-desc text-xs text-description">
+                    <span>
+                      {ci.expires}: {fmtDateTime(lang, tok.expires_at)}
+                    </span>
+                    <span>
+                      {ci.lastUsed}: {tok.last_used_at ? relTime(lang, tok.last_used_at) : ci.neverUsed}
+                    </span>
+                    {tok.created_by_email && (
+                      <span>
+                        {ci.createdBy}: {tok.created_by_email}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {!isRevoked && (
+                  <Button size="sm" variant="danger-ghost" onClick={() => setRevoking(tok)}>
+                    <Trash2 />
+                    {ci.revoke}
+                  </Button>
+                )}
+              </li>
+            )
+          })}
+        </ul>
       )}
 
       {creating && (
@@ -204,7 +197,7 @@ function MachineTokensPage() {
           onConfirm={() => revoke.mutate(revoking.id)}
         />
       )}
-    </div>
+    </section>
   )
 }
 
@@ -285,24 +278,22 @@ function CreateMachineTokenDialog({
           </Field>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label={ci.role} htmlFor="mt-role">
-              <select
+              <NativeSelect
                 id="mt-role"
-                className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm"
                 value={role}
                 onChange={(e) => setRole(e.target.value as MachineTokenRole)}
               >
                 <option value="member">{ci.roleMember}</option>
                 <option value="viewer">{ci.roleViewer}</option>
-              </select>
+              </NativeSelect>
             </Field>
             <Field label={ci.expiresInDays} htmlFor="mt-days" hint={ci.expiresHint}>
               <Input id="mt-days" type="number" min={1} max={365} required value={expiresDays} onChange={(e) => setExpiresDays(e.target.value)} />
             </Field>
           </div>
           <Field label={ci.project} htmlFor="mt-proj">
-            <select
+            <NativeSelect
               id="mt-proj"
-              className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm"
               value={projectId}
               onChange={(e) => setProjectId(e.target.value)}
             >
@@ -312,13 +303,13 @@ function CreateMachineTokenDialog({
                   {p.name}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </Field>
           <Field label={ci.scopes} hint={ci.scopesHint}>
-            <div className="grid grid-cols-2 gap-2 rounded-lg border border-border-light bg-fill-weak p-3">
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-fill-weak p-2.5">
               {MACHINE_TOKEN_SCOPES.map((sc) => (
-                <label key={sc} className="flex items-center gap-2 font-mono text-xs text-body">
-                  <input type="checkbox" checked={scopes.includes(sc)} onChange={() => toggleScope(sc)} />
+                <label key={sc} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 py-1 font-mono text-xs text-body hover:bg-fill">
+                  <Checkbox checked={scopes.includes(sc)} onChange={() => toggleScope(sc)} />
                   <span>{sc}</span>
                 </label>
               ))}

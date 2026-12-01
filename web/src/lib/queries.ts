@@ -157,16 +157,16 @@ export const q = {
   org: (org: string) => queryOptions({ queryKey: qk.org(org), queryFn: () => api.org(org) }),
   quota: (org: string) => queryOptions({ queryKey: qk.quota(org), queryFn: () => api.quota(org), refetchInterval: 15_000 }),
   members: (org: string) => queryOptions({ queryKey: qk.members(org), queryFn: () => api.members(org) }),
-  projects: (org: string) => queryOptions({ queryKey: qk.projects(org), queryFn: () => api.projects(org) }),
+  projects: (org: string) => queryOptions({ queryKey: qk.projects(org), queryFn: () => api.projects(org), staleTime: 60_000 }),
   project: (org: string, p: string) =>
-    queryOptions({ queryKey: qk.project(org, p), queryFn: () => api.project(org, p) }),
+    queryOptions({ queryKey: qk.project(org, p), queryFn: () => api.project(org, p), staleTime: 60_000 }),
   environments: (org: string, p: string) =>
     queryOptions({ queryKey: qk.environments(org, p), queryFn: () => api.environments(org, p), refetchInterval: 15_000 }),
   // Faster while a deployment runs, so preview readiness follows it without a reload.
   services: (org: string, p: string) =>
     queryOptions({ queryKey: qk.services(org, p), queryFn: () => api.services(org, p), refetchInterval: (query) => (servicesBusy(query.state.data?.items) ? 3_000 : 15_000) }),
   service: (org: string, s: string) =>
-    queryOptions({ queryKey: qk.service(org, s), queryFn: () => api.service(org, s) }),
+    queryOptions({ queryKey: qk.service(org, s), queryFn: () => api.service(org, s), staleTime: 60_000 }),
   instances: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.instances(org, s, env), queryFn: () => api.instances(org, s, env), refetchInterval: 15_000 }),
   databaseMembers: (org: string, s: string, env: string) =>
@@ -227,6 +227,7 @@ export const q = {
     queryOptions({
       queryKey: qk.capabilities(org, p),
       queryFn: () => api.capabilities(org, p),
+      staleTime: 60_000,
       retry: false,
       // Also while a regional cell is being created: stops once every cell has settled.
       refetchInterval: (query) => (valkeyBusy(query.state.data) || cellsBusy(query.state.data?.valkey) ? 2_000 : false),

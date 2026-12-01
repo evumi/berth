@@ -6,7 +6,7 @@ import { StatusPagesPanel } from '@/components/status-pages'
 import { PageHeader } from '@/components/common'
 import { can, useOrgRole } from '@/components/shell'
 import { Button } from '@/components/ui/button'
-import { tabCls, tabListCls } from '@/components/ui/tabs'
+import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 import { useT } from '@/i18n'
 import { useStatusPageText } from '@/i18n/status-pages'
 
@@ -25,6 +25,7 @@ function UptimePage() {
   const { org } = Route.useParams()
   const { tab } = Route.useSearch()
   const active: UptimeTab = tab === 'status-pages' ? 'status-pages' : 'monitors'
+  const navRef = useActiveTabScroll(active)
   const canWrite = can(useOrgRole(org), 'member')
   const [addingMonitor, setAddingMonitor] = React.useState(false)
   const [creatingPage, setCreatingPage] = React.useState(false)
@@ -46,7 +47,7 @@ function UptimePage() {
           )
         }
       />
-      <nav aria-label={t.uptime.title} className={tabListCls}>
+      <nav ref={navRef} aria-label={t.uptime.title} className={tabListCls}>
         <Link
           to="/o/$org/uptime"
           params={{ org }}

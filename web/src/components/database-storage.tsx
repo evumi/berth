@@ -5,10 +5,11 @@ import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { parseVolumeSize, usagePercent } from '@/lib/db-options'
 import type { DatabaseStorage, VolumeUsageState } from '@/lib/types'
-import { fmtBytes } from '@/lib/utils'
+import { cn, fmtBytes } from '@/lib/utils'
 import { fmtDateTime, useLang, useT } from '@/i18n'
 import { toastError } from '@/components/shell'
 import { Mono } from '@/components/common'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
@@ -18,7 +19,7 @@ import { Callout, toast } from '@/components/ui/feedback'
 const stateTone: Record<VolumeUsageState, 'ok' | 'warn' | 'danger' | 'neutral'> = { ok: 'ok', warning: 'warn', over: 'danger', unknown: 'neutral' }
 
 /** Where a database keeps its data (named volumes per member), the size threshold and usage. */
-export function DatabaseStorageCard({ org, service, environment, canWrite }: { org: string; service: string; environment: string; canWrite: boolean }) {
+export function DatabaseStorageCard({ org, service, environment, canWrite, className }: { org: string; service: string; environment: string; canWrite: boolean; className?: string }) {
   const t = useT()
   const lang = useLang()
   const d = t.dbOptions
@@ -40,15 +41,15 @@ export function DatabaseStorageCard({ org, service, environment, canWrite }: { o
   const min = Math.max(1, v.size_gb + 1)
   const next = parseVolumeSize(size, min, 16384)
   return (
-    <Card data-testid="database-storage">
+    <Card className={className} data-testid="database-storage">
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         icon={<HardDrive />}
         title={d.storageTitle}
         description={d.cardSubtitle}
         actions={<Badge tone="outline">{d.notEnforced}</Badge>}
       />
-      <div className="flex flex-col gap-4 pb-5 pt-4">
+      <div className={cn(SEC_BODY, 'flex flex-col gap-4')}>
         <p className="font-desc text-sm text-description">{d.persistentBody(v.mount_path)}</p>
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <span className="text-description">{d.threshold}:</span>
@@ -57,11 +58,11 @@ export function DatabaseStorageCard({ org, service, environment, canWrite }: { o
         {v.volumes.length === 0 ? (
           <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{d.noVolumes}</p>
         ) : (
-          <ul className="flex flex-col divide-y divide-border-light rounded-lg border border-border-light">
+          <ul className="flex flex-col divide-y divide-border-light border-t border-border-light">
             {v.volumes.map((vol) => {
               const pct = usagePercent(vol.used_bytes, v.size_gb)
               return (
-                <li key={vol.volume} className="flex flex-col gap-1.5 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <li key={vol.volume} className="flex flex-col gap-1.5 py-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-base text-title">
                       {d.member(vol.member)}

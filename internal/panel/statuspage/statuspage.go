@@ -984,24 +984,36 @@ func (m *Manager) Public(ctx context.Context, slug string) (*CachedPublic, error
 		groups[idx].Items = append(groups[idx].Items, pi)
 	}
 
-	// Load active + recent resolved incidents (last 30 days, up to 30).
-	rawIncs, err := os.StatusIncidents(ctx, p.ID, MaxIncidentsOnPublic*2)
+	// Load active + recent resolved incidents. The store orders unresolved incidents first, so
+	// ongoing outages are never displaced by newer resolved history or omitted from overall status.
+	rawIncs, err := os.StatusIncidents(ctx, p.ID, 200)
 	if err != nil {
 		return nil, err
 	}
 	incCutoff := now.AddDate(0, 0, -PublicIncidentDays)
-	pubIncs := []PublicIncident{}
+	var activeIncs, resolvedIncs []store.StatusIncident
 	maxIncidentImpact := ""
 	for _, inc := range rawIncs {
-		if inc.Status == "resolved" && !inc.ResolvedAt.IsZero() && inc.ResolvedAt.Before(incCutoff) {
-			continue
-		}
-		if len(pubIncs) >= MaxIncidentsOnPublic {
-			break
-		}
 		if inc.Status != "resolved" {
 			maxIncidentImpact = higherImpact(maxIncidentImpact, inc.Impact)
+			activeIncs = append(activeIncs, inc)
+			continue
 		}
+		if !inc.ResolvedAt.IsZero() && inc.ResolvedAt.Before(incCutoff) {
+			continue
+		}
+		resolvedIncs = append(resolvedIncs, inc)
+	}
+	selected := make([]store.StatusIncident, 0, max(MaxIncidentsOnPublic, len(activeIncs)))
+	selected = append(selected, activeIncs...)
+	if rem := MaxIncidentsOnPublic - len(selected); rem > 0 {
+		if len(resolvedIncs) > rem {
+			resolvedIncs = resolvedIncs[:rem]
+		}
+		selected = append(selected, resolvedIncs...)
+	}
+	pubIncs := make([]PublicIncident, 0, len(selected))
+	for _, inc := range selected {
 		upds, err := os.StatusIncidentUpdates(ctx, inc.ID)
 		if err != nil {
 			return nil, err

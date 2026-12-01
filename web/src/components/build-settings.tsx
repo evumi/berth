@@ -7,7 +7,7 @@ import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from './shell'
 import { BuildIntegrationChecklist } from './build-integration'
 import { Button } from './ui/button'
-import { Field, Input } from './ui/input'
+import { Checkbox, Field, Input, NativeSelect } from './ui/input'
 import { Callout, toast } from './ui/feedback'
 
 export function BuildSettings({ org, svc }: { org: string; svc: Service }) {
@@ -36,20 +36,19 @@ export function BuildSettings({ org, svc }: { org: string; svc: Service }) {
     onSuccess: (s) => { qc.setQueryData(qk.service(org, svc.id), s); void qc.invalidateQueries({ queryKey: qk.production(org, svc.id) }); void qc.invalidateQueries({ queryKey: qk.buildIntegration(org, svc.id) }); void qc.invalidateQueries({ queryKey: qk.buildWorkflow(org, svc.id) }); toast(t.settings.saveOk) },
     onError: (e) => toastError(t, e),
   })
-  const selectClass = 'h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50'
   return <section className="flex flex-col gap-5 rounded-lg bg-surface-medium p-5 shadow-xs sm:p-6">
     <h2 className="text-2xl font-medium text-title">{b.title}</h2>
-    <Field label={b.production}><select className={selectClass} aria-label={b.production} disabled={!member} value={mode} onChange={e => setMode(e.target.value as 'auto' | 'manual')}><option value="auto">{b.auto}</option><option value="manual">{b.manual}</option></select></Field>
-    <Field label={b.executor}><select className={selectClass} aria-label={b.executor} disabled={!owner} value={executor} onChange={e => setExecutor(e.target.value as Build['executor'])}><option value="berth">{b.berth}</option><option value="github_actions">{b.actions}</option></select></Field>
+    <Field label={b.production}><NativeSelect aria-label={b.production} disabled={!member} value={mode} onChange={e => setMode(e.target.value as 'auto' | 'manual')}><option value="auto">{b.auto}</option><option value="manual">{b.manual}</option></NativeSelect></Field>
+    <Field label={b.executor}><NativeSelect aria-label={b.executor} disabled={!owner} value={executor} onChange={e => setExecutor(e.target.value as Build['executor'])}><option value="berth">{b.berth}</option><option value="github_actions">{b.actions}</option></NativeSelect></Field>
     {!owner && <Callout>{b.owner}</Callout>}
     {executor === 'github_actions' && <div className="grid gap-5 sm:grid-cols-2">
       <Field label={b.workflow}><Input aria-label={b.workflow} disabled={!owner} value={workflow} onChange={e => setWorkflow(e.target.value)} /></Field>
       <Field label={b.image}><Input aria-label={b.image} disabled={!owner} value={image} onChange={e => setImage(e.target.value)} /></Field>
       <Field label={b.labels}><Input aria-label={b.labels} disabled={!owner} value={labels} onChange={e => setLabels(e.target.value)} /></Field>
       <Field label={b.group}><Input aria-label={b.group} disabled={!owner} value={group} onChange={e => setGroup(e.target.value)} /></Field>
-      <Field label={b.credential}><select className={selectClass} aria-label={b.credential} disabled={!owner || credentials.isError} value={credential} onChange={e => setCredential(e.target.value)}><option value="">{b.none}</option>{credential && !credentials.data?.items.some(c => c.id === credential) && <option value={credential}>{credential}</option>}{credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}</select></Field>
+      <Field label={b.credential}><NativeSelect aria-label={b.credential} disabled={!owner || credentials.isError} value={credential} onChange={e => setCredential(e.target.value)}><option value="">{b.none}</option>{credential && !credentials.data?.items.some(c => c.id === credential) && <option value={credential}>{credential}</option>}{credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}</NativeSelect></Field>
       <Field label={b.timeout}><Input aria-label={b.timeout} type="number" min={5} max={360} disabled={!owner} value={timeout} onChange={e => setTimeout(Number(e.target.value))} /></Field>
-      <label className="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" disabled={!owner} checked={fork} onChange={e => setFork(e.target.checked)} />{b.fork}</label>
+      <label className="flex cursor-pointer items-center gap-2.5 text-sm text-body sm:col-span-2"><Checkbox disabled={!owner} checked={fork} onChange={e => setFork(e.target.checked)} />{b.fork}</label>
       {fork && <div className="sm:col-span-2"><Callout tone="warn">{b.forkHint}</Callout></div>}
     </div>}
     {owner && executor === 'github_actions' && <BuildIntegrationChecklist org={org} service={svc.id} />}

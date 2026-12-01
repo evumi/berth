@@ -13,7 +13,7 @@ import { SettingsCard } from '@/components/settings-card'
 import { Badge, Chip } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Field, Input } from '@/components/ui/input'
+import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
 
@@ -72,9 +72,9 @@ export function ServiceDeployHooks({ org, svc, canWrite }: { org: string; svc: S
         ) : items.length === 0 ? (
           <p className="font-desc text-sm text-description">{h.emptyHint}</p>
         ) : (
-          <ul className="divide-y divide-border-light rounded-lg border border-border-light bg-fill-weak">
+          <ul className="divide-y divide-border-light border-t border-border-light">
             {items.map((hk) => (
-              <li key={hk.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+              <li key={hk.id} className="flex flex-wrap items-center justify-between gap-3 py-3 last:pb-0">
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-title">{hk.name}</span>
@@ -90,7 +90,13 @@ export function ServiceDeployHooks({ org, svc, canWrite }: { org: string; svc: S
                   </div>
                 </div>
                 {canWrite && (
-                  <Button type="button" size="sm" variant="ghost" onClick={() => setDeleting(hk)}>
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="danger-ghost"
+                    aria-label={`${t.common.delete} ${hk.name}`}
+                    onClick={() => setDeleting(hk)}
+                  >
                     <Trash2 />
                   </Button>
                 )}
@@ -235,9 +241,8 @@ function CreateDeployHookDialog({
             <Input id="dh-name" required maxLength={64} placeholder={h.namePlaceholder} value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
           <Field label={h.mode} htmlFor="dh-mode">
-            <select
+            <NativeSelect
               id="dh-mode"
-              className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm"
               value={mode}
               onChange={(e) => {
                 const next = e.target.value as DeployHookMode
@@ -250,10 +255,10 @@ function CreateDeployHookDialog({
                   {h.modes[m]}
                 </option>
               ))}
-            </select>
+            </NativeSelect>
           </Field>
           {isGit && mode === 'rebuild' && (
-            <div className="flex items-start justify-between gap-4 rounded-lg border border-border-light bg-fill-weak px-3 py-2.5">
+            <div className="flex items-start justify-between gap-4 rounded-lg bg-fill-weak px-3.5 py-3">
               <div className="min-w-0">
                 <div className="text-sm font-medium text-title">{h.allowRefOverride}</div>
                 <p className="mt-0.5 font-desc text-xs text-description">{h.allowRefOverrideHint}</p>
