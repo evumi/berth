@@ -64,7 +64,7 @@ import { DataTable, TableSkeleton, columnHelper } from './ui/data-table'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from './ui/feedback'
 import { Checkbox, Field, Input, NativeSelect } from './ui/input'
-import { SwitchRow } from './project-settings'
+import { SEC_BODY, SEC_HEAD, SwitchRow } from './project-settings'
 import { CodeEditor } from './code-editor'
 import { CodeBlock } from './code-block'
 import { TabCount } from './ui/tabs'
@@ -100,11 +100,11 @@ function DataError({ error, onRetry }: { error: unknown; onRetry: () => void }) 
   const t = useT()
   if (error instanceof ApiError && error.code === 'unavailable')
     return (
-      <div className="p-3" data-testid="queue-unavailable">
+      <div className="py-3" data-testid="queue-unavailable">
         <Callout>{t.queues.unavailable}</Callout>
       </div>
     )
-  return <ErrorState error={error} onRetry={onRetry} className="m-3" />
+  return <ErrorState error={error} onRetry={onRetry} className="my-3" />
 }
 
 /** A service picker over the project's services that can take requests (no databases). */
@@ -161,7 +161,7 @@ function StatTiles({ items, loading, testId }: { items: { label: string; hint: s
   return (
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid={testId}>
       {items.map((x) => (
-        <Card key={x.label} className="flex min-w-0 flex-col gap-0.5 px-4 py-3">
+        <div key={x.label} className="flex min-w-0 flex-col gap-0.5 rounded-lg bg-fill-weak px-4 py-3">
           <span className="truncate text-sm font-medium text-subtitle">{x.label}</span>
           {loading ? (
             <Skeleton className="my-1.5 h-5 w-12" />
@@ -169,7 +169,7 @@ function StatTiles({ items, loading, testId }: { items: { label: string; hint: s
             <span className={cn('text-2xl font-medium tabular-nums', x.danger && (x.value ?? 0) > 0 ? 'text-danger-fg' : x.value === undefined ? 'text-helper' : 'text-title')}>{num(x.value)}</span>
           )}
           <span className="truncate font-desc text-xs text-description">{x.hint}</span>
-        </Card>
+        </div>
       ))}
     </div>
   )
@@ -233,7 +233,7 @@ export function QueueList({ ctx, onOpen }: { ctx: QueueCtx; onOpen: (name: strin
                   <Button size="icon-sm" variant="ghost" aria-label={`${t.queues.edit} ${c.row.original.name}`} title={t.queues.edit} onClick={() => setEditing(c.row.original)}>
                     <Pencil />
                   </Button>
-                  <Button size="icon-sm" variant="ghost" aria-label={`${t.common.delete} ${c.row.original.name}`} title={t.common.delete} onClick={() => setDeleting(c.row.original)}>
+                  <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.delete} ${c.row.original.name}`} title={t.common.delete} onClick={() => setDeleting(c.row.original)}>
                     <Trash2 />
                   </Button>
                 </div>
@@ -258,7 +258,7 @@ export function QueueList({ ctx, onOpen }: { ctx: QueueCtx; onOpen: (name: strin
           )}
         </div>
         {list.isError ? (
-          <ErrorState error={list.error} onRetry={() => list.refetch()} className="m-3" />
+          <ErrorState error={list.error} onRetry={() => list.refetch()} className="my-3" />
         ) : list.isPending ? (
           <TableSkeleton rows={3} />
         ) : items.length === 0 ? (
@@ -385,12 +385,22 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
             submit()
           }}
         >
-            <fieldset className="space-y-2">
-            <legend className="text-sm font-medium">{bindingLang === 'zh' ? '绑定服务' : 'Bound services'}</legend>
-            <p className="text-xs text-description">{bindingLang === 'zh' ? '向所选服务注入队列连接信息。Push 仅投递给下方消费服务；Pull 由多个服务竞争消费，不广播。' : 'Inject queue connection information into these services. Push uses one consumer below; pull consumers compete for messages, without broadcasting.'}</p>
-            {(bindable.data?.items ?? []).filter((s) => s.source.type !== 'database').map((s) => <label key={s.id} className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={f.binding_service_ids?.includes(s.id) ?? false} onChange={(event) => set('binding_service_ids', event.target.checked ? [...(f.binding_service_ids ?? []), s.id] : (f.binding_service_ids ?? []).filter((id) => id !== s.id))} />{s.name}
-            </label>)}
+          <fieldset className="flex flex-col gap-2">
+            <legend className="text-base font-medium text-title">{bindingLang === 'zh' ? '绑定服务' : 'Bound services'}</legend>
+            <p className="font-desc text-xs text-description">{bindingLang === 'zh' ? '向所选服务注入队列连接信息。Push 仅投递给下方消费服务；Pull 由多个服务竞争消费，不广播。' : 'Inject queue connection information into these services. Push uses one consumer below; pull consumers compete for messages, without broadcasting.'}</p>
+            {(bindable.data?.items ?? []).filter((s) => s.source.type !== 'database').length > 0 && (
+              <div className="grid gap-1 rounded-lg bg-fill-weak p-2 sm:grid-cols-2">
+                {(bindable.data?.items ?? []).filter((s) => s.source.type !== 'database').map((s) => (
+                  <label key={s.id} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-sm text-title transition-colors hover:bg-fill">
+                    <Checkbox
+                      checked={f.binding_service_ids?.includes(s.id) ?? false}
+                      onChange={(event) => set('binding_service_ids', event.target.checked ? [...(f.binding_service_ids ?? []), s.id] : (f.binding_service_ids ?? []).filter((id) => id !== s.id))}
+                    />
+                    <span className="min-w-0 truncate">{s.name}</span>
+                  </label>
+                ))}
+              </div>
+            )}
           </fieldset>
           {isNew && (
 
@@ -573,7 +583,7 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
               <Pencil />
               {t.queues.edit}
             </Button>
-            <Button variant="ghost" size="icon" aria-label={t.queues.remove.action} title={t.queues.remove.action} onClick={() => setDialog('delete')}>
+            <Button variant="danger-ghost" size="icon" aria-label={t.queues.remove.action} title={t.queues.remove.action} onClick={() => setDialog('delete')}>
               <Trash2 />
             </Button>
           </div>
@@ -595,7 +605,7 @@ export function QueueDetailView({ ctx, name, onBack }: { ctx: QueueCtx; name: st
         ]}
       />
       {!!qu?.cells?.length && <CellsList cells={qu.cells} current={region} />}
-      <div className="grid gap-3 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+      <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <SeriesCard qu={qu} />
         <SettingsCard qu={qu} />
       </div>
@@ -669,16 +679,16 @@ function SeriesCard({ qu }: { qu?: QueueDetail }) {
   const s = qu?.stats
   return (
     <Card data-testid="queue-chart" className="min-w-0">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 px-4 pb-1 pt-3.5">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 pb-2 pt-1">
         <span className="text-sm font-medium text-subtitle">{t.queues.detail.chartTitle}</span>
         {s && <span className="font-desc text-sm tabular-nums text-description">{t.queues.lastHour(s.delivered_1h, s.failed_1h)}</span>}
       </div>
       {!qu ? (
-        <Skeleton className="m-4 h-40 rounded-md" />
+        <Skeleton className="my-3 h-40 rounded-md" />
       ) : !has ? (
-        <p className="px-4 pb-10 pt-8 text-center font-desc text-sm text-description">{qu.stats ? t.queues.detail.noSeries : t.queues.unavailable}</p>
+        <p className="py-10 text-center font-desc text-sm text-description">{qu.stats ? t.queues.detail.noSeries : t.queues.unavailable}</p>
       ) : (
-        <div className="chart-host px-2 pb-3 sm:px-3" style={chartVars}>
+        <div className="chart-host pb-2" style={chartVars}>
           <Chart definition={definition} height={180} initialWidth={560} ariaLabel={t.queues.detail.chartTitle} />
         </div>
       )}
@@ -700,9 +710,9 @@ function SettingsCard({ qu }: { qu?: QueueDetail }) {
       ]
     : []
   return (
-    <Card className="min-w-0">
-      <div className="px-4 pb-1 pt-3.5 text-sm font-medium text-subtitle">{t.queues.detail.settings}</div>
-      <dl className="flex flex-col px-4 pb-3" data-testid="queue-settings">
+    <div className="min-w-0 rounded-lg bg-fill-weak px-4 py-3.5">
+      <div className="pb-1 text-sm font-medium text-subtitle">{t.queues.detail.settings}</div>
+      <dl className="flex flex-col" data-testid="queue-settings">
         {qu
           ? rows.map(([k, v]) => (
               <div key={k} className="flex items-baseline justify-between gap-3 border-b border-border-light py-2 last:border-0">
@@ -712,7 +722,7 @@ function SettingsCard({ qu }: { qu?: QueueDetail }) {
             ))
           : Array.from({ length: 6 }, (_, i) => <Skeleton key={i} className="my-2.5 h-4 w-full" />)}
       </dl>
-    </Card>
+    </div>
   )
 }
 
@@ -835,7 +845,7 @@ function Deliveries({ query, testId }: { query: ReturnType<typeof q.queueDeliver
               error: { className: 'max-w-0 w-1/3' },
             }}
           />
-          <div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-t border-border-light px-4 py-2">
+          <div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-t border-border-light py-2.5">
             <p className="font-desc text-xs text-description">{t.queues.deliveries.hint}</p>
             {items.length > SHORT && (
               <Button size="sm" variant="ghost" onClick={() => setAll((v) => !v)}>
@@ -926,16 +936,13 @@ function DeadList({
               id: 'select',
               header: () => (
                 <Checkbox
-                  type="checkbox"
                   aria-label={t.queues.dlq.selectAll}
                   checked={allOn}
                   onChange={(e) => setSelected(e.target.checked ? new Set(items.map((x) => x.id)) : new Set())}
-                  className="size-4 accent-primary"
                 />
               ),
               cell: (c) => (
                 <Checkbox
-                  type="checkbox"
                   aria-label={t.queues.dlq.select(c.row.original.key ?? c.row.original.id)}
                   checked={selected.has(c.row.original.id)}
                   onClick={(e) => e.stopPropagation()}
@@ -947,7 +954,6 @@ function DeadList({
                       return n
                     })
                   }
-                  className="size-4 accent-primary"
                 />
               ),
             }),
@@ -1029,12 +1035,12 @@ function DeadList({
   return (
     <Card data-testid={testId}>
       {canWrite && items.length > 0 && (
-        <div className="flex flex-wrap items-center justify-end gap-2 border-b border-border-light px-3 py-2.5">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-b border-border-light py-2.5">
           <Button size="sm" onClick={() => setConfirm({ op: 'replay', all: sel.length === 0 })}>
             <RotateCcw />
             {sel.length ? copy.replaySelected(sel.length) : t.queues.dlq.replayAll}
           </Button>
-          <Button size="sm" variant="ghost" className="text-danger-fg" onClick={() => setConfirm({ op: 'purge', all: sel.length === 0 })}>
+          <Button size="sm" variant="danger-ghost" onClick={() => setConfirm({ op: 'purge', all: sel.length === 0 })}>
             <Trash2 />
             {sel.length ? t.queues.dlq.purgeSelected(sel.length) : t.queues.dlq.purgeAll}
           </Button>
@@ -1064,7 +1070,7 @@ function DeadList({
             }}
           />
           {dlq.hasNextPage && (
-            <div className="flex justify-center border-t border-border-light px-4 py-2">
+            <div className="flex justify-center border-t border-border-light py-2.5">
               <Button size="sm" loading={dlq.isFetchingNextPage} onClick={() => dlq.fetchNextPage()}>
                 {t.queues.dlq.loadMore}
               </Button>
@@ -1336,7 +1342,7 @@ function TargetCard({ ctx, target, loading, health, onChanged }: { ctx: QueueCtx
     },
   })
   return (
-    <section aria-label={A.targetTitle} data-testid="alarm-target" className="@container flex min-w-0 flex-col gap-3 rounded-xl border border-border-light bg-fill-weak p-3 sm:px-4">
+    <section aria-label={A.targetTitle} data-testid="alarm-target" className="@container flex min-w-0 flex-col gap-3 rounded-lg bg-fill-weak px-4 py-3">
       <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
         <div className="flex min-w-0 flex-1 basis-full items-center gap-2.5 @3xl:basis-auto" title={A.targetHint}>
           <Target aria-hidden className="size-4 shrink-0 text-description" />
@@ -1353,7 +1359,7 @@ function TargetCard({ ctx, target, loading, health, onChanged }: { ctx: QueueCtx
         {ctx.canWrite && !loading && (target ? (
           <div className="ml-auto flex shrink-0 items-center gap-1">
             <Button size="sm" variant="ghost" onClick={() => setEditing(true)}><Pencil />{A.editTarget}</Button>
-            <Button size="sm" variant="ghost" onClick={() => setRemoving(true)}>{A.removeTarget}</Button>
+            <Button size="sm" variant="danger-ghost" onClick={() => setRemoving(true)}>{A.removeTarget}</Button>
           </div>
         ) : (
           <Button size="sm" variant="primary" onClick={() => setEditing(true)}><Plus />{A.setTarget}</Button>
@@ -1505,7 +1511,7 @@ function PendingAlarms({
               id: 'cancel',
               header: () => <span className="sr-only">{A.cancel}</span>,
               cell: (c) => (
-                <Button size="icon-sm" variant="ghost" aria-label={A.cancelLabel(c.row.original.key)} title={A.cancel} onClick={() => setCancelling(c.row.original.key)}>
+                <Button size="icon-sm" variant="danger-ghost" aria-label={A.cancelLabel(c.row.original.key)} title={A.cancel} onClick={() => setCancelling(c.row.original.key)}>
                   <X />
                 </Button>
               ),
@@ -1518,7 +1524,7 @@ function PendingAlarms({
   return (
     <Card data-testid="alarm-pending">
       {unavailable ? (
-        <div className="p-3">
+        <div className="py-3">
           <Callout>{t.queues.unavailable}</Callout>
         </div>
       ) : loading ? (
@@ -1534,7 +1540,7 @@ function PendingAlarms({
             meta={{ key: { className: 'max-w-0 w-1/2' }, scheduled_time: { className: 'w-0' }, id: { hideOnMobile: true }, cancel: { className: 'w-0' } }}
           />
           {more && (
-            <div className="flex justify-center border-t border-border-light px-4 py-2">
+            <div className="flex justify-center border-t border-border-light py-2.5">
               <Button size="sm" loading={more.loading} onClick={more.load}>
                 {A.loadMore}
               </Button>
@@ -1634,7 +1640,7 @@ function SignatureNote() {
 function Semantics({ points }: { points: readonly string[] }) {
   const t = useT()
   return (
-    <section aria-label={t.queues.semantics.title} className="rounded-lg border border-border-light bg-fill-weak p-3.5" data-testid="queue-semantics">
+    <section aria-label={t.queues.semantics.title} className="rounded-lg bg-fill-weak p-3.5" data-testid="queue-semantics">
       <h4 className="text-base font-medium text-title">{t.queues.semantics.title}</h4>
       <ul className="mt-1.5 flex list-disc flex-col gap-1 pl-5 font-desc text-sm text-subtitle marker:text-helper">
         {points.map((p) => (
@@ -1657,8 +1663,8 @@ export function QueueUsage({ queue, mode, path }: { queue: string; mode?: QueueM
   const cur = (topics.some((x) => x.value === topic) ? topic : 'publish') as keyof typeof all
   return (
     <Card data-testid="queue-usage">
-      <CardHeader icon={<Send />} title={t.queues.usage.title} description={t.queues.usage.body} />
-      <CardBody className="flex flex-col gap-3">
+      <CardHeader className={SEC_HEAD} icon={<Send />} title={t.queues.usage.title} description={t.queues.usage.body} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <Vars />
         <SnippetBox topics={topics} value={cur} onTopic={setTopic} snippets={all[cur]} />
         {cur === 'consume' && <SignatureNote />}
@@ -1679,10 +1685,10 @@ export function CloudflareUsage({ org, project, queue }: { org: string; project:
   const base = `${origin}/client/v4`
   return (
     <Card data-testid="queue-cf-usage">
-      <CardHeader icon={<Cloud />} title={C.title} description={C.body} />
-      <CardBody className="flex flex-col gap-3">
+      <CardHeader className={SEC_HEAD} icon={<Cloud />} title={C.title} description={C.body} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <div className="grid gap-3 sm:grid-cols-2">
-          <div className="rounded-lg border border-border-light bg-fill-weak p-3">
+          <div className="rounded-lg bg-fill-weak p-3.5">
             <div className="text-base font-medium text-title">{C.panel}</div>
             <p className="mt-1 font-desc text-sm text-description [overflow-wrap:anywhere]">{C.panelBody(base)}</p>
             <Button size="sm" variant="outline" className="mt-2" asChild>
@@ -1692,7 +1698,7 @@ export function CloudflareUsage({ org, project, queue }: { org: string; project:
               </Link>
             </Button>
           </div>
-          <div className="rounded-lg border border-border-light bg-fill-weak p-3">
+          <div className="rounded-lg bg-fill-weak p-3.5">
             <div className="text-base font-medium text-title">{C.local}</div>
             <p className="mt-1 font-desc text-sm text-description [overflow-wrap:anywhere]">{C.localBody}</p>
           </div>
@@ -1731,8 +1737,8 @@ export function AlarmUsage({ path }: { path?: string }) {
   const [topic, setTopic] = React.useState<'set' | 'receive'>('set')
   return (
     <Card data-testid="alarm-usage">
-      <CardHeader icon={<AlarmClock />} title={t.queues.usage.title} description={t.queues.usage.body} />
-      <CardBody className="flex flex-col gap-3">
+      <CardHeader className={SEC_HEAD} icon={<AlarmClock />} title={t.queues.usage.title} description={t.queues.usage.body} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <Vars />
         <SnippetBox
           topics={[

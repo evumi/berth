@@ -2,16 +2,15 @@ import * as React from 'react'
 import { ProjectWAFSettings } from '@/components/waf-settings'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { GitPullRequest } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { visibleEnvs } from '@/components/preview'
-import { PreviewCopyKeys, ProtectionCards, SEC_BODY, SEC_FOOT, SEC_HEAD, ShareLinksCard, SwitchRow, useProjectPatch } from '@/components/project-settings'
+import { PreviewCopyKeys, ProtectionCards, SEC_FOOT, ShareLinksCard, SwitchRow, useProjectPatch } from '@/components/project-settings'
 import { Button } from '@/components/ui/button'
-import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
+import { Card, CardBody, CardFooter } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, toast } from '@/components/ui/feedback'
 import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
@@ -81,8 +80,8 @@ function PreviewSettings() {
         }}
       >
         <Card>
-          <CardHeader className={SEC_HEAD} icon={<GitPullRequest />} title={t.project.previews} />
-          <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
+          {/* The active tab already names Preview settings; start straight with the controls. */}
+          <CardBody className="flex flex-col gap-5 py-0">
             <SwitchRow
               id="p-previews"
               label={t.project.previewsEnabled}

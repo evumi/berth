@@ -224,7 +224,7 @@ function DrainRow({
           <Button size="icon-sm" variant="ghost" aria-label={`${d.edit} ${x.name}`} title={d.edit} onClick={onEdit}>
             <Pencil />
           </Button>
-          <Button size="icon-sm" variant="ghost" aria-label={`${d.remove} ${x.name}`} title={d.remove} onClick={onRemove}>
+          <Button size="icon-sm" variant="danger-ghost" aria-label={`${d.remove} ${x.name}`} title={d.remove} onClick={onRemove}>
             <Trash2 />
           </Button>
         </div>
@@ -385,7 +385,7 @@ function DrainDialog({ org, drain, projects, onDone }: { org: string; drain?: Lo
                   <Button
                     type="button"
                     size="icon"
-                    variant="ghost"
+                    variant="danger-ghost"
                     className="sm:order-last"
                     aria-label={d.removeHeader(i + 1)}
                     title={d.removeHeader(i + 1)}
@@ -449,11 +449,11 @@ function DrainDialog({ org, drain, projects, onDone }: { org: string; drain?: Lo
 
           <fieldset className="flex min-w-0 flex-col gap-2">
             <legend className="text-base font-medium text-title">{d.scope}</legend>
-            <label className="flex items-start gap-2 text-base text-body">
+            <label className="flex cursor-pointer items-start gap-2 text-base text-body">
               <Radio name={`${ids}-scope`} className="mt-1" checked={form.allProjects} onChange={() => set({ allProjects: true })} />
               {d.scopeAllOption}
             </label>
-            <label className="flex items-start gap-2 text-base text-body">
+            <label className="flex cursor-pointer items-start gap-2 text-base text-body">
               <Radio name={`${ids}-scope`} className="mt-1" checked={!form.allProjects} onChange={() => set({ allProjects: false })} />
               {d.scopeSomeOption}
             </label>
@@ -463,7 +463,7 @@ function DrainDialog({ org, drain, projects, onDone }: { org: string; drain?: Lo
                   <p className="font-desc text-sm text-description">{d.noProjects}</p>
                 ) : (
                   projects.map((p) => (
-                    <label key={p.id} className="flex min-w-0 items-center gap-2 text-base text-body">
+                    <label key={p.id} className="flex min-w-0 cursor-pointer items-center gap-2 text-base text-body">
                       <Checkbox
                         checked={form.projectIds.includes(p.id)}
                         onChange={(e) =>
@@ -483,14 +483,14 @@ function DrainDialog({ org, drain, projects, onDone }: { org: string; drain?: Lo
             )}
           </fieldset>
 
-          <label className="flex items-start justify-between gap-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
             <span className="min-w-0">
               <span className="block text-base font-medium text-title">{d.includeBuildLogs}</span>
               <span className="block font-desc text-xs text-description">{d.includeBuildLogsHint}</span>
             </span>
             <Switch checked={form.includeBuildLogs} onCheckedChange={(v) => set({ includeBuildLogs: v })} aria-label={d.includeBuildLogs} />
           </label>
-          <label className="flex items-start justify-between gap-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
             <span className="min-w-0">
               <span className="block text-base font-medium text-title">{d.enabled}</span>
               <span className="block font-desc text-xs text-description">{d.enabledHint}</span>

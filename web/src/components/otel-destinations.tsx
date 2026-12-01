@@ -36,6 +36,7 @@ import type { OTelSignal, Project, ServiceWithStatus } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { Dot, ErrorState, RowStat, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { can, toastError, useOrgRole } from './shell'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
@@ -121,8 +122,9 @@ export function OTelDestinations({
       {/* OTel export destinations */}
       <Card>
         <CardHeader
-          icon={<Activity />}
-          title={t.title}
+          className={SEC_HEAD}
+          icon={isProjectView ? undefined : <Activity />}
+          title={isProjectView ? undefined : t.title}
           description={isProjectView ? t.projectDescription(scopedProjectName) : t.description}
           actions={
             <div className="flex flex-wrap items-center gap-2">
@@ -143,7 +145,7 @@ export function OTelDestinations({
             </div>
           }
         />
-        <CardBody className="flex flex-col gap-4">
+        <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
           {list.isPending ? (
             <div className="flex flex-col gap-2">
               <Skeleton className="h-14 w-full" />
@@ -226,6 +228,7 @@ function OrgStorageCard({ storage }: { storage: OTelOrgStorage }) {
   return (
     <Card data-testid="otel-org-storage-card">
       <CardHeader
+        className={SEC_HEAD}
         icon={<HardDrive />}
         title={t.storageTitle}
         actions={
@@ -234,7 +237,7 @@ function OrgStorageCard({ storage }: { storage: OTelOrgStorage }) {
           </span>
         }
       />
-      <CardBody className="flex flex-col gap-2.5">
+      <CardBody className={`${SEC_BODY} flex flex-col gap-2.5`}>
         <div
           className="h-2 overflow-hidden rounded-full bg-fill"
           role="progressbar"
@@ -378,7 +381,7 @@ function DestinationRow({
           <Button size="icon-sm" variant="ghost" aria-label={`${d.edit} ${x.name}`} title={d.edit} onClick={onEdit}>
             <Pencil />
           </Button>
-          <Button size="icon-sm" variant="ghost" aria-label={`${d.remove} ${x.name}`} title={d.remove} onClick={onRemove}>
+          <Button size="icon-sm" variant="danger-ghost" aria-label={`${d.remove} ${x.name}`} title={d.remove} onClick={onRemove}>
             <Trash2 />
           </Button>
         </div>
@@ -714,7 +717,7 @@ function DestinationDialog({
               </p>
             )}
             <div className="flex flex-wrap gap-x-6 gap-y-2">
-              <label className="flex items-start gap-2 text-sm text-body">
+              <label className="flex cursor-pointer items-start gap-2 text-sm text-body">
                 <Radio
                   name={`${ids}-scope`}
                   className="mt-0.5"
@@ -726,7 +729,7 @@ function DestinationDialog({
                 />
                 {d.scopeAllOption}
               </label>
-              <label className="flex items-start gap-2 text-sm text-body">
+              <label className="flex cursor-pointer items-start gap-2 text-sm text-body">
                 <Radio
                   name={`${ids}-scope`}
                   className="mt-0.5"
@@ -740,12 +743,12 @@ function DestinationDialog({
               </label>
             </div>
             {!form.allProjects && (
-              <div className="mt-0.5 flex min-w-0 flex-wrap gap-x-5 gap-y-1.5 rounded-md border border-border-light bg-surface-medium px-3 py-2">
+              <div className="mt-0.5 flex min-w-0 flex-wrap gap-x-5 gap-y-1.5 rounded-lg bg-fill-weak px-3 py-2.5">
                 {projects.length === 0 ? (
                   <p className="font-desc text-sm text-description">{d.noProjects}</p>
                 ) : (
                   projects.map((p) => (
-                    <label key={p.id} className="flex min-w-0 items-center gap-2 text-sm text-body">
+                    <label key={p.id} className="flex min-w-0 cursor-pointer items-center gap-2 text-sm text-body">
                       <Checkbox
                         checked={form.projectIds.includes(p.id)}
                         onChange={(e) => {
@@ -774,7 +777,7 @@ function DestinationDialog({
             <>
               {activeProvider !== 'custom' && (
                 <div
-                  className="flex min-w-0 flex-col gap-3 rounded-lg border border-border-light bg-fill-weak/50 p-3.5"
+                  className="flex min-w-0 flex-col gap-3 rounded-lg bg-fill-weak p-3.5"
                   data-testid="otel-provider-auth"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -960,7 +963,7 @@ function DestinationDialog({
               {ALL_OTEL_SIGNALS.map((sig) => {
                 const checked = form.signals.includes(sig)
                 return (
-                  <label key={sig} className="flex items-center gap-2 text-sm text-body">
+                  <label key={sig} className="flex cursor-pointer items-center gap-2 text-sm text-body">
                     <Checkbox
                       checked={checked}
                       disabled={checked && form.signals.length === 1}
@@ -1020,7 +1023,7 @@ function DestinationDialog({
                   <Button
                     type="button"
                     size="icon"
-                    variant="ghost"
+                    variant="danger-ghost"
                     className="sm:order-last"
                     aria-label={d.removeHeader(visIdx + 1)}
                     title={d.removeHeader(visIdx + 1)}
@@ -1103,7 +1106,7 @@ function DestinationDialog({
             />
           </Field>
 
-          <label className="flex items-start justify-between gap-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
             <span className="min-w-0">
               <span className="block text-sm font-medium text-title">{t.includePreviews}</span>
               <span className="block font-desc text-xs text-description">{t.includePreviewsHint}</span>
@@ -1114,7 +1117,7 @@ function DestinationDialog({
               aria-label={t.includePreviews}
             />
           </label>
-          <label className="flex items-start justify-between gap-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4">
             <span className="min-w-0">
               <span className="block text-sm font-medium text-title">{d.enabled}</span>
               <span className="block font-desc text-xs text-description">{d.enabledHint}</span>

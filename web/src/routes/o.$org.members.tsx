@@ -206,7 +206,7 @@ function MembersPage() {
           const m = c.row.original
           if (!isOwner || (normalizeRole(m.role) === 'owner' && owners <= 1)) return null
           return (
-            <Button size="icon-sm" variant="danger-ghost" aria-label={t.common.remove} onClick={() => setRemoving(m)}>
+            <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.remove} ${m.user.name}`} onClick={() => setRemoving(m)}>
               <Trash2 />
             </Button>
           )
@@ -223,9 +223,9 @@ function MembersPage() {
       <Card>
         <DataTable columns={columns} data={data.items} getRowId={(m) => m.user.id} meta={{ actions: { className: 'w-0' } }} />
       </Card>
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 sm:gap-3">
+      <div className="grid gap-3 rounded-lg bg-fill-weak px-4 py-3 sm:grid-cols-2 lg:grid-cols-4">
         {ROLES.map((r) => (
-          <div key={r} className="py-3">
+          <div key={r} className="min-w-0">
             <div className="text-sm font-medium text-title">{t.roles[r]}</div>
             <div className="mt-0.5 font-desc text-xs text-description">{t.roleHints[r]}</div>
           </div>

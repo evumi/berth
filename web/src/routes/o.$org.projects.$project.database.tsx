@@ -113,7 +113,7 @@ function NewDatabase() {
         noValidate
       >
         <Card className="overflow-hidden">
-          <div className="flex flex-col gap-6 p-4 sm:p-5">
+          <div className="flex flex-col gap-6 pb-6">
             <div role="radiogroup" aria-label={t.db.kind} className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
               {DB_KINDS.map((k) => {
                 const active = k === kind
@@ -219,10 +219,8 @@ function NewDatabase() {
                         )}
                       >
                         <Checkbox
-                          type="checkbox"
                           checked={on}
                           onChange={(e) => setLinks((l) => (e.target.checked ? [...l, s.id] : l.filter((x) => x !== s.id)))}
-                          className="size-4 shrink-0 accent-primary"
                         />
                         <SourceIcon service={s} className="size-7" />
                         <span className="min-w-0 flex-1">
@@ -236,7 +234,7 @@ function NewDatabase() {
               )}
             </div>
 
-            <section aria-labelledby="db-storage-title" className="flex flex-col gap-3 rounded-md border border-border-light px-3 py-3">
+            <section aria-labelledby="db-storage-title" className="flex flex-col gap-3 border-t border-border-light pt-5">
               <div className="flex items-start gap-2">
                 <HardDrive className="mt-0.5 size-4 shrink-0 text-description" />
                 <div className="min-w-0">
@@ -258,8 +256,8 @@ function NewDatabase() {
               </Field>
             </section>
 
-            <details className="group rounded-md border border-border-light px-3 py-2.5" open={customOn} onToggle={(e) => setCustomOn((e.target as HTMLDetailsElement).open)}>
-              <summary className="cursor-pointer rounded-md text-base font-medium text-title focus-visible:outline-2 focus-visible:outline-focus">{t.dbOptions.advanced}</summary>
+            <details className="group border-t border-border-light pt-5" open={customOn} onToggle={(e) => setCustomOn((e.target as HTMLDetailsElement).open)}>
+              <summary className="cursor-pointer rounded-xs text-base font-medium text-title">{t.dbOptions.advanced}</summary>
               <div className="mt-3 flex flex-col gap-3">
                 <Field
                   label={t.dbOptions.customImage}
@@ -277,21 +275,23 @@ function NewDatabase() {
                   </NativeSelect>
                 </Field>
                 {owner && (
-                  <Link to="/o/$org/settings/registry-credentials" params={{ org }} className="w-fit text-sm font-medium text-primary hover:underline">
-                    {t.dbOptions.manageCredentials}
-                  </Link>
+                  <Button variant="link" size="sm" className="self-start text-sm" asChild>
+                    <Link to="/o/$org/settings/registry-credentials" params={{ org }}>
+                      {t.dbOptions.manageCredentials}
+                    </Link>
+                  </Button>
                 )}
                 <Callout tone="warn">{t.dbOptions.customImageCaveat}</Callout>
               </div>
             </details>
 
-            <fieldset className="flex min-w-0 flex-col gap-3">
+            <fieldset className="flex min-w-0 flex-col gap-3 border-t border-border-light pt-5">
               <legend className="text-base font-medium text-title">{t.backups.sched.title}</legend>
               <p className="-mt-1 font-desc text-xs text-description">{t.db.backupHint}</p>
               <BackupSchedulePicker org={org} value={schedule} onChange={setSchedule} targetRetentionDays={target.data?.retention_days} idPrefix="db-backup" />
             </fieldset>
 
-            <div className="flex flex-col gap-2 rounded-md border border-border-light bg-fill-weak px-3 py-2.5">
+            <div className="flex flex-col gap-2 rounded-lg bg-fill-weak px-3.5 py-3">
               <div className="flex items-start gap-2">
                 <Lock className="mt-0.5 size-4 shrink-0 text-description" />
                 <p className="font-desc text-base text-body">{t.db.privateNote}</p>
@@ -307,7 +307,7 @@ function NewDatabase() {
               </Callout>
             )}
           </div>
-          <div className="flex justify-end gap-2 border-t border-border-light px-4 py-3 sm:px-5">
+          <div className="flex justify-end gap-2 border-t border-border-light pt-4">
             <Button asChild variant="ghost">
               <Link to="/o/$org/projects/$project" params={{ org, project }}>
                 {t.common.cancel}

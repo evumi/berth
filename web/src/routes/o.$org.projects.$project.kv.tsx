@@ -18,6 +18,7 @@ import { CapabilityViews } from '@/components/capability-views'
 import { CapabilityEnvTabs as EnvTabs, capabilityEnvironments } from '@/components/capability-env-tabs'
 import { CapabilityGate } from '@/components/capabilities'
 import { ConfirmDialog } from '@/components/confirm'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
@@ -199,7 +200,7 @@ function KvBrowser({ org, project, env, region, canWrite, onFetching }: { org: s
                   <Button size="icon-sm" variant="ghost" aria-label={`${t.kv.edit} ${c.row.original.key}`} title={t.kv.edit} onClick={() => setEditing(c.row.original)}>
                     <Pencil />
                   </Button>
-                  <Button size="icon-sm" variant="ghost" aria-label={`${t.common.delete} ${c.row.original.key}`} title={t.common.delete} onClick={() => setDeleting(c.row.original)}>
+                  <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.delete} ${c.row.original.key}`} title={t.common.delete} onClick={() => setDeleting(c.row.original)}>
                     <Trash2 />
                   </Button>
                 </div>
@@ -459,8 +460,8 @@ function KvConnect() {
   const snippet = KV_SNIPPETS.find((s) => s.id === lang) ?? KV_SNIPPETS[0]
   return (
     <Card data-testid="kv-connect">
-      <CardHeader icon={<KeyRound />} title={t.kv.connectTitle} description={t.kv.connectBody} />
-      <CardBody className="flex flex-col gap-3">
+      <CardHeader className={SEC_HEAD} description={t.kv.connectBody} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <dl className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,20rem),1fr))] gap-4 rounded-lg bg-fill-weak p-4">
           <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_URL</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{locale === 'zh' ? 'Redis 连接地址，包含当前环境的认证信息。由平台在部署时注入。' : 'Redis connection URL with credentials for this environment, injected at deployment.'}</dd></div>
           <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_PREFIX</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{t.kv.prefixNote}</dd></div>
@@ -471,8 +472,7 @@ function KvConnect() {
           testId="kv-snippet"
           tabs={<Segmented<KvSnippetId> size="sm" value={lang} onChange={setLang} options={KV_SNIPPETS.map((s) => ({ value: s.id, label: s.label }))} className="border-transparent bg-transparent" />}
         />
-        <Callout>{t.kv.prefixNote}</Callout>
-        <p className="text-sm text-description">{t.kv.viewerHint} {t.kv.ttlHint}</p>
+        <p className="font-desc text-sm text-description">{t.kv.viewerHint} {t.kv.ttlHint}</p>
       </CardBody>
     </Card>
   )

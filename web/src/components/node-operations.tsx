@@ -10,9 +10,10 @@ import { isValidPanelBackend, MAX_PANEL_BACKENDS } from '@/lib/panel-backends'
 import { useT } from '@/i18n'
 import { toastError } from './shell'
 import { ErrorState } from './common'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
-import { Card } from './ui/card'
+import { Card, CardBody, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Field, Input } from './ui/input'
 import { Callout, toast } from './ui/feedback'
@@ -65,7 +66,7 @@ export function OfflineReportDialog({ node, onClose }: { node: BerthNode | undef
         {node?.offline_error && <Callout tone="danger">{node.offline_error}</Callout>}
         {node?.offline_report ? <>
           <Badge tone={node.offline_report.state === 'failed' ? 'danger' : node.offline_report.state === 'moving' ? 'progress' : 'neutral'} className="self-start">{t.nodes.offline.state[node.offline_report.state]}</Badge>
-          {node.offline_report.items.length ? <ul className="divide-y divide-border-light rounded-md border border-border-light">
+          {node.offline_report.items.length ? <ul className="divide-y divide-border-light rounded-lg bg-fill-weak">
             {node.offline_report.items.map((item) => <li key={`${item.org_id}/${item.service_id}/${item.environment_id}`} className="flex flex-col gap-1 p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><span className="break-all font-mono text-sm text-title">{item.service_name || item.service_id}</span><Badge tone={item.status === 'failed' ? 'danger' : item.status === 'moved' ? 'ok' : 'progress'}>{t.nodes.offline.itemState[item.status]}</Badge></div>
               <span className="break-all font-mono text-xs text-description">{item.environment_id}</span>
@@ -96,14 +97,15 @@ export function PanelBackendsCard() {
     onError: (e) => { if (e instanceof ApiError && e.status === 422) setRejected(true); else toastError(t, e) },
   })
   const edit = (value: string[]) => { setRows(value); setRejected(false) }
-  return <Card className="flex min-w-0 flex-col gap-4 p-4" data-testid="panel-backends">
-    <div><h2 className="flex items-center gap-2 text-base font-medium text-title"><Globe className="size-4" />{t.nodes.backends.title}</h2><p className="mt-1 font-desc text-sm text-subtitle">{t.nodes.backends.body}</p></div>
+  return <Card className="min-w-0" data-testid="panel-backends">
+    <CardHeader className={SEC_HEAD} icon={<Globe />} title={t.nodes.backends.title} description={t.nodes.backends.body} />
+    <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
     {query.isError ? <ErrorState error={query.error} onRetry={() => query.refetch()} /> : <>
       <div className="flex flex-col gap-2">{draft.map((row, i) => {
         const bad = !!row.trim() && (!isValidPanelBackend(row.trim()) || cleaned.filter((r) => r === row.trim()).length > 1)
         return <div key={i} className="flex flex-col gap-1"><div className="flex items-center gap-1">
           <Input inputSize="sm" className="font-mono text-sm" value={row} placeholder="https://panel.example.com:7000" aria-label={`${t.nodes.backends.origin} ${i + 1}`} aria-invalid={bad || undefined} autoComplete="off" spellCheck={false} disabled={save.isPending || query.isPending} onChange={(e) => edit(draft.map((r, j) => i === j ? e.target.value : r))} />
-          <Button size="icon-sm" variant="ghost" aria-label={t.nodes.backends.remove} disabled={save.isPending} onClick={() => edit(draft.filter((_, j) => i !== j))}><X /></Button>
+          <Button size="icon-sm" variant="danger-ghost" aria-label={t.nodes.backends.remove} disabled={save.isPending} onClick={() => edit(draft.filter((_, j) => i !== j))}><X /></Button>
         </div>{bad && <p role="alert" className="font-desc text-xs text-danger-fg">{t.nodes.backends.invalid}</p>}</div>
       })}</div>
       <div className="flex flex-wrap items-center justify-between gap-2"><Button size="sm" variant="ghost" className="-ml-2" disabled={draft.length >= MAX_PANEL_BACKENDS || save.isPending || query.isPending} onClick={() => edit([...draft, ''])}><Plus />{t.nodes.backends.add}</Button><span className="font-desc text-xs text-description">{t.nodes.panel.max(MAX_PANEL_BACKENDS)}</span></div>
@@ -111,5 +113,6 @@ export function PanelBackendsCard() {
       <p className="font-desc text-xs text-description">{t.nodes.backends.hint}</p>
       <div className="flex justify-end"><Button variant="primary" loading={save.isPending} disabled={!dirty || invalid || query.isPending} onClick={() => save.mutate()}>{t.common.save}</Button></div>
     </>}
+    </CardBody>
   </Card>
 }

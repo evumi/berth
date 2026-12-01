@@ -7,7 +7,6 @@ import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Org } from '@/lib/types'
 import { fieldError } from '@/lib/form'
-import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
@@ -89,9 +88,9 @@ function OrgSettingsPage() {
   ] as const
 
   // One form, one save bar: with quotas on the page it sits under both cards instead of each.
-  const footer = (hint: React.ReactNode, className?: string) =>
+  const footer = (hint: React.ReactNode) =>
     isOwner && (
-      <CardFooter className={cn(SEC_FOOT, className)}>
+      <CardFooter className={SEC_FOOT}>
         <span className="min-w-0 font-desc text-sm text-description">{hint}</span>
         <div className="flex shrink-0 gap-2">
           <Button type="button" size="sm" variant="ghost" disabled={!dirty} onClick={() => form.reset()}>
@@ -156,8 +155,8 @@ function OrgSettingsPage() {
               </div>
             )}
           </CardBody>
+          {canQuota && footer(t.orgSettings.quotasHint)}
         </Card>
-        {canQuota && isOwner && <Card>{footer(t.orgSettings.quotasHint, 'rounded-lg border-t-0')}</Card>}
       </form>
       <TerminalCard org={org} enabled={data.terminal_for_members} canEdit={isOwner} />
       <StaticStorageSettingsCard scope="org" org={org} canEdit={isOwner} />

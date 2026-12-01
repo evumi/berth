@@ -12,7 +12,7 @@ import { EnvStatusBadge } from './common'
 import { ConfirmDialog } from './confirm'
 import { Badge, StatusPill, type StatusTone } from './ui/badge'
 import { Button } from './ui/button'
-import { Card, Tile } from './ui/card'
+import { Tile } from './ui/card'
 import { toast } from './ui/feedback'
 import { Tooltip } from './ui/menu'
 
@@ -271,10 +271,10 @@ export function PreviewBanner({
   const { approve, wake } = usePreviewActions(org, project, env)
   const [confirming, setConfirming] = React.useState(false)
   return (
-    <Card className={cn('overflow-hidden', className)}>
-      <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+    <section className={cn('flex flex-col gap-3 rounded-lg bg-fill-weak p-4', className)}>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-start gap-3">
-          <Tile sm className="mt-0.5">
+          <Tile sm className="mt-0.5 bg-surface">
             <GitPullRequest />
           </Tile>
           <div className="flex min-w-0 flex-col gap-1">
@@ -314,7 +314,7 @@ export function PreviewBanner({
       </div>
 
       {env.status === 'pending_approval' && (
-        <div className="mx-4 mb-4 rounded-md border border-warning-border bg-warning-bg px-3 py-2.5">
+        <div className="rounded-md border border-warning-border bg-warning-bg px-3 py-2.5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 gap-2">
               <ShieldCheck className="mt-0.5 size-4 shrink-0 text-warning-fg" />
@@ -336,7 +336,7 @@ export function PreviewBanner({
       )}
 
       {['sleeping', 'archived', 'archiving'].includes(env.status) && (
-        <div className="mx-4 mb-4 rounded-md border border-border-light bg-fill-weak px-3 py-2.5">
+        <div className="rounded-md bg-surface px-3 py-2.5">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex min-w-0 gap-2">
               <Moon className="mt-0.5 size-4 shrink-0 text-description" />
@@ -364,7 +364,7 @@ export function PreviewBanner({
         loading={approve.isPending}
         onConfirm={() => approve.mutate(undefined, { onSettled: () => setConfirming(false) })}
       />
-    </Card>
+    </section>
   )
 }
 
@@ -395,9 +395,9 @@ export function PreviewList({
           {t.preview.noneYet}
         </p>
       ) : (
-        <Card className="divide-y divide-border-light overflow-hidden">
+        <ul className="divide-y divide-border-light border-y border-border-light">
           {previews.map((e) => (
-            <div key={e.id} className="relative flex min-h-[52px] flex-col gap-2 px-4 py-3 transition-colors hover:bg-fill-weak sm:flex-row sm:items-center sm:gap-4">
+            <li key={e.id} className="relative flex min-h-[52px] flex-col gap-2 px-1 py-3 transition-colors hover:bg-fill-weak sm:flex-row sm:items-center sm:gap-4">
               <button
                 type="button"
                 onClick={() => onSelect(e.id)}
@@ -423,9 +423,9 @@ export function PreviewList({
                 ) : null}
                 <span className="ml-auto shrink-0 whitespace-nowrap font-desc text-sm tabular-nums text-description sm:ml-0 sm:min-w-24 sm:text-right">{relTime(lang, e.last_active)}</span>
               </div>
-            </div>
+            </li>
           ))}
-        </Card>
+        </ul>
       )}
     </section>
   )

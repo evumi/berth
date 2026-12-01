@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, AlertTriangle, Clock, Code2, Filter, RotateCcw, Search } from 'lucide-react'
+import { Activity, AlertTriangle, Clock, Filter, RotateCcw, Search } from 'lucide-react'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useOTelText } from '@/i18n/otel'
 import {
@@ -24,6 +24,7 @@ import { cn } from '@/lib/utils'
 import { CodeBlock } from './code-block'
 import { Dot, ErrorState, Mono, Segmented } from './common'
 import { OTelWaterfallDrawer } from './otel-waterfall'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { toastError } from './shell'
 import { Badge, Chip } from './ui/badge'
 import { Button } from './ui/button'
@@ -274,6 +275,7 @@ export function OTelRedDashboard({
                 <span className="max-w-56 truncate font-mono">{selectedOperation}</span>
                 <button
                   type="button"
+                  aria-label={t.clearOpFilter}
                   className="underline hover:opacity-80"
                   onClick={() => onSelectOperation('')}
                 >
@@ -372,6 +374,7 @@ export function OTelRedDashboard({
           {data.operations.length > 0 && (
             <Card>
               <CardHeader
+                className={SEC_HEAD}
                 title={t.topOpsTitle}
                 description={t.topOpsHint}
                 actions={
@@ -382,7 +385,7 @@ export function OTelRedDashboard({
                   ) : undefined
                 }
               />
-              <CardBody>
+              <CardBody className={SEC_BODY}>
                 <div data-testid="otel-top-operations">
                   <DataTable
                     columns={opColumns}
@@ -454,6 +457,7 @@ export function OTelTraceExplorer({
   services = [],
   operationFilter,
   onOperationFilterChange,
+  hideTitle = false,
 }: {
   org: string
   scope: 'service' | 'project'
@@ -465,6 +469,7 @@ export function OTelTraceExplorer({
   services?: { id: string; name: string }[]
   operationFilter?: string
   onOperationFilterChange?: (op: string) => void
+  hideTitle?: boolean
 }) {
   const T = useT()
   const lang = useLang()
@@ -582,28 +587,27 @@ export function OTelTraceExplorer({
 
   const hasFilters = quick !== 'all' || !!pickedService || !!minMs || !!httpStatus || !!op || !!traceSearch
 
+  const quickFilter = (
+    <Segmented<'all' | 'error' | 'slow'>
+      size="sm"
+      aria-label={t.tracesTitle}
+      value={quick}
+      onChange={setQuick}
+      options={[
+        { value: 'all', label: t.filterAll },
+        { value: 'error', label: t.filterError },
+        { value: 'slow', label: `${t.filterSlow} ≥${slowThresholdMs}ms` },
+      ]}
+    />
+  )
+
   return (
     <Card data-testid="otel-trace-explorer">
-      <CardHeader
-        icon={<Filter />}
-        title={t.tracesTitle}
-        actions={
-          <Segmented<'all' | 'error' | 'slow'>
-            size="sm"
-            aria-label={t.tracesTitle}
-            value={quick}
-            onChange={setQuick}
-            options={[
-              { value: 'all', label: t.filterAll },
-              { value: 'error', label: t.filterError },
-              { value: 'slow', label: `${t.filterSlow} ≥${slowThresholdMs}ms` },
-            ]}
-          />
-        }
-      />
-      <CardBody className="flex flex-col gap-4">
+      {!hideTitle && <CardHeader className={SEC_HEAD} icon={<Filter />} title={t.tracesTitle} actions={quickFilter} />}
+      <CardBody className={cn('flex flex-col gap-4', hideTitle ? 'py-0' : SEC_BODY)}>
         {/* Filter bar */}
         <div className="flex flex-wrap items-center gap-2">
+          {hideTitle && quickFilter}
           {scope === 'project' && services.length > 0 && (
             <NativeSelect
               inputSize="sm"
@@ -677,7 +681,7 @@ export function OTelTraceExplorer({
           <EmptyState icon={Clock} title={t.noTracesTitle} body={t.noTracesBody} />
         ) : (
           <>
-            <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="otel-trace-list">
+            <ul className="divide-y divide-border-light border-y border-border-light" data-testid="otel-trace-list">
               {items.map((tr) => {
                 const errs = traceErrorCount(tr)
                 const isErr = tr.status === 'error' || errs > 0
@@ -687,7 +691,7 @@ export function OTelTraceExplorer({
                     <button
                       type="button"
                       onClick={() => setOpenTraceId(tr.trace_id)}
-                      className="flex w-full flex-wrap items-center gap-x-4 gap-y-2 px-3.5 py-3 text-left transition-colors hover:bg-fill-weak"
+                      className="flex w-full flex-wrap items-center gap-x-4 gap-y-2 px-1 py-3 text-left transition-colors hover:bg-fill-weak"
                     >
                       <div className="flex min-w-0 flex-1 items-start gap-2.5">
                         <Dot tone={isErr ? 'danger' : 'ok'} className="mt-2" />
@@ -789,8 +793,8 @@ export function OTelSdkQuickstart() {
 
   return (
     <Card data-testid="otel-sdk-quickstart">
-      <CardHeader icon={<Code2 />} title={t.quickstartTitle} description={t.quickstartBody} />
-      <CardBody className="flex flex-col gap-3">
+      <CardHeader className={SEC_HEAD} description={t.quickstartBody} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <CodeBlock
           code={active.code}
           language={active.lang}

@@ -82,7 +82,7 @@ export function ShareLinksDialog({
             {!isProtected && <Callout tone="warn">{t.protection.notProtected}</Callout>}
             {!canWrite && isProtected && <Callout>{t.common.readonlyHint}</Callout>}
             {created ? (
-              <div className="flex flex-col gap-2 rounded-lg border border-border-light bg-fill-weak p-3">
+              <div className="flex flex-col gap-2 rounded-lg bg-fill-weak p-3.5">
                 <div className="text-base font-medium text-title">{t.protection.createdTitle}</div>
                 <div className="flex min-w-0 items-center gap-2">
                   <Input readOnly value={created} aria-label={t.protection.createdTitle} className="font-mono text-sm" onFocus={(e) => e.currentTarget.select()} />
@@ -113,18 +113,18 @@ export function ShareLinksDialog({
             <div className="flex flex-col gap-2">
               <div className="text-base font-medium text-title">{t.protection.listTitle}</div>
               {links.isPending ? (
-                <div className="flex flex-col gap-2 rounded-lg border border-border-light p-3">
+                <div className="flex flex-col gap-2 rounded-lg bg-fill-weak p-3">
                   <Skeleton className="h-4 w-48" />
                   <Skeleton className="h-4 w-32" />
                 </div>
               ) : items.length === 0 ? (
                 <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{t.protection.empty}</p>
               ) : (
-                <ul className="divide-y divide-border-light overflow-hidden rounded-lg border border-border-light">
+                <ul className="divide-y divide-border-light border-y border-border-light">
                   {items.map((l) => {
                     const st = shareLinkState(l)
                     return (
-                      <li key={l.id} className="flex items-center gap-3 px-3.5 py-2.5">
+                      <li key={l.id} className="flex items-center gap-3 py-2.5">
                         <Link2 className="size-4 shrink-0 text-description" aria-hidden />
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-mono text-sm text-title">{l.host}</div>
@@ -142,7 +142,7 @@ export function ShareLinksDialog({
                         </div>
                         <Badge tone={stateTone[st]}>{t.protection.state[st]}</Badge>
                         {canWrite && st === 'active' && (
-                          <Button size="sm" variant="outline" onClick={() => setRevoking(l)} aria-label={`${t.protection.revoke} ${l.host}`}>
+                          <Button size="sm" variant="danger-ghost" onClick={() => setRevoking(l)} aria-label={`${t.protection.revoke} ${l.host}`}>
                             {t.protection.revoke}
                           </Button>
                         )}

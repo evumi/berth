@@ -49,6 +49,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
 import { TableSkeleton } from '@/components/ui/data-table'
 import { Callout, EmptyState, Skeleton } from '@/components/ui/feedback'
+import { SEC_HEAD } from '@/components/project-settings'
 
 export const Route = createFileRoute('/o/$org/services/$service/')({
   // `?tab=logs` (and friends) select that tab: each tab is its own route, so redirect there and
@@ -120,7 +121,7 @@ function OverviewTab() {
         <div className="flex min-w-0 flex-col gap-6">
           <Overview org={org} dep={live ?? current} hostname={summary ? serviceStatusFor(summary, env.id)?.internal_hostname : undefined} loading={deps.isPending || (!!liveId && !live && liveDetail.isPending)} />
           {deps.isPending ? (
-            <Card className="p-4">
+            <Card className="py-2">
               <Skeleton className="h-5 w-40" />
               <Skeleton className="mt-3 h-4 w-72 max-w-full" />
               <Skeleton className="mt-8 h-10 w-full" />
@@ -135,7 +136,7 @@ function OverviewTab() {
               skipBuild={svc.source.type !== 'git'}
             />
           ) : (
-            <Card className="rounded-xl">
+            <Card>
               <EmptyState
                 icon={env.status === 'pending_approval' ? ShieldCheck : Rocket}
                 title={t.deployments.emptyTitle}
@@ -145,7 +146,7 @@ function OverviewTab() {
           )}
 
           {(deps.isPending || recent.length > 0) && (
-            <section className="flex min-w-0 flex-col gap-3">
+            <section className="flex min-w-0 flex-col gap-3 border-t border-border-light pt-6">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-lg font-medium text-title">{t.deployments.recent}</h2>
                 <Link
@@ -159,11 +160,11 @@ function OverviewTab() {
                   <ArrowRight className="size-3.5" />
                 </Link>
               </div>
-              <Card className="overflow-hidden">
+              <Card>
                 {deps.isPending ? (
                   <TableSkeleton rows={3} />
                 ) : (
-                  <ul className="divide-y divide-border-light">
+                  <ul className="-mx-2 divide-y divide-border-light border-t border-border-light">
                     {recent.map((d) => {
                       const rowEnv = envs.find((e) => e.id === d.environment_id) ?? env
                       return (
@@ -186,7 +187,7 @@ function OverviewTab() {
           )}
         </div>
 
-        <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1">
+        <aside className="grid min-w-0 content-start gap-6 @[40rem]/service:grid-cols-2 @[72rem]/service:grid-cols-1 @[72rem]/service:divide-y @[72rem]/service:divide-border-light @[72rem]/service:border-l @[72rem]/service:border-border-light @[72rem]/service:pl-6 @[72rem]/service:[&>*:not(:first-child)]:pt-5">
           <Readiness org={org} service={svc.id} database={svc.source.type === 'database'} worker={svc.source.type === 'worker'} legacyWorkerVolume={svc.source.type === 'worker' && svc.stateful} />
           {hasDatabaseMembers(svc) && <DatabaseMembers org={org} service={svc.id} environment={env.id} kind={svc.source.database_kind} regions={svc.deployment_regions} />}
           <Instances org={org} liveId={liveId} />
@@ -218,7 +219,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
   const status = dep ? statusKey(dep) : 'none'
   const branch = svc.source.type === 'git' ? svc.source.branch : undefined
   return (
-    <Card className="@container/overview rounded-xl p-5">
+    <div className="@container/overview min-w-0 rounded-lg bg-fill-weak p-5">
         <dl className="grid min-w-0 content-start gap-4">
           {dep?.status === 'live' && hostname && svc.port > 0 && <OverviewItem label={t.dbConn.internalHost}>
             <span className="flex max-w-full items-center gap-2">
@@ -308,7 +309,7 @@ function Overview({ org, dep, loading, hostname }: { org: string; dep?: Deployme
             )}
           </OverviewItem>
         </dl>
-    </Card>
+    </div>
   )
 }
 
@@ -358,9 +359,9 @@ function DeploymentCard({
   const duration = deployDuration(t, dep)
 
   return (
-    <Card className="@container/deployment overflow-hidden rounded-xl">
-      {active && <div className="indeterminate h-0.5 bg-info-bg" aria-hidden />}
-      <div className="flex min-w-0 flex-col gap-5 p-5">
+    <Card className="@container/deployment">
+      {active && <div className="indeterminate mb-4 h-0.5 rounded-full bg-info-bg" aria-hidden />}
+      <div className="flex min-w-0 flex-col gap-5">
         <div className="flex flex-col gap-3 @[36rem]/deployment:flex-row @[36rem]/deployment:items-start @[36rem]/deployment:justify-between">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -439,11 +440,11 @@ function DeploymentCard({
           {showLog && !dep.logs_pruned && view === 'log' && (
             <div className="mt-3 animate-fade-in">
               {!active && stored.isPending ? (
-                <div className="h-48 w-full animate-skeleton rounded-md bg-term-bg" />
+                <Skeleton className="h-48 w-full rounded-md" />
               ) : logText ? (
                 <BuildLogViewer depId={dep.id} text={logText} className="max-h-80" />
               ) : (
-                <p className="rounded-md border border-dashed border-border-light px-4 py-6 text-center font-desc text-base text-description">
+                <p className="rounded-lg bg-fill-weak px-4 py-6 text-center font-desc text-sm text-description">
                   {dep.awaiting_approval ? rel.approvals.hint : active ? t.common.loading : t.deployments.noDeployLog}
                 </p>
               )}
@@ -484,22 +485,22 @@ function Readiness({ org, service, database, worker, legacyWorkerVolume }: { org
   const { data, isPending } = useQuery(q.check(org, service))
   const hints = data?.items ?? []
   return (
-    <Card className="rounded-xl">
-      <CardHeader icon={<ShieldCheck />} title={worker ? w.runtimeTitle : t.service.readiness} />
-      <div className="flex flex-col gap-2.5 px-4 pb-4 pt-3">
+    <Card>
+      <CardHeader className={SEC_HEAD} icon={<ShieldCheck />} title={worker ? w.runtimeTitle : t.service.readiness} />
+      <div className="flex flex-col gap-2.5 pt-3">
         {isPending ? (
           <>
             <Skeleton className="h-4 w-full" />
             <Skeleton className="h-4 w-3/4" />
           </>
         ) : hints.length === 0 ? (
-          <div className="flex items-start gap-2 font-desc text-base text-subtitle">
+          <div className="flex items-start gap-2 font-desc text-sm text-subtitle">
             <CircleCheck className="mt-0.5 size-4 shrink-0 text-success" />
             {t.service.readinessOk}
           </div>
         ) : (
           hints.map((h) => (
-            <div key={h.code} className="flex items-start gap-2 font-desc text-base">
+            <div key={h.code} className="flex items-start gap-2 font-desc text-sm">
               {h.level === 'warn' ? (
                 <TriangleAlert className="mt-0.5 size-4 shrink-0 text-warning-fg" />
               ) : (
@@ -523,20 +524,20 @@ function Instances({ org, liveId }: { org: string; liveId?: string }) {
   const nodeName = (id: string) => nodes.data?.items.find((n) => n.id === id)?.name ?? shortId(id)
   const list: Instance[] = data?.instances ?? []
   return (
-    <Card className="rounded-xl">
-      <CardHeader icon={<Server />} title={t.deployments.instances} />
-      <div className="px-2 pb-2 pt-1.5">
+    <Card>
+      <CardHeader className={SEC_HEAD} icon={<Server />} title={t.deployments.instances} />
+      <div className="pt-3">
         {!liveId ? (
-          <p className="px-2 pb-2 font-desc text-base text-description">{t.deployments.noInstances}</p>
+          <p className="font-desc text-sm text-description">{t.deployments.noInstances}</p>
         ) : isPending ? (
-          <div className="space-y-2 p-2">
+          <div className="space-y-2">
             <Skeleton className="h-4 w-full" />
             <Skeleton className="h-4 w-2/3" />
           </div>
         ) : (
-          <ul>
+          <ul className="-mx-2">
             {list.map((i) => (
-              <li key={i.id} className="flex items-center gap-2.5 rounded-md px-2 py-2 text-sm text-title hover:bg-fill-weak">
+              <li key={i.id} className="flex items-center gap-2.5 rounded-md px-2 py-2 text-sm text-title transition-colors hover:bg-fill-weak">
                 <Dot tone={i.state === 'healthy' ? 'ok' : i.state === 'failed' ? 'danger' : i.state === 'starting' ? 'progress' : 'neutral'} />
                 <span title={i.id} className="min-w-0 truncate font-mono">{shortId(i.id)}</span>
                 <span className="ml-auto inline-flex items-center gap-1 truncate font-desc text-xs text-description">

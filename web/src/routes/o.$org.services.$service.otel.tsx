@@ -73,7 +73,7 @@ function ServiceOTelPage() {
           title={me.otel_plugin_enabled ? ot.serviceSettings.envPreviewInactive : ot.project.pluginOffTitle}
           action={
             me.otel_plugin_enabled ? (
-              <Button size="sm" variant="outline" asChild>
+              <Button size="sm" variant="outline" className="bg-surface" asChild>
                 <Link
                   to="/o/$org/services/$service/settings"
                   params={{ org, service: svc.id }}
@@ -84,7 +84,7 @@ function ServiceOTelPage() {
                 </Link>
               </Button>
             ) : me.platform_admin ? (
-              <Button size="sm" variant="outline" asChild>
+              <Button size="sm" variant="outline" className="bg-surface" asChild>
                 <Link to="/o/$org/plugins" params={{ org }} search={{ plugin: 'otel' }}>
                   {ot.capability.openPlugin}
                 </Link>

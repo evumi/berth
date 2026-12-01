@@ -53,8 +53,23 @@ export function NodeMigrationView(p: NodeMigrationViewProps) {
   const targets = view.nodes.filter((n) => !n.current)
   const moving = isMoving(view)
   const ready = !!p.target && p.confirm === p.serviceName && !moving
+  const canMove = !!current && targets.some((n) => n.eligible)
   return (
-    <SettingsCard icon={<ArrowRightLeft />} title={m.title} description={m.description}>
+    <SettingsCard
+      icon={<ArrowRightLeft />}
+      title={m.title}
+      description={m.description}
+      footer={
+        canMove ? (
+          <>
+            <span className="hidden sm:block" />
+            <Button type="button" variant="primary" disabled={!ready} loading={p.starting} onClick={p.onStart} data-testid="node-migration-start">
+              {m.start}
+            </Button>
+          </>
+        ) : undefined
+      }
+    >
       <div className="flex flex-col gap-4" data-testid="node-migration">
         {current ? (
           <p className="font-desc text-sm text-subtitle" data-testid="node-migration-current">{m.current(current.name || current.id, current.region || m.noRegion)}</p>
@@ -62,7 +77,7 @@ export function NodeMigrationView(p: NodeMigrationViewProps) {
           <Callout tone="info">{m.notDeployed}</Callout>
         )}
         {current && !targets.some((n) => n.eligible) && <Callout tone="warn">{m.noTargets}</Callout>}
-        {current && targets.some((n) => n.eligible) && (
+        {canMove && (
           <>
             <Callout tone="warn" title={m.downtimeTitle}>
               <span className="block">{m.downtime}</span>
@@ -97,29 +112,24 @@ export function NodeMigrationView(p: NodeMigrationViewProps) {
                 </Callout>
               ) : null
             })()}
-            <div className="flex justify-end">
-              <Button type="button" variant="primary" disabled={!ready} loading={p.starting} onClick={p.onStart} data-testid="node-migration-start">
-                {m.start}
-              </Button>
-            </div>
           </>
         )}
         {view.migrations.length > 0 && (
-          <div data-testid="node-migration-history">
+          <div className="border-t border-border-light pt-4" data-testid="node-migration-history">
             <h3 className="mb-2 text-base font-medium text-title">{m.history}</h3>
-            <ul className="flex flex-col gap-2">
+            <ul className="divide-y divide-border-light border-t border-border-light">
               {view.migrations.map((mig) => {
                 const note = sourceNote(m, mig, p.formatTime)
                 return (
-                  <li key={mig.id} className="rounded-lg border border-border-light bg-fill-weak px-3 py-2.5" data-testid="node-migration-item" data-state={mig.state}>
+                  <li key={mig.id} className="py-3 last:pb-0" data-testid="node-migration-item" data-state={mig.state}>
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge tone={mig.state === 'done' ? 'ok' : mig.state === 'failed' ? 'danger' : 'warn'}>{m.states[mig.state] ?? mig.state}</Badge>
                       <span className="font-mono text-base text-title">{m.route(nodeLabel(view.nodes, mig.from_node_id), nodeLabel(view.nodes, mig.to_node_id))}</span>
-                      <span className="font-desc text-xs text-description">{p.formatTime(mig.created_at)}</span>
+                      <span className="font-desc text-xs tabular-nums text-description">{p.formatTime(mig.created_at)}</span>
                     </div>
                     {mig.state === 'moving' && <p className="mt-1 font-desc text-sm text-subtitle">{m.phases[mig.phase] ?? mig.phase}</p>}
                     {mig.state === 'moving' && mig.phase === 'copying' && !!mig.copied_bytes && (
-                      <p className="mt-1 font-desc text-sm text-subtitle" data-testid="node-migration-copied">{m.copied(formatBytes(mig.copied_bytes))}</p>
+                      <p className="mt-1 font-desc text-sm tabular-nums text-subtitle" data-testid="node-migration-copied">{m.copied(formatBytes(mig.copied_bytes))}</p>
                     )}
                     {mig.reason && <p className="mt-1 font-desc text-sm text-subtitle [overflow-wrap:anywhere]">{mig.reason}</p>}
                     {note && <p className="mt-1 font-desc text-xs text-description">{note}</p>}

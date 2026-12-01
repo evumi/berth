@@ -17,8 +17,8 @@ import { useEffectiveProjectRole } from '@/components/shell'
 import { Dot } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
-import { Card } from '@/components/ui/card'
-import { Callout, EmptyState } from '@/components/ui/feedback'
+import { Card, Tile } from '@/components/ui/card'
+import { Callout, EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/services/$service/terminal')({
   component: TerminalTab,
@@ -29,7 +29,7 @@ function TerminalTab() {
   const { org, svc, env } = useServiceEnv()
   const role = useEffectiveProjectRole(org, svc.project_id)
   const orgQ = useQuery(q.org(org))
-  if (role !== 'owner' && !orgQ.data) return <div className="h-64 animate-skeleton rounded-lg border border-border-light bg-fill-weak" />
+  if (role !== 'owner' && !orgQ.data) return <Skeleton className="h-64 w-full rounded-xl" />
   if (!canUseTerminal(role, orgQ.data, env.kind)) {
     return (
       <Card>
@@ -206,7 +206,7 @@ function TerminalPanel({ org, service, env }: { org: string; service: string; en
   const showTerm = mounted && core !== null
   const shown = sessionInstance.current ?? instance
 
-  if (instancesQ.isPending) return <div className="h-64 animate-skeleton rounded-lg border border-border-light bg-fill-weak" />
+  if (instancesQ.isPending) return <Skeleton className="h-64 w-full rounded-xl" />
   if (!instances.length && !active && !mounted) {
     return (
       <Card>
@@ -386,9 +386,9 @@ function ErrorPanel({ code, onRetry }: { code: TerminalErrorCode; onRetry: () =>
   const Icon = code === 'node_offline' || code === 'unavailable' ? ServerOff : code === 'forbidden' ? Lock : Link2Off
   return (
     <div role="alert" className="flex max-w-md flex-col items-center gap-3" data-testid="terminal-error">
-      <div className="grid size-12 place-items-center rounded-lg border border-danger-border bg-danger-bg text-danger-fg">
-        <Icon className="size-5" strokeWidth={1.8} />
-      </div>
+      <Tile tone="danger">
+        <Icon strokeWidth={1.8} />
+      </Tile>
       <p className="font-desc text-base text-[var(--tty-fg)]">{t.terminal.errors[code]}</p>
       <Button size="sm" variant="secondary" onClick={onRetry}>
         <RotateCw />

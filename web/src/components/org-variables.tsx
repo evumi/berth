@@ -11,6 +11,7 @@ import { useOrgVariablesText } from '@/i18n/org-variables'
 import { toastError } from '@/components/shell'
 import { Mono } from '@/components/common'
 import { SavedVariable } from '@/components/saved-variable'
+import { SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardHeader } from '@/components/ui/card'
@@ -38,7 +39,7 @@ export function RedeployAffected({ org, title, affected, canWrite, onDone }: {
     if (failed.length > 0) toastError(t, (failed[0] as PromiseRejectedResult).reason)
     if (failed.length === 0) onDone()
   }
-  return <div role="region" aria-label={v.affectedTitle} className="flex flex-col gap-3 rounded-lg border border-border-light bg-fill-weak p-4">
+  return <div role="region" aria-label={v.affectedTitle} className="flex flex-col gap-3 rounded-lg bg-fill-weak p-4">
     <div>
       <div className="font-medium text-title">{v.affectedTitle}: <Mono>{title}</Mono></div>
       <p className="text-sm text-description">{v.affectedBody}</p>
@@ -66,7 +67,7 @@ export function InheritedVariablesCard({ org, svc, env, canWrite }: { org: strin
   if (inherited.isPending || inherited.isError) return null
   const items = inherited.data.items
   return <Card data-testid="inherited-variables">
-    <CardHeader className="pt-5" icon={<Building2 />} title={v.inheritedTitle} description={v.inheritedBody}
+    <CardHeader className={SEC_HEAD} icon={<Building2 />} title={v.inheritedTitle} description={v.inheritedBody}
       actions={<Link to="/o/$org/settings/variables" params={{ org }} className="text-sm font-medium text-subtitle underline decoration-border underline-offset-4 hover:text-title">{v.manage}</Link>} />
     {items.length === 0 ? <p className="py-4 text-sm text-subtitle">{v.inheritedNone}</p> : <ul className="flex flex-col divide-y divide-border-light py-2">
       {items.map((it) => <li key={it.id} className="flex flex-wrap items-center justify-between gap-2 py-2">

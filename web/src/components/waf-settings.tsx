@@ -4,6 +4,7 @@ import { ShieldCheck } from 'lucide-react'
 import { useT } from '@/i18n'
 import { q as queries } from '@/lib/queries'
 import { wafAPI, wafStateTone, WAF_RULES_ONLY, type WAFPlatformView, type WAFProjectView, type WAFEnvironment } from '@/lib/waf'
+import { cn } from '@/lib/utils'
 import { ErrorState, Segmented } from './common'
 import { WAFOverview } from './waf-overview'
 import { PlatformWAFLogs } from './waf-logs'
@@ -106,7 +107,7 @@ function PlatformForm({ view, updatedAt }: { view: WAFPlatformView; updatedAt: n
           <SwitchRow id="waf-allow-block" label={t.allowBlock} checked={draft.allow_block_mode} onChange={allow_block_mode => patch({ allow_block_mode })} />
           <p className="font-desc text-sm text-description">{t.softLimits}</p>
         </CardBody>
-        <CardFooter className={SEC_FOOT}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>
+        <CardFooter className={cn(SEC_FOOT, 'justify-end')}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>
       </Card>
     </form>}
   </div>
@@ -183,7 +184,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           <p className="font-desc text-sm text-description">{t.exclusionsHint}</p>
           {draft.exclusions.length === 0
             ? <p className="font-desc text-sm text-description">{t.exclusionsEmpty}</p>
-            : <ul className="divide-y divide-border-light rounded-lg border border-border-light">{draft.exclusions.map((x, i) => <li key={x.id || i} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5">
+            : <ul className="divide-y divide-border-light border-t border-border-light">{draft.exclusions.map((x, i) => <li key={x.id || i} className="flex flex-wrap items-center justify-between gap-3 py-2.5 last:pb-0">
               <span className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm">
                 <span className="font-mono font-medium text-title">{x.rule_id}</span>
                 <span className="text-description">{t.path}: {x.path_prefix ? <code className="font-mono text-body">{x.path_prefix}</code> : t.allPaths}</span>
@@ -227,7 +228,7 @@ function ProjectForm({ org, project, view }: { org: string; project: string; vie
           {(before || events.data?.next) && <div className="flex gap-2">{before && <Button type="button" onClick={() => setBefore('')}>{t.latest}</Button>}{events.data?.next && <Button type="button" onClick={() => setBefore(events.data!.next)}>{t.older}</Button>}</div>}
         </div>}
       </CardBody>
-      {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={SEC_FOOT}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
+      {writable && tab !== 'events' && tab !== 'rules' && <CardFooter className={cn(SEC_FOOT, 'justify-end')}><Button type="submit" variant="primary" loading={save.isPending}>{T.common.save}</Button></CardFooter>}
     </Card>
   </form>
 }

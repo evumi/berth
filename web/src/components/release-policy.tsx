@@ -96,7 +96,7 @@ function FreezeRow({ w, disabled, showProblem, onChange, onRemove }: { w: Freeze
           ]}
         />
         {!disabled && (
-          <Button type="button" size="icon-lg" variant="ghost" aria-label={r.policy.removeFreeze(w.name)} title={r.policy.removeFreeze(w.name)} onClick={onRemove}>
+          <Button type="button" size="icon-lg" variant="danger-ghost" aria-label={r.policy.removeFreeze(w.name)} title={r.policy.removeFreeze(w.name)} onClick={onRemove}>
             <Trash2 />
           </Button>
         )}
@@ -301,7 +301,7 @@ export function ReleaseControls({
           </span>
           <div className="flex shrink-0 flex-wrap justify-end gap-2">
             {value && onRemove && removeLabel && (
-              <Button type="button" size="sm" variant="ghost" loading={removing} disabled={saving} onClick={onRemove}>
+              <Button type="button" size="sm" variant="danger-ghost" loading={removing} disabled={saving} onClick={onRemove}>
                 {removeLabel}
               </Button>
             )}

@@ -130,7 +130,7 @@ function DeploymentsList() {
           <h2 className="text-xl font-medium text-title">{t.deployments.listTitle}</h2>
           <p className="mt-1 max-w-2xl text-pretty font-desc text-sm text-description">{t.deployments.listSubtitle}</p>
         </div>
-        <div className="flex min-w-0 gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {envs.length > 1 && (
             <NativeSelect
               inputSize="md"
@@ -169,11 +169,11 @@ function DeploymentsList() {
         </div>
       </div>
 
-      <Card className="overflow-hidden">
+      <Card>
         {pages.isPending ? (
           <TableSkeleton rows={6} />
         ) : pages.isError ? (
-          <ErrorState error={pages.error} onRetry={() => void pages.refetch()} className="m-4" />
+          <ErrorState error={pages.error} onRetry={() => void pages.refetch()} className="my-4" />
         ) : items.length === 0 ? (
           filtered ? (
             <EmptyState
@@ -194,7 +194,7 @@ function DeploymentsList() {
             <EmptyState icon={Rocket} title={t.deployments.emptyTitle} body={svc.source.type === 'worker' ? w.deployFromWorkspace : t.deployments.emptyBody} />
           )
         ) : (
-          <ul className="divide-y divide-border-light">
+          <ul className="-mx-2 divide-y divide-border-light border-t border-border-light">
             {items.map((d) => {
               const env = allEnvs.find((e) => e.id === d.environment_id)
               return (

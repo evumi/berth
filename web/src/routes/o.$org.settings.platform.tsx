@@ -14,7 +14,7 @@ import { CopyButton, ErrorState, Mono } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { Badge, StatusPill, type StatusTone } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
-import { Card, CardBody, CardFooter, CardHeader, Panel } from '@/components/ui/card'
+import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
@@ -190,7 +190,7 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
         <Card>
           <CardHeader className={SEC_HEAD} description={t.panelDomain.subtitle} />
           <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
-            <Panel>
+            <div className="rounded-lg bg-fill-weak p-3.5">
               <dl className="grid gap-3 sm:grid-cols-2">
                 <div className="min-w-0">
                   <dt className="font-desc text-sm text-description">{t.panelDomain.currentUrl}</dt>
@@ -207,7 +207,7 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
                   </dd>
                 </div>
               </dl>
-            </Panel>
+            </div>
             <Field label={t.panelDomain.domain} htmlFor="pd-domain" hint={t.panelDomain.domainHint} error={domainError}>
               <div className="flex min-w-0 gap-2">
                 <Input
@@ -311,7 +311,7 @@ function PanelDomainForm({ s }: { s: PanelDomainState }) {
           </label>
           <div className="flex flex-col gap-2">
             <p className="font-desc text-sm text-description">{t.panelDomain.recovery}</p>
-            <div className="flex min-w-0 items-center gap-1 self-start rounded-md border border-border-light bg-fill-weak py-1 pl-3 pr-1 max-w-full">
+            <div className="flex min-w-0 max-w-full items-center gap-1 self-start rounded-md bg-fill-weak py-1 pl-3 pr-1">
               <Mono className="truncate text-title">{RESET_CMD}</Mono>
               <CopyButton value={RESET_CMD} className="shrink-0" />
             </div>
@@ -433,7 +433,7 @@ function DnsResult({ r, saving, onSaveAnyway }: { r: PanelDnsCheck; saving: bool
   const t = useT()
   const wanted = new Set(r.expected.map((e) => e.ip))
   return (
-    <Panel data-testid="dns-result" className="flex flex-col gap-3">
+    <div data-testid="dns-result" className="flex flex-col gap-3 rounded-lg bg-fill-weak p-3.5">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <StatusPill tone={dnsTone[r.status]}>{t.panelDomain.dns[r.status]}</StatusPill>
         <Mono className="min-w-0 truncate text-subtitle">{r.domain}</Mono>
@@ -482,6 +482,6 @@ function DnsResult({ r, saving, onSaveAnyway }: { r: PanelDnsCheck; saving: bool
       ) : (
         r.status !== 'ok' && r.message && <p className="font-desc text-sm text-description [overflow-wrap:anywhere]">{r.message}</p>
       )}
-    </Panel>
+    </div>
   )
 }

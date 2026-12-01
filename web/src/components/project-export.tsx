@@ -40,7 +40,7 @@ export function ProjectExport({ org, project, slug }: { org: string; project: st
       <CardHeader className={SEC_HEAD} title={x.exportTitle} description={x.exportHint} />
       <CardBody className={SEC_BODY}>
         <div className="flex flex-col gap-3 sm:max-w-md">
-          <label className="flex items-start gap-2.5">
+          <label className="flex cursor-pointer items-start gap-2.5">
             <Checkbox
               id="export-values"
               className="mt-0.5"

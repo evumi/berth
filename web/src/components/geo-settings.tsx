@@ -1,15 +1,18 @@
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Globe } from 'lucide-react'
 import { api } from '@/lib/api'
 import { geoAPI, type GeoView, type ServiceGeoView } from '@/lib/geo'
 import { q, qk } from '@/lib/queries'
 import type { BerthNode } from '@/lib/types'
 import { useGeoText } from '@/i18n/geo'
 import { useT } from '@/i18n'
+import { cn } from '@/lib/utils'
 import { can, useOrgRole, toastError } from './shell'
 import { ErrorState } from './common'
 import { SettingsSkeleton } from './settings-skeleton'
-import { SwitchRow } from './project-settings'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from './project-settings'
+import { SettingsCard } from './settings-card'
 import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
@@ -70,6 +73,7 @@ function GeoForm({ view }: { view: GeoView }) {
       >
         <Card>
           <CardHeader
+            className={SEC_HEAD}
             description={t.description}
             actions={
               <Badge tone={view.state === 'active' ? 'ok' : 'neutral'}>
@@ -77,15 +81,15 @@ function GeoForm({ view }: { view: GeoView }) {
               </Badge>
             }
           />
-          <CardBody className="flex flex-col gap-5">
+          <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
             <SwitchRow
               id="geo-enabled"
               label={t.enable}
+              hint={t.lifecycle}
               checked={draft.enabled}
               onChange={(enabled) => setDraft({ ...draft, enabled })}
             />
-            <p className="text-sm text-description">{t.lifecycle}</p>
-            <Field label={t.defaultNode} htmlFor="geo-default">
+            <Field label={t.defaultNode} htmlFor="geo-default" hint={t.fallback}>
               <NativeSelect
                 id="geo-default"
                 value={draft.default_node}
@@ -106,12 +110,11 @@ function GeoForm({ view }: { view: GeoView }) {
                   )}
               </NativeSelect>
             </Field>
-            <p className="text-sm text-description">{t.fallback}</p>
             {!draft.rules.length && (
-              <p className="text-sm text-description">{t.noRules}</p>
+              <p className="font-desc text-sm text-description">{t.noRules}</p>
             )}
             {draft.rules.map((r, i) => (
-              <div key={i} className="grid gap-3 sm:grid-cols-[8rem_1fr_auto]">
+              <div key={i} className="grid items-start gap-3 sm:grid-cols-[8rem_1fr_auto]">
                 <Field
                   label={t.country}
                   htmlFor={`geo-country-${i}`}
@@ -125,6 +128,7 @@ function GeoForm({ view }: { view: GeoView }) {
                     id={`geo-country-${i}`}
                     maxLength={2}
                     placeholder="US"
+                    className="font-mono"
                     value={r.country}
                     onChange={(e) =>
                       setDraft({
@@ -150,6 +154,7 @@ function GeoForm({ view }: { view: GeoView }) {
                   <Input
                     id={`geo-regions-${i}`}
                     placeholder="us-west, sg"
+                    className="font-mono"
                     value={r.regions.join(',')}
                     onChange={(e) =>
                       setDraft({
@@ -170,7 +175,8 @@ function GeoForm({ view }: { view: GeoView }) {
                 </Field>
                 <Button
                   type="button"
-                  className="self-end"
+                  variant="danger-ghost"
+                  className="sm:mt-[26px]"
                   onClick={() =>
                     setDraft({
                       ...draft,
@@ -182,7 +188,7 @@ function GeoForm({ view }: { view: GeoView }) {
                 </Button>
               </div>
             ))}
-            <p className="text-sm text-description">{t.regionHint}</p>
+            <p className="font-desc text-sm text-description">{t.regionHint}</p>
             <Button
               type="button"
               className="self-start"
@@ -207,7 +213,7 @@ function GeoForm({ view }: { view: GeoView }) {
             {!valid && <Callout tone="warn">{t.invalid}</Callout>}
             {view.error && <Callout tone="warn">{view.error}</Callout>}
           </CardBody>
-          <CardFooter>
+          <CardFooter className={cn(SEC_FOOT, 'justify-end')}>
             <Button
               type="submit"
               variant="primary"
@@ -219,45 +225,51 @@ function GeoForm({ view }: { view: GeoView }) {
           </CardFooter>
         </Card>
       </form>
-      <Card>
+      <Card className="border-t border-border-light pt-6">
         <CardHeader
+          className={SEC_HEAD}
           title={view.settings.city ? t.cityDatabase : t.database}
           description={view.settings.city ? undefined : view.database_version}
         />
-        <CardBody className="flex flex-col gap-4">
-          {!view.nodes.length && <p>{t.noNodes}</p>}
-          {view.nodes.map((n) => (
-            <div key={n.node} className="border-b border-border-light pb-3">
-              <div className="flex items-center justify-between gap-3">
-                <span title={n.node}>
-                  {n.name}
-                  {n.region ? ` · ${n.region}` : ''}
-                </span>
-                <Badge tone={n.state === 'failed' ? 'warn' : 'neutral'}>
-                  {t.state[n.state] ?? n.state}
-                </Badge>
-              </div>
-              {n.bytes > 0 && (
-                <p className="text-sm text-description">
-                  {(n.bytes / 1048576).toFixed(1)} MiB · {n.database || n.version}
-                </p>
-              )}
-              {n.city_database && n.city_database !== n.database && (
-                <p className="text-sm text-description">
-                  {((n.city_bytes ?? 0) / 1048576).toFixed(1)} MiB · {n.city_database}
-                </p>
-              )}
-              {view.settings.city && n.state === 'ready' && !n.city && (
-                <p className="text-sm text-description">{t.cityOnly}</p>
-              )}
-              {n.error && <p className="text-sm text-danger-fg">{n.error}</p>}
-            </div>
-          ))}
+        <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
+          {!view.nodes.length ? (
+            <p className="font-desc text-sm text-description">{t.noNodes}</p>
+          ) : (
+            <ul className="divide-y divide-border-light border-t border-border-light">
+              {view.nodes.map((n) => (
+                <li key={n.node} className="py-3 last:pb-0">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-sm font-medium text-title" title={n.node}>
+                      {n.name}
+                      {n.region ? ` · ${n.region}` : ''}
+                    </span>
+                    <Badge tone={n.state === 'failed' ? 'warn' : 'neutral'}>
+                      {t.state[n.state] ?? n.state}
+                    </Badge>
+                  </div>
+                  {n.bytes > 0 && (
+                    <p className="mt-1 font-desc text-sm tabular-nums text-description">
+                      {(n.bytes / 1048576).toFixed(1)} MiB · {n.database || n.version}
+                    </p>
+                  )}
+                  {n.city_database && n.city_database !== n.database && (
+                    <p className="mt-0.5 font-desc text-sm tabular-nums text-description">
+                      {((n.city_bytes ?? 0) / 1048576).toFixed(1)} MiB · {n.city_database}
+                    </p>
+                  )}
+                  {view.settings.city && n.state === 'ready' && !n.city && (
+                    <p className="mt-0.5 font-desc text-sm text-description">{t.cityOnly}</p>
+                  )}
+                  {n.error && <p className="mt-0.5 font-desc text-sm text-danger-fg">{n.error}</p>}
+                </li>
+              ))}
+            </ul>
+          )}
           <a
             href="https://db-ip.com"
             target="_blank"
             rel="noreferrer"
-            className="text-sm underline"
+            className="self-start font-desc text-sm text-subtitle underline decoration-border underline-offset-4 hover:text-title hover:decoration-current"
           >
             {t.source}
           </a>
@@ -302,7 +314,7 @@ export function NodeRegionEditor({ node }: { node: BerthNode }) {
           onChange={(e) => setValue(e.target.value)}
         />
       </Field>
-      <p className="text-xs text-description">{t.regionManual}</p>
+      <p className="font-desc text-xs text-description">{t.regionManual}</p>
       <div className="flex justify-end border-t border-border-light pt-4">
         <Button
           type="submit"
@@ -371,36 +383,44 @@ function ServiceGeoForm({
         save.mutate()
       }}
     >
-      <Card>
-        <CardHeader title={t.service} description={t.serviceHint} />
-        <CardBody className="flex flex-col gap-4">
-          <SwitchRow
-            id="geo-production"
-            label={t.production}
-            checked={draft.production}
-            disabled={!writable}
-            onChange={(production) => setDraft({ ...draft, production })}
-          />
-          <SwitchRow
-            id="geo-previews"
-            label={t.previews}
-            checked={draft.previews}
-            disabled={!writable}
-            onChange={(previews) => setDraft({ ...draft, previews })}
-          />
+      <SettingsCard
+        icon={<Globe />}
+        title={t.service}
+        description={t.serviceHint}
+        footer={
+          <>
+            <span className="hidden sm:block" />
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!writable}
+              loading={save.isPending}
+            >
+              {t.save}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <div className="divide-y divide-border-light rounded-lg bg-fill-weak [&>*]:px-3.5 [&>*]:py-3">
+            <SwitchRow
+              id="geo-production"
+              label={t.production}
+              checked={draft.production}
+              disabled={!writable}
+              onChange={(production) => setDraft({ ...draft, production })}
+            />
+            <SwitchRow
+              id="geo-previews"
+              label={t.previews}
+              checked={draft.previews}
+              disabled={!writable}
+              onChange={(previews) => setDraft({ ...draft, previews })}
+            />
+          </div>
           {view.platform_state !== 'active' && <Callout>{t.pending}</Callout>}
-        </CardBody>
-        <CardFooter>
-          <Button
-            type="submit"
-            variant="primary"
-            disabled={!writable}
-            loading={save.isPending}
-          >
-            {t.save}
-          </Button>
-        </CardFooter>
-      </Card>
+        </div>
+      </SettingsCard>
     </form>
   )
 }

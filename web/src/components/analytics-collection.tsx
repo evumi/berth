@@ -8,10 +8,11 @@ import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { CodeBlock } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
-import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from '@/components/project-settings'
+import { SEC_BODY, SEC_HEAD, SwitchRow } from '@/components/project-settings'
+import { SettingsCard } from '@/components/settings-card'
 import { toastError } from '@/components/shell'
 import { Button } from '@/components/ui/button'
-import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
+import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { EmptyState, toast } from '@/components/ui/feedback'
 
 /** The same markup Edge injects (internal/agent/edge/inject_analytics.go), so either way counts once. */
@@ -96,7 +97,7 @@ export function SitePicker({ org, service, state }: { org: string; service: stri
         {state.sites.length === 0 ? (
           <p className="font-desc text-sm text-description">{c.siteNone(state.dataDomain ?? '')}</p>
         ) : (
-          <ul className="divide-y divide-border-weak">
+          <ul className="divide-y divide-border-light border-t border-border-light">
             {state.sites.map((site) => (
               <li key={site.id} className="flex items-center justify-between gap-4 py-3">
                 <div className="min-w-0">
@@ -249,31 +250,42 @@ export function ServiceAnalyticsSettings({ org, service }: { org: string; servic
   const canManage = state.capabilities.enableCollection
   const note = mode === 'self' ? c.self : mode === 'host' && phase === 'pending' ? c.pending : mode === 'host' && phase === 'failed' ? c.failed : undefined
   return (
-    <Card>
-      <CardHeader className={SEC_HEAD} icon={<ChartNoAxesColumn />} title={c.settingsTitle} description={c.settingsBody(b.site.domain)} />
-      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
-        <SwitchRow
-          id="analytics-edge-injection"
-          label={c.edgeLabel}
-          hint={c.edgeHint}
-          warn={note}
-          checked={set.isPending ? set.variables : injecting}
-          disabled={!canManage || set.isPending || mode === 'self'}
-          onChange={(enabled) => set.mutate(enabled)}
-        />
-        {!injecting && mode !== 'self' && (
-          <div>
-            <p className="mb-2 font-desc text-sm text-description">{c.snippetHint}</p>
-            <CodeBlock code={trackerSnippet(b.provider.url, b.site.domain)} language="html" label={c.snippetLabel} wrap />
+    <>
+      <SettingsCard
+        icon={<ChartNoAxesColumn />}
+        title={c.settingsTitle}
+        description={c.settingsBody(b.site.domain)}
+        footer={
+          state.capabilities.manage ? (
+            <>
+              <p className="font-desc text-sm text-description">{c.disconnectHint}</p>
+              <Button type="button" variant="danger-ghost" className="shrink-0" onClick={() => setConfirm(true)}>
+                {c.disconnect}
+              </Button>
+            </>
+          ) : undefined
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <div className="rounded-lg bg-fill-weak px-3.5 py-3">
+            <SwitchRow
+              id="analytics-edge-injection"
+              label={c.edgeLabel}
+              hint={c.edgeHint}
+              warn={note}
+              checked={set.isPending ? set.variables : injecting}
+              disabled={!canManage || set.isPending || mode === 'self'}
+              onChange={(enabled) => set.mutate(enabled)}
+            />
           </div>
-        )}
-      </CardBody>
-      {state.capabilities.manage && (
-        <CardFooter className={SEC_FOOT}>
-          <p className="font-desc text-sm text-description">{c.disconnectHint}</p>
-          <Button variant="danger-ghost" className="shrink-0" onClick={() => setConfirm(true)}>{c.disconnect}</Button>
-        </CardFooter>
-      )}
+          {!injecting && mode !== 'self' && (
+            <div>
+              <p className="mb-2 font-desc text-sm text-description">{c.snippetHint}</p>
+              <CodeBlock code={trackerSnippet(b.provider.url, b.site.domain)} language="html" label={c.snippetLabel} wrap />
+            </div>
+          )}
+        </div>
+      </SettingsCard>
       <ConfirmDialog
         open={confirm}
         onOpenChange={setConfirm}
@@ -284,6 +296,6 @@ export function ServiceAnalyticsSettings({ org, service }: { org: string; servic
         loading={unbind.isPending}
         onConfirm={() => unbind.mutate()}
       />
-    </Card>
+    </>
   )
 }

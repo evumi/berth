@@ -14,10 +14,12 @@ import {
   type EdgeCacheView,
   type ServiceEdgeCacheView,
 } from '@/lib/edge-cache'
+import { cn } from '@/lib/utils'
 import { ErrorState } from './common'
 import { SettingsSkeleton } from './settings-skeleton'
 import { can, useOrgRole, toastError } from './shell'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD, SwitchRow } from './project-settings'
+import { SettingsCard } from './settings-card'
 import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
@@ -85,7 +87,7 @@ function PlatformForm({ view }: { view: EdgeCacheView }) {
         }}
       >
         <Card>
-          <CardHeader className={SEC_HEAD} icon={<HardDrive />} title={t.title} description={t.description} />
+          <CardHeader className={SEC_HEAD} description={t.description} />
           <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
             <SwitchRow id="edge-cache-enabled" label={t.enable} checked={draft.enabled} onChange={(enabled) => patch({ enabled })} />
             <div className="grid gap-4 sm:grid-cols-3">
@@ -94,40 +96,43 @@ function PlatformForm({ view }: { view: EdgeCacheView }) {
               {number('max_object_mb', t.maxObject)}
             </div>
           </CardBody>
-          <CardFooter className={SEC_FOOT}>
+          <CardFooter className={cn(SEC_FOOT, 'justify-end')}>
             <Button type="submit" variant="primary" loading={save.isPending}>{t.save}</Button>
           </CardFooter>
         </Card>
       </form>
-      <Card>
+      <Card className="border-t border-border-light pt-6">
         <CardHeader className={SEC_HEAD} title={t.nodesTitle} />
         <CardBody className={SEC_BODY}>
-          {view.nodes.length === 0 && <p className="font-desc text-sm text-description">{t.noNodes}</p>}
-          <ul className="divide-y divide-border-light" data-testid="edge-cache-nodes">
-            {view.nodes.map((n) => {
-              const rate = hitRate(n)
-              return (
-                <li key={n.node} className="py-4 first:pt-0 last:pb-0">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="break-words text-sm font-medium text-title" title={n.node}>{n.name || n.node}</span>
-                    <Badge tone={!n.enabled ? 'neutral' : rate === null ? 'neutral' : 'ok'}>
-                      {!n.enabled ? t.disabledOnNode : rate === null ? t.noTraffic : `${t.hitRate} ${rate}%`}
-                    </Badge>
-                  </div>
-                  <p className="mt-2 flex flex-wrap gap-x-4 font-desc text-sm text-description">
-                    <span>{n.hits} {t.hits}</span>
-                    <span>{n.misses} {t.misses}</span>
-                    <span>{n.stale + n.revalidated} {t.stale}</span>
-                    <span>{n.bypass} {t.bypass}</span>
-                    <span>{t.memoryUsed} {formatBytes(n.memory_bytes)}</span>
-                    <span>{t.diskUsed} {formatBytes(n.disk_bytes)}</span>
-                    <span>{n.entries} {t.entries}</span>
-                    <span>{n.evictions} {t.evictions}</span>
-                  </p>
-                </li>
-              )
-            })}
-          </ul>
+          {view.nodes.length === 0 ? (
+            <p className="font-desc text-sm text-description">{t.noNodes}</p>
+          ) : (
+            <ul className="divide-y divide-border-light border-t border-border-light" data-testid="edge-cache-nodes">
+              {view.nodes.map((n) => {
+                const rate = hitRate(n)
+                return (
+                  <li key={n.node} className="py-3.5 last:pb-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="break-words text-sm font-medium text-title" title={n.node}>{n.name || n.node}</span>
+                      <Badge tone={!n.enabled ? 'neutral' : rate === null ? 'neutral' : 'ok'}>
+                        {!n.enabled ? t.disabledOnNode : rate === null ? t.noTraffic : `${t.hitRate} ${rate}%`}
+                      </Badge>
+                    </div>
+                    <p className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 font-desc text-sm tabular-nums text-description">
+                      <span>{n.hits} {t.hits}</span>
+                      <span>{n.misses} {t.misses}</span>
+                      <span>{n.stale + n.revalidated} {t.stale}</span>
+                      <span>{n.bypass} {t.bypass}</span>
+                      <span>{t.memoryUsed} {formatBytes(n.memory_bytes)}</span>
+                      <span>{t.diskUsed} {formatBytes(n.disk_bytes)}</span>
+                      <span>{n.entries} {t.entries}</span>
+                      <span>{n.evictions} {t.evictions}</span>
+                    </p>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
         </CardBody>
       </Card>
     </div>
@@ -157,25 +162,34 @@ function ServiceForm({ org, service, view }: { org: string; service: string; vie
   })
   const prefixOk = validPurgePrefix(prefix.trim())
   return (
-    <Card>
-      <CardHeader className={SEC_HEAD} icon={<HardDrive />} title={t.service} description={t.serviceHint} />
-      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
-        <SwitchRow
-          id="edge-cache-service"
-          label={t.serviceOn}
-          checked={!view.settings.off}
-          disabled={!writable || toggle.isPending}
-          onChange={(on) => toggle.mutate(on)}
-        />
+    <SettingsCard
+      icon={<HardDrive />}
+      title={t.service}
+      description={t.serviceHint}
+      footer={
+        <>
+          <p className="font-desc text-sm text-description">{t.purgeHint}</p>
+          <Button type="button" className="shrink-0" disabled={!writable || !prefixOk} loading={purge.isPending} onClick={() => purge.mutate()}>
+            {t.purge}
+          </Button>
+        </>
+      }
+    >
+      <div className="flex flex-col gap-4">
+        <div className="rounded-lg bg-fill-weak px-3.5 py-3">
+          <SwitchRow
+            id="edge-cache-service"
+            label={t.serviceOn}
+            checked={!view.settings.off}
+            disabled={!writable || toggle.isPending}
+            onChange={(on) => toggle.mutate(on)}
+          />
+        </div>
         {!view.platform_enabled && <Callout>{t.platformOff}</Callout>}
         <Field label={t.prefix} htmlFor="edge-cache-prefix" hint={t.prefixHint} error={prefixOk ? undefined : t.invalidPrefix}>
           <Input id="edge-cache-prefix" className="font-mono sm:max-w-80" placeholder="/img/" value={prefix} aria-invalid={!prefixOk || undefined} onChange={(e) => setPrefix(e.target.value)} disabled={!writable} />
         </Field>
-        <p className="font-desc text-sm text-description">{t.purgeHint}</p>
-      </CardBody>
-      <CardFooter className={SEC_FOOT}>
-        <Button type="button" disabled={!writable || !prefixOk} loading={purge.isPending} onClick={() => purge.mutate()}>{t.purge}</Button>
-      </CardFooter>
-    </Card>
+      </div>
+    </SettingsCard>
   )
 }

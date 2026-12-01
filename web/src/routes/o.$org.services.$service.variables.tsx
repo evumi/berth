@@ -27,6 +27,7 @@ import { Switch, Tooltip } from '@/components/ui/menu'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { SharedDatabasesCard } from '@/components/shared-databases'
 import { InheritedVariablesCard } from '@/components/org-variables'
+import { SEC_HEAD } from '@/components/project-settings'
 
 export const Route = createFileRoute('/o/$org/services/$service/variables')({
   component: VariablesTab,
@@ -137,7 +138,7 @@ function VariablesTab() {
     <div className="flex flex-col gap-6">
       <Card>
         <CardHeader
-          className="pt-5"
+          className={SEC_HEAD}
           icon={<KeyRound />}
           title={t.variables.title}
           description={t.variables.subtitle}
@@ -176,9 +177,9 @@ function VariablesTab() {
 
         {mode === 'raw' ? (
           vars.isPending ? (
-            <TableSkeleton rows={5} cols={1} />
+            <div className="pt-4"><TableSkeleton rows={5} cols={1} /></div>
           ) : vars.isError ? (
-            <div className="p-4">
+            <div className="pt-4">
               <Callout tone="danger">{errorText(t, vars.error)}</Callout>
             </div>
           ) : (
@@ -187,7 +188,7 @@ function VariablesTab() {
         ) : (
           <>
         {drafts.length > 0 && (
-          <div className="mx-2 mt-3 rounded-lg border border-border-light bg-fill-weak p-3 sm:mx-5">
+          <div className="mt-4 rounded-lg bg-fill-weak p-4">
             <div className="flex flex-col gap-3">
               {drafts.map((d, i) => (
                 <DraftRow
@@ -217,35 +218,35 @@ function VariablesTab() {
         )}
 
         {vars.isPending ? (
-          <TableSkeleton rows={5} cols={3} />
+          <div className="pt-4"><TableSkeleton rows={5} cols={3} /></div>
         ) : vars.isError ? (
-          <div className="p-4">
+          <div className="pt-4">
             <Callout tone="danger">{errorText(t, vars.error)}</Callout>
           </div>
         ) : mine.length === 0 && drafts.length === 0 ? (
-          <div className="px-4 pb-2">
-            <EmptyState
-              icon={KeyRound}
-              title={t.variables.emptyTitle}
-              body={t.variables.emptyBody}
-              className="border-0 bg-transparent py-8"
-              action={
-                canWrite && (
-                  <Button variant="primary" onClick={() => setDrafts([emptyDraft()])}>
-                    <Plus />
-                    {t.variables.add}
-                  </Button>
-                )
-              }
-            />
-          </div>
+          <EmptyState
+            icon={KeyRound}
+            title={t.variables.emptyTitle}
+            body={t.variables.emptyBody}
+            className="py-10"
+            action={
+              canWrite && (
+                <Button variant="primary" onClick={() => setDrafts([emptyDraft()])}>
+                  <Plus />
+                  {t.variables.add}
+                </Button>
+              )
+            }
+          />
         ) : (
-          <VarTable org={org} env={env} svc={svc} items={mine} canWrite={canWrite} />
+          <div className="pt-4">
+            <VarTable org={org} env={env} svc={svc} items={mine} canWrite={canWrite} />
+          </div>
         )}
           </>
         )}
       </Card>
-      <p className="flex items-center gap-1.5 px-1 font-desc text-xs text-description">
+      <p className="flex items-center gap-1.5 font-desc text-xs text-description">
         <Info className="size-3.5 shrink-0" />
         {t.variables.pendingDeploy}
       </p>
@@ -296,7 +297,7 @@ function DraftRow({
 }) {
   const t = useT()
   return (
-    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 rounded-md border border-border-light bg-surface-medium p-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] sm:items-start sm:border-0 sm:bg-transparent sm:p-0">
+    <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-2 border-b border-border-light pb-3 last:border-b-0 last:pb-0 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_auto] sm:items-start sm:border-b-0 sm:pb-0">
       <Field error={errors.key} className="min-w-0">
         <Input
           autoFocus
@@ -322,12 +323,12 @@ function DraftRow({
           <option value="shared">{t.variables.scopeShared}</option>
         </NativeSelect>
         <Tooltip content={t.variables.buildTimeHint}>
-          <label className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-subtitle">
+          <label className="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs text-subtitle">
             <Switch checked={draft.build_time} onCheckedChange={(c) => onChange({ ...draft, build_time: c })} />
             {t.variables.buildTime}
           </label>
         </Tooltip>
-        <Button size="icon-sm" variant="ghost" onClick={onRemove} aria-label={t.common.remove} className="ml-auto">
+        <Button size="icon-sm" variant="danger-ghost" onClick={onRemove} aria-label={t.common.remove} className="ml-auto">
           <X />
         </Button>
       </div>
@@ -440,7 +441,7 @@ function VarTable({ org, env, svc, items, canWrite }: { org: string; env: Enviro
                 <Pencil />
                 {t.variables.edit}
               </Button>
-              <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(v)} aria-label={t.common.delete}>
+              <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(v)} aria-label={`${t.common.delete} ${v.key}`}>
                 <Trash2 />
               </Button>
             </div>
@@ -593,7 +594,7 @@ function EditVariableDialog({ org, env, variable, prefill, onClose }: { org: str
             {loading ? t.variables.prefillLoading : prefill.status === 'ready' ? <span id={noteId}>{t.variables.prefillReady}</span> : null}
           </p>
           <Tooltip content={t.variables.buildTimeHint}>
-            <label className="inline-flex w-fit items-center gap-1.5 text-sm text-subtitle">
+            <label className="inline-flex w-fit cursor-pointer items-center gap-1.5 text-sm text-subtitle">
               <Switch checked={buildTime} onCheckedChange={setBuildTime} disabled={m.isPending} />
               {t.variables.buildTime}
             </label>
@@ -679,17 +680,15 @@ function CopyDialog({
                   </button>
                 )}
               </div>
-              <div className="max-h-64 divide-y divide-border-light overflow-y-auto rounded-lg border border-border-light bg-fill-weak scrollbar-thin">
+              <div className="max-h-64 divide-y divide-border-light overflow-y-auto rounded-lg bg-fill-weak scrollbar-thin">
                 {src.isPending ? (
                   <div role="status" aria-label={t.common.loading}>{[0, 1, 2].map(i => <div key={i} className="flex h-10 items-center gap-3 px-3"><Skeleton className="size-4 shrink-0 rounded-xs" /><Skeleton className="h-3.5 w-40" /></div>)}</div>
                 ) : srcKeys.length === 0 ? (
                   <p className="px-3 py-4 text-sm text-subtitle">{t.variables.emptyTitle}</p>
                 ) : (
                   srcKeys.map((k) => (
-                    <label key={k} className="flex min-h-10 cursor-pointer items-center gap-3 px-3 py-2 hover:bg-fill">
+                    <label key={k} className="flex min-h-10 cursor-pointer items-center gap-3 px-3 py-2 transition-colors hover:bg-fill">
                       <Checkbox
-                        type="checkbox"
-                        className="size-4 accent-[var(--primary)]"
                         checked={keys.has(k)}
                         onChange={(e) => {
                           const n = new Set(keys)

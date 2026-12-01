@@ -326,9 +326,9 @@ function WarningList({ warnings }: { warnings: ConfigWarning[] }) {
 function EmptyIntro({ onUsage }: { onUsage: () => void }) {
   const t = useT()
   return (
-    <Card className="flex flex-col gap-3 p-4 sm:p-5" data-testid="config-empty">
+    <div className="flex flex-col gap-3 rounded-lg bg-fill-weak p-4 sm:p-5" data-testid="config-empty">
       <div className="flex items-start gap-3">
-        <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-fill-weak text-description">
+        <div className="grid size-9 shrink-0 place-items-center rounded-lg bg-surface text-description shadow-xs">
           <Braces className="size-4" />
         </div>
         <div className="min-w-0">
@@ -337,7 +337,7 @@ function EmptyIntro({ onUsage }: { onUsage: () => void }) {
         </div>
       </div>
       <Button size="sm" className="self-start" onClick={onUsage}>{t.config.howTitle}</Button>
-    </Card>
+    </div>
   )
 }
 
@@ -446,14 +446,8 @@ function HistorySection({
   const items = pages.data?.pages.flatMap((p) => p.items) ?? []
 
   return (
-    <section aria-labelledby="cfg-history" className="flex flex-col gap-2">
-      <div>
-        <h2 id="cfg-history" className="flex items-center gap-2 text-lg font-medium text-title">
-          <History className="size-4 text-description" aria-hidden />
-          {t.config.history}
-        </h2>
-        <p className="mt-0.5 font-desc text-sm text-description">{t.config.historyHint}</p>
-      </div>
+    <section aria-label={t.config.history} className="flex flex-col gap-3">
+      <p className="font-desc text-sm text-description">{t.config.historyHint}</p>
       <Card className="overflow-hidden">
         {pages.isPending ? (
           <ListSkeleton rows={3} />
@@ -462,9 +456,9 @@ function HistorySection({
         ) : items.length === 0 ? (
           <EmptyState icon={History} title={t.config.historyEmpty} className="py-8" />
         ) : (
-          <ul className="divide-y divide-border-light" data-testid="config-history">
+          <ul className="divide-y divide-border-light border-y border-border-light" data-testid="config-history">
             {items.map((v) => (
-              <li key={v.version} className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:gap-4">
+              <li key={v.version} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center sm:gap-4">
                 <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <span className="font-medium text-title tabular-nums">{t.config.versionLabel(v.version)}</span>

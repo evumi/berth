@@ -23,6 +23,7 @@ import { PANEL_STEPS, fmtVersion, isActive, parseNotes, restartPending, updateCh
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { toastError, useMe } from '@/components/shell'
 import { ErrorState, PageHeader } from '@/components/common'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { useUpdatedPanelReload } from '@/components/app-recovery'
 import { CodeBlock } from '@/components/code-block'
 import { fencedLanguage } from '@/lib/highlight/types'
@@ -54,11 +55,11 @@ function UpdatesPage() {
       {forbidden ? (
         <EmptyState icon={ArrowUpCircle} title={t.updates.forbidden} />
       ) : unavailable ? (
-        <Card className="rounded-xl">
+        <Card>
           <EmptyState icon={ArrowUpCircle} title={t.updates.unavailableTitle} body={t.updates.unavailableBody} />
         </Card>
       ) : updates.isPending ? (
-        <Card className="p-5">
+        <Card className="py-5">
           <Skeleton className="h-4 w-48" />
           <Skeleton className="mt-4 h-10 w-full" />
           <Skeleton className="mt-3 h-24 w-full" />
@@ -90,9 +91,17 @@ function UpdatesBody({ s, away }: { s: UpdateStatus; away: boolean }) {
         <SettingsCard s={s} />
         {s.settings.release_base_url && (
           <Card>
-            <CardHeader title={t.updates.publicSource} description={t.updates.publicSourceHint} />
-            <CardBody>
-              <a className="break-all text-sm underline" href={`${s.settings.release_base_url}/latest.json`} target="_blank" rel="noreferrer">{s.settings.release_base_url}</a>
+            <CardHeader className={SEC_HEAD} title={t.updates.publicSource} description={t.updates.publicSourceHint} />
+            <CardBody className={SEC_BODY}>
+              <a
+                className="inline-flex items-center gap-1.5 break-all font-mono text-sm text-title underline decoration-border underline-offset-4 hover:decoration-current"
+                href={`${s.settings.release_base_url}/latest.json`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {s.settings.release_base_url}
+                <ExternalLink className="size-3.5 shrink-0 text-description" />
+              </a>
             </CardBody>
           </Card>
          )}
@@ -142,9 +151,9 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
   ) : null
 
   return (
-    <Card className="rounded-xl">
+    <Card>
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         description={
           s.checked_at
             ? t.updates.lastChecked(relTime(lang, s.checked_at)) + (s.next_check_at ? ` · ${t.updates.nextCheck(relTime(lang, s.next_check_at))}` : '')
@@ -165,7 +174,7 @@ function VersionCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
           </>
         }
       />
-      <CardBody className={cn('grid min-w-0 gap-8 p-5', showNotes && '@[56rem]/updates:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]')}>
+      <CardBody className={cn(SEC_BODY, 'grid min-w-0 gap-8', showNotes && '@[56rem]/updates:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]')}>
         <div className="flex min-w-0 flex-col gap-4">
           <dl className="flex min-w-0 flex-col divide-y divide-border-light" data-testid="update-versions">
             <VersionTile label={t.updates.current} value={fmtVersion(s.current)} badge={s.dev ? <Badge tone="warn">{t.updates.devBuild}</Badge> : null} />
@@ -312,10 +321,8 @@ function UpgradeDialog({ s, open, onOpenChange }: { s: UpdateStatus; open: boole
               <p>{t.updates.unsignedHint}</p>
               <label className="mt-2 flex cursor-pointer items-center gap-2.5 text-base text-title">
                 <Checkbox
-                  type="checkbox"
                   checked={ack}
                   onChange={(e) => setAck(e.target.checked)}
-                  className="size-4 shrink-0 accent-[var(--primary)]"
                   data-testid="unsigned-ack"
                 />
                 {t.updates.confirm.unsignedAck}
@@ -341,14 +348,14 @@ function ProgressCard({ s, restarting }: { s: UpdateStatus; restarting: boolean 
   const download = u.download
   const percent = download && download.total_bytes > 0 ? Math.min(100, Math.max(0, (download.received_bytes / download.total_bytes) * 100)) : null
   return (
-    <Card data-testid="upgrade-progress" className="rounded-xl">
+    <Card data-testid="upgrade-progress">
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         icon={failed ? <CircleAlert className="text-danger-fg" /> : done ? <Check className="text-success-fg" /> : <Spinner />}
         title={failed ? t.updates.failedTitle : done ? t.updates.doneTitle(target) : restarting ? t.updates.restarting : t.updates.progressTitle(target)}
         description={restarting ? t.updates.restartingHint : undefined}
       />
-      <CardBody className="flex flex-col gap-4 pb-5 pt-4">
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
         <ol className="grid gap-2 @[48rem]/updates:grid-cols-2 @[80rem]/updates:grid-cols-3" aria-label={t.updates.progressTitle(target)}>
           {PANEL_STEPS.map((step, i) => {
             const state = done ? 'done' : failed ? (i < stepIdx ? 'done' : 'idle') : i < stepIdx ? 'done' : i === stepIdx ? 'now' : 'idle'
@@ -426,9 +433,9 @@ function LastResult({ s }: { s: UpdateStatus }) {
   const from = fmtVersion(r.from)
   const to = fmtVersion(r.to)
   return (
-    <Card className="rounded-xl">
-      <CardHeader className="pt-5" title={t.capabilityViews.lastUpgrade} />
-      <CardBody className="py-5">
+    <Card>
+      <CardHeader className={SEC_HEAD} title={t.capabilityViews.lastUpgrade} />
+      <CardBody className={SEC_BODY}>
         {r.ok ? (
           <Callout tone="ok">{t.updates.lastOk(from, to, at)}</Callout>
         ) : (
@@ -483,9 +490,9 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
   const upgradable = nodes.filter((n) => n.update === 'pending' || n.update === 'failed')
   const allCurrent = nodes.length > 0 && nodes.every((n) => n.update === 'current')
   return (
-    <Card className="rounded-xl">
+    <Card>
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         icon={<Server />}
         title={t.updates.nodes.title}
         description={t.updates.nodes.description}
@@ -498,7 +505,7 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
           )
         }
       />
-      <CardBody className="pb-5 pt-4">
+      <CardBody className={SEC_BODY}>
         {nodes.length === 0 ? (
           <p className="font-desc text-sm text-description">{t.updates.nodes.none}</p>
         ) : (
@@ -506,7 +513,7 @@ function NodesCard({ s, busy }: { s: UpdateStatus; busy: boolean }) {
             {allCurrent && <p className="mb-3 font-desc text-sm text-description">{t.updates.nodes.allCurrent}</p>}
             <ul className="flex min-w-0 flex-col divide-y divide-border-light" data-testid="update-nodes">
               {nodes.map((n) => (
-                <li key={n.id} className="flex flex-col gap-2 px-3 py-3">
+                <li key={n.id} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
                     <Tile sm>
                       <Server />
@@ -603,9 +610,9 @@ function SettingsCard({ s }: { s: UpdateStatus }) {
   const endOk = validWindowTime(end)
   const dirty = start.trim() !== s.settings.window_start || end.trim() !== s.settings.window_end
   return (
-    <Card className="flex min-w-0 flex-col rounded-xl">
-      <CardHeader className="pt-5" icon={<Settings2 />} title={t.updates.settings.title} description={t.updates.settings.description} />
-      <CardBody className="flex flex-1 flex-col gap-3 pb-5 pt-4">
+    <Card className="flex min-w-0 flex-col">
+      <CardHeader className={SEC_HEAD} icon={<Settings2 />} title={t.updates.settings.title} description={t.updates.settings.description} />
+      <CardBody className={`${SEC_BODY} flex flex-1 flex-col gap-3`}>
         <SettingRow
           title={t.updates.settings.auto}
           hint={t.updates.settings.autoHint}

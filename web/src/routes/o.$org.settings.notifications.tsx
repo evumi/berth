@@ -16,14 +16,15 @@ import { errorText, useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { CopyButton, ErrorState, Mono, Segmented } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardFooter, CardHeader, Tile } from '@/components/ui/card'
+import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Checkbox, Field, Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
-import { tabCls, tabListCls } from '@/components/ui/tabs'
+import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 
 export const Route = createFileRoute('/o/$org/settings/notifications')({
   validateSearch: (s: Record<string, unknown>): { section?: 'templates' } => (s.section === 'templates' ? { section: 'templates' } : {}),
@@ -65,6 +66,7 @@ function NotificationsPage() {
   const isOwner = can(useOrgRole(org), 'owner')
   // Templates are owner-only; a shared link to that tab falls back to channels for others.
   const section = isOwner ? Route.useSearch().section ?? 'channels' : 'channels'
+  const navRef = useActiveTabScroll(section)
   const settings = useQuery(q.notifications(org))
   const projectsQ = useQuery(q.projects(org))
   const projectNames = React.useMemo(() => {
@@ -103,9 +105,9 @@ function NotificationsPage() {
   const items = data.items
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-8">
       {isOwner && (
-        <nav aria-label={t.notify.tabs.label} className={tabListCls}>
+        <nav ref={navRef} aria-label={t.notify.tabs.label} className={tabListCls}>
           {(['channels', 'templates'] as const).map((item) => (
             <Link key={item} to="/o/$org/settings/notifications" params={{ org }} search={item === 'channels' ? {} : { section: item }} aria-current={section === item ? 'page' : undefined} className={tabCls(section === item)}>
               {t.notify.tabs[item]}
@@ -118,7 +120,7 @@ function NotificationsPage() {
       {section === 'channels' && <>
       <Card>
         <CardHeader
-          className="pt-5"
+          className={SEC_HEAD}
           title={t.notify.title}
           description={t.notify.subtitle}
           actions={
@@ -131,6 +133,7 @@ function NotificationsPage() {
             )
           }
         />
+        <CardBody className={SEC_BODY}>
         {items.length === 0 ? (
           <div>
             <EmptyState
@@ -149,11 +152,11 @@ function NotificationsPage() {
             />
           </div>
         ) : (
-          <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
+          <ul className="divide-y divide-border-light border-t border-border-light">
             {items.map((c) => {
               const Icon = KIND_ICON[c.kind]
               return (
-                <li key={c.id} className="flex items-start gap-3 py-4">
+                <li key={c.id} className="flex items-start gap-3 py-4 last:pb-0">
                   <Tile sm>
                     <Icon />
                   </Tile>
@@ -202,10 +205,11 @@ function NotificationsPage() {
             })}
           </ul>
         )}
+        </CardBody>
       </Card>
       <Card>
-        <CardHeader className="pt-5" title={t.notify.language} description={t.notify.languageHint} />
-        <div className="pb-5 pt-3">
+        <CardHeader className={SEC_HEAD} title={t.notify.language} description={t.notify.languageHint} />
+        <CardBody className={SEC_BODY}>
           <Segmented
             value={data.language}
             onChange={(language) =>
@@ -220,8 +224,8 @@ function NotificationsPage() {
             ]}
             className={cn(!isOwner && 'pointer-events-none opacity-60')}
           />
-        </div>
-        <CardFooter className="min-h-14 justify-start py-3">
+        </CardBody>
+        <CardFooter className={cn(SEC_FOOT, 'justify-start')}>
           <span className="font-desc text-sm text-description">{t.orgSettings.terminalFooter}</span>
         </CardFooter>
       </Card>
@@ -618,7 +622,7 @@ function ChannelDialog({
                   ]}
                 />
               </Field>
-              <details className="rounded-md border border-border-light px-3 py-2" open={gateway.trim() !== HONK_DEFAULT_GATEWAY}>
+              <details className="rounded-lg bg-fill-weak px-3.5 py-2.5" open={gateway.trim() !== HONK_DEFAULT_GATEWAY}>
                 <summary className="cursor-pointer text-sm font-medium text-title">{t.notify.advanced}</summary>
                 <div className="mt-3">
                   <Field label={t.notify.fields.gateway} htmlFor="n-gateway" hint={gatewayBad ? t.notify.honkGatewayBad : t.notify.honkGatewayHint}>

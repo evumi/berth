@@ -65,7 +65,7 @@ function DeploymentPage() {
     return (
       <div className="flex flex-col gap-4">
         {back}
-        <Card className="p-5">
+        <Card className="py-2">
           <Skeleton className="h-6 w-72 max-w-full" />
           <Skeleton className="mt-3 h-4 w-48" />
           <Skeleton className="mt-8 h-24 w-full" />
@@ -83,7 +83,7 @@ function DeploymentPage() {
           {missing ? (
             <EmptyState icon={FileQuestion} title={t.deployments.notFoundTitle} body={t.deployments.notFoundBody} />
           ) : (
-            <ErrorState error={detail.error} onRetry={() => void detail.refetch()} className="m-4" />
+            <ErrorState error={detail.error} onRetry={() => void detail.refetch()} className="my-4" />
           )}
         </Card>
       </div>
@@ -160,9 +160,9 @@ function Detail({ back }: { back: React.ReactNode }) {
     <div className="flex flex-col gap-4">
       {back}
       {detail.data?.build && <RemoteBuildInfo build={detail.data.build} />}
-      <Card className={cn('overflow-hidden', active && 'border-info-border')}>
-        {active && <div className="indeterminate h-0.5 bg-info-bg" aria-hidden />}
-        <div className="flex flex-col gap-5 p-4 sm:p-5">
+      <Card>
+        {active && <div className="indeterminate mb-4 h-0.5 rounded-full bg-info-bg" aria-hidden />}
+        <div className="flex flex-col gap-5">
           <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
@@ -344,7 +344,7 @@ function Detail({ back }: { back: React.ReactNode }) {
         </Callout>
       )}
 
-      <Card className="flex flex-col gap-4 p-4 sm:p-5">
+      <Card className="flex flex-col gap-4 border-t border-border-light pt-6">
         {dep.logs_pruned ? (
           <PrunedNotice />
         ) : (
@@ -354,11 +354,11 @@ function Detail({ back }: { back: React.ReactNode }) {
               <Segmented size="sm" value={view} onChange={setView} options={viewOptions} className="self-start" />
               {view === 'log' ? (
                 !active && stored.isPending ? (
-                  <div className="h-64 w-full animate-skeleton rounded-md bg-term-bg" />
+                  <Skeleton className="h-64 w-full rounded-md" />
                 ) : logText ? (
                   <BuildLogViewer depId={dep.id} text={logText} className="max-h-[60vh] min-h-40" />
                 ) : (
-                  <p className="rounded-md border border-dashed border-border-light px-4 py-6 text-center font-desc text-base text-description">
+                  <p className="rounded-lg bg-fill-weak px-4 py-6 text-center font-desc text-sm text-description">
                     {active ? t.common.loading : t.deployments.noDeployLog}
                   </p>
                 )

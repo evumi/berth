@@ -269,9 +269,9 @@ function ValkeyMembers({ org, project, caps, isOwner }: { org: string; project: 
         )}
       </div>
       {v.member_status?.length > 1 && (
-        <ul className="mt-2 divide-y divide-border-light rounded-lg border border-border-light" data-testid="valkey-member-list">
+        <ul className="mt-2 divide-y divide-border-light border-y border-border-light" data-testid="valkey-member-list">
           {v.member_status.map((x) => (
-            <li key={x.ordinal} className="flex items-center justify-between gap-3 px-3 py-2 font-desc text-sm">
+            <li key={x.ordinal} className="flex items-center justify-between gap-3 py-2.5 font-desc text-sm">
               <span className="flex min-w-0 items-center gap-2">
                 <Dot tone={x.running ? 'ok' : 'danger'} />
                 <span className="text-title">{t.caps.membersRole[x.role]}</span>
@@ -370,8 +370,8 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
           )}
         </span>
       </div>
-      <ul className="mt-3 divide-y divide-border-light rounded-lg border border-border-light" data-testid="storage-ha-members">
-        <li className="flex items-center justify-between gap-3 px-3 py-2 font-desc text-sm">
+      <ul className="mt-3 divide-y divide-border-light border-y border-border-light" data-testid="storage-ha-members">
+        <li className="flex items-center justify-between gap-3 py-2.5 font-desc text-sm">
           <span className="flex min-w-0 items-center gap-2">
             <Dot tone={v.status === 'ready' ? 'ok' : v.status === 'failed' ? 'danger' : 'progress'} />
             <span className="text-title">{t.storage.ha.primary}</span>
@@ -379,7 +379,7 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
           <Mono className="truncate text-xs text-description">{v.node_name || (v.node_id ? nodeName(v.node_id) : '—')}</Mono>
         </li>
         {standbys.map((s) => (
-          <li key={s.node_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3 py-2 font-desc text-sm">
+          <li key={s.node_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2.5 font-desc text-sm">
             <span className="flex min-w-0 items-center gap-2">
               <Dot tone={standbyTone[s.status]} pulse={standbyTone[s.status] === 'progress'} />
               <span className="text-title">{t.storage.ha.standby}</span>
@@ -438,11 +438,11 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
           }
         >
           {choices.length ? (
-            <fieldset className="flex flex-col gap-2" aria-label={t.storage.ha.edit}>
+            <fieldset className="flex flex-col gap-1 rounded-lg bg-fill-weak p-2" aria-label={t.storage.ha.edit}>
               {choices.map((n) => {
                 const checked = !!editing?.includes(n.id)
                 return (
-                  <label key={n.id} className="flex items-center gap-2 font-desc text-sm text-title">
+                  <label key={n.id} className="flex min-h-8 cursor-pointer items-center gap-2 rounded-md px-2 py-1 font-desc text-sm text-title transition-colors hover:bg-fill">
                     <Checkbox
                       checked={checked}
                       disabled={!checked && (editing?.length ?? 0) >= 2}

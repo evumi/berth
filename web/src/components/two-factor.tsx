@@ -14,7 +14,7 @@ import { Button } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, toast } from './ui/feedback'
-import { Field, Input } from './ui/input'
+import { Checkbox, Field, Input } from './ui/input'
 import { QrCode } from './qr-code'
 
 const shown = (e: unknown) => (e && !isStepUpCancelled(e) ? e : null)
@@ -166,15 +166,15 @@ function RecoveryCodesDialog({ codes, email, title, onDone }: { codes: string[];
         footer={<Button type="button" variant="primary" disabled={!saved} onClick={onDone}>{s.done}</Button>}
       >
         <div className="flex flex-col gap-4">
-          <ul aria-label={s.recoveryCodesLabel} data-testid="recovery-codes" className="grid grid-cols-1 gap-x-6 gap-y-1.5 rounded-md border border-border-light bg-fill-weak px-4 py-3 font-mono text-base text-title min-[420px]:grid-cols-2">
+          <ul aria-label={s.recoveryCodesLabel} data-testid="recovery-codes" className="grid grid-cols-1 gap-x-6 gap-y-1.5 rounded-lg bg-fill-weak px-4 py-3 font-mono text-base text-title min-[420px]:grid-cols-2">
             {codes.map((c) => <li key={c}>{formatRecoveryCode(c)}</li>)}
           </ul>
           <div className="flex flex-wrap gap-2">
             <CopyButton value={text} label={s.copyCodes} />
             <Button size="sm" variant="outline" onClick={download}><Download aria-hidden />{s.downloadCodes}</Button>
           </div>
-          <label className="flex items-start gap-2.5 text-base text-title">
-            <input type="checkbox" className="mt-[3px]" checked={saved} onChange={(ev) => setSaved(ev.target.checked)} />
+          <label className="flex cursor-pointer items-start gap-2.5 text-base text-title">
+            <Checkbox className="mt-0.5" checked={saved} onChange={(ev) => setSaved(ev.target.checked)} />
             {s.savedCodes}
           </label>
         </div>

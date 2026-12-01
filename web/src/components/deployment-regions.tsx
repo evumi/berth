@@ -121,8 +121,8 @@ export function RegionsView(p: RegionsViewProps) {
           onClick={() => !auto && p.onAuto()}
           data-testid="regions-auto"
           className={cn(
-            'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
-            auto && 'border-primary bg-fill-weak hover:border-primary',
+            'flex items-start gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3.5 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-transparent disabled:hover:bg-fill-weak',
+            auto && 'border-primary bg-surface shadow-xs hover:border-primary hover:bg-surface',
           )}
         >
           <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', auto && 'border-primary')}>
@@ -159,8 +159,8 @@ export function RegionsView(p: RegionsViewProps) {
                     onClick={() => p.onToggle(o.region)}
                     data-testid={`region-option-${o.region}`}
                     className={cn(
-                      'flex items-center gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
-                      on && 'border-primary bg-fill-weak hover:border-primary',
+                      'flex items-center gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3.5 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-transparent disabled:hover:bg-fill-weak',
+                      on && 'border-primary bg-surface shadow-xs hover:border-primary hover:bg-surface',
                     )}
                   >
                     <span className={cn('grid size-5 shrink-0 place-items-center rounded-full border border-border text-xs font-semibold tabular-nums', on && 'border-primary bg-primary text-on-primary')}>
@@ -246,7 +246,7 @@ function CurrentPlacement({ r, plan, envName }: { r: R; plan: PlacementPlan; env
   const rows = distribution(plan)
   const running = plan.instances.length > 0 || rows.some((x) => x.instances > 0)
   return (
-    <div className="rounded-lg border border-border-light bg-fill-weak px-3 py-2.5" data-testid="regions-current">
+    <div className="rounded-lg bg-fill-weak px-3.5 py-3" data-testid="regions-current">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <span className="text-base font-medium text-title">{r.current}</span>
         <span className="font-desc text-xs text-description">

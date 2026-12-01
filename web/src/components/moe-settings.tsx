@@ -184,7 +184,7 @@ function ScriptPanel({ org, project, kind, owner, settings }: { org: string; pro
         <p className="font-desc text-sm text-description">{t.active}</p>
         <p className="font-medium text-title">{active ? t.activeVersion(active.name, relTime(lang, active.created_at)) : binding?.version_id || t.activeNone}</p>
       </div>
-      {owner && binding?.version_id && <Button size="sm" variant="ghost" onClick={() => setConfirmOff(true)}>{t.versions.disable}</Button>}
+      {owner && binding?.version_id && <Button size="sm" variant="danger-ghost" onClick={() => setConfirmOff(true)}>{t.versions.disable}</Button>}
     </div>
 
     <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">

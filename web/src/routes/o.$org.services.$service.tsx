@@ -243,7 +243,6 @@ function ServiceLayout() {
         </div>
       )}
 
-
       <div className="min-w-0">
         {/* A cold tab chunk must leave the service header mounted too. */}
         <Suspense fallback={<PageSkeleton />}><Outlet /></Suspense>

@@ -265,7 +265,7 @@ export function NodeIngressDialog({
                 <div
                   role="status"
                   aria-live="polite"
-                  className="rounded-xl border border-border bg-secondary px-4 py-3"
+                  className="rounded-lg bg-fill-weak px-4 py-3"
                 >
                   <div className="flex items-center gap-2 text-sm font-medium text-title">
                     <Spinner className="shrink-0 motion-reduce:animate-none" />
@@ -300,7 +300,7 @@ export function NodeIngressDialog({
                               ? 'bg-success-bg text-success-fg'
                               : active
                                 ? 'bg-primary text-on-primary'
-                                : 'bg-secondary text-disabled',
+                                : 'bg-fill text-disabled',
                           )}
                         >
                           {done ? (
@@ -399,7 +399,7 @@ export function NodeIngressDialog({
                     <div
                       key={record.host}
                       data-testid="ingress-dns-record"
-                      className="rounded-xl border p-4"
+                      className="rounded-lg border border-border-light bg-surface p-4"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="break-all font-medium">
@@ -462,7 +462,7 @@ export function NodeIngressDialog({
                         </div>
                       )}
                       {covered.length > 0 && (
-                        <details className="mt-3 rounded-lg bg-secondary px-3 py-2 text-sm">
+                        <details className="mt-3 rounded-lg bg-fill-weak px-3 py-2 text-sm">
                           <summary className="cursor-pointer text-subtitle">
                             {t.covered} · {covered.length}
                           </summary>
@@ -531,7 +531,7 @@ export function NodeIngressDialog({
                           <div
                             key={record.host}
                             data-testid="ingress-blocked-record"
-                            className="rounded-xl border border-danger-border p-4"
+                            className="rounded-lg border border-danger-border bg-danger-wash p-4"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <span className="break-all font-medium">

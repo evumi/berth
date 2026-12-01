@@ -9,6 +9,7 @@ import { errorText, useT } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { PageHeader } from '@/components/common'
 import { PlannedList, WarningList } from '@/components/import-plan'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
 import { Field, Input } from '@/components/ui/input'
@@ -86,9 +87,10 @@ function ComposeImport() {
         title={t.compose.title}
         description={t.compose.subtitle}
       />
-      <div className="grid items-start gap-3 lg:grid-cols-2">
+      <div className="grid items-start gap-6 lg:grid-cols-2 lg:gap-8">
         <Card className="flex min-w-0 flex-col">
           <CardHeader
+            className={SEC_HEAD}
             title={t.compose.file}
             actions={
               <>
@@ -100,7 +102,7 @@ function ComposeImport() {
               </>
             }
           />
-          <CardBody className="flex flex-1 flex-col gap-4">
+          <CardBody className={`${SEC_BODY} flex flex-1 flex-col gap-4`}>
             <div
               className="relative flex-1"
               onDragOver={(e) => e.preventDefault()}
@@ -123,7 +125,7 @@ function ComposeImport() {
             {fileError && <p className="font-desc text-xs text-danger-fg">{fileError}</p>}
             <p className="font-desc text-xs text-description">{t.compose.never}</p>
             {needsRepo && (
-              <div className="grid gap-3 rounded-lg border border-border-light bg-fill-weak p-3 sm:grid-cols-[1fr_8rem]">
+              <div className="grid gap-3 rounded-lg bg-fill-weak p-3.5 sm:grid-cols-[1fr_8rem]">
                 <Field label={t.compose.repoUrl} htmlFor="c-repo" hint={t.compose.repoHint} error={!repoOk ? t.wizard.repoUrlInvalid : undefined}>
                   <Input id="c-repo" inputMode="url" value={repoUrl} onChange={(e) => (setRepoUrl(e.target.value), setPlan(null))} placeholder="https://github.com/you/app" className="font-mono" />
                 </Field>
@@ -133,7 +135,7 @@ function ComposeImport() {
               </div>
             )}
           </CardBody>
-          <CardFooter>
+          <CardFooter className={`${SEC_FOOT} justify-end`}>
             <Button variant="primary" disabled={!yaml.trim() || !repoOk || !canWrite} loading={check.isPending} onClick={() => check.mutate()}>
               {!check.isPending && <ListChecks />}
               {t.compose.check}
@@ -142,8 +144,8 @@ function ComposeImport() {
         </Card>
 
         <Card className="flex min-w-0 flex-col">
-          <CardHeader title={t.compose.planTitle} description={plan ? undefined : t.compose.planEmpty} />
-          <CardBody className="flex flex-1 flex-col gap-5">
+          <CardHeader className={SEC_HEAD} title={t.compose.planTitle} description={plan ? undefined : t.compose.planEmpty} />
+          <CardBody className={`${SEC_BODY} flex flex-1 flex-col gap-5`}>
             {problems ? (
               <div className="flex flex-col gap-2" role="alert">
                 <h3 className="flex items-center gap-1.5 text-base font-medium text-danger-fg">
@@ -180,7 +182,7 @@ function ComposeImport() {
             {apply.error != null && <Callout tone="danger">{errorText(t, apply.error)}</Callout>}
           </CardBody>
           {plan && (
-            <CardFooter>
+            <CardFooter className={`${SEC_FOOT} justify-end`}>
               <Button variant="primary" loading={apply.isPending} onClick={() => apply.mutate()}>
                 {t.compose.import(plan.planned?.length ?? 0)}
               </Button>

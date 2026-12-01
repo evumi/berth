@@ -26,9 +26,10 @@ import { NodeOverview, NodeUsageList } from '@/components/node-charts'
 import { OfflineReportDialog, OfflineStatus, PanelBackendsCard, TakeOfflineDialog } from '@/components/node-operations'
 import { canBringOnline, canTakeOffline } from '@/lib/node-ops'
 import { Badge } from '@/components/ui/badge'
-import { tabCls, tabListCls } from '@/components/ui/tabs'
+import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 import { Button } from '@/components/ui/button'
-import { Card, Tile } from '@/components/ui/card'
+import { Card, CardBody, CardHeader, Tile } from '@/components/ui/card'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { EngineBadge } from '@/components/node-engine'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
@@ -224,7 +225,7 @@ function NodeWarnings({ nodes }: { nodes: BerthNode[] }) {
         {withWarnings.map((n) => (
           <li
             key={n.id}
-            className="flex flex-col gap-3 rounded-md border border-border-light bg-surface-medium p-3 sm:flex-row sm:gap-4"
+            className="flex flex-col gap-3 rounded-md bg-surface-medium p-3 sm:flex-row sm:gap-4"
           >
             <span className="flex shrink-0 items-center gap-2 self-start sm:w-40">
               <Tile sm>
@@ -257,6 +258,7 @@ function NodesPage() {
   const t = useT()
   const { org } = Route.useParams()
   const tab: NodeTab = Route.useSearch().tab ?? 'nodes'
+  const navRef = useActiveTabScroll(tab)
   const lang = useLang()
   const qc = useQueryClient()
   const me = useMe()
@@ -427,7 +429,7 @@ function NodesPage() {
         <ErrorState error={nodes.error} onRetry={() => nodes.refetch()} />
       ) : (
         <div className="flex flex-col gap-5">
-          <nav aria-label={t.nodes.tabs.label} className={tabListCls} data-testid="nodes-tabs">
+          <nav ref={navRef} aria-label={t.nodes.tabs.label} className={tabListCls} data-testid="nodes-tabs">
             {NODE_TABS.map((value) => (
               <Link
                 key={value}
@@ -452,12 +454,14 @@ function NodesPage() {
             </div>
           )}
           {tab === 'panel' && (
-            <div className="flex flex-col gap-6">
-              <div className="grid items-start gap-4 xl:grid-cols-2">
+            <div className="flex flex-col gap-8">
+              <div className="grid items-start gap-8 xl:grid-cols-2">
                 <PanelEndpointsCard nodes={items} />
                 <PanelBackendsCard />
               </div>
-              <PanelMoveCard nodes={items} />
+              <div className="border-t border-border-light pt-8">
+                <PanelMoveCard nodes={items} />
+              </div>
             </div>
           )}
           {tab === 'nodes' && (
@@ -595,7 +599,7 @@ function DrainList({ title, empty, items }: { title: string; empty: string; item
       {items.length === 0 ? (
         <p className="mt-1 font-desc text-sm text-description">{empty}</p>
       ) : (
-        <ul className="mt-2 flex flex-col divide-y divide-border-light rounded-md border border-border-light">
+        <ul className="mt-2 flex flex-col divide-y divide-border-light rounded-lg bg-fill-weak">
           {items.map((d) => (
             <li key={`${d.service_id}/${d.environment_id}`} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
               <span className="min-w-0 break-all font-mono text-title">{d.service_name}</span>
@@ -665,14 +669,9 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
     setRejected(false)
   }
   return (
-    <Card className="flex min-w-0 flex-col gap-4 p-4" data-testid="panel-endpoints">
-      <div>
-        <div className="flex items-center gap-2 text-base font-medium text-title">
-          <Globe className="size-4" />
-          {t.nodes.panel.title}
-        </div>
-        <p className="mt-1 font-desc text-sm text-subtitle">{t.nodes.panel.body}</p>
-      </div>
+    <Card className="min-w-0" data-testid="panel-endpoints">
+      <CardHeader className={SEC_HEAD} icon={<Globe />} title={t.nodes.panel.title} description={t.nodes.panel.body} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
       {panel.isError ? (
         <ErrorState error={panel.error} onRetry={() => panel.refetch()} />
       ) : (
@@ -697,7 +696,7 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
                     />
                     <Button
                       size="icon-sm"
-                      variant="ghost"
+                      variant="danger-ghost"
                       aria-label={t.nodes.panel.remove}
                       disabled={save.isPending}
                       onClick={() => setRows(draft.filter((_, j) => j !== i))}
@@ -751,11 +750,11 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
             {panel.data && (panel.data.nodes ?? []).length === 0 ? (
               <p className="font-desc text-sm text-description">{t.nodes.panel.statusEmpty}</p>
             ) : (
-              <ul className="flex flex-col divide-y divide-border-light rounded-md border border-border-light">
+              <ul className="flex flex-col divide-y divide-border-light">
                 {(panel.data?.nodes ?? []).map((s) => {
                   const state = agentEndpointState(saved, s)
                   return (
-                    <li key={s.node_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
+                    <li key={s.node_id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-sm first:pt-0 last:pb-0">
                       <span className="min-w-0 break-all font-mono text-title">{names.get(s.node_id) ?? s.node_id}</span>
                       <Badge tone={state === 'current' ? 'ok' : state === 'outdated' ? 'warn' : 'neutral'}>{t.nodes.panel.state[state]}</Badge>
                     </li>
@@ -767,6 +766,7 @@ function PanelEndpointsCard({ nodes }: { nodes: BerthNode[] }) {
           </div>
         </>
       )}
+      </CardBody>
     </Card>
   )
 }
@@ -822,7 +822,7 @@ function AddNodeDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (v
         }
       >
         <div className="flex flex-col gap-4">
-          <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg border border-border-light bg-fill-weak p-4 transition-colors hover:bg-fill">
+          <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg bg-fill-weak p-4 transition-colors hover:bg-fill">
             <span>
               <span className="block text-base font-medium text-title">{t.nodes.ingress}</span>
               <span className="mt-0.5 block font-desc text-sm text-description">{t.nodes.ingressHint}</span>

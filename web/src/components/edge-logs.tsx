@@ -127,7 +127,7 @@ export function EdgeLogsDialog({
           <pre
             tabIndex={0}
             aria-label={t.title}
-            className="h-80 overflow-auto whitespace-pre-wrap break-all rounded-md border border-border-light bg-secondary p-3 font-mono text-xs leading-6 text-body"
+            className="h-80 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-term-border bg-term-bg p-3 font-mono text-xs leading-6 text-term-fg scrollbar-thin"
           >
             {lines || (!snapshot && !failed ? t.loading : t.empty)}
           </pre>

@@ -38,10 +38,10 @@ export function projectDeleteImpact(t: Dict, services: Pick<Service, 'name' | 'v
 
 export function ImpactList({ lines }: { lines: ImpactLine[] }) {
   return (
-    <ul className="flex flex-col gap-1.5" data-testid="delete-impact">
+    <ul className="flex flex-col gap-2 rounded-lg bg-danger-wash px-3.5 py-3" data-testid="delete-impact">
       {lines.map((l) => (
-        <li key={l.text} className="flex gap-2 font-desc text-sm">
-          <span aria-hidden className={l.tone === 'danger' ? 'mt-1.5 size-1.5 shrink-0 rounded-full bg-danger-fg' : 'mt-1.5 size-1.5 shrink-0 rounded-full bg-description'} />
+        <li key={l.text} className="flex gap-2.5 font-desc text-sm">
+          <span aria-hidden className={l.tone === 'danger' ? 'mt-[7px] size-1.5 shrink-0 rounded-full bg-danger-fg' : 'mt-[7px] size-1.5 shrink-0 rounded-full bg-description'} />
           <span className={l.tone === 'danger' ? 'font-medium text-danger-fg' : 'text-subtitle'}>{l.text}</span>
         </li>
       ))}

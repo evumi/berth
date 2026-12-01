@@ -20,6 +20,7 @@ import {
 import { can, useOrgRole } from '@/components/shell'
 import { Mono, PageHeader } from '@/components/common'
 import { CodeEditor } from '@/components/code-editor'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardFooter, CardHeader, Tile } from '@/components/ui/card'
@@ -77,9 +78,10 @@ function ImportPage() {
   return (
     <>
       <PageHeader title={x.importTitle} description={x.importSubtitle} />
-      <div className="grid items-start gap-3 lg:grid-cols-2">
+      <div className="grid items-start gap-6 lg:grid-cols-2 lg:gap-8">
         <Card className="flex min-w-0 flex-col">
           <CardHeader
+            className={SEC_HEAD}
             title={x.file}
             actions={
               <>
@@ -98,7 +100,7 @@ function ImportPage() {
               </>
             }
           />
-          <CardBody className="flex flex-1 flex-col gap-4">
+          <CardBody className={`${SEC_BODY} flex flex-1 flex-col gap-4`}>
             <div
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
@@ -139,7 +141,7 @@ function ImportPage() {
             <fieldset className="flex flex-col gap-2">
               <legend className="mb-1 text-base font-medium text-title">{x.conflict}</legend>
               {policies.map((p) => (
-                <label key={p} className="flex items-start gap-2.5">
+                <label key={p} className="flex cursor-pointer items-start gap-2.5">
                   <Radio
                     name="import-policy"
                     value={p}
@@ -158,7 +160,7 @@ function ImportPage() {
               ))}
             </fieldset>
           </CardBody>
-          <CardFooter>
+          <CardFooter className={`${SEC_FOOT} justify-end`}>
             <Button variant="primary" disabled={!text.trim() || !canWrite} loading={check.isPending} onClick={() => check.mutate()}>
               {!check.isPending && <ListChecks />}
               {x.check}
@@ -167,8 +169,8 @@ function ImportPage() {
         </Card>
 
         <Card className="flex min-w-0 flex-col">
-          <CardHeader title={x.planTitle} description={plan ? x.summary(plan.summary) : x.planEmpty} />
-          <CardBody className="flex flex-1 flex-col gap-4">
+          <CardHeader className={SEC_HEAD} title={x.planTitle} description={plan ? x.summary(plan.summary) : undefined} />
+          <CardBody className={`${SEC_BODY} flex flex-1 flex-col gap-4`}>
             {check.error ? (
               <Callout tone="danger">{errorText(t, check.error)}</Callout>
             ) : plan ? (
@@ -186,7 +188,7 @@ function ImportPage() {
             {apply.error != null && <Callout tone="danger">{errorText(t, apply.error)}</Callout>}
           </CardBody>
           {plan && (
-            <CardFooter>
+            <CardFooter className={`${SEC_FOOT} justify-end`}>
               <Button variant="primary" disabled={!planWrites(plan)} loading={apply.isPending} onClick={() => apply.mutate()}>
                 {planWrites(plan) ? x.apply : x.nothing}
               </Button>
@@ -204,13 +206,11 @@ function PlanView({ plan }: { plan: ImportPlan }) {
     <div className="flex flex-col gap-4" data-testid="import-plan">
       <Callout tone={plan.values === 'imported' || plan.values === 'none' ? 'info' : 'warn'}>{x.values[plan.values]}</Callout>
       {groupPlan(plan.items).map((g) => (
-        <div key={g.project} className="overflow-hidden rounded-md border border-border-light">
-          <ul className="divide-y divide-border-light">
-            {g.items.map((it, i) => (
-              <PlanRow key={i} it={it} />
-            ))}
-          </ul>
-        </div>
+        <ul key={g.project} className="divide-y divide-border-light border-y border-border-light">
+          {g.items.map((it, i) => (
+            <PlanRow key={i} it={it} />
+          ))}
+        </ul>
       ))}
       {plan.warnings.length > 0 && (
         <div className="flex flex-col gap-1.5">
@@ -236,7 +236,7 @@ function PlanRow({ it }: { it: PlanItem }) {
   const x = useTransferText()
   const notes = [it.target && x.renamedTo(it.target), it.changes?.length ? x.changes(it.changes.join(', ')) : '', it.reason].filter(Boolean)
   return (
-    <li className="flex min-w-0 flex-col gap-1 px-3 py-2" data-testid={`plan-${it.kind}-${it.name}`}>
+    <li className="flex min-w-0 flex-col gap-1 py-2.5" data-testid={`plan-${it.kind}-${it.name}`}>
       <div className="flex min-w-0 items-center gap-2">
         <span className="w-16 shrink-0 font-desc text-xs text-description">{x.kind[it.kind]}</span>
         <Mono className="min-w-0 flex-1 truncate text-sm text-title">{itemLabel(it)}</Mono>

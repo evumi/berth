@@ -53,7 +53,7 @@ function Credentials() {
             </div>
             <div className="flex shrink-0 gap-0.5">
               {!unusable && <Button size="icon-sm" variant="ghost" aria-label={`${b.edit} ${c.name}`} title={b.edit} onClick={() => setEditing(c)}><Pencil /></Button>}
-              <Button size="icon-sm" variant="ghost" aria-label={`${b.remove} ${c.name}`} title={b.remove} onClick={() => setRemoving(c)}><Trash2 /></Button>
+              <Button size="icon-sm" variant="danger-ghost" aria-label={`${b.remove} ${c.name}`} title={b.remove} onClick={() => setRemoving(c)}><Trash2 /></Button>
             </div>
           </li>
         })}

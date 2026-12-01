@@ -8,6 +8,7 @@ import { useAccountText } from '@/i18n/accounts'
 import { SettingsSkeleton } from './settings-skeleton'
 import { AccountLinkResult } from './account-settings'
 import { ErrorState } from './common'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
 import { Card, CardBody, CardHeader } from './ui/card'
@@ -41,13 +42,16 @@ export function Invitations({ org }: { org: string }) {
   if (state.isPending) return <SettingsSkeleton variant="list" />
   if (state.isError) return <ErrorState error={state.error} onRetry={() => state.refetch()} />
   return <>
-    <Card><CardHeader title={a.invitations} description={a.invitationHint} /><CardBody>
-      <div className="mb-5 flex flex-wrap items-center justify-between gap-3"><p className="font-desc text-sm text-description">{!state.data.email_enabled && a.emailUnavailable}</p><Button variant="primary" onClick={() => setAdding(true)}>{a.invite}</Button></div>
-      {!state.data.items.length ? <div className="border-t border-border-light py-8 text-center"><p className="font-medium text-title">{a.emptyInvites}</p><p className="mt-1 font-desc text-sm text-description">{a.emptyHint}</p></div> : <ul className="divide-y divide-border-light border-t border-border-light">{state.data.items.map((i) => <li key={i.id} className="flex flex-wrap items-center justify-between gap-4 py-4">
-        <div className="min-w-0 space-y-1"><p className="break-all text-sm font-medium text-title">{i.email}</p><div className="flex flex-wrap items-center gap-2"><Badge tone="outline">{t.roles[normalizeRole(i.role)]}</Badge>{i.access_scope === 'selected_projects' && <Badge tone="neutral">{t.members.selectedProjects}{i.project_grants?.length ? ` (${i.project_grants.length})` : ''}</Badge>}<Badge tone={i.status === 'expired' ? 'neutral' : 'accent'}>{i.status === 'expired' ? a.expired : a.pending}</Badge><span className="font-desc text-xs text-description">{a.expires} {fmtDateTime(lang, i.expires_at)}</span></div></div>
-        <div className="flex flex-wrap gap-2"><Button size="sm" onClick={() => { change.reset(); setAction({ invite: i, kind: 'renew' }) }}>{a.renew}</Button>{state.data.email_enabled && <Button size="sm" onClick={() => { change.reset(); setAction({ invite: i, kind: 'send' }) }}>{a.resend}</Button>}<Button size="sm" variant="danger-ghost" onClick={() => { change.reset(); setAction({ invite: i, kind: 'revoke' }) }}>{a.revoke}</Button></div>
-      </li>)}</ul>}
-    </CardBody></Card>
+    <Card>
+      <CardHeader className={SEC_HEAD} title={a.invitations} description={a.invitationHint} actions={<Button size="sm" variant="primary" onClick={() => setAdding(true)}>{a.invite}</Button>} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
+        {!state.data.email_enabled && <Callout>{a.emailUnavailable}</Callout>}
+        {!state.data.items.length ? <div className="rounded-lg bg-fill-weak px-4 py-8 text-center"><p className="font-medium text-title">{a.emptyInvites}</p><p className="mt-1 font-desc text-sm text-description">{a.emptyHint}</p></div> : <ul className="divide-y divide-border-light border-t border-border-light">{state.data.items.map((i) => <li key={i.id} className="flex flex-wrap items-center justify-between gap-4 py-4 last:pb-0">
+          <div className="min-w-0 space-y-1"><p className="break-all text-sm font-medium text-title">{i.email}</p><div className="flex flex-wrap items-center gap-2"><Badge tone="outline">{t.roles[normalizeRole(i.role)]}</Badge>{i.access_scope === 'selected_projects' && <Badge tone="neutral">{t.members.selectedProjects}{i.project_grants?.length ? ` (${i.project_grants.length})` : ''}</Badge>}<Badge tone={i.status === 'expired' ? 'neutral' : 'accent'}>{i.status === 'expired' ? a.expired : a.pending}</Badge><span className="font-desc text-xs text-description">{a.expires} {fmtDateTime(lang, i.expires_at)}</span></div></div>
+          <div className="flex flex-wrap gap-2"><Button size="sm" onClick={() => { change.reset(); setAction({ invite: i, kind: 'renew' }) }}>{a.renew}</Button>{state.data.email_enabled && <Button size="sm" onClick={() => { change.reset(); setAction({ invite: i, kind: 'send' }) }}>{a.resend}</Button>}<Button size="sm" variant="danger-ghost" onClick={() => { change.reset(); setAction({ invite: i, kind: 'revoke' }) }}>{a.revoke}</Button></div>
+        </li>)}</ul>}
+      </CardBody>
+    </Card>
     {adding && <InviteDialog org={org} emailEnabled={state.data.email_enabled} onClose={() => setAdding(false)} />}
     <ConfirmDialog open={!!action} onOpenChange={(v) => { if (!v) setAction(null) }} title={action?.kind === 'revoke' ? a.revoke : action?.kind === 'send' ? a.resend : a.renew} body={<div className="space-y-3"><p className="break-all">{action?.invite.email}</p><p>{action?.kind === 'revoke' ? a.revokeHint : a.renewHint}</p>{change.error && <Callout tone="danger">{errorText(t, change.error)}</Callout>}</div>} danger={action?.kind === 'revoke'} loading={change.isPending} onConfirm={() => change.mutate()} />
     <Dialog open={!!result} onOpenChange={(v) => { if (!v) setResult(null) }}><DialogContent title={a.linkReady} footer={<Button onClick={() => setResult(null)}>{a.close}</Button>}>{result && <AccountLinkResult result={result} />}</DialogContent></Dialog>

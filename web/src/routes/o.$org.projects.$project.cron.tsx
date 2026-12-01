@@ -36,9 +36,10 @@ import { CodeBlock, InlineCode } from '@/components/code-block'
 import { ConfirmDialog } from '@/components/confirm'
 import { TerminalLog } from '@/components/deploy'
 import { useUserName } from '@/components/deployment'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { Badge, Chip } from '@/components/ui/badge'
 import { Button, Spinner } from '@/components/ui/button'
-import { Card, CardBody, CardHeader } from '@/components/ui/card'
+import { Card, CardBody, CardFooter, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
@@ -147,7 +148,7 @@ function OffJobs({ org, project }: { org: string; project: string }) {
   if (!prod || !jobs.data?.items.length) return null
   return (
     <Card data-testid="cron-off-jobs">
-      <CardHeader icon={<CalendarClock />} title={t.cron.offTitle} description={t.cron.offBody} />
+      <CardHeader className={SEC_HEAD} icon={<CalendarClock />} title={t.cron.offTitle} description={t.cron.offBody} />
       <JobsTable org={org} project={project} env={prod} jobs={jobs.data.items} canWrite={false} readOnly />
     </Card>
   )
@@ -209,7 +210,7 @@ function CronHistory({ org, project, env, canWrite }: { org: string; project: st
         {jobs.data?.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
       </NativeSelect>
       <RunsDialog key={job.id} org={org} project={project} env={env} job={job} canWrite={canWrite} onClose={() => {}} inline />
-    </> : <Card><CardBody><p className="font-desc text-sm text-description">{t.cron.runs.empty}</p></CardBody></Card>}
+    </> : <EmptyState icon={History} title={t.cron.runs.empty} />}
   </div>
 }
 
@@ -735,7 +736,7 @@ function JobDialog({ org, project, job, environment, onClose }: { org: string; p
                 )}
               </div>
               {!scheduleErr && (
-                <div className="rounded-md border border-border-light bg-fill-weak px-3 py-2" data-testid="cron-next-runs">
+                <div className="rounded-lg bg-fill-weak px-3.5 py-2.5" data-testid="cron-next-runs">
                   <div className="mb-1 font-desc text-xs font-medium text-subtitle">{t.cron.dialog.nextRuns}</div>
                   {preview.isFetching && !preview.data ? (
                     <span className="flex items-center gap-2 font-desc text-xs text-description">
@@ -835,7 +836,7 @@ function JobDialog({ org, project, job, environment, onClose }: { org: string; p
               />
             </Field>
 
-            <div className="flex flex-col divide-y divide-border-light rounded-lg border border-border-light">
+            <div className="flex flex-col divide-y divide-border-light rounded-lg bg-fill-weak">
               <SwitchLine id="cron-enabled" label={t.cron.dialog.enabled} hint={t.cron.dialog.enabledHint} checked={enabled} onChange={setEnabled} />
             </div>
             {err('form') && <Callout tone="danger">{err('form')}</Callout>}
@@ -866,7 +867,7 @@ function SwitchLine({ id, label, hint, checked, onChange }: { id: string; label:
 function RunsContainer({ inline, onClose, title, description, footer, children, className }: {
   inline: boolean; onClose: () => void; title: React.ReactNode; description: React.ReactNode; footer: React.ReactNode; children: React.ReactNode; className: string
 }) {
-  if (inline) return <Card><CardHeader title={title} description={description} /><CardBody className="min-w-0">{children}</CardBody><div className="flex flex-wrap justify-end gap-2 px-5 pb-5">{footer}</div></Card>
+  if (inline) return <Card><CardHeader className={SEC_HEAD} title={title} description={description} /><CardBody className={`${SEC_BODY} min-w-0`}>{children}</CardBody><CardFooter className={`${SEC_FOOT} justify-end`}>{footer}</CardFooter></Card>
   return <Dialog open onOpenChange={(open) => !open && onClose()}><DialogContent title={title} description={description} footer={footer} className={className}>{children}</DialogContent></Dialog>
 }
 
@@ -1073,6 +1074,7 @@ function FilesCard() {
   return (
     <Card data-testid="cron-files">
       <CardHeader
+        className={SEC_HEAD}
         icon={<FileCode2 />}
         title={t.cron.filesTitle}
         description={t.cron.filesBody}
@@ -1085,7 +1087,7 @@ function FilesCard() {
           </Button>
         }
       />
-      <CardBody className="flex flex-col gap-3">
+      <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <CodeBlock
           code={code}
           language={which === 'signature' ? 'javascript' : 'json'}

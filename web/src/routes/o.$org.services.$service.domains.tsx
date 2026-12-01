@@ -10,12 +10,13 @@ import { q, qk } from '@/lib/queries'
 import type { Domain, DomainState } from '@/lib/types'
 import { RE } from '@/lib/form'
 import { monitorsForHost, monitorUrlForHost } from '@/lib/alerts'
-import { useT, errorText } from '@/i18n'
+import { fmtDateTime, useLang, useT, errorText } from '@/i18n'
 import { canEditArchitecture, canManageMonitorsOrSilences, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton } from '@/components/common'
 import { MonitorDialog, useServiceMonitors, type MonitorPrefill } from '@/components/uptime'
 import { ConfirmDialog } from '@/components/confirm'
+import { SEC_HEAD } from '@/components/project-settings'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip } from '@/components/ui/menu'
 import { Button, Spinner } from '@/components/ui/button'
@@ -29,6 +30,7 @@ export const Route = createFileRoute('/o/$org/services/$service/domains')({
 
 function DomainsTab() {
   const t = useT()
+  const lang = useLang()
   const { org, svc, env } = useServiceEnv()
   const effRole = useEffectiveProjectRole(org, svc.project_id)
   const canWrite = canEditArchitecture(effRole)
@@ -70,16 +72,14 @@ function DomainsTab() {
   return (
     <div className="flex flex-col gap-6">
       <Card>
-        <CardHeader className="pt-5" icon={<Globe />} title={t.domains.title} description={`${t.domains.subtitle} · ${t.domains.autoRefresh}`} />
+        <CardHeader className={SEC_HEAD} icon={<Globe />} title={t.domains.title} description={`${t.domains.subtitle} · ${t.domains.autoRefresh}`} />
         {domains.isPending ? (
-          <div className="space-y-3 p-5">
+          <div className="space-y-3 pt-4">
             <Skeleton className="h-5 w-72 max-w-full" />
             <Skeleton className="h-5 w-56" />
           </div>
         ) : items.length === 0 ? (
-          <div className="pb-3">
-            <EmptyState icon={Globe} title={t.domains.emptyTitle} body={t.domains.emptyBody} className="py-8" />
-          </div>
+          <EmptyState icon={Globe} title={t.domains.emptyTitle} body={t.domains.emptyBody} className="py-10" />
         ) : (
           <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
             {items.map((d) => {
@@ -117,7 +117,7 @@ function DomainsTab() {
                       <div className="-mr-1.5 -mt-1 flex shrink-0 items-center">
                         {monitored ? (
                           <Tooltip content={t.uptime.monitored}>
-                            <Link to="/o/$org/uptime" params={{ org }} aria-label={t.uptime.monitored} className="grid size-8 place-items-center rounded-md text-success-fg hover:bg-fill-weak">
+                            <Link to="/o/$org/uptime" params={{ org }} aria-label={t.uptime.monitored} className="grid size-8 place-items-center rounded-full text-success-fg transition-colors hover:bg-fill-weak">
                               <HeartPulse className="size-4" />
                             </Link>
                           </Tooltip>
@@ -148,7 +148,7 @@ function DomainsTab() {
                         <CopyButton value={`https://${d.hostname}`} />
                         {canWrite && !d.generated && (
                           <Tooltip content={t.common.delete}>
-                            <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(d)} aria-label={t.common.delete}>
+                            <Button size="icon-sm" variant="danger-ghost" onClick={() => setDeleting(d)} aria-label={`${t.common.delete} ${d.hostname}`}>
                               <Trash2 />
                             </Button>
                           </Tooltip>
@@ -172,13 +172,13 @@ function DomainsTab() {
                       <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 pl-4">
                         <dt>{t.domains.issuer}</dt><dd className="break-words">{d.certificate.issuer}</dd>
                         <dt>{t.domains.coveredNames}</dt><dd className="break-all font-mono">{d.certificate.names.join(', ')}</dd>
-                        <dt>{t.domains.issuedAt}</dt><dd>{new Date(d.certificate.not_before).toLocaleString()}</dd>
-                        <dt>{t.domains.expires}</dt><dd>{new Date(d.certificate.not_after).toLocaleString()}</dd>
+                        <dt>{t.domains.issuedAt}</dt><dd className="tabular-nums">{fmtDateTime(lang, d.certificate.not_before)}</dd>
+                        <dt>{t.domains.expires}</dt><dd className="tabular-nums">{fmtDateTime(lang, d.certificate.not_after)}</dd>
                       </dl>
                       <p className="mt-1 pl-4">{d.certificate.scope==='platform'?t.projectHTTPS.platformTitle:t.projectHTTPS.title} · {d.certificate.wildcard ? t.domains.wildcardCert : t.domains.singleCert}</p>
                     </details>}
                     {!d.generated && <DomainDNS org={org} service={svc.id} domain={d} canWrite={canWrite} />}
-                    {d.retry_at && <p className="mt-1 font-desc text-xs text-description">{t.domains.retryAfter}: {new Date(d.retry_at).toLocaleString()}</p>}
+                    {d.retry_at && <p className="mt-1 font-desc text-xs tabular-nums text-description">{t.domains.retryAfter}: {fmtDateTime(lang, d.retry_at)}</p>}
                     {d.cert_error && <p className="mt-1.5 font-desc text-xs text-danger-fg [overflow-wrap:anywhere]">{d.cert_error}</p>}
                   </div>
                 </li>
@@ -189,10 +189,10 @@ function DomainsTab() {
       </Card>
 
       {canWrite && (
-        <Card>
-          <CardHeader className="pt-5" icon={<Plus />} title={t.domains.add} description={t.domains.dnsHint} />
+        <Card className="border-t border-border-light pt-6">
+          <CardHeader className={SEC_HEAD} icon={<Plus />} title={t.domains.add} description={t.domains.dnsHint} />
           <form
-            className="flex flex-col gap-2 pb-5 pt-4 sm:flex-row sm:items-start"
+            className="flex flex-col gap-2 pt-4 sm:flex-row sm:items-start"
             onSubmit={(e) => {
               e.preventDefault()
               if (valid) add.mutate()

@@ -11,6 +11,7 @@ import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, ErrorState, Mono, Segmented } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 import { SourceIcon } from '@/components/source'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -150,7 +151,7 @@ function ConnectionTab() {
   const rolling = isReplicableDatabase(svc) && svc.replicas >= (kind === 'mongodb' ? 3 : 2)
 
   return (
-    <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+    <div className="grid items-start gap-8 lg:grid-cols-[minmax(0,1fr)_340px]">
       <div className="flex min-w-0 flex-col gap-6">
         {conn.data ? <InternalCard org={org} serviceId={svc.id} envId={env.id} envKind={env.kind} kind={kind} conn={conn.data} creds={creds} /> : <CardSkeleton />}
         {conn.data ? (
@@ -174,7 +175,7 @@ function ConnectionTab() {
         )}
       </div>
 
-      <div className="flex flex-col gap-6">
+      <div className="flex flex-col gap-6 lg:border-l lg:border-border-light lg:pl-6">
         <Callout tone={rolling ? 'info' : 'warn'} title={rolling ? t.db.rollingTitle : t.db.statefulTitle}>
           {rolling ? t.db.rollingBody : isReplicableDatabase(svc) ? t.db.clusterCreateHint : t.db.statefulBody}
         </Callout>
@@ -192,20 +193,20 @@ function ConnectionTab() {
             onSaved={(v) => qc.setQueryData(qk.links(org, svc.id), v)}
           />
         )}
-        <Card>
-          <CardHeader className="pt-5" icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />
+        <Card className="border-t border-border-light pt-6">
+          <CardHeader className={SEC_HEAD} icon={<Link2 />} title={t.db.linksTitle} description={urlKey ? t.db.linksSubtitle(urlKey) : undefined} />
           {links.isPending ? (
-            <CardBody className="pb-5">
+            <CardBody className={SEC_BODY}>
               <Skeleton className="h-4 w-40" />
             </CardBody>
           ) : (
             <>
               {linked.length === 0 ? (
-                <CardBody className="pb-5">
-                  <p className="font-desc text-base text-description">{t.db.noLinks}</p>
+                <CardBody className={SEC_BODY}>
+                  <p className="font-desc text-sm text-description">{t.db.noLinks}</p>
                 </CardBody>
               ) : (
-                <ul className="mx-5 mt-1 divide-y divide-border-light">
+                <ul className="mt-3 divide-y divide-border-light border-t border-border-light">
                   {linked.map((id) => {
                     const s = services.data?.items.find((x) => x.id === id)
                     return (
@@ -232,8 +233,8 @@ function ConnectionTab() {
                 </ul>
               )}
               {canWrite && (
-                <div className="mt-2 flex gap-2 border-t border-border-light py-3">
-                  <NativeSelect value={pick} onChange={(e) => setPick(e.target.value)} className="min-w-0 flex-1" aria-label={t.db.linkPick}>
+                <div className="mt-3 flex items-center gap-2 border-t border-border-light pt-3">
+                  <NativeSelect inputSize="md" value={pick} onChange={(e) => setPick(e.target.value)} className="min-w-0 flex-1" aria-label={t.db.linkPick}>
                     <option value="">{t.db.linkPick}</option>
                     {others
                       .filter((s) => !linked.includes(s.id))
@@ -390,14 +391,14 @@ function InternalCard({
   const linkVars = i.link_variables ?? (i.url_variable ? [i.url_variable] : [])
   if (i.ready === false) return (
     <Card data-testid="db-internal">
-      <CardHeader className="pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} />
-      <CardBody className="pb-5 pt-3"><Callout tone="info">{t.dbConn.notReady}</Callout></CardBody>
+      <CardHeader className={SEC_HEAD} icon={<KeyRound />} title={t.dbConn.internalTitle} />
+      <CardBody className={SEC_BODY}><Callout tone="info">{t.dbConn.notReady}</Callout></CardBody>
     </Card>
   )
   return (
     <Card data-testid="db-internal">
-      <CardHeader className="pt-5" icon={<KeyRound />} title={t.dbConn.internalTitle} description={t.dbConn.internalSubtitle} />
-      <CardBody className="flex flex-col gap-4 pb-5 pt-3">
+      <CardHeader className={SEC_HEAD} icon={<KeyRound />} title={t.dbConn.internalTitle} description={t.dbConn.internalSubtitle} />
+      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-4 pb-4')}>
         {creds.missing && <Callout tone="info">{envKind === 'preview' ? t.db.credsPreview : t.dbConn.noCredentials}</Callout>}
         <div className="grid grid-cols-1 gap-x-5 gap-y-4 sm:grid-cols-2">
           {!token && <CredField label={t.dbConn.user} value={c?.user || i.user} copy={c?.user || i.user} />}
@@ -593,14 +594,14 @@ function ExternalCard({
   }
 
   return (
-    <Card data-testid="db-external">
+    <Card className="border-t border-border-light pt-6" data-testid="db-external">
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         icon={<Globe />}
         title={t.dbConn.externalTitle}
         description={t.dbConn.externalSubtitle}
         actions={
-          <label className="flex items-center gap-2 text-base font-medium text-title">
+          <label className="flex cursor-pointer items-center gap-2 text-base font-medium text-title">
             <span>{t.dbConn.enable}</span>
             <Switch
               checked={enabled}
@@ -614,7 +615,7 @@ function ExternalCard({
           </label>
         }
       />
-      <CardBody className="flex flex-col gap-4 pb-5 pt-3">
+      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-4')}>
         {!ext.available ? (
           <Callout tone="info">{t.dbConn.productionOnly}</Callout>
         ) : (
@@ -806,7 +807,7 @@ function ExternalCard({
                               }}
                             />
                             {editable && (
-                              <Button size="icon-sm" variant="ghost" aria-label={t.dbConn.allowRemove} onClick={() => setRows(rows.filter((_, j) => j !== i))}>
+                              <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.dbConn.allowRemove} ${r || i + 1}`} onClick={() => setRows(rows.filter((_, j) => j !== i))}>
                                 <X />
                               </Button>
                             )}
@@ -837,7 +838,7 @@ function ExternalCard({
         )}
       </CardBody>
       {editable && (
-        <CardFooter className="justify-between gap-3 py-3">
+        <CardFooter className={cn(SEC_FOOT, 'gap-3')}>
           <p className="min-w-0 flex-1 font-desc text-sm text-description">{recreate ? <span className="text-warning-fg">{t.dbConn.warnRecreate}</span> : !dirty ? t.dbConn.noChanges : null}</p>
           <Button variant="primary" disabled={!dirty || invalid} loading={save.isPending && !confirming} onClick={submit}>
             {t.dbConn.save}
@@ -915,7 +916,7 @@ function DnsCheckButton({ org, serviceId }: { org: string; serviceId: string }) 
         {t.dbConn.dnsCheck}
       </Button>
       {check.data && (
-        <div className="flex flex-col gap-1 font-desc text-sm text-subtitle">
+        <div className="flex flex-col gap-1.5 rounded-lg bg-fill-weak p-3 font-desc text-sm text-subtitle">
           <p>{t.dbConn.dnsCheckHost}: <Mono className="text-title">{check.data.host}</Mono></p>
           <p>{t.dbConn.dnsCheckExpected}: <Mono className="text-title">{check.data.expected.join(', ') || '—'}</Mono></p>
           <p>{t.dbConn.dnsCheckActual}: <Mono className="text-title">{check.data.actual.join(', ') || '—'}</Mono></p>
@@ -939,9 +940,9 @@ function PreviewModeCard({ org, serviceId, view, canEdit, onSaved }: { org: stri
     onError: (e) => toastError(t, e),
   })
   return (
-    <Card>
-      <CardHeader className="pt-5" icon={<Server />} title={t.db.previewTitle} />
-      <CardBody className="flex flex-col gap-3 pb-5">
+    <Card className="border-t border-border-light pt-6">
+      <CardHeader className={SEC_HEAD} icon={<Server />} title={t.db.previewTitle} />
+      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-3')}>
         <span title={canEdit ? undefined : t.db.previewOwnerOnly}>
           <Segmented
             size="sm"
@@ -1004,10 +1005,10 @@ function OrgShareCard({
   const locked = shared && consumers.length > 0
   const title = !canEdit ? t.db.previewOwnerOnly : locked ? t.db.orgShareUnshareLocked : undefined
   return (
-    <Card>
-      <CardHeader className="pt-5" icon={<Globe />} title={t.db.orgShareTitle} />
-      <CardBody className="flex flex-col gap-3 pb-5">
-        <label className="flex items-center justify-between gap-3" title={title}>
+    <Card className="border-t border-border-light pt-6">
+      <CardHeader className={SEC_HEAD} icon={<Globe />} title={t.db.orgShareTitle} />
+      <CardBody className={cn(SEC_BODY, 'flex flex-col gap-3')}>
+        <label className="flex cursor-pointer items-center justify-between gap-3" title={title}>
           <span className="text-base font-medium text-title">{t.db.orgShareLabel}</span>
           <Switch
             checked={shared}

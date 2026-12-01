@@ -29,7 +29,7 @@ import { NewFunctionDialog } from '@/components/worker/new-function'
 import { githubReturnSearch, toReturn, type GitHubReturnSearch } from '@/lib/github-nav'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, Panel } from '@/components/ui/card'
+import { Card } from '@/components/ui/card'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger, Switch } from '@/components/ui/menu'
 import { Callout, toast } from '@/components/ui/feedback'
@@ -275,7 +275,7 @@ function Wizard() {
         noValidate
       >
         <Card className="overflow-hidden">
-          <div key={step} className="animate-reveal p-5 sm:p-8">
+          <div key={step} className="animate-reveal pb-6 pt-1">
             {step === 0 && (
               <div className="flex flex-col gap-6">
                 <h2 className="text-xl font-medium text-title">{t.wizard.sourceTitle}</h2>
@@ -604,7 +604,7 @@ function Wizard() {
                   <h2 className="text-xl font-medium text-title">{t.wizard.domainTitle}</h2>
                   <p className="mt-1 font-desc text-base text-description">{t.wizard.domainSubtitle}</p>
                 </div>
-                <Panel className="p-4">
+                <div className="rounded-lg bg-fill-weak p-4">
                   <div className="text-xs font-medium text-description">{t.wizard.generatedAddress}</div>
                   <div className="mt-2 flex min-w-0 items-start gap-2.5">
                     <span className="grid size-7 shrink-0 place-items-center rounded-full bg-success-bg text-success-fg">
@@ -619,7 +619,7 @@ function Wizard() {
                       <span className="pt-1 font-desc text-base text-subtitle">{noAddressText}</span>
                     )}
                   </div>
-                </Panel>
+                </div>
                 <form.Field
                   name="domain"
                   validators={{
@@ -654,7 +654,7 @@ function Wizard() {
             {step === 2 && (
               <div className="flex flex-col gap-6">
                 <h2 className="text-xl font-medium text-title">{t.wizard.confirmTitle}</h2>
-                <dl className="grid grid-cols-1 gap-x-8 gap-y-3.5 rounded-lg border border-border-light bg-fill-weak p-4 sm:grid-cols-[max-content_minmax(0,1fr)] sm:p-5">
+                <dl className="grid grid-cols-1 gap-x-8 gap-y-3.5 rounded-lg bg-fill-weak p-4 sm:grid-cols-[max-content_minmax(0,1fr)] sm:p-5">
                   <SummaryRow label={t.wizard.serviceName}>
                     <Mono>{v.name}</Mono>
                   </SummaryRow>
@@ -735,10 +735,10 @@ function Wizard() {
             )}
           </div>
 
-          <div className="flex flex-col-reverse gap-2 border-t border-border-light bg-fill-weak px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-8">
+          <div className="flex flex-col-reverse gap-2 border-t border-border-light pt-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               {step > 0 && (
-                <Button type="button" variant="outline" onClick={() => setStep((s) => s - 1)} className="w-full bg-surface-medium sm:w-auto">
+                <Button type="button" variant="outline" onClick={() => setStep((s) => s - 1)} className="w-full sm:w-auto">
                   <ArrowLeft />
                   {t.common.back}
                 </Button>
@@ -751,7 +751,7 @@ function Wizard() {
                 </Button>
               )}
               {step === 2 && !isCliStatic && (
-                <Button type="button" variant="outline" className="bg-surface-medium" onClick={() => void form.handleSubmit({ deploy: false })} disabled={submitting}>
+                <Button type="button" variant="outline" onClick={() => void form.handleSubmit({ deploy: false })} disabled={submitting}>
                   {t.wizard.createOnly}
                 </Button>
               )}
@@ -958,8 +958,8 @@ function Advanced({ form, v, org, project }: { form: any; v: Values; org: string
     </form.Field>
   )
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border border-border-light">
-      <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 rounded-lg px-4 py-3 text-left transition-colors hover:bg-fill-weak">
+    <Collapsible open={open} onOpenChange={setOpen} className="border-y border-border-light">
+      <CollapsibleTrigger className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title">
         <span>
           <span className="block text-base font-medium text-title">{t.wizard.advanced}</span>
           <span className="block font-desc text-xs text-description">{t.wizard.advancedHint}</span>
@@ -968,7 +968,7 @@ function Advanced({ form, v, org, project }: { form: any; v: Values; org: string
           <ChevronDown className={cn('size-4 transition-transform duration-200', open && 'rotate-180')} />
         </span>
       </CollapsibleTrigger>
-      <CollapsibleContent className="border-t border-border-light p-4">
+      <CollapsibleContent className="border-t border-border-light pb-5 pt-4">
         <div className="flex flex-col gap-5">
           <form.Field name="kind">
             {(f: any) => (

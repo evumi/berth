@@ -9,7 +9,6 @@ import {
   Download,
   Ellipsis,
   Gauge,
-  Ellipsis as Dot3,
   GitBranch,
   GitCommitHorizontal,
   Hammer,
@@ -205,11 +204,7 @@ export function RedeployConfirm({
       title={t.deployments.redeploy}
       body={
         <>
-          <span className="flex flex-col gap-3">
-            <label className="flex cursor-pointer items-center gap-2"><Radio name="deploy-mode" checked={mode === 'rebuild'} onChange={() => setMode('rebuild')} />{t.remoteBuild.rebuild}</label>
-            <label className="flex cursor-pointer items-center gap-2"><Radio name="deploy-mode" checked={mode === 'redeploy'} onChange={() => setMode('redeploy')} />{t.remoteBuild.reuse}</label>
-            <span>{mode === 'redeploy' ? t.remoteBuild.reuseHint : m.rebuildsCommit ? t.remoteBuild.rebuildHint : t.deployments.redeployConfirmImage}</span>
-          </span>
+          <span>{mode === 'redeploy' ? t.remoteBuild.reuseHint : m.rebuildsCommit ? t.remoteBuild.rebuildHint : t.deployments.redeployConfirmImage}</span>
           {(dep.commit_message || dep.commit_sha) && (
             <span className="mt-2 block font-mono text-xs text-description">
               {dep.commit_sha ? `${shortSha(dep.commit_sha)} · ` : ''}
@@ -222,19 +217,31 @@ export function RedeployConfirm({
       confirmDisabled={!gate.ready}
       onConfirm={() => m.mutate(gate.override || undefined, { onSuccess: (nd) => onDone(nd), onError: (e) => { if (!gate.refuse(e)) onDone() } })}
     >
-      <ReleaseNotice gate={gate} />
+      <div className="flex flex-col gap-3">
+        <div role="radiogroup" aria-label={t.deployments.redeploy} className="flex flex-col gap-2">
+          <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3 py-2.5 text-base font-medium text-title transition-[border-color,background-color] duration-100 hover:border-border has-[:checked]:border-primary has-[:checked]:bg-surface has-[:checked]:shadow-xs">
+            <Radio name="deploy-mode" checked={mode === 'rebuild'} onChange={() => setMode('rebuild')} />
+            <span>{t.remoteBuild.rebuild}</span>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3 py-2.5 text-base font-medium text-title transition-[border-color,background-color] duration-100 hover:border-border has-[:checked]:border-primary has-[:checked]:bg-surface has-[:checked]:shadow-xs">
+            <Radio name="deploy-mode" checked={mode === 'redeploy'} onChange={() => setMode('redeploy')} />
+            <span>{t.remoteBuild.reuse}</span>
+          </label>
+        </div>
+        <ReleaseNotice gate={gate} />
+      </div>
     </ConfirmDialog>
   )
 }
 
 const stepIcon: Partial<Record<DeployStatus, LucideIcon>> = {
-  queued: Dot3,
+  queued: Ellipsis,
   building: Hammer,
   staging: Package,
   starting: Play,
   healthy: HeartPulse,
   switching: Shuffle,
-  superseded: Dot3,
+  superseded: Ellipsis,
 }
 
 /** The deployment's timeline (过程): one row per event. */
@@ -249,7 +256,7 @@ export function DeployTimeline({ events, loading, error, onRetry, className }: {
       {events.length === 0 && <li className="py-3 font-desc text-base text-description">{loading ? t.common.loading : t.deployments.noEvents}</li>}
       {events.map((e, i) => {
         const tone = e.status === 'failed' || e.status === 'cancelled' ? 'bad' : e.status === 'live' ? 'ok' : e.status === 'rolled_back' ? 'warn' : ''
-        const Icon = tone === 'bad' ? X : tone === 'ok' ? Check : tone === 'warn' ? Undo2 : e.status ? (stepIcon[e.status] ?? Dot3) : Dot3
+        const Icon = tone === 'bad' ? X : tone === 'ok' ? Check : tone === 'warn' ? Undo2 : e.status ? (stepIcon[e.status] ?? Ellipsis) : Ellipsis
         return (
           <li key={i} className="grid grid-cols-[28px_minmax(0,1fr)_auto] items-start gap-2.5 border-b border-border-light py-2.5 last:border-b-0">
             <span
@@ -328,7 +335,7 @@ export function BuildLogViewer({ depId, text, className }: { depId: string; text
 export function PrunedNotice({ className }: { className?: string }) {
   const t = useT()
   return (
-    <div className={cn('flex flex-col items-center gap-2 rounded-lg border border-dashed border-border-light px-5 py-8 text-center', className)}>
+    <div className={cn('flex flex-col items-center gap-2 rounded-lg bg-fill-weak px-5 py-8 text-center', className)}>
       <span className="grid size-9 place-items-center rounded-full bg-fill-weak text-description [&_svg]:size-4" aria-hidden>
         <ScrollText />
       </span>
@@ -398,7 +405,7 @@ export function DeploymentRow({
   const search = { ...envSearch(env), ...back }
   if (isScale(dep)) return <ScaleRow org={org} dep={dep} env={env} who={who} tone={tone} search={search} />
   return (
-    <li className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 px-4 py-3 transition-colors hover:bg-fill-weak lg:grid-cols-[minmax(0,10rem)_minmax(0,9rem)_minmax(0,1fr)_minmax(0,11rem)_auto] lg:gap-x-5">
+    <li className="group relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-md px-2 py-3 transition-colors hover:bg-fill-weak lg:grid-cols-[minmax(0,10rem)_minmax(0,9rem)_minmax(0,1fr)_minmax(0,11rem)_auto] lg:gap-x-5">
       <Link
         to="/o/$org/services/$service/deployments/$deployment"
         params={{ org, service: dep.service_id, deployment: dep.id }}
@@ -546,7 +553,7 @@ function ScaleRow({ org, dep, env, who, tone, search }: { org: string; dep: Depl
   const lang = useLang()
   const r = useReleaseText().dep
   return (
-    <li className="group relative flex min-w-0 items-center gap-3 px-4 py-2 text-description transition-colors hover:bg-fill-weak" data-testid="scale-row">
+    <li className="group relative flex min-w-0 items-center gap-3 rounded-md px-2 py-2.5 text-description transition-colors hover:bg-fill-weak" data-testid="scale-row">
       <Link
         to="/o/$org/services/$service/deployments/$deployment"
         params={{ org, service: dep.service_id, deployment: dep.id }}

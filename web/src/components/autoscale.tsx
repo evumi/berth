@@ -193,7 +193,7 @@ function AutoscaleEditor({ org, svc, canWrite, production, envId, onSaved }: { o
         {input('min', r.min, 'min', { min: 1, max: AUTOSCALE_MAX })}
         {input('max', r.max, 'max', { min: 1, max: AUTOSCALE_MAX })}
       </div>
-      <div className="flex flex-col gap-3">
+      <div className="flex flex-col gap-3 border-t border-border-light pt-4">
         <div>
           <h3 className="text-base font-medium text-title">{r.targets}</h3>
           <p className={cn('font-desc text-sm', err('targets') ? 'text-danger-fg' : 'text-description')}>{err('targets') ?? r.targetsHint}</p>
@@ -244,17 +244,21 @@ export function ScaleEvents({ org, service, environment }: { org: string; servic
       {/* The tab names this list. */}
       <Card>
         {query.isPending ? (
-          <Skeleton className="h-16 w-full" />
+          <div className="flex flex-col gap-3 py-2">
+            <Skeleton className="h-5 w-full" />
+            <Skeleton className="h-5 w-4/5" />
+            <Skeleton className="h-5 w-2/3" />
+          </div>
         ) : query.isError ? (
-          <p role="alert" className="font-desc text-sm text-danger-fg">{r.error}</p>
+          <Callout tone="danger">{r.error}</Callout>
         ) : items.length === 0 ? (
           <EmptyState icon={Gauge} title={r.emptyTitle} body={r.emptyBody} />
         ) : (
-          <ul className="divide-y divide-border-light">
+          <ul className="divide-y divide-border-light border-t border-border-light">
             {items.map((e) => {
               const who = scaleActor(e.actor, userName)
               return (
-                <li key={e.id} className={cn('grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-4 gap-y-1 py-3 first:pt-0 last:pb-0 sm:grid-cols-[9rem_6rem_9rem_minmax(0,1fr)]')} data-blocked={e.blocked ? 'true' : undefined}>
+                <li key={e.id} className={cn('grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-4 gap-y-1 py-3 last:pb-0 sm:grid-cols-[9rem_6rem_9rem_minmax(0,1fr)]')} data-blocked={e.blocked ? 'true' : undefined}>
                   <span className="font-desc text-sm text-description" title={fmtDateTime(lang, e.at)}>{relTime(lang, e.at)}</span>
                   <span className="text-base font-medium tabular-nums text-title">
                     {e.from} → {e.to}

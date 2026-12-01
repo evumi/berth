@@ -753,7 +753,7 @@ function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident
     <span className="font-medium text-title [overflow-wrap:anywhere]">{i.target_name}</span>
   )
   return (
-    <li className="flex flex-col gap-1.5 px-4 py-3 sm:flex-row sm:items-start sm:gap-4" data-testid="incident-row" data-state={i.state}>
+    <li className="flex flex-col gap-1.5 py-3.5 first:pt-1 last:pb-0 sm:flex-row sm:items-start sm:gap-4" data-testid="incident-row" data-state={i.state}>
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:w-28">
         <Badge tone={firing ? 'danger' : 'ok'}>
           {firing ? <Siren /> : <CircleCheck />}
@@ -892,7 +892,7 @@ export function AlertSilencesPanel({ org }: { org: string }) {
             {items.map((s) => {
               const st = statusOf(s)
               return (
-                <li key={s.id} className="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
+                <li key={s.id} className="flex flex-wrap items-start justify-between gap-4 py-3.5 first:pt-1 last:pb-0">
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <Badge tone={st === 'active' ? 'warn' : st === 'scheduled' ? 'accent' : 'neutral'}>

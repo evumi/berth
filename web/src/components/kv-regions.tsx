@@ -318,7 +318,7 @@ function CellRow({
             // Keeps the member pickers of all rows in one column.
             <span className="size-8 shrink-0" aria-hidden />
           ) : (
-            <Button size="icon-sm" variant="ghost" aria-label={K.removeRegion(label)} title={canRemove ? K.removeRegion(label) : K.removeMin} disabled={!editable || !canRemove || busy || cell.status === 'deleting'} onClick={onRemove}>
+            <Button size="icon-sm" variant="danger-ghost" aria-label={K.removeRegion(label)} title={canRemove ? K.removeRegion(label) : K.removeMin} disabled={!editable || !canRemove || busy || cell.status === 'deleting'} onClick={onRemove}>
               <Trash2 />
             </Button>
           )}
@@ -414,7 +414,7 @@ function SwitchDialog({
                   const isHome = o.region === home
                   return (
                     <li key={o.region} className="flex items-center gap-3 py-2.5" data-testid={`kv-pick-${o.region}`}>
-                      <label className="flex min-w-0 flex-1 items-center gap-2.5 text-base text-title">
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-base text-title">
                         <Checkbox
                           checked={on}
                           disabled={isHome || (!on && (!o.available || picked.length >= MAX_CELL_REGIONS))}

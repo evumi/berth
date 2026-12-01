@@ -28,7 +28,7 @@ export function AgentConnectSection({ panel = window.location.origin }: { panel?
       <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
         <div className="min-w-0">
           <p className="mb-1 text-sm font-medium text-title">{c.mcpUrl}</p>
-          <div className="flex min-w-0 items-center gap-1 rounded-md border border-border-light bg-fill-weak py-1 pl-3 pr-1">
+          <div className="flex min-w-0 items-center gap-1 rounded-md bg-fill-weak py-1 pl-3 pr-1">
             <span className="min-w-0 flex-1 truncate font-mono text-[0.92em] text-title" data-testid="mcp-url">{url}</span>
             <CopyButton value={url} ariaLabel={`${c.mcpUrl} ${url}`} className="shrink-0" />
           </div>

@@ -91,12 +91,10 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
     else setDefault.mutate(id)
   }
   return <>
-    {projectId && <Callout><p>{h.projectNotice}</p><Link to="/o/$org/settings/https" params={{ org }} className="mt-2 inline-block rounded-xs text-link underline underline-offset-4">{h.projectNoticeLink}</Link></Callout>}
-    {!(platform && section === 'certificates') && !projectId && <p className="text-base text-description">{platform ? h.platformDescription : h.orgDescription}</p>}
+    {projectId && <Callout><p>{h.projectNotice}</p><Link to="/o/$org/settings/https" params={{ org }} className="mt-2 inline-block rounded-xs font-medium text-title underline decoration-border underline-offset-4 hover:decoration-current">{h.projectNoticeLink}</Link></Callout>}
     {platform && show('certificates') && <CertificateRecords />}
-    {platform && show('preview') && <Card><CardHeader className={SEC_HEAD} title={h.platformTitle} /><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
-      <p className="text-sm text-description">{h.platformHint}</p>
-      <p className="break-all text-sm">{h.baseDomain}: {data.base_domain || '—'}</p>
+    {platform && show('preview') && <Card><CardHeader className={SEC_HEAD} description={h.platformHint} /><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
+      <p className="break-all text-sm">{h.baseDomain}: <span className="font-mono text-title">{data.base_domain || '—'}</span></p>
       <Field htmlFor="https-default-provider" label={h.defaultProvider}><NativeSelect id="https-default-provider" value={data.default_provider_id ?? ''} disabled={setDefault.isPending || !data.base_domain} onChange={(e) => chooseDefault(e.target.value)}><option value="">{h.noDefault}</option>{data.providers.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</NativeSelect></Field>
     </CardBody></Card>}
     {platform && switchingTo && <SwitchDefaultDialog next={switchingTo} prev={raw.providers.find((p) => p.id === prevDefault)} count={prevCount} onClose={() => setSwitchingTo(undefined)} onDone={() => { setSwitchingTo(undefined); done(h.defaultSwitched) }} />}
@@ -104,13 +102,13 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
     {show('providers') && !projectId && <Card><CardHeader className={SEC_HEAD} description={h.providerHint}
       actions={canWrite && data.providers.length > 0 && <Button size="sm" onClick={() => setEditing(null)}><Plus />{h.addProvider}</Button>} /><CardBody className={SEC_BODY}>
       {data.providers.length === 0
-        ? <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed border-border bg-fill-weak px-4 py-4">
+        ? <div className="flex flex-col items-start gap-3 rounded-lg bg-fill-weak p-4">
             <p className="text-base font-medium text-title">{h.noProviders}</p>
             {canWrite && <Button size="sm" variant="primary" onClick={() => setEditing(null)}><Plus />{h.addProvider}</Button>}
           </div>
-        : <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="https-providers">{data.providers.map((p) => {
+        : <ul className="divide-y divide-border-light" data-testid="https-providers">{data.providers.map((p) => {
           const shared = p.source === 'platform' && p.shared
-          return <li key={p.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5 sm:px-4">
+          return <li key={p.id} className="flex flex-wrap items-center gap-3 py-3 first:pt-0 last:pb-0">
             <div className="min-w-0 flex-1 basis-full sm:basis-0">
               <p className="flex items-center gap-1.5 break-words text-base font-medium text-title">{p.name}{shared && <Badge tone="outline">{h.shared}</Badge>}</p>
               <p className="flex items-center gap-1.5 text-sm text-description">{providerName(p.kind)}<span aria-hidden>·</span><Dot tone="ok" />{h.configured}</p>
@@ -118,7 +116,7 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
               {shared && <p className="mt-1 text-xs text-description">{h.sharedHint}</p>}
               {platform && !shared && <p className="mt-1 text-xs text-description">{h.sharedWith}: {p.shared_org_ids?.length ? p.shared_org_ids.map(orgName).join(', ') : h.sharedWithNone}</p>}
             </div>
-            {canWrite && !shared && <div className="flex shrink-0 gap-1 max-sm:-ml-2"><Button size="sm" variant="ghost" loading={test.isPending && test.variables === p.id} disabled={test.isPending} onClick={() => test.mutate(p.id)}>{h.test}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(p)}>{h.edit}</Button><Button size="sm" variant="ghost" data-testid="https-provider-delete" onClick={() => setDeleting(p)}>{h.deleteProvider}</Button></div>}
+            {canWrite && !shared && <div className="flex shrink-0 gap-1 max-sm:-ml-2"><Button size="sm" variant="ghost" loading={test.isPending && test.variables === p.id} disabled={test.isPending} onClick={() => test.mutate(p.id)}>{h.test}</Button><Button size="sm" variant="ghost" onClick={() => setEditing(p)}>{h.edit}</Button><Button size="sm" variant="danger-ghost" data-testid="https-provider-delete" onClick={() => setDeleting(p)}>{h.deleteProvider}</Button></div>}
           </li>
         })}</ul>}
     </CardBody></Card>}
@@ -153,8 +151,8 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
       </DialogContent>}
     </Dialog>
     {show('certificates') && data.certificates.length > 0 && <Card><CardHeader className={SEC_HEAD} title={h.list} /><CardBody className={SEC_BODY}>
-      <ul className="divide-y divide-border-light rounded-lg border border-border-light" data-testid="https-certificates">
-        {data.certificates.map((c) => <li key={c.id} className="flex flex-wrap items-center gap-3 px-3 py-2.5 sm:px-4">
+      <ul className="divide-y divide-border-light" data-testid="https-certificates">
+        {data.certificates.map((c) => <li key={c.id} className="flex flex-wrap items-center gap-3 py-3 first:pt-0 last:pb-0">
           <div className="min-w-0 flex-1 basis-full sm:basis-0">
             <p className="break-all font-mono text-sm text-title">{c.name}</p>
             <p className="text-xs text-description">
@@ -168,7 +166,7 @@ export function HTTPSSettings({ scope, org, canWrite, section = 'all', projectId
         </li>)}
       </ul>
     </CardBody></Card>}
-    {!platform && show('certificates') && <Callout><p>{h.recordsNotice}</p>{platformAdmin ? <Link to="/o/$org/settings/platform" params={{ org }} search={{ section: 'certificates' }} className="mt-2 inline-block rounded-xs text-link underline underline-offset-4">{h.recordsLink}</Link> : <p className="mt-1 text-xs text-description">{h.recordsAdmin}</p>}</Callout>}
+    {!platform && show('certificates') && <Callout><p>{h.recordsNotice}</p>{platformAdmin ? <Link to="/o/$org/settings/platform" params={{ org }} search={{ section: 'certificates' }} className="mt-2 inline-block rounded-xs font-medium text-title underline decoration-border underline-offset-4 hover:decoration-current">{h.recordsLink}</Link> : <p className="mt-1 text-xs text-description">{h.recordsAdmin}</p>}</Callout>}
   </>
 }
 
@@ -253,7 +251,7 @@ function DBCertificateCard({ data, enabled, status, reason, error, saving, onTog
       <p className="font-desc text-sm text-description">{h.dbCertHint(data.base_domain || 'preview.example.com')}</p>
       <p className="text-sm"><Badge tone={status === 'issued' ? 'ok' : status === 'failed' ? 'danger' : status === 'pending' ? 'warn' : 'outline'}>{h.dbCertStatus[status]}</Badge></p>
       {enabled && reason === 'no_default_provider' && <Callout tone="warn">{h.dbCertNoProvider}</Callout>}
-      {status === 'failed' && error && <p className="font-desc text-sm text-danger" data-testid="https-db-certificate-error">{error}</p>}
+      {status === 'failed' && error && <p className="font-desc text-sm text-danger-fg" data-testid="https-db-certificate-error">{error}</p>}
     </CardBody>
   </Card>
 }
@@ -306,9 +304,9 @@ function SharedOrgPicker({ selected, onChange }: { selected: string[]; onChange:
     return a.name.localeCompare(b.name)
   })
   return <div data-testid="shared-org-picker">
-    <ul className="max-h-48 overflow-y-auto divide-y divide-border-light rounded-sm border border-border-light">
+    <ul className="max-h-48 divide-y divide-border-light overflow-y-auto rounded-lg bg-fill-weak scrollbar-thin">
       {ordered.map((o: PlatformOrg) => <li key={o.id}>
-        <label className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm text-body hover:bg-fill-weak">
+        <label className="flex cursor-pointer items-center gap-2 px-3 py-2 text-sm text-body hover:bg-fill">
           <Checkbox checked={checked.has(o.id)} onChange={() => toggle(o.id)} />
           <span className="min-w-0 flex-1 truncate">{o.name}<span className="ml-1.5 text-description">{o.slug}</span></span>
         </label>
@@ -349,7 +347,7 @@ function ProviderForm({ scope, org, provider, onClose, onSaved }: { scope: Scope
       <p className="text-sm text-description">{kind === 'route53' ? h.keyHintRoute53 : h.keyHint}</p>
       <Field htmlFor="dns-key-id" label={keyLabels(kind)[0]}><Input id="dns-key-id" type="password" autoComplete="off" value={keyID} onChange={(e) => setKeyID(e.target.value)} required={!provider || !!keySecret} maxLength={4096} /></Field>
       <Field htmlFor="dns-key-secret" label={keyLabels(kind)[1]}><Input id="dns-key-secret" type="password" autoComplete="new-password" value={keySecret} onChange={(e) => setKeySecret(e.target.value)} required={!provider || !!keyID} maxLength={4096} /></Field>
-      {kind === 'baiducloud' && <details className="group rounded-lg border border-border-light" data-testid="dns-advanced">
+      {kind === 'baiducloud' && <details className="group rounded-lg bg-fill-weak" data-testid="dns-advanced">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 text-sm text-body [&::-webkit-details-marker]:hidden">{h.advanced}<ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" /></summary>
         <div className="flex flex-col gap-4 px-3 pb-3">
           <p className="text-xs text-description">{h.advancedHint}</p>

@@ -59,7 +59,7 @@ function TemplatesPage() {
       {list.isPending ? (
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {[0, 1, 2, 3, 4, 5].map((i) => (
-            <div key={i} className="rounded-lg bg-surface-medium p-4">
+            <div key={i} className="rounded-lg border border-border-light bg-surface p-4 shadow-xs">
               <Skeleton className="size-10 rounded-md" />
               <Skeleton className="mt-3 h-4 w-28" />
               <Skeleton className="mt-2 h-3 w-full" />

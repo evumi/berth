@@ -48,7 +48,6 @@ function GitSettingsPage() {
   if (app.isError) return <ErrorState error={app.error} onRetry={() => void app.refetch()} />
   const connected = installs.data?.items.some((i) => i.status === 'active') ?? false
   return <>
-    <p className="font-desc text-sm text-description">{t.github.settingsHint}</p>
     <ol className="grid gap-4 border-b border-border-light pb-5 sm:grid-cols-3" data-testid="git-setup-steps">
       {t.github.setupSteps.map((step, i) => <li key={step.title} className="min-w-0 space-y-1">
         <p className="text-sm font-medium text-title">{i + 1}. {step.title}{(i === 0 ? configured : connected) && <span className="ml-2 font-normal text-description">{t.github.setupDone}</span>}</p>

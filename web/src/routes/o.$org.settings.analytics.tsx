@@ -7,9 +7,11 @@ import type { AnalyticsConnection, AnalyticsProvider } from '@/lib/types'
 import { useT } from '@/i18n'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { ErrorState } from '@/components/common'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { ConfirmDialog } from '@/components/confirm'
 import { Button } from '@/components/ui/button'
+import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { Callout, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/settings/analytics')({ component: AnalyticsServices })
@@ -40,48 +42,85 @@ function AnalyticsServices() {
   if (providers.isError) return <ErrorState error={providers.error} onRetry={() => void providers.refetch()} />
   if (connections.isError) return <ErrorState error={connections.error} onRetry={() => void connections.refetch()} />
 
-  return <section className="flex flex-col gap-5 rounded-lg bg-surface-medium p-5 shadow-xs sm:p-6">
-    <div className="flex flex-col gap-1">
-      <h2 className="text-2xl font-medium text-title">{t.orgSettings.tabs.analytics}</h2>
-      <p className="text-sm text-description">{a.subtitle}</p>
-    </div>
-    {!owner && <Callout>{a.ownerOnly}</Callout>}
+  return (
+    <div className="flex min-w-0 flex-col gap-8">
+      {!owner && <Callout>{a.ownerOnly}</Callout>}
 
-    <div className="flex flex-col gap-2">
-      <h3 className="text-sm font-medium text-title">{a.providers}</h3>
-      {providers.data.items.length === 0 && <p className="text-sm text-description">{a.providersEmpty}</p>}
-      {providers.data.items.map(p => <div key={p.id} className="flex flex-wrap items-center justify-between gap-3 border-b border-border-light py-3">
-        <div className="min-w-0">
-          <div className="font-medium text-title">{p.name}</div>
-          <p className="break-all font-mono text-sm text-description">{p.app_url}</p>
-          <p className="text-xs text-description">{a.kind[p.kind]} · {a.providerStatus[p.status]}</p>
-        </div>
-        {owner && <Button variant="danger" onClick={() => setRemoving({ kind: 'provider', item: p })}>{a.remove}</Button>}
-      </div>)}
-    </div>
+      <Card>
+        <CardHeader className={SEC_HEAD} title={a.providers} />
+        <CardBody className={SEC_BODY}>
+          {providers.data.items.length === 0 ? (
+            <p className="rounded-lg bg-fill-weak px-4 py-5 text-center font-desc text-sm text-description">{a.providersEmpty}</p>
+          ) : (
+            <ul className="divide-y divide-border-light">
+              {providers.data.items.map((p) => (
+                <li key={p.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                  <div className="min-w-0">
+                    <div className="font-medium text-title">{p.name}</div>
+                    <p className="break-all font-mono text-sm text-description">{p.app_url}</p>
+                    <p className="mt-0.5 font-desc text-xs text-description">
+                      {a.kind[p.kind]} · {a.providerStatus[p.status]}
+                    </p>
+                  </div>
+                  {owner && (
+                    <Button size="sm" variant="danger-ghost" onClick={() => setRemoving({ kind: 'provider', item: p })}>
+                      {a.remove}
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardBody>
+      </Card>
 
-    <div className="flex flex-col gap-2">
-      <h3 className="text-sm font-medium text-title">{a.connections}</h3>
-      {connections.data.items.length === 0 && <p className="text-sm text-description">{a.connectionsEmpty}</p>}
-      {connections.data.items.map(c => <div key={c.id} className="flex flex-wrap items-center justify-between gap-3 border-b border-border-light py-3">
-        <div className="min-w-0">
-          <div className="font-medium text-title">{c.team_name}</div>
-          <p className="text-sm text-description">{c.provider_name} · {a.columns.sites} {c.site_count} · {a.connectionStatus[c.status]}</p>
-          <p className="text-xs text-description">{a.columns.grantedBy}: {c.granted_by}</p>
-        </div>
-        {owner && <Button variant="danger" onClick={() => setRemoving({ kind: 'connection', item: c })}>{a.disconnect}</Button>}
-      </div>)}
-    </div>
+      <Card>
+        <CardHeader className={SEC_HEAD} title={a.connections} />
+        <CardBody className={SEC_BODY}>
+          {connections.data.items.length === 0 ? (
+            <p className="rounded-lg bg-fill-weak px-4 py-5 text-center font-desc text-sm text-description">{a.connectionsEmpty}</p>
+          ) : (
+            <ul className="divide-y divide-border-light">
+              {connections.data.items.map((c) => (
+                <li key={c.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                  <div className="min-w-0">
+                    <div className="font-medium text-title">{c.team_name}</div>
+                    <p className="font-desc text-sm text-description">
+                      {c.provider_name} · {a.columns.sites} {c.site_count} · {a.connectionStatus[c.status]}
+                    </p>
+                    <p className="mt-0.5 font-desc text-xs text-description">
+                      {a.columns.grantedBy}: {c.granted_by}
+                    </p>
+                  </div>
+                  {owner && (
+                    <Button size="sm" variant="danger-ghost" onClick={() => setRemoving({ kind: 'connection', item: c })}>
+                      {a.disconnect}
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardBody>
+      </Card>
 
-    {removing && <ConfirmDialog
-      open
-      title={removing.kind === 'provider' ? a.removeProviderTitle : a.disconnectTitle}
-      body={<>{removing.kind === 'provider' ? a.removeProviderBody : a.disconnectBody}<p className="mt-2 font-medium">{removing.kind === 'provider' ? removing.item.name : removing.item.team_name}</p></>}
-      confirmLabel={removing.kind === 'provider' ? a.remove : a.disconnect}
-      danger
-      loading={remove.isPending}
-      onOpenChange={open => !open && setRemoving(null)}
-      onConfirm={() => remove.mutate(removing)}
-    />}
-  </section>
+      {removing && (
+        <ConfirmDialog
+          open
+          title={removing.kind === 'provider' ? a.removeProviderTitle : a.disconnectTitle}
+          body={
+            <>
+              {removing.kind === 'provider' ? a.removeProviderBody : a.disconnectBody}
+              <p className="mt-2 font-medium text-title">{removing.kind === 'provider' ? removing.item.name : removing.item.team_name}</p>
+            </>
+          }
+          confirmLabel={removing.kind === 'provider' ? a.remove : a.disconnect}
+          danger
+          loading={remove.isPending}
+          onOpenChange={(open) => !open && setRemoving(null)}
+          onConfirm={() => remove.mutate(removing)}
+        />
+      )}
+    </div>
+  )
 }

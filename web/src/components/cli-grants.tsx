@@ -52,7 +52,7 @@ export function CliGrantsSection() {
               const [pre, post] = c.noGrantsHint('\0').split('\0')
               return <>{pre}<Mono className="text-title">berth auth login</Mono>{post}</>
             })()}
-            className="rounded-lg border border-dashed border-border py-8"
+            className="rounded-lg bg-fill-weak py-8"
           />
         ) : (
           <ul aria-label={c.grants} className="divide-y divide-border-light">
@@ -120,7 +120,7 @@ function GrantRow({ grant: g, onRevoke }: { grant: CliGrant; onRevoke: () => voi
           {g.last_used_at ? <span title={fmtDateTime(lang, g.last_used_at)}>{c.lastUsed} {relTime(lang, g.last_used_at)}</span> : c.neverUsed}
         </div>
       </div>
-      <Button size="sm" variant="outline" className="max-sm:ml-7" onClick={onRevoke} aria-label={`${c.revoke} ${name}`}>
+      <Button size="sm" variant="danger-ghost" className="max-sm:ml-7" onClick={onRevoke} aria-label={`${c.revoke} ${name}`}>
         {c.revoke}
       </Button>
     </li>

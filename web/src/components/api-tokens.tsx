@@ -110,7 +110,7 @@ export function ApiTokenSettings({ org, project, canWrite }: { org: string; proj
               header: () => <span className="sr-only">{T.actions}</span>,
               cell: ({ row: { original: x } }) => (
                 <div className="flex justify-end">
-                  <Button size="sm" variant="ghost" onClick={() => setRevoking(x)} aria-label={`${T.revoke} ${x.name}`}>
+                  <Button size="sm" variant="danger-ghost" onClick={() => setRevoking(x)} aria-label={`${T.revoke} ${x.name}`}>
                     {T.revoke}
                   </Button>
                 </div>
@@ -268,10 +268,8 @@ function CreateApiTokenDialog({ org, project, onClose }: { org: string; project:
             <fieldset className="flex flex-col gap-1.5">
               <legend className="mb-1.5 text-base font-medium text-title">{T.permissions}</legend>
               {API_TOKEN_PERMISSIONS.map((p) => (
-                <label key={p} className="flex items-center gap-2 text-base text-title">
+                <label key={p} className="flex cursor-pointer items-center gap-2 text-base text-title">
                   <Checkbox
-                    type="checkbox"
-                    className="size-4 shrink-0 accent-primary"
                     checked={perms.includes(p)}
                     onChange={(e) => setPerms((cur) => (e.target.checked ? [...cur.filter((x) => x !== p), p] : cur.filter((x) => x !== p)))}
                   />

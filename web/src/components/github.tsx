@@ -25,6 +25,7 @@ import { useGitText } from '@/i18n/git'
 import { GitHubMark } from './source'
 import { CopyButton, ErrorState, Mono, Segmented } from './common'
 import { ConfirmDialog } from './confirm'
+import { SEC_HEAD } from './project-settings'
 import { toastError } from './shell'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -183,7 +184,7 @@ export function AskAdminForGitHub({ org }: { org: string }) {
         <div className="text-md font-medium text-title">{t.github.askAdminTitle}</div>
         <p className="mt-1 max-w-xl font-desc text-base text-subtitle">{t.github.askAdminBody}</p>
         <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
-          <Mono className="min-w-0 max-w-full truncate rounded-md border border-border-light bg-fill-weak px-2 py-1 text-xs">{link}</Mono>
+          <Mono className="min-w-0 max-w-full truncate rounded-md bg-fill-weak px-2 py-1 text-xs">{link}</Mono>
           <CopyButton value={link} label={t.github.askAdminLink} />
         </div>
       </div>
@@ -301,14 +302,14 @@ export function CreateGitHubAppForm({ org, compact, returnTo }: { org: string; c
               <Input id="gh-name" value={name} maxLength={34} onChange={(e) => setName(e.target.value)} className="font-mono" autoComplete="off" />
             </Field>
           </div>
-          <label className="flex items-start gap-3">
+          <label className="flex cursor-pointer items-start gap-3">
             <Switch checked={isPublic} onCheckedChange={setPublic} aria-label={t.githubApp.publicLabel} className="mt-0.5" />
             <span className="min-w-0">
               <span className="block text-base font-medium text-title">{t.githubApp.publicLabel}</span>
               <span className="block font-desc text-sm text-description">{t.githubApp.publicHint}</span>
             </span>
           </label>
-          <div className="rounded-lg border border-border-light bg-fill-weak p-3.5">
+          <div className="rounded-lg bg-fill-weak p-3.5">
             <div className="mb-2 text-sm font-medium text-title">{t.githubApp.permissionsTitle}</div>
             <PermissionList perms={s.permissions} />
             <p className="mt-2.5 font-desc text-xs text-description">
@@ -442,7 +443,7 @@ function InstallationRow({
               </a>
             </Button>
           )}
-          <Button variant="ghost" size="sm" disabled={!canUnlink} title={canUnlink ? undefined : t.github.ownerOnlyUnlink} onClick={() => setConfirm(true)}>
+          <Button variant="danger-ghost" size="sm" disabled={!canUnlink} title={canUnlink ? undefined : t.github.ownerOnlyUnlink} onClick={() => setConfirm(true)}>
             <Unplug />
             {t.github.unlink}
           </Button>
@@ -453,7 +454,7 @@ function InstallationRow({
       {shown.length > 0 && (
         <ul className="mt-3 grid gap-1.5 sm:ml-12 sm:grid-cols-2">
           {shown.map((r) => (
-            <li key={r.id} className="flex h-9 min-w-0 items-center gap-2 rounded-full border border-border-light bg-fill-weak px-3">
+            <li key={r.id} className="flex h-9 min-w-0 items-center gap-2 rounded-full bg-fill-weak px-3">
               {r.private ? <Lock className="size-3.5 shrink-0 text-description" aria-label={t.github.private} /> : <GitHubMark className="size-3.5 shrink-0 text-description" />}
               <a href={r.html_url} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate rounded-xs font-mono text-xs font-medium text-title hover:underline hover:underline-offset-4">
                 {r.full_name.split('/')[1]}
@@ -508,7 +509,7 @@ export function GitHubCard({
   return (
     <Card data-testid="github-card">
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         title={
           <span className="inline-flex items-center gap-2">
             <GitHubMark className="size-4" />
@@ -764,7 +765,7 @@ function AppDetails({ s }: { s: GitHubAppStatus }) {
           </div>
         ))}
       </dl>
-      <div className="rounded-lg border border-border-light bg-fill-weak p-3.5">
+      <div className="rounded-lg bg-fill-weak p-3.5">
         <div className="mb-2 text-sm font-medium text-title">{t.githubApp.urlsTitle}</div>
         <dl className="flex flex-col gap-2.5" data-testid="github-app-urls">
           <UrlRow label={t.githubApp.webhookUrl} value={s.urls.webhook_url} stale={reg?.webhook_url} />
@@ -772,7 +773,7 @@ function AppDetails({ s }: { s: GitHubAppStatus }) {
           <UrlRow label={t.githubApp.callbackUrl} value={s.urls.callback_url} stale={reg?.callback_url} />
         </dl>
       </div>
-      <div className="rounded-lg border border-border-light p-3.5">
+      <div className="rounded-lg bg-fill-weak p-3.5">
         <div className="mb-2 text-sm font-medium text-title">{t.githubApp.permissionsTitle}</div>
         <PermissionList perms={s.permissions} />
       </div>
@@ -795,7 +796,7 @@ function AppDetails({ s }: { s: GitHubAppStatus }) {
           </Button>
         )}
         {!fromFlags && (
-          <Button size="sm" variant="ghost" className="ml-auto text-danger" onClick={() => setConfirmDelete(true)} data-testid="github-app-disconnect">
+          <Button size="sm" variant="danger-ghost" className="ml-auto" onClick={() => setConfirmDelete(true)} data-testid="github-app-disconnect">
             <Unplug />
             {t.githubApp.disconnect}
           </Button>
@@ -826,7 +827,7 @@ export function PlatformGitHubSection({ org, returned }: { org: string; returned
   return (
     <Card data-testid="github-app-card">
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         title={
           <span className="inline-flex items-center gap-2">
             <GitHubMark className="size-4" />

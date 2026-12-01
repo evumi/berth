@@ -10,7 +10,7 @@ import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import { httpMetricSeries } from '@/lib/metrics'
 import type { InstanceMetrics, ReplicaPoint, ScaleEvent } from '@/lib/types'
-import { fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
+import { cn, fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
 import { useServiceEnv } from '@/components/service-ctx'
@@ -20,7 +20,7 @@ import { Segmented } from '@/components/common'
 import { Card } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { tabCls, tabListCls } from '@/components/ui/tabs'
-import { EmptyState, Skeleton } from '@/components/ui/feedback'
+import { Callout, EmptyState, Skeleton } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/services/$service/metrics')({
   // ?view=probes and ?view=scaling open those sub-tabs; the monitoring view drops the parameter.
@@ -119,17 +119,17 @@ function MonitorView({ range }: { range: Range }) {
   const latest = summary(items)
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-6">
       {m.isPlaceholderData && <span role="status" className="sr-only">{t.metrics.updating}</span>}
       {hasHTTPIngress && <HTTPMetricsSection org={org} service={svc.id} environment={env.id} since={since} />}
       {m.isPending ? (
         <div className="grid gap-3 lg:grid-cols-2">
           {[0, 1, 2].map((i) => (
-            <Card key={i} className="p-4">
+            <div key={i} className={cn('rounded-lg bg-fill-weak p-4', i === 2 && 'lg:col-span-2')}>
               <Skeleton className="h-3.5 w-24" />
               <Skeleton className="mt-3 h-5 w-32" />
-              <div className="mt-4 h-44 w-full animate-skeleton rounded-md bg-fill-weak" />
-            </Card>
+              <Skeleton className="mt-4 h-44 w-full rounded-md" />
+            </div>
           ))}
         </div>
       ) : !has ? (
@@ -213,49 +213,49 @@ function HTTPMetricsSection({ org, service, environment, since }: { org: string;
   const gapTime = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   })
-  return <section className="flex flex-col gap-3" aria-label={t.metrics.http}>
+  return <section className="flex flex-col gap-3 border-b border-border-light pb-6" aria-label={t.metrics.http}>
     <div>
-      <h3 className="text-sm font-medium text-title">{t.metrics.http}</h3>
-      <p className="mt-1 text-xs text-description">{t.metrics.httpScope}</p>
+      <h3 className="text-base font-medium text-title">{t.metrics.http}</h3>
+      <p className="mt-0.5 font-desc text-xs text-description">{t.metrics.httpScope}</p>
     </div>
-    {query.isError ? <Card className="flex items-center justify-between gap-3 p-4"><p role="alert">{t.metrics.httpError}</p><Button size="sm" onClick={() => query.refetch()}>{t.metrics.retry}</Button></Card>
-      : query.isPending ? <Card className="p-4"><Skeleton className="h-44 w-full rounded-md" /></Card>
+    {query.isError ? <Callout tone="danger" action={<Button size="sm" variant="secondary" onClick={() => query.refetch()}>{t.metrics.retry}</Button>}>{t.metrics.httpError}</Callout>
+      : query.isPending ? <div className="rounded-lg bg-fill-weak p-4"><Skeleton className="h-44 w-full rounded-md" /></div>
       : points.length === 0 ? <Card><EmptyState icon={Activity} title={t.metrics.httpEmpty} body={t.metrics.httpEmptyBody} /></Card>
       : <>
-        {query.isPlaceholderData && <p role="status" className="text-xs text-description">{t.metrics.updating}</p>}
-        {data?.stale && <p role="status" className="text-xs text-description">{t.metrics.httpStale}</p>}
-        {gaps.length > 0 && <details className="rounded-md border border-border-light px-3 py-2 text-xs text-description">
-          <summary className="cursor-pointer">{t.metrics.httpGaps(gaps.length)}</summary>
+        {query.isPlaceholderData && <p role="status" className="font-desc text-xs text-description">{t.metrics.updating}</p>}
+        {data?.stale && <p role="status" className="font-desc text-xs text-description">{t.metrics.httpStale}</p>}
+        {gaps.length > 0 && <details className="rounded-lg bg-fill-weak px-3.5 py-2.5 font-desc text-xs text-description">
+          <summary className="cursor-pointer font-medium text-subtitle">{t.metrics.httpGaps(gaps.length)}</summary>
           <p className="mt-2">{t.metrics.httpGapsBody}</p>
-          <ul className="mt-2 max-h-32 overflow-auto tabular-nums">
+          <ul className="mt-2 max-h-32 overflow-auto font-mono tabular-nums">
             {gaps.map((gap) => <li key={gap.from}>{gapTime.format(gap.from)}{gap.to > gap.from ? ` – ${gapTime.format(gap.to)}` : ''}</li>)}
           </ul>
         </details>}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           {[[t.metrics.latestQPS, data?.stale ? '—' : fmt.format(points[points.length - 1]!.qps)], [t.metrics.requests, fmt.format(total)], [t.metrics.serverErrors, percent(serverErrors)]].map(([label, value]) =>
-            <Card key={label} className="p-4"><div className="text-xs text-description">{label}</div><div className="mt-2 text-2xl font-medium tabular-nums text-title">{value}</div></Card>)}
+            <div key={label} className="rounded-lg bg-fill-weak p-4"><div className="font-desc text-xs text-description">{label}</div><div className="mt-1.5 text-2xl font-medium tabular-nums text-title">{value}</div></div>)}
         </div>
         <div className="grid gap-3 lg:grid-cols-2">
           <MetricCard icon={<Activity />} title={t.metrics.qps} headline="" sub={t.metrics.httpWindow(data!.resolution_seconds)} rows={rows} lang={lang} kind="qps" label={t.metrics.qps} legend={false} />
-          <Card className="p-4">
-            <h4 className="text-sm font-medium text-title">{t.metrics.statusCodes}</h4>
-            <div className="my-4 flex h-2 overflow-hidden rounded-full bg-fill-weak" aria-hidden="true">
+          <div className="min-w-0 rounded-lg bg-fill-weak p-4">
+            <h4 className="text-sm font-medium text-subtitle">{t.metrics.statusCodes}</h4>
+            <div className="my-4 flex h-2 overflow-hidden rounded-full bg-fill" aria-hidden="true">
               {codes.map(([code, count]) => <span key={code} style={{ width: `${count / total * 100}%`, background: statusColor(code) }} />)}
             </div>
-            <div className="max-h-56 overflow-auto">
+            <div className="max-h-56 overflow-auto scrollbar-thin">
               <table className="w-full text-sm tabular-nums">
-                <thead><tr className="text-xs text-description"><th className="pb-2 text-left font-normal">{t.metrics.status}</th><th className="pb-2 text-right font-normal">{t.metrics.requests}</th><th className="pb-2 text-right font-normal">{t.metrics.share}</th></tr></thead>
-                <tbody>{codes.map(([code, count]) => <tr key={code} className="border-t border-border-light"><td className="py-2"><span className="mr-2 inline-block size-2 rounded-full" style={{ background: statusColor(code) }} />{code}</td><td className="text-right">{fmt.format(count)}</td><td className="text-right text-description">{percent(count)}</td></tr>)}</tbody>
+                <thead><tr className="font-desc text-xs text-description"><th className="pb-2 text-left font-normal">{t.metrics.status}</th><th className="pb-2 text-right font-normal">{t.metrics.requests}</th><th className="pb-2 text-right font-normal">{t.metrics.share}</th></tr></thead>
+                <tbody>{codes.map(([code, count]) => <tr key={code} className="border-t border-border-light"><td className="py-2 font-mono"><span className="mr-2 inline-block size-2 rounded-full" style={{ background: statusColor(code) }} />{code}</td><td className="text-right">{fmt.format(count)}</td><td className="text-right text-description">{percent(count)}</td></tr>)}</tbody>
               </table>
             </div>
-          </Card>
+          </div>
         </div>
       </>}
   </section>
 }
 
 function statusColor(code: string) {
-  return ({ '1': '#64748b', '2': '#16a34a', '3': '#2563eb', '4': '#d97706', '5': '#dc2626' } as Record<string, string>)[code[0]!] ?? '#64748b'
+  return ({ '1': 'var(--text-helper)', '2': 'var(--success)', '3': 'var(--info)', '4': 'var(--warning)', '5': 'var(--danger)' } as Record<string, string>)[code[0]!] ?? 'var(--text-helper)'
 }
 
 function toRows(items: InstanceMetrics[]) {
@@ -365,7 +365,7 @@ function ReplicaOverlayCard({
     [rows, lang, span, maxY, label],
   )
   return (
-    <Card className={className} data-testid="metrics-replicas-card">
+    <div className={cn('min-w-0 rounded-lg bg-fill-weak', className)} data-testid="metrics-replicas-card">
       <div className="flex flex-col gap-1 px-4 pb-1 pt-3.5">
         <span className="inline-flex items-center gap-1.5 text-sm font-medium text-subtitle [&_svg]:size-3.5 [&_svg]:text-description">
           <Gauge />
@@ -384,7 +384,7 @@ function ReplicaOverlayCard({
           <div className="mb-1.5 text-xs font-medium text-description">{markersLabel}</div>
           <ul className="flex flex-wrap gap-2">
             {events.slice(0, 8).map((ev) => (
-              <li key={ev.id} className="inline-flex items-center gap-1.5 rounded-md bg-fill-weak px-2 py-1 text-xs" title={`${fmtDateTime(lang, ev.at)} · ${ev.reason}`}>
+              <li key={ev.id} className="inline-flex items-center gap-1.5 rounded-md bg-surface px-2 py-1 text-xs" title={`${fmtDateTime(lang, ev.at)} · ${ev.reason}`}>
                 <Badge tone={ev.blocked ? 'warn' : 'neutral'}>
                   {ev.from} → {ev.to}
                 </Badge>
@@ -395,7 +395,7 @@ function ReplicaOverlayCard({
           </ul>
         </div>
       )}
-    </Card>
+    </div>
   )
 }
 
@@ -446,7 +446,7 @@ function MetricCard({
     () =>
       defineChart({
         marks: [
-          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2, ...(kind === 'qps' ? { stroke: '#2563eb' } : {}) }),
+          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2, ...(kind === 'qps' ? { stroke: 'var(--chart-1)' } : {}) }),
           crosshair({ x: true, y: false }),
         ],
         scales: {
@@ -460,20 +460,22 @@ function MetricCard({
     [rows, lang, span, kind, legend, label],
   )
   return (
-    <Card className={className}>
+    <div className={cn('min-w-0 rounded-lg bg-fill-weak', className)}>
       <div className="flex flex-col gap-1 px-4 pb-1 pt-3.5">
         <span className="inline-flex items-center gap-1.5 text-sm font-medium text-subtitle [&_svg]:size-3.5 [&_svg]:text-description">
           {icon}
           {title}
         </span>
-        <span className="min-w-0">
-          <span className="whitespace-pre text-2xl font-medium tabular-nums text-title">{headline}</span>
-          {sub && <span className="ml-1.5 font-desc text-xs tabular-nums text-description">{sub}</span>}
-        </span>
+        {(headline || sub) && (
+          <span className="min-w-0">
+            {headline && <span className="whitespace-pre text-2xl font-medium tabular-nums text-title">{headline}</span>}
+            {sub && <span className={cn('font-desc text-xs tabular-nums text-description', headline && 'ml-1.5')}>{sub}</span>}
+          </span>
+        )}
       </div>
       <div className="chart-host px-2 pb-3 sm:px-3" style={chartVars}>
         <Chart definition={definition} height={200} initialWidth={560} ariaLabel={label} />
       </div>
-    </Card>
+    </div>
   )
 }

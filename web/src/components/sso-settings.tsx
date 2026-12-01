@@ -5,6 +5,7 @@ import type { PlatformSso, SsoProviderId, SsoProviderInput, SsoProviderView } fr
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { useSecurityText } from '@/i18n/security'
 import { CopyButton, ErrorState } from './common'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from './project-settings'
 import { SettingsSkeleton } from './settings-skeleton'
 import { Button } from './ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from './ui/card'
@@ -23,7 +24,7 @@ export function SsoSettingsSection() {
   const find = (id: SsoProviderId): SsoProviderView =>
     state.data.providers.find((p) => p.id === id) ?? { id, enabled: false, issuer: '', client_id: '', display_name: id === 'google' ? 'Google' : '', scopes: [], secret_set: false, secret_last4: '' }
   return (
-    <div className="flex min-w-0 flex-col gap-6" data-testid="sso-settings">
+    <div className="flex min-w-0 flex-col gap-8" data-testid="sso-settings">
       <p className="max-w-2xl font-desc text-sm text-description">{s.adminHint}</p>
       {(['google', 'oidc'] as const).map((id) => {
         const p = find(id)
@@ -79,9 +80,9 @@ function ProviderForm({ provider: p, callback }: { provider: SsoProviderView; ca
   return (
     <Card data-testid={`sso-provider-${p.id}`}>
       <form onSubmit={(e) => { e.preventDefault(); if (dirty) save.mutate() }}>
-        <CardHeader title={oidc ? s.oidc : s.google} description={oidc ? s.oidcHint : s.googleHint} />
-        <CardBody className="space-y-5">
-          <label className="flex items-center justify-between gap-4 text-base font-medium text-title">
+        <CardHeader className={SEC_HEAD} title={oidc ? s.oidc : s.google} description={oidc ? s.oidcHint : s.googleHint} />
+        <CardBody className={`${SEC_BODY} space-y-5`}>
+          <label className="flex cursor-pointer items-center justify-between gap-4 text-base font-medium text-title">
             {oidc ? s.enableOidc : s.enableGoogle}
             <Switch aria-label={oidc ? s.enableOidc : s.enableGoogle} checked={enabled} disabled={save.isPending} onCheckedChange={setEnabled} />
           </label>
@@ -105,7 +106,7 @@ function ProviderForm({ provider: p, callback }: { provider: SsoProviderView; ca
                 </div>
               ) : (
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span id={fid('secret')} className="min-w-0 flex-1 rounded-sm border border-border-light bg-fill-weak px-3 py-2 font-mono text-sm text-subtitle">
+                  <span id={fid('secret')} className="inline-flex h-10 min-w-0 flex-1 items-center rounded-sm bg-fill-weak px-3 font-mono text-sm text-subtitle">
                     {p.secret_set ? `•••• ${p.secret_last4}` : s.secretNone}
                   </span>
                   <Button type="button" variant="outline" disabled={save.isPending} aria-label={`${s.replace} ${s.clientSecret}`} onClick={() => { focusSecret.current = true; setSecret('') }}>{s.replace}</Button>
@@ -130,9 +131,9 @@ function ProviderForm({ provider: p, callback }: { provider: SsoProviderView; ca
           {err && !err.field && <Callout tone="danger">{errorText(t, err)}</Callout>}
           {err?.field && !['display_name', 'issuer', 'client_id', 'client_secret', 'scopes'].includes(err.field) && <Callout tone="danger">{errorText(t, err)}</Callout>}
         </CardBody>
-        <CardFooter className="justify-between">
+        <CardFooter className={SEC_FOOT}>
           <span className="font-desc text-xs text-description">{p.updated_at ? `${s.updated} ${fmtDateTime(lang, p.updated_at)}` : ''}</span>
-          <Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>{t.common.save}</Button>
+          <Button type="submit" size="sm" variant="primary" loading={save.isPending} disabled={!dirty}>{t.common.save}</Button>
         </CardFooter>
       </form>
     </Card>

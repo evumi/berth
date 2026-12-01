@@ -122,18 +122,18 @@ function OrgVariableDialog({ org, projects, variable, onClose, onSaved }: {
         </Field>
         <fieldset className="flex flex-col gap-2">
           <legend className="mb-1 text-base font-medium text-title">{v.scope}</legend>
-          <label className="inline-flex items-center gap-2 text-sm"><Switch aria-label={v.production} checked={form.production} onCheckedChange={(production) => set({ production })} />{v.production}</label>
-          <label className="inline-flex items-center gap-2 text-sm"><Switch aria-label={v.previews} checked={form.previews} onCheckedChange={(previews) => set({ previews })} />{v.previews}</label>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm"><Switch aria-label={v.production} checked={form.production} onCheckedChange={(production) => set({ production })} />{v.production}</label>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm"><Switch aria-label={v.previews} checked={form.previews} onCheckedChange={(previews) => set({ previews })} />{v.previews}</label>
           <p className="text-xs text-description">{v.previewsHint}</p>
           {attempted && err === 'class' && <p className="text-sm text-danger-fg">{v.classRequired}</p>}
-          <label className="inline-flex items-center gap-2 text-sm"><Switch aria-label={v.buildTime} checked={form.build_time} onCheckedChange={(build_time) => set({ build_time })} />{v.buildTime}</label>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm"><Switch aria-label={v.buildTime} checked={form.build_time} onCheckedChange={(build_time) => set({ build_time })} />{v.buildTime}</label>
           <p className="text-xs text-description">{v.buildTimeHint}</p>
         </fieldset>
         <fieldset className="flex flex-col gap-2">
-          <label className="inline-flex items-center gap-2 text-sm">
-            <Checkbox type="checkbox" className="size-4 accent-[var(--primary)]" checked={form.allProjects} onChange={(e) => set({ allProjects: e.target.checked })} />{v.scopeAll}
+          <label className="inline-flex cursor-pointer items-center gap-2 text-sm">
+            <Checkbox checked={form.allProjects} onChange={(e) => set({ allProjects: e.target.checked })} />{v.scopeAll}
           </label>
-          {!form.allProjects && <div className="max-h-64 divide-y divide-border-light overflow-y-auto rounded-lg border border-border-light bg-fill-weak scrollbar-thin">
+          {!form.allProjects && <div className="max-h-64 divide-y divide-border-light overflow-y-auto rounded-lg bg-fill-weak scrollbar-thin">
             {projects.map((p) => <ProjectScope key={p.id} org={org} project={p} form={form}
               onProject={(on) => set({ project_ids: toggle(form.project_ids, p.id, on) })}
               onService={(id, on) => set({ service_ids: toggle(form.service_ids, id, on) })} />)}
@@ -155,12 +155,12 @@ function ProjectScope({ org, project, form, onProject, onService }: {
   const whole = form.project_ids.includes(project.id)
   const services = useQuery({ ...q.services(org, project.id), enabled: !whole })
   return <div className="px-3 py-2">
-    <label className="flex min-h-8 items-center gap-3 text-sm font-medium text-title">
-      <Checkbox type="checkbox" className="size-4 accent-[var(--primary)]" aria-label={project.name} checked={whole} onChange={(e) => onProject(e.target.checked)} />{project.name}
+    <label className="flex min-h-8 cursor-pointer items-center gap-3 text-sm font-medium text-title">
+      <Checkbox aria-label={project.name} checked={whole} onChange={(e) => onProject(e.target.checked)} />{project.name}
     </label>
     {!whole && <div className="ml-7 flex flex-col">
-      {(services.data?.items ?? []).filter((s) => s.source.type !== 'database').map((s) => <label key={s.id} className="flex min-h-8 items-center gap-3 text-sm text-subtitle">
-        <Checkbox type="checkbox" className="size-4 accent-[var(--primary)]" aria-label={`${project.name} / ${s.name}`} checked={form.service_ids.includes(s.id)} onChange={(e) => onService(s.id, e.target.checked)} />{s.name}
+      {(services.data?.items ?? []).filter((s) => s.source.type !== 'database').map((s) => <label key={s.id} className="flex min-h-8 cursor-pointer items-center gap-3 text-sm text-subtitle">
+        <Checkbox aria-label={`${project.name} / ${s.name}`} checked={form.service_ids.includes(s.id)} onChange={(e) => onService(s.id, e.target.checked)} />{s.name}
       </label>)}
     </div>}
   </div>

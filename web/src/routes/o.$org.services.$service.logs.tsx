@@ -220,11 +220,11 @@ function LiveLogs() {
           ))}
         </NativeSelect>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 sm:ml-auto">
-          <label className="inline-flex items-center gap-2 text-base text-subtitle">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-base text-subtitle">
             <Switch checked={stderrOnly} onCheckedChange={setStderrOnly} />
             {t.logs.stderrOnly}
           </label>
-          <label className="inline-flex items-center gap-2 text-base text-subtitle">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-base text-subtitle">
             <Switch checked={follow} onCheckedChange={setFollow} />
             {t.logs.autoScroll}
           </label>
@@ -329,7 +329,7 @@ function Highlight({ text, needle }: { text: string; needle: string }) {
     }
     if (j > i) out.push(text.slice(i, j))
     out.push(
-      <mark key={k++} className="rounded-[3px] bg-[rgb(240_160_67/0.35)] text-inherit">
+      <mark key={k++} className="rounded-[3px] bg-[rgb(240_160_67/0.35)] [color:inherit]">
         {text.slice(j, j + needle.length)}
       </mark>,
     )

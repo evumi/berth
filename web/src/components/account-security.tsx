@@ -32,7 +32,7 @@ const onlyReal = (t: ReturnType<typeof useT>) => (e: unknown) => { if (!isStepUp
 const SECTIONS = 'flex min-w-0 flex-col gap-8'
 const ROWS = 'flex min-w-0 flex-col divide-y divide-border-light'
 const ROW = 'flex min-w-0 items-center gap-3 py-3 first:pt-0 last:pb-0'
-const EMPTY = 'rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description'
+const EMPTY = 'rounded-lg bg-fill-weak px-4 py-5 text-center font-desc text-sm text-description'
 
 /** Loads the account's sign-in state once for whichever account tab is open. */
 function SecurityData({ skeleton, testId, children }: { skeleton: React.ReactNode; testId: string; children: (sec: AccountSecurity) => React.ReactNode }) {
@@ -357,7 +357,7 @@ function PasskeyRow({ passkey: p, last, lastId, onRename, onRemove }: { passkey:
       </div>
       <div className="flex shrink-0 gap-0.5">
         <Button size="icon-sm" variant="ghost" onClick={onRename} aria-label={`${s.rename} ${p.name}`} title={s.rename}><Pencil /></Button>
-        <Button size="icon-sm" variant="ghost" disabled={last} aria-describedby={last ? lastId : undefined} onClick={onRemove} aria-label={`${s.remove} ${p.name}`} title={s.remove}><Trash2 /></Button>
+        <Button size="icon-sm" variant="danger-ghost" disabled={last} aria-describedby={last ? lastId : undefined} onClick={onRemove} aria-label={`${s.remove} ${p.name}`} title={s.remove}><Trash2 /></Button>
       </div>
     </li>
   )

@@ -12,12 +12,13 @@ import { ConfirmDialog } from './confirm'
 import { CodeBlock } from './code-block'
 import { CodeEditor } from './code-editor'
 import { useStorageRefresh, useStorageReturnFocus, type StorageBucketProps } from './storage'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
 import { Dialog, DialogContent } from './ui/dialog'
 import { Callout, Skeleton, toast } from './ui/feedback'
-import { Field, Input, NativeSelect } from './ui/input'
+import { Field, Input, NativeSelect, Radio } from './ui/input'
 
 export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucketProps) {
   const t = useT()
@@ -31,14 +32,14 @@ export function StorageConnections({ ctx, bucket, view, canWrite }: StorageBucke
   const bind = useMutation({ mutationFn: () => storageApi.bind(ctx, { service_id: service, bucket: bucket.id, permission }), onSuccess: () => { setService(''); refresh(); toast(t.storage.redeploy) } })
   const unbind = useMutation({ mutationFn: () => storageApi.unbind(ctx, removing), onSuccess: () => { setRemoving(''); refresh(); toast(t.storage.redeploy) }, onError: (e) => toastError(t, e) })
   return <div className="flex min-w-0 flex-col gap-4" data-testid="storage-connections">
-    <Card><CardHeader title={t.storage.bind} description={t.storage.injected} /><CardBody className="flex flex-col gap-4">
+    <Card><CardHeader className={SEC_HEAD} title={t.storage.bind} description={t.storage.injected} /><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
       <Callout>{t.storage.redeploy}</Callout>
-      <dl className="grid min-w-0 gap-3 sm:grid-cols-2">
+      <dl className="grid min-w-0 gap-3 rounded-lg bg-fill-weak p-3.5 sm:grid-cols-2">
         <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.endpoint}</dt><dd className="flex min-h-8 min-w-0 items-start gap-2"><code className="min-w-0 flex-1 break-all py-2 text-sm leading-4 text-title">{view.endpoint}</code><CopyButton value={view.endpoint} /></dd></div>
         <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.region}</dt><dd className="min-h-8 break-all py-2 font-mono text-sm leading-4 text-title">{view.region}</dd></div>
         <div className="min-w-0"><dt className="font-desc text-xs text-description">{t.storage.bucket}</dt><dd className="min-h-8 break-all py-2 font-mono text-sm leading-4 text-title">{bucket.name}</dd></div>
       </dl>
-      {bindings.length ? <ul className="divide-y divide-border-light rounded-lg border border-border-light">{bindings.map((b) => <li key={b.id} className="flex flex-wrap items-center gap-3 p-3"><span className="min-w-0 flex-1 truncate font-medium text-title">{apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}</span><Badge tone="outline">{t.storage[b.permission]}</Badge>{canWrite && (b.locked ? <span title={t.storage.unbindLocked}><Button size="icon-sm" variant="ghost" disabled aria-label={t.storage.unbindLocked}><Unplug /></Button></span> : <Button size="icon-sm" variant="ghost" aria-label={`${t.storage.unbind} ${apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}`} onClick={() => setRemoving(b.id)}><Unplug /></Button>)}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noBindings}</p>}
+      {bindings.length ? <ul className="divide-y divide-border-light border-y border-border-light">{bindings.map((b) => <li key={b.id} className="flex flex-wrap items-center gap-3 py-2.5"><span className="min-w-0 flex-1 truncate font-medium text-title">{apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}</span><Badge tone="outline">{t.storage[b.permission]}</Badge>{canWrite && (b.locked ? <span title={t.storage.unbindLocked}><Button size="icon-sm" variant="ghost" disabled aria-label={t.storage.unbindLocked}><Unplug /></Button></span> : <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.storage.unbind} ${apps.find((s) => s.id === b.service_id)?.name ?? b.service_id}`} title={t.storage.unbind} onClick={() => setRemoving(b.id)}><Unplug /></Button>)}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noBindings}</p>}
       {services.isError && <ErrorState error={services.error} onRetry={() => services.refetch()} />}
       {canWrite && <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); if (service) bind.mutate() }}>
         <div className="grid gap-3 sm:grid-cols-2"><Field label={t.storage.service} htmlFor="storage-app"><NativeSelect id="storage-app" required value={service} onChange={(e) => setService(e.target.value)}><option value="">{t.storage.choose}</option>{apps.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</NativeSelect></Field><Field label={t.storage.permission} htmlFor="storage-permission"><NativeSelect id="storage-permission" value={permission} onChange={(e) => setPermission(e.target.value as StoragePermission)}><option value="read">{t.storage.read}</option><option value="write">{t.storage.write}</option></NativeSelect></Field></div>
@@ -57,7 +58,7 @@ export function StorageDocs() {
   const examples = STORAGE_SNIPPETS.find((item) => item.id === snippet)!
   return <div className="flex min-w-0 flex-col gap-4" data-testid="storage-docs">
     <Callout>{t.storage.injected}</Callout>
-    <Card><CardHeader title={t.storage.snippets} description={t.storage.sdkHint} /><CardBody className="flex min-w-0 flex-col gap-3">
+    <Card><CardHeader className={SEC_HEAD} title={t.storage.snippets} description={t.storage.sdkHint} /><CardBody className={`${SEC_BODY} flex min-w-0 flex-col gap-3`}>
       <CodeBlock code={examples.code} language={examples.lang} testId="storage-snippet" tabs={<Segmented<StorageSnippet> size="sm" value={snippet} onChange={setSnippet} options={STORAGE_SNIPPETS.map((s) => ({ value: s.id, label: s.id === 'browser' ? 'Browser' : s.label }))} className="border-transparent bg-transparent" />} />
       {examples.install && <CodeBlock code={examples.install} language="bash" tone="terminal" wrap testId="storage-install" />}
       {snippet === 'browser' && <Callout>{t.storage.browserHint}</Callout>}
@@ -78,13 +79,13 @@ export function StorageSettings({ ctx, bucket, canWrite }: StorageBucketProps) {
   const saveCors = useMutation({ mutationFn: () => storageApi.updateBucket(ctx, bucket.id, { cors: corsRules! }), onSuccess: () => { refresh(); toast(t.storage.saved) }, onError: (e) => toastError(t, e) })
   const domain = useMutation({ mutationFn: () => storageApi.addDomain(ctx, bucket.id, hostname.trim()), onSuccess: () => { setHostname(''); refresh(); toast(t.storage.saved) } })
   const remove = useMutation({ mutationFn: () => storageApi.removeDomain(ctx, removeID), onSuccess: () => { setRemoveID(''); refresh() }, onError: (e) => toastError(t, e) })
-  return <div className="flex min-w-0 flex-col gap-4" data-testid="storage-settings">
-    <Card><CardHeader title={t.storage.access} /><CardBody>
+  return <div className="flex min-w-0 flex-col gap-8" data-testid="storage-settings">
+    <Card><CardHeader className={SEC_HEAD} title={t.storage.access} /><CardBody className={SEC_BODY}>
       <fieldset aria-label={t.storage.access} disabled={!canWrite || access.isPending} className="grid gap-2 sm:grid-cols-2">
         {([[false, t.storage.private, t.storage.privateHint, LockKeyhole], [true, t.storage.public, t.storage.publicHint, Globe]] as const).map(([value, label, hint, Icon]) =>
-          <label key={label} className="flex cursor-pointer items-start gap-3 rounded-lg border border-border-light p-3 transition-colors duration-100 hover:bg-fill-weak has-[:checked]:border-border has-[:checked]:bg-fill-weak has-[:disabled]:cursor-default has-[:focus-visible]:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)]">
-            <input type="radio" name={`access-${bucket.id}`} checked={bucket.public === value} aria-labelledby={`access-${bucket.id}-${value}-label`} aria-describedby={`access-${bucket.id}-${value}`}
-              onChange={() => value ? setPublishing(true) : access.mutate(false)} className="mt-0.5 size-4 shrink-0 accent-title focus-visible:shadow-none" />
+          <label key={label} className="flex cursor-pointer items-start gap-3 rounded-lg border border-border-light p-3 transition-colors duration-100 hover:border-border hover:bg-fill-weak has-[:checked]:border-primary has-[:checked]:bg-fill-weak has-[:disabled]:cursor-default has-[:focus-visible]:shadow-[0_0_0_2px_var(--bg),0_0_0_4px_var(--focus)]">
+            <Radio name={`access-${bucket.id}`} checked={bucket.public === value} aria-labelledby={`access-${bucket.id}-${value}-label`} aria-describedby={`access-${bucket.id}-${value}`}
+              onChange={() => value ? setPublishing(true) : access.mutate(false)} className="mt-0.5 focus-visible:shadow-none" />
             <span className="flex min-w-0 flex-col gap-0.5">
               <span id={`access-${bucket.id}-${value}-label`} className="flex items-center gap-1.5 text-base font-medium text-title"><Icon aria-hidden className="size-3.5 text-description" />{label}</span>
               <span id={`access-${bucket.id}-${value}`} className="font-desc text-sm text-description">{hint}</span>
@@ -92,14 +93,14 @@ export function StorageSettings({ ctx, bucket, canWrite }: StorageBucketProps) {
           </label>)}
       </fieldset>
     </CardBody></Card>
-    <Card><CardHeader title={t.storage.cors} description={t.storage.corsHint} /><CardBody className="flex min-w-0 flex-col gap-3">
+    <Card><CardHeader className={SEC_HEAD} title={t.storage.cors} description={t.storage.corsHint} /><CardBody className={`${SEC_BODY} flex min-w-0 flex-col gap-3`}>
       <CodeEditor value={cors} onChange={setCors} language="json" aria-label={t.storage.cors} readOnly={!canWrite} />
       {!corsRules && <p role="alert" className="font-desc text-sm text-danger-fg">{t.storage.corsInvalid}</p>}
       {canWrite && <div className="flex flex-wrap gap-2"><Button variant="primary" disabled={!corsRules} loading={saveCors.isPending} onClick={() => saveCors.mutate()}>{t.common.save}</Button><Button onClick={() => setCors(JSON.stringify([{ AllowedOrigins: [window.location.origin], AllowedMethods: ['GET', 'HEAD', 'PUT'], AllowedHeaders: ['Content-Type', 'x-amz-*'], ExposeHeaders: ['ETag'], MaxAgeSeconds: 3600 }], null, 2))}>{t.storage.corsPreset}</Button></div>}
       <p className="font-desc text-xs text-description">{t.storage.corsPresetHint}</p>
     </CardBody></Card>
-    <Card><CardHeader title={t.storage.domains} description={t.storage.domainsHint} /><CardBody className="flex flex-col gap-4">
-      {domains.isError ? <ErrorState error={domains.error} onRetry={() => domains.refetch()} /> : domains.isPending ? <Skeleton className="h-12" /> : domains.data.items.length ? <ul className="divide-y divide-border-light">{domains.data.items.map((d) => <li key={d.id} className="flex flex-wrap items-center gap-2 py-2"><span className="min-w-0 flex-1 break-all font-mono text-sm text-title">{d.hostname}</span>{d.storage_endpoint && <Badge tone="outline">{t.storage.defaultDomain}</Badge>}<Badge tone={d.cert_status === 'issued' ? 'ok' : d.cert_status === 'failed' ? 'danger' : 'warn'}>{t.certStatus[d.cert_status]}</Badge><CopyButton value={`https://${d.hostname}`} />{bucket.public && !d.storage_endpoint && <Button size="icon-sm" variant="ghost" asChild><a href={`https://${d.hostname}`} target="_blank" rel="noopener noreferrer" aria-label={`${t.storage.download} ${d.hostname}`}><ExternalLink /></a></Button>}{canWrite && !d.generated && !d.storage_endpoint && <Button size="icon-sm" variant="ghost" aria-label={`${t.common.delete} ${d.hostname}`} onClick={() => setRemoveID(d.id)}><Trash2 /></Button>}{d.cert_error && <p className="w-full break-words font-desc text-xs text-danger-fg">{d.cert_error}</p>}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noDomains}</p>}
+    <Card><CardHeader className={SEC_HEAD} title={t.storage.domains} description={t.storage.domainsHint} /><CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
+      {domains.isError ? <ErrorState error={domains.error} onRetry={() => domains.refetch()} /> : domains.isPending ? <Skeleton className="h-12" /> : domains.data.items.length ? <ul className="divide-y divide-border-light border-y border-border-light">{domains.data.items.map((d) => <li key={d.id} className="flex flex-wrap items-center gap-2 py-2.5"><span className="min-w-0 flex-1 break-all font-mono text-sm text-title">{d.hostname}</span>{d.storage_endpoint && <Badge tone="outline">{t.storage.defaultDomain}</Badge>}<Badge tone={d.cert_status === 'issued' ? 'ok' : d.cert_status === 'failed' ? 'danger' : 'warn'}>{t.certStatus[d.cert_status]}</Badge><CopyButton value={`https://${d.hostname}`} />{bucket.public && !d.storage_endpoint && <Button size="icon-sm" variant="ghost" asChild><a href={`https://${d.hostname}`} target="_blank" rel="noopener noreferrer" aria-label={`${t.storage.download} ${d.hostname}`}><ExternalLink /></a></Button>}{canWrite && !d.generated && !d.storage_endpoint && <Button size="icon-sm" variant="danger-ghost" aria-label={`${t.common.delete} ${d.hostname}`} title={t.common.delete} onClick={() => setRemoveID(d.id)}><Trash2 /></Button>}{d.cert_error && <p className="w-full break-words font-desc text-xs text-danger-fg">{d.cert_error}</p>}</li>)}</ul> : <p className="font-desc text-sm text-description">{t.storage.noDomains}</p>}
       {canWrite && <form className="flex flex-col gap-3" onSubmit={(e) => { e.preventDefault(); if (hostname.trim()) domain.mutate() }}><Field label={t.storage.domain} htmlFor="storage-hostname"><Input id="storage-hostname" value={hostname} onChange={(e) => setHostname(e.target.value)} placeholder="files.example.com" autoComplete="off" spellCheck={false} required /></Field>{domain.error && <Callout tone="danger">{errorText(t, domain.error)}</Callout>}<Button variant="primary" type="submit" className="self-start" loading={domain.isPending} disabled={!hostname.trim()}>{t.storage.addDomain}</Button></form>}
     </CardBody></Card>
     <ConfirmDialog open={publishing} onOpenChange={setPublishing} title={t.storage.publicTitle} body={t.storage.publicHint} confirmLabel={t.storage.publicConfirm} loading={access.isPending} onConfirm={() => access.mutate(true)} />
@@ -121,10 +122,10 @@ export function StorageReplicas(props: StorageBucketProps) {
     <Callout>{t.storage.replicaHint}</Callout>
     {canWrite && <Button variant="primary" className="self-start" onClick={() => setCreating(true)}><Plus />{t.storage.addReplica}</Button>}
     {!replicas.length && <p className="py-6 text-center font-desc text-description">{t.storage.noReplicas}</p>}
-    {replicas.map((r) => <Card key={r.id}><CardHeader title={<span className="break-all">{r.mode === 'node' ? `${t.storage.nodeReplica} · ${r.node_id ?? ''}` : r.endpoint}</span>} actions={<Badge tone={r.status === 'failed' ? 'danger' : r.status === 'running' || r.status === 'syncing' ? 'progress' : 'outline'}>{t.storage.statuses[r.status as keyof typeof t.storage.statuses] ?? r.status}</Badge>} /><CardBody className="flex flex-col gap-3">
-      <dl className="grid gap-3 font-desc text-sm sm:grid-cols-2"><div><dt className="text-description">{t.storage.targetBucket}</dt><dd className="break-all font-mono text-title">{r.bucket || bucket.name}</dd></div><div><dt className="text-description">{t.storage.lastSync}</dt><dd className="text-title">{r.last_success_at ? fmtDateTime(lang, r.last_success_at) : t.storage.never}</dd></div><div><dt className="text-description">{t.storage.interval}</dt><dd className="text-title">{r.interval_seconds}</dd></div><div><dt className="text-description">{t.storage.targetPrefix}</dt><dd className="break-all font-mono text-title">{r.prefix || '—'}</dd></div><div className="text-description">{t.storage.copied(r.objects_copied || 0, fmtBytes(r.bytes_copied || 0))}</div></dl>
+    {replicas.map((r) => <Card key={r.id}><CardHeader className={SEC_HEAD} title={<span className="break-all">{r.mode === 'node' ? `${t.storage.nodeReplica} · ${r.node_id ?? ''}` : r.endpoint}</span>} actions={<Badge tone={r.status === 'failed' ? 'danger' : r.status === 'running' || r.status === 'syncing' ? 'progress' : 'outline'}>{t.storage.statuses[r.status as keyof typeof t.storage.statuses] ?? r.status}</Badge>} /><CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
+      <dl className="grid gap-3 rounded-lg bg-fill-weak p-3.5 font-desc text-sm sm:grid-cols-2"><div><dt className="text-description">{t.storage.targetBucket}</dt><dd className="break-all font-mono text-title">{r.bucket || bucket.name}</dd></div><div><dt className="text-description">{t.storage.lastSync}</dt><dd className="text-title">{r.last_success_at ? fmtDateTime(lang, r.last_success_at) : t.storage.never}</dd></div><div><dt className="text-description">{t.storage.interval}</dt><dd className="text-title">{r.interval_seconds}</dd></div><div><dt className="text-description">{t.storage.targetPrefix}</dt><dd className="break-all font-mono text-title">{r.prefix || '—'}</dd></div><div className="text-description sm:col-span-2">{t.storage.copied(r.objects_copied || 0, fmtBytes(r.bytes_copied || 0))}</div></dl>
       {r.error && <Callout tone="danger">{r.error}</Callout>}
-      {canWrite && <div className="flex flex-wrap gap-2"><Button size="sm" loading={sync.isPending && sync.variables === r.id} disabled={r.status === 'running' || r.status === 'syncing'} onClick={() => sync.mutate(r.id)}><RefreshCw />{t.storage.sync}</Button><Button size="sm" variant="ghost" onClick={() => setRemoving(r.id)}><Trash2 />{t.common.delete}</Button></div>}
+      {canWrite && <div className="flex flex-wrap gap-2"><Button size="sm" loading={sync.isPending && sync.variables === r.id} disabled={r.status === 'running' || r.status === 'syncing'} onClick={() => sync.mutate(r.id)}><RefreshCw />{t.storage.sync}</Button><Button size="sm" variant="danger-ghost" onClick={() => setRemoving(r.id)}><Trash2 />{t.common.delete}</Button></div>}
     </CardBody></Card>)}
     {creating && <ReplicaForm {...props} onClose={() => setCreating(false)} />}
     <ConfirmDialog open={!!removing} onOpenChange={(v) => !v && setRemoving('')} title={t.storage.removeReplica} body={t.storage.removeReplicaHint} confirmLabel={t.common.delete} loading={remove.isPending} onConfirm={() => remove.mutate()} />

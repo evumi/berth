@@ -1,10 +1,11 @@
 import * as React from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { RefreshCw, ShieldCheck } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 import { q } from '@/lib/queries'
 import type { CertificateRecord, CertStatus } from '@/lib/types'
 import { fmtDateTime, useLang, useT } from '@/i18n'
 import { ErrorState } from './common'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
 import { Card, CardBody, CardHeader } from './ui/card'
@@ -37,10 +38,10 @@ export function CertificateRecords() {
     }
     group.items.push(c)
   }
-  return <section className="flex min-w-0 flex-col gap-4" data-testid="certificate-records">
+  return <section className="flex min-w-0 flex-col gap-6" data-testid="certificate-records">
     <Card>
-      <CardHeader icon={<ShieldCheck />} title={h.title} description={h.description} actions={<Button size="sm" variant="ghost" loading={records.isFetching} onClick={() => records.refetch()}><RefreshCw />{h.refresh}</Button>} />
-      <CardBody className="flex min-w-0 flex-col gap-3">
+      <CardHeader className={SEC_HEAD} description={h.description} actions={<Button size="sm" variant="ghost" loading={records.isFetching} onClick={() => records.refetch()}><RefreshCw />{h.refresh}</Button>} />
+      <CardBody className={`${SEC_BODY} flex min-w-0 flex-col gap-3`}>
         <div className="grid min-w-0 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <Field label={h.search} htmlFor="certificate-search"><Input id="certificate-search" type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder={h.searchHint} /></Field>
           <Field label={h.scope} htmlFor="certificate-scope"><NativeSelect id="certificate-scope" value={scope} onChange={e => setScope(e.target.value)}><option value="">{h.allScopes}</option><option value="platform">{h.platform}</option><option value="project">{h.projects}</option></NativeSelect></Field>
@@ -52,9 +53,9 @@ export function CertificateRecords() {
       </CardBody>
     </Card>
     {records.isError ? <ErrorState error={records.error} onRetry={() => records.refetch()} /> : records.isPending ? <Skeleton className="h-48 rounded-lg" /> : !filtered.length ?
-      <Card><CardBody><p className="font-desc text-sm text-description">{items.length ? h.noMatches : h.empty}</p></CardBody></Card> :
+      <p className="rounded-lg bg-fill-weak px-4 py-6 text-center font-desc text-sm text-description">{items.length ? h.noMatches : h.empty}</p> :
       [...groups.entries()].sort(([a], [b]) => a === 'platform' ? -1 : b === 'platform' ? 1 : a.localeCompare(b)).map(([key, group]) =>
-        <Card key={key} data-testid="certificate-record-group"><CardHeader title={group.title} description={group.org ? `${h.organization}: ${group.org}` : undefined} /><CardBody><ul className="divide-y divide-border-light">{group.items.map(c => <CertificateRow key={`${c.scope}:${c.org_id ?? ''}:${c.project_id ?? ''}:${c.id}`} record={c} />)}</ul></CardBody></Card>)}
+        <Card key={key} data-testid="certificate-record-group"><CardHeader className={SEC_HEAD} title={group.title} description={group.org ? `${h.organization}: ${group.org}` : undefined} /><CardBody className={SEC_BODY}><ul className="divide-y divide-border-light">{group.items.map(c => <CertificateRow key={`${c.scope}:${c.org_id ?? ''}:${c.project_id ?? ''}:${c.id}`} record={c} />)}</ul></CardBody></Card>)}
   </section>
 }
 

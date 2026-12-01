@@ -57,7 +57,7 @@ function DatabaseBindFields({ org, project, tpl, choices, onChange }: {
         const existing = (services.data?.items ?? []).filter((s) => s.source.type === 'database' && s.source.database_kind === d.kind && (!d.pool_mode || (s.source.database_pool_mode ?? 'transaction') === d.pool_mode))
         const choice = choices[d.env_prefix] ?? { mode: defaultDBChoiceMode(d.bind) }
         return (
-          <div key={d.env_prefix} className="flex flex-col gap-2 rounded-sm border border-border-light p-3">
+          <div key={d.env_prefix} className="flex flex-col gap-2 rounded-lg bg-fill-weak p-3.5">
             <div className="flex items-center justify-between gap-2">
               <span className="font-mono text-sm text-title">{d.name}</span>
               <Badge>{d.kind}</Badge>
@@ -338,7 +338,9 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
                       </Field>
                     ))}
                     {registry.isError && <Callout tone="danger">{errorText(t, registry.error)} <Button size="sm" onClick={() => registry.refetch()}>{t.common.retry}</Button></Callout>}
-                    <Link to="/o/$org/settings/registry-credentials" params={{ org }} className="text-sm text-brand underline">{t.templates.registryManage}</Link>
+                    <Button variant="link" size="sm" className="self-start text-sm" asChild>
+                      <Link to="/o/$org/settings/registry-credentials" params={{ org }}>{t.templates.registryManage}</Link>
+                    </Button>
                   </>
                 ) : <p className="text-sm text-description">{t.templates.registryOwner}</p>}
               </div>

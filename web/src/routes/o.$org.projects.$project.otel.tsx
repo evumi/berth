@@ -26,10 +26,10 @@ import { pageDefaults } from '@/components/route-defaults'
 import { canEditArchitecture, toastError, useEffectiveProjectRole, useMe, useOrgMembership } from '@/components/shell'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { DataTable, TableSkeleton, columnHelper } from '@/components/ui/data-table'
 import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { NativeSelect } from '@/components/ui/input'
+import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 
 export const Route = createFileRoute('/o/$org/projects/$project/otel')({
   loader: ({ context: { queryClient: qc }, params: { org, project } }) => {
@@ -113,6 +113,7 @@ function ProjectOTelBody({
   const envSearch = envId && envId !== prodEnv?.id ? { env: envId } : {}
 
   const [tab, setTab] = React.useState<ProjectOtelTab>('services')
+  const tabRef = useActiveTabScroll(tab)
   const [range, setRange] = React.useState<OTelRange>('1h')
   const [nowTick, setNowTick] = React.useState(Date.now)
   React.useEffect(() => {
@@ -319,82 +320,91 @@ function ProjectOTelBody({
       )}
 
       {/* Sub-navigation + Environment & Range selectors */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="-mx-1 overflow-x-auto px-1 scrollbar-none">
-          <Segmented<ProjectOtelTab>
-            aria-label={t.views.label}
-            value={tab}
-            onChange={setTab}
-            options={[
+      <div className="flex min-w-0 flex-wrap items-end justify-between gap-x-4 gap-y-2 border-b border-border-light">
+        <div
+          ref={tabRef as React.RefObject<HTMLDivElement>}
+          role="tablist"
+          aria-label={t.views.label}
+          className={cn(tabListCls, 'w-auto flex-1 border-b-0')}
+        >
+          {(
+            [
               { value: 'services', label: t.views.services },
               { value: 'errors', label: t.views.errors },
               { value: 'traces', label: t.views.traces },
               { value: 'map', label: t.views.map },
               ...(canSeeDestinations ? [{ value: 'destinations' as const, label: t.views.destinations }] : []),
               { value: 'quickstart', label: t.views.quickstart },
-            ]}
-          />
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.value}
+              type="button"
+              role="tab"
+              aria-selected={tab === item.value}
+              className={tabCls(tab === item.value)}
+              onClick={() => setTab(item.value)}
+            >
+              {item.label}
+            </button>
+          ))}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {activeEnvs.length > 1 && (
-            <NativeSelect
-              inputSize="sm"
-              aria-label={T.service.environment}
-              value={envId}
-              onChange={(e) => setPickedEnv(e.target.value)}
-              className="w-40"
-            >
-              {activeEnvs.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.name}
-                </option>
-              ))}
-            </NativeSelect>
-          )}
-          {(tab === 'traces' || tab === 'map') && (
-            <Segmented<OTelRange>
-              size="sm"
-              aria-label={ot.explorer.rangeLabel}
-              value={range}
-              onChange={setRange}
-              options={OTEL_RANGES.slice(0, 5).map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
-            />
-          )}
-        </div>
+        {(activeEnvs.length > 1 || tab === 'traces' || tab === 'map') && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2 pb-1.5">
+            {activeEnvs.length > 1 && (
+              <NativeSelect
+                appearance="chip"
+                aria-label={T.service.environment}
+                value={envId}
+                onChange={(e) => setPickedEnv(e.target.value)}
+              >
+                {activeEnvs.map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {e.name}
+                  </option>
+                ))}
+              </NativeSelect>
+            )}
+            {(tab === 'traces' || tab === 'map') && (
+              <Segmented<OTelRange>
+                size="sm"
+                aria-label={ot.explorer.rangeLabel}
+                value={range}
+                onChange={setRange}
+                options={OTEL_RANGES.slice(0, 5).map((r) => ({ value: r, label: ot.ranges[r] ?? r }))}
+              />
+            )}
+          </div>
+        )}
       </div>
 
       {/* View 1: Service OTel Overview Table */}
       {tab === 'services' && (
-        <Card>
-          <CardHeader icon={<Activity />} title={t.views.services} />
-          <CardBody>
-            {overview.isError ? (
-              <ErrorState error={overview.error} onRetry={() => overview.refetch()} />
-            ) : overview.isPending ? (
-              <TableSkeleton rows={3} cols={6} />
-            ) : items.length === 0 ? (
-              <EmptyState icon={Activity} title={t.emptyServices} />
-            ) : (
-              <div data-testid="otel-overview-table">
-                <DataTable
-                  columns={overviewColumns}
-                  data={items}
-                  getRowId={(item) => item.service_id}
-                  meta={{
-                    service: { className: 'w-full max-w-0' },
-                    mode: { hideOnMobile: true, className: 'whitespace-nowrap' },
-                    status: { className: 'whitespace-nowrap' },
-                    requests: { hideOnMobile: true, className: 'text-right whitespace-nowrap' },
-                    error_rate: { hideOnMobile: true, className: 'text-right whitespace-nowrap' },
-                    p95: { hideOnMobile: true, className: 'text-right whitespace-nowrap' },
-                    actions: { className: 'w-0 text-right whitespace-nowrap' },
-                  }}
-                />
-              </div>
-            )}
-          </CardBody>
-        </Card>
+        overview.isError ? (
+          <ErrorState error={overview.error} onRetry={() => overview.refetch()} />
+        ) : overview.isPending ? (
+          <TableSkeleton rows={3} cols={6} />
+        ) : items.length === 0 ? (
+          <EmptyState icon={Activity} title={t.emptyServices} />
+        ) : (
+          <div data-testid="otel-overview-table">
+            <DataTable
+              columns={overviewColumns}
+              data={items}
+              getRowId={(item) => item.service_id}
+              meta={{
+                service: { className: 'w-full max-w-0' },
+                mode: { hideOnMobile: true, className: 'whitespace-nowrap' },
+                status: { className: 'whitespace-nowrap' },
+                requests: { hideOnMobile: true, className: 'text-right whitespace-nowrap' },
+                error_rate: { hideOnMobile: true, className: 'text-right whitespace-nowrap' },
+                p95: { hideOnMobile: true, className: 'text-right whitespace-nowrap' },
+                actions: { className: 'w-0 text-right whitespace-nowrap' },
+              }}
+            />
+          </div>
+        )
       )}
 
       {/* View 2: Built-in Error Tracking */}
@@ -417,6 +427,7 @@ function ProjectOTelBody({
           environmentId={envId || undefined}
           range={range}
           services={items.map((x) => ({ id: x.service_id, name: x.service_name }))}
+          hideTitle
         />
       )}
 

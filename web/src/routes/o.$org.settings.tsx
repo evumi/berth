@@ -20,9 +20,9 @@ function SettingsLayout() {
   const tabs = t.orgSettings.tabs
   const pages: Record<string, { title: string; description?: string }> = {
     system: { title: tabs.system },
-    git: { title: t.github.settingsTitle },
-    https: { title: tabs.https },
-    analytics: { title: tabs.analytics },
+    git: { title: t.github.settingsTitle, description: t.github.settingsHint },
+    https: { title: tabs.https, description: t.projectHTTPS.orgDescription },
+    analytics: { title: tabs.analytics, description: t.analyticsSettings.subtitle },
     notifications: { title: tabs.notifications },
     backups: { title: tabs.backups, description: t.backupTarget.subtitle },
     platform: { title: tabs.platform },

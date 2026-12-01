@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { ChartColumn, Plus } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { AnalyticsCandidate, AnalyticsTrackedService } from '@/lib/types'
@@ -9,10 +10,11 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { ErrorState, PageHeader } from '@/components/common'
 import { CapabilityGate } from '@/components/capabilities'
+import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
-import { Callout, Skeleton, toast } from '@/components/ui/feedback'
+import { Callout, EmptyState, Skeleton, toast } from '@/components/ui/feedback'
 import { Badge } from '@/components/ui/badge'
 
 type BadgeTone = 'neutral' | 'ok' | 'warn'
@@ -97,20 +99,26 @@ function TrackedServices({ org, project, canWrite }: { org: string; project: str
   const rows = tracked.data ?? []
   return (
     <Card>
-      <CardHeader title={t.projectAnalytics.tracked} />
-      <CardBody className="flex flex-col gap-4">
+      <CardHeader
+        className={SEC_HEAD}
+        title={t.projectAnalytics.tracked}
+        actions={
+          canWrite && (
+            <Button variant="primary" size="sm" onClick={() => setAdding(true)}>
+              <Plus />
+              {t.projectAnalytics.add}
+            </Button>
+          )
+        }
+      />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
         {!canWrite && <Callout>{t.projectAnalytics.readonly}</Callout>}
-        {canWrite && (
-          <div className="flex justify-end">
-            <Button variant="primary" size="sm" onClick={() => setAdding(true)}>{t.projectAnalytics.add}</Button>
-          </div>
-        )}
         {!tracked.data ? (
           <RowsSkeleton rows={2} actions={3} />
         ) : rows.length === 0 ? (
-          <p className="font-desc text-sm text-description">{t.projectAnalytics.empty}</p>
+          <EmptyState icon={ChartColumn} title={t.projectAnalytics.empty} />
         ) : (
-          <ul className="divide-y divide-border-light" data-testid="analytics-tracked">
+          <ul className="divide-y divide-border-light border-y border-border-light" data-testid="analytics-tracked">
             {rows.map((row) => (
               <li key={row.service_id} className="flex flex-wrap items-center gap-3 py-3">
                 <div className="min-w-0 flex-1">
@@ -122,7 +130,9 @@ function TrackedServices({ org, project, canWrite }: { org: string; project: str
                   <Link to="/o/$org/services/$service/analytics" params={{ org, service: row.service_id }}>{t.projectAnalytics.open}</Link>
                 </Button>
                 {canWrite && (
-                  <Button variant="ghost" size="sm" onClick={() => setRemoving(row)}>{t.projectAnalytics.remove}</Button>
+                  <Button variant="danger-ghost" size="sm" aria-label={`${t.projectAnalytics.remove} ${row.service_name}`} onClick={() => setRemoving(row)}>
+                    {t.projectAnalytics.remove}
+                  </Button>
                 )}
               </li>
             ))}

@@ -4,11 +4,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { NodeCleanupSettings as Settings, NodeCleanupState, NodeCleanupResult, OrphanVolume } from '@/lib/types'
-import { fmtBytes } from '@/lib/utils'
+import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { ErrorState } from './common'
+import { SEC_BODY, SEC_FOOT, SEC_HEAD } from './project-settings'
 import { toastError } from './shell'
-import { Card, CardHeader, CardBody, CardFooter, Panel } from './ui/card'
+import { Card, CardHeader, CardBody, CardFooter } from './ui/card'
 import { Button } from './ui/button'
 import { Field, Input, Checkbox, NativeSelect } from './ui/input'
 import { TimeSelect } from './ui/time-select'
@@ -70,15 +71,15 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
     && (!weekly || draft.weekdays.length > 0)
   const locked = save.isPending || run.isPending || state.running
   const toggle = (key: 'enabled' | 'build_cache' | 'stopped_containers' | 'temp_dirs', label: string) => (
-    <label className="flex items-center justify-between gap-4 text-base text-title">
+    <label className="flex cursor-pointer items-center justify-between gap-4 text-base text-title">
       <span>{label}</span><Switch checked={draft[key]} disabled={locked} onCheckedChange={(value) => patch({ [key]: value })} aria-label={label} />
     </label>
   )
-  return <div className="flex flex-col gap-6">
+  return <div className="flex flex-col gap-8">
     <form onSubmit={(e) => { e.preventDefault(); if (valid && dirty && !locked) save.mutate() }}>
       <Card>
-        <CardHeader className="pt-5" title={c.title} description={c.subtitle} />
-        <CardBody className="flex flex-col gap-5 pb-5">
+        <CardHeader className={SEC_HEAD} title={c.title} description={c.subtitle} />
+        <CardBody className={`${SEC_BODY} flex flex-col gap-5`}>
           {toggle('enabled', c.enabled)}
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label={c.schedule} htmlFor="cleanup-frequency">
@@ -96,7 +97,7 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
             </Field>
           </div>
           {weekly && <fieldset><legend className="mb-2 text-base font-medium text-title">{c.weekdays}</legend><div className="flex flex-wrap gap-x-5 gap-y-3">
-            {c.days.map((day, index) => <label key={day} className="flex items-center gap-2 text-sm text-body"><Checkbox checked={draft.weekdays.includes(index)} disabled={locked} onChange={(e) => patch({ weekdays: e.target.checked ? [...draft.weekdays, index].sort() : draft.weekdays.filter((d) => d !== index) })} />{day}</label>)}
+            {c.days.map((day, index) => <label key={day} className="flex cursor-pointer items-center gap-2 text-sm text-body"><Checkbox checked={draft.weekdays.includes(index)} disabled={locked} onChange={(e) => patch({ weekdays: e.target.checked ? [...draft.weekdays, index].sort() : draft.weekdays.filter((d) => d !== index) })} />{day}</label>)}
           </div></fieldset>}
           <Field label={c.keep} hint={c.keepHint} htmlFor="cleanup-keep"><Input id="cleanup-keep" className="sm:max-w-48" type="number" min={1} max={20} step={1} required disabled={locked} value={draft.keep_deployments} onChange={(e) => patch({ keep_deployments: e.target.valueAsNumber })} /></Field>
           {toggle('build_cache', c.cache)}
@@ -112,12 +113,12 @@ function CleanupForm({ state }: { state: NodeCleanupState }) {
           </div>
           {save.error && <Callout tone="danger">{errorText(t, save.error)}</Callout>}
         </CardBody>
-        <CardFooter className="min-h-14 justify-end py-3"><Button type="submit" variant="primary" size="sm" disabled={!dirty || !valid || locked} loading={save.isPending}>{t.common.save}</Button></CardFooter>
+        <CardFooter className={cn(SEC_FOOT, 'justify-end')}><Button type="submit" variant="primary" size="sm" disabled={!dirty || !valid || locked} loading={save.isPending}>{t.common.save}</Button></CardFooter>
       </Card>
     </form>
     <Card>
-      <CardHeader className="pt-5" title={c.results} description={c.runHint} actions={<Button variant="secondary" size="sm" disabled={locked || dirty} loading={state.running || run.isPending} onClick={() => run.mutate()}>{state.running ? c.running : c.run}</Button>} />
-      <CardBody className="flex flex-col gap-4 pb-5" aria-live="polite" aria-busy={state.running}>
+      <CardHeader className={SEC_HEAD} title={c.results} description={c.runHint} actions={<Button variant="secondary" size="sm" disabled={locked || dirty} loading={state.running || run.isPending} onClick={() => run.mutate()}>{state.running ? c.running : c.run}</Button>} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`} aria-live="polite" aria-busy={state.running}>
         {!state.results.length && <p className="font-desc text-sm text-description">{c.noResults}</p>}
         {state.results.map((result) => <NodeResult key={result.node_id} result={result} name={nodes.data?.items.find((n) => n.id === result.node_id)?.name ?? result.node_id} running={locked} onDelete={(volume) => setDeleting({ node: result.node_id, volume })} />)}
       </CardBody>
@@ -131,7 +132,7 @@ function NodeResult({ result: r, name, running, onDelete }: { result: NodeCleanu
   const c = t.nodeCleanup
   const lang = useLang()
   const rows = [[c.containers, r.containers_removed], [c.images, r.images_removed], [c.imageBytes, fmtBytes(r.image_bytes)], [c.cacheBytes, fmtBytes(r.build_cache_bytes)], [c.tempDirs, r.temp_dirs_removed], [c.tempBytes, fmtBytes(r.temp_bytes)], [c.logFiles, r.log_files_removed ?? 0], [c.logBytes, fmtBytes(r.log_bytes ?? 0)]] as const
-  return <Panel className="flex min-w-0 flex-col gap-3">
+  return <div className="flex min-w-0 flex-col gap-3 rounded-lg bg-fill-weak p-4">
     <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="break-all font-medium text-title">{name}</h3><StatusPill tone={r.status === 'ok' ? 'live' : r.status === 'failed' ? 'failed' : 'idle'}>{c.status[r.status]}</StatusPill></div>
     <p className="font-desc text-xs text-description">{c.started}: {fmtDateTime(lang, r.started_at)} · {c.finished}: {fmtDateTime(lang, r.finished_at)}</p>
     {(r.status === 'ok' || r.status === 'failed') && <dl className="grid gap-x-6 gap-y-1 sm:grid-cols-2">{rows.map(([label, value]) => <div key={label} className="flex justify-between gap-3 text-sm"><dt className="text-description">{label}</dt><dd className="tabular-nums text-title">{value}</dd></div>)}</dl>}
@@ -140,7 +141,7 @@ function NodeResult({ result: r, name, running, onDelete }: { result: NodeCleanu
     {r.orphan_volumes.length > 0 && <div className="flex flex-col gap-2 border-t border-border-light pt-3"><h4 className="font-medium text-title">{c.orphans}</h4><p className="font-desc text-sm text-description">{c.orphanHint}</p>
       {r.orphan_volumes.map((volume) => <div key={volume.name} className="flex flex-wrap items-center justify-between gap-3"><div className="min-w-0"><p className="break-all font-mono text-sm text-title">{volume.name}</p><p className="font-desc text-xs text-description">{volume.size_bytes < 0 ? c.unknownSize : fmtBytes(volume.size_bytes)} · {c.created}: {fmtDateTime(lang, volume.created_at)}</p></div><Button variant="danger-ghost" size="sm" disabled={running || r.status !== 'ok'} onClick={() => onDelete(volume)}>{t.common.delete}</Button></div>)}
     </div>}
-  </Panel>
+  </div>
 }
 
 function DeleteVolume({ node, volume, onClose }: { node: string; volume: OrphanVolume; onClose: () => void }) {

@@ -9,8 +9,9 @@ import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { systemStorageEn, systemStorageZh } from '@/i18n/system-storage'
 import { ErrorState } from './common'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { SettingsSkeleton } from './settings-skeleton'
-import { Card, CardBody, CardHeader, Panel } from './ui/card'
+import { Card, CardBody, CardHeader } from './ui/card'
 import { Button } from './ui/button'
 import { Checkbox, Field, Input } from './ui/input'
 import { Callout, EmptyState, toast } from './ui/feedback'
@@ -67,13 +68,13 @@ function StorageView({ data }: { data: Storage }) {
     onSuccess: (d) => qc.setQueryData(qk.systemStorage, d),
     onError: (e) => toast(errorText(t, e), 'danger'),
   })
-  return <div className="flex flex-col gap-6">
+  return <div className="flex flex-col gap-8">
     <Card>
-      <CardHeader className="pt-5" description={s.subtitle} actions={<div className="flex flex-wrap gap-2">
+      <CardHeader className={SEC_HEAD} description={s.subtitle} actions={<div className="flex flex-wrap gap-2">
         <Button size="sm" variant="secondary" loading={refresh.isPending} onClick={() => refresh.mutate()}><RefreshCw />{s.refresh}</Button>
         <Button size="sm" variant="primary" disabled={!data.nodes.some((n) => n.status === 'ok')} onClick={() => setCleanup({ kind: 'all' })}>{s.cleanupAll}</Button>
       </div>} />
-      <CardBody className="flex flex-col gap-4 pb-5">
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`}>
         <Schedule data={data} />
         {!data.nodes.length && <p className="font-desc text-sm text-description">{s.noNodes}</p>}
         {data.nodes.map((n) => <NodePanel key={n.node_id} node={n} name={nodeName(n.node_id)} onCleanup={() => setCleanup({ kind: 'node', nodeId: n.node_id, name: nodeName(n.node_id) })} onDelete={(volume) => setDeleting({ node: n.node_id, volume })} />)}
@@ -110,7 +111,7 @@ function NodePanel({ node: n, name, onCleanup, onDelete }: { node: NodeStorage; 
   const counted = n.categories.reduce((a, c) => a + Math.max(c.bytes, 0), 0)
   const track = known ? n.disk_total_bytes : Math.max(counted, 1)
   const groupBytes = (g: Group) => n.categories.filter((c) => GROUP_OF[c.kind] === g).reduce((a, c) => a + Math.max(c.bytes, 0), 0)
-  return <Panel className="flex min-w-0 flex-col gap-3" data-testid="storage-node">
+  return <div className="flex min-w-0 flex-col gap-3 rounded-lg bg-fill-weak p-4" data-testid="storage-node">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex min-w-0 flex-wrap items-center gap-2"><h3 className="break-all font-medium text-title">{name}</h3>
         <StatusPill tone={ok ? 'live' : n.status === 'failed' ? 'failed' : n.status === 'measuring' ? 'building' : 'idle'}>{s.status[n.status]}</StatusPill>
@@ -154,7 +155,7 @@ function NodePanel({ node: n, name, onCleanup, onDelete }: { node: NodeStorage; 
         <p className="font-desc text-xs text-description">{v.size_bytes < 0 ? s.unknownSize : fmtBytes(v.size_bytes)} · {fmtDateTime(lang, v.created_at)}</p></div>
         <Button variant="danger-ghost" size="sm" disabled={!ok} onClick={() => onDelete(v)}>{t.common.delete}</Button></div>)}
     </div>}
-  </Panel>
+  </div>
 }
 
 type SortKey = 'name' | 'image_bytes' | 'volume_bytes' | 'log_bytes' | 'container_bytes' | 'total' | 'reclaimable_bytes'
@@ -194,7 +195,7 @@ function ServiceTable({ rows, onCleanup }: { rows: ServiceStorage[]; onCleanup: 
     ]
   }, [header, s, onCleanup, label])
   return <Card data-testid="storage-services">
-    <CardHeader className="pt-5" title={s.services} description={s.servicesHint} />
+    <CardHeader className={SEC_HEAD} title={s.services} description={s.servicesHint} />
     {rows.length === 0 ? <EmptyState icon={HardDrive} title={s.noServices} /> : <DataTable columns={columns} data={sorted} getRowId={(r) => r.org_id + '/' + r.service_id} meta={{
       name: { className: 'w-full max-w-0' },
       image_bytes: { hideOnMobile: true, className: 'text-right' },
@@ -289,7 +290,7 @@ function CleanupDialog({ scope, data, nodeName, onClose }: { scope: Scope; data:
     </>}>
       <div className="flex flex-col gap-4">
         <fieldset className="flex flex-col gap-3">
-          {stepList.map((k) => <label key={k} className="flex items-start gap-2.5 text-sm">
+          {stepList.map((k) => <label key={k} className="flex cursor-pointer items-start gap-2.5 text-sm">
             <Checkbox className="mt-0.5" checked={steps[k]} disabled={run.isPending} onChange={(e) => setSteps((old) => ({ ...old, [k]: e.target.checked }))} />
             <span className="flex flex-col gap-0.5"><span className="font-medium text-title">{s.steps[k]}</span><span className="font-desc text-xs text-description">{hint(k)}</span></span>
           </label>)}

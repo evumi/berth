@@ -7,7 +7,7 @@ import type { PromotionMember, PromotionOutcome } from '@/lib/types'
 import { useOrgRole } from './shell'
 import { Button } from './ui/button'
 import { Dialog, DialogContent } from './ui/dialog'
-import { Input } from './ui/input'
+import { Field, Input, Radio } from './ui/input'
 import { Callout, Skeleton } from './ui/feedback'
 
 // Shown on a PostgreSQL or MySQL cluster whose primary's node is offline: these engines never
@@ -62,14 +62,17 @@ export function DatabasePromotion({ org, service, environment }: { org: string; 
         </div>
       )}
       {a.eligible && owner && (
-        <fieldset className="space-y-2">
+        <fieldset className="space-y-2.5">
           <legend className="text-sm font-medium text-title">{p.pick}</legend>
           {candidates.map((m) => (
-            <label key={m.ordinal} className="flex cursor-pointer items-start gap-3 rounded-lg border border-border-light p-3 text-sm has-[:checked]:border-border has-[:checked]:bg-fill-weak">
-              <input type="radio" name="promote-member" className="mt-1" checked={chosen?.ordinal === m.ordinal} onChange={() => setPicked(m.ordinal)} />
+            <label
+              key={m.ordinal}
+              className="flex cursor-pointer items-start gap-3 rounded-lg border border-transparent bg-fill-weak p-3 text-sm transition-[border-color,background-color] duration-100 hover:border-border has-[:checked]:border-primary has-[:checked]:bg-surface has-[:checked]:shadow-xs"
+            >
+              <Radio name="promote-member" className="mt-0.5" checked={chosen?.ordinal === m.ordinal} onChange={() => setPicked(m.ordinal)} />
               <span className="min-w-0">
                 <span className="block font-medium text-title">{p.member(m.ordinal, m.node_name || m.node_id)}</span>
-                <span className="block text-description">{m.behind > 0 ? p.behind(m.behind, unit) : p.mostAdvanced}</span>
+                <span className="block font-desc text-description">{m.behind > 0 ? p.behind(m.behind, unit) : p.mostAdvanced}</span>
                 {m.position && <span className="block break-all font-mono text-xs text-description">{p.position(m.position)}</span>}
               </span>
             </label>
@@ -77,7 +80,7 @@ export function DatabasePromotion({ org, service, environment }: { org: string; 
           <Button variant="danger" disabled={!chosen} onClick={() => { setConfirm(''); promote.reset(); setOpen(true) }}>{p.action}</Button>
         </fieldset>
       )}
-      {a.eligible && !owner && <p className="text-sm text-description">{p.ownerOnly}</p>}
+      {a.eligible && !owner && <p className="font-desc text-sm text-description">{p.ownerOnly}</p>}
       <Dialog open={open} onOpenChange={(value) => { if (!promote.isPending) setOpen(value) }}>
         {chosen && (
           <DialogContent title={p.dialogTitle(chosen.ordinal)} dismissible={!promote.isPending}
@@ -88,12 +91,22 @@ export function DatabasePromotion({ org, service, environment }: { org: string; 
             <div className="space-y-3">
               <p>{p.consequence}</p>
               {chosen.behind > 0 && <Callout tone="danger">{p.lossWarning(chosen.behind, unit)}</Callout>}
-              <p className="text-description">{p.reseedNote}</p>
-              <label className="block space-y-2">
-                <span>{p.typed(chosen.confirm ?? '')}</span>
-                <Input value={confirm} onChange={(e) => setConfirm(e.target.value)} autoComplete="off" spellCheck={false} disabled={promote.isPending} />
-              </label>
-              {promote.isError && <p role="alert" className="text-danger">{errorText(t, promote.error)}</p>}
+              <p className="font-desc text-sm text-description">{p.reseedNote}</p>
+              <Field
+                label={p.typed(chosen.confirm ?? '')}
+                htmlFor="promote-confirm"
+                error={promote.isError ? errorText(t, promote.error) : undefined}
+              >
+                <Input
+                  id="promote-confirm"
+                  value={confirm}
+                  onChange={(e) => setConfirm(e.target.value)}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={promote.isPending}
+                  aria-invalid={promote.isError || undefined}
+                />
+              </Field>
             </div>
           </DialogContent>
         )}

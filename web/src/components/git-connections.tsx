@@ -50,31 +50,33 @@ export function GitConnectionsSection({ org, provider, owner }: { org: string; p
   return (
     <Card data-testid={`git-${provider}-card`}>
       <CardHeader
-        className="pt-5"
+        className={SEC_HEAD}
         icon={<Icon />}
         title={p.title}
         description={p.hint}
         actions={owner ? (
-          <Button variant="secondary" onClick={() => setEditing({ kind: 'add' })} data-testid={`git-${provider}-add`}>
+          <Button size="sm" variant="secondary" onClick={() => setEditing({ kind: 'add' })} data-testid={`git-${provider}-add`}>
             <Plus />
             {g.add}
           </Button>
         ) : null}
       />
+      <CardBody className={SEC_BODY}>
       {conns.isPending ? (
         <SettingsSkeleton variant="list" embedded />
       ) : conns.isError ? (
-        <ErrorState className="mt-4" error={conns.error} onRetry={() => void conns.refetch()} />
+        <ErrorState error={conns.error} onRetry={() => void conns.refetch()} />
       ) : items.length === 0 ? (
-        <p className="mt-4 rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{p.empty}</p>
+        <p className="rounded-lg bg-fill-weak px-4 py-5 text-center font-desc text-sm text-description">{p.empty}</p>
       ) : (
-        <ul className="mt-4 divide-y divide-border-light border-t border-border-light">
+        <ul className="divide-y divide-border-light border-t border-border-light">
           {items.map((c) => (
             <ConnectionRow key={c.id} c={c} owner={owner} onRotate={() => setEditing({ kind: 'rotate', connection: c })} onRename={() => setEditing({ kind: 'rename', connection: c })} onRemove={() => setRemoving(c)} />
           ))}
         </ul>
       )}
       {!owner && !conns.isPending && <p className="mt-3 font-desc text-sm text-description">{g.ownerOnly}</p>}
+      </CardBody>
       {editing && <ConnectionDialog key={editing.kind === 'add' ? 'add' : `${editing.kind}-${editing.connection.id}`} org={org} provider={provider} editing={editing} onDone={() => setEditing(null)} />}
       {removing && (
         <ConfirmDialog
@@ -136,7 +138,7 @@ function ConnectionRow({ c, owner, onRotate, onRename, onRemove }: { c: GitConne
           <Button size="icon-sm" variant="ghost" aria-label={`${g.rename} ${c.name}`} title={g.rename} onClick={onRename}>
             <Pencil />
           </Button>
-          <Button size="icon-sm" variant="ghost" aria-label={`${g.remove} ${c.name}`} title={g.remove} onClick={onRemove}>
+          <Button size="icon-sm" variant="danger-ghost" aria-label={`${g.remove} ${c.name}`} title={g.remove} onClick={onRemove}>
             <Trash2 />
           </Button>
         </div>
@@ -282,13 +284,13 @@ export function TrustedGitHostsSection() {
           </Button>
         </form>
         {list.length === 0 ? (
-          <p className="rounded-lg border border-dashed border-border px-3 py-4 text-center font-desc text-sm text-description">{g.trustedHostsEmpty}</p>
+          <p className="rounded-lg bg-fill-weak px-4 py-5 text-center font-desc text-sm text-description">{g.trustedHostsEmpty}</p>
         ) : (
           <ul className="flex min-w-0 flex-col divide-y divide-border-light">
             {list.map((h) => (
               <li key={h} className="flex min-w-0 items-center gap-4 py-2 first:pt-0 last:pb-0" data-testid="git-trusted-host">
                 <code className="min-w-0 flex-1 truncate font-mono text-sm text-title">{h}</code>
-                <Button size="icon-sm" variant="ghost" aria-label={g.trustedHostRemove(h)} title={g.trustedHostRemove(h)} disabled={save.isPending} onClick={() => save.mutate(list.filter((x) => x !== h))}>
+                <Button size="icon-sm" variant="danger-ghost" aria-label={g.trustedHostRemove(h)} title={g.trustedHostRemove(h)} disabled={save.isPending} onClick={() => save.mutate(list.filter((x) => x !== h))}>
                   <Trash2 />
                 </Button>
               </li>

@@ -271,19 +271,21 @@ function SettingsTab() {
   )
 
   const toggleList = (names: readonly ('public' | 'stateful' | 'volumeOverlap')[]) => (
-    <div className="divide-y divide-border-light rounded-lg border border-border-light bg-fill-weak">
+    <div className="divide-y divide-border-light rounded-lg bg-fill-weak">
       {names.map((name) => {
         const label = name === 'public' ? t.wizard.public : name === 'stateful' ? t.wizard.stateful : t.settings.volumeOverlap
         const hint = name === 'public' ? t.wizard.publicHint : name === 'stateful' ? t.wizard.statefulHint : t.settings.volumeOverlapHint
         return (
           <form.Field key={name} name={name}>
             {(f) => (
-              <div className="flex items-center justify-between gap-4 px-3 py-2.5">
+              <div className="flex items-start justify-between gap-4 px-3.5 py-3">
                 <div className="min-w-0">
-                  <div className="text-base font-medium text-title">{label}</div>
+                  <label htmlFor={`s-${name}`} className="cursor-pointer text-base font-medium text-title">{label}</label>
                   <p className="mt-0.5 font-desc text-xs text-description">{hint}</p>
                 </div>
                 <Switch
+                  id={`s-${name}`}
+                  className="mt-0.5 shrink-0"
                   disabled={!canWrite}
                   checked={f.state.value}
                   onCheckedChange={(c) => {
@@ -326,7 +328,7 @@ function SettingsTab() {
   // other sections that hold unsaved edits.
   const otherDirty = tabs.filter((x) => x !== tab && dirtyTabs.has(x))
   const saveBar = (
-    <div data-testid="settings-save-bar" className="sticky bottom-0 z-10 flex flex-col gap-3 rounded-lg border border-border-light bg-surface-medium px-4 py-3 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+    <div data-testid="settings-save-bar" className="sticky bottom-3 z-10 flex flex-col gap-3 rounded-lg bg-surface-blur px-4 py-3 shadow-popover ring-[0.5px] ring-border-light backdrop-blur-md sm:flex-row sm:items-center sm:justify-between">
       <p className={cn('flex min-w-0 items-center gap-1.5 font-desc text-sm', dirty ? 'text-title' : 'text-description')} aria-live="polite">
         <Info className="size-3.5 shrink-0" />
         {otherDirty.length > 0 ? t.settings.unsavedIn(otherDirty.map((x) => t.settings.tabs[x]).join(', ')) : dirty ? t.settings.unsaved : t.settings.saveHint}
@@ -355,7 +357,7 @@ function SettingsTab() {
     </form>
   )
   const linkRow = (to: '/o/$org/services/$service/variables' | '/o/$org/services/$service/domains', icon: React.ReactNode, body: string, action: string) => (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-light px-4 py-3">
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-fill-weak px-4 py-3">
       <span className="flex min-w-0 items-center gap-2 font-desc text-sm text-description [&_svg]:size-4 [&_svg]:shrink-0">
         {icon}
         {body}
@@ -455,8 +457,8 @@ function SettingsTab() {
                                 disabled={!canWrite || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
                                 onClick={() => f.handleChange(s)}
                                 className={cn(
-                                  'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
-                                  active && 'border-primary bg-fill-weak hover:border-primary',
+                                  'flex items-start gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3.5 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-transparent disabled:hover:bg-fill-weak',
+                                  active && 'border-primary bg-surface shadow-xs hover:border-primary hover:bg-surface',
                                 )}
                               >
                                 <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
@@ -697,7 +699,7 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
     // Most services never need DuckDB: one quiet line instead of a whole card.
     if (!canWrite) return null
     return (
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed border-border-light px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-fill-weak px-4 py-3">
         <span className="flex min-w-0 items-center gap-2 font-desc text-sm text-description">
           <Database className="size-4 shrink-0" />
           {d.offer}
@@ -764,8 +766,8 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
                 // A lease writer keeps DuckDB in object storage and reaches its peers by address.
                 onClick={() => setV(w === 'lease-v1' ? { ...v, writer: w, storage: 'r2', addressing: true } : { ...v, writer: w })}
                 className={cn(
-                  'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
-                  active && 'border-primary bg-fill-weak hover:border-primary',
+                  'flex items-start gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3.5 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-transparent disabled:hover:bg-fill-weak',
+                  active && 'border-primary bg-surface shadow-xs hover:border-primary hover:bg-surface',
                 )}
               >
                 <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
@@ -780,20 +782,20 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
           })}
         </div>
         {v.writer && <p className="font-desc text-sm text-description">{d.writerLabel('dev.berth.duckdb.writer', v.writer)}</p>}
-        <div className="flex items-center justify-between gap-4 rounded-lg border border-border-light bg-fill-weak px-3 py-2.5">
+        <div className="flex items-start justify-between gap-4 rounded-lg bg-fill-weak px-3.5 py-3">
           <div className="min-w-0">
-            <div className="text-base font-medium text-title">{d.addressing}</div>
+            <label htmlFor="duck-addressing" className="cursor-pointer text-base font-medium text-title">{d.addressing}</label>
             <p className="mt-0.5 font-desc text-xs text-description">{d.addressingHint('BERTH_INSTANCE_HOST')}</p>
           </div>
-          <Switch disabled={!canWrite} checked={v.addressing} onCheckedChange={(c) => setV({ ...v, addressing: c })} aria-label={d.addressing} />
+          <Switch id="duck-addressing" className="mt-0.5 shrink-0" disabled={!canWrite} checked={v.addressing} onCheckedChange={(c) => setV({ ...v, addressing: c })} aria-label={d.addressing} />
         </div>
         {toLease && (
-          <div className="flex items-center justify-between gap-4 rounded-lg border border-border-light bg-fill-weak px-3 py-2.5">
+          <div className="flex items-start justify-between gap-4 rounded-lg bg-fill-weak px-3.5 py-3">
             <div className="min-w-0">
-              <div className="text-base font-medium text-title">{d.confirmMigrated}</div>
+              <label htmlFor="duck-migrated" className="cursor-pointer text-base font-medium text-title">{d.confirmMigrated}</label>
               <p className="mt-0.5 font-desc text-xs text-description">{d.confirmMigratedHint}</p>
             </div>
-            <Switch disabled={!canWrite} checked={migrated} onCheckedChange={setMigrated} aria-label={d.confirmMigrated} />
+            <Switch id="duck-migrated" className="mt-0.5 shrink-0" disabled={!canWrite} checked={migrated} onCheckedChange={setMigrated} aria-label={d.confirmMigrated} />
           </div>
         )}
         {field('mountPath', d.mountPath, d.mountPathHint)}
@@ -809,8 +811,8 @@ function DuckDBCard({ org, svc, canWrite }: { org: string; svc: Service; canWrit
                 disabled={!canWrite || (s === 'local' && v.writer === 'lease-v1')}
                 onClick={() => setV({ ...v, storage: s })}
                 className={cn(
-                  'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
-                  active && 'border-primary bg-fill-weak hover:border-primary',
+                  'flex items-start gap-2.5 rounded-lg border border-transparent bg-fill-weak px-3.5 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:border-transparent disabled:hover:bg-fill-weak',
+                  active && 'border-primary bg-surface shadow-xs hover:border-primary hover:bg-surface',
                 )}
               >
                 <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>

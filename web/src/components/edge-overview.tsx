@@ -9,9 +9,11 @@ import { WAF_RULES_ONLY, wafStateTone } from '@/lib/waf'
 import { ageParts, edgeOverviewAPI, formatRate, rowState, usagePercent, type EdgeOverview, type EdgeOverviewNode, type RowState, type TriState } from '@/lib/edge-overview'
 import { ErrorState } from './common'
 import { EdgeTraffic } from './edge-flow'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { SettingsSkeleton } from './settings-skeleton'
 import { Badge } from './ui/badge'
-import { Card, CardBody, CardHeader, Tile } from './ui/card'
+import { Card, CardBody, CardHeader } from './ui/card'
+import { EmptyState } from './ui/feedback'
 import { Tooltip } from './ui/menu'
 
 /** The Overview tab of the Edge page (docs/EDGE-OVERVIEW.md). */
@@ -33,28 +35,25 @@ const rowTone: Record<RowState, 'ok' | 'warn' | 'danger' | 'progress' | 'neutral
 function Overview({ view, org }: { view: EdgeOverview; org: string }) {
   const t = useEdgeOverviewText()
   return (
-    <div className="flex min-w-0 flex-col gap-4" data-testid="edge-overview">
+    <div className="flex min-w-0 flex-col gap-6" data-testid="edge-overview">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4" data-testid="edge-totals">
         {(['ingress', 'connected', 'activating', 'failed'] as const).map((k) => (
-          <Card key={k} className="flex flex-col gap-1 p-4">
+          <div key={k} className="flex flex-col gap-1 rounded-lg bg-fill-weak p-4">
             <span className="font-desc text-xs text-description">{t.totals[k]}</span>
             <span className={'text-2xl font-medium tabular-nums ' + (k === 'failed' && view.totals.failed > 0 ? 'text-danger-fg' : 'text-title')} data-testid={`edge-total-${k}`}>
               {view.totals[k]}
             </span>
-          </Card>
+          </div>
         ))}
       </div>
       {view.nodes.length > 0 && <EdgeTraffic view={view} />}
       <CacheCapacity view={view} org={org} />
       {view.nodes.length === 0 ? (
-        <Card className="flex flex-col items-center gap-3 p-8 text-center">
-          <Tile><Radar /></Tile>
-          <span className="text-sm text-description">{t.noNodes}</span>
-        </Card>
+        <EmptyState icon={Radar} title={t.noNodes} />
       ) : (
-        <div className="flex flex-col gap-3" data-testid="edge-nodes">
+        <ul className="divide-y divide-border-light border-t border-border-light" data-testid="edge-nodes">
           {view.nodes.map((n) => <NodeRow key={n.node} n={n} view={view} />)}
-        </div>
+        </ul>
       )}
     </div>
   )
@@ -67,15 +66,16 @@ function CacheCapacity({ view, org }: { view: EdgeOverview; org: string }) {
   return (
     <Card data-testid="edge-cache-capacity">
       <CardHeader
+        className={SEC_HEAD}
         title={t.cache.title}
         description={c.settings.enabled ? t.cache.nodes(c.nodes) : t.cache.off}
         actions={
-          <Link to="/o/$org/edge" params={{ org }} search={{ tab: 'cache' }} className="text-sm font-medium text-primary hover:underline" data-testid="edge-cache-settings-link">
+          <Link to="/o/$org/edge" params={{ org }} search={{ tab: 'cache' }} className="text-sm font-medium text-title underline decoration-border underline-offset-4 hover:decoration-current" data-testid="edge-cache-settings-link">
             {t.cache.settings}
           </Link>
         }
       />
-      <CardBody className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <CardBody className={`${SEC_BODY} grid grid-cols-1 gap-4 sm:grid-cols-3`}>
         <Stat label={t.cache.entries} value={String(c.entries)} />
         <Stat label={t.cache.memory} value={t.cache.of(formatBytes(c.memory_bytes), formatBytes(c.memory_limit_bytes))} pct={mem} />
         <Stat label={t.cache.disk} value={c.disk_limit_bytes > 0 ? t.cache.of(formatBytes(c.disk_bytes), formatBytes(c.disk_limit_bytes)) : c.nodes > 0 ? t.cache.noLimit : t.cache.of(formatBytes(0), formatBytes(0))} pct={disk} />
@@ -90,8 +90,8 @@ function Stat({ label, value, pct }: { label: string; value: string; pct?: numbe
       <span className="font-desc text-xs text-description">{label}</span>
       <span className="truncate text-sm font-medium tabular-nums text-title">{value}</span>
       {pct !== undefined && pct !== null && (
-        <div className="h-1.5 w-full overflow-hidden rounded-full bg-fill-weak" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(pct, 100)}>
-          <div className={'h-full rounded-full ' + (pct >= 90 ? 'bg-danger-fg' : 'bg-primary')} style={{ width: `${Math.min(pct, 100)}%` }} />
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-fill" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(pct, 100)}>
+          <div className={'h-full rounded-full ' + (pct >= 90 ? 'bg-danger' : 'bg-primary')} style={{ width: `${Math.min(pct, 100)}%` }} />
         </div>
       )}
     </div>
@@ -115,7 +115,7 @@ function NodeRow({ n, view }: { n: EdgeOverviewNode; view: EdgeOverview }) {
   const state = rowState(n)
   const rate = n.cache ? hitRate(n.cache) : null
   return (
-    <Card className="flex min-w-0 flex-col gap-3 p-4" data-testid={`edge-node-${n.node}`}>
+    <li className="flex min-w-0 flex-col gap-3 py-4 last:pb-0" data-testid={`edge-node-${n.node}`}>
       <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
         <span className="min-w-0 truncate text-base font-medium text-title">{n.name}</span>
         <Badge tone={rowTone[state]} data-testid={`edge-node-state-${n.node}`}>{t.state[state]}</Badge>
@@ -216,6 +216,6 @@ function NodeRow({ n, view }: { n: EdgeOverviewNode; view: EdgeOverview }) {
           )}
         </dd>
       </dl>
-    </Card>
+    </li>
   )
 }

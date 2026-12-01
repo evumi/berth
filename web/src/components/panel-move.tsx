@@ -6,9 +6,10 @@ import { qk } from '@/lib/queries'
 import { useT } from '@/i18n'
 import type { BerthNode, PanelMoveStatus } from '@/lib/types'
 import { toastError } from './shell'
-import { SettingsCard } from './settings-card'
+import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
+import { Card, CardBody, CardHeader } from './ui/card'
 import { Checkbox, Field, Input, NativeSelect } from './ui/input'
 import { Callout, toast } from './ui/feedback'
 
@@ -175,8 +176,8 @@ export function PanelMoveView(p: PanelMoveViewProps) {
               <Input id="panel-move-confirm" value={p.confirm} autoComplete="off" disabled={p.busy} onChange={(e) => p.onConfirm(e.target.value)} data-testid="panel-move-confirm" />
             </Field>
             {!ready && (
-              <label className="flex items-start gap-2 font-desc text-sm text-subtitle">
-                <Checkbox checked={p.force} onChange={(e) => p.onForce(e.target.checked)} data-testid="panel-move-force" />
+              <label className="flex cursor-pointer items-start gap-2 font-desc text-sm text-subtitle">
+                <Checkbox className="mt-0.5" checked={p.force} onChange={(e) => p.onForce(e.target.checked)} data-testid="panel-move-force" />
                 {m.force}
               </label>
             )}
@@ -194,9 +195,12 @@ export function PanelMoveView(p: PanelMoveViewProps) {
     )
   }
   return (
-    <SettingsCard icon={<ArrowRightLeft />} title={m.title} description={m.description}>
-      <div className="flex flex-col gap-4" data-testid="panel-move">{body()}</div>
-    </SettingsCard>
+    <Card>
+      <CardHeader className={SEC_HEAD} icon={<ArrowRightLeft />} title={m.title} description={m.description} />
+      <CardBody className={`${SEC_BODY} flex flex-col gap-4`} data-testid="panel-move">
+        {body()}
+      </CardBody>
+    </Card>
   )
 }
 

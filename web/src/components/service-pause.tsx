@@ -64,7 +64,7 @@ export function ServicePauseCard({ org, svc }: { org: string; svc: Service }) {
         footer={
           <>
             <span className="hidden sm:block" />
-            <Button type="button" loading={resume.isPending} onClick={() => resume.mutate()} data-testid="settings-resume">
+            <Button type="button" variant="primary" loading={resume.isPending} onClick={() => resume.mutate()} data-testid="settings-resume">
               {t.settings.resumeService}
             </Button>
           </>
