@@ -14,7 +14,20 @@ export function installAccountsMock(on: (method:string, path:string, handler:Han
   on('GET','/platform/accounts',() => admin ? json(200,policy) : forbidden())
   on('PATCH','/platform/accounts',(_m,b) => {if(!admin)return forbidden();policy={allow_registration:!!b.allow_registration};return json(200,policy)})
   on('GET','/platform/mail',() => admin ? json(200,mail) : forbidden())
-  on('PUT','/platform/mail',(_m,b) => {if(!admin)return forbidden();mail={enabled:b.enabled,provider:'resend',from:b.from,reply_to:b.reply_to,key_set:b.api_key === undefined ? mail.key_set : !!b.api_key};return json(200,mail)})
+  on('PUT','/platform/mail',(_m,b) => {
+    if(!admin)return forbidden()
+    const provider = b.provider === 'smtp' ? 'smtp' : 'resend'
+    const smtp = provider === 'smtp' && b.smtp ? {
+      host: b.smtp.host ?? '',
+      port: Number(b.smtp.port) || 587,
+      tls_mode: b.smtp.tls_mode ?? 'starttls',
+      username: b.smtp.username ?? '',
+      password_set: b.smtp.password === undefined ? !!mail.smtp?.password_set : !!b.smtp.password,
+      helo_host: b.smtp.helo_host ?? '',
+    } : mail.smtp
+    mail = { enabled: !!b.enabled, provider, from: b.from ?? '', reply_to: b.reply_to ?? '', key_set: b.api_key === undefined ? mail.key_set : !!b.api_key, smtp }
+    return json(200,mail)
+  })
   on('POST','/platform/mail/test',() => admin ? json(204,undefined) : forbidden())
   on('GET','/platform/accounts/users',(_m,_b,url) => {if(!admin)return forbidden();const q=(url.searchParams.get('search')??'').toLowerCase();const rows=tf ? tf.listUsers(F.users) : F.users;return json(200,{items:rows.filter((u)=>`${u.name} ${u.email}`.toLowerCase().includes(q)),has_more:false})})
   on('POST','/platform/accounts/users/:user/reset-password',(_m,b) => admin ? json(201,{url:`/reset-password#token=${crypto.randomUUID()}`,expires_at:new Date(Date.now()+3600000).toISOString(),delivery:b.send_email?'sent':'not_requested'}) : forbidden())

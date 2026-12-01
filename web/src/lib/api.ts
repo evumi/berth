@@ -14,6 +14,10 @@ import type {
   SystemStorage,
   RegistryCredential, RegistryCredentialInput, RegistryCheck, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration, DatabaseCatalog, DatabaseStorage,
   AccountPolicy, MailSettings, AccountSecurity, PlatformUser, SignInResult, TotpEnrollment, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
+  MachineToken, MachineTokenCreateInput, MachineTokenCreated,
+  DeployHook, DeployHookCreateInput, DeployHookCreated,
+  StatusPage, StatusPageDetail, StatusPageInput, StatusPageItem, StatusPageItemInput,
+  StatusIncident, StatusIncidentInput, StatusIncidentState, PublicStatusPage,
   ProjectHTTPS,
   CertificateRecord,
   PlatformOrgsList,
@@ -1114,6 +1118,41 @@ export const api = {
   deleteMonitor: (org: string, monitor: string) => request<void>(`${o(org)}/uptime/monitors/${id(monitor)}`, { method: 'DELETE' }),
   serviceMonitors: (org: string, service: string, environment?: string) =>
     list<UptimeMonitor>(`${o(org)}/services/${id(service)}/uptime`, { environment }),
+
+  // CI/CD machine tokens (owner)
+  machineTokens: (org: string) => list<MachineToken>(`${o(org)}/machine-tokens`),
+  createMachineToken: (org: string, body: MachineTokenCreateInput) =>
+    request<MachineTokenCreated>(`${o(org)}/machine-tokens`, { method: 'POST', body }),
+  revokeMachineToken: (org: string, token: string) =>
+    request<void>(`${o(org)}/machine-tokens/${id(token)}`, { method: 'DELETE' }),
+
+  // Service deploy hooks
+  deployHooks: (org: string, service: string) => list<DeployHook>(`${o(org)}/services/${id(service)}/deploy-hooks`),
+  createDeployHook: (org: string, service: string, body: DeployHookCreateInput) =>
+    request<DeployHookCreated>(`${o(org)}/services/${id(service)}/deploy-hooks`, { method: 'POST', body }),
+  deleteDeployHook: (org: string, service: string, hook: string) =>
+    request<void>(`${o(org)}/services/${id(service)}/deploy-hooks/${id(hook)}`, { method: 'DELETE' }),
+
+  // Public status pages (org CRUD + public unauthenticated read)
+  statusPages: (org: string) => list<StatusPage>(`${o(org)}/status-pages`),
+  statusPage: (org: string, page: string) => request<StatusPageDetail>(`${o(org)}/status-pages/${id(page)}`),
+  createStatusPage: (org: string, body: StatusPageInput) =>
+    request<StatusPageDetail>(`${o(org)}/status-pages`, { method: 'POST', body }),
+  updateStatusPage: (org: string, page: string, body: StatusPageInput) =>
+    request<StatusPageDetail>(`${o(org)}/status-pages/${id(page)}`, { method: 'PATCH', body }),
+  deleteStatusPage: (org: string, page: string) =>
+    request<void>(`${o(org)}/status-pages/${id(page)}`, { method: 'DELETE' }),
+  replaceStatusPageItems: (org: string, page: string, items: StatusPageItemInput[]) =>
+    request<List<StatusPageItem>>(`${o(org)}/status-pages/${id(page)}/items`, { method: 'PUT', body: { items } }),
+  createStatusIncident: (org: string, page: string, body: StatusIncidentInput) =>
+    request<StatusIncident>(`${o(org)}/status-pages/${id(page)}/incidents`, { method: 'POST', body }),
+  updateStatusIncident: (org: string, page: string, incident: string, body: StatusIncidentInput) =>
+    request<StatusIncident>(`${o(org)}/status-pages/${id(page)}/incidents/${id(incident)}`, { method: 'PATCH', body }),
+  deleteStatusIncident: (org: string, page: string, incident: string) =>
+    request<void>(`${o(org)}/status-pages/${id(page)}/incidents/${id(incident)}`, { method: 'DELETE' }),
+  addStatusIncidentUpdate: (org: string, page: string, incident: string, body: { status: StatusIncidentState; message: string }) =>
+    request<StatusIncident>(`${o(org)}/status-pages/${id(page)}/incidents/${id(incident)}/updates`, { method: 'POST', body }),
+  publicStatusPage: (slug: string) => request<PublicStatusPage>(`/public/status/${id(slug)}`),
 }
 
 // ---------- Server-sent events ----------

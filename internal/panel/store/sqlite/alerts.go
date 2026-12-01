@@ -336,10 +336,39 @@ func (s *orgStore) RecordUptimeCheck(ctx context.Context, monitorID string, c st
 				status = "down"
 			}
 		}
-		if _, err := t.d.q.ExecContext(ctx, `INSERT INTO uptime_checks(org_id, monitor_id, at, ok, status_code, latency_ms, error_class)
+		res, err := t.d.q.ExecContext(ctx, `INSERT INTO uptime_checks(org_id, monitor_id, at, ok, status_code, latency_ms, error_class)
 			VALUES (?,?,?,?,?,?,?) ON CONFLICT(monitor_id, at) DO NOTHING`,
-			t.org, monitorID, ts(c.At), b2i(c.OK), c.StatusCode, c.LatencyMS, c.ErrorClass); err != nil {
+			t.org, monitorID, ts(c.At), b2i(c.OK), c.StatusCode, c.LatencyMS, c.ErrorClass)
+		if err != nil {
 			return mapErr(err, "uptime check")
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			dayUTC := c.At.UTC().Format("2006-01-02")
+			okInc, degInc, lat := 0, 0, 0
+			if c.OK {
+				okInc = 1
+				lat = max(c.LatencyMS, 0)
+			} else if status == "degraded" {
+				degInc = 1
+			}
+			if _, err := t.d.q.ExecContext(ctx, `INSERT INTO uptime_daily_rollups(org_id, monitor_id, day_utc, total, ok, degraded, avg_latency_ms)
+				VALUES (?,?,?,1,?,?,?)
+				ON CONFLICT(org_id, monitor_id, day_utc) DO UPDATE SET
+					total = uptime_daily_rollups.total + 1,
+					ok = uptime_daily_rollups.ok + excluded.ok,
+					degraded = uptime_daily_rollups.degraded + excluded.degraded,
+					avg_latency_ms = CASE
+						WHEN excluded.ok = 1 THEN ((uptime_daily_rollups.avg_latency_ms * uptime_daily_rollups.ok) + excluded.avg_latency_ms) / (uptime_daily_rollups.ok + 1)
+						ELSE uptime_daily_rollups.avg_latency_ms
+					END`,
+				t.org, monitorID, dayUTC, okInc, degInc, lat); err != nil {
+				return mapErr(err, "uptime daily rollup")
+			}
+			cutoff := c.At.UTC().AddDate(0, 0, -store.UptimeDailyRollupRetentionDays).Format("2006-01-02")
+			if _, err := t.d.q.ExecContext(ctx, `DELETE FROM uptime_daily_rollups WHERE org_id = ? AND monitor_id = ? AND day_utc < ?`,
+				t.org, monitorID, cutoff); err != nil {
+				return mapErr(err, "uptime daily rollup prune")
+			}
 		}
 		_, err = t.d.q.ExecContext(ctx, `UPDATE uptime_monitors SET status = ?, consecutive_failures = ?, last_checked_at = ?,
 			last_status_code = ?, last_latency_ms = ?, last_error = ? WHERE org_id = ? AND id = ?`,
@@ -411,6 +440,10 @@ func (s *systemStore) EnabledUptimeMonitors(ctx context.Context) ([]store.Uptime
 
 func (s *systemStore) PruneAlertData(ctx context.Context, checksBefore, incidentsBefore time.Time) error {
 	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM uptime_checks WHERE at < ?`, ts(checksBefore)); err != nil {
+		return err
+	}
+	rollupCutoff := checksBefore.Add(store.UptimeCheckRetention).UTC().AddDate(0, 0, -store.UptimeDailyRollupRetentionDays).Format("2006-01-02")
+	if _, err := s.d.q.ExecContext(ctx, `DELETE FROM uptime_daily_rollups WHERE day_utc < ?`, rollupCutoff); err != nil {
 		return err
 	}
 	_, err := s.d.q.ExecContext(ctx, `DELETE FROM alert_incidents WHERE state = 'resolved' AND resolved_at < ?`, ts(incidentsBefore))

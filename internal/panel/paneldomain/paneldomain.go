@@ -423,6 +423,17 @@ func (s *Service) checkFree(ctx context.Context, d string) error {
 			return &ErrState{"this hostname is already a service's domain; remove it there first"}
 		}
 	}
+	if sp, ok := s.c.Store.(interface {
+		StatusPageCustomDomainExists(context.Context, string) (bool, error)
+	}); ok {
+		exists, err := sp.StatusPageCustomDomainExists(ctx, d)
+		if err != nil {
+			return fmt.Errorf("status page domains: %w", err)
+		}
+		if exists {
+			return &ErrState{"this hostname is already a status page's custom domain; remove it there first"}
+		}
+	}
 	return nil
 }
 

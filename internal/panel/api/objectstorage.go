@@ -395,6 +395,15 @@ func (s *server) createStorageDomain(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("hostname", "Use your own fully qualified hostname outside the platform domain."))
 		return
 	}
+	exists, err := s.d.Store.System().StatusPageCustomDomainExists(r.Context(), host)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if exists {
+		s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeConflict, Message: "this hostname is already in use", Field: "hostname"})
+		return
+	}
 	if in.Kind == "endpoint" {
 		if in.Bucket != "" {
 			s.writeError(w, r, invalid("bucket", "An S3 API endpoint cannot target a public download bucket."))

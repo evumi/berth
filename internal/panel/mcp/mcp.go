@@ -147,7 +147,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "internal", "internal error")
 		return
 	}
-	if b.Resource != "" && b.Resource != store.OAuthResourceMCP {
+	if b.IsMachine() || (b.Resource != "" && b.Resource != store.OAuthResourceMCP) {
 		h.unauthorized(w, "invalid_token", "the access token is not for this resource")
 		return
 	}

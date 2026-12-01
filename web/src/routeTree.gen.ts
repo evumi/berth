@@ -21,6 +21,7 @@ import { Route as CliAuthorizeRouteImport } from './routes/cli.authorize'
 import { Route as DocsIndexRouteImport } from './routes/docs.index'
 import { Route as DocsSplatRouteImport } from './routes/docs.$'
 import { Route as OOrgRouteImport } from './routes/o.$org'
+import { Route as StatusSlugRouteImport } from './routes/status.$slug'
 import { Route as OOrgIndexRouteImport } from './routes/o.$org.index'
 import { Route as OOrgAccountRouteImport } from './routes/o.$org.account'
 import { Route as OOrgAlertsRouteImport } from './routes/o.$org.alerts'
@@ -40,6 +41,7 @@ import { Route as OOrgSettingsBackupsRouteImport } from './routes/o.$org.setting
 import { Route as OOrgSettingsGitRouteImport } from './routes/o.$org.settings.git'
 import { Route as OOrgSettingsHttpsRouteImport } from './routes/o.$org.settings.https'
 import { Route as OOrgSettingsLogDrainsRouteImport } from './routes/o.$org.settings.log-drains'
+import { Route as OOrgSettingsMachineTokensRouteImport } from './routes/o.$org.settings.machine-tokens'
 import { Route as OOrgSettingsNotificationsRouteImport } from './routes/o.$org.settings.notifications'
 import { Route as OOrgSettingsPlatformRouteImport } from './routes/o.$org.settings.platform'
 import { Route as OOrgSettingsRegistryCredentialsRouteImport } from './routes/o.$org.settings.registry-credentials'
@@ -145,6 +147,11 @@ const OOrgRoute = OOrgRouteImport.update({
   path: '/o/$org',
   getParentRoute: () => rootRouteImport,
 } as any)
+const StatusSlugRoute = StatusSlugRouteImport.update({
+  id: '/status/$slug',
+  path: '/status/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const OOrgIndexRoute = OOrgIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -240,6 +247,12 @@ const OOrgSettingsLogDrainsRoute = OOrgSettingsLogDrainsRouteImport.update({
   path: '/log-drains',
   getParentRoute: () => OOrgSettingsRoute,
 } as any)
+const OOrgSettingsMachineTokensRoute =
+  OOrgSettingsMachineTokensRouteImport.update({
+    id: '/machine-tokens',
+    path: '/machine-tokens',
+    getParentRoute: () => OOrgSettingsRoute,
+  } as any)
 const OOrgSettingsNotificationsRoute =
   OOrgSettingsNotificationsRouteImport.update({
     id: '/notifications',
@@ -505,6 +518,7 @@ export interface FileRoutesByFullPath {
   '/cli/authorize': typeof CliAuthorizeRoute
   '/docs/$': typeof DocsSplatRoute
   '/o/$org': typeof OOrgRouteWithChildren
+  '/status/$slug': typeof StatusSlugRoute
   '/docs/': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
@@ -524,6 +538,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
   '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
+  '/o/$org/settings/machine-tokens': typeof OOrgSettingsMachineTokensRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -580,6 +595,7 @@ export interface FileRoutesByTo {
   '/setup': typeof SetupRoute
   '/cli/authorize': typeof CliAuthorizeRoute
   '/docs/$': typeof DocsSplatRoute
+  '/status/$slug': typeof StatusSlugRoute
   '/docs': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
@@ -597,6 +613,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
   '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
+  '/o/$org/settings/machine-tokens': typeof OOrgSettingsMachineTokensRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -655,6 +672,7 @@ export interface FileRoutesById {
   '/cli/authorize': typeof CliAuthorizeRoute
   '/docs/$': typeof DocsSplatRoute
   '/o/$org': typeof OOrgRouteWithChildren
+  '/status/$slug': typeof StatusSlugRoute
   '/docs/': typeof DocsIndexRoute
   '/o/$org/account': typeof OOrgAccountRoute
   '/o/$org/alerts': typeof OOrgAlertsRoute
@@ -674,6 +692,7 @@ export interface FileRoutesById {
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
   '/o/$org/settings/https': typeof OOrgSettingsHttpsRoute
   '/o/$org/settings/log-drains': typeof OOrgSettingsLogDrainsRoute
+  '/o/$org/settings/machine-tokens': typeof OOrgSettingsMachineTokensRoute
   '/o/$org/settings/notifications': typeof OOrgSettingsNotificationsRoute
   '/o/$org/settings/platform': typeof OOrgSettingsPlatformRoute
   '/o/$org/settings/registry-credentials': typeof OOrgSettingsRegistryCredentialsRoute
@@ -734,6 +753,7 @@ export interface FileRouteTypes {
     | '/cli/authorize'
     | '/docs/$'
     | '/o/$org'
+    | '/status/$slug'
     | '/docs/'
     | '/o/$org/account'
     | '/o/$org/alerts'
@@ -753,6 +773,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
     | '/o/$org/settings/log-drains'
+    | '/o/$org/settings/machine-tokens'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -809,6 +830,7 @@ export interface FileRouteTypes {
     | '/setup'
     | '/cli/authorize'
     | '/docs/$'
+    | '/status/$slug'
     | '/docs'
     | '/o/$org/account'
     | '/o/$org/alerts'
@@ -826,6 +848,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
     | '/o/$org/settings/log-drains'
+    | '/o/$org/settings/machine-tokens'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -883,6 +906,7 @@ export interface FileRouteTypes {
     | '/cli/authorize'
     | '/docs/$'
     | '/o/$org'
+    | '/status/$slug'
     | '/docs/'
     | '/o/$org/account'
     | '/o/$org/alerts'
@@ -902,6 +926,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/git'
     | '/o/$org/settings/https'
     | '/o/$org/settings/log-drains'
+    | '/o/$org/settings/machine-tokens'
     | '/o/$org/settings/notifications'
     | '/o/$org/settings/platform'
     | '/o/$org/settings/registry-credentials'
@@ -960,6 +985,7 @@ export interface RootRouteChildren {
   SetupRoute: typeof SetupRoute
   CliAuthorizeRoute: typeof CliAuthorizeRoute
   OOrgRoute: typeof OOrgRouteWithChildren
+  StatusSlugRoute: typeof StatusSlugRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -1046,6 +1072,13 @@ declare module '@tanstack/react-router' {
       path: '/o/$org'
       fullPath: '/o/$org'
       preLoaderRoute: typeof OOrgRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/status/$slug': {
+      id: '/status/$slug'
+      path: '/status/$slug'
+      fullPath: '/status/$slug'
+      preLoaderRoute: typeof StatusSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/o/$org/': {
@@ -1179,6 +1212,13 @@ declare module '@tanstack/react-router' {
       path: '/log-drains'
       fullPath: '/o/$org/settings/log-drains'
       preLoaderRoute: typeof OOrgSettingsLogDrainsRouteImport
+      parentRoute: typeof OOrgSettingsRoute
+    }
+    '/o/$org/settings/machine-tokens': {
+      id: '/o/$org/settings/machine-tokens'
+      path: '/machine-tokens'
+      fullPath: '/o/$org/settings/machine-tokens'
+      preLoaderRoute: typeof OOrgSettingsMachineTokensRouteImport
       parentRoute: typeof OOrgSettingsRoute
     }
     '/o/$org/settings/notifications': {
@@ -1510,6 +1550,7 @@ interface OOrgSettingsRouteChildren {
   OOrgSettingsGitRoute: typeof OOrgSettingsGitRoute
   OOrgSettingsHttpsRoute: typeof OOrgSettingsHttpsRoute
   OOrgSettingsLogDrainsRoute: typeof OOrgSettingsLogDrainsRoute
+  OOrgSettingsMachineTokensRoute: typeof OOrgSettingsMachineTokensRoute
   OOrgSettingsNotificationsRoute: typeof OOrgSettingsNotificationsRoute
   OOrgSettingsPlatformRoute: typeof OOrgSettingsPlatformRoute
   OOrgSettingsRegistryCredentialsRoute: typeof OOrgSettingsRegistryCredentialsRoute
@@ -1525,6 +1566,7 @@ const OOrgSettingsRouteChildren: OOrgSettingsRouteChildren = {
   OOrgSettingsGitRoute: OOrgSettingsGitRoute,
   OOrgSettingsHttpsRoute: OOrgSettingsHttpsRoute,
   OOrgSettingsLogDrainsRoute: OOrgSettingsLogDrainsRoute,
+  OOrgSettingsMachineTokensRoute: OOrgSettingsMachineTokensRoute,
   OOrgSettingsNotificationsRoute: OOrgSettingsNotificationsRoute,
   OOrgSettingsPlatformRoute: OOrgSettingsPlatformRoute,
   OOrgSettingsRegistryCredentialsRoute: OOrgSettingsRegistryCredentialsRoute,
@@ -1692,6 +1734,7 @@ const rootRouteChildren: RootRouteChildren = {
   SetupRoute: SetupRoute,
   CliAuthorizeRoute: CliAuthorizeRoute,
   OOrgRoute: OOrgRouteWithChildren,
+  StatusSlugRoute: StatusSlugRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

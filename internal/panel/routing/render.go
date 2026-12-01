@@ -184,6 +184,10 @@ type Input struct {
 	// NodeRegions is the region of each node (missing or empty: none). A cluster's pool prefers the
 	// members in the region of the ingress node this document is for (Options.NodeID).
 	NodeRegions map[string]string
+	// StatusPageHosts are enabled custom domains bound to public status pages. Each routes on
+	// websecure to the panel (which enforces strict read-only status-page-only dispatch) and
+	// receives platform certificate selection.
+	StatusPageHosts []string
 }
 
 // Rendered is one dynamic config document plus what goes along with it.
@@ -846,6 +850,23 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		// response retry settles on rather than running again per retried attempt.
 		read.Middlewares = []string{errorsMiddleware, hdr, compressMiddleware, retryMiddleware}
 		d.HTTP.Routers[name+"-read"] = read
+	}
+
+	// Custom domains bound to enabled public status pages route to the panel (which isolates them
+	// strictly to the bound page) and receive platform TLS certificates.
+	for _, raw := range in.StatusPageHosts {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if !validHost.MatchString(host) || reserved[host] || hosts[host] {
+			continue
+		}
+		hosts[host] = true
+		d.HTTP.Routers["berth-status-"+safe(host)] = router{
+			EntryPoints: []string{"websecure"},
+			Rule:        hostRule(host),
+			Service:     panelService,
+			TLS:         &struct{}{},
+			Middlewares: []string{compressMiddleware},
+		}
 	}
 
 	if ae != nil {

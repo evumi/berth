@@ -25,7 +25,11 @@ type credentials struct {
 	GrantID string `json:"grant_id,omitempty"`
 }
 
-type store struct{ dir string }
+type store struct {
+	dir string
+	// token overrides saved OAuth credentials when set (BERTH_TOKEN for headless CI).
+	token string
+}
 
 func (s store) path(panel string) string {
 	return filepath.Join(s.dir, fmt.Sprintf("%x.json", sha256.Sum256([]byte(panel))))

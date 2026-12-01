@@ -33,6 +33,14 @@ type Keys interface {
 	OpenCertKey(certID string, cipherText, nonce []byte) ([]byte, error)
 }
 
+// TenantExtraHost is a non-service tenant custom hostname (e.g. a status page custom domain)
+// that receives HTTP-01 TLS issuance with normal custom-domain DNS verification and per-org ACME
+// quotas, without being treated as a platform panel hostname.
+type TenantExtraHost struct {
+	OrgID    string
+	Hostname string
+}
+
 // Config configures ACME. Zero values get the defaults noted.
 type Config struct {
 	// DataDir is the panel data dir; the ACME account goes in <DataDir>/acme.
@@ -53,6 +61,10 @@ type Config struct {
 	// ExtraHostsFunc adds names evaluated at every sync (the panel domain set from the UI,
 	// panelurl.Provider.Hosts). A name that leaves it is no longer renewed.
 	ExtraHostsFunc func() []string
+	// TenantExtraHostsFunc adds org-attributed non-service custom hostnames (such as public status
+	// page custom domains). Unlike ExtraHostsFunc, these go through custom-domain DNS verification
+	// and MaxOrdersPerOrgPerHour, and never report through OnHostStatus.
+	TenantExtraHostsFunc func(ctx context.Context) ([]TenantExtraHost, error)
 	// OnHostStatus, when set, receives the outcome for every panel name (ExtraHosts and
 	// ExtraHostsFunc) after each sync: issued, pending or failed with the CA's error and the
 	// next retry. Tenant names report through their domain rows instead.
@@ -307,17 +319,18 @@ func (m *Manager) Run(ctx context.Context) error {
 
 // customPlan reports plans that serve a tenant's own hostname (HTTP-01 DNS gate applies).
 func customPlan(p plan) bool {
-	return slices.ContainsFunc(p.domains, needsDNS)
+	return p.tenantOrg != "" || slices.ContainsFunc(p.domains, needsDNS)
 }
 
 // plan is one certificate the domains need.
 type plan struct {
-	orgID   string
-	request *store.CertificateRequest
-	id      string
-	name    string // hostname or *.parent
-	dns01   bool
-	domains []core.Domain
+	orgID     string
+	tenantOrg string // org owning a non-service custom hostname (TenantExtraHostsFunc); enforces DNS gate & per-org quota without OnHostStatus
+	request   *store.CertificateRequest
+	id        string
+	name      string // hostname or *.parent
+	dns01     bool
+	domains   []core.Domain
 	// purpose is "" for a routing certificate or "db-external" for the platform's
 	// *.db.<BaseDomain> wildcard (set in orgPlans, carried through to saveCertificate).
 	purpose string
@@ -366,6 +379,28 @@ func (m *Manager) plans(domains []core.Domain) []plan {
 	return out
 }
 
+func (m *Manager) tenantExtraPlans(ctx context.Context, existing []plan) []plan {
+	hs := m.tenantExtraHosts(ctx)
+	if len(hs) == 0 {
+		return nil
+	}
+	taken := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		taken[strings.ToLower(p.name)] = true
+	}
+	var out []plan
+	for _, th := range hs {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(th.Hostname), "."))
+		if th.OrgID == "" || !hostRE.MatchString(host) || taken[host] {
+			continue
+		}
+		taken[host] = true
+		out = append(out, plan{id: CertID(host), name: host, tenantOrg: th.OrgID})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
 func (m *Manager) extraHosts() []string {
 	out := append([]string(nil), m.cfg.ExtraHosts...)
 	if m.cfg.ExtraHostsFunc != nil {
@@ -374,9 +409,21 @@ func (m *Manager) extraHosts() []string {
 	return out
 }
 
+func (m *Manager) tenantExtraHosts(ctx context.Context) []TenantExtraHost {
+	if m.cfg.TenantExtraHostsFunc == nil {
+		return nil
+	}
+	hs, err := m.cfg.TenantExtraHostsFunc(ctx)
+	if err != nil {
+		m.log.Warn("load tenant extra hosts for certificates", "err", err)
+		return nil
+	}
+	return hs
+}
+
 // report tells OnHostStatus about a panel name (plans without tenant domains).
 func (m *Manager) report(p plan, st HostStatus) {
-	if m.cfg.OnHostStatus == nil || len(p.domains) > 0 || p.dns01 {
+	if m.cfg.OnHostStatus == nil || len(p.domains) > 0 || p.tenantOrg != "" || p.dns01 {
 		return
 	}
 	m.cfg.OnHostStatus(p.name, st)
@@ -419,6 +466,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		return err
 	}
 	plans := append(m.plans(remaining), managed...)
+	plans = append(plans, m.tenantExtraPlans(ctx, plans)...)
 	m.repairPurposes(ctx, plans, byID)
 	if m.verifier != nil {
 		exempt := map[string]bool{}
@@ -745,6 +793,9 @@ type dueOrder struct {
 func (o dueOrder) org() string {
 	if o.plan.orgID != "" {
 		return o.plan.orgID
+	}
+	if o.plan.tenantOrg != "" {
+		return o.plan.tenantOrg
 	}
 	if len(o.plan.domains) == 0 {
 		return ""

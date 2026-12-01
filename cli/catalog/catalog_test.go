@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 395 {
-		t.Fatalf("%d commands, want 395", n)
+	if n := len(All()); n != 401 {
+		t.Fatalf("%d commands, want 401", n)
 	}
 }
 

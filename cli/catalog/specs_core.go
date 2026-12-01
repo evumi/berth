@@ -37,6 +37,17 @@ var coreSpecs = []*spec{
 		body: []field{str("endpoint", "endpoint", "https endpoint"), str("region", "region", "Region"), str("bucket", "bucket", "Bucket"), str("prefix", "prefix", "Key prefix"),
 			str("access-key", "access_key", "Access key"), str("secret-key", "secret_key", "Secret key (omit to keep)"), num("retention-days", "retention_days", "Retention in days")}},
 	{name: "org backup-target-delete", use: "Remove the backup target", method: "DELETE", path: orgP + "/backup-target", scope: "org:admin"},
+	{name: "org machine-tokens", use: "List active CI/CD machine tokens (owner)", method: "GET", path: orgP + "/machine-tokens", scope: "org:admin"},
+	{name: "org machine-token-create", use: "Create a CI/CD machine token (owner; secret is shown once)", method: "POST", path: orgP + "/machine-tokens", scope: "org:admin", dataFile: true,
+		body: []field{
+			req("name", "name", "Token name (1-64 characters)"),
+			req("role", "role", "viewer or member (never owner)"),
+			{flag: "scopes", key: "scopes", usage: "Comma-separated allowed scopes (e.g. services:read,deploy)", kind: KindList, required: true},
+			{flag: "expires-in-days", key: "expires_in_days", usage: "Token lifetime in days, 1-365", kind: KindInt, required: true},
+			str("project", "project_id", "Limit token to one project ID (empty: org-wide)"),
+			list("allow-cidrs", "allow_cidrs", "Optional comma-separated CIDR allowlist"),
+		}},
+	{name: "org machine-token-revoke", use: "Revoke a CI/CD machine token (owner)", method: "DELETE", path: orgP + "/machine-tokens/{token}", scope: "org:admin"},
 
 	// ---- project ----
 	{name: "project list", use: "List projects", method: "GET", path: orgP + "/projects", scope: "projects:read", aliases: []string{"projects"}},

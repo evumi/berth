@@ -93,6 +93,7 @@ import { useWorkerText } from './worker/text'
 import { useDocsText } from '@/i18n/docs'
 import { useCliAuthText } from '@/i18n/cli-auth'
 import { useReleaseText } from '@/i18n/release'
+import { useCIText } from '@/i18n/ci'
 import { ScopeSwitcher, TeamMark } from './scope-switcher'
 
 export function useMe(): Me {
@@ -584,7 +585,7 @@ interface TabItem {
 }
 
 function useOrgTabs(org: string): TabItem[] {
-  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText()
+  const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText()
   const me = useMe()
   const role = useOrgRole(org)
   // Deployments waiting for approval: an orange count on Release controls, like firing alerts.
@@ -624,6 +625,7 @@ function useOrgTabs(org: string): TabItem[] {
   // GET /orgs/{org}/log-drains needs member; only owners change drains.
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/log-drains', label: t.logDrains.title, icon: Waypoints, nested: true })
   if (role !== 'viewer') items.push({ to: '/o/$org/settings/release', label: rel.nav, icon: ShieldCheck, nested: true, warn: waiting.data?.items.length || undefined })
+  if (role === 'owner') items.push({ to: '/o/$org/settings/machine-tokens', label: ci.tokens.nav, icon: KeyRound, nested: true })
   if (role === 'owner') items.push({ to: '/o/$org/settings/registry-credentials', label: t.remoteBuild.registries, icon: SlidersHorizontal, nested: true })
   if (me.platform_admin) items.push(
     { to: '/o/$org/settings/platform', label: t.orgSettings.tabs.platform, icon: Globe, nested: true },

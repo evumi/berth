@@ -203,6 +203,8 @@ var sessionOnly = map[string]bool{
 	"POST /auth/login": true, "POST /auth/logout": true, "POST /auth/register": true, "GET /auth/registration": true,
 	"POST /auth/invitations/inspect": true, "POST /auth/invitations/accept": true, "POST /auth/reset-password": true,
 	"POST /script-webhooks/{org}/{webhook}": true,
+	"POST /deploy-hooks": true, "POST /deploy-hooks/{token}": true,
+	"GET /public/status/{slug}": true, "GET /public/status/{slug}/feed.atom": true,
 	"POST /github/webhook":                  true, "GET /github/setup": true, "GET /github/oauth/callback": true,
 	"POST /git/webhook/{connection}": true,
 	"GET /github/manifest/form":      true, "GET /github/manifest/callback": true,

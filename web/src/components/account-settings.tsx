@@ -2,10 +2,10 @@ import * as React from 'react'
 import { SettingsSkeleton } from './settings-skeleton'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '@/lib/api'
-import type { AccountLink, MailSettings, PlatformUser, User } from '@/lib/types'
+import type { AccountLink, MailProvider, MailSettings, PlatformUser, SMTPTLSMode, User } from '@/lib/types'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
 import { useAccountText } from '@/i18n/accounts'
-import { CopyButton, ErrorState } from './common'
+import { CopyButton, ErrorState, Segmented } from './common'
 import { useMe } from './shell'
 import { Button } from './ui/button'
 import { Card, CardBody, CardFooter, CardHeader } from './ui/card'
@@ -47,24 +47,168 @@ export function MailSettingsSection() {
 }
 function MailForm({ settings }: { settings: MailSettings }) {
   const a = useAccountText(), t = useT(), qc = useQueryClient(), me = useMe()
+  const savedProvider: MailProvider = settings.provider === 'smtp' ? 'smtp' : 'resend'
+  const savedSmtp = settings.smtp ?? { host: '', port: 587, tls_mode: 'starttls' as SMTPTLSMode, username: '', password_set: false, helo_host: '' }
+
   const [enabled, setEnabled] = React.useState(settings.enabled)
+  const [provider, setProvider] = React.useState<MailProvider>(savedProvider)
   const [from, setFrom] = React.useState(settings.from)
   const [replyTo, setReplyTo] = React.useState(settings.reply_to)
   const [key, setKey] = React.useState('')
   const [clearKey, setClearKey] = React.useState(false)
-  const dirty = enabled !== settings.enabled || from !== settings.from || replyTo !== settings.reply_to || !!key || clearKey
-  const save = useMutation({ gcTime: 0, mutationFn: () => api.saveMailSettings({ enabled, provider: 'resend', from, reply_to: replyTo, ...(clearKey ? {api_key: ''} : key ? {api_key: key} : {}) }), onSuccess: (data) => { setKey(''); setClearKey(false); setFrom(data.from); setReplyTo(data.reply_to); qc.setQueryData(['platform-mail'], data); toast(a.saved); test.reset() } })
+
+  const [smtpHost, setSmtpHost] = React.useState(savedSmtp.host ?? '')
+  const [smtpPort, setSmtpPort] = React.useState(String(savedSmtp.port || 587))
+  const [smtpTlsMode, setSmtpTlsMode] = React.useState<SMTPTLSMode>(savedSmtp.tls_mode || 'starttls')
+  const [smtpUser, setSmtpUser] = React.useState(savedSmtp.username ?? '')
+  const [smtpPass, setSmtpPass] = React.useState('')
+  const [clearSmtpPass, setClearSmtpPass] = React.useState(false)
+  const [smtpHelo, setSmtpHelo] = React.useState(savedSmtp.helo_host ?? '')
+
+  const smtpHostChanged = provider === 'smtp' && savedSmtp.password_set && smtpHost.trim().toLowerCase() !== (savedSmtp.host ?? '').trim().toLowerCase()
+  const smtpDirty =
+    smtpHost !== (savedSmtp.host ?? '') ||
+    Number(smtpPort || 0) !== (savedSmtp.port || 587) ||
+    smtpTlsMode !== (savedSmtp.tls_mode || 'starttls') ||
+    smtpUser !== (savedSmtp.username ?? '') ||
+    (smtpHelo ?? '') !== (savedSmtp.helo_host ?? '') ||
+    !!smtpPass ||
+    clearSmtpPass
+  const dirty =
+    enabled !== settings.enabled ||
+    provider !== savedProvider ||
+    from !== settings.from ||
+    replyTo !== settings.reply_to ||
+    (provider === 'resend' ? !!key || clearKey : smtpDirty)
+
+  const save = useMutation({
+    gcTime: 0,
+    mutationFn: () =>
+      api.saveMailSettings(
+        provider === 'smtp'
+          ? {
+              enabled,
+              provider: 'smtp',
+              from,
+              reply_to: replyTo,
+              smtp: {
+                host: smtpHost.trim(),
+                port: Math.max(1, Math.min(65535, Number(smtpPort) || 587)),
+                tls_mode: smtpTlsMode,
+                username: smtpUser,
+                helo_host: (smtpHelo ?? '').trim(),
+                ...(clearSmtpPass ? { password: '' } : smtpPass ? { password: smtpPass } : {}),
+              },
+            }
+          : {
+              enabled,
+              provider: 'resend',
+              from,
+              reply_to: replyTo,
+              ...(clearKey ? { api_key: '' } : key ? { api_key: key } : {}),
+            },
+      ),
+    onSuccess: (data) => {
+      setKey('')
+      setClearKey(false)
+      setSmtpPass('')
+      setClearSmtpPass(false)
+      setEnabled(data.enabled)
+      setProvider(data.provider === 'smtp' ? 'smtp' : 'resend')
+      setFrom(data.from)
+      setReplyTo(data.reply_to)
+      if (data.smtp) {
+        setSmtpHost(data.smtp.host ?? '')
+        setSmtpPort(String(data.smtp.port || 587))
+        setSmtpTlsMode(data.smtp.tls_mode || 'starttls')
+        setSmtpUser(data.smtp.username ?? '')
+        setSmtpHelo(data.smtp.helo_host ?? '')
+      }
+      qc.setQueryData(['platform-mail'], data)
+      toast(a.saved)
+      test.reset()
+    },
+  })
   const test = useMutation({ mutationFn: api.testMail, onSuccess: () => toast(a.sent) })
+
+  const onTlsModeChange = (next: SMTPTLSMode) => {
+    setSmtpTlsMode(next)
+    if (next === 'implicit_tls' && smtpPort === '587') setSmtpPort('465')
+    else if (next === 'starttls' && smtpPort === '465') setSmtpPort('587')
+  }
+
   return <form className="space-y-6" onSubmit={(e) => { e.preventDefault(); save.mutate() }}>
     <Card><CardHeader description={a.mailHint} /><CardBody className="space-y-5">
       <label className="flex items-center justify-between gap-4 text-base font-medium text-title">{a.mailEnabled}<Switch aria-label={a.mailEnabled} checked={enabled} disabled={save.isPending} onCheckedChange={setEnabled} /></label>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="text-sm font-medium text-title">{a.provider}</span>
+        <Segmented
+          aria-label={a.provider}
+          value={provider}
+          onChange={setProvider}
+          options={[
+            { value: 'resend', label: a.providerResend },
+            { value: 'smtp', label: a.providerSmtp },
+          ]}
+        />
+      </div>
       <div className="grid gap-5 sm:grid-cols-2">
-        <Field label={a.provider} htmlFor="mail-provider"><Input id="mail-provider" value="Resend" readOnly /></Field>
         <Field label={a.from} htmlFor="mail-from"><Input id="mail-from" value={from} placeholder="Berth <team@example.com>" required={enabled} maxLength={320} disabled={save.isPending} onChange={(e) => setFrom(e.target.value)} /></Field>
         <Field label={a.replyTo} htmlFor="mail-reply"><Input id="mail-reply" value={replyTo} type="email" maxLength={254} disabled={save.isPending} onChange={(e) => setReplyTo(e.target.value)} /></Field>
-        <Field label={a.apiKey} htmlFor="resend-key" hint={a.keyHint}><Input id="resend-key" type="password" autoComplete="new-password" value={key} placeholder={settings.key_set ? a.keySaved : 're_…'} maxLength={512} disabled={clearKey || save.isPending} onChange={(e) => setKey(e.target.value)} /></Field>
       </div>
-      {settings.key_set && <label className="flex items-center gap-3 font-desc text-sm text-description"><input type="checkbox" checked={clearKey} disabled={save.isPending} onChange={(e) => {setClearKey(e.target.checked); if(e.target.checked) {setKey(''); setEnabled(false)}}} />{a.clearKey}</label>}
+      {provider === 'resend' ? (
+        <div className="space-y-4">
+          <Field label={a.apiKey} htmlFor="resend-key" hint={a.keyHint}>
+            <Input id="resend-key" type="password" autoComplete="new-password" value={key} placeholder={settings.key_set ? a.keySaved : 're_…'} maxLength={512} disabled={clearKey || save.isPending} onChange={(e) => setKey(e.target.value)} />
+          </Field>
+          {settings.key_set && (
+            <label className="flex items-center gap-3 font-desc text-sm text-description">
+              <input type="checkbox" checked={clearKey} disabled={save.isPending} onChange={(e) => { setClearKey(e.target.checked); if (e.target.checked) { setKey(''); setEnabled(false) } }} />
+              {a.clearKey}
+            </label>
+          )}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="grid gap-5 sm:grid-cols-2">
+            <Field label={a.smtpHost} htmlFor="smtp-host">
+              <Input id="smtp-host" className="font-mono" value={smtpHost} placeholder="smtp.example.com" required={enabled} maxLength={253} disabled={save.isPending} onChange={(e) => setSmtpHost(e.target.value)} />
+            </Field>
+            <div className="grid gap-5 sm:grid-cols-2">
+              <Field label={a.smtpPort} htmlFor="smtp-port">
+                <Input id="smtp-port" type="number" min={1} max={65535} value={smtpPort} required={enabled} disabled={save.isPending} onChange={(e) => setSmtpPort(e.target.value)} />
+              </Field>
+              <Field label={a.smtpTlsMode} htmlFor="smtp-tls">
+                <select id="smtp-tls" className="h-9 w-full rounded-md border border-border-light bg-surface-medium px-3 text-sm disabled:opacity-50" disabled={save.isPending} value={smtpTlsMode} onChange={(e) => onTlsModeChange(e.target.value as SMTPTLSMode)}>
+                  <option value="starttls">{a.smtpTlsStarttls}</option>
+                  <option value="implicit_tls">{a.smtpTlsImplicit}</option>
+                  <option value="none">{a.smtpTlsNone}</option>
+                </select>
+              </Field>
+            </div>
+            <Field label={a.smtpUsername} htmlFor="smtp-user">
+              <Input id="smtp-user" className="font-mono" autoComplete="off" value={smtpUser} maxLength={256} disabled={save.isPending} onChange={(e) => setSmtpUser(e.target.value)} />
+            </Field>
+            <Field
+              label={<span className="inline-flex items-center gap-2">{a.smtpPassword}{savedSmtp.password_set && <Badge tone="ok">{a.smtpPasswordBadge}</Badge>}</span>}
+              htmlFor="smtp-pass"
+              hint={a.smtpPasswordHint}
+            >
+              <Input id="smtp-pass" type="password" autoComplete="new-password" value={smtpPass} placeholder={savedSmtp.password_set ? a.smtpPasswordSaved : ''} maxLength={512} disabled={clearSmtpPass || save.isPending} onChange={(e) => setSmtpPass(e.target.value)} />
+            </Field>
+            <Field label={a.smtpHeloHost} htmlFor="smtp-helo" hint={a.smtpHeloHint}>
+              <Input id="smtp-helo" className="font-mono" value={smtpHelo} placeholder="mail.example.com" maxLength={253} disabled={save.isPending} onChange={(e) => setSmtpHelo(e.target.value)} />
+            </Field>
+          </div>
+          {smtpHostChanged && !smtpPass && !clearSmtpPass && <Callout tone="warn">{a.smtpHostChangeHint}</Callout>}
+          {savedSmtp.password_set && (
+            <label className="flex items-center gap-3 font-desc text-sm text-description">
+              <input type="checkbox" checked={clearSmtpPass} disabled={save.isPending} onChange={(e) => { setClearSmtpPass(e.target.checked); if (e.target.checked) setSmtpPass('') }} />
+              {a.smtpClearPassword}
+            </label>
+          )}
+        </div>
+      )}
       {save.error && <Callout tone="danger">{errorText(t, save.error)}</Callout>}
     </CardBody><CardFooter className="justify-end"><Button type="submit" variant="primary" loading={save.isPending} disabled={!dirty}>{t.common.save}</Button></CardFooter></Card>
     <Card><CardHeader title={a.testMail} description={a.testHint} /><CardBody className="space-y-4"><p className="break-all font-mono text-sm text-description">{me.user.email}</p>{test.error && <Callout tone="danger">{errorText(t, test.error)}</Callout>}<Button type="button" disabled={!settings.enabled || dirty || save.isPending} loading={test.isPending} onClick={() => test.mutate()}>{a.testMail}</Button></CardBody></Card>

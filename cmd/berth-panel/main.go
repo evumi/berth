@@ -69,6 +69,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/storageproxy"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -660,7 +661,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
 		DisconnectGrace:    c.multi.offlineGrace,
 	}, log.With("component", "routing"))
-	data := newP2(c.p2, db, box, reg, log)                                          // P2 data & ecosystem (p2.go)
+	data := newP2(c.p2, db, box, reg, c.publicIP, log)                               // P2 data & ecosystem (p2.go)
 	data.imports = newImports(c.imports, c.dataDir, c.publicIP, db, data, srv, log) // database dump imports (dbimport.go)
 	router.SetControl(isControlNode)
 	router.SetRelayCaps(relayCaps{reg})
@@ -1033,6 +1034,28 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 
 	var certReq core.CertRequester
 	var certMgr *certs.Manager
+	statusPageMgr := statuspage.New(statuspage.Config{
+		Store:    db,
+		PanelURL: pu.URL,
+		ReservedHosts: func() []string {
+			all := append([]string{panelHost}, passthroughHosts(passthrough)...)
+			return append(all, pu.Hosts()...)
+		},
+		PlatformHost: func(host string) bool {
+			if b := strings.ToLower(c.baseDomain); b != "" && (host == b || strings.HasSuffix(host, "."+b)) {
+				return true
+			}
+			return host == "sslip.io" || strings.HasSuffix(host, ".sslip.io")
+		},
+		OnDomainChanged: func(ctx context.Context) {
+			if err := orch.RefreshRoutes(ctx); err != nil {
+				log.WarnContext(ctx, "refresh routes after status page domain change", "err", err)
+			}
+			if certReq != nil {
+				certReq.DomainsChanged()
+			}
+		},
+	})
 	if !c.acmeOff {
 		caPEM, err := acmeCACerts(c.panelDomain.acmeCAFile)
 		if err != nil {
@@ -1053,6 +1076,17 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		certMgr, err = certs.New(certs.Config{
 			CACertsPEM:     caPEM,
 			ExtraHostsFunc: pu.Hosts,
+			TenantExtraHostsFunc: func(ctx context.Context) ([]certs.TenantExtraHost, error) {
+				owners, err := statusPageMgr.CustomDomainOwners(ctx)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]certs.TenantExtraHost, 0, len(owners))
+				for _, o := range owners {
+					out = append(out, certs.TenantExtraHost{OrgID: o.OrgID, Hostname: o.CustomDomain})
+				}
+				return out, nil
+			},
 			OnHostStatus:   pd.ReportCert,
 			ProxyAddress:   wafMgr.CloudflareAddress,
 			// ---- custom domain DNS checks (owner: orchestrator, certs) ----
@@ -1147,6 +1181,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	router.SetOnPush(hostDNS.Kick)
 	// ---- end placement-aware generated hostnames ----
 	apiHandler := api.New(api.Deps{
+		Mail:  data.mail,
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
@@ -1199,6 +1234,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		Cron:            cronMgr,
 		Alerts:          alertMgr, // alerts and uptime monitors (alerts.go)
 		Uptime:          uptimeMgr,
+		StatusPages:     statusPageMgr,
 		OAuth:           cliAuth, // panel-core: CLI sign-in
 		// ---- service analytics (owner: api/analytics) ----
 		Analytics:    analyticsSvc,
@@ -1226,7 +1262,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/downloads/otel/", http.HandlerFunc(otelMgr.Download))
 	mux.Handle("/downloads/", mn.install)
 	mux.Handle(errorpage.Prefix, errorpage.Handler()) // error pages for Traefik and the edge
-	mux.Handle("/", webui.Handler())
+	webUI := webui.Handler()
+	mux.Handle("/", webUI)
 
 	httpLis, err := net.Listen("tcp", c.httpAddr)
 	if err != nil {
@@ -1237,7 +1274,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// The internal origin exempts only authenticated machine API paths from public redirects.
 	health := &healthz{move: panelmove.Handler(c.dataDir, moveRuntime)}
 	hs := &http.Server{Handler: health, ReadHeaderTimeout: 10 * time.Second}
-	health.next = storageproxy.New(storageproxy.Config{Store: db, Next: internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), BucketPublic: storageMgr.PublicBucket})
+	health.next = storageproxy.New(storageproxy.Config{
+		Store:        db,
+		Next:         statusPageMgr.HostHandler(internalURLHandler(c.internalURL, pu, prev.WakeHandler(mux)), apiHandler, webUI),
+		BucketPublic: storageMgr.PublicBucket,
+	})
 
 	errc := make(chan error, 8)
 	// P1 loops return nil when their feature is off; only real failures stop the panel.

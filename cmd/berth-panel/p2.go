@@ -24,12 +24,13 @@ import (
 )
 
 type p2Flags struct {
-	smtp               notify.SMTP
-	notifyAllowPrivate bool
-	backupAllowHTTP    bool
-	backupAllowPrivate bool
-	backupHour         hourFlag
-	pitrMaxWindowDays  int
+	smtp                  notify.SMTP
+	mailAllowPrivateHosts string
+	notifyAllowPrivate    bool
+	backupAllowHTTP       bool
+	backupAllowPrivate    bool
+	backupHour            hourFlag
+	pitrMaxWindowDays     int
 }
 
 // hourFlag is a UTC hour 0-23; out-of-range values fail flag parsing. Unset means
@@ -58,6 +59,7 @@ func (f *p2Flags) register() {
 	flag.StringVar(&f.smtp.Username, "smtp-user", os.Getenv("BERTH_SMTP_USER"), "SMTP username (password from env BERTH_SMTP_PASSWORD)")
 	flag.StringVar(&f.smtp.From, "smtp-from", os.Getenv("BERTH_SMTP_FROM"), "From address of notification emails")
 	flag.BoolVar(&f.smtp.Insecure, "smtp-insecure", false, "allow an SMTP relay without STARTTLS (local development)")
+	flag.StringVar(&f.mailAllowPrivateHosts, "mail-allow-private-hosts", os.Getenv("BERTH_MAIL_ALLOW_PRIVATE_HOSTS"), "comma-separated private or local SMTP hostnames/IPs allowed in UI mail settings (env BERTH_MAIL_ALLOW_PRIVATE_HOSTS)")
 	flag.BoolVar(&f.notifyAllowPrivate, "notify-allow-private", false, "let notification webhooks reach loopback/private addresses (development)")
 	flag.BoolVar(&f.backupAllowHTTP, "backup-allow-http", false, "accept http:// S3 endpoints for backups (development, e.g. a local MinIO)")
 	flag.BoolVar(&f.backupAllowPrivate, "backup-allow-private", false,
@@ -67,6 +69,7 @@ func (f *p2Flags) register() {
 }
 
 type p2 struct {
+	mail    *mailer.Service
 	dbs     *databases.Manager
 	notify  *notify.Notifier
 	backups *backups.Manager
@@ -77,16 +80,19 @@ type agentSender interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 }
 
-func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, log *slog.Logger) *p2 {
+func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, publicIP string, log *slog.Logger) *p2 {
 	f.smtp.Password = os.Getenv("BERTH_SMTP_PASSWORD")
-	n := notify.New(notify.Config{SMTP: f.smtp, Mailer: mailer.New(db, box), AllowPrivate: f.notifyAllowPrivate, Log: log.With("component", "notify")}, db, box)
+	mailSvc := mailer.New(db, box)
+	mailSvc.Guard.LocalAddrs = hostAddrsWith(publicIP)
+	mailSvc.AllowPrivateHosts = splitList(f.mailAllowPrivateHosts)
+	n := notify.New(notify.Config{SMTP: f.smtp, Mailer: mailSvc, AllowPrivate: f.notifyAllowPrivate, Log: log.With("component", "notify")}, db, box)
 	dbs := &databases.Manager{Store: db, Secrets: box, DefaultBackupHour: f.backupHour.h}
 	// ---- wiring (owner: data): template databases bound to an existing Postgres get a
 	// dedicated database/role through the same agent dispatch member control already uses. ----
 	dbs.Isolator = &databases.ControlIsolator{Store: db, Agents: agents}
 	b := backups.New(backups.Config{AllowHTTP: f.backupAllowHTTP, AllowPrivate: f.backupAllowPrivate, PitrMaxWindowDays: f.pitrMaxWindowDays, Log: log.With("component", "backups")},
 		db, box, dbs, agents, n.Notify)
-	return &p2{dbs: dbs, notify: n, backups: b}
+	return &p2{mail: mailSvc, dbs: dbs, notify: n, backups: b}
 }
 
 func (p *p2) deployHooks() deploy.Hooks {

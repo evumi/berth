@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/alerts"
@@ -22,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/runtimelogs"
 	"github.com/evumi/berth/internal/panel/sso"
+	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/evumi/berth/internal/panel/uptime"
 )
@@ -133,6 +137,7 @@ func mapError(err error) *Error {
 	var ee *analytics.EnrollError
 	var aie *alerts.InputError
 	var uie *uptime.InputError
+	var spie *statuspage.InputError
 	var ssoIn *sso.ErrInvalid
 	var lde *logdrains.InputError
 	var otele *otel.InputError
@@ -152,6 +157,8 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: aie.Message, Field: aie.Field}
 	case errors.As(err, &uie):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: uie.Message, Field: uie.Field}
+	case errors.As(err, &spie):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: spie.Message, Field: spie.Field}
 	case errors.Is(err, alerts.ErrBuiltin):
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "default rules cannot be deleted; disable them instead"}
 	case errors.As(err, &lde):
@@ -262,6 +269,24 @@ type errorBody struct {
 	} `json:"error"`
 }
 
+// safeLogPath returns the chi route pattern (never raw path secrets like deploy hook tokens),
+// falling back to a redacted URL path if the route has not been matched yet.
+func safeLogPath(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if rctx := chi.RouteContext(r.Context()); rctx != nil {
+		if pat := rctx.RoutePattern(); pat != "" {
+			return pat
+		}
+	}
+	p := r.URL.Path
+	if strings.HasPrefix(p, apiPrefix+"/deploy-hooks/") {
+		return apiPrefix + "/deploy-hooks/***"
+	}
+	return p
+}
+
 func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	e := mapError(err)
 	if e.Code == "durability_unknown" {
@@ -272,7 +297,7 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	if e.Status >= 500 && e.Status != http.StatusNotImplemented && e.Status != http.StatusServiceUnavailable {
 		// Store and dependency errors never carry variable values (see secrets), so they are
 		// safe to log; they are still not sent to the client.
-		s.log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", r.URL.Path, "err", err)
+		s.log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", safeLogPath(r), "err", err)
 	}
 	if e.Status == http.StatusForbidden {
 		// A 403 is a refusal the user sees as "no permission"; record which one (no bodies, no
@@ -281,7 +306,7 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		if u := auth.UserFrom(r.Context()); u != nil {
 			uid = u.ID
 		}
-		s.log.WarnContext(r.Context(), "request forbidden", "method", r.Method, "path", r.URL.Path, "user", uid, "reason", e.Message)
+		s.log.WarnContext(r.Context(), "request forbidden", "method", r.Method, "path", safeLogPath(r), "user", uid, "reason", e.Message)
 	}
 	if e.Status == http.StatusUnauthorized && r.Header.Get("Authorization") != "" {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)

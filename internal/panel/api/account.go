@@ -340,6 +340,9 @@ type firstOrgFinder interface {
 
 // isPlatformAdmin: owners of the first org (created by /setup) are platform admins.
 func (s *server) isPlatformAdmin(ctx context.Context, userID string) bool {
+	if b := auth.BearerFrom(ctx); b != nil && b.IsMachine() {
+		return false
+	}
 	f, ok := s.d.Store.System().(firstOrgFinder)
 	if !ok {
 		return false

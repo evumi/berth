@@ -145,6 +145,14 @@ func (v *domainVerifier) dispatch(ctx context.Context) (func(), error) {
 			byHost[h] = append(byHost[h], d)
 		}
 	}
+	for _, th := range v.m.tenantExtraHosts(ctx) {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(th.Hostname), "."))
+		if th.OrgID != "" && hostRE.MatchString(h) {
+			if _, ok := byHost[h]; !ok {
+				byHost[h] = []core.Domain{}
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	v.mu.Lock()
 	for h := range v.hosts {
@@ -168,7 +176,11 @@ func (v *domainVerifier) dispatch(ctx context.Context) (func(), error) {
 		st := v.hosts[h]
 		if st == nil {
 			// Migration and restarts: the first pass checks every domain right away.
-			st = &hostDNS{last: ds[0].DNS}
+			var persisted *core.DomainDNS
+			if len(ds) > 0 {
+				persisted = ds[0].DNS
+			}
+			st = &hostDNS{last: persisted}
 			v.hosts[h] = st
 		}
 		if st.running || now.Before(st.next) {

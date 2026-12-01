@@ -236,6 +236,17 @@ func (s *server) createDomain(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("hostname", "hostnames under the platform domain are assigned automatically"))
 		return
 	}
+	if !generated {
+		exists, err := s.d.Store.System().StatusPageCustomDomainExists(ctx, host)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if exists {
+			s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeConflict, Message: "this hostname is already in use", Field: "hostname"})
+			return
+		}
+	}
 	d := &core.Domain{ServiceID: svc.ID, EnvironmentID: env.ID, Hostname: host, Generated: generated}
 	if m, ok := s.dnsManager(); ok && !generated {
 		// Show the records to create at once; the verifier's first check follows within seconds.

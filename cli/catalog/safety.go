@@ -24,12 +24,14 @@ var secretInputs = map[string]bool{
 // oneTimeCredentials are the answer keys of commands that also hand out a credential shown
 // once. Over MCP those values are replaced; the CLI prints them as before.
 var oneTimeCredentials = map[string][]string{
-	"api-token create":        {"secret"},
-	"org invite":              {"url"},
-	"org invite-renew":        {"url"},
-	"preview share":           {"url"},
-	"node join-token":         {"token", "command"},
-	"platform reset-password": {"url"},
+	"api-token create":         {"secret"},
+	"org machine-token-create": {"secret"},
+	"service deploy-hook-create": {"token", "url"},
+	"org invite":               {"url"},
+	"org invite-renew":         {"url"},
+	"preview share":            {"url"},
+	"node join-token":          {"token", "command"},
+	"platform reset-password":  {"url"},
 }
 
 // destructivePosts are POST commands that remove, overwrite or invalidate state; every other

@@ -125,6 +125,11 @@ export const qk = {
   monitors: (org: string) => ['org', org, 'uptime'] as const,
   monitor: (org: string, m: string) => ['org', org, 'uptime', 'monitor', m] as const,
   serviceMonitors: (org: string, s: string, env: string) => ['org', org, 'uptime', 'service', s, env] as const,
+  machineTokens: (org: string) => ['org', org, 'machine-tokens'] as const,
+  deployHooks: (org: string, s: string) => ['org', org, 'service', s, 'deploy-hooks'] as const,
+  statusPages: (org: string) => ['org', org, 'status-pages'] as const,
+  statusPage: (org: string, p: string) => ['org', org, 'status-pages', p] as const,
+  publicStatusPage: (slug: string) => ['public', 'status-page', slug] as const,
   templates: ['templates'] as const,
 }
 

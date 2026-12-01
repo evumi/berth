@@ -33,6 +33,9 @@ var coreCases = []specCase{
 	{spec: "project release-policy-set", args: []string{"project", "release-policy-set", "--org", "org_1", "--project", "prj_1", "--required-approvals", "2", "--approval-timeout-hours", "48"}, method: "PUT", uri: org + "/projects/prj_1/release-policy", body: `{"required_approvals":2,"approval_timeout_hours":48}`},
 	{spec: "project release-policy-delete", args: []string{"project", "release-policy-delete", "--org", "org_1", "--project", "prj_1"}, method: "DELETE", uri: org + "/projects/prj_1/release-policy"},
 	{spec: "org backup-target-delete", args: []string{"org", "backup-target-delete", "--org", "org_1"}, method: "DELETE", uri: org + "/backup-target"},
+	{spec: "org machine-tokens", args: []string{"org", "machine-tokens", "--org", "org_1"}, method: "GET", uri: org + "/machine-tokens"},
+	{spec: "org machine-token-create", args: []string{"org", "machine-token-create", "--org", "org_1", "--name", "ci", "--role", "member", "--scopes", "services:read,deploy", "--expires-in-days", "30", "--project", "prj_1", "--allow-cidrs", "203.0.113.0/24"}, method: "POST", uri: org + "/machine-tokens", body: `{"name":"ci","role":"member","scopes":["services:read","deploy"],"expires_in_days":30,"project_id":"prj_1","allow_cidrs":["203.0.113.0/24"]}`},
+	{spec: "org machine-token-revoke", args: []string{"org", "machine-token-revoke", "--org", "org_1", "--token", "mtk_1"}, method: "DELETE", uri: org + "/machine-tokens/mtk_1"},
 
 	{spec: "project list", args: []string{"project", "list", "--org", "org_1"}, method: "GET", uri: org + "/projects"},
 	{spec: "project get", args: []string{"project", "get", "--org", "org_1", "--project", "prj_1"}, method: "GET", uri: org + "/projects/prj_1"},

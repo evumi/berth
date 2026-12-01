@@ -82,4 +82,15 @@ var withoutCommand = map[string]bool{
 	"PUT /orgs/{org}/services/{service}/imports/{import}/content": true,
 	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
 	"POST /orgs/{org}/environments/{env}/wake": true,
+	// Public status page management is driven from the Uptime UI and REST API.
+	"GET /orgs/{org}/status-pages":                                      true,
+	"POST /orgs/{org}/status-pages":                                     true,
+	"GET /orgs/{org}/status-pages/{page}":                               true,
+	"PATCH /orgs/{org}/status-pages/{page}":                             true,
+	"DELETE /orgs/{org}/status-pages/{page}":                            true,
+	"PUT /orgs/{org}/status-pages/{page}/items":                         true,
+	"POST /orgs/{org}/status-pages/{page}/incidents":                    true,
+	"PATCH /orgs/{org}/status-pages/{page}/incidents/{incident}":        true,
+	"DELETE /orgs/{org}/status-pages/{page}/incidents/{incident}":       true,
+	"POST /orgs/{org}/status-pages/{page}/incidents/{incident}/updates": true,
 }

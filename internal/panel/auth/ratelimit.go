@@ -503,3 +503,15 @@ func (l *Limiter) Client(r *http.Request) string {
 	client, _ := clientKeys(l.clientIPLocked(r))
 	return client
 }
+
+// ClientAddr returns the exact client IP address of r using the limiter's trusted proxies.
+func (l *Limiter) ClientAddr(r *http.Request) (netip.Addr, bool) {
+	l.mu.Lock()
+	ip := l.clientIPLocked(r)
+	l.mu.Unlock()
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return a.Unmap().WithZone(""), true
+}

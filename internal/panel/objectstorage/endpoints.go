@@ -68,6 +68,13 @@ func (m *Manager) AddEndpoint(ctx context.Context, org, project, env, hostname s
 	if err = enabled(d); err != nil {
 		return nil, err
 	}
+	exists, err := m.Store.System().StatusPageCustomDomainExists(ctx, hostname)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, &Error{http.StatusConflict, "conflict", "this hostname is already in use", "hostname"}
+	}
 	domain := &core.Domain{ID: ids.New(ids.Domain), OrgID: org, ServiceID: d.ServiceID,
 		EnvironmentID: d.SourceEnvironmentID, Hostname: hostname, StorageEndpoint: true,
 		StorageCustom: true, CertStatus: "pending", CreatedAt: m.now()}

@@ -167,7 +167,12 @@ func (s *server) putMailSettings(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.auditPlatform(r, "platform.mail.update", map[string]any{"enabled": v.Enabled, "key_changed": in.APIKey != nil})
+	s.auditPlatform(r, "platform.mail.update", map[string]any{
+		"enabled":               v.Enabled,
+		"provider":              v.Provider,
+		"key_changed":           in.APIKey != nil,
+		"smtp_password_changed": in.SMTP != nil && in.SMTP.Password != nil,
+	})
 	writeJSON(w, 200, v)
 }
 func (s *server) testMail(w http.ResponseWriter, r *http.Request) {
@@ -176,15 +181,19 @@ func (s *server) testMail(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, err := s.d.Mail.Get(r.Context())
 	if err != nil {
-		s.writeError(w, r, unavailable("email delivery; check Resend credentials and sender domain"))
+		s.writeError(w, r, unavailable("email delivery; check mail credentials and sender settings"))
 		return
+	}
+	failMsg := "email delivery; check Resend credentials and sender domain"
+	if cfg.Provider == mailer.ProviderSMTP {
+		failMsg = "email delivery; check SMTP host, TLS settings, credentials and sender address"
 	}
 	// Test delivery only goes to the authenticated administrator.
 	if err := s.d.Mail.SendMessage(r.Context(), s.user(r).Email, "Berth · 测试邮件 / Test email", s.accountMail(testMail(s.panelHost(), cfg.From, cfg.ReplyTo))); err != nil {
-		s.writeError(w, r, unavailable("email delivery; check Resend credentials and sender domain"))
+		s.writeError(w, r, unavailable(failMsg))
 		return
 	}
-	s.auditPlatform(r, "platform.mail.test", nil)
+	s.auditPlatform(r, "platform.mail.test", map[string]any{"provider": cfg.Provider})
 	noContent(w)
 }
 func (s *server) listPlatformUsers(w http.ResponseWriter, r *http.Request) {

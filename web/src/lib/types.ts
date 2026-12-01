@@ -2490,8 +2490,219 @@ export interface StorageCleanupResult {
 export interface StorageCleanupView { dry_run: boolean; total_bytes: number; results: StorageCleanupResult[] }
 export interface StorageVolumeResult { node_id: string; name: string; size_bytes: number; removed: boolean; dry_run: boolean }
 export interface AccountPolicy { allow_registration: boolean }
-export interface MailSettings { enabled: boolean; provider: 'resend'; from: string; reply_to: string; key_set: boolean }
-export type MailSettingsInput = Omit<MailSettings, 'key_set'> & { api_key?: string }
+export type MailProvider = 'resend' | 'smtp'
+export type SMTPTLSMode = 'starttls' | 'implicit_tls' | 'none'
+export interface SMTPSettings {
+  host: string
+  port: number
+  tls_mode: SMTPTLSMode
+  username: string
+  password_set: boolean
+  helo_host: string
+}
+export interface SMTPSettingsInput {
+  host: string
+  port: number
+  tls_mode: SMTPTLSMode
+  username: string
+  password?: string
+  helo_host?: string
+}
+export interface MailSettings {
+  enabled: boolean
+  provider: MailProvider
+  from: string
+  reply_to: string
+  key_set: boolean
+  smtp?: SMTPSettings
+}
+export interface MailSettingsInput {
+  enabled: boolean
+  provider: MailProvider
+  from: string
+  reply_to: string
+  api_key?: string
+  smtp?: SMTPSettingsInput
+}
+
+// CI/CD machine tokens (bmt_) and service deploy hooks (bdh_)
+export type MachineTokenRole = 'viewer' | 'member'
+export interface MachineToken {
+  id: string
+  org_id: string
+  project_id: string
+  project_name?: string
+  name: string
+  role: MachineTokenRole
+  scopes: string[]
+  allow_cidrs: string[]
+  token_last4: string
+  expires_at: string
+  created_by: string
+  created_by_email?: string
+  created_at: string
+  last_used_at: string | null
+  revoked_at?: string | null
+}
+export interface MachineTokenCreateInput {
+  name: string
+  project_id?: string
+  role: MachineTokenRole
+  scopes: string[]
+  allow_cidrs?: string[]
+  expires_in_days: number
+}
+export interface MachineTokenCreated {
+  token: MachineToken
+  secret: string
+}
+
+export type DeployHookMode = 'rebuild' | 'redeploy' | 'pull_image'
+export interface DeployHook {
+  id: string
+  org_id: string
+  project_id: string
+  service_id: string
+  environment_id: string
+  name: string
+  mode: DeployHookMode
+  allow_ref_override: boolean
+  token_last4: string
+  created_by: string
+  created_by_email?: string
+  created_at: string
+  last_triggered_at: string | null
+  trigger_count: number
+}
+export interface DeployHookCreateInput {
+  name: string
+  mode: DeployHookMode
+  allow_ref_override?: boolean
+}
+export interface DeployHookCreated {
+  hook: DeployHook
+  token: string
+  url: string
+}
+
+// Public status pages
+export type StatusIncidentState = 'investigating' | 'identified' | 'monitoring' | 'resolved'
+export type StatusIncidentImpact = 'none' | 'minor' | 'major' | 'critical'
+export type StatusOverall = 'operational' | 'degraded' | 'partial_outage' | 'major_outage'
+export interface StatusPage {
+  id: string
+  slug: string
+  title: string
+  description: string
+  custom_domain: string
+  enabled: boolean
+  show_uptime_pct: boolean
+  show_latency: boolean
+  created_at: string
+  updated_at: string
+}
+export interface StatusPageItem {
+  id: string
+  group_name: string
+  display_name: string
+  monitor_id: string
+  sort_order: number
+}
+export interface StatusIncidentUpdate {
+  id: string
+  status: StatusIncidentState
+  message: string
+  created_by: string
+  created_at: string
+}
+export interface StatusIncident {
+  id: string
+  page_id: string
+  title: string
+  status: StatusIncidentState
+  impact: StatusIncidentImpact
+  affected_item_ids: string[]
+  created_by: string
+  created_at: string
+  updated_at: string
+  resolved_at: string | null
+  updates: StatusIncidentUpdate[]
+}
+export interface StatusPageDetail extends StatusPage {
+  items: StatusPageItem[]
+  incidents: StatusIncident[]
+}
+export interface StatusPageInput {
+  slug?: string
+  title?: string
+  description?: string
+  custom_domain?: string
+  enabled?: boolean
+  show_uptime_pct?: boolean
+  show_latency?: boolean
+}
+export interface StatusPageItemInput {
+  id?: string
+  group_name: string
+  display_name: string
+  monitor_id: string
+  sort_order: number
+}
+export interface StatusIncidentInput {
+  title?: string
+  status?: StatusIncidentState
+  impact?: StatusIncidentImpact
+  affected_item_ids?: string[]
+  message?: string
+}
+export interface PublicStatusDay {
+  day: string
+  total: number
+  ok: number
+  degraded: number
+  status: 'operational' | 'degraded' | 'down' | 'no_data'
+  avg_latency_ms?: number
+}
+export interface PublicStatusItem {
+  id: string
+  display_name: string
+  status: 'operational' | 'degraded' | 'down' | 'unknown'
+  uptime_90d?: number
+  avg_latency_ms?: number
+  days: PublicStatusDay[]
+}
+export interface PublicStatusGroup {
+  name: string
+  items: PublicStatusItem[]
+}
+export interface PublicStatusIncidentUpdate {
+  id: string
+  status: StatusIncidentState
+  message: string
+  created_at: string
+}
+export interface PublicStatusIncident {
+  id: string
+  title: string
+  status: StatusIncidentState
+  impact: StatusIncidentImpact
+  affected_item_ids: string[]
+  created_at: string
+  updated_at: string
+  resolved_at: string | null
+  updates: PublicStatusIncidentUpdate[]
+}
+export interface PublicStatusPage {
+  slug: string
+  title: string
+  description: string
+  overall_status: StatusOverall
+  show_uptime_pct: boolean
+  show_latency: boolean
+  groups: PublicStatusGroup[]
+  incidents: PublicStatusIncident[]
+  generated_at: string
+}
 export interface Invitation { id: string; org_id: string; email: string; role: Role; status: 'pending' | 'expired'; created_at: string; expires_at: string }
 export interface AccountLink { url: string; expires_at: string; delivery: 'sent' | 'failed' | 'not_requested' }
 export interface InvitationInfo { email: string; role: Role; org_name: string; existing_user: boolean; expires_at: string }

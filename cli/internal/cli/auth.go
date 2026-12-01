@@ -285,6 +285,9 @@ func deviceLogin(ctx context.Context, cfg *oauth2.Config, device string, out io.
 }
 
 func accessToken(ctx context.Context, s store, panel string, h *http.Client) (string, error) {
+	if s.token != "" {
+		return s.token, nil
+	}
 	unlock, err := s.lock(ctx, panel)
 	if err != nil {
 		return "", err

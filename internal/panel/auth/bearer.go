@@ -4,33 +4,80 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 
 	"github.com/evumi/berth/internal/core"
 )
 
-// Bearer is a request authenticated with an OAuth access token instead of the session
-// cookie. What it may do is the user's role ∩ Scopes ∩ OrgIDs.
+// Bearer is a request authenticated with an OAuth access token or a CI machine token instead
+// of the session cookie. What it may do is the caller's role ∩ Scopes ∩ OrgIDs (and ProjectID
+// / AllowCIDRs when set on a machine token).
 type Bearer struct {
 	User     *core.User
 	GrantID  string
 	ClientID string
-	// Resource is the grant's audience (store.OAuthResourceMCP or "").
+	// Resource is the grant's audience (store.OAuthResourceMCP, store.TokenResourceMachine or "").
 	Resource string
 	OrgIDs   []string
 	// Scopes are the grant's effective scopes at the time of the request: expired high-risk
 	// scopes are already gone.
 	Scopes []string
+	// Machine token fields (set only for bmt_ machine tokens).
+	MachineTokenID string
+	ProjectID      string
+	MachineRole    core.Role
+	AllowCIDRs     []netip.Prefix
+	// OnAuthenticated is an optional hook called after request-level checks (such as CIDR)
+	// pass, e.g. to update throttled last_used_at.
+	OnAuthenticated func(context.Context)
 }
 
 func (b *Bearer) HasScope(s string) bool { return slices.Contains(b.Scopes, s) }
 func (b *Bearer) HasOrg(id string) bool  { return slices.Contains(b.OrgIDs, id) }
+func (b *Bearer) IsMachine() bool        { return b != nil && b.MachineTokenID != "" }
+
+// AllowsIP reports whether addr satisfies b.AllowCIDRs (always true when AllowCIDRs is empty).
+func (b *Bearer) AllowsIP(addr netip.Addr, ok bool) bool {
+	if len(b.AllowCIDRs) == 0 {
+		return true
+	}
+	if !ok || !addr.IsValid() {
+		return false
+	}
+	addr = addr.Unmap().WithZone("")
+	for _, p := range b.AllowCIDRs {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
 
 // BearerAuthenticator resolves "Authorization: Bearer <token>". It returns an error wrapping
 // core.ErrUnauthorized for a token that is unknown, expired or revoked.
 type BearerAuthenticator interface {
 	AuthenticateBearer(ctx context.Context, token string) (*Bearer, error)
+}
+
+// CompositeBearer dispatches bmt_ machine tokens to Machine and all other bearer tokens to OAuth.
+type CompositeBearer struct {
+	Machine BearerAuthenticator
+	OAuth   BearerAuthenticator
+}
+
+func (c CompositeBearer) AuthenticateBearer(ctx context.Context, token string) (*Bearer, error) {
+	if strings.HasPrefix(token, "bmt_") {
+		if c.Machine == nil {
+			return nil, fmt.Errorf("machine tokens are not accepted here: %w", core.ErrUnauthorized)
+		}
+		return c.Machine.AuthenticateBearer(ctx, token)
+	}
+	if c.OAuth == nil {
+		return nil, fmt.Errorf("bearer tokens are not accepted here: %w", core.ErrUnauthorized)
+	}
+	return c.OAuth.AuthenticateBearer(ctx, token)
 }
 
 const bearerKey ctxKey = 100

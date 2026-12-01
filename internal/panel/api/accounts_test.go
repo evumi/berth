@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -287,5 +289,102 @@ func TestAccountEmailUsesConfiguredOriginAndTestRecipient(t *testing.T) {
 	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/invitations", map[string]any{"email": "mail-recipient@example.com", "role": "viewer", "send_email": true}, &link)
 	if link.Delivery != "sent" || recipient != "mail-recipient@example.com" || !strings.HasPrefix(link.URL, "https://panel.example.com/invite#") || !strings.Contains(body, link.URL) {
 		t.Fatal("email did not contain expected invitation URL")
+	}
+}
+
+func TestPlatformSMTPMailSettingsAndTestEndpoint(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	received := make(chan string, 2)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				say := func(s string) { _, _ = c.Write([]byte(s + "\r\n")) }
+				say("220 test ESMTP")
+				var rcpt string
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					u := strings.ToUpper(strings.TrimSpace(line))
+					switch {
+					case strings.HasPrefix(u, "EHLO"), strings.HasPrefix(u, "HELO"):
+						say("250 test")
+					case strings.HasPrefix(u, "AUTH"):
+						say("235 ok")
+					case strings.HasPrefix(u, "MAIL FROM"):
+						say("250 ok")
+					case strings.HasPrefix(u, "RCPT TO"):
+						rcpt = strings.TrimSpace(line)
+						say("250 ok")
+					case u == "DATA":
+						say("354 data")
+						for {
+							l, err := r.ReadString('\n')
+							if err != nil || l == ".\r\n" {
+								break
+							}
+						}
+						say("250 queued")
+						received <- rcpt
+					case u == "QUIT":
+						say("221 bye")
+						return
+					default:
+						say("250 ok")
+					}
+				}
+			}(c)
+		}
+	}()
+
+	h := newHarness(t)
+	h.s.d.Mail.AllowPrivateHosts = []string{"127.0.0.1"}
+	w := setupWorld(t, h)
+
+	secret := "smtp_test_only_secret_987654"
+	// Private host not allowlisted is rejected.
+	w.owner.must(422, "PUT", "/platform/mail", map[string]any{
+		"enabled": true, "provider": "smtp", "from": "Berth <ops@example.com>",
+		"smtp": map[string]any{"host": "10.0.0.2", "port": 587, "tls_mode": "starttls"},
+	}, nil)
+
+	// Allowlisted private host with tls_mode=none and auth succeeds.
+	w.owner.must(200, "PUT", "/platform/mail", map[string]any{
+		"enabled": true, "provider": "smtp", "from": "Berth <ops@example.com>", "reply_to": "reply@example.com",
+		"smtp": map[string]any{"host": "127.0.0.1", "port": port, "tls_mode": "none", "username": "mailer", "password": secret},
+	}, nil)
+
+	r := w.owner.must(200, "GET", "/platform/mail", nil, nil)
+	if !strings.Contains(string(r.body), `"provider":"smtp"`) || !strings.Contains(string(r.body), `"password_set":true`) || h.rec.contains(secret) || strings.Contains(string(h.rawDB()), secret) {
+		t.Fatalf("SMTP password leaked or not saved: %s", r.body)
+	}
+
+	// Host change without re-entering password is rejected.
+	w.owner.must(422, "PUT", "/platform/mail", map[string]any{
+		"enabled": true, "provider": "smtp", "from": "Berth <ops@example.com>",
+		"smtp": map[string]any{"host": "smtp.example.org", "port": 587, "tls_mode": "starttls", "username": "mailer"},
+	}, nil)
+
+	// Test mail delivers over SMTP to the authenticated admin.
+	w.owner.must(204, "POST", "/platform/mail/test", nil, nil)
+	select {
+	case rcpt := <-received:
+		if !strings.Contains(rcpt, "owner@example.com") {
+			t.Fatalf("unexpected recipient: %q", rcpt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SMTP test mail")
 	}
 }

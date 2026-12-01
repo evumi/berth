@@ -42,6 +42,7 @@ const helpFooter = `
 Common flags (after the command):
   --panel URL       Override the saved default for this command (or BERTH_PANEL)
   --config-dir DIR  Credential directory (or BERTH_CONFIG_DIR)
+  BERTH_TOKEN       Bearer token (e.g. a bmt_ machine token) for headless CI without login
   --org, --project, --service, --env take defaults from BERTH_ORG, BERTH_PROJECT, BERTH_SERVICE, BERTH_ENV.
 
 Examples:
@@ -154,6 +155,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	s, err := configStore(*dir)
 	if err != nil {
 		return err
+	}
+	if args[0] != "login" && args[0] != "logout" {
+		s.token = strings.TrimSpace(os.Getenv("BERTH_TOKEN"))
 	}
 	if *panel == "" {
 		*panel, err = s.defaultPanel(ctx)

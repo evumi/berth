@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,11 +25,13 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capacity"
+	"github.com/evumi/berth/internal/panel/machinetokens"
 	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/panelurl"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/sso"
+	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/go-chi/chi/v5"
@@ -215,6 +218,8 @@ type Deps struct {
 	// Alerts and Uptime manage alert rules, incidents and uptime monitors (alerts.go). Nil: 503.
 	Alerts Alerts
 	Uptime Uptime
+	// StatusPages manages public status pages and incidents (status_pages.go). Nil: built from Store.
+	StatusPages *statuspage.Manager
 	// SSO is the Google/OIDC sign-in configuration and flow (sso.go). Nil: built from Store
 	// and Secrets like Mail.
 	SSO *sso.Service
@@ -231,8 +236,10 @@ type server struct {
 	termReg      terminalRegistry
 	termCfg      atomic.Pointer[terminalConfig]
 	reveals      revealLimiter
-	scriptTests  revealLimiter
-	scriptHooks  revealLimiter
+	scriptTests   revealLimiter
+	scriptHooks   revealLimiter
+	deployHooks   revealLimiter
+	deployHookIPs *auth.Limiter
 	// registryChecks throttles the wizard's anonymous registry probes, per user.
 	registryChecks revealLimiter
 	// registryChecker is the lazily built default when Deps.RegistryChecker is nil.
@@ -293,6 +300,39 @@ func newServer(d Deps) *server {
 	if d.Clock == nil {
 		d.Clock = time.Now
 	}
+	if d.StatusPages == nil && rawStore != nil {
+		d.StatusPages = statuspage.New(statuspage.Config{
+			Store: rawStore,
+			ReservedHosts: func() []string {
+				all := append([]string{d.PanelHost}, d.ReservedHosts...)
+				if d.PanelURL != nil {
+					all = append(all, d.PanelURL.Hosts()...)
+				}
+				return all
+			},
+			PlatformHost: func(host string) bool {
+				if b := strings.ToLower(d.BaseDomain); b != "" && (host == b || strings.HasSuffix(host, "."+b)) {
+					return true
+				}
+				return host == "sslip.io" || strings.HasSuffix(host, ".sslip.io")
+			},
+			PanelURL: func() string {
+				if d.PanelURL != nil {
+					return d.PanelURL.URL()
+				}
+				return d.PanelOrigin
+			},
+			OnDomainChanged: func(ctx context.Context) {
+				if d.Routes != nil {
+					_ = d.Routes.RefreshRoutes(ctx)
+				}
+				if d.Certs != nil {
+					d.Certs.DomainsChanged()
+				}
+			},
+			Now: d.Clock,
+		})
+	}
 	if d.Capacity == nil && d.Store != nil {
 		// Capacity includes platform services, before userStore hides them from tenant APIs.
 		d.Capacity = &capacity.Service{Store: d.Store, Clock: d.Clock}
@@ -314,6 +354,8 @@ func newServer(d Deps) *server {
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
+	s.deployHooks = revealLimiter{limit: deployHookPerHookPerMin, window: time.Minute}
+	s.deployHookIPs = auth.NewLimiter(deployHookIPFallbackLimit, time.Minute, d.Clock)
 	s.registryChecks = revealLimiter{limit: registryChecksPerMinute, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
@@ -333,9 +375,13 @@ func newServer(d Deps) *server {
 		k, _ := auth.NewToken()
 		s.d.DeviceKey = auth.DeviceKey([]byte(k))
 	}
-	s.mw = &auth.Middleware{Store: d.Store, Now: d.Clock, OnError: s.writeError}
-	if d.OAuth != nil {
-		s.mw.Bearer = d.OAuth
+	s.mw = &auth.Middleware{Store: d.Store, ClientAddr: s.limiter.ClientAddr, Now: d.Clock, OnError: s.writeError}
+	var machineAuth auth.BearerAuthenticator
+	if rawStore != nil {
+		machineAuth = machinetokens.New(rawStore, d.Clock)
+	}
+	if machineAuth != nil || d.OAuth != nil {
+		s.mw.Bearer = auth.CompositeBearer{Machine: machineAuth, OAuth: d.OAuth}
 	}
 	return s
 }
@@ -357,6 +403,10 @@ func (s *server) routes() http.Handler {
 
 	s.mux = r
 	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics) // authenticated by the config token, not a session
+	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)            // public; authenticated by Authorization: Bearer bdh_...
+	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)    // public; authenticated by bdh_... path token
+	r.Get(apiPrefix+"/public/status/{slug}", s.publicStatusPage)      // public; cached sanitized status page
+	r.Get(apiPrefix+"/public/status/{slug}/feed.atom", s.publicStatusFeed) // public; Atom 1.0 incident feed
 	r.Route(apiPrefix, func(r chi.Router) {
 		r.Use(m.LoadUser, s.requireScope)
 		r.Get("/setup", s.getSetup)
@@ -529,7 +579,7 @@ func (s *server) routes() http.Handler {
 			})
 
 			r.Route("/orgs/{org}", func(r chi.Router) {
-				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }))
+				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }), s.requireProjectScope)
 				r.Get("/", s.getOrg)
 				r.Get("/quota", s.orgQuota)
 				r.With(owner).Patch("/", s.patchOrg)
@@ -744,7 +794,10 @@ func (s *server) routes() http.Handler {
 				s.d2Routes(r)
 				s.cronRoutes(r)
 				s.alertRoutes(r)
+				s.statusPageRoutes(r)
 				s.apiTokenRoutes(r)
+				s.machineTokenRoutes(r)
+				s.deployHookRoutes(r)
 			})
 		})
 	})
@@ -783,7 +836,7 @@ func (s *server) recoverer(next http.Handler) http.Handler {
 				if v == http.ErrAbortHandler {
 					panic(v)
 				}
-				s.log.ErrorContext(r.Context(), "panic", "method", r.Method, "path", r.URL.Path, "panic", v)
+				s.log.ErrorContext(r.Context(), "panic", "method", r.Method, "path", safeLogPath(r), "panic", v)
 				s.writeError(w, r, errors.New("panic"))
 			}
 		}()
@@ -882,9 +935,14 @@ func decodeOptional(w http.ResponseWriter, r *http.Request, v any, limit int64) 
 func (s *server) user(r *http.Request) *core.User { return auth.UserFrom(r.Context()) }
 
 // org returns the org-scoped store for the route's org. The membership middleware has already
-// checked that the caller belongs to it.
+// checked that the caller belongs to it. Project-scoped machine tokens get a store restricted
+// to their project.
 func (s *server) org(r *http.Request) store.OrgStore {
-	return s.d.Store.Org(auth.MembershipFrom(r.Context()).OrgID)
+	os := s.d.Store.Org(auth.MembershipFrom(r.Context()).OrgID)
+	if b := auth.BearerFrom(r.Context()); b != nil && b.ProjectID != "" {
+		return projectOrg{OrgStore: os, projectID: b.ProjectID}
+	}
+	return os
 }
 
 func queryInt(r *http.Request, name string, def, min, max int) (int, error) {

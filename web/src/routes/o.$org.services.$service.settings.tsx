@@ -4,6 +4,7 @@ import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
 import { ServiceOTelSettings } from '@/components/otel-service-settings'
 import { BuildSettings } from '@/components/build-settings'
+import { ServiceDeployHooks } from '@/components/deploy-hooks'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
 import { Link, createFileRoute, useNavigate } from '@tanstack/react-router'
@@ -462,6 +463,7 @@ function SettingsTab() {
           </SettingsCard>
         ))}
         {linkRow('/o/$org/services/$service/variables', <SlidersHorizontal />, t.settings.variablesLink, t.settings.variablesOpen)}
+        {!isDb && <ServiceDeployHooks org={org} svc={svc} canWrite={canWrite} />}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="networking" current={tab}>

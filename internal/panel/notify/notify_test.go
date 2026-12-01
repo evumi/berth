@@ -19,6 +19,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
 	"github.com/evumi/berth/internal/panel/ids"
+	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
@@ -525,5 +526,58 @@ func TestCredentialRedirectRequiresReentry(t *testing.T) {
 		{ID: honkID, Kind: "honk", Target: "https://attacker.example"},
 	}); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("expected ErrInvalid on honk gateway change without bot_token, got %v", err)
+	}
+}
+
+func TestEmailChannelUsesMailerServiceWithSMTPAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	uiSMTP := newFakeSMTP(t)
+	legacySMTP := newFakeSMTP(t)
+
+	ms := memstore.New()
+	box, err := secrets.New(make([]byte, 32), ms.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	org := newOrg(t, ms, box)
+	ml := mailer.New(ms, box)
+	ml.AllowPrivateHosts = []string{"127.0.0.1"}
+
+	// Configure UI SMTP in mailer.Service.
+	if _, err := ml.Save(ctx, mailer.Input{
+		Enabled:  true,
+		Provider: mailer.ProviderSMTP,
+		From:     "Berth <ui@example.com>",
+		SMTP:     &mailer.SMTPInput{Host: "127.0.0.1", Port: uiSMTP.port, TLSMode: mailer.TLSNone},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	n := New(Config{
+		Mailer:       ml,
+		SMTP:         SMTP{Host: "127.0.0.1", Port: legacySMTP.port, From: "legacy@example.com", Insecure: true},
+		AllowPrivate: true,
+		RetryBase:    time.Millisecond,
+	}, ms, box)
+	if _, err := n.Put(ctx, org, "en", []ChannelInput{{Kind: "email", Target: "ops@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	n.Notify(Event{Kind: NodeOffline, OrgID: org, Node: "worker-1"})
+	n.Wait()
+
+	msg := uiSMTP.wait(t)
+	if !strings.Contains(msg.rcpt, "ops@example.com") || !strings.Contains(msg.data, `From: "Berth" <ui@example.com>`) {
+		t.Fatalf("expected UI SMTP delivery, got %+v", msg)
+	}
+
+	// Disable UI mailer -> falls back to legacy SMTP flags.
+	if _, err := ml.Save(ctx, mailer.Input{Enabled: false, Provider: mailer.ProviderSMTP}); err != nil {
+		t.Fatal(err)
+	}
+	n.Notify(Event{Kind: NodeOffline, OrgID: org, Node: "worker-2"})
+	n.Wait()
+	fallbackMsg := legacySMTP.wait(t)
+	if !strings.Contains(fallbackMsg.rcpt, "ops@example.com") || !strings.Contains(fallbackMsg.data, "From: legacy@example.com") {
+		t.Fatalf("expected legacy SMTP fallback, got %+v", fallbackMsg)
 	}
 }

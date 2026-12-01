@@ -97,7 +97,10 @@ type Store struct {
 	platformHTTPS    *store.HTTPSConfig
 	orgHTTPS         map[string]*store.HTTPSConfig // org id -> config (https.go)
 	projectHTTPS     map[string]*store.HTTPSConfig // project id -> config (https.go)
-	apiTokens        map[string]*store.APIToken    // project API tokens (apitokens.go), created on first use
+	apiTokens        map[string]*store.APIToken     // project API tokens (apitokens.go), created on first use
+	machineTokens    map[string]*store.MachineToken // CI machine tokens (ci.go), created on first use
+	deployHooks      map[string]*store.DeployHook   // service deploy hooks (ci.go), created on first use
+	statusPages      *statusPageTables              // public status pages & daily rollups (statuspage.go)
 	objectStorage    map[string]*store.ProjectObjectStorage
 	workerDrafts     map[string]*store.WorkerDocument
 	workerVersions   map[string]*store.WorkerDocument

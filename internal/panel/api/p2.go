@@ -761,6 +761,10 @@ func (s *server) addLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	os := s.org(r)
+	if _, err := os.Service(ctx, req.ServiceID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.d.P2.Databases.Link(ctx, os.OrgID(), svc.ID, req.ServiceID, s.user(r).ID); err != nil {
 		s.writeError(w, r, p2Error(err))
 		return
@@ -786,6 +790,10 @@ func (s *server) deleteLink(w http.ResponseWriter, r *http.Request) {
 	}
 	os := s.org(r)
 	target := chi.URLParam(r, "target")
+	if _, err := os.Service(r.Context(), target); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if err := s.d.P2.Databases.Unlink(r.Context(), os.OrgID(), svc.ID, target); err != nil {
 		s.writeError(w, r, p2Error(err))
 		return

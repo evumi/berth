@@ -72,6 +72,9 @@ var serviceCases = []specCase{
 	{spec: "service backup-schedule", args: []string{"service", "backup-schedule", "--org", "org_1", "--service", "svc_1", "--frequency", "monthly", "--month-day", "-1", "--hour", "23", "--keep-for", "3", "--enabled=false"},
 		method: "PUT", uri: svc + "/backup-schedule", body: `{"enabled":false,"frequency":"monthly","hour":23,"month_day":-1,"retention":{"keep_for":3,"unit":"days"}}`},
 	{spec: "service preview-database", args: []string{"service", "preview-database", "--org", "org_1", "--service", "svc_1", "--mode", "shared"}, method: "PUT", uri: svc + "/preview-database", body: `{"mode":"shared"}`},
+	{spec: "service deploy-hooks", args: []string{"service", "deploy-hooks", "--org", "org_1", "--service", "svc_1"}, method: "GET", uri: svc + "/deploy-hooks"},
+	{spec: "service deploy-hook-create", args: []string{"service", "deploy-hook-create", "--org", "org_1", "--service", "svc_1", "--name", "ci-prod", "--mode", "rebuild", "--allow-ref-override"}, method: "POST", uri: svc + "/deploy-hooks", body: `{"name":"ci-prod","mode":"rebuild","allow_ref_override":true}`},
+	{spec: "service deploy-hook-delete", args: []string{"service", "deploy-hook-delete", "--org", "org_1", "--service", "svc_1", "--hook", "dhk_1"}, method: "DELETE", uri: svc + "/deploy-hooks/dhk_1"},
 
 	{spec: "deployment create", args: []string{"deployment", "create", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--ref", "abcdef0"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"rebuild","ref":"abcdef0"}`},
 	{spec: "deployment create", args: []string{"deploy", "--org", "org_1", "--service", "svc_1", "--env", "env_1", "--mode", "redeploy"}, method: "POST", uri: svc + "/deployments", body: `{"environment_id":"env_1","mode":"redeploy","ref":""}`},

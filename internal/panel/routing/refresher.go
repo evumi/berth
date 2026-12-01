@@ -289,7 +289,11 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 	if err != nil {
 		return Input{}, err
 	}
-	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews}
+	statusHosts, err := sys.StatusPageCustomDomains(ctx)
+	if err != nil {
+		return Input{}, fmt.Errorf("load status page domains: %w", err)
+	}
+	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews, StatusPageHosts: statusHosts}
 	if r.edge != nil {
 		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
 			return Input{}, fmt.Errorf("edge table: %w", err)

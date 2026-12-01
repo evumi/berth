@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/machinetokens"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/go-chi/chi/v5"
 )
@@ -409,6 +410,22 @@ var bearerScopes = map[string]string{
 	"POST /updates/check":                                              oauth.ScopePlatformAdmin,
 	"PATCH /updates/settings":                                          oauth.ScopePlatformAdmin,
 	"POST /updates/upgrade":                                            oauth.ScopePlatformAdmin,
+	"GET /orgs/{org}/machine-tokens":                                   oauth.ScopeOrgAdmin,
+	"POST /orgs/{org}/machine-tokens":                                  oauth.ScopeOrgAdmin,
+	"DELETE /orgs/{org}/machine-tokens/{token}":                        oauth.ScopeOrgAdmin,
+	"GET /orgs/{org}/services/{service}/deploy-hooks":                        oauth.ScopeServicesRead,
+	"POST /orgs/{org}/services/{service}/deploy-hooks":                       oauth.ScopeDeploy,
+	"DELETE /orgs/{org}/services/{service}/deploy-hooks/{hook}":              oauth.ScopeServicesWrite,
+	"GET /orgs/{org}/status-pages":                                           oauth.ScopeOrgRead,
+	"POST /orgs/{org}/status-pages":                                          oauth.ScopeServicesWrite,
+	"GET /orgs/{org}/status-pages/{page}":                                    oauth.ScopeOrgRead,
+	"PATCH /orgs/{org}/status-pages/{page}":                                  oauth.ScopeServicesWrite,
+	"DELETE /orgs/{org}/status-pages/{page}":                                 oauth.ScopeServicesWrite,
+	"PUT /orgs/{org}/status-pages/{page}/items":                              oauth.ScopeServicesWrite,
+	"POST /orgs/{org}/status-pages/{page}/incidents":                         oauth.ScopeServicesWrite,
+	"PATCH /orgs/{org}/status-pages/{page}/incidents/{incident}":             oauth.ScopeServicesWrite,
+	"DELETE /orgs/{org}/status-pages/{page}/incidents/{incident}":            oauth.ScopeServicesWrite,
+	"POST /orgs/{org}/status-pages/{page}/incidents/{incident}/updates":      oauth.ScopeServicesWrite,
 }
 
 // requireScope enforces bearerScopes for OAuth requests; cookie sessions pass through.
@@ -425,15 +442,29 @@ func (s *server) requireScope(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		scope, ok := bearerScopes[r.Method+" "+strings.TrimPrefix(pattern, apiPrefix)]
+		rel := strings.TrimPrefix(pattern, apiPrefix)
+		if b.IsMachine() && (strings.HasPrefix(rel, "/account/") || strings.HasPrefix(rel, "/oauth/")) {
+			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden,
+				Message: "machine tokens cannot access account or OAuth endpoints"})
+			return
+		}
+		scope, ok := bearerScopes[r.Method+" "+rel]
 		if !ok {
 			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden,
 				Message: "this endpoint needs a browser session and is not available to CLI tokens"})
 			return
 		}
-		if !b.HasScope(scope) {
+		if b.IsMachine() && !machinetokens.AllowedScope(scope) {
 			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden, RequiredScope: scope,
-				Message: "the CLI sign-in was not granted " + scope + "; run `berth login` again to grant it"})
+				Message: "machine tokens are not allowed to use scope " + scope})
+			return
+		}
+		if !b.HasScope(scope) {
+			msg := "the CLI sign-in was not granted " + scope + "; run `berth login` again to grant it"
+			if b.IsMachine() {
+				msg = "the machine token was not granted " + scope
+			}
+			s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden, RequiredScope: scope, Message: msg})
 			return
 		}
 		sc, _ := oauth.LookupScope(scope)

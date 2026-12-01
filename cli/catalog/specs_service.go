@@ -98,6 +98,15 @@ var serviceSpecs = []*spec{
 			return nil
 		}},
 	{name: "service preview-database", use: "Preview mode of a database: shared or environment", method: "PUT", path: svcP + "/preview-database", scope: "services:write", body: []field{req("mode", "mode", "shared or environment")}},
+	{name: "service deploy-hooks", use: "List deploy hooks of a service (production only)", method: "GET", path: svcP + "/deploy-hooks", scope: "services:read"},
+	{name: "service deploy-hook-create", use: "Create a production deploy hook for a service (token is shown once)", method: "POST", path: svcP + "/deploy-hooks", scope: "deploy", dataFile: true,
+		body: []field{
+			req("name", "name", "Hook name (1-64 characters)"),
+			str("mode", "mode", "rebuild, redeploy or pull_image"),
+			boolean("allow-ref-override", "allow_ref_override", "Allow caller to pass a commit SHA ref (Git services, rebuild mode)"),
+			str("env", "environment_id", "Production environment ID (default production)"),
+		}},
+	{name: "service deploy-hook-delete", use: "Delete a deploy hook of a service", method: "DELETE", path: svcP + "/deploy-hooks/{hook}", scope: "services:write"},
 
 	// ---- deployments ----
 	{name: "deployment create", use: "Queue a deployment", method: "POST", path: svcP + "/deployments", scope: "deploy", wait: true, aliases: []string{"deploy"},

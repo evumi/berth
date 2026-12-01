@@ -168,6 +168,10 @@ type SystemStore interface {
 	ReleaseSystemStore
 	// Project API tokens (apitokens.go).
 	APITokenSystemStore
+	// CI/CD machine tokens and service deploy hooks (ci.go).
+	CISystemStore
+	// Public status pages (statuspage.go).
+	StatusPageSystemStore
 	// OAuth grants and tokens (oauth.go).
 	OAuthSystemStore
 	// Passkeys, SSO identities, step-up and sign-in flows (accountsecurity.go).
@@ -376,6 +380,8 @@ type OrgStore interface {
 	HTTPSStore
 	RuntimeLogStore
 	OTelStore
+	CIStore
+	StatusPageStore
 	OrgID() string
 	Get(ctx context.Context) (*core.Org, error)
 	// UpdateQuotas writes the org's name, quotas and settings (terminal_for_members).

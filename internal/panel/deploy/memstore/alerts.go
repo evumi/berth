@@ -327,6 +327,7 @@ func (o *orgStore) RecordUptimeCheck(ctx context.Context, monitorID string, c st
 		}
 	}
 	m.LastCheckedAt, m.LastStatusCode, m.LastLatencyMS, m.LastError = c.At, c.StatusCode, c.LatencyMS, c.ErrorClass
+	o.recordRollupLocked(monitorID, m.Status, c)
 	return nil
 }
 

@@ -2,6 +2,7 @@ import { Outlet, createFileRoute, useLocation } from '@tanstack/react-router'
 import { useT } from '@/i18n'
 import { useOrgVariablesText } from '@/i18n/org-variables'
 import { useReleaseText } from '@/i18n/release'
+import { useCIText } from '@/i18n/ci'
 import { PageHeader } from '@/components/common'
 
 export const Route = createFileRoute('/o/$org/settings')({
@@ -12,6 +13,7 @@ function SettingsLayout() {
   const t = useT()
   const rel = useReleaseText()
   const vars = useOrgVariablesText()
+  const ci = useCIText()
   // Each page is titled after its own subject (the word its nav item uses), with what it is
   // for underneath. Pages whose first heading used to repeat that no longer carry it.
   const path = useLocation({ select: (location) => location.pathname })
@@ -27,6 +29,7 @@ function SettingsLayout() {
     variables: { title: vars.title, description: vars.subtitle },
     'log-drains': { title: t.logDrains.title, description: t.logDrains.subtitle },
     'registry-credentials': { title: t.remoteBuild.registries, description: t.remoteBuild.registriesHint },
+    'machine-tokens': { title: ci.tokens.title, description: ci.tokens.description },
     release: { title: rel.nav, description: rel.policy.orgDescription },
   }
   const page = pages[path.replace(/\/$/, '').split('/settings/')[1] ?? ''] ?? { title: t.orgSettings.title }

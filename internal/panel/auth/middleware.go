@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -69,10 +70,12 @@ func Require(ctx context.Context, level core.Role) error {
 // Middleware builds the HTTP middleware. OnError writes an error response (the API's mapper).
 type Middleware struct {
 	Store store.Store
-	// Bearer resolves OAuth access tokens. Nil: Authorization headers are rejected.
-	Bearer  BearerAuthenticator
-	Now     func() time.Time
-	OnError func(w http.ResponseWriter, r *http.Request, err error)
+	// Bearer resolves OAuth access tokens and CI machine tokens. Nil: Authorization headers are rejected.
+	Bearer BearerAuthenticator
+	// ClientAddr resolves the caller's IP address for token CIDR restrictions (nil: default ClientIP).
+	ClientAddr func(*http.Request) (netip.Addr, bool)
+	Now        func() time.Time
+	OnError    func(w http.ResponseWriter, r *http.Request, err error)
 }
 
 func (m *Middleware) now() time.Time {
@@ -114,6 +117,27 @@ func (m *Middleware) LoadUser(next http.Handler) http.Handler {
 			if b.Resource == store.OAuthResourceMCP && !IsInternalDispatch(r.Context()) {
 				m.fail(w, r, ErrWrongAudience)
 				return
+			}
+			// Machine tokens must never ride internal MCP dispatch.
+			if b.IsMachine() && IsInternalDispatch(r.Context()) {
+				m.fail(w, r, ErrWrongAudience)
+				return
+			}
+			if len(b.AllowCIDRs) > 0 {
+				var addr netip.Addr
+				var ok bool
+				if m.ClientAddr != nil {
+					addr, ok = m.ClientAddr(r)
+				} else if a, err := netip.ParseAddr(ClientIP(r)); err == nil {
+					addr, ok = a.Unmap().WithZone(""), true
+				}
+				if !b.AllowsIP(addr, ok) {
+					m.fail(w, r, fmt.Errorf("client IP is not allowed for this token: %w", core.ErrForbidden))
+					return
+				}
+			}
+			if b.OnAuthenticated != nil {
+				b.OnAuthenticated(r.Context())
 			}
 			next.ServeHTTP(w, r.WithContext(WithBearer(r.Context(), b)))
 			return
@@ -171,9 +195,23 @@ func (m *Middleware) RequireMember(orgID func(*http.Request) string) func(http.H
 				m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
 				return
 			}
-			if b := BearerFrom(r.Context()); b != nil && !b.HasOrg(id) {
-				m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
-				return
+			if b := BearerFrom(r.Context()); b != nil {
+				if !b.HasOrg(id) {
+					m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
+					return
+				}
+				if b.IsMachine() {
+					if b.MachineRole != core.RoleViewer && b.MachineRole != core.RoleMember {
+						m.fail(w, r, fmt.Errorf("org: %w", core.ErrForbidden))
+						return
+					}
+					next.ServeHTTP(w, r.WithContext(WithMembership(r.Context(), &core.Membership{
+						OrgID:  id,
+						UserID: u.ID,
+						Role:   b.MachineRole,
+					})))
+					return
+				}
 			}
 			mem, err := m.Store.System().Membership(r.Context(), id, u.ID)
 			if err != nil {
