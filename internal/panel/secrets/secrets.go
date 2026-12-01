@@ -608,3 +608,25 @@ func (b *Box) OpenCertKey(certID string, cipherText, nonce []byte) ([]byte, erro
 	}
 	return pt, nil
 }
+
+func systemSecretAAD(purpose, id string) []byte {
+	return []byte("berth-system-secret-v1|" + purpose + "|" + id)
+}
+
+// SealSystemSecret encrypts a platform-level secret with the KEK, bound to (purpose, id).
+func (b *Box) SealSystemSecret(purpose, id string, value []byte) (cipherText, nonce []byte, err error) {
+	if purpose == "" || id == "" {
+		return nil, nil, fmt.Errorf("secrets: system secret needs purpose and id: %w", core.ErrInvalid)
+	}
+	nonce, cipherText, err = seal(b.kek, value, systemSecretAAD(purpose, id))
+	return cipherText, nonce, err
+}
+
+// OpenSystemSecret decrypts a secret sealed by SealSystemSecret for the same (purpose, id).
+func (b *Box) OpenSystemSecret(purpose, id string, cipherText, nonce []byte) ([]byte, error) {
+	pt, err := open(b.kek, nonce, cipherText, systemSecretAAD(purpose, id))
+	if err != nil {
+		return nil, fmt.Errorf("system secret %s/%s: %w", purpose, id, err)
+	}
+	return pt, nil
+}

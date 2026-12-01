@@ -45,6 +45,12 @@ var ErrHealthcheckUnsupported = errors.New("health command refused: the agent on
 // ErrWriterCheckUnsupported: the node's agent predates RunContainer.required_writer.
 var ErrWriterCheckUnsupported = errors.New("DuckDB writer refused: upgrade this node agent to verify the image's writer label")
 
+// ErrStaticEdgeUnsupported: the node's agent predates zero-container static site serving.
+var ErrStaticEdgeUnsupported = errors.New("static site staging refused: upgrade this ingress node agent to support static sites")
+
+// ErrStaticBuildUnsupported: the node's agent predates zero-image static site builds.
+var ErrStaticBuildUnsupported = errors.New("static site build refused: upgrade this builder node agent to support static builds")
+
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
 // NewID returns prefix + 20 random base32 characters (lowercase, so it is usable in Docker
@@ -415,7 +421,11 @@ type Capabilities struct {
 	// S3Keys: the gateway has a read port and signs for the member it forwards to (Hello.s3_keys).
 	S3Keys bool
 	// EdgeStorage: serves EdgeHost.storage (public bucket domains as edge storage hosts).
-	EdgeStorage      bool
+	EdgeStorage bool
+	// StaticEdge: serves EdgeHost.static (zero-container static site packfiles).
+	StaticEdge bool
+	// StaticBuild: supports Build.static_site (zero-image BuildKit tar export).
+	StaticBuild      bool
 	Moe              bool
 	OTel             bool
 	PanelRelay       bool
@@ -463,6 +473,16 @@ func (r *Registry) Capabilities(nodeID string) Capabilities {
 		return c.caps
 	}
 	return Capabilities{}
+}
+
+// SupportsStaticEdge reports whether the node's connected agent advertised Hello.static_edge.
+func (r *Registry) SupportsStaticEdge(nodeID string) bool {
+	return r.Capabilities(nodeID).StaticEdge
+}
+
+// SupportsStaticBuild reports whether the node's connected agent advertised Hello.static_build.
+func (r *Registry) SupportsStaticBuild(nodeID string) bool {
+	return r.Capabilities(nodeID).StaticBuild
 }
 
 // SupportsWAFRules reports whether the node's connected agent evaluates custom WAF rules.
@@ -655,6 +675,12 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		}
 		if rc := cmd.GetRecoverContainer(); rc != nil && (!c.caps.ContainerRecovery || (rc.GetHealth() != nil && !c.caps.RuntimeHealthRecovery)) {
 			return nil, ErrRecoveryUnsupported
+		}
+		if (cmd.GetStageStaticBundle() != nil || cmd.GetPruneStaticBundles() != nil) && !c.caps.StaticEdge {
+			return nil, ErrStaticEdgeUnsupported
+		}
+		if cmd.GetBuild().GetStaticSite() && !c.caps.StaticBuild {
+			return nil, ErrStaticBuildUnsupported
 		}
 		if err := c.send(cmd); err != nil {
 			if cmd.GetDatabaseQuery() != nil {

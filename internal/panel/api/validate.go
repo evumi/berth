@@ -209,8 +209,17 @@ func normalizeService(s *core.Service) error {
 		return invalid("volume_overlap", "a database's data directory must never be mounted by two copies at once, so volume_overlap is not allowed for database services")
 	}
 	src := s.Source
+	if s.Kind == core.ServiceKindStatic && src.Type == "" {
+		src.Type = core.SourceGit
+		s.Source.Type = core.SourceGit
+	}
 	switch src.Type {
 	case core.SourceGit:
+		// Static sites may omit repo_url when deploying purely via CLI `berth deploy --dir`.
+		if s.Kind == core.ServiceKindStatic && src.RepoURL == "" {
+			s.Source = core.Source{Type: core.SourceGit}
+			break
+		}
 		if !validRepoURL(src.RepoURL) {
 			return invalid("source.repo_url", "repo_url must be an https URL without credentials")
 		}
@@ -226,6 +235,9 @@ func normalizeService(s *core.Service) error {
 		s.Source = core.Source{Type: src.Type, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir,
 			DockerfilePath: src.DockerfilePath, GitHubRepoID: src.GitHubRepoID, GitConnectionID: src.GitConnectionID, GitRepoID: src.GitRepoID}
 	case core.SourceImage:
+		if s.Kind == core.ServiceKindStatic {
+			return invalid("source.type", "static sites cannot use a Docker image; connect a Git repository or deploy with berth deploy --dir")
+		}
 		if !validImage(src.Image) {
 			return invalid("source.image", "image must be a valid image reference, e.g. nginx:1.27 or ghcr.io/org/app@sha256:…")
 		}

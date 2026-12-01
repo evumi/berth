@@ -75,6 +75,10 @@ type Config struct {
 	AnalyticsTransport http.RoundTripper
 	// CacheDir is the response cache's disk tier (docs/EDGE-CACHE.md). Empty: memory only.
 	CacheDir string
+	// SitesDir holds staged zero-container .site packfiles (<agent-data>/edge/sites).
+	SitesDir string
+	// FetchStatic recovers a missing local .site bundle from the panel in the background.
+	FetchStatic func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
 }
 
 // Server is the edge proxy. Create it with New; it is safe for concurrent use.
@@ -117,7 +121,8 @@ type Server struct {
 	running atomic.Bool
 	stopErr atomic.Pointer[string]
 
-	cache *edgeCache
+	cache      *edgeCache
+	staticPool *staticBundlePool
 }
 
 type table struct {
@@ -145,6 +150,7 @@ type hostEntry struct {
 	otelRUM       *core.OTelRUMProfile
 	cache         bool         // responses may be cached: not protected, not asleep, not cache_off
 	storage       *storageHost // a public bucket's domain: anonymous, read-only (storage.go)
+	static        *staticHost  // a zero-container static site backed by a .site packfile (static.go)
 }
 
 // clientPolicy is the policy that decides this host's visitor address for everything but the
@@ -208,6 +214,7 @@ func New(cfg Config) *Server {
 	}
 	s.tab.Store(&table{hosts: map[string]*hostEntry{}, keys: gatetoken.Keys{}, revoked: map[string]bool{}})
 	s.cache = newEdgeCache(cfg.CacheDir, s.log, cfg.Now)
+	s.staticPool = newStaticBundlePool(cfg.SitesDir, cfg.FetchStatic, s.log)
 	s.loadState()
 	s.loadAnalytics()
 	return s
@@ -380,6 +387,15 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			} else {
 				e.otelRUM = rp
 			}
+		}
+		if h.GetStatic() != nil {
+			sh, err := newStaticHost(h.GetStatic())
+			if err != nil {
+				s.log.Warn("edge: invalid static host skipped", "host", host, "err", err)
+				delete(pools, host)
+				continue
+			}
+			e.static = sh
 		}
 		t.hosts[host] = e
 	}
@@ -608,6 +624,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	<-stopped
 	// After the last request: what a restart would lose goes to the cache directory.
 	s.cache.close()
+	s.staticPool.close()
 	s.saveAnalytics()
 	if errors.Is(err, http.ErrServerClosed) {
 		s.setStopped("edge proxy stopped")

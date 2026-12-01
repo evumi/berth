@@ -170,6 +170,7 @@ func (c relayCaps) WAFRateLimit(nodeID string) bool {
 }
 
 func (c relayCaps) EdgeStorage(nodeID string) bool { return c.reg.Capabilities(nodeID).EdgeStorage }
+func (c relayCaps) StaticEdge(nodeID string) bool  { return c.reg.Capabilities(nodeID).StaticEdge }
 
 func (c relayCaps) Moe(nodeID string) bool { return c.reg.Capabilities(nodeID).Moe }
 

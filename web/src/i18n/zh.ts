@@ -1,6 +1,7 @@
 import { kvCellsZh } from './kv-cells'
 import { regionsZh } from './regions'
 import { serviceKindZh } from './service-kind'
+import { staticSiteZh } from './static-site'
 import { nodeMigrationZh } from './node-migration'
 import { panelMoveZh } from './panel-move'
 import { logDrainsZh, logSearchZh } from './log-history'
@@ -15,6 +16,7 @@ export const zh = {
   kvCells: kvCellsZh,
   regions: regionsZh,
   serviceKind: serviceKindZh,
+  staticSite: staticSiteZh,
   nodeMigration: nodeMigrationZh,
   panelMove: panelMoveZh,
   storage: storageZh,
@@ -306,6 +308,7 @@ export const zh = {
     dispatching: '正在派发构建', waiting_runner: '等待构建运行器', artifact_ready: '镜像已就绪',
     queued: '排队中',
     building: '构建中',
+    staging: '分发中',
     starting: '启动中',
     healthy: '检查通过',
     switching: '切换流量',
@@ -324,6 +327,7 @@ export const zh = {
     dispatching: '正在派发构建', waiting_runner: '等待构建运行器', artifact_ready: '镜像已就绪',
     queued: '在等前面的任务完成',
     building: '正在把代码打包成镜像',
+    staging: '正在将静态站点包分发到边缘节点',
     starting: '正在启动新版本',
     healthy: '新版本能正常响应了',
     switching: '正在把流量切到新版本',
@@ -357,6 +361,7 @@ export const zh = {
     webhook: 'Webhook',
     scale: '调整副本数',
     resume: '恢复服务',
+    static_upload: 'CLI 上传',
   } as Record<string, string>,
   hints: {
     grpc_edge_bypass: 'gRPC 流量不经过边缘代理：开启了预览保护、拦截模式 WAF 或脚本的域名会返回 EDGE_UNAVAILABLE；工具栏、统计、地域路由和响应缓存也不生效。',
@@ -2368,6 +2373,7 @@ export const zh = {
     memory: '内存',
     cpu: 'CPU',
     previews: '未删除的预览环境',
+    staticStorage: '静态站点存储',
     of: (used: string, limit: string) => `${used} / ${limit}`,
     platformDefault: '平台默认',
     cpuRequests: 'CPU 预留',
@@ -2442,6 +2448,7 @@ export const zh = {
     maxMemory: '内存上限（MiB）',
     maxCpu: 'CPU 上限（毫核，1000 = 1 核）',
     maxPreviews: '最多预览环境数',
+    maxStatic: '静态站点存储上限（MiB）',
     tabs: { system: '系统设置', general: '常规', notifications: '通知', backups: '备份存储', platform: '平台', https: 'HTTPS 证书', analytics: '分析服务' },
     terminal: '终端',
     terminalForMembers: '成员也可以使用终端',
@@ -2666,7 +2673,7 @@ export const zh = {
   "rows": "行",
   "notDatabase": "此服务不是数据库。"
 },
-  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "maintenance": "维护"},
+  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "staticStorage": "静态站点存储", "maintenance": "维护"},
   certificateRecords: {
     title: '证书记录', description: '统一查看访问域名、Preview、服务和对象存储的证书及申请状态。DNS Provider 和申请权限仍按平台与项目隔离。',
     search: '搜索', searchHint: '域名、项目、Provider 或签发者', scope: '归属', allScopes: '全部归属', platform: '平台', projects: '项目', unknownProject: '未关联项目', organization: '团队',

@@ -80,6 +80,14 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 var withoutCommand = map[string]bool{
 	// Raw chunked upload of a dump; terminals stage imports from a URL (database import-url).
 	"PUT /orgs/{org}/services/{service}/imports/{import}/content": true,
+	// Streaming tarball upload for `berth deploy --dir`.
+	"POST /orgs/{org}/services/{service}/static-upload": true,
+	// Static bundle storage backend settings (managed via web UI or `berth api`).
+	"GET /orgs/{org}/static-storage":    true,
+	"PUT /orgs/{org}/static-storage":    true,
+	"DELETE /orgs/{org}/static-storage": true,
+	"GET /platform/static-storage/":     true,
+	"PUT /platform/static-storage/":     true,
 	// Compatibility twin of /resume; `preview wake` is an alias of `preview resume`.
 	"POST /orgs/{org}/environments/{env}/wake": true,
 	// Public status page management is driven from the Uptime UI and REST API.

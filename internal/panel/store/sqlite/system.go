@@ -92,8 +92,8 @@ func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string
 		return fmt.Errorf("org key required: %w", core.ErrInvalid)
 	}
 	return s.d.atomic(ctx, func(t *DB) error {
-		if _, err := t.q.ExecContext(ctx, `INSERT INTO orgs(id, slug, name, created_at, max_services, max_memory_mb, max_cpu_milli, max_previews)
-			VALUES (?,?,?,?,?,?,?,?)`, o.ID, o.Slug, o.Name, ts(o.CreatedAt), o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews); err != nil {
+		if _, err := t.q.ExecContext(ctx, `INSERT INTO orgs(id, slug, name, created_at, max_services, max_memory_mb, max_cpu_milli, max_previews, max_static_mb)
+			VALUES (?,?,?,?,?,?,?,?,?)`, o.ID, o.Slug, o.Name, ts(o.CreatedAt), o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB); err != nil {
 			return mapErr(err, "org")
 		}
 		if _, err := t.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, created_at) VALUES (?,?,?,?)`,
@@ -112,12 +112,12 @@ func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string
 	})
 }
 
-const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.terminal_for_members`
+const orgCols = `o.id, o.slug, o.name, o.created_at, o.max_services, o.max_memory_mb, o.max_cpu_milli, o.max_previews, o.max_static_mb, o.terminal_for_members`
 
 func scanOrg(s scanner, extra ...any) (*core.Org, error) {
 	var o core.Org
 	var created int64
-	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.TerminalForMembers}, extra...)
+	dest := append([]any{&o.ID, &o.Slug, &o.Name, &created, &o.MaxServices, &o.MaxMemoryMB, &o.MaxCPUMilli, &o.MaxPreviews, &o.MaxStaticMB, &o.TerminalForMembers}, extra...)
 	if err := s.Scan(dest...); err != nil {
 		return nil, err
 	}
@@ -487,7 +487,7 @@ func (s *systemStore) QueuedDeployments(ctx context.Context, limit int) ([][2]st
 // ActiveDeployments lists deployments the orchestrator was in the middle of, across orgs, so
 // it can recover them after a restart.
 func (s *systemStore) ActiveDeployments(ctx context.Context) ([][2]string, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status IN ('dispatching','waiting_runner','building','artifact_ready','starting','healthy','switching') ORDER BY created_at, rowid`)
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, id FROM deployments WHERE status IN ('dispatching','waiting_runner','building','artifact_ready','staging','starting','healthy','switching') ORDER BY created_at, rowid`)
 	if err != nil {
 		return nil, err
 	}

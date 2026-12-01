@@ -27,7 +27,7 @@ import {
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Deployment, DeployEvent, DeployStatus, Environment, List, Service } from '@/lib/types'
-import { cn, shortId, shortSha } from '@/lib/utils'
+import { cn, fmtBytes, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError } from '@/components/shell'
 import { isFrozenError, isScale, statusKey } from '@/lib/release'
@@ -39,7 +39,7 @@ import { envLabel } from '@/components/preview'
 import { TerminalLog, deployDuration } from '@/components/deploy'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { IconInput } from '@/components/ui/input'
+import { IconInput, Radio } from '@/components/ui/input'
 import { toast } from '@/components/ui/feedback'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger, Tooltip } from '@/components/ui/menu'
 
@@ -49,11 +49,11 @@ export function useUserName(org: string) {
 }
 
 /** The API cancels only before traffic switches. */
-export const cancellable = (s: DeployStatus) => ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'starting'].includes(s)
+export const cancellable = (s: DeployStatus) => ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'staging', 'starting'].includes(s)
 
-/** Rolling back reuses the image of a deployment that once served. */
+/** Rolling back reuses the image or static bundle of a deployment that once served. */
 export const rollbackable = (d: Deployment, liveId?: string) =>
-  !isScale(d) && !!d.image && d.id !== liveId && (d.status === 'live' || d.status === 'superseded')
+  !isScale(d) && (!!d.image || !!d.static_bundle_id) && d.id !== liveId && (d.status === 'live' || d.status === 'superseded')
 
 /** The branch a deployment came from: the preview's branch, else the service's configured one. */
 export function branchFor(svc: Service, env?: Environment): string | undefined {
@@ -64,7 +64,7 @@ export function branchFor(svc: Service, env?: Environment): string | undefined {
 /** Status filter groups of the deployments list and the API statuses each one asks for. */
 export const STATUS_GROUPS = {
   all: [],
-  active: ['queued', 'dispatching', 'waiting_runner', 'artifact_ready', 'building', 'starting', 'healthy', 'switching'],
+  active: ['queued', 'dispatching', 'waiting_runner', 'artifact_ready', 'building', 'staging', 'starting', 'healthy', 'switching'],
   live: ['live'],
   failed: ['failed'],
   superseded: ['superseded', 'rolled_back'],
@@ -206,8 +206,8 @@ export function RedeployConfirm({
       body={
         <>
           <span className="flex flex-col gap-3">
-            <label className="flex items-center gap-2"><input type="radio" name="deploy-mode" checked={mode === 'rebuild'} onChange={() => setMode('rebuild')} />{t.remoteBuild.rebuild}</label>
-            <label className="flex items-center gap-2"><input type="radio" name="deploy-mode" checked={mode === 'redeploy'} onChange={() => setMode('redeploy')} />{t.remoteBuild.reuse}</label>
+            <label className="flex cursor-pointer items-center gap-2"><Radio name="deploy-mode" checked={mode === 'rebuild'} onChange={() => setMode('rebuild')} />{t.remoteBuild.rebuild}</label>
+            <label className="flex cursor-pointer items-center gap-2"><Radio name="deploy-mode" checked={mode === 'redeploy'} onChange={() => setMode('redeploy')} />{t.remoteBuild.reuse}</label>
             <span>{mode === 'redeploy' ? t.remoteBuild.reuseHint : m.rebuildsCommit ? t.remoteBuild.rebuildHint : t.deployments.redeployConfirmImage}</span>
           </span>
           {(dep.commit_message || dep.commit_sha) && (
@@ -230,6 +230,7 @@ export function RedeployConfirm({
 const stepIcon: Partial<Record<DeployStatus, LucideIcon>> = {
   queued: Dot3,
   building: Hammer,
+  staging: Package,
   starting: Play,
   healthy: HeartPulse,
   switching: Shuffle,
@@ -447,6 +448,14 @@ export function DeploymentRow({
             <span className="inline-flex min-w-0 items-center gap-1">
               <Package className="size-3 shrink-0" />
               <span className="truncate">{dep.image}</span>
+            </span>
+          ) : dep.static_bundle_id ? (
+            <span className="inline-flex shrink-0 items-center gap-1 font-desc">
+              <Package className="size-3 shrink-0" />
+              {dep.static_file_count ? t.staticSite.deployment.files(dep.static_file_count) : ''}
+              {dep.static_file_count && dep.static_bundle_size ? ' · ' : ''}
+              {dep.static_bundle_size ? fmtBytes(dep.static_bundle_size) : ''}
+              {dep.static_storage_backend ? ` · ${t.staticSite.deployment.backendNames[dep.static_storage_backend]}` : ''}
             </span>
           ) : null}
           <span className="shrink-0 font-desc">{t.trigger[dep.trigger] ?? dep.trigger}</span>

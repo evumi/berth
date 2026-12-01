@@ -169,6 +169,13 @@ func (m *Manager) PatchBucketSettings(ctx context.Context, org, project, env, id
 	}
 	in := b.BucketSettings
 	if public != nil {
+		if *public && !b.Public {
+			if bound, err := m.isStaticBoundBucket(ctx, os, org, p.ID, b.Name); err != nil {
+				return nil, err
+			} else if bound {
+				return nil, conflict("Cannot make bucket public while static site bundles are bound to it.")
+			}
+		}
 		in.Public = *public
 	}
 	if cors != nil {

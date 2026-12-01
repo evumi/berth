@@ -245,6 +245,13 @@ type Deps struct {
 	// LogLimit is the json-file log cap of new containers (nodecleanup.LogMaxBytes). nil or 0:
 	// the agent's default.
 	LogLimit func(context.Context) int64
+
+	// Static site collaborators (zero-container static deployments). Optional for non-static tests.
+	StaticStore    StaticStore
+	StaticTransfer StaticTransfer
+	StaticIngress  StaticIngress
+	StaticQuota    StaticQuota
+	StaticCaps     StaticCaps
 }
 
 // logMaxBytes is the log cap new containers start with; 0 leaves it to the agent.
@@ -269,6 +276,11 @@ type Orchestrator struct {
 	reg             ImageRegistry
 	remote          RemoteBuilder
 	logCap          func(context.Context) int64
+	staticStore     StaticStore
+	staticTransfer  StaticTransfer
+	staticIngress   StaticIngress
+	staticQuota     StaticQuota
+	staticCaps      StaticCaps
 	externalTLSDeps externalTLSDeps
 	log             *slog.Logger
 	hub             *hub
@@ -339,7 +351,9 @@ func New(cfg Config, d Deps) (*Orchestrator, error) {
 	}
 	return &Orchestrator{
 		cfg: cfg, store: d.Store, agents: d.Agents, placer: d.Placer, router: d.Router,
-		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, logCap: d.LogLimit, hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
+		secrets: d.Secrets, git: d.GitTokens, reg: d.Registry, remote: d.Remote, logCap: d.LogLimit,
+		staticStore: d.StaticStore, staticTransfer: d.StaticTransfer, staticIngress: d.StaticIngress, staticQuota: d.StaticQuota, staticCaps: d.StaticCaps,
+		hooks: d.Hooks, log: cfg.Log, hub: newHub(), journal: j,
 		offline: map[string]*time.Timer{},
 		kick:    make(chan struct{}, 1), active: map[string]*activeRun{}, held: map[string]int{},
 		bcast: make(chan struct{}), inflight: map[string]bool{}, cleanup: map[string][]cleanupItem{}, flushLocks: map[string]*sync.Mutex{}, loaded: make(chan struct{}), waiting: map[string]bool{},
@@ -477,8 +491,13 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 			o.cancelQueued(ctx, old, newest.ID)
 		}
 		if noWorker && newest.BuildExecutor != core.BuildExecutorActions {
-			o.noteWaiting(ctx, newest)
-			continue
+			// Static sites run with zero containers: allow ingress-only clusters (no worker)
+			// as long as an online static_edge ingress node is available (and a builder node
+			// with NeedWorker: false when a Git build is needed).
+			if !o.canRunStaticWithoutWorker(ctx, newest) {
+				o.noteWaiting(ctx, newest)
+				continue
+			}
 		}
 		o.mu.Lock()
 		busy := o.active[k] != nil || o.heldLocked(newest.ServiceID, newest.EnvironmentID)

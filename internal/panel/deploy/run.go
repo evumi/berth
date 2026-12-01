@@ -204,7 +204,7 @@ func (r *run) to(ctx context.Context, next core.DeployStatus, msg string) error 
 	r.logStatus(ctx, next, msg)
 	r.o.hub.publish(r.dep.OrgID, r.dep.ID, core.DeployUpdate{Status: next})
 	r.event(ctx, next, msg)
-	if (next == core.DeployBuilding || next == core.DeployStarting) && !r.progressed {
+	if (next == core.DeployBuilding || next == core.DeployStarting || next == core.DeployStaging) && !r.progressed {
 		r.progressed = true
 		r.progress(next)
 	}
@@ -267,6 +267,9 @@ func (r *run) execute(ctx context.Context) error {
 		if err := r.o.hooks.Admission(ctx, r.os, r.dep, svc, env); err != nil {
 			return err
 		}
+	}
+	if svc.Kind == core.ServiceKindStatic {
+		return r.executeStatic(ctx)
 	}
 	if r.ext, err = r.loadExternal(ctx); err != nil {
 		return err

@@ -105,6 +105,8 @@ export const qk = {
   updates: ['updates'] as const,
   nodeCleanup: ['platform', 'node-cleanup'] as const,
   systemStorage: ['platform', 'storage'] as const,
+  platformStaticStorage: ['platform', 'static-storage'] as const,
+  orgStaticStorage: (org: string) => ['org', org, 'static-storage'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
@@ -327,6 +329,16 @@ export const q = {
     queryFn: () => api.systemStorage(),
     staleTime: 30_000,
     refetchOnWindowFocus: false,
+  }),
+  platformStaticStorage: () => queryOptions({
+    queryKey: qk.platformStaticStorage,
+    queryFn: () => api.platformStaticStorage(),
+    retry: false,
+  }),
+  orgStaticStorage: (org: string) => queryOptions({
+    queryKey: qk.orgStaticStorage(org),
+    queryFn: () => api.orgStaticStorage(org),
+    retry: false,
   }),
   panelDomain: () =>
     queryOptions({

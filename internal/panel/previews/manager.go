@@ -220,7 +220,7 @@ func Hostname(serviceSlug, envName, orgSlug, baseDomain, publicIP string) string
 // ensureDomain gives a public service with a port its generated hostname in env. Reports
 // whether a domain was created.
 func (m *Manager) ensureDomain(ctx context.Context, os store.OrgStore, org *core.Org, svc *core.Service, env *core.Environment) (bool, error) {
-	if !svc.Public || svc.Port == 0 {
+	if !svc.Public || (svc.Port == 0 && svc.Kind != core.ServiceKindStatic) {
 		return false, nil
 	}
 	ds, err := os.Domains(ctx, svc.ID, env.ID)

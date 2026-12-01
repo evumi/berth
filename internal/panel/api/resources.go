@@ -22,10 +22,11 @@ type quotaLimits struct {
 	MaxMemoryMB int `json:"max_memory_mb"`
 	MaxCPUMilli int `json:"max_cpu_milli"`
 	MaxPreviews int `json:"max_previews"`
+	MaxStaticMB int `json:"max_static_mb"`
 }
 
 func limitsView(o core.Org) quotaLimits {
-	return quotaLimits{o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews}
+	return quotaLimits{o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB}
 }
 
 // Only hardware and the planning budget cross the tenant boundary. Other orgs' allocations

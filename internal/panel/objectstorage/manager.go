@@ -496,6 +496,9 @@ func (m *Manager) Disable(ctx context.Context, org, project, env string) (*View,
 	if d.Migration != nil {
 		return nil, conflict("A migration of this storage is running. Cancel it before disabling storage.")
 	}
+	if err := m.checkStaticNotBound(ctx, os, org, project); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	for key, cancel := range m.cancels {
 		if strings.HasPrefix(key, org+"/"+project+"/") {

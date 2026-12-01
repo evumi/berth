@@ -149,6 +149,12 @@ func (s *server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, conflict("services of other projects use a database this project shares; unlink them first"))
 		return
 	}
+	if s.d.StaticStore != nil {
+		if err := s.d.StaticStore.CheckProjectNotBound(ctx, os.OrgID(), p.ID); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
 	// Repositories whose Berth webhooks may go with the project (released once no other
 	// service of the org uses them).
 	var repos []core.RepoRef

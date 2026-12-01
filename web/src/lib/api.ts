@@ -12,6 +12,8 @@ import type {
   StorageCleanupView,
   StorageVolumeResult,
   SystemStorage,
+  StaticStorageConfigView,
+  StaticStorageConfigInput,
   RegistryCredential, RegistryCredentialInput, RegistryCheck, OrgVariable, OrgVariableInput, OrgVariableTarget, OrgVariableWrite, InheritedVariable, ProductionState, BuildIntegration, DatabaseCatalog, DatabaseStorage,
   AccountPolicy, MailSettings, AccountSecurity, PlatformUser, SignInResult, TotpEnrollment, PasskeyItem, PlatformSso, SignInMethods, SsoProviderId, SsoProviderInput, SsoProviderView, WebAuthnFlow, CliApproval, CliAuthView, CliGrant, MailSettingsInput, Invitation, AccountLink, InvitationInfo,
   MachineToken, MachineTokenCreateInput, MachineTokenCreated,
@@ -553,8 +555,12 @@ export const api = {
   quota: (org: string) => request<OrgQuota>(`${o(org)}/quota`),
   updateOrg: (
     org: string,
-    body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'terminal_for_members'>>,
+    body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb' | 'terminal_for_members'>>,
   ) => request<Org>(o(org), { method: 'PATCH', body }),
+  orgStaticStorage: (org: string) => request<StaticStorageConfigView>(`${o(org)}/static-storage`),
+  putOrgStaticStorage: (org: string, body: StaticStorageConfigInput) =>
+    request<StaticStorageConfigView>(`${o(org)}/static-storage`, { method: 'PUT', body }),
+  deleteOrgStaticStorage: (org: string) => request<void>(`${o(org)}/static-storage`, { method: 'DELETE' }),
   members: (org: string) => list<Member>(`${o(org)}/members`),
   updateMember: (org: string, user: string, role: Role) =>
     request<Member>(`${o(org)}/members/${id(user)}`, { method: 'PATCH', body: { role } }),
@@ -935,6 +941,9 @@ export const api = {
   previewStorageVolume: (node: string, name: string) => request<StorageVolumeResult>(`/platform/storage/nodes/${id(node)}/volumes/${id(name)}/preview`, { method: 'POST', body: {} }),
   deleteStorageVolume: (node: string, name: string, confirm: string) => request<StorageVolumeResult>(`/platform/storage/nodes/${id(node)}/volumes/${id(name)}`, { method: 'DELETE', body: { confirm } }),
   panelDomain: () => request<PanelDomainState>('/platform/panel-domain'),
+  platformStaticStorage: () => request<StaticStorageConfigView>('/platform/static-storage'),
+  putPlatformStaticStorage: (body: StaticStorageConfigInput) =>
+    request<StaticStorageConfigView>('/platform/static-storage', { method: 'PUT', body }),
   putPanelDomain: (body: PanelDomainInput) => request<PanelDomainState>('/platform/panel-domain', { method: 'PUT', body }),
   deletePanelDomain: () => request<void>('/platform/panel-domain', { method: 'DELETE' }),
   switchPanelDomain: () => request<PanelDomainState>('/platform/panel-domain/switch', { method: 'POST' }),

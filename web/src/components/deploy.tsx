@@ -90,8 +90,11 @@ export function DeployProgress({
   const status = deployment.status
   // A held release sits on its first step; that step reads as what it waits for.
   const label = (s: DeployStatus) => (s === 'queued' && status === 'queued' && deployment.awaiting_approval ? t.status.awaiting_approval : t.status[s])
-  const pipeline = deployment.status === 'dispatching' || deployment.status === 'waiting_runner' || deployment.status === 'artifact_ready' || events.some(e => e.status === 'dispatching' || e.status === 'waiting_runner' || e.status === 'artifact_ready')
-    ? ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'starting', 'healthy', 'switching', 'live'] as readonly DeployStatus[] : PIPELINE
+  const isStatic = !!deployment.static_bundle_id || deployment.status === 'staging' || events.some((e) => e.status === 'staging')
+  const pipeline = isStatic
+    ? (['queued', 'building', 'staging', 'switching', 'live'] as readonly DeployStatus[])
+    : deployment.status === 'dispatching' || deployment.status === 'waiting_runner' || deployment.status === 'artifact_ready' || events.some(e => e.status === 'dispatching' || e.status === 'waiting_runner' || e.status === 'artifact_ready')
+      ? ['queued', 'dispatching', 'waiting_runner', 'building', 'artifact_ready', 'starting', 'healthy', 'switching', 'live'] as readonly DeployStatus[] : PIPELINE
   const failed = status === 'failed' || status === 'cancelled'
   // Where did it stop? The last pipeline step reached before failing.
   const reached = React.useMemo(() => {

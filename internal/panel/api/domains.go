@@ -41,7 +41,7 @@ func (s *server) generatedHostname(ctx context.Context, os store.OrgStore, svc *
 // runs on every deployment request, so services made public later and new preview
 // environments get one too. Reports whether a domain was created.
 func (s *server) ensureGeneratedDomain(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (bool, error) {
-	if !svc.Public || svc.Port == 0 {
+	if !svc.Public || (svc.Port == 0 && svc.Kind != core.ServiceKindStatic) {
 		return false, nil
 	}
 	if has, err := hasGenerated(ctx, os, svc.ID, env.ID); err != nil || has {

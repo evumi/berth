@@ -104,8 +104,12 @@ type Server struct {
 	volumes      map[string]*volumeTransfer
 	volumeReauth time.Duration // volumeReauthInterval; 0 re-verifies every chunk (tests)
 	volumeStall  time.Duration // 0: volumeStallLimit (tests shorten it)
-	importMu     sync.Mutex
-	imports      map[string]*importOffer // database dumps offered to FetchImport
+	importMu             sync.Mutex
+	imports              map[string]*importOffer // database dumps offered to FetchImport
+	staticMu             sync.Mutex
+	staticUploads        map[string]*staticUploadOffer
+	staticFetches        map[string]*staticFetchOffer
+	staticBundleResolver StaticBundleResolver
 }
 
 var _ core.NodeAdmin = (*Server)(nil)
@@ -481,7 +485,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		isolation:             hello.GetIsolation(),
 		isolationErr:          hello.GetIsolationError(),
-		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), StaticEdge: hello.GetStaticEdge(), StaticBuild: hello.GetStaticBuild(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			ContainerHealthcheck:  hello.GetContainerHealthcheck(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),

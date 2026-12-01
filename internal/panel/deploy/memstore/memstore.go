@@ -111,6 +111,8 @@ type Store struct {
 	regCreds         map[string]*regCred          // registry credentials
 	rl               *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
 	otelDests        map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
+	staticBundles    map[string]*core.StaticBundle
+	staticStorage    map[string]*core.StaticStorageConfig
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
@@ -155,6 +157,13 @@ func cpService(sv *core.Service) *core.Service {
 	c.DeploymentRegions = append([]string{}, sv.DeploymentRegions...)
 	if sv.Autoscale != nil {
 		c.Autoscale = cp(sv.Autoscale)
+	}
+	if sv.Static != nil {
+		sc := *sv.Static
+		sc.BuildCommand = append([]string(nil), sv.Static.BuildCommand...)
+		sc.Redirects = append([]core.StaticRedirect(nil), sv.Static.Redirects...)
+		sc.Headers = append([]core.StaticHeader(nil), sv.Static.Headers...)
+		c.Static = &sc
 	}
 	return &c
 }
@@ -611,7 +620,7 @@ func (y *system) ActiveDeployments(ctx context.Context) ([][2]string, error) {
 	var out [][2]string
 	for _, d := range s.deployments {
 		switch d.Status {
-		case core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
+		case core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStaging, core.DeployStarting, core.DeployHealthy, core.DeploySwitching:
 			out = append(out, [2]string{d.OrgID, d.ID})
 		}
 	}
@@ -768,7 +777,7 @@ func (o *orgStore) UpdateQuotas(ctx context.Context, org *core.Org) error {
 	if !ok {
 		return notFound("org", o.org)
 	}
-	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews
+	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews, x.MaxStaticMB = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews, org.MaxStaticMB
 	x.Name, x.TerminalForMembers = org.Name, org.TerminalForMembers
 	return nil
 }
@@ -784,6 +793,7 @@ func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 			*dst = *v
 		}
 	}
+	set(&x.MaxStaticMB, u.MaxStaticMB)
 	if u.Name != nil {
 		x.Name = *u.Name
 	}

@@ -10,7 +10,7 @@ import { registryPullFailure } from '@/lib/registry-check'
 import { isScale, statusKey } from '@/lib/release'
 import { useReleaseText } from '@/i18n/release'
 import { ApprovalsPanel } from '@/components/release'
-import { cn, shortSha } from '@/lib/utils'
+import { cn, fmtBytes, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
@@ -125,7 +125,7 @@ function Detail({ back }: { back: React.ReactNode }) {
   const domains = useQuery({ ...q.domains(org, svc.id, dep.environment_id), enabled: isLive && !db })
   const hosts = (domains.data?.items ?? []).map((d) => d.hostname)
   const { log, conn, active } = useDeploymentStream(org, dep)
-  const skipBuild = svc.source.type !== 'git'
+  const skipBuild = svc.source.type !== 'git' || dep.trigger === 'static_upload' || dep.trigger === 'rollback'
   // Every deployment has a log (build output for git, then pull, start-up output and the route
   // switch for every source), and for a failure it holds the crash output, so it is the default.
   const [view, setView] = React.useState<'log' | 'events'>('log')
@@ -263,6 +263,31 @@ function Detail({ back }: { back: React.ReactNode }) {
             <MetaItem label={t.deployments.duration}>
               <span className="font-desc tabular-nums">{duration ?? '—'}</span>
             </MetaItem>
+            {dep.static_bundle_id && (
+              <>
+                <MetaItem label={t.staticSite.deployment.bundle}>
+                  <span className="font-desc tabular-nums">
+                    {dep.static_file_count != null ? t.staticSite.deployment.files(dep.static_file_count) : '—'}
+                    {dep.static_bundle_size ? ` · ${fmtBytes(dep.static_bundle_size)}` : ''}
+                  </span>
+                </MetaItem>
+                {dep.static_storage_backend && (
+                  <MetaItem label={t.staticSite.deployment.backend}>
+                    <Badge tone="neutral">{t.staticSite.deployment.backendNames[dep.static_storage_backend]}</Badge>
+                  </MetaItem>
+                )}
+                {dep.static_bundle_sha256 && (
+                  <MetaItem label={t.staticSite.deployment.sha256}>
+                    <span className="flex min-w-0 items-center gap-1">
+                      <span className="truncate font-mono text-sm" title={dep.static_bundle_sha256}>
+                        {dep.static_bundle_sha256.slice(0, 12)}
+                      </span>
+                      <CopyButton value={dep.static_bundle_sha256} className="-my-1 shrink-0" />
+                    </span>
+                  </MetaItem>
+                )}
+              </>
+            )}
             {isLive && !db && (
               <MetaItem label={t.deployments.domainsServed} className="col-span-2 sm:col-span-3 lg:col-span-4">
                 {hosts.length ? (

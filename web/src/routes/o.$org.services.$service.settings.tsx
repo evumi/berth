@@ -27,6 +27,7 @@ import { ServiceDeleteImpact } from '@/components/delete-impact'
 import { ServicePauseCard } from '@/components/service-pause'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindSettings, kindFields, kindPatch } from '@/components/service-kind'
+import { StaticSiteFields, defaultStaticForm, toStaticConfigInput } from '@/components/static-site-fields'
 import { Button } from '@/components/ui/button'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
@@ -64,6 +65,7 @@ const FIELD_TAB: Record<keyof FormValues, ServiceSettingsTab> = {
   canaryPercent: 'deploy',
   healthPath: 'deploy',
   kindFields: 'deploy',
+  staticConfig: 'deploy',
   port: 'networking',
   public: 'networking',
   replicas: 'resources',
@@ -91,6 +93,7 @@ function toValues(s: Service) {
     canaryPercent: String(s.canary_percent ?? 10),
     healthPath: s.health.path ?? '',
     kindFields: kindFields(s),
+    staticConfig: defaultStaticForm(s.static),
     cpu: String(s.resources.cpu_milli / 1000),
     cpuRequest: String(s.resources.cpu_request_milli || 0),
     memoryMb: String(s.resources.memory_mb),
@@ -164,11 +167,12 @@ function SettingsTab() {
 
   const save = useMutation({
     mutationFn: (v: FormValues) => {
-      const stateful = effectiveStateful(svc, v)
-      const overlapChanged = overlapApplies(svc) && v.volumeOverlap !== !!svc.volume_overlap
-      const statefulChanged = stateful !== svc.stateful
+      const isStaticNext = v.kindFields.kind === 'static'
+      const stateful = isStaticNext ? false : effectiveStateful(svc, v)
+      const overlapChanged = !isStaticNext && overlapApplies(svc) && v.volumeOverlap !== !!svc.volume_overlap
+      const statefulChanged = !isStaticNext && stateful !== svc.stateful
       const clustered = isReplicableDatabase(svc)
-      const replicas = clustered ? Math.min(5, Math.max(minReplicas, Math.trunc(Number(v.replicas) || 1))) : stateful ? 1 : Math.max(1, Number(v.replicas) || 1)
+      const replicas = isStaticNext ? 1 : clustered ? Math.min(5, Math.max(minReplicas, Math.trunc(Number(v.replicas) || 1))) : stateful ? 1 : Math.max(1, Number(v.replicas) || 1)
       const strategy: Strategy = clustered ? 'rolling' : stateful ? 'recreate' : v.strategy === 'recreate' && v.volumeOverlap ? 'bluegreen' : v.strategy
       return api.updateService(org, svc.id, {
         source:
@@ -181,15 +185,16 @@ function SettingsTab() {
                 ? { ...svc.source, database_pool_mode: v.databasePoolMode }
                 : svc.source,
         ...kindPatch(svc, v.kindFields, { port: Math.max(0, Number(v.port) || 0), public: v.public, healthPath: v.healthPath.trim() }),
+        ...(isStaticNext ? { static: toStaticConfigInput(v.staticConfig, svc.static) } : {}),
         // Statefulness, replicas and strategy go out only when the user changed them (or the
         // overlap switch), so an unrelated save never rewrites how the service deploys.
         ...(statefulChanged || overlapChanged ? { stateful } : {}),
-        ...(statefulChanged || replicas !== svc.replicas ? { replicas } : {}),
-        ...(statefulChanged || overlapChanged || strategy !== svc.strategy ? { strategy } : {}),
-        canary_percent: v.strategy === 'canary' ? Number(v.canaryPercent) || 10 : undefined,
-        resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 },
+        ...(!isStaticNext && (statefulChanged || replicas !== svc.replicas) ? { replicas } : {}),
+        ...(!isStaticNext && (statefulChanged || overlapChanged || strategy !== svc.strategy) ? { strategy } : {}),
+        canary_percent: !isStaticNext && v.strategy === 'canary' ? Number(v.canaryPercent) || 10 : undefined,
+        ...(!isStaticNext ? { resources: { cpu_request_milli: Math.round(Number(v.cpuRequest) || 0), cpu_milli: Math.round((Number(v.cpu) || 1) * 1000), memory_mb: Number(v.memoryMb) || 512 } } : {}),
         // Only a changed argv goes out, so an untouched command is never rewritten.
-        command: svc.source.type === 'database' ? undefined : commandPatch(svc.command, v.command),
+        command: svc.source.type === 'database' || isStaticNext ? undefined : commandPatch(svc.command, v.command),
         ...(overlapChanged ? { volume_overlap: v.volumeOverlap } : {}),
       })
     },
@@ -197,6 +202,10 @@ function SettingsTab() {
       qc.setQueryData(qk.service(org, svc.id), s)
       void qc.invalidateQueries({ queryKey: qk.check(org, svc.id) })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+      if (s.kind === 'static' && s.static?.storage_backend === 'internal_s3') {
+        void qc.invalidateQueries({ queryKey: ['org', org, 'project', svc.project_id, 'storage'] })
+        void qc.invalidateQueries({ queryKey: qk.capabilities(org, svc.project_id) })
+      }
       form.reset(toValues(s))
       toast(t.settings.saveOk)
     },
@@ -215,6 +224,7 @@ function SettingsTab() {
   const clustered = isReplicableDatabase(svc)
   const isWorker = svc.source.type === 'worker'
   const background = v.kindFields.kind === 'background'
+  const isStatic = v.kindFields.kind === 'static'
   // Workers deploy like any service; one created before they ran volume-free may drop its unused volume.
   const unusedWorkerVolume = isWorker && svc.stateful && !!svc.volumes?.length
   const dropVolume = useMutation({
@@ -370,7 +380,14 @@ function SettingsTab() {
             <div className="grid gap-5 sm:grid-cols-2">
               {svc.source.type === 'git' ? (
                 <>
-                  <div className="sm:col-span-2">{text('repoUrl', t.wizard.repoUrl, undefined, (x) => (!RE.repoUrl.test(x.trim()) ? t.wizard.repoUrlInvalid : undefined))}</div>
+                  <div className="sm:col-span-2">
+                    {text(
+                      'repoUrl',
+                      t.wizard.repoUrl,
+                      isStatic ? t.staticSite.noRepoNote : undefined,
+                      (x) => (isStatic && !x.trim() ? undefined : !RE.repoUrl.test(x.trim()) ? t.wizard.repoUrlInvalid : undefined),
+                    )}
+                  </div>
                   {text('branch', t.wizard.branch)}
                   {text('subdir', t.wizard.subdir, t.wizard.subdirHint)}
                   {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint)}
@@ -378,8 +395,8 @@ function SettingsTab() {
               ) : svc.source.type === 'image' ? (
                 <>
                   <div className="sm:col-span-2">{text('image', t.wizard.image, undefined, (x) => (!RE.image.test(x.trim()) ? t.wizard.imageInvalid : undefined))}</div>
-                  <form.Field name="registryCredential">{(f) => <Field label={t.remoteBuild.credential}>
-                    <NativeSelect aria-label={t.remoteBuild.credential} disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
+                  <form.Field name="registryCredential">{(f) => <Field label={t.remoteBuild.credential} htmlFor="s-registry-credential">
+                    <NativeSelect id="s-registry-credential" aria-label={t.remoteBuild.credential} disabled={!can(role, 'owner') || credentials.isError} value={f.state.value} onChange={(e) => f.handleChange(e.target.value)}>
                       <option value="">{t.remoteBuild.none}</option>
                       {f.state.value && !credentials.data?.items.some(c => c.id === f.state.value) && <option value={f.state.value}>{f.state.value}</option>}
                       {credentials.data?.items.map(c => <option key={c.id} value={c.id}>{c.name} · {c.server}</option>)}
@@ -397,15 +414,19 @@ function SettingsTab() {
                   </Field>
                 )}</form.Field>
               )}
-              {isDb ? <p className="sm:col-span-2 font-desc text-sm text-description">{t.db.managedStartup}</p> : <div className="sm:col-span-2">
-                <form.Field name="command">
-                  {(f) => (
-                    <Field label={t.wizard.command} hint={t.wizard.commandHint}>
-                      <CommandEditor id="s-command" disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
-                    </Field>
-                  )}
-                </form.Field>
-              </div>}
+              {isDb ? (
+                <p className="sm:col-span-2 font-desc text-sm text-description">{t.db.managedStartup}</p>
+              ) : isStatic ? null : (
+                <div className="sm:col-span-2">
+                  <form.Field name="command">
+                    {(f) => (
+                      <Field label={t.wizard.command} hint={t.wizard.commandHint}>
+                        <CommandEditor id="s-command" disabled={!canWrite || isWorker} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                      </Field>
+                    )}
+                  </form.Field>
+                </div>
+              )}
             </div>
           </SettingsCard>
         ))}
@@ -416,41 +437,45 @@ function SettingsTab() {
         {sectionForm('deploy', (
           <SettingsCard icon={<Rocket />} title={t.settings.deployCard} description={t.settings.deployCardHint}>
             <div className="flex flex-col gap-6">
-              <div>
-                <div className="mb-1.5 text-base font-medium text-title">{t.wizard.strategy}</div>
-                <form.Field name="strategy">
-                  {(f) => (
-                    <div role="radiogroup" aria-label={t.wizard.strategy} className="grid gap-2 sm:grid-cols-2">
-                      {STRATEGIES.map((s) => {
-                        const active = (clustered ? 'rolling' : stateful ? 'recreate' : f.state.value) === s
-                        return (
-                          <button
-                            key={s}
-                            type="button"
-                            role="radio"
-                            aria-checked={active}
-                            disabled={!canWrite || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
-                            onClick={() => f.handleChange(s)}
-                            className={cn(
-                              'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
-                              active && 'border-primary bg-fill-weak hover:border-primary',
-                            )}
-                          >
-                            <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
-                              {active && <span className="size-2 rounded-full bg-primary" />}
-                            </span>
-                            <span>
-                              <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
-                              <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
-                            </span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  )}
-                </form.Field>
-              </div>
-              {v.strategy === 'canary' && !stateful && <div className="sm:w-1/2">{num('canaryPercent', t.wizard.canaryPercent)}</div>}
+              {!isStatic && (
+                <>
+                  <div>
+                    <div className="mb-1.5 text-base font-medium text-title">{t.wizard.strategy}</div>
+                    <form.Field name="strategy">
+                      {(f) => (
+                        <div role="radiogroup" aria-label={t.wizard.strategy} className="grid gap-2 sm:grid-cols-2">
+                          {STRATEGIES.map((s) => {
+                            const active = (clustered ? 'rolling' : stateful ? 'recreate' : f.state.value) === s
+                            return (
+                              <button
+                                key={s}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                disabled={!canWrite || (clustered ? s !== 'rolling' : stateful && s !== 'recreate')}
+                                onClick={() => f.handleChange(s)}
+                                className={cn(
+                                  'flex items-start gap-2.5 rounded-lg border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-surface-medium',
+                                  active && 'border-primary bg-fill-weak hover:border-primary',
+                                )}
+                              >
+                                <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
+                                  {active && <span className="size-2 rounded-full bg-primary" />}
+                                </span>
+                                <span>
+                                  <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
+                                  <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </form.Field>
+                  </div>
+                  {v.strategy === 'canary' && !stateful && <div className="sm:w-1/2">{num('canaryPercent', t.wizard.canaryPercent)}</div>}
+                </>
+              )}
               {isDb || isWorker ? (
                 text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)
               ) : (
@@ -462,6 +487,21 @@ function SettingsTab() {
                       onChange={(x) => f.handleChange(x)}
                       disabled={!canWrite}
                       healthPath={text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint)}
+                    />
+                  )}
+                </form.Field>
+              )}
+              {isStatic && (
+                <form.Field name="staticConfig">
+                  {(f) => (
+                    <StaticSiteFields
+                      org={org}
+                      projectId={svc.project_id}
+                      value={f.state.value}
+                      onChange={(sc) => f.handleChange(sc)}
+                      disabled={!canWrite}
+                      showBuildFields={!!v.repoUrl.trim() || !!svc.source.github_repo_id || !!svc.source.git_repo_id}
+                      idPrefix="settings-static"
                     />
                   )}
                 </form.Field>
@@ -479,6 +519,8 @@ function SettingsTab() {
             <div className="flex flex-col gap-6">
               {background ? (
                 <p className="font-desc text-sm text-description">{t.serviceKind.backgroundNote}</p>
+              ) : isStatic ? (
+                toggleList(['public'])
               ) : (
                 <>
                   <div className="grid gap-5 sm:grid-cols-2">{num('port', t.wizard.port, t.wizard.portHint, isWorker)}</div>
@@ -489,52 +531,62 @@ function SettingsTab() {
           </SettingsCard>
         ))}
         {!isDb && linkRow('/o/$org/services/$service/domains', <Globe />, t.settings.domainsLink, t.settings.domainsOpen)}
-        {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
-        {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
+        {tabMounted('networking') && svc.public && (svc.port > 0 || svc.kind === 'static') && !isDb && <ServiceEdgeCacheSettings org={org} service={svc.id} />}
+        {tabMounted('networking') && svc.public && (svc.port > 0 || svc.kind === 'static') && !isDb && <ServiceAnalyticsSettings org={org} service={svc.id} />}
         {tabMounted('networking') && svc.public && svc.port > 0 && !isDb && !svc.stateful && !svc.volumes?.length && <ServiceGeoSettings org={org} service={svc.id} />}
       </ServiceSettingsPanel>
 
       <ServiceSettingsPanel tab="resources" current={tab}>
-        {sectionForm('resources', (
-          <SettingsCard description={t.settings.resourcesCardHint}>
-            <div className="flex flex-col gap-6">
-              {unusedWorkerVolume && (
-                <Callout
-                  tone="info"
-                  title={w.unusedVolumeTitle}
-                  action={canWrite ? <Button type="button" size="sm" loading={dropVolume.isPending} onClick={() => dropVolume.mutate()}>{w.dropVolume}</Button> : undefined}
-                >
-                  {w.unusedVolumeBody}
-                </Callout>
-              )}
-              <div className="grid gap-5 sm:grid-cols-2">
-                <div className="sm:col-span-2">
-                  <ServiceReplicas
-                    org={org}
-                    svc={svc}
-                    canWrite={canWrite}
-                    production={env.kind === 'production'}
-                    envId={env.id}
-                    entered={v.replicas}
-                    fixedInput={num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
-                  />
-                </div>
-                {num('cpu', t.wizard.cpu)}
-                {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
-                {num('memoryMb', t.wizard.memory)}
-              </div>
-              {stateToggles.length > 0 && toggleList(stateToggles)}
-              {overlapApplies(svc) && v.volumeOverlap && (
-                <Callout tone="warn" title={t.settings.volumeOverlapWarnTitle}>
-                  {t.settings.volumeOverlapWarn}
-                </Callout>
-              )}
-            </div>
+        {isStatic ? (
+          <SettingsCard description={t.staticSite.sectionHint}>
+            <Callout tone="info" title={t.staticSite.zeroContainerTitle}>
+              {t.staticSite.zeroContainerBody}
+            </Callout>
           </SettingsCard>
-        ))}
-        {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
-        {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
-        {tabMounted('resources') && me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+        ) : (
+          <>
+            {sectionForm('resources', (
+              <SettingsCard description={t.settings.resourcesCardHint}>
+                <div className="flex flex-col gap-6">
+                  {unusedWorkerVolume && (
+                    <Callout
+                      tone="info"
+                      title={w.unusedVolumeTitle}
+                      action={canWrite ? <Button type="button" size="sm" loading={dropVolume.isPending} onClick={() => dropVolume.mutate()}>{w.dropVolume}</Button> : undefined}
+                    >
+                      {w.unusedVolumeBody}
+                    </Callout>
+                  )}
+                  <div className="grid gap-5 sm:grid-cols-2">
+                    <div className="sm:col-span-2">
+                      <ServiceReplicas
+                        org={org}
+                        svc={svc}
+                        canWrite={canWrite}
+                        production={env.kind === 'production'}
+                        envId={env.id}
+                        entered={v.replicas}
+                        fixedInput={num('replicas', t.wizard.replicasLabel, replicasHint, stateful && !clustered)}
+                      />
+                    </div>
+                    {num('cpu', t.wizard.cpu)}
+                    {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint)}
+                    {num('memoryMb', t.wizard.memory)}
+                  </div>
+                  {stateToggles.length > 0 && toggleList(stateToggles)}
+                  {overlapApplies(svc) && v.volumeOverlap && (
+                    <Callout tone="warn" title={t.settings.volumeOverlapWarnTitle}>
+                      {t.settings.volumeOverlapWarn}
+                    </Callout>
+                  )}
+                </div>
+              </SettingsCard>
+            ))}
+            {tabMounted('resources') && svc.source.type !== 'database' && svc.source.type !== 'worker' && <DuckDBCard org={org} svc={svc} canWrite={canWrite} />}
+            {tabMounted('resources') && <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />}
+            {tabMounted('resources') && me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
+          </>
+        )}
       </ServiceSettingsPanel>
 
       {showOtel && (

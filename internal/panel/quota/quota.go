@@ -24,7 +24,7 @@ import (
 )
 
 // Builtin are the platform defaults used when neither the org nor the panel sets a limit.
-var Builtin = core.Org{MaxServices: 50, MaxMemoryMB: 32768, MaxCPUMilli: 32000, MaxPreviews: 10}
+var Builtin = core.Org{MaxServices: 50, MaxMemoryMB: 32768, MaxCPUMilli: 32000, MaxPreviews: 10, MaxStaticMB: core.DefaultMaxStaticMB}
 
 // Error is a quota violation with a message that is safe to show. It wraps
 // core.ErrQuotaExceeded.
@@ -117,6 +117,7 @@ func (c Checker) Limits(o *core.Org) core.Org {
 		MaxMemoryMB: pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
 		MaxCPUMilli: pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
 		MaxPreviews: pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
+		MaxStaticMB: pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
 	}
 }
 
@@ -147,11 +148,12 @@ func (c Checker) Resolve(ctx context.Context, o *core.Org) (core.Org, error) {
 
 // Usage is an org's configured footprint.
 type Usage struct {
-	Services        int `json:"services"`
-	MemoryMB        int `json:"memory_mb"`
-	CPUMilli        int `json:"cpu_milli"`
-	CPURequestMilli int `json:"cpu_request_milli"`
-	Previews        int `json:"previews"`
+	Services        int   `json:"services"`
+	MemoryMB        int   `json:"memory_mb"`
+	CPUMilli        int   `json:"cpu_milli"`
+	CPURequestMilli int   `json:"cpu_request_milli"`
+	Previews        int   `json:"previews"`
+	StaticBytes     int64 `json:"static_bytes"`
 }
 
 // ReadUsage is the configured org footprint shown by the API, using the enforcement rules.
@@ -161,10 +163,18 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 		return Usage{}, err
 	}
 	u.Previews, err = previewCount(ctx, os)
+	if err != nil {
+		return u, err
+	}
+	u.StaticBytes, err = os.OrgStaticBytes(ctx)
 	return u, err
 }
 
 func footprint(s *core.Service) (mem, cpu, request int) {
+	// Zero-container static sites do not consume node container CPU or RAM quotas.
+	if s.Kind == core.ServiceKindStatic {
+		return 0, 0, 0
+	}
 	r := max(s.Replicas, 1)
 	if s.Autoscale != nil {
 		// An autoscaled service counts at its maximum, so a scale-up never fails on the quota.
@@ -382,6 +392,12 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 	if err != nil {
 		return err
 	}
+	if svc.Kind == core.ServiceKindStatic {
+		if u.Services > q.MaxServices {
+			return &Error{fmt.Sprintf("cannot deploy %s: the org has %d services; the limit is %d", svc.Name, u.Services, q.MaxServices)}
+		}
+		return c.CheckStaticStorage(ctx, os, 0)
+	}
 	cpu, accounting := c.cpuUsage(o, u)
 	if u.MemoryMB > q.MaxMemoryMB {
 		if !c.memInherited(o) {
@@ -394,6 +410,27 @@ func (c Checker) CheckDeployment(ctx context.Context, os store.OrgStore, svc *co
 		return c.resourceError(c.cpuInherited(o), fmt.Sprintf("cannot deploy %s: the org's configured CPU totals %d millicores (replicas x CPU %s). Reduce replicas or CPU %ss", svc.Name, cpu, accounting, accounting), q.MaxCPUMilli, "millicores")
 	case u.Services > q.MaxServices:
 		return &Error{fmt.Sprintf("cannot deploy %s: the org has %d services; the limit is %d", svc.Name, u.Services, q.MaxServices)}
+	}
+	return nil
+}
+
+// CheckStaticStorage verifies that adding addBytes of static bundle data stays within the org's
+// max_static_mb quota (default 1024 MiB). When addBytes is 0 (pre-deployment check), it checks
+// that existing static storage has not already exceeded the limit.
+func (c Checker) CheckStaticStorage(ctx context.Context, os store.OrgStore, addBytes int64) error {
+	o, err := os.Get(ctx)
+	if err != nil {
+		return err
+	}
+	q := c.Limits(o)
+	limitBytes := int64(q.MaxStaticMB) << 20
+	used, err := os.OrgStaticBytes(ctx)
+	if err != nil {
+		return err
+	}
+	if used+addBytes > limitBytes {
+		return &Error{fmt.Sprintf("static storage quota exceeded: org uses %d MiB and this deployment requires %d MiB (limit %d MiB)",
+			(used+(1<<20)-1)>>20, (addBytes+(1<<20)-1)>>20, q.MaxStaticMB)}
 	}
 	return nil
 }

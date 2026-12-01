@@ -19,11 +19,13 @@ export interface Org {
   max_memory_mb: number
   max_cpu_milli: number
   max_previews: number
+  /** Static site storage quota in MiB (0 = platform default 1024 MiB). */
+  max_static_mb?: number
   /** Members (not only owners) may open a terminal into running containers. Viewers never can. */
   terminal_for_members: boolean
 }
 
-export type QuotaLimits = Pick<Org, 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews'>
+export type QuotaLimits = Pick<Org, 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb'>
 
 export interface ResourceAmounts {
   cpu_milli: number
@@ -51,7 +53,7 @@ export interface OrgQuota {
   cpu_accounting: 'requests' | 'limits'
   limits: QuotaLimits
   defaults: QuotaLimits
-  usage: ResourceAmounts & { services: number; previews: number; cpu_request_milli: number }
+  usage: ResourceAmounts & { services: number; previews: number; cpu_request_milli: number; static_bytes?: number }
   capacity: ClusterCapacity & { at: string }
 }
 
@@ -189,7 +191,81 @@ export interface Source {
 }
 
 /** What the service serves (docs/API.md "kind"). Not a Worker (source.type worker). */
-export type ServiceKind = 'http' | 'grpc' | 'background'
+export type ServiceKind = 'http' | 'grpc' | 'background' | 'static'
+
+export type StaticStorageBackend = 'local' | 'internal_s3' | 'external_s3'
+
+export interface StaticRedirect {
+  from: string
+  to: string
+  status?: number
+  force?: boolean
+}
+
+export interface StaticHeader {
+  path: string
+  headers: Record<string, string>
+}
+
+export interface StaticConfig {
+  /** Relative publish dir; empty string or omitted defers to berth.json or defaults to 'dist'. */
+  output_dir?: string
+  build_command?: string[]
+  spa_fallback: boolean
+  clean_urls: boolean
+  not_found_page: string
+  redirects?: StaticRedirect[]
+  headers?: StaticHeader[]
+  /** Optional per-service override: '' inherits org/platform default. */
+  storage_backend?: StaticStorageBackend | ''
+  /** internal_s3 bucket name inside the service's project (defaults to 'static-sites'). */
+  storage_bucket?: string
+  /** Request-only flag: auto-enable project VaultS3 & create/bind bucket on save. */
+  auto_enable_storage?: boolean
+}
+
+export interface StaticStoragePrepareResult {
+  storage_status?: string
+  storage_enabled?: boolean
+  bucket?: string
+  bucket_bound?: boolean
+  auto_enabled?: boolean
+  bucket_created?: boolean
+  storage_error?: string
+}
+
+export interface StaticStorageConfigView {
+  backend: StaticStorageBackend
+  org_id?: string
+  project_id?: string
+  bucket?: string
+  endpoint?: string
+  region?: string
+  prefix?: string
+  access_key?: string
+  secret_last4?: string
+  has_secret?: boolean
+  retain_count: number
+  updated_by?: string
+  updated_at?: string
+  overridden?: boolean
+  inherited?: boolean
+  prepare?: StaticStoragePrepareResult
+}
+
+export interface StaticStorageConfigInput {
+  backend: StaticStorageBackend
+  org_id?: string
+  project_id?: string
+  bucket?: string
+  endpoint?: string
+  region?: string
+  prefix?: string
+  access_key?: string
+  secret_key?: string
+  retain_count?: number
+  auto_enable_storage?: boolean
+}
 
 export interface HealthCheck {
   path?: string
@@ -321,6 +397,8 @@ export interface Service {
   volume_overlap?: boolean
   /** Embedded DuckDB database the service opens (one writer: stateful, 1 replica). */
   duckdb?: DuckDB | null
+  /** Static site settings (kind === 'static'). */
+  static?: StaticConfig | null
   /** Every instance gets its own address, set in BERTH_INSTANCE_HOST (lease writers reach peers). */
   instance_addressing?: boolean
   /** Set when an integration manages the service ("evumi"). */
@@ -633,6 +711,7 @@ export type CreateServiceInput = Partial<
     | 'stateful'
     | 'volume_overlap'
     | 'duckdb'
+    | 'static'
     | 'instance_addressing'
     | 'deployment_regions'
     | 'otel'
@@ -653,6 +732,7 @@ export type DeployStatus =
   | 'artifact_ready'
   | 'queued'
   | 'building'
+  | 'staging'
   | 'starting'
   | 'healthy'
   | 'switching'
@@ -707,6 +787,12 @@ export interface Deployment {
   finished_at?: string
   /** Log retention deleted the build log and timeline; the row (and rollback) stay. */
   logs_pruned?: boolean
+  /** Static site bundle metadata (kind === 'static'). */
+  static_bundle_id?: string
+  static_bundle_sha256?: string
+  static_bundle_size?: number
+  static_file_count?: number
+  static_storage_backend?: StaticStorageBackend
 }
 
 export interface DeployEvent {

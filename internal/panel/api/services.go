@@ -362,6 +362,26 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if svc.Kind == core.ServiceKindStatic && svc.Static != nil && svc.Static.StorageBackend == core.StaticStorageInternalS3 {
+		// Pre-check quota and slug uniqueness before side-effecting VaultS3 provisioning.
+		if err := s.checkQuota(ctx, os, &svc, true); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if existing, lerr := os.Services(ctx, p.ID); lerr == nil {
+			for _, ex := range existing {
+				if ex.Slug == svc.Slug {
+					s.writeError(w, r, &Error{Status: http.StatusConflict, Code: codeConflict, Message: "a service with this name already exists in the project", Field: "name"})
+					return
+				}
+			}
+		}
+		if err := s.prepareServiceStaticStorage(r, os, p.ID, svc.Static); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		svc.Static.AutoEnableStorage = false
+	}
 	unlock := lockQuota(os.OrgID()) // check + insert are atomic per org
 	if err := s.checkQuota(ctx, os, &svc, true); err != nil {
 		unlock()
@@ -431,6 +451,13 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		a := *cur.Build.Actions
 		a.RunsOn.Labels = append([]string(nil), a.RunsOn.Labels...)
 		next.Build.Actions = &a
+	}
+	if cur.Static != nil { // decoded into: never share cur's
+		st := *cur.Static
+		st.BuildCommand = append([]string(nil), cur.Static.BuildCommand...)
+		st.Redirects = append([]core.StaticRedirect(nil), cur.Static.Redirects...)
+		st.Headers = append([]core.StaticHeader(nil), cur.Static.Headers...)
+		next.Static = &st
 	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&next); err != nil {
 		s.writeError(w, r, invalid("", "malformed JSON body"))
@@ -621,6 +648,19 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if next.Kind == core.ServiceKindStatic && next.Static != nil && next.Static.StorageBackend == core.StaticStorageInternalS3 {
+		changed := cur.Static == nil ||
+			cur.Static.StorageBackend != next.Static.StorageBackend ||
+			cur.Static.StorageBucket != next.Static.StorageBucket ||
+			next.Static.AutoEnableStorage
+		if changed {
+			if err := s.prepareServiceStaticStorage(r, os, cur.ProjectID, next.Static); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+		next.Static.AutoEnableStorage = false
+	}
 	// The check compares against the stored version, so it and the write are one step per
 	// org: two concurrent edits cannot both pass against the same totals.
 	unlock := lockQuota(os.OrgID())
@@ -678,6 +718,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		meta = map[string]any{"changes": changes}
 	}
 	afterGit()
+	if (next.Kind == core.ServiceKindStatic || cur.Kind == core.ServiceKindStatic) &&
+		(next.Public != cur.Public || next.Kind != cur.Kind || !reflect.DeepEqual(next.Static, cur.Static)) {
+		s.routesChanged(ctx)
+	}
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, outService(&next))
 }
@@ -953,7 +997,7 @@ type Hint struct {
 func Hints(svc *core.Service) []Hint {
 	var hs []Hint
 	add := func(level, code, msg string) { hs = append(hs, Hint{level, code, msg}) }
-	if svc.Public && svc.Port == 0 {
+	if svc.Public && svc.Port == 0 && svc.Kind != core.ServiceKindStatic {
 		add("warn", "public_without_port", "The service is public but exposes no port, so it cannot receive traffic. Set the container port.")
 	}
 	// Databases speak their own protocol, so a TCP check is the right one for them.

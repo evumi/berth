@@ -1,6 +1,7 @@
 import { kvCellsEn } from './kv-cells'
 import { regionsEn } from './regions'
 import { serviceKindEn } from './service-kind'
+import { staticSiteEn } from './static-site'
 import { nodeMigrationEn } from './node-migration'
 import { panelMoveEn } from './panel-move'
 import { logDrainsEn, logSearchEn } from './log-history'
@@ -16,6 +17,7 @@ export const en: Messages = {
   kvCells: kvCellsEn,
   regions: regionsEn,
   serviceKind: serviceKindEn,
+  staticSite: staticSiteEn,
   nodeMigration: nodeMigrationEn,
   panelMove: panelMoveEn,
   storage: storageEn,
@@ -310,6 +312,7 @@ export const en: Messages = {
     dispatching: 'Dispatching build', waiting_runner: 'Waiting for runner', artifact_ready: 'Image ready',
     queued: 'Queued',
     building: 'Building',
+    staging: 'Staging',
     starting: 'Starting',
     healthy: 'Healthy',
     switching: 'Switching',
@@ -328,6 +331,7 @@ export const en: Messages = {
     dispatching: 'Dispatching build', waiting_runner: 'Waiting for runner', artifact_ready: 'Image ready',
     queued: 'Waiting for earlier work to finish',
     building: 'Packaging your code into an image',
+    staging: 'Distributing the static bundle to edge nodes',
     starting: 'Starting the new version',
     healthy: 'The new version responds correctly',
     switching: 'Moving traffic to the new version',
@@ -361,6 +365,7 @@ export const en: Messages = {
     webhook: 'Webhook',
     scale: 'Scaled',
     resume: 'Resumed',
+    static_upload: 'CLI upload',
   },
   hints: {
     grpc_edge_bypass:
@@ -2392,6 +2397,7 @@ export const en: Messages = {
     memory: 'Memory',
     cpu: 'CPU',
     previews: 'Undeleted previews',
+    staticStorage: 'Static storage',
     of: (used: string, limit: string) => `${used} of ${limit}`,
     platformDefault: 'platform default',
     cpuRequests: 'CPU reservations',
@@ -2466,6 +2472,7 @@ export const en: Messages = {
     maxMemory: 'Memory limit (MiB)',
     maxCpu: 'CPU limit (millicores, 1000 = 1 core)',
     maxPreviews: 'Max previews',
+    maxStatic: 'Static storage limit (MiB)',
     tabs: { system: 'System settings', general: 'General', notifications: 'Notifications', backups: 'Backup storage', platform: 'Platform', https: 'HTTPS certificates', analytics: 'Analytics services' },
     terminal: 'Terminal',
     terminalForMembers: 'Members can use the terminal too',
@@ -2690,7 +2697,7 @@ export const en: Messages = {
   "rows": "rows",
   "notDatabase": "This service is not a database."
 },
-  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "maintenance": "Maintenance"},
+  platformSections: {"title": "Platform features", "domain": "Access domain", "preview": "Preview HTTPS", "providers": "DNS Providers", "certificates": "Certificates", "github": "GitHub App", "git": "Git hosts", "staticStorage": "Static storage", "maintenance": "Maintenance"},
   certificateRecords: {
     title: 'Certificate records', description: 'Review certificates and requests for access domains, previews, services and object storage. DNS providers and issuance permissions remain separate for the platform and each project.',
     search: 'Search', searchHint: 'Domain, project, provider or issuer', scope: 'Ownership', allScopes: 'All ownership', platform: 'Platform', projects: 'Projects', unknownProject: 'Unassigned project', organization: 'Organization',

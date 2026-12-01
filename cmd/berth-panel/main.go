@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -70,6 +71,7 @@ import (
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/statuspage"
+	"github.com/evumi/berth/internal/panel/staticstore"
 	"github.com/evumi/berth/internal/panel/storageproxy"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -805,6 +807,18 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	storageMgr.Quota = func(ctx context.Context, org string, svc *core.Service) error {
 		return (quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree}).CheckServices(ctx, db.Org(org), svc)
 	}
+	staticMgr := staticstore.New(staticstore.Config{
+		DataDir: c.dataDir,
+		Log:     log.With("component", "staticstore"),
+	}, db, box, storageMgr)
+	defer staticMgr.Close()
+	srv.SetStaticBundleResolver(func(ctx context.Context, bundleID string) (io.ReadCloser, error) {
+		b, err := db.System().StaticBundleByID(ctx, bundleID)
+		if err != nil {
+			return nil, err
+		}
+		return staticMgr.Open(ctx, b)
+	})
 	cfgSync.Queues = capMgr // queues and alarms ride on the config push
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
@@ -858,8 +872,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	gitTokens := gitconn.Clones{M: gitConns, Next: ghTokens}
 	deps := deploy.Deps{
 		Store: db, Agents: agentchain.Deploy(reg, agentchain.Managers{EastWest: ew, ObjectStorage: storageMgr, Cron: cronMgr, Capabilities: capMgr}, projconfig.Agents{Service: cfgSvc, Sync: cfgSync, DatabaseHosts: data.dbs.EnvDatabaseHosts, InternalURL: c.internalURL, PublicURL: strings.TrimRight(panelURL, "/"), PublicURLFunc: pu.URL}), Placer: sched, Router: eastwest.Router{Inner: router, EW: ew}, Secrets: objectstorage.RuntimeSecrets{Box: box, Storage: storageMgr}, Hooks: hooks,
-		GitTokens: gitTokens,
-		LogLimit:  func(ctx context.Context) int64 { return nodecleanup.LogMaxBytes(ctx, db.System()) },
+		GitTokens:      gitTokens,
+		LogLimit:       func(ctx context.Context) int64 { return nodecleanup.LogMaxBytes(ctx, db.System()) },
+		StaticStore:    staticMgr,
+		StaticTransfer: staticTransferAdapter{srv: srv},
+		StaticIngress:  sched,
+		StaticQuota:    quota.Checker{Capacity: resources.Defaults, Free: resources.MemoryFree},
+		StaticCaps:     reg,
 	}
 	if mn.registry != nil {
 		deps.Registry = mn.registry
@@ -1222,6 +1241,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,
 		OTel:                  otelMgr,
+		StaticStore:           staticMgr,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
 		NodeS3Gateway:         reg,

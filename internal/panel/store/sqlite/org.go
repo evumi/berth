@@ -34,8 +34,8 @@ func (s *orgStore) Get(ctx context.Context) (*core.Org, error) {
 }
 
 func (s *orgStore) UpdateQuotas(ctx context.Context, o *core.Org) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, terminal_for_members = ? WHERE id = ?`,
-		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.TerminalForMembers, s.org)
+	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, max_static_mb = ?, terminal_for_members = ? WHERE id = ?`,
+		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB, o.TerminalForMembers, s.org)
 	return affected(res, err, "org")
 }
 
@@ -61,6 +61,9 @@ func (s *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	}
 	if u.MaxPreviews != nil {
 		add("max_previews", *u.MaxPreviews)
+	}
+	if u.MaxStaticMB != nil {
+		add("max_static_mb", *u.MaxStaticMB)
 	}
 	if u.TerminalForMembers != nil {
 		add("terminal_for_members", *u.TerminalForMembers)
@@ -406,18 +409,18 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 // ---- services ----
 
 const serviceCols = `id, org_id, project_id, slug, name, source, port, extra_ports, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale, otel`
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale, otel, static_config`
 
 // serviceSelect adds the tombstone and the pause mark, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at, paused_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
-	var src, extraPorts, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale, otel string
+	var src, extraPorts, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale, otel, staticCfg string
 	var public, stateful, overlap, addressing int
 	var created, deleting, paused int64
 	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &extraPorts, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &otel, &deleting, &paused); err != nil {
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &otel, &staticCfg, &deleting, &paused); err != nil {
 		return nil, err
 	}
 	if extraPorts != "" {
@@ -453,6 +456,13 @@ func scanService(s scanner) (*core.Service, error) {
 			return nil, fmt.Errorf("service %s: decode otel: %w", v.ID, err)
 		}
 	}
+	if staticCfg != "" {
+		var sc core.StaticConfig
+		if err := json.Unmarshal([]byte(staticCfg), &sc); err != nil {
+			return nil, fmt.Errorf("service %s: decode static_config: %w", v.ID, err)
+		}
+		v.Static = &sc
+	}
 	for _, j := range []struct {
 		s   string
 		dst any
@@ -478,6 +488,13 @@ func autoscaleCol(a *core.Autoscale) string {
 		return ""
 	}
 	return jsonCol(a)
+}
+
+func staticConfigCol(c *core.StaticConfig) string {
+	if c == nil {
+		return ""
+	}
+	return jsonCol(c)
 }
 
 // regionsCol stores Auto as [] (the column default), never null.
@@ -553,10 +570,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 			var res sql.Result
 			// A unique violation (slug) is handled below; the savepoint keeps PostgreSQL's transaction usable.
 			err := t.d.savepoint(ctx, func() (e error) {
-				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
 					v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 					jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
+					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), staticConfigCol(v.Static), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
 				return e
 			})
 			if err == nil {
@@ -610,10 +627,10 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, git_connection_id = ?, git_repo_id = ?, port = ?, extra_ports = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, otel = ? WHERE org_id = ? AND id = ?`,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, otel = ?, static_config = ? WHERE org_id = ? AND id = ?`,
 		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID, v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), staticConfigCol(v.Static), s.org, v.ID)
 	return affected(res, err, "service")
 }
 
@@ -938,17 +955,20 @@ func (s *orgStore) DeleteDomain(ctx context.Context, id string) error {
 // ---- deployments ----
 
 const deploymentCols = `id, org_id, project_id, service_id, environment_id, status, trigger, commit_sha, commit_message, image, rollback_of,
-	error, created_by, created_at, started_at, finished_at, logs_pruned, build_executor, image_arch, writer, override_reason, awaiting_since`
+	error, created_by, created_at, started_at, finished_at, logs_pruned, build_executor, image_arch, writer, override_reason, awaiting_since,
+	static_bundle_id, static_bundle_sha256, static_bundle_size, static_file_count, static_storage_backend, static_storage_key, static_rules_json`
 
 func scanDeployment(s scanner) (*core.Deployment, error) {
 	var d core.Deployment
-	var status string
+	var status, staticBackend string
 	var c, st, fin, pruned, awaiting int64
 	if err := s.Scan(&d.ID, &d.OrgID, &d.ProjectID, &d.ServiceID, &d.EnvironmentID, &status, &d.Trigger, &d.CommitSHA, &d.CommitMessage,
-		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned, &d.BuildExecutor, &d.ImageArch, &d.Writer, &d.OverrideReason, &awaiting); err != nil {
+		&d.Image, &d.RollbackOf, &d.Error, &d.CreatedBy, &c, &st, &fin, &pruned, &d.BuildExecutor, &d.ImageArch, &d.Writer, &d.OverrideReason, &awaiting,
+		&d.StaticBundleID, &d.StaticBundleSHA256, &d.StaticBundleSize, &d.StaticFileCount, &staticBackend, &d.StaticStorageKey, &d.StaticRulesJSON); err != nil {
 		return nil, err
 	}
 	d.Status, d.CreatedAt, d.StartedAt, d.FinishedAt = core.DeployStatus(status), fromTS(c), fromTS(st), fromTS(fin)
+	d.StaticStorageBackend = core.StaticStorageBackend(staticBackend)
 	d.LogsPruned = pruned != 0
 	if awaiting != 0 && d.Status == core.DeployQueued {
 		d.AwaitingApproval, d.AwaitingSince = true, fromTS(awaiting)
@@ -1031,9 +1051,10 @@ func (s *orgStore) CreateDeployment(ctx context.Context, d *core.Deployment) err
 		// The executor is fixed now: a later settings change never moves a build in flight.
 		// Deployments of an existing image (rollback, redeploy, failover) build nothing.
 		d.BuildExecutor = svc.ExecutorFor(d)
-		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		_, err = t.d.q.ExecContext(ctx, `INSERT INTO deployments(`+deploymentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			d.ID, t.org, d.ProjectID, d.ServiceID, d.EnvironmentID, d.Status, d.Trigger, d.CommitSHA, d.CommitMessage, d.Image, d.RollbackOf,
-			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned), d.BuildExecutor, d.ImageArch, d.Writer, d.OverrideReason, ts(d.AwaitingSince))
+			d.Error, d.CreatedBy, ts(d.CreatedAt), ts(d.StartedAt), ts(d.FinishedAt), b2i(d.LogsPruned), d.BuildExecutor, d.ImageArch, d.Writer, d.OverrideReason, ts(d.AwaitingSince),
+			d.StaticBundleID, d.StaticBundleSHA256, d.StaticBundleSize, d.StaticFileCount, string(d.StaticStorageBackend), d.StaticStorageKey, d.StaticRulesJSON)
 		return mapErr(err, "deployment")
 	})
 }

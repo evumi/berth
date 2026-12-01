@@ -19,6 +19,7 @@ import { pageDefaults } from '@/components/route-defaults'
 import { Mono, PageHeader } from '@/components/common'
 import { CommandEditor } from '@/components/command-editor'
 import { ServiceKindPicker } from '@/components/service-kind'
+import { StaticSiteFields, defaultStaticForm, toStaticConfigInput } from '@/components/static-site-fields'
 import { GitHubMark } from '@/components/source'
 import { PrivateImageHint, PullCredentialPicker } from '@/components/registry-hint'
 import { ErrorState } from '@/components/common'
@@ -42,10 +43,12 @@ export const Route = createFileRoute('/o/$org/projects/$project/new')({
   component: Wizard,
 })
 
-type SourceKind = 'git' | 'image' | 'template'
+type SourceKind = 'git' | 'image' | 'static' | 'template'
 
 const defaults = {
   sourceType: 'git' as SourceKind,
+  staticSourceMode: 'git' as 'git' | 'cli',
+  staticConfig: defaultStaticForm(),
   // 'github': a repository of the org's GitHub App installations or Git connections (push deploys);
   // 'url': any public https repository (manual deploys).
   gitMode: 'github' as 'github' | 'url',
@@ -152,6 +155,10 @@ function Wizard() {
       // The service exists from here on: later failures are reported on its page, since
       // retrying this form would only hit "name already taken".
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
+      if ((value.kind === 'static' || value.sourceType === 'static') && value.staticConfig.storageBackend === 'internal_s3') {
+        void qc.invalidateQueries({ queryKey: ['org', org, 'project', project, 'storage'] })
+        void qc.invalidateQueries({ queryKey: qk.capabilities(org, project) })
+      }
       const go = () => navigate({ to: '/o/$org/services/$service', params: { org, service: svc.id } })
       try {
         if (value.kind !== 'background' && value.domain.trim() && prod) await api.addDomain(org, svc.id, { environment_id: prod.id, hostname: value.domain.trim().toLowerCase() })
@@ -159,7 +166,8 @@ function Wizard() {
         toastError(t, e)
         return go()
       }
-      if (deploy && prod) {
+      const isCliStatic = value.sourceType === 'static' && value.staticSourceMode === 'cli'
+      if (deploy && !isCliStatic && prod) {
         try {
           await api.deploy(org, svc.id, { environment_id: prod.id })
         } catch (e) {
@@ -169,7 +177,7 @@ function Wizard() {
           return go()
         }
       }
-      toast(deploy ? t.wizard.created : t.wizard.createdOnly)
+      toast(deploy && !isCliStatic ? t.wizard.created : t.wizard.createdOnly)
       go()
     },
   })
@@ -180,7 +188,8 @@ function Wizard() {
   const connId = source === 'github' ? '' : source
   const connection = connections.find((c) => c.id === connId)
   const connRepos = useQuery({ ...q.gitRepos(org, connId), enabled: !!connId && connection?.status !== 'error' })
-  const useGitHubRepo = v.sourceType === 'git' && v.gitMode === 'github' && !!source
+  const showGitPicker = v.sourceType === 'git' || (v.sourceType === 'static' && v.staticSourceMode === 'git')
+  const useGitHubRepo = showGitPicker && v.gitMode === 'github' && !!source
   const hasPicker = hasInstallations || connections.length > 0
   const pickerRepos: (PickerRepo & { clone_url: string })[] = connId ? (connRepos.data ?? []) : ghRepos
   const [repoTouched, setRepoTouched] = React.useState(false)
@@ -203,16 +212,20 @@ function Wizard() {
     if (pick !== v.registryCredential) form.setFieldValue('registryCredential', pick)
   }, [usableCredentials, v.registryCredential, credentialChosen, imageChecked, registry.data?.public, form])
 
+  const isStatic = v.kind === 'static' || v.sourceType === 'static'
+  const isCliStatic = v.sourceType === 'static' && v.staticSourceMode === 'cli'
   const step1Valid =
     RE.serviceName.test(v.name) &&
-    (v.sourceType === 'git'
-      ? (useGitHubRepo ? v.repoId > 0 : RE.repoUrl.test(v.repoUrl.trim())) && !!v.branch.trim()
-      : v.sourceType === 'image'
-        ? RE.image.test(v.image.trim())
-        : false)
+    (isCliStatic
+      ? true
+      : showGitPicker
+        ? (useGitHubRepo ? v.repoId > 0 : RE.repoUrl.test(v.repoUrl.trim())) && !!v.branch.trim()
+        : v.sourceType === 'image'
+          ? RE.image.test(v.image.trim())
+          : false)
   const step2Valid = !v.domain.trim() || RE.hostname.test(v.domain.trim())
-  const port = v.kind === 'background' ? 0 : Math.floor(Number(v.port) || 0)
-  const isPublic = v.public && port > 0
+  const port = v.kind === 'background' || isStatic ? 0 : Math.floor(Number(v.port) || 0)
+  const isPublic = v.public && (isStatic || port > 0)
   const generated =
     v.name && isPublic && serviceSlug(v.name)
       ? generatedHostname(serviceSlug(v.name), prod?.name ?? 'production', orgSlug, me.base_domain, me.public_ip)
@@ -222,7 +235,8 @@ function Wizard() {
   function goNext() {
     if (step === 0) {
       // Touch fields so their errors show.
-      for (const f of ['name', v.sourceType === 'git' ? 'repoUrl' : 'image'] as const) form.setFieldMeta(f, (m) => ({ ...m, isTouched: true }))
+      const fieldsToTouch = isCliStatic ? (['name'] as const) : (['name', showGitPicker ? 'repoUrl' : 'image'] as const)
+      for (const f of fieldsToTouch) form.setFieldMeta(f, (m) => ({ ...m, isTouched: true }))
       if (useGitHubRepo) setRepoTouched(true)
       if (!step1Valid) return
     }
@@ -267,20 +281,44 @@ function Wizard() {
                 <h2 className="text-xl font-medium text-title">{t.wizard.sourceTitle}</h2>
                 <form.Field name="sourceType">
                   {(f) => (
-                    <div role="radiogroup" className="grid gap-2 sm:grid-cols-4">
+                    <div role="radiogroup" className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
                       <SourceChoice
                         active={f.state.value === 'git'}
-                        onClick={() => f.handleChange('git')}
+                        onClick={() => {
+                          f.handleChange('git')
+                          if (v.kind === 'static') {
+                            form.setFieldValue('kind', 'http')
+                            form.setFieldValue('port', '3000')
+                          }
+                        }}
                         icon={connections.length > 0 ? <GitBranch className="size-4" /> : <GitHubMark className="size-4" />}
                         title={connections.length > 0 ? t.wizard.sourceGitAny : t.wizard.sourceGit}
                         hint={t.wizard.sourceGitHint}
                       />
                       <SourceChoice
                         active={f.state.value === 'image'}
-                        onClick={() => f.handleChange('image')}
+                        onClick={() => {
+                          f.handleChange('image')
+                          if (v.kind === 'static') {
+                            form.setFieldValue('kind', 'http')
+                            form.setFieldValue('port', '3000')
+                          }
+                        }}
                         icon={<Box className="size-4" />}
                         title={t.wizard.sourceImage}
                         hint={t.wizard.sourceImageHint}
+                      />
+                      <SourceChoice
+                        active={f.state.value === 'static'}
+                        onClick={() => {
+                          f.handleChange('static')
+                          form.setFieldValue('kind', 'static')
+                          form.setFieldValue('port', '0')
+                          form.setFieldValue('public', true)
+                        }}
+                        icon={<Globe className="size-4" />}
+                        title={t.staticSite.wizardCardTitle}
+                        hint={t.staticSite.wizardCardHint}
                       />
                       <SourceChoice
                         active={false}
@@ -324,8 +362,49 @@ function Wizard() {
                   </Button>
                 </div>
 
-                {v.sourceType === 'git' && <GitHubReturnCallout returned={returned} />}
-                {v.sourceType === 'git' && useGitHubRepo && (
+                {v.sourceType === 'static' && (
+                  <div className="flex flex-col gap-3">
+                    <div className="text-sm font-medium text-title">{t.staticSite.sourceModeLabel}</div>
+                    <form.Field name="staticSourceMode">
+                      {(f) => (
+                        <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
+                          {(['git', 'cli'] as const).map((mode) => {
+                            const active = f.state.value === mode
+                            return (
+                              <button
+                                key={mode}
+                                type="button"
+                                role="radio"
+                                aria-checked={active}
+                                onClick={() => f.handleChange(mode)}
+                                className={cn(
+                                  'flex items-start gap-2.5 rounded-md border border-border-light bg-surface-medium px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak',
+                                  active && 'border-primary bg-fill-weak hover:border-primary',
+                                )}
+                              >
+                                <span className={cn('mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border', active && 'border-primary')}>
+                                  {active && <span className="size-2 rounded-full bg-primary" />}
+                                </span>
+                                <span>
+                                  <span className="block text-sm font-medium text-title">
+                                    {mode === 'git' ? t.staticSite.sourceModeGit : t.staticSite.sourceModeCli}
+                                  </span>
+                                  <span className="mt-0.5 block font-desc text-xs text-description">
+                                    {mode === 'git' ? t.staticSite.sourceModeGitHint : t.staticSite.sourceModeCliHint}
+                                  </span>
+                                </span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      )}
+                    </form.Field>
+                    {v.staticSourceMode === 'cli' && <Callout tone="info">{t.staticSite.cliHint}</Callout>}
+                  </div>
+                )}
+
+                {showGitPicker && <GitHubReturnCallout returned={returned} />}
+                {showGitPicker && useGitHubRepo && (
                   <div className="flex flex-col gap-4">
                     {connections.length > 0 && (
                       <Field label={g.source} htmlFor="repo-source">
@@ -403,7 +482,7 @@ function Wizard() {
                     </button>
                   </div>
                 )}
-                {v.sourceType === 'git' && !useGitHubRepo && (
+                {showGitPicker && !useGitHubRepo && (
                   <div className="flex flex-col gap-4">
                     <div className="grid gap-4 sm:grid-cols-[1fr_10rem]">
                       <form.Field
@@ -581,11 +660,19 @@ function Wizard() {
                   </SummaryRow>
                   <SummaryRow label={t.wizard.confirmSource}>
                     <span className="inline-flex min-w-0 items-center gap-1.5">
-                      {v.sourceType === 'git' ? <GitHubMark className="size-3.5 shrink-0" /> : <Box className="size-3.5 shrink-0" />}
+                      {isCliStatic ? (
+                        <Globe className="size-3.5 shrink-0" />
+                      ) : showGitPicker ? (
+                        <GitHubMark className="size-3.5 shrink-0" />
+                      ) : (
+                        <Box className="size-3.5 shrink-0" />
+                      )}
                       <Mono className="truncate">
-                        {v.sourceType === 'git'
-                          ? `${useGitHubRepo ? v.repoFullName : v.repoUrl.replace(/^https:\/\//, '')} @ ${v.branch}`
-                          : v.image}
+                        {isCliStatic
+                          ? 'berth deploy --dir'
+                          : showGitPicker
+                            ? `${useGitHubRepo ? v.repoFullName : v.repoUrl.replace(/^https:\/\//, '')} @ ${v.branch}`
+                            : v.image}
                       </Mono>
                       {useGitHubRepo && v.repoCanAdmin && (
                         <Badge tone="ok" className="shrink-0">
@@ -601,16 +688,48 @@ function Wizard() {
                       {v.domain.trim() && v.kind === 'background' && <span className="text-description">{t.serviceKind.backgroundNoDomain}</span>}
                     </span>
                   </SummaryRow>
-                  <SummaryRow label={t.wizard.confirmStrategy}>
-                    {t.wizard.strategies[v.stateful ? 'recreate' : v.strategy].name}
-                    <span className="ml-1.5 text-description">· {t.wizard.strategies[v.stateful ? 'recreate' : v.strategy].hint}</span>
-                  </SummaryRow>
-                  <SummaryRow label={t.wizard.confirmResources}>
-                    {fmtCpu(Number(v.cpu) * 1000)} CPU · {fmtMem(Number(v.memoryMb))} · {t.project.replicas(Number(v.replicas) || 1)} ·{' '}
-                    {t.wizard.port} {port || '—'}
-                  </SummaryRow>
+                  {isStatic ? (
+                    <SummaryRow label={t.staticSite.sectionTitle}>
+                      <span className="font-desc">
+                        {t.staticSite.zeroContainerTitle} · {v.staticConfig.outputDir || 'dist'}
+                        {v.staticConfig.storageBackend === 'internal_s3'
+                          ? ` · VaultS3 (${v.staticConfig.storageBucket || 'static-sites'})`
+                          : v.staticConfig.storageBackend === 'local'
+                            ? ` · ${t.staticSite.deployment.backendNames.local}`
+                            : ''}
+                      </span>
+                    </SummaryRow>
+                  ) : (
+                    <>
+                      <SummaryRow label={t.wizard.confirmStrategy}>
+                        {t.wizard.strategies[v.stateful ? 'recreate' : v.strategy].name}
+                        <span className="ml-1.5 text-description">· {t.wizard.strategies[v.stateful ? 'recreate' : v.strategy].hint}</span>
+                      </SummaryRow>
+                      <SummaryRow label={t.wizard.confirmResources}>
+                        {fmtCpu(Number(v.cpu) * 1000)} CPU · {fmtMem(Number(v.memoryMb))} · {t.project.replicas(Number(v.replicas) || 1)} ·{' '}
+                        {t.wizard.port} {port || '—'}
+                      </SummaryRow>
+                    </>
+                  )}
                 </dl>
-                <Advanced form={form} v={v} />
+                {isStatic ? (
+                  <form.Field name="staticConfig">
+                    {(f) => (
+                      <div className="border-t border-border-light pt-5">
+                        <StaticSiteFields
+                          org={org}
+                          projectId={project}
+                          value={f.state.value}
+                          onChange={(sc) => f.handleChange(sc)}
+                          showBuildFields={!isCliStatic}
+                          idPrefix="wizard-static"
+                        />
+                      </div>
+                    )}
+                  </form.Field>
+                ) : (
+                  <Advanced form={form} v={v} org={org} project={project} />
+                )}
                 {submitError != null && <Callout tone="danger">{errorText(t, submitError)}</Callout>}
               </div>
             )}
@@ -631,7 +750,7 @@ function Wizard() {
                   {t.common.skip}
                 </Button>
               )}
-              {step === 2 && (
+              {step === 2 && !isCliStatic && (
                 <Button type="button" variant="outline" className="bg-surface-medium" onClick={() => void form.handleSubmit({ deploy: false })} disabled={submitting}>
                   {t.wizard.createOnly}
                 </Button>
@@ -644,7 +763,7 @@ function Wizard() {
               ) : (
                 <Button type="submit" variant="primary" loading={submitting}>
                   {!submitting && <Rocket />}
-                  {submitting ? t.wizard.deploying : t.wizard.deploy}
+                  {submitting ? t.wizard.deploying : isCliStatic ? t.staticSite.createStaticBtn : t.wizard.deploy}
                 </Button>
               )}
             </div>
@@ -658,28 +777,43 @@ function Wizard() {
 
 /** `from`: '' (a typed URL), 'github' (a GitHub App repository) or a Git connection's id. */
 function toInput(v: Values, from: string): CreateServiceInput {
+  const isStatic = v.kind === 'static' || v.sourceType === 'static'
+  const isCliStatic = v.sourceType === 'static' && v.staticSourceMode === 'cli'
   const background = v.kind === 'background'
-  const port = background ? 0 : Math.max(0, Math.floor(Number(v.port) || 0))
+  const port = background || isStatic ? 0 : Math.max(0, Math.floor(Number(v.port) || 0))
   const healthCommand = cleanArgs(v.healthCommand)
+  const gitSource =
+    isCliStatic
+      ? ({ type: 'git' } as const)
+      : ({
+          type: 'git' as const,
+          ...(from === 'github' && v.repoId
+            ? { github_repo_id: v.repoId, repo_url: v.repoCloneUrl }
+            : from && v.repoId
+              ? { git_connection_id: from, git_repo_id: v.repoId, repo_url: v.repoCloneUrl }
+              : { repo_url: v.repoUrl.trim() }),
+          branch: v.branch.trim() || 'main',
+          subdir: v.subdir.trim() || undefined,
+          dockerfile_path: v.dockerfilePath.trim() || undefined,
+        })
+  if (isStatic) {
+    return {
+      name: v.name,
+      kind: 'static',
+      source: gitSource,
+      port: 0,
+      public: v.public,
+      replicas: 1,
+      stateful: false,
+      static: toStaticConfigInput(v.staticConfig),
+    }
+  }
   return {
     name: v.name,
     kind: v.kind,
     source:
       v.sourceType === 'git'
-        ? {
-            type: 'git',
-            // With github_repo_id the API takes the clone URL (and an empty branch's default)
-            // from GitHub, after checking an installation of this org can reach the repository.
-            // A Git connection's repository goes by connection and repository id; never both.
-            ...(from === 'github' && v.repoId
-              ? { github_repo_id: v.repoId, repo_url: v.repoCloneUrl }
-              : from && v.repoId
-                ? { git_connection_id: from, git_repo_id: v.repoId, repo_url: v.repoCloneUrl }
-                : { repo_url: v.repoUrl.trim() }),
-            branch: v.branch.trim() || 'main',
-            subdir: v.subdir.trim() || undefined,
-            dockerfile_path: v.dockerfilePath.trim() || undefined,
-          }
+        ? gitSource
         : { type: 'image', image: v.image.trim(), ...(v.registryCredential ? { registry_credential_id: v.registryCredential } : {}) },
     port,
     public: v.public && port > 0,
@@ -802,7 +936,7 @@ function SummaryRow({ label, children }: { label: string; children: React.ReactN
 }
 
 // The advanced block reads/writes the same TanStack form; typed loosely to avoid repeating its generics.
-function Advanced({ form, v }: { form: any; v: Values }) {
+function Advanced({ form, v, org, project }: { form: any; v: Values; org: string; project: string }) {
   const t = useT()
   const [open, setOpen] = React.useState(false)
   const num = (name: keyof Values, label: string, hint?: string, props?: React.InputHTMLAttributes<HTMLInputElement>) => (
@@ -837,83 +971,111 @@ function Advanced({ form, v }: { form: any; v: Values }) {
       <CollapsibleContent className="border-t border-border-light p-4">
         <div className="flex flex-col gap-5">
           <form.Field name="kind">
-            {(f: any) => <ServiceKindPicker value={f.state.value} onChange={(k) => f.handleChange(k)} />}
-          </form.Field>
-          <div className="grid gap-4 sm:grid-cols-2">
-            {v.kind !== 'background' && num('port', t.wizard.port, t.wizard.portHint, { min: v.kind === 'grpc' ? 1 : 0, max: 65535 })}
-            {num('replicas', t.wizard.replicasLabel, t.wizard.replicasHint, { min: 1, max: 20, disabled: v.stateful })}
-          </div>
-          <div>
-            <div className="mb-2 text-base font-medium text-title">{t.wizard.strategy}</div>
-            <form.Field name="strategy">
-              {(f: any) => (
-                <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
-                  {STRATEGIES.map((s) => {
-                    const active = (v.stateful ? 'recreate' : f.state.value) === s
-                    return (
-                      <button
-                        key={s}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={v.stateful && s !== 'recreate'}
-                        onClick={() => f.handleChange(s)}
-                        className={cn(
-                          'flex items-start gap-2.5 rounded-md border border-border-light px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
-                          active && 'border-primary bg-fill-weak hover:border-primary',
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border',
-                            active && 'border-primary',
-                          )}
-                        >
-                          {active && <span className="size-2 rounded-full bg-primary" />}
-                        </span>
-                        <span>
-                          <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
-                          <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
-                        </span>
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-            </form.Field>
-          </div>
-          {v.strategy === 'canary' && !v.stateful && num('canaryPercent', t.wizard.canaryPercent, undefined, { min: 1, max: 99 })}
-          {v.kind === 'http' && text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint, '/healthz')}
-          {v.kind === 'grpc' && text('grpcService', t.serviceKind.grpcService, t.serviceKind.grpcServiceHint, 'pkg.v1.Users')}
-          {v.kind === 'background' && (
-            <form.Field name="healthCommand">
-              {(f: any) => (
-                <Field label={t.serviceKind.healthCommand} hint={t.serviceKind.healthCommandHint}>
-                  <CommandEditor id="adv-health-command" label={t.serviceKind.healthCommand} value={f.state.value} onChange={(x) => f.handleChange(x)} />
-                </Field>
-              )}
-            </form.Field>
-          )}
-          <div className="grid gap-4 sm:grid-cols-2">
-            {num('cpu', t.wizard.cpu, undefined, { min: 0.01, step: 0.01 })}
-            {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint, { min: 0, max: Math.round(Number(v.cpu) * 1000), step: 1 })}
-            {num('memoryMb', t.wizard.memory, undefined, { min: 64, step: 64 })}
-          </div>
-          <form.Field name="command">
             {(f: any) => (
-              <Field label={t.wizard.command} hint={t.wizard.commandHint}>
-                <CommandEditor id="adv-command" value={f.state.value} onChange={(x) => f.handleChange(x)} />
-              </Field>
+              <ServiceKindPicker
+                value={f.state.value}
+                onChange={(k) => {
+                  f.handleChange(k)
+                  if (k === 'static') {
+                    form.setFieldValue('port', '0')
+                    form.setFieldValue('public', true)
+                  }
+                }}
+              />
             )}
           </form.Field>
-          {v.sourceType === 'git' && (
-            <div className="grid gap-4 sm:grid-cols-2">
-              {text('subdir', t.wizard.subdir, t.wizard.subdirHint, 'apps/web')}
-              {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint, 'Dockerfile')}
-            </div>
+          {v.kind === 'static' && (
+            <form.Field name="staticConfig">
+              {(f: any) => (
+                <StaticSiteFields
+                  org={org}
+                  projectId={project}
+                  value={f.state.value}
+                  onChange={(sc) => f.handleChange(sc)}
+                  idPrefix="adv-static"
+                />
+              )}
+            </form.Field>
           )}
-          {v.kind !== 'background' && <ToggleRow form={form} name="public" label={t.wizard.public} hint={t.wizard.publicHint} />}
-          <ToggleRow form={form} name="stateful" label={t.wizard.stateful} hint={t.wizard.statefulHint} />
+          {v.kind !== 'static' && (
+            <>
+              <div className="grid gap-4 sm:grid-cols-2">
+                {v.kind !== 'background' && num('port', t.wizard.port, t.wizard.portHint, { min: v.kind === 'grpc' ? 1 : 0, max: 65535 })}
+                {num('replicas', t.wizard.replicasLabel, t.wizard.replicasHint, { min: 1, max: 20, disabled: v.stateful })}
+              </div>
+              <div>
+                <div className="mb-2 text-base font-medium text-title">{t.wizard.strategy}</div>
+                <form.Field name="strategy">
+                  {(f: any) => (
+                    <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
+                      {STRATEGIES.map((s) => {
+                        const active = (v.stateful ? 'recreate' : f.state.value) === s
+                        return (
+                          <button
+                            key={s}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            disabled={v.stateful && s !== 'recreate'}
+                            onClick={() => f.handleChange(s)}
+                            className={cn(
+                              'flex items-start gap-2.5 rounded-md border border-border-light px-3 py-2.5 text-left transition-[border-color,background-color] duration-100 hover:border-border hover:bg-fill-weak disabled:cursor-not-allowed disabled:opacity-50',
+                              active && 'border-primary bg-fill-weak hover:border-primary',
+                            )}
+                          >
+                            <span
+                              className={cn(
+                                'mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border border-border',
+                                active && 'border-primary',
+                              )}
+                            >
+                              {active && <span className="size-2 rounded-full bg-primary" />}
+                            </span>
+                            <span>
+                              <span className="block text-base font-medium text-title">{t.wizard.strategies[s].name}</span>
+                              <span className="block font-desc text-xs text-description">{t.wizard.strategies[s].hint}</span>
+                            </span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                </form.Field>
+              </div>
+              {v.strategy === 'canary' && !v.stateful && num('canaryPercent', t.wizard.canaryPercent, undefined, { min: 1, max: 99 })}
+              {v.kind === 'http' && text('healthPath', t.wizard.healthPath, t.wizard.healthPathHint, '/healthz')}
+              {v.kind === 'grpc' && text('grpcService', t.serviceKind.grpcService, t.serviceKind.grpcServiceHint, 'pkg.v1.Users')}
+              {v.kind === 'background' && (
+                <form.Field name="healthCommand">
+                  {(f: any) => (
+                    <Field label={t.serviceKind.healthCommand} hint={t.serviceKind.healthCommandHint}>
+                      <CommandEditor id="adv-health-command" label={t.serviceKind.healthCommand} value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                    </Field>
+                  )}
+                </form.Field>
+              )}
+              <div className="grid gap-4 sm:grid-cols-2">
+                {num('cpu', t.wizard.cpu, undefined, { min: 0.01, step: 0.01 })}
+                {num('cpuRequest', t.wizard.cpuRequest, t.wizard.cpuRequestHint, { min: 0, max: Math.round(Number(v.cpu) * 1000), step: 1 })}
+                {num('memoryMb', t.wizard.memory, undefined, { min: 64, step: 64 })}
+              </div>
+              <form.Field name="command">
+                {(f: any) => (
+                  <Field label={t.wizard.command} hint={t.wizard.commandHint}>
+                    <CommandEditor id="adv-command" value={f.state.value} onChange={(x) => f.handleChange(x)} />
+                  </Field>
+                )}
+              </form.Field>
+              {v.sourceType === 'git' && (
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {text('subdir', t.wizard.subdir, t.wizard.subdirHint, 'apps/web')}
+                  {text('dockerfilePath', t.wizard.dockerfile, t.wizard.dockerfileHint, 'Dockerfile')}
+                </div>
+              )}
+              {v.kind !== 'background' && <ToggleRow form={form} name="public" label={t.wizard.public} hint={t.wizard.publicHint} />}
+              <ToggleRow form={form} name="stateful" label={t.wizard.stateful} hint={t.wizard.statefulHint} />
+            </>
+          )}
         </div>
       </CollapsibleContent>
     </Collapsible>

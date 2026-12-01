@@ -56,6 +56,7 @@ type Org struct {
 	MaxMemoryMB int `json:"max_memory_mb"`
 	MaxCPUMilli int `json:"max_cpu_milli"`
 	MaxPreviews int `json:"max_previews"`
+	MaxStaticMB int `json:"max_static_mb"`
 	// TerminalForMembers lets members (not only owners) open terminals into containers.
 	TerminalForMembers bool `json:"terminal_for_members"`
 }
@@ -322,11 +323,16 @@ const (
 	// ServiceBackground runs without a port, domains or ingress: queue consumers and other
 	// processes nothing connects to. Its liveness is the container running, or Health.Command.
 	ServiceBackground ServiceKind = "background"
+	// ServiceKindStatic serves pre-built static assets directly from the ingress edge proxy
+	// with zero running containers.
+	ServiceKindStatic ServiceKind = "static"
+	// ServiceStatic is an alias for ServiceKindStatic matching the other ServiceKind constants.
+	ServiceStatic = ServiceKindStatic
 )
 
 // ValidServiceKind reports whether k is a known kind (the empty kind is not: Defaults sets it).
 func ValidServiceKind(k ServiceKind) bool {
-	return k == ServiceHTTP || k == ServiceGRPC || k == ServiceBackground
+	return k == ServiceHTTP || k == ServiceGRPC || k == ServiceBackground || k == ServiceKindStatic
 }
 
 type Service struct {
@@ -340,11 +346,12 @@ type Service struct {
 	Slug           string      `json:"slug"`
 	Name           string      `json:"name"`
 	Source         Source      `json:"source"`
-	Kind           ServiceKind `json:"kind"` // http (default) | grpc | background
-	Port           int         `json:"port"` // container port; 0 = not exposed (worker / internal)
+	Kind           ServiceKind   `json:"kind"` // http (default) | grpc | background | static
+	Static         *StaticConfig `json:"static,omitempty"`
+	Port           int           `json:"port"` // container port; 0 = not exposed (worker / internal / static)
 	// ExtraPorts lists up to 4 additional internal container ports published on the backend
 	// address (e.g. OTLP 4317/4318 on a Grafana LGTM/Jaeger/VictoriaTraces service).
-	ExtraPorts     []int       `json:"extra_ports,omitempty"`
+	ExtraPorts     []int         `json:"extra_ports,omitempty"`
 	Public         bool        `json:"public"`
 	Replicas       int         `json:"replicas"`
 	// Autoscale, when set, moves Replicas between its bounds in production (autoscale.go).
@@ -444,7 +451,7 @@ func (s *Service) CreatedAsDatabase() bool {
 // IsWeb reports whether s is a public web service: analytics can only track those.
 func (s *Service) IsWeb() bool {
 	return s.Source.Type != SourceDatabase && s.Source.Type != SourceWorker &&
-		s.Port > 0 && s.Public && s.Platform == ""
+		(s.Port > 0 || s.Kind == ServiceKindStatic) && s.Public && s.Platform == ""
 }
 
 // Volume is a named Docker volume owned by the service. Host paths are never allowed.
@@ -487,6 +494,13 @@ type DuckDBR2 struct {
 func (s *Service) Defaults() {
 	if s.Kind == "" {
 		s.Kind = ServiceHTTP
+	}
+	if s.Kind == ServiceKindStatic {
+		if s.Static == nil {
+			s.Static = DefaultStaticConfig()
+		} else {
+			s.Static.Defaults()
+		}
 	}
 	if s.ProductionDeploy == "" {
 		s.ProductionDeploy = ProductionDeployAuto
@@ -540,6 +554,7 @@ type DeployStatus string
 const (
 	DeployQueued     DeployStatus = "queued"
 	DeployBuilding   DeployStatus = "building"
+	DeployStaging    DeployStatus = "staging"
 	DeployStarting   DeployStatus = "starting"
 	DeployHealthy    DeployStatus = "healthy"
 	DeploySwitching  DeployStatus = "switching"
@@ -559,7 +574,7 @@ const (
 // yet, so a cancel needs no cleanup on nodes.
 func (s DeployStatus) PreStart() bool {
 	switch s {
-	case DeployQueued, DeployDispatching, DeployWaitingRunner, DeployBuilding, DeployArtifactReady:
+	case DeployQueued, DeployDispatching, DeployWaitingRunner, DeployBuilding, DeployArtifactReady, DeployStaging:
 		return true
 	}
 	return false
@@ -613,6 +628,14 @@ type Deployment struct {
 	// just does not pick it up.
 	AwaitingApproval bool      `json:"awaiting_approval,omitempty"`
 	AwaitingSince    time.Time `json:"awaiting_since,omitzero"`
+	// Static site bundle metadata (Kind == ServiceKindStatic).
+	StaticBundleID       string               `json:"static_bundle_id,omitempty"`
+	StaticBundleSHA256   string               `json:"static_bundle_sha256,omitempty"`
+	StaticBundleSize     int64                `json:"static_bundle_size,omitempty"`
+	StaticFileCount      int                  `json:"static_file_count,omitempty"`
+	StaticStorageBackend StaticStorageBackend `json:"static_storage_backend,omitempty"`
+	StaticStorageKey     string               `json:"-"`
+	StaticRulesJSON      string               `json:"-"`
 }
 
 // DeployEvent is one line of a deployment's timeline.

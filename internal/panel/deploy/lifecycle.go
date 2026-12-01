@@ -250,6 +250,9 @@ func (o *Orchestrator) OnHello(ctx context.Context, node core.Node, hello *agent
 	if o.cfg.StorageReturned != nil {
 		o.bg.Go(func() { o.cfg.StorageReturned(context.WithoutCancel(ctx), node.ID) })
 	}
+	if node.Ingress && hello.GetStaticEdge() {
+		o.bg.Go(func() { o.syncStaticBundlesToNode(node.ID) })
+	}
 	changed := false
 	var untracked []string // container ids
 	var exited []core.Instance

@@ -161,6 +161,8 @@ type Deps struct {
 	ExternalAllowlists ExternalAllowlists
 	// DatabaseIngress is the optional multi-ingress mode of database external access
 	// (external_ingress.go). Nil: its routes work on the settings but nothing is configured.
+	// StaticStore manages zero-container static site .site bundle storage (local, internal_s3, external_s3).
+	StaticStore StaticStorageManager
 	DatabaseIngress DatabaseIngress
 	// DNSResolver backs POST .../external-access/dns-check (external.go). Nil: net.DefaultResolver.
 	DNSResolver DNSResolver
@@ -273,6 +275,10 @@ type server struct {
 	backupDownloads revealLimiter
 	// backupKeyRotations throttles Argon2id backup passphrase rotations per user and org (backup_ext.go, p2.go).
 	backupKeyRotations revealLimiter
+	// staticUploads throttles direct static site uploads per org and per user (static.go).
+	staticUploads      revealLimiter
+	staticUploadMu     sync.Mutex
+	staticUploadActive map[string]int
 	// importTx counts imports holding their write transaction; tests assert no network I/O
 	// happens while it is non-zero (portable.go).
 	importTx atomic.Int32
@@ -358,6 +364,8 @@ func newServer(d Deps) *server {
 	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
 	s.backupDownloads = revealLimiter{limit: backupDownloadsPerMinute, window: time.Minute}
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
+	s.staticUploads = revealLimiter{limit: 10, window: time.Minute}
+	s.staticUploadActive = map[string]int{}
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.deployHooks = revealLimiter{limit: deployHookPerHookPerMin, window: time.Minute}
@@ -555,6 +563,11 @@ func (s *server) routes() http.Handler {
 				r.Get("/", s.getPlatformEdgeCache)
 				r.Put("/", s.putPlatformEdgeCache)
 			})
+			r.Route("/platform/static-storage", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.getPlatformStaticStorage)
+				r.Put("/", s.putPlatformStaticStorage)
+			})
 			r.Route("/platform/edge", func(r chi.Router) {
 				r.Use(s.requireAdmin)
 				r.Get("/overview", s.getEdgeOverview)
@@ -722,6 +735,10 @@ func (s *server) routes() http.Handler {
 				r.With(member).Post("/services/{service}/domains", s.createDomainP2)
 				r.Get("/services/{service}/deployments", s.listDeployments)
 				r.With(member).Post("/services/{service}/deployments", s.createDeployment)
+				r.With(member).Post("/services/{service}/static-upload", s.uploadStaticSite)
+				r.Get("/static-storage", s.getOrgStaticStorage)
+				r.With(owner).Put("/static-storage", s.putOrgStaticStorage)
+				r.With(owner).Delete("/static-storage", s.deleteOrgStaticStorage)
 				r.With(member).Post("/services/{service}/migrate-backend", s.migrateBackend)
 				r.Get("/services/{service}/logs", s.serviceLogs)
 				r.Get("/services/{service}/logs/retention", s.logRetention)

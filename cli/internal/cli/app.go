@@ -237,6 +237,9 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		*in.strs["instance"] = id
 	}
 	in.defaultTokenSource()
+	if in.spec.name == "deployment create" && in.staticDir != "" {
+		return deployStaticDir(ctx, s, normalized, h, in, out, errOut)
+	}
 	if err := in.resolve(fs); err != nil {
 		return err
 	}

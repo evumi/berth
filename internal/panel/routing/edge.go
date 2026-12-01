@@ -100,6 +100,12 @@ func (r *Refresher) edgeStorage(nodeID string) bool {
 	return ok && c.EdgeStorage(nodeID)
 }
 
+// staticEdge reports whether the node's agent serves EdgeHost.static; unknown counts as "no".
+func (r *Refresher) staticEdge(nodeID string) bool {
+	c, ok := r.relayCaps.(interface{ StaticEdge(string) bool })
+	return ok && c.StaticEdge(nodeID)
+}
+
 // SetEdge installs the edge source. Call before the first push; nil: no hostname goes through
 // the edge.
 func (r *Refresher) SetEdge(src EdgeSource) {

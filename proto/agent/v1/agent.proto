@@ -27,6 +27,32 @@ service AgentService {
   // offered to; a transfer is streamed once. The last chunk has eof and the sha256 of every
   // data byte. A separate HTTP/2 stream, like the volume transfers.
   rpc FetchImport(FetchImportRequest) returns (stream VolumeChunk);
+  // Zero-container static site bundle transfers: builder uploads a built .site packfile to
+  // the panel (UploadStaticBundle), and ingress nodes pull .site packfiles (FetchStaticBundle).
+  // Separate HTTP/2 streams so bulk bytes never block the Connect control stream.
+  rpc UploadStaticBundle(stream StaticBundleChunk) returns (StaticBundleAck);
+  rpc FetchStaticBundle(FetchStaticBundleRequest) returns (stream StaticBundleChunk);
+}
+
+message StaticBundleChunk {
+  string transfer_id = 1;
+  string token = 2;
+  bytes data = 3;    // at most 1 MiB
+  bool eof = 4;
+  string sha256 = 5; // hex, on the eof chunk only
+}
+
+message StaticBundleAck {
+  int64 size_bytes = 1;
+  string sha256 = 2;
+}
+
+message FetchStaticBundleRequest {
+  string transfer_id = 1;
+  string token = 2;
+  // bundle_id allows an authenticated ingress node to recover a missing local .site bundle
+  // on demand when transfer_id is empty.
+  string bundle_id = 3;
 }
 
 // VolumeChunk is a piece of a volume's tar stream. The first message of a SendVolume stream
@@ -253,6 +279,10 @@ message Hello {
   bool backup_restore = 411;
   // Understands RunVolumeBackup and RunVolumeRestore (application volume backups & swaps).
   bool volume_backup = 412;
+  // Serves EdgeHost.static (zero-container static site packfiles on ingress nodes).
+  bool static_edge = 420;
+  // Supports Build.static_site (zero-image BuildKit tar export and .site packfile creation).
+  bool static_build = 421;
 }
 
 message RunningJob {
@@ -496,6 +526,8 @@ message CommandResult {
     RestoreResult restore = 70;
     VolumeBackupResult volume_backup = 71;
     VolumeRestoreResult volume_restore = 72;
+    StageStaticBundleResult stage_static_bundle = 75;
+    PruneStaticBundlesResult prune_static_bundles = 76;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -559,6 +591,11 @@ message BuildResult {
   bool files_checked = 9;
   string worker_lockfile = 10; // generated bun.lock; persisted with the immutable worker revision
   string platform = 11;        // Build.platform the image was built for ("" when none was asked)
+  // Static site build outputs (Build.static_site = true).
+  string static_bundle_sha256 = 15;
+  int64 static_bundle_size = 16;
+  int32 static_file_count = 17;
+  bytes static_rules_json = 18;
 }
 
 message HealthResult { bool healthy = 1; string detail = 2; }
@@ -773,6 +810,9 @@ message PanelMessage {
     RunRestore run_restore = 70;
     RunVolumeBackup run_volume_backup = 71;
     RunVolumeRestore run_volume_restore = 72;
+    // Zero-container static site bundle lifecycle on ingress nodes (Hello.static_edge).
+    StageStaticBundle stage_static_bundle = 75;
+    PruneStaticBundles prune_static_bundles = 76;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1342,6 +1382,49 @@ message Build {
   // installation tokens, GitLab and Gitea access tokens). A GitLab deploy token minted for one
   // build only authenticates with its own username.
   string git_user = 26;
+  // Zero-container static site build configuration.
+  bool static_site = 30;
+  string static_output_dir = 31;
+  repeated string static_build_command = 32;
+  StaticBundleTarget static_upload = 33;
+}
+
+message StaticBundleTarget {
+  string transfer_id = 1;
+  string token = 2;
+  S3Target s3 = 3;
+  string object_key = 4;
+  // Serialized core.StaticConfig from the service so declarative rules merge with berth.json
+  // and take precedence over _redirects / _headers files.
+  bytes static_config_json = 5;
+}
+
+message StageStaticBundle {
+  string bundle_id = 1;
+  string sha256 = 2;
+  int64 size_bytes = 3;
+  string transfer_id = 4;
+  string token = 5;
+  S3Target s3 = 6;
+  string object_key = 7;
+}
+
+message StageStaticBundleResult {
+  string bundle_id = 1;
+  string sha256 = 2;
+  int64 size_bytes = 3;
+  bool cached = 4;
+}
+
+message PruneStaticBundles {
+  repeated string remove_bundle_ids = 1;
+  repeated string keep_bundle_ids = 2;
+  bool prune_unlisted = 3;
+}
+
+message PruneStaticBundlesResult {
+  int32 removed = 1;
+  int64 freed_bytes = 2;
 }
 
 message CheckHealth {
@@ -1466,6 +1549,18 @@ message EdgeHost {
   // host: the gate, toolbar, WAF, scripts, geo routing and analytics fields above are ignored,
   // and only an agent with Hello.edge_storage understands it. Unset: an ordinary application host.
   EdgeStorage storage = 220;
+  // A zero-container static site hosted directly by the edge proxy from a staged .site bundle.
+  // Gate, toolbar, WAF, scripts, geo and analytics remain active. Only sent to agents with Hello.static_edge.
+  EdgeStatic static = 230;
+}
+
+message EdgeStatic {
+  string bundle_id = 1;
+  string sha256 = 2;
+  bool spa_fallback = 3;
+  bool clean_urls = 4;
+  string not_found_page = 5;
+  bytes rules_json = 6;
 }
 
 // EdgeStorage turns an EdgeHost into a public bucket's storage host.

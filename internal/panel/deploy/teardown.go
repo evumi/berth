@@ -216,6 +216,11 @@ func (o *Orchestrator) teardownService(ctx context.Context, os store.OrgStore, s
 			o.queueCleanup(n, cleanupItem{kind: core.RemoveVolumesKind, org: os.OrgID(), svc: svc.ID})
 		}
 	}
+	if svc.Kind == core.ServiceKindStatic {
+		for _, e := range envs {
+			o.cleanupStaticBundles(ctx, os, svc.ID, e.ID, rep)
+		}
+	}
 	if f := o.hooks.ServiceDeleting; f != nil {
 		vars, err := f(ctx, os, svc)
 		if err != nil {
@@ -450,6 +455,9 @@ func (o *Orchestrator) TeardownEnvironment(ctx context.Context, orgID, envID str
 	}
 	stopErr := o.StopEnvironment(ctx, orgID, envID)
 	for _, svc := range svcs {
+		if svc.Kind == core.ServiceKindStatic {
+			o.cleanupStaticBundles(ctx, os, svc.ID, env.ID, nil)
+		}
 		if keep[svc.ID] {
 			continue
 		}

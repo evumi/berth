@@ -82,6 +82,19 @@ type Config struct {
 	Predeploy    []string      `json:"predeploy,omitempty"`
 	// Worker configures a Git-sourced (full-stack) Worker's build; other services ignore it.
 	Worker *WorkerApp `json:"worker,omitempty"`
+	// Static configures a zero-container static site's build and edge serving rules.
+	Static *StaticApp `json:"static,omitempty"`
+}
+
+// StaticApp is berth.json's "static" section. Pointer booleans distinguish omitted fields from explicit false.
+type StaticApp struct {
+	OutputDir    string                `json:"output_dir,omitempty"`
+	BuildCommand []string              `json:"build_command,omitempty"`
+	SPAFallback  *bool                 `json:"spa_fallback,omitempty"`
+	CleanURLs    *bool                 `json:"clean_urls,omitempty"`
+	NotFoundPage string                `json:"not_found_page,omitempty"`
+	Redirects    []core.StaticRedirect `json:"redirects,omitempty"`
+	Headers      []core.StaticHeader   `json:"headers,omitempty"`
 }
 
 // Worker app frameworks. A preset only supplies defaults; every field can be set explicitly.
@@ -330,7 +343,71 @@ func ParseBerth(b []byte) (*Config, error) {
 		}
 		c.Worker = w
 	}
+	if raw, ok := top["static"]; ok && !isNull(raw) {
+		st, err := parseStaticApp(raw)
+		if err != nil {
+			return nil, err
+		}
+		c.Static = st
+	}
 	return c, nil
+}
+
+func parseStaticApp(raw json.RawMessage) (*StaticApp, error) {
+	var s StaticApp
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
+		return nil, ferr("static", "%s", jsonErr(err))
+	}
+	if s.OutputDir != "" && s.OutputDir != "." {
+		if !ValidAppPath(s.OutputDir) {
+			return nil, ferr("static.output_dir", "must be a clean relative path without ..")
+		}
+	}
+	if s.BuildCommand != nil {
+		if err := validArgv(s.BuildCommand, "static.build_command"); err != nil {
+			return nil, err
+		}
+	}
+	if s.NotFoundPage != "" {
+		if err := validPath(s.NotFoundPage); err != nil {
+			return nil, ferr("static.not_found_page", "%s", err.Error())
+		}
+	}
+	if len(s.Redirects) > 200 {
+		return nil, ferr("static.redirects", "at most 200 redirect rules")
+	}
+	for i, r := range s.Redirects {
+		f := fmt.Sprintf("static.redirects[%d]", i)
+		if err := validPath(r.From); err != nil {
+			return nil, ferr(f+".from", "%s", err.Error())
+		}
+		if strings.TrimSpace(r.To) == "" || len(r.To) > MaxPathBytes {
+			return nil, ferr(f+".to", "must be non-empty and under %d bytes", MaxPathBytes)
+		}
+		switch r.Status {
+		case 0, 200, 301, 302, 307, 308, 404:
+		default:
+			return nil, ferr(f+".status", "must be 200, 301, 302, 307, 308 or 404")
+		}
+		if r.Status == 200 && (!strings.HasPrefix(r.To, "/") || strings.HasPrefix(r.To, "//")) {
+			return nil, ferr(f+".to", "200 rewrites must target a same-site path starting with /")
+		}
+	}
+	if len(s.Headers) > 100 {
+		return nil, ferr("static.headers", "at most 100 header rule groups")
+	}
+	for i, h := range s.Headers {
+		f := fmt.Sprintf("static.headers[%d]", i)
+		if err := validPath(h.Path); err != nil {
+			return nil, ferr(f+".path", "%s", err.Error())
+		}
+		if len(h.Headers) == 0 {
+			return nil, ferr(f+".headers", "must specify at least one header")
+		}
+	}
+	return &s, nil
 }
 
 // ParseVercel reads the crons of a vercel.json ({path, schedule}); everything else in it is

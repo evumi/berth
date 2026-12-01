@@ -2,8 +2,8 @@ import { useQuery } from '@tanstack/react-query'
 import * as React from 'react'
 import { onServerWarnings } from '@/lib/api'
 import { q } from '@/lib/queries'
-import type { Org, QuotaLimits } from '@/lib/types'
-import { cn } from '@/lib/utils'
+import type { Org } from '@/lib/types'
+import { cn, fmtBytes } from '@/lib/utils'
 import { quotaWarningText, useT } from '@/i18n'
 import { ErrorState } from './common'
 import { SettingsCapacity, resourceCPU, resourceMemory } from './resources'
@@ -55,7 +55,8 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   }
   const { usage: u, limits: effective, capacity, cpu_accounting } = query.data
   const cpuUsed = cpu_accounting === 'requests' ? u.cpu_request_milli : u.cpu_milli
-  const eff = (k: keyof QuotaLimits) => ({ limit: effective[k], isDefault: limits[k] === 0 })
+  const eff = (k: 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews') => ({ limit: effective[k], isDefault: limits[k] === 0 })
+  const staticLimitBytes = (effective.max_static_mb || 1024) * 1024 * 1024
   const n = (x: number) => String(x)
   // Compare with the planning budget: a worker that is briefly disconnected or cordoned is not
   // a team going over capacity (older panels have no planning field and use allocatable).
@@ -74,6 +75,13 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
         <Meter label={t.quota.previews} used={u.previews} fmt={n} {...eff('max_previews')} />
         <Meter label={t.quota.memory} used={u.memory_mb} fmt={resourceMemory} {...eff('max_memory_mb')} />
         <Meter label={cpu_accounting === 'requests' ? t.quota.cpuRequests : t.quota.cpuLimits} used={cpuUsed} fmt={resourceCPU} {...eff('max_cpu_milli')} />
+        <Meter
+          label={t.quota.staticStorage}
+          used={u.static_bytes ?? 0}
+          limit={staticLimitBytes}
+          fmt={fmtBytes}
+          isDefault={!limits.max_static_mb}
+        />
       </div>
       <p className="font-desc text-xs text-description">{cpu_accounting === 'requests' ? t.quota.requestsHint : t.quota.footprintHint}</p>
       <p className="font-desc text-xs text-description">{t.quota.cpuTotals(resourceCPU(u.cpu_request_milli), resourceCPU(u.cpu_milli))}</p>

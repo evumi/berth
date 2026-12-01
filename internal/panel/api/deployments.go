@@ -122,6 +122,10 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 	d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
 	switch req.Mode {
 	case "", "rebuild":
+		if svc.Kind == core.ServiceKindStatic && svc.Source.RepoURL == "" {
+			s.writeError(w, r, invalid("source.repo_url", "This static site has no Git repository configured. Deploy a local directory with 'berth deploy --service <id> --dir ./dist' or connect a repository."))
+			return
+		}
 	case "redeploy":
 		if req.Ref != "" {
 			s.writeError(w, r, invalid("ref", "redeploy uses the live image; omit ref"))
@@ -132,11 +136,21 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
-		if live.Image == "" {
-			s.writeError(w, r, conflict("the live deployment has no image to reuse"))
+		if live.Image == "" && live.StaticBundleSHA256 == "" {
+			s.writeError(w, r, conflict("the live deployment has no artifact to reuse"))
 			return
 		}
 		d.Image, d.CommitSHA, d.CommitMessage = live.Image, live.CommitSHA, live.CommitMessage
+		if live.StaticBundleSHA256 != "" {
+			d.RollbackOf = live.ID
+			d.StaticBundleID = live.StaticBundleID
+			d.StaticBundleSHA256 = live.StaticBundleSHA256
+			d.StaticBundleSize = live.StaticBundleSize
+			d.StaticFileCount = live.StaticFileCount
+			d.StaticStorageBackend = live.StaticStorageBackend
+			d.StaticStorageKey = live.StaticStorageKey
+			d.StaticRulesJSON = live.StaticRulesJSON
+		}
 	default:
 		s.writeError(w, r, invalid("mode", "mode must be rebuild or redeploy"))
 		return
@@ -195,8 +209,8 @@ func (s *server) rollbackDeployment(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if target.Image == "" {
-		s.writeError(w, r, invalid("", "this deployment has no image to roll back to"))
+	if target.Image == "" && target.StaticBundleSHA256 == "" {
+		s.writeError(w, r, invalid("", "this deployment has no image or static bundle to roll back to"))
 		return
 	}
 	env, err := os.Environment(ctx, target.EnvironmentID)
@@ -220,6 +234,10 @@ func (s *server) rollbackDeployment(w http.ResponseWriter, r *http.Request) {
 	}
 	d := &core.Deployment{ServiceID: target.ServiceID, EnvironmentID: target.EnvironmentID, Trigger: "rollback",
 		Image: target.Image, CommitSHA: target.CommitSHA, CommitMessage: target.CommitMessage, RollbackOf: target.ID,
+		StaticBundleID: target.StaticBundleID, StaticBundleSHA256: target.StaticBundleSHA256,
+		StaticBundleSize: target.StaticBundleSize, StaticFileCount: target.StaticFileCount,
+		StaticStorageBackend: target.StaticStorageBackend, StaticStorageKey: target.StaticStorageKey,
+		StaticRulesJSON: target.StaticRulesJSON,
 		CreatedBy: s.user(r).ID, OverrideReason: req.OverrideReason}
 	if err := s.enqueue(r, os, d); err != nil {
 		s.writeError(w, r, err)
@@ -239,7 +257,7 @@ func (s *server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done := false
-	for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStarting} {
+	for _, from := range []core.DeployStatus{core.DeployQueued, core.DeployDispatching, core.DeployWaitingRunner, core.DeployArtifactReady, core.DeployBuilding, core.DeployStaging, core.DeployStarting} {
 		err := os.UpdateDeploymentStatus(ctx, id, from, core.DeployCancelled, "cancelled by user", s.now())
 		if err == nil {
 			done = true

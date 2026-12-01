@@ -78,6 +78,7 @@ function step(s: DeployStatus): 'queued' | 'building' | 'starting' | undefined {
     case 'artifact_ready':
       return 'building'
     case 'starting':
+    case 'staging':
     case 'healthy':
     case 'switching':
       return 'starting'
@@ -88,9 +89,9 @@ function step(s: DeployStatus): 'queued' | 'building' | 'starting' | undefined {
  * A service's phase from its latest and its live deployment. A rolling update keeps the old
  * version serving, so "latest is not live" alone never means unavailable.
  */
-export function servicePhase(st: ServiceEnvStatus | undefined): ServicePhase {
+export function servicePhase(st: ServiceEnvStatus | undefined, isStatic = false): ServicePhase {
   if (!st?.status) return 'pending'
-  const serving = !!st.live_deployment_id && st.instances > 0
+  const serving = !!st.live_deployment_id && (isStatic || st.instances > 0)
   const s = step(st.status)
   if (s) return serving ? 'updating' : s
   switch (st.status) {
@@ -113,9 +114,9 @@ const STEPS: ServicePhase[] = ['queued', 'building', 'starting']
  * out once another one is.
  */
 export function previewReadiness(env: Pick<Environment, 'id'>, services: ServiceWithStatus[]): PreviewReadiness {
-  const all = services.map((s) => ({ id: s.id, name: s.name, st: serviceStatusFor(s, env.id) }))
+  const all = services.map((s) => ({ id: s.id, name: s.name, isStatic: s.kind === 'static', st: serviceStatusFor(s, env.id) }))
   const deployed = all.filter((s) => s.st?.status)
-  const list = deployed.map((s) => ({ id: s.id, name: s.name, phase: servicePhase(s.st) }))
+  const list = deployed.map((s) => ({ id: s.id, name: s.name, phase: servicePhase(s.st, s.isStatic) }))
   const ready = list.filter((s) => SERVING.includes(s.phase)).length
   const total = list.length
   const has = (p: ServicePhase) => list.some((s) => s.phase === p)

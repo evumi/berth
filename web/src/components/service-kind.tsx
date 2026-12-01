@@ -6,7 +6,7 @@ import { useT } from '@/i18n'
 import { CommandEditor } from './command-editor'
 import { Field, Input } from './ui/input'
 
-export const SERVICE_KINDS: ServiceKind[] = ['http', 'grpc', 'background']
+export const SERVICE_KINDS: ServiceKind[] = ['http', 'grpc', 'background', 'static']
 
 /** The kind of a service as read from the API: an older panel sends none (http). */
 export function serviceKind(svc: Pick<Service, 'kind'>): ServiceKind {
@@ -35,13 +35,14 @@ export function kindPatch(
 ): Pick<CreateServiceInput, 'kind' | 'port' | 'public' | 'instance_addressing' | 'health'> {
   const fixed = svc.source.type === 'database' || svc.source.type === 'worker'
   const background = !fixed && k.kind === 'background'
+  const isStatic = !fixed && k.kind === 'static'
   const kind = fixed ? serviceKind(svc) : k.kind
   return {
     ...(fixed ? {} : { kind }),
-    port: background ? 0 : base.port,
+    port: background || isStatic ? 0 : base.port,
     public: !background && base.public,
-    // A background service has no port to address; the API refuses the flag.
-    ...(background && svc.instance_addressing ? { instance_addressing: false } : {}),
+    // A background or static service has no container port to address; the API refuses the flag.
+    ...((background || isStatic) && svc.instance_addressing ? { instance_addressing: false } : {}),
     health: {
       path: kind === 'http' ? base.healthPath : '',
       grpc_service: kind === 'grpc' ? k.grpcService.trim() : '',
@@ -56,7 +57,7 @@ export function ServiceKindPicker({ value, onChange, disabled }: { value: Servic
   return (
     <div>
       <div className="mb-2 text-base font-medium text-title">{t.serviceKind.label}</div>
-      <div role="radiogroup" aria-label={t.serviceKind.label} className="grid gap-2 sm:grid-cols-3">
+      <div role="radiogroup" aria-label={t.serviceKind.label} className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
         {SERVICE_KINDS.map((k) => {
           const active = value === k
           return (

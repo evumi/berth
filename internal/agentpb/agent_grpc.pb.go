@@ -127,11 +127,13 @@ var EnrollService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	AgentService_Connect_FullMethodName       = "/berth.agent.v1.AgentService/Connect"
-	AgentService_Renew_FullMethodName         = "/berth.agent.v1.AgentService/Renew"
-	AgentService_SendVolume_FullMethodName    = "/berth.agent.v1.AgentService/SendVolume"
-	AgentService_ReceiveVolume_FullMethodName = "/berth.agent.v1.AgentService/ReceiveVolume"
-	AgentService_FetchImport_FullMethodName   = "/berth.agent.v1.AgentService/FetchImport"
+	AgentService_Connect_FullMethodName            = "/berth.agent.v1.AgentService/Connect"
+	AgentService_Renew_FullMethodName              = "/berth.agent.v1.AgentService/Renew"
+	AgentService_SendVolume_FullMethodName         = "/berth.agent.v1.AgentService/SendVolume"
+	AgentService_ReceiveVolume_FullMethodName      = "/berth.agent.v1.AgentService/ReceiveVolume"
+	AgentService_FetchImport_FullMethodName        = "/berth.agent.v1.AgentService/FetchImport"
+	AgentService_UploadStaticBundle_FullMethodName = "/berth.agent.v1.AgentService/UploadStaticBundle"
+	AgentService_FetchStaticBundle_FullMethodName  = "/berth.agent.v1.AgentService/FetchStaticBundle"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -154,6 +156,11 @@ type AgentServiceClient interface {
 	// offered to; a transfer is streamed once. The last chunk has eof and the sha256 of every
 	// data byte. A separate HTTP/2 stream, like the volume transfers.
 	FetchImport(ctx context.Context, in *FetchImportRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[VolumeChunk], error)
+	// Zero-container static site bundle transfers: builder uploads a built .site packfile to
+	// the panel (UploadStaticBundle), and ingress nodes pull .site packfiles (FetchStaticBundle).
+	// Separate HTTP/2 streams so bulk bytes never block the Connect control stream.
+	UploadStaticBundle(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[StaticBundleChunk, StaticBundleAck], error)
+	FetchStaticBundle(ctx context.Context, in *FetchStaticBundleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StaticBundleChunk], error)
 }
 
 type agentServiceClient struct {
@@ -238,6 +245,38 @@ func (c *agentServiceClient) FetchImport(ctx context.Context, in *FetchImportReq
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_FetchImportClient = grpc.ServerStreamingClient[VolumeChunk]
 
+func (c *agentServiceClient) UploadStaticBundle(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[StaticBundleChunk, StaticBundleAck], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[4], AgentService_UploadStaticBundle_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[StaticBundleChunk, StaticBundleAck]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_UploadStaticBundleClient = grpc.ClientStreamingClient[StaticBundleChunk, StaticBundleAck]
+
+func (c *agentServiceClient) FetchStaticBundle(ctx context.Context, in *FetchStaticBundleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StaticBundleChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AgentService_ServiceDesc.Streams[5], AgentService_FetchStaticBundle_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[FetchStaticBundleRequest, StaticBundleChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_FetchStaticBundleClient = grpc.ServerStreamingClient[StaticBundleChunk]
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -258,6 +297,11 @@ type AgentServiceServer interface {
 	// offered to; a transfer is streamed once. The last chunk has eof and the sha256 of every
 	// data byte. A separate HTTP/2 stream, like the volume transfers.
 	FetchImport(*FetchImportRequest, grpc.ServerStreamingServer[VolumeChunk]) error
+	// Zero-container static site bundle transfers: builder uploads a built .site packfile to
+	// the panel (UploadStaticBundle), and ingress nodes pull .site packfiles (FetchStaticBundle).
+	// Separate HTTP/2 streams so bulk bytes never block the Connect control stream.
+	UploadStaticBundle(grpc.ClientStreamingServer[StaticBundleChunk, StaticBundleAck]) error
+	FetchStaticBundle(*FetchStaticBundleRequest, grpc.ServerStreamingServer[StaticBundleChunk]) error
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -282,6 +326,12 @@ func (UnimplementedAgentServiceServer) ReceiveVolume(*ReceiveVolumeRequest, grpc
 }
 func (UnimplementedAgentServiceServer) FetchImport(*FetchImportRequest, grpc.ServerStreamingServer[VolumeChunk]) error {
 	return status.Errorf(codes.Unimplemented, "method FetchImport not implemented")
+}
+func (UnimplementedAgentServiceServer) UploadStaticBundle(grpc.ClientStreamingServer[StaticBundleChunk, StaticBundleAck]) error {
+	return status.Errorf(codes.Unimplemented, "method UploadStaticBundle not implemented")
+}
+func (UnimplementedAgentServiceServer) FetchStaticBundle(*FetchStaticBundleRequest, grpc.ServerStreamingServer[StaticBundleChunk]) error {
+	return status.Errorf(codes.Unimplemented, "method FetchStaticBundle not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -358,6 +408,24 @@ func _AgentService_FetchImport_Handler(srv interface{}, stream grpc.ServerStream
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type AgentService_FetchImportServer = grpc.ServerStreamingServer[VolumeChunk]
 
+func _AgentService_UploadStaticBundle_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(AgentServiceServer).UploadStaticBundle(&grpc.GenericServerStream[StaticBundleChunk, StaticBundleAck]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_UploadStaticBundleServer = grpc.ClientStreamingServer[StaticBundleChunk, StaticBundleAck]
+
+func _AgentService_FetchStaticBundle_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(FetchStaticBundleRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AgentServiceServer).FetchStaticBundle(m, &grpc.GenericServerStream[FetchStaticBundleRequest, StaticBundleChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AgentService_FetchStaticBundleServer = grpc.ServerStreamingServer[StaticBundleChunk]
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -390,6 +458,16 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "FetchImport",
 			Handler:       _AgentService_FetchImport_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "UploadStaticBundle",
+			Handler:       _AgentService_UploadStaticBundle_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "FetchStaticBundle",
+			Handler:       _AgentService_FetchStaticBundle_Handler,
 			ServerStreams: true,
 		},
 	},

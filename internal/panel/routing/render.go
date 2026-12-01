@@ -90,6 +90,9 @@ type Options struct {
 	// NoEdgeStorage: the agent does not serve EdgeHost.storage (Hello.edge_storage), so a public
 	// bucket's domain keeps going to the panel's anonymous storage proxy on this node.
 	NoEdgeStorage bool
+	// NoStaticEdge: the agent does not serve EdgeHost.static (Hello.static_edge), so static site
+	// domains fail closed with 503 EdgeUnavailable on this node.
+	NoStaticEdge bool
 	// NodeTag is the ingress node's errorpage.NodeTag, sent in X-Berth-Id. Empty: no X-Berth-Id.
 	NodeTag string
 	// NodeID is the ingress node this document is for. An instance published on a loopback
@@ -188,6 +191,8 @@ type Input struct {
 	// websecure to the panel (which enforces strict read-only status-page-only dispatch) and
 	// receives platform certificate selection.
 	StatusPageHosts []string
+	// StaticDeployments holds live zero-container static site deployments keyed by [serviceID, envID].
+	StaticDeployments map[[2]string]core.LiveStaticDeployment
 }
 
 // Rendered is one dynamic config document plus what goes along with it.
@@ -692,6 +697,108 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			// older ingress agents (and for a private bucket, where it answers 404). It
 			// preserves object paths and streams response bodies.
 			d.HTTP.Routers[name] = router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: panelService, TLS: &struct{}{}, Middlewares: []string{compressMiddleware}}
+			continue
+		}
+		if sv := in.Services[dm.ServiceID]; sv.Kind == core.ServiceKindStatic {
+			if !sv.Public {
+				continue
+			}
+			if sv.Paused {
+				d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.ServicePaused, hostRule(host), 0)
+				continue
+			}
+			sd, hasStatic := in.StaticDeployments[[2]string{dm.ServiceID, dm.EnvironmentID}]
+			if !hasStatic || sd.BundleID == "" {
+				d.HTTP.Routers[NotReadyRouterPrefix+safe(dm.ID)] = pageRouter(d, opt, errorpage.DeploymentNotReady, hostRule(host), 0)
+				continue
+			}
+			// Static sites require the ingress edge proxy with Hello.static_edge; fail closed otherwise.
+			if opt.NoEdge || opt.NoStaticEdge {
+				d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.EdgeUnavailable, hostRule(host), 0)
+				continue
+			}
+			eh, onEdge := guards.host(dm.ID)
+			if onEdge {
+				if opt.NoMoe && eh.Script != nil && eh.Script.FailClosed {
+					d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+					continue
+				}
+				if opt.NoWAF && eh.WAF != nil && eh.WAF.FailClosed {
+					d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+					continue
+				}
+				if opt.NoWAFRules && eh.WAF != nil && eh.WAF.FailClosed && len(eh.WAF.Rules) > 0 {
+					d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+					continue
+				}
+				if opt.NoWAFRate && eh.WAF != nil && eh.WAF.FailClosed && slices.ContainsFunc(eh.WAF.Rules, func(r core.WAFRule) bool { return r.Rate != nil }) {
+					d.HTTP.Routers[name] = pageRouter(d, opt, errorpage.WAFUnavailable, hostRule(host), 0)
+					continue
+				}
+			}
+			if ae == nil {
+				ae = newEdge(in.Edge)
+			}
+			sc := sd.Static
+			if sc == nil {
+				sc = sv.Static
+			}
+			if sc == nil {
+				sc = core.DefaultStaticConfig()
+			}
+			dep := eh.Deployment
+			if dep == nil {
+				dep = &agentpb.EdgeDeployment{DeploymentId: sd.DeploymentID}
+			}
+			h := &agentpb.EdgeHost{
+				Host: host, OrgId: dm.OrgID, EnvId: dm.EnvironmentID, ServiceId: dm.ServiceID,
+				Protected: eh.Protected, Toolbar: eh.Toolbar, ForwardUser: eh.ForwardUser,
+				CacheOff: eh.CacheOff, Deployment: dep,
+				Static: &agentpb.EdgeStatic{
+					BundleId:     sd.BundleID,
+					Sha256:       sd.SHA256,
+					SpaFallback:  sc.SPAFallback,
+					CleanUrls:    sc.CleanURLs,
+					NotFoundPage: sc.NotFoundPage,
+					RulesJson:    []byte(sd.RulesJSON),
+				},
+			}
+			if onEdge {
+				if eh.Geo != nil {
+					h.GeoProfileJson, _ = json.Marshal(eh.Geo)
+				}
+				if eh.Script != nil && !opt.NoMoe {
+					h.ScriptProfileJson, _ = json.Marshal(eh.Script)
+				}
+				rulesOnly := opt.NoWAF && eh.WAF != nil && !eh.WAF.FailClosed && !opt.NoWAFRules && len(eh.WAF.Rules) > 0
+				if eh.WAF != nil && (!opt.NoWAF || rulesOnly) {
+					prof := eh.WAF
+					if opt.NoWAFRules && len(prof.Rules) > 0 {
+						c := *prof
+						c.Rules = nil
+						prof = &c
+					} else if opt.NoWAFRate {
+						c := *prof
+						c.Rules = slices.DeleteFunc(slices.Clone(prof.Rules), func(r core.WAFRule) bool { return r.Rate != nil })
+						if len(c.Rules) == 0 {
+							c.Rules = nil
+						}
+						prof = &c
+					}
+					h.WafProfileJson, _ = json.Marshal(prof)
+				}
+				if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
+					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
+				}
+			}
+			ae.Hosts = append(ae.Hosts, h)
+			r := router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}}
+			if noindex {
+				r.Middlewares = []string{robotsMW, compressMiddleware}
+			} else {
+				r.Middlewares = []string{compressMiddleware}
+			}
+			d.HTTP.Routers[name] = r
 			continue
 		}
 		if sv := in.Services[dm.ServiceID]; !live && sv.Paused && sv.Public {

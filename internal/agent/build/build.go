@@ -97,6 +97,12 @@ type Config struct {
 	// NewRedactor builds the redactor for one build from the values to hide. Nil: NewRedactor.
 	// internal/agent/redact can be plugged in here.
 	NewRedactor func(values []string) Redactor
+
+	// UploadStaticBundle uploads a built .site packfile to the panel when Build.static_site is
+	// true and no direct S3 target is specified. Nil: static builds without S3 fail at upload.
+	UploadStaticBundle func(ctx context.Context, target *agentpb.StaticBundleTarget, bundlePath, sha256 string) error
+	// StaticDial limits S3 endpoints static builds may dial directly. Zero value: public only.
+	StaticDial netguard.Policy
 }
 
 // DefaultBuildkitLimits are the per-daemon limits when Config leaves them 0: memory
@@ -269,6 +275,12 @@ func (b *Builder) Build(ctx context.Context, req *agentpb.Build, log func(chunk 
 		if p := req.GetPush(); p != nil {
 			hide = append(hide, p.GetPassword())
 		}
+		if su := req.GetStaticUpload(); su != nil {
+			hide = append(hide, su.GetToken())
+			if s3t := su.GetS3(); s3t != nil {
+				hide = append(hide, s3t.GetSecretKey())
+			}
+		}
 	}
 	red := b.cfg.NewRedactor(hide)
 	out := newLineWriter(red, log)
@@ -296,7 +308,7 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 	if req.GetPreview() && !idRe.MatchString(req.GetEnvironmentId()) {
 		return nil, errors.New("build: invalid preview environment id")
 	}
-	if req.GetImage() == "" || strings.ContainsAny(req.GetImage(), " \t\r\n,=") {
+	if !req.GetStaticSite() && (req.GetImage() == "" || strings.ContainsAny(req.GetImage(), " \t\r\n,=")) {
 		return nil, errors.New("build: invalid image name")
 	}
 	for k := range req.GetBuildSecrets() {
@@ -346,6 +358,10 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		out.Line("==> berth.json found (crons, predeploy)")
 	case pf.haveVercel:
 		out.Line("==> vercel.json found (crons)")
+	}
+
+	if req.GetStaticSite() {
+		return b.buildStatic(ctx, req, co, pf, out)
 	}
 
 	var sel selection

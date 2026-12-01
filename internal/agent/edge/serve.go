@@ -150,12 +150,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
-	r, releaseWAF := s.prepareWAFResponse(r, e)
+	var releaseWAF func()
+	r, releaseWAF = s.prepareWAFResponse(r, e)
 	defer releaseWAF()
 	if !s.inspectWAF(w, r, e, rid) {
 		return
 	}
 	if !s.scriptRequest(w, r, e) {
+		return
+	}
+	if e.static != nil {
+		s.serveStatic(w, r, t, e, v, rid)
 		return
 	}
 	s.proxy(w, r, t, e, v, rid)

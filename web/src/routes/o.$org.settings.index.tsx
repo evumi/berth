@@ -18,6 +18,7 @@ import { Callout, toast } from '@/components/ui/feedback'
 import { Switch } from '@/components/ui/menu'
 import { githubReturnSearch, type GitHubReturnSearch } from '@/lib/github-nav'
 import { QuotaUsage } from '@/components/quota'
+import { StaticStorageSettingsCard } from '@/components/static-storage-settings'
 import { SEC_BODY, SEC_FOOT, SEC_HEAD } from '@/components/project-settings'
 
 
@@ -41,6 +42,7 @@ const toValues = (o: Org) => ({
   max_memory_mb: String(o.max_memory_mb),
   max_cpu_milli: String(o.max_cpu_milli),
   max_previews: String(o.max_previews),
+  max_static_mb: String(o.max_static_mb ?? 0),
 })
 
 function OrgSettingsPage() {
@@ -61,6 +63,7 @@ function OrgSettingsPage() {
           max_memory_mb: Number(v.max_memory_mb) || 0,
           max_cpu_milli: Number(v.max_cpu_milli) || 0,
           max_previews: Number(v.max_previews) || 0,
+          max_static_mb: Number(v.max_static_mb) || 0,
         }),
       }),
     onSuccess: (o) => {
@@ -79,6 +82,7 @@ function OrgSettingsPage() {
     ['max_previews', t.orgSettings.maxPreviews],
     ['max_memory_mb', t.orgSettings.maxMemory],
     ['max_cpu_milli', t.orgSettings.maxCpu],
+    ['max_static_mb', t.orgSettings.maxStatic],
   ] as const
 
   // One form, one save bar: with quotas on the page it sits under both cards instead of each.
@@ -153,6 +157,7 @@ function OrgSettingsPage() {
         {canQuota && isOwner && <Card>{footer(t.orgSettings.quotasHint, 'rounded-lg border-t-0')}</Card>}
       </form>
       <TerminalCard org={org} enabled={data.terminal_for_members} canEdit={isOwner} />
+      <StaticStorageSettingsCard scope="org" org={org} canEdit={isOwner} />
     </>
   )
 }

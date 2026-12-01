@@ -111,6 +111,9 @@ type Config struct {
 	DataplaneMode string
 	// DataplaneSocket is its control socket (default <DataDir>/dataplane.sock).
 	DataplaneSocket string
+
+	// FetchStatic recovers a missing local .site bundle on demand from the panel (wired by Run).
+	FetchStatic func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
 }
 
 func (c *Config) defaults() {

@@ -25,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/runtimelogs"
 	"github.com/evumi/berth/internal/panel/sso"
+	"github.com/evumi/berth/internal/panel/staticstore"
 	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/templates"
 	"github.com/evumi/berth/internal/panel/uptime"
@@ -142,9 +143,16 @@ func mapError(err error) *Error {
 	var lde *logdrains.InputError
 	var otele *otel.InputError
 	var rle *runtimelogs.InputError
+	var ssie *staticstore.InputError
 	var mig *placement.MigrationError
 	var rge *core.RegionError
 	switch {
+	case errors.As(err, &ssie):
+		code := codeInvalid
+		if ssie.Code != "" {
+			code = ssie.Code
+		}
+		return &Error{Status: http.StatusUnprocessableEntity, Code: code, Message: ssie.Msg, Field: ssie.Field}
 	case errors.As(err, &mig):
 		return &Error{Status: http.StatusConflict, Code: codeDataMigrationRequired, Message: mig.Error(), Field: "deployment_regions", Conflicts: mig.Conflicts}
 	case errors.As(err, &rge):

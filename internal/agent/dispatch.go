@@ -18,6 +18,7 @@ import (
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/moeplugin"
+	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agent/otelplugin"
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agent/traefik"
@@ -96,6 +97,10 @@ type dispatcher struct {
 	// dbImport applies database dumps (RunImport); nil: refused.
 	dbImport    DatabaseImporter
 	dbImportSem chan struct{}
+
+	// staticClient opens a gRPC client to the panel for static bundle staging & uploads.
+	staticClient func() (agentpb.AgentServiceClient, error)
+	staticDial   netguard.Policy
 
 	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
 	// for hours and must not hold a command slot. nil: they share cmdSem (tests).
@@ -768,6 +773,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 
 	case *agentpb.PanelMessage_RunImport:
 		return d.runImport(ctx, id, c.RunImport)
+
+	case *agentpb.PanelMessage_StageStaticBundle:
+		return d.stageStaticBundle(ctx, c.StageStaticBundle)
+
+	case *agentpb.PanelMessage_PruneStaticBundles:
+		return d.pruneStaticBundles(c.PruneStaticBundles)
 
 	case *agentpb.PanelMessage_Backup:
 		req := c.Backup

@@ -288,6 +288,16 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if ident.Ingress {
 		cfg.EdgeLogs = edgelog.New()
 	}
+	var fetchStatic atomic.Pointer[func(ctx context.Context, bundleID, expectedSHA256, destPath string) error]
+	if cfg.FetchStatic == nil {
+		cfg.FetchStatic = func(ctx context.Context, bundleID, expectedSHA256, destPath string) error {
+			fn := fetchStatic.Load()
+			if fn == nil || *fn == nil {
+				return errors.New("panel connection unavailable")
+			}
+			return (*fn)(ctx, bundleID, expectedSHA256, destPath)
+		}
+	}
 	edgeRun := startEdgeWith(ctx, cfg, ident.NodeID, ident.Ingress, routes, deps.EdgeListen, deps.EdgeListenRetry)
 	defer edgeRun.close()
 	relayRun := startRelay(ctx, cfg, ident.Ingress, routes)
@@ -470,6 +480,23 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}}
 	defer conns.closeAll()
 	a.conns = conns
+	a.disp.staticDial = bkDial
+	a.disp.staticClient = func() (agentpb.AgentServiceClient, error) {
+		cc := a.conns.current()
+		if cc == nil {
+			return nil, errors.New("panel connection unavailable")
+		}
+		return agentpb.NewAgentServiceClient(cc), nil
+	}
+	recoveryFn := func(rctx context.Context, bundleID, expectedSHA256, destPath string) error {
+		return a.disp.fetchStaticBundleByID(rctx, bundleID, expectedSHA256, destPath)
+	}
+	fetchStatic.Store(&recoveryFn)
+	if sb, ok := a.disp.builder.(interface {
+		SetStaticUploader(func(ctx context.Context, target *agentpb.StaticBundleTarget, bundlePath, sha256 string) error)
+	}); ok {
+		sb.SetStaticUploader(a.disp.uploadStaticBundle)
+	}
 	addrs, _, ver := endpoints.dialList(a.dialMesh())
 	if _, err := conns.use(addrs[0]); err != nil {
 		return err
@@ -928,6 +955,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		WafRules:                true,
 		WafRateLimit:            true,
 		EdgeStorage:             true,
+		StaticEdge:              true,
+		StaticBuild:             a.disp.builder != nil,
 		Moe:                     true,
 		Otel:                    true,
 		Config:                  a.configStatus(),

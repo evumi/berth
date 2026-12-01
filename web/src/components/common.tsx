@@ -23,6 +23,7 @@ export function statusTone(s: StatusKey | 'none'): Tone {
     case 'artifact_ready':
     case 'queued':
     case 'building':
+    case 'staging':
     case 'starting':
     case 'healthy':
     case 'switching':

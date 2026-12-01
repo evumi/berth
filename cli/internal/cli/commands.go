@@ -72,6 +72,9 @@ type invocation struct {
 	shell                     string
 	table                     bool
 	wait                      bool
+	// static site direct upload flags (`berth deploy --dir`)
+	staticDir     string
+	staticMessage string
 }
 
 // bind declares the spec's flags on fs and returns the invocation that reads them.
@@ -143,6 +146,10 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 	}
 	if s.wait {
 		fs.BoolVar(&in.wait, "wait", false, "Follow the build log on stderr and exit non-zero unless the deployment goes live")
+	}
+	if s.name == "deployment create" {
+		fs.StringVar(&in.staticDir, "dir", "", "Local directory to package and upload directly to a static site (respects .berthignore)")
+		fs.StringVar(&in.staticMessage, "message", "", "Optional message for a --dir static upload deployment")
 	}
 	return in
 }

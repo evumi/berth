@@ -46,6 +46,7 @@ type patchOrgReq struct {
 	MaxMemoryMB *int            `json:"max_memory_mb"`
 	MaxCPUMilli *int            `json:"max_cpu_milli"`
 	MaxPreviews *int            `json:"max_previews"`
+	MaxStaticMB *int            `json:"max_static_mb"`
 	// TerminalForMembers lets members open terminals (owner).
 	TerminalForMembers *bool `json:"terminal_for_members"`
 }
@@ -86,6 +87,7 @@ func (s *server) patchOrg(w http.ResponseWriter, r *http.Request) {
 		{"max_memory_mb", req.MaxMemoryMB, &u.MaxMemoryMB, 1 << 24},
 		{"max_cpu_milli", req.MaxCPUMilli, &u.MaxCPUMilli, 1 << 24},
 		{"max_previews", req.MaxPreviews, &u.MaxPreviews, 10000},
+		{"max_static_mb", req.MaxStaticMB, &u.MaxStaticMB, 1 << 20},
 	}
 	for _, q := range quotas {
 		if q.in == nil {
@@ -148,6 +150,7 @@ func orgChanges(old *core.Org, u store.OrgUpdate) map[string]fieldChange {
 		{"max_memory_mb", old.MaxMemoryMB, u.MaxMemoryMB},
 		{"max_cpu_milli", old.MaxCPUMilli, u.MaxCPUMilli},
 		{"max_previews", old.MaxPreviews, u.MaxPreviews},
+		{"max_static_mb", old.MaxStaticMB, u.MaxStaticMB},
 	} {
 		if f.new != nil && *f.new != f.old {
 			out[f.name] = fieldChange{f.old, *f.new}

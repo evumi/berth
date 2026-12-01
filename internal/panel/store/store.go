@@ -159,6 +159,7 @@ type SystemStore interface {
 	// Project capabilities and Valkey (capabilities.go).
 	CapabilitySystemStore
 	ObjectStorageSystemStore
+	StaticSystemStore
 	// Cron (cron.go).
 	CronSystemStore
 	// Alerts and uptime monitors (alerts.go).
@@ -341,6 +342,7 @@ type OrgUpdate struct {
 	MaxMemoryMB        *int
 	MaxCPUMilli        *int
 	MaxPreviews        *int
+	MaxStaticMB        *int
 	TerminalForMembers *bool
 }
 
@@ -594,6 +596,7 @@ type OrgStore interface {
 	// Project capabilities and the project's Valkey (capabilities.go).
 	CapabilityStore
 	ObjectStorageStore
+	StaticStore
 	// Queue definitions and environment platform secrets (queues.go).
 	QueueStore
 	// Project API tokens (apitokens.go).
