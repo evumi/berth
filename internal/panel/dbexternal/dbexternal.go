@@ -42,12 +42,12 @@ const (
 // (HTTP 7000, gRPC 7001), Headscale (8085) and its STUN (3478), the tailnet (41641), Traefik's
 // API/metrics (8082, 8083 as install.sh sets them; 18082, 18083 the agent's defaults), the
 // agent's edge proxy for protected hostnames (8090 as install.sh sets it, 18090 the agent's
-// default), the agent's project config listener (7300), KV proxy (7301) and KV read endpoint (7302) and the development setup (18080, 18081,
+// default), the agent's project config listener (7300), KV proxy (7301), KV read endpoint (7302), OTel gRPC listener (7303), and the development setup (18080, 18081,
 // 18443). An external port is bound on every
 // address, so one of these would take over the platform's loopback listener (the edge's, which
 // Traefik sends other tenants' traffic to). The agent refuses its own configured ports and any
 // port a host process listens on as well.
-var reserved = map[int]bool{22: true, 80: true, 443: true, 3478: true, 7000: true, 7001: true, 7300: true, 7301: true, 7302: true, 8082: true, 8083: true, 8085: true,
+var reserved = map[int]bool{22: true, 80: true, 443: true, 3478: true, 7000: true, 7001: true, 7300: true, 7301: true, 7302: true, 7303: true, 8082: true, 8083: true, 8085: true,
 	8090: true, 18080: true, 18081: true, 18082: true, 18083: true, 18090: true, 18091: true, 18443: true, 41641: true}
 
 // Reserved lists the fixed reserved ports, sorted (docs and tests).

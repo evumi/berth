@@ -168,9 +168,14 @@ func TestTarget(t *testing.T) {
 	if err != nil || secret != "s3-secret-key-0123456789" {
 		t.Fatalf("secret kept: %q %v", secret, err)
 	}
-	// Development mode allows http endpoints (and a local MinIO with AllowPrivate).
+	// Changing endpoint host without re-entering secret_key is refused to prevent redirecting
+	// stored credentials to an attacker-controlled server.
 	e.m.cfg.AllowHTTP, e.m.cfg.AllowPrivate = true, true
-	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "http://127.0.0.1:9000", Bucket: "b-1", AccessKey: "a"}); err != nil {
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "http://127.0.0.1:9000", Bucket: "b-1", AccessKey: "a"}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("expected invalid on endpoint change without secret, got %v", err)
+	}
+	// Development mode allows http endpoints (and a local MinIO with AllowPrivate) when secret_key is re-entered.
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "http://127.0.0.1:9000", Bucket: "b-1", AccessKey: "a", SecretKey: new("local-secret")}); err != nil {
 		t.Fatal(err)
 	}
 }

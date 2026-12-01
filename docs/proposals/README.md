@@ -11,6 +11,7 @@
 | [生产发布管控](release-controls.md) | 冻结窗口、发布审批、限定谁能发生产，管控点在编排器。**已实现第 1 到 3 期**（未做：渠道内审批、金丝雀手动晋升） | S + M + M |
 | [数据库时间点恢复](database-pitr.md) | PostgreSQL 先行，agent 持续归档 WAL，恢复成新库 | M + L + M |
 | [对外暴露 TCP / UDP 端口](public-tcp-udp.md) | 复用数据库外部访问的端口发布和白名单机制 | S + M + M |
+| [服务 OpenTelemetry（OTel）支持](service-otel.md) | 共用插件底座的 `berth-otel` 断网插件 + 三段式上送链路 + 内置 `traces.db`/`metrics.db`（90天/100MB）+ 能力/服务设置 OTEL Tab + `moejs` 低频钩子。**已实现（第 1a、1b、2、3 期全部完成）**，详见 [docs/OTEL.md](../OTEL.md) | S–M + L + M–L |
 | [WAF 预设规则](waf-rule-presets.md) | 先补一层自定义规则（edge 判定，含限速、国家、IP），再提供带版本的预设目录，应用即复制成可编辑规则；顺带修 CRS 默认拦 PUT/PATCH/DELETE。**已实现 WP0–WP5**：自定义规则、预设目录、接口、edge 判定与限速、`api_compat`、网页；真机已测自定义规则和限速（未做：CLI 命令、CRS 引擎真机测试需签名发布版） | M + M |
 | [多节点对象存储（自动负载均衡，兼作 CDN）](multi-node-object-storage.md) | VaultS3 原生 Raft 集群（3 或 5 个成员，每个成员一个钉在节点上的隐藏服务），Traefik 并池，公开桶走边缘缓存。**已实现 WP1、WP2a、WP2b、WP2c、WP3、WP4 和 CDN 的边缘存储主机**（未做：agent S3 网关、迁移、事件清理、线路 DNS；集群没有在真机上跑过，见 §2.3.2 的 G0.8） | M + L |
 | [多地域下的平台服务和数据库](regional-platform-services.md) | KV、队列、对象存储按地域就近，数据库首选主库地域和就近只读；先在真机测基线。**方案，未实现** | S（测量）+ M + L |

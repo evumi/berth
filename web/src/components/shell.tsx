@@ -1,5 +1,6 @@
 import * as React from 'react'
 import { useGeoText } from '@/i18n/geo'
+import { serviceOtelActive } from '@/lib/otel'
 import { useOrgVariablesText } from '@/i18n/org-variables'
 import { useEdgeOverviewText } from '@/i18n/edge-overview'
 import { RouteSkeleton } from './page-skeleton'
@@ -7,6 +8,7 @@ import { Link, useNavigate, useParams, useRouter, useRouterState } from '@tansta
 import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
 import { Dialog as D } from 'radix-ui'
 import {
+  Activity,
   Puzzle,
   Archive,
   Cable,
@@ -717,7 +719,7 @@ export type ProjectTab = 'services' | 'previews' | 'config' | CapabilityTab | 's
 export function projectTabFor(loc: { pathname: string; hash: string }, href: string): ProjectTab | undefined {
   const path = loc.pathname.replace(/\/+$/, '')
   if (path === href + '/settings' || path.startsWith(href + '/settings/')) return 'settings'
-  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics'] as const) if (path === `${href}/${sub}`) return sub
+  for (const sub of ['config', 'cron', 'kv', 'queues', 'storage', 'd2', 'analytics', 'otel'] as const) if (path === `${href}/${sub}`) return sub
   if (path !== href) return undefined
   if (loc.hash.replace(/^#/, '') === 'previews') return 'previews'
   return 'services'
@@ -731,6 +733,7 @@ const PROJECT_TAB_PATHS = {
   storage: '/o/$org/projects/$project/storage',
   d2: '/o/$org/projects/$project/d2',
   analytics: '/o/$org/projects/$project/analytics',
+  otel: '/o/$org/projects/$project/otel',
   settings: '/o/$org/projects/$project/settings',
 } as const
 
@@ -762,7 +765,7 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
             </Link>
           })}
         </SettingsNavGroup>
-        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, settings: Settings }[it.key]
+        const Icon = { services: Boxes, previews: GitPullRequest, config: SlidersHorizontal, cron: Clock, kv: Database, queues: ListOrdered, storage: HardDrive, d2: Database, analytics: ChartColumn, otel: Activity, settings: Settings }[it.key]
         const opts =
           it.key === 'services' || it.key === 'previews'
             ? ({ to: '/o/$org/projects/$project', params: { org, project }, hash: it.hash, search: {} } as const)
@@ -791,12 +794,13 @@ function ProjectTabs({ org, project }: { org: string; project: string }) {
   )
 }
 
-const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, analytics: ChartColumn, settings: Settings }
+const TAB_ICONS = { overview: LayoutDashboard, deployments: Rocket, logs: ScrollText, functions: Braces, terminal: Terminal, connection: Cable, data: Database, variables: SlidersHorizontal, domains: Globe, backups: Archive, metrics: ChartNoAxesCombined, analytics: ChartColumn, otel: Activity, settings: Settings }
 
 const ALL_TABS = [
   { to: '/o/$org/services/$service', key: 'overview', exact: true },
   { to: '/o/$org/services/$service/deployments', key: 'deployments' },
   { to: '/o/$org/services/$service/analytics', key: 'analytics', app: true },
+  { to: '/o/$org/services/$service/otel', key: 'otel', app: true },
   { to: '/o/$org/services/$service/logs', key: 'logs' },
   { to: '/o/$org/projects/$project/functions', key: 'functions', worker: true },
   // Viewers never get a terminal; members see the tab and why it may be off for them.
@@ -814,12 +818,14 @@ const ALL_TABS = [
 function ServiceTabs({ org, service }: { org: string; service: string }) {
   const t = useT()
   const w = useWorkerText()
+  const me = useMe()
   const role = useOrgRole(org)
   const serviceQuery = useQuery(q.service(org, service))
   const svc = serviceQuery.data
   const path = useRouterState({ select: (s) => s.location.pathname })
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
+  const caps = useQuery({ ...q.capabilities(org, svc?.project_id ?? ''), enabled: !!svc && !!me.otel_plugin_enabled })
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, serviceQuery.data?.project_id ?? ''),
     queryFn: () => api.analyticsTracked(org, serviceQuery.data?.project_id ?? '').then((l) => l.items),
@@ -830,9 +836,10 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   if (!svc) return <div aria-busy="true" className="space-y-3 px-3 py-2">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-5 w-full" />)}</div>
   const isDb = svc.source.type === 'database'
   const isWorker = svc.source.type === 'worker'
+  const otelActive = serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled)
   return (
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
-      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked)).map((tab) => {
+      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
         const Icon = TAB_ICONS[tab.key]
         if (tab.key === 'functions') {
           const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`

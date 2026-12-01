@@ -481,7 +481,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 		previewBuildIsolation: hello.GetPreviewBuildIsolation(),
 		isolation:             hello.GetIsolation(),
 		isolationErr:          hello.GetIsolationError(),
-		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), EdgeStorage: hello.GetEdgeStorage(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
+		caps: Capabilities{IngressUpgrade: hello.GetIngressUpgrade(), EdgeLogHistory: hello.GetEdgeLogHistory(), EdgeLogs: hello.GetEdgeLogs(), GeoRouting: hello.GetGeoRouting(), GeoCity: hello.GetGeoCity(), Moe: hello.GetMoe(), WAF: hello.GetWaf(), WAFRules: hello.GetWafRules(), WAFRateLimit: hello.GetWafRateLimit(), OTel: hello.GetOtel(), EdgeStorage: hello.GetEdgeStorage(), S3Gateway: hello.GetS3Gateway(), S3Keys: hello.GetS3Keys(), PanelRelay: hello.GetPanelRelay(), ListenerHandover: hello.GetListenerHandover(),
 			VolumeTransfer: hello.GetVolumeTransfer(), ContainerFiles: hello.GetContainerFiles(), ExtraPorts: hello.GetExtraPorts(),
 			ContainerHealthcheck:  hello.GetContainerHealthcheck(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),
@@ -489,7 +489,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),
 			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport(), DBIngress: hello.GetDbIngress(),
 			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), RegionalCells: hello.GetRegionalCells()},
-		dataplane: hello.GetDataplane()}
+		dataplane: hello.GetDataplane(),
+		otelSem:   make(chan struct{}, 4)}
 	s.reg.register(c)
 	life.Unlock()
 	// The adoption signal an agent's takeover waits for. It carries a request id so an older
@@ -787,6 +788,37 @@ func (s *Server) handle(ctx context.Context, c *conn, m *agentpb.AgentMessage, h
 	case *agentpb.AgentMessage_WafEventsJson:
 		if hooks.OnWAFEvents != nil {
 			hooks.OnWAFEvents(nodeID, x.WafEventsJson)
+		}
+	case *agentpb.AgentMessage_OtelBatch:
+		if hooks.OnOtelBatch != nil {
+			b := x.OtelBatch
+			sendAck := func(ack *agentpb.OtelBatchAck) {
+				if ack == nil {
+					return
+				}
+				_ = c.send(&agentpb.PanelMessage{
+					Cmd: &agentpb.PanelMessage_OtelBatchAck{OtelBatchAck: ack},
+				})
+			}
+			if c.otelSem != nil {
+				select {
+				case c.otelSem <- struct{}{}:
+					go func() {
+						defer func() { <-c.otelSem }()
+						sendAck(hooks.OnOtelBatch(ctx, nodeID, b))
+					}()
+				default:
+					go sendAck(&agentpb.OtelBatchAck{
+						BatchId:    b.GetBatchId(),
+						Accepted:   false,
+						ThrottleMs: 5000,
+					})
+				}
+			} else {
+				go func() {
+					sendAck(hooks.OnOtelBatch(ctx, nodeID, b))
+				}()
+			}
 		}
 	case *agentpb.AgentMessage_Result:
 		s.reg.deliverResult(x.Result)

@@ -188,6 +188,8 @@ type Deps struct {
 	ConfigPush NodeRelabelPusher
 	WAF        WAFManager
 	Moe        MoeManager
+	// OTel coordinates the optional berth-otel plugin, per-org telemetry store, and OTLP destinations.
+	OTel OTelManager
 	// EdgeCache manages the edge response cache (edgecache.go). Nil: 503.
 	EdgeCache EdgeCacheManager
 	// NodeEdgeCache gives each node's cache status (agentsrv.Registry). Nil: nodes carry none.
@@ -256,6 +258,8 @@ type server struct {
 	codeSends revealLimiter
 	// logLimits throttles log search/context and drain tests (logsearch.go).
 	logLimits logLimits
+	// otelTestLimiter throttles OTel destination test probes (otel.go).
+	otelTestLimiter revealLimiter
 	// notifyTests throttles notification test sends (p2.go).
 	notifyTests revealLimiter
 	// importTx counts imports holding their write transaction; tests assert no network I/O
@@ -307,6 +311,7 @@ func newServer(d Deps) *server {
 	}
 	s := &server{d: d, storageStore: rawStore, log: d.Logger, limiter: auth.NewLoginLimiter(d.Clock), heartbeat: 15 * time.Second}
 	s.notifyTests.limit, s.notifyTests.window = notifyTestsPerMinute, time.Minute
+	s.otelTestLimiter = revealLimiter{limit: otelTestsPerMinute, window: time.Minute}
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.registryChecks = revealLimiter{limit: registryChecksPerMinute, window: time.Minute}
@@ -479,6 +484,8 @@ func (s *server) routes() http.Handler {
 			})
 
 			r.Route("/platform/moe", func(r chi.Router) { r.Use(s.requireAdmin); r.Get("/", s.getPlatformMoe); r.Put("/", s.putPlatformMoe) })
+			r.With(s.requireAdmin).Get("/plugins/otel", s.getPlatformOTel)
+			r.With(s.requireAdmin).Put("/plugins/otel", s.putPlatformOTel)
 			r.Route("/platform/geo", func(r chi.Router) { r.Use(s.requireAdmin); r.Get("/", s.getPlatformGeo); r.Put("/", s.putPlatformGeo) })
 			r.Route("/platform/waf", func(r chi.Router) {
 				r.Use(s.requireAdmin)
@@ -617,6 +624,18 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Put("/log-drains/{drain}", s.updateLogDrain)
 				r.With(owner).Delete("/log-drains/{drain}", s.deleteLogDrain)
 				r.With(owner).Post("/log-drains/{drain}/test", s.testLogDrain)
+				r.With(member).Get("/otel-destinations", s.listOTelDestinations)
+				r.With(owner).Post("/otel-destinations", s.createOTelDestination)
+				r.With(owner).Put("/otel-destinations/{destination}", s.updateOTelDestination)
+				r.With(owner).Delete("/otel-destinations/{destination}", s.deleteOTelDestination)
+				r.With(owner).Post("/otel-destinations/{destination}/test", s.testOTelDestination)
+				r.Get("/projects/{project}/otel/overview", s.getProjectOTelOverview)
+				r.Get("/projects/{project}/otel/service-map", s.getProjectOTelServiceMap)
+				r.Get("/projects/{project}/otel/traces", s.getProjectOTelTraces)
+				r.Get("/services/{service}/otel/env-preview", s.getServiceOTelEnvPreview)
+				r.Get("/services/{service}/otel/red", s.getServiceOTelRED)
+				r.Get("/services/{service}/otel/traces", s.getServiceOTelTraces)
+				r.Get("/traces/{trace}", s.getOrgOTelTrace)
 				r.With(owner).Get("/registry-credentials", s.listRegistryCredentials)
 				r.With(owner).Post("/registry-credentials", s.createRegistryCredential)
 				r.With(owner).Get("/registry-credentials/{credential}", s.getRegistryCredential)

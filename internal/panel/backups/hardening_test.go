@@ -16,18 +16,18 @@ import (
 	"github.com/evumi/berth/internal/panel/store"
 )
 
-// publicDNS resolves every name to a public documentation address, except names starting
+// publicDNS resolves every name to a public address (example.com's), except names starting
 // with "internal" (10.0.0.5) and "meta" (169.254.169.254), and fails for "nxdomain".
 func publicDNS(_ context.Context, host string) ([]netip.Addr, error) {
 	switch {
 	case strings.HasPrefix(host, "internal"):
-		return []netip.Addr{netip.MustParseAddr("203.0.113.10"), netip.MustParseAddr("10.0.0.5")}, nil
+		return []netip.Addr{netip.MustParseAddr("93.184.215.14"), netip.MustParseAddr("10.0.0.5")}, nil
 	case strings.HasPrefix(host, "meta"):
 		return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
 	case strings.HasPrefix(host, "nxdomain"):
 		return nil, errors.New("lookup nxdomain: no such host")
 	}
-	return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+	return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
 }
 
 func TestTargetRefusesInternalEndpoints(t *testing.T) {
@@ -35,11 +35,12 @@ func TestTargetRefusesInternalEndpoints(t *testing.T) {
 	e := setup(t)
 	var logs bytes.Buffer
 	e.m.cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
-	e.m.cfg.LocalAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("198.51.100.7")} }
+	e.m.cfg.LocalAddrs = func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("93.184.215.77")} }
 	for _, ep := range []string{
 		"https://127.0.0.1", "https://[::1]:9000", "https://10.1.2.3", "https://172.16.0.1", "https://192.168.1.1",
 		"https://100.64.0.1", "https://100.127.255.254", "https://169.254.169.254", "https://[fe80::1]", "https://[fd7a:115c::1]",
-		"https://[::ffff:127.0.0.1]", "https://0.0.0.0", "https://198.51.100.7", // the panel host itself
+		"https://[::ffff:127.0.0.1]", "https://0.0.0.0", "https://93.184.215.77", // the panel host itself
+		"https://[64:ff9b:1::10.0.0.1]", "https://[2002:0a00:0001::1]", "https://[2001::1]", "https://[fec0::1]",
 		"https://internal.example.com", "https://metadata.example.com", "https://nxdomain.example.com",
 	} {
 		_, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: ep, Bucket: "b-1", AccessKey: "a", SecretKey: new("s3-secret-key-0123456789")})
@@ -55,7 +56,11 @@ func TestTargetRefusesInternalEndpoints(t *testing.T) {
 		t.Fatalf("public endpoint: %v", err)
 	}
 	e.m.cfg.AllowPrivate = true
-	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "https://10.1.2.3:9000", Bucket: "b-1", AccessKey: "a"}); err != nil {
+	// Changing endpoint host without re-entering secret_key must be refused.
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "https://10.1.2.3:9000", Bucket: "b-1", AccessKey: "a"}); err == nil {
+		t.Fatal("expected endpoint change without secret_key to fail")
+	}
+	if _, err := e.m.PutTarget(ctx, e.org, "", TargetInput{Endpoint: "https://10.1.2.3:9000", Bucket: "b-1", AccessKey: "a", SecretKey: new("x")}); err != nil {
 		t.Fatalf("--backup-allow-private: %v", err)
 	}
 }

@@ -3,7 +3,7 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { cn } from '@/lib/utils'
 import { tabCls, tabListCls, useActiveTabScroll } from './ui/tabs'
 
-export const SERVICE_SETTINGS_TABS = ['general', 'deploy', 'networking', 'resources', 'danger'] as const
+export const SERVICE_SETTINGS_TABS = ['general', 'deploy', 'networking', 'resources', 'otel', 'danger'] as const
 export type ServiceSettingsTab = (typeof SERVICE_SETTINGS_TABS)[number]
 
 export function isServiceSettingsTab(value: unknown): value is ServiceSettingsTab {

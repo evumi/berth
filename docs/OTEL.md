@@ -1,0 +1,87 @@
+# Optional Service OpenTelemetry (`berth-otel`)
+
+Berth provides OpenTelemetry observability through an optional, signed node plugin (`berth-otel`), physically isolated per-organization SQLite storage on the panel, and optional OTLP export to external backends or same-organization Berth services. When disabled (the default), Berth downloads no binary, runs no collector process, creates no telemetry databases, and injects no `OTEL_*` variables.
+
+## Dual-socket `CLONE_NEWNET` isolation architecture
+
+`berth-otel` is compiled as a separate release artifact (`cmd/berth-otel`) so `berth-agent` links zero `go.opentelemetry.io/proto/otlp` dependencies (`internal/otelwire` carries only the small OTLP-free wire contract). On root Linux nodes, the agent launches `berth-otel` inside a minimal `chroot` as UID/GID `65534` with `CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWNS`, `Pdeathsig: SIGKILL`, and a dedicated cgroup v2 (`berth-otel`, `pids.max = 64`, `memory.max` from platform config, plus `GOMAXPROCS`/`GOMEMLIMIT`). Because the plugin has zero network interfaces, all traffic flows through two inherited Unix domain sockets (`--listen-fd 3` and `--egress-fd 4`):
+
+```text
+Container --(:7300/v1/otel or :7303 gRPC)--> berth-agent
+                                             (auth/limits, zero OTLP deps)
+                                                │
+     --listen-fd 3 (otel.sock: raw OTLP + verified X-Berth-* headers)
+                                                ▼
+                                            berth-otel
+                                (CLONE_NEWNET + chroot + UID 65534)
+                                decode protobuf/JSON/gzip · lock berth.*
+                                redact secrets · 1m RED · retain traces
+                                     │                        │
+         compact RED + trace bundles │                        │--egress-fd 4
+                                     │                        │(egress.sock)
+                                     ▼                        ▼
+                        berth-agent uplink queue     berth-agent egress relay
+                       (OtelTelemetryBatch + Ack)   (RAM headers + PublicGuard)
+                                     │                        │
+                                     ▼                        ▼
+                       berth-panel per-org SQLite    External / in-Berth OTLP
+                   <DataDir>/otel/<org-slug>/*.db   (Axiom/Grafana/Jaeger/VT)
+```
+
+Plaintext external destination credentials stay strictly in `berth-agent` RAM (pushed only over mTLS via least-privilege `SetOtelConfig` to nodes running instances of that org) and never enter `berth-otel` or disk.
+
+## Three-hop telemetry reporting
+
+### Hop 1: Application container → node bridge → `berth-otel`
+
+- **Automatic `OTEL_*` injection**: when OTel is effective for a `(service, environment)` (platform plugin enabled, service not `"off"`, non-database/non-platform, project `otel` capability on or service `mode: "on"`, and production or `include_previews: true`), the panel attaches `RunContainer.Otel` and placeholder `OTEL_*` defaults. `berth-agent` rewrites `OTEL_EXPORTER_OTLP_ENDPOINT` to the environment's bridge gateway (`http://<bridge-gw>:7300/v1/otel` for `http/protobuf` or `http://<bridge-gw>:<grpc-port>` for `grpc`, default `7303`, configurable via `--otel-grpc-port` / `off`) and injects a deterministic per-instance Bearer token into `OTEL_EXPORTER_OTLP_HEADERS=authorization=Bearer botel_<hmac>`.
+- **Token derivation and restart resilience**: `botel_<hmac>` is `HMAC-SHA256(<DataDir>/otel.key, envID|instanceID|deploymentID)`. `berth-agent` verifies that requests arrive on the instance's own `berth-<envID>` bridge, compares tokens in constant time, enforces per-instance (`50 req/s`, burst `100`, `2 MiB/s`) and per-org (`200 req/s`, burst `400`, `8 MiB/s`) limits (`429` + `Retry-After: 1`), and forwards the raw body plus verified `X-Berth-*` headers over `otel.sock`. On agent restart, token mappings and container redactors rebuild from running container labels (`berth.otel.*` + `berth.redact-env`) without restarting tenant containers.
+- **Protocols and validation**: OTLP/HTTP accepts `POST /v1/otel/v1/{traces,metrics,logs}` with `application/x-protobuf` or `application/json` and optional `Content-Encoding: gzip` (decompressed cap `1 MiB`, `413` on overflow); OTLP/gRPC accepts `Export` on `:7303`. `berth-otel` rejects `AnyValue` nesting depth > `8` or > `2048` items per request (`400`), strips client-supplied `berth.*` attributes across resources, spans, events, links, logs, and metrics, locks verified `berth.*` resource attributes, and redacts every value using the container's `redact.Redactor` (private env values, base64/URL-encoded forms, numeric matches, and `botel_` tokens become `***`; attributes > `16 KiB` are truncated with `berth.truncated=true`). Non-secret `OTEL_*` keys are allowlisted in `core.PublicLogVariable`; `OTEL_EXPORTER_OTLP_HEADERS` is always redacted.
+- **Edge root spans & Request-ID correlation**: when `edge_tracing: true`, Berth Edge injects/propagates W3C `traceparent` upstream, returns `X-Berth-Trace-Id` alongside `X-Berth-Id`, and emits a verified Berth Edge root span stamped with `berth.edge=true`, `berth.request_id` (`X-Berth-Request-Id`), and `berth.id` (`X-Berth-Id`) so every trace is searchable by either `trace_id` or `request_id` / `X-Berth-Id`. Traefik v3 loopback edge tracing remains supported as an additional edge signal (`Authorization`, `Cookie`, and `Set-Cookie` stripped).
+- **First-party Browser RUM (`/_berth/otel/v1/traces`)**: when `browser_rum: true`, Berth Edge serves `POST /_berth/otel/v1/traces` on the service's bound domains with strict `Origin` allowlist checks (plus up to `16` explicit `https://` `browser_allowed_origins`, no wildcards) and anonymous DoS limits (`128 KiB` max body, `30 req/min` per IP/host, `300 req/min` per host, `64` edge-wide / `16` per-host in-flight cap) before forwarding into `berth-otel`.
+
+### Hop 2: Node → panel built-in storage
+
+- **Node-side aggregation and smart retention**:
+  - `red_buckets`: 1-minute buckets per `(org_id, service_id, env_id, bucket_ts, operation)`, capped at `200` distinct operations per service-minute (overflow into `__other__`), carrying a 40-bucket logarithmic latency histogram (`0.5 ms`–`>60 s`) that merges additively across nodes for P50/P95/P99.
+  - `traces`: `100%` of `error` traces and traces with duration ≥ `slow_threshold_ms` (default `500 ms`); fast normal traces sampled at `store_normal_ratio` (default `0.1`). Traces exceeding `64` spans retain the root span, all error spans, and slowest critical-path spans (`4 KiB` attributes cap, `2 KiB` exception events cap).
+- **Low-priority compressed uplink**: drained every `5 s` into gzip-compressed `AgentMessage.otel_batch` (`OtelTelemetryBatch`, ≤ `512 KiB` compressed; panel rejects > `4 MiB` decompressed) with monotonic `batch_id` (`<node_id>:<seq>`). Node queue caps at `8 MiB` RAM and spools up to `4 MiB` to `<DataDir>/otel-state.json` across disconnects/restarts. Panel replies with `OtelBatchAck{batch_id, accepted, throttle_ms}`; backpressure prioritizes RED buckets and error traces over normal trace samples. Panel drops records skewed > `+5 min` into the future or older than `retention_days`, deduplicates by `(trace_id, span_id)` and `acked_batches`, and stitches cross-node spans sharing a W3C `trace_id`.
+
+### Hop 3: Optional OTLP export destinations
+
+Organization owners may configure export destinations (`otd_*`, stored in `berth.db` with headers sealed under the org DEK using purpose `otel-destination-headers`), either org-wide (`project_ids: []`) or scoped to specific projects (e.g. one Axiom dataset or Better Stack source per project):
+
+- **External (`target_type: "external"`)**: public `https://` OTLP/HTTP base URL (without `/v1/{signal}`) or OTLP/gRPC `https://host:port`. `berth-otel` batches per destination (`BatchSize = 512`, `FlushInterval = 2 s`, `8 MiB` queue, exponential backoff `500 ms`–`30 s` on retryable errors) and posts redacted compressed bytes over `--egress-fd 4` (`otel-egress.sock`, multiplexed h2c) to `berth-agent`'s `EgressRelay`, which injects headers and enforces `outbound.PublicGuard` + `DialDeny`, TLS 1.2+, and no redirects.
+- **Same-org in-Berth service (`target_type: "service"`)**: targets a live production service in the same organization — including Berth's three built-in one-click templates: **Grafana LGTM** (`otel-lgtm`: UI `:3000`, OTLP/gRPC `:4317`, OTLP/HTTP `:4318`), **Jaeger v2** (`jaeger`: UI `:16686`, OTLP/gRPC `:4317`, OTLP/HTTP `:4318`), and **VictoriaTraces** (`victoriatraces`: UI & OTLP/HTTP `:10428`, OTLP/gRPC `:4317`). The panel verifies org ownership and resolves the live backend address server-side.
+- **Same-origin credential guard and deep links**: updating a destination with omitted (`null`) header values retains saved secrets only while `target_type`, `protocol`, and external `scheme://host:port` (or `target_service_id` + `target_port`) remain unchanged (`422` otherwise). Optional `https://` `trace_url_template` with `{{trace_id}}` populates `external_url` on trace details.
+
+## Per-org isolated SQLite storage
+
+Telemetry is stored exclusively outside `berth.db`, lazily created per organization under the panel data directory:
+
+```text
+<DataDir>/otel/<org-slug>/
+  traces.db     # otel_meta, acked_batches, trace_summaries, trace_spans, trace_usage
+  metrics.db    # otel_meta, acked_batches, service_red_1m (7d), service_red_1h (up to 90d), metric_usage
+```
+
+- **Isolation and handle pool (`internal/panel/otelstore`)**: `Org.Slug` is immutable (`^[a-z0-9][a-z0-9-]{0,62}$`), every open verifies `otel_meta.org_id == orgID` (`ErrOrgMismatch` on mismatch), and deleting an org removes `<DataDir>/otel/<org-slug>/`. An LRU pool bounds open org handle pairs to `32` and checkpoints/closes idle handles after `5 minutes`.
+- **Dual-trigger FIFO retention (defaults: `90` days, `100 MB` per org)**: `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `auto_vacuum = INCREMENTAL`, `busy_timeout = 5000`. A `5`-minute background sweep (plus async triggers at `90%` capacity) deletes expired rows (`1m` RED > `7d`, traces and `1h` RED > `retention_days`), then evicts oldest traces down to an `85%` watermark if `traces.db + metrics.db` (including `-wal`) exceeds `max_storage_mb_per_org` while protecting `metrics.db` up to `20%` of the budget, finishing with `PRAGMA incremental_vacuum` and `PRAGMA wal_checkpoint(TRUNCATE)`.
+
+## Four-tier UI workflow
+
+1. **Platform plugin** (`/o/$org/plugins?plugin=otel`): global toggle, per-node CPU (`1–16`) and memory (`64–4096` MiB), default per-org `retention_days` (`1–90`) and `max_storage_mb_per_org` (`32–102400`), bridge `grpc_port`, node health/RSS table, and per-org storage usage breakdown.
+2. **Project capability & Project `OTEL` tab**: toggle `otel` in Project Settings → Capabilities; opens `/o/$org/projects/$project/otel` with **Services overview**, **Cross-service traces**, **Interactive service map** (`OTelServiceMapView`), and **SDK quickstart**.
+3. **Service settings `OTEL` tab** (`/o/$org/services/$service/settings?tab=otel`): mode (`auto`/`on`/`off`), `service_name`, `protocol`, `signals`, sampling ratios, `slow_threshold_ms`, `include_previews`, `edge_tracing`, `browser_rum` / `browser_allowed_origins`, owner-only `moejs` hook `ScriptVersion` IDs (`jsv_*`), and live masked `OTEL_*` environment preview.
+4. **Service `OTEL` tab** (`/o/$org/services/$service/otel`): RED trend charts (`15m`–`90d`), Top Operations table, trace explorer, and Span Waterfall drawer (with one-click **Open logs** filtered by `trace_id` and optional external trace jump). Organization export destinations and storage usage live under **Organization settings → Log drains** (`/o/$org/settings/log-drains`).
+
+## Low-frequency `moejs` hooks, alerts, log correlation and `berth.json`
+
+- **`moejs` hooks (`internal/moehooks`)**: optional per-service references to project `ScriptVersion` IDs (`jsv_*`, created under Scripts with matching kind; setting or changing them requires an org `owner` and `berth-moe`), never executed on the per-span hot path, always falling back to defaults on error or timeout:
+  - `otel_sampling`: evaluated every `60 s` (`3 m` TTL); returns host-clamped `{traces_sampler_ratio?, slow_threshold_ms?, store_normal_ratio?}`.
+  - `otel_alert`: evaluated on OTel alert state transitions; returns `{suppress?, severity?, title?, message?, tags?}`.
+  - `otel_error_group`: LRU-cached (`512` entries, ≤ `10/min/service`); returns `{fingerprint, label?}`.
+- **Alert kinds (`internal/panel/alerts`)**: `otel_error_rate` (`service.otel_error_rate`, default `5%`, `min_requests: 20`), `otel_p95_latency` (`service.otel_p95_latency`, default `1000 ms`, `min_requests: 20`), `otel_dropped` (`service.otel_dropped`, default `10` drops/rate-limits).
+- **Log-trace correlation**: `internal/panel/logdrains/otlp.go` parses W3C `trace_id`/`span_id` from JSON and logfmt runtime logs; the Span Waterfall links directly to Runtime Logs filtered by `trace_id`.
+- **`berth.json`, Compose and portable export**: `berth.json` (`"otel"`) and Compose imports (`x-berth-otel`) accept non-script OTel fields (hook scripts are rejected in repository/Compose configs for security); org export/import preserves `otel` settings.
+- **API, CLI and MCP**: see [API: Optional Service OpenTelemetry](API.md#optional-service-opentelemetry) and the CLI groups `berth platform otel*`, `berth otel *`, `berth otel-destinations *`, and `berth service update --otel-*`.

@@ -19,7 +19,7 @@ func (s *Site) LLMsTxt() string {
 		}
 	}
 	nav := func(p *Page) string { return p.NavTitle }
-	for _, sec := range []string{"start", "mcp", "apps"} {
+	for _, sec := range []string{"start", "mcp", "apps", "platform"} {
 		var pages []*Page
 		for _, p := range s.Guides {
 			if p.Section == sec {

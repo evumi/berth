@@ -16,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
+	"github.com/evumi/berth/internal/panel/otel"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/placement"
 	"github.com/evumi/berth/internal/panel/routing"
@@ -134,6 +135,7 @@ func mapError(err error) *Error {
 	var uie *uptime.InputError
 	var ssoIn *sso.ErrInvalid
 	var lde *logdrains.InputError
+	var otele *otel.InputError
 	var rle *runtimelogs.InputError
 	var mig *placement.MigrationError
 	var rge *core.RegionError
@@ -154,6 +156,8 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "default rules cannot be deleted; disable them instead"}
 	case errors.As(err, &lde):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: lde.Message, Field: lde.Field}
+	case errors.As(err, &otele):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: otele.Message, Field: otele.Field}
 	case errors.As(err, &rle):
 		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: rle.Message, Field: rle.Field}
 	case errors.Is(err, routing.ErrPanelLoopback):

@@ -1252,7 +1252,7 @@ func (c *cluster) ensureProxies(ctx context.Context) error {
 			}
 			old = nil
 		}
-		env := r.env_()
+		env := databases.ProxySecretEnv(c.kind, r.env_())
 		maps.Copy(env, databases.ProxyEnv(r.svc.Slug, c.primary()))
 		if c.kind == "postgres" {
 			env[databases.PostgresPoolModeEnv] = databases.PostgresPoolMode(r.svc)

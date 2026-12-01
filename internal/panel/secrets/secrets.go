@@ -488,6 +488,9 @@ func (b *Box) RevealDatabaseCredentials(ctx context.Context, os store.OrgStore, 
 	if err != nil {
 		return nil, err
 	}
+	if svc.Platform != "" && svc.Platform != core.PlatformD2 {
+		return nil, fmt.Errorf("service %s: %w", serviceID, core.ErrNotFound)
+	}
 	if svc.Source.Type != core.SourceDatabase || !svc.CreatedAsDatabase() {
 		// CreatedAsDatabase: a service whose source was changed into a database (refused by the
 		// API, checked again here) never reveals the variables it had as an app.

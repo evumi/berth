@@ -58,7 +58,7 @@ func fixed(code string) string {
 }
 func valid(r Request) bool {
 	switch r.Kind {
-	case "request", "webhook", "deploy", "notification":
+	case "request", "webhook", "deploy", "notification", "otel_sampling", "otel_alert", "otel_error_group":
 	default:
 		return false
 	}

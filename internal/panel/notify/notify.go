@@ -274,6 +274,7 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			}
 			clear(pt)
 		}
+		oldURL := sec.URL
 		set := func(dst *string, v *string) {
 			if v != nil {
 				*dst = strings.TrimSpace(*v)
@@ -285,6 +286,19 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 		ch := store.NotificationChannel{ID: c.ID, Kind: c.Kind, Target: strings.TrimSpace(c.Target), Events: c.Events, UpdatedAt: n.cfg.Now().UTC()}
 		if exists {
 			ch.CreatedAt = old.CreatedAt
+			if c.Kind == "webhook" && c.SigningSecret == nil && sec.SigningSecret != "" && !sameURLOrigin(oldURL, sec.URL) {
+				return nil, &InputError{f + ".signing_secret", "re-enter signing_secret when changing the webhook host"}
+			}
+			if c.Kind == "honk" && c.BotToken == nil {
+				oldGW, _ := honkGateway(old.Target, n.cfg.AllowPrivate)
+				newGW, ok := honkGateway(ch.Target, n.cfg.AllowPrivate)
+				if !ok {
+					return nil, &InputError{f + ".target", "the gateway must be an https address without a path"}
+				}
+				if oldGW != newGW {
+					return nil, &InputError{f + ".bot_token", "re-enter bot_token when changing the Honk gateway"}
+				}
+			}
 		}
 		switch ch.Format = c.Format; ch.Format {
 		case "":
@@ -615,6 +629,15 @@ func (n *Notifier) postRead(ctx context.Context, target string, body []byte, hea
 	default:
 		return answer, permanent{fmt.Errorf("target answered %d", resp.StatusCode)}
 	}
+}
+
+func sameURLOrigin(a, b string) bool {
+	ua, ea := url.Parse(a)
+	ub, eb := url.Parse(b)
+	if ea != nil || eb != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 func scrubURL(msg, target string) string {

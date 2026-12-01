@@ -2,6 +2,7 @@ import '@evumi/analytics-react/styles.css'
 import { useMemo, useState } from 'react'
 import { EvumiAnalytics, EvumiProvider, createHostClient, type ReportState } from '@evumi/analytics-react'
 import { analyticsBase, analyticsFetch } from '@/lib/analytics'
+import { safeHttpUrl } from '@/lib/utils'
 import { useLang } from '@/i18n'
 import { useTheme } from '@/lib/theme'
 import { ErrorState } from '@/components/common'
@@ -27,7 +28,9 @@ export default function AnalyticsPanel({ org, service }: { org: string; service:
     // Like the SDK does it: ask the panel where Evumi's consent page is, and go there.
     const connect = async (providerId: string, returnTo: string) => {
       const { authorizeUrl } = await client.connect({ providerId, returnTo })
-      window.location.assign(authorizeUrl)
+      const safe = safeHttpUrl(authorizeUrl)
+      if (!safe) throw new Error('Invalid authorize URL')
+      window.location.assign(safe)
     }
     return <AnalyticsReconnect state={state.data} onConnect={connect} />
   }

@@ -131,6 +131,9 @@ var widgetSubjects = map[string][2]string{
 	ServiceMemoryHigh:     {"内存使用率", "Memory use"},
 	NodeDiskHigh:          {"磁盘使用率", "Disk use"},
 	UptimeDown:            {"可用性监控", "Uptime check"},
+	OTelErrorRate:         {"OTel 错误率", "OTel error rate"},
+	OTelP95Latency:        {"OTel P95 延迟", "OTel P95 latency"},
+	OTelDropped:           {"OTel 遥测丢弃", "OTel dropped"},
 	StorageMemberOffline:  {"存储成员", "Storage member"},
 	StorageNoQuorum:       {"存储多数派", "Storage quorum"},
 	StorageNoLeader:       {"存储 leader", "Storage leader"},
@@ -228,8 +231,18 @@ func widgetFor(lang string, e Event, link string) widgetData {
 		if counted(e.Value) {
 			row("持续失败", "Failing for", duration(w.zh, time.Duration(e.Value*float64(time.Second))))
 		}
-	case HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh:
+	case HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, OTelErrorRate:
 		meter()
+		window()
+	case OTelP95Latency:
+		if counted(e.Value) {
+			row("P95 延迟", "P95 latency", fmt.Sprintf("%.0f ms", e.Value)+w.pick("（阈值 ", " (threshold ")+fmt.Sprintf("%.0f ms", e.Threshold)+w.pick("）", ")"))
+		}
+		window()
+	case OTelDropped:
+		if counted(e.Value) {
+			row("丢弃计数", "Dropped", times(int(e.Value))+w.pick("（阈值 ", " (threshold ")+times(int(e.Threshold))+w.pick("）", ")"))
+		}
 		window()
 	case StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		d.H, d.E = e.Project, subject

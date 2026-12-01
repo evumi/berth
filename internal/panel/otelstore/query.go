@@ -1,0 +1,647 @@
+package otelstore
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/otelwire"
+)
+
+// TraceFilter scopes QueryTraces results within one organization's traces.db.
+type TraceFilter struct {
+	ProjectServiceIDs []string
+	ServiceID         string
+	EnvironmentID     string
+	Status            string
+	Operation         string
+	HTTPStatus        int
+	DeploymentID      string
+	TraceID           string
+	RequestID         string
+	MinDurationMS     float64
+	From              time.Time
+	To                time.Time
+	Limit             int
+	BeforeID          int64
+}
+
+// QueryRED computes RED totals, P50/P95/P99 latency percentiles, time-series
+// points, and Top Operations (sorted by TotalTimeMS descending) for one service.
+// Reads on an org with no stored telemetry return an empty summary without
+// creating any files.
+func (s *Store) QueryRED(ctx context.Context, orgID, orgSlug, serviceID, envID string, from, to time.Time) (*core.OTelREDSummary, error) {
+	if to.IsZero() {
+		to = s.now()
+	} else {
+		to = to.UTC()
+	}
+	if from.IsZero() {
+		from = to.Add(-time.Hour)
+	} else {
+		from = from.UTC()
+	}
+	empty := &core.OTelREDSummary{
+		From:       from,
+		To:         to,
+		Series:     []core.OTelREDPoint{},
+		Operations: []core.OTelOperationStats{},
+	}
+
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	if h == nil {
+		return empty, nil
+	}
+	defer release()
+
+	db, err := h.getMetricsDB(ctx, false, s.now())
+	if err != nil {
+		return nil, err
+	}
+	if db == nil {
+		return empty, nil
+	}
+
+	// Prefer 1-minute resolution for windows <= 48h that fall completely inside the
+	// 7-day service_red_1m retention window; otherwise use 1-hour rollups so windows
+	// straddling the 7-day boundary never drop their older half.
+	var rows []redRow
+	useHourly := to.Sub(from) > 48*time.Hour || from.Before(s.now().Add(-red1mRetentionDays*24*time.Hour))
+	if !useHourly {
+		rows, err = queryREDRows(ctx, db, "service_red_1m", 60, serviceID, envID, from, to)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if useHourly || len(rows) == 0 {
+		rows, err = queryREDRows(ctx, db, "service_red_1h", 3600, serviceID, envID, from, to)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(rows) == 0 {
+		return empty, nil
+	}
+
+	type agg struct {
+		requests int64
+		errors   int64
+		durSumUS int64
+		hist     []uint32
+	}
+	byBucket := map[int64]*agg{}
+	byOp := map[string]*agg{}
+	var totalReq, totalErr, totalDurUS int64
+	var totalHist []uint32
+
+	for _, r := range rows {
+		hCounts := otelwire.DecodeHist(r.histBlob)
+		totalReq += r.requests
+		totalErr += r.errors
+		totalDurUS += r.durSumUS
+		totalHist = otelwire.MergeHist(totalHist, hCounts)
+
+		ba := byBucket[r.bucketTS]
+		if ba == nil {
+			ba = &agg{}
+			byBucket[r.bucketTS] = ba
+		}
+		ba.requests += r.requests
+		ba.errors += r.errors
+		ba.durSumUS += r.durSumUS
+		ba.hist = otelwire.MergeHist(ba.hist, hCounts)
+
+		oa := byOp[r.operation]
+		if oa == nil {
+			oa = &agg{}
+			byOp[r.operation] = oa
+		}
+		oa.requests += r.requests
+		oa.errors += r.errors
+		oa.durSumUS += r.durSumUS
+		oa.hist = otelwire.MergeHist(oa.hist, hCounts)
+	}
+
+	bucketKeys := make([]int64, 0, len(byBucket))
+	for ts := range byBucket {
+		bucketKeys = append(bucketKeys, ts)
+	}
+	sort.Slice(bucketKeys, func(i, j int) bool { return bucketKeys[i] < bucketKeys[j] })
+
+	series := make([]core.OTelREDPoint, 0, len(bucketKeys))
+	for _, ts := range bucketKeys {
+		a := byBucket[ts]
+		series = append(series, core.OTelREDPoint{
+			Bucket:    time.Unix(ts, 0).UTC(),
+			Requests:  a.requests,
+			Errors:    a.errors,
+			ErrorRate: safeRatio(a.errors, a.requests),
+			P50MS:     otelwire.HistQuantileMS(a.hist, 0.50),
+			P95MS:     otelwire.HistQuantileMS(a.hist, 0.95),
+			P99MS:     otelwire.HistQuantileMS(a.hist, 0.99),
+			AvgMS:     avgMS(a.durSumUS, a.requests),
+		})
+	}
+
+	ops := make([]core.OTelOperationStats, 0, len(byOp))
+	for op, a := range byOp {
+		var timeShare float64
+		if totalDurUS > 0 {
+			timeShare = float64(a.durSumUS) / float64(totalDurUS)
+		}
+		ops = append(ops, core.OTelOperationStats{
+			Operation:   op,
+			Requests:    a.requests,
+			Errors:      a.errors,
+			ErrorRate:   safeRatio(a.errors, a.requests),
+			P50MS:       otelwire.HistQuantileMS(a.hist, 0.50),
+			P95MS:       otelwire.HistQuantileMS(a.hist, 0.95),
+			P99MS:       otelwire.HistQuantileMS(a.hist, 0.99),
+			AvgMS:       avgMS(a.durSumUS, a.requests),
+			TotalTimeMS: round2(float64(a.durSumUS) / 1000.0),
+			TimeShare:   timeShare,
+		})
+	}
+	sort.Slice(ops, func(i, j int) bool {
+		if ops[i].TotalTimeMS != ops[j].TotalTimeMS {
+			return ops[i].TotalTimeMS > ops[j].TotalTimeMS
+		}
+		if ops[i].Requests != ops[j].Requests {
+			return ops[i].Requests > ops[j].Requests
+		}
+		return ops[i].Operation < ops[j].Operation
+	})
+
+	return &core.OTelREDSummary{
+		From:          from,
+		To:            to,
+		TotalRequests: totalReq,
+		TotalErrors:   totalErr,
+		ErrorRate:     safeRatio(totalErr, totalReq),
+		P50MS:         otelwire.HistQuantileMS(totalHist, 0.50),
+		P95MS:         otelwire.HistQuantileMS(totalHist, 0.95),
+		P99MS:         otelwire.HistQuantileMS(totalHist, 0.99),
+		Series:        series,
+		Operations:    ops,
+	}, nil
+}
+
+type redRow struct {
+	bucketTS  int64
+	operation string
+	requests  int64
+	errors    int64
+	durSumUS  int64
+	histBlob  []byte
+}
+
+func queryREDRows(ctx context.Context, db *sql.DB, table string, stepSec int64, serviceID, envID string, from, to time.Time) ([]redRow, error) {
+	fromSec := (from.Unix() / stepSec) * stepSec
+	toSec := to.Unix()
+	var (
+		q    string
+		args []any
+	)
+	if envID != "" {
+		q = `SELECT bucket_ts, operation_key, requests, errors, duration_sum_us, hist_blob
+			FROM ` + table + `
+			WHERE service_id = ? AND environment_id = ? AND bucket_ts >= ? AND bucket_ts <= ?`
+		args = []any{serviceID, envID, fromSec, toSec}
+	} else {
+		q = `SELECT bucket_ts, operation_key, requests, errors, duration_sum_us, hist_blob
+			FROM ` + table + `
+			WHERE service_id = ? AND bucket_ts >= ? AND bucket_ts <= ?`
+		args = []any{serviceID, fromSec, toSec}
+	}
+	sqlRows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer sqlRows.Close()
+
+	var out []redRow
+	for sqlRows.Next() {
+		var r redRow
+		if err := sqlRows.Scan(&r.bucketTS, &r.operation, &r.requests, &r.errors, &r.durSumUS, &r.histBlob); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, sqlRows.Err()
+}
+
+// QueryTraces lists matching traces for one organization ordered newest-first.
+// Reads on an org with no stored telemetry return an empty slice without creating files.
+func (s *Store) QueryTraces(ctx context.Context, orgID, orgSlug string, f TraceFilter) ([]core.OTelTraceSummary, error) {
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	if h == nil {
+		return []core.OTelTraceSummary{}, nil
+	}
+	defer release()
+
+	db, err := h.getTracesDB(ctx, false, s.now())
+	if err != nil {
+		return nil, err
+	}
+	if db == nil {
+		return []core.OTelTraceSummary{}, nil
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+
+	var where []string
+	var args []any
+
+	if len(f.ProjectServiceIDs) > 0 {
+		ph := placeholders(len(f.ProjectServiceIDs))
+		where = append(where, fmt.Sprintf("(ts.service_id IN (%s) OR EXISTS (SELECT 1 FROM trace_spans sp WHERE sp.trace_row_id = ts.id AND sp.service_id IN (%s)))", ph, ph))
+		for _, id := range f.ProjectServiceIDs {
+			args = append(args, id)
+		}
+		for _, id := range f.ProjectServiceIDs {
+			args = append(args, id)
+		}
+	}
+	if f.ServiceID != "" {
+		if f.EnvironmentID != "" {
+			where = append(where, "( (ts.service_id = ? AND ts.environment_id = ?) OR EXISTS (SELECT 1 FROM trace_spans sp WHERE sp.trace_row_id = ts.id AND sp.service_id = ? AND sp.environment_id = ?) )")
+			args = append(args, f.ServiceID, f.EnvironmentID, f.ServiceID, f.EnvironmentID)
+		} else {
+			where = append(where, "(ts.service_id = ? OR EXISTS (SELECT 1 FROM trace_spans sp WHERE sp.trace_row_id = ts.id AND sp.service_id = ?))")
+			args = append(args, f.ServiceID, f.ServiceID)
+		}
+	} else if f.EnvironmentID != "" {
+		where = append(where, "ts.environment_id = ?")
+		args = append(args, f.EnvironmentID)
+	}
+	if f.Status != "" {
+		where = append(where, "ts.status = ?")
+		args = append(args, strings.ToLower(strings.TrimSpace(f.Status)))
+	}
+	if f.Operation != "" {
+		where = append(where, "(ts.root_span_name = ? OR ts.http_route = ? OR (ts.http_method != '' AND ts.http_route != '' AND (ts.http_method || ' ' || ts.http_route) = ?))")
+		args = append(args, f.Operation, f.Operation, f.Operation)
+	}
+	if f.HTTPStatus > 0 {
+		where = append(where, "ts.http_status = ?")
+		args = append(args, f.HTTPStatus)
+	}
+	if f.DeploymentID != "" {
+		where = append(where, "ts.deployment_id = ?")
+		args = append(args, f.DeploymentID)
+	}
+	if f.TraceID != "" {
+		raw := strings.TrimSpace(f.TraceID)
+		if isHexTraceID(raw) {
+			where = append(where, "ts.trace_id = ?")
+			args = append(args, strings.ToLower(raw))
+		} else if rid := normalizeRequestID(raw); rid != "" {
+			where = append(where, "(ts.trace_id = ? OR ts.request_id = ?)")
+			args = append(args, strings.ToLower(raw), rid)
+		} else {
+			where = append(where, "ts.trace_id = ?")
+			args = append(args, strings.ToLower(raw))
+		}
+	}
+	if raw := strings.TrimSpace(f.RequestID); raw != "" {
+		rid := normalizeRequestID(raw)
+		if rid == "" {
+			return []core.OTelTraceSummary{}, nil
+		}
+		where = append(where, "ts.request_id = ?")
+		args = append(args, rid)
+	}
+	if f.MinDurationMS > 0 {
+		where = append(where, "ts.duration_us >= ?")
+		args = append(args, int64(f.MinDurationMS*1000))
+	}
+	if !f.From.IsZero() {
+		where = append(where, "ts.started_at_ns >= ?")
+		args = append(args, f.From.UTC().UnixNano())
+	}
+	if !f.To.IsZero() {
+		where = append(where, "ts.started_at_ns <= ?")
+		args = append(args, f.To.UTC().UnixNano())
+	}
+	if f.BeforeID > 0 {
+		var cursorStartNS int64
+		err := db.QueryRowContext(ctx, `SELECT started_at_ns FROM trace_summaries WHERE id = ?`, f.BeforeID).Scan(&cursorStartNS)
+		if err == nil {
+			where = append(where, "(ts.started_at_ns < ? OR (ts.started_at_ns = ? AND ts.id < ?))")
+			args = append(args, cursorStartNS, cursorStartNS, f.BeforeID)
+		} else {
+			where = append(where, "ts.id < ?")
+			args = append(args, f.BeforeID)
+		}
+	}
+
+	q := `SELECT ts.id, ts.trace_id, ts.request_id, ts.service_id, ts.service_name, ts.environment_id,
+		ts.deployment_id, ts.instance_id, ts.root_span_name, ts.root_kind,
+		ts.http_method, ts.http_route, ts.http_status, ts.status,
+		ts.started_at_ns, ts.duration_us, ts.span_count, ts.error_span_count,
+		ts.error_type, ts.error_message, ts.error_group
+		FROM trace_summaries ts`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY ts.started_at_ns DESC, ts.id DESC LIMIT ?"
+	args = append(args, limit)
+
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []core.OTelTraceSummary{}
+	for rows.Next() {
+		var (
+			item        core.OTelTraceSummary
+			startedAtNS int64
+			durationUS  int64
+		)
+		if err := rows.Scan(
+			&item.ID, &item.TraceID, &item.RequestID, &item.ServiceID, &item.ServiceName, &item.EnvironmentID,
+			&item.DeploymentID, &item.InstanceID, &item.RootSpanName, &item.RootKind,
+			&item.HTTPMethod, &item.HTTPRoute, &item.HTTPStatus, &item.Status,
+			&startedAtNS, &durationUS, &item.SpanCount, &item.ErrorSpanCount,
+			&item.ErrorType, &item.ErrorMessage, &item.ErrorGroup,
+		); err != nil {
+			return nil, err
+		}
+		item.StartedAt = time.Unix(0, startedAtNS).UTC()
+		item.DurationMS = float64(durationUS) / 1000.0
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GetTrace returns the full cross-service span waterfall for traceID sorted by start_unix_ns.
+func (s *Store) GetTrace(ctx context.Context, orgID, orgSlug, traceID string) (*core.OTelTraceDetail, error) {
+	traceID = strings.ToLower(strings.TrimSpace(traceID))
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	if h == nil {
+		return nil, core.ErrNotFound
+	}
+	defer release()
+
+	db, err := h.getTracesDB(ctx, false, s.now())
+	if err != nil {
+		return nil, err
+	}
+	if db == nil {
+		return nil, core.ErrNotFound
+	}
+
+	var (
+		detail      core.OTelTraceDetail
+		startedAtNS int64
+		durationUS  int64
+		rootSvcID   string
+		rootSvcName string
+	)
+	err = db.QueryRowContext(ctx, `SELECT trace_id, request_id, service_id, service_name, status, started_at_ns, duration_us, span_count, error_span_count
+		FROM trace_summaries WHERE trace_id = ?`, traceID).Scan(
+		&detail.TraceID, &detail.RequestID, &rootSvcID, &rootSvcName, &detail.Status, &startedAtNS, &durationUS, &detail.SpanCount, &detail.ErrorCount,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, core.ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	detail.StartedAt = time.Unix(0, startedAtNS).UTC()
+	detail.DurationMS = float64(durationUS) / 1000.0
+
+	rows, err := db.QueryContext(ctx, `SELECT trace_id, span_id, parent_span_id,
+		service_id, service_name, environment_id, name, kind,
+		start_ns, duration_us, status, status_message, attrs_json, events_json
+		FROM trace_spans WHERE trace_id = ?
+		ORDER BY start_ns ASC, id ASC`, traceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	svcSeen := map[string]bool{}
+	var services []string
+	addSvc := func(name, id string) {
+		label := name
+		if label == "" {
+			label = id
+		}
+		if label != "" && !svcSeen[label] {
+			svcSeen[label] = true
+			services = append(services, label)
+		}
+	}
+
+	spans := []core.OTelSpan{}
+	for rows.Next() {
+		var (
+			sp         core.OTelSpan
+			durUS      int64
+			attrsJSON  string
+			eventsJSON string
+		)
+		if err := rows.Scan(
+			&sp.TraceID, &sp.SpanID, &sp.ParentSpanID,
+			&sp.ServiceID, &sp.ServiceName, &sp.EnvironmentID, &sp.Name, &sp.Kind,
+			&sp.StartUnixNS, &durUS, &sp.Status, &sp.StatusMessage, &attrsJSON, &eventsJSON,
+		); err != nil {
+			return nil, err
+		}
+		sp.DurationMS = float64(durUS) / 1000.0
+		if attrsJSON != "" && attrsJSON != "{}" {
+			var m map[string]string
+			if json.Unmarshal([]byte(attrsJSON), &m) == nil && len(m) > 0 {
+				sp.Attributes = m
+			}
+		}
+		if eventsJSON != "" && eventsJSON != "[]" {
+			var evs []core.OTelSpanEvent
+			if json.Unmarshal([]byte(eventsJSON), &evs) == nil && len(evs) > 0 {
+				sp.Events = evs
+			}
+		}
+		addSvc(sp.ServiceName, sp.ServiceID)
+		spans = append(spans, sp)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(services) == 0 {
+		addSvc(rootSvcName, rootSvcID)
+	}
+	if services == nil {
+		services = []string{}
+	}
+	detail.Services = services
+	detail.Spans = spans
+	return &detail, nil
+}
+
+// QueryServiceMap aggregates cross-service caller -> callee dependency edges
+// where parent.service_id != child.service_id.
+func (s *Store) QueryServiceMap(ctx context.Context, orgID, orgSlug string, serviceIDs []string, envID string, from, to time.Time) ([]core.OTelServiceMapEdge, error) {
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	if h == nil {
+		return []core.OTelServiceMapEdge{}, nil
+	}
+	defer release()
+
+	db, err := h.getTracesDB(ctx, false, s.now())
+	if err != nil {
+		return nil, err
+	}
+	if db == nil {
+		return []core.OTelServiceMapEdge{}, nil
+	}
+
+	where := []string{
+		"c.parent_span_id != ''",
+		"p.service_id != c.service_id",
+	}
+	var args []any
+
+	if !from.IsZero() {
+		where = append(where, "c.start_ns >= ?")
+		args = append(args, from.UTC().UnixNano())
+	}
+	if !to.IsZero() {
+		where = append(where, "c.start_ns <= ?")
+		args = append(args, to.UTC().UnixNano())
+	}
+	if envID != "" {
+		where = append(where, "c.environment_id = ? AND p.environment_id = ?")
+		args = append(args, envID, envID)
+	}
+	if len(serviceIDs) > 0 {
+		ph := placeholders(len(serviceIDs))
+		where = append(where, fmt.Sprintf("(p.service_id IN (%s) OR c.service_id IN (%s))", ph, ph))
+		for _, id := range serviceIDs {
+			args = append(args, id)
+		}
+		for _, id := range serviceIDs {
+			args = append(args, id)
+		}
+	}
+
+	q := `SELECT
+		p.service_id,
+		MAX(p.service_name),
+		c.service_id,
+		MAX(c.service_name),
+		COUNT(*) AS calls,
+		SUM(CASE WHEN c.status = 'error' THEN 1 ELSE 0 END) AS errors,
+		SUM(c.duration_us) AS dur_sum_us
+		FROM trace_spans c
+		JOIN trace_spans p ON p.trace_id = c.trace_id AND p.span_id = c.parent_span_id
+		WHERE ` + strings.Join(where, " AND ") + `
+		GROUP BY p.service_id, c.service_id
+		ORDER BY calls DESC, p.service_id ASC, c.service_id ASC`
+
+	rows, err := db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	edges := []core.OTelServiceMapEdge{}
+	for rows.Next() {
+		var (
+			e        core.OTelServiceMapEdge
+			durSumUS int64
+		)
+		if err := rows.Scan(
+			&e.SourceServiceID, &e.SourceServiceName,
+			&e.TargetServiceID, &e.TargetServiceName,
+			&e.Calls, &e.Errors, &durSumUS,
+		); err != nil {
+			return nil, err
+		}
+		e.ErrorRate = safeRatio(e.Errors, e.Calls)
+		e.AvgMS = avgMS(durSumUS, e.Calls)
+		edges = append(edges, e)
+	}
+	return edges, rows.Err()
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+func safeRatio(num, den int64) float64 {
+	if den <= 0 {
+		return 0
+	}
+	return float64(num) / float64(den)
+}
+
+func avgMS(durSumUS, count int64) float64 {
+	if count <= 0 {
+		return 0
+	}
+	return round2((float64(durSumUS) / float64(count)) / 1000.0)
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100) / 100
+}
+
+func isHexTraceID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeRequestID accepts either a bare X-Berth-Request-Id ("Fjwmxyhgzoc") or a full
+// X-Berth-Id ("401a9e65::dep_xxx::Fjwmxyhgzoc") and returns the trailing request id segment.
+func normalizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if i := strings.LastIndex(s, "::"); i >= 0 {
+		s = strings.TrimSpace(s[i+2:])
+	}
+	if len(s) > 128 {
+		return ""
+	}
+	return s
+}

@@ -26,5 +26,5 @@ export function signInMethodCount(s: Pick<AccountSecurity, 'password_set' | 'pas
 
 /** Same-site path only; the server turns anything else into "/". */
 export function sameSitePath(p: string | undefined): string | undefined {
-  return p && p.startsWith('/') && !p.startsWith('//') && !p.startsWith('/\\') ? p : undefined
+  return p && p.startsWith('/') && !p.startsWith('//') && !/[\x00-\x1f\\]/.test(p) ? p : undefined
 }

@@ -188,6 +188,9 @@ func validRole(role core.Role) error {
 }
 
 func (s *server) addMember(w http.ResponseWriter, r *http.Request) {
+	if !s.allowAccountAdmin(w, r) {
+		return
+	}
 	os := s.org(r)
 	var req memberReq
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {

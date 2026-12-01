@@ -431,6 +431,21 @@ func LoginKey(r *http.Request, email string) string {
 // ClientIP is the client address of r with the default trusted proxies (loopback).
 func ClientIP(r *http.Request) string { return clientIP(r, DefaultTrustedProxies()) }
 
+// ClientIPResolver returns a request IP extractor honoring trusted proxies (plus an optional
+// dynamic source such as online ingress nodes) for rate-limiting outside the login Limiter.
+func ClientIPResolver(trusted []netip.Prefix, source func() []netip.Prefix) func(*http.Request) string {
+	base := append([]netip.Prefix(nil), trusted...)
+	return func(r *http.Request) string {
+		t := base
+		if source != nil {
+			if extra := source(); len(extra) > 0 {
+				t = append(append(make([]netip.Prefix, 0, len(t)+len(extra)), t...), extra...)
+			}
+		}
+		return clientIP(r, t)
+	}
+}
+
 func (l *Limiter) clientIPLocked(r *http.Request) string {
 	trusted := l.trusted
 	if l.trustedFn != nil {

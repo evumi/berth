@@ -93,7 +93,7 @@ function safeURL(v: unknown): string {
 // The logout link must stay on this origin.
 function samePath(v: unknown): string {
   const s = str(v, 512)
-  return s.startsWith('/') && !s.startsWith('//') && !s.startsWith('/\\') ? s : ''
+  return s.startsWith('/') && !s.startsWith('//') && !/[\x00-\x1f\\]/.test(s) ? s : ''
 }
 
 function parse(raw: unknown): Info | null {

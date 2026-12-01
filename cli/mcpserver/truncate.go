@@ -123,7 +123,7 @@ func lastLines(s string, n int) string {
 // sanitize keeps control characters other than newline and tab out of text from containers.
 func sanitize(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || r >= 0x20 && r != 0x7f {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
 			return r
 		}
 		return '?'

@@ -103,6 +103,8 @@ func TestRegistryCredentialAPI(t *testing.T) {
 	if err != nil || !bytes.Equal(kept.Cipher, sealed.Cipher) || !bytes.Equal(kept.Nonce, sealed.Nonce) {
 		t.Fatal("omitted password changed secret")
 	}
+	// Changing server without re-entering password is refused to prevent redirecting stored secrets.
+	call(world.orgA, "PUT", cred.ID, `{"name":"ghcr","server":"evil.example:443","username":"bot"}`, 422)
 	p = secretB
 	if err := json.Unmarshal(call(world.orgA, "PUT", cred.ID, body(&p), 200), &cred); err != nil {
 		t.Fatal(err)

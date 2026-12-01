@@ -342,11 +342,16 @@ type Service struct {
 	Source         Source      `json:"source"`
 	Kind           ServiceKind `json:"kind"` // http (default) | grpc | background
 	Port           int         `json:"port"` // container port; 0 = not exposed (worker / internal)
+	// ExtraPorts lists up to 4 additional internal container ports published on the backend
+	// address (e.g. OTLP 4317/4318 on a Grafana LGTM/Jaeger/VictoriaTraces service).
+	ExtraPorts     []int       `json:"extra_ports,omitempty"`
 	Public         bool        `json:"public"`
 	Replicas       int         `json:"replicas"`
 	// Autoscale, when set, moves Replicas between its bounds in production (autoscale.go).
-	Autoscale *Autoscale  `json:"autoscale,omitempty"`
-	Strategy  Strategy    `json:"strategy"`
+	Autoscale *Autoscale `json:"autoscale,omitempty"`
+	// OTel configures OpenTelemetry ingestion and env injection (docs/proposals/service-otel.md).
+	OTel     *ServiceOTel `json:"otel,omitempty"`
+	Strategy Strategy     `json:"strategy"`
 	Canary    int         `json:"canary_percent,omitempty"`
 	Health    HealthCheck `json:"health"`
 	Resources Resources   `json:"resources"`
@@ -420,10 +425,11 @@ const (
 	CapabilityAlarms    = "alarms"
 	CapabilityStorage   = "storage"
 	CapabilityAnalytics = "analytics"
+	CapabilityOTel      = "otel"
 )
 
 // Capabilities lists every capability in a stable order.
-var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms, CapabilityStorage, CapabilityAnalytics}
+var Capabilities = []string{CapabilityCron, CapabilityKV, CapabilityQueues, CapabilityAlarms, CapabilityStorage, CapabilityAnalytics, CapabilityOTel}
 
 // ValkeyBacked reports whether the capability needs the project's Valkey.
 func ValkeyBacked(name string) bool {

@@ -83,7 +83,7 @@ func TestStage(t *testing.T) {
 				out = append(out, l)
 			}
 			r.assets[SumsAsset] = []byte(strings.Join(out, "\n") + "\n")
-			r.assets[SigAsset] = k.sign(t, r.assets[SumsAsset])
+			r.assets[SigAsset] = k.signRelease(t, "v0.0.2", r.assets[SumsAsset])
 		}, wantErr: "checksum mismatch for berth-waf-linux-arm64"},
 		{name: "wrong version", version: "v0.0.9", wantErr: "reports version"},
 		{name: "missing asset", mutate: func(r *fakeRelease, _ testKey) { delete(r.assets, TarballName("v0.0.2", "amd64")) }, wantErr: "being published"},

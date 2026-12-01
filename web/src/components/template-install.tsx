@@ -106,6 +106,10 @@ const ICONS: Record<string, LucideIcon> = {
   evumi: ChartColumn,
   magpie: Bird,
   sub2api: Waypoints,
+  grafana: Activity,
+  'otel-lgtm': Activity,
+  victoriatraces: ChartLine,
+  jaeger: Waypoints,
 }
 
 /** Remote catalogs can name icons this build does not know; those get a generic one. */
@@ -180,8 +184,9 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
   const missing = tpl.variables.some((v) => v.required && !v.generate && !values[v.key]?.trim())
     || isDBChoiceMissing(bindable, dbChoices) || registryMissing
 
-  const preview = useMutation({ mutationFn: () => api.installTemplate(org, project, tpl.id, body(), true, dbChoices, registryChoices()), onSuccess: setPlan })
+  const preview = useMutation({ gcTime: 0, mutationFn: () => api.installTemplate(org, project, tpl.id, body(), true, dbChoices, registryChoices()), onSuccess: setPlan })
   const install = useMutation({
+    gcTime: 0,
     mutationFn: () => api.installTemplate(org, project, tpl.id, body(), false, dbChoices, registryChoices(plan?.planned)),
     onSuccess: async (r) => {
       await qc.invalidateQueries({ queryKey: qk.services(org, project) })
@@ -257,12 +262,15 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
             {intro}
             <div className="flex flex-col gap-1">
               <p className="font-desc text-base text-body">{tpl.description[lang] || tpl.description.en}</p>
-              {tpl.website && (
-                <a href={tpl.website} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 self-start rounded-xs font-mono text-xs text-description hover:text-title">
-                  <ExternalLink className="size-3" />
-                  {tpl.website.replace(/^https?:\/\//, '')}
-                </a>
-              )}
+              {(() => {
+                const href = tpl.website && /^https?:\/\//i.test(tpl.website) ? tpl.website : undefined
+                return href ? (
+                  <a href={href} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 self-start rounded-xs font-mono text-xs text-description hover:text-title">
+                    <ExternalLink className="size-3" />
+                    {href.replace(/^https?:\/\//i, '')}
+                  </a>
+                ) : null
+              })()}
             </div>
             {tpl.variables.length === 0 ? (
               <p className="font-desc text-base text-description">{t.templates.noVariables}</p>

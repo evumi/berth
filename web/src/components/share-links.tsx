@@ -53,6 +53,7 @@ export function ShareLinksDialog({
   }, [open])
   const key = qk.shareLinks(org, envId)
   const create = useMutation({
+    gcTime: 0,
     mutationFn: () => api.createShareLink(org, envId, ttl),
     onSuccess: (r) => {
       setCreated(r.url)
@@ -60,6 +61,9 @@ export function ShareLinksDialog({
     },
     onError: (e) => toastError(t, e),
   })
+  React.useEffect(() => {
+    if (!open) create.reset()
+  }, [open])
   const revoke = useMutation({
     mutationFn: (id: string) => api.revokeShareLink(org, id),
     onSuccess: () => {

@@ -32,8 +32,27 @@ func CheckPublicKey(publicKey string) error {
 	return nil
 }
 
+// ReleaseTrustedComment is the minisign trusted comment signed over SHA256SUMS for tag
+// (.github/workflows/release.yml).
+func ReleaseTrustedComment(tag string) string {
+	return "berth " + tag + " SHA256SUMS"
+}
+
 // VerifySignature checks a minisign signature file (the .minisig content) over data.
 func VerifySignature(publicKey string, data, sig []byte) error {
+	return verifySignature(publicKey, "", data, sig)
+}
+
+// VerifyReleaseSignature verifies a minisign signature over SHA256SUMS and binds its trusted
+// comment to tag so a compromised release mirror cannot replay an older signed release.
+func VerifyReleaseSignature(publicKey, tag string, data, sig []byte) error {
+	if tag == "" {
+		return fmt.Errorf("%w: empty release tag", ErrBadSignature)
+	}
+	return verifySignature(publicKey, ReleaseTrustedComment(tag), data, sig)
+}
+
+func verifySignature(publicKey, wantComment string, data, sig []byte) error {
 	pk, err := minisign.NewPublicKey(publicKey)
 	if err != nil {
 		return fmt.Errorf("release public key: %w", err)
@@ -44,6 +63,10 @@ func VerifySignature(publicKey string, data, sig []byte) error {
 	}
 	if ok, err := pk.Verify(data, s); !ok || err != nil {
 		return fmt.Errorf("%w: %v", ErrBadSignature, err)
+	}
+	gotComment := strings.TrimPrefix(s.TrustedComment, "trusted comment: ")
+	if wantComment != "" && gotComment != wantComment {
+		return fmt.Errorf("%w: trusted comment %q does not match release %q", ErrBadSignature, s.TrustedComment, wantComment)
 	}
 	return nil
 }

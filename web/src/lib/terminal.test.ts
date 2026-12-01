@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canUseTerminal, clampCols, clampRows, parseControl, terminalUrl } from './terminal'
+import { canUseTerminal, clampCols, clampRows, parseControl, terminalProtocols, terminalUrl } from './terminal'
 
 describe('parseControl', () => {
   it('reads the server control frames', () => {
@@ -38,7 +38,9 @@ describe('terminalUrl', () => {
     expect(u.searchParams.get('cols')).toBe('500')
     expect(u.searchParams.get('rows')).toBe('24')
     expect(u.searchParams.get('shell')).toBe('bash')
-    expect(u.searchParams.has('csrf')).toBe(true)
+    expect(u.searchParams.has('csrf')).toBe(false)
+    expect(terminalProtocols('tok_123')).toEqual(['berth-terminal.v1', 'berth-csrf.tok_123'])
+    expect(terminalProtocols(undefined)).toEqual(['berth-terminal.v1'])
     expect(new URL(terminalUrl('o', 'i', { cols: 80, rows: 24 }, { protocol: 'http:', host: 'x:7000' })).protocol).toBe('ws:')
   })
   it('clamps', () => {

@@ -20,7 +20,10 @@ func itoa(n int) string { return strconv.Itoa(n) }
 
 func isControl(r rune) bool { return unicode.IsControl(r) }
 
-const maxSlug = 32
+const (
+	maxSlug       = 32
+	maxExtraPorts = 4 // matches internal/agent/docker.MaxExtraPorts
+)
 
 var slugRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
 
@@ -288,6 +291,42 @@ func normalizeService(s *core.Service) error {
 	}
 	if s.Port < 0 || s.Port > 65535 {
 		return invalid("port", "port must be between 1 and 65535, or 0 for no port")
+	}
+	if len(s.ExtraPorts) > 0 {
+		if s.Port == 0 {
+			return invalid("extra_ports", "services without a port cannot declare extra_ports")
+		}
+		if s.Source.Type == core.SourceDatabase || s.Platform != "" {
+			return invalid("extra_ports", "databases and platform services do not support extra_ports")
+		}
+		if len(s.ExtraPorts) > maxExtraPorts {
+			return invalid("extra_ports", "at most "+itoa(maxExtraPorts)+" extra ports are allowed")
+		}
+		seen := map[int]bool{s.Port: true}
+		ports := slices.Clone(s.ExtraPorts)
+		for _, p := range ports {
+			if p < 1 || p > 65535 {
+				return invalid("extra_ports", "extra ports must be between 1 and 65535")
+			}
+			if seen[p] {
+				return invalid("extra_ports", "extra ports must be unique and different from port")
+			}
+			seen[p] = true
+		}
+		slices.Sort(ports)
+		s.ExtraPorts = ports
+	} else {
+		s.ExtraPorts = nil
+	}
+	if s.OTel != nil {
+		norm, err := core.NormalizeServiceOTel(s.OTel)
+		if err != nil {
+			return invalid("otel", strings.TrimSuffix(err.Error(), ": "+core.ErrInvalid.Error()))
+		}
+		if norm.Mode != core.OTelModeOff && (s.Source.Type == core.SourceDatabase || s.Platform != "") {
+			return invalid("otel", "databases and platform services do not support OpenTelemetry injection")
+		}
+		s.OTel = norm
 	}
 	if s.Replicas < 1 || s.Replicas > 20 {
 		return invalid("replicas", "replicas must be between 1 and 20")

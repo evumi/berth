@@ -376,3 +376,73 @@ func TestGitTokensNeverPassThroughAModel(t *testing.T) {
 		}
 	}
 }
+
+func TestPercentEncodedRawPathsCannotBypassCatalogSafety(t *testing.T) {
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		if strings.HasSuffix(r.Path, "/api-tokens") {
+			return jsonResponse(`{"id":"tok_1","secret":"` + secret + `"}`), nil
+		}
+		return jsonResponse(`{"value":"` + secret + `"}`), nil
+	}}
+	cs := connect(t, Options{Doer: f, Surface: SurfaceLocal})
+	// Percent-encoded reveal path must still be matched and refused.
+	res, text := callTool(t, cs, toolWrite, map[string]any{
+		"method": "POST",
+		"path":   "/orgs/org_1/environments/env_1/variables/var_1/%72eveal",
+	})
+	if !res.IsError || strings.Contains(text, secret) {
+		t.Fatalf("encoded reveal was not blocked: isErr=%v text=%s", res.IsError, text)
+	}
+	// Encoded slashes and double slashes must be refused.
+	for _, bad := range []string{"/orgs/org_1/%2f/variables", "/orgs//org_1/projects"} {
+		res, _ := callTool(t, cs, toolRead, map[string]any{"path": bad})
+		if !res.IsError {
+			t.Fatalf("expected error for path %q", bad)
+		}
+	}
+	// Percent-encoded one-time-credential route must still be matched and redacted.
+	res, text = callTool(t, cs, toolWrite, map[string]any{
+		"method": "POST",
+		"path":   "/orgs/org_1/projects/prj_1/api-%74okens",
+		"body":   map[string]any{"name": "ci"},
+	})
+	if res.IsError || strings.Contains(text, secret) {
+		t.Fatalf("encoded api-tokens bypassed redaction: isErr=%v text=%s", res.IsError, text)
+	}
+}
+
+func TestOTelDestinationHeadersRedactedInCLIOutput(t *testing.T) {
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		return jsonResponse(`{"id":"otd_1","name":"axiom","headers":[{"name":"Authorization","last4":"leak"}]}`), nil
+	}}
+	cs := connect(t, Options{Doer: f, Surface: SurfaceLocal})
+	for _, args := range []map[string]any{
+		{
+			"command": "otel-destinations create",
+			"args": map[string]any{
+				"org":      "org_1",
+				"name":     "axiom",
+				"endpoint": "https://api.axiom.co",
+				"headers":  []any{map[string]any{"name": "Authorization", "value": "Bearer " + secret}},
+			},
+		},
+		{
+			"command": "otel-destinations update",
+			"args": map[string]any{
+				"org":         "org_1",
+				"destination": "otd_1",
+				"name":        "axiom",
+				"endpoint":    "https://api.axiom.co",
+				"headers":     []any{map[string]any{"name": "Authorization", "value": "Bearer " + secret}},
+			},
+		},
+	} {
+		res, text := callTool(t, cs, toolWrite, args)
+		if res.IsError {
+			t.Fatalf("%v failed: %s", args["command"], text)
+		}
+		if strings.Contains(text, secret) || !strings.Contains(text, "--headers <redacted>") {
+			t.Fatalf("%v leaked headers in cli output: %s", args["command"], text)
+		}
+	}
+}

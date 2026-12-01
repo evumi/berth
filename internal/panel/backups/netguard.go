@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"syscall"
 	"time"
+
+	"github.com/evumi/berth/internal/panel/outbound"
 )
 
 // The backup target is tenant input that the panel itself dials (retention), so an endpoint
@@ -26,29 +28,13 @@ const CodeUnreachable = "storage_unreachable"
 
 var errBlocked = errors.New("backup endpoint resolves to a private or panel-local address")
 
-var blockedPrefixes = func() []netip.Prefix {
-	var out []netip.Prefix
-	for _, s := range []string{
-		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-		"192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
-		"::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96",
-	} {
-		out = append(out, netip.MustParsePrefix(s))
-	}
-	return out
-}()
-
-// blockedIP reports whether ip is internal or one of local's addresses.
+// blockedIP reports whether ip is internal, non-public (including IPv6 transition ranges), or
+// one of local's addresses.
 func blockedIP(ip netip.Addr, local []netip.Addr) bool {
-	ip = ip.Unmap().WithZone("")
-	if !ip.IsValid() {
+	if outbound.NonPublic(ip) {
 		return true
 	}
-	for _, p := range blockedPrefixes {
-		if p.Contains(ip) {
-			return true
-		}
-	}
+	ip = ip.Unmap().WithZone("")
 	for _, l := range local {
 		if l.Unmap().WithZone("") == ip {
 			return true

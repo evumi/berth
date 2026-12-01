@@ -238,13 +238,13 @@ func FromService(svc *core.Service) (Service, []string) {
 		Source: Source{Type: src.Type, RepoURL: src.RepoURL, Branch: src.Branch, Subdir: src.Subdir, DockerfilePath: src.DockerfilePath,
 			Image: src.Image, ComposeFile: src.ComposeFile, ComposeService: src.ComposeService},
 		Kind: svc.Kind,
-		Port: svc.Port, Public: svc.Public, Replicas: svc.Replicas, Strategy: svc.Strategy, CanaryPercent: svc.Canary,
+		Port: svc.Port, ExtraPorts: slices.Clone(svc.ExtraPorts), Public: svc.Public, Replicas: svc.Replicas, Strategy: svc.Strategy, CanaryPercent: svc.Canary,
 		Health:       svc.Health,
 		Resources:    Resources{CPUMilli: svc.Resources.CPUMilli, CPURequestMilli: svc.Resources.CPURequestMilli, MemoryMB: svc.Resources.MemoryMB},
 		DrainSeconds: svc.DrainSecs, StopGraceSeconds: svc.StopGrace,
 		Command: slices.Clone(svc.Command), Volumes: slices.Clone(svc.Volumes), VolumeOverlap: svc.VolumeOverlap, DuckDB: duck,
 		InstanceAddressing: svc.InstanceAddressing, DeploymentRegions: slices.Clone(svc.DeploymentRegions),
-		Build: b, ProductionDeploy: svc.ProductionDeploy,
+		Build: b, ProductionDeploy: svc.ProductionDeploy, OTel: cloneServiceOTel(svc.OTel),
 	}, warns
 }
 
@@ -270,12 +270,30 @@ func (s *Service) ToCore() core.Service {
 		Name: s.Name, Slug: s.Slug,
 		Source: core.Source{Type: s.Source.Type, RepoURL: s.Source.RepoURL, Branch: s.Source.Branch, Subdir: s.Source.Subdir,
 			DockerfilePath: s.Source.DockerfilePath, Image: s.Source.Image, ComposeFile: s.Source.ComposeFile, ComposeService: s.Source.ComposeService},
-		Kind: s.Kind, Port: s.Port, Public: s.Public, Replicas: s.Replicas, Strategy: s.Strategy, Canary: s.CanaryPercent, Health: s.Health,
+		Kind: s.Kind, Port: s.Port, ExtraPorts: slices.Clone(s.ExtraPorts), Public: s.Public, Replicas: s.Replicas, Strategy: s.Strategy, Canary: s.CanaryPercent, Health: s.Health,
 		Resources: core.Resources{CPUMilli: s.Resources.CPUMilli, CPURequestMilli: s.Resources.CPURequestMilli, MemoryMB: s.Resources.MemoryMB},
 		DrainSecs: s.DrainSeconds, StopGrace: s.StopGraceSeconds, Command: slices.Clone(s.Command), Volumes: slices.Clone(s.Volumes),
 		VolumeOverlap: s.VolumeOverlap, DuckDB: duck, InstanceAddressing: s.InstanceAddressing,
-		DeploymentRegions: slices.Clone(s.DeploymentRegions), Build: b, ProductionDeploy: s.ProductionDeploy,
+		DeploymentRegions: slices.Clone(s.DeploymentRegions), Build: b, ProductionDeploy: s.ProductionDeploy, OTel: cloneServiceOTel(s.OTel),
 	}
+}
+
+func cloneServiceOTel(in *core.ServiceOTel) *core.ServiceOTel {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.TracesSamplerRatio != nil {
+		v := *in.TracesSamplerRatio
+		cp.TracesSamplerRatio = &v
+	}
+	if in.StoreNormalRatio != nil {
+		v := *in.StoreNormalRatio
+		cp.StoreNormalRatio = &v
+	}
+	cp.Signals = slices.Clone(in.Signals)
+	cp.BrowserAllowedOrigins = slices.Clone(in.BrowserAllowedOrigins)
+	return &cp
 }
 
 func nonNil[T any](v []T) []T {

@@ -23,7 +23,7 @@ import { Callout, toast } from '@/components/ui/feedback'
 import { useWorkerText } from '@/components/worker/text'
 import type { ServiceSettingsTab } from '@/components/service-settings-tabs'
 
-const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'terminal', 'settings'] as const
+const SERVICE_TABS = ['overview', 'deployments', 'logs', 'connection', 'data', 'variables', 'domains', 'backups', 'metrics', 'analytics', 'otel', 'terminal', 'settings'] as const
 export type ServiceTab = (typeof SERVICE_TABS)[number]
 
 export interface ServiceSearch {

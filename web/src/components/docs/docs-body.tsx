@@ -5,6 +5,7 @@ import { Segmented } from '@/components/common'
 import { fencedLanguage } from '@/lib/highlight/types'
 import { parseDocsHref, withHost, type Segment } from '@/lib/docs'
 import { useDocsLocation } from './docs-context'
+import { DocDiagram } from './docs-diagrams'
 import './docs.css'
 
 /** Splits "a `b` c" into text and code parts, for the one-line labels the i18n text carries. */
@@ -48,8 +49,12 @@ export function DocSegments({ segments }: { segments: Segment[] }) {
     <div className="flex flex-col [&>*+*]:mt-4">
       {segments.map((seg, i) => {
         if (seg.kind === 'code') {
+          if (seg.lang?.startsWith('diagram:')) {
+            return <DocDiagram key={i} kind={seg.lang} />
+          }
           const language = fencedLanguage(seg.lang)
-          return <CodeBlock key={i} code={withHost(seg.code ?? '', host, protocol)} language={language} label={seg.lang || undefined} wrap />
+          const wrap = seg.lang !== 'text' && seg.lang !== 'ascii'
+          return <CodeBlock key={i} code={withHost(seg.code ?? '', host, protocol)} language={language} label={seg.lang || undefined} wrap={wrap} />
         }
         if (seg.kind === 'tabs') return <DocTabs key={i} segment={seg} />
         return <ProseHtml key={i} html={seg.html ?? ''} />

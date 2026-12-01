@@ -52,24 +52,9 @@ func Client(opts Options) *http.Client {
 }
 
 // DenyPrivate is a net.Dialer.Control hook. It runs after DNS resolution, so a hostname that
-// resolves to an internal address (or rebinds to one) is refused too.
-func DenyPrivate(_, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return err
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || isCGNAT(ip) {
-		return ErrPrivateAddress
-	}
-	return nil
-}
-
-// isCGNAT covers 100.64.0.0/10, which is also the node mesh range.
-func isCGNAT(ip net.IP) bool {
-	v4 := ip.To4()
-	return v4 != nil && v4[0] == 100 && v4[1]&0xc0 == 64
+// resolves to an internal or panel-local address (or rebinds to one) is refused too.
+func DenyPrivate(network, address string, c syscall.RawConn) error {
+	return PublicGuard{}.Control(network, address, c)
 }
 
 // ReadLimited reads all of r and fails with ErrTooLarge if it holds more than limit bytes.

@@ -128,3 +128,106 @@
 .docs-prose td code {
   white-space: nowrap;
 }
+
+/* Semantic pastel palette for documentation architecture blueprints (light + dark themes). */
+.berth-arch-diagram {
+  --arch-canvas: #ffffff;
+  --arch-rail-bg: #eef3fb;
+  --arch-rail-pill: #d7e5fb;
+  --arch-rail-fg: #2b4c7e;
+  --arch-text: #1f2937;
+  --arch-subtext: #526071;
+  --arch-proto: #2563eb;
+  --arch-arrow-stroke: #8b9bb0;
+  --arch-arrow-fill: #ffffff;
+
+  --arch-purple-bg: #edeff9;
+  --arch-purple-border: #c5cbe9;
+  --arch-purple-chip: #d4daf6;
+  --arch-purple-fg: #2c3566;
+
+  --arch-teal-bg: #e7f6f8;
+  --arch-teal-border: #b3dfe6;
+  --arch-teal-chip: #cdecf1;
+  --arch-teal-fg: #1b505a;
+
+  --arch-blue-bg: #e8f1fc;
+  --arch-blue-border: #b4cff4;
+  --arch-blue-chip: #cde0fa;
+  --arch-blue-fg: #1e4273;
+
+  --arch-green-bg: #ebf6e8;
+  --arch-green-border: #bde0b4;
+  --arch-green-chip: #d2ebc9;
+  --arch-green-fg: #235325;
+
+  --arch-sky-bg: #e4f4fa;
+  --arch-sky-border: #addbef;
+  --arch-sky-chip: #c6e9f7;
+  --arch-sky-fg: #1a4d66;
+
+  --arch-amber-bg: #fdf6e7;
+  --arch-amber-border: #ecd4a2;
+  --arch-amber-chip: #fae7be;
+  --arch-amber-fg: #6b4610;
+
+  --arch-rose-bg: #fbeaf0;
+  --arch-rose-border: #ecc1d0;
+  --arch-rose-chip: #f7d4e1;
+  --arch-rose-fg: #752842;
+
+  --arch-neutral-chip: #e5e9ef;
+  --arch-card-bg: #ffffff;
+  --arch-card-border: #d5dde8;
+}
+
+[data-theme='dark'] .berth-arch-diagram {
+  --arch-canvas: #161514;
+  --arch-rail-bg: #1e2430;
+  --arch-rail-pill: #283652;
+  --arch-rail-fg: #b8d2ff;
+  --arch-text: #f3f1ef;
+  --arch-subtext: #a8a29e;
+  --arch-proto: #7db4ff;
+  --arch-arrow-stroke: #7a8394;
+  --arch-arrow-fill: #1c1b1a;
+
+  --arch-purple-bg: #202235;
+  --arch-purple-border: #3d426b;
+  --arch-purple-chip: #2d3154;
+  --arch-purple-fg: #d6dcff;
+
+  --arch-teal-bg: #172a2e;
+  --arch-teal-border: #2c5760;
+  --arch-teal-chip: #203f46;
+  --arch-teal-fg: #bceaf2;
+
+  --arch-blue-bg: #192638;
+  --arch-blue-border: #2f4d75;
+  --arch-blue-chip: #233857;
+  --arch-blue-fg: #c7dfff;
+
+  --arch-green-bg: #1a2b1d;
+  --arch-green-border: #305737;
+  --arch-green-chip: #244029;
+  --arch-green-fg: #c6ecc8;
+
+  --arch-sky-bg: #172933;
+  --arch-sky-border: #2a5369;
+  --arch-sky-chip: #1f3d4d;
+  --arch-sky-fg: #bfe8fa;
+
+  --arch-amber-bg: #2d2518;
+  --arch-amber-border: #5e4b28;
+  --arch-amber-chip: #43351d;
+  --arch-amber-fg: #f8deaa;
+
+  --arch-rose-bg: #2e1d25;
+  --arch-rose-border: #633449;
+  --arch-rose-chip: #472635;
+  --arch-rose-fg: #f8cadb;
+
+  --arch-neutral-chip: #2b2c30;
+  --arch-card-bg: #1d1c1b;
+  --arch-card-border: #383533;
+}

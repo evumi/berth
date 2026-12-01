@@ -71,7 +71,7 @@ func (s *server) releaseGuard(r *http.Request, os store.OrgStore, d *core.Deploy
 		if m == nil || m.Role != core.RoleOwner {
 			return forbidden("only owners can release past the release policy")
 		}
-		if err := bearerNeeds(r, oauth.ScopeDeployApprove); err != nil {
+		if err := s.bearerNeeds(r, oauth.ScopeDeployApprove); err != nil {
 			return err
 		}
 		if utf8.RuneCountInString(d.OverrideReason) > maxOverrideReason {

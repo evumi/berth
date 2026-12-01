@@ -61,22 +61,24 @@ func TestSelfUpdate(t *testing.T) {
 		name    string
 		sums    string
 		sign    bool
+		comment string
 		bin     []byte
 		version string
 		wantErr string
 		updated bool
 	}{
-		{"installs", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, bin, "v0.0.1", "", true},
-		{"up to date", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, bin, "v0.0.2", "", false},
-		{"unsigned sums", hex.EncodeToString(sum[:]) + "  " + name + "\n", false, bin, "v0.0.1", "signature", false},
-		{"tampered binary", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, []byte("evil"), "v0.0.1", "checksum", false},
-		{"not listed", hex.EncodeToString(sum[:]) + "  berth-plan9-mips\n", true, bin, "v0.0.1", "does not list", false},
+		{"installs", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, "berth v0.0.2 SHA256SUMS", bin, "v0.0.1", "", true},
+		{"up to date", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, "berth v0.0.2 SHA256SUMS", bin, "v0.0.2", "", false},
+		{"replayed older release", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, "berth v0.0.1 SHA256SUMS", bin, "v0.0.1", "advertised version", false},
+		{"unsigned sums", hex.EncodeToString(sum[:]) + "  " + name + "\n", false, "", bin, "v0.0.1", "signature", false},
+		{"tampered binary", hex.EncodeToString(sum[:]) + "  " + name + "\n", true, "berth v0.0.2 SHA256SUMS", []byte("evil"), "v0.0.1", "checksum", false},
+		{"not listed", hex.EncodeToString(sum[:]) + "  berth-plan9-mips\n", true, "berth v0.0.2 SHA256SUMS", bin, "v0.0.1", "does not list", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			sig := "untrusted comment: x\nnot a signature\n"
 			if c.sign {
-				s, err := sk.Sign([]byte(c.sums), minisign.SignOptions{Hashed: true, TrustedComment: "berth test"})
+				s, err := sk.Sign([]byte(c.sums), minisign.SignOptions{Hashed: true, TrustedComment: c.comment})
 				if err != nil {
 					t.Fatal(err)
 				}

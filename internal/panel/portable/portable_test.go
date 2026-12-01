@@ -3,6 +3,8 @@ package portable
 import (
 	"strings"
 	"testing"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 const minimal = `{"apiVersion":"berth.dev/v1","kind":"BerthExport","metadata":{"scope":"project","values":"excluded","exported_at":"2026-01-01T00:00:00Z"},
@@ -79,5 +81,92 @@ func TestParse(t *testing.T) {
 	}
 	if _, err := Parse([]byte("  ")); err == nil {
 		t.Fatal("empty accepted")
+	}
+}
+
+func TestOTelRoundTripAndValidation(t *testing.T) {
+	ratio := 0.5
+	storeRatio := 0.2
+	orig := &core.Service{
+		Name: "api", Slug: "api", Port: 8080,
+		Source: core.Source{Type: core.SourceImage, Image: "app:1"},
+		OTel: &core.ServiceOTel{
+			Mode:               core.OTelModeOn,
+			ServiceName:        "checkout-api",
+			Protocol:           core.OTelSDKProtocolHTTP,
+			TracesSamplerRatio: &ratio,
+			SlowThresholdMS:    350,
+			StoreNormalRatio:   &storeRatio,
+			Signals:            []string{core.OTelSignalTraces, core.OTelSignalMetrics},
+			EdgeTracing:        true,
+		},
+	}
+	ps, _ := FromService(orig)
+	back := ps.ToCore()
+	if back.OTel == nil || back.OTel.ServiceName != "checkout-api" || *back.OTel.TracesSamplerRatio != 0.5 || back.OTel.SlowThresholdMS != 350 || !back.OTel.EdgeTracing {
+		t.Fatalf("roundtrip = %+v", back.OTel)
+	}
+	// Mutating original pointer must not mutate exported copy.
+	*orig.OTel.TracesSamplerRatio = 0.9
+	if *ps.OTel.TracesSamplerRatio != 0.5 {
+		t.Fatal("shared pointer in FromService")
+	}
+	// JSON/YAML document roundtrip + validation.
+	withOTel := strings.Replace(minimal, `"production_deploy":"auto"`, `"production_deploy":"auto","otel":{"mode":"on","service_name":"web-svc","slow_threshold_ms":400}`, 1)
+	doc, err := Parse([]byte(withOTel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Projects[0].Services[0].OTel == nil || doc.Projects[0].Services[0].OTel.ServiceName != "web-svc" {
+		t.Fatalf("parsed otel = %+v", doc.Projects[0].Services[0].OTel)
+	}
+	badOTel := strings.Replace(minimal, `"production_deploy":"auto"`, `"production_deploy":"auto","otel":{"mode":"invalid"}`, 1)
+	if _, err := Parse([]byte(badOTel)); err == nil || !strings.Contains(err.Error(), "otel") {
+		t.Fatalf("bad otel accepted: %v", err)
+	}
+}
+
+func TestExtraPortsRoundTripAndValidation(t *testing.T) {
+	orig := &core.Service{
+		Name: "lgtm", Slug: "lgtm", Port: 3000, ExtraPorts: []int{4317, 4318},
+		Source: core.Source{Type: core.SourceImage, Image: "grafana/otel-lgtm:0.11.4"},
+	}
+	ps, _ := FromService(orig)
+	back := ps.ToCore()
+	if len(back.ExtraPorts) != 2 || back.ExtraPorts[0] != 4317 || back.ExtraPorts[1] != 4318 {
+		t.Fatalf("roundtrip ExtraPorts = %v", back.ExtraPorts)
+	}
+	// Mutating original slice must not mutate exported copy or roundtripped copy.
+	orig.ExtraPorts[0] = 9999
+	if ps.ExtraPorts[0] != 4317 || back.ExtraPorts[0] != 4317 {
+		t.Fatalf("shared slice: ps=%v back=%v", ps.ExtraPorts, back.ExtraPorts)
+	}
+
+	withExtra := strings.Replace(minimal, `"port":80`, `"port":3000,"extra_ports":[4317,4318]`, 1)
+	doc, err := Parse([]byte(withExtra))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Projects[0].Services[0].ExtraPorts; len(got) != 2 || got[0] != 4317 || got[1] != 4318 {
+		t.Fatalf("parsed extra_ports = %v", got)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		ports string
+		want  string
+	}{
+		{"too many", `[4317,4318,4319,4320,4321]`, "more than 4"},
+		{"zero", `[0]`, "1 to 65535"},
+		{"out of range", `[65536]`, "1 to 65535"},
+		{"duplicate", `[4317,4317]`, "duplicated"},
+		{"matches primary", `[80]`, "matches port"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(minimal, `"port":80`, `"port":80,"extra_ports":`+tc.ports, 1)
+			if _, err := Parse([]byte(raw)); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

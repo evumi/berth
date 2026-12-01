@@ -80,6 +80,8 @@ type RuleInput struct {
 	KVPort int
 	// KVReadPort: the KV read endpoint (configsrv/kvread.go), same gateways, same rule. 0: none.
 	KVReadPort int
+	// OtelGRPCPort: the optional OTLP/gRPC listener on the same gateways (configsrv/otel.go). 0: none.
+	OtelGRPCPort int
 	// GatewayPorts are the shared preview database gateways (configsrv/dbgateway.go): one
 	// port on one bridge's gateway each, never a range and never another bridge's gateway.
 	GatewayPorts []BridgePort
@@ -258,7 +260,7 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	// These and the gateway ports below are ACCEPT, not RETURN, for the reason renderForwarder
 	// gives: ufw's INPUT policy dropped KV, queue, config and S3 gateway traffic on Docker nodes.
 	var gwPorts []int
-	for _, p := range []int{in.ConfigPort, in.KVPort, in.KVReadPort} {
+	for _, p := range []int{in.ConfigPort, in.KVPort, in.KVReadPort, in.OtelGRPCPort} {
 		if p > 0 && p < 65536 && !slices.Contains(gwPorts, p) {
 			gwPorts = append(gwPorts, p)
 		}

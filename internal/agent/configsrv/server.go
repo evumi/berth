@@ -73,6 +73,12 @@ type Config struct {
 	DBDial func(ctx context.Context, addr string) (net.Conn, error)
 	// RedisTiming tunes the Redis master trackers (tests); zero values are netfwd's defaults.
 	RedisTiming netfwd.Timing
+	// OtelGRPCPort is the optional OTLP/gRPC (h2c) port on every environment bridge gateway; <= 0 disables it.
+	OtelGRPCPort int
+	// OtelHandler serves container OTLP/HTTP requests arriving on /v1/otel/ for network.
+	OtelHandler func(w http.ResponseWriter, r *http.Request, network string)
+	// OtelGRPCHandler serves container OTLP/gRPC (h2c) requests arriving on OtelGRPCPort for network.
+	OtelGRPCHandler func(w http.ResponseWriter, r *http.Request, network string)
 	// S3Dial connects the S3 gateway to a storage member (tests). Default: TCP, 3 s.
 	S3Dial func(ctx context.Context, addr string) (net.Conn, error)
 	// S3Probe checks that a storage member serves (tests). Default: GET /ready, 3 s.
@@ -124,6 +130,9 @@ type Server struct {
 	readDown        map[string]time.Time
 	kvConns         map[string]map[net.Conn]struct{} // env id -> open proxied client connections
 
+	otelGRPCListeners map[string]*listener // gateway address -> OTLP/gRPC listener
+	otelGRPCServer    *http.Server
+
 	dbListeners map[string]*dbListener              // gateway:port -> database gateway listener
 	dbConns     map[dbConnKey]map[net.Conn]struct{} // open proxied database connections
 
@@ -159,9 +168,13 @@ func New(cfg Config) *Server {
 	}
 	s := &Server{cfg: cfg, envs: map[string]*entry{}, byNet: map[string]string{}, listeners: map[string]*listener{},
 		netGWs: map[string][]string{}, failed: map[string]string{}, notReady: map[string]time.Time{}, kvListeners: map[string]net.Listener{}, kvReadListeners: map[string]net.Listener{}, kvConns: map[string]map[net.Conn]struct{}{},
+		otelGRPCListeners: map[string]*listener{},
 		dbListeners: map[string]*dbListener{}, dbConns: map[dbConnKey]map[net.Conn]struct{}{}, trackers: map[string]*masterTracker{},
 		s3Listeners: map[string]*s3Listener{}, s3Conns: map[string]map[*s3Session]struct{}{}, s3h: map[string]*s3Health{}, s3counts: map[string]map[string]*s3Counter{},
 		wakeCh: make(chan struct{}, 1)}
+	if cfg.OtelGRPCPort > 0 {
+		s.otelGRPCServer = s.newOtelGRPCServer()
+	}
 	s.vpool.dial = s.dialValkey
 	s.http = &http.Server{
 		Handler:           s.mux(),
@@ -183,6 +196,7 @@ func (s *Server) mux() http.Handler {
 	m.Handle("/v1/queues/", http.HandlerFunc(s.serveQueues))
 	m.Handle("/v1/alarms/", http.HandlerFunc(s.serveAlarms))
 	m.Handle("/v1/d2/", http.HandlerFunc(s.serveD2))
+	m.Handle("/v1/otel/", http.HandlerFunc(s.serveOtel))
 	m.Handle(cfcompat.Prefix+"/", s.cfHandler())
 	m.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
 	return m
@@ -208,6 +222,9 @@ func (s *Server) Status() *agentpb.ConfigStatus {
 		if s.cfg.KVReadPort > 0 {
 			st.KvReadPort = int32(s.cfg.KVReadPort)
 		}
+	}
+	if s.cfg.OtelGRPCPort > 0 {
+		st.OtelGrpcPort = int32(s.cfg.OtelGRPCPort)
 	}
 	if len(s.failed) > 0 {
 		nets := make([]string, 0, len(s.failed))
@@ -261,10 +278,10 @@ func (s *Server) Apply(ctx context.Context, req *agentpb.SetConfig) error {
 		if err := validate(e); err != nil {
 			return err
 		}
-		if err := validateDatabases(e, s.cfg.Port, s.cfg.KVPort, s.cfg.KVReadPort, int(e.GetStorage().GetGatewayPort())); err != nil {
+		if err := validateDatabases(e, s.cfg.Port, s.cfg.KVPort, s.cfg.KVReadPort, s.cfg.OtelGRPCPort, int(e.GetStorage().GetGatewayPort())); err != nil {
 			return err
 		}
-		if err := validateStorage(e, s.cfg.Port, s.cfg.KVPort, s.cfg.KVReadPort); err != nil {
+		if err := validateStorage(e, s.cfg.Port, s.cfg.KVPort, s.cfg.KVReadPort, s.cfg.OtelGRPCPort); err != nil {
 			return err
 		}
 	}
@@ -506,6 +523,10 @@ func (s *Server) Reconcile(ctx context.Context) error {
 				_ = l.Close()
 				delete(s.kvReadListeners, g)
 			}
+			if l := s.otelGRPCListeners[g]; l != nil {
+				_ = l.ln.Close()
+				delete(s.otelGRPCListeners, g)
+			}
 		}
 		delete(s.netGWs, name)
 		delete(s.failed, name)
@@ -561,6 +582,7 @@ func (s *Server) listen(nets []Net) bool {
 			s.netGWs[n.Name] = append(s.netGWs[n.Name], key)
 			added = true
 			s.listenKVLocked(n.Name, key)
+			s.listenOtelGRPCLocked(n.Name, key)
 			s.syncDBListenersLocked()
 			s.syncS3ListenersLocked()
 			go func() {
@@ -629,6 +651,10 @@ func (s *Server) Close() {
 		_ = l.Close()
 		delete(s.kvReadListeners, g)
 	}
+	for g, l := range s.otelGRPCListeners {
+		_ = l.ln.Close()
+		delete(s.otelGRPCListeners, g)
+	}
 	for k, l := range s.dbListeners {
 		_ = l.ln.Close()
 		delete(s.dbListeners, k)
@@ -650,5 +676,8 @@ func (s *Server) Close() {
 	}
 	s.syncTrackersLocked() // closed: stops them all
 	s.mu.Unlock()
+	if s.otelGRPCServer != nil {
+		_ = s.otelGRPCServer.Close()
+	}
 	_ = s.http.Close()
 }

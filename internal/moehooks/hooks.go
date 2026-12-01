@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -271,6 +272,182 @@ func (r Runner) Notify(ctx context.Context, source string, in NotificationInput)
 	}
 	if strings.TrimSpace(out.Title) == "" || strings.TrimSpace(out.Message) == "" || !text(out.Title, 256, false) || !text(out.Message, 8<<10, true) {
 		return NotificationResult{}, invalid()
+	}
+	return out, nil
+}
+
+// ---------- Low-frequency OpenTelemetry hooks ----------
+
+// OTelSamplingInput is evaluated on a low-frequency control loop (never per-span).
+type OTelSamplingInput struct {
+	ServiceID              string  `json:"service_id"`
+	EnvironmentKind        string  `json:"environment_kind"`
+	RecentDeploymentAgeSec int64   `json:"recent_deployment_age_sec"`
+	RPM                    float64 `json:"rpm"`
+	ErrorRate              float64 `json:"error_rate"`
+	P95MS                  float64 `json:"p95_ms"`
+	CurrentRatio           float64 `json:"current_ratio"`
+}
+
+// OTelSamplingResult holds optional sampling and retention overrides clamped by the host.
+type OTelSamplingResult struct {
+	TracesSamplerRatio *float64 `json:"traces_sampler_ratio,omitempty"`
+	SlowThresholdMS    *int     `json:"slow_threshold_ms,omitempty"`
+	StoreNormalRatio   *float64 `json:"store_normal_ratio,omitempty"`
+}
+
+// OTelAlertInput is supplied when an OTel alert rule transitions state.
+type OTelAlertInput struct {
+	Event              string  `json:"event"`
+	Service            string  `json:"service"`
+	Environment        string  `json:"environment"`
+	Operation          string  `json:"operation,omitempty"`
+	ErrorRate          float64 `json:"error_rate"`
+	P95MS              float64 `json:"p95_ms"`
+	RPM                float64 `json:"rpm"`
+	SampleTraceID      string  `json:"sample_trace_id,omitempty"`
+	SampleErrorType    string  `json:"sample_error_type,omitempty"`
+	SampleErrorMessage string  `json:"sample_error_message,omitempty"`
+	DefaultTitle       string  `json:"default_title"`
+	DefaultMessage     string  `json:"default_message"`
+}
+
+// OTelAlertResult enriches or suppresses an OTel alert notification.
+type OTelAlertResult struct {
+	Suppress bool              `json:"suppress,omitempty"`
+	Severity string            `json:"severity,omitempty"`
+	Title    string            `json:"title,omitempty"`
+	Message  string            `json:"message,omitempty"`
+	Tags     map[string]string `json:"tags,omitempty"`
+}
+
+// OTelErrorGroupInput classifies a redacted error pattern into a custom error group.
+type OTelErrorGroupInput struct {
+	Service            string `json:"service"`
+	Operation          string `json:"operation,omitempty"`
+	HTTPStatus         int    `json:"http_status,omitempty"`
+	ErrorType          string `json:"error_type,omitempty"`
+	ErrorMessagePrefix string `json:"error_message_prefix,omitempty"`
+}
+
+// OTelErrorGroupResult is a validated printable fingerprint and optional label.
+type OTelErrorGroupResult struct {
+	Fingerprint string `json:"fingerprint"`
+	Label       string `json:"label,omitempty"`
+}
+
+func clampRatio(v float64) (float64, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	if v < 0 {
+		return 0, true
+	}
+	if v > 1 {
+		return 1, true
+	}
+	return v, true
+}
+
+func sanitizeText(s string, maxBytes int, multiline bool) string {
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "")
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	for _, r := range s {
+		if unicode.IsControl(r) && !(multiline && (r == '\n' || r == '\t')) {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// OTelSampling invokes the low-frequency dynamic sampling hook and clamps ratios to [0, 1]
+// and slow_threshold_ms to [50, 60000].
+func (r Runner) OTelSampling(ctx context.Context, source string, in OTelSamplingInput) (OTelSamplingResult, error) {
+	var out OTelSamplingResult
+	if err := r.call(ctx, "otel_sampling", source, in, &out); err != nil {
+		return OTelSamplingResult{}, err
+	}
+	if out.TracesSamplerRatio != nil {
+		v, ok := clampRatio(*out.TracesSamplerRatio)
+		if !ok {
+			return OTelSamplingResult{}, invalid()
+		}
+		out.TracesSamplerRatio = &v
+	}
+	if out.StoreNormalRatio != nil {
+		v, ok := clampRatio(*out.StoreNormalRatio)
+		if !ok {
+			return OTelSamplingResult{}, invalid()
+		}
+		out.StoreNormalRatio = &v
+	}
+	if out.SlowThresholdMS != nil {
+		ms := *out.SlowThresholdMS
+		if ms < 50 {
+			ms = 50
+		} else if ms > 60000 {
+			ms = 60000
+		}
+		out.SlowThresholdMS = &ms
+	}
+	return out, nil
+}
+
+// OTelAlert invokes the alert enrichment hook, capping lengths and stripping control chars.
+func (r Runner) OTelAlert(ctx context.Context, source string, in OTelAlertInput) (OTelAlertResult, error) {
+	var out OTelAlertResult
+	if err := r.call(ctx, "otel_alert", source, in, &out); err != nil {
+		return OTelAlertResult{}, err
+	}
+	sev := strings.ToLower(strings.TrimSpace(out.Severity))
+	switch sev {
+	case "", "info", "warning", "critical":
+		out.Severity = sev
+	case "warn":
+		out.Severity = "warning"
+	default:
+		return OTelAlertResult{}, invalid()
+	}
+	out.Title = sanitizeText(out.Title, 256, false)
+	out.Message = sanitizeText(out.Message, 4096, true)
+	if len(out.Tags) > 16 {
+		return OTelAlertResult{}, invalid()
+	}
+	if len(out.Tags) > 0 {
+		clean := make(map[string]string, len(out.Tags))
+		for k, v := range out.Tags {
+			ck := sanitizeText(k, 64, false)
+			if ck == "" {
+				return OTelAlertResult{}, invalid()
+			}
+			clean[ck] = sanitizeText(v, 256, false)
+		}
+		out.Tags = clean
+	}
+	return out, nil
+}
+
+// OTelErrorGroup invokes the low-frequency error fingerprinting hook and requires printable
+// strings of at most 128 bytes.
+func (r Runner) OTelErrorGroup(ctx context.Context, source string, in OTelErrorGroupInput) (OTelErrorGroupResult, error) {
+	var out OTelErrorGroupResult
+	if err := r.call(ctx, "otel_error_group", source, in, &out); err != nil {
+		return OTelErrorGroupResult{}, err
+	}
+	out.Fingerprint = strings.TrimSpace(out.Fingerprint)
+	out.Label = strings.TrimSpace(out.Label)
+	if out.Fingerprint == "" || !text(out.Fingerprint, 128, false) {
+		return OTelErrorGroupResult{}, invalid()
+	}
+	if out.Label != "" && !text(out.Label, 128, false) {
+		return OTelErrorGroupResult{}, invalid()
 	}
 	return out, nil
 }

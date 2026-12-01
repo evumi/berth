@@ -48,6 +48,8 @@ var serviceCases = []specCase{
 	{spec: "service scale-events", args: []string{"service", "scale-events", "--org", "org_1", "--service", "svc_1", "--limit", "20"}, method: "GET", uri: svc + "/scale-events?limit=20"},
 	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--autoscale", `{"min":2,"max":6,"cpu_percent":70}`}, method: "PATCH", uri: svc, body: `{"autoscale":{"min":2,"max":6,"cpu_percent":70}}`},
 	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--autoscale", "null"}, method: "PATCH", uri: svc, body: `{"autoscale":null}`},
+	{spec: "service update", args: []string{"service", "update", "--org", "org_1", "--service", "svc_1", "--otel-mode", "on", "--otel-service-name", "checkout-api", "--otel-protocol", "grpc", "--otel-sampler-ratio", "0.5", "--otel-slow-ms", "400", "--otel-store-normal-ratio", "0.1", "--otel-signals", "traces,metrics", "--otel-include-previews", "--otel-edge-tracing"}, method: "PATCH", uri: svc,
+		body: `{"otel":{"mode":"on","service_name":"checkout-api","protocol":"grpc","traces_sampler_ratio":0.5,"slow_threshold_ms":400,"store_normal_ratio":0.1,"signals":["traces","metrics"],"include_previews":true,"edge_tracing":true}}`},
 	{spec: "service pause", args: []string{"service", "pause", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/pause"},
 	{spec: "service resume", args: []string{"service", "resume", "--org", "org_1", "--service", "svc_1"}, method: "POST", uri: svc + "/resume"},
 	{spec: "service delete", args: []string{"service", "delete", "--org", "org_1", "--service", "svc_1"}, method: "DELETE", uri: svc},

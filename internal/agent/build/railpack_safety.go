@@ -200,16 +200,28 @@ func checkRailpackPlanningSafety(dir string, env map[string]string) error {
 			if err != nil {
 				return err
 			}
-			var config map[string]any
-			if _, err := toml.Decode(string(b), &config); err != nil {
+			rawText := string(b)
+			// Refuse Tera template syntax anywhere in mise config before host planning runs.
+			if strings.Contains(rawText, "{{") || strings.Contains(rawText, "{%") {
 				return plannerSafetyError()
 			}
-			for _, key := range []string{"plugins", "alias", "tool_alias"} {
-				if _, ok := config[key]; ok {
+			var config map[string]any
+			if _, err := toml.Decode(rawText, &config); err != nil {
+				return plannerSafetyError()
+			}
+			// Strict top-level allowlist: only declarative [tools] entries are permitted on the host;
+			// [env], [hooks], [tasks], [settings], [vars], [plugins], [alias], [tool_alias], etc.
+			// can carry executable directives or override mise behavior.
+			for key := range config {
+				if key != "tools" {
 					return plannerSafetyError()
 				}
 			}
-			if tools, ok := config["tools"].(map[string]any); ok {
+			if rawTools, exists := config["tools"]; exists {
+				tools, ok := rawTools.(map[string]any)
+				if !ok {
+					return plannerSafetyError()
+				}
 				for tool, raw := range tools {
 					if !plannerTools[tool] {
 						return plannerSafetyError()

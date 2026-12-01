@@ -110,6 +110,8 @@ type Config struct {
 	KVPort int
 	// KVReadPort is the KV read endpoint's port on the same gateways (0: none).
 	KVReadPort int
+	// OtelGRPCPort is the optional OTLP/gRPC bridge listener port on the same gateways (0: none).
+	OtelGRPCPort int
 	// GatewayPorts lists the shared preview database gateway ports per network
 	// (configsrv.Server.DatabasePorts); nil: none. SetGatewayPorts sets it after New.
 	GatewayPorts func() map[string][]int
@@ -168,6 +170,13 @@ type Manager struct {
 func (m *Manager) SetGatewayPorts(f func() map[string][]int) {
 	m.mu.Lock()
 	m.cfg.GatewayPorts = f
+	m.mu.Unlock()
+}
+
+// SetOtelGRPCPort sets Config.OtelGRPCPort for bridge gateway isolation rules.
+func (m *Manager) SetOtelGRPCPort(port int) {
+	m.mu.Lock()
+	m.cfg.OtelGRPCPort = port
 	m.mu.Unlock()
 }
 
@@ -705,7 +714,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 		m.setExternal(false, m.extErr, n)
 		return nil
 	}
-	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort, KVReadPort: m.cfg.KVReadPort}
+	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort, KVReadPort: m.cfg.KVReadPort, OtelGRPCPort: m.cfg.OtelGRPCPort}
 	if f := m.cfg.Forward; f != nil {
 		in.VIPRange, in.VIPRoutes, in.DNSGateways, in.VIPNAT = f.Range, m.fwd.vipRules, m.dnsGateways(nets), m.fwd.nat
 	}

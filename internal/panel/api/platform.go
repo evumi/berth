@@ -172,3 +172,29 @@ func (o userOrg) DeleteDomain(ctx context.Context, id string) error {
 	}
 	return o.OrgStore.DeleteDomain(ctx, id)
 }
+
+// DeleteVariable keeps hidden platform services' variables unreachable through user APIs.
+func (o userOrg) DeleteVariable(ctx context.Context, id string) error {
+	ps, err := o.OrgStore.Projects(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range ps {
+		envs, err := o.OrgStore.Environments(ctx, p.ID)
+		if err != nil {
+			return err
+		}
+		for _, e := range envs {
+			vars, err := o.OrgStore.Variables(ctx, e.ID)
+			if err != nil {
+				return err
+			}
+			for _, v := range vars {
+				if v.ID == id && v.ServiceID != "" && o.platform(ctx, v.ServiceID) {
+					return hidden(id)
+				}
+			}
+		}
+	}
+	return o.OrgStore.DeleteVariable(ctx, id)
+}

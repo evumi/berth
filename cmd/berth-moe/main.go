@@ -37,6 +37,7 @@ func main() {
 	if *fd < 3 || os.Geteuid() == 0 {
 		os.Exit(1)
 	}
+	harden()
 	f := os.NewFile(uintptr(*fd), "moe-listener")
 	ln, err := net.FileListener(f)
 	_ = f.Close()

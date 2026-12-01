@@ -74,6 +74,8 @@ export const Route = createFileRoute('/o/$org/services/$service/')({
         throw redirect({ to: '/o/$org/services/$service/domains', params, search: keep, replace: true })
       case 'metrics':
         throw redirect({ to: '/o/$org/services/$service/metrics', params, search: keep, replace: true })
+      case 'otel':
+        throw redirect({ to: '/o/$org/services/$service/otel', params, search: keep, replace: true })
       case 'terminal':
         throw redirect({ to: '/o/$org/services/$service/terminal', params, search: keep, replace: true })
       case 'settings':

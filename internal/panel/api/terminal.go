@@ -209,12 +209,25 @@ func (s *server) sameOrigin(r *http.Request) bool {
 	return strings.EqualFold(u.Host, r.Host)
 }
 
-// csrfQuery is the double-submit check for the handshake: a browser cannot set headers on a
-// WebSocket, so the token comes as ?csrf=.
+const (
+	terminalSubprotocol = "berth-terminal.v1"
+	terminalCSRFPrefix  = "berth-csrf."
+)
+
+// csrfQuery is the double-submit check for the WebSocket handshake. Browsers send the CSRF token
+// in Sec-WebSocket-Protocol ("berth-csrf.<token>") so it stays out of reverse-proxy URL logs;
+// legacy ?csrf=<token> remains accepted for compatibility.
 func csrfQuery(r *http.Request) bool {
 	c, err := r.Cookie(auth.CSRFCookie)
 	if err != nil || c.Value == "" {
 		return false
+	}
+	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
+		for part := range strings.SplitSeq(hdr, ",") {
+			if tok, ok := strings.CutPrefix(strings.TrimSpace(part), terminalCSRFPrefix); ok && tok != "" {
+				return subtle.ConstantTimeCompare([]byte(tok), []byte(c.Value)) == 1
+			}
+		}
 	}
 	q := r.URL.Query().Get("csrf")
 	return q != "" && subtle.ConstantTimeCompare([]byte(q), []byte(c.Value)) == 1
@@ -270,6 +283,11 @@ func (s *server) planTerminal(ctx context.Context, r *http.Request, os store.Org
 	}
 	if err != nil {
 		return nil, &termError{"internal", "could not load the instance"}
+	}
+	// Database proxy containers may hold shared platform TLS keys (/etc/berth-tls/) and
+	// are managed infrastructure, never interactive user shells.
+	if inst.Member == databases.ProxyMember {
+		return nil, &termError{"forbidden", "database proxy instances do not support terminal access"}
 	}
 	switch inst.State {
 	case core.InstanceStarting, core.InstanceHealthy, core.InstanceDraining:
@@ -355,8 +373,9 @@ func (s *server) terminal(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, &Error{Status: http.StatusBadRequest, Code: codeInvalid, Message: "a WebSocket upgrade is required"})
 		return
 	}
-	// Origin was checked above, with the panel origin as an extra allowed value.
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	// Origin was checked above, with the panel origin as an extra allowed value. Negotiate only
+	// terminalSubprotocol so any berth-csrf.<token> offer is never echoed back in the response.
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, Subprotocols: []string{terminalSubprotocol}})
 	if err != nil {
 		return
 	}

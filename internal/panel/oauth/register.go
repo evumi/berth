@@ -12,7 +12,6 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/op"
 
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -107,7 +106,7 @@ func (s *Service) register(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed")
 		return
 	}
-	ip := auth.ClientIP(r)
+	ip := s.clientIP(r)
 	if ok, wait := s.registrations.allow(ip); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		writeOAuthError(w, http.StatusTooManyRequests, "invalid_request", "too many registrations from this address; try again later")

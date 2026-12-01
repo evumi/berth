@@ -87,6 +87,10 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.health_check(fmtSpan(t, i.value * 1000))
     case 'uptime':
       return v.uptime(i.value)
+    case 'otel_p95_latency':
+      return v.ms(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
+    case 'otel_dropped':
+      return v.otel_dropped(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
     case 'storage_member_offline':
       return v.storage_member_offline
     case 'storage_no_quorum':
@@ -386,7 +390,12 @@ function RuleDialog({ org, info, rule, catalog, onClose }: { org: string; info: 
     setTouched(true)
     setServerError(null)
   }
-  const unit = info.threshold?.unit === 'percent' ? t.alerts.dialog.percentUnit : t.alerts.dialog.countUnit
+  const unit =
+    info.threshold?.unit === 'percent'
+      ? t.alerts.dialog.percentUnit
+      : info.threshold?.unit === 'ms'
+        ? t.alerts.dialog.msUnit
+        : t.alerts.dialog.countUnit
   const wm = info.window ? windowMinutes(info.window) : null
   const repeatChoices: number[] = [...REPEAT_OPTIONS]
   if (!repeatChoices.includes(form.repeat)) repeatChoices.push(form.repeat)

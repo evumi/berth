@@ -51,6 +51,9 @@ type EdgeHost struct {
 	// Analytics is set for production domains of services bound to Evumi in host mode. It is
 	// not fail-closed: a host without an edge still serves its app, just without the script.
 	Analytics   *core.AnalyticsProfile
+	// OTelRUM enables the first-party Browser RUM OTLP/HTTP trace endpoint (/_berth/otel/v1/traces)
+	// on this domain with strict Origin allowlist checks. Never fail-closed.
+	OTelRUM     *core.OTelRUMProfile
 	Protected   bool
 	Toolbar     bool
 	ForwardUser bool

@@ -14,6 +14,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -565,5 +566,49 @@ func TestSameOrigin(t *testing.T) {
 	r.Header.Set("Origin", "http://127.0.0.1:7000")
 	if s.sameOrigin(r) {
 		t.Error("http origin accepted on a TLS panel")
+	}
+}
+
+func TestTerminalRejectsProxyMemberAndSupportsSubprotocolCSRF(t *testing.T) {
+	tw := setupTermWorld(t)
+	ctx := context.Background()
+
+	// Database proxy containers carry the shared wildcard DB TLS key; terminal access must be refused.
+	proxy := &core.Instance{
+		DeploymentID: tw.dep,
+		NodeID:       tw.nodeID,
+		ContainerID:  "ctr_proxy",
+		Member:       databases.ProxyMember,
+		State:        core.InstanceHealthy,
+	}
+	if err := tw.h.db.Org(tw.orgA).CreateInstance(ctx, proxy); err != nil {
+		t.Fatal(err)
+	}
+	conn, _, err := tw.dial(t, tw.owner, tw.orgA, proxy.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectTermError(t, conn, "forbidden")
+	if tw.terms.count() != 0 {
+		t.Fatal("terminal opened on proxy container")
+	}
+
+	// Browser clients pass CSRF via Sec-WebSocket-Protocol instead of URL query parameters.
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c, res, err := websocket.Dial(dialCtx, tw.wsURL(tw.orgA, tw.inst, ""), &websocket.DialOptions{
+		HTTPClient:   tw.owner.hc,
+		HTTPHeader:   http.Header{"Origin": {tw.h.srv.URL}},
+		Subprotocols: []string{terminalSubprotocol, terminalCSRFPrefix + tw.owner.csrf()},
+	})
+	if err != nil {
+		t.Fatalf("subprotocol csrf dial failed: %v (resp=%v)", err, res)
+	}
+	t.Cleanup(func() { c.CloseNow() })
+	if got := c.Subprotocol(); got != terminalSubprotocol {
+		t.Fatalf("negotiated subprotocol = %q, want %q", got, terminalSubprotocol)
+	}
+	if m := readText(t, c); m["type"] != "ready" {
+		t.Fatalf("subprotocol csrf ready = %v", m)
 	}
 }

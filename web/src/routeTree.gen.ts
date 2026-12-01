@@ -56,6 +56,7 @@ import { Route as OOrgProjectsProjectDatabaseRouteImport } from './routes/o.$org
 import { Route as OOrgProjectsProjectFunctionsRouteImport } from './routes/o.$org.projects.$project.functions'
 import { Route as OOrgProjectsProjectKvRouteImport } from './routes/o.$org.projects.$project.kv'
 import { Route as OOrgProjectsProjectNewRouteImport } from './routes/o.$org.projects.$project.new'
+import { Route as OOrgProjectsProjectOtelRouteImport } from './routes/o.$org.projects.$project.otel'
 import { Route as OOrgProjectsProjectQueuesRouteImport } from './routes/o.$org.projects.$project.queues'
 import { Route as OOrgProjectsProjectSettingsRouteImport } from './routes/o.$org.projects.$project.settings'
 import { Route as OOrgProjectsProjectStorageRouteImport } from './routes/o.$org.projects.$project.storage'
@@ -68,6 +69,7 @@ import { Route as OOrgServicesServiceDataRouteImport } from './routes/o.$org.ser
 import { Route as OOrgServicesServiceDomainsRouteImport } from './routes/o.$org.services.$service.domains'
 import { Route as OOrgServicesServiceLogsRouteImport } from './routes/o.$org.services.$service.logs'
 import { Route as OOrgServicesServiceMetricsRouteImport } from './routes/o.$org.services.$service.metrics'
+import { Route as OOrgServicesServiceOtelRouteImport } from './routes/o.$org.services.$service.otel'
 import { Route as OOrgServicesServiceSettingsRouteImport } from './routes/o.$org.services.$service.settings'
 import { Route as OOrgServicesServiceTerminalRouteImport } from './routes/o.$org.services.$service.terminal'
 import { Route as OOrgServicesServiceVariablesRouteImport } from './routes/o.$org.services.$service.variables'
@@ -326,6 +328,11 @@ const OOrgProjectsProjectNewRoute = OOrgProjectsProjectNewRouteImport.update({
   path: '/projects/$project/new',
   getParentRoute: () => OOrgRoute,
 } as any)
+const OOrgProjectsProjectOtelRoute = OOrgProjectsProjectOtelRouteImport.update({
+  id: '/projects/$project/otel',
+  path: '/projects/$project/otel',
+  getParentRoute: () => OOrgRoute,
+} as any)
 const OOrgProjectsProjectQueuesRoute =
   OOrgProjectsProjectQueuesRouteImport.update({
     id: '/projects/$project/queues',
@@ -396,6 +403,11 @@ const OOrgServicesServiceMetricsRoute =
     path: '/metrics',
     getParentRoute: () => OOrgServicesServiceRoute,
   } as any)
+const OOrgServicesServiceOtelRoute = OOrgServicesServiceOtelRouteImport.update({
+  id: '/otel',
+  path: '/otel',
+  getParentRoute: () => OOrgServicesServiceRoute,
+} as any)
 const OOrgServicesServiceSettingsRoute =
   OOrgServicesServiceSettingsRouteImport.update({
     id: '/settings',
@@ -528,6 +540,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/functions': typeof OOrgProjectsProjectFunctionsRoute
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
+  '/o/$org/projects/$project/otel': typeof OOrgProjectsProjectOtelRoute
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
   '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
@@ -539,6 +552,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/services/$service/domains': typeof OOrgServicesServiceDomainsRoute
   '/o/$org/services/$service/logs': typeof OOrgServicesServiceLogsRoute
   '/o/$org/services/$service/metrics': typeof OOrgServicesServiceMetricsRoute
+  '/o/$org/services/$service/otel': typeof OOrgServicesServiceOtelRoute
   '/o/$org/services/$service/settings': typeof OOrgServicesServiceSettingsRoute
   '/o/$org/services/$service/terminal': typeof OOrgServicesServiceTerminalRoute
   '/o/$org/services/$service/variables': typeof OOrgServicesServiceVariablesRoute
@@ -599,6 +613,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/functions': typeof OOrgProjectsProjectFunctionsRoute
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
+  '/o/$org/projects/$project/otel': typeof OOrgProjectsProjectOtelRoute
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
   '/o/$org/projects/$project/templates': typeof OOrgProjectsProjectTemplatesRoute
@@ -609,6 +624,7 @@ export interface FileRoutesByTo {
   '/o/$org/services/$service/domains': typeof OOrgServicesServiceDomainsRoute
   '/o/$org/services/$service/logs': typeof OOrgServicesServiceLogsRoute
   '/o/$org/services/$service/metrics': typeof OOrgServicesServiceMetricsRoute
+  '/o/$org/services/$service/otel': typeof OOrgServicesServiceOtelRoute
   '/o/$org/services/$service/settings': typeof OOrgServicesServiceSettingsRoute
   '/o/$org/services/$service/terminal': typeof OOrgServicesServiceTerminalRoute
   '/o/$org/services/$service/variables': typeof OOrgServicesServiceVariablesRoute
@@ -674,6 +690,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/functions': typeof OOrgProjectsProjectFunctionsRoute
   '/o/$org/projects/$project/kv': typeof OOrgProjectsProjectKvRoute
   '/o/$org/projects/$project/new': typeof OOrgProjectsProjectNewRoute
+  '/o/$org/projects/$project/otel': typeof OOrgProjectsProjectOtelRoute
   '/o/$org/projects/$project/queues': typeof OOrgProjectsProjectQueuesRoute
   '/o/$org/projects/$project/settings': typeof OOrgProjectsProjectSettingsRouteWithChildren
   '/o/$org/projects/$project/storage': typeof OOrgProjectsProjectStorageRoute
@@ -685,6 +702,7 @@ export interface FileRoutesById {
   '/o/$org/services/$service/domains': typeof OOrgServicesServiceDomainsRoute
   '/o/$org/services/$service/logs': typeof OOrgServicesServiceLogsRoute
   '/o/$org/services/$service/metrics': typeof OOrgServicesServiceMetricsRoute
+  '/o/$org/services/$service/otel': typeof OOrgServicesServiceOtelRoute
   '/o/$org/services/$service/settings': typeof OOrgServicesServiceSettingsRoute
   '/o/$org/services/$service/terminal': typeof OOrgServicesServiceTerminalRoute
   '/o/$org/services/$service/variables': typeof OOrgServicesServiceVariablesRoute
@@ -751,6 +769,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/functions'
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
+    | '/o/$org/projects/$project/otel'
     | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/settings'
     | '/o/$org/projects/$project/storage'
@@ -762,6 +781,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/domains'
     | '/o/$org/services/$service/logs'
     | '/o/$org/services/$service/metrics'
+    | '/o/$org/services/$service/otel'
     | '/o/$org/services/$service/settings'
     | '/o/$org/services/$service/terminal'
     | '/o/$org/services/$service/variables'
@@ -822,6 +842,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/functions'
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
+    | '/o/$org/projects/$project/otel'
     | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/storage'
     | '/o/$org/projects/$project/templates'
@@ -832,6 +853,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/domains'
     | '/o/$org/services/$service/logs'
     | '/o/$org/services/$service/metrics'
+    | '/o/$org/services/$service/otel'
     | '/o/$org/services/$service/settings'
     | '/o/$org/services/$service/terminal'
     | '/o/$org/services/$service/variables'
@@ -896,6 +918,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/functions'
     | '/o/$org/projects/$project/kv'
     | '/o/$org/projects/$project/new'
+    | '/o/$org/projects/$project/otel'
     | '/o/$org/projects/$project/queues'
     | '/o/$org/projects/$project/settings'
     | '/o/$org/projects/$project/storage'
@@ -907,6 +930,7 @@ export interface FileRouteTypes {
     | '/o/$org/services/$service/domains'
     | '/o/$org/services/$service/logs'
     | '/o/$org/services/$service/metrics'
+    | '/o/$org/services/$service/otel'
     | '/o/$org/services/$service/settings'
     | '/o/$org/services/$service/terminal'
     | '/o/$org/services/$service/variables'
@@ -1269,6 +1293,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectNewRouteImport
       parentRoute: typeof OOrgRoute
     }
+    '/o/$org/projects/$project/otel': {
+      id: '/o/$org/projects/$project/otel'
+      path: '/projects/$project/otel'
+      fullPath: '/o/$org/projects/$project/otel'
+      preLoaderRoute: typeof OOrgProjectsProjectOtelRouteImport
+      parentRoute: typeof OOrgRoute
+    }
     '/o/$org/projects/$project/queues': {
       id: '/o/$org/projects/$project/queues'
       path: '/projects/$project/queues'
@@ -1351,6 +1382,13 @@ declare module '@tanstack/react-router' {
       path: '/metrics'
       fullPath: '/o/$org/services/$service/metrics'
       preLoaderRoute: typeof OOrgServicesServiceMetricsRouteImport
+      parentRoute: typeof OOrgServicesServiceRoute
+    }
+    '/o/$org/services/$service/otel': {
+      id: '/o/$org/services/$service/otel'
+      path: '/otel'
+      fullPath: '/o/$org/services/$service/otel'
+      preLoaderRoute: typeof OOrgServicesServiceOtelRouteImport
       parentRoute: typeof OOrgServicesServiceRoute
     }
     '/o/$org/services/$service/settings': {
@@ -1508,6 +1546,7 @@ interface OOrgServicesServiceRouteChildren {
   OOrgServicesServiceDomainsRoute: typeof OOrgServicesServiceDomainsRoute
   OOrgServicesServiceLogsRoute: typeof OOrgServicesServiceLogsRoute
   OOrgServicesServiceMetricsRoute: typeof OOrgServicesServiceMetricsRoute
+  OOrgServicesServiceOtelRoute: typeof OOrgServicesServiceOtelRoute
   OOrgServicesServiceSettingsRoute: typeof OOrgServicesServiceSettingsRoute
   OOrgServicesServiceTerminalRoute: typeof OOrgServicesServiceTerminalRoute
   OOrgServicesServiceVariablesRoute: typeof OOrgServicesServiceVariablesRoute
@@ -1524,6 +1563,7 @@ const OOrgServicesServiceRouteChildren: OOrgServicesServiceRouteChildren = {
   OOrgServicesServiceDomainsRoute: OOrgServicesServiceDomainsRoute,
   OOrgServicesServiceLogsRoute: OOrgServicesServiceLogsRoute,
   OOrgServicesServiceMetricsRoute: OOrgServicesServiceMetricsRoute,
+  OOrgServicesServiceOtelRoute: OOrgServicesServiceOtelRoute,
   OOrgServicesServiceSettingsRoute: OOrgServicesServiceSettingsRoute,
   OOrgServicesServiceTerminalRoute: OOrgServicesServiceTerminalRoute,
   OOrgServicesServiceVariablesRoute: OOrgServicesServiceVariablesRoute,
@@ -1599,6 +1639,7 @@ interface OOrgRouteChildren {
   OOrgProjectsProjectFunctionsRoute: typeof OOrgProjectsProjectFunctionsRoute
   OOrgProjectsProjectKvRoute: typeof OOrgProjectsProjectKvRoute
   OOrgProjectsProjectNewRoute: typeof OOrgProjectsProjectNewRoute
+  OOrgProjectsProjectOtelRoute: typeof OOrgProjectsProjectOtelRoute
   OOrgProjectsProjectQueuesRoute: typeof OOrgProjectsProjectQueuesRoute
   OOrgProjectsProjectSettingsRoute: typeof OOrgProjectsProjectSettingsRouteWithChildren
   OOrgProjectsProjectStorageRoute: typeof OOrgProjectsProjectStorageRoute
@@ -1629,6 +1670,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgProjectsProjectFunctionsRoute: OOrgProjectsProjectFunctionsRoute,
   OOrgProjectsProjectKvRoute: OOrgProjectsProjectKvRoute,
   OOrgProjectsProjectNewRoute: OOrgProjectsProjectNewRoute,
+  OOrgProjectsProjectOtelRoute: OOrgProjectsProjectOtelRoute,
   OOrgProjectsProjectQueuesRoute: OOrgProjectsProjectQueuesRoute,
   OOrgProjectsProjectSettingsRoute:
     OOrgProjectsProjectSettingsRouteWithChildren,

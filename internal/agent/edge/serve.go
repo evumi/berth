@@ -115,7 +115,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Set once here: the proxied response copies the app's headers on top of these.
 	h := w.Header()
 	h.Set("Server", errorpage.ServerName)
-	h.Set("X-Berth-Id", errorpage.ID(s.tag, deploymentOf(e), rid))
+	berthID := errorpage.ID(s.tag, deploymentOf(e), rid)
+	h.Set("X-Berth-Id", berthID)
 	h.Set("Server-Timing", ingressTiming(s.tag))
 	if e == nil {
 		// The cache's Prometheus text, for a scraper on this node: the listener is loopback
@@ -147,6 +148,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
+	defer finishTrace()
 	r, releaseWAF := s.prepareWAFResponse(r, e)
 	defer releaseWAF()
 	if !s.inspectWAF(w, r, e, rid) {
@@ -242,6 +245,20 @@ func (s *Server) member(r *http.Request, t *table, e *hostEntry, host string, se
 		return nil
 	}
 	return c
+}
+
+// hasValidGateOrShareCookie reports whether r carries a valid (bound) gate cookie or valid
+// share cookie for this host without redirecting or mutating response cookies.
+func (s *Server) hasValidGateOrShareCookie(r *http.Request, t *table, e *hostEntry, host string, secure bool, now time.Time) bool {
+	if s.member(r, t, e, host, secure, now) != nil {
+		return true
+	}
+	if tok := cookie(r, shareBase, secure); tok != "" {
+		if c, err := s.verify(t, e, host, tok, now); err == nil && c.Type == gatetoken.TypeShare {
+			return true
+		}
+	}
+	return false
 }
 
 // boundTo reports whether a gate token nonce carries the hash of this bind cookie value.
@@ -356,6 +373,8 @@ func (s *Server) serveBerth(w http.ResponseWriter, r *http.Request, t *table, e 
 		s.logout(w, r, secure)
 	case analyticsScriptPath, analyticsEventPath:
 		s.serveAnalytics(w, r, e)
+	case otelRUMTracesPath:
+		s.serveOTelRUM(w, r, t, e, host, secure, rid)
 	case "/_berth/toolbar.js", "/_berth/toolbar.css":
 		s.asset(w, r, strings.TrimPrefix(r.URL.Path, "/_berth/"))
 	case "/_berth/toolbar.json":

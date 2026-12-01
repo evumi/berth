@@ -1,0 +1,23 @@
+id: jaeger
+name: Jaeger (OTel)
+icon: jaeger
+website: https://www.jaegertracing.io/
+description:
+  en: Self-hosted Jaeger v2 all-in-one distributed tracing backend built on OpenTelemetry Collector (Web UI on port 16686, native OTLP/HTTP on 4318 and OTLP/gRPC on 4317). Connect Berth's OTel Destinations using target type "service" on port 4318 or 4317.
+  zh: 基于 OpenTelemetry Collector 构建的 Jaeger v2 一体化自托管链路追踪后端（16686 端口提供 Jaeger 控制台，原生支持 OTLP/HTTP 4318 与 OTLP/gRPC 4317）。可在 Berth 组织的 OTel 外发目标中选择同组织服务目标并指向 4318 或 4317 端口。
+compose: |
+  services:
+    jaeger:
+      # Official Jaeger v2 all-in-one image, pinned to 2.6.0.
+      image: jaegertracing/jaeger:2.6.0
+      ports: ["16686"]
+      expose:
+        - "4317"
+        - "4318"
+      healthcheck:
+        test: ["CMD", "curl", "-fsS", "http://localhost:16686/"]
+        start_period: 15s
+      stop_grace_period: 15s
+      deploy:
+        resources:
+          limits: {cpus: "1.0", memory: 512M}

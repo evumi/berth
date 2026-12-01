@@ -455,6 +455,10 @@ func (s *server) createDatabase(w http.ResponseWriter, r *http.Request, body []b
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.validateServiceOTelScripts(ctx, r, os, p.ID, nil, svc.OTel); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if req.BackupHour != nil && (*req.BackupHour < -1 || *req.BackupHour > 23) {
 		s.writeError(w, r, invalid("backup_hour", "backup_hour is the UTC hour 0-23, or -1 to disable daily backups"))
 		return

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -43,6 +44,9 @@ type Hooks struct {
 	// database gateways and the KV proxy are re-pushed before the proxies stop (databases.Manager
 	// and capabilities.Manager BackendsChanged). nil: the periodic config resync picks it up.
 	DatabaseBackendsChanged func(orgID string, svc core.Service, env core.Environment)
+	// OTelActive returns the container OTel spec and default OTEL_* environment variables when
+	// OpenTelemetry is active for (svc, env). Returning (nil, nil, nil) skips OTel injection.
+	OTelActive func(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*agentpb.OtelContainerSpec, map[string]string, error)
 }
 
 // backendsChanged tells DatabaseBackendsChanged about svc in envID.

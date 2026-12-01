@@ -425,7 +425,7 @@ func (m *Manager) stage(ctx context.Context, version, arch string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if updates.VerifySignature(m.c.PublicKey, sums, sig) != nil {
+	if updates.VerifyReleaseSignature(m.c.PublicKey, rel.Tag, sums, sig) != nil {
 		return "", errors.New("WAF release signature invalid")
 	}
 	hashes, err := updates.ParseSums(sums)

@@ -257,6 +257,9 @@ func (b *Builder) Build(ctx context.Context, req *agentpb.Build, log func(chunk 
 		hide = append(hide, req.GetGitToken())
 		if req.GetGitToken() != "" {
 			hide = append(hide, gitsrc.BasicAuthUser+":"+req.GetGitToken())
+			if u := req.GetGitUser(); u != "" && u != gitsrc.BasicAuthUser {
+				hide = append(hide, u+":"+req.GetGitToken())
+			}
 		}
 		for k, v := range req.GetBuildSecrets() {
 			if !core.PublicLogVariable(k, v) {

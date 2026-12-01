@@ -49,8 +49,12 @@ func TestAnalyticsCapabilityMigration(t *testing.T) {
 		_, err = raw.Exec(string(b))
 		must(t, err)
 	}
-	// 0074 only adds this one domain column.
+	// 0074 only adds this one domain column; 0095 adds services.otel.
 	_, err = raw.Exec(`ALTER TABLE domains ADD COLUMN dns_state TEXT NOT NULL DEFAULT ''`)
+	must(t, err)
+	_, err = raw.Exec(`ALTER TABLE services ADD COLUMN otel TEXT NOT NULL DEFAULT ''`)
+	must(t, err)
+	_, err = raw.Exec(`ALTER TABLE services ADD COLUMN extra_ports TEXT NOT NULL DEFAULT ''`)
 	must(t, err)
 
 	web := buildGraph(t, db, "web", 1)

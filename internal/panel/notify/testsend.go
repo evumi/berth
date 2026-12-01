@@ -51,6 +51,7 @@ const testTimeout = 20 * time.Second
 func alertKind(kind string) bool {
 	switch kind {
 	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown,
+		OTelErrorRate, OTelP95Latency, OTelDropped,
 		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		return true
 	}
@@ -129,6 +130,21 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		}
 	case UptimeDown:
 		e.Monitor, e.Hostname, e.Value = "Example homepage", "app.example.com", 3
+	case OTelErrorRate:
+		e.Value, e.Threshold = 11.5, 5
+		if resolved {
+			e.Value = 0.6
+		}
+	case OTelP95Latency:
+		e.Value, e.Threshold = 820, 500
+		if resolved {
+			e.Value = 180
+		}
+	case OTelDropped:
+		e.Value, e.Threshold = 120, 50
+		if resolved {
+			e.Value = 0
+		}
 	case StorageMemberOffline:
 		e.Node = "node-example"
 	case StorageNoQuorum:

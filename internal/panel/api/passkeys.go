@@ -1,8 +1,8 @@
 package api
 
 import (
-	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -149,7 +149,7 @@ func (s *server) passkeyRegisterFinish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if f.UserID != u.ID || !bytes.Equal(f.SessionHash, auth.SessionHashFrom(ctx)) {
+	if f.UserID != u.ID || subtle.ConstantTimeCompare(f.SessionHash, auth.SessionHashFrom(ctx)) != 1 {
 		s.writeError(w, r, notFound("sign-in request"))
 		return
 	}
@@ -400,7 +400,7 @@ func (s *server) reauthPasskeyFinish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if f.UserID != u.ID || !bytes.Equal(f.SessionHash, auth.SessionHashFrom(ctx)) {
+	if f.UserID != u.ID || subtle.ConstantTimeCompare(f.SessionHash, auth.SessionHashFrom(ctx)) != 1 {
 		s.writeError(w, r, notFound("sign-in request"))
 		return
 	}

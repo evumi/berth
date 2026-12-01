@@ -124,6 +124,11 @@ func run(ctx context.Context, args []string) error {
 	jsonLogs := fs.Bool("json-logs", false, "log as JSON")
 	pprofAddr := fs.String("pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6061 (empty: off)")
 	// ---- builder / agent-runtime flags (security fixes) ----
+	bkModeDefault := string(build.ModeAuto)
+	if value := os.Getenv("BERTH_BUILDKIT_MODE"); value != "" {
+		bkModeDefault = value
+	}
+	bkMode := fs.String("buildkit-mode", bkModeDefault, "buildkitd isolation mode: auto (rootless with standard fallback), rootless (fail closed if user namespaces unavailable), or standard (env BERTH_BUILDKIT_MODE)")
 	bkMemMB := fs.Int64("buildkit-memory-mb", 0, "buildkitd memory limit in MiB (0: min(4096, half the host); -1: unlimited)")
 	bkCPUs := fs.Float64("buildkit-cpus", 0, "buildkitd CPU limit (0: min(2, half the host's CPUs); -1: unlimited)")
 	bkPids := fs.Int64("buildkit-pids", 0, "buildkitd pids limit (0: 4096; -1: unlimited)")
@@ -147,6 +152,7 @@ func run(ctx context.Context, args []string) error {
 	configPort := fs.String("config-port", "7300", "port of the project config listener on every environment bridge's gateway (BERTH_CONFIG_URL); off disables it (apps then read the panel's /v1/config)")
 	kvPort := fs.String("kv-port", "7301", "port of the project KV proxy (BERTH_KV_URL) on every environment bridge's gateway; off disables it (needs the config listener)")
 	kvReadPort := fs.String("kv-read-port", "7302", "port of the KV read endpoint (BERTH_KV_READ_URL) on every environment bridge's gateway: it forwards to a nearby member of the node's KV cell and may lag the primary; off disables it (needs the KV proxy)")
+	otelGRPCPort := fs.String("otel-grpc-port", "7303", "port of the OTLP/gRPC bridge listener on every environment bridge's gateway; off disables it (needs the config listener)")
 	// ---- end project config ----
 	// ---- agent forwarder (owner: agent-runtime; ARCHITECTURE §11 "Agent forwarder") ----
 	forwarder := fs.String("forwarder", "on", "forward east-west traffic and replicated Redis natively through per-service virtual IPs and the agent's DNS on each bridge gateway (on), or keep HAProxy envproxies for every environment (off: the rollback)")
@@ -203,6 +209,16 @@ func run(ctx context.Context, args []string) error {
 		}
 		cfg.KVReadPort = p
 	}
+	switch *otelGRPCPort {
+	case "off":
+		agent.SetOtelGRPCPort(-1)
+	default:
+		p, err := strconv.Atoi(*otelGRPCPort)
+		if err != nil || p < 1 || p > 65535 || p == cfg.ConfigPort || p == cfg.KVPort || p == cfg.KVReadPort {
+			return fmt.Errorf("--otel-grpc-port must be a port number other than --config-port, --kv-port and --kv-read-port, or off, not %q", *otelGRPCPort)
+		}
+		agent.SetOtelGRPCPort(p)
+	}
 	if cfg.Engine, err = engineConfig(*engineKind, *engineSocket); err != nil {
 		return err
 	}
@@ -218,7 +234,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	cfg.DialDeny = deny
-	bcfg := build.Config{Engine: cfg.Engine, Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
+	bcfg := build.Config{Engine: cfg.Engine, Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, Mode: build.Mode(*bkMode), BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
 	// builder: the secrets-hash key lives with the agent's other node state.
 	bcfg.StateDir = cfg.DataDir
 	if *bkMemMB != 0 {

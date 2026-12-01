@@ -737,6 +737,7 @@ func TestCrossOrgAccess(t *testing.T) {
 	idsA := map[string]string{
 		"instance": insA.ID, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
 		"deployment": w.dep, "user": w.member, "template": "postgres", "node": "nod_aaaaaaaaaaaaaaaaaaaa",
+		"destination": "otd_aaaaaaaaaaaaaaaaaaaa", "trace": "0123456789abcdef0123456789abcdef",
 	}
 	// One body that would be valid for any write if the ids were B's, so a 404 can only come
 	// from the id lookup, never from validation.

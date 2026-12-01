@@ -209,8 +209,11 @@ func (a *autoMoveIn) Run(ctx context.Context) (err error) {
 	if b.Arch != runtime.GOARCH || b.Version != version {
 		return fmt.Errorf("this panel program is %s %s, the old panel runs %s %s", version, runtime.GOARCH, b.Version, b.Arch)
 	}
-	if b.DataDir == "" || !filepath.IsAbs(b.DataDir) {
-		return errors.New("the old panel did not report its data directory")
+	if b.DataDir == "" || !filepath.IsAbs(b.DataDir) || strings.Contains(b.DataDir, "..") || strings.ContainsAny(b.DataDir, "\r\n\t \x00\"'") {
+		return errors.New("the old panel reported an invalid data directory")
+	}
+	if b.User != "" && !validLinuxUser(b.User) {
+		return fmt.Errorf("the old panel reported an invalid service user %q", b.User)
 	}
 	dataDir, standbyDir := b.DataDir, b.DataDir+"-standby"
 	if err := a.host.EnsureUser(b.User, dataDir); err != nil {
@@ -461,11 +464,16 @@ func (a *autoMoveIn) writeService(b *panelmove.Bundle, dataDir string, standby b
 	if err != nil {
 		return err
 	}
+	for _, arg := range args {
+		if strings.ContainsAny(arg, "\r\n\x00") {
+			return errors.New("the old panel's arguments contain control characters; configure the target by hand (docs/RECOVERY.md)")
+		}
+	}
 	var env bytes.Buffer
 	env.WriteString("# Written by berth-panel move-in: the configuration of the panel that moved here.\n")
 	fmt.Fprintf(&env, "BERTH_PANEL_ARGS=%s\n", strings.Join(args, " "))
 	for k, v := range b.Env {
-		if strings.ContainsAny(v, "\n\"\\") {
+		if !validEnvKey(k) || strings.ContainsAny(v, "\r\n\x00\"\\") {
 			return fmt.Errorf("the old panel's %s cannot be written to an environment file; configure the target by hand (docs/RECOVERY.md)", k)
 		}
 		fmt.Fprintf(&env, "%s=\"%s\"\n", k, v)
@@ -514,6 +522,44 @@ WantedBy=multi-user.target
 		return err
 	}
 	return os.WriteFile(a.path(moveUnit), []byte(unit), 0o644)
+}
+
+func validLinuxUser(u string) bool {
+	if len(u) == 0 || len(u) > 32 {
+		return false
+	}
+	for i := 0; i < len(u); i++ {
+		c := u[i]
+		if i == 0 {
+			if !(c >= 'a' && c <= 'z' || c == '_') {
+				return false
+			}
+			continue
+		}
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validEnvKey(k string) bool {
+	if len(k) == 0 || len(k) > 128 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if i == 0 {
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_') {
+				return false
+			}
+			continue
+		}
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // resetWriter empties a download target before another attempt writes to it.

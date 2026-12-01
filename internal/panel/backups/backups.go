@@ -218,6 +218,9 @@ func (m *Manager) PutTarget(ctx context.Context, orgID, by string, in TargetInpu
 		if err != nil {
 			return nil, err
 		}
+		if !sameOrigin(cur.Endpoint, in.Endpoint) {
+			return nil, &InputError{Field: "secret_key", Msg: "re-enter secret_key when changing the endpoint host"}
+		}
 		t.SecretCipher, t.SecretNonce, t.SecretLast4 = cur.SecretCipher, cur.SecretNonce, cur.SecretLast4
 	}
 	if err := os.PutBackupTarget(ctx, t); err != nil {
@@ -227,6 +230,15 @@ func (m *Manager) PutTarget(ctx context.Context, orgID, by string, in TargetInpu
 }
 
 func tail(s string) string { return secrets.Last4(s) }
+
+func sameOrigin(a, b string) bool {
+	ua, ea := url.Parse(a)
+	ub, eb := url.Parse(b)
+	if ea != nil || eb != nil {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
+}
 
 func (m *Manager) target(ctx context.Context, orgID string) (*store.BackupTarget, string, error) {
 	t, err := m.store.Org(orgID).BackupTarget(ctx)

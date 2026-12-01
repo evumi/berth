@@ -15,7 +15,7 @@ var serviceSpecs = []*spec{
 		body:   append([]field{req("name", "name", "Service name")}, serviceFields...),
 		before: serviceBody},
 	{name: "service update", use: "Change settings (merged onto the stored service; \"\" clears a string, --command \"\" clears the command)", method: "PATCH", path: svcP, scope: "services:write", dataFile: true,
-		body: serviceFields, before: serviceBody},
+		body: append(append([]field(nil), serviceFields...), serviceOTelFields...), before: serviceBody},
 	{name: "service scale", use: "Change replicas, CPU or memory", method: "PATCH", path: svcP, scope: "services:write",
 		body:   []field{num("replicas", "replicas", "Replicas"), num("cpu", "resources.cpu_milli", "CPU limit (milli)"), num("memory", "resources.memory_mb", "Memory limit (MiB)")},
 		before: needsBody("one of --replicas, --cpu or --memory is required")},
@@ -242,6 +242,20 @@ var serviceFields = []field{
 	str("duckdb-r2-region", "_.duckdb-r2-region", "R2 region (default auto)"),
 	str("duckdb-r2-prefix", "_.duckdb-r2-prefix", "R2 key prefix"),
 	boolean("no-duckdb", "_.no-duckdb", "Remove the embedded DuckDB (sends duckdb: null)"),
+}
+
+var serviceOTelFields = []field{
+	str("otel-mode", "otel.mode", "OTel mode: auto, on, off"),
+	str("otel-service-name", "otel.service_name", "OTel service.name"),
+	str("otel-protocol", "otel.protocol", "OTLP: http/protobuf, grpc"),
+	raw("otel-sampler-ratio", "otel.traces_sampler_ratio", "SDK sampler ratio (0-1)"),
+	num("otel-slow-ms", "otel.slow_threshold_ms", "Slow threshold ms"),
+	raw("otel-store-normal-ratio", "otel.store_normal_ratio", "Normal trace ratio (0-1)"),
+	list("otel-signals", "otel.signals", "Signals: traces,metrics,logs"),
+	boolean("otel-include-previews", "otel.include_previews", "Instrument previews"),
+	boolean("otel-edge-tracing", "otel.edge_tracing", "Traefik edge spans"),
+	boolean("otel-browser-rum", "otel.browser_rum", "Browser RUM edge endpoint"),
+	list("otel-browser-origins", "otel.browser_allowed_origins", "Extra RUM https origins"),
 }
 
 // serviceBody finishes a create or update body: source.type from the source flags given,

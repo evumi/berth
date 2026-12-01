@@ -1,5 +1,23 @@
 package catalog
 
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var otelNow = time.Now
+
+var otelEnvQuery = q("env", "environment_id", "Environment ID (default production; or BERTH_ENV)")
+
+var otelRangeQuery = []qparam{
+	q("from", "from", "RFC 3339 start"),
+	q("to", "to", "RFC 3339 end"),
+	q("range", "range", "Relative window (e.g. 15m, 1h, 6h, 24h, 7d, 30d, 90d; sets from and to)"),
+}
+
 var monitorSpecs = []*spec{
 	// ---- alerts ----
 	{name: "alert kinds", use: "Alert kinds with their threshold, window and request bounds", method: "GET", path: orgP + "/alerts/kinds", scope: "org:read"},
@@ -34,6 +52,53 @@ var monitorSpecs = []*spec{
 		body: logDrainUpdateFields},
 	{name: "log-drain delete", use: "Delete a log drain (owner)", method: "DELETE", path: orgP + "/log-drains/{drain}", scope: "org:admin"},
 	{name: "log-drain test", use: "Send one test record now (owner)", method: "POST", path: orgP + "/log-drains/{drain}/test", scope: "org:admin"},
+
+	// ---- OpenTelemetry observability ----
+	{name: "otel overview", use: "Service OTel ingestion status and 1h RED summary for a project", method: "GET", path: projP + "/otel/overview", scope: "projects:read",
+		query: []qparam{otelEnvQuery}},
+	{name: "otel service-map", use: "Cross-service caller/callee dependency edges for a project", method: "GET", path: projP + "/otel/service-map", scope: "projects:read",
+		query: append([]qparam{otelEnvQuery}, otelRangeQuery...), before: otelRange},
+	{name: "otel project-traces", use: "Search traces across all services in a project", method: "GET", path: projP + "/otel/traces", scope: "projects:read",
+		query: append([]qparam{
+			otelEnvQuery,
+			q("service-id", "service_id", "Filter by service ID"),
+			q("status", "status", "Filter by status (error, ok, unset)"),
+			q("operation", "operation", "Filter by operation name"),
+			q("http-status", "http_status", "Filter by HTTP status code"),
+			q("deployment", "deployment_id", "Filter by deployment ID"),
+			q("min-ms", "min_duration_ms", "Minimum duration in milliseconds"),
+			q("trace-id", "trace_id", "Exact trace ID (hex) or X-Berth-Id / X-Berth-Request-Id"),
+			q("request-id", "request_id", "Correlated X-Berth-Request-Id or X-Berth-Id"),
+			q("limit", "limit", "Max traces to return"),
+			q("before-id", "before_id", "Pagination cursor from previous page"),
+		}, otelRangeQuery...), before: otelRange},
+	{name: "otel env-preview", use: "Preview effective injected OTEL_* variables and ingestion status for a service", method: "GET", path: svcP + "/otel/env-preview", scope: "services:read",
+		query: []qparam{otelEnvQuery}},
+	{name: "otel red", use: "RED metrics (requests, error rate, P50/P95/P99) and top operations for a service", method: "GET", path: svcP + "/otel/red", scope: "services:read",
+		query: append([]qparam{otelEnvQuery}, otelRangeQuery...), before: otelRange},
+	{name: "otel traces", use: "Search stored traces for a service", method: "GET", path: svcP + "/otel/traces", scope: "services:read",
+		query: append([]qparam{
+			otelEnvQuery,
+			q("status", "status", "Filter by status (error, ok, unset)"),
+			q("operation", "operation", "Filter by operation name"),
+			q("http-status", "http_status", "Filter by HTTP status code"),
+			q("deployment", "deployment_id", "Filter by deployment ID"),
+			q("min-ms", "min_duration_ms", "Minimum duration in milliseconds"),
+			q("trace-id", "trace_id", "Exact trace ID (hex) or X-Berth-Id / X-Berth-Request-Id"),
+			q("request-id", "request_id", "Correlated X-Berth-Request-Id or X-Berth-Id"),
+			q("limit", "limit", "Max traces to return"),
+			q("before-id", "before_id", "Pagination cursor from previous page"),
+		}, otelRangeQuery...), before: otelRange},
+	{name: "otel trace", use: "Full trace waterfall with all spans across services", method: "GET", path: orgP + "/traces/{trace}", scope: "services:read"},
+
+	// ---- OpenTelemetry export destinations ----
+	{name: "otel-destinations list", use: "OpenTelemetry export destinations and org telemetry storage usage", method: "GET", path: orgP + "/otel-destinations", scope: "org:admin"},
+	{name: "otel-destinations create", use: "Create an OTel export destination (owner; put credentials in headers, prefer --data-file)", method: "POST", path: orgP + "/otel-destinations", scope: "org:admin", dataFile: true,
+		body: otelDestFields},
+	{name: "otel-destinations update", use: "Replace an OTel export destination (owner): headers left out are removed (one without value keeps its saved value)", method: "PUT", path: orgP + "/otel-destinations/{destination}", scope: "org:admin", dataFile: true,
+		body: otelDestUpdateFields},
+	{name: "otel-destinations delete", use: "Delete an OTel export destination (owner)", method: "DELETE", path: orgP + "/otel-destinations/{destination}", scope: "org:admin"},
+	{name: "otel-destinations test", use: "Send a test OTLP batch to a destination now (owner)", method: "POST", path: orgP + "/otel-destinations/{destination}/test", scope: "org:admin"},
 }
 
 var alertRuleFields = []field{boolean("enabled", "enabled", "Rule on or off"), raw("threshold", "threshold", "Threshold (a number)"),
@@ -62,3 +127,64 @@ var logDrainUpdateFields = func() []field {
 	}
 	return out
 }()
+
+var otelDestFields = []field{
+	str("name", "name", "Destination name"),
+	str("target-type", "target_type", "external (default) or service"),
+	str("protocol", "protocol", "http (default) or grpc"),
+	str("endpoint", "endpoint", "https:// OTLP endpoint (target_type external)"),
+	str("target-service", "target_service_id", "Target Berth service ID (target_type service)"),
+	num("target-port", "target_port", "Target Berth service port (target_type service)"),
+	raw("headers", "headers", "JSON list [{name, value}] (credentials; prefer --data-file)"),
+	list("signals", "signals", "Signals to export: traces,metrics,logs (comma-separated)"),
+	list("projects", "project_ids", "Project IDs, comma-separated (empty: every project)"),
+	boolean("include-previews", "include_previews", "Also export preview environments"),
+	str("trace-url-template", "trace_url_template", "External https:// trace URL template with {{trace_id}}"),
+	boolean("enabled", "enabled", "Export on or off (default on)"),
+}
+
+var otelDestUpdateFields = func() []field {
+	out := append([]field(nil), otelDestFields...)
+	for i := range out {
+		switch out[i].flag {
+		case "name", "headers":
+			out[i].required = true
+		}
+	}
+	return out
+}()
+
+func otelRange(in *invocation) error {
+	r := in.query.Get("range")
+	if r == "" {
+		return nil
+	}
+	if in.query.Get("from") != "" || in.query.Get("to") != "" {
+		return errors.New("--range cannot be combined with --from or --to")
+	}
+	dur, err := parseOtelRange(r)
+	if err != nil {
+		return err
+	}
+	in.query.Del("range")
+	end := otelNow().UTC().Truncate(time.Second)
+	in.query.Set("from", end.Add(-dur).Format(time.RFC3339))
+	in.query.Set("to", end.Format(time.RFC3339))
+	return nil
+}
+
+func parseOtelRange(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil || n < 1 || n > 90 {
+			return 0, fmt.Errorf("--range %q must be between 1m and 90d (e.g. 15m, 1h, 6h, 24h, 7d, 30d, 90d)", raw)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	dur, err := time.ParseDuration(s)
+	if err != nil || dur < time.Minute || dur > 90*24*time.Hour {
+		return 0, fmt.Errorf("--range %q must be between 1m and 90d (e.g. 15m, 1h, 6h, 24h, 7d, 30d, 90d)", raw)
+	}
+	return dur, nil
+}

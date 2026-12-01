@@ -138,7 +138,7 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 	if err != nil {
 		return fmt.Errorf("%w; unsigned releases are not installed", err)
 	}
-	if err := verifySignature(releasePublicKey, sums, sig); err != nil {
+	if err := verifySignature(releasePublicKey, rel.TagName, sums, sig); err != nil {
 		return err
 	}
 	want, err := sumFor(sums, name)
@@ -185,7 +185,7 @@ func publicGet(ctx context.Context, h *http.Client, source, path string, limit i
 	return b, nil
 }
 
-func verifySignature(publicKey string, data, sig []byte) error {
+func verifySignature(publicKey, tag string, data, sig []byte) error {
 	pk, err := minisign.NewPublicKey(publicKey)
 	if err != nil {
 		return errors.New("release public key is invalid")
@@ -196,6 +196,11 @@ func verifySignature(publicKey string, data, sig []byte) error {
 	}
 	if ok, err := pk.Verify(data, s); !ok || err != nil {
 		return errors.New("release signature does not verify; nothing was installed")
+	}
+	wantComment := "berth " + tag + " SHA256SUMS"
+	gotComment := strings.TrimPrefix(s.TrustedComment, "trusted comment: ")
+	if tag == "" || gotComment != wantComment {
+		return errors.New("release signature does not match the advertised version; nothing was installed")
 	}
 	return nil
 }

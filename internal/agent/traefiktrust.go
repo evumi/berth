@@ -1,15 +1,19 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/containerd/errdefs"
 	"github.com/distribution/reference"
+	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/core"
 	"github.com/moby/moby/client"
 )
@@ -182,4 +186,185 @@ func sameImage(got, pinned string) bool {
 		return gd.Digest() == pd.Digest()
 	}
 	return g.String() == p.String()
+}
+
+// ---------- Optional debounced Traefik v3 OTLP edge tracing flags ----------
+
+const (
+	traefikTracingOTLPFlag     = "--tracing.otlp=true"
+	traefikTracingHTTPFlag     = "--tracing.otlp.http=true"
+	traefikTracingEndpointFlag = "--tracing.otlp.http.endpoint="
+	traefikTracingRespHdrFlag  = "--tracing.capturedResponseHeaders=X-Berth-Id"
+	tracingEndpointFile        = "traefik-otel-endpoint"
+)
+
+func normalizeTracingEndpoint(endpoint string) string {
+	ep := strings.TrimSpace(endpoint)
+	if ep == "" {
+		return ""
+	}
+	if !strings.HasSuffix(ep, "/v1/traces") {
+		ep = strings.TrimRight(ep, "/") + "/v1/traces"
+	}
+	return ep
+}
+
+// writeTracingEndpointFile persists endpoint to <dataDir>/traefik-otel-endpoint atomically
+// and only when content changes; an empty endpoint removes the file.
+func writeTracingEndpointFile(dataDir, endpoint string) (changed bool, err error) {
+	if dataDir == "" {
+		return true, nil
+	}
+	path := filepath.Join(dataDir, tracingEndpointFile)
+	ep := normalizeTracingEndpoint(endpoint)
+	var want []byte
+	if ep != "" {
+		want = []byte(ep + "\n")
+	}
+	cur, readErr := os.ReadFile(path)
+	switch {
+	case readErr == nil:
+		if bytes.Equal(cur, want) {
+			return false, nil
+		}
+	case os.IsNotExist(readErr):
+		if len(want) == 0 {
+			return false, nil
+		}
+	default:
+		return false, readErr
+	}
+	if len(want) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return true, nil
+	}
+	if err := atomicfile.Write(path, want, 0644); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// readTracingEndpointFile reads back what writeTracingEndpointFile persisted ("" when absent).
+func readTracingEndpointFile(dataDir string) string {
+	if dataDir == "" {
+		return ""
+	}
+	b, err := os.ReadFile(filepath.Join(dataDir, tracingEndpointFile))
+	if err != nil {
+		return ""
+	}
+	return normalizeTracingEndpoint(string(b))
+}
+
+// traefikTracingArgs returns args with any previous Traefik v3 OTLP tracing flags removed
+// and, when otlpEndpoint is non-empty, the current OTLP/HTTP tracing endpoint flags appended.
+func traefikTracingArgs(args []string, otlpEndpoint string) []string {
+	out := make([]string, 0, len(args)+3)
+	for _, a := range args {
+		if a == traefikTracingOTLPFlag || a == traefikTracingHTTPFlag || a == traefikTracingRespHdrFlag ||
+			strings.HasPrefix(a, "--tracing.otlp=") ||
+			strings.HasPrefix(a, "--tracing.otlp.http=") ||
+			strings.HasPrefix(a, "--tracing.capturedResponseHeaders=") ||
+			strings.HasPrefix(a, traefikTracingEndpointFlag) {
+			continue
+		}
+		out = append(out, a)
+	}
+	ep := normalizeTracingEndpoint(otlpEndpoint)
+	if ep == "" {
+		return out
+	}
+	return append(out, traefikTracingOTLPFlag, traefikTracingHTTPFlag, traefikTracingEndpointFlag+ep, traefikTracingRespHdrFlag)
+}
+
+// updateTracingEndpoint persists and debounces Traefik v3 OTLP tracing flag updates on the
+// node's ingress container whenever edge_routes transitions between empty and non-empty.
+func (p *ingressSetup) updateTracingEndpoint(endpoint string) {
+	if p == nil {
+		return
+	}
+	ep := normalizeTracingEndpoint(endpoint)
+	changed, err := writeTracingEndpointFile(p.cfg.DataDir, ep)
+	if err != nil {
+		p.logger().Warn("traefik tracing: could not persist OTLP endpoint", "err", err)
+		return
+	}
+	if p.cli == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
+	if !changed && p.tracingSet && p.tracingPending == ep && p.tracingApplied == ep {
+		return
+	}
+	p.tracingSet = true
+	p.tracingPending = ep
+	if p.tracingTimer != nil {
+		p.tracingTimer.Stop()
+	}
+	delay := p.trustDebounce
+	if delay <= 0 {
+		delay = trustDebounceDefault
+	}
+	p.tracingTimer = time.AfterFunc(delay, p.fireTracingRestart)
+}
+
+func (p *ingressSetup) fireTracingRestart() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || p.lease != nil {
+		return
+	}
+	ep := p.tracingPending
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := p.recreateTraefikTracingLocked(ctx, ep); err != nil {
+		p.logger().Warn("traefik tracing: could not restart Traefik with updated OTLP endpoint", "err", err)
+		return
+	}
+	p.tracingApplied = ep
+}
+
+func (p *ingressSetup) recreateTraefikTracingLocked(ctx context.Context, otlpEndpoint string) error {
+	if p.cli == nil {
+		return nil
+	}
+	existing, err := p.cli.ContainerInspect(ctx, ingressContainer, client.ContainerInspectOptions{})
+	if err != nil {
+		if errdefs.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", ingressContainer, err)
+	}
+	c := existing.Container
+	if c.Config == nil || !sameImage(c.Config.Image, core.TraefikImage) {
+		return nil
+	}
+	labels := c.Config.Labels
+	_, installed := labels[installConfigLabel]
+	if !installed && labels[ingressOwner] != p.node {
+		return nil
+	}
+	newCmd := traefikTracingArgs(c.Config.Cmd, otlpEndpoint)
+	if slices.Equal(newCmd, c.Config.Cmd) {
+		return nil
+	}
+	cfgCopy := *c.Config
+	cfgCopy.Cmd = newCmd
+	if _, err := p.cli.ContainerRemove(ctx, c.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
+		return fmt.Errorf("remove %s: %w", ingressContainer, err)
+	}
+	created, err := p.cli.ContainerCreate(ctx, client.ContainerCreateOptions{Name: ingressContainer, Config: &cfgCopy, HostConfig: c.HostConfig})
+	if err != nil {
+		return fmt.Errorf("recreate %s: %w", ingressContainer, err)
+	}
+	if _, err := p.cli.ContainerStart(ctx, created.ID, client.ContainerStartOptions{}); err != nil {
+		return fmt.Errorf("start recreated %s: %w", ingressContainer, err)
+	}
+	return nil
 }

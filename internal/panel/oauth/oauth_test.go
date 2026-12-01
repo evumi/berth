@@ -163,7 +163,7 @@ func TestDeviceFlow(t *testing.T) {
 		t.Fatalf("fast poll: %d %v", code, body)
 	}
 
-	a := h.approve(p.ID, "projects:read", "secrets:reveal")
+	a := h.approve(p.ID, "projects:read", "secrets:reveal", "account:read")
 	if a.Redirect != "" || a.Grant.DeviceName != "ada-laptop" {
 		t.Fatalf("approved %+v", a)
 	}
@@ -465,5 +465,52 @@ func TestGrantResource(t *testing.T) {
 				t.Fatalf("bearer after refresh %+v %v", b, err)
 			}
 		})
+	}
+}
+
+func TestUserinfoScopeAndAudience(t *testing.T) {
+	h := newHarness(t)
+	// Grant without account:read must not expose email or name at /userinfo.
+	dc, p := h.deviceStart()
+	h.approve(p.ID, ScopeProjectsRead)
+	code, tok := h.poll(dc)
+	if code != http.StatusOK {
+		t.Fatalf("token: %d %v", code, tok)
+	}
+	req, _ := http.NewRequest(http.MethodGet, h.srv.URL+Path+"/userinfo", nil)
+	req.Header.Set("Authorization", "Bearer "+tok["access_token"].(string))
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&info)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || info["sub"] != h.user.ID {
+		t.Fatalf("userinfo without account:read: %d %v", res.StatusCode, info)
+	}
+	if info["email"] != nil || info["name"] != nil {
+		t.Fatalf("userinfo leaked PII without account:read: %v", info)
+	}
+
+	// MCP resource-bound token must be rejected at /userinfo.
+	dc2, p2 := h.deviceStart()
+	h.svc.pending.mu.Lock()
+	h.svc.pending.byID[p2.ID].Resource = store.OAuthResourceMCP
+	h.svc.pending.mu.Unlock()
+	h.approve(p2.ID, ScopeAccountRead)
+	code2, tok2 := h.poll(dc2)
+	if code2 != http.StatusOK {
+		t.Fatalf("mcp token: %d %v", code2, tok2)
+	}
+	req2, _ := http.NewRequest(http.MethodGet, h.srv.URL+Path+"/userinfo", nil)
+	req2.Header.Set("Authorization", "Bearer "+tok2["access_token"].(string))
+	res2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode == http.StatusOK {
+		t.Fatalf("userinfo accepted MCP-bound token: %d", res2.StatusCode)
 	}
 }

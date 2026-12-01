@@ -170,3 +170,24 @@ func TestParseWorkerApp(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBerthOTel(t *testing.T) {
+	c, err := ParseBerth([]byte(`{"otel":{"mode":"on","service_name":"checkout","protocol":"grpc","traces_sampler_ratio":0.5,"slow_threshold_ms":300,"store_normal_ratio":0.2,"signals":["traces","metrics"],"include_previews":true,"edge_tracing":true}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.OTel == nil || c.OTel.Mode != "on" || c.OTel.ServiceName != "checkout" || c.OTel.Protocol != "grpc" || c.OTel.SlowThresholdMS != 300 || !c.OTel.EdgeTracing {
+		t.Fatalf("otel = %+v", c.OTel)
+	}
+	for name, body := range map[string]string{
+		"bad mode":        `{"otel":{"mode":"always"}}`,
+		"bad ratio":       `{"otel":{"traces_sampler_ratio":2.5}}`,
+		"bad signal":      `{"otel":{"signals":["profiles"]}}`,
+		"unknown field":   `{"otel":{"mode":"on","unknown":1}}`,
+		"script rejected": `{"otel":{"mode":"on","sampling_script":"export default () => ({})"}}`,
+	} {
+		if _, err := ParseBerth([]byte(body)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

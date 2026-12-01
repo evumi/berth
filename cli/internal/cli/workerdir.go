@@ -30,6 +30,18 @@ var workerSkipDirs = map[string]bool{".git": true, "node_modules": true, ".berth
 // workerSkipNames are per-file noise a packed directory leaves out.
 var workerSkipNames = map[string]bool{".DS_Store": true, "Thumbs.db": true}
 
+func skipWorkerFile(name string) bool {
+	if workerSkipNames[name] {
+		return true
+	}
+	lower := strings.ToLower(name)
+	// Avoid accidentally uploading local secret files into Worker source bundles.
+	if lower == ".env" || strings.HasPrefix(lower, ".env.") || strings.HasSuffix(lower, ".pem") || strings.HasSuffix(lower, ".key") {
+		return true
+	}
+	return false
+}
+
 // packWorkerDir lists the text files under dir as {path, content} entries with forward-slash
 // paths relative to dir, sorted, checked against the limits. Symlinks are skipped, as the
 // panel's template copy does. A binary file is an error: the Worker API takes text only.
@@ -61,8 +73,8 @@ func packWorkerDir(dir string, limits workerLimits) ([]map[string]string, error)
 			}
 			return nil
 		}
-		if workerSkipNames[name] || !d.Type().IsRegular() {
-			return nil // symlinks, devices, sockets
+		if skipWorkerFile(name) || !d.Type().IsRegular() {
+			return nil // symlinks, devices, sockets, local env/key files
 		}
 		slash := filepath.ToSlash(rel)
 		for seg := range strings.SplitSeq(slash, "/") {

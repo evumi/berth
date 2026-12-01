@@ -20,7 +20,7 @@ type ScriptVersion struct {
 
 func (v ScriptVersion) Validate() error {
 	switch v.Kind {
-	case "request", "webhook", "deploy", "notification":
+	case "request", "webhook", "deploy", "notification", "otel_sampling", "otel_alert", "otel_error_group":
 	default:
 		return ErrInvalid
 	}

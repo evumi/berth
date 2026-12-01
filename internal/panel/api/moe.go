@@ -81,6 +81,14 @@ func (s *server) getScripts(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"versions": versions, "bindings": bindings})
 }
+func isProjectScriptKind(kind string) bool {
+	switch kind {
+	case "request", "deploy", "webhook", "otel_sampling", "otel_alert", "otel_error_group":
+		return true
+	}
+	return false
+}
+
 func (s *server) createScript(w http.ResponseWriter, r *http.Request) {
 	if !s.moeAvailable(w, r) {
 		return
@@ -94,8 +102,18 @@ func (s *server) createScript(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	project := chi.URLParam(r, "project")
+	if project == "" {
+		if req.Kind != "notification" {
+			s.writeError(w, r, core.ErrInvalid)
+			return
+		}
+	} else if !isProjectScriptKind(req.Kind) {
+		s.writeError(w, r, core.ErrInvalid)
+		return
+	}
 	sum := sha256.Sum256([]byte(req.Source))
-	v := core.ScriptVersion{ID: ids.New("jsv_"), ProjectID: chi.URLParam(r, "project"), Name: req.Name, Kind: req.Kind, Source: req.Source, SHA256: hex.EncodeToString(sum[:]), CreatedBy: s.user(r).ID, CreatedAt: time.Now().UTC()}
+	v := core.ScriptVersion{ID: ids.New("jsv_"), ProjectID: project, Name: req.Name, Kind: req.Kind, Source: req.Source, SHA256: hex.EncodeToString(sum[:]), CreatedBy: s.user(r).ID, CreatedAt: time.Now().UTC()}
 	if err := s.org(r).CreateScriptVersion(r.Context(), &v); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -184,6 +202,27 @@ func (s *server) testScript(w http.ResponseWriter, r *http.Request) {
 			err = core.ErrInvalid
 		} else {
 			out, err = runner.Notify(ctx, req.Source, in)
+		}
+	case "otel_sampling":
+		var in moehooks.OTelSamplingInput
+		if json.Unmarshal(req.Input, &in) != nil {
+			err = core.ErrInvalid
+		} else {
+			out, err = runner.OTelSampling(ctx, req.Source, in)
+		}
+	case "otel_alert":
+		var in moehooks.OTelAlertInput
+		if json.Unmarshal(req.Input, &in) != nil {
+			err = core.ErrInvalid
+		} else {
+			out, err = runner.OTelAlert(ctx, req.Source, in)
+		}
+	case "otel_error_group":
+		var in moehooks.OTelErrorGroupInput
+		if json.Unmarshal(req.Input, &in) != nil {
+			err = core.ErrInvalid
+		} else {
+			out, err = runner.OTelErrorGroup(ctx, req.Source, in)
 		}
 	default:
 		err = core.ErrInvalid

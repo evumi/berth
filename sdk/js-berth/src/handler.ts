@@ -122,6 +122,52 @@ function makeBatch(raw: { queue?: unknown; messages?: unknown }): { batch: Messa
   return { batch, settle };
 }
 
+/** Maximum webhook delivery body buffered before signature verification (64 MiB, matching Go SDK). */
+export const MAX_DELIVERY_BODY = 64 * 1024 * 1024;
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super('request body exceeds maximum size');
+  }
+}
+
+async function readRequestBody(request: Request, maxBytes = MAX_DELIVERY_BODY): Promise<Uint8Array<ArrayBuffer>> {
+  const cl = request.headers.get('content-length');
+  if (cl !== null) {
+    const n = Number(cl);
+    if (Number.isFinite(n) && n > maxBytes) throw new BodyTooLargeError();
+  }
+  if (!request.body) {
+    const raw = new Uint8Array(await request.arrayBuffer());
+    if (raw.byteLength > maxBytes) throw new BodyTooLargeError();
+    return raw;
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new BodyTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
 /**
  * A Fetch API handler for everything the platform pushes: queue batches, alarms and Cron HTTP
  * targets, told apart by Berth-Source. It verifies Berth-Signature (401 when it fails), calls the
@@ -131,8 +177,14 @@ function makeBatch(raw: { queue?: unknown; messages?: unknown }): { batch: Messa
 export function createHandler(handlers: Handlers): FetchHandler {
   return async (request) => {
     const secret = handlers.secret ?? readEnv('BERTH_SIGNING_SECRET') ?? '';
-    const raw = new Uint8Array(await request.arrayBuffer());
     if (!secret) return text(401, 'BERTH_SIGNING_SECRET is not set');
+    let raw: Uint8Array<ArrayBuffer>;
+    try {
+      raw = await readRequestBody(request);
+    } catch (e) {
+      if (e instanceof BodyTooLargeError) return text(413, 'request body too large');
+      throw e;
+    }
     const bad = checkSignature(secret, request.headers.get('Berth-Signature'), raw, { toleranceSeconds: handlers.toleranceSeconds });
     if (bad) return text(401, `invalid signature: ${bad}`);
 
@@ -209,16 +261,27 @@ export interface NodeResponse {
   end(chunk?: Uint8Array | string): unknown;
 }
 
-async function readNodeBody(req: NodeRequest): Promise<Uint8Array<ArrayBuffer>> {
-  if (req.body instanceof Uint8Array) return new Uint8Array(req.body); // Buffer, e.g. express.raw()
-  if (typeof req.body === 'string') return new TextEncoder().encode(req.body);
+async function readNodeBody(req: NodeRequest, maxBytes = MAX_DELIVERY_BODY): Promise<Uint8Array<ArrayBuffer>> {
+  if (req.body instanceof Uint8Array) {
+    if (req.body.byteLength > maxBytes) throw new BodyTooLargeError();
+    return new Uint8Array(req.body); // Buffer, e.g. express.raw()
+  }
+  if (typeof req.body === 'string') {
+    const encoded = new TextEncoder().encode(req.body);
+    if (encoded.byteLength > maxBytes) throw new BodyTooLargeError();
+    return encoded;
+  }
   if (req.readableEnded) {
     throw new Error('the request body was already read by a parser; mount this handler before express.json() or use express.raw()');
   }
   const chunks: Uint8Array[] = [];
-  for await (const c of req) chunks.push(typeof c === 'string' ? new TextEncoder().encode(c) : (c as Uint8Array));
   let len = 0;
-  for (const c of chunks) len += c.length;
+  for await (const c of req) {
+    const chunk = typeof c === 'string' ? new TextEncoder().encode(c) : (c as Uint8Array);
+    len += chunk.length;
+    if (len > maxBytes) throw new BodyTooLargeError();
+    chunks.push(chunk);
+  }
   const out = new Uint8Array(len);
   let off = 0;
   for (const c of chunks) {
@@ -245,7 +308,7 @@ export function toNodeHandler(handler: FetchHandler): (req: NodeRequest, res: No
         new Request(new URL(req.url ?? '/', `http://${host}`), { method, headers, body: method === 'GET' || method === 'HEAD' ? undefined : body }),
       );
     } catch (e) {
-      response = text(400, (e as Error)?.message ?? String(e));
+      response = e instanceof BodyTooLargeError ? text(413, 'request body too large') : text(400, (e as Error)?.message ?? String(e));
     }
     res.statusCode = response.status;
     response.headers.forEach((v, k) => void res.setHeader(k, v));

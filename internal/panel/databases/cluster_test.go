@@ -359,6 +359,43 @@ func TestPostgresPoolModes(t *testing.T) {
 	}
 }
 
+func TestValidateCredentialVariableAndProxySecretEnv(t *testing.T) {
+	for _, tc := range []struct {
+		kind, key, val string
+		wantErr        bool
+	}{
+		{"postgres", "POSTGRES_PASSWORD", "s3cr3t!@#", false},
+		{"postgres", "POSTGRES_PASSWORD", "bad\npass", true},
+		{"postgres", "POSTGRES_PASSWORD", "bad\x00pass", true},
+		{"postgres", "POSTGRES_USER", "app_user", false},
+		{"postgres", "POSTGRES_USER", "app;id", true},
+		{"redis", "REDIS_PASSWORD", "ok-pass", false},
+		{"redis", "REDIS_PASSWORD", "line1\nrequirepass hacked", true},
+		{"mysql", "MYSQL_PASSWORD", "ok'pass", false},
+		{"mysql", "MYSQL_PASSWORD", "bad\rpass", true},
+		{"postgres", "UNRELATED_VAR", "has\nnewline", false},
+	} {
+		err := ValidateCredentialVariable(tc.kind, tc.key, tc.val)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s %s=%q: err=%v, wantErr=%v", tc.kind, tc.key, tc.val, err, tc.wantErr)
+		}
+	}
+
+	all := map[string]string{
+		"POSTGRES_USER":     "app",
+		"POSTGRES_PASSWORD": "pw",
+		"APP_SECRET":        "must-not-enter-proxy",
+		"STRIPE_KEY":        "sk_live_xxx",
+	}
+	got := ProxySecretEnv("postgres", all)
+	if len(got) != 2 || got["POSTGRES_USER"] != "app" || got["POSTGRES_PASSWORD"] != "pw" {
+		t.Fatalf("ProxySecretEnv(postgres) = %v", got)
+	}
+	if _, leaked := got["APP_SECRET"]; leaked {
+		t.Fatal("ProxySecretEnv leaked unrelated variable")
+	}
+}
+
 // Members move into the deployment regions by replication for every replicated engine; a single
 // copy has nothing to replicate from.
 func TestRegionMovable(t *testing.T) {

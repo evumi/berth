@@ -81,10 +81,10 @@ func (r *Runtime) Exec(ctx context.Context, req *agentpb.ExecStart) (*ExecProces
 		return nil, fmt.Errorf("inspect container: %w", err)
 	}
 	ins := res.Container
-	// Unmanaged and system containers look like missing ones: the panel never learns what else
-	// runs on the node.
+	// Unmanaged, system and no-exec containers look like missing ones: the panel never learns
+	// what else runs on the node, and managed proxy containers never open interactive shells.
 	if ins.Config == nil || ins.Config.Labels[LabelInstance] == "" || ins.Config.Labels[LabelInstance] != req.GetInstanceId() ||
-		ins.Config.Labels[LabelSystem] != "" {
+		ins.Config.Labels[LabelSystem] != "" || ins.Config.Labels[LabelNoExec] != "" {
 		return nil, ErrExecNotFound
 	}
 	if ins.State == nil || !ins.State.Running || ins.State.Paused || ins.State.Restarting {

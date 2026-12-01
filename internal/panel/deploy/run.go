@@ -1262,7 +1262,26 @@ func (r *run) appSpec() instanceSpec {
 	if core.StorageClusterMember(r.svc) {
 		// Raft between members: published like the S3 port and forwarded east-west under the
 		// member's alias (eastwest.Compute), so no member needs host networking.
-		spec.extraPorts = []int32{core.StorageRaftPort}
+		spec.extraPorts = append(spec.extraPorts, core.StorageRaftPort)
+	}
+	if r.svc.Port > 0 && len(r.svc.ExtraPorts) > 0 {
+		const maxExtraPorts = 4
+		seen := map[int]bool{r.svc.Port: true}
+		for _, p := range spec.extraPorts {
+			seen[int(p)] = true
+		}
+		added := 0
+		for _, p := range r.svc.ExtraPorts {
+			if p < 1 || p > 65535 || seen[p] {
+				continue
+			}
+			seen[p] = true
+			spec.extraPorts = append(spec.extraPorts, int32(p))
+			added++
+			if added == maxExtraPorts {
+				break
+			}
+		}
 	}
 	return spec
 }
@@ -1344,18 +1363,23 @@ func (r *run) startInstance(ctx context.Context, node core.Node, env map[string]
 	r.logf(ctx, "Creating instance %s on node %s…", shortInstance(inst.ID), nodeName(node))
 	cctx, cancel := context.WithTimeout(ctx, r.o.cfg.RunTimeout)
 	defer cancel()
+	labels := map[string]string{
+		"berth.org": r.dep.OrgID, "berth.project": r.svc.ProjectID, "berth.env": r.env.ID,
+		"berth.service": r.svc.ID, "berth.deployment": r.dep.ID, "berth.instance": inst.ID,
+	}
+	if spec.member == databases.ProxyMember {
+		labels["berth.no_exec"] = "1"
+	}
+	otelSpec, env := r.applyOTel(ctx, inst, spec, env)
 	runReq := &agentpb.RunContainer{
 		InstanceId: inst.ID, Image: spec.image, Name: "berth-" + strings.ToLower(r.svc.Slug) + "-" + inst.ID,
 		Network: networkName(r.env.ID), NetworkAliases: serviceNetworkAliases(spec.aliases, r.svc, r.env), Env: env,
-		Labels: map[string]string{
-			"berth.org": r.dep.OrgID, "berth.project": r.svc.ProjectID, "berth.env": r.env.ID,
-			"berth.service": r.svc.ID, "berth.deployment": r.dep.ID, "berth.instance": inst.ID,
-		},
+		Labels:        labels,
 		ContainerPort: int32(r.svc.Port), CpuMilli: int32(spec.resources.CPUMilli), MemoryMb: int32(spec.resources.MemoryMB),
 		CpuRequestMilli: int32(spec.resources.CPURequest()),
 		UseRunsc:        node.Runsc, Command: spec.command, Volumes: spec.volumes, Redact: r.red.Values(),
 		RegistryAuth: spec.auth, ExternalPorts: extPorts, Files: files, ExecCommand: spec.execCommand, LogMaxBytes: r.o.logMaxBytes(cctx),
-		ExtraPorts: spec.extraPorts, RequiredWriter: required,
+		ExtraPorts: spec.extraPorts, RequiredWriter: required, Otel: otelSpec,
 	}
 	withHealthcheck(r.svc, runReq)
 	res, err := r.o.call(cctx, node.ID, &agentpb.PanelMessage{Cmd: &agentpb.PanelMessage_Run{Run: runReq}})

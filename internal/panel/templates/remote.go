@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing/fstest"
 	"time"
+
+	"github.com/evumi/berth/internal/panel/updates"
 )
 
 // A remote catalog is published as a content-addressed JSON file plus a small pointer to it:
@@ -64,6 +66,8 @@ type Remote struct {
 	client     *http.Client
 	log        *slog.Logger
 	interval   time.Duration
+	publicKey  string
+	requireSig bool
 
 	cur atomic.Pointer[remoteSnapshot]
 }
@@ -93,6 +97,10 @@ type RemoteConfig struct {
 	Client   *http.Client
 	Log      *slog.Logger
 	Interval time.Duration
+	// PublicKey verifies <URL>.minisig when present (and refuses unsigned catalogs when
+	// RequireSignature is true). Empty disables signature verification.
+	PublicKey        string
+	RequireSignature bool
 }
 
 // NewRemote validates the pointer URL: https, no credentials, no fragment, ending in
@@ -122,7 +130,13 @@ func NewRemote(cfg RemoteConfig) (*Remote, error) {
 		}
 		return nil
 	}
-	r := &Remote{pointerURL: u, baseURL: &base, display: shown.String(), client: c, log: cfg.Log, interval: cfg.Interval}
+	if cfg.PublicKey != "" {
+		if err := updates.CheckPublicKey(cfg.PublicKey); err != nil {
+			return nil, fmt.Errorf("template catalog public key: %w", err)
+		}
+	}
+	r := &Remote{pointerURL: u, baseURL: &base, display: shown.String(), client: c, log: cfg.Log, interval: cfg.Interval,
+		publicKey: cfg.PublicKey, requireSig: cfg.RequireSignature}
 	if cfg.DataDir != "" {
 		r.cacheDir = filepath.Join(cfg.DataDir, cacheDirName)
 	}
@@ -170,6 +184,21 @@ func (r *Remote) Refresh(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("pointer: %w", err)
 	}
+	if r.publicKey != "" {
+		sigURL := *r.pointerURL
+		sigURL.Path += ".minisig"
+		sig, found, err := r.getOptional(ctx, &sigURL, maxPointerBytes, pointerTimeout)
+		if err != nil {
+			return fmt.Errorf("pointer signature: %w", err)
+		}
+		if found {
+			if err := updates.VerifySignature(r.publicKey, raw, sig); err != nil {
+				return fmt.Errorf("pointer signature: %w", err)
+			}
+		} else if r.requireSig {
+			return errors.New("pointer signature: required minisign signature is missing")
+		}
+	}
 	p, err := parsePointer(raw)
 	if err != nil {
 		return fmt.Errorf("pointer: %w", err)
@@ -198,35 +227,47 @@ func (r *Remote) Refresh(ctx context.Context) error {
 // get fetches u without credentials or cookies; at most limit bytes are accepted. Errors carry
 // no URL, so query parameters never reach the logs.
 func (r *Remote) get(ctx context.Context, u *url.URL, limit int64, timeout time.Duration) ([]byte, error) {
+	b, _, err := r.fetch(ctx, u, limit, timeout, false)
+	return b, err
+}
+
+func (r *Remote) getOptional(ctx context.Context, u *url.URL, limit int64, timeout time.Duration) ([]byte, bool, error) {
+	return r.fetch(ctx, u, limit, timeout, true)
+}
+
+func (r *Remote) fetch(ctx context.Context, u *url.URL, limit int64, timeout time.Duration, allowNotFound bool) ([]byte, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return nil, errors.New("invalid request")
+		return nil, false, errors.New("invalid request")
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := r.client.Do(req)
 	if err != nil {
 		if ue, ok := errors.AsType[*url.Error](err); ok {
-			return nil, fmt.Errorf("%s: %w", ue.Op, ue.Err)
+			return nil, false, fmt.Errorf("%s: %w", ue.Op, ue.Err)
 		}
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
+	if allowNotFound && resp.StatusCode == http.StatusNotFound {
+		return nil, false, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 	if resp.ContentLength > limit {
-		return nil, fmt.Errorf("larger than %d bytes", limit)
+		return nil, false, fmt.Errorf("larger than %d bytes", limit)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("read: %w", err)
+		return nil, false, fmt.Errorf("read: %w", err)
 	}
 	if int64(len(b)) > limit {
-		return nil, fmt.Errorf("larger than %d bytes", limit)
+		return nil, false, fmt.Errorf("larger than %d bytes", limit)
 	}
-	return b, nil
+	return b, true, nil
 }
 
 func parsePointer(raw []byte) (*pointer, error) {

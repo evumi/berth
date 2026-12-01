@@ -122,3 +122,30 @@ func TestMCPAudienceIsolation(t *testing.T) {
 		t.Fatalf("dispatched /me grant: %+v", got.Grant)
 	}
 }
+
+func TestMeFiltersOrgsByBearerGrant(t *testing.T) {
+	h, op := oauthHarness(t)
+	w := setupWorld(t, h)
+	var orgB core.Org
+	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Second Org"}, &orgB)
+
+	type meOrgs struct {
+		Orgs []struct {
+			Org core.Org `json:"org"`
+		} `json:"orgs"`
+	}
+	// Session sees both orgs.
+	var sessMe meOrgs
+	w.owner.must(200, "GET", "/me", nil, &sessMe)
+	if len(sessMe.Orgs) < 2 {
+		t.Fatalf("session orgs = %+v, want >= 2", sessMe.Orgs)
+	}
+
+	// Bearer token scoped only to orgA must not reveal orgB.
+	cli := cliLogin(t, h, op, w.owner, []string{w.orgA}, oauth.ScopeAccountRead)
+	var bearerMe meOrgs
+	cli.must(200, "GET", "/me", nil, &bearerMe)
+	if len(bearerMe.Orgs) != 1 || bearerMe.Orgs[0].Org.ID != w.orgA {
+		t.Fatalf("bearer /me leaked ungranted orgs: %+v", bearerMe.Orgs)
+	}
+}

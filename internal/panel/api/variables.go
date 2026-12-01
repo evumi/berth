@@ -123,6 +123,10 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if err := checkDatabaseCredentialVariable(ctx, os, env.ProjectID, it.ServiceID, it.Key, *it.Value, f+".value"); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 	}
 	user := s.user(r).ID
 	out := make([]variableView, 0, len(req.Items))

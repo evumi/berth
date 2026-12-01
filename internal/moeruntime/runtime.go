@@ -16,10 +16,13 @@ import (
 )
 
 const (
-	Request      = "request"
-	Webhook      = "webhook"
-	Deploy       = "deploy"
-	Notification = "notification"
+	Request        = "request"
+	Webhook        = "webhook"
+	Deploy         = "deploy"
+	Notification   = "notification"
+	OTelSampling   = "otel_sampling"
+	OTelAlert      = "otel_alert"
+	OTelErrorGroup = "otel_error_group"
 )
 
 // Limits may lower the defaults; larger values are clamped to those ceilings.
@@ -73,7 +76,7 @@ func Execute(ctx context.Context, kind, source string, input json.RawMessage, li
 		}
 	}()
 	switch kind {
-	case Request, Webhook, Deploy, Notification:
+	case Request, Webhook, Deploy, Notification, OTelSampling, OTelAlert, OTelErrorGroup:
 	default:
 		return nil, failure("invalid_kind")
 	}

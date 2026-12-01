@@ -38,9 +38,10 @@ const URLToken = "${BERTH_EDGE_URL}"
 
 // Config configures the edge. Zero values get defaults.
 type Config struct {
-	Geo GeoLocator
-	Moe Moe
-	WAF WAF
+	Geo  GeoLocator
+	Moe  Moe
+	WAF  WAF
+	OTel OTelRUM
 	// Addr is the loopback listen address (default 127.0.0.1:18090; install.sh uses :8090).
 	Addr string
 	// StateFile keeps the applied table across restarts (protojson, 0600). Empty: not persisted.
@@ -91,6 +92,7 @@ type Server struct {
 	injecting   chan struct{} // MaxInjecting slots
 	analytics   analyticsStats
 	analyticsUp *analyticsUpstream
+	rum         *otelRUMState
 
 	// wafInFlight/wafCapacity bound concurrent WAF inspections. Capacity defaults to 32 and is
 	// kept aligned with the plugin's advertised slot count (see wafCapacityReporter) rather than
@@ -140,6 +142,7 @@ type hostEntry struct {
 	toolbar       []byte // toolbar.json for visitors past the gate
 	toolbarPublic []byte // toolbar.json on unprotected hosts: environment kind and status only
 	analytics     *analyticsSnippet
+	otelRUM       *core.OTelRUMProfile
 	cache         bool         // responses may be cached: not protected, not asleep, not cache_off
 	storage       *storageHost // a public bucket's domain: anonymous, read-only (storage.go)
 }
@@ -190,7 +193,7 @@ func New(cfg Config) *Server {
 		cfg.HealthFailures = 3
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
-		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), wafRate: newWAFRateLimiter(cfg.Now)}
+		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now)}
 	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
@@ -331,7 +334,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			}
 			c := proto.Clone(h).(*agentpb.EdgeHost)
 			c.Protected, c.Toolbar, c.ForwardUser, c.Wake, c.CacheOff = false, false, false, false, false
-			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics = nil, nil, nil, nil
+			c.WafProfileJson, c.ScriptProfileJson, c.GeoProfileJson, c.Analytics, c.OtelRumJson = nil, nil, nil, nil, nil
 			t.hosts[host] = &hostEntry{cfg: c, pool: p, clientIP: platformIP, storage: sh, cache: sh.mode != core.StorageCacheOff}
 			continue
 		}
@@ -370,6 +373,13 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 		if a := h.GetAnalytics(); a != nil && !h.GetWake() && a.GetScriptUrl() != "" && a.GetDataApi() != "" {
 			e.analytics = &analyticsSnippet{ScriptURL: a.GetScriptUrl(), DataDomain: a.GetDataDomain(), DataAPI: a.GetDataApi()}
+		}
+		if !h.GetWake() {
+			if rp, err := decodeOTelRUM(h.GetOtelRumJson()); err != nil {
+				s.log.Warn("edge: otel RUM profile rejected; host served without browser RUM", "host", host)
+			} else {
+				e.otelRUM = rp
+			}
 		}
 		t.hosts[host] = e
 	}

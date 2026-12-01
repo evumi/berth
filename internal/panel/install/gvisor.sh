@@ -60,7 +60,7 @@ gv_install_apt() {
 	command -v apt-get >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1 || return 1
 	gv_deb_arch=$(dpkg --print-architecture 2>/dev/null) || return 1
 	case "$gv_deb_arch" in amd64 | arm64) ;; *) return 1 ;; esac
-	curl -fsSL --proto '=https' --tlsv1.2 https://gvisor.dev/archive.key -o "$TMP/gvisor.key" || return 1
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://gvisor.dev/archive.key -o "$TMP/gvisor.key" || return 1
 	gpg --batch --yes --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg "$TMP/gvisor.key" || return 1
 	printf 'deb [arch=%s signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] %s release main\n' \
 		"$gv_deb_arch" "$GV_RELEASES" >/etc/apt/sources.list.d/gvisor.list
@@ -82,8 +82,8 @@ gv_install_binary() {
 	*) return 1 ;;
 	esac
 	gv_url="$GV_RELEASES/release/latest/$gv_arch/gvisor.tar.bz2"
-	curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2" "$gv_url" || return 1
-	curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2.sha512" "$gv_url.sha512" || return 1
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2" "$gv_url" || return 1
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2.sha512" "$gv_url.sha512" || return 1
 	gv_want=$(awk 'NR == 1 { print $1 }' "$TMP/gvisor.tar.bz2.sha512")
 	gv_got=$(sha512sum "$TMP/gvisor.tar.bz2" | cut -d ' ' -f 1)
 	case "$gv_want" in '' | *[!a-f0-9]*) return 1 ;; esac

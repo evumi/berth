@@ -23,6 +23,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/deploy/memstore"
+	"github.com/evumi/berth/internal/panel/updates"
 )
 
 const testVersion = "v0.9.0-rc.1"
@@ -47,7 +48,7 @@ func newReleaseServer(t *testing.T, tag string, plugin []byte) *releaseServer {
 	rs := &releaseServer{pub: base64.StdEncoding.EncodeToString(append(append([]byte("Ed"), sk.KeyId[:]...), pub...))}
 	name := "berth-waf-linux-amd64"
 	sums := []byte(fmt.Sprintf("%s  %s\n", hexSum(plugin), name))
-	sig, err := sk.Sign(sums, minisign.SignOptions{Hashed: true, TrustedComment: "test"})
+	sig, err := sk.Sign(sums, minisign.SignOptions{Hashed: true, TrustedComment: updates.ReleaseTrustedComment(tag)})
 	if err != nil {
 		t.Fatal(err)
 	}

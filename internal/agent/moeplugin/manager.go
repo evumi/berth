@@ -293,13 +293,15 @@ func (m *Manager) start(d *agentpb.SetMoePlugin) error {
 		ln.Close()
 		return err
 	}
-	cmd, err := isolatedCommand(root, f, d)
+	cmd, cgroupCleanup, err := isolatedCommand(root, f, d)
 	if err != nil {
+		cgroupCleanup()
 		f.Close()
 		ln.Close()
 		return err
 	}
 	err = cmd.Start()
+	cgroupCleanup()
 	f.Close()
 	if err != nil {
 		ln.Close()

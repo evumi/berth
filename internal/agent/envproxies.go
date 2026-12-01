@@ -22,7 +22,7 @@ const NotRootExternal = "the agent does not run as root, so it cannot program ip
 // without it the proxies still run and the node reports the missing isolation (Hello,
 // Heartbeat) instead of failing. The agent forwarder (forwarder.go) needs root too; without it
 // every environment stays on HAProxy envproxies.
-func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), error) {
+func newEnvProxies(ctx context.Context, cfg Config, otelGRPCPort int) (*eastwest.Manager, func(), error) {
 	cli, err := cfg.Engine.NewClient()
 	if err != nil {
 		return nil, nil, fmt.Errorf("docker client: %w", err)
@@ -49,6 +49,9 @@ func newEnvProxies(ctx context.Context, cfg Config) (*eastwest.Manager, func(), 
 			if cfg.KVReadPort > 0 {
 				ecfg.KVReadPort = cfg.KVReadPort // and the KV read endpoint
 			}
+		}
+		if otelGRPCPort > 0 {
+			ecfg.OtelGRPCPort = otelGRPCPort // and its OTLP/gRPC bridge listener
 		}
 	}
 	if os.Geteuid() == 0 {

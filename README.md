@@ -4,18 +4,18 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A lightweight, self-hosted PaaS. Deploy GitHub repositories, Docker images, Compose apps, and Workers to your own Linux servers, with one place to manage releases, domains, HTTPS, PR previews, databases, and multiple nodes.
+A lightweight, self-hosted PaaS. Deploy GitHub, GitLab, and Gitea repositories, Docker images, Compose apps, and Workers to your own Linux servers, with one place to manage releases, domains, HTTPS, PR previews, databases, OpenTelemetry, and multiple nodes.
 
 **Start with the [deployment guide](docs/DEPLOYMENT.md).** It covers single-server installation, wildcard previews, public node domains, agent connection domains, multi-node networking, CLI operations, verification, and troubleshooting. You can also give it to an AI operator to follow step by step. Features below describe the current source; when installing a published release, check that version's capabilities and `--help` output.
 
 ## Architecture
 
 - **`berth-panel`**: a Go control plane with an embedded TanStack Start UI and SQLite. Owns the API, scheduling, certificates, deployment orchestration, and node connections.
-- **`berth-agent`**: one per node. Connects over mTLS and manages local Docker, BuildKit, health checks, logs, and resource collection.
+- **`berth-agent`**: one per node. Connects over mTLS and manages the local container engine (Docker by default, or opt-in rootful Podman 6.0+ on worker and ingress nodes), BuildKit, health checks, logs, and resource collection.
 - **Traefik**: HTTP ingress. Agents apply routes; the control plane manages HTTPS certificates through lego.
 - **Headscale + Tailscale**: an optional private network across nodes. The installer does not provision Headscale. A single server does not need it; multiple nodes can also use a connected private LAN.
 - **`berth` CLI**: a standalone client with browser PKCE or device-code authorization and JSON output for terminal workflows and AI automation.
-- **Optional components**: `berth-waf` provides Coraza/CRS; `berth-moe` runs isolated JavaScript extensions. The WAF plugin is bundled in the release archive (`plugins/`) and the panel stages it from there, falling back to the signed release download; both are enabled through configuration. Application containers do not each need a plugin installation.
+- **Optional plugins (`/o/$org/plugins`)**: `berth-waf` (Coraza/CRS firewall), `berth-moe` (isolated MoeJS JavaScript extensions), `geoplugin` (DB-IP geographic routing), and `berth-otel` (isolated OpenTelemetry collector/aggregator). Executable plugins ship as separately signed release binaries isolated via `CLONE_NEWNET`, `chroot`, and cgroup v2 (`pluginhost`) and are off by default; `berth-waf` is also bundled in the release archive (`plugins/`) and staged from there first, falling back to the signed release download. Application containers do not each need a plugin installation.
 
 Memory usage depends on service count, build concurrency, platform capabilities, and optional components. The control-plane process's memory usage is not a capacity budget for the whole node.
 
@@ -23,18 +23,18 @@ Memory usage depends on service count, build concurrency, platform capabilities,
 
 | Capability | Current behavior |
 |---|---|
-| Application deployment | GitHub, Docker images, Compose, and built-in or remote templates. Uses a Dockerfile when available, otherwise Railpack |
-| Releases and rollbacks | Blue-green, rolling, and canary strategies; traffic switches after health checks. Stateful services stop before restarting by default, so uninterrupted releases are not guaranteed for every service |
+| Application deployment | GitHub, GitLab, Gitea, Docker images, Compose, and built-in or remote templates; `http`, `grpc`, and `background` service kinds. Uses a Dockerfile when available, otherwise Railpack |
+| Releases and scaling | Blue-green, rolling, and canary strategies; in-place scaling and CPU/memory/QPS autoscaling; production freeze windows and release approvals; service pause/resume. Stateful services stop before restarting by default |
 | PR / manual previews | Separate environments and domains, isolated variables, access protection, and share links. Fork PRs require member approval; production variables are not inherited by default |
 | Preview reclamation | By default, containers and environment-local data are reclaimed after 24 hours without successful access, while configuration is retained. Shared preview capability data has a separate lifetime; never use a preview as the only copy of important data |
-| HTTPS | Separate management for platform-generated and organization-owned domains; Cloudflare, Alibaba Cloud DNS, Tencent Cloud DNSPod, and Baidu Cloud DNS; wildcards, automatic renewal, certificate reuse, and global records |
-| Databases | Postgres, MySQL, Redis, MongoDB, and libSQL; service linking, secret injection, administration, and backups. External access and TLS depend on the engine. Replicated databases take a preferred primary region, read URLs (`POSTGRES_READ_URL`, `MYSQL_READ_URL`, `REDIS_READ_URL`) that read from a nearby replica, and optional multi-ingress external access. Node offline and region moves work for every engine, single-copy databases by replication. Redis, libSQL and MongoDB fail over by themselves; PostgreSQL and MySQL need an owner's forced promotion, and a returning old primary is fenced. See [Recovery](docs/RECOVERY.md) |
+| HTTPS and DNS | Separate management for platform-generated and organization-owned domains; Cloudflare, Alibaba Cloud DNS, Tencent Cloud DNSPod, Baidu Cloud DNS, AWS Route 53, DigitalOcean, and Hetzner; wildcards, automatic DNS records, automatic renewal, certificate reuse, global records, and provider switching |
+| Databases | Postgres, MySQL, Redis, MongoDB, and libSQL; service linking, secret injection, workbench, dump imports, scheduled backups, and replication. External access and TLS depend on the engine. Replicated databases take a preferred primary region, read URLs (`POSTGRES_READ_URL`, `MYSQL_READ_URL`, `REDIS_READ_URL`) that read from a nearby replica, and optional multi-ingress external access. Node offline and region moves work for every engine, single-copy databases by replication. Redis, libSQL and MongoDB fail over by themselves; PostgreSQL and MySQL need an owner's forced promotion, and a returning old primary is fenced. See [Recovery](docs/RECOVERY.md) |
 | Workers | Edit TypeScript and full-stack projects in the browser; npm dependencies, file-based routing, debugging, previews, and promotion of the same image. Optional SQLite/libSQL document database |
-| Platform capabilities | Config, KV, Cron, Queues (with delayed messages), Alarms, and S3 object storage, enabled per project with separate production and shared preview scopes. KV and queues can run as one cell per region. Object storage runs on VaultS3 as one node, with standby and read-standby nodes, or as a 3 or 5 member cluster (migrated in from single-node storage, with a 7-day archive and rollback); public buckets can serve through the ingress edge cache on their own domains. JS / Go SDKs and a Cloudflare Queues-compatible REST API. See [Platform services](docs/PLATFORM-SERVICES.md) |
-| Monitoring | Runtime and build logs, CPU/memory/network metrics. Services with public HTTP ingress show QPS, request counts, 5xx ratios, and status-code distributions in the monitoring tab, with 7 days of history |
-| Multiple nodes | Ingress, runtime, and build roles; scheduling, resource views, draining, and migration during node retirement. Worker and ingress nodes run Docker or Podman. An optional private registry distributes build images across nodes |
-| Security and extensions | Organization isolation, variables hidden by default, log redaction, gVisor, auditing, two-factor sign-in (TOTP with recovery codes, admin reset), optional WAF with custom rules, presets, rate limits and a platform log tab, and JavaScript extensions for request rules, deployment policies, notification templates, and inbound webhooks |
-| Operations and recovery | Notifications, quotas, node cleanup, signed R2 updates, encrypted control-plane backups, recovery verification, and planned migrations |
+| Platform capabilities | Config, KV, Cron, Queues (with delayed messages), Alarms, S3 object storage, D2, Analytics, and OpenTelemetry (`otel`), enabled per project with separate production and shared preview scopes. KV and queues can run as one cell per region. Object storage runs on VaultS3 as one node, with standby and read-standby nodes, or as a 3 or 5 member cluster (migrated in from single-node storage, with a 7-day archive and rollback); public buckets can serve through the ingress edge cache on their own domains. JS / Go SDKs and a Cloudflare Queues-compatible REST API. See [Platform services](docs/PLATFORM-SERVICES.md) |
+| Monitoring and OTel | Runtime and build logs, CPU/memory/network metrics; public HTTP ingress QPS, request counts, 5xx ratios, and status-code distributions (7 days of history); alerts and uptime monitors; plus optional `berth-otel` (built-in per-org RED/traces/service map with 90d/100 MB FIFO storage, browser RUM, optional OTLP export, and one-click `otel-lgtm`, `jaeger`, and `victoriatraces` templates) |
+| Multiple nodes | Docker (default) or opt-in rootful Podman 6.0+ on worker/ingress nodes; ingress, runtime, and build roles; scheduling, resource views, deployment regions, draining, volume migration, and migration during node retirement. An optional private registry distributes build images across nodes |
+| Security and plugins | Organization isolation, variables hidden by default (org- and env-scoped), log redaction, gVisor (`runsc`), auditing, two-factor sign-in (TOTP with recovery codes, admin reset), optional WAF (`berth-waf`) with custom rules, presets, rate limits and a platform log tab, MoeJS JavaScript extensions (`berth-moe`) for request rules, deployment policies, notification templates, and inbound webhooks, GeoIP routing (`geoplugin`), and `berth-otel` |
+| Operations and recovery | Notifications (Webhook, Slack, Telegram, Honk), quotas, node storage breakdown and safe cleanup, portable org export/import, signed R2 updates, encrypted control-plane backups, recovery verification, and planned migrations |
 
 [Optional geographic routing](docs/GEO-ROUTING.md), with optional city-level client location headers (off by default; the country header never depends on them)
 
@@ -143,7 +143,7 @@ pnpm e2e:real
 | [DNS-PROVIDERS-AND-DB-TLS](docs/DNS-PROVIDERS-AND-DB-TLS.md) | Platform certificates and DNS for external database access |
 | [ARCHITECTURE](docs/ARCHITECTURE.md), [API](docs/API.md) | Current architecture and API contracts |
 | [WORKERS](docs/WORKERS.md), [PLATFORM-SERVICES](docs/PLATFORM-SERVICES.md) | Workers and project platform capabilities |
-| [WAF](docs/WAF.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF and GitHub Actions builds |
+| [WAF](docs/WAF.md), [OTEL](docs/OTEL.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF, Service OpenTelemetry (`berth-otel`), and GitHub Actions builds |
 | [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, lost database nodes, and control-plane migration |
 | [UNINSTALL](docs/UNINSTALL.md) / [中文](docs/UNINSTALL.zh-CN.md) | Removing nodes and the control node, keep-data vs purge, verification |
 | [Real-host test report](docs/REAL-HOST-TEST-2026-11.md) / [中文](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | Multi-node Docker + Podman tests on real hosts behind v0.2.0 and v0.2.1: results, defects found, known limits |
@@ -153,7 +153,7 @@ pnpm e2e:real
 
 ```text
 cmd/berth-panel, cmd/berth-agent   Control-plane and node entry points
-cmd/berth-waf, cmd/berth-moe       Optional WAF / JavaScript runtime
+cmd/berth-waf, cmd/berth-moe, cmd/berth-otel  Optional WAF, JavaScript, and OTel plugins
 cli/                             Standalone CLI
 internal/core                    Shared types
 internal/panel                   API, storage, deployment, routing, certificates, scheduling, capabilities

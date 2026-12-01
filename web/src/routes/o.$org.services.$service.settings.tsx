@@ -2,6 +2,7 @@ import { ServiceReplicas } from '@/components/autoscale'
 import { ServiceGeoSettings } from '@/components/geo-settings'
 import { ServiceEdgeCacheSettings } from '@/components/edge-cache-settings'
 import { ServiceAnalyticsSettings } from '@/components/analytics-collection'
+import { ServiceOTelSettings } from '@/components/otel-service-settings'
 import { BuildSettings } from '@/components/build-settings'
 import { useWorkerText } from '@/components/worker/text'
 import * as React from 'react'
@@ -15,6 +16,7 @@ import type { DuckDB, DuckDBStorage, DuckDBWriter, Service, Strategy } from '@/l
 import { cn } from '@/lib/utils'
 import { fieldError, RE } from '@/lib/form'
 import { isD2Database, isReplicableDatabase } from '@/lib/database-cluster'
+import { isOtelConfigurableService } from '@/lib/otel'
 import { commandPatch } from '@/lib/command'
 import { useT } from '@/i18n'
 import { useGitText } from '@/i18n/git'
@@ -130,7 +132,15 @@ function SettingsTab() {
   const navigate = useNavigate()
   const search = Route.useSearch()
   const envSearch = search.env ? { env: search.env } : {}
-  const tabs: ServiceSettingsTab[] = canWrite ? ['general', 'deploy', 'networking', 'resources', 'danger'] : ['general', 'deploy', 'networking', 'resources']
+  const showOtel = !!me.otel_plugin_enabled && isOtelConfigurableService(svc)
+  const tabs: ServiceSettingsTab[] = [
+    'general',
+    'deploy',
+    'networking',
+    'resources',
+    ...(showOtel ? (['otel'] as const) : []),
+    ...(canWrite ? (['danger'] as const) : []),
+  ]
   const tab: ServiceSettingsTab = search.tab && tabs.includes(search.tab) ? search.tab : 'general'
   const [confirm, setConfirm] = React.useState('')
   // Runs once the section it belongs to is shown (focusing or reporting on a hidden field fails).
@@ -517,6 +527,12 @@ function SettingsTab() {
         <ServiceDeploymentRegions org={org} svc={svc} env={env} canWrite={canWrite} />
         {me.platform_admin && (svc.volumes?.length ?? 0) > 0 && <ServiceNodeMigration org={org} svc={svc} env={env} />}
       </ServiceSettingsPanel>
+
+      {showOtel && (
+        <ServiceSettingsPanel tab="otel" current={tab}>
+          <ServiceOTelSettings org={org} svc={svc} env={env} canWrite={canWrite} />
+        </ServiceSettingsPanel>
+      )}
 
       {canWrite && (
         <ServiceSettingsPanel tab="danger" current={tab}>

@@ -41,6 +41,12 @@ type ingressSetup struct {
 	trustPending  []string
 	trustDebounce time.Duration // default trustDebounceDefault; a field so tests can shorten it
 
+	// OTLP edge-tracing restart (traefiktrust.go): debounced and serialized through mu.
+	tracingTimer   *time.Timer
+	tracingPending string
+	tracingApplied string
+	tracingSet     bool
+
 	// h3 is whether the Traefik container serves HTTP/3 (EdgeStatus.http3): set from the
 	// arguments this agent started it with, else read from the container at Hello
 	// (refreshHTTP3). nil: not known yet (no container, or Docker did not answer).
@@ -224,9 +230,10 @@ func (p *ingressSetup) configureLocked(ctx context.Context, public, commit bool)
 	}
 	args := traefikArgs(mode, listen, api, metrics, dir)
 	// An earlier route push (or a second promotion attempt) may already have a trusted-proxies
-	// file; a fresh Traefik gets no chance to carry them forward from a running container
-	// (traefiktrust.go only rewrites an existing one), so bake them in at creation too.
+	// or OTLP tracing endpoint file; a fresh Traefik gets no chance to carry them forward from
+	// a running container (traefiktrust.go only rewrites an existing one), so bake them in at creation too.
 	args = traefikTrustArgs(args, readTrustedProxiesFile(p.cfg.DataDir))
+	args = traefikTracingArgs(args, readTracingEndpointFile(p.cfg.DataDir))
 	var entrypoint []string
 	restartPolicy := container.RestartPolicy{Name: "unless-stopped"}
 	if mode == "probe" {
@@ -371,6 +378,12 @@ func (p *ingressSetup) close() {
 	p.closed = true
 	if p.lease != nil {
 		p.lease.Stop()
+	}
+	if p.trustTimer != nil {
+		p.trustTimer.Stop()
+	}
+	if p.tracingTimer != nil {
+		p.tracingTimer.Stop()
 	}
 	if ingressPrepared(p.cfg.DataDir) && !p.committed() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

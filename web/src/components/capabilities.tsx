@@ -3,7 +3,7 @@ import { ValkeyDeploymentRegions } from './deployment-regions'
 import { KvStorageSection } from './kv-regions'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlarmClock, CalendarClock, Check, ChartColumn, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
+import { Activity, AlarmClock, CalendarClock, Check, ChartColumn, Database, HardDrive, KeyRound, ListOrdered, Settings2, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk, valkeyBusy } from '@/lib/queries'
 import { VALKEY_CAPABILITIES, type CapabilityName, type ProjectCapabilities, type ValkeyStatus } from '@/lib/types'
@@ -12,7 +12,8 @@ import { isRegional } from '@/lib/valkey-cells'
 import { cn, fmtBytes, fmtMem } from '@/lib/utils'
 import { storageApi, storageKey, type StorageReadStatus, type StorageStandbyStatus, type StorageView } from '@/lib/storage'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
-import { toastError } from './shell'
+import { useOTelText } from '@/i18n/otel'
+import { toastError, useMe } from './shell'
 import { Dot, ErrorState, Mono, Segmented } from './common'
 import { Badge } from './ui/badge'
 import { Button } from './ui/button'
@@ -30,11 +31,12 @@ export const CAPABILITY_ICONS: Record<CapabilityName, LucideIcon> = {
   alarms: AlarmClock,
   d2: Database,
   analytics: ChartColumn,
+  otel: Activity,
 }
-const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage', 'd2', 'analytics']
+const ORDER: CapabilityName[] = ['cron', 'kv', 'queues', 'alarms', 'storage', 'd2', 'analytics', 'otel']
 
 /** The capability a tab's "turn on" button enables. */
-const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage', d2: 'd2', analytics: 'analytics' }
+const TAB_CAPABILITY: Record<CapabilityTab, CapabilityName> = { cron: 'cron', kv: 'kv', queues: 'queues', storage: 'storage', d2: 'd2', analytics: 'analytics', otel: 'otel' }
 
 /**
  * Flips one capability. Turning off the last Valkey-backed one first asks for the project name
@@ -464,6 +466,8 @@ function StorageStandbys({ org, project, isOwner }: { org: string; project: stri
 /** Project settings → Capabilities: one switch per capability, and the Valkey they share. */
 export function CapabilitiesSettings({ org, project, projectName, canWrite, isOwner = false }: { org: string; project: string; projectName: string; canWrite: boolean; isOwner?: boolean }) {
   const t = useT()
+  const ot = useOTelText()
+  const me = useMe()
   const caps = useQuery(q.capabilities(org, project))
   const { toggle, dialog, pending } = useCapabilityToggle(org, project, projectName)
   if (caps.isError) return <ErrorState error={caps.error} onRetry={() => caps.refetch()} />
@@ -485,6 +489,7 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
             const Icon = CAPABILITY_ICONS[name]
             const on = !!c?.[name]?.enabled
             const valkey = VALKEY_CAPABILITIES.includes(name)
+            const otelPluginOff = name === 'otel' && !me.otel_plugin_enabled
             return (
               <li key={name} className="flex items-start gap-3 py-3.5 first:pt-0">
                 <span className="mt-0.5 grid size-8 shrink-0 place-items-center rounded-[10px] border border-border-light bg-surface text-subtitle shadow-xs [&_svg]:size-4">
@@ -505,12 +510,29 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
                     {valkey && <span className="font-desc text-xs text-helper">{t.caps.usesValkey}</span>}
                   </div>
                   <p className="mt-0.5 text-pretty font-desc text-sm text-description">{t.caps.desc[name]}</p>
+                  {otelPluginOff && (
+                    <p className="mt-1 flex flex-wrap items-center gap-x-2 font-desc text-xs text-warning-fg">
+                      <span>{ot.capability.pluginDisabledHint}</span>
+                      {me.platform_admin ? (
+                        <Link
+                          to="/o/$org/plugins"
+                          params={{ org }}
+                          search={{ plugin: 'otel' }}
+                          className="font-medium underline underline-offset-2 hover:opacity-80"
+                        >
+                          {ot.capability.openPlugin}
+                        </Link>
+                      ) : (
+                        <span className="text-description">{ot.capability.adminNeeded}</span>
+                      )}
+                    </p>
+                  )}
                 </div>
                 {name === 'storage' || name === 'd2' ? <Button variant="outline" size="sm" asChild><Link id={`cap-${name}`} to={name === 'storage' ? '/o/$org/projects/$project/storage' : '/o/$org/projects/$project/d2'} params={{ org, project }}>{t.nav.settings}</Link></Button> : <Switch
                   id={`cap-${name}`}
                   aria-label={t.caps.names[name]}
                   checked={on}
-                  disabled={!canWrite || !c || pending === name || (valkey && busy)}
+                  disabled={!canWrite || !c || pending === name || (valkey && busy) || (otelPluginOff && !on)}
                   onCheckedChange={(v) => toggle(name, v)}
                   className="mt-1.5 shrink-0"
                 />}
@@ -534,9 +556,12 @@ export function CapabilitiesSettings({ org, project, projectName, canWrite, isOw
  */
 export function CapabilityEmpty({ org, project, projectName, tab, canWrite }: { org: string; project: string; projectName: string; tab: CapabilityTab; canWrite: boolean }) {
   const t = useT()
+  const ot = useOTelText()
+  const me = useMe()
   const copy = t.capPage[tab]
   const Icon = CAPABILITY_ICONS[TAB_CAPABILITY[tab]]
   const { toggle, pending } = useCapabilityToggle(org, project, projectName)
+  const otelPluginOff = tab === 'otel' && !me.otel_plugin_enabled
   return (
     <section
       aria-labelledby="cap-empty-title"
@@ -566,9 +591,31 @@ export function CapabilityEmpty({ org, project, projectName, tab, canWrite }: { 
             </li>
           ))}
         </ul>
+        {otelPluginOff && (
+          <p className="mt-5 flex flex-wrap items-center justify-center gap-x-2 font-desc text-sm text-warning-fg">
+            <span>{ot.capability.pluginDisabledHint}</span>
+            {me.platform_admin ? (
+              <Link
+                to="/o/$org/plugins"
+                params={{ org }}
+                search={{ plugin: 'otel' }}
+                className="font-medium underline underline-offset-2 hover:opacity-80"
+              >
+                {ot.capability.openPlugin}
+              </Link>
+            ) : (
+              <span className="text-description">{ot.capability.adminNeeded}</span>
+            )}
+          </p>
+        )}
         <div className="mt-7 flex flex-wrap items-center justify-center gap-2">
           {canWrite && (
-            <Button variant="primary" loading={pending === TAB_CAPABILITY[tab]} onClick={() => toggle(TAB_CAPABILITY[tab], true)}>
+            <Button
+              variant="primary"
+              disabled={otelPluginOff}
+              loading={pending === TAB_CAPABILITY[tab]}
+              onClick={() => toggle(TAB_CAPABILITY[tab], true)}
+            >
               {copy.enable}
             </Button>
           )}

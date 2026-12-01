@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -44,7 +45,9 @@ type Config struct {
 	PanelURL            string
 	Audience            string
 	AllowedReusableRefs []string
-	Now                 func() time.Time
+	// ClientIP resolves the caller address for callback rate limiting (nil: r.RemoteAddr).
+	ClientIP func(*http.Request) string
+	Now      func() time.Time
 	// Wake asks the orchestrator to reconcile persisted state. It must not block.
 	Wake         func()
 	PollInterval time.Duration

@@ -68,3 +68,14 @@ export function generatedHostname(svcSlug: string, envName: string, orgSlug: str
 export function sleep(ms: number) {
   return new Promise((r) => setTimeout(r, ms))
 }
+
+/** Accepts only http(s) URLs so dynamic links/redirects cannot invoke javascript: or data: URIs. */
+export function safeHttpUrl(raw: string | undefined | null): string | undefined {
+  if (!raw) return undefined
+  try {
+    const u = new URL(raw)
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.href : undefined
+  } catch {
+    return undefined
+  }
+}

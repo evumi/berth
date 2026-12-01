@@ -7,7 +7,7 @@ import { Callout } from '@/components/ui/feedback'
 import { useGeoText } from '@/i18n/geo'
 import { useAccountText } from '@/i18n/accounts'
 
-const PLUGINS = ['waf', 'scripts', 'geo'] as const
+const PLUGINS = ['waf', 'scripts', 'geo', 'otel'] as const
 type Plugin = (typeof PLUGINS)[number]
 export const Route = createFileRoute('/o/$org/plugins')({
   validateSearch: (s: Record<string, unknown>): { plugin: Plugin } => ({

@@ -405,20 +405,25 @@ func (s *orgStore) UpdateEnvironmentStatus(ctx context.Context, id string, from,
 
 // ---- services ----
 
-const serviceCols = `id, org_id, project_id, slug, name, source, port, public, replicas, strategy, canary_percent, health, resources,
-	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale`
+const serviceCols = `id, org_id, project_id, slug, name, source, port, extra_ports, public, replicas, strategy, canary_percent, health, resources,
+	drain_seconds, stop_grace_seconds, command, stateful, volumes, created_at, volume_overlap, created_database_kind, platform, owner_service_id, duckdb, build, production_deploy, dns_label, integration, instance_addressing, deployment_regions, kind, autoscale, otel`
 
 // serviceSelect adds the tombstone and the pause mark, which INSERT and UPDATE never write.
 const serviceSelect = serviceCols + `, deleting_at, paused_at`
 
 func scanService(s scanner) (*core.Service, error) {
 	var v core.Service
-	var src, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale string
+	var src, extraPorts, health, res, cmd, vols, duck, strategy, build, regions, kind, autoscale, otel string
 	var public, stateful, overlap, addressing int
 	var created, deleting, paused int64
-	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &public, &v.Replicas, &strategy, &v.Canary,
-		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &deleting, &paused); err != nil {
+	if err := s.Scan(&v.ID, &v.OrgID, &v.ProjectID, &v.Slug, &v.Name, &src, &v.Port, &extraPorts, &public, &v.Replicas, &strategy, &v.Canary,
+		&health, &res, &v.DrainSecs, &v.StopGrace, &cmd, &stateful, &vols, &created, &overlap, &v.CreatedDatabaseKind, &v.Platform, &v.OwnerServiceID, &duck, &build, &v.ProductionDeploy, &v.DNSLabel, &v.Integration, &addressing, &regions, &kind, &autoscale, &otel, &deleting, &paused); err != nil {
 		return nil, err
+	}
+	if extraPorts != "" {
+		if err := json.Unmarshal([]byte(extraPorts), &v.ExtraPorts); err != nil {
+			return nil, fmt.Errorf("service %s: decode extra_ports: %w", v.ID, err)
+		}
 	}
 	v.Deleting = deleting != 0
 	v.Paused, v.PausedAt = paused != 0, fromTS(paused)
@@ -441,6 +446,11 @@ func scanService(s scanner) (*core.Service, error) {
 	if autoscale != "" {
 		if err := json.Unmarshal([]byte(autoscale), &v.Autoscale); err != nil {
 			return nil, fmt.Errorf("service %s: decode autoscale: %w", v.ID, err)
+		}
+	}
+	if otel != "" {
+		if err := json.Unmarshal([]byte(otel), &v.OTel); err != nil {
+			return nil, fmt.Errorf("service %s: decode otel: %w", v.ID, err)
 		}
 	}
 	for _, j := range []struct {
@@ -543,10 +553,10 @@ func (s *orgStore) CreateService(ctx context.Context, v *core.Service) error {
 			var res sql.Result
 			// A unique violation (slug) is handled below; the savepoint keeps PostgreSQL's transaction usable.
 			err := t.d.savepoint(ctx, func() (e error) {
-				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
-					v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+				res, e = t.d.q.ExecContext(ctx, `INSERT INTO services(`+serviceCols+`, github_repo_id, git_connection_id, git_repo_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dns_label) WHERE dns_label <> '' DO NOTHING`,
+					v.ID, s.org, v.ProjectID, v.Slug, v.Name, jsonCol(v.Source), v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 					jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
+					ts(v.CreatedAt), b2i(v.VolumeOverlap), v.CreatedDatabaseKind, v.Platform, v.OwnerServiceID, jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.DNSLabel, v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID)
 				return e
 			})
 			if err == nil {
@@ -598,12 +608,12 @@ func (s *orgStore) Services(ctx context.Context, projectID string) ([]core.Servi
 
 // UpdateService updates everything except id, org, project and creation time.
 func (s *orgStore) UpdateService(ctx context.Context, v *core.Service) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, git_connection_id = ?, git_repo_id = ?, port = ?, public = ?, replicas = ?,
+	res, err := s.d.q.ExecContext(ctx, `UPDATE services SET slug = ?, name = ?, source = ?, github_repo_id = ?, git_connection_id = ?, git_repo_id = ?, port = ?, extra_ports = ?, public = ?, replicas = ?,
 		strategy = ?, canary_percent = ?, health = ?, resources = ?, drain_seconds = ?, stop_grace_seconds = ?, command = ?, stateful = ?, volumes = ?,
-		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ? WHERE org_id = ? AND id = ?`,
-		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID, v.Port, b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
+		volume_overlap = ?, duckdb = ?, build = ?, production_deploy = ?, integration = ?, instance_addressing = ?, deployment_regions = ?, kind = ?, autoscale = ?, otel = ? WHERE org_id = ? AND id = ?`,
+		v.Slug, v.Name, jsonCol(v.Source), v.Source.GitHubRepoID, v.Source.GitConnectionID, v.Source.GitRepoID, v.Port, extraPortsCol(v.ExtraPorts), b2i(v.Public), v.Replicas, v.Strategy, v.Canary,
 		jsonCol(v.Health), jsonCol(v.Resources), v.DrainSecs, v.StopGrace, jsonCol(v.Command), b2i(v.Stateful), jsonCol(v.Volumes),
-		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), s.org, v.ID)
+		b2i(v.VolumeOverlap), jsonCol(v.DuckDB), buildCol(v.Build), productionDeploy(v.ProductionDeploy), v.Integration, b2i(v.InstanceAddressing), regionsCol(v.DeploymentRegions), serviceKind(v.Kind), autoscaleCol(v.Autoscale), otelCol(v.OTel), s.org, v.ID)
 	return affected(res, err, "service")
 }
 

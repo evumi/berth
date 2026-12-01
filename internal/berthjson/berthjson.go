@@ -72,8 +72,9 @@ type Cron struct {
 // Config is what a deployment declares. It is stored with the deployment and applied when the
 // deployment goes live.
 type Config struct {
-	WAF          *core.WAFRepo `json:"waf,omitempty"`
-	Capabilities []string      `json:"capabilities,omitempty"`
+	WAF          *core.WAFRepo    `json:"waf,omitempty"`
+	OTel         *core.ServiceOTel `json:"otel,omitempty"`
+	Capabilities []string         `json:"capabilities,omitempty"`
 	Queues       []Queue       `json:"queues,omitempty"`
 	Buckets      []Bucket      `json:"buckets,omitempty"`
 	Source       string        `json:"source"` // berth.json | vercel.json | "" (no file)
@@ -245,6 +246,22 @@ func ParseBerth(b []byte) (*Config, error) {
 			return nil, ferr("waf", "invalid configuration")
 		}
 		c.WAF = &w
+	}
+	if raw, ok := top["otel"]; ok && !isNull(raw) {
+		var o core.ServiceOTel
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&o); err != nil {
+			return nil, ferr("otel", "%s", jsonErr(err))
+		}
+		if o.SamplingScript != "" || o.AlertScript != "" || o.ErrorGroupScript != "" {
+			return nil, ferr("otel", "hook scripts must be configured in Berth settings, not berth.json")
+		}
+		norm, err := core.NormalizeServiceOTel(&o)
+		if err != nil {
+			return nil, ferr("otel", "%s", err.Error())
+		}
+		c.OTel = norm
 	}
 	if err := parseResources(top, c); err != nil {
 		return nil, err

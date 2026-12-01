@@ -293,3 +293,100 @@ func TestSlugify(t *testing.T) {
 		}
 	}
 }
+
+func TestComposeOTelExtension(t *testing.T) {
+	doc := `
+services:
+  api:
+    image: nginx:1.27
+    ports: ["8080"]
+    x-berth-otel:
+      mode: on
+      service_name: checkout-api
+      protocol: grpc
+      traces_sampler_ratio: 0.5
+      slow_threshold_ms: 350
+      signals: [traces, metrics]
+      browser_rum: true
+      browser_allowed_origins:
+        - https://app.example.com
+`
+	p := parse(t, doc, Options{})
+	api := find(p, "api")
+	if api == nil || api.Service.OTel == nil {
+		t.Fatalf("expected OTel config on api, got %+v", api)
+	}
+	o := api.Service.OTel
+	if o.Mode != "on" || o.ServiceName != "checkout-api" || o.Protocol != "grpc" || o.SlowThresholdMS != 350 || !o.BrowserRUM || len(o.BrowserAllowedOrigins) != 1 || o.BrowserAllowedOrigins[0] != "https://app.example.com" {
+		t.Fatalf("unexpected parsed x-berth-otel: %+v", o)
+	}
+	if len(p.Warnings) != 0 {
+		t.Fatalf("x-berth-otel should not emit unsupported key warnings: %+v", p.Warnings)
+	}
+
+	// Hook scripts, unknown keys, and wildcard browser origins are rejected.
+	for name, bad := range map[string]string{
+		"script":   "services:\n  a:\n    image: a:1\n    x-berth-otel:\n      mode: on\n      sampling_script: 'export default () => ({})'\n",
+		"unknown":  "services:\n  a:\n    image: a:1\n    x-berth-otel:\n      mode: on\n      bogus: true\n",
+		"wildcard": "services:\n  a:\n    image: a:1\n    x-berth-otel:\n      browser_rum: true\n      browser_allowed_origins: ['https://*.example.com']\n",
+	} {
+		if _, err := Parse(context.Background(), []byte(bad), Options{}); err == nil {
+			t.Errorf("%s: expected error, got nil", name)
+		}
+	}
+}
+
+func TestComposeExposeExtraPorts(t *testing.T) {
+	doc := `
+services:
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.11.4
+    ports: ["3000"]
+    expose: ["4318", "4317", "3000", "4317/tcp"]
+  victoriatraces:
+    image: victoriametrics/victoria-traces:v0.13.0
+    ports: ["10428"]
+    expose: ["4317"]
+  jaeger:
+    image: jaegertracing/jaeger:2.6.0
+    ports: ["16686"]
+    expose: ["4317", "4318"]
+  many:
+    image: example/app:1
+    ports: ["8080"]
+    expose: ["9002", "9001", "9003", "9004", "9005", "9006/udp"]
+  expose-only:
+    image: example/internal:1
+    expose: ["4000", "4318", "4317"]
+`
+	p := parse(t, doc, Options{})
+	check := func(name string, wantPort int, wantExtra []int) {
+		t.Helper()
+		s := find(p, name)
+		if s == nil {
+			t.Fatalf("service %s missing", name)
+		}
+		if s.Service.Port != wantPort {
+			t.Errorf("%s: Port = %d, want %d", name, s.Service.Port, wantPort)
+		}
+		if len(s.Service.ExtraPorts) != len(wantExtra) {
+			t.Fatalf("%s: ExtraPorts = %v, want %v", name, s.Service.ExtraPorts, wantExtra)
+		}
+		for i := range wantExtra {
+			if s.Service.ExtraPorts[i] != wantExtra[i] {
+				t.Fatalf("%s: ExtraPorts = %v, want %v", name, s.Service.ExtraPorts, wantExtra)
+			}
+		}
+	}
+	check("otel-lgtm", 3000, []int{4317, 4318})
+	check("victoriatraces", 10428, []int{4317})
+	check("jaeger", 16686, []int{4317, 4318})
+	check("many", 8080, []int{9001, 9002, 9003, 9004})
+	check("expose-only", 4000, []int{4317, 4318})
+	if !hasWarning(p, "many", "expose") {
+		t.Fatalf("expected expose warning for >4 extra ports and UDP port: %+v", p.Warnings)
+	}
+	if hasWarning(p, "otel-lgtm", "expose") || hasWarning(p, "victoriatraces", "expose") || hasWarning(p, "jaeger", "expose") {
+		t.Fatalf("unexpected expose warning on OTel templates: %+v", p.Warnings)
+	}
+}

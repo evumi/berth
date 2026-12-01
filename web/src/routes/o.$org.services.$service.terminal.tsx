@@ -54,7 +54,8 @@ function estimateSize(el: HTMLElement | null) {
 function TerminalPanel({ org, service, env }: { org: string; service: string; env: string }) {
   const t = useT()
   const instancesQ = useQuery(q.instances(org, service, env))
-  const instances = instancesQ.data?.items ?? []
+  // Database proxy containers do not support terminal access.
+  const instances = (instancesQ.data?.items ?? []).filter((i) => i.role !== 'proxy')
   const [picked, setPicked] = React.useState('')
   const [shell, setShell] = React.useState<Shell>('')
   const instance: ServiceInstance | undefined =

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -28,6 +30,7 @@ import (
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/moeplugin"
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/otelplugin"
 	"github.com/evumi/berth/internal/agent/pitr"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/valkey"
@@ -35,6 +38,8 @@ import (
 	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
@@ -42,6 +47,16 @@ import (
 
 // outQueue is the per-session send buffer in front of the single writer goroutine.
 const outQueue = 256
+
+const defaultOtelGRPCPort = 7303
+
+var configuredOtelGRPCPort atomic.Int32
+
+func init() { configuredOtelGRPCPort.Store(defaultOtelGRPCPort) }
+
+// SetOtelGRPCPort configures the node-local OTLP/gRPC bridge gateway port (--otel-grpc-port).
+// A negative value disables the gRPC bridge listener.
+func SetOtelGRPCPort(port int) { configuredOtelGRPCPort.Store(int32(port)) }
 
 type agent struct {
 	cfg  Config
@@ -55,10 +70,12 @@ type agent struct {
 	mesh    *meshNode
 	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
 	envProxies EnvProxies
-	geo        *geoplugin.Manager
-	waf        *wafplugin.Manager
-	moe        *moeplugin.Manager
-	edge       *edgeRunner  // ingress nodes; nil otherwise
+	geo         *geoplugin.Manager
+	waf         *wafplugin.Manager
+	moe         *moeplugin.Manager
+	otel        *otelplugin.Manager
+	otelRecover func(ctx context.Context, containerID string)
+	edge        *edgeRunner  // ingress nodes; nil otherwise
 	relay      *relayRunner // ingress nodes; nil otherwise
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
 	pubIP     *publicIPWatcher
@@ -171,8 +188,12 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	var proxyLoop interface {
 		Run(ctx context.Context, every time.Duration)
 	}
+	otelPort := int(configuredOtelGRPCPort.Load())
+	if cfg.ConfigPort < 0 {
+		otelPort = -1
+	}
 	if envProxies == nil && deps.Runtime == nil {
-		m, closeFn, err := newEnvProxies(ctx, cfg)
+		m, closeFn, err := newEnvProxies(ctx, cfg, otelPort)
 		if err != nil {
 			return err
 		}
@@ -188,13 +209,35 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			hb.SetNetworkHook(r.Refresh)
 		}
 	}
+	dd := cfg.DialDeny
+	if dd == nil && deps.Runtime == nil {
+		if dd, err = NewDialDenyList(cfg); err != nil {
+			return err
+		}
+	}
+	var dialDenyFn func() ([]netguard.Rule, error)
+	if dd != nil {
+		dialDenyFn = dd.Rules
+	}
+	download := newSelfUpdater(cfg.Version, cfg.Logger, func() []byte { return []byte(ident.CAPEM) }, func() {})
+	otel := otelplugin.New(ctx, otelplugin.Config{
+		DataDir:        cfg.DataDir,
+		Version:        cfg.Version,
+		NodeID:         ident.NodeID,
+		GRPCPort:       otelPort,
+		EdgeListenAddr: otelplugin.DefaultEdgeListenAddr,
+		HTTP:           download.client,
+		DialDeny:       dialDenyFn,
+	})
+	defer otel.Close()
+
 	// Project config: served on each environment bridge's gateway (configserver.go).
 	cfgSrv := deps.Config
 	var cfgLoop interface {
 		Run(ctx context.Context, every time.Duration)
 	}
 	if cfgSrv == nil && deps.Runtime == nil && cfg.ConfigPort > 0 {
-		s, closeFn, err := newConfigServer(ctx, cfg, envProxies, ident.NodeID)
+		s, closeFn, err := newConfigServer(ctx, cfg, envProxies, ident.NodeID, otel, otelPort)
 		if err != nil {
 			return err
 		}
@@ -223,13 +266,16 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	if cfg.KVReadPort > 0 {
 		docker.ReserveHostPorts(cfg.KVReadPort) // nor the KV read endpoint's
 	}
+	if otelPort > 0 {
+		docker.ReserveHostPorts(otelPort) // nor the OTLP/gRPC bridge listener's
+	}
+	docker.ReserveHostPorts(17318) // nor the Traefik OTLP loopback listener's
 	var geo *geoplugin.Manager
 	var waf *wafplugin.Manager
 	var moe *moeplugin.Manager
 	if ident.Ingress {
 		geo = geoplugin.New(ctx, cfg.DataDir)
 		defer geo.Close()
-		download := newSelfUpdater(cfg.Version, cfg.Logger, func() []byte { return []byte(ident.CAPEM) }, func() {})
 		waf = wafplugin.New(ctx, wafplugin.Config{DataDir: cfg.DataDir, Version: cfg.Version, HTTP: download.client})
 		defer waf.Close()
 		moe = moeplugin.New(ctx, moeplugin.Config{DataDir: cfg.DataDir, Version: cfg.Version, HTTP: download.client})
@@ -238,6 +284,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	cfg.Geo = geo
 	cfg.WAF = waf
 	cfg.Moe = moe
+	cfg.OTel = otel
 	if ident.Ingress {
 		cfg.EdgeLogs = edgelog.New()
 	}
@@ -275,8 +322,10 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		geo:        geo,
 		waf:        waf,
 		moe:        moe,
+		otel:       otel,
 		relay:      relayRun,
 	}
+	otel.SetSender(a.send)
 	// The public IP for Hello and Heartbeat. Cloud metadata is asked only by the real agent
 	// (tests with a fake runtime must not depend on the host they run on).
 	a.pubIP = &publicIPWatcher{explicit: cfg.PublicIP, route: defaultRouteAddr}
@@ -296,12 +345,6 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			return err
 		}
 		r.Dial = netguard.Policy{AllowPrivate: cfg.AllowPrivateDials}
-		dd := cfg.DialDeny
-		if dd == nil && deps.Runtime == nil {
-			if dd, err = NewDialDenyList(cfg); err != nil {
-				return err
-			}
-		}
 		if dd != nil {
 			r.Dial.Deny = dd.Rules
 		}
@@ -347,12 +390,21 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		geo:        geo,
 		waf:        waf,
 		moe:        moe,
+		otel:       otel,
 	}
 	if deps.Runtime == nil {
 		if cli, err := cfg.Engine.NewClient(); err == nil {
 			defer cli.Close()
+			cs, _ := rt.(health.ContainerSecrets)
+			rebuildOtelContainers(ctx, cli, cs, otel, a.log)
+			recoverFn := func(rctx context.Context, containerID string) {
+				recoverOtelContainer(rctx, cli, cs, otel, containerID, a.log)
+			}
+			a.otelRecover = recoverFn
+			a.disp.otelRecover = recoverFn
 			if runtime.GOOS == "linux" {
 				a.disp.ingress = &ingressSetup{cfg: cfg, node: ident.NodeID, cli: cli}
+				otel.SetOnEdgeTracing(a.disp.ingress.updateTracingEndpoint)
 				if ingressPrepared(cfg.DataDir) && !a.disp.ingress.committed() {
 					if _, err := a.disp.ingress.configure(ctx, false, false); err != nil {
 						a.log.Warn("unfinished ingress could not be closed; retrying in background")
@@ -872,6 +924,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		WafRateLimit:            true,
 		EdgeStorage:             true,
 		Moe:                     true,
+		Otel:                    true,
 		Config:                  a.configStatus(),
 		S3Gateway:               a.configStatus().GetRunning(), // the S3 gateway rides on the config listeners
 		S3Keys:                  a.configStatus().GetRunning(),
@@ -1031,6 +1084,9 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())
 		}
+		if a.otel != nil && a.otel.ShouldReport() {
+			hb.OtelStatusJson, _ = json.Marshal(a.otel.Status())
+		}
 		if a.geo != nil {
 			hb.GeoStatusJson, _ = json.Marshal(geoStatusReport(a.geo))
 		}
@@ -1110,6 +1166,13 @@ func (a *agent) eventsLoop(ctx context.Context) {
 		start := time.Now()
 		err := a.rt.Events(ctx, func(ev *agentpb.ContainerEvent) {
 			a.containersChanged(ev)
+			if ev.GetAction() == "destroy" && ev.GetInstanceId() != "" && a.otel != nil {
+				a.otel.UnregisterInstance(ev.GetInstanceId())
+			} else if ev.GetAction() == "start" && a.otel != nil && a.otelRecover != nil && ev.GetContainerId() != "" {
+				if ev.GetInstanceId() == "" || !a.otel.HasInstance(ev.GetInstanceId()) {
+					a.otelRecover(ctx, ev.GetContainerId())
+				}
+			}
 			a.send(ctx, &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Event{Event: ev}})
 		})
 		if ctx.Err() != nil {
@@ -1163,4 +1226,161 @@ func (a *agent) sweepLoop(ctx context.Context) {
 			a.disp.cache.sweep()
 		}
 	}
+}
+
+// rebuildOtelContainers recovers bridge token registrations and redactors (including
+// berth.files mounted secrets) for all non-removing/non-dead containers labelled
+// berth.otel.enabled=1 so agent restarts and container crash-restarts keep valid tokens.
+func rebuildOtelContainers(ctx context.Context, cli *client.Client, cs health.ContainerSecrets, otel *otelplugin.Manager, log *slog.Logger) {
+	if cli == nil || otel == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	f := client.Filters{}.Add("label", otelplugin.LabelOtelEnabled+"=1")
+	res, err := cli.ContainerList(rctx, client.ContainerListOptions{All: true, Filters: f})
+	if err != nil || len(res.Items) == 0 {
+		return
+	}
+	snaps := make([]otelplugin.ContainerSnapshot, 0, len(res.Items))
+	for _, c := range res.Items {
+		if c.State == container.StateRemoving || c.State == container.StateDead {
+			continue
+		}
+		if snap, ok := inspectOtelContainer(rctx, cli, cs, c.ID, log); ok {
+			snaps = append(snaps, snap)
+		}
+	}
+	if n := otel.RebuildFromContainers(snaps); n > 0 && log != nil {
+		log.Info("rebuilt OTel container tokens after agent restart", "containers", n)
+	}
+}
+
+// recoverOtelContainer re-registers a single OTel-enabled container (e.g. on container
+// start events or after RecoverContainer) if it was not yet in the token store.
+func recoverOtelContainer(ctx context.Context, cli *client.Client, cs health.ContainerSecrets, otel *otelplugin.Manager, containerID string, log *slog.Logger) {
+	if cli == nil || otel == nil || containerID == "" {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	snap, ok := inspectOtelContainer(rctx, cli, cs, containerID, log)
+	if !ok {
+		return
+	}
+	if n := otel.RebuildFromContainers([]otelplugin.ContainerSnapshot{snap}); n > 0 && log != nil {
+		log.Info("recovered OTel container token", "container", containerID, "instance", snap.Labels["berth.instance"])
+	}
+}
+
+func inspectOtelContainer(ctx context.Context, cli *client.Client, cs health.ContainerSecrets, containerID string, log *slog.Logger) (otelplugin.ContainerSnapshot, bool) {
+	ins, err := cli.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
+	if err != nil || ins.Container.Config == nil {
+		return otelplugin.ContainerSnapshot{}, false
+	}
+	if ins.Container.State != nil && (ins.Container.State.Status == container.StateRemoving || ins.Container.State.Status == container.StateDead) {
+		return otelplugin.ContainerSnapshot{}, false
+	}
+	labels := ins.Container.Config.Labels
+	if labels[otelplugin.LabelOtelEnabled] != "1" {
+		return otelplugin.ContainerSnapshot{}, false
+	}
+	var extraRedact []string
+	if cs != nil {
+		vals, err := cs.ContainerSecrets(ctx, containerID)
+		if err != nil {
+			if log != nil {
+				log.Warn("skipping OTel registration: failed to read container secrets", "container", containerID, "err", err)
+			}
+			return otelplugin.ContainerSnapshot{}, false
+		}
+		extraRedact = append(extraRedact, vals...)
+	}
+	if filesLabel := labels[docker.LabelFiles]; filesLabel != "" && len(extraRedact) == 0 {
+		// Fallback when cs is nil (or skipped unmanaged test containers): read berth.files directly
+		// from the container filesystem and fail closed if any labeled secret file is unreadable.
+		fv, err := readContainerFileSecrets(ctx, cli, containerID, filesLabel)
+		if err != nil {
+			if log != nil {
+				log.Warn("skipping OTel registration: failed to read container file secrets", "container", containerID, "err", err)
+			}
+			return otelplugin.ContainerSnapshot{}, false
+		}
+		extraRedact = append(extraRedact, fv...)
+	}
+	var attached []string
+	if ins.Container.NetworkSettings != nil {
+		for name := range ins.Container.NetworkSettings.Networks {
+			attached = append(attached, name)
+		}
+	}
+	var mode string
+	if ins.Container.HostConfig != nil {
+		mode = string(ins.Container.HostConfig.NetworkMode)
+	}
+	return otelplugin.ContainerSnapshot{
+		Network:     docker.ContainerNetwork(mode, attached),
+		Labels:      labels,
+		Env:         ins.Container.Config.Env,
+		ExtraRedact: extraRedact,
+	}, true
+}
+
+// readContainerFileSecrets reads the contents of every path recorded in the container's
+// berth.files label from docker.FilesDir, mirroring docker/files.go's fail-closed redaction.
+func readContainerFileSecrets(ctx context.Context, cli *client.Client, containerID, label string) ([]string, error) {
+	if label == "" {
+		return nil, nil
+	}
+	var paths []string
+	if err := json.Unmarshal([]byte(label), &paths); err != nil {
+		return nil, fmt.Errorf("container files label: %w", err)
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	res, err := cli.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: docker.FilesDir})
+	if err != nil {
+		return nil, fmt.Errorf("read container files for redaction: %w", err)
+	}
+	defer res.Content.Close()
+
+	const maxFileBytes = 64 << 10
+	want := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		want[p] = true
+	}
+	tr := tar.NewReader(res.Content)
+	var out []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read container files: %w", err)
+		}
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		p := path.Join(path.Dir(docker.FilesDir), h.Name)
+		if !want[p] {
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(tr, maxFileBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read container file: %w", err)
+		}
+		if len(b) > maxFileBytes {
+			return nil, fmt.Errorf("container file %s larger than %d bytes", p, maxFileBytes)
+		}
+		if len(b) > 0 {
+			out = append(out, string(b))
+		}
+		delete(want, p)
+	}
+	if len(want) > 0 {
+		return nil, fmt.Errorf("container files missing from %s: %d", docker.FilesDir, len(want))
+	}
+	return out, nil
 }

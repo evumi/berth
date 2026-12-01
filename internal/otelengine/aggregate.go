@@ -1,0 +1,1092 @@
+package otelengine
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"hash/fnv"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	coltracepb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+
+	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/otelwire"
+)
+
+const (
+	maxOpsPerSvcMin     = 200
+	overflowOpName      = "__other__"
+	maxOpNameBytes      = 128
+	maxREDBuckets       = 4096
+	maxRetainedTraces   = 2048
+	maxSpansPerTrace    = 64
+	maxSpanAttrsBytes   = 4 << 10 // 4 KiB per span
+	maxSpanEventsBytes  = 2 << 10 // 2 KiB per span
+	maxErrorMsgBytes    = 256
+	defaultNormalRatio  = 0.1
+)
+
+type redKey struct {
+	orgID     string
+	serviceID string
+	envID     string
+	bucket    int64
+	operation string
+}
+
+type redSvcBucket struct {
+	orgID     string
+	serviceID string
+	envID     string
+	bucket    int64
+}
+
+type traceKey struct {
+	orgID   string
+	traceID string
+}
+
+type retainedTrace struct {
+	bundle    otelwire.TraceBundle
+	isError   bool
+	isSlow    bool
+	approxSz  int
+	updatedAt int64
+}
+
+type svcLiveness struct {
+	lastUnix     int64
+	bucketMinute int64
+	curMinCount  uint64
+	prevMinCount uint64
+}
+
+type aggregator struct {
+	now func() time.Time
+
+	mu          sync.Mutex
+	red         map[redKey]*otelwire.REDBucket
+	redOps      map[redSvcBucket]map[string]struct{}
+	redSvcCount map[redSvcBucket]int
+	traces      map[traceKey]*retainedTrace
+	svcLive     map[string]*svcLiveness
+
+	dropped atomic.Uint64
+}
+
+func newAggregator(now func() time.Time) *aggregator {
+	return &aggregator{
+		now:         now,
+		red:         map[redKey]*otelwire.REDBucket{},
+		redOps:      map[redSvcBucket]map[string]struct{}{},
+		redSvcCount: map[redSvcBucket]int{},
+		traces:      map[traceKey]*retainedTrace{},
+		svcLive:     map[string]*svcLiveness{},
+	}
+}
+
+func (a *aggregator) Dropped() uint64 {
+	return a.dropped.Load()
+}
+
+func (a *aggregator) RecordLiveness(serviceID, envID string, count uint64) {
+	if serviceID == "" || count == 0 {
+		return
+	}
+	now := a.now().Unix()
+	curMin := now / 60
+	key := serviceID + ":" + envID
+	a.mu.Lock()
+	st := a.svcLive[key]
+	if st == nil {
+		st = &svcLiveness{bucketMinute: curMin}
+		a.svcLive[key] = st
+	}
+	if curMin != st.bucketMinute {
+		if curMin == st.bucketMinute+1 {
+			st.prevMinCount = st.curMinCount
+		} else {
+			st.prevMinCount = 0
+		}
+		st.curMinCount = 0
+		st.bucketMinute = curMin
+	}
+	st.lastUnix = now
+	st.curMinCount += count
+	a.mu.Unlock()
+}
+
+func (a *aggregator) ServiceStats() map[string]core.OTelSvcNodeStats {
+	now := a.now().Unix()
+	curMin := now / 60
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.svcLive) == 0 {
+		return nil
+	}
+	out := make(map[string]core.OTelSvcNodeStats, len(a.svcLive))
+	for k, st := range a.svcLive {
+		var recent uint64
+		switch curMin - st.bucketMinute {
+		case 0:
+			recent = st.curMinCount
+		case 1:
+			recent = st.curMinCount
+		}
+		out[k] = core.OTelSvcNodeStats{
+			LastReceivedUnix: st.lastUnix,
+			ReceivedLastMin:  recent,
+		}
+	}
+	return out
+}
+
+type parsedSpan struct {
+	traceID      string
+	spanID       string
+	parentSpanID string
+	serviceName  string
+	name         string
+	kind         string
+	startNS      int64
+	endNS        int64
+	durationUS   int64
+	status       string
+	statusMsg    string
+	isError      bool
+	isEntry      bool
+	httpMethod   string
+	httpRoute    string
+	httpStatus   int
+	operation    string
+	errorType    string
+	errorMessage string
+	requestID    string
+	wire         otelwire.SpanWire
+}
+
+func (a *aggregator) IngestTraces(req *coltracepb.ExportTraceServiceRequest, id verifiedIdentity, pol otelwire.ServicePolicy, hasPol bool, lockedSvcName string) {
+	nowNS := a.now().UnixNano()
+	byTrace := map[string][]parsedSpan{}
+
+	for _, rs := range req.GetResourceSpans() {
+		svcName := lockedSvcName
+		if svcName == "" {
+			svcName = attrString(rs.GetResource().GetAttributes(), "service.name")
+		}
+		if svcName == "" {
+			svcName = id.ServiceSlug
+		}
+		for _, ss := range rs.GetScopeSpans() {
+			for _, sp := range ss.GetSpans() {
+				ps, ok := parseSpan(sp, id, svcName, nowNS)
+				if !ok {
+					continue
+				}
+				if ps.isEntry && id.InstanceID != "berth-edge" {
+					a.recordRED(id, ps)
+				}
+				byTrace[ps.traceID] = append(byTrace[ps.traceID], ps)
+			}
+		}
+	}
+
+	if len(byTrace) == 0 {
+		return
+	}
+
+	slowThresholdMS := pol.SlowThresholdMS
+	if slowThresholdMS <= 0 {
+		slowThresholdMS = core.OTelDefaultSlowMS
+	}
+	slowThresholdUS := int64(slowThresholdMS) * 1000
+	normalRatio := pol.StoreNormalRatio
+	if !hasPol {
+		normalRatio = defaultNormalRatio
+	}
+
+	for traceID, spans := range byTrace {
+		a.retainTrace(id, traceID, spans, slowThresholdUS, normalRatio)
+	}
+}
+
+func (a *aggregator) recordRED(id verifiedIdentity, ps parsedSpan) {
+	if id.OrgID == "" || id.ServiceID == "" {
+		return
+	}
+	now := a.now()
+	if ps.startNS < now.Add(-24*time.Hour).UnixNano() || ps.startNS > now.Add(5*time.Minute).UnixNano() {
+		a.dropped.Add(1)
+		return
+	}
+	bucketUnix := (ps.startNS / 1e9) / 60 * 60
+	sb := redSvcBucket{orgID: id.OrgID, serviceID: id.ServiceID, envID: id.EnvID, bucket: bucketUnix}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	ops := a.redOps[sb]
+	op := ps.operation
+	if ops != nil {
+		if _, exists := ops[op]; !exists && len(ops) >= maxOpsPerSvcMin {
+			op = overflowOpName
+		}
+	}
+
+	k := redKey{orgID: id.OrgID, serviceID: id.ServiceID, envID: id.EnvID, bucket: bucketUnix, operation: op}
+	b := a.red[k]
+	if b == nil {
+		if len(a.red) >= maxREDBuckets {
+			a.dropped.Add(1)
+			return
+		}
+		if ops == nil {
+			ops = map[string]struct{}{}
+			a.redOps[sb] = ops
+		}
+		if op != overflowOpName {
+			ops[op] = struct{}{}
+		}
+		b = &otelwire.REDBucket{
+			OrgID:         id.OrgID,
+			OrgSlug:       id.OrgSlug,
+			ServiceID:     id.ServiceID,
+			EnvironmentID: id.EnvID,
+			BucketUnix:    bucketUnix,
+			Operation:     op,
+			Hist:          make([]uint32, otelwire.NumHistBuckets),
+		}
+		a.red[k] = b
+		a.redSvcCount[sb]++
+	}
+	b.Requests++
+	if ps.isError {
+		b.Errors++
+	}
+	dur := max(int64(0), ps.durationUS)
+	b.DurationSumUS += dur
+	if dur > b.DurationMaxUS {
+		b.DurationMaxUS = dur
+	}
+	b.Hist[otelwire.HistBucketIndex(dur)]++
+}
+
+func (a *aggregator) retainTrace(id verifiedIdentity, traceID string, spans []parsedSpan, slowThresholdUS int64, normalRatio float64) {
+	if id.OrgID == "" || len(spans) == 0 {
+		return
+	}
+	var (
+		minStart = spans[0].startNS
+		maxEnd   = spans[0].endNS
+		anyError bool
+		rootIdx  = -1
+		entryIdx = -1
+		errType  string
+		errMsg   string
+		reqID    = normalizeBerthRequestID(id.RequestID)
+	)
+	for i, sp := range spans {
+		if reqID == "" && sp.requestID != "" {
+			reqID = sp.requestID
+		}
+		if sp.startNS < minStart {
+			minStart = sp.startNS
+		}
+		if sp.endNS > maxEnd {
+			maxEnd = sp.endNS
+		}
+		if sp.isError {
+			anyError = true
+			if errType == "" && sp.errorType != "" {
+				errType = sp.errorType
+			}
+			if errMsg == "" && sp.errorMessage != "" {
+				errMsg = sp.errorMessage
+			}
+		}
+		if sp.parentSpanID == "" && (rootIdx == -1 || sp.startNS < spans[rootIdx].startNS) {
+			rootIdx = i
+		}
+		if sp.isEntry && (entryIdx == -1 || sp.startNS < spans[entryIdx].startNS) {
+			entryIdx = i
+		}
+	}
+	durUS := int64(0)
+	if maxEnd > minStart {
+		durUS = (maxEnd - minStart) / 1000
+	}
+	isSlow := durUS >= slowThresholdUS
+
+	tk := traceKey{orgID: id.OrgID, traceID: traceID}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	existing := a.traces[tk]
+	if existing == nil && !anyError && !isSlow && !sampleNormalTrace(traceID, normalRatio) {
+		return
+	}
+
+	chosenRoot := 0
+	if rootIdx >= 0 {
+		chosenRoot = rootIdx
+	} else if entryIdx >= 0 {
+		chosenRoot = entryIdx
+	}
+	root := spans[chosenRoot]
+
+	if existing != nil {
+		// Merge spans into existing retained trace (deduplicating by span_id).
+		merged, addedSpans, addedErrors := mergeSpanWires(existing.bundle.Spans, spans)
+		existing.bundle.SpanCount += addedSpans
+		existing.bundle.ErrorSpanCount += addedErrors
+		prevEndNS := existing.bundle.StartedAtNS + existing.bundle.DurationUS*1000
+		if existing.bundle.StartedAtNS == 0 || minStart < existing.bundle.StartedAtNS {
+			existing.bundle.StartedAtNS = minStart
+		}
+		newEndNS := max(prevEndNS, maxEnd)
+		if newEndNS > existing.bundle.StartedAtNS {
+			existing.bundle.DurationUS = (newEndNS - existing.bundle.StartedAtNS) / 1000
+		}
+		if anyError {
+			existing.isError = true
+			existing.bundle.Status = "error"
+			if existing.bundle.ErrorType == "" {
+				existing.bundle.ErrorType = errType
+			}
+			if existing.bundle.ErrorMessage == "" {
+				existing.bundle.ErrorMessage = errMsg
+			}
+		}
+		if existing.bundle.DurationUS >= slowThresholdUS {
+			existing.isSlow = true
+		}
+		if existing.bundle.RequestID == "" && reqID != "" {
+			existing.bundle.RequestID = reqID
+		}
+		if existing.bundle.HTTPRoute == "" {
+			for _, sp := range spans {
+				if sp.httpRoute != "" {
+					existing.bundle.HTTPRoute = sp.httpRoute
+					break
+				}
+			}
+		}
+		if rootIdx >= 0 {
+			existing.bundle.RootSpanName = root.name
+			existing.bundle.RootKind = root.kind
+			if id.ServiceID != "" {
+				existing.bundle.ServiceID = id.ServiceID
+			}
+			if root.serviceName != "" {
+				existing.bundle.ServiceName = root.serviceName
+			}
+			if id.EnvID != "" {
+				existing.bundle.EnvironmentID = id.EnvID
+			}
+			if id.DeploymentID != "" {
+				existing.bundle.DeploymentID = id.DeploymentID
+			}
+			if id.InstanceID != "" {
+				existing.bundle.InstanceID = id.InstanceID
+			}
+			if root.httpMethod != "" {
+				existing.bundle.HTTPMethod = root.httpMethod
+			}
+			if root.httpRoute != "" {
+				existing.bundle.HTTPRoute = root.httpRoute
+			}
+			if root.httpStatus > 0 {
+				existing.bundle.HTTPStatus = root.httpStatus
+			}
+		}
+		existing.bundle.Spans = trimSpans(merged, maxSpansPerTrace)
+		existing.approxSz = estimateTraceBytes(&existing.bundle)
+		existing.updatedAt = a.now().UnixNano()
+		return
+	}
+
+	if len(a.traces) >= maxRetainedTraces {
+		if !a.evictOneTraceLocked(anyError, isSlow) {
+			a.dropped.Add(1)
+			return
+		}
+	}
+
+	wires, uniqueSpans, uniqueErrors := mergeSpanWires(nil, spans)
+	trimmed := trimSpans(wires, maxSpansPerTrace)
+
+	status := root.status
+	if anyError {
+		status = "error"
+	}
+	bundle := otelwire.TraceBundle{
+		OrgID:          id.OrgID,
+		OrgSlug:        id.OrgSlug,
+		ServiceID:      id.ServiceID,
+		ServiceName:    root.serviceName,
+		EnvironmentID:  id.EnvID,
+		DeploymentID:   id.DeploymentID,
+		InstanceID:     id.InstanceID,
+		TraceID:        traceID,
+		RequestID:      reqID,
+		RootSpanName:   root.name,
+		RootKind:       root.kind,
+		HTTPMethod:     root.httpMethod,
+		HTTPRoute:      root.httpRoute,
+		HTTPStatus:     root.httpStatus,
+		Status:         status,
+		StartedAtNS:    minStart,
+		DurationUS:     durUS,
+		SpanCount:      uniqueSpans,
+		ErrorSpanCount: uniqueErrors,
+		ErrorType:      errType,
+		ErrorMessage:   errMsg,
+		Spans:          trimmed,
+	}
+	a.traces[tk] = &retainedTrace{
+		bundle:    bundle,
+		isError:   anyError,
+		isSlow:    isSlow,
+		approxSz:  estimateTraceBytes(&bundle),
+		updatedAt: a.now().UnixNano(),
+	}
+}
+
+// evictOneTraceLocked makes room for a new trace by evicting normal fast traces first,
+// then slow traces, preserving error traces as highest priority.
+func (a *aggregator) evictOneTraceLocked(incomingError, incomingSlow bool) bool {
+	var (
+		victimKey   traceKey
+		victimPrio  = 3 // 0=normal, 1=slow, 2=error
+		victimTime  int64
+		found       bool
+	)
+	incomingPrio := 0
+	if incomingError {
+		incomingPrio = 2
+	} else if incomingSlow {
+		incomingPrio = 1
+	}
+	for k, rt := range a.traces {
+		prio := 0
+		if rt.isError {
+			prio = 2
+		} else if rt.isSlow {
+			prio = 1
+		}
+		if !found || prio < victimPrio || (prio == victimPrio && rt.updatedAt < victimTime) {
+			victimKey = k
+			victimPrio = prio
+			victimTime = rt.updatedAt
+			found = true
+		}
+	}
+	if !found || victimPrio > incomingPrio {
+		return false
+	}
+	delete(a.traces, victimKey)
+	a.dropped.Add(1)
+	return true
+}
+
+// Drain atomically removes and returns buffered RED buckets and traces up to maxBytes.
+// RED buckets and error traces are prioritized ahead of slow and normal traces.
+func (a *aggregator) Drain(nodeID string, maxBytes int) otelwire.UplinkBatch {
+	batch := otelwire.UplinkBatch{
+		Version:         1,
+		NodeID:          nodeID,
+		GeneratedAtUnix: a.now().Unix(),
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	used := 128
+
+	// 1. Drain RED buckets first (tiny & highest analytical priority).
+	if len(a.red) > 0 {
+		keys := make([]redKey, 0, len(a.red))
+		for k := range a.red {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].bucket != keys[j].bucket {
+				return keys[i].bucket < keys[j].bucket
+			}
+			if keys[i].orgID != keys[j].orgID {
+				return keys[i].orgID < keys[j].orgID
+			}
+			if keys[i].serviceID != keys[j].serviceID {
+				return keys[i].serviceID < keys[j].serviceID
+			}
+			return keys[i].operation < keys[j].operation
+		})
+		for _, k := range keys {
+			b := a.red[k]
+			const approxREDBucketBytes = 256
+			if used+approxREDBucketBytes > maxBytes && len(batch.REDBuckets) > 0 {
+				break
+			}
+			batch.REDBuckets = append(batch.REDBuckets, *b)
+			delete(a.red, k)
+			sb := redSvcBucket{orgID: k.orgID, serviceID: k.serviceID, envID: k.envID, bucket: k.bucket}
+			if a.redSvcCount[sb] <= 1 {
+				delete(a.redSvcCount, sb)
+				delete(a.redOps, sb)
+			} else {
+				a.redSvcCount[sb]--
+			}
+			used += approxREDBucketBytes
+		}
+		if len(a.red) == 0 {
+			a.redOps = map[redSvcBucket]map[string]struct{}{}
+			a.redSvcCount = map[redSvcBucket]int{}
+		}
+	}
+
+	// 2. Drain retained traces prioritized: error > slow > normal.
+	if len(a.traces) > 0 {
+		type entry struct {
+			k    traceKey
+			rt   *retainedTrace
+			prio int
+		}
+		list := make([]entry, 0, len(a.traces))
+		for k, rt := range a.traces {
+			p := 0
+			if rt.isError {
+				p = 2
+			} else if rt.isSlow {
+				p = 1
+			}
+			list = append(list, entry{k: k, rt: rt, prio: p})
+		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].prio != list[j].prio {
+				return list[i].prio > list[j].prio
+			}
+			return list[i].rt.updatedAt < list[j].rt.updatedAt
+		})
+		for _, it := range list {
+			sz := it.rt.approxSz
+			if sz <= 0 {
+				sz = 512
+			}
+			if used+sz > maxBytes && (len(batch.REDBuckets) > 0 || len(batch.Traces) > 0) {
+				break
+			}
+			batch.Traces = append(batch.Traces, it.rt.bundle)
+			delete(a.traces, it.k)
+			used += sz
+		}
+	}
+
+	return batch
+}
+
+func sampleNormalTrace(traceID string, ratio float64) bool {
+	if ratio <= 0 {
+		return false
+	}
+	if ratio >= 1 {
+		return true
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(traceID))
+	return float64(h.Sum64())/float64(^uint64(0)) < ratio
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func parseSpan(sp *tracepb.Span, id verifiedIdentity, svcName string, fallbackNS int64) (parsedSpan, bool) {
+	if sp == nil || len(sp.TraceId) != 16 || allZero(sp.TraceId) || len(sp.SpanId) != 8 || allZero(sp.SpanId) {
+		return parsedSpan{}, false
+	}
+	traceID := hex.EncodeToString(sp.TraceId)
+	spanID := hex.EncodeToString(sp.SpanId)
+	var parentID string
+	if len(sp.ParentSpanId) == 8 && !allZero(sp.ParentSpanId) {
+		parentID = hex.EncodeToString(sp.ParentSpanId)
+	}
+	startNS := int64(sp.StartTimeUnixNano)
+	if startNS <= 0 {
+		startNS = fallbackNS
+	}
+	endNS := int64(sp.EndTimeUnixNano)
+	if endNS < startNS {
+		endNS = startNS
+	}
+	durUS := (endNS - startNS) / 1000
+
+	attrs := sp.GetAttributes()
+	httpMethod := firstAttrString(attrs, "http.request.method", "http.method")
+	httpRoute := firstAttrString(attrs, "http.route", "url.template")
+	httpStatus := int(firstAttrInt(attrs, "http.response.status_code", "http.status_code"))
+	rpcSvc := attrString(attrs, "rpc.service")
+	rpcMethod := attrString(attrs, "rpc.method")
+
+	kind := spanKindString(sp.Kind)
+	status := spanStatusString(sp.GetStatus().GetCode())
+	statusMsg := truncateStr(sp.GetStatus().GetMessage(), maxErrorMsgBytes)
+	isError := sp.GetStatus().GetCode() == tracepb.Status_STATUS_CODE_ERROR || httpStatus >= 500
+	if isError {
+		status = "error"
+	}
+
+	var errType, errMsg string
+	for _, ev := range sp.GetEvents() {
+		if ev.GetName() == "exception" {
+			if t := attrString(ev.GetAttributes(), "exception.type"); t != "" && errType == "" {
+				errType = truncateStr(t, maxErrorMsgBytes)
+			}
+			if m := attrString(ev.GetAttributes(), "exception.message"); m != "" && errMsg == "" {
+				errMsg = truncateStr(m, maxErrorMsgBytes)
+			}
+		}
+	}
+	if errMsg == "" && isError && statusMsg != "" {
+		errMsg = statusMsg
+	}
+
+	op := normalizeOperation(httpMethod, httpRoute, rpcSvc, rpcMethod, sp.Name)
+	isEntry := sp.Kind == tracepb.Span_SPAN_KIND_SERVER || sp.Kind == tracepb.Span_SPAN_KIND_CONSUMER || parentID == ""
+
+	wire := otelwire.SpanWire{
+		SpanID:        spanID,
+		ParentSpanID:  parentID,
+		ServiceID:     id.ServiceID,
+		ServiceName:   svcName,
+		EnvironmentID: id.EnvID,
+		Name:          truncateStr(sp.Name, 256),
+		Kind:          kind,
+		StartUnixNS:   startNS,
+		DurationUS:    durUS,
+		Status:        status,
+		StatusMessage: statusMsg,
+		Attributes:    trimSpanAttributes(attrs, maxSpanAttrsBytes),
+		Events:        trimSpanEvents(sp.GetEvents(), maxSpanEventsBytes),
+	}
+
+	reqID := extractBerthRequestID(attrs, id.RequestID)
+
+	return parsedSpan{
+		traceID:      traceID,
+		spanID:       spanID,
+		parentSpanID: parentID,
+		serviceName:  svcName,
+		name:         wire.Name,
+		kind:         kind,
+		startNS:      startNS,
+		endNS:        endNS,
+		durationUS:   durUS,
+		status:       status,
+		statusMsg:    statusMsg,
+		isError:      isError,
+		isEntry:      isEntry,
+		httpMethod:   truncateStr(httpMethod, 32),
+		httpRoute:    truncateStr(httpRoute, 128),
+		httpStatus:   httpStatus,
+		operation:    op,
+		errorType:    errType,
+		errorMessage: errMsg,
+		requestID:    reqID,
+		wire:         wire,
+	}, true
+}
+
+// normalizeBerthRequestID extracts the trailing request id segment from either a raw
+// X-Berth-Request-Id ("Fjwmxyhgzoc") or a full X-Berth-Id ("401a9e65::dep_xxx::Fjwmxyhgzoc").
+func normalizeBerthRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if i := strings.LastIndex(s, "::"); i >= 0 {
+		s = strings.TrimSpace(s[i+2:])
+	}
+	if len(s) > 128 {
+		return ""
+	}
+	return s
+}
+
+// firstScalarOrArrayString extracts either a scalar string attribute or the first non-empty
+// string element of an OTLP ArrayValue (used by Traefik and OTel HTTP header conventions)
+// without wrapping array values in "[...]" brackets.
+func firstScalarOrArrayString(attrs []*commonpb.KeyValue, keys ...string) string {
+	for _, want := range keys {
+		for _, kv := range attrs {
+			if kv == nil || kv.Key != want || kv.Value == nil {
+				continue
+			}
+			switch v := kv.Value.Value.(type) {
+			case *commonpb.AnyValue_StringValue:
+				if s := strings.TrimSpace(v.StringValue); s != "" {
+					return s
+				}
+			case *commonpb.AnyValue_ArrayValue:
+				if v.ArrayValue == nil {
+					continue
+				}
+				for _, elem := range v.ArrayValue.Values {
+					if elem == nil {
+						continue
+					}
+					if sv, ok := elem.Value.(*commonpb.AnyValue_StringValue); ok {
+						if s := strings.TrimSpace(sv.StringValue); s != "" {
+							return s
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func extractBerthRequestID(attrs []*commonpb.KeyValue, fallback string) string {
+	if v := normalizeBerthRequestID(fallback); v != "" {
+		return v
+	}
+	raw := firstScalarOrArrayString(attrs,
+		"berth.request_id",
+		"berth.id",
+		"http.request.header.x_berth_request_id",
+		"http.request.header.x-berth-request-id",
+		"http.response.header.x_berth_id",
+		"http.response.header.x-berth-id",
+	)
+	return normalizeBerthRequestID(raw)
+}
+
+func normalizeOperation(httpMethod, httpRoute, rpcSvc, rpcMethod, spanName string) string {
+	var op string
+	switch {
+	case httpMethod != "" && httpRoute != "":
+		op = strings.ToUpper(httpMethod) + " " + httpRoute
+	case rpcSvc != "" && rpcMethod != "":
+		op = rpcSvc + "/" + rpcMethod
+	case strings.TrimSpace(spanName) != "":
+		op = strings.TrimSpace(spanName)
+	default:
+		op = "unknown"
+	}
+	return truncateStr(op, maxOpNameBytes)
+}
+
+func spanKindString(k tracepb.Span_SpanKind) string {
+	switch k {
+	case tracepb.Span_SPAN_KIND_INTERNAL:
+		return "internal"
+	case tracepb.Span_SPAN_KIND_SERVER:
+		return "server"
+	case tracepb.Span_SPAN_KIND_CLIENT:
+		return "client"
+	case tracepb.Span_SPAN_KIND_PRODUCER:
+		return "producer"
+	case tracepb.Span_SPAN_KIND_CONSUMER:
+		return "consumer"
+	default:
+		return "unspecified"
+	}
+}
+
+func spanStatusString(c tracepb.Status_StatusCode) string {
+	switch c {
+	case tracepb.Status_STATUS_CODE_OK:
+		return "ok"
+	case tracepb.Status_STATUS_CODE_ERROR:
+		return "error"
+	default:
+		return "unset"
+	}
+}
+
+func mergeSpanWires(existing []otelwire.SpanWire, incoming []parsedSpan) (merged []otelwire.SpanWire, addedSpans, addedErrors int) {
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	out := make([]otelwire.SpanWire, 0, len(existing)+len(incoming))
+	for _, s := range existing {
+		seen[s.SpanID] = struct{}{}
+		out = append(out, s)
+	}
+	for _, s := range incoming {
+		if _, dup := seen[s.spanID]; dup {
+			continue
+		}
+		seen[s.spanID] = struct{}{}
+		out = append(out, s.wire)
+		addedSpans++
+		if s.isError {
+			addedErrors++
+		}
+	}
+	return out, addedSpans, addedErrors
+}
+
+// trimSpans caps a trace at limit spans, always preserving root spans, all error spans,
+// and then the slowest remaining spans. Output is sorted chronologically by StartUnixNS.
+func trimSpans(spans []otelwire.SpanWire, limit int) []otelwire.SpanWire {
+	if len(spans) <= limit {
+		sort.Slice(spans, func(i, j int) bool { return spans[i].StartUnixNS < spans[j].StartUnixNS })
+		return spans
+	}
+	var roots, errs, rest []otelwire.SpanWire
+	for _, s := range spans {
+		switch {
+		case s.ParentSpanID == "":
+			roots = append(roots, s)
+		case s.Status == "error":
+			errs = append(errs, s)
+		default:
+			rest = append(rest, s)
+		}
+	}
+	sort.Slice(errs, func(i, j int) bool { return errs[i].DurationUS > errs[j].DurationUS })
+	sort.Slice(rest, func(i, j int) bool { return rest[i].DurationUS > rest[j].DurationUS })
+
+	out := make([]otelwire.SpanWire, 0, limit)
+	appendCapped := func(src []otelwire.SpanWire) {
+		for _, s := range src {
+			if len(out) >= limit {
+				return
+			}
+			out = append(out, s)
+		}
+	}
+	appendCapped(roots)
+	appendCapped(errs)
+	appendCapped(rest)
+
+	sort.Slice(out, func(i, j int) bool { return out[i].StartUnixNS < out[j].StartUnixNS })
+	return out
+}
+
+var priorityAttrPrefixes = []string{
+	"http.", "url.", "db.", "rpc.", "messaging.", "exception.", "error.",
+	"berth.", "service.", "net.", "server.", "client.", "traefik.", "peer.", "code.",
+}
+
+func isPriorityAttr(k string) bool {
+	for _, p := range priorityAttrPrefixes {
+		if strings.HasPrefix(k, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// trimSpanAttributes flattens attributes to map[string]string and enforces a <= budget JSON size.
+func trimSpanAttributes(kvs []*commonpb.KeyValue, budget int) map[string]string {
+	if len(kvs) == 0 {
+		return nil
+	}
+	type pair struct {
+		k, v string
+		prio bool
+	}
+	pairs := make([]pair, 0, len(kvs))
+	for _, kv := range kvs {
+		if kv == nil || kv.Key == "" {
+			continue
+		}
+		v := anyValueToString(kv.GetValue())
+		if len(v) > 1024 {
+			v = truncateUTF8(v, 1024)
+		}
+		pairs = append(pairs, pair{k: kv.Key, v: v, prio: isPriorityAttr(kv.Key)})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].prio != pairs[j].prio {
+			return pairs[i].prio
+		}
+		return pairs[i].k < pairs[j].k
+	})
+	out := make(map[string]string, len(pairs))
+	used := 2 // "{}"
+	for _, p := range pairs {
+		// JSON encoding worst-case margin: quotes, colon, comma, escaping.
+		cost := len(p.k) + len(p.v) + 8
+		if used+cost > budget {
+			continue
+		}
+		out[p.k] = p.v
+		used += cost
+	}
+	// Verify exact JSON byte size and drop tail non-priority keys if escaping pushed over budget.
+	if b, err := json.Marshal(out); err == nil && len(b) > budget {
+		for i := len(pairs) - 1; i >= 0 && len(b) > budget; i-- {
+			if _, ok := out[pairs[i].k]; ok {
+				delete(out, pairs[i].k)
+				b, _ = json.Marshal(out)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// trimSpanEvents keeps exception events first (and others if budget permits) capped at <= budget JSON bytes.
+func trimSpanEvents(evs []*tracepb.Span_Event, budget int) []core.OTelSpanEvent {
+	if len(evs) == 0 {
+		return nil
+	}
+	ordered := make([]*tracepb.Span_Event, 0, len(evs))
+	for _, ev := range evs {
+		if ev != nil && ev.Name == "exception" {
+			ordered = append(ordered, ev)
+		}
+	}
+	for _, ev := range evs {
+		if ev != nil && ev.Name != "exception" {
+			ordered = append(ordered, ev)
+		}
+	}
+	var out []core.OTelSpanEvent
+	used := 2
+	for _, ev := range ordered {
+		rem := budget - used - 64
+		if rem <= 32 {
+			break
+		}
+		var attrs map[string]string
+		if len(ev.Attributes) > 0 {
+			attrs = trimSpanAttributes(ev.Attributes, min(rem, 1536))
+		}
+		we := core.OTelSpanEvent{
+			Name:       truncateStr(ev.Name, 128),
+			TimeUnixNS: int64(ev.TimeUnixNano),
+			Attributes: attrs,
+		}
+		cand := append(out, we)
+		b, err := json.Marshal(cand)
+		if err != nil || len(b) > budget {
+			// If even a single exception event is over budget, trim its stacktrace aggressively.
+			if len(out) == 0 && len(we.Attributes) > 0 {
+				for k, v := range we.Attributes {
+					if len(v) > 256 {
+						we.Attributes[k] = truncateUTF8(v, 256)
+					}
+				}
+				if b2, err2 := json.Marshal([]core.OTelSpanEvent{we}); err2 == nil && len(b2) <= budget {
+					out = append(out, we)
+				}
+			}
+			break
+		}
+		out = cand
+		used = len(b)
+	}
+	return out
+}
+
+func estimateTraceBytes(tb *otelwire.TraceBundle) int {
+	sz := 256 + len(tb.RootSpanName) + len(tb.ErrorMessage)
+	for _, s := range tb.Spans {
+		sz += 160 + len(s.Name) + len(s.StatusMessage)
+		for k, v := range s.Attributes {
+			sz += len(k) + len(v) + 6
+		}
+		for _, ev := range s.Events {
+			sz += 48 + len(ev.Name)
+			for k, v := range ev.Attributes {
+				sz += len(k) + len(v) + 6
+			}
+		}
+	}
+	return sz
+}
+
+func attrString(kvs []*commonpb.KeyValue, key string) string {
+	for _, kv := range kvs {
+		if kv.GetKey() == key {
+			return anyValueToString(kv.GetValue())
+		}
+	}
+	return ""
+}
+
+func firstAttrString(kvs []*commonpb.KeyValue, keys ...string) string {
+	for _, k := range keys {
+		if v := attrString(kvs, k); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func firstAttrInt(kvs []*commonpb.KeyValue, keys ...string) int64 {
+	for _, k := range keys {
+		for _, kv := range kvs {
+			if kv.GetKey() == k && kv.GetValue() != nil {
+				switch v := kv.Value.Value.(type) {
+				case *commonpb.AnyValue_IntValue:
+					return v.IntValue
+				case *commonpb.AnyValue_DoubleValue:
+					return int64(v.DoubleValue)
+				case *commonpb.AnyValue_StringValue:
+					if n, err := strconv.ParseInt(v.StringValue, 10, 64); err == nil {
+						return n
+					}
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func anyValueToString(v *commonpb.AnyValue) string {
+	if v == nil {
+		return ""
+	}
+	switch x := v.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return x.StringValue
+	case *commonpb.AnyValue_BoolValue:
+		return strconv.FormatBool(x.BoolValue)
+	case *commonpb.AnyValue_IntValue:
+		return strconv.FormatInt(x.IntValue, 10)
+	case *commonpb.AnyValue_DoubleValue:
+		return strconv.FormatFloat(x.DoubleValue, 'f', -1, 64)
+	case *commonpb.AnyValue_BytesValue:
+		return hex.EncodeToString(x.BytesValue)
+	case *commonpb.AnyValue_ArrayValue:
+		if x.ArrayValue == nil {
+			return "[]"
+		}
+		parts := make([]string, 0, len(x.ArrayValue.Values))
+		for _, item := range x.ArrayValue.Values {
+			parts = append(parts, anyValueToString(item))
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	case *commonpb.AnyValue_KvlistValue:
+		if x.KvlistValue == nil {
+			return "{}"
+		}
+		parts := make([]string, 0, len(x.KvlistValue.Values))
+		for _, kv := range x.KvlistValue.Values {
+			parts = append(parts, fmt.Sprintf("%s=%s", kv.GetKey(), anyValueToString(kv.GetValue())))
+		}
+		return "{" + strings.Join(parts, ",") + "}"
+	default:
+		return ""
+	}
+}
+
+func truncateStr(s string, maxLen int) string {
+	return truncateUTF8(s, maxLen)
+}

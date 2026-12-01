@@ -35,6 +35,9 @@ const (
 	ServiceMemoryHigh = "service.memory_high"
 	NodeDiskHigh      = "node.disk_high"
 	UptimeDown        = "uptime.down"
+	OTelErrorRate     = "service.otel_error_rate"
+	OTelP95Latency    = "service.otel_p95_latency"
+	OTelDropped       = "service.otel_dropped"
 	// Object storage cluster alerts (internal/panel/alerts, docs/proposals/multi-node-object-
 	// storage.md §5). Project names the cluster's project; the member ones also set Node.
 	StorageMemberOffline = "storage.member_offline"
@@ -58,6 +61,7 @@ const (
 // Kinds lists every event kind.
 var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
 	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown, PitrLag,
+	OTelErrorRate, OTelP95Latency, OTelDropped,
 	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification}
 
 // ValidKind reports whether k is an event kind.
@@ -103,6 +107,9 @@ type Event struct {
 	Link       string
 	// Test marks a sample sent from the settings page (testsend.go).
 	Test bool
+	// CustomTitle and CustomMessage allow bounded plain-text overrides from hooks (e.g. otel_alert).
+	CustomTitle   string
+	CustomMessage string
 }
 
 // Render returns a title and a plain-language text in lang ("zh" or "en").
@@ -203,6 +210,12 @@ func Render(lang string, e Event) (title, text string) {
 			title, text = e.Kind, e.Kind
 		}
 	}
+	if e.CustomTitle != "" {
+		title = e.CustomTitle
+	}
+	if e.CustomMessage != "" {
+		text = e.CustomMessage
+	}
 	if d := strings.TrimSpace(e.Detail); d != "" {
 		if zh {
 			text += "\n原因：" + d
@@ -270,6 +283,24 @@ func renderClosed(zh bool, e Event, where, env string) (title, text string) {
 		label = s[1]
 		if zh {
 			label = s[0]
+		}
+	} else {
+		switch e.Kind {
+		case OTelErrorRate:
+			label = "OTel error rate"
+			if zh {
+				label = "OTel 错误率"
+			}
+		case OTelP95Latency:
+			label = "OTel P95 latency"
+			if zh {
+				label = "OTel P95 延迟"
+			}
+		case OTelDropped:
+			label = "OTel telemetry dropped"
+			if zh {
+				label = "OTel 遥测丢弃"
+			}
 		}
 	}
 	if zh {
@@ -378,6 +409,36 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			subject = "Uptime check failing: " + name
 			firing = fmt.Sprintf("Monitor %s (%s) failed %d checks in a row.", name, e.Hostname, int(e.Value))
 			resolved = fmt.Sprintf("Monitor %s (%s) is reachable again.", name, e.Hostname)
+		}
+	case OTelErrorRate:
+		if zh {
+			subject = fmt.Sprintf("OTel 错误率过高：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境最近 %s的 OTel 错误率达到 %s（阈值 %s）。", where, env, win, pct(e.Value), pct(e.Threshold))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的 OTel 错误率已回落到 %s。", where, env, pct(e.Value))
+		} else {
+			subject = fmt.Sprintf("High OTel error rate: %s (%s)", where, env)
+			firing = fmt.Sprintf("OTel error rate of %s in %s over the last %s reached %s (threshold %s).", where, env, win, pct(e.Value), pct(e.Threshold))
+			resolved = fmt.Sprintf("The OTel error rate of %s in %s is back to %s.", where, env, pct(e.Value))
+		}
+	case OTelP95Latency:
+		if zh {
+			subject = fmt.Sprintf("OTel P95 延迟过高：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境最近 %s的 OTel P95 延迟达到 %.0f ms（阈值 %.0f ms）。", where, env, win, e.Value, e.Threshold)
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的 OTel P95 延迟已回落到 %.0f ms。", where, env, e.Value)
+		} else {
+			subject = fmt.Sprintf("High OTel P95 latency: %s (%s)", where, env)
+			firing = fmt.Sprintf("OTel P95 latency of %s in %s over the last %s reached %.0f ms (threshold %.0f ms).", where, env, win, e.Value, e.Threshold)
+			resolved = fmt.Sprintf("The OTel P95 latency of %s in %s is back to %.0f ms.", where, env, e.Value)
+		}
+	case OTelDropped:
+		if zh {
+			subject = fmt.Sprintf("OTel 遥测丢弃或限流：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境最近 %s出现 OTel 遥测丢弃或限流（累计 %d，阈值 %d）。", where, env, win, int(e.Value), int(e.Threshold))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的 OTel 遥测上送已恢复正常。", where, env)
+		} else {
+			subject = fmt.Sprintf("OTel telemetry dropped: %s (%s)", where, env)
+			firing = fmt.Sprintf("OTel telemetry for %s in %s experienced drops or rate limiting over the last %s (count %d, threshold %d).", where, env, win, int(e.Value), int(e.Threshold))
+			resolved = fmt.Sprintf("OTel telemetry ingestion for %s in %s has recovered.", where, env)
 		}
 	default:
 		return "", "", false

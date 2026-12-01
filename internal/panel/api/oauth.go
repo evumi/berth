@@ -198,7 +198,7 @@ func (s *server) oauthApprove(w http.ResponseWriter, r *http.Request) {
 		stepUp = stepUp || oauth.NeedsStepUp(p.ClientID, name)
 	}
 	if stepUp {
-		if req.Password == "" {
+		if req.Password == "" || len(req.Password) > auth.MaxPasswordLen {
 			s.writeError(w, r, invalid("password", "enter your password to grant these high-risk permissions"))
 			return
 		}

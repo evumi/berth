@@ -51,6 +51,7 @@ export function checkSignature(secret: string | Uint8Array, header: string | nul
     if ((d < 0n ? -d : d) > tolerance) return 'expired';
 
     const key = typeof secret === 'string' ? utf8.encode(secret) : secret;
+    if (key.length === 0) return 'mismatch';
     const want = toHex(hmacSha256(key, utf8.encode(t.toString() + '.'), bytes(rawBody)));
     let ok = false;
     for (const s of sigs) if (equal(s.toLowerCase(), want)) ok = true;

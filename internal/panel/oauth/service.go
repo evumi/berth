@@ -57,14 +57,17 @@ type Config struct {
 	// MetadataClient fetches client metadata documents (nil: MetadataHTTPClient). Tests
 	// pass one that reaches loopback.
 	MetadataClient *http.Client
-	Now            func() time.Time
-	Log            *slog.Logger
+	// ClientIP extracts the client IP for rate limiting (nil: auth.ClientIP).
+	ClientIP func(*http.Request) string
+	Now      func() time.Time
+	Log      *slog.Logger
 }
 
 type Service struct {
 	store    Store
 	now      func() time.Time
 	panelURL func() string
+	clientIP func(*http.Request) string
 	log      *slog.Logger
 	pending  *pendingStore
 	key      *signingKey
@@ -87,11 +90,15 @@ func New(cfg Config) (*Service, error) {
 		store:    cfg.Store,
 		now:      cfg.Now,
 		panelURL: cfg.PanelURL,
+		clientIP: cfg.ClientIP,
 		log:      cfg.Log,
 		key:      newSigningKey(cfg.MasterKey),
 		crypto:   newTokenCrypto(cfg.MasterKey),
 		touched:  map[string]time.Time{},
 		dcr:      cfg.DCR,
+	}
+	if s.clientIP == nil {
+		s.clientIP = auth.ClientIP
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -226,7 +233,7 @@ func (s *Service) Run(ctx context.Context) {
 // so it receives a refresh token.
 func (s *Service) interceptor(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		o := Origin{IP: auth.ClientIP(r), UserAgent: clip(r.UserAgent(), 200)}
+		o := Origin{IP: s.clientIP(r), UserAgent: clip(r.UserAgent(), 200)}
 		var resource []string
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/device_authorization") && r.Method == http.MethodPost:

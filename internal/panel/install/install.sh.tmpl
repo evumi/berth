@@ -183,7 +183,14 @@ download_agent() {
 	trap 'rm -rf "$TMP"' EXIT
 	trap 'exit 130' INT TERM
 	echo "berth install: downloading berth-agent ($ARCH)"
-	curl -fsSL "$PANEL_URL/downloads/berth-agent-linux-$ARCH" -o "$TMP/berth-agent" || die "download failed"
+	case "$PANEL_URL" in
+	https://*)
+		curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$PANEL_URL/downloads/berth-agent-linux-$ARCH" -o "$TMP/berth-agent" || die "download failed"
+		;;
+	*)
+		curl -fsSL "$PANEL_URL/downloads/berth-agent-linux-$ARCH" -o "$TMP/berth-agent" || die "download failed"
+		;;
+	esac
 	GOT=$(sha256sum "$TMP/berth-agent" | cut -d ' ' -f 1)
 	[ "$WANT" = "$GOT" ] || die "checksum mismatch for the downloaded agent"
 	chmod 0755 "$TMP/berth-agent"

@@ -36,6 +36,6 @@ export const SHARE_TTLS = [1, 24, 72, 168] as const
  * SPA router cannot render, so it needs a real page load.
  */
 export function loginNext(next: unknown): { href: string; full: boolean } | undefined {
-  if (typeof next !== 'string' || !next.startsWith('/') || next.startsWith('//') || next.startsWith('/\\')) return undefined
+  if (typeof next !== 'string' || !next.startsWith('/') || next.startsWith('//') || /[\x00-\x1f\\]/.test(next)) return undefined
   return { href: next, full: next.startsWith('/gate/') }
 }

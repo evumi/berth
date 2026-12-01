@@ -1,0 +1,736 @@
+// Package otelstore manages isolated per-organization SQLite storage for
+// Berth's built-in OpenTelemetry traces and RED metrics under
+// <DataDir>/otel/<org-slug>/{traces.db,metrics.db}. It never touches berth.db.
+package otelstore
+
+import (
+	"container/list"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+const (
+	// DefaultMaxOpenOrgs bounds simultaneously cached per-org DB handle pairs.
+	DefaultMaxOpenOrgs = 32
+	// DefaultIdleTTL closes and checkpoints idle org DB handles after 5 minutes.
+	DefaultIdleTTL = 5 * time.Minute
+	// DefaultRetentionDays is the default time-based FIFO retention limit.
+	DefaultRetentionDays = core.OTelDefaultRetainDay
+	// DefaultMaxBytesPerOrg is the default per-org disk budget (100 MiB).
+	DefaultMaxBytesPerOrg int64 = int64(core.OTelDefaultMaxMB) << 20
+	// MaxOpsPerBucket caps distinct operation keys per (service, env, bucket) before overflowing.
+	MaxOpsPerBucket = 200
+	// OverflowOperation collects high-cardinality operations beyond MaxOpsPerBucket.
+	OverflowOperation = "__other__"
+
+	schemaVersion = 1
+)
+
+var (
+	// ErrInvalidSlug is returned when an org slug fails strict path-safe validation.
+	ErrInvalidSlug = fmt.Errorf("invalid org slug: %w", core.ErrInvalid)
+	// ErrOrgMismatch is returned when an existing org directory belongs to a different org_id.
+	ErrOrgMismatch = fmt.Errorf("otel storage directory belongs to a different organization: %w", core.ErrConflict)
+
+	validOrgSlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+)
+
+// Options tunes the per-org handle pool and clock.
+type Options struct {
+	MaxOpenOrgs int
+	IdleTTL     time.Duration
+	Now         func() time.Time
+}
+
+// Store manages lazy-created, physically isolated per-org OTel SQLite stores.
+type Store struct {
+	rootDir string
+	maxOpen int
+	idleTTL time.Duration
+	nowFn   func() time.Time
+
+	mu      sync.Mutex
+	closed  bool
+	bySlug  map[string]*orgHandle
+	lru     *list.List // front = most recently used
+	opening map[string]*openFlight
+}
+
+type openFlight struct {
+	done chan struct{}
+}
+
+type closeJob struct {
+	h      *orgHandle
+	flight *openFlight
+}
+
+type orgHandle struct {
+	orgID       string
+	orgSlug     string
+	dir         string
+	tracesPath  string
+	metricsPath string
+
+	// dbMu guards lazy creation of tracesDB/metricsDB within an already-pooled orgHandle.
+	dbMu      sync.Mutex
+	tracesDB  *sql.DB
+	metricsDB *sql.DB
+
+	// writeMu serializes writes and prunes for this org without blocking any other org.
+	writeMu sync.Mutex
+
+	// Pool fields protected by Store.mu.
+	refs     int
+	evicted  bool
+	lastUsed time.Time
+	elem     *list.Element
+	closedCh chan struct{}
+}
+
+// Open initializes a Store rooted at <dataDir>/otel. It does not create any
+// directories or database files until an organization first writes telemetry.
+func Open(dataDir string, opts ...Options) (*Store, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil, fmt.Errorf("otelstore: data directory is required: %w", core.ErrInvalid)
+	}
+	var o Options
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	if o.MaxOpenOrgs <= 0 {
+		o.MaxOpenOrgs = DefaultMaxOpenOrgs
+	}
+	if o.IdleTTL <= 0 {
+		o.IdleTTL = DefaultIdleTTL
+	}
+	if o.Now == nil {
+		o.Now = func() time.Time { return time.Now().UTC() }
+	}
+	return &Store{
+		rootDir: filepath.Join(dataDir, "otel"),
+		maxOpen: o.MaxOpenOrgs,
+		idleTTL: o.IdleTTL,
+		nowFn:   o.Now,
+		bySlug:  map[string]*orgHandle{},
+		lru:     list.New(),
+		opening: map[string]*openFlight{},
+	}, nil
+}
+
+// ValidateOrgSlug verifies that slug matches ^[a-z0-9][a-z0-9-]{0,62}$ and cannot
+// traverse directories.
+func ValidateOrgSlug(slug string) error {
+	if strings.ContainsAny(slug, `/\`) || strings.Contains(slug, "..") || !validOrgSlug.MatchString(slug) {
+		return ErrInvalidSlug
+	}
+	return nil
+}
+
+func (s *Store) now() time.Time { return s.nowFn().UTC() }
+
+func (s *Store) orgDir(orgSlug string) string {
+	return filepath.Join(s.rootDir, orgSlug)
+}
+
+// OpenCount returns the number of currently pooled org handle pairs.
+func (s *Store) OpenCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.bySlug)
+}
+
+// SweepIdle checkpoints and closes any pooled handles idle longer than IdleTTL.
+func (s *Store) SweepIdle() {
+	s.mu.Lock()
+	toClose := s.collectExpiredLocked(s.now())
+	s.mu.Unlock()
+	_ = s.finishClose(toClose)
+}
+
+// Close checkpoints and closes all pooled org DB handles.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	var toClose []closeJob
+	for slug, h := range s.bySlug {
+		delete(s.bySlug, slug)
+		if h.elem != nil {
+			s.lru.Remove(h.elem)
+			h.elem = nil
+		}
+		h.evicted = true
+		if h.refs == 0 {
+			toClose = append(toClose, s.wrapCloseLocked(h))
+		}
+	}
+	s.mu.Unlock()
+
+	return s.finishClose(toClose)
+}
+
+// DeleteOrg closes any open handles for orgSlug and removes <DataDir>/otel/<org-slug>/.
+func (s *Store) DeleteOrg(ctx context.Context, orgSlug string) error {
+	if err := ValidateOrgSlug(orgSlug); err != nil {
+		return err
+	}
+	var waitCh chan struct{}
+	var closeNow *orgHandle
+	var barrier *openFlight
+	for {
+		s.mu.Lock()
+		if flight, ok := s.opening[orgSlug]; ok {
+			s.mu.Unlock()
+			select {
+			case <-flight.done:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if h, ok := s.bySlug[orgSlug]; ok {
+			delete(s.bySlug, orgSlug)
+			if h.elem != nil {
+				s.lru.Remove(h.elem)
+				h.elem = nil
+			}
+			h.evicted = true
+			if h.refs == 0 {
+				closeNow = h
+			} else {
+				waitCh = h.closedCh
+			}
+		}
+		// Keep a barrier in s.opening across handle shutdown and os.RemoveAll so no
+		// concurrent acquire can reopen or recreate files while the directory is deleted.
+		barrier = &openFlight{done: make(chan struct{})}
+		s.opening[orgSlug] = barrier
+		s.mu.Unlock()
+		break
+	}
+	defer func() {
+		s.mu.Lock()
+		if s.opening[orgSlug] == barrier {
+			delete(s.opening, orgSlug)
+		}
+		close(barrier.done)
+		s.mu.Unlock()
+	}()
+	if closeNow != nil {
+		_ = closeNow.closeDBs()
+	}
+	if waitCh != nil {
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return os.RemoveAll(s.orgDir(orgSlug))
+}
+
+// acquire returns a pooled orgHandle with its refcount incremented. When create is
+// false and the org has no existing on-disk database files, acquire returns (nil, nil, nil)
+// without creating any directory or file.
+func (s *Store) acquire(ctx context.Context, orgID, orgSlug string, create bool) (*orgHandle, func(), error) {
+	if strings.TrimSpace(orgID) == "" {
+		return nil, nil, fmt.Errorf("missing org_id: %w", core.ErrInvalid)
+	}
+	if err := ValidateOrgSlug(orgSlug); err != nil {
+		return nil, nil, err
+	}
+
+	for {
+		now := s.now()
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, nil, errors.New("otelstore is closed")
+		}
+		expired := s.collectExpiredLocked(now)
+		if h, ok := s.bySlug[orgSlug]; ok {
+			if h.orgID != orgID {
+				s.mu.Unlock()
+				_ = s.finishClose(expired)
+				return nil, nil, ErrOrgMismatch
+			}
+			h.refs++
+			h.lastUsed = now
+			if h.elem != nil {
+				s.lru.MoveToFront(h.elem)
+			}
+			s.mu.Unlock()
+			_ = s.finishClose(expired)
+			return h, s.makeRelease(h), nil
+		}
+		if flight, ok := s.opening[orgSlug]; ok {
+			s.mu.Unlock()
+			_ = s.finishClose(expired)
+			select {
+			case <-flight.done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		flight := &openFlight{done: make(chan struct{})}
+		s.opening[orgSlug] = flight
+		s.mu.Unlock()
+
+		_ = s.finishClose(expired)
+
+		h, err := s.openOrgHandle(ctx, orgID, orgSlug, create)
+
+		s.mu.Lock()
+		delete(s.opening, orgSlug)
+		close(flight.done)
+		if err != nil || h == nil {
+			s.mu.Unlock()
+			return nil, nil, err
+		}
+		if s.closed {
+			s.mu.Unlock()
+			_ = h.closeDBs()
+			return nil, nil, errors.New("otelstore is closed")
+		}
+		h.refs = 1
+		h.lastUsed = s.now()
+		h.elem = s.lru.PushFront(h)
+		s.bySlug[orgSlug] = h
+		evicted := s.evictOverflowLocked()
+		s.mu.Unlock()
+
+		_ = s.finishClose(evicted)
+		return h, s.makeRelease(h), nil
+	}
+}
+
+func (s *Store) makeRelease(h *orgHandle) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			h.refs--
+			h.lastUsed = s.now()
+			var toClose []closeJob
+			if h.refs == 0 && h.evicted {
+				toClose = append(toClose, s.wrapCloseLocked(h))
+			}
+			toClose = append(toClose, s.evictOverflowLocked()...)
+			s.mu.Unlock()
+			_ = s.finishClose(toClose)
+		})
+	}
+}
+
+func (s *Store) wrapCloseLocked(h *orgHandle) closeJob {
+	var f *openFlight
+	if _, exists := s.opening[h.orgSlug]; !exists {
+		f = &openFlight{done: make(chan struct{})}
+		s.opening[h.orgSlug] = f
+	}
+	return closeJob{h: h, flight: f}
+}
+
+func (s *Store) finishClose(jobs []closeJob) error {
+	var firstErr error
+	for _, j := range jobs {
+		if err := j.h.closeDBs(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		if j.flight != nil {
+			s.mu.Lock()
+			if s.opening[j.h.orgSlug] == j.flight {
+				delete(s.opening, j.h.orgSlug)
+			}
+			close(j.flight.done)
+			s.mu.Unlock()
+		}
+	}
+	return firstErr
+}
+
+func (s *Store) collectExpiredLocked(now time.Time) []closeJob {
+	var out []closeJob
+	for elem := s.lru.Back(); elem != nil; {
+		prev := elem.Prev()
+		h := elem.Value.(*orgHandle)
+		if h.refs == 0 && now.Sub(h.lastUsed) >= s.idleTTL {
+			delete(s.bySlug, h.orgSlug)
+			s.lru.Remove(elem)
+			h.elem = nil
+			h.evicted = true
+			out = append(out, s.wrapCloseLocked(h))
+		}
+		elem = prev
+	}
+	return out
+}
+
+func (s *Store) evictOverflowLocked() []closeJob {
+	var out []closeJob
+	for elem := s.lru.Back(); elem != nil && len(s.bySlug) > s.maxOpen; {
+		prev := elem.Prev()
+		h := elem.Value.(*orgHandle)
+		if h.refs == 0 {
+			delete(s.bySlug, h.orgSlug)
+			s.lru.Remove(elem)
+			h.elem = nil
+			h.evicted = true
+			out = append(out, s.wrapCloseLocked(h))
+		}
+		elem = prev
+	}
+	return out
+}
+
+func (s *Store) openOrgHandle(ctx context.Context, orgID, orgSlug string, create bool) (*orgHandle, error) {
+	dir := s.orgDir(orgSlug)
+	tracesPath := filepath.Join(dir, "traces.db")
+	metricsPath := filepath.Join(dir, "metrics.db")
+
+	tracesExists := fileExists(tracesPath)
+	metricsExists := fileExists(metricsPath)
+	if !create && !tracesExists && !metricsExists {
+		return nil, nil
+	}
+
+	h := &orgHandle{
+		orgID:       orgID,
+		orgSlug:     orgSlug,
+		dir:         dir,
+		tracesPath:  tracesPath,
+		metricsPath: metricsPath,
+		closedCh:    make(chan struct{}),
+	}
+
+	// Verify ownership of any existing DB files before pooling or writing.
+	if tracesExists {
+		db, err := openDB(ctx, tracesPath, orgID, false, initTracesSchema, s.now())
+		if err != nil {
+			return nil, err
+		}
+		h.tracesDB = db
+	}
+	if metricsExists {
+		db, err := openDB(ctx, metricsPath, orgID, false, initMetricsSchema, s.now())
+		if err != nil {
+			_ = h.closeDBs()
+			return nil, err
+		}
+		h.metricsDB = db
+	}
+	return h, nil
+}
+
+func (h *orgHandle) getTracesDB(ctx context.Context, create bool, now time.Time) (*sql.DB, error) {
+	h.dbMu.Lock()
+	defer h.dbMu.Unlock()
+	if h.tracesDB != nil {
+		return h.tracesDB, nil
+	}
+	if !create && !fileExists(h.tracesPath) {
+		return nil, nil
+	}
+	if create {
+		if err := os.MkdirAll(h.dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	db, err := openDB(ctx, h.tracesPath, h.orgID, create, initTracesSchema, now)
+	if err != nil {
+		return nil, err
+	}
+	h.tracesDB = db
+	return db, nil
+}
+
+func (h *orgHandle) getMetricsDB(ctx context.Context, create bool, now time.Time) (*sql.DB, error) {
+	h.dbMu.Lock()
+	defer h.dbMu.Unlock()
+	if h.metricsDB != nil {
+		return h.metricsDB, nil
+	}
+	if !create && !fileExists(h.metricsPath) {
+		return nil, nil
+	}
+	if create {
+		if err := os.MkdirAll(h.dir, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	db, err := openDB(ctx, h.metricsPath, h.orgID, create, initMetricsSchema, now)
+	if err != nil {
+		return nil, err
+	}
+	h.metricsDB = db
+	return db, nil
+}
+
+func (h *orgHandle) closeDBs() error {
+	h.dbMu.Lock()
+	tdb, mdb := h.tracesDB, h.metricsDB
+	h.tracesDB, h.metricsDB = nil, nil
+	h.dbMu.Unlock()
+
+	var firstErr error
+	for _, db := range []*sql.DB{tdb, mdb} {
+		if db == nil {
+			continue
+		}
+		_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		if err := db.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	select {
+	case <-h.closedCh:
+	default:
+		close(h.closedCh)
+	}
+	return firstErr
+}
+
+func fileExists(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+func openDB(ctx context.Context, path, expectedOrgID string, create bool, initSchema func(context.Context, *sql.DB) error, now time.Time) (*sql.DB, error) {
+	existed := fileExists(path)
+	if !create && !existed {
+		return nil, os.ErrNotExist
+	}
+	v := url.Values{}
+	v.Add("_pragma", "busy_timeout(5000)")
+	v.Add("_pragma", "auto_vacuum(INCREMENTAL)")
+	v.Add("_pragma", "journal_mode(WAL)")
+	v.Add("_pragma", "synchronous(NORMAL)")
+	v.Add("_pragma", "foreign_keys(1)")
+	v.Add("_txlock", "immediate")
+
+	db, err := sql.Open("sqlite", "file:"+path+"?"+v.Encode())
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", filepath.Base(path), err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if !existed {
+		// Ensure auto_vacuum=INCREMENTAL is set before any table allocates page 2.
+		if _, err := db.ExecContext(ctx, `PRAGMA auto_vacuum = INCREMENTAL`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set auto_vacuum on %s: %w", filepath.Base(path), err)
+		}
+		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("set WAL on %s: %w", filepath.Base(path), err)
+		}
+		if err := initSchema(ctx, db); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("init schema %s: %w", filepath.Base(path), err)
+		}
+	}
+
+	if err := verifyOrInitMeta(ctx, db, expectedOrgID, create && !existed, now); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if existed {
+		// Ensure any newer columns/tables/indexes exist on an already-owned DB (both read and write paths).
+		if err := initSchema(ctx, db); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("ensure schema %s: %w", filepath.Base(path), err)
+		}
+	}
+	return db, nil
+}
+
+func verifyOrInitMeta(ctx context.Context, db *sql.DB, expectedOrgID string, allowInsert bool, now time.Time) error {
+	var gotOrgID string
+	err := db.QueryRowContext(ctx, `SELECT org_id FROM otel_meta LIMIT 1`).Scan(&gotOrgID)
+	if err == nil {
+		if gotOrgID != expectedOrgID {
+			return ErrOrgMismatch
+		}
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		// Missing otel_meta table or unreadable file on an existing DB is treated as mismatch/corrupt.
+		return fmt.Errorf("verify otel_meta: %w", ErrOrgMismatch)
+	}
+	if !allowInsert {
+		return ErrOrgMismatch
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO otel_meta(org_id, schema_version, created_at) VALUES (?, ?, ?)`,
+		expectedOrgID, schemaVersion, now.Unix()); err != nil {
+		return fmt.Errorf("write otel_meta: %w", err)
+	}
+	return nil
+}
+
+func initTracesSchema(ctx context.Context, db *sql.DB) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS otel_meta (
+	org_id TEXT PRIMARY KEY,
+	schema_version INTEGER NOT NULL,
+	created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS acked_batches (
+	batch_id TEXT PRIMARY KEY,
+	acked_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS trace_summaries (
+	id INTEGER PRIMARY KEY,
+	trace_id TEXT NOT NULL UNIQUE,
+	request_id TEXT NOT NULL DEFAULT '',
+	service_id TEXT NOT NULL,
+	service_name TEXT NOT NULL DEFAULT '',
+	environment_id TEXT NOT NULL,
+	deployment_id TEXT NOT NULL DEFAULT '',
+	instance_id TEXT NOT NULL DEFAULT '',
+	root_span_name TEXT NOT NULL DEFAULT '',
+	root_kind TEXT NOT NULL DEFAULT '',
+	has_root INTEGER NOT NULL DEFAULT 0,
+	http_method TEXT NOT NULL DEFAULT '',
+	http_route TEXT NOT NULL DEFAULT '',
+	http_status INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'unset',
+	started_at_ns INTEGER NOT NULL,
+	ended_at_ns INTEGER NOT NULL,
+	duration_us INTEGER NOT NULL,
+	span_count INTEGER NOT NULL DEFAULT 0,
+	error_span_count INTEGER NOT NULL DEFAULT 0,
+	error_type TEXT NOT NULL DEFAULT '',
+	error_message TEXT NOT NULL DEFAULT '',
+	error_group TEXT NOT NULL DEFAULT '',
+	size_bytes INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_trace_summaries_svc_env_start
+	ON trace_summaries(service_id, environment_id, started_at_ns DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_summaries_svc_status_start
+	ON trace_summaries(service_id, status, started_at_ns DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_summaries_fifo
+	ON trace_summaries(started_at_ns ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS trace_spans (
+	id INTEGER PRIMARY KEY,
+	trace_row_id INTEGER NOT NULL,
+	trace_id TEXT NOT NULL,
+	span_id TEXT NOT NULL,
+	parent_span_id TEXT NOT NULL DEFAULT '',
+	service_id TEXT NOT NULL,
+	service_name TEXT NOT NULL DEFAULT '',
+	environment_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL DEFAULT '',
+	start_ns INTEGER NOT NULL,
+	duration_us INTEGER NOT NULL,
+	status TEXT NOT NULL DEFAULT 'unset',
+	status_message TEXT NOT NULL DEFAULT '',
+	attrs_json TEXT NOT NULL DEFAULT '{}',
+	events_json TEXT NOT NULL DEFAULT '[]',
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	UNIQUE(trace_id, span_id),
+	FOREIGN KEY(trace_row_id) REFERENCES trace_summaries(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_trace_spans_trace_start
+	ON trace_spans(trace_id, start_ns ASC);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_svc_time
+	ON trace_spans(service_id, environment_id, start_ns DESC);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_row_id
+	ON trace_spans(trace_row_id);
+CREATE INDEX IF NOT EXISTS idx_trace_spans_start
+	ON trace_spans(start_ns);
+
+CREATE TABLE IF NOT EXISTS trace_usage (
+	service_id TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	bytes INTEGER NOT NULL DEFAULT 0,
+	trace_count INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(service_id, environment_id)
+) WITHOUT ROWID;
+`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return err
+	}
+	// Idempotently add request_id on pre-existing per-org traces.db files.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE trace_summaries ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return err
+	}
+	_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_trace_summaries_request_id ON trace_summaries(request_id) WHERE request_id != ''`)
+	return err
+}
+
+func initMetricsSchema(ctx context.Context, db *sql.DB) error {
+	const ddl = `
+CREATE TABLE IF NOT EXISTS otel_meta (
+	org_id TEXT PRIMARY KEY,
+	schema_version INTEGER NOT NULL,
+	created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS acked_batches (
+	batch_id TEXT PRIMARY KEY,
+	acked_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS service_red_1m (
+	service_id TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	bucket_ts INTEGER NOT NULL,
+	operation_key TEXT NOT NULL,
+	requests INTEGER NOT NULL DEFAULT 0,
+	errors INTEGER NOT NULL DEFAULT 0,
+	duration_sum_us INTEGER NOT NULL DEFAULT 0,
+	duration_max_us INTEGER NOT NULL DEFAULT 0,
+	hist_blob BLOB NOT NULL,
+	PRIMARY KEY(service_id, environment_id, bucket_ts, operation_key)
+);
+CREATE INDEX IF NOT EXISTS idx_red_1m_bucket ON service_red_1m(bucket_ts);
+
+CREATE TABLE IF NOT EXISTS service_red_1h (
+	service_id TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	bucket_ts INTEGER NOT NULL,
+	operation_key TEXT NOT NULL,
+	requests INTEGER NOT NULL DEFAULT 0,
+	errors INTEGER NOT NULL DEFAULT 0,
+	duration_sum_us INTEGER NOT NULL DEFAULT 0,
+	duration_max_us INTEGER NOT NULL DEFAULT 0,
+	hist_blob BLOB NOT NULL,
+	PRIMARY KEY(service_id, environment_id, bucket_ts, operation_key)
+);
+CREATE INDEX IF NOT EXISTS idx_red_1h_bucket ON service_red_1h(bucket_ts);
+
+CREATE TABLE IF NOT EXISTS metric_usage (
+	service_id TEXT NOT NULL,
+	environment_id TEXT NOT NULL,
+	bytes INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(service_id, environment_id)
+) WITHOUT ROWID;
+`
+	_, err := db.ExecContext(ctx, ddl)
+	return err
+}

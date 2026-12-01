@@ -5,12 +5,13 @@ import (
 	"maps"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 381 {
-		t.Fatalf("%d commands, want 381", n)
+	if n := len(All()); n != 395 {
+		t.Fatalf("%d commands, want 395", n)
 	}
 }
 
@@ -236,5 +237,51 @@ func TestCLIOnlyParamsHidden(t *testing.T) {
 	}
 	if !names["value"] || names["value-file"] || !names[DataParam] {
 		t.Errorf("variable set tool params: %v", names)
+	}
+}
+
+func TestOtelRange(t *testing.T) {
+	oldNow := otelNow
+	otelNow = func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) }
+	defer func() { otelNow = oldNow }()
+
+	red, ok := Lookup("otel red")
+	if !ok {
+		t.Fatal("otel red missing")
+	}
+	req, err := red.Build(Args{"org": "org_1", "service": "svc_1", "env": "env_1", "range": "1h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Query.Get("range") != "" {
+		t.Fatalf("range query should be expanded: %s", req.URL())
+	}
+	if req.Query.Get("from") != "2026-12-01T11:00:00Z" || req.Query.Get("to") != "2026-12-01T12:00:00Z" {
+		t.Fatalf("from=%s to=%s", req.Query.Get("from"), req.Query.Get("to"))
+	}
+	req, err = red.Build(Args{"org": "org_1", "service": "svc_1", "range": "7d"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Query.Get("from") != "2026-11-24T12:00:00Z" || req.Query.Get("to") != "2026-12-01T12:00:00Z" {
+		t.Fatalf("7d from=%s to=%s", req.Query.Get("from"), req.Query.Get("to"))
+	}
+	if _, err := red.Build(Args{"org": "org_1", "service": "svc_1", "range": "1h", "from": "2026-12-01T00:00:00Z"}); err == nil {
+		t.Fatal("combined range and from accepted")
+	}
+	if _, err := red.Build(Args{"org": "org_1", "service": "svc_1", "range": "91d"}); err == nil {
+		t.Fatal("91d range accepted")
+	}
+
+	pt, ok := Lookup("otel project-traces")
+	if !ok {
+		t.Fatal("otel project-traces missing")
+	}
+	req, err = pt.Build(Args{"org": "org_1", "project": "prj_1", "deployment": "dep_42"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Query.Get("deployment_id") != "dep_42" {
+		t.Fatalf("deployment_id = %q, want dep_42 (%s)", req.Query.Get("deployment_id"), req.URL())
 	}
 }

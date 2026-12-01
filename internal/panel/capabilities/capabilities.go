@@ -110,6 +110,10 @@ type Manager struct {
 	RegionalCells func(nodeID string) bool
 	// Image overrides the Valkey image (tests).
 	Image string
+	// OTelAvailable reports whether the platform berth-otel plugin is enabled. Nil: no gate.
+	OTelAvailable func(context.Context) bool
+	// OnOTelChanged is notified after a project toggles the otel capability so node OTel configs refresh.
+	OnOTelChanged func(orgID string)
 	Now   func() time.Time
 	Log   *slog.Logger
 
@@ -201,6 +205,7 @@ type ValkeyMemberView struct {
 type View struct {
 	Storage   State      `json:"storage"`
 	Analytics State      `json:"analytics"`
+	OTel      State      `json:"otel"`
 	Cron      State      `json:"cron"`
 	KV        State      `json:"kv"`
 	Queues    State      `json:"queues"`
@@ -237,6 +242,8 @@ func (m *Manager) Get(ctx context.Context, orgID, projectID string) (*View, erro
 			v.Storage.Enabled = true
 		case core.CapabilityAnalytics:
 			v.Analytics.Enabled = true
+		case core.CapabilityOTel:
+			v.OTel.Enabled = true
 		}
 	}
 	if m.D2 != nil {
@@ -353,6 +360,10 @@ func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enable
 		return nil, nil, err
 	}
 	if enabled {
+		if name == core.CapabilityOTel && m.OTelAvailable != nil && !m.OTelAvailable(ctx) {
+			return nil, nil, &Error{Status: http.StatusConflict, Code: "plugin_disabled",
+				Message: "Enable the OpenTelemetry plugin in Plugins before turning it on for a project."}
+		}
 		if core.ValkeyBacked(name) && pv != nil && pv.Status == store.ValkeyDeleting {
 			return nil, nil, errDeleting
 		}
@@ -428,6 +439,9 @@ func (m *Manager) Set(ctx context.Context, orgID, projectID, name string, enable
 		}
 	}
 	m.pushProject(ctx, orgID, p.ID)
+	if name == core.CapabilityOTel && m.OnOTelChanged != nil {
+		m.OnOTelChanged(orgID)
+	}
 	v, err := m.Get(ctx, orgID, p.ID)
 	return v, ch, err
 }

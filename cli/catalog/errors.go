@@ -36,7 +36,7 @@ var knownErrorCodes = map[string]bool{
 	"still_finishing": true, "timeout": true, "output_overflow": true, "system_resolver": true,
 	// Other documented codes.
 	"analytics_in_use": true, "github_error": true, "https_redirect": true, "kind_unsupported": true,
-	"not_integration": true, "not_production": true, "queue_full": true, "secret_key_name": true,
+	"not_integration": true, "not_production": true, "plugin_disabled": true, "queue_full": true, "secret_key_name": true,
 	"secret_pattern": true, "upload_offset": true, "url_not_allowed": true,
 }
 

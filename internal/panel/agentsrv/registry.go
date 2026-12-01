@@ -64,6 +64,9 @@ func NewRequestID() string { return NewID("req_") }
 // goroutines and must not block for long.
 type Hooks struct {
 	OnWAFEvents func(nodeID string, data []byte)
+	// OnOtelBatch persists one compressed telemetry batch from a node and returns an ack
+	// (sent asynchronously on the stream without blocking heartbeats).
+	OnOtelBatch func(ctx context.Context, nodeID string, b *agentpb.OtelTelemetryBatch) *agentpb.OtelBatchAck
 	// OnHello runs after a node connected and its row was updated. Reconciliation and route
 	// pushes go here.
 	OnHello func(ctx context.Context, node core.Node, hello *agentpb.Hello)
@@ -130,6 +133,8 @@ type conn struct {
 	switchErr     string
 	// hb is the latest heartbeat received on this connection (Registry.mu); nil until the first.
 	hb *agentpb.Heartbeat
+	// otelSem bounds concurrent OTel batch ingestions per node stream so heartbeats stay unblocked.
+	otelSem chan struct{}
 }
 
 // ControlStatus describes the node's live control stream: Path is derived from the peer
@@ -412,6 +417,7 @@ type Capabilities struct {
 	// EdgeStorage: serves EdgeHost.storage (public bucket domains as edge storage hosts).
 	EdgeStorage      bool
 	Moe              bool
+	OTel             bool
 	PanelRelay       bool
 	ListenerHandover bool
 	VolumeTransfer   bool

@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,9 +14,31 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/moehooks"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+// OTelREDObservation holds RED metrics and sample error details for OTel alert rules.
+type OTelREDObservation struct {
+	Requests           int64
+	Errors             int64
+	ErrorRate          float64 // 0..100 percent
+	P95MS              float64
+	TopOperation       string
+	SampleTraceID      string
+	SampleErrorType    string
+	SampleErrorMessage string
+}
+
+// OTelSource supplies RED metrics and per-node dropped counts for OTel alert rules (satisfied via internal/panel/otel).
+type OTelSource interface {
+	QueryRED(ctx context.Context, orgID, serviceID, envID string, window time.Duration) (OTelREDObservation, bool)
+	QueryDropped(ctx context.Context, orgID, serviceID, envID string) (map[string]uint64, bool)
+}
+
+// MoeExecutor invokes low-frequency moejs hooks (satisfied by (*moe.Manager).Execute).
+type MoeExecutor func(ctx context.Context, kind, source string, input json.RawMessage) (json.RawMessage, error)
 
 // Config wires the evaluator. Store and Notify are required; a nil source leaves its rule
 // kinds without observations (their incidents are kept as they are).
@@ -28,6 +51,10 @@ type Config struct {
 	// NodeDisk returns the used share (0-100) of a connected node's data disk; ok is false
 	// when it is unknown (an older agent, no heartbeat yet).
 	NodeDisk func(nodeID string) (usedPct float64, ok bool)
+	// OTel supplies RED latency/error metrics and drop counts for OTel alert rules (optional).
+	OTel OTelSource
+	// Moe runs optional service-level otel_alert moejs hooks on OTel alert transitions.
+	Moe MoeExecutor
 	// Storage returns the org's object storage clusters as the storage manager last saw them,
 	// and whether it has completed a pass since the panel started (objectstorage.Manager.Health).
 	// Nil: the storage kinds have no observations.
@@ -38,13 +65,24 @@ type Config struct {
 	Log      *slog.Logger
 }
 
+type otelDropDelta struct {
+	at    time.Time
+	delta uint64
+}
+
+type otelDropTracker struct {
+	lastByNode map[string]uint64
+	deltas     []otelDropDelta
+}
+
 // Manager evaluates rules and serves the rule and incident API.
 type Manager struct {
 	cfg     Config
 	started time.Time
 
-	mu     sync.Mutex
-	events map[string][]containerEvent // instance id -> recent die/oom events, oldest first
+	mu        sync.Mutex
+	events    map[string][]containerEvent // instance id -> recent die/oom events, oldest first
+	otelDrops map[string]*otelDropTracker // target key -> cumulative drop counter deltas
 
 	since map[string]time.Time // org|kind|target -> when a storage condition was first seen (mu)
 
@@ -75,7 +113,7 @@ func New(cfg Config) *Manager {
 	if cfg.Notify == nil {
 		cfg.Notify = func(notify.Event) {}
 	}
-	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, since: map[string]time.Time{}}
+	return &Manager{cfg: cfg, started: cfg.Now(), events: map[string][]containerEvent{}, otelDrops: map[string]*otelDropTracker{}, since: map[string]time.Time{}}
 }
 
 func (m *Manager) now() time.Time { return m.cfg.Now().UTC() }
@@ -175,6 +213,7 @@ type target struct {
 	project, service, env                      string // names for messages
 	preview                                    bool
 	host, monitor                              string // uptime: URL host and monitor name
+	otelAlertScript                            string // optional service.OTel.AlertScript
 	nodeName                                   string // storage member kinds: the member's node
 	replicas                                   int    // storage amplification: the cluster's copies
 	instances                                  []core.Instance
@@ -188,6 +227,7 @@ type observation struct {
 	firing  bool
 	unknown bool // keep the incident as it is: no data, or not enough history to resolve
 	value   float64
+	otel    *OTelREDObservation
 }
 
 // Evaluate runs one round over every org.
@@ -279,6 +319,9 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 		if in.http[t.serviceID+"|"+t.envID] {
 			obs = append(obs, m.observeHTTP(ctx, os, resolve(rules, KindHTTP5xx, t), t, in.now))
 		}
+		for _, kind := range []string{KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped} {
+			obs = append(obs, m.observeOTel(ctx, orgID, kind, resolve(rules, kind, t), t, in.now))
+		}
 		cpuMem = append(cpuMem, t)
 	}
 	obs = append(obs, m.observeResources(ctx, os, rules, cpuMem, in.now)...)
@@ -362,8 +405,12 @@ func (m *Manager) serviceTargets(ctx context.Context, os store.OrgStore, rules [
 			}
 			projects[svc.ProjectID] = pname
 		}
+		alertScript := ""
+		if svc.OTel != nil {
+			alertScript = svc.OTel.AlertScript
+		}
 		t := &target{key: key, projectID: svc.ProjectID, serviceID: svc.ID, envID: env.ID, project: pname, service: svc.Name,
-			env: env.Name, preview: env.Kind == core.EnvPreview, instances: []core.Instance{i}}
+			env: env.Name, preview: env.Kind == core.EnvPreview, otelAlertScript: alertScript, instances: []core.Instance{i}}
 		t.name = svc.Name + " (" + env.Name + ")"
 		if pname != "" {
 			t.name = pname + " / " + t.name
@@ -482,6 +529,93 @@ func (m *Manager) observeHTTP(ctx context.Context, os store.OrgStore, r *store.A
 	// Too few requests is not evidence either way for a rising rate; it does end an
 	// incident, so an idle service never stays firing.
 	o.firing = total >= int64(max(r.MinRequests, 1)) && o.value > r.Threshold
+	return o
+}
+
+func (m *Manager) recordOTelDrops(targetKey string, now time.Time, byNode map[string]uint64, w time.Duration) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	tr := m.otelDrops[targetKey]
+	if tr == nil {
+		tr = &otelDropTracker{lastByNode: map[string]uint64{}}
+		m.otelDrops[targetKey] = tr
+	}
+	var totalDelta uint64
+	for nodeID, cur := range byNode {
+		prev, seen := tr.lastByNode[nodeID]
+		tr.lastByNode[nodeID] = cur
+		if !seen {
+			// First sight of (nodeID, targetKey): establish baseline with delta = 0
+			// so a panel restart never fires a startup storm from pre-existing counts.
+			continue
+		}
+		if cur >= prev {
+			totalDelta += cur - prev
+		} else {
+			// Node or plugin restarted and reset its cumulative counter without
+			// disturbing any other node's baseline.
+			totalDelta += cur
+		}
+	}
+	if totalDelta > 0 {
+		tr.deltas = append(tr.deltas, otelDropDelta{at: now, delta: totalDelta})
+	}
+	cutoff := now.Add(-time.Hour)
+	kept := tr.deltas[:0]
+	var inWindow uint64
+	winStart := now.Add(-w)
+	for _, d := range tr.deltas {
+		if d.at.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, d)
+		if !d.at.Before(winStart) {
+			inWindow += d.delta
+		}
+	}
+	tr.deltas = kept
+	return inWindow
+}
+
+func (m *Manager) observeOTel(ctx context.Context, orgID, kind string, r *store.AlertRule, t *target, now time.Time) observation {
+	o := observation{kind: kind, t: t, rule: r}
+	if r == nil || !r.Enabled {
+		return o
+	}
+	if m.cfg.OTel == nil {
+		o.unknown = true
+		return o
+	}
+	w := window(r)
+	switch kind {
+	case KindOTelErrorRate, KindOTelP95Latency:
+		snap, ok := m.cfg.OTel.QueryRED(ctx, orgID, t.serviceID, t.envID, w)
+		if !ok {
+			o.unknown = true
+			return o
+		}
+		o.otel = &snap
+		if kind == KindOTelErrorRate {
+			o.value = snap.ErrorRate
+		} else {
+			o.value = snap.P95MS
+		}
+		o.firing = snap.Requests >= int64(max(r.MinRequests, 1)) && o.value > r.Threshold
+	case KindOTelDropped:
+		byNode, ok := m.cfg.OTel.QueryDropped(ctx, orgID, t.serviceID, t.envID)
+		if !ok {
+			o.unknown = true
+			return o
+		}
+		inWin := m.recordOTelDrops(orgID+"|"+t.key, now, byNode, w)
+		o.value = float64(inWin)
+		o.firing = float64(inWin) >= r.Threshold
+		// Drop deltas are tracked in memory: after a restart, wait a full window before
+		// resolving an existing open incident.
+		if !o.firing && now.Sub(m.started.UTC()) < w {
+			o.unknown = true
+		}
+	}
 	return o
 }
 
@@ -631,7 +765,7 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 					errs = append(errs, err)
 					continue
 				}
-				m.notify(orgID, o, inc, notify.StateClosed)
+				m.notify(ctx, os, orgID, o, inc, notify.StateClosed)
 			}
 		case o.unknown:
 		case o.firing && inc == nil:
@@ -642,7 +776,7 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 				errs = append(errs, err)
 				continue // not stored: notifying now could repeat after a restart
 			}
-			m.notify(orgID, o, inc, notify.StateFiring)
+			m.notify(ctx, os, orgID, o, inc, notify.StateFiring)
 		case o.firing:
 			state := ""
 			if o.rule.RepeatSeconds > 0 && now.Sub(inc.NotifiedAt) >= time.Duration(o.rule.RepeatSeconds)*time.Second {
@@ -654,14 +788,14 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 				continue
 			}
 			if state != "" {
-				m.notify(orgID, o, inc, state)
+				m.notify(ctx, os, orgID, o, inc, state)
 			}
 		case inc != nil:
 			if err := m.close(ctx, os, inc, now, o.value); err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			m.notify(orgID, o, inc, notify.StateResolved)
+			m.notify(ctx, os, orgID, o, inc, notify.StateResolved)
 		}
 	}
 	for k, inc := range byKey {
@@ -681,7 +815,7 @@ func (m *Manager) close(ctx context.Context, os store.OrgStore, inc *store.Alert
 	return os.PutAlertIncident(ctx, inc)
 }
 
-func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, state string) {
+func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o observation, inc *store.AlertIncident, state string) {
 	e := notify.Event{Kind: Event(o.kind), OrgID: orgID, Project: o.t.project, Service: o.t.service, ServiceID: o.t.serviceID,
 		Environment: o.t.env, State: state, Value: o.value, Threshold: inc.Threshold, IncidentID: inc.ID, RuleID: inc.RuleID}
 	if o.rule != nil { // a closed notice may come after the rule went away
@@ -694,6 +828,13 @@ func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, 
 		e.Node = o.t.name
 	case KindUptime:
 		e.Monitor, e.Hostname = o.t.monitor, o.t.host
+	case KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped:
+		if state != notify.StateClosed && m.cfg.Moe != nil && strings.TrimSpace(o.t.otelAlertScript) != "" {
+			if m.enrichOTelAlert(ctx, os, o, &e) {
+				m.cfg.Log.Info("otel alert suppressed by hook", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)
+				return
+			}
+		}
 	case KindStorageMemberOffline, KindStorageDisk:
 		e.Node = o.t.nodeName
 	case KindStorageAmplification:
@@ -701,6 +842,76 @@ func (m *Manager) notify(orgID string, o observation, inc *store.AlertIncident, 
 	}
 	m.cfg.Log.Info("alert", "org", orgID, "kind", o.kind, "target", o.t.key, "state", state, "incident", inc.ID)
 	m.cfg.Notify(e)
+}
+
+// enrichOTelAlert runs the optional otel_alert moejs hook and returns true if the alert
+// should be suppressed. Any hook error or timeout falls back silently to the built-in event.
+func (m *Manager) enrichOTelAlert(ctx context.Context, os store.OrgStore, o observation, e *notify.Event) (suppress bool) {
+	scriptID := strings.TrimSpace(o.t.otelAlertScript)
+	if scriptID == "" {
+		return false
+	}
+	ver, err := os.ScriptVersion(ctx, scriptID)
+	if err != nil || ver == nil || ver.ProjectID != o.t.projectID || ver.Kind != "otel_alert" {
+		m.cfg.Log.Debug("otel_alert script version invalid or missing", "service", o.t.serviceID, "script_id", scriptID, "err", err)
+		return false
+	}
+	lang, err := os.NotifyLanguage(ctx)
+	if err != nil || lang == "" {
+		lang = "zh"
+	}
+	defTitle, defMsg := notify.Render(lang, *e)
+	in := moehooks.OTelAlertInput{
+		Event:          e.Kind,
+		Service:        e.Service,
+		Environment:    e.Environment,
+		DefaultTitle:   defTitle,
+		DefaultMessage: defMsg,
+	}
+	if o.otel != nil {
+		winMins := e.Window.Minutes()
+		if winMins <= 0 {
+			winMins = 1
+		}
+		in.Operation = o.otel.TopOperation
+		in.ErrorRate = o.otel.ErrorRate
+		in.P95MS = o.otel.P95MS
+		in.RPM = float64(o.otel.Requests) / winMins
+		in.SampleTraceID = o.otel.SampleTraceID
+		in.SampleErrorType = o.otel.SampleErrorType
+		in.SampleErrorMessage = o.otel.SampleErrorMessage
+	}
+	res, err := (moehooks.Runner{Execute: moehooks.Executor(m.cfg.Moe)}).OTelAlert(ctx, ver.Source, in)
+	if err != nil {
+		m.cfg.Log.Debug("otel_alert hook fallback", "service", o.t.serviceID, "err", err)
+		return false
+	}
+	if res.Suppress {
+		return true
+	}
+	if res.Title != "" {
+		e.CustomTitle = res.Title
+	}
+	if res.Message != "" {
+		e.CustomMessage = res.Message
+	}
+	if len(res.Tags) > 0 {
+		keys := make([]string, 0, len(res.Tags))
+		for k := range res.Tags {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
+			parts = append(parts, k+"="+res.Tags[k])
+		}
+		if e.Detail == "" {
+			e.Detail = strings.Join(parts, ", ")
+		} else {
+			e.Detail += " (" + strings.Join(parts, ", ") + ")"
+		}
+	}
+	return false
 }
 
 // notifyGone settles the card of an incident whose target no longer exists. Only the stored

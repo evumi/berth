@@ -355,6 +355,7 @@ if [ "$BERTH_ROLE" = replica ] && [ "$promoted" != 1 ]; then
 			echo "berth: waiting for the primary $BERTH_PRIMARY_HOST to copy its data"; wipe; sleep 3
 		done
 	fi
+	case "$POSTGRES_USER" in ''|*[!A-Za-z0-9_.-]*) echo "invalid POSTGRES_USER" >&2; exit 1 ;; esac
 	sed -i '/ # berth-fence$/d' "$PGDATA/pg_hba.conf"
 	touch "$PGDATA/standby.signal"
 	conf="$PGDATA/postgresql.auto.conf"
@@ -458,6 +459,10 @@ done`
 var redisMemberScript = `set -eu
 umask 077
 cfg=/data/berth-redis.conf
+nl='
+'
+cr=$(printf '\r')
+case "${REDIS_PASSWORD:-}" in *"$nl"*|*"$cr"*) echo "invalid control character in REDIS_PASSWORD" >&2; exit 1 ;; esac
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 ` + ReseedGuard("/data") + `if [ "$reseed" = 1 ]; then echo "berth: discarding this replica's data to copy the primary again"; rm -rf /data/*; fi
 ` + recordStartToken + `
@@ -632,6 +637,12 @@ case "${BERTH_PG_POOL_MODE:-transaction}" in
   session) pool_mode=session; mode_version=' session' ;;
   *) echo 'invalid PostgreSQL pool mode' >&2; exit 1 ;;
 esac
+nl='
+'
+cr=$(printf '\r')
+no_ctl() { case "$1" in *"$nl"*|*"$cr"*) echo "invalid control character in database credential" >&2; exit 1 ;; esac; }
+case "$POSTGRES_USER" in ''|*[!A-Za-z0-9_.-]*) echo "invalid POSTGRES_USER" >&2; exit 1 ;; esac
+no_ctl "${POSTGRES_PASSWORD:-}"
 esc() { printf '%s' "$1" | sed 's/"/""/g'; }
 umask 077
 printf '"%s" "%s"\n' "$(esc "$POSTGRES_USER")" "$(esc "$POSTGRES_PASSWORD")" > /etc/pgbouncer/userlist.txt
@@ -718,6 +729,13 @@ exit "$status"`
 // With external TLS files present, a second ProxySQL listens on 3307 in front of the first one
 // and requires TLS of every user (use_ssl); it reads its certificate from its datadir.
 const proxysqlTemplate = `set -eu
+nl='
+'
+cr=$(printf '\r')
+no_ctl() { case "$1" in *"$nl"*|*"$cr"*) echo "invalid control character in database credential" >&2; exit 1 ;; esac; }
+no_ctl "${MYSQL_ROOT_PASSWORD:-}"
+no_ctl "${MYSQL_USER:-}"
+no_ctl "${MYSQL_PASSWORD:-}"
 esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
 umask 077
 servers=""
@@ -822,6 +840,10 @@ const AgentSearchDomain = "agent.berth.internal"
 // In forwarder mode (ARCHITECTURE §11 "Agent forwarder") no such proxy runs: the agents forward
 // the slug and the dataplane of the external-port node serves the TLS port.
 const haproxyRedisTemplate = `set -eu
+nl='
+'
+cr=$(printf '\r')
+case "${REDIS_PASSWORD:-}" in *"$nl"*|*"$cr"*|*\"*) echo "invalid character in REDIS_PASSWORD" >&2; exit 1 ;; esac
 cfg=/tmp/haproxy.cfg
 cat > $cfg <<'EOF'
 # @CONFIG@
@@ -966,6 +988,72 @@ func ProxyImage(kind string) string {
 		return HAProxyImage
 	}
 	return ""
+}
+
+// ProxySecretEnv returns only the credential environment variables required by kind's database
+// proxy container so unrelated user-supplied variables never enter managed proxy containers.
+func ProxySecretEnv(kind string, env map[string]string) map[string]string {
+	out := map[string]string{}
+	var keys []string
+	switch kind {
+	case "postgres":
+		keys = []string{"POSTGRES_USER", "POSTGRES_PASSWORD"}
+	case "mysql":
+		keys = []string{"MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD"}
+	case "redis":
+		keys = []string{"REDIS_PASSWORD"}
+	}
+	for _, k := range keys {
+		if v, ok := env[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// ValidateCredentialVariable checks whether value is safe for database credential key on a
+// database service of kind (preventing config-file / newline injection in member and proxy
+// startup scripts). Empty kind checks all known credential keys.
+func ValidateCredentialVariable(kind, key, value string) error {
+	checkNoCtl := func() error {
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return fmt.Errorf("%s must not contain newline or null characters", key)
+		}
+		return nil
+	}
+	switch key {
+	case "POSTGRES_USER":
+		if kind == "" || kind == "postgres" {
+			if value == "" {
+				return fmt.Errorf("%s must not be empty", key)
+			}
+			for i := 0; i < len(value); i++ {
+				c := value[i]
+				if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '.' || c == '-') {
+					return fmt.Errorf("%s may only contain letters, digits, _, . and -", key)
+				}
+			}
+		}
+	case "POSTGRES_PASSWORD":
+		if kind == "" || kind == "postgres" {
+			return checkNoCtl()
+		}
+	case "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD":
+		if kind == "" || kind == "mysql" {
+			return checkNoCtl()
+		}
+	case "REDIS_PASSWORD":
+		if kind == "" || kind == "redis" {
+			if strings.ContainsAny(value, "\r\n\x00\"") {
+				return fmt.Errorf("%s must not contain quotes, newlines or null characters", key)
+			}
+		}
+	case "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_REPLICA_KEY":
+		if kind == "" || kind == "mongodb" {
+			return checkNoCtl()
+		}
+	}
+	return nil
 }
 
 // ProxyCommand is the command of kind's proxy instances.

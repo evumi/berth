@@ -75,6 +75,8 @@ message AgentMessage {
     ContainerEvent event = 5;
     ExecOutput exec_output = 6;
     bytes waf_events_json = 7;
+    // Batched, gzip-compressed RED histograms and sampled trace summaries/spans from berth-otel.
+    OtelTelemetryBatch otel_batch = 8;
   }
 }
 
@@ -225,6 +227,8 @@ message Hello {
   // while still evaluating the others, so the panel does not send them, warns, and keeps the
   // static 503 for fail-closed hosts that carry one.
   bool waf_rate_limit = 85;
+  // Understands SetOtelPlugin, SetOtelConfig, RunContainer.otel and OtelTelemetryBatch.
+  bool otel = 86;
   // Understands the DatabaseControl op proxy_read (PostgreSQL _ro databases and the MySQL read
   // user's hostgroup behind the replica proxies) and DatabaseControlResult.lag_seconds, and serves
   // RedisRoute.read_members on its forwarder. False (older agents): the panel sends neither, and
@@ -269,6 +273,8 @@ message ConfigStatus {
   // The agent serves shared preview database gateways (EnvConfig.databases) and maps
   // RunContainer.database_hosts to the container's gateway. false: older agents.
   bool database_gateway = 6;
+  // OTLP/gRPC gateway port on each environment bridge (0: disabled).
+  int32 otel_grpc_port = 7;
 }
 
 message EdgeStatus {
@@ -376,6 +382,8 @@ message Heartbeat {
   // The node's database external ingress listeners (Hello.db_ingress) and their last end-to-end
   // checks; unset: the node has none or an older agent.
   DBIngressStatus db_ingress = 29;
+  // JSON-encoded core.OTelPluginStatus when berth-otel is configured on this node.
+  bytes otel_status_json = 30;
   // The object storage gateway's counters per environment (docs/ARCHITECTURE.md "Object storage
   // gateway"); unset: no environment lists storage members here, or an older agent.
   S3GatewayStatus s3_gateway = 380;
@@ -717,6 +725,10 @@ message PanelMessage {
     PitrBaseBackup pitr_base_backup = 64;
     PitrRestorePrepare pitr_restore_prepare = 65;
     PitrRestoreFinish pitr_restore_finish = 66;
+    // OpenTelemetry plugin lifecycle, per-node org/service telemetry config, and batch acks.
+    SetOtelPlugin otel_plugin = 67;
+    SetOtelConfig otel_config = 68;
+    OtelBatchAck otel_batch_ack = 69;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1126,6 +1138,8 @@ message RunContainer {
   int32 healthcheck_interval_seconds = 27;
   int32 healthcheck_timeout_seconds = 28;
   int32 healthcheck_start_period_seconds = 29;
+  // OpenTelemetry bridge gateway injection and instance identity (Agents with Hello.otel).
+  OtelContainerSpec otel = 30;
 }
 message ContainerFile {
   string path = 1;     // absolute path inside the container
@@ -1402,6 +1416,8 @@ message EdgeHost {
   // Active check timeout: the service's health.timeout_seconds, as Traefik's check uses.
   // 0 (an older panel): 2 s. An older agent ignores the field and keeps its fixed 2 s.
   int32 health_timeout_seconds = 17;
+  // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
+  bytes otel_rum_json = 18;
   // A public bucket's download domain. When set the host is an anonymous, read-only edge storage
   // host: the gate, toolbar, WAF, scripts, geo routing and analytics fields above are ignored,
   // and only an agent with Hello.edge_storage understands it. Unset: an ordinary application host.
@@ -1990,6 +2006,108 @@ message SetGeoIP {
 
 // Read-only, bounded in-memory snapshot; no journal or container log access.
 message ReadEdgeLogs {}
+
+// ---------- OpenTelemetry plugin & telemetry uplink (docs/proposals/service-otel.md) ----------
+
+message SetOtelPlugin {
+  bool enabled = 1;
+  string version = 2;
+  string sha256 = 3;
+  string url = 4;
+  int32 cpu_limit = 5;
+  int32 memory_limit_mb = 6;
+  // Optional OTLP/gRPC bridge gateway port on this node (0 disables gRPC ingress).
+  int32 grpc_port = 7;
+}
+
+// SetOtelConfig pushes the active destinations (with decrypted headers over mTLS only),
+// per-service retention/sampling overrides (including dynamic moejs decisions), and
+// optional Traefik router -> org/service mappings for edge root spans.
+message SetOtelConfig {
+  repeated OtelOrgConfig orgs = 1;
+  // Ingress nodes only: Traefik router name -> service identity for edge root spans.
+  repeated OtelEdgeRoute edge_routes = 2;
+}
+
+message OtelOrgConfig {
+  string org_id = 1;
+  string org_slug = 2;
+  repeated OtelDestConfig destinations = 3;
+  repeated OtelServicePolicy services = 4;
+}
+
+message OtelDestConfig {
+  string id = 1;
+  string target_type = 2;       // "external" | "service"
+  string protocol = 3;          // "http" | "grpc"
+  // For "external": public HTTPS base URL; for "service": panel-verified backend host:port.
+  string endpoint = 4;
+  map<string, string> headers = 5; // plaintext only over mTLS, never persisted on disk
+  repeated string signals = 6;     // "traces", "metrics", "logs"
+  repeated string project_ids = 7; // empty = all projects in org
+  bool include_previews = 8;
+  bool enabled = 9;
+}
+
+message OtelServicePolicy {
+  string service_id = 1;
+  string environment_id = 2;
+  string service_name = 3;
+  double traces_sampler_ratio = 4;
+  int32 slow_threshold_ms = 5;
+  double store_normal_ratio = 6;
+  repeated string signals = 7;
+  bool enabled = 8;
+}
+
+message OtelEdgeRoute {
+  string router = 1; // Traefik router name (e.g. r-<domainID>@file)
+  string org_id = 2;
+  string project_id = 3;
+  string project_slug = 4;
+  string environment_id = 5;
+  string environment_name = 6;
+  string service_id = 7;
+  string service_name = 8;
+  string environment_kind = 9;
+}
+
+// OtelContainerSpec travels inside RunContainer when the service has OTel active.
+message OtelContainerSpec {
+  bool enabled = 1;
+  string org_id = 2;
+  string project_id = 3;
+  string project_slug = 4;
+  string environment_id = 5;
+  string environment_name = 6;
+  string environment_kind = 7;
+  string service_id = 8;
+  string service_slug = 9;
+  string service_name = 10;
+  string deployment_id = 11;
+  string instance_id = 12;
+  string version = 13;
+  string protocol = 14; // "http/protobuf" | "grpc"
+  repeated string signals = 15;
+  double traces_sampler_ratio = 16;
+  int32 slow_threshold_ms = 17;
+  double store_normal_ratio = 18;
+}
+
+// OtelTelemetryBatch carries gzip-compressed JSON of compact RED 1m histogram buckets and
+// sampled trace summaries/spans from berth-otel -> berth-agent -> berth-panel.
+message OtelTelemetryBatch {
+  string batch_id = 1;
+  string node_id = 2;
+  bytes gzip_payload = 3;
+}
+
+// OtelBatchAck acknowledges persistence of OtelTelemetryBatch and optionally applies backpressure.
+message OtelBatchAck {
+  string batch_id = 1;
+  bool accepted = 2;
+  int32 throttle_ms = 3;
+}
 
 // ---------- PostgreSQL point-in-time recovery ----------
 

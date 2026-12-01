@@ -524,4 +524,32 @@ func TestContextAndSearch(t *testing.T) {
 	if _, text = callTool(t, offline, toolSearch, nil); !strings.Contains(text, `"groups"`) || strings.Contains(text, `"group":"platform"`) {
 		t.Fatalf("groups %.400s", text)
 	}
+	// Passing method without query or group searches matching commands instead of listing groups.
+	_, text = callTool(t, offline, toolSearch, map[string]any{"method": "delete", "limit": 5})
+	var delOut struct {
+		Data struct {
+			Commands []searchHit `json:"commands"`
+			Matched  int         `json:"matched"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &delOut); err != nil || len(delOut.Data.Commands) == 0 || delOut.Data.Matched == 0 {
+		t.Fatalf("method-only search: %s", text)
+	}
+	for _, h := range delOut.Data.Commands {
+		if h.Method != "DELETE" {
+			t.Fatalf("method-only search returned %s %s", h.Method, h.Command)
+		}
+	}
+	// When even a single hit exceeds maxBytes, include it and report truncated=true.
+	tiny := connect(t, Options{Doer: &fakeDoer{}, MaxResultBytes: 120})
+	_, text = callTool(t, tiny, toolSearch, map[string]any{"query": "service get", "limit": 1})
+	var tinyOut struct {
+		Truncated bool `json:"truncated"`
+		Data      struct {
+			Commands []searchHit `json:"commands"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(text), &tinyOut); err != nil || !tinyOut.Truncated || len(tinyOut.Data.Commands) != 1 {
+		t.Fatalf("single oversized hit should be included with truncated=true: %s", text)
+	}
 }

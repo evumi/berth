@@ -13,7 +13,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 )
 
-// publicDNS resolves every backup endpoint to a public documentation address, except names
+// publicDNS resolves every backup endpoint to a public routable address, except names
 // starting with "internal", which resolve to 10.0.0.5.
 func publicDNS(_ context.Context, host string) ([]netip.Addr, error) {
 	if strings.HasPrefix(host, "internal") {
@@ -22,7 +22,7 @@ func publicDNS(_ context.Context, host string) ([]netip.Addr, error) {
 	if host == "" {
 		return nil, errors.New("no host")
 	}
-	return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+	return []netip.Addr{netip.MustParseAddr("93.184.215.14")}, nil
 }
 
 func countServices(t *testing.T, h *harness, orgID string) int {

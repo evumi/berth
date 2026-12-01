@@ -100,3 +100,80 @@ func TestBoundedAndSanitized(t *testing.T) {
 		t.Fatal("oversize input accepted")
 	}
 }
+
+func TestOTelSampling(t *testing.T) {
+	out, err := runner(`{"traces_sampler_ratio":1.7,"slow_threshold_ms":10,"store_normal_ratio":-0.5}`).OTelSampling(context.Background(), "", OTelSamplingInput{ServiceID: "svc_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.TracesSamplerRatio == nil || *out.TracesSamplerRatio != 1.0 {
+		t.Fatalf("traces_sampler_ratio = %v, want 1.0", out.TracesSamplerRatio)
+	}
+	if out.SlowThresholdMS == nil || *out.SlowThresholdMS != 50 {
+		t.Fatalf("slow_threshold_ms = %v, want 50", out.SlowThresholdMS)
+	}
+	if out.StoreNormalRatio == nil || *out.StoreNormalRatio != 0.0 {
+		t.Fatalf("store_normal_ratio = %v, want 0.0", out.StoreNormalRatio)
+	}
+	out2, err := runner(`{"slow_threshold_ms":999999}`).OTelSampling(context.Background(), "", OTelSamplingInput{})
+	if err != nil || out2.SlowThresholdMS == nil || *out2.SlowThresholdMS != 60000 || out2.TracesSamplerRatio != nil {
+		t.Fatalf("upper clamp: %+v %v", out2, err)
+	}
+	if _, err := runner(`{"traces_sampler_ratio":0.5,"unknown":true}`).OTelSampling(context.Background(), "", OTelSamplingInput{}); err == nil {
+		t.Fatal("accepted unknown field")
+	}
+}
+
+func TestOTelAlert(t *testing.T) {
+	longTitle := "Err\r\n" + strings.Repeat("a", 300)
+	longMsg := "line1\nline2\x00" + strings.Repeat("b", 5000)
+	raw, _ := json.Marshal(map[string]any{
+		"suppress": false,
+		"severity": "warn",
+		"title":    longTitle,
+		"message":  longMsg,
+		"tags":     map[string]string{"team\x07": "checkout\r\n" + strings.Repeat("c", 300)},
+	})
+	out, err := runner(string(raw)).OTelAlert(context.Background(), "", OTelAlertInput{Event: "service.otel_error_rate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Severity != "warning" || len(out.Title) != 256 || strings.ContainsAny(out.Title, "\r\n") {
+		t.Fatalf("title/severity = %q / %q (%d)", out.Severity, out.Title, len(out.Title))
+	}
+	if len(out.Message) != 4096 || strings.ContainsRune(out.Message, 0) || !strings.Contains(out.Message, "\n") {
+		t.Fatalf("message len=%d", len(out.Message))
+	}
+	if out.Tags["team"] == "" || len(out.Tags["team"]) != 256 || strings.ContainsAny(out.Tags["team"], "\r\n") {
+		t.Fatalf("tags = %+v", out.Tags)
+	}
+	for _, bad := range []string{
+		`{"severity":"fatal"}`,
+		`{"tags":{"\u0000":"x"}}`,
+		`{"extra":1}`,
+	} {
+		if _, err := runner(bad).OTelAlert(context.Background(), "", OTelAlertInput{}); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}
+
+func TestOTelErrorGroup(t *testing.T) {
+	out, err := runner(`{"fingerprint":"db-timeout-users","label":"Users DB timeout"}`).OTelErrorGroup(context.Background(), "", OTelErrorGroupInput{Service: "api"})
+	if err != nil || out.Fingerprint != "db-timeout-users" || out.Label != "Users DB timeout" {
+		t.Fatalf("got %+v %v", out, err)
+	}
+	for _, bad := range []string{
+		`{}`,
+		`{"fingerprint":""}`,
+		`{"fingerprint":"bad\nfp"}`,
+		`{"fingerprint":"` + strings.Repeat("x", 129) + `"}`,
+		`{"fingerprint":"ok","label":"bad\rlabel"}`,
+		`{"fingerprint":"ok","label":"` + strings.Repeat("y", 129) + `"}`,
+		`{"fingerprint":"ok","extra":true}`,
+	} {
+		if _, err := runner(bad).OTelErrorGroup(context.Background(), "", OTelErrorGroupInput{}); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+}

@@ -105,6 +105,7 @@ type Store struct {
 	buildTokens      map[string]time.Time         // OIDC jti -> expiry
 	regCreds         map[string]*regCred          // registry credentials
 	rl               *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
+	otelDests        map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.

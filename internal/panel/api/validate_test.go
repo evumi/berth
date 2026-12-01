@@ -151,3 +151,44 @@ func TestErrorMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeServiceExtraPortsAndOTel(t *testing.T) {
+	base := func() core.Service {
+		s := core.Service{
+			Name:   "collector",
+			Slug:   "collector",
+			Source: core.Source{Type: core.SourceImage, Image: "nginx:1.27"},
+			Port:   3000,
+		}
+		s.Defaults()
+		return s
+	}
+
+	// ExtraPorts canonicalized ascending.
+	s := base()
+	s.ExtraPorts = []int{4318, 4317}
+	if err := normalizeService(&s); err != nil {
+		t.Fatalf("valid extra_ports rejected: %v", err)
+	}
+	if len(s.ExtraPorts) != 2 || s.ExtraPorts[0] != 4317 || s.ExtraPorts[1] != 4318 {
+		t.Fatalf("extra_ports not sorted: %v", s.ExtraPorts)
+	}
+
+	// Platform services reject extra_ports and non-off OTel.
+	plat := base()
+	plat.Platform = core.PlatformValkey
+	plat.ExtraPorts = []int{4317}
+	if err := normalizeService(&plat); err == nil {
+		t.Fatal("platform service accepted extra_ports")
+	}
+	plat = base()
+	plat.Platform = core.PlatformValkey
+	plat.OTel = &core.ServiceOTel{Mode: core.OTelModeAuto}
+	if err := normalizeService(&plat); err == nil {
+		t.Fatal("platform service accepted otel mode=auto")
+	}
+	plat.OTel = &core.ServiceOTel{Mode: core.OTelModeOff}
+	if err := normalizeService(&plat); err != nil {
+		t.Fatalf("platform service rejected otel mode=off: %v", err)
+	}
+}

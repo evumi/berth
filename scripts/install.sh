@@ -357,32 +357,38 @@ cleanup() {
 
 sha_of() { sha256sum "$1" | cut -d ' ' -f 1; }
 
-# install_file SRC DST MODE: atomic replace (temp file next to DST + rename); prints nothing.
+# install_file SRC DST MODE: atomic replace (mktemp next to DST + rename); prints nothing.
 # Returns 0 when DST changed, 1 when it already had this content.
 install_file() {
+	[ ! -L "$2" ] || die "refusing to overwrite symlink $2"
 	if [ -f "$2" ] && [ "$(sha_of "$1")" = "$(sha_of "$2")" ]; then
 		chmod "$3" "$2"
 		return 1
 	fi
-	cp "$1" "$2.berth-new"
-	chmod "$3" "$2.berth-new"
-	mv -f "$2.berth-new" "$2"
+	tmp_dst=$(mktemp "$(dirname "$2")/.berth-new.XXXXXX")
+	cp "$1" "$tmp_dst"
+	chmod "$3" "$tmp_dst"
+	mv -f "$tmp_dst" "$2"
 	return 0
 }
 
 # install_binary SRC DST: like install_file (0755) and keeps the replaced binary as DST.prev,
 # as the self-update does.
 install_binary() {
+	[ ! -L "$2" ] || die "refusing to overwrite symlink $2"
 	if [ -f "$2" ] && [ "$(sha_of "$1")" = "$(sha_of "$2")" ]; then
 		return 1
 	fi
-	cp "$1" "$2.berth-new"
-	chmod 0755 "$2.berth-new"
-	if [ -f "$2" ]; then
-		cp -p "$2" "$2.prev.berth-new"
-		mv -f "$2.prev.berth-new" "$2.prev"
+	tmp_dst=$(mktemp "$(dirname "$2")/.berth-new.XXXXXX")
+	cp "$1" "$tmp_dst"
+	chmod 0755 "$tmp_dst"
+	if [ -f "$2" ] && [ ! -L "$2" ]; then
+		[ ! -L "$2.prev" ] || die "refusing to overwrite symlink $2.prev"
+		tmp_prev=$(mktemp "$(dirname "$2")/.berth-prev.XXXXXX")
+		cp -p "$2" "$tmp_prev"
+		mv -f "$tmp_prev" "$2.prev"
 	fi
-	mv -f "$2.berth-new" "$2"
+	mv -f "$tmp_dst" "$2"
 	return 0
 }
 
@@ -470,7 +476,7 @@ gv_install_apt() {
 	command -v apt-get >/dev/null 2>&1 && command -v gpg >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1 || return 1
 	gv_deb_arch=$(dpkg --print-architecture 2>/dev/null) || return 1
 	case "$gv_deb_arch" in amd64 | arm64) ;; *) return 1 ;; esac
-	curl -fsSL --proto '=https' --tlsv1.2 https://gvisor.dev/archive.key -o "$TMP/gvisor.key" || return 1
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://gvisor.dev/archive.key -o "$TMP/gvisor.key" || return 1
 	gpg --batch --yes --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg "$TMP/gvisor.key" || return 1
 	printf 'deb [arch=%s signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] %s release main\n' \
 		"$gv_deb_arch" "$GV_RELEASES" >/etc/apt/sources.list.d/gvisor.list
@@ -492,8 +498,8 @@ gv_install_binary() {
 	*) return 1 ;;
 	esac
 	gv_url="$GV_RELEASES/release/latest/$gv_arch/gvisor.tar.bz2"
-	curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2" "$gv_url" || return 1
-	curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2.sha512" "$gv_url.sha512" || return 1
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2" "$gv_url" || return 1
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$TMP/gvisor.tar.bz2.sha512" "$gv_url.sha512" || return 1
 	gv_want=$(awk 'NR == 1 { print $1 }' "$TMP/gvisor.tar.bz2.sha512")
 	gv_got=$(sha512sum "$TMP/gvisor.tar.bz2" | cut -d ' ' -f 1)
 	case "$gv_want" in '' | *[!a-f0-9]*) return 1 ;; esac
@@ -846,7 +852,7 @@ check_host() {
 install_docker() {
 	step "Installing Docker Engine (get.docker.com)"
 	TMP_DOCKER="$TMP/get-docker.sh"
-	curl -fsSL --proto '=https' --tlsv1.2 https://get.docker.com -o "$TMP_DOCKER" || die "could not download get.docker.com"
+	curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 https://get.docker.com -o "$TMP_DOCKER" || die "could not download get.docker.com"
 	sh "$TMP_DOCKER" || die "the Docker install script failed"
 	systemctl enable --now docker.service >/dev/null 2>&1 || true
 }
@@ -1019,6 +1025,9 @@ verify_release() {
 		if command -v minisign >/dev/null 2>&1; then
 			minisign -V -q -P "$RELEASE_PUBKEY" -m "$SRC_DIR/SHA256SUMS" -x "$SRC_DIR/SHA256SUMS.minisig" >/dev/null 2>&1 ||
 				die "the signature of SHA256SUMS does not verify against the Berth release key: do not install this"
+			trusted_comment=$(awk 'NR == 3 { sub(/\r$/, ""); print; exit }' "$SRC_DIR/SHA256SUMS.minisig")
+			[ "$trusted_comment" = "trusted comment: berth $VERSION SHA256SUMS" ] ||
+				die "the signature trusted comment does not match release $VERSION: do not install this"
 			SIGNED=1
 			info "SHA256SUMS signature verified (minisign)"
 		elif [ "$REQUIRE_SIG" = 1 ]; then
@@ -1106,17 +1115,24 @@ prepare_dirs() {
 }
 
 backup_db() {
-	[ -f "$PANEL_DATA/berth.db" ] || return 0
+	[ -f "$PANEL_DATA/berth.db" ] && [ ! -L "$PANEL_DATA/berth.db" ] || return 0
 	bdir="$PANEL_DATA/backups"
+	[ ! -L "$bdir" ] || die "refusing to use symlinked backup directory $bdir"
 	mkdir -p "$bdir"
 	b="$bdir/install-pre-$VERSION-$(date -u +%Y%m%dT%H%M%SZ).db"
-	cp -p "$PANEL_DATA/berth.db" "$b"
-	if [ -f "$PANEL_DATA/berth.db-wal" ]; then
-		cp -p "$PANEL_DATA/berth.db-wal" "$b-wal"
-	fi
-	chown -R "$SERVICE_USER:$SERVICE_USER" "$bdir"
+	tmp_b=$(mktemp "$bdir/.install-pre.XXXXXX")
+	cp -P -p "$PANEL_DATA/berth.db" "$tmp_b"
+	chown "$SERVICE_USER:$SERVICE_USER" "$bdir" "$tmp_b"
 	chmod 0700 "$bdir"
-	chmod 0600 "$b"
+	chmod 0600 "$tmp_b"
+	mv -f "$tmp_b" "$b"
+	if [ -f "$PANEL_DATA/berth.db-wal" ] && [ ! -L "$PANEL_DATA/berth.db-wal" ]; then
+		tmp_wal=$(mktemp "$bdir/.install-pre-wal.XXXXXX")
+		cp -P -p "$PANEL_DATA/berth.db-wal" "$tmp_wal"
+		chown "$SERVICE_USER:$SERVICE_USER" "$tmp_wal"
+		chmod 0600 "$tmp_wal"
+		mv -f "$tmp_wal" "$b-wal"
+	fi
 	# Keep the newest 3 installer backups (the panel prunes its own pre-*.db separately).
 	# shellcheck disable=SC2012 # names are ours: install-pre-<version>-<timestamp>.db
 	ls -1t "$bdir"/install-pre-*.db 2>/dev/null | awk 'NR > 3' | while IFS= read -r old; do
@@ -1125,11 +1141,23 @@ backup_db() {
 	info "database backed up to $b"
 }
 
+run_panel_version_unprivileged() {
+	[ -f "$PANEL_BIN" ] && [ ! -L "$PANEL_BIN" ] && [ -x "$PANEL_BIN" ] || return 0
+	if id "$SERVICE_USER" >/dev/null 2>&1; then
+		if command -v runuser >/dev/null 2>&1; then
+			runuser -u "$SERVICE_USER" -- "$PANEL_BIN" --version 2>/dev/null || true
+		elif command -v su >/dev/null 2>&1; then
+			su -s /bin/sh "$SERVICE_USER" -c '"$1" --version' -- _ "$PANEL_BIN" 2>/dev/null || true
+		fi
+	fi
+}
+
 install_binaries() {
 	step "Installing berth $VERSION"
 	INSTALLED=''
-	if [ -x "$PANEL_BIN" ]; then
-		INSTALLED=$("$PANEL_BIN" --version 2>/dev/null || true)
+	if [ -x "$PANEL_BIN" ] && [ ! -L "$PANEL_BIN" ]; then
+		# PANEL_BIN is owned by SERVICE_USER for self-updates; never execute it as root.
+		INSTALLED=$(run_panel_version_unprivileged)
 		valid_version "$INSTALLED" || INSTALLED=''
 	fi
 	if [ -n "$INSTALLED" ] && [ "$INSTALLED" != "$VERSION" ]; then

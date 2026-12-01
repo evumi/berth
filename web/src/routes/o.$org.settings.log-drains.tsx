@@ -22,6 +22,7 @@ import { can, toastError, useOrgRole } from '@/components/shell'
 import { Dot, ErrorState, PageActions, RowStat, Segmented } from '@/components/common'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { ConfirmDialog } from '@/components/confirm'
+import { OTelDestinations } from '@/components/otel-destinations'
 import { Button } from '@/components/ui/button'
 import { Checkbox, Field, Input, Radio } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
@@ -143,6 +144,7 @@ function LogDrains() {
           onConfirm={() => remove.mutate(removing.id)}
         />
       )}
+      <OTelDestinations org={org} />
     </section>
   )
 }

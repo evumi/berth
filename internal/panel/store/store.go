@@ -145,6 +145,7 @@ type SystemStore interface {
 
 	EdgeLogSystemStore
 	RuntimeLogSystemStore
+	OTelSystemStore
 
 	// GitHub App installations by GitHub's installation id (webhooks arrive without an org).
 	InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error)
@@ -374,6 +375,7 @@ type OrgStore interface {
 
 	HTTPSStore
 	RuntimeLogStore
+	OTelStore
 	OrgID() string
 	Get(ctx context.Context) (*core.Org, error)
 	// UpdateQuotas writes the org's name, quotas and settings (terminal_for_members).

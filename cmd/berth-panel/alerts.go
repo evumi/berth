@@ -13,6 +13,7 @@ import (
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/panel/alerts"
 	"github.com/evumi/berth/internal/panel/notify"
+	"github.com/evumi/berth/internal/panel/otel"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/uptime"
 )
@@ -42,8 +43,35 @@ func nodeDisk(hb heartbeats) func(string) (float64, bool) {
 	}
 }
 
-func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
-	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, Log: log.With("component", "alerts")})
+type otelAlertAdapter struct{ m *otel.Manager }
+
+func (a otelAlertAdapter) QueryRED(ctx context.Context, orgID, serviceID, envID string, window time.Duration) (alerts.OTelREDObservation, bool) {
+	s, ok := a.m.QueryAlertRED(ctx, orgID, serviceID, envID, window)
+	if !ok {
+		return alerts.OTelREDObservation{}, false
+	}
+	return alerts.OTelREDObservation{
+		Requests:           s.Requests,
+		Errors:             s.Errors,
+		ErrorRate:          s.ErrorRate,
+		P95MS:              s.P95MS,
+		TopOperation:       s.TopOperation,
+		SampleTraceID:      s.SampleTraceID,
+		SampleErrorType:    s.SampleErrorType,
+		SampleErrorMessage: s.SampleErrorMessage,
+	}, true
+}
+
+func (a otelAlertAdapter) QueryDropped(ctx context.Context, orgID, serviceID, envID string) (map[string]uint64, bool) {
+	return a.m.QueryAlertDropped(ctx, orgID, serviceID, envID)
+}
+
+func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), otelMgr *otel.Manager, moeExec alerts.MoeExecutor, publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
+	var otelSrc alerts.OTelSource
+	if otelMgr != nil {
+		otelSrc = otelAlertAdapter{m: otelMgr}
+	}
+	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, OTel: otelSrc, Moe: moeExec, Log: log.With("component", "alerts")})
 	u := uptime.New(uptime.Config{Store: db, AllowPrivate: f.uptimeAllowPrivate, Guard: outbound.PublicGuard{LocalAddrs: hostAddrsWith(publicIP)},
 		Log: log.With("component", "uptime")})
 	return a, u

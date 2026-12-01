@@ -61,8 +61,16 @@ function useCredentials(org: string, serviceId: string, envId: string, scope: st
   }, [scope])
   React.useEffect(() => {
     if (!value) return
-    const id = setTimeout(() => setState((s) => (s.value === value ? { ...s, value: null } : s)), REVEAL_TTL_MS)
-    return () => clearTimeout(id)
+    const clear = () => setState((s) => (s.value === value ? { ...s, value: null } : s))
+    const id = setTimeout(clear, REVEAL_TTL_MS)
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') clear()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      clearTimeout(id)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [value])
   const get = React.useCallback(async () => {
     if (value) return value

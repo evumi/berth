@@ -166,11 +166,12 @@ type searchGroup struct {
 var words = regexp.MustCompile(`[a-z0-9]+`)
 
 // search scores visible commands against the query: name and group words count most, then the
-// description, the path and the parameter names.
-func (s *server) search(query, group, method string, limit int, defaults map[string]string) any {
+// description, the path and the parameter names. It caps the returned slice within maxBytes
+// without injecting string markers into commands, reporting truncated=true when trimmed.
+func (s *server) search(query, group, method string, limit, maxBytes int, defaults map[string]string) (any, bool) {
 	terms := words.FindAllString(strings.ToLower(query), -1)
 	method = strings.ToUpper(method)
-	if len(terms) == 0 && group == "" {
+	if len(terms) == 0 && group == "" && method == "" {
 		counts := map[string]int{}
 		for _, c := range catalog.All() {
 			if s.access(c).tool != "" {
@@ -183,7 +184,7 @@ func (s *server) search(query, group, method string, limit int, defaults map[str
 				out = append(out, searchGroup{Group: g.Name, Use: g.Use, Commands: counts[g.Name]})
 			}
 		}
-		return map[string]any{"groups": out, "hint": "pass query or group to list commands"}
+		return map[string]any{"groups": out, "hint": "pass query or group to list commands"}, false
 	}
 	type scored struct {
 		c     catalog.Command
@@ -226,14 +227,27 @@ func (s *server) search(query, group, method string, limit int, defaults map[str
 	}
 	sort.SliceStable(hits, func(i, j int) bool { return hits[i].score > hits[j].score })
 	out := []searchHit{}
+	used := 64 // JSON envelope overhead
+	truncated := false
 	for _, h := range hits[:min(len(hits), limit)] {
 		c := h.c
-		out = append(out, searchHit{Command: c.Name, Use: c.Use, Method: c.Method, Path: c.Path, Scope: c.Scope,
+		item := searchHit{Command: c.Name, Use: c.Use, Method: c.Method, Path: c.Path, Scope: c.Scope,
 			HighRisk: c.HighRisk || highRiskGroups[c.Group], ReadOnly: c.ReadOnly, Tool: s.access(c).tool,
 			Destructive: c.Destructive, Idempotent: c.Idempotent,
-			Params: s.schema(c, defaults), CLI: usage(c)})
+			Params: s.schema(c, defaults), CLI: usage(c)}
+		itemBytes := size(item) + 1
+		if maxBytes > 0 && used+itemBytes > maxBytes {
+			truncated = true
+			if len(out) > 0 {
+				break
+			}
+			out = append(out, item)
+			break
+		}
+		out = append(out, item)
+		used += itemBytes
 	}
-	return map[string]any{"commands": out, "matched": len(hits)}
+	return map[string]any{"commands": out, "matched": len(hits)}, truncated
 }
 
 // usage is the command's CLI synopsis.

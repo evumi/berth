@@ -2,8 +2,23 @@
 // Types follow the API JSON; helpers here are pure so they can be unit tested.
 
 export const ALERT_KINDS = [
-  'crash_loop', 'oom', 'health_check', 'uptime', 'http_5xx', 'cpu', 'memory', 'node_disk',
-  'storage_member_offline', 'storage_no_quorum', 'storage_no_leader', 'storage_repair', 'storage_disk', 'storage_amplification',
+  'crash_loop',
+  'oom',
+  'health_check',
+  'uptime',
+  'http_5xx',
+  'cpu',
+  'memory',
+  'otel_error_rate',
+  'otel_p95_latency',
+  'otel_dropped',
+  'node_disk',
+  'storage_member_offline',
+  'storage_no_quorum',
+  'storage_no_leader',
+  'storage_repair',
+  'storage_disk',
+  'storage_amplification',
 ] as const
 export type AlertKind = (typeof ALERT_KINDS)[number]
 
@@ -16,7 +31,7 @@ export interface Bounds {
 export interface AlertKindInfo {
   kind: string
   event: string
-  threshold: (Bounds & { integer: boolean; unit: 'count' | 'percent' }) | null
+  threshold: (Bounds & { integer: boolean; unit: 'count' | 'percent' | 'ms' }) | null
   window: (Bounds & { integer?: boolean }) | null
   min_requests: Bounds | null
   default_enabled: boolean

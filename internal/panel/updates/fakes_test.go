@@ -46,7 +46,17 @@ func newTestKey(t *testing.T) testKey {
 
 func (k testKey) sign(t *testing.T, data []byte) []byte {
 	t.Helper()
-	sig, err := k.priv.Sign(data, minisign.SignOptions{Hashed: true, TrustedComment: "berth test"})
+	return k.signComment(t, data, "berth test")
+}
+
+func (k testKey) signRelease(t *testing.T, tag string, data []byte) []byte {
+	t.Helper()
+	return k.signComment(t, data, ReleaseTrustedComment(tag))
+}
+
+func (k testKey) signComment(t *testing.T, data []byte, comment string) []byte {
+	t.Helper()
+	sig, err := k.priv.Sign(data, minisign.SignOptions{Hashed: true, TrustedComment: comment})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +111,7 @@ func buildRelease(t *testing.T, tag string, key *testKey, panelBin []byte) fakeR
 	}
 	files[SumsAsset] = []byte(sums.String())
 	if key != nil {
-		files[SigAsset] = key.sign(t, files[SumsAsset])
+		files[SigAsset] = key.signRelease(t, tag, files[SumsAsset])
 	}
 	return fakeRelease{tag: tag, assets: files}
 }

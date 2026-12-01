@@ -526,6 +526,10 @@ func installHTTPS() {
 				if len(via) >= 5 {
 					return fmt.Errorf("too many redirects")
 				}
+				// Do not forward Git credentials across host/subdomain redirects.
+				if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+					req.Header.Del("Authorization")
+				}
 				return nil
 			},
 		}

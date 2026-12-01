@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -941,5 +942,68 @@ func TestReconcileDoesNotBlockPublishing(t *testing.T) {
 	close(box2.release)
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBuildRequestExtractsTraceAndSpanIDs(t *testing.T) {
+	const (
+		tidHex = "4bf92f3577b34da6a3ce929d0e0e4736"
+		sidHex = "00f067aa0ba902b7"
+	)
+	now := time.Unix(1700000000, 0)
+	cases := []struct {
+		name      string
+		line      string
+		wantTrace string
+		wantSpan  string
+	}{
+		{
+			name:      "json snake_case",
+			line:      `{"level":"info","msg":"paid","trace_id":"` + tidHex + `","span_id":"` + sidHex + `"}`,
+			wantTrace: tidHex,
+			wantSpan:  sidHex,
+		},
+		{
+			name:      "json camelCase uppercase",
+			line:      `{"level":"error","traceId":"` + strings.ToUpper(tidHex) + `","spanId":"` + strings.ToUpper(sidHex) + `"}`,
+			wantTrace: tidHex,
+			wantSpan:  sidHex,
+		},
+		{
+			name:      "logfmt unquoted",
+			line:      `ts=2026-12-01 level=info msg="ok" trace_id=` + tidHex + ` span_id=` + sidHex,
+			wantTrace: tidHex,
+			wantSpan:  sidHex,
+		},
+		{
+			name:      "logfmt quoted",
+			line:      `level=warn trace_id="` + tidHex + `" span_id='` + sidHex + `'`,
+			wantTrace: tidHex,
+			wantSpan:  sidHex,
+		},
+		{
+			name:      "all zeros ignored",
+			line:      `{"trace_id":"00000000000000000000000000000000","span_id":"0000000000000000"}`,
+			wantTrace: "",
+			wantSpan:  "",
+		},
+		{
+			name:      "wrong lengths ignored",
+			line:      `trace_id=1234 span_id=abcd`,
+			wantTrace: "",
+			wantSpan:  "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := buildRequest([]*record{{res: resource{OrgID: "org_1", ServiceName: "api"}, at: now, observed: now, line: tc.line}}, "1.0.0")
+			lr := req.ResourceLogs[0].ScopeLogs[0].LogRecords[0]
+			if got := hex.EncodeToString(lr.TraceId); got != tc.wantTrace {
+				t.Fatalf("TraceId = %q (len %d), want %q", got, len(lr.TraceId), tc.wantTrace)
+			}
+			if got := hex.EncodeToString(lr.SpanId); got != tc.wantSpan {
+				t.Fatalf("SpanId = %q (len %d), want %q", got, len(lr.SpanId), tc.wantSpan)
+			}
+		})
 	}
 }

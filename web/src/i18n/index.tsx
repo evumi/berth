@@ -147,7 +147,7 @@ export function fmtDate(l: Lang, iso: string | undefined): string {
 export function fmtDateTime(l: Lang, iso: string | undefined): string {
   if (!iso) return '—'
   const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return '—'
+  if (Number.isNaN(d.getTime()) || d.getTime() <= 0) return '—'
   return d.toLocaleString(l === 'zh' ? 'zh-CN' : 'en', {
     month: 'short',
     day: 'numeric',

@@ -5,7 +5,7 @@ import { useLang } from '.'
 const zh = {
   docs: '文档', home: 'Berth 首页', console: '控制台', menu: '目录', openMenu: '打开目录', closeMenu: '关闭目录', github: 'GitHub', issues: '问题反馈',
   navLabel: '文档目录', search: '搜索命令', searchHint: '按 / 搜索',
-  start: '开始', mcp: 'MCP', apps: '应用', llms: 'llms.txt', reference: '命令参考', noMatch: '没有匹配的命令。',
+  start: '开始', mcp: 'MCP', apps: '应用', platform: '平台', llms: 'llms.txt', reference: '命令参考', noMatch: '没有匹配的命令。',
   onThisPage: '本页', viewLabel: '查看方式', viewPage: '页面', viewMarkdown: 'Markdown',
   copyMarkdown: '复制 Markdown', copyPrompt: '复制提示词', copied: '已复制', copyFailed: '复制失败，请手动选择文字。',
   markdownLoading: '正在加载 Markdown', previous: '上一篇', next: '下一篇', previousCommand: '上一条', nextCommand: '下一条',
@@ -21,7 +21,7 @@ const zh = {
 const en: typeof zh = {
   docs: 'Docs', home: 'Berth home', console: 'Console', menu: 'Menu', openMenu: 'Open the menu', closeMenu: 'Close the menu', github: 'GitHub', issues: 'Issues',
   navLabel: 'Documentation', search: 'Search commands', searchHint: 'Press / to search',
-  start: 'Get started', mcp: 'MCP', apps: 'Apps', llms: 'llms.txt', reference: 'Command reference', noMatch: 'No matching commands.',
+  start: 'Get started', mcp: 'MCP', apps: 'Apps', platform: 'Platform', llms: 'llms.txt', reference: 'Command reference', noMatch: 'No matching commands.',
   onThisPage: 'On this page', viewLabel: 'View as', viewPage: 'Page', viewMarkdown: 'Markdown',
   copyMarkdown: 'Copy Markdown', copyPrompt: 'Copy prompt', copied: 'Copied', copyFailed: 'Copy failed. Select the text by hand.',
   markdownLoading: 'Loading Markdown', previous: 'Previous', next: 'Next', previousCommand: 'Previous', nextCommand: 'Next',

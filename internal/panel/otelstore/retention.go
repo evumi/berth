@@ -1,0 +1,502 @@
+package otelstore
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/evumi/berth/internal/core"
+)
+
+const (
+	pruneChunkSize     = 2000
+	red1mRetentionDays = 7
+)
+
+// OrgUsage reports disk footprint, trace count, and oldest trace timestamp for
+// one organization without creating any directory or database file.
+func (s *Store) OrgUsage(ctx context.Context, orgID, orgSlug string, maxBytes int64, retentionDays int) (core.OTelOrgStorageUsage, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytesPerOrg
+	}
+	if retentionDays <= 0 {
+		retentionDays = DefaultRetentionDays
+	}
+	usage := core.OTelOrgStorageUsage{
+		OrgID:         orgID,
+		OrgSlug:       orgSlug,
+		MaxBytes:      maxBytes,
+		RetentionDays: retentionDays,
+	}
+
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil {
+		return usage, err
+	}
+	if h == nil {
+		return usage, nil
+	}
+	defer release()
+
+	usage.TracesBytes = dbDiskBytes(h.tracesPath)
+	usage.MetricsBytes = dbDiskBytes(h.metricsPath)
+	usage.TotalBytes = usage.TracesBytes + usage.MetricsBytes
+
+	tdb, err := h.getTracesDB(ctx, false, s.now())
+	if err != nil {
+		return usage, err
+	}
+	if tdb != nil {
+		var (
+			count int64
+			minNS sql.NullInt64
+		)
+		if err := tdb.QueryRowContext(ctx, `SELECT COUNT(*), MIN(started_at_ns) FROM trace_summaries`).Scan(&count, &minNS); err != nil {
+			return usage, err
+		}
+		usage.TraceCount = count
+		if count > 0 && minNS.Valid && minNS.Int64 > 0 {
+			t := time.Unix(0, minNS.Int64).UTC()
+			usage.OldestTraceAt = &t
+		}
+	}
+	return usage, nil
+}
+
+// AllOrgUsage collects storage usage for all organizations in orgs (map[orgID]orgSlug)
+// that currently have on-disk OTel storage, sorted by TotalBytes descending.
+func (s *Store) AllOrgUsage(ctx context.Context, orgs map[string]string, maxBytes int64, retentionDays int) ([]core.OTelOrgStorageUsage, error) {
+	out := []core.OTelOrgStorageUsage{}
+	for orgID, orgSlug := range orgs {
+		if err := ValidateOrgSlug(orgSlug); err != nil {
+			continue
+		}
+		dir := s.orgDir(orgSlug)
+		if !fileExists(filepath.Join(dir, "traces.db")) && !fileExists(filepath.Join(dir, "metrics.db")) {
+			continue
+		}
+		u, err := s.OrgUsage(ctx, orgID, orgSlug, maxBytes, retentionDays)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].TotalBytes != out[j].TotalBytes {
+			return out[i].TotalBytes > out[j].TotalBytes
+		}
+		return out[i].OrgSlug < out[j].OrgSlug
+	})
+	return out, nil
+}
+
+// PruneOrg enforces dual-trigger FIFO retention (age limit AND per-org byte cap)
+// for a single organization and reclaims physical disk space via incremental
+// vacuum and WAL truncation.
+func (s *Store) PruneOrg(ctx context.Context, orgID, orgSlug string, retentionDays int, maxBytes int64, now time.Time) (int64, error) {
+	if retentionDays <= 0 {
+		retentionDays = DefaultRetentionDays
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytesPerOrg
+	}
+	if now.IsZero() {
+		now = s.now()
+	} else {
+		now = now.UTC()
+	}
+
+	h, release, err := s.acquire(ctx, orgID, orgSlug, false)
+	if err != nil {
+		return 0, err
+	}
+	if h == nil {
+		return 0, nil
+	}
+	defer release()
+
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	tdb, err := h.getTracesDB(ctx, false, now)
+	if err != nil {
+		return 0, err
+	}
+	mdb, err := h.getMetricsDB(ctx, false, now)
+	if err != nil {
+		return 0, err
+	}
+
+	var deletedTraces int64
+
+	// 1. Time-based retention.
+	traceCutoffNS := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).UnixNano()
+	if tdb != nil {
+		for {
+			n, err := deleteTracesBefore(ctx, tdb, traceCutoffNS, pruneChunkSize)
+			deletedTraces += n
+			if err != nil {
+				return deletedTraces, err
+			}
+			if n < pruneChunkSize {
+				break
+			}
+		}
+		_, _ = tdb.ExecContext(ctx, `DELETE FROM acked_batches WHERE acked_at < ?`, now.Add(-ackRetention).Unix())
+	}
+
+	var deletedMetrics int64
+	if mdb != nil {
+		red1mCutoff := now.Add(-time.Duration(min(retentionDays, red1mRetentionDays)) * 24 * time.Hour).Unix()
+		red1hCutoff := now.Add(-time.Duration(retentionDays) * 24 * time.Hour).Unix()
+		n1m, err := deleteMetricBucketsBefore(ctx, mdb, "service_red_1m", red1mCutoff, pruneChunkSize)
+		deletedMetrics += n1m
+		if err != nil {
+			if deletedMetrics > 0 {
+				_ = refreshMetricUsage(ctx, mdb)
+			}
+			return deletedTraces, err
+		}
+		n1h, err := deleteMetricBucketsBefore(ctx, mdb, "service_red_1h", red1hCutoff, pruneChunkSize)
+		deletedMetrics += n1h
+		if err != nil {
+			if deletedMetrics > 0 {
+				_ = refreshMetricUsage(ctx, mdb)
+			}
+			return deletedTraces, err
+		}
+		if deletedMetrics > 0 {
+			if err := refreshMetricUsage(ctx, mdb); err != nil {
+				return deletedTraces, err
+			}
+			deletedMetrics = 0
+		}
+		_, _ = mdb.ExecContext(ctx, `DELETE FROM acked_batches WHERE acked_at < ?`, now.Add(-ackRetention).Unix())
+	}
+
+	// Reclaim space freed by time-based deletes before evaluating disk budget.
+	reclaimDB(ctx, tdb)
+	reclaimDB(ctx, mdb)
+
+	// 2. Size-based FIFO eviction when disk footprint exceeds maxBytes.
+	watermark := (maxBytes * 85) / 100
+	metricsMax := (maxBytes * 20) / 100
+	metricsWatermark := (metricsMax * 85) / 100
+
+	metricsBytes := dbDiskBytes(h.metricsPath)
+
+	// 2a. Trim metrics.db first whenever it exceeds its 20% share of maxBytes (oldest
+	// 1m buckets first, then oldest 1h buckets), then re-measure totalBytes so oversized
+	// metrics never force unnecessary trace eviction.
+	if mdb != nil && metricsBytes > metricsMax {
+		for _, table := range []string{"service_red_1m", "service_red_1h"} {
+			for metricsBytes > metricsWatermark {
+				n, err := deleteOldestMetricBuckets(ctx, mdb, table, pruneChunkSize)
+				deletedMetrics += n
+				if err != nil {
+					if deletedMetrics > 0 {
+						_ = refreshMetricUsage(ctx, mdb)
+					}
+					return deletedTraces, err
+				}
+				if n == 0 {
+					break
+				}
+				reclaimDB(ctx, mdb)
+				newMetricsBytes := dbDiskBytes(h.metricsPath)
+				if newMetricsBytes >= metricsBytes {
+					var rem int64
+					if err := mdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&rem); err != nil || rem == 0 {
+						break
+					}
+				}
+				metricsBytes = newMetricsBytes
+			}
+			if metricsBytes <= metricsWatermark {
+				break
+			}
+		}
+		if deletedMetrics > 0 {
+			if err := refreshMetricUsage(ctx, mdb); err != nil {
+				return deletedTraces, err
+			}
+			reclaimDB(ctx, mdb)
+		}
+	}
+
+	tracesBytes := dbDiskBytes(h.tracesPath)
+	metricsBytes = dbDiskBytes(h.metricsPath)
+	totalBytes := tracesBytes + metricsBytes
+
+	// 2b. Evict oldest traces until total <= 85% watermark.
+	if tdb != nil && totalBytes > maxBytes {
+		for totalBytes > watermark {
+			excess := totalBytes - watermark
+			n, err := deleteOldestTracesForBytes(ctx, tdb, tracesBytes, excess, pruneChunkSize)
+			deletedTraces += n
+			if err != nil {
+				return deletedTraces, err
+			}
+			if n == 0 {
+				break
+			}
+			reclaimDB(ctx, tdb)
+			newTracesBytes := dbDiskBytes(h.tracesPath)
+			metricsBytes = dbDiskBytes(h.metricsPath)
+			newTotal := newTracesBytes + metricsBytes
+			if newTotal >= totalBytes {
+				// Re-check if any traces remain; if file is already at minimum schema pages, stop.
+				var rem int64
+				if err := tdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM trace_summaries`).Scan(&rem); err != nil || rem == 0 {
+					break
+				}
+			}
+			tracesBytes = newTracesBytes
+			totalBytes = newTotal
+		}
+	}
+
+	// 3. Final incremental vacuum + WAL truncate checkpoint.
+	reclaimDB(ctx, tdb)
+	reclaimDB(ctx, mdb)
+
+	return deletedTraces, nil
+}
+
+type traceRowMeta struct {
+	id        int64
+	serviceID string
+	envID     string
+	sizeBytes int64
+}
+
+func deleteTracesBefore(ctx context.Context, db *sql.DB, cutoffNS int64, limit int) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, service_id, environment_id, size_bytes
+		FROM trace_summaries
+		WHERE started_at_ns < ?
+		ORDER BY started_at_ns ASC, id ASC
+		LIMIT ?`, cutoffNS, limit)
+	if err != nil {
+		return 0, err
+	}
+	var victims []traceRowMeta
+	for rows.Next() {
+		var m traceRowMeta
+		if err := rows.Scan(&m.id, &m.serviceID, &m.envID, &m.sizeBytes); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		victims = append(victims, m)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(victims) == 0 {
+		return 0, nil
+	}
+	if err := deleteTraceVictims(ctx, tx, victims); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(victims)), nil
+}
+
+func deleteOldestTracesForBytes(ctx context.Context, db *sql.DB, currentDBBytes, excessBytes int64, maxRows int) (int64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var totalCount int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM trace_summaries`).Scan(&totalCount); err != nil {
+		return 0, err
+	}
+	if totalCount == 0 {
+		return 0, nil
+	}
+
+	// Estimate rows to evict using current on-disk average bytes per trace.
+	// Because currentDBBytes includes fixed schema pages, avgBytesPerTrace > marginal
+	// row size, so excessBytes / avgBytesPerTrace converges smoothly toward the 85%
+	// watermark without overshooting and wiping newest traces.
+	avgBytesPerTrace := max(currentDBBytes/totalCount, int64(summaryOverhead))
+	toDelete := int(min(max(excessBytes/avgBytesPerTrace, int64(1)), int64(maxRows)))
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, service_id, environment_id, size_bytes
+		FROM trace_summaries
+		ORDER BY started_at_ns ASC, id ASC
+		LIMIT ?`, toDelete)
+	if err != nil {
+		return 0, err
+	}
+	var victims []traceRowMeta
+	for rows.Next() {
+		var m traceRowMeta
+		if err := rows.Scan(&m.id, &m.serviceID, &m.envID, &m.sizeBytes); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		victims = append(victims, m)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, err
+	}
+	if len(victims) == 0 {
+		return 0, nil
+	}
+	if err := deleteTraceVictims(ctx, tx, victims); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(victims)), nil
+}
+
+func deleteTraceVictims(ctx context.Context, tx *sql.Tx, victims []traceRowMeta) error {
+	// Delete in batches of <= 500 to stay comfortably under SQLite's bind parameter limit.
+	const batchMax = 500
+	for start := 0; start < len(victims); start += batchMax {
+		end := min(start+batchMax, len(victims))
+		chunk := victims[start:end]
+		args := make([]any, len(chunk))
+		for i, m := range chunk {
+			args[i] = m.id
+		}
+		ph := placeholders(len(chunk))
+		// Explicit span delete in addition to ON DELETE CASCADE guarantees cleanup even if FK is bypassed.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_spans WHERE trace_row_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM trace_summaries WHERE id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+
+	type delta struct {
+		bytes int64
+		count int64
+	}
+	byKey := map[[2]string]*delta{}
+	for _, m := range victims {
+		k := [2]string{m.serviceID, m.envID}
+		d := byKey[k]
+		if d == nil {
+			d = &delta{}
+			byKey[k] = d
+		}
+		d.bytes += m.sizeBytes
+		d.count++
+	}
+	for k, d := range byKey {
+		if err := addTraceUsage(ctx, tx, k[0], k[1], -d.bytes, -d.count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteMetricBucketsBefore(ctx context.Context, db *sql.DB, table string, cutoffSec int64, chunk int) (int64, error) {
+	var total int64
+	for {
+		res, err := db.ExecContext(ctx, `DELETE FROM `+table+`
+			WHERE rowid IN (SELECT rowid FROM `+table+` WHERE bucket_ts < ? ORDER BY bucket_ts ASC LIMIT ?)`,
+			cutoffSec, chunk)
+		if err != nil {
+			return total, err
+		}
+		n, _ := res.RowsAffected()
+		total += n
+		if n < int64(chunk) {
+			return total, nil
+		}
+	}
+}
+
+func deleteOldestMetricBuckets(ctx context.Context, db *sql.DB, table string, chunk int) (int64, error) {
+	res, err := db.ExecContext(ctx, `DELETE FROM `+table+`
+		WHERE rowid IN (SELECT rowid FROM `+table+` ORDER BY bucket_ts ASC LIMIT ?)`,
+		chunk)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
+// refreshMetricUsage recomputes metric_usage from live rows so it never grows monotonically
+// across time-based or size-based deletions.
+func refreshMetricUsage(ctx context.Context, db *sql.DB) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM metric_usage`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO metric_usage(service_id, environment_id, bytes)
+		SELECT service_id, environment_id, SUM(bytes) FROM (
+			SELECT service_id, environment_id, SUM(? + LENGTH(CAST(operation_key AS BLOB)) + LENGTH(hist_blob)) AS bytes
+			FROM service_red_1m GROUP BY service_id, environment_id
+			UNION ALL
+			SELECT service_id, environment_id, SUM(? + LENGTH(CAST(operation_key AS BLOB)) + LENGTH(hist_blob)) AS bytes
+			FROM service_red_1h GROUP BY service_id, environment_id
+		) GROUP BY service_id, environment_id`, redRowOverhead, redRowOverhead); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func reclaimDB(ctx context.Context, db *sql.DB) {
+	if db == nil {
+		return
+	}
+	// Drain the freelist fully using 4096-page (~16 MiB) incremental batches so even
+	// multi-gigabyte deletions (up to the 100 GB per-org cap) compact completely before
+	// step 2 decides whether live rows still need eviction. Strict monotonic decrease of
+	// freePages plus ctx cancellation guarantees termination.
+	const pagesPerPass = 4096
+	var prevFree int64 = -1
+	for ctx.Err() == nil {
+		var freePages int64
+		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&freePages); err != nil || freePages == 0 {
+			break
+		}
+		if prevFree >= 0 && freePages >= prevFree {
+			break
+		}
+		prevFree = freePages
+		if _, err := db.ExecContext(ctx, `PRAGMA incremental_vacuum(4096)`); err != nil {
+			break
+		}
+		if freePages <= pagesPerPass {
+			break
+		}
+	}
+	_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+}
+
+func dbDiskBytes(dbPath string) int64 {
+	return fileSize(dbPath) + fileSize(dbPath+"-wal")
+}
+
+func fileSize(path string) int64 {
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return 0
+	}
+	return st.Size()
+}

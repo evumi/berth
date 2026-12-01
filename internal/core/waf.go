@@ -206,7 +206,7 @@ func ValidateWAFExclusions(xs []WAFExclusion) error {
 		return wafInvalid("exclusions")
 	}
 	for _, x := range xs {
-		if x.RuleID < 900000 || x.RuleID > 999999 || len(x.Note) > 256 || len(x.PathPrefix) > 256 || strings.ContainsAny(x.PathPrefix, "\r\n\x00") || x.PathPrefix != "" && !strings.HasPrefix(x.PathPrefix, "/") {
+		if x.RuleID < 900000 || x.RuleID > 999999 || len(x.Note) > 256 || len(x.PathPrefix) > 256 || strings.ContainsAny(x.PathPrefix, "\r\n\x00\\") || x.PathPrefix != "" && !strings.HasPrefix(x.PathPrefix, "/") {
 			return wafInvalid("exclusion")
 		}
 		if x.Target != "" && !wafTarget.MatchString(x.Target) && x.Target != "ARGS_NAMES" && x.Target != "REQUEST_BODY" && x.Target != "REQUEST_FILENAME" {

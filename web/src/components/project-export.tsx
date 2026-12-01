@@ -21,6 +21,7 @@ export function ProjectExport({ org, project, slug }: { org: string; project: st
   const [passphrase, setPassphrase] = React.useState('')
   const short = values && passphrase.length < MIN_PASSPHRASE
   const run = useMutation({
+    gcTime: 0,
     mutationFn: () =>
       transferApi.exportOrg(org, { project_ids: [project], ...(values ? { include_values: true, passphrase } : {}) }),
     onSuccess: (text) => {
@@ -33,6 +34,7 @@ export function ProjectExport({ org, project, slug }: { org: string; project: st
       toastError(t, e)
     },
   })
+  React.useEffect(() => () => run.reset(), [])
   return (
     <Card>
       <CardHeader className={SEC_HEAD} title={x.exportTitle} description={x.exportHint} />

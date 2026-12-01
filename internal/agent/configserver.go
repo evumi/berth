@@ -3,13 +3,16 @@ package agent
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
 	"net/url"
+	"strings"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agent/configsrv"
 	"github.com/evumi/berth/internal/agent/docker"
+	"github.com/evumi/berth/internal/agent/otelplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
@@ -18,13 +21,20 @@ import (
 // listening on the environment networks that exist already (containers from before a restart).
 // A new listener refreshes the isolation rules, which let containers reach their own gateway on
 // the config port.
-func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies, nodeID string) (*configsrv.Server, func(), error) {
+func newConfigServer(ctx context.Context, cfg Config, envProxies EnvProxies, nodeID string, otel *otelplugin.Manager, otelGRPCPort int) (*configsrv.Server, func(), error) {
 	cli, err := cfg.Engine.NewClient()
 	if err != nil {
 		return nil, nil, fmt.Errorf("docker client: %w", err)
 	}
 	ccfg := configsrv.Config{Port: cfg.ConfigPort, KVPort: cfg.KVPort, KVReadPort: cfg.KVReadPort, Docker: configsrv.DockerAPI{Client: cli}, Log: cfg.Logger.With("component", "config"),
 		NodeID: nodeID}
+	if otel != nil {
+		ccfg.OtelHandler = otel.ServeHTTP
+		if otelGRPCPort > 0 {
+			ccfg.OtelGRPCPort = otelGRPCPort
+			ccfg.OtelGRPCHandler = otel.ServeGRPC
+		}
+	}
 	// Queue and alarm deliveries go to the consumer's containers on this node, at their
 	// backend bindings.
 	if ip, err := netip.ParseAddr(cfg.BackendIP); err == nil {
@@ -186,3 +196,189 @@ const (
 	EnvKVURL     = "BERTH_KV_URL"
 	EnvKVReadURL = "BERTH_KV_READ_URL"
 )
+
+// withOtelEnv rewrites OTEL_EXPORTER_OTLP_ENDPOINT to this node's bridge gateway, injects the
+// per-instance HMAC Bearer token into OTEL_EXPORTER_OTLP_HEADERS (and req.Redact), registers the
+// instance and its secret redactor with the local otelplugin, and stamps berth.otel.* container
+// labels so an agent restart recovers token authentication without restarting tenant containers.
+func (d *dispatcher) withOtelEnv(ctx context.Context, req *agentpb.RunContainer) (*agentpb.RunContainer, bool) {
+	spec := req.GetOtel()
+	if spec == nil || !spec.GetEnabled() || d.otel == nil || !d.otel.Enabled() || d.config == nil {
+		return req, false
+	}
+	baseURL := d.config.Network(ctx, req.GetNetwork())
+	plannedGRPC := ""
+	calledPlanned := false
+	if baseURL == "" {
+		if p, ok := d.config.(interface {
+			PlannedOtelEndpoints(ctx context.Context, network string) (string, string)
+		}); ok {
+			baseURL, plannedGRPC = p.PlannedOtelEndpoints(ctx, req.GetNetwork())
+			calledPlanned = true
+		}
+	}
+	if baseURL == "" {
+		return req, false
+	}
+	endpoint := baseURL + "/v1/otel"
+	fallbackToHTTP := false
+	if spec.GetProtocol() == core.OTelSDKProtocolGRPC {
+		hp := ""
+		if g, ok := d.config.(interface{ OtelGRPCURL(network string) string }); ok {
+			hp = g.OtelGRPCURL(req.GetNetwork())
+		}
+		if hp == "" {
+			hp = plannedGRPC
+		}
+		if hp == "" && !calledPlanned {
+			if p, ok := d.config.(interface {
+				PlannedOtelEndpoints(ctx context.Context, network string) (string, string)
+			}); ok {
+				_, hp = p.PlannedOtelEndpoints(ctx, req.GetNetwork())
+			}
+		}
+		if hp != "" {
+			endpoint = "http://" + hp
+		} else {
+			fallbackToHTTP = true
+		}
+	}
+
+	c := proto.Clone(req).(*agentpb.RunContainer)
+	if c.Env == nil {
+		c.Env = map[string]string{}
+	}
+	if c.Labels == nil {
+		c.Labels = map[string]string{}
+	} else {
+		c.Labels = maps.Clone(c.Labels)
+	}
+
+	// Collect private container secrets for berth-otel span/log/metric redaction (Hard Rule #5).
+	redactVals := append([]string(nil), c.GetRedact()...)
+	for k, v := range c.Env {
+		if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
+			redactVals = append(redactVals, v)
+		}
+	}
+	for _, f := range c.GetFiles() {
+		if len(f.GetContent()) > 0 {
+			redactVals = append(redactVals, string(f.GetContent()))
+		}
+	}
+	existingHeaders := c.Env["OTEL_EXPORTER_OTLP_HEADERS"]
+	for _, v := range extractOTLPHeaderSecretValues(existingHeaders) {
+		redactVals = append(redactVals, v)
+	}
+
+	instID := spec.GetInstanceId()
+	if instID == "" {
+		instID = c.GetInstanceId()
+	}
+	envID := spec.GetEnvironmentId()
+	if envID == "" {
+		envID = c.Labels["berth.env"]
+	}
+	depID := spec.GetDeploymentId()
+	if depID == "" {
+		depID = c.Labels["berth.deployment"]
+	}
+
+	tok := d.otel.RegisterInstance(otelplugin.InstanceIdentity{
+		Network:      c.GetNetwork(),
+		OrgID:        spec.GetOrgId(),
+		OrgSlug:      c.Labels[otelplugin.LabelOtelOrgSlug],
+		ProjectID:    spec.GetProjectId(),
+		ProjectSlug:  spec.GetProjectSlug(),
+		EnvID:        envID,
+		EnvName:      spec.GetEnvironmentName(),
+		EnvKind:      spec.GetEnvironmentKind(),
+		ServiceID:    spec.GetServiceId(),
+		ServiceSlug:  spec.GetServiceSlug(),
+		ServiceName:  spec.GetServiceName(),
+		DeploymentID: depID,
+		InstanceID:   instID,
+		Version:      spec.GetVersion(),
+		Signals:      spec.GetSignals(),
+		Redact:       redactVals,
+	})
+
+	hdrVal := mergeOTLPHeaders(existingHeaders, tok)
+	c.Env["OTEL_EXPORTER_OTLP_ENDPOINT"] = endpoint
+	if fallbackToHTTP {
+		c.Env["OTEL_EXPORTER_OTLP_PROTOCOL"] = core.OTelSDKProtocolHTTP
+	}
+	c.Env["OTEL_EXPORTER_OTLP_HEADERS"] = hdrVal
+	c.Redact = append(c.Redact, tok, "authorization=Bearer "+tok, hdrVal)
+	c.Redact = append(c.Redact, extractOTLPHeaderSecretValues(existingHeaders)...)
+
+	// Persist non-secret identity labels for zero-downtime agent restart recovery.
+	c.Labels[otelplugin.LabelOtelEnabled] = "1"
+	setLabelIf := func(k, v string) {
+		if v != "" {
+			c.Labels[k] = v
+		}
+	}
+	setLabelIf("berth.org", spec.GetOrgId())
+	setLabelIf("berth.project", spec.GetProjectId())
+	setLabelIf("berth.env", envID)
+	setLabelIf("berth.service", spec.GetServiceId())
+	setLabelIf("berth.deployment", depID)
+	setLabelIf(otelplugin.LabelOtelProjectSlug, spec.GetProjectSlug())
+	setLabelIf(otelplugin.LabelOtelEnvName, spec.GetEnvironmentName())
+	setLabelIf(otelplugin.LabelOtelEnvKind, spec.GetEnvironmentKind())
+	setLabelIf(otelplugin.LabelOtelServiceSlug, spec.GetServiceSlug())
+	setLabelIf(otelplugin.LabelOtelServiceName, spec.GetServiceName())
+	setLabelIf(otelplugin.LabelOtelVersion, spec.GetVersion())
+	if len(spec.GetSignals()) > 0 {
+		c.Labels[otelplugin.LabelOtelSignals] = strings.Join(spec.GetSignals(), ",")
+	}
+	return c, true
+}
+
+// mergeOTLPHeaders preserves non-authorization comma-separated k=v pairs while
+// authoritatively setting authorization=Bearer <tok>.
+func mergeOTLPHeaders(existing, tok string) string {
+	authPair := "authorization=Bearer " + tok
+	if strings.TrimSpace(existing) == "" {
+		return authPair
+	}
+	parts := strings.Split(existing, ",")
+	out := make([]string, 0, len(parts)+1)
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		k, _, ok := strings.Cut(p, "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "authorization") {
+			continue
+		}
+		out = append(out, p)
+	}
+	out = append(out, authPair)
+	return strings.Join(out, ",")
+}
+
+func extractOTLPHeaderSecretValues(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var vals []string
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, v, ok := strings.Cut(p, "="); ok {
+			v = strings.TrimSpace(v)
+			if v != "" {
+				vals = append(vals, v)
+			}
+		}
+	}
+	return vals
+}

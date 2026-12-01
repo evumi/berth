@@ -1,6 +1,7 @@
 package logdrains
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -108,6 +109,12 @@ func buildRequest(recs []*record, version string) *collogspb.ExportLogsServiceRe
 		if !r.build {
 			lr.Attributes = append(lr.Attributes, str("log.iostream", stream))
 		}
+		if !r.system {
+			if tid, sid := extractTraceContext(r.line); len(tid) > 0 || len(sid) > 0 {
+				lr.TraceId = tid
+				lr.SpanId = sid
+			}
+		}
 		sl.LogRecords = append(sl.LogRecords, lr)
 	}
 	return req
@@ -200,4 +207,74 @@ func levelNumber(level string) (logspb.SeverityNumber, string) {
 		return logspb.SeverityNumber_SEVERITY_NUMBER_FATAL, "FATAL"
 	}
 	return logspb.SeverityNumber_SEVERITY_NUMBER_UNSPECIFIED, ""
+}
+
+var (
+	logfmtTraceID = regexp.MustCompile(`(?i)(?:^|\s)(?:trace_id|traceId)=["']?([0-9a-f]{32})["']?(?:$|\s|[,;])`)
+	logfmtSpanID  = regexp.MustCompile(`(?i)(?:^|\s)(?:span_id|spanId)=["']?([0-9a-f]{16})["']?(?:$|\s|[,;])`)
+)
+
+// extractTraceContext parses W3C 32-hex trace_id (16 bytes) and 16-hex span_id (8 bytes)
+// from structured JSON or logfmt log lines for OTLP trace-log correlation.
+func extractTraceContext(line string) (traceID, spanID []byte) {
+	s := strings.TrimSpace(line)
+	if len(s) >= 2 && s[0] == '{' && len(s) <= 64<<10 {
+		var obj map[string]json.RawMessage
+		if json.Unmarshal([]byte(s), &obj) == nil {
+			for _, k := range []string{"trace_id", "traceId", "trace.id"} {
+				if raw, ok := obj[k]; ok {
+					var val string
+					if json.Unmarshal(raw, &val) == nil {
+						if b := parseHexID(val, 16); b != nil {
+							traceID = b
+							break
+						}
+					}
+				}
+			}
+			for _, k := range []string{"span_id", "spanId", "span.id"} {
+				if raw, ok := obj[k]; ok {
+					var val string
+					if json.Unmarshal(raw, &val) == nil {
+						if b := parseHexID(val, 8); b != nil {
+							spanID = b
+							break
+						}
+					}
+				}
+			}
+			if len(traceID) > 0 || len(spanID) > 0 {
+				return traceID, spanID
+			}
+		}
+	}
+	if m := logfmtTraceID.FindStringSubmatch(line); m != nil {
+		traceID = parseHexID(m[1], 16)
+	}
+	if m := logfmtSpanID.FindStringSubmatch(line); m != nil {
+		spanID = parseHexID(m[1], 8)
+	}
+	return traceID, spanID
+}
+
+func parseHexID(raw string, wantBytes int) []byte {
+	raw = strings.TrimSpace(raw)
+	if len(raw) != wantBytes*2 {
+		return nil
+	}
+	b, err := hex.DecodeString(raw)
+	if err != nil || len(b) != wantBytes {
+		return nil
+	}
+	nonZero := false
+	for _, x := range b {
+		if x != 0 {
+			nonZero = true
+			break
+		}
+	}
+	if !nonZero {
+		return nil
+	}
+	return b
 }

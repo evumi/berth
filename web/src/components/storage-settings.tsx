@@ -146,7 +146,8 @@ function ReplicaForm({ ctx, bucket, view, onClose }: StorageBucketProps & { onCl
   const [interval, setInterval] = React.useState('300')
   const [invalid, setInvalid] = React.useState('')
   const available = (view.replica_nodes ?? []).filter((n) => n.id !== view.node_id && !view.replicas.some((r) => r.source_bucket === bucket.id && r.node_id === n.id))
-  const m = useMutation({ mutationFn: (body: StorageReplicaInput) => storageApi.addReplica(ctx, body), onSuccess: () => { setAccess(''); setSecret(''); refresh(); onClose() } })
+  const m = useMutation({ gcTime: 0, mutationFn: (body: StorageReplicaInput) => storageApi.addReplica(ctx, body), onSuccess: () => { setAccess(''); setSecret(''); refresh(); onClose() } })
+  React.useEffect(() => () => m.reset(), [])
   function submit(e: React.FormEvent) {
     e.preventDefault()
     setInvalid('')

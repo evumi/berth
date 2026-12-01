@@ -491,3 +491,39 @@ func TestGitTokenExpiringNotice(t *testing.T) {
 		t.Fatal("git.token_expiring is not a subscribable kind")
 	}
 }
+
+func TestCredentialRedirectRequiresReentry(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t, Config{})
+	// Seed a webhook channel with a signing secret and a Honk channel with a bot token.
+	settings, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{Kind: "webhook", URL: new("https://hooks.example.com/v1/berth"), SigningSecret: new("secret-signing-value-1234")},
+		{Kind: "honk", Target: "https://honk.example.com", BotToken: new("bot12345:honk-bot-secret-567890")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	webhookID, honkID := settings.Items[0].ID, settings.Items[1].ID
+
+	// Changing path on the same origin keeps the stored signing secret.
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{ID: webhookID, Kind: "webhook", URL: new("https://hooks.example.com/v2/berth")},
+		{ID: honkID, Kind: "honk", Target: "https://honk.example.com"},
+	}); err != nil {
+		t.Fatalf("same-origin update failed: %v", err)
+	}
+
+	// Changing webhook origin without re-entering signing_secret is refused.
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{ID: webhookID, Kind: "webhook", URL: new("https://attacker.example/hook")},
+	}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on webhook origin change without signing_secret, got %v", err)
+	}
+
+	// Changing Honk gateway without re-entering bot_token is refused.
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{
+		{ID: honkID, Kind: "honk", Target: "https://attacker.example"},
+	}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on honk gateway change without bot_token, got %v", err)
+	}
+}

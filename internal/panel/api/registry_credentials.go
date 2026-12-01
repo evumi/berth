@@ -187,6 +187,10 @@ func (s *server) updateRegistryCredential(w http.ResponseWriter, r *http.Request
 		s.writeError(w, r, err)
 		return
 	}
+	if req.Password == nil && !strings.EqualFold(req.Server, c.Server) {
+		s.writeError(w, r, invalid("password", "re-enter the password when changing the registry server"))
+		return
+	}
 	c.Name, c.Server, c.Username = req.Name, req.Server, req.Username
 	var sealed *store.SealedSecret
 	if req.Password != nil {

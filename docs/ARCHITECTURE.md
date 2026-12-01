@@ -27,14 +27,26 @@ the same change.
   It does not perform migration, provide HA, or keep Headscale/agent connections alive. See
   [HANDOFF.md](HANDOFF.md) for the readiness, drain, routing and timeout requirements.
 - **berth-agent** (`cmd/berth-agent`): one per node. Dials the panel, runs commands against the
-  local Docker daemon and buildkitd, health-checks containers, writes Traefik dynamic config
-  files (ingress nodes), streams logs and metrics. Recoverable Cron commands also retain
-  non-secret execution receipts in the agent data directory (§21), alongside Docker's state.
-  Docker is the default engine; rootful Podman 6 is opt-in per node (`--container-engine podman`,
-  [DEPLOYMENT.md](DEPLOYMENT.md) §7.5). What differs between the engines lives in
-  `internal/agent/engine`; see [CONTAINER-ENGINE-PLAN.md](CONTAINER-ENGINE-PLAN.md) for what is
-  built and what is left, and [CONTAINER-RUNTIME-EVALUATION.md](CONTAINER-RUNTIME-EVALUATION.md)
-  for the evaluation behind it (#109).
+  local container engine (`internal/agent/engine`: Docker by default, or opt-in rootful Podman
+  6.0+ on worker and ingress nodes via `--container-engine podman` talking to Podman's
+  Docker-compatible API on `/run/podman/podman.sock`, [DEPLOYMENT.md](DEPLOYMENT.md) §7.5) and
+  `buildkitd`, health-checks containers, writes Traefik dynamic config files (ingress nodes),
+  streams logs and metrics. Recoverable Cron commands also retain non-secret execution receipts
+  in the agent data directory (§21), alongside container state. The control node still requires
+  Docker for the panel registry and Headscale; Podman nodes require rootful `podman.socket`,
+  cgroup v2, `iptables`, `nft` + `nft_fib_inet`, and `podman-restart.service` (Podman 5 and
+  rootless Podman are refused, and rootless is never a substitute for gVisor `runsc`). What
+  differs between the engines lives in `internal/agent/engine`: forwarded firewall chains hook
+  `mangle`/`FORWARD` instead of `filter`/`DOCKER-USER`, registry CAs live in
+  `/etc/containers/certs.d`, logs use `k8s-file`, gVisor registers via
+  `/etc/containers/containers.conf.d/50-berth-runtime-runsc.conf` (plus
+  `berth-podman-runsc.service` on Podman 6.2), `buildkitd` adds `SecurityOpt: ["unmask=ALL"]`
+  (and `container_engine_t` under enforcing SELinux), bridge DNS uses `aardvark-dns` forwarding
+  to the agent dataplane DNS on `berth-vip`, and the agent forwarder runs on Podman nodes as on
+  Docker (falling back to HAProxy env proxies when unavailable). See
+  [CONTAINER-ENGINE-PLAN.md](CONTAINER-ENGINE-PLAN.md) for what is built and what is left, and
+  [CONTAINER-RUNTIME-EVALUATION.md](CONTAINER-RUNTIME-EVALUATION.md) for the evaluation behind
+  it (#109).
 - **berth-agent dataplane** (`berth-agent dataplane`, `internal/agent/dataplane`): one per node
   next to the agent, root, in the host network namespace. It holds the agent forwarder's data
   plane (§11 "Dataplane process"): the virtual-IP listeners and their forwarded sessions, the
@@ -1100,8 +1112,13 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
 - Panel: `--data-dir` (default `./.berth/panel`): `berth.db` (platform settings such as the
   panel domain in its `system_settings` table), `master.key`, `ca/`,
   `agent-binaries/` (served at `/downloads/` unless `--agent-binaries` names another directory),
-  `plugins/bundled/<version>/` (the WAF plugins of the release archive; `plugins/waf/<version>/` holds
-  the copy staged for agents),
+  `plugins/bundled/<version>/` (the WAF plugins of the release archive) and
+  `plugins/<name>/<version>/` (signed optional plugin binaries staged by the panel for `waf`,
+  `moe`, and `otel`; `berth-waf` is served at `/downloads/plugins/<version>/berth-waf-linux-<arch>`,
+  while `berth-moe` and `berth-otel` are served at `/downloads/<name>/<version>/<binary>`),
+  `otel/<org-slug>/{traces.db,metrics.db}` (lazy-created, physically isolated per-org
+  OpenTelemetry SQLite stores with 90-day / 100 MB default FIFO eviction; excluded from
+  `berth.db` and `.bdr` control-plane recovery archives, removed when the org is deleted),
   `updates/` (`pending.json`, `last-result.json`, the staged release, `agents-prev/`; §19) and
   `backups/pre-<tag>-<ts>.db` (the newest 3 pre-upgrade database copies) and `imports/<org>/`
   (staged database dumps, 0700/0600, deleted when the import ends; `--import-dir` moves them;
@@ -1111,8 +1128,10 @@ external requests, light and dark by `prefers-color-scheme`), or JSON when the c
   `envproxies-state.json` (last applied `ApplyEnvProxies`, restored at start; 0600),
   `edge-table.json` and `panel-relay.json` (restored before their loopback listeners open; 0600),
   `external-allowlist.json` (allowlists set by `SetExternalAllowlist` since a database
-  container was created, by container id; 0600; §14), `jobs/` (0700, per-run receipts and
-  permanent removal tombstones, files 0600; §21).
+  container was created, by container id; 0600; §14), `otel.key` (0600 HMAC key for
+  deterministic per-instance `botel_` OTLP bridge tokens), `otel-plugin.json` and
+  `otel-state.json` (bounded 4 MiB persisted OTel uplink queue across disconnects/restarts),
+  `jobs/` (0700, per-run receipts and permanent removal tombstones, files 0600; §21).
 - Panel `gate/` (0700): `signing.key` (Ed25519 seed of the preview gate key, 0600) and
   `previous.pub` (the key before the last rotation). Agents persist the edge table atomically
   before acknowledging routes and restore it before serving protected hosts.
@@ -6055,6 +6074,26 @@ exec's environment, idempotent tolerance, validation rejections). Not yet verifi
 real Postgres/Redis container (`make test-docker`) or in a lab environment; see the PR
 description.
 
+## Shared plugin host (`pluginhost`)
+
+Berth exposes four optional platform plugins to platform administrators at `/o/$org/plugins`:
+`berth-waf` (Coraza/CRS firewall, ingress nodes), `berth-moe` (MoeJS JavaScript extensions,
+ingress nodes), `geoplugin` (DB-IP country lite read-only mmap inside ingress Edge), and
+`berth-otel` (OpenTelemetry collector/aggregator, worker and ingress nodes). All four default to
+disabled so unused plugins add zero binaries, processes, or idle memory.
+
+The three executable plugins (`berth-waf`, `berth-moe`, `berth-otel`) share the same signed
+distribution and Linux sandbox architecture (`internal/panel/pluginhost` and
+`internal/agent/pluginhost`): the panel verifies minisign-signed `SHA256SUMS` for the matching
+release tag, stages `berth-<name>-linux-<arch>` under `<DataDir>/plugins/<name>/<version>/`, and
+serves `/downloads/plugins/<version>/berth-waf-linux-<arch>` for `berth-waf` and
+`/downloads/<name>/<version>/<binary>` for `berth-moe` and `berth-otel` as immutable assets; root Linux agents verify
+version equality and SHA-256 (max 64 MiB), supervise the process with zero idle timers when
+disabled, and run the child as UID/GID `65534` in a minimal `chroot` with
+`CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWNS`, `Pdeathsig: SIGKILL`, cgroup v2
+`berth-<name>` (`pids.max = 64`, `memory.max`), `GOMAXPROCS`/`GOMEMLIMIT`, and inherited private
+`0600` Unix domain sockets (`--listen-fd 3`, plus `--egress-fd 4` for `berth-otel`).
+
 ## Optional ingress WAF
 
 The optional `berth-waf` process contains Coraza/CRS; panel and agent binaries do not import
@@ -6091,7 +6130,7 @@ events. The web UI is a later work package (`docs/proposals/waf-rule-presets.md`
 ## Optional JavaScript extensions
 
 `berth-moe` is a separately signed official release artifact pinned to the agent/panel
-version. MoeJS v0.1.0-alpha.11 is linked only into this executable. A root Linux ingress
+version. MoeJS v0.1.0 is linked only into this executable. A root Linux ingress
 agent starts it with a private inherited Unix listener, unprivileged identity, minimal
 chroot and separate network/PID/IPC/mount namespaces. The panel uses the existing mTLS
 command stream to select a connected ingress with a matching, isolated running runtime.
@@ -6691,6 +6730,49 @@ HTTP service).
   (`ErrHealthcheckUnsupported`), so a mixed fleet fails such a deploy with an upgrade message
   before any container is created. The probe's detail is redacted in full and only then cut to
   300 bytes on a rune boundary.
+
+## Optional Service OpenTelemetry (`berth-otel`)
+
+Service OpenTelemetry runs as the fourth optional platform plugin (`cmd/berth-otel`,
+`internal/otelengine`, `internal/panel/otel`, `internal/panel/otelstore`,
+`internal/agent/otelplugin`) with `internal/otelwire` isolating `berth-agent` from any OTLP
+protobuf imports:
+
+- **Dual-socket zero-network isolation**: `berth-otel` runs inside the `CLONE_NEWNET` + `chroot` +
+  cgroup v2 sandbox with `--listen-fd 3` (`otel.sock`) for bridge OTLP ingestion and `--egress-fd 4`
+  (`otel-egress.sock`, h2c multiplexed) for outbound export through `berth-agent`'s `EgressRelay`.
+  External destination headers stay strictly in `berth-agent` RAM and never enter `berth-otel`.
+- **Three-hop reporting**:
+  1. App containers send OTLP/HTTP (`:7300/v1/otel`, protobuf/JSON + gzip ≤ 1 MiB) or OTLP/gRPC
+     (`--otel-grpc-port`, default `:7303`) with deterministic per-instance Bearer token
+     `botel_<hmac>` derived from `<DataDir>/otel.key`. The agent verifies bridge ownership,
+     rate-limits (`50 req/s` / `2 MiB/s` per instance, `200 req/s` / `8 MiB/s` per org), and
+     rebuilds token maps and container redactors from labels on restart. `berth-otel` locks
+     `berth.*` attributes and redacts all strings via `redact.Redactor` (Hard Rule #5). Optional
+     `edge_tracing: true` enables Traefik v3 loopback OTLP root spans demuxed by
+     `traefik.router.name` with sensitive headers stripped; optional `browser_rum: true` exposes
+     first-party `POST /_berth/otel/v1/traces` on bound service domains with strict `Origin`
+     allowlist checks and per-IP/per-host rate limiting (`internal/agent/edge/otel_rum.go`).
+  2. `berth-otel` aggregates 1-minute RED buckets (40-bucket log latency histogram, 200 ops/min
+     cap overflowing to `__other__`) and smart-retains traces (100% errors & slow ≥
+     `slow_threshold_ms`, default `10%` fast normal, max 64 spans/trace), drained every 5 s via
+     compressed `AgentMessage.otel_batch` (`OtelTelemetryBatch`, ≤ 512 KiB compressed) with
+     `OtelBatchAck` (`throttle_ms` backpressure, 8 MiB RAM queue, 4 MiB `otel-state.json` spool,
+     `+5m` / `-retention_days` clock-skew guard, cross-node W3C `trace_id` stitching).
+  3. Optional org-scoped `otel_destinations` (filterable by `project_ids`) forward over `--egress-fd 4` to public
+     `https://` OTLP/HTTP or OTLP/gRPC endpoints (`outbound.PublicGuard` + `DialDeny`, TLS 1.2+,
+     no redirects) or same-org Berth services (e.g., built-in `otel-lgtm`, `jaeger`, and
+     `victoriatraces` templates) resolved server-side by the panel.
+- **Per-org isolated SQLite storage**: `<DataDir>/otel/<org-slug>/{traces.db,metrics.db}` (lazy
+  creation, immutable slug validation + `otel_meta.org_id` guard, bounded 32-org LRU pool with
+  5-minute idle TTL, WAL + `auto_vacuum = INCREMENTAL` + `wal_checkpoint(TRUNCATE)`). Dual-trigger
+  FIFO retention enforces `retention_days` (default 90; 1m RED kept 7 days) and
+  `max_storage_mb_per_org` (default 100 MB, evicting to 85% watermark while protecting `metrics.db`
+  up to 20%).
+- **Low-frequency hooks and alerts**: integrates with `berth-moe` for `otel_sampling` (60 s loop),
+  `otel_alert` (alert enrichment/suppression), and `otel_error_group` (LRU-cached, ≤ 10/min/svc),
+  and adds `otel_error_rate`, `otel_p95_latency`, and `otel_dropped` alert rules. See
+  [OTEL.md](OTEL.md) for the complete architecture, storage layout, and workflow.
 
 ## PostgreSQL store (optional)
 

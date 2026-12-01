@@ -279,13 +279,18 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	out := make([]orgRole, len(orgs))
+	b := auth.BearerFrom(r.Context())
+	out := make([]orgRole, 0, len(orgs))
 	for i := range orgs {
-		out[i] = orgRole{Org: orgs[i], Role: ms[i].Role}
+		if b != nil && !b.HasOrg(orgs[i].ID) {
+			continue
+		}
+		out = append(out, orgRole{Org: orgs[i], Role: ms[i].Role})
 	}
 	// base_domain and public_ip let the UI preview generated hostnames (GeneratedHostname).
 	res := map[string]any{"user": u, "orgs": out, "platform_admin": s.isPlatformAdmin(r.Context(), u.ID),
-		"base_domain": strings.ToLower(s.d.BaseDomain), "public_ip": s.d.PublicIP}
+		"base_domain": strings.ToLower(s.d.BaseDomain), "public_ip": s.d.PublicIP,
+		"otel_plugin_enabled": s.otelPluginEnabled(r.Context())}
 	g, err := s.bearerGrant(r)
 	if err != nil {
 		s.writeError(w, r, err)

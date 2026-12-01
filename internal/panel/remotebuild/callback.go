@@ -65,9 +65,15 @@ func (m *Manager) Handler() http.Handler {
 			callbackError(w, http.StatusMethodNotAllowed)
 			return
 		}
-		ip, _, e := net.SplitHostPort(r.RemoteAddr)
-		if e != nil {
-			ip = r.RemoteAddr
+		var ip string
+		if m.cfg.ClientIP != nil {
+			ip = m.cfg.ClientIP(r)
+		} else {
+			var e error
+			ip, _, e = net.SplitHostPort(r.RemoteAddr)
+			if e != nil {
+				ip = r.RemoteAddr
+			}
 		}
 		if !limiter.allow("ip:"+ip, m.cfg.Now()) {
 			callbackError(w, http.StatusTooManyRequests)

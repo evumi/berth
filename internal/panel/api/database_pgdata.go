@@ -41,3 +41,38 @@ func checkPGDATAVariable(ctx context.Context, os store.OrgStore, projectID, serv
 	}
 	return nil
 }
+
+// checkDatabaseCredentialVariable rejects control characters (and invalid PG usernames) on
+// credential variables that apply to a database service so they cannot inject directives into
+// member or proxy startup config files.
+func checkDatabaseCredentialVariable(ctx context.Context, os store.OrgStore, projectID, serviceID, key, value, field string) error {
+	switch key {
+	case "POSTGRES_USER", "POSTGRES_PASSWORD", "MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_ROOT_PASSWORD", "REDIS_PASSWORD", "MONGO_INITDB_ROOT_USERNAME", "MONGO_INITDB_ROOT_PASSWORD", "MONGO_REPLICA_KEY":
+	default:
+		return nil
+	}
+	var svcs []core.Service
+	if serviceID != "" {
+		svc, err := os.Service(ctx, serviceID)
+		if err != nil {
+			return err
+		}
+		svcs = []core.Service{*svc}
+	} else {
+		all, err := os.Services(ctx, projectID)
+		if err != nil {
+			return err
+		}
+		svcs = all
+	}
+	for i := range svcs {
+		svc := &svcs[i]
+		if !databases.IsDatabase(svc) || svc.Platform != "" {
+			continue
+		}
+		if err := databases.ValidateCredentialVariable(svc.Source.DatabaseKind, key, value); err != nil {
+			return invalid(field, err.Error())
+		}
+	}
+	return nil
+}

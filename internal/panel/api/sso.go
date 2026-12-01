@@ -1,7 +1,6 @@
 package api
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -307,7 +306,7 @@ func (s *server) ssoFinishLink(w http.ResponseWriter, r *http.Request, f *store.
 	ctx, back := r.Context(), safeNext(data.Next)
 	u := s.user(r)
 	// The flow belongs to the session that started it; another browser or account gets nothing.
-	if u == nil || u.ID != f.UserID || !bytes.Equal(auth.SessionHashFrom(ctx), f.SessionHash) {
+	if u == nil || u.ID != f.UserID || subtle.ConstantTimeCompare(auth.SessionHashFrom(ctx), f.SessionHash) != 1 {
 		http.Redirect(w, r, withQuery(back, "sso_error", "mismatch"), http.StatusFound)
 		return
 	}

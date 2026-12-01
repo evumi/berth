@@ -3,6 +3,7 @@ const zh = {
   plugins: '插件',
   firewall: '防火墙',
   javascript: 'JavaScript 扩展',
+  otel: 'OpenTelemetry',
   title: '地域路由',
   description:
     '请求到达入口后，优先转发到指定地域的健康副本。DNS 和 CDN 入口由你配置。',
@@ -65,6 +66,7 @@ const en: typeof zh = {
   plugins: 'Plugins',
   firewall: 'Firewall',
   javascript: 'JavaScript extensions',
+  otel: 'OpenTelemetry',
   title: 'Geographic routing',
   description:
     'After a request reaches ingress, prefer healthy replicas in the configured regions. You manage DNS and CDN entry points.',

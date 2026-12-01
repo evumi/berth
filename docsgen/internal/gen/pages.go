@@ -18,7 +18,7 @@ type Page struct {
 	Title    string // the H1 text
 	NavTitle string
 	Summary  string // one line, for llms.txt and the page lead
-	Section  string // start, mcp, apps or ref
+	Section  string // start, mcp, apps, platform or ref
 	Group    string // command group, for command pages
 	MD       string
 	Cmd      *catalog.Command
@@ -44,7 +44,8 @@ type Site struct {
 var guideList = []struct{ path, section string }{
 	{"cli/install", "start"}, {"cli/login", "start"}, {"cli/first-deploy", "start"},
 	{"mcp/connect", "mcp"}, {"mcp/authorization", "mcp"}, {"mcp/secrets", "mcp"},
-	{"apps/headers", "apps"},
+	{"apps/headers", "apps"}, {"apps/services", "apps"},
+	{"platform/architecture", "platform"}, {"platform/plugins", "platform"}, {"platform/otel", "platform"}, {"platform/notifications", "platform"}, {"platform/podman", "platform"},
 }
 
 // CommandSlug is the URL slug of a catalog command: "deployment create" is

@@ -136,9 +136,9 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 	defer os.Remove(tarPath)
 
 	o.Step("verifying")
-	// The signature covers SHA256SUMS; every file is then checked against it.
+	// The signature covers SHA256SUMS and binds its trusted comment to r.Tag.
 	if signed {
-		if err := VerifySignature(o.PublicKey, []byte(sums.String()), []byte(sig.String())); err != nil {
+		if err := VerifyReleaseSignature(o.PublicKey, r.Tag, []byte(sums.String()), []byte(sig.String())); err != nil {
 			return nil, err
 		}
 	}

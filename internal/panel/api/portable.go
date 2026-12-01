@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/github"
@@ -49,9 +51,10 @@ type exportReq struct {
 	Format        string   `json:"format"`
 }
 
-// bearerScopes refuses an OAuth token that lacks any of scopes; sessions pass. The route's own
-// scope (scopes.go) is one of them; these are the others the route's answer needs.
-func bearerNeeds(r *http.Request, scopes ...string) error {
+// bearerNeeds refuses an OAuth token that lacks any of scopes; sessions pass. The route's own
+// scope (scopes.go) is one of them; these are the others the route's answer needs. High-risk
+// scopes checked here also record an oauth.scope_used audit entry.
+func (s *server) bearerNeeds(r *http.Request, scopes ...string) error {
 	b := auth.BearerFrom(r.Context())
 	if b == nil {
 		return nil
@@ -60,6 +63,24 @@ func bearerNeeds(r *http.Request, scopes ...string) error {
 		if !b.HasScope(sc) {
 			return &Error{Status: http.StatusForbidden, Code: codeForbidden, RequiredScope: sc,
 				Message: "the CLI sign-in was not granted " + sc + "; run `berth login` again to grant it"}
+		}
+	}
+	for _, name := range scopes {
+		sc, ok := oauth.LookupScope(name)
+		if !ok || !sc.HighRisk {
+			continue
+		}
+		pattern := ""
+		org := ""
+		if rctx := chi.RouteContext(r.Context()); rctx != nil {
+			pattern = rctx.RoutePattern()
+			org = rctx.URLParam("org")
+		}
+		meta := map[string]any{"grant_id": b.GrantID, "scope": name, "route": r.Method + " " + pattern}
+		if org != "" && b.HasOrg(org) && s.isMember(r, org, b.User.ID) {
+			s.audit(r, s.d.Store.Org(org), "oauth.scope_used", "user:"+b.User.ID, meta)
+		} else {
+			s.log.InfoContext(r.Context(), "oauth high-risk scope used", "user", b.User.ID, "grant_id", b.GrantID, "scope", name, "route", meta["route"])
 		}
 	}
 	return nil
@@ -95,7 +116,7 @@ func (s *server) exportOrg(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	ctx, os := r.Context(), s.org(r)
 	// The document holds service configuration and variable metadata.
-	if err := bearerNeeds(r, oauth.ScopeProjectsRead, oauth.ScopeServicesRead, oauth.ScopeVariablesRead); err != nil {
+	if err := s.bearerNeeds(r, oauth.ScopeProjectsRead, oauth.ScopeServicesRead, oauth.ScopeVariablesRead); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -123,7 +144,7 @@ func (s *server) exportOrg(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, forbidden("only members and owners can export variable values"))
 			return
 		}
-		if err := bearerNeeds(r, oauth.ScopeSecretsReveal); err != nil {
+		if err := s.bearerNeeds(r, oauth.ScopeSecretsReveal); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
@@ -292,7 +313,7 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("secrets"))
 		return
 	}
-	if err := bearerNeeds(r, oauth.ScopeServicesWrite, oauth.ScopeVariablesWrite); err != nil {
+	if err := s.bearerNeeds(r, oauth.ScopeServicesWrite, oauth.ScopeVariablesWrite); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -327,7 +348,7 @@ func (s *server) importOrg(w http.ResponseWriter, r *http.Request) {
 	// A plan compares sealed values with stored ones, so whoever supplies an envelope or a
 	// passphrase could test guesses: that is a reveal.
 	if doc.Secrets != nil || req.Passphrase != "" {
-		if err := bearerNeeds(r, oauth.ScopeSecretsReveal); err != nil {
+		if err := s.bearerNeeds(r, oauth.ScopeSecretsReveal); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
@@ -498,6 +519,7 @@ type importer struct {
 	regions map[string]bool
 
 	routes        bool
+	otelChanged   bool
 	closePreviews []string
 	// background: imported services (by target ID) that are background services, which take
 	// no domains.
@@ -516,7 +538,7 @@ type importAudit struct {
 func (im *importer) reset(tx store.Store) {
 	im.tx, im.os = tx, tx.Org(im.orgID)
 	im.items, im.warnings, im.hosts, im.regions = nil, nil, nil, nil
-	im.routes, im.closePreviews, im.varsWritten, im.audits, im.compared = false, nil, 0, nil, nil
+	im.routes, im.otelChanged, im.closePreviews, im.varsWritten, im.audits, im.compared = false, false, nil, 0, nil, nil
 }
 
 func (im *importer) add(it planItem) *planItem {
@@ -946,7 +968,14 @@ var lockedFields = []string{"volumes", "volume_overlap", "duckdb", "instance_add
 
 func serviceDetails(s *core.Service) map[string]any {
 	ps, _ := portable.FromService(s)
-	return map[string]any{"source": ps.Source, "command": nonNil(ps.Command), "build": ps.Build, "port": ps.Port, "public": ps.Public}
+	d := map[string]any{"source": ps.Source, "command": nonNil(ps.Command), "build": ps.Build, "port": ps.Port, "public": ps.Public}
+	if len(s.ExtraPorts) > 0 {
+		d["extra_ports"] = slices.Clone(s.ExtraPorts)
+	}
+	if s.OTel != nil {
+		d["otel"] = cloneServiceOTel(s.OTel)
+	}
+	return d
 }
 
 // prepareService normalizes and validates a service exactly like the service API.
@@ -971,7 +1000,14 @@ func (im *importer) prepareService(ctx context.Context, cur, next *core.Service)
 	if next.DeploymentRegions, err = im.s.normalizeRegions(ctx, saved, next.DeploymentRegions); err != nil {
 		return err
 	}
-	return im.s.checkBuildChange(ctx, im.os, cur, next, im.role)
+	if err := im.s.checkBuildChange(ctx, im.os, cur, next, im.role); err != nil {
+		return err
+	}
+	var curOTel *core.ServiceOTel
+	if cur != nil {
+		curOTel = cur.OTel
+	}
+	return im.s.validateServiceOTelScripts(ctx, im.r, im.os, next.ProjectID, curOTel, next.OTel)
 }
 
 // knownRegions filters regions to those a node of this panel has, warning about the rest: a
@@ -1017,6 +1053,8 @@ func applySafe(cur *core.Service, want *core.Service) core.Service {
 	next.Name, next.Kind, next.Port, next.Public, next.Replicas, next.Strategy, next.Canary = want.Name, want.Kind, want.Port, want.Public, want.Replicas, want.Strategy, want.Canary
 	next.Health, next.DrainSecs, next.StopGrace, next.Build, next.ProductionDeploy = want.Health, want.DrainSecs, want.StopGrace, want.Build, want.ProductionDeploy
 	next.Resources.CPUMilli, next.Resources.CPURequestMilli, next.Resources.MemoryMB = want.Resources.CPUMilli, want.Resources.CPURequestMilli, want.Resources.MemoryMB
+	next.ExtraPorts = slices.Clone(want.ExtraPorts)
+	next.OTel = cloneServiceOTel(want.OTel)
 	if want.Source.Type == cur.Source.Type {
 		src := want.Source
 		src.GitHubRepoID, src.RegistryCredentialID = cur.Source.GitHubRepoID, cur.Source.RegistryCredentialID
@@ -1092,6 +1130,9 @@ func (im *importer) planService(ctx context.Context, dp *portable.Project, ds *p
 	have, _ := portable.FromService(cur)
 	applied, _ := portable.FromService(&next)
 	it.Changes = serviceChanges(&have, &applied)
+	if !slices.Equal(cur.ExtraPorts, next.ExtraPorts) && !slices.Contains(it.Changes, "extra_ports") {
+		it.Changes = append(it.Changes, "extra_ports")
+	}
 	asked := *ds
 	asked.DeploymentRegions = regions
 	var kept []string
@@ -1170,11 +1211,17 @@ func (im *importer) writeService(ctx context.Context, sp *servicePlan, p *core.P
 		if err := im.os.UpdateService(ctx, sp.next); err != nil {
 			return fail(err)
 		}
+		if !reflect.DeepEqual(sp.cur.OTel, sp.next.OTel) {
+			im.otelChanged = true
+		}
 		im.audit("service.update", "service:"+sp.next.ID, map[string]any{"from": "import", "changes": it.Changes})
 		return nil
 	}
 	if err := im.os.CreateService(ctx, sp.next); err != nil {
 		return fail(err)
+	}
+	if sp.next.OTel != nil {
+		im.otelChanged = true
 	}
 	it.ID = sp.next.ID
 	im.audit("service.create", "service:"+sp.next.ID, map[string]any{"name": sp.next.Name, "project_id": p.ID, "from": "import"})
@@ -1344,5 +1391,8 @@ func (im *importer) afterCommit(ctx context.Context) {
 	}
 	if im.routes {
 		im.s.routesChanged(ctx)
+	}
+	if im.otelChanged && im.s.d.OTel != nil {
+		im.s.d.OTel.NotifyConfigChanged()
 	}
 }

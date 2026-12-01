@@ -55,6 +55,8 @@ import (
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
+	"github.com/evumi/berth/internal/panel/otel"
+	"github.com/evumi/berth/internal/panel/otelstore"
 	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/panelmove"
@@ -564,6 +566,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if err != nil {
 		return fmt.Errorf("agent server: %w", err)
 	}
+	trusted, err := auth.ParseTrustedProxies(c.trustedProxies)
+	if err != nil {
+		return fmt.Errorf("--trusted-proxy: %w", err)
+	}
+	proxySource := ingressProxySource(c.trustedProxies, db.System(), srv.Registry().Connected)
+	clientIP := auth.ClientIPResolver(trusted, proxySource)
 	// P1 GitHub App: clone tokens, webhooks, PR feedback.
 	kek, err := secrets.LoadOrCreateKEK(filepath.Join(c.dataDir, "master.key"))
 	if err != nil {
@@ -574,7 +582,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// --- panel-core: CLI sign-in (OpenID Provider, ARCHITECTURE §20) ---
 	// Its signing and code keys are derived from the master key, so they need it before clear.
 	cliAuth, cliAuthErr := oauth.New(oauth.Config{Store: db.System(), MasterKey: kek, PanelURL: pu.URL,
-		DCR: c.mcp.enabled && c.mcp.dcr, Log: log.With("component", "oauth")})
+		DCR: c.mcp.enabled && c.mcp.dcr, ClientIP: clientIP, Log: log.With("component", "oauth")})
 	// --- end panel-core ---
 	clear(kek)
 	if cliAuthErr != nil {
@@ -744,9 +752,29 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 	wafMgr := waf.New(waf.Config{Store: db, Agents: reg, Routes: router, Edge: previewGate, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
 	moeMgr := moe.New(moe.Config{Store: db, Agents: reg, Routes: router, Edge: wafMgr, Version: version, DataDir: c.dataDir, ReleaseURL: c.update.releaseURL, PanelURL: pu.URL})
+	otelStore, err := otelstore.Open(c.dataDir)
+	if err != nil {
+		return fmt.Errorf("otel store: %w", err)
+	}
+	defer otelStore.Close()
 	geoMgr := georouting.New(georouting.Config{Store: db, Agents: reg, Routes: router, Edge: moeMgr, IPs: wafMgr, IsControl: isControlNode})
 	cacheMgr := edgecache.New(edgecache.Config{Store: db, Routes: router, Edge: geoMgr, Agents: reg})
-	router.SetEdge(cacheMgr)
+	otelMgr := otel.New(otel.Config{
+		Store:      db,
+		Telemetry:  otelStore,
+		Agents:     reg,
+		Box:        box,
+		Moe:        moeMgr,
+		Routes:     router,
+		Edge:       cacheMgr,
+		Version:    version,
+		DataDir:    c.dataDir,
+		ReleaseURL: c.update.releaseURL,
+		PanelURL:   pu.URL,
+		PublicKey:  updates.ReleasePublicKey,
+		Log:        log.With("component", "otel"),
+	})
+	router.SetEdge(otelMgr)
 	data.notify.Template = moeMgr.Template
 	data.notify.PanelURL = pu.URL // Telegram widget links (owner: notify)
 	ew := newEastWest(db, srv, c.multi.offlineGrace, box, log)
@@ -756,7 +784,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end project config ----
 	// ---- project capabilities and Valkey (ARCHITECTURE "Project capabilities and Valkey") ----
 	capMgr := &capabilities.Manager{Store: db, Box: box, Agents: reg, Push: cfgSync, MemoryMB: c.kvMemoryMB, MessagesPerDay: perDay(c.queuePerDay),
-		MaxRegions: c.kvMaxRegions, // regional Valkey cells (ARCHITECTURE "Regional Valkey cells")
+		OTelAvailable: func(ctx context.Context) bool {
+			st, err := otelMgr.Settings(ctx)
+			return err == nil && st.Enabled
+		},
+		OnOTelChanged: func(string) { otelMgr.NotifyConfigChanged() },
+		MaxRegions:    c.kvMaxRegions, // regional Valkey cells (ARCHITECTURE "Regional Valkey cells")
 		RegionWorkers: func(ctx context.Context) (map[string]int, error) {
 			rs, err := sched.Regions(ctx)
 			out := make(map[string]int, len(rs))
@@ -775,6 +808,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	cfgSync.KV = capMgr
 	hooks := data.deployHooks()
 	hooks.Admission = moeMgr.Admit
+	hooks.OTelActive = otelMgr.DeployOTel
 	releaseHooks(&hooks, data.notify) // scale.go: release policy gate
 	// Drained database proxies: re-push the gateways and KV/queue entries that pointed at them.
 	hooks.DatabaseBackendsChanged = func(orgID string, svc core.Service, env core.Environment) {
@@ -845,7 +879,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		for i := range refs {
 			refs[i] = strings.TrimSpace(refs[i])
 		}
-		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: ghTokens, Verifier: verifier, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, Wake: func() {
+		remoteBuilds, err = remotebuild.New(remotebuild.Config{Store: db, GitHub: ghApp, Branches: ghTokens, Verifier: verifier, PanelURL: publicURL, Audience: "berth:" + parsed.Host, AllowedReusableRefs: refs, ClientIP: clientIP, Wake: func() {
 			if wakeRemote != nil {
 				wakeRemote()
 			}
@@ -883,7 +917,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("orchestrator: %w", err)
 	}
 	orch.SetVolumeMover(offlineVolumes{server: srv})
-	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), c.publicIP, log) // alerts.go
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), otelMgr, moeMgr.Execute, c.publicIP, log) // alerts.go
 	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
 	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
 	wakeRemote = orch.Kick
@@ -958,10 +992,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- end node cleanup ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,
+		OnOtelBatch: otelMgr.HandleBatch,
 		OnHello: func(ctx context.Context, n core.Node, h *agentpb.Hello) {
 			updMgr.OnHello(n, h)
 			wafMgr.OnHello(n.ID)
 			moeMgr.OnHello(n.ID)
+			otelMgr.OnHello(n.ID)
 			go mn.mesh.OnHello(ctx, n, h) // a join can take a while; it must not delay route pushes
 			ew.NodeConnected(n.ID)
 			cfgSync.NodeHello(n.ID, h.GetConfig().GetRunning(), h.GetRegionalCells())
@@ -1094,10 +1130,6 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	}
 
 	mux := http.NewServeMux()
-	trusted, err := auth.ParseTrustedProxies(c.trustedProxies)
-	if err != nil {
-		return fmt.Errorf("--trusted-proxy: %w", err)
-	}
 	if remoteBuilds != nil {
 		mux.Handle("/api/v1/builds/callback", remoteBuilds.Handler())
 	}
@@ -1127,7 +1159,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ActionsWorkflowRefs: actionsRefs(c.actionsWorkflowRefs),
 		P2:                  data.apiDeps(),
 		TrustedProxies:      trusted,
-		TrustedProxySource:  ingressProxySource(c.trustedProxies, db.System(), srv.Registry().Connected),
+		TrustedProxySource:  proxySource,
 		DeviceKey:           deviceKey,
 		// nil-safe: a nil *registry.Registry has no address.
 		RegistryAddr: mn.registry.Addr,
@@ -1153,6 +1185,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		ConfigPush:            cfgSync,
 		WAF:                   wafMgr,
 		Moe:                   moeMgr,
+		OTel:                  otelMgr,
 		EdgeCache:             cacheMgr,
 		NodeEdgeCache:         reg,
 		NodeS3Gateway:         reg,
@@ -1182,7 +1215,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/v1/config", cfgSvc.PublicHandler()) // apps on nodes without the local listener
 	mux.Handle("/v1/config/", cfgSvc.PublicHandler())
 	// ---- Cloudflare-compatible queue API (project API tokens; docs/API.md) ----
-	mux.Handle(cfcompat.Prefix+"/", apitokens.Handler(&apitokens.Resolver{Store: db, Queues: capMgr, Log: log.With("component", "cfqueues")}))
+	mux.Handle(cfcompat.Prefix+"/", apitokens.Handler(&apitokens.Resolver{Store: db, Queues: capMgr, ClientIP: clientIP, Log: log.With("component", "cfqueues")}))
 	// ---- end Cloudflare-compatible queue API ----
 	if certMgr != nil {
 		mux.Handle(certs.ChallengePath, certMgr.ChallengeHandler())
@@ -1190,6 +1223,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/install.sh", mn.install)
 	mux.Handle("/downloads/plugins/", http.HandlerFunc(wafMgr.Download))
 	mux.Handle("/downloads/moe/", http.HandlerFunc(moeMgr.Download))
+	mux.Handle("/downloads/otel/", http.HandlerFunc(otelMgr.Download))
 	mux.Handle("/downloads/", mn.install)
 	mux.Handle(errorpage.Prefix, errorpage.Handler()) // error pages for Traefik and the edge
 	mux.Handle("/", webui.Handler())
@@ -1260,6 +1294,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go geoMgr.Run(ctx)
 	go wafMgr.Run(ctx)
 	go moeMgr.Run(ctx)
+	go otelMgr.Run(ctx)
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
 	go pruneMetrics(ctx, db, log)
 	// ---- service analytics (owner: api/analytics) ----
@@ -1269,7 +1304,13 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- remote template catalog (owner: templates) ----
 	if c.templateCatalogURL != "" && c.templateCatalogURL != "off" {
 		// A bad URL or an unreachable catalog only costs the remote templates.
-		if rc, err := templates.NewRemote(templates.RemoteConfig{URL: c.templateCatalogURL, DataDir: c.dataDir, Log: log.With("component", "templates")}); err != nil {
+		if rc, err := templates.NewRemote(templates.RemoteConfig{
+			URL:              c.templateCatalogURL,
+			DataDir:          c.dataDir,
+			PublicKey:        updates.ReleasePublicKey,
+			RequireSignature: isOfficialTemplateCatalogURL(c.templateCatalogURL),
+			Log:              log.With("component", "templates"),
+		}); err != nil {
 			log.Error("remote template catalog disabled", "err", err)
 		} else {
 			go rc.Run(ctx)
@@ -1303,6 +1344,19 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	drainWebhooks(gitHook, 30*time.Second, log)
 	stopRuntime()
 	return nil
+}
+
+// isOfficialTemplateCatalogURL reports whether raw points at the official Berth template
+// catalog (which always publishes a minisign signature and must never fall back to unsigned).
+func isOfficialTemplateCatalogURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	def, derr := url.Parse(templates.DefaultCatalogURL)
+	if err != nil || derr != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, def.Scheme) &&
+		strings.EqualFold(u.Host, def.Host) &&
+		u.Path == def.Path
 }
 
 // ---- previews and webhooks (owner: orchestrator) ----

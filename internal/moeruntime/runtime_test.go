@@ -10,11 +10,14 @@ import (
 )
 
 func TestExecute(t *testing.T) {
-	for _, kind := range []string{Request, Webhook, Deploy, Notification} {
+	for _, kind := range []string{Request, Webhook, Deploy, Notification, OTelSampling, OTelAlert, OTelErrorGroup} {
 		out, err := Execute(context.Background(), kind, `export default function(input) { return {ok:input.ok,n:[1,null,true]}; }`, json.RawMessage(`{"ok":"yes"}`), Limits{})
 		if err != nil || string(out) != `{"ok":"yes","n":[1,null,true]}` {
 			t.Fatalf("%s: %s %v", kind, out, err)
 		}
+	}
+	if _, err := Execute(context.Background(), "unknown_kind", `export default function(x){return x}`, json.RawMessage(`{}`), Limits{}); err == nil {
+		t.Fatal("accepted unknown kind")
 	}
 }
 func TestFailures(t *testing.T) {

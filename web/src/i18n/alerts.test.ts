@@ -1,16 +1,21 @@
 import { describe, expect, it } from 'vitest'
+import { incidentValue } from '@/components/alerts'
 import { ALERT_KINDS } from '@/lib/alerts'
 import { NOTIFY_EVENTS } from '@/lib/types'
 import { zh } from './zh'
 import { en } from './en'
 
-describe.each([['zh', zh], ['en', en]] as const)('%s alert text', (_, t) => {
+describe.each([['zh', zh], ['en', en]] as const)('%s alert text', (lang, t) => {
   it('names, describes and summarizes every rule kind', () => {
     for (const kind of ALERT_KINDS) {
       expect(t.alerts.kinds[kind]?.name, kind).toBeTruthy()
       expect(t.alerts.kinds[kind]?.desc, kind).toBeTruthy()
       expect(t.alerts.summary[kind]?.('3', '5 min', '100'), kind).toBeTruthy()
     }
+    expect(t.alerts.dialog.msUnit).toBeTruthy()
+    expect(incidentValue(t, lang, { kind: 'otel_p95_latency', value: 1500, threshold: 1000 })).toContain('1,500 ms')
+    expect(incidentValue(t, lang, { kind: 'otel_dropped', value: 42, threshold: 10 })).toContain('42')
+    expect(incidentValue(t, lang, { kind: 'otel_error_rate', value: 8.5, threshold: 5 })).toContain('8.5%')
   })
   it('labels every notification event, including the alert events', () => {
     for (const e of NOTIFY_EVENTS) expect(t.notify.events[e], e).toBeTruthy()

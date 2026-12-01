@@ -18,7 +18,9 @@
 package compose
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -349,10 +351,47 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			warn("ports", fmt.Sprintf("only the first container port (%d) is routed; port %d is reachable only inside the environment network", svc.Port, p.Target))
 		}
 	}
-	if svc.Port == 0 && len(sc.Expose) > 0 {
-		n, err := strconv.Atoi(strings.SplitN(sc.Expose[0], "/", 2)[0])
-		if err == nil && n > 0 && n < 65536 {
-			svc.Port = n
+	const maxExtraPorts = 4
+	if len(sc.Expose) > 0 {
+		seenExtra := map[int]bool{}
+		var extra []int
+		overflow := false
+		for _, raw := range sc.Expose {
+			portStr, proto, hasProto := strings.Cut(strings.TrimSpace(raw), "/")
+			if hasProto {
+				proto = strings.ToLower(strings.TrimSpace(proto))
+				if proto == "udp" {
+					warn("expose", fmt.Sprintf("UDP port %s is not supported", strings.TrimSpace(raw)))
+					continue
+				}
+				if proto != "" && proto != "tcp" {
+					continue
+				}
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(portStr))
+			if err != nil || n < 1 || n > 65535 {
+				continue
+			}
+			if svc.Port == 0 {
+				svc.Port = n
+				continue
+			}
+			if n == svc.Port || seenExtra[n] {
+				continue
+			}
+			seenExtra[n] = true
+			if len(extra) >= maxExtraPorts {
+				overflow = true
+				continue
+			}
+			extra = append(extra, n)
+		}
+		if overflow {
+			warn("expose", fmt.Sprintf("at most %d additional exposed ports are published; extra ports beyond the first %d were ignored", maxExtraPorts, maxExtraPorts))
+		}
+		if len(extra) > 0 {
+			sort.Ints(extra)
+			svc.ExtraPorts = extra
 		}
 	}
 
@@ -466,6 +505,14 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 		deps = append(deps, d)
 		if c := sc.DependsOn[d].Condition; c == types.ServiceConditionHealthy || c == types.ServiceConditionCompletedSuccessfully {
 			warn("depends_on", fmt.Sprintf("condition %s on %s only orders creation; Berth deploys services independently", c, d))
+		}
+	}
+	if rawOTel, ok := sc.Extensions["x-berth-otel"]; ok && rawOTel != nil {
+		otelCfg, err := parseComposeOTel(rawOTel)
+		if err != nil {
+			fail("x-berth-otel: " + err.Error())
+		} else {
+			svc.OTel = otelCfg
 		}
 	}
 	svc.Defaults()
@@ -669,6 +716,25 @@ func scanKeys(raw map[string]any) []Warning {
 		}
 	}
 	return out
+}
+
+// parseComposeOTel decodes a service's x-berth-otel extension into core.ServiceOTel.
+// Unknown keys and moejs hook scripts are rejected (matching berth.json security rules).
+func parseComposeOTel(raw any) (*core.ServiceOTel, error) {
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil, errors.New("must be a valid mapping")
+	}
+	var o core.ServiceOTel
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&o); err != nil {
+		return nil, err
+	}
+	if o.SamplingScript != "" || o.AlertScript != "" || o.ErrorGroupScript != "" {
+		return nil, errors.New("hook scripts must be configured in Berth settings, not compose files")
+	}
+	return core.NormalizeServiceOTel(&o)
 }
 
 // IsError reports whether err is a compose import error (a user problem, not a failure).

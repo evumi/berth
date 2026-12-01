@@ -1,0 +1,42 @@
+id: otel-lgtm
+name: Grafana LGTM (OTel)
+icon: grafana
+website: https://github.com/grafana/docker-otel-lgtm
+description:
+  en: All-in-one self-hosted OpenTelemetry stack (Grafana UI on port 3000, Tempo traces, Prometheus metrics, Loki logs, OTLP HTTP 4318 and gRPC 4317). Connect Berth's OTel Destinations using target type "service" on port 4318 or 4317.
+  zh: 一体化自托管 OpenTelemetry 观测栈（Grafana 控制台 3000 端口、Tempo 链路、Prometheus 指标、Loki 日志，支持 OTLP HTTP 4318 与 gRPC 4317）。可在 Berth 组织的 OTel 外发目标中选择同组织服务目标并指向 4318 或 4317 端口。
+variables:
+  - key: GF_SECURITY_ADMIN_USER
+    description:
+      en: Grafana administrator username.
+      zh: Grafana 管理员用户名。
+    default: admin
+  - key: GF_SECURITY_ADMIN_PASSWORD
+    description:
+      en: Grafana administrator password. Reveal the generated value on the Berth variables page to sign in.
+      zh: Grafana 管理员密码。可在 Berth 变量页查看自动生成的值用于登录。
+    generate: password
+compose: |
+  services:
+    otel-lgtm:
+      # Official Grafana Docker LGTM image, pinned to release 0.11.4.
+      image: grafana/otel-lgtm:0.11.4
+      ports: ["3000"]
+      expose:
+        - "4317"
+        - "4318"
+      environment:
+        GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER}
+        GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD}
+        ENABLE_LOGS_ALL: "false"
+      volumes:
+        - lgtm-data:/data
+      healthcheck:
+        test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/health"]
+        start_period: 30s
+      stop_grace_period: 30s
+      deploy:
+        resources:
+          limits: {cpus: "1.0", memory: 1024M}
+  volumes:
+    lgtm-data: {}

@@ -671,6 +671,8 @@ func TestCrossTenant(t *testing.T) {
 	maps.Copy(cases, previewDatabaseCrossTenant(t, db, a, b))
 	// org-shared databases (shared_databases_test.go)
 	maps.Copy(cases, sharedDatabaseCrossTenant(t, db, a, b))
+	// service OpenTelemetry destinations (otel_test.go)
+	maps.Copy(cases, otelCrossTenant(t, db, a, b))
 
 	cases["ObjectStorage"] = func(t *testing.T) { _, err := sb.ObjectStorage(ctx, a.project.ID); notFound(t, err) }
 	cases["PutObjectStorage"] = func(t *testing.T) {

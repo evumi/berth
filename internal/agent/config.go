@@ -22,9 +22,10 @@ import (
 
 // Config is the agent configuration. Zero fields get defaults in Run.
 type Config struct {
-	Geo edge.GeoLocator
-	WAF edge.WAF
-	Moe edge.Moe
+	Geo  edge.GeoLocator
+	WAF  edge.WAF
+	Moe  edge.Moe
+	OTel edge.OTelRUM
 	// Engine selects the node's container engine and its socket (--container-engine,
 	// --engine-socket). The zero value is Docker from the environment.
 	Engine            engine.Config

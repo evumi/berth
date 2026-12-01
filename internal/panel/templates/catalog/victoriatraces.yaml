@@ -1,0 +1,38 @@
+id: victoriatraces
+name: VictoriaTraces
+icon: victoriatraces
+website: https://docs.victoriametrics.com/victoriatraces/
+description:
+  en: High-performance, low-memory self-hosted distributed tracing database by VictoriaMetrics (Web UI and OTLP/HTTP on port 10428, native OTLP/gRPC on port 4317). Connect Berth's OTel Destinations using target type "service" with protocol "grpc" on port 4317.
+  zh: VictoriaMetrics 开源的轻量高性能分布式链路追踪数据库（10428 端口提供 Web UI 与 OTLP/HTTP，4317 端口提供原生 OTLP/gRPC）。可在 Berth 组织的 OTel 外发目标中选择同组织服务目标（protocol 选 grpc，端口填 4317）直连。
+variables:
+  - key: RETENTION_PERIOD
+    description:
+      en: Trace retention period (for example 7d, 30d, or 90d).
+      zh: Trace 数据保留周期（例如 7d、30d 或 90d）。
+    default: 30d
+compose: |
+  services:
+    victoriatraces:
+      # Official VictoriaTraces distroless image, pinned to v0.13.0.
+      image: victoriametrics/victoria-traces:v0.13.0
+      ports: ["10428"]
+      expose:
+        - "4317"
+      command:
+        - "-storageDataPath=/victoria-traces-data"
+        - "-httpListenAddr=:10428"
+        - "-otlpGRPCListenAddr=:4317"
+        - "-retentionPeriod=${RETENTION_PERIOD}"
+      volumes:
+        - vt-data:/victoria-traces-data
+      healthcheck:
+        # Berth parses the localhost URL into an external HTTP probe on /health (distroless image).
+        test: ["CMD", "curl", "-fsS", "http://localhost:10428/health"]
+        start_period: 15s
+      stop_grace_period: 20s
+      deploy:
+        resources:
+          limits: {cpus: "1.0", memory: 512M}
+  volumes:
+    vt-data: {}

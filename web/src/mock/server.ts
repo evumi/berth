@@ -1,4 +1,5 @@
 import { analyticsEnabled, installAnalyticsMock, setAnalytics } from './analytics'
+import { installOTelMock, otelCapabilityEnabled, otelPluginEnabled, setOtelCapability } from './otel'
 import { installGeoMock } from './geo'
 import { installTransferMock } from './transfer'
 import { installDbImportMock } from './db-import'
@@ -121,6 +122,7 @@ const on = (method: string, pattern: string, h: Handler) =>
   routes.push([method, new RegExp('^' + pattern.replace(/:(\w+)/g, '([^/]+)') + '$'), h])
 
 installAnalyticsMock({ on, json, err, flag })
+installOTelMock({ on, json, err, flag })
 installNodeCleanupMock({ on, json, err, admin: () => platformAdmin })
 installSystemStorageMock({ on, json, err, admin: () => platformAdmin, flag })
 const twoFactor = createTwoFactorMock(flag)
@@ -212,6 +214,7 @@ on('GET', '/me', () =>
         role: m.org_id === 'org_harbor' && ['owner', 'member', 'viewer'].includes(roleOverride) ? roleOverride : m.role,
       })),
     platform_admin: platformAdmin,
+    otel_plugin_enabled: otelPluginEnabled(),
     base_domain: 'berth.example.com',
     public_ip: '203.0.113.10',
   }),
@@ -738,7 +741,9 @@ on('PATCH', '/orgs/:org/services/:s', (m, b) => {
   const wasOverlap = !!s.volume_overlap
   if (b.duckdb?.writer === 'lease-v1' && b.duckdb.storage !== 'r2') return err(422, 'invalid', 'lease-v1 keeps DuckDB in object storage', 'duckdb.storage')
   const { confirm_migrated: _, ...patch } = b
-  Object.assign(s, patch, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources } })
+  const mergedOtel = b.otel === null ? null : b.otel !== undefined ? { ...(s.otel ?? {}), ...b.otel } : s.otel
+  Object.assign(s, patch, { health: { ...s.health, ...b.health }, resources: { ...s.resources, ...b.resources }, ...(mergedOtel !== undefined ? { otel: mergedOtel } : {}) })
+  if (s.otel === null) delete s.otel
   if (s.autoscale === null) delete s.autoscale
   else if (s.autoscale) s.replicas = Math.min(s.autoscale.max, Math.max(s.autoscale.min, s.replicas))
   if (!s.volumes?.length) s.volume_overlap = false
@@ -1041,6 +1046,7 @@ function capView(project: string) {
     queues: { enabled: c.queues },
     alarms: { enabled: c.alarms },
     analytics: { enabled: analyticsEnabled(project) },
+    otel: { enabled: otelCapabilityEnabled(project) },
     valkey: {
       ...c.valkey,
       deployment_regions: regions.valkeyRegions(project),
@@ -1069,6 +1075,14 @@ on('PUT', '/orgs/:org/projects/:project/capabilities/:name', (m, b) => {
   if (m[3] === 'analytics') {
     if (typeof b?.enabled !== 'boolean') return err(422, 'invalid', 'enabled is required', 'enabled')
     if (setAnalytics(p.id, b.enabled)) return err(409, 'analytics_in_use', 'stop tracking every service before turning analytics off')
+    return json(200, capView(p.id))
+  }
+  if (m[3] === 'otel') {
+    if (typeof b?.enabled !== 'boolean') return err(422, 'invalid', 'enabled is required', 'enabled')
+    if (b.enabled && !otelPluginEnabled()) {
+      return err(409, 'plugin_disabled', 'enable the OpenTelemetry platform plugin first')
+    }
+    setOtelCapability(p.id, b.enabled)
     return json(200, capView(p.id))
   }
   const name = m[3] as CapName

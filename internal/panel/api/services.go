@@ -16,9 +16,11 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/databases"
 	"github.com/evumi/berth/internal/panel/duckdb"
 	"github.com/evumi/berth/internal/panel/github"
+	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/placement"
 	"github.com/evumi/berth/internal/panel/serviceaddress"
 	"github.com/evumi/berth/internal/panel/store"
@@ -356,6 +358,10 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.validateServiceOTelScripts(ctx, r, os, p.ID, nil, svc.OTel); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	unlock := lockQuota(os.OrgID()) // check + insert are atomic per org
 	if err := s.checkQuota(ctx, os, &svc, true); err != nil {
 		unlock()
@@ -370,6 +376,9 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeError(w, r, err)
 		return
+	}
+	if s.d.OTel != nil && svc.OTel != nil {
+		s.d.OTel.NotifyConfigChanged()
 	}
 	afterGit()
 	s.audit(r, os, "service.create", "service:"+svc.ID, map[string]any{"name": svc.Name, "project_id": p.ID})
@@ -409,6 +418,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	next.Command = append([]string(nil), cur.Command...)
 	next.Health.Command = append([]string(nil), cur.Health.Command...)
 	next.Volumes = append([]core.Volume(nil), cur.Volumes...)
+	next.ExtraPorts = slices.Clone(cur.ExtraPorts)
 	next.DuckDB = duckdb.Clone(cur.DuckDB)
 	// decoding into a slice reuses its backing array, which would rewrite cur's list
 	next.DeploymentRegions = slices.Clone(cur.DeploymentRegions)
@@ -416,6 +426,7 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		a := *cur.Autoscale
 		next.Autoscale = &a
 	}
+	next.OTel = cloneServiceOTel(cur.OTel)
 	if cur.Build.Actions != nil { // decoded into: never share cur's
 		a := *cur.Build.Actions
 		a.RunsOn.Labels = append([]string(nil), a.RunsOn.Labels...)
@@ -447,6 +458,42 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	// sends the count it loaded must not undo a scale that happened since.
 	if cur.Autoscale != nil && next.Autoscale != nil {
 		next.Replicas = cur.Replicas
+	}
+	// otel is partially merged onto the stored setting (null clears it) with strict
+	// unknown-field checking on the otel object; normalization runs in normalize().
+	var otelProbe struct {
+		OTel json.RawMessage `json:"otel"`
+	}
+	if json.Unmarshal(body, &otelProbe) == nil && otelProbe.OTel != nil {
+		raw := bytes.TrimSpace(otelProbe.OTel)
+		if string(raw) == "null" {
+			next.OTel = nil
+		} else {
+			if len(raw) == 0 || raw[0] != '{' {
+				s.writeError(w, r, invalid("otel", "otel must be a JSON object or null"))
+				return
+			}
+			base := cloneServiceOTel(cur.OTel)
+			if base == nil {
+				base = &core.ServiceOTel{}
+			}
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(base); err != nil {
+				if strings.HasPrefix(err.Error(), "json: unknown field ") {
+					s.writeError(w, r, invalid("otel", "unknown field "+strings.TrimPrefix(err.Error(), "json: unknown field ")))
+					return
+				}
+				s.writeError(w, r, invalid("otel", "malformed otel setting"))
+				return
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				s.writeError(w, r, invalid("otel", "malformed otel setting"))
+				return
+			}
+			next.OTel = base
+		}
 	}
 	// A source type change replaces the source instead of merging stale fields.
 	var probe struct {
@@ -570,6 +617,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.validateServiceOTelScripts(ctx, r, os, cur.ProjectID, cur.OTel, next.OTel); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	// The check compares against the stored version, so it and the write are one step per
 	// org: two concurrent edits cannot both pass against the same totals.
 	unlock := lockQuota(os.OrgID())
@@ -617,12 +668,83 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 	if next.ProductionDeploy != cur.ProductionDeploy {
 		changes["production_deploy"] = map[string]any{"old": cur.ProductionDeploy, "new": next.ProductionDeploy}
 	}
+	if !reflect.DeepEqual(next.OTel, cur.OTel) {
+		changes["otel"] = map[string]any{"old": cur.OTel != nil, "new": next.OTel != nil}
+		if s.d.OTel != nil {
+			s.d.OTel.NotifyConfigChanged()
+		}
+	}
 	if len(changes) > 0 {
 		meta = map[string]any{"changes": changes}
 	}
 	afterGit()
 	s.audit(r, os, "service.update", "service:"+next.ID, meta)
 	writeJSON(w, http.StatusOK, outService(&next))
+}
+
+func cloneServiceOTel(in *core.ServiceOTel) *core.ServiceOTel {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.TracesSamplerRatio != nil {
+		v := *in.TracesSamplerRatio
+		out.TracesSamplerRatio = &v
+	}
+	if in.StoreNormalRatio != nil {
+		v := *in.StoreNormalRatio
+		out.StoreNormalRatio = &v
+	}
+	out.Signals = slices.Clone(in.Signals)
+	out.BrowserAllowedOrigins = slices.Clone(in.BrowserAllowedOrigins)
+	return &out
+}
+
+func otelScripts(o *core.ServiceOTel) (sampling, alert, errorGroup string) {
+	if o == nil {
+		return "", "", ""
+	}
+	return o.SamplingScript, o.AlertScript, o.ErrorGroupScript
+}
+
+// validateServiceOTelScripts enforces that only organization owners (with org:admin on bearer
+// tokens) can set, change or clear OTel script references, and that every non-empty script
+// reference names a saved ScriptVersion of the expected kind in projectID.
+func (s *server) validateServiceOTelScripts(ctx context.Context, r *http.Request, os store.OrgStore, projectID string, curOTel, nextOTel *core.ServiceOTel) error {
+	curS, curA, curE := otelScripts(curOTel)
+	nextS, nextA, nextE := otelScripts(nextOTel)
+	if curS == nextS && curA == nextA && curE == nextE {
+		return nil
+	}
+	m := auth.MembershipFrom(r.Context())
+	if m == nil || m.Role != core.RoleOwner {
+		return forbidden("only organization owners can configure OpenTelemetry scripts")
+	}
+	if err := s.bearerNeeds(r, oauth.ScopeOrgAdmin); err != nil {
+		return err
+	}
+	for _, f := range []struct {
+		field, kind, id string
+	}{
+		{"sampling_script", "otel_sampling", nextS},
+		{"alert_script", "otel_alert", nextA},
+		{"error_group_script", "otel_error_group", nextE},
+	} {
+		if f.id == "" {
+			continue
+		}
+		ver, err := os.ScriptVersion(ctx, f.id)
+		if errors.Is(err, core.ErrNotFound) {
+			return invalid("otel."+f.field, "must reference a saved "+f.kind+" script version of this project")
+		}
+		if err != nil {
+			return err
+		}
+		if ver.ProjectID != projectID || ver.Kind != f.kind {
+			return invalid("otel."+f.field, "must reference a saved "+f.kind+" script version of this project")
+		}
+	}
+	return nil
 }
 
 // checkDuckDBAdded refuses DuckDB on a deployed service unless it keeps the database where the

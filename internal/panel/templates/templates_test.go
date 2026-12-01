@@ -87,7 +87,7 @@ func setup(t *testing.T) (*memstore.Store, string, *core.Project, *core.Environm
 
 func TestCatalog(t *testing.T) {
 	all := All()
-	if len(all) != 7 {
+	if len(all) != 10 {
 		t.Fatalf("catalog has %d templates", len(all))
 	}
 	for _, tpl := range all {
@@ -492,5 +492,38 @@ func TestEvumiProjectProductionVariables(t *testing.T) {
 		if _, ok := env["REDIS_URL"]; ok {
 			t.Fatal("production Redis URL inherited by preview")
 		}
+	}
+}
+
+func TestOTelLGTM(t *testing.T) {
+	tpl, ok := Get("otel-lgtm")
+	if !ok {
+		t.Fatal("otel-lgtm missing")
+	}
+	ctx := context.Background()
+	ms, org, p, env, in := setup(t)
+	res, err := in.Install(ctx, org, p.ID, "usr_x", tpl, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Services) != 1 || len(res.Warnings) != 0 {
+		t.Fatalf("services=%d warnings=%+v", len(res.Services), res.Warnings)
+	}
+	s := res.Services[0]
+	if s.Port != 3000 || !s.Public || !s.Stateful || s.Replicas != 1 || s.Health.Path != "/api/health" {
+		t.Fatalf("otel-lgtm service = %+v", s)
+	}
+	if len(s.Volumes) != 1 || s.Volumes[0].MountPath != "/data" {
+		t.Fatalf("volumes = %+v", s.Volumes)
+	}
+	vars, _ := ms.Org(org).Variables(ctx, env.ID)
+	got := map[string]string{}
+	for _, v := range vars {
+		if v.ServiceID == s.ID {
+			got[v.Key] = string(v.Ciphertext)
+		}
+	}
+	if got["GF_SECURITY_ADMIN_USER"] != "admin" || len(got["GF_SECURITY_ADMIN_PASSWORD"]) != 24 {
+		t.Fatalf("variables = %v", got)
 	}
 }

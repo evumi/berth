@@ -55,6 +55,9 @@ func VerifySignature(secret, header string, body []byte) bool {
 // time.Now()). Several v1 values are accepted (one must match), so the secret can be rotated;
 // unknown keys are ignored. The error is one of the ErrSignature* values.
 func VerifySignatureAt(secret, header string, body []byte, now time.Time) error {
+	if secret == "" {
+		return ErrSignatureMismatch
+	}
 	if strings.TrimSpace(header) == "" {
 		return ErrSignatureMissing
 	}

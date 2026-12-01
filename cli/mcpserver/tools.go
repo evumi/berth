@@ -187,7 +187,7 @@ func (s *server) context(ctx context.Context, _ *mcp.CallToolRequest, _ map[stri
 			out["id"] = "user:" + id + "@" + s.host()
 		}
 	}
-	for _, k := range []string{"user", "orgs", "grant", "platform_admin"} {
+	for _, k := range []string{"user", "orgs", "grant", "platform_admin", "otel_plugin_enabled"} {
 		if v, ok := me[k]; ok {
 			out[k] = v
 		}
@@ -223,7 +223,7 @@ func (s *server) searchTool(ctx context.Context, _ *mcp.CallToolRequest, args ma
 		return nil, err
 	}
 	limit = min(max(limit, 1), 50)
-	data, truncated := truncateJSON(s.search(query, group, method, limit, s.defaults(ctx)), s.opts.MaxResultBytes)
+	data, truncated := s.search(query, group, method, limit, s.opts.MaxResultBytes, s.defaults(ctx))
 	r := &result{Status: 200, Data: data, Truncated: truncated}
 	if truncated {
 		r.Hint = "lower limit or narrow the query"
@@ -562,7 +562,10 @@ func (s *server) scopeHint(scope string) string {
 }
 
 // secretParams are body parameters whose values never appear in the cli field.
-var secretParams = map[string]bool{"value": true, "password": true, "token": true, "secret-key": true, "access-key": true, "key-secret": true, "api-key": true}
+var secretParams = map[string]bool{
+	"value": true, "password": true, "token": true, "secret": true, "secret-key": true,
+	"access-key": true, "key-secret": true, "api-key": true, "header-value": true, "headers": true,
+}
 
 // cliLine is the berth command that makes the same request.
 func cliLine(cmd catalog.Command, args catalog.Args) string {
@@ -614,8 +617,18 @@ func shellQuote(s string) string {
 }
 
 func parseRelative(path string) (*url.URL, error) {
+	// Refuse encoded slashes, backslashes, or null bytes before URL decoding so proxy
+	// normalization can never diverge from catalog.MatchRoute.
+	rawPathOnly := path
+	if i := strings.IndexAny(rawPathOnly, "?#"); i >= 0 {
+		rawPathOnly = rawPathOnly[:i]
+	}
+	lowerRaw := strings.ToLower(rawPathOnly)
+	if strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") {
+		return nil, errors.New("path cannot contain encoded slashes, backslashes or null bytes")
+	}
 	u, err := url.Parse(path)
-	if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.IsAbs() || u.Host != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\\\r\n") {
+	if err != nil || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || u.IsAbs() || u.Host != "" || u.Fragment != "" || strings.ContainsAny(u.Path, "\\\r\n\x00") || strings.Contains(u.Path, "//") {
 		return nil, errors.New("path must be /api/v1-relative, for example /me")
 	}
 	for part := range strings.SplitSeq(u.Path, "/") {
@@ -623,6 +636,9 @@ func parseRelative(path string) (*url.URL, error) {
 			return nil, errors.New("path cannot contain dot segments")
 		}
 	}
+	// Canonicalize RawPath so unreserved percent-encodings (e.g. %72eveal) collapse to their
+	// literal characters before catalog.MatchRoute and before forwarding to the panel.
+	u.RawPath = ""
 	return u, nil
 }
 

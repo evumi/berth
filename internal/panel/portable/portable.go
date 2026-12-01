@@ -96,6 +96,7 @@ type Service struct {
 	Source             Source           `json:"source"`
 	Kind               core.ServiceKind `json:"kind,omitempty"` // exported always; absent (older files): http
 	Port               int              `json:"port"`
+	ExtraPorts         []int            `json:"extra_ports,omitempty"`
 	Public             bool             `json:"public"`
 	Replicas           int              `json:"replicas"`
 	Strategy           core.Strategy    `json:"strategy"`
@@ -110,8 +111,9 @@ type Service struct {
 	DuckDB             *core.DuckDB     `json:"duckdb,omitempty"`
 	InstanceAddressing bool             `json:"instance_addressing,omitempty"`
 	DeploymentRegions  []string         `json:"deployment_regions,omitempty"`
-	Build              core.Build       `json:"build"`
-	ProductionDeploy   string           `json:"production_deploy"`
+	Build              core.Build        `json:"build"`
+	ProductionDeploy   string            `json:"production_deploy"`
+	OTel               *core.ServiceOTel `json:"otel,omitempty"`
 }
 
 // Source is where the service comes from. IDs (GitHub repository, registry credential) are
@@ -304,6 +306,27 @@ func (d *Document) Validate() error {
 			services[s.Slug] = true
 			if strings.TrimSpace(s.Name) == "" || len(s.Name) > 256 {
 				add("%s.name is required", sf)
+			}
+			if len(s.ExtraPorts) > 4 {
+				add("%s.extra_ports holds more than 4 ports", sf)
+			}
+			seenExtra := map[int]bool{}
+			if s.Port > 0 {
+				seenExtra[s.Port] = true
+			}
+			for epi, ep := range s.ExtraPorts {
+				if ep < 1 || ep > 65535 {
+					add("%s.extra_ports[%d] must be 1 to 65535", sf, epi)
+				} else if seenExtra[ep] {
+					add("%s.extra_ports[%d] port %d is duplicated or matches port", sf, epi, ep)
+				} else {
+					seenExtra[ep] = true
+				}
+			}
+			if s.OTel != nil {
+				if _, err := core.NormalizeServiceOTel(s.OTel); err != nil {
+					add("%s.otel: %s", sf, err.Error())
+				}
 			}
 		}
 		envs := map[string]bool{}

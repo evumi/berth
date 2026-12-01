@@ -284,16 +284,26 @@ func (st *storage) SetUserinfoFromRequest(ctx context.Context, info *oidc.UserIn
 }
 
 // SetUserinfoFromToken serves /userinfo: the access token alone decides who this is.
+// Resource-bound tokens (e.g. MCP) are refused, and identity attributes beyond sub require
+// account:read on the grant.
 func (st *storage) SetUserinfoFromToken(ctx context.Context, info *oidc.UserInfo, tokenID, _, _ string) error {
-	g, err := st.s.grantForToken(ctx, auth.HashToken(AccessPrefix+tokenID), store.OAuthAccess, st.s.now())
+	now := st.s.now()
+	g, err := st.s.grantForToken(ctx, auth.HashToken(AccessPrefix+tokenID), store.OAuthAccess, now)
 	if err != nil {
 		return err
+	}
+	if g.Resource != "" {
+		return fmt.Errorf("userinfo: resource-bound token refused: %w", core.ErrNotFound)
 	}
 	u, err := st.s.store.UserByID(ctx, g.UserID)
 	if err != nil {
 		return err
 	}
-	setUserinfo(info, u, []string{oidc.ScopeEmail, oidc.ScopeProfile})
+	var scopes []string
+	if slices.Contains(EffectiveScopes(g, now), ScopeAccountRead) {
+		scopes = []string{oidc.ScopeEmail, oidc.ScopeProfile}
+	}
+	setUserinfo(info, u, scopes)
 	return nil
 }
 

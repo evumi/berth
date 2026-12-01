@@ -411,7 +411,7 @@ func short(id string) string {
 // the agent, but they are still what a container printed).
 func sanitize(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\t' || r >= 0x20 && r != 0x7f {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f && (r < 0x80 || r > 0x9f)) {
 			return r
 		}
 		return '?'

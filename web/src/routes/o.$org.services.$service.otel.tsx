@@ -1,0 +1,83 @@
+import * as React from 'react'
+import { createFileRoute, Link } from '@tanstack/react-router'
+import { useQuery } from '@tanstack/react-query'
+import { Settings2 } from 'lucide-react'
+import { useOTelText } from '@/i18n/otel'
+import { serviceOtelActive, type OTelRange } from '@/lib/otel'
+import { q } from '@/lib/queries'
+import { OTelRedDashboard, OTelTraceExplorer } from '@/components/otel-explorer'
+import { useServiceEnv } from '@/components/service-ctx'
+import { useMe } from '@/components/shell'
+import { Button } from '@/components/ui/button'
+import { Callout } from '@/components/ui/feedback'
+
+export const Route = createFileRoute('/o/$org/services/$service/otel')({
+  component: ServiceOTelPage,
+})
+
+function ServiceOTelPage() {
+  const ot = useOTelText()
+  const me = useMe()
+  const { org, svc, env } = useServiceEnv()
+  const caps = useQuery(q.capabilities(org, svc.project_id))
+  const [range, setRange] = React.useState<OTelRange>('1h')
+  const [operation, setOperation] = React.useState('')
+
+  const active = serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled, env.kind)
+  const slowMs = svc.otel?.slow_threshold_ms || 500
+  const envSearch = env.kind === 'production' ? {} : { env: env.id }
+
+  return (
+    <div className="flex flex-col gap-5" data-testid="service-otel-page">
+      {caps.isSuccess && !active && (
+        <Callout
+          tone="warn"
+          title={me.otel_plugin_enabled ? ot.serviceSettings.envPreviewInactive : ot.project.pluginOffTitle}
+          action={
+            me.otel_plugin_enabled ? (
+              <Button size="sm" variant="outline" asChild>
+                <Link
+                  to="/o/$org/services/$service/settings"
+                  params={{ org, service: svc.id }}
+                  search={{ ...envSearch, tab: 'otel' }}
+                >
+                  <Settings2 />
+                  {ot.project.openSettings}
+                </Link>
+              </Button>
+            ) : me.platform_admin ? (
+              <Button size="sm" variant="outline" asChild>
+                <Link to="/o/$org/plugins" params={{ org }} search={{ plugin: 'otel' }}>
+                  {ot.capability.openPlugin}
+                </Link>
+              </Button>
+            ) : undefined
+          }
+        >
+          {me.otel_plugin_enabled ? ot.serviceSettings.description : ot.project.pluginOffBody}
+        </Callout>
+      )}
+
+      <OTelRedDashboard
+        org={org}
+        serviceId={svc.id}
+        environmentId={env.id}
+        range={range}
+        onRangeChange={setRange}
+        selectedOperation={operation}
+        onSelectOperation={setOperation}
+      />
+
+      <OTelTraceExplorer
+        org={org}
+        scope="service"
+        serviceId={svc.id}
+        environmentId={env.id}
+        range={range}
+        slowThresholdMs={slowMs}
+        operationFilter={operation}
+        onOperationFilterChange={setOperation}
+      />
+    </div>
+  )
+}

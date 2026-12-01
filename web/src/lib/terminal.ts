@@ -81,10 +81,17 @@ export const clampCols = (n: number) => Math.min(500, Math.max(1, Math.round(n) 
 export const clampRows = (n: number) => Math.min(200, Math.max(1, Math.round(n) || 24))
 
 export function terminalUrl(org: string, instance: string, o: { cols: number; rows: number; shell?: Shell }, loc: Pick<Location, 'protocol' | 'host'> = location): string {
-  const q = new URLSearchParams({ csrf: readCookie('berth_csrf') ?? '', cols: String(clampCols(o.cols)), rows: String(clampRows(o.rows)) })
+  const q = new URLSearchParams({ cols: String(clampCols(o.cols)), rows: String(clampRows(o.rows)) })
   if (o.shell) q.set('shell', o.shell)
   const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:'
   return `${scheme}//${loc.host}${API_BASE}/orgs/${encodeURIComponent(org)}/instances/${encodeURIComponent(instance)}/terminal?${q}`
+}
+
+/** WebSocket subprotocols carrying the CSRF double-submit token outside the request URL. */
+export function terminalProtocols(csrf: string | undefined = readCookie('berth_csrf')): string[] {
+  const protos = ['berth-terminal.v1']
+  if (csrf && /^[A-Za-z0-9._~-]+$/.test(csrf)) protos.push(`berth-csrf.${csrf}`)
+  return protos
 }
 
 export interface TerminalHandlers {
@@ -101,7 +108,7 @@ export interface TerminalSession {
   close(): void
 }
 
-type WSCtor = new (url: string) => WebSocket
+type WSCtor = new (url: string, protocols?: string | string[]) => WebSocket
 let mockWS: Promise<WSCtor> | null = null
 function socketCtor(): Promise<WSCtor> {
   if (MOCK) {
@@ -126,7 +133,7 @@ export function openTerminal(org: string, instance: string, size: { cols: number
   }
   void socketCtor().then((Ctor) => {
     if (closed) return
-    const s = new Ctor(terminalUrl(org, instance, size))
+    const s = new Ctor(terminalUrl(org, instance, size), terminalProtocols())
     s.binaryType = 'arraybuffer'
     ws = s
     s.onopen = () => {

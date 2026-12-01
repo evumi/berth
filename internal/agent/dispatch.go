@@ -18,11 +18,13 @@ import (
 	"github.com/evumi/berth/internal/agent/health"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/moeplugin"
+	"github.com/evumi/berth/internal/agent/otelplugin"
 	"github.com/evumi/berth/internal/agent/redact"
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/gitsrc"
 	"github.com/evumi/berth/internal/moewire"
 	"google.golang.org/protobuf/proto"
 )
@@ -78,6 +80,8 @@ type dispatcher struct {
 	geo                   *geoplugin.Manager
 	waf                   *wafplugin.Manager
 	moe                   *moeplugin.Manager
+	otel                  *otelplugin.Manager
+	otelRecover           func(ctx context.Context, containerID string)
 	ingress               *ingressSetup
 	ingressListenersReady func() bool
 	ingressRoutesReady    bool         // guarded by routeMu, reset on restart
@@ -131,6 +135,16 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	// and answer with ExecOutput, never a CommandResult.
 	if isExec(msg) {
 		d.handleExec(sessCtx, id, msg)
+		return
+	}
+	// OtelBatchAck may arrive with or without a request_id and must never block behind cmdSem.
+	if ack := msg.GetOtelBatchAck(); ack != nil {
+		if d.otel != nil {
+			d.otel.HandleAck(ack)
+		}
+		if id != "" {
+			d.result(sessCtx, &agentpb.CommandResult{RequestId: id, Ok: true})
+		}
 		return
 	}
 	if id == "" {
@@ -400,10 +414,22 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 	switch c := msg.GetCmd().(type) {
 	case *agentpb.PanelMessage_Run:
 		req := d.withDatabaseHosts(ctx, d.withS3Host(d.withKVURL(d.withConfigURL(ctx, c.Run))))
+		req, otelReg := d.withOtelEnv(ctx, req)
+		started := false
+		defer func() {
+			if otelReg && !started && d.otel != nil {
+				d.otel.UnregisterInstance(req.GetInstanceId())
+			}
+		}()
 		vals := append(append([]string(nil), req.GetRedact()...), authSecrets(req.GetRegistryAuth())...)
 		for k, v := range req.GetEnv() {
 			if !systemEnvKey(k) && !core.PublicLogVariable(k, v) {
 				vals = append(vals, v)
+			}
+		}
+		for _, f := range req.GetFiles() {
+			if len(f.GetContent()) > 0 {
+				vals = append(vals, string(f.GetContent()))
 			}
 		}
 		red := redact.New(vals)
@@ -442,6 +468,12 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if err != nil {
 			return fail(err, red)
 		}
+		started = true
+		if d.config != nil && req.GetNetwork() != "" {
+			// On Podman (netavark), the bridge device appears only once the first container on
+			// that network starts; bind :7300/:7303 and refresh isolation rules immediately.
+			_ = d.config.Network(ctx, req.GetNetwork())
+		}
 		r.VerifiedWriter = req.GetRequiredWriter()
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_Run{Run: r}}
 
@@ -460,6 +492,11 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if err != nil {
 			return fail(err, nil)
 		}
+		if d.otelRecover != nil && c.RecoverContainer.GetContainerId() != "" &&
+			(r.GetOutcome() == docker.RecoverStarted || r.GetOutcome() == docker.RecoverRunning || r.GetOutcome() == "") &&
+			(c.RecoverContainer.GetInstanceId() == "" || d.otel == nil || !d.otel.HasInstance(c.RecoverContainer.GetInstanceId())) {
+			d.otelRecover(ctx, c.RecoverContainer.GetContainerId())
+		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_RecoverContainer{RecoverContainer: r}}
 
 	case *agentpb.PanelMessage_Remove:
@@ -476,6 +513,9 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			}
 		} else if err := d.rt.RemoveContainer(ctx, c.Remove.GetContainerId()); err != nil {
 			return fail(err, nil)
+		}
+		if c.Remove.GetInstanceId() != "" && d.otel != nil {
+			d.otel.UnregisterInstance(c.Remove.GetInstanceId())
 		}
 		d.externalChanged()
 		return ok()
@@ -763,9 +803,13 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		if d.control == nil {
 			return &agentpb.CommandResult{Error: "database clusters require an updated node agent"}
 		}
+		var hide []string
+		if p := c.DatabaseControl.GetPosition(); p != "" {
+			hide = append(hide, p)
+		}
 		out, err := d.control.Control(ctx, c.DatabaseControl)
 		if err != nil {
-			return &agentpb.CommandResult{Error: err.Error()}
+			return fail(err, redact.New(hide))
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseControl{DatabaseControl: out}}
 	case *agentpb.PanelMessage_DatabaseBrowse:
@@ -774,7 +818,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		out, err := d.browse.Browse(ctx, c.DatabaseBrowse)
 		if err != nil {
-			return &agentpb.CommandResult{Error: err.Error()}
+			return fail(err, nil)
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_DatabaseBrowse{DatabaseBrowse: out}}
 	case *agentpb.PanelMessage_Valkey:
@@ -837,6 +881,33 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		if err := d.waf.Set(ctx, c.WafPlugin); err != nil {
 			return fail(err, nil)
+		}
+		return ok()
+	case *agentpb.PanelMessage_OtelPlugin:
+		if d.otel == nil {
+			return &agentpb.CommandResult{Error: "OTel plugin unavailable"}
+		}
+		if err := d.otel.SetPlugin(ctx, c.OtelPlugin); err != nil {
+			return fail(err, nil)
+		}
+		if d.ingress != nil {
+			d.ingress.updateTracingEndpoint(d.otel.EdgeLoopbackURL())
+		}
+		return ok()
+	case *agentpb.PanelMessage_OtelConfig:
+		if d.otel == nil {
+			return &agentpb.CommandResult{Error: "OTel plugin unavailable"}
+		}
+		if err := d.otel.SetConfig(ctx, c.OtelConfig); err != nil {
+			return fail(err, nil)
+		}
+		if d.ingress != nil {
+			d.ingress.updateTracingEndpoint(d.otel.EdgeLoopbackURL())
+		}
+		return ok()
+	case *agentpb.PanelMessage_OtelBatchAck:
+		if d.otel != nil {
+			d.otel.HandleAck(c.OtelBatchAck)
 		}
 		return ok()
 	case *agentpb.PanelMessage_ConfigureIngress:
@@ -938,7 +1009,12 @@ func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.Str
 
 func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *agentpb.CommandResult {
 	vals := append([]string(nil), req.GetRedact()...)
-	vals = append(vals, req.GetGitToken())
+	if tok := req.GetGitToken(); tok != "" {
+		vals = append(vals, tok, gitsrc.BasicAuthUser+":"+tok)
+		if u := req.GetGitUser(); u != "" && u != gitsrc.BasicAuthUser {
+			vals = append(vals, u+":"+tok)
+		}
+	}
 	for k, v := range req.GetBuildSecrets() {
 		if !core.PublicLogVariable(k, v) {
 			vals = append(vals, v)

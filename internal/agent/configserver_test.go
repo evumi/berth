@@ -3,10 +3,15 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/evumi/berth/internal/agent/otelplugin"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 type fakeConfig struct {
@@ -236,5 +241,85 @@ func TestKVReadPortDefaults(t *testing.T) {
 		if c.ConfigPort != tt.wantConfig || c.KVPort != tt.wantKV || c.KVReadPort != tt.wantRead {
 			t.Errorf("%s: ports %d %d %d, want %d %d %d", tt.name, c.ConfigPort, c.KVPort, c.KVReadPort, tt.wantConfig, tt.wantKV, tt.wantRead)
 		}
+	}
+}
+
+type lazyOtelConfig struct {
+	*fakeConfig
+	plannedHTTP map[string]string
+	plannedGRPC map[string]string
+}
+
+func (l *lazyOtelConfig) PlannedOtelEndpoints(_ context.Context, network string) (string, string) {
+	return l.plannedHTTP[network], l.plannedGRPC[network]
+}
+
+func (l *lazyOtelConfig) OtelGRPCURL(string) string { return "" }
+
+func TestDispatcherOtelEnvUsesPlannedEndpointsOnLazyBridge(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "otel-plugin.json"), []byte(`{"enabled":true,"version":"test"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	otelMgr := otelplugin.New(ctx, otelplugin.Config{DataDir: dir, Version: "test", NodeID: "nod_pod"})
+	defer otelMgr.Close()
+
+	s := newSink()
+	rt := &recRuntime{fakeRuntime: &fakeRuntime{}}
+	d := newTestDispatcher(t, rt.fakeRuntime, s)
+	d.rt = rt
+	d.otel = otelMgr
+	lc := &lazyOtelConfig{
+		fakeConfig:  &fakeConfig{urls: map[string]string{}}, // Network() returns "" before container #1 brings up netavark bridge
+		plannedHTTP: map[string]string{"berth-env_lazy": "http://10.89.9.1:7300"},
+		plannedGRPC: map[string]string{"berth-env_lazy": "10.89.9.1:7303"},
+	}
+	d.config = lc
+
+	req := &agentpb.RunContainer{
+		InstanceId: "inst_first",
+		Image:      "busybox",
+		Name:       "berth-first-inst",
+		Network:    "berth-env_lazy",
+		Env: map[string]string{
+			"OTEL_EXPORTER_OTLP_ENDPOINT": "http://berth-otel-gateway.invalid:7303",
+			"OTEL_EXPORTER_OTLP_PROTOCOL": core.OTelSDKProtocolGRPC,
+		},
+		Otel: &agentpb.OtelContainerSpec{
+			Enabled:       true,
+			OrgId:         "org_1",
+			ProjectId:     "prj_1",
+			EnvironmentId: "env_lazy",
+			ServiceId:     "svc_1",
+			ServiceName:   "backend-worker",
+			DeploymentId:  "dep_1",
+			InstanceId:    "inst_first",
+			Protocol:      core.OTelSDKProtocolGRPC,
+		},
+	}
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "r-lazy", Cmd: &agentpb.PanelMessage_Run{Run: req}})
+	if res := s.nextResult(t, "r-lazy"); !res.GetOk() {
+		t.Fatalf("run failed: %v", res)
+	}
+	rt.mu.Lock()
+	got := rt.runs[len(rt.runs)-1]
+	rt.mu.Unlock()
+	if got.GetEnv()["OTEL_EXPORTER_OTLP_ENDPOINT"] != "http://10.89.9.1:7303" {
+		t.Fatalf("OTEL_EXPORTER_OTLP_ENDPOINT = %q, want http://10.89.9.1:7303", got.GetEnv()["OTEL_EXPORTER_OTLP_ENDPOINT"])
+	}
+	if hdr := got.GetEnv()["OTEL_EXPORTER_OTLP_HEADERS"]; !strings.HasPrefix(hdr, "authorization=Bearer botel_") {
+		t.Fatalf("OTEL_EXPORTER_OTLP_HEADERS = %q, want botel_ bearer token", hdr)
+	}
+	if !otelMgr.HasInstance("inst_first") {
+		t.Fatal("expected instance registered in otel manager")
+	}
+	// Network() must be called before RunContainer AND again immediately after RunContainer succeeds
+	// so the node binds the freshly-created netavark bridge gateway right away.
+	lc.mu.Lock()
+	netCalls := len(lc.nets)
+	lc.mu.Unlock()
+	if netCalls < 2 {
+		t.Fatalf("config.Network called %d times, want >= 2 (pre-run + post-run bind)", netCalls)
 	}
 }

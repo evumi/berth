@@ -89,6 +89,8 @@ export interface Me {
   user: User
   orgs: OrgMembership[]
   platform_admin: boolean
+  /** Platform OpenTelemetry plugin enabled state (visible to all signed-in org members). */
+  otel_plugin_enabled?: boolean
   /** Platform base domain for generated hostnames; empty means `<…>.<public_ip>.sslip.io`. */
   base_domain: string
   public_ip: string
@@ -270,6 +272,27 @@ export interface RemoteBuild {
   image_repository: string; image_digest?: string; error?: string
 }
 
+export type OTelMode = 'auto' | 'on' | 'off'
+export type OTelSignal = 'traces' | 'metrics' | 'logs'
+export type OTelProtocol = 'http/protobuf' | 'grpc'
+
+export interface ServiceOTel {
+  mode: OTelMode
+  service_name?: string
+  protocol?: OTelProtocol
+  traces_sampler_ratio?: number
+  slow_threshold_ms?: number
+  store_normal_ratio?: number
+  signals?: OTelSignal[]
+  include_previews?: boolean
+  edge_tracing?: boolean
+  browser_rum?: boolean
+  browser_allowed_origins?: string[]
+  sampling_script?: string
+  alert_script?: string
+  error_group_script?: string
+}
+
 export interface Service {
   build?: Build
   production_deploy?: 'auto' | 'manual'
@@ -311,6 +334,8 @@ export interface Service {
   /** A member stopped the service everywhere; nothing deploys or starts it until it is resumed. */
   paused?: boolean
   paused_at?: string
+  /** Service-level OpenTelemetry configuration; null resets to default auto mode. */
+  otel?: ServiceOTel | null
   created_at: string
 }
 
@@ -610,6 +635,7 @@ export type CreateServiceInput = Partial<
     | 'duckdb'
     | 'instance_addressing'
     | 'deployment_regions'
+    | 'otel'
   >
 > & {
   /** An object replaces the setting; null turns automatic scaling off. */
@@ -1490,6 +1516,9 @@ export const NOTIFY_EVENTS = [
   'service.http_errors',
   'service.cpu_high',
   'service.memory_high',
+  'service.otel_error_rate',
+  'service.otel_p95_latency',
+  'service.otel_dropped',
   'uptime.down',
   'node.disk_high',
   'certificate.expiring',
@@ -1900,7 +1929,7 @@ export interface PanelDnsCheck {
 
 // ---------- Project capabilities (cron, KV, queues, alarms) ----------
 
-export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage' | 'd2' | 'analytics'
+export type CapabilityName = 'cron' | 'kv' | 'queues' | 'alarms' | 'storage' | 'd2' | 'analytics' | 'otel'
 /** Capabilities that live in the project's one Valkey instance. */
 export const VALKEY_CAPABILITIES: readonly CapabilityName[] = ['kv', 'queues', 'alarms']
 
@@ -1952,10 +1981,11 @@ export interface ValkeyMember {
   running: boolean
 }
 
-export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage' | 'd2' | 'analytics'>, { enabled: boolean }> & {
+export type ProjectCapabilities = Record<Exclude<CapabilityName, 'storage' | 'd2' | 'analytics' | 'otel'>, { enabled: boolean }> & {
   storage?: { enabled: boolean }
   d2?: { enabled: boolean }
   analytics?: { enabled: boolean }
+  otel?: { enabled: boolean }
   valkey: ProjectValkey
 }
 

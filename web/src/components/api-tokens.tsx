@@ -187,6 +187,7 @@ function CreateApiTokenDialog({ org, project, onClose }: { org: string; project:
   const [secret, setSecret] = React.useState<string>()
   const envId = env || shown[0]?.id || ''
   const create = useMutation({
+    gcTime: 0,
     mutationFn: () =>
       api.createApiToken(org, project, { name: name.trim(), environment_id: envId, permissions: perms, expires_in_days: days === 'never' ? null : Number(days) }),
     onSuccess: (r) => {
@@ -198,6 +199,7 @@ function CreateApiTokenDialog({ org, project, onClose }: { org: string; project:
       setError({ field: f, text: errorText(t, e) })
     },
   })
+  React.useEffect(() => () => create.reset(), [])
   const submit = () => {
     const bad = checkApiTokenForm({ name, permissions: perms, environment_id: envId })
     if (bad) return setError({ field: bad, text: bad === 'name' ? T.nameError : bad === 'permissions' ? T.permissionsError : T.environmentError })

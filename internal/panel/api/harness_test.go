@@ -25,6 +25,8 @@ import (
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/d2"
 	"github.com/evumi/berth/internal/panel/databases"
+	"github.com/evumi/berth/internal/panel/otel"
+	"github.com/evumi/berth/internal/panel/otelstore"
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -198,8 +200,22 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 		// Most API tests exercise tenant behavior without enrolling nodes. Capacity tests
 		// clear these explicit panel defaults and seed their own worker inventory.
 		DefaultQuotas: quotapkg.Builtin, BaseDomain: "berth.test", Cron: &cron.Manager{Store: db, Box: box}}
-	capMgr := &capabilities.Manager{Store: db, Box: box}
+	otelTS, err := otelstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = otelTS.Close() })
+	otelMgr := otel.New(otel.Config{Store: db, Telemetry: otelTS, Box: box, DataDir: t.TempDir()})
+	capMgr := &capabilities.Manager{
+		Store: db,
+		Box:   box,
+		OTelAvailable: func(ctx context.Context) bool {
+			st, err := otelMgr.Settings(ctx)
+			return err == nil && st.Enabled
+		},
+	}
 	d.Capabilities, d.Queues = capMgr, capMgr
+	d.OTel = otelMgr
 	d.D2 = &d2.Manager{Store: db, Databases: &databases.Manager{Store: db, Secrets: box}}
 	d.Alerts = alerts.New(alerts.Config{Store: db})
 	d.Uptime = uptime.New(uptime.Config{Store: db, Lookup: func(context.Context, string) ([]netip.Addr, error) {

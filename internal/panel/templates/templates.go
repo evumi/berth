@@ -16,6 +16,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -242,6 +243,12 @@ func load(fsys fs.FS) ([]Template, error) {
 		seen[t.ID] = true
 		if err := validateKind(&t); err != nil {
 			return nil, fmt.Errorf("template %s: %w", t.ID, err)
+		}
+		if t.Website != "" {
+			u, err := url.Parse(t.Website)
+			if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+				return nil, fmt.Errorf("template %s: website must be an http(s) URL", t.ID)
+			}
 		}
 		for _, m := range imageTag.FindAllStringSubmatch(t.Compose, -1) {
 			ref := m[1]

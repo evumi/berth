@@ -28,6 +28,7 @@ import (
 const (
 	LabelInstance  = "berth.instance"
 	LabelManaged   = "berth.managed"
+	LabelNoExec    = "berth.no_exec"    // set on managed infrastructure containers (e.g. DB proxies) that reject user terminals
 	LabelRedactEnv = "berth.redact-env" // comma-separated env keys whose values are redacted from logs
 	LabelFiles     = "berth.files"      // JSON array of RunContainer.files paths; their contents are redacted from logs
 	LabelTest      = "berth.test"
@@ -72,7 +73,7 @@ var (
 	volumeNameRE  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,254}$`)
 	networkNameRE = regexp.MustCompile(`^berth-[a-zA-Z0-9][a-zA-Z0-9_.-]{0,120}$`)
 	containerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,200}$`)
-	envKeyRE      = regexp.MustCompile(`^[^=\x00]+$`)
+	envKeyRE      = regexp.MustCompile(`^[^=,\x00]+$`)
 )
 
 // BridgePrefix starts the Linux interface name of every network EnsureNetwork creates, so the

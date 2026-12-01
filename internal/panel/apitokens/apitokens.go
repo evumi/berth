@@ -75,10 +75,11 @@ type Resolver struct {
 	Queues Queues
 	// Limiter bounds requests per token (default 50/s, burst 100); Failed bounds failed
 	// authentications per client address (default 5/s, burst 20).
-	Limiter *configdoc.Limiter
-	Failed  *configdoc.Limiter
-	Now     func() time.Time
-	Log     *slog.Logger
+	Limiter  *configdoc.Limiter
+	Failed   *configdoc.Limiter
+	ClientIP func(*http.Request) string
+	Now      func() time.Time
+	Log      *slog.Logger
 
 	mu      sync.Mutex
 	touched map[string]time.Time // token id -> last stored last_used_at
@@ -110,7 +111,10 @@ func bearer(req *http.Request) (string, bool) {
 	return strings.TrimSpace(h[7:]), true
 }
 
-func clientKey(req *http.Request) string {
+func (r *Resolver) clientKey(req *http.Request) string {
+	if r.ClientIP != nil {
+		return "fail|" + r.ClientIP(req)
+	}
 	host, _, err := net.SplitHostPort(req.RemoteAddr)
 	if err != nil {
 		host = req.RemoteAddr
@@ -129,7 +133,7 @@ func (r *Resolver) Resolve(req *http.Request, accountID, queueID string, perm cf
 	if err != nil {
 		// Only failures spend the client's budget: a client that keeps trying bad tokens is
 		// slowed down without affecting valid tokens.
-		if errors.Is(err, cfcompat.ErrBadToken) && r.Failed != nil && !r.Failed.Allow(clientKey(req)) {
+		if errors.Is(err, cfcompat.ErrBadToken) && r.Failed != nil && !r.Failed.Allow(r.clientKey(req)) {
 			return nil, cfcompat.ErrRateLimited
 		}
 		return nil, err
