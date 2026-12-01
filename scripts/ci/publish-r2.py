@@ -51,14 +51,21 @@ def prepare(directory, tag):
     cli_names = {f'berth-{system}-{arch}' + ('.exe' if system == 'windows' else '') for system in ('linux', 'darwin', 'windows') for arch in ('amd64', 'arm64')}
     waf_names = {f'berth-waf-linux-{a}' for a in ('amd64', 'arm64')}
     moe_names = {f'berth-moe-linux-{a}' for a in ('amd64', 'arm64')}
-    allowed = names | cli_names | waf_names | moe_names
+    otel_names = {f'berth-otel-linux-{a}' for a in ('amd64', 'arm64')}
+    allowed = names | cli_names | waf_names | moe_names | otel_names
     sums = {}
     for line in (directory / 'SHA256SUMS').read_text().splitlines():
         m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
         if not m or m[2] not in allowed or m[2] in sums:
             raise ValueError('SHA256SUMS must contain exactly the public artifact allowlist')
         sums[m[2]] = m[1]
-    if not names <= set(sums) or set(sums) & cli_names not in (set(), cli_names) or set(sums) & waf_names not in (set(), waf_names) or set(sums) & moe_names not in (set(), moe_names):
+    if (
+        not names <= set(sums)
+        or set(sums) & cli_names not in (set(), cli_names)
+        or set(sums) & waf_names not in (set(), waf_names)
+        or set(sums) & moe_names not in (set(), moe_names)
+        or set(sums) & otel_names not in (set(), otel_names)
+    ):
         raise ValueError('Incomplete public release')
     names = set(sums)
     for name in names:

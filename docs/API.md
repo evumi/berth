@@ -195,12 +195,12 @@ write-only and encrypted with the panel master key. All responses are `no-store`
 | DELETE | `/platform/accounts/users/{user}/two-factor` | Admin, *step-up*: turns off the user's two-factor sign-in and deletes their recovery codes; 204. 404 when the user has none, 409 for the admin's own account (they use Account → Security, with a code). Audited `platform.user.two_factor.reset`; the user is told by mail when mail is configured. Browser sessions only |
 | POST | `/platform/accounts/users/{user}/reset-password` | Admin: `{send_email: bool}` → 201 `{url, expires_at, delivery}`. New one-hour link invalidates previous reset links for this user. Does not change the password until used |
 | POST | `/auth/reset-password` | Public: `{token, password}`. Atomically consumes the token, changes the password, revokes all sessions and removes the user's passkeys and SSO bindings (account recovery: the user adds them again); 204. Two-factor is **kept** (see Two-factor authentication). Invalid/expired/used token → 404. Open terminals recheck immediately. No automatic login |
-| GET / PUT | `/platform/mail` | Admin: `{enabled, provider: "resend", from, reply_to, key_set}`. PUT accepts these fields except `key_set`, plus optional `api_key`: omitted keeps it; empty clears it. Enabling requires a sender and key. Only Resend is supported in UI configuration |
+| GET / PUT | `/platform/mail` | Admin: `{enabled, provider: "resend"\|"smtp", from, reply_to, key_set, smtp?: {host, port, tls_mode: "starttls"\|"implicit_tls"\|"none", username, password_set, helo_host}}`. PUT accepts these fields (minus `key_set`/`password_set`), plus optional `api_key` (Resend) or `smtp.password` (SMTP): omitted keeps the stored secret (subject to same-origin SMTP host guard), empty clears it. SMTP enforces `outbound.PublicGuard` unless explicitly allowlisted via `--mail-smtp-allow-private` (required for `tls_mode: "none"`). Enabling requires a sender and valid provider settings |
 | POST | `/platform/mail/test` | Admin: sends a test to the current admin's email using saved settings; 204 if accepted, 503 if delivery fails |
 
 Account links carry credentials in URL **fragments**, removed from browser history after the
 page reads them. Only SHA-256 hashes are stored. Link responses appear once, never in list
-APIs, query caches, logs or audit metadata. `delivery` is `sent` (Resend accepted the message,
+APIs, query caches, logs or audit metadata. `delivery` is `sent` (provider accepted the message,
 not proof of inbox delivery), `failed`, or `not_requested`. A failed email does not invalidate
 the link; copy it manually or generate another. Absolute email links use the configured panel
 URL, never request Host. Without a configured URL, links are relative and email delivery fails
@@ -209,9 +209,9 @@ explicitly; the UI can still copy an absolute link using its current origin.
 Public registration, invite inspection/acceptance and reset use the login limiter's client and
 network budgets (10 initial attempts per action/client before backoff). Invitation creation,
 renewal, reset-link generation and test email share a 20-action/5-minute per-user cap. Provider
-responses never flow into logs or API errors. Resend delivery has a 15-second timeout and does
-not follow redirects. Runtime notification emails use enabled Resend settings; existing SMTP
-flags remain a legacy fallback for notifications only.
+responses never flow into logs or API errors. Resend and SMTP deliveries enforce strict timeouts
+(15 s, no redirects on Resend). Runtime notification emails use enabled platform mail settings
+(Resend or SMTP); legacy `--smtp-*` flags remain a fallback for notifications only.
 
 ## Account security
 
@@ -380,22 +380,35 @@ organizations with legacy slug spellings remain supported without renaming resou
 |---|---|---|
 | GET | `/orgs/{org}` | org |
 | GET | `/orgs/{org}/quota` | viewer: effective `limits`, platform `defaults`, this org's configured `usage`, and a tenant-safe cluster `capacity` summary (below). No other org's services or allocations are returned |
-| PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_memory_mb`, `max_cpu_milli`, `max_previews`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
-| GET | `/orgs/{org}/members` | list of `{user, role}` |
-| POST | `/orgs/{org}/members` | owner: `{email, role}` → 201 `{user, role}`; the user must exist (404 `not_found` otherwise; use invitations below for new users), 409 if already a member |
-| PATCH | `/orgs/{org}/members/{user}` | owner: `{role}` → `{user, role}`; `{user}` is the user id; the last owner cannot be demoted (409). Open terminals of that user in the org that the new role does not allow end at once |
+| PATCH | `/orgs/{org}` | owner: `{name?, terminal_for_members?}`; quota fields (`max_services`, `max_memory_mb`, `max_cpu_milli`, `max_previews`, `max_public_ports`) need a platform admin. Only the fields sent are written, so concurrent PATCHes of different fields do not undo each other. Audited as `org.update` with meta `{"changes": {"<field>": {"old": ..., "new": ...}}}` for each field whose value changed. Turning `terminal_for_members` off ends members' open terminals at once |
+| GET | `/orgs/{org}/members` | org-wide access: list of `{user, role, access_scope, project_grants?}`. Org roles are `owner`, `eng` (legacy `member` aliases `eng`), `qa`, and `viewer`; `access_scope` is `all_projects` (default) or `selected_projects` |
+| POST | `/orgs/{org}/members` | owner: `{email, role, access_scope?, project_grants?}` → 201 `{user, role, access_scope, project_grants?}`; the user must exist (404 `not_found` otherwise; use invitations below for new users), 409 if already a member |
+| PATCH | `/orgs/{org}/members/{user}` | owner: `{role?, access_scope?}` → `{user, role, access_scope}`; `{user}` is the user id; the last owner cannot be demoted (409). Open terminals of that user in the org that the new role does not allow end at once |
 | DELETE | `/orgs/{org}/members/{user}` | owner; the user's open terminals in the org end at once |
+| GET | `/orgs/{org}/machine-tokens` | owner (`org:admin`): list active CI/CD machine tokens (`bmt_` prefix; never returns plaintext token) |
+| POST | `/orgs/{org}/machine-tokens` | owner (`org:admin`): `{name, role ("viewer"\|"qa"\|"eng", never owner), scopes, expires_in_days (1–365), project_id?, allow_cidrs?}` → 201 `{token, item}`; plaintext `bmt_...` returned once, never permitted on account, OAuth, MCP, or variable-reveal routes |
+| DELETE | `/orgs/{org}/machine-tokens/{token}` | owner (`org:admin`) → 204; revokes the machine token immediately |
 | GET | `/orgs/{org}/audit?before=&limit=` | owner: newest first, `limit` 1–200 (default 50). Items `{id, org_id, actor_id, action, target, meta?, at}`; `meta` is a JSON string. When a full page comes back, `next` is an opaque cursor (the last entry's time and id) to pass as `before` for the following page; entries that share a timestamp are neither skipped nor repeated. `before` also accepts an RFC 3339 time (entries strictly older; kept for older clients). A malformed `before` is 422 `invalid` |
 
 ## Projects and environments
+
+Project-isolated members (`access_scope: selected_projects`) and project-scoped machine tokens
+only see projects granted to them; requests for other projects or services return `404` and
+org-wide routes return `403`. Per-project roles are `admin`, `eng`, `qa`, and `viewer`.
+Architecture mutations (creating/patching/deleting services, domains, storage, public ports,
+backups) require `owner`/`admin`/`eng` (`qa` may deploy, approve/reject when policy allows,
+triage errors, manage variables, alert silences, and uptime monitors).
 
 | Method | Path | Body / notes |
 |---|---|---|
 | GET | `/orgs/{org}/projects` | |
 | POST | `/orgs/{org}/projects` | `{name}` → `{project, production_environment}` |
 | GET/PATCH/DELETE | `/orgs/{org}/projects/{project}` | PATCH `{name?, previews_enabled?, preview_idle_hours?, protection?, toolbar?}` (see "Preview protection and toolbar"); turning `previews_enabled` off tears down every open preview of the project at once (as a closed pull request, below; audited `project.previews_closed`). DELETE (owner) deletes every service in every environment (production and previews) like a service DELETE, then the project → 200 delete report (below) |
+| GET | `/orgs/{org}/projects/{project}/members` | owner or project `admin`: list project member grants and role overrides |
+| PUT | `/orgs/{org}/projects/{project}/members` | owner or project `admin`: `{user_id? \| email?, role: "admin"\|"eng"\|"qa"\|"viewer"}` → grant or override the user's role on this project |
+| PUT / DELETE | `/orgs/{org}/projects/{project}/members/{user}` | owner or project `admin`: update or remove the user's project grant/override |
 | GET | `/orgs/{org}/projects/{project}/environments` | |
-| POST | `/orgs/{org}/environments/{env}/approve` | member: approve a fork PR preview (P1) |
+| POST | `/orgs/{org}/environments/{env}/approve` | non-viewer: approve a fork PR preview (P1) |
 | POST | `/orgs/{org}/environments/{env}/wake` | P1 |
 
 Environment responses include immutable `dns_code` (six lowercase base32 characters).
@@ -653,15 +666,16 @@ progress (two versions serving) refuses a scale when it is queued (409, above); 
 after the scale was queued fails that scale deployment. When removing instances, those on the node with
 the most copies go first, newest first, after draining.
 
-`autoscale` is `{min, max, cpu_percent?, memory_percent?, qps_per_replica?}`:
+`autoscale` is `{min, max, cpu_percent?, memory_percent?, qps_per_replica?, p95_latency_ms?, in_flight_per_replica?}`:
 
 - `min` ≥ 1, `max` ≤ 20, `min` ≤ `max`. At least one target. With several targets the one that
   asks for the most replicas decides.
 - `cpu_percent` and `memory_percent` (10–95) are the wanted average use of the instance limit,
   so `resources.cpu_milli` / `resources.memory_mb` must be set (422 `autoscale.cpu_percent` /
-  `autoscale.memory_percent`). `qps_per_replica` (1–100000) is the wanted requests per second of
-  one replica at the ingress, so the service must be HTTP with a port (422
-  `autoscale.qps_per_replica`).
+  `autoscale.memory_percent`). `qps_per_replica` (1–100000), `p95_latency_ms` (50–60000), and
+  `in_flight_per_replica` (1–10000) scale on HTTP ingress metrics, so the service must be HTTP
+  with a port. When autoscaling is blocked by quotas/capacity or pinned at `max`, the
+  `autoscale_blocked` and `autoscale_at_max` alert rules fire.
 - 422 `autoscale` for a Worker and for a service that cannot be scaled in place (see above).
 - Setting it clamps the saved `replicas` into `min`–`max`. While it is set, `replicas` is the
   autoscaler's: a PATCH that keeps `autoscale` ignores a `replicas` it sends.
@@ -1159,6 +1173,10 @@ characters turned into `-`, at most 32 characters.
 | GET | `/orgs/{org}/deployments/{deployment}` | `{deployment, events, instances}` |
 | GET | `/orgs/{org}/deployments/{deployment}/build-log` | text/plain, the stored deployment log (last 1 MB); empty once the logs were pruned. Every source has one: for a repository source the build output, then for every source the run phase (image pull summary, container start, each instance's start-up output until its health check, prefixed `[<instance short id>] `, redacted, then the route switch). Sections start with `==> ` (`Build`, `Deploy`, `Live`, `Failed`, `Cancelled`). Deployments made before this log existed, or run by older agents, have fewer lines (no pull progress or container output) |
 | GET (SSE) | `/orgs/{org}/deployments/{deployment}/stream` | see below |
+| GET | `/orgs/{org}/services/{service}/deploy-hooks` | viewer: list production deploy hooks (`id`, `name`, `mode`, `allow_ref_override`, `trigger_count`, `last_triggered_at`; never returns hook token) |
+| POST | `/orgs/{org}/services/{service}/deploy-hooks` | `owner`/`admin`/`eng` (scope `deploy`): `{name, mode: "rebuild"\|"redeploy"\|"pull_image", allow_ref_override?, environment_id?}` → 201 `{token, hook}` (`bdh_...` shown once) |
+| DELETE | `/orgs/{org}/services/{service}/deploy-hooks/{hook}` | `owner`/`admin`/`eng` → 204 |
+| POST | `/deploy-hooks` or `/deploy-hooks/{token}` | Public (no session): authenticate with `Authorization: Bearer bdh_...` or path token; optional `{ref?}` when `allow_ref_override` is enabled → 201 deployment (rate-limited; subject to release policies) |
 
 Every deployment carries `logs_pruned` (bool): its build log and events were deleted by log
 retention (per service and environment, the newest 10 deployments created within 5 days keep
@@ -1200,18 +1218,23 @@ per project; a project's policy replaces the org default as a whole. No policy m
 | PUT | `/orgs/{org}/release-policy` | owner (scope `org:admin`): the whole policy (below) → the same view. Missing fields take their defaults |
 | DELETE | `/orgs/{org}/release-policy` | owner (scope `org:admin`) → 204 |
 | GET | `/orgs/{org}/projects/{project}/release-policy` | viewer (scope `projects:read`): `{policy, effective, source, frozen}`. `policy` is the project's own or `null`; `effective` the one that applies; `source` is `project`, `org` or `none` |
-| PUT, DELETE | `/orgs/{org}/projects/{project}/release-policy` | owner (scope `org:admin`) like the org routes; deleting makes the org default apply again |
+| PUT, DELETE | `/orgs/{org}/projects/{project}/release-policy` | owner or project `admin` (scope `org:admin`) like the org routes; deleting makes the org default apply again |
 | GET | `/orgs/{org}/approvals` | viewer (scope `services:read`): `{items: [deployment], next: ""}`, every deployment of the org held for approval, oldest first |
 | GET | `/orgs/{org}/deployments/{deployment}/approvals` | viewer (scope `services:read`): `{required, approved, approvals: [{user_id, user_name?, decision, comment?, at}], can_approve, reason?}`. `can_approve` says whether the caller may decide now; `reason` says why not |
-| POST | `/orgs/{org}/deployments/{deployment}/approve` | member (scope `deploy:approve`): `{comment?}` (≤ 500 characters) → the deployment |
-| POST | `/orgs/{org}/deployments/{deployment}/reject` | member (scope `deploy:approve`): `{comment?}` → the deployment, now `cancelled` |
+| POST | `/orgs/{org}/deployments/{deployment}/approve` | non-viewer allowed by policy (scope `deploy:approve`): `{comment?}` (≤ 500 characters) → the deployment |
+| POST | `/orgs/{org}/deployments/{deployment}/reject` | non-viewer allowed by policy (scope `deploy:approve`): `{comment?}` → the deployment, now `cancelled` |
+| GET / POST / DELETE | `/account/chat-identities`, `/account/chat-identities/begin`, `/account/chat-identities/{identity}` | Account ChatOps identity pairing (Telegram, Slack, Feishu, Discord) for interactive release approval buttons |
+| POST | `/notify-interactions/{provider}/{org}/{channel}` | Public callback (native provider signature verified) processing interactive approve/reject button clicks against the paired Berth user's role and policy |
 
-Policy: `{deployers, required_approvals, approvers, forbid_self_approval, rollback_needs_approval,
-approval_timeout_hours, freezes, updated_by, updated_at}`.
+Policy: `{deployers, deployer_roles?, required_approvals, approvers, approver_roles?,
+forbid_self_approval, rollback_needs_approval, approval_timeout_hours, freezes, updated_by,
+updated_at}`.
 
-- `deployers`: least role that may release to production, `member` (default) or `owner`.
-- `required_approvals`: 0–3 (default 0). `approvers`: least role that may approve, `owner`
-  (default) or `member`. `forbid_self_approval` (default `false`): by default whoever may approve
+- `deployer_roles` / `deployers`: explicit role set (`["owner", "eng", "qa"]`) or legacy single
+  threshold (`eng`/`member` default, `qa`, or `owner`) defining who may release to production.
+- `required_approvals`: 0–3 (default 0). `approver_roles` / `approvers`: explicit role set or
+  legacy threshold (`owner` default, `eng`/`member`, or `qa`) defining who may approve.
+  `forbid_self_approval` (default `false`): by default whoever may approve
   can approve a release they created, or leave it to someone else. With `true` the creator
   cannot approve it and someone else must (403 `forbidden` for the creator, and their approval
   does not count). `approval_timeout_hours`: 1–168 (default 24).
@@ -2329,8 +2352,13 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 
 | Method | Path | Body / notes |
 |---|---|---|
-| POST | `/orgs/{org}/services/{service}/backups` | member, database services: `{environment_id?}` (default production; body optional) → 201 `{id, service_id, environment_id, status: running, trigger, object_key, at}`; the dump runs in the background. 422 without a target or a running instance, 409 while one runs |
-| GET | `/orgs/{org}/services/{service}/backups?limit=` | newest first: `{items: [{id, at, finished_at, status: running\|succeeded\|failed\|expired, trigger: manual\|scheduled, object_key, size_bytes, error}]}` |
+| POST | `/orgs/{org}/services/{service}/backups` | `owner`/`admin`/`eng`, database or volume-backed services: `{environment_id?}` (default production; body optional) → 201 `{id, service_id, environment_id, backup_type, status: running, trigger, object_key, encrypted?, key_version?, at}`; runs in the background. 422 without a target or a running instance, 409 while one runs |
+| GET | `/orgs/{org}/services/{service}/backups?limit=` | newest first: `{items: [{id, at, finished_at, backup_type, status: running\|succeeded\|failed\|expired, trigger: manual\|scheduled, object_key, size_bytes, encrypted, key_version?, error}]}` |
+| GET / PUT | `/orgs/{org}/services/{service}/backup-settings` | Volume backup settings (`consistency_mode: "online"\|"quiesce"`, `exclude_globs: [...]`) for ordinary services with named volumes; PUT requires `owner`/`admin`/`eng` |
+| POST | `/orgs/{org}/services/{service}/backups/{backup}/restore` | owner: one-click restore of a succeeded database backup (into a new database `{name?, version?}`) or volume backup (`{mode: "in_place"\|"clone", confirm?, new_service_name?, target_node_id?}`) → 202 restore record (`rst_*`) |
+| GET | `/orgs/{org}/services/{service}/backups/{backup}/restores` | viewer: list restore history for a backup (`limit` 1–200, default 50); `GET .../restores/{restore}` shows one restore status |
+| POST / GET | `/orgs/{org}/services/{service}/backups/{backup}/download` | owner (scope `secrets:reveal`, `no-store`): `POST` `{format: "raw"\|"decrypted", volume?}` issues a single-use short-lived download token; `GET .../download/{token}` streams the raw or decrypted archive (audited without secrets) |
+| POST | `/orgs/{org}/backup-target/encryption` | owner (rate-limited 5/min): `{passphrase}` (≥ 16 chars) sets or rotates the organization's Argon2id + XChaCha20-Poly1305 (`BERTHBK1`) backup envelope encryption key; older key versions stay active for reading historical database, PITR, and volume backups |
 | PUT | `/orgs/{org}/services/{service}/backup-schedule` | member: a schedule (below) → `{service_id, hour, schedule}`. The legacy body `{hour}` (no `frequency`, what `berth service backup-schedule --hour` sends) edits the stored schedule instead of replacing it: -1 pauses it, 0-23 turns it on at that hour in the schedule's timezone (a database without a schedule: daily at that UTC hour, as before); `timezone`, `retention`, weekdays, month day and minute are kept, and an `hourly` or `cron` schedule becomes daily at `hour`:00. Anything else is 422. `enabled` defaults to true, here and in a create body's `backup_schedule`; a disabled schedule keeps its settings. New databases get the panel flag `--backup-hour` (0-23, default 3; other values fail at startup), or `backup_hour` / `backup_schedule` from the create body (`backup_schedule` wins; its errors use the field `backup_schedule.<field>`) |
 | POST | `/orgs/{org}/backup-schedule/preview` | member: a schedule → its normalized form with `next_runs`, nothing saved; 422 as for PUT. The UI's live preview |
 | PUT | `/orgs/{org}/backup-target` | owner: `{endpoint, region?, bucket, prefix?, access_key, secret_key, retention_days?}` → `{endpoint, region, bucket, prefix, access_key, secret_key_last4, retention_days, updated_at}`. `secret_key` is write-only (sealed with the org key); omit it to keep the stored one. `endpoint` must be https (http only with `--backup-allow-http`) and must not resolve to a loopback, private (RFC 1918, ULA), CGNAT/mesh (`100.64.0.0/10`), link-local/metadata or panel-host address (allowed only with `--backup-allow-private`, for development); otherwise 422 `storage_unreachable` "backup storage is not reachable" with `field: endpoint`, details in the panel log. `retention_days` default 14 |
@@ -2840,9 +2868,9 @@ preview limits.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, format, created_at, updated_at}]}` |
+| GET | `/orgs/{org}/notifications` | `{language: zh\|en, items: [{id, kind, target?, secret_last4?, events, project_ids?, format, created_at, updated_at}]}` |
 | GET | `/orgs/{org}/notifications/telegram-preview?sample=&lang=&scheme=` | An example Telegram widget card as an HTML document for an `<iframe sandbox="allow-scripts">`: the built-in template with sample data. `sample`: `deploying`, `live`, `failed`, `firing`, `resolved`; `lang`: `zh` or `en`; `scheme`: `light` or `dark`. Its own CSP (`default-src 'none'`, inline script and style only, `sandbox allow-scripts`, `frame-ancestors 'self'`); it posts `{berthWidgetHeight}` to the parent. No tenant data |
-| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, events: [...], format?}]}` replaces the list. `kind`: `webhook`, `slack`, `telegram`, `email`, `discord`, `feishu`, `dingtalk`, `wecom`, `honk`. Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. `format` is `text` (default) or `widget` (telegram and honk); omitted on an existing channel it keeps the stored value. At most 20 channels |
+| PUT | `/orgs/{org}/notifications` | owner: `{language?, items: [{id?, kind, target?, url?, signing_secret?, bot_token?, routing_key?, events: [...], project_ids?: [...], format?}]}` replaces the list. `kind`: `webhook`, `slack`, `telegram`, `email`, `discord`, `feishu`, `dingtalk`, `wecom`, `honk`, `pagerduty`. `project_ids` optionally scopes delivery to specific projects (empty = all projects). Secrets are write-only: on an existing channel (same `id`) an omitted secret keeps its value. `format` is `text` (default) or `widget` (telegram and honk); omitted on an existing channel it keeps the stored value. At most 20 channels |
 | POST | `/orgs/{org}/notifications/{channel}/test` | owner: `{event, state?, format?}` sends one made-up event to a saved channel right away, to check that it works; see "Test sends" below. → `{ok, subscribed, delivered_as?, fallback?, detail?, error?}` |
 
 | Kind | Fields |
@@ -2850,12 +2878,13 @@ preview limits.
 | `webhook` | `url` (secret), `signing_secret` (≥ 16 chars, secret). `POST` JSON `{event, org_id, project, service, service_id, environment, deployment_id, node, hostname, title, message, at, test?}` with headers `X-Berth-Event`, `X-Berth-Timestamp` (unix seconds) and `X-Berth-Signature: sha256=<hex HMAC-SHA256(signing_secret, "<timestamp>.<body>")>` |
 | `slack` | `url`: the incoming webhook URL (secret, https) |
 | `telegram` | `bot_token` (secret), `target`: numeric chat id or `@channel`. `format: "widget"` sends private chats (a positive numeric `target`) a built-in [Telegram widget](https://core.telegram.org/bots/widgets) card through `sendWidget`; see below |
-| `email` | `target`: one address; uses enabled platform Resend settings first, otherwise the panel's legacy SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
+| `email` | `target`: one address; uses enabled platform mail settings (Resend or SMTP) first, otherwise the panel's legacy SMTP relay (`--smtp-host`, `--smtp-port`, `--smtp-user`, `--smtp-from`, password in `BERTH_SMTP_PASSWORD`); not available without it |
 | `discord` | `url` (secret): the channel webhook URL, `https://discord.com/api/webhooks/{id}/{token}` (also `discordapp.com`, `canary.`/`ptb.discord.com`, `/api/v{n}/webhooks/...`, `?thread_id=`). Sent as one embed (title ≤ 256, description ≤ 4096 characters, colored by severity) with mentions disabled |
 | `feishu` | `url` (secret): custom bot webhook `https://open.feishu.cn/open-apis/bot/v2/hook/{token}` or `https://open.larksuite.com/...`; optional `signing_secret` (secret): adds `timestamp` (unix seconds) and `sign = base64(HMAC-SHA256(key="<timestamp>\n<secret>", msg=""))`. Sent as an interactive card; a non-zero `code` in the answer is a failure |
 | `dingtalk` | `url` (secret): robot webhook `https://oapi.dingtalk.com/robot/send?access_token={token}`; optional `signing_secret` (secret, `SEC...`): adds query `timestamp` (unix ms) and `sign = urlencode(base64(HMAC-SHA256(secret, "<timestamp>\n<secret>")))`. Sent as markdown; a non-zero `errcode` is a failure |
 | `wecom` | `url` (secret): WeCom group bot webhook `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}`. Sent as markdown (≤ 4096 bytes); a non-zero `errcode` is a failure |
 | `honk` | `bot_token` (secret): the Honk bot token `<id>:<secret>`; `target` optional: a gateway origin (https, no path) overriding the default `https://honk.evumi.dev`. Sent to `{gateway}/bot{token}/sendMessage`. `format: widget` adds a card (`html` + `data`) and uses the subject's id (`deployment:{id}`, `incident:{id}`) as the Honk message `id`, so a later state replaces the earlier message |
+| `pagerduty` | `routing_key` (secret): PagerDuty Events API v2 integration routing key; maps alert firing/resolved transitions to `trigger` / `resolve` with stable `dedup_key` |
 
 Test sends: `event` is any subscribable event kind (the channel need not subscribe to it;
 `subscribed` says whether it does). `state` is `firing` (default), `reminder` or `resolved`, for
@@ -2907,17 +2936,20 @@ of a subject that already settled are dropped. Edits do not notify, so live and 
 update the card, while failed and reminders (when subscribed) also send a one-line reply to it. The card's message id is kept per channel and subject for 30 days (ids only); a card that
 can no longer be edited (deleted, too old) is replaced by a new one, which later states edit.
 
-Events (`events` empty = all): `deployment.failed`, `deployment.live`, `deployment.release_control`
+Events (`events` empty = all 33): `deployment.failed`, `deployment.live`, `deployment.release_control`
 (a production release met its release policy, see "Release controls"; the phase is one of
 awaiting approval, approved, rejected, timed out, overridden by an owner, or a push not deployed
 because of a freeze; webhook bodies carry it as `phase`: `awaiting`, `approved`, `rejected`,
-`expired`, `override`, `frozen`), `certificate.expiring`
+`expired`, `override`, `frozen`), `release.approval_requested`, `release.approved`,
+`release.rejected`, `certificate.expiring`
 (14 days before expiry), `certificate.failed`, `git.token_expiring` (a GitLab or Gitea
 connection's token is within 14 days or 3 days of expiry, or has expired; see "GitLab and Gitea
 connections"), `node.offline` (to the platform admins' org and
-every org with instances on the node), `backup.failed`, and the alert rule events below
+every org with instances on the node), `backup.failed`, `database.pitr_lag`, and the alert rule events below
 (`container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`,
-`service.cpu_high`, `service.memory_high`, `node.disk_high`, `uptime.down`,
+`service.cpu_high`, `service.memory_high`, `service.autoscale_blocked`, `service.autoscale_at_max`,
+`node.disk_high`, `uptime.down`, `service.otel_error_rate`, `service.otel_p95_latency`,
+`service.otel_dropped`, `service.error_new`, `service.error_spike`,
 `storage.member_offline`, `storage.no_quorum`, `storage.no_leader`,
 `storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification`). An alert event
 is sent when its incident starts, when it resolves and, with `repeat_seconds`, as a reminder
@@ -2947,9 +2979,13 @@ Viewers read; owners change rules; members and owners manage monitors.
 | `uptime` | `uptime.down` | – (the monitor's `failures_before_alert` consecutive failures) | – | on |
 | `http_5xx` | `service.http_errors` | percent of 5xx responses at the ingress, 0.1–100 (5); needs `min_requests` (1–1000000, 100) in the window | 60–3600 (300) | off |
 | `cpu` / `memory` | `service.cpu_high` / `service.memory_high` | percent of the instance's limit, 1–100 (90), every minute of the window | 120–7200 (600) | off |
+| `autoscale_blocked` | `service.autoscale_blocked` | – (autoscaling blocked by org quota or cluster capacity) | 60–3600 (300) | on |
+| `autoscale_at_max` | `service.autoscale_at_max` | – (autoscaled service pinned at `max` replicas) | 60–7200 (900) | on |
 | `otel_error_rate` | `service.otel_error_rate` | percent of OTel error spans, 0.1–100 (5); needs `min_requests` (1–1000000, 20) in the window | 60–3600 (300) | off |
 | `otel_p95_latency` | `service.otel_p95_latency` | OTel P95 latency in milliseconds, 50–60000 (1000); needs `min_requests` (1–1000000, 20) in the window | 60–3600 (300) | off |
 | `otel_dropped` | `service.otel_dropped` | dropped/rate-limited OTel batches or requests, 1–1000000 (10) | 60–3600 (300) | off |
+| `error_new` | `service.error_new` | – (new or regressed OTel error issue observed) | 60–86400 (300) | off |
+| `error_spike` | `service.error_spike` | OTel error events in window, 1–1000000 (50) | 60–3600 (300) | off |
 | `node_disk` | `node.disk_high` | percent of the node's data disk used, 1–99 (90); platform admins' org only, never scoped | – | off |
 | `storage_member_offline` | `storage.member_offline` | – (a storage cluster member whose node is offline, or that does not answer or is not a voter) | 60–3600 (300): grace | on |
 | `storage_no_quorum` | `storage.no_quorum` | – (live members fewer than a majority; the incident's `value` is the live count, `threshold` the majority) | 60–3600 (60): grace | on |
@@ -2974,7 +3010,8 @@ org's own storage clusters only (`View.cluster`).
 | POST | `/orgs/{org}/alerts/rules` | owner: `{kind, project_id?, service_id?, environment_id?, enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}` → 201 rule. An override needs `project_id` or `service_id`; `environment_id` needs `service_id`; unset parameters copy the org rule; the same kind and scope twice is 422 `service_id`. Scope ids of another org are 404 |
 | PATCH | `/orgs/{org}/alerts/rules/{rule}` | owner: `{enabled?, threshold?, window_seconds?, min_requests?, repeat_seconds?}`; kind and scope never change |
 | DELETE | `/orgs/{org}/alerts/rules/{rule}` | owner; a built-in rule is 409 |
-| GET | `/orgs/{org}/alerts/incidents?state=firing\|resolved&limit=50&before=` | newest first: `{items: [{id, rule_id, kind, event, state, target_name, project_id?, service_id?, environment_id?, node_id?, monitor_id?, started_at, resolved_at, value, threshold}], next}`; `limit` 1–200; `before` is the previous page's `next` |
+| GET | `/orgs/{org}/alerts/incidents?state=firing\|resolved&limit=50&before=` | newest first: `{items: [{id, rule_id, kind, event, state, silenced?, target_name, project_id?, service_id?, environment_id?, node_id?, monitor_id?, started_at, resolved_at, value, threshold}], next}`; `limit` 1–200; `before` is the previous page's `next` |
+| GET / POST / PATCH / DELETE | `/orgs/{org}/alert-silences`, `/orgs/{org}/alert-silences/{silence}` | Alert silence windows (`{kind?, project_id?, service_id?, environment_id?, starts_at, ends_at, reason}`); suppresses outbound notifications while continuing to record incidents (`silenced: true`). Read by any member; write by non-viewer (`owner`/`eng`/`qa`) |
 
 Each (kind, target) moves ok → firing (one notice) → resolved (one notice). Incidents are stored,
 so a panel restart neither repeats a notice nor resolves an incident it has not watched for a
@@ -4666,3 +4703,49 @@ the OTel manager is not configured, and scope tenant reads/writes through `store
 | PUT | `/orgs/{org}/otel-destinations/{destination}` | owner (`org:admin`) | Same body as POST → `200 DestinationView`. A header with `value: null` keeps its saved secret **only** when `target_type`, `protocol`, and external `scheme://host:port` (or `target_service_id` + `target_port`) are unchanged; otherwise `422`. Omitted headers are removed. Audited `otel_destination.update` |
 | DELETE | `/orgs/{org}/otel-destinations/{destination}` | owner (`org:admin`) | `204`; triggers node config resync. Audited `otel_destination.delete` |
 | POST | `/orgs/{org}/otel-destinations/{destination}/test` | owner (`org:admin`) | Rate-limited; sends one synthetic OTLP probe (10 s timeout, no retries) → `{ok, error_class?, status_code?}` (`error_class`: `blocked`, `dns`, `tls`, `timeout`, `network`, `auth`, `rate_limited`, `unavailable`, `rejected`, `server_error`) |
+| GET | `/orgs/{org}/projects/{project}/errors` | viewer (`projects:read`) | Query `environment_id?`, `service_id?`, `status?` (`open`\|`resolved`\|`ignored`\|`all`), `q?`, `deployment_id?`, `sort?` (`last_seen`\|`count`), `limit?` (1–200, default 50), `before?` → `{items: [ErrorIssueSummary], next?}` |
+| GET | `/orgs/{org}/services/{service}/errors` | viewer (`services:read`) | Same filters scoped to one service → `{items: [ErrorIssueSummary], next?}` |
+| GET | `/orgs/{org}/errors/{issue}` | viewer (`services:read`) | Full error issue detail including culprit, normalized fingerprint, deployment bounds, sample stacktrace/attributes/trace link, and 14-day hourly bucket trend |
+| PATCH | `/orgs/{org}/errors/{issue}` | non-viewer (`services:write`) | `{status?: "open"\|"resolved"\|"ignored", assigned_to?: "<user_id>"\|""}` → updated issue (audited `otel.error.update`) |
+| DELETE | `/orgs/{org}/errors/{issue}` | `owner`/`admin`/`eng` (`services:write`) | `204`; deletes the error issue and its 1m/1h buckets (audited `otel.error.delete`) |
+
+## Zero-container edge static sites
+
+Services with `kind: "static"` deploy immutable `.site` bundles served directly by Berth Edge
+with `instances: 0` (no container, no `port`). Static rules support `_redirects`, `_headers`
+(service-level header overrides apply after repo `_headers`), `clean_urls`, `spa_fallback`,
+pre-compressed Brotli/gzip assets, WAF response-header inspection, and instant rollback to any
+prior deployment bundle.
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET / PUT | `/platform/static-storage` | platform admin (`platform:admin`) | Configure the platform-default static bundle storage backend (`panel_local`, `s3`, or `berth_storage`) |
+| GET / PUT / DELETE | `/orgs/{org}/static-storage` | GET org-wide; PUT/DELETE owner | Optional organization-level S3 / storage override for static bundles (credentials sealed per org; per-bundle metadata sealed with DEK) |
+| POST | `/orgs/{org}/services/{service}/static-upload` | non-viewer (`deploy`) | Upload a `.tar.gz` / `.zip` static site bundle directly to publish a new live deployment without Git build |
+
+## Public TCP/UDP port exposure
+
+Exposes non-HTTP TCP/UDP ports on ordinary services via Phase 1 Direct (host port on the
+service's worker node) or Phase 2 Forwarded (L4 TCP forwarder on a chosen ingress/listener node
+forwarding over the node mesh to the worker). Default allocatable range is `20000–29999` plus
+optional platform-allowlisted custom ports.
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET / PUT | `/platform/public-ports/` | platform admin (`platform:admin`) | `{allowed_custom_public_ports, default_udp_rate_limit_pps}` — configure allowed ports outside `20000–29999` and default per-IP UDP packet rate limit |
+| GET | `/orgs/{org}/services/{service}/public-ports` | viewer (`services:read`) | List configured public TCP/UDP port mappings and live runtime status (`state`: `active`/`serving`/etc., `allowlist_enforced`, assigned `host_port`, listener node) |
+| PUT | `/orgs/{org}/services/{service}/public-ports` | `owner`/`admin`/`eng` (`services:write`) | Replace `{ports: [{container_port, protocol ("tcp"\|"udp"), host_port?, mode ("direct"\|"forwarded"), allow_cidrs?, proxy_protocol?, listener_node_id?, rate_limit_pps?}]}` (`[]` clears); enforces `max_public_ports` org quota and rejects static/database services |
+
+## Public status pages
+
+Organizations can publish sanitized public status pages backed by Berth services and uptime
+monitors with manual incident timelines and Atom 1.0 feeds.
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET / POST | `/orgs/{org}/status-pages` | GET org-wide; POST `owner`/`org-eng` | List or create status pages (`{slug, title, description?, custom_domain?, enabled?, show_uptime?}`) |
+| GET / PATCH / DELETE | `/orgs/{org}/status-pages/{page}` | GET org-wide; writes `owner`/`org-eng` | Read, update, or delete one status page |
+| PUT | `/orgs/{org}/status-pages/{page}/items` | `owner`/`org-eng` | Replace monitored components (`service` or `uptime_monitor` items with display names and ordering) |
+| POST / PATCH / DELETE | `/orgs/{org}/status-pages/{page}/incidents` | `owner`/`org-eng` | Create, update, or delete public incidents (`{title, status, impact, message?, affected_item_ids?}`); `POST .../incidents/{incident}/updates` appends a timeline update |
+| GET | `/public/status/{slug}` | Public (no auth) | Cached sanitized status page JSON with live component states, active/recent incidents (active incidents sorted newest-first), and uptime history |
+| GET | `/public/status/{slug}/feed.atom` | Public (no auth) | Atom 1.0 XML incident feed |

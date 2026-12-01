@@ -240,6 +240,14 @@ berth-panel backup --data-dir /var/lib/berth/panel --upload
 
 **读地址。** PostgreSQL、MySQL、Redis/Valkey 的连接变量旁边有 `POSTGRES_READ_URL`、`MYSQL_READ_URL`、`REDIS_READ_URL`。它指向离应用最近的副本（同节点、同地域、任一副本，最后才是主节点），落后超过 `--db-read-max-lag`（默认 30 秒）或不复制的副本会被摘掉。刚写完就要读到的数据用主地址，读地址不保证读到自己的写入。单副本数据库也有这个变量，指向它的主库。节点丢失时它自然退到主库或剩下的副本，不需要操作。升级后要在数据库的下一次部署后才生效，见 [DEPLOYMENT.md](DEPLOYMENT.md) "Upgrades and offline installation"。
 
+## 5b. 租户备份口令加密、一键恢复/下载与业务卷备份
+
+除上述控制面 `.bdr` 灾备外，各组织可在「组织设置 → 备份存储」配置面向数据库、PostgreSQL PITR 与业务数据卷的租户级 S3 备份加密和恢复能力：
+
+- **口令信封加密（`BERTHBK1`）**：组织所有者可通过 `POST /api/v1/orgs/{org}/backup-target/encryption`（或 `berth org backup-encryption-set --passphrase-file`）配置或轮换至少 16 位的备份加密口令。系统使用 Argon2id 派生 KEK 并以分帧 XChaCha20-Poly1305 加密所有后续数据库转储、PITR 基础备份/WAL 归档与业务卷归档；每次轮换递增 `key_version`，历史密钥版本保持可用以解密旧备份，且支持离线 CLI 解密。
+- **一键数据库恢复与受审下载**：所有者可在服务的「备份」页或通过 `berth service backup-restore` 将成功的数据库备份一键恢复到**新数据库**（不覆盖原库）；也可通过 `berth service backup-download` 申请一次性短时下载令牌获取原始密文（`raw`）或服务端解密流（`decrypted`，需 `secrets:reveal` 权限与审计记录，流式校验失败时立即中止传输）。
+- **应用数据卷备份与恢复**：挂载命名卷的普通服务支持在「备份 → 卷设置」配置一致性模式（`online` 在线备份或 `quiesce` 静默停写备份）及 `exclude_globs` 排除模式，并按计划或手动备份至组织 S3；恢复支持克隆为新服务（`clone`）或按代次切换的原地恢复（`in_place`，经 `service_volume_generations` 单调代次安全切换并在失败时回滚）。
+
 ## 6. 已执行的恢复验证
 
 测试覆盖真实 SQLite 登录状态、变量解密和原节点证书信任；错误密钥、损坏/截断归档、符号链接、重复恢复与权限；真实 S3 上传读回、下载恢复和 CA 前缀内保留清理。S3 测试使用 VaultS3，保留测试仅模拟对象时间，读写删除都是真实请求；其他 S3 服务需在启用时跑一次上述上传演练。

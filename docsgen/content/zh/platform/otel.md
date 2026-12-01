@@ -1,6 +1,6 @@
 ---
 nav: OpenTelemetry（OTel）
-summary: 断网隔离的 berth-otel 插件、三段式上送链路、按组织隔离的内置 RED/Trace/服务拓扑看板、外发目标、moejs 钩子与 CLI/MCP
+summary: 断网隔离的 berth-otel 插件、三段式上送链路、按组织隔离的内置 RED/Trace/服务拓扑/错误追踪看板、外发目标、moejs 钩子与 CLI/MCP
 ---
 # OpenTelemetry（OTel）
 
@@ -91,10 +91,19 @@ Berth 以独立签名节点插件（`berth-otel`）的形式提供 OpenTelemetry
 <DataDir>/otel/<org-slug>/
   traces.db     # trace_summaries、trace_spans、trace_usage、acked_batches、otel_meta
   metrics.db    # service_red_1m（7 天）、service_red_1h（最长 90 天）、metric_usage、acked_batches、otel_meta
+  errors.db     # error_issues、error_issue_buckets_1m（7 天）、error_issue_buckets_1h（90 天）、error_usage、otel_meta
 ```
 
-- **物理隔离与连接池**：`Org.Slug` 创建后不可变（`^[a-z0-9][a-z0-9-]{0,62}$`），打开每个库时校验 `otel_meta.org_id` 防止同名重建误读，删除组织时自动清理整个 `<DataDir>/otel/<org-slug>/` 目录。LRU 连接池最多同时保持 `32` 个活跃组织的句柄对，空闲 `5 分钟` 自动 checkpoint 并关闭。
-- **90 天 / 100 MB 双触发 FIFO 清理**：每 `5 分钟`（以及单组织占用超过 `90%` 时异步触发）清理超过 `retention_days` 的记录（`1m` RED 桶超过 `7 天`）；若 `traces.db + metrics.db`（含 `-wal`）超过 `max_storage_mb_per_org`，按最早时间先淘汰旧 Trace 直到回落至 `85%` 水位线，同时为 `metrics.db` 保留最高 `20%` 的保护配额。清理后通过 `PRAGMA auto_vacuum = INCREMENTAL` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 真正回收磁盘空间。单个高流量组织不会抢占其他组织的配额或锁。
+- **物理隔离与连接池**：`Org.Slug` 创建后不可变（`^[a-z0-9][a-z0-9-]{0,62}$`），打开每个库时校验 `otel_meta.org_id` 防止同名重建误读，删除组织时自动清理整个 `<DataDir>/otel/<org-slug>/` 目录。LRU 连接池最多同时保持 `32` 个活跃组织的句柄组，空闲 `5 分钟` 自动 checkpoint 并关闭。
+- **90 天 / 100 MB 双触发 FIFO 清理**：每 `5 分钟`（以及单组织占用超过 `90%` 时异步触发）清理超过 `retention_days` 的记录（`1m` RED 桶与 `1m` 错误桶超过 `7 天`）；若 `traces.db + metrics.db + errors.db`（含 `-wal`）超过 `max_storage_mb_per_org`，按最早时间先淘汰旧 Trace 直到回落至 `85%` 水位线，同时为 `metrics.db` 保留最高 `20%` 的保护配额。清理后通过 `PRAGMA auto_vacuum = INCREMENTAL` 与 `PRAGMA wal_checkpoint(TRUNCATE)` 真正回收磁盘空间。单个高流量组织不会抢占其他组织的配额或锁。
+
+## 轻量级错误追踪 {#errors}
+
+直接复用 `berth-otel` 入站遥测链路，无需额外接入 Sentry 或单独 SDK：
+
+- **自动异常提取与指纹聚类**：`berth-otel` 自动解析 OTLP `exception` Span 事件、异常 Span 状态与错误日志，覆盖 Go、Node.js/JS/TS 与 Python 堆栈（超过 `16 KiB` 的超长 Python traceback 亦会保留尾部真正异常帧），自动跳过框架与依赖帧（如 `node_modules`）定位业务代码 `culprit`，并将 UUID、数字、IP、时间戳等动态字面量归一化后生成确定性错误问题（`err_*`）。
+- **问题分诊与回归重开**：错误问题存入按组织隔离的 `errors.db`，支持 `open` / `resolved` / `ignored` 状态流转、指派处理人、首现/末现部署版本追踪、14 天小时趋势图、脱敏堆栈查看以及一键跳转示例 Trace 瀑布。已解决的问题若再次出现会自动重新打开为回归；`owner`/`eng` 与 `qa` 均可更新状态和指派人，`owner`/`eng` 可删除问题。
+- **分钟级尖峰告警**：`error_issue_buckets_1m` 按分钟记录发生频次，确保子小时窗口的 `error_spike` 告警准确识别突发异常峰值。
 
 ## 可编程钩子、告警与日志关联 {#hooks-alerts}
 
@@ -108,15 +117,17 @@ Berth 以独立签名节点插件（`berth-otel`）的形式提供 OpenTelemetry
 | `otel_alert` | OTel 告警触发或恢复时 | `event`、`service`、`environment`、`operation`、`error_rate`、`p95_ms`、`rpm`、`sample_trace_id`、`sample_error_type`、`sample_error_message`、`default_title`、`default_message` | `{suppress?, severity?, title?, message?, tags?}` |
 | `otel_error_group` | 遇到新错误模式时（LRU 缓存，≤ `10 次/分/服务`） | `service`、`operation`、`http_status`、`error_type`、`error_message_prefix` | `{fingerprint, label?}` |
 
-### OTel 告警规则
+### OTel 与错误追踪告警规则
 
-内置三种服务级告警类型（默认关闭，可按组织、项目、服务或环境粒度配置）：
+内置五种服务级告警类型（默认关闭，可按组织、项目、服务或环境粒度配置）：
 
 | 类型 | 通知事件 | 默认阈值 | 窗口 | 最小请求数 |
 |---|---|---|---|---|
 | `otel_error_rate` | `service.otel_error_rate` | `5%`（`0.1–100%`） | `300 s`（`60–3600 s`） | `20` |
 | `otel_p95_latency` | `service.otel_p95_latency` | `1000 ms`（`50–60000 ms`） | `300 s`（`60–3600 s`） | `20` |
 | `otel_dropped` | `service.otel_dropped` | `10` 条丢弃/限流（`1–1,000,000`） | `300 s`（`60–3600 s`） | — |
+| `error_new` | `service.error_new` | 新出现或回归的错误问题 | `300 s`（`60–86400 s`） | — |
+| `error_spike` | `service.error_spike` | `50` 次错误事件（`1–1,000,000`） | `300 s`（`60–3600 s`） | — |
 
 ### 日志与链路联动
 
@@ -164,9 +175,14 @@ berth otel traces --service svc_example --status error --range 24h
 berth otel trace --trace 0123456789abcdef0123456789abcdef
 berth otel env-preview --service svc_example
 
+# 查询与处理聚类后的错误问题
+berth otel errors --service svc_example --status open
+berth otel error --issue err_example
+berth otel error-update --issue err_example --status resolved
+
 # 管理组织 OTel 外发目标
 berth otel-destinations list
 berth otel-destinations test --destination otd_example
 ```
 
-详见命令页：[platform otel](/docs/commands/platform-otel)、[otel overview](/docs/commands/otel-overview)、[otel service-map](/docs/commands/otel-service-map)、[otel red](/docs/commands/otel-red)、[otel traces](/docs/commands/otel-traces)、[otel trace](/docs/commands/otel-trace)、[otel env-preview](/docs/commands/otel-env-preview) 和 [otel-destinations list](/docs/commands/otel-destinations-list)。
+详见命令页：[platform otel](/docs/commands/platform-otel)、[otel overview](/docs/commands/otel-overview)、[otel service-map](/docs/commands/otel-service-map)、[otel red](/docs/commands/otel-red)、[otel traces](/docs/commands/otel-traces)、[otel trace](/docs/commands/otel-trace)、[otel errors](/docs/commands/otel-errors)、[otel error](/docs/commands/otel-error)、[otel error-update](/docs/commands/otel-error-update)、[otel env-preview](/docs/commands/otel-env-preview) 和 [otel-destinations list](/docs/commands/otel-destinations-list)。

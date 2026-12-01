@@ -6730,6 +6730,52 @@ HTTP service).
   (`ErrHealthcheckUnsupported`), so a mixed fleet fails such a deploy with an upgrade message
   before any container is created. The probe's detail is redacted in full and only then cut to
   300 bytes on a rune boundary.
+- **static** (Zero-Container Edge Static Sites): `port` is `0`, `instances` is `0`, no runtime
+  container is started. Builds (or direct tarball/zip uploads via `/static-upload`) produce
+  content-addressed immutable `.site` archives stored in `panel_local`, S3, or Berth Object
+  Storage (`storage_meta_cipher`/`nonce` sealed per bundle with the org DEK). Berth Edge streams
+  assets directly on every ingress node with pre-compressed Brotli/gzip serving, `clean_urls`,
+  `spa_fallback`, `_redirects`, `_headers` (with service header overrides applied after repo
+  `_headers`), WAF response-header inspection, and instant rollback across prior deployments.
+
+## Public TCP/UDP port exposure
+
+Non-HTTP TCP/UDP services can publish ports through two modes (`services/{service}/public-ports`,
+enforcing per-org `max_public_ports` quotas and default allocatable range `20000–29999` plus
+platform-allowlisted custom ports):
+
+- **Phase 1 Direct (`mode: "direct"`)**: binds `host_port` on the service's worker node and
+  applies per-port `allow_cidrs` (and optional per-IP UDP packet rate limits) in host firewall
+  chains (Docker `DOCKER-USER` or Podman `mangle/FORWARD`), argv-only.
+- **Phase 2 Forwarded (`mode: "forwarded"`)**: runs an L4 TCP forwarder on a designated ingress
+  or listener node's `dataplane`, forwarding over the encrypted node mesh to the worker container
+  with optional `PROXY` protocol and CIDR filtering, so services can expose stable public TCP
+  ports without moving containers onto the ingress host.
+
+## RBAC, project isolation, backup encryption and ChatOps
+
+- **Capability RBAC & project isolation**: org roles are `owner`, `eng` (legacy `member`
+  aliases `eng`), `qa`, and `viewer`, with `access_scope` (`all_projects` or `selected_projects`)
+  and per-project grants/overrides (`admin`, `eng`, `qa`, `viewer`). Architecture mutations
+  require `owner`/`admin`/`eng`, while `qa` can deploy, approve/reject when policy `approver_roles`
+  permits, manage variables, triage errors, and manage alert silences/monitors. CI/CD machine
+  tokens (`bmt_*`, `viewer`/`qa`/`eng`, never `owner`, optionally project- and CIDR-scoped) and
+  production deploy hooks (`bdh_*`) authenticate headless pipelines without exposing personal
+  sessions.
+- **Backup envelope encryption, restore & volume backups**: optional per-org passphrase
+  encryption derives an Argon2id KEK and seals database dumps, PostgreSQL PITR WAL/base archives,
+  and application volume backups (`online` or `quiesce`, exclude globs) in framed
+  XChaCha20-Poly1305 (`BERTHBK1`) with monotonic key versions so historical backups remain
+  readable across rotations. One-click restores create a new database or perform
+  generational volume swaps/clones (`service_volume_generations`) with rollback safety; owners
+  can also prepare single-use audited raw/decrypted downloads.
+- **ChatOps & incident hygiene**: paired account chat identities (Telegram, Slack, Feishu,
+  Discord) let policy-authorized approvers approve/reject held production releases directly from
+  interactive notifications (`POST /notify-interactions/{provider}/{org}/{channel}` with native
+  signature verification). PagerDuty Events API v2 channels, per-channel `project_ids` routing,
+  alert silences (suppressing outbound notices while recording `silenced: true` incidents),
+  `p95_latency_ms` / `in_flight_per_replica` autoscale signals, platform SMTP mail UI, and
+  public status pages complete the operational loop.
 
 ## Optional Service OpenTelemetry (`berth-otel`)
 
@@ -6763,16 +6809,20 @@ protobuf imports:
      `https://` OTLP/HTTP or OTLP/gRPC endpoints (`outbound.PublicGuard` + `DialDeny`, TLS 1.2+,
      no redirects) or same-org Berth services (e.g., built-in `otel-lgtm`, `jaeger`, and
      `victoriatraces` templates) resolved server-side by the panel.
-- **Per-org isolated SQLite storage**: `<DataDir>/otel/<org-slug>/{traces.db,metrics.db}` (lazy
-  creation, immutable slug validation + `otel_meta.org_id` guard, bounded 32-org LRU pool with
-  5-minute idle TTL, WAL + `auto_vacuum = INCREMENTAL` + `wal_checkpoint(TRUNCATE)`). Dual-trigger
-  FIFO retention enforces `retention_days` (default 90; 1m RED kept 7 days) and
-  `max_storage_mb_per_org` (default 100 MB, evicting to 85% watermark while protecting `metrics.db`
-  up to 20%).
-- **Low-frequency hooks and alerts**: integrates with `berth-moe` for `otel_sampling` (60 s loop),
+- **Per-org isolated SQLite storage**: `<DataDir>/otel/<org-slug>/{traces.db,metrics.db,errors.db}`
+  (lazy creation, immutable slug validation + `otel_meta.org_id` guard, bounded 32-org LRU pool
+  with 5-minute idle TTL, WAL + `auto_vacuum = INCREMENTAL` + `wal_checkpoint(TRUNCATE)`).
+  Dual-trigger FIFO retention enforces `retention_days` (default 90; 1m RED and 1m error buckets
+  kept 7 days) and `max_storage_mb_per_org` (default 100 MB, evicting to 85% watermark while
+  protecting `metrics.db` up to 20%).
+- **Lightweight Error Tracking, hooks and alerts**: `berth-otel` extracts and fingerprints OTLP
+  span exceptions and error logs across Go/JS/TS/Python (preserving oversized Python traceback
+  tails and skipping framework frames for `culprit`), persisting grouped issues and 1m/1h
+  occurrence buckets in `errors.db` with `open`/`resolved`/`ignored` triage and automatic
+  regression reopen. Integrates with `berth-moe` for `otel_sampling` (60 s loop),
   `otel_alert` (alert enrichment/suppression), and `otel_error_group` (LRU-cached, ≤ 10/min/svc),
-  and adds `otel_error_rate`, `otel_p95_latency`, and `otel_dropped` alert rules. See
-  [OTEL.md](OTEL.md) for the complete architecture, storage layout, and workflow.
+  and adds `otel_error_rate`, `otel_p95_latency`, `otel_dropped`, `error_new`, and `error_spike`
+  alert rules. See [OTEL.md](OTEL.md) for the complete architecture, storage layout, and workflow.
 
 ## PostgreSQL store (optional)
 

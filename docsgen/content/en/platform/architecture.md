@@ -46,8 +46,8 @@ The fastest way to understand Berth is to follow three real flows across the sta
 2. **Edge middleware & trace correlation (Berth Edge)**: requests pass through Berth Edge before hitting app containers:
    - Stamps `X-Berth-Request-Id` and `X-Berth-Id` (`<node-tag>::<deployment>::<rid>`; see [X-Berth Headers](/docs/apps/headers)).
    - When `edge_tracing` is enabled, injects/propagates W3C `traceparent`, echoes `X-Berth-Trace-Id`, and emits a verified Berth Edge root span linked to the request ID.
-   - Evaluates response caching, preview-environment gates, WAF rules (over Unix socket to `berth-waf`), and first-party Browser RUM (`/_berth/otel/v1/traces`).
-3. **Cross-node forwarding & sandboxed execution (`dataplane` → gVisor)**: when the target container sits on another worker node, traffic crosses the WireGuard mesh to the target `dataplane` VIP, enters the isolated environment bridge (`berth-<envID>`), and lands in the user container running under **gVisor (`runsc`)**.
+   - Evaluates response caching, zero-container `static` site `.site` bundles, preview-environment gates, WAF rules (over Unix socket to `berth-waf`), and first-party Browser RUM (`/_berth/otel/v1/traces`).
+3. **Cross-node forwarding & sandboxed execution (`dataplane` → gVisor)**: when the target container sits on another worker node (or receives forwarded public L4 TCP traffic), traffic crosses the WireGuard mesh to the target `dataplane` VIP, enters the isolated environment bridge (`berth-<envID>`), and lands in the user container running under **gVisor (`runsc`)**.
 
 ### Journey 2: A Git push or PR preview from commit to zero-downtime switch
 
@@ -66,7 +66,7 @@ The fastest way to understand Berth is to follow three real flows across the sta
    - Runs `redact.Redactor` across plain, base64, URL-encoded, and numeric secret matches;
    - Aggregates 1-minute 40-bucket RED histograms and retains 100% of error and slow traces.
 3. **Dual isolated exits**:
-   - **Built-in storage**: compact RED buckets and retained trace envelopes stream over mTLS gRPC to `berth-panel` and land in physically separated per-org databases at `<DataDir>/otel/<org-slug>/{traces,metrics}.db`;
+   - **Built-in storage**: compact RED buckets, retained trace envelopes, and fingerprinted error issues stream over mTLS gRPC to `berth-panel` and land in physically separated per-org databases at `<DataDir>/otel/<org-slug>/{traces,metrics,errors}.db`;
    - **Optional forwarding**: redacted, compressed OTLP payloads return over `--egress-fd 4` (`otel-egress.sock`) to `berth-agent`'s `EgressRelay`, which injects destination API keys strictly in RAM and enforces `PublicGuard` / `DialDeny` before forwarding to Axiom, Datadog, Grafana, or Jaeger (see [OpenTelemetry (OTel)](/docs/platform/otel)).
 
 ## Ports, sockets & storage topology {#ports-storage}

@@ -1,27 +1,28 @@
 ---
 nav: 通知渠道
-summary: 9 种内置通知渠道配置指南、Honk/Telegram Widget 卡片视觉样式与协议规范、Webhook 验签、26 种事件列表及自定义模板。
+summary: 10 种内置通知渠道（含 PagerDuty）配置指南、Honk/Telegram Widget 卡片样式、ChatOps 交互审批、告警静默、Webhook 验签、33 种事件列表及自定义模板。
 ---
 
 # 通知渠道与 Honk 卡片样式
 
-Berth 在组织维度统一管理部署结果、证书到期、节点离线、数据库备份与运行时/OTel 告警通知。每个组织最多可配置 **20 个通知渠道**，支持独立选择消息语言（`zh` / `en`）与订阅事件子集；所有渠道密钥（Webhook URL、签名密钥、Bot Token）均使用组织 DEK 加密存储，接口与页面仅回显末尾 `last4`，绝不包含业务环境变量值。
+Berth 在组织维度统一管理部署结果、发布审批、证书到期、节点离线、数据库备份与运行时/OTel/错误追踪告警通知。每个组织最多可配置 **20 个通知渠道**，支持独立选择消息语言（`zh` / `en`）、按 `project_ids` 缩小到指定项目范围与订阅事件子集；所有渠道密钥（Webhook URL、签名密钥、Bot Token、Routing Key）均使用组织 DEK 加密存储，接口与页面仅回显末尾 `last4`，绝不包含业务环境变量值。
 
-## 九种内置通知渠道 {#channels}
+## 十种内置通知渠道 {#channels}
 
-在控制台 **组织设置 → 通知**（`/o/$org/settings/notifications`）或 CLI（[org notifications-set](/docs/commands/org-notifications-set)）中均可配置以下 9 类渠道，并在保存后通过「发送测试」立即验证连通性：
+在控制台 **组织设置 → 通知**（`/o/$org/settings/notifications`）或 CLI（[org notifications-set](/docs/commands/org-notifications-set)）中均可配置以下 10 类渠道，并在保存后通过「发送测试」立即验证连通性：
 
 | 渠道 (`kind`) | 必填配置 | 渲染格式与安全校验 |
 |---|---|---|
 | `webhook` | `url` + `signing_secret`（≥ 16 位） | 结构化 JSON + `X-Berth-Signature` 验签；改 Host 需重填密钥 |
 | `honk` | `bot_token` + 可选网关 `target` | 支持纯文本与内置 **Widget 卡片**，按主体 `id` 原地刷新 |
-| `telegram` | `bot_token` + `target`（`chat_id` / `@channel`） | 私聊渲染 Bot API 10.4 **Widget 卡片**；群组/频道降级纯文本 |
-| `slack` | `url`（`hooks.slack.com`） | 发送 `*title*` + 正文标准 Incoming Webhook 文本 |
-| `discord` | `url`（`discord.com` Webhook，可选 `thread_id`） | 按事件着色 Embed 卡片，禁 `@everyone` 误触发 |
-| `feishu` | `url`（`open.feishu.cn` / `open.larksuite.com`）+ 可选密钥 | 宽屏 Interactive 卡片；配置密钥自动附加 `FeishuSign` |
+| `telegram` | `bot_token` + `target`（`chat_id` / `@channel`） | 私聊渲染 Bot API 10.4 **Widget 卡片**；群组/频道降级纯文本；支持 ChatOps 交互审批 |
+| `slack` | `url`（`hooks.slack.com`） | 发送 `*title*` + 正文标准 Incoming Webhook 文本；支持 ChatOps 交互审批 |
+| `discord` | `url`（`discord.com` Webhook，可选 `thread_id`） | 按事件着色 Embed 卡片，禁 `@everyone` 误触发；支持 ChatOps 交互审批 |
+| `feishu` | `url`（`open.feishu.cn` / `open.larksuite.com`）+ 可选密钥 | 宽屏 Interactive 卡片；配置密钥自动附加 `FeishuSign`；支持 ChatOps 交互审批 |
 | `dingtalk` | `url`（`oapi.dingtalk.com`）+ 可选密钥（`SEC…`） | 彩色标题 Markdown；配置密钥自动附加 `DingTalkSign` |
 | `wecom` | `url`（`qyapi.weixin.qq.com`） | 彩色标题 Markdown（4096 字节上限），`45009` 限流自动重试 |
-| `email` | `target`（单个收件邮箱，需面板已配 Mailer/SMTP） | 自动生成纯文本与响应式 HTML 双版本邮件 |
+| `pagerduty` | `routing_key`（Events API v2 集成密钥） | 按稳定 `dedup_key` 将告警触发与恢复自动映射为 PagerDuty `trigger` / `resolve` 事件 |
+| `email` | `target`（单个收件邮箱，需平台已配置 Resend 或 SMTP 邮件服务） | 自动生成纯文本与响应式 HTML 双版本邮件 |
 
 各平台官方 Webhook URL 格式白名单（校验域名、路径与参数，防止探测内网）：
 
@@ -161,18 +162,23 @@ export function verifyBerthNotification(rawBody, headers, secret) {
 
 ## 可订阅事件列表 {#events}
 
-渠道的 `events` 数组留空表示**订阅全部事件**；也可按需勾选以下 26 种事件：
+渠道的 `events` 数组留空表示**订阅全部 33 种事件**；也可按需勾选以下事件：
 
 | 分组 | 事件标识 (`event`) | 说明 |
 |---|---|---|
-| 部署与发布 | `deployment.live`、`deployment.failed`、`deployment.release_control` | 部署上线、失败，以及生产审批/拒绝/冻结/覆盖阶段 |
+| 部署与发布 | `deployment.live`、`deployment.failed`、`deployment.release_control`、`release.approval_requested`、`release.approved`、`release.rejected` | 部署上线、失败，以及生产审批流、冻结与覆盖阶段 |
 | 证书与 Git | `certificate.expiring`、`certificate.failed`、`git.token_expiring` | TLS 证书即将过期或签发失败、GitLab/Gitea 令牌到期预警 |
 | 节点与备份 | `node.offline`、`backup.failed`、`database.pitr_lag` | 节点掉线、定时备份失败、数据库 PITR 归档延迟或断档 |
-| 运行时告警 | `container.crash_loop`、`container.oom`、`service.health_failing`、`service.http_errors`、`service.cpu_high`、`service.memory_high`、`node.disk_high`、`uptime.down` | 含 `firing` / `reminder` / `resolved` 完整生命周期 |
-| OTel 告警 | `service.otel_error_rate`、`service.otel_p95_latency`、`service.otel_dropped` | 基于内置 [OpenTelemetry（OTel）](/docs/platform/otel) 指标触发 |
+| 运行时与扩缩告警 | `container.crash_loop`、`container.oom`、`service.health_failing`、`service.http_errors`、`service.cpu_high`、`service.memory_high`、`service.autoscale_blocked`、`service.autoscale_at_max`、`node.disk_high`、`uptime.down` | 含 `firing` / `reminder` / `resolved` 完整生命周期 |
+| OTel 与错误追踪告警 | `service.otel_error_rate`、`service.otel_p95_latency`、`service.otel_dropped`、`service.error_new`、`service.error_spike` | 基于内置 [OpenTelemetry（OTel）](/docs/platform/otel) 指标与错误聚类触发 |
 | 对象存储告警 | `storage.member_offline`、`storage.no_quorum`、`storage.no_leader`、`storage.repair_unrecoverable`、`storage.disk_low`、`storage.amplification` | 多节点对象存储集群健康与容量告警 |
 
 > **卡片专属状态**：`deployment.running`、`deployment.cancelled`、`deployment.interrupted` 以及告警 `closed` 仅用于更新 Honk / Telegram Widget 卡片，不会向其他渠道或自定义模板发送噪音消息。
+
+## 告警静默与 ChatOps 交互审批 {#silences-chatops}
+
+- **告警静默窗口**：在维护窗口期间按告警类型、项目、服务或环境抑制外发通知，同时继续在面板内保留告警记录（标记为 `silenced: true`）。可在 **告警 → 静默规则** 或通过 CLI（[alert silences](/docs/commands/alert-silences)、[alert silence-create](/docs/commands/alert-silence-create)）配置。
+- **ChatOps 发布审批**：在 **账号 → 聊天身份** 绑定 Telegram、Slack、飞书或 Discord 身份后，符合发布策略的审批人可直接点击通知卡片按钮完成批准或驳回；回调接口严格校验各平台原生签名并按绑定账号的实时项目角色鉴权。
 
 ## 自定义消息模板与投递保障 {#templates-reliability}
 

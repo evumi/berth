@@ -46,8 +46,8 @@ summary: Berth 分层系统全景图、核心设计取舍、三条端到端请�
 2. **边缘代理拦截与标识注入（Berth Edge）**：请求进入内建 Berth Edge 后依次执行：
    - 注入或校验 `X-Berth-Request-Id` 与 `X-Berth-Id`（格式 `<node-tag>::<deployment>::<rid>`，详见 [X-Berth 请求头](/docs/apps/headers)）；
    - 若服务开启 `edge_tracing`，同时生成/透传 W3C `traceparent`，并在响应头回传 `X-Berth-Trace-Id`，自动上报关联该 Request-ID 的边缘根 Span；
-   - 按需执行响应缓存、Preview Gate 鉴权、WAF 规则评估（经 Unix Socket 交由断网 `berth-waf`）以及第一方 Browser RUM（`/_berth/otel/v1/traces`）。
-3. **跨节点转发与沙箱执行（`dataplane` → gVisor）**：若目标容器位于另一台工作节点，流量经 WireGuard 网格直达目标节点 `dataplane` VIP 并转入独立环境网桥（`berth-<envID>`），最终抵达运行在 **gVisor（`runsc`）** 中的业务容器。
+   - 按需执行响应缓存、零容器 `static` 静态站点 `.site` 包直出、Preview Gate 鉴权、WAF 规则评估（经 Unix Socket 交由断网 `berth-waf`）以及第一方 Browser RUM（`/_berth/otel/v1/traces`）。
+3. **跨节点转发与沙箱执行（`dataplane` → gVisor）**：若目标容器位于另一台工作节点（或经入口节点转发公网 L4 TCP 流量），流量经 WireGuard 网格直达目标节点 `dataplane` VIP 并转入独立环境网桥（`berth-<envID>`），最终抵达运行在 **gVisor（`runsc`）** 中的业务容器。
 
 ### 链路 2：一次 Git Push / PR 预览如何安全构建并零停机切流
 
@@ -66,7 +66,7 @@ summary: Berth 分层系统全景图、核心设计取舍、三条端到端请�
    - 通过 `redact.Redactor` 扫描并替换所有私有变量（明文、base64、URL 编码与数值）；
    - 聚合成 1 分钟 40 桶 RED 直方图，并对错误与慢请求执行 100% 智能 Trace 留存。
 3. **双路隔离出口**：
-   - **内置存储路径**：紧凑 RED 桶与留存 Trace 经 mTLS gRPC 批量上送 `berth-panel`，按组织物理分库落盘至 `<DataDir>/otel/<org-slug>/{traces,metrics}.db`（支持双触发 FIFO 回收与一键删除）；
+   - **内置存储路径**：紧凑 RED 桶、留存 Trace 与聚类后的错误问题经 mTLS gRPC 批量上送 `berth-panel`，按组织物理分库落盘至 `<DataDir>/otel/<org-slug>/{traces,metrics,errors}.db`（支持双触发 FIFO 回收与一键删除）；
    - **可选外发路径**：脱敏压缩后的 OTLP 字节经 `--egress-fd 4`（`otel-egress.sock`）回交 `berth-agent` 出站中继，由 Agent 在内存中补齐外部平台 API Key 并经 `PublicGuard` / `DialDeny` 校验后外发至 Axiom / Datadog / Grafana / Jaeger（详见 [OpenTelemetry（OTel）](/docs/platform/otel)）。
 
 ## 端口、套接字与存储拓扑 {#ports-storage}

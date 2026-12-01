@@ -1,6 +1,6 @@
 ---
 nav: OpenTelemetry (OTel)
-summary: Isolated berth-otel plugin, 3-hop ingestion, built-in per-org RED/traces/service map, OTLP export, moejs hooks and CLI/MCP
+summary: Isolated berth-otel plugin, 3-hop ingestion, built-in per-org RED/traces/service map/error tracking, OTLP export, moejs hooks and CLI/MCP
 ---
 # OpenTelemetry (OTel)
 
@@ -91,10 +91,19 @@ Telemetry is never stored in `berth.db`. Each organization with OTel traffic get
 <DataDir>/otel/<org-slug>/
   traces.db     # trace_summaries, trace_spans, trace_usage, acked_batches, otel_meta
   metrics.db    # service_red_1m (7d), service_red_1h (up to 90d), metric_usage, acked_batches, otel_meta
+  errors.db     # error_issues, error_issue_buckets_1m (7d), error_issue_buckets_1h (90d), error_usage, otel_meta
 ```
 
-- **Isolation and safety**: `Org.Slug` is immutable (`^[a-z0-9][a-z0-9-]{0,62}$`), every database writes and verifies `otel_meta.org_id` on open, and deleting an organization removes `<DataDir>/otel/<org-slug>/`. An LRU handle pool keeps at most `32` org handle pairs open and checkpoints/closes handles idle for `5 minutes`.
-- **Dual-trigger FIFO eviction (90 days / 100 MB default per org)**: every `5 minutes` (and asynchronously when an org crosses `90%` of its budget), Berth deletes records older than `retention_days` (`1m` RED buckets older than `7 days`) and, if `traces.db + metrics.db` (including `-wal`) exceeds `max_storage_mb_per_org`, evicts oldest traces first down to an `85%` watermark while protecting `metrics.db` up to `20%` of the budget. `PRAGMA auto_vacuum = INCREMENTAL` and `PRAGMA wal_checkpoint(TRUNCATE)` return freed space to disk. One busy organization never affects another org's retention or write latency.
+- **Isolation and safety**: `Org.Slug` is immutable (`^[a-z0-9][a-z0-9-]{0,62}$`), every database writes and verifies `otel_meta.org_id` on open, and deleting an organization removes `<DataDir>/otel/<org-slug>/`. An LRU handle pool keeps at most `32` org handle sets open and checkpoints/closes handles idle for `5 minutes`.
+- **Dual-trigger FIFO eviction (90 days / 100 MB default per org)**: every `5 minutes` (and asynchronously when an org crosses `90%` of its budget), Berth deletes records older than `retention_days` (`1m` RED and `1m` error buckets older than `7 days`) and, if `traces.db + metrics.db + errors.db` (including `-wal`) exceeds `max_storage_mb_per_org`, evicts oldest traces first down to an `85%` watermark while protecting `metrics.db` up to `20%` of the budget. `PRAGMA auto_vacuum = INCREMENTAL` and `PRAGMA wal_checkpoint(TRUNCATE)` return freed space to disk. One busy organization never affects another org's retention or write latency.
+
+## Lightweight Error Tracking {#errors}
+
+Built directly on `berth-otel` ingestion with no separate error-reporting SDK or external server:
+
+- **Automatic fingerprinting & culprit extraction**: `berth-otel` extracts OTLP `exception` span events, error span status messages, and error logs across Go, Node.js/JS/TS, and Python (preserving Python traceback tails even on >16 KiB stacktraces), skips framework frames (`node_modules`, runtime internals) to surface the application `culprit`, and normalizes dynamic literals (UUIDs, hex IDs, numbers, IPs, timestamps) into a deterministic issue fingerprint (`err_*`).
+- **Issue triage & regression detection**: issues live in per-org `errors.db` with `open`, `resolved`, and `ignored` states, assignee tracking, first/last deployment IDs, 14-day hourly trend sparklines, redacted stacktrace inspection, and one-click jump to the sample Trace Waterfall. A resolved issue that recurs automatically reopens as a regression. Both `owner`/`eng` and `qa` can triage status/assignee; `owner`/`eng` can delete issues.
+- **Exact spike alerting**: `error_issue_buckets_1m` tracks per-minute counts alongside hourly buckets so sub-hour `error_spike` alerts rank top issues accurately over the configured minute window.
 
 ## Programmable hooks, alerts and log correlation {#hooks-alerts}
 
@@ -108,15 +117,17 @@ When the optional JavaScript extensions plugin (`berth-moe`) is enabled, an orga
 | `otel_alert` | OTel alert firing/resolving transition | `event`, `service`, `environment`, `operation`, `error_rate`, `p95_ms`, `rpm`, `sample_trace_id`, `sample_error_type`, `sample_error_message`, `default_title`, `default_message` | `{suppress?, severity?, title?, message?, tags?}` |
 | `otel_error_group` | New error patterns (LRU cached, ≤ `10/min/service`) | `service`, `operation`, `http_status`, `error_type`, `error_message_prefix` | `{fingerprint, label?}` |
 
-### OTel alert rules
+### OTel & Error Tracking alert rules
 
-Three built-in service-scoped alert kinds are available (off by default, configurable org-wide or per project/service/environment):
+Five built-in service-scoped alert kinds are available (off by default, configurable org-wide or per project/service/environment):
 
 | Kind | Notification event | Default threshold | Window | Min requests |
 |---|---|---|---|---|
 | `otel_error_rate` | `service.otel_error_rate` | `5%` (`0.1–100%`) | `300 s` (`60–3600 s`) | `20` |
 | `otel_p95_latency` | `service.otel_p95_latency` | `1000 ms` (`50–60000 ms`) | `300 s` (`60–3600 s`) | `20` |
 | `otel_dropped` | `service.otel_dropped` | `10` dropped/rate-limited (`1–1,000,000`) | `300 s` (`60–3600 s`) | — |
+| `error_new` | `service.error_new` | New or regressed error issue | `300 s` (`60–86400 s`) | — |
+| `error_spike` | `service.error_spike` | `50` error events (`1–1,000,000`) | `300 s` (`60–3600 s`) | — |
 
 ### Log-trace correlation
 
@@ -164,9 +175,14 @@ berth otel traces --service svc_example --status error --range 24h
 berth otel trace --trace 0123456789abcdef0123456789abcdef
 berth otel env-preview --service svc_example
 
+# Inspect and triage grouped error issues
+berth otel errors --service svc_example --status open
+berth otel error --issue err_example
+berth otel error-update --issue err_example --status resolved
+
 # Manage organization export destinations
 berth otel-destinations list
 berth otel-destinations test --destination otd_example
 ```
 
-See the command pages for [platform otel](/docs/commands/platform-otel), [otel overview](/docs/commands/otel-overview), [otel service-map](/docs/commands/otel-service-map), [otel red](/docs/commands/otel-red), [otel traces](/docs/commands/otel-traces), [otel trace](/docs/commands/otel-trace), [otel env-preview](/docs/commands/otel-env-preview), and [otel-destinations list](/docs/commands/otel-destinations-list).
+See the command pages for [platform otel](/docs/commands/platform-otel), [otel overview](/docs/commands/otel-overview), [otel service-map](/docs/commands/otel-service-map), [otel red](/docs/commands/otel-red), [otel traces](/docs/commands/otel-traces), [otel trace](/docs/commands/otel-trace), [otel errors](/docs/commands/otel-errors), [otel error](/docs/commands/otel-error), [otel error-update](/docs/commands/otel-error-update), [otel env-preview](/docs/commands/otel-env-preview), and [otel-destinations list](/docs/commands/otel-destinations-list).

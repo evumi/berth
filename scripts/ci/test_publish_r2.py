@@ -54,10 +54,10 @@ class PublishTests(unittest.TestCase):
         self.publish(p)
         self.assertFalse(any(key == 'latest.json' for _, key in p.events))
     def test_current_release_repair_preserves_full_manifest_and_signed_bytes(self):
-        # Include every original CLI platform, as well as both new component pairs.
+        # Include every original CLI platform, as well as all optional plugin pairs.
         names = [f'berth-{s}-{a}' + ('.exe' if s == 'windows' else '')
                  for s in ('linux', 'darwin', 'windows') for a in ('amd64', 'arm64')]
-        components = [f'berth-{c}-linux-{a}' for c in ('waf', 'moe') for a in ('amd64', 'arm64')]
+        components = [f'berth-{c}-linux-{a}' for c in ('waf', 'moe', 'otel') for a in ('amd64', 'arm64')]
         for name in names + components:
             (self.directory / name).write_bytes(name.encode())
             with (self.directory / 'SHA256SUMS').open('a') as f:
@@ -136,6 +136,20 @@ class PublishTests(unittest.TestCase):
         self.publish(p)
         self.assertTrue(any(key.endswith('/berth-waf-linux-amd64') for _, key in p.events))
         self.assertTrue(any(key.endswith('/berth-waf-linux-arm64') for _, key in p.events))
+    def test_otel_pair_is_optional_but_complete(self):
+        name = 'berth-otel-linux-amd64'
+        (self.directory / name).write_bytes(name.encode())
+        with (self.directory / 'SHA256SUMS').open('a') as f:
+            f.write(hashlib.sha256(name.encode()).hexdigest()+'  '+name+'\n')
+        with self.assertRaises(ValueError): mod.prepare(self.directory, self.tag)
+        name = 'berth-otel-linux-arm64'
+        (self.directory / name).write_bytes(name.encode())
+        with (self.directory / 'SHA256SUMS').open('a') as f:
+            f.write(hashlib.sha256(name.encode()).hexdigest()+'  '+name+'\n')
+        p = FakePublisher()
+        self.publish(p)
+        self.assertTrue(any(key.endswith('/berth-otel-linux-amd64') for _, key in p.events))
+        self.assertTrue(any(key.endswith('/berth-otel-linux-arm64') for _, key in p.events))
     def test_semver(self):
         self.assertLess(mod.version('v1.2.3-rc.2'), mod.version('v1.2.3-rc.10'))
         self.assertLess(mod.version('v1.2.3-rc.10'), mod.version('v1.2.3'))

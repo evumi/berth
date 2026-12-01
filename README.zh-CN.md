@@ -23,18 +23,18 @@
 
 | 能力 | 当前行为 |
 |---|---|
-| 应用部署 | GitHub、GitLab、Gitea、Docker 镜像、Compose、内置及远程模板；支持 `http`、`grpc`、`background` 服务类型；有 Dockerfile 用 Dockerfile，否则由 Railpack 构建 |
-| 发布与扩缩 | 蓝绿、滚动、金丝雀；原地扩缩与 CPU/内存/QPS 自动伸缩；生产冻结窗口与发布审批；服务暂停与恢复。有状态服务默认先停后起 |
+| 应用部署 | GitHub、GitLab、Gitea、Docker 镜像、Compose、内置及远程模板；支持 `http`、`grpc`、`background` 与零容器边缘 `static` 静态站点（`.site` 包、`_redirects`/`_headers`、`clean_urls`、`spa_fallback`、秒级回滚）；有 Dockerfile 用 Dockerfile，否则由 Railpack 构建 |
+| 发布与扩缩 | 蓝绿、滚动、金丝雀；原地扩缩与 CPU/内存/QPS/P95 延迟/并发请求自动伸缩；生产冻结窗口、角色集发布审批（`owner`/`eng`/`qa`）与 ChatOps 交互审批卡片、CI 机器令牌（`bmt_`）与部署钩子（`bdh_`）；服务暂停与恢复。有状态服务默认先停后起 |
 | PR / 手动 Preview | 独立环境与域名、环境变量隔离、访问保护、分享链接；fork PR 需成员批准，默认不继承生产变量 |
 | Preview 回收 | 默认 24 小时无成功访问后回收容器和环境临时数据、保留配置；项目共享 Preview 能力数据独立保留，不能用 Preview 保存唯一数据副本 |
-| HTTPS 与 DNS | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod、百度智能云 DNS、AWS Route 53、DigitalOcean、Hetzner；通配符、自动 DNS 记录、自动续期、证书复用、全局记录与服务商迁移 |
-| 数据库 | Postgres、MySQL、Redis、MongoDB、libSQL；服务关联与凭据注入、工作台、转储导入、定时备份与副本高可用；外部访问与 TLS 取决于引擎能力。复制型数据库有首选主节点地域、从就近副本读取的读地址（`POSTGRES_READ_URL`、`MYSQL_READ_URL`、`REDIS_READ_URL`）和可选的多入口外部访问；所有引擎都支持节点下线和地域迁移，单副本数据库通过复制迁移；Redis、libSQL、MongoDB 自己故障转移，PostgreSQL 和 MySQL 需要所有者强制提升，回来的旧主节点会被隔离。见[灾备与恢复](docs/RECOVERY.md) |
+| HTTPS、DNS 与公网端口 | 平台生成域名与组织自定义域名分开管理；Cloudflare、阿里云 DNS、腾讯云 DNSPod、百度智能云 DNS、AWS Route 53、DigitalOcean、Hetzner；通配符、自动 DNS 记录、自动续期、证书复用、全局记录与服务商迁移；支持公网 TCP/UDP 端口暴露（直连与跨节点 L4 TCP 转发） |
+| 数据库与备份 | Postgres、MySQL、Redis、MongoDB、libSQL；服务关联与凭据注入、工作台、转储导入、定时备份、数据库/PITR/业务卷口令信封加密（`BERTHBK1`）、一键恢复与受审下载、副本高可用；外部访问与 TLS 取决于引擎能力。复制型数据库有首选主节点地域、从就近副本读取的读地址（`POSTGRES_READ_URL`、`MYSQL_READ_URL`、`REDIS_READ_URL`）和可选的多入口外部访问；所有引擎都支持节点下线和地域迁移，单副本数据库通过复制迁移；Redis、libSQL、MongoDB 自己故障转移，PostgreSQL 和 MySQL 需要所有者强制提升，回来的旧主节点会被隔离。见[灾备与恢复](docs/RECOVERY.md) |
 | Worker | 浏览器编辑 TS / 全栈项目、npm 依赖、文件路由、调试、Preview、同一镜像晋升；可接 SQLite/libSQL 文档数据库 |
 | 项目能力 | Config、KV、Cron、Queues（含延迟消息）、Alarms、S3 对象存储、D2、统计分析与 OpenTelemetry（`otel`）；按项目启用，生产与共享 Preview 作用域隔离。KV 和队列可以按地域各跑一个单元。对象存储基于 VaultS3，可以是单节点、带热备和读热备，或 3 / 5 成员的集群（从单节点迁入，保留 7 天归档并可回滚）；公开桶可以在自己的域名上经入口 Edge 缓存提供。提供 JS / Go SDK 和 Cloudflare Queues REST 兼容接口。见[平台服务](docs/PLATFORM-SERVICES.md) |
-| 监控与 OTel | 实时与构建日志、CPU/内存/网络；有对外 HTTP 入口的服务在监控 Tab 显示 QPS、请求数、5xx 比例和状态码分布（历史保留 7 天）；告警与拨测，以及可选 `berth-otel`（按组织隔离的 90 天/100 MB RED/Trace/服务拓扑看板、浏览器 RUM、可选 OTLP 外发与一键 `otel-lgtm`、`jaeger`、`victoriatraces` 模板） |
+| 监控、OTel 与错误追踪 | 实时与构建日志、CPU/内存/网络；有对外 HTTP 入口的服务在监控 Tab 显示 QPS、请求数、5xx 比例和状态码分布（历史保留 7 天）；告警、告警静默、拨测与公开状态页，以及可选 `berth-otel`（按组织隔离的 90 天/100 MB RED/Trace/服务拓扑/轻量级错误追踪看板，支持堆栈指纹聚类、分诊与 `error_new`/`error_spike` 告警、浏览器 RUM、可选 OTLP 外发与一键 `otel-lgtm`、`jaeger`、`victoriatraces` 模板） |
 | 多节点 | 默认 Docker，工作与入口节点可选 rootful Podman 6.0+；入口、运行、构建角色；调度、资源视图、部署地域、排空、卷迁移与下线迁移；跨节点构建分发可启用私有 registry |
-| 安全与插件 | 组织隔离、组织/环境变量默认隐藏、日志脱敏、gVisor（`runsc`）、审计、两步验证登录（TOTP，带恢复码，管理员可重置）、可选 WAF（`berth-waf`，含自定义规则、预设、限流和平台日志页）、MoeJS JavaScript 扩展（`berth-moe`，支持请求规则 / 部署策略 / 通知模板 / 入站 Webhook）、地域路由（`geoplugin`）与 `berth-otel` |
-| 运维与恢复 | 通知（Webhook、Slack、Telegram、Honk）、配额、节点存储分布与安全清理、组织可移植导出/导入、R2 签名更新、控制面加密灾备、恢复验证、计划内迁移 |
+| 安全、RBAC 与插件 | 组织与项目级权限隔离（`owner`/`eng`/`qa`/`viewer` 能力级 RBAC）、组织/环境变量默认隐藏、日志脱敏、gVisor（`runsc`）、审计、两步验证登录（TOTP，带恢复码，管理员可重置）、可选 WAF（`berth-waf`，含自定义规则、预设、限流和平台日志页）、MoeJS JavaScript 扩展（`berth-moe`，支持请求规则 / 部署策略 / 通知模板 / 入站 Webhook）、地域路由（`geoplugin`）与 `berth-otel` |
+| 运维与恢复 | 通知（10 种渠道：Webhook、Slack、Telegram、Honk、Discord、飞书、钉钉、企微、PagerDuty、邮件 Resend/SMTP 面板配置）、配额、节点存储分布与安全清理、组织可移植导出/导入、R2 签名更新、控制面加密灾备、恢复验证、计划内迁移 |
 
 [可选地域路由](docs/GEO-ROUTING.zh-CN.md)，另有可选的城市级客户端位置请求头（默认关闭；国家请求头不依赖它）
 

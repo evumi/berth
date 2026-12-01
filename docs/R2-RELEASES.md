@@ -96,3 +96,9 @@ The optional JavaScript executor is published as `berth-moe-linux-amd64` and
 Both architectures must be present together when included. Agents verify the panel-provided
 signed checksum and require an exact release-version match. Neither normal panel nor agent
 binary includes the MoeJS engine.
+
+The optional Service OpenTelemetry collector/aggregator plugin is published as
+`berth-otel-linux-amd64` and `berth-otel-linux-arm64` alongside `berth-waf` and `berth-moe`,
+covered by SHA256SUMS/minisign and listed in the versioned `release.json` manifest (omitted from
+mutable channel manifests so older updaters remain compatible). Both architectures must be
+present together when included. See [OTEL.md](OTEL.md).

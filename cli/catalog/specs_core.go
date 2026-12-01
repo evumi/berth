@@ -57,7 +57,7 @@ var coreSpecs = []*spec{
 	{name: "org machine-token-create", use: "Create a CI/CD machine token (owner; secret is shown once)", method: "POST", path: orgP + "/machine-tokens", scope: "org:admin", dataFile: true,
 		body: []field{
 			req("name", "name", "Token name (1-64 characters)"),
-			req("role", "role", "viewer or member (never owner)"),
+			req("role", "role", "viewer, qa, or eng (never owner; member aliases eng)"),
 			{flag: "scopes", key: "scopes", usage: "Comma-separated allowed scopes (e.g. services:read,deploy)", kind: KindList, required: true},
 			{flag: "expires-in-days", key: "expires_in_days", usage: "Token lifetime in days, 1-365", kind: KindInt, required: true},
 			str("project", "project_id", "Limit token to one project ID (empty: org-wide)"),

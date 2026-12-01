@@ -1,13 +1,13 @@
 ---
 nav: Notifications
-summary: Configure Berth's 9 built-in notification channels, Honk & Telegram widget card styles, signed webhook verification, all 26 events, and custom templates.
+summary: Configure Berth's 10 built-in notification channels (including PagerDuty), Honk & Telegram widget card styles, ChatOps release approvals, alert silences, signed webhooks, all 33 events, and custom templates.
 ---
 
 # Notifications & Honk Card Styles
 
-Berth delivers deployment outcomes, certificate warnings, node outages, backup failures, and runtime/OTel alerts per organization. Each organization can configure up to **20 notification channels**, pick a notification language (`zh` or `en`), and subscribe per channel to all or a subset of events. Channel secrets (webhook URLs, signing keys, bot tokens) are sealed with the organization DEK and shown only as `last4`; service variable values never enter notifications.
+Berth delivers deployment outcomes, release approvals, certificate warnings, node outages, backup failures, and runtime/OTel/error-tracking alerts per organization. Each organization can configure up to **20 notification channels**, pick a notification language (`zh` or `en`), optionally scope each channel to specific `project_ids`, and subscribe per channel to all or a subset of events. Channel secrets (webhook URLs, signing keys, bot tokens, routing keys) are sealed with the organization DEK and shown only as `last4`; service variable values never enter notifications.
 
-## Nine built-in channels {#channels}
+## Ten built-in channels {#channels}
 
 Configure channels in **Org Settings → Notifications** (`/o/$org/settings/notifications`) or via CLI ([org notifications-set](/docs/commands/org-notifications-set)), and verify any saved channel immediately with **Send test**:
 
@@ -15,13 +15,14 @@ Configure channels in **Org Settings → Notifications** (`/o/$org/settings/noti
 |---|---|---|
 | `webhook` | `url` + `signing_secret` (≥ 16 chars) | Structured JSON + `X-Berth-Signature` HMAC-SHA256; host change requires re-entering secret |
 | `honk` | `bot_token` + optional gateway `target` | Plain text or built-in **Widget card** updated in place by subject `id` |
-| `telegram` | `bot_token` + `target` (`chat_id` / `@channel`) | Private chats get Bot API 10.4 **Widget cards** edited in place; groups/channels get plain text |
-| `slack` | `url` (`hooks.slack.com`) | Incoming webhook payload (`*title*` + message text) |
-| `discord` | `url` (`discord.com` webhook, optional `thread_id`) | Color-coded Embed card with mentions disabled so names never ping `@everyone` |
-| `feishu` | `url` (`open.feishu.cn` / `open.larksuite.com`) + optional secret | Wide-screen interactive card with optional `FeishuSign` |
+| `telegram` | `bot_token` + `target` (`chat_id` / `@channel`) | Private chats get Bot API 10.4 **Widget cards** edited in place; groups/channels get plain text; supports ChatOps approval buttons |
+| `slack` | `url` (`hooks.slack.com`) | Incoming webhook payload (`*title*` + message text); supports ChatOps approval buttons |
+| `discord` | `url` (`discord.com` webhook, optional `thread_id`) | Color-coded Embed card with mentions disabled so names never ping `@everyone`; supports ChatOps approval buttons |
+| `feishu` | `url` (`open.feishu.cn` / `open.larksuite.com`) + optional secret | Wide-screen interactive card with optional `FeishuSign`; supports ChatOps approval buttons |
 | `dingtalk` | `url` (`oapi.dingtalk.com`) + optional secret (`SEC…`) | Colored Markdown heading with optional millisecond `DingTalkSign` |
 | `wecom` | `url` (`qyapi.weixin.qq.com`) | Colored Markdown (4096-byte cap), automatic retry on rate-limit code `45009` |
-| `email` | `target` (single email; requires panel SMTP/Mailer) | Renders both plain-text and responsive HTML templates |
+| `pagerduty` | `routing_key` (Events API v2 integration key) | Maps alert firing/resolved transitions to PagerDuty `trigger` / `resolve` events using a stable `dedup_key` |
+| `email` | `target` (single email; requires platform Resend or SMTP mail settings) | Renders both plain-text and responsive HTML templates |
 
 Official provider webhook URL formats (validated on host, path, and query parameters to prevent SSRF):
 
@@ -161,18 +162,23 @@ export function verifyBerthNotification(rawBody, headers, secret) {
 
 ## Subscribable events {#events}
 
-An empty `events` array subscribes to **all 26 events**; otherwise select any subset:
+An empty `events` array subscribes to **all 33 events**; otherwise select any subset:
 
 | Group | Event Kinds (`event`) | Description |
 |---|---|---|
-| Deployments & releases | `deployment.live`, `deployment.failed`, `deployment.release_control` | Live/failed deploys and production approval/reject/freeze/override phases |
+| Deployments & releases | `deployment.live`, `deployment.failed`, `deployment.release_control`, `release.approval_requested`, `release.approved`, `release.rejected` | Live/failed deploys, production freeze/override phases, and interactive approval lifecycle |
 | Certs & Git tokens | `certificate.expiring`, `certificate.failed`, `git.token_expiring` | TLS expiry/issuance errors and GitLab/Gitea token expiration warnings |
 | Nodes & backups | `node.offline`, `backup.failed`, `database.pitr_lag` | Node disconnects, failed backups, and database PITR archive lag/gaps |
-| Runtime alerts | `container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`, `service.cpu_high`, `service.memory_high`, `node.disk_high`, `uptime.down` | Full `firing` / `reminder` / `resolved` incident lifecycle |
-| OTel alerts | `service.otel_error_rate`, `service.otel_p95_latency`, `service.otel_dropped` | Evaluated directly on built-in [OpenTelemetry (OTel)](/docs/platform/otel) metrics |
+| Runtime & autoscale alerts | `container.crash_loop`, `container.oom`, `service.health_failing`, `service.http_errors`, `service.cpu_high`, `service.memory_high`, `service.autoscale_blocked`, `service.autoscale_at_max`, `node.disk_high`, `uptime.down` | Full `firing` / `reminder` / `resolved` incident lifecycle |
+| OTel & Error Tracking alerts | `service.otel_error_rate`, `service.otel_p95_latency`, `service.otel_dropped`, `service.error_new`, `service.error_spike` | Evaluated directly on built-in [OpenTelemetry (OTel)](/docs/platform/otel) metrics and error issues |
 | Storage cluster alerts | `storage.member_offline`, `storage.no_quorum`, `storage.no_leader`, `storage.repair_unrecoverable`, `storage.disk_low`, `storage.amplification` | Multi-node object storage quorum, replication, and capacity alerts |
 
 > **Card-only transitions**: `deployment.running`, `deployment.cancelled`, `deployment.interrupted`, and alert state `closed` exist solely to keep Honk and Telegram widget cards accurate and never spam text channels, webhooks, or templates.
+
+## Alert silences & ChatOps approvals {#silences-chatops}
+
+- **Alert silences**: suppress outbound alert notifications during maintenance windows (scoped optionally by alert kind, project, service, or environment) while continuing to record incidents (`silenced: true`). Manage via **Alerts → Silences** or CLI ([alert silences](/docs/commands/alert-silences), [alert silence-create](/docs/commands/alert-silence-create)).
+- **ChatOps release approvals**: pair your chat account under **Account → Chat identities** (Telegram, Slack, Feishu, Discord) so policy-authorized approvers can approve or reject held production releases directly from interactive notification cards; callbacks verify native provider signatures and enforce the paired Berth user's live project role and release policy.
 
 ## Custom templates & delivery guarantees {#templates-reliability}
 
