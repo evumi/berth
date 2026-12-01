@@ -237,7 +237,7 @@ var serviceFields = []field{
 	num("port", "port", "Container port (0 = not exposed)"),
 	boolean("public", "public", "Route a domain to it"),
 	num("replicas", "replicas", "Replicas (autoscaling owns it while --autoscale is set)"),
-	raw("autoscale", "autoscale", "JSON {min, max, cpu_percent, memory_percent, qps_per_replica}, replaced as a whole; null turns autoscaling off"),
+	raw("autoscale", "autoscale", "JSON {min, max, cpu_percent, memory_percent, qps_per_replica, p95_latency_ms, in_flight_per_replica}, replaced as a whole; null turns autoscaling off"),
 	str("strategy", "strategy", "bluegreen, recreate or canary"),
 	num("canary-percent", "canary_percent", "1-99, with strategy canary"),
 	num("cpu", "resources.cpu_milli", "CPU limit (milli)"),

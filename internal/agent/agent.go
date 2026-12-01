@@ -950,6 +950,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		GeoCity:                 true,
 		EdgeLogs:                true,
 		EdgeLogHistory:          true,
+		EdgeLatencyMetrics:      true,
 		IngressUpgrade:          a.disp.ingress != nil,
 		Waf:                     true,
 		WafRules:                true,

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -192,6 +194,11 @@ func (m *metricsAgg) flushHTTP(ctx context.Context, now time.Time, all bool) err
 			delete(m.httpRates, node)
 		}
 	}
+	for node, nl := range m.edgeLatency {
+		if now.Sub(nl.at) > time.Minute {
+			delete(m.edgeLatency, node)
+		}
+	}
 	m.mu.Unlock()
 	if len(ready) == 0 {
 		return nil
@@ -265,6 +272,7 @@ type domainRate struct {
 func (m *metricsAgg) dropHTTP(node string) {
 	delete(m.httpPrev, node)
 	delete(m.httpRates, node)
+	delete(m.edgeLatency, node)
 }
 
 // setDomainRates stores the per-domain rate of the interval prev..next. wake- and notready-
@@ -407,4 +415,174 @@ func (m *metricsAgg) RecentUsage(want map[string]string, now time.Time, window t
 		out[id] = u
 	}
 	return out
+}
+
+// EdgeServiceLoad is the aggregated 30s latency and in-flight load of one (service, environment)
+// across all fresh ingress nodes reporting edge latency metrics.
+type EdgeServiceLoad struct {
+	P95LatencyMS float64
+	HaveP95      bool
+	AvgInFlight  float64
+	HaveInFlight bool
+	SampleCount  uint64
+}
+
+type edgeSvcSnapshot struct {
+	buckets     []uint64
+	sampleCount uint64
+	avgInFlight float64
+}
+
+type nodeEdgeLatency struct {
+	at       time.Time
+	bounds   []int32
+	services map[[2]string]edgeSvcSnapshot
+}
+
+var defaultLatencyBoundsMS = []int32{
+	1, 2, 5, 10, 15, 25, 40, 60,
+	80, 100, 150, 200, 300, 400, 500, 750,
+	1000, 1500, 2000, 3000, 5000, 10000, 20000, 60000,
+}
+
+func validLatencyBounds(bounds []int32) bool {
+	if len(bounds) == 0 || len(bounds) > 64 {
+		return false
+	}
+	for i, b := range bounds {
+		if b <= 0 || (i > 0 && b <= bounds[i-1]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *metricsAgg) addEdgeLatency(node string, received time.Time, st *agentpb.EdgeStatus) {
+	if st == nil || st.GetMetricsAtUnix() == 0 {
+		return
+	}
+	bounds := st.GetLatencyBucketBoundsMs()
+	if len(bounds) == 0 {
+		bounds = defaultLatencyBoundsMS
+	}
+	if !validLatencyBounds(bounds) {
+		return
+	}
+	svcs := make(map[[2]string]edgeSvcSnapshot, len(st.GetServiceMetrics()))
+	for _, sm := range st.GetServiceMetrics() {
+		if len(svcs) >= 4096 {
+			break
+		}
+		if sm.GetServiceId() == "" || sm.GetEnvironmentId() == "" {
+			continue
+		}
+		b := append([]uint64(nil), sm.GetLatencyBuckets()...)
+		if len(b) > len(bounds) {
+			b = b[:len(bounds)]
+		}
+		avg := sm.GetAvgInFlight()
+		if math.IsNaN(avg) || math.IsInf(avg, 0) || avg < 0 {
+			avg = 0
+		}
+		svcs[[2]string{sm.GetServiceId(), sm.GetEnvironmentId()}] = edgeSvcSnapshot{
+			buckets:     b,
+			sampleCount: sm.GetSampleCount(),
+			avgInFlight: avg,
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.edgeLatency == nil {
+		m.edgeLatency = map[string]nodeEdgeLatency{}
+	}
+	m.edgeLatency[node] = nodeEdgeLatency{
+		at:       received,
+		bounds:   append([]int32(nil), bounds...),
+		services: svcs,
+	}
+}
+
+// EdgeLoad combines per-service 30s latency histograms and in-flight concurrency across every
+// ingress node whose last edge latency snapshot arrived within maxAge of now.
+func (m *metricsAgg) EdgeLoad(now time.Time, maxAge time.Duration) (map[[2]string]EdgeServiceLoad, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	type combined struct {
+		buckets     []uint64
+		bounds      []int32
+		sampleCount uint64
+		avgInFlight float64
+	}
+	acc := map[[2]string]*combined{}
+	haveFresh := false
+	for _, nl := range m.edgeLatency {
+		if now.Sub(nl.at) > maxAge {
+			continue
+		}
+		haveFresh = true
+		for k, s := range nl.services {
+			c := acc[k]
+			if c == nil {
+				c = &combined{buckets: make([]uint64, len(nl.bounds)), bounds: nl.bounds}
+				acc[k] = c
+			}
+			// Only merge histograms when nodes agree on bucket boundaries; always sum in-flight.
+			if slices.Equal(c.bounds, nl.bounds) {
+				for i := 0; i < len(s.buckets) && i < len(c.buckets); i++ {
+					c.buckets[i] += s.buckets[i]
+				}
+				c.sampleCount += s.sampleCount
+			}
+			c.avgInFlight += s.avgInFlight
+		}
+	}
+	if !haveFresh {
+		return nil, false
+	}
+	out := make(map[[2]string]EdgeServiceLoad, len(acc))
+	for k, c := range acc {
+		p95, haveP95 := approxP95MS(c.buckets, c.bounds)
+		out[k] = EdgeServiceLoad{
+			P95LatencyMS: p95,
+			HaveP95:      haveP95,
+			AvgInFlight:  c.avgInFlight,
+			HaveInFlight: true,
+			SampleCount:  c.sampleCount,
+		}
+	}
+	return out, true
+}
+
+func approxP95MS(buckets []uint64, bounds []int32) (float64, bool) {
+	n := min(len(buckets), len(bounds))
+	if n == 0 {
+		return 0, false
+	}
+	var total uint64
+	for i := 0; i < n; i++ {
+		total += buckets[i]
+	}
+	if total == 0 {
+		return 0, false
+	}
+	target := 0.95 * float64(total)
+	var cum uint64
+	prev := 0.0
+	for i := 0; i < n; i++ {
+		c := buckets[i]
+		upper := float64(bounds[i])
+		if float64(cum+c) >= target && c > 0 {
+			frac := (target - float64(cum)) / float64(c)
+			if frac < 0 {
+				frac = 0
+			}
+			if frac > 1 {
+				frac = 1
+			}
+			return prev + frac*(upper-prev), true
+		}
+		cum += c
+		prev = upper
+	}
+	return float64(bounds[n-1]), true
 }

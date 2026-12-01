@@ -78,12 +78,13 @@ type Incident struct {
 	ResolvedAt    *time.Time `json:"resolved_at"`
 	Value         float64    `json:"value"`
 	Threshold     float64    `json:"threshold"`
+	Silenced      bool       `json:"silenced"`
 }
 
 func incidentView(i store.AlertIncident) Incident {
 	v := Incident{ID: i.ID, RuleID: i.RuleID, Kind: i.Kind, Event: Event(i.Kind), State: i.State, TargetName: i.TargetName,
 		ProjectID: i.ProjectID, ServiceID: i.ServiceID, EnvironmentID: i.EnvironmentID, NodeID: i.NodeID, MonitorID: i.MonitorID,
-		StartedAt: i.StartedAt, Value: i.Value, Threshold: i.Threshold}
+		StartedAt: i.StartedAt, Value: i.Value, Threshold: i.Threshold, Silenced: i.Silenced}
 	if !i.ResolvedAt.IsZero() {
 		r := i.ResolvedAt
 		v.ResolvedAt = &r
@@ -267,13 +268,20 @@ func (m *Manager) Incidents(ctx context.Context, orgID, state string, limit int,
 	if state != "" && state != store.IncidentFiring && state != store.IncidentResolved {
 		return nil, &InputError{"state", "state must be firing or resolved"}
 	}
-	list, err := m.cfg.Store.Org(orgID).AlertIncidents(ctx, store.AlertIncidentFilter{State: state, Limit: limit, Before: before, BeforeID: beforeID})
+	os := m.cfg.Store.Org(orgID)
+	list, err := os.AlertIncidents(ctx, store.AlertIncidentFilter{State: state, Limit: limit, Before: before, BeforeID: beforeID})
 	if err != nil {
 		return nil, err
 	}
+	silences, _ := os.AlertSilences(ctx)
+	now := m.now()
 	out := make([]Incident, 0, len(list))
-	for _, i := range list {
-		out = append(out, incidentView(i))
+	for i := range list {
+		v := incidentView(list[i])
+		if list[i].State == store.IncidentFiring && anySilenceMatches(silences, &list[i], now) {
+			v.Silenced = true
+		}
+		out = append(out, v)
 	}
 	return out, nil
 }

@@ -38,23 +38,22 @@ const composeBodyLimit = compose.MaxFileSize*2 + 4096
 
 // p2Routes registers the P2 routes that have no stub in routes() (called inside /orgs/{org}).
 func (s *server) p2Routes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	owner := s.mw.RequireRole(core.RoleOwner)
-	r.Get("/backup-target", s.getBackupTarget)
+	r.With(s.requireOrgWide).Get("/backup-target", s.getBackupTarget)
 	r.With(owner).Delete("/backup-target", s.deleteBackupTarget)
-	r.With(member).Put("/services/{service}/backup-schedule", s.putBackupSchedule)
-	r.With(member).Post("/backup-schedule/preview", s.previewBackupSchedule)
+	r.With(s.requireArch).Put("/services/{service}/backup-schedule", s.putBackupSchedule)
+	r.With(s.requireOrgEng).Post("/backup-schedule/preview", s.previewBackupSchedule)
 	r.Get("/services/{service}/links", s.listLinks)
-	r.With(member).Post("/services/{service}/links", s.addLink)
-	r.With(member).Delete("/services/{service}/links/{target}", s.deleteLink)
+	r.With(s.requireArch).Post("/services/{service}/links", s.addLink)
+	r.With(s.requireArch).Delete("/services/{service}/links/{target}", s.deleteLink)
 	// Switching rewrites the preview link variables of every linked service: owners only.
 	r.With(owner).Put("/services/{service}/preview-database", s.putPreviewDatabase)
 	// Sharing opens the database to every project of the org: owners only.
 	r.With(owner).Put("/services/{service}/org-share", s.putOrgShare)
-	r.Get("/shared-databases", s.listSharedDatabases)
+	r.With(s.requireOrgWide).Get("/shared-databases", s.listSharedDatabases)
 	s.dbImportRoutes(r)
 	r.Get("/services/{service}/storage", s.getDatabaseStorage)
-	r.With(member).Put("/services/{service}/storage", s.putDatabaseStorage)
+	r.With(s.requireArch).Put("/services/{service}/storage", s.putDatabaseStorage)
 	s.backupExtRoutes(r)
 }
 
@@ -205,7 +204,7 @@ func (s *server) importCompose(w http.ResponseWriter, r *http.Request) {
 		svcs[i] = &ps.Service
 	}
 	unlock := lockQuota(os.OrgID())
-	if err := quotaError(s.quotaChecker().CheckServices(ctx, os, svcs...)); err != nil {
+	if err := quotaError(s.quotaChecker().CheckServices(ctx, s.quotaOrg(os), svcs...)); err != nil {
 		unlock()
 		s.writeError(w, r, err)
 		return
@@ -276,6 +275,14 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("registry_credentials", "too many image pull credential choices"))
 		return
 	}
+	for _, ch := range req.Databases {
+		if ch.ServiceID != "" {
+			if _, err := os.Service(ctx, ch.ServiceID); err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+		}
+	}
 	fetcher := s.d.TemplateFetcher
 	if fetcher == nil {
 		fetcher = &templates.GitHub{}
@@ -283,7 +290,7 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 	in := &templates.Installer{
 		Store: s.d.Store, Importer: s.importer(), Databases: s.d.P2.Databases, D2: s.d.D2, Fetcher: fetcher,
 		Quota: func(ctx2 context.Context, os store.OrgStore, svcs ...*core.Service) error {
-			return s.quotaChecker().CheckServices(ctx2, os, svcs...)
+			return s.quotaChecker().CheckServices(ctx2, s.quotaOrg(os), svcs...)
 		},
 		ValidateDatabase:    s.validateForImport,
 		VariableEnvironment: req.VariableEnvironment,
@@ -294,20 +301,13 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil
 		},
-		PreviewQuota: func(ctx context.Context, os store.OrgStore) error { return s.quotaChecker().CheckPreview(ctx, os) },
+		PreviewQuota: func(ctx context.Context, os store.OrgStore) error { return s.quotaChecker().CheckPreview(ctx, s.quotaOrg(os)) },
 		Queue: func(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (*core.Deployment, error) {
 			if s.d.Deploys == nil {
 				return nil, unavailable("deployments")
 			}
 			if err := s.d.P2.Databases.PrepareDeploy(ctx, os, svc, env); err != nil {
 				return nil, err
-			}
-			created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
-			if err != nil {
-				return nil, err
-			}
-			if created {
-				s.routesChanged(ctx)
 			}
 			d := &core.Deployment{ServiceID: svc.ID, EnvironmentID: env.ID, Trigger: "manual", CreatedBy: s.user(r).ID}
 			// A Worker from the editor deploys its saved revision.
@@ -317,6 +317,16 @@ func (s *server) installTemplate(w http.ResponseWriter, r *http.Request) {
 					return nil, err
 				}
 				d.CommitSHA = doc.Revision
+			}
+			if err := s.releaseGuard(r, os, d); err != nil {
+				return nil, err
+			}
+			created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
+			if err != nil {
+				return nil, err
+			}
+			if created {
+				s.routesChanged(ctx)
 			}
 			if err := s.enqueue(r, os, d); err != nil {
 				return nil, err
@@ -534,9 +544,16 @@ func (s *server) databaseView(r *http.Request, os store.OrgStore, svc *core.Serv
 		other[c.ServiceID] = true
 	}
 	for _, l := range links {
-		if !other[l.ServiceID] {
-			v.LinkTo = append(v.LinkTo, l.ServiceID)
+		if other[l.ServiceID] {
+			continue
 		}
+		if _, err := os.Service(ctx, l.ServiceID); err != nil {
+			if errors.Is(err, core.ErrNotFound) {
+				continue
+			}
+			return nil, err
+		}
+		v.LinkTo = append(v.LinkTo, l.ServiceID)
 	}
 	if _, err := os.SharedDatabase(ctx, svc.ID); err == nil {
 		v.OrgShared = true
@@ -761,9 +778,18 @@ func (s *server) addLink(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if strings.TrimSpace(req.ServiceID) == "" {
+		s.writeError(w, r, invalid("service_id", "service_id is required"))
+		return
+	}
 	os := s.org(r)
-	if _, err := os.Service(ctx, req.ServiceID); err != nil {
+	targetSvc, err := os.Service(ctx, req.ServiceID)
+	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if !core.CanEditArchitecture(s.effectiveRole(r, targetSvc.ProjectID)) {
+		s.writeError(w, r, forbidden("requires engineer, project admin, or owner role on the target service's project"))
 		return
 	}
 	if err := s.d.P2.Databases.Link(ctx, os.OrgID(), svc.ID, req.ServiceID, s.user(r).ID); err != nil {
@@ -791,8 +817,13 @@ func (s *server) deleteLink(w http.ResponseWriter, r *http.Request) {
 	}
 	os := s.org(r)
 	target := chi.URLParam(r, "target")
-	if _, err := os.Service(r.Context(), target); err != nil {
+	targetSvc, err := os.Service(r.Context(), target)
+	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if !core.CanEditArchitecture(s.effectiveRole(r, targetSvc.ProjectID)) {
+		s.writeError(w, r, forbidden("requires engineer, project admin, or owner role on the target service's project"))
 		return
 	}
 	if err := s.d.P2.Databases.Unlink(r.Context(), os.OrgID(), svc.ID, target); err != nil {

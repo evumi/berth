@@ -29,7 +29,7 @@ import (
 // checkQuota verifies the org stays within its limits once svc exists (replacing the stored
 // version on update). The rules live in internal/panel/quota (see quota.go in this package).
 func (s *server) checkQuota(ctx context.Context, os store.OrgStore, svc *core.Service, _ bool) error {
-	return quotaError(s.quotaChecker().CheckServices(ctx, os, svc))
+	return quotaError(s.quotaChecker().CheckServices(ctx, s.quotaOrg(os), svc))
 }
 
 type envStatus struct {

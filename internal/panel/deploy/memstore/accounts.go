@@ -66,6 +66,16 @@ func (y *system) ResetPassword(_ context.Context, hash []byte, password string, 
 					delete(s.sessions, h)
 				}
 			}
+			for cid, ci := range s.chatIdentities {
+				if ci.UserID == id {
+					delete(s.chatIdentities, cid)
+				}
+			}
+			for pid, cp := range s.chatPairings {
+				if cp.UserID == id {
+					delete(s.chatPairings, pid)
+				}
+			}
 			return id, nil
 		}
 	}
@@ -74,6 +84,11 @@ func (y *system) ResetPassword(_ context.Context, hash []byte, password string, 
 func cloneInvitation(i *core.Invitation) *core.Invitation {
 	v := *i
 	v.TokenHash = append([]byte(nil), i.TokenHash...)
+	v.Role = core.NormalizeRole(v.Role)
+	v.AccessScope = core.NormalizeAccessScope(v.AccessScope)
+	if len(i.ProjectGrants) > 0 {
+		v.ProjectGrants = append([]core.ProjectGrant(nil), i.ProjectGrants...)
+	}
 	return &v
 }
 func (o *orgStore) CreateInvitation(_ context.Context, i *core.Invitation) error {
@@ -90,6 +105,8 @@ func (o *orgStore) CreateInvitation(_ context.Context, i *core.Invitation) error
 		o.s.invitations = map[string]*core.Invitation{}
 	}
 	i.OrgID = o.org
+	i.Role = core.NormalizeRole(i.Role)
+	i.AccessScope = core.NormalizeAccessScope(i.AccessScope)
 	i.Status = "pending"
 	o.s.invitations[i.ID] = cloneInvitation(i)
 	return nil

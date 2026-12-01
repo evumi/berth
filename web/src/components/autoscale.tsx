@@ -202,8 +202,10 @@ function AutoscaleEditor({ org, svc, canWrite, production, envId, onSaved }: { o
           {input('cpu', r.cpu, 'cpu', { hint: r.cpuHint, min: 10, max: 95, optional: true })}
           {input('memory', r.memory, 'memory', { hint: r.memoryHint, min: 10, max: 95, optional: true })}
           {input('qps', r.qps, 'qps', { hint: r.qpsHint, min: 1, max: 100000, optional: true })}
+          {input('p95LatencyMs', r.p95Latency, 'p95LatencyMs', { hint: r.p95LatencyHint, min: 10, max: 60000, optional: true })}
+          {input('inFlightPerReplica', r.inFlight, 'inFlightPerReplica', { hint: r.inFlightHint, min: 1, max: 10000, optional: true })}
         </div>
-        {noDomain && f.qps.trim() !== '' && (
+        {noDomain && (f.qps.trim() !== '' || f.p95LatencyMs.trim() !== '' || f.inFlightPerReplica.trim() !== '') && (
           <p className="flex items-start gap-1.5 font-desc text-sm text-warning-fg" data-testid="autoscale-no-domain">
             <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
             {r.qpsNeedsDomain}

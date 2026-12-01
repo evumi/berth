@@ -4,12 +4,14 @@
 import * as React from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import {
+  RELEASE_ROLES,
   browserZone,
   freezeProblem,
   freezeSummary,
   fromLocalInput,
   newFreeze,
   normalizePolicy,
+  normalizeReleaseRoles,
   policyBody,
   policyProblem,
   samePolicy,
@@ -18,16 +20,17 @@ import {
   withKind,
 } from '@/lib/release'
 import { timezoneList, tzWithOffset } from '@/lib/backup-schedule'
-import type { FreezeWindow, FrozenState, ReleasePolicy, ReleasePolicyBody } from '@/lib/types'
+import type { FreezeWindow, FrozenState, ReleasePolicy, ReleasePolicyBody, ReleaseRole } from '@/lib/types'
 import { fmtDateTime, useLang, useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
 import { Segmented } from '@/components/common'
 import { SwitchRow } from '@/components/project-settings'
 import { PendingApprovals, usePendingApprovals } from '@/components/release'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Callout } from '@/components/ui/feedback'
 import { DatePicker, splitLocal } from '@/components/ui/date-picker'
-import { Field, Input, NativeSelect } from '@/components/ui/input'
+import { Checkbox, Field, Input, NativeSelect } from '@/components/ui/input'
 import { TabCount, tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 import { TimeSelect } from '@/components/ui/time-select'
 
@@ -220,12 +223,13 @@ export function ReleaseControls({
             <p className="font-desc text-sm text-description">{source}</p>
             {!canEdit && <Callout>{r.policy.ownersOnly}</Callout>}
             <div className="grid gap-5 sm:grid-cols-2">
-              <Field label={r.policy.deployers} hint={r.policy.deployersHint} htmlFor="rp-deployers">
-                <NativeSelect id="rp-deployers" disabled={!canEdit} value={draft.deployers} onChange={(e) => set({ deployers: e.target.value as ReleasePolicy['deployers'] })}>
-                  <option value="member">{r.policy.who.member}</option>
-                  <option value="owner">{r.policy.who.owner}</option>
-                </NativeSelect>
-              </Field>
+              <RoleSetField
+                label={r.policy.deployers}
+                hint={r.policy.deployersHint}
+                roles={normalizeReleaseRoles(draft.deployer_roles, draft.deployers, ['owner', 'eng'])}
+                disabled={!canEdit}
+                onChange={(next) => set({ deployer_roles: next, deployers: next.includes('eng') ? 'eng' : next.includes('qa') ? 'qa' : 'owner' })}
+              />
               <Field label={r.policy.required} hint={approvals === 0 ? r.policy.noApprovals : r.policy.approvalsHint} htmlFor="rp-required">
                 <NativeSelect id="rp-required" disabled={!canEdit} value={String(approvals)} onChange={(e) => set({ required_approvals: Number(e.target.value) })}>
                   {[0, 1, 2, 3].map((n) => (
@@ -239,12 +243,13 @@ export function ReleaseControls({
             {approvals > 0 && (
               <>
                 <div className="grid gap-5 sm:grid-cols-2">
-                  <Field label={r.policy.approvers} htmlFor="rp-approvers">
-                    <NativeSelect id="rp-approvers" disabled={!canEdit} value={draft.approvers} onChange={(e) => set({ approvers: e.target.value as ReleasePolicy['approvers'] })}>
-                      <option value="owner">{r.policy.who.owner}</option>
-                      <option value="member">{r.policy.who.member}</option>
-                    </NativeSelect>
-                  </Field>
+                  <RoleSetField
+                    label={r.policy.approvers}
+                    hint={r.policy.approversHint}
+                    roles={normalizeReleaseRoles(draft.approver_roles, draft.approvers, ['owner'])}
+                    disabled={!canEdit}
+                    onChange={(next) => set({ approver_roles: next, approvers: next.includes('eng') ? 'eng' : next.includes('qa') ? 'qa' : 'owner' })}
+                  />
                   <Field label={r.policy.timeout} hint={r.policy.timeoutHint} htmlFor="rp-timeout">
                     <Input id="rp-timeout" type="number" min={1} max={168} step={1} className="w-28" disabled={!canEdit} value={draft.approval_timeout_hours} onChange={(e) => set({ approval_timeout_hours: e.target.value === '' ? 1 : Number(e.target.value) })} />
                   </Field>
@@ -310,5 +315,49 @@ export function ReleaseControls({
         </div>
       )}
     </form>
+  )
+}
+
+function RoleSetField({
+  label,
+  hint,
+  roles,
+  disabled,
+  onChange,
+}: {
+  label: string
+  hint: string
+  roles: ReleaseRole[]
+  disabled: boolean
+  onChange: (next: ReleaseRole[]) => void
+}) {
+  const r = useReleaseText()
+  const toggle = (role: ReleaseRole, checked: boolean) => {
+    if (role === 'owner') return
+    const next = checked ? [...roles, role] : roles.filter((x) => x !== role)
+    onChange(normalizeReleaseRoles(next, undefined, ['owner']))
+  }
+  return (
+    <Field label={label} hint={hint}>
+      <div className="flex flex-col gap-1 rounded-lg bg-fill-weak p-1.5">
+        {RELEASE_ROLES.map((role) => {
+          const locked = role === 'owner'
+          const checked = locked || roles.includes(role)
+          return (
+            <label key={role} className="flex min-h-8 cursor-pointer items-center justify-between gap-2 rounded-md px-2 py-1 text-sm text-body hover:bg-fill">
+              <span className="flex items-center gap-2.5">
+                <Checkbox
+                  checked={checked}
+                  disabled={disabled || locked}
+                  onChange={(e) => toggle(role, e.target.checked)}
+                />
+                <span className="font-medium text-title">{r.policy.who[role]}</span>
+              </span>
+              {locked && <Badge tone="neutral">{r.policy.alwaysIncluded}</Badge>}
+            </label>
+          )
+        })}
+      </div>
+    </Field>
   )
 }

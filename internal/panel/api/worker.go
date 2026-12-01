@@ -214,7 +214,7 @@ func (s *server) createWorker(w http.ResponseWriter, r *http.Request) {
 		for n := 2; usedNames[previewName]; n++ {
 			previewName = fmt.Sprintf("preview-%d", n)
 		}
-		if err = s.quotaChecker().CheckPreview(ctx, os); err != nil {
+		if err = s.quotaChecker().CheckPreview(ctx, s.quotaOrg(os)); err != nil {
 			s.writeError(w, r, quotaError(err))
 			return
 		}
@@ -422,6 +422,11 @@ func (s *server) deployWorker(w http.ResponseWriter, r *http.Request) {
 		if gitApp {
 			d.CommitSHA, d.CommitMessage = src.CommitSHA, src.CommitMessage
 		}
+	}
+	// Enforce release policy before creating any generated domain side effect.
+	if err = s.releaseGuard(r, os, d); err != nil {
+		s.writeError(w, r, err)
+		return
 	}
 	created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
 	if err != nil {

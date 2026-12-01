@@ -9,6 +9,8 @@ export const ALERT_KINDS = [
   'http_5xx',
   'cpu',
   'memory',
+  'autoscale_blocked',
+  'autoscale_at_max',
   'otel_error_rate',
   'otel_p95_latency',
   'otel_dropped',
@@ -89,6 +91,32 @@ export interface AlertIncident {
   resolved_at?: string | null
   value: number
   threshold: number
+  silenced?: boolean
+}
+
+export interface AlertSilence {
+  id: string
+  org_id: string
+  rule_id?: string
+  project_id?: string
+  service_id?: string
+  kind?: string
+  reason: string
+  starts_at: string
+  ends_at: string
+  created_by: string
+  created_at: string
+  active: boolean
+}
+
+export interface AlertSilenceInput {
+  rule_id?: string
+  project_id?: string
+  service_id?: string
+  kind?: string
+  reason?: string
+  starts_at?: string
+  ends_at?: string
 }
 
 export type MonitorStatus = 'pending' | 'up' | 'degraded' | 'down' | 'paused'

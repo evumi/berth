@@ -14,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/previews"
+	"github.com/evumi/berth/internal/panel/releasepolicy"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -185,6 +186,11 @@ func (s *server) createDeployment(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Enforce release policy before creating any generated domain side effect.
+	if err := s.releaseGuard(r, os, d); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	created, err := s.ensureGeneratedDomain(ctx, os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -252,7 +258,33 @@ func (s *server) cancelDeployment(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	os := s.org(r)
 	id := chi.URLParam(r, "deployment")
-	if _, err := os.Deployment(ctx, id); err != nil {
+	cur, err := os.Deployment(ctx, id)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	svc, err := os.Service(ctx, cur.ServiceID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	env, err := os.Environment(ctx, cur.EnvironmentID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	effRole := s.effectiveRole(r, svc.ProjectID)
+	if env.Kind == core.EnvProduction && releasepolicy.Applies(svc) {
+		p, err := releasepolicy.Effective(ctx, os, svc.ProjectID)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if !releasepolicy.CanDeploy(p, effRole) && !core.CanWriteEnv(effRole, env.Kind) {
+			s.writeError(w, r, forbidden(releasepolicy.DeployDenyMessage(p)))
+			return
+		}
+	} else if err := s.checkEnvWrite(r, env); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

@@ -5,11 +5,11 @@ import { NotifyTestDialog } from '@/components/notify-test'
 import { SettingsSkeleton } from '@/components/settings-skeleton'
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, FlaskConical, Pencil, Plus, Send, Trash2, Webhook, Zap, type LucideIcon } from 'lucide-react'
+import { Bell, BellRing, Bird, BotMessageSquare, Mail, MessageSquare, MessagesSquare, FlaskConical, Pencil, Plus, Radio, Send, Siren, Trash2, Webhook, Zap, type LucideIcon } from 'lucide-react'
 import { api, ApiError } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { NOTIFY_EVENTS, type ChannelFormat, type ChannelInput, type ChannelKind, type NotificationChannel, type NotificationSettings } from '@/lib/types'
-import { CHAT_KINDS, CHAT_URL_EXAMPLE, StaleSettingsError, isChatKind, sameNotifySettings, signedChatKind, HONK_DEFAULT_GATEWAY, validHonkGateway, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
+import { CHAT_KINDS, CHAT_URL_EXAMPLE, ONCALL_KINDS, StaleSettingsError, interactiveApprovalKind, isChatKind, sameNotifySettings, signedChatKind, HONK_DEFAULT_GATEWAY, validHonkGateway, telegramPrivateChat, validBotSecret, validChatUrl } from '@/lib/notify'
 import { secretInputProps } from '@/lib/form'
 import { cn } from '@/lib/utils'
 import { errorText, useT } from '@/i18n'
@@ -30,13 +30,16 @@ export const Route = createFileRoute('/o/$org/settings/notifications')({
   component: NotificationsPage,
 })
 
-const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'honk', 'email', ...CHAT_KINDS]
+const KINDS: ChannelKind[] = ['webhook', 'slack', 'telegram', 'honk', 'email', ...ONCALL_KINDS, ...CHAT_KINDS]
 const KIND_ICON: Record<ChannelKind, LucideIcon> = {
   webhook: Webhook,
   slack: MessageSquare,
   telegram: Send,
   honk: BellRing,
   email: Mail,
+  pagerduty: Siren,
+  ntfy: Radio,
+  gotify: Bell,
   discord: MessagesSquare,
   feishu: Bird,
   dingtalk: Zap,
@@ -45,7 +48,14 @@ const KIND_ICON: Record<ChannelKind, LucideIcon> = {
 
 /** The list as PUT expects it: existing channels by id, secrets omitted (kept server side). */
 function asInputs(items: NotificationChannel[]): ChannelInput[] {
-  return items.map((c) => ({ id: c.id, kind: c.kind, target: c.target || undefined, events: c.events, format: c.format }))
+  return items.map((c) => ({
+    id: c.id,
+    kind: c.kind,
+    target: c.target || undefined,
+    events: c.events,
+    project_ids: c.project_ids && c.project_ids.length > 0 ? c.project_ids : undefined,
+    format: c.format,
+  }))
 }
 
 function NotificationsPage() {
@@ -56,6 +66,12 @@ function NotificationsPage() {
   // Templates are owner-only; a shared link to that tab falls back to channels for others.
   const section = isOwner ? Route.useSearch().section ?? 'channels' : 'channels'
   const settings = useQuery(q.notifications(org))
+  const projectsQ = useQuery(q.projects(org))
+  const projectNames = React.useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of projectsQ.data?.items ?? []) map.set(p.id, p.name)
+    return map
+  }, [projectsQ.data])
   const [editing, setEditing] = React.useState<NotificationChannel | 'new' | null>(null)
   const [removing, setRemoving] = React.useState<NotificationChannel | null>(null)
   const [testing, setTesting] = React.useState<NotificationChannel | null>(null)
@@ -149,6 +165,13 @@ function NotificationsPage() {
                       </span>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1">
+                      {c.project_ids && c.project_ids.length > 0 && (
+                        c.project_ids.map((pid) => (
+                          <Badge key={`p-${pid}`} tone="outline">
+                            {projectNames.get(pid) ?? pid}
+                          </Badge>
+                        ))
+                      )}
                       {c.events.length === 0 ? (
                         <Badge tone="accent">{t.notify.allEvents}</Badge>
                       ) : (
@@ -256,6 +279,25 @@ function ChannelSummary({ c }: { c: NotificationChannel }) {
   const t = useT()
   const secret = c.secret_last4 ? <Mono className="text-description">••••{c.secret_last4}</Mono> : null
   if (c.kind === 'email') return <Mono>{c.target}</Mono>
+  if (c.kind === 'pagerduty')
+    return (
+      <>
+        {t.notify.fields.routing_key} {secret}
+      </>
+    )
+  if (c.kind === 'ntfy')
+    return (
+      <>
+        <Mono>{c.target}</Mono>
+        {secret && <> · {secret}</>}
+      </>
+    )
+  if (c.kind === 'gotify')
+    return (
+      <>
+        <Mono>{c.target}</Mono> · {t.notify.fields.gotifyToken} {secret}
+      </>
+    )
   if (c.kind === 'honk')
     return (
       <>
@@ -307,16 +349,24 @@ function ChannelDialog({
   onSave: (c: ChannelInput) => Promise<void>
 }) {
   const t = useT()
+  const projectsQ = useQuery(q.projects(org))
   const [kind, setKind] = React.useState<ChannelKind>(channel?.kind ?? 'webhook')
   const [target, setTarget] = React.useState(channel?.target ?? '')
   const [url, setUrl] = React.useState('')
   const [signing, setSigning] = React.useState('')
   const [token, setToken] = React.useState('')
+  const [routingKey, setRoutingKey] = React.useState('')
+  const [authToken, setAuthToken] = React.useState('')
+  const [username, setUsername] = React.useState('')
+  const [password, setPassword] = React.useState('')
+  const [appToken, setAppToken] = React.useState('')
   const [format, setFormat] = React.useState<ChannelFormat>(channel?.format ?? 'text')
   // Honk: the gateway is prefilled with the platform's; changing it is an advanced override.
   const [gateway, setGateway] = React.useState(channel?.kind === 'honk' && channel.target ? channel.target : HONK_DEFAULT_GATEWAY)
   const gatewayBad = kind === 'honk' && !!gateway.trim() && !validHonkGateway(gateway.trim())
   const [events, setEvents] = React.useState<string[]>(channel?.events ?? [])
+  const [projectIds, setProjectIds] = React.useState<string[]>(channel?.project_ids ?? [])
+  const [allProjects, setAllProjects] = React.useState((channel?.project_ids?.length ?? 0) === 0)
   const [error, setError] = React.useState<unknown>(null)
   const [saving, setSaving] = React.useState(false)
   const editing = !!channel
@@ -324,7 +374,7 @@ function ChannelDialog({
 
   const chat = isChatKind(kind) ? kind : null
   const chatUrlBad = !!chat && !!url.trim() && !validChatUrl(chat, url)
-  const botSigningBad = signedChatKind(kind) && !!signing && !validBotSecret(signing)
+  const botSigningBad = (kind === 'feishu' || kind === 'dingtalk') && !!signing && !validBotSecret(signing)
   const missing =
     (chat && ((!editing && !url.trim()) || chatUrlBad || botSigningBad)) ||
     (kind === 'webhook' && !editing && (!url.trim() || signing.length < 16)) ||
@@ -332,7 +382,11 @@ function ChannelDialog({
     (kind === 'slack' && !editing && !url.trim()) ||
     (kind === 'telegram' && (!target.trim() || (!editing && !token.trim()))) ||
     (kind === 'honk' && (gatewayBad || (!editing && !token.trim()))) ||
-    (kind === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target.trim()))
+    (kind === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(target.trim())) ||
+    (kind === 'pagerduty' && !editing && !routingKey.trim()) ||
+    (kind === 'ntfy' && !editing && !url.trim()) ||
+    (kind === 'gotify' && !editing && (!url.trim() || !appToken.trim())) ||
+    (!allProjects && projectIds.length === 0)
 
   async function save() {
     setError(null)
@@ -341,15 +395,21 @@ function ChannelDialog({
       id: channel?.id,
       kind,
       events,
+      project_ids: allProjects ? undefined : projectIds,
       target:
         kind === 'telegram' || kind === 'email'
           ? target.trim()
           : kind === 'honk' && gateway.trim().replace(/\/+$/, '') !== HONK_DEFAULT_GATEWAY
             ? gateway.trim().replace(/\/+$/, '')
             : undefined,
-      ...(url.trim() && (kind === 'webhook' || kind === 'slack' || chat) ? { url: url.trim() } : {}),
+      ...(url.trim() && (kind === 'webhook' || kind === 'slack' || kind === 'ntfy' || kind === 'gotify' || chat) ? { url: url.trim() } : {}),
       ...(signing && (kind === 'webhook' || signedChatKind(kind)) ? { signing_secret: signing } : {}),
       ...(token.trim() && (kind === 'telegram' || kind === 'honk') ? { bot_token: token.trim() } : {}),
+      ...(routingKey.trim() && kind === 'pagerduty' ? { routing_key: routingKey.trim() } : {}),
+      ...(authToken.trim() && kind === 'ntfy' ? { auth_token: authToken.trim() } : {}),
+      ...(username.trim() && kind === 'ntfy' ? { username: username.trim() } : {}),
+      ...(password && kind === 'ntfy' ? { password } : {}),
+      ...(appToken.trim() && kind === 'gotify' ? { app_token: appToken.trim() } : {}),
       format: kind === 'telegram' || kind === 'honk' ? format : 'text',
     }
     try {
@@ -362,6 +422,10 @@ function ChannelDialog({
   }
 
   const all = events.length === 0
+  const interactionUrl =
+    editing && channel && interactiveApprovalKind(kind) && typeof window !== 'undefined'
+      ? `${window.location.origin}/api/v1/notify-interactions/${kind}/${org}/${channel.id}`
+      : ''
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
@@ -420,6 +484,44 @@ function ChannelDialog({
                 className="font-mono"
               />
             </Field>
+          )}
+          {kind === 'slack' && (
+            <Field label={t.notify.fields.botSigning} htmlFor="n-slack-sign" hint={editing ? t.notify.keepBotSigning : t.notify.slackSigningHint}>
+              <Input id="n-slack-sign" {...secretInputProps} value={signing} onChange={(e) => setSigning(e.target.value)} className="font-mono" />
+            </Field>
+          )}
+          {kind === 'pagerduty' && (
+            <Field label={t.notify.fields.routing_key} htmlFor="n-pd-key" hint={kept(channel?.secret_last4) ?? t.notify.pagerdutyHint}>
+              <Input id="n-pd-key" {...secretInputProps} value={routingKey} onChange={(e) => setRoutingKey(e.target.value)} className="font-mono" placeholder="32-char integration key" />
+            </Field>
+          )}
+          {kind === 'ntfy' && (
+            <>
+              <Field label={t.notify.fields.ntfyUrl} htmlFor="n-ntfy-url" hint={editing && channel?.target ? channel.target : t.notify.ntfyHint}>
+                <Input id="n-ntfy-url" inputMode="url" value={url} onChange={(e) => setUrl(e.target.value)} className="font-mono" placeholder={channel?.target || 'https://ntfy.sh/berth-alerts'} />
+              </Field>
+              <Field label={t.notify.fields.ntfyToken} htmlFor="n-ntfy-token" hint={kept(channel?.secret_last4)}>
+                <Input id="n-ntfy-token" {...secretInputProps} value={authToken} onChange={(e) => setAuthToken(e.target.value)} className="font-mono" placeholder="tk_…" />
+              </Field>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <Field label={t.notify.fields.ntfyUsername} htmlFor="n-ntfy-user">
+                  <Input id="n-ntfy-user" value={username} onChange={(e) => setUsername(e.target.value)} />
+                </Field>
+                <Field label={t.notify.fields.ntfyPassword} htmlFor="n-ntfy-pass">
+                  <Input id="n-ntfy-pass" {...secretInputProps} value={password} onChange={(e) => setPassword(e.target.value)} />
+                </Field>
+              </div>
+            </>
+          )}
+          {kind === 'gotify' && (
+            <>
+              <Field label={t.notify.fields.gotifyUrl} htmlFor="n-gotify-url" hint={editing && channel?.target ? channel.target : t.notify.gotifyHint}>
+                <Input id="n-gotify-url" inputMode="url" value={url} onChange={(e) => setUrl(e.target.value)} className="font-mono" placeholder={channel?.target || 'https://gotify.example.com'} />
+              </Field>
+              <Field label={t.notify.fields.gotifyToken} htmlFor="n-gotify-token" hint={kept(channel?.secret_last4) ?? t.notify.gotifyTokenHint}>
+                <Input id="n-gotify-token" {...secretInputProps} value={appToken} onChange={(e) => setAppToken(e.target.value)} className="font-mono" />
+              </Field>
+            </>
           )}
           {kind === 'webhook' && (
             <Field
@@ -482,6 +584,9 @@ function ChannelDialog({
               <Field label={t.notify.fields.chat} htmlFor="n-chat" hint={t.notify.telegramChatHint}>
                 <Input id="n-chat" value={target} onChange={(e) => setTarget(e.target.value)} className="font-mono" placeholder="-1001234567890 / @channel" />
               </Field>
+              <Field label={t.notify.fields.botSigning} htmlFor="n-tg-sign" hint={editing ? t.notify.keepBotSigning : t.notify.telegramSigningHint}>
+                <Input id="n-tg-sign" {...secretInputProps} value={signing} onChange={(e) => setSigning(e.target.value)} className="font-mono" />
+              </Field>
               <Field label={t.notify.fields.format} hint={t.notify.formatHint}>
                 <Segmented
                   value={format}
@@ -529,6 +634,51 @@ function ChannelDialog({
             </Field>
           )}
 
+          {interactionUrl && (
+            <Field label={t.notify.interactionWebhook} hint={t.notify.interactionWebhookHint}>
+              <div className="flex items-center gap-2">
+                <Input readOnly value={interactionUrl} className="font-mono text-xs" onFocus={(e) => e.target.select()} />
+                <CopyButton value={interactionUrl} />
+              </div>
+            </Field>
+          )}
+
+          {(projectsQ.data?.items.length ?? 0) > 0 && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-base font-medium text-title">{t.notify.projectsLabel}</div>
+                  <p className="font-desc text-xs text-description">{t.notify.projectsHint}</p>
+                </div>
+                <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 text-base text-subtitle">
+                  <Switch
+                    checked={allProjects}
+                    onCheckedChange={(v) => {
+                      setAllProjects(v)
+                      if (v) setProjectIds([])
+                      else if (projectIds.length === 0 && projectsQ.data?.items[0]) setProjectIds([projectsQ.data.items[0].id])
+                    }}
+                    aria-label={t.notify.allProjects}
+                  />
+                  {t.notify.allProjects}
+                </label>
+              </div>
+              {!allProjects && (
+                <div className="grid gap-0.5 rounded-lg bg-fill-weak p-1.5 sm:grid-cols-2">
+                  {projectsQ.data!.items.map((p) => (
+                    <label key={p.id} className="flex min-h-9 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-base text-body hover:bg-fill">
+                      <Checkbox
+                        checked={projectIds.includes(p.id)}
+                        onChange={(ev) => setProjectIds((cur) => (ev.target.checked ? [...cur, p.id] : cur.filter((x) => x !== p.id)))}
+                      />
+                      <span className="truncate">{p.name}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-4">
               <div>
@@ -541,14 +691,12 @@ function ChannelDialog({
               </label>
             </div>
             {!all && (
-              <div className="grid gap-0.5 rounded-lg border border-border-light bg-fill-weak p-1.5 sm:grid-cols-2">
+              <div className="grid gap-0.5 rounded-lg bg-fill-weak p-1.5 sm:grid-cols-2">
                 {NOTIFY_EVENTS.map((e) => (
                   <label key={e} className="flex min-h-9 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-base text-body hover:bg-fill">
                     <Checkbox
-                      type="checkbox"
                       checked={events.includes(e)}
                       onChange={(ev) => setEvents((cur) => (ev.target.checked ? [...cur, e] : cur.filter((x) => x !== e)))}
-                      className="size-4 shrink-0 accent-[var(--primary)]"
                     />
                     {t.notify.events[e]}
                   </label>

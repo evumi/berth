@@ -486,7 +486,7 @@ func (s *orgStore) ProjectSharedLinks(ctx context.Context, projectID string) ([]
 // ---- notifications ----
 
 func (s *orgStore) NotificationChannels(ctx context.Context) ([]store.NotificationChannel, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, kind, target, secret_cipher, secret_nonce, secret_last4, events, format, created_at, updated_at
+	rows, err := s.d.q.QueryContext(ctx, `SELECT id, org_id, kind, target, secret_cipher, secret_nonce, secret_last4, events, project_ids, format, created_at, updated_at
 		FROM notification_channels WHERE org_id = ? ORDER BY created_at, id`, s.org)
 	if err != nil {
 		return nil, err
@@ -495,13 +495,21 @@ func (s *orgStore) NotificationChannels(ctx context.Context) ([]store.Notificati
 	var out []store.NotificationChannel
 	for rows.Next() {
 		var c store.NotificationChannel
-		var events string
+		var events, projectIDs string
 		var cr, up int64
-		if err := rows.Scan(&c.ID, &c.OrgID, &c.Kind, &c.Target, &c.SecretCipher, &c.SecretNonce, &c.SecretLast4, &events, &c.Format, &cr, &up); err != nil {
+		if err := rows.Scan(&c.ID, &c.OrgID, &c.Kind, &c.Target, &c.SecretCipher, &c.SecretNonce, &c.SecretLast4, &events, &projectIDs, &c.Format, &cr, &up); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(events), &c.Events); err != nil {
 			return nil, fmt.Errorf("notification channel %s: decode: %w", c.ID, err)
+		}
+		if projectIDs != "" {
+			if err := json.Unmarshal([]byte(projectIDs), &c.ProjectIDs); err != nil {
+				return nil, fmt.Errorf("notification channel %s: decode project_ids: %w", c.ID, err)
+			}
+		}
+		if c.ProjectIDs == nil {
+			c.ProjectIDs = []string{}
 		}
 		c.CreatedAt, c.UpdatedAt = fromTS(cr), fromTS(up)
 		out = append(out, c)
@@ -536,12 +544,15 @@ func (s *orgStore) ReplaceNotificationChannels(ctx context.Context, chans []stor
 			if c.Events == nil {
 				c.Events = []string{}
 			}
+			if c.ProjectIDs == nil {
+				c.ProjectIDs = []string{}
+			}
 			if c.Format == "" {
 				c.Format = "text"
 			}
 			_, err := x.d.q.ExecContext(ctx, `INSERT INTO notification_channels(id, org_id, kind, target, secret_cipher, secret_nonce,
-				secret_last4, events, format, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-				c.ID, x.org, c.Kind, c.Target, c.SecretCipher, c.SecretNonce, c.SecretLast4, jsonCol(c.Events), c.Format, ts(c.CreatedAt), ts(c.UpdatedAt))
+				secret_last4, events, project_ids, format, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				c.ID, x.org, c.Kind, c.Target, c.SecretCipher, c.SecretNonce, c.SecretLast4, jsonCol(c.Events), jsonCol(c.ProjectIDs), c.Format, ts(c.CreatedAt), ts(c.UpdatedAt))
 			if err != nil {
 				return mapErr(err, "notification channel")
 			}

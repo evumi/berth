@@ -458,3 +458,59 @@ func TestApprovals(t *testing.T) {
 		})
 	}
 }
+
+func TestRoleSets(t *testing.T) {
+	// Validate: viewer rejected, member normalized to eng, owner always included.
+	p := core.ReleasePolicy{DeployerRoles: []core.Role{core.RoleQA}, ApproverRoles: []core.Role{"member", core.RoleQA}}
+	if err := Validate(&p); err != nil {
+		t.Fatalf("Validate valid role sets: %v", err)
+	}
+	if len(p.DeployerRoles) != 2 || p.DeployerRoles[0] != core.RoleOwner || p.DeployerRoles[1] != core.RoleQA {
+		t.Fatalf("DeployerRoles = %v, want [owner qa]", p.DeployerRoles)
+	}
+	if len(p.ApproverRoles) != 3 || p.ApproverRoles[0] != core.RoleOwner || p.ApproverRoles[1] != core.RoleEng || p.ApproverRoles[2] != core.RoleQA {
+		t.Fatalf("ApproverRoles = %v, want [owner eng qa]", p.ApproverRoles)
+	}
+	bad := core.ReleasePolicy{DeployerRoles: []core.Role{core.RoleOwner, core.RoleViewer}}
+	if err := Validate(&bad); err == nil {
+		t.Fatal("expected viewer in deployer_roles to fail")
+	}
+	bad2 := core.ReleasePolicy{ApproverRoles: []core.Role{core.RoleViewer}}
+	if err := Validate(&bad2); err == nil {
+		t.Fatal("expected viewer in approver_roles to fail")
+	}
+
+	// QA deploys production, Eng does not.
+	qaOnly := &core.ReleasePolicy{DeployerRoles: []core.Role{core.RoleOwner, core.RoleQA}}
+	if !CanDeploy(qaOnly, core.RoleOwner) || !CanDeploy(qaOnly, core.RoleQA) {
+		t.Fatal("owner and qa should be able to deploy")
+	}
+	if CanDeploy(qaOnly, core.RoleEng) || CanDeploy(qaOnly, core.RoleViewer) {
+		t.Fatal("eng and viewer should not deploy under owner+qa policy")
+	}
+	// Default / nil policy: owner & eng deploy, QA cannot.
+	if CanDeploy(nil, core.RoleQA) {
+		t.Fatal("qa should not deploy under nil policy")
+	}
+
+	// Eng submits, QA approves (with self-approval forbidden).
+	qaApprove := &core.ReleasePolicy{
+		DeployerRoles:      []core.Role{core.RoleOwner, core.RoleEng},
+		ApproverRoles:      []core.Role{core.RoleOwner, core.RoleQA},
+		RequiredApprovals:  1,
+		ForbidSelfApproval: true,
+	}
+	dep := &core.Deployment{CreatedBy: "eng1"}
+	if err := CanApprove(qaApprove, core.RoleQA, "qa1", dep); err != nil {
+		t.Fatalf("qa should approve: %v", err)
+	}
+	if err := CanApprove(qaApprove, core.RoleEng, "eng2", dep); err == nil {
+		t.Fatal("eng should not approve under owner+qa approver policy")
+	}
+	if err := CanApprove(qaApprove, core.RoleQA, "eng1", dep); err == nil {
+		t.Fatal("creator should not self-approve")
+	}
+	if err := CanApprove(qaApprove, core.RoleViewer, "v1", dep); err == nil {
+		t.Fatal("viewer should never approve")
+	}
+}

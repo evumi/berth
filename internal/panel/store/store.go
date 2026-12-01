@@ -179,6 +179,8 @@ type SystemStore interface {
 	AccountSecuritySystemStore
 	// Optional TOTP two-factor sign-in (totp.go).
 	TOTPSystemStore
+	// ChatOps user identity links and pairing codes (chat.go).
+	ChatIdentitySystemStore
 	// GitHub Actions builds (remotebuilds.go).
 	GitHubOutboxSystemStore
 	RemoteBuildSystemStore
@@ -400,8 +402,17 @@ type OrgStore interface {
 	RotateInvitation(ctx context.Context, id string, hash []byte, expires time.Time) error
 	FinishInvitation(ctx context.Context, id, status string) error
 	AddMember(ctx context.Context, userID string, role core.Role) error
+	AddMemberWithScope(ctx context.Context, userID string, role core.Role, scope core.AccessScope) error
 	SetMemberRole(ctx context.Context, userID string, role core.Role) error
+	UpdateMember(ctx context.Context, userID string, role core.Role, scope core.AccessScope) error
 	RemoveMember(ctx context.Context, userID string) error
+
+	// Per-project memberships (project_memberships).
+	ProjectMembers(ctx context.Context, projectID string) ([]core.ProjectMembership, []core.User, error)
+	UserProjectMemberships(ctx context.Context, userID string) ([]core.ProjectMembership, error)
+	ProjectMembership(ctx context.Context, projectID, userID string) (*core.ProjectMembership, error)
+	PutProjectMembership(ctx context.Context, pm *core.ProjectMembership) error
+	DeleteProjectMembership(ctx context.Context, projectID, userID string) error
 
 	// CreateProject also creates its production environment.
 	CreateProject(ctx context.Context, p *core.Project) (*core.Environment, error)
@@ -454,6 +465,7 @@ type OrgStore interface {
 
 	// SetVariable inserts or replaces by (environment, service, key).
 	SetVariable(ctx context.Context, v *core.Variable) error
+	Variable(ctx context.Context, id string) (*core.Variable, error)
 	Variables(ctx context.Context, environmentID string) ([]core.Variable, error)
 	DeleteVariable(ctx context.Context, id string) error
 

@@ -1,11 +1,11 @@
 import * as React from 'react'
 import { Invitations } from '@/components/invitations'
 import { createFileRoute } from '@tanstack/react-router'
-import { useMutation, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
-import { Trash2 } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient, useSuspenseQuery } from '@tanstack/react-query'
+import { SlidersHorizontal, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { List, Member, Role } from '@/lib/types'
+import { normalizeRole, type AccessScope, type List, type Member, type ProjectGrant, type ProjectRole, type Role, type StandardRole } from '@/lib/types'
 import { useT } from '@/i18n'
 import { can, toastError, useMe, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
@@ -15,8 +15,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { DataTable, columnHelper } from '@/components/ui/data-table'
-import { NativeSelect } from '@/components/ui/input'
-import { Callout } from '@/components/ui/feedback'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { Checkbox, NativeSelect } from '@/components/ui/input'
+import { Callout, toast } from '@/components/ui/feedback'
 
 export const Route = createFileRoute('/o/$org/members')({
   loader: ({ context, params }) => context.queryClient.ensureQueryData(q.members(params.org)),
@@ -24,7 +25,8 @@ export const Route = createFileRoute('/o/$org/members')({
   component: MembersPage,
 })
 
-const ROLES: Role[] = ['owner', 'member', 'viewer']
+const ROLES: StandardRole[] = ['owner', 'eng', 'qa', 'viewer']
+const PROJECT_ROLES: ProjectRole[] = ['admin', 'eng', 'qa', 'viewer']
 const col = columnHelper<Member>()
 
 function MembersPage() {
@@ -35,17 +37,34 @@ function MembersPage() {
   const isOwner = can(role, 'owner')
   const qc = useQueryClient()
   const { data } = useSuspenseQuery(q.members(org))
+  const projectsQ = useQuery({ ...q.projects(org), enabled: isOwner })
   const [removing, setRemoving] = React.useState<Member | null>(null)
+  const [editingGrants, setEditingGrants] = React.useState<Member | null>(null)
   const key = qk.members(org)
 
-  // Optimistic role change; reverts and explains if the server says no (e.g. last owner).
-  const setRole = useMutation({
-    mutationFn: ({ user, role }: { user: string; role: Role }) => api.updateMember(org, user, role),
-    onMutate: async ({ user, role }) => {
+  // Optimistic role/scope change; reverts and explains if the server says no (e.g. last owner).
+  const patchMember = useMutation({
+    mutationFn: ({ user, role, access_scope, project_grants }: { user: string; role?: Role; access_scope?: AccessScope; project_grants?: ProjectGrant[] }) =>
+      api.updateMember(org, user, { role, access_scope, project_grants }),
+    onMutate: async ({ user, role, access_scope, project_grants }) => {
       await qc.cancelQueries({ queryKey: key })
       const prev = qc.getQueryData<List<Member>>(key)
       qc.setQueryData<List<Member>>(key, (old) =>
-        old ? { ...old, items: old.items.map((m) => (m.user.id === user ? { ...m, role } : m)) } : old,
+        old
+          ? {
+              ...old,
+              items: old.items.map((m) =>
+                m.user.id === user
+                  ? {
+                      ...m,
+                      ...(role ? { role } : {}),
+                      ...(access_scope ? { access_scope } : {}),
+                      ...(project_grants ? { project_grants } : {}),
+                    }
+                  : m,
+              ),
+            }
+          : old,
       )
       return { prev }
     },
@@ -65,7 +84,13 @@ function MembersPage() {
     onSettled: () => setRemoving(null),
   })
 
-  const owners = data.items.filter((m) => m.role === 'owner').length
+  const owners = data.items.filter((m) => normalizeRole(m.role) === 'owner').length
+  const projectNames = React.useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of projectsQ.data?.items ?? []) map.set(p.id, p.name)
+    return map
+  }, [projectsQ.data])
+
   const columns = React.useMemo(
     () => [
       col.display({
@@ -96,17 +121,25 @@ function MembersPage() {
         header: t.members.columns.role,
         cell: (c) => {
           const m = c.row.original
-          const lastOwner = m.role === 'owner' && owners <= 1
-          if (!isOwner) return <Badge tone={m.role === 'owner' ? 'accent' : 'outline'}>{t.roles[m.role]}</Badge>
+          const norm = normalizeRole(m.role)
+          const lastOwner = norm === 'owner' && owners <= 1
+          if (!isOwner) return <Badge tone={norm === 'owner' ? 'accent' : 'outline'}>{t.roles[norm]}</Badge>
           return (
             <NativeSelect
-              value={m.role}
+              value={norm}
               aria-label={t.members.role}
-              title={lastOwner ? t.members.lastOwner : t.roleHints[m.role]}
+              title={lastOwner ? t.members.lastOwner : t.roleHints[norm]}
               disabled={lastOwner}
-              onChange={(e) => setRole.mutate({ user: m.user.id, role: e.target.value as Role })}
+              onChange={(e) => {
+                const nextRole = e.target.value as StandardRole
+                patchMember.mutate({
+                  user: m.user.id,
+                  role: nextRole,
+                  ...(nextRole === 'owner' ? { access_scope: 'all_projects' } : {}),
+                })
+              }}
               inputSize="sm"
-              className="w-[6.5rem] sm:w-32"
+              className="w-32 sm:w-36"
             >
               {ROLES.map((r) => (
                 <option key={r} value={r}>
@@ -118,11 +151,60 @@ function MembersPage() {
         },
       }),
       col.display({
+        id: 'scope',
+        header: t.members.columns.scope,
+        cell: (c) => {
+          const m = c.row.original
+          const norm = normalizeRole(m.role)
+          const scope: AccessScope = norm === 'owner' ? 'all_projects' : (m.access_scope ?? 'all_projects')
+          const grants = m.project_grants ?? []
+          if (!isOwner || norm === 'owner') {
+            return (
+              <Badge tone={scope === 'selected_projects' ? 'outline' : 'neutral'}>
+                {scope === 'selected_projects' ? t.members.selectedProjects : t.members.allProjects}
+              </Badge>
+            )
+          }
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <NativeSelect
+                value={scope}
+                aria-label={t.members.accessScope}
+                inputSize="sm"
+                className="w-36"
+                onChange={(e) => {
+                  const nextScope = e.target.value as AccessScope
+                  if (nextScope === 'selected_projects') {
+                    setEditingGrants({ ...m, access_scope: 'selected_projects' })
+                  } else {
+                    patchMember.mutate({ user: m.user.id, access_scope: 'all_projects' })
+                  }
+                }}
+              >
+                <option value="all_projects">{t.members.allProjects}</option>
+                <option value="selected_projects">{t.members.selectedProjects}</option>
+              </NativeSelect>
+              {scope === 'selected_projects' && (
+                <Button size="sm" variant="ghost" onClick={() => setEditingGrants(m)}>
+                  <SlidersHorizontal />
+                  {grants.length > 0
+                    ? grants
+                        .slice(0, 2)
+                        .map((g) => `${projectNames.get(g.project_id) ?? g.project_id}:${t.roles[g.role]}`)
+                        .join(', ') + (grants.length > 2 ? ` +${grants.length - 2}` : '')
+                    : t.members.projectGrants}
+                </Button>
+              )}
+            </div>
+          )
+        },
+      }),
+      col.display({
         id: 'actions',
         header: '',
         cell: (c) => {
           const m = c.row.original
-          if (!isOwner || (m.role === 'owner' && owners <= 1)) return null
+          if (!isOwner || (normalizeRole(m.role) === 'owner' && owners <= 1)) return null
           return (
             <Button size="icon-sm" variant="danger-ghost" aria-label={t.common.remove} onClick={() => setRemoving(m)}>
               <Trash2 />
@@ -131,21 +213,17 @@ function MembersPage() {
         },
       }),
     ],
-    [t, me.user.id, isOwner, owners, setRole],
+    [t, me.user.id, isOwner, owners, patchMember, projectNames],
   )
 
   return (
     <>
-      <PageHeader
-        title={t.members.title}
-        description={t.members.subtitle}
-
-      />
+      <PageHeader title={t.members.title} description={t.members.subtitle} />
       {!isOwner && <Callout>{t.members.ownerOnly}</Callout>}
       <Card>
         <DataTable columns={columns} data={data.items} getRowId={(m) => m.user.id} meta={{ actions: { className: 'w-0' } }} />
       </Card>
-      <div className="grid gap-2 sm:grid-cols-3 sm:gap-3">
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4 sm:gap-3">
         {ROLES.map((r) => (
           <div key={r} className="py-3">
             <div className="text-sm font-medium text-title">{t.roles[r]}</div>
@@ -154,6 +232,22 @@ function MembersPage() {
         ))}
       </div>
       {isOwner && <Invitations org={org} />}
+      {editingGrants && (
+        <ProjectGrantsDialog
+          org={org}
+          member={editingGrants}
+          onClose={() => setEditingGrants(null)}
+          onSave={async (grants) => {
+            await patchMember.mutateAsync({
+              user: editingGrants.user.id,
+              access_scope: 'selected_projects',
+              project_grants: grants,
+            })
+            toast(t.members.projectMemberSaved)
+            setEditingGrants(null)
+          }}
+        />
+      )}
       <ConfirmDialog
         open={!!removing}
         onOpenChange={(o) => !o && setRemoving(null)}
@@ -165,5 +259,100 @@ function MembersPage() {
         onConfirm={() => removing && remove.mutate(removing)}
       />
     </>
+  )
+}
+
+function ProjectGrantsDialog({
+  org,
+  member,
+  onClose,
+  onSave,
+}: {
+  org: string
+  member: Member
+  onClose: () => void
+  onSave: (grants: ProjectGrant[]) => Promise<void>
+}) {
+  const t = useT()
+  const projects = useQuery(q.projects(org))
+  const defaultRole: ProjectRole = normalizeRole(member.role) === 'qa' ? 'qa' : normalizeRole(member.role) === 'viewer' ? 'viewer' : 'eng'
+  const [selected, setSelected] = React.useState<Record<string, ProjectRole>>(() => {
+    const out: Record<string, ProjectRole> = {}
+    for (const g of member.project_grants ?? []) out[g.project_id] = g.role
+    return out
+  })
+  const [saving, setSaving] = React.useState(false)
+
+  const submit = async () => {
+    setSaving(true)
+    try {
+      const grants: ProjectGrant[] = Object.entries(selected).map(([project_id, role]) => ({ project_id, role }))
+      await onSave(grants)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && !saving && onClose()}>
+      <DialogContent
+        title={`${t.members.projectGrants} · ${member.user.name}`}
+        description={t.members.scopeHint}
+        footer={
+          <>
+            <Button onClick={onClose} disabled={saving}>
+              {t.common.cancel}
+            </Button>
+            <Button variant="primary" loading={saving} onClick={() => void submit()}>
+              {t.common.save}
+            </Button>
+          </>
+        }
+      >
+        <div className="max-h-72 divide-y divide-border-light overflow-auto rounded-lg bg-fill-weak px-3">
+          {(projects.data?.items ?? []).length === 0 ? (
+            <p className="py-3 font-desc text-sm text-description">{t.members.noGrants}</p>
+          ) : (
+            (projects.data?.items ?? []).map((p) => {
+              const role = selected[p.id]
+              const checked = !!role
+              return (
+                <div key={p.id} className="flex min-h-11 items-center justify-between gap-3 py-2">
+                  <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-sm text-title">
+                    <Checkbox
+                      checked={checked}
+                      onChange={(e) =>
+                        setSelected((cur) => {
+                          const next = { ...cur }
+                          if (e.target.checked) next[p.id] = defaultRole
+                          else delete next[p.id]
+                          return next
+                        })
+                      }
+                    />
+                    <span className="truncate font-medium">{p.name}</span>
+                  </label>
+                  {checked && (
+                    <NativeSelect
+                      inputSize="sm"
+                      value={role}
+                      aria-label={t.members.projectRoleLabel}
+                      onChange={(e) => setSelected((cur) => ({ ...cur, [p.id]: e.target.value as ProjectRole }))}
+                      className="w-36"
+                    >
+                      {PROJECT_ROLES.map((r) => (
+                        <option key={r} value={r}>
+                          {t.roles[r]}
+                        </option>
+                      ))}
+                    </NativeSelect>
+                  )}
+                </div>
+              )
+            })
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }

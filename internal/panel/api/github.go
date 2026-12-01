@@ -175,8 +175,8 @@ func (s *server) canConnect(r *http.Request) github.Authorizer {
 		if err != nil {
 			return notFound("org")
 		}
-		if !m.Role.Can(core.RoleMember) {
-			return forbidden("connecting GitHub needs the member role")
+		if !m.Role.Can(core.RoleMember) || core.NormalizeAccessScope(m.AccessScope) != core.ScopeAllProjects {
+			return forbidden("connecting GitHub needs an organization-wide engineer or owner role")
 		}
 		return nil
 	}
@@ -578,12 +578,17 @@ type approveReq struct {
 // approvePreview releases a fork PR preview and deploys it. The optional head_sha pins the
 // commit the member reviewed.
 func (s *server) approvePreview(w http.ResponseWriter, r *http.Request) {
-	if s.d.Previews == nil {
-		s.approveEnvironment(w, r)
+	env, err := s.org(r).Environment(r.Context(), chi.URLParam(r, "env"))
+	if err != nil {
+		s.writeError(w, r, err)
 		return
 	}
-	if _, err := s.org(r).Environment(r.Context(), chi.URLParam(r, "env")); err != nil {
+	if err := s.checkEnvWrite(r, env); err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Previews == nil {
+		s.approveEnvironment(w, r)
 		return
 	}
 	var req approveReq
@@ -598,7 +603,7 @@ func (s *server) approvePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	os := s.org(r)
-	env, err := s.d.Previews.Approve(r.Context(), os.OrgID(), chi.URLParam(r, "env"), s.user(r).ID, req.HeadSHA)
+	env, err = s.d.Previews.Approve(r.Context(), os.OrgID(), chi.URLParam(r, "env"), s.user(r).ID, req.HeadSHA)
 	if err != nil {
 		s.writeError(w, r, githubErr(err))
 		return
@@ -610,7 +615,12 @@ func (s *server) approvePreview(w http.ResponseWriter, r *http.Request) {
 func (s *server) wakePreview(w http.ResponseWriter, r *http.Request) {
 	os := s.org(r)
 	// Load first: an id from another org is "not found" whatever else is configured.
-	if _, err := os.Environment(r.Context(), chi.URLParam(r, "env")); err != nil {
+	env, err := os.Environment(r.Context(), chi.URLParam(r, "env"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkEnvWrite(r, env); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -618,7 +628,7 @@ func (s *server) wakePreview(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, unavailable("previews"))
 		return
 	}
-	env, err := s.d.Previews.Wake(r.Context(), os.OrgID(), chi.URLParam(r, "env"))
+	env, err = s.d.Previews.Wake(r.Context(), os.OrgID(), chi.URLParam(r, "env"))
 	if err != nil {
 		s.writeError(w, r, githubErr(err))
 		return

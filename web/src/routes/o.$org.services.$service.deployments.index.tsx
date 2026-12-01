@@ -4,12 +4,12 @@ import { type InfiniteData, useInfiniteQuery, useQuery, useQueryClient } from '@
 import { Archive, Rocket, SearchX } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk, serviceStatusFor } from '@/lib/queries'
-import type { DeployStatus, Deployment, List } from '@/lib/types'
+import { type DeployStatus, type Deployment, type List } from '@/lib/types'
 import { foldHead } from '@/lib/pages'
 import { useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
 import { isScale } from '@/lib/release'
-import { can, useOrgRole } from '@/components/shell'
+import { canDeployEnv, shouldQueryReleasePolicy, useEffectiveProjectRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ErrorState } from '@/components/common'
 import { envLabel } from '@/components/preview'
@@ -44,7 +44,13 @@ function DeploymentsList() {
   const [showScale, setShowScale] = React.useState(false)
   // Deployments of closed previews stay listed; label them from the full environment list.
   const allEnvs = useQuery(q.environments(org, svc.project_id)).data?.items ?? envs
-  const role = useOrgRole(org)
+  const effRole = useEffectiveProjectRole(org, svc.project_id)
+  const releasePolicyQ = useQuery({
+    ...q.projectReleasePolicy(org, svc.project_id),
+    enabled: shouldQueryReleasePolicy(effRole, 'production', svc.source.type === 'worker'),
+  })
+  const canOperateEnv = (kind?: 'production' | 'preview') =>
+    canDeployEnv(effRole, kind ?? 'production', releasePolicyQ.data?.effective)
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
   const qc = useQueryClient()
@@ -200,7 +206,7 @@ function DeploymentsList() {
                   env={env}
                   isLive={liveIds.has(d.id)}
                   liveId={liveIds.has(d.id) ? d.id : undefined}
-                  canWrite={can(role, 'member')}
+                  canWrite={canOperateEnv(env?.kind)}
                   back={{ ...(envFilter === 'all' ? { all: true as const } : {}), ...(search.status ? { status: search.status } : {}) }}
                 />
               )

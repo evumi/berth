@@ -3,7 +3,7 @@ import {createFileRoute} from '@tanstack/react-router'
 import {api} from '@/lib/api'
 import type {DatabaseRows} from '@/lib/types'
 import {useServiceEnv} from '@/components/service-ctx'
-import {can,useOrgRole,toastError} from '@/components/shell'
+import {can,canEditArchitecture,canQueryDatabase,useEffectiveProjectRole,useOrgRole,toastError} from '@/components/shell'
 import {useT} from '@/i18n'
 import {Button} from '@/components/ui/button'
 import {Card,CardBody} from '@/components/ui/card'
@@ -14,13 +14,16 @@ import {DatabaseImportCard} from '@/components/database-import'
 export const Route=createFileRoute('/o/$org/services/$service/data')({component:DataPage})
 function DataPage(){
  const {org,svc,env}=useServiceEnv(), t=useT()
- const role=useOrgRole(org),allowed=can(role,'member')
+ const orgRole=useOrgRole(org)
+ const effRole=useEffectiveProjectRole(org,svc.project_id)
+ const allowed=canQueryDatabase(effRole,env.kind,false)
+ const canWriteSQL=canQueryDatabase(effRole,env.kind,true)
  if(!allowed)return <Callout>{t.databaseData.denied}</Callout>
  if(svc.source.type!=='database')return <Callout>{t.databaseData.notDatabase}</Callout>
- const view=['postgres','mysql','libsql'].includes(svc.source.database_kind??'')?<DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${role}`} org={org} service={svc} environment={env} owner={can(role,'owner')}/>:<Browser key={`${org}/${svc.id}/${env.id}`} org={org} service={svc.id} env={env.id}/>
- // Dump imports (postgres, mysql, mongodb): the importers the panel and agents implement.
- if(!['postgres','mysql','mongodb'].includes(svc.source.database_kind??''))return view
- return <div className="flex min-w-0 flex-col gap-6">{view}<DatabaseImportCard key={`${org}/${svc.id}/${env.id}`} org={org} service={svc} environment={env} owner={can(role,'owner')}/></div>
+ const view=['postgres','mysql','libsql'].includes(svc.source.database_kind??'')?<DatabaseWorkbench key={`${org}/${svc.id}/${env.id}/${effRole}/${env.kind}`} org={org} service={svc} environment={env} owner={canWriteSQL}/>:<Browser key={`${org}/${svc.id}/${env.id}`} org={org} service={svc.id} env={env.id}/>
+ // Dump imports (postgres, mysql, mongodb): listing requires architecture role; staging/starting requires org owner.
+ if(!['postgres','mysql','mongodb'].includes(svc.source.database_kind??'')||!canEditArchitecture(effRole))return view
+ return <div className="flex min-w-0 flex-col gap-6">{view}<DatabaseImportCard key={`${org}/${svc.id}/${env.id}`} org={org} service={svc} environment={env} owner={can(orgRole,'owner')}/></div>
 }
 type Position={collection?:string;schema?:string;offset?:number;cursor?:string}
 function Browser({org,service,env}:{org:string;service:string;env:string}){

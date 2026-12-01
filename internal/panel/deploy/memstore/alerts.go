@@ -15,6 +15,7 @@ import (
 type alertTables struct {
 	rules     map[string]*store.AlertRule
 	incidents map[string]*store.AlertIncident
+	silences  map[string]*store.AlertSilence
 	monitors  map[string]*store.UptimeMonitor
 	checks    map[string][]store.UptimeCheck // monitor id -> checks, oldest first
 }
@@ -22,7 +23,7 @@ type alertTables struct {
 func (o *orgStore) alertTables() *alertTables {
 	t := &o.s.alerts
 	if t.rules == nil {
-		t.rules, t.incidents = map[string]*store.AlertRule{}, map[string]*store.AlertIncident{}
+		t.rules, t.incidents, t.silences = map[string]*store.AlertRule{}, map[string]*store.AlertIncident{}, map[string]*store.AlertSilence{}
 		t.monitors, t.checks = map[string]*store.UptimeMonitor{}, map[string][]store.UptimeCheck{}
 	}
 	return t

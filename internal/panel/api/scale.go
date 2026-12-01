@@ -36,8 +36,8 @@ func validateAutoscale(s *core.Service) error {
 	if a.Max < a.Min || a.Max > core.MaxReplicas {
 		return invalid("autoscale.max", "max must be between min and 20")
 	}
-	if a.CPUPercent == 0 && a.MemoryPercent == 0 && a.QPSPerReplica == 0 {
-		return invalid("autoscale", "set at least one target: cpu_percent, memory_percent or qps_per_replica")
+	if a.CPUPercent == 0 && a.MemoryPercent == 0 && a.QPSPerReplica == 0 && a.P95LatencyMS == 0 && a.InFlightPerReplica == 0 {
+		return invalid("autoscale", "set at least one target: cpu_percent, memory_percent, qps_per_replica, p95_latency_ms or in_flight_per_replica")
 	}
 	if a.CPUPercent != 0 {
 		if a.CPUPercent < 10 || a.CPUPercent > 95 {
@@ -61,6 +61,22 @@ func validateAutoscale(s *core.Service) error {
 		}
 		if s.Kind == core.ServiceBackground || s.Port == 0 {
 			return invalid("autoscale.qps_per_replica", "a request rate target needs a service that serves HTTP through the ingress")
+		}
+	}
+	if a.P95LatencyMS != 0 {
+		if a.P95LatencyMS < 10 || a.P95LatencyMS > 60000 {
+			return invalid("autoscale.p95_latency_ms", "p95_latency_ms must be between 10 and 60000")
+		}
+		if s.Kind == core.ServiceBackground || s.Port == 0 {
+			return invalid("autoscale.p95_latency_ms", "a latency target needs a service that serves HTTP through the ingress")
+		}
+	}
+	if a.InFlightPerReplica != 0 {
+		if a.InFlightPerReplica < 1 || a.InFlightPerReplica > 10000 {
+			return invalid("autoscale.in_flight_per_replica", "in_flight_per_replica must be between 1 and 10000")
+		}
+		if s.Kind == core.ServiceBackground || s.Port == 0 {
+			return invalid("autoscale.in_flight_per_replica", "an in-flight concurrency target needs a service that serves HTTP through the ingress")
 		}
 	}
 	s.Replicas = a.Clamp(s.Replicas)

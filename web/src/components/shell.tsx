@@ -65,7 +65,21 @@ import {
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Me, Role } from '@/lib/types'
+import { normalizeRole, type Me, type OrgMembership, type ProjectRole, type Role } from '@/lib/types'
+import {
+  can,
+  canAdminProject,
+  canCancelDeployment,
+  canDeployEnv,
+  canDeployProduction,
+  canEditArchitecture,
+  canManageAnyMonitorsOrSilences,
+  canManageMonitorsOrSilences,
+  canQueryDatabase,
+  canWriteEnv,
+  effectiveProjectRoleFor,
+  shouldQueryReleasePolicy,
+} from '@/lib/rbac'
 import { capabilityTabs, type CapabilityTab } from '@/lib/capabilities'
 import { cn } from '@/lib/utils'
 import { commandKeyHint, isCommandShortcut, otherOverlayOpen } from '@/lib/keys'
@@ -102,14 +116,32 @@ export function useMe(): Me {
   return data
 }
 
-export function useOrgRole(org: string): Role {
+export function useOrgMembership(org: string): OrgMembership | undefined {
   const me = useMe()
-  return me.orgs.find((m) => m.org.id === org)?.role ?? 'viewer'
+  return me.orgs.find((m) => m.org.id === org)
 }
 
-export function can(role: Role, level: Role) {
-  const rank = { viewer: 1, member: 2, owner: 3 }
-  return rank[role] >= rank[level]
+export function useOrgRole(org: string): Role {
+  return normalizeRole(useOrgMembership(org)?.role)
+}
+
+export function useEffectiveProjectRole(org: string, project: string): Role | ProjectRole {
+  return effectiveProjectRoleFor(useOrgMembership(org), project)
+}
+
+export {
+  can,
+  canAdminProject,
+  canCancelDeployment,
+  canDeployEnv,
+  canDeployProduction,
+  canEditArchitecture,
+  canManageAnyMonitorsOrSilences,
+  canManageMonitorsOrSilences,
+  canQueryDatabase,
+  canWriteEnv,
+  effectiveProjectRoleFor,
+  shouldQueryReleasePolicy,
 }
 
 /** Pages use the available width up to 1600 px; reading sections may constrain further. */
@@ -711,6 +743,7 @@ function SettingsNavGroup({ label, active, children }: { label: string; active: 
 
 const PROJECT_SETTINGS_SECTIONS = [
   { path: '', key: 'general', icon: SlidersHorizontal },
+  { path: '/members', key: 'members', icon: Users },
   { path: '/https', key: 'https', icon: Globe },
   { path: '/previews', key: 'previews', icon: GitPullRequest },
   { path: '/config', key: 'config', icon: Braces },
@@ -833,9 +866,9 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const t = useT()
   const w = useWorkerText()
   const me = useMe()
-  const role = useOrgRole(org)
   const serviceQuery = useQuery(q.service(org, service))
   const svc = serviceQuery.data
+  const effRole = useEffectiveProjectRole(org, svc?.project_id ?? '')
   const path = useRouterState({ select: (s) => s.location.pathname })
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
@@ -852,6 +885,12 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const otelActive = svc ? serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled) : false
   const hasVolumes = (svc?.volumes?.length ?? 0) > 0 && !svc?.owner_service_id
   const isBackupable = !!isDb || hasVolumes
+  const tabAllowed = React.useCallback((tab: (typeof ALL_TABS)[number]) => {
+    if (!('member' in tab)) return true
+    if (tab.key === 'data') return canQueryDatabase(effRole, 'production', false)
+    if (tab.key === 'terminal') return canEditArchitecture(effRole) || normalizeRole(effRole) === 'qa'
+    return canEditArchitecture(effRole)
+  }, [effRole])
   // Warm sibling service tab JS chunks during idle time so switching tabs on high-RTT links
   // never stalls waiting for uncached route modules (child tabs have no blocking loaders).
   React.useEffect(() => {
@@ -861,7 +900,7 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
       (isDb ? !('app' in tab) : !('db' in tab)) &&
       (!('backupable' in tab) || isBackupable) &&
       (!('worker' in tab) || isWorker) &&
-      (!('member' in tab) || can(role, 'member')) &&
+      tabAllowed(tab) &&
       (tab.key !== 'analytics' || analyticsTracked) &&
       (tab.key !== 'otel' || otelActive),
     )
@@ -879,12 +918,12 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
     }
     const id = window.setTimeout(run, 600)
     return () => window.clearTimeout(id)
-  }, [svc?.id, org, service, isDb, isBackupable, isWorker, role, analyticsTracked, otelActive, router])
+  }, [svc?.id, org, service, isDb, isBackupable, isWorker, tabAllowed, analyticsTracked, otelActive, router])
   if (serviceQuery.isError) return <div role="alert" className="flex min-w-0 flex-col gap-2 px-2 py-3"><p className="scope-label break-words text-xs text-description">{errorText(t, serviceQuery.error)}</p><Button size="sm" variant="ghost" onClick={() => serviceQuery.refetch()} aria-label={t.common.retry}><RefreshCw className="size-4 shrink-0" /><span className="scope-label">{t.common.retry}</span></Button></div>
   if (!svc) return <div aria-busy="true" className="space-y-3 px-3 py-2">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-5 w-full" />)}</div>
   return (
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
-      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('backupable' in tab) || isBackupable) && (!('worker' in tab) || isWorker) && (!('member' in tab) || can(role, 'member')) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
+      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('backupable' in tab) || isBackupable) && (!('worker' in tab) || isWorker) && tabAllowed(tab) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
         const Icon = TAB_ICONS[tab.key]
         if (tab.key === 'functions') {
           const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`

@@ -7,11 +7,11 @@ import { Check, ShieldCheck, X } from 'lucide-react'
 import { ApiError, api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import { isFrozenError } from '@/lib/release'
-import type { Deployment, FrozenState } from '@/lib/types'
+import type { Deployment, FrozenState, ReleasePolicy } from '@/lib/types'
 import { shortId } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
-import { can, useMe, useOrgRole } from '@/components/shell'
+import { can, canDeployProduction, useEffectiveProjectRole, useMe, useOrgRole } from '@/components/shell'
 import { CopyButton, Dot } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -26,6 +26,9 @@ export function releaseToast(t: ReturnType<typeof useT>, e: unknown) {
 
 export interface ReleaseGate {
   frozen: FrozenState | null
+  effectivePolicy: ReleasePolicy | null
+  /** Whether the caller's effective project role may release to production under the policy. */
+  canDeploy: boolean
   owner: boolean
   /** The server's message after it refused a release for a freeze. */
   refused: string | null
@@ -42,19 +45,23 @@ export interface ReleaseGate {
 }
 
 /**
- * Freeze state of a project's production releases. `enabled` is false for previews (the policy
- * governs production only). Owners get a required override reason as soon as a freeze is open or
- * the server refused for one.
+ * Freeze state and deployer capability of a project's production releases. `enabled` is false for
+ * previews (the policy governs production only). Owners get a required override reason as soon as
+ * a freeze is open or the server refused for one.
  */
 export function useReleaseGate(org: string, project: string, enabled: boolean): ReleaseGate {
   const owner = can(useOrgRole(org), 'owner')
+  const effRole = useEffectiveProjectRole(org, project)
   const policy = useQuery({ ...q.projectReleasePolicy(org, project), enabled })
+  const effectivePolicy = enabled ? (policy.data?.effective ?? null) : null
   const frozen = enabled ? (policy.data?.frozen ?? null) : null
   const [reason, setReason] = React.useState('')
   const [refused, setRefused] = React.useState<string | null>(null)
   const needOverride = owner && (!!frozen || refused !== null)
   return {
     frozen,
+    effectivePolicy,
+    canDeploy: canDeployProduction(effRole, effectivePolicy),
     owner,
     refused,
     reason,
@@ -106,7 +113,7 @@ export function ReleaseNotice({ gate }: { gate: ReleaseGate }) {
 }
 
 /** The approvals of a deployment that waits for them: progress, who decided, approve / reject. */
-export function ApprovalsPanel({ org, dep }: { org: string; dep: Deployment }) {
+export function ApprovalsPanel({ org, dep, hideTitle = false }: { org: string; dep: Deployment; hideTitle?: boolean }) {
   const t = useT()
   const r = useReleaseText()
   const lang = useLang()
@@ -140,14 +147,16 @@ export function ApprovalsPanel({ org, dep }: { org: string; dep: Deployment }) {
   const frozen = policy.data?.frozen
   const waitsForFreeze = !!v && !!frozen && v.approved >= v.required
   return (
-    <Card className="flex flex-col gap-4 p-4 sm:p-5" data-testid="approvals-panel">
+    <Card className={hideTitle ? 'flex flex-col gap-4' : 'flex flex-col gap-4 p-4 sm:p-5'} data-testid="approvals-panel">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="flex items-center gap-2 text-lg font-medium text-title">
-            <ShieldCheck className="size-4 text-description" />
-            {r.approvals.title}
-          </h3>
-          <p className="mt-1 font-desc text-sm text-description">
+          {!hideTitle && (
+            <h3 className="flex items-center gap-2 text-lg font-medium text-title">
+              <ShieldCheck className="size-4 text-description" />
+              {r.approvals.title}
+            </h3>
+          )}
+          <p className={hideTitle ? 'font-desc text-sm text-description' : 'mt-1 font-desc text-sm text-description'}>
             {r.approvals.hint}
             {dep.awaiting_since ? ` ${r.approvals.since(relTime(lang, dep.awaiting_since))}` : ''}
           </p>

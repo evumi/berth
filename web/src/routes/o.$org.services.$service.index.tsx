@@ -27,7 +27,7 @@ import { statusKey } from '@/lib/release'
 import { cn, shortId, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
-import { can, useMe, useOrgRole } from '@/components/shell'
+import { canDeployEnv, shouldQueryReleasePolicy, useEffectiveProjectRole, useMe } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, DeployStatusBadge, Dot, Mono, Segmented, statusTone } from '@/components/common'
 import { SourceLine } from '@/components/source'
@@ -89,7 +89,13 @@ function OverviewTab() {
   const t = useT()
   const w = useWorkerText()
   const { org, svc, env, envs } = useServiceEnv()
-  const role = useOrgRole(org)
+  const effRole = useEffectiveProjectRole(org, svc.project_id)
+  const releasePolicyQ = useQuery({
+    ...q.projectReleasePolicy(org, svc.project_id),
+    enabled: shouldQueryReleasePolicy(effRole, 'production', svc.source.type === 'worker'),
+  })
+  const canOperateEnv = (kind?: 'production' | 'preview') =>
+    canDeployEnv(effRole, kind ?? 'production', releasePolicyQ.data?.effective)
   const deps = useQuery(q.deployments(org, svc.id, env.id))
   const items = deps.data?.items ?? []
   // What is running now, else the newest. A release held for approval is not running: it only
@@ -125,7 +131,7 @@ function OverviewTab() {
               org={org}
               dep={current}
               isCurrentLive={current.id === liveId}
-              canWrite={can(role, 'member')}
+              canWrite={canOperateEnv(env.kind)}
               skipBuild={svc.source.type !== 'git'}
             />
           ) : (
@@ -158,18 +164,21 @@ function OverviewTab() {
                   <TableSkeleton rows={3} />
                 ) : (
                   <ul className="divide-y divide-border-light">
-                    {recent.map((d) => (
-                      <DeploymentRow
-                        key={d.id}
-                        org={org}
-                        dep={d}
-                        svc={svc}
-                        env={envs.find((e) => e.id === d.environment_id) ?? env}
-                        isLive={d.id === liveId}
-                        liveId={liveId}
-                        canWrite={can(role, 'member')}
-                      />
-                    ))}
+                    {recent.map((d) => {
+                      const rowEnv = envs.find((e) => e.id === d.environment_id) ?? env
+                      return (
+                        <DeploymentRow
+                          key={d.id}
+                          org={org}
+                          dep={d}
+                          svc={svc}
+                          env={rowEnv}
+                          isLive={d.id === liveId}
+                          liveId={liveId}
+                          canWrite={canOperateEnv(rowEnv.kind)}
+                        />
+                      )
+                    })}
                   </ul>
                 )}
               </Card>

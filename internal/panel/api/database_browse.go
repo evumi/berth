@@ -37,6 +37,10 @@ func (s *server) browseDatabase(w http.ResponseWriter, r *http.Request) {
 // runDatabaseBrowse browses the running instance of svc in env. os must be the store that owns svc.
 func (s *server) runDatabaseBrowse(ctx context.Context, w http.ResponseWriter, r *http.Request, os store.OrgStore, svc *core.Service, env *core.Environment) {
 	var err error
+	if err = s.checkDatabaseQuery(r, env, false); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if env.Status.RemovesData() {
 		s.writeError(w, r, invalid("environment", "environment has no running data"))
 		return

@@ -73,6 +73,10 @@ func (s *server) createShareLink(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkEnvWrite(r, env); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	var req createShareReq
 	if err := decodeOptional(w, r, &req, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
@@ -190,6 +194,15 @@ func (s *server) revokeShareLink(w http.ResponseWriter, r *http.Request) {
 	os := s.org(r)
 	l, err := os.ShareLink(ctx, chi.URLParam(r, "share"))
 	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	env, err := os.Environment(ctx, l.EnvironmentID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkEnvWrite(r, env); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

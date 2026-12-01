@@ -38,6 +38,16 @@ const zh = {
   twoFactor: '两步验证', resetTwoFactor: '重置两步验证',
   resetTwoFactorHint: '关闭这个用户的两步验证并删除他们的恢复码，之后只需密码就能登录。适用于用户丢失了手机和恢复码。用户会收到邮件通知，并可以重新开启。',
   resetTwoFactorDone: (name: string) => `已关闭 ${name} 的两步验证`,
+  chatTitle: '绑定的聊天账号',
+  chatHint: '将 Telegram、Slack 或飞书账号显式绑定到你的 Berth 账号，以便在聊天卡片中直接批准或拒绝生产发布（不会通过姓名或邮箱猜测身份）。',
+  chatEmpty: '还没有绑定任何聊天账号。',
+  chatLink: '绑定账号',
+  chatUnlink: '解绑',
+  chatUnlinked: '已解绑聊天账号',
+  chatCodeTitle: '一次性配对码已生成',
+  chatCodeHint: '请在 10 分钟内将下面的配对码发送给团队配置的机器人（Telegram 私聊/群内消息、Slack 或飞书机器人），完成身份绑定：',
+  chatCopyCode: '复制配对码',
+  chatProviders: { telegram: 'Telegram', slack: 'Slack', feishu: '飞书 / Lark' } as Record<string, string>,
 }
 const en: typeof zh = {
   waf: 'Firewall', system: 'System settings', adminOnly: 'Only platform administrators can manage system settings.',
@@ -75,5 +85,15 @@ const en: typeof zh = {
   twoFactor: 'Two-factor', resetTwoFactor: 'Reset two-factor',
   resetTwoFactorHint: 'Turns off this user’s two-factor authentication and deletes their recovery codes, so the password alone signs them in. Use it when they lost their phone and recovery codes. They are told by email and can turn it on again.',
   resetTwoFactorDone: (name: string) => `Two-factor turned off for ${name}`,
+  chatTitle: 'Linked chat accounts',
+  chatHint: 'Explicitly bind your Telegram, Slack, or Feishu user ID to approve or reject production releases directly from interactive chat cards (Berth never guesses identity by display name or email).',
+  chatEmpty: 'No chat accounts linked yet.',
+  chatLink: 'Link account',
+  chatUnlink: 'Unlink',
+  chatUnlinked: 'Chat account unlinked',
+  chatCodeTitle: 'One-time pairing code',
+  chatCodeHint: 'Send this code to your team bot in Telegram, Slack, or Feishu within 10 minutes to bind your chat user ID:',
+  chatCopyCode: 'Copy code',
+  chatProviders: { telegram: 'Telegram', slack: 'Slack', feishu: 'Feishu / Lark' },
 }
 export function useAccountText() { return useLang() === 'zh' ? zh : en }

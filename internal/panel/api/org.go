@@ -160,40 +160,87 @@ func orgChanges(old *core.Org, u store.OrgUpdate) map[string]fieldChange {
 }
 
 type memberView struct {
-	User core.User `json:"user"`
-	Role core.Role `json:"role"`
+	User          core.User          `json:"user"`
+	Role          core.Role          `json:"role"`
+	AccessScope   core.AccessScope   `json:"access_scope"`
+	ProjectGrants []core.ProjectGrant `json:"project_grants,omitempty"`
 }
 
 func (s *server) listMembers(w http.ResponseWriter, r *http.Request) {
-	ms, us, err := s.org(r).Members(r.Context())
+	ctx := r.Context()
+	os := s.org(r)
+	ms, us, err := os.Members(ctx)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	out := make([]memberView, len(ms))
 	for i := range ms {
-		out[i] = memberView{User: us[i], Role: ms[i].Role}
+		var grants []core.ProjectGrant
+		if pms, err := os.UserProjectMemberships(ctx, ms[i].UserID); err == nil && len(pms) > 0 {
+			grants = make([]core.ProjectGrant, len(pms))
+			for j, pm := range pms {
+				grants[j] = core.ProjectGrant{ProjectID: pm.ProjectID, Role: pm.Role}
+			}
+		}
+		out[i] = memberView{User: us[i], Role: ms[i].Role, AccessScope: core.NormalizeAccessScope(ms[i].AccessScope), ProjectGrants: grants}
 	}
 	writeJSON(w, http.StatusOK, items(out))
 }
 
 type memberReq struct {
-	Email string    `json:"email"`
-	Role  core.Role `json:"role"`
+	Email         string              `json:"email"`
+	Role          core.Role           `json:"role"`
+	AccessScope   core.AccessScope    `json:"access_scope"`
+	ProjectGrants []core.ProjectGrant `json:"project_grants"`
 }
 
-func validRole(role core.Role) error {
-	switch role {
-	case core.RoleOwner, core.RoleMember, core.RoleViewer:
-		return nil
+func validRole(role core.Role) (core.Role, error) {
+	nr := core.NormalizeRole(role)
+	if core.ValidOrgRole(nr) {
+		return nr, nil
 	}
-	return invalid("role", "role must be owner, member or viewer")
+	return "", invalid("role", "role must be owner, eng, qa or viewer")
+}
+
+func validScopeAndGrants(role core.Role, scope core.AccessScope, grants []core.ProjectGrant) (core.AccessScope, []core.ProjectGrant, error) {
+	if scope == "" {
+		scope = core.ScopeAllProjects
+	}
+	if !core.ValidAccessScope(scope) {
+		return "", nil, invalid("access_scope", "access_scope must be all_projects or selected_projects")
+	}
+	if role == core.RoleOwner && scope != core.ScopeAllProjects {
+		return "", nil, invalid("access_scope", "owners must have all_projects access_scope")
+	}
+	if len(grants) == 0 {
+		return scope, nil, nil
+	}
+	seen := map[string]bool{}
+	out := make([]core.ProjectGrant, 0, len(grants))
+	for i, g := range grants {
+		pid := strings.TrimSpace(g.ProjectID)
+		if pid == "" {
+			return "", nil, invalid("project_grants["+itoa(i)+"].project_id", "project_id is required")
+		}
+		if seen[pid] {
+			return "", nil, invalid("project_grants["+itoa(i)+"].project_id", "duplicate project_id")
+		}
+		seen[pid] = true
+		pr, err := validProjectRole(g.Role)
+		if err != nil {
+			return "", nil, invalid("project_grants["+itoa(i)+"].role", "project role must be admin, eng, qa or viewer")
+		}
+		out = append(out, core.ProjectGrant{ProjectID: pid, Role: pr})
+	}
+	return scope, out, nil
 }
 
 func (s *server) addMember(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAccountAdmin(w, r) {
 		return
 	}
+	ctx := r.Context()
 	os := s.org(r)
 	var req memberReq
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
@@ -201,14 +248,20 @@ func (s *server) addMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email, err := validEmail("email", req.Email)
+	var role core.Role
+	var scope core.AccessScope
+	var grants []core.ProjectGrant
 	if err == nil {
-		err = validRole(req.Role)
+		role, err = validRole(req.Role)
+	}
+	if err == nil {
+		scope, grants, err = validScopeAndGrants(role, req.AccessScope, req.ProjectGrants)
 	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	u, err := s.d.Store.System().UserByEmail(r.Context(), email)
+	u, err := s.d.Store.System().UserByEmail(ctx, email)
 	if errors.Is(err, core.ErrNotFound) {
 		s.writeError(w, r, notFound("user"))
 		return
@@ -217,46 +270,94 @@ func (s *server) addMember(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := os.AddMember(r.Context(), u.ID, req.Role); err != nil {
+	now := s.now()
+	actor := s.user(r).ID
+	err = s.d.Store.Tx(ctx, func(st store.Store) error {
+		tos := st.Org(os.OrgID())
+		if err := tos.AddMemberWithScope(ctx, u.ID, role, scope); err != nil {
+			return err
+		}
+		for _, g := range grants {
+			pm := &core.ProjectMembership{
+				OrgID:     os.OrgID(),
+				ProjectID: g.ProjectID,
+				UserID:    u.ID,
+				Role:      g.Role,
+				CreatedBy: actor,
+				CreatedAt: now,
+				UpdatedAt: now,
+			}
+			if err := tos.PutProjectMembership(ctx, pm); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		if errors.Is(err, core.ErrConflict) {
 			err = conflict("user is already a member")
 		}
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "member.add", "user:"+u.ID, map[string]any{"role": req.Role})
-	writeJSON(w, http.StatusCreated, memberView{User: *u, Role: req.Role})
+	s.audit(r, os, "member.add", "user:"+u.ID, map[string]any{"role": role, "access_scope": scope, "project_grants": len(grants)})
+	writeJSON(w, http.StatusCreated, memberView{User: *u, Role: role, AccessScope: scope, ProjectGrants: grants})
 }
 
 func (s *server) patchMember(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	os := s.org(r)
 	userID := chi.URLParam(r, "user")
 	var req struct {
-		Role core.Role `json:"role"`
+		Role        core.Role        `json:"role"`
+		AccessScope core.AccessScope `json:"access_scope"`
 	}
 	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := validRole(req.Role); err != nil {
+	cur, err := s.d.Store.System().Membership(ctx, os.OrgID(), userID)
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := os.SetMemberRole(r.Context(), userID, req.Role); err != nil {
+	role := cur.Role
+	if req.Role != "" {
+		role, err = validRole(req.Role)
+		if err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+	}
+	scope := core.NormalizeAccessScope(cur.AccessScope)
+	if req.AccessScope != "" {
+		if !core.ValidAccessScope(req.AccessScope) {
+			s.writeError(w, r, invalid("access_scope", "access_scope must be all_projects or selected_projects"))
+			return
+		}
+		scope = req.AccessScope
+	} else if role == core.RoleOwner {
+		scope = core.ScopeAllProjects
+	}
+	if role == core.RoleOwner && scope != core.ScopeAllProjects {
+		s.writeError(w, r, invalid("access_scope", "owners must have all_projects access_scope"))
+		return
+	}
+	if err := os.UpdateMember(ctx, userID, role, scope); err != nil {
 		if errors.Is(err, core.ErrConflict) {
 			err = conflict("the last owner cannot be demoted")
 		}
 		s.writeError(w, r, err)
 		return
 	}
-	s.termReg.recheck(os.OrgID(), userID) // a demoted member's terminals end now
-	s.audit(r, os, "member.role", "user:"+userID, map[string]any{"role": req.Role})
-	u, err := s.d.Store.System().UserByID(r.Context(), userID)
+	s.termReg.recheck(os.OrgID(), userID) // a demoted/re-scoped member's terminals end now
+	s.audit(r, os, "member.role", "user:"+userID, map[string]any{"role": role, "access_scope": scope})
+	u, err := s.d.Store.System().UserByID(ctx, userID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, memberView{User: *u, Role: req.Role})
+	writeJSON(w, http.StatusOK, memberView{User: *u, Role: role, AccessScope: scope})
 }
 
 func (s *server) deleteMember(w http.ResponseWriter, r *http.Request) {

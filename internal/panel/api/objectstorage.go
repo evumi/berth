@@ -49,41 +49,41 @@ type ObjectStorage interface {
 }
 
 func (s *server) storageRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
+	arch := s.requireArch
 	base := "/projects/{project}/storage"
 	r.Get(base, s.getStorage)
-	r.With(member).Put(base, s.putStorage)
-	r.With(member).Post(base+"/buckets", s.createStorageBucket)
-	r.With(member).Patch(base+"/buckets/{bucket}", s.patchStorageBucket)
+	r.With(arch).Put(base, s.putStorage)
+	r.With(arch).Post(base+"/buckets", s.createStorageBucket)
+	r.With(arch).Patch(base+"/buckets/{bucket}", s.patchStorageBucket)
 	// CDN: the cache setting of a public bucket's download domains, and the purge of what the
 	// ingress nodes cached for them (docs/EDGE-CACHE.md "Storage hosts").
 	r.Get(base+"/buckets/{bucket}/cache", s.getStorageBucketCache)
-	r.With(member).Put(base+"/buckets/{bucket}/cache", s.putStorageBucketCache)
-	r.With(member).Post(base+"/buckets/{bucket}/cache/purge", s.purgeStorageBucketCache)
+	r.With(arch).Put(base+"/buckets/{bucket}/cache", s.putStorageBucketCache)
+	r.With(arch).Post(base+"/buckets/{bucket}/cache/purge", s.purgeStorageBucketCache)
 	r.Get(base+"/buckets/{bucket}/objects", s.listStorageObjects)
-	r.With(member).Put(base+"/buckets/{bucket}/objects/content", s.uploadStorageObject)
-	r.With(member).Get(base+"/buckets/{bucket}/objects/content", s.downloadStorageObject)
+	r.With(arch).Put(base+"/buckets/{bucket}/objects/content", s.uploadStorageObject)
+	r.With(arch).Get(base+"/buckets/{bucket}/objects/content", s.downloadStorageObject)
 	// A signed URL grants data access outside the panel session; viewers cannot mint one.
-	r.With(member).Post(base+"/buckets/{bucket}/presign", s.presignStorageObject)
-	r.With(member).Post(base+"/buckets/{bucket}/objects/delete", s.deleteStorageObjects)
-	r.With(member).Post(base+"/bindings", s.bindStorage)
-	r.With(member).Delete(base+"/bindings/{binding}", s.unbindStorage)
-	r.With(member).Post(base+"/replicas", s.addStorageReplica)
-	r.With(member).Post(base+"/replicas/{replica}/sync", s.syncStorageReplica)
-	r.With(member).Delete(base+"/replicas/{replica}", s.removeStorageReplica)
+	r.With(arch).Post(base+"/buckets/{bucket}/presign", s.presignStorageObject)
+	r.With(arch).Post(base+"/buckets/{bucket}/objects/delete", s.deleteStorageObjects)
+	r.With(arch).Post(base+"/bindings", s.bindStorage)
+	r.With(arch).Delete(base+"/bindings/{binding}", s.unbindStorage)
+	r.With(arch).Post(base+"/replicas", s.addStorageReplica)
+	r.With(arch).Post(base+"/replicas/{replica}/sync", s.syncStorageReplica)
+	r.With(arch).Delete(base+"/replicas/{replica}", s.removeStorageReplica)
 	r.Get(base+"/domains", s.listStorageDomains)
-	r.With(member).Post(base+"/domains", s.createStorageDomain)
-	r.With(member).Delete(base+"/domains/{domain}", s.deleteStorageDomain)
-	r.With(member).Post(base+"/domains/{domain}/dns-check", s.checkStorageDomainDNS)
-	r.With(member).Put(base+"/endpoint", s.setStorageEndpoint)
+	r.With(arch).Post(base+"/domains", s.createStorageDomain)
+	r.With(arch).Delete(base+"/domains/{domain}", s.deleteStorageDomain)
+	r.With(arch).Post(base+"/domains/{domain}/dns-check", s.checkStorageDomainDNS)
+	r.With(arch).Put(base+"/endpoint", s.setStorageEndpoint)
 	// Standbys add services on other nodes and restart the primary: owners decide.
 	r.With(s.mw.RequireRole(core.RoleOwner)).Put(base+"/standbys", s.putStorageStandbys)
 	// A storage cluster (docs/proposals/multi-node-object-storage.md): members and operations are
 	// project work like the rest of storage, so members decide. Every call is audited without keys.
-	r.With(member).Put(base+"/cluster", s.putStorageCluster)
-	r.With(member).Post(base+"/cluster/members/{member}/remove", s.removeStorageClusterMember)
-	r.With(member).Post(base+"/cluster/members/{member}/replace", s.replaceStorageClusterMember)
-	r.With(member).Post(base+"/cluster/repair", s.repairStorageCluster)
+	r.With(arch).Put(base+"/cluster", s.putStorageCluster)
+	r.With(arch).Post(base+"/cluster/members/{member}/remove", s.removeStorageClusterMember)
+	r.With(arch).Post(base+"/cluster/members/{member}/replace", s.replaceStorageClusterMember)
+	r.With(arch).Post(base+"/cluster/repair", s.repairStorageCluster)
 	// Moving single-node storage into a cluster restarts the bound applications and ends their
 	// signed URLs, and the archive it leaves holds the old data: owners decide.
 	owner := s.mw.RequireRole(core.RoleOwner)

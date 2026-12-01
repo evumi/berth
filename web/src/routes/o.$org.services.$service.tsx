@@ -7,7 +7,7 @@ import { q, qk, serviceStatusFor } from '@/lib/queries'
 import { envStatusKey } from '@/lib/release'
 import { useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
-import { PageSkeleton, can, useOrgRole } from '@/components/shell'
+import { PageSkeleton, canDeployEnv, canEditArchitecture, canWriteEnv, shouldQueryReleasePolicy, useEffectiveProjectRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { parseStatusGroup } from '@/components/deployment'
 import { ConfirmDialog } from '@/components/confirm'
@@ -62,8 +62,8 @@ function ServiceLayout() {
   const envSearch = search.env ? { env: search.env } : {}
   const navigate = useNavigate()
   const qc = useQueryClient()
-  const role = useOrgRole(org)
   const { data: svc } = useSuspenseQuery(q.service(org, service))
+  const effRole = useEffectiveProjectRole(org, svc.project_id)
   const { data: project } = useSuspenseQuery(q.project(org, svc.project_id))
   const { env, envs } = useServiceEnv()
   const { data: list } = useQuery(q.services(org, svc.project_id))
@@ -81,7 +81,9 @@ function ServiceLayout() {
   const production = useQuery({ queryKey: qk.production(org, svc.id), queryFn: () => api.production(org, svc.id), enabled: svc.source.type === 'git' && env.kind === 'production', refetchInterval: 30_000 })
   const pendingSHA = env.kind === 'production' ? production.data?.pending_sha : undefined
   // The release policy governs production only; an owner may release past a freeze with a reason.
-  const gate = useReleaseGate(org, svc.project_id, env.kind === 'production' && !isWorker && can(role, 'member'))
+  const canArch = canEditArchitecture(effRole)
+  const gate = useReleaseGate(org, svc.project_id, shouldQueryReleasePolicy(effRole, env.kind, isWorker))
+  const canDeploy = canDeployEnv(effRole, env.kind, gate.effectivePolicy)
   const [overrideOpen, setOverrideOpen] = useState(false)
   const deploy = useMutation({
     mutationFn: (override?: string) => api.deploy(org, svc.id, { environment_id: env.id, mode: 'rebuild', ...(pendingSHA ? { ref: pendingSHA } : {}), ...(override ? { override_reason: override } : {}) }),
@@ -187,9 +189,9 @@ function ServiceLayout() {
                   {w.openWorkspace}
                 </Link>
               </Button>
-            ) : can(role, 'member') && svc.paused ? (
+            ) : canArch && svc.paused ? (
               <ResumeServiceButton org={org} svc={svc} />
-            ) : can(role, 'member') && (
+            ) : canDeploy && !svc.paused && (
               <Button variant="primary" loading={deploy.isPending && !overrideOpen} onClick={() => (gate.owner && gate.frozen ? setOverrideOpen(true) : deploy.mutate(undefined))} disabled={env.status === 'pending_approval'}>
                 {!deploy.isPending && <Rocket />}
                 {pendingSHA ? `${t.remoteBuild.pending} ${pendingSHA.slice(0, 7)}` : svc.source.type === 'git' && st?.status ? t.remoteBuild.rebuild : t.service.deploy}
@@ -203,7 +205,7 @@ function ServiceLayout() {
           org={org}
           project={svc.project_id}
           env={env}
-          canWrite={can(role, 'member')}
+          canWrite={canWriteEnv(effRole, 'preview')}
           prUrl={pullRequestUrl(list?.items ?? [svc], env.pr_number)}
           idleHours={project.preview_idle_hours}
           services={list?.items}

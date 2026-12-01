@@ -40,6 +40,9 @@ type Store struct {
 	sessions         map[string]sessionRow
 	orgs             map[string]*core.Org
 	members          map[string]map[string]core.Membership // org -> user -> m
+	projectMembers   map[[3]string]core.ProjectMembership  // org, project, user
+	chatIdentities   map[string]*store.ChatIdentity
+	chatPairings     map[string]*store.ChatIdentityPairing
 	orgKeys          map[string]*core.OrgKey
 	joinTokens       map[string]*core.JoinToken // by hex hash
 	nodes            map[string]*core.Node
@@ -300,7 +303,7 @@ func (y *system) CreateOrg(ctx context.Context, o *core.Org, ownerID string, key
 		return core.ErrConflict
 	}
 	s.orgs[o.ID] = cp(o)
-	s.members[o.ID] = map[string]core.Membership{ownerID: {OrgID: o.ID, UserID: ownerID, Role: core.RoleOwner, CreatedAt: time.Now()}}
+	s.members[o.ID] = map[string]core.Membership{ownerID: {OrgID: o.ID, UserID: ownerID, Role: core.RoleOwner, AccessScope: core.ScopeAllProjects, CreatedAt: time.Now()}}
 	if key != nil {
 		s.orgKeys[o.ID] = cp(key)
 	}
@@ -315,6 +318,8 @@ func (y *system) OrgsForUser(ctx context.Context, userID string) ([]core.Org, []
 	var ms []core.Membership
 	for id, m := range s.members {
 		if mm, ok := m[userID]; ok {
+			mm.Role = core.NormalizeRole(mm.Role)
+			mm.AccessScope = core.NormalizeAccessScope(mm.AccessScope)
 			orgs = append(orgs, *s.orgs[id])
 			ms = append(ms, mm)
 		}
@@ -327,6 +332,8 @@ func (y *system) Membership(ctx context.Context, orgID, userID string) (*core.Me
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if m, ok := s.members[orgID][userID]; ok {
+		m.Role = core.NormalizeRole(m.Role)
+		m.AccessScope = core.NormalizeAccessScope(m.AccessScope)
 		return &m, nil
 	}
 	return nil, notFound("membership", userID)
@@ -812,6 +819,8 @@ func (o *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User,
 	var ms []core.Membership
 	var us []core.User
 	for uid, m := range o.s.members[o.org] {
+		m.Role = core.NormalizeRole(m.Role)
+		m.AccessScope = core.NormalizeAccessScope(m.AccessScope)
 		ms = append(ms, m)
 		if u, ok := o.s.users[uid]; ok {
 			us = append(us, *u)
@@ -821,21 +830,60 @@ func (o *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User,
 }
 
 func (o *orgStore) AddMember(ctx context.Context, userID string, role core.Role) error {
+	return o.AddMemberWithScope(ctx, userID, role, core.ScopeAllProjects)
+}
+
+func (o *orgStore) AddMemberWithScope(ctx context.Context, userID string, role core.Role, scope core.AccessScope) error {
 	defer o.lock()()
+	role = core.NormalizeRole(role)
+	scope = core.NormalizeAccessScope(scope)
+	if !core.ValidOrgRole(role) || !core.ValidAccessScope(scope) {
+		return fmt.Errorf("member role/scope: %w", core.ErrInvalid)
+	}
+	if role == core.RoleOwner && scope != core.ScopeAllProjects {
+		return fmt.Errorf("owner must have all_projects scope: %w", core.ErrInvalid)
+	}
 	if o.s.members[o.org] == nil {
 		o.s.members[o.org] = map[string]core.Membership{}
 	}
-	o.s.members[o.org][userID] = core.Membership{OrgID: o.org, UserID: userID, Role: role, CreatedAt: time.Now()}
+	o.s.members[o.org][userID] = core.Membership{OrgID: o.org, UserID: userID, Role: role, AccessScope: scope, CreatedAt: time.Now()}
 	return nil
 }
 
 func (o *orgStore) SetMemberRole(ctx context.Context, userID string, role core.Role) error {
 	defer o.lock()()
+	role = core.NormalizeRole(role)
+	if !core.ValidOrgRole(role) {
+		return fmt.Errorf("member role: %w", core.ErrInvalid)
+	}
 	m, ok := o.s.members[o.org][userID]
 	if !ok {
 		return notFound("member", userID)
 	}
 	m.Role = role
+	if role == core.RoleOwner {
+		m.AccessScope = core.ScopeAllProjects
+	}
+	o.s.members[o.org][userID] = m
+	return nil
+}
+
+func (o *orgStore) UpdateMember(ctx context.Context, userID string, role core.Role, scope core.AccessScope) error {
+	defer o.lock()()
+	role = core.NormalizeRole(role)
+	scope = core.NormalizeAccessScope(scope)
+	if !core.ValidOrgRole(role) || !core.ValidAccessScope(scope) {
+		return fmt.Errorf("member role/scope: %w", core.ErrInvalid)
+	}
+	if role == core.RoleOwner && scope != core.ScopeAllProjects {
+		return fmt.Errorf("owner must have all_projects scope: %w", core.ErrInvalid)
+	}
+	m, ok := o.s.members[o.org][userID]
+	if !ok {
+		return notFound("member", userID)
+	}
+	m.Role = role
+	m.AccessScope = scope
 	o.s.members[o.org][userID] = m
 	return nil
 }
@@ -843,6 +891,11 @@ func (o *orgStore) SetMemberRole(ctx context.Context, userID string, role core.R
 func (o *orgStore) RemoveMember(ctx context.Context, userID string) error {
 	defer o.lock()()
 	delete(o.s.members[o.org], userID)
+	for k := range o.s.projectMembers {
+		if k[0] == o.org && k[2] == userID {
+			delete(o.s.projectMembers, k)
+		}
+	}
 	return nil
 }
 
@@ -1115,6 +1168,14 @@ func (o *orgStore) Variables(ctx context.Context, envID string) ([]core.Variable
 		}
 	}
 	return out, nil
+}
+
+func (o *orgStore) Variable(ctx context.Context, id string) (*core.Variable, error) {
+	defer o.lock()()
+	if v, ok := o.s.variables[id]; ok && v.OrgID == o.org {
+		return cp(v), nil
+	}
+	return nil, notFound("variable", id)
 }
 
 func (o *orgStore) DeleteVariable(ctx context.Context, id string) error {

@@ -103,6 +103,18 @@ type instanceMetrics struct {
 	Points     []metricPoint `json:"points"`
 }
 
+type replicaPoint struct {
+	At       time.Time `json:"at"`
+	Replicas int       `json:"replicas"`
+}
+
+type serviceMetricsResp struct {
+	Items       []instanceMetrics `json:"items"`
+	Next        string            `json:"next"`
+	Replicas    []replicaPoint    `json:"replicas"`
+	ScaleEvents []core.ScaleEvent `json:"scale_events"`
+}
+
 const (
 	metricsRetention = 7 * 24 * time.Hour
 	metricsLookback  = 10 * time.Minute
@@ -176,10 +188,104 @@ func (s *server) serviceMetrics(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	tsSet := map[int64]time.Time{}
 	for _, mp := range netDeltas(pts) {
 		if i, ok := idx[mp.id]; ok && !mp.p.At.Before(since) {
 			out[i].Points = append(out[i].Points, mp.p)
+			tsSet[mp.p.At.UnixNano()] = mp.p.At
 		}
 	}
-	writeJSON(w, http.StatusOK, items(out))
+	// Reconstruct aligned stepped replica series + scale event markers for the metrics window.
+	allEvents, _ := os.ScaleEvents(ctx, svc.ID, 200)
+	envEvents := make([]core.ScaleEvent, 0)
+	windowEvents := make([]core.ScaleEvent, 0)
+	for _, ev := range allEvents {
+		if ev.EnvironmentID != env.ID {
+			continue
+		}
+		envEvents = append(envEvents, ev)
+		if !ev.At.Before(since) {
+			windowEvents = append(windowEvents, ev)
+		}
+	}
+	currentReplicas := 0
+	for _, in := range ins {
+		if in.State == core.InstanceHealthy && in.Weight > 0 {
+			currentReplicas++
+		}
+	}
+	if currentReplicas == 0 && svc.Replicas > 0 {
+		currentReplicas = svc.Replicas
+	}
+	replicas := buildReplicaSeries(since, now, currentReplicas, envEvents, tsSet)
+	writeJSON(w, http.StatusOK, serviceMetricsResp{
+		Items:       out,
+		Replicas:    replicas,
+		ScaleEvents: windowEvents,
+	})
+}
+
+// buildReplicaSeries walks backwards from currentReplicas at now through non-blocked scale events
+// (newest first) to compute the exact replica count at every metric timestamp and scale boundary.
+func buildReplicaSeries(since, now time.Time, current int, envEventsDesc []core.ScaleEvent, tsSet map[int64]time.Time) []replicaPoint {
+	type change struct {
+		at       time.Time
+		from, to int
+	}
+	changes := make([]change, 0, len(envEventsDesc))
+	for _, ev := range envEventsDesc {
+		if ev.Blocked || ev.From == ev.To {
+			continue
+		}
+		changes = append(changes, change{at: ev.At.UTC(), from: ev.From, to: ev.To})
+	}
+	// Walk backwards from now to find replica count at `since`.
+	countAtSince := current
+	windowChanges := make([]change, 0, len(changes))
+	for _, ch := range changes {
+		if ch.at.After(now) {
+			continue
+		}
+		if !ch.at.Before(since) {
+			countAtSince = ch.from
+			windowChanges = append(windowChanges, ch)
+		}
+	}
+	// Reverse windowChanges to chronological order.
+	for i, j := 0, len(windowChanges)-1; i < j; i, j = i+1, j-1 {
+		windowChanges[i], windowChanges[j] = windowChanges[j], windowChanges[i]
+	}
+	// Collect sorted unique sample instants across [since, now]: metric points + scale events + bounds.
+	times := make([]time.Time, 0, len(tsSet)+len(windowChanges)+2)
+	addTime := func(t time.Time) {
+		u := t.UTC()
+		if _, ok := tsSet[u.UnixNano()]; !ok {
+			tsSet[u.UnixNano()] = u
+		}
+	}
+	addTime(since)
+	for _, ch := range windowChanges {
+		addTime(ch.at)
+	}
+	addTime(now)
+	for _, t := range tsSet {
+		times = append(times, t)
+	}
+	// Simple insertion/selection or slices.SortFunc (time ascending).
+	for i := 1; i < len(times); i++ {
+		for j := i; j > 0 && times[j].Before(times[j-1]); j-- {
+			times[j], times[j-1] = times[j-1], times[j]
+		}
+	}
+	series := make([]replicaPoint, 0, len(times))
+	cur := countAtSince
+	ci := 0
+	for _, t := range times {
+		for ci < len(windowChanges) && !windowChanges[ci].at.After(t) {
+			cur = windowChanges[ci].to
+			ci++
+		}
+		series = append(series, replicaPoint{At: t, Replicas: cur})
+	}
+	return series
 }

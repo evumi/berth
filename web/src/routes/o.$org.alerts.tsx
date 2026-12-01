@@ -1,14 +1,14 @@
 import { createFileRoute, Link } from '@tanstack/react-router'
-import { AlertIncidentsPanel, AlertRulesPanel, useFiringCount } from '@/components/alerts'
+import { AlertIncidentsPanel, AlertRulesPanel, AlertSilencesPanel, useFiringCount } from '@/components/alerts'
 import { PageHeader } from '@/components/common'
 import { TabCount, tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 import { useT } from '@/i18n'
 
-const TABS = ['rules', 'incidents'] as const
+const TABS = ['rules', 'incidents', 'silences'] as const
 type Tab = (typeof TABS)[number]
 
 export const Route = createFileRoute('/o/$org/alerts')({
-  validateSearch: (s: Record<string, unknown>): { tab?: Tab } => (s.tab === 'incidents' ? { tab: 'incidents' } : {}),
+  validateSearch: (s: Record<string, unknown>): { tab?: Tab } => (s.tab === 'incidents' || s.tab === 'silences' ? { tab: s.tab } : {}),
   component: AlertsPage,
 })
 
@@ -46,7 +46,7 @@ function AlertsPage() {
             </Link>
           ))}
         </nav>
-        {tab === 'incidents' ? <AlertIncidentsPanel org={org} /> : <AlertRulesPanel org={org} />}
+        {tab === 'incidents' ? <AlertIncidentsPanel org={org} /> : tab === 'silences' ? <AlertSilencesPanel org={org} /> : <AlertRulesPanel org={org} />}
       </div>
     </>
   )

@@ -22,9 +22,13 @@ type Autoscale struct {
 	// CPUPercent and MemoryPercent are the wanted average use of the instance limit (so the
 	// matching limit must be set). QPSPerReplica is the wanted requests per second of one
 	// replica, measured at the ingress (so the service needs a public HTTP domain).
-	CPUPercent    int `json:"cpu_percent,omitempty"`
-	MemoryPercent int `json:"memory_percent,omitempty"`
-	QPSPerReplica int `json:"qps_per_replica,omitempty"`
+	// P95LatencyMS and InFlightPerReplica use the edge proxy's 30s latency histogram and
+	// in-flight request counter.
+	CPUPercent         int     `json:"cpu_percent,omitempty"`
+	MemoryPercent      int     `json:"memory_percent,omitempty"`
+	QPSPerReplica      int     `json:"qps_per_replica,omitempty"`
+	P95LatencyMS       int     `json:"p95_latency_ms,omitempty"`
+	InFlightPerReplica float64 `json:"in_flight_per_replica,omitempty"`
 }
 
 // Clamp keeps n inside the autoscale bounds.

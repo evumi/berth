@@ -283,6 +283,9 @@ message Hello {
   bool static_edge = 420;
   // Supports Build.static_site (zero-image BuildKit tar export and .site packfile creation).
   bool static_build = 421;
+  // Reports per-service 30s latency histogram buckets and in-flight request counts in
+  // EdgeStatus (tags 25-28) for latency and concurrency autoscaling.
+  bool edge_latency_metrics = 430;
 }
 
 message RunningJob {
@@ -326,6 +329,24 @@ message EdgeStatus {
   // Analytics snippet outcomes per host since the agent started (injected, or skipped by
   // reason). Empty: no analytics hosts, or an older agent.
   repeated EdgeAnalyticsHost analytics = 6;
+  // Per-service 30s sliding-window latency histogram buckets and in-flight request counts
+  // (Hello.edge_latency_metrics).
+  repeated EdgeServiceLatency service_metrics = 25;
+  int64 metrics_window_seconds = 26;
+  int64 metrics_at_unix = 27;
+  repeated int32 latency_bucket_bounds_ms = 28;
+}
+
+// EdgeServiceLatency summarizes one service's edge requests over the sliding latency window.
+message EdgeServiceLatency {
+  string service_id = 1;
+  string environment_id = 2;
+  string host = 3;
+  // 24 log-spaced histogram bucket counts matching EdgeStatus.latency_bucket_bounds_ms.
+  repeated uint64 latency_buckets = 4;
+  uint64 sample_count = 5;
+  double avg_in_flight = 6;
+  int64 current_in_flight = 7;
 }
 
 // EdgeAnalyticsHost counts analytics outcomes of one host by reason (edge/inject_analytics.go).

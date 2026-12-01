@@ -102,6 +102,10 @@ func scaleCrossTenant(t *testing.T, db *DB, a, b *graph) map[string]func(*testin
 			notFound(t, sb.SetDeploymentAwaiting(ctx, held.ID, time.Time{}))
 			aIntact(t)
 		},
+		"RejectAwaitingDeployment": func(t *testing.T) {
+			notFound(t, sb.RejectAwaitingDeployment(ctx, held.ID, "rejected", time.Now()))
+			aIntact(t)
+		},
 		"AwaitingDeployments": func(t *testing.T) {
 			l, err := sb.AwaitingDeployments(ctx)
 			must(t, err)

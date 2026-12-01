@@ -50,7 +50,7 @@ const testTimeout = 20 * time.Second
 // alertKind reports whether kind is an alert rule event (it has a firing/resolved state).
 func alertKind(kind string) bool {
 	switch kind {
-	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown,
+	case ContainerCrashLoop, ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, UptimeDown,
 		OTelErrorRate, OTelP95Latency, OTelDropped,
 		StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification:
 		return true
@@ -87,8 +87,12 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 	switch kind {
 	case DeploymentLive:
 		e.DeploymentID = "dep_example"
-	case ReleaseControl:
+	case ReleaseControl, ApprovalRequested:
 		e.DeploymentID, e.Phase = "dep_example", ReleaseAwaiting
+	case ApprovalApproved:
+		e.DeploymentID, e.Phase = "dep_example", ReleaseApproved
+	case ApprovalRejected:
+		e.DeploymentID, e.Phase = "dep_example", ReleaseRejected
 	case DeploymentFailed:
 		e.DeploymentID, e.Detail = "dep_example", "Instance ins_example failed its health check: GET /health: 500."
 	case CertExpiring:
@@ -122,6 +126,16 @@ func sampleEvent(orgID, kind, state string) (Event, error) {
 		e.Value, e.Threshold = 94.2, 90
 		if resolved {
 			e.Value = 41.5
+		}
+	case AutoscaleBlocked:
+		e.Value, e.Detail = 4, "no node has room for another replica"
+		if resolved {
+			e.Value, e.Detail = 2, ""
+		}
+	case AutoscaleAtMax:
+		e.Value, e.Threshold, e.Window = 6, 4, 15*time.Minute
+		if resolved {
+			e.Value = 2
 		}
 	case NodeDiskHigh:
 		e.Node, e.Value, e.Threshold = "node-example", 91.3, 85

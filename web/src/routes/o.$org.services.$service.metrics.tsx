@@ -5,13 +5,14 @@ import { colorLegend, defineChart, lineY } from '@tanstack/charts'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { Chart } from '@tanstack/charts/react'
-import { Activity, ArrowDownUp, Cpu, MemoryStick } from 'lucide-react'
+import { Activity, ArrowDownUp, Cpu, Gauge, MemoryStick } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import { httpMetricSeries } from '@/lib/metrics'
-import type { InstanceMetrics } from '@/lib/types'
+import type { InstanceMetrics, ReplicaPoint, ScaleEvent } from '@/lib/types'
 import { fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
-import { useLang, useT, type Lang } from '@/i18n'
+import { fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
+import { Badge } from '@/components/ui/badge'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceUptimeCard } from '@/components/uptime'
 import { ScaleEvents } from '@/components/autoscale'
@@ -106,11 +107,15 @@ function MonitorView({ range }: { range: Range }) {
   // Database external ports use TCP; only domain-backed HTTP ingress has these counters.
   const hasHTTPIngress = !isDatabase && domains.data?.items.some((d) => svc.public || d.storage_endpoint)
   const items = m.data?.items ?? []
+  const replicaPoints = m.data?.replicas ?? []
+  const scaleEvents = m.data?.scale_events ?? []
   const has = items.some((i) => i.points.length > 1)
   const rows = React.useMemo(() => {
     const r = toRows(items)
     return { ...r, net: r.net.map((x) => ({ ...x, series: x.series === 'rx' ? t.metrics.rx : t.metrics.tx })) }
   }, [items, t])
+  const replicaRows = React.useMemo(() => toReplicaStepRows(replicaPoints, t.metrics.replicas), [replicaPoints, t.metrics.replicas])
+  const latestReplicas = replicaPoints.length ? replicaPoints[replicaPoints.length - 1]!.replicas : svc.replicas
   const latest = summary(items)
 
   return (
@@ -166,6 +171,19 @@ function MonitorView({ range }: { range: Range }) {
             label={t.metrics.network}
             legend
           />
+          {!isDatabase && replicaRows.length > 1 && (
+            <ReplicaOverlayCard
+              className="lg:col-span-2"
+              title={t.metrics.replicas}
+              headline={t.metrics.replicasCount(latestReplicas)}
+              sub={svc.autoscale ? `${svc.autoscale.min}–${svc.autoscale.max}` : undefined}
+              rows={replicaRows}
+              events={scaleEvents}
+              lang={lang}
+              label={t.metrics.replicas}
+              markersLabel={t.metrics.scaleMarkers}
+            />
+          )}
         </div>
       )}
     </div>
@@ -288,6 +306,97 @@ const FORMATS = {
   cpu: (v: number) => fmtCpu(v),
   mem: (v: number) => fmtMem(Math.round(v)),
   net: (v: number) => `${fmtBytes(v)}/s`,
+  replicas: (v: number) => String(Math.round(v)),
+}
+
+/** Expand replica time points into a stepped curve (horizontal holds, vertical jumps). */
+function toReplicaStepRows(points: ReplicaPoint[], series: string): Row[] {
+  const rows: Row[] = []
+  let prev: number | null = null
+  for (const p of points) {
+    const t = Date.parse(p.at)
+    if (Number.isNaN(t)) continue
+    if (prev !== null && prev !== p.replicas) {
+      rows.push({ t, series, v: prev })
+    }
+    rows.push({ t, series, v: p.replicas })
+    prev = p.replicas
+  }
+  return rows
+}
+
+function ReplicaOverlayCard({
+  title,
+  headline,
+  sub,
+  rows,
+  events,
+  lang,
+  label,
+  markersLabel,
+  className,
+}: {
+  title: string
+  headline: string
+  sub?: string
+  rows: Row[]
+  events: ScaleEvent[]
+  lang: Lang
+  label: string
+  markersLabel: string
+  className?: string
+}) {
+  const span = rows.length ? rows[rows.length - 1]!.t - rows[0]!.t : 0
+  const maxY = Math.max(2, ...rows.map((r) => r.v))
+  const definition = React.useMemo(
+    () =>
+      defineChart({
+        marks: [
+          lineY(rows, { x: 't', y: 'v', z: 'series', strokeWidth: 2, stroke: '#0f766e' }),
+          crosshair({ x: true, y: false }),
+        ],
+        scales: {
+          x: { scale: scaleLinear, axis: { ticks: { count: 5, format: timeFmt(lang, span), size: 0 } } },
+          y: { scale: scaleLinear().domain([0, maxY]), nice: true, grid: true, axis: { ticks: { count: 4, format: FORMATS.replicas, size: 0 } } },
+        },
+        focus: 'group-x',
+        tooltip: timeTooltip(lang, FORMATS.replicas, label),
+      }),
+    [rows, lang, span, maxY, label],
+  )
+  return (
+    <Card className={className} data-testid="metrics-replicas-card">
+      <div className="flex flex-col gap-1 px-4 pb-1 pt-3.5">
+        <span className="inline-flex items-center gap-1.5 text-sm font-medium text-subtitle [&_svg]:size-3.5 [&_svg]:text-description">
+          <Gauge />
+          {title}
+        </span>
+        <span className="min-w-0">
+          <span className="whitespace-pre text-2xl font-medium tabular-nums text-title">{headline}</span>
+          {sub && <span className="ml-1.5 font-desc text-xs tabular-nums text-description">{sub}</span>}
+        </span>
+      </div>
+      <div className="chart-host px-2 pb-3 sm:px-3" style={chartVars}>
+        <Chart definition={definition} height={170} initialWidth={560} ariaLabel={label} />
+      </div>
+      {events.length > 0 && (
+        <div className="border-t border-border-light px-4 py-3">
+          <div className="mb-1.5 text-xs font-medium text-description">{markersLabel}</div>
+          <ul className="flex flex-wrap gap-2">
+            {events.slice(0, 8).map((ev) => (
+              <li key={ev.id} className="inline-flex items-center gap-1.5 rounded-md bg-fill-weak px-2 py-1 text-xs" title={`${fmtDateTime(lang, ev.at)} · ${ev.reason}`}>
+                <Badge tone={ev.blocked ? 'warn' : 'neutral'}>
+                  {ev.from} → {ev.to}
+                </Badge>
+                <span className="text-description">{relTime(lang, ev.at)}</span>
+                {ev.reason && <span className="max-w-48 truncate text-body">{ev.reason}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </Card>
+  )
 }
 
 function timeFmt(lang: Lang, spanMs: number) {

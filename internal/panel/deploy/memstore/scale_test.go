@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func newScaleStore(t *testing.T) *Store {
@@ -159,8 +160,30 @@ func TestDeploymentHold(t *testing.T) {
 	}
 	must(a.SetDeploymentAwaiting(ctx, "dep_2", time.Now()))
 	must(a.SetDeploymentAwaiting(ctx, "dep_2", time.Time{}))
+	// Releasing a non-awaiting deployment must conflict (CAS).
+	if err := a.SetDeploymentAwaiting(ctx, "dep_2", time.Time{}); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("release non-awaiting: %v, want ErrConflict", err)
+	}
+	// RejectAwaitingDeployment requires awaiting_since != 0.
+	if err := a.RejectAwaitingDeployment(ctx, "dep_2", "rejected", time.Now()); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("reject non-awaiting: %v, want ErrConflict", err)
+	}
 	if q, _ := s.System().QueuedDeployments(ctx, 0); len(q) != 1 || q[0][1] != "dep_2" {
 		t.Fatalf("released not queued: %v", q)
+	}
+	// PutChatIdentity conflict parity & ID preservation (P1-9).
+	must(s.System().CreateUser(ctx, &core.User{ID: "u1", Email: "u1@example.com"}))
+	must(s.System().CreateUser(ctx, &core.User{ID: "u2", Email: "u2@example.com"}))
+	c1 := &store.ChatIdentity{UserID: "u1", Provider: "slack", WorkspaceID: "T1", ExternalUserID: "U1", DisplayName: "alice"}
+	must(s.System().PutChatIdentity(ctx, c1))
+	origID := c1.ID
+	c1Upd := &store.ChatIdentity{UserID: "u1", Provider: "slack", WorkspaceID: "T1", ExternalUserID: "U1", DisplayName: "alice2"}
+	must(s.System().PutChatIdentity(ctx, c1Upd))
+	if c1Upd.ID != origID {
+		t.Fatalf("memstore PutChatIdentity changed ID from %q to %q", origID, c1Upd.ID)
+	}
+	if err := s.System().PutChatIdentity(ctx, &store.ChatIdentity{UserID: "u2", Provider: "slack", WorkspaceID: "T1", ExternalUserID: "U1"}); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("memstore PutChatIdentity cross-user = %v, want ErrConflict", err)
 	}
 }
 

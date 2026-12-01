@@ -32,26 +32,50 @@ func (s *server) createInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Email     string    `json:"email"`
-		Role      core.Role `json:"role"`
-		SendEmail bool      `json:"send_email"`
+		Email         string              `json:"email"`
+		Role          core.Role           `json:"role"`
+		AccessScope   core.AccessScope    `json:"access_scope"`
+		ProjectGrants []core.ProjectGrant `json:"project_grants"`
+		SendEmail     bool                `json:"send_email"`
 	}
 	if err := decode(w, r, &in, defaultBodyLimit); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	email, err := validEmail("email", in.Email)
+	var role core.Role
+	var scope core.AccessScope
+	var grants []core.ProjectGrant
 	if err == nil {
-		err = validRole(in.Role)
+		role, err = validRole(in.Role)
+	}
+	if err == nil {
+		scope, grants, err = validScopeAndGrants(role, in.AccessScope, in.ProjectGrants)
 	}
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	token, hash := auth.NewToken()
-	invite := &core.Invitation{ID: "inv_" + ids.Random(20), OrgID: s.org(r).OrgID(), Email: email, Role: in.Role, TokenHash: hash, Status: "pending", CreatedAt: s.now(), ExpiresAt: s.now().Add(7 * 24 * time.Hour)}
+	invite := &core.Invitation{
+		ID:            "inv_" + ids.Random(20),
+		OrgID:         s.org(r).OrgID(),
+		Email:         email,
+		Role:          role,
+		AccessScope:   scope,
+		ProjectGrants: grants,
+		TokenHash:     hash,
+		Status:        "pending",
+		CreatedAt:     s.now(),
+		ExpiresAt:     s.now().Add(7 * 24 * time.Hour),
+	}
 	err = s.d.Store.Tx(r.Context(), func(st store.Store) error {
 		os := st.Org(invite.OrgID)
+		for _, g := range grants {
+			if _, err := os.Project(r.Context(), g.ProjectID); err != nil {
+				return err
+			}
+		}
 		_, users, err := os.Members(r.Context())
 		if err != nil {
 			return err
@@ -80,7 +104,7 @@ func (s *server) invitationResult(w http.ResponseWriter, r *http.Request, i *cor
 		if o, err := s.org(r).Get(r.Context()); err == nil && oneLine(o.Name) != "" {
 			org = oneLine(o.Name)
 		}
-		return invitationSubject(inviter, org), invitationMail(inviter, org, i.Role, link)
+		return invitationSubject(inviter, org), invitationMailFor(inviter, org, i.Role, i.AccessScope, link)
 	}, link, send)
 	s.audit(r, s.org(r), action, "invitation:"+i.ID, map[string]any{"role": i.Role, "delivery": delivery})
 	writeJSON(w, 201, map[string]any{"invitation": i, "url": link, "expires_at": i.ExpiresAt, "delivery": delivery})
@@ -158,7 +182,7 @@ func (s *server) inspectInvitation(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"email": i.Email, "role": i.Role, "org_name": org.Name, "existing_user": err == nil, "expires_at": i.ExpiresAt})
+	writeJSON(w, 200, map[string]any{"email": i.Email, "role": i.Role, "access_scope": core.NormalizeAccessScope(i.AccessScope), "project_grants": i.ProjectGrants, "org_name": org.Name, "existing_user": err == nil, "expires_at": i.ExpiresAt})
 }
 func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 	if !s.allowAccountAction(w, r, "invite-accept") {
@@ -244,8 +268,22 @@ func (s *server) acceptInvitation(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if _, err := st.System().Membership(r.Context(), live.OrgID, u.ID); errors.Is(err, core.ErrNotFound) {
-			if err := os.AddMember(r.Context(), u.ID, live.Role); err != nil {
+			if err := os.AddMemberWithScope(r.Context(), u.ID, live.Role, live.AccessScope); err != nil {
 				return err
+			}
+			now := s.now()
+			for _, g := range live.ProjectGrants {
+				pm := &core.ProjectMembership{
+					OrgID:     live.OrgID,
+					ProjectID: g.ProjectID,
+					UserID:    u.ID,
+					Role:      g.Role,
+					CreatedAt: now,
+					UpdatedAt: now,
+				}
+				if err := os.PutProjectMembership(r.Context(), pm); err != nil && !errors.Is(err, core.ErrNotFound) {
+					return err
+				}
 			}
 		} else if err != nil {
 			return err

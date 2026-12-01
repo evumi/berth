@@ -61,6 +61,23 @@ type AlertIncident struct {
 	NotifiedAt    time.Time
 	Value         float64
 	Threshold     float64
+	Silenced      bool
+}
+
+// AlertSilence suppresses outbound notifications for matching alert incidents while rules
+// continue evaluating and recording incidents. Empty scope fields match any incident in the org.
+type AlertSilence struct {
+	ID        string    `json:"id"`
+	OrgID     string    `json:"org_id"`
+	RuleID    string    `json:"rule_id,omitempty"`
+	ProjectID string    `json:"project_id,omitempty"`
+	ServiceID string    `json:"service_id,omitempty"`
+	Kind      string    `json:"kind,omitempty"`
+	Reason    string    `json:"reason"`
+	StartsAt  time.Time `json:"starts_at"`
+	EndsAt    time.Time `json:"ends_at"`
+	CreatedBy string    `json:"created_by,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // AlertIncidentFilter narrows AlertIncidents. Limit <= 0 means 50; Before and BeforeID
@@ -139,6 +156,12 @@ type AlertStore interface {
 	// PutAlertIncident inserts or replaces by ID. A second firing incident of the same
 	// (kind, target) is core.ErrConflict.
 	PutAlertIncident(ctx context.Context, i *AlertIncident) error
+
+	AlertSilences(ctx context.Context) ([]AlertSilence, error)
+	AlertSilence(ctx context.Context, id string) (*AlertSilence, error)
+	CreateAlertSilence(ctx context.Context, s *AlertSilence) error
+	UpdateAlertSilence(ctx context.Context, s *AlertSilence) error
+	DeleteAlertSilence(ctx context.Context, id string) error
 
 	UptimeMonitors(ctx context.Context) ([]UptimeMonitor, error)
 	UptimeMonitor(ctx context.Context, id string) (*UptimeMonitor, error)

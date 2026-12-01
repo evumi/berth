@@ -12,17 +12,16 @@ import (
 )
 
 func (s *server) statusPageRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
-	r.Get("/status-pages", s.listStatusPages)
-	r.With(member).Post("/status-pages", s.createStatusPage)
-	r.Get("/status-pages/{page}", s.getStatusPage)
-	r.With(member).Patch("/status-pages/{page}", s.updateStatusPage)
-	r.With(member).Delete("/status-pages/{page}", s.deleteStatusPage)
-	r.With(member).Put("/status-pages/{page}/items", s.replaceStatusPageItems)
-	r.With(member).Post("/status-pages/{page}/incidents", s.createStatusIncident)
-	r.With(member).Patch("/status-pages/{page}/incidents/{incident}", s.updateStatusIncident)
-	r.With(member).Delete("/status-pages/{page}/incidents/{incident}", s.deleteStatusIncident)
-	r.With(member).Post("/status-pages/{page}/incidents/{incident}/updates", s.addStatusIncidentUpdate)
+	r.With(s.requireOrgWide).Get("/status-pages", s.listStatusPages)
+	r.With(s.requireOrgEng).Post("/status-pages", s.createStatusPage)
+	r.With(s.requireOrgWide).Get("/status-pages/{page}", s.getStatusPage)
+	r.With(s.requireOrgEng).Patch("/status-pages/{page}", s.updateStatusPage)
+	r.With(s.requireOrgEng).Delete("/status-pages/{page}", s.deleteStatusPage)
+	r.With(s.requireOrgEng).Put("/status-pages/{page}/items", s.replaceStatusPageItems)
+	r.With(s.requireOrgEng).Post("/status-pages/{page}/incidents", s.createStatusIncident)
+	r.With(s.requireOrgEng).Patch("/status-pages/{page}/incidents/{incident}", s.updateStatusIncident)
+	r.With(s.requireOrgEng).Delete("/status-pages/{page}/incidents/{incident}", s.deleteStatusIncident)
+	r.With(s.requireOrgEng).Post("/status-pages/{page}/incidents/{incident}/updates", s.addStatusIncidentUpdate)
 }
 
 func (s *server) statusPagesReady(w http.ResponseWriter, r *http.Request) bool {

@@ -1,7 +1,21 @@
 // JSON shapes from internal/core/types.go and docs/API.md. Keep field names identical.
 import type { PlatformCertState } from './platform-cert'
 
-export type Role = 'owner' | 'member' | 'viewer'
+export type Role = 'owner' | 'eng' | 'qa' | 'viewer' | 'member'
+export type StandardRole = 'owner' | 'eng' | 'qa' | 'viewer'
+export type ProjectRole = 'admin' | 'eng' | 'qa' | 'viewer'
+export type AccessScope = 'all_projects' | 'selected_projects'
+
+export interface ProjectGrant {
+  project_id: string
+  role: ProjectRole
+}
+
+export function normalizeRole(r: Role | string | undefined): StandardRole {
+  if (r === 'owner' || r === 'eng' || r === 'qa' || r === 'viewer') return r
+  if (r === 'member') return 'eng'
+  return 'viewer'
+}
 
 export interface User {
   id: string
@@ -85,6 +99,8 @@ export interface NodeResourceList {
 export interface OrgMembership {
   org: Org
   role: Role
+  access_scope?: AccessScope
+  project_roles?: Record<string, ProjectRole>
 }
 
 export interface Me {
@@ -101,6 +117,34 @@ export interface Me {
 export interface Member {
   user: User
   role: Role
+  access_scope?: AccessScope
+  project_grants?: ProjectGrant[]
+}
+
+export interface ProjectMember {
+  user: User
+  role: ProjectRole
+  org_role: Role
+  access_scope: AccessScope
+  effective_role: ProjectRole | Role
+  created_by?: string
+  updated_at?: string
+}
+
+export interface ChatIdentity {
+  id: string
+  user_id?: string
+  provider: 'telegram' | 'slack' | 'feishu'
+  workspace_id?: string
+  external_user_id: string
+  display_name?: string
+  created_at: string
+}
+
+export interface ChatIdentityPairing {
+  provider: 'telegram' | 'slack' | 'feishu'
+  code: string
+  expires_at: string
 }
 
 export interface Project {
@@ -440,6 +484,13 @@ export interface Autoscale {
   cpu_percent?: number
   memory_percent?: number
   qps_per_replica?: number
+  p95_latency_ms?: number
+  in_flight_per_replica?: number
+}
+
+export interface ReplicaPoint {
+  at: string
+  replicas: number
 }
 
 /** One change of a service's replica count, by a member or the autoscaler. */
@@ -1001,6 +1052,13 @@ export interface HTTPMetrics {
 export interface InstanceMetrics {
   instance_id: string
   points: MetricPoint[]
+}
+
+export interface ServiceMetricsResponse {
+  items: InstanceMetrics[]
+  next?: string
+  replicas?: ReplicaPoint[]
+  scale_events?: ScaleEvent[]
 }
 
 export type NodeStatus = 'online' | 'offline' | 'pending'
@@ -1692,7 +1750,7 @@ export interface BackupDownloadResponse {
   size_bytes: number
 }
 
-export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'honk' | 'email' | ChatChannelKind
+export type ChannelKind = 'webhook' | 'slack' | 'telegram' | 'honk' | 'email' | 'pagerduty' | 'ntfy' | 'gotify' | ChatChannelKind
 /** Chat platform bots: a sealed webhook URL on the platform's own host (docs/API.md). */
 export type ChatChannelKind = 'discord' | 'feishu' | 'dingtalk' | 'wecom'
 
@@ -1700,6 +1758,9 @@ export const NOTIFY_EVENTS = [
   'deployment.failed',
   'deployment.live',
   'deployment.release_control',
+  'release.approval_requested',
+  'release.approved',
+  'release.rejected',
   'container.crash_loop',
   'container.oom',
   'service.health_failing',
@@ -1709,6 +1770,8 @@ export const NOTIFY_EVENTS = [
   'service.otel_error_rate',
   'service.otel_p95_latency',
   'service.otel_dropped',
+  'service.autoscale_blocked',
+  'service.autoscale_at_max',
   'uptime.down',
   'node.disk_high',
   'certificate.expiring',
@@ -1732,6 +1795,8 @@ export interface NotificationChannel {
   secret_last4?: string
   /** Empty = every event. */
   events: string[]
+  /** Empty = every project. */
+  project_ids?: string[]
   /** telegram and honk may use "widget": a card (telegram: private chats only, text elsewhere). */
   format?: ChannelFormat
   created_at: string
@@ -1774,13 +1839,23 @@ export interface ChannelInput {
   kind: ChannelKind
   target?: string
   events: string[]
+  /** Empty = every project. */
+  project_ids?: string[]
   /** Omitted on an existing channel keeps the stored format; new channels default to text. */
   format?: ChannelFormat
   /** Secrets: omitted on an existing channel keeps the stored value. */
   url?: string
-  /** webhook (required), feishu and dingtalk (optional; "" removes it). */
+  /** webhook (required), feishu, dingtalk, telegram, slack (optional; "" removes it). */
   signing_secret?: string
   bot_token?: string
+  /** pagerduty Events API v2 routing key. */
+  routing_key?: string
+  /** ntfy bearer token or basic auth. */
+  auth_token?: string
+  username?: string
+  password?: string
+  /** gotify application token. */
+  app_token?: string
 }
 
 // GitHub App (docs/API.md "GitHub").
@@ -2716,7 +2791,7 @@ export interface MailSettingsInput {
 }
 
 // CI/CD machine tokens (bmt_) and service deploy hooks (bdh_)
-export type MachineTokenRole = 'viewer' | 'member'
+export type MachineTokenRole = 'viewer' | 'qa' | 'eng' | 'member'
 export interface MachineToken {
   id: string
   org_id: string
@@ -2893,9 +2968,9 @@ export interface PublicStatusPage {
   incidents: PublicStatusIncident[]
   generated_at: string
 }
-export interface Invitation { id: string; org_id: string; email: string; role: Role; status: 'pending' | 'expired'; created_at: string; expires_at: string }
+export interface Invitation { id: string; org_id: string; email: string; role: Role; access_scope?: AccessScope; project_grants?: ProjectGrant[]; status: 'pending' | 'expired'; created_at: string; expires_at: string }
 export interface AccountLink { url: string; expires_at: string; delivery: 'sent' | 'failed' | 'not_requested' }
-export interface InvitationInfo { email: string; role: Role; org_name: string; existing_user: boolean; expires_at: string }
+export interface InvitationInfo { email: string; role: Role; access_scope?: AccessScope; org_name: string; existing_user: boolean; expires_at: string }
 
 // CLI sign-in (docs/API.md "CLI sign-in"): the consent page and the user's signed-in CLIs.
 export type CliHighRiskTtl = '1h' | '24h' | '168h'
@@ -3223,11 +3298,15 @@ export interface FreezeWindow {
   timezone?: string
 }
 
+export type ReleaseRole = 'owner' | 'eng' | 'qa'
+
 export interface ReleasePolicy {
   project_id?: string
-  deployers: 'member' | 'owner'
+  deployers: 'member' | 'owner' | 'eng' | 'qa'
+  deployer_roles?: ReleaseRole[]
   required_approvals: number
-  approvers: 'owner' | 'member'
+  approvers: 'owner' | 'member' | 'eng' | 'qa'
+  approver_roles?: ReleaseRole[]
   /** Default false: whoever may approve can approve their own release. */
   forbid_self_approval: boolean
   rollback_needs_approval: boolean
@@ -3240,7 +3319,7 @@ export interface ReleasePolicy {
 /** What a PUT sends: only the settable fields. The server owns the stamps and the scope ids. */
 export type ReleasePolicyBody = Pick<
   ReleasePolicy,
-  'deployers' | 'required_approvals' | 'approvers' | 'forbid_self_approval' | 'rollback_needs_approval' | 'approval_timeout_hours' | 'freezes'
+  'deployers' | 'deployer_roles' | 'required_approvals' | 'approvers' | 'approver_roles' | 'forbid_self_approval' | 'rollback_needs_approval' | 'approval_timeout_hours' | 'freezes'
 >
 
 export interface FrozenState {

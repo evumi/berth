@@ -63,7 +63,7 @@ func (s *server) orgQuota(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	u, err := quotapkg.ReadUsage(r.Context(), os)
+	u, err := quotapkg.ReadUsage(r.Context(), s.quotaOrg(os))
 	if err != nil {
 		s.writeError(w, r, err)
 		return

@@ -455,6 +455,7 @@ func (o *orgStore) NotificationChannels(ctx context.Context) ([]store.Notificati
 	out := make([]store.NotificationChannel, len(src))
 	for i, c := range src {
 		c.Events = append([]string(nil), c.Events...)
+		c.ProjectIDs = append([]string(nil), c.ProjectIDs...)
 		out[i] = c
 	}
 	return out, nil
@@ -494,12 +495,16 @@ func (o *orgStore) ReplaceNotificationChannels(ctx context.Context, chans []stor
 		if c.Events == nil {
 			c.Events = []string{}
 		}
+		if c.ProjectIDs == nil {
+			c.ProjectIDs = []string{}
+		}
 		if c.Format == "" {
 			c.Format = "text"
 		}
 		c.OrgID = o.org
 		out[i] = *c
 		out[i].Events = append([]string(nil), c.Events...)
+		out[i].ProjectIDs = append([]string(nil), c.ProjectIDs...)
 	}
 	d.channels[o.org] = out
 	return nil

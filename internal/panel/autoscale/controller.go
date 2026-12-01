@@ -27,6 +27,30 @@ type Signals interface {
 	DomainRates(maxAge time.Duration) (map[string]float64, bool)
 }
 
+// EdgeLoad is the edge latency and in-flight reading for one (service, environment).
+type EdgeLoad struct {
+	P95LatencyMS float64
+	HaveP95      bool
+	AvgInFlight  float64
+	HaveInFlight bool
+}
+
+// EdgeSignals is an optional extension of Signals providing edge P95 latency and in-flight
+// concurrency per (service_id, environment_id).
+type EdgeSignals interface {
+	EdgeLoad(maxAge time.Duration) (map[[2]string]EdgeLoad, bool)
+}
+
+// AtMaxInfo reports that a service has been capped at autoscale.max since Since while load
+// demanded Demand replicas (used by the alerts engine for KindAutoscaleAtMax).
+type AtMaxInfo struct {
+	ServiceID     string
+	EnvironmentID string
+	Since         time.Time
+	Max           int
+	Demand        int
+}
+
 // Scaler carries a saved replica count out in place (deploy.Orchestrator).
 type Scaler interface {
 	QueueScale(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, by string) (*core.Deployment, error)
@@ -62,8 +86,11 @@ type target struct {
 	pendingFrom int
 	failures    int
 	retryAt     time.Time
-	overSince   time.Time
-	noted       time.Time
+	overSince  time.Time
+	overEnv    string
+	overMax    int
+	overDemand int
+	noted      time.Time
 }
 
 type Controller struct {
@@ -115,6 +142,11 @@ func (c *Controller) Tick(ctx context.Context) {
 	}
 	now := c.cfg.Now()
 	rates, haveRates := c.cfg.Signals.DomainRates(signalWindow)
+	var edgeLoad map[[2]string]EdgeLoad
+	var haveEdge bool
+	if es, ok := c.cfg.Signals.(EdgeSignals); ok {
+		edgeLoad, haveEdge = es.EdgeLoad(signalWindow)
+	}
 	seen := map[string]bool{}
 	for i := range svcs {
 		svc := &svcs[i]
@@ -122,7 +154,7 @@ func (c *Controller) Tick(ctx context.Context) {
 			continue
 		}
 		seen[svc.ID] = true
-		if err := c.one(ctx, svc, rates, haveRates, now); err != nil && ctx.Err() == nil {
+		if err := c.one(ctx, svc, rates, haveRates, edgeLoad, haveEdge, now); err != nil && ctx.Err() == nil {
 			c.cfg.Log.Warn("autoscale", "service", svc.ID, "err", err)
 		}
 	}
@@ -155,7 +187,28 @@ func (c *Controller) target(id string) *target {
 	return t
 }
 
-func (c *Controller) one(ctx context.Context, svc *core.Service, rates map[string]float64, haveRates bool, now time.Time) error {
+// AtMaxStatus returns a snapshot of services currently capped at autoscale.max while demand
+// exceeds max, keyed by "<service_id>|<env_id>".
+func (c *Controller) AtMaxStatus() map[string]AtMaxInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make(map[string]AtMaxInfo)
+	for svcID, t := range c.targets {
+		if t.overSince.IsZero() || t.overEnv == "" {
+			continue
+		}
+		out[svcID+"|"+t.overEnv] = AtMaxInfo{
+			ServiceID:     svcID,
+			EnvironmentID: t.overEnv,
+			Since:         t.overSince,
+			Max:           t.overMax,
+			Demand:        t.overDemand,
+		}
+	}
+	return out
+}
+
+func (c *Controller) one(ctx context.Context, svc *core.Service, rates map[string]float64, haveRates bool, edgeLoad map[[2]string]EdgeLoad, haveEdge bool, now time.Time) error {
 	os := c.cfg.Store.Org(svc.OrgID)
 	envs, err := os.Environments(ctx, svc.ProjectID)
 	if err != nil {
@@ -202,7 +255,7 @@ func (c *Controller) one(ctx context.Context, svc *core.Service, rates map[strin
 		return err
 	}
 
-	load, noDomain := c.measure(ctx, os, svc, env, serving, rates, haveRates)
+	load, noDomain := c.measure(ctx, os, svc, env, serving, rates, haveRates, edgeLoad, haveEdge)
 	if noDomain {
 		c.blocked(ctx, os, svc, env, t, current, current, "the request-rate target cannot be measured: the service has no domain in production", now)
 	}
@@ -306,22 +359,32 @@ func (c *Controller) blocked(ctx context.Context, os store.OrgStore, svc *core.S
 // noteAtMax records that the service has run at its maximum for atMaxAfter while the load
 // asked for more: the bound, or the nodes behind it, need a look.
 func (c *Controller) noteAtMax(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, t *target, d Decision, current int, now time.Time) {
+	c.mu.Lock()
 	if d.Demand <= svc.Autoscale.Max || current < svc.Autoscale.Max {
 		t.overSince = time.Time{}
+		t.overEnv = ""
+		t.overMax = 0
+		t.overDemand = 0
+		c.mu.Unlock()
 		return
 	}
 	if t.overSince.IsZero() {
 		t.overSince = now
 	}
-	if now.Sub(t.overSince) >= atMaxAfter {
+	t.overEnv = env.ID
+	t.overMax = svc.Autoscale.Max
+	t.overDemand = d.Demand
+	since := t.overSince
+	c.mu.Unlock()
+	if now.Sub(since) >= atMaxAfter {
 		c.blocked(ctx, os, svc, env, t, current, d.Demand,
 			fmt.Sprintf("at the maximum of %d replicas for %s while the load asks for %d", svc.Autoscale.Max, atMaxAfter, d.Demand), now)
 	}
 }
 
-// measure reads the signals of one service. noDomain: a request-rate target is set but the
-// service has no domain, so that rate can never be known.
-func (c *Controller) measure(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, serving []core.Instance, rates map[string]float64, haveRates bool) (load Load, noDomain bool) {
+// measure reads the signals of one service. noDomain: a request-rate/latency/in-flight target is
+// set but the service has no domain, so ingress traffic can never be measured.
+func (c *Controller) measure(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment, serving []core.Instance, rates map[string]float64, haveRates bool, edgeLoad map[[2]string]EdgeLoad, haveEdge bool) (load Load, noDomain bool) {
 	want := make(map[string]string, len(serving))
 	for _, i := range serving {
 		want[i.ID] = i.NodeID
@@ -358,15 +421,35 @@ func (c *Controller) measure(ctx context.Context, os store.OrgStore, svc *core.S
 	if enough && memN > 0 {
 		load.MemoryPercent, load.HaveMemory = mem/float64(memN), true
 	}
-	if svc.Autoscale.QPSPerReplica > 0 {
+	needsHTTP := svc.Autoscale.QPSPerReplica > 0 || svc.Autoscale.P95LatencyMS > 0 || svc.Autoscale.InFlightPerReplica > 0
+	if needsHTTP {
 		doms, err := os.Domains(ctx, svc.ID, env.ID)
 		noDomain = err == nil && len(doms) == 0
-		if err == nil && haveRates {
+		if svc.Autoscale.QPSPerReplica > 0 && err == nil && haveRates {
 			for _, d := range doms {
 				if r, ok := rates[d.ID]; ok {
 					load.QPS += r
 					load.HaveQPS = true
 				}
+			}
+		}
+		if (svc.Autoscale.P95LatencyMS > 0 || svc.Autoscale.InFlightPerReplica > 0) && haveEdge && !noDomain {
+			if el, ok := edgeLoad[[2]string{svc.ID, env.ID}]; ok {
+				if el.HaveP95 {
+					load.P95LatencyMS, load.HaveP95 = el.P95LatencyMS, true
+				} else {
+					load.P95LatencyMS, load.HaveP95 = 0, true
+				}
+				if el.HaveInFlight {
+					load.InFlight, load.HaveInFlight = el.AvgInFlight, true
+				} else {
+					load.InFlight, load.HaveInFlight = 0, true
+				}
+			} else {
+				// Fresh ingress nodes reported edge latency metrics and this service had zero
+				// traffic in the 30s window: treat as zero load so idle services can scale down.
+				load.P95LatencyMS, load.HaveP95 = 0, true
+				load.InFlight, load.HaveInFlight = 0, true
 			}
 		}
 	}

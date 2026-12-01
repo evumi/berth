@@ -72,16 +72,11 @@ func (s *server) runDatabaseQuery(ctx context.Context, w http.ResponseWriter, r 
 		return
 	}
 	write := body.Mode == "write"
+	if err := s.checkDatabaseQuery(r, env, write); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if write {
-		membership, e := s.d.Store.System().Membership(ctx, os.OrgID(), s.user(r).ID)
-		if e != nil {
-			s.writeError(w, r, e)
-			return
-		}
-		if membership.Role != core.RoleOwner {
-			s.writeError(w, r, forbidden("only owners can execute writes"))
-			return
-		}
 		if !body.ConfirmWrite {
 			s.writeError(w, r, invalid("confirm_write", "explicit write confirmation is required"))
 			return

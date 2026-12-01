@@ -13,7 +13,7 @@ import type { ServiceInstance } from '@/lib/types'
 import { cn, shortId } from '@/lib/utils'
 import { useT } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
-import { useOrgRole } from '@/components/shell'
+import { useEffectiveProjectRole } from '@/components/shell'
 import { Dot } from '@/components/common'
 import { Button } from '@/components/ui/button'
 import { NativeSelect } from '@/components/ui/input'
@@ -27,10 +27,10 @@ export const Route = createFileRoute('/o/$org/services/$service/terminal')({
 function TerminalTab() {
   const t = useT()
   const { org, svc, env } = useServiceEnv()
-  const role = useOrgRole(org)
+  const role = useEffectiveProjectRole(org, svc.project_id)
   const orgQ = useQuery(q.org(org))
   if (role !== 'owner' && !orgQ.data) return <div className="h-64 animate-skeleton rounded-lg border border-border-light bg-fill-weak" />
-  if (!canUseTerminal(role, orgQ.data)) {
+  if (!canUseTerminal(role, orgQ.data, env.kind)) {
     return (
       <Card>
         <EmptyState icon={Lock} title={t.terminal.deniedTitle} body={role === 'viewer' ? t.terminal.deniedViewer : t.terminal.deniedMember} />

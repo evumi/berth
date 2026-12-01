@@ -12,6 +12,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/panel/alerts"
+	"github.com/evumi/berth/internal/panel/autoscale"
 	"github.com/evumi/berth/internal/panel/notify"
 	"github.com/evumi/berth/internal/panel/otel"
 	"github.com/evumi/berth/internal/panel/store"
@@ -66,12 +67,26 @@ func (a otelAlertAdapter) QueryDropped(ctx context.Context, orgID, serviceID, en
 	return a.m.QueryAlertDropped(ctx, orgID, serviceID, envID)
 }
 
-func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), otelMgr *otel.Manager, moeExec alerts.MoeExecutor, publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
+func autoscaleAtMax(c *autoscale.Controller) func() map[string]alerts.AutoscaleAtMaxState {
+	if c == nil {
+		return nil
+	}
+	return func() map[string]alerts.AutoscaleAtMaxState {
+		in := c.AtMaxStatus()
+		out := make(map[string]alerts.AutoscaleAtMaxState, len(in))
+		for k, v := range in {
+			out[k] = alerts.AutoscaleAtMaxState{Since: v.Since, Max: v.Max, Demand: v.Demand}
+		}
+		return out
+	}
+}
+
+func newAlerts(f alertFlags, db store.Store, send func(notify.Event), health func() map[string]time.Time, hb heartbeats, storage func(context.Context, string) ([]alerts.StorageHealth, bool), atMax func() map[string]alerts.AutoscaleAtMaxState, otelMgr *otel.Manager, moeExec alerts.MoeExecutor, publicIP string, log *slog.Logger) (*alerts.Manager, *uptime.Manager) {
 	var otelSrc alerts.OTelSource
 	if otelMgr != nil {
 		otelSrc = otelAlertAdapter{m: otelMgr}
 	}
-	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, OTel: otelSrc, Moe: moeExec, Log: log.With("component", "alerts")})
+	a := alerts.New(alerts.Config{Store: db, Notify: send, Health: health, NodeDisk: nodeDisk(hb), Storage: storage, AutoscaleAtMax: atMax, OTel: otelSrc, Moe: moeExec, Log: log.With("component", "alerts")})
 	u := uptime.New(uptime.Config{Store: db, AllowPrivate: f.uptimeAllowPrivate, Guard: outbound.PublicGuard{LocalAddrs: hostAddrsWith(publicIP)},
 		Log: log.With("component", "uptime")})
 	return a, u

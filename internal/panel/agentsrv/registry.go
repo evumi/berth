@@ -345,6 +345,11 @@ func (r *Registry) DomainRates(maxAge time.Duration) (map[string]float64, bool) 
 	return r.metrics.DomainRates(r.now(), maxAge)
 }
 
+// EdgeLoad is metricsAgg.EdgeLoad at the registry's clock.
+func (r *Registry) EdgeLoad(maxAge time.Duration) (map[[2]string]EdgeServiceLoad, bool) {
+	return r.metrics.EdgeLoad(r.now(), maxAge)
+}
+
 // LastHeartbeat returns the latest heartbeat of the node's current connection; false when it is
 // not connected or has not sent one on this connection yet. Callers read edge and plugin
 // readiness from it, which a heartbeat from before a reconnect (an agent restart) cannot vouch for.
@@ -888,6 +893,7 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 	r.metrics.addAt(nodeID, at, r.now(), hb.GetContainers())
 	r.metrics.addNode(nodeID, at, hb)
 	r.metrics.addHTTP(nodeID, r.now(), hb)
+	r.metrics.addEdgeLatency(nodeID, r.now(), hb.GetEdge())
 }
 
 // ---------- metrics: heartbeats every 10 s become 1-minute points ----------
@@ -924,6 +930,7 @@ type metricsAgg struct {
 	httpBuckets      map[httpKey]*store.HTTPMetric
 	httpClosedBefore int64
 	httpRates        map[string]domainRate
+	edgeLatency      map[string]nodeEdgeLatency
 	usage            map[string][]usageSample
 }
 

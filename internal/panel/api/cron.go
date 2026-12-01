@@ -7,7 +7,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/cron"
 )
 
@@ -26,17 +25,17 @@ type Cron interface {
 }
 
 func (s *server) cronRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
+	arch := s.requireArch
 	base := "/projects/{project}/cron"
 	r.Get(base+"/jobs", s.listCronJobs)
-	r.With(member).Post(base+"/jobs", s.createCronJob)
-	r.With(member).Patch(base+"/jobs/{job}", s.updateCronJob)
-	r.With(member).Delete(base+"/jobs/{job}", s.deleteCronJob)
-	r.With(member).Post(base+"/jobs/{job}/run", s.runCronJob)
+	r.With(arch).Post(base+"/jobs", s.createCronJob)
+	r.With(arch).Patch(base+"/jobs/{job}", s.updateCronJob)
+	r.With(arch).Delete(base+"/jobs/{job}", s.deleteCronJob)
+	r.With(arch).Post(base+"/jobs/{job}/run", s.runCronJob)
 	r.Get(base+"/jobs/{job}/runs", s.listCronRuns)
 	r.Get(base+"/runs/{run}", s.getCronRun)
 	r.Get(base+"/runs/{run}/log", s.cronRunLog)
-	r.With(member).Post(base+"/runs/{run}/cancel", s.cancelCronRun)
+	r.With(arch).Post(base+"/runs/{run}/cancel", s.cancelCronRun)
 	r.Get(base+"/schedule", s.cronSchedule)
 }
 

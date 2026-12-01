@@ -29,8 +29,9 @@ func cpMachineToken(t *store.MachineToken) *store.MachineToken {
 
 func (o *orgStore) CreateMachineToken(ctx context.Context, t *store.MachineToken, max int) error {
 	defer o.lock()()
+	t.Role = core.NormalizeRole(t.Role)
 	if t.Name == "" || len(t.Hash) == 0 || len(t.Scopes) == 0 || t.ExpiresAt.IsZero() ||
-		(t.Role != core.RoleViewer && t.Role != core.RoleMember) {
+		(t.Role != core.RoleViewer && t.Role != core.RoleEng && t.Role != core.RoleQA) {
 		return fmt.Errorf("machine token: %w", core.ErrInvalid)
 	}
 	if _, ok := o.s.orgs[o.org]; !ok {

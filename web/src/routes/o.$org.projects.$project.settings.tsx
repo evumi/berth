@@ -20,6 +20,7 @@ function ProjectSettingsLayout() {
   const path = useLocation({ select: (location) => location.pathname })
   const nav = t.projectSettings.nav
   const pages: Record<string, { title: string; description?: string }> = {
+    members: { title: nav.members, description: t.members.projectMembersHint },
     https: { title: nav.https },
     previews: { title: nav.previews },
     config: { title: t.config.tokenTitle, description: t.config.tokenHint },

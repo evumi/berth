@@ -201,14 +201,15 @@ func (m *Middleware) RequireMember(orgID func(*http.Request) string) func(http.H
 					return
 				}
 				if b.IsMachine() {
-					if b.MachineRole != core.RoleViewer && b.MachineRole != core.RoleMember {
+					role := core.NormalizeRole(b.MachineRole)
+					if role != core.RoleViewer && role != core.RoleQA && role != core.RoleEng {
 						m.fail(w, r, fmt.Errorf("org: %w", core.ErrForbidden))
 						return
 					}
 					next.ServeHTTP(w, r.WithContext(WithMembership(r.Context(), &core.Membership{
 						OrgID:  id,
 						UserID: u.ID,
-						Role:   b.MachineRole,
+						Role:   role,
 					})))
 					return
 				}

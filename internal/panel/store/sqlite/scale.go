@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -155,15 +156,61 @@ func (s *orgStore) SetDeploymentAwaiting(ctx context.Context, id string, since t
 		if _, err := t.Deployment(ctx, id); err != nil {
 			return err
 		}
-		res, err := t.d.q.ExecContext(ctx, `UPDATE deployments SET awaiting_since = ? WHERE org_id = ? AND id = ? AND status = 'queued'`,
-			ts(since), t.org, id)
+		var (
+			res sql.Result
+			err error
+		)
+		if since.IsZero() {
+			res, err = t.d.q.ExecContext(ctx, `UPDATE deployments SET awaiting_since = 0 WHERE org_id = ? AND id = ? AND status = 'queued' AND awaiting_since <> 0`,
+				t.org, id)
+		} else {
+			res, err = t.d.q.ExecContext(ctx, `UPDATE deployments SET awaiting_since = ? WHERE org_id = ? AND id = ? AND status = 'queued'`,
+				ts(since), t.org, id)
+		}
 		if err != nil {
 			return mapErr(err, "deployment")
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
+			if since.IsZero() {
+				return fmt.Errorf("deployment %s is not awaiting approval: %w", id, core.ErrConflict)
+			}
 			return fmt.Errorf("deployment %s is not queued: %w", id, core.ErrConflict)
 		}
 		return nil
+	})
+}
+
+func (s *orgStore) RejectAwaitingDeployment(ctx context.Context, id, errMsg string, at time.Time) error {
+	if at.IsZero() {
+		at = now()
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		res, err := t.d.q.ExecContext(ctx, `UPDATE deployments SET status = ?, awaiting_since = 0,
+			error = CASE WHEN ? <> '' THEN ? ELSE error END,
+			finished_at = ?
+			WHERE org_id = ? AND id = ? AND status = 'queued' AND awaiting_since <> 0`,
+			core.DeployCancelled, errMsg, errMsg, ts(at), t.org, id)
+		if err != nil {
+			return mapErr(err, "deployment")
+		}
+		if n, _ := res.RowsAffected(); n == 1 {
+			d, err := t.Deployment(ctx, id)
+			if err != nil {
+				return err
+			}
+			svc, err := t.Service(ctx, d.ServiceID)
+			if err != nil {
+				return err
+			}
+			if svc.Source.Type == core.SourceWorker {
+				return t.pruneWorkerVersions(ctx, svc.ProjectID)
+			}
+			return nil
+		}
+		if _, err := t.Deployment(ctx, id); err != nil {
+			return err
+		}
+		return fmt.Errorf("deployment %s is not awaiting approval: %w", id, core.ErrConflict)
 	})
 }
 

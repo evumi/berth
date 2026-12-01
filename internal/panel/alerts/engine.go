@@ -59,6 +59,9 @@ type Config struct {
 	// and whether it has completed a pass since the panel started (objectstorage.Manager.Health).
 	// Nil: the storage kinds have no observations.
 	Storage func(ctx context.Context, orgID string) (clusters []StorageHealth, ready bool)
+	// AutoscaleAtMax returns services currently capped at autoscale.max while demand exceeds max,
+	// keyed by "<service_id>|<env_id>". Nil: falls back to recent at-max scale events.
+	AutoscaleAtMax func() map[string]AutoscaleAtMaxState
 	// Interval between evaluations (default 30 s).
 	Interval time.Duration
 	Now      func() time.Time
@@ -73,6 +76,13 @@ type otelDropDelta struct {
 type otelDropTracker struct {
 	lastByNode map[string]uint64
 	deltas     []otelDropDelta
+}
+
+// AutoscaleAtMaxState is one service capped at its autoscale maximum.
+type AutoscaleAtMaxState struct {
+	Since  time.Time
+	Max    int
+	Demand int
 }
 
 // Manager evaluates rules and serves the rule and incident API.
@@ -325,6 +335,7 @@ func (m *Manager) evaluateOrg(ctx context.Context, orgID string, platform bool, 
 		cpuMem = append(cpuMem, t)
 	}
 	obs = append(obs, m.observeResources(ctx, os, rules, cpuMem, in.now)...)
+	obs = append(obs, m.observeAutoscale(ctx, os, rules, targets, in.now)...)
 	if platform {
 		nodes, err := m.cfg.Store.System().ListNodes(ctx)
 		if err != nil {
@@ -718,6 +729,86 @@ func (m *Manager) observeResources(ctx context.Context, os store.OrgStore, rules
 	return out
 }
 
+// observeAutoscale evaluates KindAutoscaleBlocked and KindAutoscaleAtMax for autoscaled
+// production services.
+func (m *Manager) observeAutoscale(ctx context.Context, os store.OrgStore, rules []store.AlertRule, targets []*target, now time.Time) []observation {
+	var out []observation
+	var atMax map[string]AutoscaleAtMaxState
+	if m.cfg.AutoscaleAtMax != nil {
+		atMax = m.cfg.AutoscaleAtMax()
+	}
+	for _, t := range targets {
+		if t.preview {
+			continue
+		}
+		svc, err := os.Service(ctx, t.serviceID)
+		if err != nil || svc.Autoscale == nil {
+			continue
+		}
+		rBlocked := resolve(rules, KindAutoscaleBlocked, t)
+		rAtMax := resolve(rules, KindAutoscaleAtMax, t)
+		if (rBlocked == nil || !rBlocked.Enabled) && (rAtMax == nil || !rAtMax.Enabled) {
+			continue
+		}
+		events, err := os.ScaleEvents(ctx, t.serviceID, 10)
+		var latest *core.ScaleEvent
+		var latestNonAtMax *core.ScaleEvent
+		if err == nil {
+			for i := range events {
+				if events[i].EnvironmentID != t.envID {
+					continue
+				}
+				if latest == nil {
+					latest = &events[i]
+				}
+				// Exclude at-max markers so autoscale_at_max does not double-fire autoscale_blocked.
+				if latestNonAtMax == nil && !(events[i].Blocked && strings.HasPrefix(events[i].Reason, "at the maximum")) {
+					latestNonAtMax = &events[i]
+				}
+			}
+		}
+
+		// KindAutoscaleBlocked: fires when the latest non-at-max scale event for this service
+		// is blocked within the rule's window; resolves once scaling succeeds or ages out.
+		if rBlocked != nil {
+			o := observation{kind: KindAutoscaleBlocked, t: t, rule: rBlocked}
+			if rBlocked.Enabled {
+				if err != nil {
+					o.unknown = true
+				} else if latestNonAtMax != nil && latestNonAtMax.Blocked {
+					if now.Sub(latestNonAtMax.At) <= window(rBlocked) {
+						o.firing = true
+						o.value = float64(latestNonAtMax.To)
+					}
+				}
+			}
+			out = append(out, o)
+		}
+
+		// KindAutoscaleAtMax: fires when desired replicas stays capped at autoscale.max for the
+		// rule window (default 15m).
+		if rAtMax != nil {
+			o := observation{kind: KindAutoscaleAtMax, t: t, rule: rAtMax}
+			if rAtMax.Enabled {
+				if st, ok := atMax[t.serviceID+"|"+t.envID]; ok && !st.Since.IsZero() {
+					if now.Sub(st.Since) >= window(rAtMax) {
+						o.firing = true
+						o.value = float64(st.Demand)
+					}
+				} else if m.cfg.AutoscaleAtMax == nil && latest != nil && latest.Blocked && strings.Contains(latest.Reason, "at the maximum") {
+					horizon := max(window(rAtMax), 35*time.Minute)
+					if now.Sub(latest.At) <= horizon {
+						o.firing = true
+						o.value = float64(latest.To)
+					}
+				}
+			}
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
 func (m *Manager) observeNodes(rules []store.AlertRule, nodes []core.Node) []observation {
 	var out []observation
 	for _, n := range nodes {
@@ -748,6 +839,10 @@ func (m *Manager) observeNodes(rules []store.AlertRule, nodes []core.Node) []obs
 // target is gone are closed with a "closed" notice that only settles Telegram widget cards
 // (notify.StateClosed is card-only): no text channel, webhook or template sees it.
 func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string, obs []observation, open []store.AlertIncident, now time.Time) error {
+	silences, err := os.AlertSilences(ctx)
+	if err != nil {
+		silences = nil
+	}
 	byKey := map[string]*store.AlertIncident{}
 	for i := range open {
 		byKey[open[i].Kind+"|"+open[i].TargetKey] = &open[i]
@@ -771,18 +866,31 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 		case o.firing && inc == nil:
 			inc = &store.AlertIncident{RuleID: o.rule.ID, Kind: o.kind, TargetKey: o.t.key, TargetName: o.t.name, ProjectID: o.t.projectID,
 				ServiceID: o.t.serviceID, EnvironmentID: o.t.envID, NodeID: o.t.nodeID, MonitorID: o.t.monID, State: store.IncidentFiring,
-				StartedAt: now, NotifiedAt: now, Value: o.value, Threshold: o.rule.Threshold}
+				StartedAt: now, Value: o.value, Threshold: o.rule.Threshold}
+			inc.Silenced = anySilenceMatches(silences, inc, now)
+			if !inc.Silenced {
+				inc.NotifiedAt = now
+			}
 			if err := os.PutAlertIncident(ctx, inc); err != nil {
 				errs = append(errs, err)
 				continue // not stored: notifying now could repeat after a restart
 			}
-			m.notify(ctx, os, orgID, o, inc, notify.StateFiring)
+			if !inc.Silenced {
+				m.notify(ctx, os, orgID, o, inc, notify.StateFiring)
+			}
 		case o.firing:
+			silenced := anySilenceMatches(silences, inc, now)
 			state := ""
-			if o.rule.RepeatSeconds > 0 && now.Sub(inc.NotifiedAt) >= time.Duration(o.rule.RepeatSeconds)*time.Second {
-				state, inc.NotifiedAt = notify.StateReminder, now
+			if !silenced {
+				if inc.NotifiedAt.IsZero() {
+					// Silence ended while the incident is still firing: send initial firing notice now.
+					state, inc.NotifiedAt = notify.StateFiring, now
+				} else if o.rule.RepeatSeconds > 0 && now.Sub(inc.NotifiedAt) >= time.Duration(o.rule.RepeatSeconds)*time.Second {
+					state, inc.NotifiedAt = notify.StateReminder, now
+				}
 			}
 			inc.Value, inc.RuleID, inc.Threshold, inc.TargetName = o.value, o.rule.ID, o.rule.Threshold, o.t.name
+			inc.Silenced = silenced
 			if err := os.PutAlertIncident(ctx, inc); err != nil {
 				errs = append(errs, err)
 				continue
@@ -791,11 +899,17 @@ func (m *Manager) reconcile(ctx context.Context, os store.OrgStore, orgID string
 				m.notify(ctx, os, orgID, o, inc, state)
 			}
 		case inc != nil:
+			// Always deliver resolved if a firing notification was previously sent (so PagerDuty/cards
+			// never remain stuck open during a silence), and suppress resolved if firing was never sent.
+			wasNotified := !inc.NotifiedAt.IsZero()
+			inc.Silenced = anySilenceMatches(silences, inc, now)
 			if err := m.close(ctx, os, inc, now, o.value); err != nil {
 				errs = append(errs, err)
 				continue
 			}
-			m.notify(ctx, os, orgID, o, inc, notify.StateResolved)
+			if wasNotified {
+				m.notify(ctx, os, orgID, o, inc, notify.StateResolved)
+			}
 		}
 	}
 	for k, inc := range byKey {
@@ -816,7 +930,7 @@ func (m *Manager) close(ctx context.Context, os store.OrgStore, inc *store.Alert
 }
 
 func (m *Manager) notify(ctx context.Context, os store.OrgStore, orgID string, o observation, inc *store.AlertIncident, state string) {
-	e := notify.Event{Kind: Event(o.kind), OrgID: orgID, Project: o.t.project, Service: o.t.service, ServiceID: o.t.serviceID,
+	e := notify.Event{Kind: Event(o.kind), OrgID: orgID, ProjectID: o.t.projectID, Project: o.t.project, Service: o.t.service, ServiceID: o.t.serviceID,
 		Environment: o.t.env, State: state, Value: o.value, Threshold: inc.Threshold, IncidentID: inc.ID, RuleID: inc.RuleID}
 	if o.rule != nil { // a closed notice may come after the rule went away
 		e.Threshold, e.Window, e.RuleID = o.rule.Threshold, window(o.rule), o.rule.ID
@@ -917,7 +1031,7 @@ func (m *Manager) enrichOTelAlert(ctx context.Context, os store.OrgStore, o obse
 // notifyGone settles the card of an incident whose target no longer exists. Only the stored
 // incident is left: its target name stands in for the names.
 func (m *Manager) notifyGone(orgID string, inc *store.AlertIncident) {
-	e := notify.Event{Kind: Event(inc.Kind), OrgID: orgID, ServiceID: inc.ServiceID, State: notify.StateClosed, Value: inc.Value,
+	e := notify.Event{Kind: Event(inc.Kind), OrgID: orgID, ProjectID: inc.ProjectID, ServiceID: inc.ServiceID, State: notify.StateClosed, Value: inc.Value,
 		Threshold: inc.Threshold, IncidentID: inc.ID, RuleID: inc.RuleID}
 	switch inc.Kind {
 	case KindNodeDisk:

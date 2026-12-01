@@ -4,6 +4,7 @@ import { PageHeader } from '@/components/common'
 import { pageDefaults } from '@/components/route-defaults'
 import { CliGrantsSection } from '@/components/cli-grants'
 import { AgentConnectSection } from '@/components/agent-connect'
+import { ChatIdentitiesSection } from '@/components/chat-identities'
 import { AccountProfileSection, AccountSecuritySection } from '@/components/account-security'
 import { toast } from '@/components/ui/feedback'
 import { tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
@@ -66,7 +67,7 @@ function AccountPage() {
           </Link>
         ))}
       </nav>
-      {tab === 'profile' && <AccountProfileSection />}
+      {tab === 'profile' && <div className="flex min-w-0 flex-col gap-8"><AccountProfileSection /><ChatIdentitiesSection /></div>}
       {tab === 'security' && <AccountSecuritySection org={org} linkError={linkError} onDismissLinkError={() => setLinkError(undefined)} />}
       {tab === 'access' && <div className="flex min-w-0 flex-col gap-8"><CliGrantsSection /><AgentConnectSection /></div>}
     </div>

@@ -165,7 +165,48 @@ const (
 	wecomContentMax = 4096 // bytes, the platform's markdown limit
 )
 
-func (n *Notifier) sendChat(ctx context.Context, kind string, sec channelSecret, e Event, title, text string) error {
+// FeishuApprovalActionElement builds the interactive Approve/Reject action element for a Feishu card.
+func FeishuApprovalActionElement(lang, deploymentID, link string) map[string]any {
+	approveLabel, rejectLabel := "Approve", "Reject"
+	if lang != "en" {
+		approveLabel, rejectLabel = "批准发布", "拒绝发布"
+	}
+	actions := []any{
+		map[string]any{
+			"tag":  "button",
+			"type": "primary",
+			"text": map[string]string{"tag": "plain_text", "content": approveLabel},
+			"value": map[string]string{
+				"action":        "approve",
+				"deployment_id": deploymentID,
+			},
+		},
+		map[string]any{
+			"tag":  "button",
+			"type": "danger",
+			"text": map[string]string{"tag": "plain_text", "content": rejectLabel},
+			"value": map[string]string{
+				"action":        "reject",
+				"deployment_id": deploymentID,
+			},
+		},
+	}
+	if link != "" && strings.HasPrefix(link, "https://") {
+		openLabel := "Open in Berth"
+		if lang != "en" {
+			openLabel = "在 Berth 中查看"
+		}
+		actions = append(actions, map[string]any{
+			"tag":  "button",
+			"type": "default",
+			"text": map[string]string{"tag": "plain_text", "content": openLabel},
+			"url":  link,
+		})
+	}
+	return map[string]any{"tag": "action", "actions": actions}
+}
+
+func (n *Notifier) sendChat(ctx context.Context, kind string, sec channelSecret, lang string, e Event, title, text string) error {
 	now := n.cfg.Now()
 	var (
 		target = sec.URL
@@ -186,12 +227,18 @@ func (n *Notifier) sendChat(ctx context.Context, kind string, sec channelSecret,
 		return n.post(ctx, target, body, nil)
 	case "feishu":
 		template := map[string]string{"bad": "red", "warn": "orange", "good": "green"}[tone(e)]
+		elements := []any{
+			map[string]any{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": clipBytes(text, feishuTextMax)}},
+		}
+		if e.Kind == ApprovalRequested && e.DeploymentID != "" && !e.Test {
+			elements = append(elements, FeishuApprovalActionElement(lang, e.DeploymentID, e.Link))
+		}
 		msg := map[string]any{
 			"msg_type": "interactive",
 			"card": map[string]any{
 				"config":   map[string]any{"wide_screen_mode": true},
 				"header":   map[string]any{"template": template, "title": map[string]string{"tag": "plain_text", "content": clipRunes(title, feishuTitleMax)}},
-				"elements": []any{map[string]any{"tag": "div", "text": map[string]string{"tag": "plain_text", "content": clipBytes(text, feishuTextMax)}}},
+				"elements": elements,
 			},
 		}
 		if sec.SigningSecret != "" {
@@ -304,8 +351,10 @@ func scrubSecrets(msg string, sec channelSecret) string {
 			}
 		}
 	}
-	if sec.SigningSecret != "" {
-		parts = append(parts, sec.SigningSecret)
+	for _, secretVal := range []string{sec.SigningSecret, sec.BotToken, sec.RoutingKey, sec.AuthToken, sec.Password, sec.AppToken} {
+		if secretVal != "" {
+			parts = append(parts, secretVal)
+		}
 	}
 	for _, p := range parts {
 		if p != "" && p != "/" {

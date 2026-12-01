@@ -17,15 +17,26 @@ import {
   type AlertKindInfo,
   type AlertRule,
   type AlertRuleInput,
+  type AlertSilence,
+  type AlertSilenceInput,
   type IncidentState,
   type RuleForm,
   type RuleFormErrors,
 } from '@/lib/alerts'
-import type { Environment, List } from '@/lib/types'
+import { normalizeRole, type Environment, type List } from '@/lib/types'
+import { fromLocalInput, toLocalInput } from '@/lib/release'
 import { cn } from '@/lib/utils'
 import { errorText, fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import {
+  can,
+  canManageAnyMonitorsOrSilences,
+  canManageMonitorsOrSilences,
+  effectiveProjectRoleFor,
+  toastError,
+  useOrgMembership,
+  useOrgRole,
+} from '@/components/shell'
 import { ErrorState, Segmented } from '@/components/common'
 import { ConfirmDialog } from '@/components/confirm'
 import { ListSkeleton } from '@/components/loading-skeleton'
@@ -33,10 +44,12 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
+import { DatePicker, splitLocal } from '@/components/ui/date-picker'
 import { Field, Input, NativeSelect } from '@/components/ui/input'
 import { Switch } from '@/components/ui/menu'
 import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { Pagination, useCursorPagination } from '@/components/ui/pagination'
+import { TimeSelect } from '@/components/ui/time-select'
 
 // ---------- formatting ----------
 
@@ -103,6 +116,10 @@ export function incidentValue(t: Messages, lang: Lang, i: Pick<AlertIncident, 'k
       return v.storage_disk(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
     case 'storage_amplification':
       return v.storage_amplification(fmtNum(lang, i.value))
+    case 'autoscale_blocked':
+      return v.autoscale_blocked(i.value)
+    case 'autoscale_at_max':
+      return v.autoscale_at_max(i.value, i.threshold)
     default:
       return v.percent(fmtNum(lang, i.value), fmtNum(lang, i.threshold))
   }
@@ -723,11 +740,17 @@ function IncidentRow({ org, incident: i, t, lang, now }: { org: string; incident
   )
   return (
     <li className="flex flex-col gap-1.5 px-4 py-3 sm:flex-row sm:items-start sm:gap-4" data-testid="incident-row" data-state={i.state}>
-      <div className="flex shrink-0 sm:w-24">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 sm:w-28">
         <Badge tone={firing ? 'danger' : 'ok'}>
           {firing ? <Siren /> : <CircleCheck />}
           {t.alerts.incidents.state[i.state]}
         </Badge>
+        {i.silenced && (
+          <Badge tone="neutral">
+            <BellOff />
+            {t.alerts.incidents.silencedBadge}
+          </Badge>
+        )}
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-base">
@@ -767,4 +790,281 @@ export function useFiringCount(org: string, enabled = true): number {
     retry: false,
   })
   return firing.data?.items.length ?? 0
+}
+
+// ---------- silences ----------
+
+export function AlertSilencesPanel({ org }: { org: string }) {
+  const t = useT()
+  const lang = useLang()
+  const qc = useQueryClient()
+  const membership = useOrgMembership(org)
+  const canWrite = canManageAnyMonitorsOrSilences(membership)
+  const canManageSilence = (s: AlertSilence) => {
+    if (!membership) return false
+    if (s.project_id) {
+      return canManageMonitorsOrSilences(effectiveProjectRoleFor(membership, s.project_id))
+    }
+    return membership.access_scope !== 'selected_projects' && canManageMonitorsOrSilences(normalizeRole(membership.role))
+  }
+  const silencesQ = useQuery(q.alertSilences(org))
+  const kindsQ = useQuery(q.alertKinds(org))
+  const cat = useOrgCatalog(org)
+  const [creating, setCreating] = React.useState(false)
+  const [removing, setRemoving] = React.useState<AlertSilence | null>(null)
+
+  const del = useMutation({
+    mutationFn: (s: AlertSilence) => api.deleteAlertSilence(org, s.id),
+    onSuccess: () => {
+      toast(t.alerts.silences.deleted)
+      void qc.invalidateQueries({ queryKey: qk.alertSilences(org) })
+    },
+    onError: (e) => toastError(t, e),
+    onSettled: () => setRemoving(null),
+  })
+
+  if (silencesQ.isPending) return <ListSkeleton rows={3} />
+  if (silencesQ.isError) return <ErrorState error={silencesQ.error} onRetry={() => void silencesQ.refetch()} />
+
+  const items = silencesQ.data.items
+  const now = Date.now()
+  const statusOf = (s: AlertSilence) => {
+    if (s.active) return 'active'
+    return Date.parse(s.starts_at) > now ? 'scheduled' : 'expired'
+  }
+  const describeScope = (s: AlertSilence) => {
+    const parts: string[] = []
+    if (s.service_id) {
+      const svc = cat.service(s.service_id)
+      parts.push(t.alerts.scope.service(svc?.name ?? s.service_id))
+    } else if (s.project_id) {
+      parts.push(t.alerts.scope.project(cat.project(s.project_id) ?? s.project_id))
+    } else {
+      parts.push(t.alerts.silences.allScope)
+    }
+    if (s.kind) parts.push(kindName(t, s.kind))
+    return parts.join(' · ')
+  }
+
+  return (
+    <div className="flex flex-col gap-4" data-testid="alert-silences-panel">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="font-desc text-sm text-description">{t.alerts.silences.description}</p>
+        {canWrite && items.length > 0 && (
+          <Button variant="primary" size="sm" onClick={() => setCreating(true)}>
+            <Plus />
+            {t.alerts.silences.create}
+          </Button>
+        )}
+      </div>
+      {!canWrite && <Callout>{t.alerts.silences.readonly}</Callout>}
+      <Card>
+        {items.length === 0 ? (
+          <EmptyState
+            icon={BellOff}
+            title={t.alerts.silences.emptyTitle}
+            body={t.alerts.silences.emptyBody}
+            action={
+              canWrite ? (
+                <Button variant="primary" onClick={() => setCreating(true)}>
+                  <Plus />
+                  {t.alerts.silences.create}
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <ul className="divide-y divide-border-light">
+            {items.map((s) => {
+              const st = statusOf(s)
+              return (
+                <li key={s.id} className="flex flex-wrap items-start justify-between gap-4 px-4 py-3.5">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge tone={st === 'active' ? 'warn' : st === 'scheduled' ? 'accent' : 'neutral'}>
+                        {t.alerts.silences[st]}
+                      </Badge>
+                      <span className="font-medium text-title">{describeScope(s)}</span>
+                    </div>
+                    {s.reason && <p className="font-desc text-sm text-body [overflow-wrap:anywhere]">{s.reason}</p>}
+                    <p className="font-desc text-xs tabular-nums text-description">
+                      {fmtDateTime(lang, s.starts_at)} – {fmtDateTime(lang, s.ends_at)}
+                    </p>
+                  </div>
+                  {canManageSilence(s) && (
+                    <Button size="icon-sm" variant="danger-ghost" aria-label={t.common.delete} onClick={() => setRemoving(s)}>
+                      <Trash2 />
+                    </Button>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </Card>
+      {creating && <SilenceDialog org={org} catalog={cat} kinds={kindsQ.data ?? []} onClose={() => setCreating(false)} />}
+      <ConfirmDialog
+        open={!!removing}
+        onOpenChange={(o) => !o && setRemoving(null)}
+        title={t.alerts.silences.deleteTitle}
+        body={t.alerts.silences.deleteBody}
+        danger
+        confirmLabel={t.common.delete}
+        loading={del.isPending}
+        onConfirm={() => removing && del.mutate(removing)}
+      />
+    </div>
+  )
+}
+
+function SilenceDialog({ org, catalog, kinds, onClose }: { org: string; catalog: OrgCatalog; kinds: AlertKindInfo[]; onClose: () => void }) {
+  const t = useT()
+  const lang = useLang()
+  const qc = useQueryClient()
+  const membership = useOrgMembership(org)
+  const isRestricted = normalizeRole(membership?.role) !== 'owner' && membership?.access_scope === 'selected_projects'
+  const canOrgWide = !isRestricted && canManageMonitorsOrSilences(normalizeRole(membership?.role))
+  const writableProjects = React.useMemo(
+    () => catalog.projects.filter((p) => canManageMonitorsOrSilences(effectiveProjectRoleFor(membership, p.id))),
+    [catalog.projects, membership],
+  )
+  const [projectId, setProjectId] = React.useState(() => (canOrgWide ? '' : (writableProjects[0]?.id ?? '')))
+  const [serviceId, setServiceId] = React.useState('')
+  const [kind, setKind] = React.useState('')
+  const [duration, setDuration] = React.useState<'1h' | '2h' | '4h' | '24h' | 'custom'>('2h')
+  const [customEndISO, setCustomEndISO] = React.useState(() => new Date(Date.now() + 2 * 3600_000).toISOString())
+  const [reason, setReason] = React.useState('')
+  React.useEffect(() => {
+    if (!canOrgWide && (!projectId || !writableProjects.some((p) => p.id === projectId))) {
+      setProjectId(writableProjects[0]?.id ?? '')
+      setServiceId('')
+    }
+  }, [canOrgWide, projectId, writableProjects])
+  const services = projectId ? catalog.servicesOf(projectId) : []
+
+  const create = useMutation({
+    mutationFn: () => {
+      const hours: Record<string, number> = { '1h': 1, '2h': 2, '4h': 4, '24h': 24 }
+      const endsAt = duration === 'custom' ? customEndISO : new Date(Date.now() + (hours[duration] ?? 2) * 3600_000).toISOString()
+      const body: AlertSilenceInput = {
+        ...(projectId ? { project_id: projectId } : {}),
+        ...(serviceId ? { service_id: serviceId } : {}),
+        ...(kind ? { kind } : {}),
+        reason: reason.trim(),
+        ends_at: endsAt,
+      }
+      return api.createAlertSilence(org, body)
+    },
+    onSuccess: () => {
+      toast(t.alerts.silences.created)
+      void qc.invalidateQueries({ queryKey: qk.alertSilences(org) })
+      onClose()
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const [customDate, customTime] = splitLocal(toLocalInput(customEndISO))
+  const setCustomMoment = (d: string, tm: string) => setCustomEndISO(d ? fromLocalInput(`${d}T${tm || '00:00'}`) : '')
+  const disabled = (!canOrgWide && !projectId) || (duration === 'custom' && (!customEndISO || Number.isNaN(Date.parse(customEndISO))))
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && !create.isPending && onClose()}>
+      <DialogContent
+        title={t.alerts.silences.createTitle}
+        description={t.alerts.silences.description}
+        footer={
+          <>
+            <Button onClick={onClose} disabled={create.isPending}>
+              {t.common.cancel}
+            </Button>
+            <Button type="submit" form="create-silence" variant="primary" loading={create.isPending} disabled={disabled}>
+              {t.alerts.silences.create}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id="create-silence"
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault()
+            create.mutate()
+          }}
+        >
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label={t.alerts.silences.project} htmlFor="sil-project">
+              <NativeSelect
+                id="sil-project"
+                value={projectId}
+                onChange={(e) => {
+                  setProjectId(e.target.value)
+                  setServiceId('')
+                }}
+              >
+                {canOrgWide && <option value="">{t.alerts.silences.allProjects}</option>}
+                {writableProjects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+            <Field label={t.alerts.silences.service} htmlFor="sil-service">
+              <NativeSelect id="sil-service" value={serviceId} disabled={!projectId || services.length === 0} onChange={(e) => setServiceId(e.target.value)}>
+                <option value="">{t.alerts.silences.allServices}</option>
+                {services.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+          </div>
+          <Field label={t.alerts.silences.kind} htmlFor="sil-kind">
+            <NativeSelect id="sil-kind" value={kind} onChange={(e) => setKind(e.target.value)}>
+              <option value="">{t.alerts.silences.allKinds}</option>
+              {kinds.map((k) => (
+                <option key={k.kind} value={k.kind}>
+                  {kindName(t, k.kind)}
+                </option>
+              ))}
+            </NativeSelect>
+          </Field>
+          <Field label={t.alerts.silences.duration} htmlFor="sil-duration">
+            <NativeSelect id="sil-duration" value={duration} onChange={(e) => setDuration(e.target.value as typeof duration)}>
+              {(['1h', '2h', '4h', '24h', 'custom'] as const).map((d) => (
+                <option key={d} value={d}>
+                  {t.alerts.silences.durations[d]}
+                </option>
+              ))}
+            </NativeSelect>
+          </Field>
+          {duration === 'custom' && (
+            <Field label={t.alerts.silences.endsAt} htmlFor="sil-ends-at">
+              <div className="flex gap-2">
+                <DatePicker
+                  id="sil-ends-at"
+                  className="min-w-0 flex-1"
+                  lang={lang}
+                  labels={t.common.datePicker}
+                  value={customDate}
+                  onChange={(d) => setCustomMoment(d, customTime)}
+                />
+                <TimeSelect
+                  className="w-28 shrink-0"
+                  aria-label={t.alerts.silences.endsAt}
+                  disabled={!customDate}
+                  value={customTime || '00:00'}
+                  onChange={(tm) => setCustomMoment(customDate, tm)}
+                />
+              </div>
+            </Field>
+          )}
+          <Field label={t.alerts.silences.reason} htmlFor="sil-reason">
+            <Input id="sil-reason" maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} placeholder={t.alerts.silences.reasonPlaceholder} />
+          </Field>
+        </form>
+      </DialogContent>
+    </Dialog>
+  )
 }

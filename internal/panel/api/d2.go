@@ -23,14 +23,13 @@ type D2 interface {
 }
 
 func (s *server) d2Routes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	base := "/projects/{project}/d2"
 	r.Get(base, s.getD2)
-	r.With(member).Put(base, s.putD2)
-	r.With(member).Post(base+"/bindings", s.bindD2)
-	r.With(member).Delete(base+"/bindings/{service}", s.unbindD2)
-	r.With(member).Post(base+"/query", s.queryD2)
-	r.With(member).Post(base+"/data", s.browseD2)
+	r.With(s.requireArch).Put(base, s.putD2)
+	r.With(s.requireArch).Post(base+"/bindings", s.bindD2)
+	r.With(s.requireArch).Delete(base+"/bindings/{service}", s.unbindD2)
+	r.With(s.requireNonViewer).Post(base+"/query", s.queryD2)
+	r.With(s.requireNonViewer).Post(base+"/data", s.browseD2)
 }
 
 func (s *server) d2Scope(w http.ResponseWriter, r *http.Request) (org, project string, ok bool) {

@@ -73,7 +73,18 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 		return &agentpb.EdgeStatus{Port: int32(r.port), Error: why}
 	}
 	ok, why := srv.Running()
-	return &agentpb.EdgeStatus{Running: ok, Port: int32(r.port), Error: why, Cache: srv.CacheStatus(), Analytics: analyticsHosts(srv.AnalyticsCounts())}
+	svcMetrics, winSec, atUnix, bounds := srv.LatencySnapshot()
+	return &agentpb.EdgeStatus{
+		Running:               ok,
+		Port:                  int32(r.port),
+		Error:                 why,
+		Cache:                 srv.CacheStatus(),
+		Analytics:             analyticsHosts(srv.AnalyticsCounts()),
+		ServiceMetrics:        svcMetrics,
+		MetricsWindowSeconds:  winSec,
+		MetricsAtUnix:         atUnix,
+		LatencyBucketBoundsMs: bounds,
+	}
 }
 
 func analyticsHosts(counts map[string]map[string]uint64) []*agentpb.EdgeAnalyticsHost {

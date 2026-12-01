@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -239,5 +240,77 @@ func TestHTTPMetricsFlushIngressAndDomainMapping(t *testing.T) {
 	}
 	if len(ps) != 1 || ps[0].QPS != 5 || ps[0].Statuses[200] != 40 || ps[0].Statuses[500] != 10 {
 		t.Fatalf("mapped metrics %+v", ps)
+	}
+}
+
+func TestEdgeLatencyValidationMergeAndEviction(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	base := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Invalid bounds (non-increasing / non-positive) are rejected and ignored.
+	m.addEdgeLatency("bad_bounds", base, &agentpb.EdgeStatus{
+		MetricsAtUnix:         base.Unix(),
+		LatencyBucketBoundsMs: []int32{100, 100, 50},
+		ServiceMetrics: []*agentpb.EdgeServiceLatency{{
+			ServiceId: "svc1", EnvironmentId: "env1",
+			LatencyBuckets: []uint64{1, 1, 1}, SampleCount: 3, AvgInFlight: 5,
+		}},
+	})
+	if len(m.edgeLatency) != 0 {
+		t.Fatalf("invalid bounds should be rejected, got %+v", m.edgeLatency)
+	}
+
+	// 2. NaN / +Inf / negative AvgInFlight are clamped to 0 and never corrupt aggregation.
+	bounds := []int32{50, 200, 1000}
+	m.addEdgeLatency("nod1", base, &agentpb.EdgeStatus{
+		MetricsAtUnix:         base.Unix(),
+		LatencyBucketBoundsMs: bounds,
+		ServiceMetrics: []*agentpb.EdgeServiceLatency{
+			{ServiceId: "svc_nan", EnvironmentId: "env1", LatencyBuckets: []uint64{10, 0, 0}, SampleCount: 10, AvgInFlight: math.NaN()},
+			{ServiceId: "svc_inf", EnvironmentId: "env1", LatencyBuckets: []uint64{10, 0, 0}, SampleCount: 10, AvgInFlight: math.Inf(1)},
+			{ServiceId: "svc_neg", EnvironmentId: "env1", LatencyBuckets: []uint64{10, 0, 0}, SampleCount: 10, AvgInFlight: -3.5},
+			{ServiceId: "svc_ok", EnvironmentId: "env1", LatencyBuckets: []uint64{0, 10, 0}, SampleCount: 10, AvgInFlight: 4.0},
+		},
+	})
+	// 3. Second node with mismatched bounds does NOT corrupt svc_ok's histogram buckets during merge.
+	m.addEdgeLatency("nod2", base, &agentpb.EdgeStatus{
+		MetricsAtUnix:         base.Unix(),
+		LatencyBucketBoundsMs: []int32{10, 500, 5000},
+		ServiceMetrics: []*agentpb.EdgeServiceLatency{
+			{ServiceId: "svc_ok", EnvironmentId: "env1", LatencyBuckets: []uint64{0, 0, 1000}, SampleCount: 1000, AvgInFlight: 2.0},
+		},
+	})
+
+	load, ok := m.EdgeLoad(base.Add(5*time.Second), 2*time.Minute)
+	if !ok {
+		t.Fatal("expected haveEdge=true")
+	}
+	for _, id := range []string{"svc_nan", "svc_inf", "svc_neg"} {
+		el := load[[2]string{id, "env1"}]
+		if math.IsNaN(el.AvgInFlight) || math.IsInf(el.AvgInFlight, 0) || el.AvgInFlight != 0 {
+			t.Fatalf("%s AvgInFlight = %v, want 0", id, el.AvgInFlight)
+		}
+	}
+	okLoad := load[[2]string{"svc_ok", "env1"}]
+	if okLoad.AvgInFlight != 6.0 {
+		t.Fatalf("svc_ok AvgInFlight = %v, want 6.0 (4.0+2.0)", okLoad.AvgInFlight)
+	}
+	// If mismatched nod2's 1000x 5000ms bucket had been merged into nod1's 1000ms bucket, P95 would be ~1000ms instead of <=200ms!
+	if !okLoad.HaveP95 || okLoad.P95LatencyMS > 250 {
+		t.Fatalf("mismatched bounds corrupted P95: %+v", okLoad)
+	}
+
+	// 4. dropHTTP evicts dropped node; flushHTTP evicts expired nodes.
+	m.dropHTTP("nod2")
+	if _, exists := m.edgeLatency["nod2"]; exists {
+		t.Fatal("dropHTTP did not evict nod2 from edgeLatency")
+	}
+	if err := m.flushHTTP(ctx, base.Add(3*time.Minute), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.edgeLatency) != 0 {
+		t.Fatalf("flushHTTP did not evict stale edgeLatency nodes: %+v", m.edgeLatency)
 	}
 }

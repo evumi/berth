@@ -1,7 +1,7 @@
 // Pure helpers of release controls (freeze windows, policies) and of the deployment kinds they
 // add (scale bookkeeping, "waiting for approval").
 import { ApiError } from './api'
-import type { Deployment, DeployStatus, FreezeWindow, ReleasePolicy, ReleasePolicyBody } from './types'
+import type { Deployment, DeployStatus, FreezeWindow, ReleasePolicy, ReleasePolicyBody, ReleaseRole } from './types'
 
 /** What a deployment shows as its status: the API status, or one of the two derived states. */
 export type StatusKey = DeployStatus | 'awaiting_approval' | 'scale_done'
@@ -28,12 +28,39 @@ export function envStatusKey(st: { status?: DeployStatus; awaiting_approval?: bo
 /** The server refused a release because a freeze window is open. */
 export const isFrozenError = (e: unknown): e is ApiError => e instanceof ApiError && e.code === 'release_frozen'
 
+export const RELEASE_ROLES: readonly ReleaseRole[] = ['owner', 'eng', 'qa']
+
+/** Normalize a release role set: owner is always included, member maps to eng, canonical order. */
+export function normalizeReleaseRoles(roles: readonly string[] | undefined, legacy: string | undefined, fallback: readonly ReleaseRole[]): ReleaseRole[] {
+  const set = new Set<ReleaseRole>(['owner'])
+  if (roles && roles.length > 0) {
+    for (const r of roles) {
+      if (r === 'owner' || r === 'eng' || r === 'qa') set.add(r)
+      else if (r === 'member') set.add('eng')
+    }
+  } else if (legacy) {
+    if (legacy === 'member' || legacy === 'eng') set.add('eng')
+    else if (legacy === 'qa') set.add('qa')
+  } else {
+    for (const r of fallback) set.add(r)
+  }
+  return RELEASE_ROLES.filter((r) => set.has(r))
+}
+
+function legacyFromRoles(roles: readonly ReleaseRole[]): 'owner' | 'eng' | 'qa' {
+  if (roles.includes('eng')) return 'eng'
+  if (roles.includes('qa')) return 'qa'
+  return 'owner'
+}
+
 /** Defaults of a policy being created (nothing required, so saving it changes little). */
 export function emptyPolicy(): ReleasePolicy {
   return {
-    deployers: 'member',
+    deployers: 'eng',
+    deployer_roles: ['owner', 'eng'],
     required_approvals: 0,
     approvers: 'owner',
+    approver_roles: ['owner'],
     forbid_self_approval: false,
     rollback_needs_approval: false,
     approval_timeout_hours: 24,
@@ -87,7 +114,16 @@ export function normalizeFreeze(w: FreezeWindow): FreezeWindow {
 }
 
 export function normalizePolicy(p: ReleasePolicy): ReleasePolicy {
-  return { ...p, freezes: (p.freezes ?? []).map(normalizeFreeze) }
+  const deployer_roles = normalizeReleaseRoles(p.deployer_roles, p.deployers, ['owner', 'eng'])
+  const approver_roles = normalizeReleaseRoles(p.approver_roles, p.approvers, ['owner'])
+  return {
+    ...p,
+    deployers: legacyFromRoles(deployer_roles),
+    deployer_roles,
+    approvers: legacyFromRoles(approver_roles),
+    approver_roles,
+    freezes: (p.freezes ?? []).map(normalizeFreeze),
+  }
 }
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/
@@ -133,8 +169,10 @@ export function policyBody(p: ReleasePolicy): ReleasePolicyBody {
   const n = normalizePolicy(p)
   return {
     deployers: n.deployers,
+    deployer_roles: n.deployer_roles,
     required_approvals: clampInt(n.required_approvals, 0, 3),
     approvers: n.approvers,
+    approver_roles: n.approver_roles,
     forbid_self_approval: !!n.forbid_self_approval,
     rollback_needs_approval: !!n.rollback_needs_approval,
     approval_timeout_hours: clampInt(n.approval_timeout_hours, 1, 168),

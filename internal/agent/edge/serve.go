@@ -159,6 +159,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.scriptRequest(w, r, e) {
 		return
 	}
+	if e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
+		done := s.latency.begin(e.cfg.GetServiceId(), e.cfg.GetEnvId())
+		defer done()
+	}
 	if e.static != nil {
 		s.serveStatic(w, r, t, e, v, rid)
 		return

@@ -147,7 +147,7 @@ func (s *orgStore) EnsureAlertRules(ctx context.Context, rules []store.AlertRule
 // ---------- incidents ----------
 
 const alertIncidentCols = `id, org_id, rule_id, kind, target_key, target_name, project_id, service_id, environment_id, node_id,
-	monitor_id, state, started_at, resolved_at, notified_at, value, threshold`
+	monitor_id, state, started_at, resolved_at, notified_at, value, threshold, silenced`
 
 func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([]store.AlertIncident, error) {
 	rows, err := s.d.q.QueryContext(ctx, q, args...)
@@ -159,11 +159,13 @@ func (s *orgStore) queryIncidents(ctx context.Context, q string, args ...any) ([
 	for rows.Next() {
 		var i store.AlertIncident
 		var started, resolved, notified int64
+		var silenced int
 		if err := rows.Scan(&i.ID, &i.OrgID, &i.RuleID, &i.Kind, &i.TargetKey, &i.TargetName, &i.ProjectID, &i.ServiceID,
-			&i.EnvironmentID, &i.NodeID, &i.MonitorID, &i.State, &started, &resolved, &notified, &i.Value, &i.Threshold); err != nil {
+			&i.EnvironmentID, &i.NodeID, &i.MonitorID, &i.State, &started, &resolved, &notified, &i.Value, &i.Threshold, &silenced); err != nil {
 			return nil, err
 		}
 		i.StartedAt, i.ResolvedAt, i.NotifiedAt = fromTS(started), fromTS(resolved), fromTS(notified)
+		i.Silenced = silenced != 0
 		out = append(out, i)
 	}
 	return out, rows.Err()
@@ -208,12 +210,13 @@ func (s *orgStore) PutAlertIncident(ctx context.Context, i *store.AlertIncident)
 	i.OrgID = s.org
 	// An id that exists in another org matches the key but not the WHERE: nothing is written
 	// and the caller gets core.ErrNotFound.
-	res, err := s.d.q.ExecContext(ctx, `INSERT INTO alert_incidents(`+alertIncidentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	res, err := s.d.q.ExecContext(ctx, `INSERT INTO alert_incidents(`+alertIncidentCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET rule_id = excluded.rule_id, target_name = excluded.target_name, state = excluded.state,
-		resolved_at = excluded.resolved_at, notified_at = excluded.notified_at, value = excluded.value, threshold = excluded.threshold
+		resolved_at = excluded.resolved_at, notified_at = excluded.notified_at, value = excluded.value, threshold = excluded.threshold,
+		silenced = excluded.silenced
 		WHERE alert_incidents.org_id = excluded.org_id`,
 		i.ID, s.org, i.RuleID, i.Kind, i.TargetKey, i.TargetName, i.ProjectID, i.ServiceID, i.EnvironmentID, i.NodeID, i.MonitorID,
-		i.State, ts(i.StartedAt), ts(i.ResolvedAt), ts(i.NotifiedAt), i.Value, i.Threshold)
+		i.State, ts(i.StartedAt), ts(i.ResolvedAt), ts(i.NotifiedAt), i.Value, i.Threshold, b2i(i.Silenced))
 	if err != nil {
 		return mapErr(err, "alert incident")
 	}
@@ -221,6 +224,82 @@ func (s *orgStore) PutAlertIncident(ctx context.Context, i *store.AlertIncident)
 		return fmt.Errorf("alert incident %s: %w", i.ID, core.ErrNotFound)
 	}
 	return nil
+}
+
+// ---------- silences ----------
+
+const alertSilenceCols = `id, org_id, rule_id, project_id, service_id, kind, reason, starts_at, ends_at, created_by, created_at`
+
+func scanAlertSilence(sc scanner) (*store.AlertSilence, error) {
+	var sl store.AlertSilence
+	var starts, ends, created int64
+	if err := sc.Scan(&sl.ID, &sl.OrgID, &sl.RuleID, &sl.ProjectID, &sl.ServiceID, &sl.Kind, &sl.Reason, &starts, &ends, &sl.CreatedBy, &created); err != nil {
+		return nil, err
+	}
+	sl.StartsAt, sl.EndsAt, sl.CreatedAt = fromTS(starts), fromTS(ends), fromTS(created)
+	return &sl, nil
+}
+
+func (s *orgStore) AlertSilences(ctx context.Context) ([]store.AlertSilence, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+alertSilenceCols+` FROM alert_silences WHERE org_id = ? ORDER BY ends_at DESC, created_at DESC, id`, s.org)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []store.AlertSilence{}
+	for rows.Next() {
+		sl, err := scanAlertSilence(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *sl)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) AlertSilence(ctx context.Context, id string) (*store.AlertSilence, error) {
+	sl, err := scanAlertSilence(s.d.q.QueryRowContext(ctx, `SELECT `+alertSilenceCols+` FROM alert_silences WHERE org_id = ? AND id = ?`, s.org, id))
+	return sl, mapErr(err, "alert silence")
+}
+
+func (s *orgStore) CreateAlertSilence(ctx context.Context, sl *store.AlertSilence) error {
+	return s.tx(ctx, func(t *orgStore) error {
+		if _, err := t.Get(ctx); err != nil {
+			return err
+		}
+		if sl.RuleID != "" {
+			if _, err := t.AlertRule(ctx, sl.RuleID); err != nil {
+				return err
+			}
+		}
+		if err := t.alertScope(ctx, sl.ProjectID, sl.ServiceID, ""); err != nil {
+			return err
+		}
+		if sl.ID == "" {
+			sl.ID = ids.New("sil")
+		}
+		if sl.CreatedAt.IsZero() {
+			sl.CreatedAt = now()
+		}
+		if sl.StartsAt.IsZero() {
+			sl.StartsAt = sl.CreatedAt
+		}
+		sl.OrgID = t.org
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO alert_silences(`+alertSilenceCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			sl.ID, t.org, sl.RuleID, sl.ProjectID, sl.ServiceID, sl.Kind, sl.Reason, ts(sl.StartsAt), ts(sl.EndsAt), sl.CreatedBy, ts(sl.CreatedAt))
+		return mapErr(err, "alert silence")
+	})
+}
+
+func (s *orgStore) UpdateAlertSilence(ctx context.Context, sl *store.AlertSilence) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE alert_silences SET reason = ?, starts_at = ?, ends_at = ? WHERE org_id = ? AND id = ?`,
+		sl.Reason, ts(sl.StartsAt), ts(sl.EndsAt), s.org, sl.ID)
+	return affected(res, err, "alert silence")
+}
+
+func (s *orgStore) DeleteAlertSilence(ctx context.Context, id string) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM alert_silences WHERE org_id = ? AND id = ?`, s.org, id)
+	return affected(res, err, "alert silence")
 }
 
 // ---------- uptime monitors ----------

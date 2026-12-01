@@ -96,8 +96,8 @@ func (s *systemStore) CreateOrg(ctx context.Context, o *core.Org, ownerID string
 			VALUES (?,?,?,?,?,?,?,?,?)`, o.ID, o.Slug, o.Name, ts(o.CreatedAt), o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB); err != nil {
 			return mapErr(err, "org")
 		}
-		if _, err := t.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, created_at) VALUES (?,?,?,?)`,
-			o.ID, ownerID, core.RoleOwner, ts(o.CreatedAt)); err != nil {
+		if _, err := t.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, access_scope, created_at) VALUES (?,?,?,?,?)`,
+			o.ID, ownerID, core.RoleOwner, core.ScopeAllProjects, ts(o.CreatedAt)); err != nil {
 			return mapErr(err, "membership")
 		}
 		key.OrgID = o.ID
@@ -126,7 +126,7 @@ func scanOrg(s scanner, extra ...any) (*core.Org, error) {
 }
 
 func (s *systemStore) OrgsForUser(ctx context.Context, userID string) ([]core.Org, []core.Membership, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT `+orgCols+`, m.role, m.created_at FROM memberships m JOIN orgs o ON o.id = m.org_id
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+orgCols+`, m.role, m.access_scope, m.created_at FROM memberships m JOIN orgs o ON o.id = m.org_id
 		WHERE m.user_id = ? ORDER BY o.created_at, o.id`, userID)
 	if err != nil {
 		return nil, nil, err
@@ -135,28 +135,36 @@ func (s *systemStore) OrgsForUser(ctx context.Context, userID string) ([]core.Or
 	var orgs []core.Org
 	var ms []core.Membership
 	for rows.Next() {
-		var role string
+		var role, scope string
 		var mcreated int64
-		o, err := scanOrg(rows, &role, &mcreated)
+		o, err := scanOrg(rows, &role, &scope, &mcreated)
 		if err != nil {
 			return nil, nil, err
 		}
 		orgs = append(orgs, *o)
-		ms = append(ms, core.Membership{OrgID: o.ID, UserID: userID, Role: core.Role(role), CreatedAt: fromTS(mcreated)})
+		ms = append(ms, core.Membership{
+			OrgID:       o.ID,
+			UserID:      userID,
+			Role:        core.NormalizeRole(core.Role(role)),
+			AccessScope: core.NormalizeAccessScope(core.AccessScope(scope)),
+			CreatedAt:   fromTS(mcreated),
+		})
 	}
 	return orgs, ms, rows.Err()
 }
 
 func (s *systemStore) Membership(ctx context.Context, orgID, userID string) (*core.Membership, error) {
 	var m core.Membership
-	var role string
+	var role, scope string
 	var created int64
-	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, user_id, role, created_at FROM memberships WHERE org_id = ? AND user_id = ?`,
-		orgID, userID).Scan(&m.OrgID, &m.UserID, &role, &created)
+	err := s.d.q.QueryRowContext(ctx, `SELECT org_id, user_id, role, access_scope, created_at FROM memberships WHERE org_id = ? AND user_id = ?`,
+		orgID, userID).Scan(&m.OrgID, &m.UserID, &role, &scope, &created)
 	if err != nil {
 		return nil, mapErr(err, "membership")
 	}
-	m.Role, m.CreatedAt = core.Role(role), fromTS(created)
+	m.Role = core.NormalizeRole(core.Role(role))
+	m.AccessScope = core.NormalizeAccessScope(core.AccessScope(scope))
+	m.CreatedAt = fromTS(created)
 	return &m, nil
 }
 

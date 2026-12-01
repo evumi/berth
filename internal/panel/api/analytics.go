@@ -57,11 +57,11 @@ const (
 // analyticsRoutes mounts the service and organization analytics routes under /orgs/{org}. Reads
 // and reports need only membership (viewers included); connecting, binding and unbinding need
 // member, and provider or connection removal needs owner.
-func (s *server) analyticsRoutes(r chi.Router, member, owner func(http.Handler) http.Handler) {
+func (s *server) analyticsRoutes(r chi.Router, orgWide, member, owner func(http.Handler) http.Handler) {
 	r = r.With(noStore)
-	r.Get("/analytics/providers", s.listAnalyticsProviders)
+	r.With(orgWide).Get("/analytics/providers", s.listAnalyticsProviders)
 	r.With(owner).Delete("/analytics/providers/{provider}", s.deleteAnalyticsProvider)
-	r.Get("/analytics/connections", s.listAnalyticsConnections)
+	r.With(orgWide).Get("/analytics/connections", s.listAnalyticsConnections)
 	r.With(owner).Delete("/analytics/connections/{connection}", s.deleteAnalyticsConnection)
 	r.Route("/projects/{project}/analytics", func(r chi.Router) {
 		r.Get("/services", s.listTrackedAnalytics)
@@ -149,7 +149,7 @@ func (s *server) analyticsRequest(r *http.Request, env *core.Environment, svcID 
 		OrgID:         auth.MembershipFrom(r.Context()).OrgID,
 		ServiceID:     svcID,
 		EnvironmentID: env.ID,
-		Manage:        auth.Require(r.Context(), core.RoleMember) == nil,
+		Manage:        core.CanEditArchitecture(s.effectiveRole(r, env.ProjectID)),
 	}
 }
 

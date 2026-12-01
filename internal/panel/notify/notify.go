@@ -63,6 +63,8 @@ type Config struct {
 	AllowPrivate bool
 	// TelegramAPI is the Bot API base URL (tests point it at a fake).
 	TelegramAPI string
+	// PagerDutyAPI is the Events API v2 enqueue URL (tests point it at a fake).
+	PagerDutyAPI string
 	// Retries per delivery (default 3) with exponential backoff from RetryBase (default 2 s).
 	Retries   int
 	RetryBase time.Duration
@@ -133,17 +135,23 @@ func (n *Notifier) Wait() { n.wg.Wait() }
 // ChannelInput is one channel in a PUT. Secret fields are write-only: omitted on an existing
 // channel (same id) they keep their stored value.
 type ChannelInput struct {
-	ID     string   `json:"id"`
-	Kind   string   `json:"kind"`
-	Target string   `json:"target"` // email recipient, Telegram chat id
-	Events []string `json:"events"`
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind"`
+	Target     string   `json:"target"` // email recipient, Telegram chat id
+	Events     []string `json:"events"`
+	ProjectIDs []string `json:"project_ids,omitempty"`
 	// Format is "text" or "widget" (telegram only). Omitted on an existing channel it keeps
 	// the stored value; a new channel defaults to text.
 	Format string `json:"format,omitempty"`
 	// Secrets.
-	URL           *string `json:"url"`            // webhook, slack, discord, feishu, dingtalk, wecom
-	SigningSecret *string `json:"signing_secret"` // webhook (HMAC-SHA256 key); feishu, dingtalk (optional)
+	URL           *string `json:"url"`            // webhook, slack, discord, feishu, dingtalk, wecom, ntfy, gotify
+	SigningSecret *string `json:"signing_secret"` // webhook, feishu, dingtalk, slack/telegram (optional interactive)
 	BotToken      *string `json:"bot_token"`      // telegram, honk
+	RoutingKey    *string `json:"routing_key"`    // pagerduty Events API v2
+	AuthToken     *string `json:"auth_token"`     // ntfy bearer token (optional)
+	Username      *string `json:"username"`       // ntfy basic auth (optional)
+	Password      *string `json:"password"`       // ntfy basic auth (optional)
+	AppToken      *string `json:"app_token"`      // gotify application token
 }
 
 // ChannelView is what the API returns.
@@ -153,6 +161,7 @@ type ChannelView struct {
 	Target      string    `json:"target,omitempty"`
 	SecretLast4 string    `json:"secret_last4,omitempty"`
 	Events      []string  `json:"events"`
+	ProjectIDs  []string  `json:"project_ids"`
 	Format      string    `json:"format"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
@@ -169,10 +178,15 @@ type channelSecret struct {
 	URL           string `json:"url,omitempty"`
 	SigningSecret string `json:"signing_secret,omitempty"`
 	BotToken      string `json:"bot_token,omitempty"`
+	RoutingKey    string `json:"routing_key,omitempty"`
+	AuthToken     string `json:"auth_token,omitempty"`
+	Username      string `json:"username,omitempty"`
+	Password      string `json:"password,omitempty"`
+	AppToken      string `json:"app_token,omitempty"`
 }
 
 // ChannelKinds lists every channel kind, in the order the settings page offers them.
-var ChannelKinds = []string{"webhook", "slack", "telegram", "email", "discord", "feishu", "dingtalk", "wecom", "honk"}
+var ChannelKinds = []string{"webhook", "slack", "telegram", "email", "discord", "feishu", "dingtalk", "wecom", "honk", "pagerduty", "ntfy", "gotify"}
 
 // InputError is a validation problem safe to show.
 type InputError struct{ Field, Msg string }
@@ -187,11 +201,15 @@ func view(c store.NotificationChannel) ChannelView {
 	if ev == nil {
 		ev = []string{}
 	}
+	pids := c.ProjectIDs
+	if pids == nil {
+		pids = []string{}
+	}
 	f := c.Format
 	if f == "" {
 		f = FormatText
 	}
-	return ChannelView{ID: c.ID, Kind: c.Kind, Target: c.Target, SecretLast4: c.SecretLast4, Events: ev, Format: f, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
+	return ChannelView{ID: c.ID, Kind: c.Kind, Target: c.Target, SecretLast4: c.SecretLast4, Events: ev, ProjectIDs: pids, Format: f, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt}
 }
 
 // Get returns the org's settings.
@@ -275,6 +293,7 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			clear(pt)
 		}
 		oldURL := sec.URL
+		oldSec := sec
 		set := func(dst *string, v *string) {
 			if v != nil {
 				*dst = strings.TrimSpace(*v)
@@ -283,7 +302,35 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 		set(&sec.URL, c.URL)
 		set(&sec.SigningSecret, c.SigningSecret)
 		set(&sec.BotToken, c.BotToken)
-		ch := store.NotificationChannel{ID: c.ID, Kind: c.Kind, Target: strings.TrimSpace(c.Target), Events: c.Events, UpdatedAt: n.cfg.Now().UTC()}
+		set(&sec.RoutingKey, c.RoutingKey)
+		set(&sec.AuthToken, c.AuthToken)
+		set(&sec.Username, c.Username)
+		set(&sec.Password, c.Password)
+		set(&sec.AppToken, c.AppToken)
+		// Prevent write-only credential exfiltration by pointing an existing channel at a
+		// different host/origin while retaining its stored auth credentials.
+		if exists {
+			if err := checkOriginChangeCreds(f, c, old.Target, oldSec, sec); err != nil {
+				return nil, err
+			}
+		}
+		pids := make([]string, 0, len(c.ProjectIDs))
+		seenProj := map[string]bool{}
+		for _, pid := range c.ProjectIDs {
+			pid = strings.TrimSpace(pid)
+			if pid == "" || seenProj[pid] {
+				continue
+			}
+			if _, err := os.Project(ctx, pid); err != nil {
+				if errors.Is(err, core.ErrNotFound) {
+					return nil, &InputError{f + ".project_ids", "unknown project " + pid}
+				}
+				return nil, err
+			}
+			seenProj[pid] = true
+			pids = append(pids, pid)
+		}
+		ch := store.NotificationChannel{ID: c.ID, Kind: c.Kind, Target: strings.TrimSpace(c.Target), Events: c.Events, ProjectIDs: pids, UpdatedAt: n.cfg.Now().UTC()}
 		if exists {
 			ch.CreatedAt = old.CreatedAt
 			if c.Kind == "webhook" && c.SigningSecret == nil && sec.SigningSecret != "" && !sameURLOrigin(oldURL, sec.URL) {
@@ -342,7 +389,10 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			if !validWebURL(sec.URL, !n.cfg.AllowPrivate) { // http only in development
 				return nil, &InputError{f + ".url", "slack channels need the https incoming webhook url"}
 			}
-			sec.SigningSecret, sec.BotToken, ch.Target = "", "", ""
+			if sec.SigningSecret != "" && !validBotSecret(sec.SigningSecret) {
+				return nil, &InputError{f + ".signing_secret", "signing_secret must be 8-256 characters without spaces"}
+			}
+			sec.BotToken, sec.RoutingKey, sec.AuthToken, sec.Username, sec.Password, sec.AppToken, ch.Target = "", "", "", "", "", "", ""
 			last4 = tail(sec.URL)
 		case "telegram":
 			if len(sec.BotToken) < 20 || strings.ContainsAny(sec.BotToken, "/?# \n") {
@@ -351,7 +401,10 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 			if !validChatID(ch.Target) {
 				return nil, &InputError{f + ".target", "target must be the numeric chat id or @channelname"}
 			}
-			sec.URL, sec.SigningSecret = "", ""
+			if sec.SigningSecret != "" && !validBotSecret(sec.SigningSecret) {
+				return nil, &InputError{f + ".signing_secret", "signing_secret must be 8-256 characters without spaces"}
+			}
+			sec.URL, sec.RoutingKey, sec.AuthToken, sec.Username, sec.Password, sec.AppToken = "", "", "", "", "", ""
 			last4 = tail(sec.BotToken)
 		case "honk":
 			if !validHonkToken(sec.BotToken) {
@@ -376,6 +429,12 @@ func (n *Notifier) Put(ctx context.Context, orgID, lang string, in []ChannelInpu
 				return nil, err
 			}
 			last4 = tail(sec.URL)
+		case "pagerduty", "ntfy", "gotify":
+			l4, err := validateOnCall(f, c.Kind, &sec, &ch.Target, n.cfg.AllowPrivate)
+			if err != nil {
+				return nil, err
+			}
+			last4 = l4
 		default:
 			return nil, &InputError{f + ".kind", "kind must be " + strings.Join(ChannelKinds, ", ")}
 		}
@@ -425,7 +484,24 @@ func subscribed(c store.NotificationChannel, kind string) bool {
 	if len(c.Events) == 0 {
 		return true
 	}
-	return slices.Contains(c.Events, kind)
+	if slices.Contains(c.Events, kind) {
+		return true
+	}
+	// Legacy channels subscribed to deployment.release_control keep receiving approval events.
+	if kind == ApprovalRequested || kind == ApprovalApproved || kind == ApprovalRejected {
+		return slices.Contains(c.Events, ReleaseControl)
+	}
+	return false
+}
+
+func matchesProject(c store.NotificationChannel, projectID string) bool {
+	if len(c.ProjectIDs) == 0 {
+		return true
+	}
+	if projectID == "" {
+		return false
+	}
+	return slices.Contains(c.ProjectIDs, projectID)
 }
 
 func (n *Notifier) deliver(ctx context.Context, e Event) error {
@@ -433,6 +509,11 @@ func (n *Notifier) deliver(ctx context.Context, e Event) error {
 	chans, err := os.NotificationChannels(ctx)
 	if err != nil || len(chans) == 0 {
 		return err
+	}
+	if e.ProjectID == "" && e.ServiceID != "" {
+		if svc, err := os.Service(ctx, e.ServiceID); err == nil {
+			e.ProjectID = svc.ProjectID
+		}
 	}
 	lang, err := os.NotifyLanguage(ctx)
 	if err != nil {
@@ -512,11 +593,13 @@ func (n *Notifier) retry(ctx context.Context, f func() error) error {
 type WebhookPayload struct {
 	Event        string `json:"event"`
 	OrgID        string `json:"org_id"`
+	ProjectID    string `json:"project_id,omitempty"`
 	Project      string `json:"project,omitempty"`
 	Service      string `json:"service,omitempty"`
 	ServiceID    string `json:"service_id,omitempty"`
 	Environment  string `json:"environment,omitempty"`
 	DeploymentID string `json:"deployment_id,omitempty"`
+	Link         string `json:"link,omitempty"`
 	Node         string `json:"node,omitempty"`
 	Hostname     string `json:"hostname,omitempty"`
 	// git.token_expiring only: the connection's name, its provider, the token's expiry date and
@@ -554,8 +637,8 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 	switch c.Kind {
 	case "webhook":
 		now := n.cfg.Now().UTC()
-		p := WebhookPayload{Event: e.Kind, OrgID: e.OrgID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
-			Environment: e.Environment, DeploymentID: e.DeploymentID, Node: e.Node, Hostname: e.Hostname, State: e.State, IncidentID: e.IncidentID,
+		p := WebhookPayload{Event: e.Kind, OrgID: e.OrgID, ProjectID: e.ProjectID, Project: e.Project, Service: e.Service, ServiceID: e.ServiceID,
+			Environment: e.Environment, DeploymentID: e.DeploymentID, Link: e.Link, Node: e.Node, Hostname: e.Hostname, State: e.State, IncidentID: e.IncidentID,
 			RuleID: e.RuleID, Phase: e.Phase, Title: title, Message: text, At: now, Test: e.Test}
 		if e.Kind == GitTokenExpiring {
 			p.Connection, p.Provider, p.ExpiresAt, p.Days = e.Connection, e.Provider, e.Expires.UTC().Format("2006-01-02"), &e.Days
@@ -573,8 +656,7 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		}
 		return n.post(ctx, sec.URL, body, h)
 	case "slack":
-		body, _ := json.Marshal(map[string]string{"text": "*" + title + "*\n" + text})
-		return n.post(ctx, sec.URL, body, nil)
+		return n.post(ctx, sec.URL, slackPayload(lang, e, title, text), nil)
 	case "telegram":
 		return n.sendTelegram(ctx, c, sec, lang, e, title, text)
 	case "honk":
@@ -587,7 +669,13 @@ func (n *Notifier) send(ctx context.Context, c store.NotificationChannel, sec ch
 		}
 		return n.sendMail(ctx, c.Target, title, plain, html)
 	case "discord", "feishu", "dingtalk", "wecom":
-		return n.sendChat(ctx, c.Kind, sec, e, title, text)
+		return n.sendChat(ctx, c.Kind, sec, lang, e, title, text)
+	case "pagerduty":
+		return n.sendPagerDuty(ctx, sec, e, title, text)
+	case "ntfy":
+		return n.sendNtfy(ctx, sec, e, title, text)
+	case "gotify":
+		return n.sendGotify(ctx, sec, e, title, text)
 	}
 	return permanent{fmt.Errorf("unknown channel kind %s", c.Kind)}
 }

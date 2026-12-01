@@ -1016,10 +1016,10 @@ func (s *server) checkExternalAccessDNS(w http.ResponseWriter, r *http.Request) 
 // externalRoutes registers the routes (called inside /orgs/{org}).
 func (s *server) externalRoutes(r chi.Router) {
 	r.Get("/services/{service}/connection", s.getConnection)
-	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/connection/reveal", s.revealCredentials)
-	r.With(s.mw.RequireRole(core.RoleMember)).Put("/services/{service}/external-access", s.putExternalAccess)
-	r.With(s.mw.RequireRole(core.RoleMember)).Get("/services/{service}/external-access/ca.pem", s.getExternalCA)
-	r.With(s.mw.RequireRole(core.RoleMember)).Post("/services/{service}/external-access/dns-check", s.checkExternalAccessDNS)
+	r.With(s.requireNonViewer).Post("/services/{service}/connection/reveal", s.revealCredentials)
+	r.With(s.requireArch).Put("/services/{service}/external-access", s.putExternalAccess)
+	r.With(s.requireArch).Get("/services/{service}/external-access/ca.pem", s.getExternalCA)
+	r.With(s.requireArch).Post("/services/{service}/external-access/dns-check", s.checkExternalAccessDNS)
 }
 
 // dbCertBlockedMessage says why the platform certificate cannot be used yet; nothing is saved.

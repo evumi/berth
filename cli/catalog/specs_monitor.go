@@ -30,6 +30,13 @@ var monitorSpecs = []*spec{
 	{name: "alert rule-delete", use: "Delete an alert override (owner; built-in rules stay)", method: "DELETE", path: orgP + "/alerts/rules/{rule}", scope: "org:admin"},
 	{name: "alert incidents", use: "Alert incidents, newest first", method: "GET", path: orgP + "/alerts/incidents", scope: "org:read",
 		query: []qparam{q("state", "state", "firing or resolved"), q("limit", "limit", "1-200 (default 50)"), q("before", "before", "The previous page's next")}},
+	{name: "alert silences", use: "List alert silences", method: "GET", path: orgP + "/alert-silences", scope: "org:read"},
+	{name: "alert silence-create", use: "Create an alert silence window (suppresses outbound notifications while keeping incidents recorded)", method: "POST", path: orgP + "/alert-silences", scope: "services:write", dataFile: true,
+		body: []field{str("rule", "rule_id", "Alert rule ID"), str("scope-project", "project_id", "Project ID"), str("scope-service", "service_id", "Service ID"),
+			str("kind", "kind", "Alert kind"), str("reason", "reason", "Reason for silencing"), str("starts-at", "starts_at", "RFC 3339 start time (default now)"), req("ends-at", "ends_at", "RFC 3339 end time")}},
+	{name: "alert silence-update", use: "Update an alert silence window or reason", method: "PATCH", path: orgP + "/alert-silences/{silence}", scope: "services:write", dataFile: true,
+		body: []field{str("reason", "reason", "Reason for silencing"), str("starts-at", "starts_at", "RFC 3339 start time"), str("ends-at", "ends_at", "RFC 3339 end time")}},
+	{name: "alert silence-delete", use: "Delete an alert silence", method: "DELETE", path: orgP + "/alert-silences/{silence}", scope: "services:write"},
 
 	// ---- uptime monitors ----
 	{name: "uptime list", use: "Uptime monitors of the organization", method: "GET", path: orgP + "/uptime/monitors", scope: "org:read"},

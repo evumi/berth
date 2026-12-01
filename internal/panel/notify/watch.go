@@ -44,12 +44,13 @@ func (n *Notifier) notifyDeployment(kind, orgID string, d core.Deployment, svc c
 	if p, err := n.store.Org(orgID).Project(ctx, svc.ProjectID); err == nil {
 		project = p.Name
 	}
-	n.Notify(Event{Kind: kind, OrgID: orgID, Project: project, Service: svc.Name, ServiceID: svc.ID, Environment: env.Name,
+	n.Notify(Event{Kind: kind, OrgID: orgID, ProjectID: svc.ProjectID, Project: project, Service: svc.Name, ServiceID: svc.ID, Environment: env.Name,
 		DeploymentID: d.ID, Detail: detail})
 }
 
-// ReleaseEvent sends a ReleaseControl notice for d (api.ReleaseNotifier, and the orchestrator's
-// Held hook through the wiring). detail is the override reason, never anything secret.
+// ReleaseEvent sends a release-control or approval notification for d (api.ReleaseNotifier,
+// and the orchestrator's Held hook through the wiring). detail is the override reason or actor
+// summary, never anything secret.
 func (n *Notifier) ReleaseEvent(orgID string, d core.Deployment, svc core.Service, env core.Environment, phase, detail string) {
 	project := ""
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -57,8 +58,23 @@ func (n *Notifier) ReleaseEvent(orgID string, d core.Deployment, svc core.Servic
 	if p, err := n.store.Org(orgID).Project(ctx, svc.ProjectID); err == nil {
 		project = p.Name
 	}
-	n.Notify(Event{Kind: ReleaseControl, OrgID: orgID, Project: project, Service: svc.Name, ServiceID: svc.ID, Environment: env.Name,
-		DeploymentID: d.ID, Phase: phase, Detail: detail})
+	kind := ReleaseControl
+	switch phase {
+	case ReleaseAwaiting:
+		kind = ApprovalRequested
+	case ReleaseApproved:
+		kind = ApprovalApproved
+	case ReleaseRejected:
+		kind = ApprovalRejected
+	}
+	link := ""
+	if n.PanelURL != nil && d.ID != "" {
+		if base := strings.TrimRight(strings.TrimSpace(n.PanelURL()), "/"); base != "" {
+			link = base + "/o/" + orgID + "/approvals/" + d.ID
+		}
+	}
+	n.Notify(Event{Kind: kind, OrgID: orgID, ProjectID: svc.ProjectID, Project: project, Service: svc.Name, ServiceID: svc.ID, Environment: env.Name,
+		DeploymentID: d.ID, Phase: phase, Detail: detail, Link: link})
 }
 
 // Run watches nodes and certificates until ctx ends.

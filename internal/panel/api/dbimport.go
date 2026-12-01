@@ -16,11 +16,11 @@ import (
 )
 
 func (s *server) dbImportRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
+	arch := s.requireArch
 	owner := s.mw.RequireRole(core.RoleOwner)
-	r.With(member).Get("/services/{service}/imports", s.listImports)
+	r.With(arch).Get("/services/{service}/imports", s.listImports)
 	r.With(owner).Post("/services/{service}/imports", s.createImport)
-	r.With(member).Get("/services/{service}/imports/{import}", s.getImport)
+	r.With(arch).Get("/services/{service}/imports/{import}", s.getImport)
 	r.With(owner).Put("/services/{service}/imports/{import}/content", s.uploadImportChunk)
 	r.With(owner).Post("/services/{service}/imports/{import}/start", s.startImport)
 	r.With(owner).Post("/services/{service}/imports/{import}/cancel", s.cancelImport)

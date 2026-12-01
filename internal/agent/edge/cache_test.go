@@ -259,7 +259,7 @@ func TestCacheHitMissAndRequestIds(t *testing.T) {
 	if b1 != "hello" || b2 != "hello" || r1.Header.Get(CacheHeader) != cacheMiss || r2.Header.Get(CacheHeader) != cacheHit || app.count.Load() != 1 {
 		t.Fatalf("miss/hit: %s %s origin=%d", r1.Header.Get(CacheHeader), r2.Header.Get(CacheHeader), app.count.Load())
 	}
-	f.now = f.now.Add(5 * time.Second)
+	f.advance(5 * time.Second)
 	r3, _ := f.get("/a?x=1&y=2", nil)
 	if r2.Header.Get("Age") != "0" || r3.Header.Get("Age") != "5" {
 		t.Fatalf("age %q then %q", r2.Header.Get("Age"), r3.Header.Get("Age"))
@@ -387,7 +387,7 @@ func TestCacheStaleWhileRevalidate(t *testing.T) {
 	app := publicApp("public, max-age=1, stale-while-revalidate=60")
 	f := cacheFixture(t, app, nil)
 	f.get("/s", nil)
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	app.mu.Lock()
 	app.body = "fresh"
 	app.mu.Unlock()
@@ -408,7 +408,7 @@ func TestCacheStaleIfError(t *testing.T) {
 	app.mu.Lock()
 	app.st = 500
 	app.mu.Unlock()
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	r, body := f.get("/e", nil)
 	if r.StatusCode != 200 || body != "hello" || r.Header.Get(CacheHeader) != cacheStale || app.count.Load() != 2 {
 		t.Fatalf("origin 500 inside the default stale-if-error: %d %s", r.StatusCode, r.Header.Get(CacheHeader))
@@ -418,7 +418,7 @@ func TestCacheStaleIfError(t *testing.T) {
 	if r.StatusCode != 200 || body != "hello" || r.Header.Get(CacheHeader) != cacheStale {
 		t.Fatalf("connect failure inside stale-if-error: %d %s", r.StatusCode, r.Header.Get(CacheHeader))
 	}
-	f.now = f.now.Add(90 * time.Second)
+	f.advance(90 * time.Second)
 	r, _ = f.get("/e", nil)
 	if r.StatusCode == 200 || r.Header.Get(CacheHeader) == cacheStale {
 		t.Fatalf("beyond stale-if-error the failure shows: %d %s", r.StatusCode, r.Header.Get(CacheHeader))
@@ -432,11 +432,11 @@ func TestCacheStaleIfErrorHeaderWindow(t *testing.T) {
 	app.mu.Lock()
 	app.st = 503
 	app.mu.Unlock()
-	f.now = f.now.Add(3 * time.Second)
+	f.advance(3 * time.Second)
 	if r, _ := f.get("/e", nil); r.Header.Get(CacheHeader) != cacheStale {
 		t.Fatal("inside the response's own window")
 	}
-	f.now = f.now.Add(10 * time.Second)
+	f.advance(10 * time.Second)
 	if r, _ := f.get("/e", nil); r.StatusCode != 503 {
 		t.Fatalf("outside it: %d", r.StatusCode)
 	}
@@ -610,7 +610,7 @@ func TestCacheRevalidationToOrigin(t *testing.T) {
 	}}
 	f := cacheFixture(t, app, nil)
 	f.get("/r", nil)
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	r, body := f.get("/r", nil)
 	if r.StatusCode != 200 || body != "body-v1" || r.Header.Get(CacheHeader) != cacheRevalidated || app.count.Load() != 2 || sawINM.Load() != `"v1"` || r.Header.Get("X-Refreshed") != "yes" {
 		t.Fatalf("304 refresh: %d %q %s origin=%d inm=%v", r.StatusCode, body, r.Header.Get(CacheHeader), app.count.Load(), sawINM.Load())
@@ -626,7 +626,7 @@ func TestCacheRevalidationToOrigin(t *testing.T) {
 		_, _ = io.WriteString(w, "body-v2")
 	}
 	app.mu.Unlock()
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	r, body = f.get("/r", nil)
 	if r.Header.Get(CacheHeader) != cacheMiss || body != "body-v2" {
 		t.Fatalf("replaced: %s %q", r.Header.Get(CacheHeader), body)
@@ -1085,7 +1085,7 @@ func TestCacheClientConditionalIsNotARevalidation(t *testing.T) {
 	}}
 	f := cacheFixture(t, app, nil)
 	f.get("/n", nil)
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	r, body := f.get("/n", map[string]string{"If-None-Match": `"theirs"`})
 	if r.StatusCode != 304 || body != "" || app.count.Load() != 2 {
 		t.Fatalf("the client's 304 passes through: %d %q origin=%d", r.StatusCode, body, app.count.Load())
@@ -1114,7 +1114,7 @@ func TestCacheOriginSupersedesEntry(t *testing.T) {
 	f := cacheFixture(t, app, nil)
 	f.get("/p", nil)
 	private.Store(true)
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	r, body := f.get("/p", nil)
 	if r.StatusCode != 200 || body != "hello" || app.count.Load() != 3 {
 		t.Fatalf("after a private 304 the client gets the origin's answer: %d %q origin=%d", r.StatusCode, body, app.count.Load())
@@ -1131,7 +1131,7 @@ func TestCacheOriginSupersedesEntry(t *testing.T) {
 	app2.hdr = http.Header{"Cache-Control": {"no-store"}}
 	app2.body = "v2"
 	app2.mu.Unlock()
-	f2.now = f2.now.Add(2 * time.Second)
+	f2.advance(2 * time.Second)
 	if r, body := f2.get("/s", nil); r.Header.Get(CacheHeader) != cacheStale || body != "hello" {
 		t.Fatalf("stale served while revalidating: %s %q", r.Header.Get(CacheHeader), body)
 	}
@@ -1150,7 +1150,7 @@ func TestCacheStaleIfErrorDoesNotAddStaleWhileRevalidate(t *testing.T) {
 	app.mu.Lock()
 	app.st = 503
 	app.mu.Unlock()
-	f.now = f.now.Add(12 * time.Second)
+	f.advance(12 * time.Second)
 	if r, _ := f.get("/e", nil); r.StatusCode != 503 {
 		t.Fatalf("12 s old, stale for 11 s, stale-if-error=2: the error shows, got %d %s", r.StatusCode, r.Header.Get(CacheHeader))
 	}
@@ -1172,14 +1172,14 @@ func TestCacheMustRevalidate(t *testing.T) {
 	app.mu.Lock()
 	app.body = "fresh"
 	app.mu.Unlock()
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	if r, body := f.get("/m", nil); r.Header.Get(CacheHeader) != cacheMiss || body != "fresh" {
 		t.Fatalf("stale-while-revalidate is ignored: %s %q", r.Header.Get(CacheHeader), body)
 	}
 	app.mu.Lock()
 	app.st = 500
 	app.mu.Unlock()
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	if r, _ := f.get("/m", nil); r.StatusCode != 500 {
 		t.Fatalf("an origin error is not masked: %d %s", r.StatusCode, r.Header.Get(CacheHeader))
 	}
@@ -1224,7 +1224,7 @@ func TestCacheBackgroundRevalidationBound(t *testing.T) {
 		f.get("/k"+strconv.Itoa(i), nil)
 	}
 	block.Store(true)
-	f.now = f.now.Add(2 * time.Second)
+	f.advance(2 * time.Second)
 	for i := range keys {
 		r := f.do("GET", "/k"+strconv.Itoa(i), nil, nil)
 		if body := readAll(t, r.Body); r.Header.Get(CacheHeader) != cacheStale || body != "hello" {

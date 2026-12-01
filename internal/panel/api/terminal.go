@@ -169,15 +169,9 @@ func (b *tokenBucket) take(n int, now time.Time) time.Duration {
 	return time.Duration(-b.tokens / b.rate * float64(time.Second))
 }
 
-// terminalAllowed: owners always, members when the org allows it, viewers never.
-func terminalAllowed(role core.Role, o *core.Org) bool {
-	switch role {
-	case core.RoleOwner:
-		return true
-	case core.RoleMember:
-		return o.TerminalForMembers
-	}
-	return false
+// terminalAllowed checks whether role may open a terminal in envKind under org o.
+func terminalAllowed(role core.Role, envKind core.EnvKind, o *core.Org) bool {
+	return core.CanOperateTerminal(role, envKind, o.TerminalForMembers)
 }
 
 // termError is a failure reported inside the socket: {"type":"error","code","message"}.
@@ -254,15 +248,41 @@ type terminalPlan struct {
 
 // planTerminal runs every check that does not need the socket. Errors are *termError.
 func (s *server) planTerminal(ctx context.Context, r *http.Request, os store.OrgStore) (*terminalPlan, error) {
-	m := membership(r)
 	o, err := os.Get(ctx)
 	if err != nil {
 		return nil, &termError{"internal", "could not load the team"}
 	}
-	if !terminalAllowed(m.Role, o) {
+	inst, err := os.Instance(ctx, chi.URLParam(r, "instance"))
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, &termError{"not_found", "instance not found"}
+	}
+	if err != nil {
+		return nil, &termError{"internal", "could not load the instance"}
+	}
+	svc, err := os.Service(ctx, inst.ServiceID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, &termError{"not_found", "instance not found"}
+	}
+	if err != nil {
+		return nil, &termError{"internal", "could not load the service"}
+	}
+	env, err := os.Environment(ctx, inst.EnvironmentID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, &termError{"not_found", "instance not found"}
+	}
+	if err != nil {
+		return nil, &termError{"internal", "could not load the environment"}
+	}
+	effRole := s.effectiveRole(r, svc.ProjectID)
+	if !terminalAllowed(effRole, env.Kind, o) {
 		msg := "only owners can open terminals in this team"
-		if m.Role == core.RoleViewer {
+		switch core.NormalizeRole(effRole) {
+		case core.RoleViewer:
 			msg = "viewers cannot open terminals"
+		case core.RoleQA:
+			if env.Kind == core.EnvProduction {
+				msg = "QA cannot open terminals in production"
+			}
 		}
 		return nil, &termError{"forbidden", msg}
 	}
@@ -276,13 +296,6 @@ func (s *server) planTerminal(ctx context.Context, r *http.Request, os store.Org
 	}
 	if p.rows, err = sizeParam(r, "rows", 24, terminalMaxRows); err != nil {
 		return nil, err
-	}
-	inst, err := os.Instance(ctx, chi.URLParam(r, "instance"))
-	if errors.Is(err, core.ErrNotFound) {
-		return nil, &termError{"not_found", "instance not found"}
-	}
-	if err != nil {
-		return nil, &termError{"internal", "could not load the instance"}
 	}
 	// Database proxy containers may hold shared platform TLS keys (/etc/berth-tls/) and
 	// are managed infrastructure, never interactive user shells.
@@ -443,14 +456,24 @@ func (s *server) terminalAccess(ctx context.Context, h *terminalHandle, inst *co
 			return errRevoked
 		}
 	}
-	m, err := s.d.Store.System().Membership(ctx, h.org, h.user)
-	if gone(err) {
-		return errRevoked
-	}
 	os := s.d.Store.Org(h.org)
 	o, oerr := os.Get(ctx)
-	if gone(oerr) || (err == nil && oerr == nil && !terminalAllowed(m.Role, o)) {
+	if gone(oerr) {
 		return errRevoked
+	}
+	svc, serr := os.Service(ctx, inst.ServiceID)
+	if gone(serr) {
+		return errRevoked
+	}
+	env, eerr := os.Environment(ctx, inst.EnvironmentID)
+	if gone(eerr) {
+		return errRevoked
+	}
+	if serr == nil && eerr == nil && oerr == nil {
+		_, effRole, merr := s.effectiveProjectRoleForUser(ctx, h.org, svc.ProjectID, h.user)
+		if gone(merr) || (merr == nil && !terminalAllowed(effRole, env.Kind, o)) {
+			return errRevoked
+		}
 	}
 	in, err := os.Instance(ctx, inst.ID)
 	if gone(err) {

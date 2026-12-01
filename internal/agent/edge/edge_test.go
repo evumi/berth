@@ -31,6 +31,7 @@ type fixture struct {
 	edge    *Server
 	url     string // http://127.0.0.1:port of the edge
 	priv    ed25519.PrivateKey
+	nowMu   sync.Mutex
 	now     time.Time
 	mu      sync.Mutex
 	seen    []*http.Request // requests the app received
@@ -57,7 +58,7 @@ func newFixtureCfg(t *testing.T, app http.Handler, mod func(*agentpb.EdgeHost), 
 	}))
 	t.Cleanup(f.backend.Close)
 	_, f.priv, _ = ed25519.GenerateKey(rand.Reader)
-	cfg := Config{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return f.now }}
+	cfg := Config{Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: f.clock}
 	if cfgMod != nil {
 		cfgMod(&cfg)
 	}
@@ -85,6 +86,18 @@ func newFixtureCfg(t *testing.T, app http.Handler, mod func(*agentpb.EdgeHost), 
 	return f
 }
 
+func (f *fixture) clock() time.Time {
+	f.nowMu.Lock()
+	defer f.nowMu.Unlock()
+	return f.now
+}
+
+func (f *fixture) advance(d time.Duration) {
+	f.nowMu.Lock()
+	f.now = f.now.Add(d)
+	f.nowMu.Unlock()
+}
+
 func (f *fixture) apply(ae *agentpb.ApplyEdge) {
 	f.t.Helper()
 	if err := f.edge.Apply(ae); err != nil {
@@ -104,10 +117,10 @@ func (f *fixture) token(c gatetoken.Claims) string {
 		c.JTI = "j1"
 	}
 	if c.IAT == 0 {
-		c.IAT = f.now.Unix()
+		c.IAT = f.clock().Unix()
 	}
 	if c.Exp == 0 {
-		c.Exp = f.now.Add(time.Hour).Unix()
+		c.Exp = f.clock().Add(time.Hour).Unix()
 	}
 	tok, err := gatetoken.Sign(f.priv, c)
 	if err != nil {
@@ -285,7 +298,7 @@ func TestCallbackAndCookie(t *testing.T) {
 		{"other host", "t=" + url.QueryEscape(f.token(gatetoken.Claims{Type: gatetoken.TypeGate, Host: "evil.example.com", Nonce: testNonce})), stateHdr, 400},
 		{"other env", "t=" + url.QueryEscape(f.token(gatetoken.Claims{Type: gatetoken.TypeGate, Host: host, Env: "env_2", Nonce: testNonce})), stateHdr, 400},
 		{"other org", "t=" + url.QueryEscape(f.token(gatetoken.Claims{Type: gatetoken.TypeGate, Host: host, Org: "org_b", Nonce: testNonce})), stateHdr, 400},
-		{"expired", "t=" + url.QueryEscape(f.token(gatetoken.Claims{Type: gatetoken.TypeGate, Host: host, Exp: f.now.Add(-time.Second).Unix(), IAT: f.now.Add(-time.Hour).Unix(), Nonce: testNonce})), stateHdr, 400},
+		{"expired", "t=" + url.QueryEscape(f.token(gatetoken.Claims{Type: gatetoken.TypeGate, Host: host, Exp: f.clock().Add(-time.Second).Unix(), IAT: f.clock().Add(-time.Hour).Unix(), Nonce: testNonce})), stateHdr, 400},
 		{"ok", "t=" + url.QueryEscape(tok) + "&rd=" + url.QueryEscape("/dash?tab=1"), stateHdr, 302},
 	}
 	for _, tc := range cases {
@@ -461,7 +474,7 @@ func TestShareLinks(t *testing.T) {
 		}
 	}
 	// Expired share token.
-	f.now = f.now.Add(2 * time.Hour)
+	f.advance(2 * time.Hour)
 	if resp := f.do("GET", "/p", map[string]string{"Cookie": member(f.gateToken())}, nil); resp.StatusCode != 200 {
 		t.Fatalf("fresh gate token after clock move: %d", resp.StatusCode)
 	}

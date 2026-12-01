@@ -937,15 +937,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		return fmt.Errorf("orchestrator: %w", err)
 	}
 	orch.SetVolumeMover(offlineVolumes{server: srv})
-	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), otelMgr, moeMgr.Execute, c.publicIP, log) // alerts.go
-	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
-	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
-	wakeRemote = orch.Kick
-	orch.SetStatusHook(feedback)
 	// ---- autoscaling and release controls (scale.go) ----
 	autoscaler := newAutoscaler(db, reg, orch, log)
 	approvals := approvalSweeper(db, orch, data.notify, log)
 	// ---- end autoscaling and release controls ----
+	alertMgr, uptimeMgr := newAlerts(c.alerts, db, data.notify.Notify, orch.UnhealthyInstances, reg, storageHealth(storageMgr), autoscaleAtMax(autoscaler), otelMgr, moeMgr.Execute, c.publicIP, log) // alerts.go
+	// orch.SetExternalTLSDependencies moved below (---- database platform certificate hooks
+	// ----): it also needs certMgr.DBCertificate, which does not exist yet at this point.
+	wakeRemote = orch.Kick
+	orch.SetStatusHook(feedback)
 	// ---- runtime log history and log drains (owner: logs) ----
 	if err := c.logs.check(); err != nil {
 		return err

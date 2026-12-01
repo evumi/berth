@@ -22,13 +22,12 @@ const (
 // backupExtRoutes registers backup encryption, volume backup settings, one-click restore, and
 // secure backup download endpoints inside /orgs/{org}.
 func (s *server) backupExtRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	owner := s.mw.RequireRole(core.RoleOwner)
 
 	r.With(owner).Post("/backup-target/encryption", s.setBackupEncryption)
 
 	r.Get("/services/{service}/backup-settings", s.getServiceBackupSettings)
-	r.With(member).Put("/services/{service}/backup-settings", s.putServiceBackupSettings)
+	r.With(s.requireArch).Put("/services/{service}/backup-settings", s.putServiceBackupSettings)
 
 	r.With(owner).Post("/services/{service}/backups/{backup}/restore", s.restoreBackup)
 	r.Get("/services/{service}/backups/{backup}/restores", s.listBackupRestores)

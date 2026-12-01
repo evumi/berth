@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils'
 import { validVarKey } from '@/lib/form'
 import { prefillPolicy, startPrefill, type PrefillState } from '@/lib/variable-prefill'
 import { useLang, useT, errorText, relTime } from '@/i18n'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { canEditArchitecture, canWriteEnv, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { Mono, Segmented } from '@/components/common'
 import { SavedVariable } from '@/components/saved-variable'
@@ -48,8 +48,9 @@ const emptyDraft = (): Draft => ({ id: ++draftSeq, key: '', value: '', shared: f
 function VariablesTab() {
   const t = useT()
   const { org, svc, env, envs } = useServiceEnv()
-  const role = useOrgRole(org)
-  const canWrite = can(role, 'member')
+  const effRole = useEffectiveProjectRole(org, svc.project_id)
+  const canWrite = canWriteEnv(effRole, env.kind)
+  const canLinkDB = canEditArchitecture(effRole)
   const qc = useQueryClient()
   const vars = useQuery(q.variables(org, env.id))
   const mine = (vars.data?.items ?? []).filter((v) => !v.service_id || v.service_id === svc.id)
@@ -249,7 +250,7 @@ function VariablesTab() {
         {t.variables.pendingDeploy}
       </p>
       {svc.source.type !== 'database' && <InheritedVariablesCard key={env.id} org={org} svc={svc} env={env} canWrite={canWrite} />}
-      {svc.source.type !== 'database' && <SharedDatabasesCard org={org} svc={svc} canWrite={canWrite} />}
+      {svc.source.type !== 'database' && <SharedDatabasesCard org={org} svc={svc} canWrite={canLinkDB} />}
 
       <ConfirmDialog
         open={blocker.status === 'blocked'}

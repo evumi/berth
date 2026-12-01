@@ -7,7 +7,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/queues"
 )
@@ -33,30 +32,30 @@ type Queues interface {
 }
 
 func (s *server) queueRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
+	arch := s.requireArch
 	q := "/projects/{project}/environments/{env}/queues"
 	r.Get(q, s.listQueues)
-	r.With(member).Post(q, s.createQueue)
+	r.With(arch).Post(q, s.createQueue)
 	r.Get(q+"/{name}", s.getQueue)
-	r.With(member).Patch(q+"/{name}", s.patchQueue)
-	r.With(member).Delete(q+"/{name}", s.deleteQueue)
-	r.With(member).Post(q+"/{name}/messages", s.sendQueueMessage)
-	r.With(member).Get(q+"/{name}/messages/{id}", s.getQueueMessage)
+	r.With(arch).Patch(q+"/{name}", s.patchQueue)
+	r.With(arch).Delete(q+"/{name}", s.deleteQueue)
+	r.With(arch).Post(q+"/{name}/messages", s.sendQueueMessage)
+	r.With(arch).Get(q+"/{name}/messages/{id}", s.getQueueMessage)
 	r.Get(q+"/{name}/deliveries", s.queueDeliveries)
 	r.Get(q+"/{name}/dlq", s.queueDLQ)
-	r.With(member).Post(q+"/{name}/dlq/replay", s.queueDLQAction(true))
-	r.With(member).Post(q+"/{name}/dlq/purge", s.queueDLQAction(false))
+	r.With(arch).Post(q+"/{name}/dlq/replay", s.queueDLQAction(true))
+	r.With(arch).Post(q+"/{name}/dlq/purge", s.queueDLQAction(false))
 
 	a := "/projects/{project}/environments/{env}/alarms"
 	r.Get(a, s.listAlarms)
-	r.With(member).Put(a+"/target", s.putAlarmTarget)
-	r.With(member).Delete(a+"/target", s.deleteAlarmTarget)
+	r.With(arch).Put(a+"/target", s.putAlarmTarget)
+	r.With(arch).Delete(a+"/target", s.deleteAlarmTarget)
 	r.Get(a+"/deliveries", s.alarmDeliveries)
 	r.Get(a+"/dead", s.alarmDead)
-	r.With(member).Get(a+"/messages/{id}", s.getAlarmMessage)
-	r.With(member).Post(a+"/dead/replay", s.alarmDeadAction(true))
-	r.With(member).Post(a+"/dead/purge", s.alarmDeadAction(false))
-	r.With(member).Delete(a+"/{key}", s.cancelAlarm)
+	r.With(arch).Get(a+"/messages/{id}", s.getAlarmMessage)
+	r.With(arch).Post(a+"/dead/replay", s.alarmDeadAction(true))
+	r.With(arch).Post(a+"/dead/purge", s.alarmDeadAction(false))
+	r.With(arch).Delete(a+"/{key}", s.cancelAlarm)
 }
 
 // qscope checks the service and loads {project}/{env} through the org (scope).

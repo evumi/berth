@@ -12,7 +12,7 @@ import { useReleaseText } from '@/i18n/release'
 import { ApprovalsPanel } from '@/components/release'
 import { cn, fmtBytes, shortSha } from '@/lib/utils'
 import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
-import { can, useOrgRole } from '@/components/shell'
+import { can, canCancelDeployment, canDeployEnv, shouldQueryReleasePolicy, useEffectiveProjectRole, useOrgRole } from '@/components/shell'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, DeployStatusBadge, ErrorState, Segmented } from '@/components/common'
 import { envLabel } from '@/components/preview'
@@ -108,7 +108,7 @@ function Detail({ back }: { back: React.ReactNode }) {
   const { deployment: id } = Route.useParams()
   const { org, svc } = useServiceEnv()
   const role = useOrgRole(org)
-  const canWrite = can(role, 'member')
+  const effRole = useEffectiveProjectRole(org, svc.project_id)
   const isOwner = can(role, 'owner')
   const userName = useUserName(org)
   const detail = useQuery({ ...q.deployment(org, id), refetchInterval: query => query.state.data?.build && !['consumed', 'failed', 'cancelled', 'timed_out', 'superseded'].includes(query.state.data.build.status) ? 5_000 : query.state.data?.deployment.awaiting_approval ? 10_000 : false })
@@ -117,6 +117,13 @@ function Detail({ back }: { back: React.ReactNode }) {
   const events = detail.data?.events ?? []
   const envs = useQuery(q.environments(org, svc.project_id)).data?.items ?? []
   const env = envs.find((e) => e.id === dep.environment_id)
+  const envKind = env?.kind ?? 'production'
+  const releasePolicyQ = useQuery({
+    ...q.projectReleasePolicy(org, svc.project_id),
+    enabled: shouldQueryReleasePolicy(effRole, envKind, svc.source.type === 'worker'),
+  })
+  const canDeploy = canDeployEnv(effRole, envKind, releasePolicyQ.data?.effective)
+  const canCancelDeploy = canCancelDeployment(effRole, envKind, releasePolicyQ.data?.effective)
   const summaries = useQuery(q.services(org, svc.project_id))
   const summary = summaries.data?.items.find((x) => x.id === svc.id)
   const st = summary ? serviceStatusFor(summary, dep.environment_id) : undefined
@@ -134,9 +141,9 @@ function Detail({ back }: { back: React.ReactNode }) {
   const [dialog, setDialog] = React.useState<'rollback' | 'redeploy' | null>(null)
   const cancel = useCancelDeployment(org, dep)
   const deployable = !env || (env.status !== 'pending_approval' && env.status !== 'deleted')
-  const canCancel = canWrite && cancellable(dep.status)
-  const canRollback = canWrite && deployable && !isLive && rollbackable(dep)
-  const canRedeploy = canWrite && deployable && isTerminal(dep.status) && !isScale(dep)
+  const canCancel = canCancelDeploy && cancellable(dep.status)
+  const canRollback = canDeploy && deployable && !isLive && rollbackable(dep)
+  const canRedeploy = canDeploy && deployable && isTerminal(dep.status) && !isScale(dep)
   const rt = useReleaseText().dep
   const duration = deployDuration(t, dep)
   const branch = branchFor(svc, env)

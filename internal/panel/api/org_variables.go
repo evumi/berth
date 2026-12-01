@@ -382,7 +382,28 @@ func (s *server) inheritedVariables(w http.ResponseWriter, r *http.Request) {
 	out := []inheritedVariable{}
 	for i := range all {
 		if all[i].AppliesTo(env, svc) {
-			out = append(out, inheritedVariable{viewOrgVariable(&all[i]), over[all[i].Key]})
+			v := viewOrgVariable(&all[i])
+			if s.isRestricted(r) {
+				if len(v.ProjectIDs) > 0 {
+					kept := make([]string, 0, len(v.ProjectIDs))
+					for _, pid := range v.ProjectIDs {
+						if s.canSeeProject(r, pid) {
+							kept = append(kept, pid)
+						}
+					}
+					v.ProjectIDs = kept
+				}
+				if len(v.ServiceIDs) > 0 {
+					kept := make([]string, 0, len(v.ServiceIDs))
+					for _, sid := range v.ServiceIDs {
+						if _, err := os.Service(ctx, sid); err == nil {
+							kept = append(kept, sid)
+						}
+					}
+					v.ServiceIDs = kept
+				}
+			}
+			out = append(out, inheritedVariable{v, over[all[i].Key]})
 		}
 	}
 	writeJSON(w, http.StatusOK, items(out))

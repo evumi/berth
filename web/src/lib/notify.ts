@@ -11,10 +11,10 @@ export class StaleSettingsError extends Error {
 const shape = (s: NotificationSettings) =>
   JSON.stringify([
     s.language,
-    s.items.map((c) => [c.id, c.kind, c.target ?? '', c.secret_last4 ?? '', [...c.events].sort(), c.format ?? 'text', c.updated_at]),
+    s.items.map((c) => [c.id, c.kind, c.target ?? '', c.secret_last4 ?? '', [...c.events].sort(), [...(c.project_ids ?? [])].sort(), c.format ?? 'text', c.updated_at]),
   ])
 
-/** Same language and the same channels (ids, targets, secrets' last4, events, format, last change). */
+/** Same language and the same channels (ids, targets, secrets' last4, events, project_ids, format, last change). */
 export function sameNotifySettings(a: NotificationSettings, b: NotificationSettings): boolean {
   return shape(a) === shape(b)
 }
@@ -30,6 +30,8 @@ export const NOTIFY_ALERT_EVENTS: readonly NotifyEvent[] = [
   'service.otel_error_rate',
   'service.otel_p95_latency',
   'service.otel_dropped',
+  'service.autoscale_blocked',
+  'service.autoscale_at_max',
   'uptime.down',
   'node.disk_high',
   'storage.member_offline',
@@ -53,8 +55,14 @@ export const CHAT_KINDS: readonly ChatChannelKind[] = ['discord', 'feishu', 'din
 
 export const isChatKind = (k: ChannelKind): k is ChatChannelKind => (CHAT_KINDS as readonly string[]).includes(k)
 
+/** On-call / push channel kinds added after the original channels. */
+export const ONCALL_KINDS: readonly ChannelKind[] = ['pagerduty', 'ntfy', 'gotify']
+
+/** Kinds that support native interactive approval buttons + interaction webhooks. */
+export const interactiveApprovalKind = (k: ChannelKind) => k === 'telegram' || k === 'slack' || k === 'feishu'
+
 /** Kinds that take an optional bot signing secret from the platform. */
-export const signedChatKind = (k: ChannelKind) => k === 'feishu' || k === 'dingtalk'
+export const signedChatKind = (k: ChannelKind) => k === 'feishu' || k === 'dingtalk' || k === 'telegram' || k === 'slack'
 
 /** What a valid webhook URL looks like, for placeholders and error messages. */
 export const CHAT_URL_EXAMPLE: Record<ChatChannelKind, string> = {

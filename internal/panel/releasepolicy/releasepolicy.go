@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -52,15 +53,49 @@ func fieldErr(field, format string, a ...any) error {
 
 const maxOnceSpan = 366 * 24 * time.Hour
 
+func validateRoleSet(field string, roles []core.Role, single core.Role, defaultRoles []core.Role) ([]core.Role, error) {
+	if len(roles) > 0 {
+		for _, r := range roles {
+			nr := core.NormalizeRole(r)
+			if nr == core.RoleViewer || !slices.Contains(core.ReleaseRoleOrder, nr) {
+				return nil, fieldErr(field, "must contain only owner, eng or qa (never viewer)")
+			}
+		}
+		return core.CanonicalReleaseRoles(roles), nil
+	}
+	if single != "" {
+		nr := core.NormalizeRole(single)
+		switch nr {
+		case core.RoleOwner:
+			return []core.Role{core.RoleOwner}, nil
+		case core.RoleEng:
+			return []core.Role{core.RoleOwner, core.RoleEng}, nil
+		case core.RoleQA:
+			return []core.Role{core.RoleOwner, core.RoleQA}, nil
+		default:
+			legacyField := "deployers"
+			if field == "approver_roles" {
+				legacyField = "approvers"
+			}
+			return nil, fieldErr(legacyField, "must be owner, eng or qa")
+		}
+	}
+	return slices.Clone(defaultRoles), nil
+}
+
 // Validate normalizes p in place and checks it; see the package tests for the rules.
 func Validate(p *core.ReleasePolicy) error {
+	deployers, err := validateRoleSet("deployer_roles", p.DeployerRoles, p.Deployers, []core.Role{core.RoleOwner, core.RoleEng})
+	if err != nil {
+		return err
+	}
+	approvers, err := validateRoleSet("approver_roles", p.ApproverRoles, p.Approvers, []core.Role{core.RoleOwner})
+	if err != nil {
+		return err
+	}
+	p.DeployerRoles = deployers
+	p.ApproverRoles = approvers
 	p.Defaults()
-	if p.Deployers != core.RoleMember && p.Deployers != core.RoleOwner {
-		return fieldErr("deployers", "must be member or owner")
-	}
-	if p.Approvers != core.RoleMember && p.Approvers != core.RoleOwner {
-		return fieldErr("approvers", "must be member or owner")
-	}
 	if p.RequiredApprovals < 0 || p.RequiredApprovals > 3 {
 		return fieldErr("required_approvals", "must be between 0 and 3")
 	}
@@ -276,31 +311,84 @@ func Approvals(p *core.ReleasePolicy, d *core.Deployment, approvals []core.Deplo
 	return required, len(seen)
 }
 
-// MayDeploy reports whether a member with role may release to production under p (nil p:
-// any member; viewers never).
-func MayDeploy(p *core.ReleasePolicy, role core.Role) bool {
-	need := core.RoleMember
-	if p != nil && p.Deployers != "" {
-		need = p.Deployers
+func releaseMatchRole(role core.Role) core.Role {
+	nr := core.NormalizeRole(role)
+	if nr == core.RoleProjectAdmin {
+		return core.RoleEng
 	}
-	return role.Can(core.RoleMember) && role.Can(need)
+	return nr
 }
 
-// CanApprove returns nil when the user with role may decide on d under p, else an error
+// CanDeploy reports whether a caller with effective role may release to production under p.
+// When p is nil, owners and eng/admin may deploy (QA and viewers may not unless explicitly granted).
+func CanDeploy(p *core.ReleasePolicy, role core.Role) bool {
+	nr := releaseMatchRole(role)
+	if nr == core.RoleOwner {
+		return true
+	}
+	if nr == core.RoleViewer || nr == "" {
+		return false
+	}
+	return slices.Contains(p.EffectiveDeployerRoles(), nr)
+}
+
+// MayDeploy is an alias for CanDeploy kept for existing callers.
+func MayDeploy(p *core.ReleasePolicy, role core.Role) bool {
+	return CanDeploy(p, role)
+}
+
+// DeployDenyMessage explains why a caller's role cannot release to production under p.
+func DeployDenyMessage(p *core.ReleasePolicy) string {
+	roles := p.EffectiveDeployerRoles()
+	if len(roles) == 1 && roles[0] == core.RoleOwner {
+		return "this project's release policy lets only owners release to production"
+	}
+	return fmt.Sprintf("this project's release policy lets only %s release to production", formatRoleList(roles))
+}
+
+func formatRoleList(roles []core.Role) string {
+	names := make([]string, 0, len(roles))
+	for _, r := range roles {
+		switch r {
+		case core.RoleOwner:
+			names = append(names, "owners")
+		case core.RoleEng:
+			names = append(names, "engineers")
+		case core.RoleQA:
+			names = append(names, "QA")
+		default:
+			names = append(names, string(r))
+		}
+	}
+	switch len(names) {
+	case 0:
+		return "owners"
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " and " + names[1]
+	default:
+		return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+	}
+}
+
+// CanApprove returns nil when the user with effective role may decide on d under p, else an error
 // whose message says why in one English sentence.
 func CanApprove(p *core.ReleasePolicy, role core.Role, userID string, d *core.Deployment) error {
 	if p == nil || p.RequiredApprovals == 0 {
 		return errors.New("this deployment does not need approval")
 	}
-	need := p.Approvers
-	if need == "" {
-		need = core.RoleOwner
-	}
-	if !role.Can(core.RoleMember) || !role.Can(need) {
-		if need == core.RoleOwner {
+	nr := releaseMatchRole(role)
+	allowed := p.EffectiveApproverRoles()
+	if nr == core.RoleViewer || !slices.Contains(allowed, nr) {
+		switch {
+		case len(allowed) == 1 && allowed[0] == core.RoleOwner:
 			return errors.New("only owners can approve production releases")
+		case slices.Equal(allowed, []core.Role{core.RoleOwner, core.RoleEng}):
+			return errors.New("only members and owners can approve production releases")
+		default:
+			return fmt.Errorf("only %s can approve production releases", formatRoleList(allowed))
 		}
-		return errors.New("only members and owners can approve production releases")
 	}
 	if userID == d.CreatedBy && p.ForbidSelfApproval {
 		return errors.New("this project's release policy has someone else approve a release: you created this one")

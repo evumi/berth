@@ -12,17 +12,19 @@ import (
 
 // Rule kinds.
 const (
-	KindCrashLoop      = "crash_loop"
-	KindOOM            = "oom"
-	KindHealthCheck    = "health_check"
-	KindHTTP5xx        = "http_5xx"
-	KindCPU            = "cpu"
-	KindMemory         = "memory"
-	KindNodeDisk       = "node_disk"
-	KindUptime         = "uptime"
-	KindOTelErrorRate  = "otel_error_rate"
-	KindOTelP95Latency = "otel_p95_latency"
-	KindOTelDropped    = "otel_dropped"
+	KindCrashLoop        = "crash_loop"
+	KindOOM              = "oom"
+	KindHealthCheck      = "health_check"
+	KindHTTP5xx          = "http_5xx"
+	KindCPU              = "cpu"
+	KindMemory           = "memory"
+	KindAutoscaleBlocked = "autoscale_blocked"
+	KindAutoscaleAtMax   = "autoscale_at_max"
+	KindNodeDisk         = "node_disk"
+	KindUptime           = "uptime"
+	KindOTelErrorRate    = "otel_error_rate"
+	KindOTelP95Latency   = "otel_p95_latency"
+	KindOTelDropped      = "otel_dropped"
 	// Object storage cluster kinds (storage.go): org-wide, one target per cluster or member.
 	KindStorageMemberOffline = "storage_member_offline"
 	KindStorageNoQuorum      = "storage_no_quorum"
@@ -48,17 +50,19 @@ type spec struct {
 }
 
 var specs = map[string]spec{
-	KindCrashLoop:      {event: notify.ContainerCrashLoop, tMin: 1, tMax: 100, tDefault: 3, integer: true, wMin: 60, wMax: 3600, wDefault: 300, enabled: true, serviceScoped: true},
-	KindOOM:            {event: notify.ContainerOOM, wMin: 60, wMax: 86400, wDefault: 600, enabled: true, serviceScoped: true},
-	KindHealthCheck:    {event: notify.HealthFailing, wMin: 60, wMax: 7200, wDefault: 180, enabled: true, serviceScoped: true},
-	KindHTTP5xx:        {event: notify.HTTPErrors, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 100, serviceScoped: true},
-	KindCPU:            {event: notify.ServiceCPUHigh, tMin: 1, tMax: 100, tDefault: 90, wMin: 120, wMax: 7200, wDefault: 600, serviceScoped: true},
-	KindMemory:         {event: notify.ServiceMemoryHigh, tMin: 1, tMax: 100, tDefault: 90, wMin: 120, wMax: 7200, wDefault: 600, serviceScoped: true},
-	KindNodeDisk:       {event: notify.NodeDiskHigh, tMin: 1, tMax: 99, tDefault: 90, platform: true},
-	KindUptime:         {event: notify.UptimeDown, enabled: true, serviceScoped: true},
-	KindOTelErrorRate:  {event: notify.OTelErrorRate, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
-	KindOTelP95Latency: {event: notify.OTelP95Latency, tMin: 50, tMax: 60000, tDefault: 1000, unit: "ms", wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
-	KindOTelDropped:    {event: notify.OTelDropped, tMin: 1, tMax: 1_000_000, tDefault: 10, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
+	KindCrashLoop:        {event: notify.ContainerCrashLoop, tMin: 1, tMax: 100, tDefault: 3, integer: true, wMin: 60, wMax: 3600, wDefault: 300, enabled: true, serviceScoped: true},
+	KindOOM:              {event: notify.ContainerOOM, wMin: 60, wMax: 86400, wDefault: 600, enabled: true, serviceScoped: true},
+	KindHealthCheck:      {event: notify.HealthFailing, wMin: 60, wMax: 7200, wDefault: 180, enabled: true, serviceScoped: true},
+	KindHTTP5xx:          {event: notify.HTTPErrors, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 100, serviceScoped: true},
+	KindCPU:              {event: notify.ServiceCPUHigh, tMin: 1, tMax: 100, tDefault: 90, wMin: 120, wMax: 7200, wDefault: 600, serviceScoped: true},
+	KindMemory:           {event: notify.ServiceMemoryHigh, tMin: 1, tMax: 100, tDefault: 90, wMin: 120, wMax: 7200, wDefault: 600, serviceScoped: true},
+	KindAutoscaleBlocked: {event: notify.AutoscaleBlocked, wMin: 60, wMax: 3600, wDefault: 300, enabled: true, serviceScoped: true},
+	KindAutoscaleAtMax:   {event: notify.AutoscaleAtMax, wMin: 60, wMax: 7200, wDefault: 900, enabled: true, serviceScoped: true},
+	KindNodeDisk:         {event: notify.NodeDiskHigh, tMin: 1, tMax: 99, tDefault: 90, platform: true},
+	KindUptime:           {event: notify.UptimeDown, enabled: true, serviceScoped: true},
+	KindOTelErrorRate:    {event: notify.OTelErrorRate, tMin: 0.1, tMax: 100, tDefault: 5, wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
+	KindOTelP95Latency:   {event: notify.OTelP95Latency, tMin: 50, tMax: 60000, tDefault: 1000, unit: "ms", wMin: 60, wMax: 3600, wDefault: 300, minRequests: 20, serviceScoped: true},
+	KindOTelDropped:      {event: notify.OTelDropped, tMin: 1, tMax: 1_000_000, tDefault: 10, integer: true, wMin: 60, wMax: 3600, wDefault: 300, serviceScoped: true},
 	// The window is the grace period: the condition must hold that long before it fires.
 	KindStorageMemberOffline: {event: notify.StorageMemberOffline, wMin: 60, wMax: 3600, wDefault: 300, enabled: true},
 	KindStorageNoQuorum:      {event: notify.StorageNoQuorum, wMin: 60, wMax: 3600, wDefault: 60, enabled: true},
@@ -71,7 +75,7 @@ var specs = map[string]spec{
 }
 
 // Kinds lists the rule kinds in display order.
-var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindNodeDisk,
+var Kinds = []string{KindCrashLoop, KindOOM, KindHealthCheck, KindUptime, KindHTTP5xx, KindCPU, KindMemory, KindAutoscaleBlocked, KindAutoscaleAtMax, KindOTelErrorRate, KindOTelP95Latency, KindOTelDropped, KindNodeDisk,
 	KindStorageMemberOffline, KindStorageNoQuorum, KindStorageNoLeader, KindStorageRepair, KindStorageDisk, KindStorageAmplification}
 
 // Event is the notification event kind of a rule kind ("" for an unknown kind).

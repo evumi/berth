@@ -70,21 +70,45 @@ func loginCodeMail(code, when, from string) mailtmpl.Message {
 
 var roleNames = map[core.Role][2]string{
 	core.RoleOwner:  {"所有者", "an owner"},
-	core.RoleMember: {"成员", "a member"},
+	core.RoleEng:    {"成员", "an engineer"},
+	core.RoleQA:     {"测试工程师（QA）", "a QA engineer"},
 	core.RoleViewer: {"只读", "a viewer"},
 }
 
 func invitationMail(inviter, org string, role core.Role, link string) mailtmpl.Message {
-	names, ok := roleNames[role]
+	return invitationMailFor(inviter, org, role, core.ScopeAllProjects, link)
+}
+
+func invitationMailFor(inviter, org string, role core.Role, scope core.AccessScope, link string) mailtmpl.Message {
+	norm := core.NormalizeRole(role)
+	names, ok := roleNames[norm]
 	if !ok {
-		names = [2]string{string(role), "a " + string(role)}
+		names = [2]string{string(norm), "a " + string(norm)}
 	}
-	can := map[core.Role][2]string{
-		core.RoleOwner:  {"可以管理成员、额度和这个团队的所有项目。", "manage members, quotas and all of its projects."},
-		core.RoleMember: {"可以查看和部署这个团队的项目。", "view and deploy its projects."},
-		core.RoleViewer: {"可以查看这个团队的项目，但不能修改。", "view its projects but not change them."},
-	}[role]
-	if can[0] == "" {
+	scoped := core.NormalizeAccessScope(scope) == core.ScopeSelectedProjects && norm != core.RoleOwner
+	var can [2]string
+	switch norm {
+	case core.RoleOwner:
+		can = [2]string{"可以管理成员、额度和这个团队的所有项目。", "manage members, quotas and all of its projects."}
+	case core.RoleEng:
+		if scoped {
+			can = [2]string{"可以查看、配置和部署所授权的项目。", "view, configure and deploy the projects you are granted access to."}
+		} else {
+			can = [2]string{"可以查看和部署这个团队的项目。", "view and deploy its projects."}
+		}
+	case core.RoleQA:
+		if scoped {
+			can = [2]string{"可以在所授权的项目中操作预览环境、验证发布、管理监控和告警静默，以及只读查询生产数据库。", "manage preview environments, verify releases, manage monitors and silences, and run read-only queries on production databases in the projects you are granted access to."}
+		} else {
+			can = [2]string{"可以操作预览环境、验证发布、管理监控和告警静默，以及只读查询生产数据库。", "manage preview environments, verify releases, manage monitors and silences, and run read-only queries on production databases."}
+		}
+	case core.RoleViewer:
+		if scoped {
+			can = [2]string{"可以查看所授权的项目，但不能修改。", "view the projects you are granted access to, but not change them."}
+		} else {
+			can = [2]string{"可以查看这个团队的项目，但不能修改。", "view its projects but not change them."}
+		}
+	default:
 		can = [2]string{"可以访问这个团队。", "access it."}
 	}
 	return mailtmpl.Message{

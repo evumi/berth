@@ -7,6 +7,10 @@ var monitorCases = []specCase{
 	{spec: "alert rule-update", args: []string{"alert", "rule-update", "--org", "org_1", "--rule", "alr_1", "--enabled=false"}, method: "PATCH", uri: org + "/alerts/rules/alr_1", body: `{"enabled":false}`},
 	{spec: "alert rule-delete", args: []string{"alert", "rule-delete", "--org", "org_1", "--rule", "alr_1"}, method: "DELETE", uri: org + "/alerts/rules/alr_1"},
 	{spec: "alert incidents", args: []string{"alert", "incidents", "--org", "org_1", "--state", "firing", "--limit", "10"}, method: "GET", uri: org + "/alerts/incidents?limit=10&state=firing"},
+	{spec: "alert silences", args: []string{"alert", "silences", "--org", "org_1"}, method: "GET", uri: org + "/alert-silences"},
+	{spec: "alert silence-create", args: []string{"alert", "silence-create", "--org", "org_1", "--scope-project", "prj_1", "--reason", "maintenance", "--ends-at", "2026-12-01T12:00:00Z"}, method: "POST", uri: org + "/alert-silences", body: `{"project_id":"prj_1","reason":"maintenance","ends_at":"2026-12-01T12:00:00Z"}`},
+	{spec: "alert silence-update", args: []string{"alert", "silence-update", "--org", "org_1", "--silence", "sil_1", "--reason", "extended"}, method: "PATCH", uri: org + "/alert-silences/sil_1", body: `{"reason":"extended"}`},
+	{spec: "alert silence-delete", args: []string{"alert", "silence-delete", "--org", "org_1", "--silence", "sil_1"}, method: "DELETE", uri: org + "/alert-silences/sil_1"},
 
 	{spec: "uptime list", args: []string{"uptime", "list", "--org", "org_1"}, method: "GET", uri: org + "/uptime/monitors"},
 	{spec: "uptime get", args: []string{"uptime", "get", "--org", "org_1", "--monitor", "upm_1"}, method: "GET", uri: org + "/uptime/monitors/upm_1"},

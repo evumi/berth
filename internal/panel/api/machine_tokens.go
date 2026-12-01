@@ -132,8 +132,9 @@ func (s *server) createMachineToken(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("name", "name must be 1 to 64 characters on one line"))
 		return
 	}
-	if req.Role != core.RoleViewer && req.Role != core.RoleMember {
-		s.writeError(w, r, invalid("role", "machine token role must be viewer or member (never owner)"))
+	req.Role = core.NormalizeRole(req.Role)
+	if req.Role != core.RoleViewer && req.Role != core.RoleEng && req.Role != core.RoleQA {
+		s.writeError(w, r, invalid("role", "machine token role must be viewer, qa, or eng (never owner)"))
 		return
 	}
 	projName := ""
@@ -298,6 +299,10 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			"GET /orgs/{org}/members",
 			"GET /orgs/{org}/notifications",
 			"GET /orgs/{org}/backup-target",
+			"GET /orgs/{org}/static-storage",
+			"PUT /orgs/{org}/static-storage",
+			"DELETE /orgs/{org}/static-storage",
+			"GET /orgs/{org}/otel-destinations",
 			"GET /orgs/{org}/release-policy",
 			"GET /orgs/{org}/approvals",
 			"GET /orgs/{org}/shared-databases",
@@ -310,6 +315,10 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			"GET /orgs/{org}/alerts/kinds",
 			"GET /orgs/{org}/alerts/rules",
 			"GET /orgs/{org}/alerts/incidents",
+			"GET /orgs/{org}/alert-silences",
+			"POST /orgs/{org}/alert-silences",
+			"PATCH /orgs/{org}/alert-silences/{silence}",
+			"DELETE /orgs/{org}/alert-silences/{silence}",
 			"GET /orgs/{org}/uptime/monitors",
 			"GET /orgs/{org}/uptime/monitors/{monitor}",
 			"POST /orgs/{org}/uptime/monitors",

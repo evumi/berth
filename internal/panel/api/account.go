@@ -268,8 +268,10 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 type orgRole struct {
-	Org  core.Org  `json:"org"`
-	Role core.Role `json:"role"`
+	Org          core.Org             `json:"org"`
+	Role         core.Role            `json:"role"`
+	AccessScope  core.AccessScope     `json:"access_scope"`
+	ProjectRoles map[string]core.Role `json:"project_roles,omitempty"`
 }
 
 func (s *server) me(w http.ResponseWriter, r *http.Request) {
@@ -285,7 +287,19 @@ func (s *server) me(w http.ResponseWriter, r *http.Request) {
 		if b != nil && !b.HasOrg(orgs[i].ID) {
 			continue
 		}
-		out = append(out, orgRole{Org: orgs[i], Role: ms[i].Role})
+		var proles map[string]core.Role
+		if pms, err := s.d.Store.Org(orgs[i].ID).UserProjectMemberships(r.Context(), u.ID); err == nil && len(pms) > 0 {
+			proles = make(map[string]core.Role, len(pms))
+			for _, pm := range pms {
+				proles[pm.ProjectID] = pm.Role
+			}
+		}
+		out = append(out, orgRole{
+			Org:          orgs[i],
+			Role:         ms[i].Role,
+			AccessScope:  core.NormalizeAccessScope(ms[i].AccessScope),
+			ProjectRoles: proles,
+		})
 	}
 	// base_domain and public_ip let the UI preview generated hostnames (GeneratedHostname).
 	res := map[string]any{"user": u, "orgs": out, "platform_admin": s.isPlatformAdmin(r.Context(), u.ID),

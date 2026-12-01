@@ -40,6 +40,12 @@ type Load struct {
 	// QPS: requests per second of the whole service at the ingress.
 	QPS     float64
 	HaveQPS bool
+	// P95LatencyMS: approximate 95th-percentile HTTP request latency from the ingress edge.
+	P95LatencyMS float64
+	HaveP95      bool
+	// InFlight: average concurrent in-flight HTTP requests across all replicas at the edge.
+	InFlight     float64
+	HaveInFlight bool
 }
 
 type demand struct {
@@ -117,6 +123,28 @@ func Decide(spec core.Autoscale, current int, load Load, st *State, now time.Tim
 				want = int(math.Ceil(load.QPS / float64(spec.QPSPerReplica)))
 			}
 			known = append(known, reading{want, fmt.Sprintf("%.1f requests/s per replica (target %d)", per, spec.QPSPerReplica)})
+		}
+	}
+	if spec.P95LatencyMS > 0 {
+		configured++
+		if load.HaveP95 {
+			ratio := load.P95LatencyMS / float64(spec.P95LatencyMS)
+			want := current
+			if math.Abs(ratio-1) > Tolerance {
+				want = int(math.Ceil(float64(current) * ratio))
+			}
+			known = append(known, reading{want, fmt.Sprintf("P95 latency %.0fms (target %dms)", load.P95LatencyMS, spec.P95LatencyMS)})
+		}
+	}
+	if spec.InFlightPerReplica > 0 {
+		configured++
+		if load.HaveInFlight {
+			per := load.InFlight / float64(current)
+			want := current
+			if math.Abs(per/spec.InFlightPerReplica-1) > Tolerance {
+				want = int(math.Ceil(load.InFlight / spec.InFlightPerReplica))
+			}
+			known = append(known, reading{want, fmt.Sprintf("%.1f in-flight requests per replica (target %.1f)", per, spec.InFlightPerReplica)})
 		}
 	}
 	if len(known) == 0 {

@@ -26,6 +26,10 @@ const (
 	// ReleaseControl: a production release met its project's release policy. Event.Phase says
 	// how (ReleasePhases).
 	ReleaseControl = "deployment.release_control"
+	// Dedicated release approval lifecycle events (Stage A/B ChatOps approvals).
+	ApprovalRequested = "release.approval_requested"
+	ApprovalApproved  = "release.approved"
+	ApprovalRejected  = "release.rejected"
 	// Alert rules (internal/panel/alerts). ContainerCrashLoop above is one of them too. Each
 	// is sent when the incident starts and when it resolves (Event.State).
 	ContainerOOM      = "container.oom"
@@ -33,6 +37,8 @@ const (
 	HTTPErrors        = "service.http_errors"
 	ServiceCPUHigh    = "service.cpu_high"
 	ServiceMemoryHigh = "service.memory_high"
+	AutoscaleBlocked  = "service.autoscale_blocked"
+	AutoscaleAtMax    = "service.autoscale_at_max"
 	NodeDiskHigh      = "node.disk_high"
 	UptimeDown        = "uptime.down"
 	OTelErrorRate     = "service.otel_error_rate"
@@ -59,8 +65,9 @@ const (
 )
 
 // Kinds lists every event kind.
-var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
-	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, NodeDiskHigh, UptimeDown, PitrLag,
+var Kinds = []string{DeploymentFailed, DeploymentLive, ReleaseControl, ApprovalRequested, ApprovalApproved, ApprovalRejected,
+	ContainerCrashLoop, CertExpiring, CertFailed, NodeOffline, BackupFailed, GitTokenExpiring,
+	ContainerOOM, HealthFailing, HTTPErrors, ServiceCPUHigh, ServiceMemoryHigh, AutoscaleBlocked, AutoscaleAtMax, NodeDiskHigh, UptimeDown, PitrLag,
 	OTelErrorRate, OTelP95Latency, OTelDropped,
 	StorageMemberOffline, StorageNoQuorum, StorageNoLeader, StorageRepairLost, StorageDiskLow, StorageAmplification}
 
@@ -75,6 +82,7 @@ func ValidKind(k string) bool {
 type Event struct {
 	Kind         string
 	OrgID        string
+	ProjectID    string
 	Project      string
 	Service      string
 	ServiceID    string
@@ -143,7 +151,7 @@ func Render(lang string, e Event) (title, text string) {
 			title = fmt.Sprintf("Deployment live: %s (%s)", where, env)
 			text = fmt.Sprintf("Deployment %s of %s in %s is live.", e.DeploymentID, where, env)
 		}
-	case ReleaseControl:
+	case ReleaseControl, ApprovalRequested, ApprovalApproved, ApprovalRejected:
 		title, text = renderRelease(zh, e, where, env)
 	case DeploymentRunning:
 		if zh {
@@ -374,6 +382,26 @@ func renderAlert(zh bool, e Event, where, env string) (title, text string, ok bo
 			firing = fmt.Sprintf("An instance of %s in %s used more than %s of its %s limit for %s (now %s).", where, env, pct(e.Threshold), strings.ToLower(resEn), win, pct(e.Value))
 			resolved = fmt.Sprintf("%s use of %s in %s is back below the threshold.", resEn, where, env)
 		}
+	case AutoscaleBlocked:
+		if zh {
+			subject = fmt.Sprintf("自动扩缩容受阻：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境的自动扩缩容受阻，未能扩展到目标副本数（%d）。", where, env, int(e.Value))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的自动扩缩容已恢复正常。", where, env)
+		} else {
+			subject = fmt.Sprintf("Autoscaling blocked: %s (%s)", where, env)
+			firing = fmt.Sprintf("Autoscaling for %s in %s is blocked (desired %d replicas).", where, env, int(e.Value))
+			resolved = fmt.Sprintf("Autoscaling for %s in %s is no longer blocked.", where, env)
+		}
+	case AutoscaleAtMax:
+		if zh {
+			subject = fmt.Sprintf("自动扩缩容已达上限：%s（%s）", where, env)
+			firing = fmt.Sprintf("服务 %s 在 %s 环境持续 %s 达到最大副本上限，当前负载仍需求 %d 个副本。", where, env, win, int(e.Value))
+			resolved = fmt.Sprintf("服务 %s 在 %s 环境的副本需求已回落至上限以内。", where, env)
+		} else {
+			subject = fmt.Sprintf("Autoscaling at max replicas: %s (%s)", where, env)
+			firing = fmt.Sprintf("%s in %s has stayed at its maximum replica limit for %s (demand %d replicas).", where, env, win, int(e.Value))
+			resolved = fmt.Sprintf("Demand for %s in %s is back within its autoscaling limit.", where, env)
+		}
 	case NodeDiskHigh:
 		if zh {
 			subject = "节点磁盘空间不足：" + e.Node
@@ -516,15 +544,31 @@ func renderRelease(zh bool, e Event, where, env string) (title, text string) {
 			"发布冻结中，未部署：" + where, fmt.Sprintf("服务 %s 收到了新的推送，但现在处于发布冻结期，没有部署。冻结结束后请手动部署。", where),
 			"Frozen, not deployed: " + where, fmt.Sprintf("%s received a push during a release freeze. It was not deployed; deploy it once the freeze ends.", where)},
 	}
-	p, ok := byPhase[e.Phase]
+	phase := e.Phase
+	if phase == "" {
+		switch e.Kind {
+		case ApprovalRequested:
+			phase = ReleaseAwaiting
+		case ApprovalApproved:
+			phase = ReleaseApproved
+		case ApprovalRejected:
+			phase = ReleaseRejected
+		}
+	}
+	p, ok := byPhase[phase]
 	if !ok {
 		p = byPhase[ReleaseAwaiting] // a sample or an event without a phase
 	}
 	_ = env // releases under a policy are production's
 	if zh {
-		return p.zhTitle, p.zhText
+		title, text = p.zhTitle, p.zhText
+	} else {
+		title, text = p.enTitle, p.enText
 	}
-	return p.enTitle, p.enText
+	if e.Link != "" {
+		text += "\n" + e.Link
+	}
+	return title, text
 }
 
 // storageAlertText words the object storage cluster alerts: the title's subject and the

@@ -3,6 +3,8 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -53,6 +55,8 @@ func (s *systemStore) ResetPassword(ctx context.Context, tokenHash []byte, passw
 			`DELETE FROM sso_identities WHERE user_id=?`,
 			`DELETE FROM auth_flows WHERE user_id=?`,
 			`DELETE FROM password_resets WHERE user_id=?`,
+			`DELETE FROM user_chat_identities WHERE user_id=?`,
+			`DELETE FROM chat_identity_pairings WHERE user_id=?`,
 		} {
 			if _, err := d.q.ExecContext(ctx, q, userID); err != nil {
 				return err
@@ -63,19 +67,53 @@ func (s *systemStore) ResetPassword(ctx context.Context, tokenHash []byte, passw
 	return userID, err
 }
 
-const invitationCols = `id,org_id,email,role,token_hash,status,created_at,expires_at`
+const invitationCols = `id,org_id,email,role,token_hash,status,created_at,expires_at,access_scope,project_grants`
 
 func scanInvitation(s scanner) (*core.Invitation, error) {
 	var i core.Invitation
+	var role, scope, grantsRaw string
 	var created, expires int64
-	err := s.Scan(&i.ID, &i.OrgID, &i.Email, &i.Role, &i.TokenHash, &i.Status, &created, &expires)
+	err := s.Scan(&i.ID, &i.OrgID, &i.Email, &role, &i.TokenHash, &i.Status, &created, &expires, &scope, &grantsRaw)
+	if err != nil {
+		return nil, mapErr(err, "invitation")
+	}
+	i.Role = core.NormalizeRole(core.Role(role))
+	i.AccessScope = core.NormalizeAccessScope(core.AccessScope(scope))
+	if grantsRaw != "" && grantsRaw != "[]" {
+		var grants []core.ProjectGrant
+		if err := json.Unmarshal([]byte(grantsRaw), &grants); err != nil {
+			return nil, fmt.Errorf("invitation grants: %w", err)
+		}
+		for idx := range grants {
+			grants[idx].Role = core.NormalizeRole(grants[idx].Role)
+		}
+		i.ProjectGrants = grants
+	}
 	i.CreatedAt = fromTS(created)
 	i.ExpiresAt = fromTS(expires)
-	return &i, mapErr(err, "invitation")
+	return &i, nil
 }
 func (s *orgStore) CreateInvitation(ctx context.Context, i *core.Invitation) error {
 	i.OrgID = s.org
-	_, err := s.d.q.ExecContext(ctx, `INSERT INTO invitations(`+invitationCols+`) VALUES(?,?,?,?,?,?,?,?)`, i.ID, s.org, i.Email, i.Role, i.TokenHash, "pending", ts(i.CreatedAt), ts(i.ExpiresAt))
+	i.Role = core.NormalizeRole(i.Role)
+	i.AccessScope = core.NormalizeAccessScope(i.AccessScope)
+	if !core.ValidOrgRole(i.Role) || !core.ValidAccessScope(i.AccessScope) {
+		return fmt.Errorf("invitation role or scope: %w", core.ErrInvalid)
+	}
+	if i.Role == core.RoleOwner && i.AccessScope == core.ScopeSelectedProjects {
+		return fmt.Errorf("owners must have all_projects access: %w", core.ErrInvalid)
+	}
+	grants := make([]core.ProjectGrant, 0, len(i.ProjectGrants))
+	for _, g := range i.ProjectGrants {
+		r := core.NormalizeRole(g.Role)
+		if g.ProjectID == "" || !core.ValidProjectRole(r) {
+			return fmt.Errorf("project grant: %w", core.ErrInvalid)
+		}
+		grants = append(grants, core.ProjectGrant{ProjectID: g.ProjectID, Role: r})
+	}
+	i.ProjectGrants = grants
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO invitations(`+invitationCols+`) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		i.ID, s.org, i.Email, i.Role, i.TokenHash, "pending", ts(i.CreatedAt), ts(i.ExpiresAt), i.AccessScope, jsonCol(grants))
 	return mapErr(err, "invitation")
 }
 func (s *orgStore) Invitations(ctx context.Context) ([]core.Invitation, error) {

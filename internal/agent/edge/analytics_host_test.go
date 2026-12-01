@@ -155,7 +155,7 @@ func TestAnalyticsScriptStaleWhileProviderDown(t *testing.T) {
 	st.mu.Lock()
 	st.scriptStatus = http.StatusInternalServerError
 	st.mu.Unlock()
-	f.now = f.now.Add(2 * analyticsScriptTTL)
+	f.advance(2 * analyticsScriptTTL)
 	for i := range 3 {
 		resp := f.do("GET", analyticsScriptPath, nil, nil)
 		if body := readAll(t, resp.Body); resp.StatusCode != 200 || body != "/*evumi*/" {

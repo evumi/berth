@@ -24,19 +24,7 @@ var (
 	ErrServicePaused = fmt.Errorf("the service is paused: %w", ErrConflict)
 )
 
-type Role string
-
-const (
-	RoleOwner  Role = "owner"
-	RoleMember Role = "member"
-	RoleViewer Role = "viewer"
-)
-
-// Can reports whether the role may perform an action of the given level.
-func (r Role) Can(level Role) bool {
-	rank := map[Role]int{RoleViewer: 1, RoleMember: 2, RoleOwner: 3}
-	return rank[r] >= rank[level] && rank[level] > 0
-}
+// Role, AccessScope and capability predicates live in rbac.go.
 
 type User struct {
 	ID           string    `json:"id"`
@@ -62,10 +50,11 @@ type Org struct {
 }
 
 type Membership struct {
-	OrgID     string    `json:"org_id"`
-	UserID    string    `json:"user_id"`
-	Role      Role      `json:"role"`
-	CreatedAt time.Time `json:"created_at"`
+	OrgID       string      `json:"org_id"`
+	UserID      string      `json:"user_id"`
+	Role        Role        `json:"role"`
+	AccessScope AccessScope `json:"access_scope"`
+	CreatedAt   time.Time   `json:"created_at"`
 }
 
 type Project struct {

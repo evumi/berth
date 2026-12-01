@@ -38,6 +38,8 @@ export const qk = {
   org: (org: string) => ['org', org] as const,
   quota: (org: string) => ['org', org, 'quota'] as const,
   members: (org: string) => ['org', org, 'members'] as const,
+  projectMembers: (org: string, p: string) => ['org', org, 'project', p, 'members'] as const,
+  chatIdentities: ['account', 'chat-identities'] as const,
   audit: (org: string) => ['org', org, 'audit'] as const,
   projects: (org: string) => ['org', org, 'projects'] as const,
   project: (org: string, p: string) => ['org', org, 'project', p] as const,
@@ -127,6 +129,7 @@ export const qk = {
   alertKinds: (org: string) => ['org', org, 'alerts', 'kinds'] as const,
   alertRules: (org: string) => ['org', org, 'alerts', 'rules'] as const,
   alertIncidents: (org: string, state: string) => ['org', org, 'alerts', 'incidents', state] as const,
+  alertSilences: (org: string) => ['org', org, 'alerts', 'silences'] as const,
   monitors: (org: string) => ['org', org, 'uptime'] as const,
   monitor: (org: string, m: string) => ['org', org, 'uptime', 'monitor', m] as const,
   serviceMonitors: (org: string, s: string, env: string) => ['org', org, 'uptime', 'service', s, env] as const,
@@ -403,6 +406,9 @@ export const q = {
   alertKinds: (org: string) =>
     queryOptions({ queryKey: qk.alertKinds(org), queryFn: () => api.alertKinds(org), staleTime: 5 * 60_000, retry: false }),
   alertRules: (org: string) => queryOptions({ queryKey: qk.alertRules(org), queryFn: () => api.alertRules(org), retry: false }),
+  alertSilences: (org: string) => queryOptions({ queryKey: qk.alertSilences(org), queryFn: () => api.alertSilences(org), retry: false }),
+  projectMembers: (org: string, p: string) => queryOptions({ queryKey: qk.projectMembers(org, p), queryFn: () => api.projectMembers(org, p), retry: false }),
+  chatIdentities: () => queryOptions({ queryKey: qk.chatIdentities, queryFn: () => api.chatIdentities(), retry: false }),
   // Probes run every 30 s at the fastest; follow them without a manual reload.
   monitors: (org: string) =>
     queryOptions({ queryKey: [...qk.monitors(org), 'list'] as const, queryFn: () => api.monitors(org), refetchInterval: 30_000, retry: false }),

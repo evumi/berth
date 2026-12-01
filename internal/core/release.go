@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // IsRelease reports whether the deployment publishes a version someone chose (a manual
 // deploy, a push, a promotion, an inbound webhook, a rollback), as opposed to the platform
@@ -34,11 +37,17 @@ func (d *Deployment) IsRollback() bool { return d.Trigger == "rollback" }
 type ReleasePolicy struct {
 	OrgID     string `json:"org_id"`
 	ProjectID string `json:"project_id,omitempty"`
-	// Deployers is the least role that may release to production: member (default) or owner.
+	// DeployerRoles lists the roles that may release to production: any subset of {owner, eng, qa},
+	// always including owner, never viewer. Default: ["owner", "eng"].
+	DeployerRoles []Role `json:"deployer_roles"`
+	// Deployers is retained for backward compatibility with older clients; derived from DeployerRoles.
 	Deployers Role `json:"deployers"`
 	// RequiredApprovals (0-3) holds a release until that many approvers accepted it.
 	RequiredApprovals int `json:"required_approvals"`
-	// Approvers is the least role that may approve: owner (default) or member.
+	// ApproverRoles lists the roles that may approve production releases: any subset of
+	// {owner, eng, qa}, always including owner, never viewer. Default: ["owner"].
+	ApproverRoles []Role `json:"approver_roles"`
+	// Approvers is retained for backward compatibility with older clients; derived from ApproverRoles.
 	Approvers Role `json:"approvers"`
 	// ForbidSelfApproval makes the user who created a release leave its approval to others.
 	// By default whoever may approve may approve their own release too: the policy is about
@@ -53,14 +62,64 @@ type ReleasePolicy struct {
 	UpdatedAt            time.Time      `json:"updated_at"`
 }
 
-// Defaults fills zero fields.
+// EffectiveDeployerRoles returns the normalized canonical deployer role set for p.
+func (p *ReleasePolicy) EffectiveDeployerRoles() []Role {
+	if p == nil {
+		return []Role{RoleOwner, RoleEng}
+	}
+	if len(p.DeployerRoles) > 0 {
+		return CanonicalReleaseRoles(p.DeployerRoles)
+	}
+	if p.Deployers != "" {
+		switch NormalizeRole(p.Deployers) {
+		case RoleOwner:
+			return []Role{RoleOwner}
+		case RoleEng:
+			return []Role{RoleOwner, RoleEng}
+		case RoleQA:
+			return []Role{RoleOwner, RoleQA}
+		}
+	}
+	return []Role{RoleOwner, RoleEng}
+}
+
+// EffectiveApproverRoles returns the normalized canonical approver role set for p.
+func (p *ReleasePolicy) EffectiveApproverRoles() []Role {
+	if p == nil {
+		return []Role{RoleOwner}
+	}
+	if len(p.ApproverRoles) > 0 {
+		return CanonicalReleaseRoles(p.ApproverRoles)
+	}
+	if p.Approvers != "" {
+		switch NormalizeRole(p.Approvers) {
+		case RoleOwner:
+			return []Role{RoleOwner}
+		case RoleEng:
+			return []Role{RoleOwner, RoleEng}
+		case RoleQA:
+			return []Role{RoleOwner, RoleQA}
+		}
+	}
+	return []Role{RoleOwner}
+}
+
+func legacyRoleFromSet(roles []Role) Role {
+	if slices.Contains(roles, RoleEng) {
+		return RoleEng
+	}
+	if slices.Contains(roles, RoleQA) {
+		return RoleQA
+	}
+	return RoleOwner
+}
+
+// Defaults fills zero fields and synchronizes legacy single-role fields with the role sets.
 func (p *ReleasePolicy) Defaults() {
-	if p.Deployers == "" {
-		p.Deployers = RoleMember
-	}
-	if p.Approvers == "" {
-		p.Approvers = RoleOwner
-	}
+	p.DeployerRoles = p.EffectiveDeployerRoles()
+	p.Deployers = legacyRoleFromSet(p.DeployerRoles)
+	p.ApproverRoles = p.EffectiveApproverRoles()
+	p.Approvers = legacyRoleFromSet(p.ApproverRoles)
 	if p.ApprovalTimeoutHours == 0 {
 		p.ApprovalTimeoutHours = 24
 	}

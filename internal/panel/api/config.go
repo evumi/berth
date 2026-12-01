@@ -30,15 +30,14 @@ type ConfigService interface {
 }
 
 func (s *server) configRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	base := "/projects/{project}/environments/{env}/config"
 	r.Get(base, s.getConfig)
-	r.With(member).Put(base, s.putConfig)
+	r.With(s.requireNonViewer).Put(base, s.putConfig)
 	r.Get(base+"/versions", s.listConfigVersions)
 	r.Get(base+"/versions/{version}", s.getConfigVersion)
-	r.With(member).Post(base+"/rollback", s.rollbackConfig)
+	r.With(s.requireNonViewer).Post(base+"/rollback", s.rollbackConfig)
 	r.Get("/projects/{project}/config/tokens", s.listConfigTokens)
-	r.With(member).Post("/projects/{project}/config/rotate-token", s.rotateConfigToken)
+	r.With(s.requireArch).Post("/projects/{project}/config/rotate-token", s.rotateConfigToken)
 }
 
 // configDocBody bounds PUT: a pretty-printed document may be larger than its canonical form.
@@ -171,6 +170,10 @@ func (s *server) putConfig(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if err := s.checkEnvWrite(r, e); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	var req struct {
 		Document    json.RawMessage `json:"document"`
 		BaseVersion *int64          `json:"base_version"`
@@ -199,6 +202,10 @@ func (s *server) putConfig(w http.ResponseWriter, r *http.Request) {
 func (s *server) rollbackConfig(w http.ResponseWriter, r *http.Request) {
 	e, ok := s.configEnv(w, r)
 	if !ok {
+		return
+	}
+	if err := s.checkEnvWrite(r, e); err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	var req struct {

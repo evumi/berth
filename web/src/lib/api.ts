@@ -86,7 +86,7 @@ import type {
   GitHubRepo,
   Domain,
   Environment,
-  InstanceMetrics, HTTPMetrics,
+  HTTPMetrics,
   JoinTokenResult,
   List,
   LogLine,
@@ -103,11 +103,18 @@ import type {
   Org,
   OrgQuota,
   NodeResourceList,
+  AccessScope,
+  ChatIdentity,
+  ChatIdentityPairing,
   Project,
+  ProjectGrant,
+  ProjectMember,
   ProjectProtection,
+  ProjectRole,
   ProjectToolbar,
   Role,
   Service,
+  ServiceMetricsResponse,
   ShareLink,
   ApiToken,
   ApiTokenPermission,
@@ -155,7 +162,7 @@ import type {
   Variable,
   VariableInput,
 } from './types'
-import type { AlertIncident, AlertKindInfo, AlertRule, AlertRuleInput, AlertRuleParams, IncidentState, MonitorInput, UptimeMonitor } from './alerts'
+import type { AlertIncident, AlertKindInfo, AlertRule, AlertRuleInput, AlertRuleParams, AlertSilence, AlertSilenceInput, IncidentState, MonitorInput, UptimeMonitor } from './alerts'
 
 /** Lists may arrive as null from older panels; the UI always gets arrays. */
 function normConnection(c: DatabaseConnection): DatabaseConnection {
@@ -471,7 +478,7 @@ export const api = {
   saveMailSettings: (body: MailSettingsInput) => request<MailSettings>('/platform/mail', {method: 'PUT', body}),
   testMail: () => request<void>('/platform/mail/test', {method: 'POST'}),
   invitations: (org: string) => request<{items: Invitation[]; email_enabled: boolean}>(`${o(org)}/invitations`),
-  createInvitation: (org: string, body: {email: string; role: Role; send_email: boolean}) => request<AccountLink>(`${o(org)}/invitations`, {method: 'POST', body}),
+  createInvitation: (org: string, body: {email: string; role: Role; access_scope?: AccessScope; project_grants?: ProjectGrant[]; send_email: boolean}) => request<AccountLink>(`${o(org)}/invitations`, {method: 'POST', body}),
   renewInvitation: (org: string, invitation: string, send_email: boolean) => request<AccountLink>(`${o(org)}/invitations/${id(invitation)}/renew`, {method: 'POST', body: {send_email}}),
   revokeInvitation: (org: string, invitation: string) => request<void>(`${o(org)}/invitations/${id(invitation)}`, {method: 'DELETE'}),
   inspectInvitation: (body: {org: string; token: string}) => request<InvitationInfo>('/auth/invitations/inspect', {method: 'POST', body}),
@@ -562,10 +569,21 @@ export const api = {
     request<StaticStorageConfigView>(`${o(org)}/static-storage`, { method: 'PUT', body }),
   deleteOrgStaticStorage: (org: string) => request<void>(`${o(org)}/static-storage`, { method: 'DELETE' }),
   members: (org: string) => list<Member>(`${o(org)}/members`),
-  updateMember: (org: string, user: string, role: Role) =>
-    request<Member>(`${o(org)}/members/${id(user)}`, { method: 'PATCH', body: { role } }),
+  updateMember: (org: string, user: string, body: Role | { role?: Role; access_scope?: AccessScope; project_grants?: ProjectGrant[] }) =>
+    request<Member>(`${o(org)}/members/${id(user)}`, { method: 'PATCH', body: typeof body === 'string' ? { role: body } : body }),
   removeMember: (org: string, user: string) =>
     request<void>(`${o(org)}/members/${id(user)}`, { method: 'DELETE' }),
+  projectMembers: (org: string, project: string) => list<ProjectMember>(`${o(org)}/projects/${id(project)}/members`),
+  setProjectMember: (org: string, project: string, body: { user_id?: string; email?: string; role: ProjectRole }) =>
+    request<ProjectMember>(`${o(org)}/projects/${id(project)}/members`, { method: 'PUT', body }),
+  updateProjectMember: (org: string, project: string, user: string, role: ProjectRole) =>
+    request<ProjectMember>(`${o(org)}/projects/${id(project)}/members/${id(user)}`, { method: 'PUT', body: { role } }),
+  removeProjectMember: (org: string, project: string, user: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/members/${id(user)}`, { method: 'DELETE' }),
+  chatIdentities: () => list<ChatIdentity>('/account/chat-identities'),
+  beginChatIdentityPairing: (provider: 'telegram' | 'slack' | 'feishu') =>
+    request<ChatIdentityPairing>('/account/chat-identities/begin', { method: 'POST', body: { provider } }),
+  deleteChatIdentity: (identity: string) => request<void>(`/account/chat-identities/${id(identity)}`, { method: 'DELETE' }),
   audit: (org: string, before?: string) => list<AuditEntry>(`${o(org)}/audit`, { before }),
 
   // Projects and environments
@@ -893,7 +911,12 @@ export const api = {
   httpMetrics: (org: string, service: string, environment: string, since: string) =>
     request<HTTPMetrics>(`${o(org)}/services/${id(service)}/http-metrics`, { query: { environment, since } }),
   metrics: (org: string, service: string, environment?: string, since?: string) =>
-    list<InstanceMetrics>(`${o(org)}/services/${id(service)}/metrics`, { environment, since }),
+    request<ServiceMetricsResponse>(`${o(org)}/services/${id(service)}/metrics`, { query: { environment, since } }).then((r) => ({
+      items: r.items ?? [],
+      next: r.next ?? '',
+      replicas: r.replicas ?? [],
+      scale_events: r.scale_events ?? [],
+    })),
 
   // Nodes (platform admin)
   nodes: () => list<BerthNode>('/nodes'),
@@ -1139,6 +1162,11 @@ export const api = {
   deleteAlertRule: (org: string, rule: string) => request<void>(`${o(org)}/alerts/rules/${id(rule)}`, { method: 'DELETE' }),
   alertIncidents: (org: string, opts: { state?: IncidentState; before?: string; limit?: number } = {}) =>
     list<AlertIncident>(`${o(org)}/alerts/incidents`, { state: opts.state, before: opts.before, limit: opts.limit }),
+  alertSilences: (org: string) => list<AlertSilence>(`${o(org)}/alert-silences`),
+  createAlertSilence: (org: string, body: AlertSilenceInput) => request<AlertSilence>(`${o(org)}/alert-silences`, { method: 'POST', body }),
+  updateAlertSilence: (org: string, silence: string, body: AlertSilenceInput) =>
+    request<AlertSilence>(`${o(org)}/alert-silences/${id(silence)}`, { method: 'PATCH', body }),
+  deleteAlertSilence: (org: string, silence: string) => request<void>(`${o(org)}/alert-silences/${id(silence)}`, { method: 'DELETE' }),
   monitors: (org: string) => list<UptimeMonitor>(`${o(org)}/uptime/monitors`),
   monitor: (org: string, monitor: string) => request<UptimeMonitor>(`${o(org)}/uptime/monitors/${id(monitor)}`),
   createMonitor: (org: string, body: MonitorInput) => request<UptimeMonitor>(`${o(org)}/uptime/monitors`, { method: 'POST', body }),

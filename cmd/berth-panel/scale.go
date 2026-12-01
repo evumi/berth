@@ -34,6 +34,23 @@ func (s scaleSignals) DomainRates(maxAge time.Duration) (map[string]float64, boo
 	return s.reg.DomainRates(maxAge)
 }
 
+func (s scaleSignals) EdgeLoad(maxAge time.Duration) (map[[2]string]autoscale.EdgeLoad, bool) {
+	in, ok := s.reg.EdgeLoad(maxAge)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[[2]string]autoscale.EdgeLoad, len(in))
+	for k, v := range in {
+		out[k] = autoscale.EdgeLoad{
+			P95LatencyMS: v.P95LatencyMS,
+			HaveP95:      v.HaveP95,
+			AvgInFlight:  v.AvgInFlight,
+			HaveInFlight: v.HaveInFlight,
+		}
+	}
+	return out, true
+}
+
 func newAutoscaler(db store.Store, reg *agentsrv.Registry, orch *deploy.Orchestrator, log *slog.Logger) *autoscale.Controller {
 	return autoscale.New(autoscale.Config{Store: db, Signals: scaleSignals{reg}, Scaler: orch,
 		// Neither is worth an event: the autoscaler simply asks again on a later look.

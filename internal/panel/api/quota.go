@@ -79,11 +79,17 @@ func quotaError(err error) error {
 	return err
 }
 
+// quotaOrg returns the unwrapped org store (without selected_projects filtering, while still
+// hiding platform services) so org-wide quotas always account for the entire organization.
+func (s *server) quotaOrg(os store.OrgStore) store.OrgStore {
+	return userOrg{s.d.Store.Org(os.OrgID())}
+}
+
 // checkDeployQuota runs before a deployment is queued (create, rollback, redeploys).
 func (s *server) checkDeployQuota(ctx context.Context, os store.OrgStore, serviceID string) error {
 	svc, err := os.Service(ctx, serviceID)
 	if err != nil {
 		return err
 	}
-	return quotaError(s.quotaChecker().CheckDeployment(ctx, os, svc))
+	return quotaError(s.quotaChecker().CheckDeployment(ctx, s.quotaOrg(os), svc))
 }

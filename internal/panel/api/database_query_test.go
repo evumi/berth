@@ -54,13 +54,18 @@ func TestDatabaseQueryPermissionsScopeAndAudit(t *testing.T) {
 	w.owner.must(201, "POST", base+"/members", map[string]string{"email": "viewer-query@example.com", "role": "viewer"}, nil)
 	viewer := h.login("viewer-query@example.com", "viewer password")
 	viewer.must(403, "POST", path, map[string]any{"sql": "SELECT 1"}, nil)
+	h.createUser("qa-query@example.com", "qa password")
+	w.owner.must(201, "POST", base+"/members", map[string]string{"email": "qa-query@example.com", "role": "qa"}, nil)
+	qa := h.login("qa-query@example.com", "qa password")
 	read := map[string]any{"sql": "SELECT 'private-input'"}
 	write := map[string]any{"sql": "DELETE FROM things", "mode": "write", "confirm_write": true}
 	member.noCSRF = true
 	member.must(403, "POST", path, read, nil)
 	member.noCSRF = false
-	member.must(403, "POST", path, write, nil)
+	// QA has read-only access to production databases (write is forbidden).
+	qa.must(403, "POST", path, write, nil)
 	w.owner.must(422, "POST", path, map[string]any{"sql": "DELETE FROM things", "mode": "write"}, nil)
+	member.must(422, "POST", path, map[string]any{"sql": "DELETE FROM things", "mode": "write"}, nil)
 	member.must(404, "POST", base+"/services/"+db.ID+"/query?environment=foreign", read, nil)
 	var other core.Org
 	w.owner.must(201, "POST", "/orgs", map[string]string{"name": "Other query org"}, &other)
@@ -70,9 +75,14 @@ func TestDatabaseQueryPermissionsScopeAndAudit(t *testing.T) {
 	if a.calls != 0 {
 		t.Fatal("rejected request reached agent")
 	}
+	qa.must(200, "POST", path, read, nil)
 	res := member.must(200, "POST", strings.Split(path, "?")[0], read, nil)
 	if res.header.Get("Cache-Control") != "no-store" || a.request.OrgId != w.orgA || a.request.EnvironmentId != w.prod || a.request.ContainerId != inst.ContainerID || a.request.Write {
 		t.Fatal("read scope lost")
+	}
+	member.must(200, "POST", path, write, nil)
+	if !a.request.Write {
+		t.Fatal("eng write authorization lost")
 	}
 	w.owner.must(200, "POST", path, write, nil)
 	if !a.request.Write {

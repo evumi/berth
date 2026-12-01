@@ -139,7 +139,7 @@ func TestConcurrentLogins(t *testing.T) {
 	many := jar{}
 	for range 10 {
 		many.take(f.do("GET", "/x", map[string]string{"Accept": "text/html", "Cookie": many.header()}, nil))
-		f.now = f.now.Add(time.Second)
+		f.advance(time.Second)
 	}
 	n := 0
 	for k := range many {

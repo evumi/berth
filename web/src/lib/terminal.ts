@@ -1,7 +1,7 @@
 // WebSocket glue for GET /orgs/{org}/instances/{instance}/terminal (docs/API.md "Terminal").
 // Binary frames carry terminal bytes both ways; text frames carry JSON control messages.
 import { API_BASE, readCookie } from './api'
-import type { Org, Role } from './types'
+import { normalizeRole, type EnvKind, type Org, type ProjectRole, type Role } from './types'
 
 const MOCK = import.meta.env.VITE_MOCK === '1'
 
@@ -69,10 +69,15 @@ export function parseControl(text: string): Control | null {
   return null
 }
 
-/** Who may open a terminal: owners, members when the org allows it, never viewers. */
-export function canUseTerminal(role: Role, org: Pick<Org, 'terminal_for_members'> | undefined): boolean {
+/** Who may open a terminal: owners, admin/eng when the org allows it, qa on previews only, never viewers. */
+export function canUseTerminal(role: Role | ProjectRole, org: Pick<Org, 'terminal_for_members'> | undefined, envKind: EnvKind = 'production'): boolean {
   if (role === 'owner') return true
-  return role === 'member' && !!org?.terminal_for_members
+  if (!org?.terminal_for_members) return false
+  if (role === 'admin') return true
+  const norm = normalizeRole(role)
+  if (norm === 'eng') return true
+  if (norm === 'qa') return envKind === 'preview'
+  return false
 }
 
 export type Shell = '' | 'sh' | 'bash' | 'ash'

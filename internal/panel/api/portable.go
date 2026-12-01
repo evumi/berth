@@ -879,7 +879,7 @@ func (im *importer) contents(ctx context.Context, dp *portable.Project, p *core.
 		}
 	}
 	if len(writes) > 0 {
-		if err := quotaError(im.s.quotaChecker().CheckServices(ctx, im.os, writes...)); err != nil {
+		if err := quotaError(im.s.quotaChecker().CheckServices(ctx, im.s.quotaOrg(im.os), writes...)); err != nil {
 			msg, ok := userError(err)
 			if !ok {
 				return err

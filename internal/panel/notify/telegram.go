@@ -63,6 +63,9 @@ func widgetChannel(c store.NotificationChannel) bool {
 // wants reports whether c gets e at all. A widget channel gets every final event of a subject
 // (to settle its card); the start notice follows the channel's deployment subscriptions.
 func wants(c store.NotificationChannel, e Event) bool {
+	if !matchesProject(c, e.ProjectID) {
+		return false
+	}
 	if widgetChannel(c) && final(e) && refFor(e) != "" {
 		return true
 	}
@@ -201,14 +204,55 @@ func (n *Notifier) tg(ctx context.Context, api, method string, body map[string]a
 	return r.Result, nil
 }
 
+// TelegramApprovalMarkup builds the interactive Approve/Reject inline keyboard for an approval card.
+func TelegramApprovalMarkup(lang, deploymentID, link string) map[string]any {
+	approveLabel, rejectLabel := "✅ Approve", "❌ Reject"
+	if lang != "en" {
+		approveLabel, rejectLabel = "✅ 批准发布", "❌ 拒绝发布"
+	}
+	row := []map[string]any{
+		{"text": approveLabel, "callback_data": "berth:approve:" + deploymentID},
+		{"text": rejectLabel, "callback_data": "berth:reject:" + deploymentID},
+	}
+	rows := [][]map[string]any{row}
+	if link != "" && strings.HasPrefix(link, "https://") {
+		openLabel := "Open in Berth"
+		if lang != "en" {
+			openLabel = "在 Berth 中查看"
+		}
+		rows = append(rows, []map[string]any{{"text": openLabel, "url": link}})
+	}
+	return map[string]any{"inline_keyboard": rows}
+}
+
 func (n *Notifier) sendTelegram(ctx context.Context, c store.NotificationChannel, sec channelSecret, lang string, e Event, title, text string) error {
 	api := strings.TrimRight(n.cfg.TelegramAPI, "/") + "/bot" + sec.BotToken
 	sendText := func() error {
-		_, err := n.tg(ctx, api, "sendMessage", map[string]any{"chat_id": c.Target, "text": title + "\n" + text, "disable_web_page_preview": true})
-		return err
+		payload := map[string]any{"chat_id": c.Target, "text": title + "\n" + text, "disable_web_page_preview": true}
+		if e.Kind == ApprovalRequested && e.DeploymentID != "" && !e.Test {
+			payload["reply_markup"] = TelegramApprovalMarkup(lang, e.DeploymentID, e.Link)
+		}
+		res, err := n.tg(ctx, api, "sendMessage", payload)
+		if err != nil {
+			return err
+		}
+		if e.Kind == ApprovalRequested && e.DeploymentID != "" && !e.Test {
+			var sent struct {
+				MessageID int64 `json:"message_id"`
+			}
+			if json.Unmarshal(res, &sent) == nil && sent.MessageID > 0 {
+				_ = n.store.Org(e.OrgID).PutNotificationMessage(ctx, &store.NotificationMessage{
+					ChannelID: c.ID,
+					Ref:       "approval:" + e.DeploymentID,
+					ChatID:    c.Target,
+					MessageID: sent.MessageID,
+				})
+			}
+		}
+		return nil
 	}
 	post := mayPost(c, e)
-	if !widgetChannel(c) {
+	if !widgetChannel(c) || (e.Kind == ApprovalRequested && e.DeploymentID != "" && !e.Test) {
 		if !post || cardOnly(e) {
 			return nil
 		}

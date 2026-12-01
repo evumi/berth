@@ -222,11 +222,11 @@ func TestStorageDefaultCacheControlPrecedence(t *testing.T) {
 				}
 				return
 			}
-			f.now = f.now.Add(tt.fresh - time.Second)
+			f.advance(tt.fresh - time.Second)
 			if r, _ := f.get("/o.png", nil); r.Header.Get(CacheHeader) != cacheHit || app.count.Load() != 1 {
 				t.Fatalf("just inside the lifetime: %q origin=%d", r.Header.Get(CacheHeader), app.count.Load())
 			}
-			f.now = f.now.Add(2 * time.Second)
+			f.advance(2 * time.Second)
 			if r, _ := f.get("/o.png", nil); r.Header.Get(CacheHeader) == cacheHit {
 				t.Fatalf("past the lifetime still a hit")
 			}
@@ -248,7 +248,7 @@ func TestStorageStaleWhileRevalidateDefault(t *testing.T) {
 	app := newStorageApp()
 	f := storageFixture(t, app, nil)
 	f.get("/o", nil)
-	f.now = f.now.Add(61 * time.Second)
+	f.advance(61 * time.Second)
 	app.body = "newer"
 	app.hdr.Set("Etag", `"v2"`)
 	r, body := f.get("/o", nil)
@@ -258,7 +258,7 @@ func TestStorageStaleWhileRevalidateDefault(t *testing.T) {
 	if r, body = f.get("/o", nil); r.Header.Get(CacheHeader) != cacheHit || body != "newer" {
 		t.Fatalf("after the background revalidation: %s %q", r.Header.Get(CacheHeader), body)
 	}
-	f.now = f.now.Add(400 * time.Second)
+	f.advance(400 * time.Second)
 	if r, _ = f.get("/o", nil); r.Header.Get(CacheHeader) != cacheRevalidated && r.Header.Get(CacheHeader) != cacheMiss {
 		t.Fatalf("past the window the service is asked first: %s", r.Header.Get(CacheHeader))
 	}
@@ -299,7 +299,7 @@ func TestStorageDeletedObjectDropsTheEntry(t *testing.T) {
 	app := newStorageApp()
 	f := storageFixture(t, app, &agentpb.EdgeStorage{Bucket: "media", Cache: &agentpb.EdgeStorageCache{Mode: "ttl", TtlSeconds: 1}})
 	f.get("/o", nil)
-	f.now = f.now.Add(10 * time.Second)
+	f.advance(10 * time.Second)
 	app.status = 404
 	if r, _ := f.get("/o", nil); r.StatusCode != 404 {
 		t.Fatalf("status %d", r.StatusCode)

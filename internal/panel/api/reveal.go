@@ -180,6 +180,10 @@ func (s *server) revealCredentials(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkEnvReveal(r, env); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if s.d.Credentials == nil {
 		s.writeError(w, r, unavailable("revealing credentials"))
 		return

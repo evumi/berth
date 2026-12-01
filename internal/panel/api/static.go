@@ -320,6 +320,10 @@ func (s *server) uploadStaticSite(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if core.NormalizeRole(s.effectiveRole(r, svc.ProjectID)) == core.RoleViewer {
+		s.writeError(w, r, forbidden("viewers cannot upload static sites"))
+		return
+	}
 	if svc.Kind != core.ServiceKindStatic {
 		s.writeError(w, r, invalid("service", "direct static uploads are only allowed for static services"))
 		return

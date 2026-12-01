@@ -167,9 +167,11 @@ func (a *Authenticator) AuthenticateBearer(ctx context.Context, token string) (*
 	if !mt.Usable(now) {
 		return nil, fmt.Errorf("invalid or expired machine token: %w", core.ErrUnauthorized)
 	}
-	if mt.Role != core.RoleViewer && mt.Role != core.RoleMember {
+	role := core.NormalizeRole(mt.Role)
+	if role != core.RoleViewer && role != core.RoleEng && role != core.RoleQA {
 		return nil, fmt.Errorf("invalid machine token role: %w", core.ErrUnauthorized)
 	}
+	mt.Role = role
 	// Verify org (and optional project) still exist.
 	os := a.Store.Org(mt.OrgID)
 	if _, err := os.Get(ctx); err != nil {

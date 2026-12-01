@@ -53,11 +53,10 @@ func tokenView(t *store.APIToken, envNames, emails map[string]string) apiTokenVi
 }
 
 func (s *server) apiTokenRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	p := "/projects/{project}/api-tokens"
 	r.Get(p, s.listAPITokens)
-	r.With(member).Post(p, s.createAPIToken)
-	r.With(member).Delete(p+"/{token}", s.revokeAPIToken)
+	r.With(s.requireArch).Post(p, s.createAPIToken)
+	r.With(s.requireArch).Delete(p+"/{token}", s.revokeAPIToken)
 }
 
 // tokenNames are the project's environment names and the org's member emails.

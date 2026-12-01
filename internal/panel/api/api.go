@@ -279,6 +279,17 @@ type server struct {
 	staticUploads      revealLimiter
 	staticUploadMu     sync.Mutex
 	staticUploadActive map[string]int
+	// chatPairBegins, chatPairChan, chatPairUser throttle chat identity pairing generation
+	// and redemption (chat_identities.go, chat_interactions.go).
+	chatPairBegins revealLimiter
+	chatPairChan   revealLimiter
+	chatPairUser   revealLimiter
+	// chatReplay rejects replayed signed ChatOps webhook deliveries within chatReplayWindow.
+	chatReplay chatReplayCache
+	// chatSlackHTTP is the outbound client for Slack response_url callbacks (lazy default via outbound.Client; overrideable in tests).
+	chatSlackOnce sync.Once
+	chatSlackHTTP *http.Client
+	chatSlackWG   sync.WaitGroup
 	// importTx counts imports holding their write transaction; tests assert no network I/O
 	// happens while it is non-zero (portable.go).
 	importTx atomic.Int32
@@ -366,6 +377,9 @@ func newServer(d Deps) *server {
 	s.backupKeyRotations = revealLimiter{limit: backupKeyRotationsPerMinute, window: time.Minute}
 	s.staticUploads = revealLimiter{limit: 10, window: time.Minute}
 	s.staticUploadActive = map[string]int{}
+	s.chatPairBegins = revealLimiter{limit: 10, window: time.Minute}
+	s.chatPairChan = revealLimiter{limit: 20, window: time.Minute}
+	s.chatPairUser = revealLimiter{limit: 5, window: time.Minute}
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
 	s.deployHooks = revealLimiter{limit: deployHookPerHookPerMin, window: time.Minute}
@@ -412,7 +426,6 @@ func (s *server) routes() http.Handler {
 		s.writeError(w, r, &Error{Status: http.StatusMethodNotAllowed, Code: codeInvalid, Message: "method not allowed"})
 	})
 	m := s.mw
-	member := m.RequireRole(core.RoleMember)
 	owner := m.RequireRole(core.RoleOwner)
 
 	s.mux = r
@@ -441,7 +454,8 @@ func (s *server) routes() http.Handler {
 		r.Get("/auth/sso/{provider}/start", s.ssoLoginStart)
 		r.Get("/auth/sso/{provider}/callback", s.ssoCallback)
 		r.Post("/script-webhooks/{org}/{webhook}", s.scriptWebhook)
-		r.Post("/github/webhook", s.githubWebhook)        // public; HMAC-verified
+		r.Post("/notify-interactions/{provider}/{org}/{channel}", s.notifyInteraction) // public; native signature verified
+		r.Post("/github/webhook", s.githubWebhook)                                     // public; HMAC-verified
 		r.Post("/git/webhook/{connection}", s.gitWebhook) // public; verified per connection
 		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
 		// its single-use state is bound to, and sends a browser without one to the sign-in page.
@@ -455,6 +469,9 @@ func (s *server) routes() http.Handler {
 			r.Use(m.RequireUser, m.RequireCSRF)
 			r.Post("/auth/logout", s.logout)
 			r.Get("/me", s.me)
+			r.Get("/account/chat-identities", s.listChatIdentities)
+			r.Post("/account/chat-identities/begin", s.beginChatIdentityPairing)
+			r.Delete("/account/chat-identities/{identity}", s.deleteChatIdentity)
 			s.securityRoutes(r)
 			s.oauthRoutes(r)
 			r.Get("/analytics/oauth/callback", s.analyticsCallback)
@@ -598,11 +615,16 @@ func (s *server) routes() http.Handler {
 			})
 
 			r.Route("/orgs/{org}", func(r chi.Router) {
-				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }), s.requireProjectScope)
+				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }), s.loadOrgAccess, s.requireProjectScope)
+				arch := s.requireArch
+				nonViewer := s.requireNonViewer
+				orgWide := s.requireOrgWide
+				orgEng := s.requireOrgEng
+				projAdmin := s.requireProjectAdmin
 				r.Get("/", s.getOrg)
 				r.Get("/quota", s.orgQuota)
 				r.With(owner).Patch("/", s.patchOrg)
-				r.Get("/members", s.listMembers)
+				r.With(orgWide).Get("/members", s.listMembers)
 				r.With(owner).Get("/invitations", s.listInvitations)
 				r.With(owner).Post("/invitations", s.createInvitation)
 				r.With(owner).Post("/invitations/{invitation}/renew", s.renewInvitation)
@@ -613,45 +635,50 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Get("/audit", s.auditLog)
 
 				r.Get("/projects", s.listProjects)
-				r.With(member).Post("/projects", s.createProject)
-				r.With(member).Post("/export", s.exportOrg)
-				r.With(member).Post("/import", s.importOrg)
+				r.With(orgEng).Post("/projects", s.createProject)
+				r.With(orgEng).Post("/export", s.exportOrg)
+				r.With(orgEng).Post("/import", s.importOrg)
 				r.Get("/projects/{project}", s.getProjectP1)
-				r.With(member).Get("/projects/{project}/scripts", s.getScripts)
+				r.With(projAdmin).Get("/projects/{project}/members", s.listProjectMembers)
+				r.With(projAdmin).Put("/projects/{project}/members", s.putProjectMember)
+				r.With(projAdmin).Put("/projects/{project}/members/{user}", s.putProjectMember)
+				r.With(projAdmin).Delete("/projects/{project}/members/{user}", s.deleteProjectMember)
+				r.With(arch).Get("/projects/{project}/scripts", s.getScripts)
 				r.With(owner).Post("/projects/{project}/scripts", s.createScript)
-				r.With(member).Get("/projects/{project}/scripts/webhooks", s.listScriptWebhooks)
+				r.With(arch).Get("/projects/{project}/scripts/webhooks", s.listScriptWebhooks)
 				r.With(owner).Post("/projects/{project}/scripts/webhooks", s.createScriptWebhook)
 				r.With(owner).Delete("/projects/{project}/scripts/webhooks/{webhook}", s.deleteScriptWebhook)
 				r.With(owner).Put("/projects/{project}/scripts/bindings/{kind}", s.bindScript)
 				r.With(owner).Post("/projects/{project}/scripts/test", s.testScript)
 				r.Get("/projects/{project}/waf", s.getProjectWAF)
-				r.With(member).Put("/projects/{project}/waf", s.putProjectWAF)
-				r.With(member).Post("/projects/{project}/waf/exclusions", s.addWAFExclusion)
-				r.With(member).Delete("/projects/{project}/waf/exclusions/{exclusion}", s.deleteWAFExclusion)
+				r.With(arch).Put("/projects/{project}/waf", s.putProjectWAF)
+				r.With(arch).Post("/projects/{project}/waf/exclusions", s.addWAFExclusion)
+				r.With(arch).Delete("/projects/{project}/waf/exclusions/{exclusion}", s.deleteWAFExclusion)
 				r.Get("/projects/{project}/waf/presets", s.getWAFPresets)
-				r.With(member).Post("/projects/{project}/waf/presets/{preset}/apply", s.applyWAFPreset)
-				r.With(member).Post("/projects/{project}/waf/rules", s.addWAFRule)
-				r.With(member).Patch("/projects/{project}/waf/rules/{rule}", s.updateWAFRule)
-				r.With(member).Delete("/projects/{project}/waf/rules/{rule}", s.deleteWAFRule)
+				r.With(arch).Post("/projects/{project}/waf/presets/{preset}/apply", s.applyWAFPreset)
+				r.With(arch).Post("/projects/{project}/waf/rules", s.addWAFRule)
+				r.With(arch).Patch("/projects/{project}/waf/rules/{rule}", s.updateWAFRule)
+				r.With(arch).Delete("/projects/{project}/waf/rules/{rule}", s.deleteWAFRule)
 				r.Get("/projects/{project}/waf/events", s.getWAFEvents)
 				r.Get("/projects/{project}/waf/stats", s.getWAFStats)
 				r.Get("/projects/{project}/worker", s.getWorker)
-				r.With(member).Post("/projects/{project}/worker", s.createWorker)
-				r.With(member).Put("/projects/{project}/worker", s.putWorker)
+				r.With(arch).Post("/projects/{project}/worker", s.createWorker)
+				r.With(arch).Put("/projects/{project}/worker", s.putWorker)
 				r.Get("/projects/{project}/worker/versions", s.workerVersions)
 				r.Get("/projects/{project}/worker/versions/{revision}", s.getWorkerRevision)
-				r.With(member).Post("/projects/{project}/worker/deploy", s.deployWorker)
-				r.With(member).Post("/projects/{project}/worker/invoke", s.invokeWorker)
+				// Worker deploy delegates production release authorization to releasepolicy.CanDeploy.
+				r.With(nonViewer).Post("/projects/{project}/worker/deploy", s.deployWorker)
+				r.With(arch).Post("/projects/{project}/worker/invoke", s.invokeWorker)
 				// Deprecated: the org's HTTPS configuration filtered to one project (docs §5).
 				// New clients use /orgs/{org}/https below.
-				r.Get("/projects/{project}/https", s.getHTTPSView)
+				r.With(orgWide).Get("/projects/{project}/https", s.getHTTPSView)
 				r.With(owner).Put("/projects/{project}/https/providers", s.putDNSProvider)
 				r.With(owner).Post("/projects/{project}/https/providers/{provider}/test", s.testDNSProvider)
 				r.With(owner).Post("/projects/{project}/https/certificates", s.requestCertificates)
 				r.With(owner).Post("/projects/{project}/https/certificates/{certificate}/retry", s.retryProjectCertificate)
 
 				r.Route("/https", func(r chi.Router) {
-					r.Get("/", s.getHTTPSView)
+					r.With(orgWide).Get("/", s.getHTTPSView)
 					r.With(owner).Put("/providers", s.putDNSProvider)
 					r.With(owner).Post("/providers/{provider}/test", s.testDNSProvider)
 					r.With(owner).Post("/certificates", s.requestCertificates)
@@ -660,40 +687,40 @@ func (s *server) routes() http.Handler {
 					r.With(owner).Delete("/providers/{provider}", s.deleteDNSProvider)
 				})
 
-				r.With(member).Patch("/projects/{project}", s.patchProjectP1)
+				r.With(arch).Patch("/projects/{project}", s.patchProjectP1)
 				r.With(owner).Delete("/projects/{project}", s.deleteProject)
 				r.Get("/projects/{project}/environments", s.listEnvironmentsP1)
 				r.Get("/projects/{project}/services", s.listServices)
-				r.With(member).Post("/projects/{project}/services", s.createServiceP2)
-				r.With(member).Post("/projects/{project}/templates/{template}", s.installTemplate)
-				r.With(member).Post("/projects/{project}/compose", s.importCompose)
+				r.With(arch).Post("/projects/{project}/services", s.createServiceP2)
+				r.With(arch).Post("/projects/{project}/templates/{template}", s.installTemplate)
+				r.With(arch).Post("/projects/{project}/compose", s.importCompose)
 
-				r.With(member).Post("/environments/{env}/approve", s.approvePreview)
-				r.With(member).Post("/environments/{env}/wake", s.wakePreview)
-				r.With(member).Post("/environments/{env}/resume", s.wakePreview)
+				r.With(nonViewer).Post("/environments/{env}/approve", s.approvePreview)
+				r.With(nonViewer).Post("/environments/{env}/wake", s.wakePreview)
+				r.With(nonViewer).Post("/environments/{env}/resume", s.wakePreview)
 				r.Get("/environments/{env}/share-links", s.listShareLinks)
-				r.With(member).Post("/environments/{env}/share-links", s.createShareLink)
-				r.With(member).Delete("/share-links/{share}", s.revokeShareLink)
+				r.With(nonViewer).Post("/environments/{env}/share-links", s.createShareLink)
+				r.With(nonViewer).Delete("/share-links/{share}", s.revokeShareLink)
 				r.Get("/environments/{env}/variables", s.listVariables)
-				r.With(member).Put("/environments/{env}/variables", s.putVariables)
-				r.With(member).Post("/environments/{env}/variables/copy", s.copyVariables)
-				r.With(member).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
-				r.With(member).Delete("/variables/{variable}", s.deleteVariable)
-				r.Get("/org-variables", s.listOrgVariables)
-				r.With(member).Post("/org-variables", s.createOrgVariable)
-				r.With(member).Patch("/org-variables/{variable}", s.patchOrgVariable)
-				r.With(member).Delete("/org-variables/{variable}", s.deleteOrgVariable)
-				r.Get("/org-variables/{variable}/affected", s.orgVariableAffected)
-				r.With(member).Post("/org-variables/{variable}/reveal", s.revealOrgVariable)
+				r.With(nonViewer).Put("/environments/{env}/variables", s.putVariables)
+				r.With(nonViewer).Post("/environments/{env}/variables/copy", s.copyVariables)
+				r.With(nonViewer).Post("/environments/{env}/variables/{variable}/reveal", s.revealVariable)
+				r.With(nonViewer).Delete("/variables/{variable}", s.deleteVariable)
+				r.With(orgWide).Get("/org-variables", s.listOrgVariables)
+				r.With(orgEng).Post("/org-variables", s.createOrgVariable)
+				r.With(orgEng).Patch("/org-variables/{variable}", s.patchOrgVariable)
+				r.With(orgEng).Delete("/org-variables/{variable}", s.deleteOrgVariable)
+				r.With(orgWide).Get("/org-variables/{variable}/affected", s.orgVariableAffected)
+				r.With(orgEng).Post("/org-variables/{variable}/reveal", s.revealOrgVariable)
 				r.Get("/services/{service}/inherited-variables", s.inheritedVariables)
 
-				r.With(member).Get("/log-drains", s.listLogDrains)
+				r.With(orgEng).Get("/log-drains", s.listLogDrains)
 				r.With(owner).Post("/log-drains", s.createLogDrain)
-				r.With(member).Get("/log-drains/{drain}", s.getLogDrain)
+				r.With(orgEng).Get("/log-drains/{drain}", s.getLogDrain)
 				r.With(owner).Put("/log-drains/{drain}", s.updateLogDrain)
 				r.With(owner).Delete("/log-drains/{drain}", s.deleteLogDrain)
 				r.With(owner).Post("/log-drains/{drain}/test", s.testLogDrain)
-				r.With(member).Get("/otel-destinations", s.listOTelDestinations)
+				r.With(orgEng).Get("/otel-destinations", s.listOTelDestinations)
 				r.With(owner).Post("/otel-destinations", s.createOTelDestination)
 				r.With(owner).Put("/otel-destinations/{destination}", s.updateOTelDestination)
 				r.With(owner).Delete("/otel-destinations/{destination}", s.deleteOTelDestination)
@@ -710,36 +737,36 @@ func (s *server) routes() http.Handler {
 				r.With(owner).Get("/registry-credentials/{credential}", s.getRegistryCredential)
 				r.With(owner).Put("/registry-credentials/{credential}", s.updateRegistryCredential)
 				r.With(owner).Delete("/registry-credentials/{credential}", s.deleteRegistryCredential)
-				r.With(member).Post("/registry/check", s.checkRegistryImage)
-				s.analyticsRoutes(r, member, owner)
+				r.With(orgEng).Post("/registry/check", s.checkRegistryImage)
+				s.analyticsRoutes(r, orgWide, arch, owner)
 				r.Get("/services/{service}", s.getService)
 				r.Get("/services/{service}/production", s.productionStatus)
 				r.With(owner).Get("/services/{service}/build/integration", s.buildIntegration)
 				r.With(owner).Get("/services/{service}/build/workflow", s.buildWorkflow)
-				r.With(member).Patch("/services/{service}", s.patchService)
-				r.With(member).Delete("/services/{service}", s.deleteService)
+				r.With(arch).Patch("/services/{service}", s.patchService)
+				r.With(arch).Delete("/services/{service}", s.deleteService)
 				r.Get("/services/{service}/check", s.checkService)
 				r.Get("/regions", s.listRegions)
 				r.Get("/services/{service}/placement", s.getPlacement)
-				r.With(member).Post("/services/{service}/placement/check", s.checkPlacement)
+				r.With(arch).Post("/services/{service}/placement/check", s.checkPlacement)
 				// Platform admins only, checked in the handlers after the service is found to be the
 				// org's: an id of another org is "not found", never "forbidden" (rule 2).
 				r.Get("/services/{service}/node-migrations", s.listServiceMigrations)
 				r.Post("/services/{service}/node-migrations", s.migrateService)
 				r.Get("/services/{service}/domains", s.listDomains)
 				r.Get("/services/{service}/domain-dns-targets", s.serviceDomainDNSTargets)
-				r.With(member).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)
-				r.With(member).Post("/services/{service}/domains/{domain}/dns-auto", s.setDomainDNSAuto)
-				r.With(member).Post("/services/{service}/data", s.browseDatabase)
-				r.With(member).Post("/services/{service}/query", s.queryDatabase)
-				r.With(member).Post("/services/{service}/domains", s.createDomainP2)
+				r.With(arch).Post("/services/{service}/domains/{domain}/dns-check", s.recheckServiceDomainDNS)
+				r.With(arch).Post("/services/{service}/domains/{domain}/dns-auto", s.setDomainDNSAuto)
+				r.With(nonViewer).Post("/services/{service}/data", s.browseDatabase)
+				r.With(nonViewer).Post("/services/{service}/query", s.queryDatabase)
+				r.With(arch).Post("/services/{service}/domains", s.createDomainP2)
 				r.Get("/services/{service}/deployments", s.listDeployments)
-				r.With(member).Post("/services/{service}/deployments", s.createDeployment)
-				r.With(member).Post("/services/{service}/static-upload", s.uploadStaticSite)
-				r.Get("/static-storage", s.getOrgStaticStorage)
+				r.With(nonViewer).Post("/services/{service}/deployments", s.createDeployment)
+				r.With(nonViewer).Post("/services/{service}/static-upload", s.uploadStaticSite)
+				r.With(orgWide).Get("/static-storage", s.getOrgStaticStorage)
 				r.With(owner).Put("/static-storage", s.putOrgStaticStorage)
 				r.With(owner).Delete("/static-storage", s.deleteOrgStaticStorage)
-				r.With(member).Post("/services/{service}/migrate-backend", s.migrateBackend)
+				r.With(arch).Post("/services/{service}/migrate-backend", s.migrateBackend)
 				r.Get("/services/{service}/logs", s.serviceLogs)
 				r.Get("/services/{service}/logs/retention", s.logRetention)
 				r.Get("/services/{service}/logs/search", s.searchLogs)
@@ -747,64 +774,64 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
 				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
 				r.Get("/services/{service}/geo", s.getServiceGeo)
-				r.With(member).Put("/services/{service}/geo", s.putServiceGeo)
+				r.With(arch).Put("/services/{service}/geo", s.putServiceGeo)
 				r.Get("/services/{service}/cache", s.getServiceCache)
-				r.With(member).Put("/services/{service}/cache", s.putServiceCache)
-				r.With(member).Post("/services/{service}/cache/purge", s.purgeServiceCache)
+				r.With(arch).Put("/services/{service}/cache", s.putServiceCache)
+				r.With(arch).Post("/services/{service}/cache/purge", s.purgeServiceCache)
 				r.Get("/services/{service}/instances", s.serviceInstances)
 				r.Get("/services/{service}/members", s.databaseMembers)
 				r.Get("/services/{service}/database/promotion", s.databasePromotion)
 				r.With(owner).Post("/services/{service}/database/promote", s.databasePromote)
 				r.Get("/instances/{instance}/terminal", s.terminal)
-				r.With(member).Post("/services/{service}/backups", s.runBackup)
+				r.With(arch).Post("/services/{service}/backups", s.runBackup)
 				r.Get("/services/{service}/backups", s.listBackups)
 				// PostgreSQL point-in-time recovery (pitr.go).
 				r.Get("/services/{service}/pitr", s.getPitr)
 				r.With(owner).Put("/services/{service}/pitr", s.putPitr)
 				r.With(owner).Delete("/services/{service}/pitr", s.deletePitr)
-				r.With(member).Post("/services/{service}/pitr/base-backups", s.runPitrBase)
+				r.With(arch).Post("/services/{service}/pitr/base-backups", s.runPitrBase)
 				r.With(owner).Post("/services/{service}/pitr/restore", s.restorePitr)
 				r.Get("/services/{service}/pitr/restores/{restore}", s.getPitrRestore)
-				r.With(member).Delete("/domains/{domain}", s.deleteDomain)
+				r.With(arch).Delete("/domains/{domain}", s.deleteDomain)
 
 				r.Get("/deployments/{deployment}", s.getDeployment)
-				r.With(member).Post("/deployments/{deployment}/rollback", s.rollbackDeployment)
-				r.With(member).Post("/deployments/{deployment}/cancel", s.cancelDeployment)
-				// Release controls (release.go): the policy decides which members may approve.
+				r.With(nonViewer).Post("/deployments/{deployment}/rollback", s.rollbackDeployment)
+				r.With(nonViewer).Post("/deployments/{deployment}/cancel", s.cancelDeployment)
+				// Release controls (release.go): the policy decides which roles may approve.
 				r.Get("/deployments/{deployment}/approvals", s.listApprovals)
-				r.With(member).Post("/deployments/{deployment}/approve", s.approveDeployment)
-				r.With(member).Post("/deployments/{deployment}/reject", s.rejectDeployment)
+				r.With(nonViewer).Post("/deployments/{deployment}/approve", s.approveDeployment)
+				r.With(nonViewer).Post("/deployments/{deployment}/reject", s.rejectDeployment)
 				r.Get("/approvals", s.listAwaiting)
-				r.Get("/release-policy", s.getReleasePolicy)
+				r.With(orgWide).Get("/release-policy", s.getReleasePolicy)
 				r.With(owner).Put("/release-policy", s.putReleasePolicy)
 				r.With(owner).Delete("/release-policy", s.deleteReleasePolicy)
 				r.Get("/projects/{project}/release-policy", s.getReleasePolicy)
-				r.With(owner).Put("/projects/{project}/release-policy", s.putReleasePolicy)
-				r.With(owner).Delete("/projects/{project}/release-policy", s.deleteReleasePolicy)
+				r.With(projAdmin).Put("/projects/{project}/release-policy", s.putReleasePolicy)
+				r.With(projAdmin).Delete("/projects/{project}/release-policy", s.deleteReleasePolicy)
 				// In-place scaling (scale.go).
-				r.With(member).Post("/services/{service}/scale", s.scaleService)
-				r.With(member).Post("/services/{service}/pause", s.pauseService)
-				r.With(member).Post("/services/{service}/resume", s.resumeService)
+				r.With(arch).Post("/services/{service}/scale", s.scaleService)
+				r.With(arch).Post("/services/{service}/pause", s.pauseService)
+				r.With(arch).Post("/services/{service}/resume", s.resumeService)
 				r.Get("/services/{service}/scale-events", s.listScaleEvents)
 				r.Get("/deployments/{deployment}/build-log", s.buildLog)
 				r.Get("/deployments/{deployment}/stream", s.streamDeployment)
 
-				r.With(member).Post("/github/connect", s.connectGitHub)
-				r.Get("/github/installations", s.listInstallations)
+				r.With(orgEng).Post("/github/connect", s.connectGitHub)
+				r.With(orgWide).Get("/github/installations", s.listInstallations)
 				r.With(owner).Delete("/github/installations/{installation}", s.unlinkInstallation)
-				r.Get("/github/repos", s.githubRepos)
-				r.Get("/git/connections", s.listGitConnections)
+				r.With(orgWide).Get("/github/repos", s.githubRepos)
+				r.With(orgWide).Get("/git/connections", s.listGitConnections)
 				r.With(owner).Post("/git/connections", s.createGitConnection)
 				r.With(owner).Patch("/git/connections/{connection}", s.patchGitConnection)
 				r.With(owner).Delete("/git/connections/{connection}", s.deleteGitConnection)
-				r.Get("/git/connections/{connection}/repos", s.gitConnectionRepos)
+				r.With(orgWide).Get("/git/connections/{connection}/repos", s.gitConnectionRepos)
 				r.With(owner).Put("/backup-target", s.putBackupTarget)
 				r.With(owner).Get("/notifications/scripts", s.getScripts)
 				r.With(owner).Post("/notifications/scripts", s.createScript)
 				r.With(owner).Put("/notifications/scripts/binding", s.bindScript)
 				r.With(owner).Post("/notifications/scripts/test", s.testScript)
-				r.Get("/notifications", s.getNotifications)
-				r.Get("/notifications/telegram-preview", s.telegramPreview)
+				r.With(orgWide).Get("/notifications", s.getNotifications)
+				r.With(orgWide).Get("/notifications/telegram-preview", s.telegramPreview)
 				r.With(owner).Put("/notifications", s.putNotifications)
 				r.With(owner).Post("/notifications/{channel}/test", s.testNotification)
 				s.p2Routes(r)
@@ -958,12 +985,16 @@ func decodeOptional(w http.ResponseWriter, r *http.Request, v any, limit int64) 
 func (s *server) user(r *http.Request) *core.User { return auth.UserFrom(r.Context()) }
 
 // org returns the org-scoped store for the route's org. The membership middleware has already
-// checked that the caller belongs to it. Project-scoped machine tokens get a store restricted
-// to their project.
+// checked that the caller belongs to it. For selected_projects members and project-scoped
+// machine tokens, the returned store hides unauthorized projects and their child objects
+// with core.ErrNotFound (404).
 func (s *server) org(r *http.Request) store.OrgStore {
 	os := s.d.Store.Org(auth.MembershipFrom(r.Context()).OrgID)
+	if a := accessFrom(r.Context()); a.isRestricted() {
+		os = scopedOrg{OrgStore: os, allowed: a.projects}
+	}
 	if b := auth.BearerFrom(r.Context()); b != nil && b.ProjectID != "" {
-		return projectOrg{OrgStore: os, projectID: b.ProjectID}
+		os = projectOrg{OrgStore: os, projectID: b.ProjectID}
 	}
 	return os
 }

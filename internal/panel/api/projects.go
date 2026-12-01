@@ -238,6 +238,10 @@ func (s *server) approveEnvironment(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkEnvWrite(r, e); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if e.Status != core.EnvPending {
 		s.writeError(w, r, conflict("environment is not waiting for approval"))
 		return

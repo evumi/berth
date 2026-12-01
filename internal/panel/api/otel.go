@@ -441,10 +441,54 @@ func (s *server) getOrgOTelTrace(w http.ResponseWriter, r *http.Request) {
 	if !s.otelAvailable(w, r) {
 		return
 	}
-	detail, err := s.d.OTel.TraceDetail(r.Context(), s.org(r).OrgID(), chi.URLParam(r, "trace"))
+	ctx := r.Context()
+	os := s.org(r)
+	detail, err := s.d.OTel.TraceDetail(ctx, os.OrgID(), chi.URLParam(r, "trace"))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	if s.isProjectScoped(r) {
+		allowedSvc := map[string]bool{}
+		filtered := make([]core.OTelSpan, 0, len(detail.Spans))
+		svcSet := map[string]struct{}{}
+		errCount := 0
+		for _, sp := range detail.Spans {
+			if sp.ServiceID == "" {
+				continue
+			}
+			ok, checked := allowedSvc[sp.ServiceID]
+			if !checked {
+				_, serr := os.Service(ctx, sp.ServiceID)
+				ok = serr == nil
+				allowedSvc[sp.ServiceID] = ok
+			}
+			if !ok {
+				continue
+			}
+			filtered = append(filtered, sp)
+			if sp.ServiceName != "" {
+				svcSet[sp.ServiceName] = struct{}{}
+			}
+			if sp.Status == "error" {
+				errCount++
+			}
+		}
+		if len(filtered) == 0 {
+			s.writeError(w, r, notFound("trace"))
+			return
+		}
+		svcs := make([]string, 0, len(svcSet))
+		for name := range svcSet {
+			svcs = append(svcs, name)
+		}
+		slices.Sort(svcs)
+		cp := *detail
+		cp.Spans = filtered
+		cp.SpanCount = len(filtered)
+		cp.ErrorCount = errCount
+		cp.Services = svcs
+		detail = &cp
 	}
 	writeJSON(w, http.StatusOK, detail)
 }

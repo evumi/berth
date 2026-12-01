@@ -275,12 +275,13 @@ type DatabaseKey struct {
 type NotificationChannel struct {
 	ID           string    `json:"id"`
 	OrgID        string    `json:"-"`
-	Kind         string    `json:"kind"` // webhook | slack | telegram | email | discord | feishu | dingtalk | wecom | honk
+	Kind         string    `json:"kind"` // webhook | slack | telegram | email | discord | feishu | dingtalk | wecom | honk | pagerduty | ntfy | gotify
 	Target       string    `json:"target,omitempty"`
 	SecretCipher []byte    `json:"-"`
 	SecretNonce  []byte    `json:"-"`
 	SecretLast4  string    `json:"secret_last4,omitempty"`
 	Events       []string  `json:"events"`
+	ProjectIDs   []string  `json:"project_ids"`
 	Format       string    `json:"format"` // text | widget (telegram, honk: built-in HTML widget, private chats)
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`

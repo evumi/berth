@@ -39,8 +39,12 @@ type ReleaseStore interface {
 	PutReleasePolicy(ctx context.Context, p *core.ReleasePolicy) error
 	DeleteReleasePolicy(ctx context.Context, projectID string) error
 	// SetDeploymentAwaiting holds a queued deployment for approval since the given time, or
-	// releases it back to the queue (zero time). core.ErrConflict when it is not queued.
+	// releases a held deployment back to the queue (zero time). core.ErrConflict when the
+	// deployment is not queued (or, when releasing, is not currently held).
 	SetDeploymentAwaiting(ctx context.Context, id string, since time.Time) error
+	// RejectAwaitingDeployment atomically cancels a queued deployment that is currently held
+	// for approval, clearing awaiting_since. core.ErrConflict when it is no longer awaiting.
+	RejectAwaitingDeployment(ctx context.Context, id, errMsg string, at time.Time) error
 	// AwaitingDeployments are the org's queued deployments held for approval, oldest first.
 	AwaitingDeployments(ctx context.Context) ([]core.Deployment, error)
 	// AddDeploymentApproval records one user's decision; core.ErrConflict when that user

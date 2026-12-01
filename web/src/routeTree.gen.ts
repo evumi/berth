@@ -34,6 +34,7 @@ import { Route as OOrgPluginsRouteImport } from './routes/o.$org.plugins'
 import { Route as OOrgSettingsRouteImport } from './routes/o.$org.settings'
 import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
 import { Route as OOrgUptimeRouteImport } from './routes/o.$org.uptime'
+import { Route as OOrgApprovalsDeploymentRouteImport } from './routes/o.$org.approvals.$deployment'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsAnalyticsRouteImport } from './routes/o.$org.settings.analytics'
@@ -82,6 +83,7 @@ import { Route as OOrgProjectsProjectSettingsCapabilitiesRouteImport } from './r
 import { Route as OOrgProjectsProjectSettingsConfigRouteImport } from './routes/o.$org.projects.$project.settings.config'
 import { Route as OOrgProjectsProjectSettingsExtensionsRouteImport } from './routes/o.$org.projects.$project.settings.extensions'
 import { Route as OOrgProjectsProjectSettingsHttpsRouteImport } from './routes/o.$org.projects.$project.settings.https'
+import { Route as OOrgProjectsProjectSettingsMembersRouteImport } from './routes/o.$org.projects.$project.settings.members'
 import { Route as OOrgProjectsProjectSettingsPreviewsRouteImport } from './routes/o.$org.projects.$project.settings.previews'
 import { Route as OOrgProjectsProjectSettingsReleaseRouteImport } from './routes/o.$org.projects.$project.settings.release'
 import { Route as OOrgServicesServiceDeploymentsIndexRouteImport } from './routes/o.$org.services.$service.deployments.index'
@@ -210,6 +212,11 @@ const OOrgUpdatesRoute = OOrgUpdatesRouteImport.update({
 const OOrgUptimeRoute = OOrgUptimeRouteImport.update({
   id: '/uptime',
   path: '/uptime',
+  getParentRoute: () => OOrgRoute,
+} as any)
+const OOrgApprovalsDeploymentRoute = OOrgApprovalsDeploymentRouteImport.update({
+  id: '/approvals/$deployment',
+  path: '/approvals/$deployment',
   getParentRoute: () => OOrgRoute,
 } as any)
 const OOrgServicesServiceRoute = OOrgServicesServiceRouteImport.update({
@@ -481,6 +488,12 @@ const OOrgProjectsProjectSettingsHttpsRoute =
     path: '/https',
     getParentRoute: () => OOrgProjectsProjectSettingsRoute,
   } as any)
+const OOrgProjectsProjectSettingsMembersRoute =
+  OOrgProjectsProjectSettingsMembersRouteImport.update({
+    id: '/members',
+    path: '/members',
+    getParentRoute: () => OOrgProjectsProjectSettingsRoute,
+  } as any)
 const OOrgProjectsProjectSettingsPreviewsRoute =
   OOrgProjectsProjectSettingsPreviewsRouteImport.update({
     id: '/previews',
@@ -532,6 +545,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org/': typeof OOrgIndexRoute
+  '/o/$org/approvals/$deployment': typeof OOrgApprovalsDeploymentRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -579,6 +593,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
+  '/o/$org/projects/$project/settings/members': typeof OOrgProjectsProjectSettingsMembersRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/projects/$project/settings/release': typeof OOrgProjectsProjectSettingsReleaseRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
@@ -608,6 +623,7 @@ export interface FileRoutesByTo {
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org': typeof OOrgIndexRoute
+  '/o/$org/approvals/$deployment': typeof OOrgApprovalsDeploymentRoute
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
@@ -653,6 +669,7 @@ export interface FileRoutesByTo {
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
+  '/o/$org/projects/$project/settings/members': typeof OOrgProjectsProjectSettingsMembersRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/projects/$project/settings/release': typeof OOrgProjectsProjectSettingsReleaseRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
@@ -686,6 +703,7 @@ export interface FileRoutesById {
   '/o/$org/updates': typeof OOrgUpdatesRoute
   '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org/': typeof OOrgIndexRoute
+  '/o/$org/approvals/$deployment': typeof OOrgApprovalsDeploymentRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -733,6 +751,7 @@ export interface FileRoutesById {
   '/o/$org/projects/$project/settings/config': typeof OOrgProjectsProjectSettingsConfigRoute
   '/o/$org/projects/$project/settings/extensions': typeof OOrgProjectsProjectSettingsExtensionsRoute
   '/o/$org/projects/$project/settings/https': typeof OOrgProjectsProjectSettingsHttpsRoute
+  '/o/$org/projects/$project/settings/members': typeof OOrgProjectsProjectSettingsMembersRoute
   '/o/$org/projects/$project/settings/previews': typeof OOrgProjectsProjectSettingsPreviewsRoute
   '/o/$org/projects/$project/settings/release': typeof OOrgProjectsProjectSettingsReleaseRoute
   '/o/$org/services/$service/deployments/$deployment': typeof OOrgServicesServiceDeploymentsDeploymentRoute
@@ -767,6 +786,7 @@ export interface FileRouteTypes {
     | '/o/$org/updates'
     | '/o/$org/uptime'
     | '/o/$org/'
+    | '/o/$org/approvals/$deployment'
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
@@ -814,6 +834,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
+    | '/o/$org/projects/$project/settings/members'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/projects/$project/settings/release'
     | '/o/$org/services/$service/deployments/$deployment'
@@ -843,6 +864,7 @@ export interface FileRouteTypes {
     | '/o/$org/updates'
     | '/o/$org/uptime'
     | '/o/$org'
+    | '/o/$org/approvals/$deployment'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
@@ -888,6 +910,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
+    | '/o/$org/projects/$project/settings/members'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/projects/$project/settings/release'
     | '/o/$org/services/$service/deployments/$deployment'
@@ -920,6 +943,7 @@ export interface FileRouteTypes {
     | '/o/$org/updates'
     | '/o/$org/uptime'
     | '/o/$org/'
+    | '/o/$org/approvals/$deployment'
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
@@ -967,6 +991,7 @@ export interface FileRouteTypes {
     | '/o/$org/projects/$project/settings/config'
     | '/o/$org/projects/$project/settings/extensions'
     | '/o/$org/projects/$project/settings/https'
+    | '/o/$org/projects/$project/settings/members'
     | '/o/$org/projects/$project/settings/previews'
     | '/o/$org/projects/$project/settings/release'
     | '/o/$org/services/$service/deployments/$deployment'
@@ -1163,6 +1188,13 @@ declare module '@tanstack/react-router' {
       path: '/uptime'
       fullPath: '/o/$org/uptime'
       preLoaderRoute: typeof OOrgUptimeRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/approvals/$deployment': {
+      id: '/o/$org/approvals/$deployment'
+      path: '/approvals/$deployment'
+      fullPath: '/o/$org/approvals/$deployment'
+      preLoaderRoute: typeof OOrgApprovalsDeploymentRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/services/$service': {
@@ -1501,6 +1533,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OOrgProjectsProjectSettingsHttpsRouteImport
       parentRoute: typeof OOrgProjectsProjectSettingsRoute
     }
+    '/o/$org/projects/$project/settings/members': {
+      id: '/o/$org/projects/$project/settings/members'
+      path: '/members'
+      fullPath: '/o/$org/projects/$project/settings/members'
+      preLoaderRoute: typeof OOrgProjectsProjectSettingsMembersRouteImport
+      parentRoute: typeof OOrgProjectsProjectSettingsRoute
+    }
     '/o/$org/projects/$project/settings/previews': {
       id: '/o/$org/projects/$project/settings/previews'
       path: '/previews'
@@ -1626,6 +1665,7 @@ interface OOrgProjectsProjectSettingsRouteChildren {
   OOrgProjectsProjectSettingsConfigRoute: typeof OOrgProjectsProjectSettingsConfigRoute
   OOrgProjectsProjectSettingsExtensionsRoute: typeof OOrgProjectsProjectSettingsExtensionsRoute
   OOrgProjectsProjectSettingsHttpsRoute: typeof OOrgProjectsProjectSettingsHttpsRoute
+  OOrgProjectsProjectSettingsMembersRoute: typeof OOrgProjectsProjectSettingsMembersRoute
   OOrgProjectsProjectSettingsPreviewsRoute: typeof OOrgProjectsProjectSettingsPreviewsRoute
   OOrgProjectsProjectSettingsReleaseRoute: typeof OOrgProjectsProjectSettingsReleaseRoute
   OOrgProjectsProjectSettingsIndexRoute: typeof OOrgProjectsProjectSettingsIndexRoute
@@ -1645,6 +1685,8 @@ const OOrgProjectsProjectSettingsRouteChildren: OOrgProjectsProjectSettingsRoute
       OOrgProjectsProjectSettingsExtensionsRoute,
     OOrgProjectsProjectSettingsHttpsRoute:
       OOrgProjectsProjectSettingsHttpsRoute,
+    OOrgProjectsProjectSettingsMembersRoute:
+      OOrgProjectsProjectSettingsMembersRoute,
     OOrgProjectsProjectSettingsPreviewsRoute:
       OOrgProjectsProjectSettingsPreviewsRoute,
     OOrgProjectsProjectSettingsReleaseRoute:
@@ -1671,6 +1713,7 @@ interface OOrgRouteChildren {
   OOrgUpdatesRoute: typeof OOrgUpdatesRoute
   OOrgUptimeRoute: typeof OOrgUptimeRoute
   OOrgIndexRoute: typeof OOrgIndexRoute
+  OOrgApprovalsDeploymentRoute: typeof OOrgApprovalsDeploymentRoute
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
   OOrgProjectsProjectAnalyticsRoute: typeof OOrgProjectsProjectAnalyticsRoute
   OOrgProjectsProjectComposeRoute: typeof OOrgProjectsProjectComposeRoute
@@ -1702,6 +1745,7 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgUpdatesRoute: OOrgUpdatesRoute,
   OOrgUptimeRoute: OOrgUptimeRoute,
   OOrgIndexRoute: OOrgIndexRoute,
+  OOrgApprovalsDeploymentRoute: OOrgApprovalsDeploymentRoute,
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
   OOrgProjectsProjectAnalyticsRoute: OOrgProjectsProjectAnalyticsRoute,
   OOrgProjectsProjectComposeRoute: OOrgProjectsProjectComposeRoute,

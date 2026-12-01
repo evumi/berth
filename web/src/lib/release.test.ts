@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { emptyPolicy, envStatusKey, policyBody, samePolicy } from './release'
+import { emptyPolicy, envStatusKey, normalizeReleaseRoles, policyBody, samePolicy } from './release'
 import type { ReleasePolicy } from './types'
 
 describe('policyBody', () => {
@@ -7,21 +7,29 @@ describe('policyBody', () => {
     const p = { ...emptyPolicy(), org_id: 'org_1', project_id: 'prj_1', updated_by: 'usr_1', updated_at: '2026-01-01T00:00:00Z' } as ReleasePolicy
     const body = policyBody(p)
     expect(Object.keys(body).sort()).toEqual(
-      ['approval_timeout_hours', 'approvers', 'deployers', 'forbid_self_approval', 'freezes', 'required_approvals', 'rollback_needs_approval'],
+      ['approval_timeout_hours', 'approver_roles', 'approvers', 'deployer_roles', 'deployers', 'forbid_self_approval', 'freezes', 'required_approvals', 'rollback_needs_approval'],
     )
     expect(JSON.stringify(body)).not.toMatch(/updated_at|updated_by|org_id|project_id/)
   })
 
   it('a new policy serializes without updated_at', () => {
     expect(JSON.parse(JSON.stringify(policyBody(emptyPolicy())))).toEqual({
-      deployers: 'member',
+      deployers: 'eng',
+      deployer_roles: ['owner', 'eng'],
       required_approvals: 0,
       approvers: 'owner',
+      approver_roles: ['owner'],
       forbid_self_approval: false,
       rollback_needs_approval: false,
       approval_timeout_hours: 24,
       freezes: [],
     })
+  })
+
+  it('normalizes release role sets and keeps owner always included', () => {
+    expect(normalizeReleaseRoles(['qa'], undefined, ['owner'])).toEqual(['owner', 'qa'])
+    expect(normalizeReleaseRoles(['member', 'qa', 'viewer'], undefined, ['owner'])).toEqual(['owner', 'eng', 'qa'])
+    expect(normalizeReleaseRoles(undefined, 'member', ['owner'])).toEqual(['owner', 'eng'])
   })
 
   it('clamps the whole-number settings', () => {

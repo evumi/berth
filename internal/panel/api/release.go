@@ -3,18 +3,32 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/audit"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/releasepolicy"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+// approvalLocks serializes concurrent approve/reject decisions for the same deployment inside
+// this panel process (backing up the store transaction / CAS for both SQLite/PG and memstore).
+var approvalLocks sync.Map
+
+func lockApproval(deploymentID string) func() {
+	v, _ := approvalLocks.LoadOrStore(deploymentID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
 
 // Production release controls (docs/API.md "Release controls"). The orchestrator's gate
 // (releasepolicy.Gate) is what enforces a policy on every deployment; the checks here only
@@ -49,26 +63,37 @@ func (s *server) releaseGuard(r *http.Request, os store.OrgStore, d *core.Deploy
 	if err != nil {
 		return err
 	}
-	if env.Kind != core.EnvProduction || !releasepolicy.Applies(svc) {
+	// An inbound script webhook has no member behind it; like a push, it is automation the
+	// owners set up, and the freeze and the approvals still apply to it.
+	m := membership(r)
+	effRole := s.effectiveRole(r, svc.ProjectID)
+	if env.Kind != core.EnvProduction {
 		d.OverrideReason = ""
+		if m != nil && !core.CanWriteEnv(effRole, env.Kind) {
+			return forbidden("you do not have permission to deploy to this environment")
+		}
+		return nil
+	}
+	if !releasepolicy.Applies(svc) {
+		d.OverrideReason = ""
+		if m != nil && !core.CanWriteEnv(effRole, env.Kind) {
+			return forbidden("you do not have permission to deploy this service to production")
+		}
 		return nil
 	}
 	p, err := releasepolicy.Effective(ctx, os, svc.ProjectID)
 	if err != nil {
 		return err
 	}
+	if m != nil && !releasepolicy.CanDeploy(p, effRole) {
+		return forbidden(releasepolicy.DeployDenyMessage(p))
+	}
 	if p == nil {
 		d.OverrideReason = "" // nothing to override
 		return nil
 	}
-	// An inbound script webhook has no member behind it; like a push, it is automation the
-	// owners set up, and the freeze and the approvals still apply to it.
-	m := membership(r)
-	if m != nil && !releasepolicy.MayDeploy(p, m.Role) {
-		return forbidden("this project's release policy lets only owners release to production")
-	}
 	if d.OverrideReason != "" {
-		if m == nil || m.Role != core.RoleOwner {
+		if m == nil || effRole != core.RoleOwner {
 			return forbidden("only owners can release past the release policy")
 		}
 		if err := s.bearerNeeds(r, oauth.ScopeDeployApprove); err != nil {
@@ -199,8 +224,10 @@ func (s *server) putReleasePolicy(w http.ResponseWriter, r *http.Request) {
 	// empty one) must not fail to decode or be taken at its word.
 	var in struct {
 		Deployers             core.Role           `json:"deployers"`
+		DeployerRoles         []core.Role         `json:"deployer_roles"`
 		RequiredApprovals     int                 `json:"required_approvals"`
 		Approvers             core.Role           `json:"approvers"`
+		ApproverRoles         []core.Role         `json:"approver_roles"`
 		ForbidSelfApproval    bool                `json:"forbid_self_approval"`
 		RollbackNeedsApproval bool                `json:"rollback_needs_approval"`
 		ApprovalTimeoutHours  int                 `json:"approval_timeout_hours"`
@@ -210,8 +237,9 @@ func (s *server) putReleasePolicy(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	p := core.ReleasePolicy{OrgID: os.OrgID(), ProjectID: projectID, Deployers: in.Deployers, RequiredApprovals: in.RequiredApprovals,
-		Approvers: in.Approvers, ForbidSelfApproval: in.ForbidSelfApproval, RollbackNeedsApproval: in.RollbackNeedsApproval,
+	p := core.ReleasePolicy{OrgID: os.OrgID(), ProjectID: projectID, Deployers: in.Deployers, DeployerRoles: in.DeployerRoles,
+		RequiredApprovals: in.RequiredApprovals, Approvers: in.Approvers, ApproverRoles: in.ApproverRoles,
+		ForbidSelfApproval: in.ForbidSelfApproval, RollbackNeedsApproval: in.RollbackNeedsApproval,
 		ApprovalTimeoutHours: in.ApprovalTimeoutHours, Freezes: in.Freezes, UpdatedBy: s.user(r).ID, UpdatedAt: s.now()}
 	if err := releasepolicy.Validate(&p); err != nil {
 		if fe, ok := errors.AsType[*releasepolicy.FieldError](err); ok {
@@ -224,8 +252,9 @@ func (s *server) putReleasePolicy(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	s.audit(r, os, "release_policy.update", releaseTarget(projectID), map[string]any{"deployers": p.Deployers, "required_approvals": p.RequiredApprovals,
-		"approvers": p.Approvers, "forbid_self_approval": p.ForbidSelfApproval, "rollback_needs_approval": p.RollbackNeedsApproval,
+	s.audit(r, os, "release_policy.update", releaseTarget(projectID), map[string]any{"deployers": p.Deployers, "deployer_roles": p.DeployerRoles,
+		"required_approvals": p.RequiredApprovals, "approvers": p.Approvers, "approver_roles": p.ApproverRoles,
+		"forbid_self_approval": p.ForbidSelfApproval, "rollback_needs_approval": p.RollbackNeedsApproval,
 		"approval_timeout_hours": p.ApprovalTimeoutHours, "freezes": len(p.Freezes)})
 	s.reevaluateAwaiting(ctx, os)
 	v, err := s.releasePolicyView(ctx, os, projectID)
@@ -337,7 +366,7 @@ func (s *server) awaiting(r *http.Request, os store.OrgStore) (*core.Deployment,
 func (s *server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	os := s.org(r)
-	d, _, p, err := s.awaiting(r, os)
+	d, svc, p, err := s.awaiting(r, os)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -348,7 +377,7 @@ func (s *server) listApprovals(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	names := map[string]string{}
-	if _, users, err := os.Members(ctx); err == nil {
+	if _, users, err := s.d.Store.Org(os.OrgID()).Members(ctx); err == nil {
 		for _, u := range users {
 			names[u.ID] = u.Name
 			if u.Name == "" {
@@ -370,7 +399,7 @@ func (s *server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	case decided:
 		v.Reason = "you already decided on this release"
 	default:
-		if err := releasepolicy.CanApprove(p, membership(r).Role, me, d); err != nil {
+		if err := releasepolicy.CanApprove(p, s.effectiveRole(r, svc.ProjectID), me, d); err != nil {
 			v.Reason = err.Error()
 		} else {
 			v.CanApprove = true
@@ -413,71 +442,163 @@ func (s *server) decide(w http.ResponseWriter, r *http.Request, decision string)
 		s.writeError(w, r, invalid("comment", "the comment is too long (500 characters at most)"))
 		return
 	}
-	if !d.AwaitingApproval {
-		s.writeError(w, r, conflict("this deployment is not waiting for approval"))
-		return
-	}
-	u := s.user(r)
-	if err := releasepolicy.CanApprove(p, membership(r).Role, u.ID, d); err != nil {
-		s.writeError(w, r, forbidden(err.Error()))
-		return
-	}
-	if err := os.AddDeploymentApproval(ctx, &core.DeploymentApproval{DeploymentID: d.ID, UserID: u.ID, Decision: decision, Comment: req.Comment, At: s.now()}); err != nil {
-		if errors.Is(err, core.ErrConflict) {
-			err = conflict("you already decided on this release")
-		}
-		s.writeError(w, r, err)
-		return
-	}
-	if decision == core.ApprovalRejected {
-		msg := "Rejected by " + u.Email + "."
-		if err := os.UpdateDeploymentStatus(ctx, d.ID, core.DeployQueued, core.DeployCancelled, msg, s.now()); err != nil {
-			if errors.Is(err, core.ErrConflict) {
-				err = conflict("this deployment is not waiting for approval any more")
-			}
-			s.writeError(w, r, err)
-			return
-		}
-		if err := os.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: s.now(), Status: core.DeployCancelled, Message: msg}); err != nil {
-			s.log.WarnContext(ctx, "deploy event", "err", err)
-		}
-		s.kick()
-		s.audit(r, os, "deployment.reject", "deployment:"+d.ID, map[string]any{"service_id": d.ServiceID})
-		s.releaseNotice(ctx, os, d, "rejected", "")
-	} else {
-		dec, err := releasepolicy.Check(ctx, os, d, svc, s.now())
-		if err != nil {
-			s.writeError(w, r, err)
-			return
-		}
-		msg := "Approved by " + u.Email + "."
-		switch dec.Outcome {
-		case releasepolicy.Hold:
-			msg += " " + dec.Reason
-		case releasepolicy.Refuse:
-			// Approved, but frozen now: releasing it would only fail it at the gate. It stays
-			// held and the sweep releases it when the freeze is over.
-			msg += " It deploys when the freeze ends. " + dec.Reason
-		}
-		if err := os.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: s.now(), Status: core.DeployQueued, Message: msg}); err != nil {
-			s.log.WarnContext(ctx, "deploy event", "err", err)
-		}
-		s.audit(r, os, "deployment.approve", "deployment:"+d.ID, map[string]any{"service_id": d.ServiceID})
-		if dec.Outcome == releasepolicy.Allow {
-			if err := s.release(ctx, os, d, "Released to the queue: approved."); err != nil && !errors.Is(err, core.ErrConflict) {
-				s.writeError(w, r, err)
-				return
-			}
-			s.kick()
-			s.releaseNotice(ctx, os, d, "approved", "")
-		}
-	}
-	out, err := os.Deployment(ctx, d.ID)
+	out, err := s.applyApprovalDecision(ctx, os, s.user(r), s.effectiveRole(r, svc.ProjectID), d, svc, p, decision, req.Comment, "")
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, out.Deployment)
+}
+
+type approvalOutcome struct {
+	Deployment   *core.Deployment
+	Summary      string
+	StillPending bool // true when a partial approval was recorded and more approvals are still needed
+	Approved     int
+	Required     int
+}
+
+// applyApprovalDecision enforces authorization and performs the atomic CAS approval or rejection
+// for both HTTP endpoints and signed ChatOps interaction webhooks.
+func (s *server) applyApprovalDecision(ctx context.Context, os store.OrgStore, u *core.User, effRole core.Role, d *core.Deployment, svc *core.Service, p *core.ReleasePolicy, decision, comment, via string) (*approvalOutcome, error) {
+	if !d.AwaitingApproval {
+		return nil, conflict("this deployment is not waiting for approval")
+	}
+	if err := releasepolicy.CanApprove(p, effRole, u.ID, d); err != nil {
+		return nil, forbidden(err.Error())
+	}
+	meta := map[string]any{"service_id": d.ServiceID}
+	if via != "" {
+		meta["via"] = via
+	}
+	actorName := u.Name
+	if actorName == "" {
+		actorName = u.Email
+	}
+	now := s.now()
+	var (
+		out          *core.Deployment
+		summary      string
+		released     bool
+		stillPending bool
+		approved     int
+		required     int
+	)
+	unlock := lockApproval(d.ID)
+	txErr := s.d.Store.Tx(ctx, func(tx store.Store) error {
+		tos := tx.Org(os.OrgID())
+		cur, err := tos.Deployment(ctx, d.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Status != core.DeployQueued || !cur.AwaitingApproval {
+			return conflict("this deployment is not waiting for approval any more")
+		}
+		if err := tos.AddDeploymentApproval(ctx, &core.DeploymentApproval{
+			DeploymentID: d.ID, UserID: u.ID, Decision: decision, Comment: comment, At: now,
+		}); err != nil {
+			if errors.Is(err, core.ErrConflict) {
+				return conflict("you already decided on this release")
+			}
+			return err
+		}
+		if decision == core.ApprovalRejected {
+			msg := "Rejected by " + u.Email + "."
+			if err := tos.RejectAwaitingDeployment(ctx, d.ID, msg, now); err != nil {
+				if errors.Is(err, core.ErrConflict) {
+					return conflict("this deployment is not waiting for approval any more")
+				}
+				return err
+			}
+			if err := tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: now, Status: core.DeployCancelled, Message: msg}); err != nil {
+				s.log.WarnContext(ctx, "deploy event", "err", err)
+			}
+			summary = "Rejected by " + actorName
+		} else {
+			dec, err := releasepolicy.Check(ctx, tos, cur, svc, now)
+			if err != nil {
+				return err
+			}
+			as, err := tos.DeploymentApprovals(ctx, d.ID)
+			if err != nil {
+				return err
+			}
+			required, approved = releasepolicy.Approvals(p, cur, as)
+			stillPending = approved < required
+			msg := "Approved by " + u.Email + "."
+			summary = "Approved by " + actorName
+			switch {
+			case stillPending && dec.Outcome == releasepolicy.Refuse:
+				msg += " It deploys when the freeze ends. " + dec.Reason
+				summary = fmt.Sprintf("Approved by %s (%d/%d approved — waiting for remaining approvals; frozen)", actorName, approved, required)
+			case stillPending:
+				msg += " " + dec.Reason
+				summary = fmt.Sprintf("Approved by %s (%d/%d approved — waiting for remaining approvals)", actorName, approved, required)
+			case dec.Outcome == releasepolicy.Refuse:
+				// Approved, but frozen now: releasing it would only fail it at the gate. It stays
+				// held and the sweep releases it when the freeze is over.
+				msg += " It deploys when the freeze ends. " + dec.Reason
+				if required > 1 {
+					summary = fmt.Sprintf("Approved by %s (%d/%d approved — frozen)", actorName, approved, required)
+				} else {
+					summary += " (frozen)"
+				}
+			case required > 1:
+				summary = fmt.Sprintf("Approved by %s (%d/%d approved)", actorName, approved, required)
+			}
+			if err := tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: now, Status: core.DeployQueued, Message: msg}); err != nil {
+				s.log.WarnContext(ctx, "deploy event", "err", err)
+			}
+			if dec.Outcome == releasepolicy.Allow {
+				if err := tos.SetDeploymentAwaiting(ctx, d.ID, time.Time{}); err != nil {
+					if errors.Is(err, core.ErrConflict) {
+						return conflict("this deployment is not waiting for approval any more")
+					}
+					return err
+				}
+				if err := tos.AddDeployEvent(ctx, &core.DeployEvent{DeploymentID: d.ID, At: now, Status: core.DeployQueued, Message: "Released to the queue: approved."}); err != nil {
+					s.log.WarnContext(ctx, "deploy event", "err", err)
+				}
+				released = true
+			}
+		}
+		out, err = tos.Deployment(ctx, d.ID)
+		return err
+	})
+	unlock()
+	if txErr != nil {
+		return nil, txErr
+	}
+	if decision == core.ApprovalRejected {
+		s.kick()
+		_ = s.auditActor(ctx, os, u.ID, "deployment.reject", "deployment:"+d.ID, meta)
+		detail := actorName
+		if comment != "" {
+			detail += ": " + comment
+		}
+		s.releaseNotice(ctx, os, out, "rejected", detail)
+	} else {
+		_ = s.auditActor(ctx, os, u.ID, "deployment.approve", "deployment:"+d.ID, meta)
+		if released {
+			s.kick()
+			s.releaseNotice(ctx, os, out, "approved", actorName)
+		}
+	}
+	return &approvalOutcome{
+		Deployment:   out,
+		Summary:      summary,
+		StillPending: stillPending,
+		Approved:     approved,
+		Required:     required,
+	}, nil
+}
+
+func (s *server) auditActor(ctx context.Context, os store.OrgStore, actor, action, target string, meta map[string]any) error {
+	if err := audit.Record(ctx, os, actor, action, target, meta); err != nil {
+		s.log.ErrorContext(ctx, "audit", "action", action, "err", err)
+		return err
+	}
+	return nil
 }
 
 // listAwaiting is GET /orgs/{org}/approvals: every deployment of the org held for approval.

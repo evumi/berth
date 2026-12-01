@@ -79,7 +79,7 @@ func (s *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 // ---- members ----
 
 func (s *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User, error) {
-	rows, err := s.d.q.QueryContext(ctx, `SELECT m.org_id, m.user_id, m.role, m.created_at, u.id, u.email, u.name, u.password_hash, u.created_at
+	rows, err := s.d.q.QueryContext(ctx, `SELECT m.org_id, m.user_id, m.role, m.access_scope, m.created_at, u.id, u.email, u.name, u.password_hash, u.created_at
 		FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY m.created_at, u.email`, s.org)
 	if err != nil {
 		return nil, nil, err
@@ -90,12 +90,14 @@ func (s *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User,
 	for rows.Next() {
 		var m core.Membership
 		var u core.User
-		var role string
+		var role, scope string
 		var mc, uc int64
-		if err := rows.Scan(&m.OrgID, &m.UserID, &role, &mc, &u.ID, &u.Email, &u.Name, &u.PasswordHash, &uc); err != nil {
+		if err := rows.Scan(&m.OrgID, &m.UserID, &role, &scope, &mc, &u.ID, &u.Email, &u.Name, &u.PasswordHash, &uc); err != nil {
 			return nil, nil, err
 		}
-		m.Role, m.CreatedAt, u.CreatedAt = core.Role(role), fromTS(mc), fromTS(uc)
+		m.Role = core.NormalizeRole(core.Role(role))
+		m.AccessScope = core.NormalizeAccessScope(core.AccessScope(scope))
+		m.CreatedAt, u.CreatedAt = fromTS(mc), fromTS(uc)
 		ms = append(ms, m)
 		us = append(us, u)
 	}
@@ -103,19 +105,28 @@ func (s *orgStore) Members(ctx context.Context) ([]core.Membership, []core.User,
 }
 
 func validRole(r core.Role) bool {
-	return r == core.RoleOwner || r == core.RoleMember || r == core.RoleViewer
+	return core.ValidOrgRole(r)
 }
 
 func (s *orgStore) AddMember(ctx context.Context, userID string, role core.Role) error {
-	if !validRole(role) {
-		return fmt.Errorf("role: %w", core.ErrInvalid)
+	return s.AddMemberWithScope(ctx, userID, role, core.ScopeAllProjects)
+}
+
+func (s *orgStore) AddMemberWithScope(ctx context.Context, userID string, role core.Role, scope core.AccessScope) error {
+	role = core.NormalizeRole(role)
+	scope = core.NormalizeAccessScope(scope)
+	if !validRole(role) || !core.ValidAccessScope(scope) {
+		return fmt.Errorf("role or access scope: %w", core.ErrInvalid)
+	}
+	if role == core.RoleOwner && scope == core.ScopeSelectedProjects {
+		return fmt.Errorf("owners must have all_projects access: %w", core.ErrInvalid)
 	}
 	return s.tx(ctx, func(t *orgStore) error {
 		if _, err := t.Get(ctx); err != nil {
 			return err
 		}
-		_, err := t.d.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, created_at) VALUES (?,?,?,?)`,
-			t.org, userID, role, ts(now()))
+		_, err := t.d.q.ExecContext(ctx, `INSERT INTO memberships(org_id, user_id, role, access_scope, created_at) VALUES (?,?,?,?,?)`,
+			t.org, userID, role, scope, ts(now()))
 		return mapErr(err, "membership")
 	})
 }
@@ -126,7 +137,7 @@ func (s *orgStore) ownerGuard(ctx context.Context, userID string) error {
 	if err := s.d.q.QueryRowContext(ctx, `SELECT role FROM memberships WHERE org_id = ? AND user_id = ?`, s.org, userID).Scan(&role); err != nil {
 		return mapErr(err, "membership")
 	}
-	if core.Role(role) != core.RoleOwner {
+	if core.NormalizeRole(core.Role(role)) != core.RoleOwner {
 		return nil
 	}
 	var owners int
@@ -140,8 +151,37 @@ func (s *orgStore) ownerGuard(ctx context.Context, userID string) error {
 }
 
 func (s *orgStore) SetMemberRole(ctx context.Context, userID string, role core.Role) error {
+	role = core.NormalizeRole(role)
 	if !validRole(role) {
 		return fmt.Errorf("role: %w", core.ErrInvalid)
+	}
+	return s.tx(ctx, func(t *orgStore) error {
+		var curScope string
+		if err := t.d.q.QueryRowContext(ctx, `SELECT access_scope FROM memberships WHERE org_id = ? AND user_id = ?`, t.org, userID).Scan(&curScope); err != nil {
+			return mapErr(err, "membership")
+		}
+		scope := core.NormalizeAccessScope(core.AccessScope(curScope))
+		if role == core.RoleOwner {
+			scope = core.ScopeAllProjects
+		}
+		if role != core.RoleOwner {
+			if err := t.ownerGuard(ctx, userID); err != nil {
+				return err
+			}
+		}
+		res, err := t.d.q.ExecContext(ctx, `UPDATE memberships SET role = ?, access_scope = ? WHERE org_id = ? AND user_id = ?`, role, scope, t.org, userID)
+		return affected(res, err, "membership")
+	})
+}
+
+func (s *orgStore) UpdateMember(ctx context.Context, userID string, role core.Role, scope core.AccessScope) error {
+	role = core.NormalizeRole(role)
+	scope = core.NormalizeAccessScope(scope)
+	if !validRole(role) || !core.ValidAccessScope(scope) {
+		return fmt.Errorf("role or access scope: %w", core.ErrInvalid)
+	}
+	if role == core.RoleOwner && scope == core.ScopeSelectedProjects {
+		return fmt.Errorf("owners must have all_projects access: %w", core.ErrInvalid)
 	}
 	return s.tx(ctx, func(t *orgStore) error {
 		if role != core.RoleOwner {
@@ -149,7 +189,7 @@ func (s *orgStore) SetMemberRole(ctx context.Context, userID string, role core.R
 				return err
 			}
 		}
-		res, err := t.d.q.ExecContext(ctx, `UPDATE memberships SET role = ? WHERE org_id = ? AND user_id = ?`, role, t.org, userID)
+		res, err := t.d.q.ExecContext(ctx, `UPDATE memberships SET role = ?, access_scope = ? WHERE org_id = ? AND user_id = ?`, role, scope, t.org, userID)
 		return affected(res, err, "membership")
 	})
 }
@@ -157,6 +197,9 @@ func (s *orgStore) SetMemberRole(ctx context.Context, userID string, role core.R
 func (s *orgStore) RemoveMember(ctx context.Context, userID string) error {
 	return s.tx(ctx, func(t *orgStore) error {
 		if err := t.ownerGuard(ctx, userID); err != nil {
+			return err
+		}
+		if _, err := t.d.q.ExecContext(ctx, `DELETE FROM project_memberships WHERE org_id = ? AND user_id = ?`, t.org, userID); err != nil {
 			return err
 		}
 		res, err := t.d.q.ExecContext(ctx, `DELETE FROM memberships WHERE org_id = ? AND user_id = ?`, t.org, userID)
@@ -731,6 +774,11 @@ func (s *orgStore) SetVariable(ctx context.Context, v *core.Variable) error {
 			Scan(&v.ID)
 		return mapErr(err, "variable")
 	})
+}
+
+func (s *orgStore) Variable(ctx context.Context, id string) (*core.Variable, error) {
+	v, err := scanVariable(s.d.q.QueryRowContext(ctx, `SELECT `+variableCols+` FROM variables WHERE org_id = ? AND id = ?`, s.org, id))
+	return v, mapErr(err, "variable")
 }
 
 func (s *orgStore) Variables(ctx context.Context, environmentID string) ([]core.Variable, error) {

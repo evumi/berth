@@ -123,6 +123,7 @@ type Server struct {
 
 	cache      *edgeCache
 	staticPool *staticBundlePool
+	latency    *edgeLatencyTracker
 }
 
 type table struct {
@@ -199,7 +200,7 @@ func New(cfg Config) *Server {
 		cfg.HealthFailures = 3
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
-		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now)}
+		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now), latency: newEdgeLatencyTracker(cfg.Now)}
 	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
@@ -222,6 +223,11 @@ func New(cfg Config) *Server {
 
 // CacheStatus is the response cache's counters and sizes (EdgeStatus.cache).
 func (s *Server) CacheStatus() *agentpb.EdgeCacheStatus { return s.cache.status() }
+
+// LatencySnapshot returns per-service 30s latency histograms and in-flight counts (EdgeStatus tags 25-28).
+func (s *Server) LatencySnapshot() ([]*agentpb.EdgeServiceLatency, int64, int64, []int32) {
+	return s.latency.snapshot()
+}
 
 // URL is what Traefik dials ("http://" + Addr).
 func (s *Server) URL() string { return "http://" + s.cfg.Addr }
@@ -433,12 +439,17 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 	s.pools = pools
 	s.scripts = decoded
 	s.tab.Store(t)
+	var routed []latencyKey
 	scripts := map[string]bool{}
 	for _, e := range t.hosts {
+		if e.storage == nil && e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
+			routed = append(routed, latencyKey{serviceID: e.cfg.GetServiceId(), envID: e.cfg.GetEnvId()})
+		}
 		if e.analytics != nil {
 			scripts[e.analytics.ScriptURL] = true
 		}
 	}
+	s.latency.setRouted(routed)
 	s.analyticsUp.retain(scripts)
 	s.cache.configure(ae.GetCache())
 	s.cache.sync(t, cur.purged, ae.GetPurge())

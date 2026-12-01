@@ -25,7 +25,7 @@ func scanMachineToken(s scanner) (*store.MachineToken, error) {
 		return nil, err
 	}
 	t.ProjectID = projectID.String
-	t.Role = core.Role(role)
+	t.Role = core.NormalizeRole(core.Role(role))
 	if err := json.Unmarshal([]byte(scopesJSON), &t.Scopes); err != nil {
 		return nil, fmt.Errorf("machine token scopes: %w", err)
 	}
@@ -43,8 +43,9 @@ func scanMachineToken(s scanner) (*store.MachineToken, error) {
 }
 
 func (s *orgStore) CreateMachineToken(ctx context.Context, t *store.MachineToken, max int) error {
+	t.Role = core.NormalizeRole(t.Role)
 	if t.Name == "" || len(t.Hash) == 0 || len(t.Scopes) == 0 || t.ExpiresAt.IsZero() ||
-		(t.Role != core.RoleViewer && t.Role != core.RoleMember) {
+		(t.Role != core.RoleViewer && t.Role != core.RoleEng && t.Role != core.RoleQA) {
 		return fmt.Errorf("machine token: %w", core.ErrInvalid)
 	}
 	if t.ID == "" {

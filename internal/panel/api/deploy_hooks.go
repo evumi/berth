@@ -62,11 +62,10 @@ func toDeployHookView(h *store.DeployHook) deployHookView {
 }
 
 func (s *server) deployHookRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	p := "/services/{service}/deploy-hooks"
 	r.Get(p, s.listDeployHooks)
-	r.With(member).Post(p, s.createDeployHook)
-	r.With(member).Delete(p+"/{hook}", s.deleteDeployHook)
+	r.With(s.requireArch).Post(p, s.createDeployHook)
+	r.With(s.requireArch).Delete(p+"/{hook}", s.deleteDeployHook)
 }
 
 func (s *server) listDeployHooks(w http.ResponseWriter, r *http.Request) {
@@ -120,8 +119,8 @@ func (s *server) createDeployHook(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
-		if pol != nil && !releasepolicy.MayDeploy(pol, membership(r).Role) {
-			s.writeError(w, r, forbidden("this project's release policy lets only owners create deploy hooks for production"))
+		if pol != nil && !releasepolicy.CanDeploy(pol, s.effectiveRole(r, svc.ProjectID)) {
+			s.writeError(w, r, forbidden("this project's release policy lets only authorized deployers create deploy hooks for production"))
 			return
 		}
 	}

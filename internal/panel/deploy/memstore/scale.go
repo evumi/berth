@@ -153,6 +153,8 @@ func (o *orgStore) ReleasePolicy(ctx context.Context, projectID string) (*core.R
 	}
 	c := *p
 	c.Freezes = append([]core.FreezeWindow(nil), p.Freezes...)
+	c.DeployerRoles = append([]core.Role(nil), p.DeployerRoles...)
+	c.ApproverRoles = append([]core.Role(nil), p.ApproverRoles...)
 	c.OrgID, c.ProjectID = o.org, projectID
 	c.Defaults()
 	return &c, nil
@@ -173,6 +175,9 @@ func (o *orgStore) PutReleasePolicy(ctx context.Context, p *core.ReleasePolicy) 
 	o.s.scale.init()
 	c := *p
 	c.Freezes = append([]core.FreezeWindow(nil), p.Freezes...)
+	c.DeployerRoles = append([]core.Role(nil), p.DeployerRoles...)
+	c.ApproverRoles = append([]core.Role(nil), p.ApproverRoles...)
+	c.Defaults()
 	o.s.scale.policies[o.org+"|"+p.ProjectID] = &c
 	return nil
 }
@@ -196,7 +201,38 @@ func (o *orgStore) SetDeploymentAwaiting(ctx context.Context, id string, since t
 	if d.Status != core.DeployQueued {
 		return fmt.Errorf("deployment %s is not queued: %w", id, core.ErrConflict)
 	}
+	if since.IsZero() && d.AwaitingSince.IsZero() {
+		return fmt.Errorf("deployment %s is not awaiting approval: %w", id, core.ErrConflict)
+	}
 	d.AwaitingSince = since
+	return nil
+}
+
+func (o *orgStore) RejectAwaitingDeployment(ctx context.Context, id, errMsg string, at time.Time) error {
+	if at.IsZero() {
+		at = time.Now()
+	}
+	o.s.mu.Lock()
+	d, ok := o.s.deployments[id]
+	if !ok || d.OrgID != o.org {
+		o.s.mu.Unlock()
+		return notFound("deployment", id)
+	}
+	if d.Status != core.DeployQueued || d.AwaitingSince.IsZero() {
+		o.s.mu.Unlock()
+		return fmt.Errorf("deployment %s is not awaiting approval: %w", id, core.ErrConflict)
+	}
+	d.Status = core.DeployCancelled
+	d.AwaitingSince = time.Time{}
+	if errMsg != "" {
+		d.Error = errMsg
+	}
+	d.FinishedAt = at
+	hook := o.s.StatusHook
+	o.s.mu.Unlock()
+	if hook != nil {
+		hook(id, core.DeployCancelled)
+	}
 	return nil
 }
 

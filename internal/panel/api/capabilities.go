@@ -30,18 +30,17 @@ type Capabilities interface {
 }
 
 func (s *server) capabilityRoutes(r chi.Router) {
-	member := s.mw.RequireRole(core.RoleMember)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Post("/projects/{project}/capabilities/{name}/reset-preview", s.resetPreviewData)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Put("/projects/{project}/capabilities/valkey/members", s.putValkeyMembers)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Put("/projects/{project}/capabilities/valkey/regions", s.putValkeyRegions)
 	r.With(s.mw.RequireRole(core.RoleOwner)).Put("/projects/{project}/capabilities/valkey/mode", s.putValkeyMode)
 	r.Get("/projects/{project}/capabilities", s.getCapabilities)
-	r.With(member).Put("/projects/{project}/capabilities/{name}", s.putCapability)
+	r.With(s.requireArch).Put("/projects/{project}/capabilities/{name}", s.putCapability)
 	kv := "/projects/{project}/environments/{env}/kv"
 	r.Get(kv, s.listKV)
-	r.With(member).Get(kv+"/{key}", s.getKV)
-	r.With(member).Put(kv+"/{key}", s.putKV)
-	r.With(member).Delete(kv+"/{key}", s.deleteKV)
+	r.With(s.requireArch).Get(kv+"/{key}", s.getKV)
+	r.With(s.requireArch).Put(kv+"/{key}", s.putKV)
+	r.With(s.requireArch).Delete(kv+"/{key}", s.deleteKV)
 }
 
 // scope loads {project} and, when the route has one, {env} of this org and project, so ids of

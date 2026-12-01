@@ -111,6 +111,14 @@ func (o userOrg) Variables(ctx context.Context, envID string) ([]core.Variable, 
 	return out, nil
 }
 
+func (o userOrg) Variable(ctx context.Context, id string) (*core.Variable, error) {
+	v, err := o.OrgStore.Variable(ctx, id)
+	if err == nil && v.ServiceID != "" && o.platform(ctx, v.ServiceID) {
+		return nil, fmt.Errorf("variable %s: %w", id, core.ErrNotFound)
+	}
+	return v, err
+}
+
 func (o userOrg) Deployment(ctx context.Context, id string) (*core.Deployment, error) {
 	d, err := o.OrgStore.Deployment(ctx, id)
 	if err == nil && o.platform(ctx, d.ServiceID) {

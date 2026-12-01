@@ -267,6 +267,6 @@ func (s *server) putExternalIngress(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) externalIngressRoutes(r chi.Router) {
-	r.With(s.mw.RequireRole(core.RoleMember)).Get("/services/{service}/external-access/ingress", s.getExternalIngress)
-	r.With(s.mw.RequireRole(core.RoleMember)).Put("/services/{service}/external-access/ingress", s.putExternalIngress)
+	r.With(s.requireArch).Get("/services/{service}/external-access/ingress", s.getExternalIngress)
+	r.With(s.requireArch).Put("/services/{service}/external-access/ingress", s.putExternalIngress)
 }

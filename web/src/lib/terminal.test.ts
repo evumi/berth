@@ -21,10 +21,14 @@ describe('parseControl', () => {
 })
 
 describe('canUseTerminal', () => {
-  it('owners always, members when allowed, viewers never', () => {
+  it('owners always, eng/admin when allowed, qa preview-only, viewers never', () => {
     expect(canUseTerminal('owner', { terminal_for_members: false })).toBe(true)
     expect(canUseTerminal('member', { terminal_for_members: false })).toBe(false)
     expect(canUseTerminal('member', { terminal_for_members: true })).toBe(true)
+    expect(canUseTerminal('eng', { terminal_for_members: true }, 'production')).toBe(true)
+    expect(canUseTerminal('qa', { terminal_for_members: true }, 'production')).toBe(false)
+    expect(canUseTerminal('qa', { terminal_for_members: true }, 'preview')).toBe(true)
+    expect(canUseTerminal('qa', { terminal_for_members: false }, 'preview')).toBe(false)
     expect(canUseTerminal('member', undefined)).toBe(false)
     expect(canUseTerminal('viewer', { terminal_for_members: true })).toBe(false)
   })

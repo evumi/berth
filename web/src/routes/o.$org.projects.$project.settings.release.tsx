@@ -5,7 +5,7 @@ import { q, qk } from '@/lib/queries'
 import { emptyPolicy } from '@/lib/release'
 import { useT } from '@/i18n'
 import { useReleaseText } from '@/i18n/release'
-import { can, toastError, useOrgRole } from '@/components/shell'
+import { canAdminProject, toastError, useEffectiveProjectRole, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
 import { ErrorState } from '@/components/common'
 import { FrozenStatus, RELEASE_SECTIONS, ReleaseControls, type ReleaseSection } from '@/components/release-policy'
@@ -26,7 +26,7 @@ function ReleaseSettings() {
   const { org, project } = Route.useParams()
   const section = Route.useSearch().section ?? 'rules'
   const navigate = Route.useNavigate()
-  const owner = can(useOrgRole(org), 'owner')
+  const canEdit = canAdminProject(useOrgRole(org), useEffectiveProjectRole(org, project))
   const qc = useQueryClient()
   const key = qk.projectReleasePolicy(org, project)
   const view = useQuery(q.projectReleasePolicy(org, project))
@@ -61,7 +61,7 @@ function ReleaseSettings() {
         onSection={(s) => void navigate({ search: s === 'rules' ? {} : { section: s }, replace: true })}
         value={v.policy}
         initial={v.effective ?? FRESH}
-        canEdit={owner}
+        canEdit={canEdit}
         saving={save.isPending}
         removing={remove.isPending}
         onSave={(p) => save.mutate(p)}

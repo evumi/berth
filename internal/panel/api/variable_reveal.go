@@ -22,6 +22,10 @@ func (s *server) revealVariable(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkEnvReveal(r, env); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	id := chi.URLParam(r, "variable")
 	revealer, ok := s.d.Secrets.(variableRevealer)
 	if !ok {

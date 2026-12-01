@@ -84,6 +84,10 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := s.checkEnvWrite(r, env); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	var req putVariablesReq
 	if err := decode(w, r, &req, variablesBodySize); err != nil {
 		s.writeError(w, r, err)
@@ -156,15 +160,28 @@ func (s *server) putVariables(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) deleteVariable(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	os := s.org(r)
 	id := chi.URLParam(r, "variable")
-	if err := os.DeleteVariable(r.Context(), id); err != nil {
+	v, err := os.Variable(ctx, id)
+	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	// The store has no single-variable getter, so the entry names the id; set entries carry
-	// the key for the same id.
-	s.audit(r, os, "variable.delete", "variable:"+id, nil)
+	env, err := os.Environment(ctx, v.EnvironmentID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkEnvWrite(r, env); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := os.DeleteVariable(ctx, id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.audit(r, os, "variable.delete", "variable:"+id, map[string]any{"key": v.Key, "environment_id": env.ID})
 	noContent(w)
 }
 
@@ -187,6 +204,10 @@ func (s *server) copyVariables(w http.ResponseWriter, r *http.Request) {
 	os := s.org(r)
 	to, err := os.Environment(ctx, chi.URLParam(r, "env"))
 	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := s.checkEnvWrite(r, to); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -215,6 +236,14 @@ func (s *server) copyVariables(w http.ResponseWriter, r *http.Request) {
 	if from.ProjectID != to.ProjectID {
 		s.writeError(w, r, notFound("environment"))
 		return
+	}
+	// Copying out of production transfers production secret values into another environment;
+	// roles without production secret reveal (e.g. QA) must not exfiltrate them into preview.
+	if from.Kind == core.EnvProduction {
+		if err := s.checkEnvReveal(r, from); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 	}
 	serviceCopy := req.FromService != "" || req.ToService != ""
 	if serviceCopy && (req.FromService == "" || req.ToService == "") {
