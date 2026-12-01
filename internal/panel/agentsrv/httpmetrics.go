@@ -515,10 +515,27 @@ func (m *metricsAgg) EdgeLoad(now time.Time, maxAge time.Duration) (map[[2]strin
 	}
 	acc := map[[2]string]*combined{}
 	haveFresh := false
-	for _, nl := range m.edgeLatency {
-		if now.Sub(nl.at) > maxAge {
-			continue
+	// Deterministic merge order: prefer nodes reporting canonical defaultLatencyBoundsMS, then sort
+	// by node ID so mixed-version bucket boundaries never flip-flop across autoscaler ticks.
+	nodes := make([]string, 0, len(m.edgeLatency))
+	for node, nl := range m.edgeLatency {
+		if now.Sub(nl.at) <= maxAge {
+			nodes = append(nodes, node)
 		}
+	}
+	slices.SortFunc(nodes, func(a, b string) int {
+		aDef := slices.Equal(m.edgeLatency[a].bounds, defaultLatencyBoundsMS)
+		bDef := slices.Equal(m.edgeLatency[b].bounds, defaultLatencyBoundsMS)
+		if aDef != bDef {
+			if aDef {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	for _, node := range nodes {
+		nl := m.edgeLatency[node]
 		haveFresh = true
 		for k, s := range nl.services {
 			c := acc[k]

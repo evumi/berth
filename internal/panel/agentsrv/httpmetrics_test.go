@@ -298,11 +298,47 @@ func TestEdgeLatencyValidationMergeAndEviction(t *testing.T) {
 		t.Fatalf("svc_ok AvgInFlight = %v, want 6.0 (4.0+2.0)", okLoad.AvgInFlight)
 	}
 	// If mismatched nod2's 1000x 5000ms bucket had been merged into nod1's 1000ms bucket, P95 would be ~1000ms instead of <=200ms!
-	if !okLoad.HaveP95 || okLoad.P95LatencyMS > 250 {
-		t.Fatalf("mismatched bounds corrupted P95: %+v", okLoad)
+	// Deterministic node ordering ensures nod1 always wins over nod2 across repeated calls.
+	for i := 0; i < 20; i++ {
+		got, ok := m.EdgeLoad(base.Add(5*time.Second), 2*time.Minute)
+		if !ok {
+			t.Fatal("expected haveEdge=true")
+		}
+		el := got[[2]string{"svc_ok", "env1"}]
+		if !el.HaveP95 || el.P95LatencyMS > 250 || el.SampleCount != 10 {
+			t.Fatalf("iter %d: mismatched bounds corrupted P95: %+v", i, el)
+		}
+	}
+
+	// Canonical default bounds take precedence over a mismatched node even if that node sorts earlier.
+	m.addEdgeLatency("nod0_custom", base, &agentpb.EdgeStatus{
+		MetricsAtUnix:         base.Unix(),
+		LatencyBucketBoundsMs: []int32{10, 500, 5000},
+		ServiceMetrics: []*agentpb.EdgeServiceLatency{
+			{ServiceId: "svc_canon", EnvironmentId: "env1", LatencyBuckets: []uint64{0, 0, 1000}, SampleCount: 1000, AvgInFlight: 1.0},
+		},
+	})
+	defBuckets := make([]uint64, len(defaultLatencyBoundsMS))
+	defBuckets[4] = 20 // 15ms bucket
+	m.addEdgeLatency("nod9_default", base, &agentpb.EdgeStatus{
+		MetricsAtUnix:         base.Unix(),
+		LatencyBucketBoundsMs: defaultLatencyBoundsMS,
+		ServiceMetrics: []*agentpb.EdgeServiceLatency{
+			{ServiceId: "svc_canon", EnvironmentId: "env1", LatencyBuckets: defBuckets, SampleCount: 20, AvgInFlight: 3.0},
+		},
+	})
+	canonLoad, ok := m.EdgeLoad(base.Add(5*time.Second), 2*time.Minute)
+	if !ok {
+		t.Fatal("expected haveEdge=true")
+	}
+	canon := canonLoad[[2]string{"svc_canon", "env1"}]
+	if !canon.HaveP95 || canon.P95LatencyMS > 20 || canon.SampleCount != 20 || canon.AvgInFlight != 4.0 {
+		t.Fatalf("canonical bounds did not win over mismatched earlier node: %+v", canon)
 	}
 
 	// 4. dropHTTP evicts dropped node; flushHTTP evicts expired nodes.
+	m.dropHTTP("nod0_custom")
+	m.dropHTTP("nod9_default")
 	m.dropHTTP("nod2")
 	if _, exists := m.edgeLatency["nod2"]; exists {
 		t.Fatal("dropHTTP did not evict nod2 from edgeLatency")
