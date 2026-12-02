@@ -1,4 +1,7 @@
-# Keep tested intermediates on one runner: no Actions artifact storage or build caches.
+# Keep tested release intermediates on one runner: no Actions artifact storage or build caches.
+# Full Go `-race` tests run in parallel across 3 balanced shards; untagged `main` pushes run full
+# validation in parallel without multi-arch cross-compilation/packaging, while `v*` tag pushes
+# execute the complete atomic build, signing, GitHub Release, R2 mirror, and npm publish pipeline.
 ---
 name: Validate and release
 permissions:
@@ -11,8 +14,8 @@ env:
   CGO_ENABLED: '0'
   PNPM_VERSION: '10'
   NODE_VERSION: '24'
-  RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0-ci'
-    }}"
+  BUN_VERSION: '1.4.3'
+  RELEASE_TAG: "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.0.0-ci' }}"
 jobs:
   # A commit pushed to main together with its v* tag would otherwise be validated twice: once
   # by the branch run, once by the tag run that also publishes. The branch run steps aside when
@@ -33,26 +36,41 @@ jobs:
       env:
         SHA: "${{ github.sha }}"
       run: python3 -B scripts/ci/release-tag-for-commit.py
-  validate-and-release:
+
+  plan-go-shards:
+    name: Plan Go test shards
     needs: branch-push-gate
     # !cancelled(): run when the gate was skipped (tag push, manual run) or failed (validate
     # rather than silently skip).
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' }}"
-    # Four vCPUs: on the two-vCPU size the race tests take 21 minutes (7.5 on the previous
-    # runners) and tests that wait on the clock start to lose.
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      matrix: "${{ steps.plan.outputs.matrix }}"
+    steps:
+    - uses: actions/checkout@v5
+      with:
+        fetch-depth: 1
+    - name: Partition all Go packages into 3 balanced shards
+      id: plan
+      run: python3 -B scripts/ci/select_go_packages.py --all --shards 3 --github-output "$GITHUB_OUTPUT"
+
+  go-tests:
+    name: Go race tests (${{ matrix.shard }}/${{ matrix.total }})
+    needs: [branch-push-gate, plan-go-shards]
+    if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' && needs.plan-go-shards.result == 'success' }}"
+    # Four vCPUs per shard: splits the ~9.5m full race suite into 3 balanced ~3.8m shards.
     runs-on: sengi-basic-4-ubuntu-2404
-    timeout-minutes: 45
-    concurrency:
-      group: berth-r2-publish
-      cancel-in-progress: false
-    permissions:
-      contents: write
-      packages: write
+    timeout-minutes: 30
     services:
       valkey:
         image: valkey/valkey:9.0.6-alpine
         ports:
         - 127.0.0.1:6379:6379
+    strategy:
+      fail-fast: false
+      matrix:
+        include: "${{ fromJSON(needs.plan-go-shards.outputs.matrix) }}"
     steps:
     - uses: actions/checkout@v5
     - name: Use umask 022
@@ -68,8 +86,52 @@ jobs:
         test "$(umask)" = 0022
         test "$(stat -c %a Makefile)" = 644
     - uses: oven-sh/setup-bun@v2
+      if: matrix.needs_bun
       with:
-        bun-version: 1.4.3
+        bun-version: "${{ env.BUN_VERSION }}"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Enable Valkey AOF for durability tests
+      if: matrix.needs_valkey
+      env:
+        VALKEY_CONTAINER: "${{ job.services.valkey.id }}"
+      run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes appendfsync always
+    - name: Go race tests and full vet checks (shard ${{ matrix.shard }}/${{ matrix.total }})
+      env:
+        CGO_ENABLED: '1'
+        BERTH_TEST_VALKEY: "${{ matrix.needs_valkey && '127.0.0.1:6379' || '' }}"
+        BERTH_TEST_BUN: "${{ matrix.needs_bun && '1' || '' }}"
+        GO_PKGS: "${{ matrix.pkgs }}"
+      run: |
+        set -eu
+        read -r -a pkgs <<< "$GO_PKGS"
+        echo "Running ${#pkgs[@]} package(s) (est. weight ${{ matrix.weight }}s)"
+        go test -race -vet=all -count=1 "${pkgs[@]}"
+
+  # Full non-Go validation on untagged main pushes: runs in parallel with go-tests and skips
+  # the ~4m 16-binary cross-compilation & release packaging that untagged pushes never publish.
+  validate-main:
+    name: Validate main (web, SDKs, CLI, smoke build)
+    needs: branch-push-gate
+    if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' && github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') }}"
+    runs-on: sengi-basic-4-ubuntu-2404
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v5
+    - name: Use umask 022
+      run: |
+        echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
+        echo "BASH_ENV=$RUNNER_TEMP/umask.sh" >> "$GITHUB_ENV"
+        chmod -R u+rwX,go+rX,go-w .
+    - name: Check the umask
+      run: |
+        test "$(umask)" = 0022
+        test "$(stat -c %a Makefile)" = 644
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: "${{ env.BUN_VERSION }}"
     - uses: pnpm/action-setup@v4
       with:
         version: "${{ env.PNPM_VERSION }}"
@@ -80,11 +142,100 @@ jobs:
       with:
         go-version-file: go.mod
         cache: false
-    - name: Enable Valkey AOF for durability tests
+    - name: Test JS SDKs and Worker router
+      run: |
+        set -eu
+        for sdk in sdk/js sdk/js-berth; do
+          (
+            cd "$sdk"
+            pnpm install --frozen-lockfile
+            pnpm typecheck
+            pnpm test
+            if [ "$sdk" = "sdk/js-berth" ]; then pnpm test:bun; fi
+          )
+        done
+        bun test internal/workerbundle/runtime/router.test.ts
+    - name: Test and generate the docs data
       env:
-        VALKEY_CONTAINER: "${{ job.services.valkey.id }}"
-      run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes
-        appendfsync always
+        CGO_ENABLED: '1'
+      run: |
+        set -eu
+        (cd docsgen && go test -race -vet=all -count=1 ./...)
+        make docs-data
+    - name: Install, check, test and build the web UI
+      working-directory: web
+      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build
+    - name: Embed the validated web UI
+      run: |
+        mkdir -p internal/panel/webui/dist
+        cp -a web/dist/client/. internal/panel/webui/dist/
+    - name: Go SDK tests
+      env:
+        CGO_ENABLED: '1'
+      run: |
+        set -eu
+        for sdk in sdk/go sdk/go/berth; do
+          (cd "$sdk" && go test -race -vet=all -count=1 ./...)
+        done
+    - name: CLI race tests and full vet checks
+      working-directory: cli
+      env:
+        CGO_ENABLED: '1'
+      run: go test -race -vet=all -count=1 ./...
+    - name: Test CI scripts and public release publication
+      run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py'
+    - name: Native linux/amd64 compile smoke check
+      env:
+        VERSION: "${{ env.RELEASE_TAG }}"
+      run: |
+        set -eu
+        mkdir -p "$RUNNER_TEMP/smoke"
+        for cmd in berth-panel berth-agent berth-waf berth-moe berth-otel; do
+          tags=""; [ "$cmd" = berth-waf ] && tags="-tags no_fs_access"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath $tags \
+            -ldflags "-s -w -X main.version=${VERSION}" \
+            -o "$RUNNER_TEMP/smoke/${cmd}" "./cmd/${cmd}"
+        done
+        (cd cli && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+          -ldflags "-s -w -X main.version=${VERSION}" \
+          -o "$RUNNER_TEMP/smoke/berth" ./cmd/berth)
+
+  validate-and-release:
+    needs: [branch-push-gate, go-tests]
+    # Runs only after all 3 full Go race shards succeed, for v* release tags and manual dispatches.
+    if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' && needs.go-tests.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}"
+    runs-on: sengi-basic-4-ubuntu-2404
+    timeout-minutes: 45
+    concurrency:
+      group: berth-r2-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+    - uses: actions/checkout@v5
+    - name: Use umask 022
+      run: |
+        echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
+        echo "BASH_ENV=$RUNNER_TEMP/umask.sh" >> "$GITHUB_ENV"
+        chmod -R u+rwX,go+rX,go-w .
+    - name: Check the umask
+      run: |
+        test "$(umask)" = 0022
+        test "$(stat -c %a Makefile)" = 644
+    - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: "${{ env.BUN_VERSION }}"
+    - uses: pnpm/action-setup@v4
+      with:
+        version: "${{ env.PNPM_VERSION }}"
+    - uses: actions/setup-node@v5
+      with:
+        node-version: "${{ env.NODE_VERSION }}"
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: go.mod
+        cache: false
     - name: Test and pack the versioned SDKs once
       env:
         TAG: "${{ env.RELEASE_TAG }}"
@@ -106,22 +257,20 @@ jobs:
         done
         bun test internal/workerbundle/runtime/router.test.ts
     # The web build embeds /docs data, the Markdown twins and llms.txt (web/public, generated).
-    - name: Generate the docs data
-      run: make docs-data
+    - name: Test and generate the docs data
+      env:
+        CGO_ENABLED: '1'
+      run: |
+        set -eu
+        (cd docsgen && go test -race -vet=all -count=1 ./...)
+        make docs-data
     - name: Install, check, test and build the web UI once
       working-directory: web
-      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile
-        && pnpm typecheck && pnpm test && pnpm build
+      run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile && pnpm typecheck && pnpm test && pnpm build
     - name: Embed the validated web UI
       run: |-
         mkdir -p internal/panel/webui/dist
         cp -a web/dist/client/. internal/panel/webui/dist/
-    - name: Go race tests and full vet checks
-      env:
-        CGO_ENABLED: '1'
-        BERTH_TEST_VALKEY: 127.0.0.1:6379
-        BERTH_TEST_BUN: '1'
-      run: go test -race -vet=all -count=1 ./...
     - name: Go SDK tests
       run: |
         set -eu

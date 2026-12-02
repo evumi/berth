@@ -3,22 +3,70 @@ name: Podman engine checks
 # The Podman host contracts (docs/CONTAINER-ENGINE-PLAN.md): the docker-tagged suites that
 # differ between the engines, run against the Podman release pinned below. The isolation
 # suites also run on Docker nodes, so an assertion added for one engine holds on both.
+# Gated via `.github/workflows/ci-scope.yml` so unrelated `internal/agent/*` edits skip
+# DinD suites, and `isolation` vs `engine` sub-suites only run when their surfaces change.
 
 on:
   pull_request:
     paths:
-      - 'internal/agent/**'
+      - 'internal/agent/engine/**'
+      - 'internal/agent/docker/**'
+      - 'internal/agent/eastwest/**'
+      - 'internal/agent/netfwd/**'
+      - 'internal/agent/netguard/**'
+      - 'internal/agent/vip/**'
+      - 'internal/agent/vipdns/**'
+      - 'internal/agent/handover/**'
+      - 'internal/agent/dataplane/**'
+      - 'internal/agent/atomicfile/**'
+      - 'internal/agent/health/**'
+      - 'internal/agent/redact/**'
+      - 'internal/agent/dockerconf/**'
+      - 'internal/agent/traefik/**'
+      - 'internal/agent/build/**'
+      - 'internal/gitsrc/**'
+      - 'internal/workerbundle/**'
+      - 'internal/agent/agent.go'
+      - 'internal/agent/config.go'
+      - 'internal/agent/cleanup.go'
+      - 'internal/agent/deploylog.go'
+      - 'internal/agent/dialdeny.go'
+      - 'internal/agent/dispatch.go'
+      - 'internal/agent/e2e_docker_test.go'
+      - 'internal/agent/exec.go'
+      - 'internal/agent/exec_docker_test.go'
+      - 'internal/agent/exec_test.go'
+      - 'internal/agent/ingress.go'
+      - 'internal/agent/ingress_docker_test.go'
+      - 'internal/agent/ingress_test.go'
+      - 'internal/agent/traefiktrust.go'
+      - 'internal/agent/trustedproxies.go'
+      - 'tools/fwdbench/lab/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/podman.yml'
+      - '.github/workflows/ci-scope.yml'
       - '.github/podman-node/**'
+      - 'scripts/ci/ci_scope.py'
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optional PR number to test Podman scope gating against
+        required: false
+        type: string
+        default: ''
+      force_full:
+        description: Force all Podman isolation and engine suites
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: podman-${{ github.ref }}
+  group: podman-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -32,8 +80,16 @@ env:
   PODMAN_NODE_IMAGE: berth-ci/podman-node:local
 
 jobs:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      force_full: ${{ inputs.force_full || false }}
+
   isolation:
     name: isolation suites (${{ matrix.engine }} nodes)
+    needs: scope
+    if: needs.scope.outputs.run_podman_isolation == 'true'
     runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     strategy:
@@ -70,6 +126,8 @@ jobs:
 
   engine:
     name: engine suites (podman)
+    needs: scope
+    if: needs.scope.outputs.run_podman_engine == 'true'
     runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     steps:
@@ -78,13 +136,23 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build the test binaries
+      - name: Build required test binaries
+        env:
+          RUN_RUNTIME: ${{ needs.scope.outputs.run_podman_runtime }}
+          RUN_INGRESS: ${{ needs.scope.outputs.run_podman_ingress }}
+          RUN_BUILD: ${{ needs.scope.outputs.run_podman_build }}
         run: |
+          set -eu
           mkdir -p "$RUNNER_TEMP/bin"
-          for pkg in docker build; do
-            CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/$pkg.test" "./internal/agent/$pkg"
-          done
-          CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/agent.test" ./internal/agent
+          if [ "$RUN_RUNTIME" = "true" ]; then
+            CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/docker.test" ./internal/agent/docker
+          fi
+          if [ "$RUN_RUNTIME" = "true" ] || [ "$RUN_INGRESS" = "true" ]; then
+            CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/agent.test" ./internal/agent
+          fi
+          if [ "$RUN_BUILD" = "true" ]; then
+            CGO_ENABLED=0 go test -c -tags docker -o "$RUNNER_TEMP/bin/build.test" ./internal/agent/build
+          fi
       - name: Build the Podman node image
         run: docker build -q -t "$PODMAN_NODE_IMAGE" --build-arg PODMAN_IMAGE="$PODMAN_IMAGE" -f .github/podman-node/Containerfile .github/podman-node
       - name: Start a rootful Podman node
@@ -116,6 +184,7 @@ jobs:
           docker logs berth-podman
           exit 1
       - name: Runtime, logs, events and exec
+        if: needs.scope.outputs.run_podman_runtime == 'true'
         run: |
           set -o pipefail
           {
@@ -130,6 +199,7 @@ jobs:
             exit 1
           fi
       - name: Traefik on the host network (ingress)
+        if: needs.scope.outputs.run_podman_ingress == 'true'
         run: |
           set -o pipefail
           # The suite's own client reads DOCKER_HOST; the agent code under test follows
@@ -143,6 +213,7 @@ jobs:
             exit 1
           fi
       - name: Dockerfile build with a secret (buildkitd under Podman)
+        if: needs.scope.outputs.run_podman_build == 'true'
         run: |
           set -o pipefail
           docker exec -e BERTH_CONTAINER_ENGINE=podman -w "$GITHUB_WORKSPACE/internal/agent/build" berth-podman \
@@ -157,3 +228,24 @@ jobs:
           docker logs berth-podman 2>&1 | tail -200
           docker exec berth-podman podman info --format 'cgroups {{.Host.CgroupsVersion}} manager {{.Host.CgroupManager}} controllers {{.Host.CgroupControllers}}' || true
           docker exec berth-podman nft list ruleset || true
+
+  podman-summary:
+    name: Podman checks
+    needs: [scope, isolation, engine]
+    if: always()
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Verify executed Podman checks passed
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS_JSON"])
+          bad = [(k, v.get("result")) for k, v in sorted(needs.items()) if v.get("result") not in ("success", "skipped")]
+          for k, v in sorted(needs.items()):
+              print(f"  {k:12s}: {v.get('result')}")
+          if bad:
+              sys.exit(1)
+          PY

@@ -1,25 +1,78 @@
 name: Web browser tests
 
-# Run the browser suite manually when needed; pull requests do not launch it automatically.
-# Three shards cut the wait to about a third; no caches, since Blacksmith bills cache storage.
+# Incremental Playwright mock browser suite driven by static dependency & route selection
+# (`scripts/ci/select_web_e2e.py`). Scales from 1 to 3 shards dynamically based on matched
+# spec count; set repo variable `WEB_E2E_SCOPE_MODE` to `shadow` or `full` to override.
+#
+# On PRs, `scope` always runs and logs the selected spec plan to Job Summary. Executing
+# Playwright on PRs is opt-in via repo variable `ENABLE_WEB_E2E_PR=true` while pre-existing
+# drifted mock specs on `main` (`alerts-uptime`, `cli-authorize`, `fixes`) are repaired;
+# manual `workflow_dispatch` runs always execute Playwright.
+
 on:
+  pull_request:
+    paths:
+      - 'web/**'
+      - 'sdk/js-berth/src/**'
+      - 'sdk/js-berth/package.json'
+      - 'docsgen/**'
+      - 'internal/panel/notify/widget.html'
+      - '.github/workflows/web-e2e.yml'
+      - '.github/workflows/ci-scope.yml'
+      - 'scripts/ci/select_web_e2e.py'
+      - 'scripts/ci/ci_scope.py'
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optional PR number to dry-run web E2E spec selection against
+        required: false
+        type: string
+        default: ''
+      scope_mode:
+        description: Selection mode override
+        required: false
+        type: choice
+        default: enforce
+        options:
+          - enforce
+          - shadow
+          - full
+      force_full:
+        description: Force all 64 specs across 3 shards
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: web-e2e-${{ github.ref }}
+  group: web-e2e-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      force_full: ${{ inputs.force_full || false }}
+      web_e2e_mode: ${{ inputs.scope_mode || vars.WEB_E2E_SCOPE_MODE || 'enforce' }}
+
   playwright:
-    runs-on: sengi-basic-2-ubuntu-2404
-    timeout-minutes: 20
+    name: playwright (${{ matrix.shard }}/${{ needs.scope.outputs.web_e2e_shard_total }})
+    needs: scope
+    if: >-
+      needs.scope.outputs.run_web_e2e == 'true' &&
+      needs.scope.outputs.web_e2e_shards != '[]' &&
+      (github.event_name == 'workflow_dispatch' || vars.ENABLE_WEB_E2E_PR == 'true')
+    # Four vCPUs: 4 Playwright workers saturate 2-vCPU runners and hit 20m timeouts on full shards.
+    runs-on: sengi-basic-4-ubuntu-2404
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: ${{ fromJSON(needs.scope.outputs.web_e2e_shards) }}
     steps:
       - uses: actions/checkout@v5
       - uses: pnpm/action-setup@v4
@@ -30,10 +83,6 @@ jobs:
           node-version: '24'
       - name: Install dependencies
         run: pnpm --dir sdk/js-berth install --frozen-lockfile && pnpm --dir web install --frozen-lockfile
-      - name: Typecheck
-        if: matrix.shard == 1
-        working-directory: web
-        run: pnpm typecheck
       - name: Install Chromium
         working-directory: web
         run: pnpm exec playwright install --with-deps chromium
@@ -41,10 +90,44 @@ jobs:
         working-directory: web
         env:
           E2E_THEMES: light
-        run: pnpm screenshots --workers=4 --shard=${{ matrix.shard }}/3
+          WEB_E2E_FULL: ${{ needs.scope.outputs.web_e2e_full }}
+          WEB_E2E_SPECS: ${{ needs.scope.outputs.web_e2e_specs }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ needs.scope.outputs.web_e2e_shard_total }}
+        run: |
+          set -eu
+          if [ "$WEB_E2E_FULL" = "true" ]; then
+            echo "Running full browser suite (shard ${SHARD_INDEX}/${SHARD_TOTAL})"
+            pnpm screenshots --workers=4 --shard="${SHARD_INDEX}/${SHARD_TOTAL}"
+          else
+            read -r -a specs <<< "$WEB_E2E_SPECS"
+            echo "Running ${#specs[@]} selected spec(s) (shard ${SHARD_INDEX}/${SHARD_TOTAL}): ${specs[*]}"
+            pnpm exec playwright test --workers=4 --shard="${SHARD_INDEX}/${SHARD_TOTAL}" "${specs[@]}"
+          fi
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: browser-failures-${{ matrix.shard }}
           path: web/test-results/
           retention-days: 7
+
+  web-e2e-summary:
+    name: Web E2E
+    needs: [scope, playwright]
+    if: always()
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Verify executed Web E2E shards passed
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS_JSON"])
+          bad = [(k, v.get("result")) for k, v in sorted(needs.items()) if v.get("result") not in ("success", "skipped")]
+          for k, v in sorted(needs.items()):
+              print(f"  {k:12s}: {v.get('result')}")
+          if bad:
+              sys.exit(1)
+          PY

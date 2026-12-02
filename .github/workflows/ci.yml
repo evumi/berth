@@ -1,0 +1,290 @@
+name: PR CI
+
+# Incremental pull-request validation driven by `.github/workflows/ci-scope.yml`.
+# Runs only the affected Go packages (dynamically sharded by weight), Web checks,
+# CLI, SDKs, docsgen, and CI script tests. Add the `ci:full` label to force a
+# full run on any PR; `push: main` and `v*` tags always run full validation in
+# `.github/workflows/release.yml`.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optional PR number to dry-run incremental selection against
+        required: false
+        type: string
+        default: ''
+      force_full:
+        description: Force full validation across all lanes
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: auto
+  PNPM_VERSION: '10'
+  NODE_VERSION: '24'
+  BUN_VERSION: '1.4.3'
+
+jobs:
+  scope:
+    if: github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:full'
+    uses: ./.github/workflows/ci-scope.yml
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      force_full: ${{ inputs.force_full || false }}
+
+  go:
+    name: Go (${{ matrix.shard }}/${{ matrix.total }})
+    needs: scope
+    if: needs.scope.outputs.run_go == 'true' && needs.scope.outputs.go_matrix != '[]'
+    runs-on: sengi-basic-4-ubuntu-2404
+    timeout-minutes: 30
+    services:
+      valkey:
+        image: valkey/valkey:9.0.6-alpine
+        ports:
+          - 127.0.0.1:6379:6379
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.scope.outputs.go_matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Use umask 022
+        # Sengi runners start jobs with umask 077; restore standard 022/0644/0755 modes.
+        run: |
+          echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/umask.sh" >> "$GITHUB_ENV"
+          chmod -R u+rwX,go+rX,go-w .
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.needs_bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - name: Enable Valkey AOF for durability tests
+        if: matrix.needs_valkey
+        env:
+          VALKEY_CONTAINER: ${{ job.services.valkey.id }}
+        run: docker exec "$VALKEY_CONTAINER" valkey-cli -e CONFIG SET appendonly yes appendfsync always
+      - name: Go race tests and vet (shard ${{ matrix.shard }}/${{ matrix.total }}, ${{ matrix.count }} pkgs)
+        env:
+          CGO_ENABLED: '1'
+          BERTH_TEST_VALKEY: ${{ matrix.needs_valkey && '127.0.0.1:6379' || '' }}
+          BERTH_TEST_BUN: ${{ matrix.needs_bun && '1' || '' }}
+          GO_PKGS: ${{ matrix.pkgs }}
+        run: |
+          set -eu
+          read -r -a pkgs <<< "$GO_PKGS"
+          echo "Running ${#pkgs[@]} package(s) (est. weight ${{ matrix.weight }}s)"
+          go test -race -vet=all -count=1 "${pkgs[@]}"
+      - name: Compile affected binaries
+        if: matrix.shard == 1 && needs.scope.outputs.go_cmds != ''
+        env:
+          GO_CMDS: ${{ needs.scope.outputs.go_cmds }}
+        run: |
+          set -eu
+          read -r -a cmds <<< "$GO_CMDS"
+          mkdir -p "$RUNNER_TEMP/bin"
+          for cmd in "${cmds[@]}"; do
+            name=$(basename "$cmd")
+            tags=""
+            if [ "$name" = berth-waf ]; then tags="-tags no_fs_access"; fi
+            echo "Building ./$cmd ($tags)"
+            CGO_ENABLED=0 go build $tags -o "$RUNNER_TEMP/bin/$name" "./$cmd"
+          done
+
+  web:
+    name: Web (typecheck, vitest, build)
+    needs: scope
+    if: needs.scope.outputs.run_web == 'true'
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Fetch merge commit + base parent so `vitest run --changed HEAD^1` can diff cleanly.
+          fetch-depth: 2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Generate docs data
+        run: make docs-data
+      - name: Install dependencies
+        working-directory: web
+        run: pnpm --dir ../sdk/js-berth install --frozen-lockfile && pnpm install --frozen-lockfile
+      - name: Typecheck
+        working-directory: web
+        run: pnpm typecheck
+      - name: Unit tests
+        working-directory: web
+        env:
+          WEB_FULL_UNIT: ${{ needs.scope.outputs.web_full_unit }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ "$WEB_FULL_UNIT" = "true" ] || [ "$EVENT_NAME" != "pull_request" ] || ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "Running full web unit tests"
+            pnpm exec vitest run
+          else
+            echo "Running incremental web unit tests against HEAD^1"
+            pnpm exec vitest run --changed HEAD^1 --passWithNoTests
+          fi
+          node --test scripts/pack-assets.test.mjs
+      - name: Build production web bundle
+        working-directory: web
+        run: pnpm build
+
+  cli:
+    name: CLI (race, vet, build)
+    needs: scope
+    if: needs.scope.outputs.run_cli == 'true'
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Use umask 022
+        run: |
+          echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/umask.sh" >> "$GITHUB_ENV"
+          chmod -R u+rwX,go+rX,go-w .
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: CLI race tests, vet and build
+        working-directory: cli
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -eu
+          go test -race -vet=all -count=1 ./...
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/berth" ./cmd/berth
+
+  go-sdk:
+    name: Go SDKs
+    needs: scope
+    if: needs.scope.outputs.run_go_sdk == 'true'
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Go SDK race tests and vet
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -eu
+          for sdk in sdk/go sdk/go/berth; do
+            (cd "$sdk" && go test -race -vet=all -count=1 ./...)
+          done
+
+  js-sdk:
+    name: JS SDKs & Worker router
+    needs: scope
+    if: needs.scope.outputs.run_js_sdk == 'true'
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Test JS SDKs and Worker router
+        run: |
+          set -eu
+          for sdk in sdk/js sdk/js-berth; do
+            (
+              cd "$sdk"
+              pnpm install --frozen-lockfile
+              pnpm typecheck
+              pnpm test
+              if [ "$sdk" = "sdk/js-berth" ]; then pnpm test:bun; fi
+            )
+          done
+          bun test internal/workerbundle/runtime/router.test.ts
+
+  docsgen:
+    name: Docs generator
+    needs: scope
+    if: needs.scope.outputs.run_docsgen == 'true'
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test and run docsgen
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -eu
+          (cd docsgen && go test -race -vet=all -count=1 ./...)
+          make docs-data
+
+  ci-scripts:
+    name: CI script unit tests
+    needs: scope
+    if: needs.scope.outputs.run_ci_scripts == 'true'
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run Python CI unit tests
+        run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py' -v
+
+  ci-summary:
+    name: PR CI
+    needs: [scope, go, web, cli, go-sdk, js-sdk, docsgen, ci-scripts]
+    if: always() && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:full')
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Verify all executed CI lanes passed
+        env:
+          RESULTS_JSON: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["RESULTS_JSON"])
+          bad = []
+          for name, info in sorted(needs.items()):
+              result = info.get("result", "")
+              print(f"  {name:14s}: {result}")
+              if result not in ("success", "skipped"):
+                  bad.append((name, result))
+          if bad:
+              print("Failed or cancelled lanes:", bad, file=sys.stderr)
+              sys.exit(1)
+          PY

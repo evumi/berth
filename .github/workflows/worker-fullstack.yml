@@ -1,35 +1,73 @@
 name: Worker fullstack checks
 
+# Module-gated Worker runtime & TanStack Start fixture checks.
+# Triggers only on Worker/BuildKit paths (~13% of PRs instead of ~85%).
+# The nested BuildKit step is known red on Sengi runners (no outbound network for
+# `bun install` inside nested build containers), so PR runs skip it unless
+# `vars.ENABLE_WORKER_BUILDKIT_CI == 'true'` or explicitly triggered via workflow_dispatch.
+
 on:
   pull_request:
     paths:
-      - 'internal/**'
-      - 'cmd/**'
-      - 'proto/**'
+      - 'internal/workerbundle/**'
+      - 'internal/berthjson/**'
+      - 'internal/agent/build/**'
+      - 'internal/panel/workers/**'
+      - 'internal/panel/resources/**'
+      - 'internal/panel/templates/**'
       - 'sdk/js-berth/**'
       - 'go.mod'
       - 'go.sum'
       - '.github/workflows/worker-fullstack.yml'
+      - '.github/workflows/ci-scope.yml'
+      - 'scripts/ci/ci_scope.py'
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Optional PR number to test Worker scope gating against
+        required: false
+        type: string
+        default: ''
+      force_full:
+        description: Force Worker checks regardless of PR file scope
+        required: false
+        type: boolean
+        default: false
+      run_buildkit:
+        description: Also run the nested BuildKit Docker test (requires outbound network inside buildkitd)
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: worker-fullstack-${{ github.ref }}
+  group: worker-fullstack-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+    with:
+      pr_number: ${{ inputs.pr_number || '' }}
+      force_full: ${{ inputs.force_full || false }}
+
   worker:
-    # Known red on this runner (2026-11-26): the last step's BuildKit build hangs in
-    # `bun install`, which gets no outbound network from the nested build container. Every
-    # other step passes. GitHub-hosted runners refuse the job (billing), Blacksmith is paid.
+    needs: scope
+    if: needs.scope.outputs.run_worker_fullstack == 'true'
     runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: auto
     steps:
       - uses: actions/checkout@v5
+      - name: Use umask 022
+        run: |
+          echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
+          echo "BASH_ENV=$RUNNER_TEMP/umask.sh" >> "$GITHUB_ENV"
+          chmod -R u+rwX,go+rX,go-w .
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -37,15 +75,18 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.3'
-      - name: Test platform and Worker runtime
+      - name: Test Worker platform packages and Bun runtime
+        # Broader panel packages (`api`, `store/sqlite`, `deploy`) run with `-race` in `ci.yml`.
         run: |
-          go test ./internal/berthjson ./internal/workerbundle ./internal/agent/build ./internal/panel/api ./internal/panel/store/sqlite ./internal/panel/deploy/... ./internal/panel/resources ./internal/panel/templates ./internal/panel/workers
+          go test -count=1 ./internal/berthjson ./internal/workerbundle ./internal/agent/build ./internal/panel/workers ./internal/panel/resources ./internal/panel/templates
           bun test internal/workerbundle/runtime
       - name: Build and serve actual TanStack Start fixture
         run: BERTH_TEST_BUN="$(command -v bun)" go test ./internal/agent/build -run TestGitAppTanStackBun -count=1 -v
       - name: Verify Docker is available
+        if: (github.event_name == 'workflow_dispatch' && inputs.run_buildkit) || vars.ENABLE_WORKER_BUILDKIT_CI == 'true'
         run: docker info
       - name: Verify BuildKit image, assets and secret isolation
+        if: (github.event_name == 'workflow_dispatch' && inputs.run_buildkit) || vars.ENABLE_WORKER_BUILDKIT_CI == 'true'
         # Longer than the test's own 10-minute build deadline, so a slow build fails with its
         # BuildKit log instead of go test's timeout dump.
         run: go test -tags docker ./internal/agent/build -run '^TestGitAppTanStackBuildKit$' -count=1 -v -timeout 20m

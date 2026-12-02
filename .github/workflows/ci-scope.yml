@@ -1,0 +1,153 @@
+name: CI Scope Gate
+
+# Reusable multi-dimensional scope classifier for PRs, pushes, and manual dry-runs.
+# Computes affected Go packages (with weighted sharding), independent module lanes,
+# Podman/Worker subsystem gates, and static web E2E spec selection.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Optional PR number override (for workflow_dispatch dry-runs)
+        required: false
+        type: string
+        default: ''
+      force_full:
+        description: Force full validation across all lanes
+        required: false
+        type: boolean
+        default: false
+      web_e2e_mode:
+        description: Web E2E selection mode (enforce, shadow, or full)
+        required: false
+        type: string
+        default: ''
+    outputs:
+      force_full:
+        value: ${{ jobs.scope.outputs.force_full }}
+      docs_only:
+        value: ${{ jobs.scope.outputs.docs_only }}
+      changed_count:
+        value: ${{ jobs.scope.outputs.changed_count }}
+      run_go:
+        value: ${{ jobs.scope.outputs.run_go }}
+      go_full:
+        value: ${{ jobs.scope.outputs.go_full }}
+      go_matrix:
+        value: ${{ jobs.scope.outputs.go_matrix }}
+      go_cmds:
+        value: ${{ jobs.scope.outputs.go_cmds }}
+      run_cli:
+        value: ${{ jobs.scope.outputs.run_cli }}
+      run_docsgen:
+        value: ${{ jobs.scope.outputs.run_docsgen }}
+      run_go_sdk:
+        value: ${{ jobs.scope.outputs.run_go_sdk }}
+      run_js_sdk:
+        value: ${{ jobs.scope.outputs.run_js_sdk }}
+      run_web:
+        value: ${{ jobs.scope.outputs.run_web }}
+      web_full_unit:
+        value: ${{ jobs.scope.outputs.web_full_unit }}
+      run_ci_scripts:
+        value: ${{ jobs.scope.outputs.run_ci_scripts }}
+      run_podman_isolation:
+        value: ${{ jobs.scope.outputs.run_podman_isolation }}
+      run_podman_runtime:
+        value: ${{ jobs.scope.outputs.run_podman_runtime }}
+      run_podman_ingress:
+        value: ${{ jobs.scope.outputs.run_podman_ingress }}
+      run_podman_build:
+        value: ${{ jobs.scope.outputs.run_podman_build }}
+      run_podman_engine:
+        value: ${{ jobs.scope.outputs.run_podman_engine }}
+      run_worker_fullstack:
+        value: ${{ jobs.scope.outputs.run_worker_fullstack }}
+      run_web_e2e:
+        value: ${{ jobs.scope.outputs.run_web_e2e }}
+      web_e2e_mode:
+        value: ${{ jobs.scope.outputs.web_e2e_mode }}
+      web_e2e_full:
+        value: ${{ jobs.scope.outputs.web_e2e_full }}
+      web_e2e_shards:
+        value: ${{ jobs.scope.outputs.web_e2e_shards }}
+      web_e2e_shard_total:
+        value: ${{ jobs.scope.outputs.web_e2e_shard_total }}
+      web_e2e_specs:
+        value: ${{ jobs.scope.outputs.web_e2e_specs }}
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to simulate scope selection against
+        required: false
+        type: string
+        default: ''
+      force_full:
+        description: Force full validation
+        required: false
+        type: boolean
+        default: false
+      web_e2e_mode:
+        description: Web E2E selection mode
+        required: false
+        type: choice
+        default: enforce
+        options:
+          - enforce
+          - shadow
+          - full
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  scope:
+    name: Compute CI scope
+    runs-on: sengi-basic-2-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      force_full: ${{ steps.classify.outputs.force_full }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      changed_count: ${{ steps.classify.outputs.changed_count }}
+      run_go: ${{ steps.classify.outputs.run_go }}
+      go_full: ${{ steps.classify.outputs.go_full }}
+      go_matrix: ${{ steps.classify.outputs.go_matrix }}
+      go_cmds: ${{ steps.classify.outputs.go_cmds }}
+      run_cli: ${{ steps.classify.outputs.run_cli }}
+      run_docsgen: ${{ steps.classify.outputs.run_docsgen }}
+      run_go_sdk: ${{ steps.classify.outputs.run_go_sdk }}
+      run_js_sdk: ${{ steps.classify.outputs.run_js_sdk }}
+      run_web: ${{ steps.classify.outputs.run_web }}
+      web_full_unit: ${{ steps.classify.outputs.web_full_unit }}
+      run_ci_scripts: ${{ steps.classify.outputs.run_ci_scripts }}
+      run_podman_isolation: ${{ steps.classify.outputs.run_podman_isolation }}
+      run_podman_runtime: ${{ steps.classify.outputs.run_podman_runtime }}
+      run_podman_ingress: ${{ steps.classify.outputs.run_podman_ingress }}
+      run_podman_build: ${{ steps.classify.outputs.run_podman_build }}
+      run_podman_engine: ${{ steps.classify.outputs.run_podman_engine }}
+      run_worker_fullstack: ${{ steps.classify.outputs.run_worker_fullstack }}
+      run_web_e2e: ${{ steps.classify.outputs.run_web_e2e }}
+      web_e2e_mode: ${{ steps.classify.outputs.web_e2e_mode }}
+      web_e2e_full: ${{ steps.classify.outputs.web_e2e_full }}
+      web_e2e_shards: ${{ steps.classify.outputs.web_e2e_shards }}
+      web_e2e_shard_total: ${{ steps.classify.outputs.web_e2e_shard_total }}
+      web_e2e_specs: ${{ steps.classify.outputs.web_e2e_specs }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Shallow checkout suffices: static dependency graphs read working-tree sources
+          # and changed files come from the GitHub PR API.
+          fetch-depth: 1
+      - name: Classify change scope
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number || '' }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          FORCE_FULL: ${{ inputs.force_full }}
+          WEB_E2E_SCOPE_MODE: ${{ inputs.web_e2e_mode || vars.WEB_E2E_SCOPE_MODE || 'enforce' }}
+        run: python3 -B scripts/ci/ci_scope.py
