@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/buildwire"
 )
 
 // NodeCleaner runs the Docker steps of NodeCleanup (*docker.Runtime). Optional: without it
@@ -46,7 +46,7 @@ const minTempDirAge = 6 * time.Hour
 
 // platformImages are the agent's own pinned images. They are kept even when no container uses
 // them right now (a stopped and removed buildkitd, an east-west proxy not yet started).
-var platformImages = []string{build.DefaultBuildkitImage, build.DefaultBuildkitRootlessImage, eastwest.DefaultImage}
+var platformImages = []string{buildwire.DefaultBuildkitImage, buildwire.DefaultBuildkitRootlessImage, eastwest.DefaultImage}
 
 func (d *dispatcher) nodeCleanup(ctx context.Context, req *agentpb.NodeCleanup) *agentpb.CommandResult {
 	if !d.cleanupMu.TryLock() {

@@ -69,6 +69,7 @@ FULL_GO_TRIGGERS = frozenset({
 PRIMARY_CMDS = (
     "cmd/berth-panel",
     "cmd/berth-agent",
+    "cmd/berth-builder",
     "cmd/berth-waf",
     "cmd/berth-moe",
     "cmd/berth-otel",

@@ -13,9 +13,11 @@ minutes; the dataplane, Headscale and other processes count as **other**. On a s
 with no deployments the two Go processes account for roughly 100 MB of it; the rest is
 Traefik, the registry (when `--registry` is on), Headscale and any proxies still running.
 
-`VmRSS` includes the executable's file-backed pages: about 35 MB for `berth-panel` (its web UI
-is embedded) and 28 MB for `berth-agent`. Those pages are shared page cache that the kernel
-can reclaim; `RssAnon` in `/proc/<pid>/status` is the process's own memory.
+`VmRSS` includes the executable's file-backed pages (`RssFile`). Those pages are shared page cache
+that the kernel can reclaim, whereas `RssAnon` in `/proc/<pid>/status` is the process's own memory.
+`berth-builder` (BuildKit/Railpack/go-git) is split into an on-demand binary that exits when idle,
+so it holds 0 B of RAM outside builds; Route 53 uses a stdlib AWS SigV4 + XML client instead of
+`aws-sdk-go-v2`.
 
 ## Baseline (2026-11-12)
 
@@ -57,8 +59,20 @@ each connection holds its own parsed schema and page cache (SQLite's default cac
 5 minutes stay open.
 
 Regression guards: `TestIntakeQueuesPointers` (logdrains), `TestQueueHoldsPointers`
-(runtimelogs), `TestPoolKeepsConnectionsBetweenBursts` (store/sqlite) and `TestDisabledLoopSleeps`
-(wafplugin, moeplugin).
+(runtimelogs), `TestPoolKeepsConnectionsBetweenBursts` (store/sqlite), `TestDisabledLoopSleeps`
+(wafplugin, moeplugin), `TestPanelHasNoAWSSDKDependency` (`internal/panel/certs`), and
+`TestAgentHasNoBuilderDependencies` (`cmd/berth-agent`).
+
+## Binary / `RssFile` footprint reduction (2026-12-02)
+
+Stripped Linux arm64 binaries (`CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w"`):
+
+| Binary | Before | After | Delta | Notes |
+|---|---|---|---|---|
+| `berth-panel` | 65.60 MB (62.56 MiB) | 60.62 MB (57.81 MiB) | −4.98 MB (−7.6 %) | Replaced `aws-sdk-go-v2` + `smithy-go` + lego route53 with stdlib SigV4 + XML (`internal/panel/certs/route53_client.go`) |
+| `berth-agent` | 38.34 MB (36.56 MiB) | 25.95 MB (24.75 MiB) | −12.39 MB (−32.3 %) | Split BuildKit, Railpack, `go-git`, `containerd`, and transitive OTel SDK into `berth-builder` |
+| **Combined resident** | **103.94 MB (99.13 MiB)** | **86.57 MB (82.56 MiB)** | **−17.37 MB (−16.7 %)** | Resident binaries on an idle control node |
+| `berth-builder` | — | 29.43 MB (28.06 MiB) | on-demand (0 B RAM idle) | Spawned by `berth-agent` on first build / cache prune; exits automatically after idle grace once no `buildkitd` daemons remain |
 
 ## Measuring
 
@@ -86,10 +100,11 @@ and mostly reclaimable. Compare RSS and heap figures with the table above, not c
 
 ## Tuning
 
-Both binaries set a Go soft memory limit when `GOMEMLIMIT` is not set: 128 MiB for the panel and
-160 MiB for the agent. Below it the GC follows `GOGC` (default 100: the heap may grow to twice
-the live heap before a collection); near it the GC collects harder and returns memory to the
-OS after bursts such as logins (argon2id, 64 MiB each) or builds.
+The Go binaries set a soft memory limit when `GOMEMLIMIT` is not set: 128 MiB for `berth-panel`,
+128 MiB for `berth-agent`, and 256 MiB for `berth-builder`. Below it the GC follows `GOGC`
+(default 100: the heap may grow to twice the live heap before a collection); near it the GC
+collects harder and returns memory to the OS after bursts such as logins (argon2id, 64 MiB each)
+or builds.
 
 Set them in the unit's environment file (`/etc/berth/panel.env`, `/etc/berth/agent.env`) and
 restart the service:

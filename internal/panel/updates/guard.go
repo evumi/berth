@@ -285,12 +285,21 @@ func restoreAgents(p *Pending, log *slog.Logger) {
 	if err != nil {
 		return
 	}
+	restored := map[string]bool{}
 	for _, e := range ents {
 		if !e.Type().IsRegular() {
 			continue
 		}
+		restored[e.Name()] = true
 		if err := selfupdate.CopyFileAtomic(filepath.Join(p.AgentPrev, e.Name()), filepath.Join(p.AgentDir, e.Name()), 0o755); err != nil {
 			log.Error("update: restore agent binary", "file", e.Name(), "err", err)
+		}
+	}
+	// Remove builder binaries added by the failed upgrade if the previous release had none.
+	for _, a := range Archs {
+		name := BuilderBinary(a)
+		if !restored[name] {
+			_ = removeIfExists(filepath.Join(p.AgentDir, name))
 		}
 	}
 	_ = os.RemoveAll(p.AgentPrev)

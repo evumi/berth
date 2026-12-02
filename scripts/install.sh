@@ -33,6 +33,7 @@ PANEL_DIR='/opt/berth'
 PANEL_BIN="$PANEL_DIR/berth-panel"
 PANEL_LINK='/usr/local/bin/berth-panel'
 AGENT_BIN='/usr/local/bin/berth-agent'
+BUILDER_BIN='/usr/local/bin/berth-builder'
 CONF_DIR='/etc/berth'
 INSTALL_ENV="$CONF_DIR/install.env"
 PANEL_ENV="$CONF_DIR/panel.env"
@@ -1059,6 +1060,25 @@ verify_release() {
 	check_sum "berth-agent-linux-$ARCH" "$X/berth-agent"
 	check_sum berth-agent-linux-amd64 "$X/agent-binaries/berth-agent-linux-amd64"
 	check_sum berth-agent-linux-arm64 "$X/agent-binaries/berth-agent-linux-arm64"
+	# The on-demand build helper rides in the archive so the control node and new nodes get it
+	# without an extra download. Optional: older archives lack it. Present ones must match
+	# SHA256SUMS like every other file.
+	HAVE_BUILDER=0
+	tar -xzf "$SRC_DIR/$TARBALL" -C "$TMP/x" "$root/berth-builder" 2>/dev/null || true
+	if [ -e "$X/berth-builder" ]; then
+		[ -f "$X/berth-builder" ] && [ ! -L "$X/berth-builder" ] ||
+			die "archive entry berth-builder is not a regular file"
+		check_sum "berth-builder-linux-$ARCH" "$X/berth-builder"
+		chmod 0755 "$X/berth-builder"
+		HAVE_BUILDER=1
+	fi
+	for a in amd64 arm64; do
+		tar -xzf "$SRC_DIR/$TARBALL" -C "$TMP/x" "$root/agent-binaries/berth-builder-linux-$a" 2>/dev/null || true
+		[ -e "$X/agent-binaries/berth-builder-linux-$a" ] || continue
+		[ -f "$X/agent-binaries/berth-builder-linux-$a" ] && [ ! -L "$X/agent-binaries/berth-builder-linux-$a" ] ||
+			die "archive entry agent-binaries/berth-builder-linux-$a is not a regular file"
+		check_sum "berth-builder-linux-$a" "$X/agent-binaries/berth-builder-linux-$a"
+	done
 	# The WAF plugins ride in the archive so the panel needs no release download to enable the CRS
 	# engine (a candidate build or an air-gapped host has none). Optional: older archives lack
 	# them. Present ones must match SHA256SUMS like every other file; the panel runs them only
@@ -1079,6 +1099,10 @@ verify_release() {
 	[ "$got" = "$VERSION" ] || die "the panel binary reports version '$got', want $VERSION"
 	got=$("$X/berth-agent" version 2>/dev/null || true)
 	[ "$got" = "$VERSION" ] || die "the agent binary reports version '$got', want $VERSION"
+	if [ "$HAVE_BUILDER" = 1 ]; then
+		got=$("$X/berth-builder" version 2>/dev/null || true)
+		[ "$got" = "$VERSION" ] || die "the builder binary reports version '$got', want $VERSION"
+	fi
 }
 
 # ---------- install ----------
@@ -1190,9 +1214,18 @@ install_binaries() {
 	fi
 	ln -sfn "$PANEL_BIN" "$PANEL_LINK"
 	if install_binary "$X/berth-agent" "$AGENT_BIN"; then AGENT_CHANGED=1; fi
+	if [ "$HAVE_BUILDER" = 1 ]; then
+		if install_binary "$X/berth-builder" "$BUILDER_BIN"; then AGENT_CHANGED=1; fi
+	fi
 	for a in amd64 arm64; do
 		install_file "$X/agent-binaries/berth-agent-linux-$a" "$PANEL_DATA/agent-binaries/berth-agent-linux-$a" 0755 || true
 		chown "$SERVICE_USER:$SERVICE_USER" "$PANEL_DATA/agent-binaries/berth-agent-linux-$a"
+		if [ -f "$X/agent-binaries/berth-builder-linux-$a" ]; then
+			install_file "$X/agent-binaries/berth-builder-linux-$a" "$PANEL_DATA/agent-binaries/berth-builder-linux-$a" 0755 || true
+			chown "$SERVICE_USER:$SERVICE_USER" "$PANEL_DATA/agent-binaries/berth-builder-linux-$a"
+		else
+			rm -f "$PANEL_DATA/agent-binaries/berth-builder-linux-$a"
+		fi
 	done
 	# The bundled WAF plugins: one directory per version, so a panel rollback finds its own.
 	# The version being replaced keeps its directory (the self-update does the same), and the
@@ -1213,6 +1246,7 @@ install_binaries() {
 	fi
 	info "$PANEL_BIN (owned by $SERVICE_USER, so the panel can update itself; $PANEL_LINK links to it)"
 	info "$AGENT_BIN"
+	if [ "$HAVE_BUILDER" = 1 ]; then info "$BUILDER_BIN"; fi
 	info "$PANEL_DATA/agent-binaries/ (served to new nodes at /downloads/)"
 }
 
@@ -1635,10 +1669,12 @@ uninstall() {
 		esac
 	fi
 	step "Removing the binaries"
-	rm -f "$PANEL_LINK" "$PANEL_BIN" "$PANEL_BIN.prev" "$AGENT_BIN" "$AGENT_BIN.prev"
-	rm -f "$PANEL_DIR"/.berth-panel.new-* "$AGENT_BIN".berth-new 2>/dev/null || true
+	rm -f "$PANEL_LINK" "$PANEL_BIN" "$PANEL_BIN.prev" "$AGENT_BIN" "$AGENT_BIN.prev" "$AGENT_BIN.new" \
+		"$BUILDER_BIN" "$BUILDER_BIN.prev" "$BUILDER_BIN.new"
+	rm -f "$PANEL_DIR"/.berth-panel.new-* "$AGENT_BIN".berth-new "$BUILDER_BIN".berth-new \
+		/usr/local/bin/.berth-agent.new-* /usr/local/bin/.berth-builder.new-* 2>/dev/null || true
 	rmdir "$PANEL_DIR" 2>/dev/null || true
-	info "removed $PANEL_DIR, $AGENT_BIN"
+	info "removed $PANEL_DIR, $AGENT_BIN, $BUILDER_BIN"
 	if [ "$PURGE" = 0 ]; then
 		echo
 		echo "Berth is uninstalled. Kept: $DATA_DIR (data), $CONF_DIR (settings), gVisor and the"

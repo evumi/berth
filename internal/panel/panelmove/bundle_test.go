@@ -61,6 +61,46 @@ func TestBundleCarriesConfigurationAndKeyFilesSealed(t *testing.T) {
 	}
 }
 
+func TestBundleCarriesAgentAndBuilderBinaries(t *testing.T) {
+	binDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(binDir, "berth-agent-linux-amd64"), []byte("agent-amd64"), 0o755)
+	_ = os.WriteFile(filepath.Join(binDir, "berth-builder-linux-amd64"), []byte("builder-amd64"), 0o755)
+	_ = os.WriteFile(filepath.Join(binDir, "berth-builder-linux-amd64.prev"), []byte("ignored"), 0o755)
+	_ = os.WriteFile(filepath.Join(binDir, "unrelated"), []byte("ignored"), 0o644)
+	rt := &Runtime{Version: "v1", Arch: "amd64", Exe: "/opt/berth/berth-panel", User: "berth", DataDir: t.TempDir(), AgentBinDir: binDir}
+	b, err := rt.bundle(&sidecar{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.AgentBinaries) != 2 || b.AgentBinaries["berth-agent-linux-amd64"] == "" || b.AgentBinaries["berth-builder-linux-amd64"] == "" {
+		t.Fatalf("AgentBinaries = %v, want agent + builder only", b.AgentBinaries)
+	}
+}
+
+func TestOpenBundleRejectsInvalidAgentBinaryName(t *testing.T) {
+	for _, good := range []string{"berth-agent-linux-amd64", "berth-agent-linux-arm64", "berth-builder-linux-amd64", "berth-builder-linux-arm64"} {
+		if !ValidAgentBinaryName(good) {
+			t.Errorf("ValidAgentBinaryName(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"../evil", "berth-agent-linux-amd64.prev", "berth-panel", "berth-agent-linux-386", ""} {
+		if ValidAgentBinaryName(bad) {
+			t.Errorf("ValidAgentBinaryName(%q) = true, want false", bad)
+		}
+	}
+	key := TokenKey("tok")
+	sealed, err := sealBundle(&Bundle{
+		Version:       "v1",
+		AgentBinaries: map[string]string{"../evil": "deadbeef"},
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenBundle(sealed, key); err == nil {
+		t.Fatal("OpenBundle accepted path-traversal key in AgentBinaries")
+	}
+}
+
 // The target runs the old panel's arguments with its own data directory and addresses.
 func TestTargetArgs(t *testing.T) {
 	b := &Bundle{DataDir: "/var/lib/berth/panel", TargetMeshIP: "100.64.0.9", TargetPublicIP: "203.0.113.9", GRPCEndpoint: "100.64.0.9:7001",

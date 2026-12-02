@@ -299,6 +299,8 @@ for f in /etc/docker/certs.d/*/ca.crt; do openssl x509 -noout -subject -in "$f";
 |---|---|
 | `/usr/local/bin/berth-agent`, `berth-agent.prev` | agent; `.prev` is kept by self-update and the installer |
 | `/usr/local/bin/.berth-agent.new-*`, `berth-agent.berth-new` | interrupted updates |
+| `/usr/local/bin/berth-builder`, `berth-builder.prev` | on-demand build helper; `.prev` is kept by self-update and the installer |
+| `/usr/local/bin/.berth-builder.new-*`, `berth-builder.berth-new` | interrupted builder updates |
 | `/opt/berth/berth-panel`, `berth-panel.prev`, `.berth-panel.new-*` | panel (control node) |
 | `/usr/local/bin/berth-panel` | symlink to `/opt/berth/berth-panel` |
 

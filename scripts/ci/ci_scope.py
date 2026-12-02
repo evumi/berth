@@ -112,7 +112,10 @@ PODMAN_INGRESS_EXACT = frozenset({
 })
 
 PODMAN_BUILD_PREFIXES = (
+    "cmd/berth-builder/",
     "internal/agent/build/",
+    "internal/agent/buildclient/",
+    "internal/buildwire/",
     "internal/gitsrc/",
     "internal/workerbundle/",
 )

@@ -3,8 +3,10 @@ package updates
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -277,5 +279,111 @@ func TestStartAgentsAgainWhileRolling(t *testing.T) {
 	defer f.nodes.mu.Unlock()
 	if len(f.nodes.order) != 1 {
 		t.Fatalf("UpdateAgent sent %d times", len(f.nodes.order))
+	}
+}
+
+func TestRolloutWithBuilderAndCrossGenSync(t *testing.T) {
+	ctx := context.Background()
+	f := rolloutFixture(t, node("legacy", false, "v0.0.1"), node("sync", false, "v0.0.2"))
+	builderBytes := []byte("builder v0.0.2 amd64")
+	if err := os.WriteFile(filepath.Join(f.data, "agent-binaries", BuilderBinary("amd64")), builderBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantBuilderSum := sum(builderBytes)
+
+	var mu sync.Mutex
+	calls := map[string][]*agentpb.UpdateAgent{}
+	f.nodes.onUpdate = func(id string, u *agentpb.UpdateAgent) *agentpb.CommandResult {
+		mu.Lock()
+		calls[id] = append(calls[id], u)
+		n := len(calls[id])
+		mu.Unlock()
+		// legacy simulates a pre-split agent: first UpdateAgent swaps only berth-agent,
+		// so it reconnects with Version=v0.0.2 and empty BuilderVersion.
+		if id == "legacy" && n == 1 {
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				f.nodes.mu.Lock()
+				f.nodes.nodes[id].Version = u.GetVersion()
+				f.nodes.mu.Unlock()
+				f.m.OnHello(node(id, false, u.GetVersion()), &agentpb.Hello{Version: u.GetVersion(), SelfUpdate: true, Arch: "amd64"})
+			}()
+			return &agentpb.CommandResult{Ok: true}
+		}
+		// sync is already on v0.0.2 and receives a non-restarting builder-only sync;
+		// legacy's second call is also a non-restarting builder-only sync.
+		return &agentpb.CommandResult{Ok: true}
+	}
+
+	if err := f.m.StartAgents(ctx, nil, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	u := waitState(t, f.m, StepDone, StepFailed)
+	if u.State != StepDone || u.Agents.Total != 2 || u.Agents.Done != 2 {
+		t.Fatalf("unexpected rollout state: %+v", u)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls["legacy"]) != 2 {
+		t.Fatalf("legacy calls = %d, want 2 (agent upgrade + post-reconnect builder sync)", len(calls["legacy"]))
+	}
+	if len(calls["sync"]) != 1 {
+		t.Fatalf("sync calls = %d, want 1 (builder-only sync)", len(calls["sync"]))
+	}
+	for id, list := range calls {
+		for i, c := range list {
+			if c.GetBuilderUrl() != "https://berth.example.com/downloads/berth-builder-linux-amd64" || c.GetBuilderSha256() != wantBuilderSum {
+				t.Fatalf("%s call %d missing builder payload: %+v", id, i, c)
+			}
+		}
+	}
+	// After rollout finishes, both nodes have matching builderVersion so Status reports current.
+	st := f.m.Status(ctx)
+	for _, ns := range st.Nodes {
+		if ns.Update != NodeCurrent {
+			t.Fatalf("node %s update status = %q, want %q", ns.ID, ns.Update, NodeCurrent)
+		}
+	}
+}
+
+// Simulates a panel that self-updated from a pre-split release (e.g. v0.3.0): AgentBinDir
+// contains only berth-agent-linux-* and is missing berth-builder-linux-*. StartAgents must
+// backfill signed berth-builder binaries from the running release before rolling agents.
+func TestEnsureBuilderBinariesAfterPreSplitUpgrade(t *testing.T) {
+	ctx := context.Background()
+	f := rolloutFixture(t, node("w1", false, "v0.0.1"))
+	f.publish(t, "v0.0.2", true)
+
+	// Confirm builder binaries are absent initially (as left by a pre-split panel extractor).
+	for _, a := range Archs {
+		if _, err := os.Stat(filepath.Join(f.data, "agent-binaries", BuilderBinary(a))); !os.IsNotExist(err) {
+			t.Fatalf("builder %s unexpectedly present before backfill", a)
+		}
+	}
+
+	var got *agentpb.UpdateAgent
+	f.nodes.onUpdate = func(_ string, u *agentpb.UpdateAgent) *agentpb.CommandResult {
+		got = u
+		return nil
+	}
+	if err := f.m.StartAgents(ctx, nil, "usr_admin"); err != nil {
+		t.Fatal(err)
+	}
+	u := waitState(t, f.m, StepDone, StepFailed)
+	if u.State != StepDone {
+		t.Fatalf("rollout failed: %+v", u)
+	}
+	for _, a := range Archs {
+		b, err := os.ReadFile(filepath.Join(f.data, "agent-binaries", BuilderBinary(a)))
+		if err != nil {
+			t.Fatalf("backfilled builder %s missing: %v", a, err)
+		}
+		if want := "builder v0.0.2 " + a; string(b) != want {
+			t.Fatalf("backfilled builder %s = %q, want %q", a, string(b), want)
+		}
+	}
+	wantSum := sum([]byte("builder v0.0.2 amd64"))
+	if got == nil || got.GetBuilderUrl() != "https://berth.example.com/downloads/berth-builder-linux-amd64" || got.GetBuilderSha256() != wantSum {
+		t.Fatalf("UpdateAgent did not include backfilled builder: %+v", got)
 	}
 }

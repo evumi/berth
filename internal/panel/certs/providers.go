@@ -17,7 +17,6 @@ import (
 	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
 	"github.com/go-acme/lego/v4/providers/dns/digitalocean"
 	"github.com/go-acme/lego/v4/providers/dns/hetzner"
-	"github.com/go-acme/lego/v4/providers/dns/route53"
 	dnspod "github.com/go-acme/tencentclouddnspod/v20210323"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common"
 	"github.com/tencentcloud/tencentcloud-sdk-go/tencentcloud/common/profile"
@@ -48,14 +47,8 @@ func newDNSProvider(ctx context.Context, c DNSCredentials) (challenge.ProviderTi
 		return p, nil, err
 	case "route53":
 		transport := &dnsTransport{ctx: ctx}
-		p, err := route53.NewDNSProviderConfig(&route53.Config{
-			Client:                   newRoute53Client(c, &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
-			TTL:                      120,
-			PropagationTimeout:       2 * time.Minute,
-			PollingInterval:          4 * time.Second,
-			WaitForRecordSetsChanged: true,
-		})
-		return p, transport, err
+		hc := &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		return newRoute53ACMEProvider(ctx, c, hc), transport, nil
 	case "digitalocean":
 		transport := &dnsTransport{ctx: ctx}
 		p, err := digitalocean.NewDNSProviderConfig(&digitalocean.Config{

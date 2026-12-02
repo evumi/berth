@@ -1085,8 +1085,11 @@ type Hello struct {
 	PublicTcpForwarder bool `protobuf:"varint,441,opt,name=public_tcp_forwarder,json=publicTcpForwarder,proto3" json:"public_tcp_forwarder,omitempty"`
 	// Emits PROXY protocol v2 headers when PublicTCPProxyListener.proxy_protocol is true.
 	PublicTcpProxyProtocol bool `protobuf:"varint,442,opt,name=public_tcp_proxy_protocol,json=publicTcpProxyProtocol,proto3" json:"public_tcp_proxy_protocol,omitempty"`
-	unknownFields          protoimpl.UnknownFields
-	sizeCache              protoimpl.SizeCache
+	// Version reported by the local berth-builder helper binary when berth-agent runs builds
+	// out of process (empty when missing or on pre-split monolithic agents).
+	BuilderVersion string `protobuf:"bytes,450,opt,name=builder_version,json=builderVersion,proto3" json:"builder_version,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1656,6 +1659,13 @@ func (x *Hello) GetPublicTcpProxyProtocol() bool {
 		return x.PublicTcpProxyProtocol
 	}
 	return false
+}
+
+func (x *Hello) GetBuilderVersion() string {
+	if x != nil {
+		return x.BuilderVersion
+	}
+	return ""
 }
 
 type RunningJob struct {
@@ -8516,10 +8526,16 @@ func (x *JobStatus) GetResult() *RunJobResult {
 // `<binary> version` prints version, swaps it in next to its executable (keeping .prev), answers
 // ok and then exits so systemd starts the new binary. Older agents answer "unknown command".
 type UpdateAgent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Version       string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
-	Sha256        string                 `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
-	Url           string                 `protobuf:"bytes,3,opt,name=url,proto3" json:"url,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Version string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	Sha256  string                 `protobuf:"bytes,2,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Url     string                 `protobuf:"bytes,3,opt,name=url,proto3" json:"url,omitempty"`
+	// Optional berth-builder helper binary staged alongside berth-agent. When present, the
+	// agent downloads, SHA-256 checks and atomically installs berth-builder next to itself.
+	// If version already matches the running agent, only berth-builder is updated without
+	// restarting berth-agent (cross-generation upgrade completion).
+	BuilderSha256 string `protobuf:"bytes,4,opt,name=builder_sha256,json=builderSha256,proto3" json:"builder_sha256,omitempty"`
+	BuilderUrl    string `protobuf:"bytes,5,opt,name=builder_url,json=builderUrl,proto3" json:"builder_url,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8571,6 +8587,20 @@ func (x *UpdateAgent) GetSha256() string {
 func (x *UpdateAgent) GetUrl() string {
 	if x != nil {
 		return x.Url
+	}
+	return ""
+}
+
+func (x *UpdateAgent) GetBuilderSha256() string {
+	if x != nil {
+		return x.BuilderSha256
+	}
+	return ""
+}
+
+func (x *UpdateAgent) GetBuilderUrl() string {
+	if x != nil {
+		return x.BuilderUrl
 	}
 	return ""
 }
@@ -18497,7 +18527,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fwaf_events_json\x18\a \x01(\fH\x00R\rwafEventsJson\x12C\n" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatchB\x05\n" +
-	"\x03msg\"\x96\x18\n" +
+	"\x03msg\"\xc0\x18\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -18588,7 +18618,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"public_udp\x18\xb8\x03 \x01(\bR\tpublicUdp\x121\n" +
 	"\x14public_tcp_forwarder\x18\xb9\x03 \x01(\bR\x12publicTcpForwarder\x12:\n" +
-	"\x19public_tcp_proxy_protocol\x18\xba\x03 \x01(\bR\x16publicTcpProxyProtocol\"s\n" +
+	"\x19public_tcp_proxy_protocol\x18\xba\x03 \x01(\bR\x16publicTcpProxyProtocol\x12(\n" +
+	"\x0fbuilder_version\x18\xc2\x03 \x01(\tR\x0ebuilderVersion\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -19224,11 +19255,14 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x06org_id\x18\x02 \x01(\tR\x05orgId\"W\n" +
 	"\tJobStatus\x12\x14\n" +
 	"\x05state\x18\x01 \x01(\tR\x05state\x124\n" +
-	"\x06result\x18\x02 \x01(\v2\x1c.berth.agent.v1.RunJobResultR\x06result\"Q\n" +
+	"\x06result\x18\x02 \x01(\v2\x1c.berth.agent.v1.RunJobResultR\x06result\"\x99\x01\n" +
 	"\vUpdateAgent\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x16\n" +
 	"\x06sha256\x18\x02 \x01(\tR\x06sha256\x12\x10\n" +
-	"\x03url\x18\x03 \x01(\tR\x03url\"\x8b\x01\n" +
+	"\x03url\x18\x03 \x01(\tR\x03url\x12%\n" +
+	"\x0ebuilder_sha256\x18\x04 \x01(\tR\rbuilderSha256\x12\x1f\n" +
+	"\vbuilder_url\x18\x05 \x01(\tR\n" +
+	"builderUrl\"\x8b\x01\n" +
 	"\tExecStart\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +

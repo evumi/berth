@@ -26,11 +26,12 @@ import (
 	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
 
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/buildwire"
 )
 
 // BasicAuthUser is the username sent with the token (GitHub App installation tokens and most
 // forges accept any username with a token password; GitHub documents this one).
-const BasicAuthUser = "x-access-token"
+const BasicAuthUser = buildwire.BasicAuthUser
 
 const (
 	// DefaultMaxBytes caps both the fetched pack data and the checked-out tree.

@@ -125,3 +125,207 @@ func TestUpdateAgentEndToEnd(t *testing.T) {
 		t.Fatalf("prev = %q", b)
 	}
 }
+
+func TestUpdateAgentWithBuilderAndCrossGenSync(t *testing.T) {
+	binDir := t.TempDir()
+	exe := filepath.Join(binDir, "berth-agent")
+	builderExe := filepath.Join(binDir, "berth-builder")
+	if err := os.WriteFile(exe, []byte("old agent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v1Builder := []byte("builder v0.0.1")
+	v2Agent := []byte("agent v0.0.2")
+	v2Builder := []byte("builder v0.0.2")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/berth-builder-v1":
+			_, _ = w.Write(v1Builder)
+		case "/downloads/berth-agent-v2":
+			_, _ = w.Write(v2Agent)
+		case "/downloads/berth-builder-v2":
+			_, _ = w.Write(v2Builder)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var builderStopped int
+	u := newSelfUpdater("v0.0.1", slog.New(slog.NewTextHandler(io.Discard, nil)), nil, func() {})
+	u.exe = func() (string, error) { return exe, nil }
+	u.onBuilderUpdated = func(context.Context) { builderStopped++ }
+	u.check = func(_ context.Context, bin string) (string, error) {
+		b, err := os.ReadFile(bin)
+		if err != nil {
+			return "", err
+		}
+		s := string(b)
+		s = strings.TrimPrefix(s, "agent ")
+		s = strings.TrimPrefix(s, "builder ")
+		return s, nil
+	}
+	u.dataplane = func(context.Context, string) bool { return true }
+
+	ctx := context.Background()
+
+	// 1. Same agent version + missing berth-builder -> installs berth-builder without restart.
+	restart, err := u.apply(ctx, &agentpb.UpdateAgent{
+		Version:       "v0.0.1",
+		BuilderUrl:    srv.URL + "/downloads/berth-builder-v1",
+		BuilderSha256: hexSum(v1Builder),
+	})
+	if err != nil || restart {
+		t.Fatalf("builder-only install: restart=%v err=%v", restart, err)
+	}
+	if b, err := os.ReadFile(builderExe); err != nil || string(b) != string(v1Builder) {
+		t.Fatalf("builderExe = %q err=%v", b, err)
+	}
+	if builderStopped != 1 {
+		t.Fatalf("onBuilderUpdated calls = %d, want 1", builderStopped)
+	}
+	// Idempotent second call skips download when checksum matches.
+	restart, err = u.apply(ctx, &agentpb.UpdateAgent{
+		Version:       "v0.0.1",
+		BuilderUrl:    srv.URL + "/downloads/missing",
+		BuilderSha256: hexSum(v1Builder),
+	})
+	if err != nil || restart {
+		t.Fatalf("idempotent builder check: restart=%v err=%v", restart, err)
+	}
+
+	// 2. Bad builder digest aborts before replacing berth-agent.
+	if _, err := u.apply(ctx, &agentpb.UpdateAgent{
+		Version:       "v0.0.2",
+		Url:           srv.URL + "/downloads/berth-agent-v2",
+		Sha256:        hexSum(v2Agent),
+		BuilderUrl:    srv.URL + "/downloads/berth-builder-v2",
+		BuilderSha256: strings.Repeat("a", 64),
+	}); err == nil {
+		t.Fatal("expected failure on bad builder sha256")
+	}
+	if b, _ := os.ReadFile(exe); string(b) != "old agent" {
+		t.Fatalf("agent replaced despite bad builder sha: %q", b)
+	}
+
+	// 3. Full upgrade swaps both berth-builder (keeping .prev) and berth-agent, requesting restart.
+	restart, err = u.apply(ctx, &agentpb.UpdateAgent{
+		Version:       "v0.0.2",
+		Url:           srv.URL + "/downloads/berth-agent-v2",
+		Sha256:        hexSum(v2Agent),
+		BuilderUrl:    srv.URL + "/downloads/berth-builder-v2",
+		BuilderSha256: hexSum(v2Builder),
+	})
+	if err != nil || !restart {
+		t.Fatalf("full upgrade: restart=%v err=%v", restart, err)
+	}
+	if b, _ := os.ReadFile(exe); string(b) != string(v2Agent) {
+		t.Fatalf("agent = %q", b)
+	}
+	if b, _ := os.ReadFile(builderExe); string(b) != string(v2Builder) {
+		t.Fatalf("builder = %q", b)
+	}
+	if b, _ := os.ReadFile(builderExe + selfupdate.PrevSuffix); string(b) != string(v1Builder) {
+		t.Fatalf("builder.prev = %q", b)
+	}
+	if builderStopped != 2 {
+		t.Fatalf("onBuilderUpdated calls = %d, want 2", builderStopped)
+	}
+}
+
+func TestUpdateAgentRollsBackBuilderOnAgentSwapFailure(t *testing.T) {
+	binDir := t.TempDir()
+	exe := filepath.Join(binDir, "berth-agent")
+	builderExe := filepath.Join(binDir, "berth-builder")
+	if err := os.WriteFile(exe, []byte("agent v0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(builderExe, []byte("builder v0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v2Agent := []byte("agent v0.0.2")
+	v2Builder := []byte("builder v0.0.2")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/agent":
+			_, _ = w.Write(v2Agent)
+		case "/downloads/builder":
+			_, _ = w.Write(v2Builder)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	u := newSelfUpdater("v0.0.1", slog.New(slog.NewTextHandler(io.Discard, nil)), nil, func() {})
+	u.exe = func() (string, error) { return exe, nil }
+	u.check = func(_ context.Context, bin string) (string, error) {
+		b, err := os.ReadFile(bin)
+		if err != nil {
+			return "", err
+		}
+		s := strings.TrimPrefix(strings.TrimPrefix(string(b), "agent "), "builder ")
+		return s, nil
+	}
+	// Force selfupdate.Swap(exe, tmp) to fail by removing exe right before the swap.
+	u.dataplane = func(context.Context, string) bool {
+		_ = os.Remove(exe)
+		return true
+	}
+
+	if _, err := u.apply(context.Background(), &agentpb.UpdateAgent{
+		Version:       "v0.0.2",
+		Url:           srv.URL + "/downloads/agent",
+		Sha256:        hexSum(v2Agent),
+		BuilderUrl:    srv.URL + "/downloads/builder",
+		BuilderSha256: hexSum(v2Builder),
+	}); err == nil {
+		t.Fatal("expected swap failure")
+	}
+	if b, err := os.ReadFile(builderExe); err != nil || string(b) != "builder v0.0.1" {
+		t.Fatalf("builder was not rolled back after agent swap failure: %q (err=%v)", b, err)
+	}
+}
+
+func TestUpdateAgentDownloadRetriesTransientErrors(t *testing.T) {
+	oldDelay := downloadRetryDelay
+	downloadRetryDelay = time.Millisecond
+	t.Cleanup(func() { downloadRetryDelay = oldDelay })
+
+	binDir := t.TempDir()
+	exe := filepath.Join(binDir, "berth-agent")
+	if err := os.WriteFile(exe, []byte("agent v0.0.1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v1Builder := []byte("builder v0.0.1")
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(v1Builder)
+	}))
+	defer srv.Close()
+
+	u := newSelfUpdater("v0.0.1", slog.New(slog.NewTextHandler(io.Discard, nil)), nil, func() {})
+	u.exe = func() (string, error) { return exe, nil }
+	u.check = func(_ context.Context, bin string) (string, error) {
+		b, err := os.ReadFile(bin)
+		return strings.TrimPrefix(string(b), "builder "), err
+	}
+
+	restart, err := u.apply(context.Background(), &agentpb.UpdateAgent{
+		Version:       "v0.0.1",
+		BuilderUrl:    srv.URL + "/downloads/builder",
+		BuilderSha256: hexSum(v1Builder),
+	})
+	if err != nil || restart {
+		t.Fatalf("apply after transient 503s: restart=%v err=%v", restart, err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+}

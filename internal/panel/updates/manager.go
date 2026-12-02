@@ -211,8 +211,9 @@ type NodeStatus struct {
 }
 
 type nodeCap struct {
-	arch       string
-	selfUpdate bool
+	arch           string
+	selfUpdate     bool
+	builderVersion string
 }
 
 type checkState struct {
@@ -235,6 +236,7 @@ type Manager struct {
 	client *Client
 
 	mu              sync.Mutex
+	builderSyncMu   sync.Mutex
 	check           checkState
 	up              UpgradeStatus
 	busy            bool
@@ -326,6 +328,16 @@ func (m *Manager) Run(ctx context.Context) error {
 		go func() {
 			if m.d.Guard.WaitHealthy(ctx) {
 				m.catchUpAgents(ctx, time.Now().Add(postUpgradeAgentWindow))
+				return
+			}
+			if err := m.ensureBuilderBinaries(ctx); err != nil {
+				m.cfg.Log.Warn("update: backfill berth-builder binaries", "err", err)
+			}
+		}()
+	} else {
+		go func() {
+			if err := m.ensureBuilderBinaries(ctx); err != nil {
+				m.cfg.Log.Warn("update: backfill berth-builder binaries", "err", err)
 			}
 		}()
 	}
@@ -593,10 +605,11 @@ func (m *Manager) Status(ctx context.Context) Status {
 		ns := NodeStatus{ID: n.ID, Name: n.Name, Ingress: n.Ingress, Status: string(n.Status), Version: n.Version}
 		cp, known := caps[n.ID]
 		online := m.d.Agents != nil && m.d.Agents.Connected(n.ID)
+		needsBuilder := known && cp.builderVersion != m.cfg.Version && m.builderSum(cp.arch) != ""
 		switch {
 		case nodeState[n.ID] == NodeUpdating:
 			ns.Update = NodeUpdating
-		case n.Version == m.cfg.Version:
+		case n.Version == m.cfg.Version && !needsBuilder:
 			ns.Update = NodeCurrent
 		case nodeState[n.ID] == NodeFailed:
 			ns.Update, ns.Error = NodeFailed, nodeErr[n.ID]
@@ -621,27 +634,35 @@ func maps(in map[string]string) map[string]string {
 
 // manualCommand is the one line an operator runs on a node whose agent cannot update itself.
 func (m *Manager) manualCommand(arch string) string {
-	base := strings.TrimRight(m.cfg.PanelURL(), "/") + "/downloads/berth-agent-linux-"
+	dlBase := strings.TrimRight(m.cfg.PanelURL(), "/") + "/downloads/"
 	a := `$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')`
+	hasBuilder := m.builderSum("amd64") != "" || m.builderSum("arm64") != ""
 	if arch == "amd64" || arch == "arm64" {
 		a = arch
+		hasBuilder = m.builderSum(arch) != ""
 	}
-	return "curl -fsSL " + base + a + " -o /tmp/berth-agent && sudo install -m 0755 /tmp/berth-agent /usr/local/bin/berth-agent && sudo systemctl restart berth-agent"
+	cmd := "curl -fsSL " + dlBase + "berth-agent-linux-" + a + " -o /tmp/berth-agent && sudo install -m 0755 /tmp/berth-agent /usr/local/bin/berth-agent"
+	if hasBuilder {
+		cmd += " && curl -fsSL " + dlBase + "berth-builder-linux-" + a + " -o /tmp/berth-builder && sudo install -m 0755 /tmp/berth-builder /usr/local/bin/berth-builder"
+	}
+	return cmd + " && sudo systemctl restart berth-agent"
 }
 
 // OnHello records what an agent can do; with automatic upgrades on, an agent that comes back
 // behind the panel (it was offline during the rollout) is updated right away.
 func (m *Manager) OnHello(n core.Node, h *agentpb.Hello) {
 	m.mu.Lock()
-	m.caps[n.ID] = nodeCap{arch: h.GetArch(), selfUpdate: h.GetSelfUpdate()}
-	if m.nodeState[n.ID] == NodeFailed && h.GetVersion() == m.cfg.Version {
+	m.caps[n.ID] = nodeCap{arch: h.GetArch(), selfUpdate: h.GetSelfUpdate(), builderVersion: h.GetBuilderVersion()}
+	if m.nodeState[n.ID] == NodeFailed && h.GetVersion() == m.cfg.Version && (h.GetBuilderVersion() == m.cfg.Version || m.builderSum(h.GetArch()) == "") {
 		delete(m.nodeState, n.ID)
 		delete(m.nodeErr, n.ID)
 	}
 	settled := m.now().Sub(m.started) > 2*time.Minute && !m.busy
 	ctx := m.ctx
 	m.mu.Unlock()
-	if !settled || !h.GetSelfUpdate() || !selfupdate.Newer(m.cfg.Version, h.GetVersion()) {
+	needAgent := selfupdate.Newer(m.cfg.Version, h.GetVersion())
+	needBuilder := h.GetVersion() == m.cfg.Version && h.GetBuilderVersion() != m.cfg.Version && m.builderSum(h.GetArch()) != ""
+	if !settled || !h.GetSelfUpdate() || (!needAgent && !needBuilder) {
 		return
 	}
 	st, err := m.settings(ctx)
@@ -922,10 +943,12 @@ func (m *Manager) installAgents(st *Staged) (string, error) {
 		return "", err
 	}
 	for _, a := range Archs {
-		cur := filepath.Join(dir, AgentBinary(a))
-		if _, err := os.Stat(cur); err == nil {
-			if err := selfupdate.CopyFileAtomic(cur, filepath.Join(prev, AgentBinary(a)), 0o755); err != nil {
-				return "", err
+		for _, bin := range []string{AgentBinary(a), BuilderBinary(a)} {
+			cur := filepath.Join(dir, bin)
+			if _, err := os.Stat(cur); err == nil {
+				if err := selfupdate.CopyFileAtomic(cur, filepath.Join(prev, bin), 0o755); err != nil {
+					return "", err
+				}
 			}
 		}
 	}
@@ -933,6 +956,14 @@ func (m *Manager) installAgents(st *Staged) (string, error) {
 		if err := selfupdate.CopyFileAtomic(st.Agents[a], filepath.Join(dir, AgentBinary(a)), 0o755); err != nil {
 			restoreAgents(&Pending{AgentDir: dir, AgentPrev: prev}, m.cfg.Log)
 			return "", err
+		}
+		if src := st.Builders[a]; src != "" {
+			if err := selfupdate.CopyFileAtomic(src, filepath.Join(dir, BuilderBinary(a)), 0o755); err != nil {
+				restoreAgents(&Pending{AgentDir: dir, AgentPrev: prev}, m.cfg.Log)
+				return "", err
+			}
+		} else {
+			_ = os.Remove(filepath.Join(dir, BuilderBinary(a)))
 		}
 	}
 	return prev, nil

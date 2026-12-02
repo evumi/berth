@@ -74,7 +74,20 @@ the same change.
 - **registry** (P1, optional): a pinned `registry:2` container on the control node run by the
   panel through the Docker API, published only on the control node's mesh IP (or a LAN IP),
   htpasswd + TLS from the panel CA; see §10.
-- **buildkitd** per node, run by the agent as a container on demand, one per org
+- **berth-builder** (`cmd/berth-builder`, `internal/buildwire`, `internal/agent/buildclient`):
+  on-demand build helper installed alongside `berth-agent` (`/usr/local/bin/berth-builder`,
+  overridable via `--builder-bin` / `BERTH_BUILDER_BIN`). Keeps the BuildKit client, Railpack
+  planner, `go-git`, `containerd`, and transitive OTel SDK dependencies out of the always-resident
+  `berth-agent` binary. `berth-agent` spawns it lazily on the first build, cache prune, or live
+  cache query, passing an inherited `0600` Unix listener (`--listen-fd 3`) for NDJSON streaming
+  RPCs and a private callback Unix socket (`--callback-sock`) for container network hooks,
+  live `DialDeny` checks, and static-site bundle uploads (panel mTLS credentials never enter
+  `berth-builder`). `berth-builder` sets `GOMEMLIMIT=256MiB` by default, inherits `Pdeathsig`
+  on Linux, and exits cleanly once no RPCs are active, its idle grace has elapsed, and zero
+  `buildkitd` containers remain running (0 B RAM when idle). Temp build directory sweeps
+  (`buildwire.PruneTempDirs`), idle `CacheUsage` checks when no `buildkitd` container is running,
+  and orphan `buildkitd` reaping run inside `berth-agent` without spawning `berth-builder`.
+- **buildkitd** per node, run by `berth-builder` as a container on demand, one per org
   (`berth-buildkit-<orgid>`), so build caches never cross orgs, plus a separate one per org for
   preview environments (`berth-buildkit-<orgid>.preview`, label `berth.buildkit.pool=preview`,
   its own state volume and `bth-` network; `Build.preview`), so a pull request's build steps can
@@ -877,10 +890,15 @@ credentials stay hidden, and environment-only copies preserve their previous sco
     deleted, never edited in place, so no "update record" permission is needed.
   - *State*: `domains.dns_auto` (`core.DomainDNSAuto`): `off`, `no_provider`, `ambiguous`,
     `pending`, `created`, `existing`, `conflict`, `no_permission` (reason `edit` or `zone`) or
-    `failed`. Provider refusals are classified by each client into `certs.ErrDNSDenied`
-    (Cloudflare 401/403 and its auth codes, or a zone the token cannot see; the AliDNS, DNSPod
-    and Baidu SDKs' access codes), so the UI can say which permission is missing. Messages
-    never carry provider responses or credentials.
+    `failed`.
+  - *Providers*: Cloudflare, DigitalOcean, Hetzner, and AWS Route 53 use lightweight standard-library
+    HTTP clients (`internal/panel/certs/route53_client.go` implements AWS SigV4 signing, XML API
+    calls, and the ACME DNS-01 TXT provider with zero `aws-sdk-go-v2` / `smithy-go` dependency,
+    guarded by `TestPanelHasNoAWSSDKDependency`); AliDNS, Tencent Cloud DNSPod, and Baidu Cloud
+    DNS use their respective provider SDKs. Provider refusals are classified by each client into `certs.ErrDNSDenied`
+    (Cloudflare 401/403 and its auth codes, or a zone the token cannot see; Route 53 auth/access
+    codes; the AliDNS, DNSPod and Baidu SDKs' access codes), so the UI can say which permission is
+    missing. Messages never carry provider responses or credentials.
   - *Passes*: a goroutine of the certificate manager every minute and on `DomainsChanged`;
     passes and member actions take one turn (`customSem`); a pass lists the ingress addresses
     once, starts no domain after 15 s and makes at most 25 provider writes, so a member's
@@ -1293,7 +1311,9 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   then the script prints a warning. It checks root, Docker, `/dev/net/tun` (required with a
   mesh) and `tailscale` (with a mesh), downloads `GET /downloads/berth-agent-linux-<arch>`,
   verifies it against the checksum baked into the script (not one fetched from the same
-  origin; `<file>.sha256` is still served for manual checks), installs `/usr/local/bin/berth-agent`, enrolls (token
+  origin; `<file>.sha256` is still served for manual checks), installs `/usr/local/bin/berth-agent`
+  (and `/usr/local/bin/berth-builder` when served by the panel, verified against its baked-in
+  checksum), enrolls (token
   through `BERTH_JOIN_TOKEN`, not argv), writes the registry CA into
   `/etc/docker/certs.d/<registry>/ca.crt` (`berth-agent trust-registry`), starts Traefik on
   `--ingress` nodes (pinned image, host network, :80/:443, API on 127.0.0.1:8082, file provider
@@ -1315,7 +1335,8 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
   public versioned R2 release assets or `--from-dir`; no GitHub download token is required.
   It verifies the signature when `minisign` is present and every sha256 before running
   anything it downloaded. Layout: `/opt/berth/berth-panel` in a directory owned by the `berth`
-  user (the self-update swaps it in place, §19), `/usr/local/bin/berth-agent` (root), data in
+  user (the self-update swaps it in place, §19), `/usr/local/bin/berth-agent` and
+  `/usr/local/bin/berth-builder` (root), data in
   `/var/lib/berth/{panel,agent}`, flags in `/etc/berth/{panel,agent}.env` (0600), units with
   `Restart=always` and `StartLimitIntervalSec=0` (the update guard needs restarts). The panel
   runs unprivileged under a systemd sandbox (write access to its data and binary directories
@@ -4121,12 +4142,14 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   when the binary's directory is not writable by the panel's user. Steps:
   `downloading` (SHA256SUMS, the signature, the archive for the panel's GOARCH into
   `<data dir>/updates/<tag>/`) → `verifying` (signature, archive checksum, extract only the
-  expected regular files with size caps, panel and both agents checked against the single-binary
-  entries of SHA256SUMS, `berth-panel --version` must print the tag) → `backing_up`
+  expected regular files with size caps, panel, both agents, and optional `berth-builder` binaries
+  checked against the single-binary entries of SHA256SUMS, `berth-panel --version` must print the
+  tag) → `backing_up`
   (`VACUUM INTO <data dir>/backups/pre-<tag>-<ts>.db`, newest 3 kept; master key and CA are
-  files the new binary reuses as they are) → `installing` (the new agents into the
-  `/downloads/` directory: `--agent-binaries`, default `<data dir>/agent-binaries`; the
-  replaced ones are kept in `updates/agents-prev/`) → `restarting`: `pending.json` is written,
+  files the new binary reuses as they are) → `installing` (the new agents and optional builders
+  into the `/downloads/` directory: `--agent-binaries`, default `<data dir>/agent-binaries`; the
+  replaced ones are kept in `updates/agents-prev/`, and rolling back to a pre-split archive
+  removes stale builders) → `restarting`: `pending.json` is written,
   then the new panel is written next to the executable (symlinks resolved), fsynced and renamed
   over it, the old one kept as `<exe>.prev`. The panel then shuts down cleanly (HTTP drained,
   store closed) and exits with status 75 under a supervisor (`INVOCATION_ID`/`NOTIFY_SOCKET`
@@ -4143,12 +4166,18 @@ Packages: `internal/panel/updates` (check, stage, guard, rollout), `internal/sel
   automatically). An old binary that starts with a `pending.json` for another version (the swap
   never happened) discards it and restores the agents.
 - **Agent rollout**: after a healthy panel upgrade (and on `POST /updates/agents`), the panel
-  sends `UpdateAgent{version, sha256, url}` to connected agents whose Hello says
-  `self_update` (field 21; `arch` field 20). The URL is `<panel URL>/downloads/berth-agent-linux-<arch>`;
-  the SHA-256 comes over the mTLS stream, so the download needs no trust of its own (system
-  roots plus the panel CA). The agent verifies the digest, runs `<new> version`, swaps itself
-  next to its executable (keeping `.prev`), answers ok and exits 75 a second later for systemd
-  (`berth-agent.service` has `Restart=always`), or re-executes itself. Forwarded connections
+  sends `UpdateAgent{version, sha256, url, builder_sha256, builder_url}` to connected agents whose
+  Hello says `self_update` (field 21; `arch` field 20; `builder_version` field 450). The URLs are
+  `<panel URL>/downloads/berth-agent-linux-<arch>` and (when staged)
+  `<panel URL>/downloads/berth-builder-linux-<arch>`;
+  the SHA-256 digests come over the mTLS stream, so downloads need no trust of their own (system
+  roots plus the panel CA). The agent verifies each digest, runs `<new> version`, swaps
+  `berth-builder` (if supplied) and `berth-agent` next to its executable (keeping `.prev`),
+  answers ok and exits 75 a second later for systemd (`berth-agent.service` has `Restart=always`),
+  or re-executes itself. When upgrading from a pre-split monolithic agent that ignored
+  `builder_url`, the new split agent reconnects without a matching `builder_version`, and the
+  rollout immediately sends one follow-up `UpdateAgent` for the same version that installs
+  `berth-builder` in place without restarting `berth-agent` a second time. Forwarded connections
   are not the agent's: the dataplane keeps them across the restart, and the new agent re-executes
   it on the new binary, which hands them over (§11 "Dataplane process"; a target binary without
   the dataplane takes them back instead). Workers go in batches of 3,

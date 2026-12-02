@@ -77,6 +77,7 @@ func TestNoUntrustedInterpolation(t *testing.T) {
 	allowed := map[string]string{
 		"PanelURL": "PANEL_URL", "TraefikImage": "TRAEFIK_IMAGE", "RegistryAddr": "REGISTRY_ADDR", "Mesh": "MESH",
 		"Insecure": "INSECURE", "SHA256Amd64": "AGENT_SHA256_AMD64", "SHA256Arm64": "AGENT_SHA256_ARM64",
+		"BuilderSHA256Amd64": "BUILDER_SHA256_AMD64", "BuilderSHA256Arm64": "BUILDER_SHA256_ARM64",
 	}
 	n := 0
 	for _, node := range tree["install.sh"].Root.Nodes {
@@ -352,7 +353,9 @@ func TestInstallFlow(t *testing.T) {
 func TestDownloads(t *testing.T) {
 	bins := t.TempDir()
 	body := []byte("\x7fELF fake agent")
+	builderBody := []byte("\x7fELF fake builder")
 	_ = os.WriteFile(filepath.Join(bins, "berth-agent-linux-arm64"), body, 0o755)
+	_ = os.WriteFile(filepath.Join(bins, "berth-builder-linux-arm64"), builderBody, 0o755)
 	h, _ := New(Config{PanelURL: "https://x", BinDir: bins})
 	get := func(p string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
@@ -366,7 +369,17 @@ func TestDownloads(t *testing.T) {
 	if r := get("/downloads/berth-agent-linux-arm64.sha256"); r.Body.String() != hex.EncodeToString(sum[:])+"  berth-agent-linux-arm64\n" {
 		t.Fatalf("sha256: %q", r.Body.String())
 	}
-	for _, p := range []string{"/downloads/berth-agent-linux-amd64", "/downloads/../install.go", "/downloads/berth-panel", "/downloads/", "/other"} {
+	if r := get("/downloads/berth-builder-linux-arm64"); r.Code != 200 || !bytes.Equal(r.Body.Bytes(), builderBody) || r.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("builder binary: %d %q", r.Code, r.Body.String())
+	}
+	bsum := sha256.Sum256(builderBody)
+	if r := get("/downloads/berth-builder-linux-arm64.sha256"); r.Body.String() != hex.EncodeToString(bsum[:])+"  berth-builder-linux-arm64\n" {
+		t.Fatalf("builder sha256: %q", r.Body.String())
+	}
+	if s, err := h.Script(); err != nil || !bytes.Contains(s, []byte("BUILDER_SHA256_ARM64='"+hex.EncodeToString(bsum[:])+"'")) {
+		t.Fatalf("install.sh missing baked builder sha256: %v", err)
+	}
+	for _, p := range []string{"/downloads/berth-agent-linux-amd64", "/downloads/berth-builder-linux-amd64", "/downloads/../install.go", "/downloads/berth-panel", "/downloads/", "/other"} {
 		if r := get(p); r.Code != 404 {
 			t.Fatalf("%s: %d", p, r.Code)
 		}

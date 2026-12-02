@@ -127,7 +127,8 @@ func (rt *Runtime) bundle(sc *sidecar) (*Bundle, error) {
 	if rt.AgentBinDir != "" {
 		ents, _ := os.ReadDir(rt.AgentBinDir)
 		for _, e := range ents {
-			if !e.Type().IsRegular() || !strings.HasPrefix(e.Name(), "berth-agent-linux-") || strings.Contains(e.Name(), ".") {
+			isNodeBin := strings.HasPrefix(e.Name(), "berth-agent-linux-") || strings.HasPrefix(e.Name(), "berth-builder-linux-")
+			if !e.Type().IsRegular() || !isNodeBin || strings.Contains(e.Name(), ".") {
 				continue
 			}
 			f, err := os.Open(filepath.Join(rt.AgentBinDir, e.Name()))
@@ -170,6 +171,18 @@ func sealBundle(b *Bundle, snapshotKey []byte) ([]byte, error) {
 	return aead.Seal(nonce, nonce, plain, []byte("berth-panel-move-config")), nil
 }
 
+// ValidAgentBinaryName reports whether name is an allowlisted node binary file name served
+// under /downloads/ (no path separators, dots, or traversal).
+func ValidAgentBinaryName(name string) bool {
+	switch name {
+	case "berth-agent-linux-amd64", "berth-agent-linux-arm64",
+		"berth-builder-linux-amd64", "berth-builder-linux-arm64":
+		return true
+	default:
+		return false
+	}
+}
+
 // OpenBundle decrypts what the old panel served, with the key the token gives.
 func OpenBundle(sealed, snapshotKey []byte) (*Bundle, error) {
 	aead, err := bundleAEAD(snapshotKey)
@@ -186,6 +199,11 @@ func OpenBundle(sealed, snapshotKey []byte) (*Bundle, error) {
 	var b Bundle
 	if err := json.Unmarshal(plain, &b); err != nil {
 		return nil, err
+	}
+	for name := range b.AgentBinaries {
+		if !ValidAgentBinaryName(name) {
+			return nil, fmt.Errorf("invalid agent binary name %q in panel bundle", name)
+		}
 	}
 	return &b, nil
 }

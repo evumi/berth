@@ -10,9 +10,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/evumi/berth/internal/agent/build"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/buildwire"
 )
 
 // StorageMeter is the Docker side of the Storage page (*docker.Runtime). Optional: without it
@@ -23,9 +23,9 @@ type StorageMeter interface {
 	BuildkitVolumes(ctx context.Context) ([]docker.BuildkitVolume, error)
 }
 
-// CacheMeter measures build leftovers (*build.Builder). Optional.
+// CacheMeter measures build leftovers (*buildclient.Client). Optional.
 type CacheMeter interface {
-	CacheUsage(ctx context.Context) ([]build.CacheUsage, error)
+	CacheUsage(ctx context.Context) ([]buildwire.CacheUsage, error)
 	TempUsage(maxAge time.Duration) (total, reclaimable int64, n int, err error)
 }
 
@@ -185,10 +185,10 @@ func buildCache(ctx context.Context, cm CacheMeter, vols []docker.BuildkitVolume
 		org     string
 		preview bool
 	}
-	measured := map[pool]build.CacheUsage{}
+	measured := map[pool]buildwire.CacheUsage{}
 	var err error
 	if cm != nil {
-		var us []build.CacheUsage
+		var us []buildwire.CacheUsage
 		us, err = cm.CacheUsage(ctx)
 		for _, u := range us {
 			if u.Running {

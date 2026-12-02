@@ -20,7 +20,7 @@ import (
 	"github.com/moby/moby/api/types/registry"
 	"github.com/moby/moby/client"
 
-	"github.com/evumi/berth/internal/agent/build"
+	"github.com/evumi/berth/internal/agent/buildclient"
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/mesh"
@@ -206,8 +206,8 @@ var (
 	_ VolumeMeasurer      = (*docker.Runtime)(nil)
 	_ JobRunner           = (*meshRuntime)(nil)
 	_ JobRunner           = (*docker.Runtime)(nil)
-	_ CacheCleaner        = (*build.Builder)(nil)
-	_ CacheMeter          = (*build.Builder)(nil)
+	_ CacheCleaner        = (*buildclient.Client)(nil)
+	_ CacheMeter          = (*buildclient.Client)(nil)
 	_ StorageMeter        = (*meshRuntime)(nil)
 	_ StorageMeter        = (*docker.Runtime)(nil)
 	_ SystemMemoryReader  = (*meshRuntime)(nil)

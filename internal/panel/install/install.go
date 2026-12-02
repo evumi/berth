@@ -42,7 +42,12 @@ var scriptTmpl string
 var gvisorScript string
 
 // Binaries served under /downloads/.
-var binaries = []string{"berth-agent-linux-amd64", "berth-agent-linux-arm64"}
+var binaries = []string{
+	"berth-agent-linux-amd64",
+	"berth-agent-linux-arm64",
+	"berth-builder-linux-amd64",
+	"berth-builder-linux-arm64",
+}
 
 // Config configures the handler.
 type Config struct {
@@ -195,6 +200,7 @@ func (h *Handler) Script() ([]byte, error) {
 		insecure = "1"
 	}
 	sums := map[string]string{}
+	builderSums := map[string]string{}
 	for _, arch := range []string{"amd64", "arm64"} {
 		s, err := h.binarySum("berth-agent-linux-" + arch)
 		switch {
@@ -206,11 +212,23 @@ func (h *Handler) Script() ([]byte, error) {
 			return nil, errors.New("install: malformed checksum")
 		}
 		sums[arch] = s
+
+		bs, err := h.binarySum("berth-builder-linux-" + arch)
+		switch {
+		case errors.Is(err, ErrNoBinary):
+			bs = ""
+		case err != nil:
+			return nil, err
+		case !sumRE.MatchString(bs):
+			return nil, errors.New("install: malformed builder checksum")
+		}
+		builderSums[arch] = bs
 	}
 	var b bytes.Buffer
 	err := h.tmpl.Execute(&b, map[string]string{
 		"PanelURL": panelURL, "TraefikImage": h.cfg.TraefikImage, "RegistryAddr": reg, "Mesh": mesh,
 		"Insecure": insecure, "SHA256Amd64": sums["amd64"], "SHA256Arm64": sums["arm64"],
+		"BuilderSHA256Amd64": builderSums["amd64"], "BuilderSHA256Arm64": builderSums["arm64"],
 	})
 	return b.Bytes(), err
 }

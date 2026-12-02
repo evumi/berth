@@ -22,10 +22,13 @@ MESH='[[.Mesh]]'
 INSECURE='[[.Insecure]]'
 AGENT_SHA256_AMD64='[[.SHA256Amd64]]'
 AGENT_SHA256_ARM64='[[.SHA256Arm64]]'
+BUILDER_SHA256_AMD64='[[.BuilderSHA256Amd64]]'
+BUILDER_SHA256_ARM64='[[.BuilderSHA256Arm64]]'
 
 # BERTH_INSTALL_ROOT prefixes every path the script writes (tests only).
 ROOT=${BERTH_INSTALL_ROOT:-}
 BIN="$ROOT/usr/local/bin/berth-agent"
+BUILDER_BIN="$ROOT/usr/local/bin/berth-builder"
 UNIT="$ROOT/etc/systemd/system/berth-agent.service"
 DP_UNIT="$ROOT/etc/systemd/system/berth-dataplane.service"
 TRAEFIK_API='http://127.0.0.1:8082'
@@ -170,8 +173,8 @@ qualify_image() {
 # fetched next to the binary, so a swapped download cannot bring its own.
 download_agent() {
 	case "$(uname -m)" in
-	x86_64 | amd64) ARCH=amd64; WANT=$AGENT_SHA256_AMD64 ;;
-	aarch64 | arm64) ARCH=arm64; WANT=$AGENT_SHA256_ARM64 ;;
+	x86_64 | amd64) ARCH=amd64; WANT=$AGENT_SHA256_AMD64; BUILDER_WANT=$BUILDER_SHA256_AMD64 ;;
+	aarch64 | arm64) ARCH=arm64; WANT=$AGENT_SHA256_ARM64; BUILDER_WANT=$BUILDER_SHA256_ARM64 ;;
 	*) die "unsupported architecture: $(uname -m)" ;;
 	esac
 	case "$WANT" in
@@ -194,6 +197,25 @@ download_agent() {
 	GOT=$(sha256sum "$TMP/berth-agent" | cut -d ' ' -f 1)
 	[ "$WANT" = "$GOT" ] || die "checksum mismatch for the downloaded agent"
 	chmod 0755 "$TMP/berth-agent"
+
+	if [ -n "$BUILDER_WANT" ]; then
+		case "$BUILDER_WANT" in
+		*[!a-f0-9]*) die "malformed builder checksum in the installer" ;;
+		esac
+		[ "${#BUILDER_WANT}" = 64 ] || die "malformed builder checksum in the installer"
+		echo "berth install: downloading berth-builder ($ARCH)"
+		case "$PANEL_URL" in
+		https://*)
+			curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 "$PANEL_URL/downloads/berth-builder-linux-$ARCH" -o "$TMP/berth-builder" || die "builder download failed"
+			;;
+		*)
+			curl -fsSL "$PANEL_URL/downloads/berth-builder-linux-$ARCH" -o "$TMP/berth-builder" || die "builder download failed"
+			;;
+		esac
+		GOT=$(sha256sum "$TMP/berth-builder" | cut -d ' ' -f 1)
+		[ "$BUILDER_WANT" = "$GOT" ] || die "checksum mismatch for the downloaded builder"
+		chmod 0755 "$TMP/berth-builder"
+	fi
 }
 
 # gvisor_only adds gVisor to a node that is already installed. The panel's current agent
@@ -359,9 +381,16 @@ fi
 
 download_agent
 mkdir -p "$(dirname "$BIN")"
+[ ! -L "$BIN" ] || die "refusing to overwrite symlink $BIN"
 cp "$TMP/berth-agent" "$BIN.new"
 chmod 0755 "$BIN.new"
 mv -f "$BIN.new" "$BIN"
+if [ -f "$TMP/berth-builder" ]; then
+	[ ! -L "$BUILDER_BIN" ] || die "refusing to overwrite symlink $BUILDER_BIN"
+	cp "$TMP/berth-builder" "$BUILDER_BIN.new"
+	chmod 0755 "$BUILDER_BIN.new"
+	mv -f "$BUILDER_BIN.new" "$BUILDER_BIN"
+fi
 
 # ---------- enrollment ----------
 

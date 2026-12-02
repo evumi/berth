@@ -49,10 +49,11 @@ def prepare(directory, tag):
     for arch in ('amd64', 'arm64'):
         names.update((f'berth_{tag}_linux_{arch}.tar.gz', f'berth-panel-linux-{arch}', f'berth-agent-linux-{arch}'))
     cli_names = {f'berth-{system}-{arch}' + ('.exe' if system == 'windows' else '') for system in ('linux', 'darwin', 'windows') for arch in ('amd64', 'arm64')}
+    builder_names = {f'berth-builder-linux-{a}' for a in ('amd64', 'arm64')}
     waf_names = {f'berth-waf-linux-{a}' for a in ('amd64', 'arm64')}
     moe_names = {f'berth-moe-linux-{a}' for a in ('amd64', 'arm64')}
     otel_names = {f'berth-otel-linux-{a}' for a in ('amd64', 'arm64')}
-    allowed = names | cli_names | waf_names | moe_names | otel_names
+    allowed = names | cli_names | builder_names | waf_names | moe_names | otel_names
     sums = {}
     for line in (directory / 'SHA256SUMS').read_text().splitlines():
         m = re.fullmatch(r'([0-9a-f]{64}) [ *](.+)', line)
@@ -62,6 +63,7 @@ def prepare(directory, tag):
     if (
         not names <= set(sums)
         or set(sums) & cli_names not in (set(), cli_names)
+        or set(sums) & builder_names not in (set(), builder_names)
         or set(sums) & waf_names not in (set(), waf_names)
         or set(sums) & moe_names not in (set(), moe_names)
         or set(sums) & otel_names not in (set(), otel_names)

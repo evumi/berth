@@ -150,6 +150,7 @@ Installation results:
 |---|---|
 | `/opt/berth/berth-panel` | Panel binary; `/usr/local/bin/berth-panel` links to it |
 | `/usr/local/bin/berth-agent` | Node agent |
+| `/usr/local/bin/berth-builder` | On-demand build helper (spawned by `berth-agent` during builds, exits when idle) |
 | `/var/lib/berth/panel` | SQLite, master key, CA, certificates, and control-plane state |
 | `/var/lib/berth/agent` | Local node identity, routes, and runtime state |
 | `/etc/berth/install.env` | Non-secret installation options retained across reruns |

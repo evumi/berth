@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Berth is a lightweight self-hosted PaaS: a Go control plane (`berth-panel`), a Go node agent
-(`berth-agent`), Traefik as the ingress, Headscale for the node mesh, and a TanStack Start SPA
+(`berth-agent`) with an on-demand build helper (`berth-builder`), Traefik as the ingress, Headscale for the node mesh, and a TanStack Start SPA
 embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anything, and
 `docs/API.md` before touching HTTP handlers or the web client.
 
@@ -65,7 +65,7 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
 
 | Path | Owner |
 |---|---|
-| `internal/core`, `internal/panel/store/store.go`, `proto/`, `docs/` | integrator only |
+| `internal/core`, `internal/buildwire`, `internal/panel/store/store.go`, `proto/`, `docs/` | integrator only |
 | `internal/panel/store/sqlite`, `internal/panel/auth`, `internal/panel/secrets`, `internal/panel/api`, `internal/panel/audit` | panel-core |
 | `internal/agent/...` except `build` | agent-runtime |
 | `internal/agent/build`, `internal/gitsrc` | builder |

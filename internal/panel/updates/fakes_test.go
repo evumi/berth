@@ -78,9 +78,12 @@ func buildRelease(t *testing.T, tag string, key *testKey, panelBin []byte) fakeR
 	t.Helper()
 	files := map[string][]byte{}
 	agents := map[string][]byte{}
+	builders := map[string][]byte{}
 	for _, a := range Archs {
 		agents[a] = []byte("agent " + tag + " " + a)
+		builders[a] = []byte("builder " + tag + " " + a)
 		files["berth-agent-linux-"+a] = agents[a]
+		files["berth-builder-linux-"+a] = builders[a]
 		files["berth-panel-linux-"+a] = panelBin
 		files["berth-waf-linux-"+a] = []byte("waf " + tag + " " + a)
 	}
@@ -96,8 +99,11 @@ func buildRelease(t *testing.T, tag string, key *testKey, panelBin []byte) fakeR
 		tw.WriteHeader(&tar.Header{Name: root, Mode: 0o755, Typeflag: tar.TypeDir})
 		add("berth-panel", panelBin)
 		add("berth-agent", agents[a])
+		add("berth-builder", builders[a])
 		add("agent-binaries/berth-agent-linux-amd64", agents["amd64"])
 		add("agent-binaries/berth-agent-linux-arm64", agents["arm64"])
+		add("agent-binaries/berth-builder-linux-amd64", builders["amd64"])
+		add("agent-binaries/berth-builder-linux-arm64", builders["arm64"])
 		add("plugins/berth-waf-linux-amd64", files["berth-waf-linux-amd64"])
 		add("plugins/berth-waf-linux-arm64", files["berth-waf-linux-arm64"])
 		add("README.md", []byte("readme"))

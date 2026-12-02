@@ -295,6 +295,9 @@ message Hello {
   bool public_tcp_forwarder = 441;
   // Emits PROXY protocol v2 headers when PublicTCPProxyListener.proxy_protocol is true.
   bool public_tcp_proxy_protocol = 442;
+  // Version reported by the local berth-builder helper binary when berth-agent runs builds
+  // out of process (empty when missing or on pre-split monolithic agents).
+  string builder_version = 450;
 }
 
 message RunningJob {
@@ -1147,6 +1150,12 @@ message UpdateAgent {
   string version = 1;
   string sha256 = 2;
   string url = 3;
+  // Optional berth-builder helper binary staged alongside berth-agent. When present, the
+  // agent downloads, SHA-256 checks and atomically installs berth-builder next to itself.
+  // If version already matches the running agent, only berth-builder is updated without
+  // restarting berth-agent (cross-generation upgrade completion).
+  string builder_sha256 = 4;
+  string builder_url = 5;
 }
 
 // ExecStart opens an interactive TTY exec session in a managed container. request_id becomes the

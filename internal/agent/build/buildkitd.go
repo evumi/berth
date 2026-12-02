@@ -23,6 +23,7 @@ import (
 
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/engine"
+	"github.com/evumi/berth/internal/buildwire"
 )
 
 // Mode selects how buildkitd runs.
@@ -34,26 +35,26 @@ import (
 //     seccomp/AppArmor, but not --privileged (no host devices). The container's private cgroup
 //     namespace is remounted read-write so runc can create per-step cgroups.
 //   - ModeAuto: rootless if it comes up, else standard. The choice is made once per Builder.
-type Mode string
+type Mode = buildwire.Mode
 
 const (
-	ModeAuto     Mode = "auto"
-	ModeRootless Mode = "rootless"
-	ModeStandard Mode = "standard"
+	ModeAuto     = buildwire.ModeAuto
+	ModeRootless = buildwire.ModeRootless
+	ModeStandard = buildwire.ModeStandard
 )
 
 // Pinned buildkitd images (manifest list digests). Keep the tag in step with the
 // github.com/moby/buildkit client version in go.mod.
 const (
-	BuildkitVersion              = "v0.34.1"
-	DefaultBuildkitImage         = "moby/buildkit:" + BuildkitVersion + "@sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c"
-	DefaultBuildkitRootlessImage = "moby/buildkit:" + BuildkitVersion + "-rootless@sha256:f68752a5a94acfcdad2d07867b7075601a421638e17fc5f28efc1c814d0c4f89"
+	BuildkitVersion              = buildwire.BuildkitVersion
+	DefaultBuildkitImage         = buildwire.DefaultBuildkitImage
+	DefaultBuildkitRootlessImage = buildwire.DefaultBuildkitRootlessImage
 )
 
 // Labels on every buildkitd container, volume and network.
 const (
-	LabelBuildkit = "berth.buildkit"
-	LabelOrg      = "berth.org"
+	LabelBuildkit = buildwire.LabelBuildkit
+	LabelOrg      = buildwire.LabelOrg
 	labelImage    = "berth.buildkit.image"
 	labelMode     = "berth.buildkit.mode"
 	// labelLimits records the resource limits the container was created with, so changed
@@ -62,7 +63,7 @@ const (
 	// Docker cannot add capabilities to an existing container; replace it when idle.
 	labelRuntime = "berth.buildkit.runtime"
 	// labelPool is "preview" on the preview daemon's container, volume and network.
-	labelPool = "berth.buildkit.pool"
+	labelPool = buildwire.LabelPool
 )
 
 // pool selects one buildkitd. Every org has one daemon for production (and every other
@@ -682,6 +683,26 @@ func (m *daemons) reap(ctx context.Context) {
 		}
 		d.mu.Unlock()
 	}
+}
+
+// RunningDaemons reports how many buildkitd containers owned by this Builder are currently
+// running, so berth-builder only exits once its idle reaper has stopped them all.
+func (b *Builder) RunningDaemons(ctx context.Context) (int, error) {
+	m := b.daemons
+	list, err := m.docker.ContainerList(ctx, client.ContainerListOptions{
+		Filters: client.Filters{}.Add("label", LabelBuildkit+"=1").Add("status", "running"),
+	})
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, s := range list.Items {
+		p := poolOf(s.Labels)
+		if p.org != "" && hasName(s.Names, m.containerName(p)) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func hasName(names []string, want string) bool {

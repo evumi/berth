@@ -24,8 +24,8 @@ import (
 	"github.com/evumi/berth/internal/agent/traefik"
 	"github.com/evumi/berth/internal/agent/wafplugin"
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/buildwire"
 	"github.com/evumi/berth/internal/core"
-	"github.com/evumi/berth/internal/gitsrc"
 	"github.com/evumi/berth/internal/moewire"
 	"google.golang.org/protobuf/proto"
 )
@@ -1091,8 +1091,8 @@ func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.Str
 func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *agentpb.CommandResult {
 	vals := append([]string(nil), req.GetRedact()...)
 	if tok := req.GetGitToken(); tok != "" {
-		vals = append(vals, tok, gitsrc.BasicAuthUser+":"+tok)
-		if u := req.GetGitUser(); u != "" && u != gitsrc.BasicAuthUser {
+		vals = append(vals, tok, buildwire.BasicAuthUser+":"+tok)
+		if u := req.GetGitUser(); u != "" && u != buildwire.BasicAuthUser {
 			vals = append(vals, u+":"+tok)
 		}
 	}
@@ -1102,6 +1102,19 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 		}
 	}
 	vals = append(vals, authSecrets(req.GetPush())...)
+	if su := req.GetStaticUpload(); su != nil {
+		if tok := su.GetToken(); tok != "" {
+			vals = append(vals, tok)
+		}
+		if s3 := su.GetS3(); s3 != nil {
+			if k := s3.GetSecretKey(); k != "" {
+				vals = append(vals, k)
+			}
+			if ak := s3.GetAccessKey(); ak != "" {
+				vals = append(vals, ak)
+			}
+		}
+	}
 	red := redact.New(vals)
 	if d.builder == nil {
 		return &agentpb.CommandResult{Error: "builder not available on this node"}

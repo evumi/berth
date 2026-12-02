@@ -7,54 +7,30 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
-	"github.com/aws/aws-sdk-go-v2/credentials"
-	"github.com/aws/aws-sdk-go-v2/service/route53"
-	r53types "github.com/aws/aws-sdk-go-v2/service/route53/types"
-	"github.com/aws/smithy-go"
 )
 
 // route53BaseEndpoint overrides the Route 53 endpoint; empty is the real global endpoint.
 // Tests point it at an httptest server.
 var route53BaseEndpoint string
 
-// newRoute53Client builds a Route 53 client from the sealed key pair only: no environment,
-// shared config file or instance role is consulted. Route 53 is global, signed for us-east-1.
-func newRoute53Client(c DNSCredentials, hc *http.Client) *route53.Client {
-	cfg := aws.Config{
-		Region:           "us-east-1",
-		Credentials:      credentials.NewStaticCredentialsProvider(c.KeyID, c.KeySecret, ""),
-		HTTPClient:       hc,
-		RetryMaxAttempts: 3,
-	}
-	return route53.NewFromConfig(cfg, func(o *route53.Options) {
-		if route53BaseEndpoint != "" {
-			o.BaseEndpoint = aws.String(route53BaseEndpoint)
-		}
-	})
-}
-
 func route53HTTPClient() *http.Client {
 	return &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// route53Denial classifies a Route 53 error: IAM/signature codes (or HTTP 403) are a refusal,
+// route53Denial classifies a Route 53 error: IAM/signature codes (or HTTP 403/401) are a refusal,
 // a hosted zone the account does not have is Zone true.
 func route53Denial(err error) (ErrDNSDenied, bool) {
-	var ae smithy.APIError
+	var ae *route53APIError
 	if errors.As(err, &ae) {
-		switch ae.ErrorCode() {
+		switch ae.Code {
 		case "AccessDenied", "AccessDeniedException", "UnrecognizedClientException", "InvalidClientTokenId", "SignatureDoesNotMatch":
 			return ErrDNSDenied{}, true
 		case "NoSuchHostedZone":
 			return ErrDNSDenied{Zone: true}, true
 		}
-	}
-	var re *awshttp.ResponseError
-	if errors.As(err, &re) && (re.HTTPStatusCode() == http.StatusForbidden || re.HTTPStatusCode() == http.StatusUnauthorized) {
-		return ErrDNSDenied{}, true
+		if ae.StatusCode == http.StatusForbidden || ae.StatusCode == http.StatusUnauthorized {
+			return ErrDNSDenied{}, true
+		}
 	}
 	return ErrDNSDenied{}, false
 }
@@ -65,9 +41,9 @@ var errRoute53NoZone = ErrDNSDenied{Kind: "route53", Zone: true}
 func route53Zones(ctx context.Context, c DNSCredentials) ([]string, error) {
 	cli := newRoute53Client(c, route53HTTPClient())
 	var zones []string
-	var marker *string
+	var marker string
 	for range 100 {
-		out, err := cli.ListHostedZones(ctx, &route53.ListHostedZonesInput{Marker: marker, MaxItems: aws.Int32(100)})
+		out, err := cli.listHostedZones(ctx, marker, 100)
 		if err != nil {
 			return nil, zoneListFail(ctx, "Route 53", err)
 		}
@@ -75,12 +51,12 @@ func route53Zones(ctx context.Context, c DNSCredentials) ([]string, error) {
 			if z.Config != nil && z.Config.PrivateZone {
 				continue
 			}
-			zones = append(zones, r53Name(aws.ToString(z.Name)))
+			zones = append(zones, r53Name(z.Name))
 			if len(zones) >= maxZones {
 				return zones, nil
 			}
 		}
-		if !out.IsTruncated || out.NextMarker == nil {
+		if !out.IsTruncated || out.NextMarker == "" {
 			break
 		}
 		marker = out.NextMarker
@@ -95,7 +71,7 @@ func r53Name(n string) string {
 
 // route53Records is the Route 53 record API. Records are RRset values; ids are synthesized.
 type route53Records struct {
-	c *route53.Client
+	c *route53Client
 
 	mu    sync.Mutex
 	zones map[string]string
@@ -120,20 +96,20 @@ func (r *route53Records) hostedZone(ctx context.Context, zone string) (string, e
 	if ok {
 		return id, nil
 	}
-	in := &route53.ListHostedZonesByNameInput{DNSName: aws.String(zone), MaxItems: aws.Int32(20)}
+	dnsName, hostedZoneID := zone, ""
 	for range 5 {
-		out, err := r.c.ListHostedZonesByName(ctx, in)
+		out, err := r.c.listHostedZonesByName(ctx, dnsName, hostedZoneID, 20)
 		if err != nil {
 			return "", err
 		}
 		for _, z := range out.HostedZones {
-			if r53Name(aws.ToString(z.Name)) != zone {
+			if r53Name(z.Name) != zone {
 				return "", errRoute53NoZone // sorted by name: the rest are other zones
 			}
 			if z.Config != nil && z.Config.PrivateZone {
 				continue
 			}
-			id := strings.TrimPrefix(aws.ToString(z.Id), "/hostedzone/")
+			id := strings.TrimPrefix(z.ID, "/hostedzone/")
 			r.mu.Lock()
 			if r.zones == nil {
 				r.zones = map[string]string{}
@@ -145,42 +121,37 @@ func (r *route53Records) hostedZone(ctx context.Context, zone string) (string, e
 		if !out.IsTruncated {
 			break
 		}
-		in.DNSName, in.HostedZoneId = out.NextDNSName, out.NextHostedZoneId
+		dnsName, hostedZoneID = out.NextDNSName, out.NextHostedZoneID
 	}
 	return "", errRoute53NoZone
 }
 
 // rrset returns the RRset of typ at name, nil when there is none (or it is an alias, which
 // has no values to manage; alias is reported separately).
-func (r *route53Records) rrset(ctx context.Context, zid, name, typ string) (set *r53types.ResourceRecordSet, err error) {
-	out, err := r.c.ListResourceRecordSets(ctx, &route53.ListResourceRecordSetsInput{
-		HostedZoneId: aws.String(zid), StartRecordName: aws.String(name), StartRecordType: r53types.RRType(typ), MaxItems: aws.Int32(1),
-	})
+func (r *route53Records) rrset(ctx context.Context, zid, name, typ string) (*r53ResourceRecordSet, error) {
+	out, err := r.c.listResourceRecordSets(ctx, zid, name, typ, "", 1)
 	if err != nil {
 		return nil, err
 	}
 	for i := range out.ResourceRecordSets {
 		s := &out.ResourceRecordSets[i]
-		if r53Name(aws.ToString(s.Name)) == name && string(s.Type) == typ && s.SetIdentifier == nil {
+		if r53Name(s.Name) == name && s.Type == typ && s.SetIdentifier == "" {
 			return s, nil
 		}
 	}
 	return nil, nil
 }
 
-func r53Values(s *r53types.ResourceRecordSet) []string {
+func r53Values(s *r53ResourceRecordSet) []string {
 	v := make([]string, 0, len(s.ResourceRecords))
 	for _, x := range s.ResourceRecords {
-		v = append(v, aws.ToString(x.Value))
+		v = append(v, x.Value)
 	}
 	return v
 }
 
-func (r *route53Records) change(ctx context.Context, zid string, action r53types.ChangeAction, set *r53types.ResourceRecordSet) error {
-	_, err := r.c.ChangeResourceRecordSets(ctx, &route53.ChangeResourceRecordSetsInput{
-		HostedZoneId: aws.String(zid),
-		ChangeBatch:  &r53types.ChangeBatch{Comment: aws.String("Managed by Berth"), Changes: []r53types.Change{{Action: action, ResourceRecordSet: set}}},
-	})
+func (r *route53Records) change(ctx context.Context, zid, action string, set r53ResourceRecordSet) error {
+	_, err := r.c.changeResourceRecordSets(ctx, zid, "Managed by Berth", action, set)
 	return err
 }
 
@@ -224,7 +195,7 @@ func (r *route53Records) createRecord(ctx context.Context, zone, name, typ, valu
 	if typ == "CNAME" {
 		wire = cnameTarget(value)
 	}
-	var cur []r53types.ResourceRecord
+	var cur []r53ResourceRecord
 	if s != nil {
 		if s.AliasTarget != nil {
 			return "", errors.New("route53 DNS record creation failed")
@@ -236,11 +207,14 @@ func (r *route53Records) createRecord(ctx context.Context, zone, name, typ, valu
 		}
 		cur = s.ResourceRecords
 	}
-	set := &r53types.ResourceRecordSet{
-		Name: aws.String(name), Type: r53types.RRType(typ), TTL: aws.Int64(60),
-		ResourceRecords: append(cur, r53types.ResourceRecord{Value: aws.String(wire)}),
+	ttl := int64(60)
+	set := r53ResourceRecordSet{
+		Name:            name,
+		Type:            typ,
+		TTL:             &ttl,
+		ResourceRecords: append(cur, r53ResourceRecord{Value: wire}),
 	}
-	if err := r.change(ctx, zid, r53types.ChangeActionUpsert, set); err != nil {
+	if err := r.change(ctx, zid, "UPSERT", set); err != nil {
 		return "", r.fail(ctx, "creation", err)
 	}
 	return rrID(typ, name, value), nil
@@ -262,9 +236,9 @@ func (r *route53Records) deleteRecord(ctx context.Context, zone, id string) erro
 	if s == nil || s.AliasTarget != nil {
 		return nil
 	}
-	var keep []r53types.ResourceRecord
+	var keep []r53ResourceRecord
 	for _, rec := range s.ResourceRecords {
-		if recordValue(typ, aws.ToString(rec.Value)) != value {
+		if recordValue(typ, rec.Value) != value {
 			keep = append(keep, rec)
 		}
 	}
@@ -272,15 +246,15 @@ func (r *route53Records) deleteRecord(ctx context.Context, zone, id string) erro
 		return nil
 	}
 	if len(keep) == 0 {
-		err = r.change(ctx, zid, r53types.ChangeActionDelete, s) // DELETE must repeat the set exactly
+		err = r.change(ctx, zid, "DELETE", *s) // DELETE must repeat the set exactly
 	} else {
 		next := *s
 		next.ResourceRecords = keep
-		err = r.change(ctx, zid, r53types.ChangeActionUpsert, &next)
+		err = r.change(ctx, zid, "UPSERT", next)
 	}
 	if err != nil {
-		var ae smithy.APIError
-		if errors.As(err, &ae) && ae.ErrorCode() == "InvalidChangeBatch" {
+		var ae *route53APIError
+		if errors.As(err, &ae) && ae.Code == "InvalidChangeBatch" {
 			return nil // changed under us: the value is gone or the set moved on
 		}
 		return r.fail(ctx, "delete", err)
@@ -294,17 +268,17 @@ func (r *route53Records) listA(ctx context.Context, zone string) (map[string]str
 		return nil, r.fail(ctx, "lookup", err)
 	}
 	out := map[string]string{}
-	in := &route53.ListResourceRecordSetsInput{HostedZoneId: aws.String(zid), MaxItems: aws.Int32(300)}
+	startName, startType, startID := "", "", ""
 	for range 100 {
-		res, err := r.c.ListResourceRecordSets(ctx, in)
+		res, err := r.c.listResourceRecordSets(ctx, zid, startName, startType, startID, 300)
 		if err != nil {
 			return nil, r.fail(ctx, "lookup", err)
 		}
 		for _, s := range res.ResourceRecordSets {
-			if s.Type != r53types.RRTypeA || s.AliasTarget != nil || len(s.ResourceRecords) == 0 || s.SetIdentifier != nil {
+			if s.Type != "A" || s.AliasTarget != nil || len(s.ResourceRecords) == 0 || s.SetIdentifier != "" {
 				continue
 			}
-			out[r53Name(aws.ToString(s.Name))] = aws.ToString(s.ResourceRecords[0].Value)
+			out[r53Name(s.Name)] = s.ResourceRecords[0].Value
 			if len(out) >= maxZones {
 				return out, nil
 			}
@@ -312,7 +286,7 @@ func (r *route53Records) listA(ctx context.Context, zone string) (map[string]str
 		if !res.IsTruncated {
 			break
 		}
-		in.StartRecordName, in.StartRecordType, in.StartRecordIdentifier = res.NextRecordName, res.NextRecordType, res.NextRecordIdentifier
+		startName, startType, startID = res.NextRecordName, res.NextRecordType, res.NextRecordIdentifier
 	}
 	return out, nil
 }

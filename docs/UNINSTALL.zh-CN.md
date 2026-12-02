@@ -208,6 +208,8 @@ for f in /etc/docker/certs.d/*/ca.crt; do openssl x509 -noout -subject -in "$f";
 |---|---|
 | `/usr/local/bin/berth-agent`、`berth-agent.prev` | agent；`.prev` 由自更新和安装器保留 |
 | `/usr/local/bin/.berth-agent.new-*`、`berth-agent.berth-new` | 中断的更新 |
+| `/usr/local/bin/berth-builder`、`berth-builder.prev` | 按需构建助手；`.prev` 由自更新和安装器保留 |
+| `/usr/local/bin/.berth-builder.new-*`、`berth-builder.berth-new` | 中断的构建助手更新 |
 | `/opt/berth/berth-panel`、`berth-panel.prev`、`.berth-panel.new-*` | 面板（控制节点） |
 | `/usr/local/bin/berth-panel` | 指向 `/opt/berth/berth-panel` 的符号链接 |
 

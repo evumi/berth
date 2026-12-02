@@ -150,6 +150,7 @@ sudo sh /tmp/berth-install.sh --version vX.Y.Z \
 |---|---|
 | `/opt/berth/berth-panel` | panel 二进制，`/usr/local/bin/berth-panel` 指向它 |
 | `/usr/local/bin/berth-agent` | 节点 agent |
+| `/usr/local/bin/berth-builder` | 按需构建助手（构建时由 `berth-agent` 拉起，空闲自动退出） |
 | `/var/lib/berth/panel` | SQLite、主密钥、CA、证书及控制面状态 |
 | `/var/lib/berth/agent` | 本机节点身份、路由和运行状态 |
 | `/etc/berth/install.env` | 安装器重跑时沿用的非秘密安装选项 |

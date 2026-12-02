@@ -73,6 +73,17 @@ func TestStage(t *testing.T) {
 		{name: "sums swapped without re-signing", mutate: func(r *fakeRelease, _ testKey) {
 			r.assets[SumsAsset] = append([]byte(nil), bytes.ReplaceAll(r.assets[SumsAsset], []byte("a"), []byte("b"))...)
 		}, wantErr: "signature"},
+		{name: "builder differs from the manifest", mutate: func(r *fakeRelease, k testKey) {
+			var out []string
+			for _, l := range strings.Split(strings.TrimSpace(string(r.assets[SumsAsset])), "\n") {
+				if strings.HasSuffix(l, " berth-builder-linux-arm64") {
+					l = strings.Repeat("b", 64) + "  berth-builder-linux-arm64"
+				}
+				out = append(out, l)
+			}
+			r.assets[SumsAsset] = []byte(strings.Join(out, "\n") + "\n")
+			r.assets[SigAsset] = k.signRelease(t, "v0.0.2", r.assets[SumsAsset])
+		}, wantErr: "checksum mismatch for berth-builder-linux-arm64"},
 		{name: "plugin differs from the manifest", mutate: func(r *fakeRelease, k testKey) {
 			// The signed SHA256SUMS lists another digest for the arm64 plugin than the archive holds.
 			var out []string
@@ -128,6 +139,9 @@ func TestStage(t *testing.T) {
 			}
 			if b, _ := os.ReadFile(st.Agents["arm64"]); string(b) != "agent v0.0.2 arm64" {
 				t.Fatalf("agent %q", b)
+			}
+			if b, _ := os.ReadFile(st.Builders["arm64"]); string(b) != "builder v0.0.2 arm64" {
+				t.Fatalf("builder %q", b)
 			}
 			if b, _ := os.ReadFile(st.Plugins["arm64"]); string(b) != "waf v0.0.2 arm64" {
 				t.Fatalf("bundled plugin %q", b)

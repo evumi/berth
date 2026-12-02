@@ -667,6 +667,9 @@ func (a *autoMoveIn) fetchAgents(ctx context.Context, b *panelmove.Bundle, dir s
 	}
 	client := &http.Client{Timeout: 2 * time.Minute}
 	for name, sum := range b.AgentBinaries {
+		if !panelmove.ValidAgentBinaryName(name) {
+			return fmt.Errorf("invalid agent binary name %q", name)
+		}
 		dst := filepath.Join(dir, name)
 		if got, err := fileSHA256(dst); err == nil && got == sum {
 			continue
@@ -737,6 +740,9 @@ func (a *autoMoveIn) installAgents(b *panelmove.Bundle, from, to string) error {
 		return err
 	}
 	for name, sum := range b.AgentBinaries {
+		if !panelmove.ValidAgentBinaryName(name) {
+			return fmt.Errorf("invalid agent binary name %q", name)
+		}
 		src := filepath.Join(from, name)
 		if got, err := fileSHA256(src); err != nil || got != sum {
 			return fmt.Errorf("agent binary %s was not fetched before the switch", name)

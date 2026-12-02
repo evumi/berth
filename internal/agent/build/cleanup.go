@@ -4,19 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
-	"strings"
 	"time"
 
 	bkclient "github.com/moby/buildkit/client"
 	"github.com/moby/moby/client"
+
+	"github.com/evumi/berth/internal/buildwire"
 )
 
 // tempPrefixes are the directories builds create under TempDir (gitsrc clones, Railpack plans,
-// editable app snapshots). Each build removes its own; a crashed agent leaves them behind.
-var tempPrefixes = []string{"berth-src-", "berth-plan-", "berth-app-"}
+// editable app snapshots, static bundles). Each build removes its own; a crashed process leaves
+// them behind.
+var tempPrefixes = buildwire.TempPrefixes
 
 // PruneCache prunes the build cache of every buildkitd on this node (each org's production and
 // preview daemon), keeping keepBytes per daemon (0: all unused cache). A daemon stopped by the
@@ -101,70 +101,11 @@ func (b *Builder) PruneTempDirs(maxAge time.Duration) (int, int64, error) {
 }
 
 func pruneTempDirs(dir string, maxAge time.Duration, now time.Time) (int, int64, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, 0, err
-	}
-	n := 0
-	var bytes int64
-	var errs []error
-	for _, e := range entries {
-		if !e.IsDir() || !hasTempPrefix(e.Name()) {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			errs = append(errs, fmt.Errorf("inspect temporary directory %s: %w", e.Name(), err))
-			continue
-		}
-		if now.Sub(info.ModTime()) < maxAge {
-			continue
-		}
-		p := filepath.Join(dir, e.Name())
-		size := dirSize(p)
-		if err := os.RemoveAll(p); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		n++
-		bytes += size
-	}
-	return n, bytes, errors.Join(errs...)
-}
-
-func hasTempPrefix(name string) bool {
-	for _, p := range tempPrefixes {
-		if strings.HasPrefix(name, p) {
-			return true
-		}
-	}
-	return false
-}
-
-func dirSize(root string) int64 {
-	var n int64
-	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.Type().IsRegular() {
-			if info, err := d.Info(); err == nil {
-				n += info.Size()
-			}
-		}
-		return nil
-	})
-	return n
+	return buildwire.PruneTempDirs(dir, maxAge, now)
 }
 
 // CacheUsage is the build cache of one buildkitd, from BuildKit's own disk usage.
-type CacheUsage struct {
-	Org         string
-	Preview     bool
-	Running     bool  // false: not measured (a stopped daemon is not started for a report)
-	Bytes       int64 // all cache records
-	Reclaimable int64 // records no build uses: what PruneCache with keep 0 frees
-}
+type CacheUsage = buildwire.CacheUsage
 
 // CacheUsage measures each running buildkitd's cache through its du API. Stopped daemons are
 // listed unmeasured; their state volume's size is what pruning them would free. Each daemon
@@ -230,24 +171,5 @@ func (b *Builder) TempUsage(maxAge time.Duration) (total, reclaimable int64, n i
 }
 
 func tempUsage(dir string, maxAge time.Duration, now time.Time) (total, reclaimable int64, n int, err error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	for _, e := range entries {
-		if !e.IsDir() || !hasTempPrefix(e.Name()) {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		size := dirSize(filepath.Join(dir, e.Name()))
-		total += size
-		if now.Sub(info.ModTime()) >= maxAge {
-			reclaimable += size
-			n++
-		}
-	}
-	return total, reclaimable, n, nil
+	return buildwire.TempUsage(dir, maxAge, now)
 }

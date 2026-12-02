@@ -11,7 +11,7 @@ A lightweight, self-hosted PaaS. Deploy GitHub, GitLab, and Gitea repositories, 
 ## Architecture
 
 - **`berth-panel`**: a Go control plane with an embedded TanStack Start UI and SQLite. Owns the API, scheduling, certificates, deployment orchestration, and node connections.
-- **`berth-agent`**: one per node. Connects over mTLS and manages the local container engine (Docker by default, or opt-in rootful Podman 6.0+ on worker and ingress nodes), BuildKit, health checks, logs, and resource collection.
+- **`berth-agent`**: one per node. Connects over mTLS and manages the local container engine (Docker by default, or opt-in rootful Podman 6.0+ on worker and ingress nodes), health checks, logs, and resource collection, spawning **`berth-builder`** on demand for BuildKit/Railpack/Git builds so idle nodes carry zero build-stack RAM.
 - **Traefik**: HTTP ingress. Agents apply routes; the control plane manages HTTPS certificates through lego.
 - **Headscale + Tailscale**: an optional private network across nodes. The installer does not provision Headscale. A single server does not need it; multiple nodes can also use a connected private LAN.
 - **`berth` CLI**: a standalone client with browser PKCE or device-code authorization and JSON output for terminal workflows and AI automation.
@@ -152,7 +152,7 @@ pnpm e2e:real
 ## Repository layout
 
 ```text
-cmd/berth-panel, cmd/berth-agent   Control-plane and node entry points
+cmd/berth-panel, cmd/berth-agent, cmd/berth-builder  Control-plane, node agent, and on-demand builder entry points
 cmd/berth-waf, cmd/berth-moe, cmd/berth-otel  Optional WAF, JavaScript, and OTel plugins
 cli/                             Standalone CLI
 internal/core                    Shared types

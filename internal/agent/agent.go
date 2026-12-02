@@ -451,12 +451,26 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 				return err
 			}}
 			a.disp.dbImportSem = make(chan struct{}, 2)
+			if ds, ok := a.disp.builder.(interface{ SetDocker(*client.Client) }); ok {
+				ds.SetDocker(cli)
+			}
 		}
 	} else if deps.Valkey != nil {
 		a.disp.valkey = deps.Valkey
 	}
 	a.disp.ingressListenersReady = func() bool { return edgeRun.status().GetRunning() && relayRun.available() }
 	a.disp.updater = newSelfUpdater(cfg.Version, a.log, a.disp.caPEM, restart)
+	if bp, ok := a.disp.builder.(interface{ BinaryPath() (string, error) }); ok {
+		a.disp.updater.builderExe = func(agentExe string) string {
+			if p, err := bp.BinaryPath(); err == nil && p != "" {
+				return p
+			}
+			return filepath.Join(filepath.Dir(agentExe), "berth-builder")
+		}
+	}
+	if bs, ok := a.disp.builder.(interface{ StopIfIdle(context.Context) }); ok {
+		a.disp.updater.onBuilderUpdated = bs.StopIfIdle
+	}
 	if deps.SelfUpdate != nil {
 		deps.SelfUpdate(a.disp.updater)
 	}
@@ -923,6 +937,10 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 	backend, _, relayed := a.mesh.snapshot()
 	iso, isoErr := a.isolation()
 	ext, extErr, extN := a.externalAllowlist()
+	var builderVersion string
+	if bv, ok := a.disp.builder.(interface{ BuilderVersion(context.Context) string }); ok {
+		builderVersion = bv.BuilderVersion(ctx)
+	}
 	return &agentpb.Hello{
 		PanelEpoch:              a.epoch.seen(),
 		Isolation:               iso,
@@ -1001,6 +1019,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		PublicUdp:               true,
 		PublicTcpForwarder:      a.publicTCPForwarder(),
 		PublicTcpProxyProtocol:  a.publicTCPForwarder(),
+		BuilderVersion:          builderVersion,
 	}, nil
 }
 
@@ -1271,6 +1290,11 @@ func (a *agent) sweepLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			a.disp.cache.sweep()
+			if ro, ok := a.disp.builder.(interface{ ReapOrphanBuildkit(context.Context) }); ok {
+				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				ro.ReapOrphanBuildkit(rctx)
+				cancel()
+			}
 		}
 	}
 }

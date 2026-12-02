@@ -57,7 +57,7 @@ class PublishTests(unittest.TestCase):
         # Include every original CLI platform, as well as all optional plugin pairs.
         names = [f'berth-{s}-{a}' + ('.exe' if s == 'windows' else '')
                  for s in ('linux', 'darwin', 'windows') for a in ('amd64', 'arm64')]
-        components = [f'berth-{c}-linux-{a}' for c in ('waf', 'moe', 'otel') for a in ('amd64', 'arm64')]
+        components = [f'berth-{c}-linux-{a}' for c in ('builder', 'waf', 'moe', 'otel') for a in ('amd64', 'arm64')]
         for name in names + components:
             (self.directory / name).write_bytes(name.encode())
             with (self.directory / 'SHA256SUMS').open('a') as f:
@@ -122,6 +122,20 @@ class PublishTests(unittest.TestCase):
     def test_private_entry_in_sums_is_rejected(self):
         with (self.directory / 'SHA256SUMS').open('a') as f: f.write('0'*64+'  .env\n')
         with self.assertRaises(ValueError): mod.prepare(self.directory, self.tag)
+    def test_builder_pair_is_optional_but_complete(self):
+        name = 'berth-builder-linux-amd64'
+        (self.directory / name).write_bytes(name.encode())
+        with (self.directory / 'SHA256SUMS').open('a') as f:
+            f.write(hashlib.sha256(name.encode()).hexdigest()+'  '+name+'\n')
+        with self.assertRaises(ValueError): mod.prepare(self.directory, self.tag)
+        name = 'berth-builder-linux-arm64'
+        (self.directory / name).write_bytes(name.encode())
+        with (self.directory / 'SHA256SUMS').open('a') as f:
+            f.write(hashlib.sha256(name.encode()).hexdigest()+'  '+name+'\n')
+        p = FakePublisher()
+        self.publish(p)
+        self.assertTrue(any(key.endswith('/berth-builder-linux-amd64') for _, key in p.events))
+        self.assertTrue(any(key.endswith('/berth-builder-linux-arm64') for _, key in p.events))
     def test_waf_pair_is_optional_but_complete(self):
         name = 'berth-waf-linux-amd64'
         (self.directory / name).write_bytes(name.encode())

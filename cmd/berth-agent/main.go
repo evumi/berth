@@ -25,12 +25,13 @@ import (
 	"syscall"
 
 	"github.com/evumi/berth/internal/agent"
-	"github.com/evumi/berth/internal/agent/build"
+	"github.com/evumi/berth/internal/agent/buildclient"
 	"github.com/evumi/berth/internal/agent/dataplane"
 	"github.com/evumi/berth/internal/agent/dockerconf"
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/handover"
 	"github.com/evumi/berth/internal/agent/vip"
+	"github.com/evumi/berth/internal/buildwire"
 	"github.com/evumi/berth/internal/debugsrv"
 	"github.com/evumi/berth/internal/selfupdate"
 )
@@ -38,10 +39,10 @@ import (
 var version = "dev"
 
 func main() {
-	// A soft memory limit makes the GC return memory after bursts (builds, Railpack planning)
-	// instead of holding the high-water mark. GOMEMLIMIT overrides it.
+	// A soft memory limit makes the GC return memory after bursts instead of holding the
+	// high-water mark (builds run in the separate on-demand berth-builder process).
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(160 << 20)
+		debug.SetMemoryLimit(128 << 20)
 	}
 	if len(os.Args) < 2 {
 		usage()
@@ -52,10 +53,6 @@ func main() {
 
 	var err error
 	switch os.Args[1] {
-	// ---- isolated Railpack worker (owner: builder; internal, stdin-only protocol) ----
-	case build.PlanWorkerCommand:
-		err = build.RunPlanWorker(os.Stdin, os.Stdout)
-	// ---- end builder worker ----
 	case "enroll":
 		err = enroll(ctx, os.Args[2:])
 	case "run":
@@ -124,7 +121,8 @@ func run(ctx context.Context, args []string) error {
 	jsonLogs := fs.Bool("json-logs", false, "log as JSON")
 	pprofAddr := fs.String("pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6061 (empty: off)")
 	// ---- builder / agent-runtime flags (security fixes) ----
-	bkModeDefault := string(build.ModeAuto)
+	builderBin := fs.String("builder-bin", os.Getenv("BERTH_BUILDER_BIN"), "path to the on-demand berth-builder binary (default: berth-builder next to berth-agent; env BERTH_BUILDER_BIN)")
+	bkModeDefault := string(buildwire.ModeAuto)
 	if value := os.Getenv("BERTH_BUILDKIT_MODE"); value != "" {
 		bkModeDefault = value
 	}
@@ -234,9 +232,20 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	cfg.DialDeny = deny
-	bcfg := build.Config{Engine: cfg.Engine, Logger: cfg.Logger, AllowPrivateGit: *allowPrivate, Mode: build.Mode(*bkMode), BuildkitPidsLimit: *bkPids, DialDeny: deny.Rules, BuildConcurrency: concurrency}
-	// builder: the secrets-hash key lives with the agent's other node state.
-	bcfg.StateDir = cfg.DataDir
+	bcfg := buildclient.Config{
+		Binary:                  *builderBin,
+		DataDir:                 cfg.DataDir,
+		Engine:                  cfg.Engine,
+		Logger:                  cfg.Logger,
+		AllowPrivateGit:         *allowPrivate,
+		AllowPrivateStaticDials: *allowPrivate,
+		Mode:                    buildwire.Mode(*bkMode),
+		BuildkitPidsLimit:       *bkPids,
+		DialDeny:                deny.Rules,
+		BuildConcurrency:        concurrency,
+		StateDir:                cfg.DataDir,
+		JSONLogs:                *jsonLogs,
+	}
 	if *bkMemMB != 0 {
 		bcfg.BuildkitMemoryBytes = *bkMemMB << 20
 		if *bkMemMB < 0 {
@@ -249,10 +258,7 @@ func run(ctx context.Context, args []string) error {
 			bcfg.BuildkitNanoCPUs = -1
 		}
 	}
-	b, err := build.New(bcfg)
-	if err != nil {
-		return fmt.Errorf("builder: %w", err)
-	}
+	b := buildclient.New(bcfg)
 	defer b.Close()
 
 	err = agent.Run(ctx, cfg, agent.Deps{Builder: b})

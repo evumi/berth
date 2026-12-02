@@ -8,7 +8,7 @@ summary: Berth 分层系统全景图、核心设计取舍、三条端到端请�
 大多数自托管 PaaS 要么退化成「SSH 拼 Docker Compose 命令」的薄壳，要么直接搬来整套 Kubernetes（etcd + CNI + CSI + Ingress Controller），还没跑业务先吃掉 4 GB 内存。Berth 走的是第三条路：**用极少的常驻进程换取多租户、跨节点、可热升级且默认内核沙箱隔离的生产级 PaaS**。
 
 - **单一 Go 控制平面（`berth-panel`）**：内嵌预压缩 SPA、REST API、调度器、ACME 证书与告警引擎，稳态内存约 **40 MiB**，零 etcd / 零外部 MQ。
-- **反连式节点代理（`berth-agent`）+ 常驻数据面（`berth-dataplane`）**：工作节点无需暴露管理端口，升级控制代理时业务长连接零中断。
+- **反连式节点代理（`berth-agent`）+ 常驻数据面（`berth-dataplane`）+ 按需构建助手（`berth-builder`）**：工作节点无需暴露管理端口，升级控制代理时业务长连接零中断，BuildKit / Railpack / Git 依赖拆入空闲自动退出的 `berth-builder`（非构建期零常驻内存）。
 - **断网沙箱插件（`berth-waf` / `berth-moe` / `berth-otel`）**：按需签名分发，关进无网卡 Linux 沙箱，主进程零依赖、崩溃零波及。
 
 ## 系统全景架构 {#overview}
@@ -81,7 +81,7 @@ summary: Berth 分层系统全景图、核心设计取舍、三条端到端请�
 | `:7300` | 环境网桥网关 · 单实例 HMAC | Config 配置中心、D2 代理、OTLP/HTTP（`/v1/otel`） |
 | `:7301` / `:7302` | 环境网桥网关 · 环境凭据校验 | 项目级 Valkey KV / Queues / Alarms 区域就近代理 |
 | `:7303` | 环境网桥网关 · 单实例 HMAC | OTLP/gRPC（h2c）接入（可按平台配置关闭） |
-| Unix Socket FD | 宿主机文件权限 · 无网络命名空间 | `dataplane.sock` 增量下发及 `waf` / `moe` / `otel` 零耦合 IPC |
+| Unix Socket FD | 宿主机文件权限 · 无网络命名空间 | `dataplane.sock` 增量下发、按需 `berth-builder` 通信及 `waf` / `moe` / `otel` 零耦合 IPC |
 | SQLite / PG | 控制节点 `<DataDir>` · 仅 Panel 读写 | 主库 `berth.db` 与按组织物理分库的 `otel/<org>/*.db` |
 
 ## 多租户与安全边界矩阵 {#security}

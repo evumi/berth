@@ -293,7 +293,7 @@ jobs:
         set -eu
         mkdir -p out
         for arch in amd64 arm64; do
-          for cmd in berth-panel berth-agent berth-waf berth-moe berth-otel; do
+          for cmd in berth-panel berth-agent berth-builder berth-waf berth-moe berth-otel; do
             # The WAF plugin runs in an empty chroot with no writable /tmp: no_fs_access keeps
             # Coraza's request bodies in memory (it refuses to start a WAF otherwise).
             tags=""; [ "$cmd" = berth-waf ] && tags="-tags no_fs_access"
@@ -333,13 +333,15 @@ jobs:
           mkdir -p "$d/agent-binaries" "$d/plugins"
           cp "out/berth-panel-linux-${arch}" "$d/berth-panel"
           cp "out/berth-agent-linux-${arch}" "$d/berth-agent"
+          cp "out/berth-builder-linux-${arch}" "$d/berth-builder"
           cp out/berth-agent-linux-amd64 out/berth-agent-linux-arm64 "$d/agent-binaries/"
+          cp out/berth-builder-linux-amd64 out/berth-builder-linux-arm64 "$d/agent-binaries/"
           cp out/berth-waf-linux-amd64 out/berth-waf-linux-arm64 "$d/plugins/"
           cp README.md "$d/"
           tar -czf "dist/${d}.tar.gz" "$d"
         done
         # Single binaries for scripted installs.
-        cp out/berth-panel-linux-* out/berth-agent-linux-* out/berth-waf-linux-* out/berth-moe-linux-* out/berth-otel-linux-* dist/
+        cp out/berth-panel-linux-* out/berth-agent-linux-* out/berth-builder-linux-* out/berth-waf-linux-* out/berth-moe-linux-* out/berth-otel-linux-* dist/
         cp out/berth-linux-* out/berth-darwin-* out/berth-windows-* dist/
         # The control-node installer, listed in (and signed with) SHA256SUMS like the binaries.
         cp scripts/install.sh dist/install.sh

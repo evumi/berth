@@ -32,6 +32,9 @@ func TarballName(tag, arch string) string { return "berth_" + tag + "_linux_" + 
 // AgentBinary is an agent binary's name, in the release and under /downloads/.
 func AgentBinary(arch string) string { return "berth-agent-linux-" + arch }
 
+// BuilderBinary is the on-demand berth-builder binary's name, in the release and under /downloads/.
+func BuilderBinary(arch string) string { return "berth-builder-linux-" + arch }
+
 // PluginBinary is the WAF plugin a release archive bundles under plugins/, for an architecture.
 func PluginBinary(arch string) string { return "berth-waf-linux-" + arch }
 
@@ -51,8 +54,9 @@ const (
 type Staged struct {
 	Tag    string
 	Dir    string            // <data dir>/updates/<tag>
-	Panel  string            // the new berth-panel
-	Agents map[string]string // arch → agent binary
+	Panel    string            // the new berth-panel
+	Agents   map[string]string // arch → agent binary
+	Builders map[string]string // arch → berth-builder binary (optional for pre-split archives)
 	// Plugins: arch → WAF plugin bundled in the archive. Empty for an archive that has none
 	// (older releases); the panel then falls back to the signed release download.
 	Plugins map[string]string
@@ -149,7 +153,7 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 	if err := checkSum(list, tarName, tarPath); err != nil {
 		return nil, err
 	}
-	st := &Staged{Tag: r.Tag, Dir: dir, Signed: signed, Agents: map[string]string{}, Plugins: map[string]string{}}
+	st := &Staged{Tag: r.Tag, Dir: dir, Signed: signed, Agents: map[string]string{}, Builders: map[string]string{}, Plugins: map[string]string{}}
 	if err := extract(tarPath, dir, r.Tag, o.Arch); err != nil {
 		return nil, err
 	}
@@ -164,6 +168,16 @@ func stage(ctx context.Context, dl downloader, o stageOptions) (*Staged, error) 
 			return nil, err
 		}
 		st.Agents[a] = p
+	}
+	for _, a := range Archs {
+		p := filepath.Join(dir, "agent-binaries", BuilderBinary(a))
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		if err := checkSum(list, BuilderBinary(a), p); err != nil {
+			return nil, err
+		}
+		st.Builders[a] = p
 	}
 	for _, a := range Archs {
 		p := filepath.Join(dir, "plugins", PluginBinary(a))
@@ -224,9 +238,12 @@ func extract(tarPath, dir, tag, arch string) error {
 	for _, a := range Archs {
 		want[root+"/agent-binaries/"+AgentBinary(a)] = filepath.Join("agent-binaries", AgentBinary(a))
 	}
-	// Optional: archives from before the plugin was bundled have none.
+	// Optional: archives from before berth-builder or the WAF plugin were bundled have none.
 	optional := map[string]bool{}
 	for _, a := range Archs {
+		bn := root + "/agent-binaries/" + BuilderBinary(a)
+		want[bn] = filepath.Join("agent-binaries", BuilderBinary(a))
+		optional[bn] = true
 		n := root + "/plugins/" + PluginBinary(a)
 		want[n] = filepath.Join("plugins", PluginBinary(a))
 		optional[n] = true

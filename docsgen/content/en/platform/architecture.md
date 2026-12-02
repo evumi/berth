@@ -8,7 +8,7 @@ summary: Berth's system blueprint, four core engineering trade-offs, end-to-end 
 Most self-hosted PaaS tools fall into one of two extremes: a thin SSH wrapper over `docker compose`, or a full Kubernetes stack (etcd + CNI + CSI + ingress controllers) that consumes gigabytes of RAM before serving a single user request. Berth takes a third path: **a tiny set of cooperating Go processes that deliver multi-tenant isolation, multi-node scheduling, zero-downtime upgrades, and kernel-sandboxed workloads by default**.
 
 - **Single Go control plane (`berth-panel`)**: embeds the pre-compressed SPA, `/api/v1` REST API, deployment scheduler, ACME issuer, and alert engine in one binary (~**40 MiB** steady RSS, zero etcd, zero external message brokers).
-- **Agent-dialed runtime (`berth-agent`) + persistent `dataplane`**: worker nodes never expose public management ports, and restarting or upgrading the agent never drops live application connections.
+- **Agent-dialed runtime (`berth-agent`) + persistent `dataplane` + on-demand `berth-builder`**: worker nodes never expose public management ports, restarting or upgrading the agent never drops live application connections, and the BuildKit/Railpack/Git stack lives in `berth-builder` (0 B RAM when idle).
 - **Air-gapped node plugins (`berth-waf`, `berth-moe`, `berth-otel`)**: shipped as signed opt-in binaries locked inside network-less Linux sandboxes, communicating exclusively over inherited Unix socket file descriptors.
 
 ## System architecture blueprint {#overview}
@@ -81,7 +81,7 @@ The fastest way to understand Berth is to follow three real flows across the sta
 | `:7300` | Env bridge gateway · Per-instance HMAC | Config gateway, D2 proxy, OTLP/HTTP (`/v1/otel`) |
 | `:7301` / `:7302` | Env bridge gateway · Env credential check | Region-aware project Valkey KV / Queues / Alarms proxy |
 | `:7303` | Env bridge gateway · Per-instance HMAC | OTLP/gRPC (h2c) ingest (configurable per platform) |
-| Unix Socket FD | Host file perms · Zero-net namespace | `dataplane.sock` updates and `waf` / `moe` / `otel` IPC |
+| Unix Socket FD | Host file perms · Zero-net namespace | `dataplane.sock` updates, on-demand `berth-builder` IPC, and `waf` / `moe` / `otel` sandboxes |
 | SQLite / PG | Control `<DataDir>` · Panel process only | Primary `berth.db` and per-org isolated `otel/<org>/*.db` |
 
 ## Multi-tenancy & security boundaries {#security}

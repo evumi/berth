@@ -11,7 +11,7 @@
 ## 架构
 
 - **`berth-panel`**：Go 控制面，内嵌 TanStack Start 界面，使用 SQLite；负责 API、调度、证书、部署编排和节点连接。
-- **`berth-agent`**：每个节点一个，使用 mTLS 连接控制面，驱动本机容器引擎（默认 Docker，工作与入口节点可选 rootful Podman 6.0+）、BuildKit、健康检查、日志和资源采集。
+- **`berth-agent`**：每个节点一个，使用 mTLS 连接控制面，驱动本机容器引擎（默认 Docker，工作与入口节点可选 rootful Podman 6.0+）、健康检查、日志和资源采集，并在构建时按需拉起 **`berth-builder`** 执行 BuildKit/Railpack/Git 构建，空闲节点零构建栈常驻内存。
 - **Traefik**：HTTP 入口；agent 下发路由，控制面通过 lego 管理 HTTPS 证书。
 - **Headscale + Tailscale**：可选的跨节点私网。安装器不会自动部署 Headscale；单机不需要它，多节点也可使用已连通的私有 LAN。
 - **`berth` CLI**：独立客户端，通过浏览器 PKCE 或设备码授权连接面板，支持 JSON 输出，方便终端操作和 AI 自动化。
@@ -152,7 +152,7 @@ pnpm e2e:real
 ## 目录
 
 ```text
-cmd/berth-panel, cmd/berth-agent   控制面与节点入口
+cmd/berth-panel, cmd/berth-agent, cmd/berth-builder  控制面、节点代理与按需构建助手入口
 cmd/berth-waf, cmd/berth-moe, cmd/berth-otel  可选 WAF、JavaScript 与 OTel 插件
 cli/                             独立终端客户端
 internal/core                    共享类型

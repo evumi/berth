@@ -171,3 +171,24 @@ func TestGuardNothingPending(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGuardRollbackRemovesAddedBuilders(t *testing.T) {
+	f := newGuardFixture(t)
+	// Simulate upgrading from a pre-split panel (no builder in agentPrev) to a split release
+	// (builder written into f.agents), then rolling back.
+	builderPath := filepath.Join(f.agents, BuilderBinary("amd64"))
+	if err := os.WriteFile(builderPath, []byte("builder v0.0.2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	g, err := StartGuard(f.data, "v0.0.2", quiet)
+	if err != nil || !g.Trial() {
+		t.Fatalf("trial: %v %v", g.Trial(), err)
+	}
+	if err := g.Rollback(errors.New("boom")); !errors.Is(err, ErrRolledBack) {
+		t.Fatalf("rollback err = %v", err)
+	}
+	f.assertRolledBack(t)
+	if _, err := os.Stat(builderPath); !os.IsNotExist(err) {
+		t.Fatalf("newly added builder %s was not removed on rollback (err=%v)", builderPath, err)
+	}
+}

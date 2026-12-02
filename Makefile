@@ -19,6 +19,7 @@ web: docs-data
 build: build-cli
 	go build -o bin/berth-panel ./cmd/berth-panel
 	go build -o bin/berth-agent ./cmd/berth-agent
+	go build -o bin/berth-builder ./cmd/berth-builder
 
 build-cli:
 	cd cli && go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o ../bin/berth ./cmd/berth

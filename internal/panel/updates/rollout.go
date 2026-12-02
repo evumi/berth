@@ -67,6 +67,11 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 	for _, n := range nodes {
 		byID[n.ID] = n
 	}
+	// Backfill berth-builder-linux-* if this panel self-updated from a pre-split release
+	// (e.g. v0.3.0) whose extractor did not unpack builder binaries from the archive.
+	if err := m.ensureBuilderBinaries(ctx); err != nil {
+		m.cfg.Log.Warn("update: backfill berth-builder binaries before agent rollout", "err", err)
+	}
 	m.mu.Lock()
 	caps := make(map[string]nodeCap, len(m.caps))
 	maps0.Copy(caps, m.caps)
@@ -91,13 +96,14 @@ func (m *Manager) StartAgents(ctx context.Context, nodeIDs []string, actor strin
 			case !caps[id].selfUpdate:
 				return invalid("node_ids", "the agent on "+n.Name+" is too old to update itself; upgrade it by hand")
 			}
-			if n.Version != target {
+			if n.Version != target || (m.builderSum(caps[id].arch) != "" && caps[id].builderVersion != target) {
 				pick = append(pick, n)
 			}
 		}
 	} else {
 		for _, n := range nodes {
-			if n.Version != target && !rolling[n.ID] && m.d.Agents.Connected(n.ID) && caps[n.ID].selfUpdate {
+			needUpdate := n.Version != target || (m.builderSum(caps[n.ID].arch) != "" && caps[n.ID].builderVersion != target)
+			if needUpdate && !rolling[n.ID] && m.d.Agents.Connected(n.ID) && caps[n.ID].selfUpdate {
 				pick = append(pick, n)
 			}
 		}
@@ -151,6 +157,18 @@ func (m *Manager) catchUpAgents(ctx context.Context, deadline time.Time) {
 	}
 	tried := map[string]bool{}
 	for {
+		if err := m.ensureBuilderBinaries(ctx); err != nil {
+			m.cfg.Log.Warn("update: waiting to backfill berth-builder binaries before agent catch-up", "err", err)
+			if time.Now().After(deadline) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(agentSweep):
+			}
+			continue
+		}
 		nodes, err := m.d.Nodes.ListNodes(ctx)
 		if err != nil {
 			m.cfg.Log.Warn("update: list nodes", "err", err)
@@ -163,8 +181,9 @@ func (m *Manager) catchUpAgents(ctx context.Context, deadline time.Time) {
 		waiting := false
 		for _, n := range nodes {
 			cp, known := caps[n.ID]
+			needsBuilder := known && cp.builderVersion != target && m.builderSum(cp.arch) != ""
 			switch {
-			case n.Version == target || tried[n.ID] || (known && !cp.selfUpdate):
+			case (n.Version == target && !needsBuilder) || tried[n.ID] || (known && !cp.selfUpdate):
 			case !known || !m.d.Agents.Connected(n.ID):
 				waiting = true // not back yet
 			default:
@@ -263,24 +282,185 @@ func (m *Manager) runRollout(ctx context.Context, target string, batches [][]cor
 	}
 }
 
-// updateNode sends UpdateAgent, waits until the node is back on the target version and, for an
-// ingress node, until its Traefik confirms the routes again.
-func (m *Manager) updateNode(ctx context.Context, n core.Node, target, arch, sum string) error {
-	url := strings.TrimRight(m.cfg.PanelURL(), "/") + "/downloads/" + AgentBinary(arch)
-	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	res, err := m.d.Agents.Send(sctx, n.ID, &agentpb.PanelMessage{
-		RequestId: ids.New("req_"),
-		Cmd:       &agentpb.PanelMessage_UpdateAgent{UpdateAgent: &agentpb.UpdateAgent{Version: target, Sha256: sum, Url: url}},
-	})
-	cancel()
+func (m *Manager) builderSum(arch string) string {
+	if (arch != "amd64" && arch != "arm64") || m.cfg.AgentBinDir == "" {
+		return ""
+	}
+	p := filepath.Join(m.cfg.AgentBinDir, BuilderBinary(arch))
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	sum, err := selfupdate.FileSHA256(p)
+	if err != nil {
+		return ""
+	}
+	return sum
+}
+
+// ensureBuilderBinaries heals AgentBinDir when a panel self-updated from a pre-split release
+// (such as v0.3.0) whose tarball extractor did not unpack agent-binaries/berth-builder-linux-*.
+// It fetches only signed release assets verified against SHA256SUMS.minisig, and is a no-op
+// once both architectures are present or when the current version's release does not ship them.
+func (m *Manager) ensureBuilderBinaries(ctx context.Context) error {
+	if !selfupdate.IsRelease(m.cfg.Version) || m.cfg.AgentBinDir == "" || m.client == nil {
+		return nil
+	}
+	missing := func() []string {
+		var out []string
+		for _, a := range Archs {
+			if _, err := os.Stat(filepath.Join(m.cfg.AgentBinDir, BuilderBinary(a))); err != nil {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
+	if len(missing()) == 0 {
+		return nil
+	}
+
+	m.builderSyncMu.Lock()
+	defer m.builderSyncMu.Unlock()
+	need := missing()
+	if len(need) == 0 {
+		return nil
+	}
+
+	rel, err := m.client.Release(ctx, m.cfg.Version)
+	if err != nil {
+		if IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	sumsAsset, hasSums := rel.Assets[SumsAsset]
+	sigAsset, hasSig := rel.Assets[SigAsset]
+	if !hasSums || !hasSig {
+		return nil
+	}
+	var toFetch []string
+	for _, a := range need {
+		if _, ok := rel.Assets[BuilderBinary(a)]; ok {
+			toFetch = append(toFetch, a)
+		}
+	}
+	if len(toFetch) == 0 {
+		return nil
+	}
+
+	var sumsBuf, sigBuf strings.Builder
+	if err := m.client.Download(ctx, sumsAsset, &sumsBuf, maxSums); err != nil {
+		return fmt.Errorf("download %s: %w", SumsAsset, err)
+	}
+	if err := m.client.Download(ctx, sigAsset, &sigBuf, maxSums); err != nil {
+		return fmt.Errorf("download %s: %w", SigAsset, err)
+	}
+	if err := VerifyReleaseSignature(m.cfg.PublicKey, rel.Tag, []byte(sumsBuf.String()), []byte(sigBuf.String())); err != nil {
+		return fmt.Errorf("verify %s signature: %w", rel.Tag, err)
+	}
+	list, err := ParseSums([]byte(sumsBuf.String()))
 	if err != nil {
 		return err
 	}
-	if !res.GetOk() {
-		if strings.Contains(res.GetError(), "unknown command") || strings.Contains(res.GetError(), "unsupported command") {
-			return errors.New("the agent is too old to update itself; upgrade it by hand")
+	if err := os.MkdirAll(m.cfg.AgentBinDir, 0o755); err != nil {
+		return err
+	}
+	for _, a := range toFetch {
+		name := BuilderBinary(a)
+		wantSum := list[name]
+		if wantSum == "" {
+			return fmt.Errorf("SHA256SUMS has no entry for %s", name)
 		}
-		return errors.New(res.GetError())
+		tmp, err := os.CreateTemp(m.cfg.AgentBinDir, "."+name+".tmp-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmp.Name()
+		dlErr := m.client.Download(ctx, rel.Assets[name], tmp, maxBinary)
+		if cerr := tmp.Close(); dlErr == nil {
+			dlErr = cerr
+		}
+		if dlErr != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("download %s: %w", name, dlErr)
+		}
+		gotSum, err := selfupdate.FileSHA256(tmpPath)
+		if err != nil || !strings.EqualFold(gotSum, wantSum) {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("checksum mismatch for %s", name)
+		}
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		if err := os.Rename(tmpPath, filepath.Join(m.cfg.AgentBinDir, name)); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		m.cfg.Log.Info("update: backfilled berth-builder binary from signed release", "version", m.cfg.Version, "arch", a)
+	}
+	return nil
+}
+
+func (m *Manager) nodeBuilderVersion(nodeID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.caps[nodeID].builderVersion
+}
+
+// updateNode sends UpdateAgent, waits until the node is back on the target version and, for an
+// ingress node, until its Traefik confirms the routes again. When upgrading a pre-split agent
+// that ignored builder_url, a second non-restarting UpdateAgent installs berth-builder right
+// after reconnection.
+func (m *Manager) updateNode(ctx context.Context, n core.Node, target, arch, sum string) error {
+	base := strings.TrimRight(m.cfg.PanelURL(), "/") + "/downloads/"
+	agentURL := base + AgentBinary(arch)
+	bSum := m.builderSum(arch)
+	var bURL string
+	if bSum != "" {
+		bURL = base + BuilderBinary(arch)
+	}
+	sendUpdate := func() error {
+		sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		res, err := m.d.Agents.Send(sctx, n.ID, &agentpb.PanelMessage{
+			RequestId: ids.New("req_"),
+			Cmd: &agentpb.PanelMessage_UpdateAgent{UpdateAgent: &agentpb.UpdateAgent{
+				Version:       target,
+				Sha256:        sum,
+				Url:           agentURL,
+				BuilderSha256: bSum,
+				BuilderUrl:    bURL,
+			}},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if !res.GetOk() {
+			if strings.Contains(res.GetError(), "unknown command") || strings.Contains(res.GetError(), "unsupported command") {
+				return errors.New("the agent is too old to update itself; upgrade it by hand")
+			}
+			return errors.New(res.GetError())
+		}
+		return nil
+	}
+
+	// Builder-only sync on a node already running the target agent version: no restart occurs.
+	if n.Version == target {
+		if err := sendUpdate(); err != nil {
+			return err
+		}
+		if bSum != "" {
+			m.mu.Lock()
+			c := m.caps[n.ID]
+			c.builderVersion = target
+			m.caps[n.ID] = c
+			m.mu.Unlock()
+		}
+		return nil
+	}
+
+	if err := sendUpdate(); err != nil {
+		return err
 	}
 	deadline := time.Now().Add(m.cfg.ReconnectTimeout)
 	for {
@@ -295,6 +475,18 @@ func (m *Manager) updateNode(ctx context.Context, n core.Node, target, arch, sum
 			return ctx.Err()
 		case <-time.After(time.Second):
 		}
+	}
+	// Pre-split agents ignore builder_url during the first swap; install berth-builder now
+	// that the new split agent has reconnected (no second restart required).
+	if bSum != "" && m.nodeBuilderVersion(n.ID) != target {
+		if err := sendUpdate(); err != nil {
+			return fmt.Errorf("install berth-builder after agent upgrade: %w", err)
+		}
+		m.mu.Lock()
+		c := m.caps[n.ID]
+		c.builderVersion = target
+		m.caps[n.ID] = c
+		m.mu.Unlock()
 	}
 	if !n.Ingress || m.d.Routes == nil {
 		return nil

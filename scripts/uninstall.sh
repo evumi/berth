@@ -29,6 +29,7 @@ PANEL_DIR='/opt/berth'
 PANEL_BIN="$PANEL_DIR/berth-panel"
 PANEL_LINK='/usr/local/bin/berth-panel'
 AGENT_BIN='/usr/local/bin/berth-agent'
+BUILDER_BIN='/usr/local/bin/berth-builder'
 CONF_DIR='/etc/berth'
 INSTALL_ENV="$CONF_DIR/install.env"
 PANEL_ENV="$CONF_DIR/panel.env"
@@ -253,7 +254,7 @@ discover_settings() {
 	# Host-wide steps (daemon.json, gVisor, tailscale logout, the berth user) run only where
 	# Berth was installed, never on a machine that merely has a Docker or a tailnet.
 	HAS_AGENT=0
-	if [ -e "$UNIT_DIR/berth-agent.service" ] || [ -e "$AGENT_BIN" ] || [ -e "$AGENT_DATA/node.json" ]; then
+	if [ -e "$UNIT_DIR/berth-agent.service" ] || [ -e "$AGENT_BIN" ] || [ -e "$BUILDER_BIN" ] || [ -e "$AGENT_DATA/node.json" ]; then
 		HAS_AGENT=1
 	fi
 	HAS_PANEL=0
@@ -319,7 +320,7 @@ check_engine() {
 
 stop_services() {
 	step "systemd units"
-	local u found=0
+	local u sock found=0
 	if [ "$HAVE_SYSTEMD" = 1 ]; then
 		if systemctl is-active --quiet "$MOVE_IN_UNIT" 2>/dev/null; then
 			found=1
@@ -347,6 +348,14 @@ stop_services() {
 		found=1
 		run rm -f -- /run/berth/podman-runsc.sock
 	fi
+	# Stale builder IPC sockets if the agent or builder exited abruptly.
+	for sock in "$AGENT_DATA"/run/builder-*.sock "$AGENT_DATA"/run/builder-cb-*.sock \
+		"$AGENT_DATA/run/builder.sock" "$AGENT_DATA/run/builder-cb.sock"; do
+		if [ -e "$sock" ] || [ -S "$sock" ]; then
+			found=1
+			run rm -f -- "$sock"
+		fi
+	done
 	if [ "$found" = 1 ]; then
 		FOUND=1
 		if [ "$HAVE_SYSTEMD" = 1 ]; then
@@ -766,8 +775,10 @@ leave_mesh() {
 remove_binaries() {
 	step "Binaries"
 	local f any=0
-	for f in "$PANEL_LINK" "$PANEL_BIN" "$PANEL_BIN.prev" "$PANEL_BIN.berth-new" "$AGENT_BIN" "$AGENT_BIN.prev" "$AGENT_BIN.berth-new" \
-		"$PANEL_DIR"/.berth-panel.new-* /usr/local/bin/.berth-agent.new-*; do
+	for f in "$PANEL_LINK" "$PANEL_BIN" "$PANEL_BIN.prev" "$PANEL_BIN.berth-new" \
+		"$AGENT_BIN" "$AGENT_BIN.prev" "$AGENT_BIN.new" "$AGENT_BIN.berth-new" \
+		"$BUILDER_BIN" "$BUILDER_BIN.prev" "$BUILDER_BIN.new" "$BUILDER_BIN.berth-new" \
+		"$PANEL_DIR"/.berth-panel.new-* /usr/local/bin/.berth-agent.new-* /usr/local/bin/.berth-builder.new-*; do
 		if [ -e "$f" ] || [ -L "$f" ]; then
 			any=1
 			run rm -f -- "$f"

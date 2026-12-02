@@ -16,9 +16,11 @@ import (
 	"github.com/railwayapp/railpack/core"
 	"github.com/railwayapp/railpack/core/app"
 	"github.com/railwayapp/railpack/core/mise"
+
+	"github.com/evumi/berth/internal/buildwire"
 )
 
-const PlanWorkerCommand = "__berth-plan-worker"
+const PlanWorkerCommand = buildwire.PlanWorkerCommand
 const maxPlanWorkerInput = 8 << 20
 const maxPlanWorkerOutput = 16 << 20
 const planTimeout = 5 * time.Minute

@@ -12,7 +12,7 @@ berth/vX.Y.Z/SHA256SUMS
 berth/vX.Y.Z/SHA256SUMS.minisig       when signed
 berth/vX.Y.Z/install.sh
 berth/vX.Y.Z/berth_vX.Y.Z_linux_{amd64,arm64}.tar.gz
-berth/vX.Y.Z/berth-{panel,agent}-linux-{amd64,arm64}
+berth/vX.Y.Z/berth-{panel,agent,builder}-linux-{amd64,arm64}
 berth/vX.Y.Z/berth-{linux,darwin}-{amd64,arm64}
 berth/vX.Y.Z/berth-windows-{amd64,arm64}.exe
 ```
@@ -82,7 +82,14 @@ repository-scoped Actions token. No cross-repository PAT or R2 write key is need
 After a release, run `gh workflow run update.yml --repo evumi/homebrew-berth` to refresh immediately.
 Homebrew-owned binaries use `brew upgrade evumi/berth/cli`, not in-place self-update.
 
-### Optional WAF artifacts
+### Optional builder and plugin artifacts
+
+`berth-builder-linux-amd64` and `berth-builder-linux-arm64` are the on-demand build helper
+binaries spawned by `berth-agent` during image/static builds and cache pruning. They are
+bundled inside the release tarballs (as `berth-builder` and `agent-binaries/berth-builder-linux-*`)
+and also published as signed standalone assets in the versioned `release.json` manifest (omitted
+from mutable channel manifests so older updaters remain compatible). Publishing permits older
+releases without them but requires both architectures if either is present.
 
 `berth-waf-linux-amd64` and `berth-waf-linux-arm64` are standalone signed release assets
 under the same version directories as panel/agent. They are excluded from install tarballs

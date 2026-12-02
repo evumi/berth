@@ -50,7 +50,7 @@ func (m *multiNodeFlags) register() {
 	flag.StringVar(&m.registryAddr, "registry-addr", "",
 		"registry address agents use, IP:PORT on the backend network (default: <control node mesh IP>:5000; required without a mesh)")
 	flag.StringVar(&m.agentBinaries, "agent-binaries", "",
-		"directory with berth-agent-linux-amd64 / -arm64 served at /downloads/ for install.sh and agent self-updates; upgrades install new agents there (default <data-dir>/agent-binaries)")
+		"directory with berth-agent-linux-amd64 / -arm64 (and optional berth-builder-linux-*) served at /downloads/ for install.sh and agent self-updates; upgrades install new binaries there (default <data-dir>/agent-binaries)")
 	flag.DurationVar(&m.restoreGrace, "restore-grace", 30*time.Minute,
 		"after a restore (a panel move or a recovery), how long from the panel's first start nodes that have not reconnected are not failed over: a restored panel cannot tell a node that is slow to find it from one that is down; 0 keeps --offline-grace only")
 	flag.DurationVar(&m.offlineGrace, "offline-grace", 2*time.Minute,
