@@ -55,10 +55,10 @@ on):
   that name from a client is dropped.
 
 The inspection timeout is the budget of a request without a body; each KiB of inspected body
-adds 6 ms to it (inspection costs 3 to 5 ms per KiB). With one fixed value a body padded to a
-few KiB timed out, which fail-open passes uninspected and fail-closed refuses. Receiving the
-body prefix does not hold an inspection slot: up to 256 requests may be buffering at once, and
-a slot is taken only once the body is here.
+(rounded up) adds 20 ms to it (measured at ~17 ms per KiB for JSON bodies on 2 vCPU nodes at
+paranoia level 1). With one fixed value a body padded to a few KiB timed out, which fail-open
+passes uninspected and fail-closed refuses. Receiving the body prefix does not hold an inspection
+slot: up to 256 requests may be buffering at once, and a slot is taken only once the body is here.
 
 Events wait on the node, in a queue of at most 1000, until a heartbeat hands them to the panel.
 The queue and the counters (inspections, blocks, the per-hour blocks behind "blocked in the last
@@ -431,7 +431,7 @@ binary-size measurements were not measurements of the integrated agent delta. Ac
 release binary sizes and runtime resource use must be measured on target Linux nodes.
 
 Bounds: 32 active profiles, 200 exclusions/profile, 4 MiB local protocol messages, engine
-concurrency derived from configured CPU (2x, max 64), 128 retained response transactions,
+concurrency derived from configured CPU (`min(max(cpu*4, 4), 64)`), 128 retained response transactions,
 1000 queued node events, drained up to 700 per heartbeat (comfortably under the panel's 1 MiB
 Receive cap even at every bounded field's maximum; higher than that risked an under-drained
 queue counting most block events as Dropped under sustained load, the previous batch size was
@@ -444,14 +444,17 @@ active profile is a separately compiled Coraza+CRS instance with its own memory 
 not 32, and actual memory use under many distinct profiles is not measured here — see
 "Isolation and resource limits".
 
-Edge admits as many concurrent inspections as the running plugin's slot count (the same 2x-CPU
-figure, reported by the agent's plugin manager), defaulting to 32 before any plugin has started;
-past that it rejects immediately (the request's failure policy applies). Within the engine
-itself, a request that cannot get a slot the instant it arrives waits instead, bounded by its
-own context's deadline (the inspection timeout), rather than failing instantly; a context with
-no deadline still fails instantly, since there would be nothing to bound the wait by. The two
-bounds together mean a brief burst above the engine's own concurrency queues briefly rather than
-failing, while a sustained excess still fails fast at the edge instead of piling up unboundedly.
+Edge admits as many concurrent inspections as the running plugin's slot count (the same
+`min(max(cpu*4, 4), 64)` figure, reported live by the agent's plugin manager), defaulting to 32
+before any plugin has started. Short bursts above that capacity wait in a bounded FIFO queue
+(at most 256 waiters) sharing the request's inspection timeout budget instead of rejecting
+immediately; a waiter whose budget expires or that arrives when the queue is full follows the
+profile's failure policy and increments `edge_waf_queue_rejected_total{reason="timeout|full"}`
+(exposed alongside `edge_waf_in_flight`, `edge_waf_capacity`, and `edge_waf_queued` on
+`/_berth/metrics`). Within the engine itself, a request that cannot get a slot waits bounded by
+its context's deadline (a context with no deadline fails immediately). Together these bounds let
+short concurrency bursts queue briefly and be inspected cleanly while sustained overload still
+fails boundedly instead of piling up unboundedly.
 
 ## Visitor IP and Cloudflare
 

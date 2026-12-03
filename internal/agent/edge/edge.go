@@ -101,8 +101,15 @@ type Server struct {
 	// wafInFlight/wafCapacity bound concurrent WAF inspections. Capacity defaults to 32 and is
 	// kept aligned with the plugin's advertised slot count (see wafCapacityReporter) rather than
 	// a fixed guess, so the edge does not admit more concurrent inspections than the engine
-	// actually has room for.
-	wafInFlight atomic.Int64
+	// actually has room for. Short bursts above wafCapacity wait in a bounded FIFO queue
+	// (wafWaiters, capped at wafQueueMax) until a slot opens or the inspection budget expires.
+	wafInFlight     atomic.Int64
+	wafSlotMu       sync.Mutex
+	wafActive       int64
+	wafWaiters      []chan struct{}
+	wafQueued       atomic.Int64
+	wafQueueFull    atomic.Uint64
+	wafQueueTimeout atomic.Uint64
 	// wafBuffering counts requests receiving their body prefix for inspection (waf.go).
 	wafBuffering atomic.Int64
 	wafCapacity  atomic.Int64
@@ -207,8 +214,8 @@ func New(cfg Config) *Server {
 		s.tr = &http.Transport{
 			Proxy:                 nil,
 			DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-			MaxIdleConns:          256,
-			MaxIdleConnsPerHost:   32,
+			MaxIdleConns:          1024,
+			MaxIdleConnsPerHost:   256,
 			IdleConnTimeout:       90 * time.Second,
 			ExpectContinueTimeout: time.Second,
 		}
@@ -432,7 +439,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		// rejections while slots sit idle) the engine's real slot count.
 		if cw, ok := s.cfg.WAF.(wafCapacityReporter); ok {
 			if c := cw.Capacity(); c > 0 {
-				s.wafCapacity.Store(int64(min(max(c, 1), 1024)))
+				s.setWAFCapacity(int64(min(max(c, 1), 1024)))
 			}
 		}
 	}

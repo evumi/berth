@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/wafengine"
+	"github.com/evumi/berth/internal/wafwire"
 )
 
 var version = "dev"
@@ -45,7 +46,7 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	engine := wafengine.New(version, runtime.GOMAXPROCS(0)*2)
+	engine := wafengine.New(version, wafwire.Concurrency(runtime.GOMAXPROCS(0)))
 	defer engine.Close()
 	go func() {
 		tick := time.NewTicker(time.Minute)

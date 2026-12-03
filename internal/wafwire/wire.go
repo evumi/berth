@@ -19,6 +19,11 @@ const Protocol = 2
 const MaxProfiles = 32
 const MaxMessage = 4 << 20
 
+// Concurrency is how many concurrent Coraza inspections the engine runs for a given CPU
+// budget (cpu_limit / GOMAXPROCS). Both berth-waf and the agent's admission size themselves
+// from this helper so they agree without an extra round trip.
+func Concurrency(cpu int) int { return min(max(cpu*4, 4), 64) }
+
 // ResponseTransactions is how many inspected requests the engine keeps while their responses
 // are awaited (response_headers), for a plugin memory budget in MiB. The engine sizes itself
 // with it (from GOMEMLIMIT, which the agent sets from the budget) and the agent admits no more
@@ -86,7 +91,7 @@ type Client struct{ HTTP *http.Client }
 func NewClient(socket string) *Client {
 	return &Client{HTTP: &http.Client{Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}, MaxIdleConns: 32, MaxIdleConnsPerHost: 32, IdleConnTimeout: time.Minute}, Timeout: 30 * time.Second}}
+	}, MaxIdleConns: 64, MaxIdleConnsPerHost: 64, IdleConnTimeout: time.Minute}, Timeout: 30 * time.Second}}
 }
 func (c *Client) Close() { c.HTTP.CloseIdleConnections() }
 func (c *Client) Call(ctx context.Context, path string, in, out any) error {

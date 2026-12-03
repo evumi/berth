@@ -629,3 +629,56 @@ func TestEdgeTracingSecurityGuardsAndInterimStatus(t *testing.T) {
 		r()
 	}
 }
+
+func TestEdgeSpanDropStatsAndMetrics(t *testing.T) {
+	now := time.Date(2026, 12, 1, 16, 0, 0, 0, time.UTC)
+	srv := New(Config{Now: func() time.Time { return now }})
+
+	// Fill per-host in-flight cap (8) then trigger 1 in-flight drop.
+	var rels []func()
+	for i := 0; i < maxEdgeSpanInFlightPerHost; i++ {
+		rel, ok := srv.rum.allowAndAcquireEdgeSpan("app.example.com")
+		if !ok {
+			t.Fatalf("expected slot %d to succeed", i)
+		}
+		rels = append(rels, rel)
+	}
+	if _, ok := srv.rum.allowAndAcquireEdgeSpan("app.example.com"); ok {
+		t.Fatal("expected in-flight cap drop")
+	}
+	for _, r := range rels {
+		r()
+	}
+
+	// Exhaust remaining rate-limit burst (40 - 8 = 32), then trigger 2 rate-limit drops.
+	for i := maxEdgeSpanInFlightPerHost; i < edgeSpanHostBurst; i++ {
+		rel, ok := srv.rum.allowAndAcquireEdgeSpan("app.example.com")
+		if !ok {
+			t.Fatalf("expected burst token %d to succeed", i)
+		}
+		rel()
+	}
+	for range 2 {
+		if _, ok := srv.rum.allowAndAcquireEdgeSpan("app.example.com"); ok {
+			t.Fatal("expected rate-limit drop after burst exhausted")
+		}
+	}
+
+	stats := srv.OTelEdgeSpanStats()
+	if stats.Emitted != edgeSpanHostBurst || stats.DroppedInFlight != 1 || stats.DroppedRateLimit != 2 {
+		t.Fatalf("unexpected OTelEdgeSpanStats: %+v", stats)
+	}
+
+	var buf bytes.Buffer
+	srv.writeMetrics(&buf)
+	out := buf.String()
+	for _, want := range []string{
+		fmt.Sprintf("edge_otel_spans_emitted_total %d\n", edgeSpanHostBurst),
+		`edge_otel_spans_dropped_total{reason="rate_limit"} 2`,
+		`edge_otel_spans_dropped_total{reason="in_flight"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q:\n%s", want, out)
+		}
+	}
+}

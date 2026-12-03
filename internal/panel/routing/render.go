@@ -303,7 +303,8 @@ type httpConf struct {
 }
 
 type serversTransport struct {
-	ForwardingTimeouts forwardingTimeouts `yaml:"forwardingTimeouts"`
+	MaxIdleConnsPerHost int                `yaml:"maxIdleConnsPerHost,omitempty"`
+	ForwardingTimeouts  forwardingTimeouts `yaml:"forwardingTimeouts"`
 }
 
 type forwardingTimeouts struct {
@@ -474,7 +475,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 		}}
 	}
 	d.HTTP.ServersTransports = map[string]serversTransport{
-		tenantTransport: {ForwardingTimeouts: forwardingTimeouts{DialTimeout: "3s"}},
+		tenantTransport: {MaxIdleConnsPerHost: 256, ForwardingTimeouts: forwardingTimeouts{DialTimeout: "3s"}},
 	}
 	d.HTTP.Middlewares[retryMiddleware] = middleware{Retry: &retryMW{Attempts: 2, InitialInterval: "100ms"}}
 	d.HTTP.Middlewares[redirectMW] = middleware{RedirectScheme: &redirectScheme{Scheme: "https", Permanent: true}}

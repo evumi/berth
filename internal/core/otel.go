@@ -321,15 +321,13 @@ func (s *ServiceOTel) EffectiveStoreNormalRatio() float64 {
 	return 0.1
 }
 
-// EffectiveTracesSamplerRatio returns the SDK head sampling ratio (prod default 1.0, preview 0.1).
+// EffectiveTracesSamplerRatio returns the SDK head sampling ratio (default 0.1 for both
+// production and previews; error and slow traces remain 100% retained by berth-otel).
 func (s *ServiceOTel) EffectiveTracesSamplerRatio(kind EnvKind) float64 {
 	if s != nil && s.TracesSamplerRatio != nil {
 		return *s.TracesSamplerRatio
 	}
-	if kind == EnvPreview {
-		return 0.1
-	}
-	return 1.0
+	return 0.1
 }
 
 // OTelDestinationHeader is metadata for one custom header; values stay sealed.

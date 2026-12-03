@@ -420,7 +420,7 @@ func (d *dispatcher) execute(ctx context.Context, id string, msg *agentpb.PanelM
 func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessage) *agentpb.CommandResult {
 	switch c := msg.GetCmd().(type) {
 	case *agentpb.PanelMessage_Run:
-		req := d.withDatabaseHosts(ctx, d.withS3Host(d.withKVURL(d.withConfigURL(ctx, c.Run))))
+		req := d.withDatabaseHosts(ctx, d.withS3Host(d.withKVURL(ctx, d.withConfigURL(ctx, c.Run))))
 		req, otelReg := d.withOtelEnv(ctx, req)
 		started := false
 		defer func() {

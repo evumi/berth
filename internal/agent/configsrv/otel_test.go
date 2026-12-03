@@ -105,6 +105,8 @@ func TestPlannedOtelEndpointsLazyBridge(t *testing.T) {
 	}}
 	s := New(Config{
 		Port:         7300,
+		KVPort:       7301,
+		KVReadPort:   7302,
 		Docker:       d,
 		OtelGRPCPort: 7303,
 		OtelGRPCHandler: func(w http.ResponseWriter, r *http.Request, network string) {
@@ -117,7 +119,17 @@ func TestPlannedOtelEndpointsLazyBridge(t *testing.T) {
 	if got := s.Network(ctx, "berth-lazy"); got != "" {
 		t.Fatalf("expected empty active Network() on unbound bridge, got %q", got)
 	}
-	// PlannedOtelEndpoints still predicts the bridge endpoints so container #1 receives real URLs.
+	// Planned helpers still predict the bridge endpoints so container #1 receives real URLs.
+	if gw := s.PlannedGateway(ctx, "berth-lazy"); gw != "198.51.100.1" {
+		t.Fatalf("planned gateway = %q, want 198.51.100.1", gw)
+	}
+	if cfgURL := s.PlannedConfigURL(ctx, "berth-lazy"); cfgURL != "http://198.51.100.1:7300" {
+		t.Fatalf("planned config URL = %q, want http://198.51.100.1:7300", cfgURL)
+	}
+	kvHP, kvReadHP := s.PlannedKVEndpoints(ctx, "berth-lazy")
+	if kvHP != "198.51.100.1:7301" || kvReadHP != "198.51.100.1:7302" {
+		t.Fatalf("planned KV = (%q, %q), want (198.51.100.1:7301, 198.51.100.1:7302)", kvHP, kvReadHP)
+	}
 	httpBase, grpcHP := s.PlannedOtelEndpoints(ctx, "berth-lazy")
 	if httpBase != "http://198.51.100.1:7300" {
 		t.Fatalf("planned httpBase = %q, want http://198.51.100.1:7300", httpBase)

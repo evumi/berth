@@ -720,7 +720,7 @@ export function installOTelMock({ on, json, err, flag }: Hooks) {
     const protocol = svc.otel?.protocol === 'grpc' && (platformSettings.grpc_port ?? 0) > 0 ? 'grpc' : 'http/protobuf'
     const svcName = svc.otel?.service_name || svc.slug
     const signals = svc.otel?.signals?.length ? svc.otel.signals : ['traces', 'metrics', 'logs']
-    const ratio = svc.otel?.traces_sampler_ratio ?? (env.kind === 'preview' ? 0.1 : 1.0)
+    const ratio = svc.otel?.traces_sampler_ratio ?? 0.1
     const endpoint = protocol === 'grpc' ? `http://172.20.0.1:${platformSettings.grpc_port}` : 'http://172.20.0.1:7300/v1/otel'
     const attrs = [
       `deployment.environment.name=${env.name}`,

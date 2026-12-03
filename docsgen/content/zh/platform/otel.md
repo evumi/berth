@@ -59,7 +59,7 @@ Berth 以独立签名节点插件（`berth-otel`）的形式提供 OpenTelemetry
 | `OTEL_SERVICE_NAME` | 自定义 `service_name` 或服务 slug | 已加入 `core.PublicLogVariable` 公开诊断变量白名单 |
 | `OTEL_RESOURCE_ATTRIBUTES` | `deployment.environment.name=...,berth.org=...,berth.project=...,berth.environment=...,berth.service=...` | 与用户自定义属性合并；入站时 `berth.*` 属性强制锁定 |
 | `OTEL_TRACES_EXPORTER`、`OTEL_METRICS_EXPORTER`、`OTEL_LOGS_EXPORTER` | `otlp` 或 `none` | 对应已启用的 `signals` |
-| `OTEL_TRACES_SAMPLER`、`OTEL_TRACES_SAMPLER_ARG` | `parentbased_traceidratio` 与采样率 | 生产默认 `1.0`，Preview 默认 `0.1` |
+| `OTEL_TRACES_SAMPLER`、`OTEL_TRACES_SAMPLER_ARG` | `parentbased_traceidratio` 与采样率 | 生产与 Preview 默认均为 `0.1`（错误与慢请求链路在节点侧仍保持 100% 留存） |
 
 - **协议与校验**：HTTP 接口接收 `POST /v1/otel/v1/{traces,metrics,logs}`，同时支持 `application/x-protobuf` 与 `application/json` 以及 `Content-Encoding: gzip`（流式解压上限 `1 MiB`，超限返回 `413`）。网桥 OTLP/gRPC 监听 `--otel-grpc-port`（默认 `7303`，可设 `off`）。入站校验 `AnyValue` 嵌套深度 ≤ `8`、单请求条目数 ≤ `2048`（超限返回 `400`）。
 - **单实例鉴权与重启无中断**：`berth-agent` 使用 `<DataDir>/otel.key`（`0600`）按 `envID|instanceID|deploymentID` 确定性派生 `botel_<hmac>`，校验请求确实来自容器所属的 `berth-<envID>` 网桥，并执行单实例（`50 req/s`、`2 MiB/s`）与单组织（`200 req/s`、`8 MiB/s`）限流（超限返 `429` + `Retry-After: 1`）。agent 重启时从运行容器标签重建令牌表和脱敏器，业务容器无需重启。

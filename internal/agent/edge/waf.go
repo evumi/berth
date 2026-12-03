@@ -110,10 +110,150 @@ const (
 	// wafBufferingMax bounds the requests whose body prefix is being received for inspection
 	// (at the largest body limit, 1 MiB each).
 	wafBufferingMax = 256
+	// wafQueueMax bounds requests waiting for an inspection slot when all engine slots are
+	// busy. Waiters share the inspection timeout budget so short bursts queue briefly and get
+	// inspected instead of immediately failing closed (503) or silently bypassing (fail-open).
+	wafQueueMax = 256
 	// wafPerKiB is the inspection time allowed per KiB of body on top of the configured
-	// timeout: measured at 3 to 5 ms per KiB for form and JSON bodies at paranoia level 1.
-	wafPerKiB = 6 * time.Millisecond
+	// timeout: measured at ~17 ms per KiB for JSON bodies on 2 vCPU nodes at paranoia level 1.
+	wafPerKiB = 20 * time.Millisecond
 )
+
+// wafInspectBudget computes the inspection timeout budget for a request with bodyBytes of
+// inspected body, rounding fractional KiB up so small multi-KiB JSON bodies do not time out.
+func wafInspectBudget(timeoutMS, bodyBytes int) time.Duration {
+	kib := 0
+	if bodyBytes > 0 {
+		kib = (bodyBytes + 1023) / 1024
+	}
+	return time.Duration(timeoutMS)*time.Millisecond + time.Duration(kib)*wafPerKiB
+}
+
+// wafSlotLimit returns how many concurrent request inspections the edge will admit to the
+// engine. Read from the plugin on admission (an atomic load) so capacity stays aligned even if
+// the plugin starts or restarts with a new CPU budget between Apply calls.
+func (s *Server) wafSlotLimit() int64 {
+	if cw, ok := s.cfg.WAF.(wafCapacityReporter); ok {
+		if c := cw.Capacity(); c > 0 {
+			return int64(min(max(c, 1), 1024))
+		}
+	}
+	return max(s.wafCapacity.Load(), 1)
+}
+
+// WAFQueueStats reports request-phase WAF inspection slot utilization and queue rejections.
+type WAFQueueStats struct {
+	InFlight, Capacity, Queued int64
+	RejectedFull               uint64
+	RejectedTimeout            uint64
+}
+
+// WAFQueue returns the current request-phase WAF admission counters (also on /_berth/metrics).
+func (s *Server) WAFQueue() WAFQueueStats {
+	return WAFQueueStats{
+		InFlight:        s.wafInFlight.Load(),
+		Capacity:        s.wafSlotLimit(),
+		Queued:          s.wafQueued.Load(),
+		RejectedFull:    s.wafQueueFull.Load(),
+		RejectedTimeout: s.wafQueueTimeout.Load(),
+	}
+}
+
+func (s *Server) setWAFCapacity(c int64) {
+	if c < 1 {
+		c = 1
+	}
+	s.wafSlotMu.Lock()
+	s.wafCapacity.Store(c)
+	s.wakeWAFWaitersLocked(s.wafSlotLimit())
+	s.wafInFlight.Store(s.wafActive)
+	s.wafSlotMu.Unlock()
+}
+
+// wakeWAFWaitersLocked wakes queued waiters in FIFO order up to cap. Caller holds wafSlotMu.
+func (s *Server) wakeWAFWaitersLocked(cap int64) {
+	for s.wafActive < cap && len(s.wafWaiters) > 0 {
+		ch := s.wafWaiters[0]
+		s.wafWaiters[0] = nil
+		s.wafWaiters = s.wafWaiters[1:]
+		s.wafQueued.Add(-1)
+		s.wafActive++
+		close(ch)
+	}
+	if len(s.wafWaiters) == 0 {
+		s.wafWaiters = nil
+	}
+}
+
+// acquireWAFSlot reserves one of the node's wafCapacity engine slots, waiting in FIFO order
+// (bounded by wafQueueMax and ctx's deadline) when all slots are busy.
+func (s *Server) acquireWAFSlot(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		s.wafQueueTimeout.Add(1)
+		return false
+	}
+	s.wafSlotMu.Lock()
+	cap := s.wafSlotLimit()
+	s.wakeWAFWaitersLocked(cap)
+	if s.wafActive < cap {
+		s.wafActive++
+		s.wafInFlight.Store(s.wafActive)
+		s.wafSlotMu.Unlock()
+		return true
+	}
+	s.wafInFlight.Store(s.wafActive)
+	if len(s.wafWaiters) >= wafQueueMax {
+		s.wafSlotMu.Unlock()
+		s.wafQueueFull.Add(1)
+		return false
+	}
+	ch := make(chan struct{})
+	s.wafWaiters = append(s.wafWaiters, ch)
+	s.wafQueued.Add(1)
+	s.wafSlotMu.Unlock()
+
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		s.wafSlotMu.Lock()
+		select {
+		case <-ch:
+			// releaseWAFSlot already transferred ownership of an active slot to us; pass it on.
+			s.releaseWAFSlotLocked()
+		default:
+			for i, w := range s.wafWaiters {
+				if w == ch {
+					copy(s.wafWaiters[i:], s.wafWaiters[i+1:])
+					s.wafWaiters[len(s.wafWaiters)-1] = nil
+					s.wafWaiters = s.wafWaiters[:len(s.wafWaiters)-1]
+					s.wafQueued.Add(-1)
+					break
+				}
+			}
+			if len(s.wafWaiters) == 0 {
+				s.wafWaiters = nil
+			}
+		}
+		s.wafSlotMu.Unlock()
+		s.wafQueueTimeout.Add(1)
+		return false
+	}
+}
+
+func (s *Server) releaseWAFSlot() {
+	s.wafSlotMu.Lock()
+	s.releaseWAFSlotLocked()
+	s.wafSlotMu.Unlock()
+}
+
+func (s *Server) releaseWAFSlotLocked() {
+	if s.wafActive > 0 {
+		s.wafActive--
+	}
+	s.wakeWAFWaitersLocked(s.wafSlotLimit())
+	s.wafInFlight.Store(s.wafActive)
+}
 
 func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry, rid string) bool {
 	p := e.waf
@@ -206,13 +346,20 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		req.Body = saved[:min(len(saved), p.BodyLimitKB*1024)]
 	}
 	doneBuffering()
-	// Capacity is kept aligned with the plugin's advertised slot count (see Apply), not a fixed
-	// guess, so this neither admits more than the engine can run nor rejects while slots are idle.
-	if s.wafInFlight.Add(1) > s.wafCapacity.Load() {
-		s.wafInFlight.Add(-1)
+	// The inspection timeout starts only now, so it budgets the slot wait + engine call alone
+	// rather than however long the client took to upload the body prefix above. Inspecting a
+	// body takes time in proportion to its size, so the configured timeout is the budget of a
+	// request without one and each KiB (rounded up) adds wafPerKiB to it.
+	budget := wafInspectBudget(p.TimeoutMS, len(req.Body))
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
+	defer cancel()
+	// Capacity is kept aligned with the plugin's advertised slot count (see Apply). Bursts
+	// above capacity wait briefly in a bounded FIFO queue up to the inspection budget instead
+	// of immediately rejecting or silently bypassing under fail-open.
+	if !s.acquireWAFSlot(ctx) {
 		return unavailable()
 	}
-	defer s.wafInFlight.Add(-1)
+	defer s.releaseWAFSlot()
 	state, _ := r.Context().Value(wafResponseKey{}).(*wafResponseState)
 	if state != nil {
 		// The engine keeps this request's transaction until its response headers arrive, and
@@ -240,14 +387,6 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 			req.Transaction = state.token
 		}
 	}
-	// The inspection timeout starts only now, so it budgets the engine call alone rather than
-	// however long the client took to upload the body prefix above. Inspecting a body takes
-	// time in proportion to its size (a few milliseconds per KiB), so the configured timeout
-	// is the budget of a request without one and each KiB adds to it: with one fixed value a
-	// padded body would time out, which fail-open passes uninspected and fail-closed refuses.
-	budget := time.Duration(p.TimeoutMS)*time.Millisecond + time.Duration(len(req.Body)/1024)*wafPerKiB
-	ctx, cancel := context.WithTimeout(r.Context(), budget)
-	defer cancel()
 	v, err := s.cfg.WAF.Inspect(ctx, req)
 	if err != nil {
 		return unavailable()

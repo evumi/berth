@@ -131,7 +131,7 @@ export function ServiceOTelSettings({
       service_name: form.serviceName.trim(),
       protocol: form.protocol,
       signals: form.signals.length ? form.signals : ['traces'],
-      ...(form.samplerRatio.trim() !== '' ? { traces_sampler_ratio: clampRatio(form.samplerRatio, 1) } : {}),
+      ...(form.samplerRatio.trim() !== '' ? { traces_sampler_ratio: clampRatio(form.samplerRatio, 0.1) } : {}),
       slow_threshold_ms: Math.max(10, Math.round(Number(form.slowThresholdMs) || 500)),
       ...(form.storeNormalRatio.trim() !== '' ? { store_normal_ratio: clampRatio(form.storeNormalRatio, 0.1) } : {}),
       include_previews: form.includePreviews,

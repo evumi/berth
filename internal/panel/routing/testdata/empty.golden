@@ -65,7 +65,7 @@ http:
         customResponseHeaders:
           X-Robots-Tag: noindex
   services:
-    berth-config-7155d563c204b1c6ae53eb095bf4bba32fdee2772e527af2f8afd24fe89a1b3b:
+    berth-config-a8892cbd50eb59b974ef4a401f485bc64ec83c513606644c19c47e4d59547d06:
       loadBalancer:
         servers:
           - url: http://127.0.0.1:1
@@ -77,5 +77,6 @@ http:
         passHostHeader: true
   serversTransports:
     berth-backends:
+      maxIdleConnsPerHost: 256
       forwardingTimeouts:
         dialTimeout: 3s

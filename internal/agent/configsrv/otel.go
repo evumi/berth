@@ -31,25 +31,22 @@ func (s *Server) OtelGRPCURL(network string) string {
 	return ""
 }
 
-// PlannedOtelEndpoints returns the config listener base URL and optional OTLP/gRPC host:port
-// for network, falling back to the engine's configured gateway IP when the bridge interface
-// does not exist in the kernel yet (Podman netavark creates the bridge only when the first
-// container on that network starts).
-func (s *Server) PlannedOtelEndpoints(ctx context.Context, network string) (httpURL, grpcAddr string) {
+// PlannedGateway returns the active bridge gateway IP of network, falling back to the
+// engine's configured gateway IP when the bridge interface does not exist in the kernel yet
+// (Podman netavark creates the bridge only when the first container on that network starts).
+func (s *Server) PlannedGateway(ctx context.Context, network string) string {
 	if !s.Enabled() {
-		return "", ""
+		return ""
 	}
-	httpURL = s.URL(network)
-	grpcAddr = s.OtelGRPCURL(network)
-	if httpURL != "" {
-		return httpURL, grpcAddr
+	if gw := s.Gateway(network); gw != "" {
+		return gw
 	}
 	if s.cfg.Docker == nil {
-		return "", ""
+		return ""
 	}
 	n, ok, err := s.cfg.Docker.EnvNetwork(ctx, network)
 	if err != nil || !ok {
-		return "", ""
+		return ""
 	}
 	var best netip.Addr
 	for _, gw := range n.Gateways {
@@ -65,12 +62,69 @@ func (s *Server) PlannedOtelEndpoints(ctx context.Context, network string) (http
 		}
 	}
 	if !best.IsValid() {
+		return ""
+	}
+	return best.String()
+}
+
+// PlannedConfigURL returns the active config listener URL for network, or the predicted
+// bridge gateway URL before a lazy Podman netavark bridge is instantiated.
+func (s *Server) PlannedConfigURL(ctx context.Context, network string) string {
+	if !s.Enabled() {
+		return ""
+	}
+	if u := s.URL(network); u != "" {
+		return u
+	}
+	gw := s.PlannedGateway(ctx, network)
+	if gw == "" {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(gw, strconv.Itoa(s.cfg.Port))
+}
+
+// PlannedKVEndpoints returns the KV proxy and optional KV read-only host:port endpoints for
+// network, falling back to the predicted bridge gateway IP on a lazy Podman netavark bridge.
+func (s *Server) PlannedKVEndpoints(ctx context.Context, network string) (kvAddr, kvReadAddr string) {
+	if !s.Enabled() || s.cfg.KVPort <= 0 {
 		return "", ""
 	}
-	key := best.String()
-	httpURL = "http://" + net.JoinHostPort(key, strconv.Itoa(s.cfg.Port))
+	kvAddr = s.KVURL(network)
+	kvReadAddr = s.KVReadURL(network)
+	if kvAddr != "" {
+		return kvAddr, kvReadAddr
+	}
+	gw := s.PlannedGateway(ctx, network)
+	if gw == "" {
+		return "", ""
+	}
+	kvAddr = net.JoinHostPort(gw, strconv.Itoa(s.cfg.KVPort))
+	if s.cfg.KVReadPort > 0 {
+		kvReadAddr = net.JoinHostPort(gw, strconv.Itoa(s.cfg.KVReadPort))
+	}
+	return kvAddr, kvReadAddr
+}
+
+// PlannedOtelEndpoints returns the config listener base URL and optional OTLP/gRPC host:port
+// for network, falling back to the engine's configured gateway IP when the bridge interface
+// does not exist in the kernel yet (Podman netavark creates the bridge only when the first
+// container on that network starts).
+func (s *Server) PlannedOtelEndpoints(ctx context.Context, network string) (httpURL, grpcAddr string) {
+	if !s.Enabled() {
+		return "", ""
+	}
+	httpURL = s.URL(network)
+	grpcAddr = s.OtelGRPCURL(network)
+	if httpURL != "" {
+		return httpURL, grpcAddr
+	}
+	gw := s.PlannedGateway(ctx, network)
+	if gw == "" {
+		return "", ""
+	}
+	httpURL = "http://" + net.JoinHostPort(gw, strconv.Itoa(s.cfg.Port))
 	if s.cfg.OtelGRPCPort > 0 {
-		grpcAddr = net.JoinHostPort(key, strconv.Itoa(s.cfg.OtelGRPCPort))
+		grpcAddr = net.JoinHostPort(gw, strconv.Itoa(s.cfg.OtelGRPCPort))
 	}
 	return httpURL, grpcAddr
 }

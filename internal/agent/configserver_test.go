@@ -323,3 +323,81 @@ func TestDispatcherOtelEnvUsesPlannedEndpointsOnLazyBridge(t *testing.T) {
 		t.Fatalf("config.Network called %d times, want >= 2 (pre-run + post-run bind)", netCalls)
 	}
 }
+
+type lazyAllConfig struct {
+	*fakeConfig
+	plannedGW     map[string]string
+	plannedConfig map[string]string
+	plannedKV     map[string]string
+	plannedKVRead map[string]string
+}
+
+func (l *lazyAllConfig) KVURL(string) string     { return "" }
+func (l *lazyAllConfig) KVReadURL(string) string { return "" }
+func (l *lazyAllConfig) Gateway(string) string   { return "" }
+func (l *lazyAllConfig) PlannedGateway(_ context.Context, network string) string {
+	return l.plannedGW[network]
+}
+func (l *lazyAllConfig) PlannedConfigURL(_ context.Context, network string) string {
+	return l.plannedConfig[network]
+}
+func (l *lazyAllConfig) PlannedKVEndpoints(_ context.Context, network string) (string, string) {
+	return l.plannedKV[network], l.plannedKVRead[network]
+}
+
+// On Podman (netavark), the bridge interface appears only once container #1 starts. Container #1
+// must still receive real gateway URLs for BERTH_CONFIG_URL, LIBSQL_URL, BERTH_KV_URL,
+// BERTH_KV_READ_URL, and shared preview DB/S3 hosts instead of unresolvable placeholder hosts.
+func TestDispatcherKVAndConfigUsePlannedEndpointsOnLazyBridge(t *testing.T) {
+	ctx := context.Background()
+	s := newSink()
+	rt := &recRuntime{fakeRuntime: &fakeRuntime{}}
+	d := newTestDispatcher(t, rt.fakeRuntime, s)
+	d.rt = rt
+	d.config = &lazyAllConfig{
+		fakeConfig:    &fakeConfig{urls: map[string]string{}},
+		plannedGW:     map[string]string{"berth-env_pod": "10.89.4.1"},
+		plannedConfig: map[string]string{"berth-env_pod": "http://10.89.4.1:7300"},
+		plannedKV:     map[string]string{"berth-env_pod": "10.89.4.1:7301"},
+		plannedKVRead: map[string]string{"berth-env_pod": "10.89.4.1:7302"},
+	}
+
+	req := &agentpb.RunContainer{
+		InstanceId:    "inst_pod1",
+		Image:         "busybox",
+		Name:          "berth-pod1",
+		Network:       "berth-env_pod",
+		ConfigGateway: true,
+		KvGateway:     true,
+		KvReadGateway: true,
+		DatabaseHosts: []string{"pg-shared.env-abc.berth.internal"},
+		Env: map[string]string{
+			"BERTH_CONFIG_URL":  "https://panel.example.com",
+			"LIBSQL_URL":        "http://berth-d2-gateway.invalid/v1/d2",
+			"BERTH_KV_URL":      "redis://env-x:secret@kv.berth.invalid:6379/0",
+			"BERTH_KV_READ_URL": "redis://env-x:secret@kv-read.berth.invalid:6379/0",
+		},
+	}
+	d.handle(ctx, ctx, &agentpb.PanelMessage{RequestId: "r-pod1", Cmd: &agentpb.PanelMessage_Run{Run: req}})
+	if res := s.nextResult(t, "r-pod1"); !res.GetOk() {
+		t.Fatalf("run failed: %v", res)
+	}
+	rt.mu.Lock()
+	got := rt.runs[len(rt.runs)-1]
+	rt.mu.Unlock()
+	if got.GetEnv()["BERTH_CONFIG_URL"] != "http://10.89.4.1:7300" {
+		t.Fatalf("BERTH_CONFIG_URL = %q", got.GetEnv()["BERTH_CONFIG_URL"])
+	}
+	if got.GetEnv()["LIBSQL_URL"] != "http://10.89.4.1:7300/v1/d2" {
+		t.Fatalf("LIBSQL_URL = %q", got.GetEnv()["LIBSQL_URL"])
+	}
+	if got.GetEnv()["BERTH_KV_URL"] != "redis://env-x:secret@10.89.4.1:7301/0" {
+		t.Fatalf("BERTH_KV_URL = %q", got.GetEnv()["BERTH_KV_URL"])
+	}
+	if got.GetEnv()["BERTH_KV_READ_URL"] != "redis://env-x:secret@10.89.4.1:7302/0" {
+		t.Fatalf("BERTH_KV_READ_URL = %q", got.GetEnv()["BERTH_KV_READ_URL"])
+	}
+	if len(got.GetDatabaseHosts()) != 1 || got.GetDatabaseHosts()[0] != "pg-shared.env-abc.berth.internal:10.89.4.1" {
+		t.Fatalf("DatabaseHosts = %v", got.GetDatabaseHosts())
+	}
+}

@@ -62,17 +62,27 @@ type rumBucket struct {
 	lastSeen time.Time
 }
 
+// OTelEdgeSpanStats reports Berth Edge root span emission and drop counts (also on /_berth/metrics).
+type OTelEdgeSpanStats struct {
+	Emitted          uint64
+	DroppedRateLimit uint64
+	DroppedInFlight  uint64
+}
+
 type otelRUMState struct {
-	now            func() time.Time
-	mu             sync.Mutex
-	inFlight       int
-	hostFlight     map[string]int
-	hostLimit      map[string]*rumBucket
-	ipByHost       map[string]map[string]*rumBucket // host -> clientIP -> bucket
-	totalIPCount   int
-	edgeInFlight   int
-	edgeHostFlight map[string]int
-	edgeHostLimit  map[string]*rumBucket
+	now                     func() time.Time
+	mu                      sync.Mutex
+	inFlight                int
+	hostFlight              map[string]int
+	hostLimit               map[string]*rumBucket
+	ipByHost                map[string]map[string]*rumBucket // host -> clientIP -> bucket
+	totalIPCount            int
+	edgeInFlight            int
+	edgeHostFlight          map[string]int
+	edgeHostLimit           map[string]*rumBucket
+	edgeSpanEmitted         uint64
+	edgeSpanDroppedRate     uint64
+	edgeSpanDroppedInFlight uint64
 }
 
 func newOTelRUMState(now func() time.Time) *otelRUMState {
@@ -121,6 +131,7 @@ func (st *otelRUMState) allowAndAcquireEdgeSpan(host string) (release func(), ok
 	defer st.mu.Unlock()
 
 	if st.edgeInFlight >= maxEdgeSpanInFlight || st.edgeHostFlight[host] >= maxEdgeSpanInFlightPerHost {
+		st.edgeSpanDroppedInFlight++
 		return nil, false
 	}
 	hb := st.edgeHostLimit[host]
@@ -136,9 +147,11 @@ func (st *otelRUMState) allowAndAcquireEdgeSpan(host string) (release func(), ok
 	}
 	hb.lastSeen = now
 	if !hb.lim.AllowN(now, 1) {
+		st.edgeSpanDroppedRate++
 		return nil, false
 	}
 
+	st.edgeSpanEmitted++
 	st.edgeInFlight++
 	st.edgeHostFlight[host]++
 	return func() {
@@ -151,6 +164,27 @@ func (st *otelRUMState) allowAndAcquireEdgeSpan(host string) (release func(), ok
 		}
 		st.mu.Unlock()
 	}, true
+}
+
+func (st *otelRUMState) edgeSpanStats() OTelEdgeSpanStats {
+	if st == nil {
+		return OTelEdgeSpanStats{}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return OTelEdgeSpanStats{
+		Emitted:          st.edgeSpanEmitted,
+		DroppedRateLimit: st.edgeSpanDroppedRate,
+		DroppedInFlight:  st.edgeSpanDroppedInFlight,
+	}
+}
+
+// OTelEdgeSpanStats returns Berth Edge root span emission and drop counters (also on /_berth/metrics).
+func (s *Server) OTelEdgeSpanStats() OTelEdgeSpanStats {
+	if s.rum == nil {
+		return OTelEdgeSpanStats{}
+	}
+	return s.rum.edgeSpanStats()
 }
 
 func evictOldestIP(m map[string]*rumBucket) bool {

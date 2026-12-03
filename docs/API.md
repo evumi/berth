@@ -560,7 +560,7 @@ Service body rules:
   east-west proxy (for example OTLP `4317`/`4318` imported from Docker Compose `expose:` on
   self-hosted collector services).
 - `otel` (default `null`): per-service OpenTelemetry settings (`{mode?: "auto"|"on"|"off",
-  service_name?, protocol?: "http/protobuf"|"grpc", traces_sampler_ratio? (0–1),
+  service_name?, protocol?: "http/protobuf"|"grpc", traces_sampler_ratio? (0–1, default 0.1),
   slow_threshold_ms? (0–60000, default 500), store_normal_ratio? (0–1, default 0.1),
   signals?: ["traces"|"metrics"|"logs"], include_previews?, edge_tracing?, browser_rum?,
   browser_allowed_origins? (≤ 16 explicit https:// origins, no wildcards),

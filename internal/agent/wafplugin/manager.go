@@ -738,16 +738,16 @@ func (m *Manager) start(d *agentpb.SetWAFPlugin) error {
 }
 
 // Capacity reports how many concurrent inspections the running plugin can accept, so the edge
-// can admit no more inspections at once than the engine actually has slots for. cmd/berth-waf
-// sizes the engine at GOMAXPROCS*2 and isolatedCommand sets GOMAXPROCS from CpuLimit, so this
-// mirrors that without an extra round trip over the wire. Zero means no plugin is running; the
-// caller should keep its own default.
+// can admit no more inspections at once than the engine actually has slots for. Both
+// cmd/berth-waf and the agent derive the slot count via wafwire.Concurrency from CpuLimit /
+// GOMAXPROCS, so they agree without an extra round trip over the wire. Zero means no plugin is
+// running; the caller should keep its own default.
 func (m *Manager) Capacity() int {
 	cpu := int(m.runningCPU.Load())
 	if cpu <= 0 {
 		return 0
 	}
-	return min(cpu*2, 64)
+	return wafwire.Concurrency(cpu)
 }
 
 // ResponseCapacity reports how many inspected requests the running plugin keeps while their

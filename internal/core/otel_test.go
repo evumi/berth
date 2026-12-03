@@ -37,3 +37,18 @@ func TestNormalizeOTelPlatformStorageBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestEffectiveTracesSamplerRatioDefault(t *testing.T) {
+	var nilCfg *ServiceOTel
+	if got := nilCfg.EffectiveTracesSamplerRatio(EnvProduction); got != 0.1 {
+		t.Fatalf("prod default = %v, want 0.1", got)
+	}
+	if got := nilCfg.EffectiveTracesSamplerRatio(EnvPreview); got != 0.1 {
+		t.Fatalf("preview default = %v, want 0.1", got)
+	}
+	full := 1.0
+	cfg := &ServiceOTel{TracesSamplerRatio: &full}
+	if got := cfg.EffectiveTracesSamplerRatio(EnvProduction); got != 1.0 {
+		t.Fatalf("explicit override = %v, want 1.0", got)
+	}
+}

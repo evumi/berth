@@ -218,6 +218,15 @@ func TestResponseCapacityFollowsTheRunningPlugin(t *testing.T) {
 			t.Fatalf("%d MiB: %d, want %d", mb, got, wafwire.ResponseTransactions(int(mb)))
 		}
 	}
+	if got := m.Capacity(); got != 0 {
+		t.Fatalf("no plugin CPU running: %d", got)
+	}
+	for _, cpu := range []int32{1, 2, 4, 32} {
+		m.runningCPU.Store(cpu)
+		if got := m.Capacity(); got != wafwire.Concurrency(int(cpu)) {
+			t.Fatalf("%d CPU: %d, want %d", cpu, got, wafwire.Concurrency(int(cpu)))
+		}
+	}
 }
 
 // Custom rules are the edge's: the engine's /configure never sees them (its decoder rejects

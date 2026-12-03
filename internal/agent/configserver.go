@@ -82,13 +82,21 @@ func (a *agent) s3GatewayStatus() *agentpb.S3GatewayStatus {
 }
 
 // withConfigURL points BERTH_CONFIG_URL at this node's listener on the container's network
-// when the panel asked for it (config_gateway) and the listener runs; the panel's URL stays as
-// the fallback otherwise.
+// when the panel asked for it (config_gateway) and the listener runs (or is planned on a lazy
+// Podman netavark bridge, which is bound right after RunContainer starts); the panel's URL
+// stays as the fallback otherwise.
 func (d *dispatcher) withConfigURL(ctx context.Context, req *agentpb.RunContainer) *agentpb.RunContainer {
 	if !req.GetConfigGateway() || d.config == nil {
 		return req
 	}
 	u := d.config.Network(ctx, req.GetNetwork())
+	if u == "" {
+		if p, ok := d.config.(interface {
+			PlannedConfigURL(ctx context.Context, network string) string
+		}); ok {
+			u = p.PlannedConfigURL(ctx, req.GetNetwork())
+		}
+	}
 	if u == "" {
 		return req
 	}
@@ -105,9 +113,10 @@ func (d *dispatcher) withConfigURL(ctx context.Context, req *agentpb.RunContaine
 
 // withKVURL points BERTH_KV_URL at this node's KV proxy on the container's network when the
 // panel asked for it (kv_gateway): the panel's placeholder host becomes <gateway>:<kv port>.
-// Without a proxy the placeholder stays and the app cannot connect (the panel shows the node's
-// KV proxy state).
-func (d *dispatcher) withKVURL(req *agentpb.RunContainer) *agentpb.RunContainer {
+// On a lazy Podman netavark bridge whose device appears only when container #1 starts, it falls
+// back to PlannedKVEndpoints so container #1 still gets the real gateway address instead of the
+// unresolvable placeholder host. Without a proxy the placeholder stays and the app cannot connect.
+func (d *dispatcher) withKVURL(ctx context.Context, req *agentpb.RunContainer) *agentpb.RunContainer {
 	if d.config == nil {
 		return req
 	}
@@ -117,14 +126,33 @@ func (d *dispatcher) withKVURL(req *agentpb.RunContainer) *agentpb.RunContainer 
 			c = proto.Clone(req).(*agentpb.RunContainer)
 		}
 	}
+	var plannedKV, plannedKVRead string
+	plannedLoaded := false
+	loadPlanned := func() {
+		if plannedLoaded {
+			return
+		}
+		plannedLoaded = true
+		if p, ok := d.config.(interface {
+			PlannedKVEndpoints(ctx context.Context, network string) (string, string)
+		}); ok {
+			plannedKV, plannedKVRead = p.PlannedKVEndpoints(ctx, req.GetNetwork())
+		}
+	}
 	if raw, ok := req.GetEnv()[EnvKVURL]; ok && req.GetKvGateway() {
+		hp := ""
 		if kv, ok := d.config.(interface{ KVURL(network string) string }); ok {
-			if hp := kv.KVURL(req.GetNetwork()); hp != "" {
-				if u, err := url.Parse(raw); err == nil && u.Scheme == "redis" {
-					u.Host = hp
-					clone()
-					c.Env[EnvKVURL] = u.String()
-				}
+			hp = kv.KVURL(req.GetNetwork())
+		}
+		if hp == "" {
+			loadPlanned()
+			hp = plannedKV
+		}
+		if hp != "" {
+			if u, err := url.Parse(raw); err == nil && u.Scheme == "redis" {
+				u.Host = hp
+				clone()
+				c.Env[EnvKVURL] = u.String()
 			}
 		}
 	}
@@ -134,6 +162,10 @@ func (d *dispatcher) withKVURL(req *agentpb.RunContainer) *agentpb.RunContainer 
 		hp := ""
 		if kv, ok := d.config.(interface{ KVReadURL(network string) string }); ok {
 			hp = kv.KVReadURL(req.GetNetwork())
+		}
+		if hp == "" {
+			loadPlanned()
+			hp = plannedKVRead
 		}
 		u, err := url.Parse(raw)
 		clone()
@@ -155,12 +187,21 @@ func (d *dispatcher) withDatabaseHosts(ctx context.Context, req *agentpb.RunCont
 	if len(req.GetDatabaseHosts()) == 0 || d.config == nil {
 		return req
 	}
-	g, ok := d.config.(interface{ Gateway(network string) string })
-	if !ok {
+	g, hasGW := d.config.(interface{ Gateway(network string) string })
+	p, hasPlanned := d.config.(interface {
+		PlannedGateway(ctx context.Context, network string) string
+	})
+	if !hasGW && !hasPlanned {
 		return req
 	}
 	d.config.Network(ctx, req.GetNetwork())
-	gw := g.Gateway(req.GetNetwork())
+	gw := ""
+	if hasGW {
+		gw = g.Gateway(req.GetNetwork())
+	}
+	if gw == "" && hasPlanned {
+		gw = p.PlannedGateway(ctx, req.GetNetwork())
+	}
 	c := proto.Clone(req).(*agentpb.RunContainer)
 	c.DatabaseHosts = nil
 	if gw == "" {

@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -122,5 +125,159 @@ func TestInspectionBudgetGrowsWithTheBody(t *testing.T) {
 	}
 	if f.budgets[100<<10] < 10*f.budgets[0] {
 		t.Errorf("a 100 KiB body got %v against %v without one", f.budgets[100<<10], f.budgets[0])
+	}
+}
+
+func TestWAFInspectBudgetRoundsFractionalKiB(t *testing.T) {
+	if got, want := wafInspectBudget(50, 0), 50*time.Millisecond; got != want {
+		t.Fatalf("0 bytes: got %v, want %v", got, want)
+	}
+	if got, want := wafInspectBudget(50, 64), 50*time.Millisecond+wafPerKiB; got != want {
+		t.Fatalf("64 bytes: got %v, want %v", got, want)
+	}
+	if got, want := wafInspectBudget(50, 3600), 50*time.Millisecond+4*wafPerKiB; got != want {
+		t.Fatalf("3600 bytes: got %v, want %v", got, want)
+	}
+	if got, want := wafInspectBudget(50, 4096), 50*time.Millisecond+4*wafPerKiB; got != want {
+		t.Fatalf("4096 bytes: got %v, want %v", got, want)
+	}
+}
+
+type timedWAF struct {
+	fakeWAF
+	capacity int
+	delay    time.Duration
+	active   atomic.Int64
+	maxSeen  atomic.Int64
+	calls    atomic.Int64
+}
+
+func (f *timedWAF) Capacity() int { return f.capacity }
+func (f *timedWAF) Inspect(ctx context.Context, _ wafwire.Request) (wafwire.Verdict, error) {
+	cur := f.active.Add(1)
+	for {
+		prev := f.maxSeen.Load()
+		if cur <= prev || f.maxSeen.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer f.active.Add(-1)
+	f.calls.Add(1)
+	select {
+	case <-time.After(f.delay):
+		return wafwire.Verdict{Action: "allow"}, nil
+	case <-ctx.Done():
+		return wafwire.Verdict{}, ctx.Err()
+	}
+}
+
+// Short concurrency bursts above wafCapacity must wait briefly in FIFO order and get inspected
+// rather than failing closed (503) or silently bypassing (fail-open) immediately.
+func TestWAFBurstQueuesInsteadOfInstantReject(t *testing.T) {
+	f := &timedWAF{capacity: 2, delay: 4 * time.Millisecond}
+	srv, host, _ := wafHost(t, f, "closed")
+	const burst = 8
+	var okCount atomic.Int64
+	var wg sync.WaitGroup
+	for range burst {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			if srv.inspectWAF(rec, httptest.NewRequest("GET", "http://example.com/", nil), host, "burst") {
+				okCount.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if okCount.Load() != burst || f.calls.Load() != burst {
+		t.Fatalf("ok=%d calls=%d, want all %d inspected", okCount.Load(), f.calls.Load(), burst)
+	}
+	if f.maxSeen.Load() > 2 {
+		t.Fatalf("concurrent engine calls = %d, exceeded capacity 2", f.maxSeen.Load())
+	}
+	qs := srv.WAFQueue()
+	if qs.InFlight != 0 || qs.Queued != 0 {
+		t.Fatalf("residual queue state after burst: %+v", qs)
+	}
+}
+
+// Default upstream transport must keep enough idle connections per backend so concurrency past 32
+// does not churn TCP connections on every request.
+func TestDefaultUpstreamTransportPoolSizing(t *testing.T) {
+	srv := New(Config{})
+	tr, ok := srv.tr.(*http.Transport)
+	if !ok {
+		t.Fatalf("default transport = %T, want *http.Transport", srv.tr)
+	}
+	if tr.MaxIdleConns < 1024 || tr.MaxIdleConnsPerHost < 256 {
+		t.Fatalf("MaxIdleConns=%d MaxIdleConnsPerHost=%d, want >= 1024 and >= 256", tr.MaxIdleConns, tr.MaxIdleConnsPerHost)
+	}
+}
+
+func TestWAFQueueTimeoutFullAndMetrics(t *testing.T) {
+	f := &capacityWAF{capacity: 1, entered: make(chan struct{}, 2), release: make(chan struct{})}
+	srv, host, _ := wafHost(t, f, "closed")
+
+	var activeWG sync.WaitGroup
+	activeWG.Go(func() {
+		srv.inspectWAF(httptest.NewRecorder(), httptest.NewRequest("GET", "http://example.com/", nil), host, "holder")
+	})
+	<-f.entered
+
+	// Timeout rejection when the active slot stays busy past the request deadline.
+	tctx, tcancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer tcancel()
+	if srv.acquireWAFSlot(tctx) {
+		srv.releaseWAFSlot()
+		t.Fatal("expected acquireWAFSlot to time out while capacity 1 is occupied")
+	}
+
+	// Queue-full rejection once wafQueueMax waiters are already queued.
+	qctx, qcancel := context.WithCancel(context.Background())
+	var qWG sync.WaitGroup
+	for range wafQueueMax {
+		qWG.Go(func() {
+			if srv.acquireWAFSlot(qctx) {
+				srv.releaseWAFSlot()
+			}
+		})
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.WAFQueue().Queued < wafQueueMax && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if got := srv.WAFQueue().Queued; got != wafQueueMax {
+		qcancel()
+		close(f.release)
+		qWG.Wait()
+		activeWG.Wait()
+		t.Fatalf("queued = %d, want %d", got, wafQueueMax)
+	}
+	if srv.acquireWAFSlot(context.Background()) {
+		srv.releaseWAFSlot()
+		t.Fatal("expected acquireWAFSlot to reject immediately when queue is full")
+	}
+
+	var metricsBuf bytes.Buffer
+	srv.writeMetrics(&metricsBuf)
+	out := metricsBuf.String()
+	for _, want := range []string{
+		"edge_waf_in_flight 1\n",
+		"edge_waf_capacity 1\n",
+		"edge_waf_queued 256\n",
+		`edge_waf_queue_rejected_total{reason="full"} 1`,
+		`edge_waf_queue_rejected_total{reason="timeout"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q:\n%s", want, out)
+		}
+	}
+
+	qcancel()
+	qWG.Wait()
+	close(f.release)
+	activeWG.Wait()
+
+	if qs := srv.WAFQueue(); qs.InFlight != 0 || qs.Queued != 0 {
+		t.Fatalf("residual queue state after cleanup: %+v", qs)
 	}
 }

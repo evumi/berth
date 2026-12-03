@@ -800,7 +800,7 @@ func TestDynamicSamplingFallbackAndOverview(t *testing.T) {
 			t.Fatalf("bad sampling script %s was executed!", badID)
 		}
 		sp, _, _ := m.DeployOTel(ctx, fx.st.Org(fx.orgA), fx.svcA, env)
-		if sp.TracesSamplerRatio != 1.0 {
+		if sp.TracesSamplerRatio != 0.1 {
 			t.Fatalf("override not cleared for %s: %+v", badID, sp)
 		}
 	}
@@ -812,7 +812,7 @@ func TestDynamicSamplingFallbackAndOverview(t *testing.T) {
 	shouldFail = true
 	m.RefreshDynamicSampling(ctx)
 	spec2, _, err := m.DeployOTel(ctx, fx.st.Org(fx.orgA), fx.svcA, env)
-	if err != nil || spec2 == nil || spec2.TracesSamplerRatio != 1.0 || spec2.SlowThresholdMs != 500 || spec2.StoreNormalRatio != 0.1 {
+	if err != nil || spec2 == nil || spec2.TracesSamplerRatio != 0.1 || spec2.SlowThresholdMs != 500 || spec2.StoreNormalRatio != 0.1 {
 		t.Fatalf("fallback failed: %+v %v", spec2, err)
 	}
 
