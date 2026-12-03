@@ -1,0 +1,240 @@
+/*
+ * Public /benchmark page. Reuses the landing page's exact warm hairline palette, typography,
+ * and transform/opacity-only motion so both light and dark themes stay completely unified.
+ */
+.bm {
+  --bm-bar-bg: color-mix(in oklab, var(--text-helper) 16%, var(--bg));
+  --bm-chart-grid: color-mix(in oklab, var(--text-helper) 22%, var(--bg));
+  --bm-compare: color-mix(in oklab, var(--text-description) 68%, var(--bg));
+}
+[data-theme='dark'] .bm {
+  --bm-bar-bg: color-mix(in oklab, var(--text-helper) 18%, var(--bg));
+  --bm-chart-grid: color-mix(in oklab, var(--text-helper) 20%, var(--bg));
+}
+
+/* Hairline KPI strip in hero */
+.bm-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.bm-kpi:not(:last-child) {
+  border-right: 1px solid var(--border-light);
+}
+
+/* Ledger rows for QPS ceilings */
+.bm-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(120px, 1fr) 112px 150px 64px 64px;
+  gap: 8px 16px;
+  align-items: center;
+}
+.bm-row-mobile-meta {
+  display: none;
+}
+
+/* 5-node topology chain */
+.bm-topo {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.bm-topo-node:not(:last-child) {
+  border-right: 1px solid var(--border-light);
+}
+
+/* Smooth GPU-only bar scaling (matches landing.css .ld-bar discipline) */
+.bm-bar {
+  transform-origin: left center;
+  transition: transform 560ms var(--ease-out);
+  will-change: transform;
+}
+
+/* Hairline packet rails (5-node topology + singleflight coalescing visualizer) */
+.bm-rail {
+  position: relative;
+  display: block;
+  height: 22px;
+}
+.bm-rail-glide {
+  position: absolute;
+  inset: 0;
+  transition: transform 420ms var(--ease-in-out);
+  will-change: transform;
+}
+.bm-pdot {
+  position: absolute;
+  left: -4px;
+  top: 7px;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background: var(--accent);
+  transition: background-color 220ms var(--ease-in-out), transform 220ms var(--ease-out);
+}
+.bm-pdot[data-tone='ok'] {
+  background: var(--success);
+}
+.bm-pdot[data-tone='idle'] {
+  background: var(--text-helper);
+}
+
+/* Singleflight compact lanes */
+.bm-sf-lane {
+  position: relative;
+  display: block;
+  height: 16px;
+}
+.bm-sf-glide {
+  position: absolute;
+  inset: 0;
+  transition: transform 380ms var(--ease-in-out);
+  will-change: transform;
+}
+.bm-sf-dot {
+  position: absolute;
+  left: -3.5px;
+  top: 4.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background: var(--accent);
+  transition: background-color 200ms var(--ease-in-out);
+}
+.bm-sf-dot[data-phase='idle'] {
+  background: var(--text-helper);
+}
+.bm-sf-dot[data-phase='coalesced'],
+.bm-sf-dot[data-phase='done'] {
+  background: var(--success);
+}
+
+/* SVG concurrency chart entrance draw + gliding crosshair + active dot halo */
+@keyframes bm-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes bm-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes bm-halo {
+  0% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.4);
+  }
+}
+.bm-chart-line {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: bm-draw 760ms var(--ease-out) both;
+}
+.bm-chart-line-2 {
+  animation-delay: 110ms;
+}
+.bm-chart-dashed {
+  animation: bm-fade-in 520ms var(--ease-out) 160ms both;
+}
+.bm-crosshair {
+  transition: transform 280ms var(--ease-out);
+}
+.bm-halo {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: bm-halo 1.8s var(--ease-out) infinite;
+}
+
+/* Staggered card / row reveal helper */
+.bm-stagger {
+  animation-fill-mode: both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bm-bar,
+  .bm-rail-glide,
+  .bm-sf-glide,
+  .bm-crosshair {
+    transition: none !important;
+  }
+  .bm-chart-line,
+  .bm-chart-dashed,
+  .bm-halo {
+    animation: none !important;
+  }
+}
+
+@media (max-width: 960px) {
+  .bm-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .bm-kpi:nth-child(2n) {
+    border-right: 0;
+  }
+  .bm-kpi:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--border-light);
+  }
+  .bm-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 12px;
+  }
+  .bm-row-bar {
+    grid-column: 1 / -1;
+    order: 3;
+  }
+  .bm-row-desk {
+    display: none;
+  }
+  .bm-row-mobile-meta {
+    display: flex;
+    grid-column: 1 / -1;
+    order: 4;
+  }
+  .bm-topo {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .bm-topo-node {
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--border-light);
+  }
+  .bm-topo-node:nth-child(odd) {
+    border-right: 1px solid var(--border-light) !important;
+  }
+  .bm-topo-node:last-child {
+    grid-column: 1 / -1;
+    border-right: 0 !important;
+    border-bottom: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .bm-kpis {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bm-kpi {
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--border-light);
+  }
+  .bm-kpi:last-child {
+    border-bottom: 0;
+  }
+  .bm-topo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bm-topo-node {
+    border-right: 0 !important;
+    grid-column: auto !important;
+  }
+  .bm-topo-node:last-child {
+    border-bottom: 0;
+  }
+}

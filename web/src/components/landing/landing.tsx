@@ -44,6 +44,7 @@ export default function Landing() {
               <a className={navLink} href="#start">{t.navCli}</a>
               <a className={navLink} href="#mcp">{t.navMcp}</a>
               <a className={navLink} href="#commands">{t.navCommands}</a>
+              <Link to="/benchmark" className={navLink}>{t.navBenchmark}</Link>
               <a className={cn(navLink, 'font-mono text-sm')} href="#llms">llms.txt</a>
               <a className={navLink} href="/docs/cli/install">{t.navDocs}</a>
               <Link to="/console" className={cn(buttonVariants({ variant: 'secondary', size: 'lg' }), 'ml-2 min-h-11 px-4')}>{t.navConsole}</Link>

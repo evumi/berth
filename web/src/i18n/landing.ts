@@ -3,7 +3,7 @@ import { useLang } from '.'
 // Text of the public landing page (components/landing). zh is the design's copy; en follows the
 // design system's voice. The machine-readable entry is always labelled literally `llms.txt`.
 const zh = {
-  navLabel: '主导航', navCli: 'CLI', navMcp: 'MCP', navCommands: '命令', navDocs: '文档', navConsole: '控制台', navInstall: '安装 CLI',
+  navLabel: '主导航', navCli: 'CLI', navMcp: 'MCP', navCommands: '命令', navBenchmark: '性能压测', navDocs: '文档', navConsole: '控制台', navInstall: '安装 CLI',
   copy: '复制', copiedLive: '已复制',
 
   // Hero
@@ -80,6 +80,7 @@ const zh = {
   nextLabel: '接着', versionNote: '把 vX.Y.Z 换成实际版本，并用 SHA256SUMS 核对',
   moreAria: '更多', tileCli: 'CLI 参考', tileCliSub: (n: number) => `${n} 条命令的路由和权限`, tileCliSubBare: '每条命令的路由和权限',
   tileMcp: 'MCP 接入', tileMcpSub: '五种客户端的配置',
+  tileBench: '性能压测', tileBenchSub: '2 核 4G 真机 6,484 QPS 实测',
   tileLlms: 'llms.txt', tileLlmsSub: '每个页面的 Markdown',
   tileGithub: 'GitHub', tileGithubSub: '源码和发布',
   footGithub: 'GitHub', footIssues: '问题反馈',
@@ -87,7 +88,7 @@ const zh = {
 }
 
 const en: typeof zh = {
-  navLabel: 'Main', navCli: 'CLI', navMcp: 'MCP', navCommands: 'Commands', navDocs: 'Docs', navConsole: 'Console', navInstall: 'Install CLI',
+  navLabel: 'Main', navCli: 'CLI', navMcp: 'MCP', navCommands: 'Commands', navBenchmark: 'Benchmark', navDocs: 'Docs', navConsole: 'Console', navInstall: 'Install CLI',
   copy: 'Copy', copiedLive: 'Copied',
 
   heroAria: 'Demo: three ways to start the same deployment',
@@ -158,6 +159,7 @@ const en: typeof zh = {
   nextLabel: 'Then', versionNote: 'Replace vX.Y.Z with the release you want and check it against SHA256SUMS',
   moreAria: 'More', tileCli: 'CLI reference', tileCliSub: (n: number) => `Route and scope of ${n} commands`, tileCliSubBare: 'Route and scope of every command',
   tileMcp: 'MCP guide', tileMcpSub: 'Setup for five clients',
+  tileBench: 'Benchmark', tileBenchSub: 'Real 2 vCPU ceilings up to 6,484 QPS',
   tileLlms: 'llms.txt', tileLlmsSub: 'Markdown for every page',
   tileGithub: 'GitHub', tileGithubSub: 'Source and releases',
   footGithub: 'GitHub', footIssues: 'Issues',

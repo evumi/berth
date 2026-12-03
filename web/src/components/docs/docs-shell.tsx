@@ -63,6 +63,9 @@ export function DocsShell() {
             </Link>
           </div>
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            <Link to="/benchmark" className="hidden min-h-11 items-center rounded-sm px-1 text-sm text-subtitle hover:text-title sm:inline-flex">
+              {t.benchmark}
+            </Link>
             <a href="/llms.txt" className="hidden min-h-11 items-center rounded-sm px-1 font-mono text-sm text-subtitle hover:text-title sm:inline-flex">
               llms.txt
             </a>
@@ -145,6 +148,9 @@ export function DocsShell() {
         <div className="mx-auto flex w-full max-w-[1320px] flex-wrap items-center justify-between gap-x-6 gap-y-1 px-4 py-4 sm:px-8">
           <Lockup size="sm" className="text-subtitle" />
           <span className="inline-flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
+            <Link to="/benchmark" className="inline-flex min-h-11 items-center rounded-xs text-subtitle hover:text-title">
+              {t.benchmark}
+            </Link>
             <a href="https://github.com/evumi/berth" target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center rounded-xs text-subtitle hover:text-title">
               {t.github}
             </a>

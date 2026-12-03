@@ -3,7 +3,7 @@ import { useLang } from '.'
 // Labels of the public /docs pages. Guides and the command table come from the generated data
 // (docsgen) in the viewer's language; command text itself is English everywhere.
 const zh = {
-  docs: '文档', home: 'Berth 首页', console: '控制台', menu: '目录', openMenu: '打开目录', closeMenu: '关闭目录', github: 'GitHub', issues: '问题反馈',
+  docs: '文档', home: 'Berth 首页', benchmark: '性能压测', console: '控制台', menu: '目录', openMenu: '打开目录', closeMenu: '关闭目录', github: 'GitHub', issues: '问题反馈',
   navLabel: '文档目录', search: '搜索命令', searchHint: '按 / 搜索',
   start: '开始', mcp: 'MCP', apps: '应用', platform: '平台', llms: 'llms.txt', reference: '命令参考', noMatch: '没有匹配的命令。',
   onThisPage: '本页', viewLabel: '查看方式', viewPage: '页面', viewMarkdown: 'Markdown',
@@ -19,7 +19,7 @@ const zh = {
   commandsLink: '命令参考',
 }
 const en: typeof zh = {
-  docs: 'Docs', home: 'Berth home', console: 'Console', menu: 'Menu', openMenu: 'Open the menu', closeMenu: 'Close the menu', github: 'GitHub', issues: 'Issues',
+  docs: 'Docs', home: 'Berth home', benchmark: 'Benchmark', console: 'Console', menu: 'Menu', openMenu: 'Open the menu', closeMenu: 'Close the menu', github: 'GitHub', issues: 'Issues',
   navLabel: 'Documentation', search: 'Search commands', searchHint: 'Press / to search',
   start: 'Get started', mcp: 'MCP', apps: 'Apps', platform: 'Platform', llms: 'llms.txt', reference: 'Command reference', noMatch: 'No matching commands.',
   onThisPage: 'On this page', viewLabel: 'View as', viewPage: 'Page', viewMarkdown: 'Markdown',

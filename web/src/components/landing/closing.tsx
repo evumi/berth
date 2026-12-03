@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { Link } from '@tanstack/react-router'
 import { ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useLandingText } from '@/i18n/landing'
@@ -24,6 +25,7 @@ export function Closing({ total }: { total: number | null }) {
   const tiles = [
     { href: '/docs/commands', title: t.tileCli, sub: total ? t.tileCliSub(total) : t.tileCliSubBare },
     { href: '/docs/mcp/connect', title: t.tileMcp, sub: t.tileMcpSub },
+    { href: '/benchmark', title: t.tileBench, sub: t.tileBenchSub, isRoute: true },
     { href: '/llms.txt', title: t.tileLlms, sub: t.tileLlmsSub, mono: true },
     { href: 'https://github.com/evumi/berth', title: t.tileGithub, sub: t.tileGithubSub, external: true },
   ]
@@ -58,21 +60,36 @@ export function Closing({ total }: { total: number | null }) {
         ))}
         <span className="ml-auto font-desc text-description">{s.os === 'mac' ? '' : t.versionNote}</span>
       </div>
-      <nav aria-label={t.moreAria} className="mt-14 grid grid-cols-[repeat(auto-fit,minmax(220px,1fr))] gap-x-6">
-        {tiles.map((tile) => (
-          <a
-            key={tile.title}
-            href={tile.href}
-            {...(tile.external ? { rel: 'noreferrer' } : {})}
-            className="block rounded-xs border-t border-border px-2 pb-6 pt-5 text-title no-underline transition-colors duration-100 hover:bg-fill-weak"
-          >
-            <span className={cn('flex items-center justify-between gap-3 text-xl font-medium leading-[26px]', tile.mono && 'font-mono text-[17px]')}>
-              {tile.title}
-              <ArrowRight className="size-[18px]" strokeWidth={1.8} aria-hidden />
-            </span>
-            <span className="mt-1 block font-desc text-description">{tile.sub}</span>
-          </a>
-        ))}
+      <nav aria-label={t.moreAria} className="mt-14 grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-x-6">
+        {tiles.map((tile) => {
+          const inner = (
+            <>
+              <span className={cn('flex items-center justify-between gap-3 text-xl font-medium leading-[26px]', tile.mono && 'font-mono text-[17px]')}>
+                {tile.title}
+                <ArrowRight className="size-[18px]" strokeWidth={1.8} aria-hidden />
+              </span>
+              <span className="mt-1 block font-desc text-description">{tile.sub}</span>
+            </>
+          )
+          const cls = 'block rounded-xs border-t border-border px-2 pb-6 pt-5 text-title no-underline transition-colors duration-100 hover:bg-fill-weak'
+          if (tile.isRoute) {
+            return (
+              <Link key={tile.title} to="/benchmark" className={cls}>
+                {inner}
+              </Link>
+            )
+          }
+          return (
+            <a
+              key={tile.title}
+              href={tile.href}
+              {...(tile.external ? { rel: 'noreferrer' } : {})}
+              className={cls}
+            >
+              {inner}
+            </a>
+          )
+        })}
       </nav>
     </Section>
   )

@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
+import { Route as BenchmarkRouteImport } from './routes/benchmark'
 import { Route as ConsoleRouteImport } from './routes/console'
 import { Route as DocsRouteImport } from './routes/docs'
 import { Route as InviteRouteImport } from './routes/invite'
@@ -92,6 +93,11 @@ import { Route as OOrgServicesServiceDeploymentsDeploymentRouteImport } from './
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const BenchmarkRoute = BenchmarkRouteImport.update({
+  id: '/benchmark',
+  path: '/benchmark',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ConsoleRoute = ConsoleRouteImport.update({
@@ -521,6 +527,7 @@ const OOrgServicesServiceDeploymentsDeploymentRoute =
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
+  '/benchmark': typeof BenchmarkRoute
   '/console': typeof ConsoleRoute
   '/docs': typeof DocsRouteWithChildren
   '/invite': typeof InviteRoute
@@ -602,6 +609,7 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
+  '/benchmark': typeof BenchmarkRoute
   '/console': typeof ConsoleRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
@@ -679,6 +687,7 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
+  '/benchmark': typeof BenchmarkRoute
   '/console': typeof ConsoleRoute
   '/docs': typeof DocsRouteWithChildren
   '/invite': typeof InviteRoute
@@ -762,6 +771,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
+    | '/benchmark'
     | '/console'
     | '/docs'
     | '/invite'
@@ -843,6 +853,7 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
+    | '/benchmark'
     | '/console'
     | '/invite'
     | '/login'
@@ -919,6 +930,7 @@ export interface FileRouteTypes {
   id:
     | '__root__'
     | '/'
+    | '/benchmark'
     | '/console'
     | '/docs'
     | '/invite'
@@ -1001,6 +1013,7 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  BenchmarkRoute: typeof BenchmarkRoute
   ConsoleRoute: typeof ConsoleRoute
   DocsRoute: typeof DocsRouteWithChildren
   InviteRoute: typeof InviteRoute
@@ -1020,6 +1033,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/benchmark': {
+      id: '/benchmark'
+      path: '/benchmark'
+      fullPath: '/benchmark'
+      preLoaderRoute: typeof BenchmarkRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/console': {
@@ -1769,6 +1789,7 @@ const OOrgRouteWithChildren = OOrgRoute._addFileChildren(OOrgRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  BenchmarkRoute: BenchmarkRoute,
   ConsoleRoute: ConsoleRoute,
   DocsRoute: DocsRouteWithChildren,
   InviteRoute: InviteRoute,
