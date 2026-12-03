@@ -122,7 +122,7 @@ const GUIDE_PATHS = new Set([
   'cli/install', 'cli/login', 'cli/first-deploy',
   'mcp/connect', 'mcp/authorization', 'mcp/secrets',
   'apps/headers', 'apps/services',
-  'platform/architecture', 'platform/plugins', 'platform/otel', 'platform/notifications', 'platform/podman',
+  'platform/architecture', 'platform/plugins', 'platform/otel', 'platform/notifications', 'platform/podman', 'platform/benchmark',
 ])
 
 /** What /docs/<splat> shows. */

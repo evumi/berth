@@ -146,6 +146,7 @@ pnpm e2e:real
 | [WAF](docs/WAF.md), [OTEL](docs/OTEL.md), [ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | Optional WAF, Service OpenTelemetry (`berth-otel`), and GitHub Actions builds |
 | [RECOVERY](docs/RECOVERY.md), [HANDOFF](docs/HANDOFF.md) | Backups, recovery, lost database nodes, and control-plane migration |
 | [UNINSTALL](docs/UNINSTALL.md) / [中文](docs/UNINSTALL.zh-CN.md) | Removing nodes and the control node, keep-data vs purge, verification |
+| [Performance & QPS benchmark](docs/BENCHMARK.md) / [中文](docs/BENCHMARK.zh-CN.md) | Real-host 2 vCPU / 4 GB QPS numbers across HTTP, Postgres, Redis, built-in KV, Edge Cache, WAF, and OTel |
 | [Real-host test report](docs/REAL-HOST-TEST-2026-11.md) / [中文](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | Multi-node Docker + Podman tests on real hosts behind v0.2.0 and v0.2.1: results, defects found, known limits |
 | [AGENTS](AGENTS.md) | Rules for modifying this repository |
 

@@ -146,6 +146,7 @@ pnpm e2e:real
 | [WAF](docs/WAF.md)、[OTEL](docs/OTEL.md)、[ACTIONS_BUILDS](docs/ACTIONS_BUILDS.md) | 可选 WAF、服务 OpenTelemetry（`berth-otel`）、GitHub Actions 构建 |
 | [RECOVERY](docs/RECOVERY.md)、[HANDOFF](docs/HANDOFF.md) | 灾备、恢复、数据库节点丢失和控制面迁移 |
 | [UNINSTALL](docs/UNINSTALL.zh-CN.md) | 移除节点与控制节点、保留数据与完全清除、残留检查 |
+| [性能与 QPS 压测](docs/BENCHMARK.zh-CN.md) / [English](docs/BENCHMARK.md) | 2 核 4G 真机实测 QPS：纯 HTTP、PostgreSQL、Redis、内置 KV、Edge 缓存、WAF 与 OTEL 性能账单 |
 | [实机测试报告](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | v0.2.0 和 v0.2.1 之前的 Docker + Podman 多节点实机测试：结果、发现的缺陷、已知限制 |
 | [AGENTS](AGENTS.md) | 修改本仓库代码前的规则 |
 
