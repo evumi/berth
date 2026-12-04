@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 425 {
-		t.Fatalf("%d commands, want 425", n)
+	if n := len(All()); n != 450 {
+		t.Fatalf("%d commands, want 450", n)
 	}
 }
 
@@ -295,5 +295,134 @@ func TestOtelRange(t *testing.T) {
 	}
 	if string(req.Body) != `{"assigned_to":""}` {
 		t.Fatalf("unassign body = %s, want {\"assigned_to\":\"\"}", req.Body)
+	}
+}
+
+func TestSandboxSpecs(t *testing.T) {
+	// sandboxes:write must be mirrored in HighRiskScopes.
+	found := false
+	for _, sc := range HighRiskScopes() {
+		if sc == "sandboxes:write" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("sandboxes:write missing from HighRiskScopes: %v", HighRiskScopes())
+	}
+
+	// sandbox file-list always sets list=1 and defaults path to /home/user.
+	fl, ok := Lookup("sandbox file-list")
+	if !ok {
+		t.Fatal("sandbox file-list missing")
+	}
+	req, err := fl.Build(Args{"org": "org_1", "sandbox": "sbx_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Query.Get("list") != "1" || req.Query.Get("path") != "/home/user" {
+		t.Fatalf("file-list default query = %s", req.URL())
+	}
+	req, err = fl.Build(Args{"org": "org_1", "sandbox": "sbx_1", "path": "/tmp/work", "depth": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Query.Get("list") != "1" || req.Query.Get("path") != "/tmp/work" || req.Query.Get("depth") != "2" {
+		t.Fatalf("file-list explicit query = %s", req.URL())
+	}
+
+	// sandbox file-read and file-list require sandboxes:write (high-risk) while remaining read-only GETs.
+	for _, name := range []string{"sandbox file-read", "sandbox file-list"} {
+		c, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing", name)
+		}
+		if c.Scope != "sandboxes:write" || !c.HighRisk || !c.ReadOnly {
+			t.Errorf("%s: scope=%q highRisk=%v readOnly=%v", name, c.Scope, c.HighRisk, c.ReadOnly)
+		}
+	}
+
+	// sandbox file-read and file-delete require --path.
+	for _, name := range []string{"sandbox file-read", "sandbox file-delete"} {
+		c, ok := Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing", name)
+		}
+		if _, err := c.Build(Args{"org": "org_1", "sandbox": "sbx_1"}); err == nil || !strings.Contains(err.Error(), "--path is required") {
+			t.Errorf("%s without path: err = %v", name, err)
+		}
+	}
+
+	// sandbox exec requires one of cmd or argv, rejects both, and validates argv array.
+	ex, ok := Lookup("sandbox exec")
+	if !ok {
+		t.Fatal("sandbox exec missing")
+	}
+	if !ex.Destructive || ex.Idempotent || !ex.HighRisk {
+		t.Fatalf("sandbox exec hints: destructive=%v idempotent=%v highRisk=%v", ex.Destructive, ex.Idempotent, ex.HighRisk)
+	}
+	if _, err := ex.Build(Args{"org": "org_1", "sandbox": "sbx_1"}); err == nil || !strings.Contains(err.Error(), "one of --cmd or --argv is required") {
+		t.Fatalf("exec without cmd/argv: %v", err)
+	}
+	if _, err := ex.Build(Args{"org": "org_1", "sandbox": "sbx_1", "cmd": "ls", "argv": []any{"ls"}}); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("exec with both cmd and argv: %v", err)
+	}
+	if _, err := ex.Build(Args{"org": "org_1", "sandbox": "sbx_1", "argv": json.RawMessage(`{"not":"array"}`)}); err == nil || !strings.Contains(err.Error(), "non-empty JSON array") {
+		t.Fatalf("exec with object argv: %v", err)
+	}
+	if _, err := ex.Build(Args{"org": "org_1", "sandbox": "sbx_1", "argv": []any{}}); err == nil || !strings.Contains(err.Error(), "non-empty JSON array") {
+		t.Fatalf("exec with empty argv: %v", err)
+	}
+	req, err = ex.Build(Args{"org": "org_1", "sandbox": "sbx_1", "argv": []any{"python3", "-c", "print(1)"}, "timeout-ms": 5000})
+	if err != nil {
+		t.Fatalf("exec with valid argv: %v", err)
+	}
+	if !strings.Contains(string(req.Body), `"argv":["python3","-c","print(1)"]`) {
+		t.Fatalf("exec body = %s", req.Body)
+	}
+
+	// env (KindJSON) on sandbox create and sandbox exec must NOT inherit BERTH_ENV.
+	for _, name := range []string{"sandbox create", "sandbox exec"} {
+		c, _ := Lookup(name)
+		for _, p := range c.Params {
+			if p.Name == "env" && p.EnvDefault != "" {
+				t.Errorf("%s: env param must not have EnvDefault %q", name, p.EnvDefault)
+			}
+		}
+	}
+
+	// Safety metadata: kill is destructive (and supports optional --reason), create is non-destructive, port-expose redacts access_token.
+	if c, _ := Lookup("sandbox kill"); !c.Destructive || c.Idempotent {
+		t.Errorf("sandbox kill: destructive=%v idempotent=%v", c.Destructive, c.Idempotent)
+	} else {
+		if req, err := c.Build(Args{"org": "org_1", "sandbox": "sbx_1"}); err != nil || string(req.Body) != `{}` {
+			t.Errorf("sandbox kill without reason: body=%s err=%v", req.Body, err)
+		}
+		if req, err := c.Build(Args{"org": "org_1", "sandbox": "sbx_1", "reason": "runaway process"}); err != nil || string(req.Body) != `{"reason":"runaway process"}` {
+			t.Errorf("sandbox kill with reason: body=%s err=%v", req.Body, err)
+		}
+	}
+	if c, _ := Lookup("sandbox create"); c.Destructive || c.Idempotent || !c.HighRisk {
+		t.Errorf("sandbox create: destructive=%v idempotent=%v highRisk=%v", c.Destructive, c.Idempotent, c.HighRisk)
+	}
+	if c, _ := Lookup("sandbox port-expose"); len(c.Redact) != 1 || c.Redact[0] != "access_token" {
+		t.Errorf("sandbox port-expose redact = %v, want [access_token]", c.Redact)
+	}
+	if c, ok := Lookup("sandboxes"); !ok || c.Name != "sandbox list" {
+		t.Errorf("sandboxes alias lookup = %v %q", ok, c.Name)
+	}
+
+	// org update supports sandbox quota flags.
+	ou, _ := Lookup("org update")
+	req, err = ou.Build(Args{"org": "org_1", "max-sandboxes": 20, "max-sandbox-cpu-milli": 16000, "max-sandbox-memory-mb": 16384})
+	if err != nil {
+		t.Fatalf("org update sandbox quotas: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["max_sandboxes"] != float64(20) || body["max_sandbox_cpu_milli"] != float64(16000) || body["max_sandbox_memory_mb"] != float64(16384) {
+		t.Fatalf("org update body = %s", req.Body)
 	}
 }

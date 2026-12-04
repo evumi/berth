@@ -79,7 +79,8 @@ type ExecStream struct {
 // ends with code node_offline (the agent hangs the process up on its side).
 func (r *Registry) OpenTerminal(ctx context.Context, nodeID string, req core.TerminalRequest) (core.TerminalSession, error) {
 	s, err := r.OpenExec(ctx, nodeID, &agentpb.ExecStart{
-		InstanceId: req.InstanceID, ContainerId: req.ContainerID, Argv: req.Argv,
+		InstanceId: req.InstanceID, SandboxId: req.SandboxID, OrgId: req.OrgID,
+		ContainerId: req.ContainerID, Argv: req.Argv,
 		Cols: int32(req.Cols), Rows: int32(req.Rows),
 	})
 	if err != nil {

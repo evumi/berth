@@ -13,6 +13,7 @@ const AT = '2026-10-27T00:00:00Z'
 const org: Org = {
   id: 'org_recovery', slug: 'recovery', name: 'Recovery test', created_at: AT,
   max_services: 0, max_memory_mb: 0, max_cpu_milli: 0, max_previews: 0, max_public_ports: 0,
+  max_sandboxes: 0, max_sandbox_cpu_milli: 0, max_sandbox_memory_mb: 0,
   terminal_for_members: false,
 }
 const me: Me = {
@@ -20,7 +21,11 @@ const me: Me = {
   orgs: [{ org, role: 'owner' }], platform_admin: true,
   base_domain: 'preview.example.com', public_ip: '203.0.113.10',
 }
-const limits = { max_services: 50, max_previews: 10, max_public_ports: 5, max_cpu_milli: 1800, max_memory_mb: 3600 }
+const limits = {
+  max_services: 50, max_previews: 10, max_public_ports: 5,
+  max_sandboxes: 10, max_sandbox_cpu_milli: 8000, max_sandbox_memory_mb: 8192,
+  max_cpu_milli: 1800, max_memory_mb: 3600,
+}
 const quota: OrgQuota = {
   cpu_accounting: 'requests', limits, defaults: limits,
   usage: { services: 0, previews: 0, cpu_request_milli: 0, cpu_milli: 0, memory_mb: 0 },

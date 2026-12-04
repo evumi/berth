@@ -1,16 +1,18 @@
 import * as React from 'react'
 import { Link, createFileRoute, redirect, useNavigate, useRouterState } from '@tanstack/react-router'
 import { useSuspenseQuery } from '@tanstack/react-query'
-import { ChevronDown, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutTemplate, Link2, Plus, Settings2 } from 'lucide-react'
+import { ChevronDown, Database, ExternalLink, FileCode2, GitPullRequest, Layers, LayoutGrid, LayoutTemplate, Link2, Network, Plus, Settings2 } from 'lucide-react'
 import { q, serviceStatusFor } from '@/lib/queries'
 import type { Environment, ServiceWithStatus } from '@/lib/types'
 import { envStatusKey } from '@/lib/release'
 import { envProtected } from '@/lib/protection'
 import { useLang, useT, relTime } from '@/i18n'
-import { can, useOrgRole } from '@/components/shell'
+import { useProjectCanvasText } from '@/i18n/project-canvas'
+import { canEditArchitecture, canWriteEnv, useEffectiveProjectRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
-import { DeployStatusBadge, PageHeader } from '@/components/common'
+import { DeployStatusBadge, PageHeader, Segmented } from '@/components/common'
 import { PreviewBanner, PreviewList, envLabel, pullRequestUrl, visibleEnvs } from '@/components/preview'
+import { ProjectCanvas } from '@/components/project-canvas'
 import { SourceIcon, SourceLine } from '@/components/source'
 import { ShareLinksDialog } from '@/components/share-links'
 import { Badge } from '@/components/ui/badge'
@@ -19,11 +21,15 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '@/compo
 import { EmptyState } from '@/components/ui/feedback'
 import { EnvTabs } from '@/components/env-tabs'
 
+type ProjectViewMode = 'canvas' | 'grid'
+
 export const Route = createFileRoute('/o/$org/projects/$project/')({
   // ?settings=1 was the settings dialog; old links land on the settings page now.
   // ?share=1 (the preview toolbar's "copy share link") opens the share links of ?env.
-  validateSearch: (s: Record<string, unknown>): { env?: string; settings?: '1'; share?: '1' } => ({
+  // ?view=grid switches back to the card grid; canvas is the default project overview.
+  validateSearch: (s: Record<string, unknown>): { env?: string; view?: ProjectViewMode; settings?: '1'; share?: '1' } => ({
     ...(typeof s.env === 'string' ? { env: s.env } : {}),
+    ...(s.view === 'grid' || s.view === 'canvas' ? { view: s.view } : {}),
     ...(s.settings === '1' || s.settings === 1 ? { settings: '1' as const } : {}),
     ...(s.share === '1' || s.share === 1 ? { share: '1' as const } : {}),
   }),
@@ -42,10 +48,11 @@ export const Route = createFileRoute('/o/$org/projects/$project/')({
 
 function ProjectPage() {
   const t = useT()
+  const ct = useProjectCanvasText()
   const { org, project: projectId } = Route.useParams()
   const search = Route.useSearch()
   const navigate = useNavigate({ from: Route.fullPath })
-  const role = useOrgRole(org)
+  const effRole = useEffectiveProjectRole(org, projectId)
   const { data: project } = useSuspenseQuery(q.project(org, projectId))
   const { data: envs } = useSuspenseQuery(q.environments(org, projectId))
   const { data: services } = useSuspenseQuery(q.services(org, projectId))
@@ -60,8 +67,24 @@ function ProjectPage() {
   const shown = visibleEnvs(envs.items)
   const prod = shown.find((e) => e.kind === 'production')
   const env = shown.find((e) => e.id === search.env) ?? prod
-  const select = (id: string) => navigate({ search: id === prod?.id ? {} : { env: id }, replace: true })
-  const canWrite = can(role, 'member')
+  const viewMode: ProjectViewMode = search.view === 'grid' ? 'grid' : 'canvas'
+  const select = (id: string) =>
+    navigate({
+      search: (prev) => ({
+        ...(prev.view ? { view: prev.view } : {}),
+        ...(id === prod?.id ? {} : { env: id }),
+      }),
+      replace: true,
+    })
+  const setViewMode = (mode: ProjectViewMode) =>
+    navigate({
+      search: (prev) => ({
+        ...(prev.env ? { env: prev.env } : {}),
+        ...(mode === 'canvas' ? {} : { view: mode }),
+      }),
+      replace: true,
+    })
+  const canWrite = canEditArchitecture(effRole)
   const prodUrl = prod ? services.items.map((s) => serviceStatusFor(s, prod.id)?.url).find(Boolean) : undefined
   const envIsProtected = env ? envProtected(project, env) : false
   const envName = env ? envLabel(t, env) : ''
@@ -139,7 +162,7 @@ function ProjectPage() {
           org={org}
           project={projectId}
           env={env}
-          canWrite={canWrite}
+          canWrite={canWriteEnv(effRole, 'preview')}
           prUrl={pullRequestUrl(services.items, env.pr_number)}
           idleHours={project.preview_idle_hours}
           onShare={env.status !== 'pending_approval' ? () => setShareOpen(true) : undefined}
@@ -148,10 +171,40 @@ function ProjectPage() {
       )}
 
       <section className="flex flex-col gap-3">
-        <h2 className="flex items-baseline gap-2 text-lg font-medium text-title">
-          {t.project.services}
-          <span className="text-sm font-medium tabular-nums text-description">{services.items.length}</span>
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-baseline gap-2 text-lg font-medium text-title">
+            {t.project.services}
+            <span className="text-sm font-medium tabular-nums text-description">{services.items.length}</span>
+          </h2>
+          {services.items.length > 0 && (
+            <Segmented
+              aria-label={ct.views.label}
+              size="sm"
+              value={viewMode}
+              onChange={(v) => setViewMode(v as ProjectViewMode)}
+              options={[
+                {
+                  value: 'canvas',
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Network className="size-3.5" />
+                      {ct.views.canvas}
+                    </span>
+                  ),
+                },
+                {
+                  value: 'grid',
+                  label: (
+                    <span className="inline-flex items-center gap-1.5">
+                      <LayoutGrid className="size-3.5" />
+                      {ct.views.grid}
+                    </span>
+                  ),
+                },
+              ]}
+            />
+          )}
+        </div>
         {services.items.length === 0 ? (
           <EmptyState
             className="rounded-lg border border-dashed border-border bg-surface-medium"
@@ -168,6 +221,14 @@ function ProjectPage() {
                 </Button>
               )
             }
+          />
+        ) : viewMode === 'canvas' ? (
+          <ProjectCanvas
+            org={org}
+            project={projectId}
+            env={env}
+            services={services.items}
+            canWrite={canWrite}
           />
         ) : (
           // Same column rule as the projects list: by content width, at most four.
@@ -194,7 +255,7 @@ function ProjectPage() {
           envId={env.id}
           envLabel={envName}
           isProtected={envIsProtected}
-          canWrite={canWrite}
+          canWrite={canWriteEnv(effRole, env.kind)}
           open={shareOpen}
           onOpenChange={setShareOpen}
         />

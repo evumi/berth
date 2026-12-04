@@ -193,6 +193,8 @@ type Input struct {
 	StatusPageHosts []string
 	// StaticDeployments holds live zero-container static site deployments keyed by [serviceID, envID].
 	StaticDeployments map[[2]string]core.LiveStaticDeployment
+	// SandboxPreviewRoutes holds active P1a temporary HTTPS preview ports on running sandboxes.
+	SandboxPreviewRoutes []core.SandboxPreviewRoute
 }
 
 // Rendered is one dynamic config document plus what goes along with it.
@@ -976,6 +978,8 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			Middlewares: []string{compressMiddleware},
 		}
 	}
+
+	ae, expect = renderSandboxPreviewRoutes(in, opt, d, reserved, hosts, ae, expect)
 
 	if ae != nil {
 		sort.Slice(ae.Hosts, func(a, b int) bool { return ae.Hosts[a].Host < ae.Hosts[b].Host })

@@ -116,8 +116,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # Fetch merge commit + base parent so `vitest run --changed HEAD^1` can diff cleanly.
+          # Fetch merge commit + base parent so `vitest run --changed HEAD^1` can diff cleanly,
+          # and tags so docsgen/web resolve the latest release version instead of vX.Y.Z.
           fetch-depth: 2
+          fetch-tags: true
       - uses: pnpm/action-setup@v4
         with:
           version: ${{ env.PNPM_VERSION }}
@@ -241,6 +243,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-tags: true
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod

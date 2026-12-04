@@ -103,4 +103,6 @@ var withoutCommand = map[string]bool{
 	"POST /orgs/{org}/status-pages/{page}/incidents/{incident}/updates": true,
 	// One-time decrypted backup download stream; CLI prepares downloads via `service backup-download`.
 	"GET /orgs/{org}/services/{service}/backups/{backup}/download/{token}": true,
+	// WebSocket streaming sandbox exec console (CLI/MCP uses synchronous POST .../exec).
+	"GET /orgs/{org}/sandboxes/{sandbox}/exec/ws": true,
 }

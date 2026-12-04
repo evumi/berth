@@ -125,7 +125,7 @@ See [Secrets, read-only and high risk](/docs/mcp/secrets).
 | Option | Effect |
 |---|---|
 | `berth mcp --read-only` | Leaves out `berth_write` and `berth_deploy`; only the `diagnose-deployment` prompt remains. |
-| `berth mcp --enable-high-risk` | Shows the high-risk data commands: `database query`, `database browse`, `kv`, queue messages, storage objects. The grant needs the matching scope too. |
+| `berth mcp --enable-high-risk` | Shows high-risk commands: `database query`, `database browse`, `kv`, queue messages, storage objects, and isolated sandbox writes (`sandbox create`, `sandbox exec`, `sandbox file-*`, `sandbox port-*`, `sandbox kill`). The grant needs the matching scope too (e.g. `sandboxes:write`). See [Isolated sandboxes](/docs/apps/sandboxes#mcp). |
 | `/mcp?high_risk=1` | The same switch for the remote endpoint. |
 
 ## Prompts {#prompts}

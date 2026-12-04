@@ -125,7 +125,7 @@ url = "https://berth.example.com/mcp"
 | 选项 | 效果 |
 |---|---|
 | `berth mcp --read-only` | 不提供 `berth_write` 和 `berth_deploy`，提示只剩 `diagnose-deployment`。 |
-| `berth mcp --enable-high-risk` | 显示高风险数据命令：`database query`、`database browse`、`kv`、队列消息、存储对象。授权里还要有对应的权限范围。 |
+| `berth mcp --enable-high-risk` | 显示高风险命令：`database query`、`database browse`、`kv`、队列消息、存储对象，以及隔离沙箱写入与执行命令（`sandbox create`、`sandbox exec`、`sandbox file-*`、`sandbox port-*`、`sandbox kill`）。授权里仍需包含对应的权限范围（如 `sandboxes:write`）。详见[隔离沙箱 MCP 指南](/docs/apps/sandboxes#mcp)。 |
 | `/mcp?high_risk=1` | 远程方式下的同一个开关。 |
 
 ## 提示 {#prompts}

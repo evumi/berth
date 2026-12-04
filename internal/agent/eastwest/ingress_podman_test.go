@@ -60,9 +60,14 @@ func TestPodmanIngressServesListenersWithoutForwarder(t *testing.T) {
 		}
 	}
 	// No virtual IPs, no VIP NAT and no DNS gateway rules: those are the forwarder's.
-	for _, bad := range []string{"BERTH-VIP-DNAT", "198.18."} {
-		if strings.Contains(v4, bad) {
-			t.Fatalf("forwarder rule %q on a node without the forwarder:\n%s", bad, v4)
+	for line := range strings.SplitSeq(v4, "\n") {
+		if strings.HasPrefix(line, "-A "+ChainSandboxFwd+" ") {
+			continue // BERTH-SBX-FWD statically drops RFC 2544 (198.18.0.0/15)
+		}
+		for _, bad := range []string{"BERTH-VIP-DNAT", "198.18."} {
+			if strings.Contains(line, bad) {
+				t.Fatalf("forwarder rule %q on a node without the forwarder:\n%s", bad, v4)
+			}
 		}
 	}
 	if ok, _, n := m.ExternalAllowlist(); !ok || n != 2 {

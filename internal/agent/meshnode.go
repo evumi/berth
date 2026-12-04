@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,6 +25,7 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/mesh"
+	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -93,9 +95,14 @@ func (m *meshRuntime) rt() *docker.Runtime {
 	return m.cur
 }
 
-// Exec implements Execer.
+// Exec implements Execer. Sandbox PTY terminals route to m.jobs (matching all other sandbox
+// operations so redaction and warm-claim state stay on the same *docker.Runtime after mesh joins).
 func (m *meshRuntime) Exec(ctx context.Context, req *agentpb.ExecStart) (*ExecHandle, error) {
-	p, err := m.rt().Exec(ctx, req)
+	rt := m.rt()
+	if req.GetSandboxId() != "" {
+		rt = m.jobs
+	}
+	p, err := rt.Exec(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -169,6 +176,60 @@ func (m *meshRuntime) CancelJob(ctx context.Context, runID, orgID string) error 
 func (m *meshRuntime) RemoveJobScoped(ctx context.Context, runID, orgID string) error {
 	return m.jobs.RemoveJobScoped(ctx, runID, orgID)
 }
+func (m *meshRuntime) SetSnapshotDial(pol netguard.Policy) {
+	m.jobs.SetSnapshotDial(pol)
+}
+func (m *meshRuntime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.CreateSandboxResult, error) {
+	return m.jobs.CreateSandbox(ctx, req, proxy, hooks)
+}
+func (m *meshRuntime) DestroySandbox(ctx context.Context, sandboxID, orgID string) error {
+	return m.jobs.DestroySandbox(ctx, sandboxID, orgID)
+}
+func (m *meshRuntime) DestroyExpiredSandbox(ctx context.Context, sandboxID, containerID string) error {
+	return m.jobs.DestroyExpiredSandbox(ctx, sandboxID, containerID)
+}
+func (m *meshRuntime) ListSandboxes(ctx context.Context) ([]*agentpb.RunningSandbox, error) {
+	return m.jobs.ListSandboxes(ctx)
+}
+func (m *meshRuntime) ListAllowlistSandboxes(ctx context.Context) ([]docker.SandboxAllowlistContainer, error) {
+	return m.jobs.ListAllowlistSandboxes(ctx)
+}
+func (m *meshRuntime) SandboxExec(ctx context.Context, req *agentpb.SandboxExecStart, emit func(*agentpb.SandboxExecOutput) bool) error {
+	return m.jobs.SandboxExec(ctx, req, emit)
+}
+func (m *meshRuntime) SandboxFileOp(ctx context.Context, req *agentpb.SandboxFileOp) (*agentpb.SandboxFileResult, error) {
+	return m.jobs.SandboxFileOp(ctx, req)
+}
+func (m *meshRuntime) SandboxContainerIP(ctx context.Context, sandboxID, orgID string) (netip.Addr, error) {
+	return m.jobs.SandboxContainerIP(ctx, sandboxID, orgID)
+}
+func (m *meshRuntime) SandboxContainerIPs(ctx context.Context, sandboxID, orgID string) ([]netip.Addr, error) {
+	return m.jobs.SandboxContainerIPs(ctx, sandboxID, orgID)
+}
+func (m *meshRuntime) SandboxNetworkGateway(ctx context.Context) (netip.Addr, error) {
+	return m.jobs.SandboxNetworkGateway(ctx)
+}
+func (m *meshRuntime) EnsureSandboxNetwork(ctx context.Context) (netip.Addr, error) {
+	return m.jobs.EnsureSandboxNetwork(ctx)
+}
+func (m *meshRuntime) EnsureSandboxNetworkFor(ctx context.Context, sandboxID string) (string, string, netip.Addr, error) {
+	return m.jobs.EnsureSandboxNetworkFor(ctx, sandboxID)
+}
+func (m *meshRuntime) ReapOrphanSandboxNetworks(ctx context.Context) int {
+	return m.jobs.ReapOrphanSandboxNetworks(ctx)
+}
+func (m *meshRuntime) SandboxSnapshot(ctx context.Context, req *agentpb.SandboxSnapshotOp) (*agentpb.SandboxSnapshotResult, error) {
+	return m.jobs.SandboxSnapshot(ctx, req)
+}
+func (m *meshRuntime) SyncSandboxPool(ctx context.Context, req *agentpb.SandboxPoolSync) error {
+	return m.jobs.SyncSandboxPool(ctx, req)
+}
+func (m *meshRuntime) SandboxStats(ctx context.Context) ([]*agentpb.SandboxStats, error) {
+	return m.jobs.SandboxStats(ctx)
+}
+func (m *meshRuntime) SandboxUsage(ctx context.Context, req *agentpb.SandboxUsage) (*agentpb.SandboxUsageResult, error) {
+	return m.jobs.SandboxUsage(ctx, req)
+}
 func (m *meshRuntime) RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolumes) ([]string, error) {
 	return m.rt().RemoveVolumes(ctx, req)
 }
@@ -214,6 +275,8 @@ var (
 	_ SystemMemoryReader  = (*docker.Runtime)(nil)
 	_ ImageWriterVerifier = (*meshRuntime)(nil)
 	_ ImageWriterVerifier = (*docker.Runtime)(nil)
+	_ SandboxRuntime      = (*meshRuntime)(nil)
+	_ SandboxRuntime      = (*docker.Runtime)(nil)
 )
 
 func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {

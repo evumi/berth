@@ -1015,6 +1015,9 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	// ---- public TCP/UDP ports forwarder (owner: orchestrator) ----
 	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{Log: log.With("component", "publictcp")})
 	// ---- end public TCP/UDP ports forwarder ----
+	// ---- isolated sandboxes (docs/proposals/sandboxes.md) ----
+	sandboxMgr := newSandboxManager(db, box, reg, sched, router, c.baseDomain, c.publicIP, mn.registry.Addr, c.p2.backupAllowPrivate, log.With("component", "sandboxes"))
+	// ---- end isolated sandboxes ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,
 		OnOtelBatch: otelMgr.HandleBatch,
@@ -1029,6 +1032,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			orch.OnHello(ctx, n, h)
 			cronMgr.OnHello(ctx, n.ID, h)
 			pubTCPMgr.NodeReconnected(n.ID)
+			go sandboxMgr.ReconcileHello(ctx, n, h)
 		},
 		OnEvent: func(node string, ev *agentpb.ContainerEvent) {
 			orch.OnEvent(node, ev)
@@ -1043,6 +1047,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		OnNodeRemoved: func(ctx context.Context, id string) {
 			mn.mesh.NodeRemoved(ctx, id)
 			orch.NodeRemoved(ctx, id)
+			sandboxMgr.DrainNode(ctx, id)
 			ew.NodeGone(id)
 			cfgSync.NodeGone(id)
 			pubTCPMgr.Trigger()
@@ -1139,6 +1144,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			return fmt.Errorf("certificates: %w", err)
 		}
 		certReq = certMgr
+		sandboxMgr.SetCerts(certReq)
 	}
 	// ---- database external access: external TLS dependencies (owner: orchestrator) ----
 	// certMgr exists only with ACME on; dbCert then wraps its DBCertificate (the shared
@@ -1217,13 +1223,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	})
 	router.SetOnPush(hostDNS.Kick)
 	// ---- end placement-aware generated hostnames ----
+	drainer := sandboxDrainer{inner: orch, sandboxes: sandboxMgr}
 	apiHandler := api.New(api.Deps{
 		Mail:  data.mail,
 		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Scaler: orch, Pauser: orch, Promoter: orch, Releases: data.notify,
-		Deploys: orch, Logs: orch, Nodes: srv, Drainer: orch, NodeOffline: orch, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		Deploys: orch, Logs: orch, Nodes: srv, Drainer: drainer, NodeOffline: drainer, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
+		Sandboxes: sandboxMgr,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
@@ -1346,6 +1354,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { errc <- runEastWest(ctx, ew) }()
 	go func() { errc <- ingMgr.Run(ctx) }() // database external ingress (multi-ingress mode, §14)
 	go pubTCPMgr.Run(ctx)                   // public TCP L4 forwarder (Phase 2)
+	go sandboxMgr.RunReaper(ctx)            // isolated sandboxes expiry & retention reaper
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	go storageMgr.Run(ctx)

@@ -1,4 +1,28 @@
-import type { DomainDNSRecord, PlatformPublicPortsSettings, PublicPortInput, ServicePublicPortsResponse, ValkeyMode } from './types'
+import type {
+  DomainDNSRecord,
+  PlatformPublicPortsSettings,
+  PublicPortInput,
+  Sandbox,
+  SandboxCreateInput,
+  SandboxExecInput,
+  SandboxExecResult,
+  SandboxExposePortInput,
+  SandboxExposePortResponse,
+  SandboxFileListResponse,
+  SandboxFileReadResponse,
+  SandboxFileWriteInput,
+  SandboxFileWriteResponse,
+  SandboxPlatformSettings,
+  SandboxSnapshot,
+  SandboxStats,
+  SandboxStatus,
+  CustomSandboxTemplate,
+  CustomSandboxTemplateInput,
+  CustomSandboxTemplateUpdate,
+  SandboxTemplatesResponse,
+  ServicePublicPortsResponse,
+  ValkeyMode,
+} from './types'
 import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
 import type {
@@ -562,7 +586,22 @@ export const api = {
   quota: (org: string) => request<OrgQuota>(`${o(org)}/quota`),
   updateOrg: (
     org: string,
-    body: Partial<Pick<Org, 'name' | 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb' | 'max_public_ports' | 'terminal_for_members'>>,
+    body: Partial<
+      Pick<
+        Org,
+        | 'name'
+        | 'max_services'
+        | 'max_memory_mb'
+        | 'max_cpu_milli'
+        | 'max_previews'
+        | 'max_static_mb'
+        | 'max_public_ports'
+        | 'max_sandboxes'
+        | 'max_sandbox_cpu_milli'
+        | 'max_sandbox_memory_mb'
+        | 'terminal_for_members'
+      >
+    >,
   ) => request<Org>(o(org), { method: 'PATCH', body }),
   orgStaticStorage: (org: string) => request<StaticStorageConfigView>(`${o(org)}/static-storage`),
   putOrgStaticStorage: (org: string, body: StaticStorageConfigInput) =>
@@ -980,6 +1019,79 @@ export const api = {
   platformPublicPorts: () => request<PlatformPublicPortsSettings>('/platform/public-ports'),
   putPlatformPublicPorts: (body: { allowed_custom_public_ports: string; default_udp_rate_limit_pps: number }) =>
     request<PlatformPublicPortsSettings>('/platform/public-ports', { method: 'PUT', body }),
+  platformSandboxSettings: () => request<SandboxPlatformSettings>('/platform/sandboxes/settings'),
+  putPlatformSandboxSettings: (body: SandboxPlatformSettings) =>
+    request<SandboxPlatformSettings>('/platform/sandboxes/settings', { method: 'PUT', body }),
+
+  // Isolated Sandboxes (org-scoped)
+  sandboxTemplates: async (org: string): Promise<SandboxTemplatesResponse> => {
+    const r = await request<SandboxTemplatesResponse>(`${o(org)}/sandboxes/templates`)
+    return {
+      items: r?.items ?? [],
+      custom_templates: r?.custom_templates ?? [],
+      next: typeof r?.next === 'string' ? r.next : '',
+      defaults: r?.defaults,
+    }
+  },
+  createSandboxTemplate: (org: string, body: CustomSandboxTemplateInput, signal?: AbortSignal) =>
+    request<CustomSandboxTemplate>(`${o(org)}/sandboxes/templates`, { method: 'POST', body, signal }),
+  updateSandboxTemplate: (org: string, template: string, body: CustomSandboxTemplateUpdate, signal?: AbortSignal) =>
+    request<CustomSandboxTemplate>(`${o(org)}/sandboxes/templates/${id(template)}`, { method: 'PATCH', body, signal }),
+  deleteSandboxTemplate: (org: string, template: string) =>
+    request<void>(`${o(org)}/sandboxes/templates/${id(template)}`, { method: 'DELETE' }),
+  sandboxes: (org: string, opts: { status?: SandboxStatus | ''; node_id?: string; limit?: number } = {}) =>
+    list<Sandbox>(`${o(org)}/sandboxes`, {
+      status: opts.status || undefined,
+      node_id: opts.node_id || undefined,
+      limit: opts.limit,
+    }),
+  createSandbox: (org: string, body: SandboxCreateInput, signal?: AbortSignal) =>
+    request<Sandbox>(`${o(org)}/sandboxes`, { method: 'POST', body, signal }),
+  sandbox: (org: string, sandbox: string) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}`),
+  sandboxStats: (org: string, sandbox: string) =>
+    request<SandboxStats>(`${o(org)}/sandboxes/${id(sandbox)}/stats`),
+  execSandbox: (org: string, sandbox: string, body: SandboxExecInput, signal?: AbortSignal) =>
+    request<SandboxExecResult>(`${o(org)}/sandboxes/${id(sandbox)}/exec`, { method: 'POST', body, signal }),
+  listSandboxFiles: async (org: string, sandbox: string, path: string, depth = 1): Promise<SandboxFileListResponse> => {
+    const r = await request<SandboxFileListResponse>(`${o(org)}/sandboxes/${id(sandbox)}/files`, {
+      query: { path, list: 1, depth },
+    })
+    return { path: r?.path ?? path, entries: r?.entries ?? [], truncated: !!r?.truncated }
+  },
+  readSandboxFile: (
+    org: string,
+    sandbox: string,
+    path: string,
+    encoding: 'utf8' | 'base64' = 'utf8',
+    signal?: AbortSignal,
+  ) =>
+    request<SandboxFileReadResponse>(`${o(org)}/sandboxes/${id(sandbox)}/files`, {
+      query: { path, encoding },
+      signal,
+    }),
+  writeSandboxFile: (org: string, sandbox: string, body: SandboxFileWriteInput) =>
+    request<SandboxFileWriteResponse>(`${o(org)}/sandboxes/${id(sandbox)}/files`, { method: 'PUT', body }),
+  deleteSandboxFile: (org: string, sandbox: string, path: string) =>
+    request<void>(`${o(org)}/sandboxes/${id(sandbox)}/files`, { method: 'DELETE', query: { path } }),
+  setSandboxTimeout: (org: string, sandbox: string, idle_timeout_seconds: number) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/timeout`, { method: 'PATCH', body: { idle_timeout_seconds } }),
+  killSandbox: (org: string, sandbox: string, reason?: string) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/kill`, {
+      method: 'POST',
+      ...(reason ? { body: { reason } } : {}),
+    }),
+  deleteSandbox: (org: string, sandbox: string) =>
+    request<void>(`${o(org)}/sandboxes/${id(sandbox)}`, { method: 'DELETE' }),
+  exposeSandboxPort: (org: string, sandbox: string, body: SandboxExposePortInput, signal?: AbortSignal) =>
+    request<SandboxExposePortResponse>(`${o(org)}/sandboxes/${id(sandbox)}/ports`, { method: 'POST', body, signal }),
+  unexposeSandboxPort: (org: string, sandbox: string, port: number) =>
+    request<void>(`${o(org)}/sandboxes/${id(sandbox)}/ports/${port}`, { method: 'DELETE' }),
+  sandboxSnapshots: (org: string) => list<SandboxSnapshot>(`${o(org)}/sandboxes/snapshots`),
+  createSandboxSnapshot: (org: string, sandbox: string, name: string) =>
+    request<SandboxSnapshot>(`${o(org)}/sandboxes/${id(sandbox)}/snapshots`, { method: 'POST', body: { name } }),
+  deleteSandboxSnapshot: (org: string, snapshot: string) =>
+    request<void>(`${o(org)}/sandboxes/snapshots/${id(snapshot)}`, { method: 'DELETE' }),
 
   // GitHub App
   githubApp: () => request<GitHubApp>('/github/app'),

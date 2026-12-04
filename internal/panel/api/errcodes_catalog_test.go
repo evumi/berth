@@ -17,7 +17,7 @@ func TestDocumentedErrorCodesReachTheCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	def := regexp.MustCompile(`Error\{\s*http\.Status\w+\s*,\s*"([a-z][a-z0-9_]+)"|Code:\s*"([a-z][a-z0-9_]+)"`)
+	def := regexp.MustCompile(`Error\{\s*http\.Status\w+\s*,\s*"([a-z][a-z0-9_]+)"|\bCode:\s*"([a-z][a-z0-9_]+)"`)
 	// Session-only flows (no bearer token reaches them) and internal codes are not CLI concerns.
 	skip := map[string]bool{"bad_code": true, "reauth_required": true, "invalid_token": true, "email_code_unavailable": true}
 	seen := map[string]string{}

@@ -14,11 +14,12 @@ import (
 
 func main() {
 	out := flag.String("out", "../web/public", "the web app's public directory")
+	version := flag.String("version", "", "release tag to embed in docs (default: BERTH_RELEASE_VERSION, VERSION, or latest git tag)")
 	flag.Parse()
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
-	if err := gen.Build(context.Background(), gen.Options{Out: *out}); err != nil {
+	if err := gen.Build(context.Background(), gen.Options{Out: *out, Version: *version}); err != nil {
 		log.Error("docsgen failed", "err", err)
 		os.Exit(1)
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agent/engine"
+	"github.com/evumi/berth/internal/agent/netguard"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -48,6 +49,8 @@ type Options struct {
 	// network (the agent forwarder's DNS, eastwest.Manager.ContainerResolver); nil keeps
 	// Docker's defaults (a legacy container, no berth.resolver label).
 	Resolver func(ctx context.Context, network string) *ContainerResolver
+	// SnapshotDial limits S3 endpoints reached for sandbox workspace snapshots.
+	SnapshotDial netguard.Policy
 }
 
 // Runtime is safe for concurrent use.
@@ -79,14 +82,21 @@ type Runtime struct {
 
 	statsMu sync.Mutex
 	prev    map[string]cpuSample
+	sbxPrev map[string]sandboxCPUSample
 
 	volUsage volumeUsageCache
 
-	removedMu sync.Mutex
-	removed   map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
-	jobState  *jobJournal
-	jobStop   context.CancelFunc
-	jobDone   chan struct{}
+	removedMu    sync.Mutex
+	removed      map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
+	jobState     *jobJournal
+	jobStop      context.CancelFunc
+	jobDone      chan struct{}
+	snapshotDial netguard.Policy
+	warmSyncMu   sync.Mutex           // serializes SyncSandboxPool without blocking sandbox ops
+	warmClaimMu  sync.Mutex           // serializes warm-pool claim/evict Docker ops (never held across pulls/creates)
+	warmMu       sync.Mutex           // protects warmClaims map only (never held across I/O)
+	warmClaims   map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
+	sbxNow       func() time.Time
 }
 
 // containerDNS asks Options.Resolver for a container's resolver on network.
@@ -135,7 +145,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	r := &Runtime{
 		cli: cli, engine: opts.Engine, engineInf: inf, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
-		redact: map[string][]string{}, prev: map[string]cpuSample{},
+		redact: map[string][]string{}, prev: map[string]cpuSample{}, sbxPrev: map[string]sandboxCPUSample{}, snapshotDial: opts.SnapshotDial, warmClaims: map[string]warmClaim{},
 	}
 	if opts.Engine.EngineKind() == engine.Podman {
 		r.libpod = engine.NewLibpod(opts.Engine.Host())

@@ -36,6 +36,8 @@ import { Route as OOrgSettingsRouteImport } from './routes/o.$org.settings'
 import { Route as OOrgUpdatesRouteImport } from './routes/o.$org.updates'
 import { Route as OOrgUptimeRouteImport } from './routes/o.$org.uptime'
 import { Route as OOrgApprovalsDeploymentRouteImport } from './routes/o.$org.approvals.$deployment'
+import { Route as OOrgSandboxesIndexRouteImport } from './routes/o.$org.sandboxes.index'
+import { Route as OOrgSandboxesSandboxRouteImport } from './routes/o.$org.sandboxes.$sandbox'
 import { Route as OOrgServicesServiceRouteImport } from './routes/o.$org.services.$service'
 import { Route as OOrgSettingsIndexRouteImport } from './routes/o.$org.settings.index'
 import { Route as OOrgSettingsAnalyticsRouteImport } from './routes/o.$org.settings.analytics'
@@ -223,6 +225,16 @@ const OOrgUptimeRoute = OOrgUptimeRouteImport.update({
 const OOrgApprovalsDeploymentRoute = OOrgApprovalsDeploymentRouteImport.update({
   id: '/approvals/$deployment',
   path: '/approvals/$deployment',
+  getParentRoute: () => OOrgRoute,
+} as any)
+const OOrgSandboxesIndexRoute = OOrgSandboxesIndexRouteImport.update({
+  id: '/sandboxes/',
+  path: '/sandboxes/',
+  getParentRoute: () => OOrgRoute,
+} as any)
+const OOrgSandboxesSandboxRoute = OOrgSandboxesSandboxRouteImport.update({
+  id: '/sandboxes/$sandbox',
+  path: '/sandboxes/$sandbox',
   getParentRoute: () => OOrgRoute,
 } as any)
 const OOrgServicesServiceRoute = OOrgServicesServiceRouteImport.update({
@@ -553,6 +565,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/approvals/$deployment': typeof OOrgApprovalsDeploymentRoute
+  '/o/$org/sandboxes/$sandbox': typeof OOrgSandboxesSandboxRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -566,6 +579,7 @@ export interface FileRoutesByFullPath {
   '/o/$org/settings/release': typeof OOrgSettingsReleaseRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
+  '/o/$org/sandboxes/': typeof OOrgSandboxesIndexRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
@@ -632,6 +646,7 @@ export interface FileRoutesByTo {
   '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org': typeof OOrgIndexRoute
   '/o/$org/approvals/$deployment': typeof OOrgApprovalsDeploymentRoute
+  '/o/$org/sandboxes/$sandbox': typeof OOrgSandboxesSandboxRoute
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
   '/o/$org/settings/git': typeof OOrgSettingsGitRoute
@@ -644,6 +659,7 @@ export interface FileRoutesByTo {
   '/o/$org/settings/release': typeof OOrgSettingsReleaseRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
+  '/o/$org/sandboxes': typeof OOrgSandboxesIndexRoute
   '/o/$org/settings': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
@@ -713,6 +729,7 @@ export interface FileRoutesById {
   '/o/$org/uptime': typeof OOrgUptimeRoute
   '/o/$org/': typeof OOrgIndexRoute
   '/o/$org/approvals/$deployment': typeof OOrgApprovalsDeploymentRoute
+  '/o/$org/sandboxes/$sandbox': typeof OOrgSandboxesSandboxRoute
   '/o/$org/services/$service': typeof OOrgServicesServiceRouteWithChildren
   '/o/$org/settings/analytics': typeof OOrgSettingsAnalyticsRoute
   '/o/$org/settings/backups': typeof OOrgSettingsBackupsRoute
@@ -726,6 +743,7 @@ export interface FileRoutesById {
   '/o/$org/settings/release': typeof OOrgSettingsReleaseRoute
   '/o/$org/settings/system': typeof OOrgSettingsSystemRoute
   '/o/$org/settings/variables': typeof OOrgSettingsVariablesRoute
+  '/o/$org/sandboxes/': typeof OOrgSandboxesIndexRoute
   '/o/$org/settings/': typeof OOrgSettingsIndexRoute
   '/o/$org/projects/$project/analytics': typeof OOrgProjectsProjectAnalyticsRoute
   '/o/$org/projects/$project/compose': typeof OOrgProjectsProjectComposeRoute
@@ -797,6 +815,7 @@ export interface FileRouteTypes {
     | '/o/$org/uptime'
     | '/o/$org/'
     | '/o/$org/approvals/$deployment'
+    | '/o/$org/sandboxes/$sandbox'
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
@@ -810,6 +829,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/release'
     | '/o/$org/settings/system'
     | '/o/$org/settings/variables'
+    | '/o/$org/sandboxes/'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
@@ -876,6 +896,7 @@ export interface FileRouteTypes {
     | '/o/$org/uptime'
     | '/o/$org'
     | '/o/$org/approvals/$deployment'
+    | '/o/$org/sandboxes/$sandbox'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
     | '/o/$org/settings/git'
@@ -888,6 +909,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/release'
     | '/o/$org/settings/system'
     | '/o/$org/settings/variables'
+    | '/o/$org/sandboxes'
     | '/o/$org/settings'
     | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
@@ -956,6 +978,7 @@ export interface FileRouteTypes {
     | '/o/$org/uptime'
     | '/o/$org/'
     | '/o/$org/approvals/$deployment'
+    | '/o/$org/sandboxes/$sandbox'
     | '/o/$org/services/$service'
     | '/o/$org/settings/analytics'
     | '/o/$org/settings/backups'
@@ -969,6 +992,7 @@ export interface FileRouteTypes {
     | '/o/$org/settings/release'
     | '/o/$org/settings/system'
     | '/o/$org/settings/variables'
+    | '/o/$org/sandboxes/'
     | '/o/$org/settings/'
     | '/o/$org/projects/$project/analytics'
     | '/o/$org/projects/$project/compose'
@@ -1215,6 +1239,20 @@ declare module '@tanstack/react-router' {
       path: '/approvals/$deployment'
       fullPath: '/o/$org/approvals/$deployment'
       preLoaderRoute: typeof OOrgApprovalsDeploymentRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/sandboxes/': {
+      id: '/o/$org/sandboxes/'
+      path: '/sandboxes'
+      fullPath: '/o/$org/sandboxes/'
+      preLoaderRoute: typeof OOrgSandboxesIndexRouteImport
+      parentRoute: typeof OOrgRoute
+    }
+    '/o/$org/sandboxes/$sandbox': {
+      id: '/o/$org/sandboxes/$sandbox'
+      path: '/sandboxes/$sandbox'
+      fullPath: '/o/$org/sandboxes/$sandbox'
+      preLoaderRoute: typeof OOrgSandboxesSandboxRouteImport
       parentRoute: typeof OOrgRoute
     }
     '/o/$org/services/$service': {
@@ -1734,7 +1772,9 @@ interface OOrgRouteChildren {
   OOrgUptimeRoute: typeof OOrgUptimeRoute
   OOrgIndexRoute: typeof OOrgIndexRoute
   OOrgApprovalsDeploymentRoute: typeof OOrgApprovalsDeploymentRoute
+  OOrgSandboxesSandboxRoute: typeof OOrgSandboxesSandboxRoute
   OOrgServicesServiceRoute: typeof OOrgServicesServiceRouteWithChildren
+  OOrgSandboxesIndexRoute: typeof OOrgSandboxesIndexRoute
   OOrgProjectsProjectAnalyticsRoute: typeof OOrgProjectsProjectAnalyticsRoute
   OOrgProjectsProjectComposeRoute: typeof OOrgProjectsProjectComposeRoute
   OOrgProjectsProjectConfigRoute: typeof OOrgProjectsProjectConfigRoute
@@ -1766,7 +1806,9 @@ const OOrgRouteChildren: OOrgRouteChildren = {
   OOrgUptimeRoute: OOrgUptimeRoute,
   OOrgIndexRoute: OOrgIndexRoute,
   OOrgApprovalsDeploymentRoute: OOrgApprovalsDeploymentRoute,
+  OOrgSandboxesSandboxRoute: OOrgSandboxesSandboxRoute,
   OOrgServicesServiceRoute: OOrgServicesServiceRouteWithChildren,
+  OOrgSandboxesIndexRoute: OOrgSandboxesIndexRoute,
   OOrgProjectsProjectAnalyticsRoute: OOrgProjectsProjectAnalyticsRoute,
   OOrgProjectsProjectComposeRoute: OOrgProjectsProjectComposeRoute,
   OOrgProjectsProjectConfigRoute: OOrgProjectsProjectConfigRoute,

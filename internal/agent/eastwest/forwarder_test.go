@@ -472,8 +472,10 @@ func TestForwarderOffIsHAProxyOnly(t *testing.T) {
 	if lr, _ := m.LegacyResolvers(ctx); m.Forwarder() || lr != nil || m.ContainerResolver(ctx, "berth-env_a") != nil {
 		t.Fatal("forwarder parts active while off")
 	}
-	if strings.Contains(string(fe.stdin["iptables-restore"]), "198.18") {
-		t.Fatal("VIP rules while off")
+	for line := range strings.SplitSeq(string(fe.stdin["iptables-restore"]), "\n") {
+		if !strings.HasPrefix(line, "-A "+ChainSandboxFwd+" ") && strings.Contains(line, "198.18") {
+			t.Fatalf("VIP rules while off: %s", line)
+		}
 	}
 }
 

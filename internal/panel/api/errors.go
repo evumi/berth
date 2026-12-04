@@ -22,8 +22,10 @@ import (
 	"github.com/evumi/berth/internal/panel/otel"
 	"github.com/evumi/berth/internal/panel/paneldomain"
 	"github.com/evumi/berth/internal/panel/placement"
+	quotapkg "github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/runtimelogs"
+	"github.com/evumi/berth/internal/panel/sandboxes"
 	"github.com/evumi/berth/internal/panel/sso"
 	"github.com/evumi/berth/internal/panel/staticstore"
 	"github.com/evumi/berth/internal/panel/statuspage"
@@ -146,7 +148,23 @@ func mapError(err error) *Error {
 	var ssie *staticstore.InputError
 	var mig *placement.MigrationError
 	var rge *core.RegionError
+	var sbxIn *sandboxes.InputError
+	var sbxSt *sandboxes.StateError
+	var sbxUnavail *sandboxes.UnavailableError
+	var qe *quotapkg.Error
 	switch {
+	case errors.As(err, &sbxIn):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: sbxIn.Message, Field: sbxIn.Field}
+	case errors.As(err, &sbxSt):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: sbxSt.Message}
+	case errors.As(err, &sbxUnavail):
+		msg := sbxUnavail.Message
+		if msg == "" {
+			msg = "sandboxes are not available"
+		}
+		return &Error{Status: http.StatusServiceUnavailable, Code: codeUnavailable, Message: msg}
+	case errors.As(err, &qe):
+		return &Error{Status: http.StatusTooManyRequests, Code: codeQuota, Message: qe.Msg}
 	case errors.As(err, &ssie):
 		code := codeInvalid
 		if ssie.Code != "" {

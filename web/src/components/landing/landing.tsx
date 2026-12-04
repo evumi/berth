@@ -12,6 +12,7 @@ import { Hero } from './hero'
 import { Steps } from './steps'
 import { Llms } from './llms'
 import { McpGates } from './mcp'
+import { Sandboxes } from './sandboxes'
 import { CommandMap, useCommandsData } from './command-map'
 import { Closing } from './closing'
 
@@ -43,6 +44,7 @@ export default function Landing() {
             <nav aria-label={t.navLabel} className="flex flex-wrap items-center gap-x-1 gap-y-0">
               <a className={navLink} href="#start">{t.navCli}</a>
               <a className={navLink} href="#mcp">{t.navMcp}</a>
+              <a className={navLink} href="#sandboxes">{t.navSandboxes}</a>
               <a className={navLink} href="#commands">{t.navCommands}</a>
               <Link to="/benchmark" className={navLink}>{t.navBenchmark}</Link>
               <a className={cn(navLink, 'font-mono text-sm')} href="#llms">llms.txt</a>
@@ -62,6 +64,7 @@ export default function Landing() {
           <Steps />
           <Llms />
           <McpGates />
+          <Sandboxes />
           <CommandMap state={commands} />
           <Closing total={total} />
         </main>

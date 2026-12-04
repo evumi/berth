@@ -30,6 +30,9 @@ const (
 	AnalyticsConnection = "anc"
 	AnalyticsBinding    = "anb"
 	ErrorIssue          = "err"
+	Sandbox             = "sbx"
+	SandboxSnapshot     = "sbs"
+	SandboxTemplate     = "stpl"
 )
 
 var enc = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

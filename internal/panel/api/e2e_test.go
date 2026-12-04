@@ -734,10 +734,27 @@ func TestCrossOrgAccess(t *testing.T) {
 	if err := h.db.Org(w.orgA).CreateInstance(context.Background(), insA); err != nil {
 		t.Fatal(err)
 	}
+	sbxA := &core.Sandbox{
+		Name: "sbx-a", Template: "python", Image: "python:3.12-slim", NodeID: "nod_a", ContainerID: "ctr_sbx_a",
+		Status: core.SandboxRunning, CPUMilli: 1000, MemoryMB: 512, DiskMB: 2048, PidsLimit: 128,
+		NetworkMode: core.SandboxNetworkInternet, RuntimeMode: core.SandboxRuntimeRunsc, RootfsMode: core.SandboxRootfsReadonly,
+		IdleTimeoutSeconds: 900,
+	}
+	if err := h.db.Org(w.orgA).CreateSandbox(context.Background(), sbxA); err != nil {
+		t.Fatal(err)
+	}
+	snapA := &core.SandboxSnapshot{
+		SandboxID: sbxA.ID, Name: "snap-a", Template: "python", Image: "python:3.12-slim",
+		StorageKey: "berth/sandboxes/a/snap.tar.gz.enc", SHA256: "abc", SizeBytes: 10,
+	}
+	if err := h.db.Org(w.orgA).CreateSandboxSnapshot(context.Background(), snapA); err != nil {
+		t.Fatal(err)
+	}
 	idsA := map[string]string{
 		"instance": insA.ID, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
 		"deployment": w.dep, "user": w.member, "template": "postgres", "node": "nod_aaaaaaaaaaaaaaaaaaaa",
 		"destination": "otd_aaaaaaaaaaaaaaaaaaaa", "trace": "0123456789abcdef0123456789abcdef",
+		"sandbox": sbxA.ID, "snapshot": snapA.ID, "port": "3000",
 	}
 	// One body that would be valid for any write if the ids were B's, so a 404 can only come
 	// from the id lookup, never from validation.
@@ -745,6 +762,7 @@ func TestCrossOrgAccess(t *testing.T) {
 		"name": "x", "role": "viewer", "email": "b@example.com", "environment_id": w.prod, "hostname": "cross.example.com", "service_id": w.svc,
 		"items": []map[string]any{{"key": "K", "value": "v", "service_id": w.svc}}, "from_environment": w.prod, "keys": []string{"K"},
 		"source": map[string]any{"type": "image", "image": "nginx"},
+		"cmd": "echo hi", "path": "/home/user/x.txt", "content": "x", "idle_timeout_seconds": 600, "container_port": 3000,
 	}
 
 	routes := routeTable(t, h.s)

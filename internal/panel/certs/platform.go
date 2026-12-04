@@ -117,7 +117,7 @@ func (m *Manager) SwitchPlatformDNSProvider(ctx context.Context, id string, rebi
 // dbCertificateName is the shared database external-access wildcard: *.db.<base>.
 func dbCertificateName(base string) string { return "*.db." + base }
 
-func (m *Manager) ensurePlatformRequests(ctx context.Context, domains []core.Domain) error {
+func (m *Manager) ensurePlatformRequests(ctx context.Context, domains []core.Domain, sandboxRoutes ...core.SandboxPreviewRoute) error {
 	c, err := m.httpsConfig(ctx, "")
 	if err != nil || c.DefaultProviderID == "" || m.cfg.BaseDomain == "" {
 		return err
@@ -136,6 +136,21 @@ func (m *Manager) ensurePlatformRequests(ctx context.Context, domains []core.Dom
 			continue
 		}
 		name := "*." + d.Hostname[i+1:]
+		if !seen[name] {
+			names = append(names, name)
+			seen[name] = true
+		}
+	}
+	for _, rt := range sandboxRoutes {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rt.Hostname), "."))
+		if !withinDNSName(host, m.cfg.BaseDomain) || host == m.cfg.BaseDomain {
+			continue
+		}
+		i := strings.IndexByte(host, '.')
+		if i < 0 {
+			continue
+		}
+		name := "*." + host[i+1:]
 		if !seen[name] {
 			names = append(names, name)
 			seen[name] = true

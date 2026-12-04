@@ -24,7 +24,17 @@ import (
 )
 
 // Builtin are the platform defaults used when neither the org nor the panel sets a limit.
-var Builtin = core.Org{MaxServices: 50, MaxMemoryMB: 32768, MaxCPUMilli: 32000, MaxPreviews: 10, MaxStaticMB: core.DefaultMaxStaticMB, MaxPublicPorts: 5}
+var Builtin = core.Org{
+	MaxServices:        50,
+	MaxMemoryMB:        32768,
+	MaxCPUMilli:        32000,
+	MaxPreviews:        10,
+	MaxStaticMB:        core.DefaultMaxStaticMB,
+	MaxPublicPorts:     5,
+	MaxSandboxes:       core.DefaultMaxSandboxes,
+	MaxSandboxCPUMilli: core.DefaultMaxSandboxCPUMilli,
+	MaxSandboxMemoryMB: core.DefaultMaxSandboxMemoryMB,
+}
 
 // Error is a quota violation with a message that is safe to show. It wraps
 // core.ErrQuotaExceeded.
@@ -113,12 +123,15 @@ func (c Checker) Limits(o *core.Org) core.Org {
 	}
 	d := c.Defaults
 	return core.Org{
-		MaxServices:    pick(o.MaxServices, d.MaxServices, Builtin.MaxServices),
-		MaxMemoryMB:    pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
-		MaxCPUMilli:    pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
-		MaxPreviews:    pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
-		MaxStaticMB:    pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
-		MaxPublicPorts: pick(o.MaxPublicPorts, d.MaxPublicPorts, Builtin.MaxPublicPorts),
+		MaxServices:        pick(o.MaxServices, d.MaxServices, Builtin.MaxServices),
+		MaxMemoryMB:        pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
+		MaxCPUMilli:        pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
+		MaxPreviews:        pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
+		MaxStaticMB:        pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
+		MaxPublicPorts:     pick(o.MaxPublicPorts, d.MaxPublicPorts, Builtin.MaxPublicPorts),
+		MaxSandboxes:       pick(o.MaxSandboxes, d.MaxSandboxes, Builtin.MaxSandboxes),
+		MaxSandboxCPUMilli: pick(o.MaxSandboxCPUMilli, d.MaxSandboxCPUMilli, Builtin.MaxSandboxCPUMilli),
+		MaxSandboxMemoryMB: pick(o.MaxSandboxMemoryMB, d.MaxSandboxMemoryMB, Builtin.MaxSandboxMemoryMB),
 	}
 }
 
@@ -156,6 +169,9 @@ type Usage struct {
 	Previews        int   `json:"previews"`
 	StaticBytes     int64 `json:"static_bytes"`
 	PublicPorts     int   `json:"public_ports"`
+	Sandboxes       int   `json:"sandboxes"`
+	SandboxCPUMilli int   `json:"sandbox_cpu_milli"`
+	SandboxMemoryMB int   `json:"sandbox_memory_mb"`
 }
 
 // ReadUsage is the configured org footprint shown by the API, using the enforcement rules.
@@ -173,6 +189,10 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 		return Usage{}, err
 	}
 	u.PublicPorts, err = os.CountOrgPublicPorts(ctx, "")
+	if err != nil {
+		return Usage{}, err
+	}
+	u.Sandboxes, u.SandboxCPUMilli, u.SandboxMemoryMB, err = os.ActiveSandboxUsage(ctx)
 	return u, err
 }
 
@@ -480,6 +500,34 @@ func (c Checker) CheckPublicPorts(ctx context.Context, os store.OrgStore, servic
 	nextTotal := other + newCount
 	if nextTotal > q.MaxPublicPorts && newCount > curForService {
 		return &Error{fmt.Sprintf("the org has reached its limit of %d public ports (using %d; this would use %d)", q.MaxPublicPorts, total, nextTotal)}
+	}
+	return nil
+}
+
+// CheckSandbox verifies that adding one active sandbox with addCPUMilli and addMemoryMB
+// keeps the org within its sandbox count, CPU, and memory quotas. Callers hold Lock(orgID)
+// from this check until CreateSandbox commits.
+func (c Checker) CheckSandbox(ctx context.Context, o *core.Org, os store.OrgStore, addCPUMilli, addMemoryMB int) error {
+	if o == nil {
+		var err error
+		o, err = os.Get(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	q := c.Limits(o)
+	count, cpuMilli, memoryMB, err := os.ActiveSandboxUsage(ctx)
+	if err != nil {
+		return err
+	}
+	if count+1 > q.MaxSandboxes {
+		return &Error{fmt.Sprintf("the org has reached its limit of %d active sandboxes", q.MaxSandboxes)}
+	}
+	if cpuMilli+addCPUMilli > q.MaxSandboxCPUMilli {
+		return &Error{fmt.Sprintf("active sandbox CPU would total %d millicores; the team limit is %d millicores", cpuMilli+addCPUMilli, q.MaxSandboxCPUMilli)}
+	}
+	if memoryMB+addMemoryMB > q.MaxSandboxMemoryMB {
+		return &Error{fmt.Sprintf("active sandbox memory would total %d MB; the team limit is %d MB", memoryMB+addMemoryMB, q.MaxSandboxMemoryMB)}
 	}
 	return nil
 }

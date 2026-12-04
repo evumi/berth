@@ -35,6 +35,7 @@ var oneTimeCredentials = map[string][]string{
 	"preview share":            {"url"},
 	"node join-token":          {"token", "command"},
 	"platform reset-password":  {"url"},
+	"sandbox port-expose":      {"access_token"},
 }
 
 // destructivePosts are POST commands that remove, overwrite or invalidate state; every other
@@ -81,6 +82,8 @@ var destructivePosts = map[string]bool{
 	"update upgrade":               true,
 	"update agents":                true,
 	"service backup-restore":       true,
+	"sandbox exec":                 true, // executes arbitrary commands inside the sandbox
+	"sandbox kill":                 true, // immediately terminates and destroys the sandbox container
 }
 
 // isDestructive: reads never are; PUT, PATCH and DELETE replace or remove what is there; a

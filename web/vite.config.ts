@@ -2,11 +2,89 @@ import { defineConfig, type Plugin } from 'vite'
 import { tanstackStart } from '@tanstack/react-start/plugin/vite'
 import viteReact from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { fileURLToPath, URL } from 'node:url'
 import { workerTypesPlugin } from './scripts/worker-types'
 import { formatterAssetsPlugin } from './scripts/formatter-assets'
 
 const here = (p: string) => fileURLToPath(new URL(p, import.meta.url))
+
+const RELEASE_TAG_RE =
+  /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$/
+
+const isValidReleaseTag = (v: unknown): v is string =>
+  typeof v === 'string' && v.trim() !== '' && v.trim() !== 'v0.0.0-ci' && RELEASE_TAG_RE.test(v.trim())
+
+function parseReleaseTag(tag: string) {
+  const body = tag.slice(1)
+  const dash = body.indexOf('-')
+  const core = dash === -1 ? body : body.slice(0, dash)
+  const pre = dash === -1 ? [] : body.slice(dash + 1).split('.')
+  const [major, minor, patch] = core.split('.').map(Number)
+  return { major: major!, minor: minor!, patch: patch!, pre }
+}
+
+function compareReleaseTags(aTag: string, bTag: string): number {
+  const a = parseReleaseTag(aTag)
+  const b = parseReleaseTag(bTag)
+  if (a.major !== b.major) return a.major - b.major
+  if (a.minor !== b.minor) return a.minor - b.minor
+  if (a.patch !== b.patch) return a.patch - b.patch
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  const len = Math.min(a.pre.length, b.pre.length)
+  for (let i = 0; i < len; i++) {
+    const ap = a.pre[i]!
+    const bp = b.pre[i]!
+    if (ap === bp) continue
+    const aNum = /^\d+$/.test(ap)
+    const bNum = /^\d+$/.test(bp)
+    if (aNum && bNum) return Number(ap) - Number(bp)
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return ap < bp ? -1 : 1
+  }
+  return a.pre.length - b.pre.length
+}
+
+// Resolves the latest release tag at build time so homepage/docs install commands never stay stuck
+// on a vX.Y.Z placeholder: BERTH_RELEASE_VERSION -> VERSION -> latest git tag -> docs/commands.json -> vX.Y.Z.
+function resolveReleaseVersion(): string {
+  for (const cand of [process.env.BERTH_RELEASE_VERSION, process.env.VERSION]) {
+    if (isValidReleaseTag(cand)) return cand.trim()
+  }
+  try {
+    const out = execFileSync('git', ['tag', '--list', 'v*'], {
+      cwd: here('..'),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+        GIT_CONFIG_NOSYSTEM: '1',
+      },
+      timeout: 3000,
+    })
+    const valid = out
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((tag) => isValidReleaseTag(tag))
+    const stable = valid.filter((tag) => !tag.includes('-')).sort((a, b) => compareReleaseTags(b, a))
+    if (stable[0]) return stable[0]
+    const prerelease = valid.sort((a, b) => compareReleaseTags(b, a))
+    if (prerelease[0]) return prerelease[0]
+  } catch {
+    // Source archives without .git fall through to generated docs/commands.json.
+  }
+  try {
+    const raw = JSON.parse(readFileSync(here('./public/docs/commands.json'), 'utf8')) as { version?: unknown }
+    if (isValidReleaseTag(raw?.version)) return raw.version.trim()
+  } catch {
+    // docs-data may not be generated yet during standalone dev/typecheck
+  }
+  return 'vX.Y.Z'
+}
 
 // Route module failures use Berth's single recovery guard. Replace only the router's internal
 // lazy component helper; all its public imports and other implementation modules stay intact.
@@ -68,6 +146,9 @@ function diffsWithoutShiki(): Plugin {
 // The panel serves the built SPA itself, so the build only needs the static shell + assets
 // (dist/client). Nothing from dist/server is used at runtime.
 export default defineConfig({
+  define: {
+    __BERTH_RELEASE_VERSION__: JSON.stringify(resolveReleaseVersion()),
+  },
   worker: { format: 'es', plugins: () => [workerTypesPlugin(), formatterAssetsPlugin()] },
   resolve: {
     alias: [

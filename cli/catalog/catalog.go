@@ -88,6 +88,7 @@ var highRiskScopes = map[string]bool{
 	"secrets:reveal":  true,
 	"databases:read":  true,
 	"databases:query": true,
+	"sandboxes:write": true,
 	"terminal":        true,
 	"platform:admin":  true,
 }
@@ -141,7 +142,7 @@ func newCommand(s *spec) Command {
 		Destructive: isDestructive(s), Idempotent: s.method != "POST",
 	}
 	envDefault := func(name string, k Kind) string {
-		if k == KindInt || k == KindBool {
+		if k != KindString {
 			return ""
 		}
 		return envDefaults[name]

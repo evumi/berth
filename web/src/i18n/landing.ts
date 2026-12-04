@@ -3,7 +3,7 @@ import { useLang } from '.'
 // Text of the public landing page (components/landing). zh is the design's copy; en follows the
 // design system's voice. The machine-readable entry is always labelled literally `llms.txt`.
 const zh = {
-  navLabel: '主导航', navCli: 'CLI', navMcp: 'MCP', navCommands: '命令', navBenchmark: '性能压测', navDocs: '文档', navConsole: '控制台', navInstall: '安装 CLI',
+  navLabel: '主导航', navCli: 'CLI', navMcp: 'MCP', navSandboxes: '沙箱', navCommands: '命令', navBenchmark: '性能压测', navDocs: '文档', navConsole: '控制台', navInstall: '安装 CLI',
   copy: '复制', copiedLive: '已复制',
 
   // Hero
@@ -67,6 +67,35 @@ const zh = {
   legendReach: '到达 API', legendStop: '被这道检查拦下', legendNone: '没有发出',
   clientsAria: '选择客户端', terminal: '终端', mcpGuide: '接入文档',
 
+  // Isolated sandboxes
+  sbxTitle: '隔离沙箱：关在 gVisor 里跑，用完即焚',
+  sbxLead: '给 agent、脚本与临时预览用的短生命周期容器：默认 gVisor 用户态内核、完全断网、输出脱敏，空闲 0 MB 内存。',
+  sbxModesAria: '选择沙箱网络与预览模式',
+  sbxModes: { isolated: '完全断网', allowlist: '域名白名单', preview: '临时预览' },
+  sbxSteps: ['gVisor 启动', '执行与脱敏', '边界检查', '超时回收'],
+  sbxNodeLabel: '工作节点 · Docker / Podman',
+  sbxIdleRam: '空闲 0 MB',
+  sbxChamberTitle: 'gVisor (runsc)',
+  sbxChamberMeta: 'UID 1000:1000 · CapDrop ALL · 只读根 + tmpfs',
+  sbxEnvLine: 'API_KEY',
+  sbxRedactedBadge: '已脱敏',
+  sbxTtlLabel: '闲置 5m 回收 · 24h 硬上限',
+  sbxBoundaryWall: '隔离',
+  sbxBoundaryProxy: '代理',
+  sbxBoundaryEdge: 'Edge',
+  sbxBoundaryDst: '目标',
+  sbxVerdict: {
+    noNic: '无网卡，已隔离',
+    proxyAllow: '200 放行',
+    proxyDeny: '403 代理拦截',
+    fwDrop: 'iptables 丢弃',
+    gateBlock: '401 / Gate 拦截',
+    tokenStrip: '200 · 剥离令牌',
+    portRevoked: '404 已撤销',
+  },
+  sbxSpecs: ['gVisor 默认强制', 'Ghostty PTY 终端', 'CLI 与 MCP 同源', 'Docker / Podman L2 隔离'],
+  sbxGuide: '沙箱文档',
+
   // Command map
   cmdTitle: (n: number) => `${n} 条命令，一格一条`, cmdTitleBare: '每条命令一格',
   cmdSearchAria: '搜索命令', countMatch: (n: number) => `${n} 条匹配`, countAll: (n: number) => `全部 ${n} 条`,
@@ -77,7 +106,9 @@ const zh = {
 
   // Closing
   endWords: ['装上，', '登录，', '部署。'], osAria: '选择系统', copyCommand: '复制命令',
-  nextLabel: '接着', versionNote: '把 vX.Y.Z 换成实际版本，并用 SHA256SUMS 核对',
+  nextLabel: '接着',
+  versionNote: '把 vX.Y.Z 换成实际版本，并用 SHA256SUMS 核对',
+  versionNotePinned: (v: string) => `当前版本 ${v}，下载后请用 SHA256SUMS 核对`,
   moreAria: '更多', tileCli: 'CLI 参考', tileCliSub: (n: number) => `${n} 条命令的路由和权限`, tileCliSubBare: '每条命令的路由和权限',
   tileMcp: 'MCP 接入', tileMcpSub: '五种客户端的配置',
   tileBench: '性能压测', tileBenchSub: '2 核 4G 真机 6,484 QPS 实测',
@@ -88,7 +119,7 @@ const zh = {
 }
 
 const en: typeof zh = {
-  navLabel: 'Main', navCli: 'CLI', navMcp: 'MCP', navCommands: 'Commands', navBenchmark: 'Benchmark', navDocs: 'Docs', navConsole: 'Console', navInstall: 'Install CLI',
+  navLabel: 'Main', navCli: 'CLI', navMcp: 'MCP', navSandboxes: 'Sandboxes', navCommands: 'Commands', navBenchmark: 'Benchmark', navDocs: 'Docs', navConsole: 'Console', navInstall: 'Install CLI',
   copy: 'Copy', copiedLive: 'Copied',
 
   heroAria: 'Demo: three ways to start the same deployment',
@@ -148,6 +179,34 @@ const en: typeof zh = {
   legendReach: 'Reaches the API', legendStop: 'Stopped at this check', legendNone: 'Not sent',
   clientsAria: 'Choose a client', terminal: 'Terminal', mcpGuide: 'MCP guide',
 
+  sbxTitle: 'Isolated sandboxes: run in gVisor, gone when done',
+  sbxLead: 'Ephemeral containers for untrusted code, agents, and live previews: gVisor user-space kernel, zero network by default, redacted output, 0 MB idle RAM.',
+  sbxModesAria: 'Choose sandbox isolation mode',
+  sbxModes: { isolated: 'Isolated', allowlist: 'Allowlist', preview: 'Preview port' },
+  sbxSteps: ['gVisor boot', 'Exec & redact', 'Boundary checks', 'TTL cleanup'],
+  sbxNodeLabel: 'Worker node · Docker / Podman',
+  sbxIdleRam: '0 MB idle',
+  sbxChamberTitle: 'gVisor (runsc)',
+  sbxChamberMeta: 'UID 1000:1000 · CapDrop ALL · ro-rootfs + tmpfs',
+  sbxEnvLine: 'API_KEY',
+  sbxRedactedBadge: 'redacted',
+  sbxTtlLabel: '5m idle TTL · 24h hard cap',
+  sbxBoundaryWall: 'No NIC',
+  sbxBoundaryProxy: 'Proxy',
+  sbxBoundaryEdge: 'Edge',
+  sbxBoundaryDst: 'Dst',
+  sbxVerdict: {
+    noNic: 'Blocked: no NIC',
+    proxyAllow: '200 allowed',
+    proxyDeny: '403 proxy denied',
+    fwDrop: 'iptables dropped',
+    gateBlock: '401 / Gate check',
+    tokenStrip: '200 · token stripped',
+    portRevoked: '404 revoked',
+  },
+  sbxSpecs: ['gVisor by default', 'Ghostty PTY terminal', 'Same CLI & MCP', 'Docker & Podman L2'],
+  sbxGuide: 'Sandboxes guide',
+
   cmdTitle: (n: number) => `${n} commands, one cell each`, cmdTitleBare: 'One cell per command',
   cmdSearchAria: 'Search commands', countMatch: (n: number) => `${n} matching`, countAll: (n: number) => `All ${n}`,
   legendRead: 'Read-only', legendWrite: 'Changes state', legendCurrent: 'Current',
@@ -156,7 +215,9 @@ const en: typeof zh = {
   cmdEmpty: 'The command list has not been generated yet. Run this command to create it.', cmdLoading: 'Loading commands',
 
   endWords: ['Install, ', 'log in, ', 'deploy.'], osAria: 'Choose a system', copyCommand: 'Copy command',
-  nextLabel: 'Then', versionNote: 'Replace vX.Y.Z with the release you want and check it against SHA256SUMS',
+  nextLabel: 'Then',
+  versionNote: 'Replace vX.Y.Z with the release you want and check it against SHA256SUMS',
+  versionNotePinned: (v: string) => `Release ${v} — check the download against SHA256SUMS`,
   moreAria: 'More', tileCli: 'CLI reference', tileCliSub: (n: number) => `Route and scope of ${n} commands`, tileCliSubBare: 'Route and scope of every command',
   tileMcp: 'MCP guide', tileMcpSub: 'Setup for five clients',
   tileBench: 'Benchmark', tileBenchSub: 'Real 2 vCPU ceilings up to 6,484 QPS',

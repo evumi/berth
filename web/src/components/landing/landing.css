@@ -79,6 +79,20 @@
 @keyframes ld-pulse { 0%, 100% { opacity: 0.5; } 50% { opacity: 1; } }
 .ld-skel { background: var(--fill); animation: ld-pulse 2s var(--ease-in-out) infinite; }
 
+/* Isolated sandboxes stage */
+.ld-sbx-grid { display: grid; grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr); gap: 20px; align-items: stretch; }
+.ld-sbx-chamber { transition: border-color 260ms var(--ease-out), background-color 260ms var(--ease-out), transform 260ms var(--ease-out); }
+.ld-sbx-chamber[data-locked='true'] { border-color: var(--accent); }
+.ld-sbx-probe-row { display: grid; grid-template-columns: 146px minmax(0, 1fr) 114px; gap: 0 10px; align-items: center; }
+.ld-sbx-redact { display: inline-block; transition: color 220ms var(--ease-out), background-color 220ms var(--ease-out), transform 220ms var(--ease-out); }
+.ld-sbx-redact[data-masked='true'] { transform: scale(1.02); }
+@media (max-width: 900px) {
+  .ld-sbx-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 600px) {
+  .ld-sbx-probe-row { grid-template-columns: 132px minmax(0, 1fr) 104px; gap: 0 8px; }
+}
+
 @media (forced-colors: active) {
   .ld-cell, .ld-gdot { forced-color-adjust: none; }
 }

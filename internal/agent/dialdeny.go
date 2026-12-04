@@ -53,7 +53,8 @@ func dialDenyRules(ctx context.Context, nl networkLister, backendIP, backendCIDR
 	var rules []netguard.Rule
 	for _, n := range res.Items {
 		br := n.Options[docker.BridgeNameOption]
-		if !engineDefaultNetwork(n.Name, br) && !strings.HasPrefix(n.Name, "berth-") && !strings.HasPrefix(br, docker.BridgePrefix) {
+		if !engineDefaultNetwork(n.Name, br) && !strings.HasPrefix(n.Name, "berth-") &&
+			!strings.HasPrefix(br, docker.BridgePrefix) && !strings.HasPrefix(br, docker.SandboxBridgePrefix) {
 			continue
 		}
 		for _, c := range n.IPAM.Config {
@@ -70,6 +71,106 @@ func dialDenyRules(ctx context.Context, nl networkLister, backendIP, backendCIDR
 		rules = append(rules, netguard.Rule{Prefix: p, MinPort: ports[0], MaxPort: ports[1]})
 	}
 	return rules, nil
+}
+
+var (
+	v4CompatPrefix   = netip.MustParsePrefix("::/96")
+	nat64WellKnown   = netip.MustParsePrefix("64:ff9b::/96")
+	nat64LocalPrefix = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixTo4Prefix     = netip.MustParsePrefix("2002::/16")
+
+	sandboxDeniedV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("168.63.129.16/32"), // Azure WireServer
+		netip.MustParsePrefix("169.254.0.0/16"),   // link-local / cloud IMDS
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	sandboxDeniedV6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fec0::/10"),
+		netip.MustParsePrefix("fd00:ec2::254/128"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
+)
+
+// extractEmbeddedIPv4 extracts the embedded IPv4 address from IPv4-mapped (::ffff:0:0/96),
+// IPv4-compatible (::/96), NAT64 (64:ff9b::/96, 64:ff9b:1::/48), and 6to4 (2002::/16) IPv6
+// addresses so denied IPv4 ranges (WireServer, link-local, loopback, RFC1918, CGNAT) cannot be
+// bypassed via IPv6 transition encodings (H7).
+func extractEmbeddedIPv4(ip netip.Addr) (netip.Addr, bool) {
+	if !ip.IsValid() {
+		return netip.Addr{}, false
+	}
+	ip = ip.WithZone("")
+	if ip.Is4In6() {
+		return ip.Unmap(), true
+	}
+	if !ip.Is6() {
+		return netip.Addr{}, false
+	}
+	b := ip.As16()
+	switch {
+	case v4CompatPrefix.Contains(ip), nat64WellKnown.Contains(ip), nat64LocalPrefix.Contains(ip):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixTo4Prefix.Contains(ip):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	}
+	return netip.Addr{}, false
+}
+
+// isDeniedSandboxAddr reports whether ip (or its embedded IPv4 address for transition prefixes)
+// falls into any non-public, link-local, loopback, RFC1918, CGNAT, or cloud metadata range.
+func isDeniedSandboxAddr(ip netip.Addr) bool {
+	if !ip.IsValid() {
+		return true
+	}
+	if v4, ok := extractEmbeddedIPv4(ip); ok {
+		if isDeniedSandboxV4(v4) {
+			return true
+		}
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.Is4() {
+		return isDeniedSandboxV4(ip)
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return true
+	}
+	for _, p := range sandboxDeniedV6Prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeniedSandboxV4(ip netip.Addr) bool {
+	if !ip.IsValid() || !ip.Is4() {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return true
+	}
+	for _, p := range sandboxDeniedV4Prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // engineDefaultNetwork reports whether a network is an engine's default bridge (Docker's

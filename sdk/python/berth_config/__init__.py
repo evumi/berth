@@ -19,7 +19,7 @@ import time
 import urllib.parse
 from typing import Any, Callable, Iterable, Optional, Union
 
-__all__ = ["BerthConfigError", "Client", "get", "get_all", "subscribe", "close"]
+__all__ = ["BerthConfigError", "BerthSandboxError", "Client", "SandboxClient", "get", "get_all", "subscribe", "close"]
 __version__ = "0.1.0"
 
 Document = dict
@@ -347,3 +347,6 @@ def close() -> None:
         c, _default = _default, None
     if c is not None:
         c.close()
+
+
+from .sandboxes import BerthSandboxError, SandboxClient  # noqa: E402

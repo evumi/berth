@@ -46,6 +46,8 @@ const (
 	ScopeCapabilitiesWrite = "capabilities:write"
 	ScopeCapabilitiesReset = "capabilities:reset"
 	ScopeAPITokensWrite    = "api_tokens:write"
+	ScopeSandboxesRead     = "sandboxes:read"
+	ScopeSandboxesWrite    = "sandboxes:write"
 	ScopeSecretsReveal     = "secrets:reveal"
 	ScopeDatabasesRead     = "databases:read"
 	ScopeDatabasesQuery    = "databases:query"
@@ -73,9 +75,11 @@ var Catalog = []Scope{
 	{Name: ScopeCapabilitiesWrite},
 	{Name: ScopeCapabilitiesReset},
 	{Name: ScopeAPITokensWrite},
+	{Name: ScopeSandboxesRead, ReadOnly: true},
 	{Name: ScopeSecretsReveal, HighRisk: true},
 	{Name: ScopeDatabasesRead, HighRisk: true},
 	{Name: ScopeDatabasesQuery, HighRisk: true, StepUp: true},
+	{Name: ScopeSandboxesWrite, HighRisk: true, StepUp: true},
 	{Name: ScopeTerminal, HighRisk: true, StepUp: true},
 	{Name: ScopePlatformAdmin, HighRisk: true, PlatformAdmin: true},
 }
@@ -167,13 +171,13 @@ func NeedsStepUp(clientID, scope string) bool {
 	return sc.StepUp || IsThirdParty(clientID) && sc.HighRisk
 }
 
-// MCPDefaultScopes are pre-selected for a third-party client: the read-only scopes and the
-// everyday changes (projects, services, deploys, variables).
+// MCPDefaultScopes are pre-selected for a third-party client: the default read-only scopes
+// and the everyday changes (projects, services, deploys, variables).
 func MCPDefaultScopes() []string {
 	var out []string
 	for _, s := range Catalog {
 		switch {
-		case s.ReadOnly, s.Name == ScopeProjectsWrite, s.Name == ScopeServicesWrite, s.Name == ScopeDeploy, s.Name == ScopeVariablesWrite:
+		case s.ReadOnly && s.Default, s.Name == ScopeProjectsWrite, s.Name == ScopeServicesWrite, s.Name == ScopeDeploy, s.Name == ScopeVariablesWrite:
 			out = append(out, s.Name)
 		}
 	}

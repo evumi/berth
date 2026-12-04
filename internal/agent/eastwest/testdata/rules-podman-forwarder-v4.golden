@@ -3,11 +3,16 @@
 :BERTH-ISOLATION-INPUT - [0:0]
 :BERTH-ISO-FWD - [0:0]
 :BERTH-ISO-IN - [0:0]
+:BERTH-SBX-FWD - [0:0]
+:BERTH-SBX-IN - [0:0]
 :BERTH-EXTERNAL - [0:0]
 :BERTH-EXTERNAL-INPUT - [0:0]
 -A BERTH-ISOLATION -o bth-+ ! -i bth-+ -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP
+-A BERTH-ISOLATION -o bsx-+ ! -i bsx-+ -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP
 -A BERTH-ISOLATION -i bth-+ -j BERTH-ISO-FWD
+-A BERTH-ISOLATION -i bsx-+ -j BERTH-SBX-FWD
 -A BERTH-ISOLATION-INPUT -i bth-+ -j BERTH-ISO-IN
+-A BERTH-ISOLATION-INPUT -i bsx-+ -j BERTH-SBX-IN
 -A BERTH-ISO-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
 -A BERTH-ISO-FWD -m conntrack --ctorigdst 100.64.0.0/10 -j DROP
 -A BERTH-ISO-FWD -p udp -m conntrack --ctorigdstport 53 -j RETURN
@@ -34,4 +39,32 @@
 -A BERTH-ISO-IN -p udp --dport 53 -j RETURN
 -A BERTH-ISO-IN -p tcp -m multiport --dports 53,80,443 -j RETURN
 -A BERTH-ISO-IN -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A BERTH-SBX-FWD -o bsx-+ -j DROP
+-A BERTH-SBX-FWD -o bth-+ -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 10.0.0.0/8 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 172.16.0.0/12 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 192.168.0.0/16 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 100.64.0.0/10 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 169.254.0.0/16 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 168.63.129.16/32 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 127.0.0.0/8 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 0.0.0.0/8 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 192.0.0.0/24 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 198.18.0.0/15 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 224.0.0.0/4 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 240.0.0.0/4 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 10.0.0.5/32 -j DROP
+-A BERTH-SBX-FWD -m conntrack --ctorigdst 100.64.0.1/32 -j DROP
+-A BERTH-SBX-FWD -p udp -m conntrack --ctorigdstport 53 -j RETURN
+-A BERTH-SBX-FWD -p tcp -m conntrack --ctorigdstport 53 -j RETURN
+-A BERTH-SBX-FWD -j RETURN
+-A BERTH-SBX-IN -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+-A BERTH-SBX-IN -d 198.18.0.0/15 -j DROP
+-A BERTH-SBX-IN -d 10.89.0.1/32 -j DROP
+-A BERTH-SBX-IN -d 10.89.1.1/32 -j DROP
+-A BERTH-SBX-IN -d 100.64.0.0/10 -j DROP
+-A BERTH-SBX-IN -p udp --dport 53 -j RETURN
+-A BERTH-SBX-IN -p tcp --dport 53 -j RETURN
+-A BERTH-SBX-IN -j DROP
 COMMIT

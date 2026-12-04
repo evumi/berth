@@ -73,10 +73,20 @@ func (d DockerAPI) Networks(ctx context.Context) ([]NetInfo, error) {
 	}
 	var out []NetInfo
 	for _, n := range res.Items {
-		if !strings.HasPrefix(n.Name, "berth-") || n.Driver != "bridge" {
+		if n.Driver != "bridge" {
 			continue
 		}
 		br := docker.NetworkBridge(d.Engine == engine.Podman, n.Name, n.ID, n.Options)
+		isSandbox := n.Name == SandboxNetworkName || n.Labels[docker.LabelSandbox] != "" || strings.HasPrefix(br, SandboxBridgePrefix)
+		if !isSandbox && !strings.HasPrefix(n.Name, "berth-") {
+			continue
+		}
+		if isSandbox {
+			// Sandbox networks are reported only so IPv6 firewall health checks cover bsx-* bridges;
+			// they never receive tenant gateways or BERTH-ISO-* rules.
+			out = append(out, NetInfo{Name: n.Name, Bridge: br, IPv6: n.EnableIPv6, Sandbox: true})
+			continue
+		}
 		ni := NetInfo{Name: n.Name, Bridge: br, IPv6: n.EnableIPv6}
 		// Environment networks (EnsureNetwork) serve project config on their gateway.
 		if n.Labels["berth.managed"] == "1" && n.Labels["berth.buildkit"] == "" {

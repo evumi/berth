@@ -28,15 +28,31 @@ type ExecClient interface {
 // errExecOutput is returned when a command writes more than its bound.
 var errExecOutput = errors.New("exec output too large")
 
+// systemExecPath pins PATH for agent-internal container utilities (tar, df, readlink, stat,
+// dd, find, ls, rm, mv, etc.) so a user-modified container PATH cannot shadow them.
+const systemExecPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 // ExecIO runs argv in the container with stdin (nil: none) and returns its stdout, at most max
 // bytes, and its exit code. Stderr is dropped: it may echo file contents.
 func ExecIO(ctx context.Context, c ExecClient, id string, argv []string, stdin io.Reader, max int64) ([]byte, int, error) {
-	return execIO(ctx, c, id, "", argv, stdin, max)
+	return execIOWithEnv(ctx, c, id, "", nil, argv, stdin, max)
 }
 
-// execIO is ExecIO as user ("" = the image's).
+// execIO runs an agent-internal command as user ("" = the image's) with a fixed system PATH so
+// container-side PATH overrides cannot shadow system utilities.
 func execIO(ctx context.Context, c ExecClient, id, user string, argv []string, stdin io.Reader, max int64) ([]byte, int, error) {
-	ex, err := c.ExecCreate(ctx, id, client.ExecCreateOptions{User: user, Cmd: argv, AttachStdin: stdin != nil, AttachStdout: true, AttachStderr: true})
+	return execIOWithEnv(ctx, c, id, user, []string{systemExecPath}, argv, stdin, max)
+}
+
+func execIOWithEnv(ctx context.Context, c ExecClient, id, user string, env, argv []string, stdin io.Reader, max int64) ([]byte, int, error) {
+	ex, err := c.ExecCreate(ctx, id, client.ExecCreateOptions{
+		User:         user,
+		Env:          env,
+		Cmd:          argv,
+		AttachStdin:  stdin != nil,
+		AttachStdout: true,
+		AttachStderr: true,
+	})
 	if err != nil {
 		return nil, -1, fmt.Errorf("exec create: %w", err)
 	}
@@ -44,7 +60,24 @@ func execIO(ctx context.Context, c ExecClient, id, user string, argv []string, s
 	if err != nil {
 		return nil, -1, fmt.Errorf("exec attach: %w", err)
 	}
-	defer att.Close()
+	// Watch ctx.Done() and close the hijacked connection so StdCopy/io.Copy unblock immediately
+	// on cancellation or timeout (e.g. a FIFO or hung command) without leaking goroutines.
+	done := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-ctx.Done():
+			att.Close()
+		case <-done:
+		}
+	}()
+	defer func() {
+		close(done)
+		<-watchDone
+		att.Close()
+	}()
+
 	werr := make(chan error, 1)
 	if stdin != nil {
 		go func() {
@@ -57,13 +90,26 @@ func execIO(ctx context.Context, c ExecClient, id, user string, argv []string, s
 	}
 	var out bytes.Buffer
 	lim := &limitWriter{w: &out, n: max}
-	if _, err := stdcopy.StdCopy(lim, io.Discard, att.Reader); err != nil && !errors.Is(err, io.EOF) {
-		return nil, -1, fmt.Errorf("exec output: %w", err)
-	}
+	_, copyErr := stdcopy.StdCopy(lim, io.Discard, att.Reader)
 	if lim.over {
-		return nil, -1, errExecOutput
+		att.Close()
+		<-werr
+		return out.Bytes(), -1, errExecOutput
+	}
+	if ctx.Err() != nil {
+		att.Close()
+		<-werr
+		return nil, -1, ctx.Err()
+	}
+	if copyErr != nil && !errors.Is(copyErr, io.EOF) {
+		att.Close()
+		<-werr
+		return nil, -1, fmt.Errorf("exec output: %w", copyErr)
 	}
 	if err := <-werr; err != nil {
+		if ctx.Err() != nil {
+			return nil, -1, ctx.Err()
+		}
 		return nil, -1, fmt.Errorf("exec input: %w", err)
 	}
 	in, err := c.ExecInspect(ctx, ex.ID, client.ExecInspectOptions{})
@@ -115,6 +161,10 @@ type limitWriter struct {
 
 func (l *limitWriter) Write(b []byte) (int, error) {
 	if int64(len(b)) > l.n {
+		if l.n > 0 {
+			n, _ := l.w.Write(b[:l.n])
+			l.n -= int64(n)
+		}
 		l.over = true
 		return 0, errExecOutput
 	}

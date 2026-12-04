@@ -178,15 +178,23 @@ func renderExternal(w func(string, ...any), rules []ExternalRule, bridges []stri
 	return nil
 }
 
-// renderHostExternal writes a dataplane listener's INPUT rules: from a Berth bridge, nothing
-// here (BERTH-ISOLATION-INPUT, jumped to after this chain, drops a container dialling the host);
-// from anywhere else, allowed ranges (every address when the list is empty) accepted, the rest
-// dropped.
+// renderHostExternal writes a dataplane listener's INPUT rules: from a Berth or sandbox bridge,
+// nothing here (BERTH-ISOLATION-INPUT / BERTH-SBX-IN, jumped to after this chain, drops a
+// container dialling the host); from anywhere else, allowed ranges (every address when the list
+// is empty) accepted, the rest dropped.
 func renderHostExternal(w func(string, ...any), r ExternalRule, bridges []string, is4 bool) {
 	proto := r.proto()
 	match := fmt.Sprintf("! -i lo -p %s --dport %d", proto, r.HostPort)
+	hasSbx := false
+	sbxBr := SandboxBridgePrefix + "+"
 	for _, b := range bridges {
+		if b == sbxBr {
+			hasSbx = true
+		}
 		w("-A %s -i %s -p %s --dport %d -j RETURN", ChainExternalInput, b, proto, r.HostPort)
+	}
+	if !hasSbx {
+		w("-A %s -i %s -p %s --dport %d -j RETURN", ChainExternalInput, sbxBr, proto, r.HostPort)
 	}
 	if r.Closed {
 		w("-A %s %s -j DROP", ChainExternalInput, match)

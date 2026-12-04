@@ -36,11 +36,25 @@ export interface Org {
   /** Static site storage quota in MiB (0 = platform default 1024 MiB). */
   max_static_mb?: number
   max_public_ports: number
+  max_sandboxes: number
+  max_sandbox_cpu_milli: number
+  max_sandbox_memory_mb: number
   /** Members (not only owners) may open a terminal into running containers. Viewers never can. */
   terminal_for_members: boolean
 }
 
-export type QuotaLimits = Pick<Org, 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_static_mb' | 'max_public_ports'>
+export type QuotaLimits = Pick<
+  Org,
+  | 'max_services'
+  | 'max_memory_mb'
+  | 'max_cpu_milli'
+  | 'max_previews'
+  | 'max_static_mb'
+  | 'max_public_ports'
+  | 'max_sandboxes'
+  | 'max_sandbox_cpu_milli'
+  | 'max_sandbox_memory_mb'
+>
 
 export interface ResourceAmounts {
   cpu_milli: number
@@ -68,7 +82,16 @@ export interface OrgQuota {
   cpu_accounting: 'requests' | 'limits'
   limits: QuotaLimits
   defaults: QuotaLimits
-  usage: ResourceAmounts & { services: number; previews: number; cpu_request_milli: number; static_bytes?: number; public_ports?: number }
+  usage: ResourceAmounts & {
+    services: number
+    previews: number
+    cpu_request_milli: number
+    static_bytes?: number
+    public_ports?: number
+    sandboxes?: number
+    sandbox_cpu_milli?: number
+    sandbox_memory_mb?: number
+  }
   capacity: ClusterCapacity & { at: string }
 }
 
@@ -1086,6 +1109,8 @@ export interface BerthNode {
   cordoned: boolean
   mesh_relayed: boolean
   runsc: boolean
+  sandboxes?: boolean
+  sandbox_egress_isolation?: boolean
   version: string
   /** The container engine the agent drives ("docker", "podman") and its version ("" when unknown). */
   container_engine: string
@@ -3493,4 +3518,266 @@ export interface PlatformPublicPortsSettings {
   auto_min: number
   auto_max: number
   reserved_ports: number[]
+}
+
+// ---------- Isolated Sandboxes ----------
+
+export type SandboxStatus = 'creating' | 'running' | 'stopping' | 'stopped' | 'expired' | 'failed'
+export type SandboxNetworkMode = 'isolated' | 'internet' | 'allowlist'
+export type SandboxRuntimeMode = 'runsc' | 'standard'
+export type SandboxRootfsMode = 'readonly' | 'writable'
+
+export interface SandboxEnvMeta {
+  key: string
+  last4: string
+}
+
+export interface SandboxPreviewPort {
+  container_port: number
+  host_port?: number
+  backend_addr?: string
+  hostname: string
+  protected: boolean
+  created_at: string
+}
+
+export interface SandboxLiveUsage {
+  cpu_milli: number
+  memory_mb: number
+  net_rx_bytes?: number
+  net_tx_bytes?: number
+  sampled_at?: string
+}
+
+export interface SandboxMountUsage {
+  path: string
+  label: string
+  fstype: string
+  read_only: boolean
+  used_bytes: number
+  limit_bytes: number
+}
+
+export interface SandboxStats {
+  cpu_milli: number
+  memory_mb: number
+  net_rx_bytes?: number
+  net_tx_bytes?: number
+  sampled_at?: string
+  mounts: SandboxMountUsage[]
+}
+
+export interface Sandbox {
+  id: string
+  org_id: string
+  project_id?: string
+  created_by?: string
+  name?: string
+  template?: string
+  image: string
+  registry_credential_id?: string
+  node_id?: string
+  container_id?: string
+  status: SandboxStatus
+  cpu_milli: number
+  memory_mb: number
+  disk_mb: number
+  pids_limit: number
+  network_mode: SandboxNetworkMode
+  egress_allowlist?: string[]
+  runtime_mode: SandboxRuntimeMode
+  rootfs_mode: SandboxRootfsMode
+  env: SandboxEnvMeta[]
+  preview_ports?: SandboxPreviewPort[]
+  from_snapshot_id?: string
+  idle_timeout_seconds: number
+  last_activity_at: string
+  expires_at: string
+  hard_expires_at: string
+  error?: string
+  usage?: SandboxLiveUsage
+  created_at: string
+  stopped_at?: string
+}
+
+export interface SandboxTemplate {
+  key: string
+  name: string
+  description: string
+  category?: string
+  image: string
+  default_cpu_milli: number
+  default_memory_mb: number
+  default_disk_mb: number
+  default_network_mode?: SandboxNetworkMode
+  default_egress_allowlist?: string[]
+  recommended_env_keys?: string[]
+}
+
+export interface CustomSandboxTemplate {
+  id: string
+  org_id: string
+  created_by?: string
+  name: string
+  description?: string
+  image: string
+  registry_credential_id?: string
+  cpu_milli: number
+  memory_mb: number
+  disk_mb: number
+  pids_limit: number
+  network_mode: SandboxNetworkMode
+  egress_allowlist?: string[]
+  runtime_mode: SandboxRuntimeMode
+  rootfs_mode: SandboxRootfsMode
+  idle_timeout_seconds: number
+  env: SandboxEnvMeta[]
+  created_at: string
+  updated_at: string
+}
+
+export interface CustomSandboxTemplateInput {
+  name: string
+  description?: string
+  image: string
+  registry_credential_id?: string
+  cpu_milli?: number
+  memory_mb?: number
+  disk_mb?: number
+  pids_limit?: number
+  network_mode?: SandboxNetworkMode
+  egress_allowlist?: string[]
+  runtime_mode?: SandboxRuntimeMode
+  rootfs_mode?: SandboxRootfsMode
+  idle_timeout_seconds?: number
+  env?: Record<string, string>
+}
+
+export type CustomSandboxTemplateUpdate = Partial<CustomSandboxTemplateInput>
+
+export interface SandboxDefaults {
+  cpu_milli?: number
+  memory_mb?: number
+  disk_mb?: number
+  pids_limit?: number
+  idle_timeout_seconds?: number
+  hard_lifetime_seconds?: number
+  max_preview_ports?: number
+  max_file_bytes?: number
+  allow_standard_runtime?: boolean
+}
+
+export interface SandboxTemplatesResponse {
+  items: SandboxTemplate[]
+  custom_templates?: CustomSandboxTemplate[]
+  next: string
+  defaults?: SandboxDefaults
+}
+
+export interface SandboxCreateInput {
+  name?: string
+  template?: string
+  template_id?: string
+  image?: string
+  registry_credential_id?: string
+  node_id?: string
+  cpu_milli?: number
+  memory_mb?: number
+  disk_mb?: number
+  pids_limit?: number
+  network_mode?: SandboxNetworkMode
+  egress_allowlist?: string[]
+  runtime_mode?: SandboxRuntimeMode
+  rootfs_mode?: SandboxRootfsMode
+  env?: Record<string, string>
+  idle_timeout_seconds?: number
+  from_snapshot_id?: string
+}
+
+export interface SandboxExecInput {
+  argv?: string[]
+  cmd?: string
+  cwd?: string
+  env?: Record<string, string>
+  stdin?: string
+  timeout_ms?: number
+  max_output_bytes?: number
+}
+
+export interface SandboxExecResult {
+  stdout: string
+  stderr: string
+  exit_code: number
+  duration_ms: number
+  timed_out: boolean
+  truncated: boolean
+  error_code?: string
+  error_message?: string
+}
+
+export interface SandboxFileEntry {
+  name: string
+  path: string
+  is_dir: boolean
+  size: number
+  mode: string
+  mod_time?: string
+}
+
+export interface SandboxFileListResponse {
+  path: string
+  entries: SandboxFileEntry[]
+  truncated?: boolean
+}
+
+export interface SandboxFileReadResponse {
+  path: string
+  content: string
+  encoding: 'utf8' | 'base64'
+  size: number
+  truncated?: boolean
+}
+
+export interface SandboxFileWriteInput {
+  path: string
+  content: string
+  encoding?: 'utf8' | 'base64'
+  mode?: string
+}
+
+export interface SandboxFileWriteResponse {
+  path: string
+  size: number
+}
+
+export interface SandboxExposePortInput {
+  container_port: number
+  protected: boolean
+}
+
+export interface SandboxExposePortResponse {
+  port: SandboxPreviewPort
+  url: string
+  /** Returned once on creation when protected; keep only in ephemeral component state. */
+  access_token?: string
+}
+
+export interface SandboxSnapshot {
+  id: string
+  org_id: string
+  sandbox_id?: string
+  name: string
+  template?: string
+  image: string
+  storage_key: string
+  sha256?: string
+  size_bytes: number
+  created_by?: string
+  created_at: string
+}
+
+export interface SandboxPlatformSettings {
+  allow_standard_runtime: boolean
+  prepull_templates?: string[]
+  warm_pool?: Record<string, number>
 }

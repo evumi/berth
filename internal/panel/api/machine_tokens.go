@@ -284,6 +284,12 @@ func (s *server) requireProjectScope(next http.Handler) http.Handler {
 			return
 		}
 		rel := strings.TrimPrefix(pattern, apiPrefix)
+		// Block all org-wide sandbox routes for project-scoped tokens by prefix so newly added
+		// sandbox endpoints can never slip past project isolation.
+		if rel == "/orgs/{org}/sandboxes" || strings.HasPrefix(rel, "/orgs/{org}/sandboxes/") {
+			s.writeError(w, r, forbidden("project-scoped machine tokens cannot access org-wide resources"))
+			return
+		}
 		// Block org-wide reads and mutations for project-scoped tokens so they cannot access
 		// or modify resources belonging to other projects in the organization.
 		switch r.Method + " " + rel {

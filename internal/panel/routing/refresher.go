@@ -293,7 +293,14 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 	if err != nil {
 		return Input{}, fmt.Errorf("load status page domains: %w", err)
 	}
-	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews, StatusPageHosts: statusHosts}
+	sandboxRoutes, err := sys.AllActiveSandboxPreviewRoutes(ctx)
+	if err != nil {
+		return Input{}, fmt.Errorf("load sandbox preview routes: %w", err)
+	}
+	sandboxRoutes = slices.DeleteFunc(sandboxRoutes, func(sr core.SandboxPreviewRoute) bool {
+		return sr.NodeID != "" && outOfService[sr.NodeID]
+	})
+	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews, StatusPageHosts: statusHosts, SandboxPreviewRoutes: sandboxRoutes}
 	if r.edge != nil {
 		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
 			return Input{}, fmt.Errorf("edge table: %w", err)

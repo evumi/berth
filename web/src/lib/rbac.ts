@@ -104,3 +104,18 @@ export function canManageAnyMonitorsOrSilences(m: OrgMembership | undefined): bo
   if (m.access_scope !== 'selected_projects' && canManageMonitorsOrSilences(orgRole)) return true
   return Object.values(m.project_roles ?? {}).some((r) => canManageMonitorsOrSilences(r))
 }
+
+/** Whether the caller can view org-level isolated sandboxes (owners or org-wide members). */
+export function canAccessSandboxes(m: OrgMembership | undefined): boolean {
+  if (!m) return false
+  if (normalizeRole(m.role) === 'owner') return true
+  return m.access_scope !== 'selected_projects'
+}
+
+/** Whether the caller can create, exec, edit files, expose ports, snapshot, or destroy org-level sandboxes. */
+export function canOperateSandboxes(m: OrgMembership | undefined): boolean {
+  if (!m) return false
+  const orgRole = normalizeRole(m.role)
+  if (orgRole === 'owner') return true
+  return m.access_scope !== 'selected_projects' && orgRole === 'eng'
+}

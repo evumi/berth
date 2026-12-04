@@ -176,8 +176,12 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	h := transport()
 	if in == nil || (in.spec.out != outSSE && in.spec.out != outTerminal && !in.wait) {
 		// A stream, a shell or a followed deployment has no natural end; everything else is bounded.
+		limit := 10 * time.Minute
+		if in != nil && in.spec.name == "sandbox exec" {
+			limit = 630 * time.Second
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
+		ctx, cancel = context.WithTimeout(ctx, limit)
 		defer cancel()
 	}
 	switch args[0] {
@@ -228,7 +232,7 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 		}
 		return request(ctx, s, normalized, h, method, path, body, out)
 	}
-	if in.spec.out == outTerminal && *in.strs["instance"] == "" && *in.strs["service"] != "" {
+	if in.spec.out == outTerminal && in.strs["instance"] != nil && *in.strs["instance"] == "" && in.strs["service"] != nil && *in.strs["service"] != "" {
 		// berth ssh --service: the newest healthy instance stands in for --instance.
 		id, err := pickInstance(ctx, s, normalized, h, *in.strs["org"], *in.strs["service"], *in.strs["env"])
 		if err != nil {
@@ -273,6 +277,11 @@ func Run(ctx context.Context, args []string, out, errOut io.Writer, version stri
 	}
 	if in.wait {
 		return deployAndWait(ctx, s, normalized, h, in.method, in.url(), body, *in.strs["org"], out, errOut)
+	}
+	if in.spec.name == "sandbox exec" || in.spec.name == "sandbox create" || in.spec.name == "sandbox snapshot-create" {
+		ch := *h
+		ch.Timeout = 0 // bounded by ctx deadline above (up to 630s for exec, 10m for create/snapshot)
+		h = &ch
 	}
 	if in.table {
 		if render := tableRenderers[in.spec.name]; render != nil {

@@ -44,7 +44,7 @@ type Site struct {
 var guideList = []struct{ path, section string }{
 	{"cli/install", "start"}, {"cli/login", "start"}, {"cli/first-deploy", "start"},
 	{"mcp/connect", "mcp"}, {"mcp/authorization", "mcp"}, {"mcp/secrets", "mcp"},
-	{"apps/headers", "apps"}, {"apps/services", "apps"},
+	{"apps/headers", "apps"}, {"apps/services", "apps"}, {"apps/sandboxes", "apps"},
 	{"platform/architecture", "platform"}, {"platform/plugins", "platform"}, {"platform/otel", "platform"}, {"platform/notifications", "platform"}, {"platform/podman", "platform"}, {"platform/benchmark", "platform"},
 }
 
@@ -55,11 +55,17 @@ func CommandSlug(name string) string { return strings.ReplaceAll(name, " ", "-")
 // commandPath is the page path of a command, under /docs.
 func commandPath(name string) string { return "commands/" + CommandSlug(name) }
 
-// NewSite builds the page set of one language from the guide sources and the catalog.
+// NewSite builds the page set of one language using the automatically resolved release version.
 func NewSite(l *Lang) (*Site, error) {
+	return NewSiteWithVersion(l, ResolveReleaseVersion(""))
+}
+
+// NewSiteWithVersion builds the page set of one language from the guide sources and the catalog,
+// substituting placeholder release tags with version when it is a real semver release tag.
+func NewSiteWithVersion(l *Lang, version string) (*Site, error) {
 	s := &Site{Lang: l}
 	for _, g := range guideList {
-		p, err := loadGuide(l, g.path, g.section)
+		p, err := loadGuide(l, g.path, g.section, version)
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +131,7 @@ func firstHeading(md string) string {
 	return ""
 }
 
-func loadGuide(l *Lang, path, section string) (*Page, error) {
+func loadGuide(l *Lang, path, section, version string) (*Page, error) {
 	raw, err := fs.ReadFile(content.FS, l.Code+"/"+path+".md")
 	if err != nil {
 		return nil, fmt.Errorf("guide %s (%s): %w", path, l.Code, err)
@@ -134,6 +140,7 @@ func loadGuide(l *Lang, path, section string) (*Page, error) {
 	if meta["nav"] == "" || meta["summary"] == "" {
 		return nil, fmt.Errorf("guide %s (%s): front matter needs nav and summary", path, l.Code)
 	}
+	body = applyReleaseVersion(body, version)
 	title := firstHeading(body)
 	if title == "" {
 		return nil, fmt.Errorf("guide %s (%s): no H1", path, l.Code)

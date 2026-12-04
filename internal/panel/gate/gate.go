@@ -201,7 +201,7 @@ func (g *Gate) resolve(ctx context.Context, host, userID string) (*core.Environm
 		}
 	}
 	if d == nil {
-		return nil, core.ErrNotFound
+		return g.resolveSandboxPreview(ctx, host, userID)
 	}
 	if _, err := g.c.Store.System().Membership(ctx, d.OrgID, userID); errors.Is(err, core.ErrNotFound) {
 		return nil, errNoAccess
@@ -224,6 +224,39 @@ func (g *Gate) resolve(ctx context.Context, host, userID string) (*core.Environm
 		return nil, nil
 	}
 	return env, nil
+}
+
+func (g *Gate) resolveSandboxPreview(ctx context.Context, host, userID string) (*core.Environment, error) {
+	routes, err := g.c.Store.System().AllActiveSandboxPreviewRoutes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load sandbox preview routes: %w", err)
+	}
+	var rt *core.SandboxPreviewRoute
+	for i := range routes {
+		if strings.EqualFold(routes[i].Hostname, host) {
+			rt = &routes[i]
+			break
+		}
+	}
+	if rt == nil {
+		return nil, core.ErrNotFound
+	}
+	m, err := g.c.Store.System().Membership(ctx, rt.OrgID, userID)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, errNoAccess
+	}
+	if err != nil {
+		return nil, err
+	}
+	role := core.NormalizeRole(m.Role)
+	restricted := role != core.RoleOwner && core.NormalizeAccessScope(m.AccessScope) == core.ScopeSelectedProjects
+	if restricted || role == core.RoleViewer || role == core.RoleQA || !core.CanEditArchitecture(role) {
+		return nil, errNoAccess
+	}
+	if !rt.Protected {
+		return nil, nil
+	}
+	return &core.Environment{ID: rt.SandboxID, OrgID: rt.OrgID}, nil
 }
 
 func page(w http.ResponseWriter, status int, titleEN, titleZH, bodyEN, bodyZH, link string) {

@@ -8,6 +8,7 @@ var coreCases = []specCase{
 	{spec: "org get", args: []string{"org", "get", "--org", "org_1"}, method: "GET", uri: org + "/"},
 	{spec: "org quota", args: []string{"org", "quota", "--org", "org_1"}, method: "GET", uri: org + "/quota"},
 	{spec: "org update", args: []string{"org", "update", "--org", "org_1", "--name", "Acme", "--max-memory-mb", "8192", "--terminal-for-members=false"}, method: "PATCH", uri: org + "/", body: `{"name":"Acme","max_memory_mb":8192,"terminal_for_members":false}`},
+	{spec: "org update", args: []string{"org", "update", "--org", "org_1", "--max-sandboxes", "20", "--max-sandbox-cpu-milli", "16000", "--max-sandbox-memory-mb", "16384"}, method: "PATCH", uri: org + "/", body: `{"max_sandboxes":20,"max_sandbox_cpu_milli":16000,"max_sandbox_memory_mb":16384}`},
 	{spec: "org members", args: []string{"org", "members", "--org", "org_1"}, method: "GET", uri: org + "/members"},
 	{spec: "org member-add", args: []string{"org", "member-add", "--org", "org_1", "--email", "a@example.com", "--role", "member"}, method: "POST", uri: org + "/members", body: `{"email":"a@example.com","role":"member"}`},
 	{spec: "org member-role", args: []string{"org", "member-role", "--org", "org_1", "--user", "usr_1", "--role", "owner"}, method: "PATCH", uri: org + "/members/usr_1", body: `{"role":"owner"}`},

@@ -481,6 +481,27 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 	}
 	execer, _ := rt.(Execer)
 	a.disp.exec = newExecManager(a.log, execer, execLimits{MaxSessions: cfg.MaxExecSessions}, a.send)
+	if sd, ok := rt.(interface{ SetSnapshotDial(netguard.Policy) }); ok {
+		sd.SetSnapshotDial(bkDial)
+	}
+	if sbxRT, ok := rt.(SandboxRuntime); ok {
+		fw, _ := envProxies.(SandboxFirewall)
+		proxyPolicy := netguard.Policy{AllowPrivate: false, Deny: dialDenyFn}
+		backendIPFn := func() string {
+			b, _, _ := a.mesh.snapshot()
+			return b
+		}
+		isoFn := func() bool {
+			ok, _ := a.isolation()
+			return ok
+		}
+		a.disp.sandboxes = newSandboxManager(a.log, sbxRT, fw, isoFn, backendIPFn, proxyPolicy, a.send)
+		if cfg.DataDir != "" {
+			a.disp.sandboxes.SetProxyStateFile(filepath.Join(cfg.DataDir, "sandbox-egress-proxy.json"))
+		}
+		a.disp.sandboxes.Restore(ctx)
+		defer a.disp.sandboxes.Close()
+	}
 
 	conns := &panelConns{conns: map[string]*grpc.ClientConn{}, dial: func(addr string) []grpc.DialOption {
 		// The mesh control address is verified strictly: the certificate must cover it.
@@ -540,6 +561,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		if q, ok := cfgLoop.(interface{ RunQueues(context.Context) }); ok {
 			wg.Go(func() { ; q.RunQueues(ctx) }) // queue and alarm deliveries
 		}
+	}
+	if a.disp.sandboxes != nil {
+		wg.Go(func() { a.disp.sandboxes.RunWatchdog(ctx) })
 	}
 
 	attempt, unreachable, idx := 0, 0, 0
@@ -930,6 +954,13 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 			jobs = nil
 		}
 	}
+	var sandboxesRunning []*agentpb.RunningSandbox
+	if a.disp.sandboxes != nil {
+		if sandboxesRunning, err = a.disp.sandboxes.ListSandboxes(ctx); err != nil {
+			a.log.Warn("list sandbox containers for hello", "err", err)
+			sandboxesRunning = nil
+		}
+	}
 	_, tunErr := os.Stat("/dev/net/tun")
 	a.disp.ingress.refreshHTTP3(ctx)
 	panelAddrs := a.endpoints.pushedList()
@@ -1020,7 +1051,20 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		PublicTcpForwarder:      a.publicTCPForwarder(),
 		PublicTcpProxyProtocol:  a.publicTCPForwarder(),
 		BuilderVersion:          builderVersion,
+		Sandboxes:               a.disp.sandboxes != nil,
+		SandboxEgressIsolation:  a.sandboxEgressIsolation(),
+		SandboxesRunning:        sandboxesRunning,
 	}, nil
+}
+
+func (a *agent) sandboxEgressIsolation() bool {
+	if a.disp != nil && a.disp.sandboxes != nil {
+		return a.disp.sandboxes.EgressIsolation()
+	}
+	if fw, ok := a.envProxies.(SandboxFirewall); ok {
+		return fw.SandboxIsolation()
+	}
+	return false
 }
 
 func supportsWriterCheck(rt Runtime) bool {
@@ -1101,15 +1145,26 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		case <-t.C:
 		}
 		n := a.node.sample()
-		// Stats and the system containers' memory share one deadline and run side by side, so
-		// the breakdown adds no delay to the heartbeat.
+		// Stats, system containers' memory, and sandbox stats run side by side under bounded
+		// deadlines so slow sandbox sampling never starves heartbeats or trips panel HeartbeatTimeout.
 		sctx, cancel := context.WithTimeout(ctx, a.cfg.HeartbeatInterval)
 		sysc := a.systemMemory(sctx, n)
+		sbxTimeout := min(a.cfg.HeartbeatInterval/2, 5*time.Second)
+		if sbxTimeout <= 0 {
+			sbxTimeout = 5 * time.Second
+		}
+		sbxCtx, sbxCancel := context.WithTimeout(sctx, sbxTimeout)
+		sbxCh := make(chan []*agentpb.SandboxStats, 1)
+		go func() {
+			defer sbxCancel()
+			sbxCh <- a.disp.sandboxes.Stats(sbxCtx)
+		}()
 		stats, err := a.rt.Stats(sctx)
 		if err != nil {
 			a.log.Warn("container stats", "err", err)
 		}
 		sys := <-sysc
+		sbxStats := <-sbxCh
 		cancel()
 		var memory *agentpb.MemoryBreakdown
 		// Without workload stats the breakdown would file every workload under "other".
@@ -1146,6 +1201,9 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			LegacyResolversUnknown: !legacyKnown,
 			Dataplane:              dataplaneStatus(),
 			S3Gateway:              a.s3GatewayStatus(),
+			SandboxEgressIsolation: a.sandboxEgressIsolation(),
+			ActiveSandboxes:        a.disp.sandboxes.ActiveCount(),
+			SandboxStats:           sbxStats,
 		}
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())
@@ -1293,6 +1351,11 @@ func (a *agent) sweepLoop(ctx context.Context) {
 			if ro, ok := a.disp.builder.(interface{ ReapOrphanBuildkit(context.Context) }); ok {
 				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 				ro.ReapOrphanBuildkit(rctx)
+				cancel()
+			}
+			if a.disp.sandboxes != nil {
+				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				a.disp.sandboxes.ReapOrphanNetworks(rctx)
 				cancel()
 			}
 		}

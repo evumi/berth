@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   can,
+  canAccessSandboxes,
   canAdminProject,
   canCancelDeployment,
   canDeployEnv,
@@ -8,6 +9,7 @@ import {
   canEditArchitecture,
   canManageAnyMonitorsOrSilences,
   canManageMonitorsOrSilences,
+  canOperateSandboxes,
   canQueryDatabase,
   canTriageErrors,
   canWriteEnv,
@@ -27,6 +29,9 @@ const makeMem = (overrides: Partial<OrgMembership> = {}): OrgMembership => ({
     max_cpu_milli: 4000,
     max_previews: 5,
     max_public_ports: 5,
+    max_sandboxes: 10,
+    max_sandbox_cpu_milli: 8000,
+    max_sandbox_memory_mb: 8192,
     terminal_for_members: true,
   },
   role: 'viewer',
@@ -151,5 +156,23 @@ describe('frontend RBAC helpers', () => {
     expect(canDeployProduction('admin', null)).toBe(true)
     expect(canDeployProduction('owner', null)).toBe(true)
     expect(canDeployProduction('viewer', qaAllowedPolicy)).toBe(false)
+  })
+
+  it('scopes org-level sandbox access and operations to all_projects members and owners', () => {
+    expect(canAccessSandboxes(makeMem({ role: 'owner' }))).toBe(true)
+    expect(canOperateSandboxes(makeMem({ role: 'owner' }))).toBe(true)
+
+    expect(canAccessSandboxes(makeMem({ role: 'eng', access_scope: 'all_projects' }))).toBe(true)
+    expect(canOperateSandboxes(makeMem({ role: 'eng', access_scope: 'all_projects' }))).toBe(true)
+    expect(canOperateSandboxes(makeMem({ role: 'member', access_scope: 'all_projects' }))).toBe(true)
+
+    expect(canAccessSandboxes(makeMem({ role: 'viewer', access_scope: 'all_projects' }))).toBe(true)
+    expect(canOperateSandboxes(makeMem({ role: 'viewer', access_scope: 'all_projects' }))).toBe(false)
+    expect(canOperateSandboxes(makeMem({ role: 'qa', access_scope: 'all_projects' }))).toBe(false)
+
+    // selected_projects members cannot access unbound org-level sandboxes.
+    const scopedEng = makeMem({ role: 'eng', access_scope: 'selected_projects', project_roles: { prj_a: 'eng' } })
+    expect(canAccessSandboxes(scopedEng)).toBe(false)
+    expect(canOperateSandboxes(scopedEng)).toBe(false)
   })
 })

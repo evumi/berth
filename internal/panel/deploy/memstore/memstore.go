@@ -118,6 +118,9 @@ type Store struct {
 	otelDests        map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
 	staticBundles    map[string]*core.StaticBundle
 	staticStorage    map[string]*core.StaticStorageConfig
+	sandboxes        map[string]*core.Sandbox
+	sandboxSnapshots map[string]*core.SandboxSnapshot
+	sandboxTemplates map[string]*core.CustomSandboxTemplate
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
@@ -819,6 +822,9 @@ func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	set(&x.MaxCPUMilli, u.MaxCPUMilli)
 	set(&x.MaxPreviews, u.MaxPreviews)
 	set(&x.MaxPublicPorts, u.MaxPublicPorts)
+	set(&x.MaxSandboxes, u.MaxSandboxes)
+	set(&x.MaxSandboxCPUMilli, u.MaxSandboxCPUMilli)
+	set(&x.MaxSandboxMemoryMB, u.MaxSandboxMemoryMB)
 	if u.TerminalForMembers != nil {
 		x.TerminalForMembers = *u.TerminalForMembers
 	}

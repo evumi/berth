@@ -466,11 +466,24 @@ export function cmdTimeline(): TimelineEvent<CmdEvent>[] {
 // Closing: install per system
 
 export type OsKey = 'mac' | 'linux' | 'win'
-export const END_COMMANDS: Record<OsKey, string> = {
-  mac: INSTALL_CMD,
-  linux: 'curl -fSLo berth https://releases.evumi.dev/berth/vX.Y.Z/berth-linux-amd64',
-  win: 'curl.exe -fSLo berth.exe https://releases.evumi.dev/berth/vX.Y.Z/berth-windows-amd64.exe',
+
+export const RELEASE_VERSION =
+  typeof __BERTH_RELEASE_VERSION__ === 'string' && __BERTH_RELEASE_VERSION__.trim() !== ''
+    ? __BERTH_RELEASE_VERSION__.trim()
+    : 'vX.Y.Z'
+
+export const HAS_RELEASE_VERSION = RELEASE_VERSION !== 'vX.Y.Z'
+
+export function buildEndCommands(version: string): Record<OsKey, string> {
+  const tag = version.trim() || 'vX.Y.Z'
+  return {
+    mac: INSTALL_CMD,
+    linux: `curl -fSLo berth https://releases.evumi.dev/berth/${tag}/berth-linux-amd64`,
+    win: `curl.exe -fSLo berth.exe https://releases.evumi.dev/berth/${tag}/berth-windows-amd64.exe`,
+  }
 }
+
+export const END_COMMANDS: Record<OsKey, string> = buildEndCommands(RELEASE_VERSION)
 export const END_NEXT = ['berth login', 'berth deploy --wait']
 
 export interface EndState {
@@ -493,4 +506,151 @@ export function endTimeline(os: OsKey): TimelineEvent<PatchEvent<EndState>>[] {
 /** Follow-up chips shown at a stage: the first at stage 2, both at stage 3. */
 export function endChips(stage: number): string[] {
   return END_NEXT.slice(0, Math.max(0, stage - 1))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Isolated sandboxes: gVisor containment, egress control, secret redaction, preview gate
+
+export type SandboxMode = 'isolated' | 'allowlist' | 'preview'
+export const SANDBOX_MODES: readonly SandboxMode[] = ['isolated', 'allowlist', 'preview']
+
+export const SANDBOX_COMMANDS: Record<SandboxMode, string> = {
+  isolated: 'berth sandbox create --template python --network-mode isolated',
+  allowlist: 'berth sandbox create --template python --network-mode allowlist --egress-allowlist pypi.org',
+  preview: 'berth sandbox port-expose --sandbox sbx_8f2 --container-port 8080 --protected',
+}
+
+export type SandboxProbeVerdict =
+  | 'noNic'
+  | 'proxyAllow'
+  | 'proxyDeny'
+  | 'fwDrop'
+  | 'gateBlock'
+  | 'tokenStrip'
+  | 'portRevoked'
+
+export interface SandboxProbe {
+  target: string
+  /** Track stop in [1..4]: 1=gVisor/no-NIC wall, 2=iptables/proxy gate, 3=Edge gate, 4=destination reached. */
+  stop: 1 | 2 | 3 | 4
+  kind: 'pass' | 'blocked'
+  verdict: SandboxProbeVerdict
+}
+
+export const SANDBOX_PROBES: Record<SandboxMode, readonly SandboxProbe[]> = {
+  isolated: [
+    { target: '169.254.169.254:80', stop: 1, kind: 'blocked', verdict: 'noNic' },
+    { target: '10.77.0.3:9090', stop: 1, kind: 'blocked', verdict: 'noNic' },
+    { target: 'example.com:443', stop: 1, kind: 'blocked', verdict: 'noNic' },
+  ],
+  allowlist: [
+    { target: 'pypi.org:443', stop: 4, kind: 'pass', verdict: 'proxyAllow' },
+    { target: 'evil.example:443', stop: 2, kind: 'blocked', verdict: 'proxyDeny' },
+    { target: '1.1.1.1:53 (DNS)', stop: 2, kind: 'blocked', verdict: 'fwDrop' },
+  ],
+  preview: [
+    { target: 'GET / (anonymous)', stop: 3, kind: 'blocked', verdict: 'gateBlock' },
+    { target: 'X-Berth-Sandbox-Token', stop: 4, kind: 'pass', verdict: 'tokenStrip' },
+    { target: 'berth sandbox kill', stop: 3, kind: 'blocked', verdict: 'portRevoked' },
+  ],
+}
+
+export interface SandboxDemoState {
+  mode: SandboxMode
+  typed: number
+  /** 0 typing, 1 gVisor booted & locked, 2 exec output + secret redacted, 3 probes gliding, 4 settled */
+  stage: number
+  /** Number of visible probe rows (0..3). */
+  shown: number
+  /** Probe positions along 4-stop track (0..4). */
+  pos: number[]
+  /** Whether each probe has reached its final verdict. */
+  done: boolean[]
+  /** Whether private env value has snapped to `***`. */
+  redacted: boolean
+}
+
+export type SandboxDemoEvent =
+  | { k: 'start'; mode: SandboxMode }
+  | { k: 'type'; n: number }
+  | { k: 'stage'; n: number }
+  | { k: 'redact' }
+  | { k: 'probe-show'; n: number }
+  | { k: 'probe-pos'; i: number; n: number }
+  | { k: 'probe-done'; i: number }
+
+export function sandboxFinal(mode: SandboxMode = 'allowlist'): SandboxDemoState {
+  const probes = SANDBOX_PROBES[mode]
+  return {
+    mode,
+    typed: SANDBOX_COMMANDS[mode].length,
+    stage: 4,
+    shown: probes.length,
+    pos: probes.map((p) => p.stop),
+    done: probes.map(() => true),
+    redacted: true,
+  }
+}
+
+export function sandboxReducer(s: SandboxDemoState, e: SandboxDemoEvent): SandboxDemoState {
+  switch (e.k) {
+    case 'start':
+      return {
+        mode: e.mode,
+        typed: 0,
+        stage: 0,
+        shown: 0,
+        pos: [0, 0, 0],
+        done: [false, false, false],
+        redacted: false,
+      }
+    case 'type':
+      return { ...s, typed: e.n }
+    case 'stage':
+      return { ...s, stage: e.n }
+    case 'redact':
+      return { ...s, redacted: true }
+    case 'probe-show':
+      return { ...s, shown: e.n }
+    case 'probe-pos':
+      return { ...s, pos: s.pos.map((v, i) => (i === e.i ? e.n : v)) }
+    case 'probe-done':
+      return { ...s, done: s.done.map((v, i) => (i === e.i ? true : v)) }
+  }
+}
+
+export function sandboxTimeline(modes: readonly SandboxMode[] = SANDBOX_MODES): TimelineEvent<SandboxDemoEvent>[] {
+  const out: TimelineEvent<SandboxDemoEvent>[] = []
+  let t = 0
+  for (const mode of modes) {
+    const cmd = SANDBOX_COMMANDS[mode]
+    const probes = SANDBOX_PROBES[mode]
+    out.push({ at: t, e: { k: 'start', mode } })
+    // Type the command in fast 2-char steps so all 3 modes feel snappy.
+    let step = 0
+    for (let n = 2; n < cmd.length; n += 2) {
+      step++
+      out.push({ at: t + 120 + step * 24, e: { k: 'type', n } })
+    }
+    const typedAt = t + 120 + (step + 1) * 24
+    out.push({ at: typedAt, e: { k: 'type', n: cmd.length } })
+    out.push({ at: typedAt + 180, e: { k: 'stage', n: 1 } })
+    out.push({ at: typedAt + 620, e: { k: 'stage', n: 2 } })
+    out.push({ at: typedAt + 980, e: { k: 'redact' } })
+    out.push({ at: typedAt + 1240, e: { k: 'stage', n: 3 } })
+
+    let pAt = typedAt + 1340
+    probes.forEach((p, i) => {
+      out.push({ at: pAt, e: { k: 'probe-show', n: i + 1 } })
+      for (let hop = 1; hop <= p.stop; hop++) {
+        out.push({ at: pAt + 160 + (hop - 1) * 220, e: { k: 'probe-pos', i, n: hop } })
+      }
+      out.push({ at: pAt + 200 + p.stop * 220, e: { k: 'probe-done', i } })
+      pAt += 720
+    })
+    const settledAt = pAt + 700
+    out.push({ at: settledAt, e: { k: 'stage', n: 4 } })
+    t = settledAt + 2800
+  }
+  return out
 }

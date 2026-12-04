@@ -328,13 +328,15 @@ func customPlan(p plan) bool {
 
 // plan is one certificate the domains need.
 type plan struct {
-	orgID     string
-	tenantOrg string // org owning a non-service custom hostname (TenantExtraHostsFunc); enforces DNS gate & per-org quota without OnHostStatus
-	request   *store.CertificateRequest
-	id        string
-	name      string // hostname or *.parent
-	dns01     bool
-	domains   []core.Domain
+	orgID        string
+	tenantOrg    string // org owning a non-service custom hostname (TenantExtraHostsFunc); enforces DNS gate & per-org quota without OnHostStatus
+	quotaOrg     string // org billed for per-org ACME quota on platform-generated hosts (sandbox previews) without custom DNS gate
+	noHostStatus bool   // suppress OnHostStatus even when domains is empty and dns01 is false
+	request      *store.CertificateRequest
+	id           string
+	name         string // hostname or *.parent
+	dns01        bool
+	domains      []core.Domain
 	// purpose is "" for a routing certificate or "db-external" for the platform's
 	// *.db.<BaseDomain> wildcard (set in orgPlans, carried through to saveCertificate).
 	purpose string
@@ -374,6 +376,59 @@ func (m *Manager) plans(domains []core.Domain) []plan {
 	}
 	for _, h := range m.extraHosts() {
 		add(h, false, nil)
+	}
+	out := make([]plan, 0, len(byName))
+	for _, p := range byName {
+		out = append(out, *p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+func (m *Manager) sandboxPreviewPlans(routes []core.SandboxPreviewRoute, existing []plan) []plan {
+	if len(routes) == 0 {
+		return nil
+	}
+	dns := m.issuer.DNS01() && m.cfg.BaseDomain != ""
+	taken := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		taken[strings.ToLower(p.name)] = true
+	}
+	byName := map[string]*plan{}
+	for _, rt := range routes {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rt.Hostname), "."))
+		if !hostRE.MatchString(host) {
+			continue
+		}
+		// Reuse any platform DNS-01 wildcard plan that already covers this hostname.
+		covered := false
+		for _, p := range existing {
+			if p.orgID == "" && p.dns01 && core.CertificateCovers(p.name, host) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+		name, wild := host, false
+		if dns && strings.HasSuffix(host, "."+m.cfg.BaseDomain) {
+			if i := strings.IndexByte(host, '.'); i >= 0 {
+				name, wild = "*."+host[i+1:], true
+			}
+		}
+		if taken[name] {
+			continue
+		}
+		if _, ok := byName[name]; !ok {
+			byName[name] = &plan{
+				id:           CertID(name),
+				name:         name,
+				dns01:        wild,
+				quotaOrg:     rt.OrgID,
+				noHostStatus: true,
+			}
+		}
 	}
 	out := make([]plan, 0, len(byName))
 	for _, p := range byName {
@@ -427,7 +482,7 @@ func (m *Manager) tenantExtraHosts(ctx context.Context) []TenantExtraHost {
 
 // report tells OnHostStatus about a panel name (plans without tenant domains).
 func (m *Manager) report(p plan, st HostStatus) {
-	if m.cfg.OnHostStatus == nil || len(p.domains) > 0 || p.tenantOrg != "" || p.dns01 {
+	if m.cfg.OnHostStatus == nil || len(p.domains) > 0 || p.tenantOrg != "" || p.noHostStatus || p.dns01 {
 		return
 	}
 	m.cfg.OnHostStatus(p.name, st)
@@ -450,6 +505,10 @@ func (m *Manager) Sync(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("load domains: %w", err)
 	}
+	sandboxRoutes, err := m.st.System().AllActiveSandboxPreviewRoutes(ctx)
+	if err != nil {
+		return fmt.Errorf("load sandbox preview routes: %w", err)
+	}
 	certs, err := m.st.System().Certificates(ctx)
 	if err != nil {
 		return fmt.Errorf("load certificates: %w", err)
@@ -462,7 +521,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 	var activate []core.Domain
 	now := m.cfg.Now()
 	var due []dueOrder
-	if err := m.ensurePlatformRequests(ctx, domains); err != nil {
+	if err := m.ensurePlatformRequests(ctx, domains, sandboxRoutes...); err != nil {
 		m.log.Warn("enqueue platform certificates", "err", err)
 	}
 	managed, remaining, err := m.orgPlans(ctx, domains, certs)
@@ -470,6 +529,7 @@ func (m *Manager) Sync(ctx context.Context) error {
 		return err
 	}
 	plans := append(m.plans(remaining), managed...)
+	plans = append(plans, m.sandboxPreviewPlans(sandboxRoutes, plans)...)
 	plans = append(plans, m.tenantExtraPlans(ctx, plans)...)
 	m.repairPurposes(ctx, plans, byID)
 	if m.verifier != nil {
@@ -801,6 +861,9 @@ func (o dueOrder) org() string {
 	}
 	if o.plan.tenantOrg != "" {
 		return o.plan.tenantOrg
+	}
+	if o.plan.quotaOrg != "" {
+		return o.plan.quotaOrg
 	}
 	if len(o.plan.domains) == 0 {
 		return ""

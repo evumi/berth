@@ -34,8 +34,8 @@ func (s *orgStore) Get(ctx context.Context) (*core.Org, error) {
 }
 
 func (s *orgStore) UpdateQuotas(ctx context.Context, o *core.Org) error {
-	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, max_static_mb = ?, max_public_ports = ?, terminal_for_members = ? WHERE id = ?`,
-		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB, o.MaxPublicPorts, o.TerminalForMembers, s.org)
+	res, err := s.d.q.ExecContext(ctx, `UPDATE orgs SET name = ?, max_services = ?, max_memory_mb = ?, max_cpu_milli = ?, max_previews = ?, max_static_mb = ?, max_public_ports = ?, max_sandboxes = ?, max_sandbox_cpu_milli = ?, max_sandbox_memory_mb = ?, terminal_for_members = ? WHERE id = ?`,
+		o.Name, o.MaxServices, o.MaxMemoryMB, o.MaxCPUMilli, o.MaxPreviews, o.MaxStaticMB, o.MaxPublicPorts, o.MaxSandboxes, o.MaxSandboxCPUMilli, o.MaxSandboxMemoryMB, o.TerminalForMembers, s.org)
 	return affected(res, err, "org")
 }
 
@@ -67,6 +67,15 @@ func (s *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	}
 	if u.MaxPublicPorts != nil {
 		add("max_public_ports", *u.MaxPublicPorts)
+	}
+	if u.MaxSandboxes != nil {
+		add("max_sandboxes", *u.MaxSandboxes)
+	}
+	if u.MaxSandboxCPUMilli != nil {
+		add("max_sandbox_cpu_milli", *u.MaxSandboxCPUMilli)
+	}
+	if u.MaxSandboxMemoryMB != nil {
+		add("max_sandbox_memory_mb", *u.MaxSandboxMemoryMB)
 	}
 	if u.TerminalForMembers != nil {
 		add("terminal_for_members", *u.TerminalForMembers)

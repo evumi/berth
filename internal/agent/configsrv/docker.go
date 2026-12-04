@@ -15,6 +15,7 @@ import (
 const (
 	labelManaged  = "berth.managed"
 	labelBuildkit = "berth.buildkit"
+	labelSandbox  = "berth.sandbox"
 )
 
 // DockerAPI implements Docker with the moby client.
@@ -23,7 +24,8 @@ type DockerAPI struct {
 }
 
 func envNet(n network.Network) (Net, bool) {
-	if !strings.HasPrefix(n.Name, "berth-") || n.Driver != "bridge" || n.Labels[labelManaged] != "1" || n.Labels[labelBuildkit] != "" {
+	if !strings.HasPrefix(n.Name, "berth-") || n.Name == "berth-sandbox" || n.Driver != "bridge" ||
+		n.Labels[labelManaged] != "1" || n.Labels[labelBuildkit] != "" || n.Labels[labelSandbox] != "" {
 		return Net{}, false
 	}
 	out := Net{Name: n.Name}

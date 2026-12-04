@@ -43,11 +43,14 @@ type Docker interface {
 	Remove(ctx context.Context, id string) error
 }
 
-// NetInfo is one berth-* bridge network.
+// NetInfo is one berth-* (or sandbox bsx-*) bridge network.
 type NetInfo struct {
 	Name   string
 	Bridge string // Linux interface
 	IPv6   bool
+	// Sandbox marks berth-sandbox / berth-sbx-* networks; they are included only for IPv6
+	// isolation status checks and never receive tenant gateways or BERTH-ISO-* rules.
+	Sandbox bool
 	// Gateways of an environment network, where the agent serves project config (empty for
 	// other berth-* networks, e.g. buildkitd's).
 	Gateways []netip.Addr
@@ -154,9 +157,15 @@ type Manager struct {
 	after    func(time.Duration, func())
 	spawn    func(func()) // runs a reconcile in the background (tests: inline)
 
-	isoMu  sync.Mutex
-	isoOK  bool
-	isoErr string
+	isoMu    sync.Mutex
+	isoOK    bool
+	isoErr   string
+	sbxIsoOK bool
+	// sandbox egress proxy and allowlist-only container IPs (under mu)
+	sbxProxyPort  int
+	sbxGateway    netip.Addr
+	sbxProxies    []BridgePort
+	sbxBlockedIPs map[string][]netip.Addr
 	// database external access (external.go); extOK and friends under isoMu, the rest under mu
 	extOK       bool
 	extErr      string
@@ -225,6 +234,144 @@ func (m *Manager) Isolation() (bool, string) {
 	m.isoMu.Lock()
 	defer m.isoMu.Unlock()
 	return m.isoOK, m.isoErr
+}
+
+// SandboxIsolation reports whether BERTH-SBX-FWD and BERTH-SBX-IN are programmed on this node.
+func (m *Manager) SandboxIsolation() bool {
+	m.isoMu.Lock()
+	defer m.isoMu.Unlock()
+	return m.sbxIsoOK
+}
+
+// SetSandboxProxy opens (port > 0) or closes (port == 0) the allowlist proxy port on the
+// bsx-egress bridge gateway and immediately rewrites the firewall chains.
+func (m *Manager) SetSandboxProxy(ctx context.Context, port int, gw netip.Addr) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sbxProxyPort = port
+	m.sbxGateway = gw
+	if port <= 0 || !gw.IsValid() {
+		m.sbxProxies = nil
+	} else {
+		m.sbxProxies = []BridgePort{{Bridge: SandboxBridgeName, Addr: gw.Unmap(), Port: port}}
+	}
+	return m.reconcileLocked(ctx)
+}
+
+// SetSandboxProxies replaces the active set of allowlist proxy listeners across sandbox bridges
+// (single bsx-egress on Docker, per-sandbox bsx-<short8> bridges on Podman) and immediately
+// rewrites the firewall chains.
+func (m *Manager) SetSandboxProxies(ctx context.Context, proxies []BridgePort) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sbxProxyPort = 0
+	m.sbxGateway = netip.Addr{}
+	m.sbxProxies = append([]BridgePort(nil), proxies...)
+	return m.reconcileLocked(ctx)
+}
+
+// SeedSandboxBlockedFwdIPs records an allowlist sandbox's container IPs (IPv4 and IPv6) before
+// Init writes the initial BERTH-SBX-FWD/IN chains, keeping surviving containers fail-closed across
+// agent restarts without any open window.
+func (m *Manager) SeedSandboxBlockedFwdIPs(sandboxID string, ips []netip.Addr) {
+	cleaned := dedupeValidAddrs(ips)
+	if sandboxID == "" || len(cleaned) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sbxBlockedIPs == nil {
+		m.sbxBlockedIPs = map[string][]netip.Addr{}
+	}
+	m.sbxBlockedIPs[sandboxID] = cleaned
+}
+
+// SetSandboxBlockedFwdIP blocks direct forwarded egress and host DNS for an allowlist-mode
+// sandbox container IP so it can only exit through the agent's allowlist proxy.
+func (m *Manager) SetSandboxBlockedFwdIP(ctx context.Context, sandboxID string, ip netip.Addr) error {
+	return m.SetSandboxBlockedFwdIPs(ctx, sandboxID, []netip.Addr{ip})
+}
+
+// SetSandboxBlockedFwdIPs blocks direct forwarded egress and host DNS for all IPv4 and IPv6
+// addresses of an allowlist-mode sandbox container.
+func (m *Manager) SetSandboxBlockedFwdIPs(ctx context.Context, sandboxID string, ips []netip.Addr) error {
+	cleaned := dedupeValidAddrs(ips)
+	if sandboxID == "" || len(cleaned) == 0 {
+		return errors.New("allowlist sandbox requires at least one valid container IP")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sbxBlockedIPs == nil {
+		m.sbxBlockedIPs = map[string][]netip.Addr{}
+	}
+	m.sbxBlockedIPs[sandboxID] = cleaned
+	return m.reconcileLocked(ctx)
+}
+
+// ClearSandboxBlockedFwdIP removes a sandbox's direct-forward block after it is destroyed.
+func (m *Manager) ClearSandboxBlockedFwdIP(ctx context.Context, sandboxID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.sbxBlockedIPs[sandboxID]; !ok {
+		return nil
+	}
+	delete(m.sbxBlockedIPs, sandboxID)
+	return m.reconcileLocked(ctx)
+}
+
+// ClearSandboxBlockedIPsByAddr removes any stale blocked-forward entries matching ips (e.g. when
+// the container engine reuses a previously blocked IP for a new non-allowlist internet sandbox).
+func (m *Manager) ClearSandboxBlockedIPsByAddr(ctx context.Context, ips []netip.Addr) error {
+	if len(ips) == 0 {
+		return nil
+	}
+	target := make(map[netip.Addr]bool, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap().WithZone("")
+		if ip.IsValid() {
+			target[ip] = true
+		}
+	}
+	if len(target) == 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := false
+	for sbxID, cur := range m.sbxBlockedIPs {
+		kept := cur[:0]
+		for _, ip := range cur {
+			if target[ip.Unmap().WithZone("")] {
+				changed = true
+				continue
+			}
+			kept = append(kept, ip)
+		}
+		if len(kept) == 0 {
+			delete(m.sbxBlockedIPs, sbxID)
+		} else {
+			m.sbxBlockedIPs[sbxID] = kept
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return m.reconcileLocked(ctx)
+}
+
+func dedupeValidAddrs(ips []netip.Addr) []netip.Addr {
+	seen := map[netip.Addr]bool{}
+	var out []netip.Addr
+	for _, ip := range ips {
+		ip = ip.Unmap().WithZone("")
+		if !ip.IsValid() || ip.IsLoopback() || seen[ip] {
+			continue
+		}
+		seen[ip] = true
+		out = append(out, ip)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Less(out[j]) })
+	return out
 }
 
 type stateFile struct {
@@ -471,10 +618,14 @@ func (m *Manager) reconcileLocked(ctx context.Context) error {
 	nets, err := m.cfg.Docker.Networks(ctx)
 	if err != nil {
 		m.setIsolation(false, "list networks: "+err.Error())
+		m.setSandboxIsolation(false)
 		return err
 	}
 	netByName := map[string]NetInfo{}
 	for _, n := range nets {
+		if n.Sandbox {
+			continue
+		}
 		netByName[n.Name] = n
 	}
 	var errs []error
@@ -728,17 +879,39 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 		m.setExternal(false, m.extErr, n)
 		return nil
 	}
-	in := RuleInput{MeshRanges: m.cfg.MeshRanges, BackendRanges: m.cfg.BackendRanges, ConfigPort: m.cfg.ConfigPort, KVPort: m.cfg.KVPort, KVReadPort: m.cfg.KVReadPort, OtelGRPCPort: m.cfg.OtelGRPCPort}
+	in := RuleInput{
+		MeshRanges:       m.cfg.MeshRanges,
+		BackendRanges:    m.cfg.BackendRanges,
+		ConfigPort:       m.cfg.ConfigPort,
+		KVPort:           m.cfg.KVPort,
+		KVReadPort:       m.cfg.KVReadPort,
+		OtelGRPCPort:     m.cfg.OtelGRPCPort,
+		SandboxProxyPort: m.sbxProxyPort,
+		SandboxGateway:   m.sbxGateway,
+		SandboxProxies:   append([]BridgePort(nil), m.sbxProxies...),
+	}
+	for _, ips := range m.sbxBlockedIPs {
+		for _, ip := range ips {
+			if ip.IsValid() {
+				in.SandboxBlockedFwdIPs = append(in.SandboxBlockedFwdIPs, ip)
+			}
+		}
+	}
 	if f := m.cfg.Forward; f != nil {
 		in.VIPRange, in.VIPRoutes, in.DNSGateways, in.VIPNAT = f.Range, m.fwd.vipRules, m.dnsGateways(nets), m.fwd.nat
 	}
 	netByName := map[string]NetInfo{}
 	ipv6 := false
+	sbxIPv6 := false
 	var dbPorts map[string][]int
 	if m.cfg.GatewayPorts != nil {
 		dbPorts = m.cfg.GatewayPorts()
 	}
 	for _, n := range nets {
+		if n.Sandbox {
+			sbxIPv6 = sbxIPv6 || n.IPv6
+			continue
+		}
 		netByName[n.Name] = n
 		in.Bridges = append(in.Bridges, n.Bridge)
 		ipv6 = ipv6 || n.IPv6
@@ -752,6 +925,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	hosts, err := m.cfg.HostAddrs()
 	if err != nil {
 		m.setIsolation(false, "list host addresses: "+err.Error())
+		m.setSandboxIsolation(false)
 		m.setExternal(false, "list host addresses: "+err.Error(), m.extCountLocked())
 		return err
 	}
@@ -765,6 +939,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	cs, err := m.cfg.Docker.ListProxies(ctx)
 	if err != nil {
 		m.setIsolation(false, "list proxies: "+err.Error())
+		m.setSandboxIsolation(false)
 		m.setExternal(false, "list proxies: "+err.Error(), len(ext))
 		return err
 	}
@@ -796,6 +971,7 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	v6err, err := m.cfg.Isolator.Apply(ctx, in)
 	if err != nil {
 		m.setIsolation(false, err.Error())
+		m.setSandboxIsolation(false)
 		m.setExternal(false, err.Error(), len(ext))
 		return fmt.Errorf("isolation rules: %w", err)
 	}
@@ -808,7 +984,17 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	}
 	if v6err != nil && ipv6 {
 		m.setIsolation(false, "IPv6 rules: "+v6err.Error())
+		m.setSandboxIsolation(false)
 		return fmt.Errorf("isolation rules (IPv6): %w", v6err)
+	}
+	// BERTH-SBX-FWD drops every RFC1918/CGNAT/link-local/metadata/host/backend range regardless of
+	// partial LAN detection, so sandbox egress isolation is active once Apply succeeded — UNLESS a
+	// sandbox bridge has IPv6 enabled and ip6tables failed.
+	if v6err != nil && sbxIPv6 {
+		m.setSandboxIsolation(false)
+		m.cfg.Log.Warn("sandbox egress isolation disabled: sandbox bridge has IPv6 enabled but ip6tables failed", "err", v6err)
+	} else {
+		m.setSandboxIsolation(true)
 	}
 	if m.cfg.Partial != "" {
 		m.setIsolation(false, "partial: "+m.cfg.Partial)
@@ -816,6 +1002,12 @@ func (m *Manager) isolateLocked(ctx context.Context, plan []Proxy, nets []NetInf
 	}
 	m.setIsolation(true, "")
 	return nil
+}
+
+func (m *Manager) setSandboxIsolation(ok bool) {
+	m.isoMu.Lock()
+	m.sbxIsoOK = ok
+	m.isoMu.Unlock()
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -830,6 +1022,9 @@ func sortedKeys[V any](m map[string]V) []string {
 func netsByName(nets []NetInfo) map[string]NetInfo {
 	out := make(map[string]NetInfo, len(nets))
 	for _, n := range nets {
+		if n.Sandbox {
+			continue
+		}
 		out[n.Name] = n
 	}
 	return out

@@ -4749,3 +4749,32 @@ monitors with manual incident timelines and Atom 1.0 feeds.
 | POST / PATCH / DELETE | `/orgs/{org}/status-pages/{page}/incidents` | `owner`/`org-eng` | Create, update, or delete public incidents (`{title, status, impact, message?, affected_item_ids?}`); `POST .../incidents/{incident}/updates` appends a timeline update |
 | GET | `/public/status/{slug}` | Public (no auth) | Cached sanitized status page JSON with live component states, active/recent incidents (active incidents sorted newest-first), and uptime history |
 | GET | `/public/status/{slug}/feed.atom` | Public (no auth) | Atom 1.0 XML incident feed |
+
+## Isolated sandboxes
+
+Org-scoped, ephemeral gVisor containers for AI agents, code interpreters, and one-off scripts.
+Org-wide `all_projects` membership is required (members with `selected_projects` scope receive
+403). Environment variables are write-only (metadata and `last4` only) and encrypted at rest with
+the org DEK; exec output is redacted on the agent before transmission. Dedicated OAuth scopes
+`sandboxes:read` and `sandboxes:write` (high-risk, step-up, 24 h third-party cap) allow remote MCP
+clients to use sandboxes without granting `terminal` access to production containers.
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET / PUT | `/platform/sandboxes/settings` | platform admin (`platform:admin`) | `{allow_standard_runtime, prepull_templates, warm_pool}` — platform sandbox policy (warm pool defaults to empty / `0`) |
+| GET | `/orgs/{org}/sandboxes/templates` | `viewer+` (`sandboxes:read`) | List built-in templates (`base`, `alpine`, `python`, `node`, `bun`, `go`, `rust`) and resource defaults |
+| GET / POST | `/orgs/{org}/sandboxes` | GET `viewer+` (`sandboxes:read`); POST `eng+` (`sandboxes:write`, 20/min) | List (`?status=&node_id=&limit=`) or create a sandbox (`{name?, project_id?, template?, template_id?, image?, registry_credential_id?, node_id?, cpu_milli?, memory_mb?, disk_mb?, pids_limit?, network_mode? ("isolated"\|"internet"\|"allowlist"), egress_allowlist?, runtime_mode? ("runsc"\|"standard"), rootfs_mode? ("readonly"\|"writable"), env?, idle_timeout_seconds?, from_snapshot_id?}`) → 201 `Sandbox`. Supplying `egress_allowlist` replaces any template default allowlist rather than appending to it. `registry_credential_id` requires org `owner`; `node_id` pinning requires platform admin. |
+| GET / DELETE | `/orgs/{org}/sandboxes/{sandbox}` | GET `viewer+` (`sandboxes:read`); DELETE `eng+` (`sandboxes:write`) | Inspect sandbox metadata (env `key` + `last4` only) or destroy and delete record |
+| POST | `/orgs/{org}/sandboxes/{sandbox}/exec` | `eng+` (`sandboxes:write`, 120/min) | Sync exec `{argv?, cmd?, cwd?, env?, stdin?, stdin_encoding?, timeout_ms?, max_output_bytes?}` → `{stdout, stderr, exit_code, duration_ms, timed_out, truncated}` (`Cache-Control: no-store`) |
+| GET | `/orgs/{org}/sandboxes/{sandbox}/exec/ws` | `eng+` (`sandboxes:write`) | WebSocket (`berth-sandbox.v1`) streaming exec: send `{type:"exec",...}` / `{type:"cancel"}`; receive `{type:"stdout"\|"stderr",data}`, `{type:"exit",...}`, `{type:"error",...}` |
+| GET / PUT / DELETE | `/orgs/{org}/sandboxes/{sandbox}/files` | `eng+` (`sandboxes:write`, 120/min) | Container-side `1000:1000` file ops confined to `/home/user` and `/tmp` (symlink escape rejected, read output redacted & audited): `GET ?path=...&list=1&depth=1..4` (list) or `?path=...&encoding=utf8\|base64` (read ≤ 4 MiB, `no-store`); `PUT {path, content, encoding?, mode?}`; `DELETE ?path=...` |
+| PATCH | `/orgs/{org}/sandboxes/{sandbox}/timeout` | `eng+` (`sandboxes:write`) | `{idle_timeout_seconds}` — extend inactivity deadline (clamped to 24 h hard lifetime) |
+| POST | `/orgs/{org}/sandboxes/{sandbox}/kill` | `eng+` (`sandboxes:write`) | `{reason?}` — immediately stop and destroy the container |
+| POST / DELETE | `/orgs/{org}/sandboxes/{sandbox}/ports` (`/{port}`) | `eng+` (`sandboxes:write`) | Expose (`{container_port, protected?}` → 201 `{port, url, access_token?}`, `no-store`; `SandboxPreviewPort` omits internal `host_port`/`backend_addr`) or unexpose a temporary HTTPS preview port (max 2, non-isolated sandboxes) |
+| GET / DELETE | `/orgs/{org}/sandboxes/snapshots` (`/{snapshot}`) | GET `viewer+` (`sandboxes:read`); DELETE `eng+` (`sandboxes:write`) | List or delete encrypted S3 workspace snapshots |
+| POST | `/orgs/{org}/sandboxes/{sandbox}/snapshots` | `eng+` (`sandboxes:write`) | `{name}` — archive `/home/user` as `1000:1000` to org S3 storage → 201 `SandboxSnapshot` |
+
+Org quotas (`PATCH /orgs/{org}/` and `GET /orgs/{org}/quota`) additionally accept and report
+`max_sandboxes` (default `10`), `max_sandbox_cpu_milli` (default `8000`), and
+`max_sandbox_memory_mb` (default `8192`).
+

@@ -315,13 +315,14 @@ func (s *Server) inspectWAF(w http.ResponseWriter, r *http.Request, e *hostEntry
 		r.Header.Del("CF-Connecting-IP")
 	}
 	req := wafwire.Request{ProfileID: p.ID, RequestID: rid, Method: r.Method, URI: r.URL.RequestURI(), Protocol: r.Proto, Host: r.Host, ClientIP: clientIP, Headers: r.Header.Clone()}
-	// The WAF has no reason to see gate credentials or the share token.
+	// The WAF has no reason to see gate credentials, share tokens, or sandbox preview tokens.
 	clean := r.Clone(r.Context())
 	clean.Header = req.Headers
 	stripGateCookies(clean)
+	stripSandboxTokenHeader(req.Headers)
+	stripSandboxAuthHeader(req.Headers, e)
 	req.URI = r.URL.EscapedPath()
-	query, _, _ := cutParam(r.URL.RawQuery, ShareParam)
-	if query != "" {
+	if query := cutTokenParams(r.URL.RawQuery); query != "" {
 		req.URI += "?" + query
 	}
 	var saved []byte

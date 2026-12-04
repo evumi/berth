@@ -34,7 +34,8 @@ var nounUse = map[string]string{
 	"registry":          "Image registry pull credentials",
 	"https":             "Organization HTTPS certificates and DNS providers (project-scoped commands are deprecated)",
 	"node":              "Nodes (platform admin): list, scheduling, drain, offline, panel endpoints, ingress, panel move",
-	"platform":          "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain, WAF, OTel, edge, storage",
+	"platform":          "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain, WAF, OTel, edge, storage, sandboxes",
+	"sandbox":           "Isolated sandboxes: create, run commands, read/write files, preview ports, snapshots",
 	"update":            "Panel and agent self-update (platform admin)",
 	"template":          "Service templates",
 	"waf":               "Project web application firewall: settings, rule presets, custom rules, exclusions, events",
@@ -82,6 +83,7 @@ const (
 	queueP   = penvP + "/queues/{queue}"
 	alarmP   = penvP + "/alarms"
 	storageP = projP + "/storage"
+	sbxP     = orgP + "/sandboxes/{sandbox}"
 	nodeP    = "/nodes/{node}"
 )
 
@@ -116,7 +118,7 @@ func allOrIDs(in *invocation) error {
 	return nil
 }
 
-var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs)
+var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs, sandboxSpecs)
 
 func concat(lists ...[]*spec) []*spec {
 	var out []*spec

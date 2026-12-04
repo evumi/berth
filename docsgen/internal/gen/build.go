@@ -15,7 +15,8 @@ import (
 
 // Options configures a build.
 type Options struct {
-	Out string // the web app's public directory
+	Out     string // the web app's public directory
+	Version string // optional release tag (e.g. v0.3.3); resolved automatically when empty
 }
 
 // Build writes the data the docs pages read, under Out:
@@ -26,8 +27,9 @@ type Options struct {
 //	docs/<path>.md, docs/zh/<path>.md       the Markdown twin of every page
 //	llms.txt, llms-full.txt          the machine-readable entry points
 func Build(ctx context.Context, opts Options) error {
+	version := ResolveReleaseVersion(opts.Version)
 	for i, l := range Languages() {
-		site, err := NewSite(l)
+		site, err := NewSiteWithVersion(l, version)
 		if err != nil {
 			return fmt.Errorf("build %s: %w", l.Code, err)
 		}
@@ -53,7 +55,7 @@ func Build(ctx context.Context, opts Options) error {
 		}
 		if i == 0 {
 			// One llms.txt and one command table, in English: command text is never translated.
-			if err := writeData(opts.Out, "/docs/commands.json", site.commandsData()); err != nil {
+			if err := writeData(opts.Out, "/docs/commands.json", site.commandsData(version)); err != nil {
 				return err
 			}
 			if err := writeFile(opts.Out, "/llms.txt", site.LLMsTxt()); err != nil {
@@ -63,7 +65,7 @@ func Build(ctx context.Context, opts Options) error {
 				return err
 			}
 		}
-		slog.Info("wrote language", "lang", l.Code, "pages", len(site.Pages))
+		slog.Info("wrote language", "lang", l.Code, "pages", len(site.Pages), "version", version)
 	}
 	return nil
 }
@@ -105,9 +107,10 @@ func (s *Site) guidesData() (*GuidesFile, error) {
 // CommandsFile is docs/commands.json. The landing page reads total and groups[].commands[]
 // (name, slug, use, method, path, scope, readOnly, mcpTool): do not rename those.
 type CommandsFile struct {
-	Total  int          `json:"total"`
-	Scopes ScopesDoc    `json:"scopes"`
-	Groups []CmdGroupJS `json:"groups"`
+	Version string       `json:"version,omitempty"`
+	Total   int          `json:"total"`
+	Scopes  ScopesDoc    `json:"scopes"`
+	Groups  []CmdGroupJS `json:"groups"`
 }
 
 // ScopesDoc lists the scopes `berth login` requests by default and the high-risk ones.
@@ -138,10 +141,13 @@ type CmdEntry struct {
 	MCPTool     string   `json:"mcpTool"`
 }
 
-func (s *Site) commandsData() *CommandsFile {
+func (s *Site) commandsData(version string) *CommandsFile {
 	out := &CommandsFile{
 		Scopes: ScopesDoc{Default: catalog.LoginScopes(), HighRisk: catalog.HighRiskScopes()},
 		Groups: []CmdGroupJS{},
+	}
+	if ValidReleaseTag(version) {
+		out.Version = version
 	}
 	for _, g := range s.Groups {
 		jg := CmdGroupJS{Name: g.Name, Use: g.Use, Commands: []CmdEntry{}}

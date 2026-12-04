@@ -136,12 +136,14 @@ func (s *spec) bind(fs *flag.FlagSet) *invocation {
 		fs.BoolVar(&in.noReconnect, "no-reconnect", false, "Stop when the connection drops instead of resuming from the last line")
 	case outTerminal:
 		fs.StringVar(&in.shell, "shell", "", "sh, bash or ash (default: the first the image has)")
-		// Without --instance the newest healthy instance of --service (in --env) is opened.
-		if !declared["service"] {
-			declare("service", "Service ID: open its newest healthy instance when --instance is not given (or BERTH_SERVICE)", "BERTH_SERVICE")
-		}
-		if !declared["env"] {
-			declare("env", "Environment ID with --service (default production; or BERTH_ENV)", "BERTH_ENV")
+		// Service terminals accept --service/--env to pick the newest healthy instance when --instance is omitted.
+		if declared["instance"] {
+			if !declared["service"] {
+				declare("service", "Service ID: open its newest healthy instance when --instance is not given (or BERTH_SERVICE)", "BERTH_SERVICE")
+			}
+			if !declared["env"] {
+				declare("env", "Environment ID with --service (default production; or BERTH_ENV)", "BERTH_ENV")
+			}
 		}
 	}
 	if s.wait {
@@ -411,7 +413,10 @@ func helpLines(s *spec) string {
 	case outSSE:
 		flags = append(flags, "[--plain]", "[--no-reconnect]")
 	case outTerminal:
-		flags = append(flags, "[--shell]", "[--service]", "[--env]")
+		flags = append(flags, "[--shell]")
+		if strings.Contains(s.cmd.Path, "{instance}") {
+			flags = append(flags, "[--service]", "[--env]")
+		}
 	}
 	if s.wait {
 		flags = append(flags, "[--wait]")

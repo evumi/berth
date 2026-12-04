@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -59,6 +60,12 @@ var ErrPublicTCPForwarderUnsupported = errors.New("forwarded TCP port refused: t
 
 // ErrPublicTCPProxyProtocolUnsupported: the node's agent does not support PROXY protocol v2.
 var ErrPublicTCPProxyProtocolUnsupported = errors.New("PROXY protocol v2 refused: upgrade this node agent to support PROXY protocol")
+
+// ErrSandboxesUnsupported: the node's agent predates isolated sandbox support.
+var ErrSandboxesUnsupported = errors.New("sandbox command refused: upgrade this node agent to support isolated sandboxes")
+
+// ErrSandboxEgressUnsupported: the node's agent does not enforce BERTH-SBX egress firewall isolation.
+var ErrSandboxEgressUnsupported = errors.New("sandbox egress refused: this node does not enforce sandbox egress firewall isolation")
 
 var idEnc = base32.StdEncoding.WithPadding(base32.NoPadding)
 
@@ -121,8 +128,11 @@ type conn struct {
 	ingress   *agentpb.DBIngressStatus
 	ingressAt time.Time
 	// hbAt is when the latest heartbeat of this connection arrived (Registry.mu).
-	hbAt   time.Time
-	connID uint64
+	hbAt time.Time
+	// sandboxStats caches the latest heartbeat CPU/RAM telemetry for running sandboxes on this node.
+	// Nil whenever no sandboxes are active on this node (zero idle overhead).
+	sandboxStats map[string]core.SandboxLiveUsage
+	connID       uint64
 	nodeID string
 	mu     sync.Mutex // grpc streams forbid concurrent Send
 	stream agentpb.AgentService_ConnectServer
@@ -211,13 +221,22 @@ func (r *Registry) recordControl(c *conn, hb *agentpb.Heartbeat) {
 
 // sendTimeout bounds one Send on an agent stream. gRPC flow control blocks Send while the
 // agent does not read; past this the stream is torn down so commands queued behind it (for
-// every org on that node) fail fast and the agent reconnects.
-var sendTimeout = 20 * time.Second
+// every org on that node) fail fast and the agent reconnects. Stored atomically so tests
+// that shorten it cannot race with background cancel/hangup sends.
+var sendTimeoutNanos atomic.Int64
+
+func init() {
+	sendTimeoutNanos.Store(int64(20 * time.Second))
+}
+
+func currentSendTimeout() time.Duration {
+	return time.Duration(sendTimeoutNanos.Load())
+}
 
 func (c *conn) send(m *agentpb.PanelMessage) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := time.AfterFunc(sendTimeout, c.cancel)
+	t := time.AfterFunc(currentSendTimeout(), c.cancel)
 	err := c.stream.Send(m)
 	if !t.Stop() && err == nil {
 		err = errors.New("agent stream send timed out")
@@ -243,8 +262,9 @@ type Registry struct {
 	pending   map[string]chan *agentpb.CommandResult
 	streams   map[string]map[*subscriber]struct{}
 	heartbeat map[string]*agentpb.Heartbeat
-	hooks     Hooks
-	execs     execTable // terminal streams (exec.go)
+	hooks        Hooks
+	execs        execTable        // terminal streams (exec.go)
+	sandboxExecs sandboxExecTable // sandbox exec streams (sandbox_exec.go)
 
 	metrics *metricsAgg
 }
@@ -483,6 +503,12 @@ type Capabilities struct {
 	PublicTCPForwarder bool
 	// PublicTCPProxyProtocol: supports HAProxy PROXY protocol v2 on forwarded TCP listeners.
 	PublicTCPProxyProtocol bool
+	// Sandboxes: supports isolated sandbox lifecycle, exec, files, preview ports and snapshots.
+	Sandboxes bool
+	// SandboxEgressIsolation: BERTH-SBX-FWD/IN firewall chains are programmed for bsx-egress.
+	SandboxEgressIsolation bool
+	// Runsc: node has gVisor (runsc) runtime available (Hello.runsc).
+	Runsc bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -577,6 +603,47 @@ func (r *Registry) SupportsPublicTCPForwarder(nodeID string) bool {
 // SupportsPublicTCPProxyProtocol reports whether the node's connected agent supports PROXY protocol v2.
 func (r *Registry) SupportsPublicTCPProxyProtocol(nodeID string) bool {
 	return r.Capabilities(nodeID).PublicTCPProxyProtocol
+}
+
+// Sandboxes reports whether the node's connected agent advertised Hello.sandboxes.
+func (r *Registry) Sandboxes(nodeID string) bool {
+	return r.Capabilities(nodeID).Sandboxes
+}
+
+// SandboxEgressIsolation reports whether the node's connected agent enforces sandbox egress
+// firewall isolation (BERTH-SBX-FWD/IN).
+func (r *Registry) SandboxEgressIsolation(nodeID string) bool {
+	caps := r.Capabilities(nodeID)
+	return caps.Sandboxes && caps.SandboxEgressIsolation
+}
+
+// maxHeartbeatSandboxStats caps how many per-sandbox telemetry rows one heartbeat can allocate.
+const maxHeartbeatSandboxStats = 1024
+
+// SandboxUsage returns the latest heartbeat CPU/RAM telemetry for one running sandbox on nodeID.
+func (r *Registry) SandboxUsage(nodeID, sandboxID string) (core.SandboxLiveUsage, bool) {
+	if nodeID == "" || sandboxID == "" {
+		return core.SandboxLiveUsage{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[nodeID]
+	if c == nil || c.sandboxStats == nil || r.now().Sub(c.hbAt) > heartbeatStale {
+		return core.SandboxLiveUsage{}, false
+	}
+	u, ok := c.sandboxStats[sandboxID]
+	return u, ok
+}
+
+// HasRunsc reports whether the node's connected agent advertised gVisor (Hello.runsc).
+func (r *Registry) HasRunsc(nodeID string) bool {
+	return r.Capabilities(nodeID).Runsc
+}
+
+func (r *Registry) connCaps(c *conn) Capabilities {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return c.caps
 }
 
 // DBIngressObservation is what the panel knows of a node's database external ingress.
@@ -730,6 +797,22 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 				if l.GetProxyProtocol() && !c.caps.PublicTCPProxyProtocol {
 					return nil, ErrPublicTCPProxyProtocolUnsupported
 				}
+			}
+		}
+		if cs := cmd.GetCreateSandbox(); cs != nil {
+			caps := r.connCaps(c)
+			if !caps.Sandboxes {
+				return nil, ErrSandboxesUnsupported
+			}
+			if mode := cs.GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
+				return nil, ErrSandboxEgressUnsupported
+			}
+		}
+		if cmd.GetDestroySandbox() != nil || cmd.GetSandboxFileOp() != nil ||
+			cmd.GetSandboxExposePort() != nil || cmd.GetSandboxSnapshotOp() != nil ||
+			cmd.GetSandboxPoolSync() != nil || cmd.GetSandboxUsage() != nil {
+			if !r.connCaps(c).Sandboxes {
+				return nil, ErrSandboxesUnsupported
 			}
 		}
 		if err := c.send(cmd); err != nil {
@@ -915,10 +998,32 @@ func (r *Registry) deliverLog(nodeID string, l *agentpb.LogChunk) {
 // counts as the node's last known, but never as the state of the connection that replaced it.
 func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 	nodeID := c.nodeID
+	now := r.now()
+	var sbxStats map[string]core.SandboxLiveUsage
+	if rawStats := hb.GetSandboxStats(); len(rawStats) > 0 {
+		// Build and cap outside r.mu.Lock() and stamp with panel time to avoid clock skew.
+		n := min(len(rawStats), maxHeartbeatSandboxStats)
+		sampledAt := now.UTC()
+		m := make(map[string]core.SandboxLiveUsage, n)
+		for _, st := range rawStats[:n] {
+			if id := st.GetSandboxId(); id != "" {
+				m[id] = core.SandboxLiveUsage{
+					CPUMilli:   int(st.GetCpuMilli()),
+					MemoryMB:   int(st.GetMemoryMb()),
+					NetRxBytes: st.GetNetRxBytes(),
+					NetTxBytes: st.GetNetTxBytes(),
+					SampledAt:  sampledAt,
+				}
+			}
+		}
+		if len(m) > 0 {
+			sbxStats = m
+		}
+	}
 	r.mu.Lock()
 	r.heartbeat[nodeID] = hb
 	if r.conns[nodeID] == c {
-		c.hb, c.hbAt = hb, r.now()
+		c.hb, c.hbAt = hb, now
 		c.isolation, c.isolationErr = hb.GetIsolation(), hb.GetIsolationError()
 		// A heartbeat whose agent could not list its containers says nothing about them.
 		c.legacy, c.legacySeen = hb.GetLegacyResolvers(), !hb.GetLegacyResolversUnknown()
@@ -927,7 +1032,11 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 		}
 		if c.caps.DBIngress {
 			// An agent that can serve ingress and reports nothing has no listener.
-			c.ingress, c.ingressAt = hb.GetDbIngress(), r.now()
+			c.ingress, c.ingressAt = hb.GetDbIngress(), now
+		}
+		if c.caps.Sandboxes {
+			c.caps.SandboxEgressIsolation = hb.GetSandboxEgressIsolation()
+			c.sandboxStats = sbxStats
 		}
 	}
 	r.mu.Unlock()

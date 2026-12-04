@@ -108,7 +108,7 @@ func runCase(t *testing.T, c specCase) (capture, string) {
 
 func allCases() []specCase {
 	var all []specCase
-	for _, group := range [][]specCase{coreCases, serviceCases, variableCases, dataCases, queueCases, storageCases, githubCases, gitCases, platformCases, transferCases, extensionCases, monitorCases} {
+	for _, group := range [][]specCase{coreCases, serviceCases, variableCases, dataCases, queueCases, storageCases, githubCases, gitCases, platformCases, transferCases, extensionCases, monitorCases, sandboxCases} {
 		all = append(all, group...)
 	}
 	return all
@@ -124,7 +124,7 @@ func TestSpecRequests(t *testing.T) {
 // clash, and is listed by help.
 func TestEverySpecIsCoveredAndListed(t *testing.T) {
 	// The terminal is a WebSocket, exercised by TestTerminalSession rather than a request case.
-	covered := map[string]bool{"service terminal": true}
+	covered := map[string]bool{"service terminal": true, "sandbox terminal": true}
 	for _, c := range allCases() {
 		if c.errContains == "" {
 			covered[c.spec] = true

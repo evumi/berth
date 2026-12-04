@@ -10,10 +10,10 @@ A secret that reaches a model can be carried off by a prompt injection. Berth ke
 
 - Reads such as `variable list` and `org-variable list` return metadata and `last4`, never values.
 - Commands whose answer is a secret are not available over MCP at all, even with `--enable-high-risk` and the `secrets:reveal` scope: `variable reveal`, `org-variable reveal`, `database reveal` and `storage presign`. Run them in a terminal with the CLI.
-- Commands that also hand out a one-time credential do their work, and the credential in the answer is replaced with `<withheld over MCP>`: `api-token create`, `org invite`, `org invite-renew`, `preview share`, `node join-token` and `platform reset-password`.
-- A value you ask the agent to set (`variable set`) passes through the conversation, but is never echoed back, logged, or written to the audit log.
+- Commands that also hand out a one-time credential do their work, and the credential in the answer is replaced with `<withheld over MCP>`: `api-token create`, `org invite`, `org invite-renew`, `preview share`, `sandbox port-expose`, `node join-token` and `platform reset-password`.
+- A value you ask the agent to set (`variable set`, `sandbox create --env`) passes through the conversation, but is never echoed back, logged, or written to the audit log.
 
-Interactive shells (`service terminal`), binary transfers (`storage upload`, `storage download`), `login`, `logout`, `panel` and `self-update` also stay with the CLI.
+Interactive shells (`service terminal`, `sandbox terminal`), binary transfers (`storage upload`, `storage download`), `login`, `logout`, `panel` and `self-update` also stay with the CLI.
 
 ## Read-only {#read-only}
 
@@ -25,7 +25,7 @@ claude mcp add berth-ro -- berth mcp --read-only
 
 ## High risk {#high-risk}
 
-Commands that need a high-risk scope (`secrets:reveal`, `databases:read`, `databases:query`, `terminal`, `platform:admin`) are hidden unless you ask for them, and so are the `node`, `platform` and `update` groups:
+Commands that need a high-risk scope (`secrets:reveal`, `databases:read`, `databases:query`, `sandboxes:write`, `terminal`, `platform:admin`) are hidden unless you ask for them, and so are the `node`, `platform` and `update` groups:
 
 - over stdio, start the server with `berth mcp --enable-high-risk`;
 - over HTTP, connect to `https://berth.example.com/mcp?high_risk=1`.

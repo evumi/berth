@@ -462,3 +462,106 @@ func TestCatalogFor(t *testing.T) {
 		t.Fatalf("third-party TTLs %v", got)
 	}
 }
+
+func TestSandboxScopesThirdPartyPolicy(t *testing.T) {
+	thirdParty := RegisteredPrefix + "mcp-agent"
+
+	readSc, ok := LookupScope(ScopeSandboxesRead)
+	if !ok || !readSc.ReadOnly || readSc.Default || readSc.HighRisk || readSc.StepUp {
+		t.Fatalf("ScopeSandboxesRead metadata = %+v (ok=%v)", readSc, ok)
+	}
+	writeSc, ok := LookupScope(ScopeSandboxesWrite)
+	if !ok || writeSc.ReadOnly || writeSc.Default || !writeSc.HighRisk || !writeSc.StepUp {
+		t.Fatalf("ScopeSandboxesWrite metadata = %+v (ok=%v)", writeSc, ok)
+	}
+
+	// Both sandbox scopes are grantable to third-party MCP clients and the CLI;
+	// terminal and platform:admin stay strictly forbidden for third-party clients.
+	for _, sc := range []string{ScopeSandboxesRead, ScopeSandboxesWrite} {
+		if !GrantableTo(thirdParty, sc) || !GrantableTo(ClientID, sc) {
+			t.Fatalf("%s must be grantable to both CLI and third-party MCP clients", sc)
+		}
+	}
+	if GrantableTo(thirdParty, ScopeTerminal) || GrantableTo(thirdParty, ScopePlatformAdmin) {
+		t.Fatal("terminal and platform:admin must stay forbidden for third-party clients")
+	}
+
+	// Neither sandbox scope is pre-selected by default.
+	defaults := MCPDefaultScopes()
+	if slices.Contains(defaults, ScopeSandboxesRead) || slices.Contains(defaults, ScopeSandboxesWrite) {
+		t.Fatalf("sandbox scopes must not be in MCPDefaultScopes: %v", defaults)
+	}
+
+	// sandboxes:write requires step-up for both CLI and third-party clients; sandboxes:read does not.
+	if !NeedsStepUp(thirdParty, ScopeSandboxesWrite) || !NeedsStepUp(ClientID, ScopeSandboxesWrite) {
+		t.Fatal("sandboxes:write must require step-up")
+	}
+	if NeedsStepUp(thirdParty, ScopeSandboxesRead) || NeedsStepUp(ClientID, ScopeSandboxesRead) {
+		t.Fatal("sandboxes:read must not require step-up")
+	}
+
+	// End-to-end third-party approval: 7d high-risk TTL is rejected, default TTL caps at 24h,
+	// and sandboxes:write expires after 24h while sandboxes:read remains effective.
+	h := newHarness(t, withDCR)
+	ctx := context.Background()
+	redirect := "http://localhost:5556/callback"
+	_, reg, _ := h.postJSON(Path+RegisterPath, map[string]any{"client_name": "Sandbox Agent", "redirect_uris": []string{redirect}})
+	id := reg["client_id"].(string)
+	resource := url.Values{"resource": {h.srv.URL + "/mcp"}}
+
+	loc, verifier := h.startBrowser(id, redirect, url.Values{
+		"resource": {h.srv.URL + "/mcp"},
+		"scope":    {"sandboxes:read sandboxes:write"},
+	})
+	if loc.Path != ConsentPath {
+		t.Fatalf("consent redirect = %v", loc)
+	}
+	reqID := loc.Query().Get("request")
+
+	var in *InputError
+	if _, err := h.svc.Approve(ctx, reqID, Approval{
+		UserID: h.user.ID, OrgIDs: []string{h.orgID},
+		Scopes: []string{ScopeSandboxesWrite, ScopeTerminal}, HighRiskTTL: time.Hour,
+	}); !errors.As(err, &in) || in.Field != "scopes" {
+		t.Fatalf("terminal granted alongside sandboxes:write: %v", err)
+	}
+	if _, err := h.svc.Approve(ctx, reqID, Approval{
+		UserID: h.user.ID, OrgIDs: []string{h.orgID},
+		Scopes: []string{ScopeSandboxesRead, ScopeSandboxesWrite}, HighRiskTTL: 7 * 24 * time.Hour,
+	}); !errors.As(err, &in) || in.Field != "high_risk_ttl" {
+		t.Fatalf("7d TTL allowed for third-party sandboxes:write: %v", err)
+	}
+
+	a, err := h.svc.Approve(ctx, reqID, Approval{
+		UserID: h.user.ID, OrgIDs: []string{h.orgID},
+		Scopes: []string{ScopeSandboxesRead, ScopeSandboxesWrite},
+	})
+	if err != nil {
+		t.Fatalf("approve sandbox scopes: %v", err)
+	}
+	if want := h.clk.now().Add(MaxThirdPartyHighRiskTTL); !a.Grant.HighRiskExpiresAt.Equal(want) {
+		t.Fatalf("HighRiskExpiresAt = %v, want %v (24h cap)", a.Grant.HighRiskExpiresAt, want)
+	}
+
+	code, tok := h.finishBrowser(a, id, redirect, verifier, resource)
+	if code != http.StatusOK {
+		t.Fatalf("token exchange: %d %v", code, tok)
+	}
+	b, err := h.svc.AuthenticateBearer(ctx, tok["access_token"].(string))
+	if err != nil || !slices.Equal(b.Scopes, []string{ScopeSandboxesRead, ScopeSandboxesWrite}) {
+		t.Fatalf("bearer scopes = %+v, %v", b, err)
+	}
+
+	// After 24h, high-risk sandboxes:write drops out while sandboxes:read stays active.
+	h.clk.add(MaxThirdPartyHighRiskTTL)
+	code, tok = h.post(Path+"/token", url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {tok["refresh_token"].(string)}, "client_id": {id},
+	})
+	if code != http.StatusOK {
+		t.Fatalf("refresh after 24h: %d %v", code, tok)
+	}
+	b, err = h.svc.AuthenticateBearer(ctx, tok["access_token"].(string))
+	if err != nil || !slices.Equal(b.Scopes, []string{ScopeSandboxesRead}) {
+		t.Fatalf("bearer scopes after 24h = %+v, %v", b, err)
+	}
+}

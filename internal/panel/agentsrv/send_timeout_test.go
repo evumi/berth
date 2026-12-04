@@ -21,9 +21,8 @@ func (b blockingStream) Send(*agentpb.PanelMessage) error {
 }
 
 func TestSendTimeoutTearsDownStuckStream(t *testing.T) {
-	old := sendTimeout
-	sendTimeout = 50 * time.Millisecond
-	defer func() { sendTimeout = old }()
+	old := sendTimeoutNanos.Swap(int64(50 * time.Millisecond))
+	defer sendTimeoutNanos.Store(old)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

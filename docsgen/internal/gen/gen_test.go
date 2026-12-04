@@ -469,3 +469,37 @@ func TestEveryCommandPageNamesItsRouteScopeAndTool(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseVersionSubstitution(t *testing.T) {
+	if ValidReleaseTag("vX.Y.Z") || ValidReleaseTag("dev") || ValidReleaseTag("v0.0.0-ci") || ValidReleaseTag("") {
+		t.Fatal("placeholder or dummy CI tag must not be treated as a valid release tag")
+	}
+	if !ValidReleaseTag("v0.3.3") || !ValidReleaseTag("v1.2.3-rc.1") {
+		t.Fatal("real semver tags should be valid")
+	}
+
+	dir := t.TempDir()
+	if err := Build(context.Background(), Options{Out: dir, Version: "v9.8.7"}); err != nil {
+		t.Fatalf("Build with explicit version: %v", err)
+	}
+	var idx struct {
+		Version string `json:"version"`
+	}
+	readJSON(t, dir, "docs/commands.json", &idx)
+	if idx.Version != "v9.8.7" {
+		t.Fatalf("commands.json version = %q, want v9.8.7", idx.Version)
+	}
+	for _, rel := range []string{"docs/cli/install.md", "docs/zh/cli/install.md", "llms-full.txt"} {
+		data, err := os.ReadFile(filepath.Join(dir, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(data)
+		if strings.Contains(s, "vX.Y.Z") || strings.Contains(s, "releases.evumi.dev/berth/<tag>/") {
+			t.Errorf("%s still contains release placeholder", rel)
+		}
+		if !strings.Contains(s, "berth self-update --version v9.8.7") || !strings.Contains(s, "https://releases.evumi.dev/berth/v9.8.7/") {
+			t.Errorf("%s did not receive substituted v9.8.7 release version", rel)
+		}
+	}
+}

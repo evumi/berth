@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -39,15 +40,20 @@ const (
 	CookieSecure = "__Host-berth_gate"
 	CookiePlain  = "berth_gate"
 
-	gateBase   = "berth_gate"
-	shareBase  = "berth_share"
-	bindBase   = "berth_bind"
-	stateBase  = "berth_gate_state_"
-	retryBase  = "berth_gate_retry"
-	hostPrefix = "__Host-"
+	gateBase    = "berth_gate"
+	shareBase   = "berth_share"
+	sandboxBase = "berth_sandbox"
+	bindBase    = "berth_bind"
+	stateBase   = "berth_gate_state_"
+	retryBase   = "berth_gate_retry"
+	hostPrefix  = "__Host-"
 
 	// ShareParam carries a share token in a URL.
 	ShareParam = "_berth_share"
+	// SandboxTokenParam carries a sandbox preview access token in a URL (stripped via cookie redirect for browsers).
+	SandboxTokenParam = "_berth_sandbox_token"
+	// SandboxTokenHeader carries a sandbox preview access token for programmatic callers.
+	SandboxTokenHeader = "X-Berth-Sandbox-Token"
 	// UserHeader names the gated visitor (email) for projects that opt in.
 	UserHeader = "X-Berth-User"
 	// RequestIDHeader carries the edge's request id to the app; the app echoes nothing back.
@@ -79,7 +85,8 @@ const (
 )
 
 type visitor struct {
-	claims *gatetoken.Claims
+	claims    *gatetoken.Claims
+	stripAuth bool // true when Authorization: Bearer carried the sandbox preview token
 }
 
 func cookieName(base string, secure bool) string {
@@ -197,24 +204,46 @@ func deploymentOf(e *hostEntry) string {
 func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *table, e *hostEntry, host string, secure bool, rid string) (*visitor, bool) {
 	now := s.cfg.Now()
 	rest, shareTok, hasShare := cutParam(r.URL.RawQuery, ShareParam)
-	stripShare := func() {
-		// Keep the token out of the address bar, history and Referer from here on.
+	rest, sbxTok, hasSbxParam := cutParam(rest, SandboxTokenParam)
+	stripTokenParams := func() {
+		// Keep tokens out of the address bar, history, caches and Referer from here on.
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		u := *r.URL
 		u.RawQuery = rest
 		http.Redirect(w, r, relative(&u), http.StatusFound)
 	}
 	if c := s.member(r, t, e, host, secure, now); c != nil {
-		if hasShare && wantsHTML(r) {
-			stripShare()
+		if (hasShare || hasSbxParam) && wantsHTML(r) {
+			stripTokenParams()
 			return nil, false
 		}
 		return &visitor{claims: c}, true
+	}
+	if e.cfg.GetSandboxTokenHash() != "" {
+		if tok := strings.TrimSpace(r.Header.Get(SandboxTokenHeader)); matchSandboxToken(e, tok) {
+			return &visitor{}, true
+		}
+		if tok := bearerToken(r.Header.Get("Authorization")); matchSandboxToken(e, tok) {
+			return &visitor{stripAuth: true}, true
+		}
+		if matchSandboxToken(e, sbxTok) {
+			if wantsHTML(r) {
+				setCookie(w, sandboxBase, sbxTok, int((24 * time.Hour).Seconds()), secure)
+				stripTokenParams()
+				return nil, false
+			}
+			return &visitor{}, true
+		}
+		if tok := cookie(r, sandboxBase, secure); matchSandboxToken(e, tok) {
+			return &visitor{}, true
+		}
 	}
 	if shareTok != "" {
 		if c, err := s.verify(t, e, host, shareTok, now); err == nil && c.Type == gatetoken.TypeShare {
 			if wantsHTML(r) {
 				setCookie(w, shareBase, shareTok, cookieTTL(c, now), secure)
-				stripShare()
+				stripTokenParams()
 				return nil, false
 			}
 			return &visitor{claims: c}, true
@@ -227,13 +256,31 @@ func (s *Server) gate(w http.ResponseWriter, r *http.Request, t *table, e *hostE
 	}
 	if wantsHTML(r) && t.panelURL != "" {
 		u := *r.URL
-		u.RawQuery = rest // an invalid or revoked share token never travels on to the panel
+		u.RawQuery = rest // an invalid or revoked share/sandbox token never travels on to the panel
 		s.startLogin(w, r, t, host, relative(&u), secure, now)
 		return nil, false
 	}
 	w.Header().Set("WWW-Authenticate", `Berth realm="preview"`)
 	errorpage.Write(w, r, errorpage.Page{Kind: errorpage.PreviewProtected, RequestID: rid})
 	return nil, false
+}
+
+func matchSandboxToken(e *hostEntry, presented string) bool {
+	want := strings.ToLower(strings.TrimSpace(e.cfg.GetSandboxTokenHash()))
+	if want == "" || presented == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(presented))
+	got := hex.EncodeToString(sum[:])
+	return len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+func bearerToken(authz string) string {
+	scheme, rest, ok := strings.Cut(strings.TrimSpace(authz), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return ""
+	}
+	return strings.TrimSpace(rest)
 }
 
 // member verifies the gate cookie: a gate token for this host bound to this browser. (A share
@@ -266,6 +313,9 @@ func (s *Server) hasValidGateOrShareCookie(r *http.Request, t *table, e *hostEnt
 		if c, err := s.verify(t, e, host, tok, now); err == nil && c.Type == gatetoken.TypeShare {
 			return true
 		}
+	}
+	if tok := cookie(r, sandboxBase, secure); matchSandboxToken(e, tok) {
+		return true
 	}
 	return false
 }
@@ -428,7 +478,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request, secure bool) {
 			scopes = []bool{true, false} // plain leftovers from http go too
 		}
 		for _, sec := range scopes {
-			for _, b := range []string{gateBase, shareBase, bindBase} {
+			for _, b := range []string{gateBase, shareBase, sandboxBase, bindBase} {
 				if _, err := r.Cookie(cookieName(b, sec)); err == nil {
 					clearCookie(w, b, sec)
 				}
@@ -603,9 +653,13 @@ func (s *Server) reverseProxy(r *http.Request, e *hostEntry, v *visitor, rid str
 			forwarded(pr.In, out)
 			stripGateCookies(out)
 			// From the inbound query: ReverseProxy drops pairs with ';' from the outbound one,
-			// and the app gets its query unchanged except for the share token.
-			out.URL.RawQuery, _, _ = cutParam(pr.In.URL.RawQuery, ShareParam)
-			if v != nil && v.claims.Type == gatetoken.TypeGate && e.cfg.GetForwardUser() && v.claims.Email != "" {
+			// and the app gets its query unchanged except for Berth's gate and sandbox tokens.
+			out.URL.RawQuery = cutTokenParams(pr.In.URL.RawQuery)
+			if v != nil && v.stripAuth {
+				out.Header.Del("Authorization")
+			}
+			stripSandboxAuthHeader(out.Header, e)
+			if v != nil && v.claims != nil && v.claims.Type == gatetoken.TypeGate && e.cfg.GetForwardUser() && v.claims.Email != "" {
 				out.Header.Set(UserHeader, v.claims.Email)
 			}
 			if inject {
@@ -811,6 +865,45 @@ func (b *identityTrailerBody) Close() error {
 	return err
 }
 
+// cutTokenParams strips both Berth share and sandbox preview query parameters
+// without disturbing any other query parameters.
+func cutTokenParams(raw string) string {
+	q, _, _ := cutParam(raw, ShareParam)
+	q, _, _ = cutParam(q, SandboxTokenParam)
+	return q
+}
+
+// stripSandboxTokenHeader drops X-Berth-Sandbox-Token (and '_' spellings) from h.
+func stripSandboxTokenHeader(h http.Header) {
+	for k := range h {
+		if strings.ReplaceAll(strings.ToLower(k), "_", "-") == "x-berth-sandbox-token" {
+			delete(h, k)
+		}
+	}
+}
+
+// stripSandboxAuthHeader removes Authorization when it carries the host's sandbox
+// preview token (or a bsx_-prefixed token on a sandbox-token-gated host), regardless
+// of whether another auth mechanism (gate cookie, X-Berth-Sandbox-Token, etc.) was
+// evaluated earlier. Non-sandbox app Authorization headers are preserved.
+func stripSandboxAuthHeader(h http.Header, e *hostEntry) {
+	if e == nil || e.cfg.GetSandboxTokenHash() == "" {
+		return
+	}
+	for k, vals := range h {
+		if !strings.EqualFold(k, "Authorization") {
+			continue
+		}
+		for _, val := range vals {
+			tok := bearerToken(val)
+			if tok != "" && (matchSandboxToken(e, tok) || strings.HasPrefix(tok, "bsx_")) {
+				delete(h, k)
+				break
+			}
+		}
+	}
+}
+
 // stripBerthHeaders drops client-sent headers that name Berth's: X-Berth-* in any case, and
 // spellings with '_' for '-' (CGI, WSGI and Rack servers map both to HTTP_X_BERTH_*).
 func stripBerthHeaders(h http.Header) {
@@ -893,7 +986,7 @@ func forwarded(in, out *http.Request) {
 func isBerthCookie(name string) bool {
 	n := strings.TrimPrefix(name, hostPrefix)
 	switch n {
-	case gateBase, shareBase, bindBase, retryBase, "berth_gate_state":
+	case gateBase, shareBase, sandboxBase, bindBase, retryBase, "berth_gate_state":
 		return true
 	}
 	return strings.HasPrefix(n, stateBase)

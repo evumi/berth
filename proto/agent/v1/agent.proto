@@ -103,6 +103,8 @@ message AgentMessage {
     bytes waf_events_json = 7;
     // Batched, gzip-compressed RED histograms and sampled trace summaries/spans from berth-otel.
     OtelTelemetryBatch otel_batch = 8;
+    // Streaming non-TTY stdout/stderr/exit output from an isolated sandbox exec.
+    SandboxExecOutput sandbox_exec_output = 9;
   }
 }
 
@@ -298,6 +300,12 @@ message Hello {
   // Version reported by the local berth-builder helper binary when berth-agent runs builds
   // out of process (empty when missing or on pre-split monolithic agents).
   string builder_version = 450;
+  // Isolated sandboxes (docs/proposals/sandboxes.md).
+  bool sandboxes = 460;
+  // True when BERTH-SBX-FWD/IN firewall chains are programmed for bsx-egress.
+  bool sandbox_egress_isolation = 461;
+  // Sandbox containers currently present on this node (label berth.sandbox), for reconciliation.
+  repeated RunningSandbox sandboxes_running = 462;
 }
 
 message RunningJob {
@@ -456,6 +464,10 @@ message Heartbeat {
   // The object storage gateway's counters per environment (docs/ARCHITECTURE.md "Object storage
   // gateway"); unset: no environment lists storage members here, or an older agent.
   S3GatewayStatus s3_gateway = 380;
+  // Sandbox firewall state, live count, and per-sandbox CPU/RAM telemetry (only when active > 0).
+  bool sandbox_egress_isolation = 390;
+  int32 active_sandboxes = 391;
+  repeated SandboxStats sandbox_stats = 392;
 }
 
 // S3GatewayStatus is the object storage gateway's state as of one heartbeat. Counters count from
@@ -562,6 +574,11 @@ message CommandResult {
     StageStaticBundleResult stage_static_bundle = 75;
     PruneStaticBundlesResult prune_static_bundles = 76;
     PublicTCPProxyStatus public_tcp_proxy = 80;
+    CreateSandboxResult create_sandbox = 81;
+    SandboxFileResult sandbox_file = 82;
+    SandboxExposePortResult sandbox_expose_port = 83;
+    SandboxSnapshotResult sandbox_snapshot = 84;
+    SandboxUsageResult sandbox_usage = 85;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -849,6 +866,16 @@ message PanelMessage {
     PruneStaticBundles prune_static_bundles = 76;
     // The node's full set of forwarded public TCP listeners (Hello.public_tcp_forwarder).
     ApplyPublicTCPProxy public_tcp_proxy = 80;
+    // Isolated sandboxes (docs/proposals/sandboxes.md).
+    CreateSandbox create_sandbox = 81;
+    DestroySandbox destroy_sandbox = 82;
+    SandboxExecStart sandbox_exec_start = 83;
+    SandboxExecCancel sandbox_exec_cancel = 84;
+    SandboxFileOp sandbox_file_op = 85;
+    SandboxExposePort sandbox_expose_port = 86;
+    SandboxSnapshotOp sandbox_snapshot_op = 87;
+    SandboxPoolSync sandbox_pool_sync = 88;
+    SandboxUsage sandbox_usage = 89;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1158,17 +1185,19 @@ message UpdateAgent {
   string builder_url = 5;
 }
 
-// ExecStart opens an interactive TTY exec session in a managed container. request_id becomes the
-// session's stream_id. argv is executed as is (never through a shell string); empty argv means
-// the first of /bin/sh, /bin/bash, /bin/ash, busybox sh that exists in the container. The agent
-// refuses containers without berth.instance and containers whose berth.instance differs from
-// instance_id.
+// ExecStart opens an interactive TTY exec session in a managed container (either a service
+// instance identified by instance_id, or an isolated sandbox identified by sandbox_id + org_id).
+// request_id becomes the session's stream_id. argv is executed as is (never through a shell
+// string); empty argv means the first of /bin/sh, /bin/bash, /bin/ash, busybox sh that exists
+// in the container. The agent refuses unmanaged, system, no-exec, or foreign containers.
 message ExecStart {
   string instance_id = 1;
   string container_id = 2;
   repeated string argv = 3;
   int32 cols = 4;
   int32 rows = 5;
+  string sandbox_id = 6;
+  string org_id = 7;
 }
 
 message ExecInput {
@@ -1601,6 +1630,10 @@ message EdgeHost {
   // A zero-container static site hosted directly by the edge proxy from a staged .site bundle.
   // Gate, toolbar, WAF, scripts, geo and analytics remain active. Only sent to agents with Hello.static_edge.
   EdgeStatic static = 230;
+  // SHA-256 hex digest of an optional per-port sandbox preview access token (P1a). When non-empty
+  // on a protected host, the edge also admits visitors presenting a matching token via
+  // X-Berth-Sandbox-Token, Authorization: Bearer, _berth_sandbox_token, or the berth_sandbox cookie.
+  string sandbox_token_hash = 240;
 }
 
 message EdgeStatic {
@@ -2500,4 +2533,182 @@ message PitrRestoreFinish {
   string container_id = 2;
   map<string, string> db_env = 3;  // PGUSER, PGPASSWORD (the new one)
   string data_subdir = 4;
+}
+
+// ---------- Isolated sandboxes (docs/proposals/sandboxes.md) ----------
+
+message RunningSandboxPreview {
+  int32 container_port = 1;
+  int32 host_port = 2;
+  string backend_addr = 3;
+}
+
+message RunningSandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string container_id = 3;
+  string state = 4;        // running | exited | created | ...
+  int64 deadline_unix = 5; // hard deadline stored in container label berth.sandbox.deadline
+  // Live preview port forwarders currently listening on this agent for this sandbox.
+  // Empty after an agent restart until re-exposed, so ReconcileHello prunes stale routes.
+  repeated RunningSandboxPreview previews = 6;
+}
+
+message CreateSandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string image = 3;
+  RegistryAuth registry_auth = 4;
+  int32 cpu_milli = 5;
+  int32 memory_mb = 6;
+  int32 disk_mb = 7;
+  int32 pids_limit = 8;
+  // "isolated" (network=none), "internet" (bsx-egress), or "allowlist" (egress domain proxy).
+  string network_mode = 9;
+  repeated string egress_allowlist = 10;
+  bool use_runsc = 11;
+  bool readonly_rootfs = 12;
+  map<string, string> env = 13;
+  // Additional values to redact from stdout/stderr alongside secret env values.
+  repeated string redact = 14;
+  int64 hard_deadline_unix = 15;
+  // Optional P1b workspace snapshot to restore into /home/user before returning running.
+  S3Target snapshot_s3 = 16;
+  string snapshot_key = 17;
+  BackupEncryption snapshot_encryption = 18;
+  repeated BackupEncryption snapshot_decryption_keys = 19;
+  // Template key when created from a built-in template (for P1b warm pool claim).
+  string template = 20;
+}
+
+message CreateSandboxResult {
+  string container_id = 1;
+}
+
+message DestroySandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+}
+
+message SandboxExecStart {
+  string sandbox_id = 1;
+  string org_id = 2;
+  // Either argv (preferred, zero shell) or cmd (run inside container via /bin/sh -c -- <cmd>).
+  repeated string argv = 3;
+  string cmd = 4;
+  string cwd = 5;
+  map<string, string> env = 6;
+  bytes stdin = 7;
+  int32 timeout_ms = 8;
+  int32 max_output_bytes = 9;
+}
+
+message SandboxExecCancel {
+  string stream_id = 1;
+}
+
+message SandboxExecOutput {
+  string stream_id = 1;
+  string stream = 2; // "stdout" | "stderr"
+  bytes data = 3;    // redacted, at most 64 KiB
+  bool eof = 4;
+  int32 exit_code = 5;
+  bool timed_out = 6;
+  bool truncated = 7;
+  string error_code = 8;
+  string error_message = 9;
+}
+
+message SandboxFileOp {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string op = 3;   // read | write | list | delete
+  string path = 4;
+  bytes data = 5;  // write only, at most 4 MiB
+  int32 mode = 6;  // write only, optional POSIX mode (e.g. 0644)
+  int32 depth = 7; // list only, 1..4
+}
+
+message SandboxFileEntry {
+  string name = 1;
+  string path = 2;
+  bool is_dir = 3;
+  int64 size = 4;
+  string mode = 5;
+  int64 mod_time_unix = 6;
+}
+
+message SandboxFileResult {
+  bytes data = 1;
+  repeated SandboxFileEntry entries = 2;
+  int64 size = 3;
+  bool truncated = 4;
+}
+
+// P1a: expose or unexpose a temporary HTTP preview port on a running sandbox.
+message SandboxExposePort {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string op = 3;            // expose | unexpose
+  int32 container_port = 4;
+}
+
+message SandboxExposePortResult {
+  int32 host_port = 1;
+  string backend_addr = 2; // node backend_ip:host_port
+}
+
+// P1b: pack /home/user from a running sandbox as UID 1000:1000 and upload encrypted tar.gz to S3.
+message SandboxSnapshotOp {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string snapshot_id = 3;
+  S3Target target = 4;
+  string object_key = 5;
+  BackupEncryption encryption = 6;
+  int64 max_bytes = 7;
+}
+
+message SandboxSnapshotResult {
+  int64 size_bytes = 1;
+  string sha256 = 2;
+}
+
+// P1b: sync background template image pre-pull list and opt-in warm empty container counts (default 0).
+message SandboxPoolSync {
+  repeated string prepull_images = 1;
+  map<string, int32> warm_pool = 2; // image -> desired idle warm container count (0 = disabled)
+  bool use_runsc = 3;
+}
+
+// Ephemeral container telemetry for one running sandbox (reported on Heartbeat only when active > 0).
+message SandboxStats {
+  string sandbox_id = 1;
+  int32 cpu_milli = 2;
+  int32 memory_mb = 3;
+  int64 net_rx_bytes = 4;
+  int64 net_tx_bytes = 5;
+}
+
+// On-demand CPU/RAM and workspace/tmpfs mount usage inspection for one running sandbox.
+message SandboxUsage {
+  string sandbox_id = 1;
+  string org_id = 2;
+}
+
+message SandboxMountUsage {
+  string path = 1;
+  string label = 2;
+  string fstype = 3;
+  bool read_only = 4;
+  int64 used_bytes = 5;  // -1 when unavailable
+  int64 limit_bytes = 6; // 0 when unbounded or read-only image
+}
+
+message SandboxUsageResult {
+  int32 cpu_milli = 1;
+  int32 memory_mb = 2;
+  int64 net_rx_bytes = 3;
+  int64 net_tx_bytes = 4;
+  repeated SandboxMountUsage mounts = 5;
 }

@@ -230,6 +230,8 @@ type Deps struct {
 	// SSO is the Google/OIDC sign-in configuration and flow (sso.go). Nil: built from Store
 	// and Secrets like Mail.
 	SSO *sso.Service
+	// Sandboxes manages ephemeral isolated sandbox containers (sandboxes.go). Nil: 503.
+	Sandboxes SandboxesManager
 }
 
 type server struct {
@@ -298,6 +300,14 @@ type server struct {
 	// importTx counts imports holding their write transaction; tests assert no network I/O
 	// happens while it is non-zero (portable.go).
 	importTx atomic.Int32
+	// sandboxCreates, sandboxExecs, and sandboxFiles throttle sandbox operations per (org, user).
+	sandboxCreates revealLimiter
+	sandboxExecs   revealLimiter
+	sandboxFiles   revealLimiter
+	// sandboxWS enforces per-user/org/node concurrent WebSocket exec connection caps;
+	// sandboxWSCfg holds revocation/ping/idle timings (overridable in tests).
+	sandboxWS    sandboxWSCounter
+	sandboxWSCfg atomic.Pointer[sandboxWSConfig]
 }
 
 // terminalConfig holds the terminal timings tests change while the server runs.
@@ -397,6 +407,14 @@ func newServer(d Deps) *server {
 	s.totpAttempts = revealLimiter{limit: totpAttemptLimit, window: totpAttemptWindow}
 	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
 	s.codeSends = revealLimiter{limit: 1, window: loginCodeResend}
+	s.sandboxCreates = revealLimiter{limit: sandboxCreatesPerMinute, window: time.Minute}
+	s.sandboxExecs = revealLimiter{limit: sandboxExecsPerMinute, window: time.Minute}
+	s.sandboxFiles = revealLimiter{limit: sandboxFilesPerMinute, window: time.Minute}
+	s.sandboxWSCfg.Store(&sandboxWSConfig{
+		check: sandboxWSCheckInterval,
+		ping:  sandboxWSPingInterval,
+		idle:  sandboxWSIdleTimeout,
+	})
 	s.termCfg.Store(&terminalConfig{check: terminalPing, rate: terminalInputRate, burst: terminalInputBurst})
 	if d.TrustedProxies != nil {
 		s.limiter.SetTrustedProxies(d.TrustedProxies)
@@ -623,6 +641,8 @@ func (s *server) routes() http.Handler {
 				r.Get("/", s.getPlatformPublicPorts)
 				r.Put("/", s.putPlatformPublicPorts)
 			})
+			r.With(s.requireAdmin).Get("/platform/sandboxes/settings", s.getSandboxPlatformSettings)
+			r.With(s.requireAdmin).Put("/platform/sandboxes/settings", s.putSandboxPlatformSettings)
 
 			r.Route("/orgs/{org}", func(r chi.Router) {
 				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }), s.loadOrgAccess, s.requireProjectScope)
@@ -865,6 +885,7 @@ func (s *server) routes() http.Handler {
 				s.apiTokenRoutes(r)
 				s.machineTokenRoutes(r)
 				s.deployHookRoutes(r)
+				s.sandboxRoutes(r, orgWide, orgEng)
 			})
 		})
 	})

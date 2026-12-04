@@ -1,6 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from './api'
-import { TERMINAL_STATUSES, type ProjectCapabilities, type ServiceEnvStatus, type ServiceWithStatus } from './types'
+import { TERMINAL_STATUSES, type ProjectCapabilities, type Sandbox, type SandboxStatus, type ServiceEnvStatus, type ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
 import { metricPlaceholder } from './metrics'
@@ -114,6 +114,15 @@ export const qk = {
   orgStaticStorage: (org: string) => ['org', org, 'static-storage'] as const,
   panelDomain: ['platform', 'panel-domain'] as const,
   platformPublicPorts: ['platform', 'public-ports'] as const,
+  platformSandboxSettings: ['platform', 'sandbox-settings'] as const,
+  sandboxes: (org: string) => ['org', org, 'sandboxes'] as const,
+  sandboxesLists: (org: string) => ['org', org, 'sandboxes', 'list'] as const,
+  sandboxesList: (org: string, status = '') => ['org', org, 'sandboxes', 'list', status] as const,
+  sandbox: (org: string, sandbox: string) => ['org', org, 'sandboxes', 'item', sandbox] as const,
+  sandboxStats: (org: string, sandbox: string) => ['org', org, 'sandboxes', 'item', sandbox, 'stats'] as const,
+  sandboxTemplates: (org: string) => ['org', org, 'sandboxes', 'templates'] as const,
+  sandboxFiles: (org: string, sandbox: string, path: string) => ['org', org, 'sandboxes', 'item', sandbox, 'files', path] as const,
+  sandboxSnapshots: (org: string) => ['org', org, 'sandboxes', 'snapshots'] as const,
   publicPorts: (org: string, s: string) => ['org', org, 'service', s, 'public-ports'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
@@ -360,6 +369,41 @@ export const q = {
       },
     }),
   platformPublicPorts: () => queryOptions({ queryKey: qk.platformPublicPorts, queryFn: api.platformPublicPorts, retry: false }),
+  platformSandboxSettings: () =>
+    queryOptions({ queryKey: qk.platformSandboxSettings, queryFn: api.platformSandboxSettings, retry: false }),
+  sandboxTemplates: (org: string) =>
+    queryOptions({ queryKey: qk.sandboxTemplates(org), queryFn: () => api.sandboxTemplates(org), staleTime: 5 * 60_000 }),
+  sandboxes: (org: string, status: SandboxStatus | '' = '') =>
+    queryOptions({
+      queryKey: qk.sandboxesList(org, status),
+      queryFn: () => api.sandboxes(org, { status }),
+      refetchInterval: (query) => (query.state.data?.items.some(sandboxActive) ? 5_000 : 15_000),
+    }),
+  sandbox: (org: string, sandbox: string) =>
+    queryOptions({
+      queryKey: qk.sandbox(org, sandbox),
+      queryFn: () => api.sandbox(org, sandbox),
+      refetchInterval: (query) => (query.state.data && sandboxActive(query.state.data) ? 5_000 : false),
+    }),
+  sandboxStats: (org: string, sandbox: string, running: boolean) =>
+    queryOptions({
+      queryKey: qk.sandboxStats(org, sandbox),
+      queryFn: () => api.sandboxStats(org, sandbox),
+      refetchInterval: running ? 10_000 : false,
+      retry: false,
+    }),
+  sandboxFiles: (org: string, sandbox: string, path: string) =>
+    queryOptions({
+      queryKey: qk.sandboxFiles(org, sandbox, path),
+      queryFn: () => api.listSandboxFiles(org, sandbox, path, 1),
+      retry: false,
+    }),
+  sandboxSnapshots: (org: string) =>
+    queryOptions({
+      queryKey: qk.sandboxSnapshots(org),
+      queryFn: () => api.sandboxSnapshots(org),
+      retry: false,
+    }),
   publicPorts: (org: string, s: string) => queryOptions({ queryKey: qk.publicPorts(org, s), queryFn: () => api.publicPorts(org, s), refetchInterval: 15_000 }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   databaseCatalog: () => queryOptions({ queryKey: qk.databaseCatalog, queryFn: () => api.databaseCatalog(), staleTime: 10 * 60_000 }),
@@ -451,4 +495,9 @@ export function serviceStatusFor(svc: ServiceWithStatus, envId: string): Service
 export function valkeyBusy(c: ProjectCapabilities | undefined): boolean {
   const st = c?.valkey?.status
   return st === 'provisioning' || st === 'deleting'
+}
+
+/** Whether a sandbox is still active or transitioning and worth polling. */
+export function sandboxActive(s: Pick<Sandbox, 'status'>): boolean {
+  return s.status === 'creating' || s.status === 'running' || s.status === 'stopping'
 }

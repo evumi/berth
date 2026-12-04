@@ -51,6 +51,7 @@ type Scheduler struct {
 	usage Usage
 	// exclude hides nodes being removed.
 	exclude          func(nodeID string) bool
+	sandboxCaps      SandboxCaps
 	reservationMu    sync.Mutex
 	reservationStore store.Store
 	holds            map[*cpuHold]bool

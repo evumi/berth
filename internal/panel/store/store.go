@@ -146,6 +146,7 @@ type SystemStore interface {
 	EdgeLogSystemStore
 	RuntimeLogSystemStore
 	OTelSystemStore
+	SandboxSystemStore
 
 	// GitHub App installations by GitHub's installation id (webhooks arrive without an org).
 	InstallationByGitHubID(ctx context.Context, installationID int64) (*core.GitHubInstallation, error)
@@ -346,6 +347,9 @@ type OrgUpdate struct {
 	MaxPreviews        *int
 	MaxStaticMB        *int
 	MaxPublicPorts     *int
+	MaxSandboxes       *int
+	MaxSandboxCPUMilli *int
+	MaxSandboxMemoryMB *int
 	TerminalForMembers *bool
 }
 
@@ -610,6 +614,7 @@ type OrgStore interface {
 	CapabilityStore
 	ObjectStorageStore
 	StaticStore
+	SandboxStore
 	// Queue definitions and environment platform secrets (queues.go).
 	QueueStore
 	// Project API tokens (apitokens.go).

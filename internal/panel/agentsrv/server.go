@@ -493,7 +493,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),
 			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport(), DBIngress: hello.GetDbIngress(),
 			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), RegionalCells: hello.GetRegionalCells(),
-			PublicUDP: hello.GetPublicUdp(), PublicTCPForwarder: hello.GetPublicTcpForwarder(), PublicTCPProxyProtocol: hello.GetPublicTcpProxyProtocol()},
+			PublicUDP: hello.GetPublicUdp(), PublicTCPForwarder: hello.GetPublicTcpForwarder(), PublicTCPProxyProtocol: hello.GetPublicTcpProxyProtocol(),
+			Sandboxes: hello.GetSandboxes(), SandboxEgressIsolation: hello.GetSandboxEgressIsolation(), Runsc: hello.GetRunsc()},
 		dataplane: hello.GetDataplane(),
 		otelSem:   make(chan struct{}, 4)}
 	s.reg.register(c)
@@ -831,6 +832,8 @@ func (s *Server) handle(ctx context.Context, c *conn, m *agentpb.AgentMessage, h
 		s.reg.deliverLog(nodeID, x.Log)
 	case *agentpb.AgentMessage_ExecOutput:
 		s.reg.deliverExec(nodeID, x.ExecOutput)
+	case *agentpb.AgentMessage_SandboxExecOutput:
+		s.reg.deliverSandboxExec(nodeID, x.SandboxExecOutput)
 	case *agentpb.AgentMessage_Heartbeat:
 		s.reg.recordHeartbeat(c, x.Heartbeat)
 		s.recordMesh(ctx, nodeID, x.Heartbeat, hooks, ms)

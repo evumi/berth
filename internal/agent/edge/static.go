@@ -461,8 +461,8 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request, t *table, e
 		case http.StatusMovedPermanently, http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect:
 			loc := target
 			if r.URL.RawQuery != "" && !strings.Contains(loc, "?") {
-				// Strip _berth_share so preview share tokens never leak in Location headers.
-				if query, _, _ := cutParam(r.URL.RawQuery, ShareParam); query != "" {
+				// Strip _berth_share and _berth_sandbox_token so preview tokens never leak in Location headers.
+				if query := cutTokenParams(r.URL.RawQuery); query != "" {
 					loc += "?" + query
 				}
 			}

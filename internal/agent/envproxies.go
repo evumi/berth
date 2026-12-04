@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
+	"github.com/evumi/berth/internal/agent/engine"
 )
 
 // NotRootIsolation is the reason reported when the agent cannot program iptables.
@@ -92,6 +94,17 @@ func newEnvProxies(ctx context.Context, cfg Config, otelGRPCPort int) (*eastwest
 	}
 	forwarderOff.Store(&why)
 	m := eastwest.New(ecfg)
+	// C3: seed all surviving allowlist sandboxes' IPv4 and IPv6 addresses BEFORE m.Init(ctx)
+	// writes BERTH-SBX-FWD/IN so surviving containers start fail-closed across agent restarts.
+	if allowlistBoxes, lerr := docker.ListAllowlistSandboxes(ctx, cli, kind == engine.Podman); lerr == nil {
+		for _, s := range allowlistBoxes {
+			if len(s.IPs) > 0 {
+				m.SeedSandboxBlockedFwdIPs(s.SandboxID, s.IPs)
+			}
+		}
+	} else {
+		cfg.Logger.Warn("failed to seed allowlist sandbox firewall rules at startup", "err", lerr)
+	}
 	m.Init(ctx)
 	return m, func() {
 		if closeFwd != nil {

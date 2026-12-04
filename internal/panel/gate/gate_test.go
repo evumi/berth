@@ -220,6 +220,105 @@ func TestAuthorize(t *testing.T) {
 	})
 }
 
+func TestAuthorizeSandboxPreview(t *testing.T) {
+	w := newWorld(t)
+	ctx := context.Background()
+	sys := w.db.System()
+	osAlpha := w.db.Org(w.alpha.ID)
+
+	// Add eng (all_projects), eng (selected_projects), viewer, and qa users to alpha.
+	mkUser := func(email string, role core.Role, scope core.AccessScope) *http.Cookie {
+		u := &core.User{Email: email, Name: email, PasswordHash: "x"}
+		must(t, sys.CreateUser(ctx, u))
+		must(t, osAlpha.AddMemberWithScope(ctx, u.ID, role, scope))
+		return w.session(t, u)
+	}
+	ann := w.session(t, w.ann)
+	bob := w.session(t, w.bob) // non-member of alpha
+	engAll := mkUser("eng-all@example.com", core.RoleEng, core.ScopeAllProjects)
+	engSel := mkUser("eng-sel@example.com", core.RoleEng, core.ScopeSelectedProjects)
+	viewer := mkUser("viewer@example.com", core.RoleViewer, core.ScopeAllProjects)
+	qa := mkUser("qa@example.com", core.RoleQA, core.ScopeAllProjects)
+
+	protHost := "abcd1234-5173.alpha.preview.example.com"
+	openHost := "abcd1234-3000.alpha.preview.example.com"
+	sbx := &core.Sandbox{
+		ID:                 "sbx_abcd1234",
+		OrgID:              w.alpha.ID,
+		Image:              "node:22-slim",
+		NodeID:             "nod_1",
+		ContainerID:        "ctr_1",
+		Status:             core.SandboxRunning,
+		IdleTimeoutSeconds: 300,
+		CreatedAt:          testNow,
+		ExpiresAt:          testNow.Add(time.Hour),
+		HardExpiresAt:      testNow.Add(24 * time.Hour),
+		PreviewPorts: []core.SandboxPreviewPort{
+			{ContainerPort: 5173, HostPort: 41001, BackendAddr: "100.64.0.2:41001", Hostname: protHost, Protected: true, TokenHash: "hash1", CreatedAt: testNow},
+			{ContainerPort: 3000, HostPort: 41002, BackendAddr: "100.64.0.2:41002", Hostname: openHost, Protected: false, CreatedAt: testNow},
+		},
+	}
+	must(t, osAlpha.CreateSandbox(ctx, sbx))
+
+	q := func(host, rd string) url.Values { return url.Values{"host": {host}, "rd": {rd}, "state": {state}} }
+
+	// Owner and org-wide eng get a gate token bound to Org=alpha, Env=sbx.ID.
+	for _, tc := range []struct {
+		name string
+		sess *http.Cookie
+	}{
+		{"owner", ann},
+		{"org-wide eng", engAll},
+	} {
+		t.Run(tc.name+" authorized for protected sandbox preview", func(t *testing.T) {
+			rec := w.authorize(t, q(strings.ToUpper(protHost), "/app"), tc.sess)
+			loc, _ := url.Parse(rec.Header().Get("Location"))
+			if rec.Code != 302 || loc.Host != protHost || loc.Path != "/_berth/callback" || loc.Query().Get("rd") != "/app" {
+				t.Fatalf("%s: got %d %s", tc.name, rec.Code, loc)
+			}
+			claims, err := gatetoken.Verify(loc.Query().Get("t"), gatetoken.NewKeys(w.gate.PublicKeys()...), testNow)
+			must(t, err)
+			if claims.Type != gatetoken.TypeGate || claims.Host != protHost || claims.Org != w.alpha.ID || claims.Env != sbx.ID || claims.Nonce != state {
+				t.Fatalf("%s: unexpected claims %+v", tc.name, claims)
+			}
+		})
+	}
+
+	// Non-member, selected_projects eng, viewer, and QA are all refused with 403.
+	for _, tc := range []struct {
+		name string
+		sess *http.Cookie
+	}{
+		{"non-member", bob},
+		{"selected_projects eng", engSel},
+		{"viewer", viewer},
+		{"qa", qa},
+	} {
+		t.Run(tc.name+" refused on protected sandbox preview", func(t *testing.T) {
+			rec := w.authorize(t, q(protHost, "/"), tc.sess)
+			if rec.Code != 403 || strings.Contains(rec.Header().Get("Location"), "callback") {
+				t.Fatalf("%s: got %d loc=%q, want 403", tc.name, rec.Code, rec.Header().Get("Location"))
+			}
+		})
+	}
+
+	// Unprotected sandbox preview redirects authorized user directly without signing a token.
+	t.Run("unprotected sandbox preview redirects directly", func(t *testing.T) {
+		rec := w.authorize(t, q(openHost, "/hello"), engAll)
+		if loc := rec.Header().Get("Location"); rec.Code != 302 || loc != "https://"+openHost+"/hello" {
+			t.Fatalf("got %d %q", rec.Code, loc)
+		}
+	})
+
+	// Stopped sandbox preview returns 404.
+	t.Run("stopped sandbox preview returns 404", func(t *testing.T) {
+		must(t, osAlpha.UpdateSandboxState(ctx, sbx.ID, core.SandboxStopped, "", "stopped", testNow))
+		if rec := w.authorize(t, q(protHost, "/"), ann); rec.Code != 404 {
+			t.Fatalf("stopped sandbox: got %d, want 404", rec.Code)
+		}
+	})
+}
+
 func TestTenantURL(t *testing.T) {
 	cases := []struct {
 		scheme string

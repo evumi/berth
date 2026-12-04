@@ -55,7 +55,17 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
   }
   const { usage: u, limits: effective, capacity, cpu_accounting } = query.data
   const cpuUsed = cpu_accounting === 'requests' ? u.cpu_request_milli : u.cpu_milli
-  const eff = (k: 'max_services' | 'max_memory_mb' | 'max_cpu_milli' | 'max_previews' | 'max_public_ports') => ({ limit: effective[k], isDefault: limits[k] === 0 })
+  const eff = (
+    k:
+      | 'max_services'
+      | 'max_memory_mb'
+      | 'max_cpu_milli'
+      | 'max_previews'
+      | 'max_public_ports'
+      | 'max_sandboxes'
+      | 'max_sandbox_cpu_milli'
+      | 'max_sandbox_memory_mb',
+  ) => ({ limit: effective[k] ?? 0, isDefault: (limits[k] ?? 0) === 0 })
   const staticLimitBytes = (effective.max_static_mb || 1024) * 1024 * 1024
   const n = (x: number) => String(x)
   // Compare with the planning budget: a worker that is briefly disconnected or cordoned is not
@@ -83,6 +93,9 @@ export function QuotaUsage({ org, limits }: { org: string; limits: Org }) {
           fmt={fmtBytes}
           isDefault={!limits.max_static_mb}
         />
+        <Meter label={t.quota.sandboxes} used={u.sandboxes ?? 0} fmt={n} {...eff('max_sandboxes')} />
+        <Meter label={t.quota.sandboxCpu} used={u.sandbox_cpu_milli ?? 0} fmt={resourceCPU} {...eff('max_sandbox_cpu_milli')} />
+        <Meter label={t.quota.sandboxMemory} used={u.sandbox_memory_mb ?? 0} fmt={resourceMemory} {...eff('max_sandbox_memory_mb')} />
       </div>
       <p className="font-desc text-xs text-description">{cpu_accounting === 'requests' ? t.quota.requestsHint : t.quota.footprintHint}</p>
       <p className="font-desc text-xs text-description">{t.quota.cpuTotals(resourceCPU(u.cpu_request_milli), resourceCPU(u.cpu_milli))}</p>

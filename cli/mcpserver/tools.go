@@ -448,8 +448,42 @@ func (s *server) commandArgs(ctx context.Context, cmd catalog.Command, given map
 	return args, nil
 }
 
+const (
+	defaultRequestTimeout  = 60 * time.Second
+	sandboxExecDefaultWait = 90 * time.Second
+	sandboxExecBuffer      = 30 * time.Second
+	sandboxExecMaxWait     = 630 * time.Second
+	sandboxLongOpWait      = 330 * time.Second
+)
+
+func requestTimeout(cmd *catalog.Command, req *catalog.Request) time.Duration {
+	if cmd == nil {
+		return defaultRequestTimeout
+	}
+	switch cmd.Name {
+	case "sandbox exec":
+		if req != nil && len(req.Body) > 0 {
+			var body struct {
+				TimeoutMS int64 `json:"timeout_ms"`
+			}
+			if json.Unmarshal(req.Body, &body) == nil && body.TimeoutMS > 0 {
+				const maxExecMS = int64((sandboxExecMaxWait - sandboxExecBuffer) / time.Millisecond)
+				if body.TimeoutMS >= maxExecMS {
+					return sandboxExecMaxWait
+				}
+				return time.Duration(body.TimeoutMS)*time.Millisecond + sandboxExecBuffer
+			}
+		}
+		return sandboxExecDefaultWait
+	case "sandbox create", "sandbox snapshot-create":
+		return sandboxLongOpWait
+	default:
+		return defaultRequestTimeout
+	}
+}
+
 func (s *server) send(ctx context.Context, cmd *catalog.Command, req *catalog.Request, line string, budget int) (*result, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout(cmd, req))
 	defer cancel()
 	res, err := s.opts.Doer.Do(ctx, req)
 	if err != nil {
@@ -567,6 +601,12 @@ var secretParams = map[string]bool{
 	"access-key": true, "key-secret": true, "api-key": true, "header-value": true, "headers": true,
 }
 
+// omittedParams are body parameters carrying arbitrary payloads (stdin, file content) that may
+// contain secrets or be very large and must never be echoed into the cli field.
+var omittedParams = map[string]bool{
+	"stdin": true, "content": true,
+}
+
 // cliLine is the berth command that makes the same request.
 func cliLine(cmd catalog.Command, args catalog.Args) string {
 	parts := []string{"berth", cmd.Name}
@@ -579,10 +619,14 @@ func cliLine(cmd catalog.Command, args catalog.Args) string {
 		switch {
 		case p.In == catalog.InData:
 			parts = append(parts, "--"+catalog.DataFileFlag, "<file>")
-		case p.In == catalog.InBody && secretParams[p.Name]:
+		case p.In == catalog.InBody && (secretParams[p.Name] || (p.Name == "env" && p.Kind == catalog.KindJSON)):
 			parts = append(parts, flag, "<redacted>")
+		case p.In == catalog.InBody && omittedParams[p.Name]:
+			parts = append(parts, flag, "<omitted>")
 		case p.Kind == catalog.KindBool:
 			parts = append(parts, fmt.Sprintf("%s=%v", flag, v))
+		case p.Kind == catalog.KindJSON:
+			parts = append(parts, flag, shellQuote(jsonFlagValue(v)))
 		default:
 			parts = append(parts, flag, shellQuote(flagValue(v)))
 		}
@@ -590,10 +634,27 @@ func cliLine(cmd catalog.Command, args catalog.Args) string {
 	return strings.Join(parts, " ")
 }
 
+func jsonFlagValue(v any) string {
+	if raw, ok := v.(json.RawMessage); ok {
+		var buf bytes.Buffer
+		if json.Compact(&buf, raw) == nil {
+			return buf.String()
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprint(v)
+	}
+	return string(b)
+}
+
 func flagValue(v any) string {
 	switch t := v.(type) {
 	case string:
 		return t
+	case []string:
+		return strings.Join(t, ",")
 	case []any:
 		items := make([]string, len(t))
 		for i, e := range t {

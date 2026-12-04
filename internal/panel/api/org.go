@@ -40,14 +40,17 @@ func (s *server) getOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 type patchOrgReq struct {
-	Slug           json.RawMessage `json:"slug"` // explicitly reject immutable namespace writes
-	Name           *string         `json:"name"`
-	MaxServices    *int            `json:"max_services"`
-	MaxMemoryMB    *int            `json:"max_memory_mb"`
-	MaxCPUMilli    *int            `json:"max_cpu_milli"`
-	MaxPreviews    *int            `json:"max_previews"`
-	MaxStaticMB    *int            `json:"max_static_mb"`
-	MaxPublicPorts *int            `json:"max_public_ports"`
+	Slug               json.RawMessage `json:"slug"` // explicitly reject immutable namespace writes
+	Name               *string         `json:"name"`
+	MaxServices        *int            `json:"max_services"`
+	MaxMemoryMB        *int            `json:"max_memory_mb"`
+	MaxCPUMilli        *int            `json:"max_cpu_milli"`
+	MaxPreviews        *int            `json:"max_previews"`
+	MaxStaticMB        *int            `json:"max_static_mb"`
+	MaxPublicPorts     *int            `json:"max_public_ports"`
+	MaxSandboxes       *int            `json:"max_sandboxes"`
+	MaxSandboxCPUMilli *int            `json:"max_sandbox_cpu_milli"`
+	MaxSandboxMemoryMB *int            `json:"max_sandbox_memory_mb"`
 	// TerminalForMembers lets members open terminals (owner).
 	TerminalForMembers *bool `json:"terminal_for_members"`
 }
@@ -90,6 +93,9 @@ func (s *server) patchOrg(w http.ResponseWriter, r *http.Request) {
 		{"max_previews", req.MaxPreviews, &u.MaxPreviews, 10000},
 		{"max_static_mb", req.MaxStaticMB, &u.MaxStaticMB, 1 << 20},
 		{"max_public_ports", req.MaxPublicPorts, &u.MaxPublicPorts, 1000},
+		{"max_sandboxes", req.MaxSandboxes, &u.MaxSandboxes, 10000},
+		{"max_sandbox_cpu_milli", req.MaxSandboxCPUMilli, &u.MaxSandboxCPUMilli, 1 << 24},
+		{"max_sandbox_memory_mb", req.MaxSandboxMemoryMB, &u.MaxSandboxMemoryMB, 1 << 24},
 	}
 	for _, q := range quotas {
 		if q.in == nil {
@@ -154,6 +160,9 @@ func orgChanges(old *core.Org, u store.OrgUpdate) map[string]fieldChange {
 		{"max_previews", old.MaxPreviews, u.MaxPreviews},
 		{"max_static_mb", old.MaxStaticMB, u.MaxStaticMB},
 		{"max_public_ports", old.MaxPublicPorts, u.MaxPublicPorts},
+		{"max_sandboxes", old.MaxSandboxes, u.MaxSandboxes},
+		{"max_sandbox_cpu_milli", old.MaxSandboxCPUMilli, u.MaxSandboxCPUMilli},
+		{"max_sandbox_memory_mb", old.MaxSandboxMemoryMB, u.MaxSandboxMemoryMB},
 	} {
 		if f.new != nil && *f.new != f.old {
 			out[f.name] = fieldChange{f.old, *f.new}

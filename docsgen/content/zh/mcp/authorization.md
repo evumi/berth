@@ -18,9 +18,9 @@ summary: /mcp 的 OAuth 流程、同意页、权限范围和授权
 
 能做的事永远是你的角色 ∩ 授权的权限范围 ∩ 授权的组织。其他组织的 ID 是“不存在”，不是“无权限”。
 
-- 默认权限范围覆盖日常工作：项目、服务、部署、日志、变量和预览。
-- 高风险权限范围需要在同意页输入密码，最长一天。通过 `berth login` 时，它们从不默认请求。
-- `terminal` 和 `platform:admin` 从不授予第三方客户端，所以 `node`、`platform`、`update` 命令组和 shell 在远程方式下不可用。
+- 默认权限范围覆盖日常工作：项目、服务、部署、日志、变量和预览（只读查看沙箱需要 `sandboxes:read`）。
+- 高风险权限范围（包括用于创建和运行隔离沙箱的 `sandboxes:write`、`databases:query`、`secrets:reveal` 等）需要在同意页输入密码，最长一天。通过 `berth login` 时，它们从不默认请求。
+- `terminal` 和 `platform:admin` 从不授予第三方客户端，所以 `node`、`platform`、`update` 命令组以及交互式 shell（`service terminal`、`sandbox terminal`）在 MCP 下不可用。AI Agent 使用沙箱请见[隔离沙箱 MCP 指南](/docs/apps/sandboxes#mcp)。
 
 面板开启 `--mcp-scope-challenge` 后，需要授权里没有的权限范围的调用会得到 `403` 和 `error="insufficient_scope"`，客户端可以据此重新申请。否则工具错误会指出缺少的权限范围，并给出能加上它的 `berth login --scopes`。
 

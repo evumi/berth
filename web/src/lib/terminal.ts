@@ -92,6 +92,13 @@ export function terminalUrl(org: string, instance: string, o: { cols: number; ro
   return `${scheme}//${loc.host}${API_BASE}/orgs/${encodeURIComponent(org)}/instances/${encodeURIComponent(instance)}/terminal?${q}`
 }
 
+export function sandboxTerminalUrl(org: string, sandbox: string, o: { cols: number; rows: number; shell?: Shell }, loc: Pick<Location, 'protocol' | 'host'> = location): string {
+  const q = new URLSearchParams({ cols: String(clampCols(o.cols)), rows: String(clampRows(o.rows)) })
+  if (o.shell) q.set('shell', o.shell)
+  const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${scheme}//${loc.host}${API_BASE}/orgs/${encodeURIComponent(org)}/sandboxes/${encodeURIComponent(sandbox)}/terminal?${q}`
+}
+
 /** WebSocket subprotocols carrying the CSRF double-submit token outside the request URL. */
 export function terminalProtocols(csrf: string | undefined = readCookie('berth_csrf')): string[] {
   const protos = ['berth-terminal.v1']
@@ -127,6 +134,14 @@ const enc = new TextEncoder()
 const MAX_FRAME = 16 << 10
 
 export function openTerminal(org: string, instance: string, size: { cols: number; rows: number; shell?: Shell }, h: TerminalHandlers): TerminalSession {
+  return openTerminalUrl(terminalUrl(org, instance, size), h)
+}
+
+export function openSandboxTerminal(org: string, sandbox: string, size: { cols: number; rows: number; shell?: Shell }, h: TerminalHandlers): TerminalSession {
+  return openTerminalUrl(sandboxTerminalUrl(org, sandbox, size), h)
+}
+
+function openTerminalUrl(url: string, h: TerminalHandlers): TerminalSession {
   let ws: WebSocket | null = null
   let closed = false
   let opened = false
@@ -138,7 +153,7 @@ export function openTerminal(org: string, instance: string, size: { cols: number
   }
   void socketCtor().then((Ctor) => {
     if (closed) return
-    const s = new Ctor(terminalUrl(org, instance, size), terminalProtocols())
+    const s = new Ctor(url, terminalProtocols())
     s.binaryType = 'arraybuffer'
     ws = s
     s.onopen = () => {

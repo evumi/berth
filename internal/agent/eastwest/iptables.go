@@ -23,15 +23,55 @@ const (
 	ChainInput   = "BERTH-ISOLATION-INPUT" // jumped to from INPUT (traffic to the host itself)
 	// ChainVIPNAT (nat table, jumped to first from PREROUTING) moves a forwarder route's
 	// service port to the port its listener binds (VIPPortMin..VIPPortMax).
-	ChainVIPNAT = "BERTH-VIP-DNAT"
-	chainFwd    = "BERTH-ISO-FWD"
-	chainIn     = "BERTH-ISO-IN"
+	ChainVIPNAT     = "BERTH-VIP-DNAT"
+	chainFwd        = "BERTH-ISO-FWD"
+	chainIn         = "BERTH-ISO-IN"
+	ChainSandboxFwd = "BERTH-SBX-FWD"
+	ChainSandboxIn  = "BERTH-SBX-IN"
 )
 
 // BridgePrefix names the Linux bridges of networks the agent creates (docker.EnsureNetwork sets
 // com.docker.network.bridge.name), so one wildcard rule covers networks created after the last
 // rewrite too. Bridges of older berth-* networks are listed one by one.
 const BridgePrefix = docker.BridgePrefix
+
+// Sandbox bridge/network constants; isolated sandboxes use dedicated BERTH-SBX-* chains.
+const (
+	SandboxBridgePrefix = docker.SandboxBridgePrefix
+	SandboxNetworkName  = docker.SandboxNetworkName
+	SandboxBridgeName   = docker.SandboxBridgeName
+)
+
+// sandboxDropPrefixes lists all non-public address ranges dropped by BERTH-SBX-FWD on --ctorigdst.
+var sandboxDropPrefixes = []netip.Prefix{
+	// IPv4 non-public / private / CGNAT / link-local / metadata / loopback / reserved / multicast
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("168.63.129.16/32"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	// IPv6 loopback / transition / discard / ULA / link-local / site-local / mesh / AWS IMDSv6 / multicast
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("::ffff:0:0/96"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+	netip.MustParsePrefix("ff00::/8"),
+}
 
 // Default address ranges no container on a Berth bridge may open connections to.
 var (
@@ -97,6 +137,17 @@ type RuleInput struct {
 	// open to its own bridge only, so a container cannot ask another environment's gateway
 	// for that environment's names.
 	DNSGateways []BridgeAddr
+	// SandboxProxyPort and SandboxGateway open TCP on the bsx-egress bridge gateway when
+	// the P1b egress allowlist proxy is active. 0: closed.
+	SandboxProxyPort int
+	SandboxGateway   netip.Addr
+	// SandboxProxies opens per-bridge allowlist proxy listeners (covering both Docker's
+	// bsx-egress and Podman's per-sandbox bsx-<short8> bridges).
+	SandboxProxies []BridgePort
+	// SandboxBlockedFwdIPs are allowlist-mode sandbox container IPs (IPv4 and IPv6) on bsx-+
+	// whose direct forwarded traffic and host DNS are dropped so they can only exit through
+	// the allowlist proxy.
+	SandboxBlockedFwdIPs []netip.Addr
 }
 
 // BridgePort is a TCP port of the host on one bridge's address.
@@ -161,12 +212,13 @@ func Render(in RuleInput, family int) ([]byte, error) {
 		if !ifaceRE.MatchString(b) {
 			return nil, fmt.Errorf("bridge name %q", b)
 		}
-		if strings.HasPrefix(b, BridgePrefix) || seen[b] {
+		if strings.HasPrefix(b, BridgePrefix) || strings.HasPrefix(b, SandboxBridgePrefix) || seen[b] {
 			continue
 		}
 		seen[b] = true
 		bridges = append(bridges, b)
 	}
+	sbxBr := SandboxBridgePrefix + "+"
 	fam := func(p netip.Prefix) bool { return p.Addr().Is4() == is4 }
 	hostPfx := func(a netip.Addr) string {
 		if a.Is4() {
@@ -178,7 +230,7 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	var b bytes.Buffer
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
 	w("*filter")
-	for _, c := range []string{ChainForward, ChainInput, chainFwd, chainIn, ChainExternal, ChainExternalInput} {
+	for _, c := range []string{ChainForward, ChainInput, chainFwd, chainIn, ChainSandboxFwd, ChainSandboxIn, ChainExternal, ChainExternalInput} {
 		w(":%s - [0:0]", c)
 	}
 	// Into a Berth bridge from anywhere else, a new connection must be one Docker DNAT'd (a
@@ -190,12 +242,15 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	for _, br := range bridges {
 		w("-A %s -o %s ! -i %s -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP", ChainForward, br, br)
 	}
+	w("-A %s -o %s ! -i %s -m conntrack --ctstate NEW -m conntrack ! --ctstate DNAT -j DROP", ChainForward, sbxBr, sbxBr)
 	for _, br := range bridges {
 		w("-A %s -i %s -j %s", ChainForward, br, chainFwd)
 	}
+	w("-A %s -i %s -j %s", ChainForward, sbxBr, ChainSandboxFwd)
 	for _, br := range bridges {
 		w("-A %s -i %s -j %s", ChainInput, br, chainIn)
 	}
+	w("-A %s -i %s -j %s", ChainInput, sbxBr, ChainSandboxIn)
 
 	// forwarded
 	w("-A %s -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN", chainFwd)
@@ -331,8 +386,135 @@ func Render(in RuleInput, family int) ([]byte, error) {
 	w("-A %s -p tcp -m multiport --dports %s -j RETURN", chainIn, strings.Join(ports, ","))
 	w("-A %s -j DROP", chainIn)
 
-	// database external ports
-	if err := renderExternal(w, in.External, bridges, is4); err != nil {
+	// sandbox forwarded egress: public unicast + public DNS only; no ICC, no tenant bridges, no private/host/mesh/metadata.
+	// Allowlist sandboxes (SandboxBlockedFwdIPs) and all non-public/mesh/backend/VIP/host drops
+	// precede any port-53 rule so neither allowlist DNS tunneling nor VPC/LAN/mesh DNS probing works.
+	w("-A %s -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN", ChainSandboxFwd)
+	w("-A %s -o %s -j DROP", ChainSandboxFwd, sbxBr)
+	for _, br := range bridges {
+		w("-A %s -o %s -j DROP", ChainSandboxFwd, br)
+	}
+	sbxBlocked := append([]netip.Addr(nil), in.SandboxBlockedFwdIPs...)
+	sort.Slice(sbxBlocked, func(i, j int) bool { return sbxBlocked[i].Less(sbxBlocked[j]) })
+	var blockedFam []netip.Addr
+	var prevSbx netip.Addr
+	for _, ip := range sbxBlocked {
+		ip = ip.Unmap().WithZone("")
+		if !ip.IsValid() || ip.Is4() != is4 || ip.IsLoopback() || ip == prevSbx {
+			continue
+		}
+		prevSbx = ip
+		blockedFam = append(blockedFam, ip)
+		w("-A %s -i %s -s %s -j DROP", ChainSandboxFwd, sbxBr, hostPfx(ip))
+	}
+	seenSbxPfx := map[netip.Prefix]bool{}
+	dropSbxPrefix := func(p netip.Prefix) {
+		if !p.IsValid() || !fam(p) {
+			return
+		}
+		m := p.Masked()
+		if seenSbxPfx[m] {
+			return
+		}
+		seenSbxPfx[m] = true
+		w("-A %s -m conntrack --ctorigdst %s -j DROP", ChainSandboxFwd, m)
+	}
+	for _, p := range sandboxDropPrefixes {
+		dropSbxPrefix(p)
+	}
+	for _, m := range mesh {
+		dropSbxPrefix(m)
+	}
+	for _, r := range backends {
+		dropSbxPrefix(r)
+	}
+	dropSbxPrefix(in.VIPRange)
+	var prevSbxHost netip.Addr
+	for _, h := range hosts {
+		h = h.Unmap().WithZone("")
+		if h.Is4() != is4 || h.IsLoopback() || h.IsLinkLocalUnicast() || h == prevSbxHost {
+			continue
+		}
+		prevSbxHost = h
+		w("-A %s -m conntrack --ctorigdst %s -j DROP", ChainSandboxFwd, hostPfx(h))
+	}
+	for _, p := range hostUDPPorts {
+		w("-A %s -p udp -m conntrack --ctorigdstport %d -j RETURN", ChainSandboxFwd, p)
+	}
+	w("-A %s -p tcp -m conntrack --ctorigdstport 53 -j RETURN", ChainSandboxFwd)
+	w("-A %s -j RETURN", ChainSandboxFwd)
+
+	// sandbox traffic to the host itself: allowlist proxy (when active) + IPv6 ND + non-internal DNS 53 only.
+	w("-A %s -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN", ChainSandboxIn)
+	sbxProxies := append([]BridgePort(nil), in.SandboxProxies...)
+	if in.SandboxProxyPort > 0 && in.SandboxProxyPort < 65536 && in.SandboxGateway.IsValid() {
+		sbxProxies = append(sbxProxies, BridgePort{
+			Bridge: SandboxBridgeName,
+			Addr:   in.SandboxGateway,
+			Port:   in.SandboxProxyPort,
+		})
+	}
+	sortBridgePorts(sbxProxies)
+	for i, sp := range sbxProxies {
+		if i > 0 && sbxProxies[i-1] == sp {
+			continue
+		}
+		if sp.Port <= 0 || sp.Port >= 65536 || !sp.Addr.IsValid() {
+			continue
+		}
+		if !ifaceRE.MatchString(sp.Bridge) || !strings.HasPrefix(sp.Bridge, SandboxBridgePrefix) {
+			return nil, fmt.Errorf("sandbox proxy bridge name %q", sp.Bridge)
+		}
+		gw := sp.Addr.Unmap().WithZone("")
+		if gw.Is4() == is4 && !gw.IsLoopback() && !gw.IsLinkLocalUnicast() {
+			w("-A %s -i %s -d %s -p tcp --dport %d -j ACCEPT", ChainSandboxIn, sp.Bridge, hostPfx(gw), sp.Port)
+		}
+	}
+	if !is4 {
+		w("-A %s -p ipv6-icmp -j RETURN", ChainSandboxIn)
+	}
+	// Block allowlist sandboxes from host DNS (or any other host port besides their allowlist proxy above).
+	for _, ip := range blockedFam {
+		w("-A %s -i %s -s %s -j DROP", ChainSandboxIn, sbxBr, hostPfx(ip))
+	}
+	// Sandboxes must never reach Berth internal vipdns, tenant bridge aardvark-dns, or mesh DNS.
+	if in.VIPRange.IsValid() && fam(in.VIPRange) {
+		w("-A %s -d %s -j DROP", ChainSandboxIn, in.VIPRange.Masked())
+	}
+	var internalDNS []netip.Addr
+	for _, g := range in.DNSGateways {
+		if strings.HasPrefix(g.Bridge, SandboxBridgePrefix) {
+			continue
+		}
+		a := g.Addr.Unmap().WithZone("")
+		if a.IsValid() && a.Is4() == is4 && !a.IsLoopback() && !a.IsLinkLocalUnicast() {
+			internalDNS = append(internalDNS, a)
+		}
+	}
+	sort.Slice(internalDNS, func(i, j int) bool { return internalDNS[i].Less(internalDNS[j]) })
+	var prevDNS netip.Addr
+	for _, a := range internalDNS {
+		if a == prevDNS {
+			continue
+		}
+		prevDNS = a
+		w("-A %s -d %s -j DROP", ChainSandboxIn, hostPfx(a))
+	}
+	for _, m := range mesh {
+		if fam(m) {
+			w("-A %s -d %s -j DROP", ChainSandboxIn, m.Masked())
+		}
+	}
+	for _, p := range hostUDPPorts {
+		w("-A %s -p udp --dport %d -j RETURN", ChainSandboxIn, p)
+	}
+	w("-A %s -p tcp --dport 53 -j RETURN", ChainSandboxIn)
+	w("-A %s -j DROP", ChainSandboxIn)
+
+	// database external ports: include bsx-+ so BERTH-EXTERNAL-INPUT (at INPUT 1) always
+	// returns sandbox traffic to BERTH-ISOLATION-INPUT -> BERTH-SBX-IN instead of ACCEPTing it.
+	extBridges := append(append([]string(nil), bridges...), sbxBr)
+	if err := renderExternal(w, in.External, extBridges, is4); err != nil {
 		return nil, err
 	}
 	w("COMMIT")
@@ -461,8 +643,8 @@ func (i *Isolator) family(ctx context.Context, in RuleInput, fam int) error {
 }
 
 // forwardChains are the chains traversed by forwarded traffic: the two the hook jumps to and
-// the helper BERTH-ISOLATION jumps to.
-var forwardChains = []string{ChainForward, chainFwd, ChainExternal}
+// the helpers BERTH-ISOLATION jumps to.
+var forwardChains = []string{ChainForward, chainFwd, ChainSandboxFwd, ChainExternal}
 
 // moveChains takes the named chains out of the rendered filter table and appends them as a
 // block of their own for table. The chains must stand alone: their rules end in a built-in

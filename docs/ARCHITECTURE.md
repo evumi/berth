@@ -6915,3 +6915,51 @@ target is refused. On success the data directory is marked as a PostgreSQL panel
 runs on SQLite always and on PostgreSQL too when `BERTH_TEST_PG_DSN` is set: each test gets a
 database cloned from one migrated template. Tests that rewrite the SQLite schema to replay an old
 migration are SQLite-only (`skipPG`).
+
+## Isolated sandboxes
+
+Sandboxes (`internal/panel/sandboxes`, `internal/agent/docker/sandbox.go`, `internal/agent/sandbox.go`,
+`docs/proposals/sandboxes.md`) are ephemeral, org-scoped containers for AI agents, code
+interpreters and one-off scripts, isolated from production services and deployments:
+
+- **Container & label isolation:** every sandbox carries `berth.managed=1`,
+  `berth.sandbox=<sandbox_id>`, `berth.org=<org_id>`, and `berth.sandbox.deadline=<unix>`, never
+  `berth.instance`, `berth.job` or `berth.system`. Production terminals (`ExecStart`), deployment
+  recovery and log collectors ignore sandbox containers; `SandboxExecStart` and `SandboxFileOp`
+  refuse any container whose `berth.sandbox` / `berth.org` labels do not match.
+- **Runtime & hardening:** sandboxes require `runsc` (gVisor) by default and fail closed when no
+  gVisor worker is available; `runtime_mode: "standard"` requires platform opt-in
+  (`sandbox_settings.allow_standard_runtime`) and is audited. Containers run as UID/GID `1000:1000`
+  in `/home/user` with `CapDrop: ["ALL"]`, `no-new-privileges:true`, `Privileged: false`,
+  `MemorySwap == Memory` (swap disabled), bounded `PidsLimit` (default 256), `RestartPolicy: no`,
+  and by default `ReadonlyRootfs: true` with size-bounded `tmpfs` mounts on `/home/user` (default
+  256 MiB) and `/tmp`.
+- **Network isolation:** `isolated` (default) uses `NetworkMode: "none"`. `internet` and
+  `allowlist` lazily attach the node's single `berth-sandbox` bridge (`bsx-egress`,
+  `enable_icc=false` / Podman `isolate=true`), governed by dedicated `BERTH-SBX-FWD` (mangle
+  `FORWARD` on Podman, `DOCKER-USER` on Docker) and `BERTH-SBX-IN` chains that drop inter-sandbox
+  ICC, tenant `bth-+` bridges, RFC 1918 / ULA / CGNAT / link-local / cloud metadata / host /
+  backend / VIP addresses and all host ports except DNS 53 and (for `allowlist`) the lazily started
+  node egress proxy (`internal/agent/sandbox_proxy.go`), while `SandboxBlockedFwdIPs` blocks
+  direct forwarded egress from `allowlist` containers so traffic cannot bypass the domain proxy.
+- **Exec & file I/O:** `SandboxExecStart` runs non-TTY exec (`Tty: false`, `stdcopy.StdCopy`) as
+  `1000:1000` with per-stream `redact.Stream` secret redaction (hard rule 5), output budgets, and
+  process-tree timeout termination (`exit_code: 124`). `SandboxFileOp` (`read`, `write`, `list`,
+  `delete`) executes argv-only inside the container as `1000:1000` via `execio` rather than Docker's
+  archive API, keeping gVisor/Podman compatibility and kernel permission enforcement.
+- **Lifecycle & memory discipline:** default 5-minute inactivity timeout (refreshed by exec, file
+  ops and `ExtendTimeout`) and an unbreakable 24-hour hard lifetime enforced both by the panel
+  reaper (15 s tick) and by the agent's local deadline watchdog (sleeps with zero timers when 0
+  sandboxes are active); `Hello.sandboxes_running` reconciles orphans on reconnect; draining a node
+  destroys active sandboxes so they never block drains. Env vars are sealed per org with
+  `secrets.Box` (`purpose = "sandbox-env"`) and cleared once a sandbox reaches a terminal state.
+- **P1 capabilities:** dynamic agent-side TCP preview port forwarder (`SandboxExposePort`, max 2
+  ports on non-isolated sandboxes, routed through Traefik + `edge` protection when `protected: true`
+  with both org-member login and one-time `access_token` verified in constant time against
+  `EdgeHost.sandbox_token_hash` via `X-Berth-Sandbox-Token`, `Authorization: Bearer`,
+  `_berth_sandbox_token` → `__Host-berth_sandbox` cookie, stripped before reaching the sandbox),
+  encrypted S3 workspace snapshots (`SandboxSnapshotOp`, reusing org backup S3 targets and
+  `backupcrypto` subkeys, with best-effort S3 `RemoveObject` on `DeleteSnapshot`), and optional
+  background template image pre-pull / warm empty container pool (`SandboxPoolSync`, warm pool
+  default `0` so idle memory stays flat).
+

@@ -28,6 +28,7 @@ import (
 	"github.com/evumi/berth/internal/panel/otel"
 	"github.com/evumi/berth/internal/panel/otelstore"
 	quotapkg "github.com/evumi/berth/internal/panel/quota"
+	"github.com/evumi/berth/internal/panel/sandboxes"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 	"github.com/evumi/berth/internal/panel/uptime"
@@ -221,6 +222,14 @@ func newHarness(t *testing.T, opts ...harnessOpt) *harness {
 	d.Uptime = uptime.New(uptime.Config{Store: db, Lookup: func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil // never the network in tests
 	}})
+	d.Sandboxes = sandboxes.New(sandboxes.Config{
+		Store:      db,
+		Secrets:    box,
+		Routes:     h.routes,
+		Certs:      h.routes,
+		BaseDomain: d.BaseDomain,
+		PublicIP:   "127.0.0.1",
+	})
 	for _, o := range opts {
 		o(&d)
 	}

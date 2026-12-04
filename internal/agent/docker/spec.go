@@ -81,6 +81,27 @@ var (
 // before any rewrite of the rules.
 const BridgePrefix = "bth-"
 
+// Sandbox network and bridge names. Sandboxes never share the bth- prefix with tenant apps so
+// their traffic enters the dedicated BERTH-SBX-FWD / BERTH-SBX-IN chains.
+const (
+	SandboxBridgePrefix = "bsx-"
+	SandboxNetworkName  = "berth-sandbox"
+	SandboxBridgeName   = "bsx-egress"
+)
+
+// SandboxPerNetName returns the dedicated per-sandbox bridge network name used on Podman
+// (where netavark ignores enable_icc=false on a shared bridge).
+func SandboxPerNetName(sandboxID string) string {
+	return SandboxNamePrefix + sandboxID
+}
+
+// SandboxPerBridgeName returns the Linux bridge interface name for a per-sandbox network
+// ("bsx-" + 8 hex chars = 12 chars <= IFNAMSIZ-1, matching bsx-+ in iptables).
+func SandboxPerBridgeName(network string) string {
+	h := sha256.Sum256([]byte(network))
+	return SandboxBridgePrefix + hex.EncodeToString(h[:])[:8]
+}
+
 // BridgeName is the interface name of a Berth network: BridgePrefix + 11 hex characters of the
 // network name's SHA-256 (Linux allows 15 characters).
 func BridgeName(network string) string {
@@ -95,11 +116,15 @@ const BridgeNameOption = "com.docker.network.bridge.name"
 // returns the option the network was created with, and names a network without one
 // br-<id>. Podman honours the option at creation but its Docker-compatible API does not
 // report it back, so there a Berth network's interface is the name it was created with,
-// BridgeName(name).
+// BridgeName(name) (or SandboxPerBridgeName for per-sandbox networks).
 func NetworkBridge(podman bool, name, id string, options map[string]string) string {
 	switch br := options[BridgeNameOption]; {
 	case br != "":
 		return br
+	case name == SandboxNetworkName:
+		return SandboxBridgeName
+	case strings.HasPrefix(name, SandboxNamePrefix):
+		return SandboxPerBridgeName(name)
 	case podman:
 		return BridgeName(name)
 	case len(id) >= 12:

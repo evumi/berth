@@ -43,6 +43,9 @@ const toValues = (o: Org) => ({
   max_previews: String(o.max_previews),
   max_static_mb: String(o.max_static_mb ?? 0),
   max_public_ports: String(o.max_public_ports),
+  max_sandboxes: String(o.max_sandboxes ?? 0),
+  max_sandbox_cpu_milli: String(o.max_sandbox_cpu_milli ?? 0),
+  max_sandbox_memory_mb: String(o.max_sandbox_memory_mb ?? 0),
 })
 
 function OrgSettingsPage() {
@@ -65,6 +68,9 @@ function OrgSettingsPage() {
           max_previews: Number(v.max_previews) || 0,
           max_static_mb: Number(v.max_static_mb) || 0,
           max_public_ports: Number(v.max_public_ports) || 0,
+          max_sandboxes: Number(v.max_sandboxes) || 0,
+          max_sandbox_cpu_milli: Number(v.max_sandbox_cpu_milli) || 0,
+          max_sandbox_memory_mb: Number(v.max_sandbox_memory_mb) || 0,
         }),
       }),
     onSuccess: (o) => {
@@ -85,6 +91,9 @@ function OrgSettingsPage() {
     ['max_memory_mb', t.orgSettings.maxMemory],
     ['max_cpu_milli', t.orgSettings.maxCpu],
     ['max_static_mb', t.orgSettings.maxStatic],
+    ['max_sandboxes', t.orgSettings.maxSandboxes],
+    ['max_sandbox_cpu_milli', t.orgSettings.maxSandboxCpu],
+    ['max_sandbox_memory_mb', t.orgSettings.maxSandboxMemory],
   ] as const
 
   // One form, one save bar: with quotas on the page it sits under both cards instead of each.

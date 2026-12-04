@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { ArrowRight } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useLandingText } from '@/i18n/landing'
-import { END_COMMANDS, endChips, endFinal, endTimeline, type EndState, type OsKey, type PatchEvent } from './logic'
+import { END_COMMANDS, HAS_RELEASE_VERSION, RELEASE_VERSION, endChips, endFinal, endTimeline, type EndState, type OsKey, type PatchEvent } from './logic'
 import { prefersReducedMotion, useScript } from './hooks'
 import { CopyBtn, Section, Seg, TypedLine } from './parts'
 
@@ -58,7 +58,9 @@ export function Closing({ total }: { total: number | null }) {
         {endChips(s.stage).map((chip) => (
           <a key={chip} href="#start" className="inline-flex min-h-11 animate-reveal items-center rounded-sm bg-fill px-3 font-mono text-sm text-title no-underline transition-colors duration-100 hover:bg-fill-medium">{chip}</a>
         ))}
-        <span className="ml-auto font-desc text-description">{s.os === 'mac' ? '' : t.versionNote}</span>
+        <span className="ml-auto font-desc text-description">
+          {s.os === 'mac' ? '' : HAS_RELEASE_VERSION ? t.versionNotePinned(RELEASE_VERSION) : t.versionNote}
+        </span>
       </div>
       <nav aria-label={t.moreAria} className="mt-14 grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-x-6">
         {tiles.map((tile) => {

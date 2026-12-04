@@ -419,6 +419,9 @@ func (m *Manager) forwardLocked(nets []NetInfo) error {
 	want := map[netip.Addr]bool{}
 	dns := map[string]vipdns.Network{}
 	for _, n := range nets {
+		if n.Sandbox {
+			continue
+		}
 		gws := ipv4(n.Gateways)
 		if len(gws) == 0 {
 			continue
@@ -698,6 +701,9 @@ func (m *Manager) dnsGateways(nets []NetInfo) []BridgeAddr {
 	var out []BridgeAddr
 	if m.cfg.Forward.EngineDNS {
 		for _, n := range nets {
+			if n.Sandbox {
+				continue
+			}
 			for _, g := range ipv4(n.Gateways) {
 				out = append(out, BridgeAddr{Bridge: n.Bridge, Addr: g})
 			}
@@ -707,6 +713,9 @@ func (m *Manager) dnsGateways(nets []NetInfo) []BridgeAddr {
 	m.fwd.dnsMu.Lock()
 	defer m.fwd.dnsMu.Unlock()
 	for _, n := range nets {
+		if n.Sandbox {
+			continue
+		}
 		d, ok := m.fwd.dnsNets[n.Name]
 		if !ok || m.fwd.dnsFailed[n.Name] {
 			continue
@@ -773,7 +782,7 @@ func (m *Manager) containerDNS(ctx context.Context, network string) []netip.Addr
 		gws, dev = cur.Gateways, cur.Device
 	}
 	for _, n := range nets {
-		if n.Name != network {
+		if n.Sandbox || n.Name != network {
 			continue
 		}
 		if gws, dev = ipv4(n.Gateways), n.Bridge; len(gws) == 0 {

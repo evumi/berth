@@ -4,7 +4,8 @@ import {
   CMD_SCRIPT, DEPLOY_CMD, ENTRIES, GATE_CALLS, cellTone, cmdReducer, cmdTimeline, currentCell, endChips, endTimeline, excerpt, filterCells,
   gateHops, gateOutcome, gatesFinal, gatesReducer, gatesTimeline, heroFinal, heroFresh, heroReducer, heroTimeline, llmsPath, llmsTimeline,
   mapCells, mapColumns, mcpClients, mcpToolLabel, parseCommands, pipelineSegments, stepPipeline, stepTick, stepsFinal, stepsReducer,
-  stepsTimeline, visibleTools, END_COMMANDS, type GatesEvent, type HeroEvent, type StepEvent,
+  stepsTimeline, visibleTools, END_COMMANDS, RELEASE_VERSION, buildEndCommands, SANDBOX_COMMANDS, SANDBOX_MODES, SANDBOX_PROBES, sandboxFinal, sandboxReducer, sandboxTimeline,
+  type GatesEvent, type HeroEvent, type StepEvent,
 } from './logic'
 
 // Timers fire by delay, so a timeline need not be listed in order; it must not schedule into the past.
@@ -190,9 +191,28 @@ describe('closing', () => {
       expect(tl.filter((x) => x.e.patch.typed !== undefined && x.e.patch.typed > 0).length).toBe(END_COMMANDS[os].length)
       expect(tl.map((x) => x.e.patch.stage).filter((s) => s !== undefined)).toEqual([0, 1, 2, 3])
     }
-    expect(END_COMMANDS.linux).toContain('vX.Y.Z')
+    expect(END_COMMANDS.linux).toContain(RELEASE_VERSION)
+    expect(buildEndCommands('v0.3.3').linux).toBe('curl -fSLo berth https://releases.evumi.dev/berth/v0.3.3/berth-linux-amd64')
+    expect(buildEndCommands('v0.3.3').win).toBe('curl.exe -fSLo berth.exe https://releases.evumi.dev/berth/v0.3.3/berth-windows-amd64.exe')
+    expect(buildEndCommands('').linux).toContain('vX.Y.Z')
   })
   it('follow-up chips appear one by one', () => {
     expect([0, 1, 2, 3].map((s) => endChips(s).length)).toEqual([0, 0, 1, 2])
+  })
+})
+
+describe('isolated sandboxes', () => {
+  it('plays all three modes in sorted order and lands on each mode final state', () => {
+    const all = sandboxTimeline()
+    expect(sorted(all)).toBe(true)
+    for (const mode of SANDBOX_MODES) {
+      const tl = sandboxTimeline([mode])
+      expect(sorted(tl)).toBe(true)
+      const end = tl.reduce((s, x) => sandboxReducer(s, x.e), sandboxFinal('isolated'))
+      expect(end).toEqual(sandboxFinal(mode))
+      expect(end.typed).toBe(SANDBOX_COMMANDS[mode].length)
+      expect(end.redacted).toBe(true)
+      expect(end.pos).toEqual(SANDBOX_PROBES[mode].map((p) => p.stop))
+    }
   })
 })

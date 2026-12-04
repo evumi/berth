@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -444,5 +445,333 @@ func TestOTelDestinationHeadersRedactedInCLIOutput(t *testing.T) {
 		if strings.Contains(text, secret) || !strings.Contains(text, "--headers <redacted>") {
 			t.Fatalf("%v leaked headers in cli output: %s", args["command"], text)
 		}
+	}
+}
+
+func TestSandboxesMCPAccessAndSafety(t *testing.T) {
+	// Metadata read-only sandbox commands (sandboxes:read) are reachable on both local and
+	// remote surfaces by default. File read/list and write sandbox commands require HighRisk
+	// (sandboxes:write is a HighRisk scope) and are reachable when HighRisk is enabled.
+	localDefault := &server{opts: Options{Surface: SurfaceLocal}}
+	remoteDefault := &server{opts: Options{Surface: SurfaceRemote}}
+	localHR := &server{opts: Options{Surface: SurfaceLocal, HighRisk: true}}
+	remoteHR := &server{opts: Options{Surface: SurfaceRemote, HighRisk: true}}
+
+	readCmds := []string{"sandbox templates", "sandbox list", "sandbox get", "sandbox snapshots"}
+	highRiskReadCmds := []string{"sandbox file-read", "sandbox file-list"}
+	writeCmds := []string{
+		"sandbox create", "sandbox exec", "sandbox file-write", "sandbox file-delete",
+		"sandbox timeout", "sandbox kill", "sandbox delete",
+		"sandbox port-expose", "sandbox port-unexpose",
+		"sandbox snapshot-create", "sandbox snapshot-delete",
+	}
+
+	for _, name := range readCmds {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing from catalog", name)
+		}
+		if localDefault.access(c).tool != toolRead || remoteDefault.access(c).tool != toolRead {
+			t.Errorf("%s: expected %s on default local/remote, got local=%q remote=%q", name, toolRead, localDefault.access(c).tool, remoteDefault.access(c).tool)
+		}
+	}
+	for _, name := range highRiskReadCmds {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing from catalog", name)
+		}
+		if c.Scope != "sandboxes:write" || !c.HighRisk || !c.ReadOnly {
+			t.Errorf("%s: expected scope=sandboxes:write highRisk=true readOnly=true, got scope=%q highRisk=%v readOnly=%v", name, c.Scope, c.HighRisk, c.ReadOnly)
+		}
+		if localDefault.access(c).tool != "" || remoteDefault.access(c).tool != "" {
+			t.Errorf("%s: high-risk file read command should be hidden without HighRisk", name)
+		}
+		if localHR.access(c).tool != toolRead || remoteHR.access(c).tool != toolRead {
+			t.Errorf("%s: expected %s with HighRisk on local/remote, got local=%q remote=%q", name, toolRead, localHR.access(c).tool, remoteHR.access(c).tool)
+		}
+	}
+	for _, name := range writeCmds {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing from catalog", name)
+		}
+		if localDefault.access(c).tool != "" || remoteDefault.access(c).tool != "" {
+			t.Errorf("%s: high-risk write command should be hidden without HighRisk", name)
+		}
+		if localHR.access(c).tool != toolWrite || remoteHR.access(c).tool != toolWrite {
+			t.Errorf("%s: expected %s with HighRisk on local/remote, got local=%q remote=%q", name, toolWrite, localHR.access(c).tool, remoteHR.access(c).tool)
+		}
+	}
+	// Platform sandbox settings are local high-risk only (never remote).
+	for _, name := range []string{"platform sandbox-settings", "platform sandbox-settings-set"} {
+		c, ok := catalog.Lookup(name)
+		if !ok {
+			t.Fatalf("%s missing from catalog", name)
+		}
+		if localHR.access(c).tool == "" || remoteHR.access(c).tool != "" {
+			t.Errorf("%s: localHR=%q remoteHR=%q", name, localHR.access(c).tool, remoteHR.access(c).tool)
+		}
+	}
+
+	// End-to-end MCP tool calls: search, read, write, env redaction in cli echo, and access_token redaction.
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(r.Path, "/sandboxes/templates"):
+			return jsonResponse(`{"templates":[{"key":"python","image":"python:3.13-slim"}]}`), nil
+		case r.Method == "POST" && strings.HasSuffix(r.Path, "/ports"):
+			return jsonResponse(`{"port":{"container_port":5173,"hostname":"sbx1-5173.acme.preview.example","protected":true},"url":"https://sbx1-5173.acme.preview.example","access_token":"` + secret + `"}`), nil
+		case r.Method == "POST" && strings.HasSuffix(r.Path, "/exec"):
+			return jsonResponse(`{"exit_code":0,"stdout":"ok\n","stderr":"","duration_ms":12}`), nil
+		default:
+			return jsonResponse(`{"id":"sbx_1","status":"running"}`), nil
+		}
+	}}
+
+	for _, surface := range []string{SurfaceLocal, SurfaceRemote} {
+		cs := connect(t, Options{Doer: f, HighRisk: true, Surface: surface})
+
+		// Search finds the sandbox group and commands.
+		res, text := callTool(t, cs, toolSearch, map[string]any{"group": "sandbox", "limit": 50})
+		if res.IsError || !strings.Contains(text, `"sandbox create"`) || !strings.Contains(text, `"sandbox exec"`) || !strings.Contains(text, `"sandbox file-list"`) {
+			t.Fatalf("%s sandbox search: isErr=%v %s", surface, res.IsError, text)
+		}
+
+		// Read: sandbox templates and file-list (sends list=1 and default path=/home/user).
+		res, text = callTool(t, cs, toolRead, map[string]any{"command": "sandbox templates", "args": map[string]any{"org": "org_1"}})
+		if res.IsError || !strings.Contains(text, `"python"`) {
+			t.Fatalf("%s sandbox templates: %v %s", surface, res.IsError, text)
+		}
+		res, text = callTool(t, cs, toolRead, map[string]any{"command": "sandbox file-list", "args": map[string]any{"org": "org_1", "sandbox": "sbx_1"}})
+		if res.IsError {
+			t.Fatalf("%s sandbox file-list: %s", surface, text)
+		}
+
+		// Write: sandbox create and sandbox exec redact --env in the echoed cli string.
+		res, text = callTool(t, cs, toolWrite, map[string]any{
+			"command": "sandbox create",
+			"args":    map[string]any{"org": "org_1", "template": "python", "env": map[string]any{"API_KEY": secret}},
+		})
+		if res.IsError || strings.Contains(text, secret) || !strings.Contains(text, "--env <redacted>") {
+			t.Fatalf("%s sandbox create env leak: isErr=%v %s", surface, res.IsError, text)
+		}
+		res, text = callTool(t, cs, toolWrite, map[string]any{
+			"command": "sandbox exec",
+			"args":    map[string]any{"org": "org_1", "sandbox": "sbx_1", "cmd": "echo ok", "env": map[string]any{"TOKEN": secret}},
+		})
+		if res.IsError || strings.Contains(text, secret) || !strings.Contains(text, "--env <redacted>") {
+			t.Fatalf("%s sandbox exec env leak: isErr=%v %s", surface, res.IsError, text)
+		}
+
+		// Write: sandbox port-expose redacts one-time access_token while keeping url.
+		res, text = callTool(t, cs, toolWrite, map[string]any{
+			"command": "sandbox port-expose",
+			"args":    map[string]any{"org": "org_1", "sandbox": "sbx_1", "container-port": 5173, "protected": true},
+		})
+		b, _ := json.Marshal(res.StructuredContent)
+		if res.IsError || strings.Contains(text, secret) || strings.Contains(string(b), secret) || !strings.Contains(text, redacted) || !strings.Contains(text, "https://sbx1-5173.acme.preview.example") {
+			t.Fatalf("%s sandbox port-expose: isErr=%v %s", surface, res.IsError, text)
+		}
+	}
+}
+
+func TestSandboxCLILineRedactionAndJSON(t *testing.T) {
+	execCmd, _ := catalog.Lookup("sandbox exec")
+	writeCmd, _ := catalog.Lookup("sandbox file-write")
+	createCmd, _ := catalog.Lookup("sandbox create")
+	settingsCmd, _ := catalog.Lookup("platform sandbox-settings-set")
+
+	// sandbox exec: --argv formatted as JSON & shell-quoted; --env redacted; --stdin omitted.
+	line := cliLine(execCmd, catalog.Args{
+		"org":     "org_1",
+		"sandbox": "sbx_1",
+		"argv":    []any{"python3", "-c", "print(1)"},
+		"env":     map[string]any{"API_KEY": secret},
+		"stdin":   "stdin-" + secret,
+	})
+	if strings.Contains(line, secret) {
+		t.Fatalf("sandbox exec cliLine leaked secret: %s", line)
+	}
+	for _, want := range []string{
+		`--argv '["python3","-c","print(1)"]'`,
+		`--env <redacted>`,
+		`--stdin <omitted>`,
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("sandbox exec cliLine = %q, want substring %q", line, want)
+		}
+	}
+
+	// Typed []string and json.RawMessage JSON flags also serialize as compact JSON, escaping single quotes.
+	lineQuoted := cliLine(execCmd, catalog.Args{
+		"org":     "org_1",
+		"sandbox": "sbx_1",
+		"argv":    []string{"python3", "-c", "print('hi')"},
+	})
+	if !strings.Contains(lineQuoted, `--argv '["python3","-c","print('\''hi'\'')"]'`) {
+		t.Errorf("sandbox exec quoted argv cliLine = %q", lineQuoted)
+	}
+	lineRaw := cliLine(execCmd, catalog.Args{
+		"org":     "org_1",
+		"sandbox": "sbx_1",
+		"argv":    json.RawMessage(` [ "echo" , "ok" ] `),
+	})
+	if !strings.Contains(lineRaw, `--argv '["echo","ok"]'`) {
+		t.Errorf("sandbox exec raw argv cliLine = %q", lineRaw)
+	}
+
+	// sandbox file-write: --content is omitted so file secrets / large payloads never echo.
+	lineWrite := cliLine(writeCmd, catalog.Args{
+		"org":     "org_1",
+		"sandbox": "sbx_1",
+		"path":    "/home/user/.env",
+		"content": "SECRET=" + secret,
+	})
+	if strings.Contains(lineWrite, secret) || !strings.Contains(lineWrite, "--content <omitted>") {
+		t.Errorf("sandbox file-write cliLine = %q", lineWrite)
+	}
+
+	// sandbox create: --env redacted, --egress-allowlist (KindList) remains comma-separated.
+	lineCreate := cliLine(createCmd, catalog.Args{
+		"org":              "org_1",
+		"template":         "python",
+		"egress-allowlist": []any{"pypi.org", "github.com"},
+		"env":              map[string]any{"TOKEN": secret},
+	})
+	if strings.Contains(lineCreate, secret) || !strings.Contains(lineCreate, "--env <redacted>") || !strings.Contains(lineCreate, "--egress-allowlist pypi.org,github.com") {
+		t.Errorf("sandbox create cliLine = %q", lineCreate)
+	}
+
+	// KindJSON object (warm-pool) serializes as JSON.
+	lineSettings := cliLine(settingsCmd, catalog.Args{
+		"warm-pool": map[string]any{"python": 2},
+	})
+	if !strings.Contains(lineSettings, `--warm-pool '{"python":2}'`) {
+		t.Errorf("platform sandbox-settings-set cliLine = %q", lineSettings)
+	}
+
+	// End-to-end through MCP toolWrite: neither stdin nor content leaks into tool output, and argv is valid JSON.
+	f := &fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		return jsonResponse(`{"ok":true}`), nil
+	}}
+	cs := connect(t, Options{Doer: f, HighRisk: true, Surface: SurfaceLocal})
+	res, text := callTool(t, cs, toolWrite, map[string]any{
+		"command": "sandbox exec",
+		"args": map[string]any{
+			"org":     "org_1",
+			"sandbox": "sbx_1",
+			"argv":    []any{"python3", "-c", "print(1)"},
+			"stdin":   "my-" + secret,
+			"env":     map[string]any{"K": secret},
+		},
+	})
+	if res.IsError || strings.Contains(text, secret) || !strings.Contains(text, "--stdin <omitted>") || !strings.Contains(text, "--env <redacted>") {
+		t.Fatalf("MCP sandbox exec cli output: isErr=%v %s", res.IsError, text)
+	}
+	var execOut struct {
+		CLI string `json:"cli"`
+	}
+	if err := json.Unmarshal([]byte(text), &execOut); err != nil || !strings.Contains(execOut.CLI, `--argv '["python3","-c","print(1)"]'`) {
+		t.Fatalf("MCP sandbox exec CLI = %q (err=%v)", execOut.CLI, err)
+	}
+
+	res, text = callTool(t, cs, toolWrite, map[string]any{
+		"command": "sandbox file-write",
+		"args": map[string]any{
+			"org":     "org_1",
+			"sandbox": "sbx_1",
+			"path":    "/home/user/creds.txt",
+			"content": "KEY=" + secret,
+		},
+	})
+	if res.IsError || strings.Contains(text, secret) || !strings.Contains(text, "--content <omitted>") {
+		t.Fatalf("MCP sandbox file-write cli output: isErr=%v %s", res.IsError, text)
+	}
+}
+
+type deadlineDoer struct {
+	fakeDoer
+	lastRemaining time.Duration
+	hadDeadline   bool
+}
+
+func (d *deadlineDoer) Do(ctx context.Context, r *catalog.Request) (*Response, error) {
+	if dl, ok := ctx.Deadline(); ok {
+		d.hadDeadline = true
+		d.lastRemaining = time.Until(dl)
+	} else {
+		d.hadDeadline = false
+		d.lastRemaining = 0
+	}
+	return d.fakeDoer.Do(ctx, r)
+}
+
+func TestMCPRequestTimeouts(t *testing.T) {
+	execCmd, _ := catalog.Lookup("sandbox exec")
+	createCmd, _ := catalog.Lookup("sandbox create")
+	snapCmd, _ := catalog.Lookup("sandbox snapshot-create")
+	getCmd, _ := catalog.Lookup("sandbox get")
+
+	cases := []struct {
+		name string
+		cmd  *catalog.Command
+		body string
+		want time.Duration
+	}{
+		{"nil cmd", nil, "", 60 * time.Second},
+		{"regular command", &getCmd, "", 60 * time.Second},
+		{"sandbox exec default", &execCmd, `{"cmd":"echo hi"}`, 90 * time.Second},
+		{"sandbox exec 5s", &execCmd, `{"cmd":"echo hi","timeout_ms":5000}`, 35 * time.Second},
+		{"sandbox exec 300s", &execCmd, `{"cmd":"sleep 200","timeout_ms":300000}`, 330 * time.Second},
+		{"sandbox exec 600s max", &execCmd, `{"cmd":"sleep 600","timeout_ms":600000}`, 630 * time.Second},
+		{"sandbox exec clamped above max", &execCmd, `{"cmd":"sleep 999","timeout_ms":900000}`, 630 * time.Second},
+		{"sandbox create", &createCmd, `{"template":"python"}`, 330 * time.Second},
+		{"sandbox snapshot-create", &snapCmd, `{"name":"cp1"}`, 330 * time.Second},
+	}
+	for _, tc := range cases {
+		var req *catalog.Request
+		if tc.body != "" {
+			req = &catalog.Request{Body: []byte(tc.body)}
+		}
+		if got := requestTimeout(tc.cmd, req); got != tc.want {
+			t.Errorf("%s: requestTimeout = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	// End-to-end: send() applies derived timeout to Doer.Do ctx and respects shorter parent ctx deadline.
+	d := &deadlineDoer{fakeDoer: fakeDoer{do: func(r *catalog.Request) (*Response, error) {
+		return jsonResponse(`{"ok":true}`), nil
+	}}}
+	s := &server{opts: Options{Doer: d, HighRisk: true, Surface: SurfaceLocal, MaxResultBytes: defaultMaxResult, HardMaxBytes: 1 << 20, Defaults: func(context.Context) map[string]string { return nil }}}
+
+	if _, err := s.run(context.Background(), toolWrite, call{
+		command: "sandbox exec",
+		args:    map[string]any{"org": "org_1", "sandbox": "sbx_1", "cmd": "sleep 500", "timeout-ms": json.Number("600000")},
+	}, defaultMaxResult); err != nil {
+		t.Fatal(err)
+	}
+	if !d.hadDeadline || d.lastRemaining < 625*time.Second || d.lastRemaining > 631*time.Second {
+		t.Fatalf("sandbox exec 600s deadline remaining = %v, want ~630s", d.lastRemaining)
+	}
+
+	if _, err := s.run(context.Background(), toolWrite, call{
+		command: "sandbox snapshot-create",
+		args:    map[string]any{"org": "org_1", "sandbox": "sbx_1", "name": "cp1"},
+	}, defaultMaxResult); err != nil {
+		t.Fatal(err)
+	}
+	if !d.hadDeadline || d.lastRemaining < 325*time.Second || d.lastRemaining > 331*time.Second {
+		t.Fatalf("sandbox snapshot-create deadline remaining = %v, want ~330s", d.lastRemaining)
+	}
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := s.run(shortCtx, toolWrite, call{
+		command: "sandbox create",
+		args:    map[string]any{"org": "org_1", "template": "python"},
+	}, defaultMaxResult); err != nil {
+		t.Fatal(err)
+	}
+	if !d.hadDeadline || d.lastRemaining > 3*time.Second {
+		t.Fatalf("shorter parent ctx deadline was not respected: remaining = %v", d.lastRemaining)
 	}
 }

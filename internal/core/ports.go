@@ -101,10 +101,13 @@ type TeardownReport struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// TerminalRequest opens an interactive TTY shell in an instance's container (ARCHITECTURE §13).
-// Callers have already loaded the instance through its org.
+// TerminalRequest opens an interactive TTY shell in a managed service instance or isolated
+// sandbox container (ARCHITECTURE §13). Callers have already loaded the instance or sandbox
+// through its org. Exactly one of InstanceID or (SandboxID + OrgID) must be set.
 type TerminalRequest struct {
 	InstanceID  string
+	SandboxID   string
+	OrgID       string
 	ContainerID string
 	Argv        []string // empty: the agent starts the first of /bin/sh, /bin/bash, /bin/ash, busybox sh
 	Cols, Rows  int

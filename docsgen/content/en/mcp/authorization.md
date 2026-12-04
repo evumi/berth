@@ -18,9 +18,9 @@ summary: The OAuth flow of /mcp, consent, scopes and grants
 
 What a caller may do is always their role ∩ the grant's scopes ∩ the grant's organizations. An ID of another organization is "not found", not "forbidden".
 
-- The default scopes cover everyday work: projects, services, deploys, logs, variables and previews.
-- High-risk scopes need your password on the consent page and last at most a day. Over `berth login` they are never requested by default.
-- `terminal` and `platform:admin` are never granted to a third-party client. The `node`, `platform` and `update` command groups and the shell are therefore not available remotely.
+- The default scopes cover everyday work: projects, services, deploys, logs, variables and previews (`sandboxes:read` covers read-only sandbox inspection).
+- High-risk scopes (including `sandboxes:write` for creating/running isolated sandboxes, `databases:query`, and `secrets:reveal`) need your password on the consent page and last at most a day. Over `berth login` they are never requested by default.
+- `terminal` and `platform:admin` are never granted to a third-party client. The `node`, `platform` and `update` command groups and interactive shells (`service terminal`, `sandbox terminal`) are therefore not available remotely over MCP. See [Isolated sandboxes](/docs/apps/sandboxes#mcp) for agent sandbox usage.
 
 With `--mcp-scope-challenge` on the panel, a call that needs a scope the grant lacks is answered `403` with `error="insufficient_scope"`, so the client can ask for it. Otherwise the tool error names the scope, and a missing scope names the `berth login --scopes` that adds it.
 

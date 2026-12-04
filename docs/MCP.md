@@ -142,6 +142,7 @@ covers, among others:
 | Object storage | `storage get`, `storage standbys` (with `read_nodes`), clusters (`storage cluster-set`, `member-remove`, `member-replace`, `cluster-repair`), `storage migrate`, `migrate-cancel`, `archive-rollback`, `archive-delete`, bucket CDN cache (`storage bucket-cache`, `bucket-cache-set`, `bucket-cache-purge`); the removing and switching ones are marked destructive |
 | Queues and KV | `queue list/get/create/update/delete/send/message/deliveries/dlq/dlq-replay/dlq-purge` and `kv list/get/set/delete`; `region` picks the Valkey cell of a regional project, `route_to_consumers` is a queue setting |
 | WAF | `waf get/set`, `waf presets`, `waf preset-apply`, `waf rule-add/rule-update/rule-remove`, exclusions, `waf events/stats`; platform admins also `platform waf-events` |
+| Sandboxes | `sandbox templates/list/get/create/exec/file-read/file-list/file-write/file-delete/timeout/kill/delete/port-expose/port-unexpose/snapshots/snapshot-create/snapshot-delete`; platform admins also `platform sandbox-settings/sandbox-settings-set` (uses dedicated `sandboxes:read` / `sandboxes:write` scopes, separate from `terminal`) |
 | Nodes (platform admin, local `berth mcp --enable-high-risk` only) | `node list`, `node resources`, `node metrics` |
 
 Find the rest with `berth_search` (empty query lists the groups).
@@ -157,7 +158,7 @@ Variable values never reach a model:
   `?high_risk=1` or `--enable-high-risk` and the `secrets:reveal` scope. Run them in a
   terminal with the CLI.
 - Commands that also hand out a one-time credential (`api-token create`, `org invite`,
-  `org invite-renew`, `preview share`, `node join-token`, `platform reset-password`) do their
+  `org invite-renew`, `preview share`, `sandbox port-expose`, `node join-token`, `platform reset-password`) do their
   work; the credential in the answer is replaced with `<withheld over MCP>`.
 - A value you ask the agent to set (`variable set`) passes through the conversation, but is
   never echoed back, logged, or written to the audit log.

@@ -34,6 +34,7 @@ import {
   SlidersHorizontal,
   ArrowRight,
   ArrowUpCircle,
+  Box,
   Boxes,
   Check,
   ChevronDown,
@@ -68,6 +69,7 @@ import { q, qk } from '@/lib/queries'
 import { normalizeRole, type Me, type OrgMembership, type ProjectRole, type Role } from '@/lib/types'
 import {
   can,
+  canAccessSandboxes,
   canAdminProject,
   canCancelDeployment,
   canDeployEnv,
@@ -75,6 +77,7 @@ import {
   canEditArchitecture,
   canManageAnyMonitorsOrSilences,
   canManageMonitorsOrSilences,
+  canOperateSandboxes,
   canQueryDatabase,
   canTriageErrors,
   canWriteEnv,
@@ -132,6 +135,7 @@ export function useEffectiveProjectRole(org: string, project: string): Role | Pr
 
 export {
   can,
+  canAccessSandboxes,
   canAdminProject,
   canCancelDeployment,
   canDeployEnv,
@@ -139,6 +143,7 @@ export {
   canEditArchitecture,
   canManageAnyMonitorsOrSilences,
   canManageMonitorsOrSilences,
+  canOperateSandboxes,
   canQueryDatabase,
   canTriageErrors,
   canWriteEnv,
@@ -625,12 +630,14 @@ interface TabItem {
 function useOrgTabs(org: string): TabItem[] {
   const t = useT(), geo = useGeoText(), edge = useEdgeOverviewText(), orgVars = useOrgVariablesText(), rel = useReleaseText(), ci = useCIText()
   const me = useMe()
-  const role = useOrgRole(org)
+  const membership = useOrgMembership(org)
+  const role = normalizeRole(membership?.role)
   // Deployments waiting for approval: an orange count on Release controls, like firing alerts.
   const waiting = useQuery({ ...q.pendingApprovals(org), enabled: role !== 'viewer', retry: false, refetchInterval: 60_000 })
   const nodes = useQuery({ ...q.nodes(), enabled: me.platform_admin })
   const nodeWarn = (nodes.data?.items ?? []).filter((n) => n.status !== 'online' || (n.warnings?.length ?? 0) > 0).length
   const items: TabItem[] = [{ to: '/o/$org', label: t.nav.projects, icon: FolderKanban, exact: true }]
+  if (canAccessSandboxes(membership)) items.push({ to: '/o/$org/sandboxes', label: t.nav.sandboxes, icon: Box })
   const updates = useQuery({ ...q.updates(), enabled: me.platform_admin })
   // Firing alerts get the same orange count as nodes that need a look.
   const firing = useQuery({

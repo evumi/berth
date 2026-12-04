@@ -103,10 +103,12 @@ var (
 	// always refused (besides loopback, link-local, multicast and unspecified)
 	reserved = []netip.Prefix{
 		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("168.63.129.16/32"),   // Azure WireServer (metadata/VM agent)
 		netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments
 		netip.MustParsePrefix("198.18.0.0/15"),      // benchmarking
 		netip.MustParsePrefix("240.0.0.0/4"),        // reserved, broadcast
 		netip.MustParsePrefix("100::/64"),           // discard
+		netip.MustParsePrefix("64:ff9b:1::/48"),     // RFC 8215 local-use NAT64
 		netip.MustParsePrefix("2001:db8::/32"),      // documentation
 		netip.MustParsePrefix("fec0::/10"),          // site-local (deprecated)
 		netip.MustParsePrefix("::/96"),              // IPv4-compatible
@@ -122,8 +124,9 @@ var (
 		netip.MustParsePrefix("100.64.0.0/10"), // CGNAT, the Tailscale/Headscale mesh
 		netip.MustParsePrefix("fc00::/7"),      // ULA, incl. the mesh's fd7a:115c:a1e0::/48
 	}
-	nat64  = netip.MustParsePrefix("64:ff9b::/96")
-	sixTo4 = netip.MustParsePrefix("2002::/16")
+	nat64      = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixTo4     = netip.MustParsePrefix("2002::/16")
 )
 
 // Check reports whether ip may be dialled (port-ranged Deny rules need CheckAddrPort).
@@ -146,7 +149,7 @@ func (p Policy) check(ip netip.Addr, port int) error {
 	// IPv6 forms that carry an IPv4 address the host may route to
 	if ip.Is6() {
 		b := ip.As16()
-		if nat64.Contains(ip) {
+		if nat64.Contains(ip) || nat64Local.Contains(ip) {
 			return p.checkOne(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), port)
 		}
 		if sixTo4.Contains(ip) {

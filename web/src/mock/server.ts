@@ -10,6 +10,7 @@ import { installWAFMock } from './waf'
 import { installMoeMock } from './moe'
 import { installLogHistoryMock } from './log-history'
 import { installAlertsMock } from './alerts'
+import { installSandboxesMock } from './sandboxes'
 import { hasDatabaseMembers, isClusteredDatabase } from '@/lib/database-cluster'
 import { capabilityScope } from './capability-scope'
 import * as VC from './valkey-cells'
@@ -151,6 +152,7 @@ installLogHistoryMock({
   projectIds: () => F.projects.map((p) => p.id),
 })
 installAlertsMock({ on, json, err, role: () => roleOverride, flag })
+installSandboxesMock({ on, json, err, admin: () => platformAdmin, role: () => roleOverride })
 const release = installReleaseMock({
   on, json, err, flag, me: ME, role: () => roleOverride,
   start: (d) => {
@@ -3900,6 +3902,19 @@ export class MockWebSocket {
     this.cols = Number(u.searchParams.get('cols')) || 80
     this.rows = Number(u.searchParams.get('rows')) || 24
     const m = u.pathname.match(/\/orgs\/([^/]+)\/instances\/([^/]+)\/terminal$/)
+    const ms = u.pathname.match(/\/orgs\/([^/]+)\/sandboxes\/([^/]+)\/terminal$/)
+    if (ms) {
+      const sbxId = decodeURIComponent(ms[2] ?? '')
+      if (termMode === 'limit') return this.fail('session_limit', 'too many terminal sessions')
+      if (termMode === 'noshell') return this.fail('no_shell', 'no shell found in the image')
+      const shells: Record<string, string> = { bash: '/bin/bash', ash: '/bin/ash', sh: '/bin/sh' }
+      const shell = shells[u.searchParams.get('shell') ?? ''] ?? '/bin/sh'
+      this.host = 'sbx-' + sbxId.slice(4, 10)
+      this.text({ type: 'ready', shell })
+      this.out(`\x1b[2mBerth mock sandbox terminal · ${sbxId} · ${shell}\x1b[0m\r\n`)
+      this.prompt()
+      return
+    }
     const ins = F.instances.find((i) => i.id === m?.[2] && i.org_id === m?.[1])
     if (!ins) return this.fail('not_found', 'instance not found')
     const node = F.nodes.find((n) => n.id === ins.node_id)

@@ -65,7 +65,8 @@ type dispatcher struct {
 
 	envProxies EnvProxies // east-west proxies; nil: ApplyEnvProxies is refused
 
-	exec *execManager // interactive terminals; nil: refused
+	exec      *execManager    // interactive terminals; nil: refused
+	sandboxes *sandboxManager // isolated sandboxes; nil: refused
 
 	edge    EdgeApplier       // ingress edge proxy; nil: no edge on this node
 	relay   PanelRelayApplier // ingress panel relay; nil: unavailable
@@ -142,6 +143,11 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		d.handleExec(sessCtx, id, msg)
 		return
 	}
+	// Sandbox streaming execs bypass the command cache and semaphore like terminals.
+	if isSandboxExec(msg) {
+		d.handleSandboxExec(sessCtx, id, msg)
+		return
+	}
 	// OtelBatchAck may arrive with or without a request_id and must never block behind cmdSem.
 	if ack := msg.GetOtelBatchAck(); ack != nil {
 		if d.otel != nil {
@@ -196,7 +202,7 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 	// requester must not start a database client later. Durable commands keep agentCtx.
 	browseCtx := sessCtx
 	var browseCancel context.CancelFunc
-	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil {
+	if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetSandboxUsage() != nil {
 		browseCtx, browseCancel = context.WithTimeout(sessCtx, 10*time.Second)
 		if msg.GetDatabaseQuery() != nil {
 			d.addStream(id, browseCancel)
@@ -262,6 +268,10 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// A switchover runs while the deploy holding command slots waits for it, and a
 			// MySQL clone takes as long as the copy; the runner serializes per container.
 			sem = nil
+		case *agentpb.PanelMessage_SandboxFileOp, *agentpb.PanelMessage_SandboxSnapshotOp, *agentpb.PanelMessage_SandboxPoolSync, *agentpb.PanelMessage_SandboxUsage:
+			// Sandbox file/usage ops use their own bounded semaphore (8); snapshots and background
+			// pool syncs must not hold deploy command slots.
+			sem = nil
 		}
 		if sem != nil {
 			select {
@@ -294,9 +304,9 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 		// A command cut short by shutdown/disconnect is not cached, so its retry runs again.
 		// StopStream on a log stream is a normal end.
 		keep := ctx.Err() == nil
-		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil {
+		if msg.GetDatabaseBrowse() != nil || msg.GetDatabaseQuery() != nil || msg.GetExecuteMoe() != nil || msg.GetEdgeLogs() != nil || msg.GetStorageReport() != nil || msg.GetSandboxFileOp() != nil || msg.GetSandboxUsage() != nil {
 			keep = false
-		} // database rows must not remain in the result cache; reports have their own
+		} // database rows, live sandbox stats, and sandbox file contents must not remain in the result cache; reports have their own
 		if isLogs {
 			keep = keep || d.streamStopped(id)
 			d.removeStream(id)
@@ -350,6 +360,27 @@ func (d *dispatcher) handleExec(sessCtx context.Context, id string, msg *agentpb
 		m.resize(c.ExecResize)
 	case *agentpb.PanelMessage_ExecClose:
 		m.close(c.ExecClose.GetStreamId())
+	}
+}
+
+func isSandboxExec(msg *agentpb.PanelMessage) bool {
+	switch msg.GetCmd().(type) {
+	case *agentpb.PanelMessage_SandboxExecStart, *agentpb.PanelMessage_SandboxExecCancel:
+		return true
+	}
+	return false
+}
+
+func (d *dispatcher) handleSandboxExec(sessCtx context.Context, id string, msg *agentpb.PanelMessage) {
+	m := d.sandboxes
+	if m == nil {
+		m = newSandboxManager(d.log, nil, nil, nil, nil, netguard.Policy{}, d.send)
+	}
+	switch c := msg.GetCmd().(type) {
+	case *agentpb.PanelMessage_SandboxExecStart:
+		m.StartExec(sessCtx, id, c.SandboxExecStart)
+	case *agentpb.PanelMessage_SandboxExecCancel:
+		m.CancelExec(c.SandboxExecCancel.GetStreamId())
 	}
 }
 
@@ -1048,6 +1079,105 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return ok()
 
+	case *agentpb.PanelMessage_CreateSandbox:
+		req := c.CreateSandbox
+		defer func() {
+			clearBackupEnc(req.GetSnapshotEncryption())
+			for _, dk := range req.GetSnapshotDecryptionKeys() {
+				clearBackupEnc(dk)
+			}
+		}()
+		vals := append([]string(nil), req.GetRedact()...)
+		vals = append(vals, authSecrets(req.GetRegistryAuth())...)
+		if s3 := req.GetSnapshotS3(); s3 != nil && s3.GetSecretKey() != "" {
+			vals = append(vals, s3.GetSecretKey())
+		}
+		netMode := req.GetNetworkMode()
+		if netMode == "" {
+			netMode = string(core.SandboxNetworkIsolated)
+		}
+		for k, v := range req.GetEnv() {
+			if k == "HOME" || k == "TMPDIR" || (netMode == string(core.SandboxNetworkAllowlist) && (k == "NO_PROXY" || k == "no_proxy")) {
+				continue
+			}
+			if !core.PublicLogVariable(k, v) && v != "" {
+				vals = append(vals, v)
+			}
+		}
+		red := redact.New(vals)
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.trustRegistry(req.GetRegistryAuth()); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), red)
+		}
+		r, err := d.sandboxes.Create(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_CreateSandbox{CreateSandbox: r}}
+
+	case *agentpb.PanelMessage_DestroySandbox:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.sandboxes.Destroy(ctx, c.DestroySandbox); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_SandboxFileOp:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		r, err := d.sandboxes.FileOp(ctx, c.SandboxFileOp)
+		if err != nil {
+			return fail(err, nil)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxFile{SandboxFile: r}}
+
+	case *agentpb.PanelMessage_SandboxExposePort:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		r, err := d.sandboxes.ExposePort(ctx, c.SandboxExposePort)
+		if err != nil {
+			return fail(err, nil)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxExposePort{SandboxExposePort: r}}
+
+	case *agentpb.PanelMessage_SandboxSnapshotOp:
+		req := c.SandboxSnapshotOp
+		defer clearBackupEnc(req.GetEncryption())
+		red := redact.New([]string{req.GetTarget().GetSecretKey()})
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		r, err := d.sandboxes.Snapshot(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxSnapshot{SandboxSnapshot: r}}
+
+	case *agentpb.PanelMessage_SandboxPoolSync:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.sandboxes.SyncPool(ctx, c.SandboxPoolSync); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_SandboxUsage:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		r, err := d.sandboxes.Usage(ctx, c.SandboxUsage)
+		if err != nil {
+			return fail(err, nil)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxUsage{SandboxUsage: r}}
+
 	case *agentpb.PanelMessage_Mesh:
 		if d.meshNode != nil {
 			r, err := d.meshNode.join(ctx, c.Mesh, meshHostname(d.nodeID))
@@ -1102,19 +1232,6 @@ func (d *dispatcher) build(ctx context.Context, id string, req *agentpb.Build) *
 		}
 	}
 	vals = append(vals, authSecrets(req.GetPush())...)
-	if su := req.GetStaticUpload(); su != nil {
-		if tok := su.GetToken(); tok != "" {
-			vals = append(vals, tok)
-		}
-		if s3 := su.GetS3(); s3 != nil {
-			if k := s3.GetSecretKey(); k != "" {
-				vals = append(vals, k)
-			}
-			if ak := s3.GetAccessKey(); ak != "" {
-				vals = append(vals, ak)
-			}
-		}
-	}
 	red := redact.New(vals)
 	if d.builder == nil {
 		return &agentpb.CommandResult{Error: "builder not available on this node"}

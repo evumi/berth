@@ -283,6 +283,17 @@ func TestBearerScopeTable(t *testing.T) {
 		"POST /orgs/{org}/services/{service}/query":                       oauth.ScopeDatabasesQuery,
 		"GET /orgs/{org}/instances/{instance}/terminal":                   oauth.ScopeTerminal,
 		"POST /nodes/join-tokens":                                         oauth.ScopePlatformAdmin,
+		"POST /orgs/{org}/sandboxes":                                      oauth.ScopeSandboxesWrite,
+		"POST /orgs/{org}/sandboxes/templates":                            oauth.ScopeSandboxesWrite,
+		"PATCH /orgs/{org}/sandboxes/templates/{template}":                oauth.ScopeSandboxesWrite,
+		"DELETE /orgs/{org}/sandboxes/templates/{template}":               oauth.ScopeSandboxesWrite,
+		"POST /orgs/{org}/sandboxes/{sandbox}/exec":                       oauth.ScopeSandboxesWrite,
+		"GET /orgs/{org}/sandboxes/{sandbox}/exec/ws":                     oauth.ScopeSandboxesWrite,
+		"GET /orgs/{org}/sandboxes/{sandbox}/terminal":                    oauth.ScopeSandboxesWrite,
+		"GET /orgs/{org}/sandboxes/{sandbox}/files":                       oauth.ScopeSandboxesWrite,
+		"PUT /orgs/{org}/sandboxes/{sandbox}/files":                       oauth.ScopeSandboxesWrite,
+		"GET /platform/sandboxes/settings":                                oauth.ScopePlatformAdmin,
+		"PUT /platform/sandboxes/settings":                                oauth.ScopePlatformAdmin,
 	} {
 		if bearerScopes[key] != want {
 			t.Errorf("%s needs %s, table says %q", key, want, bearerScopes[key])

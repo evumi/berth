@@ -879,3 +879,15 @@
   .nodes-table .node-detail-cell { display: none; }
   .nodes-table .node-compact-facts { display: flex; }
 }
+
+/* Project architecture canvas animated flow edges (disabled under reduced motion). */
+@keyframes berth-canvas-dash {
+  to { stroke-dashoffset: -20; }
+}
+.canvas-edge-flow {
+  stroke-dasharray: 5 5;
+  animation: berth-canvas-dash 1.2s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .canvas-edge-flow { animation: none; }
+}
