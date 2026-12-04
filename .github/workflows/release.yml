@@ -121,7 +121,9 @@ jobs:
     steps:
     - uses: actions/checkout@v5
       with:
-        fetch-tags: true
+        # Tag pushes pass RELEASE_TAG explicitly and fail under actions/checkout shallow fetch-tags
+        # on annotated tags ("Cannot fetch both <sha> and refs/tags/vX.Y.Z to refs/tags/vX.Y.Z").
+        fetch-tags: ${{ !startsWith(github.ref, 'refs/tags/') }}
     - name: Use umask 022
       run: |
         echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
@@ -230,7 +232,9 @@ jobs:
         PY
     - uses: actions/checkout@v5
       with:
-        fetch-tags: true
+        # Tag pushes pass RELEASE_TAG explicitly and fail under actions/checkout shallow fetch-tags
+        # on annotated tags ("Cannot fetch both <sha> and refs/tags/vX.Y.Z to refs/tags/vX.Y.Z").
+        fetch-tags: ${{ !startsWith(github.ref, 'refs/tags/') }}
     - name: Use umask 022
       run: |
         echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
