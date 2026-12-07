@@ -118,8 +118,8 @@ func (m *Middleware) LoadUser(next http.Handler) http.Handler {
 				m.fail(w, r, ErrWrongAudience)
 				return
 			}
-			// Machine tokens must never ride internal MCP dispatch.
-			if b.IsMachine() && IsInternalDispatch(r.Context()) {
+			// Machine and single-sandbox tokens must never ride internal MCP dispatch.
+			if (b.IsMachine() || b.IsSandboxToken()) && IsInternalDispatch(r.Context()) {
 				m.fail(w, r, ErrWrongAudience)
 				return
 			}
@@ -198,6 +198,16 @@ func (m *Middleware) RequireMember(orgID func(*http.Request) string) func(http.H
 			if b := BearerFrom(r.Context()); b != nil {
 				if !b.HasOrg(id) {
 					m.fail(w, r, fmt.Errorf("org: %w", core.ErrNotFound))
+					return
+				}
+				if b.IsSandboxToken() {
+					// Single-sandbox tokens carry an eng placeholder membership scoped strictly by
+					// requireScope to ONLY their single bound sandbox_id and granted capabilities.
+					next.ServeHTTP(w, r.WithContext(WithMembership(r.Context(), &core.Membership{
+						OrgID:  id,
+						UserID: u.ID,
+						Role:   core.RoleEng,
+					})))
 					return
 				}
 				if b.IsMachine() {

@@ -14,8 +14,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,6 +29,8 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/redact"
+	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
 )
 
@@ -37,11 +42,30 @@ const (
 
 var azureWireServerIP = netip.MustParseAddr("168.63.129.16")
 
+const sandboxProxyPlaceholderPrefix = "berth-proxy-"
+
+var (
+	egressUpstreamNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	egressHeaderNameRE   = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+)
+
+// egressUpstream holds one host-side secret injection target in RAM only (NEVER persisted to disk).
+type egressUpstream struct {
+	name          string
+	targetBaseURL *url.URL
+	headerName    string
+	headerPrefix  string
+	secretValue   string
+}
+
 type allowlistEntry struct {
-	token   string
-	domains []string
-	bridge  string
-	gw      netip.Addr
+	token     string
+	domains   []string
+	bridge    string
+	gw        netip.Addr
+	upstreams map[string]egressUpstream // memory-only, cleared on unregister/shutdown
+	ctx       context.Context
+	cancel    context.CancelFunc
 }
 
 type proxyListener struct {
@@ -99,10 +123,10 @@ type sandboxEgressProxy struct {
 	opMu sync.Mutex
 
 	mu           sync.Mutex
-	entries      map[string]allowlistEntry          // sandboxID -> token + normalized domain patterns
-	listeners    map[netip.Addr]*proxyListener      // gw -> active HTTP proxy listener
+	entries      map[string]allowlistEntry           // sandboxID -> token + normalized domain patterns
+	listeners    map[netip.Addr]*proxyListener       // gw -> active HTTP proxy listener
 	tunnels      map[string]map[*tunnelPair]struct{} // sandboxID -> active CONNECT tunnels
-	reserved     map[string]int                     // sandboxID -> reserved + active tunnel count
+	reserved     map[string]int                      // sandboxID -> reserved + active tunnel count
 	totalTunnels int
 	tr           *http.Transport
 }
@@ -196,6 +220,73 @@ func (p *sandboxEgressProxy) RegisterOnBridge(ctx context.Context, sandboxID str
 }
 
 func (p *sandboxEgressProxy) registerOnBridge(ctx context.Context, sandboxID string, rawDomains []string, bridge string, gw netip.Addr) (*docker.SandboxProxyConfig, bool, error) {
+	return p.registerOnBridgeWithSecrets(ctx, sandboxID, rawDomains, nil, bridge, gw)
+}
+
+func (p *sandboxEgressProxy) parseEgressUpstreams(secrets []*agentpb.SandboxEgressSecret) (map[string]egressUpstream, []string, error) {
+	if len(secrets) == 0 {
+		return nil, nil, nil
+	}
+	if len(secrets) > core.MaxSandboxEgressSecrets {
+		return nil, nil, fmt.Errorf("at most %d egress secrets are allowed", core.MaxSandboxEgressSecrets)
+	}
+	ups := make(map[string]egressUpstream, len(secrets))
+	extraDomains := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		name := strings.ToLower(strings.TrimSpace(s.GetName()))
+		if !egressUpstreamNameRE.MatchString(name) {
+			return nil, nil, fmt.Errorf("invalid egress secret name %q", s.GetName())
+		}
+		if _, dup := ups[name]; dup {
+			return nil, nil, fmt.Errorf("duplicate egress secret name %q", name)
+		}
+		rawURL := strings.TrimSpace(s.GetTargetBaseUrl())
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+			return nil, nil, fmt.Errorf("invalid egress secret target_base_url for %q", name)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "https" && !(p.policy.AllowLocal && scheme == "http") {
+			return nil, nil, fmt.Errorf("egress secret %q target_base_url must use https", name)
+		}
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if !p.policy.AllowLocal {
+			if strings.Contains(host, "*") {
+				return nil, nil, fmt.Errorf("egress secret %q target host must not use wildcards", name)
+			}
+			if err := validateEgressDomainPattern(host); err != nil {
+				return nil, nil, fmt.Errorf("egress secret %q target host: %w", name, err)
+			}
+		}
+		hdr := strings.TrimSpace(s.GetHeaderName())
+		if !egressHeaderNameRE.MatchString(hdr) || strings.EqualFold(hdr, "host") || strings.EqualFold(hdr, "connection") ||
+			strings.EqualFold(hdr, "content-length") || strings.EqualFold(hdr, "transfer-encoding") {
+			return nil, nil, fmt.Errorf("invalid egress secret header_name %q for %q", hdr, name)
+		}
+		val := s.GetSecretValue()
+		if val == "" || strings.ContainsAny(val, "\r\n\x00") {
+			return nil, nil, fmt.Errorf("invalid egress secret value for %q", name)
+		}
+		prefix := s.GetHeaderPrefix()
+		if strings.ContainsAny(prefix, "\r\n\x00") {
+			return nil, nil, fmt.Errorf("invalid egress secret header_prefix for %q", name)
+		}
+		u.Path = strings.TrimRight(u.Path, "/")
+		ups[name] = egressUpstream{
+			name:          name,
+			targetBaseURL: u,
+			headerName:    http.CanonicalHeaderKey(hdr),
+			headerPrefix:  prefix,
+			secretValue:   val,
+		}
+		if !p.policy.AllowLocal {
+			extraDomains = append(extraDomains, host)
+		}
+	}
+	return ups, extraDomains, nil
+}
+
+func (p *sandboxEgressProxy) registerOnBridgeWithSecrets(ctx context.Context, sandboxID string, rawDomains []string, secrets []*agentpb.SandboxEgressSecret, bridge string, gw netip.Addr) (*docker.SandboxProxyConfig, bool, error) {
 	if sandboxID == "" {
 		return nil, false, errors.New("sandbox_id is required")
 	}
@@ -206,8 +297,13 @@ func (p *sandboxEgressProxy) registerOnBridge(ctx context.Context, sandboxID str
 	if bridge == "" {
 		bridge = docker.SandboxBridgeName
 	}
-	domains := core.NormalizeEgressAllowlist(rawDomains)
-	if len(domains) == 0 {
+	upstreams, extraDomains, err := p.parseEgressUpstreams(secrets)
+	if err != nil {
+		return nil, false, err
+	}
+	mergedDomains := append(append([]string(nil), rawDomains...), extraDomains...)
+	domains := core.NormalizeEgressAllowlist(mergedDomains)
+	if len(domains) == 0 && len(upstreams) == 0 {
 		return nil, false, errors.New("allowlist network_mode requires at least one allowed domain")
 	}
 	if len(domains) > core.MaxSandboxEgressDomains {
@@ -266,11 +362,21 @@ func (p *sandboxEgressProxy) registerOnBridge(ctx context.Context, sandboxID str
 	}
 
 	p.mu.Lock()
+	var entryCtx context.Context
+	var entryCancel context.CancelFunc
+	if hadEntry && prev.ctx != nil && prev.cancel != nil && prev.ctx.Err() == nil {
+		entryCtx, entryCancel = prev.ctx, prev.cancel
+	} else {
+		entryCtx, entryCancel = context.WithCancel(context.Background())
+	}
 	p.entries[sandboxID] = allowlistEntry{
-		token:   token,
-		domains: domains,
-		bridge:  bridge,
-		gw:      gw,
+		token:     token,
+		domains:   domains,
+		bridge:    bridge,
+		gw:        gw,
+		upstreams: upstreams,
+		ctx:       entryCtx,
+		cancel:    entryCancel,
 	}
 	addr := pl.addr
 	p.mu.Unlock()
@@ -279,10 +385,27 @@ func (p *sandboxEgressProxy) registerOnBridge(ctx context.Context, sandboxID str
 		p.log.Warn("persist sandbox egress proxy state failed", "err", err)
 	}
 
+	var upEnv map[string]string
+	if len(secrets) > 0 {
+		upEnv = make(map[string]string, len(secrets)*2)
+		placeholder := sandboxProxyPlaceholderPrefix + token
+		for _, s := range secrets {
+			name := strings.ToLower(strings.TrimSpace(s.GetName()))
+			if k := strings.TrimSpace(s.GetEnvBaseUrl()); k != "" {
+				upEnv[k] = fmt.Sprintf("http://%s/upstreams/%s/%s", addr, sandboxID, name)
+			}
+			if k := strings.TrimSpace(s.GetEnvPlaceholder()); k != "" {
+				upEnv[k] = placeholder
+			}
+		}
+	}
+
 	return &docker.SandboxProxyConfig{
-		URL:      fmt.Sprintf("http://%s:%s@%s", sandboxID, token, addr),
-		Username: sandboxID,
-		Password: token,
+		URL:         fmt.Sprintf("http://%s:%s@%s", sandboxID, token, addr),
+		Username:    sandboxID,
+		Password:    token,
+		GatewayHost: gw.String(),
+		UpstreamEnv: upEnv,
 	}, preserved, nil
 }
 
@@ -301,6 +424,7 @@ func (p *sandboxEgressProxy) Unregister(ctx context.Context, sandboxID string) {
 		return
 	}
 	delete(p.entries, sandboxID)
+	entryCancel := entry.cancel
 
 	gwInUse := false
 	for _, e := range p.entries {
@@ -322,7 +446,10 @@ func (p *sandboxEgressProxy) Unregister(ctx context.Context, sandboxID string) {
 	}
 	p.mu.Unlock()
 
-	// Forcibly terminate every active CONNECT tunnel belonging to the destroyed sandbox (H7).
+	// Forcibly terminate every active CONNECT tunnel and in-flight HTTP/upstream request belonging to the destroyed sandbox (H7/B13).
+	if entryCancel != nil {
+		entryCancel()
+	}
 	closeTunnelPairs(tunnels)
 
 	if stopped != nil {
@@ -425,11 +552,14 @@ func (p *sandboxEgressProxy) Restore(ctx context.Context, surviving map[string]b
 			if ebr == "" {
 				ebr = br
 			}
+			ectx, ecancel := context.WithCancel(context.Background())
 			p.entries[e.SandboxID] = allowlistEntry{
 				token:   e.Token,
 				domains: e.Domains,
 				bridge:  ebr,
 				gw:      gw,
+				ctx:     ectx,
+				cancel:  ecancel,
 			}
 		}
 		p.mu.Unlock()
@@ -474,6 +604,12 @@ func (p *sandboxEgressProxy) Close() {
 	for _, pl := range p.listeners {
 		listeners = append(listeners, pl)
 	}
+	var entryCancels []context.CancelFunc
+	for _, e := range p.entries {
+		if e.cancel != nil {
+			entryCancels = append(entryCancels, e.cancel)
+		}
+	}
 	clear(p.listeners)
 	clear(p.entries)
 	tr := p.tr
@@ -481,6 +617,9 @@ func (p *sandboxEgressProxy) Close() {
 	tunnels := p.detachAllTunnelsLocked()
 	p.mu.Unlock()
 
+	for _, fn := range entryCancels {
+		fn()
+	}
 	closeTunnelPairs(tunnels)
 	for _, pl := range listeners {
 		_ = pl.srv.Close()
@@ -811,6 +950,10 @@ func closeTunnelPairs(pairs []*tunnelPair) {
 }
 
 func (p *sandboxEgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodConnect && r.URL != nil && r.URL.Scheme == "" && strings.HasPrefix(r.URL.Path, "/upstreams/") {
+		p.handleUpstreamInject(w, r)
+		return
+	}
 	sandboxID, domains, ok := p.authenticate(r)
 	if !ok {
 		w.Header().Set("Proxy-Authenticate", `Basic realm="berth-sandbox"`)
@@ -821,7 +964,220 @@ func (p *sandboxEgressProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r, sandboxID, domains)
 		return
 	}
-	p.handlePlainHTTP(w, r, domains)
+	p.handlePlainHTTP(w, r, sandboxID, domains)
+}
+
+func combineSandboxCtx(reqCtx, entryCtx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	base := reqCtx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		base, cancel = context.WithTimeout(reqCtx, timeout)
+	} else {
+		base, cancel = context.WithCancel(reqCtx)
+	}
+	if entryCtx == nil {
+		return base, cancel
+	}
+	stop := context.AfterFunc(entryCtx, cancel)
+	return base, func() {
+		stop()
+		cancel()
+	}
+}
+
+func containsTraversalOrBackslash(raw string) bool {
+	if strings.Contains(raw, `\`) {
+		return true
+	}
+	low := strings.ToLower(raw)
+	if strings.Contains(low, "%2e") || strings.Contains(low, "%5c") {
+		return true
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// handleUpstreamInject proxies requests from /upstreams/<sandbox_id>/<name>[/<suffix>] to the
+// pinned HTTPS target_base_url, injecting the real secret header strictly on the host side so
+// upstream API keys never enter container env or memory checkpoints.
+func (p *sandboxEgressProxy) handleUpstreamInject(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/upstreams/")
+	sbxID, rest, ok := strings.Cut(trimmed, "/")
+	if !ok || sbxID == "" || rest == "" {
+		http.Error(w, "unauthorized upstream request", http.StatusUnauthorized)
+		return
+	}
+	name, suffix, hasSuffix := strings.Cut(rest, "/")
+	name = strings.ToLower(strings.TrimSpace(name))
+	if name == "" {
+		http.Error(w, "unauthorized upstream request", http.StatusUnauthorized)
+		return
+	}
+
+	p.mu.Lock()
+	entry, exists := p.entries[sbxID]
+	var up egressUpstream
+	var hasUp bool
+	if exists {
+		up, hasUp = entry.upstreams[name]
+	}
+	tr := p.tr
+	p.mu.Unlock()
+	if !exists || !hasUp || tr == nil {
+		// Uniform 401 prevents probing sandbox/upstream existence (B13).
+		http.Error(w, "unauthorized upstream request", http.StatusUnauthorized)
+		return
+	}
+
+	wantPlaceholder := sandboxProxyPlaceholderPrefix + entry.token
+	if !matchPlaceholderCredential(r, up.headerName, up.headerPrefix, wantPlaceholder) {
+		http.Error(w, "unauthorized upstream request", http.StatusUnauthorized)
+		return
+	}
+
+	if !p.reserveTunnel(sbxID) {
+		http.Error(w, "too many active proxy requests", http.StatusTooManyRequests)
+		return
+	}
+	defer p.releaseTunnel(sbxID, nil)
+
+	target := *up.targetBaseURL
+	target.RawPath = ""
+	if hasSuffix && suffix != "" {
+		rawEscaped := r.URL.EscapedPath()
+		if containsTraversalOrBackslash(suffix) || containsTraversalOrBackslash(rawEscaped) {
+			http.Error(w, "invalid upstream path", http.StatusBadRequest)
+			return
+		}
+		cleaned := path.Clean("/" + suffix)
+		if strings.HasPrefix(cleaned, "/..") {
+			http.Error(w, "invalid upstream path", http.StatusBadRequest)
+			return
+		}
+		target.Path = strings.TrimRight(target.Path, "/") + cleaned
+	}
+	target.RawQuery = r.URL.RawQuery
+
+	timeout := p.idleTimeout
+	if timeout <= 0 {
+		timeout = defaultSandboxProxyIdleTimeout
+	}
+	reqCtx, cancelReq := combineSandboxCtx(r.Context(), entry.ctx, timeout)
+	defer cancelReq()
+
+	outReq := r.Clone(reqCtx)
+	outReq.RequestURI = ""
+	outReq.URL = &target
+	outReq.Host = target.Host
+	outReq.Header.Del("Host")
+	outReq.Header.Del("X-Berth-Proxy-Token")
+	outReq.Header.Del(up.headerName)
+	// Strip ANY header value across all slices containing the proxy placeholder or raw token (B13).
+	for k, vals := range outReq.Header {
+		kept := vals[:0]
+		for _, v := range vals {
+			if strings.Contains(v, wantPlaceholder) || (entry.token != "" && strings.Contains(v, entry.token)) {
+				continue
+			}
+			kept = append(kept, v)
+		}
+		if len(kept) == 0 {
+			delete(outReq.Header, k)
+		} else {
+			outReq.Header[k] = kept
+		}
+	}
+	for _, h := range proxyHopHeaders {
+		outReq.Header.Del(h)
+	}
+	outReq.Header.Set(up.headerName, up.headerPrefix+up.secretValue)
+
+	resp, err := tr.RoundTrip(outReq)
+	if err != nil {
+		if errors.Is(err, netguard.ErrNotAllowed) {
+			http.Error(w, "egress destination address not allowed", http.StatusForbidden)
+			return
+		}
+		http.Error(w, "upstream request failed", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	// Never echo the injected host-side secret back to the sandbox container (B13).
+	red := redact.New([]string{up.secretValue})
+	for _, h := range proxyHopHeaders {
+		resp.Header.Del(h)
+	}
+	// Redacting the response body can change byte length if the upstream echoes the secret.
+	resp.Header.Del("Content-Length")
+	for k, vs := range resp.Header {
+		for _, v := range vs {
+			w.Header().Add(k, red.String(v))
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	fl, canFlush := w.(http.Flusher)
+	redStream := redact.NewStream(red)
+	buf := make([]byte, 16<<10)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			out := redStream.Write(buf[:n])
+			if len(out) > 0 {
+				if _, werr := w.Write(out); werr != nil {
+					return
+				}
+				if canFlush {
+					fl.Flush()
+				}
+			}
+		}
+		if rerr != nil {
+			if tail := redStream.Flush(); len(tail) > 0 {
+				_, _ = w.Write(tail)
+				if canFlush {
+					fl.Flush()
+				}
+			}
+			return
+		}
+	}
+}
+
+func matchPlaceholderCredential(r *http.Request, headerName, headerPrefix, want string) bool {
+	check := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return false
+		}
+		if subtle.ConstantTimeCompare([]byte(raw), []byte(want)) == 1 {
+			return true
+		}
+		if headerPrefix != "" && strings.HasPrefix(raw, headerPrefix) {
+			stripped := strings.TrimSpace(strings.TrimPrefix(raw, headerPrefix))
+			if subtle.ConstantTimeCompare([]byte(stripped), []byte(want)) == 1 {
+				return true
+			}
+		}
+		if strings.HasPrefix(strings.ToLower(raw), "bearer ") {
+			stripped := strings.TrimSpace(raw[7:])
+			if subtle.ConstantTimeCompare([]byte(stripped), []byte(want)) == 1 {
+				return true
+			}
+		}
+		return false
+	}
+	if check(r.Header.Get(headerName)) {
+		return true
+	}
+	if check(r.Header.Get("X-Berth-Proxy-Token")) {
+		return true
+	}
+	return check(r.Header.Get("Authorization"))
 }
 
 func (p *sandboxEgressProxy) handleConnect(w http.ResponseWriter, r *http.Request, sandboxID string, domains []string) {
@@ -907,7 +1263,7 @@ func requestHostOnly(hostport string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.Trim(hostport, "[]")), ".")
 }
 
-func (p *sandboxEgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request, domains []string) {
+func (p *sandboxEgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request, sandboxID string, domains []string) {
 	if r.URL == nil || strings.ToLower(r.URL.Scheme) != "http" || r.URL.Hostname() == "" {
 		http.Error(w, "only http:// requests or CONNECT tunnels are supported", http.StatusBadRequest)
 		return
@@ -929,20 +1285,34 @@ func (p *sandboxEgressProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "Host header must match request URL host", http.StatusForbidden)
 		return
 	}
-	outReq := r.Clone(r.Context())
+	if !p.reserveTunnel(sandboxID) {
+		http.Error(w, "too many active proxy requests", http.StatusTooManyRequests)
+		return
+	}
+	defer p.releaseTunnel(sandboxID, nil)
+
+	p.mu.Lock()
+	tr := p.tr
+	entry := p.entries[sandboxID]
+	p.mu.Unlock()
+	if tr == nil {
+		http.Error(w, "proxy shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	timeout := p.idleTimeout
+	if timeout <= 0 {
+		timeout = defaultSandboxProxyIdleTimeout
+	}
+	reqCtx, cancelReq := combineSandboxCtx(r.Context(), entry.ctx, timeout)
+	defer cancelReq()
+
+	outReq := r.Clone(reqCtx)
 	outReq.RequestURI = ""
 	outReq.URL.User = nil
 	outReq.Host = r.URL.Host
 	outReq.Header.Del("Host")
 	for _, h := range proxyHopHeaders {
 		outReq.Header.Del(h)
-	}
-	p.mu.Lock()
-	tr := p.tr
-	p.mu.Unlock()
-	if tr == nil {
-		http.Error(w, "proxy shutting down", http.StatusServiceUnavailable)
-		return
 	}
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {

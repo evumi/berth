@@ -22,7 +22,7 @@ jobs:
   # a release tag already names its commit; untagged main pushes still validate.
   branch-push-gate:
     if: github.event_name == 'push' && github.ref_type == 'branch'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -43,7 +43,7 @@ jobs:
     # !cancelled(): run when the gate was skipped (tag push, manual run) or failed (validate
     # rather than silently skip).
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' }}"
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       matrix: "${{ steps.plan.outputs.matrix }}"
@@ -60,7 +60,7 @@ jobs:
     needs: [branch-push-gate, plan-go-shards]
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' && needs.plan-go-shards.result == 'success' }}"
     # Four vCPUs per shard: splits the ~9.5m full race suite into 3 balanced ~3.8m shards.
-    runs-on: sengi-basic-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       valkey:
@@ -116,7 +116,7 @@ jobs:
     name: Validate main (web, SDKs, CLI, smoke build)
     needs: branch-push-gate
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' && github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') }}"
-    runs-on: sengi-basic-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
     - uses: actions/checkout@v5
@@ -208,7 +208,7 @@ jobs:
     needs: [branch-push-gate, go-tests]
     # Runs only after all 3 full Go race shards succeed, for v* release tags and manual dispatches.
     if: "${{ !cancelled() && needs.branch-push-gate.outputs.tag == '' && needs.go-tests.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') }}"
-    runs-on: sengi-basic-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     concurrency:
       group: berth-r2-publish

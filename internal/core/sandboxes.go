@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -12,10 +13,60 @@ type SandboxStatus string
 const (
 	SandboxCreating SandboxStatus = "creating"
 	SandboxRunning  SandboxStatus = "running"
+	SandboxPausing  SandboxStatus = "pausing"
+	SandboxPaused   SandboxStatus = "paused"
+	SandboxResuming SandboxStatus = "resuming"
+	SandboxStarting SandboxStatus = "starting"
 	SandboxStopping SandboxStatus = "stopping"
 	SandboxStopped  SandboxStatus = "stopped"
 	SandboxExpired  SandboxStatus = "expired"
 	SandboxFailed   SandboxStatus = "failed"
+)
+
+// SandboxStorageMode controls where /home/user lives.
+type SandboxStorageMode string
+
+const (
+	// SandboxStorageTmpfs mounts /home/user as a RAM-backed bounded tmpfs (default).
+	SandboxStorageTmpfs SandboxStorageMode = "tmpfs"
+	// SandboxStorageVolume mounts a persistent named volume on /home/user (survives stop/start).
+	SandboxStorageVolume SandboxStorageMode = "volume"
+)
+
+// SandboxWorkspaceMode controls write access to /home/user inside the sandbox.
+type SandboxWorkspaceMode string
+
+const (
+	// SandboxWorkspaceWrite allows writing inside /home/user and /tmp (default).
+	SandboxWorkspaceWrite SandboxWorkspaceMode = "workspace-write"
+	// SandboxWorkspaceReadOnly mounts /home/user read-only for code review / audit agents.
+	SandboxWorkspaceReadOnly SandboxWorkspaceMode = "read-only"
+)
+
+// SandboxLifecycleMode controls whether a sandbox obeys the 24h ephemeral cap or persists.
+type SandboxLifecycleMode string
+
+const (
+	SandboxLifecycleEphemeral  SandboxLifecycleMode = "ephemeral"
+	SandboxLifecyclePersistent SandboxLifecycleMode = "persistent"
+)
+
+// SandboxIdleAction controls what happens when an idle sandbox reaches expires_at.
+type SandboxIdleAction string
+
+const (
+	SandboxIdleKill  SandboxIdleAction = "kill"
+	SandboxIdleStop  SandboxIdleAction = "stop"
+	SandboxIdlePause SandboxIdleAction = "pause"
+)
+
+// SandboxCheckpointState tracks the latest memory checkpoint for a sandbox.
+type SandboxCheckpointState string
+
+const (
+	SandboxCheckpointNone     SandboxCheckpointState = "none"
+	SandboxCheckpointLocal    SandboxCheckpointState = "local"
+	SandboxCheckpointArchived SandboxCheckpointState = "archived"
 )
 
 // SandboxNetworkMode controls outbound network reachability for a sandbox container.
@@ -57,6 +108,8 @@ const (
 	DefaultSandboxDiskMB             = 256
 	MinSandboxDiskMB                 = 64
 	MaxSandboxDiskMBLimit            = 4096
+	MinSandboxVolumeDiskMB           = 256
+	MaxSandboxVolumeDiskMBLimit      = 51200 // 50 GiB
 	DefaultSandboxPids               = 256
 	MinSandboxPids                   = 32
 	MaxSandboxPids                   = 2048
@@ -64,31 +117,203 @@ const (
 	MinSandboxIdleTimeoutSeconds     = 60
 	MaxSandboxIdleTimeoutSeconds     = 3600
 	MaxSandboxHardLifetime           = 24 * time.Hour
+	DefaultPersistentMaxLifetime     = 30 * 24 * time.Hour
 
 	DefaultSandboxExecTimeoutMS = 60_000
 	MinSandboxExecTimeoutMS     = 1_000
 	MaxSandboxExecTimeoutMS     = 600_000
 
-	MaxSandboxFileBytes         = 4 << 20   // 4 MiB
-	MaxSandboxSyncOutputBytes   = 2 << 20   // 2 MiB
-	MaxSandboxStreamOutputBytes = 32 << 20  // 32 MiB
-	MaxSandboxStdinBytes        = 1 << 20   // 1 MiB
-	MaxSandboxPreviewPorts      = 2
+	MaxSandboxFileBytes             = 4 << 20   // 4 MiB (control-plane JSON API)
+	DefaultSandboxStreamFileBytes   = 256 << 20 // 256 MiB (direct data plane default)
+	MaxSandboxStreamFileBytes       = 1 << 30   // 1 GiB (direct data plane hard cap)
+	MaxSandboxSyncOutputBytes       = 2 << 20   // 2 MiB
+	MaxSandboxStreamOutputBytes     = 32 << 20  // 32 MiB
+	MaxSandboxStdinBytes            = 1 << 20   // 1 MiB
+	MaxSandboxPreviewPorts          = 2
 	MaxSandboxEgressDomains         = 64
-	MaxSandboxSnapshotBytes         = 256 << 20 // 256 MiB
+	MaxSandboxEgressSecrets         = 16
+	MaxSandboxSnapshotBytes         = 2 << 30 // 2 GiB
+	MaxSandboxCheckpointBytes       = 4 << 30 // 4 GiB
 	MaxCustomSandboxTemplatesPerOrg = 50
 	SandboxRetentionDays            = 7
+	SandboxUsageSliceRetentionDays  = 90
 
 	// Org quota defaults when neither the org nor the panel sets an explicit limit.
-	DefaultMaxSandboxes       = 10
-	DefaultMaxSandboxCPUMilli = 8000
-	DefaultMaxSandboxMemoryMB = 8192
+	DefaultMaxSandboxes        = 10
+	DefaultMaxSandboxCPUMilli  = 8000
+	DefaultMaxSandboxMemoryMB  = 8192
+	DefaultMaxPausedSandboxes  = 50
+	DefaultMaxSandboxStorageGB = 50
 )
 
 // SandboxEnvMeta stores the non-secret summary of one sandbox environment variable.
 type SandboxEnvMeta struct {
 	Key   string `json:"key"`
 	Last4 string `json:"last4"`
+}
+
+// SandboxEgressSecretInput declares one host-side proxy credential injection rule.
+// The real secret value is sealed with the org DEK and injected by the host egress proxy
+// rather than entering the container environment or memory checkpoints.
+type SandboxEgressSecretInput struct {
+	Name           string `json:"name"`
+	TargetBaseURL  string `json:"target_base_url"`
+	HeaderName     string `json:"header_name"`
+	HeaderPrefix   string `json:"header_prefix,omitempty"`
+	Value          string `json:"secret_value"`
+	EnvBaseURL     string `json:"env_base_url,omitempty"`
+	EnvPlaceholder string `json:"env_placeholder,omitempty"`
+}
+
+// UnmarshalJSON accepts both "secret_value" (canonical) and "value" (alias) so SDKs, Web UI,
+// API callers, and previously sealed DB payloads all decode cleanly.
+func (s *SandboxEgressSecretInput) UnmarshalJSON(data []byte) error {
+	type wire struct {
+		Name           string `json:"name"`
+		TargetBaseURL  string `json:"target_base_url"`
+		HeaderName     string `json:"header_name"`
+		HeaderPrefix   string `json:"header_prefix"`
+		SecretValue    string `json:"secret_value"`
+		Value          string `json:"value"`
+		EnvBaseURL     string `json:"env_base_url"`
+		EnvPlaceholder string `json:"env_placeholder"`
+	}
+	var w wire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	val := w.SecretValue
+	if val == "" {
+		val = w.Value
+	}
+	*s = SandboxEgressSecretInput{
+		Name:           w.Name,
+		TargetBaseURL:  w.TargetBaseURL,
+		HeaderName:     w.HeaderName,
+		HeaderPrefix:   w.HeaderPrefix,
+		Value:          val,
+		EnvBaseURL:     w.EnvBaseURL,
+		EnvPlaceholder: w.EnvPlaceholder,
+	}
+	return nil
+}
+
+// SandboxEgressSecretMeta is the non-secret API view of one host-side egress secret rule.
+type SandboxEgressSecretMeta struct {
+	Name           string `json:"name"`
+	TargetBaseURL  string `json:"target_base_url"`
+	HeaderName     string `json:"header_name"`
+	HeaderPrefix   string `json:"header_prefix,omitempty"`
+	EnvBaseURL     string `json:"env_base_url,omitempty"`
+	EnvPlaceholder string `json:"env_placeholder,omitempty"`
+	Last4          string `json:"last4"`
+}
+
+// SandboxTokenIssueResult is returned once when minting a per-sandbox scoped token (bst_v1.*).
+type SandboxTokenIssueResult struct {
+	Token        string    `json:"token"`
+	JTI          string    `json:"jti"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	Capabilities []string  `json:"capabilities"`
+	Epoch        int       `json:"epoch"`
+	DataURL      string    `json:"data_url,omitempty"`
+	FallbackURL  string    `json:"fallback_url"`
+}
+
+// SandboxProcess describes one managed background process inside a running sandbox.
+type SandboxProcess struct {
+	ID         string    `json:"id"`
+	Tag        string    `json:"tag,omitempty"`
+	CmdSummary string    `json:"cmd_summary"`
+	Status     string    `json:"status"` // "running" | "exited" | "killed"
+	ExitCode   int       `json:"exit_code"`
+	StartedAt  time.Time `json:"started_at"`
+	ExitedAt   time.Time `json:"exited_at,omitzero"`
+}
+
+// SandboxCodeContext describes one stateful code interpreter kernel context.
+type SandboxCodeContext struct {
+	ID        string    `json:"id"`
+	Language  string    `json:"language"`
+	Cwd       string    `json:"cwd,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SandboxCodeOutputItem carries rich MIME outputs from one code execution cell.
+type SandboxCodeOutputItem struct {
+	Text       string `json:"text,omitempty"`
+	HTML       string `json:"html,omitempty"`
+	Markdown   string `json:"markdown,omitempty"`
+	SVG        string `json:"svg,omitempty"`
+	PNGBase64  string `json:"png_base64,omitempty"`
+	JPEGBase64 string `json:"jpeg_base64,omitempty"`
+	JSON       string `json:"json,omitempty"`
+}
+
+// SandboxCodeError describes an uncaught exception from a code interpreter execution.
+type SandboxCodeError struct {
+	Name      string `json:"name"`
+	Value     string `json:"value"`
+	Traceback string `json:"traceback,omitempty"`
+}
+
+// SandboxCodeRunResult is the structured result of one stateful code execution.
+type SandboxCodeRunResult struct {
+	ContextID      string                  `json:"context_id,omitempty"`
+	Stdout         string                  `json:"stdout"`
+	Stderr         string                  `json:"stderr"`
+	Results        []SandboxCodeOutputItem `json:"results,omitempty"`
+	Error          *SandboxCodeError       `json:"error,omitempty"`
+	ExecutionCount int                     `json:"execution_count"`
+	DurationMS     int64                   `json:"duration_ms"`
+}
+
+// SandboxUsageSlice is one immutable metering slice stored in sandbox_usage_slices.
+type SandboxUsageSlice struct {
+	OrgID             string             `json:"org_id"`
+	ProjectID         string             `json:"project_id,omitempty"`
+	SandboxID         string             `json:"sandbox_id"`
+	ExternalUserID    string             `json:"external_user_id,omitempty"`
+	Template          string             `json:"template,omitempty"`
+	NodeID            string             `json:"node_id,omitempty"`
+	State             SandboxStatus      `json:"state"`
+	StorageMode       SandboxStorageMode `json:"storage_mode"`
+	CPUMilli          int                `json:"cpu_milli"`
+	MemoryMB          int                `json:"memory_mb"`
+	DiskMB            int                `json:"disk_mb"`
+	WindowStart       time.Time          `json:"window_start"`
+	DurationSeconds   int64              `json:"duration_seconds"`
+	VCPUSeconds       float64            `json:"vcpu_seconds"`
+	CPUCoreSeconds    float64            `json:"cpu_core_seconds"`
+	MemoryGiBSeconds  float64            `json:"memory_gib_seconds"`
+	StorageGiBSeconds float64            `json:"storage_gib_seconds"`
+	NetRxBytes        int64              `json:"net_rx_bytes"`
+	NetTxBytes        int64              `json:"net_tx_bytes"`
+	DataRxBytes       int64              `json:"data_rx_bytes"`
+	DataTxBytes       int64              `json:"data_tx_bytes"`
+	ExecCount         int64              `json:"exec_count"`
+}
+
+// SandboxUsageBucket is one aggregated metering row returned by GET /orgs/{org}/sandboxes/usage.
+type SandboxUsageBucket struct {
+	Bucket           string  `json:"bucket,omitempty"`
+	ProjectID        string  `json:"project_id,omitempty"`
+	ExternalUserID   string  `json:"external_user_id,omitempty"`
+	Template         string  `json:"template,omitempty"`
+	SandboxID        string  `json:"sandbox_id,omitempty"`
+	ActiveSeconds    int64   `json:"active_seconds"`
+	PausedSeconds    int64   `json:"paused_seconds"`
+	StoppedSeconds   int64   `json:"stopped_seconds"`
+	VCPUSeconds      float64 `json:"vcpu_seconds"`
+	CPUCoreSeconds   float64 `json:"cpu_core_seconds"`
+	MemoryGiBSeconds float64 `json:"memory_gib_seconds"`
+	StorageGiBHours  float64 `json:"storage_gib_hours"`
+	NetRxBytes       int64   `json:"net_rx_bytes"`
+	NetTxBytes       int64   `json:"net_tx_bytes"`
+	DataRxBytes      int64   `json:"data_rx_bytes"`
+	DataTxBytes      int64   `json:"data_tx_bytes"`
+	ExecCount        int64   `json:"exec_count"`
 }
 
 // SandboxPreviewPort is one temporary HTTPS preview port exposed on a running sandbox (P1a).
@@ -104,38 +329,55 @@ type SandboxPreviewPort struct {
 
 // Sandbox is one org-scoped ephemeral isolated execution container.
 type Sandbox struct {
-	ID                   string               `json:"id"`
-	OrgID                string               `json:"org_id"`
-	ProjectID            string               `json:"project_id,omitempty"`
-	CreatedBy            string               `json:"created_by,omitempty"`
-	Name                 string               `json:"name,omitempty"`
-	Template             string               `json:"template,omitempty"`
-	Image                string               `json:"image"`
-	RegistryCredentialID string               `json:"registry_credential_id,omitempty"`
-	NodeID               string               `json:"node_id,omitempty"`
-	ContainerID          string               `json:"container_id,omitempty"`
-	Status               SandboxStatus        `json:"status"`
-	CPUMilli             int                  `json:"cpu_milli"`
-	MemoryMB             int                  `json:"memory_mb"`
-	DiskMB               int                  `json:"disk_mb"`
-	PidsLimit            int                  `json:"pids_limit"`
-	NetworkMode          SandboxNetworkMode   `json:"network_mode"`
-	EgressAllowlist      []string             `json:"egress_allowlist,omitempty"`
-	RuntimeMode          SandboxRuntimeMode   `json:"runtime_mode"`
-	RootfsMode           SandboxRootfsMode    `json:"rootfs_mode"`
-	EnvCiphertext        []byte               `json:"-"`
-	EnvNonce             []byte               `json:"-"`
-	EnvMeta              []SandboxEnvMeta     `json:"env"`
-	PreviewPorts         []SandboxPreviewPort `json:"preview_ports,omitempty"`
-	FromSnapshotID       string               `json:"from_snapshot_id,omitempty"`
-	IdleTimeoutSeconds   int                  `json:"idle_timeout_seconds"`
-	LastActivityAt       time.Time            `json:"last_activity_at"`
-	ExpiresAt            time.Time            `json:"expires_at"`
-	HardExpiresAt        time.Time            `json:"hard_expires_at"`
-	Error                string               `json:"error,omitempty"`
-	Usage                *SandboxLiveUsage    `json:"usage,omitempty"`
-	CreatedAt            time.Time            `json:"created_at"`
-	StoppedAt            time.Time            `json:"stopped_at,omitempty"`
+	ID                      string                    `json:"id"`
+	OrgID                   string                    `json:"org_id"`
+	ProjectID               string                    `json:"project_id,omitempty"`
+	CreatedBy               string                    `json:"created_by,omitempty"`
+	Name                    string                    `json:"name,omitempty"`
+	Template                string                    `json:"template,omitempty"`
+	Image                   string                    `json:"image"`
+	RegistryCredentialID    string                    `json:"registry_credential_id,omitempty"`
+	NodeID                  string                    `json:"node_id,omitempty"`
+	ContainerID             string                    `json:"container_id,omitempty"`
+	Status                  SandboxStatus             `json:"status"`
+	CPUMilli                int                       `json:"cpu_milli"`
+	MemoryMB                int                       `json:"memory_mb"`
+	DiskMB                  int                       `json:"disk_mb"`
+	PidsLimit               int                       `json:"pids_limit"`
+	NetworkMode             SandboxNetworkMode        `json:"network_mode"`
+	EgressAllowlist         []string                  `json:"egress_allowlist,omitempty"`
+	RuntimeMode             SandboxRuntimeMode        `json:"runtime_mode"`
+	RootfsMode              SandboxRootfsMode         `json:"rootfs_mode"`
+	StorageMode             SandboxStorageMode        `json:"storage_mode,omitempty"`
+	WorkspaceMode           SandboxWorkspaceMode      `json:"workspace_mode,omitempty"`
+	LifecycleMode           SandboxLifecycleMode      `json:"lifecycle_mode,omitempty"`
+	IdleAction              SandboxIdleAction         `json:"idle_action,omitempty"`
+	VolumeName              string                    `json:"volume_name,omitempty"`
+	ExternalUserID          string                    `json:"external_user_id,omitempty"`
+	TokenEpoch              int                       `json:"token_epoch,omitempty"`
+	CheckpointState         SandboxCheckpointState    `json:"checkpoint_state,omitempty"`
+	CheckpointID            string                    `json:"checkpoint_id,omitempty"`
+	CheckpointKey           string                    `json:"checkpoint_key,omitempty"`
+	CheckpointSizeBytes     int64                     `json:"checkpoint_size_bytes,omitempty"`
+	CheckpointCPUSig        string                    `json:"checkpoint_cpu_sig,omitempty"`
+	LastMeteredAt           time.Time                 `json:"last_metered_at,omitzero"`
+	EnvCiphertext           []byte                    `json:"-"`
+	EnvNonce                []byte                    `json:"-"`
+	EnvMeta                 []SandboxEnvMeta          `json:"env"`
+	EgressSecretsCiphertext []byte                    `json:"-"`
+	EgressSecretsNonce      []byte                    `json:"-"`
+	EgressSecretsMeta       []SandboxEgressSecretMeta `json:"egress_secrets,omitempty"`
+	PreviewPorts            []SandboxPreviewPort      `json:"preview_ports,omitempty"`
+	FromSnapshotID          string                    `json:"from_snapshot_id,omitempty"`
+	IdleTimeoutSeconds      int                       `json:"idle_timeout_seconds"`
+	LastActivityAt          time.Time                 `json:"last_activity_at"`
+	ExpiresAt               time.Time                 `json:"expires_at"`
+	HardExpiresAt           time.Time                 `json:"hard_expires_at,omitzero"`
+	Error                   string                    `json:"error,omitempty"`
+	Usage                   *SandboxLiveUsage         `json:"usage,omitempty"`
+	DataURL                 string                    `json:"data_url,omitempty"`
+	CreatedAt               time.Time                 `json:"created_at"`
+	StoppedAt               time.Time                 `json:"stopped_at,omitzero"`
 }
 
 // SandboxLiveUsage is the latest ephemeral container CPU/RAM/network telemetry from the node agent.
@@ -167,12 +409,43 @@ type SandboxStats struct {
 	Mounts     []SandboxMountUsage `json:"mounts"`
 }
 
-// IsActive reports whether the sandbox still holds or is allocating node resources.
+// IsActive reports whether the sandbox still holds or is allocating active compute resources.
 func (s *Sandbox) IsActive() bool {
 	if s == nil {
 		return false
 	}
-	return s.Status == SandboxCreating || s.Status == SandboxRunning
+	return s.Status == SandboxCreating || s.Status == SandboxRunning || s.Status == SandboxStarting || s.Status == SandboxResuming
+}
+
+// IsRetainedStorage reports whether the sandbox still owns a persistent volume or memory checkpoint.
+func (s *Sandbox) IsRetainedStorage() bool {
+	if s == nil {
+		return false
+	}
+	if s.StorageMode == SandboxStorageVolume && (s.Status == SandboxStopped || s.Status == SandboxPaused || s.Status == SandboxPausing) {
+		return true
+	}
+	return s.Status == SandboxPaused || s.Status == SandboxPausing
+}
+
+// ValidSandboxStorageMode reports whether m is a recognized storage mode.
+func ValidSandboxStorageMode(m SandboxStorageMode) bool {
+	return m == SandboxStorageTmpfs || m == SandboxStorageVolume
+}
+
+// ValidSandboxWorkspaceMode reports whether m is a recognized workspace mode.
+func ValidSandboxWorkspaceMode(m SandboxWorkspaceMode) bool {
+	return m == SandboxWorkspaceWrite || m == SandboxWorkspaceReadOnly
+}
+
+// ValidSandboxLifecycleMode reports whether m is a recognized lifecycle mode.
+func ValidSandboxLifecycleMode(m SandboxLifecycleMode) bool {
+	return m == SandboxLifecycleEphemeral || m == SandboxLifecyclePersistent
+}
+
+// ValidSandboxIdleAction reports whether a is a recognized idle timeout action.
+func ValidSandboxIdleAction(a SandboxIdleAction) bool {
+	return a == SandboxIdleKill || a == SandboxIdleStop || a == SandboxIdlePause
 }
 
 // SandboxRef is the minimal cross-org reference returned by SystemStore maintenance queries.
@@ -182,6 +455,7 @@ type SandboxRef struct {
 	NodeID      string
 	ContainerID string
 	Status      SandboxStatus
+	StorageMode SandboxStorageMode
 	CreatedAt   time.Time
 }
 
@@ -242,6 +516,7 @@ type SandboxSnapshot struct {
 	ID         string    `json:"id"`
 	OrgID      string    `json:"org_id"`
 	SandboxID  string    `json:"sandbox_id,omitempty"`
+	ProjectID  string    `json:"project_id,omitempty"`
 	Name       string    `json:"name"`
 	Template   string    `json:"template,omitempty"`
 	Image      string    `json:"image"`
@@ -330,6 +605,15 @@ func ValidSandboxRuntimeMode(m SandboxRuntimeMode) bool {
 // ValidSandboxRootfsMode reports whether m is a recognized rootfs mode.
 func ValidSandboxRootfsMode(m SandboxRootfsMode) bool {
 	return m == SandboxRootfsReadonly || m == SandboxRootfsWritable
+}
+
+// MaxSandboxTmpfsDiskMB returns the maximum /home/user tmpfs size allowed for a sandbox with
+// memoryMB of container RAM, reserving at least 25% of memory.max for Sentry and process overhead.
+func MaxSandboxTmpfsDiskMB(memoryMB int) int {
+	if memoryMB <= 0 {
+		return DefaultSandboxDiskMB
+	}
+	return min(MaxSandboxDiskMBLimit, max(MinSandboxDiskMB, (memoryMB*3)/4))
 }
 
 // NormalizeEgressAllowlist canonicalizes and deduplicates domain patterns for allowlist mode.

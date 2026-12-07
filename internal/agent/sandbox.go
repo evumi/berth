@@ -14,6 +14,7 @@ import (
 	"github.com/evumi/berth/internal/agent/docker"
 	"github.com/evumi/berth/internal/agent/eastwest"
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/sandboxdata"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -45,6 +46,20 @@ type SandboxRuntime interface {
 	SandboxUsage(ctx context.Context, req *agentpb.SandboxUsage) (*agentpb.SandboxUsageResult, error)
 }
 
+// SandboxLifecycleRuntime is the P2c persistent volume, pause/resume checkpoint, revert, and fork
+// surface implemented by *docker.Runtime and *meshRuntime.
+type SandboxLifecycleRuntime interface {
+	ProbeSandboxCheckpoint(ctx context.Context) bool
+	StopSandbox(ctx context.Context, req *agentpb.StopSandbox) error
+	StartSandbox(ctx context.Context, req *agentpb.StartSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.StartSandboxResult, error)
+	PauseSandbox(ctx context.Context, req *agentpb.PauseSandbox) (*agentpb.PauseSandboxResult, error)
+	ResumeSandbox(ctx context.Context, req *agentpb.ResumeSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.ResumeSandboxResult, error)
+	RevertSandbox(ctx context.Context, req *agentpb.RevertSandbox) error
+	ForkSandbox(ctx context.Context, req *agentpb.ForkSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.CreateSandboxResult, error)
+}
+
+var _ SandboxLifecycleRuntime = (*docker.Runtime)(nil)
+
 // SandboxFirewall is the sandbox firewall part of *eastwest.Manager.
 type SandboxFirewall interface {
 	SandboxIsolation() bool
@@ -72,15 +87,18 @@ type sandboxOpSlot struct {
 // node-wide file/snapshot concurrency, the P1a preview forwarder, the lazy P1b allowlist
 // egress proxy, and the sleeping local hard-deadline watchdog.
 type sandboxManager struct {
-	log     *slog.Logger
-	rt      SandboxRuntime
-	fw      SandboxFirewall
-	isoFn   func() bool // fallback isolation check when fw is nil
-	send    func(ctx context.Context, m *agentpb.AgentMessage) bool
-	proxy   *sandboxEgressProxy
-	preview *sandboxPreviewForwarder
-	fileSem chan struct{}
-	now     func() time.Time
+	log        *slog.Logger
+	rt         SandboxRuntime
+	fw         SandboxFirewall
+	isoFn      func() bool // fallback isolation check when fw is nil
+	backendIP  func() string
+	send       func(ctx context.Context, m *agentpb.AgentMessage) bool
+	proxy      *sandboxEgressProxy
+	preview    *sandboxPreviewForwarder
+	dataSrv    *sandboxdata.Server
+	onDataPort func()
+	fileSem    chan struct{}
+	now        func() time.Time
 
 	sbxOpMu  sync.Mutex
 	sbxOpSem map[string]*sandboxOpSlot // sandboxID -> per-sandbox file/snapshot concurrency cap (2)
@@ -114,11 +132,12 @@ func newSandboxManager(
 	}
 	proxy := newSandboxEgressProxy(log, proxyPolicy, onProxy)
 	proxy.onProxies = onProxies
-	return &sandboxManager{
+	mgr := &sandboxManager{
 		log:          log,
 		rt:           rt,
 		fw:           fw,
 		isoFn:        isoFn,
+		backendIP:    backendIP,
 		send:         send,
 		proxy:        proxy,
 		preview:      newSandboxPreviewForwarder(log, backendIP),
@@ -130,6 +149,109 @@ func newSandboxManager(
 		deadlines:    map[string]sandboxDeadline{},
 		wdWake:       make(chan struct{}, 1),
 	}
+	if rt != nil {
+		mgr.dataSrv = sandboxdata.New("", &sandboxDataBackend{mgr: mgr}, log.With("subcomponent", "sandbox-data"))
+	}
+	return mgr
+}
+
+// SetNodeID configures this node's ID for direct sandbox data-plane path verification.
+func (m *sandboxManager) SetNodeID(nodeID string) {
+	if m == nil || m.dataSrv == nil {
+		return
+	}
+	m.dataSrv.SetNodeID(nodeID)
+}
+
+// SetOnDataPort registers a callback invoked when the lazy direct data-plane listener binds
+// its TCP port so the agent can notify the panel immediately instead of waiting for the next tick.
+func (m *sandboxManager) SetOnDataPort(fn func()) {
+	if m == nil {
+		return
+	}
+	m.onDataPort = fn
+}
+
+// SyncAuth applies the panel's Ed25519 public verification keys and revocation list locally.
+func (m *sandboxManager) SyncAuth(req *agentpb.SyncSandboxAuth) {
+	if m == nil || m.dataSrv == nil || req == nil {
+		return
+	}
+	m.dataSrv.SyncAuth(req.GetPublicKeys(), req.GetTokenEpochs(), req.GetRevokedJtis())
+}
+
+// DataPort returns the active TCP port of the lazy direct data-plane listener (0 when idle).
+func (m *sandboxManager) DataPort() int32 {
+	if m == nil || m.dataSrv == nil {
+		return 0
+	}
+	if m.ActiveCount() > 0 {
+		m.ensureDataServer()
+	}
+	return int32(m.dataSrv.Port())
+}
+
+// DrainUsageDeltas drains direct data-plane activity and byte-transfer counters for Heartbeat.
+func (m *sandboxManager) DrainUsageDeltas() []*agentpb.SandboxUsageDelta {
+	if m == nil || m.dataSrv == nil {
+		return nil
+	}
+	return m.dataSrv.DrainUsageDeltas()
+}
+
+func (m *sandboxManager) ensureDataServer() {
+	if m == nil || m.dataSrv == nil || m.backendIP == nil {
+		return
+	}
+	prev := m.dataSrv.Port()
+	ip := m.backendIP()
+	if ip == "" {
+		ip = "127.0.0.1"
+	}
+	port, err := m.dataSrv.EnsureStarted(ip)
+	if err != nil {
+		m.log.Warn("start sandbox data-plane listener failed", "bind_ip", ip, "err", err)
+		return
+	}
+	if prev == 0 && port > 0 && m.onDataPort != nil {
+		m.onDataPort()
+	}
+}
+
+func (m *sandboxManager) stopDataServer() {
+	if m == nil || m.dataSrv == nil {
+		return
+	}
+	m.dataSrv.Stop()
+}
+
+// SandboxProcessRuntime is implemented by *docker.Runtime and *meshRuntime for P2e background processes.
+type SandboxProcessRuntime interface {
+	SandboxProcessOp(ctx context.Context, req *agentpb.SandboxProcessOp) (*agentpb.SandboxProcessResult, error)
+}
+
+// ProcessOp handles managed background processes inside a sandbox (P2e).
+func (m *sandboxManager) ProcessOp(ctx context.Context, req *agentpb.SandboxProcessOp) (*agentpb.SandboxProcessResult, error) {
+	if m == nil || m.rt == nil {
+		return nil, errors.New("sandboxes are not available on this node")
+	}
+	pr, ok := m.rt.(SandboxProcessRuntime)
+	if !ok {
+		return nil, sandboxdata.ErrUnsupported
+	}
+	return pr.SandboxProcessOp(ctx, req)
+}
+
+// CodeOp handles stateful code-interpreter contexts and executions inside a sandbox (P2e).
+func (m *sandboxManager) CodeOp(ctx context.Context, req *agentpb.SandboxCodeOp) (*agentpb.SandboxCodeResult, error) {
+	if m == nil || m.rt == nil {
+		return nil, errors.New("sandboxes are not available on this node")
+	}
+	cr, ok := m.rt.(SandboxCodeRuntime)
+	if !ok {
+		return nil, sandboxdata.ErrUnsupported
+	}
+	return cr.SandboxCodeOp(ctx, req)
 }
 
 // SetProxyStateFile configures the root-only 0600 JSON persistence file for allowlist proxy recovery (C3).
@@ -198,6 +320,7 @@ func (m *sandboxManager) Close() {
 	}
 	m.preview.Close()
 	m.proxy.Close()
+	m.stopDataServer()
 }
 
 // EgressIsolation reports whether BERTH-SBX-FWD/IN firewall chains are active.
@@ -249,7 +372,7 @@ func (m *sandboxManager) syncDeadlines(list []*agentpb.RunningSandbox, listedAt 
 	m.wdMu.Lock()
 	next := make(map[string]sandboxDeadline, len(list))
 	for _, s := range list {
-		if s.GetSandboxId() == "" || s.GetContainerId() == "" {
+		if s.GetSandboxId() == "" || s.GetContainerId() == "" || s.GetState() == "paused" {
 			continue
 		}
 		prev := m.deadlines[s.GetSandboxId()]
@@ -271,7 +394,11 @@ func (m *sandboxManager) syncDeadlines(list []*agentpb.RunningSandbox, listedAt 
 		}
 	}
 	m.deadlines = next
+	active := len(m.deadlines)
 	m.wdMu.Unlock()
+	if active > 0 {
+		m.ensureDataServer()
+	}
 	m.wakeWatchdog()
 }
 
@@ -280,7 +407,7 @@ func (m *sandboxManager) seedDeadlines(list []*agentpb.RunningSandbox) {
 	m.wdMu.Lock()
 	for _, s := range list {
 		id := s.GetSandboxId()
-		if id == "" || s.GetContainerId() == "" {
+		if id == "" || s.GetContainerId() == "" || s.GetState() == "paused" {
 			continue
 		}
 		if _, exists := m.deadlines[id]; !exists {
@@ -291,7 +418,11 @@ func (m *sandboxManager) seedDeadlines(list []*agentpb.RunningSandbox) {
 			}
 		}
 	}
+	active := len(m.deadlines)
 	m.wdMu.Unlock()
+	if active > 0 {
+		m.ensureDataServer()
+	}
 	m.wakeWatchdog()
 }
 
@@ -302,6 +433,7 @@ func (m *sandboxManager) trackDeadline(sandboxID, containerID string, deadlineUn
 	m.wdMu.Lock()
 	m.deadlines[sandboxID] = sandboxDeadline{containerID: containerID, deadlineUnix: deadlineUnix, addedAt: m.now()}
 	m.wdMu.Unlock()
+	m.ensureDataServer()
 	m.wakeWatchdog()
 }
 
@@ -444,7 +576,7 @@ func (m *sandboxManager) Create(ctx context.Context, req *agentpb.CreateSandbox)
 			return nil, err
 		}
 		if netMode == "allowlist" {
-			proxyCfg, proxyExisted, err = m.proxy.registerOnBridge(ctx, req.GetSandboxId(), req.GetEgressAllowlist(), bridgeName, gw)
+			proxyCfg, proxyExisted, err = m.proxy.registerOnBridgeWithSecrets(ctx, req.GetSandboxId(), req.GetEgressAllowlist(), req.GetEgressSecrets(), bridgeName, gw)
 			if err != nil {
 				return nil, err
 			}
@@ -768,4 +900,237 @@ func (m *sandboxManager) Usage(ctx context.Context, req *agentpb.SandboxUsage) (
 	}
 	defer release()
 	return m.rt.SandboxUsage(ctx, req)
+}
+
+func (m *sandboxManager) CheckpointSupported(ctx context.Context) bool {
+	if m == nil || m.rt == nil {
+		return false
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return false
+	}
+	return lc.ProbeSandboxCheckpoint(ctx)
+}
+
+func (m *sandboxManager) prepareSandboxNetworking(ctx context.Context, req *agentpb.CreateSandbox) (*docker.SandboxProxyConfig, *docker.SandboxCreateHooks, func(), error) {
+	netMode := req.GetNetworkMode()
+	if netMode == "" {
+		netMode = "isolated"
+	}
+	var proxyCfg *docker.SandboxProxyConfig
+	var proxyExisted bool
+	if netMode == "internet" || netMode == "allowlist" {
+		if !m.EgressIsolation() {
+			return nil, nil, nil, errors.New("sandbox egress isolation is not active on this node; only isolated sandboxes are allowed")
+		}
+		_, bridgeName, gw, err := m.rt.EnsureSandboxNetworkFor(ctx, req.GetSandboxId())
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if netMode == "allowlist" {
+			proxyCfg, proxyExisted, err = m.proxy.registerOnBridgeWithSecrets(ctx, req.GetSandboxId(), req.GetEgressAllowlist(), req.GetEgressSecrets(), bridgeName, gw)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+	}
+	var fwBlocked bool
+	var rollbackRan bool
+	hooks := &docker.SandboxCreateHooks{
+		BeforeSnapshot: func(bctx context.Context, _ string, ips []netip.Addr) error {
+			if netMode == "allowlist" && m.fw != nil {
+				if len(ips) == 0 {
+					return errors.New("allowlist sandbox has no container IP")
+				}
+				if err := m.fw.SetSandboxBlockedFwdIPs(bctx, req.GetSandboxId(), ips); err != nil {
+					return fmt.Errorf("enforce allowlist egress firewall: %w", err)
+				}
+				fwBlocked = true
+			} else if netMode == "internet" && m.fw != nil && len(ips) > 0 {
+				if err := m.fw.ClearSandboxBlockedIPsByAddr(bctx, ips); err != nil {
+					m.log.Warn("clear stale blocked IP for internet sandbox failed", "sandbox", req.GetSandboxId(), "err", err)
+				}
+			}
+			return nil
+		},
+		OnRollback: func(rctx context.Context) {
+			rollbackRan = true
+			if fwBlocked && m.fw != nil {
+				_ = m.fw.ClearSandboxBlockedFwdIP(rctx, req.GetSandboxId())
+			}
+			if proxyCfg != nil && !proxyExisted {
+				m.proxy.Unregister(rctx, req.GetSandboxId())
+			}
+		},
+	}
+	cleanupOnPreStartFail := func() {
+		if !rollbackRan && !fwBlocked && proxyCfg != nil && !proxyExisted {
+			m.proxy.Unregister(context.WithoutCancel(ctx), req.GetSandboxId())
+		}
+	}
+	return proxyCfg, hooks, cleanupOnPreStartFail, nil
+}
+
+func (m *sandboxManager) Stop(ctx context.Context, req *agentpb.StopSandbox) error {
+	if m == nil || m.rt == nil {
+		return errors.New("sandboxes are not available on this node")
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return errors.New("sandbox stop is not supported on this runtime")
+	}
+	sbxID := req.GetSandboxId()
+	if err := lc.StopSandbox(ctx, req); err != nil {
+		return err
+	}
+	m.cancelSandboxExecs(sbxID)
+	m.preview.UnexposeAll(sbxID)
+	m.proxy.Unregister(ctx, sbxID)
+	if m.fw != nil {
+		_ = m.fw.ClearSandboxBlockedFwdIP(ctx, sbxID)
+	}
+	m.untrackDeadline(sbxID)
+	return nil
+}
+
+func (m *sandboxManager) Start(ctx context.Context, req *agentpb.StartSandbox) (*agentpb.StartSandboxResult, error) {
+	if m == nil || m.rt == nil {
+		return nil, errors.New("sandboxes are not available on this node")
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return nil, errors.New("sandbox start is not supported on this runtime")
+	}
+	spec := req.GetSpec()
+	if spec == nil {
+		return nil, errors.New("start_sandbox spec is required")
+	}
+	proxyCfg, hooks, cleanupPre, err := m.prepareSandboxNetworking(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	res, err := lc.StartSandbox(ctx, req, proxyCfg, hooks)
+	if err != nil {
+		cleanupPre()
+		return nil, err
+	}
+	m.trackDeadline(spec.GetSandboxId(), res.GetContainerId(), spec.GetHardDeadlineUnix())
+	return res, nil
+}
+
+func (m *sandboxManager) Pause(ctx context.Context, req *agentpb.PauseSandbox) (*agentpb.PauseSandboxResult, error) {
+	if m == nil || m.rt == nil {
+		return nil, errors.New("sandboxes are not available on this node")
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return nil, errors.New("sandbox pause is not supported on this runtime")
+	}
+	sbxID := req.GetSandboxId()
+	m.cancelSandboxExecs(sbxID)
+	m.preview.UnexposeAll(sbxID)
+	res, err := lc.PauseSandbox(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	m.proxy.Unregister(ctx, sbxID)
+	if m.fw != nil {
+		_ = m.fw.ClearSandboxBlockedFwdIP(ctx, sbxID)
+	}
+	m.untrackDeadline(sbxID)
+	return res, nil
+}
+
+func (m *sandboxManager) Resume(ctx context.Context, req *agentpb.ResumeSandbox) (*agentpb.ResumeSandboxResult, error) {
+	if m == nil || m.rt == nil {
+		return nil, errors.New("sandboxes are not available on this node")
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return nil, errors.New("sandbox resume is not supported on this runtime")
+	}
+	var proxyCfg *docker.SandboxProxyConfig
+	var hooks *docker.SandboxCreateHooks
+	var cleanupPre func()
+	if spec := req.GetFallbackSpec(); spec != nil {
+		var err error
+		proxyCfg, hooks, cleanupPre, err = m.prepareSandboxNetworking(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+	} else if m.fw != nil {
+		// Fail closed: if Resume arrives without FallbackSpec, block any non-isolated container IPs (B9).
+		sbxID := req.GetSandboxId()
+		hooks = &docker.SandboxCreateHooks{
+			BeforeSnapshot: func(bctx context.Context, _ string, ips []netip.Addr) error {
+				if len(ips) > 0 {
+					return m.fw.SetSandboxBlockedFwdIPs(bctx, sbxID, ips)
+				}
+				return nil
+			},
+			OnRollback: func(rctx context.Context) {
+				_ = m.fw.ClearSandboxBlockedFwdIP(rctx, sbxID)
+			},
+		}
+	}
+	res, err := lc.ResumeSandbox(ctx, req, proxyCfg, hooks)
+	if err != nil {
+		if cleanupPre != nil {
+			cleanupPre()
+		}
+		return nil, err
+	}
+	var dl int64
+	if spec := req.GetFallbackSpec(); spec != nil {
+		dl = spec.GetHardDeadlineUnix()
+	}
+	m.trackDeadline(req.GetSandboxId(), res.GetContainerId(), dl)
+	return res, nil
+}
+
+func (m *sandboxManager) Revert(ctx context.Context, req *agentpb.RevertSandbox) error {
+	if m == nil || m.rt == nil {
+		return errors.New("sandboxes are not available on this node")
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return errors.New("sandbox revert is not supported on this runtime")
+	}
+	release, err := m.acquireSandboxOp(ctx, req.GetSandboxId())
+	if err != nil {
+		return err
+	}
+	defer release()
+	return lc.RevertSandbox(ctx, req)
+}
+
+func (m *sandboxManager) Fork(ctx context.Context, req *agentpb.ForkSandbox) (*agentpb.CreateSandboxResult, error) {
+	if m == nil || m.rt == nil {
+		return nil, errors.New("sandboxes are not available on this node")
+	}
+	lc, ok := m.rt.(SandboxLifecycleRuntime)
+	if !ok {
+		return nil, errors.New("sandbox fork is not supported on this runtime")
+	}
+	target := req.GetTarget()
+	if target == nil {
+		return nil, errors.New("fork target spec is required")
+	}
+	release, err := m.acquireSandboxOp(ctx, req.GetSourceSandboxId())
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	proxyCfg, hooks, cleanupPre, err := m.prepareSandboxNetworking(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	res, err := lc.ForkSandbox(ctx, req, proxyCfg, hooks)
+	if err != nil {
+		cleanupPre()
+		return nil, err
+	}
+	m.trackDeadline(target.GetSandboxId(), res.GetContainerId(), target.GetHardDeadlineUnix())
+	return res, nil
 }

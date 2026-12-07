@@ -12,6 +12,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/evumi/berth/internal/core"
 )
 
 // Podman's Docker-compatible API (6.2) cannot select an OCI runtime for a new container and
@@ -116,4 +118,82 @@ func (l *Libpod) get(ctx context.Context, route string, v any) error {
 		return fmt.Errorf("libpod %s: %s: %s", route, res.Status, strings.TrimSpace(string(b)))
 	}
 	return json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(v)
+}
+
+// Checkpoint exports a running Podman container's CRIU/gVisor checkpoint archive to exportPath.
+func (l *Libpod) Checkpoint(ctx context.Context, containerID, exportPath string, keepRunning bool) error {
+	q := url.Values{}
+	q.Set("export", "true")
+	q.Set("tcpEstablished", "false")
+	if keepRunning {
+		q.Set("leaveRunning", "true")
+	}
+	route := "/containers/" + url.PathEscape(containerID) + "/checkpoint?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://d/v4.0.0/libpod"+route, nil)
+	if err != nil {
+		return err
+	}
+	hc := &http.Client{Transport: l.hc.Transport, Timeout: 5 * time.Minute}
+	res, err := hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("libpod checkpoint: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return fmt.Errorf("libpod checkpoint: %s: %s", res.Status, strings.TrimSpace(string(b)))
+	}
+	f, err := os.OpenFile(exportPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("create checkpoint archive: %w", err)
+	}
+	n, err := io.Copy(f, io.LimitReader(res.Body, core.MaxSandboxCheckpointBytes+1))
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(exportPath)
+		return fmt.Errorf("write checkpoint archive: %w", err)
+	}
+	if n > core.MaxSandboxCheckpointBytes {
+		_ = f.Close()
+		_ = os.Remove(exportPath)
+		return fmt.Errorf("checkpoint archive exceeds maximum allowed size of %d bytes", core.MaxSandboxCheckpointBytes)
+	}
+	return f.Close()
+}
+
+// Restore imports a checkpoint archive from archivePath and starts the restored container.
+func (l *Libpod) Restore(ctx context.Context, archivePath, newName string) (string, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", fmt.Errorf("open checkpoint archive: %w", err)
+	}
+	defer f.Close()
+	q := url.Values{}
+	q.Set("import", "true")
+	if newName != "" {
+		q.Set("name", newName)
+	}
+	route := "/containers/restore?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://d/v4.0.0/libpod"+route, f)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+	hc := &http.Client{Transport: l.hc.Transport, Timeout: 5 * time.Minute}
+	res, err := hc.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("libpod restore: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 512))
+		return "", fmt.Errorf("libpod restore: %s: %s", res.Status, strings.TrimSpace(string(b)))
+	}
+	var out struct {
+		ID string `json:"Id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&out); err != nil {
+		return "", fmt.Errorf("libpod restore decode: %w", err)
+	}
+	return out.ID, nil
 }

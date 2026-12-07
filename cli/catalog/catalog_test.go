@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 453 {
-		t.Fatalf("%d commands, want 453", n)
+	if n := len(All()); n != 467 {
+		t.Fatalf("%d commands, want 467", n)
 	}
 }
 
@@ -407,6 +407,14 @@ func TestSandboxSpecs(t *testing.T) {
 	}
 	if c, _ := Lookup("sandbox port-expose"); len(c.Redact) != 1 || c.Redact[0] != "access_token" {
 		t.Errorf("sandbox port-expose redact = %v, want [access_token]", c.Redact)
+	}
+	if c, _ := Lookup("sandbox token-create"); len(c.Redact) != 1 || c.Redact[0] != "token" {
+		t.Errorf("sandbox token-create redact = %v, want [token]", c.Redact)
+	}
+	for _, name := range []string{"sandbox stop", "sandbox pause", "sandbox revert", "sandbox token-revoke", "sandbox proc-start", "sandbox code-run"} {
+		if c, ok := Lookup(name); !ok || !c.Destructive {
+			t.Errorf("%s: ok=%v destructive=%v, want true", name, ok, c.Destructive)
+		}
 	}
 	if c, ok := Lookup("sandboxes"); !ok || c.Name != "sandbox list" {
 		t.Errorf("sandboxes alias lookup = %v %q", ok, c.Name)

@@ -36,10 +36,22 @@ describe('Hard Rule 3: sandbox secrets never enter TanStack MutationCache (C6, C
     expect(mutationCalls[0]).not.toContain('api.exposeSandboxPort')
   })
 
-  it('sandbox-create-dialog does not use useMutation for createSandbox (plaintext env)', () => {
+  it('sandbox-create-dialog does not use useMutation for createSandbox (plaintext env) and clears egressSecretRows', () => {
     const src = readRelative('./sandbox-create-dialog.tsx')
     expect(src).toContain('api.createSandbox(')
     expect(src).not.toContain('useMutation')
+    expect(src).not.toContain('header_prefix.trim()')
+    const clearCalls = src.match(/setEgressSecretRows\(\[\]\)/g) ?? []
+    expect(clearCalls.length).toBeGreaterThanOrEqual(5)
+  })
+
+  it('sandbox detail route does not wrap issueSandboxToken in useMutation (bst_v1 secret)', () => {
+    const src = readRelative('../routes/o.$org.sandboxes.$sandbox.tsx')
+    expect(src).toContain('api.issueSandboxToken(')
+    const mutationCalls = src.match(/useMutation\(\{[\s\S]*?\n  \}\)/g) ?? []
+    for (const call of mutationCalls) {
+      expect(call).not.toContain('api.issueSandboxToken')
+    }
   })
 
   it('sandbox-template-dialog does not use useMutation for template writes (plaintext env)', () => {

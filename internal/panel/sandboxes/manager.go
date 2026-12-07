@@ -25,22 +25,24 @@ import (
 	"github.com/evumi/berth/internal/panel/quota"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/sandboxtoken"
 )
 
 const (
 	// SystemSettingKey stores platform-wide sandbox policy under system_settings.
 	SystemSettingKey = "sandbox_settings"
 
-	sandboxEnvSecretPurpose     = "sandbox-env"
-	registryCredSecretPurpose   = "registry-credential"
-	defaultCreateTimeout        = 180 * time.Second
-	defaultDestroyTimeout       = 15 * time.Second
-	defaultFileOpTimeout        = 30 * time.Second
-	defaultSnapshotTimeout      = 5 * time.Minute
-	defaultPoolSyncTimeout      = 15 * time.Second
-	defaultReaperInterval       = 15 * time.Second
-	defaultListLimit            = 50
-	maxListLimit                = 200
+	sandboxEnvSecretPurpose    = "sandbox-env"
+	sandboxEgressSecretPurpose = "sandbox-egress-secret"
+	registryCredSecretPurpose  = "registry-credential"
+	defaultCreateTimeout       = 180 * time.Second
+	defaultDestroyTimeout      = 15 * time.Second
+	defaultFileOpTimeout       = 30 * time.Second
+	defaultSnapshotTimeout     = 5 * time.Minute
+	defaultPoolSyncTimeout     = 15 * time.Second
+	defaultReaperInterval      = 15 * time.Second
+	defaultListLimit           = 50
+	maxListLimit               = 200
 )
 
 // InputError reports a client-safe input validation failure.
@@ -93,6 +95,13 @@ type QuotaChecker interface {
 	CheckSandbox(ctx context.Context, os store.OrgStore, cpuMilli, memoryMB int) error
 }
 
+// StorageQuotaChecker is optionally implemented alongside QuotaChecker to enforce retained
+// sandbox storage (persistent volumes + memory checkpoints) and paused sandbox count quotas.
+type StorageQuotaChecker interface {
+	CheckSandboxStorage(ctx context.Context, os store.OrgStore, addStorageMB int64) error
+	CheckSandboxPause(ctx context.Context, os store.OrgStore, addStorageMB int64) error
+}
+
 // RouteRefresher pushes updated Traefik routes to ingress nodes (*routing.Refresher satisfies it).
 type RouteRefresher interface {
 	RefreshRoutes(ctx context.Context) error
@@ -123,6 +132,7 @@ type AuditRecorder interface {
 }
 
 type actorCtxKey struct{}
+type projectScopeCtxKey struct{}
 
 // WithActor attaches the acting user ID to ctx for audit entries on methods without an explicit actor parameter.
 func WithActor(ctx context.Context, actorUserID string) context.Context {
@@ -132,6 +142,16 @@ func WithActor(ctx context.Context, actorUserID string) context.Context {
 func actorFromContext(ctx context.Context) string {
 	id, _ := ctx.Value(actorCtxKey{}).(string)
 	return id
+}
+
+// WithProjectScope marks ctx as restricted to projectID (used by project-scoped routes and members).
+func WithProjectScope(ctx context.Context, projectID string) context.Context {
+	return context.WithValue(ctx, projectScopeCtxKey{}, projectID)
+}
+
+func projectScopeFromContext(ctx context.Context) (string, bool) {
+	id, ok := ctx.Value(projectScopeCtxKey{}).(string)
+	return id, ok
 }
 
 // Config configures a sandboxes Manager.
@@ -146,7 +166,9 @@ type Config struct {
 	Snapshots      SnapshotS3Resolver
 	Audit          AuditRecorder
 	BaseDomain     string
+	DataDomain     string
 	PublicIP       string
+	KeyRing        *sandboxtoken.KeyRing
 	RegistryAddr   func() string
 	CreateTimeout  time.Duration
 	ReaperInterval time.Duration
@@ -156,24 +178,31 @@ type Config struct {
 
 // CreateInput describes a request to create and start one isolated sandbox.
 type CreateInput struct {
-	Name                 string                  `json:"name,omitempty"`
-	ProjectID            string                  `json:"project_id,omitempty"`
-	Template             string                  `json:"template,omitempty"`
-	TemplateID           string                  `json:"template_id,omitempty"`
-	Image                string                  `json:"image,omitempty"`
-	RegistryCredentialID string                  `json:"registry_credential_id,omitempty"`
-	NodeID               string                  `json:"node_id,omitempty"`
-	CPUMilli             int                     `json:"cpu_milli,omitempty"`
-	MemoryMB             int                     `json:"memory_mb,omitempty"`
-	DiskMB               int                     `json:"disk_mb,omitempty"`
-	PidsLimit            int                     `json:"pids_limit,omitempty"`
-	NetworkMode          core.SandboxNetworkMode `json:"network_mode,omitempty"`
-	EgressAllowlist      []string                `json:"egress_allowlist,omitempty"`
-	RuntimeMode          core.SandboxRuntimeMode `json:"runtime_mode,omitempty"`
-	RootfsMode           core.SandboxRootfsMode  `json:"rootfs_mode,omitempty"`
-	IdleTimeoutSeconds   int                     `json:"idle_timeout_seconds,omitempty"`
-	Env                  map[string]string       `json:"env,omitempty"`
-	FromSnapshotID       string                  `json:"from_snapshot_id,omitempty"`
+	Name                 string                          `json:"name,omitempty"`
+	ProjectID            string                          `json:"project_id,omitempty"`
+	Template             string                          `json:"template,omitempty"`
+	TemplateID           string                          `json:"template_id,omitempty"`
+	Image                string                          `json:"image,omitempty"`
+	RegistryCredentialID string                          `json:"registry_credential_id,omitempty"`
+	NodeID               string                          `json:"node_id,omitempty"`
+	CPUMilli             int                             `json:"cpu_milli,omitempty"`
+	MemoryMB             int                             `json:"memory_mb,omitempty"`
+	DiskMB               int                             `json:"disk_mb,omitempty"`
+	PidsLimit            int                             `json:"pids_limit,omitempty"`
+	NetworkMode          core.SandboxNetworkMode         `json:"network_mode,omitempty"`
+	EgressAllowlist      []string                        `json:"egress_allowlist,omitempty"`
+	EgressSecrets        []core.SandboxEgressSecretInput `json:"egress_secrets,omitempty"`
+	RuntimeMode          core.SandboxRuntimeMode         `json:"runtime_mode,omitempty"`
+	RootfsMode           core.SandboxRootfsMode          `json:"rootfs_mode,omitempty"`
+	StorageMode          core.SandboxStorageMode         `json:"storage_mode,omitempty"`
+	WorkspaceMode        core.SandboxWorkspaceMode       `json:"workspace_mode,omitempty"`
+	LifecycleMode        core.SandboxLifecycleMode       `json:"lifecycle_mode,omitempty"`
+	IdleAction           core.SandboxIdleAction          `json:"idle_action,omitempty"`
+	ExternalUserID       string                          `json:"external_user_id,omitempty"`
+	IdleTimeoutSeconds   int                             `json:"idle_timeout_seconds,omitempty"`
+	Env                  map[string]string               `json:"env,omitempty"`
+	FromSnapshotID       string                          `json:"from_snapshot_id,omitempty"`
+	ProjectScoped        bool                            `json:"-"`
 }
 
 // ExecResult is the aggregated output of one synchronous sandbox exec.
@@ -213,7 +242,12 @@ type Manager struct {
 	snapshots      SnapshotS3Resolver
 	audit          AuditRecorder
 	baseDomain     string
+	dataDomain     string
 	publicIP       string
+	keyRing        *sandboxtoken.KeyRing
+	revocations    *sandboxtoken.RevocationList
+	revHydrateMu   sync.Mutex
+	revHydrated    bool
 	registryAddr   func() string
 	createTimeout  time.Duration
 	reaperInterval time.Duration
@@ -225,6 +259,12 @@ type Manager struct {
 
 	sbxLocksMu sync.Mutex
 	sbxLocks   map[string]*sandboxLockEntry
+
+	pendingMu   sync.Mutex
+	pending     map[string]*pendingTransition
+	pendingWake chan struct{}
+
+	meter meteringState
 }
 
 // New constructs a sandboxes Manager.
@@ -241,6 +281,14 @@ func New(cfg Config) *Manager {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
+	kr := cfg.KeyRing
+	if kr == nil {
+		var err error
+		kr, err = sandboxtoken.NewEphemeralKeyRing()
+		if err != nil {
+			cfg.Log.Warn("generate ephemeral sandbox token key ring", "err", err)
+		}
+	}
 	return &Manager{
 		store:          cfg.Store,
 		secrets:        cfg.Secrets,
@@ -252,7 +300,10 @@ func New(cfg Config) *Manager {
 		snapshots:      cfg.Snapshots,
 		audit:          cfg.Audit,
 		baseDomain:     strings.TrimSpace(cfg.BaseDomain),
+		dataDomain:     strings.TrimSpace(cfg.DataDomain),
 		publicIP:       strings.TrimSpace(cfg.PublicIP),
+		keyRing:        kr,
+		revocations:    sandboxtoken.NewRevocationList(),
 		registryAddr:   cfg.RegistryAddr,
 		createTimeout:  cfg.CreateTimeout,
 		reaperInterval: cfg.ReaperInterval,
@@ -260,6 +311,8 @@ func New(cfg Config) *Manager {
 		log:            cfg.Log,
 		creating:       map[string]struct{}{},
 		sbxLocks:       map[string]*sandboxLockEntry{},
+		pending:        map[string]*pendingTransition{},
+		pendingWake:    make(chan struct{}, 1),
 	}
 }
 
@@ -408,6 +461,10 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	if !validSandboxName(name) {
 		return nil, invalid("name", fmt.Sprintf("name must be at most %d characters with no control characters", maxSandboxNameLen))
 	}
+	extUserID := strings.TrimSpace(in.ExternalUserID)
+	if !validExternalUserID(extUserID) {
+		return nil, invalid("external_user_id", "external_user_id must be at most 128 characters with no control characters")
+	}
 
 	os := m.store.Org(orgID)
 
@@ -426,6 +483,11 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 
 	// Optional P1b snapshot restore source (loaded early so omitting both template and image
 	// can inherit the snapshot's template/image).
+	scopedProj, ctxProjectScoped := projectScopeFromContext(ctx)
+	projectScoped := in.ProjectScoped || ctxProjectScoped
+	if projectScoped && projectID == "" {
+		projectID = scopedProj
+	}
 	fromSnapID := strings.TrimSpace(in.FromSnapshotID)
 	var snap *core.SandboxSnapshot
 	if fromSnapID != "" {
@@ -433,6 +495,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		snap, err = os.SandboxSnapshot(ctx, fromSnapID)
 		if err != nil {
 			return nil, err
+		}
+		if projectScoped && (projectID == "" || snap.ProjectID != projectID) {
+			return nil, fmt.Errorf("sandbox snapshot: %w", core.ErrNotFound)
 		}
 	}
 
@@ -442,6 +507,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	if tplID == "" && strings.HasPrefix(tplKey, ids.SandboxTemplate+"_") {
 		tplID = tplKey
 		tplKey = ""
+	}
+	if projectScoped && tplID != "" {
+		return nil, fmt.Errorf("sandbox template: %w", core.ErrNotFound)
 	}
 	if tplKey == "" && tplID == "" && image == "" && snap != nil {
 		if snap.Template != "" {
@@ -537,7 +605,50 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		return nil, invalid("memory_mb", fmt.Sprintf("memory_mb must be between %d and %d", core.MinSandboxMemoryMB, core.MaxSandboxMemoryMBLimit))
 	}
 
+	storageMode := in.StorageMode
+	if storageMode == "" {
+		storageMode = core.SandboxStorageTmpfs
+	}
+	if !core.ValidSandboxStorageMode(storageMode) {
+		return nil, invalid("storage_mode", "storage_mode must be tmpfs or volume")
+	}
+
+	workspaceMode := in.WorkspaceMode
+	if workspaceMode == "" {
+		workspaceMode = core.SandboxWorkspaceWrite
+	}
+	if !core.ValidSandboxWorkspaceMode(workspaceMode) {
+		return nil, invalid("workspace_mode", "workspace_mode must be workspace-write or read-only")
+	}
+	if workspaceMode == core.SandboxWorkspaceReadOnly && storageMode == core.SandboxStorageTmpfs && snap != nil {
+		return nil, invalid("workspace_mode", "workspace_mode=read-only with from_snapshot_id requires storage_mode=volume")
+	}
+
+	lifecycleMode := in.LifecycleMode
+	if lifecycleMode == "" {
+		lifecycleMode = core.SandboxLifecycleEphemeral
+	}
+	if !core.ValidSandboxLifecycleMode(lifecycleMode) {
+		return nil, invalid("lifecycle_mode", "lifecycle_mode must be ephemeral or persistent")
+	}
+
+	idleAction := in.IdleAction
+	if idleAction == "" {
+		if lifecycleMode == core.SandboxLifecyclePersistent && storageMode == core.SandboxStorageVolume {
+			idleAction = core.SandboxIdleStop
+		} else {
+			idleAction = core.SandboxIdleKill
+		}
+	}
+	if !core.ValidSandboxIdleAction(idleAction) {
+		return nil, invalid("idle_action", "idle_action must be kill, stop, or pause")
+	}
+	if idleAction == core.SandboxIdleStop && storageMode != core.SandboxStorageVolume {
+		return nil, invalid("idle_action", "idle_action=stop requires storage_mode=volume")
+	}
+
 	diskMB := in.DiskMB
+	explicitDisk := in.DiskMB > 0
 	if diskMB == 0 && customTpl != nil {
 		diskMB = customTpl.DiskMB
 	}
@@ -545,10 +656,27 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		diskMB = builtinTpl.DefaultDiskMB
 	}
 	if diskMB == 0 {
-		diskMB = core.DefaultSandboxDiskMB
+		if storageMode == core.SandboxStorageVolume {
+			diskMB = 2048
+		} else {
+			diskMB = core.DefaultSandboxDiskMB
+		}
 	}
-	if diskMB < core.MinSandboxDiskMB || diskMB > core.MaxSandboxDiskMBLimit {
-		return nil, invalid("disk_mb", fmt.Sprintf("disk_mb must be between %d and %d", core.MinSandboxDiskMB, core.MaxSandboxDiskMBLimit))
+	if storageMode == core.SandboxStorageVolume {
+		if diskMB < core.MinSandboxVolumeDiskMB || diskMB > core.MaxSandboxVolumeDiskMBLimit {
+			return nil, invalid("disk_mb", fmt.Sprintf("disk_mb for volume storage must be between %d and %d", core.MinSandboxVolumeDiskMB, core.MaxSandboxVolumeDiskMBLimit))
+		}
+	} else {
+		if diskMB < core.MinSandboxDiskMB || diskMB > core.MaxSandboxDiskMBLimit {
+			return nil, invalid("disk_mb", fmt.Sprintf("disk_mb must be between %d and %d", core.MinSandboxDiskMB, core.MaxSandboxDiskMBLimit))
+		}
+		if maxTmpfs := core.MaxSandboxTmpfsDiskMB(memoryMB); diskMB > maxTmpfs {
+			if !explicitDisk {
+				diskMB = maxTmpfs
+			} else {
+				return nil, invalid("disk_mb", fmt.Sprintf("disk_mb (%d MB) exceeds the tmpfs limit (%d MB, 75%% of %d MB memory_mb); increase memory_mb or use storage_mode=volume", diskMB, maxTmpfs, memoryMB))
+			}
+		}
 	}
 
 	pidsLimit := in.PidsLimit
@@ -562,7 +690,15 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		return nil, invalid("pids_limit", fmt.Sprintf("pids_limit must be between %d and %d", core.MinSandboxPids, core.MaxSandboxPids))
 	}
 
+	egressSecrets, egressSecMeta, egressSecHosts, egressSecRedact, err := validateEgressSecrets(in.EgressSecrets)
+	if err != nil {
+		return nil, err
+	}
+
 	networkMode := in.NetworkMode
+	if networkMode == "" && len(egressSecrets) > 0 {
+		networkMode = core.SandboxNetworkAllowlist
+	}
 	if networkMode == "" && customTpl != nil {
 		networkMode = customTpl.NetworkMode
 	}
@@ -575,6 +711,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	if !core.ValidSandboxNetworkMode(networkMode) {
 		return nil, invalid("network_mode", "network_mode must be isolated, internet, or allowlist")
 	}
+	if len(egressSecrets) > 0 && networkMode != core.SandboxNetworkAllowlist {
+		return nil, invalid("egress_secrets", "egress_secrets requires network_mode=allowlist")
+	}
 	rawAllowlist := in.EgressAllowlist
 	if len(rawAllowlist) == 0 && networkMode == core.SandboxNetworkAllowlist {
 		if customTpl != nil {
@@ -582,6 +721,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		} else if builtinTpl != nil {
 			rawAllowlist = builtinTpl.DefaultEgressAllowlist
 		}
+	}
+	if len(egressSecHosts) > 0 {
+		rawAllowlist = append(slices.Clone(rawAllowlist), egressSecHosts...)
 	}
 	allowlist := core.NormalizeEgressAllowlist(rawAllowlist)
 	if networkMode == core.SandboxNetworkAllowlist {
@@ -703,11 +845,15 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		defer clearSnapshotS3(snapS3)
 	}
 
-	createSecrets := make([]string, 0, len(redactVals)+len(snapS3Secrets)+2)
+	createSecrets := make([]string, 0, len(redactVals)+len(egressSecRedact)+len(snapS3Secrets)+2)
 	createSecrets = append(createSecrets, redactVals...)
+	createSecrets = append(createSecrets, egressSecRedact...)
 	createSecrets = append(createSecrets, snapS3Secrets...)
 	if regAuth != nil && regAuth.Password != "" {
 		createSecrets = append(createSecrets, regAuth.Password, regAuth.Username+":"+regAuth.Password)
+	}
+	if len(egressSecRedact) > 0 {
+		redactVals = append(slices.Clone(redactVals), egressSecRedact...)
 	}
 
 	sbxID := ids.New(ids.Sandbox)
@@ -724,6 +870,21 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		clear(rawEnv)
 		if err != nil {
 			return nil, fmt.Errorf("seal sandbox env: %w", err)
+		}
+	}
+	var esCT, esNonce []byte
+	if len(egressSecrets) > 0 {
+		if m.secrets == nil {
+			return nil, &UnavailableError{Message: "secret encryption is unavailable"}
+		}
+		rawES, err := json.Marshal(egressSecrets)
+		if err != nil {
+			return nil, fmt.Errorf("encode sandbox egress secrets: %w", err)
+		}
+		esCT, esNonce, err = m.secrets.SealOrgSecret(ctx, orgID, sandboxEgressSecretPurpose, sbxID, rawES)
+		clear(rawES)
+		if err != nil {
+			return nil, fmt.Errorf("seal sandbox egress secrets: %w", err)
 		}
 	}
 
@@ -746,36 +907,54 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 
 	now := m.now()
 	idleDur := time.Duration(idleSec) * time.Second
-	hardExp := now.Add(core.MaxSandboxHardLifetime)
+	var hardExp time.Time
+	if lifecycleMode != core.SandboxLifecyclePersistent {
+		hardExp = now.Add(core.MaxSandboxHardLifetime)
+	}
+	volumeName := ""
+	if storageMode == core.SandboxStorageVolume {
+		volumeName = sandboxVolumeName(orgID, sbxID)
+	}
 	creatingDur := max(idleDur, m.createTimeout+reconcileCreatingGrace)
 	sbx := &core.Sandbox{
-		ID:                   sbxID,
-		OrgID:                orgID,
-		ProjectID:            projectID,
-		CreatedBy:            actorUserID,
-		Name:                 name,
-		Template:             tplKey,
-		Image:                image,
-		RegistryCredentialID: regCredID,
-		NodeID:               node.ID,
-		Status:               core.SandboxCreating,
-		CPUMilli:             cpuMilli,
-		MemoryMB:             memoryMB,
-		DiskMB:               diskMB,
-		PidsLimit:            pidsLimit,
-		NetworkMode:          networkMode,
-		EgressAllowlist:      allowlist,
-		RuntimeMode:          runtimeMode,
-		RootfsMode:           rootfsMode,
-		EnvCiphertext:        envCT,
-		EnvNonce:             envNonce,
-		EnvMeta:              envMeta,
-		FromSnapshotID:       fromSnapID,
-		IdleTimeoutSeconds:   idleSec,
-		LastActivityAt:       now,
-		ExpiresAt:            clampExpiry(now.Add(creatingDur), hardExp),
-		HardExpiresAt:        hardExp,
-		CreatedAt:            now,
+		ID:                      sbxID,
+		OrgID:                   orgID,
+		ProjectID:               projectID,
+		CreatedBy:               actorUserID,
+		Name:                    name,
+		Template:                tplKey,
+		Image:                   image,
+		RegistryCredentialID:    regCredID,
+		NodeID:                  node.ID,
+		Status:                  core.SandboxCreating,
+		CPUMilli:                cpuMilli,
+		MemoryMB:                memoryMB,
+		DiskMB:                  diskMB,
+		PidsLimit:               pidsLimit,
+		NetworkMode:             networkMode,
+		EgressAllowlist:         allowlist,
+		RuntimeMode:             runtimeMode,
+		RootfsMode:              rootfsMode,
+		StorageMode:             storageMode,
+		WorkspaceMode:           workspaceMode,
+		LifecycleMode:           lifecycleMode,
+		IdleAction:              idleAction,
+		VolumeName:              volumeName,
+		ExternalUserID:          extUserID,
+		TokenEpoch:              1,
+		CheckpointState:         core.SandboxCheckpointNone,
+		EnvCiphertext:           envCT,
+		EnvNonce:                envNonce,
+		EnvMeta:                 envMeta,
+		EgressSecretsCiphertext: esCT,
+		EgressSecretsNonce:      esNonce,
+		EgressSecretsMeta:       egressSecMeta,
+		FromSnapshotID:          fromSnapID,
+		IdleTimeoutSeconds:      idleSec,
+		LastActivityAt:          now,
+		ExpiresAt:               clampExpiry(now.Add(creatingDur), hardExp),
+		HardExpiresAt:           hardExp,
+		CreatedAt:               now,
 	}
 
 	// Register in-flight creation BEFORE persisting the creating row or invoking the agent
@@ -791,6 +970,14 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 			unlock()
 			return nil, err
 		}
+		if storageMode == core.SandboxStorageVolume {
+			if sq, ok := m.quota.(StorageQuotaChecker); ok {
+				if err := sq.CheckSandboxStorage(ctx, os, int64(diskMB)); err != nil {
+					unlock()
+					return nil, err
+				}
+			}
+		}
 	}
 	if err := os.CreateSandbox(ctx, sbx); err != nil {
 		unlock()
@@ -798,6 +985,22 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	}
 	unlock()
 
+	var pbEgressSecrets []*agentpb.SandboxEgressSecret
+	for _, es := range egressSecrets {
+		pbEgressSecrets = append(pbEgressSecrets, &agentpb.SandboxEgressSecret{
+			Name:           es.Name,
+			TargetBaseUrl:  es.TargetBaseURL,
+			HeaderName:     es.HeaderName,
+			HeaderPrefix:   es.HeaderPrefix,
+			SecretValue:    es.Value,
+			EnvBaseUrl:     es.EnvBaseURL,
+			EnvPlaceholder: es.EnvPlaceholder,
+		})
+	}
+	var hardDeadlineUnix int64
+	if !hardExp.IsZero() {
+		hardDeadlineUnix = hardExp.Unix()
+	}
 	createReq := &agentpb.CreateSandbox{
 		SandboxId:        sbx.ID,
 		OrgId:            orgID,
@@ -809,12 +1012,18 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		PidsLimit:        int32(pidsLimit),
 		NetworkMode:      string(networkMode),
 		EgressAllowlist:  allowlist,
+		EgressSecrets:    pbEgressSecrets,
 		UseRunsc:         runtimeMode == core.SandboxRuntimeRunsc,
 		ReadonlyRootfs:   rootfsMode == core.SandboxRootfsReadonly,
 		Env:              mergedEnv,
 		Redact:           redactVals,
-		HardDeadlineUnix: hardExp.Unix(),
+		HardDeadlineUnix: hardDeadlineUnix,
 		Template:         agentTemplate,
+		StorageMode:      string(storageMode),
+		WorkspaceMode:    string(workspaceMode),
+		VolumeName:       volumeName,
+		TokenEpoch:       int32(sbx.TokenEpoch),
+		Persistent:       lifecycleMode == core.SandboxLifecyclePersistent,
 	}
 	if snap != nil && snapS3 != nil {
 		createReq.SnapshotS3 = snapS3.Target
@@ -892,6 +1101,9 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 	sbx.ExpiresAt = expiresAt
 	sbx.EnvCiphertext = nil
 	sbx.EnvNonce = nil
+	sbx.EgressSecretsCiphertext = nil
+	sbx.EgressSecretsNonce = nil
+	sbx.DataURL = m.sandboxDataURL(sbx.NodeID, sbx.ID)
 
 	m.recordAudit(ctx, orgID, actorUserID, "sandbox.create", audit.Target("sandbox", sbx.ID), map[string]any{
 		"template":         sbx.Template,
@@ -899,6 +1111,11 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		"network_mode":     string(sbx.NetworkMode),
 		"runtime_mode":     string(sbx.RuntimeMode),
 		"rootfs_mode":      string(sbx.RootfsMode),
+		"storage_mode":     string(sbx.StorageMode),
+		"workspace_mode":   string(sbx.WorkspaceMode),
+		"lifecycle_mode":   string(sbx.LifecycleMode),
+		"idle_action":      string(sbx.IdleAction),
+		"external_user_id": sbx.ExternalUserID,
 		"node_id":          sbx.NodeID,
 		"cpu_milli":        sbx.CPUMilli,
 		"memory_mb":        sbx.MemoryMB,
@@ -906,6 +1123,19 @@ func (m *Manager) Create(ctx context.Context, orgID, actorUserID string, in Crea
 		"from_snapshot_id": sbx.FromSnapshotID,
 	})
 	return sbx, nil
+}
+
+func sandboxVolumeName(orgID, sandboxID string) string {
+	clean := func(s string) string {
+		var b strings.Builder
+		for _, r := range strings.ToLower(s) {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
+	return "berth-sbx-" + clean(orgID) + "-" + clean(sandboxID)
 }
 
 type sandboxUsageSource interface {
@@ -931,8 +1161,12 @@ func defaultSandboxMounts(sbx *core.Sandbox) []core.SandboxMountUsage {
 		diskMB = core.DefaultSandboxDiskMB
 	}
 	tmpMB := min(256, max(32, diskMB/2))
+	wsFS := "tmpfs"
+	if sbx.StorageMode == core.SandboxStorageVolume {
+		wsFS = "volume"
+	}
 	return []core.SandboxMountUsage{
-		{Path: "/home/user", Label: "workspace", FSType: "tmpfs", ReadOnly: false, UsedBytes: -1, LimitBytes: int64(diskMB) << 20},
+		{Path: "/home/user", Label: "workspace", FSType: wsFS, ReadOnly: sbx.WorkspaceMode == core.SandboxWorkspaceReadOnly, UsedBytes: -1, LimitBytes: int64(diskMB) << 20},
 		{Path: "/tmp", Label: "tmp", FSType: "tmpfs", ReadOnly: false, UsedBytes: -1, LimitBytes: int64(tmpMB) << 20},
 		{Path: "/", Label: "rootfs", FSType: "overlay", ReadOnly: sbx.RootfsMode != core.SandboxRootfsWritable, UsedBytes: -1, LimitBytes: 0},
 	}
@@ -940,27 +1174,44 @@ func defaultSandboxMounts(sbx *core.Sandbox) []core.SandboxMountUsage {
 
 // List returns sandboxes owned by orgID, newest first.
 func (m *Manager) List(ctx context.Context, orgID, status, nodeID string, limit int) ([]core.Sandbox, error) {
-	status = strings.TrimSpace(status)
-	if status != "" {
-		switch core.SandboxStatus(status) {
-		case core.SandboxCreating, core.SandboxRunning, core.SandboxStopping, core.SandboxStopped, core.SandboxExpired, core.SandboxFailed:
+	return m.ListFiltered(ctx, orgID, store.SandboxFilter{
+		Status: status,
+		NodeID: nodeID,
+		Limit:  limit,
+	})
+}
+
+// ListFiltered returns sandboxes owned by orgID filtered by optional status/node/project/external_user_id.
+func (m *Manager) ListFiltered(ctx context.Context, orgID string, f store.SandboxFilter) ([]core.Sandbox, error) {
+	f.Status = strings.TrimSpace(f.Status)
+	if f.Status != "" {
+		switch core.SandboxStatus(f.Status) {
+		case core.SandboxCreating, core.SandboxRunning, core.SandboxPausing, core.SandboxPaused,
+			core.SandboxResuming, core.SandboxStarting, core.SandboxStopping, core.SandboxStopped,
+			core.SandboxExpired, core.SandboxFailed:
 		default:
-			return nil, invalid("status", fmt.Sprintf("unknown sandbox status %q", status))
+			return nil, invalid("status", fmt.Sprintf("unknown sandbox status %q", f.Status))
 		}
 	}
-	if limit <= 0 {
-		limit = defaultListLimit
+	if f.Limit <= 0 {
+		f.Limit = defaultListLimit
 	}
-	if limit > maxListLimit {
-		limit = maxListLimit
+	if f.Limit > maxListLimit {
+		f.Limit = maxListLimit
 	}
-	list, err := m.store.Org(orgID).Sandboxes(ctx, status, strings.TrimSpace(nodeID), limit)
+	f.NodeID = strings.TrimSpace(f.NodeID)
+	f.ProjectID = strings.TrimSpace(f.ProjectID)
+	f.ExternalUserID = strings.TrimSpace(f.ExternalUserID)
+	list, err := m.store.Org(orgID).SandboxesFiltered(ctx, f)
 	if err != nil {
 		return nil, err
 	}
 	for i := range list {
 		list[i].EnvCiphertext = nil
 		list[i].EnvNonce = nil
+		list[i].EgressSecretsCiphertext = nil
+		list[i].EgressSecretsNonce = nil
+		list[i].DataURL = m.sandboxDataURL(list[i].NodeID, list[i].ID)
 		m.attachLiveUsage(&list[i])
 	}
 	return list, nil
@@ -974,6 +1225,9 @@ func (m *Manager) Get(ctx context.Context, orgID, sandboxID string) (*core.Sandb
 	}
 	sbx.EnvCiphertext = nil
 	sbx.EnvNonce = nil
+	sbx.EgressSecretsCiphertext = nil
+	sbx.EgressSecretsNonce = nil
+	sbx.DataURL = m.sandboxDataURL(sbx.NodeID, sbx.ID)
 	m.attachLiveUsage(sbx)
 	return sbx, nil
 }
@@ -1147,6 +1401,7 @@ func (m *Manager) openExecStream(ctx context.Context, orgID, sandboxID string, r
 	}
 
 	if auditOpen {
+		m.RecordPanelExecDelta(sandboxID)
 		m.recordAudit(ctx, orgID, actorFromContext(ctx), "sandbox.exec", audit.Target("sandbox", sbx.ID), map[string]any{
 			"command": auditExecSummary(req),
 			"cwd":     cwd,
@@ -1232,6 +1487,7 @@ done:
 		res.ExitCode = -1
 	}
 
+	m.RecordPanelExecDelta(sandboxID)
 	m.recordAudit(ctx, orgID, actorFromContext(ctx), "sandbox.exec", audit.Target("sandbox", sandboxID), map[string]any{
 		"command":     auditExecSummary(req),
 		"exit_code":   res.ExitCode,
@@ -1338,6 +1594,10 @@ func (m *Manager) runFileOp(ctx context.Context, orgID, sandboxID string, op *ag
 	if err != nil {
 		return nil, err
 	}
+	if (op.GetOp() == "write" || op.GetOp() == "delete") && sbx.WorkspaceMode == core.SandboxWorkspaceReadOnly &&
+		(op.GetPath() == "/home/user" || strings.HasPrefix(op.GetPath(), "/home/user/")) {
+		return nil, &StateError{Message: "workspace /home/user is read-only"}
+	}
 	if err := m.touchActivity(ctx, orgID, sbx); err != nil {
 		return nil, err
 	}
@@ -1425,9 +1685,7 @@ func (m *Manager) ExtendTimeout(ctx context.Context, orgID, sandboxID string, id
 		}
 		return nil, err
 	}
-	updated.EnvCiphertext = nil
-	updated.EnvNonce = nil
-	return updated, nil
+	return m.sanitizeSandbox(updated), nil
 }
 
 // Kill destroys the sandbox container (best-effort if the node is offline), marks the row stopped,
@@ -1435,19 +1693,28 @@ func (m *Manager) ExtendTimeout(ctx context.Context, orgID, sandboxID string, id
 func (m *Manager) Kill(ctx context.Context, orgID, sandboxID, reason string) (*core.Sandbox, error) {
 	unlock := m.lockSandbox(sandboxID)
 	defer unlock()
+	return m.killLocked(ctx, orgID, sandboxID, reason)
+}
 
+func (m *Manager) killLocked(ctx context.Context, orgID, sandboxID, reason string) (*core.Sandbox, error) {
 	os := m.store.Org(orgID)
 	sbx, err := os.Sandbox(ctx, sandboxID)
 	if err != nil {
 		return nil, err
 	}
-	if !sbx.IsActive() && sbx.Status != core.SandboxStopping {
-		sbx.EnvCiphertext = nil
-		sbx.EnvNonce = nil
-		return sbx, nil
+	if !sbx.IsActive() && sbx.Status != core.SandboxStopping && sbx.Status != core.SandboxPaused && sbx.Status != core.SandboxPausing {
+		return m.sanitizeSandbox(sbx), nil
 	}
+	m.settleBeforeTransition(ctx, sbx)
+	m.forgetMeteringState(sbx.ID)
 	if sbx.NodeID != "" {
 		m.bestEffortDestroy(sbx.NodeID, orgID, sbx.ID)
+	}
+	if sbx.CheckpointKey != "" {
+		if del, ok := m.snapshots.(SnapshotS3Deleter); ok {
+			_ = del.DeleteSnapshotObject(context.WithoutCancel(ctx), orgID, sbx.CheckpointKey)
+		}
+		_ = os.UpdateSandboxCheckpoint(ctx, sbx.ID, core.SandboxCheckpointNone, "", "", 0, "")
 	}
 	hadPreview := len(sbx.PreviewPorts) > 0
 	now := m.now()
@@ -1468,27 +1735,46 @@ func (m *Manager) Kill(ctx context.Context, orgID, sandboxID, reason string) (*c
 	sbx.Error = reason
 	sbx.StoppedAt = now
 	sbx.PreviewPorts = nil
-	sbx.EnvCiphertext = nil
-	sbx.EnvNonce = nil
 
 	m.recordAudit(ctx, orgID, actorFromContext(ctx), "sandbox.kill", audit.Target("sandbox", sbx.ID), map[string]any{
 		"node_id": sbx.NodeID,
 		"reason":  reason,
 	})
-	return sbx, nil
+	return m.sanitizeSandbox(sbx), nil
 }
 
 // Delete destroys an active sandbox if needed and deletes its persistence record.
 func (m *Manager) Delete(ctx context.Context, orgID, sandboxID string) error {
+	unlock := m.lockSandbox(sandboxID)
+	defer unlock()
+
 	os := m.store.Org(orgID)
 	sbx, err := os.Sandbox(ctx, sandboxID)
 	if err != nil {
 		return err
 	}
-	if sbx.IsActive() || sbx.Status == core.SandboxStopping {
-		if _, err := m.Kill(ctx, orgID, sandboxID, "deleted"); err != nil {
-			return err
+	if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.IsRetainedStorage() {
+		if sbx.IsActive() || sbx.Status == core.SandboxStopping || sbx.Status == core.SandboxPaused || sbx.Status == core.SandboxPausing {
+			if _, err := m.killLocked(ctx, orgID, sandboxID, "deleted"); err != nil {
+				return err
+			}
+		} else {
+			// Stopped persistent volume sandbox: settle retained storage and destroy volume/checkpoints on worker.
+			m.settleBeforeTransition(ctx, sbx)
+			m.forgetMeteringState(sbx.ID)
+			if sbx.NodeID != "" {
+				m.bestEffortDestroy(sbx.NodeID, orgID, sbx.ID)
+			}
+			if sbx.CheckpointKey != "" {
+				if del, ok := m.snapshots.(SnapshotS3Deleter); ok {
+					_ = del.DeleteSnapshotObject(context.WithoutCancel(ctx), orgID, sbx.CheckpointKey)
+				}
+			}
 		}
+	}
+	m.forgetMeteringState(sandboxID)
+	if m.revocations != nil {
+		m.revocations.ForgetSandbox(sandboxID)
 	}
 	if err := os.DeleteSandbox(ctx, sandboxID); err != nil {
 		return err
@@ -1745,6 +2031,7 @@ func (m *Manager) CreateSnapshot(ctx context.Context, orgID, actorUserID, sandbo
 		ID:         snapID,
 		OrgID:      orgID,
 		SandboxID:  sbx.ID,
+		ProjectID:  sbx.ProjectID,
 		Name:       name,
 		Template:   sbx.Template,
 		Image:      sbx.Image,

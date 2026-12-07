@@ -4,7 +4,9 @@
 
 [English](README.md) | **简体中文**
 
-轻量的自托管 PaaS：把 GitHub、GitLab、Gitea 仓库、Docker 镜像、Compose 应用和 Worker 部署到自己的 Linux 服务器，统一管理发布、域名、HTTPS、PR Preview、数据库、OpenTelemetry 和多节点。
+轻量的自托管 PaaS：把 GitHub、GitLab、Gitea 仓库、Docker 镜像、Compose 应用、Worker 和 gVisor 沙箱部署到自己的 Linux 服务器，统一管理发布、域名、HTTPS、PR Preview、数据库、OpenTelemetry 和多节点。
+
+<p align="center"><img src="docs/assets/social-preview.png" alt="Berth — 面向应用与 AI Agent 的自托管 PaaS" width="100%"></p>
 
 **第一次部署请从 [完整部署指南](docs/DEPLOYMENT.zh-CN.md) 开始。** 文档包含单机安装、泛域名 Preview、节点公网域名、agent 连接域名、多节点组网、CLI 操作、验收和排错；也可以直接交给 AI 按步骤执行。以下功能描述对应当前源码，安装某个已发布版本时以该版本的功能和 `--help` 为准。
 

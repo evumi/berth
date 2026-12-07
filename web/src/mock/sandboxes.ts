@@ -417,7 +417,8 @@ export function installSandboxesMock({ on, json, err, admin, role }: MockDeps) {
     if (sbx.status !== 'running') return err(409, 'conflict', 'sandbox is not running')
     const cmd = typeof b?.cmd === 'string' ? b.cmd : Array.isArray(b?.argv) ? b.argv.join(' ') : ''
     sbx.last_activity_at = new Date().toISOString()
-    sbx.expires_at = new Date(Math.min(Date.now() + sbx.idle_timeout_seconds * 1000, Date.parse(sbx.hard_expires_at))).toISOString()
+    const hardMs = sbx.hard_expires_at ? Date.parse(sbx.hard_expires_at) : Number.POSITIVE_INFINITY
+    sbx.expires_at = new Date(Math.min(Date.now() + sbx.idle_timeout_seconds * 1000, hardMs)).toISOString()
     return json(200, {
       stdout: cmd.trim() ? `$ ${cmd}\nMock output from ${sbx.name || sbx.id}\n` : '',
       stderr: '',
@@ -496,7 +497,8 @@ export function installSandboxesMock({ on, json, err, admin, role }: MockDeps) {
     if (!Number.isFinite(sec) || sec < 60 || sec > 3600) return err(422, 'invalid', 'idle_timeout_seconds must be 60–3600', 'idle_timeout_seconds')
     sbx.idle_timeout_seconds = sec
     sbx.last_activity_at = new Date().toISOString()
-    sbx.expires_at = new Date(Math.min(Date.now() + sec * 1000, Date.parse(sbx.hard_expires_at))).toISOString()
+    const hardMs = sbx.hard_expires_at ? Date.parse(sbx.hard_expires_at) : Number.POSITIVE_INFINITY
+    sbx.expires_at = new Date(Math.min(Date.now() + sec * 1000, hardMs)).toISOString()
     return json(200, sbx)
   })
 

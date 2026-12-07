@@ -47,8 +47,10 @@ var sandboxSpecs = []*spec{
 	{name: "sandbox template-delete", use: "Delete an organization custom sandbox template", method: "DELETE", path: orgP + "/sandboxes/templates/{template}", scope: "sandboxes:write"},
 	{name: "sandbox list", use: "List isolated sandboxes of the organization", method: "GET", path: orgP + "/sandboxes", scope: "sandboxes:read", aliases: []string{"sandboxes"},
 		query: []qparam{
-			q("status", "status", "Filter by status (creating, running, stopping, stopped, expired, failed)"),
+			q("status", "status", "Filter by status (creating, running, stopping, stopped, pausing, paused, resuming, expired, failed)"),
 			q("node-id", "node_id", "Filter by node ID"),
+			q("project-id", "project_id", "Filter by project ID"),
+			q("external-user-id", "external_user_id", "Filter by downstream external user ID"),
 			q("limit", "limit", "Maximum sandboxes to return"),
 		}},
 	{name: "sandbox get", use: "Show one sandbox (env returns key names and last4 only)", method: "GET", path: sbxP, scope: "sandboxes:read"},
@@ -57,22 +59,28 @@ var sandboxSpecs = []*spec{
 		body: []field{
 			str("name", "name", "Display name (up to 64 characters)"),
 			str("project-id", "project_id", "Optional project ID to associate with this sandbox"),
-			str("template", "template", "Built-in template key (claude-code, codex, alpine, void, debian, arch, base, python, node, bun, go, rust)"),
+			str("template", "template", "Built-in template key (code-interpreter, claude-code, codex, alpine, void, debian, arch, base, python, node, bun, go, rust)"),
 			str("template-id", "template_id", "Organization custom template ID (stpl_..., alternative to --template/--image)"),
 			str("image", "image", "Custom container image (alternative to --template/--template-id)"),
 			str("registry-credential-id", "registry_credential_id", "Organization registry credential ID for a private --image (org owners only)"),
 			str("node-id", "node_id", "Pin scheduling to a specific node ID (platform admins only)"),
 			num("cpu-milli", "cpu_milli", "CPU limit in millicores, 100-16000 (default 1000)"),
 			num("memory-mb", "memory_mb", "Memory limit in MiB, 128-16384 (default 512)"),
-			num("disk-mb", "disk_mb", "Workspace tmpfs/disk limit in MiB, 64-4096 (default 256)"),
+			num("disk-mb", "disk_mb", "Workspace tmpfs/volume limit in MiB (default 256; volume up to 51200)"),
 			num("pids-limit", "pids_limit", "Maximum process count, 32-2048 (default 256)"),
 			str("network-mode", "network_mode", "isolated (default), internet or allowlist"),
 			list("egress-allowlist", "egress_allowlist", "Allowed outbound domains for allowlist mode, comma-separated (replaces template defaults rather than appending)"),
 			str("runtime-mode", "runtime_mode", "runsc (default gVisor) or standard (requires platform opt-in)"),
 			str("rootfs-mode", "rootfs_mode", "readonly (default) or writable"),
+			str("storage-mode", "storage_mode", "Workspace storage: tmpfs (default) or volume (persistent named volume)"),
+			str("workspace-mode", "workspace_mode", "Workspace write policy: workspace-write (default) or read-only"),
+			str("lifecycle-mode", "lifecycle_mode", "ephemeral (default, 24h cap) or persistent (requires --storage-mode volume)"),
+			str("idle-action", "idle_action", "Idle timeout action: kill (default), stop, or pause"),
+			str("external-user-id", "external_user_id", "Downstream end-user ID for usage ledger attribution"),
 			num("idle-timeout-seconds", "idle_timeout_seconds", "Idle timeout in seconds, 60-3600 (default 300)"),
 			str("from-snapshot-id", "from_snapshot_id", "Restore /home/user from this sandbox snapshot ID"),
 			raw("env", "env", "JSON object of environment variables {KEY: VALUE} (encrypted, never echoed)"),
+			raw("egress-secrets", "egress_secrets", "JSON array of host-side egress proxy credential injection rules"),
 		}},
 	{name: "sandbox exec", use: "Run a non-TTY command inside a running sandbox", method: "POST", path: sbxP + "/exec", scope: "sandboxes:write", dataFile: true,
 		body: []field{
@@ -117,6 +125,80 @@ var sandboxSpecs = []*spec{
 		before: sandboxPathRequired},
 	{name: "sandbox timeout", use: "Extend or update a running sandbox's idle timeout (within the 24h hard limit)", method: "PATCH", path: sbxP + "/timeout", scope: "sandboxes:write",
 		body: []field{{flag: "idle-timeout-seconds", key: "idle_timeout_seconds", usage: "Idle timeout in seconds, 60-3600", kind: KindInt, required: true}}},
+	{name: "sandbox stop", use: "Stop a volume-backed sandbox while preserving its workspace volume", method: "POST", path: sbxP + "/stop", scope: "sandboxes:write", emptyObject: true},
+	{name: "sandbox start", use: "Start a stopped volume-backed sandbox", method: "POST", path: sbxP + "/start", scope: "sandboxes:write", emptyObject: true},
+	{name: "sandbox pause", use: "Checkpoint and pause a running sandbox (gVisor memory pause, optional --fallback stop)", method: "POST", path: sbxP + "/pause", scope: "sandboxes:write", emptyObject: true,
+		body: []field{
+			boolean("archive", "archive_to_s3", "Archive encrypted memory checkpoint to organization S3"),
+			str("fallback", "fallback", "Fallback action when memory checkpointing is unavailable (stop)"),
+		}},
+	{name: "sandbox resume", use: "Resume a paused sandbox from its memory checkpoint", method: "POST", path: sbxP + "/resume", scope: "sandboxes:write", emptyObject: true,
+		body: []field{
+			str("fallback", "fallback", "Fallback mode when memory restore fails (cold_start)"),
+			boolean("allow-cold-fallback", "allow_cold_fallback", "Alias for --fallback cold_start"),
+		},
+		before: func(in *invocation) error {
+			if v, ok := in.body["allow_cold_fallback"].(bool); ok {
+				delete(in.body, "allow_cold_fallback")
+				if v {
+					if _, has := in.body["fallback"]; !has {
+						in.body["fallback"] = "cold_start"
+					}
+				}
+			}
+			return nil
+		}},
+	{name: "sandbox revert", use: "Revert /home/user in a running sandbox to a workspace snapshot", method: "POST", path: sbxP + "/revert", scope: "sandboxes:write",
+		body: []field{req("snapshot-id", "snapshot_id", "Sandbox snapshot ID to restore")}},
+	{name: "sandbox fork", use: "Fork a running sandbox into a new sandbox on the same node", method: "POST", path: sbxP + "/fork", scope: "sandboxes:write", emptyObject: true,
+		body: []field{
+			str("name", "name", "Display name for the forked sandbox"),
+			str("storage-mode", "storage_mode", "tmpfs or volume"),
+			str("workspace-mode", "workspace_mode", "workspace-write or read-only"),
+			str("lifecycle-mode", "lifecycle_mode", "ephemeral or persistent"),
+			str("idle-action", "idle_action", "kill, stop, or pause"),
+			num("disk-mb", "disk_mb", "Workspace size limit in MiB"),
+		}},
+	{name: "sandbox token-create", use: "Issue a short-lived single-sandbox scoped token (bst_v1.*) for downstream data-plane access", method: "POST", path: sbxP + "/tokens", scope: "sandboxes:write", emptyObject: true,
+		body: []field{
+			list("capabilities", "capabilities", "Capabilities (exec,files:read,files:write,pty,processes,watch,interpreter,stats)"),
+			num("ttl-seconds", "ttl_seconds", "Token lifetime in seconds, 60-14400 (default 900)"),
+			str("external-user-id", "external_user_id", "Downstream external user ID"),
+		}},
+	{name: "sandbox token-revoke", use: "Revoke one sandbox token JTI or all tokens for this sandbox", method: "POST", path: sbxP + "/tokens/revoke", scope: "sandboxes:write", emptyObject: true,
+		body: []field{
+			str("jti", "jti", "Specific token JTI to revoke"),
+			boolean("all", "all", "Revoke all tokens for this sandbox by bumping token_epoch"),
+		}},
+	{name: "sandbox proc-start", use: "Start a managed background process in a running sandbox", method: "POST", path: sbxP + "/processes", scope: "sandboxes:write", dataFile: true,
+		body: []field{
+			str("cmd", "cmd", "Shell command string (mutually exclusive with --argv)"),
+			raw("argv", "argv", "JSON array of command arguments (mutually exclusive with --cmd)"),
+			str("cwd", "cwd", "Working directory (default /home/user)"),
+			raw("env", "env", "JSON object of environment overrides"),
+			str("tag", "tag", "Optional label/tag for the process"),
+		}},
+	{name: "sandbox proc-list", use: "List managed background processes in a running sandbox", method: "GET", path: sbxP + "/processes", scope: "sandboxes:read"},
+	{name: "sandbox proc-logs", use: "Read recent redacted logs of a managed background process", method: "GET", path: sbxP + "/processes/{proc}/logs", scope: "sandboxes:read",
+		query: []qparam{q("tail-bytes", "tail_bytes", "Number of trailing log bytes to return")}},
+	{name: "sandbox proc-kill", use: "Kill a managed background process in a running sandbox", method: "DELETE", path: sbxP + "/processes/{proc}", scope: "sandboxes:write"},
+	{name: "sandbox code-run", use: "Execute code in a stateful code-interpreter context inside a running sandbox", method: "POST", path: sbxP + "/code/run", scope: "sandboxes:write", dataFile: true,
+		body: []field{
+			str("context-id", "context_id", "Existing context ID (default creates/reuses default Python context)"),
+			str("language", "language", "Language (default python)"),
+			req("code", "code", "Code snippet to execute"),
+			num("timeout-ms", "timeout_ms", "Execution timeout in milliseconds"),
+		}},
+	{name: "sandbox usage", use: "Query aggregated sandbox compute and storage usage from the immutable ledger", method: "GET", path: orgP + "/sandboxes/usage", scope: "sandboxes:read",
+		query: []qparam{
+			q("granularity", "granularity", "hour or day (default day)"),
+			q("group-by", "group_by", "org, project, external_user, template, or sandbox"),
+			q("from", "from", "Start time (RFC3339 or YYYY-MM-DD)"),
+			q("to", "to", "End time (RFC3339 or YYYY-MM-DD)"),
+			q("project-id", "project_id", "Filter by project ID"),
+			q("external-user-id", "external_user_id", "Filter by downstream external user ID"),
+			q("template", "template", "Filter by template"),
+		}},
 	{name: "sandbox kill", use: "Immediately terminate and destroy a sandbox container", method: "POST", path: sbxP + "/kill", scope: "sandboxes:write", emptyObject: true,
 		body: []field{str("reason", "reason", "Optional reason for terminating the sandbox")}},
 	{name: "sandbox delete", use: "Destroy (if running) and delete a sandbox record", method: "DELETE", path: sbxP, scope: "sandboxes:write"},

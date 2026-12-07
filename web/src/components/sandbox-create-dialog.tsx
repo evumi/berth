@@ -24,11 +24,16 @@ import type {
   Role,
   Sandbox,
   SandboxCreateInput,
+  SandboxEgressSecretInput,
+  SandboxIdleAction,
+  SandboxLifecycleMode,
   SandboxNetworkMode,
   SandboxRootfsMode,
   SandboxRuntimeMode,
   SandboxSnapshot,
+  SandboxStorageMode,
   SandboxTemplate,
+  SandboxWorkspaceMode,
 } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem } from '@/lib/utils'
 import { errorText, useT } from '@/i18n'
@@ -48,6 +53,16 @@ export function canListSandboxRegistryCredentials(role: Role): boolean {
 }
 
 const FALLBACK_TEMPLATES: SandboxTemplate[] = [
+  {
+    key: 'code-interpreter',
+    name: 'Code Interpreter (Python 3.12)',
+    description: 'Stateful Python 3.12 kernel with IPython, NumPy, Pandas, Matplotlib, and Pillow (works offline)',
+    category: 'agent',
+    image: 'ghcr.io/evumi/berth-sandbox-code-interpreter:latest',
+    default_cpu_milli: 2000,
+    default_memory_mb: 2048,
+    default_disk_mb: 1024,
+  },
   {
     key: 'claude-code',
     name: 'Claude Code',
@@ -94,6 +109,17 @@ interface EnvRow {
   id: number
   key: string
   value: string
+}
+
+interface EgressSecretRow {
+  id: number
+  name: string
+  target_base_url: string
+  header_name: string
+  header_prefix: string
+  secret_value: string
+  env_base_url: string
+  env_placeholder: string
 }
 
 function parseAllowlist(raw: string): string[] {
@@ -171,9 +197,15 @@ export function SandboxCreateDialog({
   const [idleTimeout, setIdleTimeout] = React.useState('300')
   const [nodeId, setNodeId] = React.useState('')
   const [runtimeMode, setRuntimeMode] = React.useState<SandboxRuntimeMode>('runsc')
-  // Hard Rule 3: Write-only env values and create requests bypass TanStack MutationCache so
+  const [storageMode, setStorageMode] = React.useState<SandboxStorageMode>('tmpfs')
+  const [workspaceMode, setWorkspaceMode] = React.useState<SandboxWorkspaceMode>('workspace-write')
+  const [lifecycleMode, setLifecycleMode] = React.useState<SandboxLifecycleMode>('ephemeral')
+  const [idleAction, setIdleAction] = React.useState<SandboxIdleAction>('kill')
+  const [externalUserId, setExternalUserId] = React.useState('')
+  // Hard Rule 3: Write-only env & egress_secrets values bypass TanStack MutationCache so
   // plaintext secrets live strictly in ephemeral React component state, never storage/cache.
   const [envRows, setEnvRows] = React.useState<EnvRow[]>([])
+  const [egressSecretRows, setEgressSecretRows] = React.useState<EgressSecretRow[]>([])
   const [validationError, setValidationError] = React.useState('')
   const [creating, setCreating] = React.useState(false)
   const [createError, setCreateError] = React.useState<unknown>(null)
@@ -232,6 +264,7 @@ export function SandboxCreateDialog({
     } else {
       setEnvRows([])
     }
+    setEgressSecretRows([])
     setValidationError('')
     setCreateError(null)
     setStep('configure')
@@ -252,6 +285,7 @@ export function SandboxCreateDialog({
     setIdleTimeout(String(ctpl.idle_timeout_seconds || 300))
     setRuntimeMode(ctpl.runtime_mode || 'runsc')
     setEnvRows([])
+    setEgressSecretRows([])
     setValidationError('')
     setCreateError(null)
     setStep('configure')
@@ -271,6 +305,7 @@ export function SandboxCreateDialog({
     setIdleTimeout('300')
     setRuntimeMode('runsc')
     setEnvRows([])
+    setEgressSecretRows([])
     setValidationError('')
     setCreateError(null)
     setStep('configure')
@@ -288,10 +323,16 @@ export function SandboxCreateDialog({
       setMemoryMb('512')
       setDiskMb('256')
       setRootfsMode('readonly')
+      setStorageMode('tmpfs')
+      setWorkspaceMode('workspace-write')
+      setLifecycleMode('ephemeral')
+      setIdleAction('kill')
+      setExternalUserId('')
       setIdleTimeout('300')
       setNodeId('')
       setRuntimeMode('runsc')
       setEnvRows([])
+      setEgressSecretRows([])
       setValidationError('')
       setCreateError(null)
       setCustomTemplateId('')
@@ -322,8 +363,9 @@ export function SandboxCreateDialog({
     if (open && !wasOpenRef.current) {
       resetForm(initialSnapshot, initialCustomTemplate)
     } else if (!open && wasOpenRef.current) {
-      // Wipe any entered write-only secret env values and stale errors immediately on close.
+      // Wipe any entered write-only secret env/egress values and stale errors immediately on close.
       setEnvRows([])
+      setEgressSecretRows([])
       setValidationError('')
       setCreateError(null)
     }
@@ -342,6 +384,7 @@ export function SandboxCreateDialog({
     submitAbortRef.current = null
     creatingRef.current = false
     setEnvRows([])
+    setEgressSecretRows([])
     setCreateError(null)
   }, [])
 
@@ -445,6 +488,35 @@ export function SandboxCreateDialog({
       envMap[k] = row.value
     }
 
+    const egressSecrets: SandboxEgressSecretInput[] = []
+    if (networkMode === 'allowlist') {
+      for (const r of egressSecretRows) {
+        const hasAny =
+          Boolean(r.name.trim()) ||
+          Boolean(r.target_base_url.trim()) ||
+          Boolean(r.header_name.trim()) ||
+          Boolean(r.header_prefix) ||
+          Boolean(r.secret_value) ||
+          Boolean(r.env_base_url.trim()) ||
+          Boolean(r.env_placeholder.trim())
+        if (!hasAny) continue
+        if (!r.name.trim() || !r.target_base_url.trim() || !r.header_name.trim() || !r.secret_value) {
+          setValidationError(t.errors.invalid)
+          return
+        }
+        egressSecrets.push({
+          name: r.name.trim(),
+          target_base_url: r.target_base_url.trim(),
+          header_name: r.header_name.trim(),
+          // Preserve trailing spaces on prefixes such as "Bearer ".
+          ...(r.header_prefix ? { header_prefix: r.header_prefix } : {}),
+          secret_value: r.secret_value,
+          ...(r.env_base_url.trim() ? { env_base_url: r.env_base_url.trim() } : {}),
+          ...(r.env_placeholder.trim() ? { env_placeholder: r.env_placeholder.trim() } : {}),
+        })
+      }
+    }
+
     const payload: SandboxCreateInput = {
       ...(name.trim() ? { name: name.trim() } : {}),
       ...(sourceMode === 'template'
@@ -462,10 +534,16 @@ export function SandboxCreateDialog({
       memory_mb: Number(memoryMb) || 512,
       disk_mb: Number(diskMb) || 256,
       rootfs_mode: rootfsMode,
+      storage_mode: storageMode,
+      workspace_mode: workspaceMode,
+      lifecycle_mode: lifecycleMode,
+      idle_action: idleAction,
+      ...(externalUserId.trim() ? { external_user_id: externalUserId.trim() } : {}),
       idle_timeout_seconds: Number(idleTimeout) || 300,
       runtime_mode: runtimeMode,
       ...(nodeId ? { node_id: nodeId } : {}),
       ...(Object.keys(envMap).length > 0 ? { env: envMap } : {}),
+      ...(egressSecrets.length > 0 ? { egress_secrets: egressSecrets } : {}),
     }
 
     const ctl = new AbortController()
@@ -476,6 +554,7 @@ export function SandboxCreateDialog({
       const sbx = await api.createSandbox(org, payload, ctl.signal)
       if (submitAbortRef.current !== ctl || ctl.signal.aborted) return
       setEnvRows([])
+      setEgressSecretRows([])
       void qc.invalidateQueries({ queryKey: qk.sandboxesLists(org) })
       void qc.invalidateQueries({ queryKey: qk.quota(org) })
       toast(st.created)
@@ -960,10 +1039,210 @@ export function SandboxCreateDialog({
                   <Field label={st.createDialog.memoryLabel} hint={st.createDialog.memoryHint}>
                     <Input type="number" min={128} max={16384} step={128} value={memoryMb} onChange={(e) => setMemoryMb(e.target.value)} />
                   </Field>
-                  <Field label={st.createDialog.diskLabel} hint={st.createDialog.diskHint}>
-                    <Input type="number" min={64} max={4096} step={64} value={diskMb} onChange={(e) => setDiskMb(e.target.value)} />
+                  <Field
+                    label={st.createDialog.diskLabel}
+                    hint={storageMode === 'volume' ? '256–51200' : st.createDialog.diskHint}
+                  >
+                    <Input
+                      type="number"
+                      min={storageMode === 'volume' ? 256 : 64}
+                      max={storageMode === 'volume' ? 51200 : 4096}
+                      step={64}
+                      value={diskMb}
+                      onChange={(e) => setDiskMb(e.target.value)}
+                    />
                   </Field>
                 </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label={st.platformOps.storageLabel}>
+                    <NativeSelect
+                      value={storageMode}
+                      onChange={(e) => {
+                        const v = e.target.value as SandboxStorageMode
+                        setStorageMode(v)
+                        if (v === 'tmpfs') {
+                          setLifecycleMode('ephemeral')
+                          if (idleAction === 'stop') setIdleAction('kill')
+                        } else if ((Number(diskMb) || 0) < 256) {
+                          setDiskMb('256')
+                        }
+                      }}
+                    >
+                      <option value="tmpfs">{st.platformOps.storageTmpfs}</option>
+                      <option value="volume">{st.platformOps.storageVolume}</option>
+                    </NativeSelect>
+                  </Field>
+                  <Field label={st.platformOps.workspaceLabel}>
+                    <NativeSelect
+                      value={workspaceMode}
+                      onChange={(e) => setWorkspaceMode(e.target.value as SandboxWorkspaceMode)}
+                    >
+                      <option value="workspace-write">{st.platformOps.workspaceWrite}</option>
+                      <option value="read-only">{st.platformOps.workspaceReadOnly}</option>
+                    </NativeSelect>
+                  </Field>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <Field label={st.platformOps.lifecycleLabel}>
+                    <NativeSelect
+                      value={lifecycleMode}
+                      onChange={(e) => {
+                        const v = e.target.value as SandboxLifecycleMode
+                        setLifecycleMode(v)
+                        if (v === 'persistent') setStorageMode('volume')
+                      }}
+                    >
+                      <option value="ephemeral">{st.platformOps.lifecycleEphemeral}</option>
+                      <option value="persistent">{st.platformOps.lifecyclePersistent}</option>
+                    </NativeSelect>
+                  </Field>
+                  <Field label={st.platformOps.idleActionLabel}>
+                    <NativeSelect
+                      value={idleAction}
+                      onChange={(e) => setIdleAction(e.target.value as SandboxIdleAction)}
+                    >
+                      <option value="kill">{st.platformOps.idleKill}</option>
+                      <option value="stop" disabled={storageMode !== 'volume'}>
+                        {st.platformOps.idleStop}
+                      </option>
+                      <option value="pause">{st.platformOps.idlePause}</option>
+                    </NativeSelect>
+                  </Field>
+                  <Field label={st.platformOps.externalUserLabel}>
+                    <Input
+                      value={externalUserId}
+                      onChange={(e) => setExternalUserId(e.target.value)}
+                      placeholder={st.platformOps.externalUserPlaceholder}
+                      maxLength={128}
+                    />
+                  </Field>
+                </div>
+
+                {networkMode === 'allowlist' && (
+                  <div className="space-y-2 rounded-lg border border-border-light bg-surface/60 p-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-title">{st.platformOps.egressSecretsLabel}</span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          setEgressSecretRows((prev) => [
+                            ...prev,
+                            {
+                              id: rowSeq.current++,
+                              name: '',
+                              target_base_url: '',
+                              header_name: 'Authorization',
+                              header_prefix: 'Bearer ',
+                              secret_value: '',
+                              env_base_url: '',
+                              env_placeholder: '',
+                            },
+                          ])
+                        }
+                      >
+                        <Plus />
+                        {st.platformOps.egressSecretsAdd}
+                      </Button>
+                    </div>
+                    <p className="font-desc text-xs text-description">{st.platformOps.egressSecretsHint}</p>
+                    {egressSecretRows.map((row) => (
+                      <div key={row.id} className="grid gap-1.5 rounded-md border border-border-light p-2 sm:grid-cols-2">
+                        <Input
+                          value={row.name}
+                          onChange={(e) =>
+                            setEgressSecretRows((prev) => prev.map((r) => (r.id === row.id ? { ...r, name: e.target.value } : r)))
+                          }
+                          placeholder="name (e.g. openai)"
+                          aria-label="Egress secret name"
+                          className="font-mono text-xs"
+                        />
+                        <Input
+                          value={row.target_base_url}
+                          onChange={(e) =>
+                            setEgressSecretRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, target_base_url: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="target_base_url (https://api.example.com)"
+                          aria-label="Egress secret target base URL"
+                          className="font-mono text-xs"
+                        />
+                        <Input
+                          value={row.header_name}
+                          onChange={(e) =>
+                            setEgressSecretRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, header_name: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="header_name (e.g. Authorization)"
+                          aria-label="Egress secret header name"
+                          className="font-mono text-xs"
+                        />
+                        <Input
+                          value={row.header_prefix}
+                          onChange={(e) =>
+                            setEgressSecretRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, header_prefix: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="header_prefix (e.g. Bearer )"
+                          aria-label="Egress secret header prefix"
+                          className="font-mono text-xs"
+                        />
+                        <Input
+                          value={row.env_base_url}
+                          onChange={(e) =>
+                            setEgressSecretRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, env_base_url: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="env_base_url (optional, e.g. API_BASE_URL)"
+                          aria-label="Egress secret base URL env var"
+                          className="font-mono text-xs"
+                        />
+                        <Input
+                          value={row.env_placeholder}
+                          onChange={(e) =>
+                            setEgressSecretRows((prev) =>
+                              prev.map((r) => (r.id === row.id ? { ...r, env_placeholder: e.target.value } : r)),
+                            )
+                          }
+                          placeholder="env_placeholder (optional, e.g. API_KEY)"
+                          aria-label="Egress secret placeholder env var"
+                          className="font-mono text-xs"
+                        />
+                        <div className="flex items-center gap-1.5 sm:col-span-2">
+                          <Input
+                            type="password"
+                            value={row.secret_value}
+                            onChange={(e) =>
+                              setEgressSecretRows((prev) =>
+                                prev.map((r) => (r.id === row.id ? { ...r, secret_value: e.target.value } : r)),
+                              )
+                            }
+                            placeholder="secret_value"
+                            aria-label="Egress secret value"
+                            autoComplete="new-password"
+                            className="flex-1 font-mono text-xs"
+                          />
+                          <Button
+                            type="button"
+                            size="icon-sm"
+                            variant="ghost"
+                            aria-label={t.common.delete}
+                            onClick={() => setEgressSecretRows((prev) => prev.filter((r) => r.id !== row.id))}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 <div className="grid gap-3 sm:grid-cols-2">
                   <Field label={st.createDialog.rootfsLabel} hint={rootfsMode === 'readonly' ? st.rootfs.readonlyHint : st.rootfs.writableHint}>

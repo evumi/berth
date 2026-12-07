@@ -123,7 +123,10 @@ export const qk = {
   sandboxStats: (org: string, sandbox: string) => ['org', org, 'sandboxes', 'item', sandbox, 'stats'] as const,
   sandboxTemplates: (org: string) => ['org', org, 'sandboxes', 'templates'] as const,
   sandboxFiles: (org: string, sandbox: string, path: string) => ['org', org, 'sandboxes', 'item', sandbox, 'files', path] as const,
+  sandboxProcesses: (org: string, sandbox: string) => ['org', org, 'sandboxes', 'item', sandbox, 'processes'] as const,
   sandboxSnapshots: (org: string) => ['org', org, 'sandboxes', 'snapshots'] as const,
+  sandboxUsage: (org: string, granularity = 'day', groupBy = 'org') =>
+    ['org', org, 'sandboxes', 'usage', granularity, groupBy] as const,
   publicPorts: (org: string, s: string) => ['org', org, 'service', s, 'public-ports'] as const,
   platformOrgs: ['platform', 'orgs'] as const,
   links: (org: string, s: string) => ['org', org, 'service', s, 'links'] as const,
@@ -405,6 +408,23 @@ export const q = {
       queryFn: () => api.sandboxSnapshots(org),
       retry: false,
     }),
+  sandboxProcesses: (org: string, sandbox: string, running: boolean) =>
+    queryOptions({
+      queryKey: qk.sandboxProcesses(org, sandbox),
+      queryFn: () => api.sandboxProcesses(org, sandbox),
+      refetchInterval: running ? 5_000 : false,
+      retry: false,
+    }),
+  sandboxUsage: (
+    org: string,
+    granularity: 'day' | 'hour' = 'day',
+    groupBy: 'org' | 'project' | 'external_user' | 'template' | 'sandbox' = 'org',
+  ) =>
+    queryOptions({
+      queryKey: qk.sandboxUsage(org, granularity, groupBy),
+      queryFn: () => api.sandboxUsage(org, { granularity, group_by: groupBy }),
+      retry: false,
+    }),
   publicPorts: (org: string, s: string) => queryOptions({ queryKey: qk.publicPorts(org, s), queryFn: () => api.publicPorts(org, s), refetchInterval: 15_000 }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   databaseCatalog: () => queryOptions({ queryKey: qk.databaseCatalog, queryFn: () => api.databaseCatalog(), staleTime: 10 * 60_000 }),
@@ -505,5 +525,12 @@ export function valkeyBusy(c: ProjectCapabilities | undefined): boolean {
 
 /** Whether a sandbox is still active or transitioning and worth polling. */
 export function sandboxActive(s: Pick<Sandbox, 'status'>): boolean {
-  return s.status === 'creating' || s.status === 'running' || s.status === 'stopping'
+  return (
+    s.status === 'creating' ||
+    s.status === 'running' ||
+    s.status === 'stopping' ||
+    s.status === 'starting' ||
+    s.status === 'pausing' ||
+    s.status === 'resuming'
+  )
 }

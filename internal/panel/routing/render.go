@@ -195,6 +195,10 @@ type Input struct {
 	StaticDeployments map[[2]string]core.LiveStaticDeployment
 	// SandboxPreviewRoutes holds active P1a temporary HTTPS preview ports on running sandboxes.
 	SandboxPreviewRoutes []core.SandboxPreviewRoute
+	// SandboxDataDomain is the single direct sandbox data-plane hostname (e.g. sbx.<baseDomain>).
+	SandboxDataDomain string
+	// SandboxDataNodes lists online worker nodes with active direct sandbox data-plane listeners.
+	SandboxDataNodes []SandboxDataNode
 }
 
 // Rendered is one dynamic config document plus what goes along with it.
@@ -980,6 +984,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 	}
 
 	ae, expect = renderSandboxPreviewRoutes(in, opt, d, reserved, hosts, ae, expect)
+	expect = renderSandboxDataRoutes(in, opt, d, reserved, hosts, expect)
 
 	if ae != nil {
 		sort.Slice(ae.Hosts, func(a, b int) bool { return ae.Hosts[a].Host < ae.Hosts[b].Host })

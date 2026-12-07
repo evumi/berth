@@ -34,93 +34,95 @@ type Store struct {
 	githubDeployments map[string]*store.GitHubDeployment
 	mu                sync.Mutex
 
-	invitations      map[string]*core.Invitation
-	passwordResets   map[string]passwordReset
-	users            map[string]*core.User
-	sessions         map[string]sessionRow
-	orgs             map[string]*core.Org
-	members          map[string]map[string]core.Membership // org -> user -> m
-	projectMembers   map[[3]string]core.ProjectMembership  // org, project, user
-	chatIdentities   map[string]*store.ChatIdentity
-	chatPairings     map[string]*store.ChatIdentityPairing
-	orgKeys          map[string]*core.OrgKey
-	joinTokens       map[string]*core.JoinToken // by hex hash
-	nodes            map[string]*core.Node
-	certs            map[string]*core.Certificate
-	geoSettings      map[string]core.ServiceGeoRouting
-	edgeCache        map[string]core.ServiceEdgeCache
-	wafSettings      map[string]core.WAFSettings
-	wafUpdate        sync.Mutex // serialises UpdateWAFSettings (mu is taken inside it)
-	wafEvents        []core.WAFEvent
-	scriptVersions   map[string]core.ScriptVersion
-	scriptBindings   map[string]core.ScriptBinding
-	scriptDecisions  map[string]core.ScriptDecision
-	scriptWebhooks   map[string]core.ScriptWebhook
-	scriptDeliveries map[string]scriptDelivery
-	settings         map[string][]byte
-	acme             map[string]acmeToken
-	analytics        analyticsTables
-	metrics          []store.MetricPoint
-	httpMetrics      map[string][]store.HTTPMetric
-	nodeMetrics      []store.NodeMetricPoint
-	edgeLogs         map[string][]memoryEdgeLog
-	edgeCursors      map[string]edgeCursor
-	edgeLogSeq       int64
-	installs         map[string]*core.GitHubInstallation
-	projects         map[string]*core.Project
-	envs             map[string]*core.Environment
-	services         map[string]*core.Service
-	variables        map[string]*core.Variable
-	orgVariables     map[string]*core.OrgVariable
-	domains          map[string]*core.Domain
-	dnsRecords       []store.OwnedDNSRecord // see dns_records.go
-	deployments      map[string]*core.Deployment
-	events           map[string][]core.DeployEvent
-	buildLogs        map[string][]byte
-	instances        map[string]*core.Instance
-	audit            []core.AuditEntry
-	data             *dataTables                      // P2 tables (data.go), created on first use
-	external         map[string]*store.ExternalAccess  // service id -> row (external.go)
-	holds            map[string]*store.ExternalHold    // instance id -> external port hold (external.go)
-	ingress          map[string][]string               // service id -> multi-ingress nodes in preference order (external.go)
-	publicPorts      map[string][]core.ServicePublicPort // service id -> rows (public_ports.go)
-	publicPortHolds  map[string][]core.PublicPortHold  // instance id -> holds (public_ports.go)
-	dbKeys           map[string]*store.DatabaseKey    // service|env -> row (dbkeys.go), created on first use
-	p1               p1Tables                         // GitHub + previews (previews.go)
-	git              gitTables                        // GitLab and Gitea connections (git.go)
-	shares           map[string]*core.ShareLink       // preview protection (sharelinks.go), created on first use
-	volumeNodes      map[string]string                // org|service|env -> node (pins.go), created on first use
-	volumeGens       map[string]int                   // org|service|env -> generation (pins.go), created on first use
-	volumeMaxGens    map[string]int                   // org|service|env -> monotonic max generation (pins.go), created on first use
-	migrations       []core.ServiceMigration          // servicemigrations.go
-	dbMembers        map[string][]core.DBMember       // service|env -> members by ordinal (pins.go)
-	cfg              configTables                     // project config (config.go)
-	removals         map[string]core.Removal          // durable cleanup queue (teardown.go), created on first use
-	caps             capTables                        // project capabilities and Valkey (capabilities.go)
-	qs               *queueTables                     // queue definitions and environment secrets (queues.go)
-	cron             cronTables                       // cron (cron.go)
-	scale            scaleTables                      // autoscale events, release policies, approvals (scale.go)
-	alerts           alertTables                      // alert rules, incidents, uptime monitors (alerts.go)
-	platformHTTPS    *store.HTTPSConfig
-	orgHTTPS         map[string]*store.HTTPSConfig // org id -> config (https.go)
-	projectHTTPS     map[string]*store.HTTPSConfig // project id -> config (https.go)
-	apiTokens        map[string]*store.APIToken     // project API tokens (apitokens.go), created on first use
-	machineTokens    map[string]*store.MachineToken // CI machine tokens (ci.go), created on first use
-	deployHooks      map[string]*store.DeployHook   // service deploy hooks (ci.go), created on first use
-	statusPages      *statusPageTables              // public status pages & daily rollups (statuspage.go)
-	objectStorage    map[string]*store.ProjectObjectStorage
-	workerDrafts     map[string]*store.WorkerDocument
-	workerVersions   map[string]*store.WorkerDocument
-	remoteBuilds     map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
-	buildTokens      map[string]time.Time         // OIDC jti -> expiry
-	regCreds         map[string]*regCred          // registry credentials
-	rl               *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
-	otelDests        map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
-	staticBundles    map[string]*core.StaticBundle
-	staticStorage    map[string]*core.StaticStorageConfig
-	sandboxes        map[string]*core.Sandbox
-	sandboxSnapshots map[string]*core.SandboxSnapshot
-	sandboxTemplates map[string]*core.CustomSandboxTemplate
+	invitations        map[string]*core.Invitation
+	passwordResets     map[string]passwordReset
+	users              map[string]*core.User
+	sessions           map[string]sessionRow
+	orgs               map[string]*core.Org
+	members            map[string]map[string]core.Membership // org -> user -> m
+	projectMembers     map[[3]string]core.ProjectMembership  // org, project, user
+	chatIdentities     map[string]*store.ChatIdentity
+	chatPairings       map[string]*store.ChatIdentityPairing
+	orgKeys            map[string]*core.OrgKey
+	joinTokens         map[string]*core.JoinToken // by hex hash
+	nodes              map[string]*core.Node
+	certs              map[string]*core.Certificate
+	geoSettings        map[string]core.ServiceGeoRouting
+	edgeCache          map[string]core.ServiceEdgeCache
+	wafSettings        map[string]core.WAFSettings
+	wafUpdate          sync.Mutex // serialises UpdateWAFSettings (mu is taken inside it)
+	wafEvents          []core.WAFEvent
+	scriptVersions     map[string]core.ScriptVersion
+	scriptBindings     map[string]core.ScriptBinding
+	scriptDecisions    map[string]core.ScriptDecision
+	scriptWebhooks     map[string]core.ScriptWebhook
+	scriptDeliveries   map[string]scriptDelivery
+	settings           map[string][]byte
+	acme               map[string]acmeToken
+	analytics          analyticsTables
+	metrics            []store.MetricPoint
+	httpMetrics        map[string][]store.HTTPMetric
+	nodeMetrics        []store.NodeMetricPoint
+	edgeLogs           map[string][]memoryEdgeLog
+	edgeCursors        map[string]edgeCursor
+	edgeLogSeq         int64
+	installs           map[string]*core.GitHubInstallation
+	projects           map[string]*core.Project
+	envs               map[string]*core.Environment
+	services           map[string]*core.Service
+	variables          map[string]*core.Variable
+	orgVariables       map[string]*core.OrgVariable
+	domains            map[string]*core.Domain
+	dnsRecords         []store.OwnedDNSRecord // see dns_records.go
+	deployments        map[string]*core.Deployment
+	events             map[string][]core.DeployEvent
+	buildLogs          map[string][]byte
+	instances          map[string]*core.Instance
+	audit              []core.AuditEntry
+	data               *dataTables                         // P2 tables (data.go), created on first use
+	external           map[string]*store.ExternalAccess    // service id -> row (external.go)
+	holds              map[string]*store.ExternalHold      // instance id -> external port hold (external.go)
+	ingress            map[string][]string                 // service id -> multi-ingress nodes in preference order (external.go)
+	publicPorts        map[string][]core.ServicePublicPort // service id -> rows (public_ports.go)
+	publicPortHolds    map[string][]core.PublicPortHold    // instance id -> holds (public_ports.go)
+	dbKeys             map[string]*store.DatabaseKey       // service|env -> row (dbkeys.go), created on first use
+	p1                 p1Tables                            // GitHub + previews (previews.go)
+	git                gitTables                           // GitLab and Gitea connections (git.go)
+	shares             map[string]*core.ShareLink          // preview protection (sharelinks.go), created on first use
+	volumeNodes        map[string]string                   // org|service|env -> node (pins.go), created on first use
+	volumeGens         map[string]int                      // org|service|env -> generation (pins.go), created on first use
+	volumeMaxGens      map[string]int                      // org|service|env -> monotonic max generation (pins.go), created on first use
+	migrations         []core.ServiceMigration             // servicemigrations.go
+	dbMembers          map[string][]core.DBMember          // service|env -> members by ordinal (pins.go)
+	cfg                configTables                        // project config (config.go)
+	removals           map[string]core.Removal             // durable cleanup queue (teardown.go), created on first use
+	caps               capTables                           // project capabilities and Valkey (capabilities.go)
+	qs                 *queueTables                        // queue definitions and environment secrets (queues.go)
+	cron               cronTables                          // cron (cron.go)
+	scale              scaleTables                         // autoscale events, release policies, approvals (scale.go)
+	alerts             alertTables                         // alert rules, incidents, uptime monitors (alerts.go)
+	platformHTTPS      *store.HTTPSConfig
+	orgHTTPS           map[string]*store.HTTPSConfig  // org id -> config (https.go)
+	projectHTTPS       map[string]*store.HTTPSConfig  // project id -> config (https.go)
+	apiTokens          map[string]*store.APIToken     // project API tokens (apitokens.go), created on first use
+	machineTokens      map[string]*store.MachineToken // CI machine tokens (ci.go), created on first use
+	deployHooks        map[string]*store.DeployHook   // service deploy hooks (ci.go), created on first use
+	statusPages        *statusPageTables              // public status pages & daily rollups (statuspage.go)
+	objectStorage      map[string]*store.ProjectObjectStorage
+	workerDrafts       map[string]*store.WorkerDocument
+	workerVersions     map[string]*store.WorkerDocument
+	remoteBuilds       map[string]*core.RemoteBuild // GitHub Actions builds (remotebuilds.go), created on first use
+	buildTokens        map[string]time.Time         // OIDC jti -> expiry
+	regCreds           map[string]*regCred          // registry credentials
+	rl                 *runtimeLogTables            // runtime logs and log drains (runtimelogs.go), created on first use
+	otelDests          map[string]*otelDestRow      // OTel export destinations (otel.go), created on first use
+	staticBundles      map[string]*core.StaticBundle
+	staticStorage      map[string]*core.StaticStorageConfig
+	sandboxes          map[string]*core.Sandbox
+	sandboxSnapshots   map[string]*core.SandboxSnapshot
+	sandboxTemplates   map[string]*core.CustomSandboxTemplate
+	sandboxUsageSlices map[string]*core.SandboxUsageSlice // key: sandbox_id + "|" + unixnano
+	sandboxRevokedJTIs map[string]time.Time               // jti -> expires_at
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.
@@ -798,6 +800,7 @@ func (o *orgStore) UpdateQuotas(ctx context.Context, org *core.Org) error {
 		return notFound("org", o.org)
 	}
 	x.MaxServices, x.MaxMemoryMB, x.MaxCPUMilli, x.MaxPreviews, x.MaxStaticMB, x.MaxPublicPorts = org.MaxServices, org.MaxMemoryMB, org.MaxCPUMilli, org.MaxPreviews, org.MaxStaticMB, org.MaxPublicPorts
+	x.MaxSandboxes, x.MaxSandboxCPUMilli, x.MaxSandboxMemoryMB, x.MaxPausedSandboxes, x.MaxSandboxStorageGB = org.MaxSandboxes, org.MaxSandboxCPUMilli, org.MaxSandboxMemoryMB, org.MaxPausedSandboxes, org.MaxSandboxStorageGB
 	x.Name, x.TerminalForMembers = org.Name, org.TerminalForMembers
 	return nil
 }
@@ -825,6 +828,8 @@ func (o *orgStore) UpdateOrg(ctx context.Context, u store.OrgUpdate) error {
 	set(&x.MaxSandboxes, u.MaxSandboxes)
 	set(&x.MaxSandboxCPUMilli, u.MaxSandboxCPUMilli)
 	set(&x.MaxSandboxMemoryMB, u.MaxSandboxMemoryMB)
+	set(&x.MaxPausedSandboxes, u.MaxPausedSandboxes)
+	set(&x.MaxSandboxStorageGB, u.MaxSandboxStorageGB)
 	if u.TerminalForMembers != nil {
 		x.TerminalForMembers = *u.TerminalForMembers
 	}

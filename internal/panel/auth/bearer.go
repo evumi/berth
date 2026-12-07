@@ -29,6 +29,13 @@ type Bearer struct {
 	ProjectID      string
 	MachineRole    core.Role
 	AllowCIDRs     []netip.Prefix
+	// Single-sandbox scoped token fields (set only for bst_v1. tokens).
+	SandboxID           string
+	SandboxNodeID       string
+	SandboxCaps         []string
+	SandboxEpoch        int
+	SandboxJTI          string
+	SandboxExternalUser string
 	// OnAuthenticated is an optional hook called after request-level checks (such as CIDR)
 	// pass, e.g. to update throttled last_used_at.
 	OnAuthenticated func(context.Context)
@@ -37,6 +44,10 @@ type Bearer struct {
 func (b *Bearer) HasScope(s string) bool { return slices.Contains(b.Scopes, s) }
 func (b *Bearer) HasOrg(id string) bool  { return slices.Contains(b.OrgIDs, id) }
 func (b *Bearer) IsMachine() bool        { return b != nil && b.MachineTokenID != "" }
+func (b *Bearer) IsSandboxToken() bool   { return b != nil && b.SandboxID != "" }
+func (b *Bearer) HasSandboxCap(c string) bool {
+	return b != nil && slices.Contains(b.SandboxCaps, c)
+}
 
 // AllowsIP reports whether addr satisfies b.AllowCIDRs (always true when AllowCIDRs is empty).
 func (b *Bearer) AllowsIP(addr netip.Addr, ok bool) bool {
@@ -61,13 +72,21 @@ type BearerAuthenticator interface {
 	AuthenticateBearer(ctx context.Context, token string) (*Bearer, error)
 }
 
-// CompositeBearer dispatches bmt_ machine tokens to Machine and all other bearer tokens to OAuth.
+// CompositeBearer dispatches bst_v1. sandbox tokens to Sandbox, bmt_ machine tokens to Machine,
+// and all other bearer tokens to OAuth.
 type CompositeBearer struct {
 	Machine BearerAuthenticator
 	OAuth   BearerAuthenticator
+	Sandbox BearerAuthenticator
 }
 
 func (c CompositeBearer) AuthenticateBearer(ctx context.Context, token string) (*Bearer, error) {
+	if strings.HasPrefix(token, "bst_v1.") {
+		if c.Sandbox == nil {
+			return nil, fmt.Errorf("sandbox tokens are not accepted here: %w", core.ErrUnauthorized)
+		}
+		return c.Sandbox.AuthenticateBearer(ctx, token)
+	}
 	if strings.HasPrefix(token, "bmt_") {
 		if c.Machine == nil {
 			return nil, fmt.Errorf("machine tokens are not accepted here: %w", core.ErrUnauthorized)

@@ -340,17 +340,19 @@ func (p NodeMetricPoint) OtherMB() int {
 
 // OrgUpdate names the org fields to change; nil fields keep their stored value.
 type OrgUpdate struct {
-	Name               *string
-	MaxServices        *int
-	MaxMemoryMB        *int
-	MaxCPUMilli        *int
-	MaxPreviews        *int
-	MaxStaticMB        *int
-	MaxPublicPorts     *int
-	MaxSandboxes       *int
-	MaxSandboxCPUMilli *int
-	MaxSandboxMemoryMB *int
-	TerminalForMembers *bool
+	Name                *string
+	MaxServices         *int
+	MaxMemoryMB         *int
+	MaxCPUMilli         *int
+	MaxPreviews         *int
+	MaxStaticMB         *int
+	MaxPublicPorts      *int
+	MaxSandboxes        *int
+	MaxSandboxCPUMilli  *int
+	MaxSandboxMemoryMB  *int
+	MaxPausedSandboxes  *int
+	MaxSandboxStorageGB *int
+	TerminalForMembers  *bool
 }
 
 // OrgStore is every tenant query, already constrained to one org. IDs from other orgs yield

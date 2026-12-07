@@ -10,6 +10,9 @@ import (
 // TokenResourceMachine is the Bearer.Resource audience set on bmt_ machine tokens.
 const TokenResourceMachine = "machine"
 
+// TokenResourceSandbox is the Bearer.Resource audience set on bst_v1 per-sandbox scoped tokens.
+const TokenResourceSandbox = "sandbox"
+
 // MachineToken is an org- or project-scoped CI/CD bearer token (bmt_...).
 // Only the SHA-256 of the secret and its last 4 characters are stored.
 type MachineToken struct {

@@ -25,15 +25,17 @@ import (
 
 // Builtin are the platform defaults used when neither the org nor the panel sets a limit.
 var Builtin = core.Org{
-	MaxServices:        50,
-	MaxMemoryMB:        32768,
-	MaxCPUMilli:        32000,
-	MaxPreviews:        10,
-	MaxStaticMB:        core.DefaultMaxStaticMB,
-	MaxPublicPorts:     5,
-	MaxSandboxes:       core.DefaultMaxSandboxes,
-	MaxSandboxCPUMilli: core.DefaultMaxSandboxCPUMilli,
-	MaxSandboxMemoryMB: core.DefaultMaxSandboxMemoryMB,
+	MaxServices:         50,
+	MaxMemoryMB:         32768,
+	MaxCPUMilli:         32000,
+	MaxPreviews:         10,
+	MaxStaticMB:         core.DefaultMaxStaticMB,
+	MaxPublicPorts:      5,
+	MaxSandboxes:        core.DefaultMaxSandboxes,
+	MaxSandboxCPUMilli:  core.DefaultMaxSandboxCPUMilli,
+	MaxSandboxMemoryMB:  core.DefaultMaxSandboxMemoryMB,
+	MaxPausedSandboxes:  core.DefaultMaxPausedSandboxes,
+	MaxSandboxStorageGB: core.DefaultMaxSandboxStorageGB,
 }
 
 // Error is a quota violation with a message that is safe to show. It wraps
@@ -123,15 +125,17 @@ func (c Checker) Limits(o *core.Org) core.Org {
 	}
 	d := c.Defaults
 	return core.Org{
-		MaxServices:        pick(o.MaxServices, d.MaxServices, Builtin.MaxServices),
-		MaxMemoryMB:        pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
-		MaxCPUMilli:        pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
-		MaxPreviews:        pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
-		MaxStaticMB:        pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
-		MaxPublicPorts:     pick(o.MaxPublicPorts, d.MaxPublicPorts, Builtin.MaxPublicPorts),
-		MaxSandboxes:       pick(o.MaxSandboxes, d.MaxSandboxes, Builtin.MaxSandboxes),
-		MaxSandboxCPUMilli: pick(o.MaxSandboxCPUMilli, d.MaxSandboxCPUMilli, Builtin.MaxSandboxCPUMilli),
-		MaxSandboxMemoryMB: pick(o.MaxSandboxMemoryMB, d.MaxSandboxMemoryMB, Builtin.MaxSandboxMemoryMB),
+		MaxServices:         pick(o.MaxServices, d.MaxServices, Builtin.MaxServices),
+		MaxMemoryMB:         pick(o.MaxMemoryMB, d.MaxMemoryMB, Builtin.MaxMemoryMB),
+		MaxCPUMilli:         pick(o.MaxCPUMilli, d.MaxCPUMilli, Builtin.MaxCPUMilli),
+		MaxPreviews:         pick(o.MaxPreviews, d.MaxPreviews, Builtin.MaxPreviews),
+		MaxStaticMB:         pick(o.MaxStaticMB, d.MaxStaticMB, Builtin.MaxStaticMB),
+		MaxPublicPorts:      pick(o.MaxPublicPorts, d.MaxPublicPorts, Builtin.MaxPublicPorts),
+		MaxSandboxes:        pick(o.MaxSandboxes, d.MaxSandboxes, Builtin.MaxSandboxes),
+		MaxSandboxCPUMilli:  pick(o.MaxSandboxCPUMilli, d.MaxSandboxCPUMilli, Builtin.MaxSandboxCPUMilli),
+		MaxSandboxMemoryMB:  pick(o.MaxSandboxMemoryMB, d.MaxSandboxMemoryMB, Builtin.MaxSandboxMemoryMB),
+		MaxPausedSandboxes:  pick(o.MaxPausedSandboxes, d.MaxPausedSandboxes, Builtin.MaxPausedSandboxes),
+		MaxSandboxStorageGB: pick(o.MaxSandboxStorageGB, d.MaxSandboxStorageGB, Builtin.MaxSandboxStorageGB),
 	}
 }
 
@@ -162,16 +166,18 @@ func (c Checker) Resolve(ctx context.Context, o *core.Org) (core.Org, error) {
 
 // Usage is an org's configured footprint.
 type Usage struct {
-	Services        int   `json:"services"`
-	MemoryMB        int   `json:"memory_mb"`
-	CPUMilli        int   `json:"cpu_milli"`
-	CPURequestMilli int   `json:"cpu_request_milli"`
-	Previews        int   `json:"previews"`
-	StaticBytes     int64 `json:"static_bytes"`
-	PublicPorts     int   `json:"public_ports"`
-	Sandboxes       int   `json:"sandboxes"`
-	SandboxCPUMilli int   `json:"sandbox_cpu_milli"`
-	SandboxMemoryMB int   `json:"sandbox_memory_mb"`
+	Services         int   `json:"services"`
+	MemoryMB         int   `json:"memory_mb"`
+	CPUMilli         int   `json:"cpu_milli"`
+	CPURequestMilli  int   `json:"cpu_request_milli"`
+	Previews         int   `json:"previews"`
+	StaticBytes      int64 `json:"static_bytes"`
+	PublicPorts      int   `json:"public_ports"`
+	Sandboxes        int   `json:"sandboxes"`
+	SandboxCPUMilli  int   `json:"sandbox_cpu_milli"`
+	SandboxMemoryMB  int   `json:"sandbox_memory_mb"`
+	PausedSandboxes  int   `json:"paused_sandboxes"`
+	SandboxStorageMB int64 `json:"sandbox_storage_mb"`
 }
 
 // ReadUsage is the configured org footprint shown by the API, using the enforcement rules.
@@ -193,6 +199,10 @@ func ReadUsage(ctx context.Context, os store.OrgStore) (Usage, error) {
 		return Usage{}, err
 	}
 	u.Sandboxes, u.SandboxCPUMilli, u.SandboxMemoryMB, err = os.ActiveSandboxUsage(ctx)
+	if err != nil {
+		return u, err
+	}
+	u.PausedSandboxes, u.SandboxStorageMB, err = os.RetainedSandboxUsage(ctx)
 	return u, err
 }
 
@@ -528,6 +538,56 @@ func (c Checker) CheckSandbox(ctx context.Context, o *core.Org, os store.OrgStor
 	}
 	if memoryMB+addMemoryMB > q.MaxSandboxMemoryMB {
 		return &Error{fmt.Sprintf("active sandbox memory would total %d MB; the team limit is %d MB", memoryMB+addMemoryMB, q.MaxSandboxMemoryMB)}
+	}
+	return nil
+}
+
+// CheckSandboxStorage verifies that adding addStorageMB of retained sandbox storage (persistent
+// volume or memory checkpoint) keeps the org within its MaxSandboxStorageGB quota.
+func (c Checker) CheckSandboxStorage(ctx context.Context, o *core.Org, os store.OrgStore, addStorageMB int64) error {
+	if addStorageMB <= 0 {
+		return nil
+	}
+	if o == nil {
+		var err error
+		o, err = os.Get(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	q := c.Limits(o)
+	_, usedMB, err := os.RetainedSandboxUsage(ctx)
+	if err != nil {
+		return err
+	}
+	limitMB := int64(q.MaxSandboxStorageGB) * 1024
+	if usedMB+addStorageMB > limitMB {
+		return &Error{fmt.Sprintf("sandbox retained storage would total %d MiB; the team limit is %d GiB", usedMB+addStorageMB, q.MaxSandboxStorageGB)}
+	}
+	return nil
+}
+
+// CheckSandboxPause verifies that pausing one more sandbox (with expected checkpoint size addStorageMB)
+// stays within the org's MaxPausedSandboxes and MaxSandboxStorageGB quotas.
+func (c Checker) CheckSandboxPause(ctx context.Context, o *core.Org, os store.OrgStore, addStorageMB int64) error {
+	if o == nil {
+		var err error
+		o, err = os.Get(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	q := c.Limits(o)
+	paused, usedMB, err := os.RetainedSandboxUsage(ctx)
+	if err != nil {
+		return err
+	}
+	if paused+1 > q.MaxPausedSandboxes {
+		return &Error{fmt.Sprintf("the org has reached its limit of %d paused sandboxes", q.MaxPausedSandboxes)}
+	}
+	limitMB := int64(q.MaxSandboxStorageGB) * 1024
+	if addStorageMB > 0 && usedMB+addStorageMB > limitMB {
+		return &Error{fmt.Sprintf("sandbox retained storage would total %d MiB; the team limit is %d GiB", usedMB+addStorageMB, q.MaxSandboxStorageGB)}
 	}
 	return nil
 }

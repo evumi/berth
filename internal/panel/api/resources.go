@@ -18,28 +18,32 @@ type Capacity interface {
 }
 
 type quotaLimits struct {
-	MaxServices        int `json:"max_services"`
-	MaxMemoryMB        int `json:"max_memory_mb"`
-	MaxCPUMilli        int `json:"max_cpu_milli"`
-	MaxPreviews        int `json:"max_previews"`
-	MaxStaticMB        int `json:"max_static_mb"`
-	MaxPublicPorts     int `json:"max_public_ports"`
-	MaxSandboxes       int `json:"max_sandboxes"`
-	MaxSandboxCPUMilli int `json:"max_sandbox_cpu_milli"`
-	MaxSandboxMemoryMB int `json:"max_sandbox_memory_mb"`
+	MaxServices         int `json:"max_services"`
+	MaxMemoryMB         int `json:"max_memory_mb"`
+	MaxCPUMilli         int `json:"max_cpu_milli"`
+	MaxPreviews         int `json:"max_previews"`
+	MaxStaticMB         int `json:"max_static_mb"`
+	MaxPublicPorts      int `json:"max_public_ports"`
+	MaxSandboxes        int `json:"max_sandboxes"`
+	MaxSandboxCPUMilli  int `json:"max_sandbox_cpu_milli"`
+	MaxSandboxMemoryMB  int `json:"max_sandbox_memory_mb"`
+	MaxPausedSandboxes  int `json:"max_paused_sandboxes"`
+	MaxSandboxStorageGB int `json:"max_sandbox_storage_gb"`
 }
 
 func limitsView(o core.Org) quotaLimits {
 	return quotaLimits{
-		MaxServices:        o.MaxServices,
-		MaxMemoryMB:        o.MaxMemoryMB,
-		MaxCPUMilli:        o.MaxCPUMilli,
-		MaxPreviews:        o.MaxPreviews,
-		MaxStaticMB:        o.MaxStaticMB,
-		MaxPublicPorts:     o.MaxPublicPorts,
-		MaxSandboxes:       o.MaxSandboxes,
-		MaxSandboxCPUMilli: o.MaxSandboxCPUMilli,
-		MaxSandboxMemoryMB: o.MaxSandboxMemoryMB,
+		MaxServices:         o.MaxServices,
+		MaxMemoryMB:         o.MaxMemoryMB,
+		MaxCPUMilli:         o.MaxCPUMilli,
+		MaxPreviews:         o.MaxPreviews,
+		MaxStaticMB:         o.MaxStaticMB,
+		MaxPublicPorts:      o.MaxPublicPorts,
+		MaxSandboxes:        o.MaxSandboxes,
+		MaxSandboxCPUMilli:  o.MaxSandboxCPUMilli,
+		MaxSandboxMemoryMB:  o.MaxSandboxMemoryMB,
+		MaxPausedSandboxes:  o.MaxPausedSandboxes,
+		MaxSandboxStorageGB: o.MaxSandboxStorageGB,
 	}
 }
 

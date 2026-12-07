@@ -456,6 +456,111 @@ func restoreSnapshotStream(
 	return nil
 }
 
+// stageValidatedSnapshotTar downloads, decrypts, AEAD-authenticates, decompresses, and sanitizes a
+// workspace snapshot stream into dst BEFORE mutating a live workspace (used by RevertSandbox so a
+// failed or corrupted snapshot download never wipes /home/user).
+func stageValidatedSnapshotTar(
+	src io.Reader,
+	req *agentpb.CreateSandbox,
+	diskMB int,
+	maxCompBytes int64,
+	dst io.Writer,
+) error {
+	if maxCompBytes <= 0 {
+		maxCompBytes = core.MaxSandboxSnapshotBytes
+	}
+	keys := map[uint16][]byte{}
+	var scopeOrg, scopeSvc string
+	addKey := func(e *agentpb.BackupEncryption) {
+		if e == nil || len(e.GetKey()) == 0 || e.GetKeyVersion() == 0 || e.GetKeyVersion() > 0xffff {
+			return
+		}
+		k := slices.Clone(e.GetKey())
+		keys[uint16(e.GetKeyVersion())] = k
+		if scopeOrg == "" {
+			scopeOrg = e.GetOrgId()
+		}
+		if scopeSvc == "" {
+			scopeSvc = e.GetServiceId()
+		}
+	}
+	addKey(req.GetSnapshotEncryption())
+	for _, dk := range req.GetSnapshotDecryptionKeys() {
+		addKey(dk)
+	}
+	defer func() {
+		for _, k := range keys {
+			clear(k)
+		}
+	}()
+
+	requireEnc := req.GetSnapshotEncryption() != nil || len(req.GetSnapshotDecryptionKeys()) > 0
+	isEnc, replay, err := backupcrypto.PeekEncrypted(src)
+	if err != nil {
+		return fmt.Errorf("read snapshot header: %w", err)
+	}
+	if requireEnc && !isEnc {
+		return errors.New("snapshot encryption is required but object is not encrypted")
+	}
+	var payload io.Reader = replay
+	if isEnc {
+		if len(keys) == 0 || scopeOrg == "" || scopeSvc == "" {
+			return errors.New("snapshot is encrypted but no decryption key was provided")
+		}
+		dr, err := backupcrypto.NewDecryptReaderByVersion(replay, func(ver uint16) ([]byte, error) {
+			k, ok := keys[ver]
+			if !ok {
+				return nil, fmt.Errorf("missing snapshot decryption key version %d", ver)
+			}
+			return k, nil
+		}, backupcrypto.Scope{
+			OrgID:     scopeOrg,
+			ServiceID: scopeSvc,
+			ObjectKey: req.GetSnapshotKey(),
+		})
+		if err != nil {
+			return fmt.Errorf("decrypt snapshot: %w", err)
+		}
+		payload = dr
+	}
+
+	limComp := &io.LimitedReader{R: payload, N: maxCompBytes + 1}
+	br := bufio.NewReader(limComp)
+	gz, err := gzip.NewReader(br)
+	if err != nil {
+		return fmt.Errorf("decompress snapshot: %w", err)
+	}
+	gz.Multistream(false)
+	defer gz.Close()
+
+	diskBytes := int64(diskMB) << 20
+	hardMax := maxCompBytes * 4
+	maxUncomp := min(diskBytes, hardMax)
+	if maxUncomp <= 0 {
+		maxUncomp = hardMax
+	}
+	uncomp := &boundReader{r: gz, rem: maxUncomp}
+
+	var entriesDone, benignClosePipe atomic.Bool
+	if err := sanitizeTarStream(uncomp, dst, maxUncomp, &entriesDone, &benignClosePipe); err != nil {
+		return err
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("verify snapshot gzip: %w", err)
+	}
+	n, err := io.Copy(io.Discard, br)
+	if err != nil {
+		return fmt.Errorf("verify snapshot authentication: %w", err)
+	}
+	if limComp.N == 0 {
+		return fmt.Errorf("compressed snapshot exceeds limit of %d bytes", maxCompBytes)
+	}
+	if n != 0 {
+		return errors.New("unexpected trailing data after sandbox snapshot")
+	}
+	return nil
+}
+
 func isBenignBrokenPipe(err error) bool {
 	if err == nil {
 		return false

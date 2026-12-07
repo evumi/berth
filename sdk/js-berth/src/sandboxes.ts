@@ -2,11 +2,45 @@ import { BerthError, responseError } from './errors.js';
 import type { FetchLike } from './client.js';
 import { env } from './util.js';
 
-export type SandboxStatus = 'creating' | 'running' | 'stopping' | 'stopped' | 'expired' | 'failed';
+export type SandboxStatus =
+  | 'creating'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'starting'
+  | 'pausing'
+  | 'paused'
+  | 'resuming'
+  | 'expired'
+  | 'failed';
 export type SandboxNetworkMode = 'isolated' | 'internet' | 'allowlist';
 export type SandboxRuntimeMode = 'runsc' | 'standard';
 export type SandboxRootfsMode = 'readonly' | 'writable';
+export type SandboxStorageMode = 'tmpfs' | 'volume';
+export type SandboxWorkspaceMode = 'workspace-write' | 'read-only';
+export type SandboxLifecycleMode = 'ephemeral' | 'persistent';
+export type SandboxIdleAction = 'kill' | 'stop' | 'pause';
 export type SandboxEncoding = 'utf8' | 'base64';
+
+export interface SandboxEgressSecretInput {
+  name: string;
+  target_base_url: string;
+  header_name: string;
+  header_prefix?: string;
+  secret_value: string;
+  env_base_url?: string;
+  env_placeholder?: string;
+}
+
+export interface SandboxEgressSecretMeta {
+  name: string;
+  target_base_url: string;
+  header_name: string;
+  header_prefix?: string;
+  env_base_url?: string;
+  env_placeholder?: string;
+  last4: string;
+}
 
 export interface SandboxEnvMeta {
   key: string;
@@ -42,15 +76,27 @@ export interface Sandbox {
   egress_allowlist?: string[];
   runtime_mode: SandboxRuntimeMode;
   rootfs_mode: SandboxRootfsMode;
+  storage_mode?: SandboxStorageMode;
+  workspace_mode?: SandboxWorkspaceMode;
+  lifecycle_mode?: SandboxLifecycleMode;
+  idle_action?: SandboxIdleAction;
+  volume_name?: string;
+  external_user_id?: string;
+  token_epoch?: number;
+  checkpoint_state?: string;
+  checkpoint_id?: string;
+  checkpoint_size_bytes?: number;
   env?: SandboxEnvMeta[];
+  egress_secrets?: SandboxEgressSecretMeta[];
   preview_ports?: SandboxPreviewPort[];
   from_snapshot_id?: string;
   idle_timeout_seconds: number;
   last_activity_at: string;
   expires_at: string;
-  hard_expires_at: string;
+  hard_expires_at?: string;
   error?: string;
   usage?: SandboxLiveUsage;
+  data_url?: string;
   created_at: string;
   stopped_at?: string;
 }
@@ -111,7 +157,13 @@ export interface SandboxCreateOptions {
   egress_allowlist?: string[];
   runtime_mode?: SandboxRuntimeMode;
   rootfs_mode?: SandboxRootfsMode;
+  storage_mode?: SandboxStorageMode;
+  workspace_mode?: SandboxWorkspaceMode;
+  lifecycle_mode?: SandboxLifecycleMode;
+  idle_action?: SandboxIdleAction;
+  external_user_id?: string;
   env?: Record<string, string>;
+  egress_secrets?: SandboxEgressSecretInput[];
   idle_timeout_seconds?: number;
   from_snapshot_id?: string;
 }
@@ -119,6 +171,8 @@ export interface SandboxCreateOptions {
 export interface SandboxListOptions {
   status?: SandboxStatus;
   node_id?: string;
+  project_id?: string;
+  external_user_id?: string;
   limit?: number;
 }
 
@@ -207,10 +261,11 @@ export interface SandboxSnapshot {
   created_at: string;
 }
 
-/** Minimal WebSocket shape accepted by execStream (standard WebSocket, Node ws, or test doubles). */
+/** Minimal WebSocket shape accepted by execStream and pty (standard WebSocket, Node ws, or test doubles). */
 export interface WebSocketLike {
   readonly readyState: number;
-  send(data: string): void;
+  binaryType?: string;
+  send(data: string | Uint8Array | ArrayBuffer): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, listener: (event: unknown) => void): void;
   removeEventListener?(type: string, listener: (event: unknown) => void): void;
@@ -225,18 +280,174 @@ export interface SandboxRequestOptions {
   signal?: AbortSignal;
 }
 
+export interface SandboxTokenIssueOptions {
+  capabilities?: string[];
+  ttl_seconds?: number;
+  external_user_id?: string;
+}
+
+export interface SandboxTokenIssueResult {
+  token: string;
+  jti: string;
+  expires_at: string;
+  capabilities: string[];
+  epoch: number;
+  data_url?: string;
+  fallback_url: string;
+}
+
+export interface SandboxPauseOptions {
+  archive_to_s3?: boolean;
+  /** @deprecated Use archive_to_s3 instead. */
+  archive?: boolean;
+  fallback?: 'stop';
+}
+
+export interface SandboxResumeOptions {
+  fallback?: 'cold_start' | string;
+  /** @deprecated Use fallback: 'cold_start' instead. */
+  allow_cold_fallback?: boolean;
+}
+
+export interface SandboxResumeResult {
+  sandbox: Sandbox;
+  restored_mode: 'memory' | 'cold_start' | string;
+}
+
+export interface SandboxForkOptions {
+  name?: string;
+  project_id?: string;
+  storage_mode?: SandboxStorageMode;
+  workspace_mode?: SandboxWorkspaceMode;
+  lifecycle_mode?: SandboxLifecycleMode;
+  idle_action?: SandboxIdleAction;
+  disk_mb?: number;
+}
+
+export interface SandboxProcess {
+  id: string;
+  tag?: string;
+  cmd_summary: string;
+  status: 'running' | 'exited' | 'killed' | string;
+  exit_code: number;
+  started_at: string;
+  exited_at?: string;
+}
+
+export interface SandboxProcessStartOptions {
+  argv?: string[];
+  cmd?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  tag?: string;
+}
+
+export interface SandboxWatchEvent {
+  type: 'create' | 'modify' | 'delete' | 'rename' | string;
+  path: string;
+  is_dir?: boolean;
+  at?: string;
+}
+
+export interface SandboxCodeContext {
+  id: string;
+  language: string;
+  cwd?: string;
+  status: string;
+  created_at: string;
+}
+
+export interface SandboxCodeOutputItem {
+  text?: string;
+  html?: string;
+  markdown?: string;
+  svg?: string;
+  png_base64?: string;
+  jpeg_base64?: string;
+  json?: string;
+}
+
+export interface SandboxCodeError {
+  name: string;
+  value: string;
+  traceback?: string;
+}
+
+export interface SandboxCodeRunOptions {
+  context_id?: string;
+  language?: string;
+  code: string;
+  env?: Record<string, string>;
+  timeout_ms?: number;
+}
+
+export interface SandboxCodeRunResult {
+  context_id?: string;
+  stdout: string;
+  stderr: string;
+  results?: SandboxCodeOutputItem[];
+  error?: SandboxCodeError;
+  execution_count: number;
+  duration_ms: number;
+}
+
+export interface SandboxUsageQuery {
+  granularity?: 'hour' | 'day';
+  group_by?: 'org' | 'project' | 'external_user' | 'template' | 'sandbox';
+  from?: string;
+  to?: string;
+  project_id?: string;
+  external_user_id?: string;
+  template?: string;
+  limit?: number;
+}
+
+export interface SandboxUsageBucket {
+  bucket?: string;
+  project_id?: string;
+  external_user_id?: string;
+  template?: string;
+  sandbox_id?: string;
+  active_seconds: number;
+  paused_seconds: number;
+  stopped_seconds: number;
+  vcpu_seconds: number;
+  cpu_core_seconds: number;
+  memory_gib_seconds: number;
+  storage_gib_hours: number;
+  net_rx_bytes: number;
+  net_tx_bytes: number;
+  data_rx_bytes: number;
+  data_tx_bytes: number;
+  exec_count: number;
+}
+
+export type SandboxPTYEvent =
+  | { type: 'started'; shell?: string }
+  | { type: 'output'; data: string }
+  | { type: 'exit'; exit_code: number }
+  | { type: 'error'; code?: string; message: string };
+
+export interface SandboxPTYHandle extends AsyncIterable<SandboxPTYEvent> {
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  close(): void;
+}
+
 export interface SandboxClientOptions {
   /** Panel base URL with or without /api/v1. Default: BERTH_PANEL or BERTH_URL. */
   baseUrl?: string;
   /** Organization ID (org_...). Default: BERTH_ORG. */
   orgId?: string;
+  /** Optional project ID to scope all requests to /orgs/{org}/projects/{project}/sandboxes... */
+  projectId?: string;
   /** Bearer access token with sandboxes:read / sandboxes:write. Default: BERTH_TOKEN. */
   token?: string;
   /** Default request timeout in ms (default 90000). */
   timeoutMs?: number;
   /** Custom fetch implementation. Default: globalThis.fetch. */
   fetch?: FetchLike;
-  /** Custom WebSocket factory for execStream (receives Authorization header for non-browser runtimes). */
+  /** Custom WebSocket factory for execStream / pty (receives Authorization header for non-browser runtimes). */
   webSocket?: WebSocketFactory;
 }
 
@@ -367,15 +578,23 @@ export class SandboxClient {
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS;
   }
 
-  private resolveConfig(): { base: string; orgId: string; token: string } {
+  private resolveConfig(): { base: string; orgId: string; projectId: string; token: string } {
     const rawUrl = (this.opts.baseUrl ?? env('BERTH_PANEL') ?? env('BERTH_URL'))?.trim();
     const orgId = (this.opts.orgId ?? env('BERTH_ORG'))?.trim();
+    const projectId = (this.opts.projectId ?? '').trim();
     const token = (this.opts.token ?? env('BERTH_TOKEN'))?.trim();
     if (!rawUrl || !orgId || !token) {
       throw new BerthError('missing_env', 'baseUrl, orgId, and token are required (or set BERTH_PANEL, BERTH_ORG, BERTH_TOKEN)');
     }
     const base = rawUrl.replace(/\/+$/, '').replace(/\/api\/v1$/, '');
-    return { base, orgId, token };
+    return { base, orgId, projectId, token };
+  }
+
+  private sandboxBaseUrl(base: string, orgId: string, projectId: string): string {
+    if (projectId) {
+      return `${base}/api/v1/orgs/${seg(orgId)}/projects/${seg(projectId)}/sandboxes`;
+    }
+    return `${base}/api/v1/orgs/${seg(orgId)}/sandboxes`;
   }
 
   private computeExecTimeoutMs(opts: SandboxExecOptions, reqOpts?: SandboxRequestOptions): number | undefined {
@@ -399,7 +618,7 @@ export class SandboxClient {
     body?: unknown,
     reqOpts?: SandboxRequestOptions,
   ): Promise<T> {
-    const { base, orgId, token } = this.resolveConfig();
+    const { base, orgId, projectId, token } = this.resolveConfig();
     const f: FetchLike | undefined = this.opts.fetch ?? (globalThis.fetch as FetchLike | undefined);
     if (!f) throw new BerthError('network', 'no fetch available: pass one in SandboxClient({ fetch })');
 
@@ -410,7 +629,7 @@ export class SandboxClient {
       }
     }
     const qs = params.toString();
-    const url = `${base}/api/v1/orgs/${seg(orgId)}/sandboxes${suffix}${qs ? `?${qs}` : ''}`;
+    const url = `${this.sandboxBaseUrl(base, orgId, projectId)}${suffix}${qs ? `?${qs}` : ''}`;
     const headers: Record<string, string> = { authorization: `Bearer ${token}`, accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
 
@@ -486,6 +705,8 @@ export class SandboxClient {
     const data = await this.request<unknown>('GET', '', {
       status: opts.status?.trim() || undefined,
       node_id: opts.node_id?.trim() || undefined,
+      project_id: opts.project_id?.trim() || undefined,
+      external_user_id: opts.external_user_id?.trim() || undefined,
       limit: typeof opts.limit === 'number' && opts.limit > 0 ? opts.limit : undefined,
     });
     return extractList<Sandbox>(data, ['items', 'sandboxes']);
@@ -520,9 +741,11 @@ export class SandboxClient {
     if (!hasCmd && !hasArgv) throw new BerthError('bad_request', 'one of cmd or argv is required');
     if (hasCmd && hasArgv) throw new BerthError('bad_request', 'cmd and argv are mutually exclusive');
 
-    const { base, orgId, token } = this.resolveConfig();
-    const wsBase = base.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
-    const wsUrl = `${wsBase}/api/v1/orgs/${seg(orgId)}/sandboxes/${seg(id)}/exec/ws`;
+    const { base, orgId, projectId, token } = this.resolveConfig();
+    const wsBase = this.sandboxBaseUrl(base, orgId, projectId)
+      .replace(/^http:\/\//i, 'ws://')
+      .replace(/^https:\/\//i, 'wss://');
+    const wsUrl = `${wsBase}/${seg(id)}/exec/ws`;
     const factory = this.opts.webSocket ?? defaultWebSocketFactory;
     const ws = factory(wsUrl, { headers: { authorization: `Bearer ${token}` } });
 
@@ -777,7 +1000,15 @@ export class SandboxClient {
     await this.request<void>('DELETE', `/${seg(id)}`);
   }
 
+  private requireOrgScope(op: string): void {
+    const projectId = (this.opts.projectId ?? '').trim();
+    if (projectId) {
+      throw new BerthError('bad_request', `${op} requires an org-scoped SandboxClient (omit projectId)`);
+    }
+  }
+
   async exposePort(sandboxId: string, containerPort: number, opts: { protected?: boolean } = {}): Promise<SandboxExposePortResult> {
+    this.requireOrgScope('exposePort');
     const id = sandboxId.trim();
     if (!id) throw new BerthError('bad_request', 'sandboxId is required');
     if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
@@ -789,6 +1020,7 @@ export class SandboxClient {
   }
 
   async unexposePort(sandboxId: string, containerPort: number): Promise<void> {
+    this.requireOrgScope('unexposePort');
     const id = sandboxId.trim();
     if (!id) throw new BerthError('bad_request', 'sandboxId is required');
     if (!Number.isInteger(containerPort) || containerPort < 1 || containerPort > 65535) {
@@ -798,6 +1030,7 @@ export class SandboxClient {
   }
 
   async createSnapshot(sandboxId: string, name: string, reqOpts?: SandboxRequestOptions): Promise<SandboxSnapshot> {
+    this.requireOrgScope('createSnapshot');
     const id = sandboxId.trim();
     const trimmedName = name.trim();
     if (!id) throw new BerthError('bad_request', 'sandboxId is required');
@@ -807,14 +1040,657 @@ export class SandboxClient {
   }
 
   async listSnapshots(): Promise<SandboxSnapshot[]> {
+    this.requireOrgScope('listSnapshots');
     const data = await this.request<unknown>('GET', '/snapshots');
     return extractList<SandboxSnapshot>(data, ['items', 'snapshots']);
   }
 
   async deleteSnapshot(snapshotId: string): Promise<void> {
+    this.requireOrgScope('deleteSnapshot');
     const id = snapshotId.trim();
     if (!id) throw new BerthError('bad_request', 'snapshotId is required');
     await this.request<void>('DELETE', `/snapshots/${seg(id)}`);
+  }
+
+  // ---- P2b–P2f Platform Operations ----
+
+  async stats(sandboxId: string): Promise<SandboxStats> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<SandboxStats>('GET', `/${seg(id)}/stats`);
+  }
+
+  async stop(sandboxId: string, reqOpts?: SandboxRequestOptions): Promise<Sandbox> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<Sandbox>('POST', `/${seg(id)}/stop`, undefined, {}, this.withTimeout(reqOpts, this.computeLongOpTimeoutMs(reqOpts)));
+  }
+
+  async start(sandboxId: string, reqOpts?: SandboxRequestOptions): Promise<Sandbox> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<Sandbox>('POST', `/${seg(id)}/start`, undefined, {}, this.withTimeout(reqOpts, this.computeLongOpTimeoutMs(reqOpts)));
+  }
+
+  async pause(sandboxId: string, opts: SandboxPauseOptions = {}, reqOpts?: SandboxRequestOptions): Promise<Sandbox> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    const body: Record<string, unknown> = {};
+    if (opts.archive_to_s3 || opts.archive) body.archive_to_s3 = true;
+    if (opts.fallback) body.fallback = opts.fallback;
+    return this.request<Sandbox>('POST', `/${seg(id)}/pause`, undefined, body, this.withTimeout(reqOpts, this.computeLongOpTimeoutMs(reqOpts)));
+  }
+
+  async resume(sandboxId: string, opts: SandboxResumeOptions = {}, reqOpts?: SandboxRequestOptions): Promise<SandboxResumeResult> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    const body: Record<string, unknown> = {};
+    const fb = opts.fallback?.trim() || (opts.allow_cold_fallback ? 'cold_start' : '');
+    if (fb) body.fallback = fb;
+    return this.request<SandboxResumeResult>('POST', `/${seg(id)}/resume`, undefined, body, this.withTimeout(reqOpts, this.computeLongOpTimeoutMs(reqOpts)));
+  }
+
+  async revert(sandboxId: string, snapshotId: string, reqOpts?: SandboxRequestOptions): Promise<Sandbox> {
+    const id = sandboxId.trim();
+    const sid = snapshotId.trim();
+    if (!id || !sid) throw new BerthError('bad_request', 'sandboxId and snapshotId are required');
+    return this.request<Sandbox>('POST', `/${seg(id)}/revert`, undefined, { snapshot_id: sid }, this.withTimeout(reqOpts, this.computeLongOpTimeoutMs(reqOpts)));
+  }
+
+  async fork(sandboxId: string, opts: SandboxForkOptions = {}, reqOpts?: SandboxRequestOptions): Promise<Sandbox> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<Sandbox>('POST', `/${seg(id)}/fork`, undefined, opts, this.withTimeout(reqOpts, this.computeLongOpTimeoutMs(reqOpts)));
+  }
+
+  async issueToken(sandboxId: string, opts: SandboxTokenIssueOptions = {}): Promise<SandboxTokenIssueResult> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<SandboxTokenIssueResult>('POST', `/${seg(id)}/tokens`, undefined, opts);
+  }
+
+  async revokeTokens(sandboxId: string, opts: { jti?: string; all?: boolean } = {}): Promise<{ epoch: number }> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<{ epoch: number }>('POST', `/${seg(id)}/tokens/revoke`, undefined, opts);
+  }
+
+  /** Creates a direct worker SandboxDataClient (auto-falling back to fallback_url when data_url is empty). */
+  openDataClient(issued: SandboxTokenIssueResult): SandboxDataClient {
+    const { base } = this.resolveConfig();
+    return SandboxDataClient.fromIssued(base, issued, {
+      fetch: this.opts.fetch,
+      webSocket: this.opts.webSocket,
+      timeoutMs: this.timeoutMs,
+    });
+  }
+
+  /** Opens an interactive PTY WebSocket session (`berth-terminal.v1`) on the sandbox. */
+  pty(sandboxId: string, opts: { cols?: number; rows?: number } = {}): SandboxPTYHandle {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    const { base, orgId, projectId, token } = this.resolveConfig();
+    const wsBase = this.sandboxBaseUrl(base, orgId, projectId)
+      .replace(/^http:\/\//i, 'ws://')
+      .replace(/^https:\/\//i, 'wss://');
+    const q = new URLSearchParams();
+    if (opts.cols) q.set('cols', String(opts.cols));
+    if (opts.rows) q.set('rows', String(opts.rows));
+    const qs = q.toString();
+    const wsUrl = `${wsBase}/${seg(id)}/terminal${qs ? `?${qs}` : ''}`;
+    return openPTYHandle(wsUrl, token, this.opts.webSocket ?? defaultWebSocketFactory);
+  }
+
+  async startProcess(sandboxId: string, opts: SandboxProcessStartOptions): Promise<SandboxProcess> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<SandboxProcess>('POST', `/${seg(id)}/processes`, undefined, opts);
+  }
+
+  async listProcesses(sandboxId: string): Promise<SandboxProcess[]> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    const data = await this.request<unknown>('GET', `/${seg(id)}/processes`);
+    return extractList<SandboxProcess>(data, ['items']);
+  }
+
+  async getProcess(sandboxId: string, procId: string): Promise<SandboxProcess> {
+    const id = sandboxId.trim();
+    const pid = procId.trim();
+    if (!id || !pid) throw new BerthError('bad_request', 'sandboxId and procId are required');
+    return this.request<SandboxProcess>('GET', `/${seg(id)}/processes/${seg(pid)}`);
+  }
+
+  async processLogs(sandboxId: string, procId: string, opts: { tail_bytes?: number } = {}): Promise<string> {
+    const id = sandboxId.trim();
+    const pid = procId.trim();
+    if (!id || !pid) throw new BerthError('bad_request', 'sandboxId and procId are required');
+    if (opts.tail_bytes !== undefined && (!Number.isInteger(opts.tail_bytes) || opts.tail_bytes <= 0)) {
+      throw new BerthError('bad_request', 'tail_bytes must be a positive integer');
+    }
+    const data = await this.request<{ logs?: string }>('GET', `/${seg(id)}/processes/${seg(pid)}/logs`, {
+      tail_bytes: opts.tail_bytes,
+    });
+    return data?.logs ?? '';
+  }
+
+  async sendProcessInput(sandboxId: string, procId: string, data: string, encoding?: SandboxEncoding): Promise<void> {
+    const id = sandboxId.trim();
+    const pid = procId.trim();
+    if (!id || !pid) throw new BerthError('bad_request', 'sandboxId and procId are required');
+    await this.request<void>('POST', `/${seg(id)}/processes/${seg(pid)}/input`, undefined, { data, encoding });
+  }
+
+  async signalProcess(sandboxId: string, procId: string, signal: 'INT' | 'TERM' | 'KILL' | 'HUP' | string): Promise<void> {
+    const id = sandboxId.trim();
+    const pid = procId.trim();
+    const sig = signal.trim();
+    if (!id || !pid || !sig) throw new BerthError('bad_request', 'sandboxId, procId, and signal are required');
+    await this.request<void>('POST', `/${seg(id)}/processes/${seg(pid)}/signal`, undefined, { signal: sig });
+  }
+
+  async killProcess(sandboxId: string, procId: string): Promise<void> {
+    const id = sandboxId.trim();
+    const pid = procId.trim();
+    if (!id || !pid) throw new BerthError('bad_request', 'sandboxId and procId are required');
+    await this.request<void>('DELETE', `/${seg(id)}/processes/${seg(pid)}`);
+  }
+
+  async createCodeContext(sandboxId: string, opts: { language?: string; cwd?: string; env?: Record<string, string> } = {}): Promise<SandboxCodeContext> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    return this.request<SandboxCodeContext>('POST', `/${seg(id)}/code/contexts`, undefined, opts);
+  }
+
+  async listCodeContexts(sandboxId: string): Promise<SandboxCodeContext[]> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    const data = await this.request<unknown>('GET', `/${seg(id)}/code/contexts`);
+    return extractList<SandboxCodeContext>(data, ['items']);
+  }
+
+  async deleteCodeContext(sandboxId: string, contextId: string): Promise<void> {
+    const id = sandboxId.trim();
+    const cid = contextId.trim();
+    if (!id || !cid) throw new BerthError('bad_request', 'sandboxId and contextId are required');
+    await this.request<void>('DELETE', `/${seg(id)}/code/contexts/${seg(cid)}`);
+  }
+
+  async restartCodeContext(sandboxId: string, contextId: string): Promise<SandboxCodeContext> {
+    const id = sandboxId.trim();
+    const cid = contextId.trim();
+    if (!id || !cid) throw new BerthError('bad_request', 'sandboxId and contextId are required');
+    return this.request<SandboxCodeContext>('POST', `/${seg(id)}/code/contexts/${seg(cid)}/restart`, undefined, {});
+  }
+
+  async runCode(sandboxId: string, opts: SandboxCodeRunOptions, reqOpts?: SandboxRequestOptions): Promise<SandboxCodeRunResult> {
+    const id = sandboxId.trim();
+    if (!id) throw new BerthError('bad_request', 'sandboxId is required');
+    if (!opts.code) throw new BerthError('bad_request', 'code is required');
+    const timeoutMs = this.computeExecTimeoutMs({ timeout_ms: opts.timeout_ms }, reqOpts);
+    return this.request<SandboxCodeRunResult>('POST', `/${seg(id)}/code/run`, undefined, opts, this.withTimeout(reqOpts, timeoutMs));
+  }
+
+  async queryUsage(query: SandboxUsageQuery = {}): Promise<SandboxUsageBucket[]> {
+    const data = await this.request<unknown>('GET', '/usage', {
+      granularity: query.granularity,
+      group_by: query.group_by,
+      from: query.from,
+      to: query.to,
+      project_id: query.project_id,
+      external_user_id: query.external_user_id,
+      template: query.template,
+      limit: query.limit,
+    });
+    return extractList<SandboxUsageBucket>(data, ['items']);
+  }
+
+  async exportUsage(
+    format: 'ndjson' | 'csv' = 'ndjson',
+    query: SandboxUsageQuery = {},
+    reqOpts?: SandboxRequestOptions,
+  ): Promise<string> {
+    const { base, orgId, projectId, token } = this.resolveConfig();
+    const f: FetchLike | undefined = this.opts.fetch ?? (globalThis.fetch as FetchLike | undefined);
+    if (!f) throw new BerthError('network', 'no fetch available: pass one in SandboxClient({ fetch })');
+    const params = new URLSearchParams();
+    params.set('format', format);
+    if (query.from) params.set('from', query.from);
+    if (query.to) params.set('to', query.to);
+    if (query.project_id) params.set('project_id', query.project_id);
+    if (query.external_user_id) params.set('external_user_id', query.external_user_id);
+    if (query.template) params.set('template', query.template);
+    const url = `${this.sandboxBaseUrl(base, orgId, projectId)}/usage/export?${params.toString()}`;
+    const res = await fetchWithTimeout(f, url, { method: 'GET', headers: { authorization: `Bearer ${token}` } }, this.timeoutMs, reqOpts);
+    const text = await res.text();
+    if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
+    return text;
+  }
+}
+
+async function fetchWithTimeout(
+  f: FetchLike,
+  url: string,
+  init: { method: string; headers: Record<string, string>; body?: string | Uint8Array },
+  defaultTimeoutMs: number | undefined,
+  reqOpts?: SandboxRequestOptions,
+): Promise<Response> {
+  const effectiveTimeoutMs =
+    reqOpts?.timeoutMs !== undefined ? reqOpts.timeoutMs : reqOpts?.signal ? undefined : defaultTimeoutMs;
+  const ctrl = new AbortController();
+  const extSignal = reqOpts?.signal;
+  let onExtAbort: (() => void) | undefined;
+  if (extSignal) {
+    if (extSignal.aborted) {
+      ctrl.abort(extSignal.reason);
+    } else {
+      onExtAbort = () => ctrl.abort(extSignal.reason);
+      extSignal.addEventListener('abort', onExtAbort, { once: true });
+    }
+  }
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (effectiveTimeoutMs !== undefined && effectiveTimeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, effectiveTimeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+  }
+  try {
+    return await f(url, { ...init, signal: ctrl.signal });
+  } catch (e) {
+    if (timedOut) throw new BerthError('timeout', `request timed out after ${effectiveTimeoutMs} ms`);
+    throw new BerthError('network', `request failed: ${(e as Error)?.message ?? e}`, { cause: e });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (extSignal && onExtAbort) extSignal.removeEventListener('abort', onExtAbort);
+  }
+}
+
+const PTY_MAX_WRITE_CHUNK = 16 * 1024;
+
+function openPTYHandle(wsUrl: string, token: string, factory: WebSocketFactory): SandboxPTYHandle {
+  const ws = factory(wsUrl, { headers: { authorization: `Bearer ${token}` } });
+  try {
+    ws.binaryType = 'arraybuffer';
+  } catch {
+    // ignore read-only test doubles
+  }
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder('utf-8');
+  const queue: SandboxPTYEvent[] = [];
+  const pendingSends: Array<string | Uint8Array> = [];
+  let waiter: (() => void) | null = null;
+  let done = false;
+  let opened = ws.readyState === 1;
+  let socketClosed = false;
+
+  const wake = () => {
+    const w = waiter;
+    waiter = null;
+    w?.();
+  };
+
+  const closeSocket = (code = 1000) => {
+    if (socketClosed) return;
+    socketClosed = true;
+    try {
+      ws.close(code);
+    } catch {
+      // ignore
+    }
+  };
+
+  const sendOrQueue = (frame: string | Uint8Array) => {
+    if (done || socketClosed) return;
+    if (!opened && ws.readyState !== 1) {
+      pendingSends.push(frame);
+      return;
+    }
+    try {
+      ws.send(frame);
+    } catch {
+      // ignore write errors on closing sockets
+    }
+  };
+
+  const onOpen = () => {
+    opened = true;
+    if (done || socketClosed) {
+      closeSocket(1000);
+      return;
+    }
+    while (pendingSends.length > 0 && !done && !socketClosed) {
+      const next = pendingSends.shift()!;
+      try {
+        ws.send(next);
+      } catch {
+        break;
+      }
+    }
+  };
+
+  const pushBinaryOutput = (bytes: Uint8Array) => {
+    const text = decoder.decode(bytes, { stream: true });
+    if (text) {
+      queue.push({ type: 'output', data: text });
+      wake();
+    }
+  };
+
+  const onMessage = (ev: unknown) => {
+    const raw = (ev as { data?: unknown })?.data;
+    if (raw instanceof ArrayBuffer) {
+      pushBinaryOutput(new Uint8Array(raw));
+      return;
+    }
+    if (ArrayBuffer.isView(raw)) {
+      pushBinaryOutput(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      return;
+    }
+    if (typeof Blob !== 'undefined' && raw instanceof Blob) {
+      void raw.arrayBuffer().then((buf) => {
+        if (!done) pushBinaryOutput(new Uint8Array(buf));
+      });
+      return;
+    }
+    if (typeof raw !== 'string') return;
+    try {
+      const m = JSON.parse(raw) as Record<string, unknown>;
+      if (m.type === 'ready' || m.type === 'started') {
+        queue.push({ type: 'started', shell: typeof m.shell === 'string' ? m.shell : undefined });
+      } else if (m.type === 'output') {
+        queue.push({ type: 'output', data: typeof m.data === 'string' ? m.data : '' });
+      } else if (m.type === 'exit') {
+        const trailing = decoder.decode();
+        if (trailing) queue.push({ type: 'output', data: trailing });
+        queue.push({ type: 'exit', exit_code: Number(m.code ?? m.exit_code ?? 0) });
+        finish();
+        return;
+      } else if (m.type === 'error') {
+        queue.push({ type: 'error', code: typeof m.code === 'string' ? m.code : undefined, message: String(m.message ?? 'terminal error') });
+        finish();
+        return;
+      }
+      wake();
+    } catch {
+      // ignore malformed frames
+    }
+  };
+
+  const onClose = () => {
+    socketClosed = true;
+    const trailing = decoder.decode();
+    if (trailing) queue.push({ type: 'output', data: trailing });
+    finish();
+  };
+
+  const onError = (ev: unknown) => {
+    queue.push({ type: 'error', code: 'network', message: String((ev as { message?: string })?.message ?? 'terminal error') });
+    finish();
+  };
+
+  function finish() {
+    if (done) return;
+    done = true;
+    pendingSends.length = 0;
+    ws.removeEventListener?.('open', onOpen);
+    ws.removeEventListener?.('message', onMessage);
+    ws.removeEventListener?.('close', onClose);
+    ws.removeEventListener?.('error', onError);
+    closeSocket(1000);
+    wake();
+  }
+
+  ws.addEventListener('open', onOpen);
+  ws.addEventListener('message', onMessage);
+  ws.addEventListener('close', onClose);
+  ws.addEventListener('error', onError);
+
+  return {
+    write(data: string) {
+      const bytes = encoder.encode(data);
+      for (let off = 0; off < bytes.length; off += PTY_MAX_WRITE_CHUNK) {
+        sendOrQueue(bytes.subarray(off, Math.min(off + PTY_MAX_WRITE_CHUNK, bytes.length)));
+      }
+    },
+    resize(cols: number, rows: number) {
+      sendOrQueue(JSON.stringify({ type: 'resize', cols, rows }));
+    },
+    close() {
+      finish();
+    },
+    async *[Symbol.asyncIterator](): AsyncIterator<SandboxPTYEvent> {
+      try {
+        while (true) {
+          if (queue.length > 0) {
+            yield queue.shift()!;
+            continue;
+          }
+          if (done) return;
+          await new Promise<void>((r) => {
+            waiter = r;
+          });
+        }
+      } finally {
+        finish();
+      }
+    },
+  };
+}
+
+/** Direct worker data-plane client using a per-sandbox bst_v1.* token (auto-falls back to panel fallback_url). */
+export class SandboxDataClient {
+  readonly baseUrl: string;
+  private readonly token: string;
+  private readonly fetchImpl?: FetchLike;
+  private readonly webSocketImpl?: WebSocketFactory;
+  private readonly timeoutMs: number;
+
+  constructor(
+    baseUrl: string,
+    token: string,
+    opts: { fetch?: FetchLike; webSocket?: WebSocketFactory; timeoutMs?: number } = {},
+  ) {
+    this.baseUrl = baseUrl.trim().replace(/\/+$/, '');
+    this.token = token.trim();
+    this.fetchImpl = opts.fetch;
+    this.webSocketImpl = opts.webSocket;
+    this.timeoutMs = opts.timeoutMs ?? DEFAULT_SANDBOX_TIMEOUT_MS;
+  }
+
+  static fromIssued(
+    panelBaseUrl: string,
+    issued: SandboxTokenIssueResult,
+    opts: { fetch?: FetchLike; webSocket?: WebSocketFactory; timeoutMs?: number } = {},
+  ): SandboxDataClient {
+    const direct = issued.data_url?.trim();
+    if (direct) return new SandboxDataClient(direct, issued.token, opts);
+    const fb = issued.fallback_url?.trim() ?? '';
+    if (/^https?:\/\//i.test(fb)) return new SandboxDataClient(fb, issued.token, opts);
+    const panel = panelBaseUrl.trim().replace(/\/+$/, '').replace(/\/api\/v1$/, '');
+    return new SandboxDataClient(`${panel}${fb}`, issued.token, opts);
+  }
+
+  private getFetch(): FetchLike {
+    const f = this.fetchImpl ?? (globalThis.fetch as FetchLike | undefined);
+    if (!f) throw new BerthError('network', 'no fetch available');
+    return f;
+  }
+
+  private requireReady(): void {
+    if (!this.baseUrl || !this.token) {
+      throw new BerthError('missing_env', 'baseUrl and token are required');
+    }
+  }
+
+  async uploadFileStream(
+    path: string,
+    body: Uint8Array | string,
+    opts: { mode?: string; archiveTarGz?: boolean } & SandboxRequestOptions = {},
+  ): Promise<SandboxFileWriteResult> {
+    this.requireReady();
+    const p = path.trim();
+    if (!p) throw new BerthError('bad_request', 'path is required');
+    const f = this.getFetch();
+    const params = new URLSearchParams({ path: p });
+    if (opts.mode) params.set('mode', opts.mode);
+    if (opts.archiveTarGz) params.set('format', 'tar.gz');
+    const res = await fetchWithTimeout(
+      f,
+      `${this.baseUrl}/files/stream?${params.toString()}`,
+      {
+        method: 'PUT',
+        headers: {
+          authorization: `Bearer ${this.token}`,
+          'content-type': opts.archiveTarGz ? 'application/gzip' : 'application/octet-stream',
+        },
+        body,
+      },
+      this.timeoutMs,
+      opts,
+    );
+    const text = await res.text();
+    if (res.status < 200 || res.status > 299) throw responseError(res.status, text, res.headers.get('retry-after'));
+    return text ? (JSON.parse(text) as SandboxFileWriteResult) : { path: p };
+  }
+
+  async downloadFileStream(
+    path: string,
+    opts: { archiveTarGz?: boolean } & SandboxRequestOptions = {},
+  ): Promise<Uint8Array> {
+    this.requireReady();
+    const p = path.trim();
+    if (!p) throw new BerthError('bad_request', 'path is required');
+    const f = this.getFetch();
+    const params = new URLSearchParams({ path: p });
+    if (opts.archiveTarGz) params.set('format', 'tar.gz');
+    const res = await fetchWithTimeout(
+      f,
+      `${this.baseUrl}/files/stream?${params.toString()}`,
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${this.token}` },
+      },
+      this.timeoutMs,
+      opts,
+    );
+    if (res.status < 200 || res.status > 299) {
+      const text = await res.text();
+      throw responseError(res.status, text, res.headers.get('retry-after'));
+    }
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async *watchFiles(path = '/home/user', opts: { debounceMs?: number; signal?: AbortSignal } = {}): AsyncIterable<SandboxWatchEvent> {
+    this.requireReady();
+    const f = this.getFetch();
+    const p = path.trim() || '/home/user';
+    const params = new URLSearchParams({ path: p });
+    if (opts.debounceMs) params.set('debounce_ms', String(opts.debounceMs));
+    const res = await fetchWithTimeout(
+      f,
+      `${this.baseUrl}/files/watch?${params.toString()}`,
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${this.token}`, accept: 'text/event-stream' },
+      },
+      undefined, // SSE watch streams are long-lived; cancel via opts.signal.
+      { signal: opts.signal },
+    );
+    if (res.status < 200 || res.status > 299) {
+      const text = await res.text();
+      throw responseError(res.status, text, res.headers.get('retry-after'));
+    }
+
+    let eventName = '';
+    const processLine = (rawLine: string): SandboxWatchEvent | null => {
+      const line = rawLine.trim();
+      if (line === '') {
+        eventName = '';
+        return null;
+      }
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+        return null;
+      }
+      if (line.startsWith('data:')) {
+        const payload = line.slice(5).trim();
+        if (!payload) return null;
+        if (eventName === 'error') {
+          let code = 'unavailable';
+          let message = payload;
+          try {
+            const parsed = JSON.parse(payload) as { code?: string; message?: string };
+            if (parsed.code) code = parsed.code;
+            if (parsed.message) message = parsed.message;
+          } catch {
+            // keep raw message
+          }
+          throw new BerthError(code, message);
+        }
+        if (eventName === '' || eventName === 'change') {
+          return JSON.parse(payload) as SandboxWatchEvent;
+        }
+      }
+      return null;
+    };
+
+    const body = res.body as ReadableStream<Uint8Array> | null | undefined;
+    if (body && typeof body.getReader === 'function') {
+      const reader = body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const ev = processLine(rawLine);
+            if (ev) yield ev;
+          }
+        }
+        buf += decoder.decode();
+        if (buf) {
+          for (const rawLine of buf.split(/\r?\n/)) {
+            const ev = processLine(rawLine);
+            if (ev) yield ev;
+          }
+        }
+      } catch (e) {
+        if (e instanceof BerthError) throw e;
+        if (opts.signal?.aborted) return;
+        throw new BerthError('network', `watch stream failed: ${(e as Error)?.message ?? e}`, { cause: e });
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        reader.releaseLock();
+      }
+      return;
+    }
+
+    const text = await res.text();
+    for (const rawLine of text.split(/\r?\n/)) {
+      const ev = processLine(rawLine);
+      if (ev) yield ev;
+    }
+  }
+
+  pty(opts: { cols?: number; rows?: number } = {}): SandboxPTYHandle {
+    this.requireReady();
+    const wsBase = this.baseUrl.replace(/^http:\/\//i, 'ws://').replace(/^https:\/\//i, 'wss://');
+    const q = new URLSearchParams();
+    if (opts.cols) q.set('cols', String(opts.cols));
+    if (opts.rows) q.set('rows', String(opts.rows));
+    const qs = q.toString();
+    return openPTYHandle(`${wsBase}/terminal${qs ? `?${qs}` : ''}`, this.token, this.webSocketImpl ?? defaultWebSocketFactory);
   }
 }
 

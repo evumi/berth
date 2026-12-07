@@ -8,10 +8,13 @@ import {
   ExternalLink,
   Folder,
   FolderOpen,
+  GitFork,
   Globe,
   HardDrive,
   KeyRound,
   Lock,
+  Pause,
+  Play,
   Server,
   Square,
   SquareTerminal,
@@ -19,7 +22,7 @@ import {
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
-import type { Sandbox, SandboxMountUsage } from '@/lib/types'
+import type { Sandbox, SandboxMountUsage, SandboxTokenIssueResponse } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem, safeHttpUrl, shortId } from '@/lib/utils'
 import { fmtDateTime, relTime, useLang, useT } from '@/i18n'
 import { useSandboxText } from '@/i18n/sandboxes'
@@ -47,6 +50,7 @@ import { SandboxConsolePanel } from '@/components/sandbox-console'
 import { SandboxTemplateIcon } from '@/components/sandbox-icons'
 import { SandboxMicroBar, SandboxUsageBars, computeUsagePercent } from '@/components/sandbox-metrics'
 import { SandboxPortsPanel } from '@/components/sandbox-ports'
+import { SandboxProcessesPanel } from '@/components/sandbox-processes-panel'
 import { Badge, Chip } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
@@ -67,8 +71,8 @@ function fallbackMounts(sbx: Sandbox): SandboxMountUsage[] {
     {
       path: '/home/user',
       label: 'workspace',
-      fstype: 'tmpfs',
-      read_only: false,
+      fstype: sbx.storage_mode === 'volume' ? 'volume' : 'tmpfs',
+      read_only: sbx.workspace_mode === 'read-only',
       used_bytes: -1,
       limit_bytes: diskMb * 1024 * 1024,
     },
@@ -121,13 +125,24 @@ function SandboxDetailPage() {
   const [snapshotName, setSnapshotName] = React.useState('')
   const [killOpen, setKillOpen] = React.useState(false)
   const [deleteOpen, setDeleteOpen] = React.useState(false)
+  const [tokenOpen, setTokenOpen] = React.useState(false)
+  // Hard Rule 3: issued bst_v1 token stays in ephemeral React state only, never cached/stored
+  // (bypasses TanStack MutationCache via direct async fetch + AbortController).
+  const [issuedToken, setIssuedToken] = React.useState<SandboxTokenIssueResponse | null>(null)
+  const [issuingToken, setIssuingToken] = React.useState(false)
+  const issuingTokenRef = React.useRef(false)
+  const tokenAbortRef = React.useRef<AbortController | null>(null)
 
   const filesRef = React.useRef<HTMLDivElement>(null)
   const terminalRef = React.useRef<HTMLDivElement>(null)
   const portsRef = React.useRef<HTMLDivElement>(null)
 
-  // Reset local page state when navigating directly between sandboxes.
+  // Reset local page state & abort any in-flight token issue when navigating between sandboxes.
   React.useEffect(() => {
+    tokenAbortRef.current?.abort()
+    tokenAbortRef.current = null
+    issuingTokenRef.current = false
+    setIssuingToken(false)
     setDeleted(false)
     setCurrentDir('/home/user')
     setJumpDir(null)
@@ -136,7 +151,118 @@ function SandboxDetailPage() {
     setSnapshotOpen(false)
     setKillOpen(false)
     setDeleteOpen(false)
+    setTokenOpen(false)
+    setIssuedToken(null)
   }, [org, sandboxId])
+
+  React.useEffect(() => () => {
+    tokenAbortRef.current?.abort()
+    tokenAbortRef.current = null
+    issuingTokenRef.current = false
+    setIssuedToken(null)
+  }, [])
+
+  const stopMut = useMutation({
+    mutationFn: () => api.stopSandbox(org, sandboxId),
+    onMutate: () => {
+      void qc.cancelQueries({ queryKey: qk.sandboxProcesses(org, sandboxId) })
+      void qc.cancelQueries({ queryKey: qk.sandboxFiles(org, sandboxId, currentDir) })
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(qk.sandbox(org, sandboxId), updated)
+      void qc.invalidateQueries({ queryKey: qk.sandboxesLists(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      toast(st.platformOps.stoppedMsg)
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const startMut = useMutation({
+    mutationFn: () => api.startSandbox(org, sandboxId),
+    onSuccess: (updated) => {
+      qc.setQueryData(qk.sandbox(org, sandboxId), updated)
+      void qc.invalidateQueries({ queryKey: qk.sandboxesLists(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      toast(st.platformOps.startedMsg)
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const pauseMut = useMutation({
+    mutationFn: () => api.pauseSandbox(org, sandboxId, {}),
+    onSuccess: (updated) => {
+      qc.setQueryData(qk.sandbox(org, sandboxId), updated)
+      void qc.invalidateQueries({ queryKey: qk.sandboxesLists(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      toast(st.platformOps.pausedMsg)
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const resumeMut = useMutation({
+    mutationFn: () => api.resumeSandbox(org, sandboxId, { fallback: 'cold_start' }),
+    onSuccess: (res) => {
+      if (res.sandbox) qc.setQueryData(qk.sandbox(org, sandboxId), res.sandbox)
+      void qc.invalidateQueries({ queryKey: qk.sandboxesLists(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      toast(st.platformOps.resumedMsg)
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const forkMut = useMutation({
+    mutationFn: () => api.forkSandbox(org, sandboxId, {}),
+    onSuccess: (created) => {
+      void qc.invalidateQueries({ queryKey: qk.sandboxesLists(org) })
+      void qc.invalidateQueries({ queryKey: qk.quota(org) })
+      toast(st.platformOps.forkedMsg)
+      void navigate({ to: '/o/$org/sandboxes/$sandbox', params: { org, sandbox: created.id } })
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const handleIssueToken = React.useCallback(async () => {
+    if (issuingTokenRef.current) return
+    tokenAbortRef.current?.abort()
+    const ctl = new AbortController()
+    tokenAbortRef.current = ctl
+    issuingTokenRef.current = true
+    setIssuingToken(true)
+    try {
+      const res = await api.issueSandboxToken(
+        org,
+        sandboxId,
+        {
+          capabilities: ['exec', 'files:read', 'files:write', 'pty', 'processes', 'watch', 'interpreter', 'stats'],
+          ttl_seconds: 900,
+        },
+        ctl.signal,
+      )
+      if (tokenAbortRef.current !== ctl || ctl.signal.aborted) return
+      setIssuedToken(res)
+      setTokenOpen(true)
+    } catch (e) {
+      if (tokenAbortRef.current !== ctl || ctl.signal.aborted) return
+      toastError(t, e)
+    } finally {
+      if (tokenAbortRef.current === ctl) {
+        tokenAbortRef.current = null
+      }
+      issuingTokenRef.current = false
+      setIssuingToken(false)
+    }
+  }, [org, sandboxId, t])
+
+  const revokeTokensMut = useMutation({
+    mutationFn: () => api.revokeSandboxTokens(org, sandboxId, { all: true }),
+    onSuccess: () => {
+      setIssuedToken(null)
+      setTokenOpen(false)
+      void qc.invalidateQueries({ queryKey: qk.sandbox(org, sandboxId) })
+      toast(st.platformOps.tokenRevoked)
+    },
+    onError: (e) => toastError(t, e),
+  })
 
   const extend = useMutation({
     mutationFn: (sec: number) => api.setSandboxTimeout(org, sandboxId, sec),
@@ -288,6 +414,7 @@ function SandboxDetailPage() {
     <div className="flex flex-col gap-6">
       {/* Hero header */}
       <PageHeader
+        className="sm:flex-col sm:items-stretch"
         eyebrow={
           <Link
             to="/o/$org/sandboxes"
@@ -345,7 +472,75 @@ function SandboxDetailPage() {
                     <Camera />
                     {st.detail.snapshot}
                   </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    loading={pauseMut.isPending}
+                    onClick={() => pauseMut.mutate()}
+                  >
+                    <Pause className="size-3.5" />
+                    {st.platformOps.pause}
+                  </Button>
+                  {sbx.storage_mode === 'volume' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      loading={stopMut.isPending}
+                      onClick={() => stopMut.mutate()}
+                    >
+                      <Square className="size-3" />
+                      {st.platformOps.stop}
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    loading={issuingToken}
+                    onClick={() => void handleIssueToken()}
+                  >
+                    <KeyRound className="size-3.5" />
+                    {st.platformOps.tokenBtn}
+                  </Button>
                 </>
+              )}
+              {sbx.status === 'paused' && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  loading={resumeMut.isPending}
+                  onClick={() => resumeMut.mutate()}
+                >
+                  <Play className="size-3.5" />
+                  {st.platformOps.resume}
+                </Button>
+              )}
+              {sbx.status === 'stopped' && sbx.storage_mode === 'volume' && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  loading={startMut.isPending}
+                  onClick={() => startMut.mutate()}
+                >
+                  <Play className="size-3.5" />
+                  {st.platformOps.start}
+                </Button>
+              )}
+              {isRunning && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  loading={forkMut.isPending}
+                  onClick={() => forkMut.mutate()}
+                >
+                  <GitFork className="size-3.5" />
+                  {st.platformOps.fork}
+                </Button>
               )}
               {isActive && (
                 <Button type="button" size="sm" variant="danger" onClick={() => setKillOpen(true)}>
@@ -367,8 +562,8 @@ function SandboxDetailPage() {
         }
       />
 
-      {sbx.error && <Callout tone="danger">{sbx.error}</Callout>}
-      {!isRunning && !sbx.error && <Callout tone="info">{st.detail.notRunningBanner}</Callout>}
+      {sbx.error && sbx.error !== 'stopped' && <Callout tone="danger">{sbx.error}</Callout>}
+      {!isRunning && (!sbx.error || sbx.error === 'stopped') && <Callout tone="info">{st.detail.notRunningBanner}</Callout>}
 
       {/* Cloady-style 4-column top status strip */}
       <dl className="grid divide-y divide-border-light overflow-hidden rounded-xl border border-border-light bg-surface/60 sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x">
@@ -557,7 +752,11 @@ function SandboxDetailPage() {
           <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-description">
             <span>{`${st.detail.createdAt}: ${relTime(lang, sbx.created_at)}`}</span>
             <span aria-hidden>·</span>
-            <span>{`${st.detail.hardExpires}: ${fmtDateTime(lang, sbx.hard_expires_at)}`}</span>
+            <span>
+              {sbx.hard_expires_at && Date.parse(sbx.hard_expires_at) > 0
+                ? `${st.detail.hardExpires}: ${fmtDateTime(lang, sbx.hard_expires_at)}`
+                : st.platformOps.persistentNoHardCap}
+            </span>
           </div>
         </div>
         <div className="overflow-hidden rounded-xl border border-border-light bg-surface/60">
@@ -722,6 +921,64 @@ function SandboxDetailPage() {
           <SandboxPortsPanel key={sbx.id} org={org} sandbox={sbx} canOperate={canOperate} />
         </div>
       )}
+
+      <SandboxProcessesPanel key={`procs-${sbx.id}`} org={org} sandbox={sbx} canOperate={canOperate} />
+
+      <Dialog
+        open={tokenOpen}
+        onOpenChange={(v) => {
+          setTokenOpen(v)
+          if (!v) setIssuedToken(null)
+        }}
+      >
+        <DialogContent
+          title={st.platformOps.tokenTitle}
+          description={st.platformOps.tokenDesc}
+          className="sm:max-w-lg"
+          footer={
+            <>
+              <Button
+                type="button"
+                variant="danger-ghost"
+                loading={revokeTokensMut.isPending}
+                onClick={() => revokeTokensMut.mutate()}
+              >
+                {st.platformOps.tokenRevokeAll}
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                onClick={() => {
+                  setTokenOpen(false)
+                  setIssuedToken(null)
+                }}
+              >
+                {t.common.close}
+              </Button>
+            </>
+          }
+        >
+          {issuedToken && (
+            <div className="flex flex-col gap-3">
+              <Callout tone="warn">{st.platformOps.tokenOnceHint}</Callout>
+              <Field label="Token (bst_v1)">
+                <div className="flex items-center gap-1.5">
+                  <Input readOnly value={issuedToken.token} className="font-mono text-xs" />
+                  <CopyButton value={issuedToken.token} />
+                </div>
+              </Field>
+              {issuedToken.data_url && (
+                <Field label={st.platformOps.dataUrlLabel}>
+                  <div className="flex items-center gap-1.5">
+                    <Input readOnly value={issuedToken.data_url} className="font-mono text-xs" />
+                    <CopyButton value={issuedToken.data_url} />
+                  </div>
+                </Field>
+              )}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={extendOpen} onOpenChange={(v) => { if (!extend.isPending) setExtendOpen(v) }}>
         <DialogContent

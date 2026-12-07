@@ -45,6 +45,7 @@ import { SandboxCreateDialog } from '@/components/sandbox-create-dialog'
 import { SandboxTemplateIcon } from '@/components/sandbox-icons'
 import { SandboxUsageBars } from '@/components/sandbox-metrics'
 import { SandboxTemplateDialog } from '@/components/sandbox-template-dialog'
+import { SandboxUsagePanel } from '@/components/sandbox-usage-panel'
 import { Chip } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -53,11 +54,11 @@ import { Callout, EmptyState, toast } from '@/components/ui/feedback'
 import { NativeSelect } from '@/components/ui/input'
 import { TabCount, tabCls, tabListCls, useActiveTabScroll } from '@/components/ui/tabs'
 
-type SandboxTab = 'sandboxes' | 'templates' | 'snapshots'
-type StatusFilter = 'all' | 'running' | 'stopped' | 'expired' | 'failed'
+type SandboxTab = 'sandboxes' | 'templates' | 'snapshots' | 'usage'
+type StatusFilter = 'all' | 'running' | 'paused' | 'stopped' | 'expired' | 'failed'
 type ViewMode = 'list' | 'grid'
 
-const STATUS_FILTERS: readonly StatusFilter[] = ['all', 'running', 'stopped', 'expired', 'failed']
+const STATUS_FILTERS: readonly StatusFilter[] = ['all', 'running', 'paused', 'stopped', 'expired', 'failed']
 
 function parseStatusFilter(v: unknown): StatusFilter {
   return typeof v === 'string' && STATUS_FILTERS.includes(v as StatusFilter) ? (v as StatusFilter) : 'all'
@@ -65,7 +66,13 @@ function parseStatusFilter(v: unknown): StatusFilter {
 
 export const Route = createFileRoute('/o/$org/sandboxes/')({
   validateSearch: (s: Record<string, unknown>): { tab?: SandboxTab; status?: StatusFilter } => ({
-    ...(s.tab === 'snapshots' ? { tab: 'snapshots' as const } : s.tab === 'templates' ? { tab: 'templates' as const } : {}),
+    ...(s.tab === 'snapshots'
+      ? { tab: 'snapshots' as const }
+      : s.tab === 'templates'
+        ? { tab: 'templates' as const }
+        : s.tab === 'usage'
+          ? { tab: 'usage' as const }
+          : {}),
     ...(s.status && s.status !== 'all' ? { status: parseStatusFilter(s.status) } : {}),
   }),
   ...pageDefaults,
@@ -85,7 +92,14 @@ function SandboxesListPage() {
   const allowed = canAccessSandboxes(membership)
   const canOperate = canOperateSandboxes(membership)
 
-  const activeTab: SandboxTab = search.tab === 'snapshots' ? 'snapshots' : search.tab === 'templates' ? 'templates' : 'sandboxes'
+  const activeTab: SandboxTab =
+    search.tab === 'snapshots'
+      ? 'snapshots'
+      : search.tab === 'templates'
+        ? 'templates'
+        : search.tab === 'usage'
+          ? 'usage'
+          : 'sandboxes'
   const statusFilter: StatusFilter = search.status ?? 'all'
   const navRef = useActiveTabScroll(activeTab)
 
@@ -267,9 +281,21 @@ function SandboxesListPage() {
           {st.tabs.snapshots}
           {snapshotsQ.data && <TabCount>{snapshots.length}</TabCount>}
         </Link>
+        <Link
+          to="/o/$org/sandboxes"
+          params={{ org }}
+          search={{ tab: 'usage' }}
+          activeOptions={{ includeSearch: true }}
+          aria-current={activeTab === 'usage' ? 'page' : undefined}
+          className={tabCls(activeTab === 'usage')}
+        >
+          {st.tabs.usage}
+        </Link>
       </nav>
 
-      {activeTab === 'sandboxes' ? (
+      {activeTab === 'usage' ? (
+        <SandboxUsagePanel org={org} />
+      ) : activeTab === 'sandboxes' ? (
         <div className="flex flex-col gap-4">
           {/* Toolbar: status segmented filter + node filter + list/grid toggle + refresh */}
           <div className="flex flex-wrap items-center justify-between gap-3">

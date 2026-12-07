@@ -13,6 +13,8 @@ export const MACHINE_TOKEN_SCOPES = [
   'capabilities:read',
   'capabilities:write',
   'previews:access',
+  'sandboxes:read',
+  'sandboxes:write',
 ] as const
 
 const zh = {

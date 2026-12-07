@@ -48,7 +48,7 @@ jobs:
     name: Go (${{ matrix.shard }}/${{ matrix.total }})
     needs: scope
     if: needs.scope.outputs.run_go == 'true' && needs.scope.outputs.go_matrix != '[]'
-    runs-on: sengi-basic-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       valkey:
@@ -111,7 +111,7 @@ jobs:
     name: Web (typecheck, vitest, build)
     needs: scope
     if: needs.scope.outputs.run_web == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -161,7 +161,7 @@ jobs:
     name: CLI (race, vet, build)
     needs: scope
     if: needs.scope.outputs.run_cli == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -187,7 +187,7 @@ jobs:
     name: Go SDKs
     needs: scope
     if: needs.scope.outputs.run_go_sdk == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -208,7 +208,7 @@ jobs:
     name: JS SDKs & Worker router
     needs: scope
     if: needs.scope.outputs.run_js_sdk == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -239,7 +239,7 @@ jobs:
     name: Docs generator
     needs: scope
     if: needs.scope.outputs.run_docsgen == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
@@ -261,7 +261,7 @@ jobs:
     name: CI script unit tests
     needs: scope
     if: needs.scope.outputs.run_ci_scripts == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5
@@ -272,7 +272,7 @@ jobs:
     name: PR CI
     needs: [scope, go, web, cli, go-sdk, js-sdk, docsgen, ci-scripts]
     if: always() && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:full')
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all executed CI lanes passed

@@ -306,6 +306,10 @@ message Hello {
   bool sandbox_egress_isolation = 461;
   // Sandbox containers currently present on this node (label berth.sandbox), for reconciliation.
   repeated RunningSandbox sandboxes_running = 462;
+  // Sandbox platform capabilities (docs/proposals/sandbox-platform.md).
+  bool sandbox_checkpoint = 463;
+  string cpu_signature = 464;
+  int32 sandbox_data_port = 465;
 }
 
 message RunningJob {
@@ -468,6 +472,8 @@ message Heartbeat {
   bool sandbox_egress_isolation = 390;
   int32 active_sandboxes = 391;
   repeated SandboxStats sandbox_stats = 392;
+  int32 sandbox_data_port = 393;
+  repeated SandboxUsageDelta sandbox_usage_deltas = 394;
 }
 
 // S3GatewayStatus is the object storage gateway's state as of one heartbeat. Counters count from
@@ -579,6 +585,11 @@ message CommandResult {
     SandboxExposePortResult sandbox_expose_port = 83;
     SandboxSnapshotResult sandbox_snapshot = 84;
     SandboxUsageResult sandbox_usage = 85;
+    PauseSandboxResult pause_sandbox = 86;
+    ResumeSandboxResult resume_sandbox = 87;
+    StartSandboxResult start_sandbox = 88;
+    SandboxProcessResult sandbox_process = 89;
+    SandboxCodeResult sandbox_code = 90;
   }
 }
 // VolumeTransferResult: bytes and sha256 (hex) of the tar stream the agent sent or wrote.
@@ -876,6 +887,16 @@ message PanelMessage {
     SandboxSnapshotOp sandbox_snapshot_op = 87;
     SandboxPoolSync sandbox_pool_sync = 88;
     SandboxUsage sandbox_usage = 89;
+    // Sandbox platform evolution (docs/proposals/sandbox-platform.md).
+    StopSandbox stop_sandbox = 90;
+    StartSandbox start_sandbox = 91;
+    PauseSandbox pause_sandbox = 92;
+    ResumeSandbox resume_sandbox = 93;
+    RevertSandbox revert_sandbox = 94;
+    ForkSandbox fork_sandbox = 95;
+    SyncSandboxAuth sync_sandbox_auth = 96;
+    SandboxProcessOp sandbox_process_op = 97;
+    SandboxCodeOp sandbox_code_op = 98;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -2579,6 +2600,13 @@ message CreateSandbox {
   repeated BackupEncryption snapshot_decryption_keys = 19;
   // Template key when created from a built-in template (for P1b warm pool claim).
   string template = 20;
+  // Sandbox platform persistence, read-only workspace, secret-less egress proxy, and token epoch.
+  string storage_mode = 21;   // "tmpfs" (default) | "volume"
+  string workspace_mode = 22; // "workspace-write" (default) | "read-only"
+  string volume_name = 23;    // named volume when storage_mode == "volume"
+  repeated SandboxEgressSecret egress_secrets = 24;
+  int32 token_epoch = 25;
+  bool persistent = 26;
 }
 
 message CreateSandboxResult {
@@ -2711,4 +2739,182 @@ message SandboxUsageResult {
   int64 net_rx_bytes = 3;
   int64 net_tx_bytes = 4;
   repeated SandboxMountUsage mounts = 5;
+}
+
+// ---------- Sandbox Platform Evolution (docs/proposals/sandbox-platform.md) ----------
+
+// Host-side egress proxy credential injection rule: secret stays on the host agent and never
+// enters container env, filesystem, or Sentry memory checkpoints.
+message SandboxEgressSecret {
+  string name = 1;
+  string target_base_url = 2; // e.g. "https://api.anthropic.com"
+  string header_name = 3;     // e.g. "x-api-key" or "Authorization"
+  string header_prefix = 4;   // e.g. "Bearer "
+  string secret_value = 5;    // plaintext over mTLS only, held in host proxy RAM only
+  string env_base_url = 6;    // optional container env key receiving proxy upstream URL
+  string env_placeholder = 7; // optional container env key receiving useless placeholder token
+}
+
+message StopSandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+  bool keep_volume = 3;
+}
+
+message StartSandbox {
+  CreateSandbox spec = 1;
+}
+
+message StartSandboxResult {
+  string container_id = 1;
+}
+
+message PauseSandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string checkpoint_id = 3;
+  S3Target archive_s3 = 4;
+  string archive_key = 5;
+  BackupEncryption archive_encryption = 6;
+  int64 max_archive_bytes = 7;
+}
+
+message PauseSandboxResult {
+  int64 size_bytes = 1;
+  string sha256 = 2;
+  string cpu_signature = 3;
+  bool archived = 4;
+  string checkpoint_id = 5;
+}
+
+message ResumeSandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string checkpoint_id = 3;
+  S3Target archive_s3 = 4;
+  string archive_key = 5;
+  BackupEncryption archive_encryption = 6;
+  repeated BackupEncryption archive_decryption_keys = 7;
+  // Optional fallback spec when checkpoint cannot be restored and caller opted into cold_start.
+  CreateSandbox fallback_spec = 8;
+  bool allow_cold_fallback = 9;
+}
+
+message ResumeSandboxResult {
+  string container_id = 1;
+  string restored_mode = 2; // "memory" | "cold_start"
+}
+
+message RevertSandbox {
+  string sandbox_id = 1;
+  string org_id = 2;
+  int32 disk_mb = 3;
+  S3Target snapshot_s3 = 4;
+  string snapshot_key = 5;
+  BackupEncryption snapshot_encryption = 6;
+  repeated BackupEncryption snapshot_decryption_keys = 7;
+}
+
+message ForkSandbox {
+  string source_sandbox_id = 1;
+  string source_org_id = 2;
+  CreateSandbox target = 3;
+}
+
+message SyncSandboxAuth {
+  repeated bytes public_keys = 1; // Ed25519 public keys (current + previous for rotation)
+  map<string, int32> token_epochs = 2; // sandbox_id -> minimum valid token epoch
+  repeated RevokedSandboxJTI revoked_jtis = 3;
+}
+
+message RevokedSandboxJTI {
+  string jti = 1;
+  int64 expires_unix = 2;
+}
+
+message SandboxUsageDelta {
+  string sandbox_id = 1;
+  int64 last_activity_unix = 2;
+  int64 exec_count = 3;
+  int64 data_rx_bytes = 4;
+  int64 data_tx_bytes = 5;
+  int64 storage_bytes = 6;
+}
+
+message SandboxProcessOp {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string op = 3; // "start" | "list" | "get" | "logs" | "input" | "signal" | "kill"
+  string process_id = 4;
+  repeated string argv = 5;
+  string cmd = 6;
+  string cwd = 7;
+  map<string, string> env = 8;
+  string tag = 9;
+  bytes stdin_data = 10;
+  string signal = 11; // "INT" | "TERM" | "KILL" | "HUP"
+  int32 tail_bytes = 12;
+}
+
+message SandboxProcessInfo {
+  string id = 1;
+  string tag = 2;
+  string cmd_summary = 3;
+  string status = 4; // "running" | "exited" | "killed"
+  int32 exit_code = 5;
+  int64 started_unix = 6;
+  int64 exited_unix = 7;
+}
+
+message SandboxProcessResult {
+  SandboxProcessInfo process = 1;
+  repeated SandboxProcessInfo processes = 2;
+  bytes logs = 3;
+}
+
+message SandboxCodeOp {
+  string sandbox_id = 1;
+  string org_id = 2;
+  string op = 3; // "create_context" | "list_contexts" | "delete_context" | "restart_context" | "run_code"
+  string context_id = 4;
+  string language = 5;
+  string cwd = 6;
+  string code = 7;
+  map<string, string> env = 8;
+  int32 timeout_ms = 9;
+}
+
+message SandboxCodeContext {
+  string id = 1;
+  string language = 2;
+  string cwd = 3;
+  string status = 4;
+  int64 created_unix = 5;
+}
+
+message SandboxCodeOutputItem {
+  string text = 1;
+  string html = 2;
+  string markdown = 3;
+  string svg = 4;
+  string png_base64 = 5;
+  string jpeg_base64 = 6;
+  string json = 7;
+}
+
+message SandboxCodeError {
+  string name = 1;
+  string value = 2;
+  string traceback = 3;
+}
+
+message SandboxCodeResult {
+  SandboxCodeContext context = 1;
+  repeated SandboxCodeContext contexts = 2;
+  string stdout = 3;
+  string stderr = 4;
+  repeated SandboxCodeOutputItem results = 5;
+  SandboxCodeError error = 6;
+  int32 execution_count = 7;
+  int64 duration_ms = 8;
 }

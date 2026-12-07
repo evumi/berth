@@ -133,15 +133,17 @@ func TestQuotaCustomDefaultsAndSleepingPreviews(t *testing.T) {
 	path := "/orgs/" + w.orgA
 	w.owner.must(200, "GET", path+"/quota", nil, &q)
 	want := quotaLimits{
-		MaxServices:        8,
-		MaxMemoryMB:        900,
-		MaxCPUMilli:        2500,
-		MaxPreviews:        3,
-		MaxStaticMB:        core.DefaultMaxStaticMB,
-		MaxPublicPorts:     5,
-		MaxSandboxes:       core.DefaultMaxSandboxes,
-		MaxSandboxCPUMilli: core.DefaultMaxSandboxCPUMilli,
-		MaxSandboxMemoryMB: core.DefaultMaxSandboxMemoryMB,
+		MaxServices:         8,
+		MaxMemoryMB:         900,
+		MaxCPUMilli:         2500,
+		MaxPreviews:         3,
+		MaxStaticMB:         core.DefaultMaxStaticMB,
+		MaxPublicPorts:      5,
+		MaxSandboxes:        core.DefaultMaxSandboxes,
+		MaxSandboxCPUMilli:  core.DefaultMaxSandboxCPUMilli,
+		MaxSandboxMemoryMB:  core.DefaultMaxSandboxMemoryMB,
+		MaxPausedSandboxes:  core.DefaultMaxPausedSandboxes,
+		MaxSandboxStorageGB: core.DefaultMaxSandboxStorageGB,
 	}
 	if q.CPUAccounting != "limits" || q.Limits != want || q.Defaults != want || q.Usage.Previews != 1 {
 		t.Fatalf("custom defaults or sleeping preview inconsistent %+v", q)

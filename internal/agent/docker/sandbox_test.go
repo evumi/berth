@@ -98,10 +98,10 @@ func TestSandboxCreateOptionsHardening(t *testing.T) {
 	if hc.NetworkMode != container.NetworkMode("none") {
 		t.Fatalf("network mode = %q", hc.NetworkMode)
 	}
-	if got := hc.Tmpfs["/home/user"]; got != "rw,size=256m,uid=1000,gid=1000,mode=0755,nodev,nosuid" {
+	if got := hc.Tmpfs["/home/user"]; got != "rw,size=256m,uid=1000,gid=1000,mode=0755,nodev,nosuid,exec" {
 		t.Fatalf("/home/user tmpfs = %q", got)
 	}
-	if got := hc.Tmpfs["/tmp"]; got != "rw,size=128m,mode=1777,nodev,nosuid" {
+	if got := hc.Tmpfs["/tmp"]; got != "rw,size=128m,mode=1777,nodev,nosuid,exec" {
 		t.Fatalf("/tmp tmpfs = %q", got)
 	}
 }
@@ -133,11 +133,11 @@ func TestSandboxCreateOptionsAllowlistAndInternet(t *testing.T) {
 	}
 	// Podman's Docker-compat API rejects uid=/gid= on tmpfs; engineSandboxTmpfs rewrites to native "U".
 	(&Runtime{engine: engine.Config{Kind: engine.Podman}}).engineSandboxTmpfs(inet.HostConfig, 256)
-	if got := inet.HostConfig.Tmpfs["/home/user"]; got != "rw,size=256m,mode=0755,U,nodev,nosuid" {
+	if got := inet.HostConfig.Tmpfs["/home/user"]; got != "rw,size=256m,mode=0755,U,nodev,nosuid,exec" {
 		t.Fatalf("podman /home/user tmpfs = %q", got)
 	}
 	(&Runtime{}).engineSandboxTmpfs(inet.HostConfig, 256)
-	if got := inet.HostConfig.Tmpfs["/home/user"]; got != "rw,size=256m,uid=1000,gid=1000,mode=0755,nodev,nosuid" {
+	if got := inet.HostConfig.Tmpfs["/home/user"]; got != "rw,size=256m,uid=1000,gid=1000,mode=0755,nodev,nosuid,exec" {
 		t.Fatalf("docker /home/user tmpfs = %q", got)
 	}
 	if got := inet.HostConfig.Tmpfs["/tmp"]; !strings.Contains(got, "mode=1777") || !strings.Contains(got, "size=128m") {
@@ -689,7 +689,7 @@ func TestExecSandboxFileOpsSecurityHardening(t *testing.T) {
 	// to the existing ancestor and mkdir -p creates the directory cleanly.
 	seNested := &scriptedExec{t: t, steps: []scriptedStep{
 		{stdout: []byte("/home/user/newdir\n"), code: 0}, // readlink -f -- /home/user/newdir (GNU/BusyBox exits 0!)
-		{code: 1},                                        // stat -c %F -- /home/user/newdir (does not exist)
+		{code: 1}, // stat -c %F -- /home/user/newdir (does not exist)
 		{stdout: []byte("/home/user\n"), code: 0},        // readlink -f -- /home/user
 		{stdout: []byte("directory\n"), code: 0},         // stat -c %F -- /home/user
 		{code: 0},                                        // mkdir -p -- /home/user/newdir
@@ -712,8 +712,8 @@ func TestExecSandboxFileOpsSecurityHardening(t *testing.T) {
 	// Regression: when readlink is absent (exit 127), fallback invokes realpath WITHOUT "--"
 	// (BusyBox realpath rejects "--") and still rejects symlink escapes to non-existent targets.
 	seRealpathFallback := &scriptedExec{t: t, steps: []scriptedStep{
-		{code: 127},                                  // readlink missing
-		{stdout: []byte("/etc/missing\n"), code: 0},  // realpath /home/user/esc -> outside sandbox
+		{code: 127}, // readlink missing
+		{stdout: []byte("/etc/missing\n"), code: 0}, // realpath /home/user/esc -> outside sandbox
 	}}
 	if _, err := execSandboxFileOp(ctx, seRealpathFallback, "c1", "read", "/home/user/esc", nil, 0, 0); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("realpath fallback escape err = %v, want ErrInvalid", err)
@@ -771,8 +771,8 @@ func TestExecSandboxListTruncation(t *testing.T) {
 		statOut.WriteString("regular file\t10\t644\t1700000000\t/home/user/b\n")
 	}
 	steps := []scriptedStep{
-		{code: 1},                         // GNU find -printf fails on BusyBox
-		{stdout: bigBB.Bytes(), code: 0},  // BusyBox find exceeds 2 MiB
+		{code: 1},                        // GNU find -printf fails on BusyBox
+		{stdout: bigBB.Bytes(), code: 0}, // BusyBox find exceeds 2 MiB
 	}
 	for i := 0; i < 6; i++ {
 		steps = append(steps, scriptedStep{stdout: statOut.Bytes(), code: 0})
@@ -1644,17 +1644,17 @@ func TestSandboxRedactionExclusionsHardRule5(t *testing.T) {
 	execProxyPass := "exec_proxy_secret_77"
 	execProxyBasic := base64.StdEncoding.EncodeToString([]byte("puser:" + execProxyPass))
 	extraEnv := map[string]string{
-		"PORT":            "sk_live_exec_port_secret",
-		"APP_PORT":        "9090",
-		"PREVIEW_URL":     "https://u:exec_prev@host",
-		"PR_NUMBER":       "ghp_exec_pr",
-		"BERTH":           "exec_berth_secret",
-		"HOME":            "exec_home_secret",
-		"TMPDIR":          "exec_tmp_secret",
-		"NO_PROXY":        "exec_noproxy_secret",
-		"no_proxy":        "exec_noproxy_lower",
-		"HTTP_PROXY":      "http://puser:" + execProxyPass + "@proxy.example:8080",
-		"_BERTH_EXEC_ID":  "internal_exec_tag_keep",
+		"PORT":           "sk_live_exec_port_secret",
+		"APP_PORT":       "9090",
+		"PREVIEW_URL":    "https://u:exec_prev@host",
+		"PR_NUMBER":      "ghp_exec_pr",
+		"BERTH":          "exec_berth_secret",
+		"HOME":           "exec_home_secret",
+		"TMPDIR":         "exec_tmp_secret",
+		"NO_PROXY":       "exec_noproxy_secret",
+		"no_proxy":       "exec_noproxy_lower",
+		"HTTP_PROXY":     "http://puser:" + execProxyPass + "@proxy.example:8080",
+		"_BERTH_EXEC_ID": "internal_exec_tag_keep",
 	}
 	red := r.sandboxRedactor("sbx_red1", ins, extraEnv)
 	sample := strings.Join([]string{

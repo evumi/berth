@@ -13,9 +13,16 @@ import type {
   SandboxFileWriteInput,
   SandboxFileWriteResponse,
   SandboxPlatformSettings,
+  SandboxProcess,
+  SandboxProcessStartInput,
+  SandboxResumeResponse,
   SandboxSnapshot,
   SandboxStats,
   SandboxStatus,
+  SandboxTokenIssueInput,
+  SandboxTokenIssueResponse,
+  SandboxUsageQuery,
+  SandboxUsageResponse,
   CustomSandboxTemplate,
   CustomSandboxTemplateInput,
   CustomSandboxTemplateUpdate,
@@ -1095,6 +1102,39 @@ export const api = {
     request<SandboxSnapshot>(`${o(org)}/sandboxes/${id(sandbox)}/snapshots`, { method: 'POST', body: { name } }),
   deleteSandboxSnapshot: (org: string, snapshot: string) =>
     request<void>(`${o(org)}/sandboxes/snapshots/${id(snapshot)}`, { method: 'DELETE' }),
+  stopSandbox: (org: string, sandbox: string) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/stop`, { method: 'POST', body: {} }),
+  startSandbox: (org: string, sandbox: string) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/start`, { method: 'POST', body: {} }),
+  pauseSandbox: (org: string, sandbox: string, body: { archive_to_s3?: boolean; fallback?: 'stop' } = {}) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/pause`, { method: 'POST', body }),
+  resumeSandbox: (org: string, sandbox: string, body: { fallback?: 'cold_start' } = {}) =>
+    request<SandboxResumeResponse>(`${o(org)}/sandboxes/${id(sandbox)}/resume`, { method: 'POST', body }),
+  forkSandbox: (org: string, sandbox: string, body: { name?: string } = {}) =>
+    request<Sandbox>(`${o(org)}/sandboxes/${id(sandbox)}/fork`, { method: 'POST', body }),
+  issueSandboxToken: (org: string, sandbox: string, body: SandboxTokenIssueInput = {}, signal?: AbortSignal) =>
+    request<SandboxTokenIssueResponse>(`${o(org)}/sandboxes/${id(sandbox)}/tokens`, { method: 'POST', body, signal }),
+  revokeSandboxTokens: (org: string, sandbox: string, body: { jti?: string; all?: boolean } = { all: true }) =>
+    request<{ epoch: number }>(`${o(org)}/sandboxes/${id(sandbox)}/tokens/revoke`, { method: 'POST', body }),
+  sandboxProcesses: (org: string, sandbox: string) =>
+    list<SandboxProcess>(`${o(org)}/sandboxes/${id(sandbox)}/processes`),
+  startSandboxProcess: (org: string, sandbox: string, body: SandboxProcessStartInput) =>
+    request<SandboxProcess>(`${o(org)}/sandboxes/${id(sandbox)}/processes`, { method: 'POST', body }),
+  sandboxProcessLogs: (org: string, sandbox: string, proc: string, tail_bytes = 65536, signal?: AbortSignal) =>
+    request<{ logs: string }>(`${o(org)}/sandboxes/${id(sandbox)}/processes/${id(proc)}/logs`, { query: { tail_bytes }, signal }),
+  killSandboxProcess: (org: string, sandbox: string, proc: string) =>
+    request<void>(`${o(org)}/sandboxes/${id(sandbox)}/processes/${id(proc)}`, { method: 'DELETE' }),
+  sandboxUsage: (org: string, query: SandboxUsageQuery = {}) =>
+    request<SandboxUsageResponse>(`${o(org)}/sandboxes/usage`, { query: query as Record<string, string | undefined> }),
+  sandboxUsageExportUrl: (org: string, format: 'csv' | 'ndjson', query: SandboxUsageQuery = {}) => {
+    const p = new URLSearchParams({ format })
+    if (query.from) p.set('from', query.from)
+    if (query.to) p.set('to', query.to)
+    if (query.project_id) p.set('project_id', query.project_id)
+    if (query.external_user_id) p.set('external_user_id', query.external_user_id)
+    if (query.template) p.set('template', query.template)
+    return `/api/v1${o(org)}/sandboxes/usage/export?${p.toString()}`
+  },
 
   // GitHub App
   githubApp: () => request<GitHubApp>('/github/app'),

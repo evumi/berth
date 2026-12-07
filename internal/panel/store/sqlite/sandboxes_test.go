@@ -106,11 +106,100 @@ func addSandboxCrossTenantCases(t *testing.T, db *DB, a, b *graph, cases map[str
 			}
 		}
 	}
+	cases["SandboxesFiltered"] = func(t *testing.T) {
+		list, err := sb.SandboxesFiltered(ctx, store.SandboxFilter{ProjectID: a.project.ID, Limit: 100})
+		must(t, err)
+		for _, item := range list {
+			if item.ID == sbxA.ID || item.OrgID == a.org.ID {
+				t.Fatalf("B filtered A's sandbox: %+v", item)
+			}
+		}
+	}
+	cases["UpdateSandboxCheckpoint"] = func(t *testing.T) {
+		notFound(t, sb.UpdateSandboxCheckpoint(ctx, sbxA.ID, core.SandboxCheckpointLocal, "ckpt_evil", "", 1024, "x86_64"))
+	}
+	cases["BumpSandboxTokenEpoch"] = func(t *testing.T) {
+		_, err := sb.BumpSandboxTokenEpoch(ctx, sbxA.ID)
+		notFound(t, err)
+	}
+	cases["UpdateSandboxMeteredAt"] = func(t *testing.T) {
+		notFound(t, sb.UpdateSandboxMeteredAt(ctx, sbxA.ID, base.Add(time.Minute)))
+	}
+	cases["RetainedSandboxUsage"] = func(t *testing.T) {
+		paused, storageMB, err := sb.RetainedSandboxUsage(ctx)
+		must(t, err)
+		if paused != 0 || storageMB != 0 {
+			t.Fatalf("B retained usage included A: paused=%d storage=%d", paused, storageMB)
+		}
+	}
+	sliceA := &core.SandboxUsageSlice{
+		SandboxID:         sbxA.ID,
+		ProjectID:         a.project.ID,
+		ExternalUserID:    "usr_a",
+		Template:          "python",
+		NodeID:            "nod_a",
+		State:             core.SandboxRunning,
+		StorageMode:       core.SandboxStorageTmpfs,
+		CPUMilli:          1000,
+		MemoryMB:          512,
+		DiskMB:            256,
+		WindowStart:       base,
+		DurationSeconds:   60,
+		VCPUSeconds:       60,
+		CPUCoreSeconds:    12,
+		MemoryGiBSeconds:  30,
+		StorageGiBSeconds: 15,
+		ExecCount:         3,
+	}
+	inserted, err := sa.InsertSandboxUsageSlice(ctx, sliceA)
+	must(t, err)
+	if !inserted {
+		t.Fatal("expected first slice insert to succeed")
+	}
+	cases["InsertSandboxUsageSlice"] = func(t *testing.T) {
+		own := *sliceA
+		own.OrgID = a.org.ID
+		own.SandboxID = "sbx_b_own"
+		ok, err := sb.InsertSandboxUsageSlice(ctx, &own)
+		must(t, err)
+		if !ok {
+			t.Fatal("expected B slice insert to succeed")
+		}
+		// A must not see B's slice.
+		slicesA, err := sa.ListSandboxUsageSlices(ctx, store.SandboxUsageQuery{})
+		must(t, err)
+		for _, sl := range slicesA {
+			if sl.SandboxID == "sbx_b_own" || sl.OrgID != a.org.ID {
+				t.Fatalf("A saw B's usage slice: %+v", sl)
+			}
+		}
+	}
+	cases["QuerySandboxUsage"] = func(t *testing.T) {
+		buckets, err := sb.QuerySandboxUsage(ctx, store.SandboxUsageQuery{Granularity: "day", GroupBy: "sandbox"})
+		must(t, err)
+		for _, bkt := range buckets {
+			if bkt.SandboxID == sbxA.ID {
+				t.Fatalf("B queried A's sandbox usage: %+v", bkt)
+			}
+		}
+	}
+	cases["ListSandboxUsageSlices"] = func(t *testing.T) {
+		list, err := sb.ListSandboxUsageSlices(ctx, store.SandboxUsageQuery{})
+		must(t, err)
+		for _, sl := range list {
+			if sl.SandboxID == sbxA.ID || sl.OrgID == a.org.ID {
+				t.Fatalf("B listed A's usage slice: %+v", sl)
+			}
+		}
+	}
 	cases["UpdateSandboxRunning"] = func(t *testing.T) {
 		notFound(t, sb.UpdateSandboxRunning(ctx, sbxA.ID, "nod_evil", "ctr_evil", base.Add(time.Hour)))
 	}
 	cases["UpdateSandboxState"] = func(t *testing.T) {
 		notFound(t, sb.UpdateSandboxState(ctx, sbxA.ID, core.SandboxStopped, "ctr_evil", "hijack", base.Add(time.Minute)))
+	}
+	cases["SetSandboxHardExpiresAt"] = func(t *testing.T) {
+		notFound(t, sb.SetSandboxHardExpiresAt(ctx, sbxA.ID, base.Add(48*time.Hour)))
 	}
 	cases["TouchSandbox"] = func(t *testing.T) {
 		_, err := sb.TouchSandbox(ctx, sbxA.ID, base.Add(time.Minute), base.Add(10*time.Minute), 600)
@@ -652,6 +741,31 @@ func TestSandboxSystemQueries(t *testing.T) {
 		t.Fatalf("ExpiredSandboxes limit=1 = %+v", expLim)
 	}
 
+	// An unresolved resuming sandbox with a past pre-pause expires_at must be excluded from
+	// ExpiredSandboxes (reaper must not destroy its retained checkpoint before reconciliation)
+	// while still appearing in ActiveSandboxesByNode for Hello reconciliation.
+	resumingPast := &core.Sandbox{
+		Image:         "alpine:3.21",
+		Status:        core.SandboxResuming,
+		NodeID:        "nod_3",
+		CreatedAt:     nowT.Add(-time.Hour),
+		ExpiresAt:     nowT.Add(-15 * time.Minute),
+		HardExpiresAt: nowT.Add(-5 * time.Minute),
+	}
+	must(t, sa.CreateSandbox(ctx, resumingPast))
+	expAfterResuming, err := sys.ExpiredSandboxes(ctx, nowT, 10)
+	must(t, err)
+	for _, ref := range expAfterResuming {
+		if ref.ID == resumingPast.ID {
+			t.Fatalf("ExpiredSandboxes must exclude resuming sandbox %s", resumingPast.ID)
+		}
+	}
+	onNode3, err := sys.ActiveSandboxesByNode(ctx, "nod_3")
+	must(t, err)
+	if len(onNode3) != 1 || onNode3[0].ID != resumingPast.ID {
+		t.Fatalf("ActiveSandboxesByNode(nod_3) = %+v, want resuming sandbox %s", onNode3, resumingPast.ID)
+	}
+
 	// ActiveSandboxesByNode.
 	onNode1, err := sys.ActiveSandboxesByNode(ctx, "nod_1")
 	must(t, err)
@@ -845,5 +959,127 @@ func TestSandboxCreateRejectsDeletingProjectAndEnforcesTemplateCap(t *testing.T)
 	must(t, err)
 	if len(list) != core.MaxCustomSandboxTemplatesPerOrg {
 		t.Fatalf("persisted template count = %d, want %d", len(list), core.MaxCustomSandboxTemplatesPerOrg)
+	}
+}
+
+func TestSandboxPlatformPersistenceAndUsageLedger(t *testing.T) {
+	ctx := context.Background()
+	db := openTest(t)
+	g := buildGraph(t, db, "ledger", 1)
+	os := db.Org(g.org.ID)
+	sys := db.System()
+
+	base := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	sbx := &core.Sandbox{
+		ProjectID:               g.project.ID,
+		Name:                    "persistent-box",
+		Template:                "python",
+		Image:                   "python:3.13-slim",
+		NodeID:                  "nod_1",
+		Status:                  core.SandboxRunning,
+		CPUMilli:                2000,
+		MemoryMB:                1024,
+		DiskMB:                  2048,
+		StorageMode:             core.SandboxStorageVolume,
+		WorkspaceMode:           core.SandboxWorkspaceReadOnly,
+		LifecycleMode:           core.SandboxLifecyclePersistent,
+		IdleAction:              core.SandboxIdlePause,
+		VolumeName:              "berth-sbx-vol-1",
+		ExternalUserID:          "enduser_42",
+		EgressSecretsCiphertext: []byte("es-cipher"),
+		EgressSecretsNonce:      []byte("es-nonce"),
+		EgressSecretsMeta:       []core.SandboxEgressSecretMeta{{Name: "openai", TargetBaseURL: "https://api.openai.com", HeaderName: "Authorization", HeaderPrefix: "Bearer ", Last4: "9876"}},
+		CreatedAt:               base,
+		LastActivityAt:          base,
+	}
+	must(t, os.CreateSandbox(ctx, sbx))
+
+	got, err := os.Sandbox(ctx, sbx.ID)
+	must(t, err)
+	if got.StorageMode != core.SandboxStorageVolume || got.WorkspaceMode != core.SandboxWorkspaceReadOnly || got.LifecycleMode != core.SandboxLifecyclePersistent || got.IdleAction != core.SandboxIdlePause {
+		t.Fatalf("unexpected persistence fields: %+v", got)
+	}
+	if got.TokenEpoch != 1 || got.ExternalUserID != "enduser_42" || len(got.EgressSecretsMeta) != 1 {
+		t.Fatalf("unexpected token/user/secret fields: %+v", got)
+	}
+
+	// Token epoch bump.
+	ep, err := os.BumpSandboxTokenEpoch(ctx, sbx.ID)
+	must(t, err)
+	if ep != 2 {
+		t.Fatalf("BumpSandboxTokenEpoch = %d, want 2", ep)
+	}
+
+	// Checkpoint + paused quota accounting.
+	must(t, os.UpdateSandboxCheckpoint(ctx, sbx.ID, core.SandboxCheckpointLocal, "ckpt_1", "", 512<<20, "linux/amd64:avx2"))
+	must(t, os.UpdateSandboxState(ctx, sbx.ID, core.SandboxPaused, "", "", base.Add(time.Hour)))
+	paused, storageMB, err := os.RetainedSandboxUsage(ctx)
+	must(t, err)
+	if paused != 1 || storageMB != 2048+512 {
+		t.Fatalf("RetainedSandboxUsage = (%d, %d), want (1, %d)", paused, storageMB, 2048+512)
+	}
+
+	// PruneOldSandboxes must NEVER delete paused or volume-backed stopped sandboxes.
+	pruned, err := sys.PruneOldSandboxes(ctx, base.Add(30*24*time.Hour))
+	must(t, err)
+	if pruned != 0 {
+		t.Fatalf("PruneOldSandboxes pruned %d retained sandboxes, want 0", pruned)
+	}
+
+	// Insert immutable usage slices (idempotent on duplicate).
+	sl := &core.SandboxUsageSlice{
+		SandboxID:         sbx.ID,
+		ProjectID:         g.project.ID,
+		ExternalUserID:    "enduser_42",
+		Template:          "python",
+		NodeID:            "nod_1",
+		State:             core.SandboxRunning,
+		StorageMode:       core.SandboxStorageVolume,
+		CPUMilli:          2000,
+		MemoryMB:          1024,
+		DiskMB:            2048,
+		WindowStart:       base,
+		DurationSeconds:   60,
+		VCPUSeconds:       120,
+		CPUCoreSeconds:    45,
+		MemoryGiBSeconds:  60,
+		StorageGiBSeconds: 120,
+		ExecCount:         5,
+	}
+	ok1, err := os.InsertSandboxUsageSlice(ctx, sl)
+	must(t, err)
+	ok2, err := os.InsertSandboxUsageSlice(ctx, sl)
+	must(t, err)
+	if !ok1 || ok2 {
+		t.Fatalf("idempotency failed: ok1=%v ok2=%v", ok1, ok2)
+	}
+
+	// Delete the sandbox row completely and verify usage ledger survives intact!
+	must(t, os.DeleteSandbox(ctx, sbx.ID))
+	dayBuckets, err := os.QuerySandboxUsage(ctx, store.SandboxUsageQuery{
+		From: base.Add(-time.Hour), To: base.Add(time.Hour), Granularity: "day", GroupBy: "external_user",
+	})
+	must(t, err)
+	if len(dayBuckets) != 1 || dayBuckets[0].ExternalUserID != "enduser_42" || dayBuckets[0].ActiveSeconds != 60 || dayBuckets[0].ExecCount != 5 {
+		t.Fatalf("daily usage ledger after sandbox delete = %+v", dayBuckets)
+	}
+	hourBuckets, err := os.QuerySandboxUsage(ctx, store.SandboxUsageQuery{
+		From: base.Add(-time.Hour), To: base.Add(time.Hour), Granularity: "hour", GroupBy: "sandbox",
+	})
+	must(t, err)
+	if len(hourBuckets) != 1 || hourBuckets[0].SandboxID != sbx.ID || hourBuckets[0].Bucket != "2026-06-15T10:00:00Z" {
+		t.Fatalf("hourly usage ledger = %+v", hourBuckets)
+	}
+
+	// Pruning old raw slices preserves sandbox_usage_daily permanently.
+	prunedSlices, err := sys.PruneOldSandboxUsageSlices(ctx, base.Add(time.Hour))
+	must(t, err)
+	if prunedSlices != 1 {
+		t.Fatalf("PruneOldSandboxUsageSlices = %d, want 1", prunedSlices)
+	}
+	dayAfterPrune, err := os.QuerySandboxUsage(ctx, store.SandboxUsageQuery{Granularity: "day", GroupBy: "external_user"})
+	must(t, err)
+	if len(dayAfterPrune) != 1 || dayAfterPrune[0].ActiveSeconds != 60 {
+		t.Fatalf("daily usage lost after raw slice prune: %+v", dayAfterPrune)
 	}
 }

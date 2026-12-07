@@ -37,6 +37,7 @@ func TestAllowedAndRefusedScopes(t *testing.T) {
 		oauth.ScopeServicesRead, oauth.ScopeServicesWrite, oauth.ScopeDeploy,
 		oauth.ScopeLogsRead, oauth.ScopeVariablesRead, oauth.ScopeVariablesWrite,
 		oauth.ScopeCapabilitiesRead, oauth.ScopeCapabilitiesWrite, oauth.ScopePreviewsAccess,
+		oauth.ScopeSandboxesRead, oauth.ScopeSandboxesWrite,
 	}
 	for _, sc := range allowed {
 		if !AllowedScope(sc) {

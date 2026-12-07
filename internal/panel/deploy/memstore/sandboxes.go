@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/store"
 )
 
 func cloneSandbox(sb *core.Sandbox) *core.Sandbox {
@@ -24,6 +25,15 @@ func cloneSandbox(sb *core.Sandbox) *core.Sandbox {
 	}
 	if sb.EnvMeta != nil {
 		c.EnvMeta = slices.Clone(sb.EnvMeta)
+	}
+	if len(sb.EgressSecretsCiphertext) > 0 {
+		c.EgressSecretsCiphertext = append([]byte(nil), sb.EgressSecretsCiphertext...)
+	}
+	if len(sb.EgressSecretsNonce) > 0 {
+		c.EgressSecretsNonce = append([]byte(nil), sb.EgressSecretsNonce...)
+	}
+	if sb.EgressSecretsMeta != nil {
+		c.EgressSecretsMeta = slices.Clone(sb.EgressSecretsMeta)
 	}
 	if sb.EgressAllowlist != nil {
 		c.EgressAllowlist = slices.Clone(sb.EgressAllowlist)
@@ -78,6 +88,24 @@ func (o *orgStore) CreateSandbox(ctx context.Context, sb *core.Sandbox) error {
 	if c.EnvMeta == nil {
 		c.EnvMeta = []core.SandboxEnvMeta{}
 	}
+	if c.StorageMode == "" {
+		c.StorageMode = core.SandboxStorageTmpfs
+	}
+	if c.WorkspaceMode == "" {
+		c.WorkspaceMode = core.SandboxWorkspaceWrite
+	}
+	if c.LifecycleMode == "" {
+		c.LifecycleMode = core.SandboxLifecycleEphemeral
+	}
+	if c.IdleAction == "" {
+		c.IdleAction = core.SandboxIdleKill
+	}
+	if c.TokenEpoch <= 0 {
+		c.TokenEpoch = 1
+	}
+	if c.CheckpointState == "" {
+		c.CheckpointState = core.SandboxCheckpointNone
+	}
 	o.s.sandboxes[c.ID] = c
 	return nil
 }
@@ -92,16 +120,26 @@ func (o *orgStore) Sandbox(ctx context.Context, id string) (*core.Sandbox, error
 }
 
 func (o *orgStore) Sandboxes(ctx context.Context, status, nodeID string, limit int) ([]core.Sandbox, error) {
+	return o.SandboxesFiltered(ctx, store.SandboxFilter{Status: status, NodeID: nodeID, Limit: limit})
+}
+
+func (o *orgStore) SandboxesFiltered(ctx context.Context, f store.SandboxFilter) ([]core.Sandbox, error) {
 	defer o.lock()()
 	out := make([]core.Sandbox, 0)
 	for _, sb := range o.s.sandboxes {
 		if sb.OrgID != o.org {
 			continue
 		}
-		if status != "" && string(sb.Status) != status {
+		if f.Status != "" && string(sb.Status) != f.Status {
 			continue
 		}
-		if nodeID != "" && sb.NodeID != nodeID {
+		if f.NodeID != "" && sb.NodeID != f.NodeID {
+			continue
+		}
+		if f.ProjectID != "" && sb.ProjectID != f.ProjectID {
+			continue
+		}
+		if f.ExternalUserID != "" && sb.ExternalUserID != f.ExternalUserID {
 			continue
 		}
 		out = append(out, *cloneSandbox(sb))
@@ -112,8 +150,8 @@ func (o *orgStore) Sandboxes(ctx context.Context, status, nodeID string, limit i
 		}
 		return out[i].ID > out[j].ID
 	})
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if f.Limit > 0 && len(out) > f.Limit {
+		out = out[:f.Limit]
 	}
 	return out, nil
 }
@@ -153,6 +191,16 @@ func (o *orgStore) UpdateSandboxState(ctx context.Context, id string, status cor
 	if !stoppedAt.IsZero() {
 		sb.StoppedAt = stoppedAt
 	}
+	return nil
+}
+
+func (o *orgStore) SetSandboxHardExpiresAt(ctx context.Context, id string, hardExpiresAt time.Time) error {
+	defer o.lock()()
+	sb, ok := o.s.sandboxes[id]
+	if !ok || sb.OrgID != o.org {
+		return notFound("sandbox", id)
+	}
+	sb.HardExpiresAt = hardExpiresAt
 	return nil
 }
 
@@ -217,7 +265,235 @@ func (o *orgStore) ClearSandboxSecrets(ctx context.Context, id string) error {
 	}
 	sb.EnvCiphertext = nil
 	sb.EnvNonce = nil
+	sb.EgressSecretsCiphertext = nil
+	sb.EgressSecretsNonce = nil
 	return nil
+}
+
+func (o *orgStore) UpdateSandboxCheckpoint(ctx context.Context, id string, state core.SandboxCheckpointState, checkpointID, checkpointKey string, sizeBytes int64, cpuSig string) error {
+	defer o.lock()()
+	sb, ok := o.s.sandboxes[id]
+	if !ok || sb.OrgID != o.org {
+		return notFound("sandbox", id)
+	}
+	if state == "" {
+		state = core.SandboxCheckpointNone
+	}
+	sb.CheckpointState = state
+	sb.CheckpointID = checkpointID
+	sb.CheckpointKey = checkpointKey
+	sb.CheckpointSizeBytes = sizeBytes
+	sb.CheckpointCPUSig = cpuSig
+	return nil
+}
+
+func (o *orgStore) BumpSandboxTokenEpoch(ctx context.Context, id string) (int, error) {
+	defer o.lock()()
+	sb, ok := o.s.sandboxes[id]
+	if !ok || sb.OrgID != o.org {
+		return 0, notFound("sandbox", id)
+	}
+	if sb.TokenEpoch <= 0 {
+		sb.TokenEpoch = 1
+	}
+	sb.TokenEpoch++
+	return sb.TokenEpoch, nil
+}
+
+func (o *orgStore) UpdateSandboxMeteredAt(ctx context.Context, id string, at time.Time) error {
+	defer o.lock()()
+	sb, ok := o.s.sandboxes[id]
+	if !ok || sb.OrgID != o.org {
+		return notFound("sandbox", id)
+	}
+	if at.After(sb.LastMeteredAt) {
+		sb.LastMeteredAt = at.UTC()
+	}
+	return nil
+}
+
+func (o *orgStore) RetainedSandboxUsage(ctx context.Context) (pausedCount int, storageMB int64, err error) {
+	defer o.lock()()
+	var ckptBytes int64
+	for _, sb := range o.s.sandboxes {
+		if sb.OrgID != o.org {
+			continue
+		}
+		if sb.Status == core.SandboxPaused || sb.Status == core.SandboxPausing {
+			pausedCount++
+		}
+		if sb.Status != core.SandboxExpired && sb.Status != core.SandboxFailed {
+			if sb.StorageMode == core.SandboxStorageVolume {
+				storageMB += int64(sb.DiskMB)
+			}
+			if sb.CheckpointState != "" && sb.CheckpointState != core.SandboxCheckpointNone {
+				ckptBytes += sb.CheckpointSizeBytes
+			}
+		}
+	}
+	storageMB += (ckptBytes + (1 << 20) - 1) >> 20
+	return pausedCount, storageMB, nil
+}
+
+func (o *orgStore) InsertSandboxUsageSlice(ctx context.Context, slice *core.SandboxUsageSlice) (bool, error) {
+	defer o.lock()()
+	if slice == nil || slice.SandboxID == "" || slice.WindowStart.IsZero() {
+		return false, core.ErrInvalid
+	}
+	if o.s.sandboxUsageSlices == nil {
+		o.s.sandboxUsageSlices = map[string]*core.SandboxUsageSlice{}
+	}
+	win := slice.WindowStart.UTC().Truncate(time.Second)
+	k := fmt.Sprintf("%s|%d", slice.SandboxID, win.UnixNano())
+	if _, exists := o.s.sandboxUsageSlices[k]; exists {
+		return false, nil
+	}
+	cp := *slice
+	cp.OrgID = o.org
+	cp.WindowStart = win
+	if cp.StorageMode == "" {
+		cp.StorageMode = core.SandboxStorageTmpfs
+	}
+	o.s.sandboxUsageSlices[k] = &cp
+	return true, nil
+}
+
+func (o *orgStore) QuerySandboxUsage(ctx context.Context, q store.SandboxUsageQuery) ([]core.SandboxUsageBucket, error) {
+	defer o.lock()()
+	gran := q.Granularity
+	if gran == "" {
+		gran = "day"
+	}
+	groupBy := q.GroupBy
+	if groupBy == "" {
+		groupBy = "org"
+	}
+	agg := map[string]*core.SandboxUsageBucket{}
+	for _, sl := range o.s.sandboxUsageSlices {
+		if sl.OrgID != o.org {
+			continue
+		}
+		if !q.From.IsZero() && sl.WindowStart.Before(q.From.UTC()) {
+			continue
+		}
+		if !q.To.IsZero() && sl.WindowStart.After(q.To.UTC()) {
+			continue
+		}
+		if q.ProjectID != "" && sl.ProjectID != q.ProjectID {
+			continue
+		}
+		if q.ExternalUserID != "" && sl.ExternalUserID != q.ExternalUserID {
+			continue
+		}
+		if q.Template != "" && sl.Template != q.Template {
+			continue
+		}
+		var bkt string
+		switch gran {
+		case "hour":
+			bkt = sl.WindowStart.UTC().Truncate(time.Hour).Format("2006-01-02T15:00:00Z")
+		case "day":
+			bkt = sl.WindowStart.UTC().Format("2006-01-02")
+		default:
+			return nil, core.ErrInvalid
+		}
+		var dim string
+		switch groupBy {
+		case "org":
+		case "project":
+			dim = sl.ProjectID
+		case "external_user":
+			dim = sl.ExternalUserID
+		case "template":
+			dim = sl.Template
+		case "sandbox":
+			dim = sl.SandboxID
+		default:
+			return nil, core.ErrInvalid
+		}
+		key := bkt + "|" + dim
+		row := agg[key]
+		if row == nil {
+			row = &core.SandboxUsageBucket{Bucket: bkt}
+			switch groupBy {
+			case "project":
+				row.ProjectID = dim
+			case "external_user":
+				row.ExternalUserID = dim
+			case "template":
+				row.Template = dim
+			case "sandbox":
+				row.SandboxID = dim
+			}
+			agg[key] = row
+		}
+		switch sl.State {
+		case core.SandboxPaused, core.SandboxPausing:
+			row.PausedSeconds += sl.DurationSeconds
+		case core.SandboxStopped:
+			row.StoppedSeconds += sl.DurationSeconds
+		default:
+			row.ActiveSeconds += sl.DurationSeconds
+		}
+		row.VCPUSeconds += sl.VCPUSeconds
+		row.CPUCoreSeconds += sl.CPUCoreSeconds
+		row.MemoryGiBSeconds += sl.MemoryGiBSeconds
+		row.StorageGiBHours += sl.StorageGiBSeconds / 3600.0
+		row.NetRxBytes += sl.NetRxBytes
+		row.NetTxBytes += sl.NetTxBytes
+		row.DataRxBytes += sl.DataRxBytes
+		row.DataTxBytes += sl.DataTxBytes
+		row.ExecCount += sl.ExecCount
+	}
+	keys := make([]string, 0, len(agg))
+	for k := range agg {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]core.SandboxUsageBucket, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, *agg[k])
+	}
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
+}
+
+func (o *orgStore) ListSandboxUsageSlices(ctx context.Context, q store.SandboxUsageQuery) ([]core.SandboxUsageSlice, error) {
+	defer o.lock()()
+	out := []core.SandboxUsageSlice{}
+	for _, sl := range o.s.sandboxUsageSlices {
+		if sl.OrgID != o.org {
+			continue
+		}
+		if !q.From.IsZero() && sl.WindowStart.Before(q.From.UTC()) {
+			continue
+		}
+		if !q.To.IsZero() && sl.WindowStart.After(q.To.UTC()) {
+			continue
+		}
+		if q.ProjectID != "" && sl.ProjectID != q.ProjectID {
+			continue
+		}
+		if q.ExternalUserID != "" && sl.ExternalUserID != q.ExternalUserID {
+			continue
+		}
+		if q.Template != "" && sl.Template != q.Template {
+			continue
+		}
+		out = append(out, *sl)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].WindowStart.Equal(out[j].WindowStart) {
+			return out[i].WindowStart.Before(out[j].WindowStart)
+		}
+		return out[i].SandboxID < out[j].SandboxID
+	})
+	if q.Limit > 0 && len(out) > q.Limit {
+		out = out[:q.Limit]
+	}
+	return out, nil
 }
 
 func (o *orgStore) DeleteSandbox(ctx context.Context, id string) error {
@@ -420,7 +696,7 @@ func (y *system) ExpiredSandboxes(ctx context.Context, now time.Time, limit int)
 		}
 		if (!sb.ExpiresAt.IsZero() && !sb.ExpiresAt.After(now)) || (!sb.HardExpiresAt.IsZero() && !sb.HardExpiresAt.After(now)) {
 			out = append(out, core.SandboxRef{
-				ID: sb.ID, OrgID: sb.OrgID, NodeID: sb.NodeID, ContainerID: sb.ContainerID, Status: sb.Status, CreatedAt: sb.CreatedAt,
+				ID: sb.ID, OrgID: sb.OrgID, NodeID: sb.NodeID, ContainerID: sb.ContainerID, Status: sb.Status, StorageMode: sb.StorageMode, CreatedAt: sb.CreatedAt,
 			})
 		}
 	}
@@ -439,7 +715,23 @@ func (y *system) ActiveSandboxesByNode(ctx context.Context, nodeID string) ([]co
 	for _, sb := range s.sandboxes {
 		if sb.NodeID == nodeID && sb.IsActive() {
 			out = append(out, core.SandboxRef{
-				ID: sb.ID, OrgID: sb.OrgID, NodeID: sb.NodeID, ContainerID: sb.ContainerID, Status: sb.Status, CreatedAt: sb.CreatedAt,
+				ID: sb.ID, OrgID: sb.OrgID, NodeID: sb.NodeID, ContainerID: sb.ContainerID, Status: sb.Status, StorageMode: sb.StorageMode, CreatedAt: sb.CreatedAt,
+			})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (y *system) PausedSandboxesByNode(ctx context.Context, nodeID string) ([]core.SandboxRef, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.SandboxRef
+	for _, sb := range s.sandboxes {
+		if sb.NodeID == nodeID && (sb.Status == core.SandboxPaused || sb.Status == core.SandboxPausing) {
+			out = append(out, core.SandboxRef{
+				ID: sb.ID, OrgID: sb.OrgID, NodeID: sb.NodeID, ContainerID: sb.ContainerID, Status: sb.Status, StorageMode: sb.StorageMode, CreatedAt: sb.CreatedAt,
 			})
 		}
 	}
@@ -475,13 +767,28 @@ func (y *system) AllActiveSandboxPreviewRoutes(ctx context.Context) ([]core.Sand
 	return out, nil
 }
 
+func (y *system) MeterableSandboxes(ctx context.Context) ([]core.Sandbox, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []core.Sandbox
+	for _, sb := range s.sandboxes {
+		if sb.Status == core.SandboxRunning || sb.Status == core.SandboxPaused || sb.Status == core.SandboxPausing ||
+			(sb.Status == core.SandboxStopped && sb.StorageMode == core.SandboxStorageVolume) {
+			out = append(out, *cloneSandbox(sb))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
 func (y *system) PruneOldSandboxes(ctx context.Context, before time.Time) (int64, error) {
 	s := y.st()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int64
 	for id, sb := range s.sandboxes {
-		if sb.IsActive() {
+		if sb.IsActive() || sb.IsRetainedStorage() {
 			continue
 		}
 		ref := sb.StoppedAt
@@ -494,4 +801,71 @@ func (y *system) PruneOldSandboxes(ctx context.Context, before time.Time) (int64
 		}
 	}
 	return n, nil
+}
+
+func (y *system) PruneOldSandboxUsageSlices(ctx context.Context, before time.Time) (int64, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for k, sl := range s.sandboxUsageSlices {
+		if sl.WindowStart.Before(before) {
+			delete(s.sandboxUsageSlices, k)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (y *system) RecordRevokedSandboxJTI(ctx context.Context, jti, orgID, sandboxID string, expiresAt time.Time) error {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sandboxRevokedJTIs == nil {
+		s.sandboxRevokedJTIs = map[string]time.Time{}
+	}
+	if cur, ok := s.sandboxRevokedJTIs[jti]; !ok || expiresAt.After(cur) {
+		s.sandboxRevokedJTIs[jti] = expiresAt.UTC()
+	}
+	return nil
+}
+
+func (y *system) ListActiveRevokedSandboxJTIs(ctx context.Context, now time.Time) (map[string]int64, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]int64{}
+	for jti, exp := range s.sandboxRevokedJTIs {
+		if exp.After(now) {
+			out[jti] = exp.Unix()
+		}
+	}
+	return out, nil
+}
+
+func (y *system) PruneExpiredSandboxJTIs(ctx context.Context, now time.Time) (int64, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var n int64
+	for jti, exp := range s.sandboxRevokedJTIs {
+		if !exp.After(now) {
+			delete(s.sandboxRevokedJTIs, jti)
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (y *system) ListSandboxTokenEpochs(ctx context.Context) (map[string]int, error) {
+	s := y.st()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]int{}
+	for _, sb := range s.sandboxes {
+		if sb.TokenEpoch > 1 {
+			out[sb.ID] = sb.TokenEpoch
+		}
+	}
+	return out, nil
 }

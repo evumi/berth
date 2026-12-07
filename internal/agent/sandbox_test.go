@@ -1810,3 +1810,38 @@ func TestCreateSandboxDispatchRedactsNonPublicEnvSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestSandboxWatchdogExemptsPausedAcrossSeedAndSync(t *testing.T) {
+	rt := newFakeSandboxRuntime()
+	mgr := newSandboxManager(slog.New(slog.DiscardHandler), rt, nil, nil, nil, netguard.Policy{}, nil)
+	defer mgr.Close()
+
+	past := time.Now().Add(-time.Hour).Unix()
+	pausedList := []*agentpb.RunningSandbox{
+		{
+			SandboxId:    "sbx_paused1",
+			OrgId:        "org_a",
+			ContainerId:  "cid_paused1",
+			State:        "paused",
+			DeadlineUnix: past,
+		},
+	}
+
+	// Both startup seeding and Hello sync must skip paused sandboxes so the watchdog never
+	// reaps retained checkpoint containers across reconnects or restarts (Codex #7).
+	mgr.seedDeadlines(pausedList)
+	if got := mgr.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount after seedDeadlines(paused) = %d, want 0", got)
+	}
+	mgr.syncDeadlines(pausedList, time.Now())
+	if got := mgr.ActiveCount(); got != 0 {
+		t.Fatalf("ActiveCount after syncDeadlines(paused) = %d, want 0", got)
+	}
+	mgr.reapExpired(context.Background())
+	rt.mu.Lock()
+	reaped := append([]string(nil), rt.expiredReaped...)
+	rt.mu.Unlock()
+	if len(reaped) != 0 {
+		t.Fatalf("paused sandbox was reaped by watchdog: %v", reaped)
+	}
+}

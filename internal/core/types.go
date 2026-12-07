@@ -46,9 +46,11 @@ type Org struct {
 	MaxPreviews        int `json:"max_previews"`
 	MaxStaticMB        int `json:"max_static_mb"`
 	MaxPublicPorts     int `json:"max_public_ports"`
-	MaxSandboxes       int `json:"max_sandboxes"`
-	MaxSandboxCPUMilli int `json:"max_sandbox_cpu_milli"`
-	MaxSandboxMemoryMB int `json:"max_sandbox_memory_mb"`
+	MaxSandboxes        int `json:"max_sandboxes"`
+	MaxSandboxCPUMilli  int `json:"max_sandbox_cpu_milli"`
+	MaxSandboxMemoryMB  int `json:"max_sandbox_memory_mb"`
+	MaxPausedSandboxes  int `json:"max_paused_sandboxes"`
+	MaxSandboxStorageGB int `json:"max_sandbox_storage_gb"`
 	// TerminalForMembers lets members (not only owners) open terminals into containers.
 	TerminalForMembers bool `json:"terminal_for_members"`
 }

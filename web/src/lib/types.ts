@@ -3553,10 +3553,118 @@ export interface PlatformPublicPortsSettings {
 
 // ---------- Isolated Sandboxes ----------
 
-export type SandboxStatus = 'creating' | 'running' | 'stopping' | 'stopped' | 'expired' | 'failed'
+export type SandboxStatus =
+  | 'creating'
+  | 'running'
+  | 'stopping'
+  | 'stopped'
+  | 'starting'
+  | 'pausing'
+  | 'paused'
+  | 'resuming'
+  | 'expired'
+  | 'failed'
 export type SandboxNetworkMode = 'isolated' | 'internet' | 'allowlist'
 export type SandboxRuntimeMode = 'runsc' | 'standard'
 export type SandboxRootfsMode = 'readonly' | 'writable'
+export type SandboxStorageMode = 'tmpfs' | 'volume'
+export type SandboxWorkspaceMode = 'workspace-write' | 'read-only'
+export type SandboxLifecycleMode = 'ephemeral' | 'persistent'
+export type SandboxIdleAction = 'kill' | 'stop' | 'pause'
+
+export interface SandboxEgressSecretInput {
+  name: string
+  target_base_url: string
+  header_name: string
+  header_prefix?: string
+  secret_value: string
+  env_base_url?: string
+  env_placeholder?: string
+}
+
+export interface SandboxEgressSecretMeta {
+  name: string
+  target_base_url: string
+  header_name: string
+  header_prefix?: string
+  env_base_url?: string
+  env_placeholder?: string
+  last4: string
+}
+
+export interface SandboxTokenIssueInput {
+  capabilities?: string[]
+  ttl_seconds?: number
+  external_user_id?: string
+}
+
+export interface SandboxTokenIssueResponse {
+  token: string
+  jti: string
+  expires_at: string
+  capabilities: string[]
+  epoch: number
+  data_url?: string
+  fallback_url: string
+}
+
+export interface SandboxResumeResponse {
+  sandbox: Sandbox
+  restored_mode: 'memory' | 'cold_start' | string
+}
+
+export interface SandboxProcess {
+  id: string
+  tag?: string
+  cmd_summary: string
+  status: string
+  exit_code: number
+  started_at: string
+  exited_at?: string
+}
+
+export interface SandboxProcessStartInput {
+  cmd?: string
+  argv?: string[]
+  cwd?: string
+  tag?: string
+}
+
+export interface SandboxUsageQuery {
+  granularity?: 'hour' | 'day'
+  group_by?: 'org' | 'project' | 'external_user' | 'template' | 'sandbox'
+  from?: string
+  to?: string
+  project_id?: string
+  external_user_id?: string
+  template?: string
+}
+
+export interface SandboxUsageBucket {
+  bucket?: string
+  project_id?: string
+  external_user_id?: string
+  template?: string
+  sandbox_id?: string
+  active_seconds: number
+  paused_seconds: number
+  stopped_seconds: number
+  vcpu_seconds: number
+  cpu_core_seconds: number
+  memory_gib_seconds: number
+  storage_gib_hours: number
+  net_rx_bytes: number
+  net_tx_bytes: number
+  data_rx_bytes: number
+  data_tx_bytes: number
+  exec_count: number
+}
+
+export interface SandboxUsageResponse {
+  granularity: string
+  group_by: string
+  items: SandboxUsageBucket[]
+}
 
 export interface SandboxEnvMeta {
   key: string
@@ -3618,15 +3726,27 @@ export interface Sandbox {
   egress_allowlist?: string[]
   runtime_mode: SandboxRuntimeMode
   rootfs_mode: SandboxRootfsMode
+  storage_mode?: SandboxStorageMode
+  workspace_mode?: SandboxWorkspaceMode
+  lifecycle_mode?: SandboxLifecycleMode
+  idle_action?: SandboxIdleAction
+  volume_name?: string
+  external_user_id?: string
+  token_epoch?: number
+  checkpoint_state?: string
+  checkpoint_id?: string
+  checkpoint_size_bytes?: number
   env: SandboxEnvMeta[]
+  egress_secrets?: SandboxEgressSecretMeta[]
   preview_ports?: SandboxPreviewPort[]
   from_snapshot_id?: string
   idle_timeout_seconds: number
   last_activity_at: string
   expires_at: string
-  hard_expires_at: string
+  hard_expires_at?: string
   error?: string
   usage?: SandboxLiveUsage
+  data_url?: string
   created_at: string
   stopped_at?: string
 }
@@ -3720,7 +3840,13 @@ export interface SandboxCreateInput {
   egress_allowlist?: string[]
   runtime_mode?: SandboxRuntimeMode
   rootfs_mode?: SandboxRootfsMode
+  storage_mode?: SandboxStorageMode
+  workspace_mode?: SandboxWorkspaceMode
+  lifecycle_mode?: SandboxLifecycleMode
+  idle_action?: SandboxIdleAction
+  external_user_id?: string
   env?: Record<string, string>
+  egress_secrets?: SandboxEgressSecretInput[]
   idle_timeout_seconds?: number
   from_snapshot_id?: string
 }

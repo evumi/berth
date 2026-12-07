@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from . import BerthConfigError, _response_error
 
-__all__ = ["BerthSandboxError", "SandboxClient"]
+__all__ = ["BerthSandboxError", "SandboxClient", "SandboxDataClient"]
 
 _DEFAULT_TIMEOUT = 90.0
 _EXEC_DEFAULT_TIMEOUT_MS = 60_000
@@ -56,6 +56,7 @@ class SandboxClient:
         org_id: Optional[str] = None,
         token: Optional[str] = None,
         *,
+        project_id: Optional[str] = None,
         timeout: float = 90.0,
     ) -> None:
         raw_url = base_url if base_url is not None else (os.environ.get("BERTH_PANEL") or os.environ.get("BERTH_URL") or "")
@@ -66,8 +67,14 @@ class SandboxClient:
             base = base[: -len("/api/v1")]
         self._base_url = base
         self._org_id = raw_org.strip()
+        self._project_id = (project_id or "").strip()
         self._token = raw_token.strip()
         self._timeout = float(timeout)
+
+    def _sandbox_prefix(self) -> str:
+        if self._project_id:
+            return f"{self._base_url}/api/v1/orgs/{_seg(self._org_id)}/projects/{_seg(self._project_id)}/sandboxes"
+        return f"{self._base_url}/api/v1/orgs/{_seg(self._org_id)}/sandboxes"
 
     def _exec_timeout(self, timeout_ms: Optional[int], override: Optional[float] = None) -> float:
         if override is not None:
@@ -81,6 +88,10 @@ class SandboxClient:
             return float(override)
         return max(self._timeout, _LONG_OP_TIMEOUT_S)
 
+    def _require_org_scope(self, op: str) -> None:
+        if self._project_id:
+            raise BerthSandboxError("bad_request", f"{op} requires an org-scoped SandboxClient (omit project_id)")
+
     def _request(
         self,
         method: str,
@@ -89,13 +100,14 @@ class SandboxClient:
         query: Optional[Mapping[str, Any]] = None,
         body: Any = None,
         timeout: Optional[float] = None,
+        expect_json: bool = True,
     ) -> tuple[Any, str]:
         if not self._base_url or not self._org_id or not self._token:
             raise BerthSandboxError(
                 "missing_env",
                 "base_url, org_id, and token are required (or set BERTH_PANEL, BERTH_ORG, BERTH_TOKEN)",
             )
-        url = f"{self._base_url}/api/v1/orgs/{_seg(self._org_id)}/sandboxes{suffix}"
+        url = f"{self._sandbox_prefix()}{suffix}"
         if query:
             items = [(k, str(v)) for k, v in query.items() if v is not None and v != ""]
             if items:
@@ -139,7 +151,8 @@ class SandboxClient:
 
         if status == 204 or not raw.strip():
             return None, content_type
-        if "application/json" in content_type.lower() or raw.lstrip()[:1] in (b"{", b"["):
+        ct_lower = content_type.lower()
+        if expect_json and "ndjson" not in ct_lower and ("application/json" in ct_lower or raw.lstrip()[:1] in (b"{", b"[")):
             try:
                 return json.loads(raw.decode("utf-8")), content_type
             except (UnicodeDecodeError, ValueError) as e:
@@ -156,6 +169,7 @@ class SandboxClient:
         name: Optional[str] = None,
         project_id: Optional[str] = None,
         template: Optional[str] = None,
+        template_id: Optional[str] = None,
         image: Optional[str] = None,
         registry_credential_id: Optional[str] = None,
         node_id: Optional[str] = None,
@@ -165,8 +179,14 @@ class SandboxClient:
         pids_limit: Optional[int] = None,
         network_mode: Optional[str] = None,
         egress_allowlist: Optional[Sequence[str]] = None,
+        egress_secrets: Optional[Sequence[Mapping[str, Any]]] = None,
         runtime_mode: Optional[str] = None,
         rootfs_mode: Optional[str] = None,
+        storage_mode: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
+        lifecycle_mode: Optional[str] = None,
+        idle_action: Optional[str] = None,
+        external_user_id: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         idle_timeout_seconds: Optional[int] = None,
         from_snapshot_id: Optional[str] = None,
@@ -177,6 +197,7 @@ class SandboxClient:
             "name": name,
             "project_id": project_id,
             "template": template,
+            "template_id": template_id,
             "image": image,
             "registry_credential_id": registry_credential_id,
             "node_id": node_id,
@@ -186,8 +207,14 @@ class SandboxClient:
             "pids_limit": pids_limit,
             "network_mode": network_mode,
             "egress_allowlist": list(egress_allowlist) if egress_allowlist is not None else None,
+            "egress_secrets": [dict(x) for x in egress_secrets] if egress_secrets is not None else None,
             "runtime_mode": runtime_mode,
             "rootfs_mode": rootfs_mode,
+            "storage_mode": storage_mode,
+            "workspace_mode": workspace_mode,
+            "lifecycle_mode": lifecycle_mode,
+            "idle_action": idle_action,
+            "external_user_id": external_user_id,
             "env": dict(env) if env is not None else None,
             "idle_timeout_seconds": idle_timeout_seconds,
             "from_snapshot_id": from_snapshot_id,
@@ -203,11 +230,15 @@ class SandboxClient:
         *,
         status: Optional[str] = None,
         node_id: Optional[str] = None,
+        project_id: Optional[str] = None,
+        external_user_id: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> list[dict[str, Any]]:
         query = {
             "status": status.strip() if status is not None else None,
             "node_id": node_id.strip() if node_id is not None else None,
+            "project_id": project_id.strip() if project_id is not None else None,
+            "external_user_id": external_user_id.strip() if external_user_id is not None else None,
             "limit": limit if (limit is not None and limit > 0) else None,
         }
         data, _ = self._request("GET", "", query=query)
@@ -363,6 +394,7 @@ class SandboxClient:
         self._request("DELETE", f"/{_seg(sandbox_id)}")
 
     def expose_port(self, sandbox_id: str, container_port: int, *, protected: bool = True) -> dict[str, Any]:
+        self._require_org_scope("expose_port")
         sandbox_id = sandbox_id.strip()
         if not sandbox_id:
             raise BerthSandboxError("bad_request", "sandbox_id is required")
@@ -376,6 +408,7 @@ class SandboxClient:
         return data
 
     def unexpose_port(self, sandbox_id: str, container_port: int) -> None:
+        self._require_org_scope("unexpose_port")
         sandbox_id = sandbox_id.strip()
         if not sandbox_id:
             raise BerthSandboxError("bad_request", "sandbox_id is required")
@@ -390,6 +423,7 @@ class SandboxClient:
         *,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        self._require_org_scope("create_snapshot")
         sandbox_id = sandbox_id.strip()
         clean_name = name.strip() if name else ""
         if not sandbox_id:
@@ -405,11 +439,538 @@ class SandboxClient:
         return data
 
     def list_snapshots(self) -> list[dict[str, Any]]:
+        self._require_org_scope("list_snapshots")
         data, _ = self._request("GET", "/snapshots")
         return _extract_list(data, ("items", "snapshots"))
 
     def delete_snapshot(self, snapshot_id: str) -> None:
+        self._require_org_scope("delete_snapshot")
         snapshot_id = snapshot_id.strip()
         if not snapshot_id:
             raise BerthSandboxError("bad_request", "snapshot_id is required")
         self._request("DELETE", f"/snapshots/{_seg(snapshot_id)}")
+
+    # ---- P2b–P2f Platform Operations ----
+
+    def stats(self, sandbox_id: str) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        data, _ = self._request("GET", f"/{_seg(sandbox_id)}/stats")
+        return data
+
+    def custom_templates(self) -> list[dict[str, Any]]:
+        self._require_org_scope("custom_templates")
+        data, _ = self._request("GET", "/templates")
+        return _extract_list(data, ("custom_templates",))
+
+    def stop(self, sandbox_id: str, *, timeout: Optional[float] = None) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/stop", body={}, timeout=self._long_op_timeout(timeout))
+        return data
+
+    def start(self, sandbox_id: str, *, timeout: Optional[float] = None) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/start", body={}, timeout=self._long_op_timeout(timeout))
+        return data
+
+    def pause(
+        self,
+        sandbox_id: str,
+        *,
+        archive_to_s3: bool = False,
+        archive: bool = False,
+        fallback: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body: dict[str, Any] = {}
+        if archive_to_s3 or archive:
+            body["archive_to_s3"] = True
+        if fallback:
+            body["fallback"] = fallback
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/pause", body=body, timeout=self._long_op_timeout(timeout))
+        return data
+
+    def resume(
+        self,
+        sandbox_id: str,
+        *,
+        fallback: Optional[str] = None,
+        allow_cold_fallback: bool = False,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body: dict[str, Any] = {}
+        fb = (fallback or "").strip() or ("cold_start" if allow_cold_fallback else "")
+        if fb:
+            body["fallback"] = fb
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/resume", body=body, timeout=self._long_op_timeout(timeout))
+        return data
+
+    def revert(self, sandbox_id: str, snapshot_id: str, *, timeout: Optional[float] = None) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        snapshot_id = snapshot_id.strip()
+        if not sandbox_id or not snapshot_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and snapshot_id are required")
+        data, _ = self._request(
+            "POST",
+            f"/{_seg(sandbox_id)}/revert",
+            body={"snapshot_id": snapshot_id},
+            timeout=self._long_op_timeout(timeout),
+        )
+        return data
+
+    def fork(
+        self,
+        sandbox_id: str,
+        *,
+        name: Optional[str] = None,
+        project_id: Optional[str] = None,
+        storage_mode: Optional[str] = None,
+        workspace_mode: Optional[str] = None,
+        lifecycle_mode: Optional[str] = None,
+        idle_action: Optional[str] = None,
+        disk_mb: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body = {
+            k: v
+            for k, v in {
+                "name": name,
+                "project_id": project_id,
+                "storage_mode": storage_mode,
+                "workspace_mode": workspace_mode,
+                "lifecycle_mode": lifecycle_mode,
+                "idle_action": idle_action,
+                "disk_mb": disk_mb,
+            }.items()
+            if v is not None
+        }
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/fork", body=body, timeout=self._long_op_timeout(timeout))
+        return data
+
+    def issue_token(
+        self,
+        sandbox_id: str,
+        *,
+        capabilities: Optional[Sequence[str]] = None,
+        ttl_seconds: Optional[int] = None,
+        external_user_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body: dict[str, Any] = {}
+        if capabilities is not None:
+            body["capabilities"] = list(capabilities)
+        if ttl_seconds is not None:
+            body["ttl_seconds"] = ttl_seconds
+        if external_user_id is not None:
+            body["external_user_id"] = external_user_id
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/tokens", body=body)
+        return data
+
+    def revoke_tokens(self, sandbox_id: str, *, jti: Optional[str] = None, all: bool = False) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body: dict[str, Any] = {"all": bool(all)}
+        if jti:
+            body["jti"] = jti
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/tokens/revoke", body=body)
+        return data
+
+    def open_data_client(self, issued_token: Mapping[str, Any]) -> "SandboxDataClient":
+        """Build a direct worker SandboxDataClient (auto-falling back to fallback_url)."""
+        return SandboxDataClient.from_issued(self._base_url, issued_token, timeout=self._timeout)
+
+    def start_process(
+        self,
+        sandbox_id: str,
+        *,
+        cmd: Optional[str] = None,
+        argv: Optional[Sequence[str]] = None,
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        tag: Optional[str] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body: dict[str, Any] = {}
+        if cmd:
+            body["cmd"] = cmd
+        if argv is not None:
+            body["argv"] = list(argv)
+        if cwd is not None:
+            body["cwd"] = cwd
+        if env is not None:
+            body["env"] = dict(env)
+        if tag is not None:
+            body["tag"] = tag
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/processes", body=body)
+        return data
+
+    def list_processes(self, sandbox_id: str) -> list[dict[str, Any]]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        data, _ = self._request("GET", f"/{_seg(sandbox_id)}/processes")
+        return _extract_list(data, ("items",))
+
+    def get_process(self, sandbox_id: str, proc_id: str) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        proc_id = proc_id.strip()
+        if not sandbox_id or not proc_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and proc_id are required")
+        data, _ = self._request("GET", f"/{_seg(sandbox_id)}/processes/{_seg(proc_id)}")
+        return data
+
+    def process_logs(self, sandbox_id: str, proc_id: str, *, tail_bytes: Optional[int] = None) -> str:
+        sandbox_id = sandbox_id.strip()
+        proc_id = proc_id.strip()
+        if not sandbox_id or not proc_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and proc_id are required")
+        if tail_bytes is not None and (isinstance(tail_bytes, bool) or not isinstance(tail_bytes, int) or tail_bytes <= 0):
+            raise BerthSandboxError("bad_request", "tail_bytes must be a positive integer")
+        data, _ = self._request(
+            "GET",
+            f"/{_seg(sandbox_id)}/processes/{_seg(proc_id)}/logs",
+            query={"tail_bytes": tail_bytes},
+        )
+        return data.get("logs", "") if isinstance(data, dict) else ""
+
+    def send_process_input(self, sandbox_id: str, proc_id: str, data: str, *, encoding: Optional[str] = None) -> None:
+        sandbox_id = sandbox_id.strip()
+        proc_id = proc_id.strip()
+        if not sandbox_id or not proc_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and proc_id are required")
+        body: dict[str, Any] = {"data": data}
+        if encoding:
+            body["encoding"] = encoding
+        self._request("POST", f"/{_seg(sandbox_id)}/processes/{_seg(proc_id)}/input", body=body)
+
+    def signal_process(self, sandbox_id: str, proc_id: str, signal: str) -> None:
+        sandbox_id = sandbox_id.strip()
+        proc_id = proc_id.strip()
+        signal = signal.strip()
+        if not sandbox_id or not proc_id or not signal:
+            raise BerthSandboxError("bad_request", "sandbox_id, proc_id, and signal are required")
+        self._request("POST", f"/{_seg(sandbox_id)}/processes/{_seg(proc_id)}/signal", body={"signal": signal})
+
+    def kill_process(self, sandbox_id: str, proc_id: str) -> None:
+        sandbox_id = sandbox_id.strip()
+        proc_id = proc_id.strip()
+        if not sandbox_id or not proc_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and proc_id are required")
+        self._request("DELETE", f"/{_seg(sandbox_id)}/processes/{_seg(proc_id)}")
+
+    def create_code_context(
+        self,
+        sandbox_id: str,
+        *,
+        language: str = "python",
+        cwd: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        body: dict[str, Any] = {"language": language}
+        if cwd is not None:
+            body["cwd"] = cwd
+        if env is not None:
+            body["env"] = dict(env)
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/code/contexts", body=body)
+        return data
+
+    def list_code_contexts(self, sandbox_id: str) -> list[dict[str, Any]]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        data, _ = self._request("GET", f"/{_seg(sandbox_id)}/code/contexts")
+        return _extract_list(data, ("items",))
+
+    def delete_code_context(self, sandbox_id: str, context_id: str) -> None:
+        sandbox_id = sandbox_id.strip()
+        context_id = context_id.strip()
+        if not sandbox_id or not context_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and context_id are required")
+        self._request("DELETE", f"/{_seg(sandbox_id)}/code/contexts/{_seg(context_id)}")
+
+    def restart_code_context(self, sandbox_id: str, context_id: str) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        context_id = context_id.strip()
+        if not sandbox_id or not context_id:
+            raise BerthSandboxError("bad_request", "sandbox_id and context_id are required")
+        data, _ = self._request("POST", f"/{_seg(sandbox_id)}/code/contexts/{_seg(context_id)}/restart", body={})
+        return data
+
+    def run_code(
+        self,
+        sandbox_id: str,
+        code: str,
+        *,
+        context_id: Optional[str] = None,
+        language: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        timeout_ms: Optional[int] = None,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        sandbox_id = sandbox_id.strip()
+        if not sandbox_id:
+            raise BerthSandboxError("bad_request", "sandbox_id is required")
+        if not isinstance(code, str) or not code:
+            raise BerthSandboxError("bad_request", "code is required")
+        body: dict[str, Any] = {"code": code}
+        if context_id is not None:
+            body["context_id"] = context_id
+        if language is not None:
+            body["language"] = language
+        if env is not None:
+            body["env"] = dict(env)
+        if timeout_ms is not None:
+            body["timeout_ms"] = timeout_ms
+        data, _ = self._request(
+            "POST",
+            f"/{_seg(sandbox_id)}/code/run",
+            body=body,
+            timeout=self._exec_timeout(timeout_ms, timeout),
+        )
+        return data
+
+    def query_usage(
+        self,
+        *,
+        granularity: Optional[str] = None,
+        group_by: Optional[str] = None,
+        from_time: Optional[str] = None,
+        to_time: Optional[str] = None,
+        project_id: Optional[str] = None,
+        external_user_id: Optional[str] = None,
+        template: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        data, _ = self._request(
+            "GET",
+            "/usage",
+            query={
+                "granularity": granularity,
+                "group_by": group_by,
+                "from": from_time,
+                "to": to_time,
+                "project_id": project_id,
+                "external_user_id": external_user_id,
+                "template": template,
+                "limit": limit,
+            },
+        )
+        return _extract_list(data, ("items",))
+
+    def export_usage(
+        self,
+        *,
+        format: str = "ndjson",
+        from_time: Optional[str] = None,
+        to_time: Optional[str] = None,
+        project_id: Optional[str] = None,
+        external_user_id: Optional[str] = None,
+        template: Optional[str] = None,
+    ) -> str:
+        data, _ = self._request(
+            "GET",
+            "/usage/export",
+            query={
+                "format": format,
+                "from": from_time,
+                "to": to_time,
+                "project_id": project_id,
+                "external_user_id": external_user_id,
+                "template": template,
+            },
+            expect_json=False,
+        )
+        return "" if data is None else (data if isinstance(data, str) else json.dumps(data))
+
+
+class SandboxDataClient:
+    """Direct worker data-plane client using a per-sandbox bst_v1.* token (auto-fallback to panel)."""
+
+    def __init__(self, base_url: str, token: str, *, timeout: float = 90.0) -> None:
+        self._base_url = base_url.strip().rstrip("/")
+        self._token = token.strip()
+        self._timeout = float(timeout)
+
+    @classmethod
+    def from_issued(cls, panel_base_url: str, issued: Mapping[str, Any], *, timeout: float = 90.0) -> "SandboxDataClient":
+        tok = str(issued.get("token") or "").strip()
+        data_url = str(issued.get("data_url") or "").strip()
+        if data_url:
+            return cls(data_url, tok, timeout=timeout)
+        fb = str(issued.get("fallback_url") or "").strip()
+        if fb.startswith(("http://", "https://")):
+            return cls(fb, tok, timeout=timeout)
+        panel = panel_base_url.strip().rstrip("/")
+        if panel.endswith("/api/v1"):
+            panel = panel[: -len("/api/v1")]
+        return cls(f"{panel}{fb}", tok, timeout=timeout)
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def _require_ready(self) -> None:
+        if not self._base_url or not self._token:
+            raise BerthSandboxError("missing_env", "base_url and token are required")
+
+    def upload_file_stream(
+        self,
+        path: str,
+        data: bytes,
+        *,
+        mode: Optional[str] = None,
+        archive_tar_gz: bool = False,
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        self._require_ready()
+        clean_path = path.strip()
+        if not clean_path:
+            raise BerthSandboxError("bad_request", "path is required")
+        params = [("path", clean_path)]
+        if mode:
+            params.append(("mode", mode))
+        if archive_tar_gz:
+            params.append(("format", "tar.gz"))
+        url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/gzip" if archive_tar_gz else "application/octet-stream",
+        }
+        effective_timeout = self._timeout if timeout is None else float(timeout)
+        req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw.strip() else {"path": clean_path, "size": len(data)}
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                status = e.code
+            finally:
+                e.close()
+            raise _wrap_error(_response_error(status, body, retry_after)) from None
+        except (socket.timeout, TimeoutError) as e:
+            raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
+            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
+        except OSError as e:
+            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+
+    def download_file_stream(
+        self,
+        path: str,
+        *,
+        archive_tar_gz: bool = False,
+        timeout: Optional[float] = None,
+    ) -> bytes:
+        self._require_ready()
+        clean_path = path.strip()
+        if not clean_path:
+            raise BerthSandboxError("bad_request", "path is required")
+        params = [("path", clean_path)]
+        if archive_tar_gz:
+            params.append(("format", "tar.gz"))
+        url = f"{self._base_url}/files/stream?{urllib.parse.urlencode(params)}"
+        effective_timeout = self._timeout if timeout is None else float(timeout)
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self._token}"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                status = e.code
+            finally:
+                e.close()
+            raise _wrap_error(_response_error(status, body, retry_after)) from None
+        except (socket.timeout, TimeoutError) as e:
+            raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                raise BerthSandboxError("timeout", f"request timed out after {effective_timeout:g} s") from e
+            raise BerthSandboxError("network", f"request failed: {e.reason}") from e
+        except OSError as e:
+            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e
+
+    def watch_files(self, path: str = "/home/user", *, debounce_ms: int = 100, timeout: Optional[float] = None):
+        """Yield parsed WatchEvent dicts from the worker SSE /files/watch stream."""
+        self._require_ready()
+        clean_path = path.strip() or "/home/user"
+        params = [("path", clean_path), ("debounce_ms", str(debounce_ms))]
+        url = f"{self._base_url}/files/watch?{urllib.parse.urlencode(params)}"
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {self._token}", "Accept": "text/event-stream"},
+            method="GET",
+        )
+        open_kwargs: dict[str, Any] = {}
+        if timeout is not None:
+            open_kwargs["timeout"] = float(timeout)
+        try:
+            with urllib.request.urlopen(req, **open_kwargs) as resp:
+                event_name = ""
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        event_name = ""
+                        continue
+                    if line.startswith("event:"):
+                        event_name = line[len("event:") :].strip()
+                    elif line.startswith("data:"):
+                        payload = line[len("data:") :].strip()
+                        if not payload:
+                            continue
+                        if event_name == "error":
+                            try:
+                                err_obj = json.loads(payload)
+                                code = str(err_obj.get("code") or "unavailable")
+                                msg = str(err_obj.get("message") or payload)
+                            except ValueError:
+                                code, msg = "unavailable", payload
+                            raise BerthSandboxError(code, msg)
+                        if event_name in ("", "change"):
+                            yield json.loads(payload)
+        except BerthSandboxError:
+            raise
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+                retry_after = e.headers.get("Retry-After") if e.headers else None
+                status = e.code
+            finally:
+                e.close()
+            raise _wrap_error(_response_error(status, body, retry_after)) from None
+        except (socket.timeout, TimeoutError) as e:
+            raise BerthSandboxError("timeout", "watch stream timed out") from e
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                raise BerthSandboxError("timeout", "watch stream timed out") from e
+            raise BerthSandboxError("network", f"watch stream failed: {e.reason}") from e
+        except OSError as e:
+            raise BerthSandboxError("network", f"{type(e).__name__}: {e}") from e

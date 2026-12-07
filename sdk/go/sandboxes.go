@@ -23,6 +23,28 @@ const (
 	maxSandboxRespBytes      = 16 << 20 // 16 MiB
 )
 
+// SandboxEgressSecretInput configures one host-side egress proxy credential injection rule.
+type SandboxEgressSecretInput struct {
+	Name           string `json:"name"`
+	TargetBaseURL  string `json:"target_base_url"`
+	HeaderName     string `json:"header_name"`
+	HeaderPrefix   string `json:"header_prefix,omitempty"`
+	SecretValue    string `json:"secret_value"`
+	EnvBaseURL     string `json:"env_base_url,omitempty"`
+	EnvPlaceholder string `json:"env_placeholder,omitempty"`
+}
+
+// SandboxEgressSecretMeta is the non-secret summary of one configured egress secret.
+type SandboxEgressSecretMeta struct {
+	Name           string `json:"name"`
+	TargetBaseURL  string `json:"target_base_url"`
+	HeaderName     string `json:"header_name"`
+	HeaderPrefix   string `json:"header_prefix,omitempty"`
+	EnvBaseURL     string `json:"env_base_url,omitempty"`
+	EnvPlaceholder string `json:"env_placeholder,omitempty"`
+	Last4          string `json:"last4"`
+}
+
 // SandboxEnvMeta is the non-secret summary of one sandbox environment variable.
 type SandboxEnvMeta struct {
 	Key   string `json:"key"`
@@ -41,36 +63,48 @@ type SandboxPreviewPort struct {
 
 // Sandbox is one org-scoped ephemeral isolated execution container.
 type Sandbox struct {
-	ID                   string               `json:"id"`
-	OrgID                string               `json:"org_id"`
-	ProjectID            string               `json:"project_id,omitempty"`
-	CreatedBy            string               `json:"created_by,omitempty"`
-	Name                 string               `json:"name,omitempty"`
-	Template             string               `json:"template,omitempty"`
-	Image                string               `json:"image"`
-	RegistryCredentialID string               `json:"registry_credential_id,omitempty"`
-	NodeID               string               `json:"node_id,omitempty"`
-	ContainerID          string               `json:"container_id,omitempty"`
-	Status               string               `json:"status"`
-	CPUMilli             int                  `json:"cpu_milli"`
-	MemoryMB             int                  `json:"memory_mb"`
-	DiskMB               int                  `json:"disk_mb"`
-	PidsLimit            int                  `json:"pids_limit"`
-	NetworkMode          string               `json:"network_mode"`
-	EgressAllowlist      []string             `json:"egress_allowlist,omitempty"`
-	RuntimeMode          string               `json:"runtime_mode"`
-	RootfsMode           string               `json:"rootfs_mode"`
-	Env                  []SandboxEnvMeta     `json:"env,omitempty"`
-	PreviewPorts         []SandboxPreviewPort `json:"preview_ports,omitempty"`
-	FromSnapshotID       string               `json:"from_snapshot_id,omitempty"`
-	IdleTimeoutSeconds   int                  `json:"idle_timeout_seconds"`
-	LastActivityAt       time.Time            `json:"last_activity_at"`
-	ExpiresAt            time.Time            `json:"expires_at"`
-	HardExpiresAt        time.Time            `json:"hard_expires_at"`
-	Error                string               `json:"error,omitempty"`
-	Usage                *SandboxLiveUsage    `json:"usage,omitempty"`
-	CreatedAt            time.Time            `json:"created_at"`
-	StoppedAt            time.Time            `json:"stopped_at,omitempty"`
+	ID                   string                    `json:"id"`
+	OrgID                string                    `json:"org_id"`
+	ProjectID            string                    `json:"project_id,omitempty"`
+	CreatedBy            string                    `json:"created_by,omitempty"`
+	Name                 string                    `json:"name,omitempty"`
+	Template             string                    `json:"template,omitempty"`
+	Image                string                    `json:"image"`
+	RegistryCredentialID string                    `json:"registry_credential_id,omitempty"`
+	NodeID               string                    `json:"node_id,omitempty"`
+	ContainerID          string                    `json:"container_id,omitempty"`
+	Status               string                    `json:"status"`
+	CPUMilli             int                       `json:"cpu_milli"`
+	MemoryMB             int                       `json:"memory_mb"`
+	DiskMB               int                       `json:"disk_mb"`
+	PidsLimit            int                       `json:"pids_limit"`
+	NetworkMode          string                    `json:"network_mode"`
+	EgressAllowlist      []string                  `json:"egress_allowlist,omitempty"`
+	RuntimeMode          string                    `json:"runtime_mode"`
+	RootfsMode           string                    `json:"rootfs_mode"`
+	StorageMode          string                    `json:"storage_mode,omitempty"`
+	WorkspaceMode        string                    `json:"workspace_mode,omitempty"`
+	LifecycleMode        string                    `json:"lifecycle_mode,omitempty"`
+	IdleAction           string                    `json:"idle_action,omitempty"`
+	VolumeName           string                    `json:"volume_name,omitempty"`
+	ExternalUserID       string                    `json:"external_user_id,omitempty"`
+	TokenEpoch           int                       `json:"token_epoch,omitempty"`
+	CheckpointState      string                    `json:"checkpoint_state,omitempty"`
+	CheckpointID         string                    `json:"checkpoint_id,omitempty"`
+	CheckpointSizeBytes  int64                     `json:"checkpoint_size_bytes,omitempty"`
+	Env                  []SandboxEnvMeta          `json:"env,omitempty"`
+	EgressSecrets        []SandboxEgressSecretMeta `json:"egress_secrets,omitempty"`
+	PreviewPorts         []SandboxPreviewPort      `json:"preview_ports,omitempty"`
+	FromSnapshotID       string                    `json:"from_snapshot_id,omitempty"`
+	IdleTimeoutSeconds   int                       `json:"idle_timeout_seconds"`
+	LastActivityAt       time.Time                 `json:"last_activity_at"`
+	ExpiresAt            time.Time                 `json:"expires_at"`
+	HardExpiresAt        time.Time                 `json:"hard_expires_at"`
+	Error                string                    `json:"error,omitempty"`
+	Usage                *SandboxLiveUsage         `json:"usage,omitempty"`
+	DataURL              string                    `json:"data_url,omitempty"`
+	CreatedAt            time.Time                 `json:"created_at"`
+	StoppedAt            time.Time                 `json:"stopped_at,omitempty"`
 }
 
 // SandboxLiveUsage is the latest ephemeral container telemetry from the node agent.
@@ -119,31 +153,39 @@ type SandboxTemplate struct {
 
 // SandboxCreateOptions configures a new isolated sandbox.
 type SandboxCreateOptions struct {
-	Name                 string            `json:"name,omitempty"`
-	ProjectID            string            `json:"project_id,omitempty"`
-	Template             string            `json:"template,omitempty"`
-	TemplateID           string            `json:"template_id,omitempty"`
-	Image                string            `json:"image,omitempty"`
-	RegistryCredentialID string            `json:"registry_credential_id,omitempty"`
-	NodeID               string            `json:"node_id,omitempty"`
-	CPUMilli             int               `json:"cpu_milli,omitempty"`
-	MemoryMB             int               `json:"memory_mb,omitempty"`
-	DiskMB               int               `json:"disk_mb,omitempty"`
-	PidsLimit            int               `json:"pids_limit,omitempty"`
-	NetworkMode          string            `json:"network_mode,omitempty"`
-	EgressAllowlist      []string          `json:"egress_allowlist,omitempty"`
-	RuntimeMode          string            `json:"runtime_mode,omitempty"`
-	RootfsMode           string            `json:"rootfs_mode,omitempty"`
-	IdleTimeoutSeconds   int               `json:"idle_timeout_seconds,omitempty"`
-	Env                  map[string]string `json:"env,omitempty"`
-	FromSnapshotID       string            `json:"from_snapshot_id,omitempty"`
+	Name                 string                     `json:"name,omitempty"`
+	ProjectID            string                     `json:"project_id,omitempty"`
+	Template             string                     `json:"template,omitempty"`
+	TemplateID           string                     `json:"template_id,omitempty"`
+	Image                string                     `json:"image,omitempty"`
+	RegistryCredentialID string                     `json:"registry_credential_id,omitempty"`
+	NodeID               string                     `json:"node_id,omitempty"`
+	CPUMilli             int                        `json:"cpu_milli,omitempty"`
+	MemoryMB             int                        `json:"memory_mb,omitempty"`
+	DiskMB               int                        `json:"disk_mb,omitempty"`
+	PidsLimit            int                        `json:"pids_limit,omitempty"`
+	NetworkMode          string                     `json:"network_mode,omitempty"`
+	EgressAllowlist      []string                   `json:"egress_allowlist,omitempty"`
+	RuntimeMode          string                     `json:"runtime_mode,omitempty"`
+	RootfsMode           string                     `json:"rootfs_mode,omitempty"`
+	StorageMode          string                     `json:"storage_mode,omitempty"`
+	WorkspaceMode        string                     `json:"workspace_mode,omitempty"`
+	LifecycleMode        string                     `json:"lifecycle_mode,omitempty"`
+	IdleAction           string                     `json:"idle_action,omitempty"`
+	ExternalUserID       string                     `json:"external_user_id,omitempty"`
+	IdleTimeoutSeconds   int                        `json:"idle_timeout_seconds,omitempty"`
+	Env                  map[string]string          `json:"env,omitempty"`
+	EgressSecrets        []SandboxEgressSecretInput `json:"egress_secrets,omitempty"`
+	FromSnapshotID       string                     `json:"from_snapshot_id,omitempty"`
 }
 
 // SandboxListOptions filters sandboxes returned by List.
 type SandboxListOptions struct {
-	Status string
-	NodeID string
-	Limit  int
+	Status         string
+	NodeID         string
+	ProjectID      string
+	ExternalUserID string
+	Limit          int
 }
 
 // SandboxExecOptions configures a synchronous non-TTY command execution inside a sandbox.
@@ -246,14 +288,23 @@ func WithSandboxTimeout(d time.Duration) SandboxClientOption {
 	}
 }
 
+// WithSandboxProject scopes SandboxClient requests to /api/v1/orgs/{org}/projects/{project}/sandboxes...
+// so project-scoped machine tokens work seamlessly.
+func WithSandboxProject(projectID string) SandboxClientOption {
+	return func(c *SandboxClient) {
+		c.projectID = strings.TrimSpace(projectID)
+	}
+}
+
 // SandboxClient calls Berth's Isolated Sandboxes REST API (/api/v1/orgs/{org}/sandboxes...).
 // It uses only the Go standard library and is safe for concurrent use.
 type SandboxClient struct {
-	baseURL string
-	orgID   string
-	token   string
-	timeout time.Duration
-	hc      *http.Client
+	baseURL   string
+	orgID     string
+	projectID string
+	token     string
+	timeout   time.Duration
+	hc        *http.Client
 }
 
 // NewSandboxClient constructs a client for one organization's sandboxes.
@@ -302,6 +353,12 @@ func (c *SandboxClient) List(ctx context.Context, opts *SandboxListOptions) ([]S
 		}
 		if n := strings.TrimSpace(opts.NodeID); n != "" {
 			q.Set("node_id", n)
+		}
+		if p := strings.TrimSpace(opts.ProjectID); p != "" {
+			q.Set("project_id", p)
+		}
+		if eu := strings.TrimSpace(opts.ExternalUserID); eu != "" {
+			q.Set("external_user_id", eu)
 		}
 		if opts.Limit > 0 {
 			q.Set("limit", strconv.Itoa(opts.Limit))
@@ -491,6 +548,9 @@ func (c *SandboxClient) Delete(ctx context.Context, sandboxID string) error {
 
 // ExposePort exposes a temporary HTTPS preview URL for containerPort on a running sandbox.
 func (c *SandboxClient) ExposePort(ctx context.Context, sandboxID string, containerPort int, protected bool) (*SandboxExposePortResult, error) {
+	if c.projectID != "" {
+		return nil, &Error{Code: "bad_request", Message: "ExposePort requires an org-scoped SandboxClient (omit WithSandboxProject)"}
+	}
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return nil, &Error{Code: "bad_request", Message: "sandboxID is required"}
@@ -508,6 +568,9 @@ func (c *SandboxClient) ExposePort(ctx context.Context, sandboxID string, contai
 
 // UnexposePort removes a previously exposed preview port from a sandbox.
 func (c *SandboxClient) UnexposePort(ctx context.Context, sandboxID string, containerPort int) error {
+	if c.projectID != "" {
+		return &Error{Code: "bad_request", Message: "UnexposePort requires an org-scoped SandboxClient (omit WithSandboxProject)"}
+	}
 	sandboxID = strings.TrimSpace(sandboxID)
 	if sandboxID == "" {
 		return &Error{Code: "bad_request", Message: "sandboxID is required"}
@@ -520,6 +583,9 @@ func (c *SandboxClient) UnexposePort(ctx context.Context, sandboxID string, cont
 
 // CreateSnapshot captures /home/user from a running sandbox into an encrypted workspace snapshot.
 func (c *SandboxClient) CreateSnapshot(ctx context.Context, sandboxID, name string) (*SandboxSnapshot, error) {
+	if c.projectID != "" {
+		return nil, &Error{Code: "bad_request", Message: "CreateSnapshot requires an org-scoped SandboxClient (omit WithSandboxProject)"}
+	}
 	sandboxID = strings.TrimSpace(sandboxID)
 	name = strings.TrimSpace(name)
 	if sandboxID == "" {
@@ -537,6 +603,9 @@ func (c *SandboxClient) CreateSnapshot(ctx context.Context, sandboxID, name stri
 
 // ListSnapshots lists workspace snapshots in the organization.
 func (c *SandboxClient) ListSnapshots(ctx context.Context) ([]SandboxSnapshot, error) {
+	if c.projectID != "" {
+		return nil, &Error{Code: "bad_request", Message: "ListSnapshots requires an org-scoped SandboxClient (omit WithSandboxProject)"}
+	}
 	data, _, err := c.doRaw(ctx, http.MethodGet, "/snapshots", nil, nil)
 	if err != nil {
 		return nil, err
@@ -546,6 +615,9 @@ func (c *SandboxClient) ListSnapshots(ctx context.Context) ([]SandboxSnapshot, e
 
 // DeleteSnapshot deletes a workspace snapshot by ID.
 func (c *SandboxClient) DeleteSnapshot(ctx context.Context, snapshotID string) error {
+	if c.projectID != "" {
+		return &Error{Code: "bad_request", Message: "DeleteSnapshot requires an org-scoped SandboxClient (omit WithSandboxProject)"}
+	}
 	snapshotID = strings.TrimSpace(snapshotID)
 	if snapshotID == "" {
 		return &Error{Code: "bad_request", Message: "snapshotID is required"}
@@ -623,7 +695,7 @@ func (c *SandboxClient) doRawWithTimeout(ctx context.Context, method, suffix str
 			defer cancel()
 		}
 	}
-	endpoint := c.baseURL + "/api/v1/orgs/" + url.PathEscape(c.orgID) + "/sandboxes" + suffix
+	endpoint := c.sandboxBasePrefix() + suffix
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
 	}

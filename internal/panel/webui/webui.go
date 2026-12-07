@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -40,14 +41,24 @@ const notBuiltCSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancest
 // for <style> elements: Radix dialogs inject one to lock page scrolling, with that nonce.
 var noncePlaceholder = []byte("__BERTH_CSP_NONCE__")
 
+// originPlaceholder prefixes Open Graph / Twitter image paths in the shell HTML so social
+// crawlers receive an absolute URL (https://<host>/og-image.png) on every deployed panel.
+var originPlaceholder = []byte("__BERTH_ORIGIN__")
+
 // Handler serves the embedded build.
 func Handler() http.Handler {
+	return HandlerWithOrigin(nil)
+}
+
+// HandlerWithOrigin serves the embedded build and uses origin (when non-nil and returning a valid
+// scheme://host) as the canonical origin prefix for Open Graph / Twitter image URLs.
+func HandlerWithOrigin(origin func(*http.Request) string) http.Handler {
 	sub, err := fs.Sub(embedded, "dist/packed")
 	if err != nil {
 		// Unreachable: the embed directive guarantees dist exists.
 		panic(err)
 	}
-	h := New(sub).(*handler)
+	h := NewWithOrigin(sub, origin).(*handler)
 	h.immutableAssets = true
 	return h
 }
@@ -55,6 +66,12 @@ func Handler() http.Handler {
 // New serves an SPA from fsys: real files as static assets, every other non-API path as the
 // SPA shell so client-side routes survive a reload.
 func New(fsys fs.FS) http.Handler {
+	return NewWithOrigin(fsys, nil)
+}
+
+// NewWithOrigin is like New, with an optional canonical origin resolver for Open Graph / Twitter
+// image metadata in the SPA shell.
+func NewWithOrigin(fsys fs.FS, origin func(*http.Request) string) http.Handler {
 	var shell []byte
 	for _, name := range shellNames {
 		if b, err := readIdentity(fsys, name); err == nil {
@@ -68,6 +85,8 @@ func New(fsys fs.FS) http.Handler {
 		scriptSrc: scriptSources(shell),
 		styleSrc:  strings.Join(inlineHashes(shell, styleElem), " "),
 		hasNonce:  bytes.Contains(shell, noncePlaceholder),
+		hasOrigin: bytes.Contains(shell, originPlaceholder),
+		origin:    origin,
 		formatter: newFormatterAssets(),
 	}
 }
@@ -80,6 +99,8 @@ type handler struct {
 	scriptSrc       string
 	styleSrc        string
 	hasNonce        bool // the shell carries noncePlaceholder
+	hasOrigin       bool // the shell carries originPlaceholder
+	origin          func(*http.Request) string
 	formatter       *formatterAssets
 }
 
@@ -196,7 +217,17 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, nonce := h.shell, ""
 	if h.hasNonce {
 		nonce = rand.Text()
-		body = bytes.ReplaceAll(h.shell, noncePlaceholder, []byte(nonce))
+		body = bytes.ReplaceAll(body, noncePlaceholder, []byte(nonce))
+	}
+	if h.hasOrigin {
+		origin := ""
+		if h.origin != nil {
+			origin = sanitizeOrigin(h.origin(r))
+		}
+		if origin == "" {
+			origin = requestOrigin(r)
+		}
+		body = bytes.ReplaceAll(body, originPlaceholder, []byte(origin))
 	}
 	h.setSecurityHeaders(w, r, nonce)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -234,4 +265,37 @@ func fromLoopback(r *http.Request) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+var safeOriginHostRE = regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]{1,255}$`)
+
+// sanitizeOrigin validates an absolute http(s)://host[:port] origin without path, query, or userinfo.
+func sanitizeOrigin(raw string) string {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return ""
+	}
+	if !safeOriginHostRE.MatchString(u.Host) || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// requestOrigin builds an absolute scheme://host prefix for Open Graph / Twitter metadata.
+// Returns empty string (falling back to relative /og-image.png) if Host is missing or malformed
+// so untrusted Host headers can never inject attributes or markup into the shell HTML.
+func requestOrigin(r *http.Request) string {
+	host := strings.TrimSpace(r.Host)
+	if !safeOriginHostRE.MatchString(host) {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil || (fromLoopback(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
+		scheme = "https"
+	}
+	return sanitizeOrigin(scheme + "://" + host)
 }

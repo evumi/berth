@@ -10,6 +10,16 @@ import (
 
 var builtinTemplates = []core.SandboxTemplate{
 	{
+		Key:             "code-interpreter",
+		Name:            "Code Interpreter (Python 3.12)",
+		Description:     "Stateful Python 3.12 kernel with IPython, NumPy, Pandas, Matplotlib, and Pillow (works offline)",
+		Category:        "agent",
+		Image:           "ghcr.io/evumi/berth-sandbox-code-interpreter:latest",
+		DefaultCPUMilli: 2000,
+		DefaultMemoryMB: 2048,
+		DefaultDiskMB:   1024,
+	},
+	{
 		Key:                    "claude-code",
 		Name:                   "Claude Code",
 		Description:            "Anthropic Claude Code CLI with Git for isolated AI coding",

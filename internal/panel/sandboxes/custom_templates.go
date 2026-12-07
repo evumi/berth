@@ -108,10 +108,13 @@ func (m *Manager) validateCustomTemplateFields(ctx context.Context, os store.Org
 		return invalid("memory_mb", fmt.Sprintf("memory_mb must be between %d and %d", core.MinSandboxMemoryMB, core.MaxSandboxMemoryMBLimit))
 	}
 	if tpl.DiskMB == 0 {
-		tpl.DiskMB = core.DefaultSandboxDiskMB
+		tpl.DiskMB = min(core.DefaultSandboxDiskMB, core.MaxSandboxTmpfsDiskMB(tpl.MemoryMB))
 	}
 	if tpl.DiskMB < core.MinSandboxDiskMB || tpl.DiskMB > core.MaxSandboxDiskMBLimit {
 		return invalid("disk_mb", fmt.Sprintf("disk_mb must be between %d and %d", core.MinSandboxDiskMB, core.MaxSandboxDiskMBLimit))
+	}
+	if maxTmpfs := core.MaxSandboxTmpfsDiskMB(tpl.MemoryMB); tpl.DiskMB > maxTmpfs {
+		return invalid("disk_mb", fmt.Sprintf("disk_mb (%d MB) exceeds the tmpfs limit (%d MB, 75%% of %d MB memory_mb); increase memory_mb", tpl.DiskMB, maxTmpfs, tpl.MemoryMB))
 	}
 	if tpl.PidsLimit == 0 {
 		tpl.PidsLimit = core.DefaultSandboxPids

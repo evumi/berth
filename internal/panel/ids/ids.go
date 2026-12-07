@@ -33,6 +33,10 @@ const (
 	Sandbox             = "sbx"
 	SandboxSnapshot     = "sbs"
 	SandboxTemplate     = "stpl"
+	SandboxToken        = "bst"
+	SandboxProcess      = "sbp"
+	SandboxUsage        = "sbu"
+	SandboxCheckpoint   = "sbc"
 )
 
 var enc = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

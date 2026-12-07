@@ -110,7 +110,7 @@ export interface Alarm {
   deleteAlarm(): Promise<void>;
 }
 
-export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string; signal: AbortSignal }) => Promise<Response>;
+export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; body?: string | Uint8Array; signal: AbortSignal }) => Promise<Response>;
 
 export interface ClientOptions {
   /** Base URL without /v1. Default: env BERTH_CONFIG_URL, read at each request. */

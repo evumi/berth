@@ -106,6 +106,10 @@ type Hooks struct {
 	// OnEdgeChanged runs after a heartbeat changed whether an ingress node's edge proxy runs
 	// (routes for that node are rendered differently).
 	OnEdgeChanged func(nodeID string)
+	// OnSandboxDataPortChanged runs when a worker starts or changes its direct sandbox data-plane port.
+	OnSandboxDataPortChanged func(nodeID string)
+	// OnSandboxUsageDeltas delivers per-sandbox direct data-plane activity and transfer deltas from Heartbeat.
+	OnSandboxUsageDeltas func(nodeID string, deltas []*agentpb.SandboxUsageDelta)
 }
 
 type conn struct {
@@ -133,11 +137,11 @@ type conn struct {
 	// Nil whenever no sandboxes are active on this node (zero idle overhead).
 	sandboxStats map[string]core.SandboxLiveUsage
 	connID       uint64
-	nodeID string
-	mu     sync.Mutex // grpc streams forbid concurrent Send
-	stream agentpb.AgentService_ConnectServer
-	done   chan struct{}
-	cancel context.CancelFunc
+	nodeID       string
+	mu           sync.Mutex // grpc streams forbid concurrent Send
+	stream       agentpb.AgentService_ConnectServer
+	done         chan struct{}
+	cancel       context.CancelFunc
 
 	// Panel endpoints the agent has (Hello, then each successful push).
 	pushMu      sync.Mutex
@@ -255,13 +259,13 @@ type Registry struct {
 	grace time.Duration
 	now   func() time.Time
 
-	mu        sync.Mutex
-	conns     map[string]*conn
-	connSeq   uint64
-	waiters   map[string][]chan struct{} // node -> closed on (re)connect
-	pending   map[string]chan *agentpb.CommandResult
-	streams   map[string]map[*subscriber]struct{}
-	heartbeat map[string]*agentpb.Heartbeat
+	mu           sync.Mutex
+	conns        map[string]*conn
+	connSeq      uint64
+	waiters      map[string][]chan struct{} // node -> closed on (re)connect
+	pending      map[string]chan *agentpb.CommandResult
+	streams      map[string]map[*subscriber]struct{}
+	heartbeat    map[string]*agentpb.Heartbeat
 	hooks        Hooks
 	execs        execTable        // terminal streams (exec.go)
 	sandboxExecs sandboxExecTable // sandbox exec streams (sandbox_exec.go)
@@ -509,6 +513,12 @@ type Capabilities struct {
 	SandboxEgressIsolation bool
 	// Runsc: node has gVisor (runsc) runtime available (Hello.runsc).
 	Runsc bool
+	// SandboxCheckpoint: startup smoke probe verified gVisor memory checkpoint/restore works.
+	SandboxCheckpoint bool
+	// CPUSignature: normalized CPU arch + ISA signature for cross-node checkpoint compatibility.
+	CPUSignature string
+	// SandboxDataPort: active TCP port of the worker's lazy direct sandbox data-plane server (0 = stopped).
+	SandboxDataPort int
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -638,6 +648,24 @@ func (r *Registry) SandboxUsage(nodeID, sandboxID string) (core.SandboxLiveUsage
 // HasRunsc reports whether the node's connected agent advertised gVisor (Hello.runsc).
 func (r *Registry) HasRunsc(nodeID string) bool {
 	return r.Capabilities(nodeID).Runsc
+}
+
+// SandboxCheckpoint reports whether the node's connected agent passed its startup memory
+// checkpoint/restore smoke probe (Hello.sandbox_checkpoint).
+func (r *Registry) SandboxCheckpoint(nodeID string) bool {
+	caps := r.Capabilities(nodeID)
+	return caps.Sandboxes && caps.SandboxCheckpoint
+}
+
+// CPUSignature returns the node's normalized CPU architecture + ISA signature.
+func (r *Registry) CPUSignature(nodeID string) string {
+	return r.Capabilities(nodeID).CPUSignature
+}
+
+// SandboxDataPort returns the active TCP port of the node's direct sandbox data-plane HTTP/WS
+// listener (0 when no sandboxes are running on that node or unsupported).
+func (r *Registry) SandboxDataPort(nodeID string) int {
+	return r.Capabilities(nodeID).SandboxDataPort
 }
 
 func (r *Registry) connCaps(c *conn) Capabilities {
@@ -808,9 +836,41 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 				return nil, ErrSandboxEgressUnsupported
 			}
 		}
+		if fk := cmd.GetForkSandbox(); fk != nil {
+			caps := r.connCaps(c)
+			if !caps.Sandboxes {
+				return nil, ErrSandboxesUnsupported
+			}
+			if mode := fk.GetTarget().GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
+				return nil, ErrSandboxEgressUnsupported
+			}
+		}
+		if ss := cmd.GetStartSandbox(); ss != nil {
+			caps := r.connCaps(c)
+			if !caps.Sandboxes {
+				return nil, ErrSandboxesUnsupported
+			}
+			if mode := ss.GetSpec().GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
+				return nil, ErrSandboxEgressUnsupported
+			}
+		}
+		if rs := cmd.GetResumeSandbox(); rs != nil {
+			caps := r.connCaps(c)
+			if !caps.Sandboxes {
+				return nil, ErrSandboxesUnsupported
+			}
+			if mode := rs.GetFallbackSpec().GetNetworkMode(); mode != "" && mode != string(core.SandboxNetworkIsolated) && !caps.SandboxEgressIsolation {
+				return nil, ErrSandboxEgressUnsupported
+			}
+		}
 		if cmd.GetDestroySandbox() != nil || cmd.GetSandboxFileOp() != nil ||
 			cmd.GetSandboxExposePort() != nil || cmd.GetSandboxSnapshotOp() != nil ||
-			cmd.GetSandboxPoolSync() != nil || cmd.GetSandboxUsage() != nil {
+			cmd.GetSandboxPoolSync() != nil || cmd.GetSandboxUsage() != nil ||
+			cmd.GetStopSandbox() != nil || cmd.GetStartSandbox() != nil ||
+			cmd.GetPauseSandbox() != nil || cmd.GetResumeSandbox() != nil ||
+			cmd.GetRevertSandbox() != nil || cmd.GetForkSandbox() != nil ||
+			cmd.GetSyncSandboxAuth() != nil || cmd.GetSandboxProcessOp() != nil ||
+			cmd.GetSandboxCodeOp() != nil {
 			if !r.connCaps(c).Sandboxes {
 				return nil, ErrSandboxesUnsupported
 			}
@@ -1034,12 +1094,26 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 			// An agent that can serve ingress and reports nothing has no listener.
 			c.ingress, c.ingressAt = hb.GetDbIngress(), now
 		}
+		var dataPortChanged bool
 		if c.caps.Sandboxes {
 			c.caps.SandboxEgressIsolation = hb.GetSandboxEgressIsolation()
 			c.sandboxStats = sbxStats
+			if newPort := int(hb.GetSandboxDataPort()); newPort != c.caps.SandboxDataPort {
+				c.caps.SandboxDataPort = newPort
+				dataPortChanged = true
+			}
 		}
+		hooks := r.hooks
+		r.mu.Unlock()
+		if dataPortChanged && hooks.OnSandboxDataPortChanged != nil {
+			go hooks.OnSandboxDataPortChanged(nodeID)
+		}
+		if deltas := hb.GetSandboxUsageDeltas(); len(deltas) > 0 && hooks.OnSandboxUsageDeltas != nil {
+			go hooks.OnSandboxUsageDeltas(nodeID, deltas)
+		}
+	} else {
+		r.mu.Unlock()
 	}
-	r.mu.Unlock()
 	at := time.Unix(hb.GetAtUnix(), 0)
 	if hb.GetAtUnix() == 0 {
 		at = r.now()

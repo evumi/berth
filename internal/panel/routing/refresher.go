@@ -89,6 +89,10 @@ type Refresher struct {
 	// pushed is told every node that confirmed a push (the ingress manager re-verifies the
 	// node's backends after a deployment changed instances); nil: nobody.
 	pushed func(nodeID string)
+	// Direct sandbox data-plane routing (P2d): one static path-prefix route per online node.
+	sandboxDataMu     sync.RWMutex
+	sandboxDataDomain string
+	sandboxDataPorts  SandboxDataPortSource
 
 	// clock decides whether a disconnected node still serves (presence); shared rule with the
 	// east-west proxies. refreshAt holds the one-shot re-render armed for each node's window end.
@@ -102,6 +106,21 @@ type Refresher struct {
 	retryN    int // consecutive failed rounds: the delay doubles from retryBase up to retryMax
 	retryBase time.Duration
 	retryMax  time.Duration
+}
+
+// SandboxDataPortSource reports the active direct sandbox data-plane TCP port for a worker node
+// (0 when no active sandboxes are running on that node).
+type SandboxDataPortSource interface {
+	SandboxDataPort(nodeID string) int
+}
+
+// SetSandboxData configures the P2d direct sandbox data-plane hostname (e.g. sbx.<baseDomain>)
+// and live node port source (*agentsrv.Registry).
+func (r *Refresher) SetSandboxData(domain string, src SandboxDataPortSource) {
+	r.sandboxDataMu.Lock()
+	r.sandboxDataDomain = strings.ToLower(strings.TrimSpace(domain))
+	r.sandboxDataPorts = src
+	r.sandboxDataMu.Unlock()
 }
 
 // RelayCaps tells whether a node's current agent connection serves the panel relay
@@ -301,6 +320,26 @@ func (r *Refresher) input(ctx context.Context) (Input, error) {
 		return sr.NodeID != "" && outOfService[sr.NodeID]
 	})
 	in := Input{Instances: insts, Services: services, Domains: domains, Certs: certs, Now: r.now(), Sleeping: sleeping, Previews: previews, StatusPageHosts: statusHosts, SandboxPreviewRoutes: sandboxRoutes}
+	r.sandboxDataMu.RLock()
+	sbxDomain := r.sandboxDataDomain
+	sbxPorts := r.sandboxDataPorts
+	r.sandboxDataMu.RUnlock()
+	if sbxDomain != "" && sbxPorts != nil {
+		in.SandboxDataDomain = sbxDomain
+		for _, n := range nodes {
+			if outOfService[n.ID] || n.BackendIP == "" {
+				continue
+			}
+			port := sbxPorts.SandboxDataPort(n.ID)
+			if port <= 0 {
+				continue
+			}
+			in.SandboxDataNodes = append(in.SandboxDataNodes, SandboxDataNode{
+				NodeID:      n.ID,
+				BackendAddr: net.JoinHostPort(n.BackendIP, strconv.Itoa(port)),
+			})
+		}
+	}
 	if r.edge != nil {
 		if in.Edge, err = r.edge.EdgeInput(ctx, domains); err != nil {
 			return Input{}, fmt.Errorf("edge table: %w", err)

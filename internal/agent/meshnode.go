@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/mesh"
 	"github.com/evumi/berth/internal/agent/netguard"
+	"github.com/evumi/berth/internal/agent/sandboxdata"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -200,6 +202,21 @@ func (m *meshRuntime) SandboxExec(ctx context.Context, req *agentpb.SandboxExecS
 func (m *meshRuntime) SandboxFileOp(ctx context.Context, req *agentpb.SandboxFileOp) (*agentpb.SandboxFileResult, error) {
 	return m.jobs.SandboxFileOp(ctx, req)
 }
+func (m *meshRuntime) SandboxStreamReadFile(ctx context.Context, sandboxID, orgID, filePath string, archiveTarGz bool, maxBytes int64, dst io.Writer) (int64, error) {
+	return m.jobs.SandboxStreamReadFile(ctx, sandboxID, orgID, filePath, archiveTarGz, maxBytes, dst)
+}
+func (m *meshRuntime) SandboxStreamWriteFile(ctx context.Context, sandboxID, orgID, filePath string, mode int, archiveTarGz bool, maxBytes int64, src io.Reader) (int64, error) {
+	return m.jobs.SandboxStreamWriteFile(ctx, sandboxID, orgID, filePath, mode, archiveTarGz, maxBytes, src)
+}
+func (m *meshRuntime) SandboxProcessOp(ctx context.Context, req *agentpb.SandboxProcessOp) (*agentpb.SandboxProcessResult, error) {
+	return m.jobs.SandboxProcessOp(ctx, req)
+}
+func (m *meshRuntime) SandboxWatchFiles(ctx context.Context, sandboxID, orgID, dirPath string, debounce time.Duration, emit func(sandboxdata.WatchEvent) bool) error {
+	return m.jobs.SandboxWatchFiles(ctx, sandboxID, orgID, dirPath, debounce, emit)
+}
+func (m *meshRuntime) SandboxCodeOp(ctx context.Context, req *agentpb.SandboxCodeOp) (*agentpb.SandboxCodeResult, error) {
+	return m.jobs.SandboxCodeOp(ctx, req)
+}
 func (m *meshRuntime) SandboxContainerIP(ctx context.Context, sandboxID, orgID string) (netip.Addr, error) {
 	return m.jobs.SandboxContainerIP(ctx, sandboxID, orgID)
 }
@@ -229,6 +246,27 @@ func (m *meshRuntime) SandboxStats(ctx context.Context) ([]*agentpb.SandboxStats
 }
 func (m *meshRuntime) SandboxUsage(ctx context.Context, req *agentpb.SandboxUsage) (*agentpb.SandboxUsageResult, error) {
 	return m.jobs.SandboxUsage(ctx, req)
+}
+func (m *meshRuntime) ProbeSandboxCheckpoint(ctx context.Context) bool {
+	return m.jobs.ProbeSandboxCheckpoint(ctx)
+}
+func (m *meshRuntime) StopSandbox(ctx context.Context, req *agentpb.StopSandbox) error {
+	return m.jobs.StopSandbox(ctx, req)
+}
+func (m *meshRuntime) StartSandbox(ctx context.Context, req *agentpb.StartSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.StartSandboxResult, error) {
+	return m.jobs.StartSandbox(ctx, req, proxy, hooks)
+}
+func (m *meshRuntime) PauseSandbox(ctx context.Context, req *agentpb.PauseSandbox) (*agentpb.PauseSandboxResult, error) {
+	return m.jobs.PauseSandbox(ctx, req)
+}
+func (m *meshRuntime) ResumeSandbox(ctx context.Context, req *agentpb.ResumeSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.ResumeSandboxResult, error) {
+	return m.jobs.ResumeSandbox(ctx, req, proxy, hooks)
+}
+func (m *meshRuntime) RevertSandbox(ctx context.Context, req *agentpb.RevertSandbox) error {
+	return m.jobs.RevertSandbox(ctx, req)
+}
+func (m *meshRuntime) ForkSandbox(ctx context.Context, req *agentpb.ForkSandbox, proxy *docker.SandboxProxyConfig, hooks *docker.SandboxCreateHooks) (*agentpb.CreateSandboxResult, error) {
+	return m.jobs.ForkSandbox(ctx, req, proxy, hooks)
 }
 func (m *meshRuntime) RemoveVolumes(ctx context.Context, req *agentpb.RemoveVolumes) ([]string, error) {
 	return m.rt().RemoveVolumes(ctx, req)

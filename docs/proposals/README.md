@@ -16,6 +16,7 @@
 | [多节点对象存储（自动负载均衡，兼作 CDN）](multi-node-object-storage.md) | VaultS3 原生 Raft 集群（3 或 5 个成员，每个成员一个钉在节点上的隐藏服务），Traefik 并池，公开桶走边缘缓存。**已实现 WP1、WP2a、WP2b、WP2c、WP3、WP4 和 CDN 的边缘存储主机**（未做：agent S3 网关、迁移、事件清理、线路 DNS；集群没有在真机上跑过，见 §2.3.2 的 G0.8） | M + L |
 | [多地域下的平台服务和数据库](regional-platform-services.md) | KV、队列、对象存储按地域就近，数据库首选主库地域和就近只读；先在真机测基线。**方案，未实现** | S（测量）+ M + L |
 | [隔离沙箱（Sandboxes）](sandboxes.md) | 面向 AI Agent 与代码解释器的短生命周期 gVisor 隔离容器（独立 `bsx-egress` 防火墙、容器内非 root `execio` 文件读写、流式 exec、MCP/SDK 接入、P1 预览端口与快照）。**已实现（P0a、P0b、P1a、P1b 全部完成）** | M + M |
+| [沙箱平台化演进（Sandbox Platform）](sandbox-platform.md) | 在现有 gVisor 沙箱上补齐真机基线、磁盘卷持久化与内存级暂停恢复（`runsc` Checkpoint/Restore）、直连数据面、机器令牌 + 单沙箱短时 `bst_` 凭据 + 代理凭据注入、三语言完整 SDK（PTY/后台进程/文件监听/代码解释器）与不可变计量账本（明确不做 microVM/GPU/桌面）。**已实现（P2a–P2f 全部完成）** | S–M + M + L + M–L + L + M |
 
 工作量记号：S 约几天，M 约一到两周，L 约三周以上（一人加 AI 辅助的粗估）。
 

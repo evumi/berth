@@ -100,10 +100,10 @@ type Server struct {
 	epoch      *agentpb.PanelEpoch
 	superseded atomic.Bool
 
-	volumeMu     sync.Mutex
-	volumes      map[string]*volumeTransfer
-	volumeReauth time.Duration // volumeReauthInterval; 0 re-verifies every chunk (tests)
-	volumeStall  time.Duration // 0: volumeStallLimit (tests shorten it)
+	volumeMu             sync.Mutex
+	volumes              map[string]*volumeTransfer
+	volumeReauth         time.Duration // volumeReauthInterval; 0 re-verifies every chunk (tests)
+	volumeStall          time.Duration // 0: volumeStallLimit (tests shorten it)
 	importMu             sync.Mutex
 	imports              map[string]*importOffer // database dumps offered to FetchImport
 	staticMu             sync.Mutex
@@ -494,7 +494,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			DBForwarderOffReason: hello.GetDbForwarderOffReason(), DatabaseImport: hello.GetDatabaseImport(), DBIngress: hello.GetDbIngress(),
 			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), RegionalCells: hello.GetRegionalCells(),
 			PublicUDP: hello.GetPublicUdp(), PublicTCPForwarder: hello.GetPublicTcpForwarder(), PublicTCPProxyProtocol: hello.GetPublicTcpProxyProtocol(),
-			Sandboxes: hello.GetSandboxes(), SandboxEgressIsolation: hello.GetSandboxEgressIsolation(), Runsc: hello.GetRunsc()},
+			Sandboxes: hello.GetSandboxes(), SandboxEgressIsolation: hello.GetSandboxEgressIsolation(), Runsc: hello.GetRunsc(),
+			SandboxCheckpoint: hello.GetSandboxCheckpoint(), CPUSignature: hello.GetCpuSignature(), SandboxDataPort: int(hello.GetSandboxDataPort())},
 		dataplane: hello.GetDataplane(),
 		otelSem:   make(chan struct{}, 4)}
 	s.reg.register(c)

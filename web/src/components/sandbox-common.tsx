@@ -15,6 +15,10 @@ const statusToneMap: Record<SandboxStatus, StatusTone> = {
   running: 'live',
   stopping: 'pending',
   stopped: 'idle',
+  starting: 'building',
+  pausing: 'pending',
+  paused: 'sleeping',
+  resuming: 'building',
   expired: 'sleeping',
   failed: 'failed',
 }
@@ -79,7 +83,8 @@ export function formatCountdown(ms: number): string {
 
 export function effectiveExpiryMs(sandbox: Pick<Sandbox, 'expires_at' | 'hard_expires_at'>): number {
   const idle = Date.parse(sandbox.expires_at)
-  const hard = Date.parse(sandbox.hard_expires_at)
+  const hardRaw = sandbox.hard_expires_at ? Date.parse(sandbox.hard_expires_at) : Number.NaN
+  const hard = Number.isFinite(hardRaw) && hardRaw > 0 ? hardRaw : Number.NaN
   if (Number.isFinite(idle) && Number.isFinite(hard)) return Math.min(idle, hard)
   if (Number.isFinite(idle)) return idle
   if (Number.isFinite(hard)) return hard
@@ -106,7 +111,11 @@ export function SandboxCountdown({ sandbox, className }: { sandbox: Sandbox; cla
   const remaining = Math.max(0, exp - now)
   const urgent = remaining <= 30_000
   const warning = !urgent && remaining <= 120_000
-  const hardLabel = st.ttlHardCap(fmtDateTime(lang, sandbox.hard_expires_at))
+  const hardMs = sandbox.hard_expires_at ? Date.parse(sandbox.hard_expires_at) : Number.NaN
+  const hardLabel =
+    sandbox.hard_expires_at && Number.isFinite(hardMs) && hardMs > 0
+      ? st.ttlHardCap(fmtDateTime(lang, sandbox.hard_expires_at))
+      : st.platformOps.persistentNoHardCap
 
   return (
     <Tooltip content={hardLabel}>

@@ -44,6 +44,8 @@ var AllowedScopes = []string{
 	oauth.ScopeCapabilitiesRead,
 	oauth.ScopeCapabilitiesWrite,
 	oauth.ScopePreviewsAccess,
+	oauth.ScopeSandboxesRead,
+	oauth.ScopeSandboxesWrite,
 }
 
 // AllowedScope reports whether s is permitted for a machine token.

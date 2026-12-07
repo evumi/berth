@@ -14,6 +14,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -121,6 +122,14 @@ type fakeSandboxAgent struct {
 	sendErr      error
 	createErr    string
 	exposedPorts map[int]bool
+	sent         []*agentpb.PanelMessage
+	checkpointOK bool
+}
+
+func (a *fakeSandboxAgent) SandboxCheckpoint(_ string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.checkpointOK
 }
 
 func newFakeSandboxAgent() *fakeSandboxAgent {
@@ -133,6 +142,7 @@ func newFakeSandboxAgent() *fakeSandboxAgent {
 func (a *fakeSandboxAgent) Send(_ context.Context, _ string, msg *agentpb.PanelMessage) (*agentpb.CommandResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.sent = append(a.sent, msg)
 	if a.sendErr != nil {
 		return nil, a.sendErr
 	}
@@ -223,6 +233,84 @@ func (a *fakeSandboxAgent) Send(_ context.Context, _ string, msg *agentpb.PanelM
 		}, nil
 	case *agentpb.PanelMessage_SandboxPoolSync:
 		return &agentpb.CommandResult{Ok: true}, nil
+	case *agentpb.PanelMessage_StopSandbox:
+		return &agentpb.CommandResult{Ok: true}, nil
+	case *agentpb.PanelMessage_StartSandbox:
+		return &agentpb.CommandResult{
+			Ok: true,
+			Result: &agentpb.CommandResult_StartSandbox{
+				StartSandbox: &agentpb.StartSandboxResult{ContainerId: "ctr_restarted_" + cmd.StartSandbox.GetSpec().GetSandboxId()},
+			},
+		}, nil
+	case *agentpb.PanelMessage_PauseSandbox:
+		return &agentpb.CommandResult{
+			Ok: true,
+			Result: &agentpb.CommandResult_PauseSandbox{
+				PauseSandbox: &agentpb.PauseSandboxResult{
+					CheckpointId: cmd.PauseSandbox.GetCheckpointId(),
+					SizeBytes:    256 << 20,
+					Sha256:       "ckptsha256",
+					CpuSignature: "linux/amd64:avx2",
+					Archived:     cmd.PauseSandbox.GetArchiveS3() != nil,
+				},
+			},
+		}, nil
+	case *agentpb.PanelMessage_ResumeSandbox:
+		return &agentpb.CommandResult{
+			Ok: true,
+			Result: &agentpb.CommandResult_ResumeSandbox{
+				ResumeSandbox: &agentpb.ResumeSandboxResult{
+					ContainerId:  "ctr_resumed_" + cmd.ResumeSandbox.GetSandboxId(),
+					RestoredMode: "memory",
+				},
+			},
+		}, nil
+	case *agentpb.PanelMessage_RevertSandbox:
+		return &agentpb.CommandResult{Ok: true}, nil
+	case *agentpb.PanelMessage_ForkSandbox:
+		return &agentpb.CommandResult{
+			Ok: true,
+			Result: &agentpb.CommandResult_CreateSandbox{
+				CreateSandbox: &agentpb.CreateSandboxResult{ContainerId: "ctr_fork_" + cmd.ForkSandbox.GetTarget().GetSandboxId()},
+			},
+		}, nil
+	case *agentpb.PanelMessage_SandboxProcessOp:
+		op := cmd.SandboxProcessOp
+		info := &agentpb.SandboxProcessInfo{
+			Id:          "proc_test1",
+			Tag:         op.GetTag(),
+			CmdSummary:  op.GetCmd(),
+			Status:      "running",
+			StartedUnix: time.Now().Unix(),
+		}
+		if op.GetProcessId() != "" {
+			info.Id = op.GetProcessId()
+		}
+		switch op.GetOp() {
+		case "list":
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxProcess{SandboxProcess: &agentpb.SandboxProcessResult{Processes: []*agentpb.SandboxProcessInfo{info}}}}, nil
+		case "logs":
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxProcess{SandboxProcess: &agentpb.SandboxProcessResult{Process: info, Logs: []byte("server ready\n")}}}, nil
+		default:
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxProcess{SandboxProcess: &agentpb.SandboxProcessResult{Process: info}}}, nil
+		}
+	case *agentpb.PanelMessage_SandboxCodeOp:
+		op := cmd.SandboxCodeOp
+		ctxInfo := &agentpb.SandboxCodeContext{Id: "ctx_py1", Language: "python", Cwd: "/home/user", Status: "ready", CreatedUnix: time.Now().Unix()}
+		switch op.GetOp() {
+		case "list_contexts":
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxCode{SandboxCode: &agentpb.SandboxCodeResult{Contexts: []*agentpb.SandboxCodeContext{ctxInfo}}}}, nil
+		case "run_code":
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxCode{SandboxCode: &agentpb.SandboxCodeResult{
+				Context:        ctxInfo,
+				Stdout:         "hello from kernel\n",
+				ExecutionCount: 1,
+				DurationMs:     5,
+				Results:        []*agentpb.SandboxCodeOutputItem{{Text: "42", Json: `{"answer":42}`}},
+			}}}, nil
+		default:
+			return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxCode{SandboxCode: &agentpb.SandboxCodeResult{Context: ctxInfo}}}, nil
+		}
 	}
 	return &agentpb.CommandResult{Ok: true}, nil
 }
@@ -1464,8 +1552,8 @@ func TestSandboxCustomTemplatesAPI(t *testing.T) {
 		CustomTemplates []core.CustomSandboxTemplate `json:"custom_templates"`
 	}
 	e.engA.must(200, "GET", oA+"/sandboxes/templates", nil, &listResp)
-	if len(listResp.Items) != 12 || len(listResp.CustomTemplates) != 0 {
-		t.Fatalf("initial templates = %d built-in, %d custom; want 12 and 0", len(listResp.Items), len(listResp.CustomTemplates))
+	if len(listResp.Items) != 13 || len(listResp.CustomTemplates) != 0 {
+		t.Fatalf("initial templates = %d built-in, %d custom; want 13 and 0", len(listResp.Items), len(listResp.CustomTemplates))
 	}
 
 	// Viewer and selected_projects cannot create custom templates.
@@ -1505,7 +1593,7 @@ func TestSandboxCustomTemplatesAPI(t *testing.T) {
 		CustomTemplates []core.CustomSandboxTemplate `json:"custom_templates"`
 	}
 	e.selA.must(200, "GET", oA+"/sandboxes/templates", nil, &selList)
-	if len(selList.Items) != 12 || len(selList.CustomTemplates) != 0 {
+	if len(selList.Items) != 13 || len(selList.CustomTemplates) != 0 {
 		t.Fatalf("selected_projects should not see org-wide custom templates: %+v", selList)
 	}
 
@@ -1896,5 +1984,406 @@ func TestProjectScopedMachineTokenBlocksAllSandboxRoutesAndCustomTemplates(t *te
 	}
 	if len(tplResp.CustomTemplates) != 0 {
 		t.Fatalf("listSandboxTemplates leaked custom_templates to project-scoped bearer: %+v", tplResp.CustomTemplates)
+	}
+}
+
+func TestSandboxScopedTokensMachineTokensProjectRoutesAndEgressSecrets(t *testing.T) {
+	e := newSandboxTestEnv(t, true)
+	ctx := context.Background()
+	oA := "/orgs/" + e.orgA
+
+	var pA, pB struct {
+		Project core.Project `json:"project"`
+	}
+	e.ownerA.must(201, "POST", oA+"/projects", map[string]any{"name": "ProjA"}, &pA)
+	e.ownerA.must(201, "POST", oA+"/projects", map[string]any{"name": "ProjB"}, &pB)
+
+	// 1. Create a project-scoped machine token with sandboxes:read + sandboxes:write via real API!
+	var mtResp struct {
+		Secret string `json:"secret"`
+	}
+	e.ownerA.must(201, "POST", oA+"/machine-tokens", map[string]any{
+		"name":            "sbx-runner-projA",
+		"project_id":      pA.Project.ID,
+		"role":            "eng",
+		"scopes":          []string{oauth.ScopeSandboxesRead, oauth.ScopeSandboxesWrite},
+		"expires_in_days": 30,
+	}, &mtResp)
+	if !strings.HasPrefix(mtResp.Secret, "bmt_") {
+		t.Fatalf("unexpected machine token prefix: %q", mtResp.Secret)
+	}
+
+	doBearer := func(token, method, path string, body any) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, err := json.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, apiPrefix+path, rdr)
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		e.s.mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Project-scoped machine token can create/list/get sandboxes under /projects/{projectA}/sandboxes
+	// with host-side egress_secrets (never echoed in plaintext!).
+	rec := doBearer(mtResp.Secret, "POST", oA+"/projects/"+pA.Project.ID+"/sandboxes", map[string]any{
+		"template":         "python",
+		"external_user_id": "tenant_user_1",
+		"egress_secrets": []map[string]any{{
+			"name":            "openai",
+			"target_base_url": "https://api.openai.com",
+			"header_name":     "Authorization",
+			"header_prefix":   "Bearer ",
+			"value":           "sk-super-secret-value-9999",
+			"env_base_url":    "OPENAI_BASE_URL",
+			"env_placeholder": "OPENAI_API_KEY",
+		}},
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("project-scoped create sandbox status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "sk-super-secret-value-9999") {
+		t.Fatalf("create sandbox response leaked egress secret plaintext: %s", rec.Body.String())
+	}
+	var sbxA core.Sandbox
+	if err := json.Unmarshal(rec.Body.Bytes(), &sbxA); err != nil {
+		t.Fatal(err)
+	}
+	if sbxA.ProjectID != pA.Project.ID || sbxA.NetworkMode != core.SandboxNetworkAllowlist {
+		t.Fatalf("unexpected project sandbox fields: %+v", sbxA)
+	}
+	if len(sbxA.EgressSecretsMeta) != 1 || sbxA.EgressSecretsMeta[0].Last4 != "9999" {
+		t.Fatalf("expected egress_secrets meta with last4=9999, got %+v", sbxA.EgressSecretsMeta)
+	}
+	if !slices.Contains(sbxA.EgressAllowlist, "api.openai.com") {
+		t.Fatalf("expected api.openai.com auto-added to egress_allowlist, got %+v", sbxA.EgressAllowlist)
+	}
+	// Verify agent received SecretValue + Redact entry over gRPC.
+	var foundEgressSecret bool
+	e.agent.mu.Lock()
+	sentCopy := slices.Clone(e.agent.sent)
+	e.agent.mu.Unlock()
+	for _, cmd := range sentCopy {
+		if cs := cmd.GetCreateSandbox(); cs != nil && cs.GetSandboxId() == sbxA.ID {
+			if len(cs.GetEgressSecrets()) == 1 && cs.GetEgressSecrets()[0].GetSecretValue() == "sk-super-secret-value-9999" &&
+				slices.Contains(cs.GetRedact(), "sk-super-secret-value-9999") {
+				foundEgressSecret = true
+			}
+		}
+	}
+	if !foundEgressSecret {
+		t.Fatal("agent CreateSandbox did not receive egress secret + redaction entry")
+	}
+
+	// Create a second sandbox in project B (as org owner).
+	var sbxB core.Sandbox
+	e.ownerA.must(201, "POST", oA+"/projects/"+pB.Project.ID+"/sandboxes", map[string]any{"template": "python"}, &sbxB)
+
+	// Project A machine token CANNOT access Project B or Sandbox B (returns 404).
+	if r := doBearer(mtResp.Secret, "GET", oA+"/projects/"+pB.Project.ID+"/sandboxes", nil); r.Code != http.StatusNotFound {
+		t.Fatalf("project A token accessing project B sandboxes = %d, want 404", r.Code)
+	}
+	if r := doBearer(mtResp.Secret, "GET", oA+"/projects/"+pA.Project.ID+"/sandboxes/"+sbxB.ID, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("project A token accessing sandbox B via project A URL = %d, want 404", r.Code)
+	}
+	// Project A machine token CAN read its own sandbox.
+	if r := doBearer(mtResp.Secret, "GET", oA+"/projects/"+pA.Project.ID+"/sandboxes/"+sbxA.ID, nil); r.Code != http.StatusOK {
+		t.Fatalf("project A token reading sandbox A = %d: %s", r.Code, r.Body.String())
+	}
+
+	// 2. Mint a single-sandbox scoped token (bst_v1.*) with ONLY exec + files:read.
+	rec = doBearer(mtResp.Secret, "POST", oA+"/projects/"+pA.Project.ID+"/sandboxes/"+sbxA.ID+"/tokens", map[string]any{
+		"capabilities": []string{"exec", "files:read"},
+		"ttl_seconds":  600,
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("issue sandbox token status = %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("token issue Cache-Control = %q, want no-store", got)
+	}
+	var tokRes core.SandboxTokenIssueResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &tokRes); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(tokRes.Token, "bst_v1.") || tokRes.JTI == "" || tokRes.Epoch != 1 {
+		t.Fatalf("unexpected token result: %+v", tokRes)
+	}
+
+	// Allowed: GET own sandbox, POST exec, GET files.
+	if r := doBearer(tokRes.Token, "GET", oA+"/sandboxes/"+sbxA.ID, nil); r.Code != http.StatusOK {
+		t.Fatalf("bst_v1 GET own sandbox = %d: %s", r.Code, r.Body.String())
+	}
+	if r := doBearer(tokRes.Token, "POST", oA+"/sandboxes/"+sbxA.ID+"/exec", map[string]any{"cmd": "echo hi"}); r.Code != http.StatusOK {
+		t.Fatalf("bst_v1 POST exec = %d: %s", r.Code, r.Body.String())
+	}
+	if r := doBearer(tokRes.Token, "GET", oA+"/sandboxes/"+sbxA.ID+"/files?list=1&path=/home/user", nil); r.Code != http.StatusOK {
+		t.Fatalf("bst_v1 GET files = %d: %s", r.Code, r.Body.String())
+	}
+
+	// Denied (403): PUT files (missing files:write), DELETE sandbox, POST tokens, access another sandbox, GET org.
+	if r := doBearer(tokRes.Token, "PUT", oA+"/sandboxes/"+sbxA.ID+"/files", map[string]any{"path": "/home/user/a.txt", "content": "x"}); r.Code != http.StatusForbidden {
+		t.Fatalf("bst_v1 PUT files without files:write = %d, want 403", r.Code)
+	}
+	if r := doBearer(tokRes.Token, "DELETE", oA+"/sandboxes/"+sbxA.ID, nil); r.Code != http.StatusForbidden {
+		t.Fatalf("bst_v1 DELETE sandbox = %d, want 403", r.Code)
+	}
+	if r := doBearer(tokRes.Token, "POST", oA+"/sandboxes/"+sbxA.ID+"/tokens", map[string]any{}); r.Code != http.StatusForbidden {
+		t.Fatalf("bst_v1 mint token = %d, want 403", r.Code)
+	}
+	if r := doBearer(tokRes.Token, "GET", oA+"/sandboxes/"+sbxB.ID, nil); r.Code != http.StatusNotFound {
+		t.Fatalf("bst_v1 accessing other sandbox = %d, want 404", r.Code)
+	}
+	if r := doBearer(tokRes.Token, "GET", oA+"/", nil); r.Code != http.StatusForbidden {
+		t.Fatalf("bst_v1 accessing org endpoint = %d, want 403", r.Code)
+	}
+
+	// 3. Single-JTI revocation invalidates tokRes immediately while a fresh token still works.
+	var tok2 core.SandboxTokenIssueResult
+	e.ownerA.must(201, "POST", oA+"/sandboxes/"+sbxA.ID+"/tokens", map[string]any{"capabilities": []string{"exec"}}, &tok2)
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+sbxA.ID+"/tokens/revoke", map[string]any{"jti": tokRes.JTI, "all": false}, nil)
+	if r := doBearer(tokRes.Token, "GET", oA+"/sandboxes/"+sbxA.ID, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked JTI token status = %d, want 401", r.Code)
+	}
+	if r := doBearer(tok2.Token, "GET", oA+"/sandboxes/"+sbxA.ID, nil); r.Code != http.StatusOK {
+		t.Fatalf("unrevoked sibling token status = %d, want 200", r.Code)
+	}
+
+	// 4. Epoch-bump revocation (all: true) invalidates tok2 and persists epoch=2 in DB.
+	var revAll struct {
+		Epoch int `json:"epoch"`
+	}
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+sbxA.ID+"/tokens/revoke", map[string]any{"all": true}, &revAll)
+	if revAll.Epoch != 2 {
+		t.Fatalf("revoke all epoch = %d, want 2", revAll.Epoch)
+	}
+	if r := doBearer(tok2.Token, "GET", oA+"/sandboxes/"+sbxA.ID, nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("epoch-revoked token status = %d, want 401", r.Code)
+	}
+	// Verify DB-level epoch bumped too.
+	dbSbx, err := e.db.Org(e.orgA).Sandbox(ctx, sbxA.ID)
+	if err != nil || dbSbx.TokenEpoch != 2 {
+		t.Fatalf("DB sandbox token_epoch = %d (err=%v), want 2", dbSbx.TokenEpoch, err)
+	}
+}
+
+func TestSandboxPersistenceReadOnlyStopStartPauseResumeAndFork(t *testing.T) {
+	e := newSandboxTestEnv(t, true)
+	oA := "/orgs/" + e.orgA
+
+	// 1. Persistent volume sandbox with disk_mb > memory_mb (breaks tmpfs 75% cap & 24h hard deadline).
+	var volSbx core.Sandbox
+	e.ownerA.must(201, "POST", oA+"/sandboxes", map[string]any{
+		"template":       "python",
+		"memory_mb":      256,
+		"disk_mb":        2048,
+		"storage_mode":   "volume",
+		"lifecycle_mode": "persistent",
+		"idle_action":    "stop",
+		"env":            map[string]string{"MY_SECRET": "keep-across-restart"},
+	}, &volSbx)
+	if volSbx.StorageMode != core.SandboxStorageVolume || volSbx.LifecycleMode != core.SandboxLifecyclePersistent || volSbx.IdleAction != core.SandboxIdleStop {
+		t.Fatalf("unexpected volume sandbox fields: %+v", volSbx)
+	}
+	if !volSbx.HardExpiresAt.IsZero() {
+		t.Fatalf("persistent sandbox must have zero hard_expires_at, got %v", volSbx.HardExpiresAt)
+	}
+	if !strings.HasPrefix(volSbx.VolumeName, "berth-sbx-") {
+		t.Fatalf("expected named volume berth-sbx-*, got %q", volSbx.VolumeName)
+	}
+
+	// 2. Pause without checkpoint capability returns 503 unless fallback="stop" is requested.
+	e.ownerA.must(503, "POST", oA+"/sandboxes/"+volSbx.ID+"/pause", map[string]any{}, nil)
+	var stoppedFallback core.Sandbox
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+volSbx.ID+"/pause", map[string]any{"fallback": "stop"}, &stoppedFallback)
+	if stoppedFallback.Status != core.SandboxStopped {
+		t.Fatalf("pause fallback=stop status = %s, want stopped", stoppedFallback.Status)
+	}
+
+	// 3. Start restores the stopped volume sandbox with its preserved encrypted secrets!
+	var started core.Sandbox
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+volSbx.ID+"/start", map[string]any{}, &started)
+	if started.Status != core.SandboxRunning || !strings.HasPrefix(started.ContainerID, "ctr_restarted_") {
+		t.Fatalf("unexpected started sandbox: %+v", started)
+	}
+	e.agent.mu.Lock()
+	var sawRestoredEnv bool
+	for _, cmd := range e.agent.sent {
+		if st := cmd.GetStartSandbox(); st != nil && st.GetSpec().GetSandboxId() == volSbx.ID {
+			if st.GetSpec().GetEnv()["MY_SECRET"] == "keep-across-restart" && st.GetSpec().GetVolumeName() == volSbx.VolumeName {
+				sawRestoredEnv = true
+			}
+		}
+	}
+	e.agent.mu.Unlock()
+	if !sawRestoredEnv {
+		t.Fatal("StartSandbox did not restore persisted env secret and volume_name")
+	}
+
+	// 4. Enable gVisor memory checkpointing on the node: Pause -> Resume ("memory").
+	e.agent.mu.Lock()
+	e.agent.checkpointOK = true
+	e.agent.mu.Unlock()
+
+	var paused core.Sandbox
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+volSbx.ID+"/pause", map[string]any{}, &paused)
+	if paused.Status != core.SandboxPaused || paused.CheckpointState != core.SandboxCheckpointLocal || paused.CheckpointID == "" {
+		t.Fatalf("unexpected paused sandbox: %+v", paused)
+	}
+	var resumed sandboxes.ResumeResult
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+volSbx.ID+"/resume", map[string]any{}, &resumed)
+	if resumed.RestoredMode != "memory" || resumed.Sandbox == nil || resumed.Sandbox.Status != core.SandboxRunning {
+		t.Fatalf("unexpected resume result: %+v", resumed)
+	}
+	if resumed.Sandbox.CheckpointState != core.SandboxCheckpointNone || resumed.Sandbox.CheckpointSizeBytes != 0 || resumed.Sandbox.CheckpointID != "" {
+		t.Fatalf("expected consumed local checkpoint metadata to be cleared after resume: %+v", resumed.Sandbox)
+	}
+
+	// 5. Fork rejects read-only + tmpfs (requires volume staging), and clones into a read-only
+	// volume sandbox on the same node.
+	e.ownerA.must(422, "POST", oA+"/sandboxes/"+volSbx.ID+"/fork", map[string]any{
+		"name":           "forked-invalid-ro-tmpfs",
+		"workspace_mode": "read-only",
+		"storage_mode":   "tmpfs",
+		"disk_mb":        128,
+	}, nil)
+	var forked core.Sandbox
+	e.ownerA.must(201, "POST", oA+"/sandboxes/"+volSbx.ID+"/fork", map[string]any{
+		"name":           "forked-review",
+		"workspace_mode": "read-only",
+		"storage_mode":   "volume",
+		"disk_mb":        256,
+	}, &forked)
+	if forked.Status != core.SandboxRunning || forked.NodeID != volSbx.NodeID || forked.WorkspaceMode != core.SandboxWorkspaceReadOnly {
+		t.Fatalf("unexpected forked sandbox: %+v", forked)
+	}
+
+	// 6. Read-only workspace rejects writes/deletes to /home/user/* while allowing /tmp/*.
+	e.ownerA.must(409, "PUT", oA+"/sandboxes/"+forked.ID+"/files", map[string]any{"path": "/home/user/mutate.txt", "content": "nope"}, nil)
+	e.ownerA.must(200, "PUT", oA+"/sandboxes/"+forked.ID+"/files", map[string]any{"path": "/tmp/scratch.txt", "content": "ok"}, nil)
+
+	// 7. Stop on ephemeral tmpfs sandbox returns 409.
+	var tmpfsFork core.Sandbox
+	e.ownerA.must(201, "POST", oA+"/sandboxes/"+volSbx.ID+"/fork", map[string]any{
+		"name":           "forked-tmpfs-ephemeral",
+		"workspace_mode": "workspace-write",
+		"storage_mode":   "tmpfs",
+		"lifecycle_mode": "ephemeral",
+		"disk_mb":        128,
+	}, &tmpfsFork)
+	e.ownerA.must(409, "POST", oA+"/sandboxes/"+tmpfsFork.ID+"/stop", map[string]any{}, nil)
+}
+
+func TestSandboxProcessesCodeInterpreterAndUsageLedger(t *testing.T) {
+	e := newSandboxTestEnv(t, true)
+	ctx := context.Background()
+	oA := "/orgs/" + e.orgA
+
+	var sbx core.Sandbox
+	e.ownerA.must(201, "POST", oA+"/sandboxes", map[string]any{
+		"template":         "code-interpreter",
+		"external_user_id": "cust_42",
+	}, &sbx)
+
+	// 1. Background processes lifecycle through Panel API.
+	var proc core.SandboxProcess
+	e.ownerA.must(201, "POST", oA+"/sandboxes/"+sbx.ID+"/processes", map[string]any{"cmd": "python3 -m http.server 8000", "tag": "web"}, &proc)
+	if proc.ID != "proc_test1" || proc.Tag != "web" {
+		t.Fatalf("unexpected process: %+v", proc)
+	}
+	var procList struct {
+		Items []core.SandboxProcess `json:"items"`
+	}
+	e.ownerA.must(200, "GET", oA+"/sandboxes/"+sbx.ID+"/processes", nil, &procList)
+	if len(procList.Items) != 1 {
+		t.Fatalf("expected 1 process, got %d", len(procList.Items))
+	}
+	var procLogs struct {
+		Logs string `json:"logs"`
+	}
+	e.ownerA.must(200, "GET", oA+"/sandboxes/"+sbx.ID+"/processes/"+proc.ID+"/logs?tail=1024", nil, &procLogs)
+	if !strings.Contains(procLogs.Logs, "server ready") {
+		t.Fatalf("unexpected logs: %q", procLogs.Logs)
+	}
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+sbx.ID+"/processes/"+proc.ID+"/input", map[string]any{"data": "ping\n"}, nil)
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+sbx.ID+"/processes/"+proc.ID+"/signal", map[string]any{"signal": "TERM"}, nil)
+	e.ownerA.must(204, "DELETE", oA+"/sandboxes/"+sbx.ID+"/processes/"+proc.ID, nil, nil)
+
+	// 2. Code interpreter contexts & execution.
+	var codeCtx core.SandboxCodeContext
+	e.ownerA.must(201, "POST", oA+"/sandboxes/"+sbx.ID+"/code/contexts", map[string]any{"language": "python"}, &codeCtx)
+	if codeCtx.ID != "ctx_py1" {
+		t.Fatalf("unexpected code context: %+v", codeCtx)
+	}
+	var runRes core.SandboxCodeRunResult
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+sbx.ID+"/code/run", map[string]any{"context_id": codeCtx.ID, "code": "6 * 7"}, &runRes)
+	if runRes.Stdout != "hello from kernel\n" || len(runRes.Results) != 1 || runRes.Results[0].Text != "42" {
+		t.Fatalf("unexpected code run result: %+v", runRes)
+	}
+	e.ownerA.must(200, "POST", oA+"/sandboxes/"+sbx.ID+"/code/contexts/"+codeCtx.ID+"/restart", map[string]any{}, &codeCtx)
+	e.ownerA.must(204, "DELETE", oA+"/sandboxes/"+sbx.ID+"/code/contexts/"+codeCtx.ID, nil, nil)
+
+	// 3. Stream file upload/download fallback via Panel.
+	rPut := e.ownerA.do("PUT", oA+"/sandboxes/"+sbx.ID+"/files/stream?path=/home/user/bin.dat", "raw-bytes-123")
+	if rPut.status != http.StatusOK {
+		t.Fatalf("PUT files/stream = %d: %s", rPut.status, string(rPut.body))
+	}
+	rGet := e.ownerA.do("GET", oA+"/sandboxes/"+sbx.ID+"/files/stream?path=/home/user/bin.dat", nil)
+	if rGet.status != http.StatusOK || string(rGet.body) != "raw-bytes-123" {
+		t.Fatalf("GET files/stream = %d body=%q", rGet.status, string(rGet.body))
+	}
+
+	// 4. Usage ledger: record slice, delete & prune sandbox, verify ledger survives query & CSV/NDJSON export!
+	if _, err := e.db.Org(e.orgA).InsertSandboxUsageSlice(ctx, &core.SandboxUsageSlice{
+		OrgID:             e.orgA,
+		SandboxID:         sbx.ID,
+		ExternalUserID:    "cust_42",
+		Template:          "code-interpreter",
+		NodeID:            sbx.NodeID,
+		State:             core.SandboxRunning,
+		StorageMode:       core.SandboxStorageTmpfs,
+		CPUMilli:          2000,
+		MemoryMB:          2048,
+		DiskMB:            1024,
+		WindowStart:       time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second),
+		DurationSeconds:   60,
+		VCPUSeconds:       120,
+		MemoryGiBSeconds:  120,
+		StorageGiBSeconds: 0,
+		ExecCount:         3,
+	}); err != nil {
+		t.Fatalf("insert usage slice: %v", err)
+	}
+	e.ownerA.must(204, "DELETE", oA+"/sandboxes/"+sbx.ID, nil, nil)
+	if _, err := e.db.System().PruneOldSandboxes(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("prune sandboxes: %v", err)
+	}
+
+	var usageResp struct {
+		Granularity string                    `json:"granularity"`
+		GroupBy     string                    `json:"group_by"`
+		Items       []core.SandboxUsageBucket `json:"items"`
+	}
+	e.ownerA.must(200, "GET", oA+"/sandboxes/usage?granularity=day&group_by=external_user&external_user_id=cust_42", nil, &usageResp)
+	if len(usageResp.Items) != 1 || usageResp.Items[0].ExternalUserID != "cust_42" || usageResp.Items[0].VCPUSeconds < 119.9 || usageResp.Items[0].ExecCount != 3 {
+		t.Fatalf("unexpected usage query response after sandbox prune: %+v", usageResp)
+	}
+
+	rCSV := e.ownerA.do("GET", oA+"/sandboxes/usage/export?format=csv&external_user_id=cust_42", nil)
+	if rCSV.status != http.StatusOK || !strings.Contains(rCSV.header.Get("Content-Type"), "text/csv") || !strings.Contains(string(rCSV.body), "cust_42") {
+		t.Fatalf("usage CSV export unexpected: code=%d ct=%q body=%q", rCSV.status, rCSV.header.Get("Content-Type"), string(rCSV.body))
+	}
+
+	rND := e.ownerA.do("GET", oA+"/sandboxes/usage/export?format=ndjson", nil)
+	if rND.status != http.StatusOK || !strings.Contains(rND.header.Get("Content-Type"), "ndjson") || !strings.Contains(string(rND.body), `"external_user_id":"cust_42"`) {
+		t.Fatalf("usage NDJSON export unexpected: code=%d ct=%q body=%q", rND.status, rND.header.Get("Content-Type"), string(rND.body))
 	}
 }

@@ -17,7 +17,8 @@ const (
 	reconcileRunningGrace  = 15 * time.Second
 )
 
-// RunReaper periodically destroys expired sandboxes and prunes old terminal records until ctx ends.
+// RunReaper periodically destroys expired sandboxes, resolves interrupted pause/resume
+// transitions, and prunes old terminal records until ctx ends.
 func (m *Manager) RunReaper(ctx context.Context) {
 	tick := time.NewTicker(m.reaperInterval)
 	defer tick.Stop()
@@ -27,12 +28,16 @@ func (m *Manager) RunReaper(ctx context.Context) {
 			return
 		case <-tick.C:
 			m.ReapOnce(ctx)
+		case <-m.pendingWake:
+			m.reconcilePendingTransitions(ctx)
 		}
 	}
 }
 
-// ReapOnce runs one expiry and retention sweep. Exported for tests and deterministic triggers.
+// ReapOnce runs one pending-transition recovery, expiry, and retention sweep. Exported for tests
+// and deterministic triggers.
 func (m *Manager) ReapOnce(ctx context.Context) {
+	m.reconcilePendingTransitions(ctx)
 	now := m.now()
 	refs, err := m.store.System().ExpiredSandboxes(ctx, now, reaperBatchLimit)
 	if err != nil {
@@ -52,6 +57,9 @@ func (m *Manager) ReapOnce(ctx context.Context) {
 	cutoff := now.Add(-time.Duration(core.SandboxRetentionDays) * 24 * time.Hour)
 	if _, err := m.store.System().PruneOldSandboxes(ctx, cutoff); err != nil {
 		m.log.Warn("reaper: prune old sandboxes", "err", err)
+	}
+	if _, err := m.store.System().PruneExpiredSandboxJTIs(ctx, now); err != nil {
+		m.log.Warn("reaper: prune expired sandbox jtis", "err", err)
 	}
 }
 
@@ -74,15 +82,45 @@ func (m *Manager) reapOne(ctx context.Context, ref core.SandboxRef, now time.Tim
 		}
 		return false
 	}
-	if !sbx.IsActive() {
+	if !sbx.IsActive() || sbx.Status == core.SandboxResuming {
+		// Unresolved resumes carry pre-pause expiry timestamps and must be reconciled (never
+		// destroyed by the expiry reaper before their checkpoint/restore outcome is known).
 		return false
 	}
 	// Re-check expiry under lock in case ExtendTimeout or activity refreshed expires_at.
-	expired := (!sbx.ExpiresAt.IsZero() && !sbx.ExpiresAt.After(now)) ||
-		(!sbx.HardExpiresAt.IsZero() && !sbx.HardExpiresAt.After(now))
-	if !expired {
+	hardExpired := !sbx.HardExpiresAt.IsZero() && !sbx.HardExpiresAt.After(now)
+	idleExpired := !sbx.ExpiresAt.IsZero() && !sbx.ExpiresAt.After(now)
+	if !hardExpired && !idleExpired {
 		return false
 	}
+	if !hardExpired && sbx.Status == core.SandboxRunning {
+		switch sbx.IdleAction {
+		case core.SandboxIdlePause:
+			fb := ""
+			if sbx.StorageMode == core.SandboxStorageVolume {
+				fb = "stop"
+			}
+			if _, perr := m.pauseLocked(ctx, ref.OrgID, "", ref.ID, PauseInput{Fallback: fb}); perr == nil {
+				return len(sbx.PreviewPorts) > 0
+			}
+			// If Pause left the sandbox in pausing (transport/timeout outcome unknown), do not
+			// destroy the potentially checkpointed container; wait for reconciliation instead.
+			if cur, err := os.Sandbox(ctx, ref.ID); err == nil && cur.Status == core.SandboxPausing {
+				m.log.Warn("reaper: idle pause outcome unknown, deferring to reconciliation", "sandbox", ref.ID)
+				return false
+			}
+			m.log.Warn("reaper: idle pause failed, falling back to expire", "sandbox", ref.ID)
+		case core.SandboxIdleStop:
+			if sbx.StorageMode == core.SandboxStorageVolume {
+				if _, serr := m.stopLocked(ctx, ref.OrgID, "", ref.ID, "idle stopped"); serr == nil {
+					return len(sbx.PreviewPorts) > 0
+				}
+				m.log.Warn("reaper: idle stop failed, falling back to expire", "sandbox", ref.ID)
+			}
+		}
+	}
+	m.settleBeforeTransition(ctx, sbx)
+	m.forgetMeteringState(ref.ID)
 	if ref.NodeID != "" {
 		m.bestEffortDestroy(ref.NodeID, ref.OrgID, ref.ID)
 	}
@@ -106,10 +144,19 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 		m.log.Warn("reconcile sandboxes: load active sandboxes", "node", node.ID, "err", err)
 		return
 	}
+	pausedRefs, err := m.store.System().PausedSandboxesByNode(ctx, node.ID)
+	if err != nil {
+		m.log.Warn("reconcile sandboxes: load paused sandboxes", "node", node.ID, "err", err)
+		return
+	}
 
 	activeByID := make(map[string]core.SandboxRef, len(activeRefs))
 	for _, ref := range activeRefs {
 		activeByID[ref.ID] = ref
+	}
+	pausedByID := make(map[string]core.SandboxRef, len(pausedRefs))
+	for _, ref := range pausedRefs {
+		pausedByID[ref.ID] = ref
 	}
 	reportedByID := make(map[string]*agentpb.RunningSandbox, len(hello.GetSandboxesRunning()))
 	refreshNeeded := false
@@ -119,7 +166,30 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 		sbxID := rs.GetSandboxId()
 		reportedByID[sbxID] = rs
 		if m.isCreating(sbxID) {
-			// In-flight Create owns this container; never destroy or mark stopped mid-create.
+			// In-flight Create/Start/Pause/Resume owns this container; never destroy or mark stopped mid-transition.
+			continue
+		}
+		if m.hasPendingTransition(sbxID) {
+			// A timed-out or cancelled Pause/Resume RequestId is still awaiting worker resolution.
+			// Defer reconciliation for every pausing state (an archived pause reports paused during
+			// S3 upload and may still roll back to running) and for non-running resuming containers.
+			// Only an already-running resuming container has reached its terminal restored state.
+			if ref, known := activeByID[sbxID]; known && ref.OrgID == rs.GetOrgId() && ref.Status == core.SandboxResuming && rs.GetState() == "running" {
+				// Fall through to finalizeResumedSandboxOnHello below (also clears pending).
+			} else {
+				m.wakePendingTransitions()
+				continue
+			}
+		}
+		if pref, isPaused := pausedByID[sbxID]; isPaused && pref.OrgID == rs.GetOrgId() {
+			// Checkpointed containers remain on disk in exited/paused state while paused; leave intact.
+			if pref.Status == core.SandboxPausing && rs.GetState() == "running" {
+				// Panel restarted mid-pause while container stayed running; restore running status.
+				m.reconcileStalePausingSandbox(ctx, pref, true, false, now)
+				if m.reconcileRunningPreviews(ctx, pref, rs.GetPreviews()) {
+					refreshNeeded = true
+				}
+			}
 			continue
 		}
 		ref, known := activeByID[sbxID]
@@ -129,12 +199,31 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 			continue
 		}
 		if rs.GetState() != "running" {
+			if ref.Status == core.SandboxResuming {
+				// Preserve the retained checkpoint container when a resume was interrupted by a
+				// panel restart; revert the row back to paused so the caller can retry Resume.
+				if m.revertStaleResumingSandbox(ctx, ref, "sandbox resume did not complete before node reconnect", now) {
+					refreshNeeded = true
+				}
+				continue
+			}
 			// Sandboxes never auto-restart after container exit or node reboot.
-			m.bestEffortDestroy(node.ID, ref.OrgID, ref.ID)
+			// Preserve persistent named volumes instead of destroying them.
+			if ref.StorageMode == core.SandboxStorageVolume {
+				m.bestEffortStop(node.ID, ref.OrgID, ref.ID, true)
+			} else {
+				m.bestEffortDestroy(node.ID, ref.OrgID, ref.ID)
+			}
 			if m.stopReconciledSandbox(ctx, ref, "sandbox container exited on node", now) {
 				refreshNeeded = true
 			}
 			continue
+		}
+		if ref.Status == core.SandboxResuming {
+			// Panel restarted (or command timed out) after the worker restored the checkpoint
+			// but before Resume committed running status. Finalize running state and release the
+			// consumed checkpoint metadata so operations and quota accounting recover cleanly.
+			m.finalizeResumedSandboxOnHello(ctx, node.ID, ref, rs, now)
 		}
 		// Prune any persisted preview ports whose agent TCP forwarders are no longer live
 		// (e.g. after an agent restart) so Traefik/Edge drop stale routes immediately.
@@ -150,6 +239,10 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 		if m.isCreating(ref.ID) {
 			continue
 		}
+		if m.hasPendingTransition(ref.ID) {
+			m.wakePendingTransitions()
+			continue
+		}
 		switch ref.Status {
 		case core.SandboxCreating:
 			if !ref.CreatedAt.IsZero() && now.Sub(ref.CreatedAt) < reconcileCreatingGrace {
@@ -158,15 +251,39 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 			if m.failStaleCreatingSandbox(ctx, ref, "sandbox creation did not complete before node reconnect", now) {
 				refreshNeeded = true
 			}
-		case core.SandboxRunning:
+		case core.SandboxRunning, core.SandboxStarting:
 			// Grace window protects a freshly started sandbox whose CreateSandbox reached the
 			// agent just after the agent built its Hello snapshot.
-			if !ref.CreatedAt.IsZero() && now.Sub(ref.CreatedAt) < reconcileRunningGrace {
+			if ref.Status == core.SandboxRunning && !ref.CreatedAt.IsZero() && now.Sub(ref.CreatedAt) < reconcileRunningGrace {
 				continue
 			}
-			if m.stopReconciledSandbox(ctx, ref, "sandbox container missing after node reconnect", now) {
+			reason := "sandbox container missing after node reconnect"
+			if ref.Status == core.SandboxStarting {
+				reason = "sandbox start did not complete before node reconnect"
+			}
+			if m.stopReconciledSandbox(ctx, ref, reason, now) {
 				refreshNeeded = true
 			}
+		case core.SandboxResuming:
+			if m.revertStaleResumingSandbox(ctx, ref, "sandbox resume did not complete before node reconnect", now) {
+				refreshNeeded = true
+			}
+		}
+	}
+
+	for _, pref := range pausedRefs {
+		if pref.Status != core.SandboxPausing || m.isCreating(pref.ID) {
+			continue
+		}
+		if m.hasPendingTransition(pref.ID) {
+			m.wakePendingTransitions()
+			continue
+		}
+		rs, seen := reportedByID[pref.ID]
+		stillRunning := seen && rs.GetState() == "running"
+		hasPausedContainer := seen && rs.GetState() != "running"
+		if m.reconcileStalePausingSandbox(ctx, pref, stillRunning, hasPausedContainer, now) {
+			refreshNeeded = true
 		}
 	}
 
@@ -175,6 +292,7 @@ func (m *Manager) ReconcileHello(ctx context.Context, node core.Node, hello *age
 	}
 
 	if hello.GetSandboxes() {
+		m.SyncAuthToNode(ctx, node.ID)
 		settings, err := m.PlatformSettings(ctx)
 		if err != nil {
 			m.log.Warn("reconcile sandboxes: load platform settings", "node", node.ID, "err", err)
@@ -248,8 +366,27 @@ func (m *Manager) DrainNode(ctx context.Context, nodeID string) error {
 func (m *Manager) drainOne(ctx context.Context, nodeID string, ref core.SandboxRef, now time.Time) bool {
 	unlock := m.lockSandbox(ref.ID)
 	defer unlock()
+	os := m.store.Org(ref.OrgID)
+	if sbx, err := os.Sandbox(ctx, ref.ID); err == nil && sbx.StorageMode == core.SandboxStorageVolume {
+		// Preserve named workspace volume & secrets across node drain for persistent sandboxes.
+		m.bestEffortStop(nodeID, ref.OrgID, ref.ID, true)
+		return m.stopReconciledSandboxLocked(ctx, ref, "node drained", now)
+	}
 	m.bestEffortDestroy(nodeID, ref.OrgID, ref.ID)
 	return m.stopReconciledSandboxLocked(ctx, ref, "node drained", now)
+}
+
+func (m *Manager) bestEffortStop(nodeID, orgID, sandboxID string, keepVolume bool) {
+	if m.agents == nil || nodeID == "" {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), defaultDestroyTimeout)
+	defer cancel()
+	_, _ = m.agents.Send(sctx, nodeID, &agentpb.PanelMessage{
+		Cmd: &agentpb.PanelMessage_StopSandbox{
+			StopSandbox: &agentpb.StopSandbox{SandboxId: sandboxID, OrgId: orgID, KeepVolume: keepVolume},
+		},
+	})
 }
 
 func (m *Manager) stopReconciledSandbox(ctx context.Context, ref core.SandboxRef, reason string, now time.Time) bool {
@@ -263,11 +400,13 @@ func (m *Manager) stopReconciledSandboxLocked(ctx context.Context, ref core.Sand
 	sbx, err := os.Sandbox(ctx, ref.ID)
 	hadPreview := false
 	containerID := ref.ContainerID
+	keepSecrets := false
 	if err == nil {
 		if !sbx.IsActive() {
 			return false
 		}
 		hadPreview = len(sbx.PreviewPorts) > 0
+		keepSecrets = sbx.StorageMode == core.SandboxStorageVolume
 		if containerID == "" {
 			containerID = sbx.ContainerID
 		}
@@ -276,7 +415,9 @@ func (m *Manager) stopReconciledSandboxLocked(ctx context.Context, ref core.Sand
 		m.log.Warn("mark reconciled sandbox stopped", "sandbox", ref.ID, "err", err)
 		return false
 	}
-	_ = os.ClearSandboxSecrets(ctx, ref.ID)
+	if !keepSecrets {
+		_ = os.ClearSandboxSecrets(ctx, ref.ID)
+	}
 	if hadPreview {
 		_ = os.UpdateSandboxPreviewPorts(ctx, ref.ID, nil)
 	}
@@ -304,6 +445,110 @@ func (m *Manager) failStaleCreatingSandbox(ctx context.Context, ref core.Sandbox
 	if hadPreview {
 		_ = os.UpdateSandboxPreviewPorts(ctx, ref.ID, nil)
 	}
+	return hadPreview
+}
+
+func (m *Manager) revertStaleResumingSandbox(ctx context.Context, ref core.SandboxRef, reason string, now time.Time) bool {
+	unlock := m.lockSandbox(ref.ID)
+	defer unlock()
+
+	os := m.store.Org(ref.OrgID)
+	sbx, err := os.Sandbox(ctx, ref.ID)
+	if err != nil || sbx.Status != core.SandboxResuming {
+		return false
+	}
+	hadPreview := len(sbx.PreviewPorts) > 0
+	if err := os.UpdateSandboxState(ctx, ref.ID, core.SandboxPaused, sbx.ContainerID, reason, now); err != nil {
+		m.log.Warn("revert stale resuming sandbox to paused", "sandbox", ref.ID, "err", err)
+		return false
+	}
+	if hadPreview {
+		_ = os.UpdateSandboxPreviewPorts(ctx, ref.ID, nil)
+	}
+	m.clearPendingTransition(ref.ID, "")
+	return hadPreview
+}
+
+func (m *Manager) finalizeResumedSandboxOnHello(ctx context.Context, nodeID string, ref core.SandboxRef, rs *agentpb.RunningSandbox, now time.Time) {
+	unlock := m.lockSandbox(ref.ID)
+	defer unlock()
+
+	os := m.store.Org(ref.OrgID)
+	sbx, err := os.Sandbox(ctx, ref.ID)
+	if err != nil || sbx.Status != core.SandboxResuming {
+		return
+	}
+	idleSec := sbx.IdleTimeoutSeconds
+	if idleSec <= 0 {
+		idleSec = core.DefaultSandboxIdleTimeoutSeconds
+	}
+	idleDur := time.Duration(idleSec) * time.Second
+	var hardExp time.Time
+	if sbx.LifecycleMode != core.SandboxLifecyclePersistent {
+		if du := rs.GetDeadlineUnix(); du > 0 {
+			hardExp = time.Unix(du, 0).UTC()
+		} else {
+			hardExp = now.Add(core.MaxSandboxHardLifetime)
+		}
+	}
+	expiresAt := clampExpiry(now.Add(idleDur), hardExp)
+	if !hardExp.IsZero() {
+		if err := os.SetSandboxHardExpiresAt(ctx, sbx.ID, hardExp); err != nil {
+			m.log.Warn("reconcile sandboxes: set resumed hard expiry", "sandbox", ref.ID, "err", err)
+		}
+	}
+	containerID := rs.GetContainerId()
+	if containerID == "" {
+		containerID = sbx.ContainerID
+	}
+	if err := os.UpdateSandboxRunning(ctx, sbx.ID, nodeID, containerID, expiresAt); err != nil {
+		m.log.Warn("reconcile sandboxes: finalize resumed sandbox running", "sandbox", ref.ID, "err", err)
+		return
+	}
+	if sbx.CheckpointState == core.SandboxCheckpointLocal || sbx.CheckpointState == core.SandboxCheckpointArchived {
+		_ = os.UpdateSandboxCheckpoint(ctx, sbx.ID, core.SandboxCheckpointNone, "", "", 0, "")
+		if sbx.CheckpointKey != "" {
+			m.deleteCheckpointArchiveBestEffort(ctx, ref.OrgID, sbx.CheckpointKey)
+		}
+	}
+	_ = os.UpdateSandboxMeteredAt(ctx, sbx.ID, now)
+	m.clearPendingTransition(ref.ID, "")
+}
+
+func (m *Manager) reconcileStalePausingSandbox(ctx context.Context, ref core.SandboxRef, stillRunning, hasPausedContainer bool, now time.Time) bool {
+	unlock := m.lockSandbox(ref.ID)
+	defer unlock()
+
+	os := m.store.Org(ref.OrgID)
+	sbx, err := os.Sandbox(ctx, ref.ID)
+	if err != nil || sbx.Status != core.SandboxPausing {
+		return false
+	}
+	if stillRunning {
+		if sbx.CheckpointState == core.SandboxCheckpointLocal && sbx.CheckpointCPUSig == "" && sbx.CheckpointKey == "" {
+			_ = os.UpdateSandboxCheckpoint(ctx, ref.ID, core.SandboxCheckpointNone, "", "", 0, "")
+		}
+		_ = os.UpdateSandboxState(ctx, ref.ID, core.SandboxRunning, sbx.ContainerID, "", time.Time{})
+		m.clearPendingTransition(ref.ID, "")
+		return false
+	}
+	hadPreview := len(sbx.PreviewPorts) > 0
+	if sbx.CheckpointID != "" && hasPausedContainer {
+		_ = os.UpdateSandboxState(ctx, ref.ID, core.SandboxPaused, sbx.ContainerID, "", now)
+		if hadPreview {
+			_ = os.UpdateSandboxPreviewPorts(ctx, ref.ID, nil)
+		}
+		m.clearPendingTransition(ref.ID, "")
+		return hadPreview
+	}
+	if sbx.CheckpointState == core.SandboxCheckpointLocal && sbx.CheckpointCPUSig == "" && sbx.CheckpointKey == "" {
+		_ = os.UpdateSandboxCheckpoint(ctx, ref.ID, core.SandboxCheckpointNone, "", "", 0, "")
+	}
+	_ = os.UpdateSandboxState(ctx, ref.ID, core.SandboxStopped, sbx.ContainerID, "sandbox pause did not complete before node reconnect", now)
+	if hadPreview {
+		_ = os.UpdateSandboxPreviewPorts(ctx, ref.ID, nil)
+	}
+	m.clearPendingTransition(ref.ID, "")
 	return hadPreview
 }
 

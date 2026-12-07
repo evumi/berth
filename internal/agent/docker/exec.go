@@ -262,9 +262,11 @@ func (p *ExecProcess) Signal(ctx context.Context, sig syscall.Signal) (int, erro
 		}
 		return 0, nil
 	}
+	if p.execTag != "" && sig == syscall.SIGKILL {
+		killSandboxExecInContainer(ctx, p.cli, p.containerID, p.execTag)
+	}
 	n, err := signalSession("/proc", in.PID, p.containerID, sig, syscall.Kill)
 	if errors.Is(err, ErrExecNotVisibleOnHost) && p.execTag != "" && sig == syscall.SIGKILL {
-		killSandboxExecInContainer(ctx, p.cli, p.containerID, p.execTag)
 		return 1, nil
 	}
 	return n, err

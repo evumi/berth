@@ -187,3 +187,85 @@ func TestEmbeddedHandler(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 }
+
+func TestOriginMetaReplacementAndOGImage(t *testing.T) {
+	shell := `<!doctype html><html><head><meta property="og:image" content="__BERTH_ORIGIN__/og-image.png"><meta name="twitter:image" content="__BERTH_ORIGIN__/og-image.png"></head><body></body></html>`
+	pngBytes := []byte("\x89PNG\r\n\x1a\nfake")
+	h := New(fstest.MapFS{
+		"_shell.html":  {Data: []byte(shell)},
+		"og-image.png": {Data: pngBytes},
+	})
+
+	// 1. Loopback Traefik HTTPS request emits absolute https:// origin.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "http://berth.example.com/", nil)
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `content="https://berth.example.com/og-image.png"`) ||
+		strings.Contains(rec.Body.String(), "__BERTH_ORIGIN__") {
+		t.Fatalf("HTTPS forwarded origin not applied: %q", rec.Body.String())
+	}
+
+	// 2. Direct TLS request emits https:// origin.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "https://berth.example.com:8443/", nil)
+	req.TLS = &tls.ConnectionState{}
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `content="https://berth.example.com:8443/og-image.png"`) {
+		t.Fatalf("TLS origin not applied: %q", rec.Body.String())
+	}
+
+	// 3. Untrusted non-loopback X-Forwarded-Proto is ignored (stays http://).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "http://berth.example.com/", nil)
+	req.RemoteAddr = "203.0.113.9:12345"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `content="http://berth.example.com/og-image.png"`) {
+		t.Fatalf("untrusted X-Forwarded-Proto was trusted: %q", rec.Body.String())
+	}
+
+	// 4. Malformed Host header falls back cleanly to relative /og-image.png (zero injection).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "http://berth.example.com/", nil)
+	req.Host = `evil.com"><script>alert(1)</script>`
+	h.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `content="/og-image.png"`) || strings.Contains(rec.Body.String(), "evil.com") {
+		t.Fatalf("malformed host was reflected: %q", rec.Body.String())
+	}
+
+	// 5. /og-image.png is served as image/png.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "http://berth.example.com/og-image.png", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "image/png") {
+		t.Fatalf("og-image status=%d type=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+
+	// 6. Configured canonical origin overrides bridge proxy RemoteAddr and spoofed Host headers.
+	canonical := NewWithOrigin(fstest.MapFS{
+		"_shell.html": {Data: []byte(shell)},
+	}, func(*http.Request) string { return "https://panel.example.com/" })
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "http://spoofed.invalid/", nil)
+	req.RemoteAddr = "172.18.0.2:41234"
+	canonical.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `content="https://panel.example.com/og-image.png"`) ||
+		strings.Contains(rec.Body.String(), "spoofed.invalid") {
+		t.Fatalf("canonical origin not applied: %q", rec.Body.String())
+	}
+
+	// 7. Malformed origin resolver result falls back cleanly to validated request origin.
+	badOrigin := NewWithOrigin(fstest.MapFS{
+		"_shell.html": {Data: []byte(shell)},
+	}, func(*http.Request) string { return "javascript:alert(1)" })
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "http://berth.example.com/", nil)
+	req.RemoteAddr = "127.0.0.1:43210"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	badOrigin.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), `content="https://berth.example.com/og-image.png"`) ||
+		strings.Contains(rec.Body.String(), "javascript:") {
+		t.Fatalf("invalid resolver origin was not rejected: %q", rec.Body.String())
+	}
+}

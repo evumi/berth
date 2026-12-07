@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	posixpath "path"
 	"slices"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
+	"github.com/evumi/berth/internal/panel/ids"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/sandboxes"
 	"github.com/evumi/berth/internal/panel/store"
@@ -37,8 +39,11 @@ type SandboxesManager interface {
 	UpdatePlatformSettings(ctx context.Context, settings core.SandboxPlatformSettings) error
 	Create(ctx context.Context, orgID, actorUserID string, in sandboxes.CreateInput) (*core.Sandbox, error)
 	List(ctx context.Context, orgID, status, nodeID string, limit int) ([]core.Sandbox, error)
+	ListFiltered(ctx context.Context, orgID string, f store.SandboxFilter) ([]core.Sandbox, error)
 	Get(ctx context.Context, orgID, sandboxID string) (*core.Sandbox, error)
 	Stats(ctx context.Context, orgID, sandboxID string) (*core.SandboxStats, error)
+	IssueToken(ctx context.Context, orgID, actorUserID, sandboxID string, in sandboxes.IssueTokenInput) (*core.SandboxTokenIssueResult, error)
+	RevokeTokens(ctx context.Context, orgID, actorUserID, sandboxID, jti string, revokeAll bool) (int, error)
 	OpenExecStream(ctx context.Context, orgID, sandboxID string, req core.SandboxExecRequest) (core.SandboxExecStream, error)
 	Exec(ctx context.Context, orgID, sandboxID string, req core.SandboxExecRequest) (*sandboxes.ExecResult, error)
 	ReadFile(ctx context.Context, orgID, sandboxID, filePath string) (*core.SandboxFileResult, error)
@@ -47,12 +52,32 @@ type SandboxesManager interface {
 	DeleteFile(ctx context.Context, orgID, sandboxID, filePath string) error
 	ExtendTimeout(ctx context.Context, orgID, sandboxID string, idleTimeoutSec int) (*core.Sandbox, error)
 	Kill(ctx context.Context, orgID, sandboxID, reason string) (*core.Sandbox, error)
+	Stop(ctx context.Context, orgID, actorUserID, sandboxID string) (*core.Sandbox, error)
+	Start(ctx context.Context, orgID, actorUserID, sandboxID string) (*core.Sandbox, error)
+	Pause(ctx context.Context, orgID, actorUserID, sandboxID string, in sandboxes.PauseInput) (*core.Sandbox, error)
+	Resume(ctx context.Context, orgID, actorUserID, sandboxID string, in sandboxes.ResumeInput) (*sandboxes.ResumeResult, error)
+	Revert(ctx context.Context, orgID, actorUserID, sandboxID, snapshotID string) (*core.Sandbox, error)
+	Fork(ctx context.Context, orgID, actorUserID, sourceSandboxID string, in sandboxes.ForkInput) (*core.Sandbox, error)
 	Delete(ctx context.Context, orgID, sandboxID string) error
 	ExposePort(ctx context.Context, orgID, sandboxID string, containerPort int, protected bool) (*sandboxes.ExposePortResult, error)
 	UnexposePort(ctx context.Context, orgID, sandboxID string, containerPort int) error
 	CreateSnapshot(ctx context.Context, orgID, actorUserID, sandboxID, name string) (*core.SandboxSnapshot, error)
 	ListSnapshots(ctx context.Context, orgID string) ([]core.SandboxSnapshot, error)
 	DeleteSnapshot(ctx context.Context, orgID, snapID string) error
+	StartProcess(ctx context.Context, orgID, sandboxID string, in sandboxes.ProcessStartInput) (*core.SandboxProcess, error)
+	ListProcesses(ctx context.Context, orgID, sandboxID string) ([]core.SandboxProcess, error)
+	GetProcess(ctx context.Context, orgID, sandboxID, procID string) (*core.SandboxProcess, error)
+	ProcessLogs(ctx context.Context, orgID, sandboxID, procID string, tailBytes int) ([]byte, error)
+	SendProcessInput(ctx context.Context, orgID, sandboxID, procID string, data []byte) error
+	SignalProcess(ctx context.Context, orgID, sandboxID, procID, signal string) error
+	KillProcess(ctx context.Context, orgID, sandboxID, procID string) error
+	CreateCodeContext(ctx context.Context, orgID, sandboxID string, in sandboxes.CodeContextInput) (*core.SandboxCodeContext, error)
+	ListCodeContexts(ctx context.Context, orgID, sandboxID string) ([]core.SandboxCodeContext, error)
+	DeleteCodeContext(ctx context.Context, orgID, sandboxID, ctxID string) error
+	RestartCodeContext(ctx context.Context, orgID, sandboxID, ctxID string) (*core.SandboxCodeContext, error)
+	RunCode(ctx context.Context, orgID, sandboxID string, in sandboxes.CodeRunInput) (*core.SandboxCodeRunResult, error)
+	QueryUsage(ctx context.Context, orgID string, q store.SandboxUsageQuery) ([]core.SandboxUsageBucket, error)
+	ListUsageSlices(ctx context.Context, orgID string, q store.SandboxUsageQuery) ([]core.SandboxUsageSlice, error)
 }
 
 var _ SandboxesManager = (*sandboxes.Manager)(nil)
@@ -61,6 +86,7 @@ const (
 	sandboxCreatesPerMinute   = 20
 	sandboxExecsPerMinute     = 120
 	sandboxFilesPerMinute     = 120
+	sandboxTokenOpsPerMinute  = 60
 	sandboxExecBodyLimit      = 2 << 20 // fits up to 1 MiB base64 stdin + JSON overhead
 	sandboxWriteFileBodyLimit = 6 << 20 // fits up to 4 MiB base64 file + JSON overhead
 	sandboxExecSubprotocol    = "berth-sandbox.v1"
@@ -145,7 +171,7 @@ func (c *sandboxWSCounter) release(org, user, node string) {
 	dec(c.byNode, node)
 }
 
-func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng func(http.Handler) http.Handler) {
+func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng, projEng func(http.Handler) http.Handler) {
 	r.Get("/sandboxes/templates", s.listSandboxTemplates)
 	r.With(orgEng).Post("/sandboxes/templates", s.createSandboxTemplate)
 	r.With(orgWide).Get("/sandboxes/templates/{template}", s.getSandboxTemplate)
@@ -153,6 +179,8 @@ func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng func(http.Handler) 
 	r.With(orgEng).Delete("/sandboxes/templates/{template}", s.deleteSandboxTemplate)
 	r.With(orgWide).Get("/sandboxes/snapshots", s.listSandboxSnapshots)
 	r.With(orgEng).Delete("/sandboxes/snapshots/{snapshot}", s.deleteSandboxSnapshot)
+	r.With(orgWide).Get("/sandboxes/usage", s.querySandboxUsage)
+	r.With(orgWide).Get("/sandboxes/usage/export", s.exportSandboxUsage)
 	r.With(orgWide).Get("/sandboxes", s.listSandboxes)
 	r.With(orgEng).Post("/sandboxes", s.createSandbox)
 	r.With(orgWide).Get("/sandboxes/{sandbox}", s.getSandbox)
@@ -163,18 +191,118 @@ func (s *server) sandboxRoutes(r chi.Router, orgWide, orgEng func(http.Handler) 
 	r.With(orgEng).Get("/sandboxes/{sandbox}/files", s.getSandboxFiles)
 	r.With(orgEng).Put("/sandboxes/{sandbox}/files", s.putSandboxFile)
 	r.With(orgEng).Delete("/sandboxes/{sandbox}/files", s.deleteSandboxFile)
+	r.With(orgEng).Get("/sandboxes/{sandbox}/files/stream", s.getSandboxFileStream)
+	r.With(orgEng).Put("/sandboxes/{sandbox}/files/stream", s.putSandboxFileStream)
 	r.With(orgEng).Patch("/sandboxes/{sandbox}/timeout", s.patchSandboxTimeout)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/stop", s.stopSandbox)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/start", s.startSandbox)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/pause", s.pauseSandbox)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/resume", s.resumeSandbox)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/revert", s.revertSandbox)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/fork", s.forkSandbox)
 	r.With(orgEng).Post("/sandboxes/{sandbox}/kill", s.killSandbox)
 	r.With(orgEng).Delete("/sandboxes/{sandbox}", s.deleteSandbox)
 	r.With(orgEng).Post("/sandboxes/{sandbox}/ports", s.exposeSandboxPort)
 	r.With(orgEng).Delete("/sandboxes/{sandbox}/ports/{port}", s.unexposeSandboxPort)
 	r.With(orgEng).Post("/sandboxes/{sandbox}/snapshots", s.createSandboxSnapshot)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/tokens", s.issueSandboxToken)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/tokens/revoke", s.revokeSandboxTokens)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/processes", s.startSandboxProcess)
+	r.With(orgWide).Get("/sandboxes/{sandbox}/processes", s.listSandboxProcesses)
+	r.With(orgWide).Get("/sandboxes/{sandbox}/processes/{proc}", s.getSandboxProcess)
+	r.With(orgWide).Get("/sandboxes/{sandbox}/processes/{proc}/logs", s.getSandboxProcessLogs)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/processes/{proc}/input", s.sendSandboxProcessInput)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/processes/{proc}/signal", s.signalSandboxProcess)
+	r.With(orgEng).Delete("/sandboxes/{sandbox}/processes/{proc}", s.killSandboxProcess)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/code/contexts", s.createSandboxCodeContext)
+	r.With(orgWide).Get("/sandboxes/{sandbox}/code/contexts", s.listSandboxCodeContexts)
+	r.With(orgEng).Delete("/sandboxes/{sandbox}/code/contexts/{context}", s.deleteSandboxCodeContext)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/code/contexts/{context}/restart", s.restartSandboxCodeContext)
+	r.With(orgEng).Post("/sandboxes/{sandbox}/code/run", s.runSandboxCode)
+
+	// Project-scoped sandbox routes: accessible to project-scoped machine tokens and
+	// selected_projects members with strict project isolation (cross-project sandbox ID = 404).
+	// Role guards (projEng) run before requireProjectSandbox so viewers receive 403 on write routes.
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/templates", s.listSandboxTemplates)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/usage", s.querySandboxUsage)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/usage/export", s.exportSandboxUsage)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes", s.listSandboxes)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes", s.createSandbox)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}", s.getSandbox)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/stats", s.getSandboxStats)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/exec", s.execSandbox)
+	r.With(projEng, s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/exec/ws", s.execSandboxWS)
+	r.With(projEng, s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/terminal", s.sandboxTerminal)
+	r.With(projEng, s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/files", s.getSandboxFiles)
+	r.With(projEng, s.requireProjectSandbox).Put("/projects/{project}/sandboxes/{sandbox}/files", s.putSandboxFile)
+	r.With(projEng, s.requireProjectSandbox).Delete("/projects/{project}/sandboxes/{sandbox}/files", s.deleteSandboxFile)
+	r.With(projEng, s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/files/stream", s.getSandboxFileStream)
+	r.With(projEng, s.requireProjectSandbox).Put("/projects/{project}/sandboxes/{sandbox}/files/stream", s.putSandboxFileStream)
+	r.With(projEng, s.requireProjectSandbox).Patch("/projects/{project}/sandboxes/{sandbox}/timeout", s.patchSandboxTimeout)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/stop", s.stopSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/start", s.startSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/pause", s.pauseSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/resume", s.resumeSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/revert", s.revertSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/fork", s.forkSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/kill", s.killSandbox)
+	r.With(projEng, s.requireProjectSandbox).Delete("/projects/{project}/sandboxes/{sandbox}", s.deleteSandbox)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/tokens", s.issueSandboxToken)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/tokens/revoke", s.revokeSandboxTokens)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/processes", s.startSandboxProcess)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/processes", s.listSandboxProcesses)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/processes/{proc}", s.getSandboxProcess)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/processes/{proc}/logs", s.getSandboxProcessLogs)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/processes/{proc}/input", s.sendSandboxProcessInput)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/processes/{proc}/signal", s.signalSandboxProcess)
+	r.With(projEng, s.requireProjectSandbox).Delete("/projects/{project}/sandboxes/{sandbox}/processes/{proc}", s.killSandboxProcess)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/code/contexts", s.createSandboxCodeContext)
+	r.With(s.requireProjectSandbox).Get("/projects/{project}/sandboxes/{sandbox}/code/contexts", s.listSandboxCodeContexts)
+	r.With(projEng, s.requireProjectSandbox).Delete("/projects/{project}/sandboxes/{sandbox}/code/contexts/{context}", s.deleteSandboxCodeContext)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/code/contexts/{context}/restart", s.restartSandboxCodeContext)
+	r.With(projEng, s.requireProjectSandbox).Post("/projects/{project}/sandboxes/{sandbox}/code/run", s.runSandboxCode)
+}
+
+// requireProjectSandbox ensures {project} is accessible in this org and, when {sandbox} is
+// present in the route, that the sandbox belongs to {project} (else 404).
+func (s *server) requireProjectSandbox(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		projID := chi.URLParam(r, "project")
+		if projID == "" {
+			s.writeError(w, r, notFound("project"))
+			return
+		}
+		if _, err := s.org(r).Project(ctx, projID); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		if sbxID := chi.URLParam(r, "sandbox"); sbxID != "" {
+			if s.d.Sandboxes == nil {
+				s.writeError(w, r, unavailable("sandboxes"))
+				return
+			}
+			sbx, err := s.d.Sandboxes.Get(ctx, membership(r).OrgID, sbxID)
+			if err != nil {
+				s.writeError(w, r, err)
+				return
+			}
+			if sbx.ProjectID != projID {
+				s.writeError(w, r, notFound("sandbox"))
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *server) sandboxCtx(r *http.Request) context.Context {
 	ctx := r.Context()
 	if u := s.user(r); u != nil {
 		ctx = sandboxes.WithActor(ctx, u.ID)
+	}
+	if routeProj := strings.TrimSpace(chi.URLParam(r, "project")); routeProj != "" || s.isProjectScoped(r) {
+		ctx = sandboxes.WithProjectScope(ctx, routeProj)
 	}
 	return ctx
 }
@@ -186,6 +314,8 @@ func normalizeSandbox(sbx *core.Sandbox) *core.Sandbox {
 	out := *sbx
 	out.EnvCiphertext = nil
 	out.EnvNonce = nil
+	out.EgressSecretsCiphertext = nil
+	out.EgressSecretsNonce = nil
 	if out.EnvMeta == nil {
 		out.EnvMeta = []core.SandboxEnvMeta{}
 	}
@@ -437,9 +567,18 @@ func (s *server) listSandboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orgID := membership(r).OrgID
-	status := strings.TrimSpace(r.URL.Query().Get("status"))
-	nodeID := strings.TrimSpace(r.URL.Query().Get("node_id"))
-	sbxs, err := s.d.Sandboxes.List(r.Context(), orgID, status, nodeID, limit)
+	projectID := strings.TrimSpace(chi.URLParam(r, "project"))
+	if projectID == "" {
+		projectID = strings.TrimSpace(r.URL.Query().Get("project_id"))
+	}
+	f := store.SandboxFilter{
+		Status:         strings.TrimSpace(r.URL.Query().Get("status")),
+		NodeID:         strings.TrimSpace(r.URL.Query().Get("node_id")),
+		ProjectID:      projectID,
+		ExternalUserID: strings.TrimSpace(r.URL.Query().Get("external_user_id")),
+		Limit:          limit,
+	}
+	sbxs, err := s.d.Sandboxes.ListFiltered(r.Context(), orgID, f)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -469,6 +608,23 @@ func (s *server) createSandbox(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if routeProj := strings.TrimSpace(chi.URLParam(r, "project")); routeProj != "" {
+		if in.ProjectID != "" && strings.TrimSpace(in.ProjectID) != routeProj {
+			s.writeError(w, r, invalid("project_id", "project_id must match the URL project"))
+			return
+		}
+		in.ProjectID = routeProj
+		in.ProjectScoped = true
+	}
+	if s.isProjectScoped(r) {
+		in.ProjectScoped = true
+	}
+	if in.ProjectScoped {
+		if strings.TrimSpace(in.TemplateID) != "" || strings.HasPrefix(strings.TrimSpace(in.Template), ids.SandboxTemplate+"_") {
+			s.writeError(w, r, notFound("template"))
+			return
+		}
+	}
 	if strings.TrimSpace(in.RegistryCredentialID) != "" && !core.CanManageOrg(m.Role) {
 		s.writeError(w, r, &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "only owners can change image pull credentials", Field: "registry_credential_id"})
 		return
@@ -478,6 +634,195 @@ func (s *server) createSandbox(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sbx, err := s.d.Sandboxes.Create(s.sandboxCtx(r), orgID, user.ID, in)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, normalizeSandbox(sbx))
+}
+
+func (s *server) issueSandboxToken(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	orgID := membership(r).OrgID
+	user := s.user(r)
+	if ok, wait := s.sandboxTokenOps.allow(orgID+":"+user.ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(int(wait.Seconds())+1, 1)))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many sandbox token requests; try again shortly"})
+		return
+	}
+	var in sandboxes.IssueTokenInput
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	sandboxID := chi.URLParam(r, "sandbox")
+	res, err := s.d.Sandboxes.IssueToken(s.sandboxCtx(r), orgID, user.ID, sandboxID, in)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+type revokeSandboxTokensReq struct {
+	JTI string `json:"jti"`
+	All *bool  `json:"all"`
+}
+
+func (s *server) revokeSandboxTokens(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	orgID := membership(r).OrgID
+	user := s.user(r)
+	if ok, wait := s.sandboxTokenOps.allow(orgID+":"+user.ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(int(wait.Seconds())+1, 1)))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many sandbox token revocation requests; try again shortly"})
+		return
+	}
+	var req revokeSandboxTokensReq
+	if err := decodeOptional(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	revokeAll := req.JTI == ""
+	if req.All != nil {
+		revokeAll = *req.All
+	}
+	sandboxID := chi.URLParam(r, "sandbox")
+	epoch, err := s.d.Sandboxes.RevokeTokens(s.sandboxCtx(r), orgID, user.ID, sandboxID, req.JTI, revokeAll)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.termReg.recheck(orgID, "")
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "epoch": epoch})
+}
+
+func (s *server) stopSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	orgID := membership(r).OrgID
+	sbx, err := s.d.Sandboxes.Stop(s.sandboxCtx(r), orgID, s.user(r).ID, chi.URLParam(r, "sandbox"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.termReg.recheck(orgID, "")
+	writeJSON(w, http.StatusOK, normalizeSandbox(sbx))
+}
+
+func (s *server) startSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	orgID := membership(r).OrgID
+	sbx, err := s.d.Sandboxes.Start(s.sandboxCtx(r), orgID, s.user(r).ID, chi.URLParam(r, "sandbox"))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, normalizeSandbox(sbx))
+}
+
+func (s *server) pauseSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	var in sandboxes.PauseInput
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	orgID := membership(r).OrgID
+	sbx, err := s.d.Sandboxes.Pause(s.sandboxCtx(r), orgID, s.user(r).ID, chi.URLParam(r, "sandbox"), in)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	s.termReg.recheck(orgID, "")
+	writeJSON(w, http.StatusOK, normalizeSandbox(sbx))
+}
+
+func (s *server) resumeSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	var in sandboxes.ResumeInput
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	orgID := membership(r).OrgID
+	res, err := s.d.Sandboxes.Resume(s.sandboxCtx(r), orgID, s.user(r).ID, chi.URLParam(r, "sandbox"), in)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	res.Sandbox = normalizeSandbox(res.Sandbox)
+	writeJSON(w, http.StatusOK, res)
+}
+
+type revertSandboxReq struct {
+	SnapshotID string `json:"snapshot_id"`
+}
+
+func (s *server) revertSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	orgID := membership(r).OrgID
+	sandboxID := chi.URLParam(r, "sandbox")
+	if _, err := s.d.Sandboxes.Get(r.Context(), orgID, sandboxID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var req revertSandboxReq
+	if err := decode(w, r, &req, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	sbx, err := s.d.Sandboxes.Revert(s.sandboxCtx(r), orgID, s.user(r).ID, sandboxID, req.SnapshotID)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, normalizeSandbox(sbx))
+}
+
+func (s *server) forkSandbox(w http.ResponseWriter, r *http.Request) {
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	orgID := membership(r).OrgID
+	user := s.user(r)
+	if ok, wait := s.sandboxCreates.allow(orgID+":"+user.ID, s.now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(max(int(wait.Seconds())+1, 1)))
+		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many sandbox creations; try again shortly"})
+		return
+	}
+	var in sandboxes.ForkInput
+	if err := decodeOptional(w, r, &in, defaultBodyLimit); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if routeProj := strings.TrimSpace(chi.URLParam(r, "project")); routeProj != "" {
+		in.ProjectID = routeProj
+	}
+	sbx, err := s.d.Sandboxes.Fork(s.sandboxCtx(r), orgID, user.ID, chi.URLParam(r, "sandbox"), in)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -693,11 +1038,37 @@ type sandboxWSErrorFrame struct {
 	Message string `json:"message"`
 }
 
-// sandboxWSAccess re-checks that the caller's session/grant and org eng membership are still valid.
-func (s *server) sandboxWSAccess(ctx context.Context, orgID, userID string, sessionHash []byte, grantID string) error {
+// sandboxWSAccess re-checks that the caller's session/grant/token and org or project eng membership are still valid.
+func (s *server) sandboxWSAccess(ctx context.Context, orgID, projectID, userID string, sessionHash []byte, grantID string, bearer *auth.Bearer, rawToken string) error {
 	cctx, cancel := context.WithTimeout(ctx, terminalCheck)
 	defer cancel()
 	gone := func(err error) bool { return errors.Is(err, core.ErrNotFound) }
+	if bearer != nil && bearer.IsSandboxToken() {
+		if rawToken == "" {
+			return forbidden("your sandbox token is no longer valid")
+		}
+		if sa, ok := s.d.Sandboxes.(auth.BearerAuthenticator); ok {
+			if _, err := sa.AuthenticateBearer(cctx, rawToken); err != nil {
+				return forbidden("your sandbox token is no longer valid")
+			}
+			return nil
+		}
+		sbx, err := s.d.Store.Org(orgID).Sandbox(cctx, bearer.SandboxID)
+		if err != nil || !sbx.IsActive() || (sbx.TokenEpoch > 0 && bearer.SandboxEpoch < sbx.TokenEpoch) {
+			return forbidden("your sandbox token is no longer valid")
+		}
+		return nil
+	}
+	if bearer != nil && bearer.IsMachine() {
+		mt, err := s.d.Store.Org(orgID).MachineToken(cctx, bearer.MachineTokenID)
+		if err != nil || !mt.RevokedAt.IsZero() || (!mt.ExpiresAt.IsZero() && !mt.ExpiresAt.After(s.now())) {
+			return forbidden("your machine token is no longer valid")
+		}
+		if projectID != "" && mt.ProjectID != "" && mt.ProjectID != projectID {
+			return forbidden("your machine token is no longer valid")
+		}
+		return nil
+	}
 	if sessionHash != nil {
 		u, err := s.d.Store.System().SessionUser(cctx, sessionHash, s.now())
 		if gone(err) || (err == nil && u.ID != userID) {
@@ -711,6 +1082,16 @@ func (s *server) sandboxWSAccess(ctx context.Context, orgID, userID string, sess
 			return forbidden("your access to this sandbox was revoked")
 		}
 	}
+	if projectID != "" {
+		_, effRole, err := s.effectiveProjectRoleForUser(cctx, orgID, projectID, userID)
+		if gone(err) {
+			return forbidden("your access to this sandbox was revoked")
+		}
+		if err == nil && !core.CanEditArchitecture(effRole) {
+			return forbidden("your access to this sandbox was revoked")
+		}
+		return nil
+	}
 	m, err := s.d.Store.System().Membership(cctx, orgID, userID)
 	if gone(err) {
 		return forbidden("your access to this sandbox was revoked")
@@ -722,6 +1103,14 @@ func (s *server) sandboxWSAccess(ctx context.Context, orgID, userID string, sess
 		}
 	}
 	return nil
+}
+
+func bearerTokenFromRequest(r *http.Request) string {
+	scheme, tok, ok := strings.Cut(strings.TrimSpace(r.Header.Get("Authorization")), " ")
+	if ok && strings.EqualFold(scheme, "Bearer") {
+		return strings.TrimSpace(tok)
+	}
+	return ""
 }
 
 func (s *server) execSandboxWS(w http.ResponseWriter, r *http.Request) {
@@ -785,8 +1174,10 @@ func (s *server) execSandboxWS(w http.ResponseWriter, r *http.Request) {
 	sctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
+	projectID := strings.TrimSpace(chi.URLParam(r, "project"))
+	rawTok := bearerTokenFromRequest(r)
 	checkAccessAndLiveness := func() (code, msg string, ok bool) {
-		if aerr := s.sandboxWSAccess(sctx, h.org, h.user, h.session, h.grant); aerr != nil {
+		if aerr := s.sandboxWSAccess(sctx, h.org, projectID, h.user, h.session, h.grant, bearer, rawTok); aerr != nil {
 			return "revoked", aerr.Error(), false
 		}
 		cctx, ccancel := context.WithTimeout(sctx, terminalCheck)
@@ -795,7 +1186,7 @@ func (s *server) execSandboxWS(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(lerr, core.ErrNotFound) {
 			return codeNotFound, "the sandbox is no longer running", false
 		}
-		if lerr == nil && (cur.Status != core.SandboxRunning || cur.ContainerID != sbx.ContainerID || cur.NodeID != sbx.NodeID) {
+		if lerr == nil && (cur.Status != core.SandboxRunning || cur.ContainerID != sbx.ContainerID || cur.NodeID != sbx.NodeID || (projectID != "" && cur.ProjectID != projectID)) {
 			return codeNotFound, "the sandbox is no longer running", false
 		}
 		return "", "", true
@@ -1145,6 +1536,91 @@ func (s *server) allowSandboxFileOp(w http.ResponseWriter, r *http.Request) bool
 		return false
 	}
 	return true
+}
+
+func (s *server) getSandboxFileStream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	if !s.allowSandboxFileOp(w, r) {
+		return
+	}
+	orgID := membership(r).OrgID
+	sandboxID := chi.URLParam(r, "sandbox")
+	if _, err := s.d.Sandboxes.Get(r.Context(), orgID, sandboxID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	filePath := r.URL.Query().Get("path")
+	if strings.TrimSpace(filePath) == "" {
+		s.writeError(w, r, invalid("path", "path is required"))
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "tar.gz") {
+		s.writeError(w, r, invalid("format", "directory tar.gz streaming requires the direct worker data_url endpoint"))
+		return
+	}
+	res, err := s.d.Sandboxes.ReadFile(s.sandboxCtx(r), orgID, sandboxID, filePath)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.Itoa(len(res.Data)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Data)
+}
+
+func (s *server) putSandboxFileStream(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.d.Sandboxes == nil {
+		s.writeError(w, r, unavailable("sandboxes"))
+		return
+	}
+	if !s.allowSandboxFileOp(w, r) {
+		return
+	}
+	orgID := membership(r).OrgID
+	sandboxID := chi.URLParam(r, "sandbox")
+	if _, err := s.d.Sandboxes.Get(r.Context(), orgID, sandboxID); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	filePath := r.URL.Query().Get("path")
+	if strings.TrimSpace(filePath) == "" {
+		s.writeError(w, r, invalid("path", "path is required"))
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("format")), "tar.gz") {
+		s.writeError(w, r, invalid("format", "directory tar.gz streaming requires the direct worker data_url endpoint"))
+		return
+	}
+	mode := 0
+	if rawMode := strings.TrimSpace(r.URL.Query().Get("mode")); rawMode != "" {
+		v, err := strconv.ParseInt(rawMode, 8, 32)
+		if err != nil || v < 0 || v > 0o777 {
+			s.writeError(w, r, invalid("mode", "mode must be a valid POSIX permission between 0 and 0777"))
+			return
+		}
+		mode = int(v)
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, int64(core.MaxSandboxFileBytes)+1))
+	if err != nil {
+		s.writeError(w, r, invalid("body", "could not read upload body"))
+		return
+	}
+	if len(data) > core.MaxSandboxFileBytes {
+		s.writeError(w, r, &Error{Status: http.StatusRequestEntityTooLarge, Code: codeTooLarge, Message: "panel fallback stream is limited to 4 MiB; use direct data_url for larger files"})
+		return
+	}
+	res, err := s.d.Sandboxes.WriteFile(s.sandboxCtx(r), orgID, sandboxID, filePath, data, mode)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sandboxFileWriteResp{Path: posixpath.Clean(filePath), Size: res.Size})
 }
 
 func (s *server) getSandboxFiles(w http.ResponseWriter, r *http.Request) {
@@ -1555,8 +2031,8 @@ func (s *server) sandboxTerminal(w http.ResponseWriter, r *http.Request) {
 	s.relaySandboxTerminal(sctx, cancel, c, sess, plan, h, r, os)
 }
 
-func (s *server) sandboxTerminalAccess(ctx context.Context, h *terminalHandle, sbx *core.Sandbox) *termError {
-	if err := s.sandboxWSAccess(ctx, h.org, h.user, h.session, h.grant); err != nil {
+func (s *server) sandboxTerminalAccess(ctx context.Context, h *terminalHandle, projectID string, sbx *core.Sandbox, bearer *auth.Bearer, rawTok string) *termError {
+	if err := s.sandboxWSAccess(ctx, h.org, projectID, h.user, h.session, h.grant, bearer, rawTok); err != nil {
 		return errRevoked
 	}
 	cctx, cancel := context.WithTimeout(ctx, terminalCheck)
@@ -1566,7 +2042,7 @@ func (s *server) sandboxTerminalAccess(ctx context.Context, h *terminalHandle, s
 		return &termError{"not_found", "the sandbox is no longer running"}
 	}
 	if err == nil {
-		if cur.Status == core.SandboxRunning && cur.ContainerID == sbx.ContainerID && cur.NodeID == sbx.NodeID {
+		if cur.Status == core.SandboxRunning && cur.ContainerID == sbx.ContainerID && cur.NodeID == sbx.NodeID && (projectID == "" || cur.ProjectID == projectID) {
 			return nil
 		}
 		return &termError{"not_found", "the sandbox is no longer running"}
@@ -1667,11 +2143,14 @@ func (s *server) relaySandboxTerminal(ctx context.Context, cancel context.Cancel
 		}
 	}()
 
+	projectID := strings.TrimSpace(chi.URLParam(r, "project"))
+	bearer := auth.BearerFrom(r.Context())
+	rawTok := bearerTokenFromRequest(r)
 	go func() {
 		t := time.NewTicker(cfg.check)
 		defer t.Stop()
 		check := func() bool {
-			if te := s.sandboxTerminalAccess(ctx, h, plan.sbx); te != nil && ctx.Err() == nil {
+			if te := s.sandboxTerminalAccess(ctx, h, projectID, plan.sbx, bearer, rawTok); te != nil && ctx.Err() == nil {
 				mu.Lock()
 				revoked = te
 				stopped.Store(true)

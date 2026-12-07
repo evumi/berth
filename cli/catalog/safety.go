@@ -27,15 +27,16 @@ var secretInputs = map[string]bool{
 // oneTimeCredentials are the answer keys of commands that also hand out a credential shown
 // once. Over MCP those values are replaced; the CLI prints them as before.
 var oneTimeCredentials = map[string][]string{
-	"api-token create":         {"secret"},
-	"org machine-token-create": {"secret"},
+	"api-token create":           {"secret"},
+	"org machine-token-create":   {"secret"},
 	"service deploy-hook-create": {"token", "url"},
-	"org invite":               {"url"},
-	"org invite-renew":         {"url"},
-	"preview share":            {"url"},
-	"node join-token":          {"token", "command"},
-	"platform reset-password":  {"url"},
-	"sandbox port-expose":      {"access_token"},
+	"org invite":                 {"url"},
+	"org invite-renew":           {"url"},
+	"preview share":              {"url"},
+	"node join-token":            {"token", "command"},
+	"platform reset-password":    {"url"},
+	"sandbox port-expose":        {"access_token"},
+	"sandbox token-create":       {"token"},
 }
 
 // destructivePosts are POST commands that remove, overwrite or invalidate state; every other
@@ -85,6 +86,12 @@ var destructivePosts = map[string]bool{
 	"service backup-restore":       true,
 	"sandbox exec":                 true, // executes arbitrary commands inside the sandbox
 	"sandbox kill":                 true, // immediately terminates and destroys the sandbox container
+	"sandbox stop":                 true, // stops the running sandbox container
+	"sandbox pause":                true, // suspends the running sandbox container
+	"sandbox revert":               true, // overwrites /home/user with a workspace snapshot
+	"sandbox token-revoke":         true, // invalidates active sandbox data-plane tokens
+	"sandbox proc-start":           true, // executes arbitrary background commands inside the sandbox
+	"sandbox code-run":             true, // executes arbitrary code inside the sandbox interpreter
 }
 
 // isDestructive: reads never are; PUT, PATCH and DELETE replace or remove what is there; a

@@ -4,7 +4,9 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A lightweight, self-hosted PaaS. Deploy GitHub, GitLab, and Gitea repositories, Docker images, Compose apps, and Workers to your own Linux servers, with one place to manage releases, domains, HTTPS, PR previews, databases, OpenTelemetry, and multiple nodes.
+A lightweight, self-hosted PaaS. Deploy GitHub, GitLab, and Gitea repositories, Docker images, Compose apps, Workers, and gVisor sandboxes to your own Linux servers, with one place to manage releases, domains, HTTPS, PR previews, databases, OpenTelemetry, and multiple nodes.
+
+<p align="center"><img src="docs/assets/social-preview.png" alt="Berth — Self-hosted PaaS for apps & AI agents" width="100%"></p>
 
 **Start with the [deployment guide](docs/DEPLOYMENT.md).** It covers single-server installation, wildcard previews, public node domains, agent connection domains, multi-node networking, CLI operations, verification, and troubleshooting. You can also give it to an AI operator to follow step by step. Features below describe the current source; when installing a published release, check that version's capabilities and `--help` output.
 

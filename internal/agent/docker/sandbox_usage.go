@@ -12,6 +12,7 @@ import (
 	"github.com/moby/moby/client"
 
 	"github.com/evumi/berth/internal/agentpb"
+	"github.com/evumi/berth/internal/core"
 )
 
 // minSandboxCPUDelta is the smallest wall-clock gap between two CPU samples used to compute a
@@ -158,6 +159,19 @@ func (r *Runtime) SandboxUsage(ctx context.Context, req *agentpb.SandboxUsage) (
 	homeLimit := int64(0)
 	tmpLimit := int64(64 << 20)
 	readonlyRootfs := true
+	homeFstype := "tmpfs"
+	homeReadOnly := false
+	if ins.Config != nil {
+		if ins.Config.Labels[LabelSandboxStorage] == string(core.SandboxStorageVolume) || ins.Config.Labels[LabelSandboxVolume] != "" {
+			homeFstype = "volume"
+		}
+		if ins.Config.Labels[LabelSandboxWorkspace] == string(core.SandboxWorkspaceReadOnly) {
+			homeReadOnly = true
+		}
+		if mb, perr := strconv.ParseInt(ins.Config.Labels[LabelSandboxDisk], 10, 64); perr == nil && mb > 0 {
+			homeLimit = mb << 20
+		}
+	}
 	if ins.HostConfig != nil {
 		readonlyRootfs = ins.HostConfig.ReadonlyRootfs
 		if v := parseTmpfsSizeBytes(ins.HostConfig.Tmpfs[SandboxHomeDir]); v > 0 {
@@ -175,12 +189,12 @@ func (r *Runtime) SandboxUsage(ctx context.Context, req *agentpb.SandboxUsage) (
 		dfUsage = parseSandboxDFOutput(string(raw))
 	}
 
-	buildTmpfsMount := func(mountPath, label string, fallbackLimit int64) *agentpb.SandboxMountUsage {
+	buildMount := func(mountPath, label, fstype string, readOnly bool, fallbackLimit int64) *agentpb.SandboxMountUsage {
 		m := &agentpb.SandboxMountUsage{
 			Path:       mountPath,
 			Label:      label,
-			Fstype:     "tmpfs",
-			ReadOnly:   false,
+			Fstype:     fstype,
+			ReadOnly:   readOnly,
 			UsedBytes:  -1,
 			LimitBytes: fallbackLimit,
 		}
@@ -194,8 +208,8 @@ func (r *Runtime) SandboxUsage(ctx context.Context, req *agentpb.SandboxUsage) (
 	}
 
 	out.Mounts = []*agentpb.SandboxMountUsage{
-		buildTmpfsMount(SandboxHomeDir, "workspace", homeLimit),
-		buildTmpfsMount("/tmp", "tmp", tmpLimit),
+		buildMount(SandboxHomeDir, "workspace", homeFstype, homeReadOnly, homeLimit),
+		buildMount("/tmp", "tmp", "tmpfs", false, tmpLimit),
 		{
 			Path:       "/",
 			Label:      "rootfs",

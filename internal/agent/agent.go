@@ -69,14 +69,14 @@ type agent struct {
 	routers *routerMetrics
 	mesh    *meshNode
 	// envProxies runs east-west proxies and isolation; nil with a fake runtime.
-	envProxies EnvProxies
+	envProxies  EnvProxies
 	geo         *geoplugin.Manager
 	waf         *wafplugin.Manager
 	moe         *moeplugin.Manager
 	otel        *otelplugin.Manager
 	otelRecover func(ctx context.Context, containerID string)
 	edge        *edgeRunner  // ingress nodes; nil otherwise
-	relay      *relayRunner // ingress nodes; nil otherwise
+	relay       *relayRunner // ingress nodes; nil otherwise
 	// pubIP detects and caches the node's public IP (publicip.go); nil: interface only.
 	pubIP     *publicIPWatcher
 	endpoints *panelEndpoints
@@ -87,6 +87,7 @@ type agent struct {
 	// onAdopt runs when the panel acknowledges a stream (HelloAck): the run loop closes an
 	// outage there, not when a channel merely got READY (outage.go).
 	onAdopt atomic.Pointer[func()]
+	hbWake  chan struct{}
 
 	sessMu sync.Mutex
 	sess   *session
@@ -334,6 +335,7 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		moe:        moe,
 		otel:       otel,
 		relay:      relayRun,
+		hbWake:     make(chan struct{}, 1),
 	}
 	otel.SetSender(a.send)
 	// The public IP for Hello and Heartbeat. Cloud metadata is asked only by the real agent
@@ -496,6 +498,13 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 			return ok
 		}
 		a.disp.sandboxes = newSandboxManager(a.log, sbxRT, fw, isoFn, backendIPFn, proxyPolicy, a.send)
+		a.disp.sandboxes.SetNodeID(ident.NodeID)
+		a.disp.sandboxes.SetOnDataPort(func() {
+			select {
+			case a.hbWake <- struct{}{}:
+			default:
+			}
+		})
 		if cfg.DataDir != "" {
 			a.disp.sandboxes.SetProxyStateFile(filepath.Join(cfg.DataDir, "sandbox-egress-proxy.json"))
 		}
@@ -1054,6 +1063,9 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		Sandboxes:               a.disp.sandboxes != nil,
 		SandboxEgressIsolation:  a.sandboxEgressIsolation(),
 		SandboxesRunning:        sandboxesRunning,
+		SandboxCheckpoint:       a.disp.sandboxes != nil && a.disp.sandboxes.CheckpointSupported(ctx),
+		CpuSignature:            docker.CPUSignature(),
+		SandboxDataPort:         a.disp.sandboxes.DataPort(),
 	}, nil
 }
 
@@ -1143,6 +1155,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-a.hbWake:
 		}
 		n := a.node.sample()
 		// Stats, system containers' memory, and sandbox stats run side by side under bounded
@@ -1204,6 +1217,8 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			SandboxEgressIsolation: a.sandboxEgressIsolation(),
 			ActiveSandboxes:        a.disp.sandboxes.ActiveCount(),
 			SandboxStats:           sbxStats,
+			SandboxDataPort:        a.disp.sandboxes.DataPort(),
+			SandboxUsageDeltas:     a.disp.sandboxes.DrainUsageDeltas(),
 		}
 		if a.moe != nil {
 			hb.MoeStatusJson, _ = json.Marshal(a.moe.Status())

@@ -24,7 +24,9 @@ import (
 	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agent/netguard"
@@ -37,12 +39,20 @@ import (
 // Sandbox containers carry berth.sandbox (never berth.instance, berth.job, or berth.system)
 // so instance/job/system operations never see them.
 const (
-	LabelSandbox         = "berth.sandbox"
-	LabelSandboxDeadline = "berth.sandbox.deadline"
-	LabelSandboxWarm     = "berth.sandbox.warm"
-	LabelSandboxNetwork  = "berth.sandbox.network"
-	LabelSandboxEgress   = "berth.sandbox.egress"
-	LabelSandboxRuntime  = "berth.sandbox.runtime"
+	LabelSandbox           = "berth.sandbox"
+	LabelSandboxDeadline   = "berth.sandbox.deadline"
+	LabelSandboxWarm       = "berth.sandbox.warm"
+	LabelSandboxNetwork    = "berth.sandbox.network"
+	LabelSandboxEgress     = "berth.sandbox.egress"
+	LabelSandboxRuntime    = "berth.sandbox.runtime"
+	LabelSandboxStorage    = "berth.sandbox.storage"
+	LabelSandboxWorkspace  = "berth.sandbox.workspace"
+	LabelSandboxVolume     = "berth.sandbox.volume"
+	LabelSandboxPersistent = "berth.sandbox.persistent"
+	LabelSandboxCPU        = "berth.sandbox.cpu"
+	LabelSandboxMem        = "berth.sandbox.mem"
+	LabelSandboxDisk       = "berth.sandbox.disk"
+	LabelSandboxPids       = "berth.sandbox.pids"
 
 	SandboxNamePrefix        = "berth-sbx-"
 	SandboxWarmNamePrefix    = "berth-sbx-warm-"
@@ -112,11 +122,14 @@ var (
 	ErrSandboxUtilityMissing = errors.New("image lacks required shell/file utilities")
 )
 
-// SandboxProxyConfig injects allowlist egress proxy settings into a sandbox container.
+// SandboxProxyConfig injects allowlist egress proxy settings and secret-less upstream base URLs
+// into a sandbox container. Real upstream secrets stay on the host agent and never enter the container.
 type SandboxProxyConfig struct {
-	URL      string
-	Username string
-	Password string
+	URL         string
+	Username    string
+	Password    string
+	GatewayHost string
+	UpstreamEnv map[string]string
 }
 
 // SandboxCreateHooks lets the agent coordinate firewall enforcement and rollback around container
@@ -214,12 +227,41 @@ func sandboxDefaultsAndValidate(req *agentpb.CreateSandbox, now time.Time, proxy
 	if memMB < core.MinSandboxMemoryMB || memMB > core.MaxSandboxMemoryMBLimit {
 		return 0, 0, 0, 0, "", invalid("memory_mb %d out of range [%d,%d]", memMB, core.MinSandboxMemoryMB, core.MaxSandboxMemoryMBLimit)
 	}
-	diskMB = int(req.GetDiskMb())
-	if diskMB == 0 {
-		diskMB = core.DefaultSandboxDiskMB
+	storageMode := req.GetStorageMode()
+	if storageMode == "" {
+		storageMode = string(core.SandboxStorageTmpfs)
 	}
-	if diskMB < core.MinSandboxDiskMB || diskMB > core.MaxSandboxDiskMBLimit {
-		return 0, 0, 0, 0, "", invalid("disk_mb %d out of range [%d,%d]", diskMB, core.MinSandboxDiskMB, core.MaxSandboxDiskMBLimit)
+	if !core.ValidSandboxStorageMode(core.SandboxStorageMode(storageMode)) {
+		return 0, 0, 0, 0, "", invalid("unsupported storage_mode %q", storageMode)
+	}
+	wsMode := req.GetWorkspaceMode()
+	if wsMode == "" {
+		wsMode = string(core.SandboxWorkspaceWrite)
+	}
+	if !core.ValidSandboxWorkspaceMode(core.SandboxWorkspaceMode(wsMode)) {
+		return 0, 0, 0, 0, "", invalid("unsupported workspace_mode %q", wsMode)
+	}
+	diskMB = int(req.GetDiskMb())
+	if storageMode == string(core.SandboxStorageVolume) {
+		if diskMB == 0 {
+			diskMB = 2048
+		}
+		if diskMB < core.MinSandboxVolumeDiskMB || diskMB > core.MaxSandboxVolumeDiskMBLimit {
+			return 0, 0, 0, 0, "", invalid("volume disk_mb %d out of range [%d,%d]", diskMB, core.MinSandboxVolumeDiskMB, core.MaxSandboxVolumeDiskMBLimit)
+		}
+		if req.GetVolumeName() == "" || !strings.HasPrefix(req.GetVolumeName(), "berth-sbx-") {
+			return 0, 0, 0, 0, "", invalid("volume_name with prefix berth-sbx- is required for storage_mode=volume")
+		}
+	} else {
+		if diskMB == 0 {
+			diskMB = min(core.DefaultSandboxDiskMB, core.MaxSandboxTmpfsDiskMB(memMB))
+		}
+		if diskMB < core.MinSandboxDiskMB || diskMB > core.MaxSandboxDiskMBLimit {
+			return 0, 0, 0, 0, "", invalid("disk_mb %d out of range [%d,%d]", diskMB, core.MinSandboxDiskMB, core.MaxSandboxDiskMBLimit)
+		}
+		if diskMB > memMB {
+			return 0, 0, 0, 0, "", invalid("tmpfs disk_mb %d exceeds memory_mb %d", diskMB, memMB)
+		}
 	}
 	pids = int(req.GetPidsLimit())
 	if pids == 0 {
@@ -244,15 +286,19 @@ func sandboxDefaultsAndValidate(req *agentpb.CreateSandbox, now time.Time, proxy
 		}
 	}
 	dl := req.GetHardDeadlineUnix()
-	if dl <= 0 {
-		return 0, 0, 0, 0, "", invalid("hard_deadline_unix is required")
-	}
-	if dl <= now.Unix() {
+	if !req.GetPersistent() {
+		if dl <= 0 {
+			return 0, 0, 0, 0, "", invalid("hard_deadline_unix is required")
+		}
+		if dl <= now.Unix() {
+			return 0, 0, 0, 0, "", invalid("hard_deadline_unix is already in the past")
+		}
+		maxDL := now.Add(core.MaxSandboxHardLifetime + 5*time.Minute).Unix()
+		if dl > maxDL {
+			return 0, 0, 0, 0, "", invalid("hard_deadline_unix exceeds 24h hard lifetime")
+		}
+	} else if dl > 0 && dl <= now.Unix() {
 		return 0, 0, 0, 0, "", invalid("hard_deadline_unix is already in the past")
-	}
-	maxDL := now.Add(core.MaxSandboxHardLifetime + 5*time.Minute).Unix()
-	if dl > maxDL {
-		return 0, 0, 0, 0, "", invalid("hard_deadline_unix exceeds 24h hard lifetime")
 	}
 	return cpuMilli, memMB, diskMB, pids, netMode, nil
 }
@@ -351,9 +397,21 @@ func sandboxCreateOptionsForAt(req *agentpb.CreateSandbox, runtime, networkName 
 		envMap["HTTPS_PROXY"] = proxyOpts.URL
 		envMap["http_proxy"] = proxyOpts.URL
 		envMap["https_proxy"] = proxyOpts.URL
-		envMap["NO_PROXY"] = "localhost,127.0.0.1,::1"
-		envMap["no_proxy"] = "localhost,127.0.0.1,::1"
+		noProxy := "localhost,127.0.0.1,::1"
+		if proxyOpts.GatewayHost != "" {
+			noProxy += "," + proxyOpts.GatewayHost
+		}
+		envMap["NO_PROXY"] = noProxy
+		envMap["no_proxy"] = noProxy
 		forceRedact = []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"}
+		for k, v := range proxyOpts.UpstreamEnv {
+			if envKeyRE.MatchString(k) && !sandboxOverwrittenEnv(k, netMode) {
+				envMap[k] = v
+				if strings.HasPrefix(v, "berth-proxy-") {
+					forceRedact = append(forceRedact, k)
+				}
+			}
+		}
 	}
 
 	env := make([]string, 0, len(envMap))
@@ -362,13 +420,29 @@ func sandboxCreateOptionsForAt(req *agentpb.CreateSandbox, runtime, networkName 
 	}
 	sort.Strings(env)
 
+	storageMode := req.GetStorageMode()
+	if storageMode == "" {
+		storageMode = string(core.SandboxStorageTmpfs)
+	}
+	wsMode := req.GetWorkspaceMode()
+	if wsMode == "" {
+		wsMode = string(core.SandboxWorkspaceWrite)
+	}
 	labels := map[string]string{
-		LabelManaged:         "1",
-		LabelSandbox:         req.GetSandboxId(),
-		LabelOrg:             req.GetOrgId(),
-		LabelSandboxDeadline: strconv.FormatInt(req.GetHardDeadlineUnix(), 10),
-		LabelImageRef:        req.GetImage(),
-		LabelSandboxNetwork:  netMode,
+		LabelManaged:          "1",
+		LabelSandbox:          req.GetSandboxId(),
+		LabelOrg:              req.GetOrgId(),
+		LabelSandboxDeadline:  strconv.FormatInt(req.GetHardDeadlineUnix(), 10),
+		LabelImageRef:         req.GetImage(),
+		LabelSandboxNetwork:   netMode,
+		LabelSandboxStorage:   storageMode,
+		LabelSandboxWorkspace: wsMode,
+	}
+	if req.GetVolumeName() != "" {
+		labels[LabelSandboxVolume] = req.GetVolumeName()
+	}
+	if req.GetPersistent() {
+		labels[LabelSandboxPersistent] = "1"
 	}
 	if netMode == string(core.SandboxNetworkAllowlist) {
 		if domains := core.NormalizeEgressAllowlist(req.GetEgressAllowlist()); len(domains) > 0 {
@@ -396,6 +470,26 @@ func sandboxCreateOptionsForAt(req *agentpb.CreateSandbox, runtime, networkName 
 	pids64 := int64(pids)
 	memBytes := int64(memMB) << 20
 	tmpMB := min(256, max(32, diskMB/2))
+	wsReadOnly := wsMode == string(core.SandboxWorkspaceReadOnly) && req.GetSnapshotKey() == ""
+	tmpfsMap := map[string]string{
+		"/tmp": fmt.Sprintf("rw,size=%dm,mode=1777,nodev,nosuid,exec", tmpMB),
+	}
+	var mounts []mount.Mount
+	if storageMode == string(core.SandboxStorageVolume) {
+		// Named Docker/Podman volume (never a host bind mount: AGENTS.md Rule 6).
+		// NoCopy prevents Docker from copying up a root:root /home/user directory over our
+		// freshly chowned UID 1000:1000 volume root on first start.
+		mounts = append(mounts, mount.Mount{
+			Type:          mount.TypeVolume,
+			Source:        req.GetVolumeName(),
+			Target:        SandboxHomeDir,
+			ReadOnly:      wsReadOnly,
+			VolumeOptions: &mount.VolumeOptions{NoCopy: true},
+		})
+	} else {
+		// Bounded tmpfs owned by UID 1000:1000.
+		tmpfsMap[SandboxHomeDir] = sandboxHomeTmpfsOptsRO(diskMB, false, wsReadOnly)
+	}
 	host := &container.HostConfig{
 		LogConfig:      logConfig(1 << 20),
 		RestartPolicy:  container.RestartPolicy{Name: container.RestartPolicyDisabled},
@@ -404,12 +498,8 @@ func sandboxCreateOptionsForAt(req *agentpb.CreateSandbox, runtime, networkName 
 		Privileged:     false,
 		ReadonlyRootfs: req.GetReadonlyRootfs(),
 		Runtime:        runtime,
-		// Always mount /home/user and /tmp as bounded tmpfs owned by UID 1000:1000 even when
-		// readonly_rootfs=false so CapDrop:ALL never breaks workspace ownership and disk_mb is enforced (H6).
-		Tmpfs: map[string]string{
-			SandboxHomeDir: sandboxHomeTmpfsOpts(diskMB, false),
-			"/tmp":         fmt.Sprintf("rw,size=%dm,mode=1777,nodev,nosuid", tmpMB),
-		},
+		Tmpfs:          tmpfsMap,
+		Mounts:         mounts,
 		Resources: container.Resources{
 			NanoCPUs:   int64(cpuMilli) * 1_000_000,
 			Memory:     memBytes,
@@ -441,19 +531,35 @@ func sandboxCreateOptionsForAt(req *agentpb.CreateSandbox, runtime, networkName 
 }
 
 func sandboxHomeTmpfsOpts(diskMB int, podman bool) string {
+	return sandboxHomeTmpfsOptsRO(diskMB, podman, false)
+}
+
+func sandboxHomeTmpfsOptsRO(diskMB int, podman, readOnly bool) string {
+	rw := "rw"
+	if readOnly {
+		rw = "ro"
+	}
 	if podman {
 		// Podman's Docker-compat API rejects Linux tmpfs uid=/gid= mount options; its native "U"
 		// option chowns the mounted tmpfs root to the container's User (1000:1000) while keeping 0755.
-		return fmt.Sprintf("rw,size=%dm,mode=0755,U,nodev,nosuid", diskMB)
+		// Explicit "exec" overrides Docker/Podman's default noexec on tmpfs so user scripts & builds run.
+		return fmt.Sprintf("%s,size=%dm,mode=0755,U,nodev,nosuid,exec", rw, diskMB)
 	}
-	return fmt.Sprintf("rw,size=%dm,uid=1000,gid=1000,mode=0755,nodev,nosuid", diskMB)
+	return fmt.Sprintf("%s,size=%dm,uid=1000,gid=1000,mode=0755,nodev,nosuid,exec", rw, diskMB)
 }
 
 func (r *Runtime) engineSandboxTmpfs(hc *container.HostConfig, diskMB int) {
+	r.engineSandboxTmpfsRO(hc, diskMB, false)
+}
+
+func (r *Runtime) engineSandboxTmpfsRO(hc *container.HostConfig, diskMB int, readOnly bool) {
 	if hc == nil || hc.Tmpfs == nil {
 		return
 	}
-	hc.Tmpfs[SandboxHomeDir] = sandboxHomeTmpfsOpts(diskMB, r.engine.EngineKind() == engine.Podman)
+	if _, hasHome := hc.Tmpfs[SandboxHomeDir]; !hasHome {
+		return
+	}
+	hc.Tmpfs[SandboxHomeDir] = sandboxHomeTmpfsOptsRO(diskMB, r.engine.EngineKind() == engine.Podman, readOnly)
 }
 
 // EnsureSandboxNetworkFor ensures the sandbox bridge network for sandboxID exists and returns
@@ -667,6 +773,10 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 		return nil, errors.New("this sandbox was destroyed; it cannot be created again")
 	}
 
+	if req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly) && req.GetSnapshotKey() != "" && req.GetStorageMode() != string(core.SandboxStorageVolume) {
+		return nil, invalid("workspace_mode=read-only with snapshot restore requires storage_mode=volume")
+	}
+
 	if existing, found, err := r.findSandboxContainer(ctx, sandboxID, orgID); err != nil {
 		return nil, err
 	} else if found {
@@ -760,14 +870,19 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 			redactVals = append(redactVals, v)
 		}
 	}
-	if deduped := dedupeStrings(redactVals); len(deduped) > 0 {
-		r.redactMu.Lock()
-		if r.redact == nil {
-			r.redact = map[string][]string{}
-		}
-		r.redact["sbx:"+sandboxID] = deduped
-		r.redactMu.Unlock()
+	r.clearPersistedSandboxSecrets(sandboxID)
+	r.redactMu.Lock()
+	if r.redact == nil {
+		r.redact = map[string][]string{}
 	}
+	if r.redactHydrated == nil {
+		r.redactHydrated = map[string]bool{}
+	}
+	if deduped := dedupeStrings(redactVals); len(deduped) > 0 {
+		r.redact["sbx:"+sandboxID] = deduped
+	}
+	r.redactHydrated["sbx:"+sandboxID] = true
+	r.redactMu.Unlock()
 
 	// Enforce egress firewall rules BEFORE any snapshot download/extraction runs so snapshot I/O
 	// never opens a pre-firewall window.
@@ -783,8 +898,35 @@ func (r *Runtime) CreateSandbox(ctx context.Context, req *agentpb.CreateSandbox,
 			cleanup()
 			return nil, fmt.Errorf("restore sandbox snapshot: %w", err)
 		}
+		// When workspace_mode=read-only with storage_mode=volume + snapshot restore, recreate the
+		// container with ReadOnly=true on the populated named volume so the kernel enforces RO (B6).
+		if req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly) && req.GetStorageMode() == string(core.SandboxStorageVolume) {
+			if _, rmErr := r.cli.ContainerRemove(ctx, containerID, client.ContainerRemoveOptions{Force: true, RemoveVolumes: false}); rmErr != nil && !cerrdefs.IsNotFound(rmErr) {
+				cleanup()
+				return nil, fmt.Errorf("recreate read-only sandbox after snapshot restore: %w", rmErr)
+			}
+			roReq := proto.Clone(req).(*agentpb.CreateSandbox)
+			roReq.SnapshotKey = ""
+			roReq.SnapshotS3 = nil
+			roIns, roErr := r.createFreshSandbox(ctx, roReq, runtime, networkName, proxyOpts, now)
+			if roErr != nil {
+				cleanup()
+				return nil, fmt.Errorf("start read-only sandbox after snapshot restore: %w", roErr)
+			}
+			containerID = roIns.ID
+			ips = sandboxEndpointsIPs(roIns)
+			if hooks != nil && hooks.BeforeSnapshot != nil {
+				if err := hooks.BeforeSnapshot(ctx, containerID, ips); err != nil {
+					cleanup()
+					return nil, err
+				}
+			}
+		}
 	}
 
+	r.clearSandboxPaused(sandboxID)
+	r.clearSandboxDeadlineOverride(sandboxID)
+	r.pruneSandboxCheckpoints(sandboxID, "")
 	return &agentpb.CreateSandboxResult{ContainerId: containerID}, nil
 }
 
@@ -803,6 +945,34 @@ func (r *Runtime) createFreshSandbox(ctx context.Context, req *agentpb.CreateSan
 		unlockImg()
 		return container.InspectResponse{}, err
 	}
+	memMB := int(req.GetMemoryMb())
+	if memMB <= 0 {
+		memMB = core.DefaultSandboxMemoryMB
+	}
+	diskMB := int(req.GetDiskMb())
+	if req.GetStorageMode() == string(core.SandboxStorageVolume) {
+		if diskMB <= 0 {
+			diskMB = 2048
+		}
+		if diskMB < core.MinSandboxDiskMB {
+			diskMB = core.MinSandboxDiskMB
+		}
+		if diskMB > core.MaxSandboxVolumeDiskMBLimit {
+			diskMB = core.MaxSandboxVolumeDiskMBLimit
+		}
+		if err := r.ensureSandboxVolume(ctx, req.GetVolumeName(), req.GetOrgId(), req.GetSandboxId(), diskMB); err != nil {
+			unlockImg()
+			return container.InspectResponse{}, err
+		}
+	} else {
+		maxTmpfs := core.MaxSandboxTmpfsDiskMB(memMB)
+		if diskMB <= 0 {
+			diskMB = min(core.DefaultSandboxDiskMB, maxTmpfs)
+		}
+		if diskMB > maxTmpfs {
+			diskMB = maxTmpfs
+		}
+	}
 	opts, err := sandboxCreateOptionsForAt(req, runtime, networkName, proxyOpts, now)
 	if err != nil {
 		unlockImg()
@@ -810,11 +980,8 @@ func (r *Runtime) createFreshSandbox(ctx context.Context, req *agentpb.CreateSan
 	}
 	opts.Config.Image = imgRef
 	r.engineLogConfig(opts.HostConfig)
-	diskMB := int(req.GetDiskMb())
-	if diskMB <= 0 {
-		diskMB = core.DefaultSandboxDiskMB
-	}
-	r.engineSandboxTmpfs(opts.HostConfig, diskMB)
+	wsReadOnly := req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly) && req.GetSnapshotKey() == ""
+	r.engineSandboxTmpfsRO(opts.HostConfig, diskMB, wsReadOnly)
 	maps.Copy(opts.Config.Labels, r.extra)
 	res, err := r.create(ctx, opts)
 	unlockImg()
@@ -877,6 +1044,7 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 		return fmt.Errorf("list sandbox containers: %w", err)
 	}
 	var ownedIDs []string
+	var volumeNames []string
 	for _, c := range res.Items {
 		if c.Labels[LabelSandbox] != sandboxID {
 			continue
@@ -888,6 +1056,9 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 			return ErrSandboxNotFound
 		}
 		ownedIDs = append(ownedIDs, c.ID)
+		if v := c.Labels[LabelSandboxVolume]; v != "" {
+			volumeNames = append(volumeNames, v)
+		}
 	}
 
 	// Check claimed warm container ownership BEFORE mutating anything.
@@ -935,6 +1106,20 @@ func (r *Runtime) DestroySandbox(ctx context.Context, sandboxID, orgID string) e
 	}
 
 	r.removeSandboxNetwork(ctx, sandboxID)
+	for _, vol := range volumeNames {
+		r.removeSandboxVolume(ctx, vol)
+	}
+	// Also remove any orphaned named volume tagged for this (org, sandbox) when container was already stopped.
+	if vols, verr := r.cli.VolumeList(ctx, client.VolumeListOptions{
+		Filters: client.Filters{}.Add("label", LabelSandbox+"="+sandboxID),
+	}); verr == nil {
+		for _, v := range vols.Items {
+			if v.Labels[LabelOrg] == orgID {
+				r.removeSandboxVolume(ctx, v.Name)
+			}
+		}
+	}
+	r.RemoveSandboxCheckpoints(sandboxID)
 	var removedIDs []string
 	removedIDs = append(removedIDs, ownedIDs...)
 	removedIDs = append(removedIDs, warmOwnedIDs...)
@@ -979,7 +1164,14 @@ func (r *Runtime) DestroyExpiredSandbox(ctx context.Context, sandboxID, containe
 	default:
 		return nil
 	}
-	if dl > 0 && dl > r.nowTime().Unix() {
+	if ins.Container.State != nil && !ins.Container.State.Running && r.isSandboxPaused(sandboxID) {
+		// Never reap a checkpoint-paused container via the local hard-deadline watchdog.
+		return nil
+	}
+	if override := r.sandboxDeadlineOverride(sandboxID); override > dl {
+		dl = override
+	}
+	if dl <= 0 || dl > r.nowTime().Unix() {
 		return nil
 	}
 	r.markRemoved("sbx:" + sandboxID)
@@ -987,11 +1179,13 @@ func (r *Runtime) DestroyExpiredSandbox(ctx context.Context, sandboxID, containe
 		return fmt.Errorf("remove expired sandbox: %w", err)
 	}
 	r.removeSandboxNetwork(ctx, sandboxID)
+	r.RemoveSandboxCheckpoints(sandboxID)
 	r.forgetSandboxState(sandboxID, containerID, ins.Container.ID)
 	return nil
 }
 
 func (r *Runtime) forgetSandboxState(sandboxID string, containerIDs ...string) {
+	r.CleanupSandboxProcesses(context.Background(), sandboxID)
 	r.warmMu.Lock()
 	if claim, ok := r.warmClaims[sandboxID]; ok {
 		if claim.containerID != "" {
@@ -1002,6 +1196,7 @@ func (r *Runtime) forgetSandboxState(sandboxID string, containerIDs ...string) {
 	r.warmMu.Unlock()
 	r.redactMu.Lock()
 	delete(r.redact, "sbx:"+sandboxID)
+	delete(r.redactHydrated, "sbx:"+sandboxID)
 	r.redactMu.Unlock()
 	if len(containerIDs) > 0 {
 		r.statsMu.Lock()
@@ -1032,12 +1227,21 @@ func (r *Runtime) ListSandboxes(ctx context.Context) ([]*agentpb.RunningSandbox,
 			continue
 		}
 		dl, _ := strconv.ParseInt(c.Labels[LabelSandboxDeadline], 10, 64)
+		state := string(c.State)
+		if state != "running" && r.isSandboxPaused(sbxID) {
+			// Checkpointed containers intentionally stay exited while paused; keep them exempt
+			// from the local hard-deadline watchdog across agent reconnects and restarts.
+			state = "paused"
+			dl = 0
+		} else if override := r.sandboxDeadlineOverride(sbxID); override > dl {
+			dl = override
+		}
 		seen[sbxID] = true
 		out = append(out, &agentpb.RunningSandbox{
 			SandboxId:    sbxID,
 			OrgId:        c.Labels[LabelOrg],
 			ContainerId:  c.ID,
-			State:        string(c.State),
+			State:        state,
 			DeadlineUnix: dl,
 		})
 	}
@@ -1056,11 +1260,18 @@ func (r *Runtime) ListSandboxes(ctx context.Context) ([]*agentpb.RunningSandbox,
 				continue
 			}
 			seen[sbxID] = true
+			state := string(c.State)
+			if state != "running" && r.isSandboxPaused(sbxID) {
+				state = "paused"
+				dl = 0
+			} else if override := r.sandboxDeadlineOverride(sbxID); override > dl {
+				dl = override
+			}
 			out = append(out, &agentpb.RunningSandbox{
 				SandboxId:    sbxID,
 				OrgId:        orgID,
 				ContainerId:  c.ID,
-				State:        string(c.State),
+				State:        state,
 				DeadlineUnix: dl,
 			})
 		}
@@ -1403,17 +1614,24 @@ func dedupeStrings(in []string) []string {
 	return out
 }
 
-// ensureSandboxRedact populates r.redact["sbx:"+sandboxID] from container env/labels and optional
-// explicit values when missing (e.g. after agent restart or idempotent CreateSandbox).
+// ensureSandboxRedact populates r.redact["sbx:"+sandboxID] from container env/labels,
+// persisted runtime secrets (.redact), and optional explicit values when not yet hydrated
+// (e.g. after agent restart or idempotent CreateSandbox).
 func (r *Runtime) ensureSandboxRedact(sandboxID string, ins container.InspectResponse, extra []string, proxyOpts *SandboxProxyConfig) []string {
 	key := "sbx:" + sandboxID
 	r.redactMu.Lock()
 	cur := append([]string(nil), r.redact[key]...)
-	r.redactMu.Unlock()
-
-	if len(cur) > 0 && len(extra) == 0 && proxyOpts == nil {
+	hydrated := r.redactHydrated[key]
+	if hydrated && len(extra) == 0 && proxyOpts == nil {
+		r.redactMu.Unlock()
 		return cur
 	}
+	var persisted []string
+	if !hydrated {
+		persisted = r.loadPersistedSandboxSecretsLocked(sandboxID)
+	}
+	r.redactMu.Unlock()
+
 	var env []string
 	var label string
 	if ins.Config != nil {
@@ -1421,24 +1639,32 @@ func (r *Runtime) ensureSandboxRedact(sandboxID string, ins container.InspectRes
 		label = ins.Config.Labels[LabelRedactEnv]
 	}
 	merged := append([]string(nil), cur...)
+	merged = append(merged, persisted...)
 	merged = append(merged, sandboxSecretsFromEnv(env, label)...)
 	merged = append(merged, extra...)
 	merged = append(merged, sandboxProxySecrets(proxyOpts)...)
 	merged = dedupeStrings(merged)
 
-	if len(merged) > 0 {
-		r.redactMu.Lock()
-		if r.redact == nil {
-			r.redact = map[string][]string{}
-		}
-		r.redact[key] = merged
-		r.redactMu.Unlock()
+	r.redactMu.Lock()
+	if r.redact == nil {
+		r.redact = map[string][]string{}
 	}
+	if r.redactHydrated == nil {
+		r.redactHydrated = map[string]bool{}
+	}
+	if len(merged) > 0 {
+		r.redact[key] = dedupeStrings(append(append([]string(nil), r.redact[key]...), merged...))
+		merged = append([]string(nil), r.redact[key]...)
+	} else {
+		merged = append([]string(nil), r.redact[key]...)
+	}
+	r.redactHydrated[key] = true
+	r.redactMu.Unlock()
 	return merged
 }
 
-func (r *Runtime) sandboxRedactor(sandboxID string, ins container.InspectResponse, extraEnv map[string]string) *redact.Redactor {
-	secrets := append([]string(nil), r.ensureSandboxRedact(sandboxID, ins, nil, nil)...)
+func sandboxSecretsFromEnvMap(extraEnv map[string]string) []string {
+	var secrets []string
 	for k, v := range extraEnv {
 		if k == sandboxExecIDEnv || core.PublicLogVariable(k, v) || v == "" {
 			continue
@@ -1449,6 +1675,12 @@ func (r *Runtime) sandboxRedactor(sandboxID string, ins container.InspectRespons
 			secrets = append(secrets, v)
 		}
 	}
+	return dedupeStrings(secrets)
+}
+
+func (r *Runtime) sandboxRedactor(sandboxID string, ins container.InspectResponse, extraEnv map[string]string) *redact.Redactor {
+	secrets := append([]string(nil), r.ensureSandboxRedact(sandboxID, ins, nil, nil)...)
+	secrets = append(secrets, sandboxSecretsFromEnvMap(extraEnv)...)
 	return redact.New(dedupeStrings(secrets))
 }
 
@@ -1602,13 +1834,14 @@ func runSandboxExec(
 		defer close(watchDone)
 		select {
 		case <-execCtx.Done():
-			kctx, kcancel := context.WithTimeout(context.Background(), 2*time.Second)
-			n, kerr := KillExecTree(kctx, cli, ex.ID, containerID)
-			if kerr != nil || n == 0 {
-				// Host-side kill cannot see processes inside gVisor (runsc) or orphaned
-				// descendants holding stdout/stderr; terminate by _BERTH_EXEC_ID in-container.
+			kctx, kcancel := context.WithTimeout(context.Background(), 3*time.Second)
+			// Always sweep _BERTH_EXEC_ID inside the container first: under gVisor (especially on
+			// Podman where ExecInspect.PID can point to host conmon), host-side KillExecTree may
+			// kill conmon (n >= 1) while leaving in-container Sentry grandchildren running.
+			if execTag != "" {
 				killSandboxExecInContainer(kctx, cli, containerID, execTag)
 			}
+			_, _ = KillExecTree(kctx, cli, ex.ID, containerID)
 			kcancel()
 			att.Close()
 		case <-done:
@@ -1826,11 +2059,16 @@ func (r *Runtime) SandboxFileOp(ctx context.Context, req *agentpb.SandboxFileOp)
 	if err != nil {
 		return nil, err
 	}
+	wsRO := ins.Config != nil && ins.Config.Labels[LabelSandboxWorkspace] == string(core.SandboxWorkspaceReadOnly)
+	if (req.GetOp() == "write" || req.GetOp() == "delete") && wsRO &&
+		(p == SandboxHomeDir || strings.HasPrefix(p, SandboxHomeDir+"/")) {
+		return nil, invalid("workspace /home/user is read-only")
+	}
 	var red *redact.Redactor
 	if req.GetOp() == "read" {
 		red = r.sandboxRedactor(req.GetSandboxId(), ins, nil)
 	}
-	return execSandboxFileOpWithRedactor(ctx, r.cli, ins.ID, req.GetOp(), p, req.GetData(), req.GetMode(), depth, red)
+	return execSandboxFileOpWithRedactorRO(ctx, r.cli, ins.ID, req.GetOp(), p, req.GetData(), req.GetMode(), depth, red, wsRO)
 }
 
 // resolveSandboxCanonicalPath resolves symlinks in p via readlink -f (which accepts "--" in both
@@ -1929,6 +2167,10 @@ func execSandboxFileOp(ctx context.Context, cli ExecClient, containerID, op, p s
 }
 
 func execSandboxFileOpWithRedactor(ctx context.Context, cli ExecClient, containerID, op, p string, data []byte, mode int32, depth int, red *redact.Redactor) (*agentpb.SandboxFileResult, error) {
+	return execSandboxFileOpWithRedactorRO(ctx, cli, containerID, op, p, data, mode, depth, red, false)
+}
+
+func execSandboxFileOpWithRedactorRO(ctx context.Context, cli ExecClient, containerID, op, p string, data []byte, mode int32, depth int, red *redact.Redactor, wsReadOnly bool) (*agentpb.SandboxFileResult, error) {
 	switch op {
 	case "read":
 		canon, ftype, exists, err := resolveSandboxCanonicalPath(ctx, cli, containerID, p)
@@ -1999,6 +2241,9 @@ func execSandboxFileOpWithRedactor(ctx context.Context, cli ExecClient, containe
 			if !isConfinedSandboxPath(wantDir) {
 				return nil, invalid("parent path %q resolves outside allowed sandbox directories", dir)
 			}
+			if wsReadOnly && sandboxPathUnderHome(wantDir) {
+				return nil, invalid("workspace /home/user is read-only")
+			}
 			_, code, err := execIO(ctx, cli, containerID, SandboxUser, []string{"mkdir", "-p", "--", wantDir}, nil, 64<<10)
 			if err != nil {
 				return nil, err
@@ -2025,6 +2270,9 @@ func execSandboxFileOpWithRedactor(ctx context.Context, cli ExecClient, containe
 		target := path.Join(canonDir, path.Base(p))
 		if !isStrictChildSandboxPath(target) {
 			return nil, invalid("write path %q resolves outside allowed sandbox directories", p)
+		}
+		if wsReadOnly && sandboxPathUnderHome(target) {
+			return nil, invalid("workspace /home/user is read-only")
 		}
 		// Reject existing leaf symlinks, FIFOs, sockets, directories, and device nodes BEFORE writing.
 		if ftype, exists, err := statSandboxFileType(ctx, cli, containerID, target); err != nil {
@@ -2137,11 +2385,16 @@ func execSandboxFileOpWithRedactor(ctx context.Context, cli ExecClient, containe
 		if !isStrictChildSandboxPath(target) {
 			return nil, invalid("delete path %q resolves outside allowed sandbox directories", p)
 		}
+		if wsReadOnly && sandboxPathUnderHome(target) {
+			return nil, invalid("workspace /home/user is read-only")
+		}
 		// Reject deleting symlinks pointing outside /home/user or /tmp (C5).
 		if canonTarget, _, targetExists, err := resolveSandboxCanonicalPath(ctx, cli, containerID, target); err != nil {
 			return nil, err
 		} else if targetExists && !isStrictChildSandboxPath(canonTarget) {
 			return nil, invalid("path %q resolves outside allowed sandbox directories", p)
+		} else if targetExists && wsReadOnly && sandboxPathUnderHome(canonTarget) {
+			return nil, invalid("workspace /home/user is read-only")
 		}
 		_, code, err := execIO(ctx, cli, containerID, SandboxUser, []string{"rm", "-rf", "--", target}, nil, 64<<10)
 		if err != nil {
@@ -2384,13 +2637,24 @@ func canClaimWarm(req *agentpb.CreateSandbox, cpuMilli, memMB, diskMB, pids int,
 	if netMode != string(core.SandboxNetworkIsolated) {
 		return false
 	}
+	if req.GetStorageMode() == string(core.SandboxStorageVolume) ||
+		req.GetWorkspaceMode() == string(core.SandboxWorkspaceReadOnly) ||
+		req.GetPersistent() {
+		return false
+	}
 	if !req.GetReadonlyRootfs() || len(req.GetEnv()) > 0 || req.GetRegistryAuth() != nil {
 		return false
 	}
-	return cpuMilli == core.DefaultSandboxCPUMilli &&
-		memMB == core.DefaultSandboxMemoryMB &&
-		diskMB == core.DefaultSandboxDiskMB &&
-		pids == core.DefaultSandboxPids
+	return cpuMilli > 0 && memMB > 0 && diskMB > 0 && pids > 0
+}
+
+func warmLabelInt(labels map[string]string, key string, def int) int {
+	if s := labels[key]; s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
 }
 
 func sandboxRuntimeLabel(runtime string) string {
@@ -2411,6 +2675,22 @@ func (r *Runtime) claimWarmContainer(ctx context.Context, req *agentpb.CreateSan
 	}
 	wantImg := NormalizeImageRef(req.GetImage())
 	wantRTLabel := sandboxRuntimeLabel(wantRuntime)
+	wantCPU := int(req.GetCpuMilli())
+	if wantCPU == 0 {
+		wantCPU = core.DefaultSandboxCPUMilli
+	}
+	wantMem := int(req.GetMemoryMb())
+	if wantMem == 0 {
+		wantMem = core.DefaultSandboxMemoryMB
+	}
+	wantDisk := int(req.GetDiskMb())
+	if wantDisk == 0 {
+		wantDisk = core.DefaultSandboxDiskMB
+	}
+	wantPids := int(req.GetPidsLimit())
+	if wantPids == 0 {
+		wantPids = core.DefaultSandboxPids
+	}
 	for _, c := range list.Items {
 		name := strings.TrimPrefix(firstName(c.Names), "/")
 		// Only unclaimed warm containers (berth-sbx-warm-*) are ever eligible.
@@ -2421,6 +2701,12 @@ func (r *Runtime) claimWarmContainer(ctx context.Context, req *agentpb.CreateSan
 			continue
 		}
 		if rtLbl := c.Labels[LabelSandboxRuntime]; rtLbl != "" && rtLbl != wantRTLabel {
+			continue
+		}
+		if warmLabelInt(c.Labels, LabelSandboxCPU, core.DefaultSandboxCPUMilli) != wantCPU ||
+			warmLabelInt(c.Labels, LabelSandboxMem, core.DefaultSandboxMemoryMB) != wantMem ||
+			warmLabelInt(c.Labels, LabelSandboxDisk, core.DefaultSandboxDiskMB) != wantDisk ||
+			warmLabelInt(c.Labels, LabelSandboxPids, core.DefaultSandboxPids) != wantPids {
 			continue
 		}
 		if wantRuntime != "" {
@@ -2663,6 +2949,10 @@ func sandboxWarmCreateOptions(warmName, image, runtime string, podman bool, extr
 		LabelSandboxWarm:    "1",
 		LabelImageRef:       image,
 		LabelSandboxRuntime: sandboxRuntimeLabel(runtime),
+		LabelSandboxCPU:     strconv.Itoa(core.DefaultSandboxCPUMilli),
+		LabelSandboxMem:     strconv.Itoa(core.DefaultSandboxMemoryMB),
+		LabelSandboxDisk:    strconv.Itoa(core.DefaultSandboxDiskMB),
+		LabelSandboxPids:    strconv.Itoa(core.DefaultSandboxPids),
 	}
 	maps.Copy(labels, extra)
 
@@ -2694,7 +2984,7 @@ func sandboxWarmCreateOptions(warmName, image, runtime string, podman bool, extr
 			NetworkMode:    container.NetworkMode("none"),
 			Tmpfs: map[string]string{
 				SandboxHomeDir: sandboxHomeTmpfsOpts(core.DefaultSandboxDiskMB, podman),
-				"/tmp":         fmt.Sprintf("rw,size=%dm,mode=1777,nodev,nosuid", tmpMB),
+				"/tmp":         fmt.Sprintf("rw,size=%dm,mode=1777,nodev,nosuid,exec", tmpMB),
 			},
 			Resources: container.Resources{
 				NanoCPUs:   int64(core.DefaultSandboxCPUMilli) * 1_000_000,

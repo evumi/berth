@@ -71,8 +71,8 @@ import (
 	"github.com/evumi/berth/internal/panel/routing"
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
-	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/staticstore"
+	"github.com/evumi/berth/internal/panel/statuspage"
 	"github.com/evumi/berth/internal/panel/storageproxy"
 	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
@@ -664,7 +664,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
 		DisconnectGrace:    c.multi.offlineGrace,
 	}, log.With("component", "routing"))
-	data := newP2(c.p2, db, box, reg, c.publicIP, log)                               // P2 data & ecosystem (p2.go)
+	data := newP2(c.p2, db, box, reg, c.publicIP, log)                              // P2 data & ecosystem (p2.go)
 	data.imports = newImports(c.imports, c.dataDir, c.publicIP, db, data, srv, log) // database dump imports (dbimport.go)
 	router.SetControl(isControlNode)
 	router.SetRelayCaps(relayCaps{reg})
@@ -1016,7 +1016,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	pubTCPMgr := publictcp.New(db, reg, publictcp.Config{Log: log.With("component", "publictcp")})
 	// ---- end public TCP/UDP ports forwarder ----
 	// ---- isolated sandboxes (docs/proposals/sandboxes.md) ----
-	sandboxMgr := newSandboxManager(db, box, reg, sched, router, c.baseDomain, c.publicIP, mn.registry.Addr, c.p2.backupAllowPrivate, log.With("component", "sandboxes"))
+	sandboxMgr := newSandboxManager(db, box, reg, sched, router, c.dataDir, c.baseDomain, c.publicIP, mn.registry.Addr, c.p2.backupAllowPrivate, log.With("component", "sandboxes"))
+	sandboxDataDomain := ""
+	if b := strings.ToLower(strings.TrimSpace(c.baseDomain)); b != "" {
+		sandboxDataDomain = "sbx." + b
+		router.SetSandboxData(sandboxDataDomain, reg)
+	}
 	// ---- end isolated sandboxes ----
 	srv.SetHooks(agentsrv.Hooks{
 		OnWAFEvents: wafMgr.Receive,
@@ -1061,6 +1066,18 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			if err := router.RefreshNode(context.Background(), id); err != nil {
 				log.Warn("refresh routes after edge change", "node", id, "err", err)
 			}
+		},
+		OnSandboxDataPortChanged: func(id string) {
+			rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := router.RefreshRoutes(rctx); err != nil {
+				log.Warn("refresh routes after sandbox data port change", "node", id, "err", err)
+			}
+		},
+		OnSandboxUsageDeltas: func(nodeID string, deltas []*agentpb.SandboxUsageDelta) {
+			uctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			sandboxMgr.RecordUsageDeltas(uctx, nodeID, deltas)
 		},
 	})
 
@@ -1119,8 +1136,8 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 				}
 				return out, nil
 			},
-			OnHostStatus:   pd.ReportCert,
-			ProxyAddress:   wafMgr.CloudflareAddress,
+			OnHostStatus: pd.ReportCert,
+			ProxyAddress: wafMgr.CloudflareAddress,
 			// ---- custom domain DNS checks (owner: orchestrator, certs) ----
 			DNSResolver:      dnsResolver,
 			IngressAddresses: ingressAddrs,
@@ -1130,7 +1147,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 			Email:           c.acmeEmail,
 			DirectoryURL:    acmeDirectory(c.acmeDir),
 			BaseDomain:      c.baseDomain,
-			ExtraHosts:      nonEmpty(panelHost),
+			ExtraHosts:      nonEmpty(panelHost, sandboxDataDomain),
 			CloudflareToken: os.Getenv("BERTH_CLOUDFLARE_TOKEN"),
 			Log:             log.With("component", "certs"),
 			// ---- database platform certificate hooks (owner: orchestrator) ----
@@ -1231,7 +1248,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Scaler: orch, Pauser: orch, Promoter: orch, Releases: data.notify,
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: drainer, NodeOffline: drainer, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
-		Sandboxes: sandboxMgr,
+		Sandboxes:  sandboxMgr,
 		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
@@ -1311,7 +1328,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	mux.Handle("/downloads/otel/", http.HandlerFunc(otelMgr.Download))
 	mux.Handle("/downloads/", mn.install)
 	mux.Handle(errorpage.Prefix, errorpage.Handler()) // error pages for Traefik and the edge
-	webUI := webui.Handler()
+	webUI := webui.HandlerWithOrigin(func(r *http.Request) string {
+		if pub := pu.Public(); pub != "" {
+			return pub
+		}
+		if pu.SecureHost(r.Host) {
+			return "https://" + strings.TrimSpace(r.Host)
+		}
+		return ""
+	})
 	mux.Handle("/", webUI)
 
 	httpLis, err := net.Listen("tcp", c.httpAddr)
@@ -1355,6 +1380,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go func() { errc <- ingMgr.Run(ctx) }() // database external ingress (multi-ingress mode, §14)
 	go pubTCPMgr.Run(ctx)                   // public TCP L4 forwarder (Phase 2)
 	go sandboxMgr.RunReaper(ctx)            // isolated sandboxes expiry & retention reaper
+	go sandboxMgr.RunMetering(ctx)          // immutable sandbox usage ledger settlement
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	go storageMgr.Run(ctx)

@@ -162,7 +162,7 @@ type Deps struct {
 	// DatabaseIngress is the optional multi-ingress mode of database external access
 	// (external_ingress.go). Nil: its routes work on the settings but nothing is configured.
 	// StaticStore manages zero-container static site .site bundle storage (local, internal_s3, external_s3).
-	StaticStore StaticStorageManager
+	StaticStore     StaticStorageManager
 	DatabaseIngress DatabaseIngress
 	// PublicTCPProxy, PublicPortAllowlists, and PublicPortCaps back service public TCP/UDP ports
 	// (public_ports.go). Nil: routes still save settings and redeploy on changes.
@@ -235,16 +235,16 @@ type Deps struct {
 }
 
 type server struct {
-	d            Deps
-	storageStore store.Store
-	log          *slog.Logger
-	mw           *auth.Middleware
-	limiter      *auth.Limiter
-	heartbeat    time.Duration
-	terms        terminalCounter
-	termReg      terminalRegistry
-	termCfg      atomic.Pointer[terminalConfig]
-	reveals      revealLimiter
+	d             Deps
+	storageStore  store.Store
+	log           *slog.Logger
+	mw            *auth.Middleware
+	limiter       *auth.Limiter
+	heartbeat     time.Duration
+	terms         terminalCounter
+	termReg       terminalRegistry
+	termCfg       atomic.Pointer[terminalConfig]
+	reveals       revealLimiter
 	scriptTests   revealLimiter
 	scriptHooks   revealLimiter
 	deployHooks   revealLimiter
@@ -300,10 +300,11 @@ type server struct {
 	// importTx counts imports holding their write transaction; tests assert no network I/O
 	// happens while it is non-zero (portable.go).
 	importTx atomic.Int32
-	// sandboxCreates, sandboxExecs, and sandboxFiles throttle sandbox operations per (org, user).
-	sandboxCreates revealLimiter
-	sandboxExecs   revealLimiter
-	sandboxFiles   revealLimiter
+	// sandboxCreates, sandboxExecs, sandboxFiles, and sandboxTokenOps throttle sandbox operations per (org, user).
+	sandboxCreates  revealLimiter
+	sandboxExecs    revealLimiter
+	sandboxFiles    revealLimiter
+	sandboxTokenOps revealLimiter
 	// sandboxWS enforces per-user/org/node concurrent WebSocket exec connection caps;
 	// sandboxWSCfg holds revocation/ping/idle timings (overridable in tests).
 	sandboxWS    sandboxWSCounter
@@ -410,6 +411,7 @@ func newServer(d Deps) *server {
 	s.sandboxCreates = revealLimiter{limit: sandboxCreatesPerMinute, window: time.Minute}
 	s.sandboxExecs = revealLimiter{limit: sandboxExecsPerMinute, window: time.Minute}
 	s.sandboxFiles = revealLimiter{limit: sandboxFilesPerMinute, window: time.Minute}
+	s.sandboxTokenOps = revealLimiter{limit: sandboxTokenOpsPerMinute, window: time.Minute}
 	s.sandboxWSCfg.Store(&sandboxWSConfig{
 		check: sandboxWSCheckInterval,
 		ping:  sandboxWSPingInterval,
@@ -431,8 +433,12 @@ func newServer(d Deps) *server {
 	if rawStore != nil {
 		machineAuth = machinetokens.New(rawStore, d.Clock)
 	}
-	if machineAuth != nil || d.OAuth != nil {
-		s.mw.Bearer = auth.CompositeBearer{Machine: machineAuth, OAuth: d.OAuth}
+	var sandboxAuth auth.BearerAuthenticator
+	if sa, ok := d.Sandboxes.(auth.BearerAuthenticator); ok {
+		sandboxAuth = sa
+	}
+	if machineAuth != nil || d.OAuth != nil || sandboxAuth != nil {
+		s.mw.Bearer = auth.CompositeBearer{Machine: machineAuth, Sandbox: sandboxAuth, OAuth: d.OAuth}
 	}
 	return s
 }
@@ -452,10 +458,10 @@ func (s *server) routes() http.Handler {
 	owner := m.RequireRole(core.RoleOwner)
 
 	s.mux = r
-	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics) // authenticated by the config token, not a session
-	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)            // public; authenticated by Authorization: Bearer bdh_...
-	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)    // public; authenticated by bdh_... path token
-	r.Get(apiPrefix+"/public/status/{slug}", s.publicStatusPage)      // public; cached sanitized status page
+	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics)      // authenticated by the config token, not a session
+	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)                 // public; authenticated by Authorization: Bearer bdh_...
+	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)         // public; authenticated by bdh_... path token
+	r.Get(apiPrefix+"/public/status/{slug}", s.publicStatusPage)           // public; cached sanitized status page
 	r.Get(apiPrefix+"/public/status/{slug}/feed.atom", s.publicStatusFeed) // public; Atom 1.0 incident feed
 	r.Route(apiPrefix, func(r chi.Router) {
 		r.Use(m.LoadUser, s.requireScope)
@@ -479,7 +485,7 @@ func (s *server) routes() http.Handler {
 		r.Post("/script-webhooks/{org}/{webhook}", s.scriptWebhook)
 		r.Post("/notify-interactions/{provider}/{org}/{channel}", s.notifyInteraction) // public; native signature verified
 		r.Post("/github/webhook", s.githubWebhook)                                     // public; HMAC-verified
-		r.Post("/git/webhook/{connection}", s.gitWebhook) // public; verified per connection
+		r.Post("/git/webhook/{connection}", s.gitWebhook)                              // public; verified per connection
 		// Browser redirects back from GitHub (GET, so no CSRF header): each needs the session
 		// its single-use state is bound to, and sends a browser without one to the sign-in page.
 		r.Get("/github/setup", s.githubSetup)
@@ -888,7 +894,7 @@ func (s *server) routes() http.Handler {
 				s.apiTokenRoutes(r)
 				s.machineTokenRoutes(r)
 				s.deployHookRoutes(r)
-				s.sandboxRoutes(r, orgWide, orgEng)
+				s.sandboxRoutes(r, orgWide, orgEng, arch)
 			})
 		})
 	})

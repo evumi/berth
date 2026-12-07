@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/evumi/berth/internal/panel/scheduler"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
+	"github.com/evumi/berth/internal/sandboxtoken"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
@@ -38,12 +40,21 @@ func newSandboxManager(
 	reg *agentsrv.Registry,
 	sched *scheduler.Scheduler,
 	router *routing.Refresher,
-	baseDomain, publicIP string,
+	dataDir, baseDomain, publicIP string,
 	registryAddr func() string,
 	allowPrivateS3 bool,
 	log *slog.Logger,
 ) *sandboxes.Manager {
 	sched.SetSandboxCaps(reg)
+	var keyRing *sandboxtoken.KeyRing
+	if dataDir != "" {
+		kr, err := sandboxtoken.LoadKeyRing(filepath.Join(dataDir, "sandbox-keys"))
+		if err != nil {
+			log.Warn("load sandbox token key ring, falling back to ephemeral key", "err", err)
+		} else {
+			keyRing = kr
+		}
+	}
 	return sandboxes.New(sandboxes.Config{
 		Store:        db,
 		Secrets:      box,
@@ -55,6 +66,7 @@ func newSandboxManager(
 		Audit:        sandboxAuditAdapter{store: db},
 		BaseDomain:   baseDomain,
 		PublicIP:     publicIP,
+		KeyRing:      keyRing,
 		RegistryAddr: registryAddr,
 		Log:          log,
 	})
@@ -70,6 +82,22 @@ func (a sandboxQuotaAdapter) CheckSandbox(ctx context.Context, os store.OrgStore
 		return err
 	}
 	return a.checker.CheckSandbox(ctx, org, os, cpuMilli, memoryMB)
+}
+
+func (a sandboxQuotaAdapter) CheckSandboxStorage(ctx context.Context, os store.OrgStore, addStorageMB int64) error {
+	org, err := os.Get(ctx)
+	if err != nil {
+		return err
+	}
+	return a.checker.CheckSandboxStorage(ctx, org, os, addStorageMB)
+}
+
+func (a sandboxQuotaAdapter) CheckSandboxPause(ctx context.Context, os store.OrgStore, addStorageMB int64) error {
+	org, err := os.Get(ctx)
+	if err != nil {
+		return err
+	}
+	return a.checker.CheckSandboxPause(ctx, org, os, addStorageMB)
 }
 
 type sandboxAuditAdapter struct {

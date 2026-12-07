@@ -32,12 +32,14 @@ var (
 	imageRe = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?/)?` +
 		`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
 		`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`)
-	imageIDRe       = regexp.MustCompile(`^(?i:sha256:)?[0-9a-fA-F]+$`)
-	envKeyRe        = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
-	dnsLabelRe      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-	statusDeniedRe  = regexp.MustCompile(`\b40[13]\b`)
-	manifestNotFnd  = regexp.MustCompile(`manifest for \S+ not found`)
-	osDeniedStrip   = strings.NewReplacer("permission denied", "")
+	imageIDRe      = regexp.MustCompile(`^(?i:sha256:)?[0-9a-fA-F]+$`)
+	envKeyRe       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	egressNameRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	headerNameRe   = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+	dnsLabelRe     = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+	statusDeniedRe = regexp.MustCompile(`\b40[13]\b`)
+	manifestNotFnd = regexp.MustCompile(`manifest for \S+ not found`)
+	osDeniedStrip  = strings.NewReplacer("permission denied", "")
 )
 
 func invalid(field, msg string) error {
@@ -49,6 +51,92 @@ func validSandboxName(name string) bool {
 		return false
 	}
 	return !strings.ContainsFunc(name, unicode.IsControl)
+}
+
+func validExternalUserID(s string) bool {
+	if len(s) > 128 {
+		return false
+	}
+	return !strings.ContainsFunc(s, unicode.IsControl)
+}
+
+func validateEgressSecrets(in []core.SandboxEgressSecretInput) ([]core.SandboxEgressSecretInput, []core.SandboxEgressSecretMeta, []string, []string, error) {
+	if len(in) == 0 {
+		return nil, nil, nil, nil, nil
+	}
+	if len(in) > core.MaxSandboxEgressSecrets {
+		return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("at most %d egress secrets are allowed", core.MaxSandboxEgressSecrets))
+	}
+	seenName := map[string]bool{}
+	norm := make([]core.SandboxEgressSecretInput, 0, len(in))
+	meta := make([]core.SandboxEgressSecretMeta, 0, len(in))
+	hosts := make([]string, 0, len(in))
+	redact := make([]string, 0, len(in))
+	for i, raw := range in {
+		name := strings.ToLower(strings.TrimSpace(raw.Name))
+		if !egressNameRe.MatchString(name) {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].name must be 1-32 lowercase alphanumeric, underscore, or hyphen characters", i))
+		}
+		if seenName[name] {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("duplicate egress secret name %q", name))
+		}
+		seenName[name] = true
+
+		targetURL := strings.TrimSpace(raw.TargetBaseURL)
+		u, err := url.Parse(targetURL)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].target_base_url must be a valid https:// base URL without credentials or query", i))
+		}
+		host := strings.ToLower(u.Hostname())
+		if strings.Contains(host, "*") || !validEgressPattern(host) {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].target_base_url host %q must be a concrete public domain name", i, host))
+		}
+
+		hdr := strings.TrimSpace(raw.HeaderName)
+		if !headerNameRe.MatchString(hdr) {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].header_name is invalid", i))
+		}
+		switch strings.ToLower(hdr) {
+		case "host", "content-length", "transfer-encoding", "connection", "proxy-authorization", "x-forwarded-for", "x-forwarded-host":
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].header_name %q is reserved", i, hdr))
+		}
+		if strings.ContainsAny(raw.HeaderPrefix, "\r\n\x00") || len(raw.HeaderPrefix) > 64 {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].header_prefix is invalid", i))
+		}
+		if raw.Value == "" || len(raw.Value) > 8192 || strings.ContainsAny(raw.Value, "\r\n\x00") {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].secret_value is required and must not contain control newlines", i))
+		}
+		envBase := strings.TrimSpace(raw.EnvBaseURL)
+		if envBase != "" && !validEnvKey(envBase) {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].env_base_url %q is not a valid environment variable name", i, envBase))
+		}
+		envPh := strings.TrimSpace(raw.EnvPlaceholder)
+		if envPh != "" && !validEnvKey(envPh) {
+			return nil, nil, nil, nil, invalid("egress_secrets", fmt.Sprintf("egress_secrets[%d].env_placeholder %q is not a valid environment variable name", i, envPh))
+		}
+		clean := core.SandboxEgressSecretInput{
+			Name:           name,
+			TargetBaseURL:  strings.TrimRight(u.String(), "/"),
+			HeaderName:     hdr,
+			HeaderPrefix:   raw.HeaderPrefix,
+			Value:          raw.Value,
+			EnvBaseURL:     envBase,
+			EnvPlaceholder: envPh,
+		}
+		norm = append(norm, clean)
+		meta = append(meta, core.SandboxEgressSecretMeta{
+			Name:           clean.Name,
+			TargetBaseURL:  clean.TargetBaseURL,
+			HeaderName:     clean.HeaderName,
+			HeaderPrefix:   clean.HeaderPrefix,
+			EnvBaseURL:     clean.EnvBaseURL,
+			EnvPlaceholder: clean.EnvPlaceholder,
+			Last4:          secrets.Last4(clean.Value),
+		})
+		hosts = append(hosts, host)
+		redact = append(redact, clean.Value)
+	}
+	return norm, meta, hosts, redact, nil
 }
 
 func validSandboxImage(ref, registryAddr string) bool {

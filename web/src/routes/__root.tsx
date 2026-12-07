@@ -29,6 +29,30 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       // Filled in per response by the panel (see src/lib/csp.ts).
       { name: CSP_NONCE_META, content: CSP_NONCE_PLACEHOLDER },
       { title: 'Berth' },
+      {
+        name: 'description',
+        content: 'Self-hosted PaaS for apps & AI agents. Deploy apps, databases, Workers, and gVisor sandboxes on your own Linux servers with unified Web, CLI, and MCP.',
+      },
+      { property: 'og:type', content: 'website' },
+      { property: 'og:site_name', content: 'Berth' },
+      { property: 'og:title', content: 'Berth — Self-hosted PaaS for apps & AI agents' },
+      {
+        property: 'og:description',
+        content: 'Deploy apps, databases, Workers, and gVisor sandboxes on your own Linux servers — one Go binary with Web, CLI, and MCP.',
+      },
+      // Prefix replaced per request with the validated panel origin by internal/panel/webui.
+      { property: 'og:image', content: '__BERTH_ORIGIN__/og-image.png' },
+      { property: 'og:image:type', content: 'image/png' },
+      { property: 'og:image:width', content: '1280' },
+      { property: 'og:image:height', content: '640' },
+      { property: 'og:image:alt', content: 'Berth — Self-hosted PaaS for apps & AI agents' },
+      { name: 'twitter:card', content: 'summary_large_image' },
+      { name: 'twitter:title', content: 'Berth — Self-hosted PaaS for apps & AI agents' },
+      {
+        name: 'twitter:description',
+        content: 'Deploy apps, databases, Workers, and gVisor sandboxes on your own Linux servers — one Go binary with Web, CLI, and MCP.',
+      },
+      { name: 'twitter:image', content: '__BERTH_ORIGIN__/og-image.png' },
     ],
     links: [
       { rel: 'stylesheet', href: appCss },

@@ -51,6 +51,8 @@ type Options struct {
 	Resolver func(ctx context.Context, network string) *ContainerResolver
 	// SnapshotDial limits S3 endpoints reached for sandbox workspace snapshots.
 	SnapshotDial netguard.Policy
+	// SandboxCheckpointDir overrides where gVisor memory checkpoints are stored on disk.
+	SandboxCheckpointDir string
 }
 
 // Runtime is safe for concurrent use.
@@ -77,8 +79,9 @@ type Runtime struct {
 	sandbox *client.Client
 	libpod  *engine.Libpod
 
-	redactMu sync.Mutex
-	redact   map[string][]string // instance id -> RunContainer.redact (memory only)
+	redactMu       sync.Mutex
+	redact         map[string][]string // instance id -> RunContainer.redact (memory only)
+	redactHydrated map[string]bool     // sbx:<id> hydrated from container env + persisted .redact
 
 	statsMu sync.Mutex
 	prev    map[string]cpuSample
@@ -86,17 +89,27 @@ type Runtime struct {
 
 	volUsage volumeUsageCache
 
-	removedMu    sync.Mutex
-	removed      map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
-	jobState     *jobJournal
-	jobStop      context.CancelFunc
-	jobDone      chan struct{}
-	snapshotDial netguard.Policy
-	warmSyncMu   sync.Mutex           // serializes SyncSandboxPool without blocking sandbox ops
-	warmClaimMu  sync.Mutex           // serializes warm-pool claim/evict Docker ops (never held across pulls/creates)
-	warmMu       sync.Mutex           // protects warmClaims map only (never held across I/O)
-	warmClaims   map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
-	sbxNow       func() time.Time
+	removedMu          sync.Mutex
+	removed            map[string]time.Time // instance id -> removed by RemoveInstance (teardown.go)
+	jobState           *jobJournal
+	jobStop            context.CancelFunc
+	jobDone            chan struct{}
+	snapshotDial       netguard.Policy
+	warmSyncMu         sync.Mutex           // serializes SyncSandboxPool without blocking sandbox ops
+	warmClaimMu        sync.Mutex           // serializes warm-pool claim/evict Docker ops (never held across pulls/creates)
+	warmMu             sync.Mutex           // protects warmClaims map only (never held across I/O)
+	warmClaims         map[string]warmClaim // sandbox_id -> claimed warm container (never returned to pool)
+	sbxNow             func() time.Time
+	sbxCheckpointDir   string
+	sbxVolumeDir       string
+	sbxCheckpointProbe func(context.Context) bool
+
+	sbxProcsMu      sync.Mutex
+	sbxProcs        map[string]map[string]*sandboxManagedProc // sandbox_id -> proc_id -> handle
+	sbxWatchMu      sync.Mutex
+	sbxWatchers     map[string]int // sandbox_id -> active watcher count
+	sbxCodeMu       sync.Mutex
+	sbxCodeInflight map[string]int // sandbox_id -> concurrent code ops
 }
 
 // containerDNS asks Options.Resolver for a container's resolver on network.
@@ -145,7 +158,7 @@ func New(ctx context.Context, opts Options) (*Runtime, error) {
 	}
 	r := &Runtime{
 		cli: cli, engine: opts.Engine, engineInf: inf, backendIP: addr, log: log, extra: opts.ExtraLabels, pulls: pulls, resolver: opts.Resolver,
-		redact: map[string][]string{}, prev: map[string]cpuSample{}, sbxPrev: map[string]sandboxCPUSample{}, snapshotDial: opts.SnapshotDial, warmClaims: map[string]warmClaim{},
+		redact: map[string][]string{}, prev: map[string]cpuSample{}, sbxPrev: map[string]sandboxCPUSample{}, snapshotDial: opts.SnapshotDial, warmClaims: map[string]warmClaim{}, sbxCheckpointDir: opts.SandboxCheckpointDir,
 	}
 	if opts.Engine.EngineKind() == engine.Podman {
 		r.libpod = engine.NewLibpod(opts.Engine.Host())

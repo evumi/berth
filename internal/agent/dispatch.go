@@ -268,9 +268,11 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			// A switchover runs while the deploy holding command slots waits for it, and a
 			// MySQL clone takes as long as the copy; the runner serializes per container.
 			sem = nil
-		case *agentpb.PanelMessage_SandboxFileOp, *agentpb.PanelMessage_SandboxSnapshotOp, *agentpb.PanelMessage_SandboxPoolSync, *agentpb.PanelMessage_SandboxUsage:
-			// Sandbox file/usage ops use their own bounded semaphore (8); snapshots and background
-			// pool syncs must not hold deploy command slots.
+		case *agentpb.PanelMessage_SandboxFileOp, *agentpb.PanelMessage_SandboxSnapshotOp, *agentpb.PanelMessage_SandboxPoolSync, *agentpb.PanelMessage_SandboxUsage,
+			*agentpb.PanelMessage_PauseSandbox, *agentpb.PanelMessage_ResumeSandbox, *agentpb.PanelMessage_RevertSandbox, *agentpb.PanelMessage_ForkSandbox,
+			*agentpb.PanelMessage_SyncSandboxAuth, *agentpb.PanelMessage_SandboxProcessOp, *agentpb.PanelMessage_SandboxCodeOp:
+			// Sandbox file/usage/checkpoint/auth/process/code ops use their own bounded semaphores
+			// and must not hold deploy command slots.
 			sem = nil
 		}
 		if sem != nil {
@@ -1087,23 +1089,7 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 				clearBackupEnc(dk)
 			}
 		}()
-		vals := append([]string(nil), req.GetRedact()...)
-		vals = append(vals, authSecrets(req.GetRegistryAuth())...)
-		if s3 := req.GetSnapshotS3(); s3 != nil && s3.GetSecretKey() != "" {
-			vals = append(vals, s3.GetSecretKey())
-		}
-		netMode := req.GetNetworkMode()
-		if netMode == "" {
-			netMode = string(core.SandboxNetworkIsolated)
-		}
-		for k, v := range req.GetEnv() {
-			if k == "HOME" || k == "TMPDIR" || (netMode == string(core.SandboxNetworkAllowlist) && (k == "NO_PROXY" || k == "no_proxy")) {
-				continue
-			}
-			if !core.PublicLogVariable(k, v) && v != "" {
-				vals = append(vals, v)
-			}
-		}
+		vals := collectCreateSandboxSecrets(req)
 		red := redact.New(vals)
 		if d.sandboxes == nil {
 			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
@@ -1125,6 +1111,102 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, nil)
 		}
 		return ok()
+
+	case *agentpb.PanelMessage_StopSandbox:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.sandboxes.Stop(ctx, c.StopSandbox); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_StartSandbox:
+		req := c.StartSandbox
+		spec := req.GetSpec()
+		vals := collectCreateSandboxSecrets(spec)
+		red := redact.New(vals)
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.trustRegistry(spec.GetRegistryAuth()); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), red)
+		}
+		r, err := d.sandboxes.Start(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_StartSandbox{StartSandbox: r}}
+
+	case *agentpb.PanelMessage_PauseSandbox:
+		req := c.PauseSandbox
+		defer clearBackupEnc(req.GetArchiveEncryption())
+		red := redact.New([]string{req.GetArchiveS3().GetSecretKey()})
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		r, err := d.sandboxes.Pause(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_PauseSandbox{PauseSandbox: r}}
+
+	case *agentpb.PanelMessage_ResumeSandbox:
+		req := c.ResumeSandbox
+		defer func() {
+			clearBackupEnc(req.GetArchiveEncryption())
+			for _, dk := range req.GetArchiveDecryptionKeys() {
+				clearBackupEnc(dk)
+			}
+		}()
+		vals := collectCreateSandboxSecrets(req.GetFallbackSpec())
+		if s3 := req.GetArchiveS3(); s3 != nil && s3.GetSecretKey() != "" {
+			vals = append(vals, s3.GetSecretKey())
+		}
+		red := redact.New(vals)
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.trustRegistry(req.GetFallbackSpec().GetRegistryAuth()); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), red)
+		}
+		r, err := d.sandboxes.Resume(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_ResumeSandbox{ResumeSandbox: r}}
+
+	case *agentpb.PanelMessage_RevertSandbox:
+		req := c.RevertSandbox
+		defer func() {
+			clearBackupEnc(req.GetSnapshotEncryption())
+			for _, dk := range req.GetSnapshotDecryptionKeys() {
+				clearBackupEnc(dk)
+			}
+		}()
+		red := redact.New([]string{req.GetSnapshotS3().GetSecretKey()})
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.sandboxes.Revert(ctx, req); err != nil {
+			return fail(err, red)
+		}
+		return ok()
+
+	case *agentpb.PanelMessage_ForkSandbox:
+		req := c.ForkSandbox
+		red := redact.New(collectCreateSandboxSecrets(req.GetTarget()))
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		if err := d.trustRegistry(req.GetTarget().GetRegistryAuth()); err != nil {
+			return fail(fmt.Errorf("trust registry: %w", err), red)
+		}
+		r, err := d.sandboxes.Fork(ctx, req)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_CreateSandbox{CreateSandbox: r}}
 
 	case *agentpb.PanelMessage_SandboxFileOp:
 		if d.sandboxes == nil {
@@ -1178,6 +1260,45 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxUsage{SandboxUsage: r}}
 
+	case *agentpb.PanelMessage_SyncSandboxAuth:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		d.sandboxes.SyncAuth(c.SyncSandboxAuth)
+		return ok()
+
+	case *agentpb.PanelMessage_SandboxProcessOp:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		var vals []string
+		for _, v := range c.SandboxProcessOp.GetEnv() {
+			if v != "" {
+				vals = append(vals, v)
+			}
+		}
+		r, err := d.sandboxes.ProcessOp(ctx, c.SandboxProcessOp)
+		if err != nil {
+			return fail(err, redact.New(vals))
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxProcess{SandboxProcess: r}}
+
+	case *agentpb.PanelMessage_SandboxCodeOp:
+		if d.sandboxes == nil {
+			return &agentpb.CommandResult{Error: "sandboxes are not available on this node"}
+		}
+		var vals []string
+		for _, v := range c.SandboxCodeOp.GetEnv() {
+			if v != "" {
+				vals = append(vals, v)
+			}
+		}
+		r, err := d.sandboxes.CodeOp(ctx, c.SandboxCodeOp)
+		if err != nil {
+			return fail(err, redact.New(vals))
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxCode{SandboxCode: r}}
+
 	case *agentpb.PanelMessage_Mesh:
 		if d.meshNode != nil {
 			r, err := d.meshNode.join(ctx, c.Mesh, meshHostname(d.nodeID))
@@ -1195,6 +1316,35 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 		return ok()
 	}
 	return &agentpb.CommandResult{Error: "unsupported command"}
+}
+
+func collectCreateSandboxSecrets(req *agentpb.CreateSandbox) []string {
+	if req == nil {
+		return nil
+	}
+	vals := append([]string(nil), req.GetRedact()...)
+	vals = append(vals, authSecrets(req.GetRegistryAuth())...)
+	if s3 := req.GetSnapshotS3(); s3 != nil && s3.GetSecretKey() != "" {
+		vals = append(vals, s3.GetSecretKey())
+	}
+	for _, es := range req.GetEgressSecrets() {
+		if es.GetSecretValue() != "" {
+			vals = append(vals, es.GetSecretValue())
+		}
+	}
+	netMode := req.GetNetworkMode()
+	if netMode == "" {
+		netMode = string(core.SandboxNetworkIsolated)
+	}
+	for k, v := range req.GetEnv() {
+		if k == "HOME" || k == "TMPDIR" || (netMode == string(core.SandboxNetworkAllowlist) && (k == "NO_PROXY" || k == "no_proxy")) {
+			continue
+		}
+		if !core.PublicLogVariable(k, v) && v != "" {
+			vals = append(vals, v)
+		}
+	}
+	return vals
 }
 
 func (d *dispatcher) streamLogs(ctx context.Context, id string, req *agentpb.StreamLogs) *agentpb.CommandResult {
