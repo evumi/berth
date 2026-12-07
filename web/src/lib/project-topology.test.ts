@@ -477,4 +477,156 @@ describe('buildProjectTopology', () => {
     expect(misaligned.d).toContain('C')
     expect(misaligned.y2).toBe(299)
   })
+
+  it('auto-discovers unlinked DB and app-to-app env_ref edges and merges with declared service_dep & db_link without duplicates', () => {
+    const magpie = makeService({
+      id: 'svc_magpie',
+      name: 'magpie-us',
+      port: 3430,
+      public: true,
+      source: { type: 'image', image: 'ghcr.io/acme/upstream:latest' },
+    })
+    const sluice = makeService({
+      id: 'svc_sluice',
+      name: 'sluice',
+      port: 8080,
+      public: true,
+      source: { type: 'image', image: 'ghcr.io/acme/gateway:latest' },
+    })
+    const pg = makeService({
+      id: 'svc_pg',
+      name: 'sluice-postgres-lax',
+      port: 5432,
+      public: false,
+      stateful: true,
+      source: { type: 'database', database_kind: 'postgres', database_version: '17' },
+    })
+    const redis = makeService({
+      id: 'svc_redis',
+      name: 'sub2api-redis',
+      port: 6379,
+      public: false,
+      stateful: true,
+      source: { type: 'database', database_kind: 'redis', database_version: '7' },
+    })
+
+    const topo = buildProjectTopology({
+      services: [magpie, sluice, pg, redis],
+      environmentId: 'env_prod',
+      locale: 'zh',
+      dbLinks: {
+        svc_pg: { ...pg, link_to: [], backup_hour: -1, url_variable: 'POSTGRES_URL' },
+        svc_redis: { ...redis, link_to: ['svc_sluice'], backup_hour: -1, url_variable: 'REDIS_URL' },
+      },
+      inferredReferences: [
+        { source_service_id: 'svc_sluice', target_service_id: 'svc_pg', via_keys: ['SLUICE_DB'], match_kind: 'internal_host' },
+        { source_service_id: 'svc_sluice', target_service_id: 'svc_magpie', via_keys: ['SLUICE_UPSTREAM_BASE_URL'], match_kind: 'internal_host' },
+        // Redis is already explicitly linked via db_link; inferred ref must enrich, not duplicate.
+        { source_service_id: 'svc_sluice', target_service_id: 'svc_redis', via_keys: ['REDIS_URL', 'REDIS_HOST'], match_kind: 'internal_host' },
+      ],
+    })
+
+    expect(topo.edges.filter((e) => e.source === 'svc_sluice' && e.target === 'svc_pg')).toEqual([
+      expect.objectContaining({ kind: 'env_ref', label: 'SLUICE_DB', matchKind: 'internal_host' }),
+    ])
+    expect(topo.edges.filter((e) => e.source === 'svc_sluice' && e.target === 'svc_magpie')).toEqual([
+      expect.objectContaining({ kind: 'env_ref', label: 'SLUICE_UPSTREAM_BASE_URL' }),
+    ])
+    const redisEdges = topo.edges.filter((e) => e.source === 'svc_sluice' && e.target === 'svc_redis')
+    expect(redisEdges).toHaveLength(1)
+    expect(redisEdges[0]).toMatchObject({ kind: 'db_link', viaKeys: ['REDIS_URL', 'REDIS_HOST'] })
+
+    // Topological sort places caller (sluice) above callee (magpie-us) even though 'magpie-us' < 'sluice' alphabetically.
+    const layout = computeCanvasLayout(topo)
+    expect(layout.boxes.get('svc_sluice')!.y).toBeLessThan(layout.boxes.get('svc_magpie')!.y)
+
+    // When a declared app-to-app service_dep also exists (plus live OTel traffic), all 3 merge into one removable service_dep edge.
+    const merged = buildProjectTopology({
+      services: [magpie, sluice],
+      environmentId: 'env_prod',
+      declaredDependencies: [
+        { project_id: 'prj_1', source_service_id: 'svc_sluice', target_service_id: 'svc_magpie', created_at: '2026-12-07T00:00:00Z' },
+      ],
+      inferredReferences: [
+        { source_service_id: 'svc_sluice', target_service_id: 'svc_magpie', via_keys: ['SLUICE_UPSTREAM_BASE_URL'], match_kind: 'slug' },
+      ],
+      otelEdges: [
+        {
+          source_service_id: 'svc_sluice',
+          source_service_name: 'sluice',
+          target_service_id: 'svc_magpie',
+          target_service_name: 'magpie-us',
+          calls: 50,
+          errors: 0,
+          error_rate: 0,
+          avg_ms: 12,
+        },
+      ],
+    })
+    const appEdges = merged.edges.filter((e) => e.source === 'svc_sluice' && e.target === 'svc_magpie')
+    expect(appEdges).toHaveLength(1)
+    expect(appEdges[0]).toMatchObject({
+      kind: 'service_dep',
+      removable: true,
+      label: 'SLUICE_UPSTREAM_BASE_URL',
+      viaKeys: ['SLUICE_UPSTREAM_BASE_URL'],
+      animated: true,
+      calls: 50,
+    })
+  })
+
+  it('mounts unlinked org-shared databases referenced via env vars and separates bidirectional same-column edges', () => {
+    const app = makeService({ id: 'svc_app', name: 'app', port: 8080 })
+    const topo = buildProjectTopology({
+      services: [app],
+      environmentId: 'env_prod',
+      sharedDatabases: [
+        {
+          id: 'svc_shared_pg',
+          name: 'org-postgres',
+          kind: 'postgres',
+          project_id: 'prj_other',
+          project_name: 'shared-data',
+          linked_services: [],
+        },
+      ],
+      inferredReferences: [
+        {
+          source_service_id: 'svc_app',
+          target_service_id: 'svc_shared_pg',
+          via_keys: ['SHARED_DB_URL'],
+          match_kind: 'internal_host',
+        },
+      ],
+    })
+    expect(topo.nodeMap.get('shared-db:svc_shared_pg')?.kind).toBe('shared_database')
+    expect(topo.edges).toEqual([
+      expect.objectContaining({
+        source: 'svc_app',
+        target: 'shared-db:svc_shared_pg',
+        kind: 'env_ref',
+        label: 'SHARED_DB_URL',
+      }),
+    ])
+
+    const a = { x: 272, y: 48, w: 264, h: 140 }
+    const b = { x: 272, y: 246, w: 264, h: 140 }
+    const c = { x: 272, y: 444, w: 264, h: 140 }
+    // Adjacent bidirectional same-column edges split left/right instead of overlapping.
+    const ab = computeEdgeGeometry(a, b, 'service_dep', 0, false, true)
+    const ba = computeEdgeGeometry(b, a, 'service_dep', 0, false, true)
+    expect(ab.x1).toBeLessThan(ba.x1)
+    expect(ab.mx).not.toBe(ba.mx)
+
+    // Non-adjacent (skipSameCol) bidirectional same-column edges separate in the right gutter.
+    const ac = computeEdgeGeometry(a, c, 'service_dep', 0, true, true)
+    const ca = computeEdgeGeometry(c, a, 'service_dep', 0, true, true)
+    expect(ac.mx).not.toBe(ca.mx)
+    expect(ac.y1).not.toBe(ca.y2)
+
+    // Extreme indexOffset stays clamped inside card bounds.
+    const cross = computeEdgeGeometry(a, { x: 720, y: 48, w: 264, h: 140 }, 'db_link', 500)
+    expect(cross.y1).toBeLessThanOrEqual(a.y + a.h - 14)
+    expect(cross.y1).toBeGreaterThanOrEqual(a.y + 14)
+  })
 })

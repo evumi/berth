@@ -45,6 +45,7 @@ var destructivePosts = map[string]bool{
 	"org import":                   true, // --conflict overwrite replaces existing objects
 	"org-variable set":             true, // create or replace
 	"variable copy":                true, // overwrites keys in the target
+	"project dependency-add":       true, // --env-key overwrites an existing variable across environments
 	"config rollback":              true,
 	"config rotate-token":          true,
 	"deployment rollback":          true,

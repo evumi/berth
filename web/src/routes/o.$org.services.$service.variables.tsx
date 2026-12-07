@@ -78,6 +78,7 @@ function VariablesTab() {
     onSuccess: (_r, { envId, items }) => {
       toast(t.variables.saveOk(items.length))
       void qc.invalidateQueries({ queryKey: qk.variables(org, envId) })
+      void qc.invalidateQueries({ predicate: (x) => x.queryKey[0] === 'org' && x.queryKey[1] === org && x.queryKey[4] === 'dependencies' })
     },
     onError: (e) => toastError(t, e),
   })
@@ -396,6 +397,7 @@ function VarTable({ org, env, svc, items, canWrite }: { org: string; env: Enviro
     onSettled: () => {
       setDeleting(null)
       void qc.invalidateQueries({ queryKey: key })
+      void qc.invalidateQueries({ predicate: (x) => x.queryKey[0] === 'org' && x.queryKey[1] === org && x.queryKey[4] === 'dependencies' })
     },
   })
 
@@ -521,6 +523,7 @@ function EditVariableDialog({ org, env, variable, prefill, onClose }: { org: str
     onSuccess: () => {
       toast(t.variables.saveOk(1))
       void qc.invalidateQueries({ queryKey: qk.variables(org, env.id) })
+      void qc.invalidateQueries({ predicate: (x) => x.queryKey[0] === 'org' && x.queryKey[1] === org && x.queryKey[4] === 'dependencies' })
       onClose()
     },
     onError: (e) => toastError(t, e),
@@ -634,6 +637,7 @@ function CopyDialog({
       toast(t.variables.copyOk(r.copied))
       if (r.missing.length) toast(t.variables.copyMissing(r.missing.join(', ')), 'info')
       void qc.invalidateQueries({ queryKey: qk.variables(org, env.id) })
+      void qc.invalidateQueries({ predicate: (x) => x.queryKey[0] === 'org' && x.queryKey[1] === org && x.queryKey[4] === 'dependencies' })
       onOpenChange(false)
     },
     onError: (e) => toastError(t, e),

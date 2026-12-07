@@ -19,8 +19,9 @@ type dataTables struct {
 	backupRestores map[string]*store.BackupRestore
 	backups        map[string]*store.Backup
 	schedules      map[string]*store.BackupSchedule  // service -> schedule
-	links          map[[2]string]*store.ServiceLink  // (database, service)
-	previewDB      map[string]*store.PreviewDatabase // service id
+	links          map[[2]string]*store.ServiceLink        // (database, service)
+	deps           map[[2]string]*store.ServiceDependency  // (source, target)
+	previewDB      map[string]*store.PreviewDatabase       // service id
 	sharedDB       map[string]*store.SharedDatabase  // service id
 	channels       map[string][]store.NotificationChannel
 	langs          map[string]string
@@ -35,6 +36,7 @@ func (s *Store) tables() *dataTables {
 			backupSettings: map[string]*store.ServiceBackupSettings{}, backupRestores: map[string]*store.BackupRestore{},
 			backups: map[string]*store.Backup{},
 			schedules: map[string]*store.BackupSchedule{}, links: map[[2]string]*store.ServiceLink{},
+			deps: map[[2]string]*store.ServiceDependency{},
 			previewDB: map[string]*store.PreviewDatabase{}, sharedDB: map[string]*store.SharedDatabase{},
 			channels: map[string][]store.NotificationChannel{}, langs: map[string]string{},
 			messages: map[[3]string]store.NotificationMessage{},
@@ -271,6 +273,83 @@ func (o *orgStore) DeleteServiceLink(ctx context.Context, databaseID, serviceID 
 		return notFound("service link", serviceID)
 	}
 	delete(d.links, k)
+	return nil
+}
+
+func (o *orgStore) AddServiceDependency(ctx context.Context, dep *store.ServiceDependency) (bool, error) {
+	defer o.lock()()
+	if dep.SourceServiceID == "" || dep.TargetServiceID == "" || dep.SourceServiceID == dep.TargetServiceID {
+		return false, fmt.Errorf("service dependency: %w", core.ErrInvalid)
+	}
+	src, err := o.svc(dep.SourceServiceID)
+	if err != nil {
+		return false, err
+	}
+	dst, err := o.svc(dep.TargetServiceID)
+	if err != nil {
+		return false, err
+	}
+	if src.ProjectID != dst.ProjectID || (dep.ProjectID != "" && dep.ProjectID != src.ProjectID) {
+		return false, notFound("service", dep.TargetServiceID)
+	}
+	k := [2]string{dep.SourceServiceID, dep.TargetServiceID}
+	d := o.s.tables()
+	if cur, ok := d.deps[k]; ok && cur.OrgID == o.org {
+		if dep.EnvKey != "" {
+			cur.EnvKey = dep.EnvKey
+		} else {
+			dep.EnvKey = cur.EnvKey
+		}
+		dep.OrgID = cur.OrgID
+		dep.ProjectID = cur.ProjectID
+		dep.CreatedBy = cur.CreatedBy
+		dep.CreatedAt = cur.CreatedAt
+		return false, nil
+	}
+	if dep.CreatedAt.IsZero() {
+		dep.CreatedAt = time.Now().UTC()
+	}
+	dep.OrgID = o.org
+	dep.ProjectID = src.ProjectID
+	d.deps[k] = cp(dep)
+	return true, nil
+}
+
+func (o *orgStore) ServiceDependencies(ctx context.Context, projectID string) ([]store.ServiceDependency, error) {
+	defer o.lock()()
+	var out []store.ServiceDependency
+	for k, dep := range o.s.tables().deps {
+		if dep.OrgID != o.org || dep.ProjectID != projectID {
+			continue
+		}
+		if _, err := o.svc(k[0]); err != nil {
+			continue
+		}
+		if _, err := o.svc(k[1]); err != nil {
+			continue
+		}
+		out = append(out, *dep)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		if out[i].SourceServiceID != out[j].SourceServiceID {
+			return out[i].SourceServiceID < out[j].SourceServiceID
+		}
+		return out[i].TargetServiceID < out[j].TargetServiceID
+	})
+	return out, nil
+}
+
+func (o *orgStore) DeleteServiceDependency(ctx context.Context, projectID, sourceServiceID, targetServiceID string) error {
+	defer o.lock()()
+	k := [2]string{sourceServiceID, targetServiceID}
+	d := o.s.tables()
+	if dep, ok := d.deps[k]; !ok || dep.OrgID != o.org || dep.ProjectID != projectID {
+		return notFound("service dependency", targetServiceID)
+	}
+	delete(d.deps, k)
 	return nil
 }
 

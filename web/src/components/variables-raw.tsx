@@ -181,6 +181,7 @@ export function RawVariables({
           apply={async (buildTime, progress) => {
             const failed = await applyPlan(org, env.id, scope === 'service' ? serviceId : undefined, plan, buildTime, progress, t)
             await qc.invalidateQueries({ queryKey: qk.variables(org, env.id) })
+            void qc.invalidateQueries({ predicate: (x) => x.queryKey[0] === 'org' && x.queryKey[1] === org && x.queryKey[4] === 'dependencies' })
             setReviewing(false)
             setFailures(failed)
             if (failed.length === 0) toast(t.variables.applyOk(changes))

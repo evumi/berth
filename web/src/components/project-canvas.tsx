@@ -48,7 +48,13 @@ import {
 } from '@/lib/project-topology'
 import { envStatusKey } from '@/lib/release'
 import { canUseTerminal } from '@/lib/terminal'
-import { normalizeRole, type DatabaseView, type Environment, type ServiceWithStatus } from '@/lib/types'
+import {
+  normalizeRole,
+  type AddServiceDependencyInput,
+  type DatabaseView,
+  type Environment,
+  type ServiceWithStatus,
+} from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useLang, useT } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
@@ -82,7 +88,7 @@ export interface ProjectCanvasProps {
 type DragState =
   | { kind: 'pan'; pointerId: number; captured: boolean; startX: number; startY: number; origX: number; origY: number; moved: boolean }
   | { kind: 'node'; pointerId: number; captured: boolean; id: string; startX: number; startY: number; origDx: number; origDy: number; hadOrig: boolean; moved: boolean }
-  | { kind: 'wire'; pointerId: number; sourceId: string; fromX: number; fromY: number; curX: number; curY: number; hoverTargetId: string | null }
+  | { kind: 'wire'; pointerId: number; sourceId: string; side: 'left' | 'right'; fromX: number; fromY: number; curX: number; curY: number; hoverTargetId: string | null }
 
 interface ContextMenuState {
   nodeId: string
@@ -262,15 +268,25 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     staleTime: 30_000,
   })
 
-  const otelEnabled = !!me.otel_plugin_enabled && !!caps?.otel?.enabled && !!envId
-  const [otelWindow] = React.useState(() => {
-    const to = new Date()
-    const from = new Date(to.getTime() - 60 * 60 * 1000)
-    return { from: from.toISOString(), to: to.toISOString() }
+  const depsQ = useQuery({
+    ...q.projectDependencies(org, project, envId),
+    enabled: !!envId,
+    retry: false,
+    staleTime: 15_000,
   })
+
+  const otelEnabled = !!me.otel_plugin_enabled && !!caps?.otel?.enabled && !!envId
   const otelMapQ = useQuery({
-    queryKey: qk.otelServiceMap(org, project, envId, otelWindow.from, otelWindow.to),
-    queryFn: () => otelAPI.projectServiceMap(org, project, { environment_id: envId, from: otelWindow.from, to: otelWindow.to }),
+    queryKey: ['org', org, 'project', project, 'otel', 'service-map', envId, '1h'] as const,
+    queryFn: () => {
+      const to = new Date()
+      const from = new Date(to.getTime() - 60 * 60 * 1000)
+      return otelAPI.projectServiceMap(org, project, {
+        environment_id: envId,
+        from: from.toISOString(),
+        to: to.toISOString(),
+      })
+    },
     enabled: otelEnabled,
     retry: false,
     staleTime: 60_000,
@@ -291,6 +307,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
         locale: lang,
         dbLinks,
         sharedDatabases: sharedDbQ.data,
+        declaredDependencies: depsQ.data?.declared,
+        inferredReferences: depsQ.data?.inferred,
         capabilities: caps,
         storageView: storageQ.data,
         d2View: d2Q.data,
@@ -306,6 +324,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       lang,
       dbLinks,
       sharedDbQ.data,
+      depsQ.data,
       caps,
       storageQ.data,
       d2Q.data,
@@ -341,6 +360,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
   const [hoveredNodeId, setHoveredNodeId] = React.useState<string | null>(null)
   const [wirePreview, setWirePreview] = React.useState<{
     sourceId: string
+    side: 'left' | 'right'
     fromX: number
     fromY: number
     curX: number
@@ -527,6 +547,11 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     [qc, org],
   )
 
+  const invalidateProjectDeps = React.useCallback(
+    () => qc.invalidateQueries({ queryKey: ['org', org, 'project', project, 'dependencies'] }),
+    [qc, org, project],
+  )
+
   const resolveDbName = React.useCallback(
     (dbId: string) =>
       topology.nodeMap.get(dbId)?.name ?? topology.nodeMap.get(`shared-db:${dbId}`)?.name ?? dbId,
@@ -539,6 +564,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     onSuccess: (view, { dbId, serviceId }) => {
       qc.setQueryData(qk.links(org, dbId), view)
       void qc.invalidateQueries({ queryKey: qk.sharedDatabases(org, project) })
+      void invalidateProjectDeps()
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       void invalidateOrgEnvVars()
       const srcName = topology.nodeMap.get(serviceId)?.name ?? serviceId
@@ -553,10 +579,35 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     onSuccess: (_, { dbId, serviceId }) => {
       void qc.invalidateQueries({ queryKey: qk.links(org, dbId) })
       void qc.invalidateQueries({ queryKey: qk.sharedDatabases(org, project) })
+      void invalidateProjectDeps()
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       void invalidateOrgEnvVars()
       const srcName = topology.nodeMap.get(serviceId)?.name ?? serviceId
       const dstName = resolveDbName(dbId)
+      toast(ct.connect.unlinked(srcName, dstName))
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const addDepMut = useMutation({
+    mutationFn: (input: AddServiceDependencyInput) => api.addProjectDependency(org, project, input),
+    onSuccess: (_, input) => {
+      void invalidateProjectDeps()
+      if (input.env_key) void invalidateOrgEnvVars()
+      const srcName = topology.nodeMap.get(input.source_service_id)?.name ?? input.source_service_id
+      const dstName = topology.nodeMap.get(input.target_service_id)?.name ?? input.target_service_id
+      toast(ct.connect.linked(srcName, dstName))
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  const removeDepMut = useMutation({
+    mutationFn: ({ sourceId, targetId }: { sourceId: string; targetId: string }) =>
+      api.deleteProjectDependency(org, project, sourceId, targetId),
+    onSuccess: (_, { sourceId, targetId }) => {
+      void invalidateProjectDeps()
+      const srcName = topology.nodeMap.get(sourceId)?.name ?? sourceId
+      const dstName = topology.nodeMap.get(targetId)?.name ?? targetId
       toast(ct.connect.unlinked(srcName, dstName))
     },
     onError: (e) => toastError(t, e),
@@ -567,6 +618,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     onSuccess: (_, serviceId) => {
       // Do not write the prod-only bindD2Service response into a preview cache key; invalidate all D2 env keys.
       void qc.invalidateQueries({ queryKey: d2Key(org, project) })
+      void invalidateProjectDeps()
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       void invalidateOrgEnvVars()
       const srcName = topology.nodeMap.get(serviceId)?.name ?? serviceId
@@ -579,6 +631,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     mutationFn: (serviceId: string) => api.unbindD2Service(org, project, serviceId),
     onSuccess: (_, serviceId) => {
       void qc.invalidateQueries({ queryKey: d2Key(org, project) })
+      void invalidateProjectDeps()
       void qc.invalidateQueries({ queryKey: qk.services(org, project) })
       void invalidateOrgEnvVars()
       const srcName = topology.nodeMap.get(serviceId)?.name ?? serviceId
@@ -645,7 +698,13 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     onError: (e) => toastError(t, e),
   })
 
-  const busyLink = linkDbMut.isPending || unlinkDbMut.isPending || bindD2Mut.isPending || unbindD2Mut.isPending
+  const busyLink =
+    linkDbMut.isPending ||
+    unlinkDbMut.isPending ||
+    bindD2Mut.isPending ||
+    unbindD2Mut.isPending ||
+    addDepMut.isPending ||
+    removeDepMut.isPending
 
   // Can a wire dragged from sourceId connect to targetNode?
   const canWireConnect = React.useCallback(
@@ -657,16 +716,26 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       const dstIsDb = targetNode.kind === 'database' || targetNode.kind === 'shared_database' || targetNode.kind === 'd2'
       const srcIsDb = src.kind === 'database' || src.kind === 'shared_database' || src.kind === 'd2'
       const dstIsApp = targetNode.tier === 1 && !!targetNode.service
-      return (srcIsApp && dstIsDb) || (srcIsDb && dstIsApp)
+      return (srcIsApp && dstIsDb) || (srcIsDb && dstIsApp) || (srcIsApp && dstIsApp)
     },
     [topology.nodeMap],
   )
 
   const commitWireConnection = React.useCallback(
-    (aId: string, bId: string) => {
+    (aId: string, bId: string, side: 'left' | 'right') => {
       const a = topology.nodeMap.get(aId)
       const b = topology.nodeMap.get(bId)
       if (!a || !b) return
+      if (a.tier === 1 && b.tier === 1 && a.service && b.service) {
+        const caller = side === 'left' ? b : a
+        const target = side === 'left' ? a : b
+        if (topology.edges.some((e) => e.kind === 'service_dep' && e.source === caller.id && e.target === target.id)) {
+          toast(ct.connect.alreadyLinked(caller.name, target.name))
+          return
+        }
+        addDepMut.mutate({ source_service_id: caller.service!.id, target_service_id: target.service!.id })
+        return
+      }
       const appNode = a.tier === 1 ? a : b
       const dbNode = a.tier === 1 ? b : a
       if (!appNode.service) return
@@ -686,7 +755,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
       }
       linkDbMut.mutate({ dbId, serviceId: appNode.service.id })
     },
-    [topology, bindD2Mut, linkDbMut, ct.connect],
+    [topology, addDepMut, bindD2Mut, linkDbMut, ct.connect],
   )
 
   // Convert viewport client coordinates to stage coordinates.
@@ -778,7 +847,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     } else if (drag.kind === 'wire') {
       suppressNextClick()
       if (drag.hoverTargetId) {
-        commitWireConnection(drag.sourceId, drag.hoverTargetId)
+        commitWireConnection(drag.sourceId, drag.hoverTargetId, drag.side)
       }
       setWirePreview(null)
     }
@@ -827,28 +896,63 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
     () => topology.nodes.some((n) => n.kind === 'database' || n.kind === 'shared_database' || n.kind === 'd2'),
     [topology.nodes],
   )
+  const appServiceCount = React.useMemo(
+    () => topology.nodes.filter((n) => n.tier === 1 && !!n.service).length,
+    [topology.nodes],
+  )
 
   const focusNodeId = wirePreview ? wirePreview.sourceId : hoveredNodeId ?? selectedNodeId
   const selectedNode = selectedNodeId ? topology.nodeMap.get(selectedNodeId) : undefined
   const ctxNode = ctxMenu ? topology.nodeMap.get(ctxMenu.nodeId) : undefined
   const hasCustomOffsets = Object.keys(offsets).length > 0
 
-  // Per-source outgoing edge offsets so multiple Bezier curves fanning out of one card spread cleanly.
-  const edgeIndexOffsets = React.useMemo(() => {
-    const bySource = new Map<string, string[]>()
+  // Precompute geometry once per edge (shared by SVG paths and midpoint labels), separating
+  // side-port fan-out from adjacent vertical links and offsetting bidirectional pairs.
+  const edgeGeometries = React.useMemo(() => {
+    const edgePairs = new Set(topology.edges.filter((e) => e.kind !== 'domain').map((e) => `${e.source}->${e.target}`))
+    const meta = new Map<string, { srcBox: NodeBox; dstBox: NodeBox; skipSameCol: boolean; usesSidePort: boolean }>()
+    const bySourceSide = new Map<string, string[]>()
+
     for (const e of topology.edges) {
-      if (e.kind === 'domain') continue
-      const arr = bySource.get(e.source) ?? []
-      arr.push(e.id)
-      bySource.set(e.source, arr)
+      const srcBox = getBox(e.source)
+      const dstBox = getBox(e.target)
+      const sameCol = e.kind !== 'domain' && Math.abs(srcBox.x - dstBox.x) < srcBox.w * 0.45
+      let skipSameCol = false
+      if (sameCol) {
+        const topY = Math.min(srcBox.y + srcBox.h, dstBox.y + dstBox.h)
+        const botY = Math.max(srcBox.y, dstBox.y)
+        skipSameCol = topology.nodes.some((other) => {
+          if (other.id === e.source || other.id === e.target || other.kind === 'domain') return false
+          const ob = getBox(other.id)
+          return Math.abs(ob.x - srcBox.x) < srcBox.w * 0.45 && ob.y + ob.h > topY && ob.y < botY
+        })
+      }
+      const usesSidePort = e.kind !== 'domain' && (!sameCol || skipSameCol)
+      meta.set(e.id, { srcBox, dstBox, skipSameCol, usesSidePort })
+      if (usesSidePort) {
+        const arr = bySourceSide.get(e.source) ?? []
+        arr.push(e.id)
+        bySourceSide.set(e.source, arr)
+      }
     }
-    const map = new Map<string, number>()
-    for (const ids of bySource.values()) {
+
+    const sideOffsets = new Map<string, number>()
+    for (const ids of bySourceSide.values()) {
       const mid = (ids.length - 1) / 2
-      ids.forEach((id, i) => map.set(id, (i - mid) * 10))
+      ids.forEach((id, i) => sideOffsets.set(id, (i - mid) * 10))
     }
-    return map
-  }, [topology.edges])
+
+    const out = new Map<string, ReturnType<typeof computeEdgeGeometry>>()
+    for (const e of topology.edges) {
+      const m = meta.get(e.id)!
+      const bidirectional = e.kind !== 'domain' && edgePairs.has(`${e.target}->${e.source}`)
+      out.set(
+        e.id,
+        computeEdgeGeometry(m.srcBox, m.dstBox, e.kind, sideOffsets.get(e.id) ?? 0, m.skipSameCol, bidirectional),
+      )
+    }
+    return out
+  }, [topology.edges, topology.nodes, getBox])
 
   const dotStep = Math.max(12, Math.round(20 * zoom))
 
@@ -901,13 +1005,27 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
             </span>
           )}
         </span>
-        {wirePreview && (
-          <span className="pointer-events-auto rounded-md border border-primary/40 bg-surface/95 px-2.5 py-1 font-mono text-[11px] text-title shadow-xs">
-            {wirePreview.hoverTargetId
-              ? ct.connect.dropToConnect(topology.nodeMap.get(wirePreview.hoverTargetId)?.name ?? '')
-              : ct.connect.dragHint}
-          </span>
-        )}
+        {wirePreview && (() => {
+          const src = topology.nodeMap.get(wirePreview.sourceId)
+          const hov = wirePreview.hoverTargetId ? topology.nodeMap.get(wirePreview.hoverTargetId) : undefined
+          let label = ct.connect.dragHint
+          if (src && hov) {
+            if (src.tier === 1 && hov.tier === 1) {
+              const caller = wirePreview.side === 'left' ? hov : src
+              const target = wirePreview.side === 'left' ? src : hov
+              label = ct.connect.dropToConnect(caller.name, target.name)
+            } else {
+              const caller = src.tier === 1 ? src : hov
+              const target = src.tier === 1 ? hov : src
+              label = ct.connect.dropToConnect(caller.name, target.name)
+            }
+          }
+          return (
+            <span className="pointer-events-auto rounded-md border border-primary/40 bg-surface/95 px-2.5 py-1 font-mono text-[11px] text-title shadow-xs">
+              {label}
+            </span>
+          )
+        })()}
       </div>
 
       {/* Top-Right Floating + Create Menu (Screenshot 1) */}
@@ -968,19 +1086,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
           className="pointer-events-none absolute inset-0 overflow-visible"
         >
           {topology.edges.map((e) => {
-            const srcBox = getBox(e.source)
-            const dstBox = getBox(e.target)
-            const topY = Math.min(srcBox.y + srcBox.h, dstBox.y + dstBox.h)
-            const botY = Math.max(srcBox.y, dstBox.y)
-            const skipSameCol =
-              e.kind !== 'domain' &&
-              Math.abs(srcBox.x - dstBox.x) < srcBox.w * 0.45 &&
-              topology.nodes.some((other) => {
-                if (other.id === e.source || other.id === e.target || other.kind === 'domain') return false
-                const ob = getBox(other.id)
-                return Math.abs(ob.x - srcBox.x) < srcBox.w * 0.45 && ob.y + ob.h > topY && ob.y < botY
-              })
-            const geom = computeEdgeGeometry(srcBox, dstBox, e.kind, edgeIndexOffsets.get(e.id) ?? 0, skipSameCol)
+            const geom = edgeGeometries.get(e.id)
+            if (!geom) return null
             const related = !focusNodeId || focusNodeId === e.source || focusNodeId === e.target
             const isHighlighted = !!focusNodeId && related
             const stroke = e.errored
@@ -995,6 +1102,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
                   fill="none"
                   stroke={stroke}
                   strokeWidth={isHighlighted ? 1.9 : 1.35}
+                  strokeDasharray={e.kind === 'env_ref' && !e.animated ? '4 4' : undefined}
                   className={e.animated ? 'canvas-edge-flow' : undefined}
                 />
                 {e.kind !== 'domain' && (
@@ -1038,18 +1146,8 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
           if (e.kind === 'domain') return null
           const related = !!focusNodeId && (focusNodeId === e.source || focusNodeId === e.target)
           if (!related && e.kind !== 'otel_trace') return null
-          const srcBox = getBox(e.source)
-          const dstBox = getBox(e.target)
-          const topY = Math.min(srcBox.y + srcBox.h, dstBox.y + dstBox.h)
-          const botY = Math.max(srcBox.y, dstBox.y)
-          const skipSameCol =
-            Math.abs(srcBox.x - dstBox.x) < srcBox.w * 0.45 &&
-            topology.nodes.some((other) => {
-              if (other.id === e.source || other.id === e.target || other.kind === 'domain') return false
-              const ob = getBox(other.id)
-              return Math.abs(ob.x - srcBox.x) < srcBox.w * 0.45 && ob.y + ob.h > topY && ob.y < botY
-            })
-          const geom = computeEdgeGeometry(srcBox, dstBox, e.kind, edgeIndexOffsets.get(e.id) ?? 0, skipSameCol)
+          const geom = edgeGeometries.get(e.id)
+          if (!geom) return null
           return (
             <span
               key={`lbl:${e.id}`}
@@ -1112,11 +1210,11 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
           const status = envStatusKey(node.envStatus)
           const buildingElapsed =
             node.runtimeState === 'building' ? formatElapsedSince(node.updatedAt, nowMs) : undefined
-          const showPortRight = canWrite && node.tier === 1 && !!svc && hasConnectableDb
+          const showPortRight = canWrite && node.tier === 1 && !!svc && (hasConnectableDb || appServiceCount > 1)
           const showPortLeft =
             canWrite &&
-            (node.kind === 'database' || node.kind === 'shared_database' || node.kind === 'd2') &&
-            topology.nodes.some((n) => n.tier === 1)
+            (((node.kind === 'database' || node.kind === 'shared_database' || node.kind === 'd2') && appServiceCount > 0) ||
+              (node.tier === 1 && !!svc && appServiceCount > 1))
 
           const startNodeDrag = (e: React.PointerEvent<HTMLDivElement>) => {
             if (e.button !== 0) return
@@ -1150,6 +1248,7 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
               kind: 'wire',
               pointerId: e.pointerId,
               sourceId: node.id,
+              side,
               fromX,
               fromY,
               curX: fromX,
@@ -1444,6 +1543,14 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
             unbindD2Mut.mutate(svcId)
             setCtxMenu(null)
           }}
+          onAddDependency={(sourceId, targetId) => {
+            addDepMut.mutate({ source_service_id: sourceId, target_service_id: targetId })
+            setCtxMenu(null)
+          }}
+          onRemoveDependency={(sourceId, targetId) => {
+            removeDepMut.mutate({ sourceId, targetId })
+            setCtxMenu(null)
+          }}
           onPause={(svc) => {
             pauseMut.mutate(svc)
             setCtxMenu(null)
@@ -1474,10 +1581,12 @@ export function ProjectCanvas({ org, project, env, services, canWrite }: Project
           onClose={closeDrawer}
           onSelectNode={selectNode}
           onDeployService={triggerDeploy}
-          onLinkDatabase={(dbId, serviceId) => linkDbMut.mutate({ dbId, serviceId })}
+          onLinkDatabase={(dbId, serviceId, onSuccess) => linkDbMut.mutate({ dbId, serviceId }, { onSuccess })}
           onUnlinkDatabase={(dbId, serviceId) => unlinkDbMut.mutate({ dbId, serviceId })}
-          onBindD2={(serviceId) => bindD2Mut.mutate(serviceId)}
+          onBindD2={(serviceId, onSuccess) => bindD2Mut.mutate(serviceId, { onSuccess })}
           onUnlinkD2={(serviceId) => unbindD2Mut.mutate(serviceId)}
+          onAddDependency={(input, onSuccess) => addDepMut.mutate(input, { onSuccess })}
+          onRemoveDependency={(sourceId, targetId) => removeDepMut.mutate({ sourceId, targetId })}
         />
       )}
 
@@ -1519,6 +1628,8 @@ function CanvasContextMenu({
   onUnlink,
   onBindD2,
   onUnbindD2,
+  onAddDependency,
+  onRemoveDependency,
   onPause,
   onResume,
 }: {
@@ -1540,6 +1651,8 @@ function CanvasContextMenu({
   onUnlink: (dbId: string, serviceId: string) => void
   onBindD2: (serviceId: string) => void
   onUnbindD2: (serviceId: string) => void
+  onAddDependency: (sourceId: string, targetId: string) => void
+  onRemoveDependency: (sourceId: string, targetId: string) => void
   onPause: (svc: ServiceWithStatus) => void
   onResume: (svc: ServiceWithStatus) => void
 }) {
@@ -1551,20 +1664,27 @@ function CanvasContextMenu({
   const isDbLike = isPlainDb || isD2 || isSharedDb
   const dbIdForNode = node.sharedDb?.id ?? (isPlainDb ? svc?.id : undefined)
 
-  // Compute linked IDs from ALL db_link and d2_binding edges (including non-removable owned/locked links)
-  // so already-connected targets are never offered again.
+  // Compute linked IDs from ALL db_link, d2_binding, and service_dep edges so already-connected
+  // targets are never offered again.
   const allDbEdges = topology.edges.filter(
     (e) => e.kind === 'db_link' && (e.source === node.id || e.target === node.id),
   )
   const allD2Edges = topology.edges.filter(
     (e) => e.kind === 'd2_binding' && (e.source === node.id || e.target === node.id),
   )
+  const allServiceDepEdges = topology.edges.filter(
+    (e) => e.kind === 'service_dep' && (e.source === node.id || e.target === node.id),
+  )
   const linkedDbIds = new Set(allDbEdges.map((e) => e.dbId).filter(Boolean))
   const linkedSvcIds = new Set(allDbEdges.map((e) => e.consumerServiceId).filter(Boolean))
   const linkedD2SvcIds = new Set(allD2Edges.map((e) => e.consumerServiceId).filter(Boolean))
-  const removableEdges = [...allDbEdges, ...allD2Edges].filter((e) => e.removable)
+  const linkedUpstreamIds = new Set(
+    allServiceDepEdges.filter((e) => e.source === node.id).map((e) => e.target),
+  )
+  const removableEdges = [...allDbEdges, ...allD2Edges, ...allServiceDepEdges].filter((e) => e.removable)
 
   const connectTargets: { id: string; name: string; run: () => void }[] = []
+  const upstreamTargets: { id: string; name: string; run: () => void }[] = []
   if (canWrite) {
     if (isD2) {
       for (const s of allServices) {
@@ -1594,6 +1714,11 @@ function CanvasContextMenu({
         if (n.kind === 'shared_database' && n.sharedDb && !linkedDbIds.has(n.sharedDb.id)) {
           const sdbId = n.sharedDb.id
           connectTargets.push({ id: n.id, name: n.name, run: () => onLink(sdbId, svc.id) })
+        }
+      }
+      for (const s of allServices) {
+        if (s.id !== svc.id && s.source.type !== 'database' && !s.d2 && !linkedUpstreamIds.has(s.id)) {
+          upstreamTargets.push({ id: s.id, name: s.name, run: () => onAddDependency(svc.id, s.id) })
         }
       }
     }
@@ -1695,11 +1820,33 @@ function CanvasContextMenu({
         </>
       )}
 
+      {canWrite && upstreamTargets.length > 0 && (
+        <>
+          <div className="my-1 h-px bg-border-light" />
+          <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-helper">
+            {ct.menu.connectUpstream}
+          </div>
+          {upstreamTargets.slice(0, 5).map((target) => (
+            <button
+              key={target.id}
+              type="button"
+              role="menuitem"
+              disabled={busy}
+              className={itemCls}
+              onClick={target.run}
+            >
+              <Link2 className="size-3.5 text-description" />
+              <span className="truncate">{target.name}</span>
+            </button>
+          ))}
+        </>
+      )}
+
       {canWrite && removableEdges.length > 0 && (
         <>
           <div className="my-1 h-px bg-border-light" />
           <div className="px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-helper">
-            {isDbLike ? ct.menu.unlinkService : ct.menu.unlinkDatabase}
+            {isDbLike ? ct.menu.unlinkService : ct.menu.unlinkDependency}
           </div>
           {removableEdges.slice(0, 5).map((edge) => {
             const peerId = edge.source === node.id ? edge.target : edge.source
@@ -1714,6 +1861,8 @@ function CanvasContextMenu({
                 onClick={() => {
                   if (edge.kind === 'd2_binding' && edge.consumerServiceId) {
                     onUnbindD2(edge.consumerServiceId)
+                  } else if (edge.kind === 'service_dep') {
+                    onRemoveDependency(edge.source, edge.target)
                   } else if (edge.dbId && edge.consumerServiceId) {
                     onUnlink(edge.dbId, edge.consumerServiceId)
                   }

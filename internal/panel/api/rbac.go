@@ -1111,3 +1111,30 @@ func (o scopedOrg) PublicPortHolds(ctx context.Context, serviceID string) ([]cor
 	}
 	return o.OrgStore.PublicPortHolds(ctx, serviceID)
 }
+
+func (o scopedOrg) AddServiceDependency(ctx context.Context, d *store.ServiceDependency) (bool, error) {
+	if d.ProjectID != "" && !o.allow(d.ProjectID) {
+		return false, o.projectNotFound(d.ProjectID)
+	}
+	if _, err := o.serviceProject(ctx, d.SourceServiceID); err != nil {
+		return false, err
+	}
+	if _, err := o.serviceProject(ctx, d.TargetServiceID); err != nil {
+		return false, err
+	}
+	return o.OrgStore.AddServiceDependency(ctx, d)
+}
+
+func (o scopedOrg) ServiceDependencies(ctx context.Context, projectID string) ([]store.ServiceDependency, error) {
+	if !o.allow(projectID) {
+		return nil, o.projectNotFound(projectID)
+	}
+	return o.OrgStore.ServiceDependencies(ctx, projectID)
+}
+
+func (o scopedOrg) DeleteServiceDependency(ctx context.Context, projectID, sourceServiceID, targetServiceID string) error {
+	if !o.allow(projectID) {
+		return o.projectNotFound(projectID)
+	}
+	return o.OrgStore.DeleteServiceDependency(ctx, projectID, sourceServiceID, targetServiceID)
+}

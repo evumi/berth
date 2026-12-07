@@ -160,6 +160,19 @@ type ServiceLink struct {
 	RedisDB    int       `json:"redis_db,omitempty"`
 }
 
+// ServiceDependency records a declared dependency from one non-database service to another in
+// the same project (for example an application calling an internal upstream service). EnvKey is
+// optional: when set, the API also wrote the target's internal address to that variable.
+type ServiceDependency struct {
+	OrgID           string    `json:"-"`
+	ProjectID       string    `json:"project_id"`
+	SourceServiceID string    `json:"source_service_id"`
+	TargetServiceID string    `json:"target_service_id"`
+	EnvKey          string    `json:"env_key,omitempty"`
+	CreatedBy       string    `json:"created_by,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
 // PreviewDatabase is how the previews of a database service's project reach it
 // (ARCHITECTURE "Shared preview databases"). A service without a row runs one database per
 // preview environment, as before. "shared": every preview of the project uses one database in
@@ -353,6 +366,16 @@ type DataStore interface {
 	// ServiceLinks lists the links of a database service.
 	ServiceLinks(ctx context.Context, databaseID string) ([]ServiceLink, error)
 	DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error
+
+	// AddServiceDependency declares that SourceServiceID depends on TargetServiceID within
+	// the same project (idempotent; when a row already exists and d.EnvKey is non-empty, its
+	// EnvKey is updated). Returns core.ErrNotFound when either service is outside the org or
+	// the two services do not belong to the same project.
+	AddServiceDependency(ctx context.Context, d *ServiceDependency) (added bool, err error)
+	// ServiceDependencies lists the declared service-to-service dependencies of a project.
+	ServiceDependencies(ctx context.Context, projectID string) ([]ServiceDependency, error)
+	// DeleteServiceDependency removes a declared dependency of projectID.
+	DeleteServiceDependency(ctx context.Context, projectID, sourceServiceID, targetServiceID string) error
 
 	// PreviewDatabase returns a database service's preview mode, core.ErrNotFound when it has
 	// none (one database per preview environment).

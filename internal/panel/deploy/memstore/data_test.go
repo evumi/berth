@@ -47,6 +47,13 @@ func TestDataCrossTenant(t *testing.T) {
 	if added, err := a.AddServiceLink(ctx, &store.ServiceLink{DatabaseID: aDB.ID, ServiceID: aApp.ID}); err != nil || added {
 		t.Fatalf("relink: %v %v", added, err) // the sqlite store answers the same (shared_databases_test.go)
 	}
+	aPeer := &core.Service{ID: "svc_peer_org_a", ProjectID: "prj_org_a", Slug: "peer", Name: "peer", Source: core.Source{Type: core.SourceImage, Image: "nginx:alpine"}}
+	aPeer.Defaults()
+	must(a.CreateService(ctx, aPeer))
+	must(linkErr(a.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: "prj_org_a", SourceServiceID: aApp.ID, TargetServiceID: aPeer.ID, EnvKey: "PEER_URL"})))
+	if added, err := a.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: "prj_org_a", SourceServiceID: aApp.ID, TargetServiceID: aPeer.ID}); err != nil || added {
+		t.Fatalf("re-add dep: %v %v", added, err)
+	}
 	ch := []store.NotificationChannel{{Kind: "slack"}}
 	must(a.ReplaceNotificationChannels(ctx, ch))
 
@@ -70,6 +77,19 @@ func TestDataCrossTenant(t *testing.T) {
 		t.Fatal("listed A's links")
 	}
 	nf(b.DeleteServiceLink(ctx, aDB.ID, aApp.ID))
+	nf(linkErr(b.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: "prj_org_b", SourceServiceID: aApp.ID, TargetServiceID: bApp.ID})))
+	nf(linkErr(b.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: "prj_org_b", SourceServiceID: bApp.ID, TargetServiceID: aPeer.ID})))
+	if l, _ := b.ServiceDependencies(ctx, "prj_org_a"); len(l) != 0 {
+		t.Fatal("listed A's dependencies")
+	}
+	nf(b.DeleteServiceDependency(ctx, "prj_org_a", aApp.ID, aPeer.ID))
+	if l, _ := a.ServiceDependencies(ctx, "prj_org_a"); len(l) != 1 || l[0].EnvKey != "PEER_URL" {
+		t.Fatalf("A's dependencies = %+v", l)
+	}
+	must(a.DeleteServiceDependency(ctx, "prj_org_a", aApp.ID, aPeer.ID))
+	if l, _ := a.ServiceDependencies(ctx, "prj_org_a"); len(l) != 0 {
+		t.Fatal("A's dependency not deleted")
+	}
 	if l, _ := b.NotificationChannels(ctx); len(l) != 0 {
 		t.Fatal("listed A's channels")
 	}

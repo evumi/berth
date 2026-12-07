@@ -3081,6 +3081,46 @@ on('DELETE', '/orgs/:org/services/:s/links/:t', (m) => {
   F.links[m[2]!] = (F.links[m[2]!] ?? []).filter((x) => x !== m[3])
   return json(204, undefined)
 })
+const mockDeps = new Map<string, { project_id: string; source_service_id: string; target_service_id: string; env_key?: string; created_at: string }>()
+on('GET', '/orgs/:org/projects/:p/dependencies', (m, _b, url) => {
+  const project = m[2]!
+  const envId = url.searchParams.get('environment_id') || F.environments.find((e) => e.project_id === project && e.kind === 'production')?.id || ''
+  const declared = [...mockDeps.values()].filter((d) => d.project_id === project)
+  return json(200, { environment_id: envId, declared, inferred: [] })
+})
+on('POST', '/orgs/:org/projects/:p/dependencies', (m, b) => {
+  const project = m[2]!
+  const src = F.services.find((s) => s.id === b?.source_service_id && s.project_id === project)
+  const dst = F.services.find((s) => s.id === b?.target_service_id && s.project_id === project)
+  if (!src || !dst) return err(404, 'not_found', 'service not found')
+  if (src.id === dst.id) return err(422, 'invalid', 'a service cannot depend on itself', 'target_service_id')
+  if (src.source.type === 'database' || dst.source.type === 'database') return err(422, 'invalid', 'use database links for database services', 'target_service_id')
+  const envKey = typeof b?.env_key === 'string' ? b.env_key.trim() : ''
+  if (envKey) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(envKey) || envKey.toUpperCase().startsWith('BERTH_')) {
+      return err(422, 'invalid', 'keys match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_', 'env_key')
+    }
+    if (dst.kind === 'static') {
+      return err(422, 'invalid', 'static services have no internal container address', 'env_key')
+    }
+  }
+  const key = `${project}:${src.id}:${dst.id}`
+  const existing = mockDeps.get(key)
+  const dep = {
+    project_id: project,
+    source_service_id: src.id,
+    target_service_id: dst.id,
+    ...(envKey ? { env_key: envKey } : existing?.env_key ? { env_key: existing.env_key } : {}),
+    created_at: existing?.created_at ?? new Date().toISOString(),
+  }
+  mockDeps.set(key, dep)
+  return json(200, dep)
+})
+on('DELETE', '/orgs/:org/projects/:p/dependencies/:src/:dst', (m) => {
+  const key = `${m[2]}:${m[3]}:${m[4]}`
+  if (!mockDeps.delete(key)) return err(404, 'not_found', 'dependency not found')
+  return json(204, undefined)
+})
 // ?allowlist=off → the database's node reports that it cannot enforce IP allowlists
 const allowlistOff = flag('allowlist', 'on') === 'off'
 const mockTlsExpiry = new Date(Date.now() + 30 * 86400_000).toISOString()

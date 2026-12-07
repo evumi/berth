@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -269,6 +270,90 @@ func (s *orgStore) ServiceLinks(ctx context.Context, databaseID string) ([]store
 func (s *orgStore) DeleteServiceLink(ctx context.Context, databaseID, serviceID string) error {
 	res, err := s.d.q.ExecContext(ctx, `DELETE FROM service_links WHERE org_id = ? AND database_id = ? AND service_id = ?`, s.org, databaseID, serviceID)
 	return affected(res, err, "service link")
+}
+
+func (s *orgStore) AddServiceDependency(ctx context.Context, d *store.ServiceDependency) (bool, error) {
+	if d.SourceServiceID == "" || d.TargetServiceID == "" || d.SourceServiceID == d.TargetServiceID {
+		return false, core.ErrInvalid
+	}
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = now()
+	}
+	d.OrgID = s.org
+	added := false
+	err := s.tx(ctx, func(x *orgStore) error {
+		src, err := x.Service(ctx, d.SourceServiceID)
+		if err != nil {
+			return err
+		}
+		dst, err := x.Service(ctx, d.TargetServiceID)
+		if err != nil {
+			return err
+		}
+		if src.ProjectID != dst.ProjectID || (d.ProjectID != "" && d.ProjectID != src.ProjectID) {
+			return fmt.Errorf("service dependency: %w", core.ErrNotFound)
+		}
+		d.ProjectID = src.ProjectID
+		var existingEnvKey, existingCreatedBy string
+		var existingAt int64
+		err = x.d.q.QueryRowContext(ctx, `SELECT env_key, created_by, created_at FROM service_dependencies
+			WHERE org_id = ? AND source_service_id = ? AND target_service_id = ?`,
+			x.org, d.SourceServiceID, d.TargetServiceID).Scan(&existingEnvKey, &existingCreatedBy, &existingAt)
+		if err == nil {
+			d.CreatedBy = existingCreatedBy
+			d.CreatedAt = fromTS(existingAt)
+			if d.EnvKey != "" && d.EnvKey != existingEnvKey {
+				if _, err := x.d.q.ExecContext(ctx, `UPDATE service_dependencies SET env_key = ?
+					WHERE org_id = ? AND source_service_id = ? AND target_service_id = ?`,
+					d.EnvKey, x.org, d.SourceServiceID, d.TargetServiceID); err != nil {
+					return mapErr(err, "service dependency")
+				}
+			} else if d.EnvKey == "" {
+				d.EnvKey = existingEnvKey
+			}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := x.d.q.ExecContext(ctx, `INSERT INTO service_dependencies(org_id, project_id, source_service_id, target_service_id, env_key, created_by, created_at)
+			VALUES (?,?,?,?,?,?,?)`,
+			x.org, d.ProjectID, d.SourceServiceID, d.TargetServiceID, d.EnvKey, d.CreatedBy, ts(d.CreatedAt)); err != nil {
+			return mapErr(err, "service dependency")
+		}
+		added = true
+		return nil
+	})
+	return added, err
+}
+
+func (s *orgStore) ServiceDependencies(ctx context.Context, projectID string) ([]store.ServiceDependency, error) {
+	rows, err := s.d.q.QueryContext(ctx, `SELECT org_id, project_id, source_service_id, target_service_id, env_key, created_by, created_at
+		FROM service_dependencies
+		WHERE org_id = ? AND project_id = ?
+		ORDER BY created_at, source_service_id, target_service_id`, s.org, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.ServiceDependency
+	for rows.Next() {
+		var d store.ServiceDependency
+		var c int64
+		if err := rows.Scan(&d.OrgID, &d.ProjectID, &d.SourceServiceID, &d.TargetServiceID, &d.EnvKey, &d.CreatedBy, &c); err != nil {
+			return nil, err
+		}
+		d.CreatedAt = fromTS(c)
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *orgStore) DeleteServiceDependency(ctx context.Context, projectID, sourceServiceID, targetServiceID string) error {
+	res, err := s.d.q.ExecContext(ctx, `DELETE FROM service_dependencies
+		WHERE org_id = ? AND project_id = ? AND source_service_id = ? AND target_service_id = ?`,
+		s.org, projectID, sourceServiceID, targetServiceID)
+	return affected(res, err, "service dependency")
 }
 
 // ---- preview databases ----

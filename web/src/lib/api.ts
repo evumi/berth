@@ -166,6 +166,9 @@ import type {
   DatabaseView,
   PreviewDatabaseMode,
   PreviewModeChange,
+  ProjectDependenciesView,
+  ServiceDependency,
+  AddServiceDependencyInput,
   SharedDatabase,
   DatabaseConnection,
   DatabaseCredentials,
@@ -1185,6 +1188,14 @@ export const api = {
   putOrgShare: (org: string, service: string, shared: boolean) =>
     request<DatabaseView>(`${o(org)}/services/${id(service)}/org-share`, { method: 'PUT', body: { shared } }),
   sharedDatabases: (org: string, project?: string) => request<SharedDatabase[]>(`${o(org)}/shared-databases`, { query: { project } }),
+  projectDependencies: (org: string, project: string, environmentId?: string) =>
+    request<ProjectDependenciesView>(`${o(org)}/projects/${id(project)}/dependencies`, {
+      query: environmentId ? { environment_id: environmentId } : undefined,
+    }),
+  addProjectDependency: (org: string, project: string, body: AddServiceDependencyInput) =>
+    request<ServiceDependency>(`${o(org)}/projects/${id(project)}/dependencies`, { method: 'POST', body }),
+  deleteProjectDependency: (org: string, project: string, sourceServiceId: string, targetServiceId: string) =>
+    request<void>(`${o(org)}/projects/${id(project)}/dependencies/${id(sourceServiceId)}/${id(targetServiceId)}`, { method: 'DELETE' }),
   putPreviewDatabase: (org: string, service: string, mode: PreviewDatabaseMode) =>
     request<PreviewModeChange>(`${o(org)}/services/${id(service)}/preview-database`, { method: 'PUT', body: { mode } }),
   connection: async (org: string, service: string, environment?: string) =>

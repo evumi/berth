@@ -703,6 +703,16 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   below 12 (shown as `••••abcd`, or `••••` when empty).
 - `secrets.Resolve(ctx, orgStore, envID, serviceID) map[string]string` is the only bulk
   decrypting call. It is used by the orchestrator right before `RunContainer`/`Build`.
+- Service dependency discovery (`secrets.Box.DiscoverServiceReferences` and `service_dependencies`,
+  migration 0109): `GET /orgs/{org}/projects/{project}/dependencies` is strictly read-only and
+  combines explicitly declared app-to-app dependencies (`POST`/`DELETE .../dependencies`, with
+  optional `env_key` injection using `serviceaddress.Hostname`, gated on `variables:write` for
+  bearer tokens) with references inferred inside `internal/panel/secrets` (gated on
+  `variables:read` for bearer tokens). Effective runtime variables of each non-database service
+  are decrypted in-package, checked only against non-secret sibling service hostnames (internal
+  DNS, production shared gateway hosts, Docker network slugs, generated domains, and issued custom
+  domains, excluding CORS/origin-allowlist keys), and wiped (`clear`); only `(source_service_id,
+  target_service_id, via_keys, match_kind)` leave the package, never values or secret comparisons.
 - Org variables (`org_variables`, migration 0084): one row per (org, key), sealed with the
   org DEK under AAD `berth-org-variable-v1|org_id|key`, with a scope (project and service ID
   lists, `production`, `previews`). `Resolve` overlays them below environment-wide and

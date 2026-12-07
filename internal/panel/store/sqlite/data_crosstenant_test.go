@@ -14,6 +14,7 @@ import (
 // dataFixture is org A's P2 data.
 type dataFixture struct {
 	db      *core.Service
+	peer    *core.Service
 	backup  *store.Backup
 	channel store.NotificationChannel
 }
@@ -27,6 +28,13 @@ func buildData(t *testing.T, db *DB, g *graph) *dataFixture {
 		Source: core.Source{Type: core.SourceDatabase, DatabaseKind: "postgres", Image: "postgres:17"}}
 	f.db.Defaults()
 	must(t, os.CreateService(ctx, f.db))
+	f.peer = &core.Service{ProjectID: g.project.ID, Slug: "upstream", Name: "upstream", Port: 3430,
+		Source: core.Source{Type: core.SourceImage, Image: "nginx:alpine"}}
+	f.peer.Defaults()
+	must(t, os.CreateService(ctx, f.peer))
+	must(t, linkErr(os.AddServiceDependency(ctx, &store.ServiceDependency{
+		ProjectID: g.project.ID, SourceServiceID: g.service.ID, TargetServiceID: f.peer.ID, EnvKey: "UPSTREAM_URL",
+	})))
 	must(t, os.PutBackupTarget(ctx, &store.BackupTarget{Endpoint: "https://s3.example.com", Bucket: "b-" + g.org.Slug,
 		AccessKey: "AK", SecretCipher: []byte("c"), SecretNonce: []byte("n"), SecretLast4: "wxyz", RetentionDays: 7}))
 	f.backup = &store.Backup{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, Trigger: "manual", ObjectKey: g.org.ID + "/k"}
@@ -126,6 +134,22 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 			}
 		},
 		"DeleteServiceLink": func(t *testing.T) { notFound(t, sb.DeleteServiceLink(ctx, fa.db.ID, a.service.ID)) },
+		"AddServiceDependency": func(t *testing.T) {
+			notFound(t, linkErr(sb.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: b.project.ID, SourceServiceID: a.service.ID, TargetServiceID: fb.peer.ID})))
+			notFound(t, linkErr(sb.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: b.project.ID, SourceServiceID: b.service.ID, TargetServiceID: fa.peer.ID})))
+			notFound(t, linkErr(sb.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: a.project.ID, SourceServiceID: b.service.ID, TargetServiceID: fb.peer.ID})))
+		},
+		"ServiceDependencies": func(t *testing.T) {
+			l, err := sb.ServiceDependencies(ctx, a.project.ID)
+			must(t, err)
+			if len(l) != 0 {
+				t.Fatal("listed A's service dependencies")
+			}
+		},
+		"DeleteServiceDependency": func(t *testing.T) {
+			notFound(t, sb.DeleteServiceDependency(ctx, a.project.ID, a.service.ID, fa.peer.ID))
+			notFound(t, sb.DeleteServiceDependency(ctx, b.project.ID, a.service.ID, fa.peer.ID))
+		},
 		"NotificationChannels": func(t *testing.T) {
 			l, err := sb.NotificationChannels(ctx)
 			must(t, err)
@@ -278,6 +302,10 @@ func dataCrossTenant(t *testing.T, db *DB, a, b *graph) (map[string]func(*testin
 		if len(links) != 1 {
 			t.Errorf("A's links = %d", len(links))
 		}
+		deps, _ := sa.ServiceDependencies(ctx, a.project.ID)
+		if len(deps) != 1 || deps[0].SourceServiceID != a.service.ID || deps[0].TargetServiceID != fa.peer.ID || deps[0].EnvKey != "UPSTREAM_URL" {
+			t.Errorf("A's dependencies = %+v", deps)
+		}
 		ch, _ := sa.NotificationChannels(ctx)
 		if len(ch) != 1 || ch[0].ID != fa.channel.ID || ch[0].Kind != "webhook" {
 			t.Errorf("A's channels changed: %+v", ch)
@@ -360,6 +388,20 @@ func TestDataCRUD(t *testing.T) {
 	must(t, os.DeleteServiceLink(ctx, f.db.ID, g.service.ID))
 	if l, _ := os.ServiceLinks(ctx, f.db.ID); len(l) != 0 {
 		t.Fatal("link not deleted")
+	}
+	// Service dependencies: idempotent upsert (updates env_key when provided), rejects self/cross-project, cascades on delete.
+	if added, err := os.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: g.project.ID, SourceServiceID: g.service.ID, TargetServiceID: f.peer.ID, EnvKey: "ALT_URL"}); err != nil || added {
+		t.Fatalf("re-add dependency: added=%v err=%v", added, err)
+	}
+	if deps, err := os.ServiceDependencies(ctx, g.project.ID); err != nil || len(deps) != 1 || deps[0].EnvKey != "ALT_URL" {
+		t.Fatalf("dependencies after update = %+v, %v", deps, err)
+	}
+	if _, err := os.AddServiceDependency(ctx, &store.ServiceDependency{ProjectID: g.project.ID, SourceServiceID: g.service.ID, TargetServiceID: g.service.ID}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("self dependency: %v", err)
+	}
+	must(t, os.DeleteServiceDependency(ctx, g.project.ID, g.service.ID, f.peer.ID))
+	if deps, err := os.ServiceDependencies(ctx, g.project.ID); err != nil || len(deps) != 0 {
+		t.Fatalf("dependency not deleted: %+v, %v", deps, err)
 	}
 	// Signing keys: replaced in place, scoped to the service's project, gone with the service.
 	must(t, os.PutDatabaseKey(ctx, &store.DatabaseKey{ServiceID: f.db.ID, EnvironmentID: g.prod.ID, PublicKey: "pub2", KeyCipher: []byte("c2"), KeyNonce: []byte("n2")}))

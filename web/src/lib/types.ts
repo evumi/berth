@@ -1506,6 +1506,37 @@ export interface SharedDatabase {
   linked_services: string[]
 }
 
+/** Explicit app-to-app dependency within one project (service_dependencies). */
+export interface ServiceDependency {
+  project_id: string
+  source_service_id: string
+  target_service_id: string
+  env_key?: string
+  created_by?: string
+  created_at: string
+}
+
+/** Dependency automatically discovered by matching effective env vars against sibling hostnames. */
+export interface InferredServiceReference {
+  source_service_id: string
+  target_service_id: string
+  via_keys: string[]
+  match_kind: 'internal_host' | 'slug' | 'public_domain'
+}
+
+/** GET /orgs/{org}/projects/{project}/dependencies?environment_id=... */
+export interface ProjectDependenciesView {
+  environment_id: string
+  declared: ServiceDependency[]
+  inferred: InferredServiceReference[]
+}
+
+export interface AddServiceDependencyInput {
+  source_service_id: string
+  target_service_id: string
+  env_key?: string
+}
+
 export type PreviewDatabaseMode = 'shared' | 'environment'
 
 /** PUT .../services/{s}/preview-database. Entries are "<service id>/<environment id>". */

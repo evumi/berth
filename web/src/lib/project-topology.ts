@@ -4,8 +4,10 @@ import type {
   CronJob,
   D2View,
   DatabaseView,
+  InferredServiceReference,
   ProjectCapabilities,
   Queue,
+  ServiceDependency,
   ServiceEnvStatus,
   ServiceWithStatus,
   SharedDatabase,
@@ -28,6 +30,8 @@ export type CanvasNodeKind =
 export type CanvasEdgeKind =
   | 'domain'
   | 'db_link'
+  | 'service_dep'
+  | 'env_ref'
   | 'otel_trace'
   | 'storage_binding'
   | 'd2_binding'
@@ -112,8 +116,14 @@ export interface ProjectCanvasEdge {
   removable?: boolean
   /** Database service ID for removable db_link edges. */
   dbId?: string
-  /** Consumer app service ID for removable db_link / d2_binding edges. */
+  /** Consumer app service ID for removable db_link / d2_binding / service_dep edges. */
   consumerServiceId?: string
+  /** Target service ID for removable service_dep edges. */
+  targetServiceId?: string
+  /** Environment variable keys that reference this target (when auto-discovered). */
+  viaKeys?: string[]
+  /** How env_ref matched the target service. */
+  matchKind?: InferredServiceReference['match_kind']
   /** OTel telemetry metrics when kind === 'otel_trace'. */
   calls?: number
   avgMs?: number
@@ -126,6 +136,8 @@ export interface ProjectTopologyInput {
   locale?: 'en' | 'zh'
   dbLinks?: Record<string, DatabaseView | undefined>
   sharedDatabases?: SharedDatabase[]
+  declaredDependencies?: ServiceDependency[]
+  inferredReferences?: InferredServiceReference[]
   capabilities?: ProjectCapabilities
   storageView?: StorageView
   d2View?: D2View
@@ -331,6 +343,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     locale = 'en',
     dbLinks = {},
     sharedDatabases = [],
+    declaredDependencies = [],
+    inferredReferences = [],
     capabilities,
     storageView,
     d2View,
@@ -450,10 +464,13 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     }
   }
 
-  // 3. Auto-discover org-shared databases from OTHER projects linked to services in THIS project.
+  // 3. Auto-discover org-shared databases from OTHER projects linked or env-referenced by services in THIS project.
+  const inferredSharedTargetIds = new Set(
+    inferredReferences.filter((r) => serviceIds.has(r.source_service_id)).map((r) => r.target_service_id),
+  )
   for (const sdb of sharedDatabases) {
     const localConsumers = (sdb.linked_services ?? []).filter((sid) => serviceIds.has(sid))
-    if (localConsumers.length === 0) continue
+    if (localConsumers.length === 0 && !inferredSharedTargetIds.has(sdb.id)) continue
     const nodeId = `shared-db:${sdb.id}`
     const kindLabel = DB_KIND_LABELS[sdb.kind.toLowerCase()] ?? sdb.kind
     nodeMap.set(nodeId, {
@@ -657,15 +674,95 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     }
   }
 
-  // 5. Auto-discover live service-to-service calls from OTel service map (e.g. web -> api).
+  // 5. Declared app-to-app service dependencies (from service_dependencies).
+  for (const dep of declaredDependencies) {
+    if (dep.source_service_id === dep.target_service_id) continue
+    const srcNode = nodeMap.get(dep.source_service_id)
+    const dstNode = nodeMap.get(dep.target_service_id)
+    if (!srcNode || !dstNode) continue
+    if (
+      edges.some(
+        (x) =>
+          x.source === dep.source_service_id &&
+          x.target === dep.target_service_id &&
+          (x.kind === 'db_link' || x.kind === 'd2_binding'),
+      )
+    ) {
+      continue
+    }
+    const defaultLabel = dstNode.service?.port ? `:${dstNode.service.port}` : zh ? '内部依赖' : 'Internal'
+    pushEdge({
+      id: `dep:${dep.source_service_id}->${dep.target_service_id}`,
+      source: dep.source_service_id,
+      target: dep.target_service_id,
+      kind: 'service_dep',
+      label: dep.env_key || defaultLabel,
+      animated: srcNode.runtimeState === 'building',
+      removable: true,
+      consumerServiceId: dep.source_service_id,
+      targetServiceId: dep.target_service_id,
+    })
+  }
+
+  // 6. Auto-discover dependencies inferred from effective environment variable hostname references
+  // (e.g. SLUICE_DB -> postgres, SLUICE_UPSTREAM_BASE_URL -> magpie-us).
+  const formatViaKeys = (keys: string[]): string => {
+    if (keys.length === 0) return zh ? '环境变量' : 'Env'
+    return keys.length === 1 ? keys[0]! : `${keys[0]!} +${keys.length - 1}`
+  }
+  for (const ref of inferredReferences) {
+    const srcNode = nodeMap.get(ref.source_service_id)
+    if (!srcNode) continue
+    const targetNodeId = nodeMap.has(ref.target_service_id)
+      ? ref.target_service_id
+      : nodeMap.has(`shared-db:${ref.target_service_id}`)
+        ? `shared-db:${ref.target_service_id}`
+        : ''
+    if (!targetNodeId || ref.source_service_id === targetNodeId) continue
+
+    const existing = edges.find(
+      (x) =>
+        x.source === ref.source_service_id &&
+        x.target === targetNodeId &&
+        (x.kind === 'db_link' || x.kind === 'd2_binding' || x.kind === 'service_dep'),
+    )
+    if (existing) {
+      existing.viaKeys = ref.via_keys
+      existing.matchKind = ref.match_kind
+      if (
+        existing.kind === 'service_dep' &&
+        ref.via_keys.length > 0 &&
+        (existing.label.startsWith(':') || existing.label === 'Internal' || existing.label === '内部依赖')
+      ) {
+        existing.label = formatViaKeys(ref.via_keys)
+      }
+      continue
+    }
+    pushEdge({
+      id: `ref:${ref.source_service_id}->${targetNodeId}`,
+      source: ref.source_service_id,
+      target: targetNodeId,
+      kind: 'env_ref',
+      label: formatViaKeys(ref.via_keys),
+      animated: srcNode.runtimeState === 'building',
+      viaKeys: ref.via_keys,
+      matchKind: ref.match_kind,
+      consumerServiceId: ref.source_service_id,
+      targetServiceId: ref.target_service_id,
+    })
+  }
+
+  // 7. Auto-discover live service-to-service calls from OTel service map (e.g. web -> api).
   let otelEdgeCount = 0
   for (const e of otelEdges) {
     if (!nodeMap.has(e.source_service_id) || !nodeMap.has(e.target_service_id)) continue
     const existing =
       edges.find((x) => x.id === `db:${e.source_service_id}->${e.target_service_id}`) ??
-      edges.find((x) => x.id === `d2:${e.source_service_id}->${e.target_service_id}`)
+      edges.find((x) => x.id === `d2:${e.source_service_id}->${e.target_service_id}`) ??
+      edges.find((x) => x.id === `dep:${e.source_service_id}->${e.target_service_id}`) ??
+      edges.find((x) => x.id === `ref:${e.source_service_id}->${e.target_service_id}`)
     if (existing) {
-      // Enrich the existing DB / D2 link edge with live OTel metrics instead of duplicating it.
+      // Enrich the existing DB / D2 / service / env-ref edge with live OTel metrics instead of duplicating it.
       existing.animated = true
       existing.calls = e.calls
       existing.avgMs = e.avg_ms
@@ -852,6 +949,7 @@ export function computeEdgeGeometry(
   edgeKind: CanvasEdgeKind,
   indexOffset = 0,
   skipSameCol = false,
+  bidirectional = false,
 ): EdgePathGeometry {
   if (edgeKind === 'domain') {
     const x1 = src.x + src.w
@@ -866,25 +964,31 @@ export function computeEdgeGeometry(
     return { d, mx: (x1 + x2) / 2, my: (y1 + y2) / 2, x1, y1, x2, y2 }
   }
 
+  const maxYOff = Math.max(0, src.h / 2 - 14)
+  const clampedOffset = Math.max(-maxYOff, Math.min(maxYOff, indexOffset))
+
   // Same column (e.g. web -> api vertical link). When an intermediate card sits between src and dst,
   // route cleanly around the right gutter so the edge and its pill never intersect another card.
   const sameColumn = Math.abs(src.x - dst.x) < src.w * 0.45
   if (sameColumn) {
+    const goingDown = dst.y >= src.y
     if (skipSameCol) {
+      const biSign = bidirectional ? (goingDown ? 1 : -1) : 0
       const x1 = src.x + src.w
-      const y1 = src.y + src.h / 2 + indexOffset
+      const y1 = src.y + src.h / 2 + Math.max(-maxYOff, Math.min(maxYOff, clampedOffset + biSign * 8))
       const x2 = dst.x + dst.w
-      const y2 = dst.y + dst.h / 2
-      const gutterX = Math.max(x1, x2) + 56 + Math.abs(indexOffset) * 2
+      const dstMaxOff = Math.max(0, dst.h / 2 - 14)
+      const y2 = dst.y + dst.h / 2 + Math.max(-dstMaxOff, Math.min(dstMaxOff, biSign * 8))
+      const gutterX = Math.max(x1, x2) + 56 + Math.abs(clampedOffset) * 2 + (bidirectional && !goingDown ? 22 : 0)
       const d = `M ${x1} ${y1} C ${gutterX} ${y1}, ${gutterX} ${y2}, ${x2} ${y2}`
       const mx = 0.125 * x1 + 0.375 * gutterX + 0.375 * gutterX + 0.125 * x2
       const my = (y1 + y2) / 2
       return { d, mx, my, x1, y1, x2, y2 }
     }
-    const goingDown = dst.y >= src.y
-    const x1 = src.x + src.w / 2
+    const biX = bidirectional ? (goingDown ? -18 : 18) : 0
+    const x1 = src.x + src.w / 2 + biX
     const y1 = goingDown ? src.y + src.h : src.y
-    const x2 = dst.x + dst.w / 2
+    const x2 = dst.x + dst.w / 2 + biX
     const y2 = goingDown ? dst.y : dst.y + dst.h
     const midY = (y1 + y2) / 2
     const d = Math.abs(x1 - x2) < 4 ? `M ${x1} ${y1} L ${x2} ${y2}` : `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`
@@ -894,7 +998,7 @@ export function computeEdgeGeometry(
   // Cross-column smooth cubic Bezier (e.g. api -> postgres, workers -> redis)
   const leftToRight = src.x <= dst.x
   const x1 = leftToRight ? src.x + src.w : src.x
-  const y1 = src.y + src.h / 2 + indexOffset
+  const y1 = src.y + src.h / 2 + clampedOffset
   const x2 = leftToRight ? dst.x : dst.x + dst.w
   const y2 = dst.y + dst.h / 2
   const dx = Math.max(56, Math.abs(x2 - x1) * 0.48)

@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react'
 import { ApiError, streamLogs } from '@/lib/api'
+import { validVarKey } from '@/lib/form'
 import { SeenLines, capBuffer } from '@/lib/logs'
 import {
   classifyLogLevel,
@@ -34,14 +35,14 @@ import {
   type ProjectCanvasNode,
   type ProjectTopology,
 } from '@/lib/project-topology'
-import type { Environment, LogLine, ServiceWithStatus } from '@/lib/types'
+import type { AddServiceDependencyInput, Environment, LogLine, ServiceWithStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useLang } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { CopyButton, Dot } from './common'
 import { Button } from './ui/button'
 import { Badge } from './ui/badge'
-import { IconInput, NativeSelect } from './ui/input'
+import { IconInput, Input, NativeSelect } from './ui/input'
 
 type DrawerTab = 'logs' | 'overview'
 type LogLevelFilter = 'all' | 'info' | 'warn' | 'error'
@@ -65,10 +66,12 @@ export interface ProjectCanvasDrawerProps {
   onClose: () => void
   onSelectNode: (nodeId: string) => void
   onDeployService: (svc: ServiceWithStatus) => void
-  onLinkDatabase: (dbId: string, serviceId: string) => void
+  onLinkDatabase: (dbId: string, serviceId: string, onSuccess?: () => void) => void
   onUnlinkDatabase: (dbId: string, serviceId: string) => void
-  onBindD2?: (serviceId: string) => void
+  onBindD2?: (serviceId: string, onSuccess?: () => void) => void
   onUnlinkD2?: (serviceId: string) => void
+  onAddDependency?: (input: AddServiceDependencyInput, onSuccess?: () => void) => void
+  onRemoveDependency?: (sourceServiceId: string, targetServiceId: string) => void
 }
 
 export function ProjectCanvasDrawer({
@@ -92,6 +95,8 @@ export function ProjectCanvasDrawer({
   onUnlinkDatabase,
   onBindD2,
   onUnlinkD2,
+  onAddDependency,
+  onRemoveDependency,
 }: ProjectCanvasDrawerProps) {
   const ct = useProjectCanvasText()
   const lang = useLang()
@@ -116,6 +121,7 @@ export function ProjectCanvasDrawer({
   const [attempt, setAttempt] = React.useState(0)
   const [follow, setFollow] = React.useState(true)
   const [linkTarget, setLinkTarget] = React.useState('')
+  const [depEnvKey, setDepEnvKey] = React.useState('')
 
   const pausedRef = React.useRef(paused)
   pausedRef.current = paused
@@ -135,6 +141,7 @@ export function ProjectCanvasDrawer({
     setSearch('')
     setFollow(true)
     setLinkTarget('')
+    setDepEnvKey('')
   }, [node.id])
 
   // Escape closes the drawer cleanly unless a higher-priority overlay (context menu, modal dialog) is open.
@@ -305,17 +312,32 @@ export function ProjectCanvasDrawer({
     const linkedDbIds = new Set(
       outgoingEdges.filter((e) => e.kind === 'db_link').map((e) => e.dbId).filter(Boolean),
     )
+    const linkedServiceIds = new Set(
+      outgoingEdges.filter((e) => e.kind === 'service_dep').map((e) => e.target),
+    )
     const hasD2 = outgoingEdges.some((e) => e.kind === 'd2_binding')
-    const out: { id: string; name: string; action: 'link_db' | 'bind_d2_self' }[] = allServices
-      .filter((s) => s.id !== svc.id && s.source.type === 'database' && !s.d2 && !linkedDbIds.has(s.id))
-      .map((s) => ({ id: s.id, name: s.name, action: 'link_db' as const }))
+    const out: {
+      id: string
+      name: string
+      action: 'link_db' | 'bind_d2_self' | 'link_service'
+      group: 'db' | 'service'
+      isStatic?: boolean
+    }[] =
+      allServices
+        .filter((s) => s.id !== svc.id && s.source.type === 'database' && !s.d2 && !linkedDbIds.has(s.id))
+        .map((s) => ({ id: s.id, name: s.name, action: 'link_db' as const, group: 'db' as const }))
     if (!hasD2) {
       const d2Node = topology.nodes.find((n) => n.kind === 'd2')
-      if (d2Node) out.push({ id: d2Node.id, name: d2Node.name, action: 'bind_d2_self' })
+      if (d2Node) out.push({ id: d2Node.id, name: d2Node.name, action: 'bind_d2_self', group: 'db' })
     }
     for (const n of topology.nodes) {
       if (n.kind === 'shared_database' && n.sharedDb && !linkedDbIds.has(n.sharedDb.id)) {
-        out.push({ id: n.sharedDb.id, name: n.name, action: 'link_db' })
+        out.push({ id: n.sharedDb.id, name: n.name, action: 'link_db', group: 'db' })
+      }
+    }
+    for (const s of allServices) {
+      if (s.id !== svc.id && s.source.type !== 'database' && !s.d2 && !linkedServiceIds.has(s.id)) {
+        out.push({ id: s.id, name: s.name, action: 'link_service', group: 'service', isStatic: s.kind === 'static' })
       }
     }
     return out
@@ -701,6 +723,8 @@ export function ProjectCanvasDrawer({
                         onUnlinkDatabase(edge.dbId, edge.consumerServiceId)
                       } else if (edge.kind === 'd2_binding' && edge.consumerServiceId && onUnlinkD2) {
                         onUnlinkD2(edge.consumerServiceId)
+                      } else if (edge.kind === 'service_dep' && onRemoveDependency) {
+                        onRemoveDependency(edge.source, edge.target)
                       }
                     }}
                   />
@@ -719,6 +743,8 @@ export function ProjectCanvasDrawer({
                         onUnlinkDatabase(edge.dbId, edge.consumerServiceId)
                       } else if (edge.kind === 'd2_binding' && edge.consumerServiceId && onUnlinkD2) {
                         onUnlinkD2(edge.consumerServiceId)
+                      } else if (edge.kind === 'service_dep' && onRemoveDependency) {
+                        onRemoveDependency(edge.source, edge.target)
                       }
                     }}
                   />
@@ -727,49 +753,110 @@ export function ProjectCanvasDrawer({
             )}
 
             {/* Quick Interactive Link Control */}
-            {canWrite && (svc || isD2 || isSharedDb) && connectableTargets.length > 0 && (
-              <div className="flex items-center gap-2 pt-1">
-                <NativeSelect
-                  inputSize="sm"
-                  value={linkTarget}
-                  onChange={(e) => setLinkTarget(e.target.value)}
-                  className="min-w-0 flex-1"
-                  aria-label={ct.drawer.overview.addConnection}
-                >
-                  <option value="">
-                    {isDbTarget ? ct.drawer.overview.pickService : ct.drawer.overview.pickDatabase}
-                  </option>
-                  {connectableTargets.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name}
-                    </option>
-                  ))}
-                </NativeSelect>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!linkTarget || busyLink}
-                  onClick={() => {
-                    const chosen = connectableTargets.find((t) => t.id === linkTarget)
-                    if (!chosen) return
-                    if (chosen.action === 'bind_d2_app') {
-                      onBindD2?.(chosen.id)
-                    } else if (chosen.action === 'bind_d2_self' && svc) {
-                      onBindD2?.(svc.id)
-                    } else if (chosen.action === 'link_app') {
-                      const dbId = node.sharedDb?.id ?? svc?.id
-                      if (dbId) onLinkDatabase(dbId, chosen.id)
-                    } else if (chosen.action === 'link_db' && svc) {
-                      onLinkDatabase(chosen.id, svc.id)
-                    }
-                    setLinkTarget('')
-                  }}
-                >
-                  <Link2 className="size-3.5" />
-                  {ct.drawer.overview.connectAction}
-                </Button>
-              </div>
-            )}
+            {canWrite && (svc || isD2 || isSharedDb) && connectableTargets.length > 0 && (() => {
+              const selectedTarget = connectableTargets.find((t) => t.id === linkTarget)
+              const dbGroup = connectableTargets.filter((t) => 'group' in t && t.group === 'db')
+              const svcGroup = connectableTargets.filter((t) => 'group' in t && t.group === 'service')
+              const showGrouped = !isDbTarget && dbGroup.length > 0 && svcGroup.length > 0
+              const canInjectEnvKey =
+                selectedTarget?.action === 'link_service' && !('isStatic' in selectedTarget && selectedTarget.isStatic)
+              const trimmedEnvKey = depEnvKey.trim()
+              const envKeyInvalid = canInjectEnvKey && trimmedEnvKey !== '' && !validVarKey(trimmedEnvKey)
+              const clearLinkForm = () => {
+                setLinkTarget('')
+                setDepEnvKey('')
+              }
+              return (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center gap-2">
+                    <NativeSelect
+                      inputSize="sm"
+                      value={linkTarget}
+                      onChange={(e) => {
+                        setLinkTarget(e.target.value)
+                        setDepEnvKey('')
+                      }}
+                      className="min-w-0 flex-1"
+                      aria-label={ct.drawer.overview.addConnection}
+                    >
+                      <option value="">
+                        {isDbTarget ? ct.drawer.overview.pickService : ct.drawer.overview.pickDatabase}
+                      </option>
+                      {showGrouped ? (
+                        <>
+                          <optgroup label={ct.drawer.overview.groupDatabases}>
+                            {dbGroup.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                          <optgroup label={ct.drawer.overview.groupServices}>
+                            {svcGroup.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        </>
+                      ) : (
+                        connectableTargets.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.name}
+                          </option>
+                        ))
+                      )}
+                    </NativeSelect>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!linkTarget || busyLink || envKeyInvalid}
+                      onClick={() => {
+                        if (!selectedTarget || envKeyInvalid) return
+                        if (selectedTarget.action === 'bind_d2_app') {
+                          onBindD2?.(selectedTarget.id, clearLinkForm)
+                        } else if (selectedTarget.action === 'bind_d2_self' && svc) {
+                          onBindD2?.(svc.id, clearLinkForm)
+                        } else if (selectedTarget.action === 'link_app') {
+                          const dbId = node.sharedDb?.id ?? svc?.id
+                          if (dbId) onLinkDatabase(dbId, selectedTarget.id, clearLinkForm)
+                        } else if (selectedTarget.action === 'link_db' && svc) {
+                          onLinkDatabase(selectedTarget.id, svc.id, clearLinkForm)
+                        } else if (selectedTarget.action === 'link_service' && svc) {
+                          onAddDependency?.(
+                            {
+                              source_service_id: svc.id,
+                              target_service_id: selectedTarget.id,
+                              ...(canInjectEnvKey && trimmedEnvKey ? { env_key: trimmedEnvKey } : {}),
+                            },
+                            clearLinkForm,
+                          )
+                        }
+                      }}
+                    >
+                      <Link2 className="size-3.5" />
+                      {ct.drawer.overview.connectAction}
+                    </Button>
+                  </div>
+                  {canInjectEnvKey && (
+                    <div className="space-y-1">
+                      <Input
+                        inputSize="sm"
+                        value={depEnvKey}
+                        onChange={(e) => setDepEnvKey(e.target.value)}
+                        placeholder={ct.drawer.overview.envKeyPlaceholder}
+                        className={cn('font-mono text-xs', envKeyInvalid && 'border-danger-border')}
+                        aria-invalid={envKeyInvalid || undefined}
+                        aria-label={ct.drawer.overview.envKeyPlaceholder}
+                      />
+                      <p className={cn('text-[11px]', envKeyInvalid ? 'text-danger-fg' : 'text-helper')}>
+                        {envKeyInvalid ? ct.drawer.overview.envKeyInvalid : ct.drawer.overview.envKeyHint}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
           </section>
 
           {/* Quick Jump Links */}
@@ -912,7 +999,10 @@ function ConnectionRow({
         </Badge>
       </div>
       <div className="flex shrink-0 items-center gap-2">
-        <span className="max-w-32 truncate font-mono text-[11px] text-description" title={edge.label}>
+        <span
+          className="max-w-32 truncate font-mono text-[11px] text-description"
+          title={edge.viaKeys?.length ? edge.viaKeys.join(', ') : edge.label}
+        >
           {edge.label}
         </span>
         {canWrite && edge.removable && (

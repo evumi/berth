@@ -754,12 +754,13 @@ func TestCrossOrgAccess(t *testing.T) {
 		"instance": insA.ID, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
 		"deployment": w.dep, "user": w.member, "template": "postgres", "node": "nod_aaaaaaaaaaaaaaaaaaaa",
 		"destination": "otd_aaaaaaaaaaaaaaaaaaaa", "trace": "0123456789abcdef0123456789abcdef",
-		"sandbox": sbxA.ID, "snapshot": snapA.ID, "port": "3000",
+		"sandbox": sbxA.ID, "snapshot": snapA.ID, "port": "3000", "source": w.svc, "target": w.svc2,
 	}
 	// One body that would be valid for any write if the ids were B's, so a 404 can only come
 	// from the id lookup, never from validation.
 	body := map[string]any{
 		"name": "x", "role": "viewer", "email": "b@example.com", "environment_id": w.prod, "hostname": "cross.example.com", "service_id": w.svc,
+		"source_service_id": w.svc, "target_service_id": w.svc2,
 		"items": []map[string]any{{"key": "K", "value": "v", "service_id": w.svc}}, "from_environment": w.prod, "keys": []string{"K"},
 		"source": map[string]any{"type": "image", "image": "nginx"},
 		"cmd": "echo hi", "path": "/home/user/x.txt", "content": "x", "idle_timeout_seconds": 600, "container_port": 3000,
@@ -841,7 +842,7 @@ func TestViewerCannotWrite(t *testing.T) {
 	viewer := h.login("member@example.com", "member password")
 	ids := map[string]string{
 		"org": w.orgA, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
-		"deployment": w.dep, "user": w.member, "template": "postgres",
+		"deployment": w.dep, "user": w.member, "template": "postgres", "source": w.svc, "target": w.svc2,
 	}
 	ownerOnlyReads := map[string]bool{"/api/v1/orgs/{org}/audit": true, "/api/v1/orgs/{org}/registry-credentials": true, "/api/v1/orgs/{org}/registry-credentials/{credential}": true, "/api/v1/orgs/{org}/services/{service}/build/integration": true, "/api/v1/orgs/{org}/services/{service}/build/workflow": true}
 	n := 0

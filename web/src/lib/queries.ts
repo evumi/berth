@@ -48,6 +48,7 @@ export const qk = {
   project: (org: string, p: string) => ['org', org, 'project', p] as const,
   environments: (org: string, p: string) => ['org', org, 'project', p, 'environments'] as const,
   services: (org: string, p: string) => ['org', org, 'project', p, 'services'] as const,
+  projectDependencies: (org: string, p: string, env = '') => ['org', org, 'project', p, 'dependencies', env] as const,
   analyticsTracked: (org: string, p: string) => ['org', org, 'project', p, 'analytics', 'tracked'] as const,
   service: (org: string, s: string) => ['org', org, 'service', s] as const,
   check: (org: string, s: string) => ['org', org, 'service', s, 'check'] as const,
@@ -411,6 +412,11 @@ export const q = {
     queryOptions({ queryKey: qk.databaseStorage(org, s, env), queryFn: () => api.databaseStorage(org, s, env), staleTime: 30_000 }),
   sharedDatabases: (org: string, project: string) =>
     queryOptions({ queryKey: qk.sharedDatabases(org, project), queryFn: () => api.sharedDatabases(org, project) }),
+  projectDependencies: (org: string, project: string, env?: string) =>
+    queryOptions({
+      queryKey: qk.projectDependencies(org, project, env ?? ''),
+      queryFn: () => api.projectDependencies(org, project, env || undefined),
+    }),
   connection: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.connection(org, s, env), queryFn: () => api.connection(org, s, env), refetchInterval: 15_000 }),
   backups: (org: string, s: string) =>

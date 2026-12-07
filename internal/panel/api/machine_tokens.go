@@ -600,3 +600,30 @@ func (o projectOrg) PublicPortHolds(ctx context.Context, serviceID string) ([]co
 	}
 	return o.OrgStore.PublicPortHolds(ctx, serviceID)
 }
+
+func (o projectOrg) AddServiceDependency(ctx context.Context, d *store.ServiceDependency) (bool, error) {
+	if d.ProjectID != "" && d.ProjectID != o.projectID {
+		return false, fmt.Errorf("project %s: %w", d.ProjectID, core.ErrNotFound)
+	}
+	if _, err := o.Service(ctx, d.SourceServiceID); err != nil {
+		return false, err
+	}
+	if _, err := o.Service(ctx, d.TargetServiceID); err != nil {
+		return false, err
+	}
+	return o.OrgStore.AddServiceDependency(ctx, d)
+}
+
+func (o projectOrg) ServiceDependencies(ctx context.Context, projectID string) ([]store.ServiceDependency, error) {
+	if projectID != o.projectID {
+		return nil, fmt.Errorf("project %s: %w", projectID, core.ErrNotFound)
+	}
+	return o.OrgStore.ServiceDependencies(ctx, projectID)
+}
+
+func (o projectOrg) DeleteServiceDependency(ctx context.Context, projectID, sourceServiceID, targetServiceID string) error {
+	if projectID != o.projectID {
+		return fmt.Errorf("project %s: %w", projectID, core.ErrNotFound)
+	}
+	return o.OrgStore.DeleteServiceDependency(ctx, projectID, sourceServiceID, targetServiceID)
+}
