@@ -104,7 +104,7 @@ permissions:
 jobs:
   scope:
     name: Compute CI scope
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     outputs:
       force_full: ${{ steps.classify.outputs.force_full }}

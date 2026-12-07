@@ -67,7 +67,7 @@ jobs:
       needs.scope.outputs.web_e2e_shards != '[]' &&
       (github.event_name == 'workflow_dispatch' || vars.ENABLE_WEB_E2E_PR == 'true')
     # Four vCPUs: 4 Playwright workers saturate 2-vCPU runners and hit 20m timeouts on full shards.
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-4-ubuntu-2404
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -115,7 +115,7 @@ jobs:
     name: Web E2E
     needs: [scope, playwright]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Verify executed Web E2E shards passed

@@ -57,7 +57,7 @@ jobs:
   worker:
     needs: scope
     if: needs.scope.outputs.run_worker_fullstack == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: auto

@@ -93,7 +93,7 @@ jobs:
     name: isolation suites (${{ matrix.engine }} nodes)
     needs: scope
     if: needs.scope.outputs.run_podman_isolation == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -131,7 +131,7 @@ jobs:
     name: engine suites (podman)
     needs: scope
     if: needs.scope.outputs.run_podman_engine == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -236,7 +236,7 @@ jobs:
     name: Podman checks
     needs: [scope, isolation, engine]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: sengi-basic-2-ubuntu-2404
     timeout-minutes: 5
     steps:
       - name: Verify executed Podman checks passed
