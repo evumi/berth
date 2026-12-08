@@ -72,6 +72,7 @@ export interface HostState {
   contract: number
   status: HostStatus | (string & {})
   dataDomain: string | null
+  availableDomains?: string[]
   providers: HostProvider[]
   connection: HostConnection | null
   binding: HostBinding | null
@@ -148,6 +149,7 @@ export interface ConnectRequest {
   url?: string
   scopes?: string[]
   returnTo: string
+  dataDomain?: string
 }
 
 export interface ConnectResponse {

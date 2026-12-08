@@ -27,9 +27,10 @@ type ReportRequest struct {
 	EnvironmentID string
 	Card          string
 	Body          []byte
-	// DataDomain is the service's current domain the panel decided; the bound site must still be
-	// the one binding would pick for it.
-	DataDomain string
+	// DataDomain is the service's default domain; AllowedDomains lists every eligible production
+	// domain of the service so the bound site is re-checked against all active production domains.
+	DataDomain     string
+	AllowedDomains []string
 }
 
 type ReportResponse struct {
@@ -47,16 +48,16 @@ func (s *Service) Report(ctx context.Context, req ReportRequest) (ReportResponse
 	if err != nil {
 		return ReportResponse{}, err
 	}
-	return s.proxy(ctx, req.OrgID, req.UserID, req.ServiceID, req.EnvironmentID, req.DataDomain, http.MethodPost, "/reports/"+req.Card, body)
+	return s.proxy(ctx, req.OrgID, req.UserID, req.ServiceID, req.EnvironmentID, effectiveDomains(req.DataDomain, req.AllowedDomains), http.MethodPost, "/reports/"+req.Card, body)
 }
 
 // Site proxies Report API v1 GET /sites/{bound} for the service's production environment.
-func (s *Service) Site(ctx context.Context, orgID, userID, serviceID, environmentID, dataDomain string) (ReportResponse, error) {
-	return s.proxy(ctx, orgID, userID, serviceID, environmentID, dataDomain, http.MethodGet, "", nil)
+func (s *Service) Site(ctx context.Context, orgID, userID, serviceID, environmentID, dataDomain string, allowedDomains ...string) (ReportResponse, error) {
+	return s.proxy(ctx, orgID, userID, serviceID, environmentID, effectiveDomains(dataDomain, allowedDomains), http.MethodGet, "", nil)
 }
 
 // proxy runs one Report API call against the bound site, inside the per-organization gate.
-func (s *Service) proxy(ctx context.Context, orgID, userID, serviceID, environmentID, dataDomain, method, suffix string, body []byte) (ReportResponse, error) {
+func (s *Service) proxy(ctx context.Context, orgID, userID, serviceID, environmentID string, domains []string, method, suffix string, body []byte) (ReportResponse, error) {
 	release, err := s.reports.admit(orgID, userID)
 	if err != nil {
 		return ReportResponse{}, err
@@ -78,8 +79,8 @@ func (s *Service) proxy(ctx context.Context, orgID, userID, serviceID, environme
 	if err != nil {
 		return ReportResponse{}, err
 	}
-	if !bindingMatches(sites, b, dataDomain) {
-		return ReportResponse{}, fmt.Errorf("bound site %s is not %s: %w", b.SiteID, dataDomain, ErrSiteDomain)
+	if !bindingMatchesDomains(sites, b, domains) {
+		return ReportResponse{}, fmt.Errorf("bound site %s does not match active production domains: %w", b.SiteID, ErrSiteDomain)
 	}
 	prov, err := org.AnalyticsProvider(ctx, conn.ProviderID)
 	if err != nil {
@@ -166,17 +167,44 @@ func reportBody(in []byte) ([]byte, error) {
 	return out, nil
 }
 
-// bindingMatches re-applies the binding rule to the service's current domain: the domain may
-// have changed since the site was bound, and its reports would then belong to something else.
-// The connection's cached grant sites are used; without a cache, the bound site alone. A service
-// with no domain matches no site, since there is nothing to check its reports against.
-func bindingMatches(sites []grantSite, b *core.AnalyticsBinding, dataDomain string) bool {
-	if dataDomain == "" {
-		return false
+// matchedBindingDomain re-applies the binding rule against the service's active production
+// domains: a domain may have been deleted since binding, so its reports must stop until rebound.
+// Prefers an exact match on b.SiteDomain when still active, then checks every domain in order.
+func matchedBindingDomain(sites []grantSite, b *core.AnalyticsBinding, domains []string) (string, bool) {
+	if b == nil || b.SiteID == "" || len(domains) == 0 {
+		return "", false
 	}
 	if len(sites) == 0 {
 		sites = []grantSite{{ID: b.SiteID, Domain: b.SiteDomain}}
 	}
-	site, ok := pickSite(sites, dataDomain)
-	return ok && site.ID == b.SiteID
+	if boundDom := normalizeDomainName(b.SiteDomain); boundDom != "" {
+		for _, d := range domains {
+			if d == boundDom {
+				if site, ok := pickSite(sites, d); ok && site.ID == b.SiteID {
+					return d, true
+				}
+			}
+		}
+	}
+	for _, d := range domains {
+		if site, ok := pickSite(sites, d); ok && site.ID == b.SiteID {
+			return d, true
+		}
+	}
+	return "", false
+}
+
+func bindingMatchesDomains(sites []grantSite, b *core.AnalyticsBinding, domains []string) bool {
+	_, ok := matchedBindingDomain(sites, b, domains)
+	return ok
+}
+
+// MatchBindingDomain reports which domain in allowed matches the binding's site, using the
+// connection's cached grant sites (including aliases and www.-stripped names) when available.
+func MatchBindingDomain(siteCacheJSON string, b *core.AnalyticsBinding, allowed []string) (string, bool) {
+	var sites []grantSite
+	if siteCacheJSON != "" {
+		sites, _ = parseSites(siteCacheJSON)
+	}
+	return matchedBindingDomain(sites, b, effectiveDomains("", allowed))
 }

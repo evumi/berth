@@ -94,9 +94,12 @@ func TestCustomEndpointSelectionScopeAndRuntime(t *testing.T) {
 	}
 	alias, err := f.m.AddEndpoint(ctx, "org1", "project", "", "alias.example.org")
 	must(t, err)
-	must(t, f.m.DeleteEndpoint(ctx, "org1", "project", "", alias.ID))
 	otherEnv, err := os.CreateProject(ctx, &core.Project{ID: "other", Slug: "other"})
 	must(t, err)
+	if err := f.m.DeleteEndpoint(ctx, "org1", "other", "", alias.ID); err == nil {
+		t.Fatal("disabled project deleted another project's custom storage endpoint")
+	}
+	must(t, f.m.DeleteEndpoint(ctx, "org1", "project", "", alias.ID))
 	_, err = f.m.SetPrimaryEndpoint(ctx, "org1", "project", otherEnv.ID, domain.ID)
 	if !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("cross-project environment selected: %v", err)

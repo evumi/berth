@@ -48,12 +48,37 @@ describe('DomainDNSDetails', () => {
     expect(html).toContain(zh.domains.foundMismatch)
     expect(html).toContain(zh.domains.foundMatches)
   })
-  it('explains proxies and lists warnings', () => {
-    const html = render(domain({ state: 'issuing_certificate', dns: dns({ status: 'proxied', reason: undefined, verification: 'proxy', warnings: [{ code: 'https_redirect', message: 'The path redirects to HTTPS.' }] }) }))
+  it('explains proxies and localizes known DNS warnings', () => {
+    const html = render(domain({
+      state: 'issuing_certificate',
+      dns: dns({
+        status: 'proxied',
+        reason: undefined,
+        verification: 'proxy',
+        warnings: [
+          { code: 'https_redirect', message: 'The path redirects to HTTPS.' },
+          { code: 'ipv6_unverified', message: 'The panel could not reach the IPv6 addresses to verify them.' },
+        ],
+      }),
+    }))
     expect(html).toContain(zh.domains.dnsStatus.proxied)
     expect(html).toContain(zh.domains.proxyHint)
     expect(html).toContain('data-code="https_redirect"')
+    expect(html).toContain(zh.domains.dnsWarning.https_redirect)
+    expect(html).toContain('data-code="ipv6_unverified"')
+    expect(html).toContain(zh.domains.dnsWarning.ipv6_unverified)
+    expect(html).not.toContain('The panel could not reach the IPv6 addresses')
     expect(html).not.toContain(zh.domains.found)
+  })
+  it('hides the auto-DNS switch when no provider manages the domain and shows it when configurable', () => {
+    const noProv = render(domain({ dns_auto: { status: 'no_provider', zone: 'example.com', updated_at: '2026-11-09T00:00:00Z' } }))
+    expect(noProv).not.toContain('role="switch"')
+    const ambig = render(domain({ dns_auto: { status: 'ambiguous', zone: 'example.com', updated_at: '2026-11-09T00:00:00Z' } }))
+    expect(ambig).not.toContain('role="switch"')
+    const created = render(domain({ dns_auto: { status: 'created', provider_name: 'Cloudflare', zone: 'example.com', updated_at: '2026-11-09T00:00:00Z' } }))
+    expect(created).toContain('role="switch"')
+    const off = render(domain({ dns_auto: { status: 'off', off: true, updated_at: '2026-11-09T00:00:00Z' } }))
+    expect(off).toContain('role="switch"')
   })
   it('collapses the records once the certificate is active and DNS passes', () => {
     const html = render(domain({ state: 'certificate_active', cert_status: 'issued', dns: dns({ status: 'valid', reason: undefined }) }))

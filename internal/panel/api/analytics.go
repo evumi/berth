@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,7 +24,7 @@ type Analytics interface {
 	Bind(context.Context, analytics.BindRequest) error
 	Unbind(ctx context.Context, orgID, userID, serviceID, environmentID string, routes analytics.Router) error
 	Report(context.Context, analytics.ReportRequest) (analytics.ReportResponse, error)
-	Site(ctx context.Context, orgID, userID, serviceID, environmentID, dataDomain string) (analytics.ReportResponse, error)
+	Site(ctx context.Context, orgID, userID, serviceID, environmentID, dataDomain string, allowedDomains ...string) (analytics.ReportResponse, error)
 	DeleteConnection(ctx context.Context, orgID, userID, connectionID string, routes analytics.Router) (bool, error)
 	Enroll(ctx context.Context, token string, req analytics.EnrollRequest) (analytics.EnrollResponse, error)
 	RemoveProvider(ctx context.Context, orgID, userID, providerID string, routes analytics.Router) error
@@ -129,19 +130,96 @@ func (s *server) analyticsTarget(r *http.Request) (store.OrgStore, *core.Service
 	return os, svc, env, nil
 }
 
-// analyticsDataDomain is the site domain Evumi receives: the production environment's first
-// issued custom domain, else its platform name. The client never supplies it.
-func (s *server) analyticsDataDomain(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (string, error) {
+// analyticsDomains returns the eligible production hostnames Evumi may bind to for this
+// service: every issued custom domain (creation order), else its generated platform hostname.
+// Returns the default domain (first entry) alongside the full allowlist.
+func (s *server) analyticsDomains(ctx context.Context, os store.OrgStore, svc *core.Service, env *core.Environment) (string, []string, error) {
 	ds, err := os.Domains(ctx, svc.ID, env.ID)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	var allowed []string
+	seen := map[string]bool{}
 	for _, d := range ds {
-		if !d.Generated && d.CertStatus == "issued" {
-			return d.Hostname, nil
+		if d.Generated || d.CertStatus != "issued" || isStorageDomain(d) {
+			continue
+		}
+		h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d.Hostname)), ".")
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		allowed = append(allowed, h)
+	}
+	if len(allowed) > 0 {
+		return allowed[0], allowed, nil
+	}
+	gen, err := s.generatedHostname(ctx, os, svc, env)
+	if err != nil {
+		return "", nil, err
+	}
+	gen = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(gen)), ".")
+	if gen == "" {
+		return "", nil, nil
+	}
+	return gen, []string{gen}, nil
+}
+
+func bindingSiteCache(ctx context.Context, os store.OrgStore, connectionID string) string {
+	if connectionID == "" {
+		return ""
+	}
+	conns, err := os.AnalyticsConnections(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, c := range conns {
+		if c.ID == connectionID {
+			return c.SiteCacheJSON
 		}
 	}
-	return s.generatedHostname(ctx, os, svc, env)
+	return ""
+}
+
+// unbindDeletedAnalyticsDomain clears a service's Evumi binding when the production domain it
+// was bound to (including alias or www.-stripped matches) is deleted and no remaining
+// production domain matches the bound site. Route refresh is left to deleteDomain.
+func (s *server) unbindDeletedAnalyticsDomain(ctx context.Context, r *http.Request, os store.OrgStore, dom core.Domain) {
+	if s.d.Analytics == nil {
+		return
+	}
+	env, err := os.Environment(ctx, dom.EnvironmentID)
+	if err != nil || env.Kind != core.EnvProduction {
+		return
+	}
+	b, err := os.AnalyticsBinding(ctx, dom.ServiceID, dom.EnvironmentID)
+	if err != nil || b == nil || b.SiteID == "" {
+		return
+	}
+	siteCache := bindingSiteCache(ctx, os, b.ConnectionID)
+	if _, deletedMatched := analytics.MatchBindingDomain(siteCache, b, []string{dom.Hostname}); !deletedMatched {
+		return
+	}
+	svc, err := os.Service(ctx, dom.ServiceID)
+	if err != nil {
+		return
+	}
+	_, remaining, err := s.analyticsDomains(ctx, os, svc, env)
+	if err != nil {
+		return
+	}
+	if _, stillMatches := analytics.MatchBindingDomain(siteCache, b, remaining); stillMatches {
+		return
+	}
+	m := auth.MembershipFrom(ctx)
+	u := s.user(r)
+	if m == nil || u == nil {
+		return
+	}
+	// Pass nil router: deleteDomain calls s.routesChanged(ctx) immediately afterward.
+	if err := s.d.Analytics.Unbind(ctx, m.OrgID, u.ID, dom.ServiceID, dom.EnvironmentID, nil); err != nil && !errors.Is(err, core.ErrNotFound) {
+		s.log.Warn("unbind analytics after domain delete", "service", dom.ServiceID, "domain", dom.ID, "err", err)
+	}
 }
 
 func (s *server) analyticsRequest(r *http.Request, env *core.Environment, svcID string) analytics.StateRequest {
@@ -154,13 +232,14 @@ func (s *server) analyticsRequest(r *http.Request, env *core.Environment, svcID 
 }
 
 func (s *server) writeAnalyticsState(w http.ResponseWriter, r *http.Request, os store.OrgStore, svc *core.Service, env *core.Environment) {
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+	dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	req := s.analyticsRequest(r, env, svc.ID)
 	req.DataDomain = dataDomain
+	req.AllowedDomains = allowed
 	st, err := s.d.Analytics.State(r.Context(), req)
 	if err != nil {
 		s.writeError(w, r, err)
@@ -184,6 +263,7 @@ type connectAnalyticsReq struct {
 	Scopes     []string `json:"scopes"`
 	ReturnTo   string   `json:"returnTo"`
 	Timezone   string   `json:"timezone"`
+	DataDomain string   `json:"dataDomain"`
 }
 
 // analyticsReturnTo accepts only this service's analytics page, so the callback cannot send the
@@ -223,10 +303,23 @@ func (s *server) connectAnalytics(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+	dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
+	}
+	if raw := strings.TrimSpace(in.DataDomain); raw != "" {
+		reqDomain := strings.TrimSuffix(strings.ToLower(raw), ".")
+		if reqDomain == "" || !slices.Contains(allowed, reqDomain) {
+			s.writeError(w, r, invalid("dataDomain", "dataDomain must be an active production domain of this service"))
+			return
+		}
+		dataDomain = reqDomain
+	} else if b, berr := os.AnalyticsBinding(r.Context(), svc.ID, env.ID); berr == nil && b != nil && b.SiteID != "" {
+		siteCache := bindingSiteCache(r.Context(), os, b.ConnectionID)
+		if matched, ok := analytics.MatchBindingDomain(siteCache, b, allowed); ok {
+			dataDomain = matched
+		}
 	}
 	authorizeURL, err := s.d.Analytics.Connect(r.Context(), analytics.ConnectRequest{
 		OrgID:         orgID,
@@ -268,18 +361,19 @@ func (s *server) bindAnalytics(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, invalid("siteId", "siteId is required"))
 		return
 	}
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+	dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	if err := s.d.Analytics.Bind(r.Context(), analytics.BindRequest{
-		OrgID:         orgID,
-		UserID:        s.user(r).ID,
-		ServiceID:     svc.ID,
-		EnvironmentID: env.ID,
-		SiteID:        in.SiteID,
-		DataDomain:    dataDomain,
+		OrgID:          orgID,
+		UserID:         s.user(r).ID,
+		ServiceID:      svc.ID,
+		EnvironmentID:  env.ID,
+		SiteID:         in.SiteID,
+		DataDomain:     dataDomain,
+		AllowedDomains: allowed,
 	}); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -327,19 +421,20 @@ func (s *server) setAnalyticsCollection(w http.ResponseWriter, r *http.Request) 
 		s.writeError(w, r, invalid("timezone", "timezone must be an IANA zone name"))
 		return
 	}
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+	dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	if err := s.d.Analytics.SetCollection(r.Context(), analytics.CollectionRequest{
-		OrgID:         orgID,
-		UserID:        s.user(r).ID,
-		ServiceID:     svc.ID,
-		EnvironmentID: env.ID,
-		DataDomain:    dataDomain,
-		Timezone:      tz,
-		Enabled:       *in.Enabled,
+		OrgID:          orgID,
+		UserID:         s.user(r).ID,
+		ServiceID:      svc.ID,
+		EnvironmentID:  env.ID,
+		DataDomain:     dataDomain,
+		AllowedDomains: allowed,
+		Timezone:       tz,
+		Enabled:        *in.Enabled,
 	}, s.d.Routes); err != nil {
 		s.writeError(w, r, err)
 		return
@@ -359,19 +454,20 @@ func (s *server) reportAnalytics(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+	dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	resp, err := s.d.Analytics.Report(r.Context(), analytics.ReportRequest{
-		OrgID:         orgID,
-		UserID:        s.user(r).ID,
-		ServiceID:     svc.ID,
-		EnvironmentID: env.ID,
-		Card:          chi.URLParam(r, "*"),
-		Body:          body,
-		DataDomain:    dataDomain,
+		OrgID:          orgID,
+		UserID:         s.user(r).ID,
+		ServiceID:      svc.ID,
+		EnvironmentID:  env.ID,
+		Card:           chi.URLParam(r, "*"),
+		Body:           body,
+		DataDomain:     dataDomain,
+		AllowedDomains: allowed,
 	})
 	if err != nil {
 		s.writeError(w, r, err)
@@ -387,12 +483,12 @@ func (s *server) getAnalyticsSite(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+	dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	resp, err := s.d.Analytics.Site(r.Context(), orgID, s.user(r).ID, svc.ID, env.ID, dataDomain)
+	resp, err := s.d.Analytics.Site(r.Context(), orgID, s.user(r).ID, svc.ID, env.ID, dataDomain, allowed...)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -486,6 +582,12 @@ func (s *server) listTrackedAnalytics(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	connCache := map[string]string{}
+	if conns, cerr := os.AnalyticsConnections(r.Context()); cerr == nil {
+		for _, c := range conns {
+			connCache[c.ID] = c.SiteCacheJSON
+		}
+	}
 	out := make([]analyticsTrackedView, 0, len(rows))
 	for _, row := range rows {
 		svc, err := os.Service(r.Context(), row.ServiceID)
@@ -493,10 +595,23 @@ func (s *server) listTrackedAnalytics(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
-		dataDomain, err := s.analyticsDataDomain(r.Context(), os, svc, env)
+		dataDomain, allowed, err := s.analyticsDomains(r.Context(), os, svc, env)
 		if err != nil {
 			s.writeError(w, r, err)
 			return
+		}
+		if b, berr := os.AnalyticsBinding(r.Context(), row.ServiceID, env.ID); berr == nil && b != nil && b.SiteID != "" {
+			if matched, ok := analytics.MatchBindingDomain(connCache[b.ConnectionID], b, allowed); ok {
+				dataDomain = matched
+			}
+		} else if row.SiteDomain != "" {
+			siteID := row.SiteID
+			if siteID == "" {
+				siteID = "_"
+			}
+			if matched, ok := analytics.MatchBindingDomain("", &core.AnalyticsBinding{SiteID: siteID, SiteDomain: row.SiteDomain}, allowed); ok {
+				dataDomain = matched
+			}
 		}
 		out = append(out, analyticsTrackedView{
 			ServiceID:        row.ServiceID,

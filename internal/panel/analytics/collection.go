@@ -39,11 +39,12 @@ const (
 // CollectionRequest turns Berth's collection on or off for a service's production environment.
 // DataDomain is the site domain the panel decided; a client never names it.
 type CollectionRequest struct {
-	OrgID         string
-	UserID        string
-	ServiceID     string
-	EnvironmentID string
-	DataDomain    string
+	OrgID          string
+	UserID         string
+	ServiceID      string
+	EnvironmentID  string
+	DataDomain     string
+	AllowedDomains []string
 	// Timezone (IANA, validated) is used only when Berth creates the site.
 	Timezone string
 	Enabled  bool
@@ -118,7 +119,11 @@ func (s *Service) enableCollection(ctx context.Context, org store.OrgStore, req 
 	if (b == nil || b.SiteID == "") && !hasScope(conn.Scopes, scopeSites) {
 		return ErrScopeRequired
 	}
-	if b != nil && b.SiteID != "" && req.DataDomain != "" {
+	domains := effectiveDomains(req.DataDomain, req.AllowedDomains)
+	if b != nil && b.SiteID != "" {
+		if len(domains) == 0 {
+			return ErrSiteDomain
+		}
 		prov, err := org.AnalyticsProvider(ctx, conn.ProviderID)
 		if err != nil {
 			return err
@@ -138,15 +143,25 @@ func (s *Service) enableCollection(ctx context.Context, org store.OrgStore, req 
 		if grant.InstanceID != prov.InstanceID {
 			return ErrProviderUnavailable
 		}
-		site, ok := pickSite(grant.Sites, req.DataDomain)
-		if !ok || site.ID != b.SiteID {
+		// Check directly against the live grant (never falling back to b.SiteDomain when empty).
+		matched := false
+		for _, d := range domains {
+			if site, ok := pickSite(grant.Sites, d); ok && site.ID == b.SiteID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			return ErrSiteDomain
 		}
 	}
 	nb := bindingOrNew(b, req)
 	nb.ConnectionID = conn.ID
 	if nb.SiteID == "" {
-		nb.SiteDomain = req.DataDomain
+		nb.SiteDomain = normalizeDomainName(req.DataDomain)
+		if nb.SiteDomain == "" && len(domains) > 0 {
+			nb.SiteDomain = domains[0]
+		}
 		nb.SiteTimezone = req.Timezone
 	}
 	setCollection(nb, nb.CollectionMode, collectionPending, "", s.now())

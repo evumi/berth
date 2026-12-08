@@ -172,7 +172,7 @@ func (o userOrg) DeleteDomain(ctx context.Context, id string) error {
 				return err
 			}
 			for _, d := range ds {
-				if d.ID == id && (d.StorageEndpoint || d.StorageBucket != "") {
+				if d.ID == id && isStorageDomain(d) {
 					return hidden(id)
 				}
 			}

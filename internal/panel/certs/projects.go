@@ -497,10 +497,8 @@ func (m *Manager) checkSharedNameOwned(ctx context.Context, org, name string, sh
 // ownedNames loads org's custom domains once and returns the check a shared provider needs:
 // the name is one of them, or a wildcard covering one. Callers with several names reuse it.
 func (m *Manager) ownedNames(ctx context.Context, org string) (func(name string) error, error) {
-	// OrgStore.Domains(ctx, serviceID, environmentID) requires a service id and filters
-	// service_id = serviceID; it has no "all services" mode, so it cannot list every domain
-	// the org owns. Go through the system-wide listing instead and filter by OrgID here
-	// (same pattern as Manager.Sync, which also needs every domain regardless of service).
+	// Go through the system-wide listing and filter by OrgID here (same pattern as
+	// Manager.Sync, which already lists every domain regardless of service).
 	all, err := m.st.System().AllDomains(ctx)
 	if err != nil {
 		return nil, err

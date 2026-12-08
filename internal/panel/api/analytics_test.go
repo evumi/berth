@@ -16,10 +16,14 @@ type fakeAnalytics struct {
 	connect       analytics.ConnectRequest
 	card          string
 	reportDD      string
+	reportAllowed []string
 	site          int
 	siteDD        string
+	siteAllowed   []string
 	reportErr     error
 	stateDD       string
+	stateAllowed  []string
+	unbound       int
 	collection    analytics.CollectionRequest
 	collectionErr error
 	tracks        map[string]bool
@@ -57,8 +61,10 @@ func (f *fakeAnalytics) Untrack(_ context.Context, _, _, serviceID, _ string, _ 
 
 func (f *fakeAnalytics) State(_ context.Context, req analytics.StateRequest) (*analytics.HostState, error) {
 	f.stateDD = req.DataDomain
+	f.stateAllowed = append([]string(nil), req.AllowedDomains...)
 	return &analytics.HostState{Contract: 1, Status: "needs_connection", DataDomain: &f.stateDD,
-		Providers: []analytics.HostProvider{}, Sites: []analytics.HostSite{},
+		AvailableDomains: append([]string(nil), req.AllowedDomains...),
+		Providers:        []analytics.HostProvider{}, Sites: []analytics.HostSite{},
 		Capabilities: analytics.HostCapabilities{CustomProvider: true, Manage: req.Manage}}, nil
 }
 
@@ -74,12 +80,14 @@ func (f *fakeAnalytics) Callback(_ context.Context, req analytics.CallbackReques
 func (f *fakeAnalytics) Bind(context.Context, analytics.BindRequest) error { return nil }
 
 func (f *fakeAnalytics) Unbind(context.Context, string, string, string, string, analytics.Router) error {
+	f.unbound++
 	return nil
 }
 
 func (f *fakeAnalytics) Report(_ context.Context, req analytics.ReportRequest) (analytics.ReportResponse, error) {
 	f.card = req.Card
 	f.reportDD = req.DataDomain
+	f.reportAllowed = append([]string(nil), req.AllowedDomains...)
 	if f.reportErr != nil {
 		return analytics.ReportResponse{}, f.reportErr
 	}
@@ -89,9 +97,10 @@ func (f *fakeAnalytics) Report(_ context.Context, req analytics.ReportRequest) (
 	return analytics.ReportResponse{Status: http.StatusOK, Body: []byte(`{"rows":[]}`)}, nil
 }
 
-func (f *fakeAnalytics) Site(_ context.Context, _, _, _, _, dataDomain string) (analytics.ReportResponse, error) {
+func (f *fakeAnalytics) Site(_ context.Context, _, _, _, _, dataDomain string, allowedDomains ...string) (analytics.ReportResponse, error) {
 	f.site++
 	f.siteDD = dataDomain
+	f.siteAllowed = append([]string(nil), allowedDomains...)
 	return analytics.ReportResponse{Status: http.StatusOK, Body: []byte(`{"id":"site_1"}`)}, nil
 }
 
@@ -165,19 +174,188 @@ func TestAnalyticsViewerReadsAndReportsOnly(t *testing.T) {
 	member.must(200, "DELETE", base, nil, nil)
 }
 
-func TestAnalyticsConnectIgnoresClientDataDomain(t *testing.T) {
+func TestAnalyticsConnectDomainSelectionAndValidation(t *testing.T) {
 	h, w, fake, base := analyticsWorld(t)
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
 	member := addAnalyticsUser(t, h, w, "member-dd@example.com", "member")
-	state := member.must(200, "GET", base, nil, nil)
-	var st analytics.HostState
-	state.json(t, &st)
-	member.must(200, "POST", base+"/connect", map[string]any{
-		"providerId": "p1", "url": "https://evumi.test", "scopes": []string{"reports:read"},
-		"returnTo": "/o/" + w.orgA + "/services/" + w.svc + "/analytics", "dataDomain": "attacker.example",
-	}, nil)
-	if fake.connect.DataDomain == "" || fake.connect.DataDomain == "attacker.example" || fake.connect.DataDomain != fake.stateDD {
-		t.Fatalf("data domain %q", fake.connect.DataDomain)
+
+	// Mark existing custom domain issued, add a second issued custom domain and one pending custom domain.
+	ds, err := os.Domains(ctx, w.svc, w.prod)
+	must(t, err)
+	for i := range ds {
+		if !ds[i].Generated {
+			ds[i].CertStatus = "issued"
+			must(t, os.UpdateDomain(ctx, &ds[i]))
+		}
 	}
+	second := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "app.example.com", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, second))
+	pending := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "pending.example.com", CertStatus: "waiting_dns"}
+	must(t, os.CreateDomain(ctx, pending))
+
+	var st analytics.HostState
+	member.must(200, "GET", base, nil, &st)
+	if len(st.AvailableDomains) != 2 || st.AvailableDomains[0] != "shop.example.com" || st.AvailableDomains[1] != "app.example.com" {
+		t.Fatalf("availableDomains = %+v", st.AvailableDomains)
+	}
+
+	// Foreign and unissued domains are rejected with 422.
+	ret := "/o/" + w.orgA + "/services/" + w.svc + "/analytics"
+	member.must(422, "POST", base+"/connect", map[string]any{
+		"providerId": "p1", "returnTo": ret, "dataDomain": "attacker.example",
+	}, nil)
+	member.must(422, "POST", base+"/connect", map[string]any{
+		"providerId": "p1", "returnTo": ret, "dataDomain": "pending.example.com",
+	}, nil)
+	member.must(422, "POST", base+"/connect", map[string]any{
+		"providerId": "p1", "returnTo": ret, "dataDomain": ".",
+	}, nil)
+
+	// Selecting the second issued production domain succeeds and passes it as evumi_site_hint.
+	member.must(200, "POST", base+"/connect", map[string]any{
+		"providerId": "p1", "returnTo": ret, "dataDomain": "APP.EXAMPLE.COM",
+	}, nil)
+	if fake.connect.DataDomain != "app.example.com" {
+		t.Fatalf("connect data domain = %q, want app.example.com", fake.connect.DataDomain)
+	}
+
+	// Omitting dataDomain defaults to the first issued domain.
+	member.must(200, "POST", base+"/connect", map[string]any{
+		"providerId": "p1", "returnTo": ret,
+	}, nil)
+	if fake.connect.DataDomain != "shop.example.com" {
+		t.Fatalf("default connect data domain = %q, want shop.example.com", fake.connect.DataDomain)
+	}
+}
+
+func TestDeleteDomainWorksAcrossRolesAndUnbindsBoundAnalytics(t *testing.T) {
+	h, w, fake, _ := analyticsWorld(t)
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
+
+	// Find or create the production generated domain, plus two custom domains on w.svc.
+	existingDoms, err := os.Domains(ctx, w.svc, w.prod)
+	must(t, err)
+	var gen *core.Domain
+	for i := range existingDoms {
+		if existingDoms[i].Generated {
+			gen = &existingDoms[i]
+			break
+		}
+	}
+	if gen == nil {
+		gen = &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "web-prod.acme.berth.test", Generated: true, CertStatus: "issued"}
+		must(t, os.CreateDomain(ctx, gen))
+	}
+	d1 := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "preview.flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, d1))
+	d2 := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, d2))
+
+	// Bind Evumi to preview.flux.test.
+	ownerUser, err := h.db.System().UserByEmail(ctx, "owner@example.com")
+	must(t, err)
+	prov := &core.AnalyticsProvider{
+		ID: "anp_1", OrgID: w.orgA, Kind: core.AnalyticsExternal, AppURL: "https://evumi.test",
+		InstanceID: "inst_1", Name: "Evumi", ClientID: "client_1", Status: core.AnalyticsProviderActive,
+	}
+	must(t, os.UpsertAnalyticsProvider(ctx, prov))
+	conn := &core.AnalyticsConnection{
+		ID: "anc_1", OrgID: w.orgA, ProviderID: prov.ID, GrantID: "grant_1",
+		TeamID: "team_1", TeamName: "Team", Status: core.AnalyticsConnectionActive, GrantedBy: ownerUser.ID,
+	}
+	must(t, os.UpsertAnalyticsConnection(ctx, conn))
+	must(t, os.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{
+		ID: "anb_1", OrgID: w.orgA, ServiceID: w.svc, EnvironmentID: w.prod,
+		ConnectionID: conn.ID, SiteID: "site_1", SiteDomain: "preview.flux.test",
+		CollectionMode: core.AnalyticsCollectionHost, CollectionState: "active",
+	}))
+
+	viewer := addAnalyticsUser(t, h, w, "viewer-deldom@example.com", "viewer")
+	viewer.must(403, "DELETE", "/orgs/"+w.orgA+"/domains/"+d1.ID, nil, nil)
+
+	// Generated domains cannot be deleted through the API.
+	w.owner.must(422, "DELETE", "/orgs/"+w.orgA+"/domains/"+gen.ID, nil, nil)
+
+	// Deleting an unrelated custom domain works (204) and does NOT unbind preview.flux.test.
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+d2.ID, nil, nil)
+	if fake.unbound != 0 {
+		t.Fatalf("deleting unrelated domain triggered unbind: %d", fake.unbound)
+	}
+
+	// Deleting the bound custom domain works (204) and unbinds Evumi cleanly.
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+d1.ID, nil, nil)
+	if fake.unbound != 1 {
+		t.Fatalf("deleting bound domain did not trigger unbind: %d", fake.unbound)
+	}
+	w.owner.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+d1.ID, nil, nil)
+
+	// Deleting an alias-matched bound custom domain also unbinds Evumi (cached grant aliases).
+	aliasDom := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "alias.flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, aliasDom))
+	must(t, os.SetAnalyticsConnectionSites(ctx, conn.ID, `[{"id":"site_2","domain":"canonical.flux.test","aliases":["alias.flux.test"]}]`))
+	must(t, os.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{
+		ID: "anb_1", OrgID: w.orgA, ServiceID: w.svc, EnvironmentID: w.prod,
+		ConnectionID: conn.ID, SiteID: "site_2", SiteDomain: "canonical.flux.test",
+		CollectionMode: core.AnalyticsCollectionHost, CollectionState: "active",
+	}))
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+aliasDom.ID, nil, nil)
+	if fake.unbound != 2 {
+		t.Fatalf("deleting alias-matched bound domain did not trigger unbind: %d", fake.unbound)
+	}
+
+	// Project-scoped engineer can delete domains only in authorized projects.
+	d3 := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "scoped.flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, d3))
+	var otherProj struct {
+		Project core.Project `json:"project"`
+	}
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/projects", map[string]string{"name": "Other Project"}, &otherProj)
+	otherEnvs, err := os.Environments(ctx, otherProj.Project.ID)
+	must(t, err)
+	otherSvc := &core.Service{ProjectID: otherProj.Project.ID, Slug: "other-web", Name: "other-web", Port: 8080, Public: true}
+	otherSvc.Defaults()
+	must(t, os.CreateService(ctx, otherSvc))
+	otherDom := &core.Domain{ServiceID: otherSvc.ID, EnvironmentID: otherEnvs[0].ID, Hostname: "secret.other.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, otherDom))
+
+	uScoped := h.createUser("scoped-eng@example.com", "scoped password")
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/members", map[string]any{
+		"email": uScoped.Email, "role": "eng", "access_scope": "selected_projects",
+	}, nil)
+	w.owner.must(200, "PUT", "/orgs/"+w.orgA+"/projects/"+w.project+"/members/"+uScoped.ID, map[string]string{
+		"role": "eng",
+	}, nil)
+	scoped := h.login(uScoped.Email, "scoped password")
+	scoped.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+otherDom.ID, nil, nil)
+	scoped.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+d3.ID, nil, nil)
+
+	// Project-scoped machine tokens (projectOrg) isolate Domains and domain deletion to their project.
+	d4 := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "token.flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, d4))
+	po := projectOrg{OrgStore: os, projectID: w.project}
+	poDoms, err := po.Domains(ctx, "", "")
+	must(t, err)
+	for _, dom := range poDoms {
+		if dom.ID == otherDom.ID {
+			t.Fatalf("projectOrg.Domains leaked other project's domain %s", otherDom.ID)
+		}
+	}
+	var tok struct {
+		Secret string `json:"secret"`
+	}
+	w.owner.must(201, "POST", "/orgs/"+w.orgA+"/machine-tokens", map[string]any{
+		"name":            "proj-domains-ci",
+		"project_id":      w.project,
+		"role":            "member",
+		"scopes":          []string{"services:read", "services:write"},
+		"expires_in_days": 7,
+	}, &tok)
+	tokClient := h.client()
+	tokClient.bearer = tok.Secret
+	tokClient.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+otherDom.ID, nil, nil)
+	tokClient.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+d4.ID, nil, nil)
 }
 
 func TestAnalyticsReturnToIsLimitedToServicePage(t *testing.T) {

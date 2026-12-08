@@ -28,12 +28,9 @@ func openSharedNameTestDB(t *testing.T) *sqlite.DB {
 	return db
 }
 
-// Regression for checkSharedNameOwned calling OrgStore.Domains(ctx, "", "") to try to list
-// every domain the org owns. That method has no "all services" mode: it always filters
-// service_id = serviceID, so passing an empty service id filters on an empty service_id and
-// returns zero rows against the real sqlite backend. Every org that owns a domain through a real service would
-// then be rejected as "not owned" whenever it tried to use a shared platform provider.
-// memstore treats "" as a wildcard match, so the unit tests built on it never caught this.
+// Regression test verifying shared platform provider ownership checks against the real SQLite
+// backend (originally caught when SQLite OrgStore.Domains("", "") returned zero rows while
+// memstore treated "" as a wildcard).
 func TestSharedProviderOwnedNameAgainstSQLite(t *testing.T) {
 	ctx := context.Background()
 	db := openSharedNameTestDB(t)

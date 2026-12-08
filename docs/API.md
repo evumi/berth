@@ -1084,7 +1084,7 @@ inherit the target organization's org variables, which must be set there.
 |---|---|---|
 | GET | `/orgs/{org}/services/{service}/domains?environment=` | list of domain views: `{id, service_id, environment_id, hostname, generated, cert_status, cert_error?, retry_at?, state, dns?, certificate?, routing?, created_at}` (below) |
 | POST | `/orgs/{org}/services/{service}/domains` | member: `{environment_id, hostname}` → 201 domain view. Hostname is lowercased; it must not be under the platform base domain (or `sslip.io` without one) unless it is the generated name; never the panel host, the Headscale or DERP host (422); unique across all orgs (409, `field: hostname`). A custom domain starts with `cert_status: "waiting_dns"`, `state: "verifying"` and `dns.expected` already filled; its first check runs within seconds. Without DNS verification (`--no-acme`) it starts `pending` without `dns`, as before |
-| DELETE | `/orgs/{org}/domains/{domain}` | member |
+| DELETE | `/orgs/{org}/domains/{domain}` | member: deletes a custom domain (422 for generated platform hostnames; 404 for storage domains or foreign/unauthorized projects). If the deleted production domain was bound to Evumi analytics and no remaining production domain matches it, unbinds Evumi and refreshes Edge routes. Audited `domain.delete` `{hostname, service_id, environment_id}` |
 | GET | `/orgs/{org}/services/{service}/domain-dns-targets` | where any custom domain may point: `{items:[{type:"CNAME"\|"A"\|"AAAA",name:"",value,node?}],next:""}`: the CNAME target (when `--domain-cname-target` is set), then the public addresses of every ingress node (any status) and the configured extra addresses. `Cache-Control: no-store` |
 | POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-check` | member ("Refresh"): checks DNS now and returns the domain view with the new `dns`. Restarts the hostname's DNS recheck backoff; a passing result wakes the certificate queue. Never places an ACME order itself and never resets the ACME failure backoff (`retry_at`). A request within 5 s of the last check returns that check, and one made while a check of the hostname is running waits for that check's result. Rate-limited per user (20 per 5 minutes, shared with nothing else) → 429 with `Retry-After`. Both service and domain must belong to the current org/service (else 404); a generated/platform hostname → 422; no certificate manager → 503. Audited `domain.dns_check` (hostname, status, reason) |
 | POST | `/orgs/{org}/services/{service}/domains/{domain}/dns-auto` | member: `{enabled}` → the domain view with the new `dns_auto` (below). `true` turns automatic DNS records on and writes them now (the UI's Retry); `false` turns them off and deletes the records Berth created at the name. Custom domains only (422 `field: domain` for a platform hostname). 409 `conflict` while another pass for the domain runs; 503 `unavailable` without a certificate manager. Audited `domain.dns_auto` `{hostname, enabled, status}` |
@@ -1585,10 +1585,10 @@ scopes in `bearerScopes`.
 | GET | `/orgs/{org}/projects/{project}/analytics/candidates` | viewer | `{items}` of `{service_id, service_name}`: the project's public web services not tracked yet. Empty while the capability is off |
 | POST | `/orgs/{org}/projects/{project}/analytics/services` | member | Body `{service_id}`; tracks the service's production environment with no connection and collection `off`. 204; idempotent. A service of another project, or one that cannot be tracked, or the capability off: 404. Audited `analytics.track` |
 | DELETE | `/orgs/{org}/projects/{project}/analytics/services/{service}` | member | Turns Edge injection off (as `collection {enabled:false}`), then removes the binding. 204. Audited `analytics.untrack` |
-| GET | `/orgs/{org}/services/{service}/analytics/` | viewer | Host state (`status`, `providers`, `sites`, `binding`, ...) |
+| GET | `/orgs/{org}/services/{service}/analytics/` | viewer | Host state (`status`, `dataDomain`, `availableDomains`, `providers`, `sites`, `binding`, ...) |
 | GET | `/orgs/{org}/services/{service}/analytics/site` | viewer | Evumi's site answer, passed through |
-| POST | `/orgs/{org}/services/{service}/analytics/connect` | member | Body `{providerId, url, scopes, returnTo, timezone?}`; returns `{authorizeUrl}` |
-| POST | `/orgs/{org}/services/{service}/analytics/bind` | member | Body `{siteId}`; the site must be the one for the service's domain on the service's own connection; returns host state |
+| POST | `/orgs/{org}/services/{service}/analytics/connect` | member | Body `{providerId, url, scopes, returnTo, timezone?, dataDomain?}`; returns `{authorizeUrl}` |
+| POST | `/orgs/{org}/services/{service}/analytics/bind` | member | Body `{siteId}`; the site must match one of the service's eligible production domains on the service's own connection; returns host state |
 | DELETE | `/orgs/{org}/services/{service}/analytics/` | member | Unbinds the site and connection; the service stays tracked; returns host state |
 | POST | `/orgs/{org}/services/{service}/analytics/collection` | member | Body `{enabled, timezone?}`; production only; returns host state with `collection` |
 | POST | `/orgs/{org}/services/{service}/analytics/reports/{card}` | viewer | Card is one or two segments (`overview`, `breakdown/browser`); body up to 32 KiB; Evumi's response passed through |
@@ -1596,8 +1596,11 @@ scopes in `bearerScopes`.
 | POST | `/integrations/evumi/enroll` | config token | Evumi instance enrollment; see below |
 | GET | `/integrations/jwks.json` | public | Public signing keys only; `Cache-Control: public, max-age=300` |
 
-The client never supplies the data domain: it is the production environment's first issued custom
-domain, else its platform name. `returnTo` must point at the service's analytics page under
+Eligible production data domains are the service's issued custom domains (creation order), else
+its generated platform name, listed in `availableDomains`. `connect` accepts an optional
+`dataDomain` chosen from that allowlist (422 if it is not an eligible production domain of
+this service); omitting it keeps the currently bound domain if still active, else defaults to the
+first entry. `returnTo` must point at the service's analytics page under
 `/o/{org}/services/{service}/analytics`, otherwise 422. `timezone` is an IANA zone name (the web
 client sends the browser's); it is used only when Berth creates the Evumi site, which Evumi would
 otherwise report in UTC. An invalid name is 422.

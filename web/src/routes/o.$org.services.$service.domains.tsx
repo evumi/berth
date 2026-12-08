@@ -1,4 +1,5 @@
 import { DomainDNS, DomainStateBadge } from '@/components/domain-dns'
+import { analyticsStateKey } from '@/components/analytics-collection'
 import { PublicPortsCard } from '@/components/public-ports'
 import { customDomainState } from '@/lib/domain-dns'
 import * as React from 'react'
@@ -53,15 +54,20 @@ function DomainsTab() {
       qc.setQueryData(key, (old: { items: Domain[]; next: string } | undefined) => (old ? { ...old, items: [...old.items, d] } : old))
       setHost('')
       void qc.invalidateQueries({ queryKey: key })
-      // The service list's `url` comes from the domains.
+      // The service list's `url` and Evumi's selectable domains come from the service's domains.
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+      void qc.invalidateQueries({ queryKey: analyticsStateKey(org, svc.id) })
+      void qc.invalidateQueries({ queryKey: qk.analyticsTracked(org, svc.project_id) })
     },
   })
   const del = useMutation({
     mutationFn: (d: Domain) => api.deleteDomain(org, d.id),
     onSuccess: () => {
+      toast(t.domains.deleteOk)
       void qc.invalidateQueries({ queryKey: key })
       void qc.invalidateQueries({ queryKey: qk.services(org, svc.project_id) })
+      void qc.invalidateQueries({ queryKey: analyticsStateKey(org, svc.id) })
+      void qc.invalidateQueries({ queryKey: qk.analyticsTracked(org, svc.project_id) })
     },
     onError: (e) => toastError(t, e),
     onSettled: () => setDeleting(null),

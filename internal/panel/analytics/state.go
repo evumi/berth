@@ -31,16 +31,17 @@ const (
 var providerReasons = [...]string{"existing_binding", "managed_in_org", ""}
 
 type HostState struct {
-	Contract     int              `json:"contract"`
-	Status       string           `json:"status"`
-	DataDomain   *string          `json:"dataDomain"`
-	Providers    []HostProvider   `json:"providers"`
-	Connection   *HostConnection  `json:"connection"`
-	Binding      *HostBinding     `json:"binding"`
-	Sites        []HostSite       `json:"sites"`
-	Capabilities HostCapabilities `json:"capabilities"`
-	Collection   *HostCollection  `json:"collection"`
-	Problem      *HostProblem     `json:"problem"`
+	Contract         int              `json:"contract"`
+	Status           string           `json:"status"`
+	DataDomain       *string          `json:"dataDomain"`
+	AvailableDomains []string         `json:"availableDomains,omitempty"`
+	Providers        []HostProvider   `json:"providers"`
+	Connection       *HostConnection  `json:"connection"`
+	Binding          *HostBinding     `json:"binding"`
+	Sites            []HostSite       `json:"sites"`
+	Capabilities     HostCapabilities `json:"capabilities"`
+	Collection       *HostCollection  `json:"collection"`
+	Problem          *HostProblem     `json:"problem"`
 }
 
 type HostProblem struct {
@@ -101,14 +102,17 @@ type HostCollection struct {
 	Problem *HostProblem `json:"problem"`
 }
 
-// StateRequest asks for a service's HostState. DataDomain is the site the panel computed for the
-// production environment; Manage is whether the caller may connect, bind and unbind.
+// StateRequest asks for a service's HostState. DataDomain is the default site domain the panel
+// computed for the production environment; AllowedDomains lists every eligible production domain
+// of the service (when empty, DataDomain alone is used). Manage is whether the caller may connect,
+// bind and unbind.
 type StateRequest struct {
-	OrgID         string
-	ServiceID     string
-	EnvironmentID string
-	DataDomain    string
-	Manage        bool
+	OrgID          string
+	ServiceID      string
+	EnvironmentID  string
+	DataDomain     string
+	AllowedDomains []string
+	Manage         bool
 }
 
 // State describes what the analytics tab of a service should show. It reads stored state, and asks
@@ -127,14 +131,20 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 	if err != nil {
 		return nil, err
 	}
+	domains := effectiveDomains(req.DataDomain, req.AllowedDomains)
+	defaultDomain := normalizeDomainName(req.DataDomain)
+	if defaultDomain == "" && len(domains) > 0 {
+		defaultDomain = domains[0]
+	}
 	st := &HostState{
-		Contract:     1,
-		Status:       statusNeedsConnection,
-		DataDomain:   nullableString(req.DataDomain),
-		Providers:    hostProviders(provs, conns),
-		Sites:        []HostSite{},
-		Capabilities: HostCapabilities{CustomProvider: true, Manage: req.Manage, EnableCollection: req.Manage},
-		Collection:   hostCollection(b),
+		Contract:         1,
+		Status:           statusNeedsConnection,
+		DataDomain:       nullableString(defaultDomain),
+		AvailableDomains: domains,
+		Providers:        hostProviders(provs, conns),
+		Sites:            []HostSite{},
+		Capabilities:     HostCapabilities{CustomProvider: true, Manage: req.Manage, EnableCollection: req.Manage},
+		Collection:       hostCollection(b),
 	}
 	conn := activeConnection(b, conns)
 	if conn == nil {
@@ -146,6 +156,7 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 		return nil, err
 	}
 	prov := providerByID(provs, conn.ProviderID)
+	matchedDom, matched := matchedBindingDomain(sites, b, domains)
 	switch {
 	case prov == nil || prov.Status == core.AnalyticsProviderDeregistered || prov.Status == core.AnalyticsProviderUnreachable:
 		st.Status = statusProviderDown
@@ -153,16 +164,20 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 	case conn.Status == core.AnalyticsConnectionReauth:
 		st.Status = statusReauth
 		st.Problem = &HostProblem{Code: problemCodeReauth, Message: "Connect Evumi again to restore analytics."}
-	case b == nil || b.SiteID == "" || b.ConnectionID != conn.ID || !bindingMatches(sites, b, req.DataDomain):
+		if matchedDom != "" {
+			st.DataDomain = nullableString(matchedDom)
+		}
+	case b == nil || b.SiteID == "" || b.ConnectionID != conn.ID || !matched:
 		st.Status = statusNeedsSite
-		st.Sites = s.siteOptions(ctx, req.OrgID, conn, prov, sites, req.DataDomain)
+		st.Sites = s.siteOptions(ctx, req.OrgID, conn, prov, sites, domains)
 	default:
 		st.Status = statusReady
+		st.DataDomain = nullableString(matchedDom)
 		site, ok := grantSiteByID(sites, b.SiteID)
 		if !ok {
 			site = grantSite{ID: b.SiteID, Domain: b.SiteDomain}
 		}
-		st.Sites = []HostSite{s.hostSite(ctx, req.OrgID, conn, prov, site, siteMatch(site, req.DataDomain))}
+		st.Sites = []HostSite{s.hostSite(ctx, req.OrgID, conn, prov, site, siteMatch(site, matchedDom))}
 		st.Binding = &HostBinding{Site: HostSiteRef{
 			ID:       b.SiteID,
 			Domain:   b.SiteDomain,
@@ -270,18 +285,47 @@ func providerByID(provs []core.AnalyticsProvider, id string) *core.AnalyticsProv
 	return nil
 }
 
-// siteOptions offers the one site the data domain binds to, the site Bind accepts. Another site,
-// such as a parent domain's, would point the service at data that belongs to something else.
-func (s *Service) siteOptions(ctx context.Context, orgID string, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, sites []grantSite, dataDomain string) []HostSite {
+// siteOptions offers every site in the connection's grant that matches any eligible domain of
+// the service, deduplicated by site ID. Sites outside the service's domains are never offered.
+func (s *Service) siteOptions(ctx context.Context, orgID string, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, sites []grantSite, domains []string) []HostSite {
 	out := []HostSite{}
-	if dataDomain == "" {
-		return out
+	seen := make(map[string]bool, len(domains))
+	for _, d := range domains {
+		site, ok := pickSite(sites, d)
+		if !ok || seen[site.ID] {
+			continue
+		}
+		seen[site.ID] = true
+		out = append(out, s.hostSite(ctx, orgID, conn, prov, site, siteMatch(site, d)))
 	}
-	site, ok := pickSite(sites, dataDomain)
-	if !ok {
-		return out
+	return out
+}
+
+func normalizeDomainName(raw string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+}
+
+func effectiveDomains(primary string, allowed []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		d := normalizeDomainName(raw)
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
 	}
-	return append(out, s.hostSite(ctx, orgID, conn, prov, site, siteMatch(site, dataDomain)))
+	if len(allowed) > 0 {
+		for _, d := range allowed {
+			add(d)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	add(primary)
+	return out
 }
 
 func (s *Service) hostSite(ctx context.Context, orgID string, conn *core.AnalyticsConnection, prov *core.AnalyticsProvider, site grantSite, match *string) HostSite {

@@ -210,6 +210,9 @@ func (s *server) resolveProjectID(r *http.Request) (string, error) {
 		}
 		for _, dom := range ds {
 			if dom.ID == id {
+				if isStorageDomain(dom) {
+					return "", notFound("domain")
+				}
 				svc, err := os.Service(ctx, dom.ServiceID)
 				if err != nil {
 					return "", err

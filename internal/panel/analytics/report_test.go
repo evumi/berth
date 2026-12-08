@@ -92,3 +92,53 @@ func TestReportRechecksBoundSiteForDataDomain(t *testing.T) {
 		})
 	}
 }
+
+func TestMultiDomainBindingStateBindCollectionAndReport(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEnv(t)
+	e.evu.sites = append(e.evu.sites, grantSite{ID: "site_2", Domain: "app.example.com"})
+	e.connectAndFinish(t, "app.example.com")
+
+	allowed := []string{"preview.example.com", "app.example.com"}
+	st, err := e.svc.State(ctx, StateRequest{
+		OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		DataDomain: "preview.example.com", AllowedDomains: allowed, Manage: true,
+	})
+	if err != nil {
+		t.Fatalf("state: %v", err)
+	}
+	if st.Status != statusReady || st.DataDomain == nil || *st.DataDomain != "app.example.com" {
+		t.Fatalf("state = %s dataDomain = %v, want ready / app.example.com", st.Status, st.DataDomain)
+	}
+	if len(st.AvailableDomains) != 2 || st.AvailableDomains[0] != "preview.example.com" || st.AvailableDomains[1] != "app.example.com" {
+		t.Fatalf("availableDomains = %+v", st.AvailableDomains)
+	}
+	if _, err := e.svc.Report(ctx, ReportRequest{
+		OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", Card: "overview",
+		DataDomain: "preview.example.com", AllowedDomains: allowed,
+	}); err != nil {
+		t.Fatalf("report for secondary bound domain failed: %v", err)
+	}
+	if _, err := e.svc.Site(ctx, "org_1", "usr_1", "svc_1", "env_1", "preview.example.com", allowed...); err != nil {
+		t.Fatalf("site for secondary bound domain failed: %v", err)
+	}
+
+	// Removing app.example.com from the active production domains stops reports and moves to needs_site.
+	remaining := []string{"preview.example.com"}
+	if _, err := e.svc.Report(ctx, ReportRequest{
+		OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", Card: "overview",
+		DataDomain: "preview.example.com", AllowedDomains: remaining,
+	}); !errors.Is(err, ErrSiteDomain) {
+		t.Fatalf("report after domain removal = %v, want ErrSiteDomain", err)
+	}
+	st2, err := e.svc.State(ctx, StateRequest{
+		OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		DataDomain: "preview.example.com", AllowedDomains: remaining, Manage: true,
+	})
+	if err != nil {
+		t.Fatalf("state after removal: %v", err)
+	}
+	if st2.Status != statusNeedsSite || st2.Binding != nil {
+		t.Fatalf("state after removal = %s binding=%+v", st2.Status, st2.Binding)
+	}
+}
