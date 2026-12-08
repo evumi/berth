@@ -59,6 +59,16 @@
       "dst": [
         "berth-control:7000"
       ]
+    },
+    {
+      "action": "accept",
+      "src": [
+        "berth-control"
+      ],
+      "dst": [
+        "berth-node-ctl:443",
+        "berth-node-ing2:443"
+      ]
     }
   ]
 }

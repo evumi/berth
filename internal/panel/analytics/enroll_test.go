@@ -34,11 +34,20 @@ const (
 // an enrollment proof signed by key.
 type instanceFake struct {
 	key      *ecdsa.PrivateKey
+	appURL   string
 	skew     time.Duration
 	badNonce bool
 }
 
+func (f *instanceFake) origin() string {
+	if f.appURL != "" {
+		return f.appURL
+	}
+	return enrollAppURL
+}
+
 func (f *instanceFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	origin := f.origin()
 	switch r.URL.Path {
 	case "/.well-known/evumi":
 		nonce := r.URL.Query().Get("enrollment_nonce")
@@ -46,19 +55,19 @@ func (f *instanceFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			nonce = "other"
 		}
 		writeJSON(w, map[string]any{
-			"instance_id": enrollInstance, "issuer": enrollAppURL, "app_url": enrollAppURL,
-			"sdk_api": map[string]any{"base": enrollAppURL + "/api/sdk/v1", "versions": []string{"1.0"}},
+			"instance_id": enrollInstance, "issuer": origin, "app_url": origin,
+			"sdk_api": map[string]any{"base": origin + "/api/sdk/v1", "versions": []string{"1.0"}},
 			"oauth": map[string]any{
-				"authorization_server": enrollAppURL + "/as",
-				"resource":             enrollAppURL + "/api/sdk",
+				"authorization_server": origin + "/as",
+				"resource":             origin + "/api/sdk",
 				"scopes":               []string{"reports:read"},
 			},
 			"enrollment_proof": f.proof(nonce, testNow.Add(f.skew)),
 		})
 	case "/as":
 		writeJSON(w, map[string]any{
-			"issuer": enrollAppURL, "authorization_endpoint": enrollAppURL + "/as/authorize",
-			"token_endpoint": enrollAppURL + "/as/token", "revocation_endpoint": enrollAppURL + "/as/revoke",
+			"issuer": origin, "authorization_endpoint": origin + "/as/authorize",
+			"token_endpoint": origin + "/as/token", "revocation_endpoint": origin + "/as/revoke",
 		})
 	default:
 		http.NotFound(w, r)
@@ -70,7 +79,7 @@ func (f *instanceFake) proof(nonce string, iat time.Time) string {
 	if err != nil {
 		panic(err)
 	}
-	claims, _ := json.Marshal(map[string]any{"nonce": nonce, "instance_id": enrollInstance, "app_url": enrollAppURL, "iat": iat.Unix()})
+	claims, _ := json.Marshal(map[string]any{"nonce": nonce, "instance_id": enrollInstance, "app_url": f.origin(), "iat": iat.Unix()})
 	obj, err := signer.Sign(claims)
 	if err != nil {
 		panic(err)
@@ -328,5 +337,41 @@ func TestEnrollReplacesQuietInstance(t *testing.T) {
 	}
 	if c := f.org.conns["anc_1"]; c.Status != core.AnalyticsConnectionReauth {
 		t.Fatalf("connection status = %s, want reauth_required", c.Status)
+	}
+}
+
+func TestEnrollMarksConnectionsReauthWhenOriginChanges(t *testing.T) {
+	f := newEnrollFixture(t)
+	resp, err := f.svc.Enroll(context.Background(), enrollToken, f.request(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.org.conns["anc_1"] = &core.AnalyticsConnection{
+		ID: "anc_1", ProviderID: resp.ProviderID, Status: core.AnalyticsConnectionActive,
+	}
+
+	// Re-enrolling at the same origin leaves active connections intact.
+	if _, err := f.svc.Enroll(context.Background(), enrollToken, f.request(t)); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.org.conns["anc_1"]; c.Status != core.AnalyticsConnectionActive {
+		t.Fatalf("same-origin re-enroll status = %s, want active", c.Status)
+	}
+
+	// Moving the same managed instance to a new domain invalidates tokens bound to the old origin.
+	const newHost = "evumi.example.net"
+	const newOrigin = "https://" + newHost
+	f.org.domains = append(f.org.domains, core.Domain{ID: "dom_2", ServiceID: enrollSvcID, EnvironmentID: enrollEnvID, Hostname: newHost})
+	f.inst.appURL = newOrigin
+	req := f.request(t)
+	req.AppURL = newOrigin
+	if _, err := f.svc.Enroll(context.Background(), enrollToken, req); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.org.providers[resp.ProviderID]; p == nil || p.AppURL != newOrigin {
+		t.Fatalf("updated provider = %+v, want app_url %s", p, newOrigin)
+	}
+	if c := f.org.conns["anc_1"]; c.Status != core.AnalyticsConnectionReauth || c.ProblemCode != problemOriginChanged {
+		t.Fatalf("connection = %+v, want status=%s problem=%s", c, core.AnalyticsConnectionReauth, problemOriginChanged)
 	}
 }

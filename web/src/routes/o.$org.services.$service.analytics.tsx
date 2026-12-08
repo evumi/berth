@@ -1,17 +1,19 @@
 import * as React from 'react'
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router'
-import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
-import { RefreshCw } from 'lucide-react'
+import { useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ChartNoAxesColumn, RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { EdgeTrafficRange } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
+import { analyticsStateKey } from '@/components/analytics-collection'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ErrorState, Segmented } from '@/components/common'
 import { AnalyticsSkeleton } from '@/components/loading-skeleton'
-import { canEditArchitecture, useEffectiveProjectRole } from '@/components/shell'
+import { canEditArchitecture, toastError, useEffectiveProjectRole } from '@/components/shell'
 import { Button } from '@/components/ui/button'
+import { EmptyState, toast } from '@/components/ui/feedback'
 
 const EdgeTrafficPanel = React.lazy(() => import('@/components/edge-traffic-panel'))
 const AnalyticsPanel = React.lazy(() => import('@/components/analytics-panel'))
@@ -32,6 +34,7 @@ export const Route = createFileRoute('/o/$org/services/$service/analytics')({
 function AnalyticsTab() {
   const t = useT()
   const et = t.edgeTraffic
+  const r = t.analyticsReport
   const { org, svc, env } = useServiceEnv()
   const effRole = useEffectiveProjectRole(org, svc.project_id)
   const canEdit = canEditArchitecture(effRole)
@@ -41,22 +44,52 @@ function AnalyticsTab() {
 
   const isDb = svc.source.type === 'database'
   const edgeAvailable = !isDb && Boolean(svc.public) && svc.kind !== 'grpc' && svc.kind !== 'background'
+  const isWebEligible =
+    !isDb &&
+    !svc.d2 &&
+    svc.source.type !== 'worker' &&
+    (svc.port > 0 || svc.kind === 'static') &&
+    Boolean(svc.public)
 
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, svc.project_id),
     queryFn: () => api.analyticsTracked(org, svc.project_id).then((l) => l.items),
-    enabled: !isDb && !edgeAvailable,
+    enabled: !isDb,
+  })
+  const evumiTracked = !!tracked.data?.some((s) => s.service_id === svc.id)
+  const caps = useQuery({
+    ...q.capabilities(org, svc.project_id),
+    enabled: !isDb && isWebEligible && !evumiTracked,
   })
   const domains = useQuery({
     ...q.domains(org, svc.id, env.id),
     enabled: edgeAvailable,
   })
 
+  const enableEvumi = useMutation({
+    mutationFn: async () => {
+      // Enabling Evumi tracking requires the project-level analytics capability to be on first.
+      const capEnabled = caps.data?.analytics?.enabled ?? (await api.capabilities(org, svc.project_id)).analytics?.enabled
+      if (!capEnabled) {
+        await api.setCapability(org, svc.project_id, 'analytics', true)
+      }
+      await api.trackAnalyticsService(org, svc.project_id, svc.id)
+    },
+    onSuccess: async () => {
+      toast(t.projectAnalytics.tracking(svc.name))
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.capabilities(org, svc.project_id) }),
+        qc.invalidateQueries({ queryKey: qk.analyticsTracked(org, svc.project_id) }),
+        qc.invalidateQueries({ queryKey: ['org', org, 'project', svc.project_id, 'analytics', 'candidates'] }),
+        qc.invalidateQueries({ queryKey: analyticsStateKey(org, svc.id) }),
+      ])
+    },
+    onError: (e) => toastError(t, e),
+  })
+
   const [range, setRange] = React.useState<EdgeTrafficRange>('today')
   const isFetchingEdge = useIsFetching({ queryKey: qk.edgeTraffic(org, svc.id, env.id, range) }) > 0
   const tabRefs = React.useRef<Record<AnalyticsSubTab, HTMLButtonElement | null>>({ edge: null, evumi: null })
-
-  const evumiTracked = !!tracked.data?.some((s) => s.service_id === svc.id)
 
   if (isDb) {
     return <Navigate to="/o/$org/services/$service" params={{ org, service: svc.id }} replace />
@@ -69,8 +102,9 @@ function AnalyticsTab() {
     }
   }
 
-  const tabs: AnalyticsSubTab[] = edgeAvailable ? ['edge', 'evumi'] : ['evumi']
-  const activeTab: AnalyticsSubTab = !edgeAvailable ? 'evumi' : search.tab === 'evumi' ? 'evumi' : 'edge'
+  const evumiAvailable = isWebEligible || evumiTracked
+  const tabs: AnalyticsSubTab[] = edgeAvailable ? (evumiAvailable ? ['edge', 'evumi'] : ['edge']) : ['evumi']
+  const activeTab: AnalyticsSubTab = !edgeAvailable ? 'evumi' : search.tab === 'evumi' && evumiAvailable ? 'evumi' : 'edge'
   const primaryDomain = domains.data?.items.find((d) => !d.hostname.endsWith('.sslip.io'))?.hostname ?? domains.data?.items[0]?.hostname
 
   const selectTab = (next: AnalyticsSubTab) => {
@@ -146,7 +180,7 @@ function AnalyticsTab() {
                 value={range}
                 onChange={setRange}
                 aria-label={et.rangeLabel}
-                options={EDGE_TRAFFIC_RANGES.map((r) => ({ value: r, label: et.ranges[r] }))}
+                options={EDGE_TRAFFIC_RANGES.map((rng) => ({ value: rng, label: et.ranges[rng] }))}
               />
             </div>
             <Button
@@ -168,8 +202,8 @@ function AnalyticsTab() {
         id={`analytics-panel-${activeTab}`}
         aria-labelledby={`analytics-tab-${activeTab}`}
       >
-        <React.Suspense fallback={<AnalyticsSkeleton />}>
-          {activeTab === 'edge' ? (
+        {activeTab === 'edge' ? (
+          <React.Suspense fallback={<AnalyticsSkeleton />}>
             <EdgeTrafficPanel
               key={`${org}:${svc.id}:${env.id}`}
               org={org}
@@ -178,10 +212,31 @@ function AnalyticsTab() {
               range={range}
               canEdit={canEdit}
             />
-          ) : (
+          </React.Suspense>
+        ) : tracked.isPending ? (
+          <AnalyticsSkeleton />
+        ) : tracked.isError ? (
+          <ErrorState error={tracked.error} onRetry={() => void tracked.refetch()} />
+        ) : !evumiTracked ? (
+          <EmptyState
+            icon={ChartNoAxesColumn}
+            title={r.enableTitle}
+            body={r.enableBody}
+            action={
+              canEdit ? (
+                <Button variant="primary" loading={enableEvumi.isPending} onClick={() => enableEvumi.mutate()}>
+                  {r.enableAction}
+                </Button>
+              ) : (
+                <p className="font-desc text-sm text-description">{r.enableViewerHint}</p>
+              )
+            }
+          />
+        ) : (
+          <React.Suspense fallback={<AnalyticsSkeleton />}>
             <AnalyticsPanel org={org} service={svc.id} />
-          )}
-        </React.Suspense>
+          </React.Suspense>
+        )}
       </div>
     </div>
   )

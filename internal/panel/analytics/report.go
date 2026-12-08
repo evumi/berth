@@ -139,7 +139,7 @@ func (s *Service) reportCall(ctx context.Context, prov *core.AnalyticsProvider, 
 	}
 	status, b, err := do(ctx, client, method, u, hdr, in, reportRespLimit)
 	if err != nil {
-		return ReportResponse{}, fmt.Errorf("evumi report: %w", ErrProviderUnavailable)
+		return ReportResponse{}, fmt.Errorf("evumi report: %w (%v)", ErrProviderUnavailable, err)
 	}
 	return ReportResponse{Status: status, Body: b}, nil
 }

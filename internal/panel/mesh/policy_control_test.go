@@ -98,3 +98,39 @@ func TestPolicyOpensControlWorkerToIngress(t *testing.T) {
 		t.Fatalf("published range opened on a control node that runs no workloads:\n%s", got)
 	}
 }
+
+// TestPolicyOpensIngressHTTPSToControlOnly ensures the panel host can dial managed integrations
+// through any ingress node's HTTPS port over the mesh without exposing :443 to workers/builders.
+func TestPolicyOpensIngressHTTPSToControlOnly(t *testing.T) {
+	nodes := []PolicyNode{
+		{ID: "node_ctl", IP: "100.64.0.1", Control: true},
+		{ID: "node_ing", IP: "100.64.0.2", Ingress: true, Worker: true},
+		{ID: "node_wrk", IP: "100.64.0.3", Worker: true},
+	}
+	got, err := RenderPolicy(nodes, PolicyOptions{ControlPorts: []int{7001}, IngressControlPorts: []int{7000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc policyDoc
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatal(err)
+	}
+	foundControlRule := false
+	for _, r := range doc.ACLs {
+		for _, d := range r.Dst {
+			if !strings.HasSuffix(d, ":443") {
+				continue
+			}
+			if d != "berth-node-ing:443" {
+				t.Fatalf("unexpected :443 destination %q (non-ingress node)", d)
+			}
+			if len(r.Src) != 1 || r.Src[0] != controlAlias {
+				t.Fatalf(":443 rule has unexpected src %v, want [%s]", r.Src, controlAlias)
+			}
+			foundControlRule = true
+		}
+	}
+	if !foundControlRule {
+		t.Fatalf("missing control -> ingress:443 rule:\n%s", got)
+	}
+}

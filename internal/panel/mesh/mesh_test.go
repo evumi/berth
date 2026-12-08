@@ -316,7 +316,7 @@ func TestJoinFlow(t *testing.T) {
 	if doc.Hosts["berth-node-ctl"] != "100.64.0.1/32" || doc.Hosts["berth-node-wrk"] != "100.64.0.2/32" || doc.Hosts[controlAlias] != "100.64.0.1/32" {
 		t.Fatalf("hosts = %v", doc.Hosts)
 	}
-	if len(doc.ACLs) != 4 { // ingress→workers, worker↔worker, control ports, panel HTTP
+	if len(doc.ACLs) != 5 { // ingress→workers, worker↔worker, control ports, panel HTTP, control→ingress:443
 		t.Fatalf("acls = %+v", doc.ACLs)
 	}
 

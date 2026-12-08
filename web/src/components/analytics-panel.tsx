@@ -11,6 +11,7 @@ import {
   AnalyticsClientError,
   createHostClient,
   resolveAnalyticsRange,
+  resolveTimeXAxis,
   type AnalyticsRangePreset,
   type BreakdownDimension,
   type HostClient,
@@ -145,34 +146,6 @@ function timeAxisFmt(lang: Lang, spanMs: number) {
     day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false },
   )
   return (v: number) => fmt.format(v)
-}
-
-function cleanTimeTicks(minT: number, maxT: number, maxTicks = 6): number[] | undefined {
-  const span = maxT - minT
-  if (span <= 0) return undefined
-  if (span <= 36 * 3600_000) {
-    const steps = [15 * 60_000, 30 * 60_000, 3600_000, 2 * 3600_000, 3 * 3600_000, 4 * 3600_000, 6 * 3600_000]
-    const step = steps.find((s) => span / s <= maxTicks) ?? 6 * 3600_000
-    const anchor = new Date(minT)
-    anchor.setHours(0, 0, 0, 0)
-    const base = anchor.getTime()
-    const first = base + Math.ceil((minT - base) / step) * step
-    const out: number[] = []
-    for (let t = first; t <= maxT; t += step) out.push(t)
-    return out.length >= 2 ? out : undefined
-  }
-  const daySteps = [1, 2, 3, 5, 7, 14, 15, 30]
-  const days = span / 86400_000
-  const stepDays = daySteps.find((d) => days / d <= maxTicks) ?? 30
-  const cursor = new Date(minT)
-  cursor.setHours(0, 0, 0, 0)
-  if (cursor.getTime() < minT) cursor.setDate(cursor.getDate() + 1)
-  const out: number[] = []
-  while (cursor.getTime() <= maxT) {
-    out.push(cursor.getTime())
-    cursor.setDate(cursor.getDate() + stepDays)
-  }
-  return out.length >= 2 ? out : undefined
 }
 
 function formatRangeSummary(lang: Lang, start: number, end: number): string {
@@ -393,10 +366,9 @@ function TrafficChart({
   }, [series, metric, metricLabel])
 
   const pointCount = rows.length
-  const span = pointCount > 1 ? rows[pointCount - 1]!.t - rows[0]!.t : scope.end - scope.start
-  const xTicks = React.useMemo(
-    () => (pointCount > 1 ? cleanTimeTicks(rows[0]!.t, rows[pointCount - 1]!.t) : undefined),
-    [rows, pointCount],
+  const xAxis = React.useMemo(
+    () => resolveTimeXAxis(rows.map((row) => row.t), scope),
+    [rows, scope],
   )
   const maxVal = React.useMemo(() => rows.reduce((m, row) => (row.v > m ? row.v : m), 0), [rows])
   const rangeSummary = React.useMemo(() => formatRangeSummary(lang, scope.start, scope.end), [lang, scope.start, scope.end])
@@ -425,12 +397,12 @@ function TrafficChart({
         ],
         scales: {
           x: {
-            scale: scaleLinear,
+            scale: xAxis.domain ? scaleLinear().domain(xAxis.domain) : scaleLinear,
             axis: {
               line: false,
-              ticks: xTicks
-                ? { values: xTicks, format: timeAxisFmt(lang, span), size: 0, padding: 10 }
-                : { count: Math.min(6, Math.max(2, pointCount)), format: timeAxisFmt(lang, span), size: 0, padding: 10 },
+              ticks: xAxis.ticks
+                ? { values: xAxis.ticks, format: timeAxisFmt(lang, xAxis.span), size: 0, padding: 10 }
+                : { count: Math.min(6, Math.max(2, pointCount)), format: timeAxisFmt(lang, xAxis.span), size: 0, padding: 10 },
               tickLabels: { thin: true },
             },
           },
@@ -445,9 +417,9 @@ function TrafficChart({
           },
         },
         focus: 'group-x',
-        tooltip: analyticsTooltip(lang, span, metricLabel),
+        tooltip: analyticsTooltip(lang, xAxis.span, metricLabel),
       }),
-    [rows, pointCount, xTicks, lang, span, maxVal, metricLabel],
+    [rows, pointCount, xAxis, lang, maxVal, metricLabel],
   )
 
   const widerPreset: AnalyticsRangePreset | null =

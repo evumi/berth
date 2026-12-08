@@ -324,6 +324,8 @@ func (s *server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		// Store and dependency errors never carry variable values (see secrets), so they are
 		// safe to log; they are still not sent to the client.
 		s.log.ErrorContext(r.Context(), "request failed", "method", r.Method, "path", safeLogPath(r), "err", err)
+	} else if errors.Is(err, analytics.ErrProviderUnavailable) {
+		s.log.WarnContext(r.Context(), "analytics provider unavailable", "method", r.Method, "path", safeLogPath(r), "err", err)
 	}
 	if e.Status == http.StatusForbidden {
 		// A 403 is a refusal the user sees as "no permission"; record which one (no bodies, no

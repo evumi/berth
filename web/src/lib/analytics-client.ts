@@ -177,6 +177,67 @@ export function resolveAnalyticsRange(preset: AnalyticsRangePreset, now = Date.n
   return { preset, start: now - durations[preset], end: now }
 }
 
+/** Picks clean clock-aligned tick timestamps across [minT, maxT], or undefined if none fit. */
+export function cleanTimeTicks(minT: number, maxT: number, maxTicks = 6): number[] | undefined {
+  const span = maxT - minT
+  if (span <= 0) return undefined
+  if (span <= 36 * 3600_000) {
+    const steps = [15 * 60_000, 30 * 60_000, 3600_000, 2 * 3600_000, 3 * 3600_000, 4 * 3600_000, 6 * 3600_000]
+    const step = steps.find((s) => span / s <= maxTicks) ?? 6 * 3600_000
+    const anchor = new Date(minT)
+    anchor.setHours(0, 0, 0, 0)
+    const base = anchor.getTime()
+    const first = base + Math.ceil((minT - base) / step) * step
+    const out: number[] = []
+    for (let t = first; t <= maxT; t += step) out.push(t)
+    return out.length >= 2 ? out : undefined
+  }
+  const daySteps = [1, 2, 3, 5, 7, 14, 15, 30]
+  const days = span / 86400_000
+  const stepDays = daySteps.find((d) => days / d <= maxTicks) ?? 30
+  const cursor = new Date(minT)
+  cursor.setHours(0, 0, 0, 0)
+  if (cursor.getTime() < minT) cursor.setDate(cursor.getDate() + 1)
+  const out: number[] = []
+  while (cursor.getTime() <= maxT) {
+    out.push(cursor.getTime())
+    cursor.setDate(cursor.getDate() + stepDays)
+  }
+  return out.length >= 2 ? out : undefined
+}
+
+export interface TimeXAxis {
+  domain?: [number, number]
+  ticks?: number[]
+  span: number
+}
+
+/**
+ * Computes a non-degenerate X-axis domain and tick list for a sorted time series. When a series
+ * has only one point (or collapsed timestamps), expanding to the requested scope avoids a
+ * zero-width linear scale that produces bogus axis labels.
+ */
+export function resolveTimeXAxis(timestamps: readonly number[], scope: ReportScope): TimeXAxis {
+  if (timestamps.length === 0) {
+    return { span: Math.max(0, scope.end - scope.start) }
+  }
+  const first = timestamps[0]!
+  const last = timestamps[timestamps.length - 1]!
+  if (last > first) {
+    const span = last - first
+    return { domain: [first, last], ticks: cleanTimeTicks(first, last), span }
+  }
+  let minT = Math.min(scope.start, first)
+  let maxT = Math.max(scope.end, first)
+  if (maxT <= minT) {
+    const pad = 12 * 3600_000
+    minT = first - pad
+    maxT = first + pad
+  }
+  const span = maxT - minT
+  return { domain: [minT, maxT], ticks: cleanTimeTicks(minT, maxT) ?? [first], span }
+}
+
 export class AnalyticsClientError extends Error {
   readonly status: number
   readonly code: string

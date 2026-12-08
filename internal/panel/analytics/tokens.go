@@ -37,7 +37,7 @@ func (s *Service) exchange(ctx context.Context, orgID string, prov *core.Analyti
 		return out, err
 	}
 	if err := json.Unmarshal(b, &out); err != nil {
-		return out, fmt.Errorf("evumi token response: %w", ErrProviderUnavailable)
+		return out, fmt.Errorf("evumi token response (status %d): %w (%v)", status, ErrProviderUnavailable, err)
 	}
 	if out.Error == "" && (status != http.StatusOK || out.AccessToken == "") {
 		return out, fmt.Errorf("evumi token endpoint: status %d: %w", status, ErrProviderUnavailable)
@@ -60,7 +60,7 @@ func (s *Service) clientPost(ctx context.Context, orgID string, prov *core.Analy
 		}
 		assertion, err := s.cfg.Signer.ClientAssertion(ctx, prov.ClientID, endpoint, s.now())
 		if err != nil {
-			return 0, nil, fmt.Errorf("analytics client assertion: %w", ErrProviderUnavailable)
+			return 0, nil, fmt.Errorf("analytics client assertion: %w (%v)", ErrProviderUnavailable, err)
 		}
 		form.Set("client_id", prov.ClientID)
 		form.Set("client_assertion_type", clientAssertionType)
@@ -68,14 +68,14 @@ func (s *Service) clientPost(ctx context.Context, orgID string, prov *core.Analy
 	default:
 		secret, err := s.open(ctx, orgID, purposeClient, prov.ID, prov.ClientSecretCipher, prov.ClientSecretNonce)
 		if err != nil {
-			return 0, nil, fmt.Errorf("analytics client secret: %w", ErrProviderUnavailable)
+			return 0, nil, fmt.Errorf("analytics client secret: %w (%v)", ErrProviderUnavailable, err)
 		}
 		basic := url.QueryEscape(prov.ClientID) + ":" + url.QueryEscape(secret)
 		hdr.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(basic)))
 	}
 	status, b, err := do(ctx, client, http.MethodPost, endpoint, hdr, strings.NewReader(form.Encode()), discoveryLimit)
 	if err != nil {
-		return 0, nil, fmt.Errorf("evumi endpoint: %w", ErrProviderUnavailable)
+		return 0, nil, fmt.Errorf("evumi endpoint: %w (%v)", ErrProviderUnavailable, err)
 	}
 	return status, b, nil
 }
@@ -116,7 +116,7 @@ func (s *Service) refreshIfNeeded(ctx context.Context, orgID, connID string, for
 	}
 	refresh, err := s.open(ctx, orgID, purposeRefresh, connID, conn.RefreshCipher, conn.RefreshNonce)
 	if err != nil {
-		return "", fmt.Errorf("analytics refresh token: %w", ErrProviderUnavailable)
+		return "", fmt.Errorf("analytics refresh token: %w (%v)", ErrProviderUnavailable, err)
 	}
 	out, err := s.exchange(ctx, orgID, prov, meta, url.Values{
 		"grant_type":    {"refresh_token"},
@@ -126,14 +126,14 @@ func (s *Service) refreshIfNeeded(ctx context.Context, orgID, connID string, for
 	if err != nil {
 		return "", err
 	}
-	if out.Error == problemInvalidGrant || out.Error == problemUnauthorized {
+	if out.Error == problemInvalidGrant || out.Error == problemInvalidTarget || out.Error == problemUnauthorized {
 		if err := os.SetAnalyticsConnectionState(ctx, connID, core.AnalyticsConnectionReauth, out.Error); err != nil {
 			return "", err
 		}
 		return "", ErrReauthRequired
 	}
 	if out.Error != "" || out.RefreshToken == "" {
-		return "", fmt.Errorf("evumi refresh response: %w", ErrProviderUnavailable)
+		return "", fmt.Errorf("evumi refresh response (oauth_error=%q, has_refresh=%v): %w", out.Error, out.RefreshToken != "", ErrProviderUnavailable)
 	}
 	// The rotated refresh token is persisted in the same write as the access token, before the
 	// access token is returned for use.
