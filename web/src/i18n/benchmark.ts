@@ -202,8 +202,6 @@ const zh = {
   footTag: 'Berth，自托管的轻量 PaaS',
   footGithub: 'GitHub',
   footIssues: '问题反馈',
-  langZh: '中文',
-  langEn: 'English',
   langLabel: '语言',
 }
 
@@ -402,8 +400,6 @@ const en: typeof zh = {
   footTag: 'Berth, a lightweight self-hosted PaaS',
   footGithub: 'GitHub',
   footIssues: 'Issues',
-  langZh: '中文',
-  langEn: 'English',
   langLabel: 'Language',
 }
 
@@ -433,7 +429,7 @@ const ja: typeof zh = {
     { value: '919', unit: 'QPS', label: '1 vCPU PostgreSQL 17 書き込み', sub: 'ローカル KV 1,544 · Redis 1,539 · エラー 0' },
     { value: '563', unit: 'QPS', label: '全機能 ON 動的 API /mix', sub: 'Cache + WAF + OTel 10% · +3.3 ms のみ' },
   ],
-  rowCluster: 'テストクラスタ',
+  rowCluster: 'テストクラスター',
   rowClusterVal: '5 × 2 vCPU / 4 GB（Vultr 東京 vc2-2c-4gb · 約 $0.027/時/台）',
   rowClusterMeta: 'プライベート VPC 10.77.0.0/24',
   rowRuntime: 'エンジンとサンドボックス',
@@ -472,7 +468,7 @@ const ja: typeof zh = {
   ceilingNotes: {
     cacheDual: '2 vCPU の小規模イングレス 2 台で 6,484 HTTPS QPS を処理。TTL 失効時に 256 並列が殺到しても、singleflight によりオリジンへの再取得は 1 回に集約されます。',
     cacheSingle: '単一の 2 vCPU イングレスでもキャッシュ有効化で 2,171 QPS から 4,467 QPS（2.1×–2.4×）へ向上し、P50 を半減、P99 を 81% 削減しました。',
-    directPing: '単一レプリカの Bun 1.4.3（1.5 vCPU + gVisor）にクラスタ内 LAN から直接アクセスした限界値。TLS やゲートウェイ負荷を除く基準値です。',
+    directPing: '単一レプリカの Bun 1.4.3（1.5 vCPU + gVisor）にクラスター内 LAN から直接アクセスした限界値。TLS やゲートウェイ負荷を除く基準値です。',
     edgePing: '低負荷時の TLS 1.3 + Traefik + Edge の追加遅延はわずか +1.28 ms。v0.3.1 は c>32 で接続プール上限 32 に到達しましたが、v0.3.2 で 256 へ引き上げました。',
     wafCustom: '/wp-admin やドットファイル探索を Coraza の手前で Go ネイティブ遮断。Coraza スロット消費ゼロで、34,428 件の遮断を 3 イベントに集約しました。',
     kvRead: 'ノード内のローカルブリッジ（:7301）経由で単一並列 P50 2.96 ms（ノード跨ぎ Redis より 0.9 ms 高速）。256 並列までエラーゼロです。',
@@ -495,7 +491,7 @@ const ja: typeof zh = {
   topoLinks: ['公開 HTTPS TLS 1.3', 'VPC プライベート転送', 'PgBouncer / TCP', 'mTLS 制御 & OTel'],
   protocolSteps: [
     { num: '01', title: 'ウォームアップ + 定常計測', desc: '各並列度で 2 秒ウォームアップ（接続確立と JIT 最適化）ののち 8 秒のクローズドループ計測を行い、コールドスタートによる P50/P99 の歪みを防ぎました。' },
-    { num: '02', title: 'Server-Timing による内訳分解', desc: 'Berth Edge が付与する berth-upstream ヘッダを全リクエストで解析し、「アプリ+DB 処理時間」と「TLS+Traefik+Edge+WAF オーバーヘッド」を正確に分離しました。' },
+    { num: '02', title: 'Server-Timing による内訳分解', desc: 'Berth Edge が付与する berth-upstream ヘッダーを全リクエストで解析し、「アプリ+DB 処理時間」と「TLS+Traefik+Edge+WAF オーバーヘッド」を正確に分離しました。' },
     { num: '03', title: '実データセット & AOF 永続化', desc: 'PostgreSQL にインデックス付き 10,000 行、Redis（AOF ON）と組み込み KV に各 1,000 キーを事前投入し、空テーブルでの簡易計測を排除しました。' },
     { num: '04', title: '分離テナントでの A/B 計測と完全撤去', desc: '専用の空組織内で Cache / WAF / OTel を切り替えて A/B 比較を実施。終了後はコンテナもボリュームも残さず完全にクリーンアップしました。' },
   ],
@@ -602,8 +598,6 @@ const ja: typeof zh = {
   footTag: 'Berth — 軽量なセルフホスト PaaS',
   footGithub: 'GitHub',
   footIssues: 'Issues',
-  langZh: '中文',
-  langEn: 'English',
   langLabel: '言語',
 }
 
@@ -802,8 +796,6 @@ const es: typeof zh = {
   footTag: 'Berth, un PaaS ligero y autoalojado',
   footGithub: 'GitHub',
   footIssues: 'Issues',
-  langZh: '中文',
-  langEn: 'English',
   langLabel: 'Idioma',
 }
 

@@ -117,9 +117,9 @@ const es: Strings = {
 }
 
 export function strings(lang: string | undefined): Strings {
-  const norm = (lang || '').toLowerCase()
-  if (norm.startsWith('zh')) return zh
-  if (norm.startsWith('ja')) return ja
-  if (norm.startsWith('es')) return es
+  const base = (lang || '').toLowerCase().split(/[-_]/)[0]
+  if (base === 'zh') return zh
+  if (base === 'ja') return ja
+  if (base === 'es') return es
   return en
 }

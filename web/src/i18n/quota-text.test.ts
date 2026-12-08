@@ -32,8 +32,22 @@ describe('quotaText', () => {
       expect(quotaText(t, current.noCapacity)).toBe(t.quota.errors.noCapacity)
     })
     it(`${name}: configured limits are not called memory in use`, () => {
-      expect(t.quota.errors.memory(1, 2)).not.toMatch(/would use|要用/)
-      expect(t.resources.available).not.toBe(name === 'en' ? 'Available headroom (estimate)' : '可用余量（估算）')
+      const mem = t.quota.errors.memory(1, 2)
+      expect(mem).not.toMatch(/would use|要用/)
+      const expectedConfigTerm: Record<typeof name, RegExp> = {
+        en: /memory limits.*configuration, not memory in use/i,
+        zh: /内存上限/,
+        ja: /メモリ上限/,
+        es: /límites de memoria configurados/i,
+      }
+      const expectedAvailable: Record<typeof name, RegExp> = {
+        en: /from configuration, not measured/i,
+        zh: /不是实测空闲/,
+        ja: /設定値ベース/,
+        es: /según configuración/i,
+      }
+      expect(mem).toMatch(expectedConfigTerm[name])
+      expect(t.resources.available).toMatch(expectedAvailable[name])
     })
   }
 })

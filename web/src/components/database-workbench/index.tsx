@@ -55,7 +55,7 @@ const copy = {
     tooLarge: 'SQL は 32 KiB 以下にしてください。', error: 'クエリエラー', acknowledge: '警告を閉じる',
   },
   es: {
-    retryIn: (seconds: number) => `Vuelve a intentarlo en ${seconds} s.`, help: 'Ayuda', database: 'Base de datos', tablePage: (count: number) => `${count} tablas en esta página`,
+    retryIn: (seconds: number) => `Vuelve a intentarlo en ${seconds} s.`, help: 'Ayuda', database: 'Base de datos', tablePage: (count: number) => `${count} ${count === 1 ? 'tabla' : 'tablas'} en esta página`,
     subset: 'El modo de solo lectura acepta un subconjunto restringido de SELECT / WITH. Se permiten funciones puras habituales de agregación, texto, numéricas, fecha/hora, JSON y de ventana (por ejemplo COUNT, now(), date_trunc(), jsonb_build_object(), row_number()). Se rechazan llamadas con esquema o comillas, comentarios, comillas de dólar, SELECT INTO y CTE con escritura.',
     refresh: 'Actualizar', loading: 'Cargando…', tables: 'Tablas', data: 'Datos', sql: 'SQL', choose: 'Elige una tabla para explorar.',
     run: 'Ejecutar SQL', cancel: 'Cancelar', read: 'Solo lectura', write: 'Habilitar escritura', editor: 'Editor SQL',

@@ -380,8 +380,8 @@ export const alertsJa: typeof alertsZh = {
   description: 'サービスに問題が発生した際に通知します：クラッシュループ、OOM キル、ヘルスチェック失敗、5xx の増加、CPU またはメモリの上限接近、稼働監視の失敗。通知は「設定 → 通知」で設定したチャネルに送信されます。',
   tabs: { label: 'アラートページ', rules: 'ルール', incidents: 'インシデント', silences: 'サイレンス' },
   kinds: {
-    crash_loop: { name: 'クラッシュループ', desc: 'コンテナーが短時間に何度も再起動しています。', threshold: '再起動回数', window: '集計期間' },
-    oom: { name: 'OOM キル', desc: 'メモリ上限を超過し、コンテナーがシステムに強制終了されました。', threshold: 'しきい値', window: '復旧までの静穏時間' },
+    crash_loop: { name: 'クラッシュループ', desc: 'コンテナが短時間に何度も再起動しています。', threshold: '再起動回数', window: '集計期間' },
+    oom: { name: 'OOM キル', desc: 'メモリ上限を超過し、コンテナがシステムに強制終了されました。', threshold: 'しきい値', window: '復旧までの静穏時間' },
     health_check: { name: 'ヘルスチェック失敗', desc: 'ヘルスチェックが継続して失敗しています。', threshold: 'しきい値', window: '継続失敗時間' },
     uptime: { name: '稼働監視の失敗', desc: '稼働監視モニターが設定回数連続で失敗しました。', threshold: 'しきい値', window: '期間' },
     http_5xx: { name: 'HTTP 5xx 率', desc: '5xx を返すリクエストの割合が高すぎます。', threshold: '5xx 率', window: '集計期間' },

@@ -102,11 +102,19 @@ export async function fetchDocsMarkdown(url: string): Promise<string> {
 
 const forever = { staleTime: Infinity, retry: false } as const
 
+/** docsgen emits data bundles only for 'zh' and 'en'; other UI locales read the English bundle. */
+export const docsDataLang = (lang: Lang): 'zh' | 'en' => (lang === 'zh' ? 'zh' : 'en')
+
 export const docsQueries = {
   commands: () => queryOptions({ queryKey: ['docs', 'commands'], queryFn: () => fetchDocsJson<CommandsFile>('/docs/commands.json'), ...forever }),
-  guides: (lang: Lang) => queryOptions({ queryKey: ['docs', 'guides', lang], queryFn: () => fetchDocsJson<GuidesFile>(`/docs/data/${lang}/guides.json`), ...forever }),
-  command: (lang: Lang, slug: string) =>
-    queryOptions({ queryKey: ['docs', 'command', lang, slug], queryFn: () => fetchDocsJson<CommandDoc>(`/docs/data/${lang}/commands/${slug}.json`), ...forever }),
+  guides: (lang: Lang) => {
+    const dataLang = docsDataLang(lang)
+    return queryOptions({ queryKey: ['docs', 'guides', dataLang], queryFn: () => fetchDocsJson<GuidesFile>(`/docs/data/${dataLang}/guides.json`), ...forever })
+  },
+  command: (lang: Lang, slug: string) => {
+    const dataLang = docsDataLang(lang)
+    return queryOptions({ queryKey: ['docs', 'command', dataLang, slug], queryFn: () => fetchDocsJson<CommandDoc>(`/docs/data/${dataLang}/commands/${slug}.json`), ...forever })
+  },
   markdown: (url: string) => queryOptions({ queryKey: ['docs', 'markdown', url], queryFn: () => fetchDocsMarkdown(url), ...forever }),
 }
 

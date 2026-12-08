@@ -152,4 +152,5 @@ const es: typeof zh = {
   nodeLabel: 'Caché',
   nodeHint: (hits: number, misses: number) => `${hits} ${hits === 1 ? 'acierto' : 'aciertos'} · ${misses} ${misses === 1 ? 'fallo' : 'fallos'}`,
 }
-export const useEdgeCacheText = () => pickLang(useLang(), { zh, en, ja, es })
+export const edgeCacheText = { zh, en, ja, es }
+export const useEdgeCacheText = () => pickLang(useLang(), edgeCacheText)

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api } from './api'
 import { installSystemStorageMock } from '@/mock/system-storage'
 import type { StorageCleanupView, SystemStorage } from './types'
-import { systemStorageEn, systemStorageZh } from '@/i18n/system-storage'
+import { systemStorageEn, systemStorageEs, systemStorageJa, systemStorageText, systemStorageZh } from '@/i18n/system-storage'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -85,7 +85,13 @@ describe('storage mock contract', () => {
   })
 })
 
-it('storage text has the same keys in both languages', () => {
-  expect(Object.keys(systemStorageEn).sort()).toEqual(Object.keys(systemStorageZh).sort())
-  expect(Object.keys(systemStorageEn.kinds).sort()).toEqual(Object.keys(systemStorageZh.kinds).sort())
+it('storage text has the same keys across all 4 languages', () => {
+  const baseKeys = Object.keys(systemStorageZh).sort()
+  const baseKinds = Object.keys(systemStorageZh.kinds).sort()
+  for (const [lang, dict] of [['en', systemStorageEn], ['ja', systemStorageJa], ['es', systemStorageEs]] as const) {
+    expect(Object.keys(dict).sort(), lang).toEqual(baseKeys)
+    expect(Object.keys(dict.kinds).sort(), `${lang}.kinds`).toEqual(baseKinds)
+    expect(systemStorageText(lang)).toBe(dict)
+  }
+  expect(systemStorageText('zh')).toBe(systemStorageZh)
 })

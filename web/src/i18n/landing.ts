@@ -115,7 +115,7 @@ const zh = {
   tileLlms: 'llms.txt', tileLlmsSub: '每个页面的 Markdown',
   tileGithub: 'GitHub', tileGithubSub: '源码和发布',
   footGithub: 'GitHub', footIssues: '问题反馈',
-  footTag: 'Berth，自托管的轻量 PaaS', langZh: '中文', langEn: 'English', langLabel: '语言',
+  footTag: 'Berth，自托管的轻量 PaaS', langLabel: '语言',
 }
 
 const en: typeof zh = {
@@ -224,7 +224,7 @@ const en: typeof zh = {
   tileLlms: 'llms.txt', tileLlmsSub: 'Markdown for every page',
   tileGithub: 'GitHub', tileGithubSub: 'Source and releases',
   footGithub: 'GitHub', footIssues: 'Issues',
-  footTag: 'Berth, a lightweight self-hosted PaaS', langZh: '中文', langEn: 'English', langLabel: 'Language',
+  footTag: 'Berth, a lightweight self-hosted PaaS', langLabel: 'Language',
 }
 
 const ja: typeof zh = {
@@ -232,9 +232,9 @@ const ja: typeof zh = {
   copy: 'コピー', copiedLive: 'コピーしました',
 
   heroAria: 'デモ: 同じデプロイを開始する 3 つの方法',
-  h1: 'クリックできる操作は、CLI でも実行でき、エージェントにも任せられる。',
-  clauseWeb: 'クリックできる操作は、', clauseCli: 'CLI でも実行でき、', clauseMcp: 'エージェントにも任せられる。',
-  playWeb: 'クリックできる操作: コンソールからのデプロイを再生', playCli: 'CLI でも実行でき: CLI からのデプロイを再生', playMcp: 'エージェントにも任せられる: MCP 経由のエージェントによるデプロイを再生',
+  h1: 'クリック操作は、CLI でも実行でき、エージェントにも任せられる。',
+  clauseWeb: 'クリック操作は、', clauseCli: 'CLI でも実行でき、', clauseMcp: 'エージェントにも任せられる。',
+  playWeb: 'クリック操作: コンソールからのデプロイを再生', playCli: 'CLI でも実行でき: CLI からのデプロイを再生', playMcp: 'エージェントにも任せられる: MCP 経由のエージェントによるデプロイを再生',
   heroLabel: 'Berth CLI と MCP', heroLead: '単一の API、同じ権限、同じ監査ログ。',
   readDocs: 'ドキュメントを読む', labelWeb: 'コンソール', labelCli: 'CLI', labelMcp: 'MCP · Claude Code',
   running: '稼働中', deploy: 'デプロイ', deploying: 'デプロイ中',
@@ -333,7 +333,7 @@ const ja: typeof zh = {
   tileLlms: 'llms.txt', tileLlmsSub: '全ページの Markdown',
   tileGithub: 'GitHub', tileGithubSub: 'ソースコードとリリース',
   footGithub: 'GitHub', footIssues: 'イシュー',
-  footTag: 'Berth、軽量のセルフホスト PaaS', langZh: '中文', langEn: 'English', langLabel: '言語',
+  footTag: 'Berth、軽量のセルフホスト PaaS', langLabel: '言語',
 }
 
 const es: typeof zh = {
@@ -442,7 +442,7 @@ const es: typeof zh = {
   tileLlms: 'llms.txt', tileLlmsSub: 'Markdown de cada página',
   tileGithub: 'GitHub', tileGithubSub: 'Código fuente y versiones',
   footGithub: 'GitHub', footIssues: 'Incidencias',
-  footTag: 'Berth, un PaaS ligero y autoalojado', langZh: '中文', langEn: 'English', langLabel: 'Idioma',
+  footTag: 'Berth, un PaaS ligero y autoalojado', langLabel: 'Idioma',
 }
 
 export type LandingText = typeof zh

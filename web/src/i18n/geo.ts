@@ -260,6 +260,8 @@ const es: typeof zh = {
     unavailable: 'No disponible',
   },
 }
+export const geoText = { zh, en, ja, es }
+
 export function useGeoText() {
-  return pickLang(useLang(), { zh, en, ja, es })
+  return pickLang(useLang(), geoText)
 }

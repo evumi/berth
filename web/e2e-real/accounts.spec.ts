@@ -121,6 +121,7 @@ test('settings, registration, invitation and password reset form a complete acco
   // Capture the final, separated navigation in the user's language.
   await page.goto(`/o/${org.id}/settings/system?section=mail`)
   await page.getByRole('button',{name:'Switch language'}).click()
+  await page.getByRole('menuitemradio',{name:'中文'}).click()
   await expect(page.getByRole('heading',{name:'系统设置',exact:true})).toBeVisible()
   await expect(page.getByRole('link',{name:'平台',exact:true})).toBeVisible()
   await expect(page.getByRole('link',{name:'邮件服务',exact:true})).toBeVisible()

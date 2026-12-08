@@ -25,7 +25,8 @@ export function pickLang<T>(l: Lang, map: Record<Lang, T>): T {
 }
 
 export function pickLangWithFallback<T>(l: Lang, map: { zh: T; en: T; ja?: T; es?: T }): T {
-  return map[l] ?? map.en
+  const v = map[l]
+  return v !== undefined && v !== '' ? v : map.en
 }
 
 const KEY = 'berth_lang'
@@ -54,6 +55,7 @@ function applyHtmlLang() {
 applyHtmlLang()
 
 export function setLang(l: Lang) {
+  if (!isLang(l)) return
   lang = l
   try {
     localStorage.setItem(KEY, l)

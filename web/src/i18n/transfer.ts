@@ -190,6 +190,8 @@ const es: typeof zh = {
   warnings: 'Notas de importación',
 }
 
+export const transferText = { zh, en, ja, es }
+
 export function useTransferText() {
-  return pickLang(useLang(), { zh, en, ja, es })
+  return pickLang(useLang(), transferText)
 }

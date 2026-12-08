@@ -101,7 +101,6 @@ export const es: Messages = {
     days: (n: number) => `${n} d`,
     seconds: (n: number) => `${n} s`,
     comingSoon: 'Próximamente',
-    language: 'Español',
     languageLabel: 'Cambiar idioma',
     theme: 'Tema',
     themeLight: 'Claro',

@@ -109,4 +109,5 @@ const es: WorkerText = {
   appHint: 'El código completo de la aplicación, copiado de su plantilla. Edita libremente: al publicar se instala package.json y se compila con berth.json.', addAppFile: 'Nuevo archivo', appFileHint: 'Una ruta en el proyecto, p. ej., src/routes/about.tsx.',
   appTypes: 'Resaltado de sintaxis · los tipos se comprueban al compilar la app', appProductionBody: 'Compila el código guardado de la aplicación (bun install y luego berth.json build) y lo publica en producción. predeploy se ejecuta primero.',
 }
-export function useWorkerText(): WorkerText { return pickLang(useLang(), { zh, en, ja, es }) }
+export const workerText = { zh, en, ja, es }
+export function useWorkerText(): WorkerText { return pickLang(useLang(), workerText) }

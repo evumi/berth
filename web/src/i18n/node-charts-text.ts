@@ -79,7 +79,7 @@ const ja: typeof zh = {
   },
   total: 'ノード数',
   ingress: 'Ingress ノード',
-  fleetTitle: 'クラスタ使用率',
+  fleetTitle: 'クラスター使用率',
   fleetHint: '最新ハートビートに基づくオンラインノードの合計',
   usageTitle: 'ノード別使用率',
   usageHint: 'CPU とディスクの推移はこのページを開いてからのサンプリング、メモリは直近 1 時間です。',

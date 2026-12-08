@@ -197,4 +197,6 @@ const es: typeof zh = {
   chatProviders: { telegram: 'Telegram', slack: 'Slack', feishu: 'Feishu / Lark' },
 }
 
-export function useAccountText() { return pickLang(useLang(), { zh, en, ja, es }) }
+export const accountText = { zh, en, ja, es }
+
+export function useAccountText() { return pickLang(useLang(), accountText) }

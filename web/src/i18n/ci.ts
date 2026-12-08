@@ -242,7 +242,7 @@ const ja: typeof zh = {
     createdHint: 'この Webhook URL とトークンは一度だけ表示されます。今すぐ CI やスクリプト設定にコピーしてください。',
     urlLabel: 'Webhook URL',
     tokenLabel: 'フックトークン（bdh_）',
-    curlLabel: 'cURL の例（Bearer ヘッダ推奨）',
+    curlLabel: 'cURL の例（Bearer ヘッダー推奨）',
     copyUrl: 'URL をコピー',
     copyToken: 'トークンをコピー',
     copyCurl: 'cURL をコピー',
@@ -337,6 +337,8 @@ const es: typeof zh = {
   },
 }
 
+export const ciText = { zh, en, ja, es }
+
 export function useCIText() {
-  return pickLang(useLang(), { zh, en, ja, es })
+  return pickLang(useLang(), ciText)
 }

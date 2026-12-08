@@ -351,4 +351,5 @@ const es: typeof zh = {
     legend: 'Las partículas escalan según la tasa de solicitudes de cada nodo; no representan solicitudes individuales. Las verdes que entran en la caché son aciertos; las rojas que caen al WAF reflejan la proporción de bloqueos en 24 h. La línea discontinua es el flujo de control del nodo hacia el panel.',
   },
 }
-export const useEdgeOverviewText = () => pickLang(useLang(), { zh, en, ja, es })
+export const edgeOverviewText = { zh, en, ja, es }
+export const useEdgeOverviewText = () => pickLang(useLang(), edgeOverviewText)

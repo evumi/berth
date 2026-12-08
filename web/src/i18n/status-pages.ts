@@ -428,6 +428,8 @@ const es: typeof zh = {
   },
 }
 
+export const statusPageText = { zh, en, ja, es }
+
 export function useStatusPageText() {
-  return pickLang(useLang(), { zh, en, ja, es })
+  return pickLang(useLang(), statusPageText)
 }

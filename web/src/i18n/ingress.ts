@@ -525,6 +525,8 @@ const es: typeof zh = {
     cloudflare_proxy: 'Proxy de Cloudflare · verificar origen',
   },
 }
+export const ingressText = { zh, en, ja, es }
+
 export function useIngressText() {
-  return pickLang(useLang(), { zh, en, ja, es })
+  return pickLang(useLang(), ingressText)
 }

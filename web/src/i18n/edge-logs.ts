@@ -95,4 +95,5 @@ const es: typeof zh = {
   live: 'Actualización automática',
   failed: 'No se pudieron leer los registros. Reintentando.',
 }
-export const useEdgeLogText = () => pickLang(useLang(), { zh, en, ja, es })
+export const edgeLogText = { zh, en, ja, es }
+export const useEdgeLogText = () => pickLang(useLang(), edgeLogText)

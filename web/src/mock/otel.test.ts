@@ -74,13 +74,16 @@ function emptyStrings(o: unknown, p = ''): string[] {
 }
 
 describe('i18n/otel parity', () => {
-  it('en and zh have identical keys and no empty strings', () => {
+  it('en, zh, ja, and es have identical keys and no empty strings', () => {
     const enKeys = new Set(deepKeys(otelStrings.en))
-    const zhKeys = new Set(deepKeys(otelStrings.zh))
-    expect([...enKeys].filter((k) => !zhKeys.has(k)), 'missing in zh').toEqual([])
-    expect([...zhKeys].filter((k) => !enKeys.has(k)), 'missing in en').toEqual([])
-    expect(emptyStrings(otelStrings.en)).toEqual([])
-    expect(emptyStrings(otelStrings.zh)).toEqual([])
+    for (const lang of ['zh', 'ja', 'es'] as const) {
+      const cur = new Set(deepKeys(otelStrings[lang]))
+      expect([...enKeys].filter((k) => !cur.has(k)), `missing in ${lang}`).toEqual([])
+      expect([...cur].filter((k) => !enKeys.has(k)), `extra in ${lang}`).toEqual([])
+    }
+    for (const lang of ['en', 'zh', 'ja', 'es'] as const) {
+      expect(emptyStrings(otelStrings[lang]), `empty in ${lang}`).toEqual([])
+    }
   })
 })
 
