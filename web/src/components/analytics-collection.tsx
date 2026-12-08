@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChartNoAxesColumn, Unplug } from 'lucide-react'
-import type { HostState } from '@evumi/analytics-react'
+import type { HostState } from '@/lib/analytics-client'
 import { useT } from '@/i18n'
 import { browserTimezone, connectOutcome } from '@/lib/analytics'
 import { request } from '@/lib/api'

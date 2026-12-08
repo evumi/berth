@@ -1,6 +1,5 @@
-import { readCookie } from './api'
+import { readCSRFCookie } from './api'
 
-const CSRF_COOKIE = 'berth_csrf'
 const CSRF_HEADER = 'X-Berth-CSRF'
 
 /** The SDK's transport: same-origin session cookies, plus the CSRF header on every mutating call. */
@@ -8,7 +7,7 @@ export function analyticsFetch(input: string, init?: RequestInit): Promise<Respo
   if (input.endsWith('/connect') && typeof init?.body === 'string') init = { ...init, body: withTimezone(localReturnTo(init.body)) }
   const headers = new Headers(init?.headers)
   if ((init?.method ?? 'GET').toUpperCase() !== 'GET') {
-    const csrf = readCookie(CSRF_COOKIE)
+    const csrf = readCSRFCookie()
     if (csrf) headers.set(CSRF_HEADER, csrf)
   }
   if (import.meta.env.VITE_MOCK === '1') {

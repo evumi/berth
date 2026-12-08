@@ -7,7 +7,7 @@ import { useServiceEnv } from '@/components/service-ctx'
 import { ErrorState } from '@/components/common'
 import { AnalyticsSkeleton } from '@/components/loading-skeleton'
 
-// The SDK and its stylesheet load only on this tab, so the route module stays in the main bundle.
+// The analytics report and chart library load only on this tab, so the route module stays in the main bundle.
 const AnalyticsPanel = React.lazy(() => import('@/components/analytics-panel'))
 
 export const Route = createFileRoute('/o/$org/services/$service/analytics')({

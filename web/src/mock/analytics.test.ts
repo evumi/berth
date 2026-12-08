@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { createHostClient } from '@evumi/analytics-react'
+import { createHostClient, resolveAnalyticsRange, type HostState } from '../lib/analytics-client'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules() })
 
@@ -72,7 +72,7 @@ it('onboards only before collection is set up', async () => {
   const base = {
     status: 'ready', binding: { site }, connection: { providerId: 'p' }, providers: [{ id: 'p', url: 'https://e.test' }],
     sites: [{ ...site, match: 'exact', dataStatus: 'empty' }], capabilities: { enableCollection: true },
-  } as never as import('@evumi/analytics-react').HostState
+  } as never as HostState
   const at = (patch: object) => needsOnboarding({ ...base, ...patch } as typeof base, 'o', 's')
   expect(at({ collection: { mode: 'off', state: 'idle', problem: null } })).toBe(true)
   expect(at({ collection: { mode: 'host', state: 'failed', problem: null } })).toBe(true)
@@ -88,4 +88,14 @@ it('builds the same tracker markup Edge injects', async () => {
     '<script defer src="https://evumi.example.com/js/script.js" data-domain="shop.example.com" data-api="https://evumi.example.com/api/event"></script>',
   )
   expect(trackerSnippet('https://e.test', 'a"<b')).toContain('data-domain="a&quot;&lt;b"')
+})
+
+it('computes analytics time range presets cleanly', () => {
+  const now = Date.UTC(2026, 11, 8, 12, 0, 0)
+  expect(resolveAnalyticsRange('24h', now)).toEqual({ preset: '24h', start: now - 24 * 3600_000, end: now })
+  expect(resolveAnalyticsRange('7d', now)).toEqual({ preset: '7d', start: now - 7 * 86400_000, end: now })
+  const today = resolveAnalyticsRange('today', now)
+  expect(today.preset).toBe('today')
+  expect(today.start).toBeLessThanOrEqual(now)
+  expect(today.end).toBeGreaterThanOrEqual(now)
 })
