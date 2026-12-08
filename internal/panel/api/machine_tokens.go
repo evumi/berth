@@ -542,30 +542,33 @@ func (o projectOrg) CreateDomain(ctx context.Context, d *core.Domain) error {
 	if _, err := o.Service(ctx, d.ServiceID); err != nil {
 		return err
 	}
+	if _, err := o.Environment(ctx, d.EnvironmentID); err != nil {
+		return err
+	}
 	return o.OrgStore.CreateDomain(ctx, d)
 }
 
 func (o projectOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
-	if _, err := o.Service(ctx, d.ServiceID); err != nil {
-		return err
-	}
-	return o.OrgStore.UpdateDomain(ctx, d)
-}
-
-func (o projectOrg) DeleteDomain(ctx context.Context, id string) error {
-	svcs, err := o.OrgStore.Services(ctx, o.projectID)
+	ds, err := o.Domains(ctx, "", "")
 	if err != nil {
 		return err
 	}
-	for _, svc := range svcs {
-		ds, err := o.OrgStore.Domains(ctx, svc.ID, "")
-		if err != nil {
-			return err
+	for _, cur := range ds {
+		if cur.ID == d.ID {
+			return o.OrgStore.UpdateDomain(ctx, d)
 		}
-		for _, d := range ds {
-			if d.ID == id {
-				return o.OrgStore.DeleteDomain(ctx, id)
-			}
+	}
+	return fmt.Errorf("domain %s: %w", d.ID, core.ErrNotFound)
+}
+
+func (o projectOrg) DeleteDomain(ctx context.Context, id string) error {
+	ds, err := o.Domains(ctx, "", "")
+	if err != nil {
+		return err
+	}
+	for _, d := range ds {
+		if d.ID == id {
+			return o.OrgStore.DeleteDomain(ctx, id)
 		}
 	}
 	return fmt.Errorf("domain %s: %w", id, core.ErrNotFound)

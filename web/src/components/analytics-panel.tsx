@@ -32,6 +32,7 @@ import {
   needsOnboarding,
   useAnalyticsState,
   useAvailableDomains,
+  useUnbindAnalytics,
 } from '@/components/analytics-collection'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { toastError } from '@/components/shell'
@@ -947,12 +948,15 @@ function AnalyticsReport({
 }
 
 export default function AnalyticsPanel({ org, service }: { org: string; service: string }) {
-  const r = useT().analyticsReport
+  const t = useT()
+  const r = t.analyticsReport
+  const c = t.analyticsCollection
   const client = React.useMemo(
     () => createHostClient({ base: analyticsBase(org, service), fetch: analyticsFetch }),
     [org, service],
   )
   const state = useAnalyticsState(org, service)
+  const unbind = useUnbindAnalytics(org, service)
   const [skipped, setSkipped] = React.useState(false)
 
   const connect = React.useCallback(
@@ -977,9 +981,16 @@ export default function AnalyticsPanel({ org, service }: { org: string; service:
         title={r.unavailableTitle}
         body={state.data.problem?.message || r.unavailableBody}
         action={
-          <Button variant="secondary" onClick={() => void state.refetch()}>
-            {r.retry}
-          </Button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button variant="secondary" disabled={unbind.isPending} onClick={() => void state.refetch()}>
+              {r.retry}
+            </Button>
+            {state.data.capabilities.manage && state.data.connection && (
+              <Button variant="danger-ghost" loading={unbind.isPending} onClick={() => unbind.mutate()}>
+                {c.disconnect}
+              </Button>
+            )}
+          </div>
         }
       />
     )

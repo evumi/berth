@@ -182,8 +182,8 @@ func bindingSiteCache(ctx context.Context, os store.OrgStore, connectionID strin
 }
 
 // unbindDeletedAnalyticsDomain clears a service's Evumi binding when the production domain it
-// was bound to (including alias or www.-stripped matches) is deleted and no remaining
-// production domain matches the bound site. Route refresh is left to deleteDomain.
+// was bound to (including alias, www.-stripped, or pending-collection matches) is deleted and
+// no remaining production domain matches. Route refresh is left to deleteDomain.
 func (s *server) unbindDeletedAnalyticsDomain(ctx context.Context, r *http.Request, os store.OrgStore, dom core.Domain) {
 	if s.d.Analytics == nil {
 		return
@@ -193,11 +193,18 @@ func (s *server) unbindDeletedAnalyticsDomain(ctx context.Context, r *http.Reque
 		return
 	}
 	b, err := os.AnalyticsBinding(ctx, dom.ServiceID, dom.EnvironmentID)
-	if err != nil || b == nil || b.SiteID == "" {
+	if err != nil || b == nil || (b.SiteID == "" && b.SiteDomain == "") {
 		return
 	}
-	siteCache := bindingSiteCache(ctx, os, b.ConnectionID)
-	if _, deletedMatched := analytics.MatchBindingDomain(siteCache, b, []string{dom.Hostname}); !deletedMatched {
+	matchBinding := b
+	siteCache := ""
+	if b.SiteID != "" {
+		siteCache = bindingSiteCache(ctx, os, b.ConnectionID)
+	} else {
+		// Pending site creation (SiteID == "", SiteDomain != ""): match directly by domain.
+		matchBinding = &core.AnalyticsBinding{SiteID: "_", SiteDomain: b.SiteDomain}
+	}
+	if _, deletedMatched := analytics.MatchBindingDomain(siteCache, matchBinding, []string{dom.Hostname}); !deletedMatched {
 		return
 	}
 	svc, err := os.Service(ctx, dom.ServiceID)
@@ -208,7 +215,7 @@ func (s *server) unbindDeletedAnalyticsDomain(ctx context.Context, r *http.Reque
 	if err != nil {
 		return
 	}
-	if _, stillMatches := analytics.MatchBindingDomain(siteCache, b, remaining); stillMatches {
+	if _, stillMatches := analytics.MatchBindingDomain(siteCache, matchBinding, remaining); stillMatches {
 		return
 	}
 	m := auth.MembershipFrom(ctx)
@@ -588,6 +595,14 @@ func (s *server) listTrackedAnalytics(w http.ResponseWriter, r *http.Request) {
 			connCache[c.ID] = c.SiteCacheJSON
 		}
 	}
+	bindingsBySvc := map[string]core.AnalyticsBinding{}
+	if bindings, berr := os.AnalyticsBindings(r.Context()); berr == nil {
+		for _, b := range bindings {
+			if b.EnvironmentID == env.ID {
+				bindingsBySvc[b.ServiceID] = b
+			}
+		}
+	}
 	out := make([]analyticsTrackedView, 0, len(rows))
 	for _, row := range rows {
 		svc, err := os.Service(r.Context(), row.ServiceID)
@@ -600,8 +615,8 @@ func (s *server) listTrackedAnalytics(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
-		if b, berr := os.AnalyticsBinding(r.Context(), row.ServiceID, env.ID); berr == nil && b != nil && b.SiteID != "" {
-			if matched, ok := analytics.MatchBindingDomain(connCache[b.ConnectionID], b, allowed); ok {
+		if b, ok := bindingsBySvc[row.ServiceID]; ok && b.SiteID != "" {
+			if matched, mok := analytics.MatchBindingDomain(connCache[b.ConnectionID], &b, allowed); mok {
 				dataDomain = matched
 			}
 		} else if row.SiteDomain != "" {
@@ -609,7 +624,7 @@ func (s *server) listTrackedAnalytics(w http.ResponseWriter, r *http.Request) {
 			if siteID == "" {
 				siteID = "_"
 			}
-			if matched, ok := analytics.MatchBindingDomain("", &core.AnalyticsBinding{SiteID: siteID, SiteDomain: row.SiteDomain}, allowed); ok {
+			if matched, mok := analytics.MatchBindingDomain("", &core.AnalyticsBinding{SiteID: siteID, SiteDomain: row.SiteDomain}, allowed); mok {
 				dataDomain = matched
 			}
 		}

@@ -96,7 +96,11 @@ func TestReportRechecksBoundSiteForDataDomain(t *testing.T) {
 func TestMultiDomainBindingStateBindCollectionAndReport(t *testing.T) {
 	ctx := context.Background()
 	e := newTestEnv(t)
-	e.evu.sites = append(e.evu.sites, grantSite{ID: "site_2", Domain: "app.example.com"})
+	e.evu.sites = []grantSite{
+		{ID: "site_1", Domain: "app.example.com"},
+		{ID: "site_2", Domain: "example.com"},
+		{ID: "site_3", Domain: "preview.example.com"},
+	}
 	e.connectAndFinish(t, "app.example.com")
 
 	allowed := []string{"preview.example.com", "app.example.com"}
@@ -123,6 +127,53 @@ func TestMultiDomainBindingStateBindCollectionAndReport(t *testing.T) {
 		t.Fatalf("site for secondary bound domain failed: %v", err)
 	}
 
+	// SetCollection accepts a bound secondary domain in AllowedDomains, and rejects stale/empty domains.
+	routes := &countRouter{}
+	if err := e.svc.SetCollection(ctx, CollectionRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		DataDomain: "preview.example.com", AllowedDomains: allowed, Enabled: true,
+	}, routes); err != nil {
+		t.Fatalf("enable collection for secondary bound domain: %v", err)
+	}
+	if err := e.svc.SetCollection(ctx, CollectionRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		Enabled: false,
+	}, routes); err != nil {
+		t.Fatalf("disable collection: %v", err)
+	}
+	if err := e.svc.SetCollection(ctx, CollectionRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		DataDomain: "preview.example.com", AllowedDomains: []string{"preview.example.com"}, Enabled: true,
+	}, routes); !errors.Is(err, ErrSiteDomain) {
+		t.Fatalf("enable collection with removed domain = %v, want ErrSiteDomain", err)
+	}
+	if err := e.svc.SetCollection(ctx, CollectionRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		Enabled: true,
+	}, routes); !errors.Is(err, ErrSiteDomain) {
+		t.Fatalf("enable collection with empty domains = %v, want ErrSiteDomain", err)
+	}
+
+	// Bind accepts any site matching AllowedDomains and rejects sites outside AllowedDomains.
+	if err := e.svc.Bind(ctx, BindRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		SiteID: "site_2", DataDomain: "preview.example.com", AllowedDomains: allowed,
+	}); !errors.Is(err, ErrSiteDomain) {
+		t.Fatalf("bind foreign domain = %v, want ErrSiteDomain", err)
+	}
+	if err := e.svc.Bind(ctx, BindRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		SiteID: "site_3", DataDomain: "app.example.com", AllowedDomains: allowed,
+	}); err != nil {
+		t.Fatalf("bind allowed site_3: %v", err)
+	}
+	if err := e.svc.Bind(ctx, BindRequest{
+		OrgID: "org_1", UserID: "usr_1", ServiceID: "svc_1", EnvironmentID: "env_1",
+		SiteID: "site_1", DataDomain: "preview.example.com", AllowedDomains: allowed,
+	}); err != nil {
+		t.Fatalf("rebind allowed site_1: %v", err)
+	}
+
 	// Removing app.example.com from the active production domains stops reports and moves to needs_site.
 	remaining := []string{"preview.example.com"}
 	if _, err := e.svc.Report(ctx, ReportRequest{
@@ -140,5 +191,26 @@ func TestMultiDomainBindingStateBindCollectionAndReport(t *testing.T) {
 	}
 	if st2.Status != statusNeedsSite || st2.Binding != nil {
 		t.Fatalf("state after removal = %s binding=%+v", st2.Status, st2.Binding)
+	}
+
+	// Unbind resets a pending collection state so ReconcileCollections does not re-create a site.
+	b, err := e.org.AnalyticsBinding(ctx, "svc_1", "env_1")
+	if err != nil {
+		t.Fatalf("load binding: %v", err)
+	}
+	b.CollectionState = collectionPending
+	b.CollectionProblem = "transient"
+	if err := e.org.PutAnalyticsBinding(ctx, b); err != nil {
+		t.Fatalf("put pending binding: %v", err)
+	}
+	if err := e.svc.Unbind(ctx, "org_1", "usr_1", "svc_1", "env_1", routes); err != nil {
+		t.Fatalf("unbind pending: %v", err)
+	}
+	after, err := e.org.AnalyticsBinding(ctx, "svc_1", "env_1")
+	if err != nil {
+		t.Fatalf("load binding after unbind: %v", err)
+	}
+	if after.CollectionState != collectionIdle || after.CollectionProblem != "" || after.ConnectionID != "" || after.SiteDomain != "" {
+		t.Fatalf("binding after pending unbind = %+v", after)
 	}
 }

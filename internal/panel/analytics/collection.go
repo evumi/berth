@@ -37,7 +37,7 @@ const (
 )
 
 // CollectionRequest turns Berth's collection on or off for a service's production environment.
-// DataDomain is the site domain the panel decided; a client never names it.
+// DataDomain and AllowedDomains name the service's eligible production domains decided by the panel.
 type CollectionRequest struct {
 	OrgID          string
 	UserID         string
@@ -159,7 +159,7 @@ func (s *Service) enableCollection(ctx context.Context, org store.OrgStore, req 
 	nb.ConnectionID = conn.ID
 	if nb.SiteID == "" {
 		nb.SiteDomain = normalizeDomainName(req.DataDomain)
-		if nb.SiteDomain == "" && len(domains) > 0 {
+		if len(domains) > 0 && (nb.SiteDomain == "" || !slices.Contains(domains, nb.SiteDomain)) {
 			nb.SiteDomain = domains[0]
 		}
 		nb.SiteTimezone = req.Timezone

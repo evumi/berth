@@ -106,20 +106,19 @@ export function useAvailableDomains(state: HostState) {
     () => (state.availableDomains && state.availableDomains.length > 0 ? state.availableDomains : state.dataDomain ? [state.dataDomain] : []),
     [state.availableDomains, state.dataDomain],
   )
-  const [selectedDomain, setSelectedDomain] = React.useState(() =>
-    state.dataDomain && availableDomains.includes(state.dataDomain) ? state.dataDomain : availableDomains[0] ?? '',
-  )
+  const fallbackDomain =
+    state.dataDomain && availableDomains.includes(state.dataDomain) ? state.dataDomain : availableDomains[0] ?? ''
+  const [selectedDomain, setSelectedDomain] = React.useState(fallbackDomain)
+  const effectiveDomain = availableDomains.includes(selectedDomain) ? selectedDomain : fallbackDomain
   React.useEffect(() => {
-    if (availableDomains.length === 0) {
-      setSelectedDomain('')
-    } else if (!availableDomains.includes(selectedDomain)) {
-      setSelectedDomain(state.dataDomain && availableDomains.includes(state.dataDomain) ? state.dataDomain : availableDomains[0]!)
+    if (selectedDomain !== effectiveDomain) {
+      setSelectedDomain(effectiveDomain)
     }
-  }, [availableDomains, selectedDomain, state.dataDomain])
-  return { availableDomains, selectedDomain, setSelectedDomain }
+  }, [effectiveDomain, selectedDomain])
+  return { availableDomains, selectedDomain: effectiveDomain, setSelectedDomain }
 }
 
-function useUnbindAnalytics(org: string, service: string) {
+export function useUnbindAnalytics(org: string, service: string) {
   const t = useT()
   const c = t.analyticsCollection
   const qc = useQueryClient()
@@ -240,10 +239,34 @@ export function SitePicker({
               ))}
             </ul>
             {canManage && (
-              <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-border-light pt-3">
-                <Button variant="danger-ghost" size="sm" loading={unbind.isPending} disabled={busy} onClick={() => unbind.mutate()}>
-                  {c.disconnect}
-                </Button>
+              <div className="mt-4 space-y-3 border-t border-border-light pt-3">
+                {onConnect && providerId && availableDomains.length > state.sites.length && (
+                  <Field htmlFor="analytics-site-other-domain" label={r.connectDomainLabel} hint={r.connectDomainHint}>
+                    <NativeSelect
+                      id="analytics-site-other-domain"
+                      value={selectedDomain}
+                      disabled={busy}
+                      onChange={(e) => setSelectedDomain(e.target.value)}
+                      className="font-mono"
+                    >
+                      {availableDomains.map((dom) => (
+                        <option key={dom} value={dom}>
+                          {dom}
+                        </option>
+                      ))}
+                    </NativeSelect>
+                  </Field>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {onConnect && providerId && availableDomains.length > state.sites.length && (
+                    <Button variant="secondary" size="sm" loading={reconnect.isPending || reconnect.isSuccess} disabled={busy} onClick={() => reconnect.mutate()}>
+                      {c.siteReconnect}
+                    </Button>
+                  )}
+                  <Button variant="danger-ghost" size="sm" loading={unbind.isPending} disabled={busy} onClick={() => unbind.mutate()}>
+                    {c.disconnect}
+                  </Button>
+                </div>
               </div>
             )}
           </>
@@ -299,7 +322,8 @@ export function AnalyticsReconnect({
     window.addEventListener('pageshow', restored)
     return () => window.removeEventListener('pageshow', restored)
   }, [reset])
-  const canManage = state.capabilities.manage && !!provider
+  const canManage = state.capabilities.manage
+  const canReconnect = canManage && !!provider
   const notice = outcome.result === 'cancelled' ? c.reconnectCancelled : outcome.result === 'failed' ? c.reconnectFailed : null
   return (
     <EmptyState
@@ -309,37 +333,41 @@ export function AnalyticsReconnect({
         <>
           {canManage ? c.reconnectBody : `${c.reconnectBody} ${c.reconnectViewerHint}`}
           {notice && <span role="alert" className="mt-2 block text-danger-fg">{notice}</span>}
-          {canManage && availableDomains.length > 1 && (
-            <div className="mx-auto mt-4 max-w-xs text-left">
-              <Field htmlFor="analytics-reconnect-domain" label={r.connectDomainLabel}>
-                <NativeSelect
-                  id="analytics-reconnect-domain"
-                  value={selectedDomain}
-                  disabled={connect.isPending || connect.isSuccess || unbind.isPending}
-                  onChange={(e) => setSelectedDomain(e.target.value)}
-                  className="font-mono"
-                >
-                  {availableDomains.map((dom) => (
-                    <option key={dom} value={dom}>
-                      {dom}
-                    </option>
-                  ))}
-                </NativeSelect>
-              </Field>
-            </div>
-          )}
         </>
       }
       action={
         canManage ? (
-          <div className="flex flex-wrap items-center justify-center gap-2">
-            {/* Stays busy after it succeeds: the browser is leaving for Evumi's consent page. */}
-            <Button variant="primary" loading={connect.isPending || connect.isSuccess} disabled={unbind.isPending} onClick={() => connect.mutate(provider)}>
-              {c.reconnect}
-            </Button>
-            <Button variant="danger-ghost" loading={unbind.isPending} disabled={connect.isPending || connect.isSuccess} onClick={() => unbind.mutate()}>
-              {c.disconnect}
-            </Button>
+          <div className="flex w-full max-w-xs flex-col items-center gap-4">
+            {canReconnect && availableDomains.length > 1 && (
+              <div className="w-full text-left">
+                <Field htmlFor="analytics-reconnect-domain" label={r.connectDomainLabel}>
+                  <NativeSelect
+                    id="analytics-reconnect-domain"
+                    value={selectedDomain}
+                    disabled={connect.isPending || connect.isSuccess || unbind.isPending}
+                    onChange={(e) => setSelectedDomain(e.target.value)}
+                    className="font-mono"
+                  >
+                    {availableDomains.map((dom) => (
+                      <option key={dom} value={dom}>
+                        {dom}
+                      </option>
+                    ))}
+                  </NativeSelect>
+                </Field>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {canReconnect && (
+                /* Stays busy after it succeeds: the browser is leaving for Evumi's consent page. */
+                <Button variant="primary" loading={connect.isPending || connect.isSuccess} disabled={unbind.isPending} onClick={() => connect.mutate(provider!)}>
+                  {c.reconnect}
+                </Button>
+              )}
+              <Button variant="danger-ghost" loading={unbind.isPending} disabled={connect.isPending || connect.isSuccess} onClick={() => unbind.mutate()}>
+                {c.disconnect}
+              </Button>
+            </div>
           </div>
         ) : undefined
       }
@@ -419,12 +447,19 @@ export function ServiceAnalyticsSettings({ org, service }: { org: string; servic
   const injecting = mode === 'host' && phase !== 'idle'
   const canManage = state.capabilities.enableCollection
   const note = mode === 'self' ? c.self : mode === 'host' && phase === 'pending' ? c.pending : mode === 'host' && phase === 'failed' ? c.failed : undefined
+  const description = b
+    ? c.settingsBody(b.site.domain)
+    : state.status === 'reauth_required'
+      ? c.reconnectBody
+      : state.status === 'provider_unavailable'
+        ? state.problem?.message || c.settingsUnboundBody
+        : c.settingsUnboundBody
   return (
     <>
       <SettingsCard
         icon={<ChartNoAxesColumn />}
         title={c.settingsTitle}
-        description={b ? c.settingsBody(b.site.domain) : c.settingsUnboundBody}
+        description={description}
         footer={
           state.capabilities.manage ? (
             <>

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -305,6 +306,51 @@ func TestDeleteDomainWorksAcrossRolesAndUnbindsBoundAnalytics(t *testing.T) {
 		t.Fatalf("deleting alias-matched bound domain did not trigger unbind: %d", fake.unbound)
 	}
 
+	// Deleting a www. sibling when the apex domain remains does NOT unbind Evumi.
+	apexDom := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "keep.flux.test", CertStatus: "issued"}
+	wwwDom := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "www.keep.flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, apexDom))
+	must(t, os.CreateDomain(ctx, wwwDom))
+	must(t, os.SetAnalyticsConnectionSites(ctx, conn.ID, `[{"id":"site_3","domain":"keep.flux.test"}]`))
+	must(t, os.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{
+		ID: "anb_1", OrgID: w.orgA, ServiceID: w.svc, EnvironmentID: w.prod,
+		ConnectionID: conn.ID, SiteID: "site_3", SiteDomain: "keep.flux.test",
+		CollectionMode: core.AnalyticsCollectionHost, CollectionState: "active",
+	}))
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+wwwDom.ID, nil, nil)
+	if fake.unbound != 2 {
+		t.Fatalf("deleting www sibling while apex remains triggered unbind: %d", fake.unbound)
+	}
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+apexDom.ID, nil, nil)
+	if fake.unbound != 3 {
+		t.Fatalf("deleting last matching apex domain did not trigger unbind: %d", fake.unbound)
+	}
+
+	// Deleting a domain while collection site creation is still pending (SiteID == "") also unbinds.
+	pendDom := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "pending-col.flux.test", CertStatus: "issued"}
+	must(t, os.CreateDomain(ctx, pendDom))
+	must(t, os.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{
+		ID: "anb_1", OrgID: w.orgA, ServiceID: w.svc, EnvironmentID: w.prod,
+		ConnectionID: conn.ID, SiteID: "", SiteDomain: "pending-col.flux.test",
+		CollectionMode: core.AnalyticsCollectionOff, CollectionState: "pending",
+	}))
+	w.owner.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+pendDom.ID, nil, nil)
+	if fake.unbound != 4 {
+		t.Fatalf("deleting pending-collection domain did not trigger unbind: %d", fake.unbound)
+	}
+
+	// Storage domains (endpoint, bucket, custom) always return 404 for both owner and qa.
+	qa := addAnalyticsUser(t, h, w, "qa-deldom@example.com", "qa")
+	for _, sdom := range []*core.Domain{
+		{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "s3-ep.flux.test", StorageEndpoint: true, CertStatus: "issued"},
+		{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "s3-bkt.flux.test", StorageBucket: "assets", CertStatus: "issued"},
+		{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "s3-cust.flux.test", StorageEndpoint: true, StorageCustom: true, CertStatus: "issued"},
+	} {
+		must(t, os.CreateDomain(ctx, sdom))
+		w.owner.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+sdom.ID, nil, nil)
+		qa.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+sdom.ID, nil, nil)
+	}
+
 	// Project-scoped engineer can delete domains only in authorized projects.
 	d3 := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "scoped.flux.test", CertStatus: "issued"}
 	must(t, os.CreateDomain(ctx, d3))
@@ -331,7 +377,7 @@ func TestDeleteDomainWorksAcrossRolesAndUnbindsBoundAnalytics(t *testing.T) {
 	scoped.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+otherDom.ID, nil, nil)
 	scoped.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+d3.ID, nil, nil)
 
-	// Project-scoped machine tokens (projectOrg) isolate Domains and domain deletion to their project.
+	// Project-scoped machine tokens (projectOrg) isolate Domains, UpdateDomain, and deletion to their project.
 	d4 := &core.Domain{ServiceID: w.svc, EnvironmentID: w.prod, Hostname: "token.flux.test", CertStatus: "issued"}
 	must(t, os.CreateDomain(ctx, d4))
 	po := projectOrg{OrgStore: os, projectID: w.project}
@@ -342,6 +388,18 @@ func TestDeleteDomainWorksAcrossRolesAndUnbindsBoundAnalytics(t *testing.T) {
 			t.Fatalf("projectOrg.Domains leaked other project's domain %s", otherDom.ID)
 		}
 	}
+	// Spoofing ServiceID on a foreign project's domain ID must fail with ErrNotFound; partial own update succeeds.
+	if err := po.UpdateDomain(ctx, &core.Domain{ID: otherDom.ID, ServiceID: w.svc, CertStatus: "failed"}); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("projectOrg.UpdateDomain spoofed foreign domain: got %v, want ErrNotFound", err)
+	}
+	must(t, po.UpdateDomain(ctx, &core.Domain{ID: d4.ID, CertStatus: "issued"}))
+
+	must(t, os.SetAnalyticsConnectionSites(ctx, conn.ID, `[{"id":"site_4","domain":"token.flux.test"}]`))
+	must(t, os.PutAnalyticsBinding(ctx, &core.AnalyticsBinding{
+		ID: "anb_1", OrgID: w.orgA, ServiceID: w.svc, EnvironmentID: w.prod,
+		ConnectionID: conn.ID, SiteID: "site_4", SiteDomain: "token.flux.test",
+		CollectionMode: core.AnalyticsCollectionHost, CollectionState: "active",
+	}))
 	var tok struct {
 		Secret string `json:"secret"`
 	}
@@ -356,6 +414,9 @@ func TestDeleteDomainWorksAcrossRolesAndUnbindsBoundAnalytics(t *testing.T) {
 	tokClient.bearer = tok.Secret
 	tokClient.must(404, "DELETE", "/orgs/"+w.orgA+"/domains/"+otherDom.ID, nil, nil)
 	tokClient.must(204, "DELETE", "/orgs/"+w.orgA+"/domains/"+d4.ID, nil, nil)
+	if fake.unbound != 5 {
+		t.Fatalf("machine token deleting bound domain did not trigger unbind: %d", fake.unbound)
+	}
 }
 
 func TestAnalyticsReturnToIsLimitedToServicePage(t *testing.T) {

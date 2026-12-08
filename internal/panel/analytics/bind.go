@@ -17,7 +17,7 @@ import (
 var errNotTracked = fmt.Errorf("service is not tracked by analytics: %w", core.ErrNotFound)
 
 // BindRequest points a service's production environment at a site of the service's own
-// connection. The site must match the service's data domain.
+// connection. The site must match one of the service's eligible production domains.
 type BindRequest struct {
 	OrgID         string
 	UserID        string
@@ -173,6 +173,10 @@ func (s *Service) Unbind(ctx context.Context, orgID, userID, serviceID, environm
 	}
 	wasHost := b.CollectionMode == core.AnalyticsCollectionHost
 	b.ConnectionID, b.SiteID, b.SiteDomain = "", "", ""
+	if b.CollectionState == collectionPending {
+		b.CollectionState = collectionIdle
+		b.CollectionProblem = ""
+	}
 	b.UpdatedAt = s.now()
 	if err := org.PutAnalyticsBinding(ctx, b); err != nil {
 		return err

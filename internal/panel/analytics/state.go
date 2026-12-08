@@ -133,7 +133,7 @@ func (s *Service) State(ctx context.Context, req StateRequest) (*HostState, erro
 	}
 	domains := effectiveDomains(req.DataDomain, req.AllowedDomains)
 	defaultDomain := normalizeDomainName(req.DataDomain)
-	if defaultDomain == "" && len(domains) > 0 {
+	if len(domains) > 0 && (defaultDomain == "" || !slices.Contains(domains, defaultDomain)) {
 		defaultDomain = domains[0]
 	}
 	st := &HostState{
