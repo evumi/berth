@@ -290,6 +290,9 @@ func (s *Server) Run(ctx context.Context) {
 			if err := s.st.System().PruneMetrics(ctx, s.now().Add(-7*24*time.Hour)); err != nil {
 				s.log.Warn("prune metrics", "err", err)
 			}
+			if err := s.st.System().PruneEdgeTraffic(ctx, s.now().Add(-core.EdgeTrafficRetention)); err != nil {
+				s.log.Warn("prune edge traffic", "err", err)
+			}
 		}
 	}
 }

@@ -359,6 +359,68 @@ message EdgeStatus {
   int64 metrics_window_seconds = 26;
   int64 metrics_at_unix = 27;
   repeated int32 latency_bucket_bounds_ms = 28;
+  // Privacy-preserving per-hour edge traffic deltas drained on heartbeat.
+  repeated EdgeTrafficDelta traffic_deltas = 29;
+}
+
+// EdgeTrafficDelta carries incremental per-hour HTTP traffic counters and a mergeable
+// HyperLogLog visitor sketch for one (org, service, environment) on an ingress node.
+// No IP addresses, cookies, or query strings are ever collected or transmitted.
+message EdgeTrafficDelta {
+  string org_id = 1;
+  string service_id = 2;
+  string environment_id = 3;
+  int64 hour_unix = 4;
+
+  uint64 requests = 5;
+  uint64 pages = 6;
+  uint64 errors = 7;
+  uint64 bytes = 8;
+
+  uint64 status_2xx = 9;
+  uint64 status_3xx = 10;
+  uint64 status_4xx = 11;
+  uint64 status_5xx = 12;
+
+  uint64 asset_requests = 13;
+  uint64 asset_bytes = 14;
+  uint64 probe_requests = 15;
+
+  // 1024-byte HyperLogLog registers (p=10), merged across nodes via element-wise max.
+  bytes visitor_hll = 16;
+
+  repeated EdgeTrafficCount top_pages = 17;
+  repeated EdgeTrafficCount broken_links = 18;
+  repeated EdgeTrafficCount top_referrers = 19;
+  repeated EdgeTrafficCount status_codes = 20;
+  repeated EdgeTrafficCount top_probes = 21;
+  repeated EdgeTrafficAsset top_assets = 22;
+
+  // Additional traffic class counters (non-probe requests).
+  uint64 api_requests = 23;
+  uint64 bot_requests = 24;
+  uint64 monitor_requests = 25;
+  uint64 prefetch_requests = 26;
+
+  // Overflow ("Other") totals for entries beyond per-bucket Top-K caps.
+  uint64 top_pages_other = 27;
+  uint64 broken_links_other = 28;
+  uint64 top_referrers_other = 29;
+  uint64 status_codes_other = 30;
+  uint64 top_probes_other = 31;
+  uint64 top_assets_other_requests = 32;
+  uint64 top_assets_other_bytes = 33;
+}
+
+message EdgeTrafficCount {
+  string key = 1;
+  uint64 count = 2;
+}
+
+message EdgeTrafficAsset {
+  string path = 1;
+  uint64 requests = 2;
+  uint64 bytes = 3;
 }
 
 // EdgeServiceLatency summarizes one service's edge requests over the sliding latency window.
@@ -1604,6 +1666,12 @@ message ApplyEdge {
   // Manual purges. Each id is executed once per node; the panel repeats recent ones so a node
   // that missed a push still runs them.
   repeated EdgePurge purge = 7;
+  // Daily-rotated random 32-byte keys (in-memory only, never persisted to disk) shared across
+  // ingress nodes so HyperLogLog visitor sketches deduplicate consistently across UTC midnight.
+  bytes visitor_salt = 8;
+  string visitor_salt_day = 9; // current UTC YYYY-MM-DD
+  bytes next_visitor_salt = 10;
+  string next_visitor_salt_day = 11; // next UTC YYYY-MM-DD
 }
 
 message EdgeCacheConfig {
@@ -1644,6 +1712,8 @@ message EdgeHost {
   int32 health_timeout_seconds = 17;
   // Browser RUM OTLP/HTTP edge ingestion profile (origin allowlist + verified tenant identity).
   bytes otel_rum_json = 18;
+  // Service-level HTTP path redirect rules evaluated at the edge before backend/static serving.
+  repeated EdgeRedirect redirects = 19;
   // A public bucket's download domain. When set the host is an anonymous, read-only edge storage
   // host: the gate, toolbar, WAF, scripts, geo routing and analytics fields above are ignored,
   // and only an agent with Hello.edge_storage understands it. Unset: an ordinary application host.
@@ -1655,6 +1725,12 @@ message EdgeHost {
   // on a protected host, the edge also admits visitors presenting a matching token via
   // X-Berth-Sandbox-Token, Authorization: Bearer, _berth_sandbox_token, or the berth_sandbox cookie.
   string sandbox_token_hash = 240;
+}
+
+message EdgeRedirect {
+  string source_path = 1; // normalized exact request path starting with "/"
+  string target_url = 2;  // relative path starting with "/" or http(s) URL
+  int32 status_code = 3;  // 301, 302, 307, 308 (default 301)
 }
 
 message EdgeStatic {

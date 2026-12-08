@@ -80,6 +80,11 @@ func TestCatalogMatchesBearerScopes(t *testing.T) {
 var withoutCommand = map[string]bool{
 	// Raw chunked upload of a dump; terminals stage imports from a URL (database import-url).
 	"PUT /orgs/{org}/services/{service}/imports/{import}/content": true,
+	// Built-in edge traffic analytics and path redirect rules (managed via web UI or `berth api`).
+	"GET /orgs/{org}/services/{service}/edge-traffic":            true,
+	"GET /orgs/{org}/services/{service}/redirects":               true,
+	"POST /orgs/{org}/services/{service}/redirects":              true,
+	"DELETE /orgs/{org}/services/{service}/redirects/{redirect}": true,
 	// Streaming tarball upload for `berth deploy --dir`.
 	"POST /orgs/{org}/services/{service}/static-upload": true,
 	// Static bundle storage backend settings (managed via web UI or `berth api`).

@@ -313,7 +313,7 @@ type Orchestrator struct {
 	runs       map[string]*run     // deployment id -> run in progress (address updates)
 	predeploys sync.Map            // run id -> true while a predeploy job runs (jobs.go)
 	wg         sync.WaitGroup      // deployment workers
-	bg         sync.WaitGroup      // drains, route syncs
+	bg         bgGroup             // drains, route syncs
 	// settle: a route sync after finished runs is in flight (settleRoutes); settleAgain: one
 	// more finished while it was.
 	settling, settleAgain bool
@@ -646,6 +646,60 @@ type activeRun struct {
 	cancel   context.CancelCauseFunc
 	done     chan struct{}
 	recovery bool // a container recovery (claimRecovery), not a deployment
+}
+
+// bgGroup tracks background goroutines like sync.WaitGroup while allowing Add from zero
+// concurrently with Wait (for example when tests settle while a dispatched run's deferred
+// settleRoutes spawns a route sync).
+type bgGroup struct {
+	mu   sync.Mutex
+	n    int
+	done chan struct{}
+}
+
+func (g *bgGroup) Add(delta int) {
+	g.mu.Lock()
+	g.n += delta
+	if g.n < 0 {
+		g.mu.Unlock()
+		panic("deploy: negative bgGroup counter")
+	}
+	if g.n == 0 && g.done != nil {
+		close(g.done)
+		g.done = nil
+	}
+	g.mu.Unlock()
+}
+
+func (g *bgGroup) Done() { g.Add(-1) }
+
+func (g *bgGroup) Go(fn func()) {
+	g.Add(1)
+	go func() {
+		defer g.Done()
+		fn()
+	}()
+}
+
+func (g *bgGroup) Wait() {
+	g.mu.Lock()
+	if g.n == 0 {
+		g.mu.Unlock()
+		return
+	}
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+	ch := g.done
+	g.mu.Unlock()
+	<-ch
+}
+
+func (g *bgGroup) count() int {
+	g.mu.Lock()
+	n := g.n
+	g.mu.Unlock()
+	return n
 }
 
 func (o *Orchestrator) heldLocked(svc, env string) bool {

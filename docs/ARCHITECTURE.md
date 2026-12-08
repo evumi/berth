@@ -6297,6 +6297,48 @@ verified Cloudflare headers (`cf-ipcity`, `cf-region`, `cf-iplatitude`, `cf-iplo
 from DB-IP City Lite, which ingress nodes then load in addition to the country database (the
 country always comes from the country database; `SetGeoIP.city`, `Hello.geo_city`); see [GEO-ROUTING.md](GEO-ROUTING.md#city-headers).
 
+### Edge traffic analytics and path redirects
+
+Every ingress node's edge proxy (`internal/agent/edge`) aggregates privacy-preserving hourly HTTP
+traffic deltas per `(org_id, service_id, environment_id)` in memory and drains them on agent
+heartbeats (`EdgeStatus.traffic_deltas`). No cookies, client IP addresses, or query strings are
+stored.
+
+- **4xx-gated probes and scans**: `4xx` responses matching known scanner paths (`/.env`, `/.git/`,
+  `/wp-login.php`, `.php`/`.sql`/`.swp` probes, or exact `..` / `%2e%2e` path-traversal segments)
+  are quarantined into `probe_requests` and `top_probes` without polluting page views or 404 broken
+  links. Non-4xx responses (such as legitimate PHP/WordPress apps returning 200/302/500) are never
+  quarantined.
+- **Seven-class request classification**: Non-probe requests are classified in strict priority order
+  into `api`, `asset`, `monitor`, `bot` (including empty `User-Agent`), `prefetch`
+  (`Sec-Purpose`/`Purpose`/`X-Moz`/`Next-Router-Prefetch`), `page` (`Rsc: 1`, `Sec-Fetch-Dest: document`,
+  or `GET` HTML with `Accept: text/html`), and `other`.
+- **Page views, visitors, and route normalization**: Only `GET` `2xx` responses classified as `page`
+  increment `pages`, `top_pages`, `top_referrers`, and the 1024-register HyperLogLog visitor sketch
+  (`p=10`), automatically excluding API calls, static assets, HEAD/3xx responses, prefetches, bots,
+  monitors, and WAF-blocked 403/429 responses. Visitor keys fold IPv6 addresses to `/64` before
+  computing `HMAC-SHA256(dailySalt, foldedIP || 0x00 || UA)`. `top_pages` collapses dynamic path
+  segments (numeric IDs, UUIDs/hex hashes, long tokens, digit-heavy segments) to `:id`, while
+  `broken_links` retains raw normalized 404 paths for one-click redirects. Every bounded Top-K table
+  tracks an exact overflow count (`*_other`) so items plus "Other" conserve totals across drains and
+  merges.
+- **Dual-day in-memory visitor salt rotation**: The panel generates random 32-byte keys strictly in
+  memory for both the current and next UTC days (`ApplyEdge.visitor_salt` and
+  `ApplyEdge.next_visitor_salt`, stripped before `StateFile` persistence so no salt touches disk)
+  and refreshes routes after each UTC midnight, so multiple ingress nodes switch salts simultaneously
+  without a deduplication gap. Restarting the panel generates fresh in-memory salts for the current
+  UTC day (accepted by design to avoid persisting visitor hashing material). Multi-day report windows
+  sum daily UTC visitor estimates.
+
+The panel merges multi-node deltas into `edge_traffic_hourly` (SQLite and PostgreSQL, 30-day
+rolling retention pruned alongside metrics) and overlays unflushed in-memory deltas on
+`GET /orgs/{org}/services/{service}/edge-traffic`. Services may also configure exact-path HTTP
+redirect rules (`service_edge_redirects`, pushed via `EdgeHost.redirects` for both container and
+static hosts), evaluated at the edge after `/_berth/`, gate, WAF, and request scripts before
+backend proxying or static serving. Upserts reject multi-hop loops, and redirect responses pass
+through incoming query strings when the target has none after stripping `_berth_share` and
+`_berth_sandbox_token`.
+
 ### Edge HTTP response cache
 
 Each ingress node's edge keeps an RFC 9111 response cache for responses the backend marks

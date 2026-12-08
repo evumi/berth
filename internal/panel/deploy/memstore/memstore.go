@@ -62,6 +62,8 @@ type Store struct {
 	analytics          analyticsTables
 	metrics            []store.MetricPoint
 	httpMetrics        map[string][]store.HTTPMetric
+	edgeTraffic        map[edgeTrafficKey]core.EdgeTrafficBucket
+	edgeRedirects      map[string][]core.EdgeRedirect // orgID -> redirects
 	nodeMetrics        []store.NodeMetricPoint
 	edgeLogs           map[string][]memoryEdgeLog
 	edgeCursors        map[string]edgeCursor
