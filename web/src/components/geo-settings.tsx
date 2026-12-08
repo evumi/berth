@@ -265,14 +265,24 @@ function GeoForm({ view }: { view: GeoView }) {
               ))}
             </ul>
           )}
-          <a
-            href="https://db-ip.com"
-            target="_blank"
-            rel="noreferrer"
-            className="self-start font-desc text-sm text-subtitle underline decoration-border underline-offset-4 hover:text-title hover:decoration-current"
-          >
-            {t.source}
-          </a>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-desc text-sm text-subtitle">
+            <a
+              href="https://db-ip.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline decoration-border underline-offset-4 hover:text-title hover:decoration-current"
+            >
+              {t.source}
+            </a>
+            <a
+              href="https://creativecommons.org/licenses/by/4.0/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-xs text-description underline decoration-border underline-offset-4 hover:text-title hover:decoration-current"
+            >
+              CC BY 4.0
+            </a>
+          </div>
         </CardBody>
       </Card>
     </div>

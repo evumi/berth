@@ -27,8 +27,11 @@ import (
 var currentVersion = "dev"
 
 // releasePublicKey verifies SHA256SUMS.minisig; it is the key the panel's updater trusts
-// (internal/panel/updates.ReleasePublicKey).
-var releasePublicKey = "RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK"
+// (internal/panel/updates.ReleasePublicKey). Both vars may be overridden via -ldflags -X.
+var (
+	releasePublicKey  = "RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK"
+	defaultReleaseURL = "https://releases.evumi.dev/berth"
+)
 
 // Test seams.
 var (
@@ -59,7 +62,7 @@ func selfUpdate(ctx context.Context, check bool, version string, out, errOut io.
 	}
 	source := os.Getenv("BERTH_UPDATE_RELEASE_URL")
 	if source == "" {
-		source = "https://releases.evumi.dev/berth"
+		source = defaultReleaseURL
 	}
 	u, urlErr := url.Parse(source)
 	if urlErr != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

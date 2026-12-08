@@ -3524,7 +3524,7 @@ the service that opens it (`core.Service.DuckDB`, migration 0035).
   the template creates; Berth does not read them. Template changes affect new installs only.
   CSV/ZIP/CE imports need a volume shared by both services; Berth volumes are per service, so
   imports are unavailable. Moving an existing installation between protocols is a service
-  PATCH like any other (docs/evumi-analytics/MULTINODE-MIGRATION.md).
+  PATCH like any other.
 - **Proven by**: `internal/panel/duckdb/duckdb_test.go` (protocol rules, lease upgrade),
   `internal/panel/deploy/duckdb_test.go` (production without credentials fails, the
   environment's prefix and platform values win, writer verified and recorded, an unverifying
@@ -4230,8 +4230,7 @@ Valkey's lifecycle, environment users, the RunContainer wrapper, the KV browser)
 `ValkeyExec`), `internal/agent/configsrv/kv.go` (KV proxy and `/v1/kv`) and the INPUT exception
 in `internal/agent/eastwest/iptables.go`. API contract in API.md "Project capabilities and KV".
 
-**Service analytics** (`internal/panel/analytics`, migration 0067; design in
-`docs/evumi-analytics/BERTH-INTEGRATION.md`, API in API.md "Service analytics (Evumi)") is a
+**Service analytics** (`internal/panel/analytics`, migration 0067; API in API.md "Service analytics (Evumi)") is a
 capability with no Valkey. A service is tracked when it has an `analytics_bindings` row for its
 production environment; members add services by hand on the project's analytics page, and only
 public web services (`core.Service.IsWeb`: not a database or worker, no platform, a port, public)
@@ -4763,8 +4762,7 @@ Contract in API.md "Queues and alarms"; design in PLATFORM-SERVICES.md §3.
 
 ## 23. Network observability, credentials and resource reservations
 
-The implementation audit and explicit remaining findings are in
-[NETWORK-AUDIT.md](NETWORK-AUDIT.md); build log examples and defaults are in
+Build log examples, network stall timeouts, and defaults are in
 [BUILD-OBSERVABILITY.md](BUILD-OBSERVABILITY.md).
 
 Private Release checks/downloads use explicit saved/env/file tokens first. An explicit token

@@ -7,11 +7,12 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
 
 ## Toolchain
 
-- Go: `go.mod` pins `toolchain go1.27.4`. Run Go with `GOTOOLCHAIN=auto` (the system Go is 1.22).
-- Protobuf: `make proto` (protoc + protoc-gen-go + protoc-gen-go-grpc are installed).
+- Go: `go.mod` pins `toolchain go1.27.4`. Run Go with `GOTOOLCHAIN=auto`.
+- Protobuf: `make proto` (requires `protoc`, `protoc-gen-go`, and `protoc-gen-go-grpc`).
 - Web: `pnpm` in `web/`.
 - Tests: `make test` runs `go test ./...`. Tests that need Docker are tagged `//go:build docker`
   and run with `make test-docker`.
+- Human contributors: see `CONTRIBUTING.md` for local setup and pull request guidelines.
 
 ## Hard rules (security; a change that breaks one of these is rejected)
 
@@ -61,7 +62,7 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
   cross-tenant test (see `internal/panel/store/sqlite/crosstenant_test.go`).
 - Comments explain why, not what. Keep them short.
 
-## Ownership (for parallel work)
+## Ownership (internal convention for parallel agent work)
 
 | Path | Owner |
 |---|---|

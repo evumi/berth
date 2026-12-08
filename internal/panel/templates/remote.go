@@ -30,10 +30,6 @@ const (
 	SourceBuiltin = "builtin"
 	SourceRemote  = "remote"
 
-	// DefaultCatalogURL is the official catalog (evumi/berth-templates), published next to the
-	// releases (updates.DefaultReleaseURL).
-	DefaultCatalogURL = "https://releases.evumi.dev/berth-templates/v1/latest.json"
-
 	// DefaultRefresh is how often the pointer is re-read.
 	DefaultRefresh = 10 * time.Minute
 
@@ -46,6 +42,10 @@ const (
 	maxRedirects       = 3
 	cacheDirName       = "template-catalog"
 )
+
+// DefaultCatalogURL is the official catalog (evumi/berth-templates), published next to the
+// releases (updates.DefaultReleaseURL). Override via -ldflags -X or --template-catalog-url.
+var DefaultCatalogURL = "https://releases.evumi.dev/berth-templates/v1/latest.json"
 
 var (
 	sha256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)

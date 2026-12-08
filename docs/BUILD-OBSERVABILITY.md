@@ -1,6 +1,6 @@
 # Berth 构建日志、取消与资源边界
 
-本说明对应 2026-10-27 的 Git/Railpack/BuildKit 修复，记录最终代码行为、接口与验收范围。控制面板与两个节点已部署 `v0.0.6+fix.4`；Linux 全仓 race、最后进度修正的独立回归及真实拉取/取消验证已通过，完整项目构建尚未完成。连通性审查与其他未修复限制见 [NETWORK-AUDIT.md](NETWORK-AUDIT.md)。
+本说明记录 Git/Railpack/BuildKit 构建链路的代码行为、接口与资源边界。
 
 ## 1. Git 阶段与网络停滞
 
@@ -60,7 +60,7 @@ Railpack v0.43.0 的 `GenerateBuildPlan` 没有 context，上游 mise 命令使�
 
 每个 BuildKit daemon 的既有限额保持：内存 `min(4 GiB, host RAM/2)`，CPU `clamp(host CPUs/2, 1, 2)`，PIDs 4096；操作员已有 `--buildkit-memory-mb` / `--buildkit-cpus` / `--buildkit-pids`。默认单构建避免小主机同时启动多个组织构建，各自占用半数内存；空闲 daemon 仍可能保留常驻内存，原有 15 分钟 idle reap 保持。
 
-这些 slots 只控制构建流程，不是所有应用与 job 的资源账本。predeploy job 的停止/删除失败或节点断连时，面板可能在容器仍运行前释放调度预留；需要持久化 job 预留及停止确认才能消除此限制，详见 NETWORK-AUDIT 的 **R2**。本轮没有把构建限流描述为 job 残留已解决。
+这些 slots 只控制构建流程，不是所有应用与 job 的资源账本。predeploy job 的停止/删除失败或节点断连时，面板可能在容器仍运行前释放调度预留；需要持久化 job 预留及停止确认才能消除此限制。
 
 Docker/containerd 可能在元数据读取或续传时不发送公开的层字节事件。未观察到真实字节前，日志明确显示等待 Docker 进度，仅使用十分钟总限，不能因 API 静默断言网络停止。观察到字节后才启用两分钟停滞检测；重复字节不刷新时钟，解包秒数递增仍算处理进展。未知总量不显示 `0/0 MiB`，镜像引用不计作一层，Docker 29 的 `Extracting` 秒数显示为耗时。
 

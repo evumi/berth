@@ -5,7 +5,7 @@
 > **不要放机密。** Config 对组织成员可读。
 
 ```go
-import "github.com/evumi/berth/sdk/go/config"
+import config "github.com/evumi/berth/sdk/go"
 
 cfg, err := config.New(config.Options{FallbackFile: "config.local.json"}) // 默认读 BERTH_CONFIG_URL / BERTH_CONFIG_TOKEN
 if err != nil { log.Fatal(err) }

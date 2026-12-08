@@ -13,9 +13,8 @@ import (
 
 // ReleasePublicKey is the minisign public key whose secret half (GitHub secret
 // MINISIGN_SECRET_KEY) signs SHA256SUMS of every release (.github/workflows/release.yml). Key id
-// A0CDA3D514D9BD8E. Rotating it means a release that carries both signatures or a manual
-// upgrade, since panels in the field only trust this one.
-const ReleasePublicKey = "RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK"
+// A0CDA3D514D9BD8E. It is a var so downstream builds can override it via -ldflags -X.
+var ReleasePublicKey = "RWSOvdkU1aPNoMMiHBmB3ukc7m7vwfpU3V0iROFdY+jbfq7Gzku/kbkK"
 
 // ErrBadSignature means SHA256SUMS.minisig exists but does not verify: never install it.
 var ErrBadSignature = errors.New("the release signature does not verify")

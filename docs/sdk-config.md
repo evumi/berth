@@ -5,7 +5,7 @@
 | 语言 | 位置 | 包 |
 |---|---|---|
 | JS/TS（Node ≥ 18、Bun、Deno、edge） | [`sdk/js`](../sdk/js) | `@evumi/berth-config` |
-| Go（只用标准库） | [`sdk/go`](../sdk/go) | `github.com/evumi/berth/sdk/go/config` |
+| Go（只用标准库） | [`sdk/go`](../sdk/go) | `github.com/evumi/berth/sdk/go` |
 | Python ≥ 3.9（只用标准库） | [`sdk/python`](../sdk/python) | `berth-config` |
 
 **不要放机密。** Config 对组织成员可读。机密用变量。

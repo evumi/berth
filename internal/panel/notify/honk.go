@@ -21,7 +21,8 @@ import (
 // deployment's "Deploying" card is replaced by its outcome.
 
 // DefaultHonkGateway is used when a honk channel names no gateway of its own.
-const DefaultHonkGateway = "https://honk.evumi.dev"
+// Override via -ldflags -X in downstream builds.
+var DefaultHonkGateway = "https://honk.evumi.dev"
 
 // honkCard is the Telegram card (widget.html) rebuilt for Honk's renderer: inline styles
 // only (no <style>, no script, no SVG), with {{key}} filled into text, style and href. So the

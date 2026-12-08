@@ -701,10 +701,12 @@ func TestReceivedDescriptorsCloseOnExec(t *testing.T) {
 }
 
 func unixPair() (*net.UnixConn, *net.UnixConn, error) {
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, nil, err
 	}
+	unix.CloseOnExec(fds[0])
+	unix.CloseOnExec(fds[1])
 	conv := func(fd int) (*net.UnixConn, error) {
 		f := os.NewFile(uintptr(fd), "pair")
 		defer f.Close()

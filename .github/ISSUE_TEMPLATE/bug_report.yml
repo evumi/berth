@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a defect or unexpected behavior in Berth
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** report security vulnerabilities here — see `SECURITY.md` for private reporting.
+        Before posting logs, redact any secrets, tokens, or private domains.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, configuration, or UI steps to reproduce the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - Berth version (berth-panel --version / berth-agent --version):
+        - OS & kernel (uname -a):
+        - Container engine (Docker / Podman version) & gVisor (runsc --version, if enabled):
+        - Control-plane database (SQLite / PostgreSQL):
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: Redacted panel, agent, or build logs.
+      render: text

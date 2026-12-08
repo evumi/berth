@@ -9,9 +9,13 @@ disk of one machine for its data. Design: [ARCHITECTURE.md](ARCHITECTURE.md#post
 
 This page is about the panel's own state. PostgreSQL **databases that tenants run on Berth** (read
 URLs, forced promotion when a primary's node is lost) are in [RECOVERY.md](RECOVERY.md) (in
-Chinese, "托管数据库") and [API.md](API.md) "Read URLs" and "Forced promotion"; point-in-time
-recovery is in API.md and [proposals/database-pitr.md](proposals/database-pitr.md). A panel on
-PostgreSQL does not change any of that.
+Chinese, "托管数据库") and [API.md](API.md) "Read URLs", "Forced promotion", and
+"Point-in-time recovery (PostgreSQL)". A panel on PostgreSQL does not change any of that.
+
+> **Scope note:** PostgreSQL for panel state is an **optional, single-control-plane backend**
+> (not multi-panel HA). Built-in panel self-update, scheduled control-plane DR backups, standby
+> promotion, and panel-move automation are SQLite-only and are explicitly refused when running on
+> PostgreSQL (see the table below).
 
 Requirements: PostgreSQL 16 or newer, an empty database the panel's role owns (it creates
 tables, indexes, functions and triggers). Only **one panel** may use a database: a second one

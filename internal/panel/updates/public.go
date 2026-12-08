@@ -14,7 +14,9 @@ import (
 	"github.com/evumi/berth/internal/selfupdate"
 )
 
-const DefaultReleaseURL = "https://releases.evumi.dev/berth"
+// DefaultReleaseURL is the default HTTPS release mirror root; override via -ldflags -X or
+// --update-release-url / BERTH_UPDATE_RELEASE_URL.
+var DefaultReleaseURL = "https://releases.evumi.dev/berth"
 
 // Public manifests contain names, never download URLs. All bytes come from the
 // operator-selected origin; GitHub credentials are never consulted or forwarded.

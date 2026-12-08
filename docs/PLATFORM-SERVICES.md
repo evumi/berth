@@ -7,8 +7,7 @@ KV、Queues、Alarms 共用一个平台托管的 Valkey，每个项目一个，�
 
 - 一期：能力开关、项目 Valkey、KV、Cron、Queues 和 Alarms 都已实现（顺序见 8）。
 - Queues 和 Alarms 的用法照 Cloudflare：SDK 的形状照 Workers 绑定和 Durable Object 的 alarm，HTTP 字段名照 CF Queues REST API。CF REST 路径的兼容层（二期）已做，见 9.2。
-- 对象存储（Storage）按项目开关，另见 12：单节点、热备和读从节点、3 或 5 个成员的集群、公开桶的 CDN 域名。
-- 选型背景见 [berth-platform-primitives-evaluation.md](berth-platform-primitives-evaluation.md)，整体评估见 [lite-paas-evaluation.md](lite-paas-evaluation.md)。
+- 对象存储（Storage）按项目开关，另见 12：单节点、热备和读从节点、3 或 5 个成员的集群（实验性，上游 VaultS3 集群仍为 beta）、公开桶的 CDN 域名。
 
 接口以 `docs/API.md` 为准，结构以 `docs/ARCHITECTURE.md` 为准（Cron 见 §21，Queues 和 Alarms 见 §22）。
 
@@ -450,7 +449,7 @@ panel 的 SQLite 快照、主密钥、CA 和必要的身份文件使用独立恢
 
 - **热备和读从节点。** 单节点存储可选最多两个热备节点（`PUT .../storage/standbys`），主节点所在节点失联时面板提升一个热备，应用走 `BERTH_S3_INTERNAL_ENDPOINT` 时不会遇到 403。热备可以标成"读"（`read_nodes`）：校验过只读密钥后，应用得到 `BERTH_S3_READ_ENDPOINT` 和 `BERTH_S3_READ_ACCESS_KEY_ID`/`BERTH_S3_READ_SECRET_ACCESS_KEY`，读请求由读热备应答（本节点的优先，其次本地域，再其次任何读热备，最后是主节点），写请求仍到主节点。热备约落后一秒：刚写入的键从 `BERTH_S3_ENDPOINT` 读，或重试 404。已部署的应用要重新部署一次才拿到读变量。
 - **节点上的 S3 网关。** agent 在每个环境网桥的网关上监听 7305（读口 7306），应用用 `http://s3.berth.invalid:7305` 访问；agent 选最近的健康成员，请求在应答前失败时换成员重放。网关会用成员自己的密钥重新签名，所以故障转移后应用不用重新部署。预签名 URL、`aws-chunked` 上传和直接写公开域名的请求不在此列。agent 没有网关时，应用仍用公开的 `BERTH_S3_ENDPOINT`。
-- **集群。** 项目可以改用 3 或 5 个成员的 VaultS3 Raft 集群（`PUT .../storage/cluster`），每个成员固定在一个节点上，默认同时保存 `min(成员数, 3)` 份。不再标成 beta，但上游 VaultS3 5.0.16 仍称其集群为 beta（见已知限制）。面板拒绝让集群少于 3 个成员、少于副本数，或没有活着的多数的改动（上游不拦）。成员的节点永久丢失时要人工替换（`POST .../cluster/members/{member}/replace`），Berth 不会自动替换。
+- **集群（实验性 / 上游 Beta）。** 项目可以改用 3 或 5 个成员的 VaultS3 Raft 集群（`PUT .../storage/cluster`），每个成员固定在一个节点上，默认同时保存 `min(成员数, 3)` 份。上游 VaultS3（AGPL-3.0）5.0.16 仍称其集群模式为 beta，长时间浸泡与 5 节点扩容尚未完成真机验收（见下方已知限制）。面板拒绝让集群少于 3 个成员、少于副本数，或没有活着的多数的改动（上游不拦）。成员的节点永久丢失时要人工替换（`POST .../cluster/members/{member}/replace`），Berth 不会自动替换。
 - **单节点迁入集群。** 不在原地转换：`POST .../storage/cluster/migrate`（仅 owner）在旁边建好集群，复制全部桶和对象，反复补差，最后一次补差后在一个事务里切换域名和密钥。旧存储在切换前一直在服务，失败时原样保留。切换后旧存储作为归档保留 7 天，期间可以回滚（`POST .../archive/rollback`，要输入项目名）或提前删除。已知代价：切换前签发的预签名 URL 失效；应用在重启完成前对旧密钥得到 403；复制不删除，迁移期间删掉的对象可能在另一侧重新出现。
 - **没有重新部署的密钥。** 故障转移、读热备和迁移后，节点网关把应用手里的密钥翻译成它所连成员的密钥。
 - **公开桶的 CDN 域名。** 公开桶可以绑自己的下载域名；入口节点的 agent 有 `edge_storage` 时，这个域名由入口的 Edge 缓存直接服务，不经面板。只允许 GET、HEAD、OPTIONS，不转发凭证，不列桶。每个桶有缓存设置：`ttl`（默认，新桶 60 秒新鲜 + 300 秒过期可用，对象最大 8 MiB）、`revalidate` 或 `off`，对象自己的 `Cache-Control` 优先。改可见性、CORS 或缓存设置会让所有入口节点丢掉该桶的缓存。可以按前缀清除缓存（`POST .../buckets/{bucket}/cache/purge`）；覆盖和删除不会自动清除，对象最长陈旧 TTL 加过期可用时间。入口节点的 agent 没有 `edge_storage`，或桶不再公开时，仍走面板的匿名代理。缓存细节见 [EDGE-CACHE.md](EDGE-CACHE.md) "Storage hosts"。

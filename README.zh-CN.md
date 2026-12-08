@@ -150,7 +150,8 @@ pnpm e2e:real
 | [UNINSTALL](docs/UNINSTALL.zh-CN.md) | 移除节点与控制节点、保留数据与完全清除、残留检查 |
 | [性能与 QPS 压测](docs/BENCHMARK.zh-CN.md) / [English](docs/BENCHMARK.md) | 2 核 4G 真机实测 QPS：纯 HTTP、PostgreSQL、Redis、内置 KV、Edge 缓存、WAF 与 OTEL 性能账单 |
 | [实机测试报告](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | v0.2.0 和 v0.2.1 之前的 Docker + Podman 多节点实机测试：结果、发现的缺陷、已知限制 |
-| [AGENTS](AGENTS.md) | 修改本仓库代码前的规则 |
+| [AGENTS](AGENTS.md)、[CONTRIBUTING](CONTRIBUTING.md) | 仓库工程规则与贡献指南 |
+| [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | 第三方开源归属声明、内置字体协议（SIL OFL 1.1）及运行时镜像协议说明 |
 
 ## 目录
 
@@ -173,5 +174,16 @@ docs/                            架构、部署与运维文档
 - 多入口 DNS 不自带健康检查；移除失效入口 IP 需要 DNS 或外部负载均衡。只有一个可写控制面，备用面板地址不会自动复制 SQLite。
 - 有状态服务不能靠删节点自动恢复数据；排空、下线迁移、移除节点的效果不同，先检查数据迁移和恢复方案。
 - gVisor 不可用时回退 runc，节点页会提示；它不代表整台主机已实现硬件级隔离。
+- 在 `--buildkit-mode=auto` 下，若宿主机无法启动 rootless BuildKit（例如 Ubuntu 24.04 默认开启 `apparmor_restrict_unprivileged_userns=1`），Agent 会告警并回退至带更高构建能力的 standard 模式；多租户构建节点建议显式传 `--buildkit-mode=rootless`（fail-closed）。
+- 多节点 VaultS3 Raft 对象存储集群为实验性能力（上游 VaultS3 5.0.16 仍标为 beta，且 VaultS3 本身为 AGPL-3.0），详见 [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md)。
+- PostgreSQL 控制面存储（`--database-url`）为可选单控制面后端，不支持内置面板自升级和 SQLite 控制面灾备归档，详见 [docs/POSTGRES.md](docs/POSTGRES.md)。
 - Preview 回收不是备份，数据库备份只有在目标存储、计划和实际恢复均验证后才算可用。
 - 完整生产验收必须在目标服务器、真实 DNS/ACME、真实 GitHub App 和跨节点网络上进行；单元测试或 mock 面板不代替部署验证。
+
+## 安全
+
+如发现安全漏洞，请勿直接提交公开 Issue，请按 [SECURITY.md](SECURITY.md) 中的私密渠道报告。
+
+## 许可证
+
+Berth 主仓库采用 [Apache License 2.0](LICENSE) 开源许可（详见 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）；`sdk/` 下的客户端 SDK 采用 MIT 许可（详见各 SDK 目录下的 `LICENSE` 文件）。

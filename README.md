@@ -150,7 +150,8 @@ pnpm e2e:real
 | [UNINSTALL](docs/UNINSTALL.md) / [中文](docs/UNINSTALL.zh-CN.md) | Removing nodes and the control node, keep-data vs purge, verification |
 | [Performance & QPS benchmark](docs/BENCHMARK.md) / [中文](docs/BENCHMARK.zh-CN.md) | Real-host 2 vCPU / 4 GB QPS numbers across HTTP, Postgres, Redis, built-in KV, Edge Cache, WAF, and OTel |
 | [Real-host test report](docs/REAL-HOST-TEST-2026-11.md) / [中文](docs/REAL-HOST-TEST-2026-11.zh-CN.md) | Multi-node Docker + Podman tests on real hosts behind v0.2.0 and v0.2.1: results, defects found, known limits |
-| [AGENTS](AGENTS.md) | Rules for modifying this repository |
+| [AGENTS](AGENTS.md), [CONTRIBUTING](CONTRIBUTING.md) | Repository engineering rules and contributor guide |
+| [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES.md) | Upstream dependency notices, bundled fonts (SIL OFL 1.1), and runtime image licenses |
 
 ## Repository layout
 
@@ -173,5 +174,16 @@ docs/                            Architecture, deployment, and operations docume
 - Multiple ingress DNS records do not provide health checks. DNS or an external load balancer must remove failed ingress IPs. There is one writable control plane; alternate panel addresses do not replicate SQLite.
 - Removing a node does not recover stateful data. Draining, retirement migration, and removal have different effects; check data migration and recovery plans first.
 - If gVisor is unavailable, the runtime falls back to runc and the node page indicates this. gVisor does not imply hardware-level isolation for the entire host.
+- Under `--buildkit-mode=auto`, if rootless BuildKit cannot start (for example on Ubuntu 24.04 with `apparmor_restrict_unprivileged_userns=1`), the agent logs a warning and falls back to standard BuildKit with elevated build capabilities; pass `--buildkit-mode=rootless` on multi-tenant hosts to fail closed.
+- Multi-node VaultS3 Raft object-storage clusters are experimental (upstream VaultS3 5.0.16 marks clustering beta, and VaultS3 itself is AGPL-3.0); see [docs/PLATFORM-SERVICES.md](docs/PLATFORM-SERVICES.md).
+- PostgreSQL for control-plane state (`--database-url`) is an optional single-panel backend and does not provide built-in panel self-update or control-plane DR backups; see [docs/POSTGRES.md](docs/POSTGRES.md).
 - Preview reclamation is not a backup. Database backups are usable only after the destination, schedule, and an actual restore have been verified.
 - Complete production acceptance requires the target servers, real DNS/ACME, a real GitHub App, and cross-node networking. Unit tests and a mock panel do not replace deployment verification.
+
+## Security
+
+Please report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md) rather than opening a public issue.
+
+## License
+
+Berth is licensed under the [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Client SDKs under `sdk/` are licensed under the MIT License (see each SDK's `LICENSE` file).

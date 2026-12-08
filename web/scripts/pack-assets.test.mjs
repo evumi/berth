@@ -45,3 +45,9 @@ test('pack carries the generated docs files (Markdown twins, llms.txt, JSON data
     assert.ok((await readdir(join(root, 'packed'))).includes('llms.txt.gz'))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('public/fonts/OFL.txt stays in sync with src/fonts/OFL.txt for embedded font compliance', async () => {
+  const src = await readFile(new URL('../src/fonts/OFL.txt', import.meta.url), 'utf8')
+  const pub = await readFile(new URL('../public/fonts/OFL.txt', import.meta.url), 'utf8')
+  assert.equal(pub, src)
+})
