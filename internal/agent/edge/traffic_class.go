@@ -32,10 +32,10 @@ type trafficRequestHeaders struct {
 	xRequestedWith     string
 }
 
-const maxUAMatchBytes = 160
+const maxUAMatchBytes = 512
 
 // monitorUASubstrings matches uptime, synthetic monitoring, and health-probe user agents
-// (case-insensitive substring match against the first 160 bytes of User-Agent).
+// (case-insensitive substring match against the first 512 bytes of User-Agent).
 var monitorUASubstrings = []string{
 	"uptimerobot",
 	"pingdom",
@@ -81,7 +81,7 @@ var monitorUASubstrings = []string{
 }
 
 // botUASubstrings matches search crawlers, AI fetchers, link previewers, headless browsers,
-// and automated HTTP libraries (case-insensitive substring match against the first 160 bytes).
+// and automated HTTP libraries (case-insensitive substring match against the first 512 bytes).
 var botUASubstrings = []string{
 	"googlebot",
 	"google-inspectiontool",
@@ -120,8 +120,10 @@ var botUASubstrings = []string{
 	"slackbot",
 	"slack-imgproxy",
 	"redditbot",
-	"pinterest",
-	"tumblr",
+	"pinterestbot",
+	"pinterest/0.",
+	"tumblr/1.",
+	"tumblrpreview",
 	"vkshare",
 	"vkrobot",
 	"embedly",
@@ -129,7 +131,8 @@ var botUASubstrings = []string{
 	"outbrain",
 	"skypeuripreview",
 	"bitlybot",
-	"flipboard",
+	"flipboardproxy",
+	"flipboardrss",
 	"line-poker",
 	"kakaotalk-scrap",
 	"gptbot",
@@ -424,18 +427,17 @@ var probeExactOrPrefixes = []string{
 	"/pma",
 	"/myadmin",
 	"/adminer",
-	"/cgi-bin/",
 	"/cgi-bin",
 	"/actuator",
 	"/vendor/phpunit",
 	"/eval-stdin.php",
 	"/solr/admin",
-	"/boaform/",
+	"/boaform",
 	"/manager/html",
 	"/server-status",
 	"/server-info",
 	"/debug/vars",
-	"/autodiscover/",
+	"/autodiscover",
 }
 
 var probeTargets = []string{
@@ -488,7 +490,7 @@ func isProbePath(rawPath, lowerCleanPath string) bool {
 	return probeExtensions[ext]
 }
 
-// hasDotDotSegment matches only path segments equal to ".." or percent-encoded forms,
+// hasDotDotSegment matches path segments equal to ".." or percent-encoded traversal forms,
 // avoiding false positives on legitimate slugs like "/docs/v1..v2".
 func hasDotDotSegment(p string) bool {
 	if p == "" {
@@ -500,6 +502,16 @@ func hasDotDotSegment(p string) bool {
 	for _, seg := range strings.Split(strings.ToLower(p), "/") {
 		switch seg {
 		case "..", "%2e%2e", ".%2e", "%2e.":
+			return true
+		}
+		if strings.Contains(seg, "%2e%2e%2f") ||
+			strings.Contains(seg, "%2e%2e%5c") ||
+			strings.Contains(seg, "..%2f") ||
+			strings.Contains(seg, "..%5c") ||
+			strings.Contains(seg, "%2e.%2f") ||
+			strings.Contains(seg, ".%2e%2f") ||
+			strings.Contains(seg, "%252e%252e%252f") ||
+			strings.Contains(seg, "%252e%252e%255c") {
 			return true
 		}
 	}

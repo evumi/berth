@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -156,6 +157,23 @@ func TestEdgeTrafficAndRedirectsAPI(t *testing.T) {
 
 	// Viewer cannot delete; owner deletes cleanly.
 	viewer.must(403, "DELETE", redirPath+"/"+created.ID, nil, nil)
+
+	// Multi-hop redirect loop returns specific 422 error message (not generic "invalid request").
+	var errResp struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	w.owner.must(422, "POST", redirPath, map[string]any{
+		"source_path": "/pricing",
+		"target_url":  "/old-pricing",
+		"status_code": 301,
+	}, &errResp)
+	if !strings.Contains(errResp.Error.Message, "loop") {
+		t.Fatalf("expected specific loop message in 422 response, got %+v", errResp)
+	}
+
 	w.owner.must(204, "DELETE", redirPath+"/"+created.ID, nil, nil)
 
 	var listed struct {
@@ -164,5 +182,63 @@ func TestEdgeTrafficAndRedirectsAPI(t *testing.T) {
 	w.owner.must(200, "GET", redirPath, nil, &listed)
 	if len(listed.Redirects) != 0 {
 		t.Fatalf("expected 0 redirects after delete, got %+v", listed.Redirects)
+	}
+}
+
+func TestBuildEdgeTrafficReportDeterministicNonEvictingTopK(t *testing.T) {
+	from := time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC)
+	to := from.Add(30 * 24 * time.Hour)
+	byHour := map[int64]core.EdgeTrafficBucket{}
+
+	// Hour 0 has 50 one-off pages with 10 views each; hours 1..100 each give /pricing 5 views (total 500 = #1).
+	oneOffs := make([]core.EdgeTrafficCount, 0, core.EdgeTrafficMaxPages)
+	for i := 0; i < core.EdgeTrafficMaxPages; i++ {
+		oneOffs = append(oneOffs, core.EdgeTrafficCount{Key: fmt.Sprintf("/oneoff/%02d", i), Count: 10})
+	}
+	byHour[from.Unix()] = core.EdgeTrafficBucket{
+		Hour:     from,
+		Requests: int64(core.EdgeTrafficMaxPages * 10),
+		Pages:    int64(core.EdgeTrafficMaxPages * 10),
+		TopPages: oneOffs,
+	}
+	for i := 1; i <= 100; i++ {
+		h := from.Add(time.Duration(i) * time.Hour)
+		byHour[h.Unix()] = core.EdgeTrafficBucket{
+			Hour:     h,
+			Requests: 5,
+			Pages:    5,
+			TopPages: []core.EdgeTrafficCount{{Key: "/pricing", Count: 5}},
+		}
+	}
+
+	for run := 0; run < 20; run++ {
+		rep := buildEdgeTrafficReport("30d", from, to, 24*time.Hour, byHour, nil)
+		if len(rep.TopPages) != core.EdgeTrafficMaxPages {
+			t.Fatalf("run %d: expected %d top pages, got %d", run, core.EdgeTrafficMaxPages, len(rep.TopPages))
+		}
+		if rep.TopPages[0].Key != "/pricing" || rep.TopPages[0].Count != 500 {
+			t.Fatalf("run %d: expected /pricing (500) at #1, got %+v", run, rep.TopPages[0])
+		}
+		if rep.TopPagesOther != 10 {
+			t.Fatalf("run %d: expected 1 evicted one-off page (count 10) in other, got %d", run, rep.TopPagesOther)
+		}
+	}
+}
+
+func TestResolveEdgeTrafficWindowSubHourTimezone(t *testing.T) {
+	// 2026-12-08 18:15 UTC == 2026-12-08 23:45 IST (UTC+05:30, tz_offset=+330).
+	now := time.Date(2026, 12, 8, 18, 15, 0, 0, time.UTC)
+	curHour := now.Truncate(time.Hour)
+	from, to, bucketDur, ok := resolveEdgeTrafficWindow(now, "30d", 330)
+	if !ok || bucketDur != 24*time.Hour {
+		t.Fatalf("unexpected window result: ok=%v bucket=%v", ok, bucketDur)
+	}
+	if !curHour.Before(to) {
+		t.Fatalf("current hour %v must be strictly inside [from, to) = [%v, %v)", curHour, from, to)
+	}
+	ist := time.FixedZone("IST", 330*60)
+	lastBucketStart := to.Add(-24 * time.Hour).In(ist)
+	if lastBucketStart.Year() != 2026 || lastBucketStart.Month() != time.December || lastBucketStart.Day() != 8 {
+		t.Fatalf("expected final 30d bucket on local 2026-12-08 IST, got %v", lastBucketStart)
 	}
 }

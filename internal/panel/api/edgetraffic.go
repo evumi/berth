@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"sort"
@@ -78,7 +79,7 @@ func (s *server) serviceEdgeTraffic(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	report := buildEdgeTrafficReport(rng, from, to, bucketDur, tzOffsetMin, byHour, redirects)
+	report := buildEdgeTrafficReport(rng, from, to, bucketDur, byHour, redirects)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, report)
 }
@@ -106,23 +107,33 @@ func resolveEdgeTrafficWindow(now time.Time, rng string, tzOffsetMin int) (from,
 		end := curHour.Add(time.Hour)
 		return end.Add(-7 * 24 * time.Hour), end, 6 * time.Hour, true
 	case "30d":
-		// 30 daily buckets aligned to client local midnight.
+		// 30 daily buckets aligned to client local midnight. Ceiling to the next UTC hour
+		// keeps sub-hour timezones (e.g. UTC+05:30) from dropping the current hour or
+		// shifting every local day label one day earlier.
 		loc := time.FixedZone("client", tzOffsetMin*60)
 		localNow := now.In(loc)
 		localNextMidnight := time.Date(localNow.Year(), localNow.Month(), localNow.Day()+1, 0, 0, 0, 0, loc)
-		from = localNextMidnight.AddDate(0, 0, -30).UTC().Truncate(time.Hour)
-		to = localNextMidnight.UTC().Truncate(time.Hour)
+		to = ceilHourUTC(localNextMidnight)
+		from = to.Add(-30 * 24 * time.Hour)
 		return from, to, 24 * time.Hour, true
 	default:
 		return time.Time{}, time.Time{}, 0, false
 	}
 }
 
+func ceilHourUTC(t time.Time) time.Time {
+	u := t.UTC()
+	tr := u.Truncate(time.Hour)
+	if tr.Before(u) {
+		return tr.Add(time.Hour)
+	}
+	return tr
+}
+
 func buildEdgeTrafficReport(
 	rng string,
 	from, to time.Time,
 	bucketDur time.Duration,
-	tzOffsetMin int,
 	byHour map[int64]core.EdgeTrafficBucket,
 	redirects []core.EdgeRedirect,
 ) core.EdgeTrafficReport {
@@ -146,68 +157,104 @@ func buildEdgeTrafficReport(
 	bucketSec := int64(bucketDur.Seconds())
 
 	var summary core.EdgeTrafficSummary
-	var topPages, brokenRaw, topReferrers, statusCodes, topProbes []core.EdgeTrafficCount
+	pagesTotals := map[string]int64{}
+	brokenTotals := map[string]int64{}
+	refTotals := map[string]int64{}
+	codeTotals := map[string]int64{}
+	probeTotals := map[string]int64{}
+	assetTotals := map[string]core.EdgeTrafficAsset{}
 	var topPagesOther, brokenOther, topReferrersOther, statusCodesOther, topProbesOther int64
-	var topAssets []core.EdgeTrafficAsset
 	var topAssetsOtherReqs, topAssetsOtherBytes int64
-	var ingressNodes []string
+	ingressNodeSet := map[string]struct{}{}
 	dayHLL := map[string][]byte{}
+
+	addCounts := func(dst map[string]int64, src []core.EdgeTrafficCount) {
+		for _, it := range src {
+			if it.Key == "" || it.Count <= 0 {
+				continue
+			}
+			dst[it.Key] = core.SatAddInt64(dst[it.Key], it.Count)
+		}
+	}
 
 	for _, b := range byHour {
 		h := b.Hour.UTC()
 		if h.Before(from) || !h.Before(to) {
 			continue
 		}
-		summary.Requests += b.Requests
-		summary.Pages += b.Pages
-		summary.Errors += b.Errors
-		summary.Bytes += b.Bytes
-		summary.Status2xx += b.Status2xx
-		summary.Status3xx += b.Status3xx
-		summary.Status4xx += b.Status4xx
-		summary.Status5xx += b.Status5xx
-		summary.APIRequests += b.APIRequests
-		summary.BotRequests += b.BotRequests
-		summary.MonitorRequests += b.MonitorRequests
-		summary.PrefetchRequests += b.PrefetchRequests
-		summary.AssetRequests += b.AssetRequests
-		summary.AssetBytes += b.AssetBytes
-		summary.ProbeRequests += b.ProbeRequests
+		summary.Requests = core.SatAddInt64(summary.Requests, b.Requests)
+		summary.Pages = core.SatAddInt64(summary.Pages, b.Pages)
+		summary.Errors = core.SatAddInt64(summary.Errors, b.Errors)
+		summary.Bytes = core.SatAddInt64(summary.Bytes, b.Bytes)
+		summary.Status2xx = core.SatAddInt64(summary.Status2xx, b.Status2xx)
+		summary.Status3xx = core.SatAddInt64(summary.Status3xx, b.Status3xx)
+		summary.Status4xx = core.SatAddInt64(summary.Status4xx, b.Status4xx)
+		summary.Status5xx = core.SatAddInt64(summary.Status5xx, b.Status5xx)
+		summary.APIRequests = core.SatAddInt64(summary.APIRequests, b.APIRequests)
+		summary.BotRequests = core.SatAddInt64(summary.BotRequests, b.BotRequests)
+		summary.MonitorRequests = core.SatAddInt64(summary.MonitorRequests, b.MonitorRequests)
+		summary.PrefetchRequests = core.SatAddInt64(summary.PrefetchRequests, b.PrefetchRequests)
+		summary.AssetRequests = core.SatAddInt64(summary.AssetRequests, b.AssetRequests)
+		summary.AssetBytes = core.SatAddInt64(summary.AssetBytes, b.AssetBytes)
+		summary.ProbeRequests = core.SatAddInt64(summary.ProbeRequests, b.ProbeRequests)
 
 		if len(b.VisitorHLL) > 0 {
 			dayKey := h.Format("2006-01-02")
 			dayHLL[dayKey] = core.MergeHLL(dayHLL[dayKey], b.VisitorHLL)
 		}
-		topPages, topPagesOther = core.MergeEdgeTrafficCountsWithOther(topPages, b.TopPages, topPagesOther, b.TopPagesOther, core.EdgeTrafficMaxPages)
-		brokenRaw, brokenOther = core.MergeEdgeTrafficCountsWithOther(brokenRaw, b.BrokenLinks, brokenOther, b.BrokenLinksOther, core.EdgeTrafficMaxBroken)
-		topReferrers, topReferrersOther = core.MergeEdgeTrafficCountsWithOther(topReferrers, b.TopReferrers, topReferrersOther, b.TopReferrersOther, core.EdgeTrafficMaxReferrers)
-		statusCodes, statusCodesOther = core.MergeEdgeTrafficCountsWithOther(statusCodes, b.StatusCodes, statusCodesOther, b.StatusCodesOther, core.EdgeTrafficMaxCodes)
-		topProbes, topProbesOther = core.MergeEdgeTrafficCountsWithOther(topProbes, b.TopProbes, topProbesOther, b.TopProbesOther, core.EdgeTrafficMaxProbes)
-		topAssets, topAssetsOtherReqs, topAssetsOtherBytes = core.MergeEdgeTrafficAssetsWithOther(
-			topAssets, b.TopAssets,
-			topAssetsOtherReqs, topAssetsOtherBytes,
-			b.TopAssetsOtherRequests, b.TopAssetsOtherBytes,
-			core.EdgeTrafficMaxAssets,
-		)
-		ingressNodes = core.MergeIngressNodes(ingressNodes, b.IngressNodes, core.EdgeTrafficMaxNodes)
+		addCounts(pagesTotals, b.TopPages)
+		topPagesOther = core.SatAddInt64(topPagesOther, max(int64(0), b.TopPagesOther))
+		addCounts(brokenTotals, b.BrokenLinks)
+		brokenOther = core.SatAddInt64(brokenOther, max(int64(0), b.BrokenLinksOther))
+		addCounts(refTotals, b.TopReferrers)
+		topReferrersOther = core.SatAddInt64(topReferrersOther, max(int64(0), b.TopReferrersOther))
+		addCounts(codeTotals, b.StatusCodes)
+		statusCodesOther = core.SatAddInt64(statusCodesOther, max(int64(0), b.StatusCodesOther))
+		addCounts(probeTotals, b.TopProbes)
+		topProbesOther = core.SatAddInt64(topProbesOther, max(int64(0), b.TopProbesOther))
+		for _, a := range b.TopAssets {
+			if a.Path == "" || (a.Requests <= 0 && a.Bytes <= 0) {
+				continue
+			}
+			cur := assetTotals[a.Path]
+			cur.Path = a.Path
+			cur.Requests = core.SatAddInt64(cur.Requests, a.Requests)
+			cur.Bytes = core.SatAddInt64(cur.Bytes, a.Bytes)
+			assetTotals[a.Path] = cur
+		}
+		topAssetsOtherReqs = core.SatAddInt64(topAssetsOtherReqs, max(int64(0), b.TopAssetsOtherRequests))
+		topAssetsOtherBytes = core.SatAddInt64(topAssetsOtherBytes, max(int64(0), b.TopAssetsOtherBytes))
+		for _, id := range b.IngressNodes {
+			if id != "" {
+				ingressNodeSet[id] = struct{}{}
+			}
+		}
 
 		idx := int((h.Unix() - from.Unix()) / bucketSec)
 		if idx >= 0 && idx < len(series) {
 			pt := &series[idx]
-			pt.Requests += b.Requests
-			pt.Pages += b.Pages
-			pt.Errors += b.Errors
-			pt.Bytes += b.Bytes
-			pt.Status2xx += b.Status2xx
-			pt.Status3xx += b.Status3xx
-			pt.Status4xx += b.Status4xx
-			pt.Status5xx += b.Status5xx
+			pt.Requests = core.SatAddInt64(pt.Requests, b.Requests)
+			pt.Pages = core.SatAddInt64(pt.Pages, b.Pages)
+			pt.Errors = core.SatAddInt64(pt.Errors, b.Errors)
+			pt.Bytes = core.SatAddInt64(pt.Bytes, b.Bytes)
+			pt.Status2xx = core.SatAddInt64(pt.Status2xx, b.Status2xx)
+			pt.Status3xx = core.SatAddInt64(pt.Status3xx, b.Status3xx)
+			pt.Status4xx = core.SatAddInt64(pt.Status4xx, b.Status4xx)
+			pt.Status5xx = core.SatAddInt64(pt.Status5xx, b.Status5xx)
 		}
 	}
 
+	topPages, topPagesOther := core.TopEdgeTrafficCounts(pagesTotals, topPagesOther, core.EdgeTrafficMaxPages)
+	brokenRaw, brokenOther := core.TopEdgeTrafficCounts(brokenTotals, brokenOther, core.EdgeTrafficMaxBroken)
+	topReferrers, topReferrersOther := core.TopEdgeTrafficCounts(refTotals, topReferrersOther, core.EdgeTrafficMaxReferrers)
+	statusCodes, statusCodesOther := core.TopEdgeTrafficCounts(codeTotals, statusCodesOther, core.EdgeTrafficMaxCodes)
+	topProbes, topProbesOther := core.TopEdgeTrafficCounts(probeTotals, topProbesOther, core.EdgeTrafficMaxProbes)
+	topAssets, topAssetsOtherReqs, topAssetsOtherBytes := core.TopEdgeTrafficAssets(assetTotals, topAssetsOtherReqs, topAssetsOtherBytes, core.EdgeTrafficMaxAssets)
+	ingressNodeCount := min(len(ingressNodeSet), core.EdgeTrafficMaxNodes)
+
 	var visitors int64
 	for _, hll := range dayHLL {
-		visitors += core.EstimateHLL(hll)
+		visitors = core.SatAddInt64(visitors, core.EstimateHLL(hll))
 	}
 	summary.Visitors = visitors
 	if summary.Requests > 0 {
@@ -247,14 +294,13 @@ func buildEdgeTrafficReport(
 	if topProbes == nil {
 		topProbes = []core.EdgeTrafficCount{}
 	}
-	_ = tzOffsetMin
 
 	return core.EdgeTrafficReport{
 		Range:                  rng,
 		BucketSeconds:          int(bucketDur.Seconds()),
 		From:                   from,
 		To:                     to,
-		IngressNodes:           len(ingressNodes),
+		IngressNodes:           ingressNodeCount,
 		Summary:                summary,
 		Series:                 series,
 		TopPages:               topPages,
@@ -307,7 +353,7 @@ func (s *server) upsertServiceRedirect(w http.ResponseWriter, r *http.Request) {
 	}
 	src, dst, code, err := core.NormalizeEdgeRedirect(body.SourcePath, body.TargetURL, body.StatusCode)
 	if err != nil {
-		s.writeError(w, r, invalid("redirect", err.Error()))
+		s.writeError(w, r, invalid("redirect", cleanEdgeRedirectInvalidMsg(err)))
 		return
 	}
 	now := s.now().UTC()
@@ -322,6 +368,10 @@ func (s *server) upsertServiceRedirect(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:  now,
 	}
 	if err := os.UpsertEdgeRedirect(r.Context(), red); err != nil {
+		if errors.Is(err, core.ErrInvalid) {
+			s.writeError(w, r, invalid("redirect", cleanEdgeRedirectInvalidMsg(err)))
+			return
+		}
 		s.writeError(w, r, err)
 		return
 	}
@@ -357,4 +407,13 @@ func (s *server) deleteServiceRedirect(w http.ResponseWriter, r *http.Request) {
 		"redirect_id": redID,
 	})
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func cleanEdgeRedirectInvalidMsg(err error) string {
+	msg := strings.TrimSpace(err.Error())
+	msg = strings.TrimSuffix(msg, ": "+core.ErrInvalid.Error())
+	if msg == "" {
+		return "invalid redirect"
+	}
+	return msg
 }

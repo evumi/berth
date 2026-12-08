@@ -1257,6 +1257,10 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			hb.RouterHttpAtUnixNano = sample.at.UnixNano()
 			hb.TraefikStartedAt = sample.started
 		}
+		if ctx.Err() != nil {
+			a.edge.requeueTrafficDeltas(trafficDeltas)
+			return
+		}
 		select {
 		case s.out <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():

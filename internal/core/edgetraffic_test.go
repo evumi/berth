@@ -162,4 +162,34 @@ func TestCheckEdgeRedirectLoop(t *testing.T) {
 	if err := CheckEdgeRedirectLoop(existing, "/c", "https://example.com/a"); err != nil {
 		t.Fatalf("external target should not be flagged as local loop: %v", err)
 	}
+
+	// Forward-order chain insertion must not bypass EdgeRedirectMaxHops.
+	var chain []EdgeRedirect
+	for i := 1; i <= EdgeRedirectMaxHops; i++ {
+		src := fmt.Sprintf("/p%d", i)
+		dst := fmt.Sprintf("/p%d", i+1)
+		if err := CheckEdgeRedirectLoop(chain, src, dst); err != nil {
+			t.Fatalf("hop %d should be allowed, got %v", i, err)
+		}
+		chain = append(chain, EdgeRedirect{SourcePath: src, TargetURL: dst})
+	}
+	if err := CheckEdgeRedirectLoop(chain, fmt.Sprintf("/p%d", EdgeRedirectMaxHops+1), fmt.Sprintf("/p%d", EdgeRedirectMaxHops+2)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected max-hops error on hop %d, got %v", EdgeRedirectMaxHops+1, err)
+	}
+
+	// Standalone NormalizeEdgeRedirect rejects /\evil.com and self-redirects with query/fragment.
+	for _, bad := range []struct{ src, dst string }{
+		{"/a", `/\evil.com`},
+		{"/a", "/a?x=1"},
+		{"/a", "/a#top"},
+	} {
+		if _, _, _, err := NormalizeEdgeRedirect(bad.src, bad.dst, 301); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("NormalizeEdgeRedirect(%q, %q) = %v, want ErrInvalid", bad.src, bad.dst, err)
+		}
+	}
+
+	// SatAddInt64 prevents signed overflow wraparound.
+	if got := SatAddInt64(math.MaxInt64-5, 100); got != math.MaxInt64 {
+		t.Fatalf("SatAddInt64 overflow = %d, want MaxInt64", got)
+	}
 }

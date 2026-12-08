@@ -52,13 +52,24 @@ func (s *Server) serveRedirect(w http.ResponseWriter, r *http.Request, e *hostEn
 		return false
 	}
 	loc := buildRedirectLocation(rule.target, r.URL.RawQuery)
+	if e.cfg.GetProtected() {
+		privatize(w.Header())
+	}
 	w.Header().Set("Location", loc)
 	w.WriteHeader(rule.statusCode)
 	return true
 }
 
 func buildRedirectLocation(target, rawQuery string) string {
-	if rawQuery == "" || strings.Contains(target, "?") {
+	if rawQuery == "" {
+		return target
+	}
+	beforeHash := target
+	hash := strings.IndexByte(target, '#')
+	if hash >= 0 {
+		beforeHash = target[:hash]
+	}
+	if strings.Contains(beforeHash, "?") {
 		return target
 	}
 	cleanQuery, _, _ := cutParam(rawQuery, ShareParam)
@@ -66,8 +77,8 @@ func buildRedirectLocation(target, rawQuery string) string {
 	if cleanQuery == "" {
 		return target
 	}
-	if hash := strings.IndexByte(target, '#'); hash >= 0 {
-		return target[:hash] + "?" + cleanQuery + target[hash:]
+	if hash >= 0 {
+		return beforeHash + "?" + cleanQuery + target[hash:]
 	}
 	return target + "?" + cleanQuery
 }

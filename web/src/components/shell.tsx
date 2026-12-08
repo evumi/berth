@@ -882,14 +882,15 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
   const isDb = svc?.source.type === 'database'
+  const edgeAvailable = !isDb && Boolean(svc?.public) && svc?.kind !== 'grpc' && svc?.kind !== 'background'
   const caps = useQuery({ ...q.capabilities(org, svc?.project_id ?? ''), enabled: !!svc && !isDb && !!me.otel_plugin_enabled })
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, serviceQuery.data?.project_id ?? ''),
     queryFn: () => api.analyticsTracked(org, serviceQuery.data?.project_id ?? '').then((l) => l.items),
-    enabled: !!svc && !isDb,
+    enabled: !!svc && !isDb && !edgeAvailable,
   })
   const analyticsTracked = !!tracked.data?.some((s) => s.service_id === service)
-  const analyticsVisible = (!isDb && Boolean(svc?.public)) || analyticsTracked
+  const analyticsVisible = edgeAvailable || analyticsTracked
   const router = useRouter()
   const isWorker = svc?.source.type === 'worker'
   const otelActive = svc ? serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled) : false

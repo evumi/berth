@@ -2241,13 +2241,43 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   if (flag('edgetraffic', '') === 'error') return err(503, 'unavailable', 'edge traffic unavailable')
   const rng = (url.searchParams.get('range') || 'today') as 'today' | '24h' | '7d' | '30d'
   if (!['today', '24h', '7d', '30d'].includes(rng)) return err(422, 'invalid', 'invalid range')
+  let tzOffsetMin = 0
+  const rawTz = url.searchParams.get('tz_offset')
+  if (rawTz !== null && rawTz.trim() !== '') {
+    const parsed = Number(rawTz)
+    if (!Number.isInteger(parsed) || parsed < -720 || parsed > 840) {
+      return err(422, 'invalid', 'tz_offset must be an integer between -720 and 840 minutes')
+    }
+    tzOffsetMin = parsed
+  }
   const redirects = mockEdgeRedirects.get(svc.id) ?? []
   const now = new Date()
-  const curHour = new Date(Math.floor(now.getTime() / 3600_000) * 3600_000)
+  const curHourMs = Math.floor(now.getTime() / 3600_000) * 3600_000
   const bucketSeconds = rng === '30d' ? 86400 : rng === '7d' ? 21600 : 3600
-  const count = rng === 'today' ? Math.max(8, curHour.getHours() + 1) : rng === '24h' ? 24 : rng === '7d' ? 28 : 30
-  const to = new Date(curHour.getTime() + 3600_000)
-  const from = new Date(to.getTime() - count * bucketSeconds * 1000)
+  let fromMs: number
+  let toMs: number
+  if (rng === 'today') {
+    const localMs = now.getTime() + tzOffsetMin * 60_000
+    const localMidnightUtcMs = Math.floor(localMs / 86_400_000) * 86_400_000 - tzOffsetMin * 60_000
+    toMs = curHourMs + 3600_000
+    fromMs = Math.floor(localMidnightUtcMs / 3600_000) * 3600_000
+    if (toMs - fromMs > 24 * 3600_000) fromMs = toMs - 24 * 3600_000
+    if (fromMs >= toMs) fromMs = curHourMs
+  } else if (rng === '30d') {
+    const localMs = now.getTime() + tzOffsetMin * 60_000
+    const localNextMidnightUtcMs = (Math.floor(localMs / 86_400_000) + 1) * 86_400_000 - tzOffsetMin * 60_000
+    toMs = Math.ceil(localNextMidnightUtcMs / 3600_000) * 3600_000
+    fromMs = toMs - 30 * 86_400_000
+  } else if (rng === '7d') {
+    toMs = curHourMs + 3600_000
+    fromMs = toMs - 7 * 86_400_000
+  } else {
+    toMs = curHourMs + 3600_000
+    fromMs = toMs - 24 * 3600_000
+  }
+  const from = new Date(fromMs)
+  const to = new Date(toMs)
+  const count = Math.max(1, Math.round((toMs - fromMs) / (bucketSeconds * 1000)))
   const empty = flag('edgetraffic', '') === 'empty' || (url.searchParams.get('environment') && url.searchParams.get('environment') !== 'env_shop_prod')
   if (empty) {
     return json(200, {
@@ -2304,10 +2334,14 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
   const assetBytes = Math.round(totBytes * 0.76)
   const probeRequests = Math.round(184 * scale)
   const redBySrc = new Map(redirects.map((r) => [r.source_path, r]))
+  const brokenTotal = Math.max(3, tot4xx)
+  const b1 = Math.max(1, Math.round(brokenTotal * 0.5))
+  const b2 = Math.max(1, Math.round(brokenTotal * 0.31))
+  const b3 = Math.max(1, brokenTotal - b1 - b2)
   const brokenSeed = [
-    { path: '/old-pricing', count: Math.round(23 * scale) },
-    { path: '/docs/v1/install', count: Math.round(14 * scale) },
-    { path: '/blog/feed.xml.bak', count: Math.round(8 * scale) },
+    { path: '/old-pricing', count: b1 },
+    { path: '/docs/v1/install', count: b2 },
+    { path: '/blog/feed.xml.bak', count: b3 },
   ]
   const apiRequests = Math.round(totReq * 0.18)
   const botRequests = Math.round(totReq * 0.06)
@@ -2402,36 +2436,67 @@ on('GET', '/orgs/:org/services/:s/redirects', (m) => {
 on('POST', '/orgs/:org/services/:s/redirects', (m, body) => {
   const svcId = m[2] ?? ''
   if (!F.services.some((s) => s.id === svcId)) return err(404, 'not_found', 'service not found')
+  const normalizeRedirectPath = (raw: string) => {
+    const collapsed = raw.replace(/\/+/g, '/')
+    if (collapsed.length > 1) return collapsed.replace(/\/+$/, '') || '/'
+    return collapsed || '/'
+  }
   const rawSrc = String(body?.source_path ?? '').trim()
   const target = String(body?.target_url ?? '').trim()
-  const code = Number(body?.status_code ?? 301) || 301
-  if (!rawSrc.startsWith('/') || rawSrc.startsWith('/_berth/') || rawSrc.includes('?')) {
+  const rawCode = body?.status_code
+  const code = rawCode === undefined || rawCode === null || rawCode === 0 ? 301 : Number(rawCode)
+  if (!rawSrc || rawSrc.length > 512 || !rawSrc.startsWith('/') || /[?#\s]/.test(rawSrc)) {
     return err(422, 'invalid', 'source_path must be a clean path starting with /')
   }
-  if (!target || (!target.startsWith('/') && !target.startsWith('http://') && !target.startsWith('https://')) || target.startsWith('//')) {
+  const src = normalizeRedirectPath(rawSrc)
+  if (src === '/_berth' || src.startsWith('/_berth/')) {
+    return err(422, 'invalid', 'source_path cannot shadow internal /_berth/ routes')
+  }
+  if (
+    !target ||
+    target.length > 2048 ||
+    /\s/.test(target) ||
+    (!target.startsWith('/') && !target.startsWith('http://') && !target.startsWith('https://')) ||
+    target.startsWith('//') ||
+    target.startsWith('/\\')
+  ) {
     return err(422, 'invalid', 'target_url must be a valid relative path or http(s) URL')
   }
-  const src = rawSrc.length > 1 ? rawSrc.replace(/\/+$/, '') : rawSrc
+  if (![301, 302, 307, 308].includes(code)) {
+    return err(422, 'invalid', 'status_code must be 301, 302, 307 or 308')
+  }
   const list = [...(mockEdgeRedirects.get(svcId) ?? [])]
-  // Reject redirect cycles and chains longer than 10 hops (matches panel CheckEdgeRedirectLoop).
+  const idx = list.findIndex((r) => r.source_path === src)
+  if (idx < 0 && list.length >= 200) {
+    return err(422, 'invalid', 'a service may have at most 200 edge redirects')
+  }
+  // Reject redirect cycles and chains longer than 10 hops globally (matches panel CheckEdgeRedirectLoop).
   const bySrc = new Map<string, string>()
-  for (const r of list) bySrc.set(r.source_path, r.target_url)
+  for (const r of list) bySrc.set(normalizeRedirectPath(r.source_path), r.target_url)
   bySrc.set(src, target)
-  const seen = new Set<string>([src])
-  let cur = target
-  for (let hop = 0; hop < 11; hop++) {
-    if (!cur.startsWith('/')) break
-    const rawPath = cur.split(/[?#]/, 1)[0] ?? cur
-    const norm = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
-    if (seen.has(norm)) return err(422, 'invalid', 'redirect creates a loop')
-    if (hop >= 10) return err(422, 'invalid', 'redirect chain exceeds maximum depth')
-    seen.add(norm)
-    const next = bySrc.get(norm)
-    if (!next) break
-    cur = next
+  for (const start of bySrc.keys()) {
+    const seen = new Set<string>([start])
+    let cur = bySrc.get(start) ?? ''
+    let exceeded = true
+    for (let hop = 1; hop <= 10; hop++) {
+      if (!cur.startsWith('/') || cur.startsWith('//') || cur.startsWith('/\\')) {
+        exceeded = false
+        break
+      }
+      const rawPath = cur.split(/[?#]/, 1)[0] ?? cur
+      const norm = normalizeRedirectPath(rawPath)
+      if (seen.has(norm)) return err(422, 'invalid', `redirect creates a loop involving ${norm}`)
+      const next = bySrc.get(norm)
+      if (!next) {
+        exceeded = false
+        break
+      }
+      seen.add(norm)
+      cur = next
+    }
+    if (exceeded) return err(422, 'invalid', 'redirect chain exceeds maximum 10 hops')
   }
   const now = new Date().toISOString()
-  const idx = list.findIndex((r) => r.source_path === src)
   let saved
   if (idx >= 0) {
     saved = { ...list[idx]!, target_url: target, status_code: code, updated_at: now }

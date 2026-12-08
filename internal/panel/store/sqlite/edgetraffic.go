@@ -281,10 +281,12 @@ func (s *orgStore) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect)
 		}
 		var existingID string
 		var existingCreated int64
+		var existingCreatedBy string
 		for _, cur := range existingList {
 			if cur.SourcePath == src {
 				existingID = cur.ID
 				existingCreated = ts(cur.CreatedAt)
+				existingCreatedBy = cur.CreatedBy
 				break
 			}
 		}
@@ -325,6 +327,7 @@ func (s *orgStore) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect)
 		r.SourcePath = src
 		r.TargetURL = dst
 		r.StatusCode = code
+		r.CreatedBy = existingCreatedBy
 		r.CreatedAt = fromTS(existingCreated)
 		r.UpdatedAt = now
 		return nil

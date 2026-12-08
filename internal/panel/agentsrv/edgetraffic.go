@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -14,17 +16,22 @@ const (
 	maxPendingEdgeTrafficBuckets = 8192
 	maxEdgeTrafficPastSkew       = 48 * time.Hour
 	maxEdgeTrafficFutureSkew     = 2 * time.Hour
+	maxEdgeTrafficKeyLen         = 256
+	maxEdgeTrafficHostLen        = 128
+	maxEdgeTrafficCodeLen        = 16
 )
 
 type edgeTrafficAggKey struct {
+	nodeID   string
 	orgID    string
 	svcID    string
 	envID    string
 	hourUnix int64
 }
 
-// addEdgeTraffic folds privacy-preserving hourly edge traffic deltas from one ingress node's
-// heartbeat into the in-memory accumulator, flushed to durable storage every metrics tick.
+// addEdgeTraffic folds privacy-preserving hourly edge traffic deltas from one node's
+// heartbeat into the in-memory accumulator, isolated by reporting node so non-ingress nodes
+// cannot pollute ingress traffic before flushEdgeTraffic verifies node ingress roles.
 func (m *metricsAgg) addEdgeTraffic(nodeID string, received time.Time, es *agentpb.EdgeStatus) {
 	if es == nil || len(es.GetTrafficDeltas()) == 0 {
 		return
@@ -47,6 +54,7 @@ func (m *metricsAgg) addEdgeTraffic(nodeID string, received time.Time, es *agent
 			continue
 		}
 		k := edgeTrafficAggKey{
+			nodeID:   nodeID,
 			orgID:    d.GetOrgId(),
 			svcID:    d.GetServiceId(),
 			envID:    d.GetEnvironmentId(),
@@ -78,6 +86,12 @@ func protoTrafficToCore(nodeID string, d *agentpb.EdgeTrafficDelta) core.EdgeTra
 	if nodeID != "" {
 		nodes = []string{nodeID}
 	}
+	topPages, extraPages := protoCountsToCore(d.GetTopPages(), core.EdgeTrafficMaxPages, maxEdgeTrafficKeyLen)
+	brokenLinks, extraBroken := protoCountsToCore(d.GetBrokenLinks(), core.EdgeTrafficMaxBroken, maxEdgeTrafficKeyLen)
+	topRefs, extraRefs := protoCountsToCore(d.GetTopReferrers(), core.EdgeTrafficMaxReferrers, maxEdgeTrafficHostLen)
+	statusCodes, extraCodes := protoCountsToCore(d.GetStatusCodes(), core.EdgeTrafficMaxCodes, maxEdgeTrafficCodeLen)
+	topProbes, extraProbes := protoCountsToCore(d.GetTopProbes(), core.EdgeTrafficMaxProbes, maxEdgeTrafficKeyLen)
+	topAssets, extraAssetReqs, extraAssetBytes := protoAssetsToCore(d.GetTopAssets(), core.EdgeTrafficMaxAssets, maxEdgeTrafficKeyLen)
 	return core.EdgeTrafficBucket{
 		OrgID:                  d.GetOrgId(),
 		ServiceID:              d.GetServiceId(),
@@ -99,19 +113,19 @@ func protoTrafficToCore(nodeID string, d *agentpb.EdgeTrafficDelta) core.EdgeTra
 		AssetBytes:             clampUint64(d.GetAssetBytes()),
 		ProbeRequests:          clampUint64(d.GetProbeRequests()),
 		VisitorHLL:             hll,
-		TopPages:               protoCountsToCore(d.GetTopPages(), core.EdgeTrafficMaxPages),
-		TopPagesOther:          clampUint64(d.GetTopPagesOther()),
-		BrokenLinks:            protoCountsToCore(d.GetBrokenLinks(), core.EdgeTrafficMaxBroken),
-		BrokenLinksOther:       clampUint64(d.GetBrokenLinksOther()),
-		TopReferrers:           protoCountsToCore(d.GetTopReferrers(), core.EdgeTrafficMaxReferrers),
-		TopReferrersOther:      clampUint64(d.GetTopReferrersOther()),
-		StatusCodes:            protoCountsToCore(d.GetStatusCodes(), core.EdgeTrafficMaxCodes),
-		StatusCodesOther:       clampUint64(d.GetStatusCodesOther()),
-		TopProbes:              protoCountsToCore(d.GetTopProbes(), core.EdgeTrafficMaxProbes),
-		TopProbesOther:         clampUint64(d.GetTopProbesOther()),
-		TopAssets:              protoAssetsToCore(d.GetTopAssets(), core.EdgeTrafficMaxAssets),
-		TopAssetsOtherRequests: clampUint64(d.GetTopAssetsOtherRequests()),
-		TopAssetsOtherBytes:    clampUint64(d.GetTopAssetsOtherBytes()),
+		TopPages:               topPages,
+		TopPagesOther:          core.SatAddInt64(clampUint64(d.GetTopPagesOther()), extraPages),
+		BrokenLinks:            brokenLinks,
+		BrokenLinksOther:       core.SatAddInt64(clampUint64(d.GetBrokenLinksOther()), extraBroken),
+		TopReferrers:           topRefs,
+		TopReferrersOther:      core.SatAddInt64(clampUint64(d.GetTopReferrersOther()), extraRefs),
+		StatusCodes:            statusCodes,
+		StatusCodesOther:       core.SatAddInt64(clampUint64(d.GetStatusCodesOther()), extraCodes),
+		TopProbes:              topProbes,
+		TopProbesOther:         core.SatAddInt64(clampUint64(d.GetTopProbesOther()), extraProbes),
+		TopAssets:              topAssets,
+		TopAssetsOtherRequests: core.SatAddInt64(clampUint64(d.GetTopAssetsOtherRequests()), extraAssetReqs),
+		TopAssetsOtherBytes:    core.SatAddInt64(clampUint64(d.GetTopAssetsOtherBytes()), extraAssetBytes),
 		IngressNodes:           nodes,
 	}
 }
@@ -124,41 +138,84 @@ func clampUint64(v uint64) int64 {
 	return int64(v)
 }
 
-func protoCountsToCore(in []*agentpb.EdgeTrafficCount, limit int) []core.EdgeTrafficCount {
-	if len(in) == 0 {
-		return nil
+func sanitizeProtoKey(s string, maxBytes int) string {
+	if s == "" {
+		return ""
 	}
-	n := min(len(in), limit)
-	out := make([]core.EdgeTrafficCount, 0, n)
-	for _, it := range in[:n] {
-		if it == nil || it.GetKey() == "" || it.GetCount() == 0 {
-			continue
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	if maxBytes > 0 && len(s) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
 		}
-		out = append(out, core.EdgeTrafficCount{Key: it.GetKey(), Count: clampUint64(it.GetCount())})
+		s = s[:cut]
 	}
-	return out
+	return s
 }
 
-func protoAssetsToCore(in []*agentpb.EdgeTrafficAsset, limit int) []core.EdgeTrafficAsset {
+func protoCountsToCore(in []*agentpb.EdgeTrafficCount, limit, maxKeyLen int) ([]core.EdgeTrafficCount, int64) {
 	if len(in) == 0 {
-		return nil
+		return nil, 0
 	}
-	n := min(len(in), limit)
-	out := make([]core.EdgeTrafficAsset, 0, n)
-	for _, it := range in[:n] {
-		if it == nil || it.GetPath() == "" || (it.GetRequests() == 0 && it.GetBytes() == 0) {
+	totals := make(map[string]int64, min(len(in), limit))
+	for _, it := range in {
+		if it == nil || it.GetCount() == 0 {
 			continue
 		}
-		out = append(out, core.EdgeTrafficAsset{
-			Path:     it.GetPath(),
-			Requests: clampUint64(it.GetRequests()),
-			Bytes:    clampUint64(it.GetBytes()),
-		})
+		k := sanitizeProtoKey(it.GetKey(), maxKeyLen)
+		if k == "" {
+			continue
+		}
+		totals[k] = core.SatAddInt64(totals[k], clampUint64(it.GetCount()))
 	}
-	return out
+	return core.TopEdgeTrafficCounts(totals, 0, limit)
 }
 
-// flushEdgeTraffic persists all accumulated edge traffic deltas atomically per org.
+func protoAssetsToCore(in []*agentpb.EdgeTrafficAsset, limit, maxKeyLen int) ([]core.EdgeTrafficAsset, int64, int64) {
+	if len(in) == 0 {
+		return nil, 0, 0
+	}
+	totals := make(map[string]core.EdgeTrafficAsset, min(len(in), limit))
+	for _, it := range in {
+		if it == nil || (it.GetRequests() == 0 && it.GetBytes() == 0) {
+			continue
+		}
+		p := sanitizeProtoKey(it.GetPath(), maxKeyLen)
+		if p == "" {
+			continue
+		}
+		cur := totals[p]
+		cur.Path = p
+		cur.Requests = core.SatAddInt64(cur.Requests, clampUint64(it.GetRequests()))
+		cur.Bytes = core.SatAddInt64(cur.Bytes, clampUint64(it.GetBytes()))
+		totals[p] = cur
+	}
+	return core.TopEdgeTrafficAssets(totals, 0, 0, limit)
+}
+
+func (m *metricsAgg) restoreEdgeTraffic(items map[edgeTrafficAggKey]core.EdgeTrafficBucket) {
+	if len(items) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.edgeTraffic == nil {
+		m.edgeTraffic = map[edgeTrafficAggKey]core.EdgeTrafficBucket{}
+	}
+	for k, b := range items {
+		if cur, ok := m.edgeTraffic[k]; ok {
+			m.edgeTraffic[k] = core.MergeEdgeTrafficBucket(cur, b)
+		} else if len(m.edgeTraffic) < maxPendingEdgeTrafficBuckets {
+			m.edgeTraffic[k] = b
+		}
+	}
+}
+
+// flushEdgeTraffic persists all accumulated ingress edge traffic deltas atomically per
+// (org, service, environment), mirroring flushHTTP so one deleted preview environment or
+// service never rolls back another service's traffic in the same organization.
 func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 	m.mu.Lock()
 	if len(m.edgeTraffic) == 0 {
@@ -169,58 +226,99 @@ func (m *metricsAgg) flushEdgeTraffic(ctx context.Context) error {
 	m.edgeTraffic = map[edgeTrafficAggKey]core.EdgeTrafficBucket{}
 	m.mu.Unlock()
 
-	byOrg := map[string][]core.EdgeTrafficBucket{}
-	for _, b := range pending {
-		byOrg[b.OrgID] = append(byOrg[b.OrgID], b)
+	nodes, err := m.st.System().ListNodes(ctx)
+	if err != nil {
+		m.restoreEdgeTraffic(pending)
+		return err
 	}
+	ingress := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		ingress[n.ID] = n.Ingress
+	}
+
+	type target struct{ org, svc, env string }
+	byTarget := map[target]map[int64]core.EdgeTrafficBucket{}
+	keysByTarget := map[target]map[edgeTrafficAggKey]core.EdgeTrafficBucket{}
+	for k, b := range pending {
+		if !ingress[k.nodeID] {
+			continue
+		}
+		t := target{org: b.OrgID, svc: b.ServiceID, env: b.EnvironmentID}
+		if byTarget[t] == nil {
+			byTarget[t] = map[int64]core.EdgeTrafficBucket{}
+			keysByTarget[t] = map[edgeTrafficAggKey]core.EdgeTrafficBucket{}
+		}
+		if cur, ok := byTarget[t][k.hourUnix]; ok {
+			byTarget[t][k.hourUnix] = core.MergeEdgeTrafficBucket(cur, b)
+		} else {
+			byTarget[t][k.hourUnix] = b
+		}
+		keysByTarget[t][k] = b
+	}
+
 	var errs []error
-	for orgID, buckets := range byOrg {
-		if err := m.st.Org(orgID).MergeEdgeTraffic(ctx, buckets); err != nil && !errors.Is(err, core.ErrNotFound) {
+	for t, byHour := range byTarget {
+		buckets := make([]core.EdgeTrafficBucket, 0, len(byHour))
+		for _, b := range byHour {
+			buckets = append(buckets, b)
+		}
+		sort.Slice(buckets, func(i, j int) bool { return buckets[i].Hour.Before(buckets[j].Hour) })
+		if err := m.st.Org(t.org).MergeEdgeTraffic(ctx, buckets); err != nil && !errors.Is(err, core.ErrNotFound) {
 			errs = append(errs, err)
-			// Restore failed org's buckets so transient store errors do not drop traffic.
-			m.mu.Lock()
-			if m.edgeTraffic == nil {
-				m.edgeTraffic = map[edgeTrafficAggKey]core.EdgeTrafficBucket{}
-			}
-			for _, b := range buckets {
-				k := edgeTrafficAggKey{orgID: b.OrgID, svcID: b.ServiceID, envID: b.EnvironmentID, hourUnix: b.Hour.UTC().Unix()}
-				if cur, ok := m.edgeTraffic[k]; ok {
-					m.edgeTraffic[k] = core.MergeEdgeTrafficBucket(cur, b)
-				} else if len(m.edgeTraffic) < maxPendingEdgeTrafficBuckets {
-					m.edgeTraffic[k] = b
-				}
-			}
-			m.mu.Unlock()
+			m.restoreEdgeTraffic(keysByTarget[t])
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// PendingEdgeTraffic returns a copy of any unflushed hourly traffic buckets for a service
-// in [from, to) so live API queries reflect traffic from the most recent heartbeat.
+// PendingEdgeTraffic returns a merged copy of any unflushed hourly traffic buckets from
+// verified ingress nodes for a service in [from, to) so live API queries reflect the latest heartbeat.
 func (r *Registry) PendingEdgeTraffic(orgID, serviceID, environmentID string, from, to time.Time) []core.EdgeTrafficBucket {
 	if r == nil || r.metrics == nil {
 		return nil
+	}
+	var ingress map[string]bool
+	if r.metrics.st != nil {
+		if nodes, err := r.metrics.st.System().ListNodes(context.Background()); err == nil {
+			ingress = make(map[string]bool, len(nodes))
+			for _, n := range nodes {
+				ingress[n.ID] = n.Ingress
+			}
+		}
 	}
 	fromU := from.UTC().Unix()
 	toU := to.UTC().Unix()
 	m := r.metrics
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []core.EdgeTrafficBucket
+	byHour := map[int64]core.EdgeTrafficBucket{}
 	for k, b := range m.edgeTraffic {
-		if k.orgID == orgID && k.svcID == serviceID && k.envID == environmentID && k.hourUnix >= fromU && k.hourUnix < toU {
-			cp := b
-			cp.VisitorHLL = append([]byte(nil), b.VisitorHLL...)
-			cp.TopPages = append([]core.EdgeTrafficCount(nil), b.TopPages...)
-			cp.BrokenLinks = append([]core.EdgeTrafficCount(nil), b.BrokenLinks...)
-			cp.TopReferrers = append([]core.EdgeTrafficCount(nil), b.TopReferrers...)
-			cp.StatusCodes = append([]core.EdgeTrafficCount(nil), b.StatusCodes...)
-			cp.TopProbes = append([]core.EdgeTrafficCount(nil), b.TopProbes...)
-			cp.TopAssets = append([]core.EdgeTrafficAsset(nil), b.TopAssets...)
-			cp.IngressNodes = append([]string(nil), b.IngressNodes...)
-			out = append(out, cp)
+		if ingress != nil && !ingress[k.nodeID] {
+			continue
 		}
+		if k.orgID == orgID && k.svcID == serviceID && k.envID == environmentID && k.hourUnix >= fromU && k.hourUnix < toU {
+			if cur, ok := byHour[k.hourUnix]; ok {
+				byHour[k.hourUnix] = core.MergeEdgeTrafficBucket(cur, b)
+			} else {
+				cp := b
+				cp.VisitorHLL = append([]byte(nil), b.VisitorHLL...)
+				cp.TopPages = append([]core.EdgeTrafficCount(nil), b.TopPages...)
+				cp.BrokenLinks = append([]core.EdgeTrafficCount(nil), b.BrokenLinks...)
+				cp.TopReferrers = append([]core.EdgeTrafficCount(nil), b.TopReferrers...)
+				cp.StatusCodes = append([]core.EdgeTrafficCount(nil), b.StatusCodes...)
+				cp.TopProbes = append([]core.EdgeTrafficCount(nil), b.TopProbes...)
+				cp.TopAssets = append([]core.EdgeTrafficAsset(nil), b.TopAssets...)
+				cp.IngressNodes = append([]string(nil), b.IngressNodes...)
+				byHour[k.hourUnix] = cp
+			}
+		}
+	}
+	m.mu.Unlock()
+	if len(byHour) == 0 {
+		return nil
+	}
+	out := make([]core.EdgeTrafficBucket, 0, len(byHour))
+	for _, b := range byHour {
+		out = append(out, b)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Hour.Before(out[j].Hour) })
 	return out

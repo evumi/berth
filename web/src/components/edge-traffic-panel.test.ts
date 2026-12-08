@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { buildSmoothSparklinePaths, formatTrafficBytes, formatTrafficCount } from './edge-traffic-panel'
+import {
+  buildSmoothSparklinePaths,
+  formatRangeSpan,
+  formatShare,
+  formatTickLabel,
+  formatTrafficBytes,
+  formatTrafficCount,
+  isSingleUTCDay,
+  selectAxisTickIndices,
+} from './edge-traffic-panel'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -32,6 +41,40 @@ describe('edge traffic helpers', () => {
     expect(multi.line).toContain('C')
     expect(multi.area).toContain('Z')
     expect(multi.max).toBe(100)
+
+    const pair = buildSmoothSparklinePaths([10, 20])
+    expect(pair.line).toContain('L')
+    expect(pair.max).toBe(20)
+
+    const zeros = buildSmoothSparklinePaths([0, 0, 0])
+    expect(zeros.line).toContain('M0.00,')
+    expect(zeros.max).toBe(0)
+  })
+
+  it('formats shares, half-open 30d spans, fractional-minute ticks, and UTC day spans cleanly', () => {
+    expect(formatShare(0, 100)).toBe('0%')
+    expect(formatShare(1, 5000)).toBe('<0.1%')
+    expect(formatShare(5, 100)).toBe('5%')
+    expect(formatShare(55, 100)).toBe('55%')
+
+    // 30d half-open [local Nov 9 00:00, local Dec 9 00:00) formats inclusive end as Dec 8, not Dec 9.
+    const localFrom = new Date(2026, 10, 9, 0, 0, 0).toISOString()
+    const localTo = new Date(2026, 11, 9, 0, 0, 0).toISOString()
+    const span = formatRangeSpan(localFrom, localTo, '30d', 'en')
+    expect(span).not.toContain('12/9')
+    expect(span).toContain('12/8')
+
+    // Hourly ticks preserve non-zero minutes (e.g. :30 / :45 timezones).
+    const tick = formatTickLabel('2026-12-08T10:30:00', 'today')
+    expect(tick).toBe('10:30')
+
+    expect(isSingleUTCDay('2026-12-08T00:00:00Z', '2026-12-09T00:00:00Z')).toBe(true)
+    expect(isSingleUTCDay('2026-12-07T16:00:00Z', '2026-12-08T10:00:00Z')).toBe(false)
+
+    expect(selectAxisTickIndices(0)).toEqual([])
+    expect(selectAxisTickIndices(1)).toEqual([0])
+    expect(selectAxisTickIndices(24, 8)[0]).toBe(0)
+    expect(selectAxisTickIndices(24, 8).at(-1)).toBe(23)
   })
 })
 
@@ -75,5 +118,30 @@ describe('edge traffic mock API', () => {
       headers: hdrs,
     })
     expect(delRes.status).toBe(204)
+
+    // Invalid tz_offset and unsafe/looping redirects return 422.
+    const badTz = await mockFetch('/api/v1/orgs/org_harbor/services/svc_web/edge-traffic?range=today&tz_offset=9999', {})
+    expect(badTz.status).toBe(422)
+
+    const badBerth = await mockFetch('/api/v1/orgs/org_harbor/services/svc_web/redirects', {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ source_path: '/_berth', target_url: '/home', status_code: 301 }),
+    })
+    expect(badBerth.status).toBe(422)
+
+    const badBackslash = await mockFetch('/api/v1/orgs/org_harbor/services/svc_web/redirects', {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ source_path: '/x', target_url: '/\\evil.com', status_code: 301 }),
+    })
+    expect(badBackslash.status).toBe(422)
+
+    const selfLoop = await mockFetch('/api/v1/orgs/org_harbor/services/svc_web/redirects', {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ source_path: '/loop', target_url: '/loop?x=1', status_code: 301 }),
+    })
+    expect(selfLoop.status).toBe(422)
   })
 })

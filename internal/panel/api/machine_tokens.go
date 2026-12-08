@@ -627,3 +627,43 @@ func (o projectOrg) DeleteServiceDependency(ctx context.Context, projectID, sour
 	}
 	return o.OrgStore.DeleteServiceDependency(ctx, projectID, sourceServiceID, targetServiceID)
 }
+
+func (o projectOrg) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTrafficBucket) error {
+	for _, b := range buckets {
+		if _, err := o.Service(ctx, b.ServiceID); err != nil {
+			return err
+		}
+	}
+	return o.OrgStore.MergeEdgeTraffic(ctx, buckets)
+}
+
+func (o projectOrg) EdgeTraffic(ctx context.Context, serviceID, envID string, from, to time.Time) ([]core.EdgeTrafficBucket, error) {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.EdgeTraffic(ctx, serviceID, envID, from, to)
+}
+
+func (o projectOrg) EdgeRedirects(ctx context.Context, serviceID string) ([]core.EdgeRedirect, error) {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.EdgeRedirects(ctx, serviceID)
+}
+
+func (o projectOrg) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect) error {
+	if r == nil {
+		return core.ErrInvalid
+	}
+	if _, err := o.Service(ctx, r.ServiceID); err != nil {
+		return err
+	}
+	return o.OrgStore.UpsertEdgeRedirect(ctx, r)
+}
+
+func (o projectOrg) DeleteEdgeRedirect(ctx context.Context, serviceID, id string) error {
+	if _, err := o.Service(ctx, serviceID); err != nil {
+		return err
+	}
+	return o.OrgStore.DeleteEdgeRedirect(ctx, serviceID, id)
+}

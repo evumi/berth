@@ -17,6 +17,15 @@ import (
 func TestEdgeTrafficMultiNodeIngestFlushAndPending(t *testing.T) {
 	ctx := context.Background()
 	st, envID := httpFixture(t, "svc_1")
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Ingress: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "nod_2", Ingress: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.System().UpsertNode(ctx, &core.Node{ID: "nod_worker", Ingress: false}); err != nil {
+		t.Fatal(err)
+	}
 
 	now := time.Date(2026, 12, 8, 11, 30, 0, 0, time.UTC)
 	hour := now.Truncate(time.Hour)
@@ -59,6 +68,13 @@ func TestEdgeTrafficMultiNodeIngestFlushAndPending(t *testing.T) {
 			BrokenLinks: []*agentpb.EdgeTrafficCount{{Key: "/old", Count: 2}},
 		}},
 	})
+	// Non-ingress worker node traffic must be ignored in both PendingEdgeTraffic and flushEdgeTraffic.
+	reg.metrics.addEdgeTraffic("nod_worker", now, &agentpb.EdgeStatus{
+		TrafficDeltas: []*agentpb.EdgeTrafficDelta{{
+			OrgId: "org", ServiceId: "svc_1", EnvironmentId: envID, HourUnix: hour.Unix(),
+			Requests: 9999, Pages: 9999,
+		}},
+	})
 
 	// Before flush, PendingEdgeTraffic exposes merged in-memory snapshot.
 	pending := reg.PendingEdgeTraffic("org", "svc_1", envID, hour, hour.Add(time.Hour))
@@ -86,5 +102,48 @@ func TestEdgeTrafficMultiNodeIngestFlushAndPending(t *testing.T) {
 	}
 	if est := core.EstimateHLL(b.VisitorHLL); est < 52 || est > 68 {
 		t.Fatalf("expected ~60 deduplicated visitors across 2 nodes, got %d", est)
+	}
+}
+
+func TestEdgeTrafficFlushIsolatedPerServiceAndOverflowConserved(t *testing.T) {
+	ctx := context.Background()
+	st, envID := httpFixture(t, "svc_live")
+	now := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
+	hour := now.Truncate(time.Hour)
+	m := newMetricsAgg(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// Excess TopPages beyond EdgeTrafficMaxPages must fold into TopPagesOther rather than disappearing.
+	manyPages := make([]*agentpb.EdgeTrafficCount, 0, core.EdgeTrafficMaxPages+10)
+	for i := 0; i < core.EdgeTrafficMaxPages+10; i++ {
+		manyPages = append(manyPages, &agentpb.EdgeTrafficCount{Key: fmt.Sprintf("/p/%03d", i), Count: 2})
+	}
+	m.addEdgeTraffic("ingress", now, &agentpb.EdgeStatus{
+		TrafficDeltas: []*agentpb.EdgeTrafficDelta{
+			{
+				OrgId: "org", ServiceId: "svc_deleted", EnvironmentId: envID, HourUnix: hour.Unix(),
+				Requests: 50, Pages: 20,
+			},
+			{
+				OrgId: "org", ServiceId: "svc_live", EnvironmentId: envID, HourUnix: hour.Unix(),
+				Requests: 120, Pages: uint64(len(manyPages) * 2), TopPages: manyPages,
+			},
+		},
+	})
+	if err := m.flushEdgeTraffic(ctx); err != nil {
+		t.Fatalf("flushEdgeTraffic returned unexpected error: %v", err)
+	}
+	stored, err := st.Org("org").EdgeTraffic(ctx, "svc_live", envID, hour, hour.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 1 || stored[0].Requests != 120 {
+		t.Fatalf("deleted sibling service dropped live service traffic: %+v", stored)
+	}
+	var sum int64
+	for _, p := range stored[0].TopPages {
+		sum += p.Count
+	}
+	if sum+stored[0].TopPagesOther != int64(len(manyPages)*2) {
+		t.Fatalf("overflow not conserved: sum=%d other=%d want=%d", sum, stored[0].TopPagesOther, len(manyPages)*2)
 	}
 }

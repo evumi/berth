@@ -13,6 +13,7 @@ import (
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestEdgeTrafficClassificationAndAcceptanceCriteria(t *testing.T) {
@@ -388,5 +389,162 @@ func TestEdgeRedirectsQueryPassthroughAndTokenStripping(t *testing.T) {
 	deltas := srv.DrainTrafficDeltas()
 	if len(deltas) != 1 || deltas[0].GetStatus_3Xx() != 3 || deltas[0].GetPages() != 0 || len(deltas[0].GetBrokenLinks()) != 0 {
 		t.Fatalf("expected 3 3xx, 0 pages, 0 broken links; got %+v", deltas)
+	}
+}
+
+func TestEdgeTrafficInvalidUTF8ProtoMarshalSafe(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	col := newEdgeTrafficCollector(func() time.Time { return now })
+
+	// Simulate raw non-UTF-8 octets decoded by net/http from %c0%af / %ff%fe and control chars.
+	badProbePath := sanitizeTrafficPath("/\xc0\xaf..\xc0\xafetc/passwd")
+	badBrokenPath := sanitizeTrafficPath("/\xff\xfe\x00broken")
+	badPagePath := sanitizeTrafficPath("/hello/\xff/world")
+	badAssetPath := sanitizeTrafficPath("/assets/\xff.js")
+	badReferer := "https://bad\xffhost.example/page"
+	hdrs := trafficRequestHeaders{
+		userAgent:    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Safari/605.1.15",
+		accept:       "text/html",
+		secFetchDest: "document",
+	}
+
+	col.record("org_1", "svc_1", "env_1", "app.example.com", http.MethodGet, "/%c0%af..%c0%afetc/passwd", badProbePath, "", "203.0.113.1", "text/plain", hdrs, http.StatusNotFound, 10)
+	col.record("org_1", "svc_1", "env_1", "app.example.com", http.MethodGet, "/%ff%fe", badBrokenPath, "", "203.0.113.1", "text/html", hdrs, http.StatusNotFound, 10)
+	col.record("org_1", "svc_1", "env_1", "app.example.com", http.MethodGet, "/hello/%ff/world", badPagePath, badReferer, "203.0.113.1", "text/html", hdrs, http.StatusOK, 100)
+	col.record("org_1", "svc_1", "env_1", "app.example.com", http.MethodGet, "/assets/%ff.js", badAssetPath, "", "203.0.113.1", "application/javascript", trafficRequestHeaders{userAgent: hdrs.userAgent, secFetchDest: "script"}, http.StatusOK, 200)
+
+	deltas := col.drain()
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 delta, got %d", len(deltas))
+	}
+	hb := &agentpb.Heartbeat{
+		Edge: &agentpb.EdgeStatus{TrafficDeltas: deltas},
+	}
+	if _, err := proto.Marshal(hb); err != nil {
+		t.Fatalf("proto.Marshal failed on sanitized invalid UTF-8 traffic: %v", err)
+	}
+	// Invalid UTF-8 Referer host must fall back to "(direct)".
+	if len(deltas[0].GetTopReferrers()) != 1 || deltas[0].GetTopReferrers()[0].GetKey() != "(direct)" {
+		t.Fatalf("expected invalid UTF-8 referer to fall back to (direct), got %+v", deltas[0].GetTopReferrers())
+	}
+}
+
+func TestEdgeTrafficUAGooglebotSmartphoneInAppWebViewsAndProbes(t *testing.T) {
+	// Smartphone Googlebot places "Googlebot" past byte 152 (would be truncated at 160 bytes).
+	googlebotMobile := "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.69 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+	if cls := classifyTrafficRequest("/", http.MethodGet, "text/html", trafficRequestHeaders{userAgent: googlebotMobile, accept: "text/html"}); cls != classBot {
+		t.Fatalf("Smartphone Googlebot classified as %v, want bot", cls)
+	}
+	googleInspection := "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.69 Mobile Safari/537.36 (compatible; Google-InspectionTool/1.0;)"
+	if cls := classifyTrafficRequest("/", http.MethodGet, "text/html", trafficRequestHeaders{userAgent: googleInspection, accept: "text/html"}); cls != classBot {
+		t.Fatalf("Google-InspectionTool classified as %v, want bot", cls)
+	}
+	// Human mobile in-app WebViews for Pinterest/Flipboard/Tumblr must count as page, not bot.
+	for _, ua := range []string{
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [Pinterest/iOS]",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Flipboard/4.3",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Tumblr/34.2",
+	} {
+		if cls := classifyTrafficRequest("/article", http.MethodGet, "text/html", trafficRequestHeaders{userAgent: ua, accept: "text/html"}); cls != classPage {
+			t.Fatalf("in-app WebView %q classified as %v, want page", ua, cls)
+		}
+	}
+	// Root /boaform, /autodiscover, and double-encoded slash traversal are flagged as probes on 4xx.
+	for _, tc := range []struct{ raw, clean string }{
+		{"/boaform/", "/boaform"},
+		{"/autodiscover/", "/autodiscover"},
+		{"/%252e%252e%252fsecret", "/%2e%2e%2fsecret"},
+	} {
+		if !isProbePath(tc.raw, tc.clean) {
+			t.Fatalf("expected isProbePath(%q, %q) == true", tc.raw, tc.clean)
+		}
+	}
+	// Fragment containing '?' must not prevent query passthrough before '#'.
+	if got := buildRedirectLocation("/docs#faq?v=1", "utm=a&_berth_share=tok"); got != "/docs?utm=a#faq?v=1" {
+		t.Fatalf("buildRedirectLocation fragment with '?' = %q, want /docs?utm=a#faq?v=1", got)
+	}
+}
+
+func TestEdgeTrafficCloudflareIPProtectedRedirectAndDrainChunking(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>ok</html>"))
+	}))
+	defer backend.Close()
+
+	srv := New(Config{})
+	srv.traffic.now = func() time.Time { return now }
+	if err := srv.Apply(&agentpb.ApplyEdge{
+		Version: "1",
+		Hosts: []*agentpb.EdgeHost{
+			{
+				Host: "cf.example.com", OrgId: "org_1", ServiceId: "svc_1", EnvId: "env_1",
+				Backends: []*agentpb.EdgeBackend{{Url: backend.URL, Weight: 1}},
+			},
+			{
+				Host: "priv.example.com", OrgId: "org_1", ServiceId: "svc_2", EnvId: "env_2",
+				Protected: true,
+				Backends:  []*agentpb.EdgeBackend{{Url: backend.URL, Weight: 1}},
+				Redirects: []*agentpb.EdgeRedirect{{SourcePath: "/old", TargetUrl: "/new", StatusCode: 301}},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1) Distinct visitors behind Traefik + the same Cloudflare PoP IP (172.70.0.10) unwrap CF-Connecting-IP.
+	sharedUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+	for i := 0; i < 30; i++ {
+		req := httptest.NewRequest(http.MethodGet, "https://cf.example.com/", nil)
+		req.Host = "cf.example.com"
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Forwarded-For", "172.70.0.10")
+		req.Header.Set("CF-Connecting-IP", fmt.Sprintf("198.51.100.%d", i+1))
+		req.Header.Set("User-Agent", sharedUA)
+		req.Header.Set("Accept", "text/html")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+	}
+	deltas := srv.DrainTrafficDeltas()
+	if len(deltas) != 1 {
+		t.Fatalf("expected 1 delta, got %d", len(deltas))
+	}
+	if est := core.EstimateHLL(deltas[0].GetVisitorHll()); est < 24 || est > 36 {
+		t.Fatalf("expected ~30 unique visitors from CF-Connecting-IP, got %d", est)
+	}
+
+	// 2) Protected preview redirect sets Cache-Control: private, no-store once past the gate.
+	privReq := httptest.NewRequest(http.MethodGet, "https://priv.example.com/old", nil)
+	privRec := httptest.NewRecorder()
+	privEntry := &hostEntry{
+		cfg:       &agentpb.EdgeHost{Protected: true},
+		redirects: compileRedirects([]*agentpb.EdgeRedirect{{SourcePath: "/old", TargetUrl: "/new", StatusCode: 301}}),
+	}
+	if !srv.serveRedirect(privRec, privReq, privEntry) {
+		t.Fatal("expected serveRedirect to handle /old")
+	}
+	if privRec.Code != http.StatusMovedPermanently {
+		t.Fatalf("protected redirect status = %d, want 301", privRec.Code)
+	}
+	if cc := privRec.Header().Get("Cache-Control"); !strings.Contains(cc, "private") {
+		t.Fatalf("protected redirect missing private Cache-Control: %q", cc)
+	}
+
+	// 3) drain() chunks at maxDrainTrafficBuckets so one heartbeat cannot exceed MaxRecvMsgSize.
+	col := newEdgeTrafficCollector(func() time.Time { return now })
+	hdrs := trafficRequestHeaders{userAgent: sharedUA, accept: "text/html", secFetchDest: "document"}
+	for i := 0; i < maxDrainTrafficBuckets+20; i++ {
+		col.record("org_1", fmt.Sprintf("svc_%04d", i), "env_1", "h.test", http.MethodGet, "/", "/", "", "203.0.113.1", "text/html", hdrs, http.StatusOK, 10)
+	}
+	first := col.drain()
+	if len(first) != maxDrainTrafficBuckets {
+		t.Fatalf("first drain len = %d, want %d", len(first), maxDrainTrafficBuckets)
+	}
+	second := col.drain()
+	if len(second) != 20 {
+		t.Fatalf("second drain len = %d, want 20", len(second))
 	}
 }

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -22,6 +23,7 @@ import (
 
 const (
 	maxTrafficBuckets         = 2048
+	maxDrainTrafficBuckets    = 256
 	maxTrackedPagesPerWin     = core.EdgeTrafficMaxPages * 4
 	maxTrackedBrokenPerWin    = core.EdgeTrafficMaxBroken * 4
 	maxTrackedReferrersPerWin = core.EdgeTrafficMaxReferrers * 4
@@ -236,15 +238,41 @@ func (c *edgeTrafficCollector) record(
 	}
 }
 
-// drain returns all accumulated traffic deltas and resets the in-memory table.
+// drain extracts up to maxDrainTrafficBuckets oldest traffic deltas per tick so a single
+// Heartbeat cannot exceed the panel's gRPC MaxRecvMsgSize after prolonged panel outages.
 func (c *edgeTrafficCollector) drain() []*agentpb.EdgeTrafficDelta {
 	c.mu.Lock()
 	if len(c.buckets) == 0 {
 		c.mu.Unlock()
 		return nil
 	}
-	snap := c.buckets
-	c.buckets = map[trafficKey]*trafficBucket{}
+	var snap map[trafficKey]*trafficBucket
+	if len(c.buckets) <= maxDrainTrafficBuckets {
+		snap = c.buckets
+		c.buckets = map[trafficKey]*trafficBucket{}
+	} else {
+		keys := make([]trafficKey, 0, len(c.buckets))
+		for k := range c.buckets {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].hourUnix != keys[j].hourUnix {
+				return keys[i].hourUnix < keys[j].hourUnix
+			}
+			if keys[i].orgID != keys[j].orgID {
+				return keys[i].orgID < keys[j].orgID
+			}
+			if keys[i].svcID != keys[j].svcID {
+				return keys[i].svcID < keys[j].svcID
+			}
+			return keys[i].envID < keys[j].envID
+		})
+		snap = make(map[trafficKey]*trafficBucket, maxDrainTrafficBuckets)
+		for _, k := range keys[:maxDrainTrafficBuckets] {
+			snap[k] = c.buckets[k]
+			delete(c.buckets, k)
+		}
+	}
 	c.mu.Unlock()
 
 	out := make([]*agentpb.EdgeTrafficDelta, 0, len(snap))
@@ -383,6 +411,34 @@ func hashVisitor(salt []byte, clientIP, userAgent string) uint64 {
 	return binary.BigEndian.Uint64(sum[:8])
 }
 
+func sanitizeTrafficUTF8(s string) string {
+	if s == "" {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteString("\uFFFD")
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() > 0 {
+		return b.String()
+	}
+	return s
+}
+
 func sanitizeTrafficPath(raw string) string {
 	if raw == "" {
 		return "/"
@@ -390,6 +446,7 @@ func sanitizeTrafficPath(raw string) string {
 	if i := strings.IndexAny(raw, "?#"); i >= 0 {
 		raw = raw[:i]
 	}
+	raw = sanitizeTrafficUTF8(raw)
 	if raw == "" {
 		return "/"
 	}
@@ -405,16 +462,25 @@ func sanitizeTrafficPath(raw string) string {
 
 func extractReferrerHost(referer, currentHost string) string {
 	referer = strings.TrimSpace(referer)
-	if referer == "" {
+	if referer == "" || !utf8.ValidString(referer) {
 		return "(direct)"
 	}
 	u, err := url.Parse(referer)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return "(direct)"
 	}
-	h := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	if h == "" || strings.EqualFold(h, strings.TrimSuffix(currentHost, ".")) {
+	rawHost := strings.TrimSuffix(u.Hostname(), ".")
+	if rawHost == "" || !utf8.ValidString(rawHost) {
 		return "(direct)"
+	}
+	h := strings.ToLower(rawHost)
+	if strings.EqualFold(h, strings.TrimSuffix(currentHost, ".")) {
+		return "(direct)"
+	}
+	for i := 0; i < len(h); i++ {
+		if h[i] <= 0x20 || h[i] == 0x7f {
+			return "(direct)"
+		}
 	}
 	return truncateUTF8(h, maxTrafficHostLen)
 }
@@ -458,11 +524,19 @@ func topProtoCounts(m map[string]uint64, other uint64, limit int) ([]*agentpb.Ed
 	if len(m) == 0 {
 		return nil, other
 	}
-	out := make([]*agentpb.EdgeTrafficCount, 0, len(m))
+	clean := make(map[string]uint64, len(m))
 	for k, v := range m {
 		if v == 0 {
 			continue
 		}
+		k = sanitizeTrafficUTF8(k)
+		if k == "" {
+			continue
+		}
+		clean[k] += v
+	}
+	out := make([]*agentpb.EdgeTrafficCount, 0, len(clean))
+	for k, v := range clean {
 		out = append(out, &agentpb.EdgeTrafficCount{Key: k, Count: v})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -484,11 +558,25 @@ func topProtoAssets(m map[string]*trafficAssetStat, otherReqs, otherBytes uint64
 	if len(m) == 0 {
 		return nil, otherReqs, otherBytes
 	}
-	out := make([]*agentpb.EdgeTrafficAsset, 0, len(m))
+	clean := make(map[string]*trafficAssetStat, len(m))
 	for k, v := range m {
 		if v == nil || (v.requests == 0 && v.bytes == 0) {
 			continue
 		}
+		k = sanitizeTrafficUTF8(k)
+		if k == "" {
+			continue
+		}
+		st := clean[k]
+		if st == nil {
+			st = &trafficAssetStat{}
+			clean[k] = st
+		}
+		st.requests += v.requests
+		st.bytes += v.bytes
+	}
+	out := make([]*agentpb.EdgeTrafficAsset, 0, len(clean))
+	for k, v := range clean {
 		out = append(out, &agentpb.EdgeTrafficAsset{Path: k, Requests: v.requests, Bytes: v.bytes})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -596,7 +684,10 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 		accept:             r.Header.Get("Accept"),
 		xRequestedWith:     r.Header.Get("X-Requested-With"),
 	}
-	clientIP, _ := resolveClientIP(r, e.clientPolicy())
+	var clientIP string
+	if addr, _, ok := s.clientIP(r, e); ok {
+		clientIP = addr.String()
+	}
 	reqCtx := r.Context()
 
 	return tw, func() {

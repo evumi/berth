@@ -1,6 +1,6 @@
 import * as React from 'react'
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router'
-import { useQuery } from '@tanstack/react-query'
+import { useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
@@ -37,14 +37,15 @@ function AnalyticsTab() {
   const canEdit = canEditArchitecture(effRole)
   const search = Route.useSearch()
   const navigate = useNavigate()
+  const qc = useQueryClient()
 
   const isDb = svc.source.type === 'database'
-  const edgeAvailable = !isDb && Boolean(svc.public)
+  const edgeAvailable = !isDb && Boolean(svc.public) && svc.kind !== 'grpc' && svc.kind !== 'background'
 
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, svc.project_id),
     queryFn: () => api.analyticsTracked(org, svc.project_id).then((l) => l.items),
-    enabled: !isDb,
+    enabled: !isDb && !edgeAvailable,
   })
   const domains = useQuery({
     ...q.domains(org, svc.id, env.id),
@@ -52,7 +53,8 @@ function AnalyticsTab() {
   })
 
   const [range, setRange] = React.useState<EdgeTrafficRange>('today')
-  const [refreshKey, setRefreshKey] = React.useState(0)
+  const isFetchingEdge = useIsFetching({ queryKey: qk.edgeTraffic(org, svc.id, env.id, range) }) > 0
+  const tabRefs = React.useRef<Record<AnalyticsSubTab, HTMLButtonElement | null>>({ edge: null, evumi: null })
 
   const evumiTracked = !!tracked.data?.some((s) => s.service_id === svc.id)
 
@@ -67,6 +69,7 @@ function AnalyticsTab() {
     }
   }
 
+  const tabs: AnalyticsSubTab[] = edgeAvailable ? ['edge', 'evumi'] : ['evumi']
   const activeTab: AnalyticsSubTab = !edgeAvailable ? 'evumi' : search.tab === 'evumi' ? 'evumi' : 'edge'
   const primaryDomain = domains.data?.items.find((d) => !d.hostname.endsWith('.sslip.io'))?.hostname ?? domains.data?.items[0]?.hostname
 
@@ -82,41 +85,52 @@ function AnalyticsTab() {
     })
   }
 
+  const onTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, cur: AnalyticsSubTab) => {
+    if (tabs.length < 2) return
+    const idx = tabs.indexOf(cur)
+    let nextIdx = -1
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = tabs.length - 1
+    if (nextIdx >= 0) {
+      e.preventDefault()
+      const target = tabs[nextIdx]!
+      selectTab(target)
+      tabRefs.current[target]?.focus()
+    }
+  }
+
   return (
     <div className="min-w-0">
       {/* Berth native underline sub-tabs: Edge | Evumi */}
       <div className="mb-5 flex flex-wrap items-end justify-between gap-x-4 gap-y-2.5 border-b border-border-light">
         <div role="tablist" aria-label={t.service.tabs.analytics} className="flex items-center gap-5.5">
-          {edgeAvailable && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'edge'}
-              onClick={() => selectTab('edge')}
-              className={cn(
-                'relative inline-flex items-center gap-1.5 pb-2.5 pt-1.5 text-sm font-medium transition-colors',
-                activeTab === 'edge'
-                  ? 'text-title after:absolute after:-bottom-px after:left-1/2 after:h-0.5 after:w-5.5 after:-translate-x-1/2 after:rounded-full after:bg-primary'
-                  : 'text-description hover:text-title',
-              )}
-            >
-              {et.tabs.edge}
-            </button>
-          )}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'evumi'}
-            onClick={() => selectTab('evumi')}
-            className={cn(
-              'relative inline-flex items-center gap-1.5 pb-2.5 pt-1.5 text-sm font-medium transition-colors',
-              activeTab === 'evumi'
-                ? 'text-title after:absolute after:-bottom-px after:left-1/2 after:h-0.5 after:w-5.5 after:-translate-x-1/2 after:rounded-full after:bg-primary'
-                : 'text-description hover:text-title',
-            )}
-          >
-            {et.tabs.evumi}
-          </button>
+          {tabs.map((tab) => {
+            const selected = activeTab === tab
+            return (
+              <button
+                key={tab}
+                ref={(el) => { tabRefs.current[tab] = el }}
+                id={`analytics-tab-${tab}`}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                aria-controls={`analytics-panel-${tab}`}
+                tabIndex={selected ? 0 : -1}
+                onClick={() => selectTab(tab)}
+                onKeyDown={(e) => onTabKeyDown(e, tab)}
+                className={cn(
+                  'relative inline-flex items-center gap-1.5 pb-2.5 pt-1.5 text-sm font-medium transition-colors',
+                  selected
+                    ? 'text-title after:absolute after:-bottom-px after:left-1/2 after:h-0.5 after:w-5.5 after:-translate-x-1/2 after:rounded-full after:bg-primary'
+                    : 'text-description hover:text-title',
+                )}
+              >
+                {tab === 'edge' ? et.tabs.edge : et.tabs.evumi}
+              </button>
+            )
+          })}
         </div>
 
         {activeTab === 'edge' && (
@@ -140,28 +154,35 @@ function AnalyticsTab() {
               variant="ghost"
               aria-label={et.refresh}
               title={et.refresh}
-              onClick={() => setRefreshKey((k) => k + 1)}
+              disabled={isFetchingEdge}
+              onClick={() => void qc.invalidateQueries({ queryKey: qk.edgeTraffic(org, svc.id, env.id, range) })}
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw aria-hidden className={cn('size-3.5', isFetchingEdge && 'animate-spin')} />
             </Button>
           </div>
         )}
       </div>
 
-      <React.Suspense fallback={<AnalyticsSkeleton />}>
-        {activeTab === 'edge' ? (
-          <EdgeTrafficPanel
-            org={org}
-            service={svc.id}
-            envId={env.id}
-            range={range}
-            canEdit={canEdit}
-            refreshKey={refreshKey}
-          />
-        ) : (
-          <AnalyticsPanel org={org} service={svc.id} />
-        )}
-      </React.Suspense>
+      <div
+        role="tabpanel"
+        id={`analytics-panel-${activeTab}`}
+        aria-labelledby={`analytics-tab-${activeTab}`}
+      >
+        <React.Suspense fallback={<AnalyticsSkeleton />}>
+          {activeTab === 'edge' ? (
+            <EdgeTrafficPanel
+              key={`${org}:${svc.id}:${env.id}`}
+              org={org}
+              service={svc.id}
+              envId={env.id}
+              range={range}
+              canEdit={canEdit}
+            />
+          ) : (
+            <AnalyticsPanel org={org} service={svc.id} />
+          )}
+        </React.Suspense>
+      </div>
     </div>
   )
 }

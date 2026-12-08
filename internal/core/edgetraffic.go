@@ -108,14 +108,14 @@ func NormalizeEdgeRedirect(sourcePath, targetURL string, statusCode int) (string
 	}
 	switch {
 	case strings.HasPrefix(target, "/"):
-		if strings.HasPrefix(target, "//") {
+		if strings.HasPrefix(target, "//") || strings.HasPrefix(target, "/\\") {
 			return "", "", 0, fmt.Errorf("protocol-relative target_url is not allowed: %w", ErrInvalid)
 		}
 		targetPath := target
 		if q := strings.IndexAny(targetPath, "?#"); q >= 0 {
 			targetPath = targetPath[:q]
 		}
-		if NormalizeEdgeRedirectPath(targetPath) == src && targetPath == target {
+		if NormalizeEdgeRedirectPath(targetPath) == src {
 			return "", "", 0, fmt.Errorf("target_url cannot redirect to the same path: %w", ErrInvalid)
 		}
 	case strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://"):
@@ -139,7 +139,7 @@ func NormalizeEdgeRedirect(sourcePath, targetURL string, statusCode int) (string
 }
 
 // CheckEdgeRedirectLoop rejects a candidate redirect rule if adding/updating it in existing
-// creates a multi-hop cycle (e.g. /a -> /b -> /a) or exceeds EdgeRedirectMaxHops.
+// creates a multi-hop cycle (e.g. /a -> /b -> /a) or any chain exceeding EdgeRedirectMaxHops.
 func CheckEdgeRedirectLoop(existing []EdgeRedirect, sourcePath, targetURL string) error {
 	src := NormalizeEdgeRedirectPath(sourcePath)
 	nextByPath := make(map[string]string, len(existing)+1)
@@ -148,28 +148,42 @@ func CheckEdgeRedirectLoop(existing []EdgeRedirect, sourcePath, targetURL string
 	}
 	nextByPath[src] = targetURL
 
-	visited := map[string]bool{src: true}
-	curTarget := targetURL
-	for hops := 1; hops <= EdgeRedirectMaxHops; hops++ {
-		if !strings.HasPrefix(curTarget, "/") || strings.HasPrefix(curTarget, "//") {
-			return nil
-		}
-		pathPart := curTarget
-		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
-			pathPart = pathPart[:q]
-		}
-		nextPath := NormalizeEdgeRedirectPath(pathPart)
-		if visited[nextPath] {
-			return fmt.Errorf("redirect creates a loop involving %s: %w", nextPath, ErrInvalid)
-		}
-		nxt, ok := nextByPath[nextPath]
-		if !ok {
-			return nil
-		}
-		visited[nextPath] = true
-		curTarget = nxt
+	starts := make([]string, 0, len(nextByPath))
+	for k := range nextByPath {
+		starts = append(starts, k)
 	}
-	return fmt.Errorf("redirect chain exceeds maximum %d hops: %w", EdgeRedirectMaxHops, ErrInvalid)
+	sort.Strings(starts)
+
+	for _, start := range starts {
+		visited := map[string]bool{start: true}
+		curTarget := nextByPath[start]
+		exceeded := true
+		for hops := 1; hops <= EdgeRedirectMaxHops; hops++ {
+			if !strings.HasPrefix(curTarget, "/") || strings.HasPrefix(curTarget, "//") || strings.HasPrefix(curTarget, "/\\") {
+				exceeded = false
+				break
+			}
+			pathPart := curTarget
+			if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+				pathPart = pathPart[:q]
+			}
+			nextPath := NormalizeEdgeRedirectPath(pathPart)
+			if visited[nextPath] {
+				return fmt.Errorf("redirect creates a loop involving %s: %w", nextPath, ErrInvalid)
+			}
+			nxt, ok := nextByPath[nextPath]
+			if !ok {
+				exceeded = false
+				break
+			}
+			visited[nextPath] = true
+			curTarget = nxt
+		}
+		if exceeded {
+			return fmt.Errorf("redirect chain exceeds maximum %d hops: %w", EdgeRedirectMaxHops, ErrInvalid)
+		}
+	}
+	return nil
 }
 
 func hasControlChar(s string) bool {
@@ -459,10 +473,21 @@ func MergeEdgeTrafficCounts(a, b []EdgeTrafficCount, limit int) []EdgeTrafficCou
 	return out
 }
 
+// SatAddInt64 adds two int64 values without signed overflow wraparound.
+func SatAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
 // MergeEdgeTrafficCountsWithOther combines two count lists and their overflow counts,
 // preserving total conservation by folding any truncated tail entries into the returned other total.
 func MergeEdgeTrafficCountsWithOther(a, b []EdgeTrafficCount, otherA, otherB int64, limit int) ([]EdgeTrafficCount, int64) {
-	other := max(int64(0), otherA) + max(int64(0), otherB)
+	other := SatAddInt64(max(int64(0), otherA), max(int64(0), otherB))
 	if len(a) == 0 && len(b) == 0 {
 		return nil, other
 	}
@@ -471,16 +496,29 @@ func MergeEdgeTrafficCountsWithOther(a, b []EdgeTrafficCount, otherA, otherB int
 		if it.Key == "" || it.Count <= 0 {
 			continue
 		}
-		totals[it.Key] += it.Count
+		totals[it.Key] = SatAddInt64(totals[it.Key], it.Count)
 	}
 	for _, it := range b {
 		if it.Key == "" || it.Count <= 0 {
 			continue
 		}
-		totals[it.Key] += it.Count
+		totals[it.Key] = SatAddInt64(totals[it.Key], it.Count)
+	}
+	return TopEdgeTrafficCounts(totals, other, limit)
+}
+
+// TopEdgeTrafficCounts sorts an accumulated key->count map descending, keeps at most limit
+// items, and folds any truncated tail counts into other.
+func TopEdgeTrafficCounts(totals map[string]int64, other int64, limit int) ([]EdgeTrafficCount, int64) {
+	other = max(int64(0), other)
+	if len(totals) == 0 {
+		return nil, other
 	}
 	out := make([]EdgeTrafficCount, 0, len(totals))
 	for k, v := range totals {
+		if k == "" || v <= 0 {
+			continue
+		}
 		out = append(out, EdgeTrafficCount{Key: k, Count: v})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -491,7 +529,7 @@ func MergeEdgeTrafficCountsWithOther(a, b []EdgeTrafficCount, otherA, otherB int
 	})
 	if limit > 0 && len(out) > limit {
 		for _, dropped := range out[limit:] {
-			other += dropped.Count
+			other = SatAddInt64(other, dropped.Count)
 		}
 		out = out[:limit]
 	}
@@ -507,8 +545,8 @@ func MergeEdgeTrafficAssets(a, b []EdgeTrafficAsset, limit int) []EdgeTrafficAss
 // MergeEdgeTrafficAssetsWithOther combines two asset lists and their overflow request/byte totals,
 // folding any truncated tail entries into the returned overflow totals.
 func MergeEdgeTrafficAssetsWithOther(a, b []EdgeTrafficAsset, otherReqA, otherBytesA, otherReqB, otherBytesB int64, limit int) ([]EdgeTrafficAsset, int64, int64) {
-	otherReqs := max(int64(0), otherReqA) + max(int64(0), otherReqB)
-	otherBytes := max(int64(0), otherBytesA) + max(int64(0), otherBytesB)
+	otherReqs := SatAddInt64(max(int64(0), otherReqA), max(int64(0), otherReqB))
+	otherBytes := SatAddInt64(max(int64(0), otherBytesA), max(int64(0), otherBytesB))
 	if len(a) == 0 && len(b) == 0 {
 		return nil, otherReqs, otherBytes
 	}
@@ -519,8 +557,8 @@ func MergeEdgeTrafficAssetsWithOther(a, b []EdgeTrafficAsset, otherReqA, otherBy
 		}
 		cur := totals[it.Path]
 		cur.Path = it.Path
-		cur.Requests += it.Requests
-		cur.Bytes += it.Bytes
+		cur.Requests = SatAddInt64(cur.Requests, it.Requests)
+		cur.Bytes = SatAddInt64(cur.Bytes, it.Bytes)
 		totals[it.Path] = cur
 	}
 	for _, it := range b {
@@ -529,12 +567,26 @@ func MergeEdgeTrafficAssetsWithOther(a, b []EdgeTrafficAsset, otherReqA, otherBy
 		}
 		cur := totals[it.Path]
 		cur.Path = it.Path
-		cur.Requests += it.Requests
-		cur.Bytes += it.Bytes
+		cur.Requests = SatAddInt64(cur.Requests, it.Requests)
+		cur.Bytes = SatAddInt64(cur.Bytes, it.Bytes)
 		totals[it.Path] = cur
+	}
+	return TopEdgeTrafficAssets(totals, otherReqs, otherBytes, limit)
+}
+
+// TopEdgeTrafficAssets sorts an accumulated path->asset map descending, keeps at most limit
+// entries, and folds any truncated tail requests and bytes into the returned overflow totals.
+func TopEdgeTrafficAssets(totals map[string]EdgeTrafficAsset, otherReqs, otherBytes int64, limit int) ([]EdgeTrafficAsset, int64, int64) {
+	otherReqs = max(int64(0), otherReqs)
+	otherBytes = max(int64(0), otherBytes)
+	if len(totals) == 0 {
+		return nil, otherReqs, otherBytes
 	}
 	out := make([]EdgeTrafficAsset, 0, len(totals))
 	for _, v := range totals {
+		if v.Path == "" || (v.Requests <= 0 && v.Bytes <= 0) {
+			continue
+		}
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -548,8 +600,8 @@ func MergeEdgeTrafficAssetsWithOther(a, b []EdgeTrafficAsset, otherReqA, otherBy
 	})
 	if limit > 0 && len(out) > limit {
 		for _, dropped := range out[limit:] {
-			otherReqs += dropped.Requests
-			otherBytes += dropped.Bytes
+			otherReqs = SatAddInt64(otherReqs, dropped.Requests)
+			otherBytes = SatAddInt64(otherBytes, dropped.Bytes)
 		}
 		out = out[:limit]
 	}
@@ -598,21 +650,21 @@ func MergeEdgeTrafficBucket(base, delta EdgeTrafficBucket) EdgeTrafficBucket {
 	if out.Hour.IsZero() {
 		out.Hour = delta.Hour.UTC().Truncate(time.Hour)
 	}
-	out.Requests += delta.Requests
-	out.Pages += delta.Pages
-	out.Errors += delta.Errors
-	out.Bytes += delta.Bytes
-	out.Status2xx += delta.Status2xx
-	out.Status3xx += delta.Status3xx
-	out.Status4xx += delta.Status4xx
-	out.Status5xx += delta.Status5xx
-	out.APIRequests += delta.APIRequests
-	out.BotRequests += delta.BotRequests
-	out.MonitorRequests += delta.MonitorRequests
-	out.PrefetchRequests += delta.PrefetchRequests
-	out.AssetRequests += delta.AssetRequests
-	out.AssetBytes += delta.AssetBytes
-	out.ProbeRequests += delta.ProbeRequests
+	out.Requests = SatAddInt64(out.Requests, delta.Requests)
+	out.Pages = SatAddInt64(out.Pages, delta.Pages)
+	out.Errors = SatAddInt64(out.Errors, delta.Errors)
+	out.Bytes = SatAddInt64(out.Bytes, delta.Bytes)
+	out.Status2xx = SatAddInt64(out.Status2xx, delta.Status2xx)
+	out.Status3xx = SatAddInt64(out.Status3xx, delta.Status3xx)
+	out.Status4xx = SatAddInt64(out.Status4xx, delta.Status4xx)
+	out.Status5xx = SatAddInt64(out.Status5xx, delta.Status5xx)
+	out.APIRequests = SatAddInt64(out.APIRequests, delta.APIRequests)
+	out.BotRequests = SatAddInt64(out.BotRequests, delta.BotRequests)
+	out.MonitorRequests = SatAddInt64(out.MonitorRequests, delta.MonitorRequests)
+	out.PrefetchRequests = SatAddInt64(out.PrefetchRequests, delta.PrefetchRequests)
+	out.AssetRequests = SatAddInt64(out.AssetRequests, delta.AssetRequests)
+	out.AssetBytes = SatAddInt64(out.AssetBytes, delta.AssetBytes)
+	out.ProbeRequests = SatAddInt64(out.ProbeRequests, delta.ProbeRequests)
 	out.VisitorHLL = MergeHLL(out.VisitorHLL, delta.VisitorHLL)
 	out.TopPages, out.TopPagesOther = MergeEdgeTrafficCountsWithOther(out.TopPages, delta.TopPages, out.TopPagesOther, delta.TopPagesOther, EdgeTrafficMaxPages)
 	out.BrokenLinks, out.BrokenLinksOther = MergeEdgeTrafficCountsWithOther(out.BrokenLinks, delta.BrokenLinks, out.BrokenLinksOther, delta.BrokenLinksOther, EdgeTrafficMaxBroken)

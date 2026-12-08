@@ -894,7 +894,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			case !live && in.Sleeping[dm.EnvironmentID]:
 				// The wake page is the panel's; the gate still applies.
 				name = WakeRouterPrefix + safe(dm.ID)
-				h.Wake, h.Toolbar, h.Analytics, h.OtelRumJson = true, false, nil, nil
+				h.Wake, h.Toolbar, h.Analytics, h.OtelRumJson, h.Redirects = true, false, nil, nil, nil
 				wake := opt.PanelBackend
 				if opt.PanelRelay {
 					wake = PanelRelayURLToken

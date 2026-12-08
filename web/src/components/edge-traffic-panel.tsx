@@ -62,7 +62,7 @@ export function formatTrafficBytes(bytes: number): string {
   return `${v.toFixed(digits).replace(/\.0$/, '')} ${units[idx]}`
 }
 
-function formatShare(part: number, total: number): string {
+export function formatShare(part: number, total: number): string {
   if (total <= 0 || part <= 0) return '0%'
   const pct = (part / total) * 100
   if (pct >= 10) return `${Math.round(pct)}%`
@@ -71,7 +71,7 @@ function formatShare(part: number, total: number): string {
   return '<0.1%'
 }
 
-function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTrafficRange, lang: Lang): string {
+export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTrafficRange, lang: Lang): string {
   const from = new Date(fromIso)
   const to = new Date(toIso)
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return ''
@@ -80,17 +80,31 @@ function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTrafficRange
     const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
     return `${fmt.format(from)} – ${fmt.format(to)}`
   }
+  // [from, to) is half-open; format to - 1ms so inclusive daily ranges (7d/30d) end on today, not tomorrow.
+  const end = new Date(Math.max(from.getTime(), to.getTime() - 1))
   const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric' })
-  return `${fmt.format(from)} – ${fmt.format(to)}`
+  return `${fmt.format(from)} – ${fmt.format(end)}`
 }
 
-function formatTickLabel(iso: string, range: EdgeTrafficRange): string {
+export function formatTickLabel(iso: string, range: EdgeTrafficRange): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
   if (range === 'today' || range === '24h') {
-    return `${String(d.getHours()).padStart(2, '0')}:00`
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   }
   return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`
+}
+
+export function isSingleUTCDay(fromIso: string, toIso: string): boolean {
+  const from = new Date(fromIso)
+  const to = new Date(toIso)
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return true
+  const end = new Date(Math.max(from.getTime(), to.getTime() - 1))
+  return (
+    from.getUTCFullYear() === end.getUTCFullYear() &&
+    from.getUTCMonth() === end.getUTCMonth() &&
+    from.getUTCDate() === end.getUTCDate()
+  )
 }
 
 function formatPointTooltipTime(iso: string, range: EdgeTrafficRange, lang: Lang): string {
@@ -104,7 +118,7 @@ function formatPointTooltipTime(iso: string, range: EdgeTrafficRange, lang: Lang
 }
 
 /** Pick evenly distributed round-index axis ticks (max ~8) so labels never crowd or wrap. */
-function selectAxisTickIndices(len: number, maxTicks = 8): number[] {
+export function selectAxisTickIndices(len: number, maxTicks = 8): number[] {
   if (len <= 0) return []
   if (len === 1) return [0]
   const count = Math.min(len, maxTicks)
@@ -204,6 +218,7 @@ interface RedirectModalState {
   statusCode: number
   existingId?: string
   lockSource?: boolean
+  error?: string
 }
 
 export interface EdgeTrafficPanelProps {
@@ -212,10 +227,9 @@ export interface EdgeTrafficPanelProps {
   envId: string
   range: EdgeTrafficRange
   canEdit: boolean
-  refreshKey?: number
 }
 
-export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, refreshKey = 0 }: EdgeTrafficPanelProps) {
+export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }: EdgeTrafficPanelProps) {
   const t = useT()
   const et = t.edgeTraffic
   const lang = useLang()
@@ -223,7 +237,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
   const tzOffset = React.useMemo(() => -new Date().getTimezoneOffset(), [])
 
   const query = useQuery({
-    queryKey: [...qk.edgeTraffic(org, service, envId, range), tzOffset, refreshKey],
+    queryKey: [...qk.edgeTraffic(org, service, envId, range), tzOffset],
     queryFn: () => api.edgeTraffic(org, service, { environment: envId, range, tz_offset: tzOffset }),
     placeholderData: keepPreviousData,
     refetchInterval: 30_000,
@@ -235,6 +249,10 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
   const [redirectsOpen, setRedirectsOpen] = React.useState(false)
   const [modal, setModal] = React.useState<RedirectModalState | null>(null)
 
+  React.useEffect(() => {
+    setHoverIdx(null)
+  }, [org, service, envId, range])
+
   const upsertRedirect = useMutation({
     mutationFn: (input: { source_path: string; target_url: string; status_code: number }) =>
       api.upsertEdgeRedirect(org, service, input),
@@ -244,7 +262,13 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
       void qc.invalidateQueries({ queryKey: qk.edgeTrafficPrefix(org, service) })
       void qc.invalidateQueries({ queryKey: qk.edgeRedirects(org, service) })
     },
-    onError: (err) => toastError(t, err),
+    onError: (err) => {
+      const msg = err instanceof Error && err.message ? err.message : undefined
+      if (msg) {
+        setModal((cur) => (cur ? { ...cur, error: msg } : cur))
+      }
+      toastError(t, err)
+    },
   })
 
   const deleteRedirect = useMutation({
@@ -266,9 +290,16 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
   }
 
   const report: EdgeTrafficReport = query.data
+  const reportRange = report.range
   const { summary } = report
   const totalErrors = summary.status_4xx + summary.status_5xx
-  const totalErrRate = summary.requests > 0 ? ((totalErrors / summary.requests) * 100).toFixed(2).replace(/\.00$/, '') : '0'
+  const rawErrPct = summary.requests > 0 ? (totalErrors / summary.requests) * 100 : 0
+  const totalErrRate =
+    totalErrors <= 0 || summary.requests <= 0
+      ? '0'
+      : rawErrPct < 0.01
+        ? '<0.01'
+        : rawErrPct.toFixed(2).replace(/\.00$/, '')
   const assetSharePct = summary.bytes > 0 ? Math.min(100, Math.round((summary.asset_bytes / summary.bytes) * 100)) : 0
 
   const series = report.series ?? []
@@ -315,16 +346,17 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
   const shownProbes = topProbes.slice(0, 12)
   const probesOther = (report.top_probes_other ?? 0) + topProbes.slice(12).reduce((a, b) => a + b.count, 0)
 
-  const maxPage = Math.max(shownPages[0]?.count ?? 0, pagesOther)
-  const maxBroken = Math.max(shownBroken[0]?.count ?? 0, brokenOther)
-  const maxRef = Math.max(shownRefs[0]?.count ?? 0, refsOther)
-  const maxCode = Math.max(shownCodes[0]?.count ?? 0, codesOther)
-  const maxProbe = Math.max(shownProbes[0]?.count ?? 0, probesOther)
-  const maxAsset = Math.max(shownAssets[0]?.requests ?? 0, assetsOtherReqs)
+  const maxPage = shownPages.reduce((m, r) => Math.max(m, r.count), pagesOther)
+  const maxBroken = shownBroken.reduce((m, r) => Math.max(m, r.count), brokenOther)
+  const maxRef = shownRefs.reduce((m, r) => Math.max(m, r.count), refsOther)
+  const maxCode = shownCodes.reduce((m, r) => Math.max(m, r.count), codesOther)
+  const maxProbe = shownProbes.reduce((m, r) => Math.max(m, r.count), probesOther)
+  const maxAsset = shownAssets.reduce((m, r) => Math.max(m, r.requests), assetsOtherReqs)
 
   const totalPageBreakdown = summary.pages > 0 ? summary.pages : shownPages.reduce((a, b) => a + b.count, 0) + pagesOther
   const totalRefBreakdown = shownRefs.reduce((a, b) => a + b.count, 0) + refsOther
-  const totalCodeBreakdown = statusTotal > 0 ? statusTotal : shownCodes.reduce((a, b) => a + b.count, 0) + codesOther
+  const codesSum = shownCodes.reduce((a, b) => a + b.count, 0) + codesOther
+  const totalCodeBreakdown = Math.max(statusTotal, codesSum)
 
   const classPills = [
     { key: 'api', label: et.classes.api, value: summary.api_requests ?? 0 },
@@ -334,15 +366,31 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
   ].filter((c) => c.value > 0)
 
   const hasAnyTraffic = summary.requests > 0 || summary.probe_requests > 0
-  const hoveredPoint: EdgeTrafficPoint | null = hoverIdx !== null && series[hoverIdx] ? series[hoverIdx]! : null
+  const activeHoverIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < series.length ? hoverIdx : null
+  const hoveredPoint: EdgeTrafficPoint | null = activeHoverIdx !== null ? series[activeHoverIdx]! : null
+  const singleUTCDay = isSingleUTCDay(report.from, report.to)
+  const isMutating = upsertRedirect.isPending || deleteRedirect.isPending
 
   const openRedirectFor = (sourcePath: string, existing?: EdgeRedirect) => {
     setModal({
       sourcePath,
-      targetUrl: existing?.target_url ?? '/',
+      targetUrl: existing?.target_url ?? (sourcePath === '/' ? '' : '/'),
       statusCode: existing?.status_code ?? 301,
       existingId: existing?.id,
       lockSource: Boolean(sourcePath),
+    })
+  }
+
+  const submitRedirect = () => {
+    if (!modal || isMutating) return
+    const src = modal.sourcePath.trim()
+    const dst = modal.targetUrl.trim()
+    if (!src || !dst) return
+    setModal((cur) => (cur ? { ...cur, error: undefined } : cur))
+    upsertRedirect.mutate({
+      source_path: src,
+      target_url: dst,
+      status_code: modal.statusCode,
     })
   }
 
@@ -379,7 +427,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
             {formatTrafficCount(summary.visitors, lang)}
           </div>
           <div className="mt-1 font-desc text-[11.5px] text-helper">
-            {range === 'today' ? et.kpi.visitorsSub : et.kpi.visitorsMultiDaySub}
+            {singleUTCDay ? et.kpi.visitorsSub : et.kpi.visitorsMultiDaySub}
           </div>
         </div>
 
@@ -420,7 +468,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
             action={
               canEdit ? (
                 <Button size="sm" variant="secondary" onClick={() => setModal({ sourcePath: '', targetUrl: '', statusCode: 301 })}>
-                  <Plus className="size-3.5" />
+                  <Plus aria-hidden className="size-3.5" />
                   {et.redirects.add}
                 </Button>
               ) : undefined
@@ -435,7 +483,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
               <span>{metaParts.join(' · ')}</span>
               {hoveredPoint ? (
                 <span className="inline-flex flex-wrap items-center gap-3 font-mono text-[11.5px] tabular-nums text-title">
-                  <span className="text-description">{formatPointTooltipTime(hoveredPoint.at, range, lang)}</span>
+                  <span className="text-description">{formatPointTooltipTime(hoveredPoint.at, reportRange, lang)}</span>
                   <span>
                     {et.lanes.requests} {formatTrafficCount(hoveredPoint.requests, lang)}
                   </span>
@@ -448,7 +496,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 </span>
               ) : (
                 <span className="font-mono text-[11.5px] text-description">
-                  {formatRangeSpan(report.from, report.to, range, lang)}
+                  {formatRangeSpan(report.from, report.to, reportRange, lang)}
                 </span>
               )}
             </div>
@@ -462,7 +510,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 total={formatTrafficCount(summary.requests, lang)}
                 peak={et.lanes.peak(formatTrafficCount(reqPath.max, lang), peakUnit)}
                 count={series.length}
-                hoverIdx={hoverIdx}
+                hoverIdx={activeHoverIdx}
                 onHover={setHoverIdx}
               />
               <HorizonLane
@@ -473,7 +521,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 total={formatTrafficCount(summary.pages, lang)}
                 peak={et.lanes.peak(formatTrafficCount(pagePath.max, lang), peakUnit)}
                 count={series.length}
-                hoverIdx={hoverIdx}
+                hoverIdx={activeHoverIdx}
                 onHover={setHoverIdx}
               />
               <HorizonLane
@@ -485,19 +533,22 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 totalClassName={totalErrors > 0 ? 'text-danger-fg' : undefined}
                 peak={et.lanes.peak(formatTrafficCount(errPath.max, lang), peakUnit)}
                 count={series.length}
-                hoverIdx={hoverIdx}
+                hoverIdx={activeHoverIdx}
                 onHover={setHoverIdx}
               />
             </div>
 
             {/* Shared Clean Clock / Day Axis */}
             {tickIndices.length > 0 && (
-              <div className="mt-1.5 grid grid-cols-[70px_minmax(0,1fr)_48px] gap-2 sm:grid-cols-[76px_minmax(0,1fr)_88px] sm:gap-3.5">
+              <div className="mt-1.5 grid grid-cols-[64px_minmax(0,1fr)_64px] gap-2 sm:grid-cols-[76px_minmax(0,1fr)_88px] sm:gap-3.5">
                 <div />
                 <div className="flex justify-between font-mono text-[11px] text-helper">
                   {tickIndices.map((idx, pos) => (
-                    <span key={idx} className={pos % 2 === 1 ? 'hidden sm:inline' : undefined}>
-                      {formatTickLabel(series[idx]!.at, range)}
+                    <span
+                      key={idx}
+                      className={pos > 0 && pos < tickIndices.length - 1 && pos % 2 === 1 ? 'hidden sm:inline' : undefined}
+                    >
+                      {formatTickLabel(series[idx]!.at, reportRange)}
                     </span>
                   ))}
                 </div>
@@ -584,7 +635,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </span>
                       <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
                         <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
-                        <span className="w-9 text-right font-mono text-xs text-description">
+                        <span className="min-w-10 text-right font-mono text-xs text-description">
                           {formatShare(row.count, totalPageBreakdown)}
                         </span>
                       </span>
@@ -600,7 +651,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
                       <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
                         <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(pagesOther, lang)}</span>
-                        <span className="w-9 text-right font-mono text-xs text-helper">
+                        <span className="min-w-10 text-right font-mono text-xs text-helper">
                           {formatShare(pagesOther, totalPageBreakdown)}
                         </span>
                       </span>
@@ -623,9 +674,9 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                     <button
                       type="button"
                       onClick={() => setModal({ sourcePath: '', targetUrl: '', statusCode: 301 })}
-                      className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-surface px-2 text-[11px] font-medium text-subtitle transition-colors hover:border-text-description hover:text-title"
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-surface px-2 text-[11px] font-medium text-subtitle transition-colors hover:border-description hover:text-title"
                     >
-                      <Plus className="size-3" />
+                      <Plus aria-hidden className="size-3" />
                       {et.redirects.add}
                     </button>
                   )}
@@ -677,7 +728,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                             <button
                               type="button"
                               onClick={() => openRedirectFor(row.path)}
-                              className="h-6 whitespace-nowrap rounded-md border border-border bg-surface px-2 text-[11.5px] font-medium text-subtitle transition-colors hover:border-text-description hover:text-title"
+                              className="h-6 whitespace-nowrap rounded-md border border-border bg-surface px-2 text-[11.5px] font-medium text-subtitle transition-colors hover:border-description hover:text-title"
                             >
                               {et.redirects.add}
                             </button>
@@ -730,7 +781,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                         </span>
                         <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
                           <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
-                          <span className="w-9 text-right font-mono text-xs text-description">
+                          <span className="min-w-10 text-right font-mono text-xs text-description">
                             {formatShare(row.count, totalRefBreakdown)}
                           </span>
                         </span>
@@ -747,7 +798,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
                       <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
                         <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(refsOther, lang)}</span>
-                        <span className="w-9 text-right font-mono text-xs text-helper">
+                        <span className="min-w-10 text-right font-mono text-xs text-helper">
                           {formatShare(refsOther, totalRefBreakdown)}
                         </span>
                       </span>
@@ -787,7 +838,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                         </span>
                         <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
                           <span className="font-mono text-xs font-medium text-title">{formatTrafficCount(row.count, lang)}</span>
-                          <span className="w-9 text-right font-mono text-xs text-description">
+                          <span className="min-w-10 text-right font-mono text-xs text-description">
                             {formatShare(row.count, totalCodeBreakdown)}
                           </span>
                         </span>
@@ -804,7 +855,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
                       <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
                         <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(codesOther, lang)}</span>
-                        <span className="w-9 text-right font-mono text-xs text-helper">
+                        <span className="min-w-10 text-right font-mono text-xs text-helper">
                           {formatShare(codesOther, totalCodeBreakdown)}
                         </span>
                       </span>
@@ -818,185 +869,199 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
       )}
 
       {/* Collapsible Static Assets, Quarantined Probes, and Active Redirects */}
-      <section aria-label={et.accordions.label} className="mt-7 border-t border-border-light">
-        {/* Static Assets */}
-        <div className="border-b border-border-light">
-          <button
-            type="button"
-            aria-expanded={assetsOpen}
-            onClick={() => setAssetsOpen((v) => !v)}
-            className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
-          >
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-              <span className="text-[13.5px] font-medium text-title">{et.accordions.assetsTitle}</span>
-              <span className="font-desc text-[12.5px] tabular-nums text-description">
-                {et.accordions.assetsSummary(
-                  formatTrafficCount(summary.asset_requests, lang),
-                  formatTrafficBytes(summary.asset_bytes),
-                )}
-              </span>
-            </div>
-            <span className="inline-flex shrink-0 items-center gap-1 font-desc text-xs text-description">
-              {assetsOpen ? et.accordions.hide : et.accordions.show}
-              {assetsOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-            </span>
-          </button>
-          {assetsOpen && (
-            <div className="pb-3.5">
-              {shownAssets.length === 0 && assetsOtherReqs === 0 ? (
-                <p className="font-desc text-xs text-helper">{et.accordions.assetsEmpty}</p>
-              ) : (
-                <ul className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
-                  {shownAssets.map((a) => (
-                    <li key={a.path} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
-                      <span
-                        aria-hidden
-                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
-                        style={{ width: `${maxAsset > 0 ? Math.max(3, (a.requests / maxAsset) * 100) : 0}%` }}
-                      />
-                      <span className="relative min-w-0 truncate font-mono text-xs text-title" title={a.path}>
-                        {a.path}
-                      </span>
-                      <span className="relative flex shrink-0 items-center gap-2.5 font-mono text-xs tabular-nums">
-                        <span className="font-medium text-title">{formatTrafficCount(a.requests, lang)}</span>
-                        <span className="text-description">{formatTrafficBytes(a.bytes)}</span>
-                      </span>
-                    </li>
-                  ))}
-                  {assetsOtherReqs > 0 && (
-                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
-                      <span
-                        aria-hidden
-                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
-                        style={{ width: `${maxAsset > 0 ? Math.max(3, (assetsOtherReqs / maxAsset) * 100) : 0}%` }}
-                      />
-                      <span className="relative min-w-0 truncate text-xs text-description">{et.cards.other}</span>
-                      <span className="relative flex shrink-0 items-center gap-2.5 font-mono text-xs tabular-nums">
-                        <span className="font-medium text-description">{formatTrafficCount(assetsOtherReqs, lang)}</span>
-                        <span className="text-helper">{formatTrafficBytes(assetsOtherBytes)}</span>
-                      </span>
-                    </li>
-                  )}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* Quarantined Probes & Scans */}
-        <div className="border-b border-border-light">
-          <button
-            type="button"
-            aria-expanded={probesOpen}
-            onClick={() => setProbesOpen((v) => !v)}
-            className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
-          >
-            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-              <span className="text-[13.5px] font-medium text-title">{et.accordions.probesTitle}</span>
-              <span className="font-desc text-[12.5px] tabular-nums text-description">
-                {et.accordions.probesSummary(formatTrafficCount(summary.probe_requests, lang))}
-              </span>
-            </div>
-            <span className="inline-flex shrink-0 items-center gap-1 font-desc text-xs text-description">
-              {probesOpen ? et.accordions.hide : et.accordions.show}
-              {probesOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-            </span>
-          </button>
-          {probesOpen && (
-            <div className="pb-3.5">
-              {shownProbes.length === 0 && probesOther === 0 ? (
-                <p className="font-desc text-xs text-helper">{et.accordions.probesEmpty}</p>
-              ) : (
-                <div className="grid grid-cols-1 gap-x-3 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                  {shownProbes.map((p) => (
-                    <div key={p.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
-                      <span
-                        aria-hidden
-                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
-                        style={{ width: `${maxProbe > 0 ? Math.max(4, (p.count / maxProbe) * 100) : 0}%` }}
-                      />
-                      <span className="relative min-w-0 truncate font-mono text-xs text-title" title={p.key}>
-                        {p.key}
-                      </span>
-                      <span className="relative shrink-0 font-mono text-xs font-medium tabular-nums text-title">
-                        {formatTrafficCount(p.count, lang)}
-                      </span>
-                    </div>
-                  ))}
-                  {probesOther > 0 && (
-                    <div className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
-                      <span
-                        aria-hidden
-                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
-                        style={{ width: `${maxProbe > 0 ? Math.max(4, (probesOther / maxProbe) * 100) : 0}%` }}
-                      />
-                      <span className="relative min-w-0 truncate text-xs text-description">{et.cards.other}</span>
-                      <span className="relative shrink-0 font-mono text-xs font-medium tabular-nums text-description">
-                        {formatTrafficCount(probesOther, lang)}
-                      </span>
-                    </div>
+      {(hasAnyTraffic || redirects.length > 0) && (
+        <section aria-label={et.accordions.label} className="mt-7 border-t border-border-light">
+          {/* Static Assets */}
+          {hasAnyTraffic && (
+            <div className="border-b border-border-light">
+              <button
+                type="button"
+                aria-expanded={assetsOpen}
+                aria-controls="edge-assets-panel"
+                onClick={() => setAssetsOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
+              >
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <span className="text-[13.5px] font-medium text-title">{et.accordions.assetsTitle}</span>
+                  <span className="font-desc text-[12.5px] tabular-nums text-description">
+                    {et.accordions.assetsSummary(
+                      formatTrafficCount(summary.asset_requests, lang),
+                      formatTrafficBytes(summary.asset_bytes),
+                    )}
+                  </span>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1 font-desc text-xs text-description">
+                  {assetsOpen ? et.accordions.hide : et.accordions.show}
+                  {assetsOpen ? <ChevronUp aria-hidden className="size-3.5" /> : <ChevronDown aria-hidden className="size-3.5" />}
+                </span>
+              </button>
+              {assetsOpen && (
+                <div id="edge-assets-panel" className="pb-3.5">
+                  {shownAssets.length === 0 && assetsOtherReqs === 0 ? (
+                    <p className="font-desc text-xs text-helper">{et.accordions.assetsEmpty}</p>
+                  ) : (
+                    <ul className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
+                      {shownAssets.map((a) => (
+                        <li key={a.path} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                          <span
+                            aria-hidden
+                            className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
+                            style={{ width: `${maxAsset > 0 ? Math.max(3, (a.requests / maxAsset) * 100) : 0}%` }}
+                          />
+                          <span className="relative min-w-0 truncate font-mono text-xs text-title" title={a.path}>
+                            {a.path}
+                          </span>
+                          <span className="relative flex shrink-0 items-center gap-2.5 font-mono text-xs tabular-nums">
+                            <span className="font-medium text-title">{formatTrafficCount(a.requests, lang)}</span>
+                            <span className="text-description">{formatTrafficBytes(a.bytes)}</span>
+                          </span>
+                        </li>
+                      ))}
+                      {assetsOtherReqs > 0 && (
+                        <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                          <span
+                            aria-hidden
+                            className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                            style={{ width: `${maxAsset > 0 ? Math.max(3, (assetsOtherReqs / maxAsset) * 100) : 0}%` }}
+                          />
+                          <span className="relative min-w-0 truncate text-xs text-description">{et.cards.other}</span>
+                          <span className="relative flex shrink-0 items-center gap-2.5 font-mono text-xs tabular-nums">
+                            <span className="font-medium text-description">{formatTrafficCount(assetsOtherReqs, lang)}</span>
+                            <span className="text-helper">{formatTrafficBytes(assetsOtherBytes)}</span>
+                          </span>
+                        </li>
+                      )}
+                    </ul>
                   )}
                 </div>
               )}
             </div>
           )}
-        </div>
 
-        {/* Active Edge Redirects (visible whenever >=1 redirect rule exists) */}
-        {redirects.length > 0 && (
-          <div className="border-b border-border-light">
-            <button
-              type="button"
-              aria-expanded={redirectsOpen}
-              onClick={() => setRedirectsOpen((v) => !v)}
-              className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
-            >
-              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                <span className="text-[13.5px] font-medium text-title">{et.redirects.sectionTitle}</span>
-                <span className="font-desc text-[12.5px] tabular-nums text-description">
-                  {et.redirects.sectionSummary(redirects.length)}
+          {/* Quarantined Probes & Scans */}
+          {hasAnyTraffic && (
+            <div className="border-b border-border-light">
+              <button
+                type="button"
+                aria-expanded={probesOpen}
+                aria-controls="edge-probes-panel"
+                onClick={() => setProbesOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
+              >
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <span className="text-[13.5px] font-medium text-title">{et.accordions.probesTitle}</span>
+                  <span className="font-desc text-[12.5px] tabular-nums text-description">
+                    {et.accordions.probesSummary(formatTrafficCount(summary.probe_requests, lang))}
+                  </span>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1 font-desc text-xs text-description">
+                  {probesOpen ? et.accordions.hide : et.accordions.show}
+                  {probesOpen ? <ChevronUp aria-hidden className="size-3.5" /> : <ChevronDown aria-hidden className="size-3.5" />}
                 </span>
-              </div>
-              <span className="inline-flex shrink-0 items-center gap-1 font-desc text-xs text-description">
-                {redirectsOpen ? et.accordions.hide : et.accordions.show}
-                {redirectsOpen ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-              </span>
-            </button>
-            {redirectsOpen && (
-              <div className="pb-3.5">
-                <ul className="flex flex-col gap-1.5">
-                  {redirects.map((red) => (
-                    <li key={red.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-fill-weak px-3 py-2">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2 font-mono text-xs">
-                        <span className="truncate font-medium text-title">{red.source_path}</span>
-                        <span className="rounded bg-success-bg px-1.5 py-0.5 text-[11px] text-success-fg">
-                          {red.status_code} → {red.target_url}
-                        </span>
-                      </div>
-                      {canEdit && (
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <Button size="sm" variant="ghost" onClick={() => openRedirectFor(red.source_path, red)}>
-                            {et.redirects.edit}
-                          </Button>
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={`${et.redirects.remove} ${red.source_path}`}
-                            disabled={deleteRedirect.isPending}
-                            onClick={() => deleteRedirect.mutate(red)}
-                          >
-                            <Trash2 className="size-3.5 text-description" />
-                          </Button>
-                        </div>
+              </button>
+              {probesOpen && (
+                <div id="edge-probes-panel" className="pb-3.5">
+                  {shownProbes.length === 0 && probesOther === 0 ? (
+                    <p className="font-desc text-xs text-helper">{et.accordions.probesEmpty}</p>
+                  ) : (
+                    <ul className="grid grid-cols-1 gap-x-3 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
+                      {shownProbes.map((p) => (
+                        <li key={p.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                          <span
+                            aria-hidden
+                            className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill"
+                            style={{ width: `${maxProbe > 0 ? Math.max(4, (p.count / maxProbe) * 100) : 0}%` }}
+                          />
+                          <span className="relative min-w-0 truncate font-mono text-xs text-title" title={p.key}>
+                            {p.key}
+                          </span>
+                          <span className="relative shrink-0 font-mono text-xs font-medium tabular-nums text-title">
+                            {formatTrafficCount(p.count, lang)}
+                          </span>
+                        </li>
+                      ))}
+                      {probesOther > 0 && (
+                        <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                          <span
+                            aria-hidden
+                            className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                            style={{ width: `${maxProbe > 0 ? Math.max(4, (probesOther / maxProbe) * 100) : 0}%` }}
+                          />
+                          <span className="relative min-w-0 truncate text-xs text-description">{et.cards.other}</span>
+                          <span className="relative shrink-0 font-mono text-xs font-medium tabular-nums text-description">
+                            {formatTrafficCount(probesOther, lang)}
+                          </span>
+                        </li>
                       )}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Active Edge Redirects (visible whenever >=1 redirect rule exists) */}
+          {redirects.length > 0 && (
+            <div className="border-b border-border-light">
+              <button
+                type="button"
+                aria-expanded={redirectsOpen}
+                aria-controls="edge-redirects-panel"
+                onClick={() => setRedirectsOpen((v) => !v)}
+                className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
+              >
+                <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <span className="text-[13.5px] font-medium text-title">{et.redirects.sectionTitle}</span>
+                  <span className="font-desc text-[12.5px] tabular-nums text-description">
+                    {et.redirects.sectionSummary(redirects.length)}
+                  </span>
+                </div>
+                <span className="inline-flex shrink-0 items-center gap-1 font-desc text-xs text-description">
+                  {redirectsOpen ? et.accordions.hide : et.accordions.show}
+                  {redirectsOpen ? <ChevronUp aria-hidden className="size-3.5" /> : <ChevronDown aria-hidden className="size-3.5" />}
+                </span>
+              </button>
+              {redirectsOpen && (
+                <div id="edge-redirects-panel" className="pb-3.5">
+                  <ul className="flex flex-col gap-1.5">
+                    {redirects.map((red) => (
+                      <li key={red.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-fill-weak px-3 py-2">
+                        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 font-mono text-xs">
+                          <span className="max-w-full truncate font-medium text-title" title={red.source_path}>
+                            {red.source_path}
+                          </span>
+                          <span
+                            className="max-w-full truncate rounded bg-success-bg px-1.5 py-0.5 text-[11px] text-success-fg"
+                            title={`${red.status_code} → ${red.target_url}`}
+                          >
+                            {red.status_code} → {red.target_url}
+                          </span>
+                        </div>
+                        {canEdit && (
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <Button size="sm" variant="ghost" onClick={() => openRedirectFor(red.source_path, red)}>
+                              {et.redirects.edit}
+                            </Button>
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              aria-label={`${et.redirects.remove} ${red.source_path}`}
+                              disabled={isMutating}
+                              onClick={() => deleteRedirect.mutate(red)}
+                            >
+                              <Trash2 aria-hidden className="size-3.5 text-description" />
+                            </Button>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Privacy Footer */}
       <footer className="mt-4.5 flex flex-wrap items-center justify-between gap-2 font-desc text-xs text-helper">
@@ -1005,42 +1070,37 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
       </footer>
 
       {/* Edge Redirect Upsert / Delete Dialog */}
-      <Dialog open={modal !== null} onOpenChange={(open) => { if (!open) setModal(null) }}>
+      <Dialog open={modal !== null} onOpenChange={(open) => { if (!open && !isMutating) setModal(null) }}>
         {modal && (
           <DialogContent
             title={modal.existingId ? et.redirects.editTitle : et.redirects.title}
             description={et.redirects.description}
+            dismissible={!isMutating}
             footer={
               <div className="flex w-full items-center justify-between gap-2">
                 <div>
                   {modal.existingId && (
                     <Button
-                      variant="ghost"
-                      className="text-danger-fg hover:text-danger-fg"
-                      disabled={deleteRedirect.isPending || upsertRedirect.isPending}
+                      variant="danger-ghost"
+                      disabled={isMutating}
                       onClick={() => {
                         const existing = redirects.find((r) => r.id === modal.existingId)
                         if (existing) deleteRedirect.mutate(existing)
                       }}
                     >
-                      <Trash2 className="size-3.5" />
+                      <Trash2 aria-hidden className="size-3.5" />
                       {et.redirects.remove}
                     </Button>
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <Button variant="secondary" onClick={() => setModal(null)} disabled={upsertRedirect.isPending}>
+                  <Button variant="secondary" onClick={() => setModal(null)} disabled={isMutating}>
                     {et.redirects.cancel}
                   </Button>
                   <Button
-                    disabled={upsertRedirect.isPending || !modal.sourcePath.trim() || !modal.targetUrl.trim()}
-                    onClick={() =>
-                      upsertRedirect.mutate({
-                        source_path: modal.sourcePath.trim(),
-                        target_url: modal.targetUrl.trim(),
-                        status_code: modal.statusCode,
-                      })
-                    }
+                    type="submit"
+                    form="edge-redirect-form"
+                    disabled={isMutating || !modal.sourcePath.trim() || !modal.targetUrl.trim()}
                   >
                     {et.redirects.save}
                   </Button>
@@ -1049,34 +1109,41 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
             }
           >
             <form
+              id="edge-redirect-form"
               className="flex flex-col gap-4"
               onSubmit={(e) => {
                 e.preventDefault()
-                if (!modal.sourcePath.trim() || !modal.targetUrl.trim()) return
-                upsertRedirect.mutate({
-                  source_path: modal.sourcePath.trim(),
-                  target_url: modal.targetUrl.trim(),
-                  status_code: modal.statusCode,
-                })
+                submitRedirect()
               }}
             >
-              <Field htmlFor="edge-redirect-source" label={et.redirects.sourceLabel} hint={et.redirects.sourceHint}>
+              <Field
+                htmlFor="edge-redirect-source"
+                label={et.redirects.sourceLabel}
+                hint={et.redirects.sourceHint}
+                error={modal.error && modal.error.toLowerCase().includes('source_path') ? modal.error : undefined}
+              >
                 <Input
                   id="edge-redirect-source"
                   value={modal.sourcePath}
-                  onChange={(e) => setModal((cur) => (cur ? { ...cur, sourcePath: e.target.value } : cur))}
+                  onChange={(e) => setModal((cur) => (cur ? { ...cur, sourcePath: e.target.value, error: undefined } : cur))}
                   placeholder={et.redirects.sourcePlaceholder}
-                  disabled={modal.lockSource}
+                  disabled={modal.lockSource || isMutating}
                   autoFocus={!modal.lockSource}
                   className="font-mono"
                 />
               </Field>
-              <Field htmlFor="edge-redirect-target" label={et.redirects.targetLabel} hint={et.redirects.targetHint}>
+              <Field
+                htmlFor="edge-redirect-target"
+                label={et.redirects.targetLabel}
+                hint={et.redirects.targetHint}
+                error={modal.error && !modal.error.toLowerCase().includes('source_path') ? modal.error : undefined}
+              >
                 <Input
                   id="edge-redirect-target"
                   value={modal.targetUrl}
-                  onChange={(e) => setModal((cur) => (cur ? { ...cur, targetUrl: e.target.value } : cur))}
+                  onChange={(e) => setModal((cur) => (cur ? { ...cur, targetUrl: e.target.value, error: undefined } : cur))}
                   placeholder={et.redirects.targetPlaceholder}
+                  disabled={isMutating}
                   autoFocus={Boolean(modal.lockSource)}
                   className="font-mono"
                 />
@@ -1085,7 +1152,8 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 <NativeSelect
                   id="edge-redirect-status"
                   value={String(modal.statusCode)}
-                  onChange={(e) => setModal((cur) => (cur ? { ...cur, statusCode: Number(e.target.value) } : cur))}
+                  disabled={isMutating}
+                  onChange={(e) => setModal((cur) => (cur ? { ...cur, statusCode: Number(e.target.value), error: undefined } : cur))}
                 >
                   <option value="301">{et.redirects.statusOptions[301]}</option>
                   <option value="302">{et.redirects.statusOptions[302]}</option>
@@ -1124,7 +1192,7 @@ function HorizonLane({
   hoverIdx: number | null
   onHover: (idx: number | null) => void
 }) {
-  const handleMove = (e: React.MouseEvent<SVGSVGElement>) => {
+  const handleMove = (e: React.PointerEvent<SVGSVGElement>) => {
     if (count <= 0) return
     const rect = e.currentTarget.getBoundingClientRect()
     if (rect.width <= 0) return
@@ -1133,19 +1201,22 @@ function HorizonLane({
     onHover(idx)
   }
 
-  const cursorX = hoverIdx !== null && count > 1 ? (hoverIdx / (count - 1)) * 800 : hoverIdx === 0 ? 400 : null
+  const validHover = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < count ? hoverIdx : null
+  const cursorX = validHover !== null ? (count > 1 ? (validHover / (count - 1)) * 800 : 400) : null
 
   return (
-    <div className="grid grid-cols-[70px_minmax(0,1fr)_48px] items-center gap-2 sm:grid-cols-[76px_minmax(0,1fr)_88px] sm:gap-3.5">
-      <div className="flex items-center gap-1.5 font-desc text-xs text-subtitle">
-        <span className="size-[7px] shrink-0 rounded-full" style={{ background: color }} />
+    <div className="grid grid-cols-[64px_minmax(0,1fr)_64px] items-center gap-2 sm:grid-cols-[76px_minmax(0,1fr)_88px] sm:gap-3.5">
+      <div className="flex min-w-0 items-center gap-1.5 font-desc text-xs text-subtitle">
+        <span aria-hidden className="size-[7px] shrink-0 rounded-full" style={{ background: color }} />
         <span className="truncate">{label}</span>
       </div>
       <svg
+        role="img"
+        aria-label={`${label}: ${total}, ${peak}`}
         className="block h-12 w-full overflow-visible"
         viewBox="0 0 800 48"
         preserveAspectRatio="none"
-        onMouseMove={handleMove}
+        onPointerMove={handleMove}
       >
         <line x1="0" y1="47.5" x2="800" y2="47.5" stroke="var(--chart-grid)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
         {path.area && <path d={path.area} fill={color} fillOpacity={fillOpacity} />}
@@ -1172,9 +1243,11 @@ function HorizonLane({
           />
         )}
       </svg>
-      <div className="text-right tabular-nums">
-        <span className={cn('block font-mono text-[12.5px] font-medium text-title', totalClassName)}>{total}</span>
-        <span className="hidden font-mono text-[10.5px] text-helper sm:block">{peak}</span>
+      <div className="min-w-0 text-right tabular-nums">
+        <span className={cn('block truncate font-mono text-[12.5px] font-medium text-title', totalClassName)} title={total}>
+          {total}
+        </span>
+        <span className="hidden truncate font-mono text-[10.5px] text-helper sm:block">{peak}</span>
       </div>
     </div>
   )

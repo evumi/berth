@@ -74,6 +74,7 @@ function ServiceLayout() {
   const onSettings = /\/settings\/?$/.test(path)
   const onBackups = /\/backups\/?$/.test(path)
   const onOtel = /\/otel\/?$/.test(path)
+  const onAnalytics = /\/analytics\/?$/.test(path)
   // A deployment's own page carries its actions (open, cancel, rollback, redeploy this version)
   // and its environment, so the service-level picker and buttons would only repeat them.
   const onDeploymentDetail = /\/deployments\/[^/]+\/?$/.test(path)
@@ -161,9 +162,12 @@ function ServiceLayout() {
                     return
                   }
                   const envPart = id === envs.find((x) => x.kind === 'production')?.id ? {} : { env: id }
-                  // Settings and backups keep their section; OTel keeps ?tab=errors (dropping the old env's ?issue=).
+                  // Settings and backups keep their section; OTel keeps ?tab=errors (dropping the old env's ?issue=);
+                  // Analytics keeps ?tab=evumi when switching environments.
                   const keepTab =
-                    ((onSettings || onBackups) && search.tab) || (onOtel && search.tab === 'errors')
+                    ((onSettings || onBackups) && search.tab) ||
+                    (onOtel && search.tab === 'errors') ||
+                    (onAnalytics && search.tab === 'evumi')
                       ? { tab: search.tab }
                       : {}
                   navigate({ to: '.', search: { ...keepTab, ...envPart }, replace: true })

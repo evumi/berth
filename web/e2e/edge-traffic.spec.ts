@@ -39,9 +39,11 @@ test('edge traffic renders default Edge tab, switches ranges, manages 404 redire
   await expect(page.getByRole('heading', { name: '来源域名' })).toBeVisible()
   await expect(page.getByRole('heading', { name: '状态码明细' })).toBeVisible()
 
-  // Quarantined probes visible in collapsible section, NOT in broken links
+  // Quarantined probes visible in collapsible section, NOT inside Broken Links card
+  const brokenCard = page.getByRole('heading', { name: /失效链接/ }).locator('..').locator('..')
+  await expect(brokenCard.getByText('/old-pricing', { exact: true })).toBeVisible()
+  await expect(brokenCard.getByText('/.env', { exact: true })).toHaveCount(0)
   await expect(page.getByText('/.env', { exact: true })).toBeVisible()
-  await expect(page.getByText('/old-pricing', { exact: true })).toBeVisible()
 
   // Expand static assets accordion
   await page.getByRole('button', { name: /静态资源/ }).click()
@@ -60,10 +62,15 @@ test('edge traffic renders default Edge tab, switches ranges, manages 404 redire
   await expect(chart.getByText(/按天聚合/)).toBeVisible()
 
   // One-click Add Redirect on /old-pricing 404 row
-  const brokenRow = page.locator('li', { hasText: '/old-pricing' }).first()
+  const brokenRow = brokenCard.locator('li', { hasText: '/old-pricing' }).first()
   await brokenRow.getByRole('button', { name: '添加重定向' }).click()
   const dialog = page.getByRole('dialog', { name: '添加边缘重定向' })
   await expect(dialog).toBeVisible()
+  // Self-loop displays inline validation error inside dialog
+  await dialog.getByLabel('目标地址').fill('/old-pricing')
+  await dialog.getByRole('button', { name: '保存重定向' }).click()
+  await expect(dialog.getByText(/loop/i)).toBeVisible()
+  // Valid target succeeds
   await dialog.getByLabel('目标地址').fill('/pricing')
   await dialog.getByRole('button', { name: '保存重定向' }).click()
   await expect(dialog).toHaveCount(0)
@@ -104,6 +111,11 @@ test('edge traffic fits dark theme and 390px mobile without horizontal overflow'
 
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(page.getByText('/old-pricing', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
+
+  // 30d range (large 6-digit lane totals) also fits 390px mobile without overflow
+  await page.getByRole('radio', { name: '30 天', exact: true }).click()
+  await expect(page.getByRole('radio', { name: '30 天', exact: true })).toHaveAttribute('aria-checked', 'true')
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390)
 
   if (shotDir) {
