@@ -214,6 +214,10 @@ export const zh = {
     siteStatusUnknown: '暂时无法读取数据状态',
   },
   analyticsReport: {
+    enableTitle: '启用 Evumi 分析',
+    enableBody: '此服务尚未开启 Evumi 跟踪。启用后即可连接 Evumi 实例，查看访客、来源、国家和浏览器等明细报表。',
+    enableAction: '为此服务启用 Evumi',
+    enableViewerHint: '成员或所有者可以为此服务启用 Evumi 分析。',
     connectTitle: '连接 Evumi 分析',
     connectBody: '授权一个 Evumi 实例，用来查看当前服务的访问报表并管理统计接入。',
     connectViewerHint: '成员或所有者可以连接 Evumi 实例。',

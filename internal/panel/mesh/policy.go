@@ -85,6 +85,7 @@ type policyDoc struct {
 //   - worker nodes may reach the published port range of other workers (east-west proxies);
 //   - every node may reach ControlPorts on the control node;
 //   - ingress nodes may also reach IngressControlPorts on the control node;
+//   - the control node may reach port 443 on ingress nodes (managed integrations);
 //   - ingress nodes may reach the port of every standby panel on a tailnet address;
 //   - nothing else is allowed (Headscale denies by default once a policy exists).
 //
@@ -109,7 +110,7 @@ func RenderPolicy(nodes []PolicyNode, opt PolicyOptions) ([]byte, error) {
 	}
 	ns := append([]PolicyNode(nil), nodes...)
 	sort.Slice(ns, func(i, j int) bool { return ns[i].ID < ns[j].ID })
-	var ingress, workers, workerSrc, all []string
+	var ingress, ingressHTTPS, workers, workerSrc, all []string
 	control := ""
 	for _, n := range ns {
 		ip, err := netip.ParseAddr(n.IP)
@@ -121,6 +122,7 @@ func RenderPolicy(nodes []PolicyNode, opt PolicyOptions) ([]byte, error) {
 		all = append(all, alias)
 		if n.Ingress {
 			ingress = append(ingress, alias)
+			ingressHTTPS = append(ingressHTTPS, alias+":443")
 		}
 		if n.Worker {
 			workers = append(workers, alias+":"+opt.PublishedPorts)
@@ -147,6 +149,10 @@ func RenderPolicy(nodes []PolicyNode, opt PolicyOptions) ([]byte, error) {
 	}
 	if control != "" && len(ingress) > 0 && len(opt.IngressControlPorts) > 0 {
 		doc.ACLs = append(doc.ACLs, aclRule{Action: "accept", Src: ingress, Dst: []string{controlAlias + ":" + ports(opt.IngressControlPorts)}})
+	}
+	// Control node reaches managed integrations (e.g. Evumi) through any connected ingress node's HTTPS port.
+	if control != "" && len(ingressHTTPS) > 0 {
+		doc.ACLs = append(doc.ACLs, aclRule{Action: "accept", Src: []string{controlAlias}, Dst: ingressHTTPS})
 	}
 	if standby := standbyDsts(doc.Hosts, opt.StandbyPanels); len(ingress) > 0 && len(standby) > 0 {
 		doc.ACLs = append(doc.ACLs, aclRule{Action: "accept", Src: ingress, Dst: standby})

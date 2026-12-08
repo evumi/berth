@@ -216,6 +216,10 @@ export const en: Messages = {
     siteStatusUnknown: 'Data status unavailable',
   },
   analyticsReport: {
+    enableTitle: 'Enable Evumi analytics',
+    enableBody: 'This service is not tracked by Evumi yet. Enable it to connect an Evumi instance for visitor, source, country, and browser reports.',
+    enableAction: 'Enable Evumi for this service',
+    enableViewerHint: 'A member or owner can enable Evumi analytics for this service.',
     connectTitle: 'Connect Evumi analytics',
     connectBody: 'Authorize an Evumi instance to view visit reports and manage tracking for this service.',
     connectViewerHint: 'A member or owner can connect an Evumi instance.',

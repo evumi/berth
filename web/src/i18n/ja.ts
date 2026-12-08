@@ -216,6 +216,10 @@ export const ja: Messages = {
     siteStatusUnknown: 'データ状態を取得できません',
   },
   analyticsReport: {
+    enableTitle: 'Evumi アナリティクスを有効にする',
+    enableBody: 'このサービスはまだ Evumi の計測対象になっていません。有効にすると Evumi インスタンスを接続して、訪問者・流入元・国・ブラウザのレポートを確認できます。',
+    enableAction: 'このサービスで Evumi を有効化',
+    enableViewerHint: 'メンバーまたはオーナーがこのサービスの Evumi アナリティクスを有効にできます。',
     connectTitle: 'Evumi アナリティクスを接続',
     connectBody: 'Evumi インスタンスを認可して、このサービスのアクセスレポート閲覧や計測管理を行えるようにします。',
     connectViewerHint: 'メンバーまたはオーナーが Evumi インスタンスを接続できます。',

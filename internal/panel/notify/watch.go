@@ -102,21 +102,67 @@ func (n *Notifier) Run(ctx context.Context, nodeEvery, certEvery time.Duration) 
 	}
 }
 
-// CheckNodes notifies when a node goes from online to offline: the platform admins' org, and
-// every org with live instances on it.
+// CheckNodes notifies when a node goes from online to offline and stays offline past
+// NodeOfflineGrace, subject to NodeOfflineCooldown per node: the platform admins' org, and
+// every org with live instances on it. Planned maintenance (moving/offline) is skipped.
 func (n *Notifier) CheckNodes(ctx context.Context) {
 	sys := n.store.System()
 	nodes, err := sys.ListNodes(ctx)
 	if err != nil {
 		return
 	}
+	now := n.cfg.Now()
+	seen := make(map[string]struct{}, len(nodes))
 	var down []core.Node
 	n.mu.Lock()
 	for _, nd := range nodes {
-		prev, known := n.nodeState[nd.ID]
-		n.nodeState[nd.ID] = nd.Status
-		if known && prev == core.NodeOnline && nd.Status == core.NodeOffline {
+		seen[nd.ID] = struct{}{}
+		st := n.nodeState[nd.ID]
+		if st == nil {
+			st = &nodeWatchState{}
+			n.nodeState[nd.ID] = st
+		}
+		switch nd.Status {
+		case core.NodeOnline:
+			st.seenOnline = true
+			st.alerted = false
+			st.offlineSince = time.Time{}
+		case core.NodeOffline:
+			if nd.OfflineState == core.NodeOfflineMoving || nd.OfflineState == core.NodeOfflineDone {
+				st.offlineSince = time.Time{}
+				continue
+			}
+			if !st.seenOnline || st.alerted {
+				continue
+			}
+			if st.offlineSince.IsZero() {
+				since := nd.LastSeen
+				if since.IsZero() || since.After(now) {
+					since = now
+				}
+				// Clamp pre-startup last-seen timestamps so agents get the full grace
+				// window to reconnect after a panel restart.
+				if !n.started.IsZero() && since.Before(n.started) {
+					since = n.started
+				}
+				st.offlineSince = since
+			}
+			if n.cfg.NodeOfflineGrace > 0 && now.Sub(st.offlineSince) < n.cfg.NodeOfflineGrace {
+				continue
+			}
+			st.alerted = true
+			if n.cfg.NodeOfflineCooldown > 0 && !st.lastAlertAt.IsZero() && now.Sub(st.lastAlertAt) < n.cfg.NodeOfflineCooldown {
+				continue
+			}
+			st.lastAlertAt = now
 			down = append(down, nd)
+		default:
+			st.offlineSince = time.Time{}
+		}
+	}
+	for id := range n.nodeState {
+		if _, ok := seen[id]; !ok {
+			delete(n.nodeState, id)
 		}
 	}
 	n.mu.Unlock()

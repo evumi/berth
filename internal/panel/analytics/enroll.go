@@ -23,7 +23,8 @@ const (
 	enrollIntegration  = "evumi"
 	enrollClientAuth   = "private_key_jwt"
 	enrollHostKind     = "berth"
-	problemInstance    = "instance_changed"
+	problemInstance      = "instance_changed"
+	problemOriginChanged = "origin_changed"
 	// An instance that enrolled this recently still owns its service; another instance ID is
 	// refused rather than replacing it.
 	enrollLiveWindow = 2 * enrollRefreshAfter * time.Second
@@ -207,35 +208,54 @@ func upsertEnrolled(ctx context.Context, org store.OrgStore, prov *core.Analytic
 	for i := range providers {
 		p := &providers[i]
 		switch {
-		case p.Kind != core.AnalyticsManaged:
 		case p.InstanceID == prov.InstanceID:
 			same = p
-		case p.ServiceID == prov.ServiceID && p.Status != core.AnalyticsProviderDeregistered:
+		case p.Kind == core.AnalyticsManaged && p.ServiceID == prov.ServiceID && p.Status != core.AnalyticsProviderDeregistered:
 			other = p
 		}
 	}
 	if same != nil && same.Status == core.AnalyticsProviderDeregistered {
 		return ErrDeregistered
 	}
+	originChanged := same != nil && (same.Kind != prov.Kind || providerOriginChanged(same, prov))
 	if other != nil {
 		if now.Sub(other.LastSeenAt) < enrollLiveWindow {
 			return ErrInstanceConflict
 		}
+		if err := markConnectionsReauth(ctx, org, other.ID, problemInstance); err != nil {
+			return err
+		}
 		if same == nil {
 			prov.ID = other.ID
-			if err := org.UpdateAnalyticsProvider(ctx, prov); err != nil {
-				return err
-			}
-			return markConnectionsReauth(ctx, org, other.ID)
+			return org.UpdateAnalyticsProvider(ctx, prov)
 		}
-		if err := markConnectionsReauth(ctx, org, other.ID); err != nil {
+	}
+	// Mark existing connections before mutating the provider row so a retry after a transient
+	// failure still sees the previous origin/kind and stays idempotent.
+	if originChanged {
+		if err := markConnectionsReauth(ctx, org, same.ID, problemOriginChanged); err != nil {
 			return err
 		}
 	}
 	return org.UpsertAnalyticsProvider(ctx, prov)
 }
 
-func markConnectionsReauth(ctx context.Context, org store.OrgStore, providerID string) error {
+// providerOriginChanged reports whether a managed instance moved to a different origin, issuer or
+// OAuth resource; existing refresh tokens were bound to the old target and must be re-authorized.
+func providerOriginChanged(prev, next *core.AnalyticsProvider) bool {
+	if prev.AppURL != "" && !strings.EqualFold(prev.AppURL, next.AppURL) {
+		return true
+	}
+	pm, perr := providerMetaOf(prev)
+	nm, nerr := providerMetaOf(next)
+	if perr != nil || nerr != nil {
+		return false
+	}
+	return (pm.Issuer != "" && nm.Issuer != "" && pm.Issuer != nm.Issuer) ||
+		(pm.Resource != "" && nm.Resource != "" && pm.Resource != nm.Resource)
+}
+
+func markConnectionsReauth(ctx context.Context, org store.OrgStore, providerID, problem string) error {
 	conns, err := org.AnalyticsConnections(ctx)
 	if err != nil {
 		return err
@@ -244,7 +264,7 @@ func markConnectionsReauth(ctx context.Context, org store.OrgStore, providerID s
 		if c.ProviderID != providerID || c.Status != core.AnalyticsConnectionActive {
 			continue
 		}
-		if err := org.SetAnalyticsConnectionState(ctx, c.ID, core.AnalyticsConnectionReauth, problemInstance); err != nil {
+		if err := org.SetAnalyticsConnectionState(ctx, c.ID, core.AnalyticsConnectionReauth, problem); err != nil {
 			return err
 		}
 	}

@@ -664,7 +664,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		SeqFile:            filepath.Join(c.dataDir, "route-seq"),
 		DisconnectGrace:    c.multi.offlineGrace,
 	}, log.With("component", "routing"))
-	data := newP2(c.p2, db, box, reg, c.publicIP, log)                              // P2 data & ecosystem (p2.go)
+	data := newP2(c.p2, db, box, reg, c.publicIP, c.multi.offlineGrace, log)        // P2 data & ecosystem (p2.go)
 	data.imports = newImports(c.imports, c.dataDir, c.publicIP, db, data, srv, log) // database dump imports (dbimport.go)
 	router.SetControl(isControlNode)
 	router.SetRelayCaps(relayCaps{reg})

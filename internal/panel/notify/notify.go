@@ -69,8 +69,22 @@ type Config struct {
 	Retries   int
 	RetryBase time.Duration
 	Timeout   time.Duration // per attempt, default 10 s
-	Log       *slog.Logger
-	Now       func() time.Time
+	// NodeOfflineGrace is how long a node must remain offline before node.offline is sent
+	// (0 alerts immediately on the first offline check). Production wires this to the
+	// cluster's offline-grace so agent self-updates and brief network blips do not page.
+	NodeOfflineGrace time.Duration
+	// NodeOfflineCooldown suppresses repeat node.offline alerts for the same flapping node
+	// within this window (0 defaults to 15m when NodeOfflineGrace > 0; negative disables cooldown).
+	NodeOfflineCooldown time.Duration
+	Log                 *slog.Logger
+	Now                 func() time.Time
+}
+
+type nodeWatchState struct {
+	seenOnline   bool
+	alerted      bool
+	offlineSince time.Time
+	lastAlertAt  time.Time
 }
 
 // Notifier sends events and holds the channel configuration logic.
@@ -83,10 +97,11 @@ type Notifier struct {
 	box      Box
 	http     *http.Client
 	log      *slog.Logger
+	started  time.Time
 	wg       sync.WaitGroup
 
 	mu        sync.Mutex
-	nodeState map[string]core.NodeStatus
+	nodeState map[string]*nodeWatchState
 	certSent  map[string]bool // cert id|not_after or domain id|error
 
 	refs    refLocks // telegram.go: one delivery per card subject at a time
@@ -116,14 +131,17 @@ func New(cfg Config, st store.Store, box Box) *Notifier {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.NodeOfflineGrace > 0 && cfg.NodeOfflineCooldown == 0 {
+		cfg.NodeOfflineCooldown = 15 * time.Minute
+	}
 	return &Notifier{
-		cfg: cfg, store: st, box: box, log: cfg.Log,
+		cfg: cfg, store: st, box: box, log: cfg.Log, started: cfg.Now(),
 		http: outbound.Client(outbound.Options{
 			Timeout:      cfg.Timeout,
 			NoRedirects:  true,
 			AllowPrivate: cfg.AllowPrivate,
 		}),
-		nodeState: map[string]core.NodeStatus{}, certSent: map[string]bool{},
+		nodeState: map[string]*nodeWatchState{}, certSent: map[string]bool{},
 	}
 }
 

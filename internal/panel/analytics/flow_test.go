@@ -281,6 +281,17 @@ func (o *fakeOrg) SetAnalyticsConnectionSites(_ context.Context, id, siteCacheJS
 	return nil
 }
 
+func (o *fakeOrg) SetAnalyticsConnectionState(_ context.Context, id, status, problem string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	c, ok := o.conns[id]
+	if !ok {
+		return core.ErrNotFound
+	}
+	c.Status, c.ProblemCode = status, problem
+	return nil
+}
+
 func (o *fakeOrg) DeleteAnalyticsBinding(_ context.Context, serviceID, envID string) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -359,6 +370,7 @@ type fakeEvumi struct {
 	siteCreates   int
 	grantScopes   []string
 	grantID       string
+	refreshError  string
 }
 
 func newFakeEvumi(t *testing.T) *fakeEvumi {
@@ -535,6 +547,15 @@ func (f *fakeEvumi) token(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := r.ParseForm(); err != nil {
 		f.t.Fatal(err)
+	}
+	if r.Form.Get("grant_type") == "refresh_token" {
+		if f.refreshError != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSON(w, map[string]string{"error": f.refreshError})
+			return
+		}
+		writeJSON(w, map[string]any{"access_token": "AT2", "refresh_token": "RT3", "expires_in": 3600})
+		return
 	}
 	sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
 	if base64.RawURLEncoding.EncodeToString(sum[:]) != f.challenge {
@@ -783,4 +804,50 @@ func TestReportBody(t *testing.T) {
 	if _, err := reportBody([]byte(strings.Repeat("a", reportBodyLimit+1))); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("oversized body err = %v", err)
 	}
+}
+
+func TestRefreshErrorsMapInvalidTargetToReauthAndKeepDiagnosticCause(t *testing.T) {
+	t.Run("invalid_target marks connection reauth", func(t *testing.T) {
+		e := newTestEnv(t)
+		state := e.connect(t)
+		if _, err := e.svc.Callback(context.Background(), CallbackRequest{UserID: "usr_1", State: state, Code: "code_ok", Iss: e.evu.srv.URL}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range e.org.conns {
+			c.AccessExpiresAt = testNow.Add(-time.Minute)
+		}
+		e.evu.refreshError = "invalid_target"
+		_, err := e.svc.Report(context.Background(), ReportRequest{
+			OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", Card: "overview", DataDomain: "example.com",
+		})
+		if !errors.Is(err, ErrReauthRequired) {
+			t.Fatalf("report err = %v, want ErrReauthRequired", err)
+		}
+		for _, c := range e.org.conns {
+			if c.Status != core.AnalyticsConnectionReauth || c.ProblemCode != problemInvalidTarget {
+				t.Fatalf("connection = %+v, want status=%s problem=%s", c, core.AnalyticsConnectionReauth, problemInvalidTarget)
+			}
+		}
+	})
+
+	t.Run("other oauth error preserves code in unavailable error", func(t *testing.T) {
+		e := newTestEnv(t)
+		state := e.connect(t)
+		if _, err := e.svc.Callback(context.Background(), CallbackRequest{UserID: "usr_1", State: state, Code: "code_ok", Iss: e.evu.srv.URL}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range e.org.conns {
+			c.AccessExpiresAt = testNow.Add(-time.Minute)
+		}
+		e.evu.refreshError = "invalid_client"
+		_, err := e.svc.Report(context.Background(), ReportRequest{
+			OrgID: "org_1", ServiceID: "svc_1", EnvironmentID: "env_1", Card: "overview", DataDomain: "example.com",
+		})
+		if !errors.Is(err, ErrProviderUnavailable) {
+			t.Fatalf("report err = %v, want ErrProviderUnavailable", err)
+		}
+		if !strings.Contains(err.Error(), `oauth_error="invalid_client"`) {
+			t.Fatalf("err = %q, want oauth_error diagnostic", err.Error())
+		}
+	})
 }

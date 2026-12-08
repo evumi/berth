@@ -9,7 +9,7 @@ export function AnalyticsSkeleton() {
         <Skeleton className="h-8 w-64 max-w-full rounded-full" />
       </div>
       <div>
-        <div className="grid grid-cols-2 gap-x-6 gap-y-4 border-y border-border-light py-4 sm:grid-cols-3 lg:grid-cols-6">
+        <div className="grid grid-cols-2 gap-x-6 gap-y-4 pb-2 pt-1 sm:grid-cols-3 lg:grid-cols-6">
           {Array.from({ length: 6 }, (_, i) => <div key={i}>
             <Skeleton className="h-3 w-16 max-w-full" />
             <Skeleton className="mt-2 h-6 w-16" />
@@ -19,9 +19,9 @@ export function AnalyticsSkeleton() {
           <Skeleton className="h-[240px] w-full rounded-md" />
         </div>
       </div>
-      <div className="grid gap-x-10 gap-y-8 border-t border-border-light pt-6 lg:grid-cols-2">
+      <div className="grid gap-x-10 gap-y-8 pt-2 lg:grid-cols-2">
         {Array.from({ length: 4 }, (_, i) => <div key={i}>
-          <div className="flex h-10 items-center justify-between border-b border-border-light">
+          <div className="mb-1.5 flex h-9 items-center justify-between">
             <Skeleton className="h-4 w-24" />
             <Skeleton className="h-3 w-10" />
           </div>

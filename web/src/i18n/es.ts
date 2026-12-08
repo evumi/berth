@@ -216,6 +216,10 @@ export const es: Messages = {
     siteStatusUnknown: 'Estado de datos no disponible',
   },
   analyticsReport: {
+    enableTitle: 'Activar analítica de Evumi',
+    enableBody: 'Este servicio aún no está registrado en Evumi. Actívalo para conectar una instancia de Evumi y ver reportes de visitantes, fuentes, países y navegadores.',
+    enableAction: 'Activar Evumi para este servicio',
+    enableViewerHint: 'Un miembro o propietario puede activar la analítica de Evumi para este servicio.',
     connectTitle: 'Conectar analítica de Evumi',
     connectBody: 'Autoriza una instancia de Evumi para ver reportes de visitas y gestionar el seguimiento de este servicio.',
     connectViewerHint: 'Un miembro o propietario puede conectar una instancia de Evumi.',

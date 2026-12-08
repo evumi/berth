@@ -112,8 +112,9 @@ const (
 	purposeRefresh = "analytics-refresh"
 	purposeAccess  = "analytics-access"
 
-	problemInvalidGrant = "invalid_grant"
-	problemUnauthorized = "unauthorized"
+	problemInvalidGrant  = "invalid_grant"
+	problemInvalidTarget = "invalid_target"
+	problemUnauthorized  = "unauthorized"
 )
 
 // Scopes the OAuth request may ask for. offline_access is always added so Evumi issues a
