@@ -57,12 +57,12 @@ jobs:
   worker:
     needs: scope
     if: needs.scope.outputs.run_worker_fullstack == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       GOTOOLCHAIN: auto
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Use umask 022
         run: |
           echo 'umask 022' > "$RUNNER_TEMP/umask.sh"

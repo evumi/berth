@@ -104,7 +104,7 @@ permissions:
 jobs:
   scope:
     name: Compute CI scope
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       force_full: ${{ steps.classify.outputs.force_full }}
@@ -134,7 +134,7 @@ jobs:
       web_e2e_shard_total: ${{ steps.classify.outputs.web_e2e_shard_total }}
       web_e2e_specs: ${{ steps.classify.outputs.web_e2e_specs }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           # Shallow checkout suffices: static dependency graphs read working-tree sources
           # and changed files come from the GitHub PR API.

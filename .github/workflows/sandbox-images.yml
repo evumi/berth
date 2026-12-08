@@ -1,0 +1,68 @@
+name: Sandbox Images
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "images/sandbox-code-interpreter/**"
+      - ".github/workflows/sandbox-images.yml"
+  pull_request:
+    paths:
+      - "images/sandbox-code-interpreter/**"
+      - ".github/workflows/sandbox-images.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-images-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-interpreter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && github.repository == 'evumi/berth'
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+
+      - name: Build (and push on main/tag)
+        env:
+          SHOULD_PUSH: ${{ github.event_name != 'pull_request' && github.repository == 'evumi/berth' }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          image="ghcr.io/evumi/berth-sandbox-code-interpreter"
+          if [ "$SHOULD_PUSH" = "true" ]; then
+            tags="--tag ${image}:latest --tag ${image}:sha-${SHA:0:12}"
+            if [ "$REF_TYPE" = "tag" ]; then
+              tags="${tags} --tag ${image}:${REF_NAME}"
+            fi
+            # shellcheck disable=SC2086
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --push \
+              --label "org.opencontainers.image.source=https://github.com/evumi/berth" \
+              --label "org.opencontainers.image.licenses=Apache-2.0" \
+              $tags \
+              images/sandbox-code-interpreter
+          else
+            docker buildx build \
+              --platform linux/amd64 \
+              images/sandbox-code-interpreter
+          fi

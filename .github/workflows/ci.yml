@@ -48,7 +48,7 @@ jobs:
     name: Go (${{ matrix.shard }}/${{ matrix.total }})
     needs: scope
     if: needs.scope.outputs.run_go == 'true' && needs.scope.outputs.go_matrix != '[]'
-    runs-on: sengi-basic-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       valkey:
@@ -60,7 +60,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.scope.outputs.go_matrix) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Use umask 022
         # Sengi runners start jobs with umask 077; restore standard 022/0644/0755 modes.
         run: |
@@ -111,10 +111,10 @@ jobs:
     name: Web (typecheck, vitest, build)
     needs: scope
     if: needs.scope.outputs.run_web == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           # Fetch merge commit + base parent so `vitest run --changed HEAD^1` can diff cleanly,
           # and tags so docsgen/web resolve the latest release version instead of vX.Y.Z.
@@ -161,10 +161,10 @@ jobs:
     name: CLI (race, vet, build)
     needs: scope
     if: needs.scope.outputs.run_cli == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Use umask 022
         run: |
           echo 'umask 022' > "$RUNNER_TEMP/umask.sh"
@@ -187,10 +187,10 @@ jobs:
     name: Go SDKs
     needs: scope
     if: needs.scope.outputs.run_go_sdk == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
@@ -208,10 +208,10 @@ jobs:
     name: JS SDKs & Worker router
     needs: scope
     if: needs.scope.outputs.run_js_sdk == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: ${{ env.BUN_VERSION }}
@@ -239,10 +239,10 @@ jobs:
     name: Docs generator
     needs: scope
     if: needs.scope.outputs.run_docsgen == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-tags: true
       - uses: actions/setup-go@v6
@@ -261,10 +261,10 @@ jobs:
     name: CI script unit tests
     needs: scope
     if: needs.scope.outputs.run_ci_scripts == 'true'
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Run Python CI unit tests
         run: python3 -B -m unittest discover -s scripts/ci -p 'test_*.py' -v
 
@@ -272,7 +272,7 @@ jobs:
     name: PR CI
     needs: [scope, go, web, cli, go-sdk, js-sdk, docsgen, ci-scripts]
     if: always() && (github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'ci:full')
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all executed CI lanes passed

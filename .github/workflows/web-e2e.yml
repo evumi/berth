@@ -67,14 +67,14 @@ jobs:
       needs.scope.outputs.web_e2e_shards != '[]' &&
       (github.event_name == 'workflow_dispatch' || vars.ENABLE_WEB_E2E_PR == 'true')
     # Four vCPUs: 4 Playwright workers saturate 2-vCPU runners and hit 20m timeouts on full shards.
-    runs-on: sengi-basic-4-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.scope.outputs.web_e2e_shards) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: pnpm/action-setup@v4
         with:
           version: '10'
@@ -104,7 +104,7 @@ jobs:
             echo "Running ${#specs[@]} selected spec(s) (shard ${SHARD_INDEX}/${SHARD_TOTAL}): ${specs[*]}"
             pnpm exec playwright test --workers=4 --shard="${SHARD_INDEX}/${SHARD_TOTAL}" "${specs[@]}"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:
           name: browser-failures-${{ matrix.shard }}
@@ -115,7 +115,7 @@ jobs:
     name: Web E2E
     needs: [scope, playwright]
     if: always()
-    runs-on: sengi-basic-2-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify executed Web E2E shards passed

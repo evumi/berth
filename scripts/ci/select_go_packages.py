@@ -89,7 +89,7 @@ BUN_PACKAGES = frozenset({
     "internal/workerbundle",
 })
 
-# Measured `-race` package test weights in seconds on sengi-basic-4-ubuntu-2404.
+# Measured `-race` package test weights in seconds on 4-vCPU ubuntu-24.04 runners.
 # Used solely for load-balancing shards; unknown testable packages default to 2s.
 PACKAGE_WEIGHTS: dict[str, int] = {
     "internal/panel/api": 290,
