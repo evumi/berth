@@ -1122,6 +1122,7 @@ func (r *Registry) recordHeartbeat(c *conn, hb *agentpb.Heartbeat) {
 	r.metrics.addNode(nodeID, at, hb)
 	r.metrics.addHTTP(nodeID, r.now(), hb)
 	r.metrics.addEdgeLatency(nodeID, r.now(), hb.GetEdge())
+	r.metrics.addEdgeTraffic(nodeID, r.now(), hb.GetEdge())
 }
 
 // ---------- metrics: heartbeats every 10 s become 1-minute points ----------
@@ -1159,6 +1160,7 @@ type metricsAgg struct {
 	httpClosedBefore int64
 	httpRates        map[string]domainRate
 	edgeLatency      map[string]nodeEdgeLatency
+	edgeTraffic      map[edgeTrafficAggKey]core.EdgeTrafficBucket
 	usage            map[string][]usageSample
 }
 
@@ -1218,7 +1220,7 @@ func (m *metricsAgg) flush(ctx context.Context, now time.Time, all bool) error {
 		}
 	}
 	m.mu.Unlock()
-	nodeErr := errors.Join(m.flushNodes(ctx, now, readyNodes), m.flushHTTP(ctx, now, all))
+	nodeErr := errors.Join(m.flushNodes(ctx, now, readyNodes), m.flushHTTP(ctx, now, all), m.flushEdgeTraffic(ctx))
 	if len(ready) == 0 {
 		return nodeErr
 	}

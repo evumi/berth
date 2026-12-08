@@ -1243,7 +1243,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	drainer := sandboxDrainer{inner: orch, sandboxes: sandboxMgr}
 	apiHandler := api.New(api.Deps{
 		Mail:  data.mail,
-		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
+		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, EdgeTraffic: srv.Registry(), IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Scaler: orch, Pauser: orch, Promoter: orch, Releases: data.notify,
@@ -1531,6 +1531,9 @@ func pruneMetrics(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
 		case <-t.C:
 			if err := db.System().PruneMetrics(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
 				log.Warn("prune metrics", "err", err)
+			}
+			if err := db.System().PruneEdgeTraffic(ctx, time.Now().Add(-core.EdgeTrafficRetention)); err != nil {
+				log.Warn("prune edge traffic", "err", err)
 			}
 		}
 	}

@@ -37,6 +37,9 @@ import type {
   AnalyticsConnection,
   AnalyticsProvider,
   AnalyticsTrackedService,
+  EdgeRedirect,
+  EdgeTrafficRange,
+  EdgeTrafficReport,
   NodeCleanupSettings,
   NodeCleanupState,
   StorageCleanupRequest,
@@ -968,6 +971,14 @@ export const api = {
   // Metrics
   httpMetrics: (org: string, service: string, environment: string, since: string) =>
     request<HTTPMetrics>(`${o(org)}/services/${id(service)}/http-metrics`, { query: { environment, since } }),
+  edgeTraffic: (org: string, service: string, params?: { environment?: string; range?: EdgeTrafficRange; tz_offset?: number }) =>
+    request<EdgeTrafficReport>(`${o(org)}/services/${id(service)}/edge-traffic`, { query: params }),
+  edgeRedirects: (org: string, service: string) =>
+    request<{ redirects: EdgeRedirect[] }>(`${o(org)}/services/${id(service)}/redirects`),
+  upsertEdgeRedirect: (org: string, service: string, body: { source_path: string; target_url: string; status_code: number }) =>
+    request<EdgeRedirect>(`${o(org)}/services/${id(service)}/redirects`, { method: 'POST', body }),
+  deleteEdgeRedirect: (org: string, service: string, redirect: string) =>
+    request<void>(`${o(org)}/services/${id(service)}/redirects/${id(redirect)}`, { method: 'DELETE' }),
   metrics: (org: string, service: string, environment?: string, since?: string) =>
     request<ServiceMetricsResponse>(`${o(org)}/services/${id(service)}/metrics`, { query: { environment, since } }).then((r) => ({
       items: r.items ?? [],

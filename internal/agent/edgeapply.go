@@ -87,6 +87,25 @@ func (r *edgeRunner) status() *agentpb.EdgeStatus {
 	}
 }
 
+func (r *edgeRunner) drainTrafficDeltas() []*agentpb.EdgeTrafficDelta {
+	if r == nil {
+		return nil
+	}
+	if srv := r.server(); srv != nil {
+		return srv.DrainTrafficDeltas()
+	}
+	return nil
+}
+
+func (r *edgeRunner) requeueTrafficDeltas(deltas []*agentpb.EdgeTrafficDelta) {
+	if r == nil || len(deltas) == 0 {
+		return
+	}
+	if srv := r.server(); srv != nil {
+		srv.RequeueTrafficDeltas(deltas)
+	}
+}
+
 func analyticsHosts(counts map[string]map[string]uint64) []*agentpb.EdgeAnalyticsHost {
 	out := make([]*agentpb.EdgeAnalyticsHost, 0, len(counts))
 	for host, c := range counts {

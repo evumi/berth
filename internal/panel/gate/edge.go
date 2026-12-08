@@ -24,11 +24,20 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 	if err != nil {
 		return nil, fmt.Errorf("revoked share links: %w", err)
 	}
-	out := &routing.EdgeInput{PanelURL: g.panelURL(), PublicKeys: g.PublicKeys(), Revoked: revoked, Hosts: map[string]routing.EdgeHost{}}
+	saltDay, salt := g.visitorSalt()
+	out := &routing.EdgeInput{
+		PanelURL:       g.panelURL(),
+		PublicKeys:     g.PublicKeys(),
+		Revoked:        revoked,
+		VisitorSaltDay: saltDay,
+		VisitorSalt:    salt,
+		Hosts:          map[string]routing.EdgeHost{},
+	}
 	type envKey struct{ org, id string }
 	envs := map[envKey]*core.Environment{}
 	projects := map[envKey]*core.Project{}
 	metas := map[[3]string]*agentpb.EdgeDeployment{}
+	redirects := map[[2]string][]core.EdgeRedirect{}
 	skip := func(err error) bool { return errors.Is(err, core.ErrNotFound) }
 	for _, d := range domains {
 		// Storage authenticates with S3 signatures and bucket policies, never preview cookies.
@@ -89,7 +98,18 @@ func (g *Gate) EdgeInput(ctx context.Context, domains []core.Domain) (*routing.E
 		if err != nil {
 			return nil, err
 		}
-		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta, Analytics: analytics}
+		rk := [2]string{d.OrgID, d.ServiceID}
+		reds, ok := redirects[rk]
+		if !ok {
+			reds, err = os.EdgeRedirects(ctx, d.ServiceID)
+			if skip(err) {
+				reds = nil
+			} else if err != nil {
+				return nil, fmt.Errorf("edge redirects: %w", err)
+			}
+			redirects[rk] = reds
+		}
+		out.Hosts[d.ID] = routing.EdgeHost{Protected: protected, Toolbar: toolbar, ForwardUser: protected && p.Protection.ForwardUser, Deployment: meta, Analytics: analytics, Redirects: reds}
 	}
 	return out, nil
 }

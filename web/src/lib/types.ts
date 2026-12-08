@@ -1073,6 +1073,82 @@ export interface HTTPMetrics {
   resolution_seconds: number
 }
 
+export type EdgeTrafficRange = 'today' | '24h' | '7d' | '30d'
+
+export interface EdgeRedirect {
+  id: string
+  org_id: string
+  service_id: string
+  source_path: string
+  target_url: string
+  status_code: number
+  created_by?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface EdgeTrafficCount {
+  key: string
+  count: number
+}
+
+export interface EdgeTrafficAsset {
+  path: string
+  requests: number
+  bytes: number
+}
+
+export interface EdgeTrafficSummary {
+  requests: number
+  pages: number
+  visitors: number
+  bytes: number
+  errors: number
+  error_rate: number
+  status_2xx: number
+  status_3xx: number
+  status_4xx: number
+  status_5xx: number
+  asset_requests: number
+  asset_bytes: number
+  probe_requests: number
+}
+
+export interface EdgeTrafficPoint {
+  at: string
+  requests: number
+  pages: number
+  errors: number
+  bytes: number
+  status_2xx: number
+  status_3xx: number
+  status_4xx: number
+  status_5xx: number
+}
+
+export interface EdgeTrafficBrokenLink {
+  path: string
+  count: number
+  redirect?: EdgeRedirect
+}
+
+export interface EdgeTrafficReport {
+  range: EdgeTrafficRange
+  bucket_seconds: number
+  from: string
+  to: string
+  ingress_nodes: number
+  summary: EdgeTrafficSummary
+  series: EdgeTrafficPoint[]
+  top_pages: EdgeTrafficCount[]
+  broken_links: EdgeTrafficBrokenLink[]
+  top_referrers: EdgeTrafficCount[]
+  status_codes: EdgeTrafficCount[]
+  top_assets: EdgeTrafficAsset[]
+  top_probes: EdgeTrafficCount[]
+  redirects: EdgeRedirect[]
+}
+
 export interface InstanceMetrics {
   instance_id: string
   points: MetricPoint[]

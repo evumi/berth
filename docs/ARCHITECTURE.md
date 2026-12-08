@@ -6297,6 +6297,32 @@ verified Cloudflare headers (`cf-ipcity`, `cf-region`, `cf-iplatitude`, `cf-iplo
 from DB-IP City Lite, which ingress nodes then load in addition to the country database (the
 country always comes from the country database; `SetGeoIP.city`, `Hello.geo_city`); see [GEO-ROUTING.md](GEO-ROUTING.md#city-headers).
 
+### Edge traffic analytics and path redirects
+
+Every ingress node's edge proxy (`internal/agent/edge`) aggregates privacy-preserving hourly HTTP
+traffic deltas per `(org_id, service_id, environment_id)` in memory and drains them on agent
+heartbeats (`EdgeStatus.traffic_deltas`). Requests are classified into three streams without
+storing cookies, client IP addresses, or query strings:
+
+- **Probes and scans** (`/.env`, `/.git/`, `/wp-login.php`, common script/backup scans, traversal
+  patterns) are quarantined into `probe_requests` and `top_probes` so scanner noise never pollutes
+  page views or 404 broken links.
+- **Static assets** (`.js`, `.css`, images, fonts, media, `/_next/static/`, `/assets/`, `/static/`)
+  are tracked with separate request and byte totals plus bounded `top_assets`.
+- **Pages and 404 broken links** record bounded `top_pages`, `broken_links`, host-only
+  `top_referrers`, and exact `status_codes`. Unique visitors are estimated with a 1024-register
+  HyperLogLog sketch (`p=10`) keyed by `HMAC-SHA256(dailySalt, clientIP || 0x00 || UA)`. The panel
+  rotates `dailySalt` per UTC day strictly in memory and pushes it via `ApplyEdge.visitor_salt`
+  (stripped before `StateFile` persistence so no salt ever touches disk), enabling element-wise
+  `max` visitor deduplication across multiple ingress nodes.
+
+The panel merges multi-node deltas into `edge_traffic_hourly` (SQLite and PostgreSQL, 30-day
+rolling retention pruned alongside metrics) and overlays unflushed in-memory deltas on
+`GET /orgs/{org}/services/{service}/edge-traffic`. Services may also configure exact-path HTTP
+redirect rules (`service_edge_redirects`, pushed via `EdgeHost.redirects` for both container and
+static hosts), evaluated at the edge after `/_berth/`, gate, WAF, and request scripts before
+backend proxying or static serving.
+
 ### Edge HTTP response cache
 
 Each ingress node's edge keeps an RFC 9111 response cache for responses the backend marks

@@ -2216,6 +2216,210 @@ on('GET', '/orgs/:org/services/:s/http-metrics', (m, _b, url) => {
   }).filter((_, i) => flag('httpmetrics', '') !== 'gap' || i !== n - 6 && i !== n - 5) })
 })
 
+const mockEdgeRedirects = new Map<string, Array<{
+  id: string; org_id: string; service_id: string; source_path: string; target_url: string; status_code: number; created_by?: string; created_at: string; updated_at: string
+}>>([
+  ['svc_web', [
+    {
+      id: 'red_mock_feed',
+      org_id: 'org_harbor',
+      service_id: 'svc_web',
+      source_path: '/blog/feed.xml.bak',
+      target_url: '/feed.xml',
+      status_code: 301,
+      created_by: 'usr_lin',
+      created_at: new Date(Date.now() - 86400_000).toISOString(),
+      updated_at: new Date(Date.now() - 86400_000).toISOString(),
+    },
+  ]],
+])
+let mockRedirectSeq = 1
+
+on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
+  const svc = F.services.find((s) => s.id === m[2])
+  if (!svc) return err(404, 'not_found', 'service not found')
+  if (flag('edgetraffic', '') === 'error') return err(503, 'unavailable', 'edge traffic unavailable')
+  const rng = (url.searchParams.get('range') || 'today') as 'today' | '24h' | '7d' | '30d'
+  if (!['today', '24h', '7d', '30d'].includes(rng)) return err(422, 'invalid', 'invalid range')
+  const redirects = mockEdgeRedirects.get(svc.id) ?? []
+  const now = new Date()
+  const curHour = new Date(Math.floor(now.getTime() / 3600_000) * 3600_000)
+  const bucketSeconds = rng === '30d' ? 86400 : rng === '7d' ? 21600 : 3600
+  const count = rng === 'today' ? Math.max(8, curHour.getHours() + 1) : rng === '24h' ? 24 : rng === '7d' ? 28 : 30
+  const to = new Date(curHour.getTime() + 3600_000)
+  const from = new Date(to.getTime() - count * bucketSeconds * 1000)
+  const empty = flag('edgetraffic', '') === 'empty' || (url.searchParams.get('environment') && url.searchParams.get('environment') !== 'env_shop_prod')
+  if (empty) {
+    return json(200, {
+      range: rng,
+      bucket_seconds: bucketSeconds,
+      from: from.toISOString(),
+      to: to.toISOString(),
+      ingress_nodes: 0,
+      summary: { requests: 0, pages: 0, visitors: 0, bytes: 0, errors: 0, error_rate: 0, status_2xx: 0, status_3xx: 0, status_4xx: 0, status_5xx: 0, asset_requests: 0, asset_bytes: 0, probe_requests: 0 },
+      series: Array.from({ length: count }, (_, i) => ({
+        at: new Date(from.getTime() + i * bucketSeconds * 1000).toISOString(),
+        requests: 0, pages: 0, errors: 0, bytes: 0, status_2xx: 0, status_3xx: 0, status_4xx: 0, status_5xx: 0,
+      })),
+      top_pages: [],
+      broken_links: [],
+      top_referrers: [],
+      status_codes: [],
+      top_assets: [],
+      top_probes: [],
+      redirects,
+    })
+  }
+  const scale = rng === 'today' ? 1 : rng === '24h' ? 1.45 : rng === '7d' ? 6.8 : 24.5
+  const series = Array.from({ length: count }, (_, i) => {
+    const wave = 0.65 + 0.35 * Math.sin(i * 0.72) + 0.18 * Math.cos(i * 1.4)
+    const requests = Math.round((560 * wave * scale) / (count / 16))
+    const pages = Math.round(requests * 0.394)
+    const s3xx = Math.round(requests * 0.046)
+    const s4xx = Math.max(0, Math.round(requests * 0.0036))
+    const s5xx = i === Math.floor(count * 0.4) || i === Math.floor(count * 0.75) ? Math.max(1, Math.round(2 * (scale > 2 ? 2 : 1))) : 0
+    const s2xx = Math.max(0, requests - s3xx - s4xx - s5xx)
+    const bytes = requests * 15_600
+    return {
+      at: new Date(from.getTime() + i * bucketSeconds * 1000).toISOString(),
+      requests, pages, errors: s5xx, bytes,
+      status_2xx: s2xx, status_3xx: s3xx, status_4xx: s4xx, status_5xx: s5xx,
+    }
+  })
+  const totReq = series.reduce((a, b) => a + b.requests, 0)
+  const totPages = series.reduce((a, b) => a + b.pages, 0)
+  const tot2xx = series.reduce((a, b) => a + b.status_2xx, 0)
+  const tot3xx = series.reduce((a, b) => a + b.status_3xx, 0)
+  const tot4xx = series.reduce((a, b) => a + b.status_4xx, 0)
+  const tot5xx = series.reduce((a, b) => a + b.status_5xx, 0)
+  const totBytes = series.reduce((a, b) => a + b.bytes, 0)
+  const assetRequests = Math.round(totReq * 0.31)
+  const assetBytes = Math.round(totBytes * 0.76)
+  const probeRequests = Math.round(184 * scale)
+  const redBySrc = new Map(redirects.map((r) => [r.source_path, r]))
+  const brokenSeed = [
+    { path: '/old-pricing', count: Math.round(23 * scale) },
+    { path: '/docs/v1/install', count: Math.round(14 * scale) },
+    { path: '/blog/feed.xml.bak', count: Math.round(8 * scale) },
+  ]
+  return json(200, {
+    range: rng,
+    bucket_seconds: bucketSeconds,
+    from: from.toISOString(),
+    to: to.toISOString(),
+    ingress_nodes: 2,
+    summary: {
+      requests: totReq,
+      pages: totPages,
+      visitors: Math.round(totPages * 0.272),
+      bytes: totBytes,
+      errors: tot5xx,
+      error_rate: totReq > 0 ? Number(((tot5xx / totReq) * 100).toFixed(2)) : 0,
+      status_2xx: tot2xx,
+      status_3xx: tot3xx,
+      status_4xx: tot4xx,
+      status_5xx: tot5xx,
+      asset_requests: assetRequests,
+      asset_bytes: assetBytes,
+      probe_requests: probeRequests,
+    },
+    series,
+    top_pages: [
+      { key: '/', count: Math.round(totPages * 0.37) },
+      { key: '/pricing', count: Math.round(totPages * 0.19) },
+      { key: '/docs/getting-started', count: Math.round(totPages * 0.13) },
+      { key: '/blog/launch-notes', count: Math.round(totPages * 0.09) },
+      { key: '/changelog', count: Math.round(totPages * 0.06) },
+    ],
+    broken_links: brokenSeed.map((b) => ({
+      path: b.path,
+      count: b.count,
+      ...(redBySrc.has(b.path) ? { redirect: redBySrc.get(b.path) } : {}),
+    })),
+    top_referrers: [
+      { key: '(direct)', count: Math.round(totPages * 0.49) },
+      { key: 'github.com', count: Math.round(totPages * 0.24) },
+      { key: 'news.ycombinator.com', count: Math.round(totPages * 0.13) },
+      { key: 'google.com', count: Math.round(totPages * 0.08) },
+    ],
+    status_codes: [
+      { key: '200', count: Math.round(tot2xx * 0.96) },
+      { key: '304', count: Math.round(tot3xx * 0.86) },
+      { key: '404', count: tot4xx },
+      ...(tot5xx > 0 ? [{ key: '502', count: tot5xx }] : []),
+    ],
+    top_assets: [
+      { path: '/assets/index-D9f2a1.js', requests: Math.round(assetRequests * 0.38), bytes: Math.round(assetBytes * 0.42) },
+      { path: '/assets/app-C3e1b4.css', requests: Math.round(assetRequests * 0.28), bytes: Math.round(assetBytes * 0.14) },
+      { path: '/assets/hero.webp', requests: Math.round(assetRequests * 0.18), bytes: Math.round(assetBytes * 0.31) },
+      { path: '/assets/onest-latin.woff2', requests: Math.round(assetRequests * 0.16), bytes: Math.round(assetBytes * 0.13) },
+    ],
+    top_probes: [
+      { key: '/.env', count: Math.round(74 * scale) },
+      { key: '/wp-login.php', count: Math.round(51 * scale) },
+      { key: '/.git/config', count: Math.round(31 * scale) },
+      { key: '/xmlrpc.php', count: Math.round(17 * scale) },
+      { key: '/phpmyadmin', count: Math.round(11 * scale) },
+    ],
+    redirects,
+  })
+})
+
+on('GET', '/orgs/:org/services/:s/redirects', (m) => {
+  const svcId = m[2] ?? ''
+  if (!F.services.some((s) => s.id === svcId)) return err(404, 'not_found', 'service not found')
+  return json(200, { redirects: mockEdgeRedirects.get(svcId) ?? [] })
+})
+
+on('POST', '/orgs/:org/services/:s/redirects', (m, body) => {
+  const svcId = m[2] ?? ''
+  if (!F.services.some((s) => s.id === svcId)) return err(404, 'not_found', 'service not found')
+  const rawSrc = String(body?.source_path ?? '').trim()
+  const target = String(body?.target_url ?? '').trim()
+  const code = Number(body?.status_code ?? 301) || 301
+  if (!rawSrc.startsWith('/') || rawSrc.startsWith('/_berth/') || rawSrc.includes('?')) {
+    return err(422, 'invalid', 'source_path must be a clean path starting with /')
+  }
+  if (!target || (!target.startsWith('/') && !target.startsWith('http://') && !target.startsWith('https://')) || target.startsWith('//')) {
+    return err(422, 'invalid', 'target_url must be a valid relative path or http(s) URL')
+  }
+  const src = rawSrc.length > 1 ? rawSrc.replace(/\/+$/, '') : rawSrc
+  const list = [...(mockEdgeRedirects.get(svcId) ?? [])]
+  const now = new Date().toISOString()
+  const idx = list.findIndex((r) => r.source_path === src)
+  let saved
+  if (idx >= 0) {
+    saved = { ...list[idx]!, target_url: target, status_code: code, updated_at: now }
+    list[idx] = saved
+  } else {
+    saved = {
+      id: `red_mock_${mockRedirectSeq++}`,
+      org_id: m[1]!,
+      service_id: svcId,
+      source_path: src,
+      target_url: target,
+      status_code: code,
+      created_by: 'usr_lin',
+      created_at: now,
+      updated_at: now,
+    }
+    list.push(saved)
+  }
+  list.sort((a, b) => a.source_path.localeCompare(b.source_path))
+  mockEdgeRedirects.set(svcId, list)
+  return json(200, saved)
+})
+
+on('DELETE', '/orgs/:org/services/:s/redirects/:r', (m) => {
+  const svcId = m[2] ?? ''
+  if (!F.services.some((s) => s.id === svcId)) return err(404, 'not_found', 'service not found')
+  const list = mockEdgeRedirects.get(svcId) ?? []
+  const next = list.filter((r) => r.id !== m[3])
+  if (next.length === list.length) return err(404, 'not_found', 'redirect not found')
+  mockEdgeRedirects.set(svcId, next)
+  return new Response(null, { status: 204 })
+})
+
 // ---------- nodes ----------
 // ?nodeops=failed|offline seeds a report; ?nodeops=fail makes a requested move fail.
 const nodeOpsMode = flag('nodeops', 'ok')

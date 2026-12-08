@@ -74,6 +74,12 @@ export const qk = {
   domains: (org: string, s: string, env: string) => ['org', org, 'service', s, 'domains', env] as const,
   metrics: (org: string, s: string, env: string, since: string) =>
     ['org', org, 'service', s, 'metrics', env, since] as const,
+  edgeTraffic: (org: string, s: string, env: string, range: string) =>
+    ['org', org, 'service', s, 'edge-traffic', env, range] as const,
+  edgeTrafficPrefix: (org: string, s: string) =>
+    ['org', org, 'service', s, 'edge-traffic'] as const,
+  edgeRedirects: (org: string, s: string) =>
+    ['org', org, 'service', s, 'edge-redirects'] as const,
   variables: (org: string, env: string) => ['org', org, 'env', env, 'variables'] as const,
   shareLinks: (org: string, env: string) => ['org', org, 'env', env, 'share-links'] as const,
   config: (org: string, p: string, env: string) => ['org', org, 'project', p, 'config', env] as const,

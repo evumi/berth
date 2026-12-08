@@ -7,6 +7,7 @@ package gate
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"html"
@@ -17,6 +18,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/evumi/berth/internal/core"
@@ -57,7 +59,26 @@ type Config struct {
 
 // Gate implements the authorize endpoint, share link signing and routing's EdgeSource.
 type Gate struct {
-	c Config
+	c       Config
+	saltMu  sync.Mutex
+	saltDay string
+	salt    []byte
+}
+
+// visitorSalt returns the current UTC day's random 32-byte salt, kept strictly in memory
+// and rotated automatically on UTC day boundaries so all ingress nodes deduplicate visitors
+// into compatible HyperLogLog sketches without storing any key or IP on disk.
+func (g *Gate) visitorSalt() (string, []byte) {
+	day := g.c.Now().UTC().Format("2006-01-02")
+	g.saltMu.Lock()
+	defer g.saltMu.Unlock()
+	if g.saltDay != day || len(g.salt) != 32 {
+		buf := make([]byte, 32)
+		_, _ = rand.Read(buf)
+		g.saltDay = day
+		g.salt = buf
+	}
+	return g.saltDay, append([]byte(nil), g.salt...)
 }
 
 // New returns a Gate.

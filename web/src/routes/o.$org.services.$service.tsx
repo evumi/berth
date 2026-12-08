@@ -34,7 +34,7 @@ export interface ServiceSearch {
    * Deep link to a tab (`?tab=logs`, e.g. from GitHub commit statuses); the index route redirects.
    * The settings, backups, and otel routes reuse the key for their own sections, so the type admits them.
    */
-  tab?: ServiceTab | ServiceSettingsTab | ServiceBackupTab | 'errors'
+  tab?: ServiceTab | ServiceSettingsTab | ServiceBackupTab | 'errors' | 'edge' | 'evumi'
 }
 
 export const Route = createFileRoute('/o/$org/services/$service')({

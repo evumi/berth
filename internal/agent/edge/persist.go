@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/evumi/berth/internal/agent/atomicfile"
 	"github.com/evumi/berth/internal/agentpb"
@@ -61,6 +62,12 @@ func (s *Server) persist(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error 
 	}
 	if ae == nil {
 		ae = &agentpb.ApplyEdge{}
+	} else if len(ae.GetVisitorSalt()) > 0 || ae.GetVisitorSaltDay() != "" {
+		// Never persist the daily visitor salt to disk; it stays in memory only.
+		cp := proto.Clone(ae).(*agentpb.ApplyEdge)
+		cp.VisitorSalt = nil
+		cp.VisitorSaltDay = ""
+		ae = cp
 	}
 	b, err := protojson.Marshal(ae)
 	if err != nil {
