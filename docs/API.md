@@ -10,16 +10,16 @@ cannot be established.
 
 ## Conventions
 
-- **Auth**: cookie `berth_session` (HttpOnly, Secure when TLS, SameSite=Lax), opaque token whose
+- **Auth**: cookie `__Host-berth_session` on TLS panel hosts (`berth_session` on plain HTTP recovery/dev hosts; HttpOnly, Secure when TLS, `Path=/`, SameSite=Lax), opaque token whose
   SHA-256 is stored. State-changing requests also need header `X-Berth-CSRF` equal to cookie
-  `berth_csrf` (double submit). `berth_csrf` is deliberately **not** HttpOnly (same Secure and
+  `__Host-berth_csrf` (`berth_csrf` on plain HTTP; double submit). The CSRF cookie is deliberately **not** HttpOnly (same Secure, Path and
   SameSite flags, same lifetime) so the SPA can read it from `document.cookie`; it is not a
-  credential on its own. Login (password, passkey or SSO) and setup set both cookies (a password or email-code login of an account with two-factor sets them only at the second step, see Two-factor authentication); logout clears both. Project API
+  credential on its own. Duplicate auth/CSRF cookies are rejected, and TLS panel hosts ignore unprefixed sibling-domain cookies. Login (password, passkey or SSO) and setup set both cookies (a password or email-code login of an account with two-factor sets them only at the second step, see Two-factor authentication); logout clears both. Project API
   tokens ("API tokens", under Queues) authenticate only the Cloudflare-compatible queue API at
   `/client/v4`, never `/api/v1`. The panel API takes OAuth bearer tokens from the Berth CLI
   (see **Token audience** below).
-- **Known-device cookie**: a successful login or setup also sets `berth_device` (HttpOnly,
-  `SameSite=Strict`, `Path=/api/v1/auth`, 90 days), a value signed with a key derived from the
+- **Known-device cookie**: a successful login or setup also sets `__Host-berth_device` (`Path=/`, Secure) on TLS panel hosts or `berth_device` (`Path=/api/v1/auth`) on plain HTTP (HttpOnly,
+  `SameSite=Strict`, 90 days), a value signed with a key derived from the
   panel master key and bound to the user id and email. It is not a credential (it never logs
   anyone in and logout keeps it); it only exempts that browser from the per-email login cap
   (see `POST /auth/login`).

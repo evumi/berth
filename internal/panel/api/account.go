@@ -213,7 +213,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, errBadLogin)
 		return
 	}
-	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), req.Email, s.now())
+	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceTokenFor(r, s.secure(r)), req.Email, s.now())
 	if ok, wait := s.limiter.AllowLogin(r, req.Email, known); !ok {
 		secs := max(int(wait.Round(time.Second)/time.Second), 1)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))

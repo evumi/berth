@@ -112,7 +112,7 @@ func (s *server) loginCodeVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := auth.NormalizeEmail(in.Email)
-	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), in.Email, s.now())
+	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceTokenFor(r, s.secure(r)), in.Email, s.now())
 	if ok, wait := s.limiter.AllowLogin(r, in.Email, known); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(max(int(wait.Round(time.Second)/time.Second), 1)))
 		s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many login attempts; try again later"})

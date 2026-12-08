@@ -51,6 +51,8 @@ Assume the base domain is `preview.example.com` and the actual organization slug
 
 A node can have ingress, runtime, and build roles together. Even when an application runs on node02, browsers first reach ingress, which forwards to node02 over the private network. Pointing preview DNS at a worker without ingress does not give that worker HTTP ingress capability.
 
+**Cookie isolation in multi-tenant deployments:** Over HTTPS, Berth scopes panel auth cookies with the `__Host-` prefix and rejects duplicate session/CSRF cookies. For defense in depth when hosting untrusted or multi-tenant workloads, place the panel (`--domain`) and generated application domains (`--base-domain`) under different registrable domains (eTLD+1, e.g., `berth.example.com` and `apps.example.net`) so tenant apps do not share a parent domain with the control plane.
+
 ### 1.1 Example DNS records
 
 Create these records in your DNS console. Names below are fully qualified; if the console appends the zone suffix, enter only the relative part, such as `*.team1.preview`.

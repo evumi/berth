@@ -90,22 +90,92 @@ func TestCookies(t *testing.T) {
 	SetSessionCookies(w, "sess", "csrf", time.Now().Add(time.Hour), true)
 	cs := w.Result().Cookies()
 	if len(cs) != 2 {
-		t.Fatal("cookies")
+		t.Fatalf("expected 2 secure cookies, got %d", len(cs))
 	}
 	for _, c := range cs {
 		if !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
 			t.Errorf("cookie attrs %+v", c)
 		}
-		if (c.Name == SessionCookie) != c.HttpOnly {
+		if c.Name != HostSessionCookie && c.Name != HostCSRFCookie {
+			t.Errorf("expected __Host- cookie on secure=true, got %q", c.Name)
+		}
+		if (c.Name == HostSessionCookie) != c.HttpOnly {
 			t.Errorf("HttpOnly wrong on %s", c.Name)
 		}
 	}
+
 	w = httptest.NewRecorder()
-	ClearSessionCookies(w, false)
+	SetSessionCookies(w, "sess", "csrf", time.Now().Add(time.Hour), false)
+	for _, c := range w.Result().Cookies() {
+		if c.Secure || (c.Name != SessionCookie && c.Name != CSRFCookie) {
+			t.Errorf("plain http cookie wrong: %+v", c)
+		}
+	}
+
+	w = httptest.NewRecorder()
+	SetDeviceCookie(w, "devtok", time.Now().Add(time.Hour), true)
+	dcs := w.Result().Cookies()
+	if len(dcs) != 1 || dcs[0].Name != HostDeviceCookie || dcs[0].Path != "/" || !dcs[0].Secure || !dcs[0].HttpOnly {
+		t.Errorf("secure device cookie wrong: %+v", dcs)
+	}
+
+	w = httptest.NewRecorder()
+	ClearSessionCookies(w, true)
+	cleared := map[string]bool{}
 	for _, c := range w.Result().Cookies() {
 		if c.MaxAge >= 0 {
 			t.Errorf("not cleared: %+v", c)
 		}
+		cleared[c.Name] = true
+	}
+	for _, want := range []string{HostSessionCookie, HostCSRFCookie, SessionCookie, CSRFCookie} {
+		if !cleared[want] {
+			t.Errorf("ClearSessionCookies(true) missed %s", want)
+		}
+	}
+}
+
+func TestCookieTossingRejected(t *testing.T) {
+	// Duplicate plain session/CSRF cookies are rejected.
+	r := httptest.NewRequest("POST", "/", nil)
+	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: "tossed"})
+	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: "real"})
+	if got := SessionToken(r); got != "" {
+		t.Fatalf("duplicate session cookie accepted: %q", got)
+	}
+	r.AddCookie(&http.Cookie{Name: CSRFCookie, Value: "tossed"})
+	r.AddCookie(&http.Cookie{Name: CSRFCookie, Value: "real"})
+	r.Header.Set(CSRFHeader, "tossed")
+	if CheckCSRF(r) {
+		t.Fatal("duplicate CSRF cookie accepted")
+	}
+
+	// On TLS (secure=true), an unprefixed sibling-domain cookie cannot fixate a session or CSRF.
+	r = httptest.NewRequest("POST", "/", nil)
+	r.AddCookie(&http.Cookie{Name: SessionCookie, Value: "tossed"})
+	r.AddCookie(&http.Cookie{Name: CSRFCookie, Value: "tossed"})
+	r.Header.Set(CSRFHeader, "tossed")
+	if got := SessionTokenFor(r, true); got != "" {
+		t.Fatalf("unprefixed session cookie accepted on TLS: %q", got)
+	}
+	if CheckCSRFFor(r, true) {
+		t.Fatal("unprefixed CSRF cookie accepted on TLS")
+	}
+
+	// When a valid __Host- cookie is present, a tossed plain cookie is ignored and __Host- wins.
+	r.AddCookie(&http.Cookie{Name: HostSessionCookie, Value: "real-host"})
+	r.AddCookie(&http.Cookie{Name: HostCSRFCookie, Value: "real-csrf"})
+	r.Header.Set(CSRFHeader, "real-csrf")
+	if got := SessionTokenFor(r, true); got != "real-host" {
+		t.Fatalf("HostSessionCookie = %q, want real-host", got)
+	}
+	if !CheckCSRFFor(r, true) {
+		t.Fatal("valid HostCSRFCookie rejected")
+	}
+	// Duplicate __Host- cookies are still rejected.
+	r.AddCookie(&http.Cookie{Name: HostSessionCookie, Value: "dup"})
+	if got := SessionTokenFor(r, true); got != "" {
+		t.Fatalf("duplicate __Host- cookie accepted: %q", got)
 	}
 }
 

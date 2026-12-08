@@ -263,8 +263,8 @@ func (m *daemons) ensure(ctx context.Context, p pool, out *lineWriter) (*bkclien
 	if !errors.Is(err, errDaemonExited) {
 		return nil, err
 	}
-	m.log.Warn("rootless buildkitd does not start on this host, falling back to standard mode", "err", err)
-	out.Line("rootless buildkitd unavailable on this node, using standard buildkitd")
+	m.log.Warn("rootless buildkitd does not start on this host, falling back to standard mode with CAP_SYS_ADMIN; set --buildkit-mode=rootless on multi-tenant hosts or allow rootlesskit in AppArmor (Ubuntu 24.04)", "err", err)
+	out.Line("warning: rootless buildkitd unavailable on this node, falling back to standard buildkitd (elevated build capabilities); pass --buildkit-mode=rootless to fail closed")
 	if err := m.removeContainer(ctx, m.containerName(p)); err != nil {
 		return nil, err
 	}

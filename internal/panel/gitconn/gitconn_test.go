@@ -1074,3 +1074,17 @@ func TestReleaseHookOfAnUnreachableRepository(t *testing.T) {
 		t.Fatalf("%d hook locks left", n)
 	}
 }
+
+func TestPrivateButNotLocalBlocksCloudMetadata(t *testing.T) {
+	for _, addr := range []string{
+		"100.100.100.200:80",
+		"168.63.129.16:80",
+		"169.254.169.254:80",
+		"[fd00:ec2::254]:80",
+		"127.0.0.1:8080",
+	} {
+		if privateButNotLocal(addr) {
+			t.Fatalf("privateButNotLocal(%q) = true, want false", addr)
+		}
+	}
+}

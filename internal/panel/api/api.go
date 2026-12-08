@@ -247,6 +247,7 @@ type server struct {
 	reveals       revealLimiter
 	scriptTests   revealLimiter
 	scriptHooks   revealLimiter
+	scriptHookIPs *auth.Limiter
 	deployHooks   revealLimiter
 	deployHookIPs *auth.Limiter
 	// registryChecks throttles the wizard's anonymous registry probes, per user.
@@ -262,8 +263,9 @@ type server struct {
 	// nodeSched serializes read-modify-writes of a node's worker/builder/cordoned flags.
 	nodeSched sync.Mutex
 
-	// enrollLimiter throttles Evumi enrollment attempts per config token.
+	// enrollLimiter throttles Evumi enrollment attempts per config token; enrollIPs caps per-IP bursts before token lookup.
 	enrollLimiter revealLimiter
+	enrollIPs     *auth.Limiter
 	// stepUps bounds password/passkey re-authentications per user; flowStarts bounds new
 	// passkey and SSO sign-in flows per client (security.go).
 	stepUps revealLimiter
@@ -398,12 +400,14 @@ func newServer(d Deps) *server {
 	s.chatPairUser = revealLimiter{limit: 5, window: time.Minute}
 	s.scriptTests = revealLimiter{limit: 10, window: time.Minute}
 	s.scriptHooks = revealLimiter{limit: 30, window: time.Minute}
+	s.scriptHookIPs = auth.NewLimiter(120, time.Minute, d.Clock)
 	s.deployHooks = revealLimiter{limit: deployHookPerHookPerMin, window: time.Minute}
 	s.deployHookIPs = auth.NewLimiter(deployHookIPFallbackLimit, time.Minute, d.Clock)
 	s.registryChecks = revealLimiter{limit: registryChecksPerMinute, window: time.Minute}
 	s.oauthLookups = revealLimiter{limit: oauthLookupLimit, window: oauthLimitWindow}
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
 	s.enrollLimiter = revealLimiter{limit: 10, window: time.Minute}
+	s.enrollIPs = auth.NewLimiter(30, time.Minute, d.Clock)
 	s.stepUps = revealLimiter{limit: stepUpLimit, window: stepUpWindow}
 	s.totpAttempts = revealLimiter{limit: totpAttemptLimit, window: totpAttemptWindow}
 	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
@@ -428,7 +432,7 @@ func newServer(d Deps) *server {
 		k, _ := auth.NewToken()
 		s.d.DeviceKey = auth.DeviceKey([]byte(k))
 	}
-	s.mw = &auth.Middleware{Store: d.Store, ClientAddr: s.limiter.ClientAddr, Now: d.Clock, OnError: s.writeError}
+	s.mw = &auth.Middleware{Store: d.Store, ClientAddr: s.limiter.ClientAddr, Secure: s.secure, Now: d.Clock, OnError: s.writeError}
 	var machineAuth auth.BearerAuthenticator
 	if rawStore != nil {
 		machineAuth = machinetokens.New(rawStore, d.Clock)

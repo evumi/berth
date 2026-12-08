@@ -16,8 +16,9 @@ import (
 // checked. Format: "d1.<base64url user id>.<expiry unix>.<base64url HMAC-SHA256>", the MAC over
 // the user id, the normalized email and the expiry with a key derived from the master key.
 const (
-	DeviceCookie = "berth_device"
-	DeviceTTL    = 90 * 24 * time.Hour
+	DeviceCookie     = "berth_device"
+	HostDeviceCookie = "__Host-berth_device"
+	DeviceTTL        = 90 * 24 * time.Hour
 	devicePrefix = "d1."
 	// deviceMaxLen bounds what VerifyDeviceToken parses.
 	deviceMaxLen = 256
@@ -73,15 +74,21 @@ func VerifyDeviceToken(key []byte, tok, email string, now time.Time) (userID str
 
 // DeviceToken returns the known-device cookie value, or "".
 func DeviceToken(r *http.Request) string {
-	c, err := r.Cookie(DeviceCookie)
-	if err != nil {
-		return ""
-	}
-	return c.Value
+	return DeviceTokenFor(r, false)
 }
 
-// SetDeviceCookie sets the known-device cookie, scoped to the auth routes.
+// DeviceTokenFor returns the known-device cookie value, requiring __Host-berth_device when secure is true.
+func DeviceTokenFor(r *http.Request, secure bool) string {
+	return UniqueCookie(r, HostDeviceCookie, DeviceCookie, secure)
+}
+
+// SetDeviceCookie sets the known-device cookie. On TLS hosts it uses __Host- with Path=/ so
+// sibling subdomains cannot toss it; on plain HTTP it stays scoped to /api/v1/auth.
 func SetDeviceCookie(w http.ResponseWriter, tok string, exp time.Time, secure bool) {
-	http.SetCookie(w, &http.Cookie{Name: DeviceCookie, Value: tok, Path: "/api/v1/auth", Expires: exp,
+	path := "/api/v1/auth"
+	if secure {
+		path = "/"
+	}
+	http.SetCookie(w, &http.Cookie{Name: hostCookieName(DeviceCookie, secure), Value: tok, Path: path, Expires: exp,
 		MaxAge: int(time.Until(exp).Seconds()), HttpOnly: true, Secure: secure, SameSite: http.SameSiteStrictMode})
 }

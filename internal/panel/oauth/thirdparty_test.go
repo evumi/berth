@@ -565,3 +565,27 @@ func TestSandboxScopesThirdPartyPolicy(t *testing.T) {
 		t.Fatalf("bearer scopes after 24h = %+v, %v", b, err)
 	}
 }
+
+func TestWindowLimiterMaxKeysCap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	l := newWindowLimiter(2, time.Hour, func() time.Time { return now })
+	l.maxKeys = 3
+	for _, k := range []string{"ip1", "ip2", "ip3"} {
+		if ok, _ := l.allow(k); !ok {
+			t.Fatalf("%s unexpectedly rejected", k)
+		}
+	}
+	if ok, _ := l.allow("ip4"); ok {
+		t.Fatal("overflow key should be rejected at maxKeys")
+	}
+	if len(l.keys) != 3 {
+		t.Fatalf("keys grew past maxKeys: len=%d", len(l.keys))
+	}
+	if ok, _ := l.allow("ip1"); !ok {
+		t.Fatal("existing key should still use remaining quota")
+	}
+	now = now.Add(time.Hour + time.Second)
+	if ok, _ := l.allow("ip4"); !ok {
+		t.Fatal("fresh key should succeed after window expires")
+	}
+}

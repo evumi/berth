@@ -654,3 +654,22 @@ func TestExternalS3PreservesBundleLocationAcrossConfigChanges(t *testing.T) {
 		t.Fatalf("expected storeA empty after Delete, still has %d objects", len(storeA.objects))
 	}
 }
+
+func TestBlockedIPUsesSharedNonPublicGuard(t *testing.T) {
+	for _, raw := range []string{
+		"168.63.129.16",
+		"169.254.169.254",
+		"100.100.100.200",
+		"fd00:ec2::254",
+		"2002:a00:1::1",
+		"64:ff9b:1::1",
+		"2001::1",
+	} {
+		if !blockedIP(netip.MustParseAddr(raw), nil) {
+			t.Fatalf("blockedIP(%s) = false, want true", raw)
+		}
+	}
+	if blockedIP(netip.MustParseAddr("93.184.216.34"), nil) {
+		t.Fatal("blockedIP rejected public IP 93.184.216.34")
+	}
+}

@@ -26,6 +26,7 @@ func TestPublicGuard(t *testing.T) {
 		{"192.168.1.1:80", false},
 		{"100.64.0.10:443", false},         // CGNAT / node mesh
 		{"100.100.100.200:80", false},      // Alibaba metadata, inside CGNAT
+		{"168.63.129.16:80", false},        // Azure WireServer
 		{"169.254.169.254:80", false},      // cloud metadata
 		{"[fd00:ec2::254]:80", false},      // AWS IPv6 metadata (ULA)
 		{"[fd7a:115c:a1e0::1]:443", false}, // tailnet IPv6

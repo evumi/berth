@@ -205,6 +205,7 @@ function normConnection(c: DatabaseConnection): DatabaseConnection {
 
 export const API_BASE = '/api/v1'
 const CSRF_COOKIE = 'berth_csrf'
+const HOST_CSRF_COOKIE = '__Host-berth_csrf'
 const CSRF_HEADER = 'X-Berth-CSRF'
 const MOCK = import.meta.env.VITE_MOCK === '1'
 
@@ -359,11 +360,19 @@ function transport(): Promise<FetchLike> {
 
 export function readCookie(name: string): string | undefined {
   if (typeof document === 'undefined') return undefined
+  let found: string | undefined
   for (const part of document.cookie.split(';')) {
     const [k, ...v] = part.trim().split('=')
-    if (k === name) return decodeURIComponent(v.join('='))
+    if (k === name) {
+      if (found !== undefined) return undefined
+      found = decodeURIComponent(v.join('='))
+    }
   }
-  return undefined
+  return found
+}
+
+export function readCSRFCookie(): string | undefined {
+  return readCookie(HOST_CSRF_COOKIE) ?? readCookie(CSRF_COOKIE)
 }
 
 type Query = Record<string, string | number | boolean | undefined | null>
@@ -416,7 +425,7 @@ export async function request<T>(path: string, opts: RequestOptions = {}): Promi
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json'
   if (opts.rawBody !== undefined) headers['Content-Type'] = opts.rawBody.type || 'application/octet-stream'
   if (method !== 'GET') {
-    const csrf = readCookie(CSRF_COOKIE)
+    const csrf = readCSRFCookie()
     if (csrf) headers[CSRF_HEADER] = csrf
   }
   const doFetch = await transport()

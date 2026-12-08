@@ -280,3 +280,26 @@ func TestDisabledProviderIsNotConfigured(t *testing.T) {
 		t.Fatal("disabled provider reported enabled")
 	}
 }
+
+func TestDefaultClientBlocksPrivateAddressesAndPlaintextRedirects(t *testing.T) {
+	db, err := sqlite.Open(testDBPath(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s := sso.New(db, nil)
+
+	// Default client refuses dialing loopback / metadata / private addresses.
+	for _, target := range []string{"https://127.0.0.1:443", "https://169.254.169.254", "https://168.63.129.16"} {
+		_, err := s.Client.Get(target)
+		if err == nil {
+			t.Fatalf("expected SSRF guard to refuse %s", target)
+		}
+	}
+	// Redirects to plain HTTP must be refused.
+	req, _ := http.NewRequest(http.MethodGet, "http://idp.example.com/callback", nil)
+	prev, _ := http.NewRequest(http.MethodGet, "https://idp.example.com/.well-known/openid-configuration", nil)
+	if err := s.Client.CheckRedirect(req, []*http.Request{prev}); err == nil {
+		t.Fatal("expected CheckRedirect to refuse downgrade to http")
+	}
+}

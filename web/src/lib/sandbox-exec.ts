@@ -1,6 +1,6 @@
 // WebSocket client for GET /api/v1/orgs/{org}/sandboxes/{sandbox}/exec/ws.
 // Text frames carry JSON commands and streaming stdout/stderr/exit/error events.
-import { API_BASE, readCookie } from './api'
+import { API_BASE, readCSRFCookie } from './api'
 
 const MOCK = import.meta.env.VITE_MOCK === '1'
 
@@ -72,7 +72,7 @@ export function sandboxExecWsUrl(
 /** Subprotocols carrying the CSRF double-submit token outside the URL query string. */
 export function sandboxExecProtocols(
   subprotocol = 'berth-sandbox.v1',
-  csrf: string | undefined = readCookie('berth_csrf'),
+  csrf: string | undefined = readCSRFCookie(),
 ): string[] {
   const protos: string[] = []
   if (subprotocol) protos.push(subprotocol)

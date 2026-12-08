@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/evumi/berth/internal/configdoc"
 	"github.com/evumi/berth/internal/panel/analytics"
@@ -158,5 +159,54 @@ func TestEnrollRateLimitsPerToken(t *testing.T) {
 	}
 	if ok != 10 || limited != 5 {
 		t.Fatalf("ok = %d limited = %d, want 10 and 5", ok, limited)
+	}
+}
+
+func TestEnrollRateLimitsPerIPAcrossRandomTokens(t *testing.T) {
+	fake := &fakeEnroll{}
+	h := newHarness(t, func(d *Deps) { d.Analytics = fake })
+	var ok, limited int
+	for range 35 {
+		status, out := enrollCall(t, h, configBearer(t), enrollBody)
+		switch status {
+		case http.StatusOK:
+			ok++
+		case http.StatusTooManyRequests:
+			limited++
+			if enrollErrCode(out) != "rate_limited" {
+				t.Fatalf("429 code = %q", enrollErrCode(out))
+			}
+		default:
+			t.Fatalf("status = %d body = %v", status, out)
+		}
+	}
+	if ok != 30 || limited != 5 {
+		t.Fatalf("ok = %d limited = %d, want 30 and 5", ok, limited)
+	}
+}
+
+func TestRevealLimiterMaxKeysCap(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	l := &revealLimiter{limit: 2, window: time.Minute, maxKeys: 3}
+	for i := range 3 {
+		if ok, _ := l.allow(fmt.Sprintf("k%d", i), now); !ok {
+			t.Fatalf("key %d unexpectedly rejected", i)
+		}
+	}
+	// Table is full: a brand new key must fail closed without growing the map.
+	if ok, _ := l.allow("overflow", now); ok {
+		t.Fatal("overflow key should be rejected when map is at maxKeys")
+	}
+	if len(l.hits) != 3 {
+		t.Fatalf("map grew past maxKeys: len=%d", len(l.hits))
+	}
+	// Existing keys still retain their remaining budget.
+	if ok, _ := l.allow("k0", now); !ok {
+		t.Fatal("existing key k0 should still be allowed")
+	}
+	// After the window elapses, idle entries are swept and new keys are admitted again.
+	now = now.Add(61 * time.Second)
+	if ok, _ := l.allow("fresh", now); !ok {
+		t.Fatal("fresh key should be admitted after window expiry")
 	}
 }

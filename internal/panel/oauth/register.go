@@ -165,12 +165,16 @@ func writeOAuthError(w http.ResponseWriter, status int, code, desc string) {
 }
 
 // windowLimiter allows n events per key and window.
+const windowLimiterMaxKeys = 10000
+
 type windowLimiter struct {
-	mu     sync.Mutex
-	n      int
-	window time.Duration
-	now    func() time.Time
-	keys   map[string]*window
+	mu        sync.Mutex
+	n         int
+	window    time.Duration
+	maxKeys   int
+	lastSweep time.Time
+	now       func() time.Time
+	keys      map[string]*window
 }
 
 type window struct {
@@ -179,21 +183,32 @@ type window struct {
 }
 
 func newWindowLimiter(n int, d time.Duration, now func() time.Time) *windowLimiter {
-	return &windowLimiter{n: n, window: d, now: now, keys: map[string]*window{}}
+	return &windowLimiter{n: n, window: d, maxKeys: windowLimiterMaxKeys, now: now, keys: map[string]*window{}}
 }
 
 func (l *windowLimiter) allow(key string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	t := l.now()
-	if len(l.keys) > 10000 {
-		for k, w := range l.keys {
-			if t.Sub(w.start) >= l.window {
-				delete(l.keys, k)
+	maxKeys := l.maxKeys
+	if maxKeys <= 0 {
+		maxKeys = windowLimiterMaxKeys
+	}
+	w, exists := l.keys[key]
+	if !exists && len(l.keys) >= maxKeys {
+		interval := max(l.window/4, time.Second)
+		if l.lastSweep.IsZero() || t.Sub(l.lastSweep) >= interval {
+			l.lastSweep = t
+			for k, win := range l.keys {
+				if t.Sub(win.start) >= l.window {
+					delete(l.keys, k)
+				}
 			}
 		}
+		if len(l.keys) >= maxKeys {
+			return false, l.window
+		}
 	}
-	w := l.keys[key]
 	if w == nil || t.Sub(w.start) >= l.window {
 		w = &window{start: t}
 		l.keys[key] = w

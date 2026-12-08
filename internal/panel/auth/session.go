@@ -10,12 +10,51 @@ import (
 )
 
 const (
-	SessionCookie = "berth_session"
-	CSRFCookie    = "berth_csrf"
-	CSRFHeader    = "X-Berth-CSRF"
+	SessionCookie     = "berth_session"
+	HostSessionCookie = "__Host-berth_session"
+	CSRFCookie        = "berth_csrf"
+	HostCSRFCookie    = "__Host-berth_csrf"
+	CSRFHeader        = "X-Berth-CSRF"
 	// SessionTTL is the lifetime of a login session.
 	SessionTTL = 30 * 24 * time.Hour
 )
+
+// hostCookieName prefixes name with __Host- on TLS requests so sibling subdomains cannot toss
+// cookies onto the panel origin (RFC 6265bis).
+func hostCookieName(base string, secure bool) string {
+	if secure {
+		return "__Host-" + base
+	}
+	return base
+}
+
+// UniqueCookie returns the single cookie value for hostName/plainName, rejecting duplicate
+// same-name cookies (cookie tossing). When requireHost is true (TLS panel hosts), only
+// hostName is accepted so an unprefixed sibling-domain cookie can never fixate a session.
+func UniqueCookie(r *http.Request, hostName, plainName string, requireHost bool) string {
+	var hostVal, plainVal string
+	var hostCount, plainCount int
+	for _, c := range r.Cookies() {
+		switch c.Name {
+		case hostName:
+			hostCount++
+			hostVal = c.Value
+		case plainName:
+			plainCount++
+			plainVal = c.Value
+		}
+	}
+	if hostCount > 1 {
+		return ""
+	}
+	if hostCount == 1 {
+		return hostVal
+	}
+	if requireHost || plainCount != 1 {
+		return ""
+	}
+	return plainVal
+}
 
 // NewToken returns 32 random bytes as base64url (no padding) and its SHA-256 for storage.
 func NewToken() (token string, hash []byte) {
@@ -34,32 +73,47 @@ func HashToken(token string) []byte {
 }
 
 // SetSessionCookies sets the HttpOnly session cookie and the script-readable CSRF cookie.
+// On TLS hosts (secure=true), cookies carry the __Host- prefix with Path=/.
 func SetSessionCookies(w http.ResponseWriter, session, csrf string, expires time.Time, secure bool) {
 	maxAge := int(time.Until(expires).Seconds())
-	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: session, Path: "/", Expires: expires, MaxAge: maxAge,
+	http.SetCookie(w, &http.Cookie{Name: hostCookieName(SessionCookie, secure), Value: session, Path: "/", Expires: expires, MaxAge: maxAge,
 		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
-	http.SetCookie(w, &http.Cookie{Name: CSRFCookie, Value: csrf, Path: "/", Expires: expires, MaxAge: maxAge,
+	http.SetCookie(w, &http.Cookie{Name: hostCookieName(CSRFCookie, secure), Value: csrf, Path: "/", Expires: expires, MaxAge: maxAge,
 		HttpOnly: false, Secure: secure, SameSite: http.SameSiteLaxMode})
 }
 
-// ClearSessionCookies expires both cookies.
+// ClearSessionCookies expires both cookies (and any legacy unprefixed pair on TLS hosts).
 func ClearSessionCookies(w http.ResponseWriter, secure bool) {
-	for _, c := range []struct {
+	names := []struct {
 		name     string
 		httpOnly bool
-	}{{SessionCookie, true}, {CSRFCookie, false}} {
+	}{{SessionCookie, true}, {CSRFCookie, false}}
+	if secure {
+		names = append([]struct {
+			name     string
+			httpOnly bool
+		}{{HostSessionCookie, true}, {HostCSRFCookie, false}}, names...)
+	}
+	for _, c := range names {
 		http.SetCookie(w, &http.Cookie{Name: c.name, Value: "", Path: "/", MaxAge: -1, Expires: time.Unix(0, 0),
 			HttpOnly: c.httpOnly, Secure: secure, SameSite: http.SameSiteLaxMode})
 	}
 }
 
-// SessionToken returns the session cookie value, or "".
+// SessionToken returns the session cookie value, or "". Prefers __Host-berth_session and rejects
+// duplicate same-name cookies.
 func SessionToken(r *http.Request) string {
-	c, err := r.Cookie(SessionCookie)
-	if err != nil {
-		return ""
-	}
-	return c.Value
+	return SessionTokenFor(r, false)
+}
+
+// SessionTokenFor returns the session cookie value, requiring __Host-berth_session when secure is true.
+func SessionTokenFor(r *http.Request, secure bool) string {
+	return UniqueCookie(r, HostSessionCookie, SessionCookie, secure)
+}
+
+// CSRFTokenFor returns the CSRF cookie value, requiring __Host-berth_csrf when secure is true.
+func CSRFTokenFor(r *http.Request, secure bool) string {
+	return UniqueCookie(r, HostCSRFCookie, CSRFCookie, secure)
 }
 
 // safeMethod reports methods that must not change state and so skip CSRF checks.
@@ -68,15 +122,20 @@ func safeMethod(m string) bool {
 }
 
 // CheckCSRF implements the double-submit check: for unsafe methods the X-Berth-CSRF header
-// must equal the berth_csrf cookie, and both must be non-empty.
+// must equal the CSRF cookie, and both must be non-empty.
 func CheckCSRF(r *http.Request) bool {
+	return CheckCSRFFor(r, false)
+}
+
+// CheckCSRFFor implements the double-submit check, requiring __Host-berth_csrf when secure is true.
+func CheckCSRFFor(r *http.Request, secure bool) bool {
 	if safeMethod(r.Method) {
 		return true
 	}
-	c, err := r.Cookie(CSRFCookie)
-	if err != nil || c.Value == "" {
+	cv := CSRFTokenFor(r, secure)
+	if cv == "" {
 		return false
 	}
 	h := r.Header.Get(CSRFHeader)
-	return h != "" && subtle.ConstantTimeCompare([]byte(h), []byte(c.Value)) == 1
+	return h != "" && subtle.ConstantTimeCompare([]byte(h), []byte(cv)) == 1
 }

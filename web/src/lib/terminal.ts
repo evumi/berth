@@ -1,6 +1,6 @@
 // WebSocket glue for GET /orgs/{org}/instances/{instance}/terminal (docs/API.md "Terminal").
 // Binary frames carry terminal bytes both ways; text frames carry JSON control messages.
-import { API_BASE, readCookie } from './api'
+import { API_BASE, readCSRFCookie } from './api'
 import { normalizeRole, type EnvKind, type Org, type ProjectRole, type Role } from './types'
 
 const MOCK = import.meta.env.VITE_MOCK === '1'
@@ -100,7 +100,7 @@ export function sandboxTerminalUrl(org: string, sandbox: string, o: { cols: numb
 }
 
 /** WebSocket subprotocols carrying the CSRF double-submit token outside the request URL. */
-export function terminalProtocols(csrf: string | undefined = readCookie('berth_csrf')): string[] {
+export function terminalProtocols(csrf: string | undefined = readCSRFCookie()): string[] {
   const protos = ['berth-terminal.v1']
   if (csrf && /^[A-Za-z0-9._~-]+$/.test(csrf)) protos.push(`berth-csrf.${csrf}`)
   return protos

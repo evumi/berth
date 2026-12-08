@@ -26,7 +26,8 @@ import (
 const (
 	flowSSO          = "sso"
 	ssoFlowTTL       = 10 * time.Minute
-	ssoBindingCookie = "berth_sso"
+	ssoBindingCookie     = "berth_sso"
+	hostSSOBindingCookie = "__Host-berth_sso"
 	ssoModeLogin     = "login"
 	ssoModeLink      = "link"
 )
@@ -82,13 +83,23 @@ func safeNext(next string) string {
 }
 
 func (s *server) setSSOBinding(w http.ResponseWriter, r *http.Request, token string) {
-	http.SetCookie(w, &http.Cookie{Name: ssoBindingCookie, Value: token, Path: apiPrefix + "/auth/sso/", MaxAge: int(ssoFlowTTL / time.Second),
-		HttpOnly: true, Secure: s.secure(r), SameSite: http.SameSiteLaxMode})
+	secure := s.secure(r)
+	name, path := ssoBindingCookie, apiPrefix+"/auth/sso/"
+	if secure {
+		name, path = hostSSOBindingCookie, "/"
+	}
+	http.SetCookie(w, &http.Cookie{Name: name, Value: token, Path: path, MaxAge: int(ssoFlowTTL / time.Second),
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
 }
 
 func (s *server) clearSSOBinding(w http.ResponseWriter, r *http.Request) {
+	secure := s.secure(r)
 	http.SetCookie(w, &http.Cookie{Name: ssoBindingCookie, Value: "", Path: apiPrefix + "/auth/sso/", MaxAge: -1, Expires: time.Unix(0, 0),
-		HttpOnly: true, Secure: s.secure(r), SameSite: http.SameSiteLaxMode})
+		HttpOnly: true, Secure: secure, SameSite: http.SameSiteLaxMode})
+	if secure {
+		http.SetCookie(w, &http.Cookie{Name: hostSSOBindingCookie, Value: "", Path: "/", MaxAge: -1, Expires: time.Unix(0, 0),
+			HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+	}
 }
 
 // beginSSO creates the flow and the browser binding and returns the provider's URL.
@@ -248,8 +259,8 @@ func (s *server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		toLogin(code)
 	}
-	c, cerr := r.Cookie(ssoBindingCookie)
-	if cerr != nil || subtle.ConstantTimeCompare(auth.HashToken(c.Value), f.BindingHash) != 1 || data.Provider != provider {
+	binding := auth.UniqueCookie(r, hostSSOBindingCookie, ssoBindingCookie, s.secure(r))
+	if binding == "" || subtle.ConstantTimeCompare(auth.HashToken(binding), f.BindingHash) != 1 || data.Provider != provider {
 		back("mismatch")
 		return
 	}
@@ -288,7 +299,7 @@ func (s *server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 		toLogin("failed")
 		return
 	}
-	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), u.Email, s.now())
+	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceTokenFor(r, s.secure(r)), u.Email, s.now())
 	if !s.limitedRedirectKnown(w, r, u.Email, known) {
 		return
 	}

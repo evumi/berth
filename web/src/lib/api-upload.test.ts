@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { ApiError, request } from './api'
+import { ApiError, readCSRFCookie, request } from './api'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -24,4 +24,13 @@ it('surfaces upload conflicts without automatically resending a write', async ()
   vi.stubGlobal('fetch', fetch)
   await expect(request('/storage/content', { method: 'PUT', rawBody: new Blob([]) })).rejects.toMatchObject({ status: 409, code: 'conflict' } satisfies Partial<ApiError>)
   expect(fetch).toHaveBeenCalledOnce()
+})
+
+it('prefers __Host-berth_csrf over a sibling-tossed berth_csrf and rejects duplicate cookies', () => {
+  vi.stubGlobal('document', { cookie: 'berth_csrf=tossed; __Host-berth_csrf=host-real' })
+  expect(readCSRFCookie()).toBe('host-real')
+  vi.stubGlobal('document', { cookie: 'berth_csrf=first; berth_csrf=second' })
+  expect(readCSRFCookie()).toBeUndefined()
+  vi.stubGlobal('document', { cookie: '__Host-berth_csrf=first; __Host-berth_csrf=second' })
+  expect(readCSRFCookie()).toBeUndefined()
 })

@@ -53,6 +53,13 @@ func LoadOrCreateCA(dir string) (*CA, error) {
 	keyPEM, kerr := os.ReadFile(keyPath)
 	switch {
 	case cerr == nil && kerr == nil:
+		info, err := os.Stat(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("stat panel CA key: %w", err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			return nil, fmt.Errorf("panel CA key %s has mode %04o (must not be group/world accessible; run chmod 600 %s)", keyPath, info.Mode().Perm(), keyPath)
+		}
 		cert, key, err := parsePair(certPEM, keyPEM)
 		if err != nil {
 			return nil, fmt.Errorf("load panel CA: %w", err)

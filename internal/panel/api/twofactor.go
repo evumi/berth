@@ -87,7 +87,7 @@ var errSecondFactorNeeded = &Error{Status: http.StatusUnprocessableEntity, Code:
 // through the login limiter) and writes the 429 itself when there is no room left.
 func (s *server) allowSecondFactor(w http.ResponseWriter, r *http.Request, u *core.User, signIn bool) bool {
 	if signIn {
-		_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), u.Email, s.now())
+		_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceTokenFor(r, s.secure(r)), u.Email, s.now())
 		if ok, wait := s.limiter.AllowLogin(r, u.Email, known); !ok {
 			w.Header().Set("Retry-After", strconv.Itoa(max(int(wait.Round(time.Second)/time.Second), 1)))
 			s.writeError(w, r, &Error{Status: http.StatusTooManyRequests, Code: codeRateLimited, Message: "too many login attempts; try again later"})

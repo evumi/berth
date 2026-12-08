@@ -51,6 +51,8 @@
 
 一个节点可以兼任入口、运行和构建角色。应用即使运行在 node02，浏览器仍先访问入口，入口再通过私网转到 node02。把 Preview DNS 指到一个非入口 worker，不会自动让它具备 HTTP 入口能力。
 
+**多租户部署的域名隔离建议**：HTTPS 下 Berth 已对面板认证 Cookie 启用 `__Host-` 前缀并拒绝重复的 session/CSRF Cookie。如在多租户或托管非完全信任应用的环境中运行，建议进一步将面板域名（`--domain`）与应用生成基础域（`--base-domain`）分属不同可注册主域（eTLD+1，例如面板用 `berth.example.com`、应用用 `apps.example.net`），避免租户应用与控制面共享同一父域。
+
 ### 1.1 DNS 记录示例
 
 在 DNS 控制台中创建以下记录；这里的 Name 是完整域名，若控制台自动追加 zone 后缀，只输入相对部分，例如 `*.team1.preview`。

@@ -30,16 +30,46 @@ type CredentialRevealer interface {
 // Reveal rate limit: per user, across services. The page keeps revealed values while it is
 // open, so a person needs one call per database and environment they look at.
 const (
-	revealLimit  = 20
-	revealWindow = 5 * time.Minute
+	revealLimit   = 20
+	revealWindow  = 5 * time.Minute
+	revealMaxKeys = 10000
 )
 
 type revealLimiter struct {
 	mu   sync.Mutex
 	hits map[string][]time.Time
-	// limit and window override revealLimit and revealWindow when set.
-	limit  int
-	window time.Duration
+	// limit, window, and maxKeys override revealLimit, revealWindow, and revealMaxKeys when set.
+	limit     int
+	window    time.Duration
+	maxKeys   int
+	lastSweep time.Time
+}
+
+func (l *revealLimiter) params() (limit int, window time.Duration, maxKeys int) {
+	limit, window, maxKeys = revealLimit, revealWindow, revealMaxKeys
+	if l.limit > 0 {
+		limit, window = l.limit, l.window
+	}
+	if l.maxKeys > 0 {
+		maxKeys = l.maxKeys
+	}
+	return limit, window, maxKeys
+}
+
+// maybeSweep removes idle keys at most once per quarter-window so bursts of distinct keys cannot
+// force O(N) scans on every request under l.mu. Callers hold l.mu.
+func (l *revealLimiter) maybeSweep(now time.Time, window time.Duration) {
+	interval := max(window/4, time.Second)
+	if !l.lastSweep.IsZero() && now.Sub(l.lastSweep) < interval {
+		return
+	}
+	l.lastSweep = now
+	cut := now.Add(-window)
+	for k, t := range l.hits {
+		if len(t) == 0 || !t[len(t)-1].After(cut) {
+			delete(l.hits, k)
+		}
+	}
 }
 
 // allowAll records a hit for every key only when each one has room, so a refusal by one key
@@ -47,14 +77,25 @@ type revealLimiter struct {
 func (l *revealLimiter) allowAll(now time.Time, keys ...string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var wait time.Duration
+	_, window, maxKeys := l.params()
+	newKeys := 0
+	seen := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
-		if ok, w := l.check(k, now); !ok && w > wait {
-			wait = w
+		if ok, w := l.check(k, now); !ok {
+			return false, w
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			if _, exists := l.hits[k]; !exists {
+				newKeys++
+			}
 		}
 	}
-	if wait > 0 {
-		return false, wait
+	if newKeys > 0 && len(l.hits)+newKeys > maxKeys {
+		l.maybeSweep(now, window)
+		if len(l.hits)+newKeys > maxKeys {
+			return false, window
+		}
 	}
 	for _, k := range keys {
 		l.record(k, now)
@@ -64,10 +105,7 @@ func (l *revealLimiter) allowAll(now time.Time, keys ...string) (bool, time.Dura
 
 // check reports whether key has room at now without recording a hit. Callers hold l.mu.
 func (l *revealLimiter) check(key string, now time.Time) (bool, time.Duration) {
-	limit, window := revealLimit, revealWindow
-	if l.limit > 0 {
-		limit, window = l.limit, l.window
-	}
+	limit, window, _ := l.params()
 	cut := now.Add(-window)
 	h := l.hits[key]
 	for len(h) > 0 && !h[0].After(cut) {
@@ -84,22 +122,15 @@ func (l *revealLimiter) record(key string, now time.Time) {
 	if l.hits == nil {
 		l.hits = map[string][]time.Time{}
 	}
-	window := revealWindow
-	if l.limit > 0 {
-		window = l.window
-	}
+	_, window, maxKeys := l.params()
 	cut := now.Add(-window)
 	h := l.hits[key]
 	for len(h) > 0 && !h[0].After(cut) {
 		h = h[1:]
 	}
 	l.hits[key] = append(h, now)
-	if len(l.hits) > 10000 { // forget idle keys
-		for k, t := range l.hits {
-			if len(t) == 0 || !t[len(t)-1].After(cut) {
-				delete(l.hits, k)
-			}
-		}
+	if len(l.hits) > maxKeys {
+		l.maybeSweep(now, window)
 	}
 }
 
@@ -110,12 +141,15 @@ func (l *revealLimiter) allow(user string, now time.Time) (bool, time.Duration) 
 	if l.hits == nil {
 		l.hits = map[string][]time.Time{}
 	}
-	limit, window := revealLimit, revealWindow
-	if l.limit > 0 {
-		limit, window = l.limit, l.window
-	}
+	limit, window, maxKeys := l.params()
 	cut := now.Add(-window)
-	h := l.hits[user]
+	h, exists := l.hits[user]
+	if !exists && len(l.hits) >= maxKeys {
+		l.maybeSweep(now, window)
+		if len(l.hits) >= maxKeys {
+			return false, window
+		}
+	}
 	i := 0
 	for i < len(h) && !h[i].After(cut) {
 		i++
@@ -123,16 +157,9 @@ func (l *revealLimiter) allow(user string, now time.Time) (bool, time.Duration) 
 	h = h[i:]
 	if len(h) >= limit {
 		l.hits[user] = h
-		return false, h[0].Sub(cut)
+		return false, max(h[0].Sub(cut), time.Nanosecond)
 	}
 	l.hits[user] = append(h, now)
-	if len(l.hits) > 10000 { // forget idle users
-		for u, t := range l.hits {
-			if len(t) == 0 || !t[len(t)-1].After(cut) {
-				delete(l.hits, u)
-			}
-		}
-	}
 	return true, 0
 }
 

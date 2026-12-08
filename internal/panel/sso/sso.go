@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/evumi/berth/internal/core"
+	"github.com/evumi/berth/internal/panel/outbound"
 	"github.com/evumi/berth/internal/panel/store"
 )
 
@@ -141,9 +143,67 @@ type Service struct {
 	discovery map[string]cached
 }
 
-// New returns a Service with a bounded HTTP client.
+// New returns a Service with an SSRF-guarded, bounded HTTP client.
 func New(st store.Store, box Box) *Service {
-	return &Service{Store: st, Box: box, Client: &http.Client{Timeout: 15 * time.Second}}
+	return &Service{Store: st, Box: box, Client: defaultHTTPClient()}
+}
+
+func defaultHTTPClient() *http.Client {
+	d := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   outbound.PublicGuard{LocalPorts: []int{80, 443}}.Control,
+	}
+	return &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			Proxy:               nil,
+			DialContext:         d.DialContext,
+			TLSHandshakeTimeout: 10 * time.Second,
+			MaxIdleConns:        8,
+			IdleConnTimeout:     30 * time.Second,
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || req.URL.Scheme != "https" || req.URL.User != nil {
+				return errors.New("sso redirect refused")
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+			return nil
+		},
+	}
+}
+
+func validateDiscoveredEndpoints(issuer string, p *oidc.Provider) error {
+	iu, err := url.Parse(issuer)
+	if err != nil {
+		return fmt.Errorf("invalid issuer: %w", err)
+	}
+	allowLoopbackHTTP := iu.Scheme == "http" && isLoopbackHost(iu.Hostname())
+	var meta struct {
+		JWKSURI string `json:"jwks_uri"`
+	}
+	_ = p.Claims(&meta)
+	ep := p.Endpoint()
+	for name, raw := range map[string]string{
+		"authorization_endpoint": ep.AuthURL,
+		"token_endpoint":         ep.TokenURL,
+		"jwks_uri":               meta.JWKSURI,
+	} {
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" || u.User != nil {
+			return fmt.Errorf("sso discovery %s is invalid", name)
+		}
+		if u.Scheme != "https" && !(allowLoopbackHTTP && u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+			return fmt.Errorf("sso discovery %s must use https", name)
+		}
+	}
+	return nil
 }
 
 func (s *Service) now() time.Time {
@@ -389,6 +449,9 @@ func (s *Service) provider(ctx context.Context, issuer string, fresh bool) (*oid
 	// request; the client's timeout bounds each fetch.
 	p, err := oidc.NewProvider(s.clientCtx(context.WithoutCancel(ctx)), issuer)
 	if err != nil {
+		return nil, err
+	}
+	if err := validateDiscoveredEndpoints(issuer, p); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()

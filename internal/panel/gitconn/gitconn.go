@@ -275,7 +275,14 @@ func (m *Manager) httpClient(trustedHost string) *http.Client {
 	}
 }
 
-// privateButNotLocal: an RFC 1918, CGNAT/mesh or ULA address that is not the panel host's own.
+var cloudMetadataAddrs = []netip.Addr{
+	netip.MustParseAddr("100.100.100.200"), // Alibaba Cloud IMDS (inside CGNAT)
+	netip.MustParseAddr("168.63.129.16"),   // Azure WireServer
+	netip.MustParseAddr("fd00:ec2::254"),   // AWS IPv6 IMDS (inside ULA)
+}
+
+// privateButNotLocal: an RFC 1918, CGNAT/mesh or ULA address that is not the panel host's own
+// and not a known cloud metadata endpoint.
 func privateButNotLocal(address string) bool {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
@@ -285,11 +292,14 @@ func privateButNotLocal(address string) bool {
 	if err != nil {
 		return false
 	}
-	ip = ip.Unmap()
+	ip = ip.Unmap().WithZone("")
+	if slices.Contains(cloudMetadataAddrs, ip) {
+		return false
+	}
 	if !ip.IsPrivate() && !netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
 		return false
 	}
-	return !slices.ContainsFunc(outbound.HostAddrs(), func(l netip.Addr) bool { return l.Unmap() == ip })
+	return !slices.ContainsFunc(outbound.HostAddrs(), func(l netip.Addr) bool { return l.Unmap().WithZone("") == ip })
 }
 
 // resolvesPrivate reports whether the host resolves to a non-public address.

@@ -74,8 +74,14 @@ type Middleware struct {
 	Bearer BearerAuthenticator
 	// ClientAddr resolves the caller's IP address for token CIDR restrictions (nil: default ClientIP).
 	ClientAddr func(*http.Request) (netip.Addr, bool)
-	Now        func() time.Time
-	OnError    func(w http.ResponseWriter, r *http.Request, err error)
+	// Secure reports whether r reached a TLS panel host and must require __Host- cookies.
+	Secure  func(*http.Request) bool
+	Now     func() time.Time
+	OnError func(w http.ResponseWriter, r *http.Request, err error)
+}
+
+func (m *Middleware) secure(r *http.Request) bool {
+	return m.Secure != nil && m.Secure(r)
 }
 
 func (m *Middleware) now() time.Time {
@@ -98,7 +104,7 @@ func (m *Middleware) fail(w http.ResponseWriter, r *http.Request, err error) {
 // cookie, is sent on purpose, so a bad one is an error rather than an anonymous request.
 func (m *Middleware) LoadUser(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tok := SessionToken(r)
+		tok := SessionTokenFor(r, m.secure(r))
 		if bt, ok := bearerToken(r); ok {
 			if tok != "" {
 				m.fail(w, r, ErrTwoCredentials)
@@ -176,7 +182,7 @@ func (m *Middleware) RequireUser(next http.Handler) http.Handler {
 func (m *Middleware) RequireCSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// CSRF rides ambient cookies; a bearer token is never sent by the browser on its own.
-		if BearerFrom(r.Context()) == nil && !CheckCSRF(r) {
+		if BearerFrom(r.Context()) == nil && !CheckCSRFFor(r, m.secure(r)) {
 			m.fail(w, r, ErrCSRF)
 			return
 		}

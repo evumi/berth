@@ -125,14 +125,14 @@ func (s *server) scriptWebhook(w http.ResponseWriter, r *http.Request) {
 		fail(503)
 		return
 	}
+	if s.scriptHookIPs != nil && !s.scriptHookIPs.Allow("ip:"+s.limiter.Client(r)) {
+		fail(429)
+		return
+	}
 	os := s.d.Store.Org(chi.URLParam(r, "org"))
 	hook, err := os.ScriptWebhook(r.Context(), chi.URLParam(r, "webhook"))
 	if err != nil {
 		fail(404)
-		return
-	}
-	if ok, _ := s.scriptHooks.allow(os.OrgID()+":"+hook.ID, s.now()); !ok {
-		fail(429)
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 96<<10))
@@ -163,6 +163,12 @@ func (s *server) scriptWebhook(w http.ResponseWriter, r *http.Request) {
 	signature, err := hex.DecodeString(strings.TrimPrefix(r.Header.Get("X-Berth-Signature"), "sha256="))
 	if err != nil || !hmac.Equal(signature, mac.Sum(nil)) {
 		fail(401)
+		return
+	}
+	// Deduct the per-hook quota only after HMAC verification so unauthenticated requests cannot
+	// exhaust a valid hook's delivery budget.
+	if ok, _ := s.scriptHooks.allow(os.OrgID()+":"+hook.ID, s.now()); !ok {
+		fail(429)
 		return
 	}
 	if !json.Valid(body) {

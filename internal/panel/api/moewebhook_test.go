@@ -130,3 +130,44 @@ func TestScriptWebhookListRevokeIgnore(t *testing.T) {
 		t.Fatalf("revoked webhook status %d", res.StatusCode)
 	}
 }
+
+// Forged requests must not consume the per-hook delivery quota before HMAC verification.
+func TestScriptWebhookForgedRequestsDoNotExhaustHookQuota(t *testing.T) {
+	h := newHarness(t, func(d *Deps) { d.Moe = staticMoe{out: `{"event":"ignore"}`} })
+	w := setupWorld(t, h)
+	ctx := context.Background()
+	os := h.db.Org(w.orgA)
+	secret := strings.Repeat("k", 32)
+	hook := &core.ScriptWebhook{ID: "jwh_quota", ProjectID: w.project, ServiceID: w.svc2, EnvironmentID: w.prod, CreatedAt: time.Now()}
+	var err error
+	hook.SecretCipher, hook.SecretNonce, err = h.box.SealOrgSecret(ctx, w.orgA, "script-webhook", hook.ID, []byte(secret))
+	must(t, err)
+	must(t, os.CreateScriptWebhook(ctx, hook))
+	source := "export default () => ({event:'ignore'})"
+	sum := sha256.Sum256([]byte(source))
+	version := &core.ScriptVersion{ID: "jsv_quota", ProjectID: w.project, Kind: "webhook", Name: "quota", Source: source, SHA256: hex.EncodeToString(sum[:])}
+	must(t, os.CreateScriptVersion(ctx, version))
+	must(t, os.PutScriptBinding(ctx, core.ScriptBinding{ProjectID: w.project, Kind: "webhook", VersionID: version.ID}))
+
+	// Send 35 forged deliveries (> per-hook limit of 30, < per-IP limit of 120).
+	for i := range 35 {
+		req, err := http.NewRequest("POST", h.srv.URL+apiPrefix+"/script-webhooks/"+w.orgA+"/"+hook.ID, strings.NewReader(`{"bad":true}`))
+		must(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Berth-Timestamp", strconv.FormatInt(time.Now().Unix(), 10))
+		req.Header.Set("X-Berth-Signature", "sha256="+strings.Repeat("0", 64))
+		res, err := h.client().hc.Do(req)
+		must(t, err)
+		res.Body.Close()
+		if res.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("forged delivery %d status %d, want 401", i, res.StatusCode)
+		}
+	}
+
+	// A legitimate signed delivery must still succeed.
+	res := signedScriptWebhook(t, h, w.orgA, hook.ID, secret, `{"zen":"valid"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("valid signed webhook after forged flood: status %d, want 200", res.StatusCode)
+	}
+}

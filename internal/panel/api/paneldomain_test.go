@@ -209,7 +209,44 @@ func TestPanelDomainCookieSecurePerHost(t *testing.T) {
 			if ck.Secure != tc.secure {
 				t.Errorf("%s: cookie %s secure=%v", tc.host, ck.Name, ck.Secure)
 			}
+			hasHostPrefix := strings.HasPrefix(ck.Name, "__Host-")
+			if hasHostPrefix != tc.secure {
+				t.Errorf("%s: cookie %s __Host- prefix=%v, want %v", tc.host, ck.Name, hasHostPrefix, tc.secure)
+			}
+			if tc.secure && ck.Path != "/" {
+				t.Errorf("%s: __Host- cookie %s path=%q, want /", tc.host, ck.Name, ck.Path)
+			}
 		}
+	}
+
+	// A tossed unprefixed berth_session cookie must be ignored on a secure panel host,
+	// whereas the __Host-berth_session cookie authenticates normally.
+	res := login("berth.example.com")
+	var hostSess *http.Cookie
+	for _, ck := range res.Cookies() {
+		if ck.Name == "__Host-berth_session" {
+			hostSess = ck
+		}
+	}
+	if hostSess == nil {
+		t.Fatal("expected __Host-berth_session on secure panel host")
+	}
+	tossed := httptest.NewRequest("GET", "/api/v1/me", nil)
+	tossed.Host = "berth.example.com"
+	tossed.AddCookie(&http.Cookie{Name: "berth_session", Value: hostSess.Value})
+	rec := httptest.NewRecorder()
+	h.s.routes().ServeHTTP(rec, tossed)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tossed plain cookie on secure host: status %d, want 401", rec.Code)
+	}
+	valid := httptest.NewRequest("GET", "/api/v1/me", nil)
+	valid.Host = "berth.example.com"
+	valid.AddCookie(&http.Cookie{Name: "berth_session", Value: "evil-tossed"})
+	valid.AddCookie(hostSess)
+	rec = httptest.NewRecorder()
+	h.s.routes().ServeHTTP(rec, valid)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid __Host- cookie with tossed sibling cookie: status %d, want 200", rec.Code)
 	}
 }
 

@@ -304,7 +304,7 @@ func (s *server) passkeyLoginFinish(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceToken(r), u.Email, s.now())
+	_, known := auth.VerifyDeviceToken(s.d.DeviceKey, auth.DeviceTokenFor(r, s.secure(r)), u.Email, s.now())
 	if !s.allowLogin(w, r, u.Email, known) {
 		return
 	}

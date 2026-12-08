@@ -211,20 +211,20 @@ const (
 // csrfQuery is the double-submit check for the WebSocket handshake. Browsers send the CSRF token
 // in Sec-WebSocket-Protocol ("berth-csrf.<token>") so it stays out of reverse-proxy URL logs;
 // legacy ?csrf=<token> remains accepted for compatibility.
-func csrfQuery(r *http.Request) bool {
-	c, err := r.Cookie(auth.CSRFCookie)
-	if err != nil || c.Value == "" {
+func (s *server) csrfQuery(r *http.Request) bool {
+	cv := auth.CSRFTokenFor(r, s.secure(r))
+	if cv == "" {
 		return false
 	}
 	for _, hdr := range r.Header.Values("Sec-WebSocket-Protocol") {
 		for part := range strings.SplitSeq(hdr, ",") {
 			if tok, ok := strings.CutPrefix(strings.TrimSpace(part), terminalCSRFPrefix); ok && tok != "" {
-				return subtle.ConstantTimeCompare([]byte(tok), []byte(c.Value)) == 1
+				return subtle.ConstantTimeCompare([]byte(tok), []byte(cv)) == 1
 			}
 		}
 	}
 	q := r.URL.Query().Get("csrf")
-	return q != "" && subtle.ConstantTimeCompare([]byte(q), []byte(c.Value)) == 1
+	return q != "" && subtle.ConstantTimeCompare([]byte(q), []byte(cv)) == 1
 }
 
 func sizeParam(r *http.Request, name string, def, max int) (int, error) {
@@ -369,7 +369,7 @@ func (s *server) terminal(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, forbidden("cross-origin terminal request"))
 			return
 		}
-		if !csrfQuery(r) {
+		if !s.csrfQuery(r) {
 			s.writeError(w, r, auth.ErrCSRF)
 			return
 		}

@@ -8,32 +8,17 @@ import (
 	"net/netip"
 	"syscall"
 	"time"
+
+	"github.com/evumi/berth/internal/panel/outbound"
 )
 
 var errBlocked = errors.New("static storage endpoint resolves to a private or panel-local address")
 
-var blockedPrefixes = func() []netip.Prefix {
-	var out []netip.Prefix
-	for _, s := range []string{
-		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
-		"192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
-		"::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96",
-	} {
-		out = append(out, netip.MustParsePrefix(s))
-	}
-	return out
-}()
-
 func blockedIP(ip netip.Addr, local []netip.Addr) bool {
-	ip = ip.Unmap().WithZone("")
-	if !ip.IsValid() {
+	if outbound.NonPublic(ip) {
 		return true
 	}
-	for _, p := range blockedPrefixes {
-		if p.Contains(ip) {
-			return true
-		}
-	}
+	ip = ip.Unmap().WithZone("")
 	for _, l := range local {
 		if l.Unmap().WithZone("") == ip {
 			return true
@@ -42,25 +27,11 @@ func blockedIP(ip netip.Addr, local []netip.Addr) bool {
 	return false
 }
 
-func hostAddrs() []netip.Addr {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
-	}
-	var out []netip.Addr
-	for _, a := range addrs {
-		if p, err := netip.ParsePrefix(a.String()); err == nil {
-			out = append(out, p.Addr())
-		}
-	}
-	return out
-}
-
 func (m *Manager) localAddrs() []netip.Addr {
 	if m.cfg.LocalAddrs != nil {
 		return m.cfg.LocalAddrs()
 	}
-	return hostAddrs()
+	return outbound.HostAddrs()
 }
 
 func (m *Manager) lookupIP(ctx context.Context, host string) ([]netip.Addr, error) {

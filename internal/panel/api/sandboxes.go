@@ -1134,7 +1134,7 @@ func (s *server) execSandboxWS(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, forbidden("cross-origin sandbox exec request"))
 			return
 		}
-		if !csrfQuery(r) {
+		if !s.csrfQuery(r) {
 			s.writeError(w, r, auth.ErrCSRF)
 			return
 		}
@@ -1969,7 +1969,7 @@ func (s *server) sandboxTerminal(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, forbidden("cross-origin terminal request"))
 			return
 		}
-		if !csrfQuery(r) {
+		if !s.csrfQuery(r) {
 			s.writeError(w, r, auth.ErrCSRF)
 			return
 		}
