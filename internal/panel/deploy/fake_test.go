@@ -529,17 +529,16 @@ func (e *tenv) supersededStatus(id string) core.DeployStatus {
 	return e.dep(id).Status
 }
 
-// settle waits until no drain is running.
+// settle waits until no worker or background drain/route sync is running.
 func (e *tenv) settle() {
-	// A worker starts its drain after marking the deployment live; wait for workers first so
-	// bg.Add never races bg.Wait.
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
+		e.o.bg.Wait()
 		e.o.mu.Lock()
 		n := len(e.o.active)
 		e.o.mu.Unlock()
-		if n == 0 {
-			break
+		if n == 0 && e.o.bg.count() == 0 {
+			return
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
