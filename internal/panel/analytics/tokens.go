@@ -133,7 +133,7 @@ func (s *Service) refreshIfNeeded(ctx context.Context, orgID, connID string, for
 		return "", ErrReauthRequired
 	}
 	if out.Error != "" || out.RefreshToken == "" {
-		return "", fmt.Errorf("evumi refresh response (oauth_error=%q, has_refresh=%v): %w", out.Error, out.RefreshToken != "", ErrProviderUnavailable)
+		return "", fmt.Errorf("evumi refresh response (oauth_error=%q, has_refresh=%v): %w", snippet([]byte(out.Error)), out.RefreshToken != "", ErrProviderUnavailable)
 	}
 	// The rotated refresh token is persisted in the same write as the access token, before the
 	// access token is returned for use.

@@ -20,6 +20,7 @@ import (
 	"github.com/evumi/berth/internal/panel/deploy"
 	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/notify"
+	"github.com/evumi/berth/internal/panel/presence"
 	"github.com/evumi/berth/internal/panel/secrets"
 	"github.com/evumi/berth/internal/panel/store"
 )
@@ -86,6 +87,10 @@ func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, publ
 	mailSvc := mailer.New(db, box)
 	mailSvc.Guard.LocalAddrs = hostAddrsWith(publicIP)
 	mailSvc.AllowPrivateHosts = splitList(f.mailAllowPrivateHosts)
+	// Negative --offline-grace disables automatic failover, not alert damping; match presence.Clock.
+	if offlineGrace < 0 {
+		offlineGrace = presence.DefaultDisconnectGrace
+	}
 	n := notify.New(notify.Config{
 		SMTP:             f.smtp,
 		Mailer:           mailSvc,

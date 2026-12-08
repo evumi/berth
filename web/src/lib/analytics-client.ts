@@ -179,8 +179,8 @@ export function resolveAnalyticsRange(preset: AnalyticsRangePreset, now = Date.n
 
 /** Picks clean clock-aligned tick timestamps across [minT, maxT], or undefined if none fit. */
 export function cleanTimeTicks(minT: number, maxT: number, maxTicks = 6): number[] | undefined {
+  if (!Number.isFinite(minT) || !Number.isFinite(maxT) || maxT <= minT) return undefined
   const span = maxT - minT
-  if (span <= 0) return undefined
   if (span <= 36 * 3600_000) {
     const steps = [15 * 60_000, 30 * 60_000, 3600_000, 2 * 3600_000, 3 * 3600_000, 4 * 3600_000, 6 * 3600_000]
     const step = steps.find((s) => span / s <= maxTicks) ?? 6 * 3600_000
@@ -218,17 +218,22 @@ export interface TimeXAxis {
  * zero-width linear scale that produces bogus axis labels.
  */
 export function resolveTimeXAxis(timestamps: readonly number[], scope: ReportScope): TimeXAxis {
+  const scopeSpan =
+    Number.isFinite(scope.start) && Number.isFinite(scope.end) ? Math.max(0, scope.end - scope.start) : 0
   if (timestamps.length === 0) {
-    return { span: Math.max(0, scope.end - scope.start) }
+    return { span: scopeSpan }
   }
   const first = timestamps[0]!
   const last = timestamps[timestamps.length - 1]!
+  if (!Number.isFinite(first) || !Number.isFinite(last)) {
+    return { span: scopeSpan }
+  }
   if (last > first) {
     const span = last - first
     return { domain: [first, last], ticks: cleanTimeTicks(first, last), span }
   }
-  let minT = Math.min(scope.start, first)
-  let maxT = Math.max(scope.end, first)
+  let minT = Number.isFinite(scope.start) ? Math.min(scope.start, first) : first
+  let maxT = Number.isFinite(scope.end) ? Math.max(scope.end, first) : first
   if (maxT <= minT) {
     const pad = 12 * 3600_000
     minT = first - pad

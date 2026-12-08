@@ -245,7 +245,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
   const [hoverIdx, setHoverIdx] = React.useState<number | null>(null)
   const [assetsOpen, setAssetsOpen] = React.useState(false)
-  const [probesOpen, setProbesOpen] = React.useState(true)
+  const [probesOpen, setProbesOpen] = React.useState(false)
   const [redirectsOpen, setRedirectsOpen] = React.useState(false)
   const [modal, setModal] = React.useState<RedirectModalState | null>(null)
 
@@ -396,10 +396,10 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
   return (
     <div className="min-w-0">
-      {/* Flush 5-KPI Strip — borderless, hairline bottom rule only */}
+      {/* Flush 5-KPI Strip — open whitespace, no dividing hairlines */}
       <section
         aria-label={et.summaryLabel}
-        className="grid grid-cols-2 gap-x-5 gap-y-4 border-b border-border-light pb-5 pt-1 md:grid-cols-5 md:gap-x-6"
+        className="grid grid-cols-2 gap-x-5 gap-y-4 pb-6 pt-1 md:grid-cols-5 md:gap-x-6"
       >
         <div className="min-w-0">
           <div className="font-desc text-xs text-description">{et.kpi.requests}</div>
@@ -478,7 +478,7 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
       ) : (
         <>
           {/* 3-Lane Smooth Monotone Horizon Sparklines + Status Code Ribbon */}
-          <section aria-label={et.chartLabel} className="pb-5 pt-4.5">
+          <section aria-label={et.chartLabel} className="pb-6 pt-1">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 font-desc text-xs text-description">
               <span>{metaParts.join(' · ')}</span>
               {hoveredPoint ? (
@@ -612,12 +612,12 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
           </section>
 
           {/* 2×2 Borderless Flush Breakdowns */}
-          <section className="grid grid-cols-1 gap-x-10 gap-y-7 border-t border-border-light pt-5.5 md:grid-cols-2">
+          <section className="grid grid-cols-1 gap-x-10 gap-y-8 pt-4 md:grid-cols-2">
             {/* 1. Top Pages */}
             <div className="min-w-0">
-              <div className="mb-2 flex h-9 items-center justify-between border-b border-border-light">
+              <div className="mb-2 flex h-8 items-center justify-between">
                 <h2 className="text-sm font-medium text-title">{et.cards.topPages}</h2>
-                <span className="font-desc text-xs text-description">{et.cards.topPagesCol}</span>
+                <span className="font-desc text-xs text-helper">{et.cards.topPagesCol}</span>
               </div>
               {shownPages.length === 0 && pagesOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
@@ -663,13 +663,13 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
             {/* 2. Broken Links (404) with One-Click Edge Redirect */}
             <div className="min-w-0">
-              <div className="mb-2 flex h-9 items-center justify-between border-b border-border-light">
+              <div className="mb-2 flex h-8 items-center justify-between">
                 <h2 className="inline-flex items-center gap-2 text-sm font-medium text-title">
                   {et.cards.brokenLinks}
                   <span className="rounded-full bg-fill px-1.5 py-0.5 font-mono text-[11px] text-description">404</span>
                 </h2>
                 <div className="flex items-center gap-2">
-                  <span className="font-desc text-xs text-description">{et.cards.brokenLinksCol}</span>
+                  <span className="font-desc text-xs text-helper">{et.cards.brokenLinksCol}</span>
                   {canEdit && (
                     <button
                       type="button"
@@ -756,9 +756,9 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
             {/* 3. Top Referrers */}
             <div className="min-w-0">
-              <div className="mb-2 flex h-9 items-center justify-between border-b border-border-light">
+              <div className="mb-2 flex h-8 items-center justify-between">
                 <h2 className="text-sm font-medium text-title">{et.cards.topReferrers}</h2>
-                <span className="font-desc text-xs text-description">{et.cards.topReferrersCol}</span>
+                <span className="font-desc text-xs text-helper">{et.cards.topReferrersCol}</span>
               </div>
               {shownRefs.length === 0 && refsOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
@@ -810,9 +810,9 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
             {/* 4. Status Codes */}
             <div className="min-w-0">
-              <div className="mb-2 flex h-9 items-center justify-between border-b border-border-light">
+              <div className="mb-2 flex h-8 items-center justify-between">
                 <h2 className="text-sm font-medium text-title">{et.cards.statusCodes}</h2>
-                <span className="font-desc text-xs text-description">{et.cards.statusCodesCol}</span>
+                <span className="font-desc text-xs text-helper">{et.cards.statusCodesCol}</span>
               </div>
               {shownCodes.length === 0 && codesOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
@@ -870,16 +870,16 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
       {/* Collapsible Static Assets, Quarantined Probes, and Active Redirects */}
       {(hasAnyTraffic || redirects.length > 0) && (
-        <section aria-label={et.accordions.label} className="mt-7 border-t border-border-light">
+        <section aria-label={et.accordions.label} className="mt-8 flex flex-col gap-2">
           {/* Static Assets */}
           {hasAnyTraffic && (
-            <div className="border-b border-border-light">
+            <div className="rounded-lg bg-fill-weak/60 px-3.5 transition-colors hover:bg-fill-weak">
               <button
                 type="button"
                 aria-expanded={assetsOpen}
                 aria-controls="edge-assets-panel"
                 onClick={() => setAssetsOpen((v) => !v)}
-                className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
+                className="flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors hover:text-title"
               >
                 <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                   <span className="text-[13.5px] font-medium text-title">{et.accordions.assetsTitle}</span>
@@ -940,13 +940,13 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
           {/* Quarantined Probes & Scans */}
           {hasAnyTraffic && (
-            <div className="border-b border-border-light">
+            <div className="rounded-lg bg-fill-weak/60 px-3.5 transition-colors hover:bg-fill-weak">
               <button
                 type="button"
                 aria-expanded={probesOpen}
                 aria-controls="edge-probes-panel"
                 onClick={() => setProbesOpen((v) => !v)}
-                className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
+                className="flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors hover:text-title"
               >
                 <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                   <span className="text-[13.5px] font-medium text-title">{et.accordions.probesTitle}</span>
@@ -1002,13 +1002,13 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit }
 
           {/* Active Edge Redirects (visible whenever >=1 redirect rule exists) */}
           {redirects.length > 0 && (
-            <div className="border-b border-border-light">
+            <div className="rounded-lg bg-fill-weak/60 px-3.5 transition-colors hover:bg-fill-weak">
               <button
                 type="button"
                 aria-expanded={redirectsOpen}
                 aria-controls="edge-redirects-panel"
                 onClick={() => setRedirectsOpen((v) => !v)}
-                className="flex w-full items-center justify-between gap-3 py-3 text-left transition-colors hover:text-title"
+                className="flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors hover:text-title"
               >
                 <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
                   <span className="text-[13.5px] font-medium text-title">{et.redirects.sectionTitle}</span>
@@ -1201,32 +1201,56 @@ function HorizonLane({
     onHover(idx)
   }
 
+  const gradId = React.useId()
+  const hasData = path.max > 0
   const validHover = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < count ? hoverIdx : null
   const cursorX = validHover !== null ? (count > 1 ? (validHover / (count - 1)) * 800 : 400) : null
 
   return (
     <div className="grid grid-cols-[64px_minmax(0,1fr)_64px] items-center gap-2 sm:grid-cols-[76px_minmax(0,1fr)_88px] sm:gap-3.5">
-      <div className="flex min-w-0 items-center gap-1.5 font-desc text-xs text-subtitle">
-        <span aria-hidden className="size-[7px] shrink-0 rounded-full" style={{ background: color }} />
+      <div className={cn('flex min-w-0 items-center gap-1.5 font-desc text-xs', hasData ? 'text-subtitle' : 'text-helper')}>
+        <span aria-hidden className={cn('size-[7px] shrink-0 rounded-full', !hasData && 'opacity-35')} style={{ background: color }} />
         <span className="truncate">{label}</span>
       </div>
       <svg
         role="img"
         aria-label={`${label}: ${total}, ${peak}`}
-        className="block h-12 w-full overflow-visible"
-        viewBox="0 0 800 48"
+        className={cn('block w-full overflow-visible', hasData ? 'h-12' : 'h-7')}
+        viewBox={hasData ? '0 0 800 48' : '0 0 800 28'}
         preserveAspectRatio="none"
         onPointerMove={handleMove}
       >
-        <line x1="0" y1="47.5" x2="800" y2="47.5" stroke="var(--chart-grid)" strokeWidth="1" vectorEffect="non-scaling-stroke" />
-        {path.area && <path d={path.area} fill={color} fillOpacity={fillOpacity} />}
-        {path.line && (
-          <path
-            d={path.line}
-            fill="none"
-            stroke={color}
-            strokeWidth="1.8"
-            strokeLinecap="round"
+        {hasData ? (
+          <>
+            <defs>
+              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={color} stopOpacity={Math.min(0.24, fillOpacity * 2)} />
+                <stop offset="100%" stopColor={color} stopOpacity="0" />
+              </linearGradient>
+            </defs>
+            {path.area && <path d={path.area} fill={`url(#${gradId})`} />}
+            {path.line && (
+              <path
+                d={path.line}
+                fill="none"
+                stroke={color}
+                strokeWidth="1.8"
+                strokeLinecap="round"
+                vectorEffect="non-scaling-stroke"
+              />
+            )}
+          </>
+        ) : (
+          // Keep zero-value lanes visually calm instead of drawing bright full-width flat wires.
+          <line
+            x1="0"
+            y1="14"
+            x2="800"
+            y2="14"
+            stroke="var(--border-light)"
+            strokeOpacity="0.45"
+            strokeWidth="1"
+            strokeDasharray="2 5"
             vectorEffect="non-scaling-stroke"
           />
         )}
@@ -1235,7 +1259,7 @@ function HorizonLane({
             x1={cursorX}
             y1="0"
             x2={cursorX}
-            y2="48"
+            y2={hasData ? '48' : '28'}
             stroke="var(--border)"
             strokeWidth="1"
             strokeDasharray="2 2"
@@ -1244,10 +1268,13 @@ function HorizonLane({
         )}
       </svg>
       <div className="min-w-0 text-right tabular-nums">
-        <span className={cn('block truncate font-mono text-[12.5px] font-medium text-title', totalClassName)} title={total}>
+        <span
+          className={cn('block truncate font-mono text-[12.5px] font-medium', hasData ? 'text-title' : 'text-helper', totalClassName)}
+          title={total}
+        >
           {total}
         </span>
-        <span className="hidden truncate font-mono text-[10.5px] text-helper sm:block">{peak}</span>
+        {hasData && <span className="hidden truncate font-mono text-[10.5px] text-helper sm:block">{peak}</span>}
       </div>
     </div>
   )
@@ -1266,8 +1293,8 @@ function StatusLegendItem({ dot, label, count, pct }: { dot: string; label: stri
 
 function EdgeTrafficSkeleton() {
   return (
-    <div className="flex flex-col gap-6" aria-busy="true">
-      <div className="grid grid-cols-2 gap-5 border-b border-border-light pb-5 pt-1 md:grid-cols-5">
+    <div className="flex flex-col gap-7" aria-busy="true">
+      <div className="grid grid-cols-2 gap-5 pb-2 pt-1 md:grid-cols-5">
         {Array.from({ length: 5 }, (_, i) => (
           <div key={i} className="space-y-2">
             <Skeleton className="h-3.5 w-16" />
@@ -1278,11 +1305,11 @@ function EdgeTrafficSkeleton() {
       </div>
       <div className="space-y-3">
         <Skeleton className="h-12 w-full" />
-        <Skeleton className="h-12 w-full" />
-        <Skeleton className="h-12 w-full" />
+        <Skeleton className="h-7 w-full" />
+        <Skeleton className="h-7 w-full" />
         <Skeleton className="mt-2 h-2 w-full rounded-full" />
       </div>
-      <div className="grid grid-cols-1 gap-8 border-t border-border-light pt-5 md:grid-cols-2">
+      <div className="grid grid-cols-1 gap-8 pt-2 md:grid-cols-2">
         {Array.from({ length: 4 }, (_, i) => (
           <div key={i} className="space-y-2">
             <Skeleton className="h-5 w-28" />

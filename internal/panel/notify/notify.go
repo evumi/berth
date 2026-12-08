@@ -74,7 +74,7 @@ type Config struct {
 	// cluster's offline-grace so agent self-updates and brief network blips do not page.
 	NodeOfflineGrace time.Duration
 	// NodeOfflineCooldown suppresses repeat node.offline alerts for the same flapping node
-	// within this window (default 15m when NodeOfflineGrace > 0; 0 disables cooldown).
+	// within this window (0 defaults to 15m when NodeOfflineGrace > 0; negative disables cooldown).
 	NodeOfflineCooldown time.Duration
 	Log                 *slog.Logger
 	Now                 func() time.Time

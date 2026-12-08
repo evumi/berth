@@ -409,10 +409,10 @@ function TrafficChart({
           y: {
             scale: scaleLinear().domain([0, Math.max(4, maxVal)]),
             nice: maxVal > 0,
-            grid: { stroke: 'var(--chart-grid)', strokeOpacity: 0.75 },
+            grid: { stroke: 'var(--chart-grid)', strokeOpacity: 0.45 },
             axis: {
               line: false,
-              ticks: { count: 4, format: formatCompact, size: 0, padding: 10 },
+              ticks: { count: 3, format: formatCompact, size: 0, padding: 10 },
             },
           },
         },
@@ -507,7 +507,7 @@ function BreakdownSection({
       aria-label={title}
       aria-labelledby={dimensions.length === 1 ? headingId : undefined}
     >
-      <div className="flex h-10 items-center justify-between gap-3 border-b border-border-light/70">
+      <div className="mb-1.5 flex h-9 items-center justify-between gap-3">
         {dimensions.length > 1 ? (
           <div role="tablist" aria-label={title} className="flex h-full min-w-0 items-center gap-5 overflow-x-auto scrollbar-none">
             {dimensions.map((d, index) => {
@@ -542,7 +542,7 @@ function BreakdownSection({
                   className={cn(
                     'relative inline-flex h-full shrink-0 items-center whitespace-nowrap text-sm font-medium transition-colors duration-100',
                     active
-                      ? 'text-title after:absolute after:-bottom-px after:left-1/2 after:h-0.5 after:w-5 after:-translate-x-1/2 after:rounded-full after:bg-primary'
+                      ? 'text-title after:absolute after:bottom-0.5 after:left-1/2 after:h-0.5 after:w-5 after:-translate-x-1/2 after:rounded-full after:bg-primary'
                       : 'text-description hover:text-title',
                   )}
                 >
@@ -556,7 +556,7 @@ function BreakdownSection({
             {title}
           </h3>
         )}
-        <span className="shrink-0 font-desc text-xs text-description">{r.columnVisitors}</span>
+        <span className="shrink-0 font-desc text-xs text-helper">{r.columnVisitors}</span>
       </div>
 
       {q.isError ? (
@@ -668,14 +668,19 @@ function AnalyticsReport({
         ? 'visitors'
         : metric
 
-  const isEmptyRange =
-    !overview.isPending &&
-    !overview.isError &&
+  const hasSeriesTraffic = series.some(
+    (p) => p.visitors > 0 || (p.visits ?? 0) > 0 || (p.pageviews ?? 0) > 0,
+  )
+  const hasZeroTraffic =
     data !== undefined &&
     data.visitors === 0 &&
     data.visits === 0 &&
     data.pageviews === 0 &&
-    series.length === 0
+    !hasSeriesTraffic
+  // Treat an empty placeholder carried over from a previous range as loading so switching from
+  // an empty Today view to 7d/30d never falsely claims the new range is empty while fetching.
+  const isLoadingRange = overview.isPending || (overview.isPlaceholderData && hasZeroTraffic)
+  const isEmptyRange = !isLoadingRange && !overview.isError && hasZeroTraffic
 
   const widerPreset: AnalyticsRangePreset | null =
     preset === 'today' || preset === '24h' ? '7d' : preset === '7d' ? '30d' : preset === '30d' ? '90d' : null
@@ -770,7 +775,7 @@ function AnalyticsReport({
       ) : (
         <section aria-label={r.chartTitle} className="min-w-0">
           <div
-            className="grid grid-cols-2 gap-x-6 gap-y-4 border-b border-border-light/60 pb-4 pt-1 sm:grid-cols-3 lg:grid-cols-6"
+            className="grid grid-cols-2 gap-x-6 gap-y-4 pb-2 pt-1 sm:grid-cols-3 lg:grid-cols-6"
             aria-label={r.summaryLabel}
           >
             {kpis.map((item) => {
@@ -780,7 +785,7 @@ function AnalyticsReport({
                   <span className={cn('block truncate font-desc text-xs transition-colors', active ? 'font-medium text-title' : 'text-description')}>
                     {item.label}
                   </span>
-                  {overview.isPending ? (
+                  {isLoadingRange ? (
                     <Skeleton className="mt-2 h-6 w-16" />
                   ) : (
                     <span
@@ -842,14 +847,14 @@ function AnalyticsReport({
               scope={scope}
               preset={preset}
               onPresetChange={setPreset}
-              isPending={overview.isPending}
+              isPending={isLoadingRange}
               lang={lang}
             />
           )}
         </section>
       )}
 
-      {!isEmptyRange && (
+      {!overview.isError && !isLoadingRange && !isEmptyRange && (
         <div className="grid gap-x-10 gap-y-8 pt-2 lg:grid-cols-2">
           <BreakdownSection
             org={org}

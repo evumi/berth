@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { connectOutcome, localReturnTo, withTimezone } from './analytics'
-import { resolveTimeXAxis } from './analytics-client'
+import { cleanTimeTicks, resolveTimeXAxis } from './analytics-client'
 
 describe('localReturnTo', () => {
   it('turns the SDK page URL into a panel path', () => {
@@ -64,5 +64,18 @@ describe('resolveTimeXAxis', () => {
     expect(axis.domain).toEqual([t0, t1])
     expect(axis.span).toBe(t1 - t0)
     expect(axis.ticks).toBeDefined()
+  })
+
+  it('handles empty, duplicate, sub-15m, and non-finite inputs safely', () => {
+    const t = Date.UTC(2026, 11, 7, 10, 5, 0)
+    expect(resolveTimeXAxis([], { start: t, end: t + 3600_000 })).toEqual({ span: 3600_000 })
+    expect(resolveTimeXAxis([t, t], { start: t - 5 * 60_000, end: t + 5 * 60_000 })).toEqual({
+      domain: [t - 5 * 60_000, t + 5 * 60_000],
+      ticks: [t],
+      span: 10 * 60_000,
+    })
+    expect(cleanTimeTicks(0, Number.POSITIVE_INFINITY)).toBeUndefined()
+    expect(cleanTimeTicks(Number.NaN, t)).toBeUndefined()
+    expect(resolveTimeXAxis([Number.NaN], { start: t, end: t + 1000 })).toEqual({ span: 1000 })
   })
 })

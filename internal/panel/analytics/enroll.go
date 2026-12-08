@@ -208,39 +208,36 @@ func upsertEnrolled(ctx context.Context, org store.OrgStore, prov *core.Analytic
 	for i := range providers {
 		p := &providers[i]
 		switch {
-		case p.Kind != core.AnalyticsManaged:
 		case p.InstanceID == prov.InstanceID:
 			same = p
-		case p.ServiceID == prov.ServiceID && p.Status != core.AnalyticsProviderDeregistered:
+		case p.Kind == core.AnalyticsManaged && p.ServiceID == prov.ServiceID && p.Status != core.AnalyticsProviderDeregistered:
 			other = p
 		}
 	}
 	if same != nil && same.Status == core.AnalyticsProviderDeregistered {
 		return ErrDeregistered
 	}
-	originChanged := same != nil && providerOriginChanged(same, prov)
+	originChanged := same != nil && (same.Kind != prov.Kind || providerOriginChanged(same, prov))
 	if other != nil {
 		if now.Sub(other.LastSeenAt) < enrollLiveWindow {
 			return ErrInstanceConflict
 		}
-		if same == nil {
-			prov.ID = other.ID
-			if err := org.UpdateAnalyticsProvider(ctx, prov); err != nil {
-				return err
-			}
-			return markConnectionsReauth(ctx, org, other.ID, problemInstance)
-		}
 		if err := markConnectionsReauth(ctx, org, other.ID, problemInstance); err != nil {
 			return err
 		}
+		if same == nil {
+			prov.ID = other.ID
+			return org.UpdateAnalyticsProvider(ctx, prov)
+		}
 	}
-	if err := org.UpsertAnalyticsProvider(ctx, prov); err != nil {
-		return err
-	}
+	// Mark existing connections before mutating the provider row so a retry after a transient
+	// failure still sees the previous origin/kind and stays idempotent.
 	if originChanged {
-		return markConnectionsReauth(ctx, org, same.ID, problemOriginChanged)
+		if err := markConnectionsReauth(ctx, org, same.ID, problemOriginChanged); err != nil {
+			return err
+		}
 	}
-	return nil
+	return org.UpsertAnalyticsProvider(ctx, prov)
 }
 
 // providerOriginChanged reports whether a managed instance moved to a different origin, issuer or

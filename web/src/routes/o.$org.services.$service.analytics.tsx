@@ -57,10 +57,6 @@ function AnalyticsTab() {
     enabled: !isDb,
   })
   const evumiTracked = !!tracked.data?.some((s) => s.service_id === svc.id)
-  const caps = useQuery({
-    ...q.capabilities(org, svc.project_id),
-    enabled: !isDb && isWebEligible && !evumiTracked,
-  })
   const domains = useQuery({
     ...q.domains(org, svc.id, env.id),
     enabled: edgeAvailable,
@@ -68,9 +64,9 @@ function AnalyticsTab() {
 
   const enableEvumi = useMutation({
     mutationFn: async () => {
-      // Enabling Evumi tracking requires the project-level analytics capability to be on first.
-      const capEnabled = caps.data?.analytics?.enabled ?? (await api.capabilities(org, svc.project_id)).analytics?.enabled
-      if (!capEnabled) {
+      // Fetch fresh project capabilities on click so a stale cache never causes a 404 on track.
+      const currentCaps = await api.capabilities(org, svc.project_id)
+      if (!currentCaps.analytics?.enabled) {
         await api.setCapability(org, svc.project_id, 'analytics', true)
       }
       await api.trackAnalyticsService(org, svc.project_id, svc.id)
@@ -78,13 +74,16 @@ function AnalyticsTab() {
     onSuccess: async () => {
       toast(t.projectAnalytics.tracking(svc.name))
       await Promise.all([
-        qc.invalidateQueries({ queryKey: qk.capabilities(org, svc.project_id) }),
         qc.invalidateQueries({ queryKey: qk.analyticsTracked(org, svc.project_id) }),
         qc.invalidateQueries({ queryKey: ['org', org, 'project', svc.project_id, 'analytics', 'candidates'] }),
         qc.invalidateQueries({ queryKey: analyticsStateKey(org, svc.id) }),
       ])
     },
     onError: (e) => toastError(t, e),
+    onSettled: () => {
+      // Keep capabilities in sync even if setCapability succeeded and tracking failed.
+      void qc.invalidateQueries({ queryKey: qk.capabilities(org, svc.project_id) })
+    },
   })
 
   const [range, setRange] = React.useState<EdgeTrafficRange>('today')

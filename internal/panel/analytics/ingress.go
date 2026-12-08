@@ -57,10 +57,21 @@ func dialIngressTLS(ctx context.Context, dialer *net.Dialer, nodes IngressNodes,
 		return nil, fmt.Errorf("ingress nodes: %w", err)
 	}
 	ordered := orderIngressNodes(list, localHostAddrs())
-	errs := []error{errNoIngress}
-	for _, n := range ordered {
-		raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(n.BackendIP, ingressPort))
+	if len(ordered) == 0 {
+		return nil, errNoIngress
+	}
+	var errs []error
+	for i, n := range ordered {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		// Share one per-node timeout across TCP dial + TLS handshake and split any tight
+		// parent deadline across remaining nodes so one blackholed ingress cannot starve others.
+		attemptCtx, cancel := ingressAttemptContext(ctx, dialer.Timeout, len(ordered)-i)
+		raw, err := dialer.DialContext(attemptCtx, "tcp", net.JoinHostPort(n.BackendIP, ingressPort))
 		if err != nil {
+			cancel()
 			errs = append(errs, fmt.Errorf("ingress %s dial: %w", n.ID, err))
 			continue
 		}
@@ -74,16 +85,9 @@ func dialIngressTLS(ctx context.Context, dialer *net.Dialer, nodes IngressNodes,
 		if cfg.MinVersion == 0 {
 			cfg.MinVersion = tls.VersionTLS12
 		}
-		hctx := ctx
-		var cancel context.CancelFunc
-		if dialer.Timeout > 0 {
-			hctx, cancel = context.WithTimeout(ctx, dialer.Timeout)
-		}
 		conn := tls.Client(raw, cfg)
-		err = conn.HandshakeContext(hctx)
-		if cancel != nil {
-			cancel()
-		}
+		err = conn.HandshakeContext(attemptCtx)
+		cancel()
 		if err == nil {
 			return conn, nil
 		}
@@ -93,21 +97,23 @@ func dialIngressTLS(ctx context.Context, dialer *net.Dialer, nodes IngressNodes,
 	return nil, errors.Join(errs...)
 }
 
-func dialIngress(ctx context.Context, dialer *net.Dialer, nodes IngressNodes) (net.Conn, error) {
-	list, err := nodes.IngressNodes(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("ingress nodes: %w", err)
-	}
-	ordered := orderIngressNodes(list, localHostAddrs())
-	errs := []error{errNoIngress}
-	for _, n := range ordered {
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(n.BackendIP, ingressPort))
-		if err == nil {
-			return conn, nil
+func ingressAttemptContext(ctx context.Context, maxPerNode time.Duration, remainingNodes int) (context.Context, context.CancelFunc) {
+	budget := maxPerNode
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 {
+			share := rem
+			if remainingNodes > 1 {
+				share = rem / time.Duration(remainingNodes)
+			}
+			if budget <= 0 || share < budget {
+				budget = share
+			}
 		}
-		errs = append(errs, err)
 	}
-	return nil, errors.Join(errs...)
+	if budget > 0 {
+		return context.WithTimeout(ctx, budget)
+	}
+	return ctx, func() {}
 }
 
 // orderIngressNodes drops nodes without a backend address and places any node running on the

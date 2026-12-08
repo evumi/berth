@@ -130,7 +130,6 @@ func (n *Notifier) CheckNodes(ctx context.Context) {
 		case core.NodeOffline:
 			if nd.OfflineState == core.NodeOfflineMoving || nd.OfflineState == core.NodeOfflineDone {
 				st.offlineSince = time.Time{}
-				st.alerted = true
 				continue
 			}
 			if !st.seenOnline || st.alerted {

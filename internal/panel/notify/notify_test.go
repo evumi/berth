@@ -401,15 +401,29 @@ func TestCheckNodesGraceCooldownAndMaintenance(t *testing.T) {
 		t.Fatalf("expected second alert after cooldown, got %d", h.count())
 	}
 
-	// 5. Planned maintenance offline never alerts.
+	// 5. Planned maintenance offline never alerts while moving/done, but alerts if drain fails.
 	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_maint", Name: "maint-1", Status: core.NodeOnline, LastSeen: cur})
 	f.n.CheckNodes(ctx)
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_maint", Name: "maint-1", Status: core.NodeOffline, OfflineState: core.NodeOfflineMoving, LastSeen: cur})
+	cur = cur.Add(5 * time.Minute)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 2 {
+		t.Fatalf("planned maintenance moving alerted: %d", h.count())
+	}
 	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_maint", Name: "maint-1", Status: core.NodeOffline, OfflineState: core.NodeOfflineDone, LastSeen: cur})
 	cur = cur.Add(5 * time.Minute)
 	f.n.CheckNodes(ctx)
 	f.n.Wait()
 	if h.count() != 2 {
-		t.Fatalf("planned maintenance alerted: %d", h.count())
+		t.Fatalf("planned maintenance done alerted: %d", h.count())
+	}
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_maint", Name: "maint-1", Status: core.NodeOffline, OfflineState: core.NodeOfflineFailed, LastSeen: cur})
+	cur = cur.Add(2 * time.Minute)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 3 || !strings.Contains(string(h.body[2]), "Node offline: maint-1") {
+		t.Fatalf("failed maintenance drain should alert, got %d", h.count())
 	}
 
 	// 6. Pre-startup LastSeen is clamped to panel start so restarting panel does not page immediately.
@@ -428,13 +442,13 @@ func TestCheckNodesGraceCooldownAndMaintenance(t *testing.T) {
 	cur = start.Add(30 * time.Second)
 	n2.CheckNodes(ctx)
 	n2.Wait()
-	if h.count() != 2 {
+	if h.count() != 3 {
 		t.Fatalf("pre-startup last_seen bypassed startup grace: %d", h.count())
 	}
 	cur = start.Add(2 * time.Minute)
 	n2.CheckNodes(ctx)
 	n2.Wait()
-	if h.count() != 3 || !strings.Contains(string(h.body[2]), "Node offline: boot-1") {
+	if h.count() != 4 || !strings.Contains(string(h.body[3]), "Node offline: boot-1") {
 		t.Fatalf("expected alert after startup grace elapsed, got %d", h.count())
 	}
 }
