@@ -2256,17 +2256,24 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
       from: from.toISOString(),
       to: to.toISOString(),
       ingress_nodes: 0,
-      summary: { requests: 0, pages: 0, visitors: 0, bytes: 0, errors: 0, error_rate: 0, status_2xx: 0, status_3xx: 0, status_4xx: 0, status_5xx: 0, asset_requests: 0, asset_bytes: 0, probe_requests: 0 },
+      summary: { requests: 0, pages: 0, visitors: 0, bytes: 0, errors: 0, error_rate: 0, status_2xx: 0, status_3xx: 0, status_4xx: 0, status_5xx: 0, api_requests: 0, bot_requests: 0, monitor_requests: 0, prefetch_requests: 0, asset_requests: 0, asset_bytes: 0, probe_requests: 0 },
       series: Array.from({ length: count }, (_, i) => ({
         at: new Date(from.getTime() + i * bucketSeconds * 1000).toISOString(),
         requests: 0, pages: 0, errors: 0, bytes: 0, status_2xx: 0, status_3xx: 0, status_4xx: 0, status_5xx: 0,
       })),
       top_pages: [],
+      top_pages_other: 0,
       broken_links: [],
+      broken_links_other: 0,
       top_referrers: [],
+      top_referrers_other: 0,
       status_codes: [],
+      status_codes_other: 0,
       top_assets: [],
+      top_assets_other_requests: 0,
+      top_assets_other_bytes: 0,
       top_probes: [],
+      top_probes_other: 0,
       redirects,
     })
   }
@@ -2302,6 +2309,32 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
     { path: '/docs/v1/install', count: Math.round(14 * scale) },
     { path: '/blog/feed.xml.bak', count: Math.round(8 * scale) },
   ]
+  const apiRequests = Math.round(totReq * 0.18)
+  const botRequests = Math.round(totReq * 0.06)
+  const monitorRequests = Math.round(totReq * 0.02)
+  const prefetchRequests = Math.round(totReq * 0.015)
+  const topPages = [
+    { key: '/', count: Math.round(totPages * 0.37) },
+    { key: '/pricing', count: Math.round(totPages * 0.19) },
+    { key: '/docs/getting-started', count: Math.round(totPages * 0.13) },
+    { key: '/blog/:id', count: Math.round(totPages * 0.09) },
+    { key: '/changelog', count: Math.round(totPages * 0.06) },
+  ]
+  const topPagesOther = Math.max(0, totPages - topPages.reduce((a, b) => a + b.count, 0))
+  const topReferrers = [
+    { key: '(direct)', count: Math.round(totPages * 0.49) },
+    { key: 'github.com', count: Math.round(totPages * 0.24) },
+    { key: 'news.ycombinator.com', count: Math.round(totPages * 0.13) },
+    { key: 'google.com', count: Math.round(totPages * 0.08) },
+  ]
+  const topReferrersOther = Math.max(0, totPages - topReferrers.reduce((a, b) => a + b.count, 0))
+  const statusCodes = [
+    { key: '200', count: Math.round(tot2xx * 0.96) },
+    { key: '304', count: Math.round(tot3xx * 0.86) },
+    { key: '404', count: tot4xx },
+    ...(tot5xx > 0 ? [{ key: '502', count: tot5xx }] : []),
+  ]
+  const statusCodesOther = Math.max(0, totReq - statusCodes.reduce((a, b) => a + b.count, 0))
   return json(200, {
     range: rng,
     bucket_seconds: bucketSeconds,
@@ -2319,41 +2352,35 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
       status_3xx: tot3xx,
       status_4xx: tot4xx,
       status_5xx: tot5xx,
+      api_requests: apiRequests,
+      bot_requests: botRequests,
+      monitor_requests: monitorRequests,
+      prefetch_requests: prefetchRequests,
       asset_requests: assetRequests,
       asset_bytes: assetBytes,
       probe_requests: probeRequests,
     },
     series,
-    top_pages: [
-      { key: '/', count: Math.round(totPages * 0.37) },
-      { key: '/pricing', count: Math.round(totPages * 0.19) },
-      { key: '/docs/getting-started', count: Math.round(totPages * 0.13) },
-      { key: '/blog/launch-notes', count: Math.round(totPages * 0.09) },
-      { key: '/changelog', count: Math.round(totPages * 0.06) },
-    ],
+    top_pages: topPages,
+    top_pages_other: topPagesOther,
     broken_links: brokenSeed.map((b) => ({
       path: b.path,
       count: b.count,
       ...(redBySrc.has(b.path) ? { redirect: redBySrc.get(b.path) } : {}),
     })),
-    top_referrers: [
-      { key: '(direct)', count: Math.round(totPages * 0.49) },
-      { key: 'github.com', count: Math.round(totPages * 0.24) },
-      { key: 'news.ycombinator.com', count: Math.round(totPages * 0.13) },
-      { key: 'google.com', count: Math.round(totPages * 0.08) },
-    ],
-    status_codes: [
-      { key: '200', count: Math.round(tot2xx * 0.96) },
-      { key: '304', count: Math.round(tot3xx * 0.86) },
-      { key: '404', count: tot4xx },
-      ...(tot5xx > 0 ? [{ key: '502', count: tot5xx }] : []),
-    ],
+    broken_links_other: 0,
+    top_referrers: topReferrers,
+    top_referrers_other: topReferrersOther,
+    status_codes: statusCodes,
+    status_codes_other: statusCodesOther,
     top_assets: [
       { path: '/assets/index-D9f2a1.js', requests: Math.round(assetRequests * 0.38), bytes: Math.round(assetBytes * 0.42) },
       { path: '/assets/app-C3e1b4.css', requests: Math.round(assetRequests * 0.28), bytes: Math.round(assetBytes * 0.14) },
       { path: '/assets/hero.webp', requests: Math.round(assetRequests * 0.18), bytes: Math.round(assetBytes * 0.31) },
       { path: '/assets/onest-latin.woff2', requests: Math.round(assetRequests * 0.16), bytes: Math.round(assetBytes * 0.13) },
     ],
+    top_assets_other_requests: 0,
+    top_assets_other_bytes: 0,
     top_probes: [
       { key: '/.env', count: Math.round(74 * scale) },
       { key: '/wp-login.php', count: Math.round(51 * scale) },
@@ -2361,6 +2388,7 @@ on('GET', '/orgs/:org/services/:s/edge-traffic', (m, _b, url) => {
       { key: '/xmlrpc.php', count: Math.round(17 * scale) },
       { key: '/phpmyadmin', count: Math.round(11 * scale) },
     ],
+    top_probes_other: 0,
     redirects,
   })
 })
@@ -2385,6 +2413,23 @@ on('POST', '/orgs/:org/services/:s/redirects', (m, body) => {
   }
   const src = rawSrc.length > 1 ? rawSrc.replace(/\/+$/, '') : rawSrc
   const list = [...(mockEdgeRedirects.get(svcId) ?? [])]
+  // Reject redirect cycles and chains longer than 10 hops (matches panel CheckEdgeRedirectLoop).
+  const bySrc = new Map<string, string>()
+  for (const r of list) bySrc.set(r.source_path, r.target_url)
+  bySrc.set(src, target)
+  const seen = new Set<string>([src])
+  let cur = target
+  for (let hop = 0; hop < 11; hop++) {
+    if (!cur.startsWith('/')) break
+    const rawPath = cur.split(/[?#]/, 1)[0] ?? cur
+    const norm = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
+    if (seen.has(norm)) return err(422, 'invalid', 'redirect creates a loop')
+    if (hop >= 10) return err(422, 'invalid', 'redirect chain exceeds maximum depth')
+    seen.add(norm)
+    const next = bySrc.get(norm)
+    if (!next) break
+    cur = next
+  }
   const now = new Date().toISOString()
   const idx = list.findIndex((r) => r.source_path === src)
   let saved

@@ -301,16 +301,37 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
   const topProbes = report.top_probes ?? []
   const redirects = report.redirects ?? []
 
-  const maxPage = topPages[0]?.count ?? 0
-  const maxBroken = brokenLinks[0]?.count ?? 0
-  const maxRef = topReferrers[0]?.count ?? 0
-  const maxCode = statusCodes[0]?.count ?? 0
-  const maxProbe = topProbes[0]?.count ?? 0
-  const maxAsset = topAssets[0]?.requests ?? 0
+  const shownPages = topPages.slice(0, 8)
+  const pagesOther = (report.top_pages_other ?? 0) + topPages.slice(8).reduce((a, b) => a + b.count, 0)
+  const shownBroken = brokenLinks.slice(0, 8)
+  const brokenOther = (report.broken_links_other ?? 0) + brokenLinks.slice(8).reduce((a, b) => a + b.count, 0)
+  const shownRefs = topReferrers.slice(0, 8)
+  const refsOther = (report.top_referrers_other ?? 0) + topReferrers.slice(8).reduce((a, b) => a + b.count, 0)
+  const shownCodes = statusCodes.slice(0, 8)
+  const codesOther = (report.status_codes_other ?? 0) + statusCodes.slice(8).reduce((a, b) => a + b.count, 0)
+  const shownAssets = topAssets.slice(0, 12)
+  const assetsOtherReqs = (report.top_assets_other_requests ?? 0) + topAssets.slice(12).reduce((a, b) => a + b.requests, 0)
+  const assetsOtherBytes = (report.top_assets_other_bytes ?? 0) + topAssets.slice(12).reduce((a, b) => a + b.bytes, 0)
+  const shownProbes = topProbes.slice(0, 12)
+  const probesOther = (report.top_probes_other ?? 0) + topProbes.slice(12).reduce((a, b) => a + b.count, 0)
 
-  const totalPageBreakdown = summary.pages > 0 ? summary.pages : topPages.reduce((a, b) => a + b.count, 0)
-  const totalRefBreakdown = topReferrers.reduce((a, b) => a + b.count, 0)
-  const totalCodeBreakdown = statusTotal > 0 ? statusTotal : statusCodes.reduce((a, b) => a + b.count, 0)
+  const maxPage = Math.max(shownPages[0]?.count ?? 0, pagesOther)
+  const maxBroken = Math.max(shownBroken[0]?.count ?? 0, brokenOther)
+  const maxRef = Math.max(shownRefs[0]?.count ?? 0, refsOther)
+  const maxCode = Math.max(shownCodes[0]?.count ?? 0, codesOther)
+  const maxProbe = Math.max(shownProbes[0]?.count ?? 0, probesOther)
+  const maxAsset = Math.max(shownAssets[0]?.requests ?? 0, assetsOtherReqs)
+
+  const totalPageBreakdown = summary.pages > 0 ? summary.pages : shownPages.reduce((a, b) => a + b.count, 0) + pagesOther
+  const totalRefBreakdown = shownRefs.reduce((a, b) => a + b.count, 0) + refsOther
+  const totalCodeBreakdown = statusTotal > 0 ? statusTotal : shownCodes.reduce((a, b) => a + b.count, 0) + codesOther
+
+  const classPills = [
+    { key: 'api', label: et.classes.api, value: summary.api_requests ?? 0 },
+    { key: 'bot', label: et.classes.bot, value: summary.bot_requests ?? 0 },
+    { key: 'monitor', label: et.classes.monitor, value: summary.monitor_requests ?? 0 },
+    { key: 'prefetch', label: et.classes.prefetch, value: summary.prefetch_requests ?? 0 },
+  ].filter((c) => c.value > 0)
 
   const hasAnyTraffic = summary.requests > 0 || summary.probe_requests > 0
   const hoveredPoint: EdgeTrafficPoint | null = hoverIdx !== null && series[hoverIdx] ? series[hoverIdx]! : null
@@ -357,7 +378,9 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
           <div className="mt-1.5 text-2xl font-medium tracking-[-0.025em] tabular-nums text-title">
             {formatTrafficCount(summary.visitors, lang)}
           </div>
-          <div className="mt-1 font-desc text-[11.5px] text-helper">{et.kpi.visitorsSub}</div>
+          <div className="mt-1 font-desc text-[11.5px] text-helper">
+            {range === 'today' ? et.kpi.visitorsSub : et.kpi.visitorsMultiDaySub}
+          </div>
         </div>
 
         <div className="min-w-0">
@@ -515,11 +538,23 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                     />
                   )}
                 </div>
-                <div className="mt-2.5 flex flex-wrap items-center gap-x-4.5 gap-y-1.5 font-desc text-xs tabular-nums text-description">
-                  <StatusLegendItem dot="var(--success)" label="2xx" count={formatTrafficCount(summary.status_2xx, lang)} pct={formatShare(summary.status_2xx, statusTotal)} />
-                  <StatusLegendItem dot="var(--chart-1)" label="3xx" count={formatTrafficCount(summary.status_3xx, lang)} pct={formatShare(summary.status_3xx, statusTotal)} />
-                  <StatusLegendItem dot="var(--warning)" label="4xx" count={formatTrafficCount(summary.status_4xx, lang)} pct={formatShare(summary.status_4xx, statusTotal)} />
-                  <StatusLegendItem dot="var(--danger)" label="5xx" count={formatTrafficCount(summary.status_5xx, lang)} pct={formatShare(summary.status_5xx, statusTotal)} />
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-6 gap-y-1.5 font-desc text-xs tabular-nums text-description">
+                  <div className="flex flex-wrap items-center gap-x-4.5 gap-y-1.5">
+                    <StatusLegendItem dot="var(--success)" label="2xx" count={formatTrafficCount(summary.status_2xx, lang)} pct={formatShare(summary.status_2xx, statusTotal)} />
+                    <StatusLegendItem dot="var(--chart-1)" label="3xx" count={formatTrafficCount(summary.status_3xx, lang)} pct={formatShare(summary.status_3xx, statusTotal)} />
+                    <StatusLegendItem dot="var(--warning)" label="4xx" count={formatTrafficCount(summary.status_4xx, lang)} pct={formatShare(summary.status_4xx, statusTotal)} />
+                    <StatusLegendItem dot="var(--danger)" label="5xx" count={formatTrafficCount(summary.status_5xx, lang)} pct={formatShare(summary.status_5xx, statusTotal)} />
+                  </div>
+                  {classPills.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-helper">
+                      {classPills.map((c) => (
+                        <span key={c.key} className="inline-flex items-center gap-1">
+                          <span>{c.label}</span>
+                          <span className="font-mono text-description">{formatTrafficCount(c.value, lang)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -533,11 +568,11 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 <h2 className="text-sm font-medium text-title">{et.cards.topPages}</h2>
                 <span className="font-desc text-xs text-description">{et.cards.topPagesCol}</span>
               </div>
-              {topPages.length === 0 ? (
+              {shownPages.length === 0 && pagesOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
               ) : (
                 <ul className="flex flex-col gap-1">
-                  {topPages.slice(0, 8).map((row) => (
+                  {shownPages.map((row) => (
                     <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
                       <span
                         aria-hidden
@@ -555,6 +590,22 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </span>
                     </li>
                   ))}
+                  {pagesOther > 0 && (
+                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                        style={{ width: `${maxPage > 0 ? Math.max(3, (pagesOther / maxPage) * 100) : 0}%` }}
+                      />
+                      <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
+                      <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
+                        <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(pagesOther, lang)}</span>
+                        <span className="w-9 text-right font-mono text-xs text-helper">
+                          {formatShare(pagesOther, totalPageBreakdown)}
+                        </span>
+                      </span>
+                    </li>
+                  )}
                 </ul>
               )}
             </div>
@@ -580,11 +631,11 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                   )}
                 </div>
               </div>
-              {brokenLinks.length === 0 ? (
+              {shownBroken.length === 0 && brokenOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.brokenEmpty}</p>
               ) : (
                 <ul className="flex flex-col gap-1">
-                  {brokenLinks.slice(0, 8).map((row) => {
+                  {shownBroken.map((row) => {
                     const red = row.redirect
                     const widthPct = maxBroken > 0 ? Math.max(4, (row.count / maxBroken) * 100) : 0
                     return (
@@ -635,6 +686,19 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </li>
                     )
                   })}
+                  {brokenOther > 0 && (
+                    <li className="relative flex h-9 items-center justify-between gap-2.5 overflow-hidden rounded-md px-2.5">
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                        style={{ width: `${maxBroken > 0 ? Math.max(4, (brokenOther / maxBroken) * 100) : 0}%` }}
+                      />
+                      <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
+                      <span className="relative font-mono text-xs font-medium tabular-nums text-description">
+                        {formatTrafficCount(brokenOther, lang)}
+                      </span>
+                    </li>
+                  )}
                 </ul>
               )}
             </div>
@@ -645,11 +709,11 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 <h2 className="text-sm font-medium text-title">{et.cards.topReferrers}</h2>
                 <span className="font-desc text-xs text-description">{et.cards.topReferrersCol}</span>
               </div>
-              {topReferrers.length === 0 ? (
+              {shownRefs.length === 0 && refsOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
               ) : (
                 <ul className="flex flex-col gap-1">
-                  {topReferrers.slice(0, 8).map((row) => {
+                  {shownRefs.map((row) => {
                     const isDirect = row.key === '(direct)'
                     return (
                       <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
@@ -673,6 +737,22 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </li>
                     )
                   })}
+                  {refsOther > 0 && (
+                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                        style={{ width: `${maxRef > 0 ? Math.max(3, (refsOther / maxRef) * 100) : 0}%` }}
+                      />
+                      <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
+                      <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
+                        <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(refsOther, lang)}</span>
+                        <span className="w-9 text-right font-mono text-xs text-helper">
+                          {formatShare(refsOther, totalRefBreakdown)}
+                        </span>
+                      </span>
+                    </li>
+                  )}
                 </ul>
               )}
             </div>
@@ -683,11 +763,11 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                 <h2 className="text-sm font-medium text-title">{et.cards.statusCodes}</h2>
                 <span className="font-desc text-xs text-description">{et.cards.statusCodesCol}</span>
               </div>
-              {statusCodes.length === 0 ? (
+              {shownCodes.length === 0 && codesOther === 0 ? (
                 <p className="py-3 font-desc text-xs text-helper">{et.cards.empty}</p>
               ) : (
                 <ul className="flex flex-col gap-1">
-                  {statusCodes.slice(0, 8).map((row) => {
+                  {shownCodes.map((row) => {
                     const is5xx = row.key.startsWith('5')
                     return (
                       <li key={row.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
@@ -714,6 +794,22 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </li>
                     )
                   })}
+                  {codesOther > 0 && (
+                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                        style={{ width: `${maxCode > 0 ? Math.max(2, (codesOther / maxCode) * 100) : 0}%` }}
+                      />
+                      <span className="relative min-w-0 truncate text-[13px] text-description">{et.cards.other}</span>
+                      <span className="relative flex shrink-0 items-center gap-2.5 tabular-nums">
+                        <span className="font-mono text-xs font-medium text-description">{formatTrafficCount(codesOther, lang)}</span>
+                        <span className="w-9 text-right font-mono text-xs text-helper">
+                          {formatShare(codesOther, totalCodeBreakdown)}
+                        </span>
+                      </span>
+                    </li>
+                  )}
                 </ul>
               )}
             </div>
@@ -747,11 +843,11 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
           </button>
           {assetsOpen && (
             <div className="pb-3.5">
-              {topAssets.length === 0 ? (
+              {shownAssets.length === 0 && assetsOtherReqs === 0 ? (
                 <p className="font-desc text-xs text-helper">{et.accordions.assetsEmpty}</p>
               ) : (
                 <ul className="grid grid-cols-1 gap-1.5 md:grid-cols-2">
-                  {topAssets.slice(0, 12).map((a) => (
+                  {shownAssets.map((a) => (
                     <li key={a.path} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
                       <span
                         aria-hidden
@@ -767,6 +863,20 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </span>
                     </li>
                   ))}
+                  {assetsOtherReqs > 0 && (
+                    <li className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                        style={{ width: `${maxAsset > 0 ? Math.max(3, (assetsOtherReqs / maxAsset) * 100) : 0}%` }}
+                      />
+                      <span className="relative min-w-0 truncate text-xs text-description">{et.cards.other}</span>
+                      <span className="relative flex shrink-0 items-center gap-2.5 font-mono text-xs tabular-nums">
+                        <span className="font-medium text-description">{formatTrafficCount(assetsOtherReqs, lang)}</span>
+                        <span className="text-helper">{formatTrafficBytes(assetsOtherBytes)}</span>
+                      </span>
+                    </li>
+                  )}
                 </ul>
               )}
             </div>
@@ -794,11 +904,11 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
           </button>
           {probesOpen && (
             <div className="pb-3.5">
-              {topProbes.length === 0 ? (
+              {shownProbes.length === 0 && probesOther === 0 ? (
                 <p className="font-desc text-xs text-helper">{et.accordions.probesEmpty}</p>
               ) : (
                 <div className="grid grid-cols-1 gap-x-3 gap-y-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                  {topProbes.slice(0, 12).map((p) => (
+                  {shownProbes.map((p) => (
                     <div key={p.key} className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
                       <span
                         aria-hidden
@@ -813,6 +923,19 @@ export default function EdgeTrafficPanel({ org, service, envId, range, canEdit, 
                       </span>
                     </div>
                   ))}
+                  {probesOther > 0 && (
+                    <div className="relative flex h-9 items-center justify-between gap-3 overflow-hidden rounded-md px-2.5">
+                      <span
+                        aria-hidden
+                        className="pointer-events-none absolute inset-y-0 left-0 rounded-md bg-fill-weak"
+                        style={{ width: `${maxProbe > 0 ? Math.max(4, (probesOther / maxProbe) * 100) : 0}%` }}
+                      />
+                      <span className="relative min-w-0 truncate text-xs text-description">{et.cards.other}</span>
+                      <span className="relative shrink-0 font-mono text-xs font-medium tabular-nums text-description">
+                        {formatTrafficCount(probesOther, lang)}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

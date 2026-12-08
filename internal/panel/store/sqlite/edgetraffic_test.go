@@ -41,9 +41,11 @@ func TestEdgeTrafficMergeReadAndPrune(t *testing.T) {
 			ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Hour: h1,
 			Requests: 100, Pages: 60, Errors: 2, Bytes: 4000,
 			Status2xx: 90, Status4xx: 8, Status5xx: 2,
+			APIRequests: 15, BotRequests: 12, MonitorRequests: 4, PrefetchRequests: 3,
 			AssetRequests: 30, AssetBytes: 2000, ProbeRequests: 5,
 			VisitorHLL:   hllA,
 			TopPages:     []core.EdgeTrafficCount{{Key: "/", Count: 40}, {Key: "/pricing", Count: 20}},
+			TopPagesOther: 5,
 			BrokenLinks:  []core.EdgeTrafficCount{{Key: "/old", Count: 6}},
 			TopReferrers: []core.EdgeTrafficCount{{Key: "(direct)", Count: 50}},
 			StatusCodes:  []core.EdgeTrafficCount{{Key: "200", Count: 90}, {Key: "404", Count: 6}},
@@ -58,9 +60,11 @@ func TestEdgeTrafficMergeReadAndPrune(t *testing.T) {
 			ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Hour: h1,
 			Requests: 50, Pages: 30, Errors: 1, Bytes: 2500,
 			Status2xx: 45, Status4xx: 4, Status5xx: 1,
+			APIRequests: 10, BotRequests: 8, MonitorRequests: 2, PrefetchRequests: 1,
 			AssetRequests: 10, AssetBytes: 1000, ProbeRequests: 2,
 			VisitorHLL:   hllB,
 			TopPages:     []core.EdgeTrafficCount{{Key: "/", Count: 20}, {Key: "/docs", Count: 10}},
+			TopPagesOther: 3,
 			BrokenLinks:  []core.EdgeTrafficCount{{Key: "/old", Count: 3}},
 			TopReferrers: []core.EdgeTrafficCount{{Key: "news.example.com", Count: 25}},
 			StatusCodes:  []core.EdgeTrafficCount{{Key: "200", Count: 45}, {Key: "500", Count: 1}},
@@ -81,6 +85,10 @@ func TestEdgeTrafficMergeReadAndPrune(t *testing.T) {
 	b := got[0]
 	if b.Requests != 150 || b.Pages != 90 || b.Errors != 3 || b.Bytes != 6500 || b.ProbeRequests != 7 {
 		t.Fatalf("unexpected merged counters: %+v", b)
+	}
+	if b.APIRequests != 25 || b.BotRequests != 20 || b.MonitorRequests != 6 || b.PrefetchRequests != 4 || b.TopPagesOther != 8 {
+		t.Fatalf("unexpected class/overflow counters: api=%d bot=%d mon=%d pre=%d pagesOther=%d",
+			b.APIRequests, b.BotRequests, b.MonitorRequests, b.PrefetchRequests, b.TopPagesOther)
 	}
 	if len(b.IngressNodes) != 2 {
 		t.Fatalf("expected 2 merged ingress nodes, got %+v", b.IngressNodes)
@@ -135,6 +143,17 @@ func TestEdgeRedirectsCRUD(t *testing.T) {
 	must(t, err)
 	if len(list) != 1 || list[0].TargetURL != "/plans" {
 		t.Fatalf("unexpected redirect list: %+v", list)
+	}
+
+	// Multi-hop loop (/old-pricing -> /plans and /plans -> /old-pricing) must be rejected.
+	if err := os.UpsertEdgeRedirect(ctx, &core.EdgeRedirect{
+		ID:         "red_loop",
+		ServiceID:  a.service.ID,
+		SourcePath: "/plans",
+		TargetURL:  "/old-pricing",
+		StatusCode: 301,
+	}); !errors.Is(err, core.ErrInvalid) {
+		t.Fatalf("expected ErrInvalid on redirect loop, got %v", err)
 	}
 
 	must(t, os.DeleteEdgeRedirect(ctx, a.service.ID, "red_1"))

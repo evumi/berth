@@ -147,7 +147,9 @@ func buildEdgeTrafficReport(
 
 	var summary core.EdgeTrafficSummary
 	var topPages, brokenRaw, topReferrers, statusCodes, topProbes []core.EdgeTrafficCount
+	var topPagesOther, brokenOther, topReferrersOther, statusCodesOther, topProbesOther int64
 	var topAssets []core.EdgeTrafficAsset
+	var topAssetsOtherReqs, topAssetsOtherBytes int64
 	var ingressNodes []string
 	dayHLL := map[string][]byte{}
 
@@ -164,6 +166,10 @@ func buildEdgeTrafficReport(
 		summary.Status3xx += b.Status3xx
 		summary.Status4xx += b.Status4xx
 		summary.Status5xx += b.Status5xx
+		summary.APIRequests += b.APIRequests
+		summary.BotRequests += b.BotRequests
+		summary.MonitorRequests += b.MonitorRequests
+		summary.PrefetchRequests += b.PrefetchRequests
 		summary.AssetRequests += b.AssetRequests
 		summary.AssetBytes += b.AssetBytes
 		summary.ProbeRequests += b.ProbeRequests
@@ -172,12 +178,17 @@ func buildEdgeTrafficReport(
 			dayKey := h.Format("2006-01-02")
 			dayHLL[dayKey] = core.MergeHLL(dayHLL[dayKey], b.VisitorHLL)
 		}
-		topPages = core.MergeEdgeTrafficCounts(topPages, b.TopPages, core.EdgeTrafficMaxPages)
-		brokenRaw = core.MergeEdgeTrafficCounts(brokenRaw, b.BrokenLinks, core.EdgeTrafficMaxBroken)
-		topReferrers = core.MergeEdgeTrafficCounts(topReferrers, b.TopReferrers, core.EdgeTrafficMaxReferrers)
-		statusCodes = core.MergeEdgeTrafficCounts(statusCodes, b.StatusCodes, core.EdgeTrafficMaxCodes)
-		topProbes = core.MergeEdgeTrafficCounts(topProbes, b.TopProbes, core.EdgeTrafficMaxProbes)
-		topAssets = core.MergeEdgeTrafficAssets(topAssets, b.TopAssets, core.EdgeTrafficMaxAssets)
+		topPages, topPagesOther = core.MergeEdgeTrafficCountsWithOther(topPages, b.TopPages, topPagesOther, b.TopPagesOther, core.EdgeTrafficMaxPages)
+		brokenRaw, brokenOther = core.MergeEdgeTrafficCountsWithOther(brokenRaw, b.BrokenLinks, brokenOther, b.BrokenLinksOther, core.EdgeTrafficMaxBroken)
+		topReferrers, topReferrersOther = core.MergeEdgeTrafficCountsWithOther(topReferrers, b.TopReferrers, topReferrersOther, b.TopReferrersOther, core.EdgeTrafficMaxReferrers)
+		statusCodes, statusCodesOther = core.MergeEdgeTrafficCountsWithOther(statusCodes, b.StatusCodes, statusCodesOther, b.StatusCodesOther, core.EdgeTrafficMaxCodes)
+		topProbes, topProbesOther = core.MergeEdgeTrafficCountsWithOther(topProbes, b.TopProbes, topProbesOther, b.TopProbesOther, core.EdgeTrafficMaxProbes)
+		topAssets, topAssetsOtherReqs, topAssetsOtherBytes = core.MergeEdgeTrafficAssetsWithOther(
+			topAssets, b.TopAssets,
+			topAssetsOtherReqs, topAssetsOtherBytes,
+			b.TopAssetsOtherRequests, b.TopAssetsOtherBytes,
+			core.EdgeTrafficMaxAssets,
+		)
 		ingressNodes = core.MergeIngressNodes(ingressNodes, b.IngressNodes, core.EdgeTrafficMaxNodes)
 
 		idx := int((h.Unix() - from.Unix()) / bucketSec)
@@ -239,20 +250,27 @@ func buildEdgeTrafficReport(
 	_ = tzOffsetMin
 
 	return core.EdgeTrafficReport{
-		Range:         rng,
-		BucketSeconds: int(bucketDur.Seconds()),
-		From:          from,
-		To:            to,
-		IngressNodes:  len(ingressNodes),
-		Summary:       summary,
-		Series:        series,
-		TopPages:      topPages,
-		BrokenLinks:   broken,
-		TopReferrers:  topReferrers,
-		StatusCodes:   statusCodes,
-		TopAssets:     topAssets,
-		TopProbes:     topProbes,
-		Redirects:     redirects,
+		Range:                  rng,
+		BucketSeconds:          int(bucketDur.Seconds()),
+		From:                   from,
+		To:                     to,
+		IngressNodes:           len(ingressNodes),
+		Summary:                summary,
+		Series:                 series,
+		TopPages:               topPages,
+		TopPagesOther:          topPagesOther,
+		BrokenLinks:            broken,
+		BrokenLinksOther:       brokenOther,
+		TopReferrers:           topReferrers,
+		TopReferrersOther:      topReferrersOther,
+		StatusCodes:            statusCodes,
+		StatusCodesOther:       statusCodesOther,
+		TopAssets:              topAssets,
+		TopAssetsOtherRequests: topAssetsOtherReqs,
+		TopAssetsOtherBytes:    topAssetsOtherBytes,
+		TopProbes:              topProbes,
+		TopProbesOther:         topProbesOther,
+		Redirects:              redirects,
 	}
 }
 

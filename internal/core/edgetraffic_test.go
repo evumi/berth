@@ -15,7 +15,6 @@ func TestHLLAccuracyAndUnion(t *testing.T) {
 		return binary.BigEndian.Uint64(sum[:8])
 	}
 	var a, b []byte
-	// Node A sees visitors [0..799], Node B sees [400..1199] -> union is 1200 unique visitors.
 	for i := 0; i < 800; i++ {
 		a = AddHLL(a, hash(i))
 	}
@@ -30,6 +29,79 @@ func TestHLLAccuracyAndUnion(t *testing.T) {
 	}
 	if EstimateHLL(nil) != 0 {
 		t.Fatalf("empty HLL must estimate 0, got %d", EstimateHLL(nil))
+	}
+}
+
+func TestNormalizeVisitorIP(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"203.0.113.10", "203.0.113.10"},
+		{"::ffff:203.0.113.10", "203.0.113.10"},
+		{"2001:db8:abcd:0012:1111:2222:3333:4444", "2001:db8:abcd:12::"},
+		{"2001:db8:abcd:0012:aaaa:bbbb:cccc:dddd", "2001:db8:abcd:12::"},
+		{"2001:db8:abcd:0013::1", "2001:db8:abcd:13::"},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := NormalizeVisitorIP(tc.in); got != tc.want {
+			t.Errorf("NormalizeVisitorIP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestNormalizeTrafficRoute(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"/", "/"},
+		{"/pricing", "/pricing"},
+		{"/docs/getting-started", "/docs/getting-started"},
+		{"/docs/v1..v2", "/docs/v1..v2"},
+		{"/users/42", "/users/:id"},
+		{"/users/123456/profile", "/users/:id/profile"},
+		{"/orders/550e8400-e29b-41d4-a716-446655440000", "/orders/:id"},
+		{"/commits/deadbeef1234", "/commits/:id"},
+		{"/posts/this-is-a-very-long-opaque-slug-token-exceeding-24-bytes", "/posts/:id"},
+		{"/invoices/inv12345", "/invoices/:id"},
+		{"/releases/v20261208", "/releases/:id"},
+		{"/blog/deadbeef", "/blog/deadbeef"}, // no digits -> not hex ID
+		{"/docs/v2", "/docs/v2"},
+	}
+	for _, tc := range tests {
+		if got := NormalizeTrafficRoute(tc.in); got != tc.want {
+			t.Errorf("NormalizeTrafficRoute(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMergeEdgeTrafficCountsWithOtherConservation(t *testing.T) {
+	var a, b []EdgeTrafficCount
+	for i := 0; i < 8; i++ {
+		a = append(a, EdgeTrafficCount{Key: fmt.Sprintf("/p%d", i), Count: int64(10 - i)})
+	}
+	for i := 4; i < 12; i++ {
+		b = append(b, EdgeTrafficCount{Key: fmt.Sprintf("/p%d", i), Count: 3})
+	}
+	merged, other := MergeEdgeTrafficCountsWithOther(a, b, 5, 7, 5)
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 entries, got %d", len(merged))
+	}
+	wantTotal := int64(5 + 7)
+	for _, it := range a {
+		wantTotal += it.Count
+	}
+	for _, it := range b {
+		wantTotal += it.Count
+	}
+	gotTotal := other
+	for _, it := range merged {
+		gotTotal += it.Count
+	}
+	if gotTotal != wantTotal {
+		t.Fatalf("conservation violated: sum(top)+other=%d, want %d", gotTotal, wantTotal)
 	}
 }
 
@@ -73,5 +145,21 @@ func TestNormalizeEdgeRedirect(t *testing.T) {
 				t.Fatalf("got (%q, %q, %d), want (%q, %q, %d)", src, dst, code, tc.wantSrc, tc.wantDst, tc.wantCod)
 			}
 		})
+	}
+}
+
+func TestCheckEdgeRedirectLoop(t *testing.T) {
+	existing := []EdgeRedirect{
+		{SourcePath: "/a", TargetURL: "/b"},
+		{SourcePath: "/b", TargetURL: "/c"},
+	}
+	if err := CheckEdgeRedirectLoop(existing, "/c", "/a"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected loop error for /c -> /a, got %v", err)
+	}
+	if err := CheckEdgeRedirectLoop(existing, "/c", "/d"); err != nil {
+		t.Fatalf("unexpected error for acyclic chain: %v", err)
+	}
+	if err := CheckEdgeRedirectLoop(existing, "/c", "https://example.com/a"); err != nil {
+		t.Fatalf("external target should not be flagged as local loop: %v", err)
 	}
 }

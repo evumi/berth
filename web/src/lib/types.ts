@@ -1109,6 +1109,10 @@ export interface EdgeTrafficSummary {
   status_3xx: number
   status_4xx: number
   status_5xx: number
+  api_requests: number
+  bot_requests: number
+  monitor_requests: number
+  prefetch_requests: number
   asset_requests: number
   asset_bytes: number
   probe_requests: number
@@ -1141,11 +1145,18 @@ export interface EdgeTrafficReport {
   summary: EdgeTrafficSummary
   series: EdgeTrafficPoint[]
   top_pages: EdgeTrafficCount[]
+  top_pages_other: number
   broken_links: EdgeTrafficBrokenLink[]
+  broken_links_other: number
   top_referrers: EdgeTrafficCount[]
+  top_referrers_other: number
   status_codes: EdgeTrafficCount[]
+  status_codes_other: number
   top_assets: EdgeTrafficAsset[]
+  top_assets_other_requests: number
+  top_assets_other_bytes: number
   top_probes: EdgeTrafficCount[]
+  top_probes_other: number
   redirects: EdgeRedirect[]
 }
 

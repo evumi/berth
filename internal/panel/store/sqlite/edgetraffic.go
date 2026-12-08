@@ -68,10 +68,17 @@ func (s *orgStore) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTraf
 				org_id,service_id,environment_id,hour_unix,
 				requests,pages,errors,bytes,
 				status_2xx,status_3xx,status_4xx,status_5xx,
+				api_requests,bot_requests,monitor_requests,prefetch_requests,
 				asset_requests,asset_bytes,probe_requests,
 				visitor_hll,
-				top_pages_json,broken_links_json,top_referrers_json,status_codes_json,top_probes_json,top_assets_json,ingress_nodes_json
-			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+				top_pages_json,top_pages_other,
+				broken_links_json,broken_links_other,
+				top_referrers_json,top_referrers_other,
+				status_codes_json,status_codes_other,
+				top_probes_json,top_probes_other,
+				top_assets_json,top_assets_other_requests,top_assets_other_bytes,
+				ingress_nodes_json
+			) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(org_id,service_id,environment_id,hour_unix) DO UPDATE SET
 				requests=excluded.requests,
 				pages=excluded.pages,
@@ -81,23 +88,41 @@ func (s *orgStore) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTraf
 				status_3xx=excluded.status_3xx,
 				status_4xx=excluded.status_4xx,
 				status_5xx=excluded.status_5xx,
+				api_requests=excluded.api_requests,
+				bot_requests=excluded.bot_requests,
+				monitor_requests=excluded.monitor_requests,
+				prefetch_requests=excluded.prefetch_requests,
 				asset_requests=excluded.asset_requests,
 				asset_bytes=excluded.asset_bytes,
 				probe_requests=excluded.probe_requests,
 				visitor_hll=excluded.visitor_hll,
 				top_pages_json=excluded.top_pages_json,
+				top_pages_other=excluded.top_pages_other,
 				broken_links_json=excluded.broken_links_json,
+				broken_links_other=excluded.broken_links_other,
 				top_referrers_json=excluded.top_referrers_json,
+				top_referrers_other=excluded.top_referrers_other,
 				status_codes_json=excluded.status_codes_json,
+				status_codes_other=excluded.status_codes_other,
 				top_probes_json=excluded.top_probes_json,
+				top_probes_other=excluded.top_probes_other,
 				top_assets_json=excluded.top_assets_json,
+				top_assets_other_requests=excluded.top_assets_other_requests,
+				top_assets_other_bytes=excluded.top_assets_other_bytes,
 				ingress_nodes_json=excluded.ingress_nodes_json`,
 				s.org, merged.ServiceID, merged.EnvironmentID, hourUnix,
 				merged.Requests, merged.Pages, merged.Errors, merged.Bytes,
 				merged.Status2xx, merged.Status3xx, merged.Status4xx, merged.Status5xx,
+				merged.APIRequests, merged.BotRequests, merged.MonitorRequests, merged.PrefetchRequests,
 				merged.AssetRequests, merged.AssetBytes, merged.ProbeRequests,
 				hll,
-				pagesJSON, brokenJSON, refsJSON, codesJSON, probesJSON, assetsJSON, nodesJSON,
+				pagesJSON, merged.TopPagesOther,
+				brokenJSON, merged.BrokenLinksOther,
+				refsJSON, merged.TopReferrersOther,
+				codesJSON, merged.StatusCodesOther,
+				probesJSON, merged.TopProbesOther,
+				assetsJSON, merged.TopAssetsOtherRequests, merged.TopAssetsOtherBytes,
+				nodesJSON,
 			)
 			if err != nil {
 				return mapErr(err, "edge traffic")
@@ -107,13 +132,21 @@ func (s *orgStore) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTraf
 	})
 }
 
+const edgeTrafficSelectCols = `hour_unix,requests,pages,errors,bytes,
+	status_2xx,status_3xx,status_4xx,status_5xx,
+	api_requests,bot_requests,monitor_requests,prefetch_requests,
+	asset_requests,asset_bytes,probe_requests,
+	visitor_hll,
+	top_pages_json,top_pages_other,
+	broken_links_json,broken_links_other,
+	top_referrers_json,top_referrers_other,
+	status_codes_json,status_codes_other,
+	top_probes_json,top_probes_other,
+	top_assets_json,top_assets_other_requests,top_assets_other_bytes,
+	ingress_nodes_json`
+
 func loadEdgeTrafficRow(ctx context.Context, q querier, orgID, serviceID, envID string, hourUnix int64) (core.EdgeTrafficBucket, bool, error) {
-	row := q.QueryRowContext(ctx, `SELECT
-		hour_unix,requests,pages,errors,bytes,
-		status_2xx,status_3xx,status_4xx,status_5xx,
-		asset_requests,asset_bytes,probe_requests,
-		visitor_hll,
-		top_pages_json,broken_links_json,top_referrers_json,status_codes_json,top_probes_json,top_assets_json,ingress_nodes_json
+	row := q.QueryRowContext(ctx, `SELECT `+edgeTrafficSelectCols+`
 	FROM edge_traffic_hourly
 	WHERE org_id=? AND service_id=? AND environment_id=? AND hour_unix=?`,
 		orgID, serviceID, envID, hourUnix)
@@ -131,12 +164,7 @@ func (s *orgStore) EdgeTraffic(ctx context.Context, serviceID, environmentID str
 	if err := s.httpMetricScope(ctx, serviceID, environmentID); err != nil {
 		return nil, err
 	}
-	rows, err := s.d.q.QueryContext(ctx, `SELECT
-		hour_unix,requests,pages,errors,bytes,
-		status_2xx,status_3xx,status_4xx,status_5xx,
-		asset_requests,asset_bytes,probe_requests,
-		visitor_hll,
-		top_pages_json,broken_links_json,top_referrers_json,status_codes_json,top_probes_json,top_assets_json,ingress_nodes_json
+	rows, err := s.d.q.QueryContext(ctx, `SELECT `+edgeTrafficSelectCols+`
 	FROM edge_traffic_hourly
 	WHERE org_id=? AND service_id=? AND environment_id=? AND hour_unix>=? AND hour_unix<?
 	ORDER BY hour_unix ASC`,
@@ -167,9 +195,16 @@ func scanEdgeTrafficBucket(sc edgeTrafficScanner, orgID, serviceID, envID string
 	err := sc.Scan(
 		&hourUnix, &b.Requests, &b.Pages, &b.Errors, &b.Bytes,
 		&b.Status2xx, &b.Status3xx, &b.Status4xx, &b.Status5xx,
+		&b.APIRequests, &b.BotRequests, &b.MonitorRequests, &b.PrefetchRequests,
 		&b.AssetRequests, &b.AssetBytes, &b.ProbeRequests,
 		&b.VisitorHLL,
-		&pagesJSON, &brokenJSON, &refsJSON, &codesJSON, &probesJSON, &assetsJSON, &nodesJSON,
+		&pagesJSON, &b.TopPagesOther,
+		&brokenJSON, &b.BrokenLinksOther,
+		&refsJSON, &b.TopReferrersOther,
+		&codesJSON, &b.StatusCodesOther,
+		&probesJSON, &b.TopProbesOther,
+		&assetsJSON, &b.TopAssetsOtherRequests, &b.TopAssetsOtherBytes,
+		&nodesJSON,
 	)
 	if err != nil {
 		return core.EdgeTrafficBucket{}, err
@@ -237,24 +272,28 @@ func (s *orgStore) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect)
 		if _, err := os.Service(ctx, r.ServiceID); err != nil {
 			return err
 		}
+		existingList, err := os.EdgeRedirects(ctx, r.ServiceID)
+		if err != nil {
+			return err
+		}
+		if err := core.CheckEdgeRedirectLoop(existingList, src, dst); err != nil {
+			return err
+		}
 		var existingID string
 		var existingCreated int64
-		err := t.q.QueryRowContext(ctx, `SELECT id,created_at FROM service_edge_redirects WHERE org_id=? AND service_id=? AND source_path=?`,
-			s.org, r.ServiceID, src).Scan(&existingID, &existingCreated)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+		for _, cur := range existingList {
+			if cur.SourcePath == src {
+				existingID = cur.ID
+				existingCreated = ts(cur.CreatedAt)
+				break
+			}
 		}
 		now := r.UpdatedAt
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
 		if existingID == "" {
-			var count int
-			if err := t.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM service_edge_redirects WHERE org_id=? AND service_id=?`,
-				s.org, r.ServiceID).Scan(&count); err != nil {
-				return err
-			}
-			if count >= core.EdgeRedirectMaxPerService {
+			if len(existingList) >= core.EdgeRedirectMaxPerService {
 				return fmt.Errorf("a service may have at most %d edge redirects: %w", core.EdgeRedirectMaxPerService, core.ErrInvalid)
 			}
 			createdAt := r.CreatedAt

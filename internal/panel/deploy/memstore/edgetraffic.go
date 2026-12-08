@@ -125,12 +125,20 @@ func (o *orgStore) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect)
 		now = time.Now().UTC()
 	}
 	list := s.edgeRedirects[o.org]
-	count := 0
+	var svcExisting []core.EdgeRedirect
+	for _, cur := range list {
+		if cur.ServiceID == r.ServiceID {
+			svcExisting = append(svcExisting, cur)
+		}
+	}
+	if err := core.CheckEdgeRedirectLoop(svcExisting, src, dst); err != nil {
+		return err
+	}
+	count := len(svcExisting)
 	for i := range list {
 		if list[i].ServiceID != r.ServiceID {
 			continue
 		}
-		count++
 		if list[i].SourcePath == src {
 			list[i].TargetURL = dst
 			list[i].StatusCode = code

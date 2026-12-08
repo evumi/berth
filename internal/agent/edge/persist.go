@@ -62,11 +62,13 @@ func (s *Server) persist(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error 
 	}
 	if ae == nil {
 		ae = &agentpb.ApplyEdge{}
-	} else if len(ae.GetVisitorSalt()) > 0 || ae.GetVisitorSaltDay() != "" {
-		// Never persist the daily visitor salt to disk; it stays in memory only.
+	} else if len(ae.GetVisitorSalt()) > 0 || ae.GetVisitorSaltDay() != "" || len(ae.GetNextVisitorSalt()) > 0 || ae.GetNextVisitorSaltDay() != "" {
+		// Never persist daily visitor salts to disk; they stay in memory only.
 		cp := proto.Clone(ae).(*agentpb.ApplyEdge)
 		cp.VisitorSalt = nil
 		cp.VisitorSaltDay = ""
+		cp.NextVisitorSalt = nil
+		cp.NextVisitorSaltDay = ""
 		ae = cp
 	}
 	b, err := protojson.Marshal(ae)

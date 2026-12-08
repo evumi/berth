@@ -2,6 +2,7 @@ package edge
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -36,6 +37,8 @@ func compileRedirects(rules []*agentpb.EdgeRedirect) map[string]redirectRule {
 }
 
 // serveRedirect checks exact-path service redirect rules for GET/HEAD requests.
+// When the rule target has no query string of its own, incoming query parameters are
+// passed through after stripping Berth share and sandbox access tokens.
 func (s *Server) serveRedirect(w http.ResponseWriter, r *http.Request, e *hostEntry) bool {
 	if e == nil || len(e.redirects) == 0 || e.cfg.GetWake() {
 		return false
@@ -48,7 +51,23 @@ func (s *Server) serveRedirect(w http.ResponseWriter, r *http.Request, e *hostEn
 	if !ok {
 		return false
 	}
-	w.Header().Set("Location", rule.target)
+	loc := buildRedirectLocation(rule.target, r.URL.RawQuery)
+	w.Header().Set("Location", loc)
 	w.WriteHeader(rule.statusCode)
 	return true
+}
+
+func buildRedirectLocation(target, rawQuery string) string {
+	if rawQuery == "" || strings.Contains(target, "?") {
+		return target
+	}
+	cleanQuery, _, _ := cutParam(rawQuery, ShareParam)
+	cleanQuery, _, _ = cutParam(cleanQuery, SandboxTokenParam)
+	if cleanQuery == "" {
+		return target
+	}
+	if hash := strings.IndexByte(target, '#'); hash >= 0 {
+		return target[:hash] + "?" + cleanQuery + target[hash:]
+	}
+	return target + "?" + cleanQuery
 }

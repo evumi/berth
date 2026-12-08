@@ -461,7 +461,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 	}
 	s.latency.setRouted(routed)
-	s.traffic.setVisitorSalt(ae.GetVisitorSaltDay(), ae.GetVisitorSalt())
+	s.traffic.setVisitorSalts(ae.GetVisitorSaltDay(), ae.GetVisitorSalt(), ae.GetNextVisitorSaltDay(), ae.GetNextVisitorSalt())
 	s.analyticsUp.retain(scripts)
 	s.cache.configure(ae.GetCache())
 	s.cache.sync(t, cur.purged, ae.GetPurge())

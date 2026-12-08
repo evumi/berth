@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,26 +45,37 @@ type trafficAssetStat struct {
 }
 
 type trafficBucket struct {
-	requests      uint64
-	pages         uint64
-	errors        uint64
-	bytes         uint64
-	status2xx     uint64
-	status3xx     uint64
-	status4xx     uint64
-	status5xx     uint64
-	assetRequests uint64
-	assetBytes    uint64
-	probeRequests uint64
+	requests         uint64
+	pages            uint64
+	errors           uint64
+	bytes            uint64
+	status2xx        uint64
+	status3xx        uint64
+	status4xx        uint64
+	status5xx        uint64
+	apiRequests      uint64
+	botRequests      uint64
+	monitorRequests  uint64
+	prefetchRequests uint64
+	assetRequests    uint64
+	assetBytes       uint64
+	probeRequests    uint64
 
 	hll []byte
 
-	pagesMap     map[string]uint64
-	brokenMap    map[string]uint64
-	referrersMap map[string]uint64
-	codesMap     map[string]uint64
-	probesMap    map[string]uint64
-	assetsMap    map[string]*trafficAssetStat
+	pagesMap         map[string]uint64
+	pagesOther       uint64
+	brokenMap        map[string]uint64
+	brokenOther      uint64
+	referrersMap     map[string]uint64
+	referrersOther   uint64
+	codesMap         map[string]uint64
+	codesOther       uint64
+	probesMap        map[string]uint64
+	probesOther      uint64
+	assetsMap        map[string]*trafficAssetStat
+	assetsOtherReqs  uint64
+	assetsOtherBytes uint64
 }
 
 // edgeTrafficCollector aggregates privacy-preserving per-hour HTTP traffic deltas in memory
@@ -73,12 +83,11 @@ type trafficBucket struct {
 type edgeTrafficCollector struct {
 	now func() time.Time
 
-	mu        sync.Mutex
-	panelDay  string
-	panelSalt []byte
-	localDay  string
-	localSalt []byte
-	buckets   map[trafficKey]*trafficBucket
+	mu         sync.Mutex
+	panelSalts map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
+	localDay   string
+	localSalt  []byte
+	buckets    map[trafficKey]*trafficBucket
 }
 
 func newEdgeTrafficCollector(now func() time.Time) *edgeTrafficCollector {
@@ -86,26 +95,36 @@ func newEdgeTrafficCollector(now func() time.Time) *edgeTrafficCollector {
 		now = time.Now
 	}
 	return &edgeTrafficCollector{
-		now:     now,
-		buckets: map[trafficKey]*trafficBucket{},
+		now:        now,
+		panelSalts: map[string][]byte{},
+		buckets:    map[trafficKey]*trafficBucket{},
 	}
 }
 
-func (c *edgeTrafficCollector) setVisitorSalt(day string, salt []byte) {
-	if day == "" || len(salt) < 16 {
-		return
-	}
-	cp := append([]byte(nil), salt...)
+func (c *edgeTrafficCollector) setVisitorSalts(day string, salt []byte, nextDay string, nextSalt []byte) {
 	c.mu.Lock()
-	c.panelDay = day
-	c.panelSalt = cp
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	if c.panelSalts == nil {
+		c.panelSalts = map[string][]byte{}
+	}
+	if day != "" && len(salt) >= 16 {
+		c.panelSalts[day] = append([]byte(nil), salt...)
+	}
+	if nextDay != "" && len(nextSalt) >= 16 {
+		c.panelSalts[nextDay] = append([]byte(nil), nextSalt...)
+	}
+	today := c.now().UTC().Format("2006-01-02")
+	for d := range c.panelSalts {
+		if d < today {
+			delete(c.panelSalts, d)
+		}
+	}
 }
 
 func (c *edgeTrafficCollector) saltLocked(now time.Time) []byte {
 	day := now.UTC().Format("2006-01-02")
-	if c.panelDay == day && len(c.panelSalt) >= 16 {
-		return c.panelSalt
+	if salt := c.panelSalts[day]; len(salt) >= 16 {
+		return salt
 	}
 	if c.localDay != day || len(c.localSalt) < 16 {
 		buf := make([]byte, 32)
@@ -116,17 +135,26 @@ func (c *edgeTrafficCollector) saltLocked(now time.Time) []byte {
 	return c.localSalt
 }
 
-func (c *edgeTrafficCollector) record(orgID, svcID, envID, host, method, rawPath, referer, clientIP, userAgent string, status int, respBytes int64) {
+func (c *edgeTrafficCollector) record(
+	orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, contentType string,
+	hdrs trafficRequestHeaders,
+	status int,
+	respBytes int64,
+) {
 	if orgID == "" || svcID == "" || envID == "" {
 		return
 	}
 	if respBytes < 0 {
 		respBytes = 0
 	}
-	cleanPath := sanitizeTrafficPath(rawPath)
+	if cleanPath == "" {
+		cleanPath = sanitizeTrafficPath(rawPath)
+	}
 	lowerPath := strings.ToLower(cleanPath)
-	isProbe := isProbePath(lowerPath)
-	isAsset := !isProbe && isAssetPath(lowerPath)
+
+	// Only 4xx responses matching probe rules are quarantined as scanner probes,
+	// so legitimate PHP/WordPress apps returning 2xx/3xx/5xx are counted normally.
+	isProbe := status >= 400 && status < 500 && isProbePath(rawPath, lowerPath)
 
 	now := c.now().UTC()
 	hourUnix := now.Truncate(time.Hour).Unix()
@@ -146,7 +174,7 @@ func (c *edgeTrafficCollector) record(orgID, svcID, envID, host, method, rawPath
 
 	if isProbe {
 		b.probeRequests++
-		incBoundedMap(&b.probesMap, cleanPath, 1, maxTrackedProbesPerWin)
+		incBoundedMap(&b.probesMap, &b.probesOther, cleanPath, 1, maxTrackedProbesPerWin)
 		return
 	}
 
@@ -164,31 +192,47 @@ func (c *edgeTrafficCollector) record(orgID, svcID, envID, host, method, rawPath
 		b.errors++
 	}
 	if status >= 100 && status <= 599 {
-		incBoundedMap(&b.codesMap, strconv.Itoa(status), 1, maxTrackedCodesPerWin)
+		incBoundedMap(&b.codesMap, &b.codesOther, strconv.Itoa(status), 1, maxTrackedCodesPerWin)
 	}
 
-	if clientIP != "" || userAgent != "" {
-		salt := c.saltLocked(now)
-		b.hll = core.AddHLL(b.hll, hashVisitor(salt, clientIP, userAgent))
-	}
-
-	if isAsset {
+	cls := classifyTrafficRequest(lowerPath, method, contentType, hdrs)
+	switch cls {
+	case classAPI:
+		b.apiRequests++
+		return
+	case classBot:
+		b.botRequests++
+		return
+	case classMonitor:
+		b.monitorRequests++
+		return
+	case classPrefetch:
+		b.prefetchRequests++
+		return
+	case classAsset:
 		b.assetRequests++
 		b.assetBytes += uint64(respBytes)
-		incBoundedAsset(&b.assetsMap, cleanPath, 1, uint64(respBytes), maxTrackedAssetsPerWin)
+		incBoundedAsset(&b.assetsMap, &b.assetsOtherReqs, &b.assetsOtherBytes, cleanPath, 1, uint64(respBytes), maxTrackedAssetsPerWin)
 		return
 	}
 
-	isNavMethod := method == http.MethodGet || method == http.MethodHead
-	if status == http.StatusNotFound && isNavMethod {
-		incBoundedMap(&b.brokenMap, cleanPath, 1, maxTrackedBrokenPerWin)
+	// Broken links keep raw normalized paths (not route-normalized) so one-click redirects work.
+	if status == http.StatusNotFound && (method == http.MethodGet || method == http.MethodHead) {
+		incBoundedMap(&b.brokenMap, &b.brokenOther, cleanPath, 1, maxTrackedBrokenPerWin)
 		return
 	}
-	if status >= 200 && status < 400 && isNavMethod {
+
+	// Page views and unique visitors count ONLY 2xx GET responses of class page.
+	if cls == classPage && method == http.MethodGet && status >= 200 && status < 300 {
 		b.pages++
-		incBoundedMap(&b.pagesMap, cleanPath, 1, maxTrackedPagesPerWin)
+		routeKey := core.NormalizeTrafficRoute(cleanPath)
+		incBoundedMap(&b.pagesMap, &b.pagesOther, routeKey, 1, maxTrackedPagesPerWin)
 		ref := extractReferrerHost(referer, host)
-		incBoundedMap(&b.referrersMap, ref, 1, maxTrackedReferrersPerWin)
+		incBoundedMap(&b.referrersMap, &b.referrersOther, ref, 1, maxTrackedReferrersPerWin)
+		if clientIP != "" || hdrs.userAgent != "" {
+			salt := c.saltLocked(now)
+			b.hll = core.AddHLL(b.hll, hashVisitor(salt, clientIP, hdrs.userAgent))
+		}
 	}
 }
 
@@ -205,29 +249,47 @@ func (c *edgeTrafficCollector) drain() []*agentpb.EdgeTrafficDelta {
 
 	out := make([]*agentpb.EdgeTrafficDelta, 0, len(snap))
 	for k, b := range snap {
+		topPages, pagesOther := topProtoCounts(b.pagesMap, b.pagesOther, core.EdgeTrafficMaxPages)
+		broken, brokenOther := topProtoCounts(b.brokenMap, b.brokenOther, core.EdgeTrafficMaxBroken)
+		refs, refsOther := topProtoCounts(b.referrersMap, b.referrersOther, core.EdgeTrafficMaxReferrers)
+		codes, codesOther := topProtoCounts(b.codesMap, b.codesOther, core.EdgeTrafficMaxCodes)
+		probes, probesOther := topProtoCounts(b.probesMap, b.probesOther, core.EdgeTrafficMaxProbes)
+		assets, assetsOtherReqs, assetsOtherBytes := topProtoAssets(b.assetsMap, b.assetsOtherReqs, b.assetsOtherBytes, core.EdgeTrafficMaxAssets)
+
 		out = append(out, &agentpb.EdgeTrafficDelta{
-			OrgId:         k.orgID,
-			ServiceId:     k.svcID,
-			EnvironmentId: k.envID,
-			HourUnix:      k.hourUnix,
-			Requests:      b.requests,
-			Pages:         b.pages,
-			Errors:        b.errors,
-			Bytes:         b.bytes,
-			Status_2Xx:    b.status2xx,
-			Status_3Xx:    b.status3xx,
-			Status_4Xx:    b.status4xx,
-			Status_5Xx:    b.status5xx,
-			AssetRequests: b.assetRequests,
-			AssetBytes:    b.assetBytes,
-			ProbeRequests: b.probeRequests,
-			VisitorHll:    b.hll,
-			TopPages:      topProtoCounts(b.pagesMap, core.EdgeTrafficMaxPages),
-			BrokenLinks:   topProtoCounts(b.brokenMap, core.EdgeTrafficMaxBroken),
-			TopReferrers:  topProtoCounts(b.referrersMap, core.EdgeTrafficMaxReferrers),
-			StatusCodes:   topProtoCounts(b.codesMap, core.EdgeTrafficMaxCodes),
-			TopProbes:     topProtoCounts(b.probesMap, core.EdgeTrafficMaxProbes),
-			TopAssets:     topProtoAssets(b.assetsMap, core.EdgeTrafficMaxAssets),
+			OrgId:                  k.orgID,
+			ServiceId:              k.svcID,
+			EnvironmentId:          k.envID,
+			HourUnix:               k.hourUnix,
+			Requests:               b.requests,
+			Pages:                  b.pages,
+			Errors:                 b.errors,
+			Bytes:                  b.bytes,
+			Status_2Xx:             b.status2xx,
+			Status_3Xx:             b.status3xx,
+			Status_4Xx:             b.status4xx,
+			Status_5Xx:             b.status5xx,
+			ApiRequests:            b.apiRequests,
+			BotRequests:            b.botRequests,
+			MonitorRequests:        b.monitorRequests,
+			PrefetchRequests:       b.prefetchRequests,
+			AssetRequests:          b.assetRequests,
+			AssetBytes:             b.assetBytes,
+			ProbeRequests:          b.probeRequests,
+			VisitorHll:             b.hll,
+			TopPages:               topPages,
+			TopPagesOther:          pagesOther,
+			BrokenLinks:            broken,
+			BrokenLinksOther:       brokenOther,
+			TopReferrers:           refs,
+			TopReferrersOther:      refsOther,
+			StatusCodes:            codes,
+			StatusCodesOther:       codesOther,
+			TopProbes:              probes,
+			TopProbesOther:         probesOther,
+			TopAssets:              assets,
+			TopAssetsOtherRequests: assetsOtherReqs,
+			TopAssetsOtherBytes:    assetsOtherBytes,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -273,36 +335,46 @@ func (c *edgeTrafficCollector) requeue(deltas []*agentpb.EdgeTrafficDelta) {
 		b.status3xx += d.GetStatus_3Xx()
 		b.status4xx += d.GetStatus_4Xx()
 		b.status5xx += d.GetStatus_5Xx()
+		b.apiRequests += d.GetApiRequests()
+		b.botRequests += d.GetBotRequests()
+		b.monitorRequests += d.GetMonitorRequests()
+		b.prefetchRequests += d.GetPrefetchRequests()
 		b.assetRequests += d.GetAssetRequests()
 		b.assetBytes += d.GetAssetBytes()
 		b.probeRequests += d.GetProbeRequests()
 		b.hll = core.MergeHLL(b.hll, d.GetVisitorHll())
+		b.pagesOther += d.GetTopPagesOther()
+		b.brokenOther += d.GetBrokenLinksOther()
+		b.referrersOther += d.GetTopReferrersOther()
+		b.codesOther += d.GetStatusCodesOther()
+		b.probesOther += d.GetTopProbesOther()
+		b.assetsOtherReqs += d.GetTopAssetsOtherRequests()
+		b.assetsOtherBytes += d.GetTopAssetsOtherBytes()
 		for _, it := range d.GetTopPages() {
-			incBoundedMap(&b.pagesMap, it.GetKey(), it.GetCount(), maxTrackedPagesPerWin)
+			incBoundedMap(&b.pagesMap, &b.pagesOther, it.GetKey(), it.GetCount(), maxTrackedPagesPerWin)
 		}
 		for _, it := range d.GetBrokenLinks() {
-			incBoundedMap(&b.brokenMap, it.GetKey(), it.GetCount(), maxTrackedBrokenPerWin)
+			incBoundedMap(&b.brokenMap, &b.brokenOther, it.GetKey(), it.GetCount(), maxTrackedBrokenPerWin)
 		}
 		for _, it := range d.GetTopReferrers() {
-			incBoundedMap(&b.referrersMap, it.GetKey(), it.GetCount(), maxTrackedReferrersPerWin)
+			incBoundedMap(&b.referrersMap, &b.referrersOther, it.GetKey(), it.GetCount(), maxTrackedReferrersPerWin)
 		}
 		for _, it := range d.GetStatusCodes() {
-			incBoundedMap(&b.codesMap, it.GetKey(), it.GetCount(), maxTrackedCodesPerWin)
+			incBoundedMap(&b.codesMap, &b.codesOther, it.GetKey(), it.GetCount(), maxTrackedCodesPerWin)
 		}
 		for _, it := range d.GetTopProbes() {
-			incBoundedMap(&b.probesMap, it.GetKey(), it.GetCount(), maxTrackedProbesPerWin)
+			incBoundedMap(&b.probesMap, &b.probesOther, it.GetKey(), it.GetCount(), maxTrackedProbesPerWin)
 		}
 		for _, it := range d.GetTopAssets() {
-			incBoundedAsset(&b.assetsMap, it.GetPath(), it.GetRequests(), it.GetBytes(), maxTrackedAssetsPerWin)
+			incBoundedAsset(&b.assetsMap, &b.assetsOtherReqs, &b.assetsOtherBytes, it.GetPath(), it.GetRequests(), it.GetBytes(), maxTrackedAssetsPerWin)
 		}
 	}
 }
 
 func hashVisitor(salt []byte, clientIP, userAgent string) uint64 {
 	mac := hmac.New(sha256.New, salt)
-	_, _ = mac.Write([]byte(clientIP))
+	_, _ = mac.Write([]byte(core.NormalizeVisitorIP(clientIP)))
 	_, _ = mac.Write([]byte{0})
-	// Cap User-Agent contribution to avoid hashing oversized headers.
 	if len(userAgent) > 256 {
 		userAgent = userAgent[:256]
 	}
@@ -347,152 +419,7 @@ func extractReferrerHost(referer, currentHost string) string {
 	return truncateUTF8(h, maxTrafficHostLen)
 }
 
-var probeExactOrPrefixes = []string{
-	"/.env",
-	"/.git",
-	"/.svn",
-	"/.hg",
-	"/.htaccess",
-	"/.htpasswd",
-	"/.ds_store",
-	"/.aws",
-	"/.ssh",
-	"/wp-login",
-	"/wp-admin",
-	"/wp-includes",
-	"/wp-content",
-	"/wp-config",
-	"/wordpress",
-	"/xmlrpc.php",
-	"/wlwmanifest.xml",
-	"/phpmyadmin",
-	"/pma",
-	"/myadmin",
-	"/adminer",
-	"/cgi-bin/",
-	"/cgi-bin",
-	"/actuator",
-	"/vendor/phpunit",
-	"/eval-stdin.php",
-	"/solr/admin",
-	"/boaform/",
-	"/manager/html",
-	"/server-status",
-	"/server-info",
-	"/debug/vars",
-	"/autodiscover/",
-}
-
-var probeSubstrings = []string{
-	"..",
-	"\\",
-	"%2e%2e",
-	"etc/passwd",
-	"win.ini",
-	"boot.ini",
-	"phpunit",
-	"/.env",
-	"/.git/",
-}
-
-var probeExtensions = map[string]bool{
-	".php":   true,
-	".phtml": true,
-	".php5":  true,
-	".asp":   true,
-	".aspx":  true,
-	".jsp":   true,
-	".jspx":  true,
-	".cgi":   true,
-	".sql":   true,
-	".swp":   true,
-	".pem":   true,
-	".key":   true,
-	".env":   true,
-}
-
-func isProbePath(lowerPath string) bool {
-	for _, p := range probeExactOrPrefixes {
-		if lowerPath == p || strings.HasPrefix(lowerPath, p+"/") || strings.HasPrefix(lowerPath, p+".") {
-			return true
-		}
-		if strings.HasSuffix(p, "/") && strings.HasPrefix(lowerPath, p) {
-			return true
-		}
-	}
-	for _, sub := range probeSubstrings {
-		if strings.Contains(lowerPath, sub) {
-			return true
-		}
-	}
-	ext := strings.ToLower(path.Ext(lowerPath))
-	return probeExtensions[ext]
-}
-
-var assetPrefixes = []string{
-	"/_next/static/",
-	"/_nuxt/",
-	"/_astro/",
-	"/assets/",
-	"/static/",
-	"/build/assets/",
-}
-
-var assetExactPaths = map[string]bool{
-	"/favicon.ico":          true,
-	"/favicon.svg":          true,
-	"/favicon.png":          true,
-	"/apple-touch-icon.png": true,
-	"/robots.txt":           true,
-	"/sitemap.xml":          true,
-	"/manifest.json":        true,
-	"/site.webmanifest":     true,
-	"/sw.js":                true,
-}
-
-var assetExtensions = map[string]bool{
-	".js":    true,
-	".mjs":   true,
-	".cjs":   true,
-	".css":   true,
-	".map":   true,
-	".png":   true,
-	".jpg":   true,
-	".jpeg":  true,
-	".gif":   true,
-	".webp":  true,
-	".avif":  true,
-	".svg":   true,
-	".ico":   true,
-	".bmp":   true,
-	".woff":  true,
-	".woff2": true,
-	".ttf":   true,
-	".eot":   true,
-	".otf":   true,
-	".mp4":   true,
-	".webm":  true,
-	".ogg":   true,
-	".mp3":   true,
-	".wav":   true,
-	".flac":  true,
-	".wasm":  true,
-}
-
-func isAssetPath(lowerPath string) bool {
-	if assetExactPaths[lowerPath] {
-		return true
-	}
-	for _, p := range assetPrefixes {
-		if strings.HasPrefix(lowerPath, p) {
-			return true
-		}
-	}
-	ext := strings.ToLower(path.Ext(lowerPath))
-	return assetExtensions[ext]
-}
-
-func incBoundedMap(m *map[string]uint64, key string, delta uint64, limit int) {
+func incBoundedMap(m *map[string]uint64, other *uint64, key string, delta uint64, limit int) {
 	if key == "" || delta == 0 {
 		return
 	}
@@ -500,12 +427,13 @@ func incBoundedMap(m *map[string]uint64, key string, delta uint64, limit int) {
 		*m = map[string]uint64{}
 	}
 	if _, exists := (*m)[key]; !exists && len(*m) >= limit {
+		*other += delta
 		return
 	}
 	(*m)[key] += delta
 }
 
-func incBoundedAsset(m *map[string]*trafficAssetStat, key string, reqs, bytes uint64, limit int) {
+func incBoundedAsset(m *map[string]*trafficAssetStat, otherReqs, otherBytes *uint64, key string, reqs, bytes uint64, limit int) {
 	if key == "" || (reqs == 0 && bytes == 0) {
 		return
 	}
@@ -515,6 +443,8 @@ func incBoundedAsset(m *map[string]*trafficAssetStat, key string, reqs, bytes ui
 	st := (*m)[key]
 	if st == nil {
 		if len(*m) >= limit {
+			*otherReqs += reqs
+			*otherBytes += bytes
 			return
 		}
 		st = &trafficAssetStat{}
@@ -524,9 +454,9 @@ func incBoundedAsset(m *map[string]*trafficAssetStat, key string, reqs, bytes ui
 	st.bytes += bytes
 }
 
-func topProtoCounts(m map[string]uint64, limit int) []*agentpb.EdgeTrafficCount {
+func topProtoCounts(m map[string]uint64, other uint64, limit int) ([]*agentpb.EdgeTrafficCount, uint64) {
 	if len(m) == 0 {
-		return nil
+		return nil, other
 	}
 	out := make([]*agentpb.EdgeTrafficCount, 0, len(m))
 	for k, v := range m {
@@ -542,14 +472,17 @@ func topProtoCounts(m map[string]uint64, limit int) []*agentpb.EdgeTrafficCount 
 		return out[i].Key < out[j].Key
 	})
 	if limit > 0 && len(out) > limit {
+		for _, dropped := range out[limit:] {
+			other += dropped.Count
+		}
 		out = out[:limit]
 	}
-	return out
+	return out, other
 }
 
-func topProtoAssets(m map[string]*trafficAssetStat, limit int) []*agentpb.EdgeTrafficAsset {
+func topProtoAssets(m map[string]*trafficAssetStat, otherReqs, otherBytes uint64, limit int) ([]*agentpb.EdgeTrafficAsset, uint64, uint64) {
 	if len(m) == 0 {
-		return nil
+		return nil, otherReqs, otherBytes
 	}
 	out := make([]*agentpb.EdgeTrafficAsset, 0, len(m))
 	for k, v := range m {
@@ -568,22 +501,36 @@ func topProtoAssets(m map[string]*trafficAssetStat, limit int) []*agentpb.EdgeTr
 		return out[i].Path < out[j].Path
 	})
 	if limit > 0 && len(out) > limit {
+		for _, dropped := range out[limit:] {
+			otherReqs += dropped.Requests
+			otherBytes += dropped.Bytes
+		}
 		out = out[:limit]
 	}
-	return out
+	return out, otherReqs, otherBytes
 }
 
-// trafficResponseWriter captures the final HTTP status code and response body byte count
-// while preserving Flush, Hijack, and ResponseController Unwrap semantics.
+// trafficResponseWriter captures the final HTTP status code, initial Content-Type header,
+// and response body byte count while preserving Flush, Hijack, and Unwrap semantics.
 type trafficResponseWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status      int
+	bytes       int64
+	contentType string
+	capturedCT  bool
+}
+
+func (w *trafficResponseWriter) captureContentType() {
+	if !w.capturedCT {
+		w.contentType = w.Header().Get("Content-Type")
+		w.capturedCT = true
+	}
 }
 
 func (w *trafficResponseWriter) WriteHeader(code int) {
 	if w.status == 0 && (code < 100 || code >= 200 || code == http.StatusSwitchingProtocols) {
 		w.status = code
+		w.captureContentType()
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -591,6 +538,7 @@ func (w *trafficResponseWriter) WriteHeader(code int) {
 func (w *trafficResponseWriter) Write(p []byte) (int, error) {
 	if w.status == 0 {
 		w.status = http.StatusOK
+		w.captureContentType()
 	}
 	n, err := w.ResponseWriter.Write(p)
 	w.bytes += int64(n)
@@ -610,6 +558,7 @@ func (w *trafficResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	}
 	if w.status == 0 {
 		w.status = http.StatusSwitchingProtocols
+		w.captureContentType()
 	}
 	return hj.Hijack()
 }
@@ -630,9 +579,23 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 	}
 	tw := &trafficResponseWriter{ResponseWriter: w}
 	method := r.Method
-	reqPath := r.URL.Path
+	rawPath := r.URL.RawPath
+	if rawPath == "" {
+		rawPath = r.URL.Path
+	}
+	cleanPath := sanitizeTrafficPath(r.URL.Path)
 	referer := r.Header.Get("Referer")
-	userAgent := r.Header.Get("User-Agent")
+	hdrs := trafficRequestHeaders{
+		userAgent:          r.Header.Get("User-Agent"),
+		secFetchDest:       r.Header.Get("Sec-Fetch-Dest"),
+		secPurpose:         r.Header.Get("Sec-Purpose"),
+		purpose:            r.Header.Get("Purpose"),
+		xMoz:               r.Header.Get("X-Moz"),
+		nextRouterPrefetch: r.Header.Get("Next-Router-Prefetch"),
+		rsc:                r.Header.Get("Rsc"),
+		accept:             r.Header.Get("Accept"),
+		xRequestedWith:     r.Header.Get("X-Requested-With"),
+	}
 	clientIP, _ := resolveClientIP(r, e.clientPolicy())
 	reqCtx := r.Context()
 
@@ -645,7 +608,11 @@ func (s *Server) startEdgeTraffic(w http.ResponseWriter, r *http.Request, e *hos
 				status = http.StatusOK
 			}
 		}
-		s.traffic.record(orgID, svcID, envID, host, method, reqPath, referer, clientIP, userAgent, status, tw.bytes)
+		ct := tw.contentType
+		if ct == "" {
+			ct = tw.Header().Get("Content-Type")
+		}
+		s.traffic.record(orgID, svcID, envID, host, method, rawPath, cleanPath, referer, clientIP, ct, hdrs, status, tw.bytes)
 	}
 }
 

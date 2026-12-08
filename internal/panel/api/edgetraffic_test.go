@@ -48,9 +48,11 @@ func TestEdgeTrafficAndRedirectsAPI(t *testing.T) {
 		ServiceID: w.svc, EnvironmentID: w.prod, Hour: curHour,
 		Requests: 200, Pages: 120, Errors: 4, Bytes: 12000,
 		Status2xx: 180, Status3xx: 6, Status4xx: 10, Status5xx: 4,
+		APIRequests: 35, BotRequests: 18, MonitorRequests: 6, PrefetchRequests: 4,
 		AssetRequests: 60, AssetBytes: 8000, ProbeRequests: 15,
 		VisitorHLL:   hll1,
 		TopPages:     []core.EdgeTrafficCount{{Key: "/", Count: 80}, {Key: "/pricing", Count: 40}},
+		TopPagesOther: 7,
 		BrokenLinks:  []core.EdgeTrafficCount{{Key: "/old-pricing", Count: 9}},
 		TopReferrers: []core.EdgeTrafficCount{{Key: "(direct)", Count: 90}, {Key: "news.example.com", Count: 30}},
 		StatusCodes:  []core.EdgeTrafficCount{{Key: "200", Count: 180}, {Key: "404", Count: 9}, {Key: "500", Count: 4}},
@@ -96,6 +98,9 @@ func TestEdgeTrafficAndRedirectsAPI(t *testing.T) {
 	if report.Summary.Requests != 250 || report.Summary.Pages != 150 || report.Summary.Errors != 5 || report.Summary.ProbeRequests != 20 {
 		t.Fatalf("unexpected summary: %+v", report.Summary)
 	}
+	if report.Summary.APIRequests != 35 || report.Summary.BotRequests != 18 || report.Summary.MonitorRequests != 6 || report.Summary.PrefetchRequests != 4 || report.TopPagesOther != 7 {
+		t.Fatalf("unexpected class/overflow summary: %+v topPagesOther=%d", report.Summary, report.TopPagesOther)
+	}
 	if report.IngressNodes != 2 {
 		t.Fatalf("expected 2 ingress nodes, got %d", report.IngressNodes)
 	}
@@ -129,6 +134,8 @@ func TestEdgeTrafficAndRedirectsAPI(t *testing.T) {
 	if created.ID == "" || created.SourcePath != "/old-pricing" || created.TargetURL != "/pricing" || created.StatusCode != 301 {
 		t.Fatalf("unexpected created redirect: %+v", created)
 	}
+	// Multi-hop redirect loop (/pricing -> /old-pricing) must be rejected with 422.
+	w.owner.must(422, "POST", redirPath, map[string]any{"source_path": "/pricing", "target_url": "/old-pricing", "status_code": 301}, nil)
 
 	// Traffic report now annotates the 404 broken link with the active redirect.
 	w.owner.must(200, "GET", trafficPath+"?range=today", nil, &report)

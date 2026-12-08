@@ -59,26 +59,39 @@ type Config struct {
 
 // Gate implements the authorize endpoint, share link signing and routing's EdgeSource.
 type Gate struct {
-	c       Config
-	saltMu  sync.Mutex
-	saltDay string
-	salt    []byte
+	c      Config
+	saltMu sync.Mutex
+	salts  map[string][]byte // UTC YYYY-MM-DD -> 32-byte key (today + tomorrow, memory only)
 }
 
-// visitorSalt returns the current UTC day's random 32-byte salt, kept strictly in memory
-// and rotated automatically on UTC day boundaries so all ingress nodes deduplicate visitors
-// into compatible HyperLogLog sketches without storing any key or IP on disk.
-func (g *Gate) visitorSalt() (string, []byte) {
-	day := g.c.Now().UTC().Format("2006-01-02")
+// visitorSalts returns the current and next UTC days' random 32-byte keys, kept strictly in
+// memory and rotated across UTC day boundaries. Pre-seeding tomorrow's salt ensures every
+// ingress node switches seamlessly to the exact same key at 00:00 UTC without a deduplication gap.
+func (g *Gate) visitorSalts() (day string, salt []byte, nextDay string, nextSalt []byte) {
+	now := g.c.Now().UTC()
+	day = now.Format("2006-01-02")
+	nextDay = now.AddDate(0, 0, 1).Format("2006-01-02")
+
 	g.saltMu.Lock()
 	defer g.saltMu.Unlock()
-	if g.saltDay != day || len(g.salt) != 32 {
+	if g.salts == nil {
+		g.salts = map[string][]byte{}
+	}
+	for k := range g.salts {
+		if k < day {
+			delete(g.salts, k)
+		}
+	}
+	ensure := func(k string) []byte {
+		if b := g.salts[k]; len(b) == 32 {
+			return append([]byte(nil), b...)
+		}
 		buf := make([]byte, 32)
 		_, _ = rand.Read(buf)
-		g.saltDay = day
-		g.salt = buf
+		g.salts[k] = buf
+		return append([]byte(nil), buf...)
 	}
-	return g.saltDay, append([]byte(nil), g.salt...)
+	return day, ensure(day), nextDay, ensure(nextDay)
 }
 
 // New returns a Gate.

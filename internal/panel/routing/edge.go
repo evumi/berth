@@ -36,10 +36,12 @@ type EdgeInput struct {
 	Cache *core.EdgeCachePlatform
 	// Purges are the recent manual cache purges every ingress node runs once (by id).
 	Purges []EdgePurge
-	// VisitorSalt is a daily-rotated in-memory 32-byte key shared across ingress nodes
-	// for privacy-preserving HyperLogLog visitor deduplication.
-	VisitorSalt    []byte
-	VisitorSaltDay string
+	// VisitorSalt and NextVisitorSalt are daily-rotated in-memory 32-byte keys shared across
+	// ingress nodes for seamless HyperLogLog visitor deduplication across UTC midnight.
+	VisitorSalt        []byte
+	VisitorSaltDay     string
+	NextVisitorSalt    []byte
+	NextVisitorSaltDay string
 }
 
 // EdgePurge is one manual cache purge: a host and an optional path prefix.
@@ -181,6 +183,10 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 	if len(in.VisitorSalt) > 0 && in.VisitorSaltDay != "" {
 		ae.VisitorSalt = append([]byte(nil), in.VisitorSalt...)
 		ae.VisitorSaltDay = in.VisitorSaltDay
+	}
+	if len(in.NextVisitorSalt) > 0 && in.NextVisitorSaltDay != "" {
+		ae.NextVisitorSalt = append([]byte(nil), in.NextVisitorSalt...)
+		ae.NextVisitorSaltDay = in.NextVisitorSaltDay
 	}
 	return ae
 }

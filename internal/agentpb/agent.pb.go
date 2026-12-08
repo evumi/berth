@@ -2069,15 +2069,28 @@ type EdgeTrafficDelta struct {
 	AssetBytes    uint64                 `protobuf:"varint,14,opt,name=asset_bytes,json=assetBytes,proto3" json:"asset_bytes,omitempty"`
 	ProbeRequests uint64                 `protobuf:"varint,15,opt,name=probe_requests,json=probeRequests,proto3" json:"probe_requests,omitempty"`
 	// 1024-byte HyperLogLog registers (p=10), merged across nodes via element-wise max.
-	VisitorHll    []byte              `protobuf:"bytes,16,opt,name=visitor_hll,json=visitorHll,proto3" json:"visitor_hll,omitempty"`
-	TopPages      []*EdgeTrafficCount `protobuf:"bytes,17,rep,name=top_pages,json=topPages,proto3" json:"top_pages,omitempty"`
-	BrokenLinks   []*EdgeTrafficCount `protobuf:"bytes,18,rep,name=broken_links,json=brokenLinks,proto3" json:"broken_links,omitempty"`
-	TopReferrers  []*EdgeTrafficCount `protobuf:"bytes,19,rep,name=top_referrers,json=topReferrers,proto3" json:"top_referrers,omitempty"`
-	StatusCodes   []*EdgeTrafficCount `protobuf:"bytes,20,rep,name=status_codes,json=statusCodes,proto3" json:"status_codes,omitempty"`
-	TopProbes     []*EdgeTrafficCount `protobuf:"bytes,21,rep,name=top_probes,json=topProbes,proto3" json:"top_probes,omitempty"`
-	TopAssets     []*EdgeTrafficAsset `protobuf:"bytes,22,rep,name=top_assets,json=topAssets,proto3" json:"top_assets,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	VisitorHll   []byte              `protobuf:"bytes,16,opt,name=visitor_hll,json=visitorHll,proto3" json:"visitor_hll,omitempty"`
+	TopPages     []*EdgeTrafficCount `protobuf:"bytes,17,rep,name=top_pages,json=topPages,proto3" json:"top_pages,omitempty"`
+	BrokenLinks  []*EdgeTrafficCount `protobuf:"bytes,18,rep,name=broken_links,json=brokenLinks,proto3" json:"broken_links,omitempty"`
+	TopReferrers []*EdgeTrafficCount `protobuf:"bytes,19,rep,name=top_referrers,json=topReferrers,proto3" json:"top_referrers,omitempty"`
+	StatusCodes  []*EdgeTrafficCount `protobuf:"bytes,20,rep,name=status_codes,json=statusCodes,proto3" json:"status_codes,omitempty"`
+	TopProbes    []*EdgeTrafficCount `protobuf:"bytes,21,rep,name=top_probes,json=topProbes,proto3" json:"top_probes,omitempty"`
+	TopAssets    []*EdgeTrafficAsset `protobuf:"bytes,22,rep,name=top_assets,json=topAssets,proto3" json:"top_assets,omitempty"`
+	// Additional traffic class counters (non-probe requests).
+	ApiRequests      uint64 `protobuf:"varint,23,opt,name=api_requests,json=apiRequests,proto3" json:"api_requests,omitempty"`
+	BotRequests      uint64 `protobuf:"varint,24,opt,name=bot_requests,json=botRequests,proto3" json:"bot_requests,omitempty"`
+	MonitorRequests  uint64 `protobuf:"varint,25,opt,name=monitor_requests,json=monitorRequests,proto3" json:"monitor_requests,omitempty"`
+	PrefetchRequests uint64 `protobuf:"varint,26,opt,name=prefetch_requests,json=prefetchRequests,proto3" json:"prefetch_requests,omitempty"`
+	// Overflow ("Other") totals for entries beyond per-bucket Top-K caps.
+	TopPagesOther          uint64 `protobuf:"varint,27,opt,name=top_pages_other,json=topPagesOther,proto3" json:"top_pages_other,omitempty"`
+	BrokenLinksOther       uint64 `protobuf:"varint,28,opt,name=broken_links_other,json=brokenLinksOther,proto3" json:"broken_links_other,omitempty"`
+	TopReferrersOther      uint64 `protobuf:"varint,29,opt,name=top_referrers_other,json=topReferrersOther,proto3" json:"top_referrers_other,omitempty"`
+	StatusCodesOther       uint64 `protobuf:"varint,30,opt,name=status_codes_other,json=statusCodesOther,proto3" json:"status_codes_other,omitempty"`
+	TopProbesOther         uint64 `protobuf:"varint,31,opt,name=top_probes_other,json=topProbesOther,proto3" json:"top_probes_other,omitempty"`
+	TopAssetsOtherRequests uint64 `protobuf:"varint,32,opt,name=top_assets_other_requests,json=topAssetsOtherRequests,proto3" json:"top_assets_other_requests,omitempty"`
+	TopAssetsOtherBytes    uint64 `protobuf:"varint,33,opt,name=top_assets_other_bytes,json=topAssetsOtherBytes,proto3" json:"top_assets_other_bytes,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *EdgeTrafficDelta) Reset() {
@@ -2262,6 +2275,83 @@ func (x *EdgeTrafficDelta) GetTopAssets() []*EdgeTrafficAsset {
 		return x.TopAssets
 	}
 	return nil
+}
+
+func (x *EdgeTrafficDelta) GetApiRequests() uint64 {
+	if x != nil {
+		return x.ApiRequests
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetBotRequests() uint64 {
+	if x != nil {
+		return x.BotRequests
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetMonitorRequests() uint64 {
+	if x != nil {
+		return x.MonitorRequests
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetPrefetchRequests() uint64 {
+	if x != nil {
+		return x.PrefetchRequests
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetTopPagesOther() uint64 {
+	if x != nil {
+		return x.TopPagesOther
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetBrokenLinksOther() uint64 {
+	if x != nil {
+		return x.BrokenLinksOther
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetTopReferrersOther() uint64 {
+	if x != nil {
+		return x.TopReferrersOther
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetStatusCodesOther() uint64 {
+	if x != nil {
+		return x.StatusCodesOther
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetTopProbesOther() uint64 {
+	if x != nil {
+		return x.TopProbesOther
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetTopAssetsOtherRequests() uint64 {
+	if x != nil {
+		return x.TopAssetsOtherRequests
+	}
+	return 0
+}
+
+func (x *EdgeTrafficDelta) GetTopAssetsOtherBytes() uint64 {
+	if x != nil {
+		return x.TopAssetsOtherBytes
+	}
+	return 0
 }
 
 type EdgeTrafficCount struct {
@@ -12025,12 +12115,14 @@ type ApplyEdge struct {
 	// Manual purges. Each id is executed once per node; the panel repeats recent ones so a node
 	// that missed a push still runs them.
 	Purge []*EdgePurge `protobuf:"bytes,7,rep,name=purge,proto3" json:"purge,omitempty"`
-	// Daily-rotated random 32-byte key (in-memory only, never persisted to disk) shared across
-	// ingress nodes so HyperLogLog visitor sketches deduplicate consistently for visitor_salt_day.
-	VisitorSalt    []byte `protobuf:"bytes,8,opt,name=visitor_salt,json=visitorSalt,proto3" json:"visitor_salt,omitempty"`
-	VisitorSaltDay string `protobuf:"bytes,9,opt,name=visitor_salt_day,json=visitorSaltDay,proto3" json:"visitor_salt_day,omitempty"` // UTC YYYY-MM-DD
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Daily-rotated random 32-byte keys (in-memory only, never persisted to disk) shared across
+	// ingress nodes so HyperLogLog visitor sketches deduplicate consistently across UTC midnight.
+	VisitorSalt        []byte `protobuf:"bytes,8,opt,name=visitor_salt,json=visitorSalt,proto3" json:"visitor_salt,omitempty"`
+	VisitorSaltDay     string `protobuf:"bytes,9,opt,name=visitor_salt_day,json=visitorSaltDay,proto3" json:"visitor_salt_day,omitempty"` // current UTC YYYY-MM-DD
+	NextVisitorSalt    []byte `protobuf:"bytes,10,opt,name=next_visitor_salt,json=nextVisitorSalt,proto3" json:"next_visitor_salt,omitempty"`
+	NextVisitorSaltDay string `protobuf:"bytes,11,opt,name=next_visitor_salt_day,json=nextVisitorSaltDay,proto3" json:"next_visitor_salt_day,omitempty"` // next UTC YYYY-MM-DD
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ApplyEdge) Reset() {
@@ -12122,6 +12214,20 @@ func (x *ApplyEdge) GetVisitorSalt() []byte {
 func (x *ApplyEdge) GetVisitorSaltDay() string {
 	if x != nil {
 		return x.VisitorSaltDay
+	}
+	return ""
+}
+
+func (x *ApplyEdge) GetNextVisitorSalt() []byte {
+	if x != nil {
+		return x.NextVisitorSalt
+	}
+	return nil
+}
+
+func (x *ApplyEdge) GetNextVisitorSaltDay() string {
+	if x != nil {
+		return x.NextVisitorSaltDay
 	}
 	return ""
 }
@@ -22919,7 +23025,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fmetrics_at_unix\x18\x1b \x01(\x03R\rmetricsAtUnix\x127\n" +
 	"\x18latency_bucket_bounds_ms\x18\x1c \x03(\x05R\x15latencyBucketBoundsMs\x12G\n" +
 	"\x0etraffic_deltas\x18\x1d \x03(\v2 .berth.agent.v1.EdgeTrafficDeltaR\rtrafficDeltasB\b\n" +
-	"\x06_http3\"\x8a\a\n" +
+	"\x06_http3\"\xf6\n" +
+	"\n" +
 	"\x10EdgeTrafficDelta\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -22952,7 +23059,18 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"top_probes\x18\x15 \x03(\v2 .berth.agent.v1.EdgeTrafficCountR\ttopProbes\x12?\n" +
 	"\n" +
-	"top_assets\x18\x16 \x03(\v2 .berth.agent.v1.EdgeTrafficAssetR\ttopAssets\":\n" +
+	"top_assets\x18\x16 \x03(\v2 .berth.agent.v1.EdgeTrafficAssetR\ttopAssets\x12!\n" +
+	"\fapi_requests\x18\x17 \x01(\x04R\vapiRequests\x12!\n" +
+	"\fbot_requests\x18\x18 \x01(\x04R\vbotRequests\x12)\n" +
+	"\x10monitor_requests\x18\x19 \x01(\x04R\x0fmonitorRequests\x12+\n" +
+	"\x11prefetch_requests\x18\x1a \x01(\x04R\x10prefetchRequests\x12&\n" +
+	"\x0ftop_pages_other\x18\x1b \x01(\x04R\rtopPagesOther\x12,\n" +
+	"\x12broken_links_other\x18\x1c \x01(\x04R\x10brokenLinksOther\x12.\n" +
+	"\x13top_referrers_other\x18\x1d \x01(\x04R\x11topReferrersOther\x12,\n" +
+	"\x12status_codes_other\x18\x1e \x01(\x04R\x10statusCodesOther\x12(\n" +
+	"\x10top_probes_other\x18\x1f \x01(\x04R\x0etopProbesOther\x129\n" +
+	"\x19top_assets_other_requests\x18  \x01(\x04R\x16topAssetsOtherRequests\x123\n" +
+	"\x16top_assets_other_bytes\x18! \x01(\x04R\x13topAssetsOtherBytes\":\n" +
 	"\x10EdgeTrafficCount\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05count\x18\x02 \x01(\x04R\x05count\"X\n" +
@@ -23853,7 +23971,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"PanelRelay\x12\x1a\n" +
 	"\bbackends\x18\x01 \x03(\tR\bbackends\x12\x1f\n" +
 	"\vhealth_path\x18\x02 \x01(\tR\n" +
-	"healthPath\"\xfd\x02\n" +
+	"healthPath\"\xdc\x03\n" +
 	"\tApplyEdge\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12.\n" +
 	"\x05hosts\x18\x02 \x03(\v2\x18.berth.agent.v1.EdgeHostR\x05hosts\x12(\n" +
@@ -23863,7 +23981,10 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05cache\x18\x06 \x01(\v2\x1f.berth.agent.v1.EdgeCacheConfigR\x05cache\x12/\n" +
 	"\x05purge\x18\a \x03(\v2\x19.berth.agent.v1.EdgePurgeR\x05purge\x12!\n" +
 	"\fvisitor_salt\x18\b \x01(\fR\vvisitorSalt\x12(\n" +
-	"\x10visitor_salt_day\x18\t \x01(\tR\x0evisitorSaltDay\"\x85\x01\n" +
+	"\x10visitor_salt_day\x18\t \x01(\tR\x0evisitorSaltDay\x12*\n" +
+	"\x11next_visitor_salt\x18\n" +
+	" \x01(\fR\x0fnextVisitorSalt\x121\n" +
+	"\x15next_visitor_salt_day\x18\v \x01(\tR\x12nextVisitorSaltDay\"\x85\x01\n" +
 	"\x0fEdgeCacheConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1b\n" +
 	"\tmemory_mb\x18\x02 \x01(\x05R\bmemoryMb\x12\x17\n" +

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -31,6 +32,8 @@ const (
 
 	// EdgeRedirectMaxPerService bounds the redirect table pushed to every ingress node.
 	EdgeRedirectMaxPerService = 200
+	// EdgeRedirectMaxHops caps multi-hop redirect chains on a service.
+	EdgeRedirectMaxHops = 10
 )
 
 // EdgeRedirect is a service-level HTTP redirect evaluated at the edge proxy before proxying
@@ -135,6 +138,40 @@ func NormalizeEdgeRedirect(sourcePath, targetURL string, statusCode int) (string
 	return src, target, statusCode, nil
 }
 
+// CheckEdgeRedirectLoop rejects a candidate redirect rule if adding/updating it in existing
+// creates a multi-hop cycle (e.g. /a -> /b -> /a) or exceeds EdgeRedirectMaxHops.
+func CheckEdgeRedirectLoop(existing []EdgeRedirect, sourcePath, targetURL string) error {
+	src := NormalizeEdgeRedirectPath(sourcePath)
+	nextByPath := make(map[string]string, len(existing)+1)
+	for _, r := range existing {
+		nextByPath[NormalizeEdgeRedirectPath(r.SourcePath)] = r.TargetURL
+	}
+	nextByPath[src] = targetURL
+
+	visited := map[string]bool{src: true}
+	curTarget := targetURL
+	for hops := 1; hops <= EdgeRedirectMaxHops; hops++ {
+		if !strings.HasPrefix(curTarget, "/") || strings.HasPrefix(curTarget, "//") {
+			return nil
+		}
+		pathPart := curTarget
+		if q := strings.IndexAny(pathPart, "?#"); q >= 0 {
+			pathPart = pathPart[:q]
+		}
+		nextPath := NormalizeEdgeRedirectPath(pathPart)
+		if visited[nextPath] {
+			return fmt.Errorf("redirect creates a loop involving %s: %w", nextPath, ErrInvalid)
+		}
+		nxt, ok := nextByPath[nextPath]
+		if !ok {
+			return nil
+		}
+		visited[nextPath] = true
+		curTarget = nxt
+	}
+	return fmt.Errorf("redirect chain exceeds maximum %d hops: %w", EdgeRedirectMaxHops, ErrInvalid)
+}
+
 func hasControlChar(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] < 0x20 || s[i] == 0x7f {
@@ -144,7 +181,91 @@ func hasControlChar(s string) bool {
 	return false
 }
 
-// EdgeTrafficCount pairs a bounded dimension key (page path, referrer host, status code, etc.)
+// NormalizeVisitorIP canonicalizes a visitor IP before hashing into the HLL sketch.
+// IPv4-mapped IPv6 addresses are unmapped to IPv4, and IPv6 addresses are folded to /64
+// so temporary privacy-extension interface identifiers from the same host are not double-counted.
+func NormalizeVisitorIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return s
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().Addr().String()
+	}
+	return addr.String()
+}
+
+// NormalizeTrafficRoute collapses dynamic path segments (numeric IDs, UUIDs/hex hashes,
+// long opaque slugs, and digit-heavy tokens) into ":id" for bounded Top Pages aggregation.
+// Broken links (404) must NOT use this helper so exact paths remain redirectable.
+func NormalizeTrafficRoute(cleanPath string) string {
+	if cleanPath == "" || cleanPath == "/" {
+		return "/"
+	}
+	parts := strings.Split(cleanPath, "/")
+	changed := false
+	for i := 1; i < len(parts); i++ {
+		seg := parts[i]
+		if seg == "" {
+			continue
+		}
+		if isDynamicRouteSegment(seg) {
+			parts[i] = ":id"
+			changed = true
+		}
+	}
+	if !changed {
+		return cleanPath
+	}
+	return strings.Join(parts, "/")
+}
+
+func isDynamicRouteSegment(seg string) bool {
+	n := len(seg)
+	if n == 0 {
+		return false
+	}
+	// Rule 3: opaque slugs/tokens longer than 24 bytes.
+	if n > 24 {
+		return true
+	}
+	digits := 0
+	allDigits := true
+	allHexOrDash := true
+	for i := 0; i < n; i++ {
+		c := seg[i]
+		isDigit := c >= '0' && c <= '9'
+		isHex := isDigit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if isDigit {
+			digits++
+		} else {
+			allDigits = false
+		}
+		if !isHex && c != '-' {
+			allHexOrDash = false
+		}
+	}
+	// Rule 1: purely numeric segment.
+	if allDigits {
+		return true
+	}
+	// Rule 2: hex hash or UUID (>= 8 chars, at least one digit, only hex/dash).
+	if n >= 8 && digits > 0 && allHexOrDash {
+		return true
+	}
+	// Rule 4: digit-heavy identifier (>= 3 digits and >= 1/3 of segment length).
+	if digits >= 3 && digits*3 >= n {
+		return true
+	}
+	return false
+}
+
+// EdgeTrafficCount pairs a bounded dimension key (page route, referrer host, status code, etc.)
 // with its request count.
 type EdgeTrafficCount struct {
 	Key   string `json:"key"`
@@ -174,35 +295,50 @@ type EdgeTrafficBucket struct {
 	Status4xx int64
 	Status5xx int64
 
-	AssetRequests int64
-	AssetBytes    int64
-	ProbeRequests int64
+	APIRequests      int64
+	BotRequests      int64
+	MonitorRequests  int64
+	PrefetchRequests int64
+	AssetRequests    int64
+	AssetBytes       int64
+	ProbeRequests    int64
 
-	VisitorHLL   []byte
-	TopPages     []EdgeTrafficCount
-	BrokenLinks  []EdgeTrafficCount
-	TopReferrers []EdgeTrafficCount
-	StatusCodes  []EdgeTrafficCount
-	TopProbes    []EdgeTrafficCount
-	TopAssets    []EdgeTrafficAsset
-	IngressNodes []string
+	VisitorHLL             []byte
+	TopPages               []EdgeTrafficCount
+	TopPagesOther          int64
+	BrokenLinks            []EdgeTrafficCount
+	BrokenLinksOther       int64
+	TopReferrers           []EdgeTrafficCount
+	TopReferrersOther      int64
+	StatusCodes            []EdgeTrafficCount
+	StatusCodesOther       int64
+	TopProbes              []EdgeTrafficCount
+	TopProbesOther         int64
+	TopAssets              []EdgeTrafficAsset
+	TopAssetsOtherRequests int64
+	TopAssetsOtherBytes    int64
+	IngressNodes           []string
 }
 
 // EdgeTrafficSummary holds the aggregated KPIs for a requested time window.
 type EdgeTrafficSummary struct {
-	Requests      int64   `json:"requests"`
-	Pages         int64   `json:"pages"`
-	Visitors      int64   `json:"visitors"`
-	Bytes         int64   `json:"bytes"`
-	Errors        int64   `json:"errors"`
-	ErrorRate     float64 `json:"error_rate"`
-	Status2xx     int64   `json:"status_2xx"`
-	Status3xx     int64   `json:"status_3xx"`
-	Status4xx     int64   `json:"status_4xx"`
-	Status5xx     int64   `json:"status_5xx"`
-	AssetRequests int64   `json:"asset_requests"`
-	AssetBytes    int64   `json:"asset_bytes"`
-	ProbeRequests int64   `json:"probe_requests"`
+	Requests         int64   `json:"requests"`
+	Pages            int64   `json:"pages"`
+	Visitors         int64   `json:"visitors"`
+	Bytes            int64   `json:"bytes"`
+	Errors           int64   `json:"errors"`
+	ErrorRate        float64 `json:"error_rate"`
+	Status2xx        int64   `json:"status_2xx"`
+	Status3xx        int64   `json:"status_3xx"`
+	Status4xx        int64   `json:"status_4xx"`
+	Status5xx        int64   `json:"status_5xx"`
+	APIRequests      int64   `json:"api_requests"`
+	BotRequests      int64   `json:"bot_requests"`
+	MonitorRequests  int64   `json:"monitor_requests"`
+	PrefetchRequests int64   `json:"prefetch_requests"`
+	AssetRequests    int64   `json:"asset_requests"`
+	AssetBytes       int64   `json:"asset_bytes"`
+	ProbeRequests    int64   `json:"probe_requests"`
 }
 
 // EdgeTrafficPoint is one time bucket in the sparkline series.
@@ -227,20 +363,27 @@ type EdgeTrafficBrokenLink struct {
 
 // EdgeTrafficReport is the HTTP API response for built-in edge traffic analytics.
 type EdgeTrafficReport struct {
-	Range         string                  `json:"range"`
-	BucketSeconds int                     `json:"bucket_seconds"`
-	From          time.Time               `json:"from"`
-	To            time.Time               `json:"to"`
-	IngressNodes  int                     `json:"ingress_nodes"`
-	Summary       EdgeTrafficSummary      `json:"summary"`
-	Series        []EdgeTrafficPoint      `json:"series"`
-	TopPages      []EdgeTrafficCount      `json:"top_pages"`
-	BrokenLinks   []EdgeTrafficBrokenLink `json:"broken_links"`
-	TopReferrers  []EdgeTrafficCount      `json:"top_referrers"`
-	StatusCodes   []EdgeTrafficCount      `json:"status_codes"`
-	TopAssets     []EdgeTrafficAsset      `json:"top_assets"`
-	TopProbes     []EdgeTrafficCount      `json:"top_probes"`
-	Redirects     []EdgeRedirect          `json:"redirects"`
+	Range                  string                  `json:"range"`
+	BucketSeconds          int                     `json:"bucket_seconds"`
+	From                   time.Time               `json:"from"`
+	To                     time.Time               `json:"to"`
+	IngressNodes           int                     `json:"ingress_nodes"`
+	Summary                EdgeTrafficSummary      `json:"summary"`
+	Series                 []EdgeTrafficPoint      `json:"series"`
+	TopPages               []EdgeTrafficCount      `json:"top_pages"`
+	TopPagesOther          int64                   `json:"top_pages_other"`
+	BrokenLinks            []EdgeTrafficBrokenLink `json:"broken_links"`
+	BrokenLinksOther       int64                   `json:"broken_links_other"`
+	TopReferrers           []EdgeTrafficCount      `json:"top_referrers"`
+	TopReferrersOther      int64                   `json:"top_referrers_other"`
+	StatusCodes            []EdgeTrafficCount      `json:"status_codes"`
+	StatusCodesOther       int64                   `json:"status_codes_other"`
+	TopAssets              []EdgeTrafficAsset      `json:"top_assets"`
+	TopAssetsOtherRequests int64                   `json:"top_assets_other_requests"`
+	TopAssetsOtherBytes    int64                   `json:"top_assets_other_bytes"`
+	TopProbes              []EdgeTrafficCount      `json:"top_probes"`
+	TopProbesOther         int64                   `json:"top_probes_other"`
+	Redirects              []EdgeRedirect          `json:"redirects"`
 }
 
 // AddHLL folds a uniformly distributed 64-bit hash into a 1024-register HyperLogLog slice.
@@ -312,8 +455,16 @@ func EstimateHLL(regs []byte) int64 {
 
 // MergeEdgeTrafficCounts combines two count lists by key and keeps the top limit entries.
 func MergeEdgeTrafficCounts(a, b []EdgeTrafficCount, limit int) []EdgeTrafficCount {
+	out, _ := MergeEdgeTrafficCountsWithOther(a, b, 0, 0, limit)
+	return out
+}
+
+// MergeEdgeTrafficCountsWithOther combines two count lists and their overflow counts,
+// preserving total conservation by folding any truncated tail entries into the returned other total.
+func MergeEdgeTrafficCountsWithOther(a, b []EdgeTrafficCount, otherA, otherB int64, limit int) ([]EdgeTrafficCount, int64) {
+	other := max(int64(0), otherA) + max(int64(0), otherB)
 	if len(a) == 0 && len(b) == 0 {
-		return nil
+		return nil, other
 	}
 	totals := make(map[string]int64, len(a)+len(b))
 	for _, it := range a {
@@ -339,15 +490,27 @@ func MergeEdgeTrafficCounts(a, b []EdgeTrafficCount, limit int) []EdgeTrafficCou
 		return out[i].Key < out[j].Key
 	})
 	if limit > 0 && len(out) > limit {
+		for _, dropped := range out[limit:] {
+			other += dropped.Count
+		}
 		out = out[:limit]
 	}
-	return out
+	return out, other
 }
 
 // MergeEdgeTrafficAssets combines two asset lists by path and keeps the top limit entries.
 func MergeEdgeTrafficAssets(a, b []EdgeTrafficAsset, limit int) []EdgeTrafficAsset {
+	out, _, _ := MergeEdgeTrafficAssetsWithOther(a, b, 0, 0, 0, 0, limit)
+	return out
+}
+
+// MergeEdgeTrafficAssetsWithOther combines two asset lists and their overflow request/byte totals,
+// folding any truncated tail entries into the returned overflow totals.
+func MergeEdgeTrafficAssetsWithOther(a, b []EdgeTrafficAsset, otherReqA, otherBytesA, otherReqB, otherBytesB int64, limit int) ([]EdgeTrafficAsset, int64, int64) {
+	otherReqs := max(int64(0), otherReqA) + max(int64(0), otherReqB)
+	otherBytes := max(int64(0), otherBytesA) + max(int64(0), otherBytesB)
 	if len(a) == 0 && len(b) == 0 {
-		return nil
+		return nil, otherReqs, otherBytes
 	}
 	totals := make(map[string]EdgeTrafficAsset, len(a)+len(b))
 	for _, it := range a {
@@ -384,9 +547,13 @@ func MergeEdgeTrafficAssets(a, b []EdgeTrafficAsset, limit int) []EdgeTrafficAss
 		return out[i].Path < out[j].Path
 	})
 	if limit > 0 && len(out) > limit {
+		for _, dropped := range out[limit:] {
+			otherReqs += dropped.Requests
+			otherBytes += dropped.Bytes
+		}
 		out = out[:limit]
 	}
-	return out
+	return out, otherReqs, otherBytes
 }
 
 // MergeIngressNodes returns the sorted, deduplicated union of two ingress node ID slices.
@@ -439,16 +606,25 @@ func MergeEdgeTrafficBucket(base, delta EdgeTrafficBucket) EdgeTrafficBucket {
 	out.Status3xx += delta.Status3xx
 	out.Status4xx += delta.Status4xx
 	out.Status5xx += delta.Status5xx
+	out.APIRequests += delta.APIRequests
+	out.BotRequests += delta.BotRequests
+	out.MonitorRequests += delta.MonitorRequests
+	out.PrefetchRequests += delta.PrefetchRequests
 	out.AssetRequests += delta.AssetRequests
 	out.AssetBytes += delta.AssetBytes
 	out.ProbeRequests += delta.ProbeRequests
 	out.VisitorHLL = MergeHLL(out.VisitorHLL, delta.VisitorHLL)
-	out.TopPages = MergeEdgeTrafficCounts(out.TopPages, delta.TopPages, EdgeTrafficMaxPages)
-	out.BrokenLinks = MergeEdgeTrafficCounts(out.BrokenLinks, delta.BrokenLinks, EdgeTrafficMaxBroken)
-	out.TopReferrers = MergeEdgeTrafficCounts(out.TopReferrers, delta.TopReferrers, EdgeTrafficMaxReferrers)
-	out.StatusCodes = MergeEdgeTrafficCounts(out.StatusCodes, delta.StatusCodes, EdgeTrafficMaxCodes)
-	out.TopProbes = MergeEdgeTrafficCounts(out.TopProbes, delta.TopProbes, EdgeTrafficMaxProbes)
-	out.TopAssets = MergeEdgeTrafficAssets(out.TopAssets, delta.TopAssets, EdgeTrafficMaxAssets)
+	out.TopPages, out.TopPagesOther = MergeEdgeTrafficCountsWithOther(out.TopPages, delta.TopPages, out.TopPagesOther, delta.TopPagesOther, EdgeTrafficMaxPages)
+	out.BrokenLinks, out.BrokenLinksOther = MergeEdgeTrafficCountsWithOther(out.BrokenLinks, delta.BrokenLinks, out.BrokenLinksOther, delta.BrokenLinksOther, EdgeTrafficMaxBroken)
+	out.TopReferrers, out.TopReferrersOther = MergeEdgeTrafficCountsWithOther(out.TopReferrers, delta.TopReferrers, out.TopReferrersOther, delta.TopReferrersOther, EdgeTrafficMaxReferrers)
+	out.StatusCodes, out.StatusCodesOther = MergeEdgeTrafficCountsWithOther(out.StatusCodes, delta.StatusCodes, out.StatusCodesOther, delta.StatusCodesOther, EdgeTrafficMaxCodes)
+	out.TopProbes, out.TopProbesOther = MergeEdgeTrafficCountsWithOther(out.TopProbes, delta.TopProbes, out.TopProbesOther, delta.TopProbesOther, EdgeTrafficMaxProbes)
+	out.TopAssets, out.TopAssetsOtherRequests, out.TopAssetsOtherBytes = MergeEdgeTrafficAssetsWithOther(
+		out.TopAssets, delta.TopAssets,
+		out.TopAssetsOtherRequests, out.TopAssetsOtherBytes,
+		delta.TopAssetsOtherRequests, delta.TopAssetsOtherBytes,
+		EdgeTrafficMaxAssets,
+	)
 	out.IngressNodes = MergeIngressNodes(out.IngressNodes, delta.IngressNodes, EdgeTrafficMaxNodes)
 	return out
 }

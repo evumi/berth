@@ -395,6 +395,21 @@ message EdgeTrafficDelta {
   repeated EdgeTrafficCount status_codes = 20;
   repeated EdgeTrafficCount top_probes = 21;
   repeated EdgeTrafficAsset top_assets = 22;
+
+  // Additional traffic class counters (non-probe requests).
+  uint64 api_requests = 23;
+  uint64 bot_requests = 24;
+  uint64 monitor_requests = 25;
+  uint64 prefetch_requests = 26;
+
+  // Overflow ("Other") totals for entries beyond per-bucket Top-K caps.
+  uint64 top_pages_other = 27;
+  uint64 broken_links_other = 28;
+  uint64 top_referrers_other = 29;
+  uint64 status_codes_other = 30;
+  uint64 top_probes_other = 31;
+  uint64 top_assets_other_requests = 32;
+  uint64 top_assets_other_bytes = 33;
 }
 
 message EdgeTrafficCount {
@@ -1651,10 +1666,12 @@ message ApplyEdge {
   // Manual purges. Each id is executed once per node; the panel repeats recent ones so a node
   // that missed a push still runs them.
   repeated EdgePurge purge = 7;
-  // Daily-rotated random 32-byte key (in-memory only, never persisted to disk) shared across
-  // ingress nodes so HyperLogLog visitor sketches deduplicate consistently for visitor_salt_day.
+  // Daily-rotated random 32-byte keys (in-memory only, never persisted to disk) shared across
+  // ingress nodes so HyperLogLog visitor sketches deduplicate consistently across UTC midnight.
   bytes visitor_salt = 8;
-  string visitor_salt_day = 9; // UTC YYYY-MM-DD
+  string visitor_salt_day = 9; // current UTC YYYY-MM-DD
+  bytes next_visitor_salt = 10;
+  string next_visitor_salt_day = 11; // next UTC YYYY-MM-DD
 }
 
 message EdgeCacheConfig {
