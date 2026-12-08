@@ -444,20 +444,13 @@ function TrafficChart({
           <Chart definition={definition} height={240} initialWidth={760} ariaLabel={`${metricLabel} (${rangeSummary})`} />
         </div>
       ) : (
-        <div className="relative py-2">
-          <div className="flex h-[220px] flex-col justify-between" aria-hidden>
-            {[0, 1, 2, 3].map((i) => (
-              <div key={i} className="border-b border-border-light" />
-            ))}
-          </div>
-          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 px-4 text-center">
-            <p className="font-desc text-sm text-description">{r.chartEmpty}</p>
-            {widerPreset && (
-              <Button size="sm" variant="secondary" onClick={() => onPresetChange(widerPreset)}>
-                {r.widenRange(r.ranges[widerPreset])}
-              </Button>
-            )}
-          </div>
+        <div className="flex min-h-[220px] flex-col items-center justify-center gap-3 px-4 py-8 text-center">
+          <p className="font-desc text-sm text-description">{r.chartEmpty}</p>
+          {widerPreset && (
+            <Button size="sm" variant="secondary" onClick={() => onPresetChange(widerPreset)}>
+              {r.widenRange(r.ranges[widerPreset])}
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -514,7 +507,7 @@ function BreakdownSection({
       aria-label={title}
       aria-labelledby={dimensions.length === 1 ? headingId : undefined}
     >
-      <div className="flex h-10 items-center justify-between gap-3 border-b border-border-light">
+      <div className="flex h-10 items-center justify-between gap-3 border-b border-border-light/70">
         {dimensions.length > 1 ? (
           <div role="tablist" aria-label={title} className="flex h-full min-w-0 items-center gap-5 overflow-x-auto scrollbar-none">
             {dimensions.map((d, index) => {
@@ -675,6 +668,20 @@ function AnalyticsReport({
         ? 'visitors'
         : metric
 
+  const isEmptyRange =
+    !overview.isPending &&
+    !overview.isError &&
+    data !== undefined &&
+    data.visitors === 0 &&
+    data.visits === 0 &&
+    data.pageviews === 0 &&
+    series.length === 0
+
+  const widerPreset: AnalyticsRangePreset | null =
+    preset === 'today' || preset === '24h' ? '7d' : preset === '7d' ? '30d' : preset === '30d' ? '90d' : null
+
+  const rangeSummary = React.useMemo(() => formatRangeSummary(lang, scope.start, scope.end), [lang, scope.start, scope.end])
+
   const viewsPerVisit =
     data?.viewsPerVisit !== undefined
       ? data.viewsPerVisit
@@ -683,18 +690,18 @@ function AnalyticsReport({
         : undefined
 
   const kpis: { key: string; label: string; value: string; seriesKey?: SeriesMetric }[] = [
-    { key: 'visitors', label: r.metrics.visitors, value: formatCount(data?.visitors, lang), seriesKey: 'visitors' },
+    { key: 'visitors', label: r.metrics.visitors, value: formatCount(data?.visitors, lang), seriesKey: isEmptyRange ? undefined : 'visitors' },
     {
       key: 'visits',
       label: r.metrics.visits,
       value: formatCount(data?.visits, lang),
-      seriesKey: series.length === 0 || hasVisits ? 'visits' : undefined,
+      seriesKey: !isEmptyRange && (series.length === 0 || hasVisits) ? 'visits' : undefined,
     },
     {
       key: 'pageviews',
       label: r.metrics.pageviews,
       value: formatCount(data?.pageviews, lang),
-      seriesKey: series.length === 0 || hasPageviews ? 'pageviews' : undefined,
+      seriesKey: !isEmptyRange && (series.length === 0 || hasPageviews) ? 'pageviews' : undefined,
     },
     {
       key: 'viewsPerVisit',
@@ -763,11 +770,11 @@ function AnalyticsReport({
       ) : (
         <section aria-label={r.chartTitle} className="min-w-0">
           <div
-            className="grid grid-cols-2 gap-x-6 gap-y-4 border-y border-border-light py-4 sm:grid-cols-3 lg:grid-cols-6"
+            className="grid grid-cols-2 gap-x-6 gap-y-4 border-b border-border-light/60 pb-4 pt-1 sm:grid-cols-3 lg:grid-cols-6"
             aria-label={r.summaryLabel}
           >
             {kpis.map((item) => {
-              const active = item.seriesKey === effectiveMetric
+              const active = !isEmptyRange && item.seriesKey === effectiveMetric
               const inner = (
                 <>
                   <span className={cn('block truncate font-desc text-xs transition-colors', active ? 'font-medium text-title' : 'text-description')}>
@@ -776,7 +783,12 @@ function AnalyticsReport({
                   {overview.isPending ? (
                     <Skeleton className="mt-2 h-6 w-16" />
                   ) : (
-                    <span className="mt-1.5 block truncate text-2xl font-medium tracking-[-0.02em] tabular-nums text-title">
+                    <span
+                      className={cn(
+                        'mt-1.5 block truncate text-2xl font-medium tracking-[-0.02em] tabular-nums',
+                        isEmptyRange ? 'text-description' : 'text-title',
+                      )}
+                    >
                       {item.value}
                     </span>
                   )}
@@ -808,62 +820,80 @@ function AnalyticsReport({
             })}
           </div>
 
-          <TrafficChart
-            series={series}
-            metric={effectiveMetric}
-            metricLabel={r.metrics[effectiveMetric]}
-            scope={scope}
-            preset={preset}
-            onPresetChange={setPreset}
-            isPending={overview.isPending}
-            lang={lang}
-          />
+          {isEmptyRange ? (
+            <EmptyState
+              className="py-16"
+              icon={ChartNoAxesColumn}
+              title={r.chartEmpty}
+              body={rangeSummary}
+              action={
+                widerPreset ? (
+                  <Button size="sm" variant="secondary" onClick={() => setPreset(widerPreset)}>
+                    {r.widenRange(r.ranges[widerPreset])}
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <TrafficChart
+              series={series}
+              metric={effectiveMetric}
+              metricLabel={r.metrics[effectiveMetric]}
+              scope={scope}
+              preset={preset}
+              onPresetChange={setPreset}
+              isPending={overview.isPending}
+              lang={lang}
+            />
+          )}
         </section>
       )}
 
-      <div className="grid gap-x-10 gap-y-8 border-t border-border-light pt-6 lg:grid-cols-2">
-        <BreakdownSection
-          org={org}
-          service={service}
-          client={client}
-          scope={scope}
-          refreshKey={refreshKey}
-          title={r.cards.pages}
-          dimensions={['page', 'entry_page', 'exit_page']}
-          mono
-          onReauth={handleReauth}
-        />
-        <BreakdownSection
-          org={org}
-          service={service}
-          client={client}
-          scope={scope}
-          refreshKey={refreshKey}
-          title={r.cards.acquisition}
-          dimensions={['channel', 'source']}
-          onReauth={handleReauth}
-        />
-        <BreakdownSection
-          org={org}
-          service={service}
-          client={client}
-          scope={scope}
-          refreshKey={refreshKey}
-          title={r.cards.countries}
-          dimensions={['country']}
-          onReauth={handleReauth}
-        />
-        <BreakdownSection
-          org={org}
-          service={service}
-          client={client}
-          scope={scope}
-          refreshKey={refreshKey}
-          title={r.cards.browsers}
-          dimensions={['browser']}
-          onReauth={handleReauth}
-        />
-      </div>
+      {!isEmptyRange && (
+        <div className="grid gap-x-10 gap-y-8 pt-2 lg:grid-cols-2">
+          <BreakdownSection
+            org={org}
+            service={service}
+            client={client}
+            scope={scope}
+            refreshKey={refreshKey}
+            title={r.cards.pages}
+            dimensions={['page', 'entry_page', 'exit_page']}
+            mono
+            onReauth={handleReauth}
+          />
+          <BreakdownSection
+            org={org}
+            service={service}
+            client={client}
+            scope={scope}
+            refreshKey={refreshKey}
+            title={r.cards.acquisition}
+            dimensions={['channel', 'source']}
+            onReauth={handleReauth}
+          />
+          <BreakdownSection
+            org={org}
+            service={service}
+            client={client}
+            scope={scope}
+            refreshKey={refreshKey}
+            title={r.cards.countries}
+            dimensions={['country']}
+            onReauth={handleReauth}
+          />
+          <BreakdownSection
+            org={org}
+            service={service}
+            client={client}
+            scope={scope}
+            refreshKey={refreshKey}
+            title={r.cards.browsers}
+            dimensions={['browser']}
+            onReauth={handleReauth}
+          />
+        </div>
+      )}
     </div>
   )
 }

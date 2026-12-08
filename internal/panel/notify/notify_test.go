@@ -331,6 +331,114 @@ func TestNodeAndCertWatchers(t *testing.T) {
 	}
 }
 
+func TestCheckNodesGraceCooldownAndMaintenance(t *testing.T) {
+	ctx := context.Background()
+	cur := time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC)
+	f := setup(t, Config{
+		Retries:             1,
+		NodeOfflineGrace:    2 * time.Minute,
+		NodeOfflineCooldown: 15 * time.Minute,
+		Now:                 func() time.Time { return cur },
+	})
+	h := newHook(t)
+	if _, err := f.n.Put(ctx, f.org, "en", []ChannelInput{{Kind: "slack", URL: new(h.srv.URL + "/services/x")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Brief disconnect (< 2m grace, e.g. agent self-update restart) must not alert.
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_1", Name: "berth-gcp-oregon", Status: core.NodeOnline, LastSeen: cur})
+	f.n.CheckNodes(ctx)
+	cur = cur.Add(10 * time.Second)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOffline, cur)
+	cur = cur.Add(90 * time.Second)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 0 {
+		t.Fatalf("brief disconnect alerted: %d", h.count())
+	}
+	// Comes back online before grace expires.
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOnline, cur)
+	f.n.CheckNodes(ctx)
+
+	// 2. Genuine disconnect lasting past grace alerts once.
+	cur = cur.Add(10 * time.Second)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOffline, cur)
+	cur = cur.Add(time.Minute)
+	f.n.CheckNodes(ctx)
+	if h.count() != 0 {
+		t.Fatalf("alerted before grace: %d", h.count())
+	}
+	cur = cur.Add(time.Minute)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 1 || !strings.Contains(string(h.body[0]), "Node offline: berth-gcp-oregon") {
+		t.Fatalf("expected 1 alert after grace, got %d", h.count())
+	}
+
+	// 3. Flapping within cooldown (brief reconnect + another >2m drop) is suppressed.
+	cur = cur.Add(30 * time.Second)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOnline, cur)
+	f.n.CheckNodes(ctx)
+	cur = cur.Add(30 * time.Second)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOffline, cur)
+	cur = cur.Add(3 * time.Minute)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 1 {
+		t.Fatalf("flap within cooldown alerted again: %d", h.count())
+	}
+
+	// 4. After cooldown elapses, a subsequent outage alerts again.
+	cur = cur.Add(16 * time.Minute)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOnline, cur)
+	f.n.CheckNodes(ctx)
+	cur = cur.Add(10 * time.Second)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_1", core.NodeOffline, cur)
+	cur = cur.Add(2 * time.Minute)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 2 {
+		t.Fatalf("expected second alert after cooldown, got %d", h.count())
+	}
+
+	// 5. Planned maintenance offline never alerts.
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_maint", Name: "maint-1", Status: core.NodeOnline, LastSeen: cur})
+	f.n.CheckNodes(ctx)
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_maint", Name: "maint-1", Status: core.NodeOffline, OfflineState: core.NodeOfflineDone, LastSeen: cur})
+	cur = cur.Add(5 * time.Minute)
+	f.n.CheckNodes(ctx)
+	f.n.Wait()
+	if h.count() != 2 {
+		t.Fatalf("planned maintenance alerted: %d", h.count())
+	}
+
+	// 6. Pre-startup LastSeen is clamped to panel start so restarting panel does not page immediately.
+	start := time.Date(2026, 12, 8, 15, 0, 0, 0, time.UTC)
+	cur = start
+	n2 := New(Config{
+		AllowPrivate:     true,
+		Retries:          1,
+		RetryBase:        time.Millisecond,
+		NodeOfflineGrace: 2 * time.Minute,
+		Now:              func() time.Time { return cur },
+	}, f.ms, f.box)
+	_ = f.ms.System().UpsertNode(ctx, &core.Node{ID: "nod_boot", Name: "boot-1", Status: core.NodeOnline, LastSeen: start.Add(-5 * time.Minute)})
+	n2.CheckNodes(ctx)
+	_ = f.ms.System().SetNodeStatus(ctx, "nod_boot", core.NodeOffline, start.Add(-5*time.Minute))
+	cur = start.Add(30 * time.Second)
+	n2.CheckNodes(ctx)
+	n2.Wait()
+	if h.count() != 2 {
+		t.Fatalf("pre-startup last_seen bypassed startup grace: %d", h.count())
+	}
+	cur = start.Add(2 * time.Minute)
+	n2.CheckNodes(ctx)
+	n2.Wait()
+	if h.count() != 3 || !strings.Contains(string(h.body[2]), "Node offline: boot-1") {
+		t.Fatalf("expected alert after startup grace elapsed, got %d", h.count())
+	}
+}
+
 func TestRenderNeverEmpty(t *testing.T) {
 	for _, k := range Kinds {
 		for _, lang := range []string{"zh", "en"} {

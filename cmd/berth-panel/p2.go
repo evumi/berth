@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
 	"github.com/evumi/berth/internal/core"
@@ -80,12 +81,18 @@ type agentSender interface {
 	Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMessage) (*agentpb.CommandResult, error)
 }
 
-func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, publicIP string, log *slog.Logger) *p2 {
+func newP2(f p2Flags, db store.Store, box *secrets.Box, agents agentSender, publicIP string, offlineGrace time.Duration, log *slog.Logger) *p2 {
 	f.smtp.Password = os.Getenv("BERTH_SMTP_PASSWORD")
 	mailSvc := mailer.New(db, box)
 	mailSvc.Guard.LocalAddrs = hostAddrsWith(publicIP)
 	mailSvc.AllowPrivateHosts = splitList(f.mailAllowPrivateHosts)
-	n := notify.New(notify.Config{SMTP: f.smtp, Mailer: mailSvc, AllowPrivate: f.notifyAllowPrivate, Log: log.With("component", "notify")}, db, box)
+	n := notify.New(notify.Config{
+		SMTP:             f.smtp,
+		Mailer:           mailSvc,
+		AllowPrivate:     f.notifyAllowPrivate,
+		NodeOfflineGrace: offlineGrace,
+		Log:              log.With("component", "notify"),
+	}, db, box)
 	dbs := &databases.Manager{Store: db, Secrets: box, DefaultBackupHour: f.backupHour.h}
 	// ---- wiring (owner: data): template databases bound to an existing Postgres get a
 	// dedicated database/role through the same agent dispatch member control already uses. ----
