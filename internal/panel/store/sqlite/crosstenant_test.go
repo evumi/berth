@@ -141,6 +141,31 @@ func TestCrossTenant(t *testing.T) {
 		"PutHTTPMetrics": func(t *testing.T) {
 			notFound(t, sb.PutHTTPMetrics(ctx, []store.HTTPMetric{{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Seconds: 10}}))
 		},
+		"MergeEdgeTraffic": func(t *testing.T) {
+			notFound(t, sb.MergeEdgeTraffic(ctx, []core.EdgeTrafficBucket{{ServiceID: a.service.ID, EnvironmentID: a.prod.ID, Hour: time.Now().UTC().Truncate(time.Hour), Requests: 1}}))
+		},
+		"EdgeTraffic": func(t *testing.T) {
+			_, e := sb.EdgeTraffic(ctx, a.service.ID, a.prod.ID, time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+			notFound(t, e)
+		},
+		"EdgeRedirects": func(t *testing.T) {
+			_, e := sb.EdgeRedirects(ctx, a.service.ID)
+			notFound(t, e)
+		},
+		"UpsertEdgeRedirect": func(t *testing.T) {
+			notFound(t, sb.UpsertEdgeRedirect(ctx, &core.EdgeRedirect{ID: "red_x", ServiceID: a.service.ID, SourcePath: "/old", TargetURL: "/new", StatusCode: 301}))
+		},
+		"DeleteEdgeRedirect": func(t *testing.T) {
+			sa := db.Org(a.org.ID)
+			must(t, sa.UpsertEdgeRedirect(ctx, &core.EdgeRedirect{ID: "red_keep", ServiceID: a.service.ID, SourcePath: "/keep", TargetURL: "/new", StatusCode: 301}))
+			notFound(t, sb.DeleteEdgeRedirect(ctx, a.service.ID, "red_keep"))
+			notFound(t, sb.DeleteEdgeRedirect(ctx, b.service.ID, "red_keep"))
+			got, e := sa.EdgeRedirects(ctx, a.service.ID)
+			must(t, e)
+			if len(got) != 1 || got[0].ID != "red_keep" {
+				t.Fatalf("cross-tenant delete affected org A redirects: %+v", got)
+			}
+		},
 
 		"WAFSettings":    func(t *testing.T) { _, e := sb.WAFSettings(ctx, a.project.ID); notFound(t, e) },
 		"PutWAFSettings": func(t *testing.T) { notFound(t, sb.PutWAFSettings(ctx, a.project.ID, core.DefaultWAFSettings())) },

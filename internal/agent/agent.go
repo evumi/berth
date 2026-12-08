@@ -1190,6 +1190,12 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 		ext, extErr, extN := a.externalAllowlist()
 		dialAddr, switchErr := a.control.snapshot()
 		legacy, legacyKnown := a.legacyResolvers(ctx)
+		edgeSt := a.edgeStatus()
+		var trafficDeltas []*agentpb.EdgeTrafficDelta
+		if edgeSt != nil {
+			trafficDeltas = a.edge.drainTrafficDeltas()
+			edgeSt.TrafficDeltas = trafficDeltas
+		}
 		hb := &agentpb.Heartbeat{
 			ControlDialAddr:        dialAddr,
 			ControlSwitchError:     switchErr,
@@ -1208,7 +1214,7 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			DiskFreeMb:             n.diskFreeMB,
 			DiskTotalMb:            n.diskTotalMB,
 			Containers:             stats,
-			Edge:                   a.edgeStatus(),
+			Edge:                   edgeSt,
 			Memory:                 memory,
 			LegacyResolvers:        legacy,
 			LegacyResolversUnknown: !legacyKnown,
@@ -1251,9 +1257,14 @@ func (a *agent) heartbeatLoop(ctx context.Context, s *session) {
 			hb.RouterHttpAtUnixNano = sample.at.UnixNano()
 			hb.TraefikStartedAt = sample.started
 		}
+		if ctx.Err() != nil {
+			a.edge.requeueTrafficDeltas(trafficDeltas)
+			return
+		}
 		select {
 		case s.out <- &agentpb.AgentMessage{Msg: &agentpb.AgentMessage_Heartbeat{Heartbeat: hb}}:
 		case <-ctx.Done():
+			a.edge.requeueTrafficDeltas(trafficDeltas)
 			return
 		}
 	}

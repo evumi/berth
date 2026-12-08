@@ -922,6 +922,46 @@ func (o scopedOrg) HTTPMetrics(ctx context.Context, serviceID, envID string, sin
 	return o.OrgStore.HTTPMetrics(ctx, serviceID, envID, since, bucket)
 }
 
+func (o scopedOrg) MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTrafficBucket) error {
+	for _, b := range buckets {
+		if _, err := o.serviceProject(ctx, b.ServiceID); err != nil {
+			return err
+		}
+	}
+	return o.OrgStore.MergeEdgeTraffic(ctx, buckets)
+}
+
+func (o scopedOrg) EdgeTraffic(ctx context.Context, serviceID, envID string, from, to time.Time) ([]core.EdgeTrafficBucket, error) {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.EdgeTraffic(ctx, serviceID, envID, from, to)
+}
+
+func (o scopedOrg) EdgeRedirects(ctx context.Context, serviceID string) ([]core.EdgeRedirect, error) {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return nil, err
+	}
+	return o.OrgStore.EdgeRedirects(ctx, serviceID)
+}
+
+func (o scopedOrg) UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect) error {
+	if r == nil {
+		return core.ErrInvalid
+	}
+	if _, err := o.serviceProject(ctx, r.ServiceID); err != nil {
+		return err
+	}
+	return o.OrgStore.UpsertEdgeRedirect(ctx, r)
+}
+
+func (o scopedOrg) DeleteEdgeRedirect(ctx context.Context, serviceID, id string) error {
+	if _, err := o.serviceProject(ctx, serviceID); err != nil {
+		return err
+	}
+	return o.OrgStore.DeleteEdgeRedirect(ctx, serviceID, id)
+}
+
 func (o scopedOrg) ReleasePolicy(ctx context.Context, projectID string) (*core.ReleasePolicy, error) {
 	if projectID != "" && !o.allow(projectID) {
 		return nil, o.projectNotFound(projectID)

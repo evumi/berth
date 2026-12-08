@@ -36,6 +36,12 @@ type EdgeInput struct {
 	Cache *core.EdgeCachePlatform
 	// Purges are the recent manual cache purges every ingress node runs once (by id).
 	Purges []EdgePurge
+	// VisitorSalt and NextVisitorSalt are daily-rotated in-memory 32-byte keys shared across
+	// ingress nodes for seamless HyperLogLog visitor deduplication across UTC midnight.
+	VisitorSalt        []byte
+	VisitorSaltDay     string
+	NextVisitorSalt    []byte
+	NextVisitorSaltDay string
 }
 
 // EdgePurge is one manual cache purge: a host and an optional path prefix.
@@ -59,6 +65,7 @@ type EdgeHost struct {
 	ForwardUser bool
 	CacheOff    bool // the service turned the response cache off
 	Deployment  *agentpb.EdgeDeployment
+	Redirects   []core.EdgeRedirect
 }
 
 // StorageSource says which bucket domains are public right now and how their edge storage
@@ -173,7 +180,31 @@ func newEdge(in *EdgeInput) *agentpb.ApplyEdge {
 		ae.Purge = append(ae.Purge, &agentpb.EdgePurge{Id: p.ID, Host: strings.ToLower(p.Host), Prefix: p.Prefix})
 	}
 	sort.Slice(ae.Purge, func(a, b int) bool { return ae.Purge[a].Id < ae.Purge[b].Id })
+	if len(in.VisitorSalt) > 0 && in.VisitorSaltDay != "" {
+		ae.VisitorSalt = append([]byte(nil), in.VisitorSalt...)
+		ae.VisitorSaltDay = in.VisitorSaltDay
+	}
+	if len(in.NextVisitorSalt) > 0 && in.NextVisitorSaltDay != "" {
+		ae.NextVisitorSalt = append([]byte(nil), in.NextVisitorSalt...)
+		ae.NextVisitorSaltDay = in.NextVisitorSaltDay
+	}
 	return ae
+}
+
+func edgeRedirectsPB(in []core.EdgeRedirect) []*agentpb.EdgeRedirect {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]*agentpb.EdgeRedirect, 0, len(in))
+	for _, r := range in {
+		out = append(out, &agentpb.EdgeRedirect{
+			SourcePath: r.SourcePath,
+			TargetUrl:  r.TargetURL,
+			StatusCode: int32(r.StatusCode),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SourcePath < out[j].SourcePath })
+	return out
 }
 
 // protectedOnly keeps the protected hosts (the ones that must fail closed without an edge).

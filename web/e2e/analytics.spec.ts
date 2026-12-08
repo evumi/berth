@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test'
 import path from 'node:path'
 
-const url = '/o/org_harbor/services/svc_web/analytics'
+const url = '/o/org_harbor/services/svc_web/analytics?tab=evumi'
 const shotDir = process.env.ANALYTICS_SHOT_DIR
 
 test('analytics report renders clean surface hero chart and proportional breakdown cards', async ({ page }) => {

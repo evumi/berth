@@ -797,6 +797,7 @@ func Render(in Input, opt Options) (*Rendered, error) {
 				if a := eh.Analytics; a != nil && !in.Previews[dm.EnvironmentID] {
 					h.Analytics = &agentpb.EdgeAnalytics{ScriptUrl: a.ScriptURL, DataDomain: a.DataDomain, DataApi: a.DataAPI, Version: a.Version}
 				}
+				h.Redirects = edgeRedirectsPB(eh.Redirects)
 			}
 			ae.Hosts = append(ae.Hosts, h)
 			r := router{EntryPoints: []string{"websecure"}, Rule: hostRule(host), Service: EdgeService, TLS: &struct{}{}}
@@ -888,11 +889,12 @@ func Render(in Input, opt Options) (*Rendered, error) {
 			if eh.OTelRUM != nil {
 				h.OtelRumJson, _ = json.Marshal(eh.OTelRUM)
 			}
+			h.Redirects = edgeRedirectsPB(eh.Redirects)
 			switch {
 			case !live && in.Sleeping[dm.EnvironmentID]:
 				// The wake page is the panel's; the gate still applies.
 				name = WakeRouterPrefix + safe(dm.ID)
-				h.Wake, h.Toolbar, h.Analytics, h.OtelRumJson = true, false, nil, nil
+				h.Wake, h.Toolbar, h.Analytics, h.OtelRumJson, h.Redirects = true, false, nil, nil, nil
 				wake := opt.PanelBackend
 				if opt.PanelRelay {
 					wake = PanelRelayURLToken

@@ -904,13 +904,15 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
   const env = useRouterState({ select: (s) => (s.location.search as { env?: string }).env })
   const envSearch = env ? { env } : {}
   const isDb = svc?.source.type === 'database'
+  const edgeAvailable = !isDb && Boolean(svc?.public) && svc?.kind !== 'grpc' && svc?.kind !== 'background'
   const caps = useQuery({ ...q.capabilities(org, svc?.project_id ?? ''), enabled: !!svc && !isDb && !!me.otel_plugin_enabled })
   const tracked = useQuery({
     queryKey: qk.analyticsTracked(org, serviceQuery.data?.project_id ?? ''),
     queryFn: () => api.analyticsTracked(org, serviceQuery.data?.project_id ?? '').then((l) => l.items),
-    enabled: !!svc && !isDb,
+    enabled: !!svc && !isDb && !edgeAvailable,
   })
   const analyticsTracked = !!tracked.data?.some((s) => s.service_id === service)
+  const analyticsVisible = edgeAvailable || analyticsTracked
   const router = useRouter()
   const isWorker = svc?.source.type === 'worker'
   const otelActive = svc ? serviceOtelActive(svc, me.otel_plugin_enabled, caps.data?.otel?.enabled) : false
@@ -932,7 +934,7 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
       (!('backupable' in tab) || isBackupable) &&
       (!('worker' in tab) || isWorker) &&
       tabAllowed(tab) &&
-      (tab.key !== 'analytics' || analyticsTracked) &&
+      (tab.key !== 'analytics' || analyticsVisible) &&
       (tab.key !== 'otel' || otelActive),
     )
     const run = () => {
@@ -949,12 +951,12 @@ function ServiceTabs({ org, service }: { org: string; service: string }) {
     }
     const id = window.setTimeout(run, 600)
     return () => window.clearTimeout(id)
-  }, [svc?.id, org, service, isDb, isBackupable, isWorker, tabAllowed, analyticsTracked, otelActive, router])
+  }, [svc?.id, org, service, isDb, isBackupable, isWorker, tabAllowed, analyticsVisible, otelActive, router])
   if (serviceQuery.isError) return <div role="alert" className="flex min-w-0 flex-col gap-2 px-2 py-3"><p className="scope-label break-words text-xs text-description">{errorText(t, serviceQuery.error)}</p><Button size="sm" variant="ghost" onClick={() => serviceQuery.refetch()} aria-label={t.common.retry}><RefreshCw className="size-4 shrink-0" /><span className="scope-label">{t.common.retry}</span></Button></div>
   if (!svc) return <div aria-busy="true" className="space-y-3 px-3 py-2">{[0, 1, 2].map((item) => <Skeleton key={item} className="h-5 w-full" />)}</div>
   return (
     <nav aria-label={svc.name} className="flex min-w-0 flex-col gap-1">
-      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('backupable' in tab) || isBackupable) && (!('worker' in tab) || isWorker) && tabAllowed(tab) && (tab.key !== 'analytics' || analyticsTracked) && (tab.key !== 'otel' || otelActive)).map((tab) => {
+      {ALL_TABS.filter((tab) => (isDb ? !('app' in tab) : !('db' in tab)) && (!('backupable' in tab) || isBackupable) && (!('worker' in tab) || isWorker) && tabAllowed(tab) && (tab.key !== 'analytics' || analyticsVisible) && (tab.key !== 'otel' || otelActive)).map((tab) => {
         const Icon = TAB_ICONS[tab.key]
         if (tab.key === 'functions') {
           const active = path.replace(/\/+$/, '') === `/o/${org}/projects/${svc.project_id}/functions`

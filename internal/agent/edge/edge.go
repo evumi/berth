@@ -131,6 +131,7 @@ type Server struct {
 	cache      *edgeCache
 	staticPool *staticBundlePool
 	latency    *edgeLatencyTracker
+	traffic    *edgeTrafficCollector
 }
 
 type table struct {
@@ -157,8 +158,9 @@ type hostEntry struct {
 	analytics     *analyticsSnippet
 	otelRUM       *core.OTelRUMProfile
 	cache         bool         // responses may be cached: not protected, not asleep, not cache_off
-	storage       *storageHost // a public bucket's domain: anonymous, read-only (storage.go)
-	static        *staticHost  // a zero-container static site backed by a .site packfile (static.go)
+	storage       *storageHost            // a public bucket's domain: anonymous, read-only (storage.go)
+	static        *staticHost             // a zero-container static site backed by a .site packfile (static.go)
+	redirects     map[string]redirectRule // normalized exact-path redirect rules (redirects.go)
 }
 
 // clientPolicy is the policy that decides this host's visitor address for everything but the
@@ -207,7 +209,8 @@ func New(cfg Config) *Server {
 		cfg.HealthFailures = 3
 	}
 	s := &Server{cfg: cfg, log: cfg.Log, tag: errorpage.NodeTag(cfg.NodeID), pools: map[string]*pool{}, injecting: make(chan struct{}, cfg.MaxInjecting),
-		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now), latency: newEdgeLatencyTracker(cfg.Now)}
+		analyticsUp: newAnalyticsUpstream(cfg.Now, cfg.AnalyticsTransport), rum: newOTelRUMState(cfg.Now), wafRate: newWAFRateLimiter(cfg.Now),
+		latency: newEdgeLatencyTracker(cfg.Now), traffic: newEdgeTrafficCollector(cfg.Now)}
 	s.wafCapacity.Store(32)
 	s.tr = cfg.Transport
 	if s.tr == nil {
@@ -384,7 +387,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 			s.log.Warn("edge: geo profile rejected; host served without geo routing", "host", host)
 			gp = nil
 		}
-		e := &hostEntry{cfg: h, pool: p, waf: wp, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff()}
+		e := &hostEntry{cfg: h, pool: p, waf: wp, rules: wafRulesOf(wp), wafBroken: wafBroken, geo: gp, script: s.scriptFor(h.GetScriptProfileJson(), decoded), clientIP: platformIP, cache: !h.GetProtected() && !h.GetWake() && !h.GetCacheOff(), redirects: compileRedirects(h.GetRedirects())}
 		if wp != nil {
 			e.wafIP = newClientPolicy(wp.ClientIP)
 		}
@@ -458,6 +461,7 @@ func (s *Server) apply(ae *agentpb.ApplyEdge, policy *core.WAFClientIP) error {
 		}
 	}
 	s.latency.setRouted(routed)
+	s.traffic.setVisitorSalts(ae.GetVisitorSaltDay(), ae.GetVisitorSalt(), ae.GetNextVisitorSaltDay(), ae.GetNextVisitorSalt())
 	s.analyticsUp.retain(scripts)
 	s.cache.configure(ae.GetCache())
 	s.cache.sync(t, cur.purged, ae.GetPurge())

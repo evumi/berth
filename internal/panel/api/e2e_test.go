@@ -754,7 +754,7 @@ func TestCrossOrgAccess(t *testing.T) {
 		"instance": insA.ID, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
 		"deployment": w.dep, "user": w.member, "template": "postgres", "node": "nod_aaaaaaaaaaaaaaaaaaaa",
 		"destination": "otd_aaaaaaaaaaaaaaaaaaaa", "trace": "0123456789abcdef0123456789abcdef",
-		"sandbox": sbxA.ID, "snapshot": snapA.ID, "port": "3000", "source": w.svc, "target": w.svc2,
+		"sandbox": sbxA.ID, "snapshot": snapA.ID, "port": "3000", "source": w.svc, "target": w.svc2, "redirect": "red_aaaaaaaaaaaaaaaaaaaa",
 	}
 	// One body that would be valid for any write if the ids were B's, so a 404 can only come
 	// from the id lookup, never from validation.
@@ -764,6 +764,7 @@ func TestCrossOrgAccess(t *testing.T) {
 		"items": []map[string]any{{"key": "K", "value": "v", "service_id": w.svc}}, "from_environment": w.prod, "keys": []string{"K"},
 		"source": map[string]any{"type": "image", "image": "nginx"},
 		"cmd": "echo hi", "path": "/home/user/x.txt", "content": "x", "idle_timeout_seconds": 600, "container_port": 3000,
+		"source_path": "/old-cross", "target_url": "/new-cross", "status_code": 301,
 	}
 
 	routes := routeTable(t, h.s)

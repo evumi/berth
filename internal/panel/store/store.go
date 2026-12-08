@@ -134,6 +134,8 @@ type SystemStore interface {
 	PutMetrics(ctx context.Context, points []MetricPoint) error
 	// PruneMetrics also prunes node metrics.
 	PruneMetrics(ctx context.Context, before time.Time) error
+	// PruneEdgeTraffic deletes hourly edge traffic rollups older than before (30-day retention).
+	PruneEdgeTraffic(ctx context.Context, before time.Time) error
 	// Per-node memory by owner, 1-minute points, pruned with PruneMetrics. A point for the same
 	// node and minute replaces the stored one; one for a node that no longer exists is dropped.
 	// DeleteNode drops the node's points.
@@ -592,6 +594,13 @@ type OrgStore interface {
 	Metrics(ctx context.Context, instanceIDs []string, since time.Time) ([]MetricPoint, error)
 	PutHTTPMetrics(ctx context.Context, points []HTTPMetric) error
 	HTTPMetrics(ctx context.Context, serviceID, environmentID string, since time.Time, resolution time.Duration) ([]HTTPMetric, error)
+
+	// Built-in privacy-preserving edge traffic analytics and service-level edge redirects.
+	MergeEdgeTraffic(ctx context.Context, buckets []core.EdgeTrafficBucket) error
+	EdgeTraffic(ctx context.Context, serviceID, environmentID string, from, to time.Time) ([]core.EdgeTrafficBucket, error)
+	EdgeRedirects(ctx context.Context, serviceID string) ([]core.EdgeRedirect, error)
+	UpsertEdgeRedirect(ctx context.Context, r *core.EdgeRedirect) error
+	DeleteEdgeRedirect(ctx context.Context, serviceID, id string) error
 
 	Audit(ctx context.Context, e *core.AuditEntry) error
 	// AuditLog lists newest first (ties on At in reverse insertion order), strictly after the

@@ -1243,7 +1243,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	drainer := sandboxDrainer{inner: orch, sandboxes: sandboxMgr}
 	apiHandler := api.New(api.Deps{
 		Mail:  data.mail,
-		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, IngressUpgrade: ingressMgr,
+		Store: db, Secrets: box, DatabaseAgent: srv.Registry(), EdgeLogs: edgeLogMgr, EdgeTraffic: srv.Registry(), IngressUpgrade: ingressMgr,
 		Capacity: resources, DefaultQuotas: core.Org{MaxPreviews: c.gh.maxPreviews},
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Scaler: orch, Pauser: orch, Promoter: orch, Releases: data.notify,
@@ -1415,6 +1415,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go otelMgr.Run(ctx)
 	go cliAuth.Run(ctx) // panel-core: purges expired CLI tokens
 	go pruneMetrics(ctx, db, log)
+	go runEdgeSaltMidnightRefresh(ctx, router, log)
 	// ---- service analytics (owner: api/analytics) ----
 	go runAnalytics(ctx, analyticsSvc, router, db, log.With("component", "analytics"))
 	// ---- end service analytics ----
@@ -1532,6 +1533,33 @@ func pruneMetrics(ctx context.Context, db *sqlite.DB, log *slog.Logger) {
 			if err := db.System().PruneMetrics(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
 				log.Warn("prune metrics", "err", err)
 			}
+			if err := db.System().PruneEdgeTraffic(ctx, time.Now().Add(-core.EdgeTrafficRetention)); err != nil {
+				log.Warn("prune edge traffic", "err", err)
+			}
+		}
+	}
+}
+
+// runEdgeSaltMidnightRefresh refreshes ingress edge config shortly after each UTC midnight
+// so every ingress node always holds both the current and next UTC days' visitor salts.
+func runEdgeSaltMidnightRefresh(ctx context.Context, router core.RouteRefresher, log *slog.Logger) {
+	if router == nil {
+		return
+	}
+	for {
+		now := time.Now().UTC()
+		next := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 15, 0, time.UTC)
+		timer := time.NewTimer(time.Until(next))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if err := router.RefreshRoutes(rctx); err != nil {
+				log.Warn("refresh edge routes for UTC day salt rollover", "err", err)
+			}
+			cancel()
 		}
 	}
 }

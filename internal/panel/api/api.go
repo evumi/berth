@@ -53,6 +53,7 @@ type Deps struct {
 	DatabaseAgent  DatabaseAgent
 	IngressUpgrade IngressUpgrade
 	EdgeLogs       EdgeLogSource
+	EdgeTraffic    PendingEdgeTrafficSource
 	Store          store.Store
 	Secrets        Secrets
 	Deploys        core.DeployNotifier
@@ -823,6 +824,10 @@ func (s *server) routes() http.Handler {
 				r.Get("/services/{service}/logs/context", s.logContext)
 				r.Get("/services/{service}/metrics", s.serviceMetrics)
 				r.Get("/services/{service}/http-metrics", s.serviceHTTPMetrics)
+				r.Get("/services/{service}/edge-traffic", s.serviceEdgeTraffic)
+				r.Get("/services/{service}/redirects", s.listServiceRedirects)
+				r.With(arch).Post("/services/{service}/redirects", s.upsertServiceRedirect)
+				r.With(arch).Delete("/services/{service}/redirects/{redirect}", s.deleteServiceRedirect)
 				r.Get("/services/{service}/geo", s.getServiceGeo)
 				r.With(arch).Put("/services/{service}/geo", s.putServiceGeo)
 				r.Get("/services/{service}/cache", s.getServiceCache)

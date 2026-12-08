@@ -155,6 +155,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	w, finishTraffic := s.startEdgeTraffic(w, r, e, host)
+	defer finishTraffic()
 	w, finishTrace := s.startEdgeTrace(w, r, e, host, rid, berthID)
 	defer finishTrace()
 	var releaseWAF func()
@@ -164,6 +166,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.scriptRequest(w, r, e) {
+		return
+	}
+	if s.serveRedirect(w, r, e) {
 		return
 	}
 	if e.cfg.GetServiceId() != "" && e.cfg.GetEnvId() != "" {
