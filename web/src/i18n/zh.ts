@@ -100,7 +100,6 @@ export const zh = {
     days: (n: number) => `${n} 天`,
     seconds: (n: number) => `${n} 秒`,
     comingSoon: '即将推出',
-    language: 'English',
     languageLabel: '切换语言',
     theme: '主题',
     themeLight: '浅色',

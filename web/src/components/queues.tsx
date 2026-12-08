@@ -52,7 +52,7 @@ import {
 import { cloudflareSnippets } from '@/lib/api-tokens'
 import { isRegional } from '@/lib/valkey-cells'
 import { cn, fmtBytes } from '@/lib/utils'
-import { errorText, fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
+import { errorText, fmtDateTime, localeFor, pickLang, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { toastError } from './shell'
 import { CopyButton, Dot, ErrorState, Mono, Segmented } from './common'
@@ -386,8 +386,13 @@ export function QueueDialog({ ctx, queue, onClose, onCreated }: { ctx: QueueCtx;
           }}
         >
           <fieldset className="flex flex-col gap-2">
-            <legend className="text-base font-medium text-title">{bindingLang === 'zh' ? '绑定服务' : 'Bound services'}</legend>
-            <p className="font-desc text-xs text-description">{bindingLang === 'zh' ? '向所选服务注入队列连接信息。Push 仅投递给下方消费服务；Pull 由多个服务竞争消费，不广播。' : 'Inject queue connection information into these services. Push uses one consumer below; pull consumers compete for messages, without broadcasting.'}</p>
+            <legend className="text-base font-medium text-title">{pickLang(bindingLang, { zh: '绑定服务', en: 'Bound services', ja: 'バインドされたサービス', es: 'Servicios vinculados' })}</legend>
+            <p className="font-desc text-xs text-description">{pickLang(bindingLang, {
+              zh: '向所选服务注入队列连接信息。Push 仅投递给下方消费服务；Pull 由多个服务竞争消费，不广播。',
+              en: 'Inject queue connection information into these services. Push uses one consumer below; pull consumers compete for messages, without broadcasting.',
+              ja: '選択したサービスにキューの接続情報を注入します。Push は下の 1 つのコンシューマーにのみ配信し、Pull は複数サービス間で競合消費されブロードキャストされません。',
+              es: 'Inyecta la información de conexión de la cola en estos servicios. Push entrega solo al consumidor indicado abajo; los consumidores Pull compiten por los mensajes sin difusión.',
+            })}</p>
             {(bindable.data?.items ?? []).filter((s) => s.source.type !== 'database').length > 0 && (
               <div className="grid gap-1 rounded-lg bg-fill-weak p-2 sm:grid-cols-2">
                 {(bindable.data?.items ?? []).filter((s) => s.source.type !== 'database').map((s) => (
@@ -652,7 +657,7 @@ export function seriesRows(points: QueuePoint[], names: { published: string; del
 }
 
 function timeFmt(lang: Lang) {
-  const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), { hour: '2-digit', minute: '2-digit', hour12: false })
   return (v: number) => f.format(v)
 }
 

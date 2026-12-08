@@ -7,7 +7,7 @@ import { q, qk } from '@/lib/queries'
 import type { NodeStorage, OrphanVolume, ServiceStorage, StorageCategory, StorageCleanupRequest, StorageCleanupResult, StorageCleanupView, StorageKind, SystemStorage as Storage } from '@/lib/types'
 import { cn, fmtBytes } from '@/lib/utils'
 import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
-import { systemStorageEn, systemStorageZh } from '@/i18n/system-storage'
+import { systemStorageText } from '@/i18n/system-storage'
 import { ErrorState } from './common'
 import { SEC_BODY, SEC_HEAD } from './project-settings'
 import { SettingsSkeleton } from './settings-skeleton'
@@ -39,7 +39,7 @@ const GROUP_COLOR: Record<Group, string | undefined> = {
 const KIND_ORDER: StorageKind[] = ['images_in_use', 'images_unused', 'images_dangling', 'build_cache', 'temp', 'volumes_service', 'volumes_orphaned', 'volumes_platform', 'containers', 'container_logs', 'other']
 
 function useSystemStorageText() {
-  return useLang() === 'zh' ? systemStorageZh : systemStorageEn
+  return systemStorageText(useLang())
 }
 
 type Scope = { kind: 'all' } | { kind: 'node'; nodeId: string; name: string } | { kind: 'service'; row: ServiceStorage; name: string }

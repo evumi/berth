@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Dialog as D } from 'radix-ui'
 import { Maximize2, X } from 'lucide-react'
-import { useLang } from '@/i18n'
+import { pickLang, useLang, useT } from '@/i18n'
 
 /**
  * Vector architecture diagrams rendered in the Berth documentation portal for fenced
@@ -15,6 +15,13 @@ export function DocDiagram({ kind }: { kind: string }) {
   return null
 }
 
+const diagramFrameCopy = {
+  zh: { expandAria: '放大查看架构图', expandTitle: '全屏查看大图', expand: '查看大图' },
+  en: { expandAria: 'Expand architecture diagram', expandTitle: 'Expand diagram', expand: 'Expand' },
+  ja: { expandAria: 'アーキテクチャ図を拡大表示', expandTitle: '図を全画面で表示', expand: '拡大表示' },
+  es: { expandAria: 'Ampliar diagrama de arquitectura', expandTitle: 'Ampliar diagrama', expand: 'Ampliar' },
+}
+
 function DiagramFrame({
   testId,
   title,
@@ -26,7 +33,8 @@ function DiagramFrame({
   className?: string
   children: React.ReactNode
 }) {
-  const zh = useLang() === 'zh'
+  const t = useT()
+  const frameCopy = pickLang(useLang(), diagramFrameCopy)
   const [expanded, setExpanded] = React.useState(false)
 
   return (
@@ -38,12 +46,12 @@ function DiagramFrame({
         <button
           type="button"
           onClick={() => setExpanded(true)}
-          aria-label={zh ? '放大查看架构图' : 'Expand architecture diagram'}
-          title={zh ? '全屏查看大图' : 'Expand diagram'}
+          aria-label={frameCopy.expandAria}
+          title={frameCopy.expandTitle}
           className="absolute right-2.5 top-2.5 z-10 inline-flex items-center gap-1 rounded-md border border-border-light bg-surface/90 px-2 py-1 text-[11px] font-medium text-subtitle shadow-xs backdrop-blur-xs transition-opacity hover:border-border hover:text-title focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
         >
           <Maximize2 className="size-3" />
-          <span>{zh ? '查看大图' : 'Expand'}</span>
+          <span>{frameCopy.expand}</span>
         </button>
         {children}
       </figure>
@@ -60,7 +68,7 @@ function DiagramFrame({
               <button
                 type="button"
                 onClick={() => setExpanded(false)}
-                aria-label={zh ? '关闭' : 'Close'}
+                aria-label={t.common.close}
                 className="inline-flex size-7 items-center justify-center rounded-md text-subtitle hover:bg-fill hover:text-title"
               >
                 <X className="size-4" />

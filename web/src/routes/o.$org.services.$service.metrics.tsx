@@ -11,7 +11,7 @@ import { timeTooltip } from '@/lib/chart-tooltip'
 import { httpMetricSeries } from '@/lib/metrics'
 import type { InstanceMetrics, ReplicaPoint, ScaleEvent } from '@/lib/types'
 import { cn, fmtBytes, fmtCpu, fmtMem, shortId } from '@/lib/utils'
-import { fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
+import { fmtDateTime, localeFor, relTime, useLang, useT, type Lang } from '@/i18n'
 import { Badge } from '@/components/ui/badge'
 import { useServiceEnv } from '@/components/service-ctx'
 import { ServiceUptimeCard } from '@/components/uptime'
@@ -207,10 +207,10 @@ function HTTPMetricsSection({ org, service, environment, since }: { org: string;
     }
   }
   const codes = [...statuses].filter(([, count]) => count > 0).sort(([a], [b]) => Number(a) - Number(b))
-  const fmt = new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en', { maximumFractionDigits: 2 })
+  const fmt = new Intl.NumberFormat(localeFor(lang), { maximumFractionDigits: 2 })
   const percent = (v: number) => total ? `${fmt.format(v / total * 100)}%` : '0%'
   const { rows, gaps } = httpMetricSeries(points, data?.resolution_seconds ?? 60)
-  const gapTime = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', {
+  const gapTime = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   })
   return <section className="flex flex-col gap-3 border-b border-border-light pb-6" aria-label={t.metrics.http}>
@@ -401,7 +401,7 @@ function ReplicaOverlayCard({
 
 function timeFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600e3
-  const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
+  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
   return (v: number) => f.format(v)
 }
 

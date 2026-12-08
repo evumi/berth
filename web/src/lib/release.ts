@@ -1,5 +1,6 @@
 // Pure helpers of release controls (freeze windows, policies) and of the deployment kinds they
 // add (scale bookkeeping, "waiting for approval").
+import { localeFor, pickLang, type Lang } from '@/i18n'
 import { ApiError } from './api'
 import type { Deployment, DeployStatus, FreezeWindow, ReleasePolicy, ReleasePolicyBody, ReleaseRole } from './types'
 
@@ -73,8 +74,8 @@ const DAY_MS = 86_400_000
 const SUNDAY = Date.UTC(2023, 0, 1) // a Sunday: day d is this + d days
 
 /** Localized weekday name of day 0 = Sunday .. 6. */
-export function weekdayName(lang: 'zh' | 'en', day: number): string {
-  return new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en', { weekday: 'long', timeZone: 'UTC' }).format(SUNDAY + (((day % 7) + 7) % 7) * DAY_MS)
+export function weekdayName(lang: Lang, day: number): string {
+  return new Intl.DateTimeFormat(localeFor(lang), { weekday: 'long', timeZone: 'UTC' }).format(SUNDAY + (((day % 7) + 7) % 7) * DAY_MS)
 }
 
 export const browserZone = (): string => {
@@ -210,10 +211,10 @@ export function fromLocalInput(v: string): string {
 }
 
 /** One line for a window, e.g. "Friday 18:00 to Monday 09:00 (Asia/Shanghai)". */
-export function freezeSummary(w: FreezeWindow, lang: 'zh' | 'en'): string {
-  const sep = lang === 'zh' ? ' 至 ' : ' to '
+export function freezeSummary(w: FreezeWindow, lang: Lang): string {
+  const sep = pickLang(lang, { zh: ' 至 ', en: ' to ', ja: ' 〜 ', es: ' a ' })
   if (w.kind === 'once') {
-    const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en', { dateStyle: 'medium', timeStyle: 'short' })
+    const f = new Intl.DateTimeFormat(localeFor(lang), { dateStyle: 'medium', timeStyle: 'short' })
     const a = Date.parse(w.start ?? '')
     const b = Date.parse(w.end ?? '')
     if (Number.isNaN(a) || Number.isNaN(b)) return w.name

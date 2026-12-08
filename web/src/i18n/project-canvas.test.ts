@@ -13,7 +13,10 @@ function collectKeys(obj: unknown, prefix = ''): string[] {
 }
 
 describe('projectCanvasMessages parity', () => {
-  it('keeps en and zh keys identical', () => {
-    expect(collectKeys(projectCanvasMessages.zh)).toEqual(collectKeys(projectCanvasMessages.en))
+  it('keeps en, zh, ja, and es keys identical', () => {
+    const base = collectKeys(projectCanvasMessages.zh)
+    expect(collectKeys(projectCanvasMessages.en)).toEqual(base)
+    expect(collectKeys(projectCanvasMessages.ja)).toEqual(base)
+    expect(collectKeys(projectCanvasMessages.es)).toEqual(base)
   })
 })

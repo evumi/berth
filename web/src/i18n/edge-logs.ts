@@ -1,4 +1,4 @@
-import { useLang } from '.'
+import { pickLang, useLang } from '.'
 
 const zh = {
   title: 'Edge 日志',
@@ -47,4 +47,53 @@ const en: typeof zh = {
   live: 'Auto-refreshing',
   failed: 'Could not read logs. Retrying.',
 }
-export const useEdgeLogText = () => (useLang() === 'zh' ? zh : en)
+const ja: typeof zh = {
+  title: 'Edge ログ',
+  hint: '実行イベントはプラットフォームに自動保存され、このウィンドウを閉じても収集が続きます。履歴を閲覧できますが、リクエストごとのアクセスログや生のエラー詳細は含まれません。',
+  retention: (days: number, mb: number) =>
+    `プラットフォーム保持設定: ${days} 日間、ノードあたり ${mb} MB、1 ページ 200 件。`,
+  older: '過去のログ',
+  latest: '最新に戻る',
+  history: '履歴',
+  pause: '一時停止',
+  resume: '再開',
+  copy: 'ログをコピー',
+  copied: 'ログをコピーしました',
+  copyFailed: 'コピーに失敗しました。クリップボードの権限を確認してください。',
+  level: 'ログレベル',
+  all: 'すべてのレベル',
+  loading: 'ログを読み込み中…',
+  empty: '条件に一致する実行イベントはありません',
+  offline: 'ノードはオフラインです。プラットフォームに保存済みの履歴を引き続き閲覧できます。',
+  unsupported:
+    '新しいイベントを収集するにはノードの Agent をアップグレードしてください。保存済みの履歴は引き続き閲覧できます。',
+  paused: '一時停止中',
+  live: '自動更新中',
+  failed: 'ログを読み込めませんでした。再試行しています。',
+}
+const es: typeof zh = {
+  title: 'Registros de Edge',
+  hint: 'Los eventos de ejecución se guardan en la plataforma aunque cierres esta ventana. Puedes consultar el historial; no incluye registros de acceso por solicitud ni detalles de errores sin procesar.',
+  retention: (days: number, mb: number) =>
+    `Retención de la plataforma: ${days} ${days === 1 ? 'día' : 'días'}, ${mb} MB por nodo; 200 entradas por página.`,
+  older: 'Registros anteriores',
+  latest: 'Volver a los más recientes',
+  history: 'Historial',
+  pause: 'Pausar',
+  resume: 'Reanudar',
+  copy: 'Copiar registros',
+  copied: 'Registros copiados',
+  copyFailed: 'No se pudo copiar. Revisa los permisos del portapapeles.',
+  level: 'Nivel de registro',
+  all: 'Todos los niveles',
+  loading: 'Leyendo registros…',
+  empty: 'No hay eventos de ejecución coincidentes',
+  offline: 'Nodo desconectado. El historial guardado en la plataforma sigue disponible.',
+  unsupported:
+    'Actualiza el Agent del nodo para recopilar nuevos eventos. El historial guardado sigue disponible.',
+  paused: 'En pausa',
+  live: 'Actualización automática',
+  failed: 'No se pudieron leer los registros. Reintentando.',
+}
+export const edgeLogText = { zh, en, ja, es }
+export const useEdgeLogText = () => pickLang(useLang(), edgeLogText)

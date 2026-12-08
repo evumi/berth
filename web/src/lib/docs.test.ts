@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DocsDataError, commandMatches, fetchDocsJson, fetchDocsMarkdown, docsTarget, filterGroups, flatCommands, isSearchShortcut, llmsPrompt, neighbors, parseDocsHref, shortName, twinPath, withHost, type CommandEntry, type CommandGroup } from './docs'
+import { DocsDataError, commandMatches, docsDataLang, docsQueries, fetchDocsJson, fetchDocsMarkdown, docsTarget, filterGroups, flatCommands, isSearchShortcut, llmsPrompt, neighbors, parseDocsHref, shortName, twinPath, withHost, type CommandEntry, type CommandGroup } from './docs'
 
 const cmd = (name: string, use = '', aliases: string[] = []): CommandEntry => ({
   name, slug: name.replace(/ /g, '-'), use, aliases, method: 'GET', path: '/api/v1/x', scope: 'read', readOnly: true, destructive: false, highRisk: false, mcpTool: 'berth_read',
@@ -43,9 +43,15 @@ describe('docsTarget', () => {
 })
 
 describe('paths', () => {
-  it('puts Chinese twins under /docs/zh', () => {
+  it('puts Chinese twins under /docs/zh and maps ja/es to English twins and data bundles', () => {
     expect(twinPath('cli/install', 'en')).toBe('/docs/cli/install.md')
     expect(twinPath('commands', 'zh')).toBe('/docs/zh/commands.md')
+    expect(twinPath('cli/install', 'ja')).toBe('/docs/cli/install.md')
+    expect(twinPath('cli/install', 'es')).toBe('/docs/cli/install.md')
+    expect(docsDataLang('zh')).toBe('zh')
+    expect(docsDataLang('en')).toBe('en')
+    expect(docsDataLang('ja')).toBe('en')
+    expect(docsDataLang('es')).toBe('en')
   })
   it('parses site-relative docs links', () => {
     expect(parseDocsHref('/docs/commands/deployment-watch')).toEqual({ path: 'commands/deployment-watch', hash: '' })
@@ -117,5 +123,27 @@ describe('docs data errors', () => {
     await expect(fetchDocsJson('/docs/commands.json')).rejects.not.toBeInstanceOf(DocsDataError)
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch') }))
     await expect(fetchDocsJson('/docs/commands.json')).rejects.toBeInstanceOf(TypeError)
+  })
+
+  it('routes ja and es docs data queries to the en bundle instead of 404ing', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const zhGuides = docsQueries.guides('zh')
+    const jaGuides = docsQueries.guides('ja')
+    const esGuides = docsQueries.guides('es')
+    expect(zhGuides.queryKey).toEqual(['docs', 'guides', 'zh'])
+    expect(jaGuides.queryKey).toEqual(['docs', 'guides', 'en'])
+    expect(esGuides.queryKey).toEqual(['docs', 'guides', 'en'])
+
+    const jaCmd = docsQueries.command('ja', 'deploy')
+    const esCmd = docsQueries.command('es', 'deploy')
+    expect(jaCmd.queryKey).toEqual(['docs', 'command', 'en', 'deploy'])
+    expect(esCmd.queryKey).toEqual(['docs', 'command', 'en', 'deploy'])
+
+    await (jaGuides.queryFn as () => Promise<unknown>)()
+    await (esCmd.queryFn as () => Promise<unknown>)()
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/docs/data/en/guides.json', expect.any(Object))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/docs/data/en/commands/deploy.json', expect.any(Object))
   })
 })

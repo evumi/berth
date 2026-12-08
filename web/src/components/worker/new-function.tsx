@@ -5,7 +5,7 @@ import { ArrowRight, Braces } from 'lucide-react'
 import { q, qk } from '@/lib/queries'
 import { workerApi, workerKeys } from '@/lib/worker'
 import type { Template } from '@/lib/types'
-import { errorText, useLang, useT } from '@/i18n'
+import { errorText, pickLangWithFallback, useLang, useT } from '@/i18n'
 import { TemplateIcon, TemplateInstallDialog } from '@/components/template-install'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
@@ -99,7 +99,7 @@ export function NewFunctionDialog({ org, project, open, onOpenChange }: { org: s
                 onClick={() => setChoice(tpl.id)}
                 icon={<TemplateIcon tpl={tpl} className="size-8 border-0 bg-transparent shadow-none" />}
                 title={tpl.name}
-                hint={tpl.description[lang] || tpl.description.en}
+                hint={pickLangWithFallback(lang, tpl.description) || tpl.description.en}
               />
             ))}
           </div>

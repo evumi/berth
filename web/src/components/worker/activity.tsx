@@ -8,7 +8,7 @@ import type { Deployment, LogLine } from '@/lib/types'
 import { statusKey } from '@/lib/release'
 import { workerApi, workerKeys, type WorkerVersion } from '@/lib/worker'
 import { cn } from '@/lib/utils'
-import { errorText, fmtDateTime, useLang, useT } from '@/i18n'
+import { errorText, fmtDateTime, pickLang, useLang, useT } from '@/i18n'
 import { DeployStatusBadge } from '../common'
 import { Button } from '../ui/button'
 import { useWorkerText } from './text'
@@ -46,7 +46,12 @@ export function WorkerActivity({ git = false, org, project, service, environment
       </div>)}
     </div>}
     {tab === 'versions' && <div className="min-h-0 flex-1 overflow-auto">
-      <p className="px-3 py-2 text-xs text-helper">{lang === 'zh' ? '保留最近 5 次源码历史；运行中和构建中的版本会保留至不再使用。' : 'Keeps the latest 5 source versions. Versions in use by running deployments or builds remain until released.'}</p>
+      <p className="px-3 py-2 text-xs text-helper">{pickLang(lang, {
+        zh: '保留最近 5 次源码历史；运行中和构建中的版本会保留至不再使用。',
+        en: 'Keeps the latest 5 source versions. Versions in use by running deployments or builds remain until released.',
+        ja: '直近 5 件のソース履歴を保持します。実行中のデプロイやビルドで使用されているバージョンは解放されるまで保持されます。',
+        es: 'Conserva las últimas 5 versiones del código fuente. Las versiones en uso por despliegues en ejecución o compilaciones se conservan hasta liberarse.',
+      })}</p>
       {loadVersion.error && <p role="alert" className="px-3 py-2 text-xs text-danger-fg">{errorText(t, loadVersion.error)}</p>}
       {versions.isPending ? <p className="p-4 text-xs text-helper">{w.versions}…</p> : versions.isError ? <div role="alert" className="p-3 text-xs text-danger-fg">{errorText(t, versions.error)} <Button className="rounded-[6px] text-xs" variant="ghost" size="sm" onClick={() => versions.refetch()}>{w.retry}</Button></div> : !versions.data?.items?.length ? <p className="p-4 text-xs text-helper">{w.noVersions}</p> : versions.data.items.map((version) => <div key={version.revision} data-worker-revision={version.revision} className="flex items-center gap-3 border-b border-border-light px-3 py-2 text-xs"><span className="font-mono text-subtitle">{version.revision.slice(0, 10)}</span><span className="min-w-0 flex-1 truncate font-mono text-helper">{fmtDateTime(lang, version.created_at)}</span><Button className="rounded-[6px] text-xs" size="sm" variant="ghost" disabled={!canWrite || loadVersion.isPending} loading={loadVersion.isPending && loadVersion.variables === version.revision} onClick={() => loadVersion.mutate(version.revision)}>{w.restore}</Button></div>)}
     </div>}

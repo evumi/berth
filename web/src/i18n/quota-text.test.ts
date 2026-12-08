@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { en } from './en'
+import { es } from './es'
+import { ja } from './ja'
 import { zh } from './zh'
 import { quotaText, quotaWarningText } from './index'
 
@@ -19,7 +21,7 @@ const legacy = {
 }
 
 describe('quotaText', () => {
-  for (const [name, t] of [['en', en], ['zh', zh]] as const) {
+  for (const [name, t] of [['en', en], ['zh', zh], ['ja', ja], ['es', es]] as const) {
     it(`${name}: current and legacy server messages`, () => {
       for (const msgs of [current, legacy]) {
         expect(quotaText(t, msgs.memory)).toBe(t.quota.errors.memory(3840, 3686))
@@ -30,8 +32,22 @@ describe('quotaText', () => {
       expect(quotaText(t, current.noCapacity)).toBe(t.quota.errors.noCapacity)
     })
     it(`${name}: configured limits are not called memory in use`, () => {
-      expect(t.quota.errors.memory(1, 2)).not.toMatch(/would use|要用/)
-      expect(t.resources.available).not.toBe(name === 'en' ? 'Available headroom (estimate)' : '可用余量（估算）')
+      const mem = t.quota.errors.memory(1, 2)
+      expect(mem).not.toMatch(/would use|要用/)
+      const expectedConfigTerm: Record<typeof name, RegExp> = {
+        en: /memory limits.*configuration, not memory in use/i,
+        zh: /内存上限/,
+        ja: /メモリ上限/,
+        es: /límites de memoria configurados/i,
+      }
+      const expectedAvailable: Record<typeof name, RegExp> = {
+        en: /from configuration, not measured/i,
+        zh: /不是实测空闲/,
+        ja: /設定値ベース/,
+        es: /según configuración/i,
+      }
+      expect(mem).toMatch(expectedConfigTerm[name])
+      expect(t.resources.available).toMatch(expectedAvailable[name])
     })
   }
 })
@@ -45,8 +61,8 @@ describe('quotaWarningText', () => {
   const deploy =
     "deploying web: the org's configured memory limits total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware"
 
-  it('says the numbers and measured free memory in both languages', () => {
-    for (const t of [zh, en]) {
+  it('says the numbers and measured free memory in all languages', () => {
+    for (const t of [zh, en, ja, es]) {
       const s = quotaWarningText(t, save)!
       expect(s).toContain('3840')
       expect(s).toContain('3523')

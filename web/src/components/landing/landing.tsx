@@ -3,7 +3,7 @@ import { Link } from '@tanstack/react-router'
 import { Lockup, Logo } from '@/components/common'
 import { LangToggle, ThemeToggle } from '@/components/shell'
 import { buttonVariants } from '@/components/ui/button'
-import { setLang, useLang } from '@/i18n'
+import { LANG_META, SUPPORTED_LANGS, setLang, useLang } from '@/i18n'
 import { useLandingText } from '@/i18n/landing'
 import { cn } from '@/lib/utils'
 import './landing.css'
@@ -81,8 +81,8 @@ export default function Landing() {
             <a href="https://github.com/evumi/berth/issues" target="_blank" rel="noreferrer" className="inline-flex min-h-11 items-center rounded-xs text-subtitle hover:text-title">
               {t.footIssues}
             </a>
-            <span role="group" aria-label={t.langLabel} className="inline-flex items-center gap-4">
-              {(['zh', 'en'] as const).map((l) => (
+            <span role="group" aria-label={t.langLabel} className="inline-flex flex-wrap items-center gap-4">
+              {SUPPORTED_LANGS.map((l) => (
                 <button
                   key={l}
                   type="button"
@@ -90,7 +90,7 @@ export default function Landing() {
                   onClick={() => setLang(l)}
                   className={cn('min-h-11 rounded-xs px-1', lang === l ? 'font-medium text-title' : 'text-subtitle hover:text-title')}
                 >
-                  {l === 'zh' ? t.langZh : t.langEn}
+                  {LANG_META[l].label}
                 </button>
               ))}
             </span>

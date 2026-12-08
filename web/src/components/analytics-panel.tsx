@@ -20,7 +20,7 @@ import {
 } from '@/lib/analytics-client'
 import type { TimeRow } from '@/lib/chart-tooltip'
 import { cn, safeHttpUrl } from '@/lib/utils'
-import { useLang, useT, type Lang } from '@/i18n'
+import { localeFor, useLang, useT, type Lang } from '@/i18n'
 import { ErrorState, Segmented } from '@/components/common'
 import { AnalyticsSkeleton } from '@/components/loading-skeleton'
 import {
@@ -109,7 +109,7 @@ const monotoneXCurve: ChartCurve = {
 
 function formatCount(n: number | undefined, lang: Lang): string {
   if (n === undefined || !Number.isFinite(n)) return '—'
-  return new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en-US').format(Math.round(n))
+  return new Intl.NumberFormat(localeFor(lang)).format(Math.round(n))
 }
 
 function formatCompact(n: number): string {
@@ -141,7 +141,7 @@ function formatDuration(seconds: number | undefined): string {
 function timeAxisFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600_000
   const fmt = new Intl.DateTimeFormat(
-    lang === 'zh' ? 'zh-CN' : 'en-GB',
+    lang === 'en' ? 'en-GB' : localeFor(lang),
     day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false },
   )
   return (v: number) => fmt.format(v)
@@ -177,7 +177,7 @@ function cleanTimeTicks(minT: number, maxT: number, maxTicks = 6): number[] | un
 
 function formatRangeSummary(lang: Lang, start: number, end: number): string {
   const spanMs = Math.max(0, end - start)
-  const locale = lang === 'zh' ? 'zh-CN' : 'en-US'
+  const locale = localeFor(lang)
   if (spanMs <= 36 * 3600_000) {
     const fmt = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
     return `${fmt.format(start)} – ${fmt.format(end)}`
@@ -190,7 +190,7 @@ function formatRangeSummary(lang: Lang, start: number, end: number): string {
 function analyticsTooltip(lang: Lang, spanMs: number, metricLabel: string) {
   const day = spanMs > 36 * 3600_000
   const fmt = new Intl.DateTimeFormat(
-    lang === 'zh' ? 'zh-CN' : 'en-US',
+    localeFor(lang),
     day
       ? { month: 'short', day: 'numeric' }
       : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false },

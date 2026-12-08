@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import type { Environment } from '@/lib/types'
-import { useLang } from '@/i18n'
+import { pickLang, useLang } from '@/i18n'
 import { Segmented } from '@/components/common'
 import { PreviewDataReset, type PreviewResetScope } from './preview-data-reset'
 
@@ -20,7 +20,12 @@ export function CapabilityEnvTabs({ reset, actions, ...props }: { envs: Environm
 
 export function EnvironmentScopeTabs({ current, onSelect, envs }: { envs: Environment[]; current?: string; onSelect: (id: string) => void }) {
   const lang = useLang()
-  const labels = lang === 'zh' ? ['生产环境', '预览环境'] : ['Production', 'Preview']
-  return <Segmented size="sm" aria-label={lang === 'zh' ? '能力资源环境' : 'Capability resource scope'} value={current ?? envs[0]?.id ?? ''} onChange={onSelect}
-    options={envs.map(env => ({ value: env.id, label: labels[env.kind === 'production' ? 0 : 1] }))} />
+  const copy = pickLang(lang, {
+    zh: { labels: ['生产环境', '预览环境'] as const, aria: '能力资源环境' },
+    en: { labels: ['Production', 'Preview'] as const, aria: 'Capability resource scope' },
+    ja: { labels: ['本番環境', 'プレビュー環境'] as const, aria: '機能リソースの環境' },
+    es: { labels: ['Producción', 'Vista previa'] as const, aria: 'Entorno de recursos de capacidad' },
+  })
+  return <Segmented size="sm" aria-label={copy.aria} value={current ?? envs[0]?.id ?? ''} onChange={onSelect}
+    options={envs.map(env => ({ value: env.id, label: copy.labels[env.kind === 'production' ? 0 : 1] }))} />
 }

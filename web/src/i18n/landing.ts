@@ -1,4 +1,4 @@
-import { useLang } from '.'
+import { pickLang, useLang } from '.'
 
 // Text of the public landing page (components/landing). zh is the design's copy; en follows the
 // design system's voice. The machine-readable entry is always labelled literally `llms.txt`.
@@ -115,7 +115,7 @@ const zh = {
   tileLlms: 'llms.txt', tileLlmsSub: '每个页面的 Markdown',
   tileGithub: 'GitHub', tileGithubSub: '源码和发布',
   footGithub: 'GitHub', footIssues: '问题反馈',
-  footTag: 'Berth，自托管的轻量 PaaS', langZh: '中文', langEn: 'English', langLabel: '语言',
+  footTag: 'Berth，自托管的轻量 PaaS', langLabel: '语言',
 }
 
 const en: typeof zh = {
@@ -224,11 +224,229 @@ const en: typeof zh = {
   tileLlms: 'llms.txt', tileLlmsSub: 'Markdown for every page',
   tileGithub: 'GitHub', tileGithubSub: 'Source and releases',
   footGithub: 'GitHub', footIssues: 'Issues',
-  footTag: 'Berth, a lightweight self-hosted PaaS', langZh: '中文', langEn: 'English', langLabel: 'Language',
+  footTag: 'Berth, a lightweight self-hosted PaaS', langLabel: 'Language',
+}
+
+const ja: typeof zh = {
+  navLabel: 'メインナビゲーション', navCli: 'CLI', navMcp: 'MCP', navSandboxes: 'サンドボックス', navCommands: 'コマンド', navBenchmark: 'ベンチマーク', navDocs: 'ドキュメント', navConsole: 'コンソール', navInstall: 'CLI をインストール',
+  copy: 'コピー', copiedLive: 'コピーしました',
+
+  heroAria: 'デモ: 同じデプロイを開始する 3 つの方法',
+  h1: 'クリック操作は、CLI でも実行でき、エージェントにも任せられる。',
+  clauseWeb: 'クリック操作は、', clauseCli: 'CLI でも実行でき、', clauseMcp: 'エージェントにも任せられる。',
+  playWeb: 'クリック操作: コンソールからのデプロイを再生', playCli: 'CLI でも実行でき: CLI からのデプロイを再生', playMcp: 'エージェントにも任せられる: MCP 経由のエージェントによるデプロイを再生',
+  heroLabel: 'Berth CLI と MCP', heroLead: '単一の API、同じ権限、同じ監査ログ。',
+  readDocs: 'ドキュメントを読む', labelWeb: 'コンソール', labelCli: 'CLI', labelMcp: 'MCP · Claude Code',
+  running: '稼働中', deploy: 'デプロイ', deploying: 'デプロイ中',
+  mcpPrompt: '0123abc を本番環境にデプロイして。', toolCall: 'ツール呼び出し',
+  rowRequest: 'リクエスト', rowDeployment: 'デプロイ', rowInstances: 'インスタンス', rowAudit: '監査ログ',
+  permission: 'スコープ', role: 'ロール',
+  waitingRequest: '待機中', notStarted: '未開始', live: '公開済み',
+  segNames: ['ビルド', 'プッシュ', '起動', 'ヘルスチェック'],
+  instancesSwitched: (n: number) => `${n}/3 を 0123abc に切替済み`,
+  auditVia: { web: 'コンソール', cli: 'CLI', mcp: 'MCP · Claude Code' },
+  auditWhat: (dep: string) => `デプロイ ${dep} を作成`,
+
+  stepsTitle: 'インストールから公開まで 4 つのコマンド',
+  steps: [
+    { title: 'インストール', sub: 'Homebrew またはリリース配布のバイナリ' },
+    { title: 'ログイン', sub: 'ブラウザで承認、ターミナルにパスワード入力なし' },
+    { title: 'デプロイ', sub: '完了まで追跡、公開失敗時は非ゼロで終了' },
+    { title: 'エージェント接続', sub: '自分の認証情報を利用、読み取り専用も可能' },
+  ],
+  installing: 'ダウンロードしてインストール中', installProgress: 'インストール進捗',
+  installedLead: 'インストール完了。', installedTail: ' ですべてのコマンドを表示',
+  consentAria: 'ブラウザの認可確認ページ', consentTitle: 'Berth CLI がアクセスを要求しています', consentSub: 'デフォルトスコープ（高リスク権限なし）',
+  roleOwner: 'オーナー', roleMember: 'メンバー', allow: '許可', allowed: '許可済み',
+  loggedIn: 'ログイン完了。ターミナルでパスワードは入力していません',
+  buildLogs: ['0123abc をクローン中', 'イメージをビルド中', 'インスタンス起動、ヘルスチェック通過'],
+  liveExit: '公開済み、終了コード 0', sixTools: '6 つのツール。ログイン時の権限をそのまま使用します',
+
+  llmsLead: 'どのドキュメントページでも末尾に .md を付けると Markdown を取得できます。',
+  viewsAria: '表示形式を選択', viewPage: 'ページ',
+  docDesc: 'デプロイをキューに登録します。', docRoute: 'ルート', docScope: '必要スコープ', docTool: 'MCP ツール',
+  mdFallback: [
+    '# berth deployment create', '', 'デプロイをキューに登録します。', '',
+    '- ルート: `POST /api/v1/orgs/{org}/services/{service}/deployments`',
+    '- 必要スコープ: `deploy`', '- MCP ツール: `berth_deploy`', '', '## 使い方', '',
+    '```bash', 'berth deploy --service svc_web --env env_prod --ref 0123abc --wait', '```',
+  ],
+  indexFallback: (o: string) => [
+    '# Berth', '', '> 軽量のセルフホスト PaaS。CLI と MCP は呼び出し元のトークンで同じ /api/v1 にアクセスします。', '',
+    '## はじめに', `- [インストール](${o}/docs/cli/install.md)`, `- [最初のデプロイ](${o}/docs/cli/first-deploy.md)`, '',
+    '## MCP', `- [MCP を接続](${o}/docs/mcp/connect.md)`, '',
+    '## コマンドリファレンス', `- [deployment create](${o}/docs/commands/deployment-create.md)`, `- [コマンド一覧](${o}/docs/commands.md)`,
+  ],
+
+  mcpTitle: 'エージェントに、あなた以上の権限は渡さない', mcpLead: 'すべての呼び出しであなたのトークンを使い、同じ 3 つのチェックを通過します。',
+  readOnly: '読み取り専用モード',
+  colCall: 'エージェント呼び出し', gateRole: 'ロール', gateScopes: 'スコープ', gateOrg: '組織', scopesValue: 'デフォルト', colResult: '結果',
+  verdict: {
+    allowed: '許可', allowedAsk: '許可（クライアントが事前確認）', ownerOnly: '拒否: オーナーのみ', needAdmin: '拒否: platform:admin が必要',
+    notFound: '見つかりません', notOnMcp: 'MCP では提供なし', readOnly: '読み取り専用モードでは利用不可',
+  },
+  legendReach: 'API に到達', legendStop: 'このチェックで停止', legendNone: '送信しない',
+  clientsAria: 'クライアントを選択', terminal: 'ターミナル', mcpGuide: 'MCP ガイド',
+
+  sbxTitle: '隔離サンドボックス: gVisor 内で実行し、終了後に破棄',
+  sbxLead: '信頼できないコード、エージェント、一時プレビュー向けの短命コンテナ。既定で gVisor ユーザー空間カーネル、完全オフライン、出力マスク、アイドル時メモリ 0 MB。',
+  sbxModesAria: 'サンドボックス隔離モードを選択',
+  sbxModes: { isolated: '完全隔離', allowlist: '許可リスト', preview: 'プレビューポート' },
+  sbxSteps: ['gVisor 起動', '実行とマスク', '境界チェック', 'TTL 回収'],
+  sbxNodeLabel: 'ワーカーノード · Docker / Podman',
+  sbxIdleRam: 'アイドル 0 MB',
+  sbxChamberTitle: 'gVisor (runsc)',
+  sbxChamberMeta: 'UID 1000:1000 · CapDrop ALL · 読み取り専用 rootfs + tmpfs',
+  sbxEnvLine: 'API_KEY',
+  sbxRedactedBadge: 'マスク済み',
+  sbxTtlLabel: 'アイドル 5m 回収 · 24h 上限',
+  sbxBoundaryWall: 'NIC なし',
+  sbxBoundaryProxy: 'プロキシ',
+  sbxBoundaryEdge: 'Edge',
+  sbxBoundaryDst: '宛先',
+  sbxVerdict: {
+    noNic: '遮断: NIC なし',
+    proxyAllow: '200 許可',
+    proxyDeny: '403 プロキシ拒否',
+    fwDrop: 'iptables 破棄',
+    gateBlock: '401 / Gate 拒否',
+    tokenStrip: '200 · トークン除去',
+    portRevoked: '404 失効済み',
+  },
+  sbxSpecs: ['既定で gVisor 強制', 'Ghostty PTY 端末', 'CLI と MCP 共通', 'Docker / Podman L2 隔離'],
+  sbxGuide: 'サンドボックスガイド',
+
+  cmdTitle: (n: number) => `${n} コマンドを 1 セルずつ`, cmdTitleBare: '1 コマンドにつき 1 セル',
+  cmdSearchAria: 'コマンドを検索', countMatch: (n: number) => `${n} 件一致`, countAll: (n: number) => `全 ${n} 件`,
+  legendRead: '読み取り専用', legendWrite: '状態を変更', legendCurrent: '選択中',
+  kindRead: '読み取り専用', kindWrite: '状態を変更', scopeLabel: 'スコープ', mcpLabel: 'MCP', mcpNone: '提供なし',
+  cmdDocs: 'このコマンドのドキュメントを読む', noMatch: '一致するコマンドはありません。',
+  cmdEmpty: 'コマンド一覧はまだ生成されていません。下のコマンドを実行して生成してください。', cmdLoading: 'コマンドを読み込み中',
+
+  endWords: ['インストール、', 'ログイン、', 'デプロイ。'], osAria: 'OS を選択', copyCommand: 'コマンドをコピー',
+  nextLabel: '次に',
+  versionNote: 'vX.Y.Z を希望のリリースに置き換え、SHA256SUMS で検証してください',
+  versionNotePinned: (v: string) => `リリース ${v} — ダウンロード後に SHA256SUMS で検証してください`,
+  moreAria: 'その他', tileCli: 'CLI リファレンス', tileCliSub: (n: number) => `${n} コマンドのルートとスコープ`, tileCliSubBare: '各コマンドのルートとスコープ',
+  tileMcp: 'MCP ガイド', tileMcpSub: '5 種類のクライアント設定',
+  tileBench: 'ベンチマーク', tileBenchSub: '2 vCPU 実測で最大 6,484 QPS',
+  tileLlms: 'llms.txt', tileLlmsSub: '全ページの Markdown',
+  tileGithub: 'GitHub', tileGithubSub: 'ソースコードとリリース',
+  footGithub: 'GitHub', footIssues: 'イシュー',
+  footTag: 'Berth、軽量のセルフホスト PaaS', langLabel: '言語',
+}
+
+const es: typeof zh = {
+  navLabel: 'Navegación principal', navCli: 'CLI', navMcp: 'MCP', navSandboxes: 'Sandboxes', navCommands: 'Comandos', navBenchmark: 'Rendimiento', navDocs: 'Documentación', navConsole: 'Consola', navInstall: 'Instalar CLI',
+  copy: 'Copiar', copiedLive: 'Copiado',
+
+  heroAria: 'Demostración: tres formas de iniciar el mismo despliegue',
+  h1: 'Lo que haces con un clic, lo ejecuta la CLI y también un agente.',
+  clauseWeb: 'Lo que haces con un clic,', clauseCli: 'lo ejecuta la CLI,', clauseMcp: 'y también un agente.',
+  playWeb: 'Lo que haces con un clic: reproducir un despliegue desde la consola', playCli: 'Lo ejecuta la CLI: reproducir un despliegue desde la CLI', playMcp: 'Y también un agente: reproducir un despliegue de un agente mediante MCP',
+  heroLabel: 'Berth CLI y MCP', heroLead: 'Una sola API, los mismos permisos y el mismo registro de auditoría.',
+  readDocs: 'Leer la documentación', labelWeb: 'Consola', labelCli: 'CLI', labelMcp: 'MCP · Claude Code',
+  running: 'En ejecución', deploy: 'Desplegar', deploying: 'Desplegando',
+  mcpPrompt: 'Despliega 0123abc en producción.', toolCall: 'Llamada a herramienta',
+  rowRequest: 'Solicitud', rowDeployment: 'Despliegue', rowInstances: 'Instancias', rowAudit: 'Auditoría',
+  permission: 'Alcance', role: 'Rol',
+  waitingRequest: 'Esperando', notStarted: 'Sin iniciar', live: 'En línea',
+  segNames: ['Compilar', 'Subir', 'Iniciar', 'Verificación'],
+  instancesSwitched: (n: number) => `${n}/3 actualizadas a 0123abc`,
+  auditVia: { web: 'Consola', cli: 'CLI', mcp: 'MCP · Claude Code' },
+  auditWhat: (dep: string) => `Despliegue ${dep} creado`,
+
+  stepsTitle: 'Cuatro comandos, desde la instalación hasta estar en línea',
+  steps: [
+    { title: 'Instalar', sub: 'Con Homebrew o el binario de las versiones publicadas' },
+    { title: 'Iniciar sesión', sub: 'Confirma en el navegador; sin contraseñas en la terminal' },
+    { title: 'Desplegar', sub: 'Sigue el proceso hasta el final; código distinto de cero si falla' },
+    { title: 'Conectar un agente', sub: 'Usa tus credenciales; puede ser de solo lectura' },
+  ],
+  installing: 'Descargando e instalando', installProgress: 'Progreso de instalación',
+  installedLead: 'Instalado. ', installedTail: ' muestra todos los comandos',
+  consentAria: 'Página de consentimiento en el navegador', consentTitle: 'Berth CLI solicita acceso', consentSub: 'Alcances predeterminados, sin alcances de alto riesgo',
+  roleOwner: 'Propietario', roleMember: 'Miembro', allow: 'Permitir', allowed: 'Permitido',
+  loggedIn: 'Sesión iniciada sin escribir ninguna contraseña en la terminal',
+  buildLogs: ['Clonando 0123abc', 'Compilando la imagen', 'Iniciando instancias, verificación de estado superada'],
+  liveExit: 'En línea, código de salida 0', sixTools: 'Seis herramientas, con los permisos con los que iniciaste sesión',
+
+  llmsLead: 'Añade .md a cualquier página de documentación para obtener su versión en Markdown.',
+  viewsAria: 'Elegir una vista', viewPage: 'Página',
+  docDesc: 'Pone un despliegue en cola.', docRoute: 'Ruta', docScope: 'Alcance requerido', docTool: 'Herramienta MCP',
+  mdFallback: [
+    '# berth deployment create', '', 'Pone un despliegue en cola.', '',
+    '- Ruta: `POST /api/v1/orgs/{org}/services/{service}/deployments`',
+    '- Alcance requerido: `deploy`', '- Herramienta MCP: `berth_deploy`', '', '## Uso', '',
+    '```bash', 'berth deploy --service svc_web --env env_prod --ref 0123abc --wait', '```',
+  ],
+  indexFallback: (o: string) => [
+    '# Berth', '', '> Un PaaS ligero y autoalojado. La CLI y MCP acceden a la misma /api/v1 con el token de quien realiza la llamada.', '',
+    '## Inicio', `- [Instalación](${o}/docs/cli/install.md)`, `- [Primer despliegue](${o}/docs/cli/first-deploy.md)`, '',
+    '## MCP', `- [Conectar MCP](${o}/docs/mcp/connect.md)`, '',
+    '## Referencia de comandos', `- [deployment create](${o}/docs/commands/deployment-create.md)`, `- [Índice de comandos](${o}/docs/commands.md)`,
+  ],
+
+  mcpTitle: 'Un agente nunca obtiene más acceso que tú', mcpLead: 'Cada llamada usa tu token y pasa las mismas tres comprobaciones.',
+  readOnly: 'Modo de solo lectura',
+  colCall: 'Llamada del agente', gateRole: 'Rol', gateScopes: 'Alcances', gateOrg: 'Organización', scopesValue: 'predeterminado', colResult: 'Resultado',
+  verdict: {
+    allowed: 'Permitido', allowedAsk: 'Permitido, el cliente pregunta primero', ownerOnly: 'Denegado: solo propietarios', needAdmin: 'Denegado: requiere platform:admin',
+    notFound: 'No encontrado', notOnMcp: 'No disponible por MCP', readOnly: 'No disponible en modo de solo lectura',
+  },
+  legendReach: 'Llega a la API', legendStop: 'Detenido en esta comprobación', legendNone: 'No enviado',
+  clientsAria: 'Elegir un cliente', terminal: 'Terminal', mcpGuide: 'Guía de MCP',
+
+  sbxTitle: 'Sandboxes aislados: se ejecutan en gVisor y desaparecen al terminar',
+  sbxLead: 'Contenedores efímeros para código no confiable, agentes y vistas previas: kernel en espacio de usuario gVisor, sin red por defecto, salida enmascarada y 0 MB de RAM en reposo.',
+  sbxModesAria: 'Elegir modo de aislamiento del sandbox',
+  sbxModes: { isolated: 'Aislado', allowlist: 'Lista permitida', preview: 'Puerto de vista previa' },
+  sbxSteps: ['Arranque gVisor', 'Ejecución y máscara', 'Comprobación', 'Limpieza TTL'],
+  sbxNodeLabel: 'Nodo worker · Docker / Podman',
+  sbxIdleRam: '0 MB en reposo',
+  sbxChamberTitle: 'gVisor (runsc)',
+  sbxChamberMeta: 'UID 1000:1000 · CapDrop ALL · ro-rootfs + tmpfs',
+  sbxEnvLine: 'API_KEY',
+  sbxRedactedBadge: 'enmascarado',
+  sbxTtlLabel: 'TTL inactivo 5m · límite 24h',
+  sbxBoundaryWall: 'Sin NIC',
+  sbxBoundaryProxy: 'Proxy',
+  sbxBoundaryEdge: 'Edge',
+  sbxBoundaryDst: 'Destino',
+  sbxVerdict: {
+    noNic: 'Bloqueado: sin NIC',
+    proxyAllow: '200 permitido',
+    proxyDeny: '403 denegado por proxy',
+    fwDrop: 'descartado por iptables',
+    gateBlock: '401 / control Gate',
+    tokenStrip: '200 · token retirado',
+    portRevoked: '404 revocado',
+  },
+  sbxSpecs: ['gVisor por defecto', 'Terminal PTY Ghostty', 'Misma CLI y MCP', 'Docker y Podman L2'],
+  sbxGuide: 'Guía de sandboxes',
+
+  cmdTitle: (n: number) => `${n} comandos, una celda por comando`, cmdTitleBare: 'Una celda por comando',
+  cmdSearchAria: 'Buscar comandos', countMatch: (n: number) => `${n} ${n === 1 ? 'coincidencia' : 'coincidencias'}`, countAll: (n: number) => `Los ${n} comandos`,
+  legendRead: 'Solo lectura', legendWrite: 'Modifica estado', legendCurrent: 'Actual',
+  kindRead: 'Solo lectura', kindWrite: 'Modifica estado', scopeLabel: 'Alcance', mcpLabel: 'MCP', mcpNone: 'no disponible',
+  cmdDocs: 'Leer la documentación de este comando', noMatch: 'No hay comandos coincidentes.',
+  cmdEmpty: 'La lista de comandos todavía no se ha generado. Ejecuta este comando para crearla.', cmdLoading: 'Cargando comandos',
+
+  endWords: ['Instala, ', 'inicia sesión, ', 'despliega.'], osAria: 'Elegir un sistema', copyCommand: 'Copiar comando',
+  nextLabel: 'Después',
+  versionNote: 'Sustituye vX.Y.Z por la versión que quieras y verifícala con SHA256SUMS',
+  versionNotePinned: (v: string) => `Versión ${v} — verifica la descarga con SHA256SUMS`,
+  moreAria: 'Más', tileCli: 'Referencia de CLI', tileCliSub: (n: number) => `Ruta y alcance de ${n} comandos`, tileCliSubBare: 'Ruta y alcance de cada comando',
+  tileMcp: 'Guía de MCP', tileMcpSub: 'Configuración para cinco clientes',
+  tileBench: 'Rendimiento', tileBenchSub: 'Pruebas reales en 2 vCPU hasta 6,484 QPS',
+  tileLlms: 'llms.txt', tileLlmsSub: 'Markdown de cada página',
+  tileGithub: 'GitHub', tileGithubSub: 'Código fuente y versiones',
+  footGithub: 'GitHub', footIssues: 'Incidencias',
+  footTag: 'Berth, un PaaS ligero y autoalojado', langLabel: 'Idioma',
 }
 
 export type LandingText = typeof zh
-export { zh as landingZh, en as landingEn }
+export { zh as landingZh, en as landingEn, ja as landingJa, es as landingEs }
 export function useLandingText(): LandingText {
-  return useLang() === 'zh' ? zh : en
+  return pickLang(useLang(), { zh, en, ja, es })
 }

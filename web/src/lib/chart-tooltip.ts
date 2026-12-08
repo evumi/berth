@@ -1,6 +1,6 @@
 import { tooltip } from '@tanstack/charts/tooltip'
 import type { ChartPoint, ChartTooltipContent } from '@tanstack/charts'
-import type { Lang } from '@/i18n'
+import { localeFor, type Lang } from '@/i18n'
 
 /** A time-series row: t is epoch ms, v the series value. */
 export interface TimeRow {
@@ -12,7 +12,7 @@ export interface TimeRow {
 /** Tooltip for a time-series chart: the time as the title, one row per series with its value.
  * The library default prints the raw epoch ms as "x" and the unformatted value as "y". */
 export function timeTooltip(lang: Lang, value: (v: number) => string, label?: string) {
-  const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', {
+  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), {
     month: 'numeric',
     day: 'numeric',
     hour: '2-digit',

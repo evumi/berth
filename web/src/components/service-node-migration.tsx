@@ -4,7 +4,7 @@ import { ArrowRightLeft } from 'lucide-react'
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import { formatBytes } from '@/lib/edge-cache'
-import { useLang, useT } from '@/i18n'
+import { localeFor, useLang, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import type { Environment, MigrationNode, Service, ServiceMigration, ServiceMigrationsView } from '@/lib/types'
 import { toastError } from './shell'
@@ -176,7 +176,7 @@ export function ServiceNodeMigration({ org, svc, env }: { org: string; svc: Serv
     onError: (e) => toastError(t, e),
   })
   if (!view.data || !view.data.has_volumes) return null
-  const fmt = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en', { dateStyle: 'medium', timeStyle: 'short' })
+  const fmt = new Intl.DateTimeFormat(localeFor(lang), { dateStyle: 'medium', timeStyle: 'short' })
   return (
     <NodeMigrationView
       serviceName={svc.name}

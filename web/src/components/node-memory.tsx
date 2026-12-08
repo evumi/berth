@@ -10,7 +10,7 @@ import { q } from '@/lib/queries'
 import { timeTooltip } from '@/lib/chart-tooltip'
 import type { BerthNode, NodeMemory } from '@/lib/types'
 import { cn, fmtMem } from '@/lib/utils'
-import { useLang, useT, type Lang } from '@/i18n'
+import { localeFor, useLang, useT, type Lang } from '@/i18n'
 import { Segmented } from '@/components/common'
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Tooltip } from '@/components/ui/menu'
@@ -174,7 +174,7 @@ interface Row {
 
 function timeFmt(lang: Lang, spanMs: number) {
   const day = spanMs > 36 * 3600e3
-  const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
+  const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), day ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false })
   return (v: number) => f.format(v)
 }
 

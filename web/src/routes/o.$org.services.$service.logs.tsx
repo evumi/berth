@@ -7,7 +7,7 @@ import { q } from '@/lib/queries'
 import type { LogLine } from '@/lib/types'
 import { SeenLines, capBuffer } from '@/lib/logs'
 import { cn, shortId } from '@/lib/utils'
-import { errorText, useLang, useT } from '@/i18n'
+import { errorText, localeFor, useLang, useT } from '@/i18n'
 import { useServiceEnv } from '@/components/service-ctx'
 import { CopyButton, Dot, Segmented } from '@/components/common'
 import { Button } from '@/components/ui/button'
@@ -171,7 +171,7 @@ function LiveLogs() {
   }, [visible, follow])
 
   const time = (iso: string) =>
-    new Date(iso).toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+    new Date(iso).toLocaleTimeString(lang === 'en' ? 'en-GB' : localeFor(lang), { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
 
   if (deps.isSuccess && !live) {
     return (

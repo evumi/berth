@@ -45,8 +45,8 @@ describe('benchmark data integrity', () => {
     expect(pctDelta(4467, 2171)).toBe('+105.8%')
   })
 
-  it('has complete bilingual copy for every ceiling, topology node, and sweep group', () => {
-    for (const lang of ['zh', 'en'] as const) {
+  it('has complete localized copy for every ceiling, topology node, and sweep group', () => {
+    for (const lang of ['zh', 'en', 'ja', 'es'] as const) {
       const copy = benchmarkText[lang]
       for (const item of CEILING_ITEMS) {
         expect(copy.ceilingNames[item.noteKey].title.length).toBeGreaterThan(0)

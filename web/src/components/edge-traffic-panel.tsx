@@ -5,7 +5,7 @@ import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import type { EdgeRedirect, EdgeTrafficPoint, EdgeTrafficRange, EdgeTrafficReport } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { useLang, useT, type Lang } from '@/i18n'
+import { localeFor, useLang, useT, type Lang } from '@/i18n'
 import { ErrorState } from '@/components/common'
 import { toastError } from '@/components/shell'
 import { Button } from '@/components/ui/button'
@@ -45,7 +45,7 @@ const HTTP_STATUS_TEXT: Record<string, string> = {
 
 export function formatTrafficCount(n: number, lang: Lang): string {
   if (!Number.isFinite(n)) return '0'
-  return new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en-US').format(Math.round(n))
+  return new Intl.NumberFormat(localeFor(lang)).format(Math.round(n))
 }
 
 export function formatTrafficBytes(bytes: number): string {
@@ -75,7 +75,7 @@ export function formatRangeSpan(fromIso: string, toIso: string, range: EdgeTraff
   const from = new Date(fromIso)
   const to = new Date(toIso)
   if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return ''
-  const locale = lang === 'zh' ? 'zh-CN' : 'en-US'
+  const locale = localeFor(lang)
   if (range === 'today' || range === '24h') {
     const fmt = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false })
     return `${fmt.format(from)} – ${fmt.format(to)}`
@@ -110,7 +110,7 @@ export function isSingleUTCDay(fromIso: string, toIso: string): boolean {
 function formatPointTooltipTime(iso: string, range: EdgeTrafficRange, lang: Lang): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return ''
-  const locale = lang === 'zh' ? 'zh-CN' : 'en-US'
+  const locale = localeFor(lang)
   if (range === '30d') {
     return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(d)
   }

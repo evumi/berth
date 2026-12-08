@@ -1391,6 +1391,8 @@ export interface AuditEntry {
 export interface LocalText {
   en: string
   zh: string
+  ja?: string
+  es?: string
 }
 
 export interface TemplateVariable {

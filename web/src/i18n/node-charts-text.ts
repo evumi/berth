@@ -1,4 +1,5 @@
-// Plain strings (no app imports), so Playwright specs can read them too.
+// Plain strings (no runtime app imports), so Playwright specs can read them too.
+import type { Lang } from '.'
 const zh = {
   statusTitle: '节点状态',
   statusChart: (parts: string) => `节点状态：${parts}`,
@@ -65,4 +66,72 @@ const en: typeof zh = {
   breakdown: 'Breakdown',
 }
 
-export const nodeChartText = (lang: 'zh' | 'en') => (lang === 'zh' ? zh : en)
+const ja: typeof zh = {
+  statusTitle: 'ノード状態',
+  statusChart: (parts: string) => `ノード状態: ${parts}`,
+  online: (n: number, total: number) => `${n} / ${total} オンライン`,
+  health: { healthy: '正常', attention: '要注意', joining: '参加中', offline: 'オフライン' },
+  healthHint: {
+    healthy: 'オンライン、警告なし',
+    attention: 'オンラインだが警告あり、スケジュール停止中、またはオフライン化中',
+    joining: '参加済み、初回ハートビート待機中',
+    offline: '未接続またはオフライン化済み',
+  },
+  total: 'ノード数',
+  ingress: 'Ingress ノード',
+  fleetTitle: 'クラスター使用率',
+  fleetHint: '最新ハートビートに基づくオンラインノードの合計',
+  usageTitle: 'ノード別使用率',
+  usageHint: 'CPU とディスクの推移はこのページを開いてからのサンプリング、メモリは直近 1 時間です。',
+  cpu: 'CPU',
+  memory: 'メモリ',
+  disk: 'ディスク',
+  level: { ok: '正常', warn: '高め', critical: '逼迫' },
+  meter: (label: string, pct: number, level: string, detail: string) => `${label}: ${pct}%（${level}）、${detail}`,
+  of: (used: string, total: string) => `${used} / ${total}`,
+  cpus: (milli: number) => `${Number((milli / 1000).toFixed(milli < 1000 ? 2 : 1))} CPU`,
+  noData: 'データなし',
+  noLive: '未接続: リアルタイム使用率なし',
+  noDisk: '古い Agent のためディスク未報告',
+  trend: (label: string, min: number, max: number, last: number) => `${label} の推移: 最小 ${min}%、最大 ${max}%、現在 ${last}%`,
+  collecting: 'サンプリング中…',
+  openMemory: (name: string) => `${name} のメモリ内訳`,
+  breakdown: '内訳',
+}
+
+const es: typeof zh = {
+  statusTitle: 'Estado de nodos',
+  statusChart: (parts: string) => `Estado de nodos: ${parts}`,
+  online: (n: number, total: number) => `${n} / ${total} en línea`,
+  health: { healthy: 'Saludable', attention: 'Requiere atención', joining: 'Uniéndose', offline: 'Desconectado' },
+  healthHint: {
+    healthy: 'En línea y sin advertencias',
+    attention: 'En línea, pero con advertencias, acordonado o poniéndose fuera de servicio',
+    joining: 'Unido, esperando su primer latido',
+    offline: 'No conectado o fuera de servicio',
+  },
+  total: 'Nodos',
+  ingress: 'Nodos de entrada',
+  fleetTitle: 'Uso del clúster',
+  fleetHint: 'Totales de los nodos en línea según su último latido',
+  usageTitle: 'Uso por nodo',
+  usageHint: 'Las tendencias de CPU y disco se muestrean mientras esta página está abierta; la memoria muestra la última hora.',
+  cpu: 'CPU',
+  memory: 'Memoria',
+  disk: 'Disco',
+  level: { ok: 'normal', warn: 'alto', critical: 'crítico' },
+  meter: (label: string, pct: number, level: string, detail: string) => `${label}: ${pct}% (${level}), ${detail}`,
+  of: (used: string, total: string) => `${used} de ${total}`,
+  cpus: (milli: number) => `${Number((milli / 1000).toFixed(milli < 1000 ? 2 : 1))} CPU`,
+  noData: 'Sin datos',
+  noLive: 'No conectado: sin uso en vivo',
+  noDisk: 'Agent antiguo: disco no reportado',
+  trend: (label: string, min: number, max: number, last: number) => `Tendencia de ${label}: mín. ${min}%, máx. ${max}%, actual ${last}%`,
+  collecting: 'Muestreando…',
+  openMemory: (name: string) => `Desglose de memoria de ${name}`,
+  breakdown: 'Desglose',
+}
+
+const dicts: Record<Lang, typeof zh> = { zh, en, ja, es }
+
+export const nodeChartText = (lang: Lang) => dicts[lang]

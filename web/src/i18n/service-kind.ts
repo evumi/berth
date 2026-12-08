@@ -32,3 +32,37 @@ export const serviceKindEn: typeof serviceKindZh = {
   backgroundNoDomain: 'Background services receive no traffic, so no domain is added.',
   backgroundNote: 'Background services have no port, domains or HTTP health check.',
 }
+
+export const serviceKindJa: typeof serviceKindZh = {
+  label: 'サービス種別',
+  kindChangeNote: '種別の変更は次回のデプロイから反映されます。稼働中のインスタンスは従来の種別でルーティングとヘルスチェックを継続します。',
+  kinds: {
+    http: { name: 'HTTP', hint: 'Web サイトおよび HTTP API（デフォルト）' },
+    grpc: { name: 'gRPC', hint: 'HTTP/2 イングレス、grpc.health.v1 ヘルスチェック' },
+    background: { name: 'バックグラウンド', hint: 'キューコンシューマーなど。ポート公開・ドメインなし' },
+    static: { name: '静的サイト', hint: 'コンテナ不要のエッジホスティング。イングレスから直接配信' },
+  },
+  grpcService: 'gRPC ヘルスチェックサービス名',
+  grpcServiceHint: 'Berth のデプロイ時および実行時チェックで grpc.health.v1 に渡すサービス名（例：pkg.v1.Users）。空にするとサーバー全体をチェックします（イングレスからのチェックは常にサーバー全体が対象です）',
+  healthCommand: 'ライブネスチェックコマンド',
+  healthCommandHint: 'コンテナ内で直接実行されます（シェルを経由しないため $PORT などの変数は展開されません）。終了コード 0 で正常とみなします。次回デプロイから反映されます。空の場合はコンテナ起動中を正常とみなします',
+  backgroundNoDomain: 'バックグラウンドサービスはトラフィックを受信しないため、ドメインは追加されません。',
+  backgroundNote: 'バックグラウンドサービスにはポート、ドメイン、HTTP ヘルスチェックがありません。',
+}
+
+export const serviceKindEs: typeof serviceKindZh = {
+  label: 'Tipo de servicio',
+  kindChangeNote: 'El cambio de tipo surte efecto en el próximo despliegue; las instancias en ejecución mantienen el enrutamiento y las comprobaciones de estado de su tipo anterior.',
+  kinds: {
+    http: { name: 'HTTP', hint: 'Sitios web y APIs HTTP (predeterminado)' },
+    grpc: { name: 'gRPC', hint: 'Ingress HTTP/2, comprobaciones de estado grpc.health.v1' },
+    background: { name: 'Segundo plano', hint: 'Consumidores de colas y tareas similares: sin puerto ni dominios' },
+    static: { name: 'Sitio estático', hint: 'Alojamiento edge sin contenedores, servido directamente por ingress' },
+  },
+  grpcService: 'Nombre del servicio de salud gRPC',
+  grpcServiceHint: 'Nombre del servicio que las comprobaciones de despliegue y ejecución de Berth envían a grpc.health.v1, p. ej. pkg.v1.Users. Si se deja vacío, comprueba todo el servidor (la comprobación de ingress siempre lo hace)',
+  healthCommand: 'Comando de verificación de vida (liveness)',
+  healthCommandHint: 'Se ejecuta directamente en el contenedor (sin shell, por lo que $PORT y otras variables no se expanden); el código de salida 0 indica estado saludable. Surte efecto en el próximo despliegue. Si se deja vacío, basta con que el contenedor esté en ejecución',
+  backgroundNoDomain: 'Los servicios en segundo plano no reciben tráfico, por lo que no se añade ningún dominio.',
+  backgroundNote: 'Los servicios en segundo plano no tienen puerto, dominios ni comprobación de estado HTTP.',
+}

@@ -64,6 +64,62 @@ const en: Strings = {
   },
 }
 
+const ja: Strings = {
+  toolbar: 'Berth プレビューツールバー',
+  open: 'Berth で開く',
+  logs: 'デプロイログを表示',
+  share: '共有リンクをコピー',
+  pr: 'PR を開く',
+  hide: 'ツールバーを隠す',
+  show: 'Berth ツールバーを表示',
+  logout: 'プレビューからサインアウト',
+  production: '本番',
+  noMessage: 'コミットメッセージなし',
+  status: {
+    live: '稼働中',
+    healthy: '稼働中',
+    queued: '待機中',
+    building: 'ビルド中',
+    starting: '起動中',
+    switching: '切り替え中',
+    failed: '失敗',
+    rolled_back: 'ロールバック済み',
+    cancelled: 'キャンセル済み',
+    superseded: '置換済み',
+    sleeping: 'スリープ中',
+  },
+}
+
+const es: Strings = {
+  toolbar: 'Barra de vista previa de Berth',
+  open: 'Abrir en Berth',
+  logs: 'Ver registros de despliegue',
+  share: 'Copiar enlace para compartir',
+  pr: 'Abrir pull request',
+  hide: 'Ocultar barra',
+  show: 'Mostrar barra de Berth',
+  logout: 'Cerrar sesión de vista previa',
+  production: 'Producción',
+  noMessage: 'Sin mensaje de commit',
+  status: {
+    live: 'Activo',
+    healthy: 'Activo',
+    queued: 'En cola',
+    building: 'Compilando',
+    starting: 'Iniciando',
+    switching: 'Cambiando',
+    failed: 'Fallido',
+    rolled_back: 'Revertido',
+    cancelled: 'Cancelado',
+    superseded: 'Reemplazado',
+    sleeping: 'En reposo',
+  },
+}
+
 export function strings(lang: string | undefined): Strings {
-  return (lang || '').toLowerCase().startsWith('zh') ? zh : en
+  const base = (lang || '').toLowerCase().split(/[-_]/)[0]
+  if (base === 'zh') return zh
+  if (base === 'ja') return ja
+  if (base === 'es') return es
+  return en
 }

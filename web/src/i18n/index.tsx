@@ -1,16 +1,45 @@
 import { useSyncExternalStore } from 'react'
 import { zh, type Messages } from './zh'
 import { en } from './en'
+import { ja } from './ja'
+import { es } from './es'
 import { ApiError } from '@/lib/api'
 
-export type Lang = 'zh' | 'en'
+export type Lang = 'zh' | 'en' | 'ja' | 'es'
+
+export const SUPPORTED_LANGS: readonly Lang[] = ['zh', 'en', 'ja', 'es']
+
+export const LANG_META: Record<Lang, { label: string; locale: string }> = {
+  zh: { label: '中文', locale: 'zh-CN' },
+  en: { label: 'English', locale: 'en' },
+  ja: { label: '日本語', locale: 'ja-JP' },
+  es: { label: 'Español', locale: 'es-ES' },
+}
+
+export function localeFor(l: Lang): string {
+  return LANG_META[l].locale
+}
+
+export function pickLang<T>(l: Lang, map: Record<Lang, T>): T {
+  return map[l]
+}
+
+export function pickLangWithFallback<T>(l: Lang, map: { zh: T; en: T; ja?: T; es?: T }): T {
+  const v = map[l]
+  return v !== undefined && v !== '' ? v : map.en
+}
+
 const KEY = 'berth_lang'
-const dicts: Record<Lang, Messages> = { zh, en }
+const dicts: Record<Lang, Messages> = { zh, en, ja, es }
+
+function isLang(v: string | null): v is Lang {
+  return v !== null && (SUPPORTED_LANGS as readonly string[]).includes(v)
+}
 
 function initial(): Lang {
   try {
     const v = localStorage.getItem(KEY)
-    if (v === 'zh' || v === 'en') return v
+    if (isLang(v)) return v
   } catch {
     // storage blocked
   }
@@ -21,11 +50,12 @@ let lang: Lang = typeof window === 'undefined' ? 'zh' : initial()
 const subs = new Set<() => void>()
 
 function applyHtmlLang() {
-  if (typeof document !== 'undefined') document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'
+  if (typeof document !== 'undefined') document.documentElement.lang = localeFor(lang)
 }
 applyHtmlLang()
 
 export function setLang(l: Lang) {
+  if (!isLang(l)) return
   lang = l
   try {
     localStorage.setItem(KEY, l)
@@ -118,9 +148,11 @@ export function errorText(t: Messages, err: unknown): string {
   return t.errors.generic
 }
 
-const rtf = {
-  zh: new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' }),
-  en: new Intl.RelativeTimeFormat('en', { numeric: 'auto' }),
+const rtf: Record<Lang, Intl.RelativeTimeFormat> = {
+  zh: new Intl.RelativeTimeFormat(localeFor('zh'), { numeric: 'auto' }),
+  en: new Intl.RelativeTimeFormat(localeFor('en'), { numeric: 'auto' }),
+  ja: new Intl.RelativeTimeFormat(localeFor('ja'), { numeric: 'auto' }),
+  es: new Intl.RelativeTimeFormat(localeFor('es'), { numeric: 'auto' }),
 }
 
 export function relTime(l: Lang, iso: string | undefined, now = Date.now()): string {
@@ -141,14 +173,14 @@ export function fmtDate(l: Lang, iso: string | undefined): string {
   if (!iso) return '—'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return '—'
-  return d.toLocaleDateString(l === 'zh' ? 'zh-CN' : 'en', { year: 'numeric', month: 'short', day: 'numeric' })
+  return d.toLocaleDateString(localeFor(l), { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
 export function fmtDateTime(l: Lang, iso: string | undefined): string {
   if (!iso) return '—'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime()) || d.getTime() <= 0) return '—'
-  return d.toLocaleString(l === 'zh' ? 'zh-CN' : 'en', {
+  return d.toLocaleString(localeFor(l), {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',

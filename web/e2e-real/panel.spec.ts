@@ -258,11 +258,13 @@ test('deploy without an orchestrator explains itself', async () => {
 test('the same screens in Chinese', async () => {
   await page.goto(serviceUrl)
   await page.getByRole('button', { name: 'Switch language' }).first().click()
+  await page.getByRole('menuitemradio', { name: '中文' }).click()
   await page.getByRole('button', { name: '部署', exact: true }).click()
   await expect(page.getByText('现在还不能部署')).toBeVisible()
   await expect(page.getByText('没设置健康检查路径', { exact: false })).toBeVisible()
   await shot('16-deploy-unavailable-zh')
   await page.getByRole('button', { name: '切换语言' }).first().click()
+  await page.getByRole('menuitemradio', { name: 'English' }).click()
 })
 
 test('no GitHub App yet: the admin is offered to create one, nothing else breaks', async () => {

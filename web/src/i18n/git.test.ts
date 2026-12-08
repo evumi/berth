@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { gitEn, gitZh } from './git'
+import { gitEn, gitEs, gitJa, gitZh } from './git'
 
 function keys(o: unknown, p = ''): string[] {
   if (!o || typeof o !== 'object') return [p]
@@ -11,8 +11,7 @@ function empties(o: unknown, p = ''): string[] {
   return Object.entries(o as Record<string, unknown>).flatMap(([k, v]) => empties(v, `${p}.${k}`))
 }
 
-it('git text: zh and en have the same keys and no empty strings', () => {
-  expect(keys(gitEn)).toEqual(keys(gitZh))
-  expect(empties(gitZh)).toEqual([])
-  expect(empties(gitEn)).toEqual([])
+it('git text: zh, en, ja, and es have the same keys and no empty strings', () => {
+  for (const d of [gitEn, gitJa, gitEs]) expect(keys(d)).toEqual(keys(gitZh))
+  for (const d of [gitZh, gitEn, gitJa, gitEs]) expect(empties(d)).toEqual([])
 })

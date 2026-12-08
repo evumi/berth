@@ -9,7 +9,7 @@ import {
   formBody, memberName, memberTone, MIGRATION_STAGES, nextWizardStep, prevWizardStep, projectNameMatches, regionSpread, replicaOptions, selectionIssue,
   stageState, toggleNode, transferCounts, transferRatio, WIZARD_STEPS, wizardCanContinue, type ClusterNode, type WizardStep,
 } from '@/lib/storage-cluster'
-import { fmtDateTime, useLang, useT } from '@/i18n'
+import { fmtDateTime, localeFor, useLang, useT } from '@/i18n'
 import { Dot } from './common'
 import { ConfirmDialog } from './confirm'
 import { SEC_BODY, SEC_HEAD, SwitchRow } from './project-settings'
@@ -30,7 +30,7 @@ import { Checkbox, Field, Input, NativeSelect } from './ui/input'
 
 function useFmtInt() {
   const lang = useLang()
-  return (n: number) => n.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US')
+  return (n: number) => n.toLocaleString(localeFor(lang))
 }
 
 // ---------- Offering the migration ----------
