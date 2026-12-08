@@ -1,4 +1,4 @@
-import { useLang } from '.'
+import { pickLang, useLang } from '.'
 const zh = {
   title: '升级为入口节点',
   manage: '入口与 DNS',
@@ -265,6 +265,266 @@ const en: typeof zh = {
     cloudflare_proxy: 'Cloudflare proxy · verify origin',
   },
 }
+const ja: typeof zh = {
+  title: 'Ingress ノードへ昇格',
+  manage: 'Ingress と DNS',
+  description:
+    '既存のサービスと Worker ロールを維持したまま、このノードにパブリック Ingress を追加します。準備が完了するまで DNS をこのノードへ向けないでください。',
+  start: 'Ingress を準備',
+  progress: 'Ingress 準備の進捗',
+  running: '進行中',
+  completed: '完了',
+  pending: '待機中',
+  background:
+    'このウィンドウを閉じても準備はバックグラウンドで継続します。初回インストールやプラグインのダウンロードには数分かかる場合があります。',
+  retry: '準備を再試行',
+  retrying: '再試行中',
+  close: '閉じる',
+  check: 'DNS を確認',
+  loading: 'Ingress の状態を読み込み中…',
+  error: '状態を読み込めませんでした。再試行してください。',
+  unsupported:
+    '先にこのノードの Agent をアップグレードして接続してください。検出済みまたは明示的に設定されたパブリック IPv4/IPv6 アドレスが必要です。',
+  phases: {
+    preparing: '内部 Traefik をインストールし Edge を起動',
+    plugins: '有効なプラグインの準備を待機',
+    routes: '証明書とルートを同期',
+    opening: 'パブリック Ingress を開放',
+    verifying: 'パブリック HTTPS とアプリバックエンドを検証',
+    activating: 'Ingress の有効化を完了',
+    rolling_back: '未検証のパブリック Ingress をクローズ',
+    ready: 'Ingress 準備完了',
+    failed: '準備失敗',
+  },
+  readySummary: (n: number, m: number) =>
+    `Ingress 準備完了: ${n} 件のホスト名は切り替え可能、${m} 件はまだ切り替えできません。`,
+  readyExplain:
+    '「Ingress 準備完了」は、このノードのパブリック HTTPS とパネル中継が検証を通過したことを意味します。各ホスト名は個別に検証され、このノードから背後の各インスタンスへ到達できるかを確認します。',
+  recheck: 'バックエンドを再確認',
+  rechecking: 'バックエンドを確認中…',
+  checkedAt: (at: string) => `バックエンド確認時刻: ${at}`,
+  neverChecked: 'バックエンド未確認',
+  dns: 'DNS 設定の提案',
+  blockedTitle: 'まだ切り替えできないホスト名',
+  blockedHint:
+    'これらのホスト名の背後には、このノードから到達可能なインスタンスがありません。切り替えるとアクセスに失敗します。ヒントに従って対処した後、バックエンドを再確認してください。',
+  backend: {
+    served: 'バックエンド到達可能',
+    partial: '一部バックエンド到達可能',
+    unserved: 'バックエンド到達不可',
+    unchecked: 'バックエンド未確認',
+  },
+  partialWarning:
+    'このノードから到達できるのは一部のインスタンスのみです。切り替えは可能ですが、このノードでの処理容量が制限されます。',
+  placement: { local: 'このノードで稼働', region: 'このノードのリージョンで稼働', remote: '別リージョンで稼働' } as Record<string, string>,
+  remoteWarning: (nodes: string) => `このサービスは ${nodes} のみで稼働しており、このノードのリージョン外にあります。ここへホスト名を向けても動作しますが、全リクエストがリージョン間をまたぐため、サービスに近い Ingress へ向けることを推奨します。`,
+  reasons: {
+    loopback_on_node: 'インスタンスが別ノードの 127.0.0.1 に公開されており、そのノードからしか到達できません',
+    unreachable: 'このノードからインスタンスに接続できませんでした',
+    unhealthy: '接続できましたが、ヘルスチェックに失敗しました',
+    agent_unavailable: 'このノードの Agent が確認に応答しませんでした',
+  },
+  hints: {
+    migrateRolling: (service: string, node: string) =>
+      `${service} を移行: 他のインスタンスでサービスを継続しながら、ノード ${node} 上にメッシュアドレスでインスタンスを再作成します。`,
+    migrateRestart: (service: string, node: string) =>
+      `${service} を移行: ノード ${node} 上に唯一のレプリカを再作成します。再起動中はサービスが一時停止します。`,
+    noMesh: (service: string, node: string) =>
+      `ノード ${node} にメッシュバックエンドアドレスがありません（--backend-ip 未設定）。設定してから ${service} を移行してください。`,
+    unreachable: (node: string) =>
+      `ノード ${node} のメッシュポリシーとファイアウォールを確認してから再確認してください。`,
+    unhealthy: 'サービスのヘルスチェックパスとインスタンスログを確認してから再確認してください。',
+    agent_unavailable: 'このノードの Agent 接続を確認してから再確認してください。',
+  },
+  migrate: (service: string) => `${service} を移行`,
+  migrating: (service: string) => `${service} を移行中…`,
+  migrateConfirmTitle: (service: string) => `${service} を移行しますか？`,
+  migrateConfirmBody: (service: string) =>
+    `${service} はレプリカ 1 つで動作し、ボリュームにデータを保持しています。移行すると一度停止し、メッシュアドレスで再作成します。再起動中はサービスを利用できません。`,
+  migrateConfirm: '停止して移行',
+  migrateQueued: (service: string) => `${service} の移行を開始しました。完了後にバックエンドを自動で再確認します。`,
+  migrateDone: (service: string) => `${service} の移行が完了しました。バックエンドを再確認しています。`,
+  migrateFailed: (service: string) => `${service} の移行に失敗しました。既存のインスタンスは引き続き稼働しています。詳細はデプロイ履歴を確認してください。`,
+  migrateUnavailable: '移行できるインスタンスがありません。',
+  replicasNote:
+    'サービスのレプリカが複数あっても、複数ノードに分散しているとは限らず、ノードをまたぐ高可用性は保証されません。すべて同一ノード上で動作している場合があります。',
+  blockedMembers: 'このワイルドカードの切り替えを妨げているホスト名',
+  noRecordForBlocked: 'これらのホスト名が切り替え可能になってからワイルドカードレコードを提案します。',
+  covered: 'このワイルドカードでカバーできるホスト名',
+  coveredHint:
+    '通常、これらを個別に登録する必要はありません。既存の個別レコードはワイルドカードより優先されるため、このノードへ移す場合は該当レコードを更新してください。DNS 確認では引き続き各ホスト名を個別に検証します。',
+  coveredMismatch:
+    '一部のホスト名がこのノードに解決されていません。展開して確認し、移行予定のホスト名のみ DNS を変更してください。',
+  type: 'タイプ',
+  value: 'ターゲットアドレス',
+  hint: 'このノード経由で配信したいホスト名のみ設定してください。提案されたワイルドカードを優先し、カバー対象のアプリレコードを重複追加しないでください。カバーされないパネルやカスタムドメインは必要に応じて個別に設定し、既存レコードは重複作成せず編集してください。',
+  proxy:
+    'Cloudflare のオレンジクラウドはオリジン IP を隠すため、プロキシ検出だけではオリジンがこのノードを指しているか確認できません。Cloudflare 側で各レコードの内容を確認し、Full (strict) を使用してください。',
+  migration:
+    'このノードはパネルへのリクエストを転送できます。パネルのデータベース、鍵、Headscale は元のコントロールノードに残ります。コントロールプレーン自体の移行には、別途バックアップ、単一ライターの切り替え、エンドポイント更新が必要です。',
+  commands: 'DNS コマンド',
+  cf: 'Cloudflare レコード追加コマンド',
+  cfHint:
+    '新規の DNS のみ（プロキシなし）レコード追加専用です。ターミナルで CF_ZONE_ID と CF_API_TOKEN を設定してください。同名の既存レコードは重複作成せず DNS コンソールで編集し、必要ならコンソールからオレンジクラウドを有効化してください。',
+  dnsOverall: {
+    incomplete:
+      'DNS 確認未完了: 一部の名前解決が失敗または未実行のため判定できません。再度確認してください。',
+    mismatch: 'DNS 確認完了: レコードがないか、別のアドレスを指しているホスト名があります。',
+    proxied:
+      'DNS 確認完了: その他のホスト名はこのノードを指していますが、Cloudflare プロキシ経由のホスト名はオリジンを検証できません。',
+    pointing: 'DNS 確認完了: すべてのホスト名がこのノードを指しています。',
+  },
+  dnsCounts: (s) =>
+    [
+      `全 ${s.total} 件`,
+      `このノード向き ${s.points_to_node}`,
+      s.proxy ? `Cloudflare プロキシ ${s.proxy}` : '',
+      s.other_target ? `別アドレス向き ${s.other_target}` : '',
+      s.missing ? `レコードなし ${s.missing}` : '',
+      s.lookup_failed ? `名前解決失敗 ${s.lookup_failed}` : '',
+      s.unchecked ? `未確認 ${s.unchecked}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  states: {
+    unchecked: '未確認',
+    missing: 'レコードなし',
+    lookup_failed: '名前解決失敗',
+    points_to_node: 'このノードを含む',
+    other_target: '別のアドレス',
+    cloudflare_proxy: 'Cloudflare プロキシ · オリジン要確認',
+  },
+}
+const es: typeof zh = {
+  title: 'Promover a nodo de entrada',
+  manage: 'Entrada y DNS',
+  description:
+    'Mantiene los servicios existentes y el rol Worker mientras añade una entrada pública. No apuntes el DNS a este nodo hasta que finalice la preparación.',
+  start: 'Preparar entrada',
+  progress: 'Progreso de preparación de entrada',
+  running: 'En curso',
+  completed: 'Completado',
+  pending: 'Pendiente',
+  background:
+    'La preparación continúa en segundo plano aunque cierres esta ventana. La instalación inicial y la descarga de complementos pueden tardar unos minutos.',
+  retry: 'Reintentar preparación',
+  retrying: 'Reintentando',
+  close: 'Cerrar',
+  check: 'Comprobar DNS',
+  loading: 'Cargando estado de entrada…',
+  error: 'No se pudo cargar el estado. Inténtalo de nuevo.',
+  unsupported:
+    'Actualiza y conecta primero el Agent de este nodo. El nodo necesita una dirección IPv4/IPv6 pública detectada o configurada explícitamente.',
+  phases: {
+    preparing: 'Instalar Traefik privado e iniciar Edge',
+    plugins: 'Esperar a los complementos activados',
+    routes: 'Sincronizar certificados y rutas',
+    opening: 'Abrir entrada pública',
+    verifying: 'Verificar HTTPS público y backends de aplicaciones',
+    activating: 'Finalizar activación de entrada',
+    rolling_back: 'Cerrar entrada pública no verificada',
+    ready: 'Entrada lista',
+    failed: 'Error en la preparación',
+  },
+  readySummary: (n: number, m: number) =>
+    `Entrada lista: ${n} ${n === 1 ? 'nombre de host puede' : 'nombres de host pueden'} migrarse, ${m} todavía no.`,
+  readyExplain:
+    '«Entrada lista» significa que el HTTPS público y la retransmisión del panel en este nodo pasaron la verificación. Cada nombre de host se verifica por separado: si este nodo puede alcanzar cada instancia detrás de él.',
+  recheck: 'Volver a comprobar backends',
+  rechecking: 'Comprobando backends…',
+  checkedAt: (at: string) => `Backends comprobados el ${at}`,
+  neverChecked: 'Backends aún sin comprobar',
+  dns: 'Sugerencias de configuración DNS',
+  blockedTitle: 'Nombres de host que aún no se pueden migrar',
+  blockedHint:
+    'Ninguna instancia detrás de estos nombres de host es accesible desde este nodo. Migrarlos haría que fallaran. Sigue la indicación y vuelve a comprobar los backends.',
+  backend: {
+    served: 'Backends accesibles',
+    partial: 'Algunos backends accesibles',
+    unserved: 'Backends inaccesibles',
+    unchecked: 'Backends sin comprobar',
+  },
+  partialWarning:
+    'Solo algunas instancias son accesibles desde este nodo. El nombre de host se puede migrar, pero con capacidad reducida en este nodo.',
+  placement: { local: 'Se ejecuta en este nodo', region: 'Se ejecuta en la región de este nodo', remote: 'Se ejecuta en otra región' } as Record<string, string>,
+  remoteWarning: (nodes: string) => `Este servicio solo se ejecuta en ${nodes}, fuera de la región de este nodo. Apuntar aquí el nombre de host funciona, pero cada solicitud cruza regiones; un nodo de entrada cercano al servicio es mejor destino.`,
+  reasons: {
+    loopback_on_node: 'La instancia está publicada en 127.0.0.1 de otro nodo y solo ese nodo puede alcanzarla',
+    unreachable: 'Este nodo no pudo conectarse a la instancia',
+    unhealthy: 'Conectado, pero falló la comprobación de estado',
+    agent_unavailable: 'El Agent de este nodo no respondió a la comprobación',
+  },
+  hints: {
+    migrateRolling: (service: string, node: string) =>
+      `Migrar ${service}: se recrea la instancia en el nodo ${node} con la dirección mesh mientras las demás instancias siguen en servicio.`,
+    migrateRestart: (service: string, node: string) =>
+      `Migrar ${service}: se recrea su única copia en el nodo ${node}. El servicio se detiene una vez durante el reinicio.`,
+    noMesh: (service: string, node: string) =>
+      `El nodo ${node} no tiene dirección backend mesh (--backend-ip no configurada). Configúrala y luego migra ${service}.`,
+    unreachable: (node: string) =>
+      `Revisa la política de la red mesh y el firewall del nodo ${node}, y vuelve a comprobar.`,
+    unhealthy: 'Revisa la ruta de comprobación de estado del servicio y los registros de la instancia, y vuelve a comprobar.',
+    agent_unavailable: 'Revisa la conexión del Agent de este nodo y vuelve a comprobar.',
+  },
+  migrate: (service: string) => `Migrar ${service}`,
+  migrating: (service: string) => `Migrando ${service}…`,
+  migrateConfirmTitle: (service: string) => `¿Migrar ${service}?`,
+  migrateConfirmBody: (service: string) =>
+    `${service} ejecuta una sola copia y guarda sus datos en volúmenes. La migración la detiene primero y luego la recrea con la dirección mesh. El servicio no estará disponible durante el reinicio.`,
+  migrateConfirm: 'Detener y migrar',
+  migrateQueued: (service: string) => `Migración de ${service} iniciada. Los backends se volverán a comprobar al terminar.`,
+  migrateDone: (service: string) => `${service} migrado. Volviendo a comprobar backends.`,
+  migrateFailed: (service: string) => `Falló la migración de ${service}. Las instancias anteriores siguen en servicio; consulta el despliegue.`,
+  migrateUnavailable: 'No hay ninguna instancia que se pueda migrar.',
+  replicasNote:
+    'Tener varias réplicas de un servicio no significa que se ejecute en más de un nodo ni ofrece alta disponibilidad entre nodos. Todas podrían estar en el mismo nodo.',
+  blockedMembers: 'Nombres de host que bloquean este comodín',
+  noRecordForBlocked: 'El registro comodín se sugerirá cuando estos nombres de host puedan migrarse.',
+  covered: 'Nombres de host que cubre este comodín',
+  coveredHint:
+    'Normalmente no requieren registros separados. Los registros explícitos existentes tienen prioridad; actualízalos si vas a mover estos nombres de host aquí. Comprobar DNS sigue verificando cada nombre de host individualmente.',
+  coveredMismatch:
+    'Algunos nombres de host no resuelven a este nodo. Despliega para revisarlos; cambia el DNS solo en los que planees mover.',
+  type: 'Tipo',
+  value: 'Dirección de destino',
+  hint: 'Configura solo los nombres de host que quieras servir desde este nodo. Prioriza los comodines sugeridos sin duplicar registros de aplicaciones. Configura por separado los dominios del panel y personalizados no cubiertos. Edita los registros existentes en lugar de duplicarlos.',
+  proxy:
+    'La nube naranja de Cloudflare oculta las direcciones de origen. Detectar un proxy no verifica el origen. Comprueba el contenido de cada registro en Cloudflare y usa Full (strict).',
+  migration:
+    'Este nodo puede reenviar solicitudes del panel. La base de datos del panel, las claves y Headscale permanecen en el nodo de control original. Mover el plano de control requiere una copia de seguridad aparte, traspaso de escritor único y actualización de endpoints.',
+  commands: 'Comandos DNS',
+  cf: 'Comando para añadir registro en Cloudflare',
+  cfHint:
+    'Solo para nuevos registros DNS sin proxy. Define CF_ZONE_ID y CF_API_TOKEN en tu terminal. Edita los registros existentes en tu consola DNS en vez de crear duplicados. Activa la nube naranja en la consola si lo necesitas.',
+  dnsOverall: {
+    incomplete:
+      'Comprobación DNS incompleta: algunas consultas fallaron o no se ejecutaron, así que no hay conclusión. Vuelve a comprobar.',
+    mismatch: 'Comprobación DNS completada: algunos nombres de host no tienen registro o apuntan a otro destino.',
+    proxied:
+      'Comprobación DNS completada: el resto apunta a este nodo, pero no se puede verificar el origen de los que están tras el proxy de Cloudflare.',
+    pointing: 'Comprobación DNS completada: todos los nombres de host apuntan a este nodo.',
+  },
+  dnsCounts: (s) =>
+    [
+      `${s.total} ${s.total === 1 ? 'nombre de host' : 'nombres de host'}`,
+      `${s.points_to_node} ${s.points_to_node === 1 ? 'apunta a este nodo' : 'apuntan a este nodo'}`,
+      s.proxy ? `${s.proxy} tras el proxy de Cloudflare` : '',
+      s.other_target ? `${s.other_target} ${s.other_target === 1 ? 'apunta a otro destino' : 'apuntan a otro destino'}` : '',
+      s.missing ? `${s.missing} sin registro` : '',
+      s.lookup_failed ? `${s.lookup_failed} ${s.lookup_failed === 1 ? 'consulta fallida' : 'consultas fallidas'}` : '',
+      s.unchecked ? `${s.unchecked} sin comprobar` : '',
+    ]
+      .filter(Boolean)
+      .join(' · '),
+  states: {
+    unchecked: 'Sin comprobar',
+    missing: 'Sin registro',
+    lookup_failed: 'Consulta fallida',
+    points_to_node: 'Incluye este nodo',
+    other_target: 'Otra dirección',
+    cloudflare_proxy: 'Proxy de Cloudflare · verificar origen',
+  },
+}
 export function useIngressText() {
-  return useLang() === 'zh' ? zh : en
+  return pickLang(useLang(), { zh, en, ja, es })
 }

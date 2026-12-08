@@ -23,7 +23,7 @@ import {
   toLocalInput,
 } from '@/lib/log-search'
 import { cn, fmtBytes, shortId } from '@/lib/utils'
-import { errorText, useLang, useT } from '@/i18n'
+import { errorText, localeFor, useLang, useT } from '@/i18n'
 import { useServiceEnv } from './service-ctx'
 import { envLabel } from './preview'
 import { CopyButton, ErrorState } from './common'
@@ -47,7 +47,7 @@ const isRuntime = (h: Hit): h is RuntimeLogHit => 'id' in h
 function useTimeFormat() {
   const lang = useLang()
   return React.useMemo(() => {
-    const f = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', {
+    const f = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), {
       month: '2-digit',
       day: '2-digit',
       hour: '2-digit',
@@ -56,7 +56,7 @@ function useTimeFormat() {
       fractionalSecondDigits: 3,
       hour12: false,
     })
-    const long = new Intl.DateTimeFormat(lang === 'zh' ? 'zh-CN' : 'en-GB', { dateStyle: 'medium', timeStyle: 'medium' })
+    const long = new Intl.DateTimeFormat(lang === 'en' ? 'en-GB' : localeFor(lang), { dateStyle: 'medium', timeStyle: 'medium' })
     return {
       line: (iso: string) => {
         const d = new Date(iso)

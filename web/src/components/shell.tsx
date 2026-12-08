@@ -90,7 +90,7 @@ import { commandKeyHint, isCommandShortcut, otherOverlayOpen } from '@/lib/keys'
 import { dismissVersion, dismissedVersion, fmtVersion } from '@/lib/updates'
 import { setTheme, useTheme, type ThemePref } from '@/lib/theme'
 import { SIDEBAR_COLLAPSED_KEY, setSidebarRootAttr } from '@/lib/sidebar'
-import { setLang, useLang, useT, errorText } from '@/i18n'
+import { LANG_META, SUPPORTED_LANGS, setLang, useLang, useT, errorText, type Lang } from '@/i18n'
 import { Lockup, Logo, PageTitleSlotProvider } from './common'
 import { Button } from './ui/button'
 import { Kbd, StatusPill } from './ui/badge'
@@ -251,15 +251,27 @@ export function LangToggle({ className }: { className?: string }) {
   const t = useT()
   const lang = useLang()
   return (
-    <button
-      type="button"
-      aria-label={t.common.languageLabel}
-      title={t.common.language}
-      onClick={() => setLang(lang === 'zh' ? 'en' : 'zh')}
-      className={cn(ctlCls, className)}
-    >
-      <Languages strokeWidth={1.8} />
-    </button>
+    <Menu>
+      <MenuTrigger asChild>
+        <button
+          type="button"
+          aria-label={t.common.languageLabel}
+          title={`${t.common.languageLabel}: ${LANG_META[lang].label}`}
+          className={cn(ctlCls, className)}
+        >
+          <Languages strokeWidth={1.8} />
+        </button>
+      </MenuTrigger>
+      <MenuContent align="end" className="min-w-40">
+        <MenuRadioGroup value={lang} onValueChange={(v) => setLang(v as Lang)}>
+          {SUPPORTED_LANGS.map((l) => (
+            <MenuRadioItem key={l} value={l}>
+              {LANG_META[l].label}
+            </MenuRadioItem>
+          ))}
+        </MenuRadioGroup>
+      </MenuContent>
+    </Menu>
   )
 }
 
@@ -387,9 +399,12 @@ function HelpMenu({ onCommand }: { onCommand: () => void }) {
         </MenuItem>
         <MenuSeparator />
         <MenuLabel>{t.nav.language}</MenuLabel>
-        <MenuRadioGroup value={lang} onValueChange={(v) => setLang(v as 'zh' | 'en')}>
-          <MenuRadioItem value="zh">中文</MenuRadioItem>
-          <MenuRadioItem value="en">English</MenuRadioItem>
+        <MenuRadioGroup value={lang} onValueChange={(v) => setLang(v as Lang)}>
+          {SUPPORTED_LANGS.map((l) => (
+            <MenuRadioItem key={l} value={l}>
+              {LANG_META[l].label}
+            </MenuRadioItem>
+          ))}
         </MenuRadioGroup>
       </MenuContent>
     </Menu>
@@ -429,7 +444,14 @@ function CommandMenu({ org, open, onOpenChange }: { org: string; open: boolean; 
     { id: 'th-l', group: t.nav.commandPrefs, label: `${t.common.theme}: ${t.common.themeLight}`, icon: Sun, run: () => setTheme('light') },
     { id: 'th-d', group: t.nav.commandPrefs, label: `${t.common.theme}: ${t.common.themeDark}`, icon: Moon, run: () => setTheme('dark') },
     { id: 'th-s', group: t.nav.commandPrefs, label: `${t.common.theme}: ${t.common.themeSystem}`, icon: Monitor, run: () => setTheme('system') },
-    { id: 'lang', group: t.nav.commandPrefs, label: t.common.languageLabel, hint: lang === 'zh' ? 'English' : '中文', icon: Languages, run: () => setLang(lang === 'zh' ? 'en' : 'zh') },
+    ...SUPPORTED_LANGS.map((l) => ({
+      id: `lang-${l}`,
+      group: t.nav.commandPrefs,
+      label: `${t.nav.language}: ${LANG_META[l].label}`,
+      hint: l === lang ? '✓' : undefined,
+      icon: Languages,
+      run: () => setLang(l),
+    })),
   ]
   const needle = query.trim().toLowerCase()
   const shown = needle ? all.filter((c) => c.label.toLowerCase().includes(needle) || c.group.toLowerCase().includes(needle)) : all

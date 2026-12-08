@@ -37,7 +37,7 @@ import {
 } from '@/lib/project-topology'
 import type { AddServiceDependencyInput, Environment, LogLine, ServiceWithStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { useLang } from '@/i18n'
+import { localeFor, useLang } from '@/i18n'
 import { useProjectCanvasText } from '@/i18n/project-canvas'
 import { CopyButton, Dot } from './common'
 import { Button } from './ui/button'
@@ -244,7 +244,7 @@ export function ProjectCanvasDrawer({
     (iso: string) => {
       const ms = Date.parse(iso)
       if (!Number.isFinite(ms)) return '--:--:--'
-      return new Date(ms).toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en-GB', {
+      return new Date(ms).toLocaleTimeString(lang === 'en' ? 'en-GB' : localeFor(lang), {
         hour12: false,
         hour: '2-digit',
         minute: '2-digit',

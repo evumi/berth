@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { en } from './en'
+import { es } from './es'
+import { ja } from './ja'
 import { zh } from './zh'
 import { quotaText, quotaWarningText } from './index'
 
@@ -19,7 +21,7 @@ const legacy = {
 }
 
 describe('quotaText', () => {
-  for (const [name, t] of [['en', en], ['zh', zh]] as const) {
+  for (const [name, t] of [['en', en], ['zh', zh], ['ja', ja], ['es', es]] as const) {
     it(`${name}: current and legacy server messages`, () => {
       for (const msgs of [current, legacy]) {
         expect(quotaText(t, msgs.memory)).toBe(t.quota.errors.memory(3840, 3686))
@@ -45,8 +47,8 @@ describe('quotaWarningText', () => {
   const deploy =
     "deploying web: the org's configured memory limits total 3840 MB (replicas x memory limit, not memory in use), over the team memory budget of 3523 MB derived from worker hardware"
 
-  it('says the numbers and measured free memory in both languages', () => {
-    for (const t of [zh, en]) {
+  it('says the numbers and measured free memory in all languages', () => {
+    for (const t of [zh, en, ja, es]) {
       const s = quotaWarningText(t, save)!
       expect(s).toContain('3840')
       expect(s).toContain('3523')

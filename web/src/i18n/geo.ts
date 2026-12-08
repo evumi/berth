@@ -1,4 +1,4 @@
-import { useLang } from '.'
+import { pickLang, useLang } from '.'
 const zh = {
   plugins: '插件',
   firewall: '防火墙',
@@ -128,6 +128,138 @@ const en: typeof zh = {
     unavailable: 'Unavailable',
   },
 }
+const ja: typeof zh = {
+  plugins: 'プラグイン',
+  firewall: 'ファイアウォール',
+  javascript: 'JavaScript 拡張',
+  otel: 'OpenTelemetry',
+  title: '地域ルーティング',
+  description:
+    'リクエストが Ingress に到達した後、設定したリージョンの正常なレプリカへ優先的に転送します。DNS と CDN のエントリポイントは利用者が管理します。',
+  enable: '地域ルーティングを有効化',
+  save: '保存',
+  saved: '設定を保存しました',
+  source: 'IP 位置情報提供: DB-IP（CC BY 4.0）',
+  database: '国データベース',
+  cityDatabase: '都市データベース',
+  cityEnable: '都市レベルの位置情報ヘッダー',
+  cityHint:
+    'アプリへのリクエストに X-Berth-Client-City、-Region、-Latitude、-Longitude を付与します。Ingress ノードは国データベースに加えて DB-IP City Lite（展開後約 130 MB、毎月更新）をダウンロードしますが、国の判定は引き続き国データベースが使われます。精度は都市レベルまでで、モバイル回線では通信事業者の所在都市として判定されることがあります。',
+  cityOnly: '都市データベースがまだ読み込まれていません',
+  lifecycle:
+    'データは有効化後にダウンロードされます。稼働中のすべての Ingress ノードで検証・読み込みとルート確認が完了してから有効化されます。無効化するとリーダーをアンロードし、ディスクキャッシュは保持します。',
+  defaultNode: 'デフォルトのフォールバックノード',
+  automaticControl: '現在のコントロールノードを自動選択',
+  deletedNode: '（削除済みノード）',
+  fallback:
+    '地域が不明な場合や優先リージョンに正常なレプリカがない場合は、デフォルトノード上の同一サービス（自動選択時はリクエストを受信した Ingress ノードのローカルレプリカを優先）、次に他の正常なレプリカへ転送します。正常なレプリカがない場合は 503 を返します。',
+  country: '国・地域コード',
+  regions: 'リージョン優先順',
+  regionHint:
+    'カンマ区切り（例: us-west, sg）。先にノードページでリージョンを設定してください。',
+  add: 'リージョンルールを追加',
+  remove: '削除',
+  invalid:
+    '国コードは重複しない英大文字 2 文字にしてください。リージョンは英小文字・数字・ハイフンのみ、各 32 文字以内です。',
+  invalidCountry: '重複しない英大文字 2 文字で指定してください',
+  invalidRegions:
+    '各リージョンは英小文字で始まり、英小文字・数字・ハイフンのみ、32 文字以内、重複不可、最大 16 件です',
+  noNodes: '稼働中の Ingress ノードはありません',
+  noRules:
+    'リージョンルールはまだありません。有効化したサービスはデフォルトのフォールバック順を使用します。',
+  nodeRegion: 'ノードリージョン',
+  editRegion: 'リージョンを設定',
+  regionExample: '例: hk, sg, us-west（空欄で未設定）',
+  regionManual:
+    'サーバーの実際の設置場所を入力してください。IP による位置判定は概算であり、管理者の設定が優先されます。',
+  service: 'リージョン内レプリカを優先',
+  serviceHint:
+    '既存の正常なレプリカのみを選択し、自動スケールは行いません。各リージョンのレプリカの CPU・メモリ・データベース接続数は個別に計画してください。',
+  production: '本番環境',
+  previews: 'プレビュー環境',
+  pending: 'プラグインの準備がまだ完了していないため、通常のロードバランシングが動作しています。',
+  state: {
+    disabled: '無効',
+    disabling: '無効化中',
+    preparing: '準備中',
+    activating: 'ルート確認中',
+    active: '有効',
+    ready: 'データベース準備完了',
+    pending: 'ノード待機中',
+    offline: 'オフライン',
+    agent_too_old: 'Agent の更新または Edge の有効化が必要',
+    downloading: 'ダウンロード中',
+    verifying: '検証と読み込み中',
+    failed: '失敗',
+    unavailable: '利用不可',
+  },
+}
+const es: typeof zh = {
+  plugins: 'Complementos',
+  firewall: 'Firewall',
+  javascript: 'Extensiones JavaScript',
+  otel: 'OpenTelemetry',
+  title: 'Enrutamiento geográfico',
+  description:
+    'Cuando una solicitud llega a un nodo de entrada, prioriza las réplicas saludables en las regiones configuradas. Tú gestionas los puntos de entrada DNS y CDN.',
+  enable: 'Activar enrutamiento geográfico',
+  save: 'Guardar',
+  saved: 'Ajustes guardados',
+  source: 'Geolocalización IP por DB-IP (CC BY 4.0)',
+  database: 'Base de datos de países',
+  cityDatabase: 'Base de datos de ciudades',
+  cityEnable: 'Cabeceras de ubicación por ciudad',
+  cityHint:
+    'Añade X-Berth-Client-City, -Region, -Latitude y -Longitude a las solicitudes enviadas a tus aplicaciones. Los nodos de entrada descargan DB-IP City Lite (aprox. 130 MB descomprimido, actualización mensual) además de la base de países, que sigue determinando el país. Solo tiene precisión a nivel de ciudad; las redes móviles suelen resolverse a la ciudad del operador.',
+  cityOnly: 'La base de datos de ciudades todavía no está cargada',
+  lifecycle:
+    'Los datos se descargan solo tras activar la función. Todos los nodos de entrada en servicio deben verificarlos, cargarlos y confirmar las rutas antes de activarse. Al desactivarla se descarga el lector y se conserva la caché en disco.',
+  defaultNode: 'Nodo de respaldo predeterminado',
+  automaticControl: 'Seleccionar automáticamente el nodo de control actual',
+  deletedNode: '(nodo eliminado)',
+  fallback:
+    'Si la ubicación es desconocida o la región preferida no tiene réplicas saludables, se usa el mismo servicio en el nodo predeterminado (en selección automática, primero una réplica en el nodo de entrada que recibió la solicitud) y después otras réplicas saludables. Sin réplicas saludables devuelve 503.',
+  country: 'Código de país / territorio',
+  regions: 'Orden de preferencia de regiones',
+  regionHint:
+    'Separadas por comas, por ejemplo us-west, sg. Configura primero las regiones en los nodos.',
+  add: 'Añadir regla regional',
+  remove: 'Eliminar',
+  invalid:
+    'Usa códigos de país únicos de dos letras mayúsculas. Las regiones usan letras minúsculas, dígitos y guiones, hasta 32 caracteres.',
+  invalidCountry: 'Deben ser dos letras mayúsculas únicas',
+  invalidRegions:
+    'Cada región debe empezar por una letra minúscula, usar solo minúsculas, dígitos y guiones, ser única, tener hasta 32 caracteres y un máximo de 16 regiones',
+  noNodes: 'No hay nodos de entrada en servicio',
+  noRules:
+    'Todavía no hay reglas regionales. Los servicios activados usarán el orden de respaldo predeterminado.',
+  nodeRegion: 'Región del nodo',
+  editRegion: 'Configurar región',
+  regionExample: 'Por ejemplo hk, sg, us-west; vacío significa sin asignar',
+  regionManual:
+    'Indica la ubicación real de despliegue. La ubicación por IP es aproximada; la configuración del administrador prevalece.',
+  service: 'Priorizar réplicas regionales',
+  serviceHint:
+    'Usa las réplicas saludables existentes sin escalar automáticamente. Planifica por separado la CPU, la memoria y las conexiones de base de datos de cada réplica regional.',
+  production: 'Producción',
+  previews: 'Vistas previas',
+  pending: 'El complemento todavía no está listo. Sigue activo el balanceo de carga habitual.',
+  state: {
+    disabled: 'Desactivado',
+    disabling: 'Desactivando',
+    preparing: 'Preparando',
+    activating: 'Confirmando rutas',
+    active: 'Activo',
+    ready: 'Base de datos lista',
+    pending: 'Esperando al nodo',
+    offline: 'Desconectado',
+    agent_too_old: 'Actualiza el Agent o activa Edge',
+    downloading: 'Descargando',
+    verifying: 'Verificando y cargando',
+    failed: 'Con fallos',
+    unavailable: 'No disponible',
+  },
+}
 export function useGeoText() {
-  return useLang() === 'zh' ? zh : en
+  return pickLang(useLang(), { zh, en, ja, es })
 }

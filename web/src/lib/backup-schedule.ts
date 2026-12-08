@@ -1,4 +1,5 @@
 import type { BackupFrequency, BackupSchedule } from './types'
+import { localeFor, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 
 export const FREQUENCIES: BackupFrequency[] = ['hourly', 'daily', 'weekly', 'monthly', 'cron']
@@ -98,13 +99,13 @@ export function timezoneList(...keep: string[]): string[] {
   return [...set].sort((a, b) => (a === 'UTC' ? -1 : b === 'UTC' ? 1 : a.localeCompare(b)))
 }
 
-export function weekdayName(lang: 'zh' | 'en', d: number, style: 'long' | 'short' = 'long'): string {
+export function weekdayName(lang: Lang, d: number, style: 'long' | 'short' = 'long'): string {
   // 2023-01-01 was a Sunday.
-  return new Date(Date.UTC(2023, 0, 1 + d)).toLocaleDateString(lang === 'zh' ? 'zh-CN' : 'en-US', { weekday: style, timeZone: 'UTC' })
+  return new Date(Date.UTC(2023, 0, 1 + d)).toLocaleDateString(localeFor(lang), { weekday: style, timeZone: 'UTC' })
 }
 
 /** "Every Monday at 03:00 (UTC+8)". tz is the zone the schedule runs in (resolved, not ""). */
-export function describeSchedule(t: Messages, lang: 'zh' | 'en', s: BackupSchedule, tz: string, at?: Date): string {
+export function describeSchedule(t: Messages, lang: Lang, s: BackupSchedule, tz: string, at?: Date): string {
   const S = t.backups.sched.summary
   const time = hhmm(s.hour, s.minute)
   let text: string
@@ -117,7 +118,7 @@ export function describeSchedule(t: Messages, lang: 'zh' | 'en', s: BackupSchedu
       break
     case 'weekly': {
       const days = WEEK.filter((d) => s.weekdays?.includes(d))
-      text = days.length === 7 ? S.daily(time) : S.weekly(days.map((d) => weekdayName(lang, d, lang === 'zh' ? 'short' : 'long')).join(S.weekdaysJoin), time)
+      text = days.length === 7 ? S.daily(time) : S.weekly(days.map((d) => weekdayName(lang, d, lang === 'zh' || lang === 'ja' ? 'short' : 'long')).join(S.weekdaysJoin), time)
       break
     }
     case 'monthly':
@@ -131,10 +132,10 @@ export function describeSchedule(t: Messages, lang: 'zh' | 'en', s: BackupSchedu
 }
 
 /** "03:00 Mon 16 Nov" in the schedule's zone, for the next-runs list. */
-export function fmtRun(lang: 'zh' | 'en', iso: string, tz?: string): string {
+export function fmtRun(lang: Lang, iso: string, tz?: string): string {
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-GB', {
+  return d.toLocaleString(lang === 'en' ? 'en-GB' : localeFor(lang), {
     weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
     ...(tz ? { timeZone: tz } : {}),
   })

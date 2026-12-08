@@ -27,7 +27,7 @@ import { api } from '@/lib/api'
 import { q, qk } from '@/lib/queries'
 import type { Deployment, DeployEvent, DeployStatus, Environment, List, Service } from '@/lib/types'
 import { cn, fmtBytes, shortId, shortSha } from '@/lib/utils'
-import { useLang, useT, fmtDateTime, relTime } from '@/i18n'
+import { localeFor, useLang, useT, fmtDateTime, relTime } from '@/i18n'
 import { toastError } from '@/components/shell'
 import { isFrozenError, isScale, statusKey } from '@/lib/release'
 import { useReleaseText } from '@/i18n/release'
@@ -275,7 +275,7 @@ export function DeployTimeline({ events, loading, error, onRetry, className }: {
               {e.message}
             </span>
             <span className="whitespace-nowrap pt-1.5 font-mono text-xs tabular-nums text-description">
-              {new Date(e.at).toLocaleTimeString(lang === 'zh' ? 'zh-CN' : 'en', { hour12: false })}
+              {new Date(e.at).toLocaleTimeString(localeFor(lang), { hour12: false })}
             </span>
           </li>
         )

@@ -1,4 +1,4 @@
-import { useLang } from '.'
+import { pickLang, useLang } from '.'
 
 const zh = {
   exportTitle: '导出项目',
@@ -95,6 +95,101 @@ const en: typeof zh = {
   warnings: 'Import notes',
 }
 
+const ja: typeof zh = {
+  exportTitle: 'プロジェクトをエクスポート',
+  exportHint: 'プロジェクト設定、サービス、本番の環境変数名、カスタムドメインを 1 つのファイルとしてダウンロードし、他の組織やインスタンスへ移行できます。ファイルに ID は含まれません。',
+  includeValues: '環境変数の値を含める（暗号化）',
+  includeValuesHint: '値は指定したパスフレーズで暗号化されてファイルに保存され、平文は含まれません。エクスポートは監査ログに記録され、レート制限の対象となります。',
+  valuesMemberOnly: '環境変数の値をエクスポートできるのはメンバーとオーナーのみです。',
+  passphrase: '暗号化パスフレーズ',
+  passphraseHint: (n: number) => `${n} 文字以上。インポート時にも同じパスフレーズが必要です。Berth はパスフレーズを保存しません。`,
+  passphraseShort: (n: number) => `パスフレーズは ${n} 文字以上必要です`,
+  download: 'エクスポートをダウンロード',
+  exported: 'エクスポートファイルをダウンロードしました',
+  importNav: 'プロジェクトをインポート',
+  importTitle: 'プロジェクトをインポート',
+  importSubtitle: 'エクスポートファイルからプロジェクト、サービス、環境変数、ドメインを再作成します。変更計画を確認してから適用してください。',
+  file: 'エクスポートファイル',
+  upload: 'ファイルを選択',
+  tooBig: 'ファイルサイズが 4 MiB を超えています',
+  pastePlaceholder: 'berth-export.json を貼り付け（JSON または YAML）',
+  importPassphrase: 'ファイルの暗号化パスフレーズ',
+  importPassphraseHint: 'ファイルに暗号化された変数値が含まれています。パスフレーズを入力しない場合は変数名のみインポートされ、既存の変数は維持されます。',
+  conflict: '既存リソースとの競合時の処理',
+  policy: {
+    skip: { title: 'スキップ', body: '既存の設定をそのまま維持（デフォルト）' },
+    overwrite: { title: '上書き', body: 'ファイルの設定で既存リソースを更新' },
+    rename: { title: '名前を変更', body: 'プロジェクトまたはサービスのコピーを新しい名前で作成' },
+  },
+  check: '変更を確認',
+  planTitle: '変更計画',
+  planEmpty: 'ファイルを選択または貼り付けて確認すると、各リソースに対する処理内容が表示されます。',
+  apply: 'インポートを適用',
+  applied: 'インポートを適用しました',
+  nothing: '書き込む変更はありません',
+  summary: (s) => `新規 ${s.create} · 差分 ${s.update} · 変更なし ${s.unchanged} · 競合 ${s.conflict} · スキップ ${s.skipped}`,
+  values: {
+    none: 'ファイルに環境変数は含まれていません。',
+    excluded: 'ファイルに環境変数の値は含まれていません。新しい変数はスキップされるため、インポート後に設定してください。',
+    encrypted: 'ファイルに暗号化された変数値が含まれていますが、パスフレーズが指定されていないため新しい変数はスキップされます。',
+    imported: '変数値はパスフレーズで復号され、インポート先組織の鍵で再暗号化して保存されました。',
+  },
+  status: { create: '新規', update: '差分あり', unchanged: '変更なし', conflict: '競合' },
+  action: { create: '作成', update: '更新', rename: '名前変更', skip: 'スキップ', none: '変更なし' },
+  kind: { project: 'プロジェクト', environment: '環境', service: 'サービス', variable: '環境変数', domain: 'ドメイン' },
+  renamedTo: (s) => `新しい名前: ${s}`,
+  changes: (s) => `差分: ${s}`,
+  warnings: 'インポート時の注意',
+}
+
+const es: typeof zh = {
+  exportTitle: 'Exportar proyecto',
+  exportHint: 'Descarga la configuración del proyecto, los servicios, los nombres de variables de producción y los dominios personalizados en un solo archivo para migrarlos a otra organización o instancia. El archivo no contiene IDs.',
+  includeValues: 'Incluir valores de variables (cifrados)',
+  includeValuesHint: 'Los valores se cifran con una frase de contraseña que elijas; el archivo nunca contiene texto plano. La exportación se registra en auditoría y tiene límite de frecuencia.',
+  valuesMemberOnly: 'Solo los miembros y propietarios pueden exportar valores de variables.',
+  passphrase: 'Frase de contraseña de cifrado',
+  passphraseHint: (n: number) => `Al menos ${n} caracteres. La importación requiere la misma frase de contraseña; Berth no la guarda.`,
+  passphraseShort: (n: number) => `La frase de contraseña debe tener al menos ${n} caracteres`,
+  download: 'Descargar exportación',
+  exported: 'Exportación descargada',
+  importNav: 'Importar proyectos',
+  importTitle: 'Importar proyectos',
+  importSubtitle: 'Recrea proyectos, servicios, variables y dominios desde un archivo de exportación. Revisa el plan y luego aplícalo.',
+  file: 'Archivo de exportación',
+  upload: 'Elegir archivo',
+  tooBig: 'El archivo supera los 4 MiB',
+  pastePlaceholder: 'Pega berth-export.json (JSON o YAML)',
+  importPassphrase: 'Frase de contraseña del archivo',
+  importPassphraseHint: 'El archivo contiene valores cifrados. Sin la frase de contraseña solo se importan los nombres de variables y las existentes se mantienen.',
+  conflict: 'Recursos existentes con diferencias',
+  policy: {
+    skip: { title: 'Omitir', body: 'Conservar la configuración actual (predeterminado)' },
+    overwrite: { title: 'Sobrescribir', body: 'Actualizar los recursos existentes con los datos del archivo' },
+    rename: { title: 'Renombrar', body: 'Crear una copia del proyecto o servicio con un nombre nuevo' },
+  },
+  check: 'Revisar cambios',
+  planTitle: 'Plan de cambios',
+  planEmpty: 'Elige o pega un archivo y revísalo para ver qué ocurrirá con cada recurso.',
+  apply: 'Aplicar importación',
+  applied: 'Importación aplicada',
+  nothing: 'No hay cambios por escribir',
+  summary: (s) =>
+    `${s.create} ${s.create === 1 ? 'nuevo' : 'nuevos'} · ${s.update} ${s.update === 1 ? 'diferente' : 'diferentes'} · ${s.unchanged} sin cambios · ${s.conflict} ${s.conflict === 1 ? 'conflicto' : 'conflictos'} · ${s.skipped} ${s.skipped === 1 ? 'omitido' : 'omitidos'}`,
+  values: {
+    none: 'El archivo no contiene variables.',
+    excluded: 'El archivo no incluye valores: las variables nuevas se omiten y deberás configurarlas tras importar.',
+    encrypted: 'El archivo contiene valores cifrados pero no se indicó frase de contraseña: las variables nuevas se omiten.',
+    imported: 'Los valores se descifraron con la frase de contraseña y se guardaron cifrados con la clave de esta organización.',
+  },
+  status: { create: 'Nuevo', update: 'Diferente', unchanged: 'Sin cambios', conflict: 'Conflicto' },
+  action: { create: 'Crear', update: 'Actualizar', rename: 'Renombrar', skip: 'Omitir', none: 'Sin cambios' },
+  kind: { project: 'Proyecto', environment: 'Entorno', service: 'Servicio', variable: 'Variable', domain: 'Dominio' },
+  renamedTo: (s) => `como ${s}`,
+  changes: (s) => `Difiere en: ${s}`,
+  warnings: 'Notas de importación',
+}
+
 export function useTransferText() {
-  return useLang() === 'zh' ? zh : en
+  return pickLang(useLang(), { zh, en, ja, es })
 }

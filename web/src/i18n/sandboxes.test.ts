@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { sandboxesEn, sandboxesZh } from './sandboxes'
+import { sandboxesEn, sandboxesEs, sandboxesJa, sandboxesZh } from './sandboxes'
 
 function keys(o: unknown, p = ''): string[] {
   if (!o || typeof o !== 'object') return [p]
@@ -20,23 +20,32 @@ function withBackticks(o: unknown, p = ''): string[] {
   return Object.entries(o as Record<string, unknown>).flatMap(([k, v]) => withBackticks(v, `${p}.${k}`))
 }
 
+const ALL = [
+  ['zh', sandboxesZh],
+  ['en', sandboxesEn],
+  ['ja', sandboxesJa],
+  ['es', sandboxesEs],
+] as const
+
 describe('sandboxes i18n parity', () => {
-  it('zh and en have identical keys and no empty values', () => {
-    const z = new Set(keys(sandboxesZh))
-    const e = new Set(keys(sandboxesEn))
-    expect([...z].filter((k) => !e.has(k))).toEqual([])
-    expect([...e].filter((k) => !z.has(k))).toEqual([])
-    expect(empties(sandboxesZh)).toEqual([])
-    expect(empties(sandboxesEn)).toEqual([])
+  it('zh, en, ja, and es have identical keys and no empty values', () => {
+    const base = new Set(keys(sandboxesZh))
+    for (const [lang, dict] of ALL.slice(1)) {
+      const cur = new Set(keys(dict))
+      expect([...base].filter((k) => !cur.has(k)), `missing in ${lang}`).toEqual([])
+      expect([...cur].filter((k) => !base.has(k)), `extra in ${lang}`).toEqual([])
+    }
+    for (const [lang, dict] of ALL) expect(empties(dict), lang).toEqual([])
   })
 
   it('contains no raw Markdown backticks in plain strings (H11)', () => {
-    expect(withBackticks(sandboxesZh)).toEqual([])
-    expect(withBackticks(sandboxesEn)).toEqual([])
+    for (const [lang, dict] of ALL) expect(withBackticks(dict), lang).toEqual([])
   })
 
   it('uses role-neutral wording for read-only file access (L4)', () => {
     expect(sandboxesEn.files.viewerBlocked).not.toMatch(/\bViewers\b/i)
     expect(sandboxesZh.files.viewerBlocked).not.toContain('查看者')
+    expect(sandboxesJa.files.viewerBlocked).not.toContain('閲覧者')
+    expect(sandboxesEs.files.viewerBlocked).not.toMatch(/\bespectadores\b/i)
   })
 })

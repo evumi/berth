@@ -5,7 +5,7 @@ import { ArrowRight, Database, FileCode2, LayoutTemplate, Search } from 'lucide-
 import { api } from '@/lib/api'
 import { qk } from '@/lib/queries'
 import type { Template } from '@/lib/types'
-import { useLang, useT } from '@/i18n'
+import { pickLangWithFallback, useLang, useT } from '@/i18n'
 import { can, useOrgRole } from '@/components/shell'
 import { ErrorState, PageHeader } from '@/components/common'
 import { Badge } from '@/components/ui/badge'
@@ -29,7 +29,7 @@ function TemplatesPage() {
   const needle = filter.trim().toLowerCase()
   // Git templates are workers; they are created from 新建服务 → 新建云函数.
   const items = (list.data ?? []).filter(
-    (x) => x.kind !== 'git' && (!needle || x.name.toLowerCase().includes(needle) || x.description[lang].toLowerCase().includes(needle)),
+    (x) => x.kind !== 'git' && (!needle || x.name.toLowerCase().includes(needle) || (pickLangWithFallback(lang, x.description) || x.description.en).toLowerCase().includes(needle)),
   )
 
   return (
@@ -94,7 +94,7 @@ function TemplatesPage() {
                 )}
               </div>
               <div className="mt-3 text-md font-medium text-title">{tpl.name}</div>
-              <p className="mt-1 line-clamp-2 font-desc text-base text-description">{tpl.description[lang] || tpl.description.en}</p>
+              <p className="mt-1 line-clamp-2 font-desc text-base text-description">{pickLangWithFallback(lang, tpl.description) || tpl.description.en}</p>
               <div className="mt-auto flex items-center justify-between gap-2 pt-4 font-desc text-sm text-description">
                 <span>{t.templates.serviceCount(tpl.services.length + (tpl.database ? 1 : 0))}</span>
                 <span className="inline-flex items-center gap-1 font-sans font-medium text-title opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">

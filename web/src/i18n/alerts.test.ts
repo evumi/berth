@@ -2,20 +2,24 @@ import { describe, expect, it } from 'vitest'
 import { incidentValue } from '@/components/alerts'
 import { ALERT_KINDS } from '@/lib/alerts'
 import { NOTIFY_EVENTS } from '@/lib/types'
+import { localeFor } from './index'
 import { zh } from './zh'
 import { en } from './en'
+import { ja } from './ja'
+import { es } from './es'
 
-describe.each([['zh', zh], ['en', en]] as const)('%s alert text', (lang, t) => {
+describe.each([['zh', zh], ['en', en], ['ja', ja], ['es', es]] as const)('%s alert text', (lang, t) => {
   it('names, describes and summarizes every rule kind', () => {
+    const fmt = (n: number) => new Intl.NumberFormat(localeFor(lang), { maximumFractionDigits: 2 }).format(n)
     for (const kind of ALERT_KINDS) {
       expect(t.alerts.kinds[kind]?.name, kind).toBeTruthy()
       expect(t.alerts.kinds[kind]?.desc, kind).toBeTruthy()
       expect(t.alerts.summary[kind]?.('3', '5 min', '100'), kind).toBeTruthy()
     }
     expect(t.alerts.dialog.msUnit).toBeTruthy()
-    expect(incidentValue(t, lang, { kind: 'otel_p95_latency', value: 1500, threshold: 1000 })).toContain('1,500 ms')
+    expect(incidentValue(t, lang, { kind: 'otel_p95_latency', value: 1500, threshold: 1000 })).toContain(`${fmt(1500)} ms`)
     expect(incidentValue(t, lang, { kind: 'otel_dropped', value: 42, threshold: 10 })).toContain('42')
-    expect(incidentValue(t, lang, { kind: 'otel_error_rate', value: 8.5, threshold: 5 })).toContain('8.5%')
+    expect(incidentValue(t, lang, { kind: 'otel_error_rate', value: 8.5, threshold: 5 })).toContain(`${fmt(8.5)}%`)
     expect(incidentValue(t, lang, { kind: 'error_new', value: 3, threshold: 0 })).toContain('3')
     expect(incidentValue(t, lang, { kind: 'error_spike', value: 120, threshold: 50 })).toContain('120')
   })

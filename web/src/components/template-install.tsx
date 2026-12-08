@@ -9,7 +9,7 @@ import { q, qk } from '@/lib/queries'
 import { workerKeys } from '@/lib/worker'
 import type { ImportResult, PlannedService, Template, TemplateDatabase, TemplateDatabaseChoice } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { errorText, useLang, useT } from '@/i18n'
+import { errorText, pickLangWithFallback, useLang, useT } from '@/i18n'
 import { PlannedList, WarningList } from '@/components/import-plan'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -261,7 +261,7 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
           <div className="flex flex-col gap-5">
             {intro}
             <div className="flex flex-col gap-1">
-              <p className="font-desc text-base text-body">{tpl.description[lang] || tpl.description.en}</p>
+              <p className="font-desc text-base text-body">{pickLangWithFallback(lang, tpl.description) || tpl.description.en}</p>
               {(() => {
                 const href = tpl.website && /^https?:\/\//i.test(tpl.website) ? tpl.website : undefined
                 return href ? (
@@ -291,7 +291,7 @@ export function TemplateInstallDialog({ org, project, tpl, onClose, onDone, intr
                       </span>
                     }
                     htmlFor={`tv-${v.key}`}
-                    hint={v.description[lang] || v.description.en}
+                    hint={pickLangWithFallback(lang, v.description) || v.description.en}
                     error={fieldErr(v.key)}
                   >
                     <Input

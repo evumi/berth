@@ -34,5 +34,37 @@ const en: typeof zh = {
   retry: 'Retry', notFoundTitle: 'No such docs page', notFoundBody: 'This address is not part of the docs. Pick a page from the menu or open the command reference.',
   commandsLink: 'Command reference',
 }
-export const docsText = { zh, en }
+const ja: typeof zh = {
+  docs: 'ドキュメント', home: 'Berth ホーム', benchmark: 'ベンチマーク', console: 'コンソール', menu: 'メニュー', openMenu: 'メニューを開く', closeMenu: 'メニューを閉じる', github: 'GitHub', issues: 'Issues',
+  navLabel: 'ドキュメント目次', search: 'コマンドを検索', searchHint: '/ キーで検索',
+  start: 'はじめに', mcp: 'MCP', apps: 'アプリ', platform: 'プラットフォーム', llms: 'llms.txt', reference: 'コマンドリファレンス', noMatch: '一致するコマンドがありません。',
+  onThisPage: 'このページの内容', viewLabel: '表示形式', viewPage: 'ページ', viewMarkdown: 'Markdown',
+  copyMarkdown: 'Markdown をコピー', copyPrompt: 'プロンプトをコピー', copied: 'コピーしました', copyFailed: 'コピーできませんでした。手動でテキストを選択してください。',
+  markdownLoading: 'Markdown を読み込み中', previous: '前のページ', next: '次のページ', previousCommand: '前へ', nextCommand: '次へ',
+  prompt: '{url} を読み、その内容に従って {panel} の Berth パネルを操作してください。',
+  indexTitle: 'コマンドリファレンス', indexLead: 'すべての berth コマンドをグループ別に一覧表示し、呼び出す API ルートと必要な OAuth スコープを示します。各コマンドに個別ページがあります。',
+  scopes: 'スコープ', commandCol: 'コマンド', routeCol: 'ルート', scopeCol: 'スコープ', commandCount: (n: number) => `${n} コマンド`,
+  defaultScopes: '`berth login` がデフォルトで要求', highRiskScopes: '高リスク：デフォルトでは要求されません。`berth login --scopes` で追加してください',
+  paramsDefault: 'デフォルト', required: '必須', mcpTool: 'MCP',
+  missingTitle: 'ドキュメントデータがまだ生成されていません', missingBody: 'リポジトリのルートで make docs-data を実行してからページを再読み込みしてください。',
+  retry: '再試行', notFoundTitle: 'ドキュメントページが見つかりません', notFoundBody: 'このアドレスはドキュメントに含まれていません。メニューからページを選ぶか、コマンドリファレンスを開いてください。',
+  commandsLink: 'コマンドリファレンス',
+}
+const es: typeof zh = {
+  docs: 'Documentación', home: 'Inicio de Berth', benchmark: 'Benchmark', console: 'Consola', menu: 'Menú', openMenu: 'Abrir el menú', closeMenu: 'Cerrar el menú', github: 'GitHub', issues: 'Issues',
+  navLabel: 'Documentación', search: 'Buscar comandos', searchHint: 'Pulsa / para buscar',
+  start: 'Primeros pasos', mcp: 'MCP', apps: 'Aplicaciones', platform: 'Plataforma', llms: 'llms.txt', reference: 'Referencia de comandos', noMatch: 'No hay comandos que coincidan.',
+  onThisPage: 'En esta página', viewLabel: 'Ver como', viewPage: 'Página', viewMarkdown: 'Markdown',
+  copyMarkdown: 'Copiar Markdown', copyPrompt: 'Copiar prompt', copied: 'Copiado', copyFailed: 'Error al copiar. Selecciona el texto manualmente.',
+  markdownLoading: 'Cargando Markdown', previous: 'Anterior', next: 'Siguiente', previousCommand: 'Anterior', nextCommand: 'Siguiente',
+  prompt: 'Lee {url} y síguelo para operar mi panel de Berth en {panel}.',
+  indexTitle: 'Referencia de comandos', indexLead: 'Todos los comandos de berth agrupados, con la ruta API que llaman y el alcance OAuth necesario. Cada comando tiene su propia página.',
+  scopes: 'Alcances', commandCol: 'Comando', routeCol: 'Ruta', scopeCol: 'Alcance', commandCount: (n: number) => (n === 1 ? '1 comando' : `${n} comandos`),
+  defaultScopes: '`berth login` solicita estos por defecto', highRiskScopes: 'Alto riesgo: nunca se solicitan por defecto; añádelos con `berth login --scopes`',
+  paramsDefault: 'Predeterminado', required: 'Obligatorio', mcpTool: 'MCP',
+  missingTitle: 'Los datos de la documentación aún no se han generado', missingBody: 'Ejecuta make docs-data en la raíz del repositorio y vuelve a cargar la página.',
+  retry: 'Reintentar', notFoundTitle: 'Página de documentación no encontrada', notFoundBody: 'Esta dirección no forma parte de la documentación. Elige una página del menú o abre la referencia de comandos.',
+  commandsLink: 'Referencia de comandos',
+}
+export const docsText = { zh, en, ja, es }
 export function useDocsText() { return docsText[useLang()] }

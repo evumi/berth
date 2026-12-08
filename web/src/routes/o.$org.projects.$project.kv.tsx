@@ -9,7 +9,7 @@ import { RegionSwitcher } from '@/components/region-switcher'
 import { KV_SNIPPETS, base64ToUtf8, expires, isBase64, parseTtl, utf8ToBase64, type KvSnippetId } from '@/lib/capabilities'
 import { isRegional, resolveRegion, sameQueryOtherCell, selectedCell } from '@/lib/valkey-cells'
 import { fmtBytes } from '@/lib/utils'
-import { errorText, useLang, useT } from '@/i18n'
+import { errorText, pickLang, useLang, useT } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import { can, toastError, useOrgRole } from '@/components/shell'
 import { pageDefaults } from '@/components/route-defaults'
@@ -463,7 +463,12 @@ function KvConnect() {
       <CardHeader className={SEC_HEAD} description={t.kv.connectBody} />
       <CardBody className={`${SEC_BODY} flex flex-col gap-3`}>
         <dl className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(100%,20rem),1fr))] gap-4 rounded-lg bg-fill-weak p-4">
-          <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_URL</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{locale === 'zh' ? 'Redis 连接地址，包含当前环境的认证信息。由平台在部署时注入。' : 'Redis connection URL with credentials for this environment, injected at deployment.'}</dd></div>
+          <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_URL</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{pickLang(locale, {
+            zh: 'Redis 连接地址，包含当前环境的认证信息。由平台在部署时注入。',
+            en: 'Redis connection URL with credentials for this environment, injected at deployment.',
+            ja: '現在の環境の認証情報を含む Redis 接続 URL です。デプロイ時にプラットフォームが注入します。',
+            es: 'URL de conexión de Redis con credenciales para este entorno, inyectada durante el despliegue.',
+          })}</dd></div>
           <div className="min-w-0"><dt className="whitespace-nowrap font-mono text-sm text-title">BERTH_KV_PREFIX</dt><dd className="mt-2 font-desc text-sm leading-relaxed text-description">{t.kv.prefixNote}</dd></div>
         </dl>
         <CodeBlock

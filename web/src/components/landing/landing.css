@@ -36,6 +36,8 @@
   border-radius: var(--r-xs); transition: color 200ms var(--ease-in-out);
 }
 .ld[data-lang='en'] .ld-clause { font-size: clamp(26px, 2.5vw, 36px); }
+.ld[data-lang='ja'] .ld-clause,
+.ld[data-lang='es'] .ld-clause { font-size: clamp(24px, 2.3vw, 34px); }
 .ld-srow { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; gap: 8px 24px; padding: 16px 24px; border-top: 1px solid var(--border-light); }
 .ld-srow-strong { border-top-color: var(--border); }
 .ld-srow-2 { grid-template-columns: 112px minmax(0, 1fr); }

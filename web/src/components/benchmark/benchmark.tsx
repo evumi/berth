@@ -4,7 +4,7 @@ import { Activity, ArrowRight, ChevronDown, ShieldCheck } from 'lucide-react'
 import { Dot, Lockup, Logo } from '@/components/common'
 import { LangToggle, ThemeToggle } from '@/components/shell'
 import { Button, buttonVariants } from '@/components/ui/button'
-import { setLang, useLang } from '@/i18n'
+import { LANG_META, SUPPORTED_LANGS, setLang, useLang } from '@/i18n'
 import { useBenchmarkText } from '@/i18n/benchmark'
 import { cn } from '@/lib/utils'
 import '../landing/landing.css'
@@ -1063,8 +1063,8 @@ export default function BenchmarkPage() {
           >
             {t.footIssues}
           </a>
-          <span role="group" aria-label={t.langLabel} className="inline-flex items-center gap-4">
-            {(['zh', 'en'] as const).map((l) => (
+          <span role="group" aria-label={t.langLabel} className="inline-flex flex-wrap items-center gap-4">
+            {SUPPORTED_LANGS.map((l) => (
               <button
                 key={l}
                 type="button"
@@ -1075,7 +1075,7 @@ export default function BenchmarkPage() {
                   lang === l ? 'font-medium text-title' : 'text-subtitle hover:text-title',
                 )}
               >
-                {l === 'zh' ? t.langZh : t.langEn}
+                {LANG_META[l].label}
               </button>
             ))}
           </span>

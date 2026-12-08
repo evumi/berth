@@ -26,7 +26,7 @@ import {
 import { normalizeRole, type Environment, type List } from '@/lib/types'
 import { fromLocalInput, toLocalInput } from '@/lib/release'
 import { cn } from '@/lib/utils'
-import { errorText, fmtDateTime, relTime, useLang, useT, type Lang } from '@/i18n'
+import { errorText, fmtDateTime, localeFor, relTime, useLang, useT, type Lang } from '@/i18n'
 import type { Messages } from '@/i18n/zh'
 import {
   can,
@@ -72,7 +72,7 @@ export function fmtSpan(t: Messages, ms: number): string {
 }
 
 function fmtNum(lang: Lang, n: number): string {
-  return new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en', { maximumFractionDigits: 2 }).format(n)
+  return new Intl.NumberFormat(localeFor(lang), { maximumFractionDigits: 2 }).format(n)
 }
 
 export function kindName(t: Messages, kind: string): string {

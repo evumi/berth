@@ -1,6 +1,7 @@
 import * as React from 'react'
 import { Popover as P } from 'radix-ui'
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react'
+import { localeFor, type Lang } from '@/i18n'
 import { addDays, addMonths, monthGrid, parseYMD, today, ymd } from '@/lib/calendar'
 import { cn } from '@/lib/utils'
 import { Button } from './button'
@@ -29,7 +30,7 @@ export function DatePicker({
   value: string
   onChange: (v: string) => void
   disabled?: boolean
-  lang: 'zh' | 'en'
+  lang: Lang
   labels: { previous: string; next: string; choose: string }
   /** The first and last day that can be chosen ("YYYY-MM-DD"); days outside are shown, disabled. */
   min?: string
@@ -38,7 +39,7 @@ export function DatePicker({
   'aria-invalid'?: boolean
   'aria-label'?: string
 }) {
-  const locale = lang === 'zh' ? 'zh-CN' : 'en-US'
+  const locale = localeFor(lang)
   const [open, setOpen] = React.useState(false)
   const now = today()
   // The day the keyboard is on; also decides which month shows.

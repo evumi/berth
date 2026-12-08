@@ -1,3 +1,4 @@
+import { pickLang, type Lang } from '@/i18n'
 import type { OTelOverviewItem, OTelServiceMapEdge } from './otel'
 import type { StorageView } from './storage'
 import type {
@@ -133,7 +134,7 @@ export interface ProjectCanvasEdge {
 export interface ProjectTopologyInput {
   services: ServiceWithStatus[]
   environmentId?: string
-  locale?: 'en' | 'zh'
+  locale?: Lang
   dbLinks?: Record<string, DatabaseView | undefined>
   sharedDatabases?: SharedDatabase[]
   declaredDependencies?: ServiceDependency[]
@@ -236,33 +237,132 @@ export function classifyServiceNodeKind(svc: ServiceWithStatus): CanvasNodeKind 
   return 'app'
 }
 
-export function formatServiceSubtitle(svc: ServiceWithStatus, locale: 'en' | 'zh' = 'en'): string {
-  const zh = locale === 'zh'
-  if (svc.d2) return zh ? '数据库 · libSQL (D2)' : 'Database · libSQL (D2)'
+const topologyCopy = {
+  zh: {
+    database: '数据库',
+    workerEdge: 'Worker · 边缘函数',
+    staticSpa: '静态站点 · SPA',
+    workerBg: '后台任务',
+    workerBgPrefix: '后台任务',
+    app: '应用',
+    backupHourly: '每小时备份',
+    backupWeekly: (hh: string, mm: string) => `每周 ${hh}:${mm} 备份`,
+    backupDaily: (hh: string, mm: string) => `每日 ${hh}:${mm} 备份`,
+    backupScheduled: '定时备份',
+    httpsIngress: 'HTTPS 入口',
+    sharedSub: (kind: string, project: string) => `共享 ${kind} · ${project}`,
+    sharedEdge: (kind: string) => `共享 · ${kind}`,
+    objectStorage: '对象存储',
+    buckets: (n: number) => `S3 · ${n} 个存储桶`,
+    d2Name: 'D2 数据库',
+    d2Sub: '数据库 · libSQL',
+    cronName: '定时任务',
+    cronJobs: (n: number) => `调度器 · ${n} 个任务`,
+    cronEmpty: '定时任务',
+    internalDep: '内部依赖',
+    env: '环境变量',
+  },
+  en: {
+    database: 'Database',
+    workerEdge: 'Worker · Edge',
+    staticSpa: 'Static · SPA',
+    workerBg: 'Worker · Background',
+    workerBgPrefix: 'Worker',
+    app: 'Application',
+    backupHourly: 'backup hourly',
+    backupWeekly: (hh: string, mm: string) => `backup weekly ${hh}:${mm}`,
+    backupDaily: (hh: string, mm: string) => `backup daily ${hh}:${mm}`,
+    backupScheduled: 'backup scheduled',
+    httpsIngress: 'HTTPS Ingress',
+    sharedSub: (kind: string, project: string) => `Shared ${kind} · ${project}`,
+    sharedEdge: (kind: string) => `Shared · ${kind}`,
+    objectStorage: 'Object Storage',
+    buckets: (n: number) => `S3 · ${n} ${n === 1 ? 'bucket' : 'buckets'}`,
+    d2Name: 'D2 Database',
+    d2Sub: 'Database · libSQL',
+    cronName: 'Cron',
+    cronJobs: (n: number) => `Scheduler · ${n} ${n === 1 ? 'job' : 'jobs'}`,
+    cronEmpty: 'Scheduled Jobs',
+    internalDep: 'Internal',
+    env: 'Env',
+  },
+  ja: {
+    database: 'データベース',
+    workerEdge: 'Worker · エッジ関数',
+    staticSpa: '静的サイト · SPA',
+    workerBg: 'バックグラウンド Worker',
+    workerBgPrefix: 'Worker',
+    app: 'アプリ',
+    backupHourly: '毎時バックアップ',
+    backupWeekly: (hh: string, mm: string) => `毎週 ${hh}:${mm} バックアップ`,
+    backupDaily: (hh: string, mm: string) => `毎日 ${hh}:${mm} バックアップ`,
+    backupScheduled: '定期バックアップ',
+    httpsIngress: 'HTTPS Ingress',
+    sharedSub: (kind: string, project: string) => `共有 ${kind} · ${project}`,
+    sharedEdge: (kind: string) => `共有 · ${kind}`,
+    objectStorage: 'オブジェクトストレージ',
+    buckets: (n: number) => `S3 · ${n} バケット`,
+    d2Name: 'D2 データベース',
+    d2Sub: 'データベース · libSQL',
+    cronName: 'Cron',
+    cronJobs: (n: number) => `スケジューラー · ${n} ジョブ`,
+    cronEmpty: 'スケジュールジョブ',
+    internalDep: '内部依存',
+    env: '環境変数',
+  },
+  es: {
+    database: 'Base de datos',
+    workerEdge: 'Worker · Edge',
+    staticSpa: 'Sitio estático · SPA',
+    workerBg: 'Worker · Segundo plano',
+    workerBgPrefix: 'Worker',
+    app: 'Aplicación',
+    backupHourly: 'respaldo cada hora',
+    backupWeekly: (hh: string, mm: string) => `respaldo semanal ${hh}:${mm}`,
+    backupDaily: (hh: string, mm: string) => `respaldo diario ${hh}:${mm}`,
+    backupScheduled: 'respaldo programado',
+    httpsIngress: 'Ingress HTTPS',
+    sharedSub: (kind: string, project: string) => `Compartida ${kind} · ${project}`,
+    sharedEdge: (kind: string) => `Compartida · ${kind}`,
+    objectStorage: 'Almacenamiento de objetos',
+    buckets: (n: number) => `S3 · ${n} ${n === 1 ? 'bucket' : 'buckets'}`,
+    d2Name: 'Base de datos D2',
+    d2Sub: 'Base de datos · libSQL',
+    cronName: 'Cron',
+    cronJobs: (n: number) => `Planificador · ${n} ${n === 1 ? 'tarea' : 'tareas'}`,
+    cronEmpty: 'Tareas programadas',
+    internalDep: 'Interna',
+    env: 'Variables',
+  },
+}
+
+export function formatServiceSubtitle(svc: ServiceWithStatus, locale: Lang = 'en'): string {
+  const c = pickLang(locale, topologyCopy)
+  if (svc.d2) return `${c.database} · libSQL (D2)`
   if (svc.source.type === 'database') {
     const rawKind = (svc.source.database_kind || 'database').toLowerCase()
-    const label = DB_KIND_LABELS[rawKind] ?? (svc.source.database_kind || (zh ? '数据库' : 'Database'))
+    const label = DB_KIND_LABELS[rawKind] ?? (svc.source.database_kind || c.database)
     const ver = svc.source.database_version?.trim()
-    return `${zh ? '数据库' : 'Database'} · ${ver ? `${label} ${ver}` : label}`
+    return `${c.database} · ${ver ? `${label} ${ver}` : label}`
   }
   if (svc.source.type === 'compose' || svc.source.compose_file) {
     return svc.source.compose_service ? `Compose · ${svc.source.compose_service}` : 'Compose'
   }
-  if (svc.source.type === 'worker') return zh ? 'Worker · 边缘函数' : 'Worker · Edge'
-  if (svc.kind === 'static') return zh ? '静态站点 · SPA' : 'Static · SPA'
+  if (svc.source.type === 'worker') return c.workerEdge
+  if (svc.kind === 'static') return c.staticSpa
   if (svc.kind === 'background') {
     if (svc.source.type === 'image' && svc.source.image) {
-      return `${zh ? '后台任务' : 'Worker'} · ${shortImageName(svc.source.image)}`
+      return `${c.workerBgPrefix} · ${shortImageName(svc.source.image)}`
     }
-    return zh ? '后台任务' : 'Worker · Background'
+    return c.workerBg
   }
   if (svc.source.type === 'git') {
-    return `${zh ? '应用' : 'Application'} · ${svc.source.dockerfile_path ? 'Dockerfile' : 'Railpack'}`
+    return `${c.app} · ${svc.source.dockerfile_path ? 'Dockerfile' : 'Railpack'}`
   }
   if (svc.source.type === 'image' && svc.source.image) {
-    return `${zh ? '应用' : 'Application'} · ${shortImageName(svc.source.image)}`
+    return `${c.app} · ${shortImageName(svc.source.image)}`
   }
-  return zh ? '应用' : 'Application'
+  return c.app
 }
 
 export function shortImageName(image: string): string {
@@ -280,23 +380,23 @@ export function formatVolumeSummary(svc: ServiceWithStatus): string | undefined 
   return `${name}${size}${extra}`
 }
 
-export function formatBackupSummary(db?: DatabaseView, locale: 'en' | 'zh' = 'en'): string | undefined {
+export function formatBackupSummary(db?: DatabaseView, locale: Lang = 'en'): string | undefined {
   if (!db) return undefined
-  const zh = locale === 'zh'
+  const c = pickLang(locale, topologyCopy)
   const sched = db.backup_schedule
   if (sched?.enabled) {
     if (sched.hour !== undefined && sched.hour >= 0) {
       const hh = String(sched.hour).padStart(2, '0')
       const mm = String(sched.minute ?? 0).padStart(2, '0')
-      if (sched.frequency === 'hourly') return zh ? '每小时备份' : 'backup hourly'
-      if (sched.frequency === 'weekly') return zh ? `每周 ${hh}:${mm} 备份` : `backup weekly ${hh}:${mm}`
-      return zh ? `每日 ${hh}:${mm} 备份` : `backup daily ${hh}:${mm}`
+      if (sched.frequency === 'hourly') return c.backupHourly
+      if (sched.frequency === 'weekly') return c.backupWeekly(hh, mm)
+      return c.backupDaily(hh, mm)
     }
-    return zh ? '定时备份' : 'backup scheduled'
+    return c.backupScheduled
   }
   if (typeof db.backup_hour === 'number' && db.backup_hour >= 0 && db.backup_hour <= 23) {
     const hh = String(db.backup_hour).padStart(2, '0')
-    return zh ? `每日 ${hh}:00 备份` : `backup daily ${hh}:00`
+    return c.backupDaily(hh, '00')
   }
   return undefined
 }
@@ -354,7 +454,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     otelEdges = [],
     otelOverview = [],
   } = input
-  const zh = locale === 'zh'
+  const c = pickLang(locale, topologyCopy)
 
   const nodeMap = new Map<string, ProjectCanvasNode>()
   const edges: ProjectCanvasEdge[] = []
@@ -417,7 +517,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
         id: domainNodeId,
         kind: 'domain',
         name: host,
-        subtitle: zh ? 'HTTPS 入口' : 'HTTPS Ingress',
+        subtitle: c.httpsIngress,
         publicUrl: safeUrl,
         domainHost: host,
         targetServiceId: svc.id,
@@ -477,7 +577,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
       id: nodeId,
       kind: 'shared_database',
       name: sdb.name,
-      subtitle: zh ? `共享 ${kindLabel} · ${sdb.project_name}` : `Shared ${kindLabel} · ${sdb.project_name}`,
+      subtitle: c.sharedSub(kindLabel, sdb.project_name),
       sharedDb: sdb,
       runtimeState: 'running',
       replicas: 1,
@@ -491,7 +591,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
         source: consumerId,
         target: nodeId,
         kind: 'db_link',
-        label: zh ? `共享 · ${kindLabel}` : `Shared · ${kindLabel}`,
+        label: c.sharedEdge(kindLabel),
         animated: consumerNode?.runtimeState === 'building',
         removable: true,
         dbId: sdb.id,
@@ -511,13 +611,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     nodeMap.set(sNodeId, {
       id: sNodeId,
       kind: 'storage',
-      name: zh ? '对象存储' : 'Object Storage',
-      subtitle:
-        buckets > 0
-          ? zh
-            ? `S3 · ${buckets} 个存储桶`
-            : `S3 · ${buckets} ${buckets === 1 ? 'bucket' : 'buckets'}`
-          : 'S3 · VaultS3',
+      name: c.objectStorage,
+      subtitle: buckets > 0 ? c.buckets(buckets) : 'S3 · VaultS3',
       runtimeState:
         status === 'ready' || status === 'none'
           ? 'running'
@@ -564,8 +659,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     nodeMap.set(d2TargetId, {
       id: d2TargetId,
       kind: 'd2',
-      name: zh ? 'D2 数据库' : 'D2 Database',
-      subtitle: zh ? '数据库 · libSQL' : 'Database · libSQL',
+      name: c.d2Name,
+      subtitle: c.d2Sub,
       runtimeState: st === 'ready' ? 'running' : st === 'failed' ? 'failed' : st === 'disabled' ? 'idle' : 'building',
       replicas: 1,
       readyInstances: st === 'ready' ? 1 : 0,
@@ -645,15 +740,8 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     nodeMap.set(cronId, {
       id: cronId,
       kind: 'cron',
-      name: zh ? '定时任务' : 'Cron',
-      subtitle:
-        cronJobs.length > 0
-          ? zh
-            ? `调度器 · ${cronJobs.length} 个任务`
-            : `Scheduler · ${cronJobs.length} ${cronJobs.length === 1 ? 'job' : 'jobs'}`
-          : zh
-            ? '定时任务'
-            : 'Scheduled Jobs',
+      name: c.cronName,
+      subtitle: cronJobs.length > 0 ? c.cronJobs(cronJobs.length) : c.cronEmpty,
       runtimeState: 'running',
       replicas: 1,
       readyInstances: 1,
@@ -690,7 +778,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
     ) {
       continue
     }
-    const defaultLabel = dstNode.service?.port ? `:${dstNode.service.port}` : zh ? '内部依赖' : 'Internal'
+    const defaultLabel = dstNode.service?.port ? `:${dstNode.service.port}` : c.internalDep
     pushEdge({
       id: `dep:${dep.source_service_id}->${dep.target_service_id}`,
       source: dep.source_service_id,
@@ -707,7 +795,7 @@ export function buildProjectTopology(input: ProjectTopologyInput): ProjectTopolo
   // 6. Auto-discover dependencies inferred from effective environment variable hostname references
   // (e.g. SLUICE_DB -> postgres, SLUICE_UPSTREAM_BASE_URL -> magpie-us).
   const formatViaKeys = (keys: string[]): string => {
-    if (keys.length === 0) return zh ? '环境变量' : 'Env'
+    if (keys.length === 0) return c.env
     return keys.length === 1 ? keys[0]! : `${keys[0]!} +${keys.length - 1}`
   }
   for (const ref of inferredReferences) {
