@@ -385,7 +385,17 @@ func TestCrossTenant(t *testing.T) {
 			notFound(t, sb.CreateDomain(ctx, &core.Domain{ServiceID: a.service.ID, EnvironmentID: b.prod.ID, Hostname: "x1.example.com"}))
 			notFound(t, sb.CreateDomain(ctx, &core.Domain{ServiceID: b.service.ID, EnvironmentID: a.prod.ID, Hostname: "x2.example.com"}))
 		},
-		"Domains": func(t *testing.T) { l, err := sb.Domains(ctx, a.service.ID, ""); must(t, err); noA(t, l) },
+		"Domains": func(t *testing.T) {
+			l, err := sb.Domains(ctx, a.service.ID, "")
+			must(t, err)
+			noA(t, l)
+			byEnv, err := sb.Domains(ctx, "", a.prod.ID)
+			must(t, err)
+			noA(t, byEnv)
+			all, err := sb.Domains(ctx, "", "")
+			must(t, err)
+			noA(t, all)
+		},
 		"UpdateDomain": func(t *testing.T) {
 			notFound(t, sb.UpdateDomain(ctx, &core.Domain{ID: a.domain.ID, CertStatus: "failed"}))
 		},

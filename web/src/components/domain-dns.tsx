@@ -219,7 +219,7 @@ export function DomainDNSDetails({
       {dns?.warnings && dns.warnings.length > 0 && (
         <Callout tone="warn" title={t.domains.warnings}>
           <ul className="list-disc pl-4">
-            {dns.warnings.map((w) => <li key={w.code} data-code={w.code}>{w.message}</li>)}
+            {dns.warnings.map((w) => <li key={w.code} data-code={w.code}>{t.domains.dnsWarning[w.code] ?? w.message}</li>)}
           </ul>
         </Callout>
       )}
@@ -292,7 +292,7 @@ function DomainAutoDNS({
           {line && <span className={`ml-2 [overflow-wrap:anywhere] ${tone}`}>{line}</span>}
           {(auto.status === 'failed' || auto.status === 'off') && auto.message && <p className="mt-0.5 text-description [overflow-wrap:anywhere]">{auto.message}</p>}
         </div>
-        {canWrite && (
+        {canWrite && auto.status !== 'no_provider' && auto.status !== 'ambiguous' && (
           <div className="flex items-center gap-2">
             {retry && (
               <Button size="sm" variant="ghost" loading={pending} onClick={() => onAuto?.(true)}>

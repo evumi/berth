@@ -154,6 +154,42 @@ func (o userOrg) QuotaServices(ctx context.Context, projectID string) ([]core.Se
 	return o.OrgStore.Services(ctx, projectID)
 }
 
+// Domains hides domains of platform-managed services from user-facing APIs.
+func (o userOrg) Domains(ctx context.Context, serviceID, envID string) ([]core.Domain, error) {
+	if serviceID != "" && o.platform(ctx, serviceID) {
+		return nil, hidden(serviceID)
+	}
+	ds, err := o.OrgStore.Domains(ctx, serviceID, envID)
+	if err != nil || serviceID != "" {
+		return ds, err
+	}
+	return o.visibleDomains(ctx, ds), nil
+}
+
+func (o userOrg) ProjectDomains(ctx context.Context, projectID string) ([]core.Domain, error) {
+	ds, err := o.OrgStore.ProjectDomains(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	return o.visibleDomains(ctx, ds), nil
+}
+
+func (o userOrg) visibleDomains(ctx context.Context, ds []core.Domain) []core.Domain {
+	out := ds[:0]
+	known := map[string]bool{}
+	for _, d := range ds {
+		p, ok := known[d.ServiceID]
+		if !ok {
+			p = o.platform(ctx, d.ServiceID)
+			known[d.ServiceID] = p
+		}
+		if !p {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // Storage domains are managed through the bucket-scoped API, which also protects the
 // generated endpoint from removal. In particular an attached service is otherwise visible.
 func (o userOrg) DeleteDomain(ctx context.Context, id string) error {
@@ -172,7 +208,7 @@ func (o userOrg) DeleteDomain(ctx context.Context, id string) error {
 				return err
 			}
 			for _, d := range ds {
-				if d.ID == id && (d.StorageEndpoint || d.StorageBucket != "") {
+				if d.ID == id && isStorageDomain(d) {
 					return hidden(id)
 				}
 			}

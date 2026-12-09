@@ -210,6 +210,9 @@ func (s *server) resolveProjectID(r *http.Request) (string, error) {
 		}
 		for _, dom := range ds {
 			if dom.ID == id {
+				if isStorageDomain(dom) {
+					return "", notFound("domain")
+				}
 				svc, err := os.Service(ctx, dom.ServiceID)
 				if err != nil {
 					return "", err
@@ -730,14 +733,23 @@ func (o scopedOrg) CreateDomain(ctx context.Context, d *core.Domain) error {
 	if _, err := o.serviceProject(ctx, d.ServiceID); err != nil {
 		return err
 	}
+	if _, err := o.envProject(ctx, d.EnvironmentID); err != nil {
+		return err
+	}
 	return o.OrgStore.CreateDomain(ctx, d)
 }
 
 func (o scopedOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
-	if _, err := o.serviceProject(ctx, d.ServiceID); err != nil {
+	ds, err := o.Domains(ctx, "", "")
+	if err != nil {
 		return err
 	}
-	return o.OrgStore.UpdateDomain(ctx, d)
+	for _, cur := range ds {
+		if cur.ID == d.ID {
+			return o.OrgStore.UpdateDomain(ctx, d)
+		}
+	}
+	return fmt.Errorf("domain %s: %w", d.ID, core.ErrNotFound)
 }
 
 func (o scopedOrg) DeleteDomain(ctx context.Context, id string) error {

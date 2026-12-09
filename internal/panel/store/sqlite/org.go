@@ -930,10 +930,14 @@ func (s *orgStore) CreateDomain(ctx context.Context, d *core.Domain) error {
 	})
 }
 
-// Domains lists a service's domains; environmentID "" means all environments.
+// Domains lists an org's domains; empty serviceID or environmentID matches all in the org.
 func (s *orgStore) Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error) {
-	q := `SELECT ` + domainCols + ` FROM domains WHERE org_id = ? AND service_id = ?`
-	args := []any{s.org, serviceID}
+	q := `SELECT ` + domainCols + ` FROM domains WHERE org_id = ?`
+	args := []any{s.org}
+	if serviceID != "" {
+		q += ` AND service_id = ?`
+		args = append(args, serviceID)
+	}
 	if environmentID != "" {
 		q += ` AND environment_id = ?`
 		args = append(args, environmentID)

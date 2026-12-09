@@ -499,20 +499,76 @@ func (o projectOrg) AwaitingDeployments(ctx context.Context) ([]core.Deployment,
 	return out, nil
 }
 
-func (o projectOrg) DeleteDomain(ctx context.Context, id string) error {
+func (o projectOrg) Domains(ctx context.Context, serviceID, envID string) ([]core.Domain, error) {
+	if serviceID != "" {
+		if _, err := o.Service(ctx, serviceID); err != nil {
+			return nil, err
+		}
+	}
+	if envID != "" {
+		if _, err := o.Environment(ctx, envID); err != nil {
+			return nil, err
+		}
+	}
+	ds, err := o.OrgStore.Domains(ctx, serviceID, envID)
+	if err != nil || serviceID != "" || envID != "" {
+		return ds, err
+	}
 	svcs, err := o.OrgStore.Services(ctx, o.projectID)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]bool, len(svcs))
+	for _, svc := range svcs {
+		allowed[svc.ID] = true
+	}
+	out := make([]core.Domain, 0, len(ds))
+	for _, d := range ds {
+		if allowed[d.ServiceID] {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (o projectOrg) ProjectDomains(ctx context.Context, projectID string) ([]core.Domain, error) {
+	if projectID != o.projectID {
+		return nil, fmt.Errorf("project %s: %w", projectID, core.ErrNotFound)
+	}
+	return o.OrgStore.ProjectDomains(ctx, projectID)
+}
+
+func (o projectOrg) CreateDomain(ctx context.Context, d *core.Domain) error {
+	if _, err := o.Service(ctx, d.ServiceID); err != nil {
+		return err
+	}
+	if _, err := o.Environment(ctx, d.EnvironmentID); err != nil {
+		return err
+	}
+	return o.OrgStore.CreateDomain(ctx, d)
+}
+
+func (o projectOrg) UpdateDomain(ctx context.Context, d *core.Domain) error {
+	ds, err := o.Domains(ctx, "", "")
 	if err != nil {
 		return err
 	}
-	for _, svc := range svcs {
-		ds, err := o.OrgStore.Domains(ctx, svc.ID, "")
-		if err != nil {
-			return err
+	for _, cur := range ds {
+		if cur.ID == d.ID {
+			return o.OrgStore.UpdateDomain(ctx, d)
 		}
-		for _, d := range ds {
-			if d.ID == id {
-				return o.OrgStore.DeleteDomain(ctx, id)
-			}
+	}
+	return fmt.Errorf("domain %s: %w", d.ID, core.ErrNotFound)
+}
+
+func (o projectOrg) DeleteDomain(ctx context.Context, id string) error {
+	ds, err := o.Domains(ctx, "", "")
+	if err != nil {
+		return err
+	}
+	for _, d := range ds {
+		if d.ID == id {
+			return o.OrgStore.DeleteDomain(ctx, id)
 		}
 	}
 	return fmt.Errorf("domain %s: %w", id, core.ErrNotFound)

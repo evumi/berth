@@ -31,6 +31,8 @@ import {
   analyticsStateKey,
   needsOnboarding,
   useAnalyticsState,
+  useAvailableDomains,
+  useUnbindAnalytics,
 } from '@/components/analytics-collection'
 import { SEC_BODY, SEC_HEAD } from '@/components/project-settings'
 import { toastError } from '@/components/shell'
@@ -38,7 +40,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardHeader } from '@/components/ui/card'
 import { Callout, EmptyState, Skeleton } from '@/components/ui/feedback'
-import { Input } from '@/components/ui/input'
+import { Field, Input, NativeSelect } from '@/components/ui/input'
 
 type SeriesMetric = 'visitors' | 'visits' | 'pageviews'
 
@@ -192,10 +194,11 @@ function AnalyticsConnect({
   onConnect,
 }: {
   state: HostState
-  onConnect: (input: { providerId?: string; url?: string; returnTo: string }) => Promise<void>
+  onConnect: (input: { providerId?: string; url?: string; returnTo: string; dataDomain?: string }) => Promise<void>
 }) {
   const t = useT()
   const r = t.analyticsReport
+  const { availableDomains, selectedDomain, setSelectedDomain } = useAvailableDomains(state)
   const [customUrl, setCustomUrl] = React.useState('')
   const [urlError, setUrlError] = React.useState<string | null>(null)
   const [outcome] = React.useState(() => connectOutcome(window.location.href))
@@ -205,7 +208,11 @@ function AnalyticsConnect({
 
   const connect = useMutation({
     mutationFn: (input: { providerId?: string; url?: string }) =>
-      onConnect({ ...input, returnTo: connectOutcome(window.location.href).href }),
+      onConnect({
+        ...input,
+        returnTo: connectOutcome(window.location.href).href,
+        ...(selectedDomain ? { dataDomain: selectedDomain } : {}),
+      }),
     onError: (e) => toastError(t, e),
   })
 
@@ -253,6 +260,43 @@ function AnalyticsConnect({
             {notice}
           </p>
         )}
+        {canManage && availableDomains.length > 1 && (
+          <div className="mb-4">
+            <Field htmlFor="analytics-connect-domain" label={r.connectDomainLabel} hint={r.connectDomainHint}>
+              <NativeSelect
+                id="analytics-connect-domain"
+                value={selectedDomain}
+                disabled={connect.isPending || connect.isSuccess}
+                onChange={(e) => setSelectedDomain(e.target.value)}
+                className="font-mono"
+              >
+                {availableDomains.map((dom) => (
+                  <option key={dom} value={dom}>
+                    {dom}
+                  </option>
+                ))}
+              </NativeSelect>
+            </Field>
+          </div>
+        )}
+        {availableDomains.length === 1 && (() => {
+          const dom = availableDomains[0]!
+          const text = r.connectDomainSingle(dom)
+          const idx = text.indexOf(dom)
+          return (
+            <p className="mb-3 font-desc text-xs text-description">
+              {idx >= 0 ? (
+                <>
+                  {text.slice(0, idx)}
+                  <span className="font-mono text-subtitle">{dom}</span>
+                  {text.slice(idx + dom.length)}
+                </>
+              ) : (
+                text
+              )}
+            </p>
+          )
+        })()}
         {state.providers.length > 0 && (
           <ul className="divide-y divide-border-light border-t border-border-light">
             {state.providers.map((provider) => {
@@ -904,16 +948,19 @@ function AnalyticsReport({
 }
 
 export default function AnalyticsPanel({ org, service }: { org: string; service: string }) {
-  const r = useT().analyticsReport
+  const t = useT()
+  const r = t.analyticsReport
+  const c = t.analyticsCollection
   const client = React.useMemo(
     () => createHostClient({ base: analyticsBase(org, service), fetch: analyticsFetch }),
     [org, service],
   )
   const state = useAnalyticsState(org, service)
+  const unbind = useUnbindAnalytics(org, service)
   const [skipped, setSkipped] = React.useState(false)
 
   const connect = React.useCallback(
-    async (input: { providerId?: string; url?: string; returnTo: string }) => {
+    async (input: { providerId?: string; url?: string; returnTo: string; dataDomain?: string }) => {
       const { authorizeUrl } = await client.connect(input)
       const safe = safeHttpUrl(authorizeUrl)
       if (!safe) throw new Error('Invalid authorize URL')
@@ -934,16 +981,25 @@ export default function AnalyticsPanel({ org, service }: { org: string; service:
         title={r.unavailableTitle}
         body={state.data.problem?.message || r.unavailableBody}
         action={
-          <Button variant="secondary" onClick={() => void state.refetch()}>
-            {r.retry}
-          </Button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button variant="secondary" disabled={unbind.isPending} onClick={() => void state.refetch()}>
+              {r.retry}
+            </Button>
+            {state.data.capabilities.manage && state.data.connection && (
+              <Button variant="danger-ghost" loading={unbind.isPending} onClick={() => unbind.mutate()}>
+                {c.disconnect}
+              </Button>
+            )}
+          </div>
         }
       />
     )
   }
-  if (state.data.status === 'needs_site') return <SitePicker org={org} service={service} state={state.data} />
+  if (state.data.status === 'needs_site') {
+    return <SitePicker org={org} service={service} state={state.data} onConnect={connect} />
+  }
   if (state.data.status === 'reauth_required') {
-    return <AnalyticsReconnect state={state.data} onConnect={(providerId, returnTo) => connect({ providerId, returnTo })} />
+    return <AnalyticsReconnect org={org} service={service} state={state.data} onConnect={connect} />
   }
   if (!skipped && needsOnboarding(state.data, org, service)) {
     return <AnalyticsOnboarding org={org} service={service} state={state.data} onDone={() => setSkipped(true)} />

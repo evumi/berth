@@ -17,15 +17,17 @@ import (
 var errNotTracked = fmt.Errorf("service is not tracked by analytics: %w", core.ErrNotFound)
 
 // BindRequest points a service's production environment at a site of the service's own
-// connection. The site must match the service's data domain.
+// connection. The site must match one of the service's eligible production domains.
 type BindRequest struct {
 	OrgID         string
 	UserID        string
 	ServiceID     string
 	EnvironmentID string
 	SiteID        string
-	// DataDomain is the service's domain the panel decided; when set, only its site is bound.
-	DataDomain string
+	// DataDomain is the service's default domain; AllowedDomains lists every eligible production
+	// domain of the service (when empty, DataDomain alone is checked).
+	DataDomain     string
+	AllowedDomains []string
 }
 
 // Bind points the environment at a site the service's connection grant covers. The grant is fetched
@@ -67,12 +69,19 @@ func (s *Service) Bind(ctx context.Context, req BindRequest) error {
 	if !ok {
 		return fmt.Errorf("site %s is outside the connection's grant: %w", req.SiteID, core.ErrNotFound)
 	}
-	if req.DataDomain == "" {
+	domains := effectiveDomains(req.DataDomain, req.AllowedDomains)
+	if len(domains) == 0 {
 		return fmt.Errorf("service has no data domain: %w", ErrSiteDomain)
 	}
-	matched, matches := pickSite(g.Sites, req.DataDomain)
-	if !matches || matched.ID != site.ID {
-		return fmt.Errorf("site %s is not %s: %w", site.ID, req.DataDomain, ErrSiteDomain)
+	matched := false
+	for _, d := range domains {
+		if m, ok := pickSite(g.Sites, d); ok && m.ID == site.ID {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return fmt.Errorf("site %s does not match any production domain of this service: %w", site.ID, ErrSiteDomain)
 	}
 	cache, err := json.Marshal(g.Sites)
 	if err != nil {
@@ -164,6 +173,10 @@ func (s *Service) Unbind(ctx context.Context, orgID, userID, serviceID, environm
 	}
 	wasHost := b.CollectionMode == core.AnalyticsCollectionHost
 	b.ConnectionID, b.SiteID, b.SiteDomain = "", "", ""
+	if b.CollectionState == collectionPending {
+		b.CollectionState = collectionIdle
+		b.CollectionProblem = ""
+	}
 	b.UpdatedAt = s.now()
 	if err := org.PutAnalyticsBinding(ctx, b); err != nil {
 		return err

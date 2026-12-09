@@ -331,9 +331,10 @@ func TestDomains(t *testing.T) {
 	d := &core.Domain{ServiceID: a.service.ID, EnvironmentID: a.preview.ID, Hostname: "pr.alpha.example.com", Generated: true}
 	must(t, os.CreateDomain(ctx, d))
 	all, _ := os.Domains(ctx, a.service.ID, "")
+	orgAll, _ := os.Domains(ctx, "", "")
 	prev, _ := os.Domains(ctx, a.service.ID, a.preview.ID)
-	if len(all) != 2 || len(prev) != 1 || !prev[0].Generated || prev[0].CertStatus != "pending" {
-		t.Fatalf("domains all=%+v prev=%+v", all, prev)
+	if len(all) != 2 || len(orgAll) != 2 || len(prev) != 1 || !prev[0].Generated || prev[0].CertStatus != "pending" {
+		t.Fatalf("domains all=%+v orgAll=%+v prev=%+v", all, orgAll, prev)
 	}
 	d.CertStatus, d.CertError = "failed", "rate limited"
 	must(t, os.UpdateDomain(ctx, d))

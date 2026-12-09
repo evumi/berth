@@ -486,6 +486,7 @@ type OrgStore interface {
 	DeleteOrgVariable(ctx context.Context, id string) error
 
 	CreateDomain(ctx context.Context, d *core.Domain) error
+	// Domains lists this org's domains; empty serviceID or environmentID matches all in the org.
 	Domains(ctx context.Context, serviceID, environmentID string) ([]core.Domain, error)
 	// ProjectDomains is Domains(service, "") of every service of the project, in Domains' order
 	// within each service and environment.

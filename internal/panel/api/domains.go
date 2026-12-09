@@ -295,16 +295,45 @@ func (s *server) reservedHost(host string) bool {
 	return false
 }
 
+func isStorageDomain(d core.Domain) bool {
+	return d.StorageEndpoint || d.StorageBucket != "" || d.StorageCustom
+}
+
 func (s *server) deleteDomain(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	os := s.org(r)
 	id := chi.URLParam(r, "domain")
+	ds, err := os.Domains(ctx, "", "")
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var dom *core.Domain
+	for i := range ds {
+		if ds[i].ID == id {
+			dom = &ds[i]
+			break
+		}
+	}
+	if dom == nil || isStorageDomain(*dom) {
+		s.writeError(w, r, notFound("domain"))
+		return
+	}
+	if dom.Generated {
+		s.writeError(w, r, invalid("domain", "generated domains cannot be deleted"))
+		return
+	}
 	if err := os.DeleteDomain(ctx, id); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
+	s.unbindDeletedAnalyticsDomain(ctx, r, os, *dom)
 	s.routesChanged(ctx)
-	s.audit(r, os, "domain.delete", "domain:"+id, nil)
+	s.audit(r, os, "domain.delete", "domain:"+id, map[string]any{
+		"hostname":       dom.Hostname,
+		"service_id":     dom.ServiceID,
+		"environment_id": dom.EnvironmentID,
+	})
 	noContent(w)
 }
 

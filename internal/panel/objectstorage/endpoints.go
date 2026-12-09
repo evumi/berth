@@ -134,6 +134,9 @@ func (m *Manager) DeleteEndpoint(ctx context.Context, org, project, env, id stri
 	if err != nil {
 		return err
 	}
+	if err = enabled(d); err != nil {
+		return err
+	}
 	domains, err := os.Domains(ctx, d.ServiceID, d.SourceEnvironmentID)
 	if err != nil {
 		return err
