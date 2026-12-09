@@ -404,8 +404,12 @@ previous live deployment once the new one is live.
    same-deployment `volume_overlap` replicas. The agent inspects the container and
    starts it under the instance lock, and only when it exited and Docker is neither running
    nor restarting it. The fresh start re-arms Docker's restart manager. The panel makes at
-   most 3 attempts per instance in 30 minutes, each waiting 4 times longer, then writes one
-   timeline note and stops until a new deployment. An explicit `docker stop` of a serving
+   most 3 attempts per instance in 30 minutes, each waiting 4 times longer but at most a
+   quarter of the window (30 s, 2 min, 7.5 min; a longer wait would let the earlier attempts
+   age out of the window, so a crash loop never ran out), then writes one timeline note, sets
+   the instance's health reason and stops until a new deployment. A service container that
+   exits with code 0 after running at least a minute is restarted after 3 s without counting
+   against these attempts (Compose's restart: unless-stopped). An explicit `docker stop` of a serving
    instance is honoured and noted, never undone. Agents without `Hello.container_recovery`
    are never sent the command.
    After a node reboot every instance the reboot left exited is recovered, not one per

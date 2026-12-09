@@ -183,7 +183,7 @@ func (o *Orchestrator) reserveAttempt(instID string) (n int, ok, report bool) {
 }
 
 // recoveryDelay is the wait before the next attempt: the grace, times 4 per attempt already
-// made in the window (30 s, 2 min, 8 min with the defaults).
+// made in the window, at most a quarter of the window (30 s, 2 min, 7.5 min with the defaults).
 func (o *Orchestrator) recoveryDelay(instID string) time.Duration {
 	o.recoverMu.Lock()
 	defer o.recoverMu.Unlock()
@@ -195,6 +195,13 @@ func (o *Orchestrator) recoveryDelay(instID string) time.Duration {
 				d *= 4
 			}
 		}
+	}
+	// Capped well inside the window: a wait longer than the window (32 min after three
+	// attempts with the defaults) let every earlier attempt age out before the next one was
+	// counted, so a crash loop never spent its budget and never said so.
+	// Never below the configured grace itself.
+	if limit := max(o.cfg.RecoverWindow/4, o.cfg.RecoverGrace); limit > 0 && d > limit {
+		d = limit
 	}
 	return d
 }

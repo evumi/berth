@@ -526,6 +526,12 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		own := cur != nil && cur.dep == newest.ID // its own run, which has not left "queued" yet
 		running := len(o.active) - o.parked
 		full := running >= limit
+		checks := 0 // runtime health checks and container recoveries hold slots too
+		for _, ar := range o.active {
+			if ar.recovery {
+				checks++
+			}
+		}
 		if busy || full || ctx.Err() != nil {
 			o.mu.Unlock()
 			if ctx.Err() == nil {
@@ -538,7 +544,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 				case busy:
 					o.noteQueued(ctx, newest, "busy", "Waiting for the deployment of this service that is already running to finish; deployments of one service run one at a time.")
 				default:
-					o.noteQueued(ctx, newest, "slots", fmt.Sprintf("Waiting for a free deployment slot: %d of %d deployments are running (the panel runs at most %d at once). This one starts as soon as one finishes.", running, limit, limit))
+					o.noteQueued(ctx, newest, "slots", slotsWaitText(running, checks, limit))
 				}
 			}
 			continue
@@ -576,6 +582,16 @@ func (o *Orchestrator) noteWaiting(ctx context.Context, d *core.Deployment) {
 	if !seen {
 		o.event(ctx, o.store.Org(d.OrgID), d.ID, "", "Waiting for a worker node to come online.")
 	}
+}
+
+// slotsWaitText says why a deployment waits for a slot. running counts every holder of a slot:
+// deployments and also runtime health checks and container recoveries (checks of them).
+func slotsWaitText(running, checks, limit int) string {
+	deps := max(running-checks, 0)
+	if checks == 0 {
+		return fmt.Sprintf("Waiting for a free deployment slot: %d deployments are running and the panel runs at most %d at once. This one starts as soon as one finishes.", deps, limit)
+	}
+	return fmt.Sprintf("Waiting for a free deployment slot: %d deployments and %d health checks or restarts are running, and the panel runs at most %d at once. This one starts as soon as one finishes.", deps, checks, limit)
 }
 
 // noteQueued puts the reason a deployment is still queued on its timeline, once per reason, so

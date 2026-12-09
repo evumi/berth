@@ -138,7 +138,7 @@ func TestQueuedDeploymentSaysWhatItWaitsFor(t *testing.T) {
 	for !strings.Contains(e.events(b.ID), "Waiting") {
 		e.o.Kick()
 	}
-	if ev := e.events(b.ID); !strings.Contains(ev, "1 of 1 deployments are running") {
+	if ev := e.events(b.ID); !strings.Contains(ev, "1 deployments are running and the panel runs at most 1 at once") {
 		t.Fatalf("queued reason lacks the numbers:\n%s", ev)
 	}
 	close(release)

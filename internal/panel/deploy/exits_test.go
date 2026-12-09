@@ -221,3 +221,40 @@ func TestSpentBudgetReasonStays(t *testing.T) {
 		t.Fatalf("a runtime check replaced the reason %q with %q", spent, got)
 	}
 }
+
+// A container that crashes again after every restart spends its budget within the window. The
+// backoff once grew past the window (32 min after three attempts), so every earlier attempt
+// aged out before the next one was counted and the loop was restarted forever.
+func TestCrashLoopSpendsTheBudget(t *testing.T) {
+	var offset atomic.Int64
+	e := newTestEnv(t, 1, func(c *Config) {
+		c.Now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+		c.Sleep = func(ctx context.Context, d time.Duration) error {
+			offset.Add(int64(d)) // the wait really passes
+			return ctx.Err()
+		}
+	})
+	ra, d, inst := liveOne(t, e, "svc_crashloop", nil)
+	for n := 1; n <= e.o.cfg.RecoverMaxAttempts; n++ {
+		die(e, "node1", inst, 1)
+		waitRecovers(t, e, ra, n)
+	}
+	die(e, "node1", inst, 1)
+	e.o.bg.Wait()
+	if got := ra.count(); got != e.o.cfg.RecoverMaxAttempts {
+		t.Fatalf("%d restarts, want the budget of %d", got, e.o.cfg.RecoverMaxAttempts)
+	}
+	if reason := e.instances(d.ID)[0].HealthReason; !strings.Contains(reason, "automatic restarts stopped") {
+		t.Fatalf("reason %q: the budget was not reported as spent", reason)
+	}
+}
+
+func TestSlotsWaitText(t *testing.T) {
+	if got := slotsWaitText(4, 0, 4); !strings.Contains(got, "4 deployments are running and the panel runs at most 4") {
+		t.Fatal(got)
+	}
+	got := slotsWaitText(8, 4, 4)
+	if !strings.Contains(got, "4 deployments and 4 health checks or restarts are running") || strings.Contains(got, "8") {
+		t.Fatalf("counts health checks as deployments: %s", got)
+	}
+}

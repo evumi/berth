@@ -254,8 +254,9 @@ func TestRecoveryBudget(t *testing.T) {
 		now = now.Add(time.Minute)
 		clock.Unlock()
 	}
-	if got := e.o.recoveryDelay(inst.ID); got != 30*time.Second*64 {
-		t.Fatalf("delay after 3 attempts %s, want 32m", got)
+	// 30 s × 4³ = 32 min would outlast the 30 min window; the wait is capped at a quarter of it.
+	if got := e.o.recoveryDelay(inst.ID); got != 30*time.Minute/4 {
+		t.Fatalf("delay after 3 attempts %s, want 7m30s", got)
 	}
 	die(e, "node1", inst, 134)
 	die(e, "node1", inst, 134)
