@@ -161,7 +161,7 @@ func TestOrdinaryConfigInContainerLogs(t *testing.T) {
 	env := map[string]string{
 		"FLOWISE_DATA_DIR": "/home/node/.flowise", "DEBUG": "true", "WORKERS": "4",
 		"BACKUP_DIR": "/backups", "UPLOAD_NOTE": "/backups", // the second shares the path with a non-path key
-		"ADMIN_USER": "admin", "API_KEY": "/Zm9vYmFy+bGFyZ2U=",
+		"ADMIN_NAME": "admin", "API_KEY": "/Zm9vYmFy+bGFyZ2U=",
 	}
 	r := containerRedactor(envSecrets(envList(env), strings.Join(redactEnvKeys(env), ",")), envList(env))
 	in := "mkdir /home/node/.flowise debug=true workers=4 backup /backups user=admin administrator key=/Zm9vYmFy+bGFyZ2U="

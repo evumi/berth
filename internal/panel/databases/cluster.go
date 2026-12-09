@@ -700,18 +700,27 @@ case "$rodb" in *[!A-Za-z0-9_]*) rodb=app ;; esac
 # not apply them, so they must be set with SET or on the role instead.
 # track_extra_parameters names IntervalStyle (PgBouncer's default before 1.26; from 1.26 every
 # parameter PostgreSQL reports is tracked and the option only adds to that, so naming it keeps
-# older images from dropping it) and, only for PostgreSQL 18 or later (BERTH_PG_MAJOR), search_path.
+# older images from dropping it) and, for PostgreSQL 18 or later (BERTH_PG_MAJOR), search_path.
 # PostgreSQL reports search_path itself only from 18, where PgBouncer tracks it fully (options,
-# startup parameter and SET in transaction pooling). On 15 to 17 a listed search_path is applied
-# only to a fresh server connection and not to a reused one (3 of 30 parallel clients on 17.11),
-# which is worse than consistently ignored, so it is not listed there: options=-c search_path=x is
-# ignored, and a SET search_path lasts as long as the server connection (session pooling). Use
-# ALTER ROLE ... SET search_path there. Any other parameter inside options stays ignored because
-# options is in the ignore list.
+# startup parameter and SET in transaction pooling). PgBouncer 1.26 tracks search_path from a
+# hard-coded list whatever this option says, and before 18 it cannot see the server's value: a
+# client's options=-c search_path=x then reached only a brand-new server connection, while a
+# reused one (reset by DISCARD ALL) kept the default because PgBouncer still believed it held x
+# (1 of 50 sequential clients, every new backend of 50 parallel ones, on 17.11). So before 18
+# search_path is also in ignore_startup_parameters: options and startup search_path are ignored
+# consistently, and a client's own SET search_path works for its session (session pooling only:
+# in transaction pooling SET of any session setting can reach other clients). Use ALTER ROLE ...
+# SET search_path there. Any other parameter inside options stays ignored because options is in
+# the ignore list.
 pg_major=${BERTH_PG_MAJOR:-0}
 case "$pg_major" in ''|*[!0-9]*) pg_major=0 ;; esac
 track='IntervalStyle'
-[ "$pg_major" -ge 18 ] && track='IntervalStyle, search_path'
+ignore='extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout'
+if [ "$pg_major" -ge 18 ]; then
+  track='IntervalStyle, search_path'
+else
+  ignore="$ignore,search_path"
+fi
 cat > /etc/pgbouncer/pgbouncer.ini <<EOF
 # @CONFIG@$mode_version
 [databases]
@@ -730,7 +739,7 @@ max_client_conn = 4000
 default_pool_size = 40
 max_prepared_statements = 512
 server_reset_query = DISCARD ALL
-ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout
+ignore_startup_parameters = $ignore
 track_extra_parameters = $track
 server_connect_timeout = 3
 dns_max_ttl = 1
@@ -752,7 +761,7 @@ auth_dbname = postgres
 pool_mode = session
 max_client_conn = 1000
 default_pool_size = 1000
-ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout
+ignore_startup_parameters = $ignore
 track_extra_parameters = $track
 server_connect_timeout = 3
 server_login_retry = 1

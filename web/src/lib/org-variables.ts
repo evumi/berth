@@ -41,7 +41,7 @@ export function inputOf(f: OrgVariableForm, existing?: OrgVariable): OrgVariable
 }
 
 export function formError(f: OrgVariableForm, existing?: OrgVariable): 'key' | 'value' | 'class' | 'scope' | null {
-  if (!existing && !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(f.key)) return 'key'
+  if (!existing && !/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(f.key)) return 'key'
   if (!existing && /^berth_/i.test(f.key)) return 'key'
   if (!existing && f.value === '') return 'value'
   if (!f.production && !f.previews) return 'class'

@@ -91,13 +91,23 @@ func LogTokenFits(first, last byte, before, after int) bool {
 }
 
 // LogShapePublic reports values that cannot be secrets by their shape: the boolean words in
-// any case and decimal integers of at most 5 digits. They are exempt only under names without a
-// secret marker (PublicLogVariable); a redactor, which sees no names, does not use this.
+// any case and decimal integers of at most 5 digits. Booleans are exempt under any name, integers
+// only under names without a secret marker (PublicLogVariable); a redactor, which sees no
+// names, does not use this.
 func LogShapePublic(value string) bool {
+	return LogBoolean(value) || logSmallInt(value)
+}
+
+// LogBoolean reports the boolean words true/false/yes/no/on/off in any case.
+func LogBoolean(value string) bool {
 	switch strings.ToLower(value) {
 	case "true", "false", "yes", "no", "on", "off":
 		return true
 	}
+	return false
+}
+
+func logSmallInt(value string) bool {
 	if len(value) == 0 || len(value) > 5 {
 		return false
 	}
@@ -152,7 +162,32 @@ func LogPathPublic(key, value string) bool {
 	return logPathKey(key) && !LogSecretName(key) && logCleanPath(value)
 }
 
-// LogShapePublicFor is LogShapePublic for a named variable: secret-looking names are never exempt.
+// LogShapePublicFor is LogShapePublic for a named variable: booleans are exempt under any name,
+// integers only under names without a secret marker.
 func LogShapePublicFor(key, value string) bool {
-	return !LogSecretName(key) && LogShapePublic(value)
+	return LogBoolean(value) || (!LogSecretName(key) && logSmallInt(value))
+}
+
+// LogConnectionName reports names whose values are connection metadata or a run mode, not
+// credentials: user, database, host, port, scheme and protocol suffixes, and the usual
+// environment-name variables. Names with a secret marker (WEBHOOK_HOST) never qualify. The bare
+// names PROTOCOL, SCHEME and DATABASE_NAME count; bare HOST, USER and DB do not (too generic to
+// vouch for), nor does a general _NAME suffix.
+func LogConnectionName(key string) bool {
+	if LogSecretName(key) {
+		return false
+	}
+	k := strings.ToUpper(key)
+	switch k {
+	case "ENV", "ENVIRONMENT", "NODE_ENV", "RAILS_ENV", "APP_ENV", "PHP_ENV", "FLASK_ENV", "DJANGO_ENV",
+		"PROTOCOL", "SCHEME", "DATABASE_NAME":
+		return true
+	}
+	for _, suf := range []string{"_USER", "_USERNAME", "_DB", "_DATABASE", "_DB_NAME", "_DATABASE_NAME", "_HOST", "_HOSTNAME",
+		"_PORT", "_SCHEME", "_PROTOCOL", "_ENV"} {
+		if strings.HasSuffix(k, suf) {
+			return true
+		}
+	}
+	return false
 }

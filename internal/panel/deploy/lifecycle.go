@@ -143,27 +143,27 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 		}
 		o.stopInstance(ctx, os, i, grace, state)
 	}
-	msg := restartMsg
-	switch {
-	case len(keep) > 0:
-		msg = fmt.Sprintf("The panel restarted while this deployment was in progress. %d new instance(s) that were already serving passed a health check and keep serving; the other new instances were removed. Partially rolled out: %d new, %d old serving.",
-			len(keep), len(keep), oldServing)
-	case oldServing == 0 && (len(e.Old) > 0 || len(e.Stopped) > 0):
-		msg = "The panel restarted while this deployment was in progress. Its new instances were removed, and the previous version had already been stopped, so nothing serves until a deployment succeeds."
+	// The message says what really serves and whether a retry follows, so the retry is planned
+	// before the status is written (a retry exists only when nothing was kept).
+	var retry *core.Deployment
+	if len(keep) == 0 && !d.Status.Terminal() {
+		retry = o.planRetry(ctx, os, d, svc, news)
 	}
+	earlier := oldServing > 0 || len(e.Old) > 0 || len(e.Stopped) > 0 || o.hadEarlierVersion(ctx, os, d)
+	msg := interruptedMessage(len(keep), oldServing, earlier, len(e.Old) > 0 || len(e.Stopped) > 0, retry != nil)
 	if !d.Status.Terminal() {
 		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now()); err == nil {
 			o.event(ctx, os, d.ID, core.DeployFailed, msg)
 			o.recovered(ctx, os, d, svc)
-			if len(keep) == 0 {
-				o.retryInterrupted(ctx, os, d, svc, news)
+			if retry != nil {
+				o.queueRetry(ctx, os, d, retry)
 			}
 		}
 	}
 	o.log.Info("recovered interrupted deployment", "deployment", d.ID, "was", d.Status, "kept_serving", len(keep), "old_serving", oldServing)
 }
 
-// retryInterrupted queues one retry of a deployment a panel restart interrupted (a panel
+// planRetry plans one retry (queueRetry stores it) of a deployment a panel restart interrupted (a panel
 // upgrade restarts the panel, so any deployment in flight would otherwise fail). It runs only
 // when the same artifact can be deployed again and nothing has overtaken the deployment: it
 // had its image or static bundle, it is still the newest of its service and environment, the
@@ -172,32 +172,32 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 // the interrupted deployment's recorded artifact. The release policy and preview pinning ran
 // for the original and the artifact is identical, so neither is re-run (the trigger is not a
 // release, see Deployment.IsRelease).
-func (o *Orchestrator) retryInterrupted(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance) {
+func (o *Orchestrator) planRetry(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance) *core.Deployment {
 	switch d.Trigger {
 	case core.TriggerRestartRetry, core.TriggerScale, core.TriggerMigrate:
-		return // scale and migrate have their own flows; a retry is never retried
+		return nil // scale and migrate have their own flows; a retry is never retried
 	}
 	if svc == nil || svc.Paused || svc.Deleting || d.AwaitingApproval {
-		return
+		return nil
 	}
 	if d.Image == "" && d.StaticBundleSHA256 == "" {
-		return
+		return nil
 	}
 	if d.Image != "" && strings.HasPrefix(d.Image, o.cfg.LocalImagePrefix) &&
 		!slices.ContainsFunc(news, func(i core.Instance) bool { return i.NodeID != "" }) {
-		return // a local image lives on a node the retry could not find
+		return nil // a local image lives on a node the retry could not find
 	}
 	env, err := os.Environment(ctx, d.EnvironmentID)
 	if err != nil || env.Status != core.EnvActive {
-		return
+		return nil
 	}
 	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
 	if err != nil {
-		return
+		return nil
 	}
 	for _, x := range ds {
 		if x.ID != d.ID && (x.CreatedAt.After(d.CreatedAt) || !x.Status.Terminal()) {
-			return
+			return nil
 		}
 	}
 	r := &core.Deployment{
@@ -213,6 +213,11 @@ func (o *Orchestrator) retryInterrupted(ctx context.Context, os store.OrgStore, 
 	if r.ProjectID == "" {
 		r.ProjectID = svc.ProjectID
 	}
+	return r
+}
+
+// queueRetry stores the planned retry and links it to the interrupted deployment.
+func (o *Orchestrator) queueRetry(ctx context.Context, os store.OrgStore, d, r *core.Deployment) {
 	if err := os.CreateDeployment(ctx, r); err != nil {
 		o.log.Warn("queue retry of interrupted deployment", "deployment", d.ID, "err", err)
 		return
@@ -220,6 +225,50 @@ func (o *Orchestrator) retryInterrupted(ctx context.Context, os store.OrgStore, 
 	o.event(ctx, os, d.ID, core.DeployFailed, "Re-queued as "+r.ID+" after the panel restart.")
 	o.event(ctx, os, r.ID, core.DeployQueued, "Retry of "+d.ID+", interrupted by a panel restart.")
 	o.Kick()
+}
+
+// hadEarlierVersion reports whether the service in this environment ever had a deployment that
+// went live before d.
+func (o *Orchestrator) hadEarlierVersion(ctx context.Context, os store.OrgStore, d *core.Deployment) bool {
+	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
+	if err != nil {
+		return true // unknown: keep the long-standing wording
+	}
+	for _, x := range ds {
+		if x.ID == d.ID {
+			continue
+		}
+		switch x.Status {
+		case core.DeployLive, core.DeploySuperseded, core.DeployRolledBack:
+			return true
+		}
+	}
+	return false
+}
+
+// interruptedMessage is the failure text of a deployment a panel restart cut off. earlier says
+// a version existed before it, hadStopped that the run had already stopped the old version.
+func interruptedMessage(kept, oldServing int, earlier, hadStopped, retried bool) string {
+	const head = "The panel restarted while this deployment was in progress."
+	if kept > 0 {
+		return fmt.Sprintf(head+" %d new instance(s) that were already serving passed a health check and keep serving; the other new instances were removed. Partially rolled out: %d new, %d old serving.",
+			kept, kept, oldServing)
+	}
+	var msg string
+	switch {
+	case oldServing > 0:
+		msg = restartMsg
+	case hadStopped:
+		msg = head + " Its new instances were removed, and the previous version had already been stopped, so nothing serves until a deployment succeeds."
+	case !earlier:
+		msg = head + " Its new instances were removed. There was no earlier version, so nothing serves yet."
+	default:
+		msg = head + " Its new instances were removed, and no earlier version is serving, so nothing serves until a deployment succeeds."
+	}
+	if retried {
+		msg += " The deployment will be retried once."
+	}
+	return msg
 }
 
 // stillHealthy health-checks an instance once at recovery. A node that cannot be reached (its

@@ -17,6 +17,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -325,6 +326,8 @@ func (b *Box) Resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 	return b.resolve(ctx, os, envID, serviceID, false)
 }
 
+var buildKeyRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // ResolveBuild is Resolve restricted to build_time variables, for BuildKit secret mounts.
 func (b *Box) ResolveBuild(ctx context.Context, os store.OrgStore, envID, serviceID string) (env map[string]string, redact []string, err error) {
 	return b.resolve(ctx, os, envID, serviceID, true)
@@ -383,6 +386,14 @@ func (b *Box) resolve(ctx context.Context, os store.OrgStore, envID, serviceID s
 				return nil, nil, err
 			}
 			env[v.Key] = val
+		}
+	}
+	if buildOnly {
+		// Dotted and dashed names are valid variables but not build secret or env names.
+		for key := range env {
+			if !buildKeyRe.MatchString(key) {
+				delete(env, key)
+			}
 		}
 	}
 	seen := map[string]bool{}

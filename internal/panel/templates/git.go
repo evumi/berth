@@ -29,7 +29,7 @@ type D2 interface {
 }
 
 var branchPattern = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
-var variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+var variablePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 
 func validateKind(t *Template) error {
 	if t.Kind == "" {

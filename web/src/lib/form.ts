@@ -19,7 +19,7 @@ export const RE = {
   image: /^[a-z0-9][a-z0-9._\-/:@]*$/i,
   hostname: /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i,
   // Lowercase is allowed (imported apps use keys like Ghost's database__client).
-  varKey: /^[A-Za-z_][A-Za-z0-9_]{0,127}$/,
+  varKey: /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/,
   email: /^[^\s@]+@[^\s@]+\.[^\s@]+$/,
 }
 

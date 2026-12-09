@@ -324,7 +324,7 @@ on('PATCH', '/orgs/:org/projects/:p', (m, b) => {
   if (b.preview_copy_keys !== undefined) {
     const keys = b.preview_copy_keys as string[]
     if (keys.length > 200) return err(422, 'invalid', 'at most 200 keys', 'preview_copy_keys')
-    const bad = keys.find((k) => !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) || k.toUpperCase().startsWith('BERTH_'))
+    const bad = keys.find((k) => !/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(k) || k.toUpperCase().startsWith('BERTH_'))
     if (bad) return err(422, 'invalid', `invalid variable key "${bad}"`, 'preview_copy_keys')
     b.preview_copy_keys = [...new Set(keys)].sort()
   }
@@ -1872,7 +1872,7 @@ on('GET', '/orgs/:org/environments/:env/variables', (m) =>
 )
 on('PUT', '/orgs/:org/environments/:env/variables', (m, b: { items: VariableInput[] }) => {
   for (const it of b.items) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(it.key) || it.key.toUpperCase().startsWith('BERTH_')) return err(422, 'invalid', `bad key ${it.key}`, 'key')
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(it.key) || it.key.toUpperCase().startsWith('BERTH_')) return err(422, 'invalid', `bad key ${it.key}`, 'key')
     if (!it.value) return err(422, 'invalid', `value required for ${it.key}`, 'value')
   }
   for (const it of b.items) {
@@ -1966,7 +1966,7 @@ const writeOrgVar = (v: MockOrgVar, b: OrgVariableInput) => {
 }
 on('POST', '/orgs/:org/org-variables', (m, b: OrgVariableInput) => {
   if (roleOverride === 'viewer') return err(403, 'forbidden', 'members only')
-  if (!b.key || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(b.key) || /^berth_/i.test(b.key)) return err(422, 'invalid', 'bad key', 'key')
+  if (!b.key || !/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(b.key) || /^berth_/i.test(b.key)) return err(422, 'invalid', 'bad key', 'key')
   if (b.value === undefined) return err(422, 'invalid', 'value is required', 'value')
   let v = orgVars.find((x) => x.org === m[1] && x.key === b.key)
   const created = !v
@@ -3466,8 +3466,8 @@ on('POST', '/orgs/:org/projects/:p/dependencies', (m, b) => {
   if (src.source.type === 'database' || dst.source.type === 'database') return err(422, 'invalid', 'use database links for database services', 'target_service_id')
   const envKey = typeof b?.env_key === 'string' ? b.env_key.trim() : ''
   if (envKey) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(envKey) || envKey.toUpperCase().startsWith('BERTH_')) {
-      return err(422, 'invalid', 'keys match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_', 'env_key')
+    if (!/^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(envKey) || envKey.toUpperCase().startsWith('BERTH_')) {
+      return err(422, 'invalid', 'keys match ^[A-Za-z_][A-Za-z0-9_.-]{0,127}$ and must not start with BERTH_', 'env_key')
     }
     if (dst.kind === 'static') {
       return err(422, 'invalid', 'static services have no internal container address', 'env_key')

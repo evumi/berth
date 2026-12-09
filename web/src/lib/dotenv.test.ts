@@ -18,6 +18,8 @@ describe('parseEnv', () => {
         'abc',
         '-----END-----"',
         'lower_case=ok',
+        'discovery.type=single-node',
+        'my-key=1',
       ].join('\n'),
     )
     expect(errors).toEqual([])
@@ -30,22 +32,25 @@ describe('parseEnv', () => {
       ['E', 'tick', 8, 8],
       ['PEM', '-----BEGIN-----\nabc\n-----END-----', 9, 11],
       ['lower_case', 'ok', 12, 12],
+      ['discovery.type', 'single-node', 13, 13],
+      ['my-key', '1', 14, 14],
     ])
   })
 
   it('reports errors per line', () => {
     const { entries, errors } = parseEnv(
-      ['not a pair', '1BAD=x', 'BERTH_TOKEN=x', 'berth_x=y', 'OK=1', 'OK=2', 'EMPTY=', 'Q="open', 'R=never closed'].join('\n'),
+      ['not a pair', '1BAD=x', '.bad=x', 'BERTH_TOKEN=x', 'berth_x=y', 'OK=1', 'OK=2', 'EMPTY=', 'Q="open', 'R=never closed'].join('\n'),
     )
     expect(entries.map((e) => e.key)).toEqual(['OK'])
     expect(errors).toEqual([
       { line: 1, code: 'syntax' },
       { line: 2, code: 'badKey', key: '1BAD' },
-      { line: 3, code: 'reserved', key: 'BERTH_TOKEN' },
-      { line: 4, code: 'reserved', key: 'berth_x' },
-      { line: 6, code: 'duplicate', key: 'OK', other: 5 },
-      { line: 7, code: 'empty', key: 'EMPTY' },
-      { line: 8, code: 'unterminated', key: 'Q' },
+      { line: 3, code: 'badKey', key: '.bad' },
+      { line: 4, code: 'reserved', key: 'BERTH_TOKEN' },
+      { line: 5, code: 'reserved', key: 'berth_x' },
+      { line: 7, code: 'duplicate', key: 'OK', other: 6 },
+      { line: 8, code: 'empty', key: 'EMPTY' },
+      { line: 9, code: 'unterminated', key: 'Q' },
     ])
   })
 

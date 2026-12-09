@@ -1015,7 +1015,7 @@ export const ja: Messages = {
     rawDiscardBody: 'Rawエディタに未適用の変更があります。切り替えると破棄されます。',
     rawErr: {
       syntax: 'この行を読み取れません。KEY=VALUE形式で記述してください',
-      badKey: (k: string) => `${k}: 英字・数字・アンダースコアのみ使用できます（数字始まりは不可）`,
+      badKey: (k: string) => `${k}: 英字・数字・_ . - のみ使用できます（数字始まりは不可）`,
       reserved: (k: string) => `${k}: BERTH_で始まる名前は予約されています`,
       duplicate: (k: string, line: number) => `${k}はすでに${line}行目で設定されています`,
       empty: (k: string) => `${k}に値がありません。維持する場合は••••をそのまま残し、削除する場合は行ごと削除してください`,
@@ -1050,7 +1050,7 @@ export const ja: Messages = {
     deleteOk: '削除しました',
     emptyTitle: '変数はまだありません',
     emptyBody: 'データベースのパスワードやAPIキーはコードではなく、ここに登録してください。',
-    keyInvalid: '英字・数字・アンダースコアのみ使用でき、数字やBERTH_（大文字・小文字を問わず）で始めることはできません',
+    keyInvalid: '英字・数字・_ . - のみ使用でき、数字やBERTH_（大文字・小文字を問わず）で始めることはできません',
     valueRequired: '値を入力してください',
     valueTooLong: '値が長すぎます（最大64 KB）',
     duplicateKey: '名前が重複しています',

@@ -135,7 +135,7 @@ func TestResolvePublicLogSettings(t *testing.T) {
 	e := setup(t)
 	for key, value := range map[string]string{
 		"PORT": "8080", "REDIS_PORT": "6379", "NODE_ENV": "production", "LOG_LEVEL": "info",
-		"PASSWORD": "637912", "TOKEN": "private-token", "HTTP_PORT": "not-a-port",
+		"PASSWORD": "637912", "TOKEN": "private-token", "SOME_VALUE": "not-a-port",
 	} {
 		e.set(t, e.a, "", key, value, true)
 	}
@@ -429,5 +429,25 @@ func TestResolveSettings(t *testing.T) {
 	}
 	if _, err := e.box.ResolveSettings(ctx, e.db.Org(a.org), a.prod, e.b.svc); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("other org's service: %v", err)
+	}
+}
+
+// Dotted and dashed names are valid variables for the container but not build secret or build
+// env names (the builder refuses them), so a build never receives them.
+func TestResolveBuildSkipsNonIdentifierKeys(t *testing.T) {
+	ctx := context.Background()
+	e := setup(t)
+	for _, key := range []string{"discovery.type", "my-key", "PLAIN"} {
+		e.set(t, e.a, "", key, "v-"+key, true)
+	}
+	env, _, err := e.box.Resolve(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
+	must(t, err)
+	if env["discovery.type"] != "v-discovery.type" || env["my-key"] != "v-my-key" {
+		t.Fatalf("runtime env lost a dotted key: %v", env)
+	}
+	build, _, err := e.box.ResolveBuild(ctx, e.db.Org(e.a.org), e.a.prod, e.a.svc)
+	must(t, err)
+	if len(build) != 1 || build["PLAIN"] != "v-PLAIN" {
+		t.Fatalf("build env = %v, want only PLAIN", build)
 	}
 }

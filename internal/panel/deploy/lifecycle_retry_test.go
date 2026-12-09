@@ -83,7 +83,7 @@ func TestRecoveryRetriesInterruptedDeploymentOnce(t *testing.T) {
 		t.Fatalf("retry = %+v", r)
 	}
 	e.wait(r.ID, core.DeployLive)
-	if got := e.dep(d.ID); got.Status != core.DeployFailed || got.Error != restartMsg {
+	if got := e.dep(d.ID); got.Status != core.DeployFailed || got.Error != interruptedMessage(0, 0, false, false, true) {
 		t.Fatalf("original = %s %q", got.Status, got.Error)
 	}
 	if ev := e.events(d.ID); !strings.Contains(ev, "Re-queued as "+r.ID+" after the panel restart") {
@@ -91,6 +91,39 @@ func TestRecoveryRetriesInterruptedDeploymentOnce(t *testing.T) {
 	}
 	if ev := e.events(r.ID); !strings.Contains(ev, "Retry of "+d.ID+", interrupted by a panel restart") {
 		t.Fatalf("retry events:\n%s", ev)
+	}
+}
+
+// A first deployment has no previous version to keep serving; the message says so and that
+// the retry is queued. A deployment that is not retried does not promise one.
+func TestInterruptedMessageVariants(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		kept, oldServing      int
+		earlier, stopped, ret bool
+		want, notWant         string
+	}{
+		{"first deployment, retried", 0, 0, false, false, true, "There was no earlier version, so nothing serves yet. The deployment will be retried once.", "keeps serving"},
+		{"first deployment, not retried", 0, 0, false, false, false, "There was no earlier version, so nothing serves yet.", "retried"},
+		{"previous serves, retried", 0, 1, true, false, true, "the previous version keeps serving. The deployment will be retried once.", "no earlier version"},
+		{"previous serves, not retried", 0, 2, true, false, false, restartMsg, "retried"},
+		{"previous stopped by the run", 0, 0, true, true, true, "the previous version had already been stopped, so nothing serves until a deployment succeeds. The deployment will be retried once.", "keeps serving"},
+		{"earlier version not serving", 0, 0, true, false, false, "no earlier version is serving, so nothing serves", "keeps serving"},
+		{"partially kept", 2, 1, true, false, false, "2 new instance(s) that were already serving", "retried"},
+	} {
+		got := interruptedMessage(tc.kept, tc.oldServing, tc.earlier, tc.stopped, tc.ret)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, tc.notWant) {
+			t.Errorf("%s: %q (want %q, not %q)", tc.name, got, tc.want, tc.notWant)
+		}
+	}
+}
+
+// The failure text of a first deployment cut off by a restart, end to end through recovery.
+func TestRecoveryFirstDeploymentMessage(t *testing.T) {
+	e, d := interruptedRestart(t, nil, nil)
+	got := e.dep(d.ID).Error
+	if strings.Contains(got, "keeps serving") || !strings.Contains(got, "no earlier version") || !strings.Contains(got, "retried once") {
+		t.Fatalf("error = %q", got)
 	}
 }
 

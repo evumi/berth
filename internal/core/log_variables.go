@@ -8,13 +8,14 @@ import (
 )
 
 // PublicLogVariable recognizes ordinary diagnostic settings by both name and value.
-// Unknown variables remain private. Values that cannot be secrets by shape (booleans, integers
-// of at most 5 digits) and clean paths under location-like names are public too, but never under
-// a secret-looking name (LogSecretMarkers, log_redaction.go);
+// Unknown variables remain private. Boolean words are public under any name (two possible
+// values carry no secret). Integers of at most 5 digits, clean paths under location-like names
+// and the values of connection-metadata and run-mode names (LogConnectionName) are public too,
+// but never under a secret-looking name (LogSecretMarkers, log_redaction.go);
 // a value that another, non-public variable also holds is still redacted through that variable.
 // This affects log matching only, not variable storage, reveal APIs or build secret mounts.
 func PublicLogVariable(key, value string) bool {
-	if LogShapePublicFor(key, value) || LogPathPublic(key, value) {
+	if LogShapePublicFor(key, value) || LogPathPublic(key, value) || LogConnectionName(key) {
 		return true
 	}
 	switch key {

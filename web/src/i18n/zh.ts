@@ -998,7 +998,7 @@ export const zh = {
     rawDiscardBody: '开发者模式里还有没应用的修改，切换会丢掉它们。',
     rawErr: {
       syntax: '看不懂这一行，应为 KEY=VALUE',
-      badKey: (k: string) => `${k}：名称只能用字母、数字和下划线，不能以数字开头`,
+      badKey: (k: string) => `${k}：名称只能用字母、数字和 _ . -，不能以数字开头`,
       reserved: (k: string) => `${k}：BERTH_ 开头的名称是保留的`,
       duplicate: (k: string, line: number) => `${k} 在第 ${line} 行已经出现过`,
       empty: (k: string) => `${k} 没有值。保持 •••• 原样表示不改，删掉整行表示删除`,
@@ -1033,7 +1033,7 @@ export const zh = {
     deleteOk: '已删除',
     emptyTitle: '还没有变量',
     emptyBody: '数据库密码、API 密钥之类的放这里，比写在代码里安全。',
-    keyInvalid: '只能用字母、数字和下划线，不能以数字开头，也不能以 BERTH_ 开头（不分大小写）',
+    keyInvalid: '只能用字母、数字和 _ . -，不能以数字开头，也不能以 BERTH_ 开头（不分大小写）',
     valueRequired: '请填写值',
     valueTooLong: '值太长了（最多 64 KB）',
     duplicateKey: '名称重复了',

@@ -47,7 +47,10 @@ services:
       DATABASE_URL: postgres://u:p@db:5432/app
       EMPTY:
       lower_case: x
-      "bad-key": y
+      "bad key": y
+      discovery.type: single-node
+      plugins.security.disabled: "true"
+      my-key: "1"
     command: npm run start -- --port 3000
     entrypoint: ["/bin/tini", "--"]
     healthcheck:
@@ -93,7 +96,7 @@ volumes:
 		t.Errorf("health = %+v", web.Health)
 	}
 	wv := find(p, "web")
-	if strings.Join(wv.Variables, ",") != "DATABASE_URL,lower_case" || wv.Values()["DATABASE_URL"] != "postgres://u:p@db:5432/app" {
+	if strings.Join(wv.Variables, ",") != "DATABASE_URL,discovery.type,lower_case,my-key,plugins.security.disabled" || wv.Values()["DATABASE_URL"] != "postgres://u:p@db:5432/app" {
 		t.Errorf("web vars = %v", wv.Variables)
 	}
 	db := find(p, "db").Service
@@ -578,4 +581,32 @@ func TestPublicPortsExtension(t *testing.T) {
 	// The same container port may be the service port and public (HTTP and TCP), and a UDP port
 	// may share a number with an internal TCP extra port.
 	parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    expose: [\"53\"]\n    x-berth-public-ports: [\"3000\", \"53/udp\"]\n", Options{})
+}
+
+func TestStopGraceDefaultsByVolumes(t *testing.T) {
+	p := parse(t, `
+services:
+  db:
+    image: a:1
+    volumes: [data:/data]
+  cache:
+    image: a:1
+  slow:
+    image: a:1
+    volumes: [slow:/sdata]
+    stop_grace_period: 90s
+  quick:
+    image: a:1
+    volumes: [qvol:/qdata]
+    stop_grace_period: 5s
+volumes:
+  data: {}
+  slow: {}
+  qvol: {}
+`, Options{})
+	for name, want := range map[string]int{"db": 30, "cache": 10, "slow": 90, "quick": 5} {
+		if got := find(p, name).Service.StopGrace; got != want {
+			t.Errorf("%s: StopGrace = %d, want %d", name, got, want)
+		}
+	}
 }

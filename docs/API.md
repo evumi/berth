@@ -514,7 +514,7 @@ Service body rules:
   `stateful`), `health` `{interval_seconds: 2, timeout_seconds: 2, healthy_threshold: 2,
   start_timeout_seconds: 120}` (no `path` = TCP connect; Postgres, MySQL, Redis and MongoDB services use their
   engine's readiness probe instead), `resources` `{cpu_milli: 1000,
-  memory_mb: 512}`, `drain_seconds` 30, `stop_grace_seconds` 10. `canary_percent` (1–99) is
+  memory_mb: 512}`, `drain_seconds` 30, `stop_grace_seconds` 10 (30 when the service has at least one volume and the body sets none, so stateful apps get time to flush on SIGTERM; services created earlier keep their value). `canary_percent` (1–99) is
   required for `canary` and reset to 0 for the other strategies.
 - `kind` (default `http`; migration 0083 made every existing service `http`): the protocol
   the service serves. It is not a Worker (`source.type: worker`, which is always `http`); database
@@ -943,7 +943,7 @@ Bearer scopes: `variables:read` / `variables:write`.
 | POST | `/orgs/{org}/environments/{env}/variables/copy` | member: `{from_environment, keys: [...], from_service_id?, to_service_id?}` copies selected keys server side in the same project. Supply both service IDs to copy effective source-service values into the target service, including within one environment. Service overrides take precedence over environment-wide values. Hidden platform services are unavailable. Values never leave the server; returns `{items: [copied rows], next: "", copied: n, missing: [keys not found]}` |
 | POST | `/orgs/{org}/environments/{env}/variables/{variable}/reveal` | member: `{id,value}` for this exact saved variable; session/CSRF, 20 requests/5 min/user, `no-store`, value-free audit. List/write responses still omit values. The UI keeps the value only in local state and hides it after 60 s, on hidden tab, scope change or unmount. |
 
-Keys: `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, not starting with `BERTH_` (any case). Values up to 64 KiB.
+Keys: `^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`, not starting with `BERTH_` (any case). Dots and dashes allow names such as OpenSearch's `discovery.type`; they are passed to the container as written, but a dotted name cannot be referenced as `${KEY}` in a compose file, and it is not passed to builds as a build secret or build variable. Values up to 64 KiB.
 `last4` is the last 4 characters of values of 20 characters or more, the last 2 for 12–19, and
 `""` for shorter values, so a hint never gives away a large share of a short secret (the web
 shows `••••` when it is empty). The backup target's `secret_key_last4` follows the same rule.
@@ -2346,10 +2346,12 @@ primary switch and must reconnect and reacquire locks. In-flight transactions ma
 
 Startup parameters through the pooler (both modes): `options=-c search_path=x` is applied to the
 connection only on PostgreSQL 18 and later, where the server reports `search_path` and the pooler
-can track it (`SET search_path` is tracked there too). On PostgreSQL 15 to 17 `options` is
-**ignored** (applying it only to some pooled connections was worse than never), so use
+can track it (`SET search_path` is tracked there too). On PostgreSQL 15 to 17 a startup
+`search_path` (in `options` or on its own) is **ignored** on every connection (applied, it reached
+only brand-new pooled connections, which was worse than never), so use
 `ALTER ROLE ... SET search_path`, or `SET search_path` in session pool mode (it lasts for the
-server connection; in transaction mode it is lost after the transaction). Other parameters inside `options`, and the startup parameters `statement_timeout`,
+client's session). In transaction mode do not rely on `SET` of session settings on 15 to 17: it
+can reach other clients. Other parameters inside `options`, and the startup parameters `statement_timeout`,
 `idle_in_transaction_session_timeout` and `lock_timeout`, are accepted and **ignored** (never
 rejected); set them with `SET` after connecting (session mode keeps them for the connection) or
 with `ALTER ROLE ... SET`. There is no unpooled endpoint for services.
@@ -2853,7 +2855,10 @@ process environment (unset variables become empty and are reported).
   stateful (recreate strategy, one replica); turn on `volume_overlap` afterwards for
   zero-downtime deploys when the app tolerates two copies on the same volumes.
 - `deploy.replicas` / `scale`, `deploy.resources.limits` (`cpus`, `memory`), `cpus`,
-  `mem_limit`, `stop_grace_period`.
+  `mem_limit`, `stop_grace_period` (without it, 30 s for a service with a volume, else 10 s).
+- `environment` names may contain dots and dashes (`discovery.type`); a dotted name cannot be
+  referenced as `${KEY}` in compose interpolation. Other names that do not match
+  `^[A-Za-z_][A-Za-z0-9_.-]*$` are dropped with a warning.
 - Every other key is a warning naming the key and why: `privileged`, `cap_add`, `devices`,
   `network_mode`, `networks`, `pid`, `ipc`, `extra_hosts`, `secrets`, `configs`, `restart`,
   `user`, `labels`, `sysctls`, `ulimits`, `security_opt`, ... Unknown keys that are not valid
@@ -4927,6 +4932,8 @@ allowlist (`allowed_custom_public_ports`, a platform admin sets it; empty by def
 `32768–60999` are never allowed. Anything else is a 422 naming this rule. A direct TCP public port
 on a container port that is also one of the service's `extra_ports` is a 422 too: remove it from
 `extra_ports`, or use `mode: "forwarded"`.
+
+Changing the set of direct ports (adding, removing or moving a host port) redeploys a running service: the container itself must publish the new host port, so the response carries `redeploy_queued` and a recreate service is unavailable for the length of that deployment. Changing only `allow_cidrs` or the rate limit of ports a running instance already holds is pushed live without a redeploy.
 
 `state` of a port: `active` (direct) and `serving` (forwarded) mean the node listens and forwards
 the port. They do not mean it is reachable from the internet: Berth cannot see the cloud provider's

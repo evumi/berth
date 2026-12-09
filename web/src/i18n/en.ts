@@ -1015,7 +1015,7 @@ export const en: Messages = {
     rawDiscardBody: 'The raw editor has changes that were not applied. Switching drops them.',
     rawErr: {
       syntax: 'Cannot read this line; expected KEY=VALUE',
-      badKey: (k: string) => `${k}: letters, digits and underscores only, not starting with a digit`,
+      badKey: (k: string) => `${k}: letters, digits and _ . - only, not starting with a digit`,
       reserved: (k: string) => `${k}: names starting with BERTH_ are reserved`,
       duplicate: (k: string, line: number) => `${k} is already set on line ${line}`,
       empty: (k: string) => `${k} has no value. Leave •••• as is to keep it, or delete the line to delete it`,
@@ -1050,7 +1050,7 @@ export const en: Messages = {
     deleteOk: 'Deleted',
     emptyTitle: 'No variables yet',
     emptyBody: 'Database passwords and API keys belong here, not in your code.',
-    keyInvalid: 'Letters, digits and underscores; cannot start with a digit or with BERTH_ (any case)',
+    keyInvalid: 'Letters, digits and _ . -; cannot start with a digit or with BERTH_ (any case)',
     valueRequired: 'Enter a value',
     valueTooLong: 'Value is too long (64 KB max)',
     duplicateKey: 'Duplicate name',

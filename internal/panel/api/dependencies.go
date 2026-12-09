@@ -261,7 +261,7 @@ func (s *server) addProjectDependency(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !validVarKey(req.EnvKey) {
-			s.writeError(w, r, invalid("env_key", "keys match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_"))
+			s.writeError(w, r, invalid("env_key", "keys match ^[A-Za-z_][A-Za-z0-9_.-]{0,127}$ and must not start with BERTH_"))
 			return
 		}
 		if s.d.Secrets == nil {

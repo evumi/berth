@@ -889,6 +889,8 @@ sudo systemctl start berth-panel
 | 用户被两步验证拦在登录外 | 他们的恢复码；审计日志 | 用恢复码登录（每个只能用一次）。平台管理员可以为他们关闭两步验证（用户的“重置两步验证”，即 `DELETE /platform/accounts/users/{user}/two-factor`，需二次验证）；用户会收到邮件，并可再次开启 |
 | 容器带卷、内存上限接近 1 GiB，启动后不久被杀（`container.oom`），容器内 `free` 显示的已用内存比上限还多 | 服务的内存上限；应用是否映射大文件（LMDB：Meilisearch 及捆绑它的应用） | 调高内存上限（Meilisearch 给 3 GiB）；见下文“已知的 gVisor 行为” |
 | .NET 应用在 Docker 节点上启动即失败，报 `NetworkInformationException (95)` / `NetworkChange.CreateSocket` | 节点的容器引擎（Docker，不是 Podman） | 关闭应用的网络变化检测（Jellyfin：`JELLYFIN_DetectNetworkChange=false`）；见下文“已知的 gVisor 行为” |
+| OpenSearch 每隔几秒记录 `FSService IoStats Or DeviceStats are Missing` | 节点运行 gVisor（沙箱没有 `/proc/diskstats`） | 无害，无法隐藏；见下文“已知的 gVisor 行为” |
+| 卷上的 OpenSearch / Elasticsearch 被杀（`container.oom`）或内存显示虚高 | 是否设置了 `node.store.allow_mmap=false` | 添加变量 `node.store.allow_mmap=false`；见下文“已知的 gVisor 行为” |
 
 ### 升级后部署仍使用 HAProxy
 
@@ -954,11 +956,13 @@ scp haproxy.tar node:/tmp/ && ssh node docker load -i /tmp/haproxy.tar
 
 ### 已知的 gVisor 行为
 
-节点有 gVisor（`runsc`）时，服务运行在它之下，有三处与普通 Docker 主机不同：
+节点有 gVisor（`runsc`）时，服务运行在它之下，有五处与普通 Docker 主机不同：
 
 - **卷上的内存映射文件按整段映射计入内存上限。** 第一次访问卷上被映射的文件，就按整个映射长度计费，而不是按实际访问的页，所以映射大文件的数据库（LMDB：Meilisearch 及捆绑它的应用；Qdrant 的磁盘模式和 ClickHouse 程度较轻）需要比普通 Docker 更大的内存上限，容器内 `free` 的数字也会虚高。卷上的 Meilisearch 空闲时 1 GiB 就会被杀，建索引时 2 GiB 也会被杀，3 GiB 能正常运行，建议给 3 GiB。宿主机为什么计入这么多内存尚未完全弄清；节点内存就是预算，小节点上每个节点放一个这样的服务。
 - **Docker 节点收不到网络变化通知。** Docker 节点上 netlink 路由套接字不能订阅（Podman 节点可以），.NET 的 `NetworkChange` 因此失败。Jellyfin：设置 `JELLYFIN_DetectNetworkChange=false`。
 - **ClickHouse 26.3** 需要设置 `skip_binary_checksum_checks`。
+- **OpenSearch 每隔几秒记录 `FSService IoStats Or DeviceStats are Missing`**（带 `ValidationException` 堆栈的 WARN），因为沙箱没有 `/proc/diskstats`。无害，也无法隐藏。
+- **卷上的 OpenSearch 和 Elasticsearch** 应设置 `node.store.allow_mmap=false`：它们会映射索引文件，而 gVisor 按整段映射计费（见第一条）。变量名含点号；变量名现在允许点号和连字符。
 
 ## 13. 下载受限环境
 

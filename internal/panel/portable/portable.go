@@ -187,7 +187,7 @@ func Ref(project, env, service, key string) string {
 
 var (
 	slugRE   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$`)
-	varKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	varKeyRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 )
 
 // ValidSlug reports whether s is a project or service slug.
@@ -362,7 +362,7 @@ func (d *Document) Validate() error {
 				vars++
 				switch {
 				case !ValidVarKey(v.Key):
-					add("%s.key must match ^[A-Za-z_][A-Za-z0-9_]{0,127}$ and must not start with BERTH_", vf)
+					add("%s.key must match ^[A-Za-z_][A-Za-z0-9_.-]{0,127}$ and must not start with BERTH_", vf)
 				case v.Value != nil:
 					add("%s.value must be null: plaintext values are never accepted, export with an encryption passphrase instead", vf)
 				case v.Service != "" && !services[v.Service]:

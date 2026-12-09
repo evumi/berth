@@ -41,21 +41,26 @@ embedded into the panel binary. Read `docs/ARCHITECTURE.md` before changing anyt
 4. **Build secrets never become build args.** They go in as BuildKit secret mounts.
 5. **Agent logs are redacted** before they leave the agent: every private variable value
    becomes `***`, and so do its base64 (standard and URL alphabet, padded and raw) and
-   URL-encoded forms, by plain substring matching, whatever the value's length. Only variables
+   URL-encoded forms, by plain substring matching, whatever the value's length. Boolean words
+   (`true/false/yes/no/on/off`, any case) are never redacted, under any name. Only variables
    whose name has no secret marker (`core.LogSecretMarkers`: `PASS`, `PWD` except the name
    `PWD`, `SECRET`, `TOKEN`, `KEY`, `AUTH`, `CRED`, `PRIVATE`, `SALT`, `PIN`, `OTP`, `CODE`,
    `HOOK`, `SIGN`, `SESSION`, `COOKIE`, `HASH`, `CERT`, `DSN`, `URL`, `URI`, `CONN`; case
-   insensitive) may be relaxed, and only in these ways: booleans (`true/false/yes/no/on/off`)
-   and decimal integers of at most 5 digits are not redacted; a clean absolute path (segments
-   of 1-64 `[A-Za-z0-9._-]`, one with a letter) under a name ending `_DIR`, `_DIRECTORY`,
-   `_FOLDER`, `_HOME`, `_ROOT`, `_PATH`, `_FILE` or named `HOME`, `PWD`, `TMPDIR` is not
-   redacted; the plain form (not the encoded forms) of a value shorter than 8 characters is
-   replaced only as a whole token, not inside a longer `[A-Za-z0-9_]` run. A value also held by
-   a secret-named or non-public variable is redacted in full. System variables and the known
-   public diagnostic settings in `core.PublicLogVariable` (ports, runtime modes, log levels)
-   are excluded. In doubt, redact. One definition in `internal/core/log_redaction.go` serves
-   the agent, panel and diagnostics redactors. This does not change variable API visibility or
-   build secret mounts.
+   insensitive) may be relaxed otherwise, and only in these ways: decimal integers of at most
+   5 digits are not redacted; a clean absolute path (segments of 1-64 `[A-Za-z0-9._-]`, one
+   with a letter) under a name ending `_DIR`, `_DIRECTORY`, `_FOLDER`, `_HOME`, `_ROOT`,
+   `_PATH`, `_FILE` or named `HOME`, `PWD`, `TMPDIR` is not redacted; any value under a name
+   ending `_USER`, `_USERNAME`, `_DB`, `_DATABASE`, `_DB_NAME`, `_DATABASE_NAME`, `_HOST`, `_HOSTNAME`, `_PORT`,
+   `_SCHEME`, `_PROTOCOL`, `_ENV` or named `PROTOCOL`, `SCHEME`, `DATABASE_NAME`, `ENV`, `ENVIRONMENT`,
+   `NODE_ENV`, `RAILS_ENV`, `APP_ENV`, `PHP_ENV`, `FLASK_ENV`, `DJANGO_ENV` (connection
+   metadata and run modes, not credentials) is not redacted; the plain form (not the encoded
+   forms) of any other value shorter than 8 characters is replaced only as a whole token, not
+   inside a longer `[A-Za-z0-9_]` run. A non-boolean value also held by a secret-named or
+   non-public variable is redacted in full. System variables and the known public diagnostic
+   settings in `core.PublicLogVariable` (ports, runtime modes, log levels) are excluded. In
+   doubt, redact. One definition in `internal/core/log_redaction.go` serves the agent, panel
+   and diagnostics redactors. This does not change variable API visibility or build secret
+   mounts.
 6. **No container engine API socket (Docker or Podman), no host bind mounts, no privileged
    mode** for user containers. User containers run with the gVisor runtime (`runsc`) when the
    node has it, under either engine; a rootless engine is not a substitute for it.

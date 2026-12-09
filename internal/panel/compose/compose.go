@@ -133,7 +133,7 @@ type Options struct {
 
 var (
 	// Lowercase names are accepted because some images need them (Ghost reads database__client).
-	varKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	varKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 	volumeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
 	healthURLRe  = regexp.MustCompile(`https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::([0-9]{1,5}))?(/[^\s'"|;&>)]*)?`)
 )
@@ -456,7 +456,7 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 		case strings.HasPrefix(strings.ToUpper(k), "BERTH_"):
 			warn("environment", "variable "+k+" is ignored: the BERTH_ prefix is reserved")
 		case !varKeyRe.MatchString(k):
-			warn("environment", "variable "+strconv.Quote(k)+" is ignored: names must match ^[A-Za-z_][A-Za-z0-9_]*$")
+			warn("environment", "variable "+strconv.Quote(k)+" is ignored: names must match ^[A-Za-z_][A-Za-z0-9_.-]*$")
 		case v == nil:
 			warn("environment", "variable "+k+" has no value in the file; set it in the service's variables")
 		case len(*v) > 64<<10:

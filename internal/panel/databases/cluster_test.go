@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -671,21 +672,22 @@ func TestProxyConfigCurrentAcceptsV021(t *testing.T) {
 
 // Clients that send these as startup parameters are not refused; the pooler ignores them.
 func TestPgBouncerIgnoresTimeoutStartupParameters(t *testing.T) {
-	const want = "ignore_startup_parameters = extra_float_digits,options,statement_timeout,idle_in_transaction_session_timeout,lock_timeout\n"
-	if n := strings.Count(pgbouncerScript, want); n != 2 {
-		t.Fatalf("%d listeners ignore the timeout startup parameters, want 2 (internal and external)", n)
-	}
-	dir := t.TempDir() + "/"
-	script := strings.ReplaceAll(pgbouncerScript, "/etc/pgbouncer/", dir)
-	script = strings.Replace(script, "\npgbouncer "+dir+"pgbouncer.ini &", "\ncat "+dir+"pgbouncer.ini &", 1)
-	cmd := exec.Command("sh", "-c", script)
-	cmd.Env = []string{"POSTGRES_USER=postgres", "POSTGRES_PASSWORD=pw", "BERTH_PRIMARY_HOST=pg-0", "PATH=/usr/bin:/bin"}
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(out), want) {
-		t.Fatalf("generated pgbouncer.ini lacks %q:\n%s", want, out)
+	for _, major := range []string{"17", "18"} {
+		main, external := renderPgBouncerINI(t, major)
+		for name, ini := range map[string]string{"main": main, "external": external} {
+			var ignore string
+			for _, line := range strings.Split(ini, "\n") {
+				if strings.HasPrefix(line, "ignore_startup_parameters = ") {
+					ignore = strings.TrimPrefix(line, "ignore_startup_parameters = ")
+				}
+			}
+			got := strings.Split(ignore, ",")
+			for _, want := range []string{"extra_float_digits", "options", "statement_timeout", "idle_in_transaction_session_timeout", "lock_timeout"} {
+				if !slices.Contains(got, want) {
+					t.Errorf("major %s, %s listener: %s is not ignored: %q", major, name, want, ignore)
+				}
+			}
+		}
 	}
 }
 
@@ -728,13 +730,17 @@ func renderPgBouncerINI(t *testing.T, major string) (main, external string) {
 // applied a client's options=-c search_path=x to a fresh server connection only (3 of 30 parallel
 // clients on 17.11), which is worse than ignoring it everywhere; search_path must also never be
 // in the ignore list (PgBouncer lets the ignore list win). IntervalStyle is always tracked.
+// Below PostgreSQL 18 search_path is ignored as a startup parameter: PgBouncer 1.26 tracks it
+// from a hard-coded list but cannot see the server's value there, so options=-c search_path=x
+// reached only brand-new server connections (measured on 17.11). From 18 it is tracked.
 func TestPgBouncerTracksSearchPathOnlyFromPostgres18(t *testing.T) {
 	for _, tc := range []struct {
-		major string
-		want  string
+		major  string
+		want   string
+		ignore bool
 	}{
-		{"", "IntervalStyle"}, {"0", "IntervalStyle"}, {"15", "IntervalStyle"}, {"17", "IntervalStyle"}, {"junk", "IntervalStyle"},
-		{"18", "IntervalStyle, search_path"}, {"19", "IntervalStyle, search_path"},
+		{"", "IntervalStyle", true}, {"0", "IntervalStyle", true}, {"15", "IntervalStyle", true}, {"17", "IntervalStyle", true}, {"junk", "IntervalStyle", true},
+		{"18", "IntervalStyle, search_path", false}, {"19", "IntervalStyle, search_path", false},
 	} {
 		t.Run("major="+tc.major, func(t *testing.T) {
 			main, external := renderPgBouncerINI(t, tc.major)
@@ -742,10 +748,17 @@ func TestPgBouncerTracksSearchPathOnlyFromPostgres18(t *testing.T) {
 				if !strings.Contains(ini, "\ntrack_extra_parameters = "+tc.want+"\n") {
 					t.Errorf("%s listener: want track_extra_parameters = %s in\n%s", name, tc.want, ini)
 				}
+				var ignore string
 				for _, line := range strings.Split(ini, "\n") {
-					if strings.HasPrefix(line, "ignore_startup_parameters") && strings.Contains(line, "search_path") {
-						t.Errorf("%s listener ignores search_path: %s", name, line)
+					if strings.HasPrefix(line, "ignore_startup_parameters") {
+						ignore = line
 					}
+				}
+				if !strings.Contains(ignore, "options") || !strings.Contains(ignore, "statement_timeout") {
+					t.Errorf("%s listener: ignore list lost its entries: %q", name, ignore)
+				}
+				if got := strings.Contains(ignore, "search_path"); got != tc.ignore {
+					t.Errorf("%s listener: search_path ignored = %v, want %v: %q", name, got, tc.ignore, ignore)
 				}
 			}
 		})

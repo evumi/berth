@@ -583,7 +583,8 @@ previous live deployment once the new one is live.
    left serving, any routed healthy new instance is kept as well (blue-green or recreate
    crashes without a journal).
 6. **live**: after `drain_seconds` (default 30) the old instances get `StopContainer` (SIGTERM,
-   then SIGKILL after `stop_grace_seconds`) and are removed. The previous deployment becomes
+   then SIGKILL after `stop_grace_seconds`, default 10, or 30 for a service created with a volume and
+   no explicit value: stateful apps flush journals on SIGTERM) and are removed. The previous deployment becomes
    `superseded`. Old instances are never stopped while a connected ingress node that must
    confirm has not confirmed the routes that exclude them (an ingress still on the old routes
    would send traffic to a stopped container, whose host port may be reused). The wait never
@@ -903,6 +904,10 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   `BERTH_KV_PREFIX` (not secret) by the capabilities wrapper when kv is on (§20),
   `BERTH_SIGNING_SECRET` and `CRON_SECRET` (secret, redacted) by the cron wrapper when cron is
   on (§21); users cannot set `BERTH_*` keys.
+- Variable names match `^[A-Za-z_][A-Za-z0-9_.-]{0,127}$` (dots and dashes allow OpenSearch-style
+  settings such as `discovery.type`; `BERTH_*` stays reserved). They reach the container
+  unchanged. A dotted name cannot be referenced as `${KEY}` in compose interpolation, and it is
+  never passed to a build (build secrets and build env keep the identifier form).
 - Log matching excludes validated public diagnostic settings (`core.PublicLogVariable`):
   known port keys with decimal values 0–65535, standard `NODE_ENV` modes and `LOG_LEVEL` levels.
   Unknown keys and nonstandard values stay private. A few narrow relaxations keep ordinary
@@ -912,16 +917,23 @@ credentials stay hidden, and environment-only copies preserve their previous sco
   `TOKEN`, `KEY`, `AUTH`, `CRED`, `PRIVATE`, `SALT`, `PIN`, `OTP`, `CODE`, `HOOK`, `SIGN`,
   `SESSION`, `COOKIE`, `HASH`, `CERT`, `DSN`, `URL`, `URI`, `CONN`, case-insensitive): a
   variable with a marker is redacted by plain substring matching of every form, with no
-  exemption. Without a marker: booleans and decimal integers of at most 5 digits are public; a
+  exemption, except that boolean words (`true/false/yes/no/on/off`, any case) are never
+  redacted under any name (two possible values carry no secret). Without a marker: decimal integers of at most 5 digits are public; a
   clean absolute path (every segment 1-64 bytes of `[A-Za-z0-9._-]`, one with a letter) is public
   under a name ending `_DIR`, `_DIRECTORY`, `_FOLDER`, `_HOME`, `_ROOT`, `_PATH`, `_FILE` or
-  named `HOME`, `PWD`, `TMPDIR`; the plain form of a value shorter than 8 characters is replaced
-  only where it is not embedded in a longer run of `[A-Za-z0-9_]` (`admin` under `ADMIN_USER` is
+  named `HOME`, `PWD`, `TMPDIR`; any value under a name ending `_USER`, `_USERNAME`, `_DB`,
+  `_DATABASE`, `_DB_NAME`, `_DATABASE_NAME`, `_HOST`, `_HOSTNAME`, `_PORT`, `_SCHEME`, `_PROTOCOL`,
+  `_ENV`, or named `PROTOCOL`, `SCHEME`, `DATABASE_NAME`, `ENV`, `ENVIRONMENT`, `NODE_ENV`,
+  `RAILS_ENV`, `APP_ENV`, `PHP_ENV`, `FLASK_ENV`, `DJANGO_ENV`, is public (connection metadata and
+  run modes; a database name equal to part of an image name no longer blanks
+  `Pulling vendor/***@sha256`; bare `HOST`, `USER`, `DB` and a general `_NAME` suffix are not on
+  the list); the plain form of a value shorter than 8
+  characters is replaced only where it is not embedded in a longer run of `[A-Za-z0-9_]` (`admin` under `ADMIN_NAME` is
   hidden in `user=admin`, not in `administrator`; under `ADMIN_PASSWORD` it is hidden there
   too). The base64 and URL-encoded forms of every value, however short, are always substring
   matches, so an `Authorization: Basic` header carrying `admin:hunter2` is masked. A value also
   held by a secret-named variable, or by a non-public one the relaxation does not cover, is
-  redacted in full. Redactors see values, not names: callers drop public variables by name
+  redacted in full (a `_HOST` value that `DB_PASSWORD` also holds stays masked). Redactors see values, not names: callers drop public variables by name
   (`PublicLogVariable`) and pass the short unmarked values separately (`redact.NewSplit`,
   `core.SplitLogValues`, panel `Redactor.Relax`); a plain value list (`redact.New`, the
   `Redact` field the panel sends, `deploy.NewRedactor`) is all substring, so a panel that
@@ -1648,6 +1660,13 @@ fresh. See API.md "Quotas" and "Nodes" for the endpoint contract and units.
     no switch to avoid it. Jellyfin has its own: `JELLYFIN_DetectNetworkChange=false` (*measured*:
     12.4 healthy on Docker and Podman nodes; first-run setup and media libraries were not
     tested). Other .NET apps need an equivalent option or cannot run on Docker nodes.
+  - *OpenSearch logs `FSService IoStats Or DeviceStats are Missing` every few seconds* (WARN with
+    a `ValidationException` stack trace from its disk usage tracker): the sandbox has no
+    `/proc/diskstats`. Harmless; Berth has no setting to hide it. *Measured* in the template
+    verification.
+  - *OpenSearch and Elasticsearch on a volume* should set `node.store.allow_mmap=false`: they
+    map index files, which gVisor charges in full (first item above). The setting is a dotted
+    environment name, which variables accept since dots and dashes became valid.
   - *ClickHouse 26.3* exits at start-up (code 246, executable checksum check) under gVisor;
     `skip_binary_checksum_checks` starts it (*measured* in the template verification).
 - **ACL policy** (rendered from the node list, pushed only when it changes, every 30 s and on
@@ -3936,13 +3955,19 @@ only a new or changed member count is checked, so an existing two-member cluster
   from 1.26 and named so an older image keeps tracking it. `search_path` depends on the PostgreSQL
   version: from 18 the server reports it, so PgBouncer tracks it fully and a client's
   `options=-c search_path=x`, a startup `search_path` and `SET search_path` all hold in transaction
-  and session pooling. On 15 to 17 the server does not report it, and listing it made PgBouncer
-  apply a startup `search_path` only to a fresh server connection, not to a reused one (3 of 30
-  parallel clients on 17.11 with PgBouncer 1.26.1; Wiki.js failed intermittently), which is worse
-  than ignoring it consistently. So on 15 to 17 `options=-c search_path=x` is ignored; use
-  `ALTER ROLE ... SET search_path` (it applies to every connection of the role) or, in session
-  pooling, `SET search_path` (it lasts for the server connection, which is reset with
-  `DISCARD ALL` when the client leaves; in transaction pooling it is gone after the transaction). It ignores the startup parameters
+  and session pooling. On 15 to 17 the server does not report it, yet PgBouncer 1.26.1 tracks
+  `search_path` from a hard-coded list whatever `track_extra_parameters` says: a client's startup
+  `search_path` reached only a brand-new server connection, and a reused one (reset with
+  `DISCARD ALL`) kept the default because PgBouncer still believed it held the value (1 of 50
+  sequential clients, every new backend of 50 parallel ones, on 17.11; Wiki.js failed
+  intermittently), which is worse than ignoring it consistently. So on 15 to 17 `search_path`
+  is also in `ignore_startup_parameters`: `options=-c search_path=x` and a startup
+  `search_path` are ignored on every connection (measured on a PgBouncer 1.26.1 with this
+  configuration: 0 of 50 in every run shape). Use `ALTER ROLE ... SET search_path` (it applies
+  to every connection of the role and survives `DISCARD ALL`) or, in session pooling,
+  `SET search_path` (it lasts for the client's session and does not reach the next client). In
+  transaction pooling do not rely on `SET` of any session setting: on 15 to 17 it can reach
+  other clients. It ignores the startup parameters
   `extra_float_digits`, `options`, `statement_timeout`, `idle_in_transaction_session_timeout` and
   `lock_timeout` so clients that send them can connect; it does not apply them, and any other
   parameter inside `options` (for example `-c statement_timeout=5000`) is ignored too, never

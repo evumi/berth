@@ -1015,7 +1015,7 @@ export const es: Messages = {
     rawDiscardBody: 'El editor sin formato tiene cambios sin aplicar. Si cambias, se descartarán.',
     rawErr: {
       syntax: 'No se puede leer esta línea; se esperaba KEY=VALUE',
-      badKey: (k: string) => `${k}: solo letras, dígitos y guiones bajos, sin empezar por un dígito`,
+      badKey: (k: string) => `${k}: solo letras, dígitos y _ . -, sin empezar por un dígito`,
       reserved: (k: string) => `${k}: los nombres que empiezan por BERTH_ están reservados`,
       duplicate: (k: string, line: number) => `${k} ya está definida en la línea ${line}`,
       empty: (k: string) => `${k} no tiene valor. Deja •••• tal cual para conservarla, o borra la línea para eliminarla`,
@@ -1050,7 +1050,7 @@ export const es: Messages = {
     deleteOk: 'Eliminada',
     emptyTitle: 'Aún no hay variables',
     emptyBody: 'Las contraseñas de bases de datos y claves de API van aquí, no en tu código.',
-    keyInvalid: 'Letras, dígitos y guiones bajos; no puede empezar por un dígito ni por BERTH_ (en mayúsculas o minúsculas)',
+    keyInvalid: 'Letras, dígitos y _ . -; no puede empezar por un dígito ni por BERTH_ (en mayúsculas o minúsculas)',
     valueRequired: 'Introduce un valor',
     valueTooLong: 'El valor es demasiado largo (64 KB máx.)',
     duplicateKey: 'Nombre duplicado',

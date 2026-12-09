@@ -16,7 +16,7 @@ func TestPublicLogVariable(t *testing.T) {
 		{"PORT", "+8080", false}, {"PORT", "8080\n", false}, {"PORT", "private-value", false},
 		{"PASSWORD", "8080", false}, {"API_TOKEN", "6379", false}, {"SECRET_PORT", "5432", false},
 		{"PASSWORD", "123456", false}, {"PORT", "123456", false},
-		{"NODE_ENV", "production", true}, {"NODE_ENV", "private-value", false},
+		{"NODE_ENV", "production", true}, {"NODE_ENV", "private-value", true},
 		{"LOG_LEVEL", "INFO", true}, {"LOG_LEVEL", "private-value", false},
 		{"SECRET", "production", false}, {"CUSTOM", "info", false},
 		{"DATABASE_URL", "postgres://user:credential@localhost:5432/db", false},
@@ -35,7 +35,7 @@ func TestLogShapeAndPathRules(t *testing.T) {
 		public           bool
 	}{
 		{"bool true", "FEATURE", "true", true}, {"bool mixed case", "FEATURE", "False", true},
-		{"bool yes", "X", "YES", true}, {"bool off under secret name", "API_TOKEN", "off", false},
+		{"bool yes", "X", "YES", true}, {"bool off under secret name", "API_TOKEN", "off", true},
 		{"bool-like word", "X", "truely", false}, {"bool with space", "X", "true ", false},
 		{"5 digits", "RETRIES", "99999", true}, {"5 digits under secret name", "PASSWORD", "99999", false}, {"1 digit", "X", "0", true},
 		{"6 digits", "PASSWORD", "123456", false}, {"signed int", "X", "-12", false}, {"mixed digits", "X", "12a4", false},
@@ -74,6 +74,38 @@ func TestLogShapeAndPathRules(t *testing.T) {
 				t.Fatalf("PublicLogVariable(%q, %q) = %v, want %v", tc.key, tc.value, got, tc.public)
 			}
 		})
+	}
+}
+
+// Booleans are public under any name; connection metadata and run modes are public under names
+// without a secret marker; everything else keeps its rule.
+func TestLogBooleansAndConnectionMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		key, value string
+		public     bool
+	}{
+		{"DB_PASSWORD", "true", true}, {"API_TOKEN", "No", true}, {"SECRET", "OFF", true},
+		{"DB_PASSWORD", "truely", false}, {"API_TOKEN", "12", false},
+		{"POSTGRES_DB", "dawarich", true}, {"DATABASE_USERNAME", "postgres", true}, {"DB_USER", "postgres", true},
+		{"MYSQL_DATABASE", "app", true}, {"APP_DB_NAME", "app", true}, {"DB_HOST", "db.internal", true},
+		{"REDIS_HOSTNAME", "cache", true}, {"DB_PORT", "not-a-port", true}, {"FOO_SCHEME", "https", true},
+		{"FOO_PROTOCOL", "https", true}, {"RAILS_ENV", "production", true}, {"APP_ENV", "staging", true},
+		{"ENV", "prod", true}, {"ENVIRONMENT", "prod", true}, {"PHP_ENV", "x", true}, {"FLASK_ENV", "x", true},
+		{"DJANGO_ENV", "x", true}, {"NODE_ENV", "x", true}, {"MY_ENV", "x", true}, {"db_user", "postgres", true},
+		// exact bare names: PROTOCOL and SCHEME count, HOST, USER and DB do not
+		{"PROTOCOL", "https", true}, {"SCHEME", "https", true},
+		{"HOST", "db.internal", false}, {"USER", "postgres", false}, {"DB", "dawarich", false},
+		// a secret marker wins
+		{"WEBHOOK_HOST", "hooks.example.com", false}, {"DB_PASSWORD_HOST", "x", false}, {"API_KEY_USER", "x", false},
+		{"SESSION_ENV", "x", false}, {"DATABASE_URL", "postgres://u:p@h/db", false},
+		// a database name is connection metadata; a general _NAME suffix is not
+		{"DATABASE_NAME", "dawarich", true}, {"APP_DATABASE_NAME", "dawarich", true}, {"APP_NAME", "x", false},
+		// other suffixes and lookalikes stay private
+		{"DB_USERS", "x", false}, {"ENVIRONMENT_FILE", "x", false},
+	} {
+		if got := PublicLogVariable(tc.key, tc.value); got != tc.public {
+			t.Errorf("PublicLogVariable(%q, %q) = %v, want %v", tc.key, tc.value, got, tc.public)
+		}
 	}
 }
 
@@ -129,5 +161,24 @@ func TestLogRelaxedValues(t *testing.T) {
 	strict, tok := SplitLogValues([]string{"admin", "hunter2", "unknown"}, env)
 	if len(tok) != 1 || tok[0] != "admin" || len(strict) != 2 {
 		t.Fatalf("strict %q tokenOnly %q", strict, tok)
+	}
+}
+
+func TestStopGraceDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		svc  Service
+		want int
+	}{
+		{"no volume", Service{}, 10},
+		{"volume", Service{Volumes: []Volume{{Name: "d", MountPath: "/d"}}}, 30},
+		{"explicit with volume", Service{StopGrace: 7, Volumes: []Volume{{Name: "d", MountPath: "/d"}}}, 7},
+		{"explicit without volume", Service{StopGrace: 90}, 90},
+	} {
+		s := tc.svc
+		s.Defaults()
+		if s.StopGrace != tc.want {
+			t.Errorf("%s: StopGrace = %d, want %d", tc.name, s.StopGrace, tc.want)
+		}
 	}
 }

@@ -546,9 +546,20 @@ func (s *Service) Defaults() {
 		s.DrainSecs = 30
 	}
 	if s.StopGrace == 0 {
-		s.StopGrace = 10
+		// Stateful apps flush journals and indexes on SIGTERM; 10 s cut Graylog's journal short.
+		if len(s.Volumes) > 0 {
+			s.StopGrace = DefaultStopGraceVolumes
+		} else {
+			s.StopGrace = DefaultStopGrace
+		}
 	}
 }
+
+// Stop grace defaults in seconds: services with a volume get Kubernetes' default.
+const (
+	DefaultStopGrace        = 10
+	DefaultStopGraceVolumes = 30
+)
 
 type DeployStatus string
 
