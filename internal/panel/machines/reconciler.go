@@ -226,12 +226,17 @@ func (m *Manager) ReconcileOnce(ctx context.Context) (ReconcileReport, error) {
 			if ci.State == "terminated" || ci.State == "stopping" {
 				continue
 			}
-			// Grace window for a VM being created concurrently right now.
-			if !ci.CreatedAt.IsZero() && now.Sub(ci.CreatedAt) < orphanCreationGrace {
-				continue
-			}
 			rec, err := m.st.System().MachineByProviderID(ctx, prov.ID, ci.ID)
 			if err == nil && !rec.State.IsTerminal() {
+				// Clouds like Vultr assign main_ip asynchronously after CreateInstance returns 0.0.0.0.
+				if rec.PublicIP == "" && ci.PublicIP != "" && ci.PublicIP != "0.0.0.0" {
+					pubIP := ci.PublicIP
+					_ = m.st.System().TransitionMachineState(ctx, rec.ID, rec.State, rec.State, store.MachineUpdate{PublicIP: &pubIP})
+				}
+				continue
+			}
+			// Grace window for a VM being created concurrently right now.
+			if !ci.CreatedAt.IsZero() && now.Sub(ci.CreatedAt) < orphanCreationGrace {
 				continue
 			}
 			// Untracked in DB or DB says deleted/failed -> destroy orphan to stop billing!

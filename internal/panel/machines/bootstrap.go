@@ -23,10 +23,11 @@ type StandaloneJobPayload struct {
 }
 
 // BootstrapExchangeResult is returned once over HTTPS when a newly booted VM redeems its
-// 3-minute single-use bootstrap_token.
+// single-use bootstrap_token.
 type BootstrapExchangeResult struct {
 	Mode          core.BootstrapMode    `json:"mode"`
 	MachineID     string                `json:"machine_id"`
+	MachineName   string                `json:"machine_name,omitempty"`
 	PanelURL      string                `json:"panel_url,omitempty"`
 	GRPCAddr      string                `json:"grpc_addr,omitempty"`
 	CAFingerprint string                `json:"ca_fingerprint,omitempty"`
@@ -74,7 +75,7 @@ func (m *Manager) ExchangeBootstrapToken(ctx context.Context, rawToken string) (
 			MachineID: inst.ID,
 			Region:    pool.Region,
 			CostTier:  pool.CostTier,
-			ExpiresAt: m.now().Add(10 * time.Minute),
+			ExpiresAt: m.now().Add(15 * time.Minute),
 			CreatedBy: "machines:" + inst.ID,
 		})
 		if err != nil {
@@ -83,6 +84,7 @@ func (m *Manager) ExchangeBootstrapToken(ctx context.Context, rawToken string) (
 		return &BootstrapExchangeResult{
 			Mode:          core.BootstrapBerthNode,
 			MachineID:     inst.ID,
+			MachineName:   inst.Name,
 			PanelURL:      panelURL,
 			GRPCAddr:      grpcAddr,
 			CAFingerprint: caFP,
@@ -105,6 +107,7 @@ func (m *Manager) ExchangeBootstrapToken(ctx context.Context, rawToken string) (
 		res := &BootstrapExchangeResult{
 			Mode:        core.BootstrapStandaloneRunner,
 			MachineID:   inst.ID,
+			MachineName: inst.Name,
 			PanelURL:    panelURL,
 			RunnerToken: runnerTok,
 			ReusePolicy: inst.ReusePolicy,
@@ -137,8 +140,10 @@ func (m *Manager) AuthenticateRunnerMachine(ctx context.Context, rawRunnerToken 
 }
 
 // renderUserData generates a minimal, secret-free cloud-init script.
-// Only the panel HTTPS URL and a 3-minute single-use bootstrap_token appear here;
+// Only the panel HTTPS URL and a short-lived single-use bootstrap_token appear here;
 // real join tokens and GitHub JIT configs are fetched once over HTTPS on boot.
+// Both modes work on stock Linux cloud images (auto-installing Docker, Tailscale when
+// the panel uses a node mesh, and runner prerequisites) as well as pre-baked Golden Images.
 func (m *Manager) renderUserData(pool *core.MachinePool, bootstrapToken string) (string, error) {
 	panelURL := ""
 	if m.panel != nil {
@@ -152,24 +157,20 @@ func (m *Manager) renderUserData(pool *core.MachinePool, bootstrapToken string) 
 set -eu
 PANEL_URL='%s'
 BOOT_TOKEN='%s'
-if ! command -v jq >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq curl ca-certificates >/dev/null
-  fi
-fi
-if ! id runner >/dev/null 2>&1; then
-  useradd -m -s /bin/sh runner 2>/dev/null || adduser -D -s /bin/sh runner 2>/dev/null || true
-fi
-if getent group docker >/dev/null 2>&1; then
-  usermod -aG docker runner 2>/dev/null || true
-fi
-
-EXCHANGE_FILE=$(mktemp)
-chmod 600 "$EXCHANGE_FILE"
-cleanup() { rm -f "$EXCHANGE_FILE"; }
+TMPDIR_BOOT=$(mktemp -d)
+chmod 700 "$TMPDIR_BOOT"
+cleanup() { rm -rf "$TMPDIR_BOOT"; }
 trap cleanup EXIT
 
-curl -fsSL -X POST "$PANEL_URL/api/v1/internal/bootstrap/exchange" \
+if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq jq curl git ca-certificates >/dev/null
+  fi
+fi
+
+EXCHANGE_FILE="$TMPDIR_BOOT/exchange.json"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -X POST "$PANEL_URL/api/v1/internal/bootstrap/exchange" \
   -H 'Content-Type: application/json' \
   -d "{\"token\":\"$BOOT_TOKEN\"}" > "$EXCHANGE_FILE"
 
@@ -182,12 +183,32 @@ CACHE_TOK=$(jq -r '.initial_job.cache_token // empty' "$EXCHANGE_FILE")
 TIMEOUT_SEC=$(jq -r '.initial_job.timeout_seconds // 3600' "$EXCHANGE_FILE")
 rm -f "$EXCHANGE_FILE"
 
+if ! command -v docker >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 check >/dev/null 2>&1 || true
+  fi
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh"
+  sh "$TMPDIR_BOOT/get-docker.sh"
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable --now docker || true
+fi
+if ! id runner >/dev/null 2>&1; then
+  useradd -m -s /bin/sh runner 2>/dev/null || adduser -D -s /bin/sh runner 2>/dev/null || true
+fi
+if getent group docker >/dev/null 2>&1; then
+  usermod -aG docker runner 2>/dev/null || true
+fi
+
 RUNNER_DIR="/opt/actions-runner"
 if [ ! -x "$RUNNER_DIR/run.sh" ]; then
   mkdir -p "$RUNNER_DIR"
   ARCH=$(uname -m)
   [ "$ARCH" = "aarch64" ] && RARCH="arm64" || RARCH="x64"
-  curl -fsSL "https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-${RARCH}-2.323.0.tar.gz" | tar -xz -C "$RUNNER_DIR"
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-${RARCH}-2.323.0.tar.gz" | tar -xz -C "$RUNNER_DIR"
+  if [ -x "$RUNNER_DIR/bin/installdependencies.sh" ]; then
+    "$RUNNER_DIR/bin/installdependencies.sh" >/dev/null 2>&1 || true
+  fi
 fi
 
 run_one_job() {
@@ -216,7 +237,7 @@ run_one_job() {
     docker ps -aq | xargs -r docker rm -f >/dev/null 2>&1 || true
     docker volume prune -f >/dev/null 2>&1 || true
   fi
-  curl -fsSL -X POST "$PANEL_URL/api/v1/internal/runner/complete" \
+  curl -fsSL --retry 3 --retry-delay 2 -X POST "$PANEL_URL/api/v1/internal/runner/complete" \
     -H "Authorization: Bearer $RUNNER_TOKEN" \
     -H 'Content-Type: application/json' \
     -d "{\"job_id\":\"$jid\",\"status\":\"$STATUS\"}" >/dev/null || true
@@ -228,8 +249,7 @@ fi
 
 if [ "$REUSE_POLICY" = "same_org_hourly" ]; then
   while true; do
-    CLAIM_FILE=$(mktemp)
-    chmod 600 "$CLAIM_FILE"
+    CLAIM_FILE="$TMPDIR_BOOT/claim.json"
     if ! curl -fsSL -X POST "$PANEL_URL/api/v1/internal/runner/claim" \
       -H "Authorization: Bearer $RUNNER_TOKEN" > "$CLAIM_FILE"; then
       rm -f "$CLAIM_FILE"
@@ -259,31 +279,64 @@ poweroff || true
 `, panelURL, bootstrapToken), nil
 	}
 
-	// berth_node bootstrap: exchange bootstrap_token for one-time BERTH_JOIN_TOKEN and run /install.sh.
+	// berth_node bootstrap: exchange bootstrap_token for one-time BERTH_JOIN_TOKEN, ensure Docker
+	// (and Tailscale when the panel uses a node mesh) are installed, then run /install.sh.
 	return fmt.Sprintf(`#!/bin/sh
 set -eu
 PANEL_URL='%s'
 BOOT_TOKEN='%s'
-if ! command -v jq >/dev/null 2>&1; then
-  if command -v apt-get >/dev/null 2>&1; then
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq curl ca-certificates >/dev/null
-  fi
-fi
-EXCHANGE_FILE=$(mktemp)
-chmod 600 "$EXCHANGE_FILE"
-cleanup() { rm -f "$EXCHANGE_FILE"; }
+TMPDIR_BOOT=$(mktemp -d)
+chmod 700 "$TMPDIR_BOOT"
+cleanup() { rm -rf "$TMPDIR_BOOT"; }
 trap cleanup EXIT
 
-curl -fsSL -X POST "$PANEL_URL/api/v1/internal/bootstrap/exchange" \
+if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 install -y -qq jq curl ca-certificates >/dev/null
+  fi
+fi
+
+EXCHANGE_FILE="$TMPDIR_BOOT/exchange.json"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -X POST "$PANEL_URL/api/v1/internal/bootstrap/exchange" \
   -H 'Content-Type: application/json' \
   -d "{\"token\":\"$BOOT_TOKEN\"}" > "$EXCHANGE_FILE"
 
 JOIN_TOKEN=$(jq -r '.join_token' "$EXCHANGE_FILE")
 GRPC_ADDR=$(jq -r '.grpc_addr' "$EXCHANGE_FILE")
 CA_FP=$(jq -r '.ca_fingerprint' "$EXCHANGE_FILE")
+MACHINE_NAME=$(jq -r '.machine_name // empty' "$EXCHANGE_FILE")
 rm -f "$EXCHANGE_FILE"
 
+INSTALL_SH="$TMPDIR_BOOT/install.sh"
+curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "$PANEL_URL/install.sh" -o "$INSTALL_SH"
+
+if ! command -v docker >/dev/null 2>&1; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 check >/dev/null 2>&1 || true
+  fi
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://get.docker.com -o "$TMPDIR_BOOT/get-docker.sh"
+  sh "$TMPDIR_BOOT/get-docker.sh"
+fi
+systemctl enable --now docker
+i=0
+while [ "$i" -lt 30 ]; do
+  if docker info >/dev/null 2>&1; then break; fi
+  sleep 1
+  i=$((i + 1))
+done
+
+if grep -q "^MESH='1'" "$INSTALL_SH" && ! command -v tailscale >/dev/null 2>&1; then
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 https://tailscale.com/install.sh -o "$TMPDIR_BOOT/install-tailscale.sh"
+  sh "$TMPDIR_BOOT/install-tailscale.sh"
+  systemctl enable --now tailscaled || true
+fi
+
 export BERTH_JOIN_TOKEN="$JOIN_TOKEN"
-curl -fsSL "$PANEL_URL/install.sh" | sh -s -- --panel "$GRPC_ADDR" --ca-sha256 "$CA_FP" --yes
+if [ -n "$MACHINE_NAME" ]; then
+  sh "$INSTALL_SH" --panel "$GRPC_ADDR" --ca-sha256 "$CA_FP" --hostname "$MACHINE_NAME" --yes
+else
+  sh "$INSTALL_SH" --panel "$GRPC_ADDR" --ca-sha256 "$CA_FP" --yes
+fi
 `, panelURL, bootstrapToken), nil
 }

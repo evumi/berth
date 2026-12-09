@@ -3,6 +3,7 @@ package machines_test
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/evumi/berth/internal/panel/cloudprov/fake"
 	"github.com/evumi/berth/internal/panel/machines"
 	"github.com/evumi/berth/internal/panel/secrets"
+	"github.com/evumi/berth/internal/panel/store"
 	"github.com/evumi/berth/internal/panel/store/sqlite"
 )
 
@@ -564,5 +566,143 @@ func TestConcurrentQuotaAndDeletePoolHistoryAndDeletingRetry(t *testing.T) {
 	}
 	if err := mgr.DeleteProvider(ctx, prov.ID); err != nil {
 		t.Fatalf("DeleteProvider after deleting pool must succeed, got %v", err)
+	}
+}
+
+func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
+	ctx := context.Background()
+	db, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	kek := make([]byte, 32)
+	for i := range kek {
+		kek[i] = byte(i + 7)
+	}
+	box, err := secrets.New(kek, db.System())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := fake.New(cloudprov.Capabilities{
+		BillingUnit: core.BillingHour, MinBillableSeconds: 3600, SupportsLabels: true, SupportsUserData: true,
+	})
+	reg := cloudprov.NewRegistry()
+	reg.Register(core.CloudProviderFake, fp.Factory())
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mgr, err := machines.New(machines.Config{
+		Store:    db,
+		Secrets:  box,
+		Registry: reg,
+		Nodes:    &fakeNodeControl{},
+		Panel:    fakePanelInfo{},
+		PanelID:  "pnl-cold01",
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov, err := mgr.CreateProvider(ctx, machines.CreateProviderInput{
+		Name: "vultr-sim", Kind: core.CloudProviderFake, Credentials: []byte(`{"api_key":"k-1234"}`),
+		MaxInstances: 5, MaxCreatesPerHour: 20, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodePool := &core.MachinePool{
+		Name: "node-pool", ProviderID: prov.ID, BootstrapMode: core.BootstrapBerthNode,
+		Roles: core.MachinePoolRoles{Builder: true, Runner: true}, Region: "ewr", InstanceType: "vc2-2c-4gb",
+		MaxInstances: 2, Enabled: true,
+	}
+	if err := mgr.CreatePool(ctx, nodePool); err != nil {
+		t.Fatal(err)
+	}
+	runnerPool := &core.MachinePool{
+		Name: "runner-pool", ProviderID: prov.ID, BootstrapMode: core.BootstrapStandaloneRunner,
+		Region: "ewr", InstanceType: "vc2-2c-4gb", MaxInstances: 2, Enabled: true,
+	}
+	if err := mgr.CreatePool(ctx, runnerPool); err != nil {
+		t.Fatal(err)
+	}
+
+	mNode, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: nodePool.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mRun, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: runnerPool.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify both generated cloud-init scripts pass POSIX sh syntax check and include cold-boot installs.
+	nodeUD := fp.UserData[mNode.ProviderInstanceID]
+	for _, want := range []string{
+		"DPkg::Lock::Timeout=180",
+		"https://get.docker.com",
+		"https://tailscale.com/install.sh",
+		"BERTH_JOIN_TOKEN=\"$JOIN_TOKEN\"",
+		"--hostname \"$MACHINE_NAME\"",
+	} {
+		if !strings.Contains(nodeUD, want) {
+			t.Fatalf("berth_node user_data missing %q", want)
+		}
+	}
+	runnerUD := fp.UserData[mRun.ProviderInstanceID]
+	for _, want := range []string{
+		"DPkg::Lock::Timeout=180",
+		"https://get.docker.com",
+		"installdependencies.sh",
+		"usermod -aG docker runner",
+	} {
+		if !strings.Contains(runnerUD, want) {
+			t.Fatalf("standalone_runner user_data missing %q", want)
+		}
+	}
+	for name, script := range map[string]string{"berth_node": nodeUD, "standalone_runner": runnerUD} {
+		cmd := exec.Command("sh", "-n")
+		cmd.Stdin = strings.NewReader(script)
+		if out, serr := cmd.CombinedOutput(); serr != nil {
+			t.Fatalf("%s user_data failed sh -n: %v\n%s", name, serr, out)
+		}
+	}
+
+	// Verify BootstrapExchangeResult includes MachineName for --hostname.
+	var bootTok string
+	for _, line := range strings.Split(nodeUD, "\n") {
+		if strings.HasPrefix(line, "BOOT_TOKEN='") {
+			bootTok = strings.TrimSuffix(strings.TrimPrefix(line, "BOOT_TOKEN='"), "'")
+			break
+		}
+	}
+	if bootTok == "" {
+		t.Fatal("could not extract BOOT_TOKEN from user_data")
+	}
+	exch, err := mgr.ExchangeBootstrapToken(ctx, bootTok)
+	if err != nil {
+		t.Fatalf("ExchangeBootstrapToken: %v", err)
+	}
+	if exch.MachineName != mNode.Name {
+		t.Fatalf("expected MachineName %q, got %q", mNode.Name, exch.MachineName)
+	}
+
+	// Simulate Vultr returning empty PublicIP on initial CreateInstance, then assigning an IP later.
+	empty := ""
+	if err := db.System().TransitionMachineState(ctx, mNode.ID, core.MachineBooting, core.MachineBooting, store.MachineUpdate{PublicIP: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	ci := fp.Instances[mNode.ProviderInstanceID]
+	ci.PublicIP = "45.32.5.99"
+	fp.Instances[mNode.ProviderInstanceID] = ci
+
+	if _, err := mgr.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("ReconcileOnce: %v", err)
+	}
+	refreshed, err := db.System().Machine(ctx, mNode.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.PublicIP != "45.32.5.99" {
+		t.Fatalf("expected ReconcileOnce to backfill PublicIP=45.32.5.99, got %q", refreshed.PublicIP)
 	}
 }
