@@ -59,7 +59,9 @@ func TestPlacementWarnsForPinnedNode(t *testing.T) {
 func TestRedeployPrefersTheNodeThatRunsTheService(t *testing.T) {
 	e := newTestEnv(t, 2)
 	e.service("svc_app", nil)
+	e.agents.mu.Lock()
 	e.agents.offline = map[string]bool{"node1": true}
+	e.agents.mu.Unlock()
 	first := e.queue("svc_app", nil)
 	e.wait(first.ID, core.DeployLive)
 	if n := e.instances(first.ID)[0].NodeID; n != "node2" {
