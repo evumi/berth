@@ -264,6 +264,7 @@ type server struct {
 	mux               *chi.Mux
 	oauthLookups      revealLimiter
 	oauthStepUps      revealLimiter
+	publicTemplates   atomic.Pointer[publicTemplatesSnapshot]
 	databaseWorkbench databaseWorkbenchLimiter
 	// nodeSched serializes read-modify-writes of a node's worker/builder/cordoned flags.
 	nodeSched sync.Mutex
@@ -473,6 +474,7 @@ func (s *server) routes() http.Handler {
 	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)         // public; authenticated by bdh_... path token
 	r.Get(apiPrefix+"/public/status/{slug}", s.publicStatusPage)           // public; cached sanitized status page
 	r.Get(apiPrefix+"/public/status/{slug}/feed.atom", s.publicStatusFeed) // public; Atom 1.0 incident feed
+	r.Get(apiPrefix+"/public/templates", s.publicListTemplates)            // public; cached read-only template catalog
 	r.Route(apiPrefix, func(r chi.Router) {
 		r.Use(m.LoadUser, s.requireScope)
 		r.Get("/setup", s.getSetup)

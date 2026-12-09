@@ -3,7 +3,25 @@ import { pickLang, useLang } from '.'
 // Text of the public landing page (components/landing). zh is the design's copy; en follows the
 // design system's voice. The machine-readable entry is always labelled literally `llms.txt`.
 const zh = {
-  navLabel: '主导航', navCli: 'CLI', navMcp: 'MCP', navSandboxes: '沙箱', navCommands: '命令', navBenchmark: '性能压测', navDocs: '文档', navConsole: '控制台', navInstall: '安装 CLI',
+  navLabel: '主导航', navProduct: '产品', navTemplates: '模板', navDevelopers: '开发者', navBenchmark: '性能压测', navDocs: '文档', navConsole: '控制台', navInstall: '安装 CLI',
+  navMenuOpen: '打开导航菜单', navMenuClose: '关闭导航菜单',
+  navColPlatform: '平台能力', navColExplore: '专题与目录', navColDocs: '文档参考', navColOpen: '机器可读与开源',
+  navItemCli: 'CLI 与四步部署', navItemCliSub: '从安装到上线，同一套 API',
+  navItemMcp: 'MCP 与权限边界', navItemMcpSub: '复用你的令牌，过同样三道检查',
+  navItemSbx: 'gVisor 隔离沙箱', navItemSbxSub: '默认断网、输出脱敏、空闲 0 MB',
+  navItemCmd: '命令地图', navItemCmdSub: '检索每条命令的路由与权限',
+  navItemTpl: '应用模板目录', navItemTplSub: '按摘要固定镜像，数据库与密钥一次配齐',
+  navItemBench: '性能压测报告', navItemBenchSub: '2 核 4G 真机 6,484 QPS 实测',
+  navItemDocsInstall: '安装与首次部署', navItemDocsInstallSub: '几分钟搭起单机或多节点集群',
+  navItemDocsCmd: 'CLI 命令参考', navItemDocsCmdSub: '每条命令的参数、路由和 OAuth 权限',
+  navItemDocsMcp: 'MCP 客户端接入', navItemDocsMcpSub: 'Claude Code、Cursor 等五种客户端配置',
+  navItemLlmsSub: '任意文档页加 .md 即得 Markdown',
+  navItemGithubSub: '源码、发布包与问题反馈',
+  navItemTplRepo: 'berth-templates', navItemTplRepoSub: '开源模板目录与自动化校验脚本',
+  navFooterHint: 'Docker · Podman · gVisor · Headscale', navOverview: '回到首页概览',
+  tplTeaserEyebrow: '应用模板目录', tplTeaserTitle: '常用开源服务，一条命令直接上线',
+  tplTeaserLead: '每个模板都在 gVisor 上实测验证：自动生成密钥、挂载托管数据库并配好 HTTPS。',
+  tplTeaserAll: (n: number) => `查看全部 ${n} 个模板`,
   copy: '复制', copiedLive: '已复制',
 
   // Hero
@@ -119,7 +137,25 @@ const zh = {
 }
 
 const en: typeof zh = {
-  navLabel: 'Main', navCli: 'CLI', navMcp: 'MCP', navSandboxes: 'Sandboxes', navCommands: 'Commands', navBenchmark: 'Benchmark', navDocs: 'Docs', navConsole: 'Console', navInstall: 'Install CLI',
+  navLabel: 'Main', navProduct: 'Product', navTemplates: 'Templates', navDevelopers: 'Developers', navBenchmark: 'Benchmark', navDocs: 'Docs', navConsole: 'Console', navInstall: 'Install CLI',
+  navMenuOpen: 'Open navigation menu', navMenuClose: 'Close navigation menu',
+  navColPlatform: 'Platform', navColExplore: 'Explore', navColDocs: 'Documentation', navColOpen: 'Machine-readable & Open source',
+  navItemCli: 'CLI & 4-Step Deploy', navItemCliSub: 'From install to live on one API',
+  navItemMcp: 'MCP & Permission Gates', navItemMcpSub: 'Your token through the same three checks',
+  navItemSbx: 'gVisor Sandboxes', navItemSbxSub: 'Zero network by default, redacted, 0 MB idle',
+  navItemCmd: 'Command Map', navItemCmdSub: 'Search every command, route, and scope',
+  navItemTpl: 'App Templates', navItemTplSub: 'Digest-pinned stacks with managed DBs & secrets',
+  navItemBench: 'Performance Benchmark', navItemBenchSub: 'Real 2 vCPU ceilings up to 6,484 QPS',
+  navItemDocsInstall: 'Install & First Deploy', navItemDocsInstallSub: 'Single node or multi-node mesh in minutes',
+  navItemDocsCmd: 'CLI Reference', navItemDocsCmdSub: 'Flags, API routes, and OAuth scopes per command',
+  navItemDocsMcp: 'Connect MCP', navItemDocsMcpSub: 'Setup guides for five MCP clients',
+  navItemLlmsSub: 'Add .md to any docs page for Markdown',
+  navItemGithubSub: 'Source code, releases, and issues',
+  navItemTplRepo: 'berth-templates', navItemTplRepoSub: 'Open-source catalog and validation suite',
+  navFooterHint: 'Docker · Podman · gVisor · Headscale', navOverview: 'Homepage overview',
+  tplTeaserEyebrow: 'Template Catalog', tplTeaserTitle: 'Start from verified open-source stacks',
+  tplTeaserLead: 'Every template is verified on gVisor with generated secrets, managed databases, and HTTPS wired up.',
+  tplTeaserAll: (n: number) => `Browse all ${n} templates`,
   copy: 'Copy', copiedLive: 'Copied',
 
   heroAria: 'Demo: three ways to start the same deployment',
@@ -228,7 +264,25 @@ const en: typeof zh = {
 }
 
 const ja: typeof zh = {
-  navLabel: 'メインナビゲーション', navCli: 'CLI', navMcp: 'MCP', navSandboxes: 'サンドボックス', navCommands: 'コマンド', navBenchmark: 'ベンチマーク', navDocs: 'ドキュメント', navConsole: 'コンソール', navInstall: 'CLI をインストール',
+  navLabel: 'メインナビゲーション', navProduct: '製品', navTemplates: 'テンプレート', navDevelopers: '開発者', navBenchmark: 'ベンチマーク', navDocs: 'ドキュメント', navConsole: 'コンソール', navInstall: 'CLI をインストール',
+  navMenuOpen: 'ナビゲーションメニューを開く', navMenuClose: 'ナビゲーションメニューを閉じる',
+  navColPlatform: 'プラットフォーム', navColExplore: 'カタログと計測', navColDocs: 'ドキュメント', navColOpen: '機械可読とオープンソース',
+  navItemCli: 'CLI と 4 ステップデプロイ', navItemCliSub: 'インストールから公開まで単一 API で完結',
+  navItemMcp: 'MCP と権限チェック', navItemMcpSub: 'あなたのトークンで同じ 3 つの関門を通過',
+  navItemSbx: 'gVisor 隔離サンドボックス', navItemSbxSub: '既定で完全隔離、マスク出力、アイドル 0 MB',
+  navItemCmd: 'コマンドマップ', navItemCmdSub: '全コマンドのルートと権限を検索',
+  navItemTpl: 'アプリテンプレート', navItemTplSub: 'ダイジェスト固定・マネージド DB 付きで即公開',
+  navItemBench: 'パフォーマンス計測', navItemBenchSub: '2 vCPU 実測で最大 6,484 QPS',
+  navItemDocsInstall: 'インストールガイド', navItemDocsInstallSub: '数分で単一ノードまたはメッシュを構築',
+  navItemDocsCmd: 'CLI リファレンス', navItemDocsCmdSub: '各コマンドのルートと OAuth スコープ',
+  navItemDocsMcp: 'MCP 接続ガイド', navItemDocsMcpSub: '5 種類のクライアント設定手順',
+  navItemLlmsSub: 'どのドキュメントも .md で Markdown 取得',
+  navItemGithubSub: 'ソースコード、リリース、イシュー',
+  navItemTplRepo: 'berth-templates', navItemTplRepoSub: 'オープンソーステンプレート集と検証ツール',
+  navFooterHint: 'Docker · Podman · gVisor · Headscale', navOverview: 'ホーム概要へ戻る',
+  tplTeaserEyebrow: 'テンプレートカタログ', tplTeaserTitle: '定番の OSS スタックを 1 コマンドで開始',
+  tplTeaserLead: 'すべて gVisor 上で実機検証済み。シークレット生成、マネージド DB、HTTPS を自動で接続します。',
+  tplTeaserAll: (n: number) => `全 ${n} テンプレートを見る`,
   copy: 'コピー', copiedLive: 'コピーしました',
 
   heroAria: 'デモ: 同じデプロイを開始する 3 つの方法',
@@ -337,7 +391,25 @@ const ja: typeof zh = {
 }
 
 const es: typeof zh = {
-  navLabel: 'Navegación principal', navCli: 'CLI', navMcp: 'MCP', navSandboxes: 'Sandboxes', navCommands: 'Comandos', navBenchmark: 'Rendimiento', navDocs: 'Documentación', navConsole: 'Consola', navInstall: 'Instalar CLI',
+  navLabel: 'Navegación principal', navProduct: 'Producto', navTemplates: 'Plantillas', navDevelopers: 'Desarrolladores', navBenchmark: 'Rendimiento', navDocs: 'Documentación', navConsole: 'Consola', navInstall: 'Instalar CLI',
+  navMenuOpen: 'Abrir menú de navegación', navMenuClose: 'Cerrar menú de navegación',
+  navColPlatform: 'Plataforma', navColExplore: 'Explorar', navColDocs: 'Documentación', navColOpen: 'Legible por máquina y código abierto',
+  navItemCli: 'CLI y despliegue en 4 pasos', navItemCliSub: 'De la instalación a producción en una sola API',
+  navItemMcp: 'MCP y controles de permisos', navItemMcpSub: 'Tu token pasa las mismas tres verificaciones',
+  navItemSbx: 'Sandboxes gVisor', navItemSbxSub: 'Sin red por defecto, salida enmascarada, 0 MB en reposo',
+  navItemCmd: 'Mapa de comandos', navItemCmdSub: 'Explora cada comando, ruta y alcance',
+  navItemTpl: 'Catálogo de plantillas', navItemTplSub: 'Imágenes fijadas por digest con DB gestionadas y secretos',
+  navItemBench: 'Pruebas de rendimiento', navItemBenchSub: 'Pruebas reales en 2 vCPU hasta 6,484 QPS',
+  navItemDocsInstall: 'Instalación y primer despliegue', navItemDocsInstallSub: 'Un nodo o malla multinodo en minutos',
+  navItemDocsCmd: 'Referencia de CLI', navItemDocsCmdSub: 'Opciones, rutas API y alcances OAuth',
+  navItemDocsMcp: 'Conectar MCP', navItemDocsMcpSub: 'Configuración para cinco clientes MCP',
+  navItemLlmsSub: 'Añade .md a cualquier página para obtener Markdown',
+  navItemGithubSub: 'Código fuente, versiones e incidencias',
+  navItemTplRepo: 'berth-templates', navItemTplRepoSub: 'Catálogo abierto y validación automatizada',
+  navFooterHint: 'Docker · Podman · gVisor · Headscale', navOverview: 'Resumen de inicio',
+  tplTeaserEyebrow: 'Catálogo de plantillas', tplTeaserTitle: 'Empieza con stacks de código abierto verificados',
+  tplTeaserLead: 'Cada plantilla está verificada en gVisor con secretos generados, bases de datos gestionadas y HTTPS.',
+  tplTeaserAll: (n: number) => `Ver las ${n} plantillas`,
   copy: 'Copiar', copiedLive: 'Copiado',
 
   heroAria: 'Demostración: tres formas de iniciar el mismo despliegue',

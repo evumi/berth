@@ -1,6 +1,7 @@
 id: vaultwarden
 name: Vaultwarden
 icon: vaultwarden
+category: security
 website: https://github.com/dani-garcia/vaultwarden
 description:
   en: Lightweight Bitwarden-compatible password manager server.

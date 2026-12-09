@@ -205,7 +205,7 @@ var sessionOnly = map[string]bool{
 	"POST /script-webhooks/{org}/{webhook}":                true,
 	"POST /notify-interactions/{provider}/{org}/{channel}": true,
 	"POST /deploy-hooks": true, "POST /deploy-hooks/{token}": true,
-	"GET /public/status/{slug}": true, "GET /public/status/{slug}/feed.atom": true,
+	"GET /public/status/{slug}": true, "GET /public/status/{slug}/feed.atom": true, "GET /public/templates": true,
 	"POST /github/webhook": true, "GET /github/setup": true, "GET /github/oauth/callback": true,
 	"POST /git/webhook/{connection}": true,
 	"GET /github/manifest/form":      true, "GET /github/manifest/callback": true,

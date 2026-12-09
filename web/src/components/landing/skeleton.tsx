@@ -3,9 +3,9 @@ import { FullPageSkeleton } from '@/components/shell'
 /**
  * `pnpm build` prerenders "/" into the shell every route serves on a hard load, so that shell
  * carries the console skeleton too. This runs before the first paint (an inline script in the
- * root document) and hides the skeleton on "/" only; every console page keeps it.
+ * root document) and hides the skeleton on public landing pages; every console page keeps it.
  */
-export const homeBootScript = `(function(){if(location.pathname==='/')document.documentElement.dataset.boot='home'})()`
+export const homeBootScript = `(function(){var p=location.pathname.replace(/\\/+$/,'')||'/';if(p==='/'||p==='/templates'||p==='/benchmark')document.documentElement.dataset.boot='home'})()`
 
 /** Marks the root for "/" when it is reached in the app rather than loaded (see styles.css). */
 export function markHome() {

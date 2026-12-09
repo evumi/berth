@@ -3,15 +3,7 @@ import type { CeilingCategory, CeilingItem, LayerTabId, SweepGroupId, TopologyNo
 
 const zh = {
   pageTitle: 'Berth 性能与 QPS 压测',
-  navLabel: '压测页导航',
-  navCeilings: '能力上限',
-  navMethodology: '怎么测的',
-  navConcurrency: '并发曲线',
-  navLayers: '缓存 / WAF / OTEL',
-  navStack: '全栈与避坑',
   navDocs: '文档版',
-  navHome: '首页',
-  navConsole: '控制台',
 
   // Hero
   eyebrow: 'REAL-HOST BENCHMARK · 2026-12-03 · VULTR TOKYO',
@@ -207,15 +199,7 @@ const zh = {
 
 const en: typeof zh = {
   pageTitle: 'Berth Performance & QPS Benchmark',
-  navLabel: 'Benchmark navigation',
-  navCeilings: 'Ceilings',
-  navMethodology: 'Methodology',
-  navConcurrency: 'Concurrency',
-  navLayers: 'Cache / WAF / OTel',
-  navStack: 'Full stack',
   navDocs: 'Docs',
-  navHome: 'Home',
-  navConsole: 'Console',
 
   eyebrow: 'REAL-HOST BENCHMARK · 2026-12-03 · VULTR TOKYO',
   heroTitle: 'How many QPS on 2 vCPU / 4 GB nodes?',
@@ -405,15 +389,7 @@ const en: typeof zh = {
 
 const ja: typeof zh = {
   pageTitle: 'Berth パフォーマンス & QPS ベンチマーク',
-  navLabel: 'ベンチマークナビゲーション',
-  navCeilings: '上限性能',
-  navMethodology: '計測方法',
-  navConcurrency: '並列曲線',
-  navLayers: 'Cache / WAF / OTel',
-  navStack: 'フルスタック',
   navDocs: 'ドキュメント版',
-  navHome: 'ホーム',
-  navConsole: 'コンソール',
 
   eyebrow: 'REAL-HOST BENCHMARK · 2026-12-03 · VULTR TOKYO',
   heroTitle: '2 vCPU / 4 GB の実機で、実際何 QPS まで耐えられるか？',
@@ -603,15 +579,7 @@ const ja: typeof zh = {
 
 const es: typeof zh = {
   pageTitle: 'Rendimiento y benchmark de QPS de Berth',
-  navLabel: 'Navegación del benchmark',
-  navCeilings: 'Límites',
-  navMethodology: 'Metodología',
-  navConcurrency: 'Concurrencia',
-  navLayers: 'Caché / WAF / OTel',
-  navStack: 'Pila completa',
   navDocs: 'Documentación',
-  navHome: 'Inicio',
-  navConsole: 'Consola',
 
   eyebrow: 'REAL-HOST BENCHMARK · 2026-12-03 · VULTR TOKYO',
   heroTitle: '¿Cuántos QPS aguantan nodos reales de 2 vCPU / 4 GB?',

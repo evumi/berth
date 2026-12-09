@@ -164,6 +164,7 @@ export const qk = {
   statusPages: (org: string) => ['org', org, 'status-pages'] as const,
   statusPage: (org: string, p: string) => ['org', org, 'status-pages', p] as const,
   publicStatusPage: (slug: string) => ['public', 'status-page', slug] as const,
+  publicTemplates: ['public', 'templates'] as const,
   templates: ['templates'] as const,
 }
 
@@ -506,6 +507,12 @@ export const q = {
     queryOptions({ queryKey: qk.monitor(org, m), queryFn: () => api.monitor(org, m), refetchInterval: 30_000 }),
   serviceMonitors: (org: string, s: string, env: string) =>
     queryOptions({ queryKey: qk.serviceMonitors(org, s, env), queryFn: () => api.serviceMonitors(org, s, env), refetchInterval: 60_000, retry: false }),
+  publicTemplates: () =>
+    queryOptions({
+      queryKey: qk.publicTemplates,
+      queryFn: async () => (await api.publicTemplates()).items,
+      staleTime: 60_000,
+    }),
   templates: () =>
     queryOptions({
       queryKey: qk.templates,

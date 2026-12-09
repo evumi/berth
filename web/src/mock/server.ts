@@ -3240,6 +3240,7 @@ on('POST', '/orgs/:org/registry/check', (m, b: { image?: string }) => {
   return json(200, { host, public: !/private/.test(image), has_credential })
 })
 
+on('GET', '/public/templates', () => list(F.templates))
 on('GET', '/templates', () => list(F.templates))
 on('GET', '/database-catalog', () => json(200, MOCK_DB_CATALOG))
 on('GET', '/orgs/:org/services/:s/storage', (m, _b, url) => {

@@ -2,6 +2,7 @@ id: imagegen
 kind: git
 name: Image Studio
 icon: imagegen
+category: ai
 website: https://github.com/evumi/berth-template-imagegen
 repo: https://github.com/evumi/berth-template-imagegen
 branch: main

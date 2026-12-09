@@ -102,3 +102,145 @@
 @media (forced-colors: active) {
   .ld-cell, .ld-gdot { forced-color-adjust: none; }
 }
+
+/* Shared public SiteHeader: Fish Audio-style centered morphing floating nav island */
+.ld-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  border-bottom: 1px solid var(--border-light);
+  transition: border-color 220ms var(--ease-out);
+}
+.ld-header[data-scrolled='true'] {
+  border-bottom-color: transparent;
+}
+.ld-header::before,
+.ld-header::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  bottom: -22px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 240ms var(--ease-out);
+}
+.ld-header::before {
+  background: linear-gradient(to bottom, color-mix(in oklab, var(--bg) 92%, transparent) 0%, color-mix(in oklab, var(--bg) 55%, transparent) 58%, transparent 100%);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  -webkit-mask-image: linear-gradient(to bottom, black 45%, transparent 100%);
+  mask-image: linear-gradient(to bottom, black 45%, transparent 100%);
+}
+.ld-header::after {
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  -webkit-mask-image: linear-gradient(to bottom, black 12%, transparent 68%);
+  mask-image: linear-gradient(to bottom, black 12%, transparent 68%);
+}
+.ld-header[data-scrolled='true']::before,
+.ld-header[data-scrolled='true']::after {
+  opacity: 1;
+}
+
+.ld-nav-island {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  z-index: 30;
+  border-radius: 24px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+  transition:
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    border-color 220ms cubic-bezier(0.4, 0, 0.2, 1),
+    box-shadow 240ms cubic-bezier(0.4, 0, 0.2, 1);
+  will-change: width;
+}
+.ld-nav-island[data-scrolled='true']:not([data-open='true']) {
+  background: color-mix(in oklab, var(--surface) 94%, transparent);
+  border-color: var(--border-light);
+  box-shadow: 0 4px 18px -4px rgb(22 22 22 / 0.08), 0 0 0 0.5px var(--border-light);
+}
+[data-theme='dark'] .ld-nav-island[data-scrolled='true']:not([data-open='true']) {
+  box-shadow: 0 6px 22px -4px rgb(0 0 0 / 0.45), 0 0 0 0.5px var(--border-light);
+}
+.ld-nav-island[data-open='true'] {
+  background: var(--surface);
+  border-color: var(--border-light);
+  box-shadow:
+    0 0 0 1px var(--border-light),
+    0 4px 12px -2px rgb(22 22 22 / 0.07),
+    0 24px 36px -10px rgb(22 22 22 / 0.11);
+}
+[data-theme='dark'] .ld-nav-island[data-open='true'] {
+  border-color: var(--border);
+  box-shadow:
+    0 0 0 1px var(--border-light),
+    0 8px 20px -4px rgb(0 0 0 / 0.45),
+    0 28px 44px -10px rgb(0 0 0 / 0.62);
+}
+
+.ld-nav-body {
+  overflow: hidden;
+  visibility: hidden;
+  transition:
+    height 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 320ms;
+  will-change: height, opacity;
+}
+.ld-nav-body[data-open='true'] {
+  visibility: visible;
+  transition:
+    height 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    visibility 0s linear 0s;
+}
+
+@keyframes ld-nav-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.ld-nav-panel {
+  animation: ld-nav-panel-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Mobile expandable drawer anchored directly under the sticky header */
+.ld-mobile-drawer {
+  position: absolute;
+  inset-inline: 0;
+  top: 100%;
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease,
+    visibility 0s linear 280ms;
+}
+.ld-mobile-drawer[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease,
+    visibility 0s linear 0s;
+}
+.ld-mobile-drawer-inner {
+  overflow: hidden;
+}

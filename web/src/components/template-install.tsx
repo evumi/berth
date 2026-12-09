@@ -1,7 +1,7 @@
 import * as React from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Activity, ArrowRight, Bird, ChartColumn, ChartLine, ChartPie, ExternalLink, Ghost, GitBranch, HardDrive, Image as ImageIcon, KeyRound, NotebookPen, Package, Sparkles, Waypoints, Workflow, type LucideIcon } from 'lucide-react'
+import { ArrowRight, ExternalLink, Sparkles } from 'lucide-react'
 import { useQuery } from '@tanstack/react-query'
 import { secretInputProps } from '@/lib/form'
 import { api, ApiError } from '@/lib/api'
@@ -21,7 +21,9 @@ import { Mono } from '@/components/common'
 import { useWorkerText } from '@/components/worker/text'
 import { can, useOrgRole } from '@/components/shell'
 import { templateRegistryChoices } from '@/components/template-registry'
-import { CATEGORY_ICONS, knownCategory } from '@/lib/template-categories'
+import { templateIcon } from '@/lib/template-categories'
+
+export { templateIcon }
 
 /** Hint text for one template variable, appending its derived source when generate is bcrypt. */
 export function templateVariableHint(
@@ -101,33 +103,6 @@ function DatabaseBindFields({ org, project, tpl, choices, onChange }: {
       })}
     </div>
   )
-}
-
-const ICONS: Record<string, LucideIcon> = {
-  ghost: Ghost,
-  gitea: GitBranch,
-  vaultwarden: KeyRound,
-  metabase: ChartPie,
-  n8n: Workflow,
-  'uptime-kuma': Activity,
-  umami: ChartLine,
-  memos: NotebookPen,
-  vaults3: HardDrive,
-  blog: NotebookPen,
-  imagegen: ImageIcon,
-  evumi: ChartColumn,
-  magpie: Bird,
-  sub2api: Waypoints,
-  grafana: Activity,
-  'otel-lgtm': Activity,
-  victoriatraces: ChartLine,
-  jaeger: Waypoints,
-}
-
-/** Remote catalogs can name icons this build does not know; those get their category's icon, else a generic one. */
-export function templateIcon(tpl: Pick<Template, 'id' | 'icon' | 'category'>): LucideIcon {
-  const category = knownCategory(tpl.category)
-  return (Object.hasOwn(ICONS, tpl.icon) && ICONS[tpl.icon]) || (Object.hasOwn(ICONS, tpl.id) && ICONS[tpl.id]) || (category ? CATEGORY_ICONS[category] : Package)
 }
 
 export function TemplateIcon({ tpl, className }: { tpl: Pick<Template, 'id' | 'icon' | 'name' | 'category'>; className?: string }) {

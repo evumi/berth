@@ -7,6 +7,7 @@
 id: vaults3
 name: VaultS3
 icon: vaults3
+category: files
 website: https://github.com/Kodiqa-Solutions/VaultS3
 description:
   en: Lightweight S3-compatible object storage with a web dashboard at /dashboard/. Point S3 clients at the service URL with path-style addressing. On a server other than your databases' it can also hold Berth's database backups.

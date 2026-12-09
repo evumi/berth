@@ -1198,6 +1198,7 @@ export const api = {
     (await request<{ hosts: string[] }>('/platform/git-trusted-hosts', { method: 'PUT', body: { hosts } })).hosts ?? [],
 
   // Templates and compose (dry_run: plan without writing)
+  publicTemplates: () => list<Template>('/public/templates'),
   templates: () => list<Template>('/templates'),
   installTemplate: (
     org: string,

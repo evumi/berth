@@ -1,6 +1,7 @@
 id: jaeger
 name: Jaeger (OTel)
 icon: jaeger
+category: monitoring
 website: https://www.jaegertracing.io/
 description:
   en: Self-hosted Jaeger v2 all-in-one distributed tracing backend built on OpenTelemetry Collector (Web UI on port 16686, native OTLP/HTTP on 4318 and OTLP/gRPC on 4317). Connect Berth's OTel Destinations using target type "service" on port 4318 or 4317.

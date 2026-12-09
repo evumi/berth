@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Package, Sparkles } from 'lucide-react'
-import { TEMPLATE_CATEGORIES, knownCategory, matchesTemplate, usedCategories } from './template-categories'
+import { TEMPLATE_CATEGORIES, knownCategory, matchesTemplate, resolveCategory, usedCategories } from './template-categories'
 import { templateIcon } from '@/components/template-install'
 
 describe('template categories', () => {
@@ -10,6 +10,14 @@ describe('template categories', () => {
     expect(usedCategories([])).toEqual([])
     expect(knownCategory('from-the-future')).toBeUndefined()
     expect(TEMPLATE_CATEGORIES).toContain('other')
+  })
+
+  it('falls back by known template id when catalog omits category, while explicit category wins', () => {
+    expect(resolveCategory({ id: 'evumi' })).toBe('analytics')
+    expect(resolveCategory({ id: 'n8n' })).toBe('automation')
+    expect(resolveCategory({ id: 'evumi', category: 'monitoring' })).toBe('monitoring')
+    expect(resolveCategory({ id: 'evumi', category: 'from-the-future' })).toBeUndefined()
+    expect(usedCategories([{ id: 'evumi' }, { id: 'n8n' }])).toEqual(['analytics', 'automation'])
   })
 
   it('combines search and category', () => {

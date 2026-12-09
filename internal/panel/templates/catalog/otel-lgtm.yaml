@@ -1,6 +1,7 @@
 id: otel-lgtm
 name: Grafana LGTM (OTel)
 icon: grafana
+category: monitoring
 website: https://github.com/grafana/docker-otel-lgtm
 description:
   en: All-in-one self-hosted OpenTelemetry stack (Grafana UI on port 3000, Tempo traces, Prometheus metrics, Loki logs, OTLP HTTP 4318 and gRPC 4317). Connect Berth's OTel Destinations using target type "service" on port 4318 or 4317.

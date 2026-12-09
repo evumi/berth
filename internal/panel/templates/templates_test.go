@@ -97,7 +97,7 @@ func TestCatalog(t *testing.T) {
 		t.Fatalf("catalog has %d templates", len(all))
 	}
 	for _, tpl := range all {
-		if tpl.Name == "" || tpl.Description.EN == "" || tpl.Description.ZH == "" || tpl.Icon == "" || len(tpl.Services) == 0 {
+		if tpl.Name == "" || tpl.Description.EN == "" || tpl.Description.ZH == "" || tpl.Icon == "" || tpl.Category == "" || len(tpl.Services) == 0 {
 			t.Errorf("%s: incomplete metadata", tpl.ID)
 		}
 		for _, v := range tpl.Variables {
