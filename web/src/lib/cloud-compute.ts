@@ -31,7 +31,7 @@ export const CLOUD_PROVIDER_META: Record<CloudProviderKind, CloudProviderMeta> =
     defaultInstanceType: 'vc2-2c-4gb',
     supportsSpot: false,
     credentialsPlaceholder: '{"api_key":"VULTR_API_KEY"}',
-    configPlaceholder: '{"sshkey_id":[],"firewall_group_id":"","enable_ipv6":false,"backups":"disabled"}',
+    configPlaceholder: '{"attach_vpc":[],"sshkey_id":[],"firewall_group_id":"","enable_ipv6":false,"backups":"disabled"}',
   },
   aws: {
     kind: 'aws',

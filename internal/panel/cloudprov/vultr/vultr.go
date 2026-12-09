@@ -31,6 +31,9 @@ const (
 type config struct {
 	SSHKeyIDs       []string `json:"sshkey_id,omitempty"`
 	SSHKeyIDsAlt    []string `json:"sshkey_ids,omitempty"` // alias for sshkey_id
+	AttachVPC       []string `json:"attach_vpc,omitempty"`
+	VPCIDs          []string `json:"vpc_ids,omitempty"` // alias for attach_vpc
+	VPCID           string   `json:"vpc_id,omitempty"`  // single-VPC convenience alias
 	FirewallGroupID string   `json:"firewall_group_id,omitempty"`
 	EnableIPv6      bool     `json:"enable_ipv6,omitempty"`
 	Backups         string   `json:"backups,omitempty"` // default "disabled"
@@ -67,6 +70,12 @@ func New(configJSON string, credentials []byte, httpClient *http.Client) (cloudp
 	}
 	if len(cfg.SSHKeyIDs) == 0 && len(cfg.SSHKeyIDsAlt) > 0 {
 		cfg.SSHKeyIDs = cfg.SSHKeyIDsAlt
+	}
+	if len(cfg.AttachVPC) == 0 && len(cfg.VPCIDs) > 0 {
+		cfg.AttachVPC = cfg.VPCIDs
+	}
+	if len(cfg.AttachVPC) == 0 && strings.TrimSpace(cfg.VPCID) != "" {
+		cfg.AttachVPC = []string{strings.TrimSpace(cfg.VPCID)}
 	}
 	if apiKey == "" {
 		return nil, fmt.Errorf("%w: api_key is required", cloudprov.ErrInvalidCredentials)
@@ -119,8 +128,19 @@ func (p *Provider) CreateInstance(ctx context.Context, req cloudprov.CreateInsta
 	if p.cfg.Backups != "" {
 		body["backups"] = p.cfg.Backups
 	}
-	if len(p.cfg.SSHKeyIDs) > 0 {
-		body["sshkey_id"] = p.cfg.SSHKeyIDs
+	sshKeys := p.cfg.SSHKeyIDs
+	if override := stringListFromConfig(req.ProviderConfig, "sshkey_id", "sshkey_ids"); len(override) > 0 {
+		sshKeys = override
+	}
+	if len(sshKeys) > 0 {
+		body["sshkey_id"] = sshKeys
+	}
+	vpcs := p.cfg.AttachVPC
+	if override := stringListFromConfig(req.ProviderConfig, "attach_vpc", "vpc_ids", "vpc_id"); len(override) > 0 {
+		vpcs = override
+	}
+	if len(vpcs) > 0 {
+		body["attach_vpc"] = vpcs
 	}
 	if p.cfg.FirewallGroupID != "" {
 		body["firewall_group_id"] = p.cfg.FirewallGroupID
@@ -440,4 +460,42 @@ func contains(list []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func stringListFromConfig(cfg map[string]any, keys ...string) []string {
+	for _, k := range keys {
+		v, ok := cfg[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch t := v.(type) {
+		case string:
+			if s := strings.TrimSpace(t); s != "" {
+				return []string{s}
+			}
+		case []string:
+			var out []string
+			for _, item := range t {
+				if s := strings.TrimSpace(item); s != "" {
+					out = append(out, s)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		case []any:
+			var out []string
+			for _, item := range t {
+				if s, ok := item.(string); ok {
+					if s = strings.TrimSpace(s); s != "" {
+						out = append(out, s)
+					}
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return nil
 }

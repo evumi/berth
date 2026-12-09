@@ -84,12 +84,13 @@ func TestVultrProviderLifecycle(t *testing.T) {
 	}
 
 	inst, err := p.CreateInstance(ctx, cloudprov.CreateInstanceRequest{
-		Name:         "berth-v1",
-		Region:       "ewr",
-		InstanceType: "vc2-4c-8gb",
-		ImageRef:     "snapshot:snap-golden-1",
-		UserData:     "#!/bin/sh\necho hello",
-		Labels:       map[string]string{"berth-panel": "pnl1", "berth-machine": "mch_1"},
+		Name:           "berth-v1",
+		Region:         "ewr",
+		InstanceType:   "vc2-4c-8gb",
+		ImageRef:       "snapshot:snap-golden-1",
+		UserData:       "#!/bin/sh\necho hello",
+		Labels:         map[string]string{"berth-panel": "pnl1", "berth-machine": "mch_1"},
+		ProviderConfig: map[string]any{"attach_vpc": []any{"vpc-uuid-123"}},
 	})
 	if err != nil {
 		t.Fatalf("CreateInstance: %v", err)
@@ -99,6 +100,10 @@ func TestVultrProviderLifecycle(t *testing.T) {
 	}
 	if createdBody["snapshot_id"] != "snap-golden-1" {
 		t.Fatalf("expected snapshot_id, got %+v", createdBody)
+	}
+	vpcs, _ := createdBody["attach_vpc"].([]any)
+	if len(vpcs) != 1 || vpcs[0] != "vpc-uuid-123" {
+		t.Fatalf("expected attach_vpc=[vpc-uuid-123], got %+v", createdBody["attach_vpc"])
 	}
 	decUD, _ := base64.StdEncoding.DecodeString(createdBody["user_data"].(string))
 	if string(decUD) != "#!/bin/sh\necho hello" {
