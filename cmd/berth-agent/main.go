@@ -157,6 +157,11 @@ func run(ctx context.Context, args []string) error {
 	fs.StringVar(&cfg.VIPRange, "vip-range", vip.DefaultRange, "IPv4 range of the forwarder's virtual IPs (never routed; /8 to /28)")
 	fs.StringVar(&cfg.DataplaneMode, "dataplane", dataplane.ModeAuto, "how the forwarder's dataplane process runs: systemd (its own unit, "+dataplane.UnitName+"), spawn (a detached process; no systemd), or auto (systemd when the agent runs under it)")
 	// ---- end agent forwarder ----
+	// ---- GitHub Actions dedicated CI runner opt-in ----
+	allowDedDefault := os.Getenv("BERTH_ALLOW_DEDICATED_CI_RUNNER") == "1" || os.Getenv("BERTH_ALLOW_DEDICATED_CI_RUNNER") == "true"
+	fs.BoolVar(&cfg.AllowDedicatedCIRunner, "allow-dedicated-ci-runner", allowDedDefault, "allow non-gVisor dedicated_ci GitHub Actions runner containers on this dedicated CI-only host (worker=false, ingress=false; env BERTH_ALLOW_DEDICATED_CI_RUNNER)")
+	fs.StringVar(&cfg.DedicatedCIRuntime, "dedicated-ci-runtime", os.Getenv("BERTH_DEDICATED_CI_RUNTIME"), "optional OCI runtime for dedicated_ci runners (e.g. sysbox-runc; env BERTH_DEDICATED_CI_RUNTIME)")
+	// ---- end GitHub Actions runner ----
 	_ = fs.Parse(args)
 	switch cfg.DataplaneMode {
 	case dataplane.ModeAuto, dataplane.ModeSystemd, dataplane.ModeSpawn:

@@ -295,6 +295,10 @@ type patchNodeReq struct {
 	Cordoned      *bool   `json:"cordoned"`
 	// DatabaseIngress authorizes the node to host database external ingress listeners.
 	DatabaseIngress *bool `json:"database_ingress"`
+	// Runner, DedicatedCI and CostTier configure GitHub Actions runner & cost-first scheduling.
+	Runner      *bool `json:"runner"`
+	DedicatedCI *bool `json:"dedicated_ci"`
+	CostTier    *int  `json:"cost_tier"`
 }
 
 // validPublicAddress accepts "" (clear), an IP address without a zone, or a DNS name.
@@ -331,8 +335,8 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
-	if req.Region == nil && req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil && req.DatabaseIngress == nil {
-		s.writeError(w, r, invalid("public_address", "region, public_address, worker, builder, cordoned or database_ingress is required"))
+	if req.Region == nil && req.PublicAddress == nil && req.Worker == nil && req.Builder == nil && req.Cordoned == nil && req.DatabaseIngress == nil && req.Runner == nil && req.DedicatedCI == nil && req.CostTier == nil {
+		s.writeError(w, r, invalid("public_address", "region, public_address, worker, builder, cordoned, database_ingress, runner, dedicated_ci or cost_tier is required"))
 		return
 	}
 	if req.Region != nil && !core.ValidRegion(*req.Region) {
@@ -340,7 +344,7 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var current *core.Node
-	if req.Worker != nil || req.Builder != nil || req.Cordoned != nil {
+	if req.Worker != nil || req.Builder != nil || req.Cordoned != nil || req.Runner != nil || req.DedicatedCI != nil || req.CostTier != nil {
 		s.nodeSched.Lock()
 		defer s.nodeSched.Unlock()
 		var err error
@@ -349,8 +353,37 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, err)
 			return
 		}
-		if current.OfflineState != core.NodeInService {
+		if (req.Worker != nil || req.Builder != nil || req.Cordoned != nil) && current.OfflineState != core.NodeInService {
 			s.writeError(w, r, core.ErrConflict)
+			return
+		}
+		nextWorker := current.Worker
+		if req.Worker != nil {
+			nextWorker = *req.Worker
+		}
+		nextDedCI := current.DedicatedCI
+		if req.DedicatedCI != nil {
+			nextDedCI = *req.DedicatedCI
+		}
+		if nextDedCI && (nextWorker || current.Ingress) {
+			s.writeError(w, r, invalid("dedicated_ci", "dedicated_ci requires worker=false and ingress=false so CI workloads never share a node with production services"))
+			return
+		}
+		if nextDedCI && !current.DedicatedCI {
+			live, lerr := s.d.Store.System().AllLiveInstances(ctx)
+			if lerr != nil {
+				s.writeError(w, r, lerr)
+				return
+			}
+			for _, inst := range live {
+				if inst.NodeID == id {
+					s.writeError(w, r, invalid("dedicated_ci", "drain all running service instances off this node before enabling dedicated_ci"))
+					return
+				}
+			}
+		}
+		if req.CostTier != nil && (*req.CostTier < 0 || *req.CostTier > 1000) {
+			s.writeError(w, r, invalid("cost_tier", "cost_tier must be between 0 and 1000"))
 			return
 		}
 	}
@@ -384,6 +417,26 @@ func (s *server) patchNode(w http.ResponseWriter, r *http.Request) {
 		}
 		s.auditNode(r, "node.scheduling", id, map[string]any{"worker": sc.Worker, "builder": sc.Builder, "cordoned": sc.Cordoned})
 		s.kick() // deployments waiting for a worker or builder may run now
+	}
+	if req.Runner != nil || req.DedicatedCI != nil || req.CostTier != nil {
+		comp := store.NodeCompute{Runner: current.Runner, DedicatedCI: current.DedicatedCI, CostTier: current.CostTier}
+		if req.Runner != nil {
+			comp.Runner = *req.Runner
+		}
+		if req.DedicatedCI != nil {
+			comp.DedicatedCI = *req.DedicatedCI
+			if comp.DedicatedCI {
+				comp.Runner = true
+			}
+		}
+		if req.CostTier != nil {
+			comp.CostTier = *req.CostTier
+		}
+		if err := s.d.Store.System().SetNodeCompute(ctx, id, comp); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
+		s.auditNode(r, "node.compute", id, map[string]any{"runner": comp.Runner, "dedicated_ci": comp.DedicatedCI, "cost_tier": comp.CostTier})
 	}
 	if req.DatabaseIngress != nil {
 		if err := s.d.Store.System().SetNodeDatabaseIngress(ctx, id, *req.DatabaseIngress); err != nil {

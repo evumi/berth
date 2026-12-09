@@ -191,6 +191,34 @@ func (n *Notifier) CheckNodes(ctx context.Context) {
 	}
 }
 
+// CloudAlert delivers a platform-level cloud compute alert (consecutive provision failures,
+// orphaned VM cleanup, emergency kill switch) to the primary admin organization's channels.
+func (n *Notifier) CloudAlert(ctx context.Context, kind, detail string) {
+	if n == nil || strings.TrimSpace(detail) == "" {
+		return
+	}
+	first, err := n.store.System().FirstOrgID(ctx)
+	if err != nil || first == "" {
+		return
+	}
+	title := "Berth Cloud Compute Alert"
+	switch kind {
+	case "cloud.provision_failed":
+		title = "Berth Cloud Compute: Provisioning Failures"
+	case "cloud.orphan_deleted":
+		title = "Berth Cloud Compute: Orphaned VM Deleted"
+	case "cloud.kill_switch_terminated":
+		title = "Berth Cloud Compute: Kill Switch Engaged"
+	}
+	n.Notify(Event{
+		Kind:          NodeOffline,
+		OrgID:         first,
+		Node:          kind,
+		CustomTitle:   title,
+		CustomMessage: detail,
+	})
+}
+
 // CheckCertificates notifies orgs about certificates of their domains that expire within 14
 // days, and about domains whose certificate could not be issued. Each condition is reported
 // once per process (per expiry date, per error).

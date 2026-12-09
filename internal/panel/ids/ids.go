@@ -38,6 +38,12 @@ const (
 	SandboxProcess      = "sbp"
 	SandboxUsage        = "sbu"
 	SandboxCheckpoint   = "sbc"
+	CloudProvider       = "cpr"
+	MachinePool         = "mpl"
+	Machine             = "mch"
+	MachineLease        = "mls"
+	RunnerProfile       = "rpf"
+	RunnerJob           = "rjb"
 )
 
 var enc = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)

@@ -22,6 +22,8 @@ var secretInputs = map[string]bool{
 	"git rename":                true,
 	"org backup-target-set":     true,
 	"org backup-encryption-set": true,
+	"cloud provider-create":     true,
+	"cloud provider-update":     true,
 }
 
 // oneTimeCredentials are the answer keys of commands that also hand out a credential shown
@@ -92,6 +94,8 @@ var destructivePosts = map[string]bool{
 	"sandbox token-revoke":         true, // invalidates active sandbox data-plane tokens
 	"sandbox proc-start":           true, // executes arbitrary background commands inside the sandbox
 	"sandbox code-run":             true, // executes arbitrary code inside the sandbox interpreter
+	"cloud machine-drain":          true, // cordons and migrates workloads off an elastic cloud VM
+	"runner job-cancel":            true, // stops an active GitHub Actions runner job and releases its lease
 }
 
 // isDestructive: reads never are; PUT, PATCH and DELETE replace or remove what is there; a

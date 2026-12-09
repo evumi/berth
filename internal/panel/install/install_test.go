@@ -390,3 +390,20 @@ func TestDownloads(t *testing.T) {
 		t.Fatalf("POST: %d", rec.Code)
 	}
 }
+
+func TestInstallScriptReadsBerthJoinTokenEnv(t *testing.T) {
+	s := render(t, Config{PanelURL: "https://panel.example.com"})
+	sp := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(sp, s, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", sp, "--panel", "panel.example.com:7001", "--ca-sha256", "ab:cd:ef", "--check-args")
+	cmd.Env = append(os.Environ(), "BERTH_JOIN_TOKEN=tok_cloud_init_123")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install.sh --check-args with BERTH_JOIN_TOKEN failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "token=tok_cloud_init_123\n") {
+		t.Fatalf("expected BERTH_JOIN_TOKEN to populate TOKEN, got:\n%s", out)
+	}
+}

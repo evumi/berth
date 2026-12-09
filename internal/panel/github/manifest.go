@@ -131,6 +131,9 @@ type ManifestRequest struct {
 	// ReturnTo is the panel page to come back to (SafeReturn; settings/git otherwise), so creating
 	// the app from the new-service wizard returns to the wizard.
 	ReturnTo string `json:"return_to,omitempty"`
+	// EnableRunners optionally adds repository administration:write permission and workflow_job
+	// webhook event so the app can immediately dispatch Berth self-hosted GitHub Actions runners.
+	EnableRunners bool `json:"enable_runners,omitempty"`
 }
 
 // ManifestStart is the form the browser posts to GitHub.
@@ -398,6 +401,15 @@ func (s *Settings) BeginManifest(base string, req ManifestRequest, userID string
 		return nil, ErrState
 	}
 	u := URLsFor(base)
+	perms := make(map[string]string, len(Permissions)+1)
+	for k, v := range Permissions {
+		perms[k] = v
+	}
+	events := append([]string(nil), Events...)
+	if req.EnableRunners {
+		perms["administration"] = "write"
+		events = append(events, "workflow_job")
+	}
 	m := map[string]any{
 		"name":                     req.Name,
 		"url":                      u.Homepage,
@@ -409,8 +421,8 @@ func (s *Settings) BeginManifest(base string, req ManifestRequest, userID string
 		"setup_on_update":          true,
 		"request_oauth_on_install": false,
 		"public":                   req.Public,
-		"default_permissions":      Permissions,
-		"default_events":           Events,
+		"default_permissions":      perms,
+		"default_events":           events,
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {

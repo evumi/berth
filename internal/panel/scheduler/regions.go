@@ -35,9 +35,19 @@ type Constraint struct {
 	// Among candidates that spreading treats as equal, a preferred node wins over the one with
 	// more free memory; it never overrides spreading, regions or a pin.
 	Prefer []string
+	// NoEphemeral excludes cloud-provisioned ephemeral nodes from placement (stateful services,
+	// databases, and services with persistent volumes or external port pins).
+	NoEphemeral bool
 }
 
 type constraintKey struct{}
+
+// WithNoEphemeral excludes ephemeral cloud nodes from placements under ctx.
+func WithNoEphemeral(ctx context.Context) context.Context {
+	c := ConstraintFrom(ctx)
+	c.NoEphemeral = true
+	return context.WithValue(ctx, constraintKey{}, c)
+}
 
 // WithRegions sets the deployment regions for every placement under ctx. It keeps Existing.
 func WithRegions(ctx context.Context, regions []string) context.Context {

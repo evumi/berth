@@ -2038,7 +2038,7 @@ set (the UI then shows the app read only, `source: "flags"`).
 |---|---|---|
 | GET | `/github/app` | any signed-in user → `{configured, slug, html_url, source: "ui"\|"flags"\|"none", oauth, platform_admin, can_create}`. `can_create`: the caller is a platform admin and there is no app |
 | GET | `/platform/github-app` | platform admin → status (below). Never holds a secret |
-| POST | `/platform/github-app/manifest` | platform admin: `{owner: "user"\|"organization", organization?, name, public, org?}` → `{action_url, manifest, state, form_url}`. `name` 1–34 chars (`[A-Za-z0-9][A-Za-z0-9 ._-]*`), `organization` a GitHub login (422 with `field`). `org` is the Berth org whose platform settings the browser returns to (must be one the caller belongs to). 409 `conflict` when an app exists or flags configure it. The browser then opens `form_url` |
+| POST | `/platform/github-app/manifest` | platform admin: `{owner: "user"\|"organization", organization?, name, public, org?, enable_runners?}` → `{action_url, manifest, state, form_url}`. `name` 1–34 chars (`[A-Za-z0-9][A-Za-z0-9 ._-]*`), `organization` a GitHub login (422 with `field`). `org` is the Berth org whose platform settings the browser returns to (must be one the caller belongs to). When `enable_runners: true`, the manifest also requests `administration: write` and subscribes to `workflow_job` for Berth self-hosted GitHub Actions runners (default `false`). 409 `conflict` when an app exists or flags configure it. The browser then opens `form_url` |
 | GET | `/github/manifest/form?state=` | browser page (the admin's own session only) that posts `manifest` to `action_url` (`https://github.com/settings/apps/new?state=…` or `/organizations/<org>/settings/apps/new?state=…`). Its own CSP: `form-action` the GitHub origin only, script by nonce |
 | GET | `/github/manifest/callback?code=&state=` | the manifest's **Redirect URL**: GitHub sends the browser back with a one-hour code. The panel consumes the state, re-checks that the caller is a platform admin, converts the code (`POST /app-manifests/{code}/conversions`), stores the app and swaps it in at once, then redirects to `/o/{org}/settings/git?github_app=created` (or `?github_app=error&reason=<code>`). Audited `platform.github_app.create` |
 | POST | `/platform/github-app/urls` | platform admin: `{confirm_manual?}` → status. Points the app's webhook at the current panel URL through `PATCH /app/hook/config` (app JWT). GitHub has no API for the Setup and Callback URLs: with `confirm_manual: true` the panel records that the admin changed them on GitHub. Audited `platform.github_app.urls` |
@@ -5032,3 +5032,30 @@ Org quotas (`PATCH /orgs/{org}/` and `GET /orgs/{org}/quota`) additionally accep
 `max_sandbox_storage_gb` (default `50`). Machine tokens (`bmt_`) may be granted `sandboxes:read`
 and `sandboxes:write` (org-wide or pinned to a single project via `/orgs/{org}/projects/{project}/sandboxes...`).
 
+
+## Cloud compute & GitHub Actions runners
+
+Platform-level multi-cloud VM provisioning (`cloud_providers`, `machine_pools`, `machines`) and
+org-scoped cost-first GitHub Actions runners (`runner-profiles`, `runner-jobs`).
+
+| Method | Path | Role / Scope | Body / notes |
+|---|---|---|---|
+| GET / POST | `/platform/cloud-providers` | platform admin | List configured cloud providers (credentials masked to `credentials_last4` only) or add a provider (`{name, kind ("gcp"\|"vultr"\|"aws"\|"hetzner"\|"oci"), config?, credentials, max_instances?, max_creates_per_hour?, enabled?}`) |
+| PATCH / DELETE | `/platform/cloud-providers/{provider}` | platform admin | Update provider limits/config/credentials or delete (409 while active machines exist) |
+| POST | `/platform/cloud-providers/{provider}/validate` | platform admin | Validate sealed credentials against the remote cloud API |
+| GET | `/platform/cloud-providers/{provider}/regions` & `/instance-types` | platform admin | Query provider region and VM plan catalog (`?region=...`) |
+| GET / POST | `/platform/machine-pools` | platform admin | List or create a machine pool (`{name, provider_id, bootstrap_mode ("berth_node"\|"standalone_runner"), roles, region, arch, instance_type, image_ref?, spot?, billing_unit ("second"\|"hour"), cost_tier?, hourly_cost_cents?, min_instances?, max_instances?, idle_ttl_seconds?, max_lifetime_seconds?, boot_timeout_seconds?, reuse_policy ("ephemeral_vm"\|"same_org_hourly"), provider_config_json?, enabled?}`) |
+| PATCH / DELETE | `/platform/machine-pools/{pool}` | platform admin | Update pool scaling/billing settings or delete (409 while active machines exist) |
+| GET / POST | `/platform/machines` | platform admin | List machines (`?pool_id=&include_deleted=true`) or manually provision one (`{pool_id}`) |
+| POST / DELETE | `/platform/machines/{machine}/drain` & `/{machine}` | platform admin | Drain stateless services or terminate VM (also revokes Berth node cert & Headscale ACL for `berth_node` machines) |
+| GET / PUT | `/platform/machines/kill-switch` | platform admin | Inspect or toggle global cloud provisioning kill switch (`{paused, reason?, terminate_all?}`) |
+| PATCH | `/nodes/{node}` | platform admin | Additionally accepts `runner`, `dedicated_ci` (requires `worker=false` and `ingress=false`), and `cost_tier` (`0..1000`, `0` = free/static preferred) |
+| GET / POST | `/orgs/{org}/runner-profiles` | GET `viewer+`; POST `owner` | List or create an org GitHub Actions runner profile (`{name, match_labels, pool_ids?, execution_mode ("auto"\|"sandbox"\|"dedicated_ci"\|"vm"), require_docker?, image?, arch?, cpu_milli?, memory_mb?, timeout_minutes?, allow_public_repos?, allow_fork_prs?, cache_enabled?, enabled?}`) |
+| PATCH / DELETE | `/orgs/{org}/runner-profiles/{profile}` | `owner` | Update or delete an org runner profile |
+| GET | `/orgs/{org}/runner-jobs` | `viewer+` | List org GitHub Actions runner jobs (`?status=&limit=`), showing `tier_used` (`static_free`, `hourly_reuse`, `elastic_vm`), `execution_mode`, and `billable_seconds` |
+| POST | `/orgs/{org}/runner-jobs/{job}/cancel` | `member+` | Cancel a queued/running runner job and release its node/VM lease |
+| POST | `/internal/bootstrap/exchange` | internal (`bootstrap_token`) | One-time 3-min HTTPS exchange returning `join_token` (`berth_node`) or `runner_token` + `initial_job` (`standalone_runner`); `Cache-Control: no-store` |
+| POST | `/internal/runner/claim` & `/complete` | internal (`Bearer <runner_token>`) | Standalone VM job lifecycle endpoints supporting `same_org_hourly` reuse until the hourly billing boundary |
+| GET / POST / PATCH | `/internal/runner/cache/*` | internal (`Bearer <hmac_cache_token>`) | Actions Cache API compatible proxy partitioned by `(org_id, repo_id)` with read-only enforcement for PR/public tokens, atomic `index.json` persistence across restarts, 7-day TTL, and 10 GiB LRU disk-cap cleanup |
+
+All platform cloud-compute routes (`platform:admin` scope) and org runner routes (`org:read`, `org:admin`, `deploy` scopes) are also exposed through bearer tokens and the `berth cloud` / `berth runner` CLI & MCP catalog (`cloud provider-create` and `cloud provider-update` are marked `secretInputs` and remain CLI-only). Consecutive provisioning failures (3x), orphaned cloud VM deletions, and emergency `terminate_all` kill-switch actions emit platform alerts via `notify.Notifier.CloudAlert`.

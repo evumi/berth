@@ -212,29 +212,40 @@ func (s *systemStore) CreateJoinToken(ctx context.Context, t *core.JoinToken) er
 	if t.ID == "" {
 		t.ID = ids.New(ids.JoinToken)
 	}
-	_, err := s.d.q.ExecContext(ctx, `INSERT INTO join_tokens(id, token_hash, ingress, expires_at, used_at, created_by) VALUES (?,?,?,?,?,?)`,
-		t.ID, t.TokenHash, b2i(t.Ingress), ts(t.ExpiresAt), ts(t.UsedAt), t.CreatedBy)
+	worker := true
+	if t.Worker != nil {
+		worker = *t.Worker
+	}
+	_, err := s.d.q.ExecContext(ctx, `INSERT INTO join_tokens(id, token_hash, ingress, expires_at, used_at, created_by,
+		machine_id, ephemeral, worker, builder, runner, dedicated_ci, region, cost_tier) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		t.ID, t.TokenHash, b2i(t.Ingress), ts(t.ExpiresAt), ts(t.UsedAt), t.CreatedBy,
+		t.MachineID, b2i(t.Ephemeral), b2i(worker), b2i(t.Builder), b2i(t.Runner), b2i(t.DedicatedCI), t.Region, t.CostTier)
 	return mapErr(err, "join token")
 }
 
 func (s *systemStore) UseJoinToken(ctx context.Context, tokenHash []byte, at time.Time) (*core.JoinToken, error) {
 	var t core.JoinToken
-	var ingress int
+	var ingress, ephemeral, worker, builder, runner, dedicatedCI int
 	var exp, used int64
 	err := s.d.q.QueryRowContext(ctx, `UPDATE join_tokens SET used_at = ? WHERE token_hash = ? AND used_at = 0 AND expires_at > ?
-		RETURNING id, token_hash, ingress, expires_at, used_at, created_by`, ts(at), tokenHash, ts(at)).
-		Scan(&t.ID, &t.TokenHash, &ingress, &exp, &used, &t.CreatedBy)
+		RETURNING id, token_hash, ingress, expires_at, used_at, created_by,
+		machine_id, ephemeral, worker, builder, runner, dedicated_ci, region, cost_tier`, ts(at), tokenHash, ts(at)).
+		Scan(&t.ID, &t.TokenHash, &ingress, &exp, &used, &t.CreatedBy,
+			&t.MachineID, &ephemeral, &worker, &builder, &runner, &dedicatedCI, &t.Region, &t.CostTier)
 	if err != nil {
 		return nil, mapErr(err, "join token")
 	}
+	w := worker == 1
 	t.Ingress, t.ExpiresAt, t.UsedAt = ingress == 1, fromTS(exp), fromTS(used)
+	t.Ephemeral, t.Worker, t.Builder, t.Runner, t.DedicatedCI = ephemeral == 1, &w, builder == 1, runner == 1, dedicatedCI == 1
 	return &t, nil
 }
 
 // nodeWriteCols are what UpsertNode writes; the offline columns are SetNodeOffline's alone.
 const nodeWriteCols = `id, name, status, ingress, worker, backend_ip, public_ip, mesh_relayed, runsc, version, cpu_milli, memory_mb, cert_serial, last_seen, created_at, warnings,
 	external_allowlist, external_allowlist_error, external_ports, public_address, edge_proxy, edge_port, capacity_reported_at,
-	arch, builder, cordoned, short_environment_dns, short_service_dns, container_engine, engine_version`
+	arch, builder, cordoned, short_environment_dns, short_service_dns, container_engine, engine_version,
+	runner, dedicated_ci, ephemeral, machine_id, cost_tier`
 
 const nodeCols = nodeWriteCols + `, offline_state, offline_error, offline_at, region, ingress_phase, ingress_error, ingress_backends, database_ingress`
 
@@ -242,12 +253,14 @@ func scanNode(s scanner) (*core.Node, error) {
 	var n core.Node
 	var status string
 	var ingress, worker, relayed, runsc, extAllow, edge, builder, cordoned, dbIngress int
+	var runner, dedicatedCI, ephemeral int
 	var seen, created, reported, offlineAt int64
 	var warnings, offlineState, backends string
 	if err := s.Scan(&n.ID, &n.Name, &status, &ingress, &worker, &n.BackendIP, &n.PublicIP, &relayed, &runsc, &n.Version,
 		&n.CPUMilli, &n.MemoryMB, &n.CertSerial, &seen, &created, &warnings,
 		&extAllow, &n.ExternalAllowlistError, &n.ExternalPorts, &n.PublicAddress, &edge, &n.EdgePort, &reported,
 		&n.Arch, &builder, &cordoned, &n.ShortEnvironmentDNS, &n.ShortServiceDNS, &n.ContainerEngine, &n.EngineVersion,
+		&runner, &dedicatedCI, &ephemeral, &n.MachineID, &n.CostTier,
 		&offlineState, &n.OfflineError, &offlineAt, &n.Region, &n.IngressPhase, &n.IngressError, &backends, &dbIngress); err != nil {
 		return nil, err
 	}
@@ -257,6 +270,7 @@ func scanNode(s scanner) (*core.Node, error) {
 	n.ExternalAllowlist = extAllow == 1
 	n.EdgeProxy = edge == 1
 	n.Builder, n.Cordoned, n.DatabaseIngress = builder == 1, cordoned == 1, dbIngress == 1
+	n.Runner, n.DedicatedCI, n.Ephemeral = runner == 1, dedicatedCI == 1, ephemeral == 1
 	n.OfflineState = core.NodeOfflineState(offlineState)
 	if offlineAt != 0 {
 		at := fromTS(offlineAt)
@@ -294,7 +308,7 @@ func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeWriteCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err = s.d.q.ExecContext(ctx, `INSERT INTO nodes(`+nodeWriteCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET name=excluded.name, status=excluded.status, ingress=excluded.ingress, worker=excluded.worker,
 		backend_ip=excluded.backend_ip, public_ip=excluded.public_ip, mesh_relayed=excluded.mesh_relayed, runsc=excluded.runsc,
 		version=excluded.version, cpu_milli=excluded.cpu_milli, memory_mb=excluded.memory_mb, cert_serial=excluded.cert_serial,
@@ -307,7 +321,8 @@ func (s *systemStore) UpsertNode(ctx context.Context, n *core.Node) error {
 		n.CPUMilli, n.MemoryMB, n.CertSerial, ts(n.LastSeen), ts(n.CreatedAt), string(wj),
 		b2i(n.ExternalAllowlist), n.ExternalAllowlistError, n.ExternalPorts, n.PublicAddress, b2i(n.EdgeProxy), n.EdgePort, ts(n.CapacityReportedAt),
 		n.Arch, b2i(n.Builder), b2i(n.Cordoned), b2i(n.ShortEnvironmentDNS), b2i(n.ShortServiceDNS),
-		nodeEngine(n.ContainerEngine), n.EngineVersion)
+		nodeEngine(n.ContainerEngine), n.EngineVersion,
+		b2i(n.Runner), b2i(n.DedicatedCI), b2i(n.Ephemeral), n.MachineID, n.CostTier)
 	return mapErr(err, "node")
 }
 
@@ -325,6 +340,12 @@ func (s *systemStore) SetNodePublicAddress(ctx context.Context, id, addr string)
 func (s *systemStore) SetNodeScheduling(ctx context.Context, id string, sc store.NodeScheduling) error {
 	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET worker = ?, builder = ?, cordoned = ? WHERE id = ?`,
 		b2i(sc.Worker), b2i(sc.Builder), b2i(sc.Cordoned), id)
+	return affected(res, err, "node")
+}
+
+func (s *systemStore) SetNodeCompute(ctx context.Context, id string, c store.NodeCompute) error {
+	res, err := s.d.q.ExecContext(ctx, `UPDATE nodes SET runner = ?, dedicated_ci = ?, cost_tier = ? WHERE id = ?`,
+		b2i(c.Runner), b2i(c.DedicatedCI), c.CostTier, id)
 	return affected(res, err, "node")
 }
 

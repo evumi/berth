@@ -238,6 +238,14 @@ var sessionOnly = map[string]bool{
 	"DELETE /platform/accounts/users/{user}/two-factor":     true,
 	"GET /orgs/{org}/projects/{project}/analytics/services": true, "POST /orgs/{org}/projects/{project}/analytics/services": true,
 	"DELETE /orgs/{org}/projects/{project}/analytics/services/{service}": true, "GET /orgs/{org}/projects/{project}/analytics/candidates": true,
+	// Internal VM bootstrap, standalone runner callbacks, and Actions Cache Proxy authenticate via
+	// single-use bootstrap tokens, machine runner tokens, or short-lived HMAC cache JWTs (cloud_machines.go).
+	"POST /internal/bootstrap/exchange": true,
+	"POST /internal/runner/claim":       true,
+	"POST /internal/runner/complete":    true,
+	"GET /internal/runner/cache/*":      true,
+	"POST /internal/runner/cache/*":     true,
+	"PATCH /internal/runner/cache/*":    true,
 }
 
 func TestBearerScopeTable(t *testing.T) {
