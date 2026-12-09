@@ -108,12 +108,12 @@ func TestRunHealthStatsStopRemove(t *testing.T) {
 	if err := r.EnsureNetwork(ctx, &agentpb.EnsureNetwork{Name: netName}); err != nil {
 		t.Fatal(err)
 	}
-	vol := "berth-test-" + run + "-data"
+	vol := "berth-org_test-svc_test-env_test-berth-test-" + run
 	req := &agentpb.RunContainer{
 		InstanceId: "inst-" + run, Image: imgWhoami, Name: "berth-test-web-" + run,
 		Network: netName, NetworkAliases: []string{"web"},
 		Env:           map[string]string{"WHOAMI_NAME": "berth"},
-		Labels:        map[string]string{"berth.service": "svc"},
+		Labels:        map[string]string{LabelOrg: "org_test", LabelService: "svc_test", "berth.env": "env_test"},
 		ContainerPort: 80, CpuMilli: 250, MemoryMb: 64,
 		Volumes: []*agentpb.VolumeMount{{Name: vol, MountPath: "/data"}},
 	}
