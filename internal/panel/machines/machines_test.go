@@ -650,6 +650,7 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 		"--hostname \"$MACHINE_NAME\"",
 		"--backend-ip \"$BACKEND_IP\"",
 		"99-berth-vpc-",
+		"network-type",
 		"openssl s_client -connect",
 	} {
 		if !strings.Contains(nodeUD, want) {
