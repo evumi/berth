@@ -1229,6 +1229,12 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	if remoteBuilds != nil {
 		webhook.WorkflowRuns = remoteBuilds
 	}
+	// ---- unified cloud compute & GitHub Actions runners (docs/proposals/cloud-compute-and-gh-runners.md) ----
+	cloudCompute := newCloudCompute(db, box, srv, reg, sched, orch, ghApp, pu, data.notify, c.dataDir, log)
+	if cloudCompute.runners != nil {
+		webhook.WorkflowJobs = cloudCompute.runners
+	}
+	// ---- end unified cloud compute & GitHub Actions runners ----
 
 	mux := http.NewServeMux()
 	if remoteBuilds != nil {
@@ -1255,8 +1261,11 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		RuntimeLogs: logSvc.collector, LogDrains: logSvc.drains, // runtime log history and log drains (owner: logs)
 		Scaler: orch, Pauser: orch, Promoter: orch, Releases: data.notify,
 		Deploys: orch, Logs: orch, Nodes: srv, Drainer: drainer, NodeOffline: drainer, PanelMove: moveMgr, PanelEndpoints: srv, NodeControl: reg, PanelBackends: router, Certs: certReq, Routes: orch, Stopper: orch, Teardown: orch,
-		Sandboxes:  sandboxMgr,
-		BaseDomain: c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
+		Sandboxes:   sandboxMgr,
+		Machines:    cloudCompute.machines,
+		Runners:     cloudCompute.runners,
+		RunnerCache: cloudCompute.cache,
+		BaseDomain:  c.baseDomain, PublicIP: c.publicIP, HostDNS: hostDNS,
 		Secure: strings.HasPrefix(c.panelURL, "https://"),
 		Logger: log.With("component", "api"),
 		GitHub: ghApp, GitHubWebhook: webhook, GitConnections: gitConns, GitWebhook: gitHook, Previews: prev, GitHubSettings: ghSettings,
@@ -1395,6 +1404,15 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 	go pubTCPMgr.Run(ctx)                   // public TCP L4 forwarder (Phase 2)
 	go sandboxMgr.RunReaper(ctx)            // isolated sandboxes expiry & retention reaper
 	go sandboxMgr.RunMetering(ctx)          // immutable sandbox usage ledger settlement
+	if cloudCompute.machines != nil {
+		go cloudCompute.machines.Start(ctx) // cloud VM idle reclamation, billing alignment & orphan sweep
+	}
+	if cloudCompute.runners != nil {
+		go cloudCompute.runners.Start(ctx) // GitHub Actions workflow_job reconciliation
+	}
+	if cloudCompute.cache != nil {
+		go cloudCompute.cache.Start(ctx) // Actions Cache Proxy TTL and disk-cap sweeper
+	}
 	go func() { errc <- cfgSync.Run(ctx) }()
 	go func() { _ = capMgr.Run(ctx, 30*time.Second) }()
 	go storageMgr.Run(ctx)

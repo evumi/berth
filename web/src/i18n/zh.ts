@@ -2915,7 +2915,7 @@ export const zh = {
   "rows": "行",
   "notDatabase": "此服务不是数据库。"
 },
-  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "staticStorage": "静态站点存储", "publicPorts": "公网端口", "sandboxes": "沙箱", "maintenance": "维护"},
+  platformSections: {"title": "平台功能", "domain": "访问域名", "preview": "Preview HTTPS", "providers": "DNS Provider", "certificates": "证书", "github": "GitHub App", "git": "Git 主机", "staticStorage": "静态站点存储", "publicPorts": "公网端口", "sandboxes": "沙箱", "cloudCompute": "云算力", "maintenance": "维护"},
   publicPorts: {
     title: '公网端口（TCP / UDP）',
     subtitle: '将原始 TCP 或 UDP 端口直接暴露到节点，或通过 L4 TCP 转发器对外提供服务。仅对生产环境生效。',

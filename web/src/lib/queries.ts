@@ -1,6 +1,6 @@
 import { queryOptions } from '@tanstack/react-query'
 import { api, ApiError } from './api'
-import { TERMINAL_STATUSES, type ProjectCapabilities, type Sandbox, type SandboxStatus, type ServiceEnvStatus, type ServiceWithStatus } from './types'
+import { TERMINAL_STATUSES, type ProjectCapabilities, type RunnerJobStatus, type Sandbox, type SandboxStatus, type ServiceEnvStatus, type ServiceWithStatus } from './types'
 import { pollInterval } from './updates'
 import { nodesPollInterval } from './node-ops'
 import { metricPlaceholder } from './metrics'
@@ -124,6 +124,12 @@ export const qk = {
   panelDomain: ['platform', 'panel-domain'] as const,
   platformPublicPorts: ['platform', 'public-ports'] as const,
   platformSandboxSettings: ['platform', 'sandbox-settings'] as const,
+  cloudProviders: ['platform', 'cloud-providers'] as const,
+  machinePools: ['platform', 'machine-pools'] as const,
+  machines: (includeDeleted = false) => ['platform', 'machines', includeDeleted ? 'all' : 'active'] as const,
+  cloudKillSwitch: ['platform', 'cloud-kill-switch'] as const,
+  runnerProfiles: (org: string) => ['org', org, 'runner-profiles'] as const,
+  runnerJobs: (org: string, status = '') => ['org', org, 'runner-jobs', status] as const,
   sandboxes: (org: string) => ['org', org, 'sandboxes'] as const,
   sandboxesLists: (org: string) => ['org', org, 'sandboxes', 'list'] as const,
   sandboxesList: (org: string, status = '') => ['org', org, 'sandboxes', 'list', status] as const,
@@ -440,6 +446,24 @@ export const q = {
       retry: false,
     }),
   publicPorts: (org: string, s: string) => queryOptions({ queryKey: qk.publicPorts(org, s), queryFn: () => api.publicPorts(org, s), refetchInterval: 15_000 }),
+  cloudProviders: () => queryOptions({ queryKey: qk.cloudProviders, queryFn: () => api.cloudProviders(), retry: false }),
+  machinePools: () => queryOptions({ queryKey: qk.machinePools, queryFn: () => api.machinePools(), retry: false }),
+  machines: (includeDeleted = false) =>
+    queryOptions({
+      queryKey: qk.machines(includeDeleted),
+      queryFn: () => api.machines({ include_deleted: includeDeleted }),
+      refetchInterval: 10_000,
+      retry: false,
+    }),
+  cloudKillSwitch: () => queryOptions({ queryKey: qk.cloudKillSwitch, queryFn: () => api.cloudKillSwitch(), retry: false }),
+  runnerProfiles: (org: string) => queryOptions({ queryKey: qk.runnerProfiles(org), queryFn: () => api.runnerProfiles(org), retry: false }),
+  runnerJobs: (org: string, status: RunnerJobStatus | '' = '') =>
+    queryOptions({
+      queryKey: qk.runnerJobs(org, status),
+      queryFn: () => api.runnerJobs(org, { status, limit: 100 }),
+      refetchInterval: 8_000,
+      retry: false,
+    }),
   links: (org: string, s: string) => queryOptions({ queryKey: qk.links(org, s), queryFn: () => api.links(org, s) }),
   databaseCatalog: () => queryOptions({ queryKey: qk.databaseCatalog, queryFn: () => api.databaseCatalog(), staleTime: 10 * 60_000 }),
   databaseStorage: (org: string, s: string, env?: string) =>

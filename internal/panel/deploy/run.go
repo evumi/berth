@@ -95,8 +95,9 @@ type run struct {
 	draining bool
 	// deferred: old instances of earlier rolling batches that were not stopped because an
 	// ingress had not confirmed yet; the final drain takes them along.
-	deferred     []*core.Instance
-	reservations []func(string, func() error) (bool, error)
+	deferred       []*core.Instance
+	reservations   []func(string, func() error) (bool, error)
+	workerReleases []func(string)
 	// placed: nodes of the instances placed so far (one entry per copy), the Existing of the
 	// next placement when deployment regions are set (regions.go).
 	placed []string
@@ -243,6 +244,11 @@ func (r *run) execute(ctx context.Context) error {
 	// The one place deployment regions enter placement: everything this run builds or places
 	// (instances, rolling batches, predeploy jobs, database members) inherits them.
 	ctx = scheduler.WithRegions(ctx, svc.DeploymentRegions)
+	// Stateful services (volumes, databases, embedded DuckDB) must never land on ephemeral
+	// cloud-provisioned nodes whose local storage is destroyed on idle reclamation.
+	if svc.Stateful || len(svc.Volumes) > 0 || svc.Source.Type == core.SourceDatabase || svc.DuckDB != nil {
+		ctx = scheduler.WithNoEphemeral(ctx)
+	}
 	env, err := r.os.Environment(ctx, r.dep.EnvironmentID)
 	if err != nil {
 		return errors.New("the environment no longer exists")
@@ -289,6 +295,9 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	if r.pubPorts, err = r.loadPublicPorts(ctx); err != nil {
 		return err
+	}
+	if len(r.pubPorts) > 0 || r.ext != nil {
+		ctx = scheduler.WithNoEphemeral(ctx)
 	}
 
 	waitedOwner := false
@@ -601,8 +610,32 @@ func commitSuffix(sha string) string {
 	return " (commit " + sha + ")"
 }
 
-func (r *run) build(ctx context.Context) error {
+func (r *run) build(ctx context.Context) (retErr error) {
 	node, err := r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
+	var releaseBuilder func(string)
+	if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && !(len(r.svc.Volumes) > 0 && r.o.reg == nil) {
+		builderRegion := ""
+		if r.o.reg == nil && len(r.svc.DeploymentRegions) > 0 {
+			builderRegion = r.svc.DeploymentRegions[0]
+		}
+		r.event(ctx, core.DeployQueued, "No online build node available; provisioning an elastic cloud builder.")
+		rel, scaleErr := r.o.machineScaler.EnsureBuilder(ctx, r.dep.OrgID, r.dep.ID, r.o.reg == nil, builderRegion)
+		if scaleErr == nil {
+			releaseBuilder = rel
+			node, err = r.o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: r.o.reg == nil, Preview: r.env.Kind == core.EnvPreview})
+		} else {
+			r.o.log.Warn("elastic builder scale-up failed", "deployment", r.dep.ID, "err", scaleErr)
+		}
+	}
+	if releaseBuilder != nil {
+		defer func() {
+			if retErr != nil {
+				releaseBuilder("failed")
+			} else {
+				releaseBuilder("completed")
+			}
+		}()
+	}
 	// Without a registry the image stays on the build node, so a service with volumes must be
 	// built on the node holding them (even when cordoned): placement is pinned there.
 	if len(r.svc.Volumes) > 0 && r.o.reg == nil {
@@ -742,6 +775,20 @@ func (r *run) build(ctx context.Context) error {
 	// has another (an arm64 Mac mini building for amd64 servers), cross-build for theirs.
 	if push != nil {
 		buildReq.Platform = r.targetPlatform(ctx, node)
+		// Elastic cloud builders start with an empty local BuildKit store; reuse layers through
+		// the panel registry, strictly scoped per org/service/environment/arch so previews and
+		// multi-arch or multi-env builds never cross-contaminate cache layers.
+		if node.Ephemeral && r.o.reg != nil {
+			targetArch := node.Arch
+			if _, archPart, ok := strings.Cut(buildReq.Platform, "/"); ok && archPart != "" {
+				targetArch = strings.ReplaceAll(archPart, "/", "-")
+			}
+			if targetArch == "" {
+				targetArch = "default"
+			}
+			cacheTag := "buildcache-" + r.env.ID + "-" + targetArch
+			buildReq.CacheRef = r.o.reg.ImageRef(r.dep.OrgID, r.svc.ID, cacheTag)
+		}
 	}
 	if worker != nil {
 		buildReq.Ref = ""
@@ -888,7 +935,30 @@ func nodeName(n core.Node) string {
 // ---------- instances ----------
 
 func (r *run) place(ctx context.Context, n int) ([]core.Node, error) {
-	nodes, err := r.placeWithReplacement(scheduler.WithPrefer(r.withPlaced(ctx), r.imageNodes()), n, r.svc.Strategy == core.StrategyRecreate)
+	pctx := scheduler.WithPrefer(r.withPlaced(ctx), r.imageNodes())
+	nodes, err := r.placeWithReplacement(pctx, n, r.svc.Strategy == core.StrategyRecreate)
+	if errors.Is(err, scheduler.ErrNoNode) && r.o.machineScaler != nil && r.canScaleElasticWorker() {
+		region := ""
+		if len(r.svc.DeploymentRegions) > 0 {
+			region = r.svc.DeploymentRegions[0]
+		}
+		r.event(ctx, core.DeployStarting, "No worker node available; provisioning an elastic cloud worker...")
+		if release, serr := r.o.machineScaler.EnsureWorker(ctx, r.dep.OrgID, r.dep.ID, region, r.imageArch); serr == nil {
+			nodes, err = r.placeWithReplacement(pctx, n, r.svc.Strategy == core.StrategyRecreate)
+			if err == nil {
+				// Keep the startup lease alive until this deployment finishes and records live
+				// instances (released in releaseReservations), so ReconcileOnce sees the live
+				// containers via AllLiveInstances before the lease drops.
+				r.mu.Lock()
+				r.workerReleases = append(r.workerReleases, release)
+				r.mu.Unlock()
+			} else {
+				release("failed")
+			}
+		} else {
+			r.o.log.Warn("elastic worker scale-up failed", "deployment", r.dep.ID, "err", serr)
+		}
+	}
 	for _, node := range nodes {
 		r.placed = append(r.placed, node.ID)
 	}
@@ -939,6 +1009,16 @@ func (r *run) warnLowDisk(ctx context.Context, nodes []core.Node) {
 		r.event(ctx, "", fmt.Sprintf("Warning: node %s is low on disk (%s; the platform keeps %s free for image pulls). No eligible node had more room: the service is pinned to this node or every eligible node is low, so the image pull may fail with \"no space left on device\". Unused images on the node are being cleaned up.",
 			nodeName(n), diskguard.Describe(total, free), diskguard.GiB(diskguard.ThresholdMB(total))))
 	}
+}
+
+func (r *run) canScaleElasticWorker() bool {
+	if r.svc.Stateful || len(r.svc.Volumes) > 0 || r.svc.Source.Type == core.SourceDatabase || r.svc.DuckDB != nil || len(r.pubPorts) > 0 || r.ext != nil {
+		return false
+	}
+	if r.pinnedNode() != "" || len(r.only) > 0 {
+		return false
+	}
+	return true
 }
 
 func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool) ([]core.Node, error) {
@@ -1022,11 +1102,21 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 
 func (r *run) releaseReservations() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	for _, release := range r.reservations {
 		_, _ = release("", nil)
 	}
 	r.reservations = nil
+	workerRels := r.workerReleases
+	r.workerReleases = nil
+	r.mu.Unlock()
+
+	outcome := "completed"
+	if r.status != core.DeployLive {
+		outcome = "failed"
+	}
+	for _, rel := range workerRels {
+		rel(outcome)
+	}
 }
 
 func (r *run) persistStarting(ctx context.Context, inst *core.Instance) error {

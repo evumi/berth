@@ -1291,6 +1291,16 @@ export interface BerthNode {
   builder: boolean
   /** No new work is placed here; services whose volumes or external port are here still land here. */
   cordoned: boolean
+  /** Eligible for ephemeral GitHub Actions runners (gVisor sandbox by default). */
+  runner?: boolean
+  /** Dedicated CI-only static host (worker=false, ingress=false) allowing full-Docker CI workloads. */
+  dedicated_ci?: boolean
+  /** Cloud-provisioned temporary node; stateful services never land here. */
+  ephemeral?: boolean
+  /** Owning cloud machine_instances.id when cloud-provisioned. */
+  machine_id?: string
+  /** Cost-first scheduling priority (0 = free/static preferred; higher = elastic cloud). */
+  cost_tier?: number
   mesh_relayed: boolean
   runsc: boolean
   sandboxes?: boolean
@@ -1387,6 +1397,9 @@ export interface NodePatch {
   worker?: boolean
   builder?: boolean
   cordoned?: boolean
+  runner?: boolean
+  dedicated_ci?: boolean
+  cost_tier?: number
 }
 
 export type DrainBlockReason = 'volumes' | 'external_access'
@@ -2190,6 +2203,8 @@ export interface GitHubManifestInput {
   org?: string
   /** Panel page to return to after GitHub (same org only; settings/git otherwise). */
   return_to?: string
+  /** Optionally include administration:write and workflow_job for Berth GitHub Actions Runners. */
+  enable_runners?: boolean
 }
 
 export interface GitHubManifestStart {
@@ -4166,4 +4181,216 @@ export interface SandboxPlatformSettings {
   allow_standard_runtime: boolean
   prepull_templates?: string[]
   warm_pool?: Record<string, number>
+}
+
+// ---------- Unified Cloud Compute & GitHub Actions Runners ----------
+
+export type CloudProviderKind = 'gcp' | 'vultr' | 'aws' | 'hetzner' | 'oci'
+export type BootstrapMode = 'berth_node' | 'standalone_runner'
+export type BillingUnit = 'second' | 'hour'
+export type ReusePolicy = 'ephemeral_vm' | 'same_org_hourly'
+export type MachineState = 'intent' | 'creating' | 'booting' | 'ready' | 'draining' | 'deleting' | 'deleted' | 'failed'
+
+export interface CloudProvider {
+  id: string
+  name: string
+  kind: CloudProviderKind
+  config_json?: string
+  credentials_last4: string
+  max_instances: number
+  max_creates_per_hour: number
+  enabled: boolean
+  last_validated_at?: string
+  last_error?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface CloudProviderInput {
+  name: string
+  kind: CloudProviderKind
+  config_json?: string
+  credentials: string
+  max_instances?: number
+  max_creates_per_hour?: number
+  enabled?: boolean
+}
+
+export interface CloudProviderPatch {
+  name?: string
+  config_json?: string
+  credentials?: string
+  max_instances?: number
+  max_creates_per_hour?: number
+  enabled?: boolean
+}
+
+export interface CloudRegionOption {
+  id: string
+  name: string
+}
+
+export interface CloudInstanceTypeOption {
+  id: string
+  name: string
+  vcpus: number
+  memory_mb: number
+  arch?: string
+  hourly_cost_cents?: number
+}
+
+export interface MachinePoolRoles {
+  worker: boolean
+  builder: boolean
+  runner: boolean
+  sandbox: boolean
+}
+
+export interface MachinePool {
+  id: string
+  name: string
+  provider_id: string
+  bootstrap_mode: BootstrapMode
+  roles: MachinePoolRoles
+  region: string
+  arch: 'amd64' | 'arm64'
+  instance_type: string
+  image_ref?: string
+  spot: boolean
+  billing_unit: BillingUnit
+  cost_tier: number
+  hourly_cost_cents: number
+  min_instances: number
+  max_instances: number
+  idle_ttl_seconds: number
+  max_lifetime_seconds: number
+  boot_timeout_seconds: number
+  reuse_policy: ReusePolicy
+  provider_config_json?: string
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface MachinePoolInput {
+  name: string
+  provider_id: string
+  bootstrap_mode: BootstrapMode
+  roles: MachinePoolRoles
+  region: string
+  arch: 'amd64' | 'arm64'
+  instance_type: string
+  image_ref?: string
+  spot?: boolean
+  billing_unit?: BillingUnit
+  cost_tier?: number
+  hourly_cost_cents?: number
+  min_instances?: number
+  max_instances?: number
+  idle_ttl_seconds?: number
+  max_lifetime_seconds?: number
+  boot_timeout_seconds?: number
+  reuse_policy?: ReusePolicy
+  provider_config_json?: string
+  enabled?: boolean
+}
+
+export interface MachineInstance {
+  id: string
+  pool_id: string
+  provider_id: string
+  provider_instance_id?: string
+  node_id?: string
+  name: string
+  region: string
+  arch: string
+  public_ip?: string
+  state: MachineState
+  bootstrap_mode: BootstrapMode
+  reuse_policy: ReusePolicy
+  bound_org_id?: string
+  hourly_cost_cents: number
+  jobs_completed: number
+  created_at: string
+  ready_at?: string
+  last_active_at?: string
+  expires_at?: string
+  deleted_at?: string
+  last_error?: string
+}
+
+export interface CloudKillSwitch {
+  paused: boolean
+  reason?: string
+  updated_by?: string
+  updated_at?: string
+}
+
+export type RunnerExecutionMode = 'auto' | 'sandbox' | 'dedicated_ci' | 'vm'
+export type RunnerJobStatus = 'queued' | 'provisioning' | 'running' | 'completed' | 'failed' | 'cancelled' | 'rejected'
+
+export interface RunnerProfile {
+  id: string
+  org_id: string
+  name: string
+  match_labels: string[]
+  pool_ids?: string[]
+  execution_mode: RunnerExecutionMode
+  require_docker: boolean
+  image?: string
+  arch?: '' | 'amd64' | 'arm64'
+  cpu_milli: number
+  memory_mb: number
+  timeout_minutes: number
+  allow_public_repos: boolean
+  allow_fork_prs: boolean
+  cache_enabled: boolean
+  enabled: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface RunnerProfileInput {
+  name: string
+  match_labels: string[]
+  pool_ids?: string[]
+  execution_mode?: RunnerExecutionMode
+  require_docker?: boolean
+  image?: string
+  arch?: '' | 'amd64' | 'arm64'
+  cpu_milli?: number
+  memory_mb?: number
+  timeout_minutes?: number
+  allow_public_repos?: boolean
+  allow_fork_prs?: boolean
+  cache_enabled?: boolean
+  enabled?: boolean
+}
+
+export interface RunnerJob {
+  id: string
+  org_id: string
+  profile_id: string
+  github_installation_id: number
+  github_repo_id: number
+  github_repo_full_name: string
+  github_run_id: number
+  github_job_id: number
+  head_sha?: string
+  is_private: boolean
+  is_fork_pr: boolean
+  is_pr?: boolean
+  labels: string[]
+  status: RunnerJobStatus
+  execution_mode: RunnerExecutionMode
+  tier_used?: string
+  node_id?: string
+  machine_id?: string
+  lease_id?: string
+  container_id?: string
+  error?: string
+  queued_at: string
+  started_at?: string
+  finished_at?: string
+  billable_seconds: number
 }

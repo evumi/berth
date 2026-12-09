@@ -21,6 +21,7 @@ import { q, qk } from '@/lib/queries'
 import type { GitHubAppStatus, GitHubInstallationView, GitHubRepo } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { fmtDate, useLang, useT } from '@/i18n'
+import { useCloudComputeText } from '@/i18n/cloud-compute'
 import { useGitText } from '@/i18n/git'
 import { GitHubMark } from './source'
 import { CopyButton, ErrorState, Mono, Segmented } from './common'
@@ -214,18 +215,20 @@ function PermissionList({ perms }: { perms: Record<string, string> }) {
 /** Platform admin, no app yet: create it on GitHub (manifest flow). */
 export function CreateGitHubAppForm({ org, compact, returnTo }: { org: string; compact?: boolean; returnTo?: string }) {
   const t = useT()
+  const ct = useCloudComputeText()
   const status = useQuery(q.githubAppSettings())
   const [owner, setOwner] = React.useState<'user' | 'organization'>('user')
   const [orgName, setOrgName] = React.useState('')
   const [name, setName] = React.useState('')
   const [isPublic, setPublic] = React.useState(false)
+  const [enableRunners, setEnableRunners] = React.useState(false)
   const [open, setOpen] = React.useState(!compact)
   const [err, setErr] = React.useState<{ field?: string; message: string } | null>(null)
   React.useEffect(() => {
     if (status.data && !name) setName(status.data.default_name)
   }, [status.data, name])
   const start = useMutation({
-    mutationFn: () => api.startGitHubManifest({ owner, organization: owner === 'organization' ? orgName.trim() : undefined, name: name.trim(), public: isPublic, org, return_to: returnTo }),
+    mutationFn: () => api.startGitHubManifest({ owner, organization: owner === 'organization' ? orgName.trim() : undefined, name: name.trim(), public: isPublic, org, return_to: returnTo, ...(enableRunners ? { enable_runners: true } : {}) }),
     onSuccess: (r) => void goToGitHub(r.form_url),
     onError: (e) => {
       if (e instanceof ApiError && e.field) setErr({ field: e.field, message: e.message })
@@ -309,12 +312,20 @@ export function CreateGitHubAppForm({ org, compact, returnTo }: { org: string; c
               <span className="block font-desc text-sm text-description">{t.githubApp.publicHint}</span>
             </span>
           </label>
+          <label className="flex cursor-pointer items-start gap-3">
+            <Switch checked={enableRunners} onCheckedChange={setEnableRunners} aria-label={ct.runners.manifest.label} className="mt-0.5" />
+            <span className="min-w-0">
+              <span className="block text-base font-medium text-title">{ct.runners.manifest.label}</span>
+              <span className="block font-desc text-sm text-description">{ct.runners.manifest.hint}</span>
+            </span>
+          </label>
           <div className="rounded-lg bg-fill-weak p-3.5">
             <div className="mb-2 text-sm font-medium text-title">{t.githubApp.permissionsTitle}</div>
-            <PermissionList perms={s.permissions} />
+            <PermissionList perms={enableRunners ? { ...s.permissions, administration: 'write' } : s.permissions} />
             <p className="mt-2.5 font-desc text-xs text-description">
               <span className="font-medium text-subtitle">{t.githubApp.eventsTitle}: </span>
               {t.githubApp.eventsBody}
+              {enableRunners && <span className="font-mono text-title">{ct.runners.manifest.extraEvents}</span>}
             </p>
           </div>
           <div>

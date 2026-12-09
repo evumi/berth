@@ -110,7 +110,29 @@ type Server struct {
 	staticUploads        map[string]*staticUploadOffer
 	staticFetches        map[string]*staticFetchOffer
 	staticBundleResolver StaticBundleResolver
+	onNodeEnrolled       func(ctx context.Context, machineID, nodeID string)
 }
+
+// SetOnNodeEnrolled registers a callback fired when a cloud-provisioned node enrolls.
+func (s *Server) SetOnNodeEnrolled(fn func(ctx context.Context, machineID, nodeID string)) {
+	s.onNodeEnrolled = fn
+}
+
+// PanelURL returns the effective public HTTPS panel URL (machines.PanelEndpoints).
+func (s *Server) PanelURL() string {
+	if s.cfg.PanelURLFunc != nil {
+		if u := strings.TrimRight(s.cfg.PanelURLFunc(), "/"); validInstallURL(u) {
+			return u
+		}
+	}
+	return strings.TrimRight(s.cfg.PanelURL, "/")
+}
+
+// GRPCAddr returns the advertised gRPC endpoint (machines.PanelEndpoints).
+func (s *Server) GRPCAddr() string { return s.cfg.AdvertiseAddr }
+
+// CAFingerprint returns the panel CA SHA-256 fingerprint (machines.PanelEndpoints).
+func (s *Server) CAFingerprint() string { return s.Fingerprint() }
 
 var _ core.NodeAdmin = (*Server)(nil)
 
@@ -328,15 +350,31 @@ func (s *Server) Enroll(ctx context.Context, req *agentpb.EnrollRequest) (*agent
 		name = id
 	}
 	now := s.now()
+	worker := true
+	if tok.Worker != nil {
+		worker = *tok.Worker
+	}
+	if tok.DedicatedCI {
+		worker = false
+	}
 	n := &core.Node{
-		ID: id, Name: name, Status: core.NodePending, Ingress: tok.Ingress, Worker: true,
+		ID: id, Name: name, Status: core.NodePending,
+		Ingress: tok.Ingress && !tok.DedicatedCI, Worker: worker, Builder: tok.Builder,
+		Runner: tok.Runner, DedicatedCI: tok.DedicatedCI, Ephemeral: tok.Ephemeral,
+		MachineID: tok.MachineID, CostTier: tok.CostTier,
 		CertSerial: SerialString(cert), LastSeen: now, CreatedAt: now,
 	}
 	if err := s.st.System().UpsertNode(ctx, n); err != nil {
 		return nil, status.Error(codes.Internal, "could not save node")
 	}
-	s.log.Info("node enrolled", "node", id, "name", name, "ingress", tok.Ingress)
-	return &agentpb.EnrollResponse{NodeId: id, CertDer: cert.Raw, CaDer: s.ca.Cert().Raw, Ingress: tok.Ingress}, nil
+	if tok.Region != "" {
+		_ = s.st.System().SetNodeRegion(ctx, id, tok.Region)
+	}
+	if tok.MachineID != "" && s.onNodeEnrolled != nil {
+		s.onNodeEnrolled(ctx, tok.MachineID, id)
+	}
+	s.log.Info("node enrolled", "node", id, "name", name, "ingress", n.Ingress, "ephemeral", n.Ephemeral, "machine", n.MachineID)
+	return &agentpb.EnrollResponse{NodeId: id, CertDer: cert.Raw, CaDer: s.ca.Cert().Raw, Ingress: n.Ingress}, nil
 }
 
 // ---------- AgentService ----------
@@ -502,7 +540,8 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			DatabasePitr: hello.GetDatabasePitr(), DBReadRoutes: hello.GetDbReadRoutes(), RegionalCells: hello.GetRegionalCells(),
 			PublicUDP: hello.GetPublicUdp(), PublicTCPForwarder: hello.GetPublicTcpForwarder(), PublicTCPProxyProtocol: hello.GetPublicTcpProxyProtocol(),
 			Sandboxes: hello.GetSandboxes(), SandboxEgressIsolation: hello.GetSandboxEgressIsolation(), Runsc: hello.GetRunsc(),
-			SandboxCheckpoint: hello.GetSandboxCheckpoint(), CPUSignature: hello.GetCpuSignature(), SandboxDataPort: int(hello.GetSandboxDataPort())},
+			SandboxCheckpoint: hello.GetSandboxCheckpoint(), CPUSignature: hello.GetCpuSignature(), SandboxDataPort: int(hello.GetSandboxDataPort()),
+			EphemeralRunner: hello.GetEphemeralRunner(), DedicatedCIRunner: hello.GetDedicatedCiRunner()},
 		dataplane: hello.GetDataplane(),
 		otelSem:   make(chan struct{}, 4)}
 	s.reg.register(c)
@@ -868,6 +907,21 @@ func (s *Server) CreateJoinToken(ctx context.Context, ingress bool, createdBy st
 		return "", "", time.Time{}, fmt.Errorf("create join token: %w", err)
 	}
 	return token, s.InstallCommand(token, ingress), exp, nil
+}
+
+// CreateMachineJoinToken issues a one-time join token with pre-bound cloud machine roles
+// and metadata (satisfies machines.NodeControl).
+func (s *Server) CreateMachineJoinToken(ctx context.Context, spec core.JoinToken) (string, error) {
+	token := NewID("bjt_") + strings.ToLower(NewID(""))
+	spec.ID = NewID("jtk_")
+	spec.TokenHash = HashToken(token)
+	if spec.ExpiresAt.IsZero() {
+		spec.ExpiresAt = s.now().Add(10 * time.Minute)
+	}
+	if err := s.st.System().CreateJoinToken(ctx, &spec); err != nil {
+		return "", fmt.Errorf("create machine join token: %w", err)
+	}
+	return token, nil
 }
 
 // InstallCommand is the one-liner shown to the admin. Every interpolated value is checked

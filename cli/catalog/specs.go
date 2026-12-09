@@ -36,6 +36,8 @@ var nounUse = map[string]string{
 	"https":             "Organization HTTPS certificates and DNS providers (project-scoped commands are deprecated)",
 	"node":              "Nodes (platform admin): list, scheduling, drain, offline, panel endpoints, ingress, panel move",
 	"platform":          "Platform settings (admin): accounts, mail, GitHub App, HTTPS, node cleanup, panel domain, WAF, OTel, edge, storage, sandboxes",
+	"cloud":             "Cloud compute (platform admin): multi-cloud providers, elastic machine pools, VM lifecycle and kill switch",
+	"runner":            "GitHub Actions self-hosted runners: routing profiles and job history",
 	"sandbox":           "Isolated sandboxes: create, run commands, read/write files, preview ports, snapshots",
 	"update":            "Panel and agent self-update (platform admin)",
 	"template":          "Service templates",
@@ -119,7 +121,7 @@ func allOrIDs(in *invocation) error {
 	return nil
 }
 
-var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs, sandboxSpecs)
+var specs = concat(coreSpecs, serviceSpecs, variableSpecs, dataSpecs, queueSpecs, storageSpecs, githubSpecs, gitSpecs, platformSpecs, transferSpecs, extensionSpecs, monitorSpecs, sandboxSpecs, cloudComputeSpecs)
 
 func concat(lists ...[]*spec) []*spec {
 	var out []*spec

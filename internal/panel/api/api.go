@@ -25,6 +25,8 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capacity"
+	"github.com/evumi/berth/internal/panel/ghrunner"
+	"github.com/evumi/berth/internal/panel/machines"
 	"github.com/evumi/berth/internal/panel/machinetokens"
 	"github.com/evumi/berth/internal/panel/mailer"
 	"github.com/evumi/berth/internal/panel/panelurl"
@@ -236,6 +238,12 @@ type Deps struct {
 	SSO *sso.Service
 	// Sandboxes manages ephemeral isolated sandbox containers (sandboxes.go). Nil: 503.
 	Sandboxes SandboxesManager
+	// Machines manages platform-level cloud providers, elastic machine pools and VM lifecycles.
+	Machines *machines.Manager
+	// Runners manages org-scoped GitHub Actions runner profiles, 3-tier job scheduling and VM callbacks.
+	Runners *ghrunner.Manager
+	// RunnerCache serves the optional HMAC-authenticated Actions Cache Proxy.
+	RunnerCache *ghrunner.CacheProxy
 }
 
 type server struct {
@@ -270,8 +278,10 @@ type server struct {
 	nodeSched sync.Mutex
 
 	// enrollLimiter throttles Evumi enrollment attempts per config token; enrollIPs caps per-IP bursts before token lookup.
-	enrollLimiter revealLimiter
-	enrollIPs     *auth.Limiter
+	enrollLimiter      revealLimiter
+	enrollIPs          *auth.Limiter
+	machineInternalIPs *auth.Limiter
+	runnerCacheIPs     *auth.Limiter
 	// stepUps bounds password/passkey re-authentications per user; flowStarts bounds new
 	// passkey and SSO sign-in flows per client (security.go).
 	stepUps revealLimiter
@@ -414,6 +424,8 @@ func newServer(d Deps) *server {
 	s.oauthStepUps = revealLimiter{limit: oauthStepUpLimit, window: oauthLimitWindow}
 	s.enrollLimiter = revealLimiter{limit: 10, window: time.Minute}
 	s.enrollIPs = auth.NewLimiter(30, time.Minute, d.Clock)
+	s.machineInternalIPs = auth.NewLimiter(60, time.Minute, d.Clock)
+	s.runnerCacheIPs = auth.NewLimiter(600, time.Minute, d.Clock)
 	s.stepUps = revealLimiter{limit: stepUpLimit, window: stepUpWindow}
 	s.totpAttempts = revealLimiter{limit: totpAttemptLimit, window: totpAttemptWindow}
 	s.flowStarts = revealLimiter{limit: 60, window: time.Minute}
@@ -470,6 +482,12 @@ func (s *server) routes() http.Handler {
 
 	s.mux = r
 	r.Post(apiPrefix+"/integrations/evumi/enroll", s.enrollAnalytics)      // authenticated by the config token, not a session
+	r.Post(apiPrefix+"/internal/bootstrap/exchange", s.exchangeMachineBootstrap)
+	r.Post(apiPrefix+"/internal/runner/claim", s.claimStandaloneRunnerJob)
+	r.Post(apiPrefix+"/internal/runner/complete", s.completeStandaloneRunnerJob)
+	r.Get(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
+	r.Post(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
+	r.Patch(apiPrefix+"/internal/runner/cache/*", s.serveRunnerCache)
 	r.Post(apiPrefix+"/deploy-hooks", s.triggerDeployHook)                 // public; authenticated by Authorization: Bearer bdh_...
 	r.Post(apiPrefix+"/deploy-hooks/{token}", s.triggerDeployHook)         // public; authenticated by bdh_... path token
 	r.Get(apiPrefix+"/public/status/{slug}", s.publicStatusPage)           // public; cached sanitized status page
@@ -661,6 +679,32 @@ func (s *server) routes() http.Handler {
 			})
 			r.With(s.requireAdmin).Get("/platform/sandboxes/settings", s.getSandboxPlatformSettings)
 			r.With(s.requireAdmin).Put("/platform/sandboxes/settings", s.putSandboxPlatformSettings)
+			r.Route("/platform/cloud-providers", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.listCloudProviders)
+				r.Post("/", s.createCloudProvider)
+				r.Patch("/{provider}", s.patchCloudProvider)
+				r.Delete("/{provider}", s.deleteCloudProvider)
+				r.Post("/{provider}/validate", s.validateCloudProvider)
+				r.Get("/{provider}/regions", s.listCloudProviderRegions)
+				r.Get("/{provider}/instance-types", s.listCloudProviderInstanceTypes)
+			})
+			r.Route("/platform/machine-pools", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.listMachinePools)
+				r.Post("/", s.createMachinePool)
+				r.Patch("/{pool}", s.patchMachinePool)
+				r.Delete("/{pool}", s.deleteMachinePool)
+			})
+			r.Route("/platform/machines", func(r chi.Router) {
+				r.Use(s.requireAdmin)
+				r.Get("/", s.listMachines)
+				r.Post("/", s.provisionMachine)
+				r.Get("/kill-switch", s.getCloudKillSwitch)
+				r.Put("/kill-switch", s.putCloudKillSwitch)
+				r.Post("/{machine}/drain", s.drainMachine)
+				r.Delete("/{machine}", s.deleteMachine)
+			})
 
 			r.Route("/orgs/{org}", func(r chi.Router) {
 				r.Use(m.RequireMember(func(r *http.Request) string { return chi.URLParam(r, "org") }), s.loadOrgAccess, s.requireProjectScope)
@@ -774,6 +818,13 @@ func (s *server) routes() http.Handler {
 				r.With(orgEng).Get("/log-drains/{drain}", s.getLogDrain)
 				r.With(owner).Put("/log-drains/{drain}", s.updateLogDrain)
 				r.With(owner).Delete("/log-drains/{drain}", s.deleteLogDrain)
+
+				r.With(orgWide).Get("/runner-profiles", s.listRunnerProfiles)
+				r.With(owner).Post("/runner-profiles", s.createRunnerProfile)
+				r.With(owner).Patch("/runner-profiles/{profile}", s.patchRunnerProfile)
+				r.With(owner).Delete("/runner-profiles/{profile}", s.deleteRunnerProfile)
+				r.With(orgWide).Get("/runner-jobs", s.listRunnerJobs)
+				r.With(nonViewer).Post("/runner-jobs/{job}/cancel", s.cancelRunnerJob)
 				r.With(owner).Post("/log-drains/{drain}/test", s.testLogDrain)
 				r.With(orgEng).Get("/otel-destinations", s.listOTelDestinations)
 				r.With(owner).Post("/otel-destinations", s.createOTelDestination)

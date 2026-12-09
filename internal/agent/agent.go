@@ -380,8 +380,9 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		cache:    newResultCache(cfg.ResultTTL),
 		cmdSem:   make(chan struct{}, cfg.MaxConcurrent),
 		logSem:   make(chan struct{}, cfg.MaxStreams),
-		jobSem:   make(chan struct{}, 32),
-		httpSem:  make(chan struct{}, 64),
+		jobSem:    make(chan struct{}, 32),
+		httpSem:   make(chan struct{}, 64),
+		runnerSem: make(chan struct{}, 8),
 		send:     a.send,
 		streams:  map[string]context.CancelFunc{},
 
@@ -510,6 +511,16 @@ func run(ctx context.Context, cfg Config, deps Deps, restart func()) error {
 		}
 		a.disp.sandboxes.Restore(ctx)
 		defer a.disp.sandboxes.Close()
+	}
+	if rrt, ok := rt.(EphemeralRunnerRuntime); ok {
+		a.disp.runnerRt = rrt
+		a.disp.runnerOpt = func() docker.RunnerRuntimeOpts {
+			return docker.RunnerRuntimeOpts{
+				SandboxEgressIsolation: a.sandboxEgressIsolation(),
+				AllowDedicatedCI:       cfg.AllowDedicatedCIRunner,
+				DedicatedCIRuntime:     cfg.DedicatedCIRuntime,
+			}
+		}
 	}
 
 	conns := &panelConns{conns: map[string]*grpc.ClientConn{}, dial: func(addr string) []grpc.DialOption {
@@ -1070,6 +1081,8 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		SandboxCheckpoint:       a.disp.sandboxes != nil && a.disp.sandboxes.CheckpointSupported(ctx),
 		CpuSignature:            docker.CPUSignature(),
 		SandboxDataPort:         a.disp.sandboxes.DataPort(),
+		EphemeralRunner:         a.disp.runnerRt != nil,
+		DedicatedCiRunner:       a.disp.runnerRt != nil && a.cfg.AllowDedicatedCIRunner,
 	}, nil
 }
 

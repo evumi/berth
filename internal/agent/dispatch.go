@@ -67,6 +67,8 @@ type dispatcher struct {
 
 	exec      *execManager    // interactive terminals; nil: refused
 	sandboxes *sandboxManager // isolated sandboxes; nil: refused
+	runnerRt  EphemeralRunnerRuntime
+	runnerOpt func() docker.RunnerRuntimeOpts
 
 	edge    EdgeApplier       // ingress edge proxy; nil: no edge on this node
 	relay   PanelRelayApplier // ingress panel relay; nil: unavailable
@@ -105,14 +107,21 @@ type dispatcher struct {
 
 	// One-off jobs (RunJob) and HTTP deliveries (InvokeHTTP) get their own slots: a job may run
 	// for hours and must not hold a command slot. nil: they share cmdSem (tests).
-	jobSem  chan struct{}
-	httpSem chan struct{}
-	jobs    jobTable
+	jobSem    chan struct{}
+	httpSem   chan struct{}
+	runnerSem chan struct{}
+	jobs      jobTable
 }
 
 // DatabaseImporter runs RunImport (*dbimport.Runner).
 type DatabaseImporter interface {
 	Run(ctx context.Context, req *agentpb.RunImport, open func(context.Context) (dbimport.Source, error), logf dbimport.LogFunc) (*agentpb.ImportResult, error)
+}
+
+// EphemeralRunnerRuntime executes one-shot GitHub Actions runner containers (*docker.Runtime).
+type EphemeralRunnerRuntime interface {
+	RunEphemeralRunner(ctx context.Context, req *agentpb.RunEphemeralRunner, opts docker.RunnerRuntimeOpts) (*agentpb.EphemeralRunnerResult, error)
+	StopEphemeralRunner(ctx context.Context, jobID, orgID string) error
 }
 
 type DatabaseBrowser interface {
@@ -246,6 +255,16 @@ func (d *dispatcher) handle(agentCtx, sessCtx context.Context, msg *agentpb.Pane
 			if d.jobSem != nil {
 				sem = d.jobSem
 			}
+		case *agentpb.PanelMessage_RunEphemeralRunner:
+			// Ephemeral CI jobs may run for up to an hour and must not starve deployment cmdSem slots.
+			if d.runnerSem != nil {
+				sem = d.runnerSem
+			} else {
+				sem = nil
+			}
+		case *agentpb.PanelMessage_StopEphemeralRunner:
+			// Cancelling a running CI job must never wait behind running jobs or deploy slots.
+			sem = nil
 		case *agentpb.PanelMessage_InvokeHttp, *agentpb.PanelMessage_InvokeWorkerHttp:
 			if d.httpSem != nil {
 				sem = d.httpSem
@@ -1315,6 +1334,31 @@ func (d *dispatcher) run(ctx context.Context, id string, msg *agentpb.PanelMessa
 			return fail(err, redact.New(vals))
 		}
 		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_SandboxCode{SandboxCode: r}}
+
+	case *agentpb.PanelMessage_RunEphemeralRunner:
+		req := c.RunEphemeralRunner
+		red := redact.New([]string{req.GetEncodedJitConfig(), req.GetCacheToken()})
+		if d.runnerRt == nil {
+			return &agentpb.CommandResult{Error: "ephemeral runners are not available on this node"}
+		}
+		var opts docker.RunnerRuntimeOpts
+		if d.runnerOpt != nil {
+			opts = d.runnerOpt()
+		}
+		r, err := d.runnerRt.RunEphemeralRunner(ctx, req, opts)
+		if err != nil {
+			return fail(err, red)
+		}
+		return &agentpb.CommandResult{Ok: true, Result: &agentpb.CommandResult_EphemeralRunner{EphemeralRunner: r}}
+
+	case *agentpb.PanelMessage_StopEphemeralRunner:
+		if d.runnerRt == nil {
+			return &agentpb.CommandResult{Error: "ephemeral runners are not available on this node"}
+		}
+		if err := d.runnerRt.StopEphemeralRunner(ctx, c.StopEphemeralRunner.GetJobId(), c.StopEphemeralRunner.GetOrgId()); err != nil {
+			return fail(err, nil)
+		}
+		return ok()
 
 	case *agentpb.PanelMessage_Mesh:
 		if d.meshNode != nil {

@@ -274,6 +274,7 @@ type Orchestrator struct {
 	hooks           Hooks
 	reg             ImageRegistry
 	remote          RemoteBuilder
+	machineScaler   MachineScaler
 	logCap          func(context.Context) int64
 	staticStore     StaticStore
 	staticTransfer  StaticTransfer

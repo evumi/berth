@@ -7608,3 +7608,76 @@ interpreters and one-off scripts, isolated from production services and deployme
   - *Platform primitives & SDKs (P2e):* managed background processes (`SandboxProcessOp`, max 16/sandbox, 1 MiB redacted ring buffer), debounced SSE file watch (`/files/watch`, `inotifywait` with POSIX polling fallback), and an offline-capable stateful Python Code Interpreter (`code-interpreter` template + `/tmp/.berth-kerneld.sock` Unix-socket kernel daemon, redacted rich outputs), with parity across JS/TS (`sdk/js-berth`), Python (`sdk/python`), Go (`sdk/go`), and CLI (`cli/catalog/specs_sandbox.go`).
   - *Immutable usage ledger (P2f):* append-only `sandbox_usage_slices` + `sandbox_usage_daily` tables (migrations `0110`–`0111`, SQLite & PostgreSQL), settled idempotently every 60 s and on transitions (`internal/panel/sandboxes/metering.go`) with `external_user_id` attribution, decoupled from 7-day sandbox pruning and queryable/exportable as CSV or NDJSON.
 
+
+## Unified cloud compute lifecycle & GitHub Actions runners
+
+Migration `0117_cloud_machines_and_gh_runners.sql` (SQLite and PostgreSQL twins) adds platform-level
+elastic cloud provisioning (`internal/panel/cloudprov`, `internal/panel/machines`) and cost-first
+self-hosted GitHub Actions runners (`internal/panel/ghrunner`, `internal/agent/docker/runner.go`).
+
+- **Pluggable cloud providers (`internal/panel/cloudprov`):** `Provider` abstracts VM creation,
+  lookup, tag-filtered listing, idempotent deletion, catalog discovery, and billing capabilities
+  (`BillingSecond` vs `BillingHour`, `SupportsSpot`, `SupportsLabels`, `SupportsUserData`).
+  Built-in pure-Go REST drivers ship for **GCP Compute Engine** (`cloudprov/gcp`, RS256 Service
+  Account OAuth2 JWT + Spot VM), **Vultr v2** (`cloudprov/vultr`, Snapshot/OS + hourly billing),
+  **AWS EC2** (`cloudprov/aws`, SigV4 + Spot), **Hetzner Cloud** (`cloudprov/hetzner`, ARM64 `cax*`
+  + hourly billing), and **Oracle Cloud OCI** (`cloudprov/oci`, RSA-SHA256 HTTP Request Signatures +
+  `.Flex` shapes including Always-Free Ampere ARM); additional clouds register via
+  `cloudprov.Registry` without changing core lifecycle logic. Provider credentials are sealed
+  platform-wide with `secrets.Box.SealSystemSecret` (`purpose = "cloud-provider"`); list/write APIs
+  return `last4` only. See [CLOUD-COMPUTE-SETUP.md](CLOUD-COMPUTE-SETUP.md) for provider config and
+  Golden Image scripts (`scripts/golden-image/`).
+- **Unified machine lifecycle & leases (`internal/panel/machines`):** All workloads (Berth builders,
+  stateless workers, GitHub runners, sandboxes) share one Intent-First state machine
+  (`intent → creating → booting → ready → draining → deleting → deleted`), durable `machine_leases`,
+  per-pool/per-provider instance and hourly-creation rate limits, a persistent Kill Switch
+  (`cloud_compute.kill_switch`), alert callbacks wired into `notify.Notifier.CloudAlert` (consecutive
+  provision failures, orphan VM cleanup, emergency kill switch), and a periodic `Reconciler` that
+  sweeps expired leases, stuck boots, past-`max_lifetime` VMs (draining busy Berth nodes first),
+  idle VMs (protecting elastic workers serving `AllLiveInstances`), untracked cloud orphans (matched
+  by `berth-panel` labels), and tops up enabled pools to `min_instances` when unpaused.
+  Idle reclamation respects `billing_unit`: per-second clouds (GCP, AWS, OCI) reclaim after
+  `idle_ttl_seconds`; per-hour clouds (Vultr, Hetzner) align teardown to 5 minutes before the next
+  billable hour boundary.
+- **Zero-secret cloud-init (`BootstrapBroker`):** Cloud-init `user_data` carries only the panel HTTPS
+  URL and a 3-minute single-use `bootstrap_token` (SHA-256 hashed in DB). On boot the VM redeems
+  `POST /api/v1/internal/bootstrap/exchange` once to obtain either a pre-bound `BERTH_JOIN_TOKEN`
+  (`berth_node` mode) or a per-VM `runner_token` + initial GitHub JIT config (`standalone_runner`
+  mode, which never installs `berth-agent` or joins the production Headscale mesh).
+- **Scheduler & node guards (`internal/panel/scheduler`, `internal/panel/deploy`):**
+  - `nodes` gains admin/enrollment-owned `runner`, `dedicated_ci`, `ephemeral`, `machine_id`, and
+    `cost_tier` (default `0` for free/static nodes; elastic pools default to `10`). Agents cannot
+    overwrite these columns.
+  - Stateful deployments (volumes, databases, DuckDB) pass `scheduler.WithNoEphemeral` so they never
+    land on `ephemeral` cloud nodes.
+  - `dedicated_ci` requires `worker=false` and `ingress=false` (enforced on `PATCH /nodes/{node}`,
+    `Enroll`, and `Scheduler.Schedulable`) so CI workloads with native Docker never share a host
+    with production services.
+  - `BuildNode` sorts `CostTier` ascending before free memory, and `deploy.Orchestrator` hooks
+    `machines.BuilderScaler` to auto-provision an elastic builder or stateless worker when no
+    online node exists. Builds on `ephemeral` nodes with a Panel Registry automatically attach
+    org/service/environment-scoped BuildKit remote registry cache (`Build.cache_ref`).
+- **Cost-first GitHub Actions runners (`internal/panel/ghrunner`):**
+  - `internal/panel/github/webhook.go` dispatches `workflow_job` events to `ghrunner.Manager`.
+    Public repositories and fork pull requests are rejected by default (Hard Rule 7; public repos
+    with `allow_public_repos=true` still fail-closed verify `IsWorkflowRunFromFork` unless
+    `allow_fork_prs=true`).
+  - **Tier 1a (`static_free`, `sandbox`):** standard jobs run on free static `runner` nodes via
+    `RunEphemeralRunner(mode="sandbox")`, strictly requiring gVisor (`runsc`) + `BERTH-SBX-FWD/IN`
+    isolation, UID `1000:1000`, `CapDrop: ALL`, `Privileged: false`, no `docker.sock`, no host binds
+    (Hard Rule 6), and JIT config passed via env only (never argv).
+  - **Tier 1b (`static_free`, `dedicated_ci`):** jobs requesting Docker/Compose run on free
+    `dedicated_ci` static hosts (`worker=false, ingress=false`, agent started with
+    `--allow-dedicated-ci-runner` and optional `--dedicated-ci-runtime`, fail-closed).
+  - **Tier 2 (`hourly_reuse` / `elastic_vm`):** overflow or VM-mode jobs run on isolated
+    `standalone_runner` cloud VMs with full native Docker/Compose/Testcontainers. Pools on hourly
+    clouds (Vultr, Hetzner) may enable `reuse_policy: "same_org_hourly"` to wipe `_work`/containers/volumes
+    and reuse a warm VM strictly for the **same organization's private non-fork repos** until 5
+    minutes before the next billable hour.
+  - **Actions Cache Proxy (`internal/panel/ghrunner/cacheproxy.go`):** HMAC-signed cache endpoint
+    (`/api/v1/internal/runner/cache/*`) partitioned by `(org_id, repo_id)` with read-only
+    enforcement for PR/public runner tokens, atomic `index.json` persistence across restarts,
+    7-day TTL, and 10 GiB LRU disk-cap reclamation.
+  - **CLI & MCP (`cli/catalog/specs_cloud_compute.go`):** `berth cloud` and `berth runner`
+    commands mirror every platform/org route with `bearerScopes` parity (`cloud provider-create`
+    and `provider-update` are marked `secretInputs` so credentials stay CLI-only).

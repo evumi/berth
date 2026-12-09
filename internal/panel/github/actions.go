@@ -222,3 +222,188 @@ func (a *App) FindWorkflowRun(ctx context.Context, installationID, repoID int64,
 	}
 	return nil, errors.New("github: workflow run search pagination limit reached")
 }
+
+// JITRunnerConfig holds the single-use encoded JIT configuration returned by GitHub.
+// EncodedJITConfig is a secret credential and must never be logged.
+type JITRunnerConfig struct {
+	Runner struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	} `json:"runner"`
+	EncodedJITConfig string `json:"encoded_jit_config"`
+}
+
+// WorkflowJobDetails is the live status of a single GitHub Actions job for reconciliation.
+type WorkflowJobDetails struct {
+	ID         int64    `json:"id"`
+	RunID      int64    `json:"run_id"`
+	Status     string   `json:"status"`
+	Conclusion string   `json:"conclusion"`
+	Labels     []string `json:"labels"`
+	HeadSHA    string   `json:"head_sha"`
+}
+
+// GenerateRepoJITConfig mints a single-use, job-scoped ephemeral runner JIT configuration for a repository.
+// Requires the GitHub App installation to hold repository administration:write permission.
+func (a *App) GenerateRepoJITConfig(ctx context.Context, installationID, repoID int64, name string, labels []string) (*JITRunnerConfig, error) {
+	if installationID <= 0 || repoID <= 0 || strings.TrimSpace(name) == "" {
+		return nil, errors.New("github: installation_id, repo_id and runner name are required")
+	}
+	repo, err := a.GetRepository(ctx, installationID, repoID)
+	if err != nil {
+		return nil, err
+	}
+	tok, err := a.InstallationToken(ctx, installationID, []int64{repoID}, map[string]string{"administration": "write"})
+	if err != nil {
+		return nil, err
+	}
+	if len(labels) == 0 {
+		labels = []string{"self-hosted", "berth"}
+	}
+	body := map[string]any{
+		"name":            name,
+		"runner_group_id": 1,
+		"labels":          labels,
+		"work_folder":     "_work",
+	}
+	var out JITRunnerConfig
+	if err := a.do(ctx, http.MethodPost, "/repos/"+repo.FullName+"/actions/runners/generate-jitconfig", "token "+tok, body, &out); err != nil {
+		return nil, err
+	}
+	if out.EncodedJITConfig == "" {
+		return nil, errors.New("github: empty encoded_jit_config response")
+	}
+	return &out, nil
+}
+
+// GenerateOrgJITConfig mints a single-use ephemeral runner JIT configuration at the GitHub organization level.
+// Requires organization_self_hosted_runners:write permission.
+func (a *App) GenerateOrgJITConfig(ctx context.Context, installationID int64, orgLogin, name string, runnerGroupID int64, labels []string) (*JITRunnerConfig, error) {
+	if installationID <= 0 || strings.TrimSpace(orgLogin) == "" || strings.TrimSpace(name) == "" {
+		return nil, errors.New("github: installation_id, org login and runner name are required")
+	}
+	tok, err := a.InstallationToken(ctx, installationID, nil, map[string]string{"organization_self_hosted_runners": "write"})
+	if err != nil {
+		return nil, err
+	}
+	if runnerGroupID <= 0 {
+		runnerGroupID = 1
+	}
+	if len(labels) == 0 {
+		labels = []string{"self-hosted", "berth"}
+	}
+	body := map[string]any{
+		"name":            name,
+		"runner_group_id": runnerGroupID,
+		"labels":          labels,
+		"work_folder":     "_work",
+	}
+	var out JITRunnerConfig
+	if err := a.do(ctx, http.MethodPost, "/orgs/"+url.PathEscape(orgLogin)+"/actions/runners/generate-jitconfig", "token "+tok, body, &out); err != nil {
+		return nil, err
+	}
+	if out.EncodedJITConfig == "" {
+		return nil, errors.New("github: empty encoded_jit_config response")
+	}
+	return &out, nil
+}
+
+// GetWorkflowJob fetches one GitHub Actions workflow job for reconciliation.
+func (a *App) GetWorkflowJob(ctx context.Context, installationID, repoID, jobID int64) (*WorkflowJobDetails, error) {
+	if jobID <= 0 {
+		return nil, errors.New("github: workflow job ID must be positive")
+	}
+	route, tok, err := a.actionsRoute(ctx, installationID, repoID)
+	if err != nil {
+		return nil, err
+	}
+	var out WorkflowJobDetails
+	if err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/jobs/%d", route, jobID), "token "+tok, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// WorkflowRunOrigin summarizes the event and fork status of a GitHub Actions workflow run.
+type WorkflowRunOrigin struct {
+	Event  string
+	IsFork bool
+	IsPR   bool
+}
+
+// WorkflowRunOrigin fetches a GitHub Actions workflow run and classifies whether it is a PR
+// and/or originated from a fork. Always fails closed (IsFork=true, IsPR=true) on ambiguous or
+// missing repository metadata (Hard Rule 7).
+func (a *App) WorkflowRunOrigin(ctx context.Context, installationID, repoID, runID int64) (WorkflowRunOrigin, error) {
+	closed := WorkflowRunOrigin{IsFork: true, IsPR: true}
+	if runID <= 0 {
+		return closed, errors.New("github: run_id must be positive")
+	}
+	route, tok, err := a.actionsRoute(ctx, installationID, repoID)
+	if err != nil {
+		return closed, err
+	}
+	var raw struct {
+		Event          string `json:"event"`
+		HeadRepository *struct {
+			ID int64 `json:"id"`
+		} `json:"head_repository"`
+		Repository *struct {
+			ID int64 `json:"id"`
+		} `json:"repository"`
+		PullRequests []struct {
+			Head struct {
+				Repo *struct {
+					ID int64 `json:"id"`
+				} `json:"repo"`
+			} `json:"head"`
+		} `json:"pull_requests"`
+	}
+	if err := a.do(ctx, http.MethodGet, fmt.Sprintf("%s/runs/%d", route, runID), "token "+tok, nil, &raw); err != nil {
+		return closed, err
+	}
+	origin := WorkflowRunOrigin{
+		Event: raw.Event,
+		IsPR:  raw.Event == "pull_request" || raw.Event == "pull_request_target" || len(raw.PullRequests) > 0,
+	}
+	// Fail closed when repository metadata is missing (e.g. deleted or inaccessible fork).
+	if raw.Repository == nil || raw.Repository.ID == 0 || raw.HeadRepository == nil || raw.HeadRepository.ID == 0 {
+		origin.IsFork = true
+		return origin, nil
+	}
+	// pull_request_target runs in base-repo context (head_repository == repository) even for forks;
+	// treat it as untrusted fork code by default.
+	if raw.Event == "pull_request_target" {
+		origin.IsFork = true
+		origin.IsPR = true
+		return origin, nil
+	}
+	if raw.HeadRepository.ID != raw.Repository.ID {
+		origin.IsFork = true
+		return origin, nil
+	}
+	if raw.Event == "pull_request" {
+		// GitHub leaves pull_requests empty for some cross-repo/fork PR runs; fail closed.
+		if len(raw.PullRequests) == 0 {
+			origin.IsFork = true
+			return origin, nil
+		}
+		for _, pr := range raw.PullRequests {
+			if pr.Head.Repo == nil || pr.Head.Repo.ID == 0 || pr.Head.Repo.ID != raw.Repository.ID {
+				origin.IsFork = true
+				return origin, nil
+			}
+		}
+	}
+	return origin, nil
+}
+
+// IsWorkflowRunFromFork checks whether a workflow run originated from a forked repository.
+// Used as a fail-closed Hard Rule 7 check before running workflows on self-hosted runners.
+func (a *App) IsWorkflowRunFromFork(ctx context.Context, installationID, repoID, runID int64) (bool, error) {
+	origin, err := a.WorkflowRunOrigin(ctx, installationID, repoID, runID)
+	if err != nil {
+		return true, err
+	}
+	return origin.IsFork, nil
+}

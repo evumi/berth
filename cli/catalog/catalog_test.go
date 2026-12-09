@@ -10,8 +10,8 @@ import (
 
 func TestCommandCount(t *testing.T) {
 	// The CLI's command table; update when commands are added.
-	if n := len(All()); n != 472 {
-		t.Fatalf("%d commands, want 472", n)
+	if n := len(All()); n != 495 {
+		t.Fatalf("%d commands, want 495", n)
 	}
 }
 
@@ -497,5 +497,53 @@ func TestServiceFileAndTemplateSpecs(t *testing.T) {
 	}
 	if ctBody["variable_environment"] != "preview" {
 		t.Fatalf("custom template body = %s", req.Body)
+	}
+}
+
+func TestCloudComputeAndRunnerSpecs(t *testing.T) {
+	// Cloud credential commands accept secret inputs and stay blocked from MCP.
+	for _, name := range []string{"cloud provider-create", "cloud provider-update"} {
+		c, ok := Lookup(name)
+		if !ok || !c.SecretInput || !c.HighRisk {
+			t.Errorf("%s: ok=%v secretInput=%v highRisk=%v", name, ok, c.SecretInput, c.HighRisk)
+		}
+	}
+	// Destructive POSTs are marked cleanly.
+	for _, name := range []string{"cloud machine-drain", "runner job-cancel"} {
+		c, ok := Lookup(name)
+		if !ok || !c.Destructive {
+			t.Errorf("%s: ok=%v destructive=%v", name, ok, c.Destructive)
+		}
+	}
+	// Read-only list commands.
+	for _, name := range []string{"cloud provider-list", "cloud pool-list", "cloud machine-list", "cloud kill-switch", "runner profile-list", "runner job-list"} {
+		c, ok := Lookup(name)
+		if !ok || !c.ReadOnly {
+			t.Errorf("%s: ok=%v readOnly=%v", name, ok, c.ReadOnly)
+		}
+	}
+	// Verify runner profile-create builds expected JSON.
+	c, _ := Lookup("runner profile-create")
+	req, err := c.Build(Args{
+		"org":            "org_1",
+		"name":           "docker-ci",
+		"match-labels":   "self-hosted,berth,docker",
+		"execution-mode": "auto",
+		"require-docker": true,
+	})
+	if err != nil {
+		t.Fatalf("runner profile-create build: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["name"] != "docker-ci" || body["require_docker"] != true {
+		t.Fatalf("unexpected runner profile body: %s", req.Body)
+	}
+	// Verify node update supports runner / dedicated-ci / cost-tier.
+	nu, _ := Lookup("node update")
+	if _, err := nu.Build(Args{"node": "nod_1", "runner": true, "dedicated-ci": true, "cost-tier": 0}); err != nil {
+		t.Fatalf("node update compute flags: %v", err)
 	}
 }

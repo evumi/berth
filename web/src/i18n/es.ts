@@ -2932,7 +2932,7 @@ export const es: Messages = {
   "rows": "filas",
   "notDatabase": "Este servicio no es una base de datos."
 },
-  platformSections: {"title": "Funciones de la plataforma", "domain": "Dominio de acceso", "preview": "HTTPS de vistas previas", "providers": "Proveedores DNS", "certificates": "Certificados", "github": "GitHub App", "git": "Servidores Git", "staticStorage": "Almacenamiento estático", "publicPorts": "Puertos públicos", "sandboxes": "Sandboxes", "maintenance": "Mantenimiento"},
+  platformSections: {"title": "Funciones de la plataforma", "domain": "Dominio de acceso", "preview": "HTTPS de vistas previas", "providers": "Proveedores DNS", "certificates": "Certificados", "github": "GitHub App", "git": "Servidores Git", "staticStorage": "Almacenamiento estático", "publicPorts": "Puertos públicos", "sandboxes": "Sandboxes", "cloudCompute": "Cómputo en la nube", "maintenance": "Mantenimiento"},
   publicPorts: {
     title: 'Puertos públicos (TCP / UDP)',
     subtitle: 'Expón puertos TCP o UDP sin procesar directamente en tus nodos o mediante el reenviador TCP L4. Se aplica únicamente al entorno de producción.',

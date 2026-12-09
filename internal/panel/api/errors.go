@@ -14,8 +14,10 @@ import (
 	"github.com/evumi/berth/internal/panel/auth"
 	"github.com/evumi/berth/internal/panel/capabilities"
 	"github.com/evumi/berth/internal/panel/certs"
+	"github.com/evumi/berth/internal/panel/cloudprov"
 	"github.com/evumi/berth/internal/panel/cron"
 	"github.com/evumi/berth/internal/panel/logdrains"
+	"github.com/evumi/berth/internal/panel/machines"
 	"github.com/evumi/berth/internal/panel/nodecleanup"
 	"github.com/evumi/berth/internal/panel/oauth"
 	"github.com/evumi/berth/internal/panel/objectstorage"
@@ -241,6 +243,18 @@ func mapError(err error) *Error {
 		return &Error{Status: http.StatusForbidden, Code: codeForbidden, Message: "missing or invalid CSRF token"}
 	case errors.As(err, &mbe):
 		return &Error{Status: http.StatusRequestEntityTooLarge, Code: codeTooLarge, Message: "request body too large"}
+	case errors.Is(err, machines.ErrKillSwitchActive):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "cloud provisioning is currently paused by the kill switch"}
+	case errors.Is(err, machines.ErrPoolAtCapacity):
+		return &Error{Status: http.StatusConflict, Code: codeQuota, Message: "machine pool reached its max_instances limit"}
+	case errors.Is(err, machines.ErrProviderAtCapacity):
+		return &Error{Status: http.StatusConflict, Code: codeQuota, Message: "cloud provider reached its instance or hourly creation limit"}
+	case errors.Is(err, machines.ErrNoEligiblePool):
+		return &Error{Status: http.StatusConflict, Code: codeConflict, Message: "no enabled machine pool with available capacity matched"}
+	case errors.Is(err, cloudprov.ErrInvalidCredentials):
+		return &Error{Status: http.StatusUnprocessableEntity, Code: codeInvalid, Message: "cloud provider credentials are invalid or lack required permissions", Field: "credentials"}
+	case errors.Is(err, cloudprov.ErrQuotaExceeded):
+		return &Error{Status: http.StatusTooManyRequests, Code: codeQuota, Message: "cloud provider API rate or quota limit exceeded"}
 	case errors.Is(err, core.ErrNotFound):
 		return &Error{Status: http.StatusNotFound, Code: codeNotFound, Message: "not found"}
 	case errors.Is(err, core.ErrServicePaused): // before ErrConflict, which it wraps
