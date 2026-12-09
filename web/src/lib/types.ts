@@ -361,6 +361,19 @@ export interface Volume {
   mount_path: string
   /** Database volumes: size threshold in GB, compared with usage, never enforced. */
   size_gb?: number
+  /** Id of the sibling service that owns this volume; this entry mounts the owner's volume `name`. */
+  from_service?: string
+}
+
+/** Volumes the service owns; shared entries belong to the owner, so deleting or backing up this service leaves them alone. */
+export function ownVolumes(svc: { volumes?: Volume[] }): Volume[] {
+  return (svc.volumes ?? []).filter((v) => !v.from_service)
+}
+
+/** Display name of the service that owns a shared volume entry; the id when it is not in the list. */
+export function sharedVolumeOwnerName(v: Volume, services: readonly { id: string; name: string }[]): string | undefined {
+  if (!v.from_service) return undefined
+  return services.find((s) => s.id === v.from_service)?.name ?? v.from_service
 }
 
 export interface Build {

@@ -462,6 +462,10 @@ type Volume struct {
 	// SizeGB is a database volume's size threshold (0: none). Docker local volumes cannot
 	// enforce a size, so it is compared with measured usage and never enforced.
 	SizeGB int `json:"size_gb,omitempty"`
+	// FromService, when set, makes this entry a mount of the volume Name of another service of
+	// the same project (its owner), in the same environment: both run on the owner's node and
+	// mount one engine volume, named for the owner (volume_share.go, ARCHITECTURE "Shared volumes").
+	FromService string `json:"from_service,omitempty"`
 }
 
 // DuckDB storage backends.

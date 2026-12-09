@@ -395,35 +395,6 @@ services:
 	}
 }
 
-func TestSharedNamedVolumeWarns(t *testing.T) {
-	doc := `
-services:
-  web:
-    image: a:1
-    volumes: [uploads:/uploads, solo:/solo]
-  worker:
-    image: a:1
-    volumes: [uploads:/uploads]
-  other:
-    image: a:1
-    volumes: ['/anon', 'xvol:/x']
-volumes:
-  uploads: {}
-  solo: {}
-  xvol: {}
-`
-	p := parse(t, doc, Options{})
-	var got []Warning
-	for _, w := range p.Warnings {
-		if w.Key == "volumes" && strings.Contains(w.Message, "not shared") {
-			got = append(got, w)
-		}
-	}
-	if len(got) != 1 || !strings.Contains(got[0].Message, "uploads") || !strings.Contains(got[0].Message, "web, worker") {
-		t.Fatalf("warnings = %+v", p.Warnings)
-	}
-}
-
 func TestParseUser(t *testing.T) {
 	for _, c := range []struct{ user, want string }{{"1000:1000", "1000:1000"}, {"node", "node"}, {"0", "0"}, {"", ""}} {
 		doc := "services:\n  app:\n    image: a:1\n"

@@ -79,6 +79,7 @@ type run struct {
 	leftovers []core.Instance
 	volPin    string          // node recorded as holding the volumes (store.VolumeNode)
 	volGen    int             // active Blue-Green volume generation (store.VolumeGeneration)
+	owner     *volumeOwner    // the service whose volumes this one mounts (shared_volumes.go)
 	stopped   map[string]bool // old instance ids already stopped
 	prepared  map[string]bool // nodes with network (and image) ready
 	routed    bool
@@ -387,6 +388,9 @@ func (r *run) execute(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := r.waitVolumeOwner(ctx); err != nil {
+		return err
 	}
 
 	if r.dep.Trigger == core.TriggerMigrate {
@@ -985,6 +989,9 @@ func (r *run) placeWithReplacement(ctx context.Context, n int, replacement bool)
 		if extPin != "" {
 			return nil, fmt.Errorf("external access keeps this database on node %s (its port and data are there), which cannot run it now: %w", extPin, err)
 		}
+		if pin != "" && r.svc.SharesVolumes() {
+			return nil, fmt.Errorf("volume %s is shared from another service and is on node %s, which cannot run this service now (a service runs on the node of the volume it mounts): %w", firstShared(r.svc), pin, err)
+		}
 		if pin != "" {
 			return nil, fmt.Errorf("the service's volumes are on node %s, which cannot run it now (volumes are node-local, so the service only runs there): %w", pin, err)
 		}
@@ -1026,10 +1033,36 @@ func (r *run) persistStarting(ctx context.Context, inst *core.Instance) error {
 // back to the serving instances, then to the newest instance of any deployment that got a
 // container and did not fail. A node that was removed (its volumes are gone with it) releases
 // the pin.
+//
+// A service that mounts another service's volume runs where that service's volumes are
+// (sharedVolumeNode); its own volumes, if it has any, must be on the same node.
 func (r *run) volumeNode(ctx context.Context) (string, error) {
 	if len(r.svc.Volumes) == 0 {
 		return "", nil
 	}
+	ownerID := r.svc.VolumeOwner()
+	if ownerID == "" {
+		return r.ownVolumeNode(ctx)
+	}
+	shared, err := r.sharedVolumeNode(ctx, ownerID)
+	if err != nil || !r.svc.HasOwnVolumes() {
+		return shared, err
+	}
+	own, err := r.ownVolumeNode(ctx)
+	if err != nil {
+		return "", err
+	}
+	if own != "" && shared != "" && own != shared {
+		return "", fmt.Errorf("the service's own volumes are on node %s, but volume %s, which it mounts from another service, is on node %s; volumes are node-local, so it cannot run next to both: move its own data or remove one of the volumes", own, firstShared(r.svc), shared)
+	}
+	if own == "" {
+		return shared, nil
+	}
+	return own, nil
+}
+
+// ownVolumeNode is volumeNode for the volumes named for this service itself.
+func (r *run) ownVolumeNode(ctx context.Context) (string, error) {
 	pin, err := r.os.VolumeNode(ctx, r.svc.ID, r.env.ID)
 	if err != nil {
 		return "", fmt.Errorf("could not load the node of the service's volumes: %w", err)
@@ -1335,7 +1368,17 @@ type instanceSpec struct {
 
 func (r *run) appSpec() instanceSpec {
 	var vols []*agentpb.VolumeMount
+	r.mu.Lock()
+	owner := r.owner
+	r.mu.Unlock()
 	for _, v := range r.svc.Volumes {
+		if v.FromService != "" && owner != nil {
+			// The owner's volume in this environment, named for the owner from server-side ids;
+			// from_service tells the agent this container may mount it.
+			name := DockerVolumeNameGen(r.dep.OrgID, owner.id, r.env.ID, v.Name, owner.gen)
+			vols = append(vols, &agentpb.VolumeMount{Name: name, MountPath: v.MountPath, FromService: owner.id})
+			continue
+		}
 		vols = append(vols, &agentpb.VolumeMount{Name: r.volumeName(v.Name), MountPath: v.MountPath})
 	}
 	spec := instanceSpec{image: r.image, command: r.svc.Command, entrypoint: r.svc.Entrypoint, configFiles: r.configFiles, aliases: []string{r.svc.Slug}, volumes: vols,
@@ -1376,6 +1419,13 @@ func (r *run) appSpec() instanceSpec {
 }
 
 func (r *run) startOne(ctx context.Context, node core.Node, env map[string]string) (*core.Instance, error) {
+	r.mu.Lock()
+	resolved := r.owner != nil
+	r.mu.Unlock()
+	if r.svc.SharesVolumes() && !resolved {
+		// appSpec would name a volume of this service instead of the owner's.
+		return nil, errors.New("the owner of the service's shared volume was not resolved; deploy again")
+	}
 	return r.startInstance(ctx, node, env, r.appSpec())
 }
 

@@ -493,6 +493,7 @@ func (s *Server) Connect(stream agentpb.AgentService_ConnectServer) error {
 			ContainerHealthcheck:  hello.GetContainerHealthcheck(),
 			ServiceConfig:         hello.GetServiceConfig(),
 			JobServiceConfig:      hello.GetJobServiceConfig(),
+			SharedVolumes:         hello.GetSharedVolumes(),
 			RuntimeHealthRecovery: hello.GetRuntimeHealthRecovery(), ContainerRecovery: hello.GetContainerRecovery(),
 			InstanceProxies: hello.GetInstanceProxies(), DuckDBWriterCheck: hello.GetDuckdbWriterCheck(),
 			DBForwarder: hello.GetDbForwarder(), DBForwarderExternalTLS: hello.GetDbForwarderExternalTls(),

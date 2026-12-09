@@ -392,6 +392,11 @@ func normalizeService(s *core.Service) error {
 		if !validMountPath(v.MountPath) {
 			return invalid("volumes", core.MountPathProblem)
 		}
+		// The owner is looked up in the project before saving (checkVolumeShares); its engine
+		// volume name is built from server-side ids only, never from this field's text.
+		if v.FromService != "" && !core.ValidVolumeOwnerID(v.FromService) {
+			return invalid("volumes", "from_service must be the id of another service of this project")
+		}
 		if names[v.Name] || mounts[v.MountPath] {
 			return invalid("volumes", "volume names and mount paths must be unique")
 		}

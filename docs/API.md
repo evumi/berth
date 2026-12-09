@@ -594,6 +594,21 @@ Service body rules:
   /usr` and anything under them; otherwise 422 `volumes` with `mount_path must be a clean
   absolute path outside system directories (/proc /sys /dev /etc /run /var/run /boot /bin /sbin
   /lib /lib64 /usr)`. Compose and template imports apply the same rule per service.
+- `volumes[].from_service` (a service id) makes the entry a mount of the volume `name` of
+  another service of the same project (its owner) at this service's `mount_path`: both mount
+  one volume and run on the owner's node (ARCHITECTURE "Shared volumes"). Checked on create and
+  PATCH against the project's services, the same rules as the compose import, each a 422
+  `volumes` that says what to change: the owner must be a service of this project (an id of
+  another project or organization is "not a service of this project", never found), not being
+  deleted, an image or Git service like the follower (no databases, Workers, static sites or
+  platform services), with an own volume of that `name` that holds no DuckDB database; a
+  service mounts the volumes of one owner only, does not mount its own, and cannot share its
+  own volumes while it mounts another's (no chains); owner and follower run one replica without
+  autoscaling; `size_gb` stays the owner's. A PATCH of an owner that removes or renames a
+  volume a follower mounts, or scales it, is refused naming the follower. Deleting an owner
+  while a service still mounts its volume is 409 (`web shares its volumes with worker; delete
+  them first, or remove the shared volume from them`); deleting a follower removes only its own
+  volumes. In a preview the pair uses the preview's own volume, never production's.
 - A service with `volumes` is always `stateful` (forced `true`, so `recreate` and `replicas` 1;
   a body with `replicas` above 1 gets 422 `replicas`) unless `volume_overlap` is on: two copies
   never share a volume by accident. (Migration 0015 applied this to existing services: those
@@ -888,7 +903,7 @@ its deployment regions and deploy.
 | Method | Path | |
 |---|---|---|
 | GET | `/orgs/{org}/services/{service}/node-migrations?environment=` | admin → `{environment_id, has_volumes, volume_node_id, image_arch, nodes: [{id, name, region, arch, current, eligible, reason}], migrations: [...], retention_hours}`. `environment` defaults to production. `eligible`: an online, in-service, uncordoned worker other than the volume node that can run the service's image. `image_arch` is the architecture of the environment's live image (the one a move starts on the destination; `""` unknown, e.g. a registry image) and `arch` the node's (`""`: an older agent); when both are known and differ the node is not eligible and its `reason` is `arch_mismatch` (`""` otherwise). `migrations` are this environment's, newest first (at most 20) |
-| POST | `/orgs/{org}/services/{service}/node-migrations` | admin: `{node_id, confirm: "exact service name", environment_id?}` → 202 the migration. Wrong name or no node → 422 (`field: confirm` / `node_id`); a service without volumes → 422. 409 with the reason in `message` when it cannot move now: no volumes on any node yet, already on that node, a move already running, the volume node unreachable or being taken offline, the destination not an available worker, without room for every replica of the service, or of another architecture than the service's image, a destination without a region for a service limited to regions, a replicated database, managed object storage, or an image built on the node without a registry. Audited `service.migrate` |
+| POST | `/orgs/{org}/services/{service}/node-migrations` | admin: `{node_id, confirm: "exact service name", environment_id?}` → 202 the migration. Wrong name or no node → 422 (`field: confirm` / `node_id`); a service without volumes → 422. 409 with the reason in `message` when it cannot move now: no volumes on any node yet, already on that node, a move already running, the volume node unreachable or being taken offline, the destination not an available worker, without room for every replica of the service, or of another architecture than the service's image, a destination without a region for a service limited to regions, a replicated database, managed object storage, a service that shares a volume with another service (owner or follower: they stay on one node), or an image built on the node without a registry. Audited `service.migrate` |
 
 A migration: `{id, service_id, environment_id, from_node_id, to_node_id, state, phase, reason,
 volumes, copied_bytes, dormant, created_by, created_at, finished_at, source_cleanup_at,
@@ -1064,6 +1079,13 @@ they are not validated since they are not applied). `id` is the resource in the 
 empty for creates in a dry run. Services are validated exactly like `POST .../services`
 (`deployment_regions` errors name the region), so the plan's conflicts are the errors the apply
 would hit.
+
+A shared volume (`volumes[].from_service`) names its owner by **slug** in an export (ids belong to one
+panel), also when the owner is not exported. An import writes owners first and resolves the slug to
+the owner's id in the target project (the imported owner, else an existing service with that
+slug), then checks the share like `POST .../services`; a follower whose owner is in neither is a
+`conflict` (`it mounts volume uploads of web, which is neither imported nor a service of the
+target project`).
 
 CLI: `berth export --org ORG [--projects A,B] [--services S] [--format yaml] [--include-values
 --passphrase-file FILE] --output FILE` and `berth import --org ORG --file FILE --dry-run
@@ -2472,7 +2494,7 @@ preview's own copy where none is live or under way (`previews_queued`). Redeploy
 |---|---|---|
 | POST | `/orgs/{org}/services/{service}/backups` | `owner`/`admin`/`eng`, database or volume-backed services: `{environment_id?}` (default production; body optional) → 201 `{id, service_id, environment_id, backup_type, status: running, trigger, object_key, encrypted?, key_version?, at}`; runs in the background. 422 without a target or a running instance, 409 while one runs |
 | GET | `/orgs/{org}/services/{service}/backups?limit=` | newest first: `{items: [{id, at, finished_at, backup_type, status: running\|succeeded\|failed\|expired, trigger: manual\|scheduled, object_key, size_bytes, encrypted, key_version?, error}]}` |
-| GET / PUT | `/orgs/{org}/services/{service}/backup-settings` | Volume backup settings (`consistency_mode: "online"\|"quiesce"`, `exclude_globs: [...]`) for ordinary services with named volumes; PUT requires `owner`/`admin`/`eng` |
+| GET / PUT | `/orgs/{org}/services/{service}/backup-settings` | Volume backup settings (`consistency_mode: "online"\|"quiesce"`, `exclude_globs: [...]`) for ordinary services with named volumes; PUT requires `owner`/`admin`/`eng`. A volume backup covers the service's own volumes (`volumes` lists them): a volume it mounts from another service (`from_service`) is backed up with that owner, and a service whose volumes are all shared has no volume backups (422). `quiesce` on an owner also stops the services that mount its volumes, and a restore of its volumes stops them and starts them again on the restored generation |
 | POST | `/orgs/{org}/services/{service}/backups/{backup}/restore` | owner: one-click restore of a succeeded database backup (into a new database `{name?, version?}`) or volume backup (`{mode: "in_place"\|"clone", confirm?, new_service_name?, target_node_id?}`) → 202 restore record (`rst_*`) |
 | GET | `/orgs/{org}/services/{service}/backups/{backup}/restores` | viewer: list restore history for a backup (`limit` 1–200, default 50); `GET .../restores/{restore}` shows one restore status |
 | POST / GET | `/orgs/{org}/services/{service}/backups/{backup}/download` | owner (scope `secrets:reveal`, `no-store`): `POST` `{format: "raw"\|"decrypted", volume?}` issues a single-use short-lived download token; `GET .../download/{token}` streams the raw or decrypted archive (audited without secrets) |
@@ -2850,10 +2872,16 @@ process environment (unset variables become empty and are reported).
 - `depends_on` only orders creation; Berth deploys services independently.
 - Named volumes only; bind mounts and host paths reject the service, and so does a volume mounted
   at or under a system directory (same rule as `mount_path` under Services: the message names
-  the directories). A named volume used by several services draws a warning: each service gets
-  its own volume, possibly on another node, so the data is not shared. Services with volumes are
-  stateful (recreate strategy, one replica); turn on `volume_overlap` afterwards for
-  zero-downtime deploys when the app tolerates two copies on the same volumes.
+  the directories). A named volume several services mount is **shared** (`volumes[].from_service`
+  under Services): services linked by shared volumes form a group, and its owner is the first
+  of them in creation order (a service another one `depends_on` comes first, then by name) that
+  mounts every volume the group shares; the others mount the owner's volumes and get the
+  `from_service` entries once the owner has an id. A `volumes` warning on the owner says so
+  (`volume uploads is shared: web owns it and worker mounts it; they run on web's node, one
+  replica each`). A group in which no service mounts all of its shared volumes is a 422.
+  Anonymous volumes stay per service. Templates get the same through their compose document.
+  Services with volumes are stateful (recreate strategy, one replica); turn on `volume_overlap`
+  afterwards for zero-downtime deploys when the app tolerates two copies on the same volumes.
 - `deploy.replicas` / `scale`, `deploy.resources.limits` (`cpus`, `memory`), `cpus`,
   `mem_limit`, `stop_grace_period` (without it, 30 s for a service with a volume, else 10 s).
 - `environment` names may contain dots and dashes (`discovery.type`); a dotted name cannot be

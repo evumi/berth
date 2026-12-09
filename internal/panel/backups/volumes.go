@@ -81,12 +81,13 @@ func IsBackupable(svc *core.Service) bool {
 	if databases.IsDatabase(svc) {
 		return true
 	}
-	return len(svc.Volumes) > 0 && svc.Platform == "" && svc.OwnerServiceID == ""
+	return svc.HasOwnVolumes() && svc.Platform == "" && svc.OwnerServiceID == ""
 }
 
-// IsVolumeBackupService reports whether svc is backed up via named-volume snapshots.
+// IsVolumeBackupService reports whether svc is backed up via named-volume snapshots. Only its own
+// volumes are: a volume it mounts from another service is that owner's to back up.
 func IsVolumeBackupService(svc *core.Service) bool {
-	return svc != nil && !databases.IsDatabase(svc) && len(svc.Volumes) > 0 && svc.Platform == "" && svc.OwnerServiceID == ""
+	return svc != nil && !databases.IsDatabase(svc) && svc.HasOwnVolumes() && svc.Platform == "" && svc.OwnerServiceID == ""
 }
 
 // GetServiceBackupSettings returns backup configuration, schedule, and volume state for svc.
@@ -109,7 +110,7 @@ func (m *Manager) GetServiceBackupSettings(ctx context.Context, orgID, serviceID
 		BackupType:      store.BackupTypeVolume,
 		ConsistencyMode: store.BackupConsistencyOnline,
 		ExcludeGlobs:    []string{},
-		Volumes:         append([]core.Volume(nil), svc.Volumes...),
+		Volumes:         svc.OwnVolumes(),
 		ScheduleHour:    -1,
 		AvailableNodes:  []BackupNodeOption{},
 	}
@@ -302,7 +303,7 @@ func (m *Manager) runVolumeBackup(ctx context.Context, os store.OrgStore, svc *c
 	entries := make([]*agentpb.VolumeBackupEntry, 0, len(svc.Volumes))
 	mountByName := make(map[string]string, len(svc.Volumes))
 	dockerVolByName := make(map[string]string, len(svc.Volumes))
-	for _, v := range svc.Volumes {
+	for _, v := range svc.OwnVolumes() { // a shared volume is backed up with its owner
 		mountByName[v.Name] = v.MountPath
 		dv := m.volumeNameGen(orgID, svc.ID, env.ID, v.Name, gen)
 		dockerVolByName[v.Name] = dv

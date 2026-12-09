@@ -72,6 +72,9 @@ func podmanOwnedVolumes(hc *container.HostConfig, req *agentpb.RunContainer, use
 		if n == "" || strings.ContainsAny(n, ":,/.") || !strings.HasPrefix(p, "/") || strings.ContainsAny(p, ":,") {
 			continue
 		}
+		if v.GetFromService() != "" {
+			continue // another service's volume: its owner, which created it, set its ownership
+		}
 		i := slices.IndexFunc(hc.Mounts, func(m mount.Mount) bool { return m.Type == mount.TypeVolume && m.Source == n && m.Target == p })
 		if i < 0 {
 			continue
@@ -88,6 +91,9 @@ func (r *Runtime) newVolumes(ctx context.Context, req *agentpb.RunContainer) map
 	}
 	var out map[string]bool
 	for _, v := range req.GetVolumes() {
+		if v.GetFromService() != "" {
+			continue // another service's volume: never given to this container's user
+		}
 		if _, err := r.cli.VolumeInspect(ctx, v.GetName(), client.VolumeInspectOptions{}); cerrdefs.IsNotFound(err) {
 			if out == nil {
 				out = map[string]bool{}

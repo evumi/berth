@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +46,21 @@ func (o *Orchestrator) DeleteService(ctx context.Context, orgID, serviceID strin
 	svc, err := os.Service(ctx, serviceID)
 	if err != nil {
 		return nil, err
+	}
+	// Its volumes would be removed under the services that mount them (Shared volumes). A
+	// follower's delete removes only its own volumes: the agent removes the volumes named for it.
+	if !svc.Deleting {
+		followers, err := volumeFollowersOf(ctx, os, svc)
+		if err != nil {
+			return nil, err
+		}
+		if len(followers) > 0 {
+			names := make([]string, len(followers))
+			for i, f := range followers {
+				names[i] = f.Name
+			}
+			return nil, fmt.Errorf("%s shares its volumes with %s; delete them first, or remove the shared volume from them: %w", svc.Name, strings.Join(names, ", "), core.ErrConflict)
+		}
 	}
 	if err := os.MarkServiceDeleting(ctx, svc.ID); err != nil {
 		return nil, fmt.Errorf("mark the service deleted: %w", err)

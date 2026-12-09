@@ -1253,6 +1253,7 @@ export const ja: Messages = {
   deleteImpact: {
     containers: 'すべての環境（本番・プレビュー）のコンテナを停止・削除します。進行中のデプロイやビルドはキャンセルされます。',
     volumes: (names: readonly string[]) => `すべての環境・すべてのマシン上のボリューム（${names.join('、')}）とそのデータを削除します。この操作は取り消せません。`,
+    volumesShared: (items: readonly string[]) => `共有ボリュームは所有側に残ります：${items.join('、')}。`,
     backupsKept: 'S3に保存済みのバックアップはバケットに残りますが、新しいバックアップは作成されなくなります。',
     externalPort: (port: number) => `公開ポート${port}を閉じます。`,
     linked: (names: readonly string[], keys: readonly string[]) =>

@@ -1253,6 +1253,7 @@ export const en: Messages = {
   deleteImpact: {
     containers: 'Stops and removes its containers in every environment (production and previews); deployments and builds in progress are cancelled.',
     volumes: (names: readonly string[]) => `Deletes the volumes ${names.join(', ')} with their data, in every environment and on every machine. This cannot be undone.`,
+    volumesShared: (items: readonly string[]) => `Shared volumes stay with their owner: ${items.join(', ')}.`,
     backupsKept: 'Backups already in S3 stay in your bucket; no new backups are taken.',
     externalPort: (port: number) => `Closes the public port ${port}.`,
     linked: (names: readonly string[], keys: readonly string[]) =>

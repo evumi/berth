@@ -126,7 +126,7 @@ func serviceVolumeNames(orgID string, svc *core.Service, envID string) []string 
 
 func serviceVolumeNamesGen(orgID string, svc *core.Service, envID string, gen int) []string {
 	names := make([]string, 0, len(svc.Volumes))
-	for _, v := range svc.Volumes {
+	for _, v := range svc.OwnVolumes() { // a shared volume is its owner's
 		names = append(names, DockerVolumeNameGen(orgID, svc.ID, envID, v.Name, gen))
 	}
 	return names

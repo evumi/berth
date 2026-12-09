@@ -180,6 +180,49 @@ func validateVolume(v *agentpb.VolumeMount) error {
 	return nil
 }
 
+// volumeIDRE is one id of serviceVolumeRE's form (a service or environment id may have a second
+// part). Ids never contain '-', so berth-<org>-<service>-<env>- is an exact prefix.
+var volumeIDRE = regexp.MustCompile(`^[a-z]+_[a-z0-9]{1,64}(_[a-z0-9]{1,64})?$`)
+
+// checkVolumeOwners refuses a Berth service volume (the panel's berth-<org>-<service>-<env>-<name>
+// form) that is not the container's own service's in the container's org and environment (its
+// berth.org, berth.service and berth.env labels), unless the mount names that volume's service
+// in from_service: the panel shares a volume of one service with another service of the same
+// project environment only when it says so for that pair (ARCHITECTURE "Shared volumes"). Even
+// then the org and the environment are the container's, so a preview never mounts production's
+// volume. A container without a service label and without from_service is not an instance of a
+// service and is not checked here.
+func checkVolumeOwners(req *agentpb.RunContainer) error {
+	l := req.GetLabels()
+	org, svc, env := strings.ToLower(l[LabelOrg]), strings.ToLower(l[LabelService]), strings.ToLower(l["berth.env"])
+	for _, v := range req.GetVolumes() {
+		from := strings.ToLower(v.GetFromService())
+		if svc == "" && from == "" {
+			continue
+		}
+		if !serviceVolumeRE.MatchString(v.GetName()) {
+			if from != "" {
+				return invalid("volume %q: a volume shared from another service must be that service's Berth volume", v.GetName())
+			}
+			continue
+		}
+		owner := svc
+		if from != "" {
+			if !volumeIDRE.MatchString(from) {
+				return invalid("volume %q: from_service must be a service id", v.GetName())
+			}
+			owner = from
+		}
+		if !volumeIDRE.MatchString(org) || !volumeIDRE.MatchString(owner) || !volumeIDRE.MatchString(env) {
+			return invalid("volume %q: the container's org, service and environment labels are needed to mount it", v.GetName())
+		}
+		if !strings.HasPrefix(v.GetName(), "berth-"+org+"-"+owner+"-"+env+"-") {
+			return invalid("volume %q belongs to another service, organization or environment: a container mounts its own service's volumes and the ones the panel shares with it (from_service)", v.GetName())
+		}
+	}
+	return nil
+}
+
 func validateRun(req *agentpb.RunContainer) error {
 	if req.GetInstanceId() == "" {
 		return invalid("instance_id is required")
@@ -226,6 +269,9 @@ func validateRun(req *agentpb.RunContainer) error {
 			return invalid("duplicate mount path %q", v.GetMountPath())
 		}
 		seen[v.GetMountPath()] = true
+	}
+	if err := checkVolumeOwners(req); err != nil {
+		return err
 	}
 	if len(req.GetExternalPorts()) > 0 {
 		if req.GetNetwork() == "" {

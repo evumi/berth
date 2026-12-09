@@ -67,6 +67,9 @@ func (im *Importer) Check(ctx context.Context, os store.OrgStore, projectID stri
 		}
 	}
 	if len(probs) == 0 {
+		probs = checkShares(plan, projectID)
+	}
+	if len(probs) == 0 {
 		for _, p := range plan.Services {
 			if len(p.PublicPorts) == 0 {
 				continue
@@ -166,6 +169,29 @@ func (im *Importer) Apply(ctx context.Context, st store.Store, orgID, projectID,
 			}
 			p.Service.ID = svc.ID
 			out = append(out, svc)
+		}
+		// Every service has an id now: point the shared volumes at their owners.
+		ids := map[string]string{}
+		for _, p := range plan.Services {
+			ids[p.ComposeName] = p.Service.ID
+		}
+		for i, p := range plan.Services {
+			if len(p.sharedFrom) == 0 {
+				continue
+			}
+			shared, err := withShares(p, ids)
+			if err != nil {
+				return err
+			}
+			svc := out[i]
+			svc.Volumes = shared.Volumes
+			if err := core.CheckVolumeShares(&svc, out); err != nil {
+				return &Error{[]Problem{{Service: p.ComposeName, Message: err.Error()}}}
+			}
+			if err := os.UpdateService(ctx, &svc); err != nil {
+				return fmt.Errorf("service %s: %w", svc.Name, err)
+			}
+			out[i], p.Service.Volumes = svc, svc.Volumes
 		}
 		return nil
 	})

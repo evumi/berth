@@ -1122,8 +1122,12 @@ type Hello struct {
 	// Applies RunContainer.user, entrypoint and config_files to RunJob containers too (service_config
 	// alone covers instances). An older agent would run the job without them, so the panel refuses.
 	JobServiceConfig bool `protobuf:"varint,467,opt,name=job_service_config,json=jobServiceConfig,proto3" json:"job_service_config,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Mounts a volume another service shares (VolumeMount.from_service) and refuses a Berth service
+	// volume that is neither the container's own service's nor named by from_service. An older
+	// agent would mount it unchecked, so the panel refuses to start a follower on it.
+	SharedVolumes bool `protobuf:"varint,468,opt,name=shared_volumes,json=sharedVolumes,proto3" json:"shared_volumes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1754,6 +1758,13 @@ func (x *Hello) GetServiceConfig() bool {
 func (x *Hello) GetJobServiceConfig() bool {
 	if x != nil {
 		return x.JobServiceConfig
+	}
+	return false
+}
+
+func (x *Hello) GetSharedVolumes() bool {
+	if x != nil {
+		return x.SharedVolumes
 	}
 	return false
 }
@@ -11067,9 +11078,15 @@ func (x *SetExternalAllowlist) GetExternalPorts() []*ExternalPort {
 }
 
 type VolumeMount struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	MountPath     string                 `protobuf:"bytes,2,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Name      string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	MountPath string                 `protobuf:"bytes,2,opt,name=mount_path,json=mountPath,proto3" json:"mount_path,omitempty"`
+	// The service whose volume this is when it is not the container's own: a volume another
+	// service of the same project environment shares with it (ARCHITECTURE "Shared volumes"). The
+	// agent mounts a Berth service volume only when its name is the container's own service's or
+	// this service's, in the container's org and environment (berth.org, berth.service, berth.env
+	// labels). Agents without Hello.shared_volumes are never sent it.
+	FromService   string `protobuf:"bytes,3,opt,name=from_service,json=fromService,proto3" json:"from_service,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -11114,6 +11131,13 @@ func (x *VolumeMount) GetName() string {
 func (x *VolumeMount) GetMountPath() string {
 	if x != nil {
 		return x.MountPath
+	}
+	return ""
+}
+
+func (x *VolumeMount) GetFromService() string {
+	if x != nil {
+		return x.FromService
 	}
 	return ""
 }
@@ -23513,7 +23537,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatch\x12S\n" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutputB\x05\n" +
-	"\x03msg\"\xc2\x1b\n" +
+	"\x03msg\"\xea\x1b\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -23613,7 +23637,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\rcpu_signature\x18\xd0\x03 \x01(\tR\fcpuSignature\x12+\n" +
 	"\x11sandbox_data_port\x18\xd1\x03 \x01(\x05R\x0fsandboxDataPort\x12&\n" +
 	"\x0eservice_config\x18\xd2\x03 \x01(\bR\rserviceConfig\x12-\n" +
-	"\x12job_service_config\x18\xd3\x03 \x01(\bR\x10jobServiceConfig\"s\n" +
+	"\x12job_service_config\x18\xd3\x03 \x01(\bR\x10jobServiceConfig\x12&\n" +
+	"\x0eshared_volumes\x18\xd4\x03 \x01(\bR\rsharedVolumes\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -24486,11 +24511,12 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
 	"instanceId\x12!\n" +
 	"\fcontainer_id\x18\x02 \x01(\tR\vcontainerId\x12C\n" +
-	"\x0eexternal_ports\x18\x03 \x03(\v2\x1c.berth.agent.v1.ExternalPortR\rexternalPorts\"@\n" +
+	"\x0eexternal_ports\x18\x03 \x03(\v2\x1c.berth.agent.v1.ExternalPortR\rexternalPorts\"c\n" +
 	"\vVolumeMount\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
 	"\n" +
-	"mount_path\x18\x02 \x01(\tR\tmountPath\"^\n" +
+	"mount_path\x18\x02 \x01(\tR\tmountPath\x12!\n" +
+	"\ffrom_service\x18\x03 \x01(\tR\vfromService\"^\n" +
 	"\fRegistryAuth\x12\x16\n" +
 	"\x06server\x18\x01 \x01(\tR\x06server\x12\x1a\n" +
 	"\busername\x18\x02 \x01(\tR\busername\x12\x1a\n" +

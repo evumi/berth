@@ -1236,6 +1236,7 @@ export const zh = {
   deleteImpact: {
     containers: '停掉并删除它在所有环境（生产和预览）里的容器，正在进行的部署和构建会被取消。',
     volumes: (names: readonly string[]) => `删除数据卷 ${names.join('、')}（所有环境、所有机器上的数据），删掉就找不回来。`,
+    volumesShared: (items: readonly string[]) => `共享的数据卷留在所属服务：${items.join('、')}。`,
     backupsKept: '已经存到 S3 的备份会保留在你的存储桶里，之后不再自动备份。',
     externalPort: (port: number) => `关闭对外端口 ${port}。`,
     linked: (names: readonly string[], keys: readonly string[]) =>

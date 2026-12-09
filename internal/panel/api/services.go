@@ -397,6 +397,11 @@ func (s *server) createService(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, r, err)
 		return
 	}
+	if err := checkVolumeShares(ctx, os, &svc); err != nil {
+		unlock()
+		s.writeError(w, r, err)
+		return
+	}
 	err = os.CreateService(ctx, &svc)
 	unlock()
 	if err != nil {
@@ -712,6 +717,11 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 		err = s.checkQuota(ctx, os, &next, false)
 	}
 	if err == nil {
+		// Under the per-org lock, so an owner and a follower edited at once are judged one
+		// after the other.
+		err = checkVolumeShares(ctx, os, &next)
+	}
+	if err == nil {
 		err = os.UpdateService(ctx, &next)
 	}
 	unlock()
@@ -950,6 +960,10 @@ func (s *server) deleteService(w http.ResponseWriter, r *http.Request) {
 	// A resource created with its service goes when that service is deleted, never on its own.
 	if svc.OwnerServiceID != "" {
 		s.writeError(w, r, fmt.Errorf("%s was created with another service and is deleted with it: %w", svc.Name, core.ErrConflict))
+		return
+	}
+	if err := volumeOwnerConflict(ctx, os, svc); err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	// A template bound this service to an existing database and created a dedicated database

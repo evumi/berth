@@ -148,6 +148,14 @@ func exportProject(ctx context.Context, os store.OrgStore, p *core.Project, only
 		out.Services = append(out.Services, es)
 		slugByID[svc.ID] = svc.Slug
 	}
+	// A shared volume names its owner by slug, also when the owner itself is not exported.
+	slugOf := map[string]string{}
+	for i := range svcs {
+		slugOf[svcs[i].ID] = svcs[i].Slug
+	}
+	for i := range out.Services {
+		out.Services[i].Volumes = VolumesBySlug(out.Services[i].Volumes, slugOf)
+	}
 	envs, err := os.Environments(ctx, p.ID)
 	if err != nil {
 		return nil, nil, err

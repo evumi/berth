@@ -36,6 +36,22 @@ describe('serviceDeleteImpact', () => {
   })
 })
 
+describe('shared volumes', () => {
+  const follower = { source: { type: 'image', image: 'a:1' }, volumes: [{ name: 'system', mount_path: '/s', from_service: 'svc_web' }, { name: 'own', mount_path: '/o' }] } as unknown as Service
+  it('deletes only own volumes and notes the shared one stays with its owner', () => {
+    const lines = serviceDeleteImpact(en, follower, { siblings: [{ id: 'svc_web', name: 'web' }] })
+    const danger = lines.find((l) => l.tone === 'danger')
+    expect(danger?.text).toContain('own')
+    expect(danger?.text).not.toContain('system')
+    expect(lines.map((l) => l.text).join('\n')).toContain('system (web)')
+  })
+  it('a pure follower deletes no volume', () => {
+    const pure = { ...follower, volumes: [follower.volumes![0]] } as Service
+    expect(serviceDeleteImpact(en, pure, {}).some((l) => l.tone === 'danger')).toBe(false)
+    expect(projectDeleteImpact(en, [{ name: 'worker', volumes: pure.volumes }], 0).some((l) => l.tone === 'danger')).toBe(false)
+  })
+})
+
 describe('projectDeleteImpact', () => {
   it('counts services and previews and names the services with data', () => {
     const lines = projectDeleteImpact(en, [{ name: 'web', volumes: [] }, { name: 'pg', volumes: [{ name: 'data', mount_path: '/d' }] }] as unknown as Service[], 2)

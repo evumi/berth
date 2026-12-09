@@ -261,7 +261,8 @@ Variables belong to (project, environment) and optionally a single service.
   environment and project. The separate, authorized shared-preview D2/KV gateways are unchanged.
 - Docker volume per (org, service, environment, volume label):
   `berth-<orgid>-<serviceid>-<envid>-<name>`, built from server-side ids only, so no two
-  services, environments or orgs ever share a volume.
+  environments or orgs ever share a volume, and two services only through an explicit share of
+  the same project environment, still named for the owner ("Shared volumes", §3).
 
 ### Project capability scopes
 
@@ -713,6 +714,60 @@ never mounted twice. Without it, a service with volumes is always stateful
 made existing services with volumes stateful, or `volume_overlap` when they already ran
 several replicas on them. On a service without volumes the flag is ignored and does not touch
 `stateful`.
+
+**Shared volumes** (`core.Volume.FromService`, `core.CheckVolumeShares`,
+`deploy/shared_volumes.go`). A service may mount a volume of another service of its project: the
+entry `{name, mount_path, from_service: <owner id>}` mounts the owner's volume `name` at the
+follower's `mount_path` (Mastodon's web and sidekiq sharing uploaded media, a worker sharing a
+web app's uploads, an init service writing a config another service reads). The model is a star:
+one owner, any number of followers; a follower mounts the volumes of one owner, never its own,
+and a service that mounts another's volume cannot have its own volumes shared (no chains). Both
+sides are image or Git services (no databases, Workers, static sites or platform services) and
+run one replica without autoscaling; a DuckDB volume is never shared. The service API and the
+compose importer apply the same rules through the org-scoped store, so an owner id of another
+organization or project is "not a service of this project".
+
+- *Naming and isolation.* A follower mounts `berth-<org>-<owner>-<env>-<name>` (with the owner's
+  Blue-Green volume generation) of the deployment's own environment, built from server-side ids
+  only: a preview pair uses the preview's volume, never production's (rule 7), and no engine
+  volume name or host path comes from the user. `VolumeMount.from_service` (field 3) names the
+  owner; the
+  agent mounts a Berth service volume only when it is the container's own service's (its
+  `berth.org`, `berth.service`, `berth.env` labels) or `from_service`'s, in the container's org
+  and environment (`docker.checkVolumeOwners`), and leaves a shared volume's ownership to its
+  owner (no Podman `U`, no new-volume chown). Agents advertise `Hello.shared_volumes` (468);
+  the registry refuses a follower's start on an older agent, which would mount it unchecked
+  ("shared volume refused: upgrade this node agent ..."). Jobs mount no volumes.
+- *Placement.* The follower runs on the owner's volume node (`run.volumeNode` via
+  `sharedVolumeNode`: the owner's pin, else the node of its newest instance with a container).
+  Before placing, `waitVolumeOwner` waits like a linked database: while an owner deployment in
+  the environment is queued or running (with the worker slot parked; at most the pull plus run
+  timeout of running time and the build timeout overall), and it re-checks the share against the
+  owner as stored now. A failed owner deployment, or none within 30 polls (services deployed
+  together queue a moment apart), fails the follower with what to do ("deploy web first"). A
+  volume node that cannot run the follower fails it ("... is on node N, which cannot run this
+  service now"); it never starts elsewhere, which would create an empty volume. A follower's own
+  volumes must be on the same node. The follower records its own pin like any service with
+  volumes, so drain, failover and region plans treat it as node-local. The owner's first
+  placement does not reserve room for its followers.
+- *Copies.* Each side keeps the per-service rules (stateful: never two copies of one service on
+  its volumes). Owner and followers mount the volume at the same time by design, so the apps
+  must tolerate that, as they do under Compose.
+- *Deletion.* Deleting an owner while a service mounts its volume is refused (409, API and
+  `Orchestrator.DeleteService`): its volumes would be removed under running followers, whose next
+  start would then be on an empty volume, and dropping their mounts silently would change other
+  services' configuration. Delete the followers, or remove the shared entry from them, first. A
+  follower's delete queues `RemoveVolumes` for its own id only (the agent removes names with its
+  `berth-<org>-<follower>-` prefix), so the owner's volume stays. A project delete removes them
+  all together.
+- *Moves and backups.* A service migration and taking a node offline refuse an owner and its
+  followers (`shareBlocker` in `offlineBlocker`): a move copies one service's volumes and stops
+  only its writers. Volume backups cover a service's own volumes; the owner's include the shared
+  one. A quiesced backup of the owner also holds and stops its followers (`holdFollowers`), and a
+  restore (`SwapVolumeGeneration`) stops them first and starts them again once the generation and
+  node are settled, so they mount the restored generation. An export names the owner by slug.
+- *Compose and templates.* A named volume several services mount is shared from the first
+  service of its group in creation order that mounts every volume the group shares (API.md).
 
 Rollback = new deployment of a previous image (no rebuild).
 

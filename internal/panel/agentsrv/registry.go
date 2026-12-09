@@ -46,6 +46,10 @@ var ErrHealthcheckUnsupported = errors.New("health command refused: the agent on
 // ErrWriterCheckUnsupported: the node's agent predates RunContainer.required_writer.
 var ErrWriterCheckUnsupported = errors.New("DuckDB writer refused: upgrade this node agent to verify the image's writer label")
 
+// ErrSharedVolumesUnsupported: the node's agent predates VolumeMount.from_service. It would mount
+// the shared volume without checking that the panel shared it with this service.
+var ErrSharedVolumesUnsupported = errors.New("shared volume refused: upgrade this node agent to mount a volume another service shares")
+
 // ErrStaticEdgeUnsupported: the node's agent predates zero-container static site serving.
 var ErrStaticEdgeUnsupported = errors.New("static site staging refused: upgrade this ingress node agent to support static sites")
 
@@ -487,6 +491,9 @@ type Capabilities struct {
 	ServiceConfig bool
 	// JobServiceConfig: applies user, entrypoint and config_files to RunJob containers.
 	JobServiceConfig bool
+	// SharedVolumes: understands VolumeMount.from_service and checks a container's volumes
+	// against its service (Hello.shared_volumes).
+	SharedVolumes bool
 	// ContainerHealthcheck: understands RunContainer.healthcheck_command (probe "container").
 	ContainerHealthcheck bool
 	// ExtraPorts: understands RunContainer.extra_ports.
@@ -812,6 +819,10 @@ func (r *Registry) Send(ctx context.Context, nodeID string, cmd *agentpb.PanelMe
 		// An older agent ignores required_writer and would start an unverified writer.
 		if cmd.GetRun().GetRequiredWriter() != "" && !c.caps.DuckDBWriterCheck {
 			return nil, ErrWriterCheckUnsupported
+		}
+		// An older agent would mount another service's volume without the owner check.
+		if !c.caps.SharedVolumes && slices.ContainsFunc(cmd.GetRun().GetVolumes(), func(v *agentpb.VolumeMount) bool { return v.GetFromService() != "" }) {
+			return nil, ErrSharedVolumesUnsupported
 		}
 		if cmd.GetEdgeLogs() != nil && (!c.caps.EdgeLogs || !c.caps.EdgeLogHistory) {
 			return nil, ErrEdgeLogsUnsupported

@@ -412,6 +412,9 @@ func (o *Orchestrator) offlineBlocker(ctx context.Context, j *offlineJob) (strin
 	if j.svc.Platform == core.PlatformStorage {
 		return "managed object storage requires its replication migration workflow; move it explicitly", nil
 	}
+	if reason, err := o.shareBlocker(ctx, j.org, j.svc); err != nil || reason != "" {
+		return reason, err
+	}
 	if databases.Replicated(j.svc) {
 		members, err := o.store.Org(j.org).DBMembers(ctx, j.svc.ID, j.env)
 		if err != nil {
@@ -904,7 +907,7 @@ func (o *Orchestrator) moveStateful(ctx context.Context, nodeID string, j *offli
 		return
 	}
 	names := make([]string, 0, len(j.svc.Volumes))
-	for _, v := range j.svc.Volumes {
+	for _, v := range j.svc.OwnVolumes() { // a shared volume is its owner's (and blocks the move)
 		names = append(names, DockerVolumeNameGen(j.org, j.svc.ID, j.env, v.Name, gen))
 	}
 	step := func(phase string) bool {

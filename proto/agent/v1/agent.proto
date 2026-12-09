@@ -317,6 +317,10 @@ message Hello {
   // Applies RunContainer.user, entrypoint and config_files to RunJob containers too (service_config
   // alone covers instances). An older agent would run the job without them, so the panel refuses.
   bool job_service_config = 467;
+  // Mounts a volume another service shares (VolumeMount.from_service) and refuses a Berth service
+  // volume that is neither the container's own service's nor named by from_service. An older
+  // agent would mount it unchecked, so the panel refuses to start a follower on it.
+  bool shared_volumes = 468;
 }
 
 message RunningJob {
@@ -1497,7 +1501,16 @@ message SetExternalAllowlist {
   repeated ExternalPort external_ports = 3;
 }
 
-message VolumeMount { string name = 1; string mount_path = 2; }
+message VolumeMount {
+  string name = 1;
+  string mount_path = 2;
+  // The service whose volume this is when it is not the container's own: a volume another
+  // service of the same project environment shares with it (ARCHITECTURE "Shared volumes"). The
+  // agent mounts a Berth service volume only when its name is the container's own service's or
+  // this service's, in the container's org and environment (berth.org, berth.service, berth.env
+  // labels). Agents without Hello.shared_volumes are never sent it.
+  string from_service = 3;
+}
 
 message RegistryAuth { string server = 1; string username = 2; string password = 3; }
 

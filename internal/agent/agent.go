@@ -1046,6 +1046,7 @@ func (a *agent) hello(ctx context.Context, dialAddr string) (*agentpb.Hello, err
 		ContainerHealthcheck:    supportsContainerFiles(a.rt), // the same real Docker runtimes
 		ServiceConfig:           supportsContainerFiles(a.rt),
 		JobServiceConfig:        supportsContainerFiles(a.rt),
+		SharedVolumes:           supportsContainerFiles(a.rt), // the volume owner check is the Docker runtime's
 		ExtraPorts:              supportsExtraPorts(a.rt),
 		ContainerRecovery:       supportsRecovery(a.rt),
 		RuntimeHealthRecovery:   supportsRecovery(a.rt),

@@ -249,6 +249,10 @@ describe('buildProjectTopology', () => {
   it('formats helper summaries and classifies log levels cleanly', () => {
     expect(formatServiceSubtitle(makeService({ id: '1', name: 'fe', kind: 'static' }))).toBe('Static · SPA')
     expect(formatVolumeSummary(makeService({ id: '2', name: 'db', volumes: [{ name: 'data', mount_path: '/data', size_gb: 10 }, { name: 'wal', mount_path: '/wal' }] }))).toBe('data · 10 GB +1')
+    const follower = makeService({ id: '3', name: 'worker', volumes: [{ name: 'system', mount_path: '/sys', from_service: 'svc_web' }] })
+    expect(formatVolumeSummary(follower, 'en', [{ id: 'svc_web', name: 'web' }])).toBe('system · shared with web')
+    expect(formatVolumeSummary(follower, 'zh', [{ id: 'svc_web', name: 'web' }])).toBe('system · 与 web 共享')
+    expect(formatVolumeSummary(follower)).toBe('system · shared with svc_web')
     expect(formatBackupSummary({ backup_hour: 4 } as DatabaseView)).toBe('backup daily 04:00')
     expect(formatBackupSummary({ backup_hour: -1, backup_schedule: { enabled: true, frequency: 'weekly', hour: 3, minute: 30 } } as unknown as DatabaseView)).toBe('backup weekly 03:30')
     expect(formatElapsedSince('2026-12-04T00:00:00Z', Date.parse('2026-12-04T00:01:12Z'))).toBe('1m 12s')

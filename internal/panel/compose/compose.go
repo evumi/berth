@@ -16,7 +16,8 @@
 //   - healthcheck: a curl/wget URL on localhost becomes the HTTP path, anything else TCP
 //   - depends_on orders creation only; Berth deploys services independently
 //   - named volumes only (bind mounts and host paths are rejected per service); services with
-//     volumes are stateful (recreate, one replica) until the user turns on volume_overlap
+//     volumes are stateful (recreate, one replica) until the user turns on volume_overlap; a
+//     named volume several services mount is shared from one of them (shared_volumes.go)
 //   - deploy.replicas / scale and deploy.resources.limits
 //
 // Every other key is listed as a warning; nothing is dropped silently. Files referenced by the
@@ -75,6 +76,9 @@ type Planned struct {
 	values map[string]string
 	// allocated is filled by Apply.
 	allocated []core.ServicePublicPort
+	// sharedFrom maps a volume this service mounts from another service of the plan to that
+	// owner's compose name (shared_volumes.go).
+	sharedFrom map[string]string
 }
 
 // Values returns the variable values to store (callers encrypt them immediately).
@@ -241,34 +245,24 @@ func Parse(ctx context.Context, doc []byte, opt Options) (*Plan, error) {
 		return nil, err
 	}
 	plan.Services = order
-	plan.Warnings = append(plan.Warnings, sharedVolumeWarnings(project)...)
-	return plan, nil
-}
-
-// sharedVolumeWarnings flags a named volume used by several services: Berth creates one volume
-// per service and may place them on different nodes, so nothing is shared. Anonymous volumes
-// have no name to share.
-func sharedVolumeWarnings(project *types.Project) []Warning {
-	users := map[string][]string{}
-	for _, name := range sortedKeys(project.Services) {
-		seen := map[string]bool{}
-		for _, v := range project.Services[name].Volumes {
-			n := strings.ToLower(v.Source)
-			if v.Type != types.VolumeTypeVolume || n == "" || seen[n] {
-				continue
+	// Anonymous volumes became per-service names (anon-N): only the file's named volumes are shared.
+	named := map[string]map[string]bool{}
+	for name, sc := range project.Services {
+		for _, v := range sc.Volumes {
+			if v.Type == types.VolumeTypeVolume && v.Source != "" {
+				if named[name] == nil {
+					named[name] = map[string]bool{}
+				}
+				named[name][strings.ToLower(v.Source)] = true
 			}
-			seen[n] = true
-			users[n] = append(users[n], name)
 		}
 	}
-	var out []Warning
-	for _, n := range sortedKeys(users) {
-		if len(users[n]) < 2 {
-			continue
-		}
-		out = append(out, Warning{Service: users[n][0], Key: "volumes", Message: fmt.Sprintf("volume %s is used by %s; each service gets its own volume (possibly on a different node), so its data is not shared", n, strings.Join(users[n], ", "))})
+	shares, probs := shareVolumes(order, named)
+	if len(probs) > 0 {
+		return nil, &Error{probs}
 	}
-	return out
+	plan.Warnings = append(plan.Warnings, shares...)
+	return plan, nil
 }
 
 func loaderMessage(err error) string {
