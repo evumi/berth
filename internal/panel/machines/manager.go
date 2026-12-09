@@ -31,8 +31,8 @@ const (
 	killSwitchKey     = "cloud_compute.kill_switch"
 	panelIDSettingKey = "cloud_compute.panel_id"
 
-	defaultBootstrapTTL     = 3 * time.Minute
-	defaultBootTimeout      = 6 * time.Minute
+	defaultBootstrapTTL     = 10 * time.Minute
+	defaultBootTimeout      = 10 * time.Minute
 	defaultIdleTTL          = 5 * time.Minute
 	defaultMaxLifetime      = 6 * time.Hour
 	hourlyReclaimBuffer              = 5 * time.Minute
@@ -943,11 +943,18 @@ func (m *Manager) OnNodeEnrolled(ctx context.Context, machineID, nodeID string) 
 		return fmt.Errorf("machine %s in state %s cannot enroll node: %w", machineID, inst.State, core.ErrConflict)
 	}
 	now := m.now()
-	return m.st.System().TransitionMachineState(ctx, machineID, inst.State, core.MachineReady, store.MachineUpdate{
+	upd := store.MachineUpdate{
 		NodeID:       &nodeID,
 		ReadyAt:      &now,
 		LastActiveAt: &now,
-	})
+	}
+	if inst.PublicIP == "" {
+		if node, nerr := m.st.System().Node(ctx, nodeID); nerr == nil && node.PublicIP != "" && node.PublicIP != "0.0.0.0" {
+			pubIP := node.PublicIP
+			upd.PublicIP = &pubIP
+		}
+	}
+	return m.st.System().TransitionMachineState(ctx, machineID, inst.State, core.MachineReady, upd)
 }
 
 // DrainMachine transitions a machine to draining and drains any stateless services if it is a Berth node.

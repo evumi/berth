@@ -1286,9 +1286,15 @@ function ElasticMachinesCard() {
                       </td>
                       <td className="px-3.5 py-3 font-desc text-xs text-subtitle">
                         <div>{ct.platform.machines.jobsCount(m.jobs_completed)}</div>
-                        <div className="mt-0.5 text-description" title={m.expires_at ? fmtDateTime(lang, m.expires_at) : undefined}>
-                          {m.expires_at ? relTime(lang, m.expires_at) : fmtDateTime(lang, m.created_at)}
-                        </div>
+                        {m.state === 'deleted' ? (
+                          <div className="mt-0.5 text-description" title={m.deleted_at ? fmtDateTime(lang, m.deleted_at) : undefined}>
+                            {m.deleted_at ? relTime(lang, m.deleted_at) : '—'}
+                          </div>
+                        ) : (
+                          <div className="mt-0.5 text-description" title={m.expires_at ? fmtDateTime(lang, m.expires_at) : undefined}>
+                            {m.expires_at ? relTime(lang, m.expires_at) : fmtDateTime(lang, m.created_at)}
+                          </div>
+                        )}
                       </td>
                       <td className="px-3.5 py-3 text-right">
                         {!terminal && (
