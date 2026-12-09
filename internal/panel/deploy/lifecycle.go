@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/evumi/berth/internal/agentpb"
@@ -154,9 +155,71 @@ func (o *Orchestrator) recoverOne(ctx context.Context, e journalEntry) {
 		if err := os.UpdateDeploymentStatus(ctx, d.ID, d.Status, core.DeployFailed, msg, o.cfg.Now()); err == nil {
 			o.event(ctx, os, d.ID, core.DeployFailed, msg)
 			o.recovered(ctx, os, d, svc)
+			if len(keep) == 0 {
+				o.retryInterrupted(ctx, os, d, svc, news)
+			}
 		}
 	}
 	o.log.Info("recovered interrupted deployment", "deployment", d.ID, "was", d.Status, "kept_serving", len(keep), "old_serving", oldServing)
+}
+
+// retryInterrupted queues one retry of a deployment a panel restart interrupted (a panel
+// upgrade restarts the panel, so any deployment in flight would otherwise fail). It runs only
+// when the same artifact can be deployed again and nothing has overtaken the deployment: it
+// had its image or static bundle, it is still the newest of its service and environment, the
+// service is active, and it was not itself such a retry (a deployment that crashes the panel
+// must not loop). Nothing is rebuilt and no ref is re-resolved: RollbackOf makes the run reuse
+// the interrupted deployment's recorded artifact. The release policy and preview pinning ran
+// for the original and the artifact is identical, so neither is re-run (the trigger is not a
+// release, see Deployment.IsRelease).
+func (o *Orchestrator) retryInterrupted(ctx context.Context, os store.OrgStore, d *core.Deployment, svc *core.Service, news []core.Instance) {
+	switch d.Trigger {
+	case core.TriggerRestartRetry, core.TriggerScale, core.TriggerMigrate:
+		return // scale and migrate have their own flows; a retry is never retried
+	}
+	if svc == nil || svc.Paused || svc.Deleting || d.AwaitingApproval {
+		return
+	}
+	if d.Image == "" && d.StaticBundleSHA256 == "" {
+		return
+	}
+	if d.Image != "" && strings.HasPrefix(d.Image, o.cfg.LocalImagePrefix) &&
+		!slices.ContainsFunc(news, func(i core.Instance) bool { return i.NodeID != "" }) {
+		return // a local image lives on a node the retry could not find
+	}
+	env, err := os.Environment(ctx, d.EnvironmentID)
+	if err != nil || env.Status != core.EnvActive {
+		return
+	}
+	ds, err := os.Deployments(ctx, d.ServiceID, d.EnvironmentID, 20)
+	if err != nil {
+		return
+	}
+	for _, x := range ds {
+		if x.ID != d.ID && (x.CreatedAt.After(d.CreatedAt) || !x.Status.Terminal()) {
+			return
+		}
+	}
+	r := &core.Deployment{
+		ID: newID("dep_"), OrgID: d.OrgID, ProjectID: d.ProjectID, ServiceID: d.ServiceID,
+		EnvironmentID: d.EnvironmentID, Status: core.DeployQueued, Trigger: core.TriggerRestartRetry,
+		CreatedBy: d.CreatedBy, RollbackOf: d.ID, Image: d.Image, ImageArch: d.ImageArch,
+		CommitSHA: d.CommitSHA, CommitMessage: d.CommitMessage, CreatedAt: o.cfg.Now(),
+		StaticBundleID: d.StaticBundleID, StaticBundleSHA256: d.StaticBundleSHA256,
+		StaticBundleSize: d.StaticBundleSize, StaticFileCount: d.StaticFileCount,
+		StaticStorageBackend: d.StaticStorageBackend, StaticStorageKey: d.StaticStorageKey,
+		StaticRulesJSON: d.StaticRulesJSON,
+	}
+	if r.ProjectID == "" {
+		r.ProjectID = svc.ProjectID
+	}
+	if err := os.CreateDeployment(ctx, r); err != nil {
+		o.log.Warn("queue retry of interrupted deployment", "deployment", d.ID, "err", err)
+		return
+	}
+	o.event(ctx, os, d.ID, core.DeployFailed, "Re-queued as "+r.ID+" after the panel restart.")
+	o.event(ctx, os, r.ID, core.DeployQueued, "Retry of "+d.ID+", interrupted by a panel restart.")
+	o.Kick()
 }
 
 // stillHealthy health-checks an instance once at recovery. A node that cannot be reached (its

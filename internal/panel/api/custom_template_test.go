@@ -155,3 +155,48 @@ func TestCustomTemplateDryRunHidesValues(t *testing.T) {
 		t.Fatalf("command %v entrypoint %v", svc.Command, svc.Entrypoint)
 	}
 }
+
+// A template's database image is applied like the API's database_custom_image (item 58): the
+// created database runs the image, and a reference the loader refuses never installs.
+func TestCustomTemplateDatabaseImage(t *testing.T) {
+	_, w, _ := p2Harness(t)
+	path := "/orgs/" + w.orgA + "/projects/" + w.project + "/custom-template"
+	const image = "pgvector/pgvector:0.8.0-pg17@sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	doc := func(img string) string {
+		return `id: vec-app
+name: Vec app
+icon: package
+description: {en: e, zh: z}
+compose: |
+  services:
+    web:
+      image: nginx:1.27
+      ports: ["8080"]
+      environment:
+        DATABASE_URL: ${DATABASE_URL}
+databases:
+  - {name: vecdb, kind: postgres, env_prefix: DATABASE, image: "` + img + `", link_to: [web]}
+`
+	}
+	w.owner.must(422, "POST", path, map[string]any{"template": doc("pgvector/pgvector:0.8.0-pg17")}, nil) // no digest
+	w.owner.must(422, "POST", path, map[string]any{"template": doc("not an image")}, nil)
+	w.owner.must(201, "POST", path, map[string]any{"template": doc(image)}, nil)
+	var svcs list[struct {
+		Name   string `json:"name"`
+		Source struct {
+			Image   string `json:"image"`
+			Custom  bool   `json:"database_custom_image"`
+			Version string `json:"database_version"`
+		} `json:"source"`
+	}]
+	w.owner.must(200, "GET", "/orgs/"+w.orgA+"/projects/"+w.project+"/services", nil, &svcs)
+	for _, s := range svcs.Items {
+		if s.Name == "vecdb" {
+			if s.Source.Image != image || !s.Source.Custom || s.Source.Version == "" {
+				t.Fatalf("database source = %+v", s.Source)
+			}
+			return
+		}
+	}
+	t.Fatalf("database not created: %+v", svcs.Items)
+}

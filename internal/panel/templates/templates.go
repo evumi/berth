@@ -95,6 +95,14 @@ type Database struct {
 	// at install time). Default "new". Only postgres, redis and libsql support "existing"/"either"
 	// (databases.Bindable); any other kind is refused at catalog load/validation time.
 	Bind string `yaml:"bind,omitempty" json:"bind,omitempty"`
+	// Image runs this image in place of the kind's pinned one, exactly as the API's
+	// database_custom_image: Kind and the (default) version still decide the data directory,
+	// member script, probe, proxy and backups, so the image must be built on that version's
+	// official one (for example pgvector/pgvector or postgis/postgis for postgres). It must be
+	// a valid image reference pinned by digest (name@sha256:...), and not a Berth-built name.
+	// There is no pull credential: a template's image is public. Ignored when the install
+	// binds an existing database (Bind existing, or either with an existing choice).
+	Image string `yaml:"image,omitempty" json:"image,omitempty"`
 }
 
 // bindModes are the valid Database.Bind values.
@@ -430,6 +438,17 @@ func normalizeDatabases(t *Template) error {
 			(d.Replicas > 1 && !databases.Clustered(d.Kind)) ||
 			(d.Kind == "mongodb" && d.Replicas == 2) || (d.Kind == "redis" && d.Replicas > 1 && d.Replicas%2 == 0) {
 			return fmt.Errorf("database %s: invalid replicas: %w", d.Name, core.ErrInvalid)
+		}
+		if d.Image != "" {
+			if !core.ValidImageRef(d.Image) {
+				return fmt.Errorf("database %s: image must be a valid image reference, e.g. postgis/postgis:17-3.5@sha256:...: %w", d.Name, core.ErrInvalid)
+			}
+			if !strings.Contains(d.Image, "@sha256:") {
+				return fmt.Errorf("database %s: image must be pinned by digest (name@sha256:...): %w", d.Name, core.ErrInvalid)
+			}
+			if strings.HasPrefix(strings.ToLower(d.Image), "berth/") {
+				return fmt.Errorf("database %s: names under berth/ are reserved for images Berth builds: %w", d.Name, core.ErrInvalid)
+			}
 		}
 		if d.Bind == "" {
 			d.Bind = "new"
@@ -933,6 +952,11 @@ func (in *Installer) plan(ctx context.Context, os store.OrgStore, t *Template, p
 		k, _ := databases.Lookup(pd.spec.Kind)
 		db := &core.Service{ID: ids.NewService(org.Slug), Name: pd.spec.Name, Slug: compose.Slugify(pd.spec.Name), ProjectID: projectID,
 			Source: core.Source{Type: core.SourceDatabase, DatabaseKind: k.Name, DatabasePoolMode: pd.spec.PoolMode}}
+		if pd.spec.Image != "" {
+			// As the API's database_custom_image: Normalize keeps the image, ValidateDatabase
+			// (the API's own checks) refuses a reserved one.
+			db.Source.DatabaseCustomImage, db.Source.Image = true, pd.spec.Image
+		}
 		db.Resources.MemoryMB = k.MemoryMB
 		db.Replicas = pd.spec.Replicas
 		db.Defaults()

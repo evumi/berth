@@ -622,6 +622,20 @@ previous live deployment once the new one is live.
    Hello the panel also stops draining (or healthy, weight 0) instances of superseded, failed
    or cancelled deployments that nothing is draining or keeping.
 
+   **One automatic retry after a panel restart** (`retryInterrupted`, `lifecycle.go`). A panel
+   upgrade restarts the panel, so recovery queues one new deployment (trigger `restart-retry`,
+   `rollback_of` = the interrupted deployment, same creator, same image or static bundle) when:
+   the interrupted deployment was not cancelled, recovery kept none of its new instances (a
+   "partially rolled out" deployment is not retried), it already had its artifact (the retry
+   reuses it through the rollback path: nothing is rebuilt and no ref is re-resolved; a local
+   image needs a recorded node), it is still the newest deployment of its service and
+   environment with nothing queued or running, the service exists and is neither paused nor
+   being deleted, and it was not itself a `restart-retry` (one retry, so a deployment that
+   crashes the panel cannot loop). Scale and migrate deployments are never retried. Both
+   deployments get a timeline event naming the other. The release policy and preview pinning
+   ran for the original and the artifact is identical, so the retry skips them
+   (`Deployment.IsRelease` is false for the trigger).
+
 **An instance is marked stopped (or failed) only once its container is stopped.** Every stop
 (drain, recreate, cleanup of a failed deployment, kept instances, preview close, service
 delete, recovery) sends `StopContainer`; when that fails (node unreachable, Docker error) the
@@ -6492,7 +6506,7 @@ panel to ship first.
 ## Template databases
 
 A compose template may declare more than one managed database (`internal/panel/templates`:
-`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind, pool_mode}`). The legacy
+`Template.Databases`, each a `{name, kind, replicas, link_to, env_prefix, bind, pool_mode, image}`). The legacy
 singular `database` field still works unchanged: `load` normalizes it into a one-entry
 `Databases` with `env_prefix: DB, bind: new`, so every installer reads only `Databases` and the
 existing catalog templates retain their installation semantics (same services, same `DB_HOST`/`DB_PORT`/
@@ -6501,7 +6515,15 @@ template that must not collide with a declared `variables`/`project_variables` k
 key's own derived `_HOST`/.../`_DB` suffix). `bind` is `new` (install always creates a fresh
 database), `existing` (install must bind one of the project's own databases of the same kind)
 or `either` (the caller chooses). Only postgres, redis and libsql (not D2) support `existing`/`either`; any
-other kind is refused at catalog load, before it ever reaches a real install. A Git template's
+other kind is refused at catalog load, before it ever reaches a real install. `image` is
+the API's `database_custom_image` for a template: the loader checks it with `core.ValidImageRef`
+(the API's own image syntax check) and requires a digest (`name@sha256:...`) and a name outside
+`berth/`; the installer sets `Source.DatabaseCustomImage` and `Source.Image` before
+`databases.Normalize` and the API's `validateForImport` (which refuses the panel registry's
+names), so `database_version` (the default) still decides the data directory, member script and
+proxy. A template has no pull credential, so the image must be public. Binding an existing
+database (`existing`, or `either` with an existing choice) ignores `image`: that database keeps
+its own. A Git template's
 D2 database keeps its own single-`database` path entirely (`git.go`); `databases` (plural) is
 refused there.
 

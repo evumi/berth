@@ -1,6 +1,7 @@
 package core
 
 import (
+	"regexp"
 	"strings"
 )
 
@@ -96,4 +97,21 @@ func ImageRegistryHost(image string) (host string, ok bool) {
 		return first, true
 	}
 	return "", false
+}
+
+var (
+	// Docker image reference: [registry[:port]/]path[:tag][@sha256:digest].
+	imageRefRe = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?/)?` +
+		`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
+		`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`)
+	imageIDRe = regexp.MustCompile(`^(?i:sha256:)?[0-9a-fA-F]+$`)
+)
+
+// ValidImageRef reports whether ref is an image reference a service may run. It also refuses
+// what Docker would resolve as an image id (sha256:<hex> or a bare hex prefix): an id names
+// whatever is in a node's store, including other orgs' images. Digests are accepted only as
+// name@sha256:<64 hex>. The API (image services, custom database images) and the template
+// loader share it.
+func ValidImageRef(ref string) bool {
+	return len(ref) <= 255 && imageRefRe.MatchString(ref) && !strings.Contains(ref, "..") && !imageIDRe.MatchString(ref)
 }

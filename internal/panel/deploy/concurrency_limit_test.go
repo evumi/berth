@@ -22,9 +22,11 @@ func TestConcurrencyLimitScalesWithOnlineNodes(t *testing.T) {
 	} {
 		t.Run(fmt.Sprintf("%d_nodes_%d_offline_explicit_%d", tc.nodes, tc.offline, tc.explicit), func(t *testing.T) {
 			e := newTestEnv(t, tc.nodes, func(c *Config) { c.Concurrency = tc.explicit })
+			e.agents.mu.Lock() // the orchestrator's loops read it already
 			for i := 1; i <= tc.offline; i++ {
 				e.agents.offline[fmt.Sprintf("node%d", i)] = true
 			}
+			e.agents.mu.Unlock()
 			if got := e.o.concurrencyLimit(ctx); got != tc.want {
 				t.Fatalf("limit = %d, want %d", got, tc.want)
 			}

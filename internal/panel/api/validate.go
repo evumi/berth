@@ -51,10 +51,6 @@ func trimSlug(s string, n int) string {
 }
 
 var (
-	// Docker image reference: [registry[:port]/]path[:tag][@sha256:digest].
-	imageRe = regexp.MustCompile(`^(?:[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?/)?` +
-		`[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*` +
-		`(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$`)
 	branchRe     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,200}$`)
 	volumeNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,62}$`)
 	varKeyRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
@@ -62,14 +58,10 @@ var (
 	labelRe      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
-// validImage also refuses what Docker would resolve as an image id (sha256:<hex> or a bare hex
-// prefix): an id names whatever is in a node's store, including other orgs' images. Digests
-// are accepted only as name@sha256:<64 hex>.
+// validImage is core.ValidImageRef.
 func validImage(ref string) bool {
-	return len(ref) <= 255 && imageRe.MatchString(ref) && !strings.Contains(ref, "..") && !imageIDRe.MatchString(ref)
+	return core.ValidImageRef(ref)
 }
-
-var imageIDRe = regexp.MustCompile(`^(?i:sha256:)?[0-9a-fA-F]+$`)
 
 // validRepoURL accepts https URLs without credentials, query or fragment.
 func validRepoURL(raw string) bool {

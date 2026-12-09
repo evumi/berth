@@ -1233,7 +1233,9 @@ theirs; running and live deployments always do; panel flags `--deploy-log-keep` 
 `--deploy-log-days`, each at least 1). The deployment itself, and rolling back to it, stay available.
 
 `trigger` is `manual`, `push`, `pr`, `rollback`, `promote`, `webhook`, `config`, `wake`,
-`migrate`, `scale` or `resume`. Release controls add three fields: `awaiting_approval` (bool) and
+`migrate`, `scale`, `resume` or `restart-retry` (the one retry the panel queues for a deployment a
+panel restart interrupted: same artifact, `rollback_of` names the interrupted deployment; see
+ARCHITECTURE "One automatic retry after a panel restart"). Release controls add three fields: `awaiting_approval` (bool) and
 `awaiting_since` (time) are set while a release waits for approval (the status stays `queued`),
 and `override_reason` holds the reason an owner gave to release past a policy. All three are
 omitted when empty.
@@ -1300,7 +1302,7 @@ updated_at}`.
   After either, held releases the policy no longer holds go back to the queue.
 
 **What is a release.** A deployment is a release unless its `trigger` is `config`, `pr`, `wake`,
-`migrate`, `scale` or `resume` (the platform re-running or previewing what is already decided). Policies
+`migrate`, `scale`, `resume` or `restart-retry` (the platform re-running or previewing what is already decided). Policies
 apply to releases to the production environment of application services. Platform services and
 databases are exempt, and so are previews. A trigger the code does not know counts as a release.
 
@@ -2313,7 +2315,7 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, category?, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|password_symbols\|secret\|uuid\|base64\|bcrypt, from?, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped. `category` is optional, one of `ai, analytics, automation, cms, communication, database, development, files, finance, identity, media, monitoring, productivity, search, security, other` (a built-in template or a custom install with any other value is refused; in the remote catalog an unknown value is dropped with a warning, so a later catalog may add categories). The remote catalog is decoded leniently: a field this panel version does not know is ignored (the built-in catalog and custom installs stay strict), so a catalog may add fields once panels that tolerate them are out. Integrity does not depend on the decoder: the pointer (signed when required) names the catalog's sha256 and size |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, category?, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session, image?}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|password_symbols\|secret\|uuid\|base64\|bcrypt, from?, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped. `category` is optional, one of `ai, analytics, automation, cms, communication, database, development, files, finance, identity, media, monitoring, productivity, search, security, other` (a built-in template or a custom install with any other value is refused; in the remote catalog an unknown value is dropped with a warning, so a later catalog may add categories). The remote catalog is decoded leniently: a field this panel version does not know is ignored (the built-in catalog and custom installs stay strict), so a catalog may add fields once panels that tolerate them are out. Integrity does not depend on the decoder: the pointer (signed when required) names the catalog's sha256 and size |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); a generated `password` is 24 alphanumeric characters and always contains an upper-case letter, a lower-case letter and a digit (so an application's password policy accepts it; database passwords follow the same rule); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
 | POST | `/orgs/{org}/projects/{project}/custom-template` | platform admin (403 otherwise; bearer scope `platform:admin`): install a template that is not in any catalog. `{template: "<template YAML>", variables?, databases?, registry_credentials?, variable_environment?}` (the last four exactly as above) → 201 / `?dry_run=true` 200 like the catalog install. The document goes through the same strict loader as the built-in catalog (unknown fields, unpinned images, bad `category`, bad `from`, ... are 422 `field: template` with the loader's own message) and the same installer, quota and plan checks. The whole body is limited to 256 KiB (413). The project is looked up in the org first (404). Audited as `service.create` with `custom_template: true` in the metadata, never a value. The CLI is `berth project install-custom-template --template-file FILE [--dry-run true]` |
 
@@ -2368,6 +2370,14 @@ databases of that `kind`; a wrong kind, a service that is not a database, or one
 org/project is 422) or `either` (the caller picks; omitting a choice defaults to `new`). Only
 postgres, redis and libsql support `existing`/`either`; a D2 libSQL database cannot be bound (422). A bound database is never created, deployed or
 deleted by this install; `bound` in the response lists `{env_prefix, service_id}` for each one.
+A `databases` entry may set `image`: the template's database runs that image exactly as an API
+`database_custom_image` (see "Database versions, custom images and volume size"), so the
+template loader requires a valid image reference pinned by digest (`name@sha256:<64 hex>`), not
+under `berth/`, and the install refuses the panel registry's names (422). The image is public
+(a template carries no pull credential). A bound (`existing`) database ignores `image`: it keeps
+the image it already runs. The stock PostgreSQL image has no pgvector, PostGIS or TimescaleDB:
+an app that needs them sets `image: pgvector/pgvector:<tag>@sha256:...` or
+`postgis/postgis:<tag>@sha256:...` (built on the same PostgreSQL major as the default version).
 `databases` in the response lists every database this install created (`new`), alongside the
 legacy singular `database` (its first one, for callers that only know about one). Binding an
 existing postgres database creates a dedicated database/role for this application alone
@@ -2562,6 +2572,17 @@ Redis RDB/AOF, `mongodump --gzip` archives.
   mount. Berth does not read the custom
   image's PG_MAJOR: an image of another major than `database_version` fails at start on an
   existing data directory ("incompatible database files") rather than losing writes.
+- **Extensions of the stock PostgreSQL image.** Without a custom image a managed PostgreSQL is
+  the official `postgres:<major>-alpine` image: contrib extensions only (59 on 17), notably
+  `pg_trgm`, `pgcrypto`, `uuid-ossp`, `hstore`, `citext`, `ltree`, `btree_gin`, `btree_gist`,
+  `unaccent`, `fuzzystrmatch`, `intarray`, `cube`, `earthdistance`, `tablefunc`, `postgres_fdw`,
+  `dblink`, `pg_stat_statements` (listed, but `shared_preload_libraries` is empty so it is
+  unusable), `plperl`, `plpython3u`, `pltcl`. The app role is a superuser of its own database,
+  so `CREATE EXTENSION` works for every extension the image ships. There is no `vector`
+  (pgvector), `postgis` or `timescaledb`: `CREATE EXTENSION` fails with "Could not open
+  extension control file". An app that needs them uses a custom image built on the same major,
+  for example `pgvector/pgvector:<version>` or `postgis/postgis:<version>`, pinned by digest
+  (`database_custom_image` through the API, or `image:` on a template's `databases` entry).
 - **Volume size.** Every database keeps its data in named Docker volumes on its node, one per
   member. Docker local volumes cannot enforce a size, so `volume_size_gb` (on create, on PATCH
   through `volumes[].size_gb`, or PUT `.../storage`) is a threshold: the storage view compares
