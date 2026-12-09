@@ -63,6 +63,9 @@ export function DocsShell() {
             </Link>
           </div>
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+            <Link to="/templates" className="hidden min-h-11 items-center rounded-sm px-1 text-sm text-subtitle hover:text-title sm:inline-flex">
+              {t.templates}
+            </Link>
             <Link to="/benchmark" className="hidden min-h-11 items-center rounded-sm px-1 text-sm text-subtitle hover:text-title sm:inline-flex">
               {t.benchmark}
             </Link>

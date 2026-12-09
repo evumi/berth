@@ -1,6 +1,7 @@
 id: victoriatraces
 name: VictoriaTraces
 icon: victoriatraces
+category: monitoring
 website: https://docs.victoriametrics.com/victoriatraces/
 description:
   en: High-performance, low-memory self-hosted distributed tracing database by VictoriaMetrics (Web UI and OTLP/HTTP on port 10428, native OTLP/gRPC on port 4317). Connect Berth's OTel Destinations using target type "service" with protocol "grpc" on port 4317.

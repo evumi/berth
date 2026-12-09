@@ -1,9 +1,9 @@
 import * as React from 'react'
 import { Link } from '@tanstack/react-router'
 import { Activity, ArrowRight, ChevronDown, ShieldCheck } from 'lucide-react'
-import { Dot, Lockup, Logo } from '@/components/common'
-import { LangToggle, ThemeToggle } from '@/components/shell'
-import { Button, buttonVariants } from '@/components/ui/button'
+import { Dot, Logo } from '@/components/common'
+import { Button } from '@/components/ui/button'
+import { SiteHeader } from '@/components/landing/site-header'
 import { LANG_META, SUPPORTED_LANGS, setLang, useLang } from '@/i18n'
 import { useBenchmarkText } from '@/i18n/benchmark'
 import { cn } from '@/lib/utils'
@@ -41,9 +41,6 @@ import {
   useCountUp,
 } from './motion'
 import { ConcurrencyChart } from './concurrency-chart'
-
-const navLink =
-  'inline-flex min-h-11 items-center rounded-full px-3 text-subtitle no-underline transition-colors duration-100 hover:bg-fill-weak hover:text-title'
 
 export default function BenchmarkPage() {
   const t = useBenchmarkText()
@@ -165,28 +162,7 @@ export default function BenchmarkPage() {
 
   return (
     <div className={cn('ld bm min-h-dvh bg-bg text-base text-body', armed && 'ld-armed')} data-lang={lang}>
-      <header className="border-b border-border-light">
-        <div className="mx-auto flex min-h-16 max-w-[1200px] flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 sm:px-8">
-          <Link to="/" aria-label="Berth" className="inline-flex min-h-11 items-center rounded-xs no-underline">
-            <Lockup className="[&_svg]:size-6" />
-          </Link>
-          <nav aria-label={t.navLabel} className="flex flex-wrap items-center gap-x-1 gap-y-0">
-            <a className={navLink} href="#ceilings">{t.navCeilings}</a>
-            <a className={navLink} href="#methodology">{t.navMethodology}</a>
-            <a className={navLink} href="#concurrency">{t.navConcurrency}</a>
-            <a className={navLink} href="#layers">{t.navLayers}</a>
-            <a className={navLink} href="#stack">{t.navStack}</a>
-            <a className={navLink} href="/docs/platform/benchmark">{t.navDocs}</a>
-            <Link to="/console" className={cn(buttonVariants({ variant: 'primary', size: 'lg' }), 'ml-2 min-h-11 px-[18px] no-underline')}>
-              {t.navConsole}
-            </Link>
-            <span className="ml-2 flex items-center gap-2">
-              <ThemeToggle className="max-sm:size-11" />
-              <LangToggle className="max-sm:size-11" />
-            </span>
-          </nav>
-        </div>
-      </header>
+      <SiteHeader active="benchmark" />
 
       <main>
         {/* Hero Stage */}

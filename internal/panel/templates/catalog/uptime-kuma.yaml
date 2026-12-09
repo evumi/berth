@@ -1,6 +1,7 @@
 id: uptime-kuma
 name: Uptime Kuma
 icon: uptime-kuma
+category: monitoring
 website: https://uptime.kuma.pet
 description:
   en: Self-hosted uptime monitoring with status pages and alerts.

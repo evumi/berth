@@ -18,6 +18,7 @@ import { Route as LoginRouteImport } from './routes/login'
 import { Route as RegisterRouteImport } from './routes/register'
 import { Route as ResetPasswordRouteImport } from './routes/reset-password'
 import { Route as SetupRouteImport } from './routes/setup'
+import { Route as TemplatesRouteImport } from './routes/templates'
 import { Route as CliAuthorizeRouteImport } from './routes/cli.authorize'
 import { Route as DocsIndexRouteImport } from './routes/docs.index'
 import { Route as DocsSplatRouteImport } from './routes/docs.$'
@@ -135,6 +136,11 @@ const ResetPasswordRoute = ResetPasswordRouteImport.update({
 const SetupRoute = SetupRouteImport.update({
   id: '/setup',
   path: '/setup',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const TemplatesRoute = TemplatesRouteImport.update({
+  id: '/templates',
+  path: '/templates',
   getParentRoute: () => rootRouteImport,
 } as any)
 const CliAuthorizeRoute = CliAuthorizeRouteImport.update({
@@ -547,6 +553,7 @@ export interface FileRoutesByFullPath {
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
+  '/templates': typeof TemplatesRoute
   '/cli/authorize': typeof CliAuthorizeRoute
   '/docs/$': typeof DocsSplatRoute
   '/o/$org': typeof OOrgRouteWithChildren
@@ -630,6 +637,7 @@ export interface FileRoutesByTo {
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
+  '/templates': typeof TemplatesRoute
   '/cli/authorize': typeof CliAuthorizeRoute
   '/docs/$': typeof DocsSplatRoute
   '/status/$slug': typeof StatusSlugRoute
@@ -711,6 +719,7 @@ export interface FileRoutesById {
   '/register': typeof RegisterRoute
   '/reset-password': typeof ResetPasswordRoute
   '/setup': typeof SetupRoute
+  '/templates': typeof TemplatesRoute
   '/cli/authorize': typeof CliAuthorizeRoute
   '/docs/$': typeof DocsSplatRoute
   '/o/$org': typeof OOrgRouteWithChildren
@@ -797,6 +806,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/reset-password'
     | '/setup'
+    | '/templates'
     | '/cli/authorize'
     | '/docs/$'
     | '/o/$org'
@@ -880,6 +890,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/reset-password'
     | '/setup'
+    | '/templates'
     | '/cli/authorize'
     | '/docs/$'
     | '/status/$slug'
@@ -960,6 +971,7 @@ export interface FileRouteTypes {
     | '/register'
     | '/reset-password'
     | '/setup'
+    | '/templates'
     | '/cli/authorize'
     | '/docs/$'
     | '/o/$org'
@@ -1045,6 +1057,7 @@ export interface RootRouteChildren {
   RegisterRoute: typeof RegisterRoute
   ResetPasswordRoute: typeof ResetPasswordRoute
   SetupRoute: typeof SetupRoute
+  TemplatesRoute: typeof TemplatesRoute
   CliAuthorizeRoute: typeof CliAuthorizeRoute
   OOrgRoute: typeof OOrgRouteWithChildren
   StatusSlugRoute: typeof StatusSlugRoute
@@ -1113,6 +1126,13 @@ declare module '@tanstack/react-router' {
       path: '/setup'
       fullPath: '/setup'
       preLoaderRoute: typeof SetupRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/templates': {
+      id: '/templates'
+      path: '/templates'
+      fullPath: '/templates'
+      preLoaderRoute: typeof TemplatesRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/cli/authorize': {
@@ -1839,6 +1859,7 @@ const rootRouteChildren: RootRouteChildren = {
   RegisterRoute: RegisterRoute,
   ResetPasswordRoute: ResetPasswordRoute,
   SetupRoute: SetupRoute,
+  TemplatesRoute: TemplatesRoute,
   CliAuthorizeRoute: CliAuthorizeRoute,
   OOrgRoute: OOrgRouteWithChildren,
   StatusSlugRoute: StatusSlugRoute,

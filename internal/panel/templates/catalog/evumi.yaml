@@ -1,6 +1,7 @@
 id: evumi
 name: Evumi
 icon: evumi
+category: analytics
 website: https://github.com/evumi/evumi
 description:
   en: Privacy-friendly analytics with three managed Redis members, blue-green app deploys and single-writer DuckDB handoff upgrades (local volume or R2). Existing local data can move to S3 with Evumi's verified online storage migration workflow. CSV/ZIP/CE imports require additional shared or object-storage spool configuration.

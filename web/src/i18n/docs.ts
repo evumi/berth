@@ -3,7 +3,7 @@ import { useLang } from '.'
 // Labels of the public /docs pages. Guides and the command table come from the generated data
 // (docsgen) in the viewer's language; command text itself is English everywhere.
 const zh = {
-  docs: '文档', home: 'Berth 首页', benchmark: '性能压测', console: '控制台', menu: '目录', openMenu: '打开目录', closeMenu: '关闭目录', github: 'GitHub', issues: '问题反馈',
+  docs: '文档', home: 'Berth 首页', templates: '模板', benchmark: '性能压测', console: '控制台', menu: '目录', openMenu: '打开目录', closeMenu: '关闭目录', github: 'GitHub', issues: '问题反馈',
   navLabel: '文档目录', search: '搜索命令', searchHint: '按 / 搜索',
   start: '开始', mcp: 'MCP', apps: '应用', platform: '平台', llms: 'llms.txt', reference: '命令参考', noMatch: '没有匹配的命令。',
   onThisPage: '本页', viewLabel: '查看方式', viewPage: '页面', viewMarkdown: 'Markdown',
@@ -19,7 +19,7 @@ const zh = {
   commandsLink: '命令参考',
 }
 const en: typeof zh = {
-  docs: 'Docs', home: 'Berth home', benchmark: 'Benchmark', console: 'Console', menu: 'Menu', openMenu: 'Open the menu', closeMenu: 'Close the menu', github: 'GitHub', issues: 'Issues',
+  docs: 'Docs', home: 'Berth home', templates: 'Templates', benchmark: 'Benchmark', console: 'Console', menu: 'Menu', openMenu: 'Open the menu', closeMenu: 'Close the menu', github: 'GitHub', issues: 'Issues',
   navLabel: 'Documentation', search: 'Search commands', searchHint: 'Press / to search',
   start: 'Get started', mcp: 'MCP', apps: 'Apps', platform: 'Platform', llms: 'llms.txt', reference: 'Command reference', noMatch: 'No matching commands.',
   onThisPage: 'On this page', viewLabel: 'View as', viewPage: 'Page', viewMarkdown: 'Markdown',
@@ -35,7 +35,7 @@ const en: typeof zh = {
   commandsLink: 'Command reference',
 }
 const ja: typeof zh = {
-  docs: 'ドキュメント', home: 'Berth ホーム', benchmark: 'ベンチマーク', console: 'コンソール', menu: 'メニュー', openMenu: 'メニューを開く', closeMenu: 'メニューを閉じる', github: 'GitHub', issues: 'Issues',
+  docs: 'ドキュメント', home: 'Berth ホーム', templates: 'テンプレート', benchmark: 'ベンチマーク', console: 'コンソール', menu: 'メニュー', openMenu: 'メニューを開く', closeMenu: 'メニューを閉じる', github: 'GitHub', issues: 'Issues',
   navLabel: 'ドキュメント目次', search: 'コマンドを検索', searchHint: '/ キーで検索',
   start: 'はじめに', mcp: 'MCP', apps: 'アプリ', platform: 'プラットフォーム', llms: 'llms.txt', reference: 'コマンドリファレンス', noMatch: '一致するコマンドがありません。',
   onThisPage: 'このページの内容', viewLabel: '表示形式', viewPage: 'ページ', viewMarkdown: 'Markdown',
@@ -51,7 +51,7 @@ const ja: typeof zh = {
   commandsLink: 'コマンドリファレンス',
 }
 const es: typeof zh = {
-  docs: 'Documentación', home: 'Inicio de Berth', benchmark: 'Benchmark', console: 'Consola', menu: 'Menú', openMenu: 'Abrir el menú', closeMenu: 'Cerrar el menú', github: 'GitHub', issues: 'Issues',
+  docs: 'Documentación', home: 'Inicio de Berth', templates: 'Plantillas', benchmark: 'Benchmark', console: 'Consola', menu: 'Menú', openMenu: 'Abrir el menú', closeMenu: 'Cerrar el menú', github: 'GitHub', issues: 'Issues',
   navLabel: 'Documentación', search: 'Buscar comandos', searchHint: 'Pulsa / para buscar',
   start: 'Primeros pasos', mcp: 'MCP', apps: 'Aplicaciones', platform: 'Plataforma', llms: 'llms.txt', reference: 'Referencia de comandos', noMatch: 'No hay comandos que coincidan.',
   onThisPage: 'En esta página', viewLabel: 'Ver como', viewPage: 'Página', viewMarkdown: 'Markdown',

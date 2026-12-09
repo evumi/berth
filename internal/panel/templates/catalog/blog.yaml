@@ -2,6 +2,7 @@ id: blog
 kind: git
 name: Blog
 icon: blog
+category: cms
 website: https://github.com/evumi/berth-template-blog
 repo: https://github.com/evumi/berth-template-blog
 branch: main

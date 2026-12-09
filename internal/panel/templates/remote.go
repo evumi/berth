@@ -179,6 +179,17 @@ func (r *Remote) Templates() []Template {
 	return nil
 }
 
+// SnapshotKey returns a fingerprint of the active template catalog (empty for built-in only,
+// or the active remote catalog's content SHA-256). Callers use it to memoize serialized views.
+func SnapshotKey() string {
+	if r := active.Load(); r != nil {
+		if s := r.cur.Load(); s != nil {
+			return s.sha
+		}
+	}
+	return ""
+}
+
 // Refresh reads the pointer and, when it moved, the catalog it names. On any error the
 // previous catalog stays.
 func (r *Remote) Refresh(ctx context.Context) error {

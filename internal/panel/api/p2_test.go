@@ -234,6 +234,50 @@ func TestComposeAndTemplateQuota(t *testing.T) {
 	}
 }
 
+// TestPublicTemplatesEndpoint verifies the unauthenticated read-only catalog route:
+// returns all catalog templates, advertises public caching with ETag/304, never leaks
+// raw compose definitions, and refuses non-GET writes.
+func TestPublicTemplatesEndpoint(t *testing.T) {
+	h := newHarness(t)
+	anon := h.client()
+
+	res := anon.do("GET", "/public/templates", nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("GET /public/templates = %d (%s)", res.status, res.body)
+	}
+	if got := res.header.Get("Cache-Control"); got != publicTemplatesCacheControl {
+		t.Fatalf("Cache-Control = %q, want %q", got, publicTemplatesCacheControl)
+	}
+	etag := res.header.Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header")
+	}
+	if strings.Contains(string(res.body), `"compose":`) {
+		t.Fatal("public template response leaked compose field")
+	}
+	var cat list[templates.Template]
+	res.json(t, &cat)
+	if len(cat.Items) != len(templates.All()) || len(cat.Items) == 0 {
+		t.Fatalf("catalog items = %d, want %d", len(cat.Items), len(templates.All()))
+	}
+
+	req, err := http.NewRequest("GET", h.srv.URL+apiPrefix+"/public/templates", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("If-None-Match", etag)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("If-None-Match status = %d, want 304", resp.StatusCode)
+	}
+
+	anon.must(http.StatusMethodNotAllowed, "POST", "/public/templates", map[string]any{}, nil)
+}
+
 // TestEveryTemplateThroughAPI dry-runs every catalog template through the real service
 // validation, then installs one.
 func TestEveryTemplateThroughAPI(t *testing.T) {

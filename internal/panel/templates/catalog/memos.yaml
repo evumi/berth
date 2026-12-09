@@ -1,6 +1,7 @@
 id: memos
 name: Memos
 icon: memos
+category: productivity
 website: https://usememos.com
 description:
   en: Lightweight note-taking service for quick thoughts, stored in SQLite on a volume.
