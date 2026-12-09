@@ -104,6 +104,7 @@ func runnerCreateOptions(req *agentpb.RunEphemeralRunner, hasRunsc bool, opts Ru
 	}
 
 	envMap := map[string]string{
+		"HOME":                           "/home/runner",
 		"ACTIONS_RUNNER_INPUT_JITCONFIG": req.GetEncodedJitConfig(),
 		"RUNNER_EPHEMERAL":               "1",
 		"CI":                             "true",

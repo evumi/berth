@@ -317,8 +317,10 @@ var (
 	_ SystemMemoryReader  = (*docker.Runtime)(nil)
 	_ ImageWriterVerifier = (*meshRuntime)(nil)
 	_ ImageWriterVerifier = (*docker.Runtime)(nil)
-	_ SandboxRuntime      = (*meshRuntime)(nil)
-	_ SandboxRuntime      = (*docker.Runtime)(nil)
+	_ SandboxRuntime         = (*meshRuntime)(nil)
+	_ SandboxRuntime         = (*docker.Runtime)(nil)
+	_ EphemeralRunnerRuntime = (*meshRuntime)(nil)
+	_ EphemeralRunnerRuntime = (*docker.Runtime)(nil)
 )
 
 func (m *meshRuntime) PullImage(ctx context.Context, image string, auth *agentpb.RegistryAuth) error {
@@ -365,6 +367,12 @@ func (m *meshRuntime) Stats(ctx context.Context) ([]*agentpb.ContainerStats, err
 }
 func (m *meshRuntime) SystemMemory(ctx context.Context) (docker.SystemMemory, error) {
 	return m.rt().SystemMemory(ctx)
+}
+func (m *meshRuntime) RunEphemeralRunner(ctx context.Context, req *agentpb.RunEphemeralRunner, opts docker.RunnerRuntimeOpts) (*agentpb.EphemeralRunnerResult, error) {
+	return m.rt().RunEphemeralRunner(ctx, req, opts)
+}
+func (m *meshRuntime) StopEphemeralRunner(ctx context.Context, jobID, orgID string) error {
+	return m.rt().StopEphemeralRunner(ctx, jobID, orgID)
 }
 
 // ---------- mesh membership ----------

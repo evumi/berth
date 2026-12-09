@@ -14,6 +14,7 @@ var (
 	_ BackendSwitcher           = (*meshRuntime)(nil)
 	_ ContainerRecoverer        = (*meshRuntime)(nil)
 	_ DataRemover               = (*meshRuntime)(nil)
+	_ EphemeralRunnerRuntime    = (*meshRuntime)(nil)
 	_ Execer                    = (*meshRuntime)(nil)
 	_ ImageWriterVerifier       = (*meshRuntime)(nil)
 	_ InstanceDiagnoser         = (*meshRuntime)(nil)

@@ -630,6 +630,9 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	if err := mgr.CreatePool(ctx, runnerPool); err != nil {
 		t.Fatal(err)
 	}
+	if !runnerPool.Roles.Runner {
+		t.Fatal("expected standalone_runner pool to automatically set Roles.Runner=true")
+	}
 
 	mNode, err := mgr.ProvisionMachine(ctx, machines.ProvisionRequest{PoolID: nodePool.ID})
 	if err != nil {
@@ -663,6 +666,8 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 		"https://get.docker.com",
 		"installdependencies.sh",
 		"usermod -aG docker runner",
+		"releases/latest",
+		"BERTH_RUNNER_JIT",
 	} {
 		if !strings.Contains(runnerUD, want) {
 			t.Fatalf("standalone_runner user_data missing %q", want)

@@ -322,13 +322,17 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 
 	// Tier 1a: free/static node in hardened gVisor sandbox mode (no Docker daemon needed).
 	if !needDocker && (profile.ExecutionMode == core.RunnerModeAuto || profile.ExecutionMode == core.RunnerModeSandbox) {
-		if ok, err := m.tryDispatchStaticNode(ctx, orgID, profile, job, wantArch, false); err != nil {
+		ok, err := m.tryDispatchStaticNode(ctx, orgID, profile, job, wantArch, false)
+		if err != nil {
 			m.log.Warn("tier-1a static sandbox runner dispatch failed, evaluating fallback", "job", job.ID, "err", err)
 		} else if ok {
 			return nil
 		}
 		if profile.ExecutionMode == core.RunnerModeSandbox {
 			msg := "no free gVisor sandbox runner node available; waiting in queue"
+			if err != nil {
+				msg = "static sandbox runner dispatch failed: " + err.Error()
+			}
 			_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
 			return nil
 		}
@@ -336,13 +340,17 @@ func (m *Manager) scheduleJob(ctx context.Context, orgID string, profile *core.R
 
 	// Tier 1b: free dedicated CI-only static host (worker=false, ingress=false) for Docker/arbitrary toolchains.
 	if profile.ExecutionMode == core.RunnerModeAuto || profile.ExecutionMode == core.RunnerModeDedicatedCI {
-		if ok, err := m.tryDispatchStaticNode(ctx, orgID, profile, job, wantArch, true); err != nil {
+		ok, err := m.tryDispatchStaticNode(ctx, orgID, profile, job, wantArch, true)
+		if err != nil {
 			m.log.Warn("tier-1b dedicated CI static runner dispatch failed, evaluating elastic fallback", "job", job.ID, "err", err)
 		} else if ok {
 			return nil
 		}
 		if profile.ExecutionMode == core.RunnerModeDedicatedCI {
 			msg := "no free dedicated CI static host available; waiting in queue"
+			if err != nil {
+				msg = "dedicated CI runner dispatch failed: " + err.Error()
+			}
 			_ = m.st.Org(orgID).UpdateRunnerJobState(ctx, job.ID, store.RunnerJobUpdate{Status: core.RunnerJobQueued, Error: &msg})
 			return nil
 		}

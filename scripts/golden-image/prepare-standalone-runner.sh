@@ -16,7 +16,7 @@ if [[ "${EUID}" -ne 0 ]]; then
 fi
 
 export DEBIAN_FRONTEND=noninteractive
-RUNNER_VERSION="${RUNNER_VERSION:-2.323.0}"
+RUNNER_VERSION="${RUNNER_VERSION:-2.338.2}"
 DEB_ARCH="$(dpkg --print-architecture)"
 case "${DEB_ARCH}" in
   amd64) RUNNER_ARCH="x64" ;;

@@ -231,8 +231,16 @@ fi
 if command -v systemctl >/dev/null 2>&1; then
   systemctl enable --now docker || true
 fi
+i=0
+while [ "$i" -lt 30 ]; do
+  if docker info >/dev/null 2>&1; then break; fi
+  sleep 1
+  i=$((i + 1))
+done
 if ! id runner >/dev/null 2>&1; then
-  useradd -m -s /bin/sh runner 2>/dev/null || adduser -D -s /bin/sh runner 2>/dev/null || true
+  RUNNER_SHELL="/bin/sh"
+  [ -x /bin/bash ] && RUNNER_SHELL="/bin/bash"
+  useradd -m -s "$RUNNER_SHELL" runner 2>/dev/null || adduser -D -s "$RUNNER_SHELL" runner 2>/dev/null || true
 fi
 if getent group docker >/dev/null 2>&1; then
   usermod -aG docker runner 2>/dev/null || true
@@ -243,7 +251,9 @@ if [ ! -x "$RUNNER_DIR/run.sh" ]; then
   mkdir -p "$RUNNER_DIR"
   ARCH=$(uname -m)
   [ "$ARCH" = "aarch64" ] && RARCH="arm64" || RARCH="x64"
-  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-${RARCH}-2.323.0.tar.gz" | tar -xz -C "$RUNNER_DIR"
+  RVER=$(curl -fsSL --max-time 10 https://api.github.com/repos/actions/runner/releases/latest 2>/dev/null | jq -r '.tag_name // empty' | sed 's/^v//' || true)
+  [ -n "$RVER" ] || RVER="2.338.2"
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://github.com/actions/runner/releases/download/v${RVER}/actions-runner-linux-${RARCH}-${RVER}.tar.gz" | tar -xz -C "$RUNNER_DIR"
   if [ -x "$RUNNER_DIR/bin/installdependencies.sh" ]; then
     "$RUNNER_DIR/bin/installdependencies.sh" >/dev/null 2>&1 || true
   fi
@@ -259,16 +269,19 @@ run_one_job() {
     export ACTIONS_CACHE_URL="$curl_url"
     export ACTIONS_RUNTIME_TOKEN="$ctok"
   fi
+  export BERTH_RUNNER_DIR="$RUNNER_DIR"
+  export BERTH_RUNNER_TIMEOUT="$tsec"
+  export BERTH_RUNNER_JIT="$jit"
   if command -v timeout >/dev/null 2>&1; then
-    if ! su -s /bin/sh runner -c 'cd "$1" && exec timeout "$2" ./run.sh --jitconfig "$3"' -- "$RUNNER_DIR" "$tsec" "$jit"; then
+    if ! su -s /bin/sh runner -c '[ "$HOME" = "/root" ] && export HOME=/home/runner; cd "$BERTH_RUNNER_DIR" && exec timeout "$BERTH_RUNNER_TIMEOUT" ./run.sh --jitconfig "$BERTH_RUNNER_JIT"'; then
       STATUS="failed"
     fi
   else
-    if ! su -s /bin/sh runner -c 'cd "$1" && exec ./run.sh --jitconfig "$2"' -- "$RUNNER_DIR" "$jit"; then
+    if ! su -s /bin/sh runner -c '[ "$HOME" = "/root" ] && export HOME=/home/runner; cd "$BERTH_RUNNER_DIR" && exec ./run.sh --jitconfig "$BERTH_RUNNER_JIT"'; then
       STATUS="failed"
     fi
   fi
-  unset ACTIONS_CACHE_URL ACTIONS_RUNTIME_TOKEN
+  unset BERTH_RUNNER_DIR BERTH_RUNNER_TIMEOUT BERTH_RUNNER_JIT ACTIONS_CACHE_URL ACTIONS_RUNTIME_TOKEN
   # Clean all workspace files, containers, and volumes between jobs (same_org_hourly hygiene).
   rm -rf "$RUNNER_DIR/_work"
   if command -v docker >/dev/null 2>&1; then

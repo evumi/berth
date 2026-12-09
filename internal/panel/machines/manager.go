@@ -456,6 +456,9 @@ func (m *Manager) validatePool(ctx context.Context, p *core.MachinePool) error {
 	if p.BootstrapMode != core.BootstrapBerthNode && p.BootstrapMode != core.BootstrapStandaloneRunner {
 		return fmt.Errorf("invalid bootstrap_mode %q: %w", p.BootstrapMode, core.ErrInvalid)
 	}
+	if p.BootstrapMode == core.BootstrapStandaloneRunner {
+		p.Roles.Runner = true
+	}
 	if p.InstanceType == "" {
 		return fmt.Errorf("instance_type is required: %w", core.ErrInvalid)
 	}
@@ -731,7 +734,7 @@ func (m *Manager) selectCandidatePools(ctx context.Context, req AcquireRequest) 
 		if req.Region != "" && p.Region != "" && p.Region != req.Region {
 			continue
 		}
-		if req.Role != "" && !poolHasRole(p.Roles, req.Role) {
+		if req.Role != "" && !poolHasRole(p.Roles, req.Role) && !(req.Role == "runner" && p.BootstrapMode == core.BootstrapStandaloneRunner) {
 			continue
 		}
 		out = append(out, p)
