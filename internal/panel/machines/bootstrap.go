@@ -2,6 +2,7 @@ package machines
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +11,12 @@ import (
 	"github.com/evumi/berth/internal/core"
 	"github.com/evumi/berth/internal/panel/store"
 )
+
+// panelEndpointsLister is optionally implemented by PanelEndpoints (agentsrv.Server)
+// to expose configured private/VPC panel gRPC endpoints (e.g. 10.77.0.3:7001).
+type panelEndpointsLister interface {
+	AgentEndpoints(ctx context.Context) ([]string, error)
+}
 
 // StandaloneJobPayload carries one ephemeral GitHub Actions job assignment returned to an
 // isolated standalone_runner VM (either at initial bootstrap or during same_org_hourly claim).
@@ -30,6 +37,7 @@ type BootstrapExchangeResult struct {
 	MachineName   string                `json:"machine_name,omitempty"`
 	PanelURL      string                `json:"panel_url,omitempty"`
 	GRPCAddr      string                `json:"grpc_addr,omitempty"`
+	GRPCAddrs     []string              `json:"grpc_addrs,omitempty"` // ordered candidates (pool override, private VPC endpoints, public)
 	CAFingerprint string                `json:"ca_fingerprint,omitempty"`
 	JoinToken     string                `json:"join_token,omitempty"`   // berth_node only
 	RunnerToken   string                `json:"runner_token,omitempty"` // standalone_runner only
@@ -54,10 +62,39 @@ func (m *Manager) ExchangeBootstrapToken(ctx context.Context, rawToken string) (
 	}
 
 	var panelURL, grpcAddr, caFP string
+	var grpcAddrs []string
+	seenAddr := map[string]bool{}
+	addAddr := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if !validGRPCAddr(addr) || seenAddr[addr] {
+			return
+		}
+		seenAddr[addr] = true
+		grpcAddrs = append(grpcAddrs, addr)
+	}
+	if strings.TrimSpace(pool.ProviderConfigJSON) != "" {
+		var pcfg map[string]any
+		if json.Unmarshal([]byte(pool.ProviderConfigJSON), &pcfg) == nil {
+			if override, ok := pcfg["grpc_addr"].(string); ok {
+				addAddr(override)
+			}
+		}
+	}
 	if m.panel != nil {
 		panelURL = strings.TrimRight(m.panel.PanelURL(), "/")
-		grpcAddr = m.panel.GRPCAddr()
 		caFP = m.panel.CAFingerprint()
+		if ep, ok := m.panel.(panelEndpointsLister); ok {
+			if eps, eerr := ep.AgentEndpoints(ctx); eerr == nil {
+				for _, a := range eps {
+					addAddr(a)
+				}
+			}
+		}
+		addAddr(m.panel.GRPCAddr())
+		grpcAddr = m.panel.GRPCAddr()
+	}
+	if len(grpcAddrs) > 0 {
+		grpcAddr = grpcAddrs[0]
 	}
 
 	switch inst.BootstrapMode {
@@ -87,6 +124,7 @@ func (m *Manager) ExchangeBootstrapToken(ctx context.Context, rawToken string) (
 			MachineName:   inst.Name,
 			PanelURL:      panelURL,
 			GRPCAddr:      grpcAddr,
+			GRPCAddrs:     grpcAddrs,
 			CAFingerprint: caFP,
 			JoinToken:     joinTok,
 		}, nil
@@ -304,12 +342,80 @@ curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -X POST "$PANEL_URL/api/
 
 JOIN_TOKEN=$(jq -r '.join_token' "$EXCHANGE_FILE")
 GRPC_ADDR=$(jq -r '.grpc_addr' "$EXCHANGE_FILE")
+GRPC_ADDRS=$(jq -r '(.grpc_addrs // [.grpc_addr]) | map(select(. != null and . != "")) | join(" ")' "$EXCHANGE_FILE")
 CA_FP=$(jq -r '.ca_fingerprint' "$EXCHANGE_FILE")
 MACHINE_NAME=$(jq -r '.machine_name // empty' "$EXCHANGE_FILE")
 rm -f "$EXCHANGE_FILE"
 
 INSTALL_SH="$TMPDIR_BOOT/install.sh"
 curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "$PANEL_URL/install.sh" -o "$INSTALL_SH"
+
+# If running on Vultr with a private VPC NIC attached in metadata that cloud-init has not
+# configured yet, bring it up with MTU 1450 so private panel_endpoints are reachable.
+if [ -n "$GRPC_ADDRS" ] && command -v ip >/dev/null 2>&1; then
+  META_JSON="$TMPDIR_BOOT/vultr-meta.json"
+  if curl -fsS --connect-timeout 1 --max-time 2 http://169.254.169.254/v1.json -o "$META_JSON" 2>/dev/null; then
+    jq -r '.interfaces[]? | select(.["interface-type"]=="private" and (.ipv4.address // "") != "") | "\(.mac) \(.ipv4.address) \(.ipv4.netmask // "255.255.255.0")"' "$META_JSON" 2>/dev/null | \
+    while read -r pmac pip pmask; do
+      [ -n "$pmac" ] && [ -n "$pip" ] || continue
+      if ip -4 addr show | grep -Fq "inet $pip/"; then continue; fi
+      piface=$(ip -o link show | awk -v mac="$(echo "$pmac" | tr 'A-Z' 'a-z')" 'tolower($0) ~ mac { gsub(":", "", $2); print $2; exit }')
+      [ -n "$piface" ] || continue
+      prefix=$(python3 -c 'import ipaddress,sys; print(ipaddress.IPv4Network("0.0.0.0/"+sys.argv[1]).prefixlen)' "$pmask" 2>/dev/null || echo 24)
+      if command -v netplan >/dev/null 2>&1 && [ -d /etc/netplan ]; then
+        cat > "/etc/netplan/99-berth-vpc-${piface}.yaml" <<VPCEOF
+network:
+  version: 2
+  ethernets:
+    ${piface}:
+      match:
+        macaddress: "${pmac}"
+      set-name: ${piface}
+      addresses:
+        - ${pip}/${prefix}
+      mtu: 1450
+VPCEOF
+        chmod 600 "/etc/netplan/99-berth-vpc-${piface}.yaml"
+        netplan apply 2>/dev/null || true
+      else
+        ip link set dev "$piface" mtu 1450 up 2>/dev/null || true
+        ip addr replace "${pip}/${prefix}" dev "$piface" 2>/dev/null || true
+      fi
+    done
+    rm -f "$META_JSON"
+  fi
+fi
+
+# Pick the first gRPC endpoint whose TLS listener responds (prefers private VPC endpoints).
+PICKED_GRPC="$GRPC_ADDR"
+for cand in $GRPC_ADDRS; do
+  if command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    if timeout 4 openssl s_client -connect "$cand" </dev/null >/dev/null 2>&1; then
+      PICKED_GRPC="$cand"
+      break
+    fi
+  elif command -v python3 >/dev/null 2>&1; then
+    chost="${cand%%:*}"; chost="${chost#[}"; chost="${chost%%]}"
+    cport="${cand##*:}"
+    if python3 -c 'import socket,ssl,sys; c=ssl.create_default_context(); c.check_hostname=False; c.verify_mode=ssl.CERT_NONE; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),3); w=c.wrap_socket(s,server_hostname=sys.argv[1]); w.close()' "$chost" "$cport" 2>/dev/null; then
+      PICKED_GRPC="$cand"
+      break
+    fi
+  fi
+done
+
+# Auto-detect private VPC --backend-ip when connecting to a private panel endpoint.
+BACKEND_IP=""
+GRPC_HOST="${PICKED_GRPC%%:*}"
+GRPC_HOST="${GRPC_HOST#[}"; GRPC_HOST="${GRPC_HOST%%]}"
+if command -v ip >/dev/null 2>&1 && [ -n "$GRPC_HOST" ]; then
+  SRC_IP=$(ip -4 route get "$GRPC_HOST" 2>/dev/null | sed -n 's/.*src \([0-9.]*\).*/\1/p' | head -n 1 || true)
+  case "$SRC_IP" in
+    10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[0-1][0-9].*|100.12[0-7].*)
+      BACKEND_IP="$SRC_IP"
+      ;;
+  esac
+fi
 
 if ! command -v docker >/dev/null 2>&1; then
   if command -v apt-get >/dev/null 2>&1; then
@@ -332,11 +438,26 @@ if grep -q "^MESH='1'" "$INSTALL_SH" && ! command -v tailscale >/dev/null 2>&1; 
   systemctl enable --now tailscaled || true
 fi
 
-export BERTH_JOIN_TOKEN="$JOIN_TOKEN"
+set -- --panel "$PICKED_GRPC" --ca-sha256 "$CA_FP" --yes
 if [ -n "$MACHINE_NAME" ]; then
-  sh "$INSTALL_SH" --panel "$GRPC_ADDR" --ca-sha256 "$CA_FP" --hostname "$MACHINE_NAME" --yes
-else
-  sh "$INSTALL_SH" --panel "$GRPC_ADDR" --ca-sha256 "$CA_FP" --yes
+  set -- "$@" --hostname "$MACHINE_NAME"
 fi
+if [ -n "$BACKEND_IP" ]; then
+  set -- "$@" --backend-ip "$BACKEND_IP"
+fi
+export BERTH_JOIN_TOKEN="$JOIN_TOKEN"
+sh "$INSTALL_SH" "$@"
 `, panelURL, bootstrapToken), nil
+}
+
+func validGRPCAddr(s string) bool {
+	if s == "" || strings.HasPrefix(s, "-") || !strings.Contains(s, ":") {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == ':' || r == '-' || r == '[' || r == ']') {
+			return false
+		}
+	}
+	return true
 }

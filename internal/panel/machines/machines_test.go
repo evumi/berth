@@ -35,11 +35,16 @@ func (f *fakeNodeControl) RemoveNode(_ context.Context, nodeID string) error {
 	return nil
 }
 
-type fakePanelInfo struct{}
+type fakePanelInfo struct {
+	endpoints []string
+}
 
 func (fakePanelInfo) PanelURL() string      { return "https://panel.berth.test" }
 func (fakePanelInfo) GRPCAddr() string      { return "panel.berth.test:7001" }
 func (fakePanelInfo) CAFingerprint() string { return "deadbeef" }
+func (f fakePanelInfo) AgentEndpoints(context.Context) ([]string, error) {
+	return f.endpoints, nil
+}
 
 func setupTestManager(t *testing.T, caps cloudprov.Capabilities) (*machines.Manager, *fake.Provider, *fakeNodeControl, *atomic.Pointer[time.Time]) {
 	t.Helper()
@@ -595,7 +600,7 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 		Secrets:  box,
 		Registry: reg,
 		Nodes:    &fakeNodeControl{},
-		Panel:    fakePanelInfo{},
+		Panel:    fakePanelInfo{endpoints: []string{"10.77.0.3:7001"}},
 		PanelID:  "pnl-cold01",
 		Now:      func() time.Time { return now },
 	})
@@ -643,6 +648,9 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 		"https://tailscale.com/install.sh",
 		"BERTH_JOIN_TOKEN=\"$JOIN_TOKEN\"",
 		"--hostname \"$MACHINE_NAME\"",
+		"--backend-ip \"$BACKEND_IP\"",
+		"99-berth-vpc-",
+		"openssl s_client -connect",
 	} {
 		if !strings.Contains(nodeUD, want) {
 			t.Fatalf("berth_node user_data missing %q", want)
@@ -684,6 +692,9 @@ func TestColdBootUserDataAndPublicIPRefresh(t *testing.T) {
 	}
 	if exch.MachineName != mNode.Name {
 		t.Fatalf("expected MachineName %q, got %q", mNode.Name, exch.MachineName)
+	}
+	if exch.GRPCAddr != "10.77.0.3:7001" || len(exch.GRPCAddrs) != 2 || exch.GRPCAddrs[0] != "10.77.0.3:7001" || exch.GRPCAddrs[1] != "panel.berth.test:7001" {
+		t.Fatalf("expected VPC endpoint prioritized in GRPCAddrs, got addr=%q addrs=%v", exch.GRPCAddr, exch.GRPCAddrs)
 	}
 
 	// Simulate Vultr returning empty PublicIP on initial CreateInstance, then assigning an IP later.
