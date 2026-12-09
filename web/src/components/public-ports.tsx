@@ -364,6 +364,7 @@ export function PublicPortsCard({ org, svc, production, canWrite }: { org: strin
           </div>
         )}
 
+        {data.ports.length > 0 && <p className="font-desc text-xs text-description">{pp.stateHint}</p>}
         {drafts.length > 0 && hasOpenToAll && (
           <Callout tone="warn" title={pp.openWarningTitle}>
             {pp.openWarningBody}

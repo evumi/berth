@@ -617,6 +617,10 @@ func (s *server) patchService(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, r, invalid("kind", "remove public TCP/UDP ports before changing this service to a static site"))
 			return
 		}
+		if err := directPortExtraConflict("extra_ports", &next, pubPorts); err != nil {
+			s.writeError(w, r, err)
+			return
+		}
 		if dbexternal.HasDirectPorts(pubPorts) {
 			if next.Replicas > 1 {
 				s.writeError(w, r, invalid("replicas", "services with direct public ports require replicas = 1; switch ports to forwarded mode first"))

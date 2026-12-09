@@ -4,7 +4,10 @@
 //   - image, or build when the caller also names a git repository (build-only services are
 //     rejected otherwise); image wins when both are present
 //   - the first container port of ports (else expose) becomes Service.Port; host ports are
-//     never published and are reported; services with ports are public
+//     never published and are reported; services with ports are public; further TCP ports and
+//     expose entries become internal extra ports (UDP/SCTP are reported and dropped)
+//   - x-berth-kind, x-berth-otel and x-berth-public-ports (public TCP/UDP ports, allocated by
+//     the caller's Importer hooks); any other x-berth-* key is reported
 //   - environment values become encrypted variables of the service in production
 //   - command and entrypoint (an argv; the string form is split as compose-go parses it)
 //   - configs with inline content: become config files written into the container before it
@@ -65,8 +68,13 @@ type Planned struct {
 	Files []PlannedFile `json:"files,omitempty"`
 	// ComposeName is the service's name in the file.
 	ComposeName string `json:"compose_name"`
+	// PublicPorts are the public TCP/UDP ports from x-berth-public-ports; Apply creates them
+	// with host ports allocated like the public-ports API does.
+	PublicPorts []PublicPortSpec `json:"public_ports,omitempty"`
 
 	values map[string]string
+	// allocated is filled by Apply.
+	allocated []core.ServicePublicPort
 }
 
 // Values returns the variable values to store (callers encrypt them immediately).
@@ -379,64 +387,65 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 		return nil, warns, probs
 	}
 
-	// Ports.
-	for i, p := range sc.Ports {
+	var pubPorts []PublicPortSpec
+	// Ports. The first TCP container port is the service port (public through the ingress);
+	// further ones, and every expose entry, become extra ports: internal, forwarded across
+	// nodes by the service-name VIP, TCP only.
+	const maxExtraPorts = 4
+	seenExtra := map[int]bool{}
+	var extra []int
+	overflow := false
+	addExtra := func(n int) {
+		if n == svc.Port || seenExtra[n] {
+			return
+		}
+		seenExtra[n] = true
+		if len(extra) >= maxExtraPorts {
+			overflow = true
+			return
+		}
+		extra = append(extra, n)
+	}
+	for _, p := range sc.Ports {
 		if p.Published != "" || p.HostIP != "" {
 			warn("ports", fmt.Sprintf("host port %s is ignored: Berth never publishes host ports; traffic reaches the container port %d through the ingress", hostPort(p), p.Target))
 		}
-		if p.Protocol == "udp" {
-			warn("ports", fmt.Sprintf("UDP port %d is not supported (HTTP ingress only)", p.Target))
+		if proto := strings.ToLower(p.Protocol); proto != "" && proto != "tcp" {
+			warn("ports", fmt.Sprintf("%s port %d is not supported and was dropped: only TCP is routed between services and through the ingress; for a public UDP port declare it in x-berth-public-ports", strings.ToUpper(proto), p.Target))
 			continue
 		}
 		if svc.Port == 0 {
 			svc.Port = int(p.Target)
 			svc.Public = true
-		} else if int(p.Target) != svc.Port && i > 0 {
-			warn("ports", fmt.Sprintf("only the first container port (%d) is routed; port %d is reachable only inside the environment network", svc.Port, p.Target))
+		} else if int(p.Target) != svc.Port {
+			addExtra(int(p.Target))
+			warn("ports", fmt.Sprintf("only the first container port (%d) is routed through the ingress; port %d became an internal extra port, reachable by the other services of the environment like an expose entry", svc.Port, p.Target))
 		}
 	}
-	const maxExtraPorts = 4
-	if len(sc.Expose) > 0 {
-		seenExtra := map[int]bool{}
-		var extra []int
-		overflow := false
-		for _, raw := range sc.Expose {
-			portStr, proto, hasProto := strings.Cut(strings.TrimSpace(raw), "/")
-			if hasProto {
-				proto = strings.ToLower(strings.TrimSpace(proto))
-				if proto == "udp" {
-					warn("expose", fmt.Sprintf("UDP port %s is not supported", strings.TrimSpace(raw)))
-					continue
-				}
-				if proto != "" && proto != "tcp" {
-					continue
-				}
-			}
-			n, err := strconv.Atoi(strings.TrimSpace(portStr))
-			if err != nil || n < 1 || n > 65535 {
+	for _, raw := range sc.Expose {
+		portStr, proto, hasProto := strings.Cut(strings.TrimSpace(raw), "/")
+		if hasProto {
+			if proto = strings.ToLower(strings.TrimSpace(proto)); proto != "" && proto != "tcp" {
+				warn("expose", fmt.Sprintf("%s port %s is not supported and was dropped: ports between services are forwarded over TCP only; for a public UDP port declare it in x-berth-public-ports", strings.ToUpper(proto), strings.TrimSpace(raw)))
 				continue
 			}
-			if svc.Port == 0 {
-				svc.Port = n
-				continue
-			}
-			if n == svc.Port || seenExtra[n] {
-				continue
-			}
-			seenExtra[n] = true
-			if len(extra) >= maxExtraPorts {
-				overflow = true
-				continue
-			}
-			extra = append(extra, n)
 		}
-		if overflow {
-			warn("expose", fmt.Sprintf("at most %d additional exposed ports are published; extra ports beyond the first %d were ignored", maxExtraPorts, maxExtraPorts))
+		n, err := strconv.Atoi(strings.TrimSpace(portStr))
+		if err != nil || n < 1 || n > 65535 {
+			continue
 		}
-		if len(extra) > 0 {
-			sort.Ints(extra)
-			svc.ExtraPorts = extra
+		if svc.Port == 0 {
+			svc.Port = n
+			continue
 		}
+		addExtra(n)
+	}
+	if overflow {
+		warn("expose", fmt.Sprintf("at most %d additional internal ports are published; extra ports beyond the first %d were ignored", maxExtraPorts, maxExtraPorts))
+	}
+	if len(extra) > 0 {
+		sort.Ints(extra)
+		svc.ExtraPorts = extra
 	}
 
 	// Environment: every value is stored as an encrypted variable.
@@ -589,9 +598,35 @@ func mapService(name string, sc types.ServiceConfig, project *types.Project, opt
 			fail("x-berth-kind must be grpc or http")
 		}
 	}
+	if raw, ok := sc.Extensions["x-berth-public-ports"]; ok && raw != nil {
+		specs, err := parsePublicPorts(raw)
+		if err != nil {
+			fail("x-berth-public-ports: " + err.Error())
+		} else {
+			pubPorts = specs
+		}
+	}
+	for _, k := range sortedKeys(sc.Extensions) {
+		if strings.HasPrefix(k, "x-berth-") && !knownServiceExtensions[k] {
+			warn(k, fmt.Sprintf("%s is not a known Berth extension and was ignored; known extensions: %s", k, strings.Join(sortedKeys(knownServiceExtensions), ", ")))
+		}
+	}
+	if len(pubPorts) > 0 {
+		switch {
+		case svc.Kind == core.ServiceGRPC:
+			fail("x-berth-public-ports cannot be combined with x-berth-kind: grpc (gRPC is routed through the ingress)")
+		case svc.Replicas > 1:
+			fail("x-berth-public-ports publishes direct host ports, which need a single replica: remove deploy.replicas")
+		}
+		for _, pp := range pubPorts {
+			if pp.Protocol == core.PublicPortTCP && pp.ContainerPort != svc.Port && seenExtra[pp.ContainerPort] {
+				fail(fmt.Sprintf("x-berth-public-ports: container port %d is also an internal port (expose or a second ports entry); a public port cannot also be an internal extra port: remove it from expose/ports and keep it in x-berth-public-ports", pp.ContainerPort))
+			}
+		}
+	}
 	files := mapConfigs(sc, project, &svc, fail)
 	svc.Defaults()
-	p := &Planned{Service: svc, DependsOn: deps, ComposeName: name, values: values, Files: files}
+	p := &Planned{Service: svc, DependsOn: deps, ComposeName: name, values: values, Files: files, PublicPorts: pubPorts}
 	p.Variables = sortedKeys(values)
 	if p.Variables == nil {
 		p.Variables = []string{}
@@ -813,4 +848,83 @@ func parseComposeOTel(raw any) (*core.ServiceOTel, error) {
 func IsError(err error) bool {
 	var e *Error
 	return errors.As(err, &e)
+}
+
+// knownServiceExtensions are the x-berth-* service keys mapService reads.
+var knownServiceExtensions = map[string]bool{"x-berth-otel": true, "x-berth-kind": true, "x-berth-public-ports": true}
+
+// PublicPortSpec names one public port by its container port.
+type PublicPortSpec struct {
+	ContainerPort int                     `json:"container_port"`
+	Protocol      core.PublicPortProtocol `json:"protocol"`
+}
+
+// parsePublicPorts decodes x-berth-public-ports: a list of "2222", 2222, "2222/tcp" or
+// "53/udp" naming container ports.
+func parsePublicPorts(raw any) ([]PublicPortSpec, error) {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("must be a list such as [\"2222/tcp\", \"53/udp\"]")
+	}
+	if len(list) > core.MaxPublicPortsPerService {
+		return nil, fmt.Errorf("at most %d public ports per service", core.MaxPublicPortsPerService)
+	}
+	seen := map[PublicPortSpec]bool{}
+	var out []PublicPortSpec
+	for _, it := range list {
+		var str string
+		switch v := it.(type) {
+		case string:
+			str = strings.TrimSpace(v)
+		case int:
+			str = strconv.Itoa(v)
+		case int64:
+			str = strconv.FormatInt(v, 10)
+		case float64:
+			str = strconv.FormatFloat(v, 'f', -1, 64)
+		default:
+			return nil, fmt.Errorf("entries must be strings such as \"2222/tcp\"")
+		}
+		portStr, proto, _ := strings.Cut(str, "/")
+		n, err := strconv.Atoi(strings.TrimSpace(portStr))
+		if err != nil || n < 1 || n > 65535 {
+			return nil, fmt.Errorf("%q is not a container port between 1 and 65535", str)
+		}
+		spec := PublicPortSpec{ContainerPort: n, Protocol: core.PublicPortTCP}
+		switch strings.ToLower(strings.TrimSpace(proto)) {
+		case "", "tcp":
+		case "udp":
+			spec.Protocol = core.PublicPortUDP
+		default:
+			return nil, fmt.Errorf("%q: the protocol must be tcp or udp", str)
+		}
+		if seen[spec] {
+			return nil, fmt.Errorf("%s/%d is listed twice", spec.Protocol, n)
+		}
+		seen[spec] = true
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+// AllocatedPublicPort is a public port Apply created.
+type AllocatedPublicPort struct {
+	Service       string                  `json:"service"`
+	ContainerPort int                     `json:"container_port"`
+	Protocol      core.PublicPortProtocol `json:"protocol"`
+	HostPort      int                     `json:"host_port"`
+	Mode          core.PublicPortMode     `json:"mode"`
+}
+
+// AllocatedPublicPorts lists the public ports Apply created, by service slug. The host port is
+// final unless it is taken on the node the service is placed on at first deploy, in which case
+// the next free one is used; read the public-ports API for the live value.
+func (pl *Plan) AllocatedPublicPorts() []AllocatedPublicPort {
+	var out []AllocatedPublicPort
+	for _, p := range pl.Services {
+		for _, a := range p.allocated {
+			out = append(out, AllocatedPublicPort{Service: p.Service.Slug, ContainerPort: a.ContainerPort, Protocol: a.Protocol, HostPort: a.HostPort, Mode: a.Mode})
+		}
+	}
+	return out
 }

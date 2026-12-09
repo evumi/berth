@@ -7,12 +7,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/moby/moby/client"
 
+	"github.com/evumi/berth/internal/agent/engine"
 	"github.com/evumi/berth/internal/agentpb"
 )
 
@@ -206,5 +208,25 @@ func TestDiagnoseInstanceRefusals(t *testing.T) {
 				t.Fatalf("err = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// On Podman the compat inspect reports the runtime as "oci"; the answer names the runtime the
+// native inspect reports, and a gVisor container gets the note about its process list.
+func TestDiagnoseInstancePodmanRuntime(t *testing.T) {
+	r := diagEngine(t, func(c map[string]any) {
+		c["HostConfig"] = map[string]any{"Runtime": "oci", "Memory": 512 << 20}
+	})
+	lp := newPodmanFake(t, "/usr/local/bin/runsc")
+	r.libpod = engine.NewLibpod(lp.host)
+	out, err := r.DiagnoseInstance(context.Background(), &agentpb.DiagnoseInstance{InstanceId: "ins_1", ContainerId: "ctr1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Runtime != "runsc" {
+		t.Fatalf("runtime %q, want runsc from the native inspect", out.Runtime)
+	}
+	if !slices.ContainsFunc(out.Notes, func(n string) bool { return strings.Contains(n, "gVisor") }) {
+		t.Fatalf("no gVisor note: %v", out.Notes)
 	}
 }

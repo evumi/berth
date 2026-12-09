@@ -17,6 +17,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"maps"
+	"math/big"
 	"net/url"
 	"regexp"
 	"slices"
@@ -50,7 +51,7 @@ type Text struct {
 type Variable struct {
 	Key         string `yaml:"key" json:"key"`
 	Description Text   `yaml:"description" json:"description"`
-	Generate    string `yaml:"generate,omitempty" json:"generate,omitempty"` // password | secret | uuid | base64 | bcrypt
+	Generate    string `yaml:"generate,omitempty" json:"generate,omitempty"` // password | password_symbols | secret | uuid | base64 | bcrypt
 	// From names the variable a derived generator (bcrypt) hashes. Only valid with a derived
 	// generator; it must name another variable of the template that is not derived itself.
 	From     string  `yaml:"from,omitempty" json:"from,omitempty"`
@@ -313,7 +314,7 @@ func loadWith(fsys fs.FS, strict bool) ([]Template, error) {
 		}
 		for _, v := range t.Variables {
 			switch v.Generate {
-			case "", "password", "secret", "uuid", "base64", "bcrypt":
+			case "", "password", "password_symbols", "secret", "uuid", "base64", "bcrypt":
 			default:
 				return nil, fmt.Errorf("template %s: variable %s: unknown generator %q", t.ID, v.Key, v.Generate)
 			}
@@ -681,6 +682,8 @@ func generate(kind string) string {
 	switch kind {
 	case "password":
 		return databases.Password(24)
+	case "password_symbols":
+		return passwordWithSymbols(24)
 	case "uuid":
 		b := make([]byte, 16)
 		_, _ = rand.Read(b)
@@ -696,6 +699,52 @@ func generate(kind string) string {
 		b := make([]byte, 32)
 		_, _ = rand.Read(b)
 		return hex.EncodeToString(b)
+	}
+}
+
+const (
+	// PasswordSymbols are the symbols of generate: password_symbols. None of them is special in
+	// a shell-free env value, YAML, Compose interpolation ($) or URL userinfo (@ : / ? # %).
+	PasswordSymbols = "-_.~!*+="
+	alnumChars      = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+)
+
+// passwordWithSymbols draws n characters that always include an upper-case letter, a lower-case
+// letter, a digit and a symbol (apps with a password policy refuse plain alphanumerics). The
+// first character is alphanumeric so the value never looks like a flag. A draw missing a class
+// is repeated, which keeps the rest uniform.
+func passwordWithSymbols(n int) string {
+	all := alnumChars + PasswordSymbols
+	pick := func(set string) byte {
+		v, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
+		if err != nil {
+			panic("templates: crypto/rand failed: " + err.Error())
+		}
+		return set[v.Int64()]
+	}
+	b := make([]byte, n)
+	for {
+		var upper, lower, digit, symbol bool
+		for i := range b {
+			if i == 0 {
+				b[i] = pick(alnumChars)
+			} else {
+				b[i] = pick(all)
+			}
+			switch c := b[i]; {
+			case c >= 'A' && c <= 'Z':
+				upper = true
+			case c >= 'a' && c <= 'z':
+				lower = true
+			case c >= '0' && c <= '9':
+				digit = true
+			default:
+				symbol = true
+			}
+		}
+		if upper && lower && digit && symbol {
+			return string(b)
+		}
 	}
 }
 
@@ -752,6 +801,9 @@ type Result struct {
 	Commit      string             `json:"commit,omitempty"`
 	Deployment  *core.Deployment   `json:"deployment,omitempty"`
 	Planned     []*compose.Planned `json:"planned,omitempty"`
+	// PublicPorts are the public TCP/UDP ports the template's x-berth-public-ports created,
+	// with their host ports.
+	PublicPorts []compose.AllocatedPublicPort `json:"public_ports,omitempty"`
 	// Database is the first newly created database, kept for callers that only know about a
 	// single database; Databases lists every one a "new" bind created, in template order.
 	Database  *core.Service  `json:"database,omitempty"`
@@ -1171,6 +1223,7 @@ func (in *Installer) Install(ctx context.Context, orgID, projectID, by string, t
 			return err
 		}
 		res.Services = created
+		res.PublicPorts = plan.AllocatedPublicPorts()
 		// Commit every resolved bind now that its service actually exists (created is in plan
 		// order, matching the planIndex each pending entry was resolved against above). Only
 		// store writes happen here - a postgres bind's agent round trip already ran before this

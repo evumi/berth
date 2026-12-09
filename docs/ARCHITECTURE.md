@@ -712,6 +712,12 @@ before the result on the same stream, so the panel drains them without waiting; 
 sends none and the log has only the panel's lines. Services without a port are not health
 checked, so their log has no container output.
 
+**Deployment concurrency** (`concurrencyLimit` in `internal/panel/deploy/orchestrator.go`). The
+panel runs at most N deployments at once, on top of the per-service (one at a time) and per-node
+rules. `--deploy-concurrency` / `BERTH_DEPLOY_CONCURRENCY` (0 to 256) sets N exactly. At 0, the
+default, N is 2 per online connected node, at least 4 and at most 16, evaluated at every dispatch
+so nodes joining or leaving count at once. The queued event reports the limit in force.
+
 **Deployment log retention** (`internal/panel/deploy/retention.go`). Deployment rows are kept
 forever (history, rollback). Their build logs (`build_logs`) and timelines (`deploy_events`)
 are kept per (service, environment) only for deployments that are among the newest

@@ -39,7 +39,9 @@ type Config struct {
 	// CancelPoll is how often an active deployment re-reads its status to notice a cancel
 	// (default 1 s; every Kick also triggers a re-read).
 	CancelPoll time.Duration
-	// Concurrency is the number of deployments processed at once (default 4).
+	// Concurrency is the number of deployments processed at once. Zero (the default) scales
+	// with the cluster: 2 per online node, at least 4 and at most 16, evaluated at every
+	// dispatch. A positive value is used as it is.
 	Concurrency int
 	// LocalImagePrefix marks images built by Berth that exist only in the build node's Docker
 	// store (P0 has no registry): they are never pulled and their instances stay on the nodes
@@ -126,9 +128,6 @@ func (c *Config) defaults() {
 	}
 	if c.CancelPoll == 0 {
 		c.CancelPoll = time.Second
-	}
-	if c.Concurrency == 0 {
-		c.Concurrency = 4
 	}
 	if c.LocalImagePrefix == "" {
 		c.LocalImagePrefix = "berth/"
@@ -503,6 +502,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		_, err := o.placer.BuildNode(ctx, scheduler.BuildOpts{NeedWorker: true, AllowCordoned: true})
 		noWorker = errors.Is(err, scheduler.ErrNoNode)
 	}
+	limit := o.concurrencyLimit(ctx)
 	for _, k := range keys {
 		g := groups[k]
 		sort.SliceStable(g, func(i, j int) bool { return g[i].CreatedAt.Before(g[j].CreatedAt) })
@@ -525,7 +525,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 		busy := cur != nil || held
 		own := cur != nil && cur.dep == newest.ID // its own run, which has not left "queued" yet
 		running := len(o.active) - o.parked
-		full := running >= o.cfg.Concurrency
+		full := running >= limit
 		if busy || full || ctx.Err() != nil {
 			o.mu.Unlock()
 			if ctx.Err() == nil {
@@ -538,7 +538,7 @@ func (o *Orchestrator) dispatch(ctx context.Context) {
 				case busy:
 					o.noteQueued(ctx, newest, "busy", "Waiting for the deployment of this service that is already running to finish; deployments of one service run one at a time.")
 				default:
-					o.noteQueued(ctx, newest, "slots", fmt.Sprintf("Waiting for a free deployment slot: %d of %d deployments are running (the panel runs at most %d at once). This one starts as soon as one finishes.", running, o.cfg.Concurrency, o.cfg.Concurrency))
+					o.noteQueued(ctx, newest, "slots", fmt.Sprintf("Waiting for a free deployment slot: %d of %d deployments are running (the panel runs at most %d at once). This one starts as soon as one finishes.", running, limit, limit))
 				}
 			}
 			continue
@@ -975,12 +975,13 @@ func (o *Orchestrator) parkRemote() (resume func(context.Context) error, release
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+			limit := o.concurrencyLimit(ctx)
 			o.mu.Lock()
 			if !parked {
 				o.mu.Unlock()
 				return nil
 			}
-			if len(o.active)-o.parked < o.cfg.Concurrency {
+			if len(o.active)-o.parked < limit {
 				o.parked--
 				parked = false
 				o.mu.Unlock()
@@ -997,4 +998,29 @@ func (o *Orchestrator) parkRemote() (resume func(context.Context) error, release
 		}
 	}
 	return resume, release
+}
+
+// Bounds of the automatic deployment limit: per online node, floor and ceiling.
+const (
+	autoConcurrencyPerNode = 2
+	autoConcurrencyMin     = 4
+	autoConcurrencyMax     = 16
+)
+
+// concurrencyLimit is the number of deployments that may run at once. An explicit
+// Config.Concurrency is returned as set; otherwise it follows the nodes that are online and
+// connected now, so nodes joining or leaving change it without a restart.
+func (o *Orchestrator) concurrencyLimit(ctx context.Context) int {
+	if o.cfg.Concurrency > 0 {
+		return o.cfg.Concurrency
+	}
+	online := 0
+	if nodes, err := o.store.System().ListNodes(ctx); err == nil {
+		for _, n := range nodes {
+			if n.Status == core.NodeOnline && o.agents.Connected(n.ID) {
+				online++
+			}
+		}
+	}
+	return min(max(online*autoConcurrencyPerNode, autoConcurrencyMin), autoConcurrencyMax)
 }

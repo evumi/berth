@@ -1479,7 +1479,7 @@ export interface TemplateVariable {
   key: string
   description: LocalText
   /** Created server side when no value is given. */
-  generate?: 'password' | 'secret' | 'uuid' | 'base64'
+  generate?: 'password' | 'password_symbols' | 'secret' | 'uuid' | 'base64' | 'bcrypt'
   default?: string
   required: boolean
 }

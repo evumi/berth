@@ -566,9 +566,11 @@ Service body rules:
   measured load, see "Scaling and autoscaling" below. PATCH replaces it as a whole (a target
   left out is a target removed); `null` turns it off.
 - `extra_ports` (optional, array of up to 4 distinct internal container ports 1–65535, never
-  duplicating `port`): additional internal ports published on the service's backend address and
+  duplicating `port`): additional internal TCP ports published on the service's backend address and
   east-west proxy (for example OTLP `4317`/`4318` imported from Docker Compose `expose:` on
-  self-hosted collector services).
+  self-hosted collector services). TCP only: east-west forwarding has no UDP. A TCP port that is
+  also a direct public port is refused with 422 on PATCH (and `PUT .../public-ports` refuses the
+  reverse), because the container cannot publish one port both ways.
 - `otel` (default `null`): per-service OpenTelemetry settings (`{mode?: "auto"|"on"|"off",
   service_name?, protocol?: "http/protobuf"|"grpc", traces_sampler_ratio? (0–1, default 0.1),
   slow_threshold_ms? (0–60000, default 500), store_normal_ratio? (0–1, default 0.1),
@@ -2311,7 +2313,7 @@ they were). A browser already signed in as a member keeps that login.
 
 | Method | Path | Body / notes |
 |---|---|---|
-| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, category?, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|secret\|uuid\|base64\|bcrypt, from?, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped. `category` is optional, one of `ai, analytics, automation, cms, communication, database, development, files, finance, identity, media, monitoring, productivity, search, security, other` (a built-in template or a custom install with any other value is refused; in the remote catalog an unknown value is dropped with a warning, so a later catalog may add categories). The remote catalog is decoded leniently: a field this panel version does not know is ignored (the built-in catalog and custom installs stay strict), so a catalog may add fields once panels that tolerate them are out. Integrity does not depend on the decoder: the pointer (signed when required) names the catalog's sha256 and size |
+| GET | `/templates` | `{items: [{id, name, description: {en, zh}, icon, category?, website, services: [names], images?: {COMPOSE_SERVICE: image}, database?: {name, kind, link_to}, databases?: [{name, kind, link_to, env_prefix, bind: new\|existing\|either, pool_mode?: transaction\|session}], duckdb?: {service, mount_path?, r2?: {bucket, endpoint, region?, prefix, access_key_id, secret_access_key}}, variables: [{key, description: {en, zh}, generate?: password\|password_symbols\|secret\|uuid\|base64\|bcrypt, from?, default?, required}], source: builtin\|remote, commit?}]}`. `remote` templates come from `--template-catalog-url` (env `BERTH_TEMPLATE_CATALOG_URL`, the https `<base>/v1/latest.json` pointer; default the official catalog `https://releases.evumi.dev/berth-templates/v1/latest.json`, `off` disables it) and pass the same validation as built-in ones; `commit` is the remote catalog's source commit, and a remote id that matches a built-in one is dropped. `category` is optional, one of `ai, analytics, automation, cms, communication, database, development, files, finance, identity, media, monitoring, productivity, search, security, other` (a built-in template or a custom install with any other value is refused; in the remote catalog an unknown value is dropped with a warning, so a later catalog may add categories). The remote catalog is decoded leniently: a field this panel version does not know is ignored (the built-in catalog and custom installs stay strict), so a catalog may add fields once panels that tolerate them are out. Integrity does not depend on the decoder: the pointer (signed when required) names the catalog's sha256 and size |
 | POST | `/orgs/{org}/projects/{project}/templates/{template}` | member: `{variables?: {KEY: value}, databases?: {ENV_PREFIX: {mode: "new"\|"existing", service_id?}}, registry_credentials?: {COMPOSE_SERVICE: credential_id}}` → 201 `{services, database?, databases?, bound?, warnings}`. Secrets marked `generate` are created server side (given values win); a generated `password` is 24 alphanumeric characters and always contains an upper-case letter, a lower-case letter and a digit (so an application's password policy accepts it; database passwords follow the same rule); unknown keys and missing `required` ones are 422. `?dry_run=1` → 200 `{services: [], planned, database?, databases?, bound?, warnings}` without writing |
 | POST | `/orgs/{org}/projects/{project}/custom-template` | platform admin (403 otherwise; bearer scope `platform:admin`): install a template that is not in any catalog. `{template: "<template YAML>", variables?, databases?, registry_credentials?, variable_environment?}` (the last four exactly as above) → 201 / `?dry_run=true` 200 like the catalog install. The document goes through the same strict loader as the built-in catalog (unknown fields, unpinned images, bad `category`, bad `from`, ... are 422 `field: template` with the loader's own message) and the same installer, quota and plan checks. The whole body is limited to 256 KiB (413). The project is looked up in the org first (404). Audited as `service.create` with `custom_template: true` in the metadata, never a value. The CLI is `berth project install-custom-template --template-file FILE [--dry-run true]` |
 
@@ -2379,7 +2381,11 @@ A compose entry's `duckdb` gives the named compose service a DuckDB database (`d
 Its `r2` names template variables: when the bucket variable is filled the database uses
 `storage: "r2"` and the endpoint, prefix and both credential variables are required (422
 naming the missing one), otherwise `local`. `generate: base64` makes a 32-byte key in
-standard base64.
+standard base64. `generate: password` is 24 letters and digits (at least one of each case and a
+digit); `generate: password_symbols` is 24 characters with an upper-case letter, a lower-case
+letter, a digit and at least one symbol from `-_.~!*+=` (for apps whose password policy demands
+a special character). The symbols are safe in env values, YAML, Compose interpolation and URL
+userinfo, and the first character is always alphanumeric.
 
 A variable with `generate: bcrypt` is derived: `from: OTHER_KEY` names another variable of the
 template that is not derived itself (422 at load otherwise, and `from` is refused on every other
@@ -2773,8 +2779,26 @@ process environment (unset variables become empty and are reported).
 - `image`, or `build` when `repo_url` is given (git service; `build.context` → `subdir`,
   `build.dockerfile` → `dockerfile_path`). Build-only services without `repo_url` are rejected.
   Image wins when both are set.
-- `ports`: the first container port becomes the service port and makes it public; host ports are
-  never published and are reported. `expose` alone gives an internal port.
+- `ports`: the first TCP container port becomes the service port and makes it public; host ports
+  are never published and are reported. Every further distinct TCP container port, and every
+  `expose` entry, becomes an `extra_ports` entry: an internal port reachable by the other
+  services of the environment through the service name (forwarded across nodes), at most 4. `expose`
+  alone gives an internal service port. UDP and SCTP entries (`53/udp`) in `ports` or `expose`
+  are reported and dropped: between services only TCP is forwarded. A port that is a direct public
+  port as well cannot also be an extra port (see "Public TCP/UDP port exposure").
+- `x-berth-public-ports: ["2222/tcp", "53/udp"]` on a service names container ports (`tcp` is the
+  default protocol, at most 8) to publish on the node as public TCP/UDP ports, in direct mode: the
+  same rows `PUT .../public-ports` creates, with host ports allocated like that API allocates them
+  (auto range, quota `max_public_ports` checked, 422 otherwise). The service needs one replica and
+  must not be `x-berth-kind: grpc`; a TCP port listed here cannot also be in `expose` or a second
+  `ports` entry (422), a UDP port may. The import and template install results carry
+  `public_ports: [{service, container_port, protocol, host_port, mode}]` (a dry run lists the
+  requested `container_port`/`protocol` under `planned[].public_ports`). The host port is kept at the
+  first deploy unless another service holds it on the node chosen then; read the public-ports API for
+  the live value. The node's cloud firewall must still allow it. Edit rules, allowlists or switch to
+  forwarded mode afterwards with `PUT .../public-ports`.
+- Any other `x-berth-*` key on a service is reported (naming it and the known ones: `x-berth-kind`,
+  `x-berth-otel`, `x-berth-public-ports`) and ignored.
 - `environment`: every value becomes an encrypted variable of that service in production.
   Lowercase keys are accepted (some images need them, e.g. Ghost's `database__client`).
 - `command` and `entrypoint` are kept as argv lists (a string `entrypoint` is split by
@@ -4875,6 +4899,19 @@ Exposes non-HTTP TCP/UDP ports on ordinary services via Phase 1 Direct (host por
 service's worker node) or Phase 2 Forwarded (L4 TCP forwarder on a chosen ingress/listener node
 forwarding over the node mesh to the worker). Default allocatable range is `20000–29999` plus
 optional platform-allowlisted custom ports.
+
+`host_port` (optional, 0 = auto) must be in the auto range `20000–29999`, or in the platform
+allowlist (`allowed_custom_public_ports`, a platform admin sets it; empty by default). Ports below
+1024 (so 22, 25, 53, 80, 443), the platform's reserved ports and the ephemeral range
+`32768–60999` are never allowed. Anything else is a 422 naming this rule. A direct TCP public port
+on a container port that is also one of the service's `extra_ports` is a 422 too: remove it from
+`extra_ports`, or use `mode: "forwarded"`.
+
+`state` of a port: `active` (direct) and `serving` (forwarded) mean the node listens and forwards
+the port. They do not mean it is reachable from the internet: Berth cannot see the cloud provider's
+firewall or security group, which must allow the host port (the `cloud_firewall` warning is always
+returned with the ports). A cloud firewall that drops everything but 22, 80 and 443 makes an `active`
+port time out. Templates declare public ports with `x-berth-public-ports` (see "Compose mapping").
 
 | Method | Path | Role / Scope | Body / notes |
 |---|---|---|---|

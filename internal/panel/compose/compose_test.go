@@ -493,3 +493,89 @@ services:
 		t.Fatalf("bad kind: %v", err)
 	}
 }
+
+func warningMessage(p *Plan, service, key string) string {
+	for _, w := range p.Warnings {
+		if w.Service == service && w.Key == key {
+			return w.Message
+		}
+	}
+	return ""
+}
+
+// A second ports entry is an internal extra port, exactly like expose, and the warning says so.
+func TestSecondPortsEntryBecomesExtraPort(t *testing.T) {
+	p := parse(t, "services:\n  forgejo:\n    image: f:1\n    ports: [\"3000\", \"2222\", \"2222\", \"3000\"]\n    expose: [\"2222\", \"9000\"]\n", Options{})
+	s := find(p, "forgejo").Service
+	if s.Port != 3000 || !s.Public || len(s.ExtraPorts) != 2 || s.ExtraPorts[0] != 2222 || s.ExtraPorts[1] != 9000 {
+		t.Fatalf("port %d extra %v", s.Port, s.ExtraPorts)
+	}
+	if m := warningMessage(p, "forgejo", "ports"); !strings.Contains(m, "internal extra port") || strings.Contains(m, "only inside the environment network") {
+		t.Fatalf("warning: %q", m)
+	}
+}
+
+// UDP and SCTP between services are not forwarded: they are dropped with a warning, never
+// turned into TCP extra ports.
+func TestUDPAndSCTPPortsAreDroppedWithWarning(t *testing.T) {
+	p := parse(t, "services:\n  dns:\n    image: d:1\n    ports: [\"3000\", \"5353:53/udp\"]\n    expose: [\"53\", \"53/udp\", \"7000/sctp\"]\n", Options{})
+	s := find(p, "dns").Service
+	if len(s.ExtraPorts) != 1 || s.ExtraPorts[0] != 53 {
+		t.Fatalf("extra %v, want only the TCP 53", s.ExtraPorts)
+	}
+	n := 0
+	for _, w := range p.Warnings {
+		if w.Service == "dns" && (w.Key == "expose" || w.Key == "ports") && strings.Contains(w.Message, "x-berth-public-ports") {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("want 3 unsupported-protocol warnings, got %d: %+v", n, p.Warnings)
+	}
+}
+
+func TestUnknownBerthExtensionWarns(t *testing.T) {
+	p := parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"80\"]\n    x-berth-knid: grpc\n    x-other: 1\n    x-berth-kind: http\n", Options{})
+	m := warningMessage(p, "a", "x-berth-knid")
+	if !strings.Contains(m, "x-berth-knid") || !strings.Contains(m, "x-berth-kind") || !strings.Contains(m, "x-berth-public-ports") || !strings.Contains(m, "x-berth-otel") {
+		t.Fatalf("warning: %q", m)
+	}
+	if hasWarning(p, "a", "x-berth-kind") || hasWarning(p, "a", "x-other") {
+		t.Fatalf("known or foreign extension warned: %+v", p.Warnings)
+	}
+}
+
+func TestPublicPortsExtension(t *testing.T) {
+	p := parse(t, "services:\n  dns:\n    image: d:1\n    ports: [\"3000\"]\n    x-berth-public-ports: [\"2222/tcp\", \"53/udp\", 2223, \"25\"]\n", Options{})
+	got := find(p, "dns").PublicPorts
+	want := []PublicPortSpec{{2222, core.PublicPortTCP}, {53, core.PublicPortUDP}, {2223, core.PublicPortTCP}, {25, core.PublicPortTCP}}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %+v want %+v", got, want)
+		}
+	}
+	for name, doc := range map[string]string{
+		"not a list":   "x-berth-public-ports: 2222",
+		"bad protocol": "x-berth-public-ports: [\"2222/sctp\"]",
+		"bad port":     "x-berth-public-ports: [\"70000\"]",
+		"duplicate":    "x-berth-public-ports: [\"22\", \"22/tcp\"]",
+		"expose clash": "expose: [\"2222\"]\n    x-berth-public-ports: [\"2222\"]",
+		"replicas":     "deploy: {replicas: 2}\n    x-berth-public-ports: [\"2222\"]",
+		"grpc":         "x-berth-kind: grpc\n    x-berth-public-ports: [\"2222\"]",
+		"too many":     "x-berth-public-ports: [\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]",
+	} {
+		_, err := Parse(context.Background(), []byte("services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    "+doc+"\n"), Options{})
+		if err == nil || !strings.Contains(err.Error(), "x-berth-public-ports") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+	if _, err := Parse(context.Background(), []byte("services:\n  a:\n    image: a:1\n    ports: [\"3000\", \"2222\"]\n    x-berth-public-ports: [\"2222\"]\n"), Options{}); err == nil || !strings.Contains(err.Error(), "x-berth-public-ports") {
+		t.Errorf("second ports entry clash: %v", err)
+	}
+	// The same container port may be the service port and public (HTTP and TCP), and a UDP port
+	// may share a number with an internal TCP extra port.
+	parse(t, "services:\n  a:\n    image: a:1\n    ports: [\"3000\"]\n    expose: [\"53\"]\n    x-berth-public-ports: [\"3000\", \"53/udp\"]\n", Options{})
+}

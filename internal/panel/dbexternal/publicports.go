@@ -45,6 +45,18 @@ var (
 	ErrServicePortTaken     = fmt.Errorf("port is already in use on this node: %w", core.ErrConflict)
 )
 
+// servicePortRangeError is ErrPortRange with the rule that applies to a service host port
+// (the database message, "between 1024 and 65535", would hide the allowlist).
+type servicePortRangeError struct{}
+
+func (servicePortRangeError) Error() string {
+	return fmt.Sprintf("host_port must be 0 (automatic) or in %d-%d, or a port a platform admin has allowed; ports below %d and above %d are never allowed", AutoMin, AutoMax, MinPort, MaxPort)
+}
+
+func (servicePortRangeError) Is(target error) bool {
+	return target == ErrPortRange || target == core.ErrInvalid
+}
+
 // ParseCustomPortRanges parses a comma-separated list of host ports and inclusive ranges
 // (e.g. "1883,25565,19132,30000-30100"). It refuses any port <1024, >65535, in the ephemeral
 // range, in the preview gateway range, or in the fixed reserved platform ports (including 22,
@@ -121,6 +133,9 @@ func ParseCustomPortRanges(raw string, pol Policy) ([]PortRange, string, error) 
 // AutoMin..AutoMax must match custom and pass pol.Allowed (hard-blocking <1024 and platform ports).
 func (p Policy) AllowedForService(port int, custom []PortRange) error {
 	if err := p.Allowed(port); err != nil {
+		if errors.Is(err, ErrPortRange) {
+			return servicePortRangeError{}
+		}
 		return err
 	}
 	if port >= AutoMin && port <= AutoMax {

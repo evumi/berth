@@ -62,6 +62,13 @@ func (r *Runtime) DiagnoseInstance(ctx context.Context, req *agentpb.DiagnoseIns
 		out.Runtime = ins.HostConfig.Runtime
 		out.MemoryLimitBytes = ins.HostConfig.Memory
 	}
+	// Podman's compat inspect always says "oci": its native inspect names the real runtime
+	// (as checkRuntime reads it), which decides the gVisor note below.
+	if r.libpod != nil {
+		if c, err := r.libpod.Inspect(ctx, ins.ID); err == nil && c.OCIRuntime != "" {
+			out.Runtime = c.RuntimeName()
+		}
+	}
 	running := ins.State.Running && !ins.State.Paused && !ins.State.Restarting
 
 	if im, err := r.cli.ImageInspect(ctx, ins.Image); err == nil {

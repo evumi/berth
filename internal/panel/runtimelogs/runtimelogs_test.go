@@ -678,3 +678,109 @@ func TestFoldIndexAllDoesNotAllocate(t *testing.T) {
 		t.Fatalf("matches %v", got)
 	}
 }
+
+// liveSource follows like an agent: the test feeds lines, the stream ends on ctx or close.
+type liveSource struct {
+	feed chan core.LogLine
+}
+
+func (s *liveSource) ServiceLogs(ctx context.Context, _, _, _ string, _ core.LogOptions) (<-chan core.LogLine, error) {
+	out := make(chan core.LogLine)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case l, ok := <-s.feed:
+				if !ok {
+					return
+				}
+				select {
+				case out <- l:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+func runCollector(t *testing.T, c *Collector) (stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { c.Run(ctx); close(done) }()
+	return func() { cancel(); <-done }
+}
+
+func storedLines(t *testing.T, st *memstore.Store, f *fixture, want int) []string {
+	t.Helper()
+	var got []string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		p, err := Search(context.Background(), st.Org(f.org), f.query())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = got[:0]
+		for _, it := range p.Items {
+			got = append(got, it.Line)
+		}
+		if len(got) >= want {
+			break
+		}
+	}
+	return got
+}
+
+func TestCollectorKeepsLinesWithTheSameTimestamp(t *testing.T) {
+	st := memstore.New()
+	f := newFixture(t, st, "org_a")
+	base := time.Unix(5000, 0).UTC()
+	panicAt := base.Add(2 * time.Second)
+	src := &fakeSource{lines: map[string][]core.LogLine{f.inst.ID: {
+		{InstanceID: f.inst.ID, At: base.Add(time.Second), Line: "starting"},
+		{InstanceID: f.inst.ID, At: panicAt, Stderr: true, Line: "thread 'main' panicked at src/main.rs:1:1:"},
+		{InstanceID: f.inst.ID, At: panicAt, Stderr: true, Line: "ZO_ROOT_USER_PASSWORD is too weak"},
+		{InstanceID: f.inst.ID, At: panicAt, Stderr: true, Line: "note: run with RUST_BACKTRACE=1"},
+	}}}
+	c := New(st, src, nil, Config{Scan: 10 * time.Millisecond, Flush: 10 * time.Millisecond, Now: func() time.Time { return base }})
+	stop := runCollector(t, c)
+	got := storedLines(t, st, f, 4)
+	stop()
+	if len(got) != 4 {
+		t.Fatalf("stored %q, want the panic lines too", got)
+	}
+}
+
+func TestCollectorDrainsStreamOfInstanceThatLeftLive(t *testing.T) {
+	st := memstore.New()
+	f := newFixture(t, st, "org_a")
+	base := time.Unix(5000, 0).UTC()
+	src := &liveSource{feed: make(chan core.LogLine)}
+	c := New(st, src, nil, Config{Scan: 10 * time.Millisecond, Flush: 10 * time.Millisecond, Now: func() time.Time { return base }})
+	stop := runCollector(t, c)
+	defer stop()
+	feed := func(l core.LogLine) {
+		select {
+		case src.feed <- l:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the stream was cancelled before the line was read")
+		}
+	}
+	feed(core.LogLine{InstanceID: f.inst.ID, At: base.Add(time.Second), Line: "starting"})
+	// The container crashes: the orchestrator marks the instance failed before the agent has
+	// delivered the last lines.
+	f.inst.State = core.InstanceFailed
+	if err := st.Org(f.org).UpdateInstance(context.Background(), f.inst); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // several scans
+	feed(core.LogLine{InstanceID: f.inst.ID, At: base.Add(2 * time.Second), Stderr: true, Line: "panicked: password is too weak"})
+	close(src.feed)
+	got := storedLines(t, st, f, 2)
+	if len(got) != 2 {
+		t.Fatalf("stored %q, want the last line written before the exit", got)
+	}
+}

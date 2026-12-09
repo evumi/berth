@@ -41,8 +41,8 @@ import (
 	"github.com/evumi/berth/internal/panel/dbexternal"
 	"github.com/evumi/berth/internal/panel/dbingress"
 	"github.com/evumi/berth/internal/panel/deploy"
-	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/disaster"
+	"github.com/evumi/berth/internal/panel/diskguard"
 	"github.com/evumi/berth/internal/panel/eastwest"
 	"github.com/evumi/berth/internal/panel/edgecache"
 	"github.com/evumi/berth/internal/panel/edgelogs"
@@ -108,27 +108,28 @@ type config struct {
 	ingressAddresses  string
 	domainCNAMETarget string
 	// ---- end custom domain DNS checks ----
-	jsonLogs       bool
-	trustedProxies string
-	standby        bool // --standby: a restored panel that must not write (healthz.go)
-	gh             githubFlags
-	p2             p2Flags        // P2 data & ecosystem (p2.go)
-	imports        importFlags    // database dump imports (dbimport.go)
-	alerts         alertFlags     // alerts and uptime monitors (alerts.go)
-	multi          multiNodeFlags // P1 multi-node (mesh, registry, installer)
-	edge           edgeFlags      // east-west + multi-ingress routing (eastwest.go)
-	gate           gateFlags      // preview protection and toolbar (gate.go)
-	panelDomain    domainFlags    // panel domain set from the UI (paneldomain.go)
-	deployLogKeep  int            // log retention (owner: orchestrator)
-	deployLogDays  int
-	update         updateFlags   // self-update (update.go)
-	pprofAddr      string        // loopback pprof endpoint (off by default)
-	kvMemoryMB     int           // maxmemory of new project Valkeys (capabilities)
-	kvMaxRegions   int           // regions (cells) of a regional project Valkey; 1 turns it off
-	queuePerDay    int           // queue messages and alarms per environment and day (capabilities)
-	disaster       disasterFlags // encrypted control-plane recovery archives
-	logs           logFlags      // runtime log history and log drains (runtimelogs.go)
-	mcp            mcpFlags      // remote MCP endpoint (mcp.go)
+	jsonLogs          bool
+	trustedProxies    string
+	standby           bool // --standby: a restored panel that must not write (healthz.go)
+	gh                githubFlags
+	p2                p2Flags        // P2 data & ecosystem (p2.go)
+	imports           importFlags    // database dump imports (dbimport.go)
+	alerts            alertFlags     // alerts and uptime monitors (alerts.go)
+	multi             multiNodeFlags // P1 multi-node (mesh, registry, installer)
+	edge              edgeFlags      // east-west + multi-ingress routing (eastwest.go)
+	gate              gateFlags      // preview protection and toolbar (gate.go)
+	panelDomain       domainFlags    // panel domain set from the UI (paneldomain.go)
+	deployLogKeep     int            // log retention (owner: orchestrator)
+	deployLogDays     int
+	deployConcurrency int           // 0: 2 per online node, 4 to 16
+	update            updateFlags   // self-update (update.go)
+	pprofAddr         string        // loopback pprof endpoint (off by default)
+	kvMemoryMB        int           // maxmemory of new project Valkeys (capabilities)
+	kvMaxRegions      int           // regions (cells) of a regional project Valkey; 1 turns it off
+	queuePerDay       int           // queue messages and alarms per environment and day (capabilities)
+	disaster          disasterFlags // encrypted control-plane recovery archives
+	logs              logFlags      // runtime log history and log drains (runtimelogs.go)
+	mcp               mcpFlags      // remote MCP endpoint (mcp.go)
 }
 
 // ---- P1 GitHub App + previews (owner: github/previews) ----
@@ -304,6 +305,7 @@ func main() {
 	flag.IntVar(&c.deployLogKeep, "deploy-log-keep", deploy.DefaultLogKeep, "build logs and deploy timelines kept per service and environment: the newest N deployments (the live and running ones always keep theirs); at least 1")
 	flag.IntVar(&c.deployLogDays, "deploy-log-days", int(deploy.DefaultLogMaxAge/(24*time.Hour)), "build logs and deploy timelines older than this many days are deleted (deployment rows stay); at least 1")
 	// ---- end deployment log retention ----
+	flag.IntVar(&c.deployConcurrency, "deploy-concurrency", int(envInt64("BERTH_DEPLOY_CONCURRENCY")), "deployments the panel runs at once (env BERTH_DEPLOY_CONCURRENCY); 0 (default): 2 per online node, at least 4 and at most 16, re-evaluated as nodes join or leave")
 	flag.StringVar(&c.pprofAddr, "pprof", "", "serve Go pprof profiles on this loopback address, e.g. 127.0.0.1:6060 (empty: off)")
 	// ---- project capabilities (owner: integrator) ----
 	flag.IntVar(&c.kvMaxRegions, "kv-max-regions", core.MaxValkeyCells, "most regions (one Valkey cell each) a project's KV store can span in regional mode (2 to 4); 1 turns regional mode off")
@@ -346,6 +348,10 @@ func main() {
 	}
 	if c.kvMemoryMB < 16 || c.kvMemoryMB > 1<<20 {
 		fmt.Fprintln(os.Stderr, "berth-panel: --kv-memory-mb must be at least 16")
+		os.Exit(2)
+	}
+	if c.deployConcurrency < 0 || c.deployConcurrency > 256 {
+		fmt.Fprintln(os.Stderr, "berth-panel: --deploy-concurrency / BERTH_DEPLOY_CONCURRENCY must be between 0 and 256")
 		os.Exit(2)
 	}
 	if err := checkRetentionFlags(c.deployLogKeep, c.deployLogDays); err != nil {
@@ -933,7 +939,7 @@ func run(ctx context.Context, c config, log *slog.Logger, guard *updates.Guard) 
 		// ---- object storage standbys (objectstorage owner) ----
 		PromoteStorage: storageMgr.NodeOffline, StorageReturned: storageMgr.NodeReturned,
 		// ---- end object storage standbys ----
-		DataDir: c.dataDir, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace, FailoverHoldUntil: failoverHold, ReadMaxLag: c.multi.readMaxLag,
+		DataDir: c.dataDir, Concurrency: c.deployConcurrency, Log: log.With("component", "deploy"), OfflineGrace: c.multi.offlineGrace, FailoverHoldUntil: failoverHold, ReadMaxLag: c.multi.readMaxLag,
 		ExternalPolicy: extPolicy, LogKeep: c.deployLogKeep, LogMaxAge: time.Duration(c.deployLogDays) * 24 * time.Hour}, deps)
 	if err != nil {
 		return fmt.Errorf("orchestrator: %w", err)
