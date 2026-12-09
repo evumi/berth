@@ -355,11 +355,11 @@ curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "$PANEL_URL/install.sh" 
 if [ -n "$GRPC_ADDRS" ] && command -v ip >/dev/null 2>&1; then
   META_JSON="$TMPDIR_BOOT/vultr-meta.json"
   if curl -fsS --connect-timeout 1 --max-time 2 http://169.254.169.254/v1.json -o "$META_JSON" 2>/dev/null; then
-    jq -r '.interfaces[]? | select(.["interface-type"]=="private" and (.ipv4.address // "") != "") | "\(.mac) \(.ipv4.address) \(.ipv4.netmask // "255.255.255.0")"' "$META_JSON" 2>/dev/null | \
+    jq -r '.interfaces[]? | select((.["network-type"] // .["interface-type"] // "") == "private" and (.ipv4.address // "") != "") | "\(.mac) \(.ipv4.address) \(.ipv4.netmask // "255.255.255.0")"' "$META_JSON" 2>/dev/null | \
     while read -r pmac pip pmask; do
       [ -n "$pmac" ] && [ -n "$pip" ] || continue
       if ip -4 addr show | grep -Fq "inet $pip/"; then continue; fi
-      piface=$(ip -o link show | awk -v mac="$(echo "$pmac" | tr 'A-Z' 'a-z')" 'tolower($0) ~ mac { gsub(":", "", $2); print $2; exit }')
+      piface=$(ip -o link show | awk -v mac="$(echo "$pmac" | tr 'A-Z' 'a-z')" 'tolower($0) ~ mac { gsub(":", "", $2); sub(/@.*/, "", $2); print $2; exit }')
       [ -n "$piface" ] || continue
       prefix=$(python3 -c 'import ipaddress,sys; print(ipaddress.IPv4Network("0.0.0.0/"+sys.argv[1]).prefixlen)' "$pmask" 2>/dev/null || echo 24)
       if command -v netplan >/dev/null 2>&1 && [ -d /etc/netplan ]; then
@@ -377,10 +377,12 @@ network:
 VPCEOF
         chmod 600 "/etc/netplan/99-berth-vpc-${piface}.yaml"
         netplan apply 2>/dev/null || true
-      else
+      fi
+      if ! ip -4 addr show dev "$piface" | grep -Fq "inet $pip/"; then
         ip link set dev "$piface" mtu 1450 up 2>/dev/null || true
         ip addr replace "${pip}/${prefix}" dev "$piface" 2>/dev/null || true
       fi
+      sleep 1
     done
     rm -f "$META_JSON"
   fi
@@ -389,15 +391,15 @@ fi
 # Pick the first gRPC endpoint whose TLS listener responds (prefers private VPC endpoints).
 PICKED_GRPC="$GRPC_ADDR"
 for cand in $GRPC_ADDRS; do
-  if command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-    if timeout 4 openssl s_client -connect "$cand" </dev/null >/dev/null 2>&1; then
-      PICKED_GRPC="$cand"
-      break
-    fi
-  elif command -v python3 >/dev/null 2>&1; then
+  if command -v python3 >/dev/null 2>&1; then
     chost="${cand%%:*}"; chost="${chost#[}"; chost="${chost%%]}"
     cport="${cand##*:}"
     if python3 -c 'import socket,ssl,sys; c=ssl.create_default_context(); c.check_hostname=False; c.verify_mode=ssl.CERT_NONE; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),3); w=c.wrap_socket(s,server_hostname=sys.argv[1]); w.close()' "$chost" "$cport" 2>/dev/null; then
+      PICKED_GRPC="$cand"
+      break
+    fi
+  elif command -v openssl >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    if timeout 4 openssl s_client -connect "$cand" </dev/null >/dev/null 2>&1; then
       PICKED_GRPC="$cand"
       break
     fi
