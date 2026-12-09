@@ -27,10 +27,28 @@ type (
 	EventHandler     = gitprovider.EventHandler
 )
 
+// WorkflowJobEvent carries verified GitHub workflow_job webhook fields to internal/panel/ghrunner.
+type WorkflowJobEvent struct {
+	Action         string
+	InstallationID int64
+	RepoID         int64
+	RepoFullName   string
+	IsPrivate      bool
+	RunID          int64
+	JobID          int64
+	HeadSHA        string
+	Status         string
+	Conclusion     string
+	Labels         []string
+}
+
 // Webhook serves POST /api/v1/github/webhook.
 type Webhook struct {
 	WorkflowRuns interface {
 		WorkflowRun(context.Context, string, int64, int64) error
+	}
+	WorkflowJobs interface {
+		HandleWorkflowJob(context.Context, string, WorkflowJobEvent) error
 	}
 	App     *App
 	Store   store.Store
@@ -202,6 +220,14 @@ type payload struct {
 	WorkflowRun struct {
 		ID int64 `json:"id"`
 	} `json:"workflow_run"`
+	WorkflowJob struct {
+		ID         int64    `json:"id"`
+		RunID      int64    `json:"run_id"`
+		HeadSHA    string   `json:"head_sha"`
+		Status     string   `json:"status"`
+		Conclusion string   `json:"conclusion"`
+		Labels     []string `json:"labels"`
+	} `json:"workflow_job"`
 	Action       string `json:"action"`
 	Installation struct {
 		ID int64 `json:"id"`
@@ -210,6 +236,7 @@ type payload struct {
 		ID            int64           `json:"id"`
 		FullName      string          `json:"full_name"`
 		DefaultBranch string          `json:"default_branch"`
+		Private       bool            `json:"private"`
 		PushedAt      json.RawMessage `json:"pushed_at"` // unix seconds in push events, RFC 3339 elsewhere
 	} `json:"repository"`
 	// push
@@ -268,6 +295,23 @@ func (h *Webhook) Handle(ctx context.Context, event string, body []byte) error {
 			return nil
 		}
 		return h.WorkflowRuns.WorkflowRun(ctx, org, p.Repository.ID, p.WorkflowRun.ID)
+	case "workflow_job":
+		if h.WorkflowJobs == nil || p.WorkflowJob.ID <= 0 || p.Repository.ID <= 0 {
+			return nil
+		}
+		return h.WorkflowJobs.HandleWorkflowJob(ctx, org, WorkflowJobEvent{
+			Action:         p.Action,
+			InstallationID: p.Installation.ID,
+			RepoID:         p.Repository.ID,
+			RepoFullName:   p.Repository.FullName,
+			IsPrivate:      p.Repository.Private,
+			RunID:          p.WorkflowJob.RunID,
+			JobID:          p.WorkflowJob.ID,
+			HeadSHA:        p.WorkflowJob.HeadSHA,
+			Status:         p.WorkflowJob.Status,
+			Conclusion:     p.WorkflowJob.Conclusion,
+			Labels:         p.WorkflowJob.Labels,
+		})
 	case "installation":
 		h.App.Forget(p.Installation.ID)
 		if p.Action == "deleted" {

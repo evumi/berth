@@ -545,6 +545,10 @@ type Capabilities struct {
 	CPUSignature string
 	// SandboxDataPort: active TCP port of the worker's lazy direct sandbox data-plane server (0 = stopped).
 	SandboxDataPort int
+	// EphemeralRunner: agent supports RunEphemeralRunner / StopEphemeralRunner commands.
+	EphemeralRunner bool
+	// DedicatedCIRunner: agent explicitly opted into dedicated_ci mode (--allow-dedicated-ci-runner).
+	DedicatedCIRunner bool
 }
 
 // Capabilities of the node's current connection; the zero value when it is not connected.
@@ -651,6 +655,18 @@ func (r *Registry) Sandboxes(nodeID string) bool {
 func (r *Registry) SandboxEgressIsolation(nodeID string) bool {
 	caps := r.Capabilities(nodeID)
 	return caps.Sandboxes && caps.SandboxEgressIsolation
+}
+
+// SupportsEphemeralRunner reports whether the node's agent can run isolated gVisor GitHub runners.
+func (r *Registry) SupportsEphemeralRunner(nodeID string) bool {
+	caps := r.Capabilities(nodeID)
+	return caps.EphemeralRunner && caps.Runsc && caps.SandboxEgressIsolation
+}
+
+// SupportsDedicatedCIRunner reports whether the node's agent explicitly opted into dedicated CI execution.
+func (r *Registry) SupportsDedicatedCIRunner(nodeID string) bool {
+	caps := r.Capabilities(nodeID)
+	return caps.EphemeralRunner && caps.DedicatedCIRunner
 }
 
 // maxHeartbeatSandboxStats caps how many per-sandbox telemetry rows one heartbeat can allocate.

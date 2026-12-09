@@ -123,8 +123,9 @@ func (s *Scheduler) Excluded(nodeID string) bool { return s.exclude != nil && s.
 
 // Schedulable is the worker eligibility policy shared with capacity reporting. Hardware
 // observations do not affect eligibility: a newly connected worker can report them later.
+// DedicatedCI nodes never accept production workloads.
 func (s *Scheduler) Schedulable(n core.Node) bool {
-	return n.Worker && !n.Cordoned && n.OfflineState == core.NodeInService && s.online(n)
+	return n.Worker && !n.DedicatedCI && !n.Cordoned && n.OfflineState == core.NodeInService && s.online(n)
 }
 
 // DiskMB is the node's disk from its last heartbeat when the usage source reports one (ok is
@@ -238,14 +239,18 @@ func (s *Scheduler) candidatesAll(ctx context.Context, only []string) ([]Candida
 	for _, id := range only {
 		allowed[id] = true
 	}
-	regions := regionsOf(ctx)
-	prefer := ConstraintFrom(ctx).Prefer
+	c := ConstraintFrom(ctx)
+	regions := c.Regions
+	prefer := c.Prefer
 	var out []Candidate
 	for _, n := range nodes {
 		if len(only) > 0 && !allowed[n.ID] || !core.InRegions(n.Region, regions) {
 			continue
 		}
-		if s.Schedulable(n) || allowed[n.ID] && n.Worker && s.online(n) {
+		if c.NoEphemeral && n.Ephemeral && !allowed[n.ID] {
+			continue
+		}
+		if s.Schedulable(n) || allowed[n.ID] && n.Worker && !n.DedicatedCI && s.online(n) {
 			_, _, low := s.LowDisk(n.ID)
 			out = append(out, Candidate{Node: n, FreeMB: s.free(n), Prefer: slices.Contains(prefer, n.ID), LowDisk: low})
 		}
@@ -339,12 +344,63 @@ func (s *Scheduler) BuildNode(ctx context.Context, opts BuildOpts) (core.Node, e
 		if a.LowDisk != b.LowDisk {
 			return !a.LowDisk
 		}
+		if a.Node.CostTier != b.Node.CostTier {
+			return a.Node.CostTier < b.Node.CostTier
+		}
 		if a.FreeMB != b.FreeMB {
 			return a.FreeMB > b.FreeMB
 		}
 		return a.Node.ID < b.Node.ID
 	})
 	return cands[0].Node, nil
+}
+
+// RunnerOpts filters eligible static/cluster runner nodes for cost-first GitHub Actions execution.
+type RunnerOpts struct {
+	Arch               string
+	RequireDedicatedCI bool // true -> dedicated CI-only host (worker=false, ingress=false)
+	RequireRunsc       bool // true -> gVisor sandbox isolation on shared nodes
+	MinFreeMB          int
+}
+
+// RunnerNodes returns eligible online runner nodes ordered cost-first (CostTier asc, then most free memory).
+func (s *Scheduler) RunnerNodes(ctx context.Context, opts RunnerOpts) ([]Candidate, error) {
+	nodes, err := s.nodes.ListNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list nodes: %w", err)
+	}
+	var out []Candidate
+	for _, n := range nodes {
+		if !n.Runner || n.Cordoned || n.OfflineState != core.NodeInService || !s.online(n) {
+			continue
+		}
+		if opts.Arch != "" && n.Arch != "" && n.Arch != opts.Arch {
+			continue
+		}
+		if opts.RequireDedicatedCI {
+			if !n.DedicatedCI || n.Worker || n.Ingress {
+				continue
+			}
+		} else if opts.RequireRunsc && !n.Runsc {
+			continue
+		}
+		freeMB := s.free(n)
+		if opts.MinFreeMB > 0 && freeMB < opts.MinFreeMB {
+			continue
+		}
+		out = append(out, Candidate{Node: n, FreeMB: freeMB})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Node.CostTier != b.Node.CostTier {
+			return a.Node.CostTier < b.Node.CostTier
+		}
+		if a.FreeMB != b.FreeMB {
+			return a.FreeMB > b.FreeMB
+		}
+		return a.Node.ID < b.Node.ID
+	})
+	return out, nil
 }
 
 // Place picks a node for each of replicas instances needing memMB each. When only is non-empty,
@@ -495,6 +551,9 @@ func spreadRegions(cands []Candidate, replicas, memMB int, rs *regionSpread, exi
 
 func sortCandidates(c []Candidate) {
 	sort.Slice(c, func(i, j int) bool {
+		if c[i].Node.CostTier != c[j].Node.CostTier {
+			return c[i].Node.CostTier < c[j].Node.CostTier
+		}
 		if c[i].FreeMB != c[j].FreeMB {
 			return c[i].FreeMB > c[j].FreeMB
 		}

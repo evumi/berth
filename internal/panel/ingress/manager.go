@@ -83,6 +83,9 @@ func (m *Manager) Start(ctx context.Context, id string) error {
 	if n.Ingress || n.PreparingIngress() || n.OfflineState != "" {
 		return core.ErrConflict
 	}
+	if n.DedicatedCI || n.Ephemeral {
+		return fmt.Errorf("dedicated CI and ephemeral cloud nodes cannot be promoted to ingress: %w", core.ErrInvalid)
+	}
 	if !m.c.Agents.Connected(id) || !m.c.Agents.Capabilities(id).IngressUpgrade {
 		return fmt.Errorf("upgrade and connect this node agent first: %w", core.ErrInvalid)
 	}

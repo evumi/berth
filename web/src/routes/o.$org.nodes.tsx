@@ -1,7 +1,8 @@
 import * as React from 'react'
 import { createFileRoute, Link } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Activity, AlertTriangle, Ban, Check, Globe, Hammer, MoreHorizontal, PenLine, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
+import { Activity, AlertTriangle, Ban, Check, Cloud, Cpu, Globe, Hammer, MoreHorizontal, PenLine, Play, Plus, Server, ShieldCheck, Shuffle, Terminal, Trash2, X } from 'lucide-react'
+import { useCloudComputeText } from '@/i18n/cloud-compute'
 import { NodeIngressDialog } from '@/components/node-ingress'
 import { PanelMoveCard } from '@/components/panel-move'
 import { useIngressText } from '@/i18n/ingress'
@@ -51,6 +52,8 @@ const col = columnHelper<BerthNode>()
 
 function RoleBadges({ n }: { n: BerthNode }) {
   const t = useT()
+  const ct = useCloudComputeText()
+  const showCostTier = (n.cost_tier ?? 0) > 0 || n.builder || n.runner || n.dedicated_ci
   return (
     <>
       {n.ingress && (
@@ -73,6 +76,37 @@ function RoleBadges({ n }: { n: BerthNode }) {
           <Badge tone="accent" tabIndex={0}>
             <Hammer />
             {t.nodes.roles.builder}
+          </Badge>
+        </Tooltip>
+      )}
+      {n.runner && (
+        <Tooltip content={ct.nodes.runnerHint}>
+          <Badge tone="ok" tabIndex={0}>
+            <Play />
+            {ct.nodes.runnerBadge}
+          </Badge>
+        </Tooltip>
+      )}
+      {n.dedicated_ci && (
+        <Tooltip content={ct.nodes.dedicatedCIHint}>
+          <Badge tone="progress" tabIndex={0}>
+            <Cpu />
+            {ct.nodes.dedicatedCIBadge}
+          </Badge>
+        </Tooltip>
+      )}
+      {n.ephemeral && (
+        <Tooltip content={ct.nodes.ephemeralHint(n.machine_id || n.id)}>
+          <Badge tone="neutral" tabIndex={0}>
+            <Cloud />
+            {ct.nodes.ephemeralBadge}
+          </Badge>
+        </Tooltip>
+      )}
+      {showCostTier && (
+        <Tooltip content={ct.nodes.costTierHint}>
+          <Badge tone={(n.cost_tier ?? 0) === 0 ? 'outline' : 'warn'} className="font-mono" tabIndex={0}>
+            {ct.nodes.costTierBadge(n.cost_tier ?? 0)}
           </Badge>
         </Tooltip>
       )}
@@ -538,7 +572,7 @@ function NodesPage() {
 
 function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: BerthNode; onDrain: () => void; onOffline: () => void; onReport: () => void }) {
   const ingressText = useIngressText(), [ingressOpen, setIngressOpen] = React.useState(false)
-  const t = useT(), geo = useGeoText(), edgeText = useEdgeLogText(), [regionOpen, setRegionOpen] = React.useState(false), [edgeLogsOpen, setEdgeLogsOpen] = React.useState(false)
+  const t = useT(), geo = useGeoText(), edgeText = useEdgeLogText(), ct = useCloudComputeText(), [regionOpen, setRegionOpen] = React.useState(false), [edgeLogsOpen, setEdgeLogsOpen] = React.useState(false), [computeOpen, setComputeOpen] = React.useState(false)
   const qc = useQueryClient()
   const online = useMutation({
     mutationFn: () => api.onlineNode(n.id),
@@ -571,6 +605,10 @@ function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: Bert
           {t.nodes.actions.builder}
           {n.builder && <Check className="ml-auto" />}
         </MenuItem>
+        <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => setComputeOpen(true)}>
+          <Cpu />
+          {ct.nodes.menuConfigureCompute}
+        </MenuItem>
         <MenuItem disabled={patch.isPending || !!n.offline_state} onSelect={() => patch.mutate({ cordoned: !n.cordoned })}>
           <Ban />
           {n.cordoned ? t.nodes.actions.uncordon : t.nodes.actions.cordon}
@@ -585,7 +623,7 @@ function NodeActionsMenu({ node: n, onDrain, onOffline, onReport }: { node: Bert
         {canBringOnline(n.offline_state) && <MenuItem disabled={online.isPending} onSelect={() => online.mutate()}><Check />{t.nodes.offline.online}</MenuItem>}
         {!!n.offline_state && <MenuItem onSelect={onReport}><Activity />{t.nodes.offline.report}</MenuItem>}
       </MenuContent>
-    </Menu><Dialog open={regionOpen} onOpenChange={setRegionOpen}><DialogContent title={`${n.name} · ${geo.nodeRegion}`}><NodeRegionEditor node={n} /></DialogContent></Dialog>{ingressOpen && <NodeIngressDialog node={n} onClose={() => setIngressOpen(false)} />}{edgeLogsOpen && <EdgeLogsDialog node={n} onClose={() => setEdgeLogsOpen(false)} />}</>
+    </Menu><Dialog open={regionOpen} onOpenChange={setRegionOpen}><DialogContent title={`${n.name} · ${geo.nodeRegion}`}><NodeRegionEditor node={n} /></DialogContent></Dialog>{ingressOpen && <NodeIngressDialog node={n} onClose={() => setIngressOpen(false)} />}{edgeLogsOpen && <EdgeLogsDialog node={n} onClose={() => setEdgeLogsOpen(false)} />}{computeOpen && <NodeComputeDialog node={n} onClose={() => setComputeOpen(false)} />}</>
   )
 }
 
@@ -941,6 +979,100 @@ function PublicAddressDialog({ node, onClose }: { node: BerthNode | null; onClos
             />
           </Field>
         </form>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function NodeComputeDialog({ node, onClose }: { node: BerthNode; onClose: () => void }) {
+  const t = useT()
+  const ct = useCloudComputeText()
+  const qc = useQueryClient()
+  const [runner, setRunner] = React.useState(!!node.runner)
+  const [dedicatedCI, setDedicatedCI] = React.useState(!!node.dedicated_ci)
+  const [costTier, setCostTier] = React.useState(String(node.cost_tier ?? 0))
+
+  const save = useMutation({
+    mutationFn: () => {
+      const tier = Math.max(0, Math.min(1000, Math.floor(Number(costTier) || 0)))
+      const patch: NodePatch = {
+        runner: dedicatedCI ? true : runner,
+        dedicated_ci: dedicatedCI,
+        cost_tier: tier,
+        // Hard isolation: Dedicated CI nodes must never run production worker workloads.
+        ...(dedicatedCI && node.worker ? { worker: false } : {}),
+      }
+      return api.patchNode(node.id, patch)
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.nodes })
+      toast(ct.nodes.saved)
+      onClose()
+    },
+    onError: (e) => toastError(t, e),
+  })
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent
+        title={ct.nodes.dialogTitle(node.name)}
+        description={ct.nodes.dialogDesc}
+        className="sm:max-w-lg"
+        footer={
+          <>
+            <Button onClick={onClose}>{t.common.cancel}</Button>
+            <Button variant="primary" loading={save.isPending} onClick={() => save.mutate()}>
+              {t.common.save}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-4">
+          <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg bg-fill-weak p-3.5">
+            <span className="min-w-0">
+              <span className="block text-sm font-medium text-title">{ct.nodes.runnerToggle}</span>
+              <span className="mt-0.5 block font-desc text-xs text-description">{ct.nodes.runnerToggleHint}</span>
+            </span>
+            <Switch
+              checked={dedicatedCI ? true : runner}
+              disabled={dedicatedCI}
+              onCheckedChange={setRunner}
+              aria-label={ct.nodes.runnerToggle}
+              className="mt-0.5 shrink-0"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-start justify-between gap-4 rounded-lg bg-fill-weak p-3.5">
+            <span className="min-w-0">
+              <span className="block text-sm font-medium text-title">{ct.nodes.dedicatedCIToggle}</span>
+              <span className="mt-0.5 block font-desc text-xs text-description">{ct.nodes.dedicatedCIToggleHint}</span>
+            </span>
+            <Switch
+              checked={dedicatedCI}
+              disabled={node.ingress}
+              onCheckedChange={(v) => {
+                setDedicatedCI(v)
+                if (v) setRunner(true)
+              }}
+              aria-label={ct.nodes.dedicatedCIToggle}
+              className="mt-0.5 shrink-0"
+            />
+          </label>
+
+          {node.ingress && <Callout tone="warn">{ct.nodes.dedicatedCIIngressBlocked}</Callout>}
+          {dedicatedCI && node.worker && <Callout tone="info">{ct.nodes.dedicatedCIAutoDisableWorker}</Callout>}
+
+          <Field label={ct.nodes.costTierLabel} htmlFor="node-cost-tier" hint={ct.nodes.costTierInputHint}>
+            <Input
+              id="node-cost-tier"
+              type="number"
+              min={0}
+              max={1000}
+              value={costTier}
+              onChange={(e) => setCostTier(e.target.value)}
+            />
+          </Field>
+        </div>
       </DialogContent>
     </Dialog>
   )

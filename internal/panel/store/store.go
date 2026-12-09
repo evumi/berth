@@ -89,6 +89,9 @@ type SystemStore interface {
 	// worker, builder or cordoned, so an agent reconnecting cannot undo the change. Missing
 	// node: core.ErrNotFound.
 	SetNodeScheduling(ctx context.Context, id string, s NodeScheduling) error
+	// SetNodeCompute stores admin-owned compute flags (runner, dedicated_ci, cost_tier).
+	// UpsertNode and UpdateNodeIfSerial never overwrite them on conflict.
+	SetNodeCompute(ctx context.Context, id string, c NodeCompute) error
 	// SetNodeDatabaseIngress stores whether the node may host database external ingress
 	// listeners (admin-owned like the scheduling flags; UpsertNode and UpdateNodeIfSerial never
 	// write it). Missing node: core.ErrNotFound.
@@ -187,6 +190,9 @@ type SystemStore interface {
 	// GitHub Actions builds (remotebuilds.go).
 	GitHubOutboxSystemStore
 	RemoteBuildSystemStore
+	// Unified cloud compute & GitHub Actions runners (machines.go, ghrunner.go).
+	MachineSystemStore
+	RunnerSystemStore
 	// GitConnectionOrg is the org owning a connection: a provider webhook names only the
 	// connection, and the row itself is then read through that org's OrgStore.
 	GitConnectionOrg(ctx context.Context, id string) (string, error)
@@ -647,6 +653,8 @@ type OrgStore interface {
 	// GitHub Actions builds and registry credentials (remotebuilds.go).
 	GitHubOutboxStore
 	RemoteBuildStore
+	// GitHub Actions runner profiles and jobs (ghrunner.go).
+	RunnerOrgStore
 	// Cron jobs, runs, cursors, deployment job configs, platform secrets (cron.go).
 	CronStore
 	// Alert rules, incidents and uptime monitors (alerts.go).

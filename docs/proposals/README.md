@@ -6,3 +6,4 @@ final contracts are merged into `docs/ARCHITECTURE.md` and `docs/API.md`.
 | Proposal | Summary | Status |
 |---|---|---|
 | [Regional platform services and databases](regional-platform-services.md) | Region-local KV/Queues/Object Storage cells and nearest read-replica selection | Partially implemented (Valkey regional cells shipped; remaining phases open) |
+| [Unified cloud compute lifecycle & GitHub Actions runners](cloud-compute-and-gh-runners.md) | Pluggable multi-cloud VM provisioning/reaping (GCP, Vultr, AWS, Hetzner, OCI) with cost-first GitHub Actions runners | Implemented (full M1–M4, Web UI, CLI/MCP & production hardening shipped) |

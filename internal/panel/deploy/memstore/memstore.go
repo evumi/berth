@@ -127,6 +127,7 @@ type Store struct {
 	sandboxTemplates   map[string]*core.CustomSandboxTemplate
 	sandboxUsageSlices map[string]*core.SandboxUsageSlice // key: sandbox_id + "|" + unixnano
 	sandboxRevokedJTIs map[string]time.Time               // jti -> expires_at
+	machines           *machineTables                     // cloud compute & GH runners (machines_ghrunner.go)
 
 	// StatusHook, when set, is called after every successful deployment status change (tests use
 	// it to inject cancellations at precise points). It runs without the lock held.

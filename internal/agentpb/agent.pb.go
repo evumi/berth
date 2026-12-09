@@ -1127,8 +1127,11 @@ type Hello struct {
 	SharedVolumes bool `protobuf:"varint,468,opt,name=shared_volumes,json=sharedVolumes,proto3" json:"shared_volumes,omitempty"`
 	// Supports DiagnoseInstance (read-only engine diagnostics for an instance's container).
 	InstanceDiagnostics bool `protobuf:"varint,469,opt,name=instance_diagnostics,json=instanceDiagnostics,proto3" json:"instance_diagnostics,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Ephemeral GitHub Actions runner capabilities (docs/proposals/cloud-compute-and-gh-runners.md).
+	EphemeralRunner   bool `protobuf:"varint,470,opt,name=ephemeral_runner,json=ephemeralRunner,proto3" json:"ephemeral_runner,omitempty"`
+	DedicatedCiRunner bool `protobuf:"varint,471,opt,name=dedicated_ci_runner,json=dedicatedCiRunner,proto3" json:"dedicated_ci_runner,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -1773,6 +1776,20 @@ func (x *Hello) GetSharedVolumes() bool {
 func (x *Hello) GetInstanceDiagnostics() bool {
 	if x != nil {
 		return x.InstanceDiagnostics
+	}
+	return false
+}
+
+func (x *Hello) GetEphemeralRunner() bool {
+	if x != nil {
+		return x.EphemeralRunner
+	}
+	return false
+}
+
+func (x *Hello) GetDedicatedCiRunner() bool {
+	if x != nil {
+		return x.DedicatedCiRunner
 	}
 	return false
 }
@@ -3827,6 +3844,7 @@ type CommandResult struct {
 	//	*CommandResult_SandboxProcess
 	//	*CommandResult_SandboxCode
 	//	*CommandResult_DiagnoseInstance
+	//	*CommandResult_EphemeralRunner
 	Result        isCommandResult_Result `protobuf_oneof:"result"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -4320,6 +4338,15 @@ func (x *CommandResult) GetDiagnoseInstance() *DiagnoseInstanceResult {
 	return nil
 }
 
+func (x *CommandResult) GetEphemeralRunner() *EphemeralRunnerResult {
+	if x != nil {
+		if x, ok := x.Result.(*CommandResult_EphemeralRunner); ok {
+			return x.EphemeralRunner
+		}
+	}
+	return nil
+}
+
 type isCommandResult_Result interface {
 	isCommandResult_Result()
 }
@@ -4512,6 +4539,10 @@ type CommandResult_DiagnoseInstance struct {
 	DiagnoseInstance *DiagnoseInstanceResult `protobuf:"bytes,91,opt,name=diagnose_instance,json=diagnoseInstance,proto3,oneof"`
 }
 
+type CommandResult_EphemeralRunner struct {
+	EphemeralRunner *EphemeralRunnerResult `protobuf:"bytes,92,opt,name=ephemeral_runner,json=ephemeralRunner,proto3,oneof"`
+}
+
 func (*CommandResult_Run) isCommandResult_Result() {}
 
 func (*CommandResult_Build) isCommandResult_Result() {}
@@ -4605,6 +4636,8 @@ func (*CommandResult_SandboxProcess) isCommandResult_Result() {}
 func (*CommandResult_SandboxCode) isCommandResult_Result() {}
 
 func (*CommandResult_DiagnoseInstance) isCommandResult_Result() {}
+
+func (*CommandResult_EphemeralRunner) isCommandResult_Result() {}
 
 // DiagnoseInstance asks for what the container engine reports about one service instance's
 // container: state, image, configured command, mounts, ports, memory, CPU and processes. Read
@@ -6665,6 +6698,8 @@ type PanelMessage struct {
 	//	*PanelMessage_SandboxProcessOp
 	//	*PanelMessage_SandboxCodeOp
 	//	*PanelMessage_DiagnoseInstance
+	//	*PanelMessage_RunEphemeralRunner
+	//	*PanelMessage_StopEphemeralRunner
 	Cmd           isPanelMessage_Cmd `protobuf_oneof:"cmd"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -7479,6 +7514,24 @@ func (x *PanelMessage) GetDiagnoseInstance() *DiagnoseInstance {
 	return nil
 }
 
+func (x *PanelMessage) GetRunEphemeralRunner() *RunEphemeralRunner {
+	if x != nil {
+		if x, ok := x.Cmd.(*PanelMessage_RunEphemeralRunner); ok {
+			return x.RunEphemeralRunner
+		}
+	}
+	return nil
+}
+
+func (x *PanelMessage) GetStopEphemeralRunner() *StopEphemeralRunner {
+	if x != nil {
+		if x, ok := x.Cmd.(*PanelMessage_StopEphemeralRunner); ok {
+			return x.StopEphemeralRunner
+		}
+	}
+	return nil
+}
+
 type isPanelMessage_Cmd interface {
 	isPanelMessage_Cmd()
 }
@@ -7853,6 +7906,15 @@ type PanelMessage_DiagnoseInstance struct {
 	DiagnoseInstance *DiagnoseInstance `protobuf:"bytes,99,opt,name=diagnose_instance,json=diagnoseInstance,proto3,oneof"`
 }
 
+type PanelMessage_RunEphemeralRunner struct {
+	// Ephemeral GitHub Actions runner execution (docs/proposals/cloud-compute-and-gh-runners.md).
+	RunEphemeralRunner *RunEphemeralRunner `protobuf:"bytes,100,opt,name=run_ephemeral_runner,json=runEphemeralRunner,proto3,oneof"`
+}
+
+type PanelMessage_StopEphemeralRunner struct {
+	StopEphemeralRunner *StopEphemeralRunner `protobuf:"bytes,101,opt,name=stop_ephemeral_runner,json=stopEphemeralRunner,proto3,oneof"`
+}
+
 func (*PanelMessage_Run) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_Stop) isPanelMessage_Cmd() {}
@@ -8022,6 +8084,10 @@ func (*PanelMessage_SandboxProcessOp) isPanelMessage_Cmd() {}
 func (*PanelMessage_SandboxCodeOp) isPanelMessage_Cmd() {}
 
 func (*PanelMessage_DiagnoseInstance) isPanelMessage_Cmd() {}
+
+func (*PanelMessage_RunEphemeralRunner) isPanelMessage_Cmd() {}
+
+func (*PanelMessage_StopEphemeralRunner) isPanelMessage_Cmd() {}
 
 // HelloAck: this stream is now the node's control stream.
 type HelloAck struct {
@@ -11783,6 +11849,9 @@ type Build struct {
 	// installation tokens, GitLab and Gitea access tokens). A GitLab deploy token minted for one
 	// build only authenticates with its own username.
 	GitUser string `protobuf:"bytes,26,opt,name=git_user,json=gitUser,proto3" json:"git_user,omitempty"`
+	// cache_ref is an optional panel-registry ref for BuildKit remote layer cache import/export
+	// on ephemeral cloud builders, scoped to (org_id, service_id, production|preview-<env>).
+	CacheRef string `protobuf:"bytes,27,opt,name=cache_ref,json=cacheRef,proto3" json:"cache_ref,omitempty"`
 	// Zero-container static site build configuration.
 	StaticSite         bool                `protobuf:"varint,30,opt,name=static_site,json=staticSite,proto3" json:"static_site,omitempty"`
 	StaticOutputDir    string              `protobuf:"bytes,31,opt,name=static_output_dir,json=staticOutputDir,proto3" json:"static_output_dir,omitempty"`
@@ -12000,6 +12069,13 @@ func (x *Build) GetAllowPrivateHost() string {
 func (x *Build) GetGitUser() string {
 	if x != nil {
 		return x.GitUser
+	}
+	return ""
+}
+
+func (x *Build) GetCacheRef() string {
+	if x != nil {
+		return x.CacheRef
 	}
 	return ""
 }
@@ -23479,6 +23555,238 @@ func (x *SandboxCodeResult) GetDurationMs() int64 {
 	return 0
 }
 
+// Ephemeral GitHub Actions runner container execution on static/cluster nodes.
+// Sandbox mode strictly uses gVisor (runsc) + BERTH-SBX-FWD isolation with no docker.sock
+// or host mounts. Dedicated CI mode fails closed unless the agent opts in via
+// --allow-dedicated-ci-runner on a non-worker, non-ingress node.
+type RunEphemeralRunner struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	JobId            string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	OrgId            string                 `protobuf:"bytes,2,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	Image            string                 `protobuf:"bytes,3,opt,name=image,proto3" json:"image,omitempty"`
+	EncodedJitConfig string                 `protobuf:"bytes,4,opt,name=encoded_jit_config,json=encodedJitConfig,proto3" json:"encoded_jit_config,omitempty"` // secret; never logged or passed via argv
+	Mode             string                 `protobuf:"bytes,5,opt,name=mode,proto3" json:"mode,omitempty"`                                                   // "sandbox" | "dedicated_ci"
+	CpuMilli         int32                  `protobuf:"varint,6,opt,name=cpu_milli,json=cpuMilli,proto3" json:"cpu_milli,omitempty"`
+	MemoryMb         int32                  `protobuf:"varint,7,opt,name=memory_mb,json=memoryMb,proto3" json:"memory_mb,omitempty"`
+	TimeoutSeconds   int32                  `protobuf:"varint,8,opt,name=timeout_seconds,json=timeoutSeconds,proto3" json:"timeout_seconds,omitempty"`
+	CacheUrl         string                 `protobuf:"bytes,9,opt,name=cache_url,json=cacheUrl,proto3" json:"cache_url,omitempty"`
+	CacheToken       string                 `protobuf:"bytes,10,opt,name=cache_token,json=cacheToken,proto3" json:"cache_token,omitempty"` // secret; never logged
+	ExtraEnv         map[string]string      `protobuf:"bytes,11,rep,name=extra_env,json=extraEnv,proto3" json:"extra_env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *RunEphemeralRunner) Reset() {
+	*x = RunEphemeralRunner{}
+	mi := &file_agent_v1_agent_proto_msgTypes[243]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunEphemeralRunner) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunEphemeralRunner) ProtoMessage() {}
+
+func (x *RunEphemeralRunner) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[243]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunEphemeralRunner.ProtoReflect.Descriptor instead.
+func (*RunEphemeralRunner) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{243}
+}
+
+func (x *RunEphemeralRunner) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetImage() string {
+	if x != nil {
+		return x.Image
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetEncodedJitConfig() string {
+	if x != nil {
+		return x.EncodedJitConfig
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetMode() string {
+	if x != nil {
+		return x.Mode
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetCpuMilli() int32 {
+	if x != nil {
+		return x.CpuMilli
+	}
+	return 0
+}
+
+func (x *RunEphemeralRunner) GetMemoryMb() int32 {
+	if x != nil {
+		return x.MemoryMb
+	}
+	return 0
+}
+
+func (x *RunEphemeralRunner) GetTimeoutSeconds() int32 {
+	if x != nil {
+		return x.TimeoutSeconds
+	}
+	return 0
+}
+
+func (x *RunEphemeralRunner) GetCacheUrl() string {
+	if x != nil {
+		return x.CacheUrl
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetCacheToken() string {
+	if x != nil {
+		return x.CacheToken
+	}
+	return ""
+}
+
+func (x *RunEphemeralRunner) GetExtraEnv() map[string]string {
+	if x != nil {
+		return x.ExtraEnv
+	}
+	return nil
+}
+
+type StopEphemeralRunner struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	JobId         string                 `protobuf:"bytes,1,opt,name=job_id,json=jobId,proto3" json:"job_id,omitempty"`
+	OrgId         string                 `protobuf:"bytes,2,opt,name=org_id,json=orgId,proto3" json:"org_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StopEphemeralRunner) Reset() {
+	*x = StopEphemeralRunner{}
+	mi := &file_agent_v1_agent_proto_msgTypes[244]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StopEphemeralRunner) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StopEphemeralRunner) ProtoMessage() {}
+
+func (x *StopEphemeralRunner) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[244]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StopEphemeralRunner.ProtoReflect.Descriptor instead.
+func (*StopEphemeralRunner) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{244}
+}
+
+func (x *StopEphemeralRunner) GetJobId() string {
+	if x != nil {
+		return x.JobId
+	}
+	return ""
+}
+
+func (x *StopEphemeralRunner) GetOrgId() string {
+	if x != nil {
+		return x.OrgId
+	}
+	return ""
+}
+
+type EphemeralRunnerResult struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ContainerId   string                 `protobuf:"bytes,1,opt,name=container_id,json=containerId,proto3" json:"container_id,omitempty"`
+	ExitCode      int32                  `protobuf:"varint,2,opt,name=exit_code,json=exitCode,proto3" json:"exit_code,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EphemeralRunnerResult) Reset() {
+	*x = EphemeralRunnerResult{}
+	mi := &file_agent_v1_agent_proto_msgTypes[245]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EphemeralRunnerResult) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EphemeralRunnerResult) ProtoMessage() {}
+
+func (x *EphemeralRunnerResult) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_agent_proto_msgTypes[245]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EphemeralRunnerResult.ProtoReflect.Descriptor instead.
+func (*EphemeralRunnerResult) Descriptor() ([]byte, []int) {
+	return file_agent_v1_agent_proto_rawDescGZIP(), []int{245}
+}
+
+func (x *EphemeralRunnerResult) GetContainerId() string {
+	if x != nil {
+		return x.ContainerId
+	}
+	return ""
+}
+
+func (x *EphemeralRunnerResult) GetExitCode() int32 {
+	if x != nil {
+		return x.ExitCode
+	}
+	return 0
+}
+
 var File_agent_v1_agent_proto protoreflect.FileDescriptor
 
 const file_agent_v1_agent_proto_rawDesc = "" +
@@ -23544,7 +23852,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"otel_batch\x18\b \x01(\v2\".berth.agent.v1.OtelTelemetryBatchH\x00R\totelBatch\x12S\n" +
 	"\x13sandbox_exec_output\x18\t \x01(\v2!.berth.agent.v1.SandboxExecOutputH\x00R\x11sandboxExecOutputB\x05\n" +
-	"\x03msg\"\x9e\x1c\n" +
+	"\x03msg\"\xfb\x1c\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12%\n" +
@@ -23646,7 +23954,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0eservice_config\x18\xd2\x03 \x01(\bR\rserviceConfig\x12-\n" +
 	"\x12job_service_config\x18\xd3\x03 \x01(\bR\x10jobServiceConfig\x12&\n" +
 	"\x0eshared_volumes\x18\xd4\x03 \x01(\bR\rsharedVolumes\x122\n" +
-	"\x14instance_diagnostics\x18\xd5\x03 \x01(\bR\x13instanceDiagnostics\"s\n" +
+	"\x14instance_diagnostics\x18\xd5\x03 \x01(\bR\x13instanceDiagnostics\x12*\n" +
+	"\x10ephemeral_runner\x18\xd6\x03 \x01(\bR\x0fephemeralRunner\x12/\n" +
+	"\x13dedicated_ci_runner\x18\xd7\x03 \x01(\bR\x11dedicatedCiRunner\"s\n" +
 	"\n" +
 	"RunningJob\x12\x15\n" +
 	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12!\n" +
@@ -23867,7 +24177,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\fnet_rx_bytes\x18\x04 \x01(\x03R\n" +
 	"netRxBytes\x12 \n" +
 	"\fnet_tx_bytes\x18\x05 \x01(\x03R\n" +
-	"netTxBytes\"\xf1\x1a\n" +
+	"netTxBytes\"\xc5\x1b\n" +
 	"\rCommandResult\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x0e\n" +
@@ -23925,7 +24235,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\rstart_sandbox\x18X \x01(\v2\".berth.agent.v1.StartSandboxResultH\x00R\fstartSandbox\x12O\n" +
 	"\x0fsandbox_process\x18Y \x01(\v2$.berth.agent.v1.SandboxProcessResultH\x00R\x0esandboxProcess\x12F\n" +
 	"\fsandbox_code\x18Z \x01(\v2!.berth.agent.v1.SandboxCodeResultH\x00R\vsandboxCode\x12U\n" +
-	"\x11diagnose_instance\x18[ \x01(\v2&.berth.agent.v1.DiagnoseInstanceResultH\x00R\x10diagnoseInstanceB\b\n" +
+	"\x11diagnose_instance\x18[ \x01(\v2&.berth.agent.v1.DiagnoseInstanceResultH\x00R\x10diagnoseInstance\x12R\n" +
+	"\x10ephemeral_runner\x18\\ \x01(\v2%.berth.agent.v1.EphemeralRunnerResultH\x00R\x0fephemeralRunnerB\b\n" +
 	"\x06result\"V\n" +
 	"\x10DiagnoseInstance\x12\x1f\n" +
 	"\vinstance_id\x18\x01 \x01(\tR\n" +
@@ -24117,7 +24428,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05error\x18\x05 \x01(\tR\x05error\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x06 \x01(\tR\terrorCode\x12\x14\n" +
-	"\x05shell\x18\a \x01(\tR\x05shell\"\xf9-\n" +
+	"\x05shell\x18\a \x01(\tR\x05shell\"\xac/\n" +
 	"\fPanelMessage\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x120\n" +
@@ -24223,7 +24534,9 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x11sync_sandbox_auth\x18` \x01(\v2\x1f.berth.agent.v1.SyncSandboxAuthH\x00R\x0fsyncSandboxAuth\x12P\n" +
 	"\x12sandbox_process_op\x18a \x01(\v2 .berth.agent.v1.SandboxProcessOpH\x00R\x10sandboxProcessOp\x12G\n" +
 	"\x0fsandbox_code_op\x18b \x01(\v2\x1d.berth.agent.v1.SandboxCodeOpH\x00R\rsandboxCodeOp\x12O\n" +
-	"\x11diagnose_instance\x18c \x01(\v2 .berth.agent.v1.DiagnoseInstanceH\x00R\x10diagnoseInstanceB\x05\n" +
+	"\x11diagnose_instance\x18c \x01(\v2 .berth.agent.v1.DiagnoseInstanceH\x00R\x10diagnoseInstance\x12V\n" +
+	"\x14run_ephemeral_runner\x18d \x01(\v2\".berth.agent.v1.RunEphemeralRunnerH\x00R\x12runEphemeralRunner\x12Y\n" +
+	"\x15stop_ephemeral_runner\x18e \x01(\v2#.berth.agent.v1.StopEphemeralRunnerH\x00R\x13stopEphemeralRunnerB\x05\n" +
 	"\x03cmd\"|\n" +
 	"\bHelloAck\x12\x1f\n" +
 	"\vremote_addr\x18\x01 \x01(\tR\n" +
@@ -24567,7 +24880,7 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\bprogress\x18\x03 \x01(\bR\bprogress\x12+\n" +
 	"\x11expected_revision\x18\x04 \x01(\tR\x10expectedRevision\">\n" +
 	"\x0fPullImageResult\x12+\n" +
-	"\x11verified_revision\x18\x01 \x01(\tR\x10verifiedRevision\"\xd1\v\n" +
+	"\x11verified_revision\x18\x01 \x01(\tR\x10verifiedRevision\"\xee\v\n" +
 	"\x05Build\x12\x15\n" +
 	"\x06org_id\x18\x01 \x01(\tR\x05orgId\x12\x1d\n" +
 	"\n" +
@@ -24598,7 +24911,8 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x0eenvironment_id\x18\x17 \x01(\tR\renvironmentId\x12\x1b\n" +
 	"\tfetch_ref\x18\x18 \x01(\tR\bfetchRef\x12,\n" +
 	"\x12allow_private_host\x18\x19 \x01(\tR\x10allowPrivateHost\x12\x19\n" +
-	"\bgit_user\x18\x1a \x01(\tR\agitUser\x12\x1f\n" +
+	"\bgit_user\x18\x1a \x01(\tR\agitUser\x12\x1b\n" +
+	"\tcache_ref\x18\x1b \x01(\tR\bcacheRef\x12\x1f\n" +
 	"\vstatic_site\x18\x1e \x01(\bR\n" +
 	"staticSite\x12*\n" +
 	"\x11static_output_dir\x18\x1f \x01(\tR\x0fstaticOutputDir\x120\n" +
@@ -25774,7 +26088,30 @@ const file_agent_v1_agent_proto_rawDesc = "" +
 	"\x05error\x18\x06 \x01(\v2 .berth.agent.v1.SandboxCodeErrorR\x05error\x12'\n" +
 	"\x0fexecution_count\x18\a \x01(\x05R\x0eexecutionCount\x12\x1f\n" +
 	"\vduration_ms\x18\b \x01(\x03R\n" +
-	"durationMs*\x8b\x01\n" +
+	"durationMs\"\xc7\x03\n" +
+	"\x12RunEphemeralRunner\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x15\n" +
+	"\x06org_id\x18\x02 \x01(\tR\x05orgId\x12\x14\n" +
+	"\x05image\x18\x03 \x01(\tR\x05image\x12,\n" +
+	"\x12encoded_jit_config\x18\x04 \x01(\tR\x10encodedJitConfig\x12\x12\n" +
+	"\x04mode\x18\x05 \x01(\tR\x04mode\x12\x1b\n" +
+	"\tcpu_milli\x18\x06 \x01(\x05R\bcpuMilli\x12\x1b\n" +
+	"\tmemory_mb\x18\a \x01(\x05R\bmemoryMb\x12'\n" +
+	"\x0ftimeout_seconds\x18\b \x01(\x05R\x0etimeoutSeconds\x12\x1b\n" +
+	"\tcache_url\x18\t \x01(\tR\bcacheUrl\x12\x1f\n" +
+	"\vcache_token\x18\n" +
+	" \x01(\tR\n" +
+	"cacheToken\x12M\n" +
+	"\textra_env\x18\v \x03(\v20.berth.agent.v1.RunEphemeralRunner.ExtraEnvEntryR\bextraEnv\x1a;\n" +
+	"\rExtraEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"C\n" +
+	"\x13StopEphemeralRunner\x12\x15\n" +
+	"\x06job_id\x18\x01 \x01(\tR\x05jobId\x12\x15\n" +
+	"\x06org_id\x18\x02 \x01(\tR\x05orgId\"W\n" +
+	"\x15EphemeralRunnerResult\x12!\n" +
+	"\fcontainer_id\x18\x01 \x01(\tR\vcontainerId\x12\x1b\n" +
+	"\texit_code\x18\x02 \x01(\x05R\bexitCode*\x8b\x01\n" +
 	"\aLogKind\x12\x18\n" +
 	"\x14LOG_KIND_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eLOG_KIND_BUILD\x10\x01\x12\x16\n" +
@@ -25807,7 +26144,7 @@ func file_agent_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_agent_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 276)
+var file_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 280)
 var file_agent_v1_agent_proto_goTypes = []any{
 	(LogKind)(0),                         // 0: berth.agent.v1.LogKind
 	(*StaticBundleChunk)(nil),            // 1: berth.agent.v1.StaticBundleChunk
@@ -26053,39 +26390,43 @@ var file_agent_v1_agent_proto_goTypes = []any{
 	(*SandboxCodeOutputItem)(nil),        // 241: berth.agent.v1.SandboxCodeOutputItem
 	(*SandboxCodeError)(nil),             // 242: berth.agent.v1.SandboxCodeError
 	(*SandboxCodeResult)(nil),            // 243: berth.agent.v1.SandboxCodeResult
-	nil,                                  // 244: berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
-	nil,                                  // 245: berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
-	nil,                                  // 246: berth.agent.v1.Heartbeat.RouterRequestsEntry
-	nil,                                  // 247: berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
-	nil,                                  // 248: berth.agent.v1.ImportVolume.LabelsEntry
-	nil,                                  // 249: berth.agent.v1.VolumeUsageResult.SizeBytesEntry
-	nil,                                  // 250: berth.agent.v1.InvokeHTTP.HeadersEntry
-	nil,                                  // 251: berth.agent.v1.InvokeHTTPResult.HeadersEntry
-	nil,                                  // 252: berth.agent.v1.EnsureNetwork.LabelsEntry
-	nil,                                  // 253: berth.agent.v1.RunContainer.EnvEntry
-	nil,                                  // 254: berth.agent.v1.RunContainer.LabelsEntry
-	nil,                                  // 255: berth.agent.v1.Build.BuildSecretsEntry
-	nil,                                  // 256: berth.agent.v1.Build.BuildEnvEntry
-	nil,                                  // 257: berth.agent.v1.Build.WorkerFilesEntry
-	nil,                                  // 258: berth.agent.v1.Build.WorkerDependenciesEntry
-	nil,                                  // 259: berth.agent.v1.RunBackup.DbEnvEntry
-	nil,                                  // 260: berth.agent.v1.RunRestore.DbEnvEntry
-	nil,                                  // 261: berth.agent.v1.RunRestore.VolumeLabelsEntry
-	nil,                                  // 262: berth.agent.v1.RunVolumeRestore.LabelsEntry
-	nil,                                  // 263: berth.agent.v1.RunImport.DbEnvEntry
-	nil,                                  // 264: berth.agent.v1.EnvProxy.LabelsEntry
-	nil,                                  // 265: berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
-	nil,                                  // 266: berth.agent.v1.OtelDestConfig.HeadersEntry
-	nil,                                  // 267: berth.agent.v1.PitrArchive.DbEnvEntry
-	nil,                                  // 268: berth.agent.v1.PitrBaseBackup.DbEnvEntry
-	nil,                                  // 269: berth.agent.v1.PitrRestorePrepare.LabelsEntry
-	nil,                                  // 270: berth.agent.v1.PitrRestoreFinish.DbEnvEntry
-	nil,                                  // 271: berth.agent.v1.CreateSandbox.EnvEntry
-	nil,                                  // 272: berth.agent.v1.SandboxExecStart.EnvEntry
-	nil,                                  // 273: berth.agent.v1.SandboxPoolSync.WarmPoolEntry
-	nil,                                  // 274: berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
-	nil,                                  // 275: berth.agent.v1.SandboxProcessOp.EnvEntry
-	nil,                                  // 276: berth.agent.v1.SandboxCodeOp.EnvEntry
+	(*RunEphemeralRunner)(nil),           // 244: berth.agent.v1.RunEphemeralRunner
+	(*StopEphemeralRunner)(nil),          // 245: berth.agent.v1.StopEphemeralRunner
+	(*EphemeralRunnerResult)(nil),        // 246: berth.agent.v1.EphemeralRunnerResult
+	nil,                                  // 247: berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
+	nil,                                  // 248: berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
+	nil,                                  // 249: berth.agent.v1.Heartbeat.RouterRequestsEntry
+	nil,                                  // 250: berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
+	nil,                                  // 251: berth.agent.v1.ImportVolume.LabelsEntry
+	nil,                                  // 252: berth.agent.v1.VolumeUsageResult.SizeBytesEntry
+	nil,                                  // 253: berth.agent.v1.InvokeHTTP.HeadersEntry
+	nil,                                  // 254: berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	nil,                                  // 255: berth.agent.v1.EnsureNetwork.LabelsEntry
+	nil,                                  // 256: berth.agent.v1.RunContainer.EnvEntry
+	nil,                                  // 257: berth.agent.v1.RunContainer.LabelsEntry
+	nil,                                  // 258: berth.agent.v1.Build.BuildSecretsEntry
+	nil,                                  // 259: berth.agent.v1.Build.BuildEnvEntry
+	nil,                                  // 260: berth.agent.v1.Build.WorkerFilesEntry
+	nil,                                  // 261: berth.agent.v1.Build.WorkerDependenciesEntry
+	nil,                                  // 262: berth.agent.v1.RunBackup.DbEnvEntry
+	nil,                                  // 263: berth.agent.v1.RunRestore.DbEnvEntry
+	nil,                                  // 264: berth.agent.v1.RunRestore.VolumeLabelsEntry
+	nil,                                  // 265: berth.agent.v1.RunVolumeRestore.LabelsEntry
+	nil,                                  // 266: berth.agent.v1.RunImport.DbEnvEntry
+	nil,                                  // 267: berth.agent.v1.EnvProxy.LabelsEntry
+	nil,                                  // 268: berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
+	nil,                                  // 269: berth.agent.v1.OtelDestConfig.HeadersEntry
+	nil,                                  // 270: berth.agent.v1.PitrArchive.DbEnvEntry
+	nil,                                  // 271: berth.agent.v1.PitrBaseBackup.DbEnvEntry
+	nil,                                  // 272: berth.agent.v1.PitrRestorePrepare.LabelsEntry
+	nil,                                  // 273: berth.agent.v1.PitrRestoreFinish.DbEnvEntry
+	nil,                                  // 274: berth.agent.v1.CreateSandbox.EnvEntry
+	nil,                                  // 275: berth.agent.v1.SandboxExecStart.EnvEntry
+	nil,                                  // 276: berth.agent.v1.SandboxPoolSync.WarmPoolEntry
+	nil,                                  // 277: berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
+	nil,                                  // 278: berth.agent.v1.SandboxProcessOp.EnvEntry
+	nil,                                  // 279: berth.agent.v1.SandboxCodeOp.EnvEntry
+	nil,                                  // 280: berth.agent.v1.RunEphemeralRunner.ExtraEnvEntry
 }
 var file_agent_v1_agent_proto_depIdxs = []int32{
 	13,  // 0: berth.agent.v1.AgentMessage.hello:type_name -> berth.agent.v1.Hello
@@ -26113,11 +26454,11 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	18,  // 22: berth.agent.v1.EdgeTrafficDelta.status_codes:type_name -> berth.agent.v1.EdgeTrafficCount
 	18,  // 23: berth.agent.v1.EdgeTrafficDelta.top_probes:type_name -> berth.agent.v1.EdgeTrafficCount
 	19,  // 24: berth.agent.v1.EdgeTrafficDelta.top_assets:type_name -> berth.agent.v1.EdgeTrafficAsset
-	244, // 25: berth.agent.v1.EdgeAnalyticsHost.outcomes:type_name -> berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
+	247, // 25: berth.agent.v1.EdgeAnalyticsHost.outcomes:type_name -> berth.agent.v1.EdgeAnalyticsHost.OutcomesEntry
 	23,  // 26: berth.agent.v1.EdgeCacheStatus.hosts:type_name -> berth.agent.v1.EdgeCacheHost
-	245, // 27: berth.agent.v1.RunningContainer.extra_backend_addrs:type_name -> berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
+	248, // 27: berth.agent.v1.RunningContainer.extra_backend_addrs:type_name -> berth.agent.v1.RunningContainer.ExtraBackendAddrsEntry
 	31,  // 28: berth.agent.v1.Heartbeat.containers:type_name -> berth.agent.v1.ContainerStats
-	246, // 29: berth.agent.v1.Heartbeat.router_requests:type_name -> berth.agent.v1.Heartbeat.RouterRequestsEntry
+	249, // 29: berth.agent.v1.Heartbeat.router_requests:type_name -> berth.agent.v1.Heartbeat.RouterRequestsEntry
 	16,  // 30: berth.agent.v1.Heartbeat.edge:type_name -> berth.agent.v1.EdgeStatus
 	30,  // 31: berth.agent.v1.Heartbeat.memory:type_name -> berth.agent.v1.MemoryBreakdown
 	183, // 32: berth.agent.v1.Heartbeat.router_http:type_name -> berth.agent.v1.RouterHTTPMetric
@@ -26174,268 +26515,272 @@ var file_agent_v1_agent_proto_depIdxs = []int32{
 	238, // 83: berth.agent.v1.CommandResult.sandbox_process:type_name -> berth.agent.v1.SandboxProcessResult
 	243, // 84: berth.agent.v1.CommandResult.sandbox_code:type_name -> berth.agent.v1.SandboxCodeResult
 	34,  // 85: berth.agent.v1.CommandResult.diagnose_instance:type_name -> berth.agent.v1.DiagnoseInstanceResult
-	35,  // 86: berth.agent.v1.DiagnoseInstanceResult.mounts:type_name -> berth.agent.v1.DiagnoseMount
-	36,  // 87: berth.agent.v1.DiagnoseInstanceResult.ports:type_name -> berth.agent.v1.DiagnosePort
-	37,  // 88: berth.agent.v1.DiagnoseInstanceResult.processes:type_name -> berth.agent.v1.DiagnoseProcess
-	40,  // 89: berth.agent.v1.NodeCleanupResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
-	48,  // 90: berth.agent.v1.VolumeBackupResult.items:type_name -> berth.agent.v1.VolumeBackupItemResult
-	0,   // 91: berth.agent.v1.LogChunk.kind:type_name -> berth.agent.v1.LogKind
-	247, // 92: berth.agent.v1.ContainerEvent.extra_backend_addrs:type_name -> berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
-	92,  // 93: berth.agent.v1.PanelMessage.run:type_name -> berth.agent.v1.RunContainer
-	98,  // 94: berth.agent.v1.PanelMessage.stop:type_name -> berth.agent.v1.StopContainer
-	101, // 95: berth.agent.v1.PanelMessage.remove:type_name -> berth.agent.v1.RemoveContainer
-	104, // 96: berth.agent.v1.PanelMessage.pull:type_name -> berth.agent.v1.PullImage
-	106, // 97: berth.agent.v1.PanelMessage.build:type_name -> berth.agent.v1.Build
-	112, // 98: berth.agent.v1.PanelMessage.health:type_name -> berth.agent.v1.CheckHealth
-	113, // 99: berth.agent.v1.PanelMessage.routes:type_name -> berth.agent.v1.ApplyRoutes
-	127, // 100: berth.agent.v1.PanelMessage.logs:type_name -> berth.agent.v1.StreamLogs
-	128, // 101: berth.agent.v1.PanelMessage.stop_stream:type_name -> berth.agent.v1.StopStream
-	91,  // 102: berth.agent.v1.PanelMessage.network:type_name -> berth.agent.v1.EnsureNetwork
-	129, // 103: berth.agent.v1.PanelMessage.mesh:type_name -> berth.agent.v1.JoinMesh
-	90,  // 104: berth.agent.v1.PanelMessage.ping:type_name -> berth.agent.v1.Ping
-	131, // 105: berth.agent.v1.PanelMessage.backup:type_name -> berth.agent.v1.RunBackup
-	140, // 106: berth.agent.v1.PanelMessage.env_proxies:type_name -> berth.agent.v1.ApplyEnvProxies
-	86,  // 107: berth.agent.v1.PanelMessage.exec_start:type_name -> berth.agent.v1.ExecStart
-	87,  // 108: berth.agent.v1.PanelMessage.exec_input:type_name -> berth.agent.v1.ExecInput
-	88,  // 109: berth.agent.v1.PanelMessage.exec_resize:type_name -> berth.agent.v1.ExecResize
-	89,  // 110: berth.agent.v1.PanelMessage.exec_close:type_name -> berth.agent.v1.ExecClose
-	95,  // 111: berth.agent.v1.PanelMessage.external_allowlist:type_name -> berth.agent.v1.SetExternalAllowlist
-	102, // 112: berth.agent.v1.PanelMessage.remove_volumes:type_name -> berth.agent.v1.RemoveVolumes
-	103, // 113: berth.agent.v1.PanelMessage.remove_network:type_name -> berth.agent.v1.RemoveNetwork
-	155, // 114: berth.agent.v1.PanelMessage.config:type_name -> berth.agent.v1.SetConfig
-	85,  // 115: berth.agent.v1.PanelMessage.update_agent:type_name -> berth.agent.v1.UpdateAgent
-	168, // 116: berth.agent.v1.PanelMessage.valkey:type_name -> berth.agent.v1.ValkeyExec
-	78,  // 117: berth.agent.v1.PanelMessage.invoke_http:type_name -> berth.agent.v1.InvokeHTTP
-	80,  // 118: berth.agent.v1.PanelMessage.run_job:type_name -> berth.agent.v1.RunJob
-	82,  // 119: berth.agent.v1.PanelMessage.cancel_job:type_name -> berth.agent.v1.CancelJob
-	173, // 120: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
-	175, // 121: berth.agent.v1.PanelMessage.database_query:type_name -> berth.agent.v1.DatabaseQuery
-	83,  // 122: berth.agent.v1.PanelMessage.inspect_job:type_name -> berth.agent.v1.InspectJob
-	78,  // 123: berth.agent.v1.PanelMessage.invoke_worker_http:type_name -> berth.agent.v1.InvokeHTTP
-	68,  // 124: berth.agent.v1.PanelMessage.node_cleanup:type_name -> berth.agent.v1.NodeCleanup
-	75,  // 125: berth.agent.v1.PanelMessage.remove_orphan_volume:type_name -> berth.agent.v1.RemoveOrphanVolume
-	177, // 126: berth.agent.v1.PanelMessage.database_control:type_name -> berth.agent.v1.DatabaseControl
-	67,  // 127: berth.agent.v1.PanelMessage.panel_endpoints:type_name -> berth.agent.v1.SetPanelEndpoints
-	65,  // 128: berth.agent.v1.PanelMessage.export_volume:type_name -> berth.agent.v1.ExportVolume
-	66,  // 129: berth.agent.v1.PanelMessage.import_volume:type_name -> berth.agent.v1.ImportVolume
-	99,  // 130: berth.agent.v1.PanelMessage.recover_container:type_name -> berth.agent.v1.RecoverContainer
-	179, // 131: berth.agent.v1.PanelMessage.waf_plugin:type_name -> berth.agent.v1.SetWAFPlugin
-	180, // 132: berth.agent.v1.PanelMessage.moe_plugin:type_name -> berth.agent.v1.SetMoePlugin
-	181, // 133: berth.agent.v1.PanelMessage.execute_moe:type_name -> berth.agent.v1.ExecuteMoe
-	184, // 134: berth.agent.v1.PanelMessage.geo_ip:type_name -> berth.agent.v1.SetGeoIP
-	185, // 135: berth.agent.v1.PanelMessage.edge_logs:type_name -> berth.agent.v1.ReadEdgeLogs
-	64,  // 136: berth.agent.v1.PanelMessage.configure_ingress:type_name -> berth.agent.v1.ConfigureIngress
-	59,  // 137: berth.agent.v1.PanelMessage.hello_ack:type_name -> berth.agent.v1.HelloAck
-	60,  // 138: berth.agent.v1.PanelMessage.panel_move_in:type_name -> berth.agent.v1.PanelMoveIn
-	61,  // 139: berth.agent.v1.PanelMessage.panel_move_status:type_name -> berth.agent.v1.PanelMoveStatus
-	62,  // 140: berth.agent.v1.PanelMessage.panel_move_headscale:type_name -> berth.agent.v1.PanelMoveHeadscale
-	69,  // 141: berth.agent.v1.PanelMessage.storage_report:type_name -> berth.agent.v1.StorageReport
-	73,  // 142: berth.agent.v1.PanelMessage.storage_cleanup:type_name -> berth.agent.v1.StorageCleanup
-	76,  // 143: berth.agent.v1.PanelMessage.volume_usage:type_name -> berth.agent.v1.VolumeUsage
-	137, // 144: berth.agent.v1.PanelMessage.run_import:type_name -> berth.agent.v1.RunImport
-	143, // 145: berth.agent.v1.PanelMessage.db_ingress:type_name -> berth.agent.v1.ApplyDBIngress
-	195, // 146: berth.agent.v1.PanelMessage.pitr_archive:type_name -> berth.agent.v1.PitrArchive
-	198, // 147: berth.agent.v1.PanelMessage.pitr_base_backup:type_name -> berth.agent.v1.PitrBaseBackup
-	200, // 148: berth.agent.v1.PanelMessage.pitr_restore_prepare:type_name -> berth.agent.v1.PitrRestorePrepare
-	202, // 149: berth.agent.v1.PanelMessage.pitr_restore_finish:type_name -> berth.agent.v1.PitrRestoreFinish
-	186, // 150: berth.agent.v1.PanelMessage.otel_plugin:type_name -> berth.agent.v1.SetOtelPlugin
-	187, // 151: berth.agent.v1.PanelMessage.otel_config:type_name -> berth.agent.v1.SetOtelConfig
-	194, // 152: berth.agent.v1.PanelMessage.otel_batch_ack:type_name -> berth.agent.v1.OtelBatchAck
-	132, // 153: berth.agent.v1.PanelMessage.run_restore:type_name -> berth.agent.v1.RunRestore
-	134, // 154: berth.agent.v1.PanelMessage.run_volume_backup:type_name -> berth.agent.v1.RunVolumeBackup
-	136, // 155: berth.agent.v1.PanelMessage.run_volume_restore:type_name -> berth.agent.v1.RunVolumeRestore
-	108, // 156: berth.agent.v1.PanelMessage.stage_static_bundle:type_name -> berth.agent.v1.StageStaticBundle
-	110, // 157: berth.agent.v1.PanelMessage.prune_static_bundles:type_name -> berth.agent.v1.PruneStaticBundles
-	147, // 158: berth.agent.v1.PanelMessage.public_tcp_proxy:type_name -> berth.agent.v1.ApplyPublicTCPProxy
-	205, // 159: berth.agent.v1.PanelMessage.create_sandbox:type_name -> berth.agent.v1.CreateSandbox
-	207, // 160: berth.agent.v1.PanelMessage.destroy_sandbox:type_name -> berth.agent.v1.DestroySandbox
-	208, // 161: berth.agent.v1.PanelMessage.sandbox_exec_start:type_name -> berth.agent.v1.SandboxExecStart
-	209, // 162: berth.agent.v1.PanelMessage.sandbox_exec_cancel:type_name -> berth.agent.v1.SandboxExecCancel
-	211, // 163: berth.agent.v1.PanelMessage.sandbox_file_op:type_name -> berth.agent.v1.SandboxFileOp
-	214, // 164: berth.agent.v1.PanelMessage.sandbox_expose_port:type_name -> berth.agent.v1.SandboxExposePort
-	216, // 165: berth.agent.v1.PanelMessage.sandbox_snapshot_op:type_name -> berth.agent.v1.SandboxSnapshotOp
-	218, // 166: berth.agent.v1.PanelMessage.sandbox_pool_sync:type_name -> berth.agent.v1.SandboxPoolSync
-	220, // 167: berth.agent.v1.PanelMessage.sandbox_usage:type_name -> berth.agent.v1.SandboxUsage
-	224, // 168: berth.agent.v1.PanelMessage.stop_sandbox:type_name -> berth.agent.v1.StopSandbox
-	225, // 169: berth.agent.v1.PanelMessage.start_sandbox:type_name -> berth.agent.v1.StartSandbox
-	227, // 170: berth.agent.v1.PanelMessage.pause_sandbox:type_name -> berth.agent.v1.PauseSandbox
-	229, // 171: berth.agent.v1.PanelMessage.resume_sandbox:type_name -> berth.agent.v1.ResumeSandbox
-	231, // 172: berth.agent.v1.PanelMessage.revert_sandbox:type_name -> berth.agent.v1.RevertSandbox
-	232, // 173: berth.agent.v1.PanelMessage.fork_sandbox:type_name -> berth.agent.v1.ForkSandbox
-	233, // 174: berth.agent.v1.PanelMessage.sync_sandbox_auth:type_name -> berth.agent.v1.SyncSandboxAuth
-	236, // 175: berth.agent.v1.PanelMessage.sandbox_process_op:type_name -> berth.agent.v1.SandboxProcessOp
-	239, // 176: berth.agent.v1.PanelMessage.sandbox_code_op:type_name -> berth.agent.v1.SandboxCodeOp
-	33,  // 177: berth.agent.v1.PanelMessage.diagnose_instance:type_name -> berth.agent.v1.DiagnoseInstance
-	63,  // 178: berth.agent.v1.HelloAck.panel_epoch:type_name -> berth.agent.v1.PanelEpoch
-	248, // 179: berth.agent.v1.ImportVolume.labels:type_name -> berth.agent.v1.ImportVolume.LabelsEntry
-	71,  // 180: berth.agent.v1.StorageReportResult.categories:type_name -> berth.agent.v1.StorageCategory
-	72,  // 181: berth.agent.v1.StorageReportResult.services:type_name -> berth.agent.v1.ServiceStorage
-	40,  // 182: berth.agent.v1.StorageReportResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
-	249, // 183: berth.agent.v1.VolumeUsageResult.size_bytes:type_name -> berth.agent.v1.VolumeUsageResult.SizeBytesEntry
-	250, // 184: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
-	251, // 185: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
-	92,  // 186: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
-	81,  // 187: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
-	252, // 188: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
-	253, // 189: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
-	254, // 190: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
-	96,  // 191: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
-	97,  // 192: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
-	94,  // 193: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
-	93,  // 194: berth.agent.v1.RunContainer.files:type_name -> berth.agent.v1.ContainerFile
-	192, // 195: berth.agent.v1.RunContainer.otel:type_name -> berth.agent.v1.OtelContainerSpec
-	93,  // 196: berth.agent.v1.RunContainer.config_files:type_name -> berth.agent.v1.ContainerFile
-	94,  // 197: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
-	112, // 198: berth.agent.v1.RecoverContainer.health:type_name -> berth.agent.v1.CheckHealth
-	97,  // 199: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
-	255, // 200: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
-	256, // 201: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
-	97,  // 202: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
-	257, // 203: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
-	258, // 204: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
-	107, // 205: berth.agent.v1.Build.static_upload:type_name -> berth.agent.v1.StaticBundleTarget
-	139, // 206: berth.agent.v1.StaticBundleTarget.s3:type_name -> berth.agent.v1.S3Target
-	139, // 207: berth.agent.v1.StageStaticBundle.s3:type_name -> berth.agent.v1.S3Target
-	126, // 208: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
-	115, // 209: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
-	114, // 210: berth.agent.v1.ApplyRoutes.panel_relay:type_name -> berth.agent.v1.PanelRelay
-	118, // 211: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
-	116, // 212: berth.agent.v1.ApplyEdge.cache:type_name -> berth.agent.v1.EdgeCacheConfig
-	117, // 213: berth.agent.v1.ApplyEdge.purge:type_name -> berth.agent.v1.EdgePurge
-	124, // 214: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
-	125, // 215: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
-	123, // 216: berth.agent.v1.EdgeHost.analytics:type_name -> berth.agent.v1.EdgeAnalytics
-	119, // 217: berth.agent.v1.EdgeHost.redirects:type_name -> berth.agent.v1.EdgeRedirect
-	121, // 218: berth.agent.v1.EdgeHost.storage:type_name -> berth.agent.v1.EdgeStorage
-	120, // 219: berth.agent.v1.EdgeHost.static:type_name -> berth.agent.v1.EdgeStatic
-	122, // 220: berth.agent.v1.EdgeStorage.cache:type_name -> berth.agent.v1.EdgeStorageCache
-	259, // 221: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
-	139, // 222: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
-	130, // 223: berth.agent.v1.RunBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
-	260, // 224: berth.agent.v1.RunRestore.db_env:type_name -> berth.agent.v1.RunRestore.DbEnvEntry
-	139, // 225: berth.agent.v1.RunRestore.target:type_name -> berth.agent.v1.S3Target
-	130, // 226: berth.agent.v1.RunRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
-	261, // 227: berth.agent.v1.RunRestore.volume_labels:type_name -> berth.agent.v1.RunRestore.VolumeLabelsEntry
-	133, // 228: berth.agent.v1.RunVolumeBackup.volumes:type_name -> berth.agent.v1.VolumeBackupEntry
-	139, // 229: berth.agent.v1.RunVolumeBackup.target:type_name -> berth.agent.v1.S3Target
-	130, // 230: berth.agent.v1.RunVolumeBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
-	135, // 231: berth.agent.v1.RunVolumeRestore.volumes:type_name -> berth.agent.v1.VolumeRestoreEntry
-	262, // 232: berth.agent.v1.RunVolumeRestore.labels:type_name -> berth.agent.v1.RunVolumeRestore.LabelsEntry
-	139, // 233: berth.agent.v1.RunVolumeRestore.target:type_name -> berth.agent.v1.S3Target
-	130, // 234: berth.agent.v1.RunVolumeRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
-	263, // 235: berth.agent.v1.RunImport.db_env:type_name -> berth.agent.v1.RunImport.DbEnvEntry
-	138, // 236: berth.agent.v1.RunImport.options:type_name -> berth.agent.v1.ImportOptions
-	141, // 237: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
-	264, // 238: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
-	142, // 239: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
-	142, // 240: berth.agent.v1.EnvProxy.local_services:type_name -> berth.agent.v1.ProxiedService
-	154, // 241: berth.agent.v1.ProxiedService.extra_ports:type_name -> berth.agent.v1.ProxiedPort
-	151, // 242: berth.agent.v1.ProxiedService.redis:type_name -> berth.agent.v1.RedisRoute
-	144, // 243: berth.agent.v1.ApplyDBIngress.listeners:type_name -> berth.agent.v1.DBIngressListener
-	151, // 244: berth.agent.v1.DBIngressListener.redis:type_name -> berth.agent.v1.RedisRoute
-	146, // 245: berth.agent.v1.DBIngressStatus.listeners:type_name -> berth.agent.v1.DBIngressListenerStatus
-	148, // 246: berth.agent.v1.ApplyPublicTCPProxy.listeners:type_name -> berth.agent.v1.PublicTCPProxyListener
-	150, // 247: berth.agent.v1.PublicTCPProxyStatus.listeners:type_name -> berth.agent.v1.PublicTCPProxyListenerStatus
-	153, // 248: berth.agent.v1.RedisRoute.probe:type_name -> berth.agent.v1.RedisProbe
-	152, // 249: berth.agent.v1.RedisRoute.external:type_name -> berth.agent.v1.ExternalTLSListener
-	156, // 250: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
-	172, // 251: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
-	167, // 252: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
-	164, // 253: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
-	163, // 254: berth.agent.v1.EnvConfig.d2:type_name -> berth.agent.v1.EnvD2
-	161, // 255: berth.agent.v1.EnvConfig.databases:type_name -> berth.agent.v1.EnvDatabase
-	157, // 256: berth.agent.v1.EnvConfig.storage:type_name -> berth.agent.v1.EnvStorage
-	158, // 257: berth.agent.v1.EnvStorage.members:type_name -> berth.agent.v1.EnvStorageMember
-	159, // 258: berth.agent.v1.EnvStorage.bindings:type_name -> berth.agent.v1.EnvStorageBinding
-	160, // 259: berth.agent.v1.EnvStorageBinding.keys:type_name -> berth.agent.v1.EnvStorageKey
-	162, // 260: berth.agent.v1.EnvDatabase.backends:type_name -> berth.agent.v1.DatabaseBackend
-	153, // 261: berth.agent.v1.EnvDatabase.redis_probe:type_name -> berth.agent.v1.RedisProbe
-	162, // 262: berth.agent.v1.EnvDatabase.redis_members:type_name -> berth.agent.v1.DatabaseBackend
-	166, // 263: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
-	162, // 264: berth.agent.v1.EnvQueues.members:type_name -> berth.agent.v1.DatabaseBackend
-	153, // 265: berth.agent.v1.EnvQueues.probe:type_name -> berth.agent.v1.RedisProbe
-	165, // 266: berth.agent.v1.EnvQueues.cells:type_name -> berth.agent.v1.QueueCell
-	162, // 267: berth.agent.v1.QueueCell.members:type_name -> berth.agent.v1.DatabaseBackend
-	153, // 268: berth.agent.v1.QueueCell.probe:type_name -> berth.agent.v1.RedisProbe
-	162, // 269: berth.agent.v1.EnvKV.members:type_name -> berth.agent.v1.DatabaseBackend
-	153, // 270: berth.agent.v1.EnvKV.probe:type_name -> berth.agent.v1.RedisProbe
-	162, // 271: berth.agent.v1.EnvKV.read_members:type_name -> berth.agent.v1.DatabaseBackend
-	169, // 272: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
-	171, // 273: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
-	171, // 274: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
-	265, // 275: berth.agent.v1.RouterHTTPMetric.status_counts:type_name -> berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
-	188, // 276: berth.agent.v1.SetOtelConfig.orgs:type_name -> berth.agent.v1.OtelOrgConfig
-	191, // 277: berth.agent.v1.SetOtelConfig.edge_routes:type_name -> berth.agent.v1.OtelEdgeRoute
-	189, // 278: berth.agent.v1.OtelOrgConfig.destinations:type_name -> berth.agent.v1.OtelDestConfig
-	190, // 279: berth.agent.v1.OtelOrgConfig.services:type_name -> berth.agent.v1.OtelServicePolicy
-	266, // 280: berth.agent.v1.OtelDestConfig.headers:type_name -> berth.agent.v1.OtelDestConfig.HeadersEntry
-	267, // 281: berth.agent.v1.PitrArchive.db_env:type_name -> berth.agent.v1.PitrArchive.DbEnvEntry
-	139, // 282: berth.agent.v1.PitrArchive.target:type_name -> berth.agent.v1.S3Target
-	130, // 283: berth.agent.v1.PitrArchive.encryption:type_name -> berth.agent.v1.BackupEncryption
-	196, // 284: berth.agent.v1.PitrArchiveStatus.gaps:type_name -> berth.agent.v1.PitrGap
-	268, // 285: berth.agent.v1.PitrBaseBackup.db_env:type_name -> berth.agent.v1.PitrBaseBackup.DbEnvEntry
-	139, // 286: berth.agent.v1.PitrBaseBackup.target:type_name -> berth.agent.v1.S3Target
-	130, // 287: berth.agent.v1.PitrBaseBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
-	269, // 288: berth.agent.v1.PitrRestorePrepare.labels:type_name -> berth.agent.v1.PitrRestorePrepare.LabelsEntry
-	139, // 289: berth.agent.v1.PitrRestorePrepare.target:type_name -> berth.agent.v1.S3Target
-	130, // 290: berth.agent.v1.PitrRestorePrepare.encryption:type_name -> berth.agent.v1.BackupEncryption
-	130, // 291: berth.agent.v1.PitrRestorePrepare.decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	270, // 292: berth.agent.v1.PitrRestoreFinish.db_env:type_name -> berth.agent.v1.PitrRestoreFinish.DbEnvEntry
-	203, // 293: berth.agent.v1.RunningSandbox.previews:type_name -> berth.agent.v1.RunningSandboxPreview
-	97,  // 294: berth.agent.v1.CreateSandbox.registry_auth:type_name -> berth.agent.v1.RegistryAuth
-	271, // 295: berth.agent.v1.CreateSandbox.env:type_name -> berth.agent.v1.CreateSandbox.EnvEntry
-	139, // 296: berth.agent.v1.CreateSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
-	130, // 297: berth.agent.v1.CreateSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
-	130, // 298: berth.agent.v1.CreateSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	223, // 299: berth.agent.v1.CreateSandbox.egress_secrets:type_name -> berth.agent.v1.SandboxEgressSecret
-	272, // 300: berth.agent.v1.SandboxExecStart.env:type_name -> berth.agent.v1.SandboxExecStart.EnvEntry
-	212, // 301: berth.agent.v1.SandboxFileResult.entries:type_name -> berth.agent.v1.SandboxFileEntry
-	139, // 302: berth.agent.v1.SandboxSnapshotOp.target:type_name -> berth.agent.v1.S3Target
-	130, // 303: berth.agent.v1.SandboxSnapshotOp.encryption:type_name -> berth.agent.v1.BackupEncryption
-	273, // 304: berth.agent.v1.SandboxPoolSync.warm_pool:type_name -> berth.agent.v1.SandboxPoolSync.WarmPoolEntry
-	221, // 305: berth.agent.v1.SandboxUsageResult.mounts:type_name -> berth.agent.v1.SandboxMountUsage
-	205, // 306: berth.agent.v1.StartSandbox.spec:type_name -> berth.agent.v1.CreateSandbox
-	139, // 307: berth.agent.v1.PauseSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
-	130, // 308: berth.agent.v1.PauseSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
-	139, // 309: berth.agent.v1.ResumeSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
-	130, // 310: berth.agent.v1.ResumeSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
-	130, // 311: berth.agent.v1.ResumeSandbox.archive_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	205, // 312: berth.agent.v1.ResumeSandbox.fallback_spec:type_name -> berth.agent.v1.CreateSandbox
-	139, // 313: berth.agent.v1.RevertSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
-	130, // 314: berth.agent.v1.RevertSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
-	130, // 315: berth.agent.v1.RevertSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
-	205, // 316: berth.agent.v1.ForkSandbox.target:type_name -> berth.agent.v1.CreateSandbox
-	274, // 317: berth.agent.v1.SyncSandboxAuth.token_epochs:type_name -> berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
-	234, // 318: berth.agent.v1.SyncSandboxAuth.revoked_jtis:type_name -> berth.agent.v1.RevokedSandboxJTI
-	275, // 319: berth.agent.v1.SandboxProcessOp.env:type_name -> berth.agent.v1.SandboxProcessOp.EnvEntry
-	237, // 320: berth.agent.v1.SandboxProcessResult.process:type_name -> berth.agent.v1.SandboxProcessInfo
-	237, // 321: berth.agent.v1.SandboxProcessResult.processes:type_name -> berth.agent.v1.SandboxProcessInfo
-	276, // 322: berth.agent.v1.SandboxCodeOp.env:type_name -> berth.agent.v1.SandboxCodeOp.EnvEntry
-	240, // 323: berth.agent.v1.SandboxCodeResult.context:type_name -> berth.agent.v1.SandboxCodeContext
-	240, // 324: berth.agent.v1.SandboxCodeResult.contexts:type_name -> berth.agent.v1.SandboxCodeContext
-	241, // 325: berth.agent.v1.SandboxCodeResult.results:type_name -> berth.agent.v1.SandboxCodeOutputItem
-	242, // 326: berth.agent.v1.SandboxCodeResult.error:type_name -> berth.agent.v1.SandboxCodeError
-	8,   // 327: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
-	12,  // 328: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
-	10,  // 329: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
-	4,   // 330: berth.agent.v1.AgentService.SendVolume:input_type -> berth.agent.v1.VolumeChunk
-	6,   // 331: berth.agent.v1.AgentService.ReceiveVolume:input_type -> berth.agent.v1.ReceiveVolumeRequest
-	7,   // 332: berth.agent.v1.AgentService.FetchImport:input_type -> berth.agent.v1.FetchImportRequest
-	1,   // 333: berth.agent.v1.AgentService.UploadStaticBundle:input_type -> berth.agent.v1.StaticBundleChunk
-	3,   // 334: berth.agent.v1.AgentService.FetchStaticBundle:input_type -> berth.agent.v1.FetchStaticBundleRequest
-	9,   // 335: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
-	58,  // 336: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
-	11,  // 337: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
-	5,   // 338: berth.agent.v1.AgentService.SendVolume:output_type -> berth.agent.v1.VolumeSendAck
-	4,   // 339: berth.agent.v1.AgentService.ReceiveVolume:output_type -> berth.agent.v1.VolumeChunk
-	4,   // 340: berth.agent.v1.AgentService.FetchImport:output_type -> berth.agent.v1.VolumeChunk
-	2,   // 341: berth.agent.v1.AgentService.UploadStaticBundle:output_type -> berth.agent.v1.StaticBundleAck
-	1,   // 342: berth.agent.v1.AgentService.FetchStaticBundle:output_type -> berth.agent.v1.StaticBundleChunk
-	335, // [335:343] is the sub-list for method output_type
-	327, // [327:335] is the sub-list for method input_type
-	327, // [327:327] is the sub-list for extension type_name
-	327, // [327:327] is the sub-list for extension extendee
-	0,   // [0:327] is the sub-list for field type_name
+	246, // 86: berth.agent.v1.CommandResult.ephemeral_runner:type_name -> berth.agent.v1.EphemeralRunnerResult
+	35,  // 87: berth.agent.v1.DiagnoseInstanceResult.mounts:type_name -> berth.agent.v1.DiagnoseMount
+	36,  // 88: berth.agent.v1.DiagnoseInstanceResult.ports:type_name -> berth.agent.v1.DiagnosePort
+	37,  // 89: berth.agent.v1.DiagnoseInstanceResult.processes:type_name -> berth.agent.v1.DiagnoseProcess
+	40,  // 90: berth.agent.v1.NodeCleanupResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
+	48,  // 91: berth.agent.v1.VolumeBackupResult.items:type_name -> berth.agent.v1.VolumeBackupItemResult
+	0,   // 92: berth.agent.v1.LogChunk.kind:type_name -> berth.agent.v1.LogKind
+	250, // 93: berth.agent.v1.ContainerEvent.extra_backend_addrs:type_name -> berth.agent.v1.ContainerEvent.ExtraBackendAddrsEntry
+	92,  // 94: berth.agent.v1.PanelMessage.run:type_name -> berth.agent.v1.RunContainer
+	98,  // 95: berth.agent.v1.PanelMessage.stop:type_name -> berth.agent.v1.StopContainer
+	101, // 96: berth.agent.v1.PanelMessage.remove:type_name -> berth.agent.v1.RemoveContainer
+	104, // 97: berth.agent.v1.PanelMessage.pull:type_name -> berth.agent.v1.PullImage
+	106, // 98: berth.agent.v1.PanelMessage.build:type_name -> berth.agent.v1.Build
+	112, // 99: berth.agent.v1.PanelMessage.health:type_name -> berth.agent.v1.CheckHealth
+	113, // 100: berth.agent.v1.PanelMessage.routes:type_name -> berth.agent.v1.ApplyRoutes
+	127, // 101: berth.agent.v1.PanelMessage.logs:type_name -> berth.agent.v1.StreamLogs
+	128, // 102: berth.agent.v1.PanelMessage.stop_stream:type_name -> berth.agent.v1.StopStream
+	91,  // 103: berth.agent.v1.PanelMessage.network:type_name -> berth.agent.v1.EnsureNetwork
+	129, // 104: berth.agent.v1.PanelMessage.mesh:type_name -> berth.agent.v1.JoinMesh
+	90,  // 105: berth.agent.v1.PanelMessage.ping:type_name -> berth.agent.v1.Ping
+	131, // 106: berth.agent.v1.PanelMessage.backup:type_name -> berth.agent.v1.RunBackup
+	140, // 107: berth.agent.v1.PanelMessage.env_proxies:type_name -> berth.agent.v1.ApplyEnvProxies
+	86,  // 108: berth.agent.v1.PanelMessage.exec_start:type_name -> berth.agent.v1.ExecStart
+	87,  // 109: berth.agent.v1.PanelMessage.exec_input:type_name -> berth.agent.v1.ExecInput
+	88,  // 110: berth.agent.v1.PanelMessage.exec_resize:type_name -> berth.agent.v1.ExecResize
+	89,  // 111: berth.agent.v1.PanelMessage.exec_close:type_name -> berth.agent.v1.ExecClose
+	95,  // 112: berth.agent.v1.PanelMessage.external_allowlist:type_name -> berth.agent.v1.SetExternalAllowlist
+	102, // 113: berth.agent.v1.PanelMessage.remove_volumes:type_name -> berth.agent.v1.RemoveVolumes
+	103, // 114: berth.agent.v1.PanelMessage.remove_network:type_name -> berth.agent.v1.RemoveNetwork
+	155, // 115: berth.agent.v1.PanelMessage.config:type_name -> berth.agent.v1.SetConfig
+	85,  // 116: berth.agent.v1.PanelMessage.update_agent:type_name -> berth.agent.v1.UpdateAgent
+	168, // 117: berth.agent.v1.PanelMessage.valkey:type_name -> berth.agent.v1.ValkeyExec
+	78,  // 118: berth.agent.v1.PanelMessage.invoke_http:type_name -> berth.agent.v1.InvokeHTTP
+	80,  // 119: berth.agent.v1.PanelMessage.run_job:type_name -> berth.agent.v1.RunJob
+	82,  // 120: berth.agent.v1.PanelMessage.cancel_job:type_name -> berth.agent.v1.CancelJob
+	173, // 121: berth.agent.v1.PanelMessage.database_browse:type_name -> berth.agent.v1.DatabaseBrowse
+	175, // 122: berth.agent.v1.PanelMessage.database_query:type_name -> berth.agent.v1.DatabaseQuery
+	83,  // 123: berth.agent.v1.PanelMessage.inspect_job:type_name -> berth.agent.v1.InspectJob
+	78,  // 124: berth.agent.v1.PanelMessage.invoke_worker_http:type_name -> berth.agent.v1.InvokeHTTP
+	68,  // 125: berth.agent.v1.PanelMessage.node_cleanup:type_name -> berth.agent.v1.NodeCleanup
+	75,  // 126: berth.agent.v1.PanelMessage.remove_orphan_volume:type_name -> berth.agent.v1.RemoveOrphanVolume
+	177, // 127: berth.agent.v1.PanelMessage.database_control:type_name -> berth.agent.v1.DatabaseControl
+	67,  // 128: berth.agent.v1.PanelMessage.panel_endpoints:type_name -> berth.agent.v1.SetPanelEndpoints
+	65,  // 129: berth.agent.v1.PanelMessage.export_volume:type_name -> berth.agent.v1.ExportVolume
+	66,  // 130: berth.agent.v1.PanelMessage.import_volume:type_name -> berth.agent.v1.ImportVolume
+	99,  // 131: berth.agent.v1.PanelMessage.recover_container:type_name -> berth.agent.v1.RecoverContainer
+	179, // 132: berth.agent.v1.PanelMessage.waf_plugin:type_name -> berth.agent.v1.SetWAFPlugin
+	180, // 133: berth.agent.v1.PanelMessage.moe_plugin:type_name -> berth.agent.v1.SetMoePlugin
+	181, // 134: berth.agent.v1.PanelMessage.execute_moe:type_name -> berth.agent.v1.ExecuteMoe
+	184, // 135: berth.agent.v1.PanelMessage.geo_ip:type_name -> berth.agent.v1.SetGeoIP
+	185, // 136: berth.agent.v1.PanelMessage.edge_logs:type_name -> berth.agent.v1.ReadEdgeLogs
+	64,  // 137: berth.agent.v1.PanelMessage.configure_ingress:type_name -> berth.agent.v1.ConfigureIngress
+	59,  // 138: berth.agent.v1.PanelMessage.hello_ack:type_name -> berth.agent.v1.HelloAck
+	60,  // 139: berth.agent.v1.PanelMessage.panel_move_in:type_name -> berth.agent.v1.PanelMoveIn
+	61,  // 140: berth.agent.v1.PanelMessage.panel_move_status:type_name -> berth.agent.v1.PanelMoveStatus
+	62,  // 141: berth.agent.v1.PanelMessage.panel_move_headscale:type_name -> berth.agent.v1.PanelMoveHeadscale
+	69,  // 142: berth.agent.v1.PanelMessage.storage_report:type_name -> berth.agent.v1.StorageReport
+	73,  // 143: berth.agent.v1.PanelMessage.storage_cleanup:type_name -> berth.agent.v1.StorageCleanup
+	76,  // 144: berth.agent.v1.PanelMessage.volume_usage:type_name -> berth.agent.v1.VolumeUsage
+	137, // 145: berth.agent.v1.PanelMessage.run_import:type_name -> berth.agent.v1.RunImport
+	143, // 146: berth.agent.v1.PanelMessage.db_ingress:type_name -> berth.agent.v1.ApplyDBIngress
+	195, // 147: berth.agent.v1.PanelMessage.pitr_archive:type_name -> berth.agent.v1.PitrArchive
+	198, // 148: berth.agent.v1.PanelMessage.pitr_base_backup:type_name -> berth.agent.v1.PitrBaseBackup
+	200, // 149: berth.agent.v1.PanelMessage.pitr_restore_prepare:type_name -> berth.agent.v1.PitrRestorePrepare
+	202, // 150: berth.agent.v1.PanelMessage.pitr_restore_finish:type_name -> berth.agent.v1.PitrRestoreFinish
+	186, // 151: berth.agent.v1.PanelMessage.otel_plugin:type_name -> berth.agent.v1.SetOtelPlugin
+	187, // 152: berth.agent.v1.PanelMessage.otel_config:type_name -> berth.agent.v1.SetOtelConfig
+	194, // 153: berth.agent.v1.PanelMessage.otel_batch_ack:type_name -> berth.agent.v1.OtelBatchAck
+	132, // 154: berth.agent.v1.PanelMessage.run_restore:type_name -> berth.agent.v1.RunRestore
+	134, // 155: berth.agent.v1.PanelMessage.run_volume_backup:type_name -> berth.agent.v1.RunVolumeBackup
+	136, // 156: berth.agent.v1.PanelMessage.run_volume_restore:type_name -> berth.agent.v1.RunVolumeRestore
+	108, // 157: berth.agent.v1.PanelMessage.stage_static_bundle:type_name -> berth.agent.v1.StageStaticBundle
+	110, // 158: berth.agent.v1.PanelMessage.prune_static_bundles:type_name -> berth.agent.v1.PruneStaticBundles
+	147, // 159: berth.agent.v1.PanelMessage.public_tcp_proxy:type_name -> berth.agent.v1.ApplyPublicTCPProxy
+	205, // 160: berth.agent.v1.PanelMessage.create_sandbox:type_name -> berth.agent.v1.CreateSandbox
+	207, // 161: berth.agent.v1.PanelMessage.destroy_sandbox:type_name -> berth.agent.v1.DestroySandbox
+	208, // 162: berth.agent.v1.PanelMessage.sandbox_exec_start:type_name -> berth.agent.v1.SandboxExecStart
+	209, // 163: berth.agent.v1.PanelMessage.sandbox_exec_cancel:type_name -> berth.agent.v1.SandboxExecCancel
+	211, // 164: berth.agent.v1.PanelMessage.sandbox_file_op:type_name -> berth.agent.v1.SandboxFileOp
+	214, // 165: berth.agent.v1.PanelMessage.sandbox_expose_port:type_name -> berth.agent.v1.SandboxExposePort
+	216, // 166: berth.agent.v1.PanelMessage.sandbox_snapshot_op:type_name -> berth.agent.v1.SandboxSnapshotOp
+	218, // 167: berth.agent.v1.PanelMessage.sandbox_pool_sync:type_name -> berth.agent.v1.SandboxPoolSync
+	220, // 168: berth.agent.v1.PanelMessage.sandbox_usage:type_name -> berth.agent.v1.SandboxUsage
+	224, // 169: berth.agent.v1.PanelMessage.stop_sandbox:type_name -> berth.agent.v1.StopSandbox
+	225, // 170: berth.agent.v1.PanelMessage.start_sandbox:type_name -> berth.agent.v1.StartSandbox
+	227, // 171: berth.agent.v1.PanelMessage.pause_sandbox:type_name -> berth.agent.v1.PauseSandbox
+	229, // 172: berth.agent.v1.PanelMessage.resume_sandbox:type_name -> berth.agent.v1.ResumeSandbox
+	231, // 173: berth.agent.v1.PanelMessage.revert_sandbox:type_name -> berth.agent.v1.RevertSandbox
+	232, // 174: berth.agent.v1.PanelMessage.fork_sandbox:type_name -> berth.agent.v1.ForkSandbox
+	233, // 175: berth.agent.v1.PanelMessage.sync_sandbox_auth:type_name -> berth.agent.v1.SyncSandboxAuth
+	236, // 176: berth.agent.v1.PanelMessage.sandbox_process_op:type_name -> berth.agent.v1.SandboxProcessOp
+	239, // 177: berth.agent.v1.PanelMessage.sandbox_code_op:type_name -> berth.agent.v1.SandboxCodeOp
+	33,  // 178: berth.agent.v1.PanelMessage.diagnose_instance:type_name -> berth.agent.v1.DiagnoseInstance
+	244, // 179: berth.agent.v1.PanelMessage.run_ephemeral_runner:type_name -> berth.agent.v1.RunEphemeralRunner
+	245, // 180: berth.agent.v1.PanelMessage.stop_ephemeral_runner:type_name -> berth.agent.v1.StopEphemeralRunner
+	63,  // 181: berth.agent.v1.HelloAck.panel_epoch:type_name -> berth.agent.v1.PanelEpoch
+	251, // 182: berth.agent.v1.ImportVolume.labels:type_name -> berth.agent.v1.ImportVolume.LabelsEntry
+	71,  // 183: berth.agent.v1.StorageReportResult.categories:type_name -> berth.agent.v1.StorageCategory
+	72,  // 184: berth.agent.v1.StorageReportResult.services:type_name -> berth.agent.v1.ServiceStorage
+	40,  // 185: berth.agent.v1.StorageReportResult.orphan_volumes:type_name -> berth.agent.v1.OrphanVolume
+	252, // 186: berth.agent.v1.VolumeUsageResult.size_bytes:type_name -> berth.agent.v1.VolumeUsageResult.SizeBytesEntry
+	253, // 187: berth.agent.v1.InvokeHTTP.headers:type_name -> berth.agent.v1.InvokeHTTP.HeadersEntry
+	254, // 188: berth.agent.v1.InvokeHTTPResult.headers:type_name -> berth.agent.v1.InvokeHTTPResult.HeadersEntry
+	92,  // 189: berth.agent.v1.RunJob.container:type_name -> berth.agent.v1.RunContainer
+	81,  // 190: berth.agent.v1.JobStatus.result:type_name -> berth.agent.v1.RunJobResult
+	255, // 191: berth.agent.v1.EnsureNetwork.labels:type_name -> berth.agent.v1.EnsureNetwork.LabelsEntry
+	256, // 192: berth.agent.v1.RunContainer.env:type_name -> berth.agent.v1.RunContainer.EnvEntry
+	257, // 193: berth.agent.v1.RunContainer.labels:type_name -> berth.agent.v1.RunContainer.LabelsEntry
+	96,  // 194: berth.agent.v1.RunContainer.volumes:type_name -> berth.agent.v1.VolumeMount
+	97,  // 195: berth.agent.v1.RunContainer.registry_auth:type_name -> berth.agent.v1.RegistryAuth
+	94,  // 196: berth.agent.v1.RunContainer.external_ports:type_name -> berth.agent.v1.ExternalPort
+	93,  // 197: berth.agent.v1.RunContainer.files:type_name -> berth.agent.v1.ContainerFile
+	192, // 198: berth.agent.v1.RunContainer.otel:type_name -> berth.agent.v1.OtelContainerSpec
+	93,  // 199: berth.agent.v1.RunContainer.config_files:type_name -> berth.agent.v1.ContainerFile
+	94,  // 200: berth.agent.v1.SetExternalAllowlist.external_ports:type_name -> berth.agent.v1.ExternalPort
+	112, // 201: berth.agent.v1.RecoverContainer.health:type_name -> berth.agent.v1.CheckHealth
+	97,  // 202: berth.agent.v1.PullImage.auth:type_name -> berth.agent.v1.RegistryAuth
+	258, // 203: berth.agent.v1.Build.build_secrets:type_name -> berth.agent.v1.Build.BuildSecretsEntry
+	259, // 204: berth.agent.v1.Build.build_env:type_name -> berth.agent.v1.Build.BuildEnvEntry
+	97,  // 205: berth.agent.v1.Build.push:type_name -> berth.agent.v1.RegistryAuth
+	260, // 206: berth.agent.v1.Build.worker_files:type_name -> berth.agent.v1.Build.WorkerFilesEntry
+	261, // 207: berth.agent.v1.Build.worker_dependencies:type_name -> berth.agent.v1.Build.WorkerDependenciesEntry
+	107, // 208: berth.agent.v1.Build.static_upload:type_name -> berth.agent.v1.StaticBundleTarget
+	139, // 209: berth.agent.v1.StaticBundleTarget.s3:type_name -> berth.agent.v1.S3Target
+	139, // 210: berth.agent.v1.StageStaticBundle.s3:type_name -> berth.agent.v1.S3Target
+	126, // 211: berth.agent.v1.ApplyRoutes.certs:type_name -> berth.agent.v1.CertFile
+	115, // 212: berth.agent.v1.ApplyRoutes.edge:type_name -> berth.agent.v1.ApplyEdge
+	114, // 213: berth.agent.v1.ApplyRoutes.panel_relay:type_name -> berth.agent.v1.PanelRelay
+	118, // 214: berth.agent.v1.ApplyEdge.hosts:type_name -> berth.agent.v1.EdgeHost
+	116, // 215: berth.agent.v1.ApplyEdge.cache:type_name -> berth.agent.v1.EdgeCacheConfig
+	117, // 216: berth.agent.v1.ApplyEdge.purge:type_name -> berth.agent.v1.EdgePurge
+	124, // 217: berth.agent.v1.EdgeHost.backends:type_name -> berth.agent.v1.EdgeBackend
+	125, // 218: berth.agent.v1.EdgeHost.deployment:type_name -> berth.agent.v1.EdgeDeployment
+	123, // 219: berth.agent.v1.EdgeHost.analytics:type_name -> berth.agent.v1.EdgeAnalytics
+	119, // 220: berth.agent.v1.EdgeHost.redirects:type_name -> berth.agent.v1.EdgeRedirect
+	121, // 221: berth.agent.v1.EdgeHost.storage:type_name -> berth.agent.v1.EdgeStorage
+	120, // 222: berth.agent.v1.EdgeHost.static:type_name -> berth.agent.v1.EdgeStatic
+	122, // 223: berth.agent.v1.EdgeStorage.cache:type_name -> berth.agent.v1.EdgeStorageCache
+	262, // 224: berth.agent.v1.RunBackup.db_env:type_name -> berth.agent.v1.RunBackup.DbEnvEntry
+	139, // 225: berth.agent.v1.RunBackup.target:type_name -> berth.agent.v1.S3Target
+	130, // 226: berth.agent.v1.RunBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
+	263, // 227: berth.agent.v1.RunRestore.db_env:type_name -> berth.agent.v1.RunRestore.DbEnvEntry
+	139, // 228: berth.agent.v1.RunRestore.target:type_name -> berth.agent.v1.S3Target
+	130, // 229: berth.agent.v1.RunRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
+	264, // 230: berth.agent.v1.RunRestore.volume_labels:type_name -> berth.agent.v1.RunRestore.VolumeLabelsEntry
+	133, // 231: berth.agent.v1.RunVolumeBackup.volumes:type_name -> berth.agent.v1.VolumeBackupEntry
+	139, // 232: berth.agent.v1.RunVolumeBackup.target:type_name -> berth.agent.v1.S3Target
+	130, // 233: berth.agent.v1.RunVolumeBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
+	135, // 234: berth.agent.v1.RunVolumeRestore.volumes:type_name -> berth.agent.v1.VolumeRestoreEntry
+	265, // 235: berth.agent.v1.RunVolumeRestore.labels:type_name -> berth.agent.v1.RunVolumeRestore.LabelsEntry
+	139, // 236: berth.agent.v1.RunVolumeRestore.target:type_name -> berth.agent.v1.S3Target
+	130, // 237: berth.agent.v1.RunVolumeRestore.encryption:type_name -> berth.agent.v1.BackupEncryption
+	266, // 238: berth.agent.v1.RunImport.db_env:type_name -> berth.agent.v1.RunImport.DbEnvEntry
+	138, // 239: berth.agent.v1.RunImport.options:type_name -> berth.agent.v1.ImportOptions
+	141, // 240: berth.agent.v1.ApplyEnvProxies.envs:type_name -> berth.agent.v1.EnvProxy
+	267, // 241: berth.agent.v1.EnvProxy.labels:type_name -> berth.agent.v1.EnvProxy.LabelsEntry
+	142, // 242: berth.agent.v1.EnvProxy.services:type_name -> berth.agent.v1.ProxiedService
+	142, // 243: berth.agent.v1.EnvProxy.local_services:type_name -> berth.agent.v1.ProxiedService
+	154, // 244: berth.agent.v1.ProxiedService.extra_ports:type_name -> berth.agent.v1.ProxiedPort
+	151, // 245: berth.agent.v1.ProxiedService.redis:type_name -> berth.agent.v1.RedisRoute
+	144, // 246: berth.agent.v1.ApplyDBIngress.listeners:type_name -> berth.agent.v1.DBIngressListener
+	151, // 247: berth.agent.v1.DBIngressListener.redis:type_name -> berth.agent.v1.RedisRoute
+	146, // 248: berth.agent.v1.DBIngressStatus.listeners:type_name -> berth.agent.v1.DBIngressListenerStatus
+	148, // 249: berth.agent.v1.ApplyPublicTCPProxy.listeners:type_name -> berth.agent.v1.PublicTCPProxyListener
+	150, // 250: berth.agent.v1.PublicTCPProxyStatus.listeners:type_name -> berth.agent.v1.PublicTCPProxyListenerStatus
+	153, // 251: berth.agent.v1.RedisRoute.probe:type_name -> berth.agent.v1.RedisProbe
+	152, // 252: berth.agent.v1.RedisRoute.external:type_name -> berth.agent.v1.ExternalTLSListener
+	156, // 253: berth.agent.v1.SetConfig.upsert:type_name -> berth.agent.v1.EnvConfig
+	172, // 254: berth.agent.v1.EnvConfig.tokens:type_name -> berth.agent.v1.ConfigTokenHash
+	167, // 255: berth.agent.v1.EnvConfig.kv:type_name -> berth.agent.v1.EnvKV
+	164, // 256: berth.agent.v1.EnvConfig.queues:type_name -> berth.agent.v1.EnvQueues
+	163, // 257: berth.agent.v1.EnvConfig.d2:type_name -> berth.agent.v1.EnvD2
+	161, // 258: berth.agent.v1.EnvConfig.databases:type_name -> berth.agent.v1.EnvDatabase
+	157, // 259: berth.agent.v1.EnvConfig.storage:type_name -> berth.agent.v1.EnvStorage
+	158, // 260: berth.agent.v1.EnvStorage.members:type_name -> berth.agent.v1.EnvStorageMember
+	159, // 261: berth.agent.v1.EnvStorage.bindings:type_name -> berth.agent.v1.EnvStorageBinding
+	160, // 262: berth.agent.v1.EnvStorageBinding.keys:type_name -> berth.agent.v1.EnvStorageKey
+	162, // 263: berth.agent.v1.EnvDatabase.backends:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 264: berth.agent.v1.EnvDatabase.redis_probe:type_name -> berth.agent.v1.RedisProbe
+	162, // 265: berth.agent.v1.EnvDatabase.redis_members:type_name -> berth.agent.v1.DatabaseBackend
+	166, // 266: berth.agent.v1.EnvQueues.queues:type_name -> berth.agent.v1.QueueDef
+	162, // 267: berth.agent.v1.EnvQueues.members:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 268: berth.agent.v1.EnvQueues.probe:type_name -> berth.agent.v1.RedisProbe
+	165, // 269: berth.agent.v1.EnvQueues.cells:type_name -> berth.agent.v1.QueueCell
+	162, // 270: berth.agent.v1.QueueCell.members:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 271: berth.agent.v1.QueueCell.probe:type_name -> berth.agent.v1.RedisProbe
+	162, // 272: berth.agent.v1.EnvKV.members:type_name -> berth.agent.v1.DatabaseBackend
+	153, // 273: berth.agent.v1.EnvKV.probe:type_name -> berth.agent.v1.RedisProbe
+	162, // 274: berth.agent.v1.EnvKV.read_members:type_name -> berth.agent.v1.DatabaseBackend
+	169, // 275: berth.agent.v1.ValkeyExec.commands:type_name -> berth.agent.v1.ValkeyCommand
+	171, // 276: berth.agent.v1.ValkeyResult.replies:type_name -> berth.agent.v1.ValkeyReply
+	171, // 277: berth.agent.v1.ValkeyReply.array:type_name -> berth.agent.v1.ValkeyReply
+	268, // 278: berth.agent.v1.RouterHTTPMetric.status_counts:type_name -> berth.agent.v1.RouterHTTPMetric.StatusCountsEntry
+	188, // 279: berth.agent.v1.SetOtelConfig.orgs:type_name -> berth.agent.v1.OtelOrgConfig
+	191, // 280: berth.agent.v1.SetOtelConfig.edge_routes:type_name -> berth.agent.v1.OtelEdgeRoute
+	189, // 281: berth.agent.v1.OtelOrgConfig.destinations:type_name -> berth.agent.v1.OtelDestConfig
+	190, // 282: berth.agent.v1.OtelOrgConfig.services:type_name -> berth.agent.v1.OtelServicePolicy
+	269, // 283: berth.agent.v1.OtelDestConfig.headers:type_name -> berth.agent.v1.OtelDestConfig.HeadersEntry
+	270, // 284: berth.agent.v1.PitrArchive.db_env:type_name -> berth.agent.v1.PitrArchive.DbEnvEntry
+	139, // 285: berth.agent.v1.PitrArchive.target:type_name -> berth.agent.v1.S3Target
+	130, // 286: berth.agent.v1.PitrArchive.encryption:type_name -> berth.agent.v1.BackupEncryption
+	196, // 287: berth.agent.v1.PitrArchiveStatus.gaps:type_name -> berth.agent.v1.PitrGap
+	271, // 288: berth.agent.v1.PitrBaseBackup.db_env:type_name -> berth.agent.v1.PitrBaseBackup.DbEnvEntry
+	139, // 289: berth.agent.v1.PitrBaseBackup.target:type_name -> berth.agent.v1.S3Target
+	130, // 290: berth.agent.v1.PitrBaseBackup.encryption:type_name -> berth.agent.v1.BackupEncryption
+	272, // 291: berth.agent.v1.PitrRestorePrepare.labels:type_name -> berth.agent.v1.PitrRestorePrepare.LabelsEntry
+	139, // 292: berth.agent.v1.PitrRestorePrepare.target:type_name -> berth.agent.v1.S3Target
+	130, // 293: berth.agent.v1.PitrRestorePrepare.encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 294: berth.agent.v1.PitrRestorePrepare.decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	273, // 295: berth.agent.v1.PitrRestoreFinish.db_env:type_name -> berth.agent.v1.PitrRestoreFinish.DbEnvEntry
+	203, // 296: berth.agent.v1.RunningSandbox.previews:type_name -> berth.agent.v1.RunningSandboxPreview
+	97,  // 297: berth.agent.v1.CreateSandbox.registry_auth:type_name -> berth.agent.v1.RegistryAuth
+	274, // 298: berth.agent.v1.CreateSandbox.env:type_name -> berth.agent.v1.CreateSandbox.EnvEntry
+	139, // 299: berth.agent.v1.CreateSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
+	130, // 300: berth.agent.v1.CreateSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 301: berth.agent.v1.CreateSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	223, // 302: berth.agent.v1.CreateSandbox.egress_secrets:type_name -> berth.agent.v1.SandboxEgressSecret
+	275, // 303: berth.agent.v1.SandboxExecStart.env:type_name -> berth.agent.v1.SandboxExecStart.EnvEntry
+	212, // 304: berth.agent.v1.SandboxFileResult.entries:type_name -> berth.agent.v1.SandboxFileEntry
+	139, // 305: berth.agent.v1.SandboxSnapshotOp.target:type_name -> berth.agent.v1.S3Target
+	130, // 306: berth.agent.v1.SandboxSnapshotOp.encryption:type_name -> berth.agent.v1.BackupEncryption
+	276, // 307: berth.agent.v1.SandboxPoolSync.warm_pool:type_name -> berth.agent.v1.SandboxPoolSync.WarmPoolEntry
+	221, // 308: berth.agent.v1.SandboxUsageResult.mounts:type_name -> berth.agent.v1.SandboxMountUsage
+	205, // 309: berth.agent.v1.StartSandbox.spec:type_name -> berth.agent.v1.CreateSandbox
+	139, // 310: berth.agent.v1.PauseSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
+	130, // 311: berth.agent.v1.PauseSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
+	139, // 312: berth.agent.v1.ResumeSandbox.archive_s3:type_name -> berth.agent.v1.S3Target
+	130, // 313: berth.agent.v1.ResumeSandbox.archive_encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 314: berth.agent.v1.ResumeSandbox.archive_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	205, // 315: berth.agent.v1.ResumeSandbox.fallback_spec:type_name -> berth.agent.v1.CreateSandbox
+	139, // 316: berth.agent.v1.RevertSandbox.snapshot_s3:type_name -> berth.agent.v1.S3Target
+	130, // 317: berth.agent.v1.RevertSandbox.snapshot_encryption:type_name -> berth.agent.v1.BackupEncryption
+	130, // 318: berth.agent.v1.RevertSandbox.snapshot_decryption_keys:type_name -> berth.agent.v1.BackupEncryption
+	205, // 319: berth.agent.v1.ForkSandbox.target:type_name -> berth.agent.v1.CreateSandbox
+	277, // 320: berth.agent.v1.SyncSandboxAuth.token_epochs:type_name -> berth.agent.v1.SyncSandboxAuth.TokenEpochsEntry
+	234, // 321: berth.agent.v1.SyncSandboxAuth.revoked_jtis:type_name -> berth.agent.v1.RevokedSandboxJTI
+	278, // 322: berth.agent.v1.SandboxProcessOp.env:type_name -> berth.agent.v1.SandboxProcessOp.EnvEntry
+	237, // 323: berth.agent.v1.SandboxProcessResult.process:type_name -> berth.agent.v1.SandboxProcessInfo
+	237, // 324: berth.agent.v1.SandboxProcessResult.processes:type_name -> berth.agent.v1.SandboxProcessInfo
+	279, // 325: berth.agent.v1.SandboxCodeOp.env:type_name -> berth.agent.v1.SandboxCodeOp.EnvEntry
+	240, // 326: berth.agent.v1.SandboxCodeResult.context:type_name -> berth.agent.v1.SandboxCodeContext
+	240, // 327: berth.agent.v1.SandboxCodeResult.contexts:type_name -> berth.agent.v1.SandboxCodeContext
+	241, // 328: berth.agent.v1.SandboxCodeResult.results:type_name -> berth.agent.v1.SandboxCodeOutputItem
+	242, // 329: berth.agent.v1.SandboxCodeResult.error:type_name -> berth.agent.v1.SandboxCodeError
+	280, // 330: berth.agent.v1.RunEphemeralRunner.extra_env:type_name -> berth.agent.v1.RunEphemeralRunner.ExtraEnvEntry
+	8,   // 331: berth.agent.v1.EnrollService.Enroll:input_type -> berth.agent.v1.EnrollRequest
+	12,  // 332: berth.agent.v1.AgentService.Connect:input_type -> berth.agent.v1.AgentMessage
+	10,  // 333: berth.agent.v1.AgentService.Renew:input_type -> berth.agent.v1.RenewRequest
+	4,   // 334: berth.agent.v1.AgentService.SendVolume:input_type -> berth.agent.v1.VolumeChunk
+	6,   // 335: berth.agent.v1.AgentService.ReceiveVolume:input_type -> berth.agent.v1.ReceiveVolumeRequest
+	7,   // 336: berth.agent.v1.AgentService.FetchImport:input_type -> berth.agent.v1.FetchImportRequest
+	1,   // 337: berth.agent.v1.AgentService.UploadStaticBundle:input_type -> berth.agent.v1.StaticBundleChunk
+	3,   // 338: berth.agent.v1.AgentService.FetchStaticBundle:input_type -> berth.agent.v1.FetchStaticBundleRequest
+	9,   // 339: berth.agent.v1.EnrollService.Enroll:output_type -> berth.agent.v1.EnrollResponse
+	58,  // 340: berth.agent.v1.AgentService.Connect:output_type -> berth.agent.v1.PanelMessage
+	11,  // 341: berth.agent.v1.AgentService.Renew:output_type -> berth.agent.v1.RenewResponse
+	5,   // 342: berth.agent.v1.AgentService.SendVolume:output_type -> berth.agent.v1.VolumeSendAck
+	4,   // 343: berth.agent.v1.AgentService.ReceiveVolume:output_type -> berth.agent.v1.VolumeChunk
+	4,   // 344: berth.agent.v1.AgentService.FetchImport:output_type -> berth.agent.v1.VolumeChunk
+	2,   // 345: berth.agent.v1.AgentService.UploadStaticBundle:output_type -> berth.agent.v1.StaticBundleAck
+	1,   // 346: berth.agent.v1.AgentService.FetchStaticBundle:output_type -> berth.agent.v1.StaticBundleChunk
+	339, // [339:347] is the sub-list for method output_type
+	331, // [331:339] is the sub-list for method input_type
+	331, // [331:331] is the sub-list for extension type_name
+	331, // [331:331] is the sub-list for extension extendee
+	0,   // [0:331] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_agent_proto_init() }
@@ -26503,6 +26848,7 @@ func file_agent_v1_agent_proto_init() {
 		(*CommandResult_SandboxProcess)(nil),
 		(*CommandResult_SandboxCode)(nil),
 		(*CommandResult_DiagnoseInstance)(nil),
+		(*CommandResult_EphemeralRunner)(nil),
 	}
 	file_agent_v1_agent_proto_msgTypes[57].OneofWrappers = []any{
 		(*PanelMessage_Run)(nil),
@@ -26590,6 +26936,8 @@ func file_agent_v1_agent_proto_init() {
 		(*PanelMessage_SandboxProcessOp)(nil),
 		(*PanelMessage_SandboxCodeOp)(nil),
 		(*PanelMessage_DiagnoseInstance)(nil),
+		(*PanelMessage_RunEphemeralRunner)(nil),
+		(*PanelMessage_StopEphemeralRunner)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -26597,7 +26945,7 @@ func file_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_agent_proto_rawDesc), len(file_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   276,
+			NumMessages:   280,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

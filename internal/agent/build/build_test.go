@@ -398,3 +398,26 @@ func TestResolvedBuildEnv(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteRegistryCache(t *testing.T) {
+	push := &agentpb.RegistryAuth{Server: "reg.berth.internal:5000", Username: "u", Password: "p"}
+
+	imp, exp := remoteRegistryCache(push, "reg.berth.internal:5000/org1/svc1:buildcache-prod", false)
+	if len(imp) != 1 || len(exp) != 1 || imp[0].Type != "registry" || exp[0].Attrs["mode"] != "max" || exp[0].Attrs["ignore-error"] != "true" {
+		t.Fatalf("unexpected cache entries: imp=%+v exp=%+v", imp, exp)
+	}
+	// Disabled when no-cache is set (e.g. secret-bearing worker apps).
+	if i, e := remoteRegistryCache(push, "reg.berth.internal:5000/org1/svc1:buildcache-prod", true); i != nil || e != nil {
+		t.Fatalf("no-cache must disable remote registry cache")
+	}
+	// Refuses third-party registries or comma injection.
+	if i, e := remoteRegistryCache(push, "evil.example.com/org1/svc1:cache", false); i != nil || e != nil {
+		t.Fatalf("third-party registry cache ref must be rejected")
+	}
+	if i, e := remoteRegistryCache(push, "reg.berth.internal:5000/org1/svc1:c,mode=min", false); i != nil || e != nil {
+		t.Fatalf("comma-injected cache ref must be rejected")
+	}
+	if i, e := remoteRegistryCache(nil, "reg.berth.internal:5000/org1/svc1:cache", false); i != nil || e != nil {
+		t.Fatalf("nil push auth must disable remote cache")
+	}
+}

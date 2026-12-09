@@ -1016,6 +1016,19 @@ type Node struct {
 	// listeners (ARCHITECTURE §14 "Multi-ingress"). Without it no tenant can put a database
 	// listener, or squat a port, on the node. Admin-owned: agents never write it.
 	DatabaseIngress bool `json:"database_ingress"`
+	// Runner: the node may run ephemeral GitHub Actions runners (gVisor sandbox by default).
+	// Admin-owned or set by cloud enrollment; agents never write it.
+	Runner bool `json:"runner"`
+	// DedicatedCI: the node is a dedicated CI-only static host (must have Worker=false and
+	// Ingress=false) allowed to run full-Docker CI workloads when the agent also opts in.
+	DedicatedCI bool `json:"dedicated_ci"`
+	// Ephemeral: cloud-provisioned temporary node managed by internal/panel/machines. Stateful
+	// workloads (volumes, databases, external port reservations) are never scheduled here.
+	Ephemeral bool `json:"ephemeral"`
+	// MachineID links a cloud-provisioned node to its machine_instances row (empty for static nodes).
+	MachineID string `json:"machine_id,omitempty"`
+	// CostTier orders nodes for cost-first scheduling (0 = free/static preferred, higher = more expensive).
+	CostTier int `json:"cost_tier"`
 	// OfflineState: a platform admin took the node out of service (POST /nodes/{node}/offline,
 	// ARCHITECTURE "Taking a node offline"). Implies Cordoned. Admin-owned: agents never write
 	// it. OfflineError is a safe, value-free reason when the state is NodeOfflineFailed.
@@ -1031,12 +1044,20 @@ type Node struct {
 }
 
 type JoinToken struct {
-	ID        string    `json:"id"`
-	TokenHash []byte    `json:"-"`
-	Ingress   bool      `json:"ingress"`
-	ExpiresAt time.Time `json:"expires_at"`
-	UsedAt    time.Time `json:"used_at,omitempty"`
-	CreatedBy string    `json:"created_by"`
+	ID          string    `json:"id"`
+	TokenHash   []byte    `json:"-"`
+	Ingress     bool      `json:"ingress"`
+	Worker      *bool     `json:"worker,omitempty"` // nil defaults to true on enroll
+	Builder     bool      `json:"builder,omitempty"`
+	Runner      bool      `json:"runner,omitempty"`
+	DedicatedCI bool      `json:"dedicated_ci,omitempty"`
+	Ephemeral   bool      `json:"ephemeral,omitempty"`
+	MachineID   string    `json:"machine_id,omitempty"`
+	Region      string    `json:"region,omitempty"`
+	CostTier    int       `json:"cost_tier,omitempty"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	UsedAt      time.Time `json:"used_at,omitempty"`
+	CreatedBy   string    `json:"created_by"`
 }
 
 type Certificate struct {

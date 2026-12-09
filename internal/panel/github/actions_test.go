@@ -289,3 +289,57 @@ func TestDispatchCancelledBeforeSend(t *testing.T) {
 		t.Fatalf("cancel: %v calls=%d", err, calls)
 	}
 }
+
+func TestWorkflowRunOriginFailClosed(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantFork bool
+		wantPR   bool
+	}{
+		{
+			name:     "same-repo push",
+			body:     `{"event":"push","repository":{"id":11},"head_repository":{"id":11},"pull_requests":[]}`,
+			wantFork: false, wantPR: false,
+		},
+		{
+			name:     "same-repo pull_request",
+			body:     `{"event":"pull_request","repository":{"id":11},"head_repository":{"id":11},"pull_requests":[{"head":{"repo":{"id":11}}}]}`,
+			wantFork: false, wantPR: true,
+		},
+		{
+			name:     "fork pull_request",
+			body:     `{"event":"pull_request","repository":{"id":11},"head_repository":{"id":99},"pull_requests":[{"head":{"repo":{"id":99}}}]}`,
+			wantFork: true, wantPR: true,
+		},
+		{
+			name:     "deleted fork null head_repository fails closed",
+			body:     `{"event":"pull_request","repository":{"id":11},"head_repository":null,"pull_requests":[]}`,
+			wantFork: true, wantPR: true,
+		},
+		{
+			name:     "pull_request_target fails closed even when head_repository matches base",
+			body:     `{"event":"pull_request_target","repository":{"id":11},"head_repository":{"id":11},"pull_requests":[]}`,
+			wantFork: true, wantPR: true,
+		},
+		{
+			name:     "pull_request with empty pull_requests array fails closed",
+			body:     `{"event":"pull_request","repository":{"id":11},"head_repository":{"id":11},"pull_requests":[]}`,
+			wantFork: true, wantPR: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			app := actionsApp(t, func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, tc.body)
+			})
+			got, err := app.WorkflowRunOrigin(context.Background(), 7, 11, 55)
+			if err != nil {
+				t.Fatalf("WorkflowRunOrigin: %v", err)
+			}
+			if got.IsFork != tc.wantFork || got.IsPR != tc.wantPR {
+				t.Fatalf("got %+v, want fork=%v pr=%v", got, tc.wantFork, tc.wantPR)
+			}
+		})
+	}
+}

@@ -322,6 +322,9 @@ message Hello {
   bool shared_volumes = 468;
   // Supports DiagnoseInstance (read-only engine diagnostics for an instance's container).
   bool instance_diagnostics = 469;
+  // Ephemeral GitHub Actions runner capabilities (docs/proposals/cloud-compute-and-gh-runners.md).
+  bool ephemeral_runner = 470;
+  bool dedicated_ci_runner = 471;
 }
 
 message RunningJob {
@@ -665,6 +668,7 @@ message CommandResult {
     SandboxProcessResult sandbox_process = 89;
     SandboxCodeResult sandbox_code = 90;
     DiagnoseInstanceResult diagnose_instance = 91;
+    EphemeralRunnerResult ephemeral_runner = 92;
   }
 }
 // DiagnoseInstance asks for what the container engine reports about one service instance's
@@ -1038,6 +1042,9 @@ message PanelMessage {
     SandboxCodeOp sandbox_code_op = 98;
     // Read-only engine facts about one instance's container (no shell needed in the image).
     DiagnoseInstance diagnose_instance = 99;
+    // Ephemeral GitHub Actions runner execution (docs/proposals/cloud-compute-and-gh-runners.md).
+    RunEphemeralRunner run_ephemeral_runner = 100;
+    StopEphemeralRunner stop_ephemeral_runner = 101;
   }
 }
 // HelloAck: this stream is now the node's control stream.
@@ -1643,6 +1650,9 @@ message Build {
   // installation tokens, GitLab and Gitea access tokens). A GitLab deploy token minted for one
   // build only authenticates with its own username.
   string git_user = 26;
+  // cache_ref is an optional panel-registry ref for BuildKit remote layer cache import/export
+  // on ephemeral cloud builders, scoped to (org_id, service_id, production|preview-<env>).
+  string cache_ref = 27;
   // Zero-container static site build configuration.
   bool static_site = 30;
   string static_output_dir = 31;
@@ -3112,4 +3122,32 @@ message SandboxCodeResult {
   SandboxCodeError error = 6;
   int32 execution_count = 7;
   int64 duration_ms = 8;
+}
+
+// Ephemeral GitHub Actions runner container execution on static/cluster nodes.
+// Sandbox mode strictly uses gVisor (runsc) + BERTH-SBX-FWD isolation with no docker.sock
+// or host mounts. Dedicated CI mode fails closed unless the agent opts in via
+// --allow-dedicated-ci-runner on a non-worker, non-ingress node.
+message RunEphemeralRunner {
+  string job_id = 1;
+  string org_id = 2;
+  string image = 3;
+  string encoded_jit_config = 4; // secret; never logged or passed via argv
+  string mode = 5;               // "sandbox" | "dedicated_ci"
+  int32 cpu_milli = 6;
+  int32 memory_mb = 7;
+  int32 timeout_seconds = 8;
+  string cache_url = 9;
+  string cache_token = 10;       // secret; never logged
+  map<string, string> extra_env = 11;
+}
+
+message StopEphemeralRunner {
+  string job_id = 1;
+  string org_id = 2;
+}
+
+message EphemeralRunnerResult {
+  string container_id = 1;
+  int32 exit_code = 2;
 }

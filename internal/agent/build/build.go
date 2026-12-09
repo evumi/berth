@@ -488,6 +488,8 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 			Type:  bkclient.ExporterImage,
 			Attrs: map[string]string{"name": req.GetImage(), "push": "true"},
 		}}
+		_, noCache := solve.FrontendAttrs["no-cache"]
+		solve.CacheImports, solve.CacheExports = remoteRegistryCache(push, req.GetCacheRef(), noCache)
 		loadErr <- nil
 	}
 
@@ -502,7 +504,11 @@ func (b *Builder) build(ctx context.Context, req *agentpb.Build, out *lineWriter
 		// The frontend runs nested in a gateway build so the image config can be stamped with the
 		// org (the Railpack frontend has no label option, and a Dockerfile LABEL must not be able
 		// to claim another org).
-		inner := gateway.SolveRequest{Frontend: solve.Frontend, FrontendOpt: solve.FrontendAttrs}
+		inner := gateway.SolveRequest{
+			Frontend:     solve.Frontend,
+			FrontendOpt:  solve.FrontendAttrs,
+			CacheImports: gatewayCacheImports(solve.CacheImports),
+		}
 		solve.Frontend, solve.FrontendAttrs = "", nil
 		stamp := map[string]string{LabelImageOrg: req.GetOrgId()}
 		eg.Go(func() error {
@@ -629,6 +635,48 @@ func sameRegistry(host, server string) bool {
 		return strings.ToLower(s)
 	}
 	return norm(host) == norm(server)
+}
+
+// remoteRegistryCache configures BuildKit registry-backed layer cache import/export for ephemeral
+// elastic builders, strictly restricted to the push registry host and disabled under no-cache.
+func remoteRegistryCache(push *agentpb.RegistryAuth, cacheRef string, noCache bool) ([]bkclient.CacheOptionsEntry, []bkclient.CacheOptionsEntry) {
+	cacheRef = strings.TrimSpace(cacheRef)
+	if noCache || push == nil || push.GetServer() == "" || cacheRef == "" {
+		return nil, nil
+	}
+	if strings.ContainsAny(cacheRef, ", \t\r\n") {
+		return nil, nil
+	}
+	if !sameRegistry(cacheRef, push.GetServer()) {
+		return nil, nil
+	}
+	imports := []bkclient.CacheOptionsEntry{{
+		Type:  "registry",
+		Attrs: map[string]string{"ref": cacheRef},
+	}}
+	exports := []bkclient.CacheOptionsEntry{{
+		Type: "registry",
+		Attrs: map[string]string{
+			"ref":          cacheRef,
+			"mode":         "max",
+			"ignore-error": "true",
+		},
+	}}
+	return imports, exports
+}
+
+func gatewayCacheImports(in []bkclient.CacheOptionsEntry) []gateway.CacheOptionsEntry {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]gateway.CacheOptionsEntry, len(in))
+	for i, e := range in {
+		out[i] = gateway.CacheOptionsEntry{
+			Type:  e.Type,
+			Attrs: maps.Clone(e.Attrs),
+		}
+	}
+	return out
 }
 
 // LabelImageOrg on every image the builder produces names the org it was built for; the agent

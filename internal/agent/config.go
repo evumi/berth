@@ -114,6 +114,11 @@ type Config struct {
 
 	// FetchStatic recovers a missing local .site bundle on demand from the panel (wired by Run).
 	FetchStatic func(ctx context.Context, bundleID, expectedSHA256, destPath string) error
+
+	// AllowDedicatedCIRunner opts a dedicated CI-only static host (worker=false, ingress=false)
+	// into running non-gVisor ephemeral GitHub Actions runner containers (e.g. via sysbox-runc).
+	AllowDedicatedCIRunner bool
+	DedicatedCIRuntime     string
 }
 
 func (c *Config) defaults() {

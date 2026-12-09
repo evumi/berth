@@ -35,6 +35,7 @@
 | 项目能力 | Config、KV、Cron、Queues（含延迟消息）、Alarms、S3 对象存储、D2、统计分析与 OpenTelemetry（`otel`）；按项目启用，生产与共享 Preview 作用域隔离。KV 和队列可以按地域各跑一个单元。对象存储基于 VaultS3，可以是单节点、带热备和读热备，或 3 / 5 成员的集群（从单节点迁入，保留 7 天归档并可回滚）；公开桶可以在自己的域名上经入口 Edge 缓存提供。提供 JS / Go SDK 和 Cloudflare Queues REST 兼容接口。见[平台服务](docs/PLATFORM-SERVICES.md) |
 | 监控、OTel 与错误追踪 | 实时与构建日志、CPU/内存/网络；有对外 HTTP 入口的服务在监控 Tab 显示 QPS、请求数、5xx 比例和状态码分布（历史保留 7 天）；告警、告警静默、拨测与公开状态页，以及可选 `berth-otel`（按组织隔离的 90 天/100 MB RED/Trace/服务拓扑/轻量级错误追踪看板，支持堆栈指纹聚类、分诊与 `error_new`/`error_spike` 告警、浏览器 RUM、可选 OTLP 外发与一键 `otel-lgtm`、`jaeger`、`victoriatraces` 模板） |
 | 多节点 | 默认 Docker，工作与入口节点可选 rootful Podman 6.0+；入口、运行、构建角色；调度、资源视图、部署地域、排空、卷迁移与下线迁移；跨节点构建分发可启用私有 registry |
+| 云算力与 GitHub Runner | 可插拔多云 VM 生命周期管理（内置 GCP、Vultr、AWS EC2、Hetzner Cloud、Oracle Cloud OCI），支持零明文密钥引导、`min_instances` 暖池、构建机（带 BuildKit 远程层缓存）与无状态 Worker 自动扩容、按秒/按小时计费对齐回收、孤儿机巡检、告警通知与全局熔断开关；以及成本优先的 GitHub Actions 自托管 Runner（免费静态 gVisor 沙箱、专用 CI 静态机、整点热复用 `same_org_hourly`、独立完整 Docker VM、持久化 LRU Actions 缓存代理与 `berth cloud`/`berth runner` CLI）。见[云算力与 Runner 接入指南](docs/CLOUD-COMPUTE-SETUP.md) |
 | 安全、RBAC 与插件 | 组织与项目级权限隔离（`owner`/`eng`/`qa`/`viewer` 能力级 RBAC）、组织/环境变量默认隐藏、日志脱敏、gVisor（`runsc`）、审计、两步验证登录（TOTP，带恢复码，管理员可重置）、可选 WAF（`berth-waf`，含自定义规则、预设、限流和平台日志页）、MoeJS JavaScript 扩展（`berth-moe`，支持请求规则 / 部署策略 / 通知模板 / 入站 Webhook）、地域路由（`geoplugin`）与 `berth-otel` |
 | 运维与恢复 | 通知（10 种渠道：Webhook、Slack、Telegram、Honk、Discord、飞书、钉钉、企微、PagerDuty、邮件 Resend/SMTP 面板配置）、配额、节点存储分布与安全清理、组织可移植导出/导入、R2 签名更新、控制面加密灾备、恢复验证、计划内迁移 |
 

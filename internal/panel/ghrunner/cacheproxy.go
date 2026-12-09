@@ -1,0 +1,768 @@
+package ghrunner
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	maxCacheUploadBytes      = 512 << 20 // 512 MiB per cache artifact
+	defaultMaxCacheTotalSize = 10 << 30  // 10 GiB total disk budget across all orgs
+	cacheEntryTTL            = 7 * 24 * time.Hour
+	uncommittedEntryTTL      = 1 * time.Hour
+	defaultCacheSweepEvery   = 15 * time.Minute
+	cacheIndexFilename       = "index.json"
+)
+
+type cacheTokenClaims struct {
+	OrgID    string `json:"o"`
+	RepoID   int64  `json:"r"`
+	ReadOnly bool   `json:"ro"`
+	Exp      int64  `json:"e"`
+}
+
+type cacheEntry struct {
+	ID             int64     `json:"id"`
+	OrgID          string    `json:"org_id"`
+	RepoID         int64     `json:"repo_id"`
+	Key            string    `json:"key"`
+	Version        string    `json:"version"`
+	Committed      bool      `json:"committed"`
+	Path           string    `json:"path"`
+	Size           int64     `json:"size"`
+	CreatedAt      time.Time `json:"created_at"`
+	LastAccessedAt time.Time `json:"last_accessed_at,omitempty"`
+}
+
+type cacheIndexFile struct {
+	Version int           `json:"version"`
+	Entries []*cacheEntry `json:"entries"`
+}
+
+// CacheProxy serves a lightweight GitHub Actions Cache API compatible endpoint
+// strictly partitioned by (org_id, repo_id) with HMAC-signed short-lived runner tokens.
+// Fork / public PR tokens are marked ReadOnly so PRs can read base cache without poisoning it.
+// Committed index metadata persists across panel restarts in <dir>/index.json, and a background
+// sweeper enforces 7-day TTL and total disk budget (LRU eviction).
+type CacheProxy struct {
+	dir        string
+	signKey    []byte
+	now        func() time.Time
+	sweepEvery time.Duration
+
+	mu            sync.RWMutex
+	saveMu        sync.Mutex
+	baseURL       func() string
+	maxTotalBytes int64
+	seq           atomic.Int64
+	entries       map[int64]*cacheEntry
+}
+
+type blobDownloadClaims struct {
+	ID     int64  `json:"id"`
+	OrgID  string `json:"o"`
+	RepoID int64  `json:"r"`
+	Exp    int64  `json:"e"`
+}
+
+// NewCacheProxy creates a persistent local-disk backed Actions Cache Proxy rooted at dir.
+func NewCacheProxy(dir string, signKey []byte, now func() time.Time) (*CacheProxy, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("ghrunner cache dir: %w", err)
+	}
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	k := append([]byte(nil), signKey...)
+	cp := &CacheProxy{
+		dir:           dir,
+		signKey:       k,
+		now:           now,
+		sweepEvery:    defaultCacheSweepEvery,
+		maxTotalBytes: defaultMaxCacheTotalSize,
+		entries:       map[int64]*cacheEntry{},
+	}
+	cp.loadIndex()
+	cp.Sweep()
+	return cp, nil
+}
+
+// SetBaseURL configures the trusted panel origin used to build archiveLocation download URLs.
+func (c *CacheProxy) SetBaseURL(fn func() string) {
+	c.mu.Lock()
+	c.baseURL = fn
+	c.mu.Unlock()
+}
+
+// SetMaxTotalBytes overrides the total disk cap (bytes) used by LRU eviction.
+func (c *CacheProxy) SetMaxTotalBytes(limit int64) {
+	if limit <= 0 {
+		return
+	}
+	c.mu.Lock()
+	c.maxTotalBytes = limit
+	evicted := c.evictOverCapLocked()
+	c.mu.Unlock()
+	if evicted > 0 {
+		_ = c.saveIndex()
+	}
+}
+
+// Start runs periodic TTL and disk-cap cleanup until ctx is cancelled.
+func (c *CacheProxy) Start(ctx context.Context) {
+	ticker := time.NewTicker(c.sweepEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			c.Sweep()
+		}
+	}
+}
+
+// Sweep removes expired committed entries, stale uncommitted uploads, orphan blob files,
+// and LRU-evicts oldest committed entries when total disk usage exceeds maxTotalBytes.
+func (c *CacheProxy) Sweep() (removed int) {
+	now := c.now()
+	c.mu.Lock()
+	dirty := false
+	for id, e := range c.entries {
+		if !e.Committed {
+			if now.Sub(e.CreatedAt) >= uncommittedEntryTTL {
+				_ = os.Remove(e.Path)
+				delete(c.entries, id)
+				removed++
+			}
+			continue
+		}
+		if now.Sub(e.CreatedAt) >= cacheEntryTTL {
+			_ = os.Remove(e.Path)
+			delete(c.entries, id)
+			removed++
+			dirty = true
+		}
+	}
+	if n := c.evictOverCapLocked(); n > 0 {
+		removed += n
+		dirty = true
+	}
+	// Clean any orphaned cache-*.bin files not referenced by live entries.
+	livePaths := make(map[string]struct{}, len(c.entries))
+	for _, e := range c.entries {
+		livePaths[filepath.Base(e.Path)] = struct{}{}
+	}
+	c.mu.Unlock()
+
+	if dirEntries, err := os.ReadDir(c.dir); err == nil {
+		for _, de := range dirEntries {
+			name := de.Name()
+			if !strings.HasPrefix(name, "cache-") || !strings.HasSuffix(name, ".bin") {
+				continue
+			}
+			if _, ok := livePaths[name]; !ok {
+				_ = os.Remove(filepath.Join(c.dir, name))
+				removed++
+			}
+		}
+	}
+	if dirty {
+		_ = c.saveIndex()
+	}
+	return removed
+}
+
+func (c *CacheProxy) loadIndex() {
+	raw, err := os.ReadFile(filepath.Join(c.dir, cacheIndexFilename))
+	if err != nil {
+		return
+	}
+	var idx cacheIndexFile
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		return
+	}
+	now := c.now()
+	var maxID int64
+	for _, e := range idx.Entries {
+		if e == nil || !e.Committed || e.ID <= 0 || e.OrgID == "" || e.RepoID <= 0 {
+			continue
+		}
+		if e.ID > maxID {
+			maxID = e.ID
+		}
+		if now.Sub(e.CreatedAt) >= cacheEntryTTL {
+			continue
+		}
+		// Confine restored path inside c.dir to prevent path traversal on tampered index.
+		blobPath := filepath.Join(c.dir, fmt.Sprintf("cache-%d.bin", e.ID))
+		st, err := os.Stat(blobPath)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		e.Path = blobPath
+		e.Size = st.Size()
+		if e.LastAccessedAt.IsZero() {
+			e.LastAccessedAt = e.CreatedAt
+		}
+		c.entries[e.ID] = e
+	}
+	c.seq.Store(maxID)
+}
+
+func (c *CacheProxy) saveIndex() error {
+	// Snapshot committed metadata under RLock, then perform disk I/O + fsync outside c.mu.
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+
+	c.mu.RLock()
+	committed := make([]*cacheEntry, 0, len(c.entries))
+	for _, e := range c.entries {
+		if e.Committed {
+			cp := *e
+			committed = append(committed, &cp)
+		}
+	}
+	c.mu.RUnlock()
+
+	sort.Slice(committed, func(i, j int) bool { return committed[i].ID < committed[j].ID })
+	raw, err := json.Marshal(cacheIndexFile{Version: 1, Entries: committed})
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(c.dir, fmt.Sprintf(".%s.tmp-%d", cacheIndexFilename, time.Now().UnixNano()))
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(c.dir, cacheIndexFilename))
+}
+
+func (c *CacheProxy) evictOverCapLocked() int {
+	if c.maxTotalBytes <= 0 {
+		return 0
+	}
+	var total int64
+	committed := make([]*cacheEntry, 0, len(c.entries))
+	for _, e := range c.entries {
+		if e.Committed {
+			total += e.Size
+			committed = append(committed, e)
+		}
+	}
+	if total <= c.maxTotalBytes {
+		return 0
+	}
+	// Evict least-recently-used entries first; tie-break by CreatedAt then ID.
+	sort.Slice(committed, func(i, j int) bool {
+		ai := committed[i].LastAccessedAt
+		if ai.IsZero() {
+			ai = committed[i].CreatedAt
+		}
+		aj := committed[j].LastAccessedAt
+		if aj.IsZero() {
+			aj = committed[j].CreatedAt
+		}
+		if !ai.Equal(aj) {
+			return ai.Before(aj)
+		}
+		if !committed[i].CreatedAt.Equal(committed[j].CreatedAt) {
+			return committed[i].CreatedAt.Before(committed[j].CreatedAt)
+		}
+		return committed[i].ID < committed[j].ID
+	})
+	evicted := 0
+	for _, e := range committed {
+		if total <= c.maxTotalBytes {
+			break
+		}
+		_ = os.Remove(e.Path)
+		delete(c.entries, e.ID)
+		total -= e.Size
+		evicted++
+	}
+	return evicted
+}
+
+// MintToken issues an HMAC-SHA256 bearer token scoped to one (orgID, repoID).
+func (c *CacheProxy) MintToken(orgID string, repoID int64, readOnly bool, expiresAt time.Time) string {
+	raw, _ := json.Marshal(cacheTokenClaims{
+		OrgID:    orgID,
+		RepoID:   repoID,
+		ReadOnly: readOnly,
+		Exp:      expiresAt.UTC().Unix(),
+	})
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, c.signKey)
+	mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payload + "." + sig
+}
+
+func (c *CacheProxy) verifyToken(authHeader string) (*cacheTokenClaims, bool) {
+	tok, ok := strings.CutPrefix(strings.TrimSpace(authHeader), "Bearer ")
+	if !ok {
+		return nil, false
+	}
+	payload, sig, ok := strings.Cut(tok, ".")
+	if !ok || payload == "" || sig == "" {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, c.signKey)
+	mac.Write([]byte(payload))
+	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(sig), []byte(want)) {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, false
+	}
+	var claims cacheTokenClaims
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return nil, false
+	}
+	if claims.OrgID == "" || claims.RepoID <= 0 || c.now().Unix() > claims.Exp {
+		return nil, false
+	}
+	return &claims, true
+}
+
+func (c *CacheProxy) mintBlobSig(id int64, orgID string, repoID int64, expiresAt time.Time) string {
+	raw, _ := json.Marshal(blobDownloadClaims{
+		ID:     id,
+		OrgID:  orgID,
+		RepoID: repoID,
+		Exp:    expiresAt.UTC().Unix(),
+	})
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, c.signKey)
+	mac.Write([]byte("blob:" + payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payload + "." + sig
+}
+
+func (c *CacheProxy) verifyBlobSig(tok string) (*blobDownloadClaims, bool) {
+	payload, sig, ok := strings.Cut(strings.TrimSpace(tok), ".")
+	if !ok || payload == "" || sig == "" {
+		return nil, false
+	}
+	mac := hmac.New(sha256.New, c.signKey)
+	mac.Write([]byte("blob:" + payload))
+	want := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(sig), []byte(want)) {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, false
+	}
+	var claims blobDownloadClaims
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return nil, false
+	}
+	if claims.ID <= 0 || claims.OrgID == "" || claims.RepoID <= 0 || c.now().Unix() > claims.Exp {
+		return nil, false
+	}
+	return &claims, true
+}
+
+// ServeHTTP handles requests mounted under /api/v1/internal/runner/cache/ (with prefix stripped).
+func (c *CacheProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimPrefix(r.URL.Path, "/")
+	// @actions/cache fetches archiveLocation directly without an Authorization header;
+	// accept either a valid signed ?sig= query token or a scoped Bearer token on /blobs/{id}.
+	if r.Method == http.MethodGet && strings.HasPrefix(p, "blobs/") {
+		idStr := strings.TrimPrefix(p, "blobs/")
+		if sig := r.URL.Query().Get("sig"); sig != "" {
+			bc, ok := c.verifyBlobSig(sig)
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			c.handleDownload(w, r, &cacheTokenClaims{OrgID: bc.OrgID, RepoID: bc.RepoID, ReadOnly: true}, idStr, bc.ID)
+			return
+		}
+		claims, ok := c.verifyToken(r.Header.Get("Authorization"))
+		if !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		c.handleDownload(w, r, claims, idStr, 0)
+		return
+	}
+
+	claims, ok := c.verifyToken(r.Header.Get("Authorization"))
+	if !ok {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	switch {
+	case r.Method == http.MethodGet && p == "_apis/artifactcache/cache":
+		c.handleLookup(w, r, claims)
+	case r.Method == http.MethodPost && p == "_apis/artifactcache/caches":
+		c.handleReserve(w, r, claims)
+	case r.Method == http.MethodPatch && strings.HasPrefix(p, "_apis/artifactcache/caches/"):
+		c.handleUpload(w, r, claims, strings.TrimPrefix(p, "_apis/artifactcache/caches/"))
+	case r.Method == http.MethodPost && strings.HasPrefix(p, "_apis/artifactcache/caches/"):
+		c.handleCommit(w, r, claims, strings.TrimPrefix(p, "_apis/artifactcache/caches/"))
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (c *CacheProxy) handleLookup(w http.ResponseWriter, r *http.Request, claims *cacheTokenClaims) {
+	keysParam := r.URL.Query().Get("keys")
+	version := r.URL.Query().Get("version")
+	if keysParam == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	keys := strings.Split(keysParam, ",")
+	now := c.now()
+
+	c.mu.RLock()
+	var match *cacheEntry
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		for _, e := range c.entries {
+			if !e.Committed || e.OrgID != claims.OrgID || e.RepoID != claims.RepoID {
+				continue
+			}
+			if now.Sub(e.CreatedAt) >= cacheEntryTTL {
+				continue
+			}
+			if version != "" && e.Version != version {
+				continue
+			}
+			if e.Key == k || strings.HasPrefix(e.Key, k) {
+				if match == nil || e.CreatedAt.After(match.CreatedAt) {
+					match = e
+				}
+			}
+		}
+		if match != nil {
+			break
+		}
+	}
+	c.mu.RUnlock()
+
+	if match == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	base := ""
+	c.mu.RLock()
+	fn := c.baseURL
+	c.mu.RUnlock()
+	if fn != nil {
+		base = strings.TrimRight(fn(), "/")
+	}
+	if base == "" {
+		scheme := "https"
+		if r.TLS == nil && (strings.HasPrefix(r.Host, "127.0.0.1") || strings.HasPrefix(r.Host, "localhost")) {
+			scheme = "http"
+		}
+		base = scheme + "://" + r.Host
+	}
+	sig := c.mintBlobSig(match.ID, claims.OrgID, claims.RepoID, now.Add(15*time.Minute))
+	loc := fmt.Sprintf("%s/api/v1/internal/runner/cache/blobs/%d?sig=%s", base, match.ID, sig)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"cacheKey":        match.Key,
+		"scope":           claims.OrgID,
+		"archiveLocation": loc,
+	})
+}
+
+func (c *CacheProxy) handleReserve(w http.ResponseWriter, r *http.Request, claims *cacheTokenClaims) {
+	if claims.ReadOnly {
+		http.Error(w, "cache writes disabled for read-only runner token", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		Key       string `json:"key"`
+		Version   string `json:"version"`
+		CacheSize int64  `json:"cacheSize"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil || req.Key == "" {
+		http.Error(w, "invalid reserve payload", http.StatusBadRequest)
+		return
+	}
+	if req.CacheSize < 0 || req.CacheSize > maxCacheUploadBytes {
+		http.Error(w, "cache artifact exceeds size limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	var uncommittedBytes int64
+	for _, e := range c.entries {
+		if e.OrgID == claims.OrgID && e.RepoID == claims.RepoID && e.Key == req.Key && e.Version == req.Version {
+			if e.Committed && now.Sub(e.CreatedAt) < cacheEntryTTL {
+				c.mu.Unlock()
+				http.Error(w, "cache entry already exists", http.StatusConflict)
+				return
+			}
+			if !e.Committed && now.Sub(e.CreatedAt) < uncommittedEntryTTL {
+				c.mu.Unlock()
+				http.Error(w, "cache reservation already in progress", http.StatusConflict)
+				return
+			}
+		}
+		if !e.Committed {
+			uncommittedBytes += e.Size
+		}
+	}
+	if c.maxTotalBytes > 0 && uncommittedBytes+req.CacheSize > c.maxTotalBytes {
+		c.mu.Unlock()
+		http.Error(w, "cache disk budget exceeded by in-flight uploads", http.StatusInsufficientStorage)
+		return
+	}
+	id := c.seq.Add(1)
+	blobPath := filepath.Join(c.dir, fmt.Sprintf("cache-%d.bin", id))
+	f, err := os.OpenFile(blobPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		c.mu.Unlock()
+		http.Error(w, "storage error", http.StatusInternalServerError)
+		return
+	}
+	_ = f.Close()
+
+	c.entries[id] = &cacheEntry{
+		ID:             id,
+		OrgID:          claims.OrgID,
+		RepoID:         claims.RepoID,
+		Key:            req.Key,
+		Version:        req.Version,
+		Path:           blobPath,
+		CreatedAt:      now,
+		LastAccessedAt: now,
+	}
+	c.mu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{"cacheId": id})
+}
+
+func parseContentRange(hdr string) (start, end int64, hasRange bool, err error) {
+	hdr = strings.TrimSpace(hdr)
+	if hdr == "" {
+		return 0, 0, false, nil
+	}
+	rest, ok := strings.CutPrefix(hdr, "bytes ")
+	if !ok {
+		return 0, 0, true, fmt.Errorf("invalid Content-Range")
+	}
+	span, _, ok := strings.Cut(rest, "/")
+	if !ok {
+		return 0, 0, true, fmt.Errorf("invalid Content-Range")
+	}
+	sStr, eStr, ok := strings.Cut(span, "-")
+	if !ok {
+		return 0, 0, true, fmt.Errorf("invalid Content-Range")
+	}
+	start, err = strconv.ParseInt(strings.TrimSpace(sStr), 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, true, fmt.Errorf("invalid range start")
+	}
+	end, err = strconv.ParseInt(strings.TrimSpace(eStr), 10, 64)
+	if err != nil || end < start {
+		return 0, 0, true, fmt.Errorf("invalid range end")
+	}
+	return start, end, true, nil
+}
+
+func (c *CacheProxy) handleUpload(w http.ResponseWriter, r *http.Request, claims *cacheTokenClaims, idStr string) {
+	if claims.ReadOnly {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
+	start, end, hasRange, rerr := parseContentRange(r.Header.Get("Content-Range"))
+	if rerr != nil {
+		http.Error(w, rerr.Error(), http.StatusBadRequest)
+		return
+	}
+	if hasRange && end+1 > maxCacheUploadBytes {
+		http.Error(w, "cache artifact exceeds size limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	c.mu.RLock()
+	e, ok := c.entries[id]
+	var blobPath string
+	var curSize int64
+	if ok && e.OrgID == claims.OrgID && e.RepoID == claims.RepoID && !e.Committed {
+		blobPath = e.Path
+		curSize = e.Size
+	} else {
+		ok = false
+	}
+	maxTotal := c.maxTotalBytes
+	c.mu.RUnlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	offset := curSize
+	maxChunk := maxCacheUploadBytes - curSize
+	if hasRange {
+		offset = start
+		maxChunk = end - start + 1
+	}
+	if maxChunk <= 0 {
+		http.Error(w, "cache artifact exceeds size limit", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	f, err := os.OpenFile(blobPath, os.O_WRONLY, 0o600)
+	if err != nil {
+		http.Error(w, "storage error", http.StatusInternalServerError)
+		return
+	}
+	defer f.Close()
+
+	// Stream with WriteAt (+1 probe byte to detect overflow above maxChunk cleanly).
+	buf := make([]byte, 64<<10)
+	var written int64
+	lr := io.LimitReader(r.Body, maxChunk+1)
+	for {
+		n, rErr := lr.Read(buf)
+		if n > 0 {
+			if written+int64(n) > maxChunk {
+				http.Error(w, "cache artifact exceeds size limit", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if _, wErr := f.WriteAt(buf[:n], offset+written); wErr != nil {
+				http.Error(w, "write error", http.StatusInternalServerError)
+				return
+			}
+			written += int64(n)
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+	}
+
+	endPos := offset + written
+	c.mu.Lock()
+	if cur, exists := c.entries[id]; exists && !cur.Committed {
+		if endPos > cur.Size {
+			cur.Size = endPos
+		}
+		if maxTotal > 0 && cur.Size > maxTotal {
+			_ = os.Remove(cur.Path)
+			delete(c.entries, id)
+			c.mu.Unlock()
+			http.Error(w, "cache disk budget exceeded", http.StatusInsufficientStorage)
+			return
+		}
+	}
+	c.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *CacheProxy) handleCommit(w http.ResponseWriter, r *http.Request, claims *cacheTokenClaims, idStr string) {
+	if claims.ReadOnly {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	e, ok := c.entries[id]
+	if ok && e.OrgID == claims.OrgID && e.RepoID == claims.RepoID {
+		e.Committed = true
+		e.LastAccessedAt = now
+		c.evictOverCapLocked()
+	} else {
+		ok = false
+	}
+	c.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	_ = c.saveIndex()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (c *CacheProxy) handleDownload(w http.ResponseWriter, r *http.Request, claims *cacheTokenClaims, idStr string, expectedID int64) {
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
+	if expectedID > 0 && id != expectedID {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	e, ok := c.entries[id]
+	var blobPath string
+	if ok && e.Committed && e.OrgID == claims.OrgID && e.RepoID == claims.RepoID && now.Sub(e.CreatedAt) < cacheEntryTTL {
+		e.LastAccessedAt = now
+		blobPath = e.Path
+	} else {
+		ok = false
+	}
+	c.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(blobPath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = io.Copy(w, f)
+}

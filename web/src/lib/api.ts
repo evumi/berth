@@ -29,6 +29,19 @@ import type {
   SandboxTemplatesResponse,
   ServicePublicPortsResponse,
   ValkeyMode,
+  CloudProvider,
+  CloudProviderInput,
+  CloudProviderPatch,
+  CloudRegionOption,
+  CloudInstanceTypeOption,
+  MachinePool,
+  MachinePoolInput,
+  MachineInstance,
+  CloudKillSwitch,
+  RunnerProfile,
+  RunnerProfileInput,
+  RunnerJob,
+  RunnerJobStatus,
 } from './types'
 import { regionQuery } from './valkey-cells'
 // Typed client for docs/API.md. Every call goes through request(); SSE through openStream().
@@ -1063,6 +1076,76 @@ export const api = {
   platformSandboxSettings: () => request<SandboxPlatformSettings>('/platform/sandboxes/settings'),
   putPlatformSandboxSettings: (body: SandboxPlatformSettings) =>
     request<SandboxPlatformSettings>('/platform/sandboxes/settings', { method: 'PUT', body }),
+
+  // Platform Cloud Compute (providers, pools, elastic machines, kill switch)
+  cloudProviders: async (): Promise<CloudProvider[]> => {
+    const r = await request<{ providers?: CloudProvider[] }>('/platform/cloud-providers')
+    return r?.providers ?? []
+  },
+  createCloudProvider: (body: CloudProviderInput) =>
+    request<CloudProvider>('/platform/cloud-providers', { method: 'POST', body }),
+  updateCloudProvider: (provider: string, body: CloudProviderPatch) =>
+    request<CloudProvider>(`/platform/cloud-providers/${id(provider)}`, { method: 'PATCH', body }),
+  deleteCloudProvider: (provider: string) =>
+    request<void>(`/platform/cloud-providers/${id(provider)}`, { method: 'DELETE' }),
+  validateCloudProvider: (provider: string) =>
+    request<{ ok: boolean }>(`/platform/cloud-providers/${id(provider)}/validate`, { method: 'POST' }),
+  cloudProviderRegions: async (provider: string): Promise<CloudRegionOption[]> => {
+    const r = await request<{ regions?: CloudRegionOption[] }>(`/platform/cloud-providers/${id(provider)}/regions`)
+    return r?.regions ?? []
+  },
+  cloudProviderInstanceTypes: async (provider: string, region?: string): Promise<CloudInstanceTypeOption[]> => {
+    const r = await request<{ instance_types?: CloudInstanceTypeOption[] }>(
+      `/platform/cloud-providers/${id(provider)}/instance-types`,
+      { query: { region: region || undefined } },
+    )
+    return r?.instance_types ?? []
+  },
+  machinePools: async (): Promise<MachinePool[]> => {
+    const r = await request<{ pools?: MachinePool[] }>('/platform/machine-pools')
+    return r?.pools ?? []
+  },
+  createMachinePool: (body: MachinePoolInput) =>
+    request<MachinePool>('/platform/machine-pools', { method: 'POST', body }),
+  updateMachinePool: (pool: string, body: Partial<MachinePoolInput>) =>
+    request<MachinePool>(`/platform/machine-pools/${id(pool)}`, { method: 'PATCH', body }),
+  deleteMachinePool: (pool: string) =>
+    request<void>(`/platform/machine-pools/${id(pool)}`, { method: 'DELETE' }),
+  machines: async (opts: { pool_id?: string; include_deleted?: boolean } = {}): Promise<MachineInstance[]> => {
+    const r = await request<{ machines?: MachineInstance[] }>('/platform/machines', {
+      query: { pool_id: opts.pool_id || undefined, include_deleted: opts.include_deleted ? 'true' : undefined },
+    })
+    return r?.machines ?? []
+  },
+  provisionMachine: (poolId: string) =>
+    request<MachineInstance>('/platform/machines', { method: 'POST', body: { pool_id: poolId } }),
+  drainMachine: (machine: string) =>
+    request<{ ok: boolean }>(`/platform/machines/${id(machine)}/drain`, { method: 'POST' }),
+  deleteMachine: (machine: string) =>
+    request<void>(`/platform/machines/${id(machine)}`, { method: 'DELETE' }),
+  cloudKillSwitch: () => request<CloudKillSwitch>('/platform/machines/kill-switch'),
+  putCloudKillSwitch: (body: { paused: boolean; reason?: string; terminate_all?: boolean }) =>
+    request<{ kill_switch: CloudKillSwitch; terminated_machines: number }>('/platform/machines/kill-switch', { method: 'PUT', body }),
+
+  // Org GitHub Actions Runners
+  runnerProfiles: async (org: string): Promise<RunnerProfile[]> => {
+    const r = await request<{ profiles?: RunnerProfile[] }>(`${o(org)}/runner-profiles`)
+    return r?.profiles ?? []
+  },
+  createRunnerProfile: (org: string, body: RunnerProfileInput) =>
+    request<RunnerProfile>(`${o(org)}/runner-profiles`, { method: 'POST', body }),
+  updateRunnerProfile: (org: string, profile: string, body: Partial<RunnerProfileInput>) =>
+    request<RunnerProfile>(`${o(org)}/runner-profiles/${id(profile)}`, { method: 'PATCH', body }),
+  deleteRunnerProfile: (org: string, profile: string) =>
+    request<void>(`${o(org)}/runner-profiles/${id(profile)}`, { method: 'DELETE' }),
+  runnerJobs: async (org: string, opts: { status?: RunnerJobStatus | ''; limit?: number } = {}): Promise<RunnerJob[]> => {
+    const r = await request<{ jobs?: RunnerJob[] }>(`${o(org)}/runner-jobs`, {
+      query: { status: opts.status || undefined, limit: opts.limit || undefined },
+    })
+    return r?.jobs ?? []
+  },
+  cancelRunnerJob: (org: string, job: string) =>
+    request<{ ok: boolean }>(`${o(org)}/runner-jobs/${id(job)}/cancel`, { method: 'POST' }),
 
   // Isolated Sandboxes (org-scoped)
   sandboxTemplates: async (org: string): Promise<SandboxTemplatesResponse> => {
