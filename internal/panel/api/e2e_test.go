@@ -750,11 +750,26 @@ func TestCrossOrgAccess(t *testing.T) {
 	if err := h.db.Org(w.orgA).CreateSandboxSnapshot(context.Background(), snapA); err != nil {
 		t.Fatal(err)
 	}
+	profA := &core.RunnerProfile{
+		Name: "runner-a", MatchLabels: []string{"berth-a"}, ExecutionMode: core.RunnerModeSandbox,
+		CPUMilli: 1000, MemoryMB: 1024, TimeoutMinutes: 30, Enabled: true,
+	}
+	if err := h.db.Org(w.orgA).CreateRunnerProfile(context.Background(), profA); err != nil {
+		t.Fatal(err)
+	}
+	jobA := &core.RunnerJob{
+		ProfileID: profA.ID, GitHubRepoFullName: "acme/app", GitHubJobID: 4242, GitHubRunID: 1001,
+		ExecutionMode: core.RunnerModeSandbox, Status: core.RunnerJobQueued, Labels: []string{"berth-a"},
+	}
+	if err := h.db.Org(w.orgA).CreateRunnerJob(context.Background(), jobA); err != nil {
+		t.Fatal(err)
+	}
 	idsA := map[string]string{
 		"instance": insA.ID, "project": w.project, "env": w.prod, "service": w.svc, "variable": w.variable, "domain": w.domain,
 		"deployment": w.dep, "user": w.member, "template": "postgres", "node": "nod_aaaaaaaaaaaaaaaaaaaa",
 		"destination": "otd_aaaaaaaaaaaaaaaaaaaa", "trace": "0123456789abcdef0123456789abcdef",
 		"sandbox": sbxA.ID, "snapshot": snapA.ID, "port": "3000", "source": w.svc, "target": w.svc2, "redirect": "red_aaaaaaaaaaaaaaaaaaaa",
+		"profile": profA.ID, "job": jobA.ID,
 	}
 	// One body that would be valid for any write if the ids were B's, so a 404 can only come
 	// from the id lookup, never from validation.

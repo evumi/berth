@@ -627,15 +627,15 @@ func (s *server) createRunnerProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) patchRunnerProfile(w http.ResponseWriter, r *http.Request) {
-	if s.d.Runners == nil {
-		s.writeError(w, r, unavailable("github runners"))
-		return
-	}
 	orgID := chi.URLParam(r, "org")
 	id := chi.URLParam(r, "profile")
 	cur, err := s.d.Store.Org(orgID).RunnerProfile(r.Context(), id)
 	if err != nil {
 		s.writeError(w, r, err)
+		return
+	}
+	if s.d.Runners == nil {
+		s.writeError(w, r, unavailable("github runners"))
 		return
 	}
 	var req struct {
@@ -732,12 +732,16 @@ func (s *server) listRunnerJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) cancelRunnerJob(w http.ResponseWriter, r *http.Request) {
+	orgID := chi.URLParam(r, "org")
+	id := chi.URLParam(r, "job")
+	if _, err := s.d.Store.Org(orgID).RunnerJob(r.Context(), id); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	if s.d.Runners == nil {
 		s.writeError(w, r, unavailable("github runners"))
 		return
 	}
-	orgID := chi.URLParam(r, "org")
-	id := chi.URLParam(r, "job")
 	if err := s.d.Runners.CancelJob(r.Context(), orgID, id); err != nil {
 		s.writeError(w, r, err)
 		return
